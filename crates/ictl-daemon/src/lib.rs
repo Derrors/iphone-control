@@ -28,6 +28,7 @@ mod tools;
 mod watchdog;
 mod wda_pkg;
 mod web;
+mod wifi;
 
 pub use ictl_protocol as protocol;
 
@@ -78,6 +79,20 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
     daemon.log.log(ictl_l10n::log_tr!("守护进程启动", "Daemon started"));
     watchdog::spawn(daemon.heartbeat.clone(), daemon.log.clone());
 
+    let wake = daemon.wake.clone();
+    let watcher = tokio::task::spawn_local(async move {
+        let mut backoff = std::time::Duration::from_secs(1);
+        loop {
+            if let Ok(mut events) = ictl_device::watch().await {
+                while events.next().await.is_ok() {
+                    wake.notify_one();
+                    backoff = std::time::Duration::from_secs(1);
+                }
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
+        }
+    });
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut tick = tokio::time::interval(core::TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -131,6 +146,7 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
     let _ = std::fs::remove_file(&daemon.cfg.socket);
     // 先取消排队和执行中的请求、巡检（放掉设备锁），再停 HID 媒体流、runner、usbmuxd。
     // 自动解锁被打断时停用标记会留着（ictl-unlock），不会因此输错第二次
+    watcher.abort();
     conns.abort_all();
     while conns.join_next().await.is_some() {}
     if let Some((t, _)) = ticking {

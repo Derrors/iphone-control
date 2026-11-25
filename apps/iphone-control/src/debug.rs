@@ -9,6 +9,8 @@ use clap::{Args, Subcommand};
 use ictl_device::{Button, Device, ScreenSize};
 use ictl_wda::client::SPRINGBOARD;
 
+mod wifi;
+
 #[derive(Args)]
 pub struct DebugArgs {
     /// 屏幕点尺寸（HID 坐标换算用；默认是 iPhone 15 Pro Max，别的机型按 `iphone-control status` 里的屏幕尺寸传）
@@ -22,6 +24,8 @@ pub struct DebugArgs {
 
 #[derive(Subcommand)]
 enum Check {
+    /// Inspect usbmuxd endpoints or probe a paired device's selected transport (stop the daemon before a probe).
+    Wifi(wifi::WifiProbe),
     /// 1. 开发者镜像：已挂载就报告版本；否则用 restore_dir（缺文件会下载）个性化 + TSS 并挂载
     Ddi {
         restore_dir: PathBuf,
@@ -124,7 +128,8 @@ async fn e2e(device: &Device, legacy_ddi: bool, bundle_id: &str, out: &std::path
     )?;
 
     let t = Instant::now();
-    let (runner, mut wda) = ictl_wda::WdaRunner::start(device.provider(), bundle_id, Duration::from_secs(60)).await?;
+    let (runner, mut wda) =
+        ictl_wda::WdaRunner::start(device.usb_provider()?, bundle_id, Duration::from_secs(60)).await?;
     check(ictl_l10n::tr!("启动 WDA", "start WDA"), t, true, String::new())?;
     let r = e2e_with_wda(&mut tunnel, &mut wda, out).await;
     runner.stop();
@@ -217,11 +222,15 @@ async fn e2e_with_wda(
 }
 
 pub async fn run(udid: Option<&str>, args: DebugArgs) -> anyhow::Result<()> {
+    let screen = ScreenSize { width: args.width, height: args.height };
+    if let Check::Wifi(probe) = args.check {
+        return wifi::run(probe, screen).await;
+    }
     let device = Device::find(udid).await?;
     let info = device.info().await?;
     println!("{}", ictl_l10n::trf!("手机 {} iOS {}", "Phone {} iOS {}", info.product_type, info.product_version));
-    let screen = ScreenSize { width: args.width, height: args.height };
     match args.check {
+        Check::Wifi(_) => unreachable!("handled before the USB-only checks"),
         Check::Ddi { restore_dir, url } => {
             // iOS 17–18: the classic personalized image through mobile_image_mounter, in `<restore_dir>/personalized`
             let legacy = ictl_device::ddi::legacy(info.major_version());
@@ -471,7 +480,7 @@ pub async fn run(udid: Option<&str>, args: DebugArgs) -> anyhow::Result<()> {
         Check::Wda { bundle_id, timeout } => {
             let t0 = Instant::now();
             let (runner, mut wda) =
-                ictl_wda::WdaRunner::start(device.provider(), &bundle_id, Duration::from_secs(timeout)).await?;
+                ictl_wda::WdaRunner::start(device.usb_provider()?, &bundle_id, Duration::from_secs(timeout)).await?;
             println!("{}", ictl_l10n::trf!("WDA 就绪，耗时 {:.1}s", "WDA ready in {:.1}s", t0.elapsed().as_secs_f64()));
             println!("{}", ictl_l10n::trf!("屏幕 {:?}", "Screen {:?}", wda.screen_size().await?));
             let t1 = Instant::now();

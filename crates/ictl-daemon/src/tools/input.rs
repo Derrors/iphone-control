@@ -222,11 +222,19 @@ impl Daemon {
                 }
             };
             g.dev.touch_rotation = Some(rotation);
+            g.dev.touch_device_id = g.device.as_ref().map(ictl_device::Device::device_id);
         }
         self.send_touch(g, phase, x, y).await
     }
 
     pub(super) async fn send_touch(&self, g: &mut Inner, phase: TouchPhase, x: f64, y: f64) -> Result<(), Response> {
+        if g.dev.touch_device_id != g.device.as_ref().map(ictl_device::Device::device_id) {
+            g.dev.touch_rotation = None;
+            return Err(Response::error(ictl_l10n::tr!(
+                "连接已变化，请重新按下",
+                "Connection changed; touch down again"
+            )));
+        }
         let contact = phase != TouchPhase::Up;
         let Some(rot) = g.dev.touch_rotation else {
             return Err(Response::error(ictl_l10n::tr!(

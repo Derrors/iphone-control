@@ -9,11 +9,12 @@
 //! - 改变手机状态的请求排队超过 [`STALE`] 就放弃，免得点击落到已经变了的屏幕上
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ictl_device::{AppInfo, Device, DeviceError, DeviceInfo, Rotation, ScreenSize, Tunnel, UsbDevice};
+use ictl_device::{AppInfo, Device, DeviceError, DeviceInfo, Endpoint, Link, Rotation, ScreenSize, Tunnel};
 use ictl_unlock::UnlockConfig;
 use ictl_wda::{WdaClient, WdaRunner, http::DeviceTransport};
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,10 @@ pub struct Persisted {
     /// 运行中选定要控制的设备（`iphone-control select`、`iphone_select_device`）；None 是自动选。
     /// 设了 `IPHONE_UDID` 时以它为准，这个不起作用
     pub selected_udid: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub wifi_udids: std::collections::BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub wifi_blocked: std::collections::BTreeSet<String>,
     /// 后台启动的 WDA：最近记下的那个后台启动的 WDA（哪台设备上的哪个进程）。只留给旧版本读
     /// （降级后它据此接上或结束这一个）；新版本看 [`Self::detached_wdas`]，经 [`Self::detached_for`] 等读写
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,13 +76,16 @@ pub struct Persisted {
     /// 占着 8100 端口，新 runner 的 HTTP 服务起不来）。见 [`crate::detached`]
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub detached_wdas: std::collections::BTreeMap<String, u64>,
-    /// The background WDAs launched listening on the phone's loopback only (`USE_IP`, see
-    /// `ictl_wda::runner::WDA_BIND_IP`), by UDID. One in [`Self::detached_wdas`] but not here was launched by an older
-    /// version, listening on every interface (on Wi-Fi anyone on the network could drive the phone): it isn't attached
-    /// to again but launched anew ([`Self::adoptable_for`]). Older versions don't know this field; a WDA they launch
-    /// gets a new pid, so it doesn't match here either
+    /// USB runners known to bind only the phone's loopback. Older versions also read this field.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub loopback_wdas: std::collections::BTreeMap<String, u64>,
+    /// A Wi-Fi runner can only be adopted on a tunnel with the same phone-side address.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tunnel_wdas: std::collections::BTreeMap<String, (u64, IpAddr)>,
+    /// Official pre-marker runners identified by their build over USB. The running process and installed executable
+    /// must both still match before their package may be relaunched on a different listener.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub verified_wda_processes: std::collections::BTreeMap<String, (u64, String)>,
     /// Which way Home and locking work on each device, by UDID ([`Self::ways_for`]). Kept here, not only in memory:
     /// after a restart or switching devices the first Home on an iPad mini 5 tried the way that doesn't work there,
     /// waited 2 s for the home screen, then pressed again (4.4 s instead of 0.8)
@@ -175,11 +183,18 @@ impl Persisted {
             .or_else(|| self.detached_wda.as_ref().filter(|d| d.udid.eq_ignore_ascii_case(udid)).map(|d| d.pid))
     }
 
-    /// The background WDA on `udid` that may be attached to again: one this version launched, listening on the
-    /// phone's loopback only. Any other is launched anew, which ends it
-    pub fn adoptable_for(&self, udid: &str) -> Option<u64> {
+    /// The recorded process and its known listener address. Records from before listener binding are untrusted.
+    pub(crate) fn detached_binding(&self, udid: &str) -> Option<(u64, IpAddr)> {
         let pid = self.detached_for(udid)?;
-        self.loopback_wdas.iter().any(|(k, p)| k.eq_ignore_ascii_case(udid) && *p == pid).then_some(pid)
+        if let Some((_, &(_, address))) =
+            self.tunnel_wdas.iter().find(|(k, (p, _))| k.eq_ignore_ascii_case(udid) && *p == pid)
+        {
+            return Some((pid, address));
+        }
+        self.loopback_wdas
+            .iter()
+            .any(|(k, p)| k.eq_ignore_ascii_case(udid) && *p == pid)
+            .then_some((pid, Ipv4Addr::LOCALHOST.into()))
     }
 
     /// Every recorded background WDA: (UDID, pid)
@@ -195,7 +210,7 @@ impl Persisted {
 
     /// Records the WDA launched in the background on `udid` (the other devices' stay); whether anything changed
     /// (then save)
-    pub fn record_detached(&mut self, udid: &str, pid: u64) -> bool {
+    pub(crate) fn record_detached(&mut self, udid: &str, pid: u64, address: IpAddr) -> bool {
         // an older version's only record is overwritten below: keep it among the devices' records first
         if let Some(d) = self.detached_wda.clone()
             && !self.detached_wdas.keys().any(|k| k.eq_ignore_ascii_case(&d.udid))
@@ -209,12 +224,14 @@ impl Persisted {
             .cloned()
             .unwrap_or_else(|| udid.to_owned());
         let last = Some(DetachedWda { udid: key.clone(), pid });
-        // this version launches and attaches to loopback-only WDAs alone: whatever is recorded now is one
-        let others = self.loopback_wdas.len();
-        self.loopback_wdas.retain(|k, _| !k.eq_ignore_ascii_case(udid) || *k == key);
-        let loopback_changed =
-            self.loopback_wdas.len() != others || self.loopback_wdas.insert(key.clone(), pid) != Some(pid);
-        let changed = loopback_changed || self.detached_wdas.get(&key) != Some(&pid) || self.detached_wda != last;
+        let changed = self.detached_binding(udid) != Some((pid, address)) || self.detached_wda != last;
+        self.loopback_wdas.retain(|k, _| !k.eq_ignore_ascii_case(udid));
+        self.tunnel_wdas.retain(|k, _| !k.eq_ignore_ascii_case(udid));
+        if address == IpAddr::V4(Ipv4Addr::LOCALHOST) {
+            self.loopback_wdas.insert(key.clone(), pid);
+        } else {
+            self.tunnel_wdas.insert(key.clone(), (pid, address));
+        }
         self.detached_wdas.insert(key, pid);
         self.detached_wda = last;
         changed
@@ -226,6 +243,7 @@ impl Persisted {
         let before = (self.detached_wdas.len(), self.detached_wda.is_some());
         self.detached_wdas.retain(|k, p| !(k.eq_ignore_ascii_case(udid) && pid.is_none_or(|x| x == *p)));
         self.loopback_wdas.retain(|k, p| !(k.eq_ignore_ascii_case(udid) && pid.is_none_or(|x| x == *p)));
+        self.tunnel_wdas.retain(|k, (p, _)| !(k.eq_ignore_ascii_case(udid) && pid.is_none_or(|x| x == *p)));
         if self
             .detached_wda
             .as_ref()
@@ -272,18 +290,21 @@ impl Persisted {
     }
 
     pub(crate) fn save(&self, path: &Path) {
+        if let Err(e) = self.try_save(path) {
+            tracing::warn!("{}", ictl_l10n::log_trf!("保存 state.json 失败：{e}", "Saving state.json failed: {e}"));
+        }
+    }
+
+    pub(crate) fn try_save(&self, path: &Path) -> std::io::Result<()> {
         use std::io::Write;
         let tmp = path.with_extension("json.tmp");
         // sync before the rename, or a power cut can leave state.json empty
-        let r = std::fs::File::create(&tmp)
+        std::fs::File::create(&tmp)
             .and_then(|mut f| {
                 f.write_all(&serde_json::to_vec_pretty(self).unwrap_or_default())?;
                 f.sync_all()
             })
-            .and_then(|_| std::fs::rename(&tmp, path));
-        if let Err(e) = r {
-            tracing::warn!("{}", ictl_l10n::log_trf!("保存 state.json 失败：{e}", "Saving state.json failed: {e}"));
-        }
+            .and_then(|_| std::fs::rename(&tmp, path))
     }
 
     /// 描述文件还剩多久；不知道返回 None
@@ -402,6 +423,14 @@ pub struct Snapshot {
     pub maintenance: Option<bool>,
     pub state: DeviceState,
     pub device: Option<DeviceInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<Link>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<Link>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_issue: Option<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub links: HashMap<String, Vec<Link>>,
     /// USB 上接着的全部设备（读不到名字的只有 UDID）
     #[serde(default)]
     pub devices: Vec<DeviceInfo>,
@@ -446,6 +475,7 @@ pub(crate) struct PerDevice {
     pub last_lock: Option<Instant>,
     /// The orientation of the finger the web viewer is moving (`Request::Touch`), worked out when it touched down
     pub touch_rotation: Option<Rotation>,
+    pub touch_device_id: Option<u32>,
     pub apps: HashMap<bool, Vec<AppInfo>>,
     /// Log capture for `AppLogs` (developer tools), started by the first request
     pub log_capture: Option<crate::devtools::Capture>,
@@ -485,7 +515,13 @@ pub(crate) struct Inner {
     pub device: Option<Device>,
     pub info: Option<DeviceInfo>,
     /// 最近一轮巡检时 USB 上接着的全部设备
-    pub connected: Vec<UsbDevice>,
+    pub connected: Vec<Endpoint>,
+    pub links: HashMap<String, Vec<Link>>,
+    /// The previous attachment while waiting for this phone to reappear.
+    pub missing: Option<crate::devices::Missing>,
+    pub handoff: Option<Link>,
+    pub offline_wifi: bool,
+    pub connected_at: Instant,
     /// 每次 USB 接入的设备信息；字段不齐时限制重试频率
     pub infos: HashMap<String, crate::devices::CachedInfo>,
     /// HID 和截图用的隧道（HID 会话归它所有）
@@ -538,6 +574,8 @@ pub struct Daemon {
     pub log: EventLog,
     pub(crate) inner: Mutex<Inner>,
     snap: watch::Sender<Snapshot>,
+    /// Replacing the published WDA route also ends the viewer streams using the old session.
+    pub(crate) mjpeg_route: watch::Sender<Option<(String, DeviceTransport)>>,
     /// The kept Web Inspector connection (developer tools), separate from `inner` so a slow page doesn't hold up
     /// taps and screenshots; see [`crate::web`]
     pub(crate) web: Mutex<Option<crate::web::WebConn>>,
@@ -690,6 +728,11 @@ impl Daemon {
             device: None,
             info: None,
             connected: Vec::new(),
+            links: HashMap::new(),
+            missing: None,
+            handoff: None,
+            offline_wifi: false,
+            connected_at: now,
             infos: HashMap::new(),
             tunnel: None,
             runner: None,
@@ -724,6 +767,10 @@ impl Daemon {
             state: DeviceState::Absent,
             device: None,
             devices: Vec::new(),
+            link: None,
+            handoff: None,
+            connection_issue: None,
+            links: Default::default(),
             display: None,
             pinned: cfg.udid.clone().or_else(|| inner.persisted.selected_udid.clone()),
             pinned_by_env: cfg.udid.is_some(),
@@ -742,6 +789,7 @@ impl Daemon {
             log,
             inner: Mutex::new(inner),
             snap,
+            mjpeg_route: watch::channel(None).0,
             web: Mutex::new(None),
             heartbeat: Heartbeat::new(),
             tasks,
@@ -785,7 +833,8 @@ impl Daemon {
     /// 接着多台时不动它（也不用它）
     pub(crate) fn adopt_legacy_passcode(&self, g: &Inner) {
         let legacy = self.cfg.legacy_passcode_file();
-        let ([only], Some(d)) = (&g.connected[..], &g.device) else { return };
+        let mut usb = g.connected.iter().filter(|e| e.link == Link::Usb);
+        let (Some(only), None, Some(d)) = (usb.next(), usb.next(), &g.device) else { return };
         if only.udid != d.udid || !legacy.is_file() {
             return;
         }
@@ -807,7 +856,7 @@ impl Daemon {
         // 通知和事件日志按守护进程自己的语言：触发它的可能是另一种语言的请求（例如自动解锁失败）
         // the device it is about; one that went offline has lost its details, so the one kept then
         let target = match (&e, &g.offline_target) {
-            (Event::DeviceOffline { .. }, Some(t)) => t.clone(),
+            (Event::WifiOffline { .. } | Event::DeviceOffline { .. }, Some(t)) => t.clone(),
             _ => ictl_l10n::in_own_lang(|| notify::Target::of(g.info.as_ref())),
         };
         let (title, body) = ictl_l10n::in_own_lang(|| e.title_body(&target));
@@ -821,6 +870,12 @@ impl Daemon {
     }
 
     pub(crate) fn set_state(&self, g: &mut Inner, s: DeviceState) {
+        // Once the new endpoint needs user intervention, expose its normal recovery action.
+        if !matches!(s, DeviceState::Absent | DeviceState::Preparing { .. } | DeviceState::WdaStarting { .. })
+            && (g.handoff.take().is_some() || (s == DeviceState::Ready && s != g.state))
+        {
+            g.connected_at = Instant::now();
+        }
         if g.state != s {
             self.log.log(&ictl_l10n::log_trf!("状态：{}", "State: {}", ictl_l10n::in_own_lang(|| s.describe())));
             g.state = s;
@@ -862,6 +917,7 @@ impl Daemon {
 
     /// 丢掉整个会话：runner、WDA 客户端、正在后台启动的任务、隧道（先停 HID 媒体流）
     pub(crate) async fn drop_session(&self, g: &mut Inner) {
+        self.mjpeg_route.send_replace(None);
         if let Some(h) = g.starting.take() {
             h.abort();
         }
@@ -925,7 +981,11 @@ impl Daemon {
 
     /// The device being controlled, from the last published snapshot (no lock)
     pub(crate) fn controlled_udid(&self) -> Option<String> {
-        self.snap.borrow().device.as_ref().map(|d| d.udid.clone()).filter(|u| !u.is_empty())
+        let snapshot = self.snap.borrow();
+        if snapshot.handoff.is_some() {
+            return None;
+        }
+        snapshot.device.as_ref().map(|d| d.udid.clone()).filter(|u| !u.is_empty())
     }
 
     /// Tests: pretend the daemon controls `udid`
@@ -956,6 +1016,10 @@ impl Daemon {
             state: g.state.clone(),
             device,
             devices,
+            link: g.device.as_ref().filter(|_| g.missing.is_none()).map(Device::link),
+            links: g.links.clone(),
+            handoff: g.handoff,
+            connection_issue: self.connection_issue(g),
             display: g.dev.display.clone(),
             pinned,
             pinned_by_env: self.cfg.udid.is_some(),
@@ -1006,6 +1070,7 @@ impl Daemon {
             }
         }
         // held while the task was paused or waiting for the user: the time in the queue starts now
+        let received_at = queued_at;
         let queued_at = if waited || asked { Instant::now() } else { queued_at };
         // an action of the task that no announced step covers is a step of its own
         let auto = match &admission {
@@ -1015,18 +1080,10 @@ impl Daemon {
             _ => None,
         };
         let t0 = Instant::now();
-        let looks = crate::tasks::observes(&req);
         // boxed: the request's state machine is large, and a connection's task shouldn't carry it on the stack
-        let resp = Box::pin(self.handle_admitted(req, queued_at, ctx, &admission)).await;
+        let resp = Box::pin(self.handle_admitted(req, queued_at, received_at, ctx, &admission)).await;
         if let Some((t, step)) = auto {
             self.tasks.auto_step_done(&t, step, &resp, t0.elapsed().as_millis() as u64);
-        }
-        // the agent has seen the screen only once its look succeeded
-        if let crate::tasks::Admission::Actor(t) = &admission
-            && looks
-            && !matches!(resp, Response::Error { .. })
-        {
-            t.observed();
         }
         resp
     }
@@ -1122,6 +1179,7 @@ impl Daemon {
         self: &Arc<Self>,
         req: Request,
         mut queued_at: Instant,
+        received_at: Instant,
         mut ctx: CallCtx,
         admission: &crate::tasks::Admission,
     ) -> Response {
@@ -1148,7 +1206,13 @@ impl Daemon {
                     Ok(s) => s,
                     Err(r) => return r,
                 };
-                let device = self.inner.lock().await.device.clone();
+                let device = {
+                    let g = self.inner.lock().await;
+                    if let Err(r) = check_attachment(&req, &g, received_at) {
+                        return r;
+                    }
+                    g.device.clone()
+                };
                 if let Err(r) = admit(&req, queued_at, &ctx, device.as_ref().map(|d| d.udid.as_str())) {
                     return r;
                 }
@@ -1180,7 +1244,13 @@ impl Daemon {
                         }
                     }
                 }
-                let device = self.inner.lock().await.device.clone();
+                let device = {
+                    let g = self.inner.lock().await;
+                    if let Err(r) = check_attachment(&req, &g, received_at) {
+                        return r;
+                    }
+                    g.device.clone()
+                };
                 if let Err(r) = admit(&req, queued_at, &ctx, device.as_ref().map(|d| d.udid.as_str())) {
                     return r;
                 }
@@ -1219,9 +1289,16 @@ impl Daemon {
             }
         };
         let g = &mut *g;
+        if let Some(udid) = g.device.as_ref().filter(|d| d.identity_failed()).map(|d| d.udid.clone()) {
+            self.block_wifi(g, &udid).await;
+        }
         if let Err(r) = admit(&req, queued_at, &ctx, g.device.as_ref().map(|d| d.udid.as_str())) {
             return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
+        if let Err(r) = check_attachment(&req, g, received_at) {
+            return r;
+        }
+        let looks = crate::tasks::observes(&req);
         let view = ctx.expect_view.as_deref();
         // 改变界面的操作做完后缓存的元素树就作废；只有调用方声明「不改变布局」的按名字点击（max_age_ms > 0）保留
         let keeps_cache = matches!(req, Request::TapElement { max_age_ms, .. } if max_age_ms > 0);
@@ -1267,6 +1344,12 @@ impl Daemon {
         };
         if invalidates {
             g.elements_cache = None;
+        }
+        if looks
+            && !matches!(response, Response::Error { .. })
+            && let crate::tasks::Admission::Actor(t) = admission
+        {
+            t.observed();
         }
         self.publish(g);
         response
@@ -1381,7 +1464,14 @@ impl Daemon {
                 g.dedup.clear("unlock");
                 Ok(ictl_l10n::tr!("已恢复自动解锁", "Auto-unlock re-enabled").into())
             }
-            Request::ListDevices => Ok(self.list_devices_text(g)),
+            Request::ListDevices { links } => {
+                if links {
+                    data = Some(crate::protocol::Data::Devices { devices: self.listed_devices(g) });
+                }
+                Ok(self.list_devices_text(g))
+            }
+            Request::WifiList => Ok(self.wifi_list(g)),
+            Request::Wifi { udid, on } => self.configure_wifi(g, udid.as_deref(), on).await,
             Request::SelectDevice { device } => self.select_device(g, &device).await,
             Request::AppLogs { process, grep, since_secs, limit, errors_only } => {
                 self.app_logs(g, &process, &grep, Duration::from_secs(since_secs), limit, errors_only).await
@@ -1478,12 +1568,45 @@ fn lane(req: &Request) -> Lane {
         | Request::WaitForDisappearance { .. }
         | Request::Doctor
         | Request::UnlockReset
-        | Request::ListDevices
+        | Request::ListDevices { .. }
+        | Request::WifiList
+        | Request::Wifi { .. }
         | Request::SelectDevice { .. }
         | Request::AppLogs { .. }
         | Request::CrashReports { .. }
         | Request::UninstallApp { .. } => Lane::Device,
     }
+}
+
+/// A queued input belongs to the attachment on which it arrived.
+fn check_attachment(req: &Request, g: &Inner, queued_at: Instant) -> Result<(), Response> {
+    if matches!(req, Request::Wifi { .. } | Request::SelectDevice { .. }) {
+        return Ok(());
+    }
+    if g.device.as_ref().is_some_and(Device::identity_failed) {
+        return Err(
+            Response::error(crate::wifi::identity_message()).with_failure(Delivery::NotSent, FailureStage::Preflight)
+        );
+    }
+    if (req.is_device_action() && queued_at < g.connected_at)
+        || (g.handoff.is_some()
+            && !matches!(
+                req,
+                Request::Daemon
+                    | Request::Status
+                    | Request::Doctor
+                    | Request::WifiList
+                    | Request::ListDevices { .. }
+                    | Request::UnlockReset
+            ))
+    {
+        return Err(Response::error(ictl_l10n::tr!(
+            "设备连接已变化，请重新查看屏幕",
+            "The connection changed; observe the screen again"
+        ))
+        .with_failure(Delivery::NotSent, FailureStage::Preflight));
+    }
+    Ok(())
 }
 
 /// Says in a request's answer that the phone was unlocked for it first, and how long that took: on the first line,
@@ -1585,7 +1708,10 @@ fn admit(req: &Request, queued_at: Instant, ctx: &CallCtx, controlled: Option<&s
             ))
         )));
     }
-    if req.is_device_action() && queued_at.elapsed() > STALE {
+    if req.is_device_action()
+        && !matches!(req, Request::Wifi { on: false, udid: Some(_) })
+        && queued_at.elapsed() > STALE
+    {
         return Err(Response::error(ictl_l10n::trf!(
             "守护进程正忙,这个操作排队超过 {} 秒,已放弃执行(以免落到已经变化的屏幕上);先截图看看再重试",
             "The daemon is busy and this action waited in the queue for more than {} seconds, so it was dropped (it could have landed on a changed screen); take a screenshot and try again",
@@ -1705,9 +1831,9 @@ pub(crate) mod tests {
     #[test]
     fn each_device_keeps_its_background_wda() {
         let mut p = Persisted::default();
-        assert!(p.record_detached("IPHONE", 10));
-        assert!(p.record_detached("IPAD", 20));
-        assert!(!p.record_detached("ipad", 20), "the same again changes nothing");
+        assert!(p.record_detached("IPHONE", 10, Ipv4Addr::LOCALHOST.into()));
+        assert!(p.record_detached("IPAD", 20, Ipv4Addr::LOCALHOST.into()));
+        assert!(!p.record_detached("ipad", 20, Ipv4Addr::LOCALHOST.into()), "the same again changes nothing");
         assert_eq!(p.detached_for("IPHONE"), Some(10), "switching to the iPad kept the iPhone's");
         assert_eq!(p.detached_for("iPad"), Some(20));
         assert_eq!(
@@ -1731,23 +1857,41 @@ pub(crate) mod tests {
         let mut p: Persisted =
             serde_json::from_str(r#"{"detached_wdas":{"IPHONE":7},"detached_wda":{"udid":"IPHONE","pid":7}}"#).unwrap();
         assert_eq!(p.detached_for("IPHONE"), Some(7), "still known: ended when the phone goes native");
-        assert_eq!(p.adoptable_for("IPHONE"), None, "an older version's, listening on every interface");
+        assert_eq!(p.detached_binding("IPHONE"), None, "an older version's, listening on every interface");
 
-        assert!(p.record_detached("iphone", 9), "launched anew");
-        assert_eq!(p.adoptable_for("IPHONE"), Some(9));
-        assert!(!p.record_detached("IPHONE", 9), "attached to again: nothing changed");
+        assert!(p.record_detached("iphone", 9, Ipv4Addr::LOCALHOST.into()), "launched anew");
+        assert_eq!(p.detached_binding("IPHONE"), Some((9, Ipv4Addr::LOCALHOST.into())));
+        assert!(!p.record_detached("IPHONE", 9, Ipv4Addr::LOCALHOST.into()), "attached to again: nothing changed");
         let json = serde_json::to_value(&p).unwrap();
         assert_eq!(json["loopback_wdas"], serde_json::json!({"IPHONE": 9}));
         assert_eq!(json["detached_wdas"], serde_json::json!({"IPHONE": 9}), "older versions still find it");
 
         // an older version launched another (it doesn't know loopback_wdas): not attached to by this one
         p.detached_wdas.insert("IPHONE".into(), 12);
-        assert_eq!(p.adoptable_for("IPHONE"), None);
+        assert_eq!(p.detached_binding("IPHONE"), None);
 
         assert!(p.forget_detached("IPHONE", None));
         assert!(p.loopback_wdas.is_empty());
         let empty = serde_json::to_value(&p).unwrap();
         assert!(empty.get("loopback_wdas").is_none(), "not written when empty");
+    }
+
+    #[test]
+    fn detached_wda_must_match_both_pid_and_listener_after_a_handoff() {
+        let mut state = Persisted::default();
+        let loopback = Ipv4Addr::LOCALHOST.into();
+        let tunnel: IpAddr = "fd00::2".parse().unwrap();
+        state.record_detached("phone", 7, loopback);
+        assert!(state.record_detached("PHONE", 8, tunnel));
+        assert_eq!(state.detached_binding("phone"), Some((8, tunnel)));
+        assert!(state.loopback_wdas.is_empty(), "a downgraded daemon must restart this runner");
+        let mut restored: Persisted = serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+        assert_eq!(restored.detached_binding("phone"), Some((8, tunnel)));
+        restored.detached_wdas.insert("phone".into(), 9);
+        assert_eq!(restored.detached_binding("phone"), None, "a different process cannot inherit the binding");
+        restored.record_detached("phone", 10, loopback);
+        assert!(restored.tunnel_wdas.is_empty());
+        assert_eq!(restored.detached_binding("PHONE"), Some((10, loopback)));
     }
 
     /// A state.json from an older version has only the one record: it is still found, attached to and forgotten
@@ -1763,7 +1907,7 @@ pub(crate) mod tests {
         assert_eq!(q.detached_all(), vec![]);
 
         let mut r = p;
-        assert!(r.record_detached("IPAD", 8));
+        assert!(r.record_detached("IPAD", 8, Ipv4Addr::LOCALHOST.into()));
         assert_eq!(r.detached_all(), vec![("IPAD".into(), 8), ("IPHONE".into(), 7)], "the old record is kept");
         let json = serde_json::to_value(&r).unwrap();
         assert_eq!(json["detached_wdas"], serde_json::json!({"IPAD": 8, "IPHONE": 7}));
@@ -1805,6 +1949,21 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("ictl-core-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         (Daemon::new(Config::from_env(&dir)), dir)
+    }
+
+    #[tokio::test]
+    async fn a_touch_cannot_continue_on_a_different_connection() {
+        let (d, dir) = test_daemon("wifi-touch");
+        let mut g = d.inner.lock().await;
+        let endpoint = Endpoint { udid: "test".into(), device_id: 6, link: Link::Wifi, network_address: None };
+        g.device = Some(Device::from_endpoint(&endpoint));
+        g.dev.touch_device_id = Some(5);
+        g.dev.touch_rotation = Some(Rotation::Portrait);
+        let req = Request::Touch { phase: crate::protocol::TouchPhase::Move, x: 1., y: 2. };
+        assert!(check_attachment(&req, &g, g.connected_at - Duration::from_millis(1)).is_err());
+        assert!(d.touch(&mut g, crate::protocol::TouchPhase::Move, 1., 2., None).await.is_err());
+        assert!(g.dev.touch_rotation.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Without WDA, the route follows the device and the backend setting: iOS 27 natively by default, the HID fallback
@@ -1934,6 +2093,24 @@ pub(crate) mod tests {
             admit(&req, expired, &ctx, Some("phone")),
             Err(Response::Error { retry_as_gesture: false, .. })
         ));
+    }
+
+    #[test]
+    fn explicit_wireless_revocation_survives_a_busy_queue() {
+        let req = Request::Wifi { on: false, udid: Some("phone".into()) };
+        assert!(admit(&req, Instant::now() - STALE, &CallCtx::default(), None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_handoff_exposes_the_signing_prompt_and_expires_queued_input() {
+        let (d, dir) = test_daemon("handoff-needs-signing");
+        let mut g = d.inner.lock().await;
+        g.handoff = Some(Link::Wifi);
+        let queued = Instant::now() - Duration::from_millis(1);
+        d.set_state(&mut g, DeviceState::NeedsSigning);
+        assert!(g.handoff.is_none());
+        assert!(check_attachment(&Request::Tap { x: 0., y: 0., count: 1 }, &g, queued).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

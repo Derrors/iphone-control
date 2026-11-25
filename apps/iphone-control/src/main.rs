@@ -105,8 +105,13 @@ enum Command {
     },
     #[command(about = ictl_l10n::tr!("解除自动解锁的停用（输错或中途出错后停用）。只删停用标记，不核对密码：先确认保存的密码对，必要时 passcode set 重设", "Re-enable auto-unlock after it was disabled (by a wrong passcode or an error midway). Only removes the flag, doesn't check the passcode: make sure the saved one is right first, or set it again with passcode set"))]
     UnlockReset,
-    #[command(about = ictl_l10n::tr!("列出 USB 上接着的设备，标出正在控制哪台", "List devices connected over USB and mark the one being controlled"))]
+    #[command(about = ictl_l10n::tr!("列出经 USB 或 Wi-Fi 连接的设备，标出正在控制哪台", "List devices connected over USB or Wi-Fi and mark the one being controlled"))]
     Devices,
+    #[command(about = ictl_l10n::tr!("查看或设置已配对设备的 Wi-Fi 控制", "List or configure Wi-Fi control for paired devices"))]
+    Wifi {
+        #[command(subcommand)]
+        action: Option<WifiAction>,
+    },
     #[command(about = ictl_l10n::tr!("改为控制另一台设备，重启后还记得；auto 改回自动选（正在控制的那台断开才换）", "Control another device, remembered across restarts; auto goes back to automatic (switches only when the controlled one disconnects)"))]
     Select {
         #[arg(help = ictl_l10n::tr!("UDID、设备名或 auto", "UDID, device name or auto"))]
@@ -201,6 +206,26 @@ enum ServiceAction {
 }
 
 #[derive(Subcommand)]
+enum WifiAction {
+    #[command(about = ictl_l10n::tr!("经 USB 为这台设备打开 Wi-Fi 控制", "Enable Wi-Fi control for this device over USB"))]
+    On { device: Option<String> },
+    #[command(about = ictl_l10n::tr!("关闭 Wi-Fi 控制（离线设备可用 UDID 指定）", "Disable Wi-Fi control (use the UDID for an offline device)"))]
+    Off { device: Option<String> },
+    #[command(about = ictl_l10n::tr!("查看打开了 Wi-Fi 控制的设备和当前连接", "List enabled devices and their current connection"))]
+    List,
+}
+
+impl WifiAction {
+    fn request(action: Option<Self>) -> Request {
+        match action {
+            Some(Self::On { device }) => Request::Wifi { udid: device, on: true },
+            Some(Self::Off { device }) => Request::Wifi { udid: device, on: false },
+            Some(Self::List) | None => Request::WifiList,
+        }
+    }
+}
+
+#[derive(Subcommand)]
 enum ViewerAction {
     #[command(about = ictl_l10n::tr!("控制台的登录令牌。不带子命令：显示 owner 令牌、点开就能登录的链接和 HTTP MCP 的接入方式（--new 换一个新的）；add / list / show / remove 管理有名字的令牌，可以是只读的", "The viewer's login tokens. Alone: show the owner token, links that log in and how to connect to its HTTP MCP (--new replaces it); add / list / show / remove manage named tokens, which may be read-only"))]
     Token {
@@ -281,6 +306,7 @@ fn prints_and_exits(command: Option<&Command>) -> bool {
             Command::Status
                 | Command::Doctor
                 | Command::Devices
+                | Command::Wifi { .. }
                 | Command::McpConfig
                 | Command::Select { .. }
                 | Command::UnlockReset
@@ -364,7 +390,8 @@ async fn run() -> anyhow::Result<()> {
         Command::Resign { force } => print_text(&cli.socket, Request::Resign { force }).await,
         Command::Passcode { action } => passcode(&cli.data_dir, &cli.socket, action).await,
         Command::UnlockReset => print_text(&cli.socket, Request::UnlockReset).await,
-        Command::Devices => print_text(&cli.socket, Request::ListDevices).await,
+        Command::Devices => print_text(&cli.socket, Request::ListDevices { links: true }).await,
+        Command::Wifi { action } => print_text(&cli.socket, WifiAction::request(action)).await,
         Command::Select { device } => print_text(&cli.socket, Request::SelectDevice { device }).await,
         Command::WdaBridge { port } => wda_bridge(&cli.socket, port).await,
         Command::Viewer { port, lan, lan_hosts, tls, tls_cert, tls_key, mcp, action } => {
@@ -785,6 +812,15 @@ async fn status(socket: &Path) -> anyhow::Result<()> {
         );
     }
     let current = s.device.as_ref().map(|d| d.udid.as_str());
+    if let Some(target) = s.handoff {
+        println!("{}", ictl_l10n::trf!("连接      正在换到 {target}", "Link      Switching to {target}"));
+    } else if let Some(link) = s.link {
+        let links = current.and_then(|udid| s.links.get(udid)).map(Vec::as_slice).unwrap_or_default();
+        println!("{}", ictl_l10n::trf!("连接      {}", "Link      {}", ictl_daemon::devices::link_label(link, links)));
+    }
+    if let Some(issue) = &s.connection_issue {
+        println!("{}", ictl_l10n::trf!("连接诊断  {issue}", "Link issue  {issue}"));
+    }
     let others: Vec<String> =
         s.devices.iter().filter(|d| Some(d.udid.as_str()) != current).map(ictl_daemon::core::device_label).collect();
     if !others.is_empty() {
@@ -1101,7 +1137,7 @@ where
 
 /// The phone's part of the guide: connect, pair, Developer Mode, Apple ID, sign and install WDA, wait for WDA.
 /// Needs the daemon running ([`guide`] starts it first)
-async fn device_setup(cli: &Cli) -> anyhow::Result<()> {
+async fn device_setup(cli: &Cli) -> anyhow::Result<String> {
     use ictl_device::{Device, DeviceError};
     let socket = &cli.socket;
 
@@ -1192,7 +1228,8 @@ async fn device_setup(cli: &Cli) -> anyhow::Result<()> {
     let backend =
         ictl_daemon::config::IosBackend::parse(std::env::var(ictl_daemon::protocol::env::IOS_BACKEND).ok().as_deref());
     if backend.drives_natively(Some(&target)) {
-        return native_setup(socket, &device.udid).await;
+        native_setup(socket, &device.udid).await?;
+        return Ok(device.udid.clone());
     }
 
     println!("{}", ictl_l10n::tr!("[4/6] 登录 Apple ID", "[4/6] Apple ID sign-in"));
@@ -1278,7 +1315,7 @@ async fn device_setup(cli: &Cli) -> anyhow::Result<()> {
             )
         }
     );
-    Ok(())
+    Ok(device.udid.clone())
 }
 
 /// The last steps of [`device_setup`] for a phone driven natively: no Apple ID, no signing, the daemon only mounts
@@ -1528,6 +1565,40 @@ mod tests {
         ] {
             assert!(!prints(args), "{args:?}");
         }
+    }
+
+    #[test]
+    fn wifi_cli_passes_the_target_to_the_daemon_even_when_offline() {
+        use super::{Cli, Command, WifiAction};
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            let cli = Cli::try_parse_from(std::iter::once("iphone-control").chain(args.iter().copied())).unwrap();
+            let Some(Command::Wifi { action }) = cli.command else { panic!("expected wifi") };
+            WifiAction::request(action)
+        };
+        for args in [&["wifi"][..], &["wifi", "list"]] {
+            assert!(matches!(parse(args), crate::Request::WifiList));
+        }
+        assert!(matches!(parse(&["wifi", "on"]), crate::Request::Wifi { on: true, udid: None }));
+        assert!(
+            matches!(parse(&["wifi","off","offline-id"]), crate::Request::Wifi { on: false, udid: Some(id) } if id == "offline-id")
+        );
+        assert!(Cli::try_parse_from(["iphone-control", "wifi", "off", "one", "two"]).is_err());
+    }
+
+    #[cfg(feature = "debug-cmds")]
+    #[test]
+    fn wifi_probe_requires_an_explicit_device_and_link_for_active_checks() {
+        use super::Cli;
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["iphone-control", "debug", "wifi"].into_iter().chain(args.iter().copied())).is_ok()
+        };
+        assert!(parse(&["--watch-secs", "10"]));
+        assert!(!parse(&["--link", "wifi"]));
+        assert!(!parse(&["--udid", "phone", "--device-mtu"]));
+        assert!(parse(&["--udid", "phone", "--link", "wifi", "--device-mtu", "--mount-ddi", "/tmp/restore"]));
+        assert!(!parse(&["--udid", "phone", "--link", "wifi", "--tap", "10"]));
     }
 
     #[test]

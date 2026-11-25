@@ -44,7 +44,9 @@ pub fn wants_alert_check(req: &Request) -> bool {
         | Request::Doctor
         | Request::Resign { .. }
         | Request::UnlockReset
-        | Request::ListDevices
+        | Request::WifiList
+        | Request::Wifi { .. }
+        | Request::ListDevices { .. }
         | Request::AppLogs { .. }
         | Request::CrashReports { .. }
         | Request::WebTargets
@@ -89,7 +91,12 @@ pub(crate) fn elements_output_schema() -> Map<String, Value> {
 }
 
 pub(crate) fn with_element_data(mut result: CallToolResult, data: Option<protocol::Data>) -> CallToolResult {
-    if let Some(data @ (protocol::Data::Elements { .. } | protocol::Data::ScrollCollection { .. })) = data {
+    if let Some(
+        data @ (protocol::Data::Devices { .. }
+        | protocol::Data::Elements { .. }
+        | protocol::Data::ScrollCollection { .. }),
+    ) = data
+    {
         result.structured_content = serde_json::to_value(data).ok();
     }
     result

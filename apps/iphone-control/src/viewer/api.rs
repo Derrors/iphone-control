@@ -39,6 +39,10 @@ pub(super) async fn info(ctx: &Ctx) -> Result<Value, String> {
         "width": screen.map(|s| s.width),
         "height": screen.map(|s| s.height),
         "udid": udid,
+        "link": s.link,
+        "handoff": s.handoff,
+        "connection_issue": s.connection_issue,
+        "links": s.links.get(udid),
         // the picture's pointer drives a finger over CoreDevice HID (iOS 27 and later); older phones get whole gestures
         "live_touch": live_touch,
         "device": s.device.as_ref().map(|d| &d.name),
@@ -82,6 +86,9 @@ pub(super) async fn daemon(ctx: &Ctx) -> Result<Value, String> {
     let mut v = json!({
         "state": state,
         "state_text": s.state.describe(),
+        "link": s.link,
+        "handoff": s.handoff,
+        "connection_issue": s.connection_issue,
         "last_error": last_error,
         "device": s.device.as_ref().map(device_json),
         "auto_unlock": s.auto_unlock && !s.unlock_disabled,
@@ -108,6 +115,7 @@ fn devices_of(s: &ictl_daemon::Snapshot) -> Value {
         .iter()
         .map(|d| {
             let mut v = device_json(d);
+            v["links"] = json!(s.links.get(&d.udid).map(Vec::as_slice).unwrap_or_default());
             v["controlled"] = (cur.as_deref() == Some(d.udid.to_ascii_lowercase().as_str())).into();
             v
         })

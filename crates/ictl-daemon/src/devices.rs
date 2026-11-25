@@ -5,7 +5,8 @@
 
 use std::time::{Duration, Instant};
 
-use ictl_device::{Device, DeviceInfo, UsbDevice};
+use ictl_device::{Device, DeviceInfo, Endpoint, Link};
+use std::collections::{BTreeSet, HashMap};
 
 use crate::core::{Daemon, Inner, device_label};
 
@@ -14,7 +15,7 @@ pub fn resolve_device(devices: &[DeviceInfo], query: &str) -> Result<usize, Stri
     let q = query.trim();
     let listed = || devices.iter().map(device_label).collect::<Vec<_>>().join(ictl_l10n::tr!("、", ", "));
     if devices.is_empty() {
-        return Err(ictl_l10n::tr!("USB 上没有接着设备", "No device connected over USB").into());
+        return Err(ictl_l10n::tr!("没有接着设备", "No device connected").into());
     }
     if let Some(i) = devices.iter().position(|d| d.udid.eq_ignore_ascii_case(q)) {
         return Ok(i);
@@ -34,6 +35,56 @@ pub fn resolve_device(devices: &[DeviceInfo], query: &str) -> Result<usize, Stri
             "“{q}” matches more than one device: {}; use the UDID",
             hits.iter().map(|&i| device_label(&devices[i])).collect::<Vec<_>>().join(ictl_l10n::tr!("、", ", "))
         )),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Next {
+    Waiting,
+    Offline,
+    Online(Endpoint),
+}
+
+#[derive(Clone)]
+pub(crate) struct Missing {
+    pub udid: String,
+    pub link: Link,
+    pub since: Instant,
+    pub was_ready: bool,
+}
+
+/// Keep usbmuxd's device ordering, with exactly one preferred endpoint per phone.
+pub(crate) fn merge_endpoints(
+    all: Vec<Endpoint>,
+    allowed: &BTreeSet<String>,
+    blocked: &BTreeSet<String>,
+) -> (Vec<Endpoint>, HashMap<String, Vec<Link>>) {
+    let mut preferred: Vec<Endpoint> = Vec::new();
+    let mut links = HashMap::<String, Vec<Link>>::new();
+    for ep in all {
+        if ep.link == Link::Wifi && (!allowed.contains(&ep.udid) || blocked.contains(&ep.udid)) {
+            continue;
+        }
+        let available = links.entry(ep.udid.clone()).or_default();
+        if !available.contains(&ep.link) {
+            available.push(ep.link);
+        }
+        if let Some(entry) = preferred.iter_mut().find(|p| p.udid == ep.udid) {
+            if ep.link == Link::Usb {
+                *entry = ep;
+            }
+        } else {
+            preferred.push(ep);
+        }
+    }
+    (preferred, links)
+}
+
+pub fn link_label(link: Link, links: &[Link]) -> &'static str {
+    match link {
+        Link::Wifi => ictl_l10n::tr!("经 Wi-Fi", "via Wi-Fi"),
+        Link::Usb if links.contains(&Link::Wifi) => ictl_l10n::tr!("USB（Wi-Fi 也可用）", "USB (Wi-Fi also available)"),
+        Link::Usb => "USB",
     }
 }
 
@@ -76,17 +127,94 @@ impl CachedInfo {
 }
 
 impl Daemon {
+    /// In automatic mode, keep the logical phone while usbmuxd is enumerating its other endpoint.
+    pub(crate) fn next_connection(&self, g: &mut Inner, now: Instant) -> Next {
+        let pinned = self.pinned(g);
+        if let Some(d) = &g.device
+            && g.persisted.wifi_udids.contains(&d.udid)
+            && !g.persisted.wifi_blocked.contains(&d.udid)
+            && pinned.as_ref().is_none_or(|u| u.eq_ignore_ascii_case(&d.udid))
+            && !g.connected.iter().any(|e| e.udid == d.udid)
+        {
+            let missing = g.missing.get_or_insert_with(|| Missing {
+                udid: d.udid.clone(),
+                link: d.link(),
+                since: now,
+                was_ready: g.state == crate::machine::DeviceState::Ready,
+            });
+            let grace = match missing.link {
+                Link::Usb => self.cfg.wifi_handoff,
+                Link::Wifi => crate::core::TICK * 3,
+            };
+            if now.duration_since(missing.since) < grace {
+                return Next::Waiting;
+            }
+        }
+        let udids: Vec<_> = g.connected.iter().map(|e| e.udid.as_str()).collect();
+        let current = g.device.as_ref().map(|d| d.udid.as_str()).or(g.persisted.screen_udid.as_deref());
+        let sleeping = g.missing.as_ref().filter(|m| m.link == Link::Wifi).map(|m| m.udid.as_str());
+        match crate::machine::pick_device(&udids, pinned.as_deref().or(sleeping), current) {
+            Some(i) => Next::Online(g.connected[i].clone()),
+            None => Next::Offline,
+        }
+    }
+
     /// Read identity on attachment; lockdown can return partial metadata until the device is trusted.
-    pub(crate) async fn note_connected(&self, g: &mut Inner, devices: Vec<UsbDevice>) {
-        g.infos.retain(|udid, _| devices.iter().any(|d| d.udid == *udid));
+    pub(crate) async fn note_connected(&self, g: &mut Inner, endpoints: Vec<Endpoint>) {
+        let (mut devices, mut links) = merge_endpoints(endpoints, &g.persisted.wifi_udids, &g.persisted.wifi_blocked);
+        let mut failed = Vec::new();
+        // An advertisement can disappear briefly while its authenticated session stays usable.
+        let wireless = g.device.as_ref().filter(|d| d.link() == Link::Wifi);
+        g.infos.retain(|udid, _| wireless.is_some_and(|d| d.udid == *udid) || devices.iter().any(|d| d.udid == *udid));
         for d in &devices {
-            if !g.connected.contains(d) {
+            if !g.connected.contains(d) && !wireless.is_some_and(|active| active.is_endpoint(d)) {
                 g.infos.remove(&d.udid);
             }
             let cached = g.infos.entry(d.udid.clone()).or_default();
-            cached.refresh(Instant::now(), async { Device::from_usb(d).info().await.ok() }).await;
+            let device = Device::from_endpoint(d);
+            cached.refresh(Instant::now(), async { device.info().await.ok() }).await;
+            if device.link() == Link::Wifi && device.identity_failed() {
+                failed.push(d.udid.clone());
+            }
         }
+        for udid in failed {
+            self.block_wifi(g, &udid).await;
+            devices.retain(|e| e.udid != udid);
+            links.remove(&udid);
+        }
+        g.links = links;
         g.connected = devices;
+    }
+
+    pub(crate) fn link_description(&self, g: &Inner, udid: &str) -> &'static str {
+        g.connected
+            .iter()
+            .find(|e| e.udid == udid)
+            .map(|e| link_label(e.link, g.links.get(udid).map(Vec::as_slice).unwrap_or_default()))
+            .unwrap_or(ictl_l10n::tr!("离线", "offline"))
+    }
+
+    pub(crate) fn listed_devices(&self, g: &Inner) -> Vec<crate::protocol::ListedDevice> {
+        self.connected_infos(g)
+            .into_iter()
+            .map(|i| crate::protocol::ListedDevice {
+                links: g
+                    .links
+                    .get(&i.udid)
+                    .into_iter()
+                    .flatten()
+                    .map(|l| {
+                        match l {
+                            Link::Usb => "usb",
+                            Link::Wifi => "wifi",
+                        }
+                        .into()
+                    })
+                    .collect(),
+                udid: i.udid,
+                name: i.name,
+            })
+            .collect()
     }
 
     pub(crate) fn list_devices_text(&self, g: &Inner) -> String {
@@ -94,9 +222,9 @@ impl Daemon {
         if infos.is_empty() {
             return match self.pinned(g) {
                 Some(p) => {
-                    ictl_l10n::trf!("USB 上没有接着设备(选定的是 {p})", "No device connected over USB (selected: {p})")
+                    ictl_l10n::trf!("没有连接设备(选定的是 {p})", "No device connected (selected: {p})")
                 }
-                None => ictl_l10n::tr!("USB 上没有接着设备", "No device connected over USB").into(),
+                None => ictl_l10n::tr!("没有接着设备", "No device connected").into(),
             };
         }
         let current = g.device.as_ref().map(|d| d.udid.as_str());
@@ -122,9 +250,10 @@ impl Daemon {
                 ictl_l10n::tr!("没设", "not set")
             };
             lines.push(ictl_l10n::trf!(
-                "{mark}{} 自动解锁密码{pin}",
-                "{mark}{} auto-unlock passcode {pin}",
-                device_label(i)
+                "{mark}{} · {} 自动解锁密码{pin}",
+                "{mark}{} · {} auto-unlock passcode {pin}",
+                device_label(i),
+                self.link_description(g, &i.udid)
             ));
         }
         if self.cfg.udid.is_none() && infos.len() > 1 {
@@ -141,7 +270,7 @@ impl Daemon {
 
     /// 改为控制 `query` 指的那台（UDID、设备名或 `auto`），选定的写进 state.json，重启后还记得
     pub(crate) async fn select_device(&self, g: &mut Inner, query: &str) -> crate::error::Result<String> {
-        if let Ok(d) = ictl_device::list_devices().await {
+        if let Ok(d) = ictl_device::list_endpoints().await {
             self.note_connected(g, d).await;
         }
         let q = query.trim();
@@ -152,6 +281,7 @@ impl Daemon {
                     "IPHONE_UDID pins {u}; to go back to automatic, remove it from ~/.config/iphone-control/env and restart the daemon"
                 ).into());
             }
+            g.missing = None;
             g.persisted.selected_udid = None;
             g.persisted.save(&self.cfg.state_file());
             return Ok(match g.info.as_ref().filter(|_| g.device.is_some()) {
@@ -181,13 +311,13 @@ impl Daemon {
                 "Already controlling {label}; it stays selected from now on"
             ));
         }
-        let usb = g
+        let endpoint = g
             .connected
             .iter()
             .find(|d| d.udid == target.udid)
             .cloned()
             .ok_or(ictl_l10n::tr!("设备刚刚断开了", "the device just disconnected"))?;
-        self.online(g, &usb).await;
+        self.online(g, &endpoint).await;
         let pin = if self.cfg.passcode_file_for(&target.udid).is_file() {
             ""
         } else {
@@ -212,6 +342,89 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn endpoint(udid: &str, device_id: u32, link: Link) -> Endpoint {
+        Endpoint { udid: udid.into(), device_id, link, network_address: None }
+    }
+
+    #[test]
+    fn only_enabled_network_endpoints_are_merged_with_usb() {
+        let usb = endpoint("A", 3, Link::Usb);
+        let wifi = endpoint("A", 8, Link::Wifi);
+        let other = endpoint("B", 2, Link::Wifi);
+        let enabled = BTreeSet::from(["A".into()]);
+        for all in [vec![wifi.clone(), other.clone(), usb.clone()], vec![usb.clone(), wifi.clone(), other]] {
+            let (visible, links) = merge_endpoints(all, &enabled, &BTreeSet::new());
+            assert_eq!(visible.as_slice(), std::slice::from_ref(&usb));
+            assert_eq!(links.len(), 1);
+            assert_eq!(links["A"].len(), 2);
+        }
+        let (blocked, _) = merge_endpoints(vec![wifi], &enabled, &enabled);
+        assert!(blocked.is_empty());
+    }
+
+    #[tokio::test]
+    async fn handoff_waits_for_the_same_phone_and_prefers_usb_on_return() {
+        let (d, dir) = crate::core::tests::test_daemon("wifi-handoff");
+        let mut g = d.inner.lock().await;
+        let now = Instant::now();
+        let usb = endpoint("A", 1, Link::Usb);
+        let wifi = endpoint("A", 9, Link::Wifi);
+        let other = endpoint("B", 2, Link::Usb);
+        g.device = Some(Device::from_endpoint(&usb));
+        g.persisted.wifi_udids.insert("A".into());
+        g.connected = vec![other.clone()];
+        assert_eq!(d.next_connection(&mut g, now), Next::Waiting);
+        // Another phone is on USB throughout.
+        assert_eq!(d.next_connection(&mut g, now + d.cfg.wifi_handoff), Next::Online(other.clone()));
+        g.connected.push(wifi.clone());
+        assert_eq!(d.next_connection(&mut g, now), Next::Online(wifi.clone()));
+        g.device = Some(Device::from_endpoint(&wifi));
+        g.missing = None;
+        g.connected = vec![other.clone(), usb.clone()];
+        assert_eq!(d.next_connection(&mut g, now), Next::Online(usb));
+        g.connected = vec![other];
+        assert_eq!(d.next_connection(&mut g, now), Next::Waiting);
+        assert_eq!(d.next_connection(&mut g, now + crate::core::TICK * 3), Next::Offline);
+        d.offline(&mut g).await;
+        assert_eq!(d.next_connection(&mut g, now + crate::core::TICK * 4), Next::Offline);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_brief_wireless_dropout_preserves_metadata_for_the_same_endpoint() {
+        let (d, dir) = crate::core::tests::test_daemon("wifi-sleep-cache");
+        let mut g = d.inner.lock().await;
+        let ep = Endpoint { network_address: Some("[::1]:0".parse().unwrap()), ..endpoint("A", 9, Link::Wifi) };
+        g.persisted.wifi_udids.insert(ep.udid.clone());
+        g.device = Some(Device::from_endpoint(&ep));
+        g.connected = vec![ep.clone()];
+        let info = DeviceInfo {
+            udid: ep.udid.clone(),
+            name: "Work phone".into(),
+            product_type: "iPhone".into(),
+            product_version: "27".into(),
+        };
+        g.infos.insert(ep.udid.clone(), CachedInfo { value: Some(info), retry_at: None });
+        d.note_connected(&mut g, vec![]).await;
+        assert!(g.connected.is_empty());
+        d.note_connected(&mut g, vec![ep]).await;
+        assert_eq!(g.infos["A"].value.as_ref().unwrap().name, "Work phone");
+        assert!(g.infos["A"].retry_at.is_none(), "the cached identity required no lockdown probe");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn old_state_grants_no_network_access_and_an_offline_grant_can_be_revoked() {
+        let (d, dir) = crate::core::tests::test_daemon("wifi-revoke");
+        let old: crate::core::Persisted = serde_json::from_str("{}").unwrap();
+        assert!(old.wifi_udids.is_empty() && old.wifi_blocked.is_empty());
+        let mut g = d.inner.lock().await;
+        g.persisted.wifi_udids.insert("offline".into());
+        d.configure_wifi(&mut g, Some("OFFLINE"), false).await.unwrap();
+        assert!(!crate::core::Persisted::load(&d.cfg.state_file()).wifi_udids.contains("offline"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn dev(udid: &str, name: &str) -> DeviceInfo {
         DeviceInfo {

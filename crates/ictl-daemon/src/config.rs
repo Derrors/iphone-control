@@ -25,6 +25,7 @@ pub struct Config {
     pub session_check: Duration,
     /// 0 表示不提醒
     pub offline_alert: Duration,
+    pub wifi_handoff: Duration,
     pub notify: NotifyConfig,
     /// iOS 27 及以上怎么控制（`ICTL_IOS_BACKEND`）
     pub ios_backend: IosBackend,
@@ -120,6 +121,7 @@ impl Config {
             resign_min: Duration::from_secs(env_num(crate::protocol::env::RESIGN_MIN_DAYS, 2u64) * 86400),
             resign_check: Duration::from_secs(env_num(crate::protocol::env::RESIGN_CHECK_HOURS, 6u64) * 3600),
             session_check: Duration::from_secs(24 * 3600),
+            wifi_handoff: Duration::from_secs(env_num(crate::protocol::env::WIFI_HANDOFF_SECS, 30u64)),
             offline_alert: Duration::from_secs(env_num(crate::protocol::env::OFFLINE_ALERT_MIN, 10u64) * 60),
             notify: NotifyConfig {
                 tg_bot_token: env(crate::protocol::env::TG_BOT_TOKEN),

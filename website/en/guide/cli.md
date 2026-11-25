@@ -110,7 +110,10 @@ See [Several Devices](./multi-device).
 
 | Command | What it does |
 |---|---|
-| `devices` | Lists devices on USB; marks the controlled one and whether it has an auto-unlock passcode |
+| `devices` | Lists USB and authorized Wi-Fi devices, their links and auto-unlock status |
+| `wifi` | Lists devices enabled for Wi-Fi control, including offline devices |
+| `wifi on [UDID or name]` | Enables control over the same Wi-Fi network. Connect the paired device over USB with Developer Mode enabled |
+| `wifi off [UDID or name]` | Revokes wireless access. Use the UDID when the phone is offline |
 | `select <UDID\|name\|auto>` | Control another device, remembered across restarts; `auto` goes back to automatic choice |
 
 ## Auto-unlock

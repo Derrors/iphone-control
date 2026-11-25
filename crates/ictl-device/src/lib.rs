@@ -15,6 +15,7 @@ pub mod apps;
 pub mod ax;
 mod coredevice;
 pub mod ddi;
+mod endpoint;
 pub mod hid;
 mod media;
 mod models;
@@ -45,6 +46,7 @@ use idevice::{
 };
 
 pub use apps::AppInfo;
+pub use endpoint::{Endpoint, Link, MuxEvent, MuxWatch, list_devices, list_endpoints, watch};
 pub use hid::{Button, HidSession};
 pub use media::{FULL_BITRATE, LOW_BANDWIDTH_BITRATE, ScreenFeed, ScreenFrame, hevc_codec};
 
@@ -100,6 +102,11 @@ pub enum DeviceError {
     NotConnected,
     #[error("{}", ictl_l10n::tr!("设备未配对，需要在手机上点「信任」", "Device not paired: tap “Trust” on the phone"))]
     NotPaired,
+    #[error("{}", ictl_l10n::tr!("手机身份校验失败，请插线确认配对", "Device identity verification failed. Connect via USB to verify pairing"))]
+    IdentityVerification,
+    #[error("{}", ictl_l10n::tr!("此操作需要 USB 连接", "This operation requires a USB connection"))]
+    UsbRequired,
+
     #[error("{}", ictl_l10n::tr!("手机上的「信任此电脑」弹窗还在等待确认", "The “Trust This Computer” prompt on the phone is still waiting for an answer"))]
     PairingPending,
     #[error("{}", ictl_l10n::tr!("用户在手机上拒绝了配对", "Pairing was declined on the phone"))]
@@ -153,6 +160,7 @@ impl From<IdeviceError> for DeviceError {
             // lockdown says PasswordProtected, mobile_image_mounter DeviceLocked
             IdeviceError::PasswordProtected | IdeviceError::DeviceLocked => Self::PasswordProtected,
             IdeviceError::DeviceNotFound => Self::NotConnected,
+            IdeviceError::DeviceIdentityVerification => Self::IdentityVerification,
             IdeviceError::InvalidHostID => Self::NotPaired,
             IdeviceError::PairingDialogResponsePending => Self::PairingPending,
             IdeviceError::UserDeniedPairing => Self::PairingDenied,
@@ -333,27 +341,12 @@ fn ioreg_has_ios_device(out: &str) -> bool {
     })
 }
 
-/// usbmuxd 看到的 USB 设备（不含网络设备）。usbmuxd 没在运行时返回错误。
-pub async fn list_devices() -> Result<Vec<UsbDevice>> {
-    limit(ictl_l10n::tr!("列出 usbmuxd 设备", "list usbmuxd devices"), QUERY, async {
-        // 不用 UsbmuxdConnection::default()：它固定连 /var/run/usbmuxd，不看 USBMUXD_SOCKET_ADDRESS
-        let mut mux = usbmuxd_addr().connect(0).await?;
-        Ok(mux
-            .get_devices()
-            .await?
-            .into_iter()
-            .filter(|d| matches!(d.connection_type, Connection::Usb))
-            .map(|d| UsbDevice { udid: d.udid, device_id: d.device_id })
-            .collect())
-    })
-    .await
-}
-
 /// 一台设备的句柄。只持有 usbmuxd provider，每次调用按需新建连接；隧道见 [`Device::open_tunnel`]。
 #[derive(Debug, Clone)]
 pub struct Device {
     pub udid: String,
     provider: Arc<UsbmuxdProvider>,
+    link: Link,
 }
 
 impl Device {
@@ -370,14 +363,29 @@ impl Device {
 
     /// 用 [`list_devices`] 列出的一项建句柄（不连 usbmuxd）
     pub fn from_usb(dev: &UsbDevice) -> Self {
+        Self::from_endpoint(&Endpoint {
+            udid: dev.udid.clone(),
+            device_id: dev.device_id,
+            link: Link::Usb,
+            network_address: None,
+        })
+    }
+
+    pub fn from_endpoint(dev: &Endpoint) -> Self {
         let provider = UsbmuxdProvider {
             addr: usbmuxd_addr(),
             tag: dev.device_id,
             udid: dev.udid.clone(),
             device_id: dev.device_id,
+            connection_type: match (dev.link, dev.network_address) {
+                (Link::Usb, _) => Connection::Usb,
+                (Link::Wifi, Some(addr)) => Connection::Network(addr),
+                (Link::Wifi, None) => Connection::Unknown("missing network address".into()),
+            },
+            network_session: Default::default(),
             label: LABEL.into(),
         };
-        Self { udid: dev.udid.clone(), provider: Arc::new(provider) }
+        Self { udid: dev.udid.clone(), provider: Arc::new(provider), link: dev.link }
     }
 
     /// usbmuxd 给这次连接分的编号。拔插、USB 重新枚举后会变（UDID 不变），旧编号的连接全部失效
@@ -387,12 +395,41 @@ impl Device {
 
     /// 是不是 `dev` 这一次连接：UDID 和 usbmuxd 编号都要相同
     pub fn is_connection(&self, dev: &UsbDevice) -> bool {
-        self.udid == dev.udid && self.device_id() == dev.device_id
+        self.link == Link::Usb && self.udid == dev.udid && self.device_id() == dev.device_id
     }
 
-    /// 给 XCTest、WDA 等需要自己建连接的组件用
-    pub fn provider(&self) -> Arc<dyn IdeviceProvider> {
-        self.provider.clone()
+    pub fn is_endpoint(&self, dev: &Endpoint) -> bool {
+        let network_address = match self.provider.connection_type {
+            Connection::Network(address) => Some(address),
+            _ => None,
+        };
+        self.link == dev.link
+            && self.udid == dev.udid
+            && self.device_id() == dev.device_id
+            && network_address == dev.network_address
+    }
+
+    pub fn link(&self) -> Link {
+        self.link
+    }
+
+    pub fn identity_failed(&self) -> bool {
+        self.provider.network_session.identity_failed()
+    }
+
+    /// Close the sockets held by this Wi-Fi attachment and reject work from all existing clones.
+    pub fn disconnect_wifi(&self) {
+        if self.link == Link::Wifi {
+            self.provider.network_session.disconnect();
+        }
+    }
+
+    /// Unwrapped usbmuxd sockets are allowed only for physically connected devices.
+    pub fn usb_provider(&self) -> Result<Arc<dyn IdeviceProvider>> {
+        if self.link != Link::Usb {
+            return Err(DeviceError::UsbRequired);
+        }
+        Ok(self.provider.clone())
     }
 
     /// usbmuxd 里有没有这台手机的配对记录。只有「没有记录」算 false；连不上 usbmuxd 等错误照常返回，
@@ -413,6 +450,7 @@ impl Device {
     /// 发起配对：手机上弹「信任此电脑」。用户还没点时返回 [`DeviceError::PairingPending`]，调用方应轮询重试。
     /// 成功后配对记录交给 usbmuxd 保存（Linux 上是 `/var/lib/lockdown`，macOS 上是 `/var/db/lockdown`）。
     pub async fn pair(&self, host_name: &str) -> Result<()> {
+        self.usb_provider()?;
         limit(ictl_l10n::tr!("配对", "pair"), Duration::from_secs(30), async {
             let mut mux = self.provider.addr.connect(0).await?;
             let buid = mux.get_buid().await?;
@@ -474,8 +512,36 @@ impl Device {
         limit(ictl_l10n::tr!("读设备信息", "read device info"), QUERY, self.info_inner()).await
     }
 
-    async fn info_inner(&self) -> Result<DeviceInfo> {
+    async fn paired_lockdown(&self) -> Result<LockdownClient> {
+        let pairing = self.provider.get_pairing_file().await?;
         let mut lockdown = LockdownClient::connect(&*self.provider).await?;
+        lockdown.start_session(&pairing).await?;
+        Ok(lockdown)
+    }
+
+    pub async fn wifi_connections(&self) -> Result<bool> {
+        limit("EnableWifiConnections", QUERY, async { read_wifi_connections(&mut self.paired_lockdown().await?).await })
+            .await
+    }
+
+    pub async fn set_wifi_connections(&self, enabled: bool) -> Result<()> {
+        self.usb_provider()?;
+        limit("EnableWifiConnections", QUERY, async {
+            let mut lockdown = self.paired_lockdown().await?;
+            lockdown.set_value("EnableWifiConnections", enabled.into(), Some(WIRELESS_LOCKDOWN)).await?;
+            if read_wifi_connections(&mut lockdown).await? != enabled {
+                return Err(DeviceError::Idevice("EnableWifiConnections readback did not match".into()));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn info_inner(&self) -> Result<DeviceInfo> {
+        let mut lockdown = match self.link {
+            Link::Wifi => self.paired_lockdown().await?,
+            Link::Usb => LockdownClient::connect(&*self.provider).await?,
+        };
         let mut get = async |key: &str| -> String {
             match lockdown.get_value(Some(key), None).await {
                 Ok(v) => v.as_string().map(str::to_owned).unwrap_or_default(),
@@ -523,6 +589,7 @@ impl Device {
 
     /// 让「设置 → 隐私与安全性」里出现开发者模式开关（打开仍需用户在手机上操作）
     pub async fn reveal_developer_mode(&self) -> Result<()> {
+        self.usb_provider()?;
         limit(ictl_l10n::tr!("显示开发者模式开关", "reveal the Developer Mode switch"), QUERY, async {
             Ok(AmfiClient::connect(&*self.provider).await?.reveal_developer_mode_option_in_ui().await?)
         })
@@ -531,11 +598,30 @@ impl Device {
 
     /// 建立 CoreDeviceProxy 用户态隧道并完成 RSD 握手。锁屏时报 [`DeviceError::PasswordProtected`]。
     pub async fn open_tunnel(&self) -> Result<Tunnel> {
+        self.finish_tunnel(CoreDeviceProxy::connect(&*self.provider)).await
+    }
+
+    /// Compare the default CDTunnel MTU against the production Wi-Fi cap on a test device.
+    #[cfg(feature = "debug-cmds")]
+    pub async fn open_tunnel_for_mtu_probe(&self, use_device_mtu: bool) -> Result<Tunnel> {
+        if use_device_mtu {
+            return self.finish_tunnel(CoreDeviceProxy::connect_with_device_mtu(&*self.provider)).await;
+        }
+        self.open_tunnel().await
+    }
+
+    async fn finish_tunnel(
+        &self,
+        connection: impl Future<Output = std::result::Result<CoreDeviceProxy, IdeviceError>>,
+    ) -> Result<Tunnel> {
         limit(ictl_l10n::tr!("建隧道", "open the tunnel"), Duration::from_secs(30), async {
-            let proxy = CoreDeviceProxy::connect(&*self.provider).await?;
+            let proxy = connection.await?;
             let rsd_port = proxy.tunnel_info().server_rsd_port;
             tracing::debug!("CoreDeviceProxy tunnel: MTU {}", proxy.tunnel_info().mtu);
             let mut adapter = proxy.create_software_tunnel()?.to_async_handle();
+            if !matches!(adapter.peer_ip(), std::net::IpAddr::V6(ip) if !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback() && ip.to_ipv4_mapped().is_none()) {
+                return Err(DeviceError::Idevice("invalid tunnel peer IPv6 address".into()));
+            }
             let stream = adapter.connect(rsd_port).await?;
             let handshake = RsdHandshake::new(stream).await?;
             Ok(Tunnel {
@@ -561,10 +647,26 @@ impl Device {
         .await
     }
 
+    /// The installed application's CFBundleVersion, queried directly from installation_proxy.
+    pub async fn installed_build(&self, bundle_id: &str) -> Result<Option<String>> {
+        limit(ictl_l10n::tr!("查 App 构建版本", "read the app build version"), QUERY, async {
+            let mut proxy = InstallationProxyClient::connect(&*self.provider).await?;
+            let apps = proxy.get_apps(Some("User"), Some(vec![bundle_id.to_owned()])).await?;
+            Ok(apps
+                .get(bundle_id)
+                .and_then(plist::Value::as_dictionary)
+                .and_then(|app| app.get("CFBundleVersion"))
+                .and_then(plist::Value::as_string)
+                .map(str::to_owned))
+        })
+        .await
+    }
+
     /// 经 usbmuxd 直连手机上的 TCP 端口（`iphone-control wda-bridge` 用）
     pub async fn connect_port(&self, port: u16) -> Result<Box<dyn idevice::ReadWrite>> {
+        let provider = self.usb_provider()?;
         let dev = limit(ictl_l10n::tr!("连接手机端口", "connect to a port on the phone"), QUERY, async {
-            Ok(self.provider.connect(port).await?)
+            Ok(provider.connect(port).await?)
         })
         .await?;
         dev.get_socket().ok_or_else(|| {
@@ -578,7 +680,8 @@ impl Device {
         // （重签和 iphone_install_app 撞上、两个会话同时安装）。排队等的时间不算进下面的时限
         let _one_at_a_time = INSTALLING.lock().await;
         // 含上传几十 MB 的包，USB 2 上也就一两分钟
-        limit(ictl_l10n::tr!("安装", "install"), Duration::from_secs(600), async {
+        let timeout = Duration::from_secs(if self.link == Link::Wifi { 1200 } else { 600 });
+        limit(ictl_l10n::tr!("安装", "install"), timeout, async {
             idevice::utils::installation::install_package(&*self.provider, package, None).await?;
             Ok(())
         })
@@ -642,6 +745,13 @@ impl Device {
     }
 }
 
+const WIRELESS_LOCKDOWN: &str = "com.apple.mobile.wireless_lockdown";
+
+async fn read_wifi_connections(lockdown: &mut LockdownClient) -> Result<bool> {
+    let value = lockdown.get_value(Some("EnableWifiConnections"), Some(WIRELESS_LOCKDOWN)).await?;
+    value.as_boolean().ok_or_else(|| DeviceError::Idevice("EnableWifiConnections is not a boolean".into()))
+}
+
 /// [`Tunnel::restore_pasteboard`] 的结果
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClipboardRestore {
@@ -695,7 +805,25 @@ pub struct Tunnel {
     screenshots: Option<ScreenCaptureServiceClient<Box<dyn idevice::ReadWrite>>>,
 }
 
+/// A TCP connector to the device side of one authenticated tunnel.
+#[derive(Debug, Clone)]
+pub struct TunnelConnector(AdapterHandle);
+
+impl TunnelConnector {
+    pub async fn connect(&self, port: u16) -> Result<Box<dyn idevice::ReadWrite>> {
+        limit("tunnel TCP", QUERY, async { Ok(Box::new(self.0.clone().connect(port).await?) as _) }).await
+    }
+}
+
 impl Tunnel {
+    pub fn server_address(&self) -> std::net::IpAddr {
+        self.adapter.peer_ip()
+    }
+
+    pub fn connector(&self) -> TunnelConnector {
+        TunnelConnector(self.adapter.clone())
+    }
+
     /// RSD 里是否提供某个服务（例如 iOS 27 的 `com.apple.coredevice.hid.universalhidservice`）
     pub fn has_service(&self, name: &str) -> bool {
         self.handshake.services.contains_key(name)
@@ -941,6 +1069,7 @@ impl Tunnel {
     pub async fn close(mut self) {
         self.close_ax().await;
         self.close_hid().await;
+        let _ = self.adapter.close().await;
     }
 }
 

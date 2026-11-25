@@ -103,7 +103,7 @@ impl Daemon {
         expect_udid: Option<String>,
         low_bandwidth: bool,
     ) {
-        let (feed, viewer) = match self.screen_feed(expect_udid.as_deref(), low_bandwidth).await {
+        let (feed, viewer, attachment) = match self.screen_feed(expect_udid.as_deref(), low_bandwidth).await {
             Ok(f) => f,
             Err(e) => {
                 let mut line = serde_json::to_string(&Response::error(e)).unwrap_or_default();
@@ -171,7 +171,7 @@ impl Daemon {
                         if reopened > REOPEN_TRIES {
                             return;
                         }
-                        let Some((f, sub)) = self.reopen_feed(&mut reader, expect_udid.as_deref(), low_bandwidth).await
+                        let Some((f, sub)) = self.reopen_feed(&mut reader, expect_udid.as_deref(), low_bandwidth, attachment).await
                         else {
                             return;
                         };
@@ -247,6 +247,9 @@ impl Daemon {
     /// The fresh interface rotation, if this poll could measure it.
     async fn current_rotation(&self) -> Option<u32> {
         let mut g = self.inner.try_lock().ok()?;
+        if g.handoff.is_some() {
+            return None;
+        }
         // The native stream can observe rotation between supervisor ticks. Publish the new view
         // and release any old contact before sending that rotation with the video.
         let (rotation, changed) = self.sample_display(&mut g, false).await;
@@ -268,6 +271,7 @@ impl Daemon {
         reader: &mut tokio::io::BufReader<OwnedReadHalf>,
         expect_udid: Option<&str>,
         low_bandwidth: bool,
+        attachment: Instant,
     ) -> Option<(ictl_device::ScreenFeed, tokio::sync::broadcast::Receiver<ictl_device::ScreenFrame>)> {
         // whoever closed it may go on with the device for a moment (the next digit of the passcode)
         let mut g = tokio::select! {
@@ -277,6 +281,9 @@ impl Daemon {
             } => g,
             () = page_gone(reader) => return None,
         };
+        if g.connected_at != attachment {
+            return None;
+        }
         let feed = self.open_feed(&mut g, expect_udid, low_bandwidth).await.ok()?;
         g.hid_used = Some(Instant::now());
         let frames = feed.subscribe()?;
@@ -289,7 +296,7 @@ impl Daemon {
         self: &Arc<Self>,
         expect_udid: Option<&str>,
         low_bandwidth: bool,
-    ) -> crate::error::Result<(ictl_device::ScreenFeed, Viewer)> {
+    ) -> crate::error::Result<(ictl_device::ScreenFeed, Viewer, Instant)> {
         let mut g = self.inner.lock().await;
         let g = &mut *g;
         let feed = self.open_feed(g, expect_udid, low_bandwidth).await?;
@@ -298,7 +305,7 @@ impl Daemon {
             g.low_bandwidth_viewers += 1;
         }
         g.hid_used = Some(Instant::now());
-        Ok((feed, Viewer(self.clone(), low_bandwidth)))
+        Ok((feed, Viewer(self.clone(), low_bandwidth), g.connected_at))
     }
 
     /// [`Self::screen_feed`] without counting the page
@@ -308,6 +315,9 @@ impl Daemon {
         expect_udid: Option<&str>,
         low_bandwidth: bool,
     ) -> crate::error::Result<ictl_device::ScreenFeed> {
+        if g.handoff.is_some() {
+            return Err(ictl_l10n::tr!("正在切换连接", "Switching connections").into());
+        }
         let udid =
             g.device.as_ref().map(|d| d.udid.clone()).ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         if expect_udid.is_some_and(|u| !u.eq_ignore_ascii_case(&udid)) {
@@ -396,7 +406,8 @@ mod tests {
         let (r, _w) = ours.into_split();
         let mut reader = tokio::io::BufReader::new(r);
         drop(page);
-        let reopened = tokio::time::timeout(Duration::from_secs(2), d.reopen_feed(&mut reader, None, false)).await;
+        let reopened =
+            tokio::time::timeout(Duration::from_secs(2), d.reopen_feed(&mut reader, None, false, Instant::now())).await;
         assert!(matches!(reopened, Ok(None)), "ended without the lock");
         drop(held);
         std::fs::remove_dir_all(dir).unwrap();

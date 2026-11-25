@@ -219,7 +219,16 @@ pub enum Request {
     },
     UnlockReset,
     /// 列出 USB 上接着的全部设备，标出正在控制哪台
-    ListDevices,
+    ListDevices {
+        /// Older clients cannot decode Data::Devices. Only send it when requested.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        links: bool,
+    },
+    Wifi {
+        udid: Option<String>,
+        on: bool,
+    },
+    WifiList,
     /// 改为控制另一台设备：`device` 是 UDID、设备名或 `auto`（取消选定，改回自动选）
     SelectDevice {
         device: String,
@@ -449,6 +458,9 @@ pub struct Outcome {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Data {
     Status(StatusData),
+    Devices {
+        devices: Vec<ListedDevice>,
+    },
     Elements {
         elements: Vec<ElementData>,
         /// Matches in the observed tree before the caller's limit. Older daemons do not report this.
@@ -472,6 +484,13 @@ pub enum Data {
     },
     /// Nothing was read: a [`BACKGROUND`] request gave way to an action
     Busy,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ListedDevice {
+    pub udid: String,
+    pub name: String,
+    pub links: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -643,6 +662,7 @@ impl Request {
             | Self::LaunchApp { .. }
             | Self::TerminateApp { .. }
             | Self::OpenUrl { .. }
+            | Self::Wifi { .. }
             | Self::SelectDevice { .. }
             | Self::InstallApp { .. }
             | Self::UninstallApp { .. }
@@ -661,7 +681,8 @@ impl Request {
             | Self::Doctor
             | Self::Resign { .. }
             | Self::UnlockReset
-            | Self::ListDevices
+            | Self::ListDevices { .. }
+            | Self::WifiList
             | Self::AppLogs { .. }
             | Self::CrashReports { .. }
             | Self::WebTargets
@@ -1239,6 +1260,16 @@ mod tests {
     }
 
     /// Data travels tagged by its type, and only when there is some
+    #[test]
+    fn old_list_devices_requests_only_receive_the_text_format() {
+        assert!(matches!(
+            serde_json::from_str::<Request>(r#"{"op":"list_devices"}"#).unwrap(),
+            Request::ListDevices { links: false }
+        ));
+        let v = serde_json::to_value(Request::ListDevices { links: true }).unwrap();
+        assert_eq!(v["links"], true);
+    }
+
     #[test]
     fn data_travels_with_the_text() {
         let status = Data::Status(StatusData {

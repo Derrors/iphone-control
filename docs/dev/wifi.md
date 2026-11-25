@@ -1,6 +1,8 @@
 # Wi-Fi 控制（设计）
 
-状态：设计，未实现。目标是手机和主机在同一个 Wi-Fi 下时，不接线也能控制手机；插上线时照旧走 USB，拔线、插线时自动换过去。相关：[架构](../architecture.md)、[关键决策](../decisions.md)（D3、D5、D10、D11、D17、D18）、[iOS 27 原生控制](ios27-native.md)、[WDA 依赖调研](wda-dependency-research.md)。
+状态：已接入 macOS 系统 usbmuxd 的 USB/Wi-Fi 切换、原生控制和 WDA 隧道传输。第 8 节列出的真机验收仍待执行。目标是手机和主机在同一个 Wi-Fi 下时，不接线也能控制手机；插上线时照旧走 USB，拔线、插线时自动换过去。相关：[架构](../architecture.md)、[关键决策](../decisions.md)（D3、D5、D10、D11、D17、D18）、[iOS 27 原生控制](ios27-native.md)、[WDA 依赖调研](wda-dependency-research.md)。
+
+实际使用时，先用 USB 完成配对并打开开发者模式，运行 `iphone-control wifi on`。拔线后用 `iphone-control status` 查看当前线路。再次插线将优先使用 USB。用 `iphone-control wifi off <UDID>` 可在手机离线时撤销授权。iOS 17～26 的无线控制使用项目默认下载的 WDA 16.15.3。已有的官方安装可先通过 USB 启动一次；无法确认两个监听器都支持绑定地址时，守护进程会拒绝在 Wi-Fi 上启动 WDA。
 
 ## 1. 范围
 
@@ -20,9 +22,9 @@
 
 不做：跨网段、经路由器或 VPN 连手机（手机只接受同一网段来的连接，发现也靠组播）；按 IP 地址直连没配对过的手机；第一次配对、打开开发者模式不用线（这两步手机只在 USB 上答应，第一版仍要接一次线）。
 
-## 2. 现状
+## 2. 实施前的基线
 
-代码里和 Wi-Fi 有关的事实：
+以下是制定方案时的代码行为，供理解后续改动。
 
 - **只认 USB**：`ictl_device::list_devices` 把 usbmuxd 列出的网络设备过滤掉（`crates/ictl-device/src/lib.rs`，`Connection::Usb`）。`Device` 只持有 `UsbmuxdProvider`，`is_connection` 比 UDID 和 usbmuxd 编号。
 - **连接换了会自动重建**：巡检发现同一个 UDID 的 usbmuxd 编号变了，就丢掉旧会话、按新编号重建（`supervise.rs` 的 `online`）。USB 和 Wi-Fi 的编号不同，所以换线在守护进程看来就是一次重新接入，这条路已经有了。
@@ -71,7 +73,7 @@ D3 的原则不变：**不让没认证的东西出现在局域网上**。Wi-Fi �
 3. **作用于所有连接**：lockdown、CoreDeviceProxy 以及其他所有走 lockdown TLS 的服务都经过同一个 `create_client_config`，没有「先查一次、后面裸连」的空档。USB 也一样校验，免得两条路行为不同。
 4. **失败**：不匹配时这次连接失败，状态显示「手机身份校验失败」，Wi-Fi 下停止尝试这台、推送通知，请用户插线确认配对；不自动重新配对。
 
-实现方式：在锁定的 idevice 提交上打一个最小补丁（`[patch.crates-io]` 指向带补丁的提交，同 D1 的做法），同时提交给上游，合入后改回上游提交。补丁必须带测试：错误公钥、篡改签名都被拒绝。
+当前实现通过 `[patch.crates-io]` 使用 `vendor/idevice`，基于锁定的上游提交 `89702099`。测试覆盖错误公钥和无效握手签名。后续可将补丁提交至上游，合入后恢复引用上游版本。
 
 **没合入这个补丁之前，Wi-Fi 控制不放出**（不做成「有风险但可以打开」的开关）：Wi-Fi 上会输入锁屏密码、粘贴文字，冒充的手机能拿到它们。
 
@@ -98,14 +100,19 @@ D3 的原则不变：**不让没认证的东西出现在局域网上**。Wi-Fi �
 pub enum Link { Usb, Wifi }
 
 /// usbmuxd 列出的一项：同一台手机 USB 和 Wi-Fi 各一项，编号不同
-pub struct Endpoint { pub udid: String, pub device_id: u32, pub link: Link }
+pub struct Endpoint {
+    pub udid: String,
+    pub device_id: u32,
+    pub link: Link,
+    pub network_address: Option<std::net::SocketAddr>,   // usbmuxd 提供，保留 IPv6 接口编号
+}
 
 pub async fn list_endpoints() -> Result<Vec<Endpoint>>;   // USB 和网络设备都列
 pub async fn list_devices() -> Result<Vec<UsbDevice>>;    // 不变：只列 USB，setup、配对、debug、doctor 的 USB 检查用
-pub fn watch() -> impl Stream<Item = MuxEvent>;           // usbmuxd Listen：接入、断开
+pub async fn watch() -> Result<MuxWatch>;                 // next().await 返回接入、断开或监听错误
 ```
 
-- `Device::from_endpoint`、`Device::link()`；`is_connection` 改为比 `Endpoint`（UDID + 编号，编号已经区分了线路）。
+- `Device::from_endpoint` 从发现记录创建连接。`link()` 返回线路，`is_endpoint()` 比较 UDID、编号、线路和地址。`is_connection()` 兼容已有 USB 调用方。
 - `Device::wifi_connections()` / `set_wifi_connections(bool)`：读写 lockdown 域 `com.apple.mobile.wireless_lockdown` 的 `EnableWifiConnections`，写完读回核对。
 - 隧道：Wi-Fi 上隧道的 MTU 不用手机报的值，限制到 1280（经 Wi-Fi 上传开发者镜像这类大块数据时，大 MTU 可能卡住；要真机确认，第 9 节）。
 - `connect_port` 只在 USB 上用（`wda-bridge`）；Wi-Fi 上要连手机端口一律经隧道（第二版）。
@@ -135,7 +142,7 @@ pub fn watch() -> impl Stream<Item = MuxEvent>;           // usbmuxd Listen：�
 
 - iOS 27 的画面本来就经守护进程（`ScreenStream`），Wi-Fi 上不用改。换线时守护进程结束旧的流，页面按现有逻辑重连，新流先发关键帧。
 - 换线期间（`handoff`）页面显示「正在换到 Wi-Fi / USB」，不发触摸：HID 的 `down` 在旧连接上、`move`/`up` 到了新连接上不成立。守护进程这边也拒绝：触摸序列记下开始时的连接编号，编号变了的 `move`/`up` 一律丢掉，页面重新按下。
-- 低版本 MJPEG 画面（`/stream`、本机编码的 `/video`）已改为向守护进程要（`MjpegStream`，`crates/ictl-daemon/src/mjpeg.rs`），viewer 不再自己连手机。第二版只剩守护进程这一侧：经隧道连 9100（现在经 USB）。
+- 低版本 MJPEG 画面（`/stream`、本机编码的 `/video`）已改为向守护进程要（`MjpegStream`，`crates/ictl-daemon/src/mjpeg.rs`），viewer 不再自己连手机。守护进程在 USB 上通过 usbmuxd 连接 9100，在 Wi-Fi 上通过 WDA 当前使用的已配对隧道连接 9100。
 
 ### 5.5 iOS 17～26（第二版）
 
@@ -161,7 +168,7 @@ pub fn watch() -> impl Stream<Item = MuxEvent>;           // usbmuxd Listen：�
 
 ### 8.0 真机探针（`debug wifi`，feature `debug-cmds`）
 
-不改守护进程，先回答第 9 节的问题。手机：iPhone 15 Pro Max（iOS 27.x）、iPhone 18 Pro Max（iOS 27.2.x）、iPad mini 5（iPadOS 26.7.x）；主机：macOS 27。记录：
+用 `cargo run -p iphone-control --features debug-cmds -- debug wifi --help` 查看探针参数。仅运行 `debug wifi` 会列出端点。指定已配对的 `--udid` 和 `--link usb|wifi` 可测试选定线路。真机验收矩阵包含iPhone 15 Pro Max（iOS 27.x）、iPhone 18 Pro Max（iOS 27.2.x）、iPad mini 5（iPadOS 26.7.x）；主机：macOS 27。记录：
 
 1. `EnableWifiConnections` 能否经 USB lockdown 写入、立即生效。
 2. usbmuxd 列出网络项要多久；拔线后、插线后多久变化。

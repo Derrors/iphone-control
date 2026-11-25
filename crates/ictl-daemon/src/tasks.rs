@@ -136,8 +136,8 @@ pub enum Still {
 
 fn look_first() -> Response {
     refuse(ictl_l10n::tr!(
-        "用户刚才操作过手机，界面可能已经变了：先用 iphone_screenshot 或 iphone_list_elements 重新看一遍，再决定下一步",
-        "The user acted on the phone, so the screen may have changed: look again with iphone_screenshot or iphone_list_elements before the next step"
+        "手机界面可能已经变了：先用 iphone_screenshot 或 iphone_list_elements 重新看一遍，再决定下一步",
+        "The screen may have changed: look again with iphone_screenshot or iphone_list_elements before the next step"
     ))
 }
 
@@ -254,7 +254,9 @@ pub fn scope_check(req: &Request) -> Option<Check> {
         | Request::Doctor
         | Request::Resign { .. }
         | Request::UnlockReset
-        | Request::ListDevices
+        | Request::WifiList
+        | Request::Wifi { .. }
+        | Request::ListDevices { .. }
         | Request::AppLogs { .. }
         | Request::CrashReports { .. }
         | Request::WebTargets
@@ -894,6 +896,12 @@ impl Tasks {
                     "A task can't switch devices; keep using the current one"
                 )));
             }
+            if matches!(req, Request::Wifi { .. }) {
+                return Err(refuse(ictl_l10n::tr!(
+                    "Wi-Fi 授权由用户在主机上管理",
+                    "The user manages Wi-Fi access on the host"
+                )));
+            }
             let waited = task.wait_running(gone).await?;
             if acts(req) && task.lock().recheck {
                 return Err(look_first());
@@ -934,7 +942,7 @@ impl Tasks {
                 task.title
             )));
         }
-        if !acts(req) || matches!(req, Request::Touch { phase: TouchPhase::Up, .. }) {
+        if !acts(req) || matches!(req, Request::Wifi { on: false, .. } | Request::Touch { phase: TouchPhase::Up, .. }) {
             return Ok(Admission::Free);
         }
         let mut st = task.lock();
@@ -1044,6 +1052,12 @@ impl Tasks {
     }
 
     /// The daemon now controls `udid`: a task on another device can't go on
+    pub(crate) fn connection_changed(&self, udid: &str) {
+        if let Some(task) = self.active().filter(|t| t.udid.eq_ignore_ascii_case(udid)) {
+            task.lock().recheck = true;
+        }
+    }
+
     pub fn device_is(&self, udid: Option<&str>) {
         if let (Some(t), Some(u)) = (self.active(), udid)
             && !t.udid.eq_ignore_ascii_case(u)
@@ -1559,6 +1573,19 @@ mod tests {
             log.iter().filter(|e| e.event == "step" && e.data.get("ms").is_some()).map(|e| &e.data).collect();
         assert!(done[0].get("gesture").is_none(), "{}", done[0]);
         assert_eq!(done[1]["gesture"], json!({"kind": "tap", "x": 200.0, "y": 350.0}));
+    }
+
+    #[tokio::test]
+    async fn the_same_phone_on_a_new_connection_needs_a_fresh_observation() {
+        let ts = tasks();
+        let t = open(&ts);
+        let (prior, _) = admit(&ts, &tap(), Some(&t.token)).await.unwrap();
+        ts.connection_changed(PHONE);
+        assert!(t.is_active());
+        assert!(matches!(ts.still(&prior, &tap()), Still::Refused(_)));
+        assert!(admit(&ts, &tap(), Some(&t.token)).await.is_err());
+        t.observed();
+        assert!(admit(&ts, &tap(), Some(&t.token)).await.is_ok());
     }
 
     #[tokio::test]

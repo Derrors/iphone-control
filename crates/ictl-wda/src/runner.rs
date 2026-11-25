@@ -25,15 +25,15 @@ use crate::{Result, WdaClient, WdaError, is_automation_pin_error};
 
 pub const WDA_PORT: u16 = 8100;
 
-/// The address WDA listens on, given to it as `USE_IP`. Without it WDA listens on every interface of the phone: with
+/// The USB listener address, given to WDA as `USE_IP`. Without it WDA listens on every interface of the phone: with
 /// the phone on Wi-Fi anyone on the network reaches its HTTP server (8100, no authentication) and its MJPEG stream
 /// (9100). usbmuxd's connections arrive on the phone's loopback, so the host still reaches it. WDA 16.15.3 gives it
 /// to both servers (`FBWebServer`: the HTTP server's interface and the MJPEG socket's local endpoint)
 pub const WDA_BIND_IP: &str = "127.0.0.1";
 
 /// Environment WDA is launched with, in the background (`Tunnel::launch_in_background`) or by XCTest
-pub fn launch_env() -> Vec<(&'static str, &'static str)> {
-    vec![("USE_IP", WDA_BIND_IP)]
+pub fn launch_env(address: &str) -> [(&str, &str); 1] {
+    [("USE_IP", address)]
 }
 
 /// runner 等「Enable UI Automation」密码的时长是 60 秒（runner 自己的超时），多留 5 秒收它的报错
@@ -239,7 +239,7 @@ impl WdaRunner {
             ))
         })??;
         let env = cfg.runner_env.get_or_insert_with(plist::Dictionary::new);
-        for (k, v) in launch_env() {
+        for (k, v) in launch_env(WDA_BIND_IP) {
             env.insert(k.into(), v.into());
         }
 
@@ -331,11 +331,11 @@ impl WdaRunner {
     /// （testmanagerd 开始启用 automation mode 后迟迟没完成），像 [`Self::start`] 一样等满 runner 的 60 秒、
     /// 等不到报 [`WdaError::NeedsAutomationPin`]；没有就只能按超时报错
     pub async fn attach(
-        provider: Arc<dyn IdeviceProvider>,
+        transport: DeviceTransport,
         timeout: Duration,
         log: Option<LogStream>,
-    ) -> Result<(Self, WdaClient<DeviceTransport>)> {
-        let client = WdaClient::new(DeviceTransport::new(provider, WDA_PORT));
+    ) -> Result<(Self, WdaClient<DeviceTransport>, serde_json::Value)> {
+        let client = WdaClient::new(transport);
         let watching = log.is_some();
         let progress = Arc::new(Mutex::new(Progress::default()));
         let _watcher = log.map(|l| watch_automation(l, progress.clone()));
@@ -364,8 +364,10 @@ impl WdaRunner {
                     );
                 }
             }
-            if client.ready().await.unwrap_or(false) {
-                return Ok((Self { task: None }, client));
+            if let Ok(status) = client.status().await
+                && status["value"]["ready"] == true
+            {
+                return Ok((Self { task: None }, client, status));
             }
             if tokio::time::Instant::now() >= deadline {
                 if wait.is_some() {

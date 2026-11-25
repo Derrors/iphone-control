@@ -12,6 +12,10 @@ pub enum Event {
     NeedsAutomationPin,
     WdaRecovered,
     UnlockDisabled,
+    WifiIdentity(String),
+    WifiOffline {
+        minutes: u64,
+    },
     DeviceOffline {
         minutes: u64,
     },
@@ -64,7 +68,8 @@ impl Event {
             Self::NeedsAutomationPin => "pin",
             Self::WdaRecovered => "pin-recovered",
             Self::UnlockDisabled => "unlock",
-            Self::DeviceOffline { .. } => "offline",
+            Self::WifiIdentity(_) => "wifi-identity",
+            Self::WifiOffline { .. } | Self::DeviceOffline { .. } => "offline",
             Self::DeviceOnline { .. } => "online",
             Self::CertificateChanged { .. } => "cert",
         }
@@ -95,6 +100,8 @@ impl Event {
     pub fn title_body(&self, t: &Target) -> (String, String) {
         let (name, kind) = (&t.name, t.kind);
         match self {
+            Self::WifiIdentity(udid) => (ictl_l10n::tr!("Wi-Fi 连接已停用", "Wi-Fi connection blocked").into(), format!("{udid}: {}", crate::wifi::identity_message())),
+            Self::WifiOffline { minutes } => (ictl_l10n::trf!("{name} Wi-Fi 离线", "{name} offline on Wi-Fi"), ictl_l10n::trf!("已离线 {minutes} 分钟。可能锁屏休眠了，请唤醒或插线。", "Unreachable for {minutes} minutes. Wake the phone or reconnect USB.")),
             Self::ResignFailed(why) => (
                 ictl_l10n::trf!("{name} WDA 重签失败", "{name}: re-signing WDA failed"),
                 ictl_l10n::trf!("{why}\n描述文件过期后 WDA 将无法启动(截图/点击的 HID 路线不受影响)。\n排查: iphone-control doctor", "{why}\nOnce the provisioning profile expires WDA can't start (the HID path for screenshots/taps is not affected).\nTroubleshoot: iphone-control doctor"),
@@ -140,7 +147,10 @@ fn cooldown(e: &Event) -> Option<Duration> {
     match e {
         Event::ResignFailed(_) | Event::SessionExpired(_) => Some(Duration::from_secs(20 * 3600)),
         // 证书每换一次都要知道
-        Event::WdaRecovered | Event::DeviceOnline { .. } | Event::CertificateChanged { .. } => Some(Duration::ZERO),
+        Event::WifiIdentity(_)
+        | Event::WdaRecovered
+        | Event::DeviceOnline { .. }
+        | Event::CertificateChanged { .. } => Some(Duration::ZERO),
         _ => None,
     }
 }

@@ -22,6 +22,11 @@ impl<T: Transport> WdaClient<T> {
         }
     }
 
+    /// The viewer connects its picture stream over the same route as this client.
+    pub fn transport(&self) -> &T {
+        &self.transport
+    }
+
     pub(super) async fn call(&self, method: &str, path: &str, body: Option<Value>, timeout: Duration) -> Result<Value> {
         self.call_or_abandon(method, path, body, timeout, None).await
     }
@@ -216,7 +221,11 @@ impl<T: Transport> WdaClient<T> {
     }
 
     pub async fn ready(&self) -> Result<bool> {
-        Ok(self.call("GET", "/status", None, Duration::from_secs(5)).await?["value"]["ready"] == true)
+        Ok(self.status().await?["value"]["ready"] == true)
+    }
+
+    pub(crate) async fn status(&self) -> Result<Value> {
+        self.call("GET", "/status", None, Duration::from_secs(5)).await
     }
 
     /// WDA 还能不能经 XCTest 办事：问一次前台 App，限时 [`XCTEST_PROBE_TIMEOUT`]。

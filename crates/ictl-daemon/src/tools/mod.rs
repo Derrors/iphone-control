@@ -293,6 +293,22 @@ impl Daemon {
     /// The status for people and agents, and the same as data for programs (the control page)
     pub(crate) async fn status(&self, g: &mut Inner) -> (String, StatusData) {
         let mut daemon_line = ictl_l10n::trf!("守护进程: {}", "Daemon: {}", g.state.describe());
+        if let Some(issue) = self.connection_issue(g) {
+            daemon_line.push_str(&format!(" · {issue}"));
+        }
+        if let Some(link) = g.handoff {
+            return (
+                ictl_l10n::trf!("{daemon_line} · 正在换到 {link}", "{daemon_line} · Switching to {link}"),
+                StatusData::default(),
+            );
+        }
+        if let Some(d) = &g.device {
+            daemon_line.push_str(" · ");
+            daemon_line.push_str(crate::devices::link_label(
+                d.link(),
+                g.links.get(&d.udid).map(Vec::as_slice).unwrap_or_default(),
+            ));
+        }
         if let Some(l) = self.devices_line(g) {
             daemon_line = format!("{l}\n{daemon_line}");
         }

@@ -31,7 +31,9 @@ impl StoppedWda {
 
 /// Whether process `pid` in the phone's process list is WDA
 pub(crate) fn is_wda(procs: &[(u64, String)], pid: u64) -> bool {
-    procs.iter().any(|(p, path)| *p == pid && path.contains("WebDriverAgentRunner"))
+    procs.iter().any(|(p, path)| {
+        *p == pid && std::path::Path::new(path).ends_with("WebDriverAgentRunner-Runner.app/WebDriverAgentRunner-Runner")
+    })
 }
 
 /// Ends the WDA launched in the background earlier (`pid`) if it still runs: SIGKILL through AppService (DVT's
@@ -65,11 +67,16 @@ pub(crate) async fn stop(t: &mut Tunnel, pid: u64) -> StoppedWda {
 /// stays recorded; the daemon deals with it the next time it prepares that phone. By UDID
 pub async fn end_recorded(cfg: &Config) -> Vec<(String, StoppedWda)> {
     let path = cfg.state_file();
-    let recorded = Persisted::load(&path).detached_all();
+    let state = Persisted::load(&path);
+    let recorded = state.detached_all();
     if recorded.is_empty() {
         return Vec::new();
     }
-    let connected = ictl_device::list_devices().await.unwrap_or_default();
+    let (connected, _) = crate::devices::merge_endpoints(
+        ictl_device::list_endpoints().await.unwrap_or_default(),
+        &state.wifi_udids,
+        &state.wifi_blocked,
+    );
     // an update or a re-sign holding the phones: leave them to the daemon
     let _lease = match crate::maintenance::shared() {
         Ok(l) => l,
@@ -81,11 +88,11 @@ pub async fn end_recorded(cfg: &Config) -> Vec<(String, StoppedWda)> {
     };
     let mut out = Vec::new();
     for (udid, pid) in recorded {
-        let Some(usb) = connected.iter().find(|d| d.udid.eq_ignore_ascii_case(&udid)) else {
+        let Some(endpoint) = connected.iter().find(|d| d.udid.eq_ignore_ascii_case(&udid)) else {
             out.push((udid, StoppedWda::Failed(pid, ictl_l10n::tr!("没接着", "not connected").to_string())));
             continue;
         };
-        let s = match ictl_device::Device::from_usb(usb).open_tunnel().await {
+        let s = match ictl_device::Device::from_endpoint(endpoint).open_tunnel().await {
             Ok(mut t) => {
                 let s = stop(&mut t, pid).await;
                 t.close().await;
@@ -118,9 +125,11 @@ mod tests {
         let procs = vec![
             (10, "/private/var/containers/Bundle/Application/X/WebDriverAgentRunner-Runner.app/WebDriverAgentRunner-Runner".into()),
             (11, "/Applications/MobileSafari.app/MobileSafari".into()),
+            (13, "/Applications/WebDriverAgentRunner-Helper.app/Other".into()),
         ];
         assert!(is_wda(&procs, 10));
         assert!(!is_wda(&procs, 11), "another app");
         assert!(!is_wda(&procs, 12), "gone");
+        assert!(!is_wda(&procs, 13), "a similar name cannot identify a recycled pid");
     }
 }

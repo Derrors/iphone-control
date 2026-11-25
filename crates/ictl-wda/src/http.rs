@@ -1,10 +1,11 @@
 //! 发往 WDA 的极简 HTTP/1.1。
 //!
-//! WDA 直接经 usbmuxd 连手机上的端口，本机不监听任何端口（docs/decisions.md D3）。
+//! WDA is reached through USB or the paired CoreDevice tunnel. The host opens no listener (D3).
 //! idevice 自带的 `WdaClient` 不支持 `excluded_attributes`、appium settings、W3C actions 等，
 //! 所以这里自己发请求：每个请求一条新连接，读够一个完整响应（Content-Length / chunked 结束块）就关掉。
 
 use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,16 +27,53 @@ pub trait Transport: Send + Sync {
     ) -> impl Future<Output = std::io::Result<(u16, Vec<u8>)>> + Send;
 }
 
-/// 经 usbmuxd 直连手机上 WDA 端口
+/// The route selected for a WDA process. Readiness, commands and the viewer use the same endpoint.
 #[derive(Clone)]
 pub struct DeviceTransport {
-    provider: Arc<dyn IdeviceProvider>,
+    route: Route,
     port: u16,
 }
 
+#[derive(Clone)]
+enum Route {
+    Usb(Arc<dyn IdeviceProvider>),
+    Tunnel { connector: ictl_device::TunnelConnector, address: IpAddr },
+}
+
 impl DeviceTransport {
+    /// USB debug runners receive their device's USB provider directly.
     pub fn new(provider: Arc<dyn IdeviceProvider>, port: u16) -> Self {
-        Self { provider, port }
+        Self { route: Route::Usb(provider), port }
+    }
+
+    pub fn for_device(device: &ictl_device::Device, tunnel: &ictl_device::Tunnel) -> ictl_device::Result<Self> {
+        let route = match device.link() {
+            ictl_device::Link::Usb => Route::Usb(device.usb_provider()?),
+            ictl_device::Link::Wifi => {
+                Route::Tunnel { connector: tunnel.connector(), address: tunnel.server_address() }
+            }
+        };
+        Ok(Self { route, port: crate::runner::WDA_PORT })
+    }
+
+    pub fn bind_address(&self) -> IpAddr {
+        match &self.route {
+            Route::Usb(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Route::Tunnel { address, .. } => *address,
+        }
+    }
+
+    pub async fn connect_port(&self, port: u16) -> std::io::Result<Box<dyn idevice::ReadWrite>> {
+        let unavailable = |msg: String| std::io::Error::new(std::io::ErrorKind::NotConnected, msg);
+        match &self.route {
+            Route::Usb(provider) => provider
+                .connect(port)
+                .await
+                .map_err(|e| unavailable(e.to_string()))?
+                .get_socket()
+                .ok_or_else(|| unavailable(ictl_l10n::tr!("连接没有套接字", "the connection has no socket").into())),
+            Route::Tunnel { connector, .. } => connector.connect(port).await.map_err(|e| unavailable(e.to_string())),
+        }
     }
 }
 
@@ -99,21 +137,12 @@ impl DeviceTransport {
         timeout: Duration,
     ) -> std::io::Result<(u16, Vec<u8>)> {
         let req = build_request(method, path, body);
-        let idevice = tokio::time::timeout(CONNECT_TIMEOUT, self.provider.connect(self.port))
-            .await
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotConnected,
-                    ictl_l10n::tr!("连接 WDA 端口超时", "connecting to the WDA port timed out"),
-                )
-            })?
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotConnected, e.to_string()))?;
-        let mut sock = idevice.get_socket().ok_or_else(|| {
+        let mut sock = tokio::time::timeout(CONNECT_TIMEOUT, self.connect_port(self.port)).await.map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
-                ictl_l10n::tr!("连接没有套接字", "the connection has no socket"),
+                ictl_l10n::tr!("连接 WDA 端口超时", "connecting to the WDA port timed out"),
             )
-        })?;
+        })??;
         let mut written = false;
         let fut = async {
             // After writing starts, a failed write/flush isn't evidence that the phone didn't act.
@@ -295,6 +324,58 @@ fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug)]
+    struct Phone(tokio::sync::mpsc::UnboundedSender<(u16, tokio::io::DuplexStream)>);
+
+    impl IdeviceProvider for Phone {
+        fn connect(
+            &self,
+            port: u16,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<idevice::Idevice, idevice::IdeviceError>> + Send>> {
+            let (host, phone) = tokio::io::duplex(1024);
+            self.0.send((port, phone)).unwrap();
+            Box::pin(async move { Ok(idevice::Idevice::new(Box::new(host), "test")) })
+        }
+
+        fn label(&self) -> &str {
+            "test"
+        }
+
+        fn get_pairing_file(
+            &self,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<idevice::pairing_file::PairingFile, idevice::IdeviceError>> + Send>,
+        > {
+            unreachable!("WDA receives an established device route")
+        }
+    }
+
+    #[tokio::test]
+    async fn readiness_commands_and_picture_reuse_the_selected_transport() {
+        let (sender, mut connections) = tokio::sync::mpsc::unbounded_channel();
+        let transport = DeviceTransport::new(Arc::new(Phone(sender)), crate::runner::WDA_PORT);
+        let serve = tokio::spawn(async move {
+            for path in ["/status", "/wda/activeAppInfo"] {
+                let (port, mut socket) = connections.recv().await.unwrap();
+                assert_eq!(port, crate::runner::WDA_PORT);
+                let expected = build_request("GET", path, None);
+                let mut received = vec![0; expected.len()];
+                socket.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, expected);
+                let body = r#"{"value":{"ready":true}}"#;
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            let (port, _) = connections.recv().await.unwrap();
+            assert_eq!(port, crate::MJPEG_PORT);
+        });
+        let (_runner, client, _) =
+            crate::WdaRunner::attach(transport.clone(), Duration::from_secs(2), None).await.unwrap();
+        client.xctest_responsive().await.unwrap();
+        transport.connect_port(crate::MJPEG_PORT).await.unwrap();
+        serve.await.unwrap();
+    }
 
     #[test]
     fn failed_request_log_keeps_endpoint_and_time_without_query() {

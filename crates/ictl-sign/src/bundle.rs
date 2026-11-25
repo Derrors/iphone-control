@@ -66,6 +66,21 @@ impl Bundle {
         self.read_string("CFBundleName").or_else(|| self.read_string("CFBundleDisplayName"))
     }
 
+    /// InstallationProxy exposes the outer build number before the app is launched.
+    pub fn mark_wifi_build(&self, verified: bool) -> std::io::Result<()> {
+        let mut v = plist::Value::from_file(self.info_plist()).map_err(std::io::Error::other)?;
+        let Some(d) = v.as_dictionary_mut() else { return Ok(()) };
+        if verified {
+            d.insert("CFBundleVersion".into(), crate::ipa::WIFI_WDA_BUILD.into());
+        } else if d.get("CFBundleVersion").and_then(plist::Value::as_string) == Some(crate::ipa::WIFI_WDA_BUILD) {
+            // A supplied package's own version cannot confer the marker.
+            d.insert("CFBundleVersion".into(), "1".into());
+        } else {
+            return Ok(());
+        }
+        v.to_file_xml(self.info_plist()).map_err(std::io::Error::other)
+    }
+
     pub fn set_identifier(&self, id: &str) -> std::io::Result<()> {
         let mut v = plist::Value::from_file(self.info_plist()).map_err(std::io::Error::other)?;
         if let Some(d) = v.as_dictionary_mut() {
@@ -155,6 +170,17 @@ pub(crate) mod tests {
         let d = std::env::temp_dir().join(format!("ictl-sign-{name}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn only_an_identified_release_receives_the_wireless_build_marker() {
+        let root = std::env::temp_dir().join(format!("ictl-build-{}", uuid::Uuid::new_v4()));
+        let bundle = Bundle { dir: fake_wda(&root), kind: BundleType::App };
+        bundle.mark_wifi_build(true).unwrap();
+        assert_eq!(bundle.read_string("CFBundleVersion").as_deref(), Some(crate::ipa::WIFI_WDA_BUILD));
+        bundle.mark_wifi_build(false).unwrap();
+        assert_eq!(bundle.read_string("CFBundleVersion").as_deref(), Some("1"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

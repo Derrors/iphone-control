@@ -1,18 +1,15 @@
 //! WDA's MJPEG picture for the control page ([`protocol::Request::MjpegStream`], iOS 17–26).
 //!
-//! The viewer used to connect to the phone's port 9100 itself, the one place besides `wda-bridge` where something
-//! other than the daemon reached for the phone (D2), and one that only worked over USB. Now it asks the daemon, which
-//! finds the controlled phone, asks WDA for the stream and passes the answer on byte for byte: the viewer reads it
-//! exactly as it read the phone (`video::hub`, one stream per phone for all its pages). The phone's side closes with
-//! the page's.
-//!
-//! No device lock is taken: the stream doesn't touch what the lock protects (the tunnel, WDA's session), and a page
-//! shouldn't wait behind a long action to see the screen. The device is the one the published snapshot names.
+//! The viewer uses the route published when the controlled phone's WDA became ready. Switching the phone,
+//! link or WDA session ends any relay on the previous route, even when its socket is still usable.
+//! Opening a stream takes no device lock, so rendering can continue during a long command.
 
 use std::time::Duration;
 
+use ictl_wda::http::DeviceTransport;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::watch;
 
 use crate::core::Daemon;
 use crate::protocol::Response;
@@ -27,20 +24,29 @@ pub(crate) async fn stream(
     mut w: OwnedWriteHalf,
     expect_udid: Option<String>,
 ) {
-    let phone = match tokio::time::timeout(OPEN_TIMEOUT, open(d, expect_udid.as_deref())).await {
-        Ok(Ok(p)) => p,
-        Ok(Err(e)) => return answer(&mut w, Response::error(e)).await,
-        Err(_) => {
-            let e = ictl_l10n::tr!("连接 WDA 的画面端口超时", "Connecting to WDA's picture port timed out");
-            return answer(&mut w, Response::error(e)).await;
-        }
+    let mut routes = d.mjpeg_route.subscribe();
+    let transport = match selected(d, expect_udid.as_deref(), &mut routes) {
+        Ok(t) => t,
+        Err(e) => return answer(&mut w, Response::error(e)).await,
+    };
+    let phone = tokio::select! {
+        biased;
+        _ = routes.changed() => return answer(&mut w, Response::error(route_changed())).await,
+        opened = tokio::time::timeout(OPEN_TIMEOUT, open(&transport)) => match opened {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => return answer(&mut w, Response::error(e.to_string())).await,
+            Err(_) => {
+                let e = ictl_l10n::tr!("连接 WDA 的画面端口超时", "Connecting to WDA's picture port timed out");
+                return answer(&mut w, Response::error(e)).await;
+            }
+        },
     };
     let mut line = serde_json::to_string(&Response::text("streaming")).unwrap_or_default();
     line.push('\n');
     if w.write_all(line.as_bytes()).await.is_err() {
         return;
     }
-    relay(phone, reader, w).await;
+    relay(phone, reader, w, routes.changed()).await;
 }
 
 async fn answer(w: &mut OwnedWriteHalf, r: Response) {
@@ -49,15 +55,31 @@ async fn answer(w: &mut OwnedWriteHalf, r: Response) {
     let _ = w.write_all(line.as_bytes()).await;
 }
 
-/// The controlled phone's MJPEG stream, asked for: the device the page shows (`expect_udid`) or else none
-async fn open(d: &Daemon, expect_udid: Option<&str>) -> Result<impl AsyncRead + AsyncWrite + Unpin, String> {
+fn route_changed() -> &'static str {
+    ictl_l10n::tr!("正在控制的设备或连接变了", "The controlled device or connection changed")
+}
+
+fn selected(
+    d: &Daemon,
+    expect_udid: Option<&str>,
+    routes: &mut watch::Receiver<Option<(String, DeviceTransport)>>,
+) -> Result<DeviceTransport, String> {
     let udid = d.controlled_udid().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
     if expect_udid.is_some_and(|u| !u.eq_ignore_ascii_case(&udid)) {
-        return Err(ictl_l10n::tr!("正在控制的设备变了", "The controlled device changed").into());
+        return Err(route_changed().into());
     }
-    let device = ictl_device::Device::find(Some(&udid)).await.map_err(|e| e.to_string())?;
-    let mut phone = device.connect_port(ictl_wda::MJPEG_PORT).await.map_err(|e| e.to_string())?;
-    phone.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.map_err(|e| e.to_string())?;
+    let current = routes.borrow_and_update();
+    let (active, transport) = current.as_ref().ok_or(ictl_l10n::tr!("WDA 还未就绪", "WDA is not ready"))?;
+    if !udid.eq_ignore_ascii_case(active) {
+        return Err(route_changed().into());
+    }
+    Ok(transport.clone())
+}
+
+async fn open(transport: &DeviceTransport) -> std::io::Result<impl AsyncRead + AsyncWrite + Unpin> {
+    let mut phone = transport.connect_port(ictl_wda::MJPEG_PORT).await?;
+    phone.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await?;
+    phone.flush().await?;
     Ok(phone)
 }
 
@@ -67,9 +89,12 @@ async fn relay(
     phone: impl AsyncRead + AsyncWrite + Unpin,
     mut client_r: impl AsyncRead + Unpin,
     mut client_w: impl AsyncWrite + Unpin,
+    route_changed: impl Future<Output = Result<(), watch::error::RecvError>>,
 ) {
     let (mut from_phone, _to_phone) = tokio::io::split(phone);
     tokio::select! {
+        biased;
+        _ = route_changed => {}
         _ = tokio::io::copy(&mut from_phone, &mut client_w) => {}
         _ = async {
             let mut b = [0u8; 64];
@@ -89,7 +114,7 @@ mod tests {
         let (mut phone, phone_end) = tokio::io::duplex(1024);
         let (client, mut page) = tokio::io::duplex(1024);
         let (client_r, client_w) = tokio::io::split(client);
-        let relayed = tokio::spawn(relay(phone_end, client_r, client_w));
+        let relayed = tokio::spawn(relay(phone_end, client_r, client_w, std::future::pending()));
         let part = b"HTTP/1.1 200 OK\r\n\r\n--wda\r\nContent-Length: 4\r\n\r\n\xff\xd8\xff\xd9\r\n";
         phone.write_all(part).await.unwrap();
         let mut got = vec![0u8; part.len()];
@@ -100,14 +125,28 @@ mod tests {
         assert_eq!(phone.read(&mut [0]).await.unwrap(), 0, "the phone's side is closed");
     }
 
+    #[tokio::test]
+    async fn a_route_change_ends_a_still_stream_for_the_same_device() {
+        let (mut phone, phone_end) = tokio::io::duplex(64);
+        let (client, mut page) = tokio::io::duplex(64);
+        let (reader, writer) = tokio::io::split(client);
+        let (route, mut observed) = watch::channel(1);
+        let stream = tokio::spawn(async move { relay(phone_end, reader, writer, observed.changed()).await });
+        route.send_replace(2);
+        tokio::time::timeout(Duration::from_secs(1), stream).await.unwrap().unwrap();
+        assert_eq!(page.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(phone.read(&mut [0]).await.unwrap(), 0);
+    }
+
     /// Asked for a device the daemon doesn't control (the page hasn't noticed a switch): refused, nothing opened
     #[tokio::test]
     async fn another_device_than_the_controlled_one_is_refused() {
         let (d, dir) = crate::core::tests::test_daemon("mjpeg-other");
-        let e = open(&d, Some("phone")).await.err().unwrap();
+        let mut routes = d.mjpeg_route.subscribe();
+        let e = selected(&d, Some("phone"), &mut routes).err().unwrap();
         assert!(e.contains("not connected") || e.contains("未连接"), "{e}");
         d.fake_controlled("phone");
-        let e = open(&d, Some("tablet")).await.err().unwrap();
+        let e = selected(&d, Some("tablet"), &mut routes).err().unwrap();
         assert!(e.contains("changed") || e.contains("变了"), "{e}");
         std::fs::remove_dir_all(dir).unwrap();
     }

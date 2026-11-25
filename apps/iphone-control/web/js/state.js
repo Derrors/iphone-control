@@ -55,6 +55,7 @@ const S = {
   tasks: [], expanded: new Set(), seq: 0,
   login: null, readOnly: false,  // 登录用的令牌 {name, role}；只读令牌只能看
   udid: null, deviceName: '', switching: false, signing: false,  // 本页显示的设备：画面、操作、面板都跟着它
+  link: null, links: [], handoff: null, connectionIssue: '',
   agents: [], agent: null          // 本机可用的 AI（claude / codex）和选中的那个
 };
 const activeTask = () => S.tasks.find(t => ACTIVE.includes(t.status)) || null;

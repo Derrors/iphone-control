@@ -1974,15 +1974,21 @@ dependencies = [
 name = "ictl-device"
 version = "0.2.14"
 dependencies = [
+ "async-stream",
+ "futures-util",
  "ictl-ax",
  "ictl-l10n",
  "ictl-webinspector",
  "idevice",
  "plist",
+ "rcgen",
  "reqwest 0.13.5",
+ "rustls",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "uuid",
 ]
@@ -2027,6 +2033,7 @@ dependencies = [
  "plume_core",
  "plume_store",
  "rsa",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
  "tracing",
  "uuid",
@@ -2169,7 +2176,6 @@ checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 [[package]]
 name = "idevice"
 version = "0.1.68"
-source = "git+https://github.com/jkcoxson/idevice?rev=89702099f4d7552f704f93b4526756abda319ceb#89702099f4d7552f704f93b4526756abda319ceb"
 dependencies = [
  "async-stream",
  "async_zip",

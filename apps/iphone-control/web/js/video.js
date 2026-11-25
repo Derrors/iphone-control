@@ -59,6 +59,10 @@ function connect() {
   stageMsg.textContent = tr('正在连接画面…'); delete stageMsg.dataset.note; stageMsg.hidden = false;
   const next = live.cloneNode(false); next.removeAttribute('src'); next.hidden = false; next.style.visibility = 'hidden';
   live.replaceWith(next); live.removeAttribute('src'); live = next;
+  if (S.handoff) {
+    S.stream = 'error'; showStageNote(); renderFeed(); renderChips();
+    return; // pollInfo reconnects when the selected phone has a link again.
+  }
   if (!S.udid) { feedError(); return; }
   const q = 'udid=' + encodeURIComponent(S.udid) + '&feed=' + encodeURIComponent(feedId);
   const dev = S.deviceVideo && !V.noDevice;
@@ -191,6 +195,7 @@ function renderFeed() {
   const dot = $('#feed-dot'), txt = $('#feed-text');
   dot.className = 'feed-dot';
   if (S.mode === 'demo') { txt.textContent = tr('演示画面 · 本地模拟'); return; }
+  if (S.handoff) { dot.classList.add('wait'); txt.textContent = handoffLabel(S.handoff); return; }
   if (S.mode === 'detecting' || S.stream === 'connecting') { dot.classList.add('wait'); txt.textContent = tr('正在连接画面…'); return; }
   if (frame.hasAttribute('data-absent')) { dot.classList.add('wait'); txt.textContent = tr('等待设备连接'); return; }
   if (S.stream === 'error') { dot.classList.add('off'); txt.textContent = tr('画面断开 · 自动重试中'); return; }

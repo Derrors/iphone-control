@@ -5,23 +5,26 @@ function applyInfo(v) {
   if (S.readOnly) $('#readonly-note').textContent = `${tr('只读登录')}（${S.login.name}）${tr('：能看画面、设备状态和任务，不能操作手机，也不能开始、暂停或确认任务。')}`;
   S.video = v.video || null; S.deviceVideo = !!v.device_video;
   S.size = v.width > 0 && v.height > 0 ? { w: v.width, h: v.height } : null;
-  frame.toggleAttribute('data-absent', v.state === 'Absent' && !udid);
+  frame.toggleAttribute('data-absent', v.state === 'Absent' && !udid && !v.handoff && !v.connection_issue);
   const changed = S.udid !== udid, display = v.display || null;
-  if (changed || S.display?.id !== display?.id) {
-    cancelGestures();  // queue a release for the original device and view
+  const handoff = v.handoff || null, link = v.link || null;
+  const routeChanged = S.handoff !== handoff || S.link !== link;
+  if (changed || routeChanged || S.display?.id !== display?.id) {
+    cancelGestures(!routeChanged); // A previous contact cannot be released through a new connection.
     T.fails = 0;
     S.rtt = null; S.elements = []; S.elState = 'idle';
     highlight(null); marks.replaceChildren(); hoverDot = null;
-    if (changed) {
+    if (changed || routeChanged) {
       S.daemon = null; S.dstatus = null; S.apps = []; S.appsState = 'idle'; appNames.map = null; appNames.loading = false;
       T.warm = 0; V.noDevice = false; V.devRetries = 0;
     }
   }
-  const reconnect = feedId && (changed || S.display?.id !== display?.id);
+  const reconnect = feedId && (changed || routeChanged || S.display?.id !== display?.id);
   S.udid = udid; S.display = display;
+  S.link = link; S.links = v.links || []; S.handoff = handoff; S.connectionIssue = v.connection_issue || '';
   if (changed) { renderManual(); syncSend(); }
   S.family = v.family || 'unknown'; frame.dataset.kind = S.family; S.deviceName = v.device || '';
-  S.liveTouch = T.fails < 2 && !!v.live_touch;
+  S.liveTouch = !handoff && T.fails < 2 && !!v.live_touch;
   if (reconnect) {
     connect();
     loadDeviceState();
@@ -37,6 +40,8 @@ function signButton(label) {
 }
 /* 没有画面时，按守护进程的状态说清楚卡在哪、怎么办 */
 function stageNote() {
+  if (S.handoff) return esc(handoffLabel(S.handoff));
+  if (S.connectionIssue) return esc(S.connectionIssue);
   const d = S.daemon, name = d?.device?.name || S.deviceName || tr('设备');
   switch (d?.state || (frame.hasAttribute('data-absent') ? 'Absent' : null)) {
     case 'Absent': return '<span class="idle-heading">' + tr('未连接设备') + '</span>' + tr('用数据线连接 iPhone 或 iPad。');

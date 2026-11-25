@@ -11,7 +11,8 @@ impl Daemon {
         let mut fails = 0;
 
         out.push(ictl_l10n::tr!("== 设备连接", "== Device connection").into());
-        match ictl_device::list_devices().await {
+        let endpoints = ictl_device::list_endpoints().await;
+        match &endpoints {
             Ok(_) => out.push(ictl_l10n::tr!("✅ usbmuxd 在运行", "✅ usbmuxd is running").into()),
             Err(e) => {
                 out.push(ictl_l10n::trf!("❌ 连不上 usbmuxd：{e}\n     → {}", "❌ Can't reach usbmuxd: {e}\n     → {}",
@@ -27,11 +28,72 @@ impl Daemon {
         // 判断不了（不是 Linux/macOS）就不报，免得误报「没有设备」
         match ictl_device::host_ios_usb_present().await {
             Some(true) => out.push(ictl_l10n::tr!("✅ USB 上有 iPhone/iPad", "✅ An iPhone/iPad is on USB").into()),
+            Some(false) if g.device.as_ref().is_some_and(|d| d.link() == ictl_device::Link::Wifi) => {
+                out.push(ictl_l10n::tr!("当前通过 Wi-Fi 连接", "Connected over Wi-Fi").into());
+            }
             Some(false) => {
                 out.push(ictl_l10n::tr!("❌ USB 上没有 iPhone/iPad\n     → 插好数据线;用 USB-C 转接头的话换一根试试", "❌ No iPhone/iPad on USB\n     → check the data cable; if you use a USB-C adapter, try another cable").into());
                 fails += 1;
             }
             None => {}
+        }
+        if let Ok(eps) = &endpoints {
+            for udid in g.persisted.wifi_udids.clone() {
+                if g.persisted.wifi_blocked.contains(&udid) {
+                    out.push(format!("❌ {udid}: {}", crate::wifi::identity_message()));
+                    fails += 1;
+                    continue;
+                }
+                let network = eps.iter().find(|e| e.udid == udid && e.link == ictl_device::Link::Wifi);
+                if network.is_none() {
+                    out.push(ictl_l10n::trf!("⚠️ {udid}：usbmuxd 没列出 Wi-Fi 端点。唤醒手机并确认在同一 Wi-Fi；若持续缺失，可重启 usbmuxd。",
+                        "⚠️ {udid}: no Wi-Fi endpoint in usbmuxd. Wake the phone and check the Wi-Fi network. If it stays missing, restart usbmuxd."));
+                }
+                if let Some(ep) = network.or_else(|| eps.iter().find(|e| e.udid == udid)) {
+                    let d = ictl_device::Device::from_endpoint(ep);
+                    match d.wifi_connections().await {
+                        Ok(enabled) => {
+                            out.push(format!(
+                                "{} {udid} · {} · TLS ✓ · EnableWifiConnections={enabled}",
+                                if enabled { "✅" } else { "❌" },
+                                d.link()
+                            ));
+                            fails += usize::from(!enabled);
+                        }
+                        Err(e) => {
+                            if d.identity_failed() {
+                                self.block_wifi(g, &udid).await;
+                            }
+                            out.push(format!("❌ {udid} · {}: {e}", d.link()));
+                            fails += 1;
+                        }
+                    }
+                    if network.is_some() {
+                        let active =
+                            g.device.as_ref().is_some_and(|d| d.udid == udid && d.link() == ictl_device::Link::Wifi)
+                                && g.state == DeviceState::Ready
+                                && g.connected_at.elapsed() > Duration::from_secs(10);
+                        out.push(
+                            if active {
+                                ictl_l10n::tr!(
+                                    "✅ 无线控制会话仍在线（保活由 usbmuxd 管理）",
+                                    "✅ Wireless control session remains online (heartbeat managed by usbmuxd)"
+                                )
+                            } else {
+                                ictl_l10n::tr!(
+                                    "保活由 usbmuxd 管理；持续连接尚未验证",
+                                    "Heartbeat managed by usbmuxd; sustained connectivity not yet verified"
+                                )
+                            }
+                            .into(),
+                        );
+                    }
+                }
+            }
+        }
+        if g.missing.is_some() && g.handoff.is_some() {
+            out.push(ictl_l10n::tr!("正在等待手机重新连接", "Waiting for the phone to reconnect").into());
+            return out.join("\n");
         }
         match (&g.device, &g.info) {
             (Some(d), info) => {
@@ -257,13 +319,9 @@ impl Daemon {
         }
         match self.wda(g) {
             _ if native => {}
-            Some(w) if w.ready().await.unwrap_or(false) => out.push(
-                ictl_l10n::tr!(
-                    "✅ WDA 就绪（经 usbmuxd 直连；守护进程不监听端口，wda-bridge 运行时除外）",
-                    "✅ WDA ready (directly over usbmuxd; the daemon listens on no port, except while wda-bridge runs)"
-                )
-                .into(),
-            ),
+            Some(w) if w.ready().await.unwrap_or(false) => {
+                out.push(ictl_l10n::tr!("✅ WDA 就绪", "✅ WDA ready").into())
+            }
             _ => {
                 out.push(ictl_l10n::trf!("❌ WDA 不可用：{}", "❌ WDA unavailable: {}", g.state.describe()));
                 fails += 1;

@@ -142,7 +142,8 @@ async fn setup_inner(cli: &Cli, reconfigure: bool) -> anyhow::Result<()> {
         }
         5 => {
             daemon(cli, false).await?;
-            crate::device_setup(cli).await?;
+            let udid = crate::device_setup(cli).await?;
+            offer_wifi(cli, udid).await?;
         }
         6 => {
             daemon(cli, false).await?;
@@ -179,7 +180,7 @@ async fn full_with(cli: &Cli, force: bool) -> anyhow::Result<()> {
     daemon(cli, changed).await?;
 
     heading("手机", "Phone");
-    crate::device_setup(cli).await?;
+    let udid = crate::device_setup(cli).await?;
 
     heading("自动解锁（可选）", "Auto-unlock (optional)");
     passcode(cli, force).await?;
@@ -190,6 +191,7 @@ async fn full_with(cli: &Cli, force: bool) -> anyhow::Result<()> {
     heading("注册 MCP", "MCP registration");
     register_mcp(cli, force)?;
 
+    offer_wifi(cli, udid).await?;
     mark_done()?;
     heading("完成", "All set");
     println!(
@@ -206,6 +208,20 @@ async fn full_with(cli: &Cli, force: bool) -> anyhow::Result<()> {
             envfile::path().display()
         )
     );
+    Ok(())
+}
+
+async fn offer_wifi(cli: &Cli, udid: String) -> anyhow::Result<()> {
+    if crate::client::snapshot(&cli.socket).await?.persisted.wifi_udids.contains(&udid) {
+        return Ok(());
+    }
+    if ask_yes(
+        ictl_l10n::tr!("拔线后也想通过 Wi-Fi 控制这台设备吗？", "Control this device over Wi-Fi after unplugging it?"),
+        false,
+    )? {
+        crate::client::print_text(&cli.socket, ictl_daemon::protocol::Request::Wifi { udid: Some(udid), on: true })
+            .await?;
+    }
     Ok(())
 }
 

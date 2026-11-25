@@ -18,6 +18,31 @@ function handlers(names, context) {
 const noop = () => {};
 const common = { performance, tr: String, show: noop, renderFeed: noop, refreshStatusSoon: noop, feedEpoch: 1 };
 
+test('a same-phone handoff clears the old finger without releasing or replaying it over the new link', () => {
+  const S = { mode: 'live', udid: 'phone', link: 'usb', handoff: null, display: { id: 'old' }, stream: 'ok' };
+  const T = { q: [{ phase: 'move' }, { phase: 'up' }], gesture: 3, on: true, last: { x: 4, y: 5 } };
+  const switches = [];
+  const context = {
+    S, T, W: { on: true }, V: {}, down: { gesture: 3 }, appNames: {}, feedId: 'feed', hoverDot: null,
+    document: { documentElement: { toggleAttribute: noop } }, frame: { toggleAttribute: noop, dataset: {} },
+    marks: { replaceChildren: noop }, highlight: noop, hideHoverDot: noop, clearInterval, clearTimeout,
+    cancelAnimationFrame: noop, loadDeviceState: noop, connect() { switches.push(S.handoff || S.link); },
+    fingerUp() { assert.fail('old contact must never go through the new route'); },
+  };
+  const { applyInfo, dims } = handlers(['applyInfo', 'cancelGestures', 'dims'], context);
+  const base = { udid: 'phone', display: { id: 'old' }, live_touch: true };
+  applyInfo({ ...base, handoff: 'wifi' });
+  assert.equal(S.liveTouch, false);
+  assert.equal(dims(), null, 'old pixels cannot be tapped');
+  assert.equal(T.q.length, 0);
+  assert.equal(T.on, false);
+  assert.equal(context.down, null);
+  assert.equal(context.W.on, false);
+  applyInfo({ ...base, link: 'wifi', display: { id: 'new' } });
+  assert.deepEqual(switches, ['wifi', 'wifi'], 'pause and reconnect even though the UDID is unchanged');
+  assert.equal(S.liveTouch, true);
+});
+
 test('two rejected stale downs keep live touch available for the next gesture', async () => {
   for (const reply of [new Error('HTTP 409'), { ok: false }, { ok: false, retry_as_gesture: false }]) {
     const S = { liveTouch: true };
@@ -108,6 +133,11 @@ test('a named element can be tapped without a rendered frame and targets its dev
   geometry = { W: 390, H: 844 };
   await tapElement(0);
   assert.deepEqual(marks, [['tap', 'user', 15, 20]]);
+  S.handoff = 'wifi'; S.elState = 'ok'; renderElements();
+  assert.match(list.innerHTML, / disabled/);
+  const previous = requests.length;
+  await tapElement(0);
+  assert.equal(requests.length, previous, 'an old element cannot send a tap during handoff');
 });
 
 test('hovering keeps the HID session warm at most every 20 seconds', () => {

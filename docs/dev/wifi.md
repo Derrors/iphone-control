@@ -186,6 +186,7 @@ pub async fn watch() -> Result<MuxWatch>;                 // next().await 返回
 | 第一次拔线 | 以 usbmuxd 的 USB 项消失为起点，1.52 秒后守护进程报告正在换线，35.85 秒后报告离线。配置的等待窗口为 30 秒，状态在巡检时更新。期间 usbmuxd 没有列出这台手机的网络端点，尚未测到无线就绪或首帧。 |
 | 插回 USB | 从重新枚举到 USB 设备至守护进程报告就绪约 0.78 秒（每 250 毫秒采样）。拔线前建立的 MCP 会话再次成功读取界面。 |
 | 无线发现排查 | Finder 的「接入 Wi-Fi 时显示此 iPhone」起初未勾选，当时手机上已读到 `EnableWifiConnections=true`。在 Finder 勾选并应用后，两端 Wi-Fi 名称一致，但用各自 IPv4 掩码核对，地址分属不同子网。与配对记录匹配的 Bonjour 服务只出现在两个 USB 网络接口，Mac 的无线接口未发现该服务。 |
+| 启用 Finder 后再次拔线 | 15:44:17 守护进程报告连接中断，15:44:52 转为离线。至 15:45:21，usbmuxd 仍未列出目标端点。拔线后采样期间未发现无线 lockdown 的 Bonjour 服务。Xcode 仍识别这台已配对的设备，隧道状态为 `unavailable`。未进入无线 TLS 握手或读屏阶段。 |
 
 ### 8.1 安全前提（可以先发，和 Wi-Fi 无关）
 

@@ -116,6 +116,8 @@ See [Several Devices](./multi-device).
 | `wifi off [UDID or name]` | Revokes wireless access. Use the UDID when the phone is offline |
 | `select <UDID\|name\|auto>` | Control another device, remembered across restarts; `auto` goes back to automatic choice |
 
+If the device disappears after unplugging, reconnect it over USB. In Finder, open the iPhone's General tab, select “Show this iPhone when on Wi-Fi” and click Apply. Check this option even if `doctor` reads `EnableWifiConnections=true` from the phone. Corporate and guest networks can assign devices on the same Wi-Fi name to different subnets. Retry on a shared subnet that allows devices to reach each other.
+
 ## Auto-unlock
 
 See [Auto-unlock](./auto-unlock). `--device` takes a UDID or name, and the device must be connected; without it, the controlled device is used.

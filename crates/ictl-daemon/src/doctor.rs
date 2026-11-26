@@ -46,8 +46,18 @@ impl Daemon {
                 }
                 let network = eps.iter().find(|e| e.udid == udid && e.link == ictl_device::Link::Wifi);
                 if network.is_none() {
-                    out.push(ictl_l10n::trf!("⚠️ {udid}：usbmuxd 没列出 Wi-Fi 端点。唤醒手机并确认在同一 Wi-Fi；若持续缺失，可重启 usbmuxd。",
-                        "⚠️ {udid}: no Wi-Fi endpoint in usbmuxd. Wake the phone and check the Wi-Fi network. If it stays missing, restart usbmuxd."));
+                    out.push(ictl_l10n::trf!("⚠️ {udid}：usbmuxd 没列出 Wi-Fi 端点。唤醒手机，确认手机和主机在同一子网且允许互访。企业或访客 Wi-Fi 可能隔离设备。",
+                        "⚠️ {udid}: no Wi-Fi endpoint in usbmuxd. Wake the phone and check that it shares a subnet with the host and that devices can reach each other. Corporate or guest Wi-Fi may isolate devices."));
+                    if cfg!(target_os = "macos") {
+                        out.push(crate::wifi::finder_hint().into());
+                    }
+                    out.push(
+                        ictl_l10n::tr!(
+                            "若持续缺失，可重启 usbmuxd。",
+                            "If the endpoint is still missing, you can restart usbmuxd."
+                        )
+                        .into(),
+                    );
                 }
                 if let Some(ep) = network.or_else(|| eps.iter().find(|e| e.udid == udid)) {
                     let d = ictl_device::Device::from_endpoint(ep);

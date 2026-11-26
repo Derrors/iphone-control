@@ -116,6 +116,8 @@ Viewer 要用令牌登录（见下面的 `viewer`）。持有令牌的人（只�
 | `wifi off [UDID或设备名]` | 撤销此设备的无线授权。离线时可用 UDID 指定 |
 | `select <UDID\|设备名\|auto>` | 改为控制另一台，重启后还记得；`auto` 改回自动选 |
 
+如果拔线后设备消失，用 USB 接回，在 Finder 中打开这台 iPhone 的「通用」，勾选「接入 Wi-Fi 时显示此 iPhone」，然后点「应用」。即使 `doctor` 已读到手机上的 `EnableWifiConnections=true`，也请核对 Finder 里的选项。企业或访客 Wi-Fi 可能把同一网络名称下的设备分配到不同子网。可用允许设备互访的同一子网复测。
+
 ## 自动解锁
 
 见[自动解锁](./auto-unlock)。`--device` 接 UDID 或设备名，设备要接着；不给就是正在控制的那台。

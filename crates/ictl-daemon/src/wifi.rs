@@ -4,6 +4,13 @@ use ictl_device::{Device, Link};
 use crate::core::{Daemon, Inner};
 use crate::devices::resolve_device;
 
+pub(crate) fn finder_hint() -> &'static str {
+    ictl_l10n::tr!(
+        "拔线后若找不到手机，请用 USB 接回，在 Finder 的「通用」中勾选「接入 Wi-Fi 时显示此 iPhone」，然后点「应用」。",
+        "If the phone disappears after unplugging, reconnect USB. In Finder > General, select “Show this iPhone when on Wi-Fi” and click Apply."
+    )
+}
+
 pub(crate) fn identity_message() -> &'static str {
     ictl_l10n::tr!(
         "手机身份校验失败，请插线确认配对后运行 wifi on",
@@ -148,11 +155,13 @@ impl Daemon {
                     "Revoked Wi-Fi control for {udid}; disabling the switch on the phone failed: {e}"
                 ));
             }
+            return Ok(ictl_l10n::trf!("已关闭 {udid} 的 Wi-Fi 控制", "Disabled Wi-Fi control for {udid}"));
         }
-        Ok(if on {
-            ictl_l10n::trf!("已打开 {udid} 的 Wi-Fi 控制", "Enabled Wi-Fi control for {udid}")
-        } else {
-            ictl_l10n::trf!("已关闭 {udid} 的 Wi-Fi 控制", "Disabled Wi-Fi control for {udid}")
-        })
+        let mut message = ictl_l10n::trf!("已打开 {udid} 的 Wi-Fi 控制", "Enabled Wi-Fi control for {udid}");
+        if cfg!(target_os = "macos") {
+            message.push('\n');
+            message.push_str(finder_hint());
+        }
+        Ok(message)
     }
 }

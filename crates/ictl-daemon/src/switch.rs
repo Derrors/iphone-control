@@ -628,4 +628,44 @@ mod tests {
         })
         .await;
     }
+
+    /// The other device another instance holds: the device lines and the snapshot name that instance, and there is
+    /// nothing to offer switching to; once let go, it is offered again
+    #[tokio::test]
+    async fn a_device_held_elsewhere_is_named_and_not_offered() {
+        use ictl_l10n::{Lang, with_lang};
+        local(async {
+            let (d, dir) = controlling_a("held-elsewhere-named").await;
+            let Claim::Got(theirs) = try_claim(&d.cfg.devices_dir(), B, Holder::instance("ipad")).unwrap() else {
+                panic!("free")
+            };
+            let g = d.inner.lock().await;
+            d.publish(&g);
+            let line = with_lang(Lang::En, || d.devices_line(&g)).unwrap();
+            assert!(line.contains("controlled by the instance ipad") && !line.contains("select"), "{line}");
+            let listed = with_lang(Lang::En, || d.list_devices_text(&g));
+            assert!(listed.contains("controlled by the instance ipad") && !listed.contains("Switch"), "{listed}");
+            drop(g);
+            let snap = |r: crate::protocol::Response| match r {
+                crate::protocol::Response::Text { text, .. } => {
+                    serde_json::from_str::<crate::core::Snapshot>(&text).unwrap()
+                }
+                r => panic!("{r:?}"),
+            };
+            let s =
+                snap(d.handle(crate::protocol::Request::Daemon, std::time::Instant::now(), Default::default()).await);
+            assert_eq!(s.controlled_elsewhere.get(B).map(String::as_str), Some("ipad"));
+            assert!(!s.controlled_elsewhere.contains_key(A), "the device controlled here isn't elsewhere");
+            drop(theirs);
+            let s =
+                snap(d.handle(crate::protocol::Request::Daemon, std::time::Instant::now(), Default::default()).await);
+            assert!(s.controlled_elsewhere.is_empty(), "read when asked: let go is seen at once");
+            let g = d.inner.lock().await;
+            let line = with_lang(Lang::En, || d.devices_line(&g)).unwrap();
+            assert!(line.contains("select") && !line.contains("controlled by"), "{line}");
+            drop(g);
+            std::fs::remove_dir_all(dir).unwrap();
+        })
+        .await;
+    }
 }

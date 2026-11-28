@@ -279,20 +279,25 @@ impl Daemon {
     pub(crate) fn devices_line(&self, g: &Inner) -> Option<String> {
         let pinned = self.pinned(g);
         let current = g.device.as_ref().map(|d| d.udid.as_str());
-        let others: Vec<String> = self
+        // one another instance has can't be switched to: said so, as `devices` does
+        let others: Vec<(String, bool)> = self
             .connected_infos(g)
             .iter()
             .filter(|i| Some(i.udid.as_str()) != current)
-            // one another instance has can't be switched to: said so, as `devices` does
             .map(|i| match self.controlled_elsewhere(g, &i.udid) {
-                Some(n) => ictl_l10n::trf!(
-                    "{}(由实例 {n} 控制)",
-                    "{} (controlled by the instance {n})",
-                    crate::core::device_label(i)
+                Some(n) => (
+                    ictl_l10n::trf!(
+                        "{}(由实例 {n} 控制)",
+                        "{} (controlled by the instance {n})",
+                        crate::core::device_label(i)
+                    ),
+                    false,
                 ),
-                None => crate::core::device_label(i),
+                None => (crate::core::device_label(i), true),
             })
             .collect();
+        let free = others.iter().any(|(_, free)| *free);
+        let others: Vec<String> = others.into_iter().map(|(label, _)| label).collect();
         let how = match (&self.cfg.instance, &self.cfg.udid) {
             // a named instance's device is its registration's: it doesn't switch
             (Some(n), _) => ictl_l10n::trf!(
@@ -304,6 +309,8 @@ impl Daemon {
                 " (IPHONE_UDID pins the device; change ~/.config/iphone-control/env to switch)"
             )
             .into(),
+            // every other device another instance's: nothing to switch to
+            (None, None) if !free => String::new(),
             (None, None) => ictl_l10n::tr!(
                 ";用 iphone-control select 或 iphone_select_device 工具切换",
                 "; switch with iphone-control select or the iphone_select_device tool"

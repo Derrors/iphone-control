@@ -245,7 +245,10 @@ impl Daemon {
                 device_label(i)
             ));
         }
-        if self.cfg.udid.is_none() && infos.len() > 1 {
+        // nothing to switch to when every other device is another instance's
+        let free =
+            infos.iter().any(|i| Some(i.udid.as_str()) != current && self.controlled_elsewhere(g, &i.udid).is_none());
+        if self.cfg.udid.is_none() && infos.len() > 1 && free {
             lines.push(
                 ictl_l10n::tr!(
                     "切换:iphone-control select 或 iphone_select_device 工具(UDID 或设备名),auto 改回自动选",

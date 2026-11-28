@@ -137,6 +137,10 @@ pub struct Snapshot {
     /// for none (docs/dev/multi-instance-plan.md 5.3)
     #[serde(default)]
     pub task_opening: usize,
+    /// The other connected devices another instance controls now (UDID: that instance's name), read when the snapshot
+    /// is asked for; older daemons don't say
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub controlled_elsewhere: std::collections::BTreeMap<String, String>,
 }
 
 /// Which daemon this is (docs/dev/multi-instance-plan.md 3.2, 4.4): reported by the daemon itself, so a command never
@@ -572,6 +576,7 @@ impl Daemon {
             log_tail: Vec::new(),
             instance: None,
             task_opening: 0,
+            controlled_elsewhere: Default::default(),
         };
         let (snap, _) = watch::channel(first);
         let tasks = crate::tasks::Tasks::load(Some(cfg.data_dir.join("tasks")));
@@ -815,6 +820,7 @@ impl Daemon {
             log_tail: Vec::new(),
             instance: None,
             task_opening: 0,
+            controlled_elsewhere: Default::default(),
         });
     }
 

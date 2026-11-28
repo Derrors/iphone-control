@@ -23,12 +23,25 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
         );
     }
     let current = s.device.as_ref().map(|d| d.udid.as_str());
-    let others: Vec<String> =
-        s.devices.iter().filter(|d| Some(d.udid.as_str()) != current).map(ictl_daemon::core::device_label).collect();
+    let others: Vec<String> = s
+        .devices
+        .iter()
+        .filter(|d| Some(d.udid.as_str()) != current)
+        .map(|d| {
+            let label = ictl_daemon::core::device_label(d);
+            match s.controlled_elsewhere.get(&d.udid) {
+                Some(n) => ictl_l10n::trf!("{label}（由实例 {n} 控制）", "{label} (controlled by the instance {n})"),
+                None => label,
+            }
+        })
+        .collect();
     if !others.is_empty() {
         let others = others.join(ictl_l10n::tr!("、", ", "));
-        // pinned by IPHONE_UDID (a named instance always is): select can't switch; devices says who has them
-        let line = if s.pinned_by_env {
+        // pinned by IPHONE_UDID (a named instance always is), or every other device another instance's: select can't
+        // switch to any of them
+        let free =
+            s.devices.iter().any(|d| Some(d.udid.as_str()) != current && !s.controlled_elsewhere.contains_key(&d.udid));
+        let line = if s.pinned_by_env || !free {
             ictl_l10n::trf!(
                 "另外接着  {others}（iphone-control devices 查看）",
                 "Also on   {others} (see iphone-control devices)"

@@ -188,6 +188,8 @@ pub async fn watch() -> Result<MuxWatch>;                 // next().await 返回
 | 无线发现排查 | Finder 的「接入 Wi-Fi 时显示此 iPhone」起初未勾选，当时手机上已读到 `EnableWifiConnections=true`。在 Finder 勾选并应用后，两端 Wi-Fi 名称一致，但用各自 IPv4 掩码核对，地址分属不同子网。与配对记录匹配的 Bonjour 服务只出现在两个 USB 网络接口，Mac 的无线接口未发现该服务。 |
 | 启用 Finder 后再次拔线 | 15:44:17 守护进程报告连接中断，15:44:52 转为离线。至 15:45:21，usbmuxd 仍未列出目标端点。拔线后采样期间未发现无线 lockdown 的 Bonjour 服务。Xcode 仍识别这台已配对的设备，隧道状态为 `unavailable`。未进入无线 TLS 握手或读屏阶段。 |
 
+2026-11-28 在同一台 iPhone 14（iOS 27.0.1）上复测。usbmuxd 只列出目标手机的网络端点，配对 TLS 和 CoreDeviceProxy/RSD 隧道建立成功。以 1280 MTU 实测，从发起截图到收到 PNG 耗时 1.12 秒；同一条隧道空闲 20 秒后再次截图耗时 0.66 秒。原生 AX 读取成功。调试探针单次请求 HEVC 关键帧时出现 15 秒超时，使用与控制台相同的周期性请求方式后，约 1.69 秒收到 72,608 字节的关键帧。本次使用设备层探针，WDA、MCP 换线和点击仍待独立真机验证。
+
 ### 8.1 安全前提（可以先发，和 Wi-Fi 无关）
 
 - idevice TLS 校验补丁 + 测试；USB 全部回归通过。

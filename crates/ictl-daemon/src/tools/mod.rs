@@ -283,18 +283,32 @@ impl Daemon {
             .connected_infos(g)
             .iter()
             .filter(|i| Some(i.udid.as_str()) != current)
-            .map(crate::core::device_label)
+            // one another instance has can't be switched to: said so, as `devices` does
+            .map(|i| match self.controlled_elsewhere(g, &i.udid) {
+                Some(n) => ictl_l10n::trf!(
+                    "{}(由实例 {n} 控制)",
+                    "{} (controlled by the instance {n})",
+                    crate::core::device_label(i)
+                ),
+                None => crate::core::device_label(i),
+            })
             .collect();
-        let how = if self.cfg.udid.is_some() {
-            ictl_l10n::tr!(
+        let how = match (&self.cfg.instance, &self.cfg.udid) {
+            // a named instance's device is its registration's: it doesn't switch
+            (Some(n), _) => ictl_l10n::trf!(
+                "(实例 {n} 只控制登记给它的这台)",
+                " (the instance {n} controls only the device registered for it)"
+            ),
+            (None, Some(_)) => ictl_l10n::tr!(
                 "(IPHONE_UDID 固定了设备,要换先改 ~/.config/iphone-control/env)",
                 " (IPHONE_UDID pins the device; change ~/.config/iphone-control/env to switch)"
             )
-        } else {
-            ictl_l10n::tr!(
+            .into(),
+            (None, None) => ictl_l10n::tr!(
                 ";用 iphone-control select 或 iphone_select_device 工具切换",
                 "; switch with iphone-control select or the iphone_select_device tool"
             )
+            .into(),
         };
         match (current, &pinned) {
             (None, Some(p)) => Some(ictl_l10n::trf!(

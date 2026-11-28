@@ -84,10 +84,18 @@ impl Daemon {
         if let Some(u) = &self.cfg.udid
             && !u.eq_ignore_ascii_case(&target.udid)
         {
-            return Err(ictl_l10n::trf!(
-                "IPHONE_UDID 固定为 {u};要换设备,先改 ~/.config/iphone-control/env 里的 IPHONE_UDID,再重启守护进程",
-                "IPHONE_UDID pins {u}; to switch devices, change IPHONE_UDID in ~/.config/iphone-control/env and restart the daemon"
-            ).into());
+            // a named instance's device is its registration's (a managed key): another device is another instance
+            return Err(match &self.cfg.instance {
+                Some(n) => ictl_l10n::trf!(
+                    "实例 {n} 登记的设备是 {u}，不换设备；别的设备用默认实例或另一个命名实例控制（iphone-control instance add）",
+                    "The instance {n} is registered for {u} and doesn't switch devices; control another one from the default instance or another named instance (iphone-control instance add)"
+                ),
+                None => ictl_l10n::trf!(
+                    "IPHONE_UDID 固定为 {u};要换设备,先改 ~/.config/iphone-control/env 里的 IPHONE_UDID,再重启守护进程",
+                    "IPHONE_UDID pins {u}; to switch devices, change IPHONE_UDID in ~/.config/iphone-control/env and restart the daemon"
+                ),
+            }
+            .into());
         }
         self.may_take(&target.udid)?;
         let label = device_label(&target);

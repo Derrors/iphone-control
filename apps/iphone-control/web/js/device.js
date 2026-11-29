@@ -186,16 +186,22 @@ function renderStatusPanel() {
  * ================================================================ */
 async function loadApps() {
   S.appsState = 'loading'; renderApps();
-  const sys = $('#app-sys').checked, target = S.udid;
+  const sys = $('#app-sys').checked, endpoint = S.endpointId, target = S.udid?.toUpperCase();
+  const current = () => endpoint === S.endpointId && target === S.udid?.toUpperCase() && sys === $('#app-sys').checked;
   try {
-    if (S.mode === 'demo') { await sleep(350); S.apps = sys ? ALL_APPS.map(a => ({ name: a.name, bundle_id: a.bundle })) : []; }
-    else {
-      const result = await api(`/api/apps?system=${sys ? 1 : 0}`);
-      if (target !== S.udid || sys !== $('#app-sys').checked) return;
-      S.apps = result.apps || [];
+    let apps;
+    if (S.mode === 'demo') {
+      await sleep(350);
+      apps = sys ? ALL_APPS.map(a => ({ name: a.name, bundle_id: a.bundle })) : [];
+    } else {
+      apps = (await api(`/api/apps?system=${sys ? 1 : 0}`)).apps || [];
     }
-    S.appsState = 'ok';
-  } catch (e) { if (target !== S.udid || sys !== $('#app-sys').checked) return; S.appsState = 'error'; S.appsErr = String(e.message || e); }
+    if (!current()) return;
+    S.apps = apps; S.appsState = 'ok';
+  } catch (e) {
+    if (!current()) return;
+    S.appsState = 'error'; S.appsErr = String(e.message || e);
+  }
   renderApps();
 }
 function renderApps() {

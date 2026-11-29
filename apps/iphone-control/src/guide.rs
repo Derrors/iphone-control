@@ -228,7 +228,8 @@ pub(crate) async fn offer_wifi(cli: &Cli, udid: String) -> anyhow::Result<()> {
 }
 
 async fn configure_optional_wifi(cli: &Cli, udid: &str) -> anyhow::Result<()> {
-    if crate::client::snapshot(&cli.socket).await?.persisted.wifi_enabled(udid) {
+    let snapshot = crate::client::snapshot(&cli.socket).await?;
+    if !should_offer_wifi(&snapshot, udid) {
         return Ok(());
     }
     if ask_yes(
@@ -242,6 +243,13 @@ async fn configure_optional_wifi(cli: &Cli, udid: &str) -> anyhow::Result<()> {
         .await?;
     }
     Ok(())
+}
+
+fn should_offer_wifi(snapshot: &ictl_daemon::core::Snapshot, udid: &str) -> bool {
+    snapshot.native
+        && snapshot.link == Some(ictl_device::Link::Usb)
+        && snapshot.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(udid))
+        && !snapshot.persisted.wifi_enabled(udid)
 }
 
 /// Already set up: make sure the daemon runs, then show where things stand
@@ -683,6 +691,26 @@ fn registered(backend: crate::agent::Backend) -> bool {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn wifi_prompt_is_for_the_native_usb_target_only() {
+        let mut snap: ictl_daemon::core::Snapshot = serde_json::from_value(serde_json::json!({
+            "state":{"state":"ready"}, "device":{"udid":"A","name":"","product_type":"","product_version":"27.0"},
+            "link":"usb", "native":true, "persisted":{}, "auto_unlock":false, "unlock_disabled":false,
+            "notify_configured":false, "log_tail":[]
+        }))
+        .unwrap();
+        assert!(should_offer_wifi(&snap, "a"));
+        assert!(!should_offer_wifi(&snap, "B"));
+        snap.native = false;
+        assert!(!should_offer_wifi(&snap, "A"));
+        snap.native = true;
+        snap.link = Some(ictl_device::Link::Wifi);
+        assert!(!should_offer_wifi(&snap, "A"));
+        snap.link = Some(ictl_device::Link::Usb);
+        snap.persisted.wifi_udids.insert("A".into());
+        assert!(!should_offer_wifi(&snap, "A"));
+    }
 
     #[tokio::test]
     async fn optional_wifi_failure_allows_setup_to_finish() {

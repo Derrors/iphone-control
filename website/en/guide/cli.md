@@ -115,7 +115,7 @@ See [Several Devices](./multi-device).
 |---|---|
 | `devices` | Lists USB and authorized Wi-Fi devices, their links and auto-unlock status |
 | `wifi` | Lists devices enabled for Wi-Fi control, including offline devices |
-| `wifi on [UDID]` | Enables control over the same Wi-Fi network. Connect the paired device over USB with Developer Mode enabled |
+| `wifi on [UDID]` | Enrolls a paired iOS 27+ native device over USB with Developer Mode enabled. This instance saves the grant for future Wi-Fi connections |
 | `wifi off [UDID]` | Revokes wireless access. Use the UDID when the phone is offline |
 | `select <UDID\|name\|auto>` | Control another device, remembered across restarts; `auto` goes back to automatic choice (not beside named instances) |
 | `instance add <name> --device <UDID>` | Add a named instance, see [Instances](./instances); `--port`, `--force`, `--yes`, `--resume` |

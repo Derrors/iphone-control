@@ -38,7 +38,7 @@ pub(crate) enum Expect<'a> {
     /// launch ends it)
     Created { executable: Option<&'a str>, started: Option<&'a str> },
     /// Only in an older version's `state.json`, for a device without any shared record: a WDA with that pid
-    Legacy { bundle: Option<&'a str> },
+    Legacy,
 }
 
 /// The executable process `pid` runs, as the phone lists it
@@ -68,6 +68,41 @@ pub(crate) fn same_process(executable: Option<&str>, started: Option<&str>, rec_
     }
 }
 
+// A legacy PID can be recognized as the main executable of a WDA bundle installed on this phone.
+// Keep ambiguous records. New records match even fully custom bundles by executable and start time.
+fn identify_legacy_runner(pid: u64, current: &str, apps: &[ictl_device::apps::AppInfo]) -> Result<(), StoppedWda> {
+    fn device_path(path: &str) -> &std::path::Path {
+        let path = path.strip_prefix("file://").unwrap_or(path);
+        std::path::Path::new(path.strip_prefix("/private/").unwrap_or_else(|| path.trim_start_matches('/')))
+    }
+
+    let executable = device_path(current);
+    const STOCK_RUNNER: &str = "com.facebook.WebDriverAgentRunner.xctrunner";
+    if apps.iter().any(|app| {
+        // The signer appends the selected Apple team to the IPA's original bundle ID.
+        let id = app.bundle_id.as_str();
+        let stock = id == STOCK_RUNNER
+            || id.rsplit_once('.').is_some_and(|(base, team)| {
+                base == STOCK_RUNNER && team.len() == 10 && team.bytes().all(|b| b.is_ascii_alphanumeric())
+            });
+        stock
+            && !app.path.is_empty()
+            && !app.executable.is_empty()
+            && executable.parent() == Some(device_path(&app.path))
+            && executable.file_name() == Some(app.executable.as_ref())
+    }) {
+        return Ok(());
+    }
+    Err(StoppedWda::Failed(
+        pid,
+        ictl_l10n::tr!(
+            "旧记录只有进程号，无法确认这台设备上的 WDA，已保留清理记录",
+            "The legacy record contains only a PID. Could not identify WDA on this device. Kept its cleanup record"
+        )
+        .to_owned(),
+    ))
+}
+
 /// Ends the WDA launched in the background earlier (`pid`, as `expect` says it must be) if it still runs: SIGKILL
 /// through AppService (DVT's `kill_app` leaves WDA running), then waits up to 2 s for it to leave the process list.
 /// Another process with that pid, even of the same app, is left alone
@@ -77,20 +112,13 @@ pub(crate) async fn stop(device: &ictl_device::Device, t: &mut Tunnel, pid: u64,
         Err(e) => return StoppedWda::Failed(pid, e.to_string()),
     };
     let Some(current) = executable_of(&procs, pid) else { return StoppedWda::NotRunning(pid) };
-    if let Expect::Legacy { bundle } = expect {
-        // Old state has only a PID. Identify the configured app through installation_proxy.
-        // Without a bundle record only the original standard runner can be recognized.
-        let matches = match bundle {
-            Some(bundle) => match device.list_apps(false).await {
-                Ok(apps) => ictl_device::apps::bundle_of_process(&current, &apps).as_deref() == Some(bundle),
-                Err(e) => return StoppedWda::Failed(pid, e.to_string()),
-            },
-            None => {
-                std::path::Path::new(&current).ends_with("WebDriverAgentRunner-Runner.app/WebDriverAgentRunner-Runner")
-            }
+    if matches!(expect, Expect::Legacy) {
+        let apps = match device.list_apps(false).await {
+            Ok(apps) => apps,
+            Err(e) => return StoppedWda::Failed(pid, e.to_string()),
         };
-        if !matches {
-            return StoppedWda::NotRunning(pid);
+        if let Err(outcome) = identify_legacy_runner(pid, &current, &apps) {
+            return outcome;
         }
     }
     if let Expect::Created { executable, started } = expect {
@@ -258,7 +286,7 @@ pub async fn end_recorded(cfg: &Config) -> Vec<(String, StoppedWda)> {
             Ok(mut t) => {
                 let expect = match &shared {
                     Some(_) => Expect::Created { executable: exe.as_deref(), started: started.as_deref() },
-                    None => Expect::Legacy { bundle: state.wda_bundle.as_deref() },
+                    None => Expect::Legacy,
                 };
                 let s = stop(&device, &mut t, pid, expect).await;
                 t.close().await;
@@ -319,6 +347,29 @@ mod tests {
         assert_eq!(same_process(Some(exe), Some("2.0"), exe, "1.5"), Same::Other);
         assert_eq!(same_process(Some("/Applications/X.app/X"), None, exe, "1.5"), Same::Other);
         assert_eq!(same_process(None, Some("1.5"), exe, "1.5"), Same::Other);
+    }
+
+    #[test]
+    fn legacy_cleanup_keeps_an_unidentified_live_pid_on_its_own_device() {
+        let standard = "/A/WebDriverAgentRunner-Runner.app/WebDriverAgentRunner-Runner";
+        let custom = "/B/Custom.app/CustomRunner";
+        // Both phones report PID 17. A recognized runner on one says nothing about the other.
+        let app = ictl_device::apps::AppInfo {
+            bundle_id: "com.facebook.WebDriverAgentRunner.xctrunner.ABCDE12345".into(),
+            path: "/A/WebDriverAgentRunner-Runner.app".into(),
+            executable: "WebDriverAgentRunner-Runner".into(),
+            name: "Runner".into(),
+            schemes: vec![],
+        };
+        let custom_name = ictl_device::apps::AppInfo {
+            path: "/private/B/Custom.app".into(),
+            executable: "CustomRunner".into(),
+            ..app.clone()
+        };
+        assert_eq!(identify_legacy_runner(17, standard, &[app]), Ok(()));
+        assert_eq!(identify_legacy_runner(17, custom, &[custom_name]), Ok(()));
+        assert!(!identify_legacy_runner(17, standard, &[]).unwrap_err().gone());
+        assert!(!identify_legacy_runner(17, custom, &[]).unwrap_err().gone());
     }
 
     #[test]

@@ -973,6 +973,49 @@ async function smoke_native_video_recovery(page, mockDaemon) {
   assert.equal(await page.evalJs('performance.timeOrigin'), start);
 }
 
+// Exercise the embedded viewer and WebCodecs in Chrome. The fixture supplies a host H.264
+// stream even on CI hosts without ffmpeg and shortens only the three video retry timers.
+async function smoke_h264_fallback_recovery(page, mockDaemon) {
+  const start = await page.evalJs('performance.timeOrigin');
+  mockDaemon.nativeWifi('preparing');
+  await page.waitFor("S.deviceState !== 'Ready'", 'native device to leave Ready');
+  await page.evalJs(`(() => {
+    const fetchOriginal = window.fetch.bind(window), timer = window.setTimeout.bind(window);
+    const supports = VideoDecoder.isConfigSupported.bind(VideoDecoder);
+    VideoDecoder.isConfigSupported = c => /^(hev|hvc)/.test(c.codec) ? Promise.resolve({ supported: false }) : supports(c);
+    window.setTimeout = (f, ms, ...args) => timer(f, VIDEO_RETRY_MS.includes(ms) ? 15 : ms, ...args);
+    const bytes = hex => Uint8Array.from(hex.match(/../g), x => parseInt(x, 16));
+    const packet = (kind, body) => {
+      const b = new Uint8Array(5 + body.length);
+      b[0] = kind; new DataView(b.buffer).setUint32(1, body.length); b.set(body, 5); return b;
+    };
+    const config = c => packet(0, new TextEncoder().encode(JSON.stringify(c)));
+    window.h264Fixture = { tries: 0, ready: false };
+    window.fetch = async (url, opts) => {
+      if (String(url).startsWith('/api/info')) {
+        const r = await fetchOriginal(url, opts);
+        return Response.json({ ...await r.json(), video: 'H.264' });
+      }
+      if (!String(url).startsWith('/video?')) return fetchOriginal(url, opts);
+      const dev = String(url).includes('src=device');
+      if (!dev && !h264Fixture.ready) { h264Fixture.tries++; return new Response(null, {status: 503}); }
+      return new Response(new ReadableStream({start(controller) {
+        if (dev) { controller.enqueue(config({ codec: 'hev1.1.6.L30.90', annexb: true })); return; }
+        // AVC configuration and length-prefixed IDR for a 32x64 baseline frame.
+        controller.enqueue(config({ codec: 'avc1.42C00A', description: '0142c00affe100156742c00ada226c0440000003004000000ca3c489a801000468ce0fc8' }));
+        controller.enqueue(packet(1, bytes('000000186588843a118a00023171c00043ca38000805c9d75d75d75e')));
+      }}));
+    };
+    return loadInfo().then(() => connect());
+  })()`);
+  await page.waitFor('h264Fixture.tries >= 4 && V.off && !V.offTimer', 'temporary H.264 retries to run out');
+  await page.evalJs('h264Fixture.ready = true');
+  mockDaemon.nativeWifi('ready');
+  await page.waitFor("V.got && V.codecName === 'H.264' && document.querySelector('#stage-msg').hidden",
+    'H.264 keyframe to render on return to Ready');
+  assert.equal(await page.evalJs('performance.timeOrigin'), start);
+}
+
 async function smoke_viewer_core_dom_interactions(page, mockDaemon) {
   // 1. Device panel collapse and reopen (3-column wide desktop viewport 1440x900).
   assert.equal(await page.evalJs('document.getElementById("shell").dataset.devHidden'), 'false');
@@ -1226,6 +1269,7 @@ async function main() {
       ['core DOM interactions (panel, tabs, zoom, scope, dock POST, updates, appearance & i18n reload)', () => smoke_viewer_core_dom_interactions(page, mockDaemon)],
       ['token-link login strips query & loads console', () => smoke_token_link_login_strips_query_and_loads_console(cdp, baseUrl, viewer.port, viewer.token)],
       ['native HEVC recovers on the same Wi-Fi connection without a page reload', () => smoke_native_video_recovery(page, mockDaemon)],
+      ['H.264 fallback renders after temporary retries run out with HEVC unsupported', () => smoke_h264_fallback_recovery(page, mockDaemon)],
     ];
 
     for (const [label, fn] of steps) {

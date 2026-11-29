@@ -95,7 +95,7 @@ function giveUpVideo(dev, permanent) {
   clearTimeout(V[key]); V[key] = 0;
   if (dev) V.noDevice = true; else V.off = true;
   if (permanent) {
-    if (dev) V.devRetries = 0;
+    if (dev) V.devRetries = 0; else V.offRetries = 0;
     return;
   }
   const n = dev ? (V.devRetries = (V.devRetries || 0) + 1) : (V.offRetries = (V.offRetries || 0) + 1);

@@ -176,9 +176,10 @@ impl McpServer {
             Ok(r) => r,
             Err(e) => return Ok(input_error(e, &request.name, Delivery::NotSent, Some(FailureStage::Preflight)).into()),
         };
-        // then 只对操作类工具有意义；看界面的工具本身就是返回界面
-        // A single input and its readbacks must all apply to the same device. Tasks already pin theirs.
-        let target = if req.reports_delivery() && !protocol::in_task() {
+        // Pin the whole action, including an implicit alert check or a requested screen.
+        // A task's token binds it to a phone, which can still change attachments mid-call.
+        let takes_then = ARG_NAMES.get(request.name.as_ref()).is_some_and(|args| args.iter().any(|a| a == "then"));
+        let target = if takes_then {
             match self.controlled_target().await {
                 Ok(id) => Some(id),
                 Err((message, stage)) => {
@@ -361,17 +362,30 @@ impl McpServer {
         result
     }
 
-    /// The cached daemon snapshot includes device.udid on older daemons as well.
+    /// A pre-handoff daemon only reports the UDID. A daemon that supports handoff must
+    /// supply a live endpoint even when its snapshot still names the same phone.
     async fn controlled_target(&self) -> Result<Target, (String, FailureStage)> {
         match self.call(&Request::Daemon).await {
             Response::Text { text, .. } => {
                 if let Ok(snapshot) = serde_json::from_str::<Value>(&text)
                     && let Some(id) = snapshot["device"]["udid"].as_str().filter(|id| !id.is_empty())
                 {
-                    return Ok(Target {
-                        udid: id.to_owned(),
-                        endpoint: snapshot["endpoint_id"].as_str().map(str::to_owned),
-                    });
+                    let endpoint = match snapshot.get("endpoint_id") {
+                        Some(Value::String(endpoint)) if !endpoint.is_empty() => Some(endpoint.clone()),
+                        // Early handoff snapshots omitted endpoint_id while waiting, but reported
+                        // the handoff or connection issue. Only a legacy snapshot may use a UDID alone.
+                        None if ["link", "links", "handoff", "connection_issue"]
+                            .iter()
+                            .all(|key| snapshot.get(*key).is_none()) => None,
+                        _ => return Err((
+                            ictl_l10n::tr!(
+                                "设备连接不可用，操作未执行。请等设备就绪后重新查看屏幕",
+                                "The attachment is unavailable. Wait for the device and observe the screen before acting"
+                            ).into(),
+                            FailureStage::Preflight,
+                        )),
+                    };
+                    return Ok(Target { udid: id.to_owned(), endpoint });
                 }
             }
             Response::Error { message, failure, .. } => {

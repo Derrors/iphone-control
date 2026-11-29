@@ -6,8 +6,8 @@
 //! ([`Pass::revoked`]: their clients connect again), then waits a bounded time for the passes to go
 //! ([`Gate::drain`]), without holding the device lock: a pass's work may need it to finish. Long work (a re-signing
 //! takes up to 15 minutes, an install minutes) isn't waited for: the switch is refused at once, saying what is under
-//! way ([`Gate::close`]). An automatic handoff waits for long work as well ([`Gate::drain_all`]) and defers
-//! switching if its deadline expires.
+//! way ([`Gate::close`]). An automatic handoff leaves the gate and streams open during long work. Releasing its
+//! last pass wakes the supervisor to reconsider the handoff ([`Gate::try_pause_for_handoff`]).
 //!
 //! Requests that hold the device lock throughout need no pass: the switch closes the gate under that lock, and a
 //! request that gets the lock afterwards finds it closed ([`Gate::check_open`]).
@@ -39,6 +39,7 @@ struct State {
     closed: bool,
     short: usize,
     long: Vec<(u64, Long)>,
+    handoff_wake: Option<Arc<tokio::sync::Notify>>,
     next: u64,
 }
 
@@ -131,10 +132,15 @@ impl Gate {
         Ok(Pass { gate: self.clone(), generation: s.generation, epoch: *self.revoked.borrow(), long: id, _hold: hold })
     }
 
-    pub fn pause_for_handoff(&self) -> Handoff<'_> {
-        self.close();
+    pub fn try_pause_for_handoff(&self, wake: &Arc<tokio::sync::Notify>) -> Option<Handoff<'_>> {
+        let mut s = self.lock();
+        if !s.long.is_empty() {
+            s.handoff_wake = Some(wake.clone());
+            return None;
+        }
+        s.closed = true;
         self.revoke_streams();
-        Handoff(self)
+        Some(Handoff(self))
     }
 
     /// Closes the gate for a switch. Returns the long work under way: a switch doesn't wait for it
@@ -168,25 +174,16 @@ impl Gate {
     /// Waits up to `within` for the short work's passes to go. Long work isn't waited for: a switch is refused while
     /// there is any ([`Self::close`]), a daemon stopping doesn't wait for it. `Err`: how many are still held
     pub async fn drain(&self, within: Duration) -> Result<(), usize> {
-        self.drain_count(within, Self::short).await
-    }
-
-    /// Automatic handoff keeps the old endpoint until installs and re-signing have finished as well.
-    pub async fn drain_all(&self, within: Duration) -> Result<(), usize> {
-        self.drain_count(within, Self::in_progress).await
-    }
-
-    async fn drain_count(&self, within: Duration, count: fn(&Self) -> usize) -> Result<(), usize> {
         let deadline = tokio::time::Instant::now() + within;
         loop {
             let released = self.released.notified();
             tokio::pin!(released);
             released.as_mut().enable();
-            if count(self) == 0 {
+            if self.short() == 0 {
                 return Ok(());
             }
             if tokio::time::timeout_at(deadline, released).await.is_err() {
-                return match count(self) {
+                return match self.short() {
                     0 => Ok(()),
                     left => Err(left),
                 };
@@ -213,7 +210,14 @@ impl Drop for Pass {
     fn drop(&mut self) {
         let mut s = self.gate.lock();
         match self.long {
-            Some(id) => s.long.retain(|(i, _)| *i != id),
+            Some(id) => {
+                s.long.retain(|(i, _)| *i != id);
+                if s.long.is_empty()
+                    && let Some(wake) = s.handoff_wake.take()
+                {
+                    wake.notify_one();
+                }
+            }
             None => s.short = s.short.saturating_sub(1),
         }
         drop(s);

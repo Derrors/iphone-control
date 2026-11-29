@@ -78,7 +78,19 @@ impl IosBackend {
 
     /// Whether a phone is driven natively: iOS 27 and later (HID needs `dtuhidd`), unless `ICTL_IOS_BACKEND=wda`
     pub fn drives_natively(self, info: Option<&ictl_device::DeviceInfo>) -> bool {
-        self != Self::Wda && info.is_some_and(|i| i.major_version() >= 27)
+        self.resolved(info) == Some(Self::Native)
+    }
+
+    /// The backend for this device. An unread iOS version can only resolve a forced WDA backend.
+    pub(crate) fn resolved(self, info: Option<&ictl_device::DeviceInfo>) -> Option<Self> {
+        if self == Self::Wda {
+            return Some(Self::Wda);
+        }
+        match info?.major_version() {
+            0 => None,
+            1..27 => Some(Self::Wda),
+            _ => Some(Self::Native),
+        }
     }
 }
 

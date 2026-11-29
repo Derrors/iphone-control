@@ -131,7 +131,7 @@ pub async fn watch_endpoints(on_connected: impl FnOnce(), on_event: impl FnMut(M
 
 ### 5.3 命令、协议、显示
 
-- `iphone-control wifi on [UDID]`：要求这台正在经 USB 连接、已配对、开发者模式已开。在手机上打开 `EnableWifiConnections`，把 UDID 加进 `wifi_udids`。手机拒绝写入时提示在 Finder 里勾选「在 Wi-Fi 网络中显示此 iPhone」。
+- `iphone-control wifi on [UDID]`：通过 USB 读取目标设备的系统版本并确认使用原生后端。设备必须已配对且已开启开发者模式。在手机上打开 `EnableWifiConnections`，把 UDID 加进 `wifi_udids`。手机拒绝写入时提示在 Finder 里勾选「在 Wi-Fi 网络中显示此 iPhone」。
 - `iphone-control wifi off [UDID]`：从 `wifi_udids` 去掉（手机不在也能做），手机在 USB 上时顺带把开关关掉。正在经 Wi-Fi 控制它时马上断开。
 - `iphone-control wifi`：列出每台打开了 Wi-Fi 控制的手机、现在看不看得到、经哪条线。
 - 协议（向后兼容，D10、D12）：新请求 `Wifi { udid, on }`、`WifiList`；`Snapshot` 加可选字段 `link`（`usb`/`wifi`）、`handoff`（正在换线）；`ListDevices` 的结构化数据每项加 `links`。旧客户端忽略新字段。MCP 的 `iphone_list_devices` 默认保留原来的逐行输出；传入 `links: true` 可获取各设备的连接线路。
@@ -151,7 +151,7 @@ pub async fn watch_endpoints(on_connected: impl FnOnce(), on_event: impl FnMut(M
 
 - 低于 iOS 27 一律经 WDA。Wi-Fi 上：经隧道挂开发者镜像（已有）、后台启动 WDA 时 `USE_IP` 设为隧道地址（4.2），`WdaClient` 的传输改为经隧道的用户态 TCP（`DeviceTransport` 加一种「经隧道」的连接方式，就绪检查和之后的请求用同一种）。
 - 隧道重建（换线、Wi-Fi 断了又连上）后地址变了就重启 WDA（10～60 秒）。换线期间工具调用退到 HID 的那条路，在低版本上不存在，所以低版本换线期间读屏、点击都会失败，状态写明。
-- 重签、安装经 Wi-Fi 能做，但上传几十 MB 的包慢得多；自动重签照常进行，时限放宽。
+- 当前仅在通过 USB 控制 WDA 设备时自动重签。无线安装期间插回 USB，守护进程等安装结束后再换线。
 
 ## 6. 对 Agent 和用户可见的差别
 

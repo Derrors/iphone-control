@@ -115,7 +115,7 @@ Viewer 要用令牌登录（见下面的 `viewer`）。持有令牌的人（只�
 |---|---|
 | `devices` | 列出 USB 和已授权的 Wi-Fi 设备，显示当前线路和自动解锁状态 |
 | `wifi` | 列出已启用 Wi-Fi 控制的设备，包括离线设备 |
-| `wifi on [UDID]` | 用 USB 接好已配对且已开开发者模式的设备，允许随后通过同一 Wi-Fi 控制 |
+| `wifi on [UDID]` | 首次启用时用 USB 接好已配对、已开开发者模式的 iOS 27+ 原生设备。授权保存在本实例，以后可直接通过 Wi-Fi 连接 |
 | `wifi off [UDID]` | 撤销此设备的无线授权。离线时可用 UDID 指定 |
 | `select <UDID\|设备名\|auto>` | 改为控制另一台，重启后还记得；`auto` 改回自动选（有命名实例时不能用） |
 | `instance add <名字> --device <UDID>` | 添加命名实例，见[多实例](./instances)；`--port`、`--force`、`--yes`、`--resume` |

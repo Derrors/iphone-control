@@ -523,6 +523,9 @@ async fn sleeping_wifi_blocks_actions_and_streams_without_claiming_handoff() {
     g.offline_wifi = true;
     d.publish(&g);
     assert!(g.waiting());
+    let snapshot = serde_json::to_value(&*d.snap.borrow()).unwrap();
+    assert_eq!(snapshot["device"]["udid"], "phone");
+    assert_eq!(snapshot.get("endpoint_id"), Some(&serde_json::Value::Null));
     assert!(d.check_attachment(&Request::Tap { x: 0., y: 0., count: 1 }, &g, Instant::now(), None).is_err());
     assert_eq!(d.controlled_udid(), None);
     let (status, _) = d.status(&mut g).await;

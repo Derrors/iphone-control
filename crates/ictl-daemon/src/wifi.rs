@@ -1,7 +1,9 @@
 //! Per-device wireless enrollment and revocation. Only USB can grant access.
 use ictl_device::{Device, Link};
 
+use crate::config::IosBackend;
 use crate::core::{Daemon, Inner};
+use crate::machine::DeviceState;
 
 pub(crate) fn finder_hint() -> &'static str {
     ictl_l10n::tr!(
@@ -188,6 +190,9 @@ impl Daemon {
             if !d.paired().await? {
                 return Err(ictl_device::DeviceError::NotPaired.into());
             }
+            // This can be a different phone from the one currently controlled by the daemon.
+            let info = d.info().await?;
+            require_native_wifi(self.cfg.ios_backend, &info)?;
             if !d.developer_mode_enabled().await? {
                 return Err(ictl_device::DeviceError::DeveloperModeOff.into());
             }
@@ -241,12 +246,43 @@ impl Daemon {
     }
 }
 
+fn require_native_wifi(backend: IosBackend, info: &ictl_device::DeviceInfo) -> crate::error::Result<()> {
+    match backend.resolved(Some(info)) {
+        Some(IosBackend::Native) => Ok(()),
+        Some(_) => Err(DeviceState::WifiWdaUnverified.describe().into()),
+        None => Err(ictl_l10n::tr!(
+            "未能读取这台设备的 iOS 版本，请保持 USB 连接后重试",
+            "Could not read this device's iOS version. Keep it connected by USB and retry."
+        )
+        .into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::Persisted;
     use crate::lease::{self, Claim, Holder};
     use ictl_device::{DeviceInfo, Endpoint};
+
+    #[test]
+    fn only_verified_native_backends_allow_wireless_enrollment() {
+        for (setting, version, allowed) in [
+            (IosBackend::Auto, "27.1", true),
+            (IosBackend::Native, "27", true),
+            (IosBackend::Wda, "27.1", false),
+            (IosBackend::Auto, "26.5", false),
+            (IosBackend::Native, "17.0", false),
+            (IosBackend::Auto, "", false),
+        ] {
+            let info = DeviceInfo { product_version: version.into(), ..Default::default() };
+            let result = require_native_wifi(setting, &info);
+            assert_eq!(result.is_ok(), allowed, "{setting:?}, iOS {version}");
+            if let Err(e) = result {
+                assert!(e.to_string().contains("USB"));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn explicit_wifi_changes_require_a_udid_even_when_a_cached_name_matches() {

@@ -323,10 +323,12 @@ impl Daemon {
         guard: tokio::sync::MutexGuard<'a, Inner>,
         target: &ictl_device::Endpoint,
     ) -> Option<(tokio::sync::MutexGuard<'a, Inner>, crate::admission::Handoff<'a>)> {
+        // USB is visible but Wi-Fi is still serving. Deferred rounds publish here, including their watchdog beat.
+        self.publish(&guard);
         let generation = self.gate.generation();
-        let paused = self.gate.pause_for_handoff();
+        let paused = self.gate.try_pause_for_handoff(&self.wake)?;
         drop(guard);
-        let drained = self.gate.drain_all(DRAIN).await;
+        let drained = self.gate.drain(DRAIN).await;
         let mut g = self.inner.lock().await;
         if self.maybe_block_identity(&mut g).await || self.gate.generation() != generation {
             // wifi off or identity failure retired the old endpoint while its work drained.
@@ -481,16 +483,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_usb_handoff_drains_off_lock_and_a_forced_revocation_supersedes_it() {
-        use crate::admission::Long;
         for revoke in [false, true] {
-            let (d, dir) = controlling_a(if revoke { "handoff-revoke" } else { "handoff-install" }).await;
+            let (d, dir) = controlling_a(if revoke { "handoff-revoke" } else { "handoff-drain" }).await;
             let target = usb(A, 3);
             let mut g = d.inner.lock().await;
             g.device = Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) }));
             g.persisted.set_wifi(A, true);
             g.connected = vec![target.clone()];
-            let install = d.gate.admit(Some(Long::Install)).unwrap();
-            let resign = d.gate.admit(Some(Long::Resign)).unwrap();
+            let request = d.gate.admit(None).unwrap();
             let stream = d.gate.admit(None).unwrap();
             let (drained, ()) = tokio::join!(d.drain_for_handoff(g, &target), async {
                 stream.revoked().await;
@@ -498,14 +498,13 @@ mod tests {
                 drop(stream);
                 let mut g = d.inner.lock().await;
                 assert_eq!(g.device.as_ref().unwrap().link(), Link::Wifi);
-                assert!(install.current() && resign.current());
+                assert!(request.current());
                 if revoke {
                     d.block_wifi(&mut g, A).await;
                     assert!(g.device.is_none());
-                    assert!(!install.current() && !resign.current());
+                    assert!(!request.current());
                 }
-                drop(install);
-                drop(resign);
+                drop(request);
             });
             assert_eq!(drained.is_none(), revoke);
             assert_eq!(d.gate.admit(None).is_ok(), revoke, "no stream may open between draining and retirement");
@@ -513,6 +512,52 @@ mod tests {
             assert!(d.gate.check_open().is_ok());
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn deferred_usb_handoff_keeps_serving_wifi_and_wakes_after_the_last_long_operation() {
+        use crate::admission::Long;
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let (d, dir) = controlling_a("handoff-long-work").await;
+        let target = usb(A, 3);
+        let mut g = d.inner.lock().await;
+        g.device = Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) }));
+        g.connected = vec![target.clone()];
+        let install = d.gate.admit(Some(Long::Install)).unwrap();
+        let resign = d.gate.admit(Some(Long::Resign)).unwrap();
+        let stream = d.gate.admit(None).unwrap();
+        let endpoint = d.endpoint_id();
+
+        for _ in 0..3 {
+            assert!(
+                timeout(Duration::ZERO, d.drain_for_handoff(g, &target)).await.expect("defer immediately").is_none()
+            );
+            assert_eq!(d.controlled_udid().as_deref(), Some(A), "the deferred round still publishes Wi-Fi");
+            assert!(d.gate.admit(None).is_ok());
+            assert!(timeout(Duration::ZERO, stream.revoked()).await.is_err());
+            assert_eq!(d.endpoint_id(), endpoint);
+            g = d.inner.lock().await;
+            assert_eq!(g.device.as_ref().unwrap().link(), Link::Wifi);
+        }
+        drop(install);
+        assert!(timeout(Duration::ZERO, d.wake.notified()).await.is_err(), "re-signing is still active");
+        drop(resign);
+        timeout(Duration::ZERO, d.wake.notified()).await.expect("the last long pass wakes the supervisor");
+
+        let (drained, ()) = tokio::join!(d.drain_for_handoff(g, &target), async {
+            stream.revoked().await;
+            assert!(d.gate.admit(None).is_err());
+            drop(stream);
+        });
+        let (mut g, paused) = drained.expect("short work drained");
+        assert!(d.gate.check_open().is_err());
+        d.online(&mut g, &target, Some(paused)).await;
+        assert_eq!(g.device.as_ref().unwrap().link(), Link::Usb);
+        assert_ne!(d.endpoint_id(), endpoint);
+        assert!(d.gate.check_open().is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -537,6 +582,31 @@ mod tests {
         d.select_auto(&mut g).await.unwrap();
         assert!(g.missing.is_none() && g.device.is_none() && d.controlled_udid().is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn forced_wifi_revocation_proceeds_while_a_long_install_defers_usb() {
+        for block_identity in [true, false] {
+            let (d, dir) = controlling_a("handoff-long-revoke").await;
+            let target = usb(A, 3);
+            let mut g = d.inner.lock().await;
+            g.device = Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) }));
+            g.persisted.set_wifi(A, true);
+            g.connected = vec![target.clone()];
+            let install = d.gate.admit(Some(crate::admission::Long::Install)).unwrap();
+            let stream = d.gate.admit(None).unwrap();
+            assert!(d.drain_for_handoff(g, &target).await.is_none());
+            let mut g = d.inner.lock().await;
+            if block_identity {
+                d.block_wifi(&mut g, A).await;
+            } else {
+                g.connected.clear(); // Revoke locally after the cable was removed again.
+                d.configure_wifi(&mut g, Some(A), false).await.unwrap();
+            }
+            assert!(g.device.is_none() && !install.current());
+            tokio::time::timeout(std::time::Duration::ZERO, stream.revoked()).await.expect("revoked immediately");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[tokio::test]

@@ -187,3 +187,27 @@ test('a read-only page sends no finger and says so once in a while', () => {
   touchWarm();
   assert.equal(sent.length, 1);
 });
+
+test('the Apps tab refreshes on the new ready endpoint and ignores the old response', async () => {
+  const S = { udid: 'phone', endpointId: 'old', link: 'wifi', handoff: null, deviceState: 'Ready', devTab: 'apps', mode: 'live' };
+  const pending = [];
+  const ctx = {
+    S, T: {}, V: {}, appNames: {}, feedId: 1, hoverDot: null,
+    frame: { toggleAttribute: noop, dataset: {} }, document: { documentElement: { toggleAttribute: noop } },
+    marks: { replaceChildren: noop }, highlight: noop, cancelGestures: noop, clearTimeout,
+    connect: noop, loadDeviceState: noop, renderApps: noop, $: () => ({ checked: false }),
+    api: () => new Promise(resolve => pending.push(resolve)),
+  };
+  const { loadApps, applyInfo } = handlers(['loadApps', 'applyInfo'], ctx);
+  const old = loadApps();
+  const route = { udid: 'phone', endpoint_id: 'new', link: 'wifi' };
+  applyInfo({ ...route, state: 'Preparing' });
+  assert.equal(pending.length, 1);
+  applyInfo({ ...route, state: 'Ready' });
+  assert.equal(pending.length, 2);
+  pending[1]({ apps: ['new'] });
+  await new Promise(resolve => setImmediate(resolve));
+  pending[0]({ apps: ['stale'] });
+  await old;
+  assert.deepEqual(S.apps, ['new']);
+});

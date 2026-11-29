@@ -58,10 +58,8 @@ impl RpPairingFile {
     }
 
     pub(crate) fn recreate_signing_keys(&mut self) {
-        let ed25519_private_key = SigningKey::generate(&mut OsRng);
-        let ed25519_public_key = VerifyingKey::from(&ed25519_private_key);
-        self.e_public_key = ed25519_public_key;
-        self.e_private_key = ed25519_private_key;
+        self.e_private_key = SigningKey::generate(&mut OsRng);
+        self.e_public_key = VerifyingKey::from(&self.e_private_key);
         self.alt_irk = None;
     }
 

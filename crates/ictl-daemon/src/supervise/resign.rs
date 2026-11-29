@@ -54,10 +54,13 @@ impl Daemon {
                 _ => return,
             }
         };
-        {
+        let endpoint = {
             let mut g = self.inner.lock().await;
             // 查证书期间切到了别的设备，或用户已经在重签了
-            if g.device.as_ref().map(|d| d.udid.as_str()) != Some(udid.as_str()) || g.resigning {
+            if !self.can_auto_resign(&g)
+                || g.device.as_ref().map(|d| d.udid.as_str()) != Some(udid.as_str())
+                || g.resigning
+            {
                 return;
             }
             self.log.log(&ictl_l10n::log_trf!(
@@ -74,8 +77,9 @@ impl Daemon {
                 },
             );
             self.publish(&g);
-        }
-        if let Err(e) = self.resign_now(true, Some(&udid), None).await {
+            self.endpoint_id()
+        };
+        if let Err(e) = self.resign_now(true, Some(&udid), Some(&endpoint)).await {
             let mut g = self.inner.lock().await;
             self.notify(&mut g, Event::ResignFailed(e.to_string()));
         }
@@ -225,6 +229,10 @@ impl Daemon {
         let (device, name, pass) = {
             let mut g = self.inner.lock().await;
             let g = &mut *g;
+            // A scheduled check may have queued on USB and resumed after an unplug or a device switch.
+            if !force && !self.can_auto_resign(g) {
+                return Ok(ictl_l10n::tr!("无需自动重签", "No automatic re-sign needed").into());
+            }
             self.gate.check_open()?;
             self.check_endpoint(g, endpoint)?;
             if g.missing.is_some() || g.device.as_ref().is_some_and(ictl_device::Device::identity_failed) {

@@ -11,10 +11,15 @@ function applyInfo(v) {
   const endpoint = v.endpoint_id || null;
   const routeChanged = S.handoff !== handoff || S.link !== link || (S.endpointId || null) !== endpoint;
   S.endpointId = endpoint;
-  const recovered = v.state === 'Ready' && S.deviceState !== 'Ready' && S.deviceVideo && V.noDevice && V.devRetries > 0;
+  const becameReady = v.state === 'Ready' && S.deviceState !== 'Ready';
+  const retryNative = becameReady && S.deviceVideo && V.noDevice && V.devRetries > 0;
+  const retryHost = becameReady && V.off && V.offRetries > 0;
   S.deviceState = v.state;
-  if (recovered) {
+  if (retryNative) {
     clearTimeout(V.devTimer); V.devTimer = 0; V.devRetries = 0; V.noDevice = false;
+  }
+  if ((retryHost || changed || routeChanged) && V.offRetries > 0) {
+    clearTimeout(V.offTimer); V.offTimer = 0; V.offRetries = 0; V.off = false;
   }
   if (changed || routeChanged || S.display?.id !== display?.id) {
     cancelGestures(!routeChanged); // A previous contact cannot be released through a new connection.
@@ -24,12 +29,9 @@ function applyInfo(v) {
     if (changed || routeChanged) {
       S.daemon = null; S.dstatus = null; S.apps = []; S.appsState = 'idle'; appNames.map = null; appNames.loading = false;
       T.warm = 0; V.noDevice = false; V.devRetries = 0; clearTimeout(V.devTimer); V.devTimer = 0;
-      // the host's H.264 given up for a while on the device before: tried again now, not by a retry that would reconnect
-      // this one's picture out of turn later. Given up for good (404, a codec the browser can't decode) it stays so
-      if (V.offTimer) { clearTimeout(V.offTimer); V.offTimer = 0; V.off = false; V.offRetries = 0; }
     }
   }
-  const reconnect = feedId && (recovered || changed || routeChanged || S.display?.id !== display?.id);
+  const reconnect = feedId && (retryNative || (retryHost && !(S.deviceVideo && !V.noDevice)) || changed || routeChanged || S.display?.id !== display?.id);
   S.udid = udid; S.display = display;
   S.link = link; S.links = v.links || []; S.handoff = handoff; S.connectionIssue = v.connection_issue || '';
   if (changed) { renderManual(); syncSend(); }
@@ -38,10 +40,10 @@ function applyInfo(v) {
   if (reconnect) {
     connect();
     loadDeviceState();
-    if (changed && S.devTab === 'apps') loadApps();
   } else if (v.feed_open === false && S.stream === 'ok') {
     feedError();
   }
+  if (S.devTab === 'apps' && udid && !handoff && v.state === 'Ready' && (changed || routeChanged || becameReady)) loadApps();
   if (v.warning && !S.infoWarning) show(v.warning, 'err');
   S.infoWarning = v.warning || '';
 }

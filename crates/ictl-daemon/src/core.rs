@@ -59,7 +59,7 @@ pub struct CallCtx {
     pub gone: Option<tokio::sync::oneshot::Receiver<()>>,
     /// 正在控制的不是这台就不执行
     pub expect_udid: Option<String>,
-    /// The endpoint generation a batch observed before its first step.
+    /// The endpoint generation observed at the start of a client operation.
     pub expect_endpoint: Option<String>,
     /// Identity of the measured display used for this coordinate.
     pub expect_view: Option<String>,
@@ -114,8 +114,9 @@ pub struct Snapshot {
     pub device: Option<DeviceInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<Link>,
-    /// Unique across reattachments and daemon restarts. Omitted while the route is changing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Unique across reattachments and daemon restarts. Null while absent or changing routes.
+    /// Clients distinguish null from an older daemon which does not report endpoint identity.
+    #[serde(default)]
     pub endpoint_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<Link>,
@@ -439,7 +440,7 @@ pub struct Daemon {
     /// Work on the device without the device lock, and switching devices ([`crate::admission`])
     pub(crate) gate: Arc<crate::admission::Gate>,
     /// Held while the selected device changes, and while a task is opened (docs/dev/multi-instance-plan.md 4.1):
-    /// taken before the device lock, never after
+    /// waited for before taking the device lock. Supervision already holds Inner and only tries the latch once.
     pub(crate) select_latch: tokio::sync::Mutex<()>,
     /// A lease taken in the background after a probe let go of it, for the next round ([`crate::lease`])
     pub(crate) claimed: std::sync::Mutex<Option<crate::lease::Lease>>,

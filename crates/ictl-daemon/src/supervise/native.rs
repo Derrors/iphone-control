@@ -138,7 +138,6 @@ impl Daemon {
         // (AppService needs it)
         // the shared record, with the process's creation identity; an older version's pid only for a device without
         // one (a record that can't be read is none of these: left alone)
-        let legacy_bundle = g.persisted.wda_bundle.clone();
         let known = match crate::adopt::read(&self.cfg.adopt_dir(), &device.udid) {
             Ok(Some(r)) => Some((r.pid, Some((r.executable, r.started)))),
             Ok(None) => g.persisted.detached_for(&device.udid).map(|pid| (pid, None)),
@@ -156,7 +155,7 @@ impl Daemon {
                         Some((exe, started)) => {
                             detached::Expect::Created { executable: exe.as_deref(), started: started.as_deref() }
                         }
-                        None => detached::Expect::Legacy { bundle: legacy_bundle.as_deref() },
+                        None => detached::Expect::Legacy,
                     };
                     Some((device.udid.clone(), detached::stop(&device, &mut t, pid, expect).await))
                 }

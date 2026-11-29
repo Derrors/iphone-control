@@ -151,7 +151,7 @@ pub struct Task {
     token: String,
     title: String,
     owner: String,
-    udid: String,
+    pub(crate) udid: String,
     started: u64,
     /// The process that opened it (holds the lease); only it may name the agent
     opener: Option<u32>,

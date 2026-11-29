@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use ictl_device::{Endpoint, Link};
 
+use crate::config::IosBackend;
 use crate::core::{Daemon, Inner};
 use crate::lease::{Claim, Holder};
 use crate::machine::DeviceState;
@@ -104,6 +105,9 @@ impl Daemon {
                 }
             }
         }
+        if pinned.is_none() {
+            pinned = self.tasks.active().map(|task| task.udid.clone());
+        }
         if let Some(d) = &g.device
             && g.persisted.wifi_enabled(&d.udid)
             && !g.persisted.wifi_is_blocked(&d.udid)
@@ -124,7 +128,9 @@ impl Daemon {
                 return Round::Waiting;
             }
         }
-        if pinned.is_none() {
+        // Only explicit ownership (including an active task) should keep an unsupported Wi-Fi route.
+        let automatic = pinned.is_none();
+        if automatic {
             pinned = g.missing.as_ref().filter(|m| m.link == Link::Wifi).map(|m| m.udid.clone());
         }
         let udids: Vec<&str> = g.connected.iter().map(|d| d.udid.as_str()).collect();
@@ -133,19 +139,34 @@ impl Daemon {
         let current = g.device.as_ref().map(|d| d.udid.as_str()).or(g.persisted.screen_udid.as_deref());
         let first = crate::machine::pick_device(&udids, pinned.as_deref(), current);
         // automatic: the others in turn, when the first is someone else's
-        let order: Vec<usize> = match (first, &pinned) {
+        let order: Vec<usize> = match (first, automatic) {
             (None, _) => Vec::new(),
-            (Some(i), Some(_)) => vec![i],
-            (Some(i), None) => std::iter::once(i).chain((0..g.connected.len()).filter(|&j| j != i)).collect(),
+            (Some(i), false) => vec![i],
+            (Some(i), true) => std::iter::once(i).chain((0..g.connected.len()).filter(|&j| j != i)).collect(),
         };
         let (mut elsewhere, mut not_now) = (None, false);
         for i in order {
             let d = g.connected[i].clone();
+            if pinned.as_ref().is_some_and(|u| !u.eq_ignore_ascii_case(&d.udid)) {
+                continue;
+            }
+            // A legacy grant may resolve to WDA immediately, or only after the first authenticated read.
+            // Such a phone has no usable wireless route to wait for when resuming from sleep.
+            if automatic && self.wifi_requires_wda(g, &d) {
+                pinned = None;
+                g.missing = None;
+                continue;
+            }
             match self.lease_for(g, &d.udid).await {
                 Leased::Yes => {
                     self.read_leased(g, &d).await;
                     if d.link == Link::Wifi && g.persisted.wifi_is_blocked(&d.udid) {
                         return Round::Offline;
+                    }
+                    if automatic && self.wifi_requires_wda(g, &d) {
+                        pinned = None;
+                        g.missing = None;
+                        continue;
                     }
                     return Round::Device(d);
                 }
@@ -165,11 +186,18 @@ impl Daemon {
         }
     }
 
+    fn wifi_requires_wda(&self, g: &Inner, ep: &Endpoint) -> bool {
+        ep.link == Link::Wifi
+            && self.cfg.ios_backend.resolved(g.infos.get(&ep.udid).and_then(|c| c.value.as_ref()))
+                == Some(IosBackend::Wda)
+    }
+
     /// After an offline round: in automatic mode the lease goes with the device; selected, it stays (plugged back in,
     /// the device is still this instance's)
     pub(crate) fn offline_lease(&self, g: &mut Inner) {
         if self.pinned(g).is_none()
             && g.missing.is_none()
+            && self.tasks.active().is_none()
             && let Some(l) = g.lease.take()
         {
             tracing::info!("let go of the lease of {}", l.udid());
@@ -299,6 +327,61 @@ impl Daemon {
             && let Err(e) = l.describe(holder)
         {
             tracing::debug!("describing the lease of {} failed: {e}", l.udid());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ictl_device::DeviceInfo;
+
+    #[tokio::test]
+    async fn legacy_wda_wifi_grant_skips_to_usb_only_when_automatic() {
+        for mode in ["auto", "sleep", "selected", "task"] {
+            let root = std::env::temp_dir().join(format!("ictl-wifi-{mode}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            let mut cfg = crate::Config::from_env(&root);
+            cfg.ios_backend = if mode == "selected" { IosBackend::Wda } else { IosBackend::Auto };
+            cfg.registry = root.join("registry");
+            let daemon = Daemon::new(cfg);
+            let mut g = daemon.inner.lock().await;
+            let wifi = Endpoint { udid: "A".into(), device_id: 1, link: Link::Wifi, network_address: None };
+            let usb = Endpoint { udid: "B".into(), device_id: 2, link: Link::Usb, network_address: None };
+            g.connected = vec![wifi.clone(), usb.clone()];
+            g.persisted.set_wifi("A", true);
+            g.persisted.screen_udid = Some("A".into());
+            for (ep, version) in [(&wifi, if mode == "selected" { "27" } else { "26.4" }), (&usb, "27")] {
+                g.infos.entry(ep.udid.clone()).or_default().value =
+                    Some(DeviceInfo { udid: ep.udid.clone(), product_version: version.into(), ..Default::default() });
+            }
+            match mode {
+                "sleep" => {
+                    g.missing = Some(crate::devices::Missing {
+                        udid: "A".into(),
+                        link: Link::Wifi,
+                        since: Instant::now(),
+                        was_ready: true,
+                    });
+                }
+                "selected" => g.persisted.selected_udid = Some("a".into()),
+                "task" => {
+                    daemon.tasks.open("active task", "test", Some("a"), vec![], None).unwrap();
+                }
+                _ => {}
+            }
+            let Round::Device(chosen) = daemon.round_target(&mut g).await else { panic!("{mode}: no device") };
+            if matches!(mode, "selected" | "task") {
+                assert_eq!(chosen, wifi);
+                daemon.online(&mut g, &chosen, None).await;
+                assert_eq!(g.state, DeviceState::WifiWdaUnverified);
+                assert!(g.state.describe().contains("USB"));
+            } else {
+                assert_eq!(chosen, usb);
+                assert!(g.missing.is_none());
+            }
+            assert!(g.persisted.wifi_enabled("A"), "legacy grants can still be revoked explicitly");
+            std::fs::remove_dir_all(root).unwrap();
         }
     }
 }

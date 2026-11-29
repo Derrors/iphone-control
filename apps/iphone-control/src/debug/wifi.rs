@@ -129,13 +129,17 @@ async fn check_native(tunnel: &mut Tunnel, screen: ScreenSize, tap: &[f64]) -> a
     let hid = tunnel.hid(screen, ictl_device::FULL_BITRATE).await?;
     let feed = hid.screen_feed().ok_or_else(|| anyhow::anyhow!("HEVC feed unavailable"))?;
     let mut frames = feed.subscribe().ok_or_else(|| anyhow::anyhow!("HEVC feed closed"))?;
-    feed.request_keyframe();
     let key = tokio::time::timeout(Duration::from_secs(15), async {
+        // As in the viewer, keep asking until the phone starts sending decodable frames.
+        let mut retry = tokio::time::interval(Duration::from_millis(250));
         loop {
-            match frames.recv().await {
-                Ok(f) if f.key => return Ok(f),
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(e) => return Err(e),
+            tokio::select! {
+                _ = retry.tick() => feed.request_keyframe(),
+                frame = frames.recv() => match frame {
+                    Ok(f) if f.key => return Ok(f),
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(e) => return Err(e),
+                },
             }
         }
     })

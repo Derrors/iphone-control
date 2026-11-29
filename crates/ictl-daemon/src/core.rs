@@ -137,10 +137,38 @@ pub struct Snapshot {
     /// for none (docs/dev/multi-instance-plan.md 5.3)
     #[serde(default)]
     pub task_opening: usize,
-    /// The other connected devices another instance controls now (UDID: that instance's name), read when the snapshot
-    /// is asked for; older daemons don't say
+    /// The other connected devices this instance can't switch to, by UDID, read when the
+    /// snapshot is asked for; older daemons don't say
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub controlled_elsewhere: std::collections::BTreeMap<String, String>,
+    pub elsewhere: std::collections::BTreeMap<String, Elsewhere>,
+    /// `select auto` is refused: the default instance beside named ones (or a registry that can't be read). Older
+    /// daemons don't say
+    #[serde(default)]
+    pub no_auto: bool,
+    /// `select` refuses every device: the default instance can't read the instance registry. Older daemons don't say
+    #[serde(default)]
+    pub no_switch: bool,
+}
+
+/// Why this instance can't switch to a device: who has it (what `select` refuses, read when asked)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Elsewhere {
+    /// Another instance controls it now (its lease)
+    Controlled(String),
+    /// Registered to (or being added as) a named instance that doesn't control it now (its service stopped or not
+    /// up yet): the default instance can't take it all the same
+    Registered(String),
+}
+
+impl Elsewhere {
+    /// For a device line, without brackets
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Controlled(n) => ictl_l10n::trf!("由实例 {n} 控制", "controlled by the instance {n}"),
+            Self::Registered(n) => ictl_l10n::trf!("登记给了实例 {n}", "registered to the instance {n}"),
+        }
+    }
 }
 
 /// Which daemon this is (docs/dev/multi-instance-plan.md 3.2, 4.4): reported by the daemon itself, so a command never
@@ -576,7 +604,9 @@ impl Daemon {
             log_tail: Vec::new(),
             instance: None,
             task_opening: 0,
-            controlled_elsewhere: Default::default(),
+            elsewhere: Default::default(),
+            no_auto: false,
+            no_switch: false,
         };
         let (snap, _) = watch::channel(first);
         let tasks = crate::tasks::Tasks::load(Some(cfg.data_dir.join("tasks")));
@@ -820,7 +850,9 @@ impl Daemon {
             log_tail: Vec::new(),
             instance: None,
             task_opening: 0,
-            controlled_elsewhere: Default::default(),
+            elsewhere: Default::default(),
+            no_auto: false,
+            no_switch: false,
         });
     }
 

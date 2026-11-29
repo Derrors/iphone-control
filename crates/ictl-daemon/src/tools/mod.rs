@@ -279,25 +279,17 @@ impl Daemon {
     pub(crate) fn devices_line(&self, g: &Inner) -> Option<String> {
         let pinned = self.pinned(g);
         let current = g.device.as_ref().map(|d| d.udid.as_str());
-        // one another instance has can't be switched to: said so, as `devices` does
-        let others: Vec<(String, bool)> = self
-            .connected_infos(g)
+        // one select refuses (another instance has it, or it is registered to one) is said so, as `devices` does
+        let infos: Vec<_> = self.connected_infos(g).into_iter().filter(|i| Some(i.udid.as_str()) != current).collect();
+        let sw = self.switchable(current, infos.iter().map(|i| i.udid.as_str()));
+        let free = sw.free(current, infos.iter().map(|i| i.udid.as_str()));
+        let others: Vec<String> = infos
             .iter()
-            .filter(|i| Some(i.udid.as_str()) != current)
-            .map(|i| match self.controlled_elsewhere(g, &i.udid) {
-                Some(n) => (
-                    ictl_l10n::trf!(
-                        "{}(由实例 {n} 控制)",
-                        "{} (controlled by the instance {n})",
-                        crate::core::device_label(i)
-                    ),
-                    false,
-                ),
-                None => (crate::core::device_label(i), true),
+            .map(|i| match sw.elsewhere.get(&i.udid) {
+                Some(e) => ictl_l10n::trf!("{}({})", "{} ({})", crate::core::device_label(i), e.describe()),
+                None => crate::core::device_label(i),
             })
             .collect();
-        let free = others.iter().any(|(_, free)| *free);
-        let others: Vec<String> = others.into_iter().map(|(label, _)| label).collect();
         let how = match (&self.cfg.instance, &self.cfg.udid) {
             // a named instance's device is its registration's: it doesn't switch
             (Some(n), _) => ictl_l10n::trf!(
@@ -309,7 +301,7 @@ impl Daemon {
                 " (IPHONE_UDID pins the device; change ~/.config/iphone-control/env to switch)"
             )
             .into(),
-            // every other device another instance's: nothing to switch to
+            // every other device another instance's (or registered to one): nothing to switch to
             (None, None) if !free => String::new(),
             (None, None) => ictl_l10n::tr!(
                 ";用 iphone-control select 或 iphone_select_device 工具切换",
@@ -331,6 +323,9 @@ impl Daemon {
                 let me = g.info.as_ref().map(crate::core::device_label).unwrap_or_default();
                 let mode = if pinned.is_some() {
                     ictl_l10n::tr!("选定", "selected")
+                } else if sw.no_auto {
+                    // beside named instances: kept, but not selected (nothing replaces it if it goes)
+                    ictl_l10n::tr!("没选定", "not selected")
                 } else {
                     ictl_l10n::tr!("自动选", "automatic")
                 };

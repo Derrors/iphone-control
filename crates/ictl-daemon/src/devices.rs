@@ -3,12 +3,12 @@
 //! 同一时间只控制一台（一个 WDA 会话、一把设备锁）。选哪台见 [`crate::machine::pick_device`]：
 //! 选定了就只认那一台；没选定时正在控制的那台一直用到它断开。切换时拆掉上一台的会话，在新的一台上拉起 WDA
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use ictl_device::{Device, DeviceInfo, UsbDevice};
 
-use crate::core::{Daemon, Inner, device_label};
+use crate::core::{Daemon, Elsewhere, Inner, device_label};
 
 /// 按 UDID 或设备名找设备，返回下标：先比 UDID（不分大小写），再比设备名，最后是设备名包含这段文字且只有一台
 pub fn resolve_device(devices: &[DeviceInfo], query: &str) -> Result<usize, String> {
@@ -203,6 +203,41 @@ impl Daemon {
         crate::lease::holder(&self.cfg.devices_dir(), udid).and_then(|h| h.instance_name().map(str::to_owned))
     }
 
+    /// What `select` refuses here, read now, every time (another instance may be under way): which of `udids`
+    /// (beside the one controlled, `current`) another instance controls or, for the default instance, a named one is
+    /// registered to (`may_take` in `switch.rs`); and whether `select auto` is ([`Self::restricted`]).
+    /// The device hints go by it, so they offer no switch `select` refuses. A registry that can't be read: no device
+    /// counted as registered (whose it is isn't known), but the default instance switches to none (`select` refuses
+    /// every one, saying why), nor goes back to automatic
+    pub(crate) fn switchable<'a>(&self, current: Option<&str>, udids: impl IntoIterator<Item = &'a str>) -> Switchable {
+        let scan = self.cfg.instance.is_none().then(|| crate::instance::scan(&self.cfg.registry_dir()).ok());
+        let no_auto = match &scan {
+            Some(Some(s)) => s.any(),
+            // a named instance is pinned; a registry that can't be read counts as having some
+            _ => true,
+        };
+        let mut elsewhere = BTreeMap::new();
+        for u in udids {
+            if current.is_some_and(|c| c.eq_ignore_ascii_case(u)) {
+                continue;
+            }
+            let controlled = crate::lease::holder(&self.cfg.devices_dir(), u)
+                .and_then(|h| h.instance_name().map(str::to_owned))
+                .filter(|n| n != self.cfg.instance_name())
+                .map(Elsewhere::Controlled);
+            let registered = || {
+                let s = scan.as_ref()?.as_ref()?;
+                s.reserved_by(u).map(|n| Elsewhere::Registered(n.to_owned()))
+            };
+            if let Some(e) = controlled.or_else(registered) {
+                elsewhere.insert(u.to_owned(), e);
+            }
+        }
+        // the default instance with a registry that can't be read
+        let no_switch = matches!(scan, Some(None));
+        Switchable { elsewhere, no_auto, no_switch }
+    }
+
     pub(crate) fn list_devices_text(&self, g: &Inner) -> String {
         let infos = self.connected_infos(g);
         if infos.is_empty() {
@@ -214,9 +249,16 @@ impl Daemon {
             };
         }
         let current = g.device.as_ref().map(|d| d.udid.as_str());
+        let sw = self.switchable(current, infos.iter().map(|i| i.udid.as_str()));
         let mode = match (&self.cfg.udid, self.pinned(g)) {
             (Some(u), _) => ictl_l10n::trf!("IPHONE_UDID 固定为 {u}", "IPHONE_UDID pins {u}"),
             (None, Some(p)) => ictl_l10n::trf!("选定了 {p}", "{p} selected"),
+            // beside named instances the default one doesn't choose by itself: one has to be selected
+            (None, None) if sw.no_auto => ictl_l10n::tr!(
+                "没选定(有命名实例时默认实例不自动选)",
+                "none selected (beside named instances the default instance doesn't choose one by itself)"
+            )
+            .into(),
             (None, None) => ictl_l10n::tr!(
                 "自动选(正在控制的那台断开才换)",
                 "automatic (switches only when the controlled one disconnects)"
@@ -235,29 +277,60 @@ impl Daemon {
             } else {
                 ictl_l10n::tr!("没设", "not set")
             };
-            let by = self
-                .controlled_elsewhere(g, &i.udid)
-                .map(|n| ictl_l10n::trf!("（由实例 {n} 控制）", " (controlled by the instance {n})"))
-                .unwrap_or_default();
+            let by =
+                sw.elsewhere.get(&i.udid).map(|e| ictl_l10n::trf!("（{}）", " ({})", e.describe())).unwrap_or_default();
             lines.push(ictl_l10n::trf!(
                 "{mark}{} 自动解锁密码{pin}{by}",
                 "{mark}{} auto-unlock passcode {pin}{by}",
                 device_label(i)
             ));
         }
-        // nothing to switch to when every other device is another instance's
-        let free =
-            infos.iter().any(|i| Some(i.udid.as_str()) != current && self.controlled_elsewhere(g, &i.udid).is_none());
-        if self.cfg.udid.is_none() && infos.len() > 1 && free {
+        if sw.no_switch && infos.len() > 1 {
             lines.push(
                 ictl_l10n::tr!(
-                    "切换:iphone-control select 或 iphone_select_device 工具(UDID 或设备名),auto 改回自动选",
-                    "Switch: iphone-control select or the iphone_select_device tool (UDID or device name), auto to go back to automatic"
+                    "读不了实例登记:现在不能切换设备(iphone-control select 会说明原因)",
+                    "The instance registry can't be read: no device can be switched to now (iphone-control select says why)"
                 )
                 .into(),
             );
         }
+        // nothing to switch to when every other device is another instance's
+        if self.cfg.udid.is_none() && infos.len() > 1 && sw.free(current, infos.iter().map(|i| i.udid.as_str())) {
+            lines.push(if sw.no_auto {
+                ictl_l10n::tr!(
+                    "切换:iphone-control select 或 iphone_select_device 工具(UDID 或设备名)",
+                    "Switch: iphone-control select or the iphone_select_device tool (UDID or device name)"
+                )
+            } else {
+                ictl_l10n::tr!(
+                    "切换:iphone-control select 或 iphone_select_device 工具(UDID 或设备名),auto 改回自动选",
+                    "Switch: iphone-control select or the iphone_select_device tool (UDID or device name), auto to go back to automatic"
+                )
+            }
+            .into());
+        }
         lines.join("\n")
+    }
+}
+
+/// What [`Daemon::switchable`] found
+pub(crate) struct Switchable {
+    /// The devices this instance can't switch to, by UDID
+    pub elsewhere: BTreeMap<String, Elsewhere>,
+    /// `select auto` is refused
+    pub no_auto: bool,
+    /// `select` refuses every device: the default instance can't read the registry. Not `no_auto`: beside named
+    /// instances a device registered to none can still be switched to
+    pub no_switch: bool,
+}
+
+impl Switchable {
+    /// Whether any of `udids` other than `current` can be switched to
+    pub fn free<'a>(&self, current: Option<&str>, udids: impl IntoIterator<Item = &'a str>) -> bool {
+        !self.no_switch
+            && udids
+                .into_iter()
+                .any(|u| current.is_none_or(|c| !c.eq_ignore_ascii_case(u)) && !self.elsewhere.contains_key(u))
     }
 }
 

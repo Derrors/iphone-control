@@ -17,17 +17,12 @@ impl Daemon {
             s.maintenance = crate::maintenance::active();
             s.instance = Some(self.identity());
             s.task_opening = self.task_opening.load(std::sync::atomic::Ordering::SeqCst);
-            // read now: another instance taking or letting go of a device doesn't publish anything here
-            let current = s.device.as_ref().map(|d| d.udid.as_str());
-            s.controlled_elsewhere = s
-                .devices
-                .iter()
-                .filter(|d| Some(d.udid.as_str()) != current)
-                .filter_map(|d| {
-                    let by = crate::lease::holder(&self.cfg.devices_dir(), &d.udid)?.instance_name()?.to_owned();
-                    (by != self.cfg.instance_name()).then(|| (d.udid.clone(), by))
-                })
-                .collect();
+            // read now: another instance taking or letting go of a device, or being added, publishes nothing here
+            let sw =
+                self.switchable(s.device.as_ref().map(|d| d.udid.as_str()), s.devices.iter().map(|d| d.udid.as_str()));
+            s.elsewhere = sw.elsewhere;
+            s.no_auto = sw.no_auto;
+            s.no_switch = sw.no_switch;
             return Response::text(serde_json::to_string_pretty(&s).unwrap_or_default());
         }
         if let Err(e) = check_request(&req) {

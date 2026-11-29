@@ -29,18 +29,19 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
         .filter(|d| Some(d.udid.as_str()) != current)
         .map(|d| {
             let label = ictl_daemon::core::device_label(d);
-            match s.controlled_elsewhere.get(&d.udid) {
-                Some(n) => ictl_l10n::trf!("{label}（由实例 {n} 控制）", "{label} (controlled by the instance {n})"),
+            match s.elsewhere.get(&d.udid) {
+                Some(e) => ictl_l10n::trf!("{label}（{}）", "{label} ({})", e.describe()),
                 None => label,
             }
         })
         .collect();
     if !others.is_empty() {
         let others = others.join(ictl_l10n::tr!("、", ", "));
-        // pinned by IPHONE_UDID (a named instance always is), or every other device another instance's: select can't
-        // switch to any of them
-        let free =
-            s.devices.iter().any(|d| Some(d.udid.as_str()) != current && !s.controlled_elsewhere.contains_key(&d.udid));
+        // pinned by IPHONE_UDID (a named instance always is), or every other device another instance's (or registered
+        // to one): select can't switch to any of them
+        // nor when the registry can't be read (select refuses every device then)
+        let free = !s.no_switch
+            && s.devices.iter().any(|d| Some(d.udid.as_str()) != current && !s.elsewhere.contains_key(&d.udid));
         let line = if s.pinned_by_env || !free {
             ictl_l10n::trf!(
                 "另外接着  {others}（iphone-control devices 查看）",
@@ -59,11 +60,41 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
             "{}",
             ictl_l10n::trf!("选设备    IPHONE_UDID 固定为 {p}", "Device    pinned by IPHONE_UDID to {p}")
         ),
+        (Some(p), false) if s.no_switch => println!(
+            "{}",
+            ictl_l10n::trf!(
+                "选设备    选定了 {p}（读不了实例登记，现在不能换设备）",
+                "Device    {p} selected (the instance registry can't be read: no switching now)"
+            )
+        ),
+        // beside named instances the default one can't go back to automatic: select auto isn't offered
+        (Some(p), false) if s.no_auto => println!(
+            "{}",
+            ictl_l10n::trf!(
+                "选设备    选定了 {p}（有命名实例时，默认实例只控制选定的这台）",
+                "Device    {p} selected (beside named instances the default instance controls only the one selected)"
+            )
+        ),
         (Some(p), false) => println!(
             "{}",
             ictl_l10n::trf!(
                 "选设备    选定了 {p}（iphone-control select auto 改回自动选）",
                 "Device    {p} selected (iphone-control select auto for automatic)"
+            )
+        ),
+        // beside named instances the default one doesn't choose by itself
+        (None, _) if s.no_auto && s.no_switch => println!(
+            "{}",
+            ictl_l10n::tr!(
+                "选设备    没选定（读不了实例登记，现在不能选设备）",
+                "Device    none selected (the instance registry can't be read: no selecting now)"
+            )
+        ),
+        (None, _) if s.no_auto => println!(
+            "{}",
+            ictl_l10n::tr!(
+                "选设备    没选定（有命名实例时默认实例不自动选：iphone-control select <UDID> 选定一台）",
+                "Device    none selected (beside named instances the default instance doesn't choose one: select one with iphone-control select <UDID>)"
             )
         ),
         (None, _) if !others.is_empty() => println!(

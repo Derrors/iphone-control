@@ -78,20 +78,30 @@ impl Daemon {
             // 选定的那台没接、别的接着：usbmuxd 没问题，不是重启它能解决的
             (None, _) if self.pinned(g).is_some() && !g.connected.is_empty() => {
                 let p = self.pinned(g).unwrap_or_default();
-                let how = if self.cfg.udid.is_some() {
-                    ictl_l10n::tr!(
+                // what select would do (as the device hints say): a named instance doesn't switch, the default
+                // one only to a device no other instance has or is registered to
+                let sw = self.switchable(None, g.connected.iter().map(|d| d.udid.as_str()));
+                let how = match (&self.cfg.instance, &self.cfg.udid) {
+                    (Some(_), _) => None,
+                    (None, Some(_)) => Some(ictl_l10n::tr!(
                         "或改 ~/.config/iphone-control/env 里的 IPHONE_UDID",
                         "or change IPHONE_UDID in ~/.config/iphone-control/env"
-                    )
-                } else {
-                    ictl_l10n::tr!(
+                    )),
+                    (None, None) if !sw.free(None, g.connected.iter().map(|d| d.udid.as_str())) => None,
+                    // beside named instances the default one can't go back to automatic
+                    (None, None) if sw.no_auto => Some(ictl_l10n::tr!(
+                        "或 iphone-control select 换成接着的另一台",
+                        "or switch to another connected device with iphone-control select"
+                    )),
+                    (None, None) => Some(ictl_l10n::tr!(
                         "或 iphone-control select 换成接着的另一台(auto 改回自动选)",
                         "or switch to another connected device with iphone-control select (auto for automatic)"
-                    )
+                    )),
                 };
+                let how = how.map(|h| ictl_l10n::trf!(";{h}", "; {h}")).unwrap_or_default();
                 out.push(ictl_l10n::trf!(
-                    "❌ 选定的设备 {p} 没连接\n     → 接上它;{how}",
-                    "❌ The selected device {p} is not connected\n     → plug it in; {how}"
+                    "❌ 选定的设备 {p} 没连接\n     → 接上它{how}",
+                    "❌ The selected device {p} is not connected\n     → plug it in{how}"
                 ));
                 fails += 1;
             }

@@ -278,8 +278,8 @@ impl Daemon {
         g.offline_wifi = false;
         if let Some(d) = &g.device {
             d.disconnect_wifi();
-            self.tasks.connection_changed(&d.udid);
-            g.connected_at = Instant::now();
+            let udid = d.udid.clone();
+            self.connection_changed(g, &udid);
             g.offline_target = Some(ictl_l10n::in_own_lang(|| crate::notify::Target::of(g.info.as_ref())));
             g.device = None;
             g.info = None;

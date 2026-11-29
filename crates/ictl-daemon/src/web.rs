@@ -43,8 +43,7 @@ impl<E: Into<crate::error::Error>> From<E> for EvalError {
 
 /// The kept Web Inspector connection, for one device
 pub(crate) struct WebConn {
-    udid: String,
-    device_id: u32,
+    device: Device,
     w: WebInspector,
     used: Instant,
 }
@@ -133,10 +132,9 @@ impl Daemon {
     /// the health check; skipped while a web request is running
     pub(crate) fn web_housekeeping(&self, controlled: Option<&Device>) {
         if let Ok(mut slot) = self.web.try_lock()
-            && slot.as_ref().is_some_and(|c| {
-                c.used.elapsed() > WEB_IDLE
-                    || !controlled.is_some_and(|d| d.udid == c.udid && d.device_id() == c.device_id)
-            })
+            && slot
+                .as_ref()
+                .is_some_and(|c| c.used.elapsed() > WEB_IDLE || !controlled.is_some_and(|d| d.same_session(&c.device)))
         {
             *slot = None;
         }
@@ -146,7 +144,7 @@ impl Daemon {
 /// The pages, on the kept connection (opened if there is none, or it belongs to another device). A connection that
 /// turns out to be broken is replaced once: listing pages changes nothing on the phone
 async fn web_pages(slot: &mut Option<WebConn>, device: &Device) -> crate::error::Result<(Vec<App>, Vec<Page>)> {
-    if slot.as_ref().is_some_and(|c| c.udid != device.udid || c.device_id != device.device_id()) {
+    if slot.as_ref().is_some_and(|c| !device.same_session(&c.device)) {
         *slot = None;
     }
     for attempt in 0..2 {
@@ -155,7 +153,7 @@ async fn web_pages(slot: &mut Option<WebConn>, device: &Device) -> crate::error:
                 ictl_device::DeviceError::Io(e) => closed_by_phone(&e),
                 e => e.to_string(),
             })?;
-            *slot = Some(WebConn { udid: device.udid.clone(), device_id: device.device_id(), w, used: Instant::now() });
+            *slot = Some(WebConn { device: device.clone(), w, used: Instant::now() });
         }
         let conn = slot.as_mut().ok_or("Web Inspector")?;
         conn.used = Instant::now();

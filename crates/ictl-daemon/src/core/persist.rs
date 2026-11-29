@@ -45,10 +45,6 @@ pub struct Persisted {
     /// A Wi-Fi runner can only be adopted on a tunnel with the same phone-side address.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub tunnel_wdas: std::collections::BTreeMap<String, (u64, IpAddr)>,
-    /// Official pre-marker runners identified by their build over USB. The running process and installed executable
-    /// must both still match before their package may be relaunched on a different listener.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub verified_wda_processes: std::collections::BTreeMap<String, (u64, String)>,
     /// Which way Home and locking work on each device, by UDID ([`Self::ways_for`]). Kept here, not only in memory:
     /// after a restart or switching devices the first Home on an iPad mini 5 tried the way that doesn't work there,
     /// waited 2 s for the home screen, then pressed again (4.4 s instead of 0.8)
@@ -242,30 +238,6 @@ impl Persisted {
         let key =
             self.wifi_udids.iter().find(|u| u.eq_ignore_ascii_case(udid)).cloned().unwrap_or_else(|| udid.to_owned());
         self.wifi_blocked.insert(key)
-    }
-
-    pub(crate) fn verified_wda_for(&self, udid: &str) -> Option<(u64, String)> {
-        self.verified_wda_processes.iter().find(|(k, _)| k.eq_ignore_ascii_case(udid)).map(|(_, v)| v.clone())
-    }
-
-    pub(crate) fn set_verified_wda(&mut self, udid: &str, record: Option<(u64, String)>) -> bool {
-        let existing_key = self.verified_wda_processes.keys().find(|k| k.eq_ignore_ascii_case(udid)).cloned();
-        let current = existing_key.as_ref().and_then(|k| self.verified_wda_processes.get(k));
-        if current == record.as_ref() {
-            return false;
-        }
-        self.verified_wda_processes.retain(|k, _| !k.eq_ignore_ascii_case(udid));
-        if let Some(v) = record {
-            let key = existing_key.unwrap_or_else(|| udid.to_owned());
-            self.verified_wda_processes.insert(key, v);
-        }
-        true
-    }
-
-    pub(crate) fn clear_verified_wda(&mut self, udid: &str) -> bool {
-        let before = self.verified_wda_processes.len();
-        self.verified_wda_processes.retain(|k, _| !k.eq_ignore_ascii_case(udid));
-        self.verified_wda_processes.len() != before
     }
 
     /// 记下这次重签的结果：新字段，加上旧版本认的中文整句（这句照旧用 UTC，和旧版本写的一样）

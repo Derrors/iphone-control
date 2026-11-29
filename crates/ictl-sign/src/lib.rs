@@ -410,11 +410,10 @@ impl Session {
     }
 
     async fn sign_in(&self, work: &Path, input: &Path, output: &Path, udid: &str) -> Result<Signed> {
-        let (app, verified) = ipa::unpack_wda(input, work)?;
+        let app = ipa::unpack(input, work)?;
         let bundles = bundle::collect_sorted(&app)?;
         let main =
             bundles.last().cloned().ok_or_else(|| SignError::Codesign(ictl_l10n::text!("空的 .app", "empty .app")))?;
-        main.mark_wifi_build(verified)?;
         let orig = main.identifier().ok_or_else(|| {
             SignError::Codesign(ictl_l10n::text!(
                 "主程序没有 CFBundleIdentifier",

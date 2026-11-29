@@ -1,6 +1,7 @@
 let firstFrameTimer = 0;
 function feedError() {
   if (S.stream === 'error') return;
+  if (V.noDevice && V.devRetries > 0 && !V.devTimer) V.noDevice = false;
   cancelGestures(); ++feedEpoch;
   clearTimeout(firstFrameTimer); S.stream = 'error'; S.rtt = null;
   stopMjpegTurn(); stopVideo(); cv.hidden = true; live.style.visibility = 'hidden'; live.removeAttribute('src');
@@ -93,15 +94,20 @@ function giveUpVideo(dev, permanent) {
   const key = dev ? 'devTimer' : 'offTimer';
   clearTimeout(V[key]); V[key] = 0;
   if (dev) V.noDevice = true; else V.off = true;
-  if (permanent) return;
+  if (permanent) {
+    if (dev) V.devRetries = 0;
+    return;
+  }
   const n = dev ? (V.devRetries = (V.devRetries || 0) + 1) : (V.offRetries = (V.offRetries || 0) + 1);
-  if (n > VIDEO_RETRY_MS.length) return;
+  // A phone without WDA has no MJPEG fallback. Keep probing native video at the slowest rate while blank.
+  if (n > VIDEO_RETRY_MS.length && !dev) return;
   V[key] = setTimeout(() => {
     V[key] = 0;
+    if (dev && n > VIDEO_RETRY_MS.length && S.stream === 'ok') return;
     if (dev) V.noDevice = false; else V.off = false;
     // the host's H.264 only comes in when the phone's own video isn't used: that one, back already, isn't interrupted
     if (S.mode === 'live' && (dev || !(S.deviceVideo && !V.noDevice))) connect();
-  }, VIDEO_RETRY_MS[n - 1]);
+  }, VIDEO_RETRY_MS[Math.min(n, VIDEO_RETRY_MS.length) - 1]);
 }
 /* 一路画面结束了：出过画面就是断了，照常重连；没出过画面时，服务端或浏览器明确说不行（404、解不了这种编码，
  * `refused`）才不再试，只是断开（服务正在重启、网络抖了一下、解码出错）的过一阵再试，先用下一种 */

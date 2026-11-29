@@ -124,13 +124,49 @@ async fn a_plaintext_network_session_never_accepts_a_device_request() {
         assert_eq!(command(&mut peer).await["Request"].as_string(), Some("StartSession"));
         reply(&mut peer, &[("EnableSessionSSL", false.into())]).await;
     });
-    assert!(matches!(result, Err(IdeviceError::DeviceIdentityVerification)));
-    assert!(failed.identity_failed());
+    assert!(matches!(result, Err(IdeviceError::UnexpectedResponse(_))));
+    assert!(!failed.identity_failed(), "a plaintext refusal cannot revoke a device grant");
+    assert!(lockdown.idevice.get_socket().is_none());
 
     let (raw_phone, _raw_peer) = tokio::io::duplex(64);
     let mut unverified = Idevice::new(Box::new(raw_phone), "test");
     unverified.require_network_tls(NetworkSession::default());
     assert!(unverified.get_socket().is_none(), "pre-TLS network sockets cannot be extracted");
+}
+
+#[tokio::test]
+async fn a_plaintext_refusal_backs_off_only_the_endpoint_that_replied() {
+    use idevice::{
+        provider::{IdeviceProvider, UsbmuxdProvider},
+        usbmuxd::{Connection, UsbmuxdAddr},
+    };
+    let phone = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = phone.local_addr().unwrap();
+    let old = UsbmuxdProvider {
+        addr: UsbmuxdAddr::TcpSocket(addr),
+        device_id: 1,
+        tag: 1,
+        udid: "TEST".into(),
+        label: "test".into(),
+        connection_type: Connection::Network(addr),
+        network_session: Default::default(),
+    };
+    let (socket, peer) = tokio::join!(old.connect(addr.port()), phone.accept());
+    let (mut peer, _) = peer.unwrap();
+    let record = pairing(cert(&KeyPair::generate().unwrap(), 1));
+    let mut lockdown = LockdownClient::new(socket.unwrap());
+    let (refused, ()) = tokio::join!(lockdown.start_session(&record), async {
+        assert_eq!(command(&mut peer).await["Request"].as_string(), Some("StartSession"));
+        reply(&mut peer, &[("Error", "InvalidHostID".into())]).await;
+    });
+    assert!(refused.is_err());
+    assert!(!old.network_session.identity_failed());
+    assert!(
+        matches!(old.connect(addr.port()).await, Err(IdeviceError::Socket(e)) if e.kind() == std::io::ErrorKind::WouldBlock)
+    );
+    let replacement = UsbmuxdProvider { device_id: 2, network_session: Default::default(), ..old };
+    let (connected, _) = tokio::join!(replacement.connect(addr.port()), phone.accept());
+    assert!(connected.is_ok(), "other attachments for the same UDID may authenticate immediately");
 }
 
 #[tokio::test]

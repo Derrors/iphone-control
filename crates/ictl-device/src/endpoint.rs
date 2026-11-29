@@ -75,6 +75,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_open_usb_port_checks_the_pair_of_mux_id_and_udid_on_its_own_connection() {
+        use idevice::usbmuxd::{
+            RawPacket, UsbmuxdAddr,
+            server::{UsbmuxdServerRequest as Request, UsbmuxdServerResponse as Response},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn request(peer: &mut TcpStream) -> Request {
+            let size = peer.read_u32_le().await.unwrap();
+            let mut bytes = vec![0; size as usize];
+            bytes[..4].copy_from_slice(&size.to_le_bytes());
+            peer.read_exact(&mut bytes[4..]).await.unwrap();
+            Request::decode(&RawPacket::try_from(bytes.as_slice()).unwrap()).unwrap()
+        }
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut target = Device::from_usb(&UsbDevice { udid: "Phone-A".into(), device_id: 4 });
+        std::sync::Arc::make_mut(&mut target.provider).addr = UsbmuxdAddr::TcpSocket(listener.local_addr().unwrap());
+        for (udid, expected) in [("Phone-B", false), ("PHONE-A", true)] {
+            let (opened, ()) = tokio::join!(target.connect_port(9100), async {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                assert!(matches!(request(&mut peer).await, Request::ListDevices));
+                let props: plist::Dictionary =
+                    [("ConnectionType", plist::Value::from("USB")), ("SerialNumber", udid.into())]
+                        .into_iter()
+                        .collect();
+                let record: plist::Dictionary =
+                    [("DeviceID", plist::Value::from(4u32)), ("Properties", props.into())].into_iter().collect();
+                peer.write_all(&Vec::from(Response::DeviceList(vec![record.into()]).into_packet(4))).await.unwrap();
+                if expected {
+                    assert!(matches!(request(&mut peer).await, Request::Connect { device_id: 4, port: 9100 }));
+                    peer.write_all(&Vec::from(Response::Result(0).into_packet(4))).await.unwrap();
+                } else {
+                    assert_eq!(peer.read(&mut [0]).await.unwrap(), 0, "no Connect sent to the reassigned ID");
+                }
+            });
+            assert_eq!(opened.is_ok(), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn list_devices_decodes_darwin_sockaddrs_and_scope_ids() {
         use idevice::usbmuxd::{UsbmuxdConnection, server::UsbmuxdServerResponse};
         use tokio::io::AsyncWriteExt;

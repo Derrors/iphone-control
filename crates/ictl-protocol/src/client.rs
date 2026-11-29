@@ -144,6 +144,10 @@ pub const EXPECT_UDID: &str = "expect_udid";
 /// The live view whose geometry was used to calculate a coordinate.
 pub const EXPECT_VIEW: &str = "expect_view";
 
+/// An endpoint-guarded request uses a distinct operation. An older daemon that starts
+/// between batch steps rejects it rather than silently ignoring a new request field.
+pub const ON_ENDPOINT: &str = "on_endpoint";
+
 /// Request key carrying a task's token (docs/task-control.md): the request is part of that task. While a task is
 /// active the daemon only lets requests with its token act on the phone (and holds them while the task is paused or
 /// taken over); a token of a task that ended refuses everything. Set it with [`join_task`] or [`as_task`]
@@ -273,13 +277,29 @@ pub async fn exchange_on(
     expect_view: Option<&str>,
     flag: Option<&str>,
 ) -> Result<Response, ExchangeError> {
+    exchange_on_endpoint(socket, req, timeout, expect_udid, expect_view, flag, None).await
+}
+
+/// Execute on the same attachment as a previous daemon snapshot, including across a daemon restart.
+pub async fn exchange_on_endpoint(
+    socket: &std::path::Path,
+    req: &Request,
+    timeout: Option<std::time::Duration>,
+    expect_udid: Option<&str>,
+    expect_view: Option<&str>,
+    flag: Option<&str>,
+    endpoint: Option<&str>,
+) -> Result<Response, ExchangeError> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let mut stage = FailureStage::Connect;
     let exchange = async {
         let stream = connect(socket).await?;
         let (r, mut w) = stream.into_split();
         stage = FailureStage::Preflight;
-        let mut v = serde_json::to_value(req)?;
+        let mut v = match endpoint {
+            Some(id) => serde_json::json!({"op": ON_ENDPOINT, "endpoint": id, "request": req}),
+            None => serde_json::to_value(req)?,
+        };
         if let Some(o) = v.as_object_mut() {
             o.insert(CANCEL_ON_CLOSE.into(), true.into());
             o.insert(LANG.into(), ictl_l10n::lang().code().into());

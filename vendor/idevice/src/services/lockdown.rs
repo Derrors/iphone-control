@@ -276,30 +276,23 @@ impl LockdownClient {
         });
         self.idevice.send_plist(request).await?;
 
-        let response = self.idevice.read_plist().await?;
-        if self.idevice.network_session.is_some()
-            && response
-                .get("EnableSessionSSL")
-                .and_then(plist::Value::as_boolean)
-                != Some(true)
-        {
-            self.idevice.record_identity_failure();
-            return Err(IdeviceError::DeviceIdentityVerification);
-        }
-        match response.get("EnableSessionSSL") {
-            Some(plist::Value::Boolean(enable)) => {
-                if !enable {
-                    return Err(IdeviceError::UnexpectedResponse(
-                        "EnableSessionSSL is false in StartSession response".into(),
-                    ));
-                }
-            }
-            _ => {
-                return Err(IdeviceError::UnexpectedResponse(
+        let response = self.idevice.read_plist().await.and_then(|response| {
+            match response.get("EnableSessionSSL").and_then(plist::Value::as_boolean) {
+                Some(true) => Ok(response),
+                Some(false) => Err(IdeviceError::UnexpectedResponse(
+                    "EnableSessionSSL is false in StartSession response".into(),
+                )),
+                None => Err(IdeviceError::UnexpectedResponse(
                     "missing EnableSessionSSL in StartSession response".into(),
-                ));
+                )),
             }
-        }
+        });
+        let response = response.inspect_err(|_| {
+            if let Some(session) = &self.idevice.network_session {
+                session.defer_retry();
+                self.idevice.socket.take();
+            }
+        })?;
 
         // Capture the SessionID so we can later formally StopSession (see `stop_session`).
         self.session_id = response

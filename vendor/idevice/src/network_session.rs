@@ -2,6 +2,7 @@
 use std::{
     net::{Shutdown, TcpStream},
     sync::{Arc, Mutex, Weak},
+    time::{Duration, Instant},
 };
 
 use crate::IdeviceError;
@@ -27,7 +28,21 @@ impl Status {
 #[derive(Debug, Default)]
 struct State {
     status: Status,
+    retry_after: Option<Instant>,
     sockets: Vec<Weak<TcpStream>>,
+}
+
+impl State {
+    fn check(&self) -> Result<(), IdeviceError> {
+        self.status.check()?;
+        if self.retry_after.is_some_and(|next| Instant::now() < next) {
+            return Err(IdeviceError::Socket(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "wireless endpoint refused TLS; retry later",
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -40,6 +55,12 @@ impl NetworkSession {
 
     pub fn disconnect(&self) {
         self.close(Status::Disconnected);
+    }
+
+    /// A pre-TLS refusal has no authenticated identity. Rate-limit new dials of
+    /// this attachment without closing its authenticated sibling connections.
+    pub(crate) fn defer_retry(&self) {
+        self.0.lock().unwrap().retry_after = Some(Instant::now() + Duration::from_secs(30));
     }
 
     pub(crate) fn reject_identity(&self) {
@@ -61,7 +82,7 @@ impl NetworkSession {
         &self,
         address: std::net::SocketAddr,
     ) -> Result<Box<dyn crate::ReadWrite>, IdeviceError> {
-        self.0.lock().unwrap().status.check()?;
+        self.0.lock().unwrap().check()?;
         let socket = tokio::net::TcpStream::connect(address).await?;
         socket.set_nodelay(true)?;
         let socket = socket.into_std()?;
@@ -70,7 +91,7 @@ impl NetworkSession {
 
         // Close may have run during connect. Register before exposing any I/O.
         let mut state = self.0.lock().unwrap();
-        state.status.check()?;
+        state.check()?;
         state.sockets.retain(|s| s.strong_count() != 0);
         state.sockets.push(Arc::downgrade(&shutdown_handle));
         Ok(Box::new(io::TrackedSocket {

@@ -244,7 +244,17 @@ impl Daemon {
         if cached.value.as_ref().is_some_and(|i| !i.product_version.is_empty()) {
             return;
         }
-        let device = Device::from_endpoint(d);
+        // A Wi-Fi probe uses the selected session's retry/identity state. Before selection
+        // there is only an advertised endpoint, so bound retries of that metadata probe too.
+        if d.link == Link::Wifi && !cached.due(Instant::now()) {
+            return;
+        }
+        let device = g
+            .device
+            .as_ref()
+            .filter(|active| active.is_endpoint(d))
+            .cloned()
+            .unwrap_or_else(|| Device::from_endpoint(d));
         if let Ok(info) = device.info().await
             && let Some(cached) = g.infos.get_mut(&d.udid)
         {
@@ -258,8 +268,8 @@ impl Daemon {
     pub(crate) fn link_description(&self, g: &Inner, udid: &str) -> &'static str {
         g.connected
             .iter()
-            .find(|e| e.udid == udid)
-            .map(|e| link_label(e.link, g.links.get(udid).map(Vec::as_slice).unwrap_or_default()))
+            .find(|e| e.udid.eq_ignore_ascii_case(udid))
+            .map(|e| link_label(e.link, g.links.get(&e.udid).map(Vec::as_slice).unwrap_or_default()))
             .unwrap_or(ictl_l10n::tr!("离线", "offline"))
     }
 
@@ -329,7 +339,7 @@ impl Daemon {
         Switchable { elsewhere, no_auto, no_switch }
     }
 
-    pub(crate) fn list_devices_text(&self, g: &Inner) -> String {
+    pub(crate) fn list_devices_text(&self, g: &Inner, links: bool) -> String {
         let infos = self.connected_infos(g);
         if infos.is_empty() {
             return match self.pinned(g) {
@@ -358,7 +368,7 @@ impl Daemon {
         };
         let mut lines = vec![ictl_l10n::trf!("接着 {} 台,{mode}:", "{} connected, {mode}:", infos.len())];
         for i in &infos {
-            let mark = if Some(i.udid.as_str()) == current {
+            let mark = if current.is_some_and(|c| c.eq_ignore_ascii_case(&i.udid)) {
                 ictl_l10n::tr!("→ 正在控制 ", "→ controlled ")
             } else {
                 "  "
@@ -370,11 +380,14 @@ impl Daemon {
             };
             let by =
                 sw.elsewhere.get(&i.udid).map(|e| ictl_l10n::trf!("（{}）", " ({})", e.describe())).unwrap_or_default();
+            let mut label = device_label(i);
+            if links {
+                label.push_str(" · ");
+                label.push_str(self.link_description(g, &i.udid));
+            }
             lines.push(ictl_l10n::trf!(
-                "{mark}{} · {} 自动解锁密码{pin}{by}",
-                "{mark}{} · {} auto-unlock passcode {pin}{by}",
-                device_label(i),
-                self.link_description(g, &i.udid)
+                "{mark}{label} 自动解锁密码{pin}{by}",
+                "{mark}{label} auto-unlock passcode {pin}{by}"
             ));
         }
         if sw.no_switch && infos.len() > 1 {
@@ -432,6 +445,23 @@ mod tests {
 
     fn endpoint(udid: &str, device_id: u32, link: Link) -> Endpoint {
         Endpoint { udid: udid.into(), device_id, link, network_address: None }
+    }
+
+    #[tokio::test]
+    async fn default_device_listing_preserves_the_usb_line() {
+        let (d, dir) = crate::core::tests::test_daemon("usb-list-format");
+        let mut g = d.inner.lock().await;
+        let usb = endpoint("A", 1, Link::Usb);
+        g.device = Some(Device::from_endpoint(&usb));
+        g.connected = vec![usb];
+        g.infos.entry("A".into()).or_default().take(dev("A", "Test Phone"));
+        ictl_l10n::with_lang(ictl_l10n::Lang::En, || {
+            let old = "→ controlled Test Phone (iPhone16,2 iOS 27.0, A) auto-unlock passcode not set";
+            assert!(d.list_devices_text(&g, false).lines().any(|line| line == old));
+            let extended = old.replace(" auto-unlock", " · USB auto-unlock");
+            assert!(d.list_devices_text(&g, true).lines().any(|line| line == extended));
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

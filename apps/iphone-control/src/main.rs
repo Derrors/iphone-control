@@ -249,9 +249,9 @@ enum ServiceAction {
 #[derive(Subcommand)]
 enum WifiAction {
     #[command(about = ictl_l10n::tr!("经 USB 为这台设备打开 Wi-Fi 控制", "Enable Wi-Fi control for this device over USB"))]
-    On { device: Option<String> },
+    On { udid: Option<String> },
     #[command(about = ictl_l10n::tr!("关闭 Wi-Fi 控制（离线设备可用 UDID 指定）", "Disable Wi-Fi control (use the UDID for an offline device)"))]
-    Off { device: Option<String> },
+    Off { udid: Option<String> },
     #[command(about = ictl_l10n::tr!("查看打开了 Wi-Fi 控制的设备和当前连接", "List enabled devices and their current connection"))]
     List,
 }
@@ -259,8 +259,8 @@ enum WifiAction {
 impl WifiAction {
     fn request(action: Option<Self>) -> Request {
         match action {
-            Some(Self::On { device }) => Request::Wifi { udid: device, on: true },
-            Some(Self::Off { device }) => Request::Wifi { udid: device, on: false },
+            Some(Self::On { udid }) => Request::Wifi { udid, on: true },
+            Some(Self::Off { udid }) => Request::Wifi { udid, on: false },
             Some(Self::List) | None => Request::WifiList,
         }
     }

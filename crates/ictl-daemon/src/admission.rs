@@ -1,13 +1,13 @@
 //! Admission (docs/dev/multi-instance-plan.md 4.1): work on the device that goes on without the device lock
 //! (`Inner`) holds a [`Pass`] for as long as it runs: crash reports and uninstalling, installs, re-signing, Web
-//! Inspector, screen streams. A pass belongs to the lease it was taken under (its generation, moved on with every
-//! lease taken).
+//! Inspector, screen streams. Each pass holds its lease and records the generation of its device attachment.
 //!
 //! Switching to another device closes the gate (nothing new is let in, "switching"), ends the streams
 //! ([`Pass::revoked`]: their clients connect again), then waits a bounded time for the passes to go
 //! ([`Gate::drain`]), without holding the device lock: a pass's work may need it to finish. Long work (a re-signing
 //! takes up to 15 minutes, an install minutes) isn't waited for: the switch is refused at once, saying what is under
-//! way ([`Gate::close`]).
+//! way ([`Gate::close`]). An automatic handoff waits for long work as well ([`Gate::drain_all`]) and defers
+//! switching if its deadline expires.
 //!
 //! Requests that hold the device lock throughout need no pass: the switch closes the gate under that lock, and a
 //! request that gets the lock afterwards finds it closed ([`Gate::check_open`]).
@@ -60,6 +60,15 @@ impl Default for Gate {
     }
 }
 
+/// Keeps admission closed through cleanup and disconnect, including while Inner is released.
+pub(crate) struct Handoff<'a>(&'a Gate);
+
+impl Drop for Handoff<'_> {
+    fn drop(&mut self) {
+        self.0.reopen();
+    }
+}
+
 /// Held by work on the device that goes on without the device lock
 #[derive(Debug)]
 pub struct Pass {
@@ -85,12 +94,12 @@ impl Gate {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// The lease generation now
+    /// The current attachment generation
     pub fn generation(&self) -> u64 {
         self.lock().generation
     }
 
-    /// A new lease was taken (`hold`), or the one held let go of (`None`): what is let in from now on belongs to it
+    /// A new lease or attachment was taken, or the lease was released (`None`).
     pub fn advance(&self, hold: Option<crate::lease::Hold>) -> u64 {
         let mut s = self.lock();
         s.generation += 1;
@@ -120,6 +129,12 @@ impl Gate {
         }
         let hold = s.hold.clone();
         Ok(Pass { gate: self.clone(), generation: s.generation, epoch: *self.revoked.borrow(), long: id, _hold: hold })
+    }
+
+    pub fn pause_for_handoff(&self) -> Handoff<'_> {
+        self.close();
+        self.revoke_streams();
+        Handoff(self)
     }
 
     /// Closes the gate for a switch. Returns the long work under way: a switch doesn't wait for it
@@ -153,16 +168,28 @@ impl Gate {
     /// Waits up to `within` for the short work's passes to go. Long work isn't waited for: a switch is refused while
     /// there is any ([`Self::close`]), a daemon stopping doesn't wait for it. `Err`: how many are still held
     pub async fn drain(&self, within: Duration) -> Result<(), usize> {
+        self.drain_count(within, Self::short).await
+    }
+
+    /// Automatic handoff keeps the old endpoint until installs and re-signing have finished as well.
+    pub async fn drain_all(&self, within: Duration) -> Result<(), usize> {
+        self.drain_count(within, Self::in_progress).await
+    }
+
+    async fn drain_count(&self, within: Duration, count: fn(&Self) -> usize) -> Result<(), usize> {
         let deadline = tokio::time::Instant::now() + within;
         loop {
             let released = self.released.notified();
             tokio::pin!(released);
             released.as_mut().enable();
-            if self.short() == 0 {
+            if count(self) == 0 {
                 return Ok(());
             }
             if tokio::time::timeout_at(deadline, released).await.is_err() {
-                return Err(self.short());
+                return match count(self) {
+                    0 => Ok(()),
+                    left => Err(left),
+                };
             }
         }
     }

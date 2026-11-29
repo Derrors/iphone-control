@@ -75,7 +75,7 @@ impl Daemon {
             );
             self.publish(&g);
         }
-        if let Err(e) = self.resign_now(true, Some(&udid)).await {
+        if let Err(e) = self.resign_now(true, Some(&udid), None).await {
             let mut g = self.inner.lock().await;
             self.notify(&mut g, Event::ResignFailed(e.to_string()));
         }
@@ -219,11 +219,14 @@ impl Daemon {
         self: &Arc<Self>,
         force: bool,
         expect: Option<&str>,
+        endpoint: Option<&str>,
     ) -> crate::error::Result<String> {
         let maintenance = crate::maintenance::shared()?;
         let (device, name, pass) = {
             let mut g = self.inner.lock().await;
             let g = &mut *g;
+            self.gate.check_open()?;
+            self.check_endpoint(g, endpoint)?;
             if g.missing.is_some() || g.device.as_ref().is_some_and(ictl_device::Device::identity_failed) {
                 return Err(ictl_l10n::tr!("设备连接尚未就绪", "The device connection is not ready").into());
             }
@@ -281,9 +284,8 @@ impl Daemon {
             if device.link() == ictl_device::Link::Wifi { Duration::from_secs(30 * 60) } else { RESIGN_TIMEOUT };
         let signed_udid = device.udid.clone();
         let account = self.account();
-        let (wda_dir, unsigned, signed_path) =
-            (self.cfg.wda_dir(), self.cfg.wda_unsigned.clone(), self.cfg.wda_signed());
-        let use_cache = self.cfg.wda_unsigned_is_cache();
+        let (wda_dir, signed_path) = (self.cfg.wda_dir(), self.cfg.wda_signed());
+        let (unsigned, use_cache) = self.cfg.unsigned_wda_source();
         if use_cache && !unsigned.is_file() {
             self.log.log(&ictl_l10n::log_trf!(
                 "还没有未签名的 WDA 包，先下载 {}",
@@ -335,9 +337,8 @@ impl Daemon {
             }
         };
         // the device signed for is still the one this instance holds (no switch, no other lease since)
-        let current = pass.as_ref().is_some_and(|p| p.current());
-
         let mut g = self.inner.lock().await;
+        let current = pass.as_ref().is_some_and(|p| p.current());
         let g = &mut *g;
         g.resigning = false;
         if resign_device.identity_failed() {
@@ -362,12 +363,11 @@ impl Daemon {
                 // 刚用它签成功，本机的证书肯定在团队里
                 g.own_cert = Some((Instant::now(), true));
                 let exp = s.profile.expires.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-                g.persisted.clear_verified_wda(&signed_udid);
                 self.forget_detached_for(g, &signed_udid);
                 g.persisted.record_resign(now_secs(), None);
                 // what was signed describes that device: written only while it is still the one held (the lease of
                 // then); otherwise the device controlled now keeps its own, and the next check looks at it again
-                let here = current && g.device.as_ref().is_some_and(|d| d.udid == signed_udid);
+                let here = current && g.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&signed_udid));
                 if here {
                     g.persisted.team_id = Some(s.team_id);
                     g.persisted.wda_bundle = Some(s.bundle_id);

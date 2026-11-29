@@ -30,13 +30,6 @@ impl StoppedWda {
     }
 }
 
-/// Whether process `pid` in the phone's process list is WDA
-pub(crate) fn is_wda(procs: &[(u64, String)], pid: u64) -> bool {
-    procs.iter().any(|(p, path)| {
-        *p == pid && std::path::Path::new(path).ends_with("WebDriverAgentRunner-Runner.app/WebDriverAgentRunner-Runner")
-    })
-}
-
 /// What a stop must find to end process `pid` ([`stop`])
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Expect<'a> {
@@ -45,7 +38,7 @@ pub(crate) enum Expect<'a> {
     /// launch ends it)
     Created { executable: Option<&'a str>, started: Option<&'a str> },
     /// Only in an older version's `state.json`, for a device without any shared record: a WDA with that pid
-    Legacy,
+    Legacy { bundle: Option<&'a str> },
 }
 
 /// The executable process `pid` runs, as the phone lists it
@@ -78,13 +71,27 @@ pub(crate) fn same_process(executable: Option<&str>, started: Option<&str>, rec_
 /// Ends the WDA launched in the background earlier (`pid`, as `expect` says it must be) if it still runs: SIGKILL
 /// through AppService (DVT's `kill_app` leaves WDA running), then waits up to 2 s for it to leave the process list.
 /// Another process with that pid, even of the same app, is left alone
-pub(crate) async fn stop(t: &mut Tunnel, pid: u64, expect: Expect<'_>) -> StoppedWda {
+pub(crate) async fn stop(device: &ictl_device::Device, t: &mut Tunnel, pid: u64, expect: Expect<'_>) -> StoppedWda {
     let procs = match t.processes().await {
         Ok(p) => p,
         Err(e) => return StoppedWda::Failed(pid, e.to_string()),
     };
-    if !is_wda(&procs, pid) {
-        return StoppedWda::NotRunning(pid);
+    let Some(current) = executable_of(&procs, pid) else { return StoppedWda::NotRunning(pid) };
+    if let Expect::Legacy { bundle } = expect {
+        // Old state has only a PID. Identify the configured app through installation_proxy.
+        // Without a bundle record only the original standard runner can be recognized.
+        let matches = match bundle {
+            Some(bundle) => match device.list_apps(false).await {
+                Ok(apps) => ictl_device::apps::bundle_of_process(&current, &apps).as_deref() == Some(bundle),
+                Err(e) => return StoppedWda::Failed(pid, e.to_string()),
+            },
+            None => {
+                std::path::Path::new(&current).ends_with("WebDriverAgentRunner-Runner.app/WebDriverAgentRunner-Runner")
+            }
+        };
+        if !matches {
+            return StoppedWda::NotRunning(pid);
+        }
     }
     if let Expect::Created { executable, started } = expect {
         let (Some(executable), Some(started)) = (executable, started) else {
@@ -98,7 +105,7 @@ pub(crate) async fn stop(t: &mut Tunnel, pid: u64, expect: Expect<'_>) -> Stoppe
             Ok(s) => s.get(&pid).cloned(),
             Err(e) => return StoppedWda::Failed(pid, e.to_string()),
         };
-        match same_process(executable_of(&procs, pid).as_deref(), now.as_deref(), executable, started) {
+        match same_process(Some(&current), now.as_deref(), executable, started) {
             Same::Yes => {}
             // that pid is another process now (the phone restarted, the app launched again)
             Same::Other => return StoppedWda::NotRunning(pid),
@@ -118,7 +125,7 @@ pub(crate) async fn stop(t: &mut Tunnel, pid: u64, expect: Expect<'_>) -> Stoppe
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        if t.processes().await.is_ok_and(|p| !is_wda(&p, pid)) {
+        if t.processes().await.is_ok_and(|p| executable_of(&p, pid).as_deref() != Some(current.as_str())) {
             return StoppedWda::Ended(pid);
         }
         if Instant::now() >= deadline {
@@ -251,9 +258,9 @@ pub async fn end_recorded(cfg: &Config) -> Vec<(String, StoppedWda)> {
             Ok(mut t) => {
                 let expect = match &shared {
                     Some(_) => Expect::Created { executable: exe.as_deref(), started: started.as_deref() },
-                    None => Expect::Legacy,
+                    None => Expect::Legacy { bundle: state.wda_bundle.as_deref() },
                 };
-                let s = stop(&mut t, pid, expect).await;
+                let s = stop(&device, &mut t, pid, expect).await;
                 t.close().await;
                 s
             }
@@ -315,15 +322,10 @@ mod tests {
     }
 
     #[test]
-    fn only_the_wda_runner_with_that_pid_is_wda() {
-        let procs = vec![
-            (10, "/private/var/containers/Bundle/Application/X/WebDriverAgentRunner-Runner.app/WebDriverAgentRunner-Runner".into()),
-            (11, "/Applications/MobileSafari.app/MobileSafari".into()),
-            (13, "/Applications/WebDriverAgentRunner-Helper.app/Other".into()),
-        ];
-        assert!(is_wda(&procs, 10));
-        assert!(!is_wda(&procs, 11), "another app");
-        assert!(!is_wda(&procs, 12), "gone");
-        assert!(!is_wda(&procs, 13), "a similar name cannot identify a recycled pid");
+    fn custom_usb_runner_keeps_its_process_identity() {
+        let path = "/private/var/containers/Bundle/Application/X/Custom.app/AutomationHost";
+        let procs = vec![(17, path.into())];
+        assert_eq!(same_process(executable_of(&procs, 17).as_deref(), Some("1"), path, "1"), Same::Yes);
+        assert_eq!(same_process(executable_of(&procs, 17).as_deref(), Some("2"), path, "1"), Same::Other);
     }
 }

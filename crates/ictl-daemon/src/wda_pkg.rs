@@ -8,19 +8,13 @@ use sha2::{Digest, Sha256};
 pub const WDA_VERSION: &str = "v16.15.3";
 pub const WDA_SHA256: &str = "2176793538d902f6b1e61291e9997f68d306541f222ea715d256a7c6ce9d4fc5";
 
-/// The verified upstream archive's FBSessionCommands build timestamp and framework plist version.
-pub(crate) fn official_usb_build(status: &serde_json::Value) -> bool {
-    let build = &status["value"]["build"];
-    build["version"] == "16.15.2" && build["time"] == "Oct 16 2026 21:38:41"
-}
-
 fn url() -> String {
     format!("https://github.com/appium/WebDriverAgent/releases/download/{WDA_VERSION}/WebDriverAgentRunner-Runner.zip")
 }
 
 /// `dest` 不存在就下载并转换。先写临时文件再改名，中途失败不会留下半个包
 pub async fn ensure(dest: &Path) -> Result<(), ictl_l10n::Text> {
-    if ictl_sign::ipa::verified_wifi_wda(dest).unwrap_or(false) {
+    if ictl_sign::ipa::official_wda(dest).unwrap_or(false) {
         return Ok(());
     }
     let dir = dest
@@ -60,18 +54,4 @@ pub async fn ensure(dest: &Path) -> Result<(), ictl_l10n::Text> {
         return Err(ictl_l10n::textf!("转换 WDA 包失败：{e}", "Converting the WDA package failed: {e}"));
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn the_framework_version_alone_cannot_identify_the_fixed_release() {
-        let status = |time| json!({"value":{"build":{"version":"16.15.2","time": time}}});
-        assert!(official_usb_build(&status("Oct 16 2026 21:38:41")));
-        assert!(!official_usb_build(&status("Oct 15 2026 21:38:41")));
-        assert!(!official_usb_build(&json!({"value":{"ready":true}})));
-    }
 }

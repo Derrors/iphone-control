@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use ictl_device::MuxEvent;
 #[cfg(test)]
 use ictl_device::UsbmuxdAddr;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 /// Initial reconnect delay when usbmuxd `Listen` fails or drops.
@@ -80,21 +80,18 @@ impl Backoff {
 ///
 /// The caller should `abort()` and `await` the returned [`JoinHandle`] during daemon shutdown so
 /// the underlying usbmuxd socket closes immediately.
-pub(crate) fn spawn(wake: Arc<Notify>) -> JoinHandle<()> {
-    spawn_with(wake, Target::System, Policy::default())
+pub(crate) fn spawn(wake: Arc<Notify>, mux_session: watch::Sender<u64>) -> JoinHandle<()> {
+    tokio::spawn(run(wake, mux_session, Target::System, Policy::default()))
 }
 
-fn spawn_with(wake: Arc<Notify>, target: Target, policy: Policy) -> JoinHandle<()> {
-    tokio::spawn(run(wake, target, policy))
-}
-
-async fn run(wake: Arc<Notify>, target: Target, policy: Policy) {
+async fn run(wake: Arc<Notify>, mux_session: watch::Sender<u64>, target: Target, policy: Policy) {
     let mut backoff = Backoff::new(policy.min_backoff, policy.max_backoff, policy.stable_after);
     let mut logged_once = false;
     loop {
         let mut connected_at: Option<Instant> = None;
         let on_connected = || {
             connected_at = Some(Instant::now());
+            mux_session.send_modify(|generation| *generation += 1);
             if !logged_once {
                 logged_once = true;
                 tracing::info!(
@@ -138,6 +135,11 @@ async fn run(wake: Arc<Notify>, target: Target, policy: Policy) {
                 ictl_device::watch_endpoints_at(addr, *handshake_timeout, on_connected, on_event).await
             }
         };
+        if connected_at.is_some() {
+            // Existing USB attachments may have been selected against a different mux process.
+            mux_session.send_modify(|generation| *generation += 1);
+            wake.notify_one();
+        }
         let connected_for = connected_at.map(|t| t.elapsed());
         let delay = backoff.next_delay(connected_for);
         match res {
@@ -277,7 +279,7 @@ mod tests {
             let target = Target::Custom { addr, handshake_timeout: Duration::from_secs(2) };
 
             // Start watcher while socket does not yet exist (exercises connect failure + backoff).
-            let watcher = spawn_with(daemon.wake.clone(), target, policy);
+            let watcher = tokio::spawn(run(daemon.wake.clone(), daemon.mux_session.clone(), target, policy));
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert!(!watcher.is_finished(), "watcher must keep retrying when usbmuxd is absent");
 
@@ -300,7 +302,13 @@ mod tests {
             }
 
             // Drop connection #1 to simulate usbmuxd restart.
+            let old_generation = daemon.mux_generation();
+            let mut mux = daemon.mux_session.subscribe();
             drop(conn1);
+            tokio::time::timeout(Duration::from_secs(1), mux.wait_for(|g| *g != old_generation))
+                .await
+                .expect("dropping the mux session must invalidate USB routes")
+                .unwrap();
 
             // Connection #2: watcher reconnects after backoff and forwards USB detach.
             let (mut conn2, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())

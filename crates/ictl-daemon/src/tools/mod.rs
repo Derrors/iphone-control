@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use ictl_device::{
-    AppInfo, Button, ClipboardRestore, DeviceError, HidSession, Rotation, ScreenSize, apps, hid::ascii_to_usage,
+    AppInfo, Button, ClipboardRestore, DeviceError, HidSession, Rotation, ScreenSize, Tunnel, apps, hid::ascii_to_usage,
 };
 use ictl_ui::{self as elements, TapPoint, Tree};
 use ictl_unlock::UnlockError;
@@ -232,23 +232,23 @@ impl Daemon {
         let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         // HID 触摸按设备竖放的坐标归一化
         let screen = screen.portrait();
-        let t = self
+        let was_open = self
             .ensure_tunnel(g, &device)
             .await
-            .map_err(|e| ictl_l10n::trf!("HID 后备路线不可用：{e}", "HID fallback unavailable: {e}"))?;
-        let was_open = t.hid_open();
-        // boxed, as the screenshot above: opening the session is a large future
-        if let Err(e) = Box::pin(t.hid(screen, max_bitrate)).await {
+            .map_err(|e| ictl_l10n::trf!("HID 后备路线不可用：{e}", "HID fallback unavailable: {e}"))?
+            .hid_open();
+        if !was_open {
+            // Media can already be running when opening the HID clients fails. Keep the marker
+            // through failures and daemon exits until the phone acknowledges a stop.
+            let udid = g.hid_orphans.keys().find(|u| u.eq_ignore_ascii_case(&device.udid)).unwrap_or(&device.udid);
+            g.hid_marker = crate::hidmark::mark(&self.cfg.hid_marker_dir(), udid);
+        }
+        let tunnel = g.tunnel.as_mut().expect("刚建好");
+        if let Err(e) = Box::pin(tunnel.hid(screen, max_bitrate)).await {
             self.drop_tunnel(g).await;
             return Err(ictl_l10n::trf!("HID 后备路线不可用：{e}", "HID fallback unavailable: {e}").into());
         }
-        // a new session: marked until it closes properly, so a daemon that ends without closing it is noticed by the
-        // next one ([`crate::hidmark`])
-        if !was_open {
-            g.hid_marker = crate::hidmark::mark(&self.cfg.hid_marker_dir(), &device.udid);
-        }
-        // 第二次调用直接返回已开好的会话（这样写是为了绕开借用检查对条件返回的限制）
-        Ok(Box::pin(g.tunnel.as_mut().expect("刚建好").hid(screen, max_bitrate)).await?)
+        Ok(g.tunnel.as_mut().and_then(Tunnel::open_hid).expect("刚建好"))
     }
 
     async fn hid_do<F>(&self, g: &mut Inner, f: F) -> crate::error::Result<()>

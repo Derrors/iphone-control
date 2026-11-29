@@ -17,6 +17,24 @@ use crate::protocol::Response;
 /// Connecting to WDA's port and sending the request, at most
 const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 
+#[derive(Clone)]
+pub(crate) struct PublishedRoute {
+    pub udid: String,
+    pub transport: DeviceTransport,
+    pub usb_mux_generation: Option<u64>,
+}
+
+impl Daemon {
+    pub(crate) fn mux_generation(&self) -> u64 {
+        *self.mux_session.borrow()
+    }
+
+    pub(crate) fn usb_route_invalidated(&self, g: &crate::core::Inner) -> bool {
+        g.device.as_ref().is_some_and(|d| d.link() == ictl_device::Link::Usb)
+            && g.usb_mux_generation != self.mux_generation()
+    }
+}
+
 /// Serves one [`crate::protocol::Request::MjpegStream`] connection until either side closes it
 pub(crate) async fn stream(
     d: &Daemon,
@@ -29,7 +47,8 @@ pub(crate) async fn stream(
         Err(e) => return answer(&mut w, Response::error(e)).await,
     };
     let mut routes = d.mjpeg_route.subscribe();
-    let (udid, transport) = match selected(d, expect_udid.as_deref(), &mut routes) {
+    let mut mux = d.mux_session.subscribe();
+    let route = match selected(d, expect_udid.as_deref(), &mut routes) {
         Ok(t) => t,
         Err(e) => return answer(&mut w, Response::error(e)).await,
     };
@@ -37,14 +56,15 @@ pub(crate) async fn stream(
         tokio::select! {
             _ = routes.changed() => {}
             () = pass.revoked() => {}
-            () = d.controlled_changes_from(&udid) => {}
+            () = d.controlled_changes_from(&route.udid) => {}
+            _ = mux.wait_for(|current| Some(*current) != route.usb_mux_generation), if route.usb_mux_generation.is_some() => {}
         }
     };
     tokio::pin!(until);
     let phone = tokio::select! {
         biased;
         () = &mut until => return answer(&mut w, Response::error(route_changed())).await,
-        opened = tokio::time::timeout(OPEN_TIMEOUT, open(&transport)) => match opened {
+        opened = tokio::time::timeout(OPEN_TIMEOUT, open(&route.transport)) => match opened {
             Ok(Ok(p)) => p,
             Ok(Err(e)) => return answer(&mut w, Response::error(e.to_string())).await,
             Err(_) => {
@@ -74,18 +94,20 @@ fn route_changed() -> &'static str {
 fn selected(
     d: &Daemon,
     expect_udid: Option<&str>,
-    routes: &mut watch::Receiver<Option<(String, DeviceTransport)>>,
-) -> Result<(String, DeviceTransport), String> {
+    routes: &mut watch::Receiver<Option<PublishedRoute>>,
+) -> Result<PublishedRoute, String> {
     let udid = d.controlled_udid().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
     if expect_udid.is_some_and(|u| !u.eq_ignore_ascii_case(&udid)) {
         return Err(route_changed().into());
     }
     let current = routes.borrow_and_update();
-    let (active, transport) = current.as_ref().ok_or(ictl_l10n::tr!("WDA 还未就绪", "WDA is not ready"))?;
-    if !udid.eq_ignore_ascii_case(active) {
+    let route = current.as_ref().ok_or(ictl_l10n::tr!("WDA 还未就绪", "WDA is not ready"))?;
+    if !udid.eq_ignore_ascii_case(&route.udid)
+        || route.usb_mux_generation.is_some_and(|generation| generation != d.mux_generation())
+    {
         return Err(route_changed().into());
     }
-    Ok((udid, transport.clone()))
+    Ok(route.clone())
 }
 
 async fn open(transport: &DeviceTransport) -> std::io::Result<impl AsyncRead + AsyncWrite + Unpin> {
@@ -168,6 +190,24 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(50), &mut relayed).await.is_err(), "same device: goes on");
         d.fake_controlled("tablet");
         tokio::time::timeout(Duration::from_secs(1), relayed).await.expect("ended by the switch");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_mux_restart_rejects_the_previous_usb_route_despite_the_same_udid_and_number() {
+        let (d, dir) = crate::core::tests::test_daemon("mjpeg-mux-restart");
+        let usb = ictl_device::Device::from_usb(&ictl_device::UsbDevice { udid: "phone".into(), device_id: 4 });
+        d.fake_controlled("phone");
+        let route = PublishedRoute {
+            udid: usb.udid.clone(),
+            transport: DeviceTransport::new(usb.usb_provider().unwrap(), ictl_wda::runner::WDA_PORT),
+            usb_mux_generation: Some(d.mux_generation()),
+        };
+        d.mjpeg_route.send_replace(Some(route));
+        let mut routes = d.mjpeg_route.subscribe();
+        assert!(selected(&d, Some("PHONE"), &mut routes).is_ok());
+        d.mux_session.send_modify(|generation| *generation += 1);
+        assert!(selected(&d, Some("PHONE"), &mut routes).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

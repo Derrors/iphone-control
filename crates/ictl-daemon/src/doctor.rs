@@ -10,6 +10,7 @@ impl Daemon {
     /// can take 5 s for each ffmpeg found, and the phone was held meanwhile)
     pub(crate) async fn doctor_host(&self) -> DoctorHost {
         DoctorHost {
+            listed_at: std::time::Instant::now(),
             usbmuxd: ictl_device::list_endpoints().await.map_err(|e| e.to_string()),
             usb: ictl_device::host_ios_usb_present().await,
             signed_in: self.account().selected_email().await.is_ok(),
@@ -77,7 +78,19 @@ impl Daemon {
                 }
                 if let Some(ep) = network.or_else(|| eps.iter().find(|e| e.udid.eq_ignore_ascii_case(&udid))) {
                     let Ok(_hold) = self.wifi_lease(g, &udid) else { continue };
-                    let d = ictl_device::Device::from_endpoint(ep);
+                    let active =
+                        g.device.as_ref().filter(|d| d.udid.eq_ignore_ascii_case(&udid) && d.link() == ep.link);
+                    let d = match active {
+                        Some(d) if current_probe(g, ep, host.listed_at) => d.clone(),
+                        Some(_) => {
+                            out.push(ictl_l10n::trf!(
+                                "⚠️ {udid} 的连接在诊断期间变化，请重新运行 doctor",
+                                "⚠️ The connection for {udid} changed during diagnostics. Run doctor again."
+                            ));
+                            continue;
+                        }
+                        None => ictl_device::Device::from_endpoint(ep),
+                    };
                     match d.wifi_connections().await {
                         Ok(enabled) => {
                             out.push(format!(
@@ -88,8 +101,10 @@ impl Daemon {
                             fails += u32::from(!enabled);
                         }
                         Err(e) => {
-                            if d.identity_failed() {
-                                self.block_wifi(g, &udid).await;
+                            // Only the current attachment's own session may revoke its grant.
+                            // A separate diagnostic probe reports its result without changing policy.
+                            if active.is_some() {
+                                self.maybe_block_identity(g).await;
                             }
                             out.push(format!("❌ {udid} · {}: {e}", d.link()));
                             fails += 1;
@@ -404,8 +419,7 @@ impl Daemon {
         let unlock = self.unlock_cfg(g.device.as_ref().map(|d| d.udid.as_str()));
         if self.cfg.legacy_passcode_file().is_file() {
             out.push(
-                ictl_l10n::tr!("⚠️  有一份旧版本保存的锁屏密码,没记是哪台设备的;同时接着几台时不会用它\n     \
-→ 在要用的设备连着时运行 iphone-control passcode set(USB 上只接着一台时会自动归到那台名下)", "⚠️  There is a passcode saved by an older version without a device; it isn't used while several devices are connected\n     → run iphone-control passcode set while the device you want is connected (with only one device on USB it is assigned to it automatically)")
+                ictl_l10n::tr!("⚠️  旧版锁屏密码还没有绑定设备。请确认目标设备的 UDID，再运行 iphone-control passcode set --device <UDID>", "⚠️  The legacy passcode is still unassigned. Confirm the intended device's UDID and run iphone-control passcode set --device <UDID>.")
                     .into(),
             );
         }
@@ -553,8 +567,13 @@ impl Daemon {
     }
 }
 
+fn current_probe(g: &Inner, listed: &ictl_device::Endpoint, listed_at: std::time::Instant) -> bool {
+    !g.waiting() && g.connected_at <= listed_at && g.device.as_ref().is_some_and(|d| d.is_endpoint(listed))
+}
+
 /// [`Daemon::doctor`]'s checks of this machine ([`Daemon::doctor_host`])
 pub(crate) struct DoctorHost {
+    listed_at: std::time::Instant,
     usbmuxd: Result<Vec<ictl_device::Endpoint>, String>,
     usb: Option<bool>,
     signed_in: bool,
@@ -670,6 +689,27 @@ fn ago(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_the_current_generation_can_use_the_active_identity_session() {
+        use ictl_device::{Device, Endpoint, Link};
+        let (daemon, root) = crate::core::tests::test_daemon("doctor-probe-generation");
+        let mut g = daemon.inner.lock().await;
+        let ep = Endpoint {
+            udid: "PHONE".into(),
+            device_id: 5,
+            link: Link::Wifi,
+            network_address: Some("[::1]:0".parse().unwrap()),
+        };
+        g.device = Some(Device::from_endpoint(&ep));
+        let listed_at = g.connected_at;
+        assert!(current_probe(&g, &ep, listed_at));
+        let old = Endpoint { network_address: Some("[::2]:0".parse().unwrap()), ..ep.clone() };
+        assert!(!current_probe(&g, &old, listed_at));
+        g.connected_at += Duration::from_millis(1); // A new session happens to reuse the same address and mux ID.
+        assert!(!current_probe(&g, &ep, listed_at));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn ago_rounds_to_minutes_and_hours() {

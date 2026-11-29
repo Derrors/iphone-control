@@ -36,19 +36,20 @@ pub struct DeviceTransport {
 
 #[derive(Clone)]
 enum Route {
-    Usb(Arc<dyn IdeviceProvider>),
+    Provider(Arc<dyn IdeviceProvider>),
+    Usb(ictl_device::Device),
     Tunnel { connector: ictl_device::TunnelConnector, address: IpAddr },
 }
 
 impl DeviceTransport {
     /// USB debug runners receive their device's USB provider directly.
     pub fn new(provider: Arc<dyn IdeviceProvider>, port: u16) -> Self {
-        Self { route: Route::Usb(provider), port }
+        Self { route: Route::Provider(provider), port }
     }
 
     pub fn for_device(device: &ictl_device::Device, tunnel: &ictl_device::Tunnel) -> ictl_device::Result<Self> {
         let route = match device.link() {
-            ictl_device::Link::Usb => Route::Usb(device.usb_provider()?),
+            ictl_device::Link::Usb => Route::Usb(device.clone()),
             ictl_device::Link::Wifi => {
                 Route::Tunnel { connector: tunnel.connector(), address: tunnel.server_address() }
             }
@@ -58,7 +59,7 @@ impl DeviceTransport {
 
     pub fn bind_address(&self) -> IpAddr {
         match &self.route {
-            Route::Usb(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Route::Provider(_) | Route::Usb(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
             Route::Tunnel { address, .. } => *address,
         }
     }
@@ -66,7 +67,8 @@ impl DeviceTransport {
     pub async fn connect_port(&self, port: u16) -> std::io::Result<Box<dyn idevice::ReadWrite>> {
         let unavailable = |msg: String| std::io::Error::new(std::io::ErrorKind::NotConnected, msg);
         match &self.route {
-            Route::Usb(provider) => provider
+            Route::Usb(device) => device.connect_port(port).await.map_err(|e| unavailable(e.to_string())),
+            Route::Provider(provider) => provider
                 .connect(port)
                 .await
                 .map_err(|e| unavailable(e.to_string()))?

@@ -41,6 +41,10 @@ test('a same-phone handoff clears the old finger without releasing or replaying 
   applyInfo({ ...base, link: 'wifi', display: { id: 'new' } });
   assert.deepEqual(switches, ['wifi', 'wifi'], 'pause and reconnect even though the UDID is unchanged');
   assert.equal(S.liveTouch, true);
+  applyInfo({ ...base, link: 'wifi', endpoint_id: 'replacement', display: { id: 'new' } });
+  assert.deepEqual(switches, ['wifi', 'wifi', 'wifi'], 'replacement network endpoint invalidates the old stream');
+  applyInfo({ ...base, udid: 'PHONE', link: 'wifi', endpoint_id: 'replacement', display: { id: 'new' } });
+  assert.equal(switches.length, 3, 'a casing change alone keeps the stream');
 });
 
 test('two rejected stale downs keep live touch available for the next gesture', async () => {

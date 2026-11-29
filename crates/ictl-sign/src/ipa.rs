@@ -6,12 +6,9 @@ use std::path::{Path, PathBuf};
 
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-/// Signed outer CFBundleVersion for the official runner with binding support on both sockets.
-pub const WIFI_WDA_BUILD: &str = "1615.3.1";
-
 /// The official v16.15.3 release zip reports v16.15.2 inside its framework plist. Compare uncompressed
 /// package contents, preserving compatibility with IPAs repacked by older zip libraries.
-pub fn verified_wifi_wda(ipa: &Path) -> io::Result<bool> {
+pub fn official_wda(ipa: &Path) -> io::Result<bool> {
     verified_archive(&mut ZipArchive::new(File::open(ipa)?).map_err(io::Error::other)?)
 }
 
@@ -46,14 +43,6 @@ fn verified_archive(zip: &mut ZipArchive<File>) -> io::Result<bool> {
     }
     let digest: String = manifest.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
     Ok(digest == "05f3f5688476b2e94a8b9652fda546b401dd7888168a3c3edfd6046dc034672c")
-}
-
-/// Verification and extraction read the same opened file, including if the cache is atomically refreshed.
-pub(crate) fn unpack_wda(ipa: &Path, dest: &Path) -> io::Result<(PathBuf, bool)> {
-    let mut zip = ZipArchive::new(File::open(ipa)?).map_err(io::Error::other)?;
-    let verified = verified_archive(&mut zip)?;
-    zip.extract(dest).map_err(io::Error::other)?;
-    Ok((find_app(&dest.join("Payload"))?, verified))
 }
 
 /// 解包到 `dest`，返回 `Payload/` 下唯一的 .app 目录

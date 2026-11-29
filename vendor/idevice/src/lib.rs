@@ -59,7 +59,7 @@ use provider::{IdeviceProvider, RsdProvider};
 #[cfg(feature = "rustls")]
 use rustls::{crypto::CryptoProvider, pki_types::ServerName};
 use std::io::{self, BufWriter};
-#[cfg(feature = "rustls")]
+#[cfg(any(feature = "rustls", feature = "openssl"))]
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -768,14 +768,19 @@ impl Idevice {
                         .get_ref()
                         .and_then(|e| e.downcast_ref::<rustls::Error>())
                     {
-                        Some(
-                            rustls::Error::InvalidCertificate(_)
-                            | rustls::Error::NoCertificatesPresented,
-                        ) => {
+                        Some(rustls::Error::InvalidCertificate(
+                            rustls::CertificateError::ApplicationVerificationFailure
+                            | rustls::CertificateError::BadSignature,
+                        )) => {
                             self.record_identity_failure();
                             IdeviceError::DeviceIdentityVerification
                         }
-                        _ => IdeviceError::Socket(err),
+                        _ => {
+                            if let Some(session) = &self.network_session {
+                                session.defer_retry();
+                            }
+                            IdeviceError::Socket(err)
+                        }
                     }
                 })?;
 
@@ -803,20 +808,32 @@ impl Idevice {
                 .device_certificate
                 .public_key()?
                 .public_key_to_der()?;
+            let key_mismatch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let failed = key_mismatch.clone();
             connector.set_verify_callback(openssl::ssl::SslVerifyMode::PEER, move |_, ctx| {
-                ctx.error_depth() != 0
-                    || ctx
-                        .current_cert()
-                        .and_then(|cert| cert.public_key().ok())
-                        .and_then(|key| key.public_key_to_der().ok())
-                        .is_some_and(|key| key == pinned_key)
+                if ctx.error_depth() != 0 {
+                    return true;
+                }
+                let matches = ctx
+                    .current_cert()
+                    .and_then(|cert| cert.public_key().ok())
+                    .and_then(|key| key.public_key_to_der().ok())
+                    .is_some_and(|key| key == pinned_key);
+                failed.store(!matches, std::sync::atomic::Ordering::Relaxed);
+                matches
             });
             let socket = self.socket.take().unwrap();
             let mut ssl_stream = tokio_openssl::SslStream::new(connector, socket)?;
             if let Err(err) = std::pin::Pin::new(&mut ssl_stream).connect().await {
-                if err.code() == openssl::ssl::ErrorCode::SSL {
+                let bad_signature = err.ssl_error().is_some_and(|e| {
+                    e.errors().iter().any(|e| e.reason() == Some("bad signature"))
+                });
+                if key_mismatch.load(std::sync::atomic::Ordering::Relaxed) || bad_signature {
                     self.record_identity_failure();
                     return Err(IdeviceError::DeviceIdentityVerification);
+                }
+                if let Some(session) = &self.network_session {
+                    session.defer_retry();
                 }
                 return Err(err.into());
             }

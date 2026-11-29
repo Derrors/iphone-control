@@ -8,7 +8,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ### New
 
-- After enabling Wi-Fi control over USB, a paired iPhone can stay connected to the same MCP session when unplugged and switch back to USB when reconnected (#238).
+- After enabling Wi-Fi control over USB, a paired iPhone on the iOS 27+ native backend can stay connected to the same MCP session when unplugged and switch back to USB when reconnected (#238).
 
 ## [0.3.3] - 2026-11-29
 

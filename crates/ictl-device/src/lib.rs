@@ -293,7 +293,7 @@ impl Device {
     pub async fn find(udid: Option<&str>) -> Result<Self> {
         let devices = list_devices().await?;
         let dev = match udid {
-            Some(u) => devices.into_iter().find(|d| d.udid == u),
+            Some(u) => devices.into_iter().find(|d| d.udid.eq_ignore_ascii_case(u)),
             None => devices.into_iter().next(),
         }
         .ok_or(DeviceError::NotConnected)?;
@@ -334,7 +334,7 @@ impl Device {
 
     /// 是不是 `dev` 这一次连接：UDID 和 usbmuxd 编号都要相同
     pub fn is_connection(&self, dev: &UsbDevice) -> bool {
-        self.link == Link::Usb && self.udid == dev.udid && self.device_id() == dev.device_id
+        self.link == Link::Usb && self.udid.eq_ignore_ascii_case(&dev.udid) && self.device_id() == dev.device_id
     }
 
     pub fn is_endpoint(&self, dev: &Endpoint) -> bool {
@@ -343,13 +343,18 @@ impl Device {
             _ => None,
         };
         self.link == dev.link
-            && self.udid == dev.udid
+            && self.udid.eq_ignore_ascii_case(&dev.udid)
             && self.device_id() == dev.device_id
             && network_address == dev.network_address
     }
 
     pub fn link(&self) -> Link {
         self.link
+    }
+
+    /// Clones of a selected device share its transport, including its revocation state.
+    pub fn same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.provider, &other.provider)
     }
 
     pub fn identity_failed(&self) -> bool {
@@ -586,26 +591,21 @@ impl Device {
         .await
     }
 
-    /// The installed application's CFBundleVersion, queried directly from installation_proxy.
-    pub async fn installed_build(&self, bundle_id: &str) -> Result<Option<String>> {
-        limit(ictl_l10n::text!("查 App 构建版本", "read the app build version"), QUERY, async {
-            let mut proxy = InstallationProxyClient::connect(&*self.provider).await?;
-            let apps = proxy.get_apps(Some("User"), Some(vec![bundle_id.to_owned()])).await?;
-            Ok(apps
-                .get(bundle_id)
-                .and_then(plist::Value::as_dictionary)
-                .and_then(|app| app.get("CFBundleVersion"))
-                .and_then(plist::Value::as_string)
-                .map(str::to_owned))
-        })
-        .await
-    }
-
     /// 经 usbmuxd 直连手机上的 TCP 端口（`iphone-control wda-bridge` 用）
     pub async fn connect_port(&self, port: u16) -> Result<Box<dyn idevice::ReadWrite>> {
-        let provider = self.usb_provider()?;
+        self.usb_provider()?;
         let dev = limit(ictl_l10n::text!("连接手机端口", "connect to a port on the phone"), QUERY, async {
-            Ok(provider.connect(port).await?)
+            let mut mux = self.provider.addr.connect(self.device_id()).await?;
+            // Use the same mux connection for the lookup and dial. A daemon restart between
+            // them closes this socket, so its replacement cannot reinterpret the old number.
+            if !mux.get_devices().await?.iter().any(|d| {
+                d.connection_type == Connection::Usb
+                    && d.device_id == self.device_id()
+                    && d.udid.eq_ignore_ascii_case(&self.udid)
+            }) {
+                return Err(DeviceError::NotConnected);
+            }
+            Ok(mux.connect_to_device(self.device_id(), port, LABEL).await?)
         })
         .await?;
         dev.get_socket().ok_or_else(|| {
@@ -937,11 +937,12 @@ impl Tunnel {
     }
 
     /// 停掉 HID 会话（含屏幕媒体流），隧道保留
-    pub async fn close_hid(&mut self) {
+    pub async fn close_hid(&mut self) -> bool {
         if let Some(h) = self.hid.take() {
             // boxed: the future holds the whole session, and callers that may close it would carry that
-            let _ = tokio::time::timeout(Duration::from_secs(3), Box::pin(h.close())).await;
+            return tokio::time::timeout(Duration::from_secs(3), Box::pin(h.close())).await.unwrap_or(false);
         }
+        false
     }
 
     /// 在后台启动一个 App（DVT processcontrol，选项 `ActivateSuspended`），先结束已在运行的实例，返回进程号。
@@ -1018,10 +1019,11 @@ impl Tunnel {
     }
 
     /// 关掉隧道：先停 HID 的屏幕媒体流
-    pub async fn close(mut self) {
+    pub async fn close(mut self) -> bool {
+        let stopped = self.close_hid().await;
         self.close_ax().await;
-        self.close_hid().await;
         let _ = self.adapter.close().await;
+        stopped
     }
 }
 
@@ -1154,6 +1156,8 @@ mod tests {
         let first = UsbDevice { udid: "00008130-0019295E012B803A".into(), device_id: 2 };
         let d = Device::from_usb(&first);
         assert_eq!(d.device_id(), 2);
+        assert!(d.same_session(&d.clone()));
+        assert!(!d.same_session(&Device::from_usb(&first)), "separate sessions may reuse the same mux ID");
         assert!(d.is_connection(&first));
         // 拔插后 usbmuxd 重新编号：UDID 相同也要当成新连接
         assert!(!d.is_connection(&UsbDevice { device_id: 3, ..first.clone() }));

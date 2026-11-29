@@ -530,7 +530,9 @@ WDA 不可用时改用 HID(iOS 27 起):美式键盘上的英文和符号直接�
             ictl_l10n::tr!("列出经 USB 或 Wi-Fi 连接的全部 iPhone/iPad,每行一台:设备名、型号、iOS 版本、UDID,标出正在控制哪台、有没有设自动解锁密码。\n\n\
 何时用:接着多台设备、要确认操作落在哪台,或切换前查设备名和 UDID。同一时间只控制一台,其他工具都作用在正在控制的那台上。只读。", "List all iPhones/iPads connected over USB or Wi-Fi, one per line: device name, model, iOS version, UDID; marks the one being controlled and whether it has an auto-unlock passcode.\n\nWhen to use: with several devices connected, to check which one actions go to, or to look up names and UDIDs before switching. Only one device is controlled at a time; all other tools act on it. Read-only.")
                 .into(),
-            schema(json!({}), &[]),
+            schema(json!({
+                "links": {"type": "boolean", "default": false, "description": ictl_l10n::tr!("包含各设备的连接线路（USB、Wi-Fi）", "Include each device's USB and Wi-Fi connections")}
+            }), &[]),
             looking(ictl_l10n::tr!("列出设备", "List devices")),
         ),
         t(

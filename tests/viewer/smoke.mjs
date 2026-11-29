@@ -35,6 +35,10 @@ const SAMPLE_JPEG = Buffer.from(
   'base64',
 );
 
+// One 32×64 blue HEVC keyframe with Annex-B parameter sets, encoded with libx265.
+const HEVC_CODEC = 'hev1.1.6.L30.90';
+const HEVC_KEY = Buffer.from('AAAAAUABDAH//wFgAAADAJAAAAMAAAMAHpWYCQAAAAFCAQEBYAAAAwCQAAADAAADAB6gQgQWWVmuTK8BaAgAAAMACAAAAwDIQAAAAAFEAcFz0IkAAAEoAa8dgPAOCP/xIfR27w85fPA=', 'base64');
+
 const MOCK_DEVICE = {
   udid: 'SMOKE-DEVICE-0001',
   name: 'Smoke iPhone',
@@ -343,7 +347,33 @@ function startMockDaemon(socketPath) {
             pressedButtons.push(req.button);
             writeJson(sock, { kind: 'text', text: `pressed ${req.button}` });
             break;
+          case 'screen_stream': {
+            streaming = true;
+            if (!snapshot.native || snapshot.state.state !== 'ready') {
+              writeJson(sock, { kind: 'error', message: 'screen stream unavailable' });
+              sock.end();
+              return;
+            }
+            writeJson(sock, { kind: 'text', text: 'streaming' });
+            const frame = (kind, payload) => {
+              const head = Buffer.alloc(5);
+              head[0] = kind;
+              head.writeUInt32BE(payload.length, 1);
+              return Buffer.concat([head, payload]);
+            };
+            sock.write(frame(0, Buffer.from(JSON.stringify({ codec: HEVC_CODEC }))));
+            const key = frame(1, HEVC_KEY);
+            sock.write(key);
+            const timer = setInterval(() => sock.write(key), 500);
+            sock.once('close', () => clearInterval(timer));
+            return;
+          }
           case 'mjpeg_stream':
+            if (snapshot.native) {
+              writeJson(sock, { kind: 'error', message: 'WDA is not running' });
+              sock.end();
+              return;
+            }
             streaming = true;
             handleMjpegStream(sock);
             return;
@@ -363,6 +393,12 @@ function startMockDaemon(socketPath) {
           snapshot.link = link;
           snapshot.handoff = handoff;
           snapshot.state = { state: handoff ? 'absent' : 'ready' };
+        },
+        nativeWifi(state) {
+          snapshot.native = true;
+          snapshot.device = { ...MOCK_DEVICE, product_version: '27.0' };
+          snapshot.link = 'wifi';
+          snapshot.state = { state };
         },
         async close() {
           for (const t of timers) clearInterval(t);
@@ -392,7 +428,7 @@ async function startViewer(binary, dataDir, socketPath, tmpDir) {
     IPHONE_CONTROL_DATA_DIR: dataDir,
     IPHONE_CONTROL_SOCKET: socketPath,
     IPHONE_CONTROL_LANG: 'zh',
-    IPHONE_CONTROL_VIEWER_CODEC: 'mjpeg',
+    IPHONE_CONTROL_VIEWER_CODEC: 'device',
   });
 
   const proc = spawn(
@@ -897,6 +933,46 @@ async function smoke_same_phone_handoff(page, mockDaemon) {
   await page.assertClean();
 }
 
+async function smoke_native_video_recovery(page, mockDaemon) {
+  const start = await page.evalJs('performance.timeOrigin');
+  const videoUrl = '/video?src=device&udid=' + MOCK_DEVICE.udid;
+  assert.equal(await page.evalJs(`fetch('${videoUrl}').then(r => r.status)`), 404, 'iOS 26 has no native screen stream');
+  page.clearNetworkRecords();
+  mockDaemon.nativeWifi('preparing');
+  const native = r => r.url.includes('/video?') && r.url.includes('src=device') && r.url.includes('feed=');
+  const untilStatus = async status => {
+    const end = Date.now() + 10000;
+    while (!page.httpResponses.some(r => native(r) && r.status === status) && Date.now() < end) await sleep(100);
+    assert.ok(page.httpResponses.some(r => native(r) && r.status === status), `native video should return ${status}`);
+  };
+  await untilStatus(503);
+  mockDaemon.nativeWifi('ready');
+  await untilStatus(200);
+  // Some headless Chrome builds have no HEVC decoder. Still check the actual wire keyframe on those hosts.
+  const key = await page.evalJs(`(async () => {
+    const reader = (await fetch('${videoUrl}')).body.getReader();
+    let data = new Uint8Array();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) throw Error('missing HEVC keyframe');
+        const bytes = new Uint8Array(data.length + value.length); bytes.set(data); bytes.set(value, data.length); data = bytes;
+        while (data.length >= 5) {
+          const len = new DataView(data.buffer, data.byteOffset).getUint32(1);
+          if (data.length < 5 + len) break;
+          if (data[0] === 1) return Array.from(data.subarray(5, 5 + len));
+          data = data.subarray(5 + len);
+        }
+      }
+    } finally { await reader.cancel(); }
+  })()`);
+  assert.deepEqual(Buffer.from(key), HEVC_KEY);
+  if (await page.evalJs(`VideoDecoder.isConfigSupported({ codec: '${HEVC_CODEC}' }).then(c => c.supported)`)) {
+    await page.waitFor("document.querySelector('#feed-text').textContent.includes('HEVC') && document.querySelector('#stage-msg').hidden", 'native frame to render');
+  }
+  assert.equal(await page.evalJs('performance.timeOrigin'), start);
+}
+
 async function smoke_viewer_core_dom_interactions(page, mockDaemon) {
   // 1. Device panel collapse and reopen (3-column wide desktop viewport 1440x900).
   assert.equal(await page.evalJs('document.getElementById("shell").dataset.devHidden'), 'false');
@@ -1149,6 +1225,7 @@ async function main() {
       ['same phone switches USB to Wi-Fi and back on the open viewer page', () => smoke_same_phone_handoff(page, mockDaemon)],
       ['core DOM interactions (panel, tabs, zoom, scope, dock POST, updates, appearance & i18n reload)', () => smoke_viewer_core_dom_interactions(page, mockDaemon)],
       ['token-link login strips query & loads console', () => smoke_token_link_login_strips_query_and_loads_console(cdp, baseUrl, viewer.port, viewer.token)],
+      ['native HEVC recovers on the same Wi-Fi connection without a page reload', () => smoke_native_video_recovery(page, mockDaemon)],
     ];
 
     for (const [label, fn] of steps) {

@@ -115,12 +115,16 @@ See [Several Devices](./multi-device).
 |---|---|
 | `devices` | Lists USB and authorized Wi-Fi devices, their links and auto-unlock status |
 | `wifi` | Lists devices enabled for Wi-Fi control, including offline devices |
-| `wifi on [UDID or name]` | Enables control over the same Wi-Fi network. Connect the paired device over USB with Developer Mode enabled |
-| `wifi off [UDID or name]` | Revokes wireless access. Use the UDID when the phone is offline |
+| `wifi on [UDID]` | Enables control over the same Wi-Fi network. Connect the paired device over USB with Developer Mode enabled |
+| `wifi off [UDID]` | Revokes wireless access. Use the UDID when the phone is offline |
 | `select <UDID\|name\|auto>` | Control another device, remembered across restarts; `auto` goes back to automatic choice (not beside named instances) |
 | `instance add <name> --device <UDID>` | Add a named instance, see [Instances](./instances); `--port`, `--force`, `--yes`, `--resume` |
 | `instance list` | List the instances |
 | `instance remove <name> [--purge]` | Stop and remove a named instance |
+
+Native wireless control is available on iOS 27 and later. The current paired transport cannot verify the installed WDA code identity. Use USB for WDA on iOS 17–26 or when forcing the WDA backend.
+
+Standard Linux usbmuxd discovers USB devices only. Wireless control requires a usbmuxd that lists paired network devices.
 
 To enable Wi-Fi for a named instance’s device, run `iphone-control --instance ipad wifi on`. Run `iphone-control --instance ipad wifi` to list that instance’s grants.
 

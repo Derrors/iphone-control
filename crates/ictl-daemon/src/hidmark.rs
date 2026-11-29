@@ -39,6 +39,7 @@ pub(crate) fn is_left(dir: &Path, udid: &str) -> bool {
 }
 
 /// The marker for `udid` in `dir`, if any, removed
+#[cfg(test)]
 pub(crate) fn clear(dir: &Path, udid: &str) {
     if let Some(name) = sanitize(udid) {
         let _ = std::fs::remove_file(dir.join(name));

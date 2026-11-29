@@ -99,7 +99,7 @@ impl Daemon {
     ) {
         // held while the stream runs; a switch to another device ends it ([`crate::admission`])
         let opened = match self.gate.admit(None) {
-            Ok(pass) => self.screen_feed(expect_udid.as_deref(), low_bandwidth).await.map(|f| (f, pass)),
+            Ok(pass) => self.screen_feed(expect_udid.as_deref(), low_bandwidth, &pass).await.map(|f| (f, pass)),
             Err(e) => Err(crate::error::Error::from(e)),
         };
         let ((feed, viewer, attachment), pass) = match opened {
@@ -254,6 +254,7 @@ impl Daemon {
     /// The fresh interface rotation, if this poll could measure it.
     async fn current_rotation(&self) -> Option<u32> {
         let mut g = self.inner.try_lock().ok()?;
+        self.gate.check_open().ok()?;
         if g.waiting() {
             return None;
         }
@@ -303,8 +304,12 @@ impl Daemon {
         self: &Arc<Self>,
         expect_udid: Option<&str>,
         low_bandwidth: bool,
+        pass: &crate::admission::Pass,
     ) -> crate::error::Result<(ictl_device::ScreenFeed, Viewer, Instant)> {
         let mut g = self.inner.lock().await;
+        if !pass.current() {
+            return Err(crate::admission::switching().into());
+        }
         let g = &mut *g;
         let feed = self.open_feed(g, expect_udid, low_bandwidth).await?;
         g.screen_viewers += 1;
@@ -322,6 +327,7 @@ impl Daemon {
         expect_udid: Option<&str>,
         low_bandwidth: bool,
     ) -> crate::error::Result<ictl_device::ScreenFeed> {
+        self.gate.check_open()?;
         if g.waiting() {
             return Err(ictl_l10n::tr!("正在切换连接", "Switching connections").into());
         }

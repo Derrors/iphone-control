@@ -1,4 +1,4 @@
-use super::dispatch::{Lane, Waiting, admit, check_attachment, check_request, lane, recheck_front, with_unlock_note};
+use super::dispatch::{Lane, Waiting, admit, check_request, lane, recheck_front, with_unlock_note};
 use super::*;
 
 /// What takes seconds without needing the device lock doesn't hold it: `doctor` checks this machine before
@@ -194,6 +194,23 @@ pub(crate) fn test_daemon(tag: &str) -> (Arc<Daemon>, std::path::PathBuf) {
 }
 
 #[tokio::test]
+async fn dropping_an_unconfirmed_hid_session_keeps_its_recovery_marker() {
+    let (d, dir) = test_daemon("hid-close-ack");
+    let mut g = d.inner.lock().await;
+    let marker = crate::hidmark::mark(&d.cfg.hid_marker_dir(), "PHONE").unwrap();
+    g.hid_marker = Some(marker.clone());
+    drop_tunnel(&mut g).await;
+    assert!(marker.is_file() && g.hid_orphans.contains_key("PHONE"));
+    // No second teardown, or cleanup of another phone, can clear this marker.
+    drop_tunnel(&mut g).await;
+    assert!(marker.is_file());
+    g.hid_marker = Some(marker.clone());
+    hid_closed(&mut g, true);
+    assert!(!marker.exists() && !g.hid_orphans.contains_key("PHONE"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn a_touch_cannot_continue_on_a_different_connection() {
     let (d, dir) = test_daemon("wifi-touch");
     let mut g = d.inner.lock().await;
@@ -202,7 +219,7 @@ async fn a_touch_cannot_continue_on_a_different_connection() {
     g.dev.touch_device_id = Some(5);
     g.dev.touch_rotation = Some(Rotation::Portrait);
     let req = Request::Touch { phase: crate::protocol::TouchPhase::Move, x: 1., y: 2. };
-    assert!(check_attachment(&req, &g, g.connected_at - Duration::from_millis(1)).is_err());
+    assert!(d.check_attachment(&req, &g, g.connected_at - Duration::from_millis(1), None).is_err());
     assert!(d.touch(&mut g, crate::protocol::TouchPhase::Move, 1., 2., None).await.is_err());
     assert!(g.dev.touch_rotation.is_none());
     std::fs::remove_dir_all(dir).unwrap();
@@ -478,7 +495,7 @@ async fn a_handoff_exposes_errors_and_signing_prompt_while_staying_active_during
     let queued = Instant::now() - Duration::from_millis(1);
     d.set_state(&mut g, DeviceState::WdaStarting { last_error: Some("boom".into()) });
     assert!(g.handoff.is_none());
-    assert!(check_attachment(&Request::Tap { x: 0., y: 0., count: 1 }, &g, queued).is_err());
+    assert!(d.check_attachment(&Request::Tap { x: 0., y: 0., count: 1 }, &g, queued, None).is_err());
 
     g.handoff = Some(Link::Wifi);
     d.set_state(&mut g, DeviceState::Preparing { last_error: Some("ddi failed".into()) });
@@ -506,7 +523,7 @@ async fn sleeping_wifi_blocks_actions_and_streams_without_claiming_handoff() {
     g.offline_wifi = true;
     d.publish(&g);
     assert!(g.waiting());
-    assert!(check_attachment(&Request::Tap { x: 0., y: 0., count: 1 }, &g, Instant::now()).is_err());
+    assert!(d.check_attachment(&Request::Tap { x: 0., y: 0., count: 1 }, &g, Instant::now(), None).is_err());
     assert_eq!(d.controlled_udid(), None);
     let (status, _) = d.status(&mut g).await;
     assert!(status.ends_with(&d.connection_issue(&g).unwrap()), "{status}");
@@ -530,7 +547,11 @@ async fn dropping_a_wifi_tunnel_tears_down_wda_and_mjpeg_route_while_usb_keeps_t
 
     g.device = Some(usb_dev);
     g.wda = Some(WdaClient::new(transport.clone()));
-    d.mjpeg_route.send_replace(Some(("phone".into(), transport.clone())));
+    d.mjpeg_route.send_replace(Some(crate::mjpeg::PublishedRoute {
+        udid: "phone".into(),
+        transport: transport.clone(),
+        usb_mux_generation: Some(0),
+    }));
     d.drop_tunnel(&mut g).await;
     assert!(g.wda.is_some(), "USB WDA does not depend on the CoreDevice tunnel");
     assert!(d.mjpeg_route.borrow().is_some());
@@ -544,7 +565,7 @@ async fn dropping_a_wifi_tunnel_tears_down_wda_and_mjpeg_route_while_usb_keeps_t
 }
 
 #[test]
-fn persisted_wifi_and_verified_wda_helpers_are_case_insensitive() {
+fn persisted_wifi_helpers_are_case_insensitive() {
     let mut p = Persisted::default();
     p.set_wifi("AbCd", true);
     assert!(p.wifi_enabled("abcd"));
@@ -555,14 +576,6 @@ fn persisted_wifi_and_verified_wda_helpers_are_case_insensitive() {
     assert!(p.wifi_enabled("ABCD") && !p.wifi_is_blocked("ABCD"));
     p.set_wifi("ABCD", false);
     assert!(!p.wifi_enabled("abcd"));
-
-    assert!(p.set_verified_wda("AbCd", Some((10, "/app/WDA".into()))));
-    assert_eq!(p.verified_wda_for("abcd"), Some((10, "/app/WDA".into())));
-    assert!(!p.set_verified_wda("ABCD", Some((10, "/app/WDA".into()))));
-    assert!(p.set_verified_wda("ABCD", Some((20, "/app/WDA".into()))));
-    assert_eq!(p.verified_wda_for("abcd"), Some((20, "/app/WDA".into())));
-    assert!(p.clear_verified_wda("abcd"));
-    assert_eq!(p.verified_wda_for("AbCd"), None);
 }
 
 #[tokio::test]
@@ -657,6 +670,7 @@ fn profile(app_id: &str, devices: &[&str], expires: &str) -> Vec<u8> {
 #[test]
 fn wda_down_when_no_device_does_not_promise_recovery() {
     assert!(wda_down(&DeviceState::Ready, None).starts_with("WDA 不可用(刚掉线)"));
+    assert_eq!(wda_down(&DeviceState::WifiWdaUnverified, None), DeviceState::WifiWdaUnverified.describe());
     let m = wda_down(&DeviceState::Absent, None);
     assert!(m.contains("手机未连接") && !m.contains("1~2 分钟") && !m.contains("可照常用"), "{m}");
 }

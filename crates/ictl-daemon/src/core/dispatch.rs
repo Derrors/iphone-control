@@ -38,6 +38,12 @@ impl Daemon {
             ))
             .with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
+        if ctx.task.is_some()
+            && (req.is_device_action() || crate::tasks::observes(&req) || matches!(req, Request::Resign { .. }))
+            && ctx.expect_endpoint.is_none()
+        {
+            ctx.expect_endpoint = Some(self.endpoint_id());
+        }
         if let Some(r) = self.tasks.handle(&req, ctx.task.as_deref(), ctx.peer, &mut ctx.gone).await {
             return r;
         }
@@ -55,7 +61,7 @@ impl Daemon {
         if let crate::tasks::Admission::Actor(t) = &admission
             && t.scoped()
         {
-            match self.scope_gate(t, &req, ctx.task_step, &mut ctx.gone).await {
+            match self.scope_gate(t, &req, ctx.task_step, ctx.expect_endpoint.as_deref(), &mut ctx.gone).await {
                 Ok(g) => gated = g,
                 Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
             }
@@ -78,6 +84,13 @@ impl Daemon {
             self.tasks.auto_step_done(&t, step, &resp, t0.elapsed().as_millis() as u64);
         }
         resp
+    }
+
+    pub(crate) fn check_endpoint(&self, g: &Inner, endpoint: Option<&str>) -> Result<(), &'static str> {
+        if endpoint.is_some_and(|id| id != self.endpoint_id() || g.waiting() || self.usb_route_invalidated(g)) {
+            return Err(connection_changed());
+        }
+        Ok(())
     }
 
     /// A request's lock, once the tasks still let it through ([`crate::tasks::Tasks::still`]): it may have queued
@@ -118,6 +131,7 @@ impl Daemon {
         task: &crate::tasks::Task,
         req: &Request,
         step: Option<u64>,
+        endpoint: Option<&str>,
         gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Result<Gated, Response> {
         use crate::tasks::{Check, Target};
@@ -128,12 +142,12 @@ impl Daemon {
             Check::Page => return Ok(Gated::default()),
             Check::Always { action, detail } => Target::Always { action, detail },
             Check::Launch(app) => {
-                let mut g = self.lock_counted(gone).await?;
+                let mut g = self.lock_counted(gone, endpoint).await?;
                 Target::Launch(self.resolve_app(&mut g, &app).await.map_err(Response::error)?)
             }
             Check::Foreground => {
                 // the lock is let go before the user is asked (below); the action checks again once it holds it
-                let mut g = self.lock_counted(gone).await?;
+                let mut g = self.lock_counted(gone, endpoint).await?;
                 Target::Foreground(self.front_app(&mut g).await?)
             }
         };
@@ -147,9 +161,13 @@ impl Daemon {
     async fn lock_counted(
         &self,
         gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
+        endpoint: Option<&str>,
     ) -> Result<tokio::sync::MutexGuard<'_, Inner>, Response> {
         let _waiting = Waiting::new(self);
-        acquire(&self.inner, gone).await
+        let g = acquire(&self.inner, gone).await?;
+        self.check_endpoint(&g, endpoint).map_err(Response::error)?;
+        self.gate.check_open().map_err(Response::error)?;
+        Ok(g)
     }
 
     /// The app in front, for a scoped task's check. `Err`: why it can't be told, and so nothing is done
@@ -277,7 +295,7 @@ impl Daemon {
             Lane::Resign => {
                 let Request::Resign { force } = req else { unreachable!("lane") };
                 return self
-                    .resign_now(force, ctx.expect_udid.as_deref())
+                    .resign_now(force, ctx.expect_udid.as_deref(), ctx.expect_endpoint.as_deref())
                     .await
                     .map(Response::text)
                     .unwrap_or_else(Response::error);
@@ -301,7 +319,7 @@ impl Daemon {
                     };
                     let (device, _pass) = {
                         let g = self.inner.lock().await;
-                        if let Err(r) = check_attachment(&req, &g, received_at) {
+                        if let Err(r) = self.check_attachment(&req, &g, received_at, ctx.expect_endpoint.as_deref()) {
                             return r;
                         }
                         if let Err(r) = admit(&req, queued_at, &ctx, g.device.as_ref().map(|d| d.udid.as_str())) {
@@ -371,7 +389,7 @@ impl Daemon {
                 }
                 let (device, pass) = {
                     let g = self.inner.lock().await;
-                    if let Err(r) = check_attachment(&req, &g, received_at) {
+                    if let Err(r) = self.check_attachment(&req, &g, received_at, ctx.expect_endpoint.as_deref()) {
                         return r;
                     }
                     if let Err(r) = admit(&req, queued_at, &ctx, g.device.as_ref().map(|d| d.udid.as_str())) {
@@ -402,7 +420,7 @@ impl Daemon {
                     };
                 let g = &mut *g;
                 self.maybe_block_identity(g).await;
-                if let Err(r) = check_attachment(&req, g, received_at) {
+                if let Err(r) = self.check_attachment(&req, g, received_at, ctx.expect_endpoint.as_deref()) {
                     return r;
                 }
                 if let Err(r) = admit(&req, queued_at, &ctx, g.device.as_ref().map(|d| d.udid.as_str())) {
@@ -432,7 +450,7 @@ impl Daemon {
                     }
                 }
                 let mut g = self.inner.lock().await;
-                if let Err(r) = check_attachment(&req, &g, received_at) {
+                if let Err(r) = self.check_attachment(&req, &g, received_at, ctx.expect_endpoint.as_deref()) {
                     return r;
                 }
                 if let Err(r) = admit(&req, queued_at, &ctx, g.device.as_ref().map(|d| d.udid.as_str())) {
@@ -507,12 +525,12 @@ impl Daemon {
         if let Err(r) = admit(&req, queued_at, &ctx, g.device.as_ref().map(|d| d.udid.as_str())) {
             return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
-        if let Err(r) = check_attachment(&req, g, received_at) {
+        if let Err(r) = self.check_attachment(&req, g, received_at, ctx.expect_endpoint.as_deref()) {
             return r;
         }
-        let looks = crate::tasks::observes(&req);
+        let observation = crate::tasks::observes(&req).then(|| self.gate.generation());
         // a switch let go of the device lock to wait: nothing reaches the old device meanwhile (listing doesn't)
-        if !matches!(req, Request::ListDevices { .. } | Request::WifiList)
+        if !matches!(req, Request::ListDevices { .. } | Request::WifiList | Request::Wifi { on: false, .. })
             && let Err(e) = self.gate.check_open()
         {
             return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
@@ -576,7 +594,9 @@ impl Daemon {
         if invalidates {
             g.elements_cache = None;
         }
-        if looks
+        if observation.is_some_and(|generation| generation == self.gate.generation())
+            && g.device.is_some()
+            && !self.usb_route_invalidated(g)
             && !matches!(response, Response::Error { .. })
             && let crate::tasks::Admission::Actor(t) = admission
         {
@@ -707,7 +727,7 @@ impl Daemon {
                 if links {
                     data = Some(crate::protocol::Data::Devices { devices: self.listed_devices(g) });
                 }
-                Ok(self.list_devices_text(g))
+                Ok(self.list_devices_text(g, links))
             }
             Request::WifiList => Ok(self.wifi_list(g)),
             Request::Wifi { udid, on } => self.configure_wifi(g, udid.as_deref(), on).await,
@@ -826,35 +846,54 @@ pub(super) fn lane(req: &Request) -> Lane {
     }
 }
 
-/// A queued input belongs to the attachment on which it arrived.
-pub(super) fn check_attachment(req: &Request, g: &Inner, queued_at: Instant) -> Result<(), Response> {
-    if matches!(req, Request::Wifi { .. } | Request::SelectDevice { .. }) {
-        return Ok(());
+/// These requests reach the endpoint check under Inner before they execute.
+pub(crate) fn checks_endpoint(req: &Request) -> bool {
+    matches!(lane(req), Lane::Device)
+        && !matches!(
+            req,
+            Request::UnlockReset | Request::UnlockResetDevice { .. } | Request::ScreenStream | Request::MjpegStream
+        )
+}
+
+impl Daemon {
+    /// A queued input belongs to the attachment on which it arrived.
+    pub(super) fn check_attachment(
+        &self,
+        req: &Request,
+        g: &Inner,
+        queued_at: Instant,
+        endpoint: Option<&str>,
+    ) -> Result<(), Response> {
+        if let Err(message) = self.check_endpoint(g, endpoint) {
+            return Err(Response::error(message).with_failure(Delivery::NotSent, FailureStage::Preflight));
+        }
+        if matches!(req, Request::Wifi { .. } | Request::SelectDevice { .. }) {
+            return Ok(());
+        }
+        if g.device.as_ref().is_some_and(Device::identity_failed) {
+            return Err(Response::error(crate::wifi::identity_message())
+                .with_failure(Delivery::NotSent, FailureStage::Preflight));
+        }
+        if (req.is_device_action() && queued_at < g.connected_at)
+            || (g.waiting()
+                && !matches!(
+                    req,
+                    Request::Daemon
+                        | Request::Status
+                        | Request::Doctor
+                        | Request::WifiList
+                        | Request::ListDevices { .. }
+                        | Request::UnlockReset
+                ))
+        {
+            return Err(Response::error(connection_changed()).with_failure(Delivery::NotSent, FailureStage::Preflight));
+        }
+        Ok(())
     }
-    if g.device.as_ref().is_some_and(Device::identity_failed) {
-        return Err(
-            Response::error(crate::wifi::identity_message()).with_failure(Delivery::NotSent, FailureStage::Preflight)
-        );
-    }
-    if (req.is_device_action() && queued_at < g.connected_at)
-        || (g.waiting()
-            && !matches!(
-                req,
-                Request::Daemon
-                    | Request::Status
-                    | Request::Doctor
-                    | Request::WifiList
-                    | Request::ListDevices { .. }
-                    | Request::UnlockReset
-            ))
-    {
-        return Err(Response::error(ictl_l10n::tr!(
-            "设备连接已变化，请重新查看屏幕",
-            "The connection changed; observe the screen again"
-        ))
-        .with_failure(Delivery::NotSent, FailureStage::Preflight));
-    }
-    Ok(())
+}
+
+fn connection_changed() -> &'static str {
+    ictl_l10n::tr!("设备连接已变化，请重新查看屏幕", "The connection changed; observe the screen again")
 }
 
 /// Says in a request's answer that the phone was unlocked for it first, and how long that took: on the first line,
@@ -971,7 +1010,7 @@ pub(super) fn admit(
     controlled: Option<&str>,
 ) -> Result<(), Response> {
     if let Some(want) = &ctx.expect_udid
-        && controlled != Some(want.as_str())
+        && !controlled.is_some_and(|u| u.eq_ignore_ascii_case(want))
     {
         return Err(Response::error(ictl_l10n::trf!(
             "正在控制的设备变了(原来是 {want},现在{}),没有执行;先用 iphone_list_devices 确认",

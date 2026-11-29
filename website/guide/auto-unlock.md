@@ -25,7 +25,7 @@ iphone-control passcode clear --all     # 所有设备
 
 密码**按设备分开存**（数据目录 `secrets/passcodes/<UDID>`），一台的密码不会输进另一台；没设密码的设备锁屏时要人工解锁。`devices` 命令（或 `iphone_list_devices` 工具）会标出每台有没有设。
 
-旧版本只存一份密码（`secrets/passcode`），不知道是哪台的：升级后 USB 上只接着一台时，它自动归到那台名下；同时接着几台时不会用它，在要用的设备连着时重新 `passcode set` 即可。
+旧版本只存一份未绑定设备的密码（`secrets/passcode`）。只有主机使用单实例、仅连接一台 USB 手机且未授权其他手机使用 Wi-Fi 时，才会自动迁移。已经按 UDID 暂存的迁移可以续办。归属不明时保留旧文件，使用 `passcode set --device <UDID>` 为目标手机单独设置。
 
 ## 保护规则
 

@@ -98,7 +98,7 @@ pub(super) async fn post(
     let udid = Some(udid.as_str()).filter(|u| !u.is_empty());
     if name == "sign" {
         // signing for the page's device: refused if the daemon has moved on to another one
-        return (200, run_action(&ctx.socket, &Request::Resign { force: true }, udid, SIGN).await);
+        return (200, run_action(&ctx.socket, &Request::Resign { force: true }, udid, SHORT).await);
     }
     let Some(req) = action(name, b) else { return (400, json!({"ok": false, "message": "bad action"})) };
     if matches!(req, Request::TapElement { .. }) {
@@ -204,11 +204,10 @@ fn selector_of(b: &Value) -> protocol::ElementSelector {
 /// Sends one action to the daemon; `udid` limits it to the viewer's device (see the module docs)
 /// How long a page action may take; signing and installing WDA has its own, longer limit in the daemon
 pub(super) const SHORT: Duration = Duration::from_secs(120);
-const SIGN: Duration = Duration::from_secs(16 * 60);
 
 /// An action from the page: the person sees the screen ([`protocol::WATCHED`])
 async fn run_action(socket: &Path, req: &Request, udid: Option<&str>, timeout: Duration) -> Value {
-    action_result(req, protocol::call_watched(socket, req, Some(timeout), udid).await)
+    action_result(req, protocol::call_watched(socket, req, Some(req.client_timeout(timeout)), udid).await)
 }
 
 pub(super) fn action_result(req: &Request, result: Result<Response, impl std::fmt::Display>) -> Value {

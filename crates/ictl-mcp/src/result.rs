@@ -183,9 +183,8 @@ pub(crate) fn add_delivery_hint(message: &mut String, delivery: Delivery) {
     }
 }
 
-pub(crate) struct InputResult<'a> {
+pub(crate) struct InputResult {
     pub(crate) delivery: Delivery,
     pub(crate) stage: Option<FailureStage>,
     pub(crate) field: Option<&'static str>,
-    pub(crate) udid: Option<&'a str>,
 }

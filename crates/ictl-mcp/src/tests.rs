@@ -4,6 +4,60 @@ fn args(v: Value) -> Map<String, Value> {
     v.as_object().cloned().unwrap()
 }
 
+#[test]
+fn list_devices_keeps_old_output_unless_links_are_requested() {
+    for (input, links) in [(json!({}), false), (json!({"links": true}), true), (json!({"links": false}), false)] {
+        assert_eq!(to_request("iphone_list_devices", &args(input)).unwrap(), Request::ListDevices { links });
+    }
+}
+
+#[tokio::test]
+async fn a_batch_pins_actions_and_readbacks_across_a_wait() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let socket = PathBuf::from(format!("/tmp/ictl-batch-generation-{}.sock", std::process::id()));
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let server = McpServer { socket: socket.clone(), task: false, lease: None };
+    let run = || {
+        let args = json!({"then":"screenshot","steps":[{"tool":"iphone_press_button","button":"home"},
+            {"tool":"wait","seconds":0.01},{"tool":"iphone_tap","x":1,"y":2},{"tool":"iphone_type_text","text":"unexpected"}]});
+        server.call_tool_inner(
+            CallToolRequestParams::new("iphone_batch").with_arguments(args.as_object().unwrap().clone()),
+        )
+    };
+    let daemon = async {
+        // The first daemon can't guarantee endpoint admission: zero steps must reach it.
+        for op in ["old_daemon", "daemon", "press_button", "tap", "settle", "screenshot"] {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let response = if req["op"] == "daemon" {
+                assert!(matches!(op, "old_daemon" | "daemon"), "{req}");
+                let mut snapshot = json!({"device":{"udid":"A"}});
+                if op == "daemon" {
+                    snapshot["endpoint_id"] = "first".into();
+                }
+                Response::text(snapshot.to_string())
+            } else {
+                assert_eq!(req["op"], protocol::ON_ENDPOINT);
+                assert_eq!(req["endpoint"], "first");
+                assert_eq!(req["request"]["op"], op);
+                assert_eq!(req[protocol::EXPECT_UDID], "A");
+                if op == "press_button" { Response::text("home") } else { Response::error("changed endpoint") }
+            };
+            peer.write_all(format!("{}\n", json!(response)).as_bytes()).await.unwrap();
+        }
+    };
+    let client = async {
+        for _ in 0..2 {
+            let CallToolResponse::Complete(result) = run().await.unwrap() else { panic!() };
+            assert_eq!(result.is_error, Some(true));
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
+    std::fs::remove_file(socket).unwrap();
+}
+
 #[tokio::test]
 async fn input_delivery_is_independent_of_field_and_screen_readback() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

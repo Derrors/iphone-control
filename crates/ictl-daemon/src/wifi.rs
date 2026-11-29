@@ -2,7 +2,6 @@
 use ictl_device::{Device, Link};
 
 use crate::core::{Daemon, Inner};
-use crate::devices::resolve_device;
 
 pub(crate) fn finder_hint() -> &'static str {
     ictl_l10n::tr!(
@@ -125,28 +124,36 @@ impl Daemon {
     }
 
     fn wifi_target(&self, g: &Inner, query: Option<&str>, on: bool) -> crate::error::Result<String> {
-        let infos = self.connected_infos(g);
+        let devices = &g.connected;
         let enabled = &g.persisted.wifi_udids;
         let current = g.device.as_ref().map(|d| &d.udid).or_else(|| g.missing.as_ref().map(|m| &m.udid));
+        let query = query.map(str::trim);
         let named_grant = query.and_then(|q| enabled.iter().find(|u| u.eq_ignore_ascii_case(q)));
         let udid = match (query, named_grant) {
             (_, Some(u)) if !on => u.clone(),
-            (Some(q), _) => infos[resolve_device(&infos, q)?].udid.clone(),
+            (Some(q), _) => {
+                devices.iter().find(|i| i.udid.eq_ignore_ascii_case(q)).map(|i| i.udid.clone()).ok_or_else(|| {
+                    ictl_l10n::trf!(
+                        "没有找到 UDID 为 {q} 的设备；用 iphone-control devices 查看 UDID",
+                        "Device UDID {q} was not found. See iphone-control devices for its UDID"
+                    )
+                })?
+            }
             (None, _) => self
                 .pinned(g)
                 .or_else(|| current.cloned())
                 .or_else(|| {
                     if !on && enabled.len() == 1 {
                         enabled.first().cloned()
-                    } else if infos.len() == 1 {
-                        Some(infos[0].udid.clone())
+                    } else if devices.len() == 1 {
+                        Some(devices[0].udid.clone())
                     } else {
                         None
                     }
                 })
                 .ok_or(ictl_l10n::tr!("请指定设备 UDID", "Specify the device UDID"))?,
         };
-        Ok(infos
+        Ok(devices
             .iter()
             .map(|i| &i.udid)
             .chain(enabled.iter())
@@ -223,6 +230,12 @@ impl Daemon {
         if cfg!(target_os = "macos") {
             message.push('\n');
             message.push_str(finder_hint());
+        } else if cfg!(target_os = "linux") {
+            message.push('\n');
+            message.push_str(ictl_l10n::tr!(
+                "标准 Linux usbmuxd 只发现 USB 设备。拔线使用需要能提供已配对网络设备的 usbmuxd。",
+                "Standard Linux usbmuxd discovers USB devices only. Wireless use requires a usbmuxd that lists paired network devices."
+            ));
         }
         Ok(message)
     }
@@ -234,6 +247,23 @@ mod tests {
     use crate::core::Persisted;
     use crate::lease::{self, Claim, Holder};
     use ictl_device::{DeviceInfo, Endpoint};
+
+    #[tokio::test]
+    async fn explicit_wifi_changes_require_a_udid_even_when_a_cached_name_matches() {
+        let (daemon, root) = crate::core::tests::test_daemon("wifi-udid");
+        let mut g = daemon.inner.lock().await;
+        let ep = Endpoint { udid: "DEVICE-A".into(), device_id: 1, link: Link::Usb, network_address: None };
+        g.infos.entry(ep.udid.clone()).or_default().value =
+            Some(DeviceInfo { udid: ep.udid.clone(), name: "Old phone".into(), ..Default::default() });
+        g.persisted.set_wifi(&ep.udid, true);
+        g.connected.push(ep);
+        for on in [true, false] {
+            assert!(daemon.wifi_target(&g, Some("Old phone"), on).is_err());
+            assert!(daemon.wifi_target(&g, Some("phone"), on).is_err());
+            assert_eq!(daemon.wifi_target(&g, Some("device-a"), on).unwrap(), "DEVICE-A");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn a_named_instances_sleep_handoff_block_and_revocation_are_device_scoped() {

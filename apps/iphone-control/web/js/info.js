@@ -6,9 +6,16 @@ function applyInfo(v) {
   S.video = v.video || null; S.deviceVideo = !!v.device_video;
   S.size = v.width > 0 && v.height > 0 ? { w: v.width, h: v.height } : null;
   frame.toggleAttribute('data-absent', v.state === 'Absent' && !udid && !v.handoff && !v.connection_issue);
-  const changed = S.udid !== udid, display = v.display || null;
+  const changed = S.udid?.toUpperCase() !== udid?.toUpperCase(), display = v.display || null;
   const handoff = v.handoff || null, link = v.link || null;
-  const routeChanged = S.handoff !== handoff || S.link !== link;
+  const endpoint = v.endpoint_id || null;
+  const routeChanged = S.handoff !== handoff || S.link !== link || (S.endpointId || null) !== endpoint;
+  S.endpointId = endpoint;
+  const recovered = v.state === 'Ready' && S.deviceState !== 'Ready' && S.deviceVideo && V.noDevice && V.devRetries > 0;
+  S.deviceState = v.state;
+  if (recovered) {
+    clearTimeout(V.devTimer); V.devTimer = 0; V.devRetries = 0; V.noDevice = false;
+  }
   if (changed || routeChanged || S.display?.id !== display?.id) {
     cancelGestures(!routeChanged); // A previous contact cannot be released through a new connection.
     T.fails = 0;
@@ -22,7 +29,7 @@ function applyInfo(v) {
       if (V.offTimer) { clearTimeout(V.offTimer); V.offTimer = 0; V.off = false; V.offRetries = 0; }
     }
   }
-  const reconnect = feedId && (changed || routeChanged || S.display?.id !== display?.id);
+  const reconnect = feedId && (recovered || changed || routeChanged || S.display?.id !== display?.id);
   S.udid = udid; S.display = display;
   S.link = link; S.links = v.links || []; S.handoff = handoff; S.connectionIssue = v.connection_issue || '';
   if (changed) { renderManual(); syncSend(); }
@@ -50,6 +57,7 @@ function stageNote() {
     case 'Absent': return '<span class="idle-heading">' + tr('未连接设备') + '</span>' + tr('用数据线连接 iPhone 或 iPad。');
     case 'NeedsTrust': case 'DeveloperModeOff':
       return `${esc(name)} ${esc(tr('还没设置好（配对、开发者模式）。在终端运行'))} <code>iphone-control setup --reconfigure</code>${esc(tr('，选「手机」。'))}`;
+    case 'WifiWdaUnverified': return esc(d.last_error);
     case 'NeedsSigning':
       return d.signed_in
         ? `${esc(name)} ${esc(tr('上还没装 WebDriverAgent。'))}<br>${signButton(tr('签名并安装 WDA'))}`

@@ -3,7 +3,7 @@ const CHECKS = [
   { name: tr('信任这台电脑'), fail: ['NeedsTrust'], hint: tr('运行 <code>iphone-control setup --reconfigure</code> 选「手机」，在设备上点「信任」。') },
   { name: tr('开发者模式'), fail: ['DeveloperModeOff'], hint: tr('在设备「设置 › 隐私与安全性 › 开发者模式」里打开，重启后确认。') },
   { name: tr('WDA 已签名安装'), fail: ['NeedsSigning'], hint: tr('运行 <code>iphone-control sign</code>，用免费 Apple ID 签名并安装。'), action: 'sign' },
-  { name: tr('WDA 运行中'), fail: ['WdaStarting', 'NeedsUnlock', 'NeedsAutomationPin'], hint: '' }
+  { name: tr('WDA 运行中'), fail: ['WifiWdaUnverified', 'WdaStarting', 'NeedsUnlock', 'NeedsAutomationPin'], hint: '' }
 ];
 /* 原生控制（iOS 27 起不用 WDA）：不签名、不启动 WDA，只挂开发者镜像、连无障碍服务 */
 const NATIVE_CHECKS = [...CHECKS.slice(0, 3),

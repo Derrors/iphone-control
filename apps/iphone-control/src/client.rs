@@ -12,7 +12,7 @@ pub async fn ask(socket: &Path, req: Request) -> anyhow::Result<Response> {
     // 签名要等装完，不设时限；其余命令守护进程忙也最多等 3 分钟
     let timeout = match req {
         Request::Resign { .. } => None,
-        _ => Some(Duration::from_secs(180)),
+        _ => Some(req.client_timeout(Duration::from_secs(180))),
     };
     protocol::call(socket, &req, timeout).await.with_context(|| {
         ictl_l10n::trf!("连不上守护进程（{}）：先启动它（iphone-control service start；没装后台服务的，运行 iphone-control 按引导装，或在另一个终端运行 iphone-control daemon）；\

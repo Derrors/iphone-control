@@ -25,7 +25,7 @@ iphone-control passcode clear --all     # all devices
 
 Passcodes are **kept per device** (`secrets/passcodes/<UDID>` in the data directory), so one device's passcode is never typed into another; a device without one needs a person to unlock it. The `devices` command (or the `iphone_list_devices` tool) shows which devices have one.
 
-Older versions kept a single passcode (`secrets/passcode`) without knowing which device it belonged to. After upgrading, it is assigned to the device if exactly one is connected over USB; while several are connected it isn't used — run `passcode set` again with the right device connected.
+Older versions kept a single passcode (`secrets/passcode`) without knowing which device it belonged to. Automatic migration requires a single instance, one phone connected over USB and no Wi-Fi grant for another phone. A migration already staged for that UDID can resume. If ownership is uncertain, the old file is kept. Use `passcode set --device <UDID>` to configure the intended phone.
 
 ## Safeguards
 

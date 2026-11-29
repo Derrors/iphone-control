@@ -731,4 +731,45 @@ mod tests {
         })
         .await;
     }
+
+    /// A registry that can't be read (here a plain file: ENOTDIR): no device said to be registered to anyone, but the
+    /// default instance switches to none, so no hint offers it, and select refuses
+    #[tokio::test]
+    async fn an_unreadable_registry_offers_no_switch() {
+        use ictl_l10n::{Lang, with_lang};
+        local(async {
+            let dir = std::env::temp_dir().join(format!("ictl-core-unreadable-registry-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut cfg = crate::Config::from_env(&dir);
+            cfg.registry = dir.join("instances");
+            std::fs::write(&cfg.registry, "not a directory").unwrap();
+            let d = Daemon::new(cfg);
+            let mut g = d.inner.lock().await;
+            g.connected = vec![usb(A, 1), usb(B, 2)];
+            let Claim::Got(l) = try_claim(&d.cfg.devices_dir(), A, d.holder(&g)).unwrap() else { panic!("free") };
+            d.took(&mut g, l);
+            g.device = Some(Device::from_usb(&usb(A, 1)));
+            g.persisted.selected_udid = Some(A.into());
+            d.publish(&g);
+            let line = with_lang(Lang::En, || d.devices_line(&g)).unwrap();
+            assert!(!line.contains("iphone_select_device") && !line.contains("registered"), "{line}");
+            let listed = with_lang(Lang::En, || d.list_devices_text(&g));
+            assert!(!listed.contains("Switch") && !listed.contains("registered"), "{listed}");
+            assert!(listed.contains("registry can't be read"), "{listed}");
+            drop(g);
+            let s =
+                match d.handle(crate::protocol::Request::Daemon, std::time::Instant::now(), Default::default()).await {
+                    crate::protocol::Response::Text { text, .. } => {
+                        serde_json::from_str::<crate::core::Snapshot>(&text).unwrap()
+                    }
+                    r => panic!("{r:?}"),
+                };
+            assert!(s.elsewhere.is_empty(), "whose it is isn't known: {:?}", s.elsewhere);
+            assert!(s.no_switch && s.no_auto);
+            let e = d.select(B, &mut None).await.unwrap_err().to_string();
+            assert!(e.contains(&d.cfg.registry.display().to_string()), "refused, saying why: {e}");
+            std::fs::remove_dir_all(dir).unwrap();
+        })
+        .await;
+    }
 }

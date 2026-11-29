@@ -39,7 +39,9 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
         let others = others.join(ictl_l10n::tr!("、", ", "));
         // pinned by IPHONE_UDID (a named instance always is), or every other device another instance's (or registered
         // to one): select can't switch to any of them
-        let free = s.devices.iter().any(|d| Some(d.udid.as_str()) != current && !s.elsewhere.contains_key(&d.udid));
+        // nor when the registry can't be read (select refuses every device then)
+        let free = !s.no_switch
+            && s.devices.iter().any(|d| Some(d.udid.as_str()) != current && !s.elsewhere.contains_key(&d.udid));
         let line = if s.pinned_by_env || !free {
             ictl_l10n::trf!(
                 "另外接着  {others}（iphone-control devices 查看）",
@@ -57,6 +59,13 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
         (Some(p), true) => println!(
             "{}",
             ictl_l10n::trf!("选设备    IPHONE_UDID 固定为 {p}", "Device    pinned by IPHONE_UDID to {p}")
+        ),
+        (Some(p), false) if s.no_switch => println!(
+            "{}",
+            ictl_l10n::trf!(
+                "选设备    选定了 {p}（读不了实例登记，现在不能换设备）",
+                "Device    {p} selected (the instance registry can't be read: no switching now)"
+            )
         ),
         // beside named instances the default one can't go back to automatic: select auto isn't offered
         (Some(p), false) if s.no_auto => println!(

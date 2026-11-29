@@ -145,6 +145,9 @@ pub struct Snapshot {
     /// daemons don't say
     #[serde(default)]
     pub no_auto: bool,
+    /// `select` refuses every device: the default instance can't read the instance registry. Older daemons don't say
+    #[serde(default)]
+    pub no_switch: bool,
 }
 
 /// Why this instance can't switch to a device: who has it (what `select` refuses, read when asked)
@@ -603,6 +606,7 @@ impl Daemon {
             task_opening: 0,
             elsewhere: Default::default(),
             no_auto: false,
+            no_switch: false,
         };
         let (snap, _) = watch::channel(first);
         let tasks = crate::tasks::Tasks::load(Some(cfg.data_dir.join("tasks")));
@@ -848,6 +852,7 @@ impl Daemon {
             task_opening: 0,
             elsewhere: Default::default(),
             no_auto: false,
+            no_switch: false,
         });
     }
 

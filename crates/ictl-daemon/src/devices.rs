@@ -207,7 +207,8 @@ impl Daemon {
     /// (beside the one controlled, `current`) another instance controls or, for the default instance, a named one is
     /// registered to (`may_take` in `switch.rs`); and whether `select auto` is ([`Self::restricted`]).
     /// The device hints go by it, so they offer no switch `select` refuses. A registry that can't be read: no device
-    /// counted as registered (`select` refuses with why), `select auto` refused
+    /// counted as registered (whose it is isn't known), but the default instance switches to none (`select` refuses
+    /// every one, saying why), nor goes back to automatic
     pub(crate) fn switchable<'a>(&self, current: Option<&str>, udids: impl IntoIterator<Item = &'a str>) -> Switchable {
         let scan = self.cfg.instance.is_none().then(|| crate::instance::scan(&self.cfg.registry_dir()).ok());
         let no_auto = match &scan {
@@ -232,7 +233,9 @@ impl Daemon {
                 elsewhere.insert(u.to_owned(), e);
             }
         }
-        Switchable { elsewhere, no_auto }
+        // the default instance with a registry that can't be read
+        let no_switch = matches!(scan, Some(None));
+        Switchable { elsewhere, no_auto, no_switch }
     }
 
     pub(crate) fn list_devices_text(&self, g: &Inner) -> String {
@@ -276,6 +279,15 @@ impl Daemon {
                 device_label(i)
             ));
         }
+        if sw.no_switch && infos.len() > 1 {
+            lines.push(
+                ictl_l10n::tr!(
+                    "读不了实例登记:现在不能切换设备(iphone-control select 会说明原因)",
+                    "The instance registry can't be read: no device can be switched to now (iphone-control select says why)"
+                )
+                .into(),
+            );
+        }
         // nothing to switch to when every other device is another instance's
         if self.cfg.udid.is_none() && infos.len() > 1 && sw.free(current, infos.iter().map(|i| i.udid.as_str())) {
             lines.push(if sw.no_auto {
@@ -301,12 +313,18 @@ pub(crate) struct Switchable {
     pub elsewhere: BTreeMap<String, Elsewhere>,
     /// `select auto` is refused
     pub no_auto: bool,
+    /// `select` refuses every device: the default instance can't read the registry. Not `no_auto`: beside named
+    /// instances a device registered to none can still be switched to
+    pub no_switch: bool,
 }
 
 impl Switchable {
     /// Whether any of `udids` other than `current` can be switched to
     pub fn free<'a>(&self, current: Option<&str>, udids: impl IntoIterator<Item = &'a str>) -> bool {
-        udids.into_iter().any(|u| current.is_none_or(|c| !c.eq_ignore_ascii_case(u)) && !self.elsewhere.contains_key(u))
+        !self.no_switch
+            && udids
+                .into_iter()
+                .any(|u| current.is_none_or(|c| !c.eq_ignore_ascii_case(u)) && !self.elsewhere.contains_key(u))
     }
 }
 

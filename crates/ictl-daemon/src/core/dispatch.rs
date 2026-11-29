@@ -22,6 +22,7 @@ impl Daemon {
                 self.switchable(s.device.as_ref().map(|d| d.udid.as_str()), s.devices.iter().map(|d| d.udid.as_str()));
             s.elsewhere = sw.elsewhere;
             s.no_auto = sw.no_auto;
+            s.no_switch = sw.no_switch;
             return Response::text(serde_json::to_string_pretty(&s).unwrap_or_default());
         }
         if let Err(e) = check_request(&req) {

@@ -13,12 +13,12 @@ Several devices at once: give each device its own instance, so two agents can ea
 ### Upgrade notes
 
 - With named instances, don't downgrade to 0.3.2 or earlier: remove every named instance first (`iphone-control instance remove <name>`) (#232).
-- On an iOS 17–26 device, the WebDriverAgent that 0.3.2 left running in the background is started again the first time 0.3.3 controls it, so the device may ask once for its passcode ("Enable UI Automation"); restarts after that reuse it as before (#232).
+- On an iOS 17–26 device, the WebDriverAgent that 0.3.2 left running in the background is started again the first time 0.3.3 controls it, so the device may ask once for its passcode ("Enable UI Automation"); after that, a restart attaches to it again when the phone confirms it is the same process, and starts it again otherwise (#232).
 - If an older version had disabled auto-unlock, every device stays disabled after the upgrade until you re-enable each one with `iphone-control unlock-reset --device <UDID>` (#231).
 
 ### New
 
-- `iphone-control instance add <name> --device <UDID>` gives another device its own daemon, control socket, control page port and services; `instance list` (or `status --all`) shows every instance and `instance remove` takes one away. Any command runs against an instance with `--instance <name>` (or `IPHONE_CONTROL_INSTANCE`), and `--instance <name> mcp-config` prints the command that registers an MCP server controlling only that device (#232).
+- `iphone-control instance add <name> --device <UDID>` gives another device its own daemon, control socket, control page port and services; `instance list` (or `status --all`) shows every instance and `instance remove` takes one away. Device commands (`status`, `devices`, `doctor`, `mcp`, …) run against an instance with `--instance <name>` (or `IPHONE_CONTROL_INSTANCE`); `update` covers every instance, and a named instance's services are managed by `instance add` and `instance remove`, not `service`; `--instance <name> mcp-config` prints the command that registers an MCP server controlling only that device (#232).
 - Instances share the Apple ID, signing certificate, passcodes and the control page login; a device belongs to one instance at a time, and the others show which instance controls it. While named instances exist the default instance stays on the device selected for it (#232, #233).
 - `iphone-control update` updates every instance together, refuses while any of them runs a task, and restarts each as it was; `iphone-control update recover` finishes an interrupted update (#232).
 - `iphone-control login --reprovision-anisette` (or `--confirm-anisette-origin`) records where the Anisette state came from, which the first `instance add` asks for after a login by an older version (#232).

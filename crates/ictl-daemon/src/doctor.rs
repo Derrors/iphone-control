@@ -83,6 +83,12 @@ impl Daemon {
                         "或改 ~/.config/iphone-control/env 里的 IPHONE_UDID",
                         "or change IPHONE_UDID in ~/.config/iphone-control/env"
                     )
+                } else if self.restricted() {
+                    // beside named instances the default one can't go back to automatic
+                    ictl_l10n::tr!(
+                        "或 iphone-control select 换成接着的另一台",
+                        "or switch to another connected device with iphone-control select"
+                    )
                 } else {
                     ictl_l10n::tr!(
                         "或 iphone-control select 换成接着的另一台(auto 改回自动选)",

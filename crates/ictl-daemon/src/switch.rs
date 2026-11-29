@@ -396,7 +396,7 @@ mod tests {
 
     use ictl_device::{Device, UsbDevice};
 
-    use crate::core::Daemon;
+    use crate::core::{Daemon, Elsewhere};
     use crate::lease::{Claim, Holder, try_claim};
 
     const A: &str = "00008130-00000000000000AA";
@@ -654,16 +654,79 @@ mod tests {
             };
             let s =
                 snap(d.handle(crate::protocol::Request::Daemon, std::time::Instant::now(), Default::default()).await);
-            assert_eq!(s.controlled_elsewhere.get(B).map(String::as_str), Some("ipad"));
-            assert!(!s.controlled_elsewhere.contains_key(A), "the device controlled here isn't elsewhere");
+            assert_eq!(s.elsewhere.get(B), Some(&Elsewhere::Controlled("ipad".into())));
+            assert!(!s.elsewhere.contains_key(A), "the device controlled here isn't elsewhere");
+            assert!(!s.no_auto, "no named instance registered");
             drop(theirs);
             let s =
                 snap(d.handle(crate::protocol::Request::Daemon, std::time::Instant::now(), Default::default()).await);
-            assert!(s.controlled_elsewhere.is_empty(), "read when asked: let go is seen at once");
+            assert!(s.elsewhere.is_empty(), "read when asked: let go is seen at once");
             let g = d.inner.lock().await;
             let line = with_lang(Lang::En, || d.devices_line(&g)).unwrap();
             assert!(line.contains("select") && !line.contains("controlled by"), "{line}");
             drop(g);
+            std::fs::remove_dir_all(dir).unwrap();
+        })
+        .await;
+    }
+
+    /// A device registered to a named instance whose daemon isn't running (no lease): the default instance can't take
+    /// it all the same, so the hints say whose it is and don't offer it, nor `select auto` beside named instances
+    #[tokio::test]
+    async fn a_device_registered_elsewhere_is_named_and_not_offered() {
+        use ictl_l10n::{Lang, with_lang};
+        const C: &str = "00008101-00000000000000CC";
+        local(async {
+            let dir = std::env::temp_dir().join(format!("ictl-core-registered-elsewhere-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut cfg = crate::Config::from_env(&dir);
+            cfg.registry = dir.join("instances");
+            let d = Daemon::new(cfg);
+            let mut g = d.inner.lock().await;
+            g.connected = vec![usb(A, 1), usb(B, 2), usb(C, 3)];
+            let Claim::Got(l) = try_claim(&d.cfg.devices_dir(), A, d.holder(&g)).unwrap() else { panic!("free") };
+            d.took(&mut g, l);
+            g.device = Some(Device::from_usb(&usb(A, 1)));
+            g.persisted.selected_udid = Some(A.into());
+            // no named instance yet: select auto is offered
+            let listed = with_lang(Lang::En, || d.list_devices_text(&g));
+            assert!(listed.contains("auto to go back"), "{listed}");
+            drop(g);
+            std::fs::create_dir_all(&d.cfg.registry).unwrap();
+            let p = crate::instance::Pending { name: "ipad".into(), udid: B.into(), port: 8203, started: 1 };
+            std::fs::write(d.cfg.registry.join("ipad.pending"), serde_json::to_vec(&p).unwrap()).unwrap();
+            let g = d.inner.lock().await;
+            d.publish(&g);
+            let line = with_lang(Lang::En, || d.devices_line(&g)).unwrap();
+            assert!(line.contains("registered to the instance ipad"), "{line}");
+            let listed = with_lang(Lang::En, || d.list_devices_text(&g));
+            assert!(listed.contains("registered to the instance ipad"), "{listed}");
+            assert!(
+                listed.contains("Switch") && !listed.contains("auto to go back"),
+                "C still offered, select auto not: {listed}"
+            );
+            drop(g);
+            let snap = || async {
+                match d.handle(crate::protocol::Request::Daemon, std::time::Instant::now(), Default::default()).await {
+                    crate::protocol::Response::Text { text, .. } => {
+                        serde_json::from_str::<crate::core::Snapshot>(&text).unwrap()
+                    }
+                    r => panic!("{r:?}"),
+                }
+            };
+            let s = snap().await;
+            assert_eq!(s.elsewhere.get(B), Some(&Elsewhere::Registered("ipad".into())));
+            assert!(!s.elsewhere.contains_key(C) && s.no_auto, "{:?}", s.elsewhere);
+            // what the hints say is what select does
+            let e = d.select(B, &mut None).await.unwrap_err().to_string();
+            assert!(e.contains("ipad"), "{e}");
+            assert!(d.select("auto", &mut None).await.is_err());
+            // its daemon up: controlling it, not only registered
+            let Claim::Got(theirs) = try_claim(&d.cfg.devices_dir(), B, Holder::instance("ipad")).unwrap() else {
+                panic!("free")
+            };
+            assert_eq!(snap().await.elsewhere.get(B), Some(&Elsewhere::Controlled("ipad".into())));
+            drop(theirs);
             std::fs::remove_dir_all(dir).unwrap();
         })
         .await;

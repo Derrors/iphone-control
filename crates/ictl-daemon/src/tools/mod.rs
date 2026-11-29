@@ -323,6 +323,9 @@ impl Daemon {
                 let me = g.info.as_ref().map(crate::core::device_label).unwrap_or_default();
                 let mode = if pinned.is_some() {
                     ictl_l10n::tr!("选定", "selected")
+                } else if sw.no_auto {
+                    // beside named instances: kept, but not selected (nothing replaces it if it goes)
+                    ictl_l10n::tr!("没选定", "not selected")
                 } else {
                     ictl_l10n::tr!("自动选", "automatic")
                 };

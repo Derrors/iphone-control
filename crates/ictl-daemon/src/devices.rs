@@ -249,16 +249,22 @@ impl Daemon {
             };
         }
         let current = g.device.as_ref().map(|d| d.udid.as_str());
+        let sw = self.switchable(current, infos.iter().map(|i| i.udid.as_str()));
         let mode = match (&self.cfg.udid, self.pinned(g)) {
             (Some(u), _) => ictl_l10n::trf!("IPHONE_UDID 固定为 {u}", "IPHONE_UDID pins {u}"),
             (None, Some(p)) => ictl_l10n::trf!("选定了 {p}", "{p} selected"),
+            // beside named instances the default one doesn't choose by itself: one has to be selected
+            (None, None) if sw.no_auto => ictl_l10n::tr!(
+                "没选定(有命名实例时默认实例不自动选)",
+                "none selected (beside named instances the default instance doesn't choose one by itself)"
+            )
+            .into(),
             (None, None) => ictl_l10n::tr!(
                 "自动选(正在控制的那台断开才换)",
                 "automatic (switches only when the controlled one disconnects)"
             )
             .into(),
         };
-        let sw = self.switchable(current, infos.iter().map(|i| i.udid.as_str()));
         let mut lines = vec![ictl_l10n::trf!("接着 {} 台,{mode}:", "{} connected, {mode}:", infos.len())];
         for i in &infos {
             let mark = if Some(i.udid.as_str()) == current {

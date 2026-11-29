@@ -82,6 +82,21 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
                 "Device    {p} selected (iphone-control select auto for automatic)"
             )
         ),
+        // beside named instances the default one doesn't choose by itself
+        (None, _) if s.no_auto && s.no_switch => println!(
+            "{}",
+            ictl_l10n::tr!(
+                "选设备    没选定（读不了实例登记，现在不能选设备）",
+                "Device    none selected (the instance registry can't be read: no selecting now)"
+            )
+        ),
+        (None, _) if s.no_auto => println!(
+            "{}",
+            ictl_l10n::tr!(
+                "选设备    没选定（有命名实例时默认实例不自动选：iphone-control select <UDID> 选定一台）",
+                "Device    none selected (beside named instances the default instance doesn't choose one: select one with iphone-control select <UDID>)"
+            )
+        ),
         (None, _) if !others.is_empty() => println!(
             "{}",
             ictl_l10n::tr!(

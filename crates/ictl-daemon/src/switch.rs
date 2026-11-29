@@ -589,6 +589,11 @@ mod tests {
             std::fs::write(d.cfg.registry.join("ipad.pending"), serde_json::to_vec(&p).unwrap()).unwrap();
             let mut g = d.inner.lock().await;
             assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Device(u) if u.udid == A));
+            // kept, but not selected: the hints don't call it automatic
+            let line = ictl_l10n::with_lang(ictl_l10n::Lang::En, || d.devices_line(&g)).unwrap();
+            assert!(line.contains("not selected") && !line.contains("automatic"), "{line}");
+            let listed = ictl_l10n::with_lang(ictl_l10n::Lang::En, || d.list_devices_text(&g));
+            assert!(listed.contains("none selected") && !listed.contains("automatic"), "{listed}");
             // gone: none other is chosen
             g.device = None;
             drop(g);

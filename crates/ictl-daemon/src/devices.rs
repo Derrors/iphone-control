@@ -59,17 +59,18 @@ pub(crate) fn merge_endpoints(
     allowed: &BTreeSet<String>,
     blocked: &BTreeSet<String>,
 ) -> (Vec<Endpoint>, HashMap<String, Vec<Link>>) {
+    let contains = |set: &BTreeSet<String>, udid: &str| set.iter().any(|u| u.eq_ignore_ascii_case(udid));
     let mut preferred: Vec<Endpoint> = Vec::new();
     let mut links = HashMap::<String, Vec<Link>>::new();
     for ep in all {
-        if ep.link == Link::Wifi && (!allowed.contains(&ep.udid) || blocked.contains(&ep.udid)) {
+        if ep.link == Link::Wifi && (!contains(allowed, &ep.udid) || contains(blocked, &ep.udid)) {
             continue;
         }
         let available = links.entry(ep.udid.clone()).or_default();
         if !available.contains(&ep.link) {
             available.push(ep.link);
         }
-        if let Some(entry) = preferred.iter_mut().find(|p| p.udid == ep.udid) {
+        if let Some(entry) = preferred.iter_mut().find(|p| p.udid.eq_ignore_ascii_case(&ep.udid)) {
             if ep.link == Link::Usb {
                 *entry = ep;
             }
@@ -131,10 +132,10 @@ impl Daemon {
     pub(crate) fn next_connection(&self, g: &mut Inner, now: Instant) -> Next {
         let pinned = self.pinned(g);
         if let Some(d) = &g.device
-            && g.persisted.wifi_udids.contains(&d.udid)
-            && !g.persisted.wifi_blocked.contains(&d.udid)
+            && g.persisted.wifi_enabled(&d.udid)
+            && !g.persisted.wifi_is_blocked(&d.udid)
             && pinned.as_ref().is_none_or(|u| u.eq_ignore_ascii_case(&d.udid))
-            && !g.connected.iter().any(|e| e.udid == d.udid)
+            && !g.connected.iter().any(|e| e.udid.eq_ignore_ascii_case(&d.udid))
         {
             let missing = g.missing.get_or_insert_with(|| Missing {
                 udid: d.udid.clone(),
@@ -359,8 +360,10 @@ mod tests {
             assert_eq!(links.len(), 1);
             assert_eq!(links["A"].len(), 2);
         }
-        let (blocked, _) = merge_endpoints(vec![wifi], &enabled, &enabled);
+        let (blocked, _) = merge_endpoints(vec![wifi.clone()], &enabled, &enabled);
         assert!(blocked.is_empty());
+        let (mixed_case, _) = merge_endpoints(vec![wifi], &BTreeSet::from(["a".into()]), &BTreeSet::new());
+        assert_eq!(mixed_case.len(), 1);
     }
 
     #[tokio::test]

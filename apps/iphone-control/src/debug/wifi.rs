@@ -62,6 +62,7 @@ pub(super) async fn run(args: WifiProbe, screen: ScreenSize) -> anyhow::Result<(
         device.set_wifi_connections(enabled).await?;
     }
     println!("EnableWifiConnections: {}", device.wifi_connections().await?);
+    probe_lockdown_services(&device).await;
     let started = Instant::now();
     let mut tunnel = device.open_tunnel_for_mtu_probe(args.device_mtu).await?;
     let mtu = if link == Link::Wifi && !args.device_mtu { "capped at 1280" } else { "device negotiation" };
@@ -101,6 +102,39 @@ pub(super) async fn run(args: WifiProbe, screen: ScreenSize) -> anyhow::Result<(
     .await;
     tunnel.close().await;
     result
+}
+
+async fn probe_lockdown_services(device: &Device) {
+    let t = Instant::now();
+    match device.developer_mode_enabled().await {
+        Ok(on) => println!("Lockdown amfi (DeveloperMode): {on} ({:?})", t.elapsed()),
+        Err(e) => println!("Lockdown amfi (DeveloperMode): ERR {e} ({:?})", t.elapsed()),
+    }
+    let t = Instant::now();
+    match device.passcode_locked().await {
+        Ok(locked) => println!("Lockdown PasswordProtected: {locked} ({:?})", t.elapsed()),
+        Err(e) => println!("Lockdown PasswordProtected: ERR {e} ({:?})", t.elapsed()),
+    }
+    let t = Instant::now();
+    match device.interface_rotation().await {
+        Ok(rot) => println!("Lockdown springboardservices (rotation): {rot:?} ({:?})", t.elapsed()),
+        Err(e) => println!("Lockdown springboardservices (rotation): ERR {e} ({:?})", t.elapsed()),
+    }
+    let t = Instant::now();
+    match device.installed_profiles().await {
+        Ok(profiles) => println!("Lockdown misagent (profiles): {} ({:?})", profiles.len(), t.elapsed()),
+        Err(e) => println!("Lockdown misagent (profiles): ERR {e} ({:?})", t.elapsed()),
+    }
+    let t = Instant::now();
+    match device.list_apps(false).await {
+        Ok(apps) => println!("Lockdown installation_proxy (user apps): {} ({:?})", apps.len(), t.elapsed()),
+        Err(e) => println!("Lockdown installation_proxy (user apps): ERR {e} ({:?})", t.elapsed()),
+    }
+    let t = Instant::now();
+    match device.log_stream().await {
+        Ok(_stream) => println!("Lockdown os_trace_relay: ok ({:?})", t.elapsed()),
+        Err(e) => println!("Lockdown os_trace_relay: ERR {e} ({:?})", t.elapsed()),
+    }
 }
 
 async fn watch_endpoints(udid: Option<&str>, watch: Duration) -> anyhow::Result<Vec<Endpoint>> {

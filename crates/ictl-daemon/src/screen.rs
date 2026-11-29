@@ -247,7 +247,7 @@ impl Daemon {
     /// The fresh interface rotation, if this poll could measure it.
     async fn current_rotation(&self) -> Option<u32> {
         let mut g = self.inner.try_lock().ok()?;
-        if g.handoff.is_some() {
+        if g.waiting() {
             return None;
         }
         // The native stream can observe rotation between supervisor ticks. Publish the new view
@@ -315,7 +315,7 @@ impl Daemon {
         expect_udid: Option<&str>,
         low_bandwidth: bool,
     ) -> crate::error::Result<ictl_device::ScreenFeed> {
-        if g.handoff.is_some() {
+        if g.waiting() {
             return Err(ictl_l10n::tr!("正在切换连接", "Switching connections").into());
         }
         let udid =

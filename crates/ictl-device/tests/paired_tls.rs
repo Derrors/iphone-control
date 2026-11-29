@@ -111,6 +111,9 @@ async fn a_plaintext_network_session_never_accepts_a_device_request() {
     let mut socket = Idevice::new(Box::new(phone), "test");
     let failed = NetworkSession::default();
     socket.require_network_tls(failed.clone());
+    assert!(matches!(socket.send_raw(b"plain").await, Err(IdeviceError::UnencryptedNetworkService)));
+    assert!(matches!(socket.read_raw(4).await, Err(IdeviceError::UnencryptedNetworkService)));
+    assert!(matches!(socket.read_any(4).await, Err(IdeviceError::UnencryptedNetworkService)));
     let mut lockdown = LockdownClient::new(socket);
     assert!(matches!(
         lockdown.set_value("test", true.into(), None).await,
@@ -123,6 +126,11 @@ async fn a_plaintext_network_session_never_accepts_a_device_request() {
     });
     assert!(matches!(result, Err(IdeviceError::DeviceIdentityVerification)));
     assert!(failed.identity_failed());
+
+    let (raw_phone, _raw_peer) = tokio::io::duplex(64);
+    let mut unverified = Idevice::new(Box::new(raw_phone), "test");
+    unverified.require_network_tls(NetworkSession::default());
+    assert!(unverified.get_socket().is_none(), "pre-TLS network sockets cannot be extracted");
 }
 
 #[tokio::test]
@@ -177,14 +185,20 @@ async fn network_provider_dials_the_listed_address_and_blocks_after_bad_identity
         connection_type: Connection::Network("127.0.0.1:0".parse().unwrap()),
         network_session: failed.clone(),
     };
+    let device = KeyPair::generate().unwrap();
+    let record = pairing(cert(&device, 1));
+    let valid_tls = acceptor(&TLS13, cert(&device, 2), &device);
     let (sibling, peer) = tokio::join!(provider.connect(port), phone.accept());
-    let _extracted_socket = sibling.unwrap().get_socket().unwrap();
-    let (mut sibling_peer, _) = peer.unwrap();
+    let mut sibling = sibling.unwrap();
+    let (sibling_peer, _) = peer.unwrap();
+    let (tls_ok, sibling_peer) = tokio::join!(sibling.start_session(&record, false), valid_tls.accept(sibling_peer));
+    tls_ok.unwrap();
+    let mut sibling_peer = sibling_peer.unwrap();
+    let _extracted_socket = sibling.get_socket().unwrap();
     let (socket, peer) = tokio::join!(provider.connect(port), phone.accept());
     let (mut peer, _) = peer.unwrap();
     let mut lockdown = LockdownClient::new(socket.unwrap());
     assert!(matches!(lockdown.get_value(Some("DeviceName"), None).await, Err(IdeviceError::UnencryptedNetworkService)));
-    let record = pairing(cert(&KeyPair::generate().unwrap(), 1));
     let wrong = KeyPair::generate().unwrap();
     let tls = acceptor(&TLS13, cert(&wrong, 2), &wrong);
     let (result, _) = tokio::join!(lockdown.start_session(&record), async {
@@ -196,7 +210,7 @@ async fn network_provider_dials_the_listed_address_and_blocks_after_bad_identity
     assert!(failed.identity_failed());
     use tokio::io::AsyncReadExt;
     let eof = tokio::time::timeout(std::time::Duration::from_secs(2), sibling_peer.read(&mut [0])).await.unwrap();
-    assert_eq!(eof.unwrap(), 0);
+    assert_eq!(eof.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
     assert!(matches!(provider.connect(port).await, Err(IdeviceError::DeviceIdentityVerification)));
 }
 

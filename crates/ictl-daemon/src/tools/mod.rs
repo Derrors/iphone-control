@@ -21,7 +21,7 @@ use ictl_wda::elements::{self, TapPoint, Tree};
 use ictl_wda::http::DeviceTransport;
 use ictl_wda::{Launch, WdaClient, WdaError};
 
-use crate::core::{Daemon, Inner, Route, drop_tunnel, hid_supported, wda_down, wda_unavailable};
+use crate::core::{Daemon, Inner, Route, hid_supported, wda_down, wda_unavailable};
 use crate::error::Error;
 use crate::imaging::{self, fmt_g};
 use crate::notify::Event;
@@ -173,7 +173,7 @@ impl Daemon {
         match Box::pin(t.screenshot_png()).await {
             Ok(p) => Ok(p),
             Err(e) => {
-                drop_tunnel(g).await;
+                self.drop_tunnel(g).await;
                 Err(e.into())
             }
         }
@@ -206,7 +206,7 @@ impl Daemon {
         let was_open = t.hid_open();
         // boxed, as the screenshot above: opening the session is a large future
         if let Err(e) = Box::pin(t.hid(screen, max_bitrate)).await {
-            drop_tunnel(g).await;
+            self.drop_tunnel(g).await;
             return Err(ictl_l10n::trf!("HID 后备路线不可用：{e}", "HID fallback unavailable: {e}").into());
         }
         // a new session: marked until it closes properly, so a daemon that ends without closing it is noticed by the
@@ -232,7 +232,7 @@ impl Daemon {
             // 参数问题（例如不能输入的字符），连接没坏，不用重建
             Err(e @ DeviceError::InvalidInput(_)) => Err(Error::preflight(e)),
             Err(e) => {
-                drop_tunnel(g).await;
+                self.drop_tunnel(g).await;
                 Err(Error::action(
                     Delivery::Unknown,
                     FailureStage::Send,
@@ -263,6 +263,7 @@ impl Daemon {
                 "; switch with iphone-control select or the iphone_select_device tool"
             )
         };
+        let waiting_wifi = g.missing.as_ref().filter(|m| m.link == ictl_device::Link::Wifi).map(|m| m.udid.as_str());
         match (current, &pinned) {
             (None, Some(p)) => Some(ictl_l10n::trf!(
                 "设备: 选定的 {p} 没连接{}{how}",
@@ -273,6 +274,14 @@ impl Daemon {
                     ictl_l10n::trf!(",接着的有 {}", ", connected are {}", others.join(ictl_l10n::tr!("、", ", ")))
                 }
             )),
+            (None, None) if waiting_wifi.is_some() && !others.is_empty() => {
+                let u = waiting_wifi.expect("checked above");
+                Some(ictl_l10n::trf!(
+                    "设备: 仍在等待离线的 Wi-Fi 设备 {u},另外接着 {}{how}",
+                    "Device: still holding for offline Wi-Fi device {u}; also connected {}{how}",
+                    others.join(ictl_l10n::tr!("、", ", "))
+                ))
+            }
             (Some(_), _) if !others.is_empty() => {
                 let me = g.info.as_ref().map(crate::core::device_label).unwrap_or_default();
                 let mode = if pinned.is_some() {

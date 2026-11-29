@@ -254,6 +254,57 @@ impl Persisted {
         before != (self.detached_wdas.len(), self.detached_wda.is_some())
     }
 
+    /// Case-insensitive check for whether `udid` has Wi-Fi control enabled.
+    pub fn wifi_enabled(&self, udid: &str) -> bool {
+        self.wifi_udids.iter().any(|u| u.eq_ignore_ascii_case(udid))
+    }
+
+    /// Case-insensitive check for whether `udid` is blocked after a Wi-Fi identity mismatch.
+    pub fn wifi_is_blocked(&self, udid: &str) -> bool {
+        self.wifi_blocked.iter().any(|u| u.eq_ignore_ascii_case(udid))
+    }
+
+    pub(crate) fn set_wifi(&mut self, udid: &str, on: bool) {
+        self.wifi_udids.retain(|u| !u.eq_ignore_ascii_case(udid));
+        if on {
+            self.wifi_udids.insert(udid.to_owned());
+        }
+        self.wifi_blocked.retain(|u| !u.eq_ignore_ascii_case(udid));
+    }
+
+    pub(crate) fn block_wifi_udid(&mut self, udid: &str) -> bool {
+        if self.wifi_is_blocked(udid) {
+            return false;
+        }
+        let key =
+            self.wifi_udids.iter().find(|u| u.eq_ignore_ascii_case(udid)).cloned().unwrap_or_else(|| udid.to_owned());
+        self.wifi_blocked.insert(key)
+    }
+
+    pub(crate) fn verified_wda_for(&self, udid: &str) -> Option<(u64, String)> {
+        self.verified_wda_processes.iter().find(|(k, _)| k.eq_ignore_ascii_case(udid)).map(|(_, v)| v.clone())
+    }
+
+    pub(crate) fn set_verified_wda(&mut self, udid: &str, record: Option<(u64, String)>) -> bool {
+        let existing_key = self.verified_wda_processes.keys().find(|k| k.eq_ignore_ascii_case(udid)).cloned();
+        let current = existing_key.as_ref().and_then(|k| self.verified_wda_processes.get(k));
+        if current == record.as_ref() {
+            return false;
+        }
+        self.verified_wda_processes.retain(|k, _| !k.eq_ignore_ascii_case(udid));
+        if let Some(v) = record {
+            let key = existing_key.unwrap_or_else(|| udid.to_owned());
+            self.verified_wda_processes.insert(key, v);
+        }
+        true
+    }
+
+    pub(crate) fn clear_verified_wda(&mut self, udid: &str) -> bool {
+        let before = self.verified_wda_processes.len();
+        self.verified_wda_processes.retain(|k, _| !k.eq_ignore_ascii_case(udid));
+        self.verified_wda_processes.len() != before
+    }
+
     /// 记下这次重签的结果：新字段，加上旧版本认的中文整句（这句照旧用 UTC，和旧版本写的一样）
     pub fn record_resign(&mut self, at: u64, error: Option<String>) {
         let when = crate::eventlog::format_utc(at);
@@ -569,6 +620,13 @@ pub(crate) struct Inner {
     pub next_session_check: Instant,
 }
 
+impl Inner {
+    /// True while switching links or holding a briefly missing wireless phone in its grace window.
+    pub(crate) fn waiting(&self) -> bool {
+        self.handoff.is_some() || (self.device.is_some() && self.missing.is_some())
+    }
+}
+
 pub struct Daemon {
     pub cfg: Config,
     pub log: EventLog,
@@ -870,9 +928,13 @@ impl Daemon {
     }
 
     pub(crate) fn set_state(&self, g: &mut Inner, s: DeviceState) {
-        // Once the new endpoint needs user intervention, expose its normal recovery action.
-        if !matches!(s, DeviceState::Absent | DeviceState::Preparing { .. } | DeviceState::WdaStarting { .. })
-            && (g.handoff.take().is_some() || (s == DeviceState::Ready && s != g.state))
+        // Once the new endpoint is ready, fails with a visible error, or needs user intervention, clear handoff.
+        if !matches!(
+            s,
+            DeviceState::Absent
+                | DeviceState::Preparing { last_error: None }
+                | DeviceState::WdaStarting { last_error: None }
+        ) && (g.handoff.take().is_some() || (s == DeviceState::Ready && s != g.state))
         {
             g.connected_at = Instant::now();
         }
@@ -936,6 +998,33 @@ impl Daemon {
         g.wda_misses.reset();
     }
 
+    /// Drops the tunnel, and on Wi-Fi also tears down any WDA / MJPEG route that shares its adapter.
+    pub(crate) async fn drop_tunnel(&self, g: &mut Inner) {
+        drop_tunnel(g).await;
+        if g.device.as_ref().is_some_and(|d| d.link() == Link::Wifi) && (g.wda.is_some() || g.runner.is_some()) {
+            self.mjpeg_route.send_replace(None);
+            if let Some(r) = g.runner.take() {
+                r.stop();
+            }
+            g.wda = None;
+            g.dev.display = None;
+            g.dev.display_verified_at = None;
+            g.wda_misses.reset();
+            self.wake.notify_one();
+        }
+    }
+
+    /// Blocks Wi-Fi immediately if the active wireless attachment failed TLS identity verification.
+    pub(crate) async fn maybe_block_identity(&self, g: &mut Inner) -> bool {
+        if let Some(udid) =
+            g.device.as_ref().filter(|d| d.link() == Link::Wifi && d.identity_failed()).map(|d| d.udid.clone())
+        {
+            self.block_wifi(g, &udid).await;
+            return true;
+        }
+        false
+    }
+
     pub(crate) async fn ensure_tunnel<'a>(
         &self,
         g: &'a mut Inner,
@@ -982,7 +1071,9 @@ impl Daemon {
     /// The device being controlled, from the last published snapshot (no lock)
     pub(crate) fn controlled_udid(&self) -> Option<String> {
         let snapshot = self.snap.borrow();
-        if snapshot.handoff.is_some() {
+        if snapshot.handoff.is_some()
+            || (snapshot.device.is_some() && snapshot.link.is_none() && snapshot.connection_issue.is_some())
+        {
             return None;
         }
         snapshot.device.as_ref().map(|d| d.udid.clone()).filter(|u| !u.is_empty())
@@ -1219,13 +1310,19 @@ impl Daemon {
                 let Some(device) = device else {
                     return Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected"));
                 };
-                return text(match req {
+                let res = text(match req {
                     Request::WebTargets => self.web_targets(&mut slot, &device).await,
                     Request::WebEval { target, expression, timeout_ms } => {
                         self.web_eval(&mut slot, &device, &target, &expression, Duration::from_millis(timeout_ms)).await
                     }
                     _ => unreachable!("lane"),
                 });
+                if device.link() == Link::Wifi && device.identity_failed() {
+                    drop(slot);
+                    let mut g = self.inner.lock().await;
+                    self.block_wifi(&mut g, &device.udid).await;
+                }
+                return res;
             }
             // an install can take minutes and doesn't hold the device lock; installs queue among themselves
             Lane::Install => {
@@ -1259,7 +1356,12 @@ impl Daemon {
                 };
                 let Request::InstallApp { path } = req else { unreachable!("lane") };
                 // install_app clears the app lists itself once installed
-                return text(self.install_app(&device, &path).await);
+                let res = text(self.install_app(&device, &path).await);
+                if device.link() == Link::Wifi && device.identity_failed() {
+                    let mut g = self.inner.lock().await;
+                    self.block_wifi(&mut g, &device.udid).await;
+                }
+                return res;
             }
             Lane::Device => {}
         }
@@ -1289,9 +1391,7 @@ impl Daemon {
             }
         };
         let g = &mut *g;
-        if let Some(udid) = g.device.as_ref().filter(|d| d.identity_failed()).map(|d| d.udid.clone()) {
-            self.block_wifi(g, &udid).await;
-        }
+        self.maybe_block_identity(g).await;
         if let Err(r) = admit(&req, queued_at, &ctx, g.device.as_ref().map(|d| d.udid.as_str())) {
             return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
@@ -1342,6 +1442,7 @@ impl Daemon {
             }
             r
         };
+        self.maybe_block_identity(g).await;
         if invalidates {
             g.elements_cache = None;
         }
@@ -1589,7 +1690,7 @@ fn check_attachment(req: &Request, g: &Inner, queued_at: Instant) -> Result<(), 
         );
     }
     if (req.is_device_action() && queued_at < g.connected_at)
-        || (g.handoff.is_some()
+        || (g.waiting()
             && !matches!(
                 req,
                 Request::Daemon
@@ -1708,10 +1809,7 @@ fn admit(req: &Request, queued_at: Instant, ctx: &CallCtx, controlled: Option<&s
             ))
         )));
     }
-    if req.is_device_action()
-        && !matches!(req, Request::Wifi { on: false, udid: Some(_) })
-        && queued_at.elapsed() > STALE
-    {
+    if req.is_device_action() && !matches!(req, Request::Wifi { on: false, .. }) && queued_at.elapsed() > STALE {
         return Err(Response::error(ictl_l10n::trf!(
             "守护进程正忙,这个操作排队超过 {} 秒,已放弃执行(以免落到已经变化的屏幕上);先截图看看再重试",
             "The daemon is busy and this action waited in the queue for more than {} seconds, so it was dropped (it could have landed on a changed screen); take a screenshot and try again",
@@ -2096,21 +2194,109 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn explicit_wireless_revocation_survives_a_busy_queue() {
-        let req = Request::Wifi { on: false, udid: Some("phone".into()) };
-        assert!(admit(&req, Instant::now() - STALE, &CallCtx::default(), None).is_ok());
+    fn wireless_revocation_survives_a_busy_queue_with_or_without_udid() {
+        for udid in [Some("phone".into()), None] {
+            let req = Request::Wifi { on: false, udid };
+            assert!(admit(&req, Instant::now() - STALE, &CallCtx::default(), None).is_ok());
+        }
     }
 
     #[tokio::test]
-    async fn a_handoff_exposes_the_signing_prompt_and_expires_queued_input() {
+    async fn a_handoff_exposes_errors_and_signing_prompt_while_staying_active_during_initial_start() {
         let (d, dir) = test_daemon("handoff-needs-signing");
         let mut g = d.inner.lock().await;
         g.handoff = Some(Link::Wifi);
+        d.set_state(&mut g, DeviceState::Preparing { last_error: None });
+        assert_eq!(g.handoff, Some(Link::Wifi));
+        d.set_state(&mut g, DeviceState::WdaStarting { last_error: None });
+        assert_eq!(g.handoff, Some(Link::Wifi));
+
         let queued = Instant::now() - Duration::from_millis(1);
-        d.set_state(&mut g, DeviceState::NeedsSigning);
+        d.set_state(&mut g, DeviceState::WdaStarting { last_error: Some("boom".into()) });
         assert!(g.handoff.is_none());
         assert!(check_attachment(&Request::Tap { x: 0., y: 0., count: 1 }, &g, queued).is_err());
+
+        g.handoff = Some(Link::Wifi);
+        d.set_state(&mut g, DeviceState::Preparing { last_error: Some("ddi failed".into()) });
+        assert!(g.handoff.is_none());
+
+        g.handoff = Some(Link::Wifi);
+        d.set_state(&mut g, DeviceState::NeedsSigning);
+        assert!(g.handoff.is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sleeping_wifi_blocks_actions_and_streams_without_claiming_handoff() {
+        let (d, dir) = test_daemon("wifi-sleep-guard");
+        let mut g = d.inner.lock().await;
+        let ep = Endpoint { udid: "phone".into(), device_id: 9, link: Link::Wifi, network_address: None };
+        g.device = Some(Device::from_endpoint(&ep));
+        g.missing = Some(crate::devices::Missing {
+            udid: "phone".into(),
+            link: Link::Wifi,
+            since: Instant::now(),
+            was_ready: true,
+        });
+        g.handoff = None;
+        g.offline_wifi = true;
+        d.publish(&g);
+        assert!(g.waiting());
+        assert!(check_attachment(&Request::Tap { x: 0., y: 0., count: 1 }, &g, Instant::now()).is_err());
+        assert_eq!(d.controlled_udid(), None);
+
+        // Once offline, devices_line explains why another USB phone was not auto-selected.
+        g.device = None;
+        let other = Endpoint { udid: "other".into(), device_id: 2, link: Link::Usb, network_address: None };
+        g.connected = vec![other];
+        let line = d.devices_line(&g).expect("should explain why other USB device is idle");
+        assert!(line.contains("phone") && line.contains("other"), "{line}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_a_wifi_tunnel_tears_down_wda_and_mjpeg_route_while_usb_keeps_them() {
+        let (d, dir) = test_daemon("wifi-drop-tunnel");
+        let mut g = d.inner.lock().await;
+        let usb = Endpoint { udid: "phone".into(), device_id: 4, link: Link::Usb, network_address: None };
+        let usb_dev = Device::from_endpoint(&usb);
+        let transport = DeviceTransport::new(usb_dev.usb_provider().unwrap(), ictl_wda::runner::WDA_PORT);
+
+        g.device = Some(usb_dev);
+        g.wda = Some(WdaClient::new(transport.clone()));
+        d.mjpeg_route.send_replace(Some(("phone".into(), transport.clone())));
+        d.drop_tunnel(&mut g).await;
+        assert!(g.wda.is_some(), "USB WDA does not depend on the CoreDevice tunnel");
+        assert!(d.mjpeg_route.borrow().is_some());
+
+        let wifi = Endpoint { udid: "phone".into(), device_id: 9, link: Link::Wifi, network_address: None };
+        g.device = Some(Device::from_endpoint(&wifi));
+        d.drop_tunnel(&mut g).await;
+        assert!(g.wda.is_none(), "Wi-Fi WDA shares the dropped tunnel");
+        assert!(d.mjpeg_route.borrow().is_none(), "Wi-Fi MJPEG route must end with the tunnel");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persisted_wifi_and_verified_wda_helpers_are_case_insensitive() {
+        let mut p = Persisted::default();
+        p.set_wifi("AbCd", true);
+        assert!(p.wifi_enabled("abcd"));
+        assert!(p.block_wifi_udid("ABCD"));
+        assert!(p.wifi_is_blocked("abcd"));
+        assert!(!p.block_wifi_udid("abcd"), "already blocked");
+        p.set_wifi("abcd", true);
+        assert!(p.wifi_enabled("ABCD") && !p.wifi_is_blocked("ABCD"));
+        p.set_wifi("ABCD", false);
+        assert!(!p.wifi_enabled("abcd"));
+
+        assert!(p.set_verified_wda("AbCd", Some((10, "/app/WDA".into()))));
+        assert_eq!(p.verified_wda_for("abcd"), Some((10, "/app/WDA".into())));
+        assert!(!p.set_verified_wda("ABCD", Some((10, "/app/WDA".into()))));
+        assert!(p.set_verified_wda("ABCD", Some((20, "/app/WDA".into()))));
+        assert_eq!(p.verified_wda_for("abcd"), Some((20, "/app/WDA".into())));
+        assert!(p.clear_verified_wda("abcd"));
+        assert_eq!(p.verified_wda_for("AbCd"), None);
     }
 
     #[tokio::test]

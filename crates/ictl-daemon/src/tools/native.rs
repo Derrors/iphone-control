@@ -795,7 +795,7 @@ impl Daemon {
             Ok(p) => p,
             Err(e @ (DeviceError::InvalidInput(_) | DeviceError::PasteNotSent(_))) => return Err(Error::preflight(e)),
             Err(e) => {
-                drop_tunnel(g).await;
+                self.drop_tunnel(g).await;
                 return Err(Error::action(
                     Delivery::Unknown,
                     FailureStage::Send,

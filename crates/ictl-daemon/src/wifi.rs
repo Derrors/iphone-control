@@ -42,7 +42,7 @@ impl Daemon {
             .iter()
             .map(|u| {
                 let label =
-                    if g.persisted.wifi_blocked.contains(u) { identity_message() } else { self.link_description(g, u) };
+                    if g.persisted.wifi_is_blocked(u) { identity_message() } else { self.link_description(g, u) };
                 format!("{u} · {label}")
             })
             .collect::<Vec<_>>()
@@ -50,10 +50,10 @@ impl Daemon {
     }
 
     pub(crate) async fn block_wifi(&self, g: &mut Inner, udid: &str) {
-        if g.device.as_ref().is_some_and(|d| d.udid == udid && d.link() == Link::Wifi) {
+        if g.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(udid) && d.link() == Link::Wifi) {
             self.offline(g).await;
         }
-        if g.persisted.wifi_blocked.insert(udid.to_owned()) {
+        if g.persisted.block_wifi_udid(udid) {
             g.persisted.save(&self.cfg.state_file());
             self.notify(g, crate::notify::Event::WifiIdentity(udid.to_owned()));
             self.publish(g);
@@ -103,7 +103,11 @@ impl Daemon {
             self.note_connected(g, ictl_device::list_endpoints().await?).await;
         }
         let udid = self.wifi_target(g, query, on)?;
-        let usb = g.connected.iter().find(|e| e.udid == udid && e.link == Link::Usb).map(Device::from_endpoint);
+        let usb = g
+            .connected
+            .iter()
+            .find(|e| e.udid.eq_ignore_ascii_case(&udid) && e.link == Link::Usb)
+            .map(Device::from_endpoint);
         let mut next = g.persisted.clone();
         if on {
             let d = usb.as_ref().ok_or(ictl_l10n::tr!(
@@ -121,29 +125,28 @@ impl Daemon {
                 "打开失败：{e}。请在 Finder 中勾选「在 Wi-Fi 网络中显示此 iPhone」，应用后重试",
                 "Could not enable Wi-Fi: {e}. In Finder select “Show this iPhone when on Wi-Fi”, apply and retry"))?;
             }
-            next.wifi_udids.insert(udid.clone());
-        } else {
-            next.wifi_udids.remove(&udid);
         }
-        next.wifi_blocked.remove(&udid);
+        next.set_wifi(&udid, on);
         next.try_save(&self.cfg.state_file())?;
         g.persisted = next;
         self.wake.notify_one();
         if !on {
-            if g.device.as_ref().is_some_and(|d| d.udid == udid && d.link() == Link::Wifi)
-                || g.missing.as_ref().is_some_and(|m| m.udid == udid)
+            if g.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&udid) && d.link() == Link::Wifi)
+                || g.missing.as_ref().is_some_and(|m| m.udid.eq_ignore_ascii_case(&udid))
             {
                 self.offline(g).await;
                 g.missing = None;
                 g.offline_wifi = false;
             }
-            g.connected.retain(|ep| ep.udid != udid || ep.link == Link::Usb);
-            if let Some(links) = g.links.get_mut(&udid) {
-                links.retain(|l| *l == Link::Usb);
+            g.connected.retain(|ep| !ep.udid.eq_ignore_ascii_case(&udid) || ep.link == Link::Usb);
+            for (k, links) in &mut g.links {
+                if k.eq_ignore_ascii_case(&udid) {
+                    links.retain(|l| *l == Link::Usb);
+                }
             }
             self.publish(g);
             let result = match ictl_device::list_devices().await {
-                Ok(devices) => match devices.iter().find(|d| d.udid == udid) {
+                Ok(devices) => match devices.iter().find(|d| d.udid.eq_ignore_ascii_case(&udid)) {
                     Some(d) => Device::from_usb(d).set_wifi_connections(false).await,
                     None => Ok(()),
                 },

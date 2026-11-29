@@ -169,7 +169,7 @@ mod tests {
         });
         let original = dev.clone();
         let (client, server) = tokio::join!(original.provider.connect(addr.port()), phone.accept());
-        let _extracted_socket = client.unwrap().get_socket().unwrap();
+        let _active_connection = client.unwrap();
         let (mut server, _) = server.unwrap();
         dev.disconnect_wifi();
         let closed = tokio::time::timeout(std::time::Duration::from_secs(2), server.read(&mut [0])).await.unwrap();

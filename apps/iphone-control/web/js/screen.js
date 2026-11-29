@@ -91,7 +91,8 @@ async function api(path, body, device = S.udid) {
 }
 async function act(path, body, quiet) {
   if (S.readOnly) { show(tr('只读登录：只能看，不能操作'), 'warn'); return { ok: false }; }
-  if (S.mode === 'live' && path !== '/api/select' && (S.handoff || S.switching || !S.udid)) return { ok: false };
+  const unavailable = S.handoff || (!S.link && S.connectionIssue);
+  if (S.mode === 'live' && path !== '/api/select' && (unavailable || S.switching || !S.udid)) return { ok: false };
   const t0 = performance.now(), epoch = feedEpoch;
   try {
     const v = await api(path, body);

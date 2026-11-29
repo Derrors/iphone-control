@@ -266,7 +266,7 @@ impl Daemon {
         if let Err(e) = result {
             // A failed write may still have reached the phone.
             g.dev.touch_rotation = None;
-            drop_tunnel(g).await;
+            self.drop_tunnel(g).await;
             return Err(Response::error(ictl_l10n::trf!("HID 命令失败: {e}", "HID command failed: {e}")));
         }
         Ok(())
@@ -650,7 +650,7 @@ impl Daemon {
             Ok(p) => p,
             Err(e @ (DeviceError::InvalidInput(_) | DeviceError::PasteNotSent(_))) => return Err(Error::preflight(e)),
             Err(e) => {
-                drop_tunnel(g).await;
+                self.drop_tunnel(g).await;
                 return Err(Error::action(
                     Delivery::Unknown,
                     FailureStage::Send,

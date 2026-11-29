@@ -92,7 +92,12 @@ fn network_address(bytes: &[u8], interface: Option<u32>) -> Result<SocketAddr, I
     let addr = if is_v6 {
         let data = bytes.get(..28).ok_or_else(malformed)?;
         let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&data[8..24]).unwrap());
-        let scope = u32::from_le_bytes(data[24..28].try_into().unwrap());
+        let scope_bytes: [u8; 4] = data[24..28].try_into().unwrap();
+        let scope = if matches!(header, [28, 30]) {
+            u32::from_le_bytes(scope_bytes)
+        } else {
+            u32::from_ne_bytes(scope_bytes)
+        };
         let scope = if scope == 0 {
             interface.unwrap_or(0)
         } else {

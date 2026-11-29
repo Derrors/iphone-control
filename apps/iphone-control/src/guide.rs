@@ -212,7 +212,7 @@ async fn full_with(cli: &Cli, force: bool) -> anyhow::Result<()> {
 }
 
 async fn offer_wifi(cli: &Cli, udid: String) -> anyhow::Result<()> {
-    if crate::client::snapshot(&cli.socket).await?.persisted.wifi_udids.contains(&udid) {
+    if crate::client::snapshot(&cli.socket).await?.persisted.wifi_enabled(&udid) {
         return Ok(());
     }
     if ask_yes(

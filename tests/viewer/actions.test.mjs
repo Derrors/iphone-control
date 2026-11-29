@@ -138,6 +138,10 @@ test('a named element can be tapped without a rendered frame and targets its dev
   const previous = requests.length;
   await tapElement(0);
   assert.equal(requests.length, previous, 'an old element cannot send a tap during handoff');
+  S.handoff = null; S.link = null; S.connectionIssue = 'Phone unreachable over Wi-Fi'; S.elState = 'ok'; renderElements();
+  assert.match(list.innerHTML, / disabled/);
+  await tapElement(0);
+  assert.equal(requests.length, previous, 'an old element cannot send a tap while wireless phone is sleeping');
 });
 
 test('hovering keeps the HID session warm at most every 20 seconds', () => {

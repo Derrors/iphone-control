@@ -296,6 +296,9 @@ impl Idevice {
     }
 
     pub fn get_socket(self) -> Option<Box<dyn ReadWrite>> {
+        if self.awaiting_network_tls() {
+            return None;
+        }
         self.socket
     }
 
@@ -427,6 +430,9 @@ impl Idevice {
     /// Returns `IdeviceError` if serialization or transmission fails
     #[allow(dead_code)]
     async fn send_bplist(&mut self, message: plist::Value) -> Result<(), IdeviceError> {
+        if self.awaiting_network_tls() {
+            return Err(IdeviceError::UnencryptedNetworkService);
+        }
         if let Some(socket) = &mut self.socket {
             debug!("Sending plist: {}", pretty_print_plist(&message));
 
@@ -466,6 +472,9 @@ impl Idevice {
         &mut self,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Result<(), IdeviceError> {
+        if self.awaiting_network_tls() {
+            return Err(IdeviceError::UnencryptedNetworkService);
+        }
         if let Some(socket) = &mut self.socket {
             let mut curr_idx = 0;
             let mut curr_offset = 0;
@@ -547,6 +556,9 @@ impl Idevice {
         Fut: std::future::Future<Output = ()>,
         S: Clone,
     {
+        if self.awaiting_network_tls() {
+            return Err(IdeviceError::UnencryptedNetworkService);
+        }
         if let Some(socket) = &mut self.socket {
             let message_parts = message.chunks(1024 * 64);
             let part_len = message_parts.len() - 1;
@@ -574,6 +586,9 @@ impl Idevice {
     /// # Errors
     /// Returns `IdeviceError` if reading fails or connection is closed prematurely
     pub async fn read_raw(&mut self, len: usize) -> Result<Vec<u8>, IdeviceError> {
+        if self.awaiting_network_tls() {
+            return Err(IdeviceError::UnencryptedNetworkService);
+        }
         if let Some(socket) = &mut self.socket {
             let mut buf = vec![0; len];
             socket.read_exact(&mut buf).await?;
@@ -594,6 +609,9 @@ impl Idevice {
     /// # Errors
     /// Returns `IdeviceError` if reading fails
     pub async fn read_any(&mut self, max_size: u32) -> Result<Vec<u8>, IdeviceError> {
+        if self.awaiting_network_tls() {
+            return Err(IdeviceError::UnencryptedNetworkService);
+        }
         if let Some(socket) = &mut self.socket {
             let mut buf = vec![0; max_size as usize];
             let len = socket.read(&mut buf).await?;
@@ -679,6 +697,9 @@ impl Idevice {
         buffer: &mut bytes::BytesMut,
         delimiter: &[u8],
     ) -> Result<Option<bytes::BytesMut>, IdeviceError> {
+        if self.awaiting_network_tls() {
+            return Err(IdeviceError::UnencryptedNetworkService);
+        }
         if let Some(socket) = &mut self.socket {
             let mut temp = [0u8; 1024];
 

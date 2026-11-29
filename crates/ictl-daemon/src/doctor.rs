@@ -39,12 +39,13 @@ impl Daemon {
         }
         if let Ok(eps) = &endpoints {
             for udid in g.persisted.wifi_udids.clone() {
-                if g.persisted.wifi_blocked.contains(&udid) {
+                if g.persisted.wifi_is_blocked(&udid) {
                     out.push(format!("❌ {udid}: {}", crate::wifi::identity_message()));
                     fails += 1;
                     continue;
                 }
-                let network = eps.iter().find(|e| e.udid == udid && e.link == ictl_device::Link::Wifi);
+                let network =
+                    eps.iter().find(|e| e.udid.eq_ignore_ascii_case(&udid) && e.link == ictl_device::Link::Wifi);
                 if network.is_none() {
                     out.push(ictl_l10n::trf!("⚠️ {udid}：usbmuxd 没列出 Wi-Fi 端点。唤醒手机，确认手机和主机在同一子网且允许互访。企业或访客 Wi-Fi 可能隔离设备。",
                         "⚠️ {udid}: no Wi-Fi endpoint in usbmuxd. Wake the phone and check that it shares a subnet with the host and that devices can reach each other. Corporate or guest Wi-Fi may isolate devices."));
@@ -59,7 +60,7 @@ impl Daemon {
                         .into(),
                     );
                 }
-                if let Some(ep) = network.or_else(|| eps.iter().find(|e| e.udid == udid)) {
+                if let Some(ep) = network.or_else(|| eps.iter().find(|e| e.udid.eq_ignore_ascii_case(&udid))) {
                     let d = ictl_device::Device::from_endpoint(ep);
                     match d.wifi_connections().await {
                         Ok(enabled) => {
@@ -76,12 +77,14 @@ impl Daemon {
                             }
                             out.push(format!("❌ {udid} · {}: {e}", d.link()));
                             fails += 1;
+                            continue;
                         }
                     }
                     if network.is_some() {
                         let active =
-                            g.device.as_ref().is_some_and(|d| d.udid == udid && d.link() == ictl_device::Link::Wifi)
-                                && g.state == DeviceState::Ready
+                            g.device.as_ref().is_some_and(|d| {
+                                d.udid.eq_ignore_ascii_case(&udid) && d.link() == ictl_device::Link::Wifi
+                            }) && g.state == DeviceState::Ready
                                 && g.connected_at.elapsed() > Duration::from_secs(10);
                         out.push(
                             if active {
@@ -101,7 +104,7 @@ impl Daemon {
                 }
             }
         }
-        if g.missing.is_some() && g.handoff.is_some() {
+        if g.missing.is_some() && g.waiting() {
             out.push(ictl_l10n::tr!("正在等待手机重新连接", "Waiting for the phone to reconnect").into());
             return out.join("\n");
         }

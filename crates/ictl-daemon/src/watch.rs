@@ -309,6 +309,10 @@ mod tests {
                 .await
                 .expect("dropping the mux session must invalidate USB routes")
                 .unwrap();
+            // Consume the disconnect notification before testing the next session's detach event.
+            tokio::time::timeout(Duration::from_secs(1), daemon.wake.notified())
+                .await
+                .expect("dropping the mux session must wake the daemon");
 
             // Connection #2: watcher reconnects after backoff and forwards USB detach.
             let (mut conn2, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())

@@ -6,9 +6,26 @@
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-11-29
+
+同时控制多台设备：每台设备一个实例，两个 agent 可以各控制一台手机，互不影响。
+
+### 升级注意事项
+
+- 有命名实例时不要降级到 0.3.2 或更早的版本：先用 `iphone-control instance remove <名字>` 移除所有命名实例（#232）。
+- iOS 17–26 的设备上，0.3.2 在后台留下的 WebDriverAgent 会在 0.3.3 第一次控制它时重新启动，设备可能会要你输一次锁屏密码（「Enable UI Automation」）；之后重启时，手机能确认是记录里的那个进程才直接接上，否则重新启动（#232）。
+- 旧版本停用过自动解锁的，升级后每台设备都保持停用，用 `iphone-control unlock-reset --device <UDID>` 逐台恢复（#231）。
+
+### 新功能
+
+- `iphone-control instance add <名字> --device <UDID>` 给另一台设备一个自己的守护进程、控制接口、控制台端口和服务；`instance list`（或 `status --all`）列出所有实例，`instance remove` 移除一个。设备相关的命令（`status`、`devices`、`doctor`、`mcp` 等）加 `--instance <名字>`（或设 `IPHONE_CONTROL_INSTANCE`）就作用于那个实例；`update` 一次处理所有实例，命名实例的服务由 `instance add`、`instance remove` 管，不用 `service`；`--instance <名字> mcp-config` 打印注册 MCP 服务的命令，注册后只控制那台设备（#232）。
+- 实例之间共用 Apple ID、签名证书、锁屏密码和控制台登录；一台设备同一时间只归一个实例，别的实例会标出它由哪个实例控制。有命名实例时，默认实例固定在给它选定的那台（#232、#233）。
+- `iphone-control update` 一起升级所有实例：任何一个实例有任务在进行时拒绝，升级后各实例按原来的状态启动；升级中途被打断时用 `iphone-control update recover` 收尾（#232）。
+- `iphone-control login --reprovision-anisette`（或 `--confirm-anisette-origin`）记下 Anisette 状态的来源；旧版本登录过的，第一次 `instance add` 会提示先做这一步（#232）。
+
 ### 改进
 
-- 一台设备自动解锁失败时只停用这一台，其他设备照常自动解锁；`iphone-control unlock-reset` 恢复正在控制的那台，`--device <UDID>` 指定别的设备。旧版本停用过自动解锁的，升级后每台设备都保持停用，逐台恢复即可（#231）。
+- 一台设备自动解锁失败时只停用这一台，其他设备照常自动解锁；`iphone-control unlock-reset` 恢复正在控制的那台，`--device <UDID>` 指定别的设备（#231）。
 
 ## [0.3.2] - 2026-11-28
 
@@ -492,7 +509,8 @@
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/Derrors/iphone-control/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/Derrors/iphone-control/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Derrors/iphone-control/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Derrors/iphone-control/compare/v0.2.14...v0.3.0

@@ -136,9 +136,9 @@ dependencies = [
 
 [[package]]
 name = "anyhow"
-version = "1.0.104"
+version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
+checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "apple-bundles"
@@ -716,9 +716,9 @@ dependencies = [
 
 [[package]]
 name = "clap"
-version = "4.6.8"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac230478587d0269d8d6998b82ae69ea51509d55df66d9e92edd1f986904cd4a"
+checksum = "50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3"
 dependencies = [
  "clap_builder",
  "clap_derive",
@@ -726,9 +726,9 @@ dependencies = [
 
 [[package]]
 name = "clap_builder"
-version = "4.6.7"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec0797fb7aeb1406c84efac526901f7ec3ead2124f946b494e72879d4b54704d"
+checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
 dependencies = [
  "anstream",
  "anstyle",
@@ -747,9 +747,9 @@ dependencies = [
 
 [[package]]
 name = "clap_derive"
-version = "4.6.8"
+version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "895c9d8d2ac2dd8b8a29f3724a14e72aaaa6debcf8c38c82f97305c6a172767a"
+checksum = "b4c174f11f949b9ca8c60580925e282b9cbd5454750e506f08648b2038080cd7"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -1821,6 +1821,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
+name = "httpdate"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1831,9 +1837,9 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.12.0"
+version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c3e324da4c95177d6291d4c8730197c0d1822f8a9766814a4a44fa5ab797c9c"
+checksum = "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -1843,6 +1849,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",
@@ -1935,8 +1942,9 @@ dependencies = [
 
 [[package]]
 name = "ictl-ax"
-version = "0.2.14"
+version = "0.3.3"
 dependencies = [
+ "ictl-ui",
  "idevice",
  "plist",
  "thiserror 2.0.21",
@@ -1946,7 +1954,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-daemon"
-version = "0.2.14"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1955,6 +1963,7 @@ dependencies = [
  "ictl-l10n",
  "ictl-protocol",
  "ictl-sign",
+ "ictl-ui",
  "ictl-unlock",
  "ictl-wda",
  "ictl-webinspector",
@@ -1963,7 +1972,7 @@ dependencies = [
  "reqwest 0.13.5",
  "serde",
  "serde_json",
- "sha2 0.11.1",
+ "sha2 0.11.2",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -1972,12 +1981,11 @@ dependencies = [
 
 [[package]]
 name = "ictl-device"
-version = "0.2.14"
+version = "0.3.3"
 dependencies = [
- "async-stream",
- "futures-util",
  "ictl-ax",
  "ictl-l10n",
+ "ictl-ui",
  "ictl-webinspector",
  "idevice",
  "plist",
@@ -1995,14 +2003,14 @@ dependencies = [
 
 [[package]]
 name = "ictl-l10n"
-version = "0.2.14"
+version = "0.3.3"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "ictl-mcp"
-version = "0.2.14"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "http",
@@ -2015,7 +2023,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-protocol"
-version = "0.2.14"
+version = "0.3.3"
 dependencies = [
  "ictl-l10n",
  "libc",
@@ -2026,15 +2034,21 @@ dependencies = [
 
 [[package]]
 name = "ictl-sign"
-version = "0.2.14"
+version = "0.3.3"
 dependencies = [
  "ictl-l10n",
+ "libc",
+ "omnisette",
  "plist",
  "plume_core",
  "plume_store",
  "rsa",
- "sha2 0.11.1",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "uuid",
  "x509-certificate",
@@ -2042,11 +2056,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "ictl-unlock"
-version = "0.2.14"
+name = "ictl-ui"
+version = "0.3.3"
 dependencies = [
  "ictl-l10n",
+ "quick-xml",
+ "regex",
+ "serde",
+ "tracing",
+]
+
+[[package]]
+name = "ictl-unlock"
+version = "0.3.3"
+dependencies = [
+ "ictl-l10n",
+ "ictl-ui",
  "ictl-wda",
+ "libc",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -2056,15 +2083,14 @@ dependencies = [
 
 [[package]]
 name = "ictl-wda"
-version = "0.2.14"
+version = "0.3.3"
 dependencies = [
  "base64 0.23.1",
  "ictl-device",
  "ictl-l10n",
+ "ictl-ui",
  "idevice",
  "plist",
- "quick-xml",
- "regex",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -2073,7 +2099,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-webinspector"
-version = "0.2.14"
+version = "0.3.3"
 dependencies = [
  "idevice",
  "plist",
@@ -2282,7 +2308,7 @@ dependencies = [
 
 [[package]]
 name = "iphone-control"
-version = "0.2.14"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2292,7 +2318,10 @@ dependencies = [
  "console",
  "flate2",
  "http",
+ "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "ictl-ax",
  "ictl-daemon",
  "ictl-device",
@@ -2309,12 +2338,13 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "sha2 0.11.1",
+ "sha2 0.11.2",
  "tar",
  "tempfile",
  "termion",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -2899,8 +2929,9 @@ dependencies = [
  "reqwest 0.13.5",
  "serde",
  "serde_json",
- "sha2 0.11.1",
+ "sha2 0.11.2",
  "thiserror 2.0.21",
+ "tokio",
  "tokio-tungstenite",
  "uuid",
 ]
@@ -3275,7 +3306,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
- "sha2 0.11.1",
+ "sha2 0.11.2",
  "srp",
  "thiserror 2.0.21",
  "tokio",
@@ -3849,7 +3880,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "sha2 0.11.1",
+ "sha2 0.11.2",
  "sse-stream",
  "thiserror 2.0.21",
  "tokio",
@@ -4332,9 +4363,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.1"
+version = "0.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
+checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -5884,9 +5915,9 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.7.3"
+version = "9.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e50f7b2212e4635244be3c363b53273d159f2523eb7db3096c1d2861c1b603"
+checksum = "2d8dbe089cf6b0448b78f5fc50139ab5aaa40d08ac07cdc1baf2c13add35fcce"
 dependencies = [
  "constant_time_eq",
  "crc32fast",

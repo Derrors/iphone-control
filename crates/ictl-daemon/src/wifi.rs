@@ -19,13 +19,56 @@ pub(crate) fn identity_message() -> &'static str {
 }
 
 impl Daemon {
+    /// A named or explicitly pinned instance changes only its own phone. The default instance
+    /// also honors registrations (including an instance being created before its daemon starts).
+    pub(crate) fn wifi_scope(&self, udid: &str) -> crate::error::Result<()> {
+        if let Some(pin) = &self.cfg.udid
+            && !pin.eq_ignore_ascii_case(udid)
+        {
+            return Err(ictl_l10n::trf!(
+                "本实例固定控制 {pin}，不能更改 {udid} 的 Wi-Fi 控制",
+                "This instance is pinned to {pin} and cannot change Wi-Fi control for {udid}"
+            )
+            .into());
+        }
+        self.may_take(udid)
+    }
+
+    /// Held across both the permission write and the phone-side change. A background probe
+    /// or another daemon can win the lease after an enumeration.
+    pub(crate) fn wifi_lease(&self, g: &Inner, udid: &str) -> crate::error::Result<Option<crate::lease::Lease>> {
+        self.wifi_scope(udid)?;
+        if g.lease.as_ref().is_some_and(|l| l.is_for(udid)) {
+            return Ok(None);
+        }
+        match crate::lease::try_claim(
+            &self.cfg.devices_dir(),
+            udid,
+            crate::lease::Holder::instance(self.cfg.instance_name()),
+        )? {
+            crate::lease::Claim::Got(lease) => Ok(Some(lease)),
+            crate::lease::Claim::Held(holder) => {
+                let by = holder.map(|h| h.by).unwrap_or_default();
+                Err(ictl_l10n::trf!(
+                    "设备 {udid} 正被占用（{by}），稍后再试",
+                    "Device {udid} is in use ({by}); try again later"
+                )
+                .into())
+            }
+        }
+    }
+
+    pub(crate) async fn check_wifi_identity(&self, device: &Device) {
+        if device.link() == Link::Wifi && device.identity_failed() {
+            let mut g = self.inner.lock().await;
+            self.maybe_block_identity(&mut g).await;
+        }
+    }
+
     pub(crate) fn connection_issue(&self, g: &Inner) -> Option<String> {
-        if g.device.is_none() && !g.persisted.wifi_blocked.is_empty() {
-            return Some(format!(
-                "{}: {}",
-                g.persisted.wifi_blocked.iter().cloned().collect::<Vec<_>>().join(", "),
-                identity_message()
-            ));
+        let blocked: Vec<_> = g.persisted.wifi_blocked.iter().filter(|u| self.wifi_scope(u).is_ok()).cloned().collect();
+        if g.device.is_none() && !blocked.is_empty() {
+            return Some(format!("{}: {}", blocked.join(", "), identity_message()));
         }
         g.offline_wifi.then(|| {
             ictl_l10n::tr!("手机经 Wi-Fi 连不上（可能锁屏休眠了）", "Phone unreachable over Wi-Fi (it may be asleep)")
@@ -34,12 +77,17 @@ impl Daemon {
     }
 
     pub(crate) fn wifi_list(&self, g: &Inner) -> String {
-        if g.persisted.wifi_udids.is_empty() {
-            return ictl_l10n::tr!("尚未为任何设备打开 Wi-Fi 控制", "Wi-Fi control is off for all devices").into();
-        }
-        g.persisted
+        let allowed: Vec<_> = g
+            .persisted
             .wifi_udids
             .iter()
+            .filter(|u| self.wifi_scope(u).is_ok() && self.controlled_elsewhere(g, u).is_none())
+            .collect();
+        if allowed.is_empty() {
+            return ictl_l10n::tr!("尚未为任何设备打开 Wi-Fi 控制", "Wi-Fi control is off for all devices").into();
+        }
+        allowed
+            .into_iter()
             .map(|u| {
                 let label =
                     if g.persisted.wifi_is_blocked(u) { identity_message() } else { self.link_description(g, u) };
@@ -50,15 +98,30 @@ impl Daemon {
     }
 
     pub(crate) async fn block_wifi(&self, g: &mut Inner, udid: &str) {
+        if !g.persisted.wifi_enabled(udid) {
+            return;
+        }
         if g.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(udid) && d.link() == Link::Wifi) {
             self.offline(g).await;
+            g.missing = None;
         }
+        Self::hide_wifi(g, udid);
         if g.persisted.block_wifi_udid(udid) {
             g.persisted.save(&self.cfg.state_file());
             self.notify(g, crate::notify::Event::WifiIdentity(udid.to_owned()));
             self.publish(g);
             self.wake.notify_one();
         }
+    }
+
+    fn hide_wifi(g: &mut Inner, udid: &str) {
+        g.connected.retain(|ep| !ep.udid.eq_ignore_ascii_case(udid) || ep.link == Link::Usb);
+        g.links.retain(|key, links| {
+            if key.eq_ignore_ascii_case(udid) {
+                links.retain(|link| *link == Link::Usb);
+            }
+            !links.is_empty()
+        });
     }
 
     fn wifi_target(&self, g: &Inner, query: Option<&str>, on: bool) -> crate::error::Result<String> {
@@ -103,6 +166,7 @@ impl Daemon {
             self.note_connected(g, ictl_device::list_endpoints().await?).await;
         }
         let udid = self.wifi_target(g, query, on)?;
+        let _lease = self.wifi_lease(g, &udid)?;
         let usb = g
             .connected
             .iter()
@@ -138,12 +202,7 @@ impl Daemon {
                 g.missing = None;
                 g.offline_wifi = false;
             }
-            g.connected.retain(|ep| !ep.udid.eq_ignore_ascii_case(&udid) || ep.link == Link::Usb);
-            for (k, links) in &mut g.links {
-                if k.eq_ignore_ascii_case(&udid) {
-                    links.retain(|l| *l == Link::Usb);
-                }
-            }
+            Self::hide_wifi(g, &udid);
             self.publish(g);
             let result = match ictl_device::list_devices().await {
                 Ok(devices) => match devices.iter().find(|d| d.udid.eq_ignore_ascii_case(&udid)) {
@@ -166,5 +225,110 @@ impl Daemon {
             message.push_str(finder_hint());
         }
         Ok(message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::Persisted;
+    use crate::lease::{self, Claim, Holder};
+    use ictl_device::{DeviceInfo, Endpoint};
+
+    #[tokio::test]
+    async fn a_named_instances_sleep_handoff_block_and_revocation_are_device_scoped() {
+        let (default, root) = crate::core::tests::test_daemon("wifi-instance-isolation");
+        let named_dir = root.join("instances/tablet");
+        std::fs::create_dir_all(&named_dir).unwrap();
+        let mut cfg = default.cfg.clone();
+        cfg.data_dir = named_dir;
+        cfg.instance = Some("tablet".into());
+        cfg.instance_id = "test-tablet".into();
+        cfg.udid = Some("TABLET".into());
+        let named = Daemon::new(cfg);
+        let tablet = Endpoint { udid: "TABLET".into(), device_id: 11, link: Link::Wifi, network_address: None };
+        let phone = Endpoint { udid: "PHONE".into(), device_id: 12, link: Link::Wifi, network_address: None };
+
+        let mut dg = default.inner.lock().await;
+        let mut ng = named.inner.lock().await;
+        // A stale grant in each instance must not expose a phone controlled by the other.
+        for g in [&mut *ng, &mut *dg] {
+            g.persisted.set_wifi("TABLET", true);
+            g.persisted.set_wifi("PHONE", true);
+        }
+        dg.persisted.try_save(&default.cfg.state_file()).unwrap();
+        ng.persisted.try_save(&named.cfg.state_file()).unwrap();
+        let Claim::Got(held) =
+            lease::try_claim(&default.cfg.devices_dir(), "PHONE", Holder::instance("default")).unwrap()
+        else {
+            panic!("fresh")
+        };
+        default.took(&mut dg, held);
+        let Claim::Got(held) =
+            lease::try_claim(&named.cfg.devices_dir(), "TABLET", Holder::instance("tablet")).unwrap()
+        else {
+            panic!("fresh")
+        };
+        named.took(&mut ng, held);
+        for (daemon, g, own, other) in [(&named, &mut *ng, &tablet, &phone), (&default, &mut *dg, &phone, &tablet)] {
+            daemon.note_connected(g, vec![other.clone(), own.clone()]).await;
+            assert_eq!(g.connected.as_slice(), std::slice::from_ref(own));
+            assert!(daemon.wifi_list(g).contains(&own.udid));
+            assert!(!daemon.wifi_list(g).contains(&other.udid));
+            assert!(daemon.configure_wifi(g, Some(&other.udid), false).await.is_err());
+            assert!(g.persisted.wifi_enabled(&other.udid));
+        }
+
+        ng.device = Some(Device::from_endpoint(&tablet));
+        ng.info = Some(DeviceInfo { udid: tablet.udid.clone(), ..Default::default() });
+        named.note_connected(&mut ng, vec![phone.clone()]).await;
+        let now = std::time::Instant::now();
+        assert!(matches!(named.round_target_at(&mut ng, now).await, crate::claim::Round::Waiting));
+        assert!(matches!(
+            named.round_target_at(&mut ng, now + crate::core::TICK * 4).await,
+            crate::claim::Round::Offline
+        ));
+        named.offline(&mut ng).await;
+        named.offline_lease(&mut ng);
+        assert!(ng.lease.as_ref().unwrap().is_for("TABLET"));
+        assert!(matches!(
+            lease::try_claim(&default.cfg.devices_dir(), "tablet", Holder::probe("test")).unwrap(),
+            Claim::Held(_)
+        ));
+
+        named.block_wifi(&mut ng, "tablet").await;
+        named.note_connected(&mut ng, vec![tablet.clone(), phone.clone()]).await;
+        assert!(ng.connected.is_empty());
+        let stored = Persisted::load(&named.cfg.state_file());
+        assert!(stored.wifi_is_blocked("TABLET") && stored.wifi_enabled("tablet"));
+        let peer = Persisted::load(&default.cfg.state_file());
+        assert!(peer.wifi_enabled("TABLET") && !peer.wifi_is_blocked("tablet"));
+
+        named.configure_wifi(&mut ng, Some("tablet"), false).await.unwrap();
+        let stored = Persisted::load(&named.cfg.state_file());
+        assert!(!stored.wifi_enabled("TABLET") && !stored.wifi_is_blocked("tablet"));
+        assert!(Persisted::load(&default.cfg.state_file()).wifi_enabled("TABLET"));
+        assert!(dg.lease.as_ref().unwrap().is_for("PHONE"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopped_and_pending_registrations_cannot_be_reconfigured_by_default() {
+        let (initial, root) = crate::core::tests::test_daemon("wifi-registration");
+        let mut cfg = initial.cfg.clone();
+        cfg.registry = root.join("registry");
+        std::fs::create_dir_all(&cfg.registry).unwrap();
+        let reserved =
+            crate::instance::Pending { name: "tablet".into(), udid: "TABLET".into(), port: 8203, started: 1 };
+        std::fs::write(cfg.registry.join("tablet.pending"), serde_json::to_vec(&reserved).unwrap()).unwrap();
+        let daemon = Daemon::new(cfg);
+        let mut g = daemon.inner.lock().await;
+        g.persisted.set_wifi("TABLET", true);
+        g.persisted.try_save(&daemon.cfg.state_file()).unwrap();
+        assert!(daemon.wifi_lease(&g, "tablet").is_err());
+        assert!(daemon.configure_wifi(&mut g, Some("tablet"), false).await.is_err());
+        assert!(Persisted::load(&daemon.cfg.state_file()).wifi_enabled("tablet"));
+        assert!(!daemon.wifi_list(&g).contains("TABLET"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

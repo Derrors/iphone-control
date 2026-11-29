@@ -76,7 +76,7 @@ impl Daemon {
                     text.push('\n');
                     text.push_str(&line);
                 }
-                text += &self.snapshot_note(g);
+                text += &self.snapshot_note(g, &tree);
                 return Ok((text, Data::ScrollCollection { stop_reason: reason, scrolls, rows, matched }));
             }
             previous = Some(tree);
@@ -87,7 +87,7 @@ impl Daemon {
 }
 
 /// A truncated read can omit the rows that moved. Only two complete, populated reads can show the end.
-fn unchanged_viewport(before: &Tree, after: &Tree) -> bool {
+pub(super) fn unchanged_viewport(before: &Tree, after: &Tree) -> bool {
     !before.incomplete && !after.incomplete && !after.elements.is_empty() && after.close_to(before, STILL_TOLERANCE)
 }
 
@@ -431,7 +431,7 @@ mod tests {
 
     #[test]
     fn a_covered_row_cannot_stop_the_search() {
-        let xml = include_str!("../../../ictl-wda/tests/fixtures/settings-floating-search-native-ios27.xml");
+        let xml = include_str!("../../../ictl-ui/tests/fixtures/settings-floating-search-native-ios27.xml");
         let tree = elements::parse_tree(xml, ScreenSize { width: 430.0, height: 932.0 });
         let page = visible_page(&tree, true);
         assert!(visible_match(&page, "资源库").is_none());

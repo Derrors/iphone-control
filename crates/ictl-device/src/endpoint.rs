@@ -1,10 +1,9 @@
 //! usbmuxd discovery. Listings and notifications do not contact the phones.
-use std::{fmt, pin::Pin};
+use std::fmt;
 
-use futures_util::{Stream, StreamExt};
-use idevice::usbmuxd::{Connection, UsbmuxdDevice, UsbmuxdListenEvent};
+use idevice::usbmuxd::{Connection, UsbmuxdDevice};
 
-use crate::{DeviceError, QUERY, Result, UsbDevice, limit, usbmuxd_addr};
+use crate::{QUERY, Result, UsbDevice, limit, usbmuxd_addr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -32,7 +31,7 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    fn from_mux(d: UsbmuxdDevice) -> Option<Self> {
+    pub(crate) fn from_mux(d: UsbmuxdDevice) -> Option<Self> {
         let (link, network_address) = match d.connection_type {
             Connection::Usb => (Link::Usb, None),
             Connection::Network(addr) => (Link::Wifi, Some(addr)),
@@ -43,7 +42,7 @@ impl Endpoint {
 }
 
 pub async fn list_endpoints() -> Result<Vec<Endpoint>> {
-    limit(ictl_l10n::tr!("列出 usbmuxd 设备", "list usbmuxd devices"), QUERY, async {
+    limit(ictl_l10n::text!("列出 usbmuxd 设备", "list usbmuxd devices"), QUERY, async {
         let mut mux = usbmuxd_addr().connect(0).await?;
         Ok(mux.get_devices().await?.into_iter().filter_map(Endpoint::from_mux).collect())
     })
@@ -60,48 +59,10 @@ pub async fn list_devices() -> Result<Vec<UsbDevice>> {
         .collect())
 }
 
-#[derive(Debug, Clone)]
-pub enum MuxEvent {
-    Attached(Endpoint),
-    Detached(u32),
-}
-
-pub struct MuxWatch(Pin<Box<dyn Stream<Item = Result<MuxEvent>> + Send>>);
-
-/// Opens a dedicated Listen connection. A disconnected listener returns an error
-/// from next() and callers can then reopen it independently of regular polling.
-pub async fn watch() -> Result<MuxWatch> {
-    let mut mux = usbmuxd_addr().connect(0).await?;
-    let events = async_stream::try_stream! {
-        let mut events = limit("usbmuxd Listen", QUERY, async { Ok(mux.listen().await?) }).await?;
-        while let Some(event) = events.next().await {
-            match event? {
-                UsbmuxdListenEvent::Connected(d) => {
-                    if let Some(endpoint) = Endpoint::from_mux(d) {
-                        yield MuxEvent::Attached(endpoint);
-                    }
-                }
-                UsbmuxdListenEvent::Disconnected(id) => {
-                    if let Ok(id) = u32::try_from(id) {
-                        yield MuxEvent::Detached(id);
-                    }
-                }
-            }
-        }
-    };
-    Ok(MuxWatch(Box::pin(events)))
-}
-
-impl MuxWatch {
-    pub async fn next(&mut self) -> Result<MuxEvent> {
-        self.0.next().await.unwrap_or(Err(DeviceError::NotConnected))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Device;
+    use crate::{Device, DeviceError};
 
     #[test]
     fn same_udid_can_have_two_distinct_connections() {

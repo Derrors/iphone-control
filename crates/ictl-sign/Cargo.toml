@@ -13,11 +13,19 @@ description = "Apple ID、描述文件、签名（含 .xctest）"
 ictl-l10n.workspace = true
 plume_core.workspace = true
 plume_store.workspace = true
+omnisette.workspace = true
+libc.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 plist.workspace = true
 rsa.workspace = true
 x509-certificate.workspace = true
 uuid.workspace = true
 zip.workspace = true
-sha2.workspace = true
+
+[dev-dependencies]
+rustls.workspace = true

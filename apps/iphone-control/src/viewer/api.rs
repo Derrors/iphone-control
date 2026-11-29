@@ -68,6 +68,8 @@ pub(super) fn state_of(s: &DeviceState) -> (&'static str, Option<String>) {
         DeviceState::NeedsAutomationPin => ("NeedsAutomationPin", None),
         DeviceState::Preparing { last_error } => ("Preparing", last_error.clone()),
         DeviceState::Ready => ("Ready", None),
+        DeviceState::ClaimedElsewhere { by } => ("ClaimedElsewhere", Some(by.clone())),
+        DeviceState::NeedsSelection => ("NeedsSelection", None),
     }
 }
 
@@ -94,6 +96,8 @@ pub(super) async fn daemon(ctx: &Ctx) -> Result<Value, String> {
         "auto_unlock": s.auto_unlock && !s.unlock_disabled,
         // the page offers to sign and install WDA (NeedsSigning) only with an Apple ID to sign with
         "signed_in": crate::client::account_dir(&ctx.data_dir).selected_email().await.is_ok(),
+        // whose viewer this is (`instance add` checks it reaches its own daemon)
+        "instance": s.instance.as_ref().map(|i| json!({ "name": i.name, "id": i.id })),
     });
     let list = devices_of(&s);
     for k in ["devices", "fixed", "auto"] {
@@ -156,22 +160,49 @@ pub(super) fn status_json(s: &protocol::StatusData, hid: bool) -> Value {
     })
 }
 
+/// App names by bundle ID, and the IDs the app lists didn't have when last read ([`app_name`])
+#[derive(Default)]
+pub(super) struct AppNames {
+    known: HashMap<String, String>,
+    missed: HashMap<String, std::time::Instant>,
+}
+
+/// An ID not in the app lists is looked for again only this much later: a process that isn't an installed app (some
+/// of the system's) is in front for a while, and each status poll would read both lists again meanwhile
+const MISSED_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+impl AppNames {
+    /// Whether the lists should be read for `bundle`
+    fn wants_lists(&self, bundle: &str, now: std::time::Instant) -> bool {
+        !self.known.contains_key(bundle)
+            && self.missed.get(bundle).is_none_or(|at| now.saturating_duration_since(*at) >= MISSED_FOR)
+    }
+}
+
 /// The display name of an installed app (the home screen for SpringBoard); the bundle id when unknown
 pub(super) async fn app_name(ctx: &Ctx, bundle: &str) -> String {
     if bundle == SPRINGBOARD {
         return ictl_l10n::tr!("主屏幕", "Home Screen").into();
     }
     let mut names = ctx.names.lock().await;
-    if !names.contains_key(bundle) {
+    let now = std::time::Instant::now();
+    if names.wants_lists(bundle, now) {
+        let mut both = true;
         for system in [false, true] {
-            if let Ok(list) = list_apps(ctx, system).await {
-                for (n, b) in list {
-                    names.insert(b, n);
-                }
+            match list_apps(ctx, system).await {
+                Ok(list) => names.known.extend(list.into_iter().map(|(n, b)| (b, n))),
+                Err(_) => both = false,
             }
         }
+        // only when both lists were read: one that didn't come may have it, and is asked again next time
+        if both && !names.known.contains_key(bundle) {
+            if names.missed.len() > 200 {
+                names.missed.clear();
+            }
+            names.missed.insert(bundle.to_owned(), now);
+        }
     }
-    names.get(bundle).cloned().unwrap_or_else(|| bundle.to_owned())
+    names.known.get(bundle).cloned().unwrap_or_else(|| bundle.to_owned())
 }
 
 pub(super) async fn list_apps(ctx: &Ctx, system: bool) -> Result<Vec<(String, String)>, String> {
@@ -225,12 +256,22 @@ pub(super) struct ElementList {
     pub(super) elements: Vec<Value>,
     matched_count: Option<usize>,
     truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    incomplete: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    incomplete_reason: Option<String>,
 }
 
 pub(super) fn element_list(data: Option<protocol::Data>) -> ElementList {
     match data {
-        Some(protocol::Data::Elements { elements, matched_count, truncated }) => {
-            ElementList { elements: elements.into_iter().map(|e| json!(e)).collect(), matched_count, truncated }
+        Some(protocol::Data::Elements { elements, matched_count, truncated, incomplete, incomplete_reason }) => {
+            ElementList {
+                elements: elements.into_iter().map(|e| json!(e)).collect(),
+                matched_count,
+                truncated,
+                incomplete,
+                incomplete_reason,
+            }
         }
         _ => ElementList::default(),
     }
@@ -258,4 +299,22 @@ pub(super) fn alert_parts(els: &[Value]) -> (Value, Vec<Value>) {
 /// a device, is used as is, like the daemon does)
 pub(super) fn screen_of(p: &ictl_daemon::core::Persisted, udid: &str) -> Option<ictl_device::ScreenSize> {
     p.screen_for(Some(udid)).map(|s| s.portrait())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An ID the app lists didn't have is looked for again only after a minute; a known one never
+    #[test]
+    fn an_unknown_app_is_looked_for_again_only_after_a_while() {
+        let t0 = std::time::Instant::now();
+        let mut names = AppNames::default();
+        assert!(names.wants_lists("com.example.gone", t0));
+        names.missed.insert("com.example.gone".into(), t0);
+        assert!(!names.wants_lists("com.example.gone", t0 + std::time::Duration::from_secs(30)));
+        assert!(names.wants_lists("com.example.gone", t0 + MISSED_FOR));
+        names.known.insert("com.apple.Preferences".into(), "设置".into());
+        assert!(!names.wants_lists("com.apple.Preferences", t0));
+    }
 }

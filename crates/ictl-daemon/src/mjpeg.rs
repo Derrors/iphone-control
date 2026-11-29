@@ -1,4 +1,4 @@
-//! WDA's MJPEG picture for the control page ([`protocol::Request::MjpegStream`], iOS 17–26).
+//! WDA's MJPEG picture for the control page ([`crate::protocol::Request::MjpegStream`], iOS 17–26).
 //!
 //! The viewer uses the route published when the controlled phone's WDA became ready. Switching the phone,
 //! link or WDA session ends any relay on the previous route, even when its socket is still usable.
@@ -17,21 +17,33 @@ use crate::protocol::Response;
 /// Connecting to WDA's port and sending the request, at most
 const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Serves one [`protocol::Request::MjpegStream`] connection until either side closes it
+/// Serves one [`crate::protocol::Request::MjpegStream`] connection until either side closes it
 pub(crate) async fn stream(
     d: &Daemon,
     reader: BufReader<OwnedReadHalf>,
     mut w: OwnedWriteHalf,
     expect_udid: Option<String>,
 ) {
+    let pass = match d.gate.admit(None) {
+        Ok(pass) => pass,
+        Err(e) => return answer(&mut w, Response::error(e)).await,
+    };
     let mut routes = d.mjpeg_route.subscribe();
-    let transport = match selected(d, expect_udid.as_deref(), &mut routes) {
+    let (udid, transport) = match selected(d, expect_udid.as_deref(), &mut routes) {
         Ok(t) => t,
         Err(e) => return answer(&mut w, Response::error(e)).await,
     };
+    let until = async {
+        tokio::select! {
+            _ = routes.changed() => {}
+            () = pass.revoked() => {}
+            () = d.controlled_changes_from(&udid) => {}
+        }
+    };
+    tokio::pin!(until);
     let phone = tokio::select! {
         biased;
-        _ = routes.changed() => return answer(&mut w, Response::error(route_changed())).await,
+        () = &mut until => return answer(&mut w, Response::error(route_changed())).await,
         opened = tokio::time::timeout(OPEN_TIMEOUT, open(&transport)) => match opened {
             Ok(Ok(p)) => p,
             Ok(Err(e)) => return answer(&mut w, Response::error(e.to_string())).await,
@@ -46,7 +58,7 @@ pub(crate) async fn stream(
     if w.write_all(line.as_bytes()).await.is_err() {
         return;
     }
-    relay(phone, reader, w, routes.changed()).await;
+    relay(phone, reader, w, until).await;
 }
 
 async fn answer(w: &mut OwnedWriteHalf, r: Response) {
@@ -63,7 +75,7 @@ fn selected(
     d: &Daemon,
     expect_udid: Option<&str>,
     routes: &mut watch::Receiver<Option<(String, DeviceTransport)>>,
-) -> Result<DeviceTransport, String> {
+) -> Result<(String, DeviceTransport), String> {
     let udid = d.controlled_udid().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
     if expect_udid.is_some_and(|u| !u.eq_ignore_ascii_case(&udid)) {
         return Err(route_changed().into());
@@ -73,7 +85,7 @@ fn selected(
     if !udid.eq_ignore_ascii_case(active) {
         return Err(route_changed().into());
     }
-    Ok(transport.clone())
+    Ok((udid, transport.clone()))
 }
 
 async fn open(transport: &DeviceTransport) -> std::io::Result<impl AsyncRead + AsyncWrite + Unpin> {
@@ -89,12 +101,12 @@ async fn relay(
     phone: impl AsyncRead + AsyncWrite + Unpin,
     mut client_r: impl AsyncRead + Unpin,
     mut client_w: impl AsyncWrite + Unpin,
-    route_changed: impl Future<Output = Result<(), watch::error::RecvError>>,
+    until: impl Future<Output = ()>,
 ) {
     let (mut from_phone, _to_phone) = tokio::io::split(phone);
     tokio::select! {
         biased;
-        _ = route_changed => {}
+        () = until => {}
         _ = tokio::io::copy(&mut from_phone, &mut client_w) => {}
         _ = async {
             let mut b = [0u8; 64];
@@ -131,11 +143,32 @@ mod tests {
         let (client, mut page) = tokio::io::duplex(64);
         let (reader, writer) = tokio::io::split(client);
         let (route, mut observed) = watch::channel(1);
-        let stream = tokio::spawn(async move { relay(phone_end, reader, writer, observed.changed()).await });
+        let stream = tokio::spawn(async move {
+            relay(phone_end, reader, writer, async {
+                let _ = observed.changed().await;
+            })
+            .await
+        });
         route.send_replace(2);
         tokio::time::timeout(Duration::from_secs(1), stream).await.unwrap().unwrap();
         assert_eq!(page.read(&mut [0]).await.unwrap(), 0);
         assert_eq!(phone.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    /// The daemon switching to another device ends the relay (the page asks again, for the new one)
+    #[tokio::test]
+    async fn a_switch_to_another_device_ends_the_stream() {
+        let (d, dir) = crate::core::tests::test_daemon("mjpeg-switch");
+        d.fake_controlled("phone");
+        let (_phone, phone_end) = tokio::io::duplex(1024);
+        let (client, _page) = tokio::io::duplex(1024);
+        let (client_r, client_w) = tokio::io::split(client);
+        let relayed = relay(phone_end, client_r, client_w, d.controlled_changes_from("phone"));
+        tokio::pin!(relayed);
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut relayed).await.is_err(), "same device: goes on");
+        d.fake_controlled("tablet");
+        tokio::time::timeout(Duration::from_secs(1), relayed).await.expect("ended by the switch");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Asked for a device the daemon doesn't control (the page hasn't noticed a switch): refused, nothing opened

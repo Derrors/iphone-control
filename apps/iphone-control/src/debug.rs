@@ -221,12 +221,34 @@ async fn e2e_with_wda(
     r
 }
 
+fn claim_debug_device(udid: &str) -> anyhow::Result<ictl_daemon::lease::Lease> {
+    // the device's lease for as long as this runs: not while a daemon (of any instance) controls it
+    // (docs/dev/multi-instance-plan.md 4.5)
+    match ictl_daemon::lease::try_claim(
+        &crate::client::devices_dir(),
+        udid,
+        ictl_daemon::lease::Holder::probe("debug"),
+    )? {
+        ictl_daemon::lease::Claim::Got(l) => Ok(l),
+        ictl_daemon::lease::Claim::Held(h) => anyhow::bail!(
+            "{}",
+            ictl_l10n::trf!(
+                "{} 正被 {} 使用：先停掉它（debug 会和它争 XCTest、HID）",
+                "{} is in use by {}: stop it first (debug would compete with it for XCTest and HID)",
+                udid,
+                h.map(|h| h.by).unwrap_or_else(|| "?".into())
+            )
+        ),
+    }
+}
+
 pub async fn run(udid: Option<&str>, args: DebugArgs) -> anyhow::Result<()> {
     let screen = ScreenSize { width: args.width, height: args.height };
     if let Check::Wifi(probe) = args.check {
-        return wifi::run(probe, screen).await;
+        return wifi::run(probe, screen, udid).await;
     }
     let device = Device::find(udid).await?;
+    let _lease = claim_debug_device(&device.udid)?;
     let info = device.info().await?;
     println!("{}", ictl_l10n::trf!("手机 {} iOS {}", "Phone {} iOS {}", info.product_type, info.product_version));
     match args.check {
@@ -364,14 +386,15 @@ pub async fn run(udid: Option<&str>, args: DebugArgs) -> anyhow::Result<()> {
                         }
                         None => t.ax_screen(Duration::from_secs(5), true).await?,
                     };
-                    let xml = ictl_ax::xml::to_xml(
+                    let xml = ictl_ax::node::to_node(
                         &s.app,
                         &s.overlays,
                         args.width,
                         args.height,
                         &Default::default(),
                         s.springboard_front,
-                    );
+                    )
+                    .to_xml();
                     let labelled: Vec<&str> =
                         s.app.iter().filter(|e| !e.label.is_empty()).map(|e| e.label.as_str()).take(6).collect();
                     println!(

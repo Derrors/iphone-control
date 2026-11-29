@@ -211,7 +211,7 @@ async fn full_with(cli: &Cli, force: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn offer_wifi(cli: &Cli, udid: String) -> anyhow::Result<()> {
+pub(crate) async fn offer_wifi(cli: &Cli, udid: String) -> anyhow::Result<()> {
     if crate::client::snapshot(&cli.socket).await?.persisted.wifi_enabled(&udid) {
         return Ok(());
     }
@@ -573,7 +573,7 @@ fn register_mcp(cli: &Cli, force: bool) -> anyhow::Result<()> {
     if ictl_mcp::dev_tools_enabled() {
         env_args.push("IPHONE_CONTROL_DEV_TOOLS=1".into());
     }
-    let server = [exe.as_str(), "--socket", socket.as_str(), "mcp"];
+    let server = [exe.as_str(), "--socket", socket.as_str(), "mcp", "--local"];
     let mut any = false;
     for backend in crate::agent::Backend::ALL {
         let Some(program) = backend.find() else { continue };

@@ -22,7 +22,7 @@ const OVERLAY_BUDGET: Duration = Duration::from_secs(2);
 impl From<ictl_ax::AxError> for DeviceError {
     fn from(e: ictl_ax::AxError) -> Self {
         match e {
-            ictl_ax::AxError::Timeout(what) => Self::AxUnanswered(format!("remoteAXService: {what}")),
+            ictl_ax::AxError::Timeout(what) => Self::AxUnanswered(format!("remoteAXService: {what}").into()),
             other => Self::Idevice(other.to_string()),
         }
     }
@@ -30,6 +30,15 @@ impl From<ictl_ax::AxError> for DeviceError {
 
 /// After axauditd is ended, how long launchd is given before the next connection starts it again
 const AX_DAEMON_RESTART: Duration = Duration::from_secs(1);
+
+/// SpringBoard's process number is looked up again this long after it was found: a respring gives it a new one, and
+/// the frontmost app would then not be known as SpringBoard (a tunnel can last for days)
+const SPRINGBOARD_RECHECK: Duration = Duration::from_secs(60);
+
+/// A process number found at `found` is still the one to go by at `now`
+fn still_fresh(found: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(found) < SPRINGBOARD_RECHECK
+}
 
 /// The phone's process behind remoteAXService
 pub fn is_ax_daemon(exe: &str) -> bool {
@@ -43,9 +52,13 @@ pub struct AxScreen {
     pub app: Vec<Element>,
     /// Whether the walk reached the end rather than a node or time limit.
     pub app_complete: bool,
+    /// Why [`Self::app_complete`] is false, when the walk stopped early
+    pub app_cutoff: Option<ictl_ax::WalkCutoff>,
     /// What SpringBoard shows over the app (alerts, banners, its status bar); empty when SpringBoard is the app
     pub overlays: Vec<Element>,
     pub overlays_complete: bool,
+    /// Why [`Self::overlays_complete`] is false, when reading overlays stopped early
+    pub overlays_cutoff: Option<ictl_ax::WalkCutoff>,
     pub app_pid: i64,
     /// SpringBoard is the app in front (the home screen, the lock screen, or a question it asks over an app)
     pub springboard_front: bool,
@@ -74,16 +87,27 @@ impl Tunnel {
                 .get(ictl_ax::SERVICE)
                 .map(|s| s.port)
                 .ok_or_else(|| DeviceError::Idevice(format!("the phone offers no {}", ictl_ax::SERVICE)))?;
-            let stream: Box<dyn ReadWrite> = Box::new(self.adapter.connect(port).await?);
-            let s =
-                limit(ictl_l10n::tr!("连接无障碍服务", "connect to the accessibility service"), CONNECT_WAIT, async {
-                    Ok(AxSession::connect(stream, CONNECT_WAIT).await?)
-                })
-                .await
-                .map_err(|e| match e {
-                    DeviceError::Timeout(what) => DeviceError::AxUnanswered(what),
-                    e => e,
-                })?;
+            // the tunnel's own connect has no time limit: one that doesn't come is the tunnel's fault (a timeout, the
+            // tunnel is rebuilt), not the accessibility daemon's
+            let adapter = &mut self.adapter;
+            let stream: Box<dyn ReadWrite> = Box::new(
+                limit(
+                    ictl_l10n::text!("连接无障碍服务的端口", "connect to the accessibility service's port"),
+                    CONNECT_WAIT,
+                    async { Ok(adapter.connect(port).await?) },
+                )
+                .await?,
+            );
+            let s = limit(
+                ictl_l10n::text!("连接无障碍服务", "connect to the accessibility service"),
+                CONNECT_WAIT,
+                async { Ok(AxSession::connect(stream, CONNECT_WAIT).await?) },
+            )
+            .await
+            .map_err(|e| match e {
+                DeviceError::Timeout(what) => DeviceError::AxUnanswered(what),
+                e => e,
+            })?;
             self.ax = Some(s);
         }
         Ok(self.ax.as_ref().expect("just opened"))
@@ -102,10 +126,10 @@ impl Tunnel {
     /// accessibility tree first)
     pub async fn ax_screen(&mut self, wait: Duration, overlays: bool) -> Result<AxScreen> {
         let sb = self.springboard_pid().await;
-        let (mut app, (mut elements, mut complete)) = {
+        let (mut app, (mut elements, mut app_cutoff)) = {
             let s = self.ax().await?;
             let app = frontmost(s, wait).await?;
-            (app, s.walk(app, WALK_LIMIT, WALK_BUDGET, 0).await?)
+            (app, s.walk_report(app, WALK_LIMIT, WALK_BUDGET, 0).await?)
         };
         // A session that lived through the phone locking reads the app's element alone from then on (the passcode
         // keypad up, a new session read 15 elements): read again on a new one
@@ -114,21 +138,26 @@ impl Tunnel {
             self.close_ax().await;
             let s = self.ax().await?;
             app = frontmost(s, wait).await?;
-            (elements, complete) = s.walk(app, WALK_LIMIT, WALK_BUDGET, 0).await?;
+            (elements, app_cutoff) = s.walk_report(app, WALK_LIMIT, WALK_BUDGET, 0).await?;
         }
-        if !complete {
-            tracing::debug!("remoteAXService: walk cut at {} elements", elements.len());
+        if let Some(reason) = app_cutoff {
+            tracing::debug!("remoteAXService: walk cut ({reason:?}) at {} elements", elements.len());
         }
         if elements.is_empty() {
             tracing::debug!("remoteAXService: app {} reads no elements on a new session either", app.pid);
             return Err(nothing_read());
         }
-        let (overlays, overlays_complete) = if overlays { self.ax_overlays(app.pid).await } else { (Vec::new(), true) };
+        let (overlays, overlays_cutoff) =
+            if overlays { self.ax_overlays_report(app.pid).await } else { (Vec::new(), None) };
+        // reading the overlays may have found SpringBoard's number anew (it had restarted)
+        let sb = self.springboard.map(|(_, p)| p).or(sb);
         Ok(AxScreen {
             app: elements,
-            app_complete: complete,
+            app_complete: app_cutoff.is_none(),
+            app_cutoff,
             overlays,
-            overlays_complete,
+            overlays_complete: overlays_cutoff.is_none(),
+            overlays_cutoff,
             app_pid: app.pid,
             springboard_front: sb == Some(app.pid),
             at: Instant::now(),
@@ -138,30 +167,51 @@ impl Tunnel {
     /// What SpringBoard shows over the app of process `app_pid` (alerts, banners, its status bar); empty when
     /// SpringBoard is that app, or can't be read
     pub async fn ax_overlays(&mut self, app_pid: i64) -> (Vec<Element>, bool) {
-        let Some(sb) = self.springboard_pid().await else { return (Vec::new(), false) };
-        if sb == app_pid {
-            return (Vec::new(), true);
-        }
-        let r = async {
-            let root = match self.springboard_app {
-                Some(o) => o,
-                None => {
-                    let o = self.ax().await?.app_object(sb).await?;
-                    self.springboard_app = Some(o);
-                    o
-                }
+        let (els, cutoff) = self.ax_overlays_report(app_pid).await;
+        (els, cutoff.is_none())
+    }
+
+    /// Same as [`Self::ax_overlays`], returning the specific [`ictl_ax::WalkCutoff`] when the walk stopped early
+    pub async fn ax_overlays_report(&mut self, app_pid: i64) -> (Vec<Element>, Option<ictl_ax::WalkCutoff>) {
+        let mut tried = None;
+        loop {
+            let Some(sb) = self.springboard_pid().await else {
+                return (Vec::new(), Some(ictl_ax::WalkCutoff::Unreadable));
             };
-            let s = self.ax().await?;
-            Ok::<_, DeviceError>(
-                s.walk_children(root, OVERLAY_LIMIT, OVERLAY_BUDGET, ictl_ax::tree::trait_bit::STATUS_BAR).await?,
-            )
+            if sb == app_pid {
+                return (Vec::new(), None);
+            }
+            // found again under the same number: it didn't restart, and reading it again would only fail again
+            if tried == Some(sb) {
+                return (Vec::new(), Some(ictl_ax::WalkCutoff::Unreadable));
+            }
+            match self.springboard_elements(sb).await {
+                Ok(r) => return r,
+                Err(e) => {
+                    tracing::debug!("SpringBoard's elements: {e}");
+                    self.springboard_app = None;
+                    // it may have restarted under another number: found again, and read once more if so
+                    self.springboard = None;
+                    if tried.replace(sb).is_some() {
+                        return (Vec::new(), Some(ictl_ax::WalkCutoff::Unreadable));
+                    }
+                }
+            }
         }
-        .await;
-        r.unwrap_or_else(|e| {
-            tracing::debug!("SpringBoard's elements: {e}");
-            self.springboard_app = None;
-            (Vec::new(), false)
-        })
+    }
+
+    /// The elements SpringBoard (process `sb`) shows: alerts, banners, the status bar
+    async fn springboard_elements(&mut self, sb: i64) -> Result<(Vec<Element>, Option<ictl_ax::WalkCutoff>)> {
+        let root = match self.springboard_app {
+            Some(o) => o,
+            None => {
+                let o = self.ax().await?.app_object(sb).await?;
+                self.springboard_app = Some(o);
+                o
+            }
+        };
+        let s = self.ax().await?;
+        Ok(s.walk_children_report(root, OVERLAY_LIMIT, OVERLAY_BUDGET, ictl_ax::tree::trait_bit::STATUS_BAR).await?)
     }
 
     /// Ends axauditd, the phone's process behind remoteAXService; the next connection starts it again. It can get stuck
@@ -187,19 +237,27 @@ impl Tunnel {
         Ok(frontmost(s, wait).await?.pid)
     }
 
-    /// SpringBoard's process, found once per tunnel
+    /// SpringBoard's process, looked up again [`SPRINGBOARD_RECHECK`] after it was found
     async fn springboard_pid(&mut self) -> Option<i64> {
-        if self.springboard.is_none() {
-            let found = self
-                .processes()
-                .await
-                .ok()?
-                .into_iter()
-                .find(|(_, exe)| exe.ends_with("/SpringBoard.app/SpringBoard"))
-                .map(|(pid, _)| pid as i64);
-            self.springboard = found;
+        let now = Instant::now();
+        if let Some((found, pid)) = self.springboard
+            && still_fresh(found, now)
+        {
+            return Some(pid);
         }
-        self.springboard
+        let found = self
+            .processes()
+            .await
+            .ok()?
+            .into_iter()
+            .find(|(_, exe)| exe.ends_with("/SpringBoard.app/SpringBoard"))
+            .map(|(pid, _)| pid as i64);
+        // another SpringBoard (it restarted): its application element is another one too
+        if found != self.springboard.map(|(_, p)| p) {
+            self.springboard_app = None;
+        }
+        self.springboard = found.map(|p| (now, p));
+        found
     }
 }
 
@@ -212,7 +270,7 @@ impl Tunnel {
 /// service not answering ([`DeviceError::AxUnanswered`], read the same as before), which the daemon restarts it for.
 /// Not to be confused with the lock screen under the HID screen stream (#126), which reads one element, the app's
 fn nothing_read() -> DeviceError {
-    DeviceError::AxUnanswered(ictl_l10n::tr!("没有读到界面元素", "no screen elements read").into())
+    DeviceError::AxUnanswered(ictl_l10n::text!("没有读到界面元素", "no screen elements read"))
 }
 
 /// The frontmost app's element, asked again for up to `wait` while the phone has none (between two apps)
@@ -234,11 +292,23 @@ async fn frontmost(s: &AxSession, wait: Duration) -> Result<ObjectRef> {
 mod wedge_tests {
     use super::*;
 
+    /// SpringBoard's number is gone by for a minute, then looked up again (it gets a new one when it restarts)
+    #[test]
+    fn springboard_s_number_is_looked_up_again() {
+        let t0 = Instant::now();
+        assert!(still_fresh(t0, t0 + Duration::from_secs(30)));
+        assert!(!still_fresh(t0, t0 + SPRINGBOARD_RECHECK));
+        assert!(still_fresh(t0 + Duration::from_secs(5), t0), "a clock read before it: still fresh");
+    }
+
     /// remoteAXService not answering is an error of its own (the daemon restarts axauditd for it), worded as before
     #[test]
     fn an_unanswered_accessibility_service_is_told_apart_and_reads_as_a_timeout() {
         let e = DeviceError::from(ictl_ax::AxError::Timeout("deviceAPIVersion"));
-        assert!(matches!(&e, DeviceError::AxUnanswered(w) if w == "remoteAXService: deviceAPIVersion"), "{e:?}");
+        assert!(
+            matches!(&e, DeviceError::AxUnanswered(w) if w.to_string() == "remoteAXService: deviceAPIVersion"),
+            "{e:?}"
+        );
         assert_eq!(e.to_string(), DeviceError::Timeout("remoteAXService: deviceAPIVersion".into()).to_string());
     }
 
@@ -247,7 +317,7 @@ mod wedge_tests {
     fn an_app_read_with_no_elements_is_an_unanswered_accessibility_service() {
         let e = nothing_read();
         assert!(matches!(&e, DeviceError::AxUnanswered(_)), "{e:?}");
-        let before = DeviceError::Timeout(ictl_l10n::tr!("没有读到界面元素", "no screen elements read").into());
+        let before = DeviceError::Timeout(ictl_l10n::text!("没有读到界面元素", "no screen elements read"));
         assert_eq!(e.to_string(), before.to_string());
     }
 

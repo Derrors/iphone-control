@@ -10,38 +10,73 @@
 //! 4. 每位一个独立 W3C 手势（按下 80ms），按完核对已输入位数正好 +1，不符立即停——确定没凑满整串的不算输错；
 //!    多记一下凑满、密码栏归零或消失，按「可能已提交」去确认。多位合成一个手势会漏键；`/wda/tap` 在锁屏上每次约 2.9 秒，太慢
 //! 5. 解锁期间 waitForIdleTimeout=1、animationCoolOffTimeout=0.2（0 会唤醒失败），结束后恢复
-//! 6. 第一位没生效可以重来（最多 3 轮）。从第 2 位起先写停用标记，确认解开或确认没凑满才撤掉：整串输完仍锁着、
-//!    中途出错、进程被杀都保持停用，直到人工清除。确认结果时核对出错一律当仍锁着
+//! 6. 第一位没生效可以重来（最多 3 轮）。从第 2 位起先写这台设备的停用记录（落盘后才输，`disable.rs`），确认解开
+//!    或确认没凑满才撤掉：整串输完仍锁着、中途出错、进程被杀、断电都保持停用，直到人工清除。只停用出错的那台。
+//!    确认结果时核对出错一律当仍锁着
 //! 7. 只支持纯数字；开机后首次解锁（BFU）永远需要人工
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ictl_wda::client::LockCheck;
-use ictl_wda::{IdleSettings, WdaClient, WdaError, elements, http::Transport, swipe_steps, tap_steps};
+use ictl_ui as elements;
 
-/// What unlocking needs of the phone. WebDriverAgent implements it below; the daemon's native path (iOS 27 without
-/// WDA: HID, remoteAXService, lockdown) implements it too. Errors are WDA's: the native path maps its own onto them
-/// (`Unavailable` when it can't reach the phone, `Remote` for a step that failed and can be tried again)
+mod disable;
+pub mod durable;
+mod wda;
+
+pub use disable::{DeviceFlag, DisableStore, Migration, Reset};
+
+/// Why a step on the screen didn't happen. Each holds the error as it came (WDA's, the daemon's), shown as it is
+#[derive(Debug, thiserror::Error)]
+pub enum ScreenError {
+    /// The phone can't be reached to look (WDA down, no tunnel): unlocking takes it for not locked and leaves the
+    /// error to the next call
+    #[error(transparent)]
+    Unavailable(Box<dyn std::error::Error + Send + Sync>),
+    /// A step failed (a press, a swipe, a read): unlocking tries another round
+    #[error(transparent)]
+    Step(Box<dyn std::error::Error + Send + Sync>),
+    /// Anything else: unlocking stops with it
+    #[error(transparent)]
+    Other(Box<dyn std::error::Error + Send + Sync>),
+}
+
+pub type ScreenResult<T> = std::result::Result<T, ScreenError>;
+
+/// [`Screen::check_lock`]'s answer
+#[derive(Debug)]
+pub struct LockCheck {
+    pub locked: bool,
+    /// Can't tell: a lock-screen-like screen the phone says isn't locked (the notification center, or a Touch ID
+    /// phone's lock screen with notifications). `locked` is false; a caller that can unlock treats it as maybe locked
+    pub uncertain: bool,
+    /// The tree read for the check (none when it wasn't read), so unlocking needn't read it again
+    pub tree: Option<elements::Source>,
+}
+
+/// What unlocking needs of the phone. WebDriverAgent implements it (`wda.rs`); the daemon's native path (iOS 27
+/// without WDA: HID, remoteAXService, lockdown) implements it too. Each says what its errors are ([`ScreenError`])
 #[allow(async_fn_in_trait)]
 pub trait Screen {
-    /// Whether the phone says it is locked, cheaply ([`WdaClient::wda_reports_locked`])
-    async fn reports_locked(&mut self) -> std::result::Result<bool, WdaError>;
+    /// The waits [`Self::quick_waits`] changed, to restore
+    type Waits;
+    /// Whether the phone says it is locked, cheaply (WDA: `/wda/locked`)
+    async fn reports_locked(&mut self) -> ScreenResult<bool>;
     /// Whether a "not locked" from [`Self::reports_locked`] can be believed without a look at the screen
     fn lock_state_trusted(&self) -> bool;
-    /// The lock state checked against the screen, with the element tree it read ([`WdaClient::check_lock`])
-    async fn check_lock(&mut self, reported: Option<bool>, strict: bool) -> std::result::Result<LockCheck, WdaError>;
+    /// The lock state checked against the screen, with the element tree it read (WDA: `WdaClient::check_lock`)
+    async fn check_lock(&mut self, reported: Option<bool>, strict: bool) -> ScreenResult<LockCheck>;
     /// Shorter waits for the duration of unlocking; returns what to restore
-    async fn quick_waits(&mut self) -> std::result::Result<Option<IdleSettings>, WdaError>;
-    async fn restore_waits(&mut self, to: IdleSettings) -> std::result::Result<(), WdaError>;
+    async fn quick_waits(&mut self) -> ScreenResult<Option<Self::Waits>>;
+    async fn restore_waits(&mut self, to: Self::Waits) -> ScreenResult<()>;
     /// Home, to wake the screen. `round` counts the attempts: WDA alternates two ways of pressing it
-    async fn press_home(&mut self, round: u32) -> std::result::Result<(), WdaError>;
-    async fn view(&mut self) -> std::result::Result<elements::View, WdaError>;
-    async fn swipe(&mut self, from: (f64, f64), to: (f64, f64), ms: u64) -> std::result::Result<(), WdaError>;
-    async fn tap(&mut self, x: f64, y: f64, press_ms: u64) -> std::result::Result<(), WdaError>;
-    async fn elements(&mut self) -> std::result::Result<Vec<elements::Element>, WdaError>;
-    /// The passcode field's (total, entered) digits ([`WdaClient::passcode_field`])
-    async fn passcode_field(&mut self) -> std::result::Result<Option<(u32, u32)>, WdaError>;
+    async fn press_home(&mut self, round: u32) -> ScreenResult<()>;
+    async fn view(&mut self) -> ScreenResult<elements::View>;
+    async fn swipe(&mut self, from: (f64, f64), to: (f64, f64), ms: u64) -> ScreenResult<()>;
+    async fn tap(&mut self, x: f64, y: f64, press_ms: u64) -> ScreenResult<()>;
+    async fn elements(&mut self) -> ScreenResult<Vec<elements::Element>>;
+    /// The passcode field's (total, entered) digits
+    async fn passcode_field(&mut self) -> ScreenResult<Option<(u32, u32)>>;
     /// Reading the screen is cheap even while it animates: after the swipe up the keypad is looked for every 0.2 s
     /// instead of waiting [`Timing::swipe_settle`] out. Not through WDA, whose queries wait for the animations (#3)
     fn reads_cheaply(&self) -> bool {
@@ -49,53 +84,11 @@ pub trait Screen {
     }
 }
 
-impl<T: Transport> Screen for WdaClient<T> {
-    async fn reports_locked(&mut self) -> std::result::Result<bool, WdaError> {
-        self.wda_reports_locked().await
-    }
-    fn lock_state_trusted(&self) -> bool {
-        WdaClient::lock_state_trusted(self)
-    }
-    async fn check_lock(&mut self, reported: Option<bool>, strict: bool) -> std::result::Result<LockCheck, WdaError> {
-        WdaClient::check_lock(self, reported, strict).await
-    }
-    async fn quick_waits(&mut self) -> std::result::Result<Option<IdleSettings>, WdaError> {
-        // 解锁期间等待上限调小（不能是 0：唤醒会失败），做完恢复成平时的值。
-        // 上次异常退出没恢复的话读到的是调小的值，baseline 会按 WDA 默认值算
-        let restore = self.baseline().await?;
-        self.set_idle_settings(IdleSettings::QUICK).await?;
-        Ok(Some(restore))
-    }
-    async fn restore_waits(&mut self, to: IdleSettings) -> std::result::Result<(), WdaError> {
-        self.set_idle_settings(to).await
-    }
-    async fn press_home(&mut self, round: u32) -> std::result::Result<(), WdaError> {
-        // XCTest 的 home 和 IOHID 的 Home 轮流用：iPhone 12 mini（iOS 26.4.1）上 XCTest 的 home 点不亮熄灭的屏幕，
-        // IOHID 的能；iOS 27 上一直用的是 XCTest 的，第一轮还是它
-        if round.is_multiple_of(2) { self.press_button("home").await } else { self.press_home_hid().await }
-    }
-    async fn view(&mut self) -> std::result::Result<elements::View, WdaError> {
-        WdaClient::view(self).await
-    }
-    async fn swipe(&mut self, from: (f64, f64), to: (f64, f64), ms: u64) -> std::result::Result<(), WdaError> {
-        self.actions(&swipe_steps(from, to, ms)).await
-    }
-    async fn tap(&mut self, x: f64, y: f64, press_ms: u64) -> std::result::Result<(), WdaError> {
-        self.actions(&tap_steps(x, y, press_ms)).await
-    }
-    async fn elements(&mut self) -> std::result::Result<Vec<elements::Element>, WdaError> {
-        WdaClient::elements(self).await
-    }
-    async fn passcode_field(&mut self) -> std::result::Result<Option<(u32, u32)>, WdaError> {
-        WdaClient::passcode_field(self).await
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum UnlockError {
     #[error("{}", ictl_l10n::tr!("手机已锁屏，且没有配置锁屏密码，需要人工解锁", "The phone is locked and no passcode is configured; unlock it by hand"))]
     NoPasscode,
-    #[error("{}", ictl_l10n::tr!("自动解锁只支持纯数字锁屏密码", "Auto-unlock only supports numeric passcodes"))]
+    #[error("{}", ictl_l10n::tr!("自动解锁只支持至少 4 位的纯数字锁屏密码", "Auto-unlock only supports numeric passcodes of at least 4 digits"))]
     NotDigits,
     #[error("{}", ictl_l10n::tr!("手机已锁屏；自动解锁之前失败过已停用，请人工解锁、核对密码后运行 iphone-control unlock-reset", "The phone is locked; auto-unlock was disabled after an earlier failure. Unlock it by hand, check the passcode, then run iphone-control unlock-reset"))]
     Disabled,
@@ -115,7 +108,7 @@ pub enum UnlockError {
     #[error("{}", ictl_l10n::trf!("输入密码途中出错（{0}），无法确认是否已提交，自动解锁已停用（防止输错次数累计）", "Error while entering the passcode ({0}); can't tell whether it was submitted, so auto-unlock is now disabled (so wrong attempts don't pile up)", .0))]
     Uncertain(String),
     #[error(transparent)]
-    Wda(#[from] WdaError),
+    Screen(#[from] ScreenError),
     #[error("{0}")]
     Io(#[from] std::io::Error),
 }
@@ -150,7 +143,8 @@ pub const FIRST_DIGIT_ROUNDS: u32 = 3;
 
 pub struct UnlockConfig {
     pub passcode_file: PathBuf,
-    pub disabled_flag: PathBuf,
+    /// This device's record of auto-unlock disabled after a failure
+    pub disabled: DeviceFlag,
     pub timing: Timing,
 }
 
@@ -167,7 +161,7 @@ impl UnlockConfig {
     }
 
     pub fn disabled_by_failure(&self) -> bool {
-        self.disabled_flag.exists()
+        self.disabled.is_disabled()
     }
 }
 
@@ -176,7 +170,7 @@ pub async fn ensure_unlocked<D: Screen>(wda: &mut D, cfg: &UnlockConfig) -> Resu
     // 先只问 WDA：确定没锁就直接返回，日常操作不多发请求
     let reported = match wda.reports_locked().await {
         Ok(v) => v,
-        Err(WdaError::Unavailable(_)) => return Ok(Outcome::NotLocked),
+        Err(ScreenError::Unavailable(_)) => return Ok(Outcome::NotLocked),
         Err(e) => return Err(e.into()),
     };
     if !reported && wda.lock_state_trusted() {
@@ -191,7 +185,7 @@ pub async fn ensure_unlocked<D: Screen>(wda: &mut D, cfg: &UnlockConfig) -> Resu
         match wda.check_lock(Some(reported), false).await {
             Ok(c) if !c.locked && !(c.uncertain && code.is_ok()) => return Ok(Outcome::NotLocked),
             Ok(_) => {}
-            Err(WdaError::Unavailable(_)) => return Ok(Outcome::NotLocked),
+            Err(ScreenError::Unavailable(_)) => return Ok(Outcome::NotLocked),
             Err(e) => return Err(e.into()),
         }
     }
@@ -215,7 +209,9 @@ fn passcode(cfg: &UnlockConfig) -> Result<String> {
         return Err(UnlockError::Disabled);
     }
     let code = std::fs::read_to_string(&cfg.passcode_file).map_err(|_| UnlockError::NoPasscode)?.trim().to_owned();
-    if code.is_empty() || !code.bytes().all(|b| b.is_ascii_digit()) {
+    // as `passcode set` takes it: an iPhone's passcode has at least 4 digits, and entering one relies on that (the
+    // first digit never completes it); a file edited by hand to fewer isn't used
+    if code.len() < 4 || !code.bytes().all(|b| b.is_ascii_digit()) {
         return Err(UnlockError::NotDigits);
     }
     Ok(code)
@@ -260,11 +256,6 @@ enum Verdict {
     Wrong,
 }
 
-fn write_flag(cfg: &UnlockConfig, why: &str) -> std::io::Result<()> {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-    std::fs::write(&cfg.disabled_flag, format!("{now} {why}\n"))
-}
-
 async fn unlock<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8]) -> Result<Outcome> {
     let t = &cfg.timing;
     let digit = |i: usize| (code[i] - b'0') as usize;
@@ -281,12 +272,12 @@ async fn unlock<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8]) -> Resu
             let view = wda.view().await?;
             let (cx, h) = (view.screen.width / 2.0, view.screen.height);
             wda.swipe((cx, h - 8.0), (cx, h * 0.45), 250).await?;
-            Ok::<_, WdaError>(view)
+            Ok::<_, ScreenError>(view)
         }
         .await;
         let view = match woke {
             Ok(v) => v,
-            Err(e @ WdaError::Remote { .. }) => {
+            Err(e @ ScreenError::Step(_)) => {
                 tracing::info!(
                     "{}",
                     ictl_l10n::log_trf!(
@@ -321,7 +312,7 @@ async fn unlock<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8]) -> Resu
         // 核对时已取到元素树就直接用，密码栏也从树里读。那棵树是上滑后马上取的，键盘有时还没进树：
         // 缺键盘或密码栏时再取一次（真机上这样省掉一整轮，约 4.5 秒）
         let mut els = match &check.tree {
-            Some(xml) => elements::parse(xml, view),
+            Some(src) => elements::Tree::of(src, view).elements,
             None => wda.elements().await?,
         };
         if check.tree.is_some() && (elements::keypad(&els).is_none() || elements::passcode_field(&els).is_none()) {
@@ -371,8 +362,7 @@ async fn unlock<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8]) -> Resu
 
     // 从第 2 位起，任何一下都可能凑满整串让 iOS 判定一次（按键被记成两下、最后一位）。先写停用标记，
     // 确认解开或确认没凑满才撤掉；中途出错、进程被杀都会留下标记，绝不会把同一个错误密码再输一遍
-    write_flag(
-        cfg,
+    cfg.disabled.disable(
         ictl_l10n::tr!(
             "正在输入密码，未确认结果（若长期存在：上次输入中途出错或进程退出）",
             "entering the passcode, result not confirmed (if this persists: the last attempt failed midway or the process exited)"
@@ -380,12 +370,12 @@ async fn unlock<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8]) -> Resu
     )?;
     let verdict = enter_rest(wda, cfg, &pad, code).await;
     let clear = || {
-        if let Err(e) = std::fs::remove_file(&cfg.disabled_flag) {
+        if let Err(e) = cfg.disabled.clear() {
             tracing::warn!(
                 "{}",
                 ictl_l10n::log_trf!(
-                    "撤掉停用标记失败，自动解锁保持停用：{e}",
-                    "Removing the disabled flag failed, auto-unlock stays disabled: {e}"
+                    "撤掉停用记录时出错，没有确认落盘（这台可能已恢复，也可能仍停用，下次启动会核对）：{e}",
+                    "Removing the disabled record failed before it was confirmed on disk (this device may be enabled or still disabled; checked again at the next start): {e}"
                 )
             );
         }
@@ -400,10 +390,9 @@ async fn unlock<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8]) -> Resu
             Err(UnlockError::Incomplete(n))
         }
         Ok(Verdict::Wrong) => {
-            let _ = write_flag(
-                cfg,
-                ictl_l10n::tr!("整串密码输完仍是锁屏状态", "still locked after entering the whole passcode"),
-            );
+            let _ = cfg
+                .disabled
+                .disable(ictl_l10n::tr!("整串密码输完仍是锁屏状态", "still locked after entering the whole passcode"));
             Err(UnlockError::WrongPasscode)
         }
         Err(e) => {
@@ -411,7 +400,7 @@ async fn unlock<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8]) -> Resu
                 "输入过程中出错，无法确认密码是否已提交：{e}",
                 "Error while typing, can't tell whether the passcode was submitted: {e}"
             );
-            let _ = write_flag(cfg, &why);
+            let _ = cfg.disabled.disable(&why);
             Err(UnlockError::Uncertain(e.to_string()))
         }
     }
@@ -478,6 +467,7 @@ mod fake;
 mod tests {
     use super::*;
     use fake::FakeLockScreen;
+    use ictl_wda::{IdleSettings, WdaClient, http::Transport};
 
     fn cfg(passcode: Option<&str>) -> (UnlockConfig, PathBuf) {
         let dir = std::env::temp_dir().join(format!("ictl-unlock-{}", uuid::Uuid::new_v4()));
@@ -493,7 +483,10 @@ mod tests {
             unlock_confirm: Duration::from_millis(20),
             poll: Duration::from_millis(1),
         };
-        (UnlockConfig { passcode_file: dir.join("passcode"), disabled_flag: dir.join("UNLOCK-DISABLED"), timing }, dir)
+        // the daemon's layout: the records and the shadow in different directories. Side by side they would be one
+        // name on a case-insensitive file system (macOS)
+        let store = DisableStore::new(dir.join("secrets/unlock-disabled"), dir.join("logs/UNLOCK-DISABLED"));
+        (UnlockConfig { passcode_file: dir.join("passcode"), disabled: store.device("TEST-DEVICE"), timing }, dir)
     }
 
     #[tokio::test]
@@ -501,37 +494,38 @@ mod tests {
         /// The fake WDA, read as cheaply as natively (`reads_cheaply`)
         struct Cheap<'a, T: Transport>(&'a mut WdaClient<T>);
         impl<T: Transport> Screen for Cheap<'_, T> {
-            async fn reports_locked(&mut self) -> std::result::Result<bool, WdaError> {
+            type Waits = IdleSettings;
+            async fn reports_locked(&mut self) -> ScreenResult<bool> {
                 Screen::reports_locked(self.0).await
             }
             fn lock_state_trusted(&self) -> bool {
                 Screen::lock_state_trusted(self.0)
             }
-            async fn check_lock(&mut self, r: Option<bool>, s: bool) -> std::result::Result<LockCheck, WdaError> {
+            async fn check_lock(&mut self, r: Option<bool>, s: bool) -> ScreenResult<LockCheck> {
                 Screen::check_lock(self.0, r, s).await
             }
-            async fn quick_waits(&mut self) -> std::result::Result<Option<IdleSettings>, WdaError> {
+            async fn quick_waits(&mut self) -> ScreenResult<Option<IdleSettings>> {
                 Screen::quick_waits(self.0).await
             }
-            async fn restore_waits(&mut self, to: IdleSettings) -> std::result::Result<(), WdaError> {
+            async fn restore_waits(&mut self, to: IdleSettings) -> ScreenResult<()> {
                 Screen::restore_waits(self.0, to).await
             }
-            async fn press_home(&mut self, round: u32) -> std::result::Result<(), WdaError> {
+            async fn press_home(&mut self, round: u32) -> ScreenResult<()> {
                 Screen::press_home(self.0, round).await
             }
-            async fn view(&mut self) -> std::result::Result<elements::View, WdaError> {
+            async fn view(&mut self) -> ScreenResult<elements::View> {
                 Screen::view(self.0).await
             }
-            async fn swipe(&mut self, f: (f64, f64), t: (f64, f64), ms: u64) -> std::result::Result<(), WdaError> {
+            async fn swipe(&mut self, f: (f64, f64), t: (f64, f64), ms: u64) -> ScreenResult<()> {
                 Screen::swipe(self.0, f, t, ms).await
             }
-            async fn tap(&mut self, x: f64, y: f64, ms: u64) -> std::result::Result<(), WdaError> {
+            async fn tap(&mut self, x: f64, y: f64, ms: u64) -> ScreenResult<()> {
                 Screen::tap(self.0, x, y, ms).await
             }
-            async fn elements(&mut self) -> std::result::Result<Vec<elements::Element>, WdaError> {
+            async fn elements(&mut self) -> ScreenResult<Vec<elements::Element>> {
                 Screen::elements(self.0).await
             }
-            async fn passcode_field(&mut self) -> std::result::Result<Option<(u32, u32)>, WdaError> {
+            async fn passcode_field(&mut self) -> ScreenResult<Option<(u32, u32)>> {
                 Screen::passcode_field(self.0).await
             }
             fn reads_cheaply(&self) -> bool {
@@ -543,7 +537,7 @@ mod tests {
         let mut wda = WdaClient::new(&fake);
         assert_eq!(ensure_unlocked(&mut Cheap(&mut wda), &cfg).await.unwrap(), Outcome::Unlocked);
         assert!(!fake.state().locked);
-        assert!(!cfg.disabled_flag.exists());
+        assert!(!cfg.disabled_by_failure());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -558,7 +552,7 @@ mod tests {
         assert_eq!(s.idle, (10.0, 2.0), "结束后要恢复原来的等待设置");
         assert!(s.idle_during_unlock.iter().all(|i| *i == (1.0, 0.2)));
         assert_eq!(s.presses_per_action_max, 1, "每位一个独立手势");
-        assert!(!cfg.disabled_flag.exists());
+        assert!(!cfg.disabled_by_failure());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -579,7 +573,7 @@ mod tests {
         let mut wda = WdaClient::new(&fake);
         assert!(matches!(ensure_unlocked(&mut wda, &cfg).await, Err(UnlockError::WrongPasscode)));
         assert_eq!(fake.state().failed_attempts, 1);
-        assert!(cfg.disabled_flag.exists());
+        assert!(cfg.disabled_by_failure());
         // 停用后不再尝试
         assert!(matches!(ensure_unlocked(&mut wda, &cfg).await, Err(UnlockError::Disabled)));
         assert_eq!(fake.state().failed_attempts, 1);
@@ -615,7 +609,7 @@ mod tests {
         let (cfg, dir) = cfg(Some("123456"));
         assert_eq!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await.unwrap(), Outcome::Unlocked);
         assert_eq!(fake.state().failed_attempts, 0);
-        assert!(!cfg.disabled_flag.exists());
+        assert!(!cfg.disabled_by_failure());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -660,7 +654,7 @@ mod tests {
         assert_eq!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await.unwrap(), Outcome::Unlocked);
         let s = fake.state();
         assert_eq!((s.failed_attempts, s.digits_typed, s.stray_taps), (0, 6, 0));
-        assert!(!cfg.disabled_flag.exists());
+        assert!(!cfg.disabled_by_failure());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -712,7 +706,7 @@ mod tests {
         assert!(matches!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await, Err(UnlockError::NoKeypad)));
         let s = fake.state();
         assert_eq!((s.failed_attempts, s.digits_typed), (0, 0));
-        assert!(!cfg.disabled_flag.exists());
+        assert!(!cfg.disabled_by_failure());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -722,7 +716,7 @@ mod tests {
         fake.swipes_ignored(99);
         let (cfg, dir) = cfg(Some("123456"));
         assert!(matches!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await, Err(UnlockError::NoKeypad)));
-        assert!(!cfg.disabled_flag.exists());
+        assert!(!cfg.disabled_by_failure());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -734,7 +728,7 @@ mod tests {
         let (cfg, dir) = cfg(Some("123456"));
         assert!(matches!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await, Err(UnlockError::Incomplete(3))));
         assert_eq!(fake.state().failed_attempts, 0);
-        assert!(!cfg.disabled_flag.exists());
+        assert!(!cfg.disabled_by_failure());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -746,7 +740,7 @@ mod tests {
         let (cfg, dir) = cfg(Some("123456"));
         assert!(matches!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await, Err(UnlockError::Incomplete(6))));
         assert_eq!(fake.state().failed_attempts, 0);
-        assert!(!cfg.disabled_flag.exists());
+        assert!(!cfg.disabled_by_failure());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -772,7 +766,7 @@ mod tests {
         let (cfg, dir) = cfg(Some("123456"));
         let mut wda = WdaClient::new(&fake);
         assert!(matches!(ensure_unlocked(&mut wda, &cfg).await, Err(UnlockError::Uncertain(_))));
-        assert!(cfg.disabled_flag.exists());
+        assert!(cfg.disabled_by_failure());
         assert!(matches!(ensure_unlocked(&mut wda, &cfg).await, Err(UnlockError::Disabled)));
         assert_eq!(fake.state().failed_attempts, 0);
         std::fs::remove_dir_all(dir).unwrap();
@@ -789,7 +783,7 @@ mod tests {
         let mut wda = WdaClient::new(&fake);
         assert!(matches!(ensure_unlocked(&mut wda, &cfg).await, Err(UnlockError::WrongPasscode)));
         assert_eq!(fake.state().failed_attempts, 1);
-        assert!(cfg.disabled_flag.exists());
+        assert!(cfg.disabled_by_failure());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -815,7 +809,10 @@ mod tests {
         assert!(matches!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg_none).await, Err(UnlockError::NoPasscode)));
         let (cfg_alpha, d2) = cfg(Some("abc123"));
         assert!(matches!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg_alpha).await, Err(UnlockError::NotDigits)));
+        let (cfg_short, d3) = cfg(Some("123"));
+        assert!(matches!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg_short).await, Err(UnlockError::NotDigits)));
         std::fs::remove_dir_all(d1).unwrap();
         std::fs::remove_dir_all(d2).unwrap();
+        std::fs::remove_dir_all(d3).unwrap();
     }
 }

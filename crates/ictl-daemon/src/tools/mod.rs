@@ -7,7 +7,7 @@ mod native;
 mod observe;
 mod scroll;
 
-pub(crate) use input::Stroke;
+pub(crate) use input::{Stroke, TapTarget};
 
 use std::time::{Duration, Instant};
 
@@ -15,9 +15,9 @@ use base64::Engine;
 use ictl_device::{
     AppInfo, Button, ClipboardRestore, DeviceError, HidSession, Rotation, ScreenSize, apps, hid::ascii_to_usage,
 };
+use ictl_ui::{self as elements, TapPoint, Tree};
 use ictl_unlock::UnlockError;
 use ictl_wda::client::SPRINGBOARD;
-use ictl_wda::elements::{self, TapPoint, Tree};
 use ictl_wda::http::DeviceTransport;
 use ictl_wda::{Launch, WdaClient, WdaError};
 
@@ -25,9 +25,9 @@ use crate::core::{Daemon, Inner, Route, hid_supported, wda_down, wda_unavailable
 use crate::error::Error;
 use crate::imaging::{self, fmt_g};
 use crate::notify::Event;
-use crate::protocol::{ALERT_BLOCKING, Response, TAP_MISSED, TouchPhase};
 use crate::protocol::{Delivery, FailureStage};
 use crate::protocol::{ElementData, StatusData};
+use crate::protocol::{Response, TouchPhase};
 pub(crate) use native::AX_WAIT;
 use observe::*;
 pub(crate) use observe::{Repeats, Seen};
@@ -57,6 +57,39 @@ pub(crate) const PASTE_RESTORE_AFTER: Duration = Duration::from_secs(45);
 const HOME_SETTLE: Duration = Duration::from_secs(2);
 /// 按电源键后最多等这么久，等 WDA 报锁屏（iPhone 12 mini 实测约 1 秒）
 const LOCK_WAIT: Duration = Duration::from_secs(3);
+
+/// Converts a protocol [`crate::protocol::ElementSelector`] + `text` into an [`elements::Selector`]
+pub(super) fn ui_selector<'a>(text: &'a str, sel: &'a crate::protocol::ElementSelector) -> elements::Selector<'a> {
+    let mode = match sel.mode {
+        crate::protocol::MatchMode::Auto => elements::MatchMode::Auto,
+        crate::protocol::MatchMode::Exact => elements::MatchMode::Exact,
+        crate::protocol::MatchMode::Contains => elements::MatchMode::Contains,
+    };
+    elements::Selector { text, kind: sel.kind.as_deref(), id: sel.id.as_deref(), mode }
+}
+
+/// Human-readable description of a selector target; matches plain `text` verbatim when no extra filters are set
+pub(super) fn describe_selector(text: &str, sel: &crate::protocol::ElementSelector) -> String {
+    if sel.is_empty() {
+        return text.to_owned();
+    }
+    let mut parts = Vec::new();
+    if !text.is_empty() {
+        parts.push(format!("\"{text}\""));
+    }
+    if let Some(kind) = sel.kind.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(format!("kind={kind}"));
+    }
+    if let Some(id) = sel.id.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(format!("id=\"{id}\""));
+    }
+    match sel.mode {
+        crate::protocol::MatchMode::Auto => {}
+        crate::protocol::MatchMode::Exact => parts.push("match=exact".to_owned()),
+        crate::protocol::MatchMode::Contains => parts.push("match=contains".to_owned()),
+    }
+    parts.join(", ")
+}
 
 impl Daemon {
     /// 配置了密码就在锁屏时自动解锁；没配置而手机锁着则报错（与 toolkit 一致）
@@ -246,26 +279,39 @@ impl Daemon {
     pub(crate) fn devices_line(&self, g: &Inner) -> Option<String> {
         let pinned = self.pinned(g);
         let current = g.device.as_ref().map(|d| d.udid.as_str());
-        let others: Vec<String> = self
-            .connected_infos(g)
+        // one select refuses (another instance has it, or it is registered to one) is said so, as `devices` does
+        let infos: Vec<_> = self.connected_infos(g).into_iter().filter(|i| Some(i.udid.as_str()) != current).collect();
+        let sw = self.switchable(current, infos.iter().map(|i| i.udid.as_str()));
+        let free = sw.free(current, infos.iter().map(|i| i.udid.as_str()));
+        let others: Vec<String> = infos
             .iter()
-            .filter(|i| Some(i.udid.as_str()) != current)
-            .map(crate::core::device_label)
+            .map(|i| match sw.elsewhere.get(&i.udid) {
+                Some(e) => ictl_l10n::trf!("{}({})", "{} ({})", crate::core::device_label(i), e.describe()),
+                None => crate::core::device_label(i),
+            })
             .collect();
-        let how = if self.cfg.udid.is_some() {
-            ictl_l10n::tr!(
+        let how = match (&self.cfg.instance, &self.cfg.udid) {
+            // a named instance's device is its registration's: it doesn't switch
+            (Some(n), _) => ictl_l10n::trf!(
+                "(实例 {n} 只控制登记给它的这台)",
+                " (the instance {n} controls only the device registered for it)"
+            ),
+            (None, Some(_)) => ictl_l10n::tr!(
                 "(IPHONE_UDID 固定了设备,要换先改 ~/.config/iphone-control/env)",
                 " (IPHONE_UDID pins the device; change ~/.config/iphone-control/env to switch)"
             )
-        } else {
-            ictl_l10n::tr!(
+            .into(),
+            // every other device another instance's (or registered to one): nothing to switch to
+            (None, None) if !free => String::new(),
+            (None, None) => ictl_l10n::tr!(
                 ";用 iphone-control select 或 iphone_select_device 工具切换",
                 "; switch with iphone-control select or the iphone_select_device tool"
             )
+            .into(),
         };
         let waiting_wifi = g.missing.as_ref().filter(|m| m.link == ictl_device::Link::Wifi).map(|m| m.udid.as_str());
-        match (current, &pinned) {
-            (None, Some(p)) => Some(ictl_l10n::trf!(
+        match (current, &pinned, waiting_wifi) {
+            (None, Some(p), _) => Some(ictl_l10n::trf!(
                 "设备: 选定的 {p} 没连接{}{how}",
                 "Device: the selected {p} is not connected{}{how}",
                 if others.is_empty() {
@@ -274,18 +320,18 @@ impl Daemon {
                     ictl_l10n::trf!(",接着的有 {}", ", connected are {}", others.join(ictl_l10n::tr!("、", ", ")))
                 }
             )),
-            (None, None) if waiting_wifi.is_some() && !others.is_empty() => {
-                let u = waiting_wifi.expect("checked above");
-                Some(ictl_l10n::trf!(
-                    "设备: 仍在等待离线的 Wi-Fi 设备 {u},另外接着 {}{how}",
-                    "Device: still holding for offline Wi-Fi device {u}; also connected {}{how}",
-                    others.join(ictl_l10n::tr!("、", ", "))
-                ))
-            }
-            (Some(_), _) if !others.is_empty() => {
+            (None, None, Some(u)) if !others.is_empty() => Some(ictl_l10n::trf!(
+                "设备: 仍在等待离线的 Wi-Fi 设备 {u},另外接着 {}{how}",
+                "Device: still holding for offline Wi-Fi device {u}; also connected {}{how}",
+                others.join(ictl_l10n::tr!("、", ", "))
+            )),
+            (Some(_), _, _) if !others.is_empty() => {
                 let me = g.info.as_ref().map(crate::core::device_label).unwrap_or_default();
                 let mode = if pinned.is_some() {
                     ictl_l10n::tr!("选定", "selected")
+                } else if sw.no_auto {
+                    // beside named instances: kept, but not selected (nothing replaces it if it goes)
+                    ictl_l10n::tr!("没选定", "not selected")
                 } else {
                     ictl_l10n::tr!("自动选", "automatic")
                 };
@@ -306,10 +352,11 @@ impl Daemon {
             daemon_line.push_str(&format!(" · {issue}"));
         }
         if let Some(link) = g.handoff {
-            return (
-                ictl_l10n::trf!("{daemon_line} · 正在换到 {link}", "{daemon_line} · Switching to {link}"),
-                StatusData::default(),
-            );
+            daemon_line.push_str(&ictl_l10n::trf!(" · 正在换到 {link}", " · Switching to {link}"));
+        }
+        // A sleeping Wi-Fi phone may retain its old WDA session during the grace period.
+        if g.waiting() {
+            return (daemon_line, StatusData::default());
         }
         if let Some(d) = &g.device {
             daemon_line.push_str(" · ");
@@ -406,7 +453,7 @@ impl Daemon {
         let lang = ictl_l10n::lang();
         let (png_len, processed) = (png.len(), Instant::now());
         let fetch_ms = processed.duration_since(fetched).as_millis();
-        let (jpeg, caption, thumb) = tokio::task::spawn_blocking(move || {
+        let (jpeg, caption, geometry, thumb) = tokio::task::spawn_blocking(move || {
             ictl_l10n::with_lang(lang, || imaging::answer(&png, screen, region, via))
         })
         .await
@@ -417,7 +464,11 @@ impl Daemon {
         );
         // 区域放大也记整屏：下一个操作做完后比的是整个画面
         g.dev.seen.saw_thumb(thumb);
-        Ok(Response::Image { jpeg_base64: base64::engine::general_purpose::STANDARD.encode(jpeg), caption })
+        Ok(Response::Image {
+            jpeg_base64: base64::engine::general_purpose::STANDARD.encode(jpeg),
+            caption,
+            geometry: Some(geometry),
+        })
     }
 }
 
@@ -499,7 +550,7 @@ mod tests {
             );
             elements::parse_tree(
                 &xml,
-                elements::View { screen: ScreenSize { width: 430.0, height: 932.0 }, orientation: None },
+                elements::View { screen: ScreenSize { width: 430.0, height: 932.0 }, rotation: None },
             )
         };
         let mut before = Seen::default();

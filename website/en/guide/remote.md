@@ -2,6 +2,9 @@
 
 `iphone-control viewer` is the control page in a browser: watch the live picture, tap, swipe and type on it, see the device panel, hand tasks to a local Claude Code or Codex, and pause, take over or confirm each step. This page covers opening it, using it from the local network and other machines, and how other agent platforms connect. Every command and option is listed in [CLI](./cli).
 
+![Viewer, LAN HTTPS, and remote task topology: four roles connect with operate, read-only, Bearer, and task tokens, all enforced by the daemon](/diagrams/remote-topology-en-light.svg){.light-only}
+![Viewer, LAN HTTPS, and remote task topology: four roles connect with operate, read-only, Bearer, and task tokens, all enforced by the daemon](/diagrams/remote-topology-en-dark.svg){.dark-only}
+
 ## Opening the viewer
 
 ```bash
@@ -33,6 +36,14 @@ iphone-control viewer token remove living-room-tv            # browsers that use
 - The task log records which token controlled a task, e.g. `viewer:alex`.
 - Adding, replacing and removing tokens **takes effect at once**, without restarting the viewer; a browser that used a removed or replaced token is back at the login page on its next request, and the picture, task events, `/mcp` streams and task leases opened with it end within 5 s.
 - The last token that may operate can't be removed; replace it with `show <name> --new`.
+
+### Credential permissions at a glance
+
+| Credential | Watch picture / status / task events | Tap / type / switch device | Open, pause or approve tasks | Access `/mcp` | Trigger auto-unlock |
+|---|---|---|---|---|---|
+| **Operating token** (`owner` / named) | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Read-only token** (`--read-only`) | ✅ | ❌ (403) | ❌ (403) | ❌ (403) | ❌ |
+| **Task token** (`Iphone-Control-Task-Token`) | ❌ | Only via `/mcp` for its task | ❌ (`/tasks/finish` only) | ✅ (scoped to task) | ✅ (for its task actions) |
 
 ## The local network and HTTPS
 
@@ -92,7 +103,7 @@ iphone-control task run --url https://<that machine>:8200 --ca cert.pem -- <comm
 
 The command gets the task's token, `IPHONE_CONTROL_URL` and `IPHONE_CONTROL_MCP_URL`, and **not the login**. Its agent can keep a plain `iphone-control mcp`: seeing `IPHONE_CONTROL_URL`, it bridges to that machine with the task's token only. It can also use `$IPHONE_CONTROL_MCP_URL` with the header `Iphone-Control-Task-Token` over HTTP directly.
 
-**Acting and controlling apart**: the agent has only the task's token, so it acts on the phone for that task but can't pause, resume, take over or approve its own confirmations; a person does that on the control page, or the platform with its login. On the same machine, control requests from the agent's processes (and those they start) are refused as well. Over the Unix socket the caller's process is found through `SO_PEERCRED`, on Linux and macOS alike; over the viewer's HTTP API, finding a local process works on Linux only (on macOS only the task-token rule above applies).
+**Acting and controlling apart**: the agent has only the task's token, so it acts on the phone for that task but can't pause, resume, take over or approve its own confirmations; a person does that on the control page, or the platform with its login. On the same machine, control requests from the agent's processes (and those they start) are refused as well, over both the Unix socket (`SO_PEERCRED`) and the viewer's HTTP API (`/proc` on Linux, `libproc` on macOS).
 
 **A platform without iphone-control** calls the viewer's API (all with the login token, except the last two):
 
@@ -117,5 +128,5 @@ When frp, nginx or cloudflared forwards the viewer to the internet:
 ## Security
 
 - A token that may operate can watch the screen, control the phone and run tasks with this machine's Claude Code / Codex login: give it only to people you trust, and if it leaks, `viewer token show <name> --new` or `remove` it at once. Give a read-only token to people who only need to watch.
-- Processes of the same system user can read each other's files: an agent on this machine can read the token file, but its control requests are refused by their process (over the Unix socket that works on Linux and macOS; over the viewer's HTTP API it works on Linux only). This isn't a strict boundary; for real isolation, run the agent as another system user or in a sandbox.
+- Processes of the same system user can read each other's files: an agent on this machine can read the token file, but its control requests are refused by their process (over both the Unix socket and the viewer's HTTP API, on Linux and macOS). This isn't a strict boundary; for real isolation, run the agent as another system user or in a sandbox.
 - See also [Security and Privacy](./security).

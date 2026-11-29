@@ -12,6 +12,7 @@
 |---|---|---|
 | `--data-dir <目录>` | `ICTL_DATA_DIR` | 数据目录，默认值见[配置](./configuration#目录和控制接口) |
 | `--socket <路径>` | `ICTL_SOCKET` | 守护进程的控制接口，默认值同上 |
+| `--instance <名字>` | `IPHONE_CONTROL_INSTANCE` | 对这个命名实例运行，见[多实例](./instances)；命令行上的 `--socket` 优先于环境和设置文件里的实例名 |
 
 ## 运行
 
@@ -19,7 +20,8 @@
 |---|---|
 | `daemon` | 常驻守护进程。一般由后台服务启动，也可以在终端里手动运行 |
 | `mcp [--url <控制台> [--ca <PEM>]]` | MCP stdio 服务，由 AI 客户端拉起。加 `--url`（或设了 `IPHONE_CONTROL_URL`）时转接另一台机器控制台的 `/mcp`：手机接在那台机器上、客户端又只能填命令时用。有任务口令（`IPHONE_CONTROL_TASK_TOKEN`）就只带它，否则用 `IPHONE_CONTROL_VIEWER_TOKEN` 登录；`task run --url` 启动的命令已经设好这些，照常配置 `iphone-control mcp` 就行 |
-| `mcp-config` | 打印把 MCP 注册到 Claude Code 的命令。程序路径用升级后不变的那个（Homebrew 用 `opt` 下的链接） |
+| `mcp-config` | 打印把 MCP 注册到 Claude Code 的命令（`--socket <绝对路径> mcp --local`，命名实例的服务名是 `iphone-<名字>`）。程序路径用升级后不变的那个（Homebrew 用 `opt` 下的链接） |
+| `mcp --local` | 只连 `--socket`：不管设置文件和环境里的 `IPHONE_CONTROL_URL`、`IPHONE_CONTROL_CA`、`IPHONE_CONTROL_INSTANCE` |
 
 ## Shell 补全
 
@@ -48,7 +50,7 @@ Zsh 在 `~/.zshrc` 的 `compinit` 之前添加 `fpath=(~/.zsh/completions $fpath
 
 | 安装方式 | 运行 `iphone-control update` 后 |
 | --- | --- |
-| 签名安装脚本部署的受管用户服务 | 验证发布者签名后安装，重启服务并检查健康状态；新版本 60 秒内起不来就自动换回旧版本。先关闭 Viewer 和其他直连设备的客户端；MCP 服务只在工具调用期间占用，空闲时不用关，升级后下一次调用自动连上新的守护进程。通过 `--version` 固定版本的安装，须先显式运行 `iphone-control update unpin` 才能升级。 |
+| 签名安装脚本部署的受管用户服务 | 验证发布者签名后安装，重启服务并检查健康状态；新版本 60 秒内起不来就自动换回旧版本。先等 AI 任务做完，关掉在终端里手动开的 `viewer`、`wda-bridge` 等直连设备的客户端；作为后台服务运行的 Viewer 会在升级时自动停下、升级后再启动；MCP 服务只在工具调用期间占用，空闲时不用关，升级后下一次调用自动连上新的守护进程。通过 `--version` 固定版本的安装，须先显式运行 `iphone-control update unpin` 才能升级。 |
 | Homebrew | 通过该安装绑定的 tap 运行 Homebrew 升级，以 tap 提供的版本为准。`brew services` 在运行的话，升级后重启它。 |
 | Debian / Ubuntu 软件包 | 下载同一发布者提供的、匹配目标版本和主机架构的 `.deb`，验证发布者对它的签名后，用 `sudo` 交给 apt 安装（会询问密码）。deb 带的 systemd 用户服务在运行的话，升级后重启它。用 `apt-mark hold` 锁定了的不会升级，先 `sudo apt-mark unhold iphone-control`。 |
 | 源码安装、没有受管服务的脚本安装或无法识别的安装 | 显示适用的手动升级指引。未绑定发布者的开发构建在本地给出说明。 |
@@ -61,7 +63,7 @@ Viewer 要用令牌登录（见下面的 `viewer`）。持有令牌的人（只�
 
 受管服务默认只做后台检查。`update apply` 不询问直接安装（受管服务），替换意外中断后用 `update recover`。没有回退到上一版的命令：要换回旧版本，先用发行页的安装脚本加 `--uninstall` 卸载（设置和设备数据保留），再加 `--version vX.Y.Z` 安装那个版本。如果正在使用 0.2.2 的 CLI，先运行 `iphone-control update check` 并按该版本显示的命令升级。新版 CLI 才支持直接运行 `iphone-control update`。
 
-主动运行 `iphone-control update policy auto-patch` 后，服务只在空闲时自动安装兼容补丁。Viewer 和直连设备的客户端要先退出，暂停的任务也视为占用；空闲的 MCP 服务不挡升级，正在执行的工具调用结束后才会升级。新 daemon 健康检查失败会恢复旧程序，失败版本须手动重试。`update policy notify` 改回仅检查，`update policy manual` 移除定时任务。
+主动运行 `iphone-control update policy auto-patch` 后，服务只在空闲时自动安装兼容补丁。有 AI 任务在进行时（暂停的也算）不升级，手动开着的 `viewer`、`wda-bridge` 等直连设备的客户端也要先退出；作为后台服务运行的 Viewer 会被自动停下、升级后再启动；空闲的 MCP 服务不挡升级，正在执行的工具调用结束后才会升级。新 daemon 健康检查失败会恢复旧程序，失败版本须手动重试。`update policy notify` 改回仅检查，`update policy manual` 移除定时任务。
 
 如果新程序无法启动，直接用安装目录中的备份：`<prefix>/bin/.iphone-control-update/recovery update recover`。自定义 socket 时，在 `update` 之前加 `--socket <路径>`。
 
@@ -102,6 +104,7 @@ Viewer 要用令牌登录（见下面的 `viewer`）。持有令牌的人（只�
 | 命令 | 作用 |
 |---|---|
 | `status` | 状态、手机、选设备方式、描述文件还剩多久、自动解锁、通知、最近日志 |
+| `status --all` | 所有实例，各一行 |
 | `doctor` | 逐层诊断，每项失败都给出修复办法 |
 
 ## 多台设备
@@ -114,7 +117,12 @@ Viewer 要用令牌登录（见下面的 `viewer`）。持有令牌的人（只�
 | `wifi` | 列出已启用 Wi-Fi 控制的设备，包括离线设备 |
 | `wifi on [UDID或设备名]` | 用 USB 接好已配对且已开开发者模式的设备，允许随后通过同一 Wi-Fi 控制 |
 | `wifi off [UDID或设备名]` | 撤销此设备的无线授权。离线时可用 UDID 指定 |
-| `select <UDID\|设备名\|auto>` | 改为控制另一台，重启后还记得；`auto` 改回自动选 |
+| `select <UDID\|设备名\|auto>` | 改为控制另一台，重启后还记得；`auto` 改回自动选（有命名实例时不能用） |
+| `instance add <名字> --device <UDID>` | 添加命名实例，见[多实例](./instances)；`--port`、`--force`、`--yes`、`--resume` |
+| `instance list` | 列出实例 |
+| `instance remove <名字> [--purge]` | 停掉并移除命名实例 |
+
+命名实例可使用 `iphone-control --instance ipad wifi on` 为它的设备启用无线控制。用 `iphone-control --instance ipad wifi` 查看该实例的授权。
 
 如果拔线后设备消失，用 USB 接回，在 Finder 中打开这台 iPhone 的「通用」，勾选「接入 Wi-Fi 时显示此 iPhone」，然后点「应用」。即使 `doctor` 已读到手机上的 `EnableWifiConnections=true`，也请核对 Finder 里的选项。企业或访客 Wi-Fi 可能把同一网络名称下的设备分配到不同子网。可用允许设备互访的同一子网复测。
 
@@ -127,13 +135,13 @@ Viewer 要用令牌登录（见下面的 `viewer`）。持有令牌的人（只�
 | `passcode set [--device <设备>]` | 保存这台设备的锁屏密码，开启自动解锁 |
 | `passcode clear [--device <设备>]` | 删除这台设备的密码 |
 | `passcode clear --all` | 删除所有设备的密码 |
-| `unlock-reset` | 自动解锁被停用后恢复。它不核对密码，先自己确认密码没错 |
+| `unlock-reset [--device <UDID>]` | 这台设备的自动解锁被停用后恢复（只停用出错的那台）。它不核对密码，先自己确认密码没错 |
 
 ## 其他
 
 | 命令 | 作用 |
 |---|---|
-| `notify-test [事件]` | 发测试通知：每类事件各一条，或只发一类（`resign`、`session`、`pin`、`pin-recovered`、`unlock`、`offline`、`online`） |
+| `notify-test [事件]` | 发测试通知：每类事件各一条，或只发一类（`resign`、`session`、`pin`、`pin-recovered`、`unlock`、`offline`、`online`、`cert`、`daemon`） |
 | `wda-bridge [--port <端口>]` | 把 WDA 桥接到 `127.0.0.1`（只有用 WDA 的设备），端口默认 8100，给别的工具用。WDA 没有认证，本机任何用户都能连上，用完就停 |
 | `viewer [--port <端口>] [--lan] [--lan-host <名字>…] [--tls auto\|on\|off] [--tls-cert <PEM> --tls-key <PEM>] [--mcp on\|off]` | 浏览器里的控制台，**要先登录**：所有经 HTTP 的访问（本机也一样，经 frp 等反向代理转发进来的访问看起来就是本机）都要令牌，`viewer token` 显示令牌和点开就能登录的链接；浏览器登录一次后记住 30 天，程序和 MCP 客户端用 `Authorization: Bearer <令牌>`。同一个端口的 `/mcp` 还提供 MCP over HTTP（见[接入 AI 客户端](./mcp-clients#通过-url-接入-http)，`--mcp off` 关掉），地址 `http://127.0.0.1:8200/`（默认端口）；加 `--lan` 时局域网里也能用 `https://<这台机器的 IP>:8200/` 打开（同一个端口；局域网来的 `http://` 会跳到 `https://`）。证书默认是本机生成的自签证书（存在数据目录的 `viewer-tls/`，一直沿用），浏览器第一次打开会提示不受信任：核对启动时或 `service status` 显示的 SHA-256 指纹一致后继续。用 `--tls-cert`/`--tls-key` 换成自己的证书（mkcert、`tailscale cert` 等）就没有这个提示。`--tls off` 时局域网里是 HTTP，画面退回 MJPEG（浏览器只在 localhost 或 HTTPS 上提供 WebCodecs）。页面有中英文两种（默认跟着 `IPHONE_CONTROL_LANG`，页面上可切换）。**画面：** 实时画面像触摸屏一样用：点一下是点击，拖动是滑动，按住是长按，滚动鼠标滚轮或触控板也能滚动页面，另有输入框和硬件键。iOS 27 起手指跟着鼠标实时移动（经 CoreDevice HID，最后一次触摸后 30 秒内手机保持亮屏）；更低的版本在松开后发整段手势。操作都和 MCP 调用一样经守护进程，和 agent 的操作排队，并先自动解锁。iOS 27 及以上画面直接用手机自己的视频；其余来自 WDA（WDA 没就绪时没有画面），是 H.264 或 MJPEG，见下面的[画面编码](#viewer-picture)。画面与设备实测的尺寸、方向一致时可以点按。转屏或换机后，请在新画面上重新操作。侧栏底部的「设置」可调整主题和字号，画面缩放用画面上方的加减号调整（双指捏合不缩放，免得拖动时误触）。**设备面板：** 状态和就绪检查、已安装的 App、屏幕上的元素。页面跟着守护进程控制的设备走，在页面上或别处切换设备，画面和面板都会跟过去，见[多台设备](./multi-device#control-page)。**AI 任务：** 写下任务，交给本机的 agent 执行（PATH 里有的 Claude Code 或 Codex，在页面上选）。开任务前可以用 Agent 旁边的 App 按钮限定范围，到了别的 App 每一步都先等你确认。可以暂停、接管后交还、停止；付款、删除、发消息之前它会在页面上请你确认。令牌就是钥匙，别外传。详见[控制台与远程使用](./remote) |
 | `viewer token [--new]` | 显示控制台的 `owner` 登录令牌、本机和局域网的登录链接，以及接入 HTTP MCP 的命令；`--new` 换一个新的，用旧令牌登录的浏览器和 MCP 客户端都要用新的。令牌存在数据目录的 `viewer-tokens.json`（0600），改动马上生效，不用重启控制台 |
@@ -152,15 +160,17 @@ Viewer 要用令牌登录（见下面的 `viewer`）。持有令牌的人（只�
 
 ## 控制台的画面 {#viewer-picture}
 
-**iOS 27 及以上**：画面直接用手机自己硬件编码的视频（CoreDevice 屏幕媒体流，HEVC），约每秒 60 帧、原生分辨率，本机不用编码，WDA 也不用截图。滚动时每秒 150～600 KB；画面静止时也一直有一点流量（白底页面约 15 KB/s，图多的页面约 250 KB/s）。转屏时页面按界面方向把画面转正，约 1～2 秒跟上。需要浏览器能解 HEVC：Mac 上的 Chrome、Safari 可以；Firefox 和多数 Linux 上的 Chrome 解不了，自动改用下面的 H.264 或 MJPEG。看画面期间手机不会自动锁屏，灵动岛显示屏幕正被查看，关掉页面 30 秒后恢复。
+![控制台实时画面自动选路与降级决策：iOS 27+ 优先手机硬件 HEVC 或按需转码 H.264，iOS 17–26 由 macOS VideoToolbox 或 Linux ffmpeg 编为 H.264，无编码器时回退去重 MJPEG](/diagrams/viewer-video-zh-light.svg){.light-only}
+![控制台实时画面自动选路与降级决策：iOS 27+ 优先手机硬件 HEVC 或按需转码 H.264，iOS 17–26 由 macOS VideoToolbox 或 Linux ffmpeg 编为 H.264，无编码器时回退去重 MJPEG](/diagrams/viewer-video-zh-dark.svg){.dark-only}
 
-**iOS 27 以下，或浏览器解不了 HEVC**：
-macOS 上，以及 Linux 上装了 ffmpeg 时，控制台的画面是 H.264，否则是 MJPEG。手机的画面先在本机编码（macOS 上本程序直接调 VideoToolbox，不需要 ffmpeg；Linux 上交给 ffmpeg），浏览器再用 WebCodecs 解码（浏览器自己选用硬件解码）。同样的画面，流量约为 MJPEG 的 1/15：画面静止时几乎为零，连续滚动时约 300～450 KB/s，MJPEG 要 4～10 MB/s。延迟和 MJPEG 相差不到一帧。
+| 画面方案 | 适用条件 | 帧率与带宽 | 本机 CPU | 弱网模式 |
+|---|---|---|---|---|
+| **HEVC iPhone**（手机硬件直出） | iOS 27+ 且浏览器支持 WebCodecs HEVC（macOS Chrome / Safari） | ~60 fps 原生分辨率；滚动约 150–600 KB/s，静止约 15–250 KB/s | 几乎为零 | 手机码率上限 6 → 2 Mbit/s（同机所有页面共享，切换时短暂断流约 0.5 秒） |
+| **HEVC → H.264 转码** | iOS 27+ 但浏览器不支持 HEVC（Firefox / 多数 Linux Chrome）且装了 ffmpeg | 流畅低延迟；每页独立 ffmpeg，同机最多 **4 路并发**（超限自动重试） | 视编码器而定 | 仅影响当前页（QP 提高至 26） |
+| **本机编码 H.264** | iOS 17–26（WDA），或手动指定编码器；macOS 直调 VideoToolbox（免 ffmpeg），Linux 需 ffmpeg | 约为 MJPEG 的 1/15（静止近零，滚动约 300–450 KB/s）；延迟与 MJPEG 相差不到一帧 | 显卡编码极低；x264 较高 | 仅影响当前页（QP 20 → 26） |
+| **MJPEG 兜底**（`/stream`） | Linux 未装 ffmpeg、无可用编码器或旧浏览器不支持 WebCodecs | 滚动约 4–10 MB/s；静止不重复发图，慢链只发最新一帧 | 极低 | 不适用 |
 
-- **编码器：** `viewer` 启动时按顺序试，第一个能用的就用，并在终端里显示：NVIDIA 用 NVENC；AMD、Intel 用 VAAPI（JPEG 也交给显卡解码）；Intel 还可以用 QSV；树莓派一类的 ARM 板用 V4L2；macOS 用 VideoToolbox（本程序直接调用，JPEG 也由硬件解码；装了 ffmpeg 时，它的 VideoToolbox 作备用）；都不行就用 x264 软件编码（占 CPU）。处理真实画面时出错，会换下一个。Linux 上要用显卡，用户得在 `render` 组里，`doctor` 会检查。
-- **链路慢时：** 页面每 100 毫秒告诉 viewer 收到了多少。链路跟不上时少编几帧，画面帧率下降，但不会越来越滞后。比如每秒 200 KB 的链路，滚动停下后约 0.6 秒画面追上。
-- **iOS 27 及以上转成 H.264：** 浏览器解不了 HEVC 时，手机的视频由本机的 ffmpeg 转成 H.264，每个页面一个 ffmpeg 进程。同时最多 4 个页面这样看，再多的页面显示「画面断开 · 自动重试中」，等有页面关掉再接上。
-- **自动改用 MJPEG：** Linux 上没有 ffmpeg、没有能用的编码器、浏览器不支持 WebCodecs（较旧的浏览器）时自动改用 MJPEG；画面静止时不再重复发同一张图，链路慢时只发最新的一张。
-- **弱网模式：** 控制台「设置」里的开关，适合外网或信号差时用。画面流量减少约一半，帧率不变；画面静止时看不出区别，动起来时边缘会有些糊块，停下约半秒后恢复。手机自己的视频（HEVC）每台手机只有一路，码率上限在开始时和手机协商，所以开着时所有在看这台手机的页面都会一起降（约 6 Mbit/s 上限降到 2 Mbit/s），第一个开它和最后一个关它的页面会让所有人的画面断开半秒左右再接上，进行中的触摸也会中断。H.264 只影响开它的那个页面（qp 提到 26）。开着时画面下方会写「弱网模式」。
-- **看现在用的是哪种：** 画面下方写着，例如「实时画面 · 原生 · HEVC iPhone 312 KB/s」（原生控制，手机自己的视频）、「实时画面 · WDA · HEVC iPhone 312 KB/s」或「实时画面 · WDA · H.264 VAAPI 254 KB/s」。
-- **设置：** `IPHONE_CONTROL_VIEWER_CODEC`（`device` 只用手机自己的视频，`mjpeg` 只用 MJPEG）、`IPHONE_CONTROL_VIEWER_QP`、`ICTL_FFMPEG`，见[配置](./configuration)。Linux 上安装 ffmpeg：`sudo apt install ffmpeg`，deb 包会推荐安装它；macOS 上不用装。
+- **编码器探测顺序（H.264）：** `viewer` 启动时按序自动探测并在终端打印当前编码器：NVIDIA 用 NVENC；AMD / Intel 用 VAAPI（JPEG 也交显卡解码）；Intel 另支持 QSV；ARM 板支持 V4L2；macOS 直调原生 VideoToolbox（硬件解 JPEG，装了 ffmpeg 时作备用）；均不可用时退回 x264。Linux 用显卡硬编须将用户加入 `render` 组，`doctor` 会检查。
+- **链路慢时不滞后：** 页面每 100 毫秒上报已读字节，链路跟不上时自动降帧而非堆积缓冲（例如 200 KB/s 链路在滚动停下约 0.6 秒内追平）。
+- **查看当前编码与说明：** 画面下方实时标注，如 `实时画面 · 原生 · HEVC iPhone 312 KB/s` 或 `实时画面 · WDA · H.264 VAAPI 254 KB/s`。使用手机原生 HEVC 时，看画面期间手机不自动锁屏、灵动岛显示「正在被查看」，关掉页面 30 秒后自动恢复。
+- **配置项：** `IPHONE_CONTROL_VIEWER_CODEC`（`auto` / `device` / `mjpeg` 或具体编码器）、`IPHONE_CONTROL_VIEWER_QP`、`ICTL_FFMPEG`，见[配置](./configuration)。Linux 推荐安装 ffmpeg：`sudo apt install ffmpeg`（deb 包已推荐）；macOS 无需安装。

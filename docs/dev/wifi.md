@@ -1,6 +1,6 @@
 # Wi-Fi 控制（设计）
 
-状态：已接入 macOS 系统 usbmuxd 的 USB/Wi-Fi 切换、原生控制和 WDA 隧道传输。第 8 节列出的真机验收仍待执行。目标是手机和主机在同一个 Wi-Fi 下时，不接线也能控制手机；插上线时照旧走 USB，拔线、插线时自动换过去。相关：[架构](../architecture.md)、[关键决策](../decisions.md)（D3、D5、D10、D11、D17、D18）、[iOS 27 原生控制](ios27-native.md)、[WDA 依赖调研](wda-dependency-research.md)。
+状态：已接入 macOS 系统 usbmuxd 的 USB/Wi-Fi 切换、原生控制和 WDA 隧道传输。iPhone 14（iOS 27.0.1）的原生后端和强制 WDA 模式已完成双向换线实测；iOS 17～26 尚无真机验证。见第 8 节。目标是手机和主机在同一个 Wi-Fi 下时，不接线也能控制手机；插上线时照旧走 USB，拔线、插线时自动换过去。相关：[架构](../architecture.md)、[关键决策](../decisions.md)（D3、D5、D10、D11、D17、D18）、[iOS 27 原生控制](ios27-native.md)、[WDA 依赖调研](wda-dependency-research.md)。
 
 实际使用时，先用 USB 完成配对并打开开发者模式，运行 `iphone-control wifi on`。拔线后用 `iphone-control status` 查看当前线路。再次插线将优先使用 USB。用 `iphone-control wifi off <UDID>` 可在手机离线时撤销授权。iOS 17～26 的无线控制使用项目默认下载的 WDA 16.15.3。已有的官方安装可先通过 USB 启动一次；无法确认两个监听器都支持绑定地址时，守护进程会拒绝在 Wi-Fi 上启动 WDA。
 
@@ -10,14 +10,14 @@
 
 - 已经用 USB 配对过的手机，在主机上为它打开 Wi-Fi 控制（`iphone-control wifi on`），之后拔掉线，全部工具照常可用：截图、读界面、点击、输入、启动 App、控制台画面、AI 任务。
 - 同一台手机 USB 和 Wi-Fi 都在时用 USB。拔线换到 Wi-Fi、插线换回 USB，不用重启守护进程、不用重新注册 MCP，控制台页面不用刷新。
-- 一次只控制一台（D11）不变；没打开 Wi-Fi 控制的手机，在局域网里出现了也不理。
+- 每个守护进程只控制一台设备（D11、D19）。没打开 Wi-Fi 控制的手机，在局域网里出现了也不理。
 
 分阶段（第 8 节）：
 
 | 阶段 | 内容 |
 |---|---|
 | 第一版 | macOS；iOS 27 及以上、原生控制（不用 WDA）；系统 usbmuxd 列出的网络设备 |
-| 第二版 | iOS 17～26（经 WDA）走 Wi-Fi；控制台的 MJPEG 画面改经守护进程 |
+| 第二版 | iOS 17～26（经 WDA）走 Wi-Fi（控制台的 MJPEG 画面已在 #192 迁至守护进程，Wi-Fi 下复用该通道） |
 | 以后 | Linux 自己发现网络设备、自己保活；iOS 27 起完全不用线的首次配对 |
 
 不做：跨网段、经路由器或 VPN 连手机（手机只接受同一网段来的连接，发现也靠组播）；按 IP 地址直连没配对过的手机；第一次配对、打开开发者模式不用线（这两步手机只在 USB 上答应，第一版仍要接一次线）。
@@ -28,9 +28,9 @@
 
 - **只认 USB**：`ictl_device::list_devices` 把 usbmuxd 列出的网络设备过滤掉（`crates/ictl-device/src/lib.rs`，`Connection::Usb`）。`Device` 只持有 `UsbmuxdProvider`，`is_connection` 比 UDID 和 usbmuxd 编号。
 - **连接换了会自动重建**：巡检发现同一个 UDID 的 usbmuxd 编号变了，就丢掉旧会话、按新编号重建（`supervise.rs` 的 `online`）。USB 和 Wi-Fi 的编号不同，所以换线在守护进程看来就是一次重新接入，这条路已经有了。
-- **巡检 10 秒一次**，主循环另有 `Daemon::wake`，叫一声就马上巡检一轮。
+- **热插拔监听 + 10 秒巡检兜底**：守护进程已接入 `usbmuxd Listen` 长连接（#221，当前过滤非 USB 事件）实现 USB 毫秒级唤醒（`Daemon::wake`），并保留 10 秒定时巡检兜底；Wi-Fi 阶段只需放开已启用 Wi-Fi 设备的网络事件过滤。
 - **iOS 27 原生控制全走隧道**：读界面（remoteAXService）、点击按键（HID）、启动结束 App（AppService）、截图（screencaptureservice）、控制台画面（HEVC 媒体流）都在 CoreDeviceProxy 隧道里，隧道外只用 lockdown 的几个服务：设备信息、锁屏状态、开发者模式、方向（springboardservices）、App 列表和安装（installation_proxy）、描述文件（misagent）、崩溃报告、日志、Web Inspector。
-- **WDA 在后台启动、不带环境变量**（D18，`Tunnel::launch_in_background`）。WDA 不设 `USE_IP` 时监听手机的所有网卡：手机连着 Wi-Fi 时，8100（HTTP，没有认证）和 9100（MJPEG）**现在就能从局域网访问**，和用不用 Wi-Fi 控制无关。这违背 D3 的本意，见 4.2。
+- **WDA 回环绑定已落地（#180）**：后台启动 WDA 已带上 `USE_IP=127.0.0.1`（`ictl_wda::runner::WDA_BIND_IP`），8100（HTTP）和 9100（MJPEG）仅监听手机回环地址，手机连 Wi-Fi 时局域网已无法访问；后续第二版经 Wi-Fi 隧道访问 WDA 时按 5.5 节评估改听隧道地址。
 - **TLS 不校验手机**：idevice 的 lockdown TLS（`sni.rs`）对服务器证书和握手签名一律放行。USB 上无所谓；在 Wi-Fi 上，能冒充手机 IP 的人就能冒充手机，看到主机发出的内容（输入的文字、自动解锁的密码、上传的包）。见 4.1。
 - **控制台**：iOS 27 的画面经守护进程（`Request::ScreenStream`），不直连手机；低版本的 MJPEG 画面原来由 viewer 自己 `Device::find` 连手机 9100（只认 USB），2026-11 起改为向守护进程要（`Request::MjpegStream`，见 5.4），守护进程现在经 USB 连 9100。
 - **写操作不重放**已经有：WDA 请求开始写入后的失败归为 `WRITE_FAILED`/`AFTER_SENT`，不退到 HID 重做（`crates/ictl-wda/src/http.rs`、`client.rs`）。
@@ -109,7 +109,7 @@ pub struct Endpoint {
 
 pub async fn list_endpoints() -> Result<Vec<Endpoint>>;   // USB 和网络设备都列
 pub async fn list_devices() -> Result<Vec<UsbDevice>>;    // 不变：只列 USB，setup、配对、debug、doctor 的 USB 检查用
-pub async fn watch() -> Result<MuxWatch>;                 // next().await 返回接入、断开或监听错误
+pub async fn watch_endpoints(on_connected: impl FnOnce(), on_event: impl FnMut(MuxEvent)) -> Result<()>;
 ```
 
 - `Device::from_endpoint` 从发现记录创建连接。`link()` 返回线路，`is_endpoint()` 比较 UDID、编号、线路和地址。`is_connection()` 兼容已有 USB 调用方。
@@ -119,10 +119,10 @@ pub async fn watch() -> Result<MuxWatch>;                 // next().await 返回
 
 ### 5.2 `ictl-daemon`：选哪台、走哪条线
 
-- **合并**：巡检先把 `list_endpoints` 的结果按 UDID 合并，每台手机一项，记下有哪几条线。网络项只留 `wifi_udids` 里的（4.3）。`machine::pick_device` 照旧按 UDID 选台；选中后用哪条线：有 USB 用 USB，否则 Wi-Fi。
+- **合并**：巡检先把 `list_endpoints` 的结果按 UDID 合并，每台手机一项，记下有哪几条线。网络项只留 `wifi_udids` 里的（4.3）。每个实例按自己的固定设备、登记和设备租约选台。只有持有租约的实例可以控制设备。有 USB 时优先使用 USB。
 - **换线**：控制中的手机换了线，就是一次已有的「重新接入」：`online` 发现编号变了，丢掉旧隧道、HID、无障碍会话和缓存，按新线重建。排队中和执行中的操作按现在的规则失败，不重放。换线写事件日志（「改经 Wi-Fi 控制」「改经 USB 控制」），不推送通知。
 - **USB 拔掉、Wi-Fi 还没出现**：usbmuxd 往往要几秒才列出网络项。正在控制的手机打开了 Wi-Fi 控制时，USB 断开后等一段时间（`ICTL_WIFI_HANDOFF_SECS`，默认 30 秒）：期间状态是「正在换到 Wi-Fi」，自动选设备时**不换到别的手机**（D11：宁可等，不换台）；超时才算离线。
-- **更快发现**：`watch()` 的接入、断开事件叫醒巡检（`Daemon::wake`），不等 10 秒那一轮。Listen 连接断了就退回只靠巡检，退避后重连。
+- **更快发现**：`watch_endpoints` 的接入、断开事件叫醒巡检（`Daemon::wake`），不等 10 秒那一轮。Listen 连接断了就退回只靠巡检，退避后重连。
 - **插回 USB**：USB 项出现时，正在控制的手机在 Wi-Fi 上就换回 USB。正在执行的请求先做完再换（等设备锁），不打断一个进行中的操作。
 - **AI 任务**：任务绑定的是 UDID，换线不结束任务。换线后的下一个操作要求先看一次屏幕（和「用户交还后先看一次」同一套规则，D17）：断开期间屏幕可能变了。
 - **休眠**：手机锁屏休眠后 Wi-Fi 会断断续续，可能每隔几十秒从 usbmuxd 里消失一次，连上时还会点亮屏幕。HID 媒体流开着时手机不自动锁屏（现在就是这样），有人在用时不受影响。只经 Wi-Fi 的手机消失时：状态写「手机经 Wi-Fi 连不上（可能锁屏休眠了）」；离线通知照旧在 10 分钟后发，文字说明是 Wi-Fi；巡检不因为它时有时无反复拆、建会话（消失 3 轮以内保留会话的空壳，同列设备出错的规则）。
@@ -159,7 +159,7 @@ pub async fn watch() -> Result<MuxWatch>;                 // next().await 返回
 
 ## 7. 不改的
 
-- 一次只控制一台（D11）；选定的那台不在就是离线，不换台。
+- 有命名实例时，每个守护进程固定一台设备（D11、D19）。该设备离线后保留归属，等待同一设备恢复。
 - 守护进程独占设备（D2）：Wi-Fi 上的隧道、HID 会话同样只有守护进程一个持有者。
 - 使用系统的 usbmuxd，不重启它（D5）。
 - 自动解锁的规则（D8）不变；Wi-Fi 上要 4.1 的 TLS 校验在才允许。
@@ -225,14 +225,18 @@ pub async fn watch() -> Result<MuxWatch>;                 // next().await 返回
 
 另外在 USB 保持连接时交替运行只读的 `debug wifi` 探针，每次指定 USB 或 Wi-Fi 端点，并核对网络端点的接口为 Mac 的 Wi-Fi 接口。配对服务查询、建隧道、截图、AX 和 HEVC 首帧整套检查两条线路均为 8/8。整套检查的中位耗时为 USB 3.43 秒、Wi-Fi 5.70 秒。这 16 次独立测量不计入上面的任务样本。
 
+#### 多实例回归（合入上游 `ddc2719` 后）
+
+在隔离目录中启动默认实例和一个命名实例，各自运行本次构建的守护进程，分别固定一台模拟设备。通过测试用 usbmuxd 发布 USB 和 Wi-Fi 端点，经 CLI 与实例 socket 读取结果。两台设备同时在线时都优先使用 USB。默认实例的设备拔线、无线消失、插回三个阶段，命名实例始终保留原设备和 USB 线路。两边均忽略未授权的第三台无线设备。默认实例对命名实例设备的撤权请求被拒绝，命名实例可在设备离线时撤权，重启该实例后授权仍已撤销，只公布无线端点时再次启用也会被拒绝。Chrome 测试通过模拟守护进程切换线路，验证同一控制台页面在两次换线后都重新收到 MJPEG 帧，页面保持打开。上面的真机测试在合入上游之前完成。iOS 17～26 尚未进行真机测试。
+
 ### 8.1 安全前提（可以先发，和 Wi-Fi 无关）
 
-- idevice TLS 校验补丁 + 测试；USB 全部回归通过。
-- 后台启动 WDA 带 `USE_IP=127.0.0.1`；回归测试加一条：手机连着 Wi-Fi 时，从局域网访问它的 8100/9100 失败。
+- [ ] idevice TLS 校验补丁 + 测试；USB 全部回归通过。
+- [x] 后台启动 WDA 带 `USE_IP=127.0.0.1`（已在 #180 完成，手机连 Wi-Fi 时局域网访问 8100/9100 被拒）。
 
 ### 8.2 第一版：macOS、iOS 27
 
-- `ictl-device` 的 `Link`/`Endpoint`/`watch`、`wifi_connections`；守护进程的合并、换线、等待窗口、`wifi_udids`；`wifi` 命令、协议字段、`status`/`devices`/`doctor`/控制台的显示；触摸序列绑定连接编号。
+- `ictl-device` 的 `Link`/`Endpoint`/`watch_endpoints`、`wifi_connections`；守护进程的合并、换线、等待窗口、`wifi_udids`；`wifi` 命令、协议字段、`status`/`devices`/`doctor`/控制台的显示；触摸序列绑定连接编号。
 - 单测：同一台的 USB 项和网络项合并；没打开 Wi-Fi 控制的网络项被忽略；USB 断开后等待窗口内不换到另一台；插回 USB 换回；编号变化的触摸被丢掉；旧 `state.json` 照常读。
 - 真机验收（`docs/dev/regression-cases.md` 加用例）：打开秒表 App → 拔线 → 同一个 MCP 会话点「开始」→ 控制台看到计时 → 插线 → 点「停止」。记录三段耗时：拔线到看到网络项、到就绪、到控制台第一帧。另测：换线中拖动、Wi-Fi 断网时不接管旁边插着线的另一台、锁屏休眠后再操作、`wifi off`。
 

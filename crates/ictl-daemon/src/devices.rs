@@ -3,12 +3,12 @@
 //! 同一时间只控制一台（一个 WDA 会话、一把设备锁）。选哪台见 [`crate::machine::pick_device`]：
 //! 选定了就只认那一台；没选定时正在控制的那台一直用到它断开。切换时拆掉上一台的会话，在新的一台上拉起 WDA
 
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use ictl_device::{Device, DeviceInfo, Endpoint, Link};
-use std::collections::{BTreeSet, HashMap};
 
-use crate::core::{Daemon, Inner, device_label};
+use crate::core::{Daemon, Elsewhere, Inner, device_label};
 
 /// 按 UDID 或设备名找设备，返回下标：先比 UDID（不分大小写），再比设备名，最后是设备名包含这段文字且只有一台
 pub fn resolve_device(devices: &[DeviceInfo], query: &str) -> Result<usize, String> {
@@ -38,13 +38,6 @@ pub fn resolve_device(devices: &[DeviceInfo], query: &str) -> Result<usize, Stri
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Next {
-    Waiting,
-    Offline,
-    Online(Endpoint),
-}
-
 #[derive(Clone)]
 pub(crate) struct Missing {
     pub udid: String,
@@ -66,15 +59,17 @@ pub(crate) fn merge_endpoints(
         if ep.link == Link::Wifi && (!contains(allowed, &ep.udid) || contains(blocked, &ep.udid)) {
             continue;
         }
-        let available = links.entry(ep.udid.clone()).or_default();
-        if !available.contains(&ep.link) {
-            available.push(ep.link);
-        }
         if let Some(entry) = preferred.iter_mut().find(|p| p.udid.eq_ignore_ascii_case(&ep.udid)) {
+            let mut available = links.remove(&entry.udid).unwrap_or_default();
+            if !available.contains(&ep.link) {
+                available.push(ep.link);
+            }
             if ep.link == Link::Usb {
                 *entry = ep;
             }
+            links.insert(entry.udid.clone(), available);
         } else {
+            links.insert(ep.udid.clone(), vec![ep.link]);
             preferred.push(ep);
         }
     }
@@ -90,6 +85,10 @@ pub fn link_label(link: Link, links: &[Link]) -> &'static str {
 }
 
 const METADATA_RETRY: Duration = Duration::from_secs(60);
+/// Other devices' details are read in the background, this many at a time, each within [`PROBE_BUDGET`]
+/// (docs/dev/multi-instance-plan.md 4.1)
+pub(crate) const PROBES_AT_ONCE: usize = 2;
+const PROBE_BUDGET: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub(crate) struct CachedInfo {
@@ -98,93 +97,162 @@ pub(crate) struct CachedInfo {
 }
 
 impl CachedInfo {
-    async fn refresh(&mut self, now: Instant, probe: impl Future<Output = Option<DeviceInfo>>) {
+    /// Whether the details are to be read now: incomplete, and not tried within [`METADATA_RETRY`]. A read due is
+    /// counted as tried
+    fn due(&mut self, now: Instant) -> bool {
         if self.retry_at.is_some_and(|retry| now < retry) {
-            return;
+            return false;
         }
         if self
             .value
             .as_ref()
             .is_some_and(|i| !i.name.is_empty() && !i.product_type.is_empty() && !i.product_version.is_empty())
         {
-            return;
+            return false;
         }
         self.retry_at = Some(now + METADATA_RETRY);
-        if let Some(mut info) = probe.await {
-            if let Some(cached) = &self.value {
-                for (field, previous) in [
-                    (&mut info.product_type, &cached.product_type),
-                    (&mut info.name, &cached.name),
-                    (&mut info.product_version, &cached.product_version),
-                ] {
-                    if field.is_empty() {
-                        field.clone_from(previous);
-                    }
+        true
+    }
+
+    /// Takes what a read gave, keeping the fields it left empty from before
+    fn take(&mut self, mut info: DeviceInfo) {
+        if let Some(cached) = &self.value {
+            for (field, previous) in [
+                (&mut info.product_type, &cached.product_type),
+                (&mut info.name, &cached.name),
+                (&mut info.product_version, &cached.product_version),
+            ] {
+                if field.is_empty() {
+                    field.clone_from(previous);
                 }
             }
-            self.value = Some(info);
+        }
+        self.value = Some(info);
+    }
+}
+
+#[cfg(test)]
+impl CachedInfo {
+    /// [`Self::due`], then the read's details [`taken`](Self::take)
+    async fn refresh(&mut self, now: Instant, probe: impl Future<Output = Option<DeviceInfo>>) {
+        if self.due(now)
+            && let Some(info) = probe.await
+        {
+            self.take(info);
+        }
+    }
+}
+
+/// Details read in the background, by UDID and the usbmuxd connection they were read over ([`Daemon::probed`])
+pub(crate) type Probed = std::sync::Arc<std::sync::Mutex<HashMap<(String, u32), DeviceInfo>>>;
+
+/// Reads a device other than the one controlled, for display (#243)
+struct Aside {
+    slot: Probed,
+    probes: std::sync::Arc<tokio::sync::Semaphore>,
+    dir: std::path::PathBuf,
+    me: String,
+}
+
+impl Aside {
+    /// Under a probe's lease, within [`PROBE_BUDGET`]; a device another instance controls is described by its
+    /// lease's hint instead
+    async fn read(self, d: Endpoint) {
+        let Ok(_permit) = self.probes.acquire_owned().await else { return };
+        use crate::lease::{Claim, Holder};
+        let info = match crate::lease::try_claim(&self.dir, &d.udid, Holder::probe(&self.me)) {
+            Ok(Claim::Got(_probe)) => {
+                tokio::time::timeout(PROBE_BUDGET, Device::from_endpoint(&d).info()).await.ok().and_then(Result::ok)
+            }
+            Ok(Claim::Held(Some(h))) if h.instance_name().is_some() => {
+                Some(DeviceInfo { udid: d.udid.clone(), name: h.name, product_type: h.model, product_version: h.ios })
+            }
+            _ => None,
+        };
+        if let Some(info) = info {
+            self.slot.lock().unwrap_or_else(|p| p.into_inner()).insert((d.udid, d.device_id), info);
         }
     }
 }
 
 impl Daemon {
-    /// In automatic mode, keep the logical phone while usbmuxd is enumerating its other endpoint.
-    pub(crate) fn next_connection(&self, g: &mut Inner, now: Instant) -> Next {
-        let pinned = self.pinned(g);
-        if let Some(d) = &g.device
-            && g.persisted.wifi_enabled(&d.udid)
-            && !g.persisted.wifi_is_blocked(&d.udid)
-            && pinned.as_ref().is_none_or(|u| u.eq_ignore_ascii_case(&d.udid))
-            && !g.connected.iter().any(|e| e.udid.eq_ignore_ascii_case(&d.udid))
-        {
-            let missing = g.missing.get_or_insert_with(|| Missing {
-                udid: d.udid.clone(),
-                link: d.link(),
-                since: now,
-                was_ready: g.state == crate::machine::DeviceState::Ready,
-            });
-            let grace = match missing.link {
-                Link::Usb => self.cfg.wifi_handoff,
-                Link::Wifi => crate::core::TICK * 3,
-            };
-            if now.duration_since(missing.since) < grace {
-                return Next::Waiting;
-            }
-        }
-        let udids: Vec<_> = g.connected.iter().map(|e| e.udid.as_str()).collect();
-        let current = g.device.as_ref().map(|d| d.udid.as_str()).or(g.persisted.screen_udid.as_deref());
-        let sleeping = g.missing.as_ref().filter(|m| m.link == Link::Wifi).map(|m| m.udid.as_str());
-        match crate::machine::pick_device(&udids, pinned.as_deref().or(sleeping), current) {
-            Some(i) => Next::Online(g.connected[i].clone()),
-            None => Next::Offline,
-        }
-    }
-
     /// Read identity on attachment; lockdown can return partial metadata until the device is trusted.
+    /// The device whose lease this instance holds is read here, under the device lock: its details are used at once
+    /// (`online`). The others are read in the background and taken at the next round, each under a short lease of
+    /// its own (`Aside`), so a device another instance controls is never read
     pub(crate) async fn note_connected(&self, g: &mut Inner, endpoints: Vec<Endpoint>) {
-        let (mut devices, mut links) = merge_endpoints(endpoints, &g.persisted.wifi_udids, &g.persisted.wifi_blocked);
-        let mut failed = Vec::new();
-        // An advertisement can disappear briefly while its authenticated session stays usable.
+        let endpoints = endpoints
+            .into_iter()
+            .filter(|e| {
+                e.link == Link::Usb
+                    || (self.wifi_scope(&e.udid).is_ok() && self.controlled_elsewhere(g, &e.udid).is_none())
+            })
+            .collect();
+        let (devices, links) = merge_endpoints(endpoints, &g.persisted.wifi_udids, &g.persisted.wifi_blocked);
         let wireless = g.device.as_ref().filter(|d| d.link() == Link::Wifi);
         g.infos.retain(|udid, _| wireless.is_some_and(|d| d.udid == *udid) || devices.iter().any(|d| d.udid == *udid));
+        let probed = std::mem::take(&mut *self.probed.lock().unwrap_or_else(|p| p.into_inner()));
+        let now = Instant::now();
+        let mine = g.lease.as_ref().map(|l| l.udid().to_owned());
+        let mut here = Vec::new();
         for d in &devices {
             if !g.connected.contains(d) && !wireless.is_some_and(|active| active.is_endpoint(d)) {
                 g.infos.remove(&d.udid);
             }
             let cached = g.infos.entry(d.udid.clone()).or_default();
-            let device = Device::from_endpoint(d);
-            cached.refresh(Instant::now(), async { device.info().await.ok() }).await;
-            if device.link() == Link::Wifi && device.identity_failed() {
-                failed.push(d.udid.clone());
+            // read over this very connection: one from before a replug may be another device's state
+            if let Some(info) = probed.get(&(d.udid.clone(), d.device_id)) {
+                cached.take(info.clone());
+            }
+            if d.link == Link::Wifi || !cached.due(now) {
+                continue;
+            }
+            if mine.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&d.udid)) {
+                here.push(d.clone());
+            } else {
+                let aside = Aside {
+                    slot: self.probed.clone(),
+                    probes: self.probes.clone(),
+                    dir: self.cfg.devices_dir(),
+                    me: self.cfg.instance_name().to_owned(),
+                };
+                tokio::task::spawn_local(aside.read(d.clone()));
             }
         }
-        for udid in failed {
-            self.block_wifi(g, &udid).await;
-            devices.retain(|e| e.udid != udid);
-            links.remove(&udid);
+        // the ones read here, at once rather than one after another
+        let mut reads = tokio::task::JoinSet::new();
+        for d in here {
+            reads.spawn_local(async move { (d.udid.clone(), Device::from_endpoint(&d).info().await.ok()) });
         }
-        g.links = links;
+        while let Some(done) = reads.join_next().await {
+            if let Ok((udid, Some(info))) = done
+                && let Some(cached) = g.infos.get_mut(&udid)
+            {
+                cached.take(info);
+            }
+        }
         g.connected = devices;
+        g.links = links;
+    }
+
+    /// The details of the device whose lease was just taken, read now when there are none yet: `online` needs them
+    /// at once (the iOS version decides how it is driven)
+    /// The iOS version is read now, whatever the retry delay says: reading the device aside (before its lease was
+    /// taken) may have spent it without getting there
+    pub(crate) async fn read_leased(&self, g: &mut Inner, d: &Endpoint) {
+        let cached = g.infos.entry(d.udid.clone()).or_default();
+        if cached.value.as_ref().is_some_and(|i| !i.product_version.is_empty()) {
+            return;
+        }
+        let device = Device::from_endpoint(d);
+        if let Ok(info) = device.info().await
+            && let Some(cached) = g.infos.get_mut(&d.udid)
+        {
+            cached.take(info);
+        }
+        if device.link() == Link::Wifi && device.identity_failed() {
+            self.block_wifi(g, &d.udid).await;
+        }
     }
 
     pub(crate) fn link_description(&self, g: &Inner, udid: &str) -> &'static str {
@@ -218,20 +286,70 @@ impl Daemon {
             .collect()
     }
 
+    /// The instance controlling `udid`, when it isn't this one (its lease's hint)
+    pub(crate) fn controlled_elsewhere(&self, g: &Inner, udid: &str) -> Option<String> {
+        if g.lease.as_ref().is_some_and(|l| l.is_for(udid)) {
+            return None;
+        }
+        crate::lease::holder(&self.cfg.devices_dir(), udid).and_then(|h| h.instance_name().map(str::to_owned))
+    }
+
+    /// What `select` refuses here, read now, every time (another instance may be under way): which of `udids`
+    /// (beside the one controlled, `current`) another instance controls or, for the default instance, a named one is
+    /// registered to (`may_take` in `switch.rs`); and whether `select auto` is ([`Self::restricted`]).
+    /// The device hints go by it, so they offer no switch `select` refuses. A registry that can't be read: no device
+    /// counted as registered (whose it is isn't known), but the default instance switches to none (`select` refuses
+    /// every one, saying why), nor goes back to automatic
+    pub(crate) fn switchable<'a>(&self, current: Option<&str>, udids: impl IntoIterator<Item = &'a str>) -> Switchable {
+        let scan = self.cfg.instance.is_none().then(|| crate::instance::scan(&self.cfg.registry_dir()).ok());
+        let no_auto = match &scan {
+            Some(Some(s)) => s.any(),
+            // a named instance is pinned; a registry that can't be read counts as having some
+            _ => true,
+        };
+        let mut elsewhere = BTreeMap::new();
+        for u in udids {
+            if current.is_some_and(|c| c.eq_ignore_ascii_case(u)) {
+                continue;
+            }
+            let controlled = crate::lease::holder(&self.cfg.devices_dir(), u)
+                .and_then(|h| h.instance_name().map(str::to_owned))
+                .filter(|n| n != self.cfg.instance_name())
+                .map(Elsewhere::Controlled);
+            let registered = || {
+                let s = scan.as_ref()?.as_ref()?;
+                s.reserved_by(u).map(|n| Elsewhere::Registered(n.to_owned()))
+            };
+            if let Some(e) = controlled.or_else(registered) {
+                elsewhere.insert(u.to_owned(), e);
+            }
+        }
+        // the default instance with a registry that can't be read
+        let no_switch = matches!(scan, Some(None));
+        Switchable { elsewhere, no_auto, no_switch }
+    }
+
     pub(crate) fn list_devices_text(&self, g: &Inner) -> String {
         let infos = self.connected_infos(g);
         if infos.is_empty() {
             return match self.pinned(g) {
                 Some(p) => {
-                    ictl_l10n::trf!("没有连接设备(选定的是 {p})", "No device connected (selected: {p})")
+                    ictl_l10n::trf!("没有接着设备(选定的是 {p})", "No device connected (selected: {p})")
                 }
                 None => ictl_l10n::tr!("没有接着设备", "No device connected").into(),
             };
         }
         let current = g.device.as_ref().map(|d| d.udid.as_str());
+        let sw = self.switchable(current, infos.iter().map(|i| i.udid.as_str()));
         let mode = match (&self.cfg.udid, self.pinned(g)) {
             (Some(u), _) => ictl_l10n::trf!("IPHONE_UDID 固定为 {u}", "IPHONE_UDID pins {u}"),
             (None, Some(p)) => ictl_l10n::trf!("选定了 {p}", "{p} selected"),
+            // beside named instances the default one doesn't choose by itself: one has to be selected
+            (None, None) if sw.no_auto => ictl_l10n::tr!(
+                "没选定(有命名实例时默认实例不自动选)",
+                "none selected (beside named instances the default instance doesn't choose one by itself)"
+            )
+            .into(),
             (None, None) => ictl_l10n::tr!(
                 "自动选(正在控制的那台断开才换)",
                 "automatic (switches only when the controlled one disconnects)"
@@ -250,93 +368,61 @@ impl Daemon {
             } else {
                 ictl_l10n::tr!("没设", "not set")
             };
+            let by =
+                sw.elsewhere.get(&i.udid).map(|e| ictl_l10n::trf!("（{}）", " ({})", e.describe())).unwrap_or_default();
             lines.push(ictl_l10n::trf!(
-                "{mark}{} · {} 自动解锁密码{pin}",
-                "{mark}{} · {} auto-unlock passcode {pin}",
+                "{mark}{} · {} 自动解锁密码{pin}{by}",
+                "{mark}{} · {} auto-unlock passcode {pin}{by}",
                 device_label(i),
                 self.link_description(g, &i.udid)
             ));
         }
-        if self.cfg.udid.is_none() && infos.len() > 1 {
+        if sw.no_switch && infos.len() > 1 {
             lines.push(
                 ictl_l10n::tr!(
-                    "切换:iphone-control select 或 iphone_select_device 工具(UDID 或设备名),auto 改回自动选",
-                    "Switch: iphone-control select or the iphone_select_device tool (UDID or device name), auto to go back to automatic"
+                    "读不了实例登记:现在不能切换设备(iphone-control select 会说明原因)",
+                    "The instance registry can't be read: no device can be switched to now (iphone-control select says why)"
                 )
                 .into(),
             );
         }
+        // nothing to switch to when every other device is another instance's
+        if self.cfg.udid.is_none() && infos.len() > 1 && sw.free(current, infos.iter().map(|i| i.udid.as_str())) {
+            lines.push(if sw.no_auto {
+                ictl_l10n::tr!(
+                    "切换:iphone-control select 或 iphone_select_device 工具(UDID 或设备名)",
+                    "Switch: iphone-control select or the iphone_select_device tool (UDID or device name)"
+                )
+            } else {
+                ictl_l10n::tr!(
+                    "切换:iphone-control select 或 iphone_select_device 工具(UDID 或设备名),auto 改回自动选",
+                    "Switch: iphone-control select or the iphone_select_device tool (UDID or device name), auto to go back to automatic"
+                )
+            }
+            .into());
+        }
         lines.join("\n")
     }
+}
 
-    /// 改为控制 `query` 指的那台（UDID、设备名或 `auto`），选定的写进 state.json，重启后还记得
-    pub(crate) async fn select_device(&self, g: &mut Inner, query: &str) -> crate::error::Result<String> {
-        if let Ok(d) = ictl_device::list_endpoints().await {
-            self.note_connected(g, d).await;
-        }
-        let q = query.trim();
-        if q.eq_ignore_ascii_case("auto") || q == ictl_l10n::tr!("自动", "automatic") {
-            if let Some(u) = &self.cfg.udid {
-                return Err(ictl_l10n::trf!(
-                    "IPHONE_UDID 固定为 {u};要改回自动选,先从 ~/.config/iphone-control/env 里删掉它,再重启守护进程",
-                    "IPHONE_UDID pins {u}; to go back to automatic, remove it from ~/.config/iphone-control/env and restart the daemon"
-                ).into());
-            }
-            g.missing = None;
-            g.persisted.selected_udid = None;
-            g.persisted.save(&self.cfg.state_file());
-            return Ok(match g.info.as_ref().filter(|_| g.device.is_some()) {
-                Some(i) => ictl_l10n::trf!("已改回自动选;正在控制 {},它断开时换成别的接着的设备", "Back to automatic; controlling {}, switches to another connected device when it disconnects", device_label(i)),
-                None if g.connected.is_empty() => ictl_l10n::tr!("已改回自动选;现在没接设备,接上后自动控制它", "Back to automatic; no device connected now, it takes over the next one plugged in").into(),
-                None => ictl_l10n::tr!("已改回自动选;10 秒内接管接着的设备,先用 iphone-control status 或 iphone_status 确认就绪", "Back to automatic; it takes over a connected device within 10 seconds, check readiness with iphone-control status or iphone_status first").into(),
-            });
-        }
-        let infos = self.connected_infos(g);
-        let target = infos[resolve_device(&infos, q)?].clone();
-        if let Some(u) = &self.cfg.udid
-            && !u.eq_ignore_ascii_case(&target.udid)
-        {
-            return Err(ictl_l10n::trf!(
-                "IPHONE_UDID 固定为 {u};要换设备,先改 ~/.config/iphone-control/env 里的 IPHONE_UDID,再重启守护进程",
-                "IPHONE_UDID pins {u}; to switch devices, change IPHONE_UDID in ~/.config/iphone-control/env and restart the daemon"
-            ).into());
-        }
-        if self.cfg.udid.is_none() {
-            g.persisted.selected_udid = Some(target.udid.clone());
-            g.persisted.save(&self.cfg.state_file());
-        }
-        let label = device_label(&target);
-        if g.device.as_ref().is_some_and(|d| d.udid == target.udid) {
-            return Ok(ictl_l10n::trf!(
-                "已经在控制 {label},之后固定控制这台",
-                "Already controlling {label}; it stays selected from now on"
-            ));
-        }
-        let endpoint = g
-            .connected
-            .iter()
-            .find(|d| d.udid == target.udid)
-            .cloned()
-            .ok_or(ictl_l10n::tr!("设备刚刚断开了", "the device just disconnected"))?;
-        self.online(g, &endpoint).await;
-        let pin = if self.cfg.passcode_file_for(&target.udid).is_file() {
-            ""
-        } else {
-            ictl_l10n::tr!(
-                ";这台没设自动解锁密码,锁屏时要人工解锁(在这台连着时运行 iphone-control passcode set)",
-                "; this device has no auto-unlock passcode, so unlock it by hand when locked (run iphone-control passcode set while it is connected)"
-            )
-        };
-        let wait = if self.cfg.ios_backend.drives_natively(Some(&target)) {
-            ictl_l10n::tr!("原生控制几秒就绪", "native control is ready in seconds")
-        } else {
-            ictl_l10n::tr!("WDA 起来要 10~60 秒", "WDA takes 10-60 seconds to start")
-        };
-        Ok(ictl_l10n::trf!(
-            "已切换到 {label},之后固定控制这台。状态:{};{wait},先用 iphone-control status 或 iphone_status 确认就绪{pin}",
-            "Switched to {label}; it stays selected from now on. State: {}; {wait}, check readiness with iphone-control status or iphone_status first{pin}",
-            g.state.describe()
-        ))
+/// What [`Daemon::switchable`] found
+pub(crate) struct Switchable {
+    /// The devices this instance can't switch to, by UDID
+    pub elsewhere: BTreeMap<String, Elsewhere>,
+    /// `select auto` is refused
+    pub no_auto: bool,
+    /// `select` refuses every device: the default instance can't read the registry. Not `no_auto`: beside named
+    /// instances a device registered to none can still be switched to
+    pub no_switch: bool,
+}
+
+impl Switchable {
+    /// Whether any of `udids` other than `current` can be switched to
+    pub fn free<'a>(&self, current: Option<&str>, udids: impl IntoIterator<Item = &'a str>) -> bool {
+        !self.no_switch
+            && udids
+                .into_iter()
+                .any(|u| current.is_none_or(|c| !c.eq_ignore_ascii_case(u)) && !self.elsewhere.contains_key(u))
     }
 }
 
@@ -364,6 +450,11 @@ mod tests {
         assert!(blocked.is_empty());
         let (mixed_case, _) = merge_endpoints(vec![wifi], &BTreeSet::from(["a".into()]), &BTreeSet::new());
         assert_eq!(mixed_case.len(), 1);
+        let (visible, links) =
+            merge_endpoints(vec![endpoint("a", 8, Link::Wifi), usb.clone()], &enabled, &BTreeSet::new());
+        assert_eq!(visible, [usb]);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links["A"], [Link::Wifi, Link::Usb]);
     }
 
     #[tokio::test]
@@ -377,20 +468,25 @@ mod tests {
         g.device = Some(Device::from_endpoint(&usb));
         g.persisted.wifi_udids.insert("A".into());
         g.connected = vec![other.clone()];
-        assert_eq!(d.next_connection(&mut g, now), Next::Waiting);
+        assert!(matches!(d.round_target_at(&mut g, now).await, crate::claim::Round::Waiting));
         // Another phone is on USB throughout.
-        assert_eq!(d.next_connection(&mut g, now + d.cfg.wifi_handoff), Next::Online(other.clone()));
+        g.infos.entry("A".into()).or_default().take(dev("A", "phone"));
+        g.infos.entry("B".into()).or_default().take(dev("B", "tablet"));
+        assert!(
+            matches!(d.round_target_at(&mut g, now + d.cfg.wifi_handoff).await, crate::claim::Round::Device(ep) if ep == other)
+        );
+        g.device = Some(Device::from_endpoint(&usb));
         g.connected.push(wifi.clone());
-        assert_eq!(d.next_connection(&mut g, now), Next::Online(wifi.clone()));
+        assert!(matches!(d.round_target_at(&mut g, now).await, crate::claim::Round::Device(ep) if ep == wifi));
         g.device = Some(Device::from_endpoint(&wifi));
         g.missing = None;
         g.connected = vec![other.clone(), usb.clone()];
-        assert_eq!(d.next_connection(&mut g, now), Next::Online(usb));
+        assert!(matches!(d.round_target_at(&mut g, now).await, crate::claim::Round::Device(ep) if ep == usb));
         g.connected = vec![other];
-        assert_eq!(d.next_connection(&mut g, now), Next::Waiting);
-        assert_eq!(d.next_connection(&mut g, now + crate::core::TICK * 3), Next::Offline);
+        assert!(matches!(d.round_target_at(&mut g, now).await, crate::claim::Round::Waiting));
+        assert!(matches!(d.round_target_at(&mut g, now + crate::core::TICK * 3).await, crate::claim::Round::Offline));
         d.offline(&mut g).await;
-        assert_eq!(d.next_connection(&mut g, now + crate::core::TICK * 4), Next::Offline);
+        assert!(matches!(d.round_target_at(&mut g, now + crate::core::TICK * 4).await, crate::claim::Round::Offline));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

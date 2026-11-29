@@ -133,6 +133,8 @@ impl Flow {
     }
 
     fn ack(&mut self, bytes: u64, now: Instant) {
+        // the page can't have read what wasn't sent; anything past it is a broken or hostile report
+        let bytes = bytes.min(self.sent);
         self.reports = true;
         self.heard = Some(now);
         if bytes > self.acked {
@@ -188,7 +190,7 @@ impl Flow {
             return true;
         }
         let rate = self.rates.iter().map(|(_, r)| *r).fold(0.0, f64::max);
-        rate > 0.0 && (self.sent - self.acked) as f64 > rate * allowed.as_secs_f64()
+        rate > 0.0 && self.sent.saturating_sub(self.acked) as f64 > rate * allowed.as_secs_f64()
     }
 }
 
@@ -369,7 +371,7 @@ fn start(enc: &Encoders, size: (u32, u32), qp: u8) -> Option<ffmpeg::Session> {
 /// is followed right away by the next boundary and the next part's headers: Chrome shows a part only once it has
 /// those (seen on Chrome 14x), and on a still screen no next frame would come. So the parts carry no
 /// `Content-Length` (the next one isn't known yet); browsers cut at the boundary anyway. The HTTP response head is
-/// written here
+/// the server's (`multipart/x-mixed-replace; boundary=ictl`)
 pub async fn serve_mjpeg(src: hub::Subscription, client: impl AsyncRead + AsyncWrite + Unpin, idle: Duration) {
     let rx = src.frames.clone();
     let _src = src;
@@ -386,12 +388,9 @@ async fn write_mjpeg(
     idle: Duration,
 ) {
     const NEXT: &[u8] = b"\r\n--ictl\r\nContent-Type: image/jpeg\r\n\r\n";
-    let head =
-        b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=ictl\r\nCache-Control: no-store\r\n\
-                 X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
-    // the first part's boundary and headers, without the line break that ends a part
-    let header = [head.as_slice(), &NEXT[2..]].concat();
-    if !write_with_progress(&mut client, &header, idle).await {
+    // the first part's boundary and headers, without the line break that ends a part (the response head is the
+    // server's: `multipart/x-mixed-replace; boundary=ictl`)
+    if !write_with_progress(&mut client, &NEXT[2..], idle).await {
         return;
     }
     while rx.changed().await.is_ok() {
@@ -503,6 +502,19 @@ mod tests {
 
     /// A page that confirms in time is never behind; one whose confirmations stop coming is, once the oldest
     /// unconfirmed message is older than the usual round trip plus the slack
+    /// A report of more than was sent (a broken or hostile page) counts as all of it, instead of wrapping the
+    /// bytes on the way around (a panic in a debug build, a frozen picture in a release one)
+    #[test]
+    fn a_report_beyond_what_was_sent_is_taken_as_all_of_it() {
+        let t0 = Instant::now();
+        let mut f = Flow::default();
+        f.sent(100, t0);
+        f.ack(u64::MAX, t0 + Duration::from_millis(10));
+        assert_eq!(f.acked, 100);
+        f.sent(100, t0 + Duration::from_millis(20));
+        assert!(!f.behind(t0 + Duration::from_millis(30)));
+    }
+
     #[test]
     fn behind_means_late_beyond_the_usual_round_trip() {
         let t0 = Instant::now();

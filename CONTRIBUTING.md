@@ -23,8 +23,10 @@ python3 tests/terminal.py --binary target/debug/iphone-control --test-dir target
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 # the control page's tests (Node 22, no packages): the page is apps/iphone-control/web/, put together by build.rs
 node --test tests/viewer/*.test.mjs
+# headless Chrome / Chromium CDP smoke test (Node 22, no packages; isolated temp dir & mock daemon, no device touched)
+node tests/viewer/smoke.mjs --binary target/debug/iphone-control
 # vendor/ is upstream code and isn't formatted; check only this repository's packages:
-for p in ictl-ax ictl-l10n ictl-webinspector ictl-device ictl-wda ictl-sign ictl-unlock ictl-daemon ictl-mcp ictl-protocol iphone-control; do cargo fmt -p $p -- --check; done
+for p in ictl-ax ictl-ui ictl-l10n ictl-webinspector ictl-device ictl-wda ictl-sign ictl-unlock ictl-daemon ictl-mcp ictl-protocol iphone-control; do cargo fmt -p $p -- --check; done
 ```
 
 Or, without Rust installed:
@@ -36,7 +38,7 @@ docker run --rm -v "$PWD":/src -w /src rust:1-trixie sh -c \
 
 Behind a firewall add `--network host -e HTTP_PROXY -e HTTPS_PROXY` (`idevice` is a git dependency). `cargo test -p <one crate>` can fail to compile `plume_store` because of feature unification; test the whole workspace instead.
 
-The pure logic — element-tree parsing, occlusion, the auto-unlock rules (against a fake WebDriverAgent), the daemon state machine, MCP argument handling — is covered by unit tests. Real iOS 27 element trees used as fixtures are in [crates/ictl-wda/tests/fixtures](crates/ictl-wda/tests/fixtures).
+The pure logic — element-tree parsing, occlusion, the auto-unlock rules (against a fake WebDriverAgent), the daemon state machine, MCP argument handling — is covered by unit tests. Real iOS 27 element trees used as fixtures are in [crates/ictl-ui/tests/fixtures](crates/ictl-ui/tests/fixtures).
 
 ## Testing on a real phone
 

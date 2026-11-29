@@ -40,19 +40,23 @@ pub(super) struct WifiProbe {
     mount_ddi: Option<PathBuf>,
 }
 
-pub(super) async fn run(args: WifiProbe, screen: ScreenSize) -> anyhow::Result<()> {
+pub(super) async fn run(args: WifiProbe, screen: ScreenSize, pinned: Option<&str>) -> anyhow::Result<()> {
     let link = args.link.map(|l| match l {
         ProbeLink::Usb => Link::Usb,
         ProbeLink::Wifi => Link::Wifi,
     });
     anyhow::ensure!(args.set_enabled.is_none() || link == Some(Link::Usb), "--set-enabled requires --link usb");
     anyhow::ensure!(!args.device_mtu || link == Some(Link::Wifi), "--device-mtu requires --link wifi");
-    let endpoints = watch_endpoints(args.udid.as_deref(), Duration::from_secs(args.watch_secs)).await?;
+    if let (Some(pinned), Some(requested)) = (pinned, &args.udid) {
+        anyhow::ensure!(pinned.eq_ignore_ascii_case(requested), "This instance is pinned to {pinned}");
+    }
+    let endpoints = watch_endpoints(args.udid.as_deref().or(pinned), Duration::from_secs(args.watch_secs)).await?;
     let Some(link) = link else { return Ok(()) };
     let endpoint = endpoints
         .iter()
         .find(|e| e.link == link)
         .ok_or_else(|| anyhow::anyhow!("Requested {link} endpoint is absent"))?;
+    let _lease = super::claim_debug_device(&endpoint.udid)?;
     let device = Device::from_endpoint(endpoint);
     anyhow::ensure!(device.paired().await?, "No pairing record for this device");
     let started = Instant::now();

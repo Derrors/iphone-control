@@ -1,4 +1,4 @@
-//! The phone's own screen video for the control page ([`protocol::Request::ScreenStream`]).
+//! The phone's own screen video for the control page ([`crate::protocol::Request::ScreenStream`]).
 //!
 //! The CoreDevice screen media stream (iOS 27 and later) is the phone's hardware-encoded HEVC at about 60 frames a
 //! second and its native size. The HID session already owns it (HID events need it); here it is handed on:
@@ -24,7 +24,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ictl_device::{Rotation, Tunnel};
+use ictl_device::Tunnel;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::broadcast::error::RecvError;
@@ -43,15 +43,6 @@ const REOPEN_AFTER: Duration = Duration::from_millis(200);
 /// it is done, so a page waits for it once however often the session closes meanwhile
 const REOPEN_TRIES: u32 = 10;
 
-fn degrees(r: Rotation) -> u32 {
-    match r {
-        Rotation::Portrait => 0,
-        Rotation::TopToRight => 90,
-        Rotation::UpsideDown => 180,
-        Rotation::TopToLeft => 270,
-    }
-}
-
 /// One watching page: counted while it lives, so the HID session isn't closed under it. The flag: in low-bandwidth
 /// mode (`Inner::low_bandwidth_viewers`)
 struct Viewer(Arc<Daemon>, bool);
@@ -59,7 +50,10 @@ struct Viewer(Arc<Daemon>, bool);
 impl Drop for Viewer {
     fn drop(&mut self) {
         let (d, low) = (self.0.clone(), self.1);
-        tokio::spawn(async move {
+        // on the daemon's LocalSet like the connection it ends (`screen_stream`, the only place a Viewer is made): a task
+        // of the runtime's own outlived the LocalSet when the daemon stopped, and could close the HID session again
+        // after `Daemon::shutdown`
+        tokio::task::spawn_local(async move {
             let mut g = d.inner.lock().await;
             g.screen_viewers = g.screen_viewers.saturating_sub(1);
             if low {
@@ -95,7 +89,7 @@ async fn page_gone(reader: &mut tokio::io::BufReader<OwnedReadHalf>) {
 }
 
 impl Daemon {
-    /// Serves one [`protocol::Request::ScreenStream`] connection until either side closes it
+    /// Serves one [`crate::protocol::Request::ScreenStream`] connection until either side closes it
     pub(crate) async fn screen_stream(
         self: &Arc<Self>,
         mut reader: tokio::io::BufReader<OwnedReadHalf>,
@@ -103,7 +97,12 @@ impl Daemon {
         expect_udid: Option<String>,
         low_bandwidth: bool,
     ) {
-        let (feed, viewer, attachment) = match self.screen_feed(expect_udid.as_deref(), low_bandwidth).await {
+        // held while the stream runs; a switch to another device ends it ([`crate::admission`])
+        let opened = match self.gate.admit(None) {
+            Ok(pass) => self.screen_feed(expect_udid.as_deref(), low_bandwidth).await.map(|f| (f, pass)),
+            Err(e) => Err(crate::error::Error::from(e)),
+        };
+        let ((feed, viewer, attachment), pass) = match opened {
             Ok(f) => f,
             Err(e) => {
                 let mut line = serde_json::to_string(&Response::error(e)).unwrap_or_default();
@@ -134,6 +133,8 @@ impl Daemon {
         self.sample_rotation();
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         let mut buf = [0u8; 64];
+        let revoked = pass.revoked();
+        tokio::pin!(revoked);
         loop {
             let out = tokio::select! {
                 r = frames.recv() => match r {
@@ -171,16 +172,19 @@ impl Daemon {
                         if reopened > REOPEN_TRIES {
                             return;
                         }
-                        let Some((f, sub)) = self.reopen_feed(&mut reader, expect_udid.as_deref(), low_bandwidth, attachment).await
-                        else {
-                            return;
+                        let reopened = tokio::select! {
+                            r = self.reopen_feed(&mut reader, expect_udid.as_deref(), low_bandwidth, attachment) => r,
+                            () = &mut revoked => None,
                         };
+                        let Some((f, sub)) = reopened else { return };
                         (feed, frames) = (f, sub);
                         need_key = true;
                         feed.request_keyframe();
                         continue;
                     }
                 },
+                // switching devices: the page connects again, to the new one
+                () = &mut revoked => return,
                 r = reader.read(&mut buf) => match r {
                     Ok(0) | Err(_) => return,
                     Ok(n) => {
@@ -210,8 +214,11 @@ impl Daemon {
                     ScreenMsg::Info.frame(serde_json::json!({ "rotation": r }).to_string().as_bytes())
                 }
             };
-            if w.write_all(&out).await.is_err() {
-                return;
+            // A page that stopped reading must release its device lease even with a full socket.
+            tokio::select! {
+                biased;
+                () = &mut revoked => return,
+                written = w.write_all(&out) => if written.is_err() { return },
             }
         }
     }
@@ -256,7 +263,7 @@ impl Daemon {
         if changed {
             self.publish(&g);
         }
-        rotation.map(degrees)
+        rotation.map(|r| u32::from(r.degrees()))
     }
 
     /// The next media stream after the last one closed under a watching page (see the module docs): taken once the
@@ -358,15 +365,7 @@ impl Daemon {
 mod tests {
     use super::*;
     use crate::core::{DisplayGeometry, tests::test_daemon};
-    use ictl_device::ScreenSize;
-
-    #[test]
-    fn rotation_degrees() {
-        assert_eq!(
-            [Rotation::Portrait, Rotation::TopToRight, Rotation::UpsideDown, Rotation::TopToLeft].map(degrees),
-            [0, 90, 180, 270]
-        );
-    }
+    use ictl_device::{Rotation, ScreenSize};
 
     /// One sampler however many pages watch; it stops once none does, and the next page starts it again
     #[tokio::test]

@@ -1,30 +1,40 @@
 //! 守护进程：唯一持有设备的进程。替代 toolkit 的 supervisor.sh + 重签定时器 + notify.sh。
 //!
-//! - 状态机（[`machine::DeviceState`]，docs/architecture.md §3）每 10 秒推进一次（[`supervise`]）
+//! - 状态机（[`machine::DeviceState`]，docs/architecture.md §3）每 10 秒巡检一次（`supervise`），并经 `usbmuxd` `Listen` 事件流在 USB 插拔时立即唤醒（`watch`）
 //! - usbmuxd 用系统的（macOS 自带，Linux 是 usbmuxd 包，插上手机时由 udev 拉起）
 //! - 控制接口：Unix socket，每行一个 JSON（[`protocol`]），MCP 和 CLI 都通过它访问设备
 //! - 并发模型见 [`core`]
 //! - AI 任务（谁能在任务进行中操作手机）见 [`tasks`]
 
+mod admission;
+mod adopt;
+mod claim;
 pub mod config;
 pub mod core;
 pub mod detached;
 pub mod devices;
 mod devtools;
 mod doctor;
+pub mod envfmt;
 pub mod error;
 pub mod eventlog;
+mod forward;
 mod hidmark;
 pub mod imaging;
+pub mod instance;
+pub mod lease;
 pub mod machine;
 pub mod maintenance;
 mod mjpeg;
 pub mod notify;
 pub mod procs;
 mod screen;
+mod setup;
 mod supervise;
+mod switch;
 pub mod tasks;
 mod tools;
+mod watch;
 mod watchdog;
 mod wda_pkg;
 mod web;
@@ -47,11 +57,26 @@ const MAX_REQUEST_LINE: u64 = 1024 * 1024;
 
 /// 运行守护进程直到收到 SIGTERM / SIGINT
 pub async fn run(cfg: Config) -> anyhow::Result<()> {
+    cfg.check_instance()?;
+    // a named instance's lifecycle lock (in the data root, where --purge doesn't reach), held for as long as it runs;
+    // then its registration read again: `instance remove` holds the lock while it removes it
+    let _named = match &cfg.instance {
+        Some(name) => Some(instance_lock(&cfg.root, name, INSTANCE_WAIT).await?),
+        None => None,
+    };
+    cfg.check_still_registered()?;
     cfg.prepare_dirs()?;
     let socket = cfg.socket.clone();
-    if let Some(dir) = socket.parent() {
-        std::fs::create_dir_all(dir)?;
+    if let Some(dir) = socket.parent()
+        && !dir.exists()
+    {
+        // made here: this user's alone (a directory that was there, such as /tmp, is left as it is)
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     }
+    // one daemon per socket, for as long as it runs: two started at once both found no one answering and bound in
+    // turn, the second taking the socket from the first
+    let _instance = single_instance(&socket, INSTANCE_WAIT).await?;
     // 已有守护进程在用这个 socket 就退出：两个守护进程会争 usbmuxd、WDA 和 HID
     if tokio::net::UnixStream::connect(&socket).await.is_ok() {
         bail!(
@@ -60,7 +85,11 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         );
     }
     let _ = std::fs::remove_file(&socket);
-    let listener = tokio::net::UnixListener::bind(&socket)?;
+    // created 0600 from the start (the umask for the bind alone): set afterwards, others could connect in between
+    let old = unsafe { libc::umask(0o077) };
+    let bound = tokio::net::UnixListener::bind(&socket);
+    unsafe { libc::umask(old) };
+    let listener = bound?;
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
@@ -74,26 +103,120 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     r
 }
 
+/// How long a starting daemon waits for the one before it to let go of the socket (it may still be stopping)
+const INSTANCE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The instance `name`'s lifecycle lock ([`instance::try_lock`]), waited for up to `wait` (another daemon of it may be
+/// stopping, or `instance remove` at work)
+async fn instance_lock(root: &std::path::Path, name: &str, wait: std::time::Duration) -> anyhow::Result<std::fs::File> {
+    let deadline = Instant::now() + wait;
+    loop {
+        if let Some(f) = instance::try_lock(root, name)? {
+            return Ok(f);
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "{}",
+                ictl_l10n::trf!(
+                    "实例 {name} 已经有守护进程在运行（或正在被移除）",
+                    "The instance {name} has a daemon running already (or is being removed)"
+                )
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// The lock beside `socket` (`ctl.lock`) a daemon holds for as long as it runs, if none does now: whoever holds it
+/// knows no daemon serves that socket (`instance remove` deletes an instance only while holding it). Never waits
+pub fn try_lifecycle_lock(socket: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(socket.with_extension("lock"))
+    {
+        Ok(f) => f,
+        // never started: nothing runs there; the lock made now keeps one from starting meanwhile
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            use std::os::unix::fs::DirBuilderExt;
+            if let Some(dir) = socket.parent() {
+                std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+            }
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(socket.with_extension("lock"))?
+        }
+        Err(e) => return Err(e),
+    };
+    // SAFETY: a valid descriptor, owned by `file` for as long as the lock is held
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(file));
+    }
+    let e = std::io::Error::last_os_error();
+    if e.kind() == std::io::ErrorKind::WouldBlock { Ok(None) } else { Err(e) }
+}
+
+/// The lock beside the socket (`ctl.lock`), held while the daemon runs; waits up to `wait` for another daemon that is
+/// stopping, and gives up at once when one answers on the socket
+async fn single_instance(socket: &std::path::Path, wait: std::time::Duration) -> anyhow::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = socket.with_extension("lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)?;
+    let deadline = Instant::now() + wait;
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(file);
+        }
+        // held by another daemon (or interrupted): wait for it below. Anything else (a file system without flock)
+        // won't change by waiting, and isn't another daemon
+        let e = std::io::Error::last_os_error();
+        if !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) {
+            return Err(anyhow::Error::new(e).context(path.display().to_string()));
+        }
+        let running =
+            || ictl_l10n::trf!("已经有守护进程在运行（{}）", "A daemon is already running ({})", socket.display());
+        if tokio::net::UnixStream::connect(socket).await.is_ok() || Instant::now() >= deadline {
+            bail!("{}", running());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// A supervision round asked for that couldn't take the device is asked for again this much later
+const RETRY_ROUND: std::time::Duration = std::time::Duration::from_millis(200);
+/// Clients served at once on the control socket; more wait in its queue
+const MAX_CONNECTIONS: usize = 256;
+
 async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Result<()> {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let daemon = Daemon::new(cfg);
     daemon.log.log(ictl_l10n::log_tr!("守护进程启动", "Daemon started"));
-    watchdog::spawn(daemon.heartbeat.clone(), daemon.log.clone());
+    log_removed_env_notices(&daemon.log, &protocol::env::active_removed());
+    let run_state = Arc::new(watchdog::RunState::new(daemon.cfg.run_state_file()));
+    if let Some(incident) = run_state.on_startup(daemon.cfg.notify.any()) {
+        report_abnormal_restart(&daemon, incident).await;
+    }
+    watchdog::spawn(daemon.heartbeat.clone(), daemon.log.clone(), run_state.clone());
+    let watcher = watch::spawn(daemon.wake.clone());
+    // the daily Apple ID session check, led by one instance for all (`supervise::session`)
+    let sessions = tokio::task::spawn_local(daemon.clone().lead_session_checks());
 
-    let wake = daemon.wake.clone();
-    let watcher = tokio::task::spawn_local(async move {
-        let mut backoff = std::time::Duration::from_secs(1);
-        loop {
-            if let Ok(mut events) = ictl_device::watch().await {
-                while events.next().await.is_ok() {
-                    wake.notify_one();
-                    backoff = std::time::Duration::from_secs(1);
-                }
-            }
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
-        }
-    });
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut tick = tokio::time::interval(core::TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // 每个连接一个任务；请求在任务里等设备锁，主循环本身从不阻塞，停止信号随时能处理
@@ -101,23 +224,47 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
     // the round running, and whether it was asked for (`Daemon::wake`)
     let mut ticking: Option<(JoinHandle<bool>, bool)> = None;
     // a round asked for while one was still running: it starts once that one is done. One asked for that couldn't
-    // run (a request held the device) is asked for again: a phone made ready in the background waited 10 s for the
-    // next round when switching back to it
+    // run (a request held the device) is asked for again shortly (`retry`): a phone made ready in the background
+    // waited 10 s for the next round when switching back to it
     let mut woken = false;
+    let mut retry: Option<tokio::time::Instant> = None;
     loop {
-        if let Some((h, asked)) = ticking.take_if(|(h, _)| h.is_finished()) {
-            let ran = h.await.unwrap_or(true);
-            woken |= asked && !ran;
-        }
         if woken && ticking.is_none() {
             woken = false;
+            // this round is the one asked for: should it not run either, it asks again when it ends
+            retry = None;
             ticking = Some((tokio::task::spawn_local(daemon.clone().tick()), true));
         }
         tokio::select! {
             biased;
             _ = term.recv() => break,
             _ = tokio::signal::ctrl_c() => break,
-            r = listener.accept() => match r {
+            // the round that runs ended: an asked-for one that couldn't take the device is asked for again
+            r = async { (&mut ticking.as_mut().expect("guarded").0).await }, if ticking.is_some() => {
+                let asked = ticking.take().is_some_and(|(_, asked)| asked);
+                match r.unwrap_or(true) {
+                    // a round that ran did what the one waiting to be retried would have
+                    true => retry = None,
+                    false if asked => retry = Some(tokio::time::Instant::now() + RETRY_ROUND),
+                    false => {}
+                }
+            }
+            // the rounds before new clients: a stream of short connections mustn't starve the supervision (and the
+            // watchdog's heartbeat it carries)
+            _ = tick.tick() => {
+                // 上一轮还没跑完（例如在重启 usbmuxd）就不叠加
+                if ticking.is_none() {
+                    ticking = Some((tokio::task::spawn_local(daemon.clone().tick()), false));
+                }
+            }
+            () = daemon.wake.notified() => woken = true,
+            () = tokio::time::sleep_until(retry.unwrap_or_else(tokio::time::Instant::now)), if retry.is_some() => {
+                retry = None;
+                woken = true;
+            }
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+            // at most MAX_CONNECTIONS clients at once: more wait in the socket's queue
+            r = listener.accept(), if conns.len() < MAX_CONNECTIONS => match r {
                 Ok((stream, _)) => {
                     conns.spawn_local(serve_conn(daemon.clone(), stream));
                 }
@@ -127,16 +274,6 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             },
-            Some(_) = conns.join_next(), if !conns.is_empty() => {}
-            _ = tick.tick() => {
-                // 上一轮还没跑完（例如在重启 usbmuxd）就不叠加
-                if ticking.as_ref().is_none_or(|(h, _)| h.is_finished()) {
-                    ticking = Some((tokio::task::spawn_local(daemon.clone().tick()), false));
-                }
-            }
-            () = daemon.wake.notified() => woken = true,
-            // waiting for the round that runs to end, before the one asked for
-            () = tokio::time::sleep(std::time::Duration::from_millis(200)), if woken => {}
         }
     }
     // stopping: new clients are refused at once (instead of waiting in the queue for a reply that never comes), and
@@ -144,9 +281,13 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
     let _ = std::fs::write(protocol::stopping_marker(&daemon.cfg.socket), b"");
     drop(listener);
     let _ = std::fs::remove_file(&daemon.cfg.socket);
-    // 先取消排队和执行中的请求、巡检（放掉设备锁），再停 HID 媒体流、runner、usbmuxd。
+    // 先取消事件监听、排队和执行中的请求、巡检（放掉设备锁），再停 HID 媒体流、runner、usbmuxd。
     // 自动解锁被打断时停用标记会留着（ictl-unlock），不会因此输错第二次
     watcher.abort();
+    let _ = watcher.await;
+    // a check under way keeps the leader's lock in its own thread until it ends
+    sessions.abort();
+    let _ = sessions.await;
     conns.abort_all();
     while conns.join_next().await.is_some() {}
     if let Some((t, _)) = ticking {
@@ -154,7 +295,35 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
         let _ = t.await;
     }
     daemon.shutdown().await;
+    run_state.mark_clean_shutdown();
     Ok(())
+}
+
+async fn report_abnormal_restart(daemon: &Daemon, incident: watchdog::AbnormalRestart) {
+    let pid = incident.previous_pid;
+    let recent = incident.recent;
+    let note = match incident.suppressed_by_cooldown {
+        Some(n) => ictl_l10n::log_trf!(
+            "；通知在冷却期内已跳过（累计抑制 {n} 次）",
+            "; notification suppressed during cooldown ({n} suppressed so far)"
+        ),
+        None => String::new(),
+    };
+    let line = match incident.reason {
+        notify::RestartReason::Watchdog { silent_secs } => ictl_l10n::log_trf!(
+            "检测到上次守护进程（pid {pid}）因卡死 {silent_secs} 秒由看门狗退出并已重启（近 1 小时异常重启 {recent} 次）{note}",
+            "Detected previous daemon (pid {pid}) exited by watchdog after {silent_secs} s with no progress and restarted ({recent} abnormal restart(s) in the last hour){note}"
+        ),
+        notify::RestartReason::Unexpected => ictl_l10n::log_trf!(
+            "检测到上次守护进程（pid {pid}）未正常关闭（崩溃、被终止或断电）并已重启（近 1 小时异常重启 {recent} 次）{note}",
+            "Detected previous daemon (pid {pid}) exited unexpectedly (crash, killed, or power loss) and restarted ({recent} abnormal restart(s) in the last hour){note}"
+        ),
+    };
+    daemon.log.log(&line);
+    if let Some(event) = incident.notify {
+        let mut g = daemon.inner.lock().await;
+        daemon.notify(&mut g, event);
+    }
 }
 
 async fn serve_conn(daemon: Arc<Daemon>, stream: tokio::net::UnixStream) {
@@ -188,6 +357,22 @@ async fn serve_conn(daemon: Arc<Daemon>, stream: tokio::net::UnixStream) {
                 (Ok((protocol::Request::ScreenStream, _, ctx, lang)), Ok(lease)) => {
                     drop(lease);
                     ictl_l10n::scope(lang, daemon.screen_stream(reader, w, ctx.expect_udid, ctx.low_bandwidth)).await;
+                    return;
+                }
+                // `wda-bridge`: one connection to WDA's port (`forward`)
+                (Ok((protocol::Request::WdaForward { udid }, _, ctx, lang)), Ok(lease)) => {
+                    drop(lease);
+                    if ctx.task.is_some() {
+                        let r = protocol::Response::error(ictl_l10n::tr!(
+                            "AI 任务不能开 WDA 桥接",
+                            "An AI task can't open a WDA bridge"
+                        ));
+                        let mut line = serde_json::to_string(&r).unwrap_or_default();
+                        line.push('\n');
+                        let _ = w.write_all(line.as_bytes()).await;
+                        return;
+                    }
+                    ictl_l10n::scope(lang, daemon.wda_forward(reader, w, &udid)).await;
                     return;
                 }
                 // the same for WDA's MJPEG picture (iOS 17-26)
@@ -278,6 +463,22 @@ fn parse_request(line: &[u8]) -> serde_json::Result<(protocol::Request, bool, co
     ))
 }
 
+/// A task being opened, counted while it is ([`core::Snapshot::task_opening`])
+struct Opening<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> Opening<'a> {
+    fn new(n: &'a std::sync::atomic::AtomicUsize) -> Self {
+        n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(n)
+    }
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Serves [`protocol::Request::TaskOpen`] (the connection is the task's lease) or [`protocol::Request::TaskEvents`]:
 /// one answer line, then the task's events, one JSON line each, until it ends or the client goes away
 async fn task_stream(
@@ -292,7 +493,30 @@ async fn task_stream(
         line.push('\n');
         w.write_all(line.as_bytes()).await.is_ok()
     }
+    // a task is opened with the selection latch held, from the check to the registration: a switch can't come in
+    // between and leave it bound to the device of before (docs/dev/multi-instance-plan.md 4.1)
+    let latch = matches!(req, protocol::Request::TaskOpen { .. }).then(|| daemon.select_latch.lock());
+    // counted before the update intent is looked at, until the task is listed (or refused): an update that wrote
+    // the intent waits for none being counted, then finds every task there is
+    let opening = matches!(req, protocol::Request::TaskOpen { .. }).then(|| Opening::new(&daemon.task_opening));
+    let held = match latch {
+        Some(l) => Some(l.await),
+        None => None,
+    };
+    // the bridges to WDA end before a task is registered: what goes through them is out of its reach
+    let bridges_closed = held.is_none() || daemon.forwards.end_all().await;
     let found = match req {
+        protocol::Request::TaskOpen { .. } if !bridges_closed => Err(ictl_l10n::tr!(
+            "WDA 桥接没有关掉，没有开任务；停掉 wda-bridge 再试",
+            "A WDA bridge didn't close, so no task was opened; stop wda-bridge and try again"
+        )
+        .into()),
+        protocol::Request::TaskOpen { .. } if daemon.gate.check_open().is_err() => Err(admission::switching().into()),
+        protocol::Request::TaskOpen { .. } if daemon.cfg.update_intent().exists() => Err(ictl_l10n::tr!(
+            "正在准备升级，现在不开新任务；升级完再试",
+            "An update is being prepared, so no new task is opened now; try again after it"
+        )
+        .into()),
         protocol::Request::TaskOpen { title, owner, apps } => match daemon.resolve_scope(&apps).await {
             Err(m) => Err(m),
             Ok(apps) => daemon.tasks.open(&title, &owner, daemon.controlled_udid().as_deref(), apps, peer).map(|t| {
@@ -312,6 +536,9 @@ async fn task_stream(
             .ok_or_else(|| ictl_l10n::tr!("没有这个任务", "No such task").into()),
         _ => Err("not a task stream".into()),
     };
+    // registered (or refused): the latch isn't held while the task runs
+    drop(held);
+    drop(opening);
     let (task, opened) = match found {
         Ok(f) => f,
         Err(m) => {
@@ -324,16 +551,24 @@ async fn task_stream(
         Some(o) => serde_json::to_string(o).unwrap_or_default(),
         None => "streaming".into(),
     };
-    let (log, mut rx, ended) = task.subscribe();
+    let sub = task.subscribe().await;
     let mut ok = send(&mut w, &protocol::Response::text(first)).await;
-    for e in &log {
+    for (_, e) in &sub.events {
         ok = ok && send(&mut w, e).await;
     }
-    if ok && !ended {
+    // Highest sequence number already covered by the initial snapshot (or sent live): deduplicates any overlap with
+    // `rx` and lets a lagged reader catch up by sequence number even after the task log hit its cap.
+    let mut last_seq = sub.snap_seq;
+    let mut rx = sub.rx;
+    if ok && !sub.ended {
         loop {
             tokio::select! {
                 e = rx.recv() => match e {
-                    Ok(e) => {
+                    Ok((seq, e)) => {
+                        if seq <= last_seq {
+                            continue;
+                        }
+                        last_seq = seq;
                         let done = e.event == "done";
                         if !send(&mut w, &e).await {
                             break;
@@ -342,7 +577,29 @@ async fn task_stream(
                             return;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    // fell behind and missed some, maybe `done` (then nothing more would come, and the connection would
+                    // stay open for good): re-read the log asynchronously and replay everything past `last_seq`
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let again = task.subscribe().await;
+                        for (seq, e) in &again.events {
+                            if *seq <= last_seq {
+                                continue;
+                            }
+                            last_seq = *seq;
+                            if !send(&mut w, e).await {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        last_seq = last_seq.max(again.snap_seq);
+                        rx = again.rx;
+                        if !ok {
+                            break;
+                        }
+                        if again.ended {
+                            return;
+                        }
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 },
                 () = wait_closed(&mut reader) => break,
@@ -360,6 +617,21 @@ async fn task_stream(
     }
 }
 
+/// Log gentle startup notices when removed environment variables are still set to non-empty values.
+fn log_removed_env_notices(log: &eventlog::EventLog, removed: &[&protocol::env::RemovedVar]) {
+    for v in removed {
+        let msg = ictl_l10n::in_own_lang(|| {
+            ictl_l10n::trf!(
+                "忽略已移除的配置项 {}（{}），可从 ~/.config/iphone-control/env 或环境中移除",
+                "Ignoring removed setting {} ({}); you can remove it from ~/.config/iphone-control/env or your environment",
+                v.name,
+                v.reason()
+            )
+        });
+        log.log(&msg);
+    }
+}
+
 /// 等到调用方关掉连接（读到 EOF 或出错）。带 cancel_on_close 的客户端一个连接只发一个请求，之后不会再写
 async fn wait_closed<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) {
     let mut buf = [0u8; 64];
@@ -373,6 +645,68 @@ mod tests {
     use super::*;
 
     /// The whole way through the socket: a task opened by a client holds the phone until its connection closes
+    /// `PinCurrent` reaches the daemon whole over its socket: its device isn't `expect_udid`, which every request's
+    /// options take off before the request is read (docs/dev/multi-instance-plan.md 4.4)
+    #[tokio::test]
+    async fn pin_current_keeps_its_device_over_the_socket() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (d, dir) = core::tests::test_daemon("pin-socket");
+                let socket = dir.join("ctl.sock");
+                let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+                let daemon = d.clone();
+                tokio::task::spawn_local(async move {
+                    while let Ok((s, _)) = listener.accept().await {
+                        tokio::task::spawn_local(serve_conn(daemon.clone(), s));
+                    }
+                });
+                let req = protocol::Request::PinCurrent {
+                    udid: "00008150-000C".into(),
+                    expect_token: d.selection_token(),
+                };
+                let line = serde_json::to_string(&req).unwrap();
+                assert!(line.contains(r#""udid":"00008150-000C""#) && !line.contains("expect_udid"), "{line}");
+                let r = protocol::call(&socket, &req, None).await.unwrap();
+                // read whole: refused for the device (none controlled here), not for a field gone missing
+                assert!(
+                    matches!(&r, protocol::Response::Error { message, .. } if message.contains("00008150-000C") && !message.contains("missing field")),
+                    "{r:?}"
+                );
+                std::fs::remove_dir_all(dir).unwrap();
+            })
+            .await;
+    }
+
+    /// While an update is being prepared (its intent written) no task is opened; the count of tasks being opened is
+    /// back to none either way, and once the intent goes a task opens again (docs/dev/multi-instance-plan.md 5.3)
+    #[tokio::test]
+    async fn no_task_opens_while_an_update_is_prepared() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (d, dir) = core::tests::test_daemon("update-intent");
+                d.fake_controlled("00008150-000B");
+                let socket = dir.join("ctl.sock");
+                let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+                let daemon = d.clone();
+                tokio::task::spawn_local(async move {
+                    while let Ok((s, _)) = listener.accept().await {
+                        tokio::task::spawn_local(serve_conn(daemon.clone(), s));
+                    }
+                });
+                std::fs::write(d.cfg.update_intent(), b"9.9.9").unwrap();
+                let Err(e) = protocol::open_task(&socket, "看看设置", "test", &[]).await else { panic!("opened") };
+                assert!(e.contains("升级") || e.contains("update"), "{e}");
+                assert_eq!(d.task_opening.load(std::sync::atomic::Ordering::SeqCst), 0);
+                std::fs::remove_file(d.cfg.update_intent()).unwrap();
+                let (_opened, _events) = protocol::open_task(&socket, "看看设置", "test", &[]).await.unwrap();
+                assert_eq!(d.task_opening.load(std::sync::atomic::Ordering::SeqCst), 0, "listed: no longer counted");
+                std::fs::remove_dir_all(dir).unwrap();
+            })
+            .await;
+    }
+
     #[tokio::test]
     async fn an_opened_task_holds_the_phone_until_its_lease_goes() {
         use protocol::{Request, Response};
@@ -437,6 +771,151 @@ mod tests {
             .await;
     }
 
+    /// A follower that falls behind (its socket full while thousands of events go by) still gets every event and
+    /// `done`: before, the missed `done` left it open for good
+    #[tokio::test]
+    async fn a_follower_that_fell_behind_catches_up_and_ends() {
+        use tokio::io::AsyncBufReadExt;
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (d, dir) = core::tests::test_daemon("lagged");
+                let t = d.tasks.open("x", "test", Some("phone"), Vec::new(), None).unwrap();
+                let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+                let (r, w) = ours.into_split();
+                let (daemon, id) = (d.clone(), t.id.clone());
+                let follow = tokio::task::spawn_local(async move {
+                    task_stream(&daemon, BufReader::new(r), w, protocol::Request::TaskEvents { id }, None).await
+                });
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                // more than the channel holds, while nobody reads the socket
+                for _ in 0..3000 {
+                    t.control_as_user("pause").unwrap();
+                    t.control_as_user("resume").unwrap();
+                }
+                t.end(tasks::End::Cancelled, "stopped");
+                let mut lines = tokio::io::BufReader::new(theirs).lines();
+                let mut got = Vec::new();
+                while let Ok(Ok(Some(l))) =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line()).await
+                {
+                    got.push(l);
+                }
+                tokio::time::timeout(std::time::Duration::from_secs(5), follow)
+                    .await
+                    .expect("the stream ended")
+                    .unwrap();
+                let sub = t.subscribe().await;
+                assert_eq!(got.len(), 1 + sub.events.len(), "the answer line, then every event once");
+                assert!(got.last().unwrap().contains("\"done\""), "{}", got.last().unwrap());
+                std::fs::remove_dir_all(dir).unwrap();
+            })
+            .await;
+    }
+
+    /// Even when a task's log hits its cap and a slow follower lags past the broadcast buffer after already receiving
+    /// live events beyond the persisted prefix, the follower still receives `done` (never skipped by length) and ends.
+    #[tokio::test]
+    async fn a_capped_lagged_follower_still_receives_done_and_ends() {
+        use tokio::io::AsyncBufReadExt;
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (d, dir) = core::tests::test_daemon("lagged-capped");
+                let t = d.tasks.open("x", "test", Some("phone"), Vec::new(), None).unwrap();
+                t.set_log_limits(20, 16 * 1024 * 1024);
+                let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+                let (r, w) = ours.into_split();
+                let (daemon, id) = (d.clone(), t.id.clone());
+                let follow = tokio::task::spawn_local(async move {
+                    task_stream(&daemon, BufReader::new(r), w, protocol::Request::TaskEvents { id }, None).await
+                });
+                let mut lines = tokio::io::BufReader::new(theirs).lines();
+                // Read the initial answer + `task` event + enough live events to move `last_seq` well past the cap.
+                let mut got = Vec::new();
+                got.push(lines.next_line().await.unwrap().unwrap());
+                got.push(lines.next_line().await.unwrap().unwrap());
+                for _ in 0..15 {
+                    t.control_as_user("pause").unwrap();
+                    t.control_as_user("resume").unwrap();
+                }
+                // 15 * 4 = 60 live events (> cap 20): read them so last_seq > 20 before lagging.
+                for _ in 0..60 {
+                    let l = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                    got.push(l);
+                }
+                // Now stop reading while emitting > broadcast capacity (4096) events and ending the task.
+                for _ in 0..1500 {
+                    t.control_as_user("pause").unwrap();
+                    t.control_as_user("resume").unwrap();
+                }
+                t.end(tasks::End::Cancelled, "stopped");
+                while let Ok(Ok(Some(l))) =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line()).await
+                {
+                    got.push(l);
+                }
+                tokio::time::timeout(std::time::Duration::from_secs(5), follow)
+                    .await
+                    .expect("the stream ended")
+                    .unwrap();
+                let done_count = got.iter().filter(|l| l.contains("\"event\":\"done\"")).count();
+                assert_eq!(done_count, 1, "done must arrive exactly once even after cap + lag");
+                assert!(got.last().unwrap().contains("\"done\""), "{}", got.last().unwrap());
+                // Persisted log stayed capped to 20 ordinary events + terminal `done`.
+                let sub = t.subscribe().await;
+                assert!(sub.ended);
+                assert_eq!(sub.events.len(), 21, "20 events up to cap + mandatory done");
+                assert_eq!(sub.events.last().unwrap().1.event, "done");
+                // Restart recovery reads the capped file and sees `cancelled`, not `interrupted`.
+                let reloaded = tasks::Tasks::load(Some(dir.join("tasks")));
+                let info = reloaded.infos().into_iter().find(|i| i.id == t.id).unwrap();
+                assert_eq!(info.state, "cancelled");
+                std::fs::remove_dir_all(dir).unwrap();
+            })
+            .await;
+    }
+
+    /// One daemon per socket: a second is refused while the first holds the lock, and gets it once that one is gone
+    #[tokio::test]
+    async fn only_one_daemon_holds_a_socket() {
+        let dir = std::env::temp_dir().join(format!("ictl-instance-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("ctl.sock");
+        let first = single_instance(&socket, std::time::Duration::ZERO).await.unwrap();
+        let e = single_instance(&socket, std::time::Duration::from_millis(300)).await.unwrap_err();
+        assert!(e.to_string().contains("running") || e.to_string().contains("运行"), "{e}");
+        drop(first);
+        assert!(single_instance(&socket, std::time::Duration::ZERO).await.is_ok(), "free again");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `Resign` names its device with the top-level `expect_udid` every request has (taken off before the request is
+    /// read, so a field of its own would always be empty): another device being controlled refuses it before anything
+    /// is registered or signed (docs/dev/multi-instance-plan.md 4.5)
+    #[tokio::test]
+    async fn a_resign_for_another_device_is_refused_before_signing() {
+        let (d, dir) = core::tests::test_daemon("resign-expect");
+        let usb = ictl_device::UsbDevice { udid: "00008130-00000000000000AA".into(), device_id: 1 };
+        d.inner.lock().await.device = Some(ictl_device::Device::from_usb(&usb));
+        let (req, _, ctx, _) =
+            parse_request(br#"{"op":"resign","force":true,"expect_udid":"00008020-00000000000000BB"}"#).unwrap();
+        assert_eq!(req, protocol::Request::Resign { force: true });
+        let r = d.handle(req, std::time::Instant::now(), ctx).await;
+        assert!(
+            matches!(&r, protocol::Response::Error { message, .. } if message.contains("00008020-00000000000000BB")),
+            "{r:?}"
+        );
+        assert!(!d.inner.lock().await.resigning, "never started");
+        let log = std::fs::read_to_string(dir.join("logs/daemon.log")).unwrap_or_default();
+        assert!(!log.contains("开始重签") && !log.contains("Re-signing started"), "{log}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn request_options_are_taken_out_before_parsing() {
         use ictl_l10n::Lang;
@@ -465,5 +944,81 @@ mod tests {
         let (_, _, _, lang) = parse_request(br#"{"op":"status","lang":"klingon"}"#).unwrap();
         assert_eq!(lang, Lang::Zh);
         assert!(parse_request(b"{").is_err());
+    }
+
+    /// End-to-end abnormal restart reporting: detects unexpected exit and watchdog exit across daemon restarts,
+    /// writes every incident to `daemon.log`, dispatches a notification once per cooldown, and suppresses storm repeats.
+    #[tokio::test]
+    async fn abnormal_restart_reports_to_log_and_throttles_notifications_across_restarts() {
+        let dir = std::env::temp_dir().join(format!("ictl-abnormal-restart-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        let make_daemon = || {
+            let mut cfg = Config::from_env(&dir);
+            cfg.notify = config::NotifyConfig::default();
+            Daemon::new(cfg)
+        };
+        let d1 = make_daemon();
+        let state_file = d1.cfg.run_state_file();
+        let base = 1_000_000u64;
+
+        // First start is clean and writes the live marker.
+        let rs1 = watchdog::RunState::new(state_file.clone());
+        assert!(rs1.on_startup_at(base, 1001, true).is_none());
+
+        // Daemon 1 vanishes without clean shutdown -> Daemon 2 starts and reports + notifies once.
+        let rs2 = watchdog::RunState::new(state_file.clone());
+        let inc1 = rs2.on_startup_at(base + 10, 1002, true).expect("unexpected exit detected");
+        report_abnormal_restart(&d1, inc1).await;
+        assert!(d1.inner.lock().await.dedup.was_sent("daemon"));
+
+        // Daemon 2 also crashes 5 s later -> Daemon 3 logs suppression and does not emit a second notification.
+        let d2 = make_daemon();
+        let rs3 = watchdog::RunState::new(state_file.clone());
+        let inc2 = rs3.on_startup_at(base + 15, 1003, true).expect("storm crash detected");
+        assert_eq!(inc2.suppressed_by_cooldown, Some(1));
+        assert!(inc2.notify.is_none());
+        report_abnormal_restart(&d2, inc2).await;
+        assert!(!d2.inner.lock().await.dedup.was_sent("daemon"));
+
+        // Watchdog triggers after cooldown expires -> Daemon 4 logs watchdog cause and dispatches summary alert.
+        let after_cd = base + 10 + watchdog::ALERT_COOLDOWN.as_secs();
+        assert!(rs3.mark_watchdog_exit_at(1003, 605, after_cd - 2));
+        let d3 = make_daemon();
+        let rs4 = watchdog::RunState::new(state_file);
+        let inc3 = rs4.on_startup_at(after_cd, 1004, true).expect("watchdog exit detected");
+        assert_eq!(inc3.reason, notify::RestartReason::Watchdog { silent_secs: 605 });
+        assert_eq!(
+            inc3.notify,
+            Some(notify::Event::DaemonRestarted {
+                reason: notify::RestartReason::Watchdog { silent_secs: 605 },
+                recent: 3,
+                suppressed: 1,
+            })
+        );
+        report_abnormal_restart(&d3, inc3).await;
+        assert!(d3.inner.lock().await.dedup.was_sent("daemon"));
+
+        let log_text = std::fs::read_to_string(dir.join("logs/daemon.log")).unwrap();
+        assert!(log_text.contains("1001") && log_text.contains("605"), "{log_text}");
+        assert!(log_text.contains("抑制 1") || log_text.contains("1 suppressed"), "{log_text}");
+        let notify_lines = log_text.lines().filter(|l| l.contains("通知：") || l.contains("Notification:")).count();
+        assert_eq!(notify_lines, 2, "only the first crash and the post-cooldown watchdog summary notify:\n{log_text}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn daemon_startup_logs_removed_env_notices_without_failing() {
+        let dir = std::env::temp_dir().join(format!("ictl-removed-env-log-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("daemon.log");
+        let log = eventlog::EventLog::new(&dir);
+        log_removed_env_notices(&log, &[]);
+        assert!(!log_path.exists());
+        let first = &protocol::env::REMOVED[0];
+        log_removed_env_notices(&log, &[first]);
+        let content = std::fs::read_to_string(&log_path).unwrap();
+        assert!(content.contains(first.name), "{content}");
+        assert!(content.contains(first.reason_zh) || content.contains(first.reason_en), "{content}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

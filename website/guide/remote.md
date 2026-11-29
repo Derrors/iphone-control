@@ -2,6 +2,9 @@
 
 `iphone-control viewer` 是浏览器里的控制台：看实时画面、直接点按滑动输入、看设备面板，把任务交给本机的 Claude Code 或 Codex 执行，暂停、接管、确认它的每一步。这一页讲怎么打开它、怎么从局域网和别的机器用它，以及别的 agent 平台怎么接入。命令和参数的完整列表见[命令行](./cli)。
 
+![控制台、局域网 HTTPS 与跨主机任务拓扑：四种角色分别凭 operate 令牌、只读令牌、Bearer 令牌与 Task Token 接入控制台并由守护进程统一裁决](/diagrams/remote-topology-zh-light.svg){.light-only}
+![控制台、局域网 HTTPS 与跨主机任务拓扑：四种角色分别凭 operate 令牌、只读令牌、Bearer 令牌与 Task Token 接入控制台并由守护进程统一裁决](/diagrams/remote-topology-zh-dark.svg){.dark-only}
+
 ## 打开控制台
 
 ```bash
@@ -33,6 +36,14 @@ iphone-control viewer token remove 客厅电视            # 用它登录的浏�
 - 任务记录里写下是哪个令牌做的控制，比如 `viewer:小王`。
 - 增删、换令牌**马上生效**，不用重启控制台；被删或被换掉的令牌，用它登录的浏览器下一次请求就回到登录页，用它打开的画面、任务事件、`/mcp` 和任务租约 5 秒内断开。
 - 最后一个能操作的令牌不能删；要换掉它用 `show <名字> --new`。
+
+### 三种凭证权限对照
+
+| 凭证类型 | 看画面 / 状态 / 任务事件 | 点按 / 输入 / 切设备 | 开任务 / 暂停 / 审批 | 访问 `/mcp` | 触发自动解锁 |
+|---|---|---|---|---|---|
+| **操作令牌**（`owner` / 命名操作令牌） | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **只读令牌**（`--read-only`） | ✅ | ❌（403） | ❌（403） | ❌（403） | ❌ |
+| **任务口令**（`Iphone-Control-Task-Token`） | ❌ | 仅经 `/mcp` 为本任务操作 | ❌（仅允许 `/tasks/finish` 结束任务） | ✅（绑定本任务） | ✅（随本任务动作） |
 
 ## 局域网访问和 HTTPS
 
@@ -92,7 +103,7 @@ iphone-control task run --url https://<那台机器>:8200 --ca cert.pem -- <启�
 
 命令拿到任务口令、`IPHONE_CONTROL_URL` 和 `IPHONE_CONTROL_MCP_URL`，**拿不到登录令牌**。里面的 agent 照常配置 `iphone-control mcp` 就行：它看到 `IPHONE_CONTROL_URL` 会自动转接到那台机器、只带任务口令；也可以直接用 `$IPHONE_CONTROL_MCP_URL` 加请求头 `Iphone-Control-Task-Token` 走 HTTP。
 
-**执行和控制分开**：agent 只拿任务口令，只能为这个任务操作手机，不能暂停、继续、接管或批准自己的确认；这些由人在控制台上、或由平台用登录令牌来做。同一台机器上，agent 的进程（以及它启动的进程）发来的控制请求也会被拒绝。经 Unix socket 时按 `SO_PEERCRED` 认调用方进程，Linux 和 macOS 都生效；经 HTTP 控制台接口时，本机进程的识别目前只在 Linux 上有效（macOS 上只靠上面这条「只拿任务口令」的限制）。
+**执行和控制分开**：agent 只拿任务口令，只能为这个任务操作手机，不能暂停、继续、接管或批准自己的确认；这些由人在控制台上、或由平台用登录令牌来做。同一台机器上，agent 的进程（以及它启动的进程）发来的控制请求也会被拒绝，经 Unix socket（`SO_PEERCRED`）和经本机 HTTP 控制台接口（Linux 读 `/proc`，macOS 经 `libproc`）在 Linux 和 macOS 上都生效。
 
 **不装 iphone-control 的平台**直接调控制台的接口（都要登录令牌，除了标明的两个）：
 
@@ -117,5 +128,5 @@ iphone-control task run --url https://<那台机器>:8200 --ca cert.pem -- <启�
 ## 安全须知
 
 - 有能操作的令牌，就能看屏幕、操作手机、用本机登录的 Claude Code / Codex 执行任务：只发给你信任的人，泄露了马上 `viewer token show <名字> --new` 或 `remove`。给只需要看的人发只读令牌。
-- 同一个系统用户下，进程能读到彼此的文件：本机上的 agent 能读到令牌文件，但它的控制请求会按进程关系被拒绝（经 Unix socket 时 Linux 和 macOS 都能认出进程；经 HTTP 控制台接口时目前只在 Linux 上有效）。这不是严格的安全边界，要真正隔离，让 agent 换一个系统用户运行或放进沙箱。
+- 同一个系统用户下，进程能读到彼此的文件：本机上的 agent 能读到令牌文件，但它的控制请求会按进程关系被拒绝（经 Unix socket 和本机 HTTP 控制台接口在 Linux 和 macOS 上都能认出进程）。这不是严格的安全边界，要真正隔离，让 agent 换一个系统用户运行或放进沙箱。
 - 更多见[安全与隐私](./security)。

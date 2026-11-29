@@ -12,6 +12,7 @@ These go before the command, for example `iphone-control --socket /path/ctl.sock
 |---|---|---|
 | `--data-dir <dir>` | `ICTL_DATA_DIR` | Data directory; defaults in [Configuration](./configuration#directories-and-control-socket) |
 | `--socket <path>` | `ICTL_SOCKET` | The daemon's control socket; defaults in the same place |
+| `--instance <name>` | `IPHONE_CONTROL_INSTANCE` | Run for this named instance, see [Instances](./instances); a `--socket` on the command line wins over an instance named in the environment or the settings file |
 
 ## Running
 
@@ -19,7 +20,8 @@ These go before the command, for example `iphone-control --socket /path/ctl.sock
 |---|---|
 | `daemon` | The long-running daemon. Usually started by the background service; you can also run it in a terminal |
 | `mcp [--url <viewer> [--ca <PEM>]]` | MCP stdio server, started by the AI client. With `--url` (or `IPHONE_CONTROL_URL` set), a bridge to another machine's viewer `/mcp`: for a phone on that machine and a client that only starts a command. With a task's token (`IPHONE_CONTROL_TASK_TOKEN`) only that is sent, otherwise the login from `IPHONE_CONTROL_VIEWER_TOKEN`; a command under `task run --url` has these set, so a plain `iphone-control mcp` works there |
-| `mcp-config` | Prints the command that registers the MCP server with Claude Code, with a program path that stays the same across upgrades (Homebrew's `opt` link) |
+| `mcp-config` | Prints the command that registers the MCP server with Claude Code (`--socket <absolute path> mcp --local`; a named instance's server is `iphone-<name>`), with a program path that stays the same across upgrades (Homebrew's `opt` link) |
+| `mcp --local` | Only `--socket`: `IPHONE_CONTROL_URL`, `IPHONE_CONTROL_CA` and `IPHONE_CONTROL_INSTANCE` in the settings file or the environment are ignored |
 
 ## Shell completion
 
@@ -48,7 +50,7 @@ Run `iphone-control update` to check the publisher's latest stable release. It r
 
 | Installation | What `iphone-control update` does |
 | --- | --- |
-| Managed per-user service installed by the signed release script | Verifies the publisher's signature, installs the update, then restarts the service and checks its health; if the new version doesn't start within 60 seconds, the old one is put back. Close Viewer and other direct device clients first; an MCP server only counts while a tool call runs, so an idle one can stay open and its next call reaches the new daemon. If you pinned a version with `--version`, run `iphone-control update unpin` when you are ready to upgrade. |
+| Managed per-user service installed by the signed release script | Verifies the publisher's signature, installs the update, then restarts the service and checks its health; if the new version doesn't start within 60 seconds, the old one is put back. Let AI tasks finish and close direct device clients you started by hand in a terminal (`viewer`, `wda-bridge`) first; a Viewer running as a background service is stopped for the upgrade and started again afterwards; an MCP server only counts while a tool call runs, so an idle one can stay open and its next call reaches the new daemon. If you pinned a version with `--version`, run `iphone-control update unpin` when you are ready to upgrade. |
 | Homebrew | Runs the Homebrew upgrade through the tap bound to this installation. The tap determines which version is available. A running `brew services` service is restarted afterwards. |
 | Debian / Ubuntu package | Downloads the matching `.deb` for the target version and host architecture from the same publisher, checks the publisher's signature for it, then installs it with apt through `sudo` (asks for your password). The package's systemd user service is restarted afterwards if it was running. A package held with `apt-mark hold` isn't upgraded; release it with `sudo apt-mark unhold iphone-control` first. |
 | Source builds, script installs without a managed service, or unrecognized installations | Shows instructions for a manual upgrade. A development build without a publisher displays guidance locally. |
@@ -61,7 +63,7 @@ Viewer needs a login token (see `viewer` below). Anyone with a token, a read-onl
 
 Managed services check in the background by default. `update apply` installs without asking (managed services), and `update recover` finishes an interrupted replacement. There is no command to go back to the previous version: to run an older one, uninstall with the release's install script and `--uninstall` (settings and device data are kept), then install that version with `--version vX.Y.Z`. If you currently run the 0.2.2 CLI, use `iphone-control update check` and follow the command it shows to upgrade to a version with the new `iphone-control update` command.
 
-Run `iphone-control update policy auto-patch` to opt in to installing compatible patches when idle. Viewer and direct device clients (including paused tasks) must exit before the service can restart; an idle MCP server doesn't hold it up, a tool call under way is waited for. If the new daemon fails its health checks the updater restores the old executable and holds the failed version for an explicit retry. `update policy notify` checks without installing; `update policy manual` removes the scheduled job.
+Run `iphone-control update policy auto-patch` to opt in to installing compatible patches when idle. Nothing is installed while an AI task is under way (a paused one counts), and direct device clients started by hand (`viewer`, `wda-bridge`) must exit before the service can restart; a Viewer running as a background service is stopped and started again for it; an idle MCP server doesn't hold it up, a tool call under way is waited for. If the new daemon fails its health checks the updater restores the old executable and holds the failed version for an explicit retry. `update policy notify` checks without installing; `update policy manual` removes the scheduled job.
 
 If the new executable cannot start, invoke `<prefix>/bin/.iphone-control-update/recovery update recover` directly. For a custom socket, add `--socket <path>` before `update`.
 
@@ -102,6 +104,7 @@ Cancellation preserves saved settings and discards unsaved changes. In the full 
 | Command | What it does |
 |---|---|
 | `status` | State, phone, how the device was chosen, time left on the profile, auto-unlock, notifications, recent log |
+| `status --all` | Every instance, one line each |
 | `doctor` | Layer-by-layer checks with a fix for each failure |
 
 ## Several devices
@@ -114,7 +117,12 @@ See [Several Devices](./multi-device).
 | `wifi` | Lists devices enabled for Wi-Fi control, including offline devices |
 | `wifi on [UDID or name]` | Enables control over the same Wi-Fi network. Connect the paired device over USB with Developer Mode enabled |
 | `wifi off [UDID or name]` | Revokes wireless access. Use the UDID when the phone is offline |
-| `select <UDID\|name\|auto>` | Control another device, remembered across restarts; `auto` goes back to automatic choice |
+| `select <UDID\|name\|auto>` | Control another device, remembered across restarts; `auto` goes back to automatic choice (not beside named instances) |
+| `instance add <name> --device <UDID>` | Add a named instance, see [Instances](./instances); `--port`, `--force`, `--yes`, `--resume` |
+| `instance list` | List the instances |
+| `instance remove <name> [--purge]` | Stop and remove a named instance |
+
+To enable Wi-Fi for a named instance’s device, run `iphone-control --instance ipad wifi on`. Run `iphone-control --instance ipad wifi` to list that instance’s grants.
 
 If the device disappears after unplugging, reconnect it over USB. In Finder, open the iPhone's General tab, select “Show this iPhone when on Wi-Fi” and click Apply. Check this option even if `doctor` reads `EnableWifiConnections=true` from the phone. Corporate and guest networks can assign devices on the same Wi-Fi name to different subnets. Retry on a shared subnet that allows devices to reach each other.
 
@@ -127,13 +135,13 @@ See [Auto-unlock](./auto-unlock). `--device` takes a UDID or name, and the devic
 | `passcode set [--device <device>]` | Save this device's passcode and turn auto-unlock on |
 | `passcode clear [--device <device>]` | Delete this device's passcode |
 | `passcode clear --all` | Delete every device's passcode |
-| `unlock-reset` | Turn auto-unlock back on after it was disabled. It doesn't check the passcode, so make sure it's right first |
+| `unlock-reset [--device <UDID>]` | Turn auto-unlock back on for this device after it was disabled (only the device that failed is). It doesn't check the passcode, so make sure it's right first |
 
 ## Other
 
 | Command | What it does |
 |---|---|
-| `notify-test [event]` | Send test notifications: one per event type, or one type (`resign`, `session`, `pin`, `pin-recovered`, `unlock`, `offline`, `online`) |
+| `notify-test [event]` | Send test notifications: one per event type, or one type (`resign`, `session`, `pin`, `pin-recovered`, `unlock`, `offline`, `online`, `cert`, `daemon`) |
 | `wda-bridge [--port <port>]` | Expose WDA on `127.0.0.1` (devices on WDA only) (default port 8100) for other tools. WDA has no authentication and every local user can reach it, so stop it when done |
 | `viewer [--port <port>] [--lan] [--lan-host <name>…] [--tls auto\|on\|off] [--tls-cert <PEM> --tls-key <PEM>] [--mcp on\|off]` | Control page in the browser, **behind a login**: every HTTP visit (from this machine too; one forwarded by frp or another reverse proxy looks just like it) needs the token, and `viewer token` shows it with links that log in; a browser stays logged in for 30 days, programs and MCP clients send `Authorization: Bearer <token>`. The same port also serves MCP over HTTP at `/mcp` (see [Connect an AI Client](./mcp-clients#connect-by-url-http); `--mcp off` turns it off). The page is at `http://127.0.0.1:8200/` (default port); with `--lan` also at `https://<this machine's address>:8200/` on the local network (same port; `http://` from the network is sent to `https://`). The certificate is a self-signed one made on this machine (kept in `viewer-tls/` in the data directory and reused), so the first time the browser warns that it isn't trusted: check that the SHA-256 fingerprint matches the one printed at startup or by `service status`, then go on. With a certificate of your own (`--tls-cert`/`--tls-key`: mkcert, `tailscale cert`…) there is no warning. With `--tls off` the network gets plain HTTP and the picture falls back to MJPEG (browsers only offer WebCodecs on localhost or HTTPS). The page is in English or Chinese (follows `IPHONE_CONTROL_LANG`, switchable on the page). **Screen:** the live picture works like a touchscreen: click to tap, drag to swipe, hold to long-press, scroll with the mouse wheel or trackpad, plus a text field and the hardware buttons. On iOS 27 and later the finger follows the pointer as it moves (over CoreDevice HID, which keeps the phone awake until 30 seconds after the last touch); older versions get the whole gesture on release. Everything goes through the daemon like an MCP call, so it queues with the agent and unlocks the phone first. On iOS 27 and later the picture is the phone's own video; otherwise it comes from WDA (none until WDA is ready), as H.264 or MJPEG; see [Picture](#viewer-picture) below. Touch is available when the frame matches the measured size and orientation. After rotating or switching devices, start a new gesture on the updated picture. Settings at the bottom of the sidebar controls the theme and text size. The picture has its own zoom controls, the − and + above it (pinching doesn't zoom, so a drag can't turn into one). **Device panel:** state and readiness checks, installed apps, on-screen elements. The page follows the device the daemon controls: switch on the page or anywhere else, and the picture and panels move over; see [Several Devices](./multi-device#control-page). **AI tasks:** type a task and a local agent carries it out (Claude Code or Codex, whichever is on `PATH`; picked on the page). Before it starts you can limit it to some apps with the App button next to the agent; in any other app each step waits for you. You can pause, take over and hand back, or stop it, and it asks on the page before paying, deleting or sending messages. The token is the key: keep it to yourself. See [Viewer and Remote Use](./remote) |
 | `viewer token [--new]` | Show the viewer's `owner` login token, links that log in on this machine and the local network, and the command to connect to its HTTP MCP; `--new` replaces it: browsers and MCP clients that used the old one need the new one. Tokens are kept in `viewer-tokens.json` in the data directory (0600); changes take effect at once, without restarting the viewer |
@@ -152,15 +160,17 @@ The `debug` subcommand for diagnostics isn't compiled by default; see the [contr
 
 ## The control page's picture {#viewer-picture}
 
-**iOS 27 and later**: the picture is the phone's own hardware-encoded video (the CoreDevice screen media stream, HEVC), about 60 frames a second at native resolution; nothing is encoded on this machine and WDA doesn't capture anything. It takes 150–600 KB/s while scrolling, and a little even on a still screen (about 15 KB/s on a white page, 250 KB/s on a busy one). When the screen turns, the page turns the picture with it within about 1–2 seconds. The browser has to decode HEVC: Chrome and Safari on a Mac can; Firefox and Chrome on most Linux machines can't and fall back to H.264 or MJPEG as below. While you watch, the phone doesn't auto-lock and the Dynamic Island shows it is being viewed; that ends 30 seconds after the page closes.
+![Control page live video automatic selection and fallback: iOS 27+ prefers phone hardware HEVC or on-demand H.264 transcode; iOS 17–26 encodes H.264 via macOS VideoToolbox or Linux ffmpeg; falls back to deduplicated MJPEG without an encoder](/diagrams/viewer-video-en-light.svg){.light-only}
+![Control page live video automatic selection and fallback: iOS 27+ prefers phone hardware HEVC or on-demand H.264 transcode; iOS 17–26 encodes H.264 via macOS VideoToolbox or Linux ffmpeg; falls back to deduplicated MJPEG without an encoder](/diagrams/viewer-video-en-dark.svg){.dark-only}
 
-**Below iOS 27, or a browser without HEVC**:
-On macOS, and on Linux with ffmpeg installed, the control page's picture is H.264; otherwise MJPEG. The phone's picture is encoded on this machine (on macOS by VideoToolbox, called by this program, no ffmpeg needed; on Linux by ffmpeg) and decoded in the browser with WebCodecs (the browser picks hardware decoding itself). For the same picture it is about 1/15 of MJPEG's traffic: next to nothing on a still screen and about 300–450 KB/s while scrolling, against 4–10 MB/s for MJPEG. The delay is within a frame of MJPEG's.
+| Video path | When used | Frame rate & bandwidth | Host CPU | Low-bandwidth mode |
+|---|---|---|---|---|
+| **HEVC iPhone** (phone hardware stream) | iOS 27+ and a browser with WebCodecs HEVC decoding (macOS Chrome / Safari) | ~60 fps native resolution; ~150–600 KB/s scrolling, ~15–250 KB/s still | Near zero | Lowers phone bitrate cap 6 → 2 Mbit/s (shared by all pages watching that phone; ~0.5 s picture reset on toggle) |
+| **HEVC → H.264 transcode** | iOS 27+ in a browser without HEVC (Firefox / most Linux Chrome) with ffmpeg installed | Smooth, low latency; one ffmpeg per page, up to **4 concurrent streams** per host (extras retry automatically) | Depends on encoder | Per-page only (raises QP to 26) |
+| **Host H.264** | iOS 17–26 (WDA), or forced encoder; macOS calls VideoToolbox directly (no ffmpeg), Linux uses ffmpeg | ~1/15 of MJPEG (near zero still, ~300–450 KB/s scrolling); within 1 frame of MJPEG latency | Minimal on GPU; higher on x264 | Per-page only (raises QP 20 → 26) |
+| **MJPEG fallback** (`/stream`) | Linux without ffmpeg, no working encoder, or older browser without WebCodecs | ~4–10 MB/s scrolling; skips duplicate still frames and sends only the newest frame on slow links | Minimal | Not applicable |
 
-- **Encoder:** `viewer` tries them in order when it starts, uses the first that works and says which in the terminal: NVENC on NVIDIA; VAAPI on AMD and Intel (the JPEG is decoded by the GPU too); QSV on Intel as well; V4L2 on ARM boards such as the Raspberry Pi; VideoToolbox on macOS (called directly, the JPEG decoded by the hardware too; with ffmpeg installed, its VideoToolbox is the fallback); otherwise x264 in software (uses the CPU). One that fails on the real picture is replaced by the next. On Linux the user must be in the `render` group to use the GPU; `doctor` checks it.
-- **Slow links:** the page tells viewer every 100 ms how much it has received. When the link can't keep up, fewer frames are encoded: the frame rate drops, but the picture doesn't fall further and further behind. On a 200 KB/s link, for example, the picture catches up about 0.6 s after scrolling stops.
-- **iOS 27 and later as H.264:** when the browser can't decode HEVC, ffmpeg on this machine turns the phone's video into H.264, one ffmpeg process per page. At most 4 pages watch this way at once; more show "Picture lost · retrying" until one of them closes.
-- **Falling back to MJPEG:** on Linux without ffmpeg, without a working encoder, or in a browser without WebCodecs (older ones), the page uses MJPEG. It no longer repeats the same frame while the screen is still, and on a slow link it only sends the newest frame.
-- **Low-bandwidth mode:** a switch in the control page's Settings, for use over the internet or a weak signal. About half the picture's traffic at the same frame rate; a still screen looks the same, while things move edges get a little blocky, clear again about half a second after they stop. The phone's own video (HEVC) is one stream per phone, its bitrate cap agreed with the phone when it starts, so while the mode is on every page watching that phone gets it (a 6 Mbit/s cap becomes 2 Mbit/s), and the first page to turn it on and the last to turn it off interrupt everyone's picture for about half a second and end a touch under way. H.264 only changes for the page that turned it on (qp 26). While it is on, the line under the picture says "Low-bandwidth mode".
-- **Which one is in use:** shown under the picture, e.g. "Live · Native · HEVC iPhone 312 KB/s" (native control, the phone's own video), "Live · WDA · HEVC iPhone 312 KB/s" or "Live · WDA · H.264 VAAPI 254 KB/s".
-- **Settings:** `IPHONE_CONTROL_VIEWER_CODEC` (`device`: only the phone's own video, `mjpeg`: only MJPEG), `IPHONE_CONTROL_VIEWER_QP`, `ICTL_FFMPEG`, see [Configuration](./configuration). On Linux install ffmpeg with `sudo apt install ffmpeg`; the .deb recommends it. Nothing to install on macOS.
+- **Encoder probe order (H.264):** `viewer` probes encoders at startup and prints the winner in the terminal: NVENC on NVIDIA; VAAPI on AMD and Intel (GPU also decodes JPEG); QSV on Intel; V4L2 on ARM boards such as Raspberry Pi; native VideoToolbox on macOS (hardware JPEG decode too, with ffmpeg's VideoToolbox as fallback); otherwise x264 in software. On Linux the user must be in the `render` group to use the GPU (`doctor` checks this).
+- **Slow links stay responsive:** the page reports received bytes every 100 ms; when the link cannot keep up, fewer frames are encoded so the frame rate drops instead of lagging behind (e.g. a 200 KB/s link catches up within ~0.6 s after scrolling stops).
+- **Active path & device behavior:** shown live under the picture, e.g. `Live · Native · HEVC iPhone 312 KB/s` or `Live · WDA · H.264 VAAPI 254 KB/s`. While watching the phone's HEVC stream, the phone does not auto-lock and the Dynamic Island shows it is being viewed; this ends 30 s after the page closes. Screen rotation updates within ~1–2 s.
+- **Settings:** `IPHONE_CONTROL_VIEWER_CODEC` (`auto` / `device` / `mjpeg` or a specific encoder), `IPHONE_CONTROL_VIEWER_QP`, `ICTL_FFMPEG` — see [Configuration](./configuration). On Linux install ffmpeg with `sudo apt install ffmpeg` (recommended by the `.deb`); nothing to install on macOS.

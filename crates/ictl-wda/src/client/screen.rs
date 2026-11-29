@@ -8,12 +8,10 @@ impl<T: Transport> WdaClient<T> {
         let v = self.get("/wda/screen").await?;
         let s = &v["screenSize"];
         let positive = |key: &str| s[key].as_f64().filter(|n| n.is_finite() && *n > 0.0);
-        let size = positive("width")
-            .zip(positive("height"))
-            .map(|(width, height)| ScreenSize { width, height })
-            .ok_or_else(|| {
-                WdaError::Unavailable(ictl_l10n::tr!("/wda/screen 尺寸无效", "Invalid /wda/screen dimensions").into())
-            })?;
+        let size =
+            positive("width").zip(positive("height")).map(|(width, height)| ScreenSize { width, height }).ok_or_else(
+                || WdaError::Unavailable(ictl_l10n::text!("/wda/screen 尺寸无效", "Invalid /wda/screen dimensions")),
+            )?;
         self.screen = Some(size);
         self.screen_at = Some(Instant::now());
         Ok(size)
@@ -37,7 +35,7 @@ impl<T: Transport> WdaClient<T> {
     pub async fn view(&mut self) -> Result<elements::View> {
         let base = self.base_screen_size().await?;
         Ok(match self.orientation().await {
-            Ok(o) => elements::View { screen: o.orient(base), orientation: Some(o) },
+            Ok(o) => elements::View { screen: o.orient(base), rotation: Some(o) },
             Err(e) => {
                 tracing::debug!(
                     "{}",
@@ -46,7 +44,7 @@ impl<T: Transport> WdaClient<T> {
                         "Reading the screen orientation failed, using the cached screen size: {e}"
                     )
                 );
-                elements::View { screen: base, orientation: None }
+                elements::View { screen: base, rotation: None }
             }
         })
     }
@@ -55,7 +53,7 @@ impl<T: Transport> WdaClient<T> {
     pub async fn rotation(&mut self) -> Result<ictl_device::Rotation> {
         let v = self.in_session("GET", "/rotation", None, Duration::from_secs(10)).await?;
         v["z"].as_f64().and_then(ictl_device::Rotation::from_degrees).ok_or_else(|| {
-            WdaError::Unavailable(ictl_l10n::trf!(
+            WdaError::Unavailable(ictl_l10n::textf!(
                 "看不懂 WDA 给的旋转角：{v}",
                 "Can't make sense of the rotation WDA reported: {v}"
             ))
@@ -84,7 +82,7 @@ impl<T: Transport> WdaClient<T> {
     }
 
     /// Poll rotation to detect a changed view. The screen size (a slower request) is measured on acquisition and on
-    /// rotation, and again once the last measurement is older than [`SCREEN_RECHECK`] (Display Zoom) when
+    /// rotation, and again once the last measurement is older than `SCREEN_RECHECK` (Display Zoom) when
     /// `refresh_stale`: a poll while nobody acts, never a gesture's start, which costs only the rotation request.
     pub async fn display_sample(
         &mut self,
@@ -104,10 +102,10 @@ impl<T: Transport> WdaClient<T> {
     }
 
     /// 前台界面的方向
-    pub async fn orientation(&mut self) -> Result<elements::Orientation> {
+    pub async fn orientation(&mut self) -> Result<ictl_device::Rotation> {
         let v = self.in_session("GET", "/orientation", None, Duration::from_secs(10)).await?;
-        v.as_str().and_then(elements::Orientation::from_wda).ok_or_else(|| {
-            WdaError::Unavailable(ictl_l10n::trf!(
+        v.as_str().and_then(ictl_device::Rotation::from_wda_orientation).ok_or_else(|| {
+            WdaError::Unavailable(ictl_l10n::textf!(
                 "看不懂 WDA 给的方向：{v}",
                 "Can't make sense of the orientation WDA reported: {v}"
             ))
@@ -193,12 +191,12 @@ impl<T: Transport> WdaClient<T> {
     }
 
     /// 前台是 SpringBoard 时看元素树是锁屏、通知中心还是普通界面，并带回元素树；前台是别的 App 就是普通界面
-    pub(super) async fn cover_tree(&mut self) -> Result<(elements::CoverSheet, Option<String>)> {
+    pub(super) async fn cover_tree(&mut self) -> Result<(elements::CoverSheet, Option<elements::Source>)> {
         if self.active_app().await? != SPRINGBOARD {
             return Ok((elements::CoverSheet::None, None));
         }
-        let xml = self.source_xml().await?;
-        Ok((elements::cover_sheet(&xml), Some(xml)))
+        let src = elements::Source::from_xml(&self.source_xml().await?);
+        Ok((elements::cover_sheet(&src), Some(src)))
     }
 
     pub async fn active_app(&self) -> Result<String> {
@@ -208,13 +206,17 @@ impl<T: Transport> WdaClient<T> {
     pub async fn screenshot_png(&self) -> Result<Vec<u8>> {
         // base64 约 11MB：从 JSON 里直接拿走字符串，原地去掉换行，不再另外复制
         let Value::String(mut b64) = self.get("/screenshot").await? else {
-            return Err(WdaError::Unavailable(
-                ictl_l10n::tr!("截图响应不是字符串", "screenshot response is not a string").into(),
-            ));
+            return Err(WdaError::Unavailable(ictl_l10n::text!(
+                "截图响应不是字符串",
+                "screenshot response is not a string"
+            )));
         };
         b64.retain(|c| !c.is_whitespace());
         base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| {
-            WdaError::Unavailable(ictl_l10n::trf!("截图不是有效的 base64：{e}", "screenshot is not valid base64: {e}"))
+            WdaError::Unavailable(ictl_l10n::textf!(
+                "截图不是有效的 base64：{e}",
+                "screenshot is not valid base64: {e}"
+            ))
         })
     }
 

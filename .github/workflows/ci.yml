@@ -39,6 +39,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
       - name: Viewer interaction tests
         run: node --test tests/viewer/*.test.mjs
       # 回归清单里点名的测试都还在（改名、删掉后清单会指向不存在的测试）
@@ -54,15 +57,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # vendor/ 是上游代码，不格式化；只检查本仓库的包
       - name: fmt
-        run: for p in ictl-ax ictl-l10n ictl-webinspector ictl-device ictl-wda ictl-sign ictl-unlock ictl-daemon ictl-mcp ictl-protocol iphone-control; do cargo fmt -p $p -- --check; done
+        run: for p in ictl-ax ictl-ui ictl-l10n ictl-webinspector ictl-device ictl-wda ictl-sign ictl-unlock ictl-daemon ictl-mcp ictl-protocol iphone-control; do cargo fmt -p $p -- --check; done
       # --all-features：默认不编的 debug-cmds（调试子命令）也要能编译
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      # rustdoc 断链与公开项引用私有项检查：两条互补（默认查 private_intra_doc_links，--document-private-items 补查私有注释里的断链）
+      - name: rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo doc --workspace --no-deps --all-features --locked
+          cargo doc --workspace --no-deps --all-features --locked --document-private-items
       # check_fish_candidates 的候选词断言需要真正的 fish；缺了它该段会被静默跳过
       - name: Install fish for completion tests
         run: sudo apt-get update && sudo apt-get install -y fish
       - run: cargo test --workspace --all-features --locked
       - name: Terminal menus (PTY)
         run: python3 tests/terminal.py --binary target/debug/iphone-control --test-dir target/debug/deps
+      # 零依赖无头 Chrome CDP 端到端烟雾测试（复用刚编好的二进制，不依赖 npm 包、不触碰真机）
+      - name: Viewer headless Chrome smoke test
+        # 平时 1 分钟左右；偶尔卡住不退出（#233 上卡了 20 多分钟），到时间就失败，不用等默认的 6 小时
+        timeout-minutes: 10
+        run: node tests/viewer/smoke.mjs --binary target/debug/iphone-control
 
   # macOS（Apple Silicon）上能编译、测试通过；格式和平台无关，上面已经查过。Intel Mac 的发布包在同一台机器上交叉编译，
   # 这里也查一遍 x86_64 能编译（只 check，不链接、不跑测试）
@@ -150,7 +165,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.89.0
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --workspace --locked
+      - run: cargo check --workspace --all-features --locked
 
   secrets:
     runs-on: ubuntu-latest

@@ -149,13 +149,17 @@ async function detect() {
   if (S.mode === 'live') {
     connect(); loadAgents();
     setInterval(refreshFrame, 250);
+    startStateEvents();
     setTimeout(pollInfo, 2000);
     alertLoop();
-    setInterval(() => { if (!document.hidden) loadDeviceState(); }, 10000);
-    // 之后的任务列表随 /api/info 的轮询来
+    setInterval(() => { if (!document.hidden && !stateEventsOpen) loadDeviceState(); }, 10000);
+    // 之后的任务列表随 /api/events（或回退 /api/info）来
     adoptTask();
-    // 后台标签页不轮询（pollInfo、上面的设备状态、alertLoop 都看 document.hidden）：回到前台时马上补一次
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) { loadInfo(); loadDeviceState(); } });
+    // 后台标签页断开状态流并暂停轮询（所有页面都在后台时服务端休眠），回到前台立即重连并补一次
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) { stopStateEvents(); }
+      else { startStateEvents(); loadInfo(); loadDeviceState(); }
+    });
   } else {
     S.tasks.filter(t => t.reattach).forEach(lostTask);
   }
@@ -299,7 +303,7 @@ const TASKS_KEY = 'ictl.tasks', MAX_TASKS = 50;
 function serializeTasks(withThumbs) {
   return JSON.stringify(S.tasks.slice(-MAX_TASKS).map(t => ({
     id: t.id, prompt: t.prompt, status: t.status, source: t.source, agent: t.agent, apps: t.apps, startedAt: t.startedAt, endedAt: t.endedAt, summary: t.summary, remoteId: t.remoteId,
-    steps: t.steps.map(st => ({ id: st.id, n: st.n, thought: st.thought, tool: st.tool, args: st.args, status: st.status, ms: st.ms, result: st.result, confirm: st.confirm }))
+    steps: t.steps.map(st => ({ id: st.id, n: st.n, thought: st.thought, tool: st.tool, args: st.args, status: st.status, ms: st.ms, result: st.result, confirm: st.confirm, gesture: st.gesture }))
   })));
 }
 let saveTimer = 0;

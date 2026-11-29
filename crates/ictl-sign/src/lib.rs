@@ -5,6 +5,7 @@
 //! 签名流程本身在这里重写，修掉了 Impactor 漏签 `.xctest` 的问题（见 [`bundle`]）。
 //!
 //! 账号目录（数据目录下 `account/`，0700）：`accounts.json`（会话令牌）、`keys/<团队>/key.pem`（开发私钥）、anisette 状态。
+//! 几个进程共用它（多个守护进程实例、命令行的 `login`）：写入加锁、原子替换，凭据有代次，anisette 状态记着来源（[`account`]）。
 //! 免费账号：描述文件 7 天过期、开发证书 1 年。
 //!
 //! 证书：每个账号目录有自己的私钥，对应团队里的一张开发证书；同一个团队同时最多两张（免费账号）。没有私钥（新的
@@ -12,11 +13,13 @@
 //! 用它签的 App 在每台设备上都起不来，而描述文件看上去还有效。所以要能判断设备上的 WDA 是不是本机这把私钥签的
 //! （[`AccountDir::local_public_keys`]、[`Profile::signed_with_any`]），本机的证书还在不在（[`Session::own_certificate_listed`]）。
 
+pub mod account;
 pub mod bundle;
 pub mod ipa;
 pub mod profile;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use plume_core::{
     AnisetteConfiguration, CertificateIdentity, MobileProvision, SettingsScope, SigningSettings, UnifiedSigner,
@@ -29,6 +32,12 @@ pub use profile::Profile;
 use rsa::pkcs1::EncodeRsaPublicKey;
 use rsa::pkcs8::DecodePrivateKey;
 
+/// Backoff delays before retry attempt 2 and attempt 3 when Anisette or Apple's service hits a transient failure.
+pub const SESSION_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(5)];
+/// Per-attempt timeout when fetching Anisette headers or establishing a developer session, bounded so up to 3 attempts
+/// plus backoff still finish within the daemon's 3-minute session-check timeout.
+pub const SESSION_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(45);
+
 /// 证书（DER）里的公钥（SubjectPublicKeyInfo 的位串，RSA 时是 PKCS#1）。和 plume 认自己证书的比法一样
 pub fn certificate_public_key(der: &[u8]) -> Option<Vec<u8>> {
     x509_certificate::X509Certificate::from_der(der).ok().map(|c| c.public_key_data().to_vec())
@@ -40,27 +49,135 @@ pub enum SignError {
     NotLoggedIn,
     #[error("{}", ictl_l10n::trf!("Apple ID 会话已失效，需要重新登录（iphone-control login）：{0}", "The Apple ID session expired; sign in again (iphone-control login): {0}", .0))]
     SessionInvalid(String),
+    #[error("{}", ictl_l10n::trf!("暂时连不上 Anisette 或苹果服务（可稍后重试）：{0}", "Temporarily unable to reach the Anisette or Apple service (retry later): {0}", .0))]
+    Transient(String),
     #[error("{}", ictl_l10n::tr!("账号下没有可用的开发团队", "The account has no usable development team"))]
     NoTeam,
+    /// Another process held the account lock for longer than [`account::LOCK_WAIT`]: try again, nothing is wrong
+    /// with the session
+    #[error("{}", ictl_l10n::tr!("Apple ID 账号正被另一个进程使用（登录、签名），稍后再试", "The Apple ID account is in use by another process (signing in, signing); try again later"))]
+    AccountBusy,
+    /// The anisette state was provisioned by an older version, with an address it didn't record, and other instances
+    /// share the account: it isn't sent anywhere until the user says where it came from
+    #[error("{}", ictl_l10n::tr!("Anisette 状态的来源未知（旧版本生成的）：运行 iphone-control login --reprovision-anisette 重新生成；确知它就是用现在的地址生成的，也可以 --confirm-anisette-origin", "Where the anisette state came from is unknown (an older version made it): run iphone-control login --reprovision-anisette to make a new one, or --confirm-anisette-origin if you know it was made with the address configured now"))]
+    AnisetteOriginUnknown,
+    /// The anisette state was provisioned with another address than the one configured: never sent to this one
+    #[error("{}", ictl_l10n::trf!("Anisette 状态是用 {recorded} 生成的，现在配置的是 {configured}：不会发给另一个地址。改回原来的地址，或运行 iphone-control login --reprovision-anisette 用现在的地址重新生成", "The anisette state was made with {recorded}, but {configured} is configured now: it isn't sent to another address. Set the old address again, or run iphone-control login --reprovision-anisette to make a new one with the current address"))]
+    AnisetteOriginMismatch { recorded: String, configured: String },
+    /// While this login waited (for a verification code), the same Apple ID was signed in again elsewhere, or the
+    /// anisette state changed: its result isn't written over the newer one
+    #[error("{}", ictl_l10n::tr!("等待验证码期间，同一个 Apple ID 在别处（另一个命令或实例）重新登录过，或者 Anisette 状态变了：这次登录的结果没有写入，以免覆盖更新的凭据；需要的话重新登录", "While this login waited for the verification code, the same Apple ID was signed in again elsewhere (another command or instance), or the anisette state changed: this login's result wasn't written, so the newer credentials aren't overwritten; sign in again if needed"))]
+    LoginSuperseded,
     #[error("{}", ictl_l10n::trf!("签名失败：{0}", "Signing failed: {0}", .0))]
-    Codesign(String),
+    Codesign(ictl_l10n::Text),
     #[error("{}", ictl_l10n::trf!("开发者服务：{0}", "Developer services: {0}", .0))]
-    Developer(String),
+    Developer(ictl_l10n::Text),
     #[error("{}", ictl_l10n::trf!("签名结果检查不通过：{0}", "The signed result failed verification: {0}", .0))]
-    Verify(String),
+    Verify(ictl_l10n::Text),
     #[error("{0}")]
     Io(#[from] std::io::Error),
 }
 
+impl SignError {
+    /// Whether this error reflects a transient network, Anisette, or upstream availability problem rather than a
+    /// rejected/expired Apple ID session.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Transient(_) | Self::AccountBusy)
+    }
+
+    /// The configuration doesn't let the session be used (the anisette origin): nothing is wrong with the session
+    /// itself, so it isn't reported as expired
+    pub fn is_configuration(&self) -> bool {
+        matches!(self, Self::AnisetteOriginUnknown | Self::AnisetteOriginMismatch { .. })
+    }
+}
+
+/// Returns true when a [`plume_core::Error`] comes from a transient Anisette, network, or upstream availability
+/// failure instead of a real Apple ID session expiration or credential rejection.
+fn is_transient_plume_error(e: &plume_core::Error) -> bool {
+    match e {
+        plume_core::Error::Anisette(_) => true,
+        plume_core::Error::Reqwest(re) => !matches!(re.status().map(|s| s.as_u16()), Some(401 | 403)),
+        plume_core::Error::GeneralHttpError { status, .. } => matches!(status, 408 | 429 | 500..=599),
+        plume_core::Error::DeveloperApi { http_code: Some(code), .. } => matches!(code, 408 | 429 | 500..=599),
+        // `qh_send_request` / `v1_send_request` parse the raw response body without checking HTTP status first, so a
+        // proxy/gateway 502/503 HTML page surfaces as Plist/SerdeJson rather than Reqwest; real Apple session
+        // rejections arrive as valid plists/JSON (`DeveloperApi`).
+        plume_core::Error::Io(_) | plume_core::Error::Plist(_) | plume_core::Error::SerdeJson(_) => true,
+        _ => false,
+    }
+}
+
+fn classify_session_error(e: plume_core::Error) -> SignError {
+    if let Some(o) = origin_error(&e) {
+        return o;
+    }
+    if is_transient_plume_error(&e) {
+        SignError::Transient(e.to_string())
+    } else {
+        SignError::SessionInvalid(e.to_string())
+    }
+}
+
+/// Retry `op` up to `delays.len() + 1` times while it returns a transient [`SignError`]. Non-transient errors
+/// (such as [`SignError::SessionInvalid`] or [`SignError::NoTeam`]) fail immediately without sleeping.
+async fn retry_transient<T, Op, Fut, Sleep, SleepFut>(delays: &[Duration], mut op: Op, mut sleep: Sleep) -> Result<T>
+where
+    Op: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+    Sleep: FnMut(Duration) -> SleepFut,
+    SleepFut: std::future::Future<Output = ()>,
+{
+    let total = delays.len() + 1;
+    for attempt in 1..=total {
+        match op(attempt).await {
+            Ok(v) => return Ok(v),
+            Err(e) if e.is_transient() && attempt < total => {
+                let delay = delays[attempt - 1];
+                tracing::warn!(
+                    "{}",
+                    ictl_l10n::log_trf!(
+                        "Anisette/苹果服务请求临时失败（第 {attempt}/{total} 次），{} 秒后重试：{e}",
+                        "Transient Anisette/Apple request failure (attempt {attempt}/{total}), retrying in {} s: {e}",
+                        delay.as_secs()
+                    )
+                );
+                sleep(delay).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("loop always returns on attempt == total")
+}
+
+/// The anisette provider refused to send a state of another (or an unknown) origin: a configuration to fix, never
+/// a transient failure or an expired session
+fn origin_error(e: &plume_core::Error) -> Option<SignError> {
+    match e {
+        plume_core::Error::Anisette(omnisette::AnisetteError::OriginMismatch { recorded, configured }) => {
+            Some(SignError::AnisetteOriginMismatch { recorded: recorded.clone(), configured: configured.clone() })
+        }
+        plume_core::Error::Anisette(omnisette::AnisetteError::OriginUnknown) => Some(SignError::AnisetteOriginUnknown),
+        _ => None,
+    }
+}
+
 impl From<plume_core::Error> for SignError {
     fn from(e: plume_core::Error) -> Self {
-        Self::Developer(e.to_string())
+        if let Some(o) = origin_error(&e) {
+            return o;
+        }
+        if is_transient_plume_error(&e) {
+            Self::Transient(e.to_string())
+        } else {
+            Self::Developer(e.to_string().into())
+        }
     }
 }
 
 impl From<plume_core::AppleCodesignError> for SignError {
     fn from(e: plume_core::AppleCodesignError) -> Self {
-        Self::Codesign(e.to_string())
+        Self::Codesign(e.to_string().into())
     }
 }
 
@@ -72,6 +189,8 @@ pub struct AccountDir {
     pub dir: PathBuf,
     /// 自建 anisette 服务地址；None 用 Impactor 的默认（第三方）服务
     pub anisette_url: Option<String>,
+    /// Other instances share this account: an anisette state of unknown origin isn't used ([`account`])
+    pub require_known_origin: bool,
 }
 
 impl AccountDir {
@@ -80,12 +199,45 @@ impl AccountDir {
     }
 
     fn anisette(&self) -> AnisetteConfiguration {
-        let c = AnisetteConfiguration::default().set_configuration_path(self.dir.clone());
+        // the origin is checked again by the provider on the very state it sends ([`account`])
+        let c = AnisetteConfiguration::default()
+            .set_configuration_path(self.dir.clone())
+            .set_require_known_origin(self.require_known_origin);
         // 启用的是 v3 provider，它只看 v3 地址；原来设的是用不到的 v1 地址，自建服务不生效
         match &self.anisette_url {
             Some(url) => c.set_anisette_url_v3(url.clone()),
             None => c,
         }
+    }
+
+    async fn fetch_anisette_with<Sleep, SleepFut>(
+        &self,
+        delays: &[Duration],
+        attempt_timeout: Duration,
+        sleep: Sleep,
+    ) -> Result<plume_core::auth::anisette_data::AnisetteData>
+    where
+        Sleep: FnMut(Duration) -> SleepFut,
+        SleepFut: std::future::Future<Output = ()>,
+    {
+        retry_transient(
+            delays,
+            |_attempt| async {
+                let cfg = self.anisette();
+                match tokio::time::timeout(attempt_timeout, plume_core::auth::anisette_data::AnisetteData::new(cfg))
+                    .await
+                {
+                    Ok(Ok(data)) => Ok(data),
+                    Ok(Err(e)) => Err(SignError::from(e)),
+                    Err(_) => Err(SignError::Transient(format!(
+                        "Anisette request timed out after {} s",
+                        attempt_timeout.as_secs()
+                    ))),
+                }
+            },
+            sleep,
+        )
+        .await
     }
 
     /// 交互式登录。`two_factor` 在需要验证码时被调用（可在里面读终端输入）。成功后会话写入 `accounts.json`。
@@ -96,15 +248,55 @@ impl AccountDir {
         two_factor: impl Fn(TwoFactorRequest) -> std::result::Result<TwoFactorAction, String>,
     ) -> Result<String> {
         restrict_dir(&self.dir)?;
+        self.check_origin()?;
+        // what this Apple ID's credentials are before (another login may replace them while this one waits)
+        let before = self.credentials_of(email)?;
+        // the anisette state is provisioned, if it has to be, under its own lock (omnisette's state_file); with it,
+        // the state this request used: its content, not only where it came from (provisioned again with the same
+        // address is another state)
+        let (anisette, origin) = self
+            .with_state_used(|| {
+                self.fetch_anisette_with(&SESSION_RETRY_DELAYS, SESSION_ATTEMPT_TIMEOUT, tokio::time::sleep)
+            })
+            .await?;
         let (e, p) = (email.to_owned(), password.to_owned());
-        let account = PlumeAccount::login(move || Ok((e.clone(), p.clone())), two_factor, self.anisette()).await?;
-        let mut store =
-            AccountStore::load(&Some(self.store_path())).await.map_err(|e| SignError::Developer(e.to_string()))?;
-        store
-            .accounts_add_from_session(email.to_owned(), account)
-            .await
-            .map_err(|e| SignError::Developer(e.to_string()))?;
+        // not under the account lock: this waits for the user to type a verification code
+        let account =
+            PlumeAccount::login_with_anisette(move || Ok((e.clone(), p.clone())), two_factor, anisette).await?;
+        let gsa = plume_store::account_from_session(email.to_owned(), account).await?;
+        self.commit_login(gsa, &before, &origin).await?;
         Ok(email.to_owned())
+    }
+
+    /// An Apple ID's credentials on disk now, as a login compares them: its ADSID and GS token
+    fn credentials_of(&self, email: &str) -> Result<Option<(String, String)>> {
+        let store = AccountStore::load_sync(&Some(self.store_path()))
+            .map_err(|e| SignError::Developer(e.to_string().into()))?;
+        Ok(store.get_account(email).map(|a| (a.adsid().clone(), a.xcode_gs_token().clone())))
+    }
+
+    /// A login's result merged into the credentials as they are on disk now, under the account lock, then counted.
+    /// The same Apple ID changed since the login began (signed in again elsewhere), or the anisette state it used:
+    /// refused, the newer one kept. Other Apple IDs merge as they are
+    async fn commit_login(
+        &self,
+        gsa: plume_store::GsaAccount,
+        before: &Option<(String, String)>,
+        origin: &account::StateIdentity,
+    ) -> Result<()> {
+        // the account lock, then the state's (the order everything takes them in): nothing provisions the state
+        // while it is compared and the credentials written
+        let _lock = self.lock().await?;
+        let _state = omnisette::state_file::hold(&self.dir).await.map_err(|e| SignError::Transient(e.to_string()))?;
+        if self.credentials_of(gsa.email())? != *before || self.anisette_identity()? != *origin {
+            return Err(SignError::LoginSuperseded);
+        }
+        let mut store = AccountStore::load_sync(&Some(self.store_path()))
+            .map_err(|e| SignError::Developer(e.to_string().into()))?;
+        store.accounts_add_sync(gsa).map_err(|e| SignError::Developer(e.to_string().into()))?;
+        self.commit_locked()?;
+        restrict_tree(&self.dir)?;
+        Ok(())
     }
 
     /// 本机签名私钥（`keys/<团队>/key.pem`）的公钥，PKCS#1 DER，可以和 [`certificate_public_key`] 比。还没签过名时为空
@@ -121,22 +313,44 @@ impl AccountDir {
 
     /// 当前选中账号的邮箱
     pub async fn selected_email(&self) -> Result<String> {
-        let store =
-            AccountStore::load(&Some(self.store_path())).await.map_err(|e| SignError::Developer(e.to_string()))?;
+        let store = AccountStore::load(&Some(self.store_path()))
+            .await
+            .map_err(|e| SignError::Developer(e.to_string().into()))?;
         store.selected_account().map(|a| a.email().clone()).ok_or(SignError::NotLoggedIn)
     }
 
-    /// 用保存的令牌恢复会话，取第一个团队
+    /// 用保存的令牌恢复会话，取第一个团队；对 Anisette / 苹果服务的瞬断做有限次退避重试，避免单次抖动误判会话失效
     pub async fn session(&self) -> Result<Session> {
         restrict_dir(&self.dir)?;
         restrict_tree(&self.dir)?;
-        let store =
-            AccountStore::load(&Some(self.store_path())).await.map_err(|e| SignError::Developer(e.to_string()))?;
-        let acct = store.selected_account().ok_or(SignError::NotLoggedIn)?.clone();
-        let inner = DeveloperSession::new(acct.adsid().clone(), acct.xcode_gs_token().clone(), self.anisette())
+        self.check_origin()?;
+        let store = AccountStore::load(&Some(self.store_path()))
             .await
-            .map_err(|e| SignError::SessionInvalid(e.to_string()))?;
-        let teams = inner.qh_list_teams().await.map_err(|e| SignError::SessionInvalid(e.to_string()))?.teams;
+            .map_err(|e| SignError::Developer(e.to_string().into()))?;
+        let acct = store.selected_account().ok_or(SignError::NotLoggedIn)?.clone();
+        let adsid = acct.adsid().clone();
+        let gs_token = acct.xcode_gs_token().clone();
+        retry_transient(
+            &SESSION_RETRY_DELAYS,
+            |_attempt| async {
+                match tokio::time::timeout(SESSION_ATTEMPT_TIMEOUT, self.connect_session(&adsid, &gs_token)).await {
+                    Ok(res) => res,
+                    Err(_) => Err(SignError::Transient(format!(
+                        "session request timed out after {} s",
+                        SESSION_ATTEMPT_TIMEOUT.as_secs()
+                    ))),
+                }
+            },
+            tokio::time::sleep,
+        )
+        .await
+    }
+
+    async fn connect_session(&self, adsid: &str, gs_token: &str) -> Result<Session> {
+        let inner = DeveloperSession::new(adsid.to_owned(), gs_token.to_owned(), self.anisette())
+            .await
+            .map_err(classify_session_error)?;
+        let teams = inner.qh_list_teams().await.map_err(classify_session_error)?.teams;
         let team_id = teams.first().map(|t| t.team_id.clone()).ok_or(SignError::NoTeam)?;
         Ok(Session { inner, team_id, dir: self.clone() })
     }
@@ -187,24 +401,25 @@ impl Session {
     /// 签名 .ipa：Bundle ID 改成 `<原 ID>.<团队 ID>`（免费账号不能用别人的 ID），申请描述文件，深度优先签名所有嵌套 bundle。
     /// 签好后自检（每个嵌套 bundle 都有 `_CodeSignature`、描述文件含这台手机且带 get-task-allow）。
     pub async fn sign_ipa(&self, input: &Path, output: &Path, udid: &str) -> Result<Signed> {
-        let work = std::env::temp_dir().join(format!("ictl-sign-{}", uuid::Uuid::new_v4()));
-        let result = self.sign_in(&work, input, output, udid).await;
-        let _ = std::fs::remove_dir_all(&work);
+        // removed however this ends, also when the caller gives up waiting and drops it
+        let work = WorkDir(std::env::temp_dir().join(format!("ictl-sign-{}", uuid::Uuid::new_v4())));
+        let result = self.sign_in(&work.0, input, output, udid).await;
+        // a key written on the way is locked down even when signing failed after it
+        let _ = restrict_tree(&self.dir.dir);
         result
     }
 
     async fn sign_in(&self, work: &Path, input: &Path, output: &Path, udid: &str) -> Result<Signed> {
         let (app, verified) = ipa::unpack_wda(input, work)?;
         let bundles = bundle::collect_sorted(&app)?;
-        let main = bundles
-            .last()
-            .cloned()
-            .ok_or_else(|| SignError::Codesign(ictl_l10n::tr!("空的 .app", "empty .app").into()))?;
+        let main =
+            bundles.last().cloned().ok_or_else(|| SignError::Codesign(ictl_l10n::text!("空的 .app", "empty .app")))?;
         main.mark_wifi_build(verified)?;
         let orig = main.identifier().ok_or_else(|| {
-            SignError::Codesign(
-                ictl_l10n::tr!("主程序没有 CFBundleIdentifier", "the main executable has no CFBundleIdentifier").into(),
-            )
+            SignError::Codesign(ictl_l10n::text!(
+                "主程序没有 CFBundleIdentifier",
+                "the main executable has no CFBundleIdentifier"
+            ))
         })?;
         let team = &self.team_id;
         let new_id = if orig.ends_with(&format!(".{team}")) { orig.clone() } else { format!("{orig}.{team}") };
@@ -217,6 +432,8 @@ impl Session {
             revoked_certificate = true;
             true
         };
+        // a new signing key may be written: under the account lock, as long as the certificate takes
+        let lock = self.dir.lock().await?;
         let cert = CertificateIdentity::new_with_session(
             &self.inner,
             self.dir.dir.clone(),
@@ -226,6 +443,10 @@ impl Session {
             Some(&mut on_reset),
         )
         .await?;
+        // a new certificate's private key was just written with the default umask (0644): locked down now, not after
+        // the whole package is signed
+        restrict_tree(&self.dir.dir)?;
+        drop(lock);
         let new_certificate = cert.new;
         if new_certificate {
             tracing::warn!(
@@ -245,7 +466,7 @@ impl Session {
             let name = b.name().unwrap_or_else(|| id.clone());
             self.inner.qh_ensure_app_id(team, &name, &id).await?;
             let app_id = self.inner.qh_get_app_id(team, &id).await?.ok_or_else(|| {
-                SignError::Developer(ictl_l10n::trf!(
+                SignError::Developer(ictl_l10n::textf!(
                     "刚创建的 App ID {id} 查不到",
                     "The App ID {id} that was just created can't be found"
                 ))
@@ -301,42 +522,45 @@ pub fn verify_signed(app_dir: &Path, udid: &str, signing_cert: Option<&[u8]>) ->
             continue;
         }
         if !b.dir.join("_CodeSignature/CodeResources").is_file() {
-            return Err(SignError::Verify(ictl_l10n::trf!("{} 没有签名", "{} is not signed", b.dir.display())));
+            return Err(SignError::Verify(ictl_l10n::textf!("{} 没有签名", "{} is not signed", b.dir.display())));
         }
     }
     let p = Profile::load(&app_dir.join("embedded.mobileprovision")).ok_or_else(|| {
-        SignError::Verify(
-            ictl_l10n::tr!(
-                "主程序没有可解析的 embedded.mobileprovision",
-                "the main executable has no readable embedded.mobileprovision"
-            )
-            .into(),
-        )
+        SignError::Verify(ictl_l10n::text!(
+            "主程序没有可解析的 embedded.mobileprovision",
+            "the main executable has no readable embedded.mobileprovision"
+        ))
     })?;
     if !p.devices.iter().any(|d| d == udid) {
-        return Err(SignError::Verify(
-            ictl_l10n::tr!(
-                "描述文件里没有这台手机，先注册设备",
-                "this phone is not in the provisioning profile; register the device first"
-            )
-            .into(),
-        ));
+        return Err(SignError::Verify(ictl_l10n::text!(
+            "描述文件里没有这台手机，先注册设备",
+            "this phone is not in the provisioning profile; register the device first"
+        )));
     }
     if !p.get_task_allow {
-        return Err(SignError::Verify(
-            ictl_l10n::tr!(
-                "描述文件不带 get-task-allow，WDA 起不来",
-                "the provisioning profile lacks get-task-allow, WDA won't start"
-            )
-            .into(),
-        ));
+        return Err(SignError::Verify(ictl_l10n::text!(
+            "描述文件不带 get-task-allow，WDA 起不来",
+            "the provisioning profile lacks get-task-allow, WDA won't start"
+        )));
     }
     if let Some(der) = signing_cert
         && !p.certificates.iter().any(|c| c == der)
     {
-        return Err(SignError::Verify(ictl_l10n::tr!("描述文件里没有签名用的证书（证书在描述文件生成后才换过），手机会拒装", "the provisioning profile doesn't contain the signing certificate (the certificate changed after the profile was created); the phone would refuse to install it").into()));
+        return Err(SignError::Verify(ictl_l10n::text!(
+            "描述文件里没有签名用的证书（证书在描述文件生成后才换过），手机会拒装",
+            "the provisioning profile doesn't contain the signing certificate (the certificate changed after the profile was created); the phone would refuse to install it"
+        )));
     }
     Ok(p)
+}
+
+/// [`Session::sign_ipa`]'s scratch directory, removed when dropped
+struct WorkDir(PathBuf);
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn restrict_dir(dir: &Path) -> std::io::Result<()> {
@@ -368,9 +592,13 @@ mod tests {
     /// 自建 anisette 服务地址要落到 v3 provider 实际读的字段上（原来设到 v1 字段，不生效）
     #[test]
     fn custom_anisette_url_reaches_v3_provider() {
-        let dir = AccountDir { dir: PathBuf::from("/tmp/x"), anisette_url: Some("https://ani.example.com".into()) };
+        let dir = AccountDir {
+            dir: PathBuf::from("/tmp/x"),
+            anisette_url: Some("https://ani.example.com".into()),
+            require_known_origin: false,
+        };
         assert_eq!(dir.anisette().anisette_url_v3(), "https://ani.example.com");
-        let default = AccountDir { dir: PathBuf::from("/tmp/x"), anisette_url: None };
+        let default = AccountDir { dir: PathBuf::from("/tmp/x"), anisette_url: None, require_known_origin: false };
         assert_eq!(default.anisette().anisette_url_v3(), "https://mac-ani.jkcoxson.com");
     }
 
@@ -398,7 +626,16 @@ mod tests {
         assert_eq!(anisette.get_header("x-apple-locale").unwrap(), "en_US");
         assert_eq!(anisette.get_header("X-Apple-Locale").unwrap(), "en_US");
     }
-    use std::time::{Duration, SystemTime};
+    use std::time::SystemTime;
+
+    /// The scratch directory goes with the guard, also when the signing future is dropped (a caller's timeout)
+    #[test]
+    fn the_scratch_directory_is_removed_when_dropped() {
+        let dir = std::env::temp_dir().join(format!("ictl-sign-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("Payload/X.app")).unwrap();
+        drop(WorkDir(dir.clone()));
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn account_tree_is_locked_down() {
@@ -446,7 +683,11 @@ mod tests {
         assert!(verify_signed(&app, "UDID-1", Some(b"CERT-A")).is_ok());
         assert!(verify_signed(&app, "UDID-2", None).unwrap_err().to_string().contains("没有这台手机"));
         // 描述文件生成后证书被换掉（本地无私钥时 plume 会吊销重建）
-        assert!(verify_signed(&app, "UDID-1", Some(b"CERT-B")).unwrap_err().to_string().contains("签名用的证书"));
+        let cert_err =
+            ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || verify_signed(&app, "UDID-1", Some(b"CERT-B")).unwrap_err());
+        assert!(ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || cert_err.to_string()).contains("签名用的证书"));
+        let en = ictl_l10n::with_lang(ictl_l10n::Lang::En, || cert_err.to_string());
+        assert!(en.contains("The signed result failed verification:") && en.contains("signing certificate"), "{en}");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -471,7 +712,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("ictl-keys-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join("keys/TEAM1")).unwrap();
         std::fs::write(root.join("keys/TEAM1/key.pem"), pem).unwrap();
-        let acct = AccountDir { dir: root.clone(), anisette_url: None };
+        let acct = AccountDir { dir: root.clone(), anisette_url: None, require_known_origin: false };
         let keys = acct.local_public_keys();
         assert_eq!(keys.len(), 1);
         assert_eq!(certificate_public_key(&mine).as_ref(), Some(&keys[0]), "the same comparison plume uses");
@@ -486,8 +727,339 @@ mod tests {
         assert!(!profile(vec![other.clone()]).signed_with_any(&keys), "signed elsewhere");
         assert!(profile(vec![other, mine]).signed_with_any(&keys), "lists every certificate valid at the time");
         assert!(!profile(vec![b"not a certificate".to_vec()]).signed_with_any(&keys));
-        let none = AccountDir { dir: root.join("nothing"), anisette_url: None };
+        let none = AccountDir { dir: root.join("nothing"), anisette_url: None, require_known_origin: false };
         assert!(none.local_public_keys().is_empty(), "never signed here");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn plume_error_classification_separates_transient_from_session_invalid() {
+        let transient_cases = vec![
+            plume_core::Error::GeneralHttpError { url: "https://example.com".into(), status: 408 },
+            plume_core::Error::GeneralHttpError { url: "https://example.com".into(), status: 429 },
+            plume_core::Error::GeneralHttpError { url: "https://example.com".into(), status: 502 },
+            plume_core::Error::GeneralHttpError { url: "https://example.com".into(), status: 503 },
+            plume_core::Error::DeveloperApi {
+                url: "https://developerservices2.apple.com".into(),
+                result_code: 500,
+                http_code: Some(503),
+                message: "Service Unavailable".into(),
+            },
+            plume_core::Error::DeveloperApi {
+                url: "https://developerservices2.apple.com".into(),
+                result_code: 429,
+                http_code: Some(429),
+                message: "Too Many Requests".into(),
+            },
+            plume_core::Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")),
+            plume_core::Error::Plist(
+                plist::from_bytes::<plist::Dictionary>(b"<html>502 Bad Gateway</html>").unwrap_err(),
+            ),
+            plume_core::Error::SerdeJson(serde_json::from_str::<serde_json::Value>("<html>503</html>").unwrap_err()),
+        ];
+        for err in transient_cases {
+            assert!(is_transient_plume_error(&err), "expected transient: {err}");
+            let classified = classify_session_error(err);
+            assert!(matches!(classified, SignError::Transient(_)), "expected Transient, got {classified:?}");
+            assert!(classified.is_transient());
+        }
+
+        let invalid_cases = vec![
+            plume_core::Error::GeneralHttpError { url: "https://example.com".into(), status: 401 },
+            plume_core::Error::GeneralHttpError { url: "https://example.com".into(), status: 403 },
+            plume_core::Error::DeveloperApi {
+                url: "https://developerservices2.apple.com".into(),
+                result_code: 1100,
+                http_code: Some(200),
+                message: "Your session has expired. Please log in.".into(),
+            },
+            plume_core::Error::DeveloperApi {
+                url: "https://developerservices2.apple.com".into(),
+                result_code: 22411,
+                http_code: None,
+                message: "Unauthorized".into(),
+            },
+            plume_core::Error::DeveloperSessionRequestFailed,
+            plume_core::Error::AuthSrpWithMessage(-20101, "Invalid credentials".into()),
+            plume_core::Error::Bad2faCode,
+        ];
+        for err in invalid_cases {
+            assert!(!is_transient_plume_error(&err), "expected non-transient: {err}");
+            let classified = classify_session_error(err);
+            assert!(matches!(classified, SignError::SessionInvalid(_)), "expected SessionInvalid, got {classified:?}");
+            assert!(!classified.is_transient());
+        }
+
+        let dev_err = SignError::from(plume_core::Error::DeveloperApi {
+            url: "https://developerservices2.apple.com".into(),
+            result_code: 9401,
+            http_code: Some(200),
+            message: "App ID limit reached".into(),
+        });
+        assert!(matches!(dev_err, SignError::Developer(_)));
+        let transient_from =
+            SignError::from(plume_core::Error::GeneralHttpError { url: "https://example.com".into(), status: 502 });
+        assert!(matches!(transient_from, SignError::Transient(_)));
+        ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+            assert!(transient_from.to_string().contains("暂时连不上 Anisette 或苹果服务"));
+        });
+        ictl_l10n::with_lang(ictl_l10n::Lang::En, || {
+            assert!(transient_from.to_string().contains("Temporarily unable to reach the Anisette or Apple service"));
+        });
+    }
+
+    #[tokio::test]
+    async fn retry_transient_backs_off_recovers_and_skips_non_transient_errors() {
+        use std::cell::RefCell;
+
+        // Recovers on attempt 3 after two transient failures.
+        let slept = RefCell::new(Vec::new());
+        let attempts = RefCell::new(0usize);
+        let ok = retry_transient(
+            &SESSION_RETRY_DELAYS,
+            |n| {
+                *attempts.borrow_mut() += 1;
+                async move { if n < 3 { Err(SignError::Transient(format!("glitch {n}"))) } else { Ok("recovered") } }
+            },
+            |d| {
+                slept.borrow_mut().push(d);
+                async {}
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, "recovered");
+        assert_eq!(*attempts.borrow(), 3);
+        assert_eq!(&*slept.borrow(), &SESSION_RETRY_DELAYS);
+
+        // Exhausts all 3 attempts on persistent transient failures.
+        slept.borrow_mut().clear();
+        *attempts.borrow_mut() = 0;
+        let err = retry_transient::<(), _, _, _, _>(
+            &SESSION_RETRY_DELAYS,
+            |n| {
+                *attempts.borrow_mut() += 1;
+                async move { Err(SignError::Transient(format!("down {n}"))) }
+            },
+            |d| {
+                slept.borrow_mut().push(d);
+                async {}
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SignError::Transient(ref m) if m == "down 3"), "{err:?}");
+        assert_eq!(*attempts.borrow(), 3);
+        assert_eq!(&*slept.borrow(), &SESSION_RETRY_DELAYS);
+
+        // Non-transient errors fail immediately without sleeping or retrying.
+        for make_err in
+            [|| SignError::SessionInvalid("expired".into()), || SignError::NoTeam, || SignError::NotLoggedIn]
+        {
+            slept.borrow_mut().clear();
+            *attempts.borrow_mut() = 0;
+            let err = retry_transient::<(), _, _, _, _>(
+                &SESSION_RETRY_DELAYS,
+                |_n| {
+                    *attempts.borrow_mut() += 1;
+                    let e = make_err();
+                    async move { Err(e) }
+                },
+                |d| {
+                    slept.borrow_mut().push(d);
+                    async {}
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(!err.is_transient(), "{err:?}");
+            assert_eq!(*attempts.borrow(), 1);
+            assert!(slept.borrow().is_empty());
+        }
+    }
+
+    /// Write a pre-provisioned SideStore Anisette v3 `state.plist` so local mock tests exercise `/v3/client_info`
+    /// and `/v3/get_headers` without touching Apple's live GSA servers.
+    fn write_provisioned_anisette_state(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut dict = plist::Dictionary::new();
+        dict.insert("keychain_identifier".into(), plist::Value::Data(vec![0x11; 16]));
+        dict.insert("adi_pb".into(), plist::Value::Data(vec![0x22; 32]));
+        plist::to_file_xml(dir.join("state.plist"), &plist::Value::Dictionary(dict)).unwrap();
+    }
+
+    async fn read_http_request_head(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break buf.len();
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            if buf.len() > 8192 {
+                break buf.len();
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let content_len = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end.saturating_add(content_len) {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        head
+    }
+
+    async fn write_http_response(stream: &mut tokio::net::TcpStream, status: &str, content_type: &str, body: &str) {
+        use tokio::io::AsyncWriteExt;
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn anisette_v3_transient_client_info_glitch_recovers_via_retry() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!("ictl-ani-recover-{}", uuid::Uuid::new_v4()));
+        write_provisioned_anisette_state(&dir);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut client_info_hits = 0usize;
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let req = read_http_request_head(&mut stream).await;
+                if req.starts_with("GET /v3/client_info ") {
+                    client_info_hits += 1;
+                    if client_info_hits == 1 {
+                        write_http_response(&mut stream, "502 Bad Gateway", "text/html", "<html>502</html>").await;
+                    } else {
+                        let body = r#"{"client_info":"<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.dt.Xcode/3594.4.19)>","user_agent":"akd/1.0"}"#;
+                        write_http_response(&mut stream, "200 OK", "application/json", body).await;
+                    }
+                } else if req.starts_with("POST /v3/get_headers ") {
+                    let body = r#"{"result":"Headers","X-Apple-I-MD-M":"MID","X-Apple-I-MD":"OTP","X-Apple-I-MD-RINFO":"17106176"}"#;
+                    write_http_response(&mut stream, "200 OK", "application/json", body).await;
+                    break;
+                }
+            }
+        });
+
+        // Trailing slash verifies URL normalization in omnisette as well.
+        let acct =
+            AccountDir { dir: dir.clone(), anisette_url: Some(format!("http://{addr}/")), require_known_origin: false };
+        let slept = std::cell::RefCell::new(Vec::new());
+        let data = acct
+            .fetch_anisette_with(&SESSION_RETRY_DELAYS, Duration::from_secs(5), |d| {
+                slept.borrow_mut().push(d);
+                async {}
+            })
+            .await
+            .unwrap();
+        assert_eq!(data.get_header("X-Apple-I-MD").unwrap(), "OTP");
+        assert_eq!(data.get_header("X-Apple-I-MD-M").unwrap(), "MID");
+        assert_eq!(&*slept.borrow(), &[SESSION_RETRY_DELAYS[0]]);
+
+        server.await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn anisette_v3_get_headers_errors_and_timeouts_return_transient_without_panicking() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        // Scenario A & B: /v3/get_headers returns 503 HTML, then a non--45061 GetHeadersError JSON.
+        // Upstream omnisette panicked on both (remote_anisette_v3.rs L266 & L521); verify both become SignError::Transient.
+        for (status, ctype, body, expected_substr) in [
+            ("503 Service Unavailable", "text/html", "<html>overloaded</html>", "503"),
+            (
+                "200 OK",
+                "application/json",
+                r#"{"result":"GetHeadersError","message":"anisette backend busy"}"#,
+                "anisette backend busy",
+            ),
+        ] {
+            let dir = std::env::temp_dir().join(format!("ictl-ani-err-{}", uuid::Uuid::new_v4()));
+            write_provisioned_anisette_state(&dir);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                // 3 attempts * (GET client_info + POST get_headers)
+                for _ in 0..6 {
+                    let Ok((mut stream, _)) = listener.accept().await else { break };
+                    let req = read_http_request_head(&mut stream).await;
+                    if req.starts_with("GET /v3/client_info ") {
+                        let ok = r#"{"client_info":"<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.dt.Xcode/3594.4.19)>","user_agent":"akd/1.0"}"#;
+                        write_http_response(&mut stream, "200 OK", "application/json", ok).await;
+                    } else if req.starts_with("POST /v3/get_headers ") {
+                        write_http_response(&mut stream, status, ctype, body).await;
+                    }
+                }
+            });
+
+            let acct = AccountDir {
+                dir: dir.clone(),
+                anisette_url: Some(format!("http://{addr}")),
+                require_known_origin: false,
+            };
+            let slept = std::cell::RefCell::new(Vec::new());
+            let err = acct
+                .fetch_anisette_with(&SESSION_RETRY_DELAYS, Duration::from_secs(5), |d| {
+                    slept.borrow_mut().push(d);
+                    async {}
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(err, SignError::Transient(ref msg) if msg.contains(expected_substr)), "{err:?}");
+            assert_eq!(&*slept.borrow(), &SESSION_RETRY_DELAYS);
+            server.await.unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // Scenario C: stalled server never replies; per-attempt timeout cuts it off and retries cleanly.
+        let dir = std::env::temp_dir().join(format!("ictl-ani-hang-{}", uuid::Uuid::new_v4()));
+        write_provisioned_anisette_state(&dir);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            for _ in 0..3 {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                held.push(stream);
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let acct =
+            AccountDir { dir: dir.clone(), anisette_url: Some(format!("http://{addr}")), require_known_origin: false };
+        let slept = std::cell::RefCell::new(Vec::new());
+        let err = acct
+            .fetch_anisette_with(&SESSION_RETRY_DELAYS, Duration::from_millis(120), |d| {
+                slept.borrow_mut().push(d);
+                async {}
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SignError::Transient(ref msg) if msg.contains("timed out")), "{err:?}");
+        assert_eq!(&*slept.borrow(), &SESSION_RETRY_DELAYS);
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -16,7 +16,10 @@ function applyInfo(v) {
     highlight(null); marks.replaceChildren(); hoverDot = null;
     if (changed || routeChanged) {
       S.daemon = null; S.dstatus = null; S.apps = []; S.appsState = 'idle'; appNames.map = null; appNames.loading = false;
-      T.warm = 0; V.noDevice = false; V.devRetries = 0;
+      T.warm = 0; V.noDevice = false; V.devRetries = 0; clearTimeout(V.devTimer); V.devTimer = 0;
+      // the host's H.264 given up for a while on the device before: tried again now, not by a retry that would reconnect
+      // this one's picture out of turn later. Given up for good (404, a codec the browser can't decode) it stays so
+      if (V.offTimer) { clearTimeout(V.offTimer); V.offTimer = 0; V.off = false; V.offRetries = 0; }
     }
   }
   const reconnect = feedId && (changed || routeChanged || S.display?.id !== display?.id);
@@ -244,8 +247,39 @@ async function loadInfo() {
     if (seq === infoSequence && epoch === feedEpoch) feedError();
   }
 }
-/* 标签页在后台时不问（看不见的页面不用跟），回到前台马上补一次（见 layout.js 的 visibilitychange） */
+/* 按需共享状态流（SSE）：开启且处于前台时由服务端统一采样并去重推送；断开或切后台时回退原有轮询 */
+let stateEvents = null, stateEventsOpen = false;
+function stopStateEvents() {
+  stateEventsOpen = false;
+  if (stateEvents) { try { stateEvents.close(); } catch {} stateEvents = null; }
+}
+function startStateEvents() {
+  if (S.mode !== 'live' || document.hidden || typeof EventSource !== 'function' || stateEvents) return;
+  const es = new EventSource('/api/events');
+  stateEvents = es;
+  const parse = e => { try { return JSON.parse(e.data); } catch { return null; } };
+  es.addEventListener('open', () => { if (stateEvents === es) stateEventsOpen = true; });
+  es.addEventListener('error', () => { if (stateEvents === es) stateEventsOpen = false; });
+  es.addEventListener('info', e => {
+    if (stateEvents !== es) return;
+    stateEventsOpen = true;
+    const v = parse(e); if (v) applyInfo(v);
+  });
+  es.addEventListener('daemon', e => {
+    if (stateEvents !== es) return;
+    const v = parse(e); if (v) applyDaemonState(v);
+  });
+  es.addEventListener('status', e => {
+    if (stateEvents !== es) return;
+    const v = parse(e); if (v) applyStatusState(v);
+  });
+  es.addEventListener('tasks', e => {
+    if (stateEvents !== es) return;
+    const v = parse(e); if (Array.isArray(v) && wantsTasks()) adoptTask(v);
+  });
+}
+/* 标签页在后台时不问（看不见的页面不用跟）；SSE 正常连通时由服务端推送，不再重复轮询 */
 async function pollInfo() {
-  if (!document.hidden) await loadInfo();
+  if (!document.hidden && !stateEventsOpen) await loadInfo();
   setTimeout(pollInfo, 2000);
 }

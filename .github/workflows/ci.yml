@@ -75,6 +75,8 @@ jobs:
         run: python3 tests/terminal.py --binary target/debug/iphone-control --test-dir target/debug/deps
       # 零依赖无头 Chrome CDP 端到端烟雾测试（复用刚编好的二进制，不依赖 npm 包、不触碰真机）
       - name: Viewer headless Chrome smoke test
+        # 平时 1 分钟左右；偶尔卡住不退出（#233 上卡了 20 多分钟），到时间就失败，不用等默认的 6 小时
+        timeout-minutes: 10
         run: node tests/viewer/smoke.mjs --binary target/debug/iphone-control
 
   # macOS（Apple Silicon）上能编译、测试通过；格式和平台无关，上面已经查过。Intel Mac 的发布包在同一台机器上交叉编译，

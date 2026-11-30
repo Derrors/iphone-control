@@ -5,7 +5,7 @@
 | 组件 | 版本 / 提交 | 许可证 | 引入方式 | 改动 |
 |---|---|---|---|---|
 | [DeviceKit](https://github.com/devicekit/DeviceKit/blob/fab82bd988405367c915143e293479f481e93ba0/Source/Device.generated.swift) | `fab82bd988405367c915143e293479f481e93ba0` | MIT | `crates/ictl-device/src/models.rs` | 提取 iPhone 和 iPad 的硬件标识与型号名称 |
-| [idevice](https://github.com/jkcoxson/idevice) | 上游 master `89702099`（0.1.68 之后、未发版） | MIT | `vendor/idevice`，`[patch.crates-io]` | 校验配对设备的 TLS 公钥和握手签名，要求无线服务加密，限制无线隧道 MTU。保留该上游提交的 cryptexd 修复 |
+| [idevice](https://github.com/jkcoxson/idevice) | 上游 master `89702099`（0.1.68 之后、未发版） | MIT | Cargo 通过 `[patch.crates-io]` 锁定[无线补丁 `3fb44ad`](https://github.com/Julian0197/idevice/commit/3fb44ad9a90f5a75244e84e029e49fae48f01dec) | 校验配对设备的 TLS 公钥和握手签名，要求无线服务加密，限制无线隧道 MTU。保留该上游提交的 cryptexd 修复 |
 | [jktcp](https://crates.io/crates/jktcp) | 0.1.8（间接） | MIT | crates.io | 无 |
 | [rmcp](https://github.com/modelcontextprotocol/rust-sdk) | 3.11.0 | Apache-2.0（部分历史代码 MIT） | crates.io | 无 |
 | [apple-codesign](https://github.com/indygreg/apple-platform-rs) | 0.29.0（取自 Impactor `3rdparty/apple-codesign-0.29.0`） | MPL-2.0 | `vendor/apple-codesign`，`[patch.crates-io]` | Impactor 的 0o755 权限补丁（上游提交 428b42f）；本仓库删掉了上游的 `tests/`、`docs/`、`src/testdata/`（单元测试的证书和密钥样例）、`Cargo.lock`、`Cargo.toml.orig`，Cargo.toml 去掉 `[[test]]` 目标、`zip` 依赖从 2.x 升到 9.5.1（修安全告警；只有公证功能用它写 zip，API 兼容）、`dialoguer` 从 0.11 升到 0.12（和本项目共用 console 0.16；只有它的命令行界面用到，本项目不调用），源码未改（因此 vendor 里的单元测试不能运行，本仓库也不跑它们） |

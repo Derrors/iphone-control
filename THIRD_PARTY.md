@@ -5,7 +5,7 @@
 | 组件 | 版本 / 提交 | 许可证 | 引入方式 | 改动 |
 |---|---|---|---|---|
 | [DeviceKit](https://github.com/devicekit/DeviceKit/blob/fab82bd988405367c915143e293479f481e93ba0/Source/Device.generated.swift) | `fab82bd988405367c915143e293479f481e93ba0` | MIT | `crates/ictl-device/src/models.rs` | 提取 iPhone 和 iPad 的硬件标识与型号名称 |
-| [idevice](https://github.com/jkcoxson/idevice) | 上游 master `89702099`（0.1.68 之后、未发版） | MIT | git 依赖，`[patch.crates-io]` | 无（0.1.68 的 cryptexd install 会挂住；发版后换回 crates.io） |
+| [idevice](https://github.com/jkcoxson/idevice) | 我们维护的 fork [Derrors/idevice](https://github.com/Derrors/idevice) 的 tag `v0.1.68-1`（上游 0.1.68 之后的 master，加 fork 自己的提交） | MIT | git 依赖，`[patch.crates-io]` | fork 上的改动：无线 lockdown 连接校验配对设备的身份，TLS 和网络发现加固，fork 的发版流程（见 fork 的提交记录） |
 | [jktcp](https://crates.io/crates/jktcp) | 0.1.8（间接） | MIT | crates.io | 无 |
 | [rmcp](https://github.com/modelcontextprotocol/rust-sdk) | 3.11.0 | Apache-2.0（部分历史代码 MIT） | crates.io | 无 |
 | [apple-codesign](https://github.com/indygreg/apple-platform-rs) | 0.29.0（取自 Impactor `3rdparty/apple-codesign-0.29.0`） | MPL-2.0 | `vendor/apple-codesign`，`[patch.crates-io]` | Impactor 的 0o755 权限补丁（上游提交 428b42f）；本仓库删掉了上游的 `tests/`、`docs/`、`src/testdata/`（单元测试的证书和密钥样例）、`Cargo.lock`、`Cargo.toml.orig`，Cargo.toml 去掉 `[[test]]` 目标、`zip` 依赖从 2.x 升到 9.5.1（修安全告警；只有公证功能用它写 zip，API 兼容）、`dialoguer` 从 0.11 升到 0.12（和本项目共用 console 0.16；只有它的命令行界面用到，本项目不调用），源码未改（因此 vendor 里的单元测试不能运行，本仓库也不跑它们） |

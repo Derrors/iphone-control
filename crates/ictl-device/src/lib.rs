@@ -314,6 +314,9 @@ impl Device {
             tag: dev.device_id,
             udid: dev.udid.clone(),
             device_id: dev.device_id,
+            // only USB devices are listed (`list_devices`): connected through usbmuxd, never over the network
+            connection_type: idevice::usbmuxd::Connection::Usb,
+            network_session: Default::default(),
             label: LABEL.into(),
         };
         Self { udid: dev.udid.clone(), provider: Arc::new(provider) }

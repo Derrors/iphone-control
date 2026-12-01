@@ -272,3 +272,20 @@ test('the composer sends a message to the task under way', async () => {
   await sendPrompt();
   assert.equal(calls.length, 1, 'a demo task takes no messages');
 });
+
+// A page that lost a task stops waiting for its messages too; sending one needs no phone connected
+test('a lost task leaves no message waiting, and a message needs no phone', () => {
+  const t = { id: 't1', status: 'running', steps: [{ note: 1, status: 'pending' }, { id: 1, status: 'running' }] };
+  const { lostTask } = handlers(['lostTask'], { tr: String });
+  lostTask(t);
+  assert.deepEqual(t.steps.map(s => s.status), ['undelivered', 'stopped']);
+  const send = { disabled: null };
+  const S = { mode: 'live', udid: null, tasks: [{ id: 't2', source: 'live', status: 'running', steps: [] }] };
+  const context = { S, ACTIVE, promptEl: { value: 'x', disabled: false }, $: () => send, activeTask: () => S.tasks.find(x => ACTIVE.includes(x.status)) };
+  const { syncSend } = handlers(['syncSend'], context);
+  syncSend();
+  assert.equal(send.disabled, false, 'unplugged: the message still goes to the task');
+  S.tasks = [];
+  syncSend();
+  assert.equal(send.disabled, true, 'no task and no device: nothing to start');
+});

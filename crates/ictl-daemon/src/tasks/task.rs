@@ -260,14 +260,23 @@ impl Task {
         steer: bool,
         gone: &mut Option<oneshot::Receiver<()>>,
     ) -> Response {
-        if let Err(r) = self.wait_running(gone).await {
-            return r;
-        }
-        let mut st = self.lock();
-        if !st.status.active() {
-            return refuse(ended_message());
-        }
+        let mut st = loop {
+            if let Err(r) = self.wait_running(gone).await {
+                return r;
+            }
+            let st = self.lock();
+            match st.status {
+                Status::Running => break st,
+                Status::Ended(_) => return refuse(ended_message()),
+                // paused or taken over between the wake-up and the lock: wait again
+                _ => continue,
+            }
+        };
         let looks = super::tool_looks(tool);
+        // the answer goes to a caller still there: the user's messages are taken only for it
+        if !st.said.is_empty() && left(gone) {
+            return cancelled();
+        }
         if !looks && let Some(r) = self.refuse_with_said(&mut st) {
             return r;
         }
@@ -277,6 +286,20 @@ impl Task {
         }
         let said = if looks && steer { self.take_said(&mut st, Some(id), "attached") } else { Vec::new() };
         Response::text(crate::protocol::TaskStepGo { step: id, said }.text())
+    }
+
+    /// [`super::Still::Said`]: the refusal with the user's messages, taken now for the answer the caller returns.
+    /// `None` when there is nothing to take any more (taken by another request, or the task was paused meanwhile):
+    /// the caller checks again
+    pub fn said_refusal(&self, gone: &mut Option<oneshot::Receiver<()>>) -> Option<Response> {
+        let mut st = self.lock();
+        if st.status != Status::Running || st.said.is_empty() {
+            return None;
+        }
+        if left(gone) {
+            return Some(cancelled());
+        }
+        self.refuse_with_said(&mut st)
     }
 
     /// The user's messages waiting for the agent, now given to it: logged as delivered (`how`: `attached` to a step's
@@ -300,6 +323,8 @@ impl Task {
             return None;
         }
         let said = self.take_said(st, None, "refused");
+        // what the agent said about the action it won't do now doesn't go with its next step
+        st.thought = None;
         let head = ictl_l10n::tr!(
             "这一步没有执行：用户在任务进行中补充了指令。先按用户的话调整计划，需要时重新看一下屏幕，再决定下一步：",
             "This step wasn't done: the user added instructions while the task was running. Adjust your plan to them first, look at the screen again if needed, then decide the next step:"
@@ -348,6 +373,16 @@ impl Task {
                 Status::Ended(_) => return Asked::Ended,
                 // paused, taken over or asked again between the wake-up and the lock: wait again
                 _ => continue,
+            }
+            // the user said something since the agent decided to ask: the question may be out of date ("not that
+            // item"), so it isn't asked; the agent gets the messages and adjusts first. Not a rejection
+            if !st.said.is_empty() {
+                if left(gone) {
+                    return Asked::Gone;
+                }
+                if let Some(r) = self.refuse_with_said(&mut st) {
+                    return Asked::Said(r);
+                }
             }
             let args = json!({"action": action, "detail": detail});
             let id = self.begin_step(&mut st, "iphone_confirm", &args, None, "waiting");
@@ -412,6 +447,7 @@ impl Task {
             )),
             Asked::Ended => refuse(ended_message()),
             Asked::Gone => cancelled(),
+            Asked::Said(r) => r,
             Asked::Rejected => {
                 self.lock().rejected = true;
                 refuse(ictl_l10n::tr!(
@@ -548,6 +584,11 @@ impl Task {
         self.emit(st, "note", d);
         Ok(())
     }
+}
+
+/// The caller of a request went away ([`crate::core::CallCtx::gone`])
+pub(super) fn left(gone: &mut Option<oneshot::Receiver<()>>) -> bool {
+    gone.as_mut().is_some_and(|g| g.try_recv().is_ok())
 }
 
 /// The user's messages, one numbered line each (a message's own line breaks kept, indented)

@@ -933,7 +933,16 @@ async fn a_message_goes_with_a_look_and_refuses_an_action() {
     let (agent, _) = admit(&ts, &tap(), Some(&t.token)).await.unwrap();
     say(&t, "等一下").unwrap();
     assert!(matches!(ts.still(&agent, &Request::Screenshot { region: None }), Still::Admitted), "a look isn't held");
-    assert!(matches!(ts.still(&agent, &tap()), Still::Refused(_)));
+    // asking whether to go on (a tap searching, a scroll: `may_continue`) stops the action and takes nothing
+    for _ in 0..2 {
+        assert!(matches!(ts.still(&agent, &tap()), Still::Said(_)));
+    }
+    assert!(!notes(&log_of(&t).await.0).iter().any(|d| d["id"] == 5 && d["status"] != "pending"), "not delivered");
+    // the caller answering its client takes them
+    let Still::Said(held) = ts.still(&agent, &tap()) else { panic!() };
+    let r = held.said_refusal(&mut None).unwrap();
+    assert!(matches!(&r, Response::Error { message, .. } if message.contains("等一下")), "{r:?}");
+    assert!(held.said_refusal(&mut None).is_none(), "taken once");
     assert!(matches!(ts.still(&agent, &tap()), Still::Admitted));
 
     let n = notes(&log_of(&t).await.0);
@@ -1025,4 +1034,51 @@ async fn messages_are_bounded_and_only_the_users() {
     };
     assert!(matches!(ts.handle(&req, Some(&t.token), None, &mut None).await, Some(Response::Error { .. })));
     assert_eq!(notes(&log_of(&t).await.0).len(), MAX_SAY_PENDING);
+}
+
+/// A question the agent asks after the user said something is out of date ("not that item"): it isn't asked, the
+/// agent gets the messages, and it isn't a rejection. Said while the question is up, they wait for the answer and go
+/// with the next action. `iphone_wait_for` may take 30 s to answer: it doesn't carry them, it is refused with them
+#[tokio::test]
+async fn a_question_after_a_message_is_not_asked() {
+    let ts = Arc::new(tasks());
+    let t = open(&ts);
+    say(&t, "别买商品 A，改买商品 B").unwrap();
+    let r = t.confirm("下单", "商品 A", &mut None).await;
+    assert!(matches!(&r, Response::Error { message, .. } if message.contains("改买商品 B")), "{r:?}");
+    let (log, _) = log_of(&t).await;
+    assert!(!log.iter().any(|e| e.event == "confirm"), "not asked");
+    assert_eq!(t.info().state, "running");
+
+    let asked = ask(&ts, &t);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(t.info().state, "waiting");
+    say(&t, "数量改成 2").unwrap();
+    t.control("confirm", None, true, None, None).unwrap();
+    assert!(matches!(asked.await.unwrap(), Response::Text { .. }), "the question up is answered as it was");
+    let r = ts.handle(&step_req("iphone_wait_for", true), Some(&t.token), None, &mut None).await.unwrap();
+    assert!(matches!(&r, Response::Error { message, .. } if message.contains("数量改成 2")), "{r:?}");
+    t.finish(true, "done");
+    assert_eq!(t.info().state, "completed", "the out-of-date question wasn't a rejection");
+}
+
+/// A caller gone by the time its step would take the user's messages (the answer would never reach it): they stay
+#[tokio::test]
+async fn a_caller_gone_leaves_the_messages() {
+    let ts = tasks();
+    let t = open(&ts);
+    say(&t, "用第二个账号").unwrap();
+    let (tx, rx) = oneshot::channel();
+    tx.send(()).unwrap();
+    let r = ts.handle(&step_req("iphone_screenshot", true), Some(&t.token), None, &mut Some(rx)).await.unwrap();
+    assert!(matches!(&r, Response::Error { message, .. } if message.contains("取消")), "{r:?}");
+    let (tx, rx) = oneshot::channel();
+    tx.send(()).unwrap();
+    assert!(message(ts.admit(&tap(), Some(&t.token), &mut None, &mut Some(rx)).await).contains("取消"));
+    let Some(Response::Text { text, .. }) =
+        ts.handle(&step_req("iphone_screenshot", true), Some(&t.token), None, &mut None).await
+    else {
+        panic!()
+    };
+    assert_eq!(crate::protocol::TaskStepGo::parse(&text).said, ["用第二个账号"]);
 }

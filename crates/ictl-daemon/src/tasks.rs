@@ -171,6 +171,10 @@ pub enum Still {
     Admitted,
     /// The task's request waits for it to run again (then is checked again)
     Wait(Arc<Task>),
+    /// An action of the task while the user's messages wait for it: not carried out. Only a caller that answers its
+    /// client with it takes them ([`Task::said_refusal`]); one that only asks whether to go on (a tap searching, a
+    /// scroll) stops and leaves them for the next step
+    Said(Arc<Task>),
     Refused(Response),
 }
 
@@ -222,15 +226,15 @@ pub(crate) fn observes(req: &Request) -> bool {
     )
 }
 
-/// Tools that only look at the phone: the user's messages go along with them ([`Request::TaskStep`]'s `steer`), while
-/// any other tool (one this doesn't know too) is refused with them, before it acts
+/// Tools that only look at the phone, at once: the user's messages go along with them ([`Request::TaskStep`]'s `steer`),
+/// while any other tool (one this doesn't know too) is refused with them, before it acts. Not `iphone_wait_for`: it
+/// may wait 30 s before its answer brings them, or never answer at all (stopped meanwhile)
 pub(crate) fn tool_looks(tool: &str) -> bool {
     matches!(
         tool,
         "iphone_screenshot"
             | "iphone_list_elements"
             | "iphone_status"
-            | "iphone_wait_for"
             | "iphone_list_apps"
             | "iphone_list_devices"
             | "iphone_app_logs"
@@ -248,6 +252,8 @@ enum Asked {
     Ended,
     /// The caller went away before the answer
     Gone,
+    /// Not asked: the user's messages came first ([`Task::refuse_with_said`]), this is the refusal with them
+    Said(Response),
 }
 
 fn cancelled() -> Response {
@@ -451,15 +457,29 @@ impl Tasks {
                     "The user manages Wi-Fi access on the host"
                 )));
             }
-            let waited = task.wait_running(gone).await?;
-            if acts(req) {
+            let mut waited = false;
+            loop {
+                waited |= task.wait_running(gone).await?;
                 let mut st = task.lock();
-                if let Some(r) = task.refuse_with_said(&mut st) {
-                    return Err(r);
+                match st.status {
+                    Status::Running => {}
+                    Status::Ended(_) => return Err(refuse(ended_message())),
+                    // paused or taken over between the wake-up and the lock: wait again
+                    _ => continue,
                 }
-                if st.recheck {
-                    return Err(look_first());
+                if acts(req) {
+                    // the answer goes to a caller still there: the user's messages are taken only for it
+                    if !st.said.is_empty() && task::left(gone) {
+                        return Err(cancelled());
+                    }
+                    if let Some(r) = task.refuse_with_said(&mut st) {
+                        return Err(r);
+                    }
+                    if st.recheck {
+                        return Err(look_first());
+                    }
                 }
+                break;
             }
             *expect_udid = Some(task.udid.clone());
             return Ok((Admission::Actor(task), waited));
@@ -472,14 +492,10 @@ impl Tasks {
     pub fn still(&self, admission: &Admission, req: &Request) -> Still {
         match admission {
             Admission::Actor(task) => {
-                let mut st = task.lock();
-                if st.status == Status::Running
-                    && acts(req)
-                    && let Some(r) = task.refuse_with_said(&mut st)
-                {
-                    return Still::Refused(r);
-                }
+                let st = task.lock();
                 match st.status {
+                    // nothing taken here: see `Still::Said`
+                    Status::Running if acts(req) && !st.said.is_empty() => Still::Said(task.clone()),
                     Status::Running if acts(req) && st.recheck => Still::Refused(look_first()),
                     Status::Running => Still::Admitted,
                     Status::Ended(_) => Still::Refused(refuse(ended_message())),

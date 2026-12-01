@@ -208,6 +208,7 @@ impl Task {
             }),
             Asked::Ended => Err(refuse(ended_message())),
             Asked::Gone => Err(cancelled()),
+            Asked::Said(r) => Err(r),
         }
     }
 }

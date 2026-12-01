@@ -419,7 +419,9 @@ async fn every_request_needs_the_login() {
             "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n{auth}Content-Length: 2\r\n\r\n{{}}"
         )
     };
-    for p in ["/api/button", "/api/agent/tasks", "/api/agent/tasks/abc/pause", "/api/select"] {
+    for p in
+        ["/api/button", "/api/agent/tasks", "/api/agent/tasks/abc/pause", "/api/agent/tasks/abc/say", "/api/select"]
+    {
         let r = exchange(&ctx, post(p, &tv)).await;
         assert!(status(&r) == "403" && (r.contains("只读") || r.contains("read-only")), "{p}: {r}");
     }
@@ -479,7 +481,13 @@ async fn an_agent_works_for_its_task_by_its_token_alone() {
     let finish = seen.lock().unwrap().iter().find(|q| q["op"] == "task_finish").cloned().unwrap();
     assert_eq!((finish["task"].as_str(), finish["summary"].as_str()), (Some("good"), Some("done")));
     // nothing else: not the page's API, not controlling its task, not opening another
-    for p in ["/api/agent/tasks/t1/confirm", "/api/agent/tasks/t1/resume", "/api/agent/tasks/open", "/api/button"] {
+    for p in [
+        "/api/agent/tasks/t1/confirm",
+        "/api/agent/tasks/t1/resume",
+        "/api/agent/tasks/t1/say",
+        "/api/agent/tasks/open",
+        "/api/button",
+    ] {
         let r = exchange(&ctx, post(p, "good", "{}")).await;
         assert!(matches!(status(&r).as_str(), "401" | "403"), "{p}: {r}");
     }
@@ -490,6 +498,18 @@ async fn an_agent_works_for_its_task_by_its_token_alone() {
     .await;
     assert_eq!(status(&r), "401", "{r}");
     assert!(!seen.lock().unwrap().iter().any(|q| q["op"] == "task_control"), "nothing reached the daemon's control");
+    // the user's login tells the task something: the words reach the daemon as they were sent (#146)
+    let body = r#"{"text":"用第二个账号"}"#;
+    let say = format!(
+        "POST /api/agent/tasks/t1/say HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+         Authorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
+        "o".repeat(64),
+        body.len()
+    );
+    exchange(&ctx, say).await;
+    let said = seen.lock().unwrap().iter().find(|q| q["op"] == "task_control").cloned().unwrap();
+    assert_eq!((said["action"].as_str(), said["text"].as_str()), (Some("say"), Some("用第二个账号")), "{said}");
+    assert!(said["by"].as_str().is_some_and(|b| b.starts_with("viewer:owner")), "{said}");
 }
 
 /// `iphone-control mcp --url`: stdio on one side, this viewer's /mcp on the other; with the login, and with a

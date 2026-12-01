@@ -122,6 +122,12 @@ impl Daemon {
             match self.tasks.still(admission, req) {
                 Still::Admitted => return Ok(g),
                 Still::Refused(r) => return Err(r),
+                // answered to the client: the user's messages are taken now (else checked again)
+                Still::Said(t) => {
+                    if let Some(r) = t.said_refusal(gone) {
+                        return Err(r);
+                    }
+                }
                 Still::Wait(t) => {
                     drop(g);
                     t.wait_running(gone).await?;
@@ -387,6 +393,11 @@ impl Daemon {
                     match self.tasks.still(admission, &req) {
                         crate::tasks::Still::Admitted => break,
                         crate::tasks::Still::Refused(r) => return r,
+                        crate::tasks::Still::Said(t) => {
+                            if let Some(r) = t.said_refusal(&mut ctx.gone) {
+                                return r;
+                            }
+                        }
                         crate::tasks::Still::Wait(t) => {
                             if let Err(r) = t.wait_running(&mut ctx.gone).await {
                                 return r;
@@ -449,6 +460,11 @@ impl Daemon {
                     match self.tasks.still(admission, &req) {
                         crate::tasks::Still::Admitted => break,
                         crate::tasks::Still::Refused(r) => return r,
+                        crate::tasks::Still::Said(t) => {
+                            if let Some(r) = t.said_refusal(&mut ctx.gone) {
+                                return r;
+                            }
+                        }
                         crate::tasks::Still::Wait(t) => {
                             if let Err(r) = t.wait_running(&mut ctx.gone).await {
                                 return r;

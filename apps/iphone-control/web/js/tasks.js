@@ -192,7 +192,10 @@ async function streamClosed(task, id, tries = 0) {
 function lostTask(t, summary = tr('页面刷新时这个任务还在执行，刷新后页面不再跟踪它的进度。')) {
   t.reattach = false; t.status = 'stopped'; t.endedAt = t.endedAt || Date.now(); t.es?.close();
   t.summary = summary;
-  t.steps.forEach(st => { if (st.status === 'running' || st.status === 'waiting') st.status = 'stopped'; });
+  t.steps.forEach(st => {
+    if (st.note != null) { if (st.status === 'pending') st.status = 'undelivered'; }
+    else if (st.status === 'running' || st.status === 'waiting') st.status = 'stopped';
+  });
 }
 /* 正在进行、但这个页面还没跟着的任务（页面刷新过，或者是在别处开的）：接上，事件会从头重放。
  * 任务列表随 /api/info 的轮询一起来（loadInfo 在 wantsTasks() 时带 tasks=1），不再单独轮询 */
@@ -226,7 +229,9 @@ async function liveControl(task, action, body) {
 function clearPromptError() { promptErr.hidden = true; promptErr.textContent = ''; promptEl.removeAttribute('aria-invalid'); $('#composer').classList.remove('invalid'); }
 function syncSend() {
   const empty = !promptEl.value.trim();
-  $('#send').disabled = promptEl.disabled || empty || (S.mode === 'live' && !S.udid);
+  // a message to the task under way doesn't need the phone connected (an unplugged phone doesn't end the task)
+  const steer = activeTask()?.source === 'live';
+  $('#send').disabled = promptEl.disabled || empty || (!steer && S.mode === 'live' && !S.udid);
 }
 function autosize() { promptEl.style.height = 'auto'; promptEl.style.height = Math.min(promptEl.scrollHeight, 176) + 'px'; syncSend(); }
 try {

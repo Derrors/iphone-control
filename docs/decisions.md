@@ -4,9 +4,9 @@
 
 ## D1：基于 idevice，而不是从协议层自己写
 
-- **决定**：设备通讯全部基于 `idevice`。版本用 `[patch.crates-io]` 锁定基于上游 `89702099` 的[无线补丁 `3fb44ad`](https://github.com/Julian0197/idevice/commit/3fb44ad9a90f5a75244e84e029e49fae48f01dec)。该版本包含 cryptexd 安装修复和配对设备的 TLS 身份校验。两项修复均发版后换回 crates.io。
+- **决定**：设备通讯全部基于 `idevice`。版本用 `[patch.crates-io]` 指向我们维护的 fork [Derrors/idevice](https://github.com/Derrors/idevice) 的 tag（现为 `v0.1.68-1`）：上游 master 之上加我们自己的修复，按 `v<上游版本>-<N>` 打 tag，Cargo.lock 锁住提交。2026-11-30 之前锁的是上游 master 的 `89702099`（0.1.68 发版代码的 cryptexd install 会挂住，修复在 master、未发版），fork 包含它。
 - **理由**：它已覆盖我们需要的全部能力：usbmuxd、lockdown、CoreDeviceProxy 用户态隧道、RSD、cryptexd 个性化镜像安装、universalhidservice/indigo HID、screencaptureservice、XCTest 启动 WDA、WDA 客户端；MIT；StikDebug、CrossCode 等在生产中使用；Impactor 也依赖它，和签名部分同源。
-- **代价**：0.2.0 之前每个小版本都可能有破坏性变更；主要一人维护；`tss` 自述部分支持、TCP 栈自述 "naive"。
+- **代价**：0.2.0 之前每个小版本都可能有破坏性变更；主要一人维护；fork 要自己跟上游同步；`tss` 自述部分支持、TCP 栈自述 "naive"。
 - **重新评估**：spike 第 4、5 项不过时（已全部通过，见 [spike-results](dev/archive/spike-results.md)）。
 
 ## D2：守护进程独占设备，MCP 是薄客户端

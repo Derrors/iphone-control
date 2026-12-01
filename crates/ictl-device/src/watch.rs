@@ -179,7 +179,7 @@ impl UsbEventFilter {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
     use idevice::usbmuxd::UsbmuxdDevice;
 
@@ -203,7 +203,7 @@ mod tests {
             f.filter(UsbmuxdListenEvent::Connected(dev(
                 2,
                 "WIFI-4",
-                Connection::Network((Ipv4Addr::LOCALHOST, 0).into())
+                Connection::Network(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             ))),
             None
         );
@@ -211,7 +211,7 @@ mod tests {
             f.filter(UsbmuxdListenEvent::Connected(dev(
                 3,
                 "WIFI-6",
-                Connection::Network((Ipv6Addr::LOCALHOST, 0).into())
+                Connection::Network(SocketAddr::from((Ipv6Addr::LOCALHOST, 0)))
             ))),
             None
         );
@@ -229,7 +229,7 @@ mod tests {
             f.filter(UsbmuxdListenEvent::Connected(dev(
                 5,
                 "WIFI-5",
-                Connection::Network((Ipv4Addr::LOCALHOST, 0).into())
+                Connection::Network(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             ))),
             None
         );
@@ -249,7 +249,7 @@ mod tests {
                 f.filter(UsbmuxdListenEvent::Connected(dev(
                     id,
                     "WIFI",
-                    Connection::Network((Ipv4Addr::LOCALHOST, 0).into()),
+                    Connection::Network(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
                 ))),
                 None
             );
@@ -264,7 +264,7 @@ mod tests {
                 f.filter(UsbmuxdListenEvent::Connected(dev(
                     id,
                     "WIFI",
-                    Connection::Network((Ipv4Addr::LOCALHOST, 0).into()),
+                    Connection::Network(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
                 ))),
                 None
             );
@@ -279,8 +279,13 @@ mod tests {
         assert_eq!(f.filter(UsbmuxdListenEvent::Disconnected(104)), None);
 
         // Removing and re-inserting an ID before compaction must not let the stale queue entry evict the fresh one.
-        let net =
-            |id| UsbmuxdListenEvent::Connected(dev(id, "WIFI", Connection::Network((Ipv4Addr::LOCALHOST, 0).into())));
+        let net = |id| {
+            UsbmuxdListenEvent::Connected(dev(
+                id,
+                "WIFI",
+                Connection::Network(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            ))
+        };
         assert_eq!(f.filter(net(200)), None);
         assert_eq!(f.filter(UsbmuxdListenEvent::Disconnected(200)), None);
         assert_eq!(f.filter(net(201)), None);

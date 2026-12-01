@@ -54,7 +54,7 @@ idevice = { version = "=0.1.68", default-features = false, features = [
     "crashreportcopymobile",
 ] }
 # transport-streamable-http-server：控制台的 /mcp（MCP over HTTP）
-rmcp = { version = "=3.11.0", features = ["server", "transport-io", "transport-streamable-http-server"] }
+rmcp = { version = "=3.12.0", features = ["server", "transport-io", "transport-streamable-http-server"] }
 http = "=1.5.0"
 http-body-util = "=0.1.5"
 # the viewer's HTTP/1.1 server (already in the tree through reqwest and rmcp)
@@ -83,7 +83,7 @@ tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 base64 = "=0.23.1"
 anyhow = "=1.0.105"
-plist = "=1.10.4"
+plist = "=1.10.5"
 uuid = { version = "=1.29.3", features = ["v4"] }
 # 和 plume_core 同一份：比对证书和本机签名私钥的公钥（ictl-sign）
 rsa = "=0.9.10"
@@ -114,8 +114,9 @@ ictl-mcp = { path = "crates/ictl-mcp" }
 # 它自己的 [patch] 不生效，所以这里 vendor 打过补丁的副本（docs/decisions.md D6）。
 [patch.crates-io]
 apple-codesign = { path = "vendor/apple-codesign" }
-# Based on upstream 89702099. The patch authenticates wireless lockdown with the pairing key.
-idevice = { git = "https://github.com/Julian0197/idevice", rev = "3fb44ad9a90f5a75244e84e029e49fae48f01dec" }
+# idevice 用我们维护的 fork（Derrors/idevice）：上游 master 之上加了自己的修复，按 v<上游版本>-<N> 打 tag 发版。
+# 0.1.68 发版代码的 cryptexd install 会挂住（persistence 字段错、隧道 MSS），fork 包含上游的修复。Cargo.lock 锁着提交
+idevice = { git = "https://github.com/Derrors/idevice", tag = "v0.1.68-1" }
 
 # 测试里现场生成 RSA 密钥（ictl-sign）：不开优化的话大数运算要十几秒
 [profile.dev.package.num-bigint-dig]

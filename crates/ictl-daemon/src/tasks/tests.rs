@@ -1082,3 +1082,26 @@ async fn a_caller_gone_leaves_the_messages() {
     };
     assert_eq!(crate::protocol::TaskStepGo::parse(&text).said, ["用第二个账号"]);
 }
+
+/// What the user says while a tool runs goes back with its result (`steer` on task_step_done), a round sooner than
+/// the next step; an older client is answered `ok` and the messages wait; paused meanwhile, they wait too; taken once
+#[tokio::test]
+async fn a_message_said_while_a_tool_runs_goes_back_with_its_result() {
+    let ts = tasks();
+    let t = open(&ts);
+    let done = |step: u64, steer: bool| Request::TaskStepDone { step, ok: true, ms: 5, text: "ok".into(), steer };
+    let tok = Some(t.token.as_str());
+    ts.handle(&step_req("iphone_press_button", true), tok, None, &mut None).await;
+    say(&t, "接下来打开设置").unwrap();
+    assert_eq!(ts.handle(&done(1, false), tok, None, &mut None).await, Some(Response::text("ok")), "older client");
+    ts.handle(&step_req("iphone_screenshot", false), tok, None, &mut None).await;
+    t.control("pause", None, false, None, None).unwrap();
+    assert_eq!(ts.handle(&done(2, true), tok, None, &mut None).await, Some(Response::text("ok")), "paused: waits");
+    t.control("resume", None, false, None, None).unwrap();
+    let Some(Response::Text { text, .. }) = ts.handle(&done(2, true), tok, None, &mut None).await else { panic!() };
+    let go = crate::protocol::TaskStepGo::parse(&text);
+    assert_eq!((go.step, go.said), (2, vec!["接下来打开设置".to_owned()]));
+    assert_eq!(ts.handle(&done(2, true), tok, None, &mut None).await, Some(Response::text("ok")), "taken once");
+    let n = notes(&log_of(&t).await.0);
+    assert_eq!(n.last().unwrap(), &json!({"id": 1, "status": "delivered", "how": "attached", "step": 2}));
+}

@@ -302,6 +302,17 @@ impl Task {
         self.refuse_with_said(&mut st)
     }
 
+    /// [`crate::protocol::Request::TaskStepDone`] with `steer`: the user's messages that came while step `step`'s tool
+    /// ran, taken to go back with its result (logged as attached to it). Only while the task runs (paused or taken
+    /// over meanwhile, they wait for the next step) and for a caller still there
+    pub(super) fn said_with_result(&self, step: u64, gone: &mut Option<oneshot::Receiver<()>>) -> Vec<String> {
+        let mut st = self.lock();
+        if st.status != Status::Running || st.said.is_empty() || left(gone) {
+            return Vec::new();
+        }
+        self.take_said(&mut st, Some(step), "attached")
+    }
+
     /// The user's messages waiting for the agent, now given to it: logged as delivered (`how`: `attached` to a step's
     /// result, or `refused` with an action)
     fn take_said(&self, st: &mut TaskState, step: Option<u64>, how: &str) -> Vec<String> {

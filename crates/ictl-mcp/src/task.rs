@@ -55,13 +55,21 @@ pub async fn before(socket: &std::path::Path, tool: &str, args: &Map<String, Val
     }
 }
 
-/// Reports a finished call. `result` is the serialized tool result (`content`, `isError`)
-pub async fn after(socket: &std::path::Path, step: u64, result: &Value, ms: u64) {
+/// Reports a finished call. `result` is the serialized tool result (`content`, `isError`). Returns what the user said
+/// while the tool ran, to go in front of its result (an older daemon answers `ok`: nothing)
+pub async fn after(socket: &std::path::Path, step: u64, result: &Value, ms: u64) -> Vec<String> {
     let ok = result["isError"].as_bool() != Some(true);
-    let req = Request::TaskStepDone { step, ok, ms, text: summarize(result) };
-    if let Err(e) = protocol::call(socket, &req, Some(std::time::Duration::from_secs(10))).await {
-        // stdout is the MCP protocol: stderr only
-        eprintln!("task: {e}");
+    let req = Request::TaskStepDone { step, ok, ms, text: summarize(result), steer: true };
+    match protocol::call(socket, &req, Some(std::time::Duration::from_secs(10))).await {
+        Ok(Response::Text { text, .. }) if text.trim_start().starts_with('{') => {
+            protocol::TaskStepGo::parse(&text).said
+        }
+        Ok(_) => Vec::new(),
+        Err(e) => {
+            // stdout is the MCP protocol: stderr only
+            eprintln!("task: {e}");
+            Vec::new()
+        }
     }
 }
 
@@ -157,6 +165,32 @@ mod tests {
         let text = ictl_l10n::with_lang(ictl_l10n::Lang::En, || said_text(&said));
         assert!(text.starts_with("[The user added while the task was running]"), "{text}");
         assert!(text.ends_with("1. 用第二个账号\n2. 跳过\n   领券页"), "{text}");
+        std::fs::remove_file(socket).unwrap();
+    }
+
+    /// The result's report asks for what the user said while the tool ran (`steer`) and gives it back; an older daemon's
+    /// `ok` gives nothing
+    #[tokio::test]
+    async fn a_result_report_brings_back_what_was_said_meanwhile() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let socket = std::path::PathBuf::from(format!("/tmp/ictl-task-done-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let daemon = tokio::spawn(async move {
+            for reply in [protocol::TaskStepGo { step: 3, said: vec!["换成爸爸".into()] }.text(), "ok".into()] {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                let mut line = String::new();
+                BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!((req["op"].as_str(), req["steer"].as_bool()), (Some("task_step_done"), Some(true)), "{req}");
+                let reply = serde_json::to_string(&Response::text(reply)).unwrap();
+                peer.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            }
+        });
+        let result = json!({"content": [{"type": "text", "text": "已按 home"}]});
+        assert_eq!(after(&socket, 3, &result, 10).await, ["换成爸爸"]);
+        assert!(after(&socket, 3, &result, 10).await.is_empty());
+        daemon.await.unwrap();
         std::fs::remove_file(socket).unwrap();
     }
 

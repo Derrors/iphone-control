@@ -332,8 +332,7 @@ impl Daemon {
             g.offline_wifi = false;
             let same_phone = g.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&seen.udid));
             g.handoff = if same_phone {
-                let label = crate::devices::link_label(seen.link, &[]);
-                self.log.log(&ictl_l10n::log_trf!("改经 {label} 控制", "Switched connection: {label}"));
+                self.log.log(&crate::devices::switched_log(seen.link));
                 Some(seen.link)
             } else {
                 None

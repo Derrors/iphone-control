@@ -839,6 +839,11 @@ impl Tunnel {
         self.hid.is_some()
     }
 
+    /// Where the open HID session has a finger down (HID coordinates), if it has
+    pub fn hid_contact(&self) -> Option<(u16, u16)> {
+        self.hid.as_ref().and_then(HidSession::contact)
+    }
+
     /// The HID session if it is already open (no request to the phone)
     pub fn open_hid(&mut self) -> Option<&mut HidSession> {
         self.hid.as_mut()

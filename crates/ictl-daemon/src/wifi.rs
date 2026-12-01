@@ -134,10 +134,19 @@ impl Daemon {
             (_, Some(u)) if !on => u.clone(),
             (Some(q), _) => {
                 devices.iter().find(|i| i.udid.eq_ignore_ascii_case(q)).map(|i| i.udid.clone()).ok_or_else(|| {
-                    ictl_l10n::trf!(
-                        "没有找到 UDID 为 {q} 的设备；用 iphone-control devices 查看 UDID",
-                        "Device UDID {q} was not found. See iphone-control devices for its UDID"
-                    )
+                    // turning it on is done over USB: a phone that isn't plugged in is the usual reason it isn't here
+                    // (unplugged after `wifi off`), not a mistyped UDID
+                    if on {
+                        ictl_l10n::trf!(
+                            "UDID 为 {q} 的设备没有经 USB 接着：打开 Wi-Fi 控制要先用数据线连接这台手机（iphone-control devices 查看接着的设备）",
+                            "Device UDID {q} isn't connected by USB: plug this phone in to enable Wi-Fi control (iphone-control devices lists the connected ones)"
+                        )
+                    } else {
+                        ictl_l10n::trf!(
+                            "没有找到 UDID 为 {q} 的设备；用 iphone-control devices 查看 UDID",
+                            "Device UDID {q} was not found. See iphone-control devices for its UDID"
+                        )
+                    }
                 })?
             }
             (None, _) => self
@@ -281,6 +290,19 @@ mod tests {
                 assert!(e.to_string().contains("USB"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn turning_wifi_on_for_a_phone_not_plugged_in_asks_for_usb() {
+        let (daemon, root) = crate::core::tests::test_daemon("wifi-on-unplugged");
+        let g = daemon.inner.lock().await;
+        ictl_l10n::with_lang(ictl_l10n::Lang::En, || {
+            let on = daemon.wifi_target(&g, Some("DEVICE-A"), true).unwrap_err().to_string();
+            assert!(on.contains("USB") && on.contains("DEVICE-A"), "{on}");
+            let off = daemon.wifi_target(&g, Some("DEVICE-A"), false).unwrap_err().to_string();
+            assert!(off.contains("not found"), "{off}");
+        });
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

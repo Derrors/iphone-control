@@ -250,6 +250,15 @@ impl Daemon {
             self.drop_tunnel(g).await;
             return Err(ictl_l10n::trf!("HID 后备路线不可用：{e}", "HID fallback unavailable: {e}").into());
         }
+        // the gesture a lost session left with a finger down (a viewer drag during an unplug): finished where it was,
+        // before anything else is sent, or the phone swallows the next one
+        if !was_open && let Some(contact) = crate::core::take_lost_contact(g, &device.udid) {
+            let hid = g.tunnel.as_mut().and_then(Tunnel::open_hid).expect("刚建好");
+            match hid.finish_at(contact).await {
+                Ok(()) => tracing::info!("finished the gesture the lost HID session left down on {}", device.udid),
+                Err(e) => tracing::warn!("finishing the gesture left down on {} failed: {e}", device.udid),
+            }
+        }
         Ok(g.tunnel.as_mut().and_then(Tunnel::open_hid).expect("刚建好"))
     }
 

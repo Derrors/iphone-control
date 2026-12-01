@@ -187,8 +187,45 @@ async fn dropping_an_unconfirmed_hid_session_keeps_its_recovery_marker() {
     drop_tunnel(&mut g).await;
     assert!(marker.is_file());
     g.hid_marker = Some(marker.clone());
-    hid_closed(&mut g, true);
+    hid_closed(&mut g, true, None);
     assert!(!marker.exists() && !g.hid_orphans.contains_key("PHONE"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_gesture_a_lost_session_left_down_is_finished_on_that_phone_only() {
+    let (d, dir) = test_daemon("hid-lost-contact");
+    let mut g = d.inner.lock().await;
+    let dir_m = d.cfg.hid_marker_dir();
+    // lost with its connection, a finger down: kept for that phone's next session, and this daemon's leftover
+    g.hid_marker = crate::hidmark::mark(&dir_m, "PHONE");
+    hid_closed(&mut g, false, Some((100, 200)));
+    assert!(g.hid_lost_here.contains("PHONE"));
+    assert_eq!(take_lost_contact(&mut g, "other"), None);
+    assert_eq!(take_lost_contact(&mut g, "phone"), Some((100, 200)));
+    assert_eq!(take_lost_contact(&mut g, "PHONE"), None, "finished once");
+    // stopped properly: its release went with it, nothing to finish; no longer this daemon's leftover
+    g.hid_marker = crate::hidmark::mark(&dir_m, "PHONE");
+    hid_closed(&mut g, true, Some((1, 2)));
+    assert!(g.lost_contact.is_none());
+    assert!(!g.hid_lost_here.contains("PHONE") && !g.hid_orphans.contains_key("PHONE"));
+    // lost with no finger down: nothing to finish
+    g.hid_marker = crate::hidmark::mark(&dir_m, "PHONE");
+    hid_closed(&mut g, false, None);
+    assert!(g.lost_contact.is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_marker_an_earlier_daemon_left_is_not_this_daemons() {
+    let dir = std::env::temp_dir().join(format!("ictl-core-hid-earlier-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = Config::from_env(&dir);
+    crate::hidmark::mark(&cfg.hid_marker_dir(), "PHONE").unwrap();
+    let d = Daemon::new(cfg);
+    let g = d.inner.lock().await;
+    assert!(g.hid_orphans.contains_key("PHONE") && !g.hid_lost_here.contains("PHONE"));
+    drop(g);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

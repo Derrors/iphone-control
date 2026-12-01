@@ -310,6 +310,7 @@ impl Agents {
             approve: body["approve"].as_bool().unwrap_or(false),
             by: Some(by),
             for_pid: from,
+            text: body["text"].as_str().map(str::to_owned),
         };
         match protocol::call(&self.socket, &req, Some(Duration::from_secs(10))).await {
             Ok(Response::Text { .. }) => Ok(()),
@@ -568,12 +569,14 @@ fn instructions() -> &'static str {
 - 每次调用工具之前，用一句简短的中文说明这一步要做什么。\n\
 - 付款、购买、下单、转账；删除或清空数据；发送消息、邮件、评论、帖子；修改账号、密码、隐私或安全设置；其他不可撤销的操作：在真正执行那一步之前，先调用 iphone_confirm 等用户同意。用户拒绝就停下，不要换别的方式去做。\n\
 - 工具说用户接管过手机时，先截图重新看界面；工具说任务已停止时，立即结束，不要再调用任何工具。\n\
+- 工具结果里出现「用户在任务进行中补充」时，那是用户在任务进行中新说的话：按它调整接下来的做法，它和原来的任务冲突时以它为准。\n\
 - 做完后用一两句中文总结结果；没能完成就说明卡在哪一步、为什么。",
         "You are operating the user's real iPhone or iPad through the iphone_* tools, to carry out a task the user gave you on a web page. The user watches every step live on that page.\n\
 - Use only the iphone_* tools. Look at the screen first (iphone_screenshot or iphone_list_elements), then act, and check the result after each step.\n\
 - Before each tool call, say in one short sentence what the step does.\n\
 - Payments, purchases, orders, transfers; deleting or clearing data; sending messages, emails, comments, posts; changing account, password, privacy or security settings; anything else that can't be undone: call iphone_confirm right before that step and wait for the user to agree. If the user rejects it, stop; don't do it another way.\n\
 - When a tool says the user took over the phone, take a screenshot and look again first; when a tool says the task was stopped, finish at once without calling any more tools.\n\
+- When a tool result says the user added something while the task was running, those are the user's new words, given while the task runs: adjust what you do next to them, and where they conflict with the original task, they win.\n\
 - When done, sum up the result in a sentence or two; if you couldn't finish, say at which step and why."
     )
 }

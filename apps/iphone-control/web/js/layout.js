@@ -19,7 +19,7 @@ function keepFocus(fn) {
 setInterval(() => {
   const t = activeTask(); if (!t) return;
   const el = $(`[data-runtime="${CSS.escape(t.id)}"]`); if (el) el.textContent = mmss(Date.now() - t.startedAt);
-  const m = $(`[data-elapsed="${CSS.escape(t.id)}"]`); if (m) m.textContent = `${t.steps.length} ${tr('步')} · ${mmss(Date.now() - t.startedAt)}`;
+  const m = $(`[data-elapsed="${CSS.escape(t.id)}"]`); if (m) m.textContent = `${stepCount(t)} ${tr('步')} · ${mmss(Date.now() - t.startedAt)}`;
 }, 1000);
 
 /* ---------- 视图：≥1280 三栏；1024–1279 右栏抽屉；<1024 三个标签页 ---------- */
@@ -303,7 +303,7 @@ const TASKS_KEY = 'ictl.tasks', MAX_TASKS = 50;
 function serializeTasks(withThumbs) {
   return JSON.stringify(S.tasks.slice(-MAX_TASKS).map(t => ({
     id: t.id, prompt: t.prompt, status: t.status, source: t.source, agent: t.agent, apps: t.apps, startedAt: t.startedAt, endedAt: t.endedAt, summary: t.summary, remoteId: t.remoteId,
-    steps: t.steps.map(st => ({ id: st.id, n: st.n, thought: st.thought, tool: st.tool, args: st.args, status: st.status, ms: st.ms, result: st.result, confirm: st.confirm, gesture: st.gesture }))
+    steps: t.steps.map(st => ({ id: st.id, note: st.note, n: st.n, thought: st.thought, tool: st.tool, args: st.args, status: st.status, ms: st.ms, result: st.result, confirm: st.confirm, gesture: st.gesture }))
   })));
 }
 let saveTimer = 0;

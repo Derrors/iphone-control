@@ -111,8 +111,12 @@ async function runDemo(task) {
 }
 function finish(task, status, summary) {
   task.status = status; task.endedAt = Date.now(); task.summary = summary; task.es?.close();
-  // a step still open when the task ends was cut off (an older daemon doesn't close them all before done)
-  task.steps.forEach(st => { if (st.status === 'running' || st.status === 'waiting') st.status = 'stopped'; });
+  // a step still open when the task ends was cut off (an older daemon doesn't close them all before done);
+  // a message to the agent still waiting never reached it
+  task.steps.forEach(st => {
+    if (st.note != null) { if (st.status === 'pending') st.status = 'undelivered'; }
+    else if (st.status === 'running' || st.status === 'waiting') st.status = 'stopped';
+  });
   S.expanded.delete(task.id);  // 完成后步骤自动收起，用户可以手动展开
   renderAll(); scrollConvo();
   show(status === 'success' ? tr('AI 任务已完成') : status === 'failed' ? tr('AI 任务没有完成') : tr('AI 任务已停止'), status === 'failed' ? 'err' : null);
@@ -125,6 +129,16 @@ function upsertStep(task, d) {
   Object.assign(s, d);
   return s;
 }
+/* 用户在任务进行中补充的话（note 事件：pending → delivered / undelivered），按 id 放在步骤里它发出的位置；事件流重放时不重复 */
+function upsertNote(task, d) {
+  let s = task.steps.find(x => x.note === d.id);
+  if (!s) { s = { note: d.id, n: task.steps.length + 1, status: 'pending' }; task.steps.push(s); }
+  if (d.text != null) s.thought = d.text;
+  if (d.status) s.status = d.status;
+  return s;
+}
+/* 步骤数：不算用户的补充 */
+function stepCount(t) { return t.steps.filter(s => s.note == null).length; }
 async function runLive(task) {
   try {
     const v = await api('/api/agent/tasks', { prompt: task.prompt, agent: task.agent, apps: task.apps || [] });
@@ -146,6 +160,7 @@ function follow(task, id) {
       if (d.gesture && !marked.has(d.id)) { marked.add(d.id); const g = d.gesture; drawMark(g.kind, 'ai', { x: g.x, y: g.y }, g.x2 != null ? { x: g.x2, y: g.y2 } : null); }
       renderTurns(true);
     });
+    es.addEventListener('note', e => { upsertNote(task, JSON.parse(e.data)); renderTurns(true); });
     es.addEventListener('confirm', e => { const d = JSON.parse(e.data); upsertStep(task, { id: d.step, status: 'waiting', confirm: d }); task.status = 'waiting'; renderAll(); scrollConvo(); });
     // a state this page doesn't know (a newer daemon's) is left alone: the task keeps the last one it knows
     es.addEventListener('state', e => { const d = JSON.parse(e.data); if (ACTIVE.includes(task.status) && ACTIVE.includes(d.state)) { task.status = d.state; renderAll(); } });
@@ -177,7 +192,10 @@ async function streamClosed(task, id, tries = 0) {
 function lostTask(t, summary = tr('页面刷新时这个任务还在执行，刷新后页面不再跟踪它的进度。')) {
   t.reattach = false; t.status = 'stopped'; t.endedAt = t.endedAt || Date.now(); t.es?.close();
   t.summary = summary;
-  t.steps.forEach(st => { if (st.status === 'running' || st.status === 'waiting') st.status = 'stopped'; });
+  t.steps.forEach(st => {
+    if (st.note != null) { if (st.status === 'pending') st.status = 'undelivered'; }
+    else if (st.status === 'running' || st.status === 'waiting') st.status = 'stopped';
+  });
 }
 /* 正在进行、但这个页面还没跟着的任务（页面刷新过，或者是在别处开的）：接上，事件会从头重放。
  * 任务列表随 /api/info 的轮询一起来（loadInfo 在 wantsTasks() 时带 tasks=1），不再单独轮询 */
@@ -211,7 +229,9 @@ async function liveControl(task, action, body) {
 function clearPromptError() { promptErr.hidden = true; promptErr.textContent = ''; promptEl.removeAttribute('aria-invalid'); $('#composer').classList.remove('invalid'); }
 function syncSend() {
   const empty = !promptEl.value.trim();
-  $('#send').disabled = promptEl.disabled || empty || (S.mode === 'live' && !S.udid);
+  // a message to the task under way doesn't need the phone connected (an unplugged phone doesn't end the task)
+  const steer = activeTask()?.source === 'live';
+  $('#send').disabled = promptEl.disabled || empty || (!steer && S.mode === 'live' && !S.udid);
 }
 function autosize() { promptEl.style.height = 'auto'; promptEl.style.height = Math.min(promptEl.scrollHeight, 176) + 'px'; syncSend(); }
 try {
@@ -223,7 +243,10 @@ try {
   }
 } catch { /* No draft when session storage is unavailable. */ }
 function sendPrompt() {
-  if (activeTask() || (S.mode === 'live' && !S.udid)) return;
+  // 任务进行中，输入框里写的是给它的补充（只对真实任务）
+  const running = activeTask();
+  if (running) return running.source === 'live' ? sendSay(running) : undefined;
+  if (S.mode === 'live' && !S.udid) return;
   const text = promptEl.value.trim();
   if (!text) {
     promptErr.textContent = tr('先写下要 AI 做的事，例如「打开设置，查看系统版本」。'); promptErr.hidden = false;
@@ -235,6 +258,24 @@ function sendPrompt() {
   }
   clearPromptError();
   if (startTask(text)) { promptEl.value = ''; autosize(); }
+}
+/* 补充给进行中的任务：AI 下一次调用工具时看到；要做的那一步会先停下、不执行（守护进程 docs/task-control.md 5.7） */
+const MAX_SAY = 2000;
+let saying = false;
+async function sendSay(t) {
+  const text = promptEl.value.trim();
+  if (!text || saying) return;
+  if (S.readOnly) { show(tr('只读登录：只能看，不能操作'), 'warn'); return; }
+  if (!t.remoteId) { show(tr('还在连接这个任务，稍等一下再发'), 'warn'); return; }
+  if (text.length > MAX_SAY) { show(tr('一条最多 2000 个字'), 'warn'); return; }
+  saying = true;
+  try {
+    await api(`/api/agent/tasks/${encodeURIComponent(t.remoteId)}/say`, { text });
+    // a reply that comes after the task ended leaves what is typed now alone
+    if (promptEl.value.trim() === text) { promptEl.value = ''; autosize(); }
+    show(tr('已发给 AI，它下一步时会看到'));
+  } catch (e) { show(`${tr('没发出去：')}${e.message || e}`, 'err'); }
+  finally { saying = false; }
 }
 function startTask(text, apps = S.scope) {
   if (activeTask()) return false;
@@ -306,7 +347,7 @@ function stopTask() {
   t.steps.forEach(s => { if (s.status === 'running' || s.status === 'waiting') s.status = 'stopped'; });
   t.confirmResolve?.(false);
   if (t.source === 'live') liveControl(t, 'stop');
-  finish(t, 'stopped', `${tr('在第')} ${t.steps.length} ${tr('步停下了。已经做完的操作不会撤销。')}`);
+  finish(t, 'stopped', `${tr('在第')} ${stepCount(t)} ${tr('步停下了。已经做完的操作不会撤销。')}`);
 }
 function gotoConfirm() {
   setView('agent');
@@ -362,6 +403,12 @@ function describeStep(s) {
 }
 /* 执行记录里每一步只有一句话：做了什么；没成功时注明一句（具体原因是给 agent 看的，它的下一步和总结会说明）。截图、工具名、参数和原始结果都不显示 */
 function stepHtml(s) {
+  // 用户的补充：显示用户的原话（转义）和它送没送到 AI
+  if (s.note != null) {
+    const ns = NOTE_STATUS[s.status] || NOTE_STATUS.pending;
+    return `<li class="step step-note"><div class="step-rail"><span class="step-dot tone-user" title="${ns.label}">${icon('chat')}<span class="sr-only">${tr('你补充：')}</span></span><span class="step-line"></span></div>
+    <div class="step-body"><p class="step-thought"><span class="note-who">${tr('你补充：')}</span>${esc(s.thought)}</p><p class="step-result note-${esc(s.status)}">${ns.label}</p></div></li>`;
+  }
   const st = STEP_STATUS[s.status] || STEP_STATUS.running;
   const text = s.thought || describeStep(s);
   const confirm = s.status === 'waiting' && s.confirm ? `<div class="confirm" role="group" aria-labelledby="cf-${s.n}">
@@ -391,14 +438,14 @@ function turnHtml(t) {
     ? `<button type="button" class="mini confirm-del" data-action="del-yes" data-id="${id}" data-focus="dely-${id}">${icon('trash')}<span>${tr('确认删除')}</span></button><button type="button" class="mini" data-action="del-no" data-id="${id}" data-focus="deln-${id}">${tr('取消')}</button>`
     : `${isExternal(t) ? '' : `<button type="button" class="mini" data-action="rerun" data-id="${id}" data-focus="rerun-${id}" ${busy ? 'disabled' : ''}>${icon('refresh')}<span>${tr('重新执行')}</span></button>`}<button type="button" class="mini danger" data-action="del-ask" data-id="${id}" data-focus="del-${id}" aria-label="${tr('删除这条记录')}" title="${tr('删除这条记录')}">${icon('trash')}<span>${tr('删除')}</span></button>`;
   const answer = !active && t.summary ? `<div class="answer tone-${st.tone}">${icon(st.icon)}<div class="answer-text"><span class="answer-title">${st.label}</span><div class="answer-body">${mdLite(t.summary)}</div></div></div>` : '';
-  const toggle = !active && t.steps.length ? `<button type="button" class="toggle-steps" data-action="toggle-steps" data-id="${id}" data-focus="ts-${id}" aria-expanded="${open}" aria-controls="steps-${id}"><span>${open ? tr('收起步骤') : `${tr('查看')} ${t.steps.length} ${tr('个步骤')}`}</span>${icon('chevron')}</button>` : '';
+  const toggle = !active && t.steps.length ? `<button type="button" class="toggle-steps" data-action="toggle-steps" data-id="${id}" data-focus="ts-${id}" aria-expanded="${open}" aria-controls="steps-${id}"><span>${open ? tr('收起步骤') : `${tr('查看')} ${stepCount(t)} ${tr('个步骤')}`}</span>${icon('chevron')}</button>` : '';
   return `<li class="turn">
     <div class="msg-user">
       ${isExternal(t) ? `<div class="bubble">${esc(t.prompt)}</div>` : `<button type="button" class="bubble" data-action="rerun" data-id="${id}" data-focus="bubble-${id}" title="${busy ? tr('当前任务结束后可以重新执行') : tr('点击重新执行这条指令')}" aria-label="${tr('重新执行：')}${esc(t.prompt)}" ${busy ? 'disabled' : ''}>${esc(t.prompt)}</button>`}
       <div class="msg-meta"><span class="msg-time">${hhmm(new Date(t.startedAt))}</span>${t.apps?.length ? `<span class="msg-scope" title="${esc(tr('任务只在这些 App 里操作：'))}${esc(scopeText(t.apps))}">${icon('grid')}<span class="od-truncate">${esc(tr('只在') + ' ' + scopeText(t.apps))}</span></span>` : ''}${actions}</div>
     </div>
     <div class="msg-agent">
-      <div class="agent-line"><span class="avatar">${icon('bot')}</span><span class="agent-name">${esc(agentLabel(t))}</span><span class="agent-meta" data-elapsed="${id}">${t.steps.length} ${tr('步')} · ${mmss((t.endedAt || Date.now()) - t.startedAt)}</span>${badge(st)}</div>
+      <div class="agent-line"><span class="avatar">${icon('bot')}</span><span class="agent-name">${esc(agentLabel(t))}</span><span class="agent-meta" data-elapsed="${id}">${stepCount(t)} ${tr('步')} · ${mmss((t.endedAt || Date.now()) - t.startedAt)}</span>${badge(st)}</div>
       ${answer}${toggle}
       ${t.steps.length ? `<ol class="steps" id="steps-${id}" aria-label="${tr('执行步骤')}"${open ? '' : ' hidden'}>${t.steps.map(stepHtml).join('')}</ol>` : ''}
     </div></li>`;
@@ -427,8 +474,14 @@ function renderRunbar() {
     bar.hidden = false;
   }
   const busy = !!t;
-  promptEl.disabled = busy; syncSend();
-  promptEl.placeholder = busy ? tr('当前任务结束后可以发新任务') : tr('想让设备做什么？');
+  // 真实任务进行中：输入框用来给它补充（演示任务不收）
+  const steer = busy && t.source === 'live';
+  promptEl.disabled = busy && !steer;
+  promptEl.maxLength = steer ? MAX_SAY : 4000;
+  promptEl.placeholder = steer ? tr('补充给 AI：它下一步时会看到，例如「用第二个账号」') : busy ? tr('当前任务结束后可以发新任务') : tr('想让设备做什么？');
+  const send = $('#send'), sendLabel = steer ? tr('发给 AI') : tr('开始任务');
+  send.setAttribute('aria-label', sendLabel); send.title = steer ? sendLabel : tr('Enter 发送 · Shift+Enter 换行');
+  syncSend();
   const clear = $('#clear-btn');
   clear.hidden = !S.tasks.length || busy;
   $('#agent-badge').innerHTML = badge(t ? taskStatus(t.status) : { label: S.mode === 'demo' ? tr('演示模式') : tr('空闲'), tone: S.mode === 'demo' ? 'warn' : 'muted', icon: S.mode === 'demo' ? 'info' : 'dot' });

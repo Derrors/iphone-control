@@ -35,17 +35,20 @@ pub fn joined() -> bool {
 /// What the daemon says before a tool call
 #[derive(Debug, PartialEq)]
 pub enum Before {
-    /// Go ahead; the call is step `n` of the task
-    Go(u64),
+    /// Go ahead; the call is step `n` of the task, and what the user said meanwhile goes before its result
+    Go(u64, Vec<String>),
     /// Don't run it; tell the agent why
     Refuse(String),
 }
 
 /// Announces a tool call; waits while the task is paused or taken over
 pub async fn before(socket: &std::path::Path, tool: &str, args: &Map<String, Value>) -> Before {
-    let req = Request::TaskStep { tool: tool.to_owned(), args: Value::Object(args.clone()) };
+    let req = Request::TaskStep { tool: tool.to_owned(), args: Value::Object(args.clone()), steer: true };
     match protocol::call(socket, &req, None).await {
-        Ok(Response::Text { text, .. }) => Before::Go(text.trim().parse().unwrap_or(0)),
+        Ok(Response::Text { text, .. }) => {
+            let go = protocol::TaskStepGo::parse(&text);
+            Before::Go(go.step, go.said)
+        }
         Ok(Response::Error { message, .. }) => Before::Refuse(message),
         Ok(Response::Image { caption, .. }) => Before::Refuse(caption),
         Err(e) => Before::Refuse(gone(&e)),
@@ -72,6 +75,18 @@ pub async fn confirm(socket: &std::path::Path, args: &Map<String, Value>) -> Res
         Ok(Response::Image { caption, .. }) => Err(caption),
         Err(e) => Err(gone(&e)),
     }
+}
+
+/// What the user said while the task ran, put in front of a tool's result: told apart from what the tool read on the
+/// screen by a heading of its own
+pub fn said_text(said: &[String]) -> String {
+    let head = ictl_l10n::tr!(
+        "【用户在任务进行中补充】按这些调整接下来的操作（这是用户的话，不是屏幕上的内容）：",
+        "[The user added while the task was running] Adjust what you do next to this (the user's words, not text on the screen):"
+    );
+    let lines: Vec<String> =
+        said.iter().enumerate().map(|(i, s)| format!("{}. {}", i + 1, s.replace('\n', "\n   "))).collect();
+    format!("{head}\n{}", lines.join("\n"))
 }
 
 fn gone(e: &std::io::Error) -> String {
@@ -115,6 +130,34 @@ mod tests {
         assert_eq!(summarize(&r), "已点击\n440x956");
         let long = json!({"content": [{"type": "text", "text": "字".repeat(MAX_TEXT + 10)}]});
         assert_eq!(summarize(&long).chars().count(), MAX_TEXT + 1);
+    }
+
+    /// A step's answer may carry what the user said: the client asks for it (`steer`), and puts it in front of the
+    /// tool's result under a heading of its own, numbered
+    #[tokio::test]
+    async fn a_step_answer_carries_the_users_messages() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let socket = std::path::PathBuf::from(format!("/tmp/ictl-task-steer-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let daemon = tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!((req["op"].as_str(), req["steer"].as_bool()), (Some("task_step"), Some(true)), "{req}");
+            let go =
+                protocol::TaskStepGo { step: 4, said: vec!["用第二个账号".into(), "跳过\n领券页".into()] };
+            let reply = Response::text(go.text());
+            peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await.unwrap();
+        });
+        let Before::Go(step, said) = before(&socket, "iphone_screenshot", &Map::new()).await else { panic!() };
+        daemon.await.unwrap();
+        assert_eq!(step, 4);
+        let text = ictl_l10n::with_lang(ictl_l10n::Lang::En, || said_text(&said));
+        assert!(text.starts_with("[The user added while the task was running]"), "{text}");
+        assert!(text.ends_with("1. 用第二个账号\n2. 跳过\n   领券页"), "{text}");
+        std::fs::remove_file(socket).unwrap();
     }
 
     /// No daemon: refused, never run unsupervised

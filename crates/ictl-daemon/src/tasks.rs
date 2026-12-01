@@ -132,6 +132,10 @@ struct TaskState {
     declined: Vec<u64>,
     /// The processes the opener starts are the agent ([`Request::TaskAgent`]): they may not control the task
     agent_below_opener: bool,
+    /// What the user said to the agent (`say`) and it hasn't been given yet, oldest first, by note id
+    said: Vec<(u64, String)>,
+    /// The last note id given out
+    last_note: u64,
 }
 
 /// Consistent snapshot of a task's stored history paired with its live event receiver, captured without holding the
@@ -167,6 +171,10 @@ pub enum Still {
     Admitted,
     /// The task's request waits for it to run again (then is checked again)
     Wait(Arc<Task>),
+    /// An action of the task while the user's messages wait for it: not carried out. Only a caller that answers its
+    /// client with it takes them ([`Task::said_refusal`]); one that only asks whether to go on (a tap searching, a
+    /// scroll) stops and leaves them for the next step
+    Said(Arc<Task>),
     Refused(Response),
 }
 
@@ -218,6 +226,23 @@ pub(crate) fn observes(req: &Request) -> bool {
     )
 }
 
+/// Tools that only look at the phone, at once: the user's messages go along with them ([`Request::TaskStep`]'s `steer`),
+/// while any other tool (one this doesn't know too) is refused with them, before it acts. Not `iphone_wait_for`: it
+/// may wait 30 s before its answer brings them, or never answer at all (stopped meanwhile)
+pub(crate) fn tool_looks(tool: &str) -> bool {
+    matches!(
+        tool,
+        "iphone_screenshot"
+            | "iphone_list_elements"
+            | "iphone_status"
+            | "iphone_list_apps"
+            | "iphone_list_devices"
+            | "iphone_app_logs"
+            | "iphone_crash_reports"
+            | "iphone_web_targets"
+    )
+}
+
 /// How the user answered [`Task::ask_user`]
 #[derive(Debug, PartialEq)]
 enum Asked {
@@ -227,6 +252,8 @@ enum Asked {
     Ended,
     /// The caller went away before the answer
     Gone,
+    /// Not asked: the user's messages came first ([`Task::refuse_with_said`]), this is the refusal with them
+    Said(Response),
 }
 
 fn cancelled() -> Response {
@@ -370,6 +397,8 @@ impl Tasks {
                 scope: apps,
                 declined: Vec::new(),
                 agent_below_opener: false,
+                said: Vec::new(),
+                last_note: 0,
             }),
             tx: broadcast::channel(4096).0,
             changed: Notify::new(),
@@ -428,9 +457,29 @@ impl Tasks {
                     "The user manages Wi-Fi access on the host"
                 )));
             }
-            let waited = task.wait_running(gone).await?;
-            if acts(req) && task.lock().recheck {
-                return Err(look_first());
+            let mut waited = false;
+            loop {
+                waited |= task.wait_running(gone).await?;
+                let mut st = task.lock();
+                match st.status {
+                    Status::Running => {}
+                    Status::Ended(_) => return Err(refuse(ended_message())),
+                    // paused or taken over between the wake-up and the lock: wait again
+                    _ => continue,
+                }
+                if acts(req) {
+                    // the answer goes to a caller still there: the user's messages are taken only for it
+                    if !st.said.is_empty() && task::left(gone) {
+                        return Err(cancelled());
+                    }
+                    if let Some(r) = task.refuse_with_said(&mut st) {
+                        return Err(r);
+                    }
+                    if st.recheck {
+                        return Err(look_first());
+                    }
+                }
+                break;
             }
             *expect_udid = Some(task.udid.clone());
             return Ok((Admission::Actor(task), waited));
@@ -445,6 +494,8 @@ impl Tasks {
             Admission::Actor(task) => {
                 let st = task.lock();
                 match st.status {
+                    // nothing taken here: see `Still::Said`
+                    Status::Running if acts(req) && !st.said.is_empty() => Still::Said(task.clone()),
                     Status::Running if acts(req) && st.recheck => Still::Refused(look_first()),
                     Status::Running => Still::Admitted,
                     Status::Ended(_) => Still::Refused(refuse(ended_message())),
@@ -523,15 +574,15 @@ impl Tasks {
     ) -> Option<Response> {
         Some(match req {
             Request::TaskList => Response::text(serde_json::to_string(&self.infos()).unwrap_or_default()),
-            Request::TaskControl { id, action, step, approve, by, for_pid } => match self.get(id) {
+            Request::TaskControl { id, action, step, approve, by, for_pid, text } => match self.get(id) {
                 Some(t) => {
                     if action != "stop" && from_agent(&t, token, [peer, *for_pid]) {
                         return Some(refuse(ictl_l10n::tr!(
-                            "AI 任务不能自己暂停、继续、接管、交还或确认：这些要由人在控制台或命令行（另开一个终端）里操作。要放弃任务，可以停止它",
-                            "An AI task can't pause, resume, take over, hand back or confirm itself: the user does that on the control page or from the command line (in a terminal of their own). To give up, stop the task"
+                            "AI 任务不能自己暂停、继续、接管、交还、确认或给自己发补充指令：这些要由人在控制台或命令行（另开一个终端）里操作。要放弃任务，可以停止它",
+                            "An AI task can't pause, resume, take over, hand back, confirm or send itself messages: the user does that on the control page or from the command line (in a terminal of their own). To give up, stop the task"
                         )));
                     }
-                    match t.control(action, *step, *approve, by.as_deref()) {
+                    match t.control(action, *step, *approve, by.as_deref(), text.as_deref()) {
                         Ok(()) => Response::text("ok"),
                         Err(m) => Response::error(m),
                     }
@@ -553,8 +604,8 @@ impl Tasks {
                 Ok(t) => Response::text(t.id.clone()),
                 Err(r) => r,
             },
-            Request::TaskStep { tool, args } => match self.actor(token) {
-                Ok(t) => t.step(tool, args, gone).await,
+            Request::TaskStep { tool, args, steer } => match self.actor(token) {
+                Ok(t) => t.step(tool, args, *steer, gone).await,
                 Err(r) => r,
             },
             Request::TaskStepDone { step, ok, ms, text } => match self.actor(token) {

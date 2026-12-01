@@ -217,3 +217,28 @@ fn a_reset_for_one_device_is_refused_by_older_daemons() {
         Ok(OldRequest::UnlockReset)
     ));
 }
+
+/// `say` (#146) and `steer` leave the other requests as they were on the wire; an older daemon reads `say` as an
+/// action it refuses, and its answer to a step (the number alone) still reads as one
+#[test]
+fn steering_leaves_the_other_task_requests_as_they_were() {
+    let pause = Request::TaskControl {
+        id: "t1".into(),
+        action: "pause".into(),
+        step: None,
+        approve: false,
+        by: None,
+        for_pid: None,
+        text: None,
+    };
+    let s = serde_json::to_string(&pause).unwrap();
+    assert_eq!(s, r#"{"op":"task_control","id":"t1","action":"pause","step":null,"approve":false}"#);
+    let step = Request::TaskStep { tool: "iphone_tap".into(), args: serde_json::json!({}), steer: false };
+    assert_eq!(serde_json::to_string(&step).unwrap(), r#"{"op":"task_step","tool":"iphone_tap","args":{}}"#);
+    let steer = Request::TaskStep { tool: "iphone_tap".into(), args: serde_json::json!({}), steer: true };
+    assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&steer).unwrap()).unwrap(), steer);
+    assert_eq!(TaskStepGo::parse(" 7\n"), TaskStepGo { step: 7, said: vec![] });
+    let go = TaskStepGo { step: 3, said: vec!["用第二个账号".into()] };
+    assert_eq!(TaskStepGo::parse(&go.text()), go);
+    assert_eq!(TaskStepGo { step: 3, said: vec![] }.text(), "3", "nothing said: what older clients read");
+}

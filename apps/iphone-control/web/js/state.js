@@ -18,6 +18,12 @@ const STEP_STATUS = {
   rejected: { label: tr('已拒绝'), tone: 'muted', icon: 'x' },
   stopped: { label: tr('已中止'), tone: 'muted', icon: 'stop' }
 };
+/* 用户补充给任务的话送没送到 AI */
+const NOTE_STATUS = {
+  pending: { label: tr('等 AI 下一步时送达') },
+  delivered: { label: tr('已送达 AI') },
+  undelivered: { label: tr('没送到：任务已结束') }
+};
 const ACTIVE = ['running', 'paused', 'takeover', 'waiting'];
 const badge = st => `<span class="badge tone-${st.tone}">${icon(st.icon, st.icon === 'loader' ? 'spin' : '')}<span>${esc(st.label)}</span></span>`;
 

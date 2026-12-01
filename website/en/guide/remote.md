@@ -114,6 +114,7 @@ The command gets the task's token, `IPHONE_CONTROL_URL` and `IPHONE_CONTROL_MCP_
 | `GET /api/agent/tasks/<id>/events` | A task's events (replayed, then followed) |
 | `POST /api/agent/tasks/<id>/pause` (`resume`, `takeover`, `handback`, `stop`) | Controls the task |
 | `POST /api/agent/tasks/<id>/confirm`, `{"approve": true}` | Answers a confirmation |
+| `POST /api/agent/tasks/<id>/say`, `{"text": "use the second account"}` | Tells a running task something; the AI sees it at its next tool call |
 | `/mcp` with the header `Iphone-Control-Task-Token` | For the agent: its task's token alone, no login |
 | `POST /api/agent/tasks/finish`, `{ok, summary}`, the same header | For the agent: ends the task with a summary |
 

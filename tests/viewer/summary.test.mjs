@@ -56,11 +56,24 @@ test('a task id from storage stays inside its attributes', () => {
     taskStatus: s => ({ done: { tone: 'ok', icon: 'check', label: 'done' } })[s],
     S: { expanded: new Set(), pendingDelete: null, agents: [] }, activeTask: () => null, isExternal: () => false,
     icon: () => '', tr: String, hhmm: () => '00:00', mmss: () => '0:00', badge: () => '', mdLite: String,
-    agentLabel: () => 'AI', scopeText: () => '', stepHtml: () => '<li></li>',
+    agentLabel: () => 'AI', scopeText: () => '', stepHtml: () => '<li></li>', stepCount: t => t.steps.length,
   };
   const { turnHtml } = runInNewContext(fns + '\n({ turnHtml })', ctx);
   const evil = 't1" onmouseover="alert(1)';
   const out = turnHtml({ id: evil, status: 'done', prompt: 'p', steps: [{}], startedAt: 0, endedAt: 1, source: 'live' });
   assert.ok(!out.includes('" onmouseover='), out);
   assert.ok(out.includes('data-id="t1&quot; onmouseover=&quot;alert(1)"'));
+});
+
+// What the user said to a task is their text, shown as text: never markup, whatever it holds
+test('a message to a task is shown escaped', () => {
+  const pick = re => { const m = html.match(re); assert.ok(m, String(re)); return m[0]; };
+  const fns = [/^const esc = .*$/m, /^const NOTE_STATUS = \{[^]*?^\};/m, /^function stepHtml\([^]*?^}/m].map(pick).join('\n');
+  const ctx = { icon: () => '', tr: String, STEP_STATUS: {}, describeStep: () => '' };
+  const { stepHtml } = runInNewContext(fns + '\n({ stepHtml })', ctx);
+  const out = stepHtml({ note: 1, thought: '<img src=x onerror=alert(1)>用第二个', status: 'pending" onclick="x' });
+  assert.ok(!out.includes('<img'), out);
+  assert.ok(out.includes('&lt;img src=x onerror=alert(1)&gt;用第二个'), out);
+  assert.ok(!out.includes('" onclick='), out);
+  assert.ok(out.includes('等 AI 下一步时送达'), 'an unknown status reads as waiting');
 });

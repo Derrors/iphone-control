@@ -63,6 +63,12 @@ pub enum TaskAction {
         #[arg(long)]
         step: Option<u64>,
     },
+    #[command(about = ictl_l10n::tr!("给正在执行的任务补充一句话（换个账号、跳过某一页之类）：AI 下一次调用工具时看到；要做的那一步会先停下、不执行", "Tell a running task something (another account, skip a page and the like): the AI sees it at its next tool call, and an action it was about to do waits, not done"))]
+    Say {
+        id: String,
+        #[arg(required = true, num_args = 1..)]
+        text: Vec<String>,
+    },
     #[command(about = ictl_l10n::tr!("在任务里（IPHONE_CONTROL_TASK_TOKEN）给出结果并结束任务；task run 的命令可以用它写总结", "From inside a task (IPHONE_CONTROL_TASK_TOKEN): end it with a result; a command under task run can use it for its summary"))]
     Finish {
         #[arg(long)]
@@ -93,6 +99,7 @@ pub async fn run(
         approve,
         by: Some("cli".into()),
         for_pid: None,
+        text: None,
     };
     let req = match action {
         TaskAction::Run { title, owner, apps, command } => {
@@ -120,6 +127,15 @@ pub async fn run(
         TaskAction::Stop { id } => control(id, "stop", None, false),
         TaskAction::Approve { id, step } => control(id, "confirm", step, true),
         TaskAction::Reject { id, step } => control(id, "confirm", step, false),
+        TaskAction::Say { id, text } => Request::TaskControl {
+            id,
+            action: "say".into(),
+            step: None,
+            approve: false,
+            by: Some("cli".into()),
+            for_pid: None,
+            text: Some(text.join(" ")),
+        },
     };
     // inside a task (its agent's shell) the token goes along, and the daemon refuses: only the user controls a task
     let token = std::env::var(protocol::TASK_TOKEN_ENV).ok().filter(|t| !t.is_empty());
@@ -193,6 +209,7 @@ async fn run_remote(url: &str, ca: Option<&Path>, action: TaskAction) -> anyhow:
         TaskAction::Stop { id } => (id, "stop", json!({})),
         TaskAction::Approve { id, step } => (id, "confirm", json!({"step": step, "approve": true})),
         TaskAction::Reject { id, step } => (id, "confirm", json!({"step": step, "approve": false})),
+        TaskAction::Say { id, text } => (id, "say", json!({"text": text.join(" ")})),
     };
     r.control(&id, action, &body).await
 }
@@ -274,6 +291,7 @@ impl Backend<'_> {
                     approve: false,
                     by: Some("owner".into()),
                     for_pid: None,
+                    text: None,
                 };
                 matches!(ask(socket, &req).await, Ok(Response::Text { .. }))
             }

@@ -39,6 +39,11 @@ pub(super) async fn info(ctx: &Ctx) -> Result<Value, String> {
         "width": screen.map(|s| s.width),
         "height": screen.map(|s| s.height),
         "udid": udid,
+        "link": s.link,
+        "endpoint_id": s.endpoint_id,
+        "handoff": s.handoff,
+        "connection_issue": s.connection_issue,
+        "links": s.links.get(udid),
         // the picture's pointer drives a finger over CoreDevice HID (iOS 27 and later); older phones get whole gestures
         "live_touch": live_touch,
         "device": s.device.as_ref().map(|d| &d.name),
@@ -46,6 +51,7 @@ pub(super) async fn info(ctx: &Ctx) -> Result<Value, String> {
         "model_name": s.device.as_ref().and_then(|d| d.model_name()),
         "family": s.device.as_ref().map_or("unknown", |d| d.family()),
         "state": state_of(&s.state).0,
+        "state_reason": s.state_reason,
         // the picture as H.264 (`/video`) and with which encoder; null: MJPEG only
         "video": ctx.video.as_ref().and_then(|e| e.label()),
         // the phone's own screen video can be tried (`/video?src=device`): iOS 27 and later, not turned off
@@ -80,10 +86,17 @@ pub(super) fn device_json(d: &ictl_device::DeviceInfo) -> Value {
 /// with [`devices`]'s list too (the same snapshot), so the device panel asks one request less each round
 pub(super) async fn daemon(ctx: &Ctx) -> Result<Value, String> {
     let s = crate::client::snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
-    let (state, last_error) = state_of(&s.state);
+    let (state, mut last_error) = state_of(&s.state);
+    if s.state_reason.as_deref() == Some(ictl_daemon::machine::WIFI_WDA_UNVERIFIED) {
+        last_error = Some(ictl_daemon::machine::wifi_wda_unverified_message());
+    }
     let mut v = json!({
         "state": state,
-        "state_text": s.state.describe(),
+        "state_reason": s.state_reason,
+        "state_text": s.state_describe(),
+        "link": s.link,
+        "handoff": s.handoff,
+        "connection_issue": s.connection_issue,
         "last_error": last_error,
         "device": s.device.as_ref().map(device_json),
         "auto_unlock": s.auto_unlock && !s.unlock_disabled,
@@ -112,6 +125,7 @@ fn devices_of(s: &ictl_daemon::Snapshot) -> Value {
         .iter()
         .map(|d| {
             let mut v = device_json(d);
+            v["links"] = json!(s.links.get(&d.udid).map(Vec::as_slice).unwrap_or_default());
             v["controlled"] = (cur.as_deref() == Some(d.udid.to_ascii_lowercase().as_str())).into();
             v
         })

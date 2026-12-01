@@ -91,6 +91,18 @@ async fn the_task_goes_to_its_own_device() {
 }
 
 #[tokio::test]
+async fn only_the_user_can_revoke_wifi_while_a_task_runs() {
+    let ts = tasks();
+    let task = open(&ts);
+    let wifi = |on| Request::Wifi { udid: Some(PHONE.into()), on };
+    for on in [true, false] {
+        assert!(admit(&ts, &wifi(on), Some(&task.token)).await.is_err());
+    }
+    assert!(admit(&ts, &wifi(true), None).await.is_err());
+    assert!(matches!(admit(&ts, &wifi(false), None).await, Ok((Admission::Free, _))));
+}
+
+#[tokio::test]
 async fn a_paused_task_holds_its_requests_until_resumed() {
     let ts = Arc::new(tasks());
     let t = open(&ts);
@@ -445,6 +457,19 @@ async fn only_a_tap_by_text_gets_a_mark_from_its_result() {
         log.iter().filter(|e| e.event == "step" && e.data.get("ms").is_some()).map(|e| &e.data).collect();
     assert!(done[0].get("gesture").is_none(), "{}", done[0]);
     assert_eq!(done[1]["gesture"], json!({"kind": "tap", "x": 200.0, "y": 350.0}));
+}
+
+#[tokio::test]
+async fn the_same_phone_on_a_new_connection_needs_a_fresh_observation() {
+    let ts = tasks();
+    let t = open(&ts);
+    let (prior, _) = admit(&ts, &tap(), Some(&t.token)).await.unwrap();
+    ts.connection_changed(PHONE);
+    assert!(t.is_active());
+    assert!(matches!(ts.still(&prior, &tap()), Still::Refused(_)));
+    assert!(admit(&ts, &tap(), Some(&t.token)).await.is_err());
+    t.observed();
+    assert!(admit(&ts, &tap(), Some(&t.token)).await.is_ok());
 }
 
 #[tokio::test]

@@ -9,7 +9,7 @@ use crate::client::snapshot;
 
 pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
     let s = snapshot(socket).await?;
-    println!("{}", ictl_l10n::trf!("状态      {}", "State     {}", s.state.describe()));
+    println!("{}", ictl_l10n::trf!("状态      {}", "State     {}", s.state_describe()));
     if let Some(d) = &s.device {
         println!(
             "{}",
@@ -23,6 +23,15 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
         );
     }
     let current = s.device.as_ref().map(|d| d.udid.as_str());
+    if let Some(target) = s.handoff {
+        println!("{}", ictl_l10n::trf!("连接      正在换到 {target}", "Link      Switching to {target}"));
+    } else if let Some(link) = s.link {
+        let links = current.and_then(|udid| s.links.get(udid)).map(Vec::as_slice).unwrap_or_default();
+        println!("{}", ictl_l10n::trf!("连接      {}", "Link      {}", ictl_daemon::devices::link_label(link, links)));
+    }
+    if let Some(issue) = &s.connection_issue {
+        println!("{}", ictl_l10n::trf!("连接诊断  {issue}", "Link issue  {issue}"));
+    }
     let others: Vec<String> = s
         .devices
         .iter()

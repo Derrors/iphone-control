@@ -157,7 +157,7 @@ impl Daemon {
                         }
                         None => detached::Expect::Legacy,
                     };
-                    Some((device.udid.clone(), detached::stop(&mut t, pid, expect).await))
+                    Some((device.udid.clone(), detached::stop(&device, &mut t, pid, expect).await))
                 }
                 _ => None,
             };
@@ -252,7 +252,7 @@ impl Daemon {
     }
 
     /// The accessibility service answers and the screen can be read (which records its size)
-    async fn native_check(&self, g: &mut Inner, device: &Device) -> Result<(), String> {
+    pub(super) async fn native_check(&self, g: &mut Inner, device: &Device) -> Result<(), String> {
         for attempt in 0..2 {
             let t = self.ensure_tunnel(g, device).await.map_err(|e| e.to_string())?;
             if t.ax_supported() {

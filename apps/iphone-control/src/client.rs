@@ -12,7 +12,7 @@ pub async fn ask(socket: &Path, req: Request) -> anyhow::Result<Response> {
     // 签名要等装完，不设时限；其余命令守护进程忙也最多等 3 分钟
     let timeout = match req {
         Request::Resign { .. } => None,
-        _ => Some(Duration::from_secs(180)),
+        _ => Some(req.client_timeout(Duration::from_secs(180))),
     };
     protocol::call(socket, &req, timeout).await.with_context(|| {
         ictl_l10n::trf!("连不上守护进程（{}）：先启动它（iphone-control service start；没装后台服务的，运行 iphone-control 按引导装，或在另一个终端运行 iphone-control daemon）；\
@@ -76,7 +76,14 @@ pub fn devices_dir() -> std::path::PathBuf {
 /// 给了 `query`（UDID 或设备名）就在接着的设备里找
 pub async fn target_device(socket: &Path, query: Option<&str>) -> anyhow::Result<ictl_device::DeviceInfo> {
     let snap = snapshot(socket).await.ok();
-    let mut infos = snap.as_ref().map(|s| s.devices.clone()).unwrap_or_default();
+    target_from_snapshot(snap.as_ref(), query).await
+}
+
+pub(super) async fn target_from_snapshot(
+    snap: Option<&ictl_daemon::Snapshot>,
+    query: Option<&str>,
+) -> anyhow::Result<ictl_device::DeviceInfo> {
+    let mut infos = snap.map(|s| s.devices.clone()).unwrap_or_default();
     if infos.is_empty() {
         let dir = devices_dir();
         for d in ictl_device::list_devices().await.unwrap_or_default() {
@@ -107,7 +114,7 @@ pub async fn target_device(socket: &Path, query: Option<&str>) -> anyhow::Result
     if let Some(u) = env_nonempty(ictl_daemon::protocol::env::UDID) {
         return Ok(pick(&u));
     }
-    if let Some(s) = &snap {
+    if let Some(s) = snap {
         if let Some(d) = &s.device {
             return Ok(d.clone());
         }

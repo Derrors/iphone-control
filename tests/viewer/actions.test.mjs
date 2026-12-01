@@ -18,6 +18,35 @@ function handlers(names, context) {
 const noop = () => {};
 const common = { performance, tr: String, show: noop, renderFeed: noop, refreshStatusSoon: noop, feedEpoch: 1 };
 
+test('a same-phone handoff clears the old finger without releasing or replaying it over the new link', () => {
+  const S = { mode: 'live', udid: 'phone', link: 'usb', handoff: null, display: { id: 'old' }, stream: 'ok' };
+  const T = { q: [{ phase: 'move' }, { phase: 'up' }], gesture: 3, on: true, last: { x: 4, y: 5 } };
+  const switches = [];
+  const context = {
+    S, T, W: { on: true }, V: {}, down: { gesture: 3 }, appNames: {}, feedId: 'feed', hoverDot: null,
+    document: { documentElement: { toggleAttribute: noop } }, frame: { toggleAttribute: noop, dataset: {} },
+    marks: { replaceChildren: noop }, highlight: noop, hideHoverDot: noop, clearInterval, clearTimeout,
+    cancelAnimationFrame: noop, loadDeviceState: noop, connect() { switches.push(S.handoff || S.link); },
+    fingerUp() { assert.fail('old contact must never go through the new route'); },
+  };
+  const { applyInfo, dims } = handlers(['applyInfo', 'cancelGestures', 'dims'], context);
+  const base = { udid: 'phone', display: { id: 'old' }, live_touch: true };
+  applyInfo({ ...base, handoff: 'wifi' });
+  assert.equal(S.liveTouch, false);
+  assert.equal(dims(), null, 'old pixels cannot be tapped');
+  assert.equal(T.q.length, 0);
+  assert.equal(T.on, false);
+  assert.equal(context.down, null);
+  assert.equal(context.W.on, false);
+  applyInfo({ ...base, link: 'wifi', display: { id: 'new' } });
+  assert.deepEqual(switches, ['wifi', 'wifi'], 'pause and reconnect even though the UDID is unchanged');
+  assert.equal(S.liveTouch, true);
+  applyInfo({ ...base, link: 'wifi', endpoint_id: 'replacement', display: { id: 'new' } });
+  assert.deepEqual(switches, ['wifi', 'wifi', 'wifi'], 'replacement network endpoint invalidates the old stream');
+  applyInfo({ ...base, udid: 'PHONE', link: 'wifi', endpoint_id: 'replacement', display: { id: 'new' } });
+  assert.equal(switches.length, 3, 'a casing change alone keeps the stream');
+});
+
 test('two rejected stale downs keep live touch available for the next gesture', async () => {
   for (const reply of [new Error('HTTP 409'), { ok: false }, { ok: false, retry_as_gesture: false }]) {
     const S = { liveTouch: true };
@@ -108,6 +137,15 @@ test('a named element can be tapped without a rendered frame and targets its dev
   geometry = { W: 390, H: 844 };
   await tapElement(0);
   assert.deepEqual(marks, [['tap', 'user', 15, 20]]);
+  S.handoff = 'wifi'; S.elState = 'ok'; renderElements();
+  assert.match(list.innerHTML, / disabled/);
+  const previous = requests.length;
+  await tapElement(0);
+  assert.equal(requests.length, previous, 'an old element cannot send a tap during handoff');
+  S.handoff = null; S.link = null; S.connectionIssue = 'Phone unreachable over Wi-Fi'; S.elState = 'ok'; renderElements();
+  assert.match(list.innerHTML, / disabled/);
+  await tapElement(0);
+  assert.equal(requests.length, previous, 'an old element cannot send a tap while wireless phone is sleeping');
 });
 
 test('hovering keeps the HID session warm at most every 20 seconds', () => {
@@ -148,4 +186,54 @@ test('a read-only page sends no finger and says so once in a while', () => {
   context.now += 20000;                       // past its once-in-20-s
   touchWarm();
   assert.equal(sent.length, 1);
+});
+
+test('the Apps tab refreshes on the new ready endpoint and ignores the old response', async () => {
+  const S = { udid: 'phone', endpointId: 'old', link: 'wifi', handoff: null, deviceState: 'Ready', devTab: 'apps', mode: 'live' };
+  const pending = [];
+  const ctx = {
+    S, T: {}, V: {}, appNames: {}, feedId: 1, hoverDot: null,
+    frame: { toggleAttribute: noop, dataset: {} }, document: { documentElement: { toggleAttribute: noop } },
+    marks: { replaceChildren: noop }, highlight: noop, cancelGestures: noop, clearTimeout,
+    connect: noop, loadDeviceState: noop, renderApps: noop, $: () => ({ checked: false }),
+    api: () => new Promise(resolve => pending.push(resolve)),
+  };
+  const { loadApps, applyInfo } = handlers(['loadApps', 'applyInfo'], ctx);
+  const old = loadApps();
+  const route = { udid: 'phone', endpoint_id: 'new', link: 'wifi' };
+  applyInfo({ ...route, state: 'Preparing' });
+  assert.equal(pending.length, 1);
+  applyInfo({ ...route, state: 'Ready' });
+  assert.equal(pending.length, 2);
+  pending[1]({ apps: ['new'] });
+  await new Promise(resolve => setImmediate(resolve));
+  pending[0]({ apps: ['stale'] });
+  await old;
+  assert.deepEqual(S.apps, ['new']);
+});
+
+test('wifi_wda_unverified state_reason renders its error without a retry or re-sign prompt', () => {
+  const S = {
+    handoff: null,
+    connectionIssue: '',
+    deviceName: 'Test Phone',
+    signing: false,
+    daemon: {
+      state: 'WdaStarting',
+      state_reason: 'wifi_wda_unverified',
+      last_error: 'Use USB instead',
+      signed_in: true,
+      device: { name: 'Test Phone' },
+    },
+  };
+  const { stageNote } = handlers(['stageNote', 'signButton'], {
+    ...common,
+    S,
+    esc: String,
+    frame: { hasAttribute: () => false },
+    handoffLabel: String,
+  });
+  const note = stageNote();
+  assert.equal(note, 'Use USB instead');
+  assert.ok(!note.includes('button'));
 });

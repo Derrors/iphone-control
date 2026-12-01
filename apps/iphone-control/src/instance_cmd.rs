@@ -507,7 +507,7 @@ async fn wait_started(reg: &Registered, force: bool) -> anyhow::Result<()> {
         let held = s.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&m.udid));
         let waiting = force && s.state == ictl_daemon::machine::DeviceState::Absent;
         if !(ok_id && ok_version && (held || waiting)) {
-            why = ictl_l10n::trf!("守护进程状态：{}", "the daemon's state: {}", s.state.describe());
+            why = ictl_l10n::trf!("守护进程状态：{}", "the daemon's state: {}", s.state_describe());
             continue;
         }
         // whose viewer answers on the port, asked without a token: what listens there isn't known yet
@@ -537,7 +537,7 @@ async fn list(default_socket: &Path) -> anyhow::Result<()> {
             Ok(Ok(s)) => {
                 let device =
                     s.device.as_ref().map(ictl_daemon::core::device_label).or(udid).unwrap_or_else(|| "-".into());
-                format!("{name:<10} {device:<40} {:<24} :{port}", s.state.describe())
+                format!("{name:<10} {device:<40} {:<24} :{port}", s.state_describe())
             }
             _ => format!(
                 "{name:<10} {:<40} {:<24} :{port}",
@@ -698,8 +698,8 @@ mod tests {
     }
 
     /// A daemon's lifecycle lock held: remove can't take it (so the instance isn't removed under it); let go: it can
-    #[test]
-    fn a_running_daemon_keeps_its_lifecycle_lock() {
+    #[tokio::test]
+    async fn a_running_daemon_keeps_its_lifecycle_lock() {
         use std::os::fd::AsRawFd;
         let tmp = tempfile::tempdir().unwrap();
         let socket = tmp.path().join("ctl.sock");
@@ -707,7 +707,8 @@ mod tests {
         assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
         assert!(ictl_daemon::try_lifecycle_lock(&socket).unwrap().is_none());
         drop(held);
-        assert!(ictl_daemon::try_lifecycle_lock(&socket).unwrap().is_some());
+        // A parallel test may have forked with this descriptor. Use the same bounded wait as instance remove.
+        assert!(held_lifecycle(tmp.path(), "tablet", &socket).await.unwrap().is_some());
         let never = tmp.path().join("other/ctl.sock");
         assert!(ictl_daemon::try_lifecycle_lock(&never).unwrap().is_some(), "never started: free");
     }

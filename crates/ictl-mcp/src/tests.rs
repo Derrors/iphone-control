@@ -4,6 +4,140 @@ fn args(v: Value) -> Map<String, Value> {
     v.as_object().cloned().unwrap()
 }
 
+#[test]
+fn list_devices_keeps_old_output_unless_links_are_requested() {
+    for (input, links) in [(json!({}), false), (json!({"links": true}), true), (json!({"links": false}), false)] {
+        assert_eq!(to_request("iphone_list_devices", &args(input)).unwrap(), Request::ListDevices { links });
+    }
+}
+
+#[tokio::test]
+async fn a_batch_pins_actions_and_readbacks_across_a_wait() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let socket = PathBuf::from(format!("/tmp/ictl-batch-generation-{}.sock", std::process::id()));
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let server = McpServer { socket: socket.clone(), task: false, lease: None };
+    let run = || {
+        let args = json!({"then":"screenshot","steps":[{"tool":"iphone_press_button","button":"home"},
+            {"tool":"wait","seconds":0.01},{"tool":"iphone_tap","x":1,"y":2},{"tool":"iphone_type_text","text":"unexpected"}]});
+        server.call_tool_inner(
+            CallToolRequestParams::new("iphone_batch").with_arguments(args.as_object().unwrap().clone()),
+        )
+    };
+    let daemon = async {
+        // The first daemon can't guarantee endpoint admission: zero steps must reach it.
+        for op in ["old_daemon", "daemon", "press_button", "tap", "settle", "screenshot"] {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let response = if req["op"] == "daemon" {
+                assert!(matches!(op, "old_daemon" | "daemon"), "{req}");
+                let mut snapshot = json!({"device":{"udid":"A"}});
+                if op == "daemon" {
+                    snapshot["endpoint_id"] = "first".into();
+                }
+                Response::text(snapshot.to_string())
+            } else {
+                assert_eq!(req["op"], protocol::ON_ENDPOINT);
+                assert_eq!(req["endpoint"], "first");
+                assert_eq!(req["request"]["op"], op);
+                assert_eq!(req[protocol::EXPECT_UDID], "A");
+                if op == "press_button" { Response::text("home") } else { Response::error("changed endpoint") }
+            };
+            peer.write_all(format!("{}\n", json!(response)).as_bytes()).await.unwrap();
+        }
+    };
+    let client = async {
+        for _ in 0..2 {
+            let CallToolResponse::Complete(result) = run().await.unwrap() else { panic!() };
+            assert_eq!(result.is_error, Some(true));
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
+    std::fs::remove_file(socket).unwrap();
+}
+
+#[tokio::test]
+async fn a_single_task_or_standalone_action_keeps_its_attachment_through_readback() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let socket = PathBuf::from(format!("/tmp/ictl-action-attachment-{}.sock", std::process::id()));
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let server = McpServer { socket: socket.clone(), task: false, lease: None };
+    let call = |name, arguments: Value| {
+        let req = CallToolRequestParams::new(name).with_arguments(args(arguments));
+        let server = &server;
+        async move {
+            let CallToolResponse::Complete(result) = server.call_tool_inner(req).await.unwrap() else { panic!() };
+            result
+        }
+    };
+    let tap = json!({"x":1,"y":2,"then":"elements"});
+    let actions = async {
+        for _ in 0..3 {
+            let refused = call("iphone_tap", tap.clone()).await;
+            assert_eq!(refused.is_error, Some(true));
+            let data = refused.structured_content.unwrap();
+            assert_eq!(data["delivery"], "not_sent");
+            assert_eq!(data["stage"], "preflight");
+        }
+        let tapped = protocol::as_task(Some("token".into()), Some(42), call("iphone_tap", tap)).await;
+        let data = tapped.structured_content.unwrap();
+        assert_eq!(data["delivery"], "sent");
+        assert_eq!(data["stage"], "readback");
+        assert_eq!(data["readback"], json!({"settle":"failed","screen":"failed"}));
+        call("iphone_press_button", json!({"button":"home","then":"screenshot"})).await;
+        call("iphone_open_url", json!({"url":"https://example.com"})).await;
+    };
+    let daemon = async {
+        let snapshot = |fields: Value| {
+            let mut fields = fields;
+            fields["device"] = json!({"udid":"A"});
+            Response::text(fields.to_string())
+        };
+        let ready = || snapshot(json!({"endpoint_id":"usb:1"}));
+        let changed = || Response::error("connection changed");
+        for (op, in_task, reply) in [
+            ("daemon", false, snapshot(json!({"endpoint_id":null}))),
+            ("daemon", false, snapshot(json!({"handoff":"wifi"}))),
+            ("daemon", false, snapshot(json!({"connection_issue":"asleep"}))),
+            ("daemon", true, ready()),
+            ("tap", true, Response::text("Tapped")),
+            ("settle", true, changed()),
+            ("list_elements", true, changed()),
+            ("daemon", false, ready()),
+            ("press_button", false, Response::text("Home")),
+            ("settle", false, changed()),
+            ("screenshot", false, changed()),
+            ("daemon", false, ready()),
+            ("open_url", false, Response::text("Opened")),
+            ("alert_check", false, changed()),
+        ] {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            if in_task {
+                assert_eq!(req[protocol::TASK], "token");
+                assert_eq!(req[protocol::TASK_STEP], 42);
+            } else {
+                assert!(req.get(protocol::TASK).is_none());
+            }
+            if op == "daemon" {
+                assert_eq!(req["op"], op, "only a snapshot may reach an unavailable attachment");
+            } else {
+                assert_eq!(req["op"], protocol::ON_ENDPOINT);
+                assert_eq!(req["endpoint"], "usb:1");
+                assert_eq!(req[protocol::EXPECT_UDID], "A");
+                assert_eq!(req["request"]["op"], op);
+            }
+            peer.write_all(format!("{}\n", json!(reply)).as_bytes()).await.unwrap();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(4), async { tokio::join!(daemon, actions) }).await.unwrap();
+    std::fs::remove_file(socket).unwrap();
+}
+
 #[tokio::test]
 async fn input_delivery_is_independent_of_field_and_screen_readback() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

@@ -35,6 +35,10 @@ const SAMPLE_JPEG = Buffer.from(
   'base64',
 );
 
+// One 32×64 blue HEVC keyframe with Annex-B parameter sets, encoded with libx265.
+const HEVC_CODEC = 'hev1.1.6.L30.90';
+const HEVC_KEY = Buffer.from('AAAAAUABDAH//wFgAAADAJAAAAMAAAMAHpWYCQAAAAFCAQEBYAAAAwCQAAADAAADAB6gQgQWWVmuTK8BaAgAAAMACAAAAwDIQAAAAAFEAcFz0IkAAAEoAa8dgPAOCP/xIfR27w85fPA=', 'base64');
+
 const MOCK_DEVICE = {
   udid: 'SMOKE-DEVICE-0001',
   name: 'Smoke iPhone',
@@ -229,6 +233,7 @@ function startMockDaemon(socketPath) {
     state: { state: 'ready' },
     device: MOCK_DEVICE,
     devices: [MOCK_DEVICE],
+    link: 'usb',
     display: { id: 'smoke-view-1', width: 320, height: 640, rotation: 0 },
     pinned: null,
     pinned_by_env: false,
@@ -342,7 +347,33 @@ function startMockDaemon(socketPath) {
             pressedButtons.push(req.button);
             writeJson(sock, { kind: 'text', text: `pressed ${req.button}` });
             break;
+          case 'screen_stream': {
+            streaming = true;
+            if (!snapshot.native || snapshot.state.state !== 'ready') {
+              writeJson(sock, { kind: 'error', message: 'screen stream unavailable' });
+              sock.end();
+              return;
+            }
+            writeJson(sock, { kind: 'text', text: 'streaming' });
+            const frame = (kind, payload) => {
+              const head = Buffer.alloc(5);
+              head[0] = kind;
+              head.writeUInt32BE(payload.length, 1);
+              return Buffer.concat([head, payload]);
+            };
+            sock.write(frame(0, Buffer.from(JSON.stringify({ codec: HEVC_CODEC }))));
+            const key = frame(1, HEVC_KEY);
+            sock.write(key);
+            const timer = setInterval(() => sock.write(key), 500);
+            sock.once('close', () => clearInterval(timer));
+            return;
+          }
           case 'mjpeg_stream':
+            if (snapshot.native) {
+              writeJson(sock, { kind: 'error', message: 'WDA is not running' });
+              sock.end();
+              return;
+            }
             streaming = true;
             handleMjpegStream(sock);
             return;
@@ -358,6 +389,17 @@ function startMockDaemon(socketPath) {
     server.listen(socketPath, () => {
       resolve({
         pressedButtons,
+        setRoute(link, handoff = null) {
+          snapshot.link = link;
+          snapshot.handoff = handoff;
+          snapshot.state = { state: handoff ? 'absent' : 'ready' };
+        },
+        nativeWifi(state) {
+          snapshot.native = true;
+          snapshot.device = { ...MOCK_DEVICE, product_version: '27.0' };
+          snapshot.link = 'wifi';
+          snapshot.state = { state };
+        },
         async close() {
           for (const t of timers) clearInterval(t);
           timers.clear();
@@ -386,7 +428,7 @@ async function startViewer(binary, dataDir, socketPath, tmpDir) {
     IPHONE_CONTROL_DATA_DIR: dataDir,
     IPHONE_CONTROL_SOCKET: socketPath,
     IPHONE_CONTROL_LANG: 'zh',
-    IPHONE_CONTROL_VIEWER_CODEC: 'mjpeg',
+    IPHONE_CONTROL_VIEWER_CODEC: 'device',
   });
 
   const proc = spawn(
@@ -873,6 +915,107 @@ async function smoke_form_login_and_cookie_session(page, baseUrl, port, token) {
   await page.assertClean();
 }
 
+async function smoke_same_phone_handoff(page, mockDaemon) {
+  const documentStart = await page.evalJs('performance.timeOrigin');
+  for (const [link, label] of [['wifi', 'Wi-Fi'], ['usb', 'USB']]) {
+    mockDaemon.setRoute(null, link);
+    await page.waitFor(
+      `document.getElementById('feed-text').textContent.includes('${label}') && !document.getElementById('live').getAttribute('src')`,
+      `the current page to pause its stream during handoff to ${label}`,
+    );
+    mockDaemon.setRoute(link);
+    await page.waitFor(
+      `document.getElementById('chips').textContent.includes('${label}') && document.getElementById('live').naturalWidth === 16 && document.getElementById('stage-msg').hidden`,
+      `a new MJPEG frame over ${label}`,
+    );
+    assert.equal(await page.evalJs('performance.timeOrigin'), documentStart, 'the page reloaded during handoff');
+  }
+  await page.assertClean();
+}
+
+async function smoke_native_video_recovery(page, mockDaemon) {
+  const start = await page.evalJs('performance.timeOrigin');
+  const videoUrl = '/video?src=device&udid=' + MOCK_DEVICE.udid;
+  assert.equal(await page.evalJs(`fetch('${videoUrl}').then(r => r.status)`), 404, 'iOS 26 has no native screen stream');
+  page.clearNetworkRecords();
+  mockDaemon.nativeWifi('preparing');
+  const native = r => r.url.includes('/video?') && r.url.includes('src=device') && r.url.includes('feed=');
+  const untilStatus = async status => {
+    const end = Date.now() + 10000;
+    while (!page.httpResponses.some(r => native(r) && r.status === status) && Date.now() < end) await sleep(100);
+    assert.ok(page.httpResponses.some(r => native(r) && r.status === status), `native video should return ${status}`);
+  };
+  await untilStatus(503);
+  mockDaemon.nativeWifi('ready');
+  await untilStatus(200);
+  // Some headless Chrome builds have no HEVC decoder. Still check the actual wire keyframe on those hosts.
+  const key = await page.evalJs(`(async () => {
+    const reader = (await fetch('${videoUrl}')).body.getReader();
+    let data = new Uint8Array();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) throw Error('missing HEVC keyframe');
+        const bytes = new Uint8Array(data.length + value.length); bytes.set(data); bytes.set(value, data.length); data = bytes;
+        while (data.length >= 5) {
+          const len = new DataView(data.buffer, data.byteOffset).getUint32(1);
+          if (data.length < 5 + len) break;
+          if (data[0] === 1) return Array.from(data.subarray(5, 5 + len));
+          data = data.subarray(5 + len);
+        }
+      }
+    } finally { await reader.cancel(); }
+  })()`);
+  assert.deepEqual(Buffer.from(key), HEVC_KEY);
+  if (await page.evalJs(`VideoDecoder.isConfigSupported({ codec: '${HEVC_CODEC}' }).then(c => c.supported)`)) {
+    await page.waitFor("document.querySelector('#feed-text').textContent.includes('HEVC') && document.querySelector('#stage-msg').hidden", 'native frame to render');
+  }
+  assert.equal(await page.evalJs('performance.timeOrigin'), start);
+}
+
+// Exercise the embedded viewer and WebCodecs in Chrome. The fixture supplies a host H.264
+// stream even on CI hosts without ffmpeg and shortens only the three video retry timers.
+async function smoke_h264_fallback_recovery(page, mockDaemon) {
+  const start = await page.evalJs('performance.timeOrigin');
+  mockDaemon.nativeWifi('preparing');
+  await page.waitFor("S.deviceState !== 'Ready'", 'native device to leave Ready');
+  await page.evalJs(`(() => {
+    const fetchOriginal = window.fetch.bind(window), timer = window.setTimeout.bind(window);
+    const supports = VideoDecoder.isConfigSupported.bind(VideoDecoder);
+    VideoDecoder.isConfigSupported = c => /^(hev|hvc)/.test(c.codec) ? Promise.resolve({ supported: false }) : supports(c);
+    window.setTimeout = (f, ms, ...args) => timer(f, VIDEO_RETRY_MS.includes(ms) ? 15 : ms, ...args);
+    const bytes = hex => Uint8Array.from(hex.match(/../g), x => parseInt(x, 16));
+    const packet = (kind, body) => {
+      const b = new Uint8Array(5 + body.length);
+      b[0] = kind; new DataView(b.buffer).setUint32(1, body.length); b.set(body, 5); return b;
+    };
+    const config = c => packet(0, new TextEncoder().encode(JSON.stringify(c)));
+    window.h264Fixture = { tries: 0, ready: false };
+    window.fetch = async (url, opts) => {
+      if (String(url).startsWith('/api/info')) {
+        const r = await fetchOriginal(url, opts);
+        return Response.json({ ...await r.json(), video: 'H.264' });
+      }
+      if (!String(url).startsWith('/video?')) return fetchOriginal(url, opts);
+      const dev = String(url).includes('src=device');
+      if (!dev && !h264Fixture.ready) { h264Fixture.tries++; return new Response(null, {status: 503}); }
+      return new Response(new ReadableStream({start(controller) {
+        if (dev) { controller.enqueue(config({ codec: 'hev1.1.6.L30.90', annexb: true })); return; }
+        // AVC configuration and length-prefixed IDR for a 32x64 baseline frame.
+        controller.enqueue(config({ codec: 'avc1.42C00A', description: '0142c00affe100156742c00ada226c0440000003004000000ca3c489a801000468ce0fc8' }));
+        controller.enqueue(packet(1, bytes('000000186588843a118a00023171c00043ca38000805c9d75d75d75e')));
+      }}));
+    };
+    return loadInfo().then(() => connect());
+  })()`);
+  await page.waitFor('h264Fixture.tries >= 4 && V.off && !V.offTimer', 'temporary H.264 retries to run out');
+  await page.evalJs('h264Fixture.ready = true');
+  mockDaemon.nativeWifi('ready');
+  await page.waitFor("V.got && V.codecName === 'H.264' && document.querySelector('#stage-msg').hidden",
+    'H.264 keyframe to render on return to Ready');
+  assert.equal(await page.evalJs('performance.timeOrigin'), start);
+}
+
 async function smoke_viewer_core_dom_interactions(page, mockDaemon) {
   // 1. Device panel collapse and reopen (3-column wide desktop viewport 1440x900).
   assert.equal(await page.evalJs('document.getElementById("shell").dataset.devHidden'), 'false');
@@ -1122,8 +1265,11 @@ async function main() {
     const steps = [
       ['unauthenticated login page & wrong token', () => smoke_unauthenticated_login_page_and_wrong_token(page, baseUrl)],
       ['form login, HttpOnly cookie & live console', () => smoke_form_login_and_cookie_session(page, baseUrl, viewer.port, viewer.token)],
+      ['same phone switches USB to Wi-Fi and back on the open viewer page', () => smoke_same_phone_handoff(page, mockDaemon)],
       ['core DOM interactions (panel, tabs, zoom, scope, dock POST, updates, appearance & i18n reload)', () => smoke_viewer_core_dom_interactions(page, mockDaemon)],
       ['token-link login strips query & loads console', () => smoke_token_link_login_strips_query_and_loads_console(cdp, baseUrl, viewer.port, viewer.token)],
+      ['native HEVC recovers on the same Wi-Fi connection without a page reload', () => smoke_native_video_recovery(page, mockDaemon)],
+      ['H.264 fallback renders after temporary retries run out with HEVC unsupported', () => smoke_h264_fallback_recovery(page, mockDaemon)],
     ];
 
     for (const [label, fn] of steps) {

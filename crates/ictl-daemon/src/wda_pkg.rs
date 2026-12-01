@@ -14,7 +14,7 @@ fn url() -> String {
 
 /// `dest` 不存在就下载并转换。先写临时文件再改名，中途失败不会留下半个包
 pub async fn ensure(dest: &Path) -> Result<(), ictl_l10n::Text> {
-    if dest.is_file() {
+    if ictl_sign::ipa::official_wda(dest).unwrap_or(false) {
         return Ok(());
     }
     let dir = dest

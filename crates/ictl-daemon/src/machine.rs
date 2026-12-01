@@ -2,6 +2,19 @@
 
 use std::time::{Duration, Instant};
 
+/// Machine-readable [`crate::core::Snapshot::state_reason`] when a Wi-Fi device requires WDA,
+/// whose installed code identity cannot be verified over Wi-Fi.
+pub const WIFI_WDA_UNVERIFIED: &str = "wifi_wda_unverified";
+
+/// User-facing explanation for [`WIFI_WDA_UNVERIFIED`].
+pub fn wifi_wda_unverified_message() -> String {
+    ictl_l10n::tr!(
+        "无法验证手机上 WDA 的代码身份，请通过 USB 使用 WDA",
+        "Cannot verify the installed WDA code identity for Wi-Fi. Connect by USB to use WDA"
+    )
+    .into()
+}
+
 /// 设备状态（docs/architecture.md §3）
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]

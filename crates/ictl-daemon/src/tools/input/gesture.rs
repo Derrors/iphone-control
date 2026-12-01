@@ -77,7 +77,7 @@ impl Daemon {
         // natively HID is the way, not a fallback: the page's view was checked above as through WDA
         let native = self.native(g);
         if !native && view.is_some() {
-            return Err(Error::preflight(wda_down(&g.state, g.info.as_ref())));
+            return Err(Error::preflight(wda_down(&g.state, g.state_reason, g.info.as_ref())));
         }
         let rot = self.hid_touch_rotation(g).await.map_err(Error::preflight)?;
         self.hid_do(g, move |h| {
@@ -181,7 +181,7 @@ impl Daemon {
                     // no HID fallback below iOS 27: as `send_touch` says it, so the page sends the whole gesture
                     None if !hid_supported(g.info.as_ref()) => {
                         return Err(Response::Error {
-                            message: wda_down(&g.state, g.info.as_ref()),
+                            message: wda_down(&g.state, g.state_reason, g.info.as_ref()),
                             retry_as_gesture: true,
                             failure: None,
                         });
@@ -190,6 +190,7 @@ impl Daemon {
                 }
             };
             g.dev.touch_rotation = Some(rotation);
+            g.dev.touch_device_id = g.device.as_ref().map(ictl_device::Device::device_id);
         }
         self.send_touch(g, phase, x, y).await
     }
@@ -201,6 +202,13 @@ impl Daemon {
         x: f64,
         y: f64,
     ) -> Result<(), Response> {
+        if g.dev.touch_device_id != g.device.as_ref().map(ictl_device::Device::device_id) {
+            g.dev.touch_rotation = None;
+            return Err(Response::error(ictl_l10n::tr!(
+                "连接已变化，请重新按下",
+                "Connection changed; touch down again"
+            )));
+        }
         let contact = phase != TouchPhase::Up;
         let Some(rot) = g.dev.touch_rotation else {
             return Err(Response::error(ictl_l10n::tr!(
@@ -241,7 +249,7 @@ impl Daemon {
             Err(e) => {
                 // A failed write may still have reached the phone.
                 g.dev.touch_rotation = None;
-                drop_tunnel(g).await;
+                self.drop_tunnel(g).await;
                 return Err(Response::error(ictl_l10n::trf!("HID 命令失败: {e}", "HID command failed: {e}")));
             }
         }
@@ -268,7 +276,7 @@ impl Daemon {
             Route::Native => true,
             Route::Hid if view.is_none() => true,
             Route::Hid | Route::Unavailable => {
-                return Err(Error::preflight(wda_down(&g.state, g.info.as_ref())));
+                return Err(Error::preflight(wda_down(&g.state, g.state_reason, g.info.as_ref())));
             }
         };
         if by_hid {
@@ -322,7 +330,7 @@ impl Daemon {
         }
         let native = self.native(g);
         if view.is_some() && !native {
-            return Err(Error::preflight(wda_down(&g.state, g.info.as_ref())));
+            return Err(Error::preflight(wda_down(&g.state, g.state_reason, g.info.as_ref())));
         }
         let rot = self.hid_touch_rotation(g).await.map_err(Error::preflight)?;
         self.hid_do(g, move |h| {

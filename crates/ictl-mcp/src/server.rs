@@ -1,5 +1,10 @@
 use super::*;
 
+struct Target {
+    udid: String,
+    endpoint: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct McpServer {
     pub socket: PathBuf,
@@ -171,10 +176,11 @@ impl McpServer {
             Ok(r) => r,
             Err(e) => return Ok(input_error(e, &request.name, Delivery::NotSent, Some(FailureStage::Preflight)).into()),
         };
-        // then 只对操作类工具有意义；看界面的工具本身就是返回界面
-        // A single input and its readbacks must all apply to the same device. Tasks already pin theirs.
-        let udid = if req.reports_delivery() && !protocol::in_task() {
-            match self.controlled_udid().await {
+        // Pin the whole action, including an implicit alert check or a requested screen.
+        // A task's token binds it to a phone, which can still change attachments mid-call.
+        let takes_then = ARG_NAMES.get(request.name.as_ref()).is_some_and(|args| args.iter().any(|a| a == "then"));
+        let target = if takes_then {
+            match self.controlled_target().await {
                 Ok(id) => Some(id),
                 Err((message, stage)) => {
                     return Ok(input_error(message, &request.name, Delivery::NotSent, Some(stage)).into());
@@ -183,12 +189,12 @@ impl McpServer {
         } else {
             None
         };
-        let resp = self.call_on(&req, udid.as_deref()).await;
+        let target = target.as_ref();
+        let resp = self.call_on(&req, target).await;
         let input = req.reports_delivery().then(|| InputResult {
             delivery: resp.delivery(&req),
             stage: resp.failure_stage(),
             field: resp.field_readback(&req),
-            udid: udid.as_deref(),
         });
         if matches!(req, Request::ScrollCollect(_)) {
             return Ok(to_result(resp).into());
@@ -196,14 +202,14 @@ impl McpServer {
         Ok(match (resp, input) {
             (Response::Error { mut message, .. }, Some(input)) => {
                 add_delivery_hint(&mut message, input.delivery);
-                self.finish(message, true, then, false, false, Some(input)).await
+                self.finish(Err(message), then, false, false, Some(input), target).await
             }
             (Response::Text { text, outcome, .. }, input) if req.is_device_action() => {
                 // 结果里已经说了有弹窗（启动 App 被挡）就不再查
                 let check = wants_alert_check(&req) && !outcome.is_some_and(|o| o.alert_reported);
                 // 按名字没点到东西：界面没动过，不用等它稳定，直接给界面（按名字点击刚读过的树）
                 let settle = !tap_missed(outcome);
-                self.finish(text, false, then, check, settle, input).await
+                self.finish(Ok(text), then, check, settle, input, target).await
             }
             (resp, _) => to_result(resp),
         }
@@ -215,13 +221,22 @@ impl McpServer {
     }
 
     /// `expect_udid`：守护进程正在控制的不是这台就不执行（见 [`protocol::EXPECT_UDID`]）
-    async fn call_on(&self, req: &Request, expect_udid: Option<&str>) -> Response {
+    async fn call_on(&self, req: &Request, target: Option<&Target>) -> Response {
         // 守护进程正忙（例如在自动解锁）时会排队；最多等 150 秒，免得 agent 一直挂着。An install uploads the package and
         // can take several minutes on its own
-        let wait = if matches!(req, Request::InstallApp { .. }) { 660 } else { 150 };
         // in a task the daemon holds calls while the user has paused or taken over, as long as that takes
-        let wait = (!protocol::in_task()).then(|| Duration::from_secs(wait));
-        protocol::exchange_on(&self.socket, req, wait, expect_udid, None, None).await.unwrap_or_else(|e| {
+        let wait = (!protocol::in_task()).then(|| req.client_timeout(Duration::from_secs(150)));
+        protocol::exchange_on_endpoint(
+            &self.socket,
+            req,
+            wait,
+            target.map(|t| t.udid.as_str()),
+            None,
+            None,
+            target.and_then(|t| t.endpoint.as_deref()),
+        )
+        .await
+        .unwrap_or_else(|e| {
             let reason = e.source;
             let message = if e.failure.stage == FailureStage::Connect {
                 ictl_l10n::trf!(
@@ -240,20 +255,23 @@ impl McpServer {
     /// 不带 then 时，`alert_check` 为真就查一下有没有系统弹窗挡着。`settle` 为假（什么都没点）时不等稳定
     async fn finish(
         &self,
-        mut text: String,
-        failed: bool,
+        result: Result<String, String>,
         opts: ThenOpts,
         alert_check: bool,
         settle: bool,
-        input: Option<InputResult<'_>>,
+        input: Option<InputResult>,
+        target: Option<&Target>,
     ) -> CallToolResult {
-        let expect_udid = input.as_ref().and_then(|i| i.udid);
+        let (mut text, failed) = match result {
+            Ok(text) => (text, false),
+            Err(text) => (text, true),
+        };
         let mut elements = None;
         let mut readback = json!({"settle": "not_requested", "screen": "not_requested"});
         let mut image = None;
         if opts.then == Then::None {
             if alert_check {
-                match self.call_on(&Request::AlertCheck, expect_udid).await {
+                match self.call_on(&Request::AlertCheck, target).await {
                     Response::Text { text: t, .. } => {
                         text += &t;
                         readback["alert"] = "ok".into();
@@ -267,7 +285,7 @@ impl McpServer {
             }
         } else {
             if settle {
-                match self.call_on(&Request::Settle { max_ms: opts.settle_ms }, expect_udid).await {
+                match self.call_on(&Request::Settle { max_ms: opts.settle_ms }, target).await {
                     Response::Text { text: t, .. } => {
                         text += &format!("\n{t}");
                         readback["settle"] = "ok".into();
@@ -289,7 +307,7 @@ impl McpServer {
                 Then::Screenshot(region) => Request::Screenshot { region },
                 Then::None => unreachable!(),
             };
-            let screen = match self.call_on(&read, expect_udid).await {
+            let screen = match self.call_on(&read, target).await {
                 Response::Text { text: t, data, .. } if matches!(read, Request::ListElements { .. }) => {
                     elements = data;
                     text += &ictl_l10n::trf!("\n--- 操作后的界面 ---\n{t}", "\n--- Screen after the action ---\n{t}");
@@ -344,14 +362,30 @@ impl McpServer {
         result
     }
 
-    /// The cached daemon snapshot includes device.udid on older daemons as well.
-    async fn controlled_udid(&self) -> Result<String, (String, FailureStage)> {
+    /// A pre-handoff daemon only reports the UDID. A daemon that supports handoff must
+    /// supply a live endpoint even when its snapshot still names the same phone.
+    async fn controlled_target(&self) -> Result<Target, (String, FailureStage)> {
         match self.call(&Request::Daemon).await {
             Response::Text { text, .. } => {
                 if let Ok(snapshot) = serde_json::from_str::<Value>(&text)
                     && let Some(id) = snapshot["device"]["udid"].as_str().filter(|id| !id.is_empty())
                 {
-                    return Ok(id.to_owned());
+                    let endpoint = match snapshot.get("endpoint_id") {
+                        Some(Value::String(endpoint)) if !endpoint.is_empty() => Some(endpoint.clone()),
+                        // Early handoff snapshots omitted endpoint_id while waiting, but reported
+                        // the handoff or connection issue. Only a legacy snapshot may use a UDID alone.
+                        None if ["link", "links", "handoff", "connection_issue"]
+                            .iter()
+                            .all(|key| snapshot.get(*key).is_none()) => None,
+                        _ => return Err((
+                            ictl_l10n::tr!(
+                                "设备连接不可用，操作未执行。请等设备就绪后重新查看屏幕",
+                                "The attachment is unavailable. Wait for the device and observe the screen before acting"
+                            ).into(),
+                            FailureStage::Preflight,
+                        )),
+                    };
+                    return Ok(Target { udid: id.to_owned(), endpoint });
                 }
             }
             Response::Error { message, failure, .. } => {
@@ -377,7 +411,16 @@ impl McpServer {
         };
         let total = steps.len();
         // 每一步都要求还是开始时控制的那台：自动选设备时拔掉它会改控另一台，剩下的步骤不能落到那台上
-        let udid = self.controlled_udid().await.ok();
+        let target = match self.controlled_target().await {
+            Ok(t) if t.endpoint.is_some() => t,
+            Ok(_) => {
+                return to_result(Response::error(ictl_l10n::tr!(
+                    "无法确定当前设备连接，请等设备就绪并确认守护进程支持连接代次后重试",
+                    "Cannot identify the current attachment. Wait for the device and use a daemon with endpoint-aware batches"
+                )));
+            }
+            Err((message, _)) => return to_result(Response::error(message)),
+        };
         let mut lines = Vec::new();
         // 最后一步是不是需要查弹窗的操作
         let mut check = false;
@@ -388,7 +431,7 @@ impl McpServer {
                     tokio::time::sleep(d).await;
                     lines.push(ictl_l10n::trf!("{n}. wait → 等了 {} 秒", "{n}. wait → waited {} s", d.as_secs_f64()));
                 }
-                Step::Request { tool, req } => match self.call_on(&req, udid.as_deref()).await {
+                Step::Request { tool, req } => match self.call_on(&req, Some(&target)).await {
                     // 按名字没点到（toolkit 兼容：单独调用时是普通结果）在批量里要停下：后面的步骤都建立在它点中的前提上
                     Response::Text { text, outcome, .. } if tool == "iphone_tap_element" && tap_missed(outcome) => {
                         lines.push(format!("{n}. {tool} → {text}"));
@@ -399,7 +442,7 @@ impl McpServer {
                                 total - n
                             ));
                         }
-                        return self.finish(lines.join("\n"), true, then, false, true, None).await;
+                        return self.finish(Err(lines.join("\n")), then, false, true, None, Some(&target)).await;
                     }
                     Response::Text { text, outcome, .. } => {
                         check = wants_alert_check(&req) && !outcome.is_some_and(|o| o.alert_reported);
@@ -415,12 +458,12 @@ impl McpServer {
                                 total - n
                             ));
                         }
-                        return self.finish(lines.join("\n"), true, then, true, true, None).await;
+                        return self.finish(Err(lines.join("\n")), then, true, true, None, Some(&target)).await;
                     }
                 },
             }
         }
-        self.finish(lines.join("\n"), false, then, check, true, None).await
+        self.finish(Ok(lines.join("\n")), then, check, true, None, Some(&target)).await
     }
 }
 

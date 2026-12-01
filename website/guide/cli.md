@@ -113,11 +113,22 @@ Viewer 要用令牌登录（见下面的 `viewer`）。持有令牌的人（只�
 
 | 命令 | 作用 |
 |---|---|
-| `devices` | 列出 USB 上接着的设备，标出正在控制哪台、有没有设自动解锁密码 |
+| `devices` | 列出 USB 和已授权的 Wi-Fi 设备，显示当前线路和自动解锁状态 |
+| `wifi` | 列出已启用 Wi-Fi 控制的设备，包括离线设备 |
+| `wifi on [UDID]` | 首次启用时用 USB 接好已配对、已开开发者模式的 iOS 27+ 原生设备。授权保存在本实例，以后可直接通过 Wi-Fi 连接 |
+| `wifi off [UDID]` | 撤销此设备的无线授权。离线时可用 UDID 指定 |
 | `select <UDID\|设备名\|auto>` | 改为控制另一台，重启后还记得；`auto` 改回自动选（有命名实例时不能用） |
 | `instance add <名字> --device <UDID>` | 添加命名实例，见[多实例](./instances)；`--port`、`--force`、`--yes`、`--resume` |
 | `instance list` | 列出实例 |
 | `instance remove <名字> [--purge]` | 停掉并移除命名实例 |
+
+命名实例可使用 `iphone-control --instance ipad wifi on` 为它的设备启用无线控制。用 `iphone-control --instance ipad wifi` 查看该实例的授权。
+
+原生无线控制适用于 iOS 27 及以上。当前配对接口无法核验手机上 WDA 的代码身份，因此 iOS 17～26 或强制 WDA 模式需通过 USB 使用 WDA。
+
+标准 Linux usbmuxd 只发现 USB 设备。无线控制需要能列出已配对网络设备的 usbmuxd。
+
+如果拔线后设备消失，用 USB 接回，在 Finder 中打开这台 iPhone 的「通用」，勾选「接入 Wi-Fi 时显示此 iPhone」，然后点「应用」。即使 `doctor` 已读到手机上的 `EnableWifiConnections=true`，也请核对 Finder 里的选项。企业或访客 Wi-Fi 可能把同一网络名称下的设备分配到不同子网。可用允许设备互访的同一子网复测。
 
 ## 自动解锁
 

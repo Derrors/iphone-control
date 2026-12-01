@@ -327,8 +327,8 @@ pub fn hevc_codec(frame: &[u8]) -> Option<String> {
 }
 
 impl ScreenMediaStream {
-    pub async fn stop(mut self) {
-        stop(&mut self.client).await;
+    pub async fn stop(mut self) -> bool {
+        stop(&mut self.client).await
     }
 
     pub fn feed(&self) -> ScreenFeed {
@@ -514,9 +514,9 @@ fn ntp_now() -> u64 {
     ((now.as_secs() + 2_208_988_800) << 32) | ((u64::from(now.subsec_nanos()) << 32) / 1_000_000_000)
 }
 
-async fn stop(client: &mut DisplayServiceClient<Box<dyn ReadWrite>>) {
+async fn stop(client: &mut DisplayServiceClient<Box<dyn ReadWrite>>) -> bool {
     match tokio::time::timeout(STEP, client.stop_media_stream()).await {
-        Ok(Ok(_)) => {}
+        Ok(Ok(_)) => return true,
         Ok(Err(e)) => tracing::debug!("stop_media_stream: {e}"),
         Err(_) => tracing::warn!(
             "{}",
@@ -526,6 +526,7 @@ async fn stop(client: &mut DisplayServiceClient<Box<dyn ReadWrite>>) {
             )
         ),
     }
+    false
 }
 
 #[cfg(test)]

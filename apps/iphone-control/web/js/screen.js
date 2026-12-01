@@ -1,6 +1,6 @@
 function dims() {
   if (S.mode === 'demo') return { W: DW(), H: DH() };
-  if (!S.display?.id || S.switching || S.stream !== 'ok' || !picH()) return null;
+  if (!S.display?.id || S.handoff || S.switching || S.stream !== 'ok' || !picH()) return null;
   const { width, height, rotation } = S.display;
   if (!(width > 0 && height > 0) || ![0, 90, 180, 270].includes(rotation)) return null;
   if (V.device && V.frameRotation !== rotation) return null;
@@ -91,7 +91,8 @@ async function api(path, body, device = S.udid) {
 }
 async function act(path, body, quiet) {
   if (S.readOnly) { show(tr('只读登录：只能看，不能操作'), 'warn'); return { ok: false }; }
-  if (S.mode === 'live' && path !== '/api/select' && (S.switching || !S.udid)) return { ok: false };
+  const unavailable = S.handoff || (!S.link && S.connectionIssue);
+  if (S.mode === 'live' && path !== '/api/select' && (unavailable || S.switching || !S.udid)) return { ok: false };
   const t0 = performance.now(), epoch = feedEpoch;
   try {
     const v = await api(path, body);
@@ -344,10 +345,15 @@ typeEl.addEventListener('keydown', ev => { if (ev.key === 'Enter' && !ev.isCompo
 /* ================================================================
  * 实时画面
  * ================================================================ */
-function cancelGestures() {
+function cancelGestures(release = true) {
   down = null; W.on = false; W.pend = { x:0, y:0 };
   clearTimeout(W.idle); cancelAnimationFrame(W.raf);
-  T.q = T.q.filter(e => e.phase === 'up');
-  fingerUp(T.last);
+  if (release) {
+    T.q = T.q.filter(e => e.phase === 'up');
+    fingerUp(T.last);
+  } else {
+    T.q.length = 0; ++T.gesture;
+    clearInterval(T.keep); T.on = false; T.last = null;
+  }
   hideHoverDot();
 }

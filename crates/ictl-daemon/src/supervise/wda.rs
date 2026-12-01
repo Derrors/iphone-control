@@ -46,11 +46,10 @@ impl Detached {
 pub(crate) enum StartOutcome {
     Ready {
         runner: WdaRunner,
-        client: WdaClient<DeviceTransport>,
+        client: Box<WdaClient<DeviceTransport>>,
         mounted: Option<String>,
         /// 后台 WDA 是接上的还是新启动的
         detached: Detached,
-        /// 它的可执行文件和启动时间（手机说的），记进接管记录作创建身份
         proof: Box<Proof>,
     },
     NeedsUnlock,
@@ -110,10 +109,15 @@ impl Daemon {
     /// replaces it
     pub(super) fn forget_detached_here(&self, g: &mut Inner) {
         let Some(udid) = g.device.as_ref().map(|d| d.udid.clone()) else { return };
-        if let Err(e) = crate::adopt::remove(&self.cfg.adopt_dir(), &udid) {
+        self.forget_detached_for(g, &udid);
+    }
+
+    /// Called only with the device lease, including the pass held by a re-sign installation.
+    pub(super) fn forget_detached_for(&self, g: &mut Inner, udid: &str) {
+        if let Err(e) = crate::adopt::remove(&self.cfg.adopt_dir(), udid) {
             tracing::warn!("removing the background WDA record of {udid} failed: {e}");
         }
-        if g.persisted.forget_detached(&udid, None) {
+        if g.persisted.forget_detached(udid, None) {
             g.persisted.save(&self.cfg.state_file());
         }
     }
@@ -129,7 +133,8 @@ impl Daemon {
             tracing::warn!("reading the background WDA record of {udid} failed: {e}");
             None
         });
-        if record.is_none()
+        if self.cfg.instance.is_none()
+            && record.is_none()
             && let Some(pid) = g.persisted.adoptable_for(udid)
         {
             let old = Record {
@@ -233,6 +238,11 @@ impl Daemon {
     /// 在后台启动 WDA：挂开发者镜像（单独开一条隧道，用完关掉）→ 启动 runner 等就绪。
     /// 最长约 2 分钟（等「Enable UI Automation」密码时），期间不持锁：工具调用照常走 HID 后备路线
     pub(super) fn spawn_start(&self, g: &mut Inner, device: Device, bundle: String) {
+        // InstallationProxy and CoreDevice expose app metadata and process paths, but no
+        // independently verified identity for the installed code serving both WDA ports.
+        if device.link() == ictl_device::Link::Wifi {
+            return self.set_wifi_wda_unverified(g);
+        }
         // 正在等密码、等解锁时保持这个状态，免得每次重试都在两个状态间来回切、刷日志
         let waiting_pin = g.state == DeviceState::NeedsAutomationPin;
         if !matches!(g.state, DeviceState::NeedsAutomationPin | DeviceState::NeedsUnlock) {
@@ -247,15 +257,6 @@ impl Daemon {
             ));
         }
         let known = self.adoptable(g, &device.udid, &bundle);
-        if known.is_none()
-            && let Some(pid) = g.persisted.detached_for(&device.udid)
-            && g.persisted.adoptable_for(&device.udid).is_none()
-        {
-            self.log.log(&ictl_l10n::log_trf!(
-                "手机上的后台 WDA（进程 {pid}）是旧版本启动的，对手机的所有网卡开放：重新启动，只听手机本机",
-                "The background WDA on the phone (pid {pid}) was launched by an older version and listens on every interface of the phone: launching it again, listening on the phone's loopback only"
-            ));
-        }
         let legacy = ictl_device::ddi::legacy(g.info.as_ref().map_or(0, |i| i.major_version()));
         let (cache, url, user_dir) =
             (self.cfg.ddi_cache_for(legacy), self.cfg.ddi_url.clone(), self.cfg.ddi_dir.clone());
@@ -265,60 +266,62 @@ impl Daemon {
             let _lease = lease;
             // 手机重启后开发者镜像可能掉了；已挂载时只是一次查询。错误带上「是不是挂载这一步」。
             // 镜像好了再在同一条隧道上处理后台 WDA（见 prepare_detached）
-            // 挂上的镜像版本、后台 WDA 的处理结果、启动前打开的系统日志流
-            type Ready = (Option<String>, Result<(Detached, Proof), DeviceError>, Option<LogStream>);
-            let ddi: Result<Ready, (DeviceError, bool)> = async {
-                let mut t = device.open_tunnel().await.map_err(|e| (e, false))?;
-                let r = ensure_ddi(&device, &mut t, legacy, &cache, &url, user_dir.as_deref()).await;
-                let r = match r {
-                    Ok(m) => {
-                        if m.is_some() {
-                            // a tunnel opened before the image was mounted doesn't list its services
-                            // (dtservicehub): a new one, so WDA starts on the first attempt
-                            t.close().await;
-                            t = device.open_tunnel().await.map_err(|e| (e, false))?;
-                        }
-                        // 后台启动前先开系统日志流：认「Enable UI Automation」密码框靠它（见 WdaRunner::attach）
-                        let log = open_log(&device).await;
-                        Ok((m, prepare_detached(&mut t, known, &bundle).await, log))
-                    }
-                    Err(e) => Err(e),
-                };
-                t.close().await;
-                r
+            let ddi = async {
+                let mut tunnel = device.open_tunnel().await.map_err(|e| (e, false))?;
+                let mounted = ensure_ddi(&device, &mut tunnel, legacy, &cache, &url, user_dir.as_deref()).await?;
+                if mounted.is_some() {
+                    // The pre-mount RSD handshake has no dtservicehub.
+                    tunnel.close().await;
+                    tunnel = device.open_tunnel().await.map_err(|e| (e, false))?;
+                }
+                let transport = DeviceTransport::for_usb(&device).map_err(|e| (e, false))?;
+                Ok((mounted, tunnel, transport))
             }
             .await;
-            let (mounted, prepared, log) = match ddi {
+            let (mounted, mut tunnel, transport) = match ddi {
                 Ok(v) => v,
                 Err((DeviceError::PasswordProtected, _)) => return StartOutcome::NeedsUnlock,
                 Err((e, mount_failed)) => return StartOutcome::Ddi { error: e.to_string(), mount_failed },
             };
-            let (prepared, proof) = match prepared {
+            let log = open_log(&device).await;
+            let (prepared, proof) = match prepare_detached(&mut tunnel, known, &bundle).await {
                 Ok(p) => p,
                 Err(e @ DeviceError::LaunchRefused(_)) => {
+                    tunnel.close().await;
                     return StartOutcome::Refused(ictl_l10n::trf!(
                         "后台启动 WDA 失败：{e}（第一次在这台设备上装 WDA 的：到 设置 → 通用 → VPN 与设备管理 里信任你的 Apple ID 开发者；已经信任过的，多半是签名证书被吊销了：运行 iphone-control sign 重签这台）",
                         "Launching WDA in the background failed: {e} (first WDA install on this device: trust your Apple ID developer under Settings → General → VPN & Device Management; already trusted: the signing certificate was most likely revoked, run iphone-control sign to re-sign this device)"
                     ));
                 }
                 Err(e) => {
+                    tunnel.close().await;
                     return StartOutcome::Wda(WdaError::StartFailed(ictl_l10n::textf!(
                         "后台启动 WDA 失败：{e}",
                         "Launching WDA in the background failed: {e}"
                     )));
                 }
             };
-            let started = match prepared {
-                Detached::Adopted(_) => WdaRunner::attach(device.provider(), ADOPT_TIMEOUT, None).await,
-                Detached::Launched(_) => WdaRunner::attach(device.provider(), start_timeout, log).await,
+            tunnel.close().await;
+            let (timeout, log) = match prepared {
+                Detached::Adopted(_) => (ADOPT_TIMEOUT, None),
+                Detached::Launched(_) => (start_timeout, log),
             };
-            match started {
-                Ok((runner, client)) => {
-                    StartOutcome::Ready { runner, client, mounted, detached: prepared, proof: Box::new(proof) }
+            match WdaRunner::attach(transport, timeout, log).await {
+                Ok((runner, client, _)) => StartOutcome::Ready {
+                    runner,
+                    client: Box::new(client),
+                    mounted,
+                    detached: prepared,
+                    proof: Box::new(proof),
+                },
+                Err(e) => {
+                    // still waiting for the passcode; this launch just didn't bring the prompt up: try again soon
+                    let error = match e {
+                        WdaError::NotReadyInTime(_) if waiting_pin => WdaError::NeedsAutomationPin,
+                        other => other,
+                    };
+                    StartOutcome::Wda(error)
                 }
-                // still waiting for the passcode; this launch just didn't bring the prompt up: try again soon
-                Err(WdaError::NotReadyInTime(_)) if waiting_pin => StartOutcome::Wda(WdaError::NeedsAutomationPin),
-                Err(e) => StartOutcome::Wda(e),
             }
         })));
     }
@@ -350,14 +353,24 @@ impl Daemon {
                 }
                 // this device's record only: the other devices' background WDAs keep running and are attached to
                 // again when switched back to
-                if let Some(udid) = g.device.as_ref().map(|d| d.udid.clone()) {
-                    self.record_adopt(g, &udid, detached.pid(), *proof);
+                if let Some(key) = g.device.as_ref().map(|d| d.udid.clone()) {
+                    let transport = client.transport();
+                    self.record_adopt(g, &key, detached.pid(), *proof);
+                    self.mjpeg_route.send_replace(Some(crate::mjpeg::PublishedRoute {
+                        udid: key,
+                        transport: transport.clone(),
+                        usb_mux_generation: g
+                            .device
+                            .as_ref()
+                            .filter(|d| d.link() == ictl_device::Link::Usb)
+                            .map(|_| g.usb_mux_generation),
+                    }));
                 }
                 g.dev.ddi_failures = 0;
                 g.runner = Some(runner);
                 // the live viewer's picture at 60 fps, so it follows the pointer (see `WdaClient::fast_stream`)
                 client.fast_stream();
-                g.wda = Some(client);
+                g.wda = Some(*client);
                 // 状态在下面 online() 的健康检查里变成 Ready
             }
             StartOutcome::NeedsUnlock => {
@@ -385,7 +398,7 @@ impl Daemon {
                 // 后台启动被拒绝和 XCTest 会话启动被拒绝（unexpected response）走同一条路：记失败，查证书
                 let (e, refused_in_background) = match failed {
                     StartOutcome::Refused(m) => (WdaError::StartFailed(m.into()), true),
-                    StartOutcome::Wda(e) => (e, false),
+                    StartOutcome::Wda(error) => (error, false),
                     _ => unreachable!("上面只匹配了这两种"),
                 };
                 g.backoff.failed(Instant::now());
@@ -430,9 +443,7 @@ async fn prepare_detached(
     bundle: &str,
 ) -> Result<(Detached, Proof), DeviceError> {
     let procs = t.processes().await?;
-    if let Some(r) = known
-        && detached::is_wda(&procs, r.pid)
-    {
+    if let Some(r) = known {
         let proof = proof_of(t, &procs, r.pid).await;
         if r.proves(r.pid, proof.executable.as_deref(), proof.started.as_deref()) {
             return Ok((Detached::Adopted(r.pid), proof));
@@ -457,5 +468,35 @@ async fn open_log(device: &Device) -> Option<LogStream> {
             );
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wifi_never_launches_or_attaches_using_a_legacy_verification_record() {
+        let (daemon, dir) = crate::core::tests::test_daemon("wda-wireless-identity");
+        let mut inner = daemon.inner.lock().await;
+        inner.persisted = serde_json::from_value(serde_json::json!({
+            "wda_bundle": "example.wda",
+            "verified_wda_processes": { "TEST": [42, "/app/CustomRunner"] },
+            "detached_wdas": { "TEST": 42 },
+            "loopback_wdas": { "TEST": 42 }
+        }))
+        .unwrap();
+        let endpoint = ictl_device::Endpoint {
+            udid: "TEST".into(),
+            device_id: 9,
+            link: ictl_device::Link::Wifi,
+            network_address: None,
+        };
+        daemon.spawn_start(&mut inner, Device::from_endpoint(&endpoint), "example.wda".into());
+        assert_eq!(inner.state_reason, Some(crate::machine::WIFI_WDA_UNVERIFIED));
+        assert!(matches!(inner.state, DeviceState::WdaStarting { last_error: Some(_) }));
+        assert!(inner.starting.is_none() && inner.runner.is_none() && inner.wda.is_none());
+        assert!(daemon.mjpeg_route.borrow().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

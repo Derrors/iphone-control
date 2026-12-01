@@ -280,8 +280,17 @@ pub enum Request {
     WdaForward {
         udid: String,
     },
-    /// 列出 USB 上接着的全部设备，标出正在控制哪台
-    ListDevices,
+    /// 列出 USB 或 Wi-Fi 连接的设备，标出正在控制哪台
+    ListDevices {
+        /// Older clients cannot decode Data::Devices. Only send it when requested.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        links: bool,
+    },
+    Wifi {
+        udid: Option<String>,
+        on: bool,
+    },
+    WifiList,
     /// 改为控制另一台设备：`device` 是 UDID、设备名或 `auto`（取消选定，改回自动选）
     SelectDevice {
         device: String,
@@ -402,6 +411,16 @@ pub enum Request {
 }
 
 impl Request {
+    /// Leave time for the daemon to finish a wireless upload (20 min) or re-sign (30 min)
+    /// and deliver its result. Other requests keep the calling client's usual deadline.
+    pub fn client_timeout(&self, usual: std::time::Duration) -> std::time::Duration {
+        match self {
+            Self::InstallApp { .. } => std::time::Duration::from_secs(21 * 60),
+            Self::Resign { .. } => std::time::Duration::from_secs(31 * 60),
+            _ => usual,
+        }
+    }
+
     /// Inputs whose normal reply acknowledges sending the requested gesture or text.
     pub fn reports_delivery(&self) -> bool {
         matches!(
@@ -451,6 +470,7 @@ impl Request {
             | Self::LaunchApp { .. }
             | Self::TerminateApp { .. }
             | Self::OpenUrl { .. }
+            | Self::Wifi { .. }
             | Self::SelectDevice { .. }
             | Self::InstallApp { .. }
             | Self::UninstallApp { .. }
@@ -473,7 +493,8 @@ impl Request {
             | Self::SetupStep { .. }
             | Self::WdaForward { .. }
             | Self::PinCurrent { .. }
-            | Self::ListDevices
+            | Self::ListDevices { .. }
+            | Self::WifiList
             | Self::AppLogs { .. }
             | Self::CrashReports { .. }
             | Self::WebTargets

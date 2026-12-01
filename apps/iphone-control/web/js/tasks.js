@@ -326,12 +326,13 @@ function appLabel(app) {
   if (a) return a.name;
   if (appNames.map) return appNames.map[app] || app;
   if (!appNames.loading && S.mode === 'live') {
-    const target = S.udid; appNames.loading = true;
+    const target = S.udid?.toUpperCase(), endpoint = S.endpointId; appNames.loading = true;
+    const current = () => target === S.udid?.toUpperCase() && endpoint === S.endpointId;
     api('/api/apps?system=1').then(v => {
-      if (target !== S.udid) return;
+      if (!current()) return;
       appNames.map = Object.fromEntries((v.apps || []).map(x => [x.bundle_id, x.name]));
       renderTurns();
-    }).catch(() => { if (target === S.udid) appNames.map = {}; });
+    }).catch(() => { if (current()) appNames.map = {}; });
   }
   return app;
 }

@@ -216,9 +216,10 @@ impl Daemon {
             .into());
         }
         device.install(p).await?;
-        // the lists are another device's by now if the lease changed (it can't while this holds its pass)
+        // Clear the cached app list whenever this device is still under the same lease (including across a brief
+        // Wi-Fi disappearance that advanced the attachment generation without dropping `g.dev`).
         let mut g = self.inner.lock().await;
-        if pass.current() {
+        if pass.same_lease() && g.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&device.udid)) {
             g.dev.apps.clear();
         }
         Ok(ictl_l10n::trf!("已安装 {path}", "Installed {path}"))

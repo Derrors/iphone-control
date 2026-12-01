@@ -113,11 +113,22 @@ See [Several Devices](./multi-device).
 
 | Command | What it does |
 |---|---|
-| `devices` | Lists devices on USB; marks the controlled one and whether it has an auto-unlock passcode |
+| `devices` | Lists USB and authorized Wi-Fi devices, their links and auto-unlock status |
+| `wifi` | Lists devices enabled for Wi-Fi control, including offline devices |
+| `wifi on [UDID]` | Enrolls a paired iOS 27+ native device over USB with Developer Mode enabled. This instance saves the grant for future Wi-Fi connections |
+| `wifi off [UDID]` | Revokes wireless access. Use the UDID when the phone is offline |
 | `select <UDID\|name\|auto>` | Control another device, remembered across restarts; `auto` goes back to automatic choice (not beside named instances) |
 | `instance add <name> --device <UDID>` | Add a named instance, see [Instances](./instances); `--port`, `--force`, `--yes`, `--resume` |
 | `instance list` | List the instances |
 | `instance remove <name> [--purge]` | Stop and remove a named instance |
+
+Native wireless control is available on iOS 27 and later. The current paired transport cannot verify the installed WDA code identity. Use USB for WDA on iOS 17–26 or when forcing the WDA backend.
+
+Standard Linux usbmuxd discovers USB devices only. Wireless control requires a usbmuxd that lists paired network devices.
+
+To enable Wi-Fi for a named instance’s device, run `iphone-control --instance ipad wifi on`. Run `iphone-control --instance ipad wifi` to list that instance’s grants.
+
+If the device disappears after unplugging, reconnect it over USB. In Finder, open the iPhone's General tab, select “Show this iPhone when on Wi-Fi” and click Apply. Check this option even if `doctor` reads `EnableWifiConnections=true` from the phone. Corporate and guest networks can assign devices on the same Wi-Fi name to different subnets. Retry on a shared subnet that allows devices to reach each other.
 
 ## Auto-unlock
 

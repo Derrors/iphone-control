@@ -52,6 +52,7 @@ iphone-control service restart
 | `IPHONE_UDID` | 自动选 | 固定控制哪台设备。不设时自动选：正在控制的那台一直用到它断开；运行中可以用 `select` 命令或 `iphone_select_device` 工具切换。设了就不能切换 |
 | `RESIGN_MIN_DAYS` | `2` | 描述文件剩余不到几天时重签（仅 WDA 设备） |
 | `RESIGN_CHECK_HOURS` | `6` | 每隔几小时检查一次；手机重新连上或切换设备后 1 分钟内也查一次（仅 WDA 设备） |
+| `ICTL_WIFI_HANDOFF_SECS` | 30 | 拔线后等待同一台手机通过 Wi-Fi 出现的秒数。 |
 | `OFFLINE_ALERT_MIN` | `10` | 手机离线超过几分钟推送提醒，`0` 不提醒 |
 
 MCP 服务由 AI 客户端拉起，注册时写进去的环境变量优先于设置文件。引导和 `iphone-control mcp-config` 会把当时的 `IPHONE_CONTROL_LANG=en`、`IPHONE_CONTROL_DEV_TOOLS=1` 写进注册命令，所以改了这两项以后要重新注册：运行 `iphone-control setup --reconfigure` 选「注册 MCP」，再开一个新的会话。

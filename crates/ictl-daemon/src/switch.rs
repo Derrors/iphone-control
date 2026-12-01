@@ -68,7 +68,7 @@ impl Daemon {
         let mut g = lock_or_gone(&self.inner, gone).await?;
         // unit tests set the devices themselves: a host's usbmuxd (macOS has one) would list none
         #[cfg(not(test))]
-        if let Ok(d) = ictl_device::list_devices().await {
+        if let Ok(d) = ictl_device::list_endpoints().await {
             self.note_connected(&mut g, d).await;
         }
         let q = query.trim();
@@ -77,7 +77,7 @@ impl Daemon {
             if left(gone) {
                 return Err(cancelled());
             }
-            return self.select_auto(&mut g);
+            return self.select_auto(&mut g).await;
         }
         let infos = self.connected_infos(&g);
         let target = infos[resolve_device(&infos, q)?].clone();
@@ -114,38 +114,46 @@ impl Daemon {
         if let Some(by) = self.controlled_elsewhere(&g, &target.udid) {
             return Err(held_by(&label, &by).into());
         }
-        let usb = g
-            .connected
-            .iter()
-            .find(|d| d.udid == target.udid)
-            .cloned()
-            .ok_or(ictl_l10n::tr!("设备刚刚断开了", "the device just disconnected"))?;
         // 1. the new lease, without the device lock (a probe may hold it for a moment)
         let holder = self.holder(&g).with_device(Some(&target));
         drop(g);
-        let lease = self.claim_for_switch(&usb.udid, holder, &label).await?;
+        let lease = self.claim_for_switch(&target.udid, holder, &label).await?;
         let g = lock_or_gone(&self.inner, gone).await?;
-        if !g.connected.iter().any(|d| d.udid == usb.udid) {
+        if !g.connected.iter().any(|d| d.udid.eq_ignore_ascii_case(&target.udid)) {
             return Err(ictl_l10n::tr!("设备刚刚断开了", "the device just disconnected").into());
         }
         let g = if g.device.is_some() { self.drain_old(g).await? } else { g };
         let mut g = g;
         // 7. the caller still there, the registry again, then the selection on disk: otherwise back to the old device
         //    (prepared again by the next round, its lease still held)
-        let committed = if left(gone) {
-            Err(cancelled())
-        } else {
-            self.may_take(&usb.udid).and_then(|()| self.persist_selection(&mut g, &usb.udid))
+        let mut commit = || {
+            if left(gone) {
+                return Err(cancelled());
+            }
+            self.may_take(&target.udid)?;
+            // A USB replug or wireless revocation can replace the endpoint while we are draining.
+            let seen = g
+                .connected
+                .iter()
+                .find(|d| d.udid.eq_ignore_ascii_case(&target.udid))
+                .cloned()
+                .ok_or(ictl_l10n::tr!("设备刚刚断开了", "the device just disconnected"))?;
+            self.persist_selection(&mut g, &seen.udid)?;
+            Ok(seen)
         };
-        if let Err(e) = committed {
-            self.publish(&g);
-            self.gate.reopen();
-            return Err(e);
-        }
+        let seen = match commit() {
+            Ok(seen) => seen,
+            Err(e) => {
+                self.publish(&g);
+                self.gate.reopen();
+                return Err(e);
+            }
+        };
         // 8. the old lease goes with the new one taken; the snapshot says the new device before anything is let in
         //    again (a task opened, or a stream, right after this answer goes by it)
         self.took(&mut g, lease);
-        self.online(&mut g, &usb).await;
+        self.online(&mut g, &seen, None).await;
+        self.maybe_block_identity(&mut g).await;
         self.describe_lease(&mut g);
         self.publish(&g);
         self.gate.reopen();
@@ -184,7 +192,9 @@ impl Daemon {
             .into());
         }
         let udid = current.unwrap_or_default();
-        if g.persisted.selected_udid.as_deref() != Some(udid.as_str()) && self.cfg.udid.is_none() {
+        if !g.persisted.selected_udid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&udid))
+            && self.cfg.udid.is_none()
+        {
             let before = g.persisted.selected_udid.replace(udid.clone());
             if let Err(e) = g.persisted.try_save(&self.cfg.state_file()) {
                 g.persisted.selected_udid = before;
@@ -197,7 +207,7 @@ impl Daemon {
     }
 
     /// `select auto`, which a default instance sharing the host with named ones doesn't have
-    fn select_auto(&self, g: &mut Inner) -> Result<String> {
+    async fn select_auto(&self, g: &mut Inner) -> Result<String> {
         if let Some(u) = &self.cfg.udid {
             return Err(ictl_l10n::trf!(
                 "IPHONE_UDID 固定为 {u};要改回自动选,先从 ~/.config/iphone-control/env 里删掉它,再重启守护进程",
@@ -216,6 +226,13 @@ impl Daemon {
             g.persisted.selected_udid = before;
             return Err(not_saved(&e).into());
         }
+        if g.missing.is_some() {
+            self.offline(g).await;
+            g.missing = None;
+            self.offline_lease(g);
+            self.publish(g);
+            self.wake.notify_one();
+        }
         self.selection_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(match g.info.as_ref().filter(|_| g.device.is_some()) {
             Some(i) => ictl_l10n::trf!("已改回自动选;正在控制 {},它断开时换成别的接着的设备", "Back to automatic; controlling {}, switches to another connected device when it disconnects", device_label(i)),
@@ -226,7 +243,7 @@ impl Daemon {
 
     /// The default instance may not take a device a named instance has or is getting. Read now, every time (an
     /// instance may be under way); a registry that can't be read refuses
-    fn may_take(&self, udid: &str) -> Result<()> {
+    pub(crate) fn may_take(&self, udid: &str) -> Result<()> {
         if self.cfg.instance.is_some() {
             return Ok(());
         }
@@ -254,7 +271,7 @@ impl Daemon {
             return Ok(());
         }
         let before = g.persisted.selected_udid.replace(udid.to_owned());
-        if before.as_deref() == Some(udid) {
+        if before.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(udid)) {
             return Ok(());
         }
         if let Err(e) = g.persisted.try_save(&self.cfg.state_file()) {
@@ -297,6 +314,39 @@ impl Daemon {
                 }
             }
         }
+    }
+
+    /// A preferred endpoint appeared for the same wireless phone. Release Inner while draining:
+    /// admitted operations need it to publish their results, and revocation must remain immediate.
+    pub(crate) async fn drain_for_handoff<'a>(
+        &'a self,
+        guard: tokio::sync::MutexGuard<'a, Inner>,
+        target: &ictl_device::Endpoint,
+    ) -> Option<(tokio::sync::MutexGuard<'a, Inner>, crate::admission::Handoff<'a>)> {
+        // USB is visible but Wi-Fi is still serving. Deferred rounds publish here, including their watchdog beat.
+        self.publish(&guard);
+        let generation = self.gate.generation();
+        let paused = self.gate.try_pause_for_handoff(&self.wake)?;
+        drop(guard);
+        let drained = self.gate.drain(DRAIN).await;
+        let mut g = self.inner.lock().await;
+        if self.maybe_block_identity(&mut g).await || self.gate.generation() != generation {
+            // wifi off or identity failure retired the old endpoint while its work drained.
+            self.wake.notify_one();
+            return None;
+        }
+        if let Err(left) = drained {
+            tracing::info!("deferring handoff while {left} operations finish on the old endpoint");
+            return None;
+        }
+        // Physical detach/replug can occur while the round waits without Inner.
+        #[cfg(not(test))]
+        self.note_connected(&mut g, ictl_device::list_endpoints().await.ok()?).await;
+        if !g.connected.contains(target) {
+            self.wake.notify_one();
+            return None;
+        }
+        Some((g, paused))
     }
 
     /// Steps 2 to 6 for the device controlled now: the gate closed, the work on it ended or waited for, its session
@@ -345,11 +395,16 @@ impl Daemon {
         }
         // 6. the old device's session closes
         let mut g = self.inner.lock().await;
-        if g.device.is_some() {
+        if let Some(old) = g.device.clone() {
+            self.connection_changed(&mut g, &old.udid);
+            self.forget_device(&mut g).await;
+            old.disconnect_wifi();
+            g.handoff = None;
+            g.missing = None;
+            g.offline_wifi = false;
             g.offline_target = None;
             g.device = None;
             g.info = None;
-            self.forget_device(&mut g).await;
         }
         Ok(g)
     }
@@ -371,7 +426,7 @@ impl Daemon {
         ictl_l10n::trf!(
             "已切换到 {label},之后固定控制这台。状态:{};{wait},先用 iphone-control status 或 iphone_status 确认就绪{pin}",
             "Switched to {label}; it stays selected from now on. State: {}; {wait}, check readiness with iphone-control status or iphone_status first{pin}",
-            g.state.describe()
+            self.state_describe(g)
         )
     }
 }
@@ -394,7 +449,7 @@ fn not_saved(e: &std::io::Error) -> String {
 mod tests {
     use std::sync::Arc;
 
-    use ictl_device::{Device, UsbDevice};
+    use ictl_device::{Device, Endpoint, Link};
 
     use crate::core::{Daemon, Elsewhere};
     use crate::lease::{Claim, Holder, try_claim};
@@ -402,8 +457,8 @@ mod tests {
     const A: &str = "00008130-00000000000000AA";
     const B: &str = "00008020-00000000000000BB";
 
-    fn usb(udid: &str, id: u32) -> UsbDevice {
-        UsbDevice { udid: udid.into(), device_id: id }
+    fn usb(udid: &str, id: u32) -> Endpoint {
+        Endpoint { udid: udid.into(), device_id: id, link: Link::Usb, network_address: None }
     }
 
     /// A daemon controlling A, with B connected too
@@ -413,7 +468,7 @@ mod tests {
         g.connected = vec![usb(A, 1), usb(B, 2)];
         let Claim::Got(l) = try_claim(&d.cfg.devices_dir(), A, d.holder(&g)).unwrap() else { panic!("free") };
         d.took(&mut g, l);
-        g.device = Some(Device::from_usb(&usb(A, 1)));
+        g.device = Some(Device::from_endpoint(&usb(A, 1)));
         drop(g);
         (d, dir)
     }
@@ -424,6 +479,170 @@ mod tests {
 
     async fn local<F: std::future::Future>(f: F) -> F::Output {
         tokio::task::LocalSet::new().run_until(f).await
+    }
+
+    #[tokio::test]
+    async fn a_usb_handoff_drains_off_lock_and_a_forced_revocation_supersedes_it() {
+        for revoke in [false, true] {
+            let (d, dir) = controlling_a(if revoke { "handoff-revoke" } else { "handoff-drain" }).await;
+            let target = usb(A, 3);
+            let mut g = d.inner.lock().await;
+            g.device = Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) }));
+            g.persisted.set_wifi(A, true);
+            g.connected = vec![target.clone()];
+            let request = d.gate.admit(None).unwrap();
+            let stream = d.gate.admit(None).unwrap();
+            let (drained, ()) = tokio::join!(d.drain_for_handoff(g, &target), async {
+                stream.revoked().await;
+                assert!(d.gate.admit(None).is_err());
+                drop(stream);
+                let mut g = d.inner.lock().await;
+                assert_eq!(g.device.as_ref().unwrap().link(), Link::Wifi);
+                assert!(request.current());
+                if revoke {
+                    d.block_wifi(&mut g, A).await;
+                    assert!(g.device.is_none());
+                    assert!(!request.current());
+                }
+                drop(request);
+            });
+            assert_eq!(drained.is_none(), revoke);
+            assert_eq!(d.gate.admit(None).is_ok(), revoke, "no stream may open between draining and retirement");
+            drop(drained);
+            assert!(d.gate.check_open().is_ok());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_usb_handoff_keeps_serving_wifi_and_wakes_after_the_last_long_operation() {
+        use crate::admission::Long;
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let (d, dir) = controlling_a("handoff-long-work").await;
+        let target = usb(A, 3);
+        let mut g = d.inner.lock().await;
+        g.device = Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) }));
+        g.connected = vec![target.clone()];
+        let install = d.gate.admit(Some(Long::Install)).unwrap();
+        let resign = d.gate.admit(Some(Long::Resign)).unwrap();
+        let stream = d.gate.admit(None).unwrap();
+        let endpoint = d.endpoint_id();
+
+        for _ in 0..3 {
+            assert!(
+                timeout(Duration::ZERO, d.drain_for_handoff(g, &target)).await.expect("defer immediately").is_none()
+            );
+            assert_eq!(d.controlled_udid().as_deref(), Some(A), "the deferred round still publishes Wi-Fi");
+            assert!(d.gate.admit(None).is_ok());
+            assert!(timeout(Duration::ZERO, stream.revoked()).await.is_err());
+            assert_eq!(d.endpoint_id(), endpoint);
+            g = d.inner.lock().await;
+            assert_eq!(g.device.as_ref().unwrap().link(), Link::Wifi);
+        }
+        drop(install);
+        assert!(timeout(Duration::ZERO, d.wake.notified()).await.is_err(), "re-signing is still active");
+        drop(resign);
+        timeout(Duration::ZERO, d.wake.notified()).await.expect("the last long pass wakes the supervisor");
+
+        let (drained, ()) = tokio::join!(d.drain_for_handoff(g, &target), async {
+            stream.revoked().await;
+            assert!(d.gate.admit(None).is_err());
+            drop(stream);
+        });
+        let (mut g, paused) = drained.expect("short work drained");
+        assert!(d.gate.check_open().is_err());
+        d.online(&mut g, &target, Some(paused)).await;
+        assert_eq!(g.device.as_ref().unwrap().link(), Link::Usb);
+        assert_ne!(d.endpoint_id(), endpoint);
+        assert!(d.gate.check_open().is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_long_install_defers_usb_handoff_and_select_auto_retires_a_missing_session() {
+        let (d, dir) = controlling_a("handoff-deferred").await;
+        let target = usb(A, 3);
+        let mut g = d.inner.lock().await;
+        g.device = Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) }));
+        g.connected = vec![target.clone()];
+        let install = d.gate.admit(Some(crate::admission::Long::Install)).unwrap();
+        assert!(d.drain_for_handoff(g, &target).await.is_none());
+        assert!(install.current());
+        g = d.inner.lock().await;
+        assert_eq!(g.device.as_ref().unwrap().link(), Link::Wifi);
+        drop(install);
+        g.missing = Some(crate::devices::Missing {
+            udid: A.into(),
+            link: Link::Wifi,
+            since: std::time::Instant::now(),
+            was_ready: true,
+        });
+        d.select_auto(&mut g).await.unwrap();
+        assert!(g.missing.is_none() && g.device.is_none() && d.controlled_udid().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn forced_wifi_revocation_proceeds_while_a_long_install_defers_usb() {
+        for block_identity in [true, false] {
+            let (d, dir) = controlling_a("handoff-long-revoke").await;
+            let target = usb(A, 3);
+            let mut g = d.inner.lock().await;
+            g.device = Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) }));
+            g.persisted.set_wifi(A, true);
+            g.connected = vec![target.clone()];
+            let install = d.gate.admit(Some(crate::admission::Long::Install)).unwrap();
+            let stream = d.gate.admit(None).unwrap();
+            assert!(d.drain_for_handoff(g, &target).await.is_none());
+            let mut g = d.inner.lock().await;
+            if block_identity {
+                d.block_wifi(&mut g, A).await;
+            } else {
+                g.connected.clear(); // Revoke locally after the cable was removed again.
+                d.configure_wifi(&mut g, Some(A), false).await.unwrap();
+            }
+            assert!(g.device.is_none() && !install.current());
+            tokio::time::timeout(std::time::Duration::ZERO, stream.revoked()).await.expect("revoked immediately");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn selection_uses_the_endpoint_left_after_the_old_device_drains() {
+        local(async {
+            let (d, dir) = controlling_a("switch-wifi-revoked").await;
+            let phone_usb = usb(B, 3);
+            let wireless = Endpoint { link: Link::Wifi, ..usb(B, 2) };
+            {
+                let mut g = d.inner.lock().await;
+                g.connected = vec![usb(A, 1), wireless];
+                g.persisted.set_wifi(B, true);
+            }
+            let pass = d.gate.admit(None).unwrap();
+            let select = tokio::task::spawn_local({
+                let d = d.clone();
+                async move { d.select(B, &mut None).await }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while d.gate.check_open().is_ok() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            {
+                let mut g = d.inner.lock().await;
+                g.persisted.set_wifi(B, false);
+                g.connected = vec![usb(A, 1), phone_usb.clone()];
+            }
+            drop(pass);
+            select.await.unwrap().unwrap();
+            assert!(d.inner.lock().await.device.as_ref().unwrap().is_endpoint(&phone_usb));
+            std::fs::remove_dir_all(dir).unwrap();
+        })
+        .await;
     }
 
     /// Switched: the new lease held, the old one let go, the selection written and its generation moved on, the gate
@@ -582,7 +801,7 @@ mod tests {
             let mut g = d.inner.lock().await;
             assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Device(u) if u.udid == A));
             // controlling A when a named instance appears (`instance add` about to pin it): A is kept
-            g.device = Some(Device::from_usb(&usb(A, 1)));
+            g.device = Some(Device::from_endpoint(&usb(A, 1)));
             drop(g);
             std::fs::create_dir_all(&d.cfg.registry).unwrap();
             let p = crate::instance::Pending { name: "ipad".into(), udid: B.into(), port: 8203, started: 1 };
@@ -592,7 +811,7 @@ mod tests {
             // kept, but not selected: the hints don't call it automatic
             let line = ictl_l10n::with_lang(ictl_l10n::Lang::En, || d.devices_line(&g)).unwrap();
             assert!(line.contains("not selected") && !line.contains("automatic"), "{line}");
-            let listed = ictl_l10n::with_lang(ictl_l10n::Lang::En, || d.list_devices_text(&g));
+            let listed = ictl_l10n::with_lang(ictl_l10n::Lang::En, || d.list_devices_text(&g, false));
             assert!(listed.contains("none selected") && !listed.contains("automatic"), "{listed}");
             // gone: none other is chosen
             g.device = None;
@@ -648,7 +867,7 @@ mod tests {
             d.publish(&g);
             let line = with_lang(Lang::En, || d.devices_line(&g)).unwrap();
             assert!(line.contains("controlled by the instance ipad") && !line.contains("select"), "{line}");
-            let listed = with_lang(Lang::En, || d.list_devices_text(&g));
+            let listed = with_lang(Lang::En, || d.list_devices_text(&g, false));
             assert!(listed.contains("controlled by the instance ipad") && !listed.contains("Switch"), "{listed}");
             drop(g);
             let snap = |r: crate::protocol::Response| match r {
@@ -691,10 +910,10 @@ mod tests {
             g.connected = vec![usb(A, 1), usb(B, 2), usb(C, 3)];
             let Claim::Got(l) = try_claim(&d.cfg.devices_dir(), A, d.holder(&g)).unwrap() else { panic!("free") };
             d.took(&mut g, l);
-            g.device = Some(Device::from_usb(&usb(A, 1)));
+            g.device = Some(Device::from_endpoint(&usb(A, 1)));
             g.persisted.selected_udid = Some(A.into());
             // no named instance yet: select auto is offered
-            let listed = with_lang(Lang::En, || d.list_devices_text(&g));
+            let listed = with_lang(Lang::En, || d.list_devices_text(&g, false));
             assert!(listed.contains("auto to go back"), "{listed}");
             drop(g);
             std::fs::create_dir_all(&d.cfg.registry).unwrap();
@@ -704,7 +923,7 @@ mod tests {
             d.publish(&g);
             let line = with_lang(Lang::En, || d.devices_line(&g)).unwrap();
             assert!(line.contains("registered to the instance ipad"), "{line}");
-            let listed = with_lang(Lang::En, || d.list_devices_text(&g));
+            let listed = with_lang(Lang::En, || d.list_devices_text(&g, false));
             assert!(listed.contains("registered to the instance ipad"), "{listed}");
             assert!(
                 listed.contains("Switch") && !listed.contains("auto to go back"),
@@ -753,12 +972,12 @@ mod tests {
             g.connected = vec![usb(A, 1), usb(B, 2)];
             let Claim::Got(l) = try_claim(&d.cfg.devices_dir(), A, d.holder(&g)).unwrap() else { panic!("free") };
             d.took(&mut g, l);
-            g.device = Some(Device::from_usb(&usb(A, 1)));
+            g.device = Some(Device::from_endpoint(&usb(A, 1)));
             g.persisted.selected_udid = Some(A.into());
             d.publish(&g);
             let line = with_lang(Lang::En, || d.devices_line(&g)).unwrap();
             assert!(!line.contains("iphone_select_device") && !line.contains("registered"), "{line}");
-            let listed = with_lang(Lang::En, || d.list_devices_text(&g));
+            let listed = with_lang(Lang::En, || d.list_devices_text(&g, false));
             assert!(!listed.contains("Switch") && !listed.contains("registered"), "{listed}");
             assert!(listed.contains("registry can't be read"), "{listed}");
             drop(g);

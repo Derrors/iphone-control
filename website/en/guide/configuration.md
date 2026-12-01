@@ -52,6 +52,7 @@ iphone-control service restart
 | `IPHONE_UDID` | automatic | Pin the device to control. Unset: the controlled device is kept until it disconnects, and you can switch with the `select` command or the `iphone_select_device` tool. When set, switching is refused |
 | `RESIGN_MIN_DAYS` | `2` | Re-sign when fewer days than this remain (WDA devices only) |
 | `RESIGN_CHECK_HOURS` | `6` | How often to check; it is also checked within a minute after the phone reconnects or you switch devices (WDA devices only) |
+| `ICTL_WIFI_HANDOFF_SECS` | 30 | Seconds to wait for the same phone after USB disconnects. |
 | `OFFLINE_ALERT_MIN` | `10` | Notify after the phone has been offline this many minutes; `0` disables |
 
 The AI client starts the MCP server, and variables set in its registration win over the settings file. The guide and `iphone-control mcp-config` put `IPHONE_CONTROL_LANG=en` and `IPHONE_CONTROL_DEV_TOOLS=1` into the registration command when they are set, so after changing either one, register again: run `iphone-control setup --reconfigure`, pick MCP registration, and open a new session.

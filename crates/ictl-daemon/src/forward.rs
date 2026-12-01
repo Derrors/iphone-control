@@ -4,7 +4,7 @@
 //! A forward is refused while a task is active (a task's scope and its pause can't be kept by a bridge), and opening
 //! a task ends every forward first and waits for them to close ([`Forwards::end_all`]); both under the selection
 //! latch, so neither comes in between the other's check and its start. A forward holds an admission pass: switching
-//! devices ends it.
+//! devices or replacing the WDA session ends it. Raw WDA forwarding is available only over USB.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -76,7 +76,12 @@ impl Forwards {
 impl Daemon {
     /// Serves one [`crate::protocol::Request::WdaForward`] connection until either side closes it
     pub(crate) async fn wda_forward(&self, mut reader: BufReader<OwnedReadHalf>, mut w: OwnedWriteHalf, udid: &str) {
-        let opened = self.open_forward(udid).await;
+        let mut route = self.mjpeg_route.subscribe();
+        let opened = tokio::select! {
+            biased;
+            _ = route.changed() => Err(crate::admission::switching()),
+            opened = self.open_forward(udid) => opened,
+        };
         let (phone, pass, open) = match opened {
             Ok(o) => o,
             Err(e) => {
@@ -94,6 +99,8 @@ impl Daemon {
         let (mut from_phone, mut to_phone) = tokio::io::split(phone);
         let forwards = self.forwards.clone();
         tokio::select! {
+            biased;
+            _ = route.changed() => {}
             () = pass.revoked() => {}
             () = forwards.ended(open.1) => {}
             _ = tokio::io::copy(&mut from_phone, &mut w) => {}
@@ -130,10 +137,50 @@ impl Daemon {
                 .ok_or_else(|| {
                     ictl_l10n::trf!("这个实例没有在控制 {udid}", "This instance isn't controlling {udid}")
                 })?;
+            if g.waiting() || device.link() != ictl_device::Link::Usb || self.usb_route_invalidated(&g) {
+                return Err(ictl_l10n::tr!(
+                    "WDA 桥接仅支持 USB，请用数据线连接并等待 USB 就绪",
+                    "The WDA bridge requires USB. Connect the cable and wait for USB to be ready"
+                )
+                .into());
+            }
             (device, self.gate.admit(None)?)
         };
         let open = self.forwards.open();
-        let phone = device.connect_port(ictl_wda::runner::WDA_PORT).await.map_err(|e| e.to_string())?;
+        let phone = tokio::select! {
+            biased;
+            () = pass.revoked() => return Err(crate::admission::switching()),
+            result = device.connect_port(ictl_wda::runner::WDA_PORT) => result.map_err(|e| e.to_string())?,
+        };
         Ok((phone, pass, open))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::lease::{self, Claim};
+    use ictl_device::{Device, Endpoint, Link};
+
+    #[tokio::test]
+    async fn a_lease_for_the_wireless_phone_does_not_allow_a_wda_bridge() {
+        let (d, dir) = crate::core::tests::test_daemon("forward-wifi");
+        let udid = "00008130-00000000000000AB";
+        let mut g = d.inner.lock().await;
+        let Claim::Got(lease) = lease::try_claim(&d.cfg.devices_dir(), udid, d.holder(&g)).unwrap() else {
+            panic!("the test device should be free");
+        };
+        d.took(&mut g, lease);
+        g.device = Some(Device::from_endpoint(&Endpoint {
+            udid: udid.into(),
+            device_id: 2,
+            link: Link::Wifi,
+            network_address: None,
+        }));
+        drop(g);
+
+        let error = d.open_forward(udid).await.err().expect("Wi-Fi bridge refused");
+        assert!(error.contains("USB"), "{error}");
+        assert_eq!(d.gate.in_progress(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

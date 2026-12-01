@@ -1,10 +1,49 @@
 //! .ipa 解包和打包（就是 zip，里面是 `Payload/X.app`）。保留 Unix 权限位，否则可执行文件会丢掉 x 位。
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+/// The official v16.15.3 release zip reports v16.15.2 inside its framework plist. Compare uncompressed
+/// package contents, preserving compatibility with IPAs repacked by older zip libraries.
+pub fn official_wda(ipa: &Path) -> io::Result<bool> {
+    verified_archive(&mut ZipArchive::new(File::open(ipa)?).map_err(io::Error::other)?)
+}
+
+fn verified_archive(zip: &mut ZipArchive<File>) -> io::Result<bool> {
+    use sha2::{Digest, Sha256};
+    let mut files = std::collections::BTreeMap::new();
+    let mut buf = [0u8; 16 * 1024];
+    for index in 0..zip.len() {
+        let mut entry = zip.by_index(index).map_err(io::Error::other)?;
+        let name = entry.name().map_err(io::Error::other)?;
+        if entry.is_dir() || name.ends_with('/') {
+            continue;
+        }
+        let Some(path) = name.strip_prefix("Payload/").map(str::to_owned) else { return Ok(false) };
+        let mut content = Sha256::new();
+        loop {
+            let read = entry.read(&mut buf)?;
+            if read == 0 {
+                break;
+            }
+            content.update(&buf[..read]);
+        }
+        if files.insert(path, content.finalize()).is_some() {
+            return Ok(false);
+        }
+    }
+    let mut manifest = Sha256::new();
+    for (path, digest) in files {
+        manifest.update(path.as_bytes());
+        manifest.update([0]);
+        manifest.update(digest);
+    }
+    let digest: String = manifest.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(digest == "05f3f5688476b2e94a8b9652fda546b401dd7888168a3c3edfd6046dc034672c")
+}
 
 /// 解包到 `dest`，返回 `Payload/` 下唯一的 .app 目录
 pub fn unpack(ipa: &Path, dest: &Path) -> io::Result<PathBuf> {

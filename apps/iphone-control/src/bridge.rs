@@ -5,14 +5,21 @@ use std::time::Duration;
 
 use anyhow::bail;
 
-use crate::client::target_device;
+use crate::client::{snapshot, target_from_snapshot};
 
 /// 显式开启：127.0.0.1:port → 手机上的 WDA 8100。只绑本机回环地址。
 /// 本机的其他用户、浏览器里的网页都能访问到，而 WDA 没有认证。
 /// 浏览器那条路（DNS rebinding）靠检查 Host 头挡住；本机其他用户挡不住，用完就停。
 pub(crate) async fn wda_bridge(socket: &Path, port: u16) -> anyhow::Result<()> {
     // 和守护进程控制同一台（WDA 只在那台上跑着）
-    let target = target_device(socket, None).await?;
+    let snap = snapshot(socket).await.ok();
+    let target = target_from_snapshot(snap.as_ref(), None).await?;
+    if snap.is_some_and(|s| {
+        s.link == Some(ictl_device::Link::Wifi)
+            && s.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&target.udid))
+    }) {
+        bail!("{}", ictl_l10n::tr!("wda-bridge 需要 USB 连接", "wda-bridge requires a USB connection"));
+    }
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     println!(
         "{}",

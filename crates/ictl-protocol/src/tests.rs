@@ -115,6 +115,16 @@ fn outcome_is_optional_on_the_wire() {
     assert_eq!(text, "Not found");
 }
 
+#[test]
+fn old_list_devices_requests_only_receive_the_text_format() {
+    assert!(matches!(
+        serde_json::from_str::<Request>(r#"{"op":"list_devices"}"#).unwrap(),
+        Request::ListDevices { links: false }
+    ));
+    let v = serde_json::to_value(Request::ListDevices { links: true }).unwrap();
+    assert_eq!(v["links"], true);
+}
+
 /// Data travels tagged by its type, and only when there is some
 #[test]
 fn data_travels_with_the_text() {

@@ -8,10 +8,11 @@ mod wda;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ictl_device::{Device, DeviceError, Rotation, ScreenSize, Tunnel, UsbDevice};
+use ictl_device::{Device, DeviceError, Endpoint, Link, Rotation, ScreenSize, Tunnel};
 
 use crate::claim::Round;
-use crate::core::{Daemon, DeviceProfile, Inner, Route, close_hid};
+use crate::config::IosBackend;
+use crate::core::{Daemon, DeviceProfile, Inner, Route, close_hid, drop_tunnel};
 use crate::machine::DeviceState;
 use crate::notify::Event;
 
@@ -54,14 +55,15 @@ impl Daemon {
             self.heartbeat.beat();
             return true;
         };
-        let Ok(mut g) = self.inner.try_lock() else { return false };
-        let g = &mut *g;
+        let Ok(mut guard) = self.inner.try_lock() else { return false };
+        let g = &mut *guard;
+        self.maybe_block_identity(g).await;
 
         if g.tunnel.as_ref().is_some_and(Tunnel::hid_open)
             && g.screen_viewers == 0
             && g.hid_used.is_none_or(|t| t.elapsed() >= HID_IDLE)
+            && close_hid(g).await
         {
-            close_hid(g).await;
             tracing::info!(
                 "{}",
                 ictl_l10n::log_tr!(
@@ -76,10 +78,12 @@ impl Daemon {
             t.close_ax().await;
             tracing::info!("{}", ictl_l10n::log_tr!("无障碍会话空闲，已关闭", "Accessibility session idle, closed it"));
         }
-        self.restore_pasteboard(g, true).await;
-        self.poll_start(g).await;
+        if g.missing.is_none() {
+            self.restore_pasteboard(g, true).await;
+            self.poll_start(g).await;
+        }
 
-        let devices = match ictl_device::list_devices().await {
+        let devices = match ictl_device::list_endpoints().await {
             Ok(d) => {
                 g.list_errors = 0;
                 d
@@ -102,17 +106,70 @@ impl Daemon {
                 Vec::new()
             }
         };
+        self.maybe_block_identity(g).await;
         self.note_connected(g, devices).await;
-        // a device is switched to by `select` alone ([`Daemon::switch_to`]): not while it is under way
+        self.tick_connected(guard).await
+    }
+
+    /// TaskOpen reads the published device under the same latch. Keep selection and publication atomic with it.
+    async fn tick_connected<'a>(self: &'a Arc<Self>, mut guard: tokio::sync::MutexGuard<'a, Inner>) -> bool {
+        // TaskOpen and select may already hold the latch while waiting for Inner.
+        let Ok(_latch) = self.select_latch.try_lock() else {
+            self.heartbeat.beat();
+            return false;
+        };
+        let g = &mut *guard;
         if self.gate.check_open().is_ok() {
             match self.round_target(g).await {
+                Round::Waiting => {
+                    let m = g.missing.as_ref().expect("waiting for a missing phone");
+                    let sleeping = m.link == Link::Wifi;
+                    let enter = if sleeping {
+                        !g.offline_wifi || g.state != DeviceState::Absent
+                    } else {
+                        g.handoff.is_none() || g.state != DeviceState::Absent
+                    };
+                    if enter {
+                        let udid = m.udid.clone();
+                        self.connection_changed(g, &udid);
+                        g.handoff = (!sleeping).then_some(Link::Wifi);
+                        g.offline_wifi = sleeping;
+                        self.set_state(g, DeviceState::Absent);
+                        g.dev.display = None;
+                        self.publish(g);
+                        if sleeping {
+                            // Network advertisements can vanish briefly during sleep. Keep the paired
+                            // tunnel and WDA session until the endpoint changes or the grace period ends.
+                            close_hid(g).await;
+                            self.mjpeg_route.send_modify(|_| {});
+                            g.elements_cache = None;
+                            g.swiped_tree = None;
+                            g.dev.seen = Default::default();
+                        } else {
+                            self.forget_device(g).await;
+                        }
+                    }
+                    self.publish(g);
+                    return true;
+                }
                 Round::Offline => {
                     self.offline(g).await;
                     self.offline_lease(g);
                 }
                 Round::Held => {}
                 Round::Device(d) => {
-                    self.online(g, &d).await;
+                    // Keep the verified wireless connection alive until admitted work has finished.
+                    let paused =
+                        if g.device.as_ref().is_some_and(|old| old.link() == Link::Wifi && !old.is_endpoint(&d)) {
+                            let Some((drained, pause)) = self.drain_for_handoff(guard, &d).await else { return true };
+                            guard = drained;
+                            Some(pause)
+                        } else {
+                            None
+                        };
+                    let g = &mut *guard;
+                    self.online(g, &d, paused).await;
+                    self.maybe_block_identity(g).await;
                     self.describe_lease(g);
                     self.adopt_legacy_passcode(g);
                     self.clear_left_viewed(g).await;
@@ -120,20 +177,20 @@ impl Daemon {
             }
         }
 
+        let g = &mut *guard;
         let now = Instant::now();
-        let upkeep = wda_upkeep(g.device.is_some(), self.native(g), g.persisted.wda_bundle.is_some());
         // 不该做的这一轮不算数：换到用 WDA 的设备后下一轮就做，不用再等一个周期
-        if now >= g.next_resign && upkeep.resign {
+        if now >= g.next_resign && self.can_auto_resign(g) {
             g.next_resign = now + self.cfg.resign_check;
             let d = self.clone();
             tokio::task::spawn_local(async move {
-                if let Err(e) = d.resign_now(false, None).await {
+                if let Err(e) = d.resign_now(false, None, None).await {
                     let mut g = d.inner.lock().await;
                     d.notify(&mut g, Event::ResignFailed(e.to_string()));
                 }
             });
         }
-        self.web_housekeeping(g.device.as_ref().map(|d| d.udid.as_str()));
+        self.web_housekeeping(g.device.as_ref());
         Self::log_housekeeping(g);
         self.publish(g);
         true
@@ -209,31 +266,90 @@ impl Daemon {
         true
     }
 
-    async fn offline(&self, g: &mut Inner) {
+    pub(crate) async fn offline(&self, g: &mut Inner) {
         let now = Instant::now();
-        if g.device.take().is_some() {
+        g.handoff = None;
+        let since = g.missing.as_ref().map_or(now, |m| m.since);
+        // A sleeping wireless phone can disappear for minutes. Keep its logical selection only
+        // when its wireless route is still allowed and supported (never for a WDA-only device).
+        let keep_missing = g.missing.as_ref().is_some_and(|m| {
+            let known_info = g
+                .info
+                .as_ref()
+                .filter(|i| i.udid.eq_ignore_ascii_case(&m.udid))
+                .or_else(|| g.infos.get(&m.udid).and_then(|c| c.value.as_ref()));
+            m.link == Link::Wifi
+                && g.state_reason != Some(crate::machine::WIFI_WDA_UNVERIFIED)
+                && g.persisted.wifi_enabled(&m.udid)
+                && !g.persisted.wifi_is_blocked(&m.udid)
+                && !self.wifi_backend_unsupported(known_info)
+        });
+        if !keep_missing {
+            g.missing = None;
+        }
+        if let Some(d) = g.device.take() {
+            d.disconnect_wifi();
+            self.connection_changed(g, &d.udid);
+            g.offline_wifi = d.link() == Link::Wifi;
             self.log.log(ictl_l10n::log_tr!("手机离线", "Phone offline"));
             g.offline_target = Some(ictl_l10n::in_own_lang(|| crate::notify::Target::of(g.info.as_ref())));
             // 名字、型号、iOS 版本是这台的：留着的话状态、提示文字会把它当成还在控制的设备
             g.info = None;
             self.forget_device(g).await;
-            g.offline_since = Some(now);
+            g.offline_since = Some(since);
         }
         self.set_state(g, DeviceState::Absent);
         let since = *g.offline_since.get_or_insert(now);
         let alert = self.cfg.offline_alert;
         if !alert.is_zero() && now.duration_since(since) >= alert {
-            self.notify(g, Event::DeviceOffline { minutes: alert.as_secs() / 60 });
+            let minutes = alert.as_secs() / 60;
+            self.notify(
+                g,
+                if g.offline_wifi { Event::WifiOffline { minutes } } else { Event::DeviceOffline { minutes } },
+            );
         }
     }
 
-    pub(crate) async fn online(&self, g: &mut Inner, seen: &UsbDevice) {
+    /// Reconcile device and session identity. A sleeping native session may resume on exactly the same attachment.
+    async fn attach(&self, g: &mut Inner, seen: &Endpoint) -> bool {
         g.info = g.infos.get(&seen.udid).and_then(|entry| entry.value.clone());
         // 只比 UDID 不够：断开几秒又接上（短于离线判定、落在两轮巡检之间）时 UDID 不变，
         // usbmuxd 却换了编号，旧句柄的每个连接都报 bad device，永远恢复不了
-        if !g.device.as_ref().is_some_and(|d| d.is_connection(seen)) {
+        let missing = g.missing.take();
+        let returning = missing.is_some();
+        let resume_native = missing.is_some_and(|m| m.was_ready && m.link == Link::Wifi)
+            && seen.link == Link::Wifi
+            && g.device.as_ref().is_some_and(|d| d.is_endpoint(seen))
+            && g.tunnel.is_some();
+        if returning {
+            g.offline_wifi = false;
+        }
+        if !g.device.as_ref().is_some_and(|d| d.is_endpoint(seen))
+            || self.usb_route_invalidated(g)
+            || (returning && seen.link == Link::Usb)
+        {
+            self.connection_changed(g, &seen.udid);
+            g.offline_wifi = false;
+            let same_phone = g.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&seen.udid));
+            g.handoff = if same_phone {
+                let label = crate::devices::link_label(seen.link, &[]);
+                self.log.log(&ictl_l10n::log_trf!("改经 {label} 控制", "Switched connection: {label}"));
+                Some(seen.link)
+            } else {
+                None
+            };
+            self.set_state(g, DeviceState::Absent);
+            g.dev.display = None;
+            if same_phone {
+                self.publish(g);
+            }
+            // Cleanup needs the old device and its authenticated sockets.
+            self.forget_device(g).await;
+            if let Some(old) = &g.device {
+                old.disconnect_wifi();
+            }
             match g.device.take() {
-                Some(old) if old.udid == seen.udid => self.log.log(&ictl_l10n::log_trf!(
+                Some(old) if old.udid.eq_ignore_ascii_case(&seen.udid) => self.log.log(&ictl_l10n::log_trf!(
                     "手机重新接入（usbmuxd 编号 {} → {}），重建连接",
                     "Phone reconnected (usbmuxd id {} → {}), reconnecting",
                     old.device_id(),
@@ -247,9 +363,8 @@ impl Daemon {
                 )),
                 None => {}
             }
-            // 同一台重新接入也清（App 列表重读很便宜，日志流经的旧连接已经断了）
-            self.forget_device(g).await;
-            let d = Device::from_usb(seen);
+            g.usb_mux_generation = self.mux_generation();
+            let d = Device::from_endpoint(seen);
             let model =
                 g.info.as_ref().map(|i| format!(" {} iOS {}", i.product_type, i.product_version)).unwrap_or_default();
             self.log.log(&ictl_l10n::log_trf!("手机在线{model}", "Phone online{model}"));
@@ -263,8 +378,18 @@ impl Daemon {
                 self.notify(g, Event::DeviceOnline { minutes: since.elapsed().as_secs() / 60 });
             }
         }
+        resume_native
+    }
+
+    pub(crate) async fn online(&self, g: &mut Inner, seen: &Endpoint, paused: Option<crate::admission::Handoff<'_>>) {
+        let resume_native = self.attach(g, seen).await;
+        // The old device and its sockets have been retired. Preparation works on the new generation.
+        drop(paused);
         let device = g.device.clone().expect("刚设置过");
 
+        if seen.link == Link::Wifi && self.cfg.ios_backend.resolved(g.info.as_ref()) == Some(IosBackend::Wda) {
+            return self.set_wifi_wda_unverified(g);
+        }
         match device.paired().await {
             Ok(true) => {
                 if g.dev.device_profile == DeviceProfile::NotChecked {
@@ -288,12 +413,10 @@ impl Daemon {
         }
         // which way it is driven depends on its iOS version: not known yet (its details not read), it isn't taken for
         // a WDA device (which would sign and launch WDA on an iOS 27 phone); read again next round
-        if self.cfg.ios_backend != crate::config::IosBackend::Wda
-            && g.info.as_ref().is_none_or(|i| i.major_version() == 0)
-        {
+        if self.cfg.ios_backend.resolved(g.info.as_ref()).is_none() {
             self.read_leased(g, seen).await;
             g.info = g.infos.get(&seen.udid).and_then(|entry| entry.value.clone());
-            if g.info.as_ref().is_none_or(|i| i.major_version() == 0) {
+            if self.cfg.ios_backend.resolved(g.info.as_ref()).is_none() {
                 return self.set_state(
                     g,
                     DeviceState::Preparing {
@@ -310,7 +433,18 @@ impl Daemon {
         }
         // iOS 27 起默认原生控制：不签名、不启动 WDA（docs/dev/ios27-native.md）
         if self.native(g) {
+            if resume_native {
+                if Box::pin(self.native_check(g, &device)).await.is_ok() {
+                    self.set_state(g, DeviceState::Ready);
+                    self.sample_display(g, false).await;
+                    return;
+                }
+                drop_tunnel(g).await;
+            }
             return Box::pin(self.native_online(g, device)).await;
+        }
+        if device.link() == Link::Wifi {
+            return self.set_wifi_wda_unverified(g);
         }
         let bundle = match g.persisted.wda_bundle.clone() {
             Some(b) => b,
@@ -386,9 +520,13 @@ impl Daemon {
     /// ([`crate::hidmark`]): once it is ready, a session opened and closed clears that. A session open now clears it
     /// when it closes; after [`crate::hidmark::TRIES`] failed tries it is left alone
     async fn clear_left_viewed(&self, g: &mut Inner) {
-        let Some(udid) = g.device.as_ref().map(|d| d.udid.clone()) else { return };
-        let Some(&tries) = g.hid_orphans.get(&udid) else { return };
-        if g.state != DeviceState::Ready
+        let Some(device) = &g.device else { return };
+        let Some((udid, &tries)) = g.hid_orphans.iter().find(|(u, _)| u.eq_ignore_ascii_case(&device.udid)) else {
+            return;
+        };
+        let udid = udid.clone();
+        if tries >= crate::hidmark::TRIES
+            || g.state != DeviceState::Ready
             || !crate::core::hid_supported(g.info.as_ref())
             || g.tunnel.as_ref().is_some_and(Tunnel::hid_open)
         {
@@ -397,36 +535,28 @@ impl Daemon {
         match Box::pin(self.hid(g)).await {
             Ok(_) => {
                 // removes the marker and the entry (`close_hid`)
-                close_hid(g).await;
-                self.log.log(ictl_l10n::log_tr!(
-                    "上次守护进程退出时没有停掉屏幕媒体流（卡死或被结束）：已清掉手机上残留的「正在被查看」",
-                    "The last daemon ended without stopping the screen media stream (stuck or killed): cleared the phone's leftover \"viewed remotely\""
-                ));
+                if close_hid(g).await {
+                    self.log.log(ictl_l10n::log_tr!(
+                        "上次守护进程退出时没有停掉屏幕媒体流（卡死或被结束）：已清掉手机上残留的「正在被查看」",
+                        "The last daemon ended without stopping the screen media stream (stuck or killed): cleared the phone's leftover \"viewed remotely\""
+                    ));
+                    return;
+                }
             }
             Err(e) => {
                 tracing::warn!("clearing the leftover HID state of {udid} failed: {e}");
-                if tries + 1 >= crate::hidmark::TRIES {
-                    g.hid_orphans.remove(&udid);
-                    crate::hidmark::clear(&self.cfg.hid_marker_dir(), &udid);
-                } else {
-                    g.hid_orphans.insert(udid, tries + 1);
-                }
             }
         }
+        // Keep the on-disk marker for the next daemon even after exhausting this run's budget.
+        g.hid_orphans.insert(udid, tries + 1);
     }
-}
 
-/// 定时的 WDA 维护（自动重签、Apple ID 会话检查）这一轮该不该做
-#[derive(Debug, PartialEq, Eq)]
-struct Upkeep {
-    resign: bool,
-}
-
-/// 只为用 WDA 的设备做：在用的设备走原生控制时都不做（iOS 27 原生不要 Apple ID，见 docs/dev/ios27-native.md）。
-/// 没装过 WDA（`has_bundle` 为 false）也不做。会话检查在没连手机时照做，提早发现会话失效
-fn wda_upkeep(device: bool, native: bool, has_bundle: bool) -> Upkeep {
-    let wda = has_bundle && !(device && native);
-    Upkeep { resign: wda && device }
+    fn can_auto_resign(&self, g: &Inner) -> bool {
+        g.missing.is_none()
+            && g.device.as_ref().is_some_and(|d| d.link() == Link::Usb)
+            && g.persisted.wda_bundle.is_some()
+            && self.cfg.ios_backend.resolved(g.info.as_ref()) == Some(IosBackend::Wda)
+    }
 }
 
 /// 手机重启后开发者镜像可能掉了：没挂就挂上（返回挂上的版本），已挂载时只是一次查询。
@@ -459,6 +589,95 @@ async fn ensure_ddi(
         return Ok(Some("personalized".to_owned()));
     }
     Ok(Some(t.mount_ddi(&dir).await.map_err(|e| (e, true))?))
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+    use crate::core::{CallCtx, tests::test_daemon};
+    use crate::protocol::{Request, Response};
+
+    #[tokio::test]
+    async fn task_open_serializes_with_supervision_while_wifi_revocation_remains_immediate() {
+        let (d, dir) = test_daemon("supervision-task-latch");
+        let usb = Endpoint { udid: "A".into(), device_id: 2, link: Link::Usb, network_address: None };
+        let wifi = Endpoint { device_id: 1, link: Link::Wifi, ..usb.clone() };
+        let mut g = d.inner.lock().await;
+        let crate::lease::Claim::Got(lease) = crate::lease::try_claim(&d.cfg.devices_dir(), "A", d.holder(&g)).unwrap()
+        else {
+            panic!("fresh lease")
+        };
+        d.took(&mut g, lease);
+        g.device = Some(Device::from_endpoint(&wifi));
+        g.info = Some(ictl_device::DeviceInfo { udid: "A".into(), product_version: "27".into(), ..Default::default() });
+        g.infos.entry("A".into()).or_default().value = g.info.clone();
+        g.persisted.set_wifi("A", true);
+        g.connected = vec![usb];
+        d.publish(&g);
+        let stream = d.gate.admit(None).unwrap();
+        let opening = d.select_latch.lock().await;
+        assert!(!tokio::time::timeout(Duration::ZERO, d.tick_connected(g)).await.expect("yield Inner to TaskOpen"));
+        let g = d.inner.try_lock().expect("TaskOpen can resolve its scope under Inner");
+        let task = d.tasks.open("screen", "test", d.controlled_udid().as_deref(), vec![], None).unwrap();
+        drop(opening);
+
+        let (ran, ()) = tokio::join!(d.tick_connected(g), async {
+            tokio::time::timeout(Duration::from_secs(2), stream.revoked()).await.expect("the handoff began draining");
+            assert!(d.select_latch.try_lock().is_err(), "TaskOpen must wait until the new selection is published");
+            let mut g = d.inner.try_lock().expect("a forced revoke can retire Wi-Fi during the drain");
+            d.block_wifi(&mut g, "A").await;
+            drop(stream);
+        });
+        assert!(ran && task.is_active());
+        assert!(d.controlled_udid().is_none());
+        assert!(d.select_latch.try_lock().is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn replacing_a_wifi_address_or_mux_id_invalidates_the_observation_and_batch() {
+        let (d, dir) = test_daemon("endpoint-generation");
+        let mut ep = Endpoint {
+            udid: "AbCd".into(),
+            device_id: 4,
+            link: Link::Wifi,
+            network_address: Some("127.0.0.1:42".parse().unwrap()),
+        };
+        let mut g = d.inner.lock().await;
+        d.attach(&mut g, &ep).await;
+        let task = d.tasks.open("screen", "test", Some("abcd"), vec![], None).unwrap();
+        let tap = Request::Tap { x: 1., y: 2., count: 1 };
+        for address_changed in [true, false] {
+            task.observed();
+            assert!(
+                d.tasks.admit(&tap, Some(crate::tasks::Tasks::token_of(&task)), &mut None, &mut None).await.is_ok()
+            );
+            let previous = d.endpoint_id();
+            ep.udid = "ABCD".into();
+            d.attach(&mut g, &ep).await;
+            assert_eq!(previous, d.endpoint_id(), "UDID casing alone does not replace an attachment");
+            if address_changed {
+                ep.network_address = Some("127.0.0.2:42".parse().unwrap());
+            } else {
+                ep.device_id += 1;
+            }
+            d.attach(&mut g, &ep).await;
+            assert_ne!(previous, d.endpoint_id());
+            assert!(
+                d.tasks.admit(&tap, Some(crate::tasks::Tasks::token_of(&task)), &mut None, &mut None).await.is_err()
+            );
+            d.set_state(&mut g, DeviceState::Ready);
+            drop(g);
+            let stale =
+                CallCtx { expect_endpoint: Some(previous), expect_udid: Some("abcd".into()), ..Default::default() };
+            let reply = d.handle(Request::ListApps { include_system: false }, Instant::now(), stale).await;
+            assert!(
+                matches!(reply, Response::Error { failure: Some(f), .. } if f.delivery == crate::protocol::Delivery::NotSent)
+            );
+            g = d.inner.lock().await;
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -528,17 +747,28 @@ mod upkeep_tests {
         assert_eq!(misses, 0, "and starts again after preparing");
     }
 
-    #[test]
-    fn wda_upkeep_is_only_for_devices_that_use_wda() {
-        // a WDA device with WDA installed: both
-        assert_eq!(wda_upkeep(true, false, true), Upkeep { resign: true });
-        // the device in use is driven natively: neither, even with a WDA bundle left from another device
-        assert_eq!(wda_upkeep(true, true, true), Upkeep { resign: false });
-        // no phone: nothing to re-sign for, the Apple ID session is still checked
-        assert_eq!(wda_upkeep(false, false, true), Upkeep { resign: false });
-        // never installed WDA (native only): no Apple ID upkeep at all
-        assert_eq!(wda_upkeep(true, false, false), Upkeep { resign: false });
-        assert_eq!(wda_upkeep(false, false, false), Upkeep { resign: false });
+    #[tokio::test]
+    async fn wda_upkeep_is_only_for_devices_that_use_wda() {
+        let (daemon, root) = crate::core::tests::test_daemon("auto-resign-link");
+        let ep = Endpoint { udid: "A".into(), device_id: 1, link: Link::Usb, network_address: None };
+        let mut g = daemon.inner.lock().await;
+        g.device = Some(Device::from_endpoint(&ep));
+        g.info = Some(ictl_device::DeviceInfo { product_version: "26.4".into(), ..Default::default() });
+        assert!(!daemon.can_auto_resign(&g));
+        g.persisted.wda_bundle = Some("runner".into());
+        assert!(daemon.can_auto_resign(&g));
+        g.info.as_mut().unwrap().product_version = "27.0".into();
+        assert!(!daemon.can_auto_resign(&g));
+        g.info = None;
+        assert!(!daemon.can_auto_resign(&g));
+        g.info = Some(ictl_device::DeviceInfo { product_version: "26.4".into(), ..Default::default() });
+        g.device = Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..ep }));
+        assert!(!daemon.can_auto_resign(&g));
+        drop(g);
+        // A check already scheduled on USB must also skip signing after the device moves to Wi-Fi.
+        daemon.resign_now(false, None, None).await.unwrap();
+        assert!(daemon.inner.lock().await.persisted.resign_result.is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A `resign` failure inside `spawn_blocking` answers the caller in the request's language while recording the
@@ -548,8 +778,9 @@ mod upkeep_tests {
         let dir = std::env::temp_dir().join(format!("ictl-resign-lang-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("logs")).unwrap();
         let mut cfg = crate::Config::from_env(&dir);
-        cfg.wda_unsigned = dir.join("unsigned.ipa");
-        std::fs::write(&cfg.wda_unsigned, b"stub").unwrap();
+        let unsigned = dir.join("unsigned.ipa");
+        std::fs::write(&unsigned, b"stub").unwrap();
+        cfg.wda_unsigned = Some(unsigned);
         let d = crate::Daemon::new(cfg);
         {
             let mut g = d.inner.lock().await;
@@ -558,7 +789,7 @@ mod upkeep_tests {
 
         let own = ictl_l10n::own_lang();
         let other = if own == ictl_l10n::Lang::En { ictl_l10n::Lang::Zh } else { ictl_l10n::Lang::En };
-        let err = ictl_l10n::scope(other, d.resign_now(true, None)).await.unwrap_err().to_string();
+        let err = ictl_l10n::scope(other, d.resign_now(true, None, None)).await.unwrap_err().to_string();
 
         let (want_other, want_own) = if own == ictl_l10n::Lang::En {
             ("还没有登录 Apple ID", "Not signed in to an Apple ID yet")

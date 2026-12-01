@@ -39,7 +39,7 @@ pub struct Config {
     /// 都没选是自动选：正在控制的那台一直用到断开，没有正在控制的才取 usbmuxd 列出的第一台
     pub udid: Option<String>,
     /// 未签名的 WDA：默认是数据目录里的 `wda_unsigned_cache`，第一次签名前下载
-    pub wda_unsigned: PathBuf,
+    pub wda_unsigned: Option<PathBuf>,
     pub ddi_url: String,
     /// 自己从 Xcode 提取的 DDI Restore 目录；设了就不下载，也从不删除里面的文件
     pub ddi_dir: Option<PathBuf>,
@@ -51,6 +51,7 @@ pub struct Config {
     pub session_check: Duration,
     /// 0 表示不提醒
     pub offline_alert: Duration,
+    pub wifi_handoff: Duration,
     pub notify: NotifyConfig,
     /// iOS 27 及以上怎么控制（`ICTL_IOS_BACKEND`）
     pub ios_backend: IosBackend,
@@ -77,7 +78,19 @@ impl IosBackend {
 
     /// Whether a phone is driven natively: iOS 27 and later (HID needs `dtuhidd`), unless `ICTL_IOS_BACKEND=wda`
     pub fn drives_natively(self, info: Option<&ictl_device::DeviceInfo>) -> bool {
-        self != Self::Wda && info.is_some_and(|i| i.major_version() >= 27)
+        self.resolved(info) == Some(Self::Native)
+    }
+
+    /// The backend for this device. An unread iOS version can only resolve a forced WDA backend.
+    pub(crate) fn resolved(self, info: Option<&ictl_device::DeviceInfo>) -> Option<Self> {
+        if self == Self::Wda {
+            return Some(Self::Wda);
+        }
+        match info?.major_version() {
+            0 => None,
+            1..27 => Some(Self::Wda),
+            _ => Some(Self::Native),
+        }
     }
 }
 
@@ -173,9 +186,7 @@ impl Config {
             // 实际值由命令行给（--socket / ICTL_SOCKET，见 apps/iphone-control）
             socket: crate::protocol::default_socket(),
             udid: env(crate::protocol::env::UDID),
-            wda_unsigned: env(crate::protocol::env::WDA_UNSIGNED)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| wda_unsigned_cache(data_dir)),
+            wda_unsigned: env(crate::protocol::env::WDA_UNSIGNED).map(PathBuf::from),
             ddi_url: env(crate::protocol::env::DDI_URL).unwrap_or_else(|| ictl_device::ddi::DEFAULT_BASE_URL.into()),
             ddi_dir: env(crate::protocol::env::DDI_DIR).map(PathBuf::from),
             anisette_url: env(crate::protocol::env::ANISETTE_URL),
@@ -183,6 +194,7 @@ impl Config {
             resign_min: Duration::from_secs(env_num(crate::protocol::env::RESIGN_MIN_DAYS, 2u64) * 86400),
             resign_check: Duration::from_secs(env_num(crate::protocol::env::RESIGN_CHECK_HOURS, 6u64) * 3600),
             session_check: Duration::from_secs(24 * 3600),
+            wifi_handoff: Duration::from_secs(env_num(crate::protocol::env::WIFI_HANDOFF_SECS, 30u64)),
             offline_alert: Duration::from_secs(env_num(crate::protocol::env::OFFLINE_ALERT_MIN, 10u64) * 60),
             notify: NotifyConfig {
                 tg_bot_token: env(crate::protocol::env::TG_BOT_TOKEN),
@@ -315,9 +327,12 @@ impl Config {
     pub fn wda_signed(&self) -> PathBuf {
         self.wda_dir().join("WDA-signed.ipa")
     }
-    /// 未签名的 WDA 用的是数据目录里下载来的那份（不是镜像自带或 ICTL_WDA_UNSIGNED 指定的）
-    pub fn wda_unsigned_is_cache(&self) -> bool {
-        self.wda_unsigned == wda_unsigned_cache(&self.data_dir)
+    /// The unsigned package and whether the daemon owns it and may refresh it.
+    pub(crate) fn unsigned_wda_source(&self) -> (PathBuf, bool) {
+        match &self.wda_unsigned {
+            Some(path) => (path.clone(), false),
+            None => (wda_unsigned_cache(&self.data_dir), true),
+        }
     }
     /// 守护进程自己下载的开发者镜像缓存（没设 `ICTL_DDI_DIR` 时用）
     pub fn ddi_cache(&self) -> PathBuf {
@@ -328,7 +343,7 @@ impl Config {
     pub fn ddi_cache_for(&self, legacy: bool) -> PathBuf {
         if legacy { self.ddi_cache().join("personalized") } else { self.ddi_cache() }
     }
-    /// 旧版本的锁屏密码：只有一份，不知道是哪台设备的。USB 上只接着一台时归到那台名下（见
+    /// 旧版本的锁屏密码：只有一份，不知道是哪台设备的。单实例且唯一已知设备通过 USB 连接时归到它名下（见
     /// `crate::core::Daemon::adopt_legacy_passcode`），接着多台时不用，免得把一台的密码输进另一台
     pub fn legacy_passcode_file(&self) -> PathBuf {
         self.root.join("secrets/passcode")
@@ -435,6 +450,12 @@ impl Config {
     /// Cut short after step 1, only `udid` finishes it; a passcode set aside for another device is left alone.
     /// `Ok(false)`: nothing given (no old passcode, `udid` has its own, or it was set aside for another device)
     pub fn adopt_legacy_passcode(&self, udid: &str) -> std::io::Result<bool> {
+        self.migrate_legacy_passcode(udid, true)
+    }
+
+    /// When only resuming, recheck the staging file under the shared passcode lock:
+    /// another instance might have cleared it after discovery.
+    pub(crate) fn migrate_legacy_passcode(&self, udid: &str, allow_unbound: bool) -> std::io::Result<bool> {
         let _lock = self.passcodes_lock()?;
         let dir = self.ensure_passcodes_dir()?;
         let mine = format!("{LEGACY_STAGED}{}", passcode_name(udid));
@@ -452,7 +473,7 @@ impl Config {
         }
         let target = self.passcode_file_for(udid);
         if !set_aside {
-            if target.exists() {
+            if !allow_unbound || target.exists() {
                 return Ok(false);
             }
             let legacy = self.legacy_passcode_file();
@@ -726,6 +747,17 @@ mod tests {
         assert!(!cfg.adopt_legacy_passcode("A").unwrap() && !cfg.adopt_legacy_passcode("B").unwrap());
         assert!(!cfg.passcode_file_for("A").exists() && !cfg.passcode_file_for("B").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn explicitly_configured_unsigned_wda_at_the_cache_path_is_user_owned() {
+        let dir = Path::new("/data/test-instance");
+        let mut cfg = Config::from_env(dir);
+        cfg.wda_unsigned = None;
+        let (cache, may_download) = cfg.unsigned_wda_source();
+        assert!(may_download);
+        cfg.wda_unsigned = Some(cache.clone());
+        assert_eq!(cfg.unsigned_wda_source(), (cache, false));
     }
 
     /// A debug print of the settings shows whether a key is set, never the key

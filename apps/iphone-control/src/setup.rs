@@ -31,7 +31,7 @@ where
 
 /// The phone's part of the guide: connect, pair, Developer Mode, Apple ID, sign and install WDA, wait for WDA.
 /// Needs the daemon running ([`crate::guide`] starts it first)
-pub(crate) async fn device_setup(cli: &Cli) -> anyhow::Result<()> {
+pub(crate) async fn device_setup(cli: &Cli) -> anyhow::Result<String> {
     use ictl_device::Device;
     let socket = &cli.socket;
 
@@ -118,7 +118,8 @@ pub(crate) async fn device_setup(cli: &Cli) -> anyhow::Result<()> {
     let backend =
         ictl_daemon::config::IosBackend::parse(std::env::var(ictl_daemon::protocol::env::IOS_BACKEND).ok().as_deref());
     if backend.drives_natively(Some(&target)) {
-        return native_setup(socket, &device.udid).await;
+        native_setup(socket, &device.udid).await?;
+        return Ok(device.udid);
     }
 
     println!("{}", ictl_l10n::tr!("[4/6] 登录 Apple ID", "[4/6] Apple ID sign-in"));
@@ -204,7 +205,7 @@ pub(crate) async fn device_setup(cli: &Cli) -> anyhow::Result<()> {
             )
         }
     );
-    Ok(())
+    Ok(device.udid)
 }
 
 /// A step of the phone's setup, done by the instance that holds the phone (docs/dev/multi-instance-plan.md 4.5): the

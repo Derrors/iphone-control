@@ -142,6 +142,9 @@ pub struct Outcome {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Data {
     Status(StatusData),
+    Devices {
+        devices: Vec<ListedDevice>,
+    },
     Elements {
         elements: Vec<ElementData>,
         /// Matches in the observed tree before the caller's limit. Older daemons do not report this.
@@ -171,6 +174,13 @@ pub enum Data {
     },
     /// Nothing was read: a [`BACKGROUND`] request gave way to an action
     Busy,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ListedDevice {
+    pub udid: String,
+    pub name: String,
+    pub links: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

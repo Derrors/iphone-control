@@ -1,6 +1,6 @@
-//! Wakes the daemon's supervision loop immediately on USB attach/detach events from usbmuxd.
+//! Wakes the daemon's supervision loop immediately on USB and Wi-Fi attachment events from usbmuxd.
 //!
-//! Runs alongside the 10-second `tick` interval in [`crate::serve`]: a USB event from usbmuxd's
+//! Runs alongside the 10-second `tick` interval in [`crate::serve`]: an attachment event from usbmuxd's
 //! `Listen` stream calls `wake.notify_one()` so hotplug discovery drops from up to 10 s to
 //! milliseconds. When usbmuxd is not running (normal on Linux with no device plugged in) or the
 //! stream drops, this task reconnects with exponential backoff and logs at `debug` level while the
@@ -9,10 +9,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ictl_device::UsbEvent;
+use ictl_device::MuxEvent;
 #[cfg(test)]
 use ictl_device::UsbmuxdAddr;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 /// Initial reconnect delay when usbmuxd `Listen` fails or drops.
@@ -76,25 +76,22 @@ impl Backoff {
     }
 }
 
-/// Spawns the background usbmuxd `Listen` watcher that notifies `wake` on USB device events.
+/// Spawns the background usbmuxd `Listen` watcher that notifies `wake` on device events.
 ///
 /// The caller should `abort()` and `await` the returned [`JoinHandle`] during daemon shutdown so
 /// the underlying usbmuxd socket closes immediately.
-pub(crate) fn spawn(wake: Arc<Notify>) -> JoinHandle<()> {
-    spawn_with(wake, Target::System, Policy::default())
+pub(crate) fn spawn(wake: Arc<Notify>, mux_session: watch::Sender<u64>) -> JoinHandle<()> {
+    tokio::spawn(run(wake, mux_session, Target::System, Policy::default()))
 }
 
-fn spawn_with(wake: Arc<Notify>, target: Target, policy: Policy) -> JoinHandle<()> {
-    tokio::spawn(run(wake, target, policy))
-}
-
-async fn run(wake: Arc<Notify>, target: Target, policy: Policy) {
+async fn run(wake: Arc<Notify>, mux_session: watch::Sender<u64>, target: Target, policy: Policy) {
     let mut backoff = Backoff::new(policy.min_backoff, policy.max_backoff, policy.stable_after);
     let mut logged_once = false;
     loop {
         let mut connected_at: Option<Instant> = None;
         let on_connected = || {
             connected_at = Some(Instant::now());
+            mux_session.send_modify(|generation| *generation += 1);
             if !logged_once {
                 logged_once = true;
                 tracing::info!(
@@ -108,18 +105,19 @@ async fn run(wake: Arc<Notify>, target: Target, policy: Policy) {
                 );
             }
         };
-        let on_event = |ev: UsbEvent| {
+        let on_event = |ev: MuxEvent| {
             match &ev {
-                UsbEvent::Attached(dev) => tracing::debug!(
+                MuxEvent::Attached(dev) => tracing::debug!(
                     "{}",
                     ictl_l10n::log_trf!(
-                        "usbmuxd 事件：USB 设备接入 {}（编号 {}）",
-                        "usbmuxd event: USB device attached {} (id {})",
+                        "usbmuxd 事件：{} 设备接入 {}（编号 {}）",
+                        "usbmuxd event: {} device attached {} (id {})",
+                        dev.link,
                         dev.udid,
                         dev.device_id
                     )
                 ),
-                UsbEvent::Detached { device_id } => tracing::debug!(
+                MuxEvent::Detached(device_id) => tracing::debug!(
                     "{}",
                     ictl_l10n::log_trf!(
                         "usbmuxd 事件：设备断开（编号 {}）",
@@ -131,12 +129,17 @@ async fn run(wake: Arc<Notify>, target: Target, policy: Policy) {
             wake.notify_one();
         };
         let res = match &target {
-            Target::System => ictl_device::watch_devices(on_connected, on_event).await,
+            Target::System => ictl_device::watch_endpoints(on_connected, on_event).await,
             #[cfg(test)]
             Target::Custom { addr, handshake_timeout } => {
-                ictl_device::watch_devices_at(addr, *handshake_timeout, on_connected, on_event).await
+                ictl_device::watch_endpoints_at(addr, *handshake_timeout, on_connected, on_event).await
             }
         };
+        if connected_at.is_some() {
+            // Existing USB attachments may have been selected against a different mux process.
+            mux_session.send_modify(|generation| *generation += 1);
+            wake.notify_one();
+        }
         let connected_for = connected_at.map(|t| t.elapsed());
         let delay = backoff.next_delay(connected_for);
         match res {
@@ -253,7 +256,7 @@ mod tests {
 
         /// End-to-end watcher test against a temporary Unix-socket mock usbmuxd:
         /// 1. Starts before usbmuxd exists and reconnects once the socket appears;
-        /// 2. Suppresses Network attach/detach without waking `Daemon::wake`;
+        /// 2. Wakes on Network attach/detach through `Daemon::wake`;
         /// 3. Wakes `Daemon::wake` immediately on USB attach;
         /// 4. Reconnects after disconnect and wakes `Daemon::wake` on USB detach;
         /// 5. Aborts cleanly on shutdown, immediately closing the usbmuxd socket.
@@ -276,14 +279,14 @@ mod tests {
             let target = Target::Custom { addr, handshake_timeout: Duration::from_secs(2) };
 
             // Start watcher while socket does not yet exist (exercises connect failure + backoff).
-            let watcher = spawn_with(daemon.wake.clone(), target, policy);
+            let watcher = tokio::spawn(run(daemon.wake.clone(), daemon.mux_session.clone(), target, policy));
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert!(!watcher.is_finished(), "watcher must keep retrying when usbmuxd is absent");
 
             // Now bind the mock usbmuxd socket.
             let listener = UnixListener::bind(&sock).unwrap();
 
-            // Connection #1: Network churn must not wake; USB attach must wake promptly; then drop.
+            // Connection #1: Network and USB attachment changes must wake promptly; then drop.
             let (mut conn1, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
                 .await
                 .expect("watcher should connect once socket appears")
@@ -291,25 +294,25 @@ mod tests {
             let tag1 = read_listen_request(&mut conn1).await;
             write_xml_plist(&mut conn1, tag1, RESULT_OK).await;
 
-            // Register interest on `wake` before sending network chatter.
-            let notified = daemon.wake.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            write_xml_plist(&mut conn1, 0, &attached_network(20, "WIFI-DEV")).await;
-            write_xml_plist(&mut conn1, 0, &detached(20)).await;
-            assert!(
-                tokio::time::timeout(Duration::from_millis(80), &mut notified).await.is_err(),
-                "Network attach/detach must not wake the daemon"
-            );
-
-            // Now send a real USB attach and verify immediate wake.
-            write_xml_plist(&mut conn1, 0, &attached_usb(1, "USB-DEV-1")).await;
-            tokio::time::timeout(Duration::from_secs(1), notified)
-                .await
-                .expect("USB attach must wake Daemon::wake immediately");
+            for event in [attached_network(20, "WIFI-DEV"), detached(20), attached_usb(1, "USB-DEV-1")] {
+                write_xml_plist(&mut conn1, 0, &event).await;
+                tokio::time::timeout(Duration::from_secs(1), daemon.wake.notified())
+                    .await
+                    .expect("a USB or Wi-Fi event must wake the daemon immediately");
+            }
 
             // Drop connection #1 to simulate usbmuxd restart.
+            let old_generation = daemon.mux_generation();
+            let mut mux = daemon.mux_session.subscribe();
             drop(conn1);
+            tokio::time::timeout(Duration::from_secs(1), mux.wait_for(|g| *g != old_generation))
+                .await
+                .expect("dropping the mux session must invalidate USB routes")
+                .unwrap();
+            // Consume the disconnect notification before testing the next session's detach event.
+            tokio::time::timeout(Duration::from_secs(1), daemon.wake.notified())
+                .await
+                .expect("dropping the mux session must wake the daemon");
 
             // Connection #2: watcher reconnects after backoff and forwards USB detach.
             let (mut conn2, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())

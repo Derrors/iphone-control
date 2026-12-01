@@ -38,6 +38,7 @@ mod watch;
 mod watchdog;
 mod wda_pkg;
 mod web;
+mod wifi;
 
 pub use ictl_protocol as protocol;
 
@@ -212,7 +213,7 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
         report_abnormal_restart(&daemon, incident).await;
     }
     watchdog::spawn(daemon.heartbeat.clone(), daemon.log.clone(), run_state.clone());
-    let watcher = watch::spawn(daemon.wake.clone());
+    let watcher = watch::spawn(daemon.wake.clone(), daemon.mux_session.clone());
     // the daily Apple ID session check, led by one instance for all (`supervise::session`)
     let sessions = tokio::task::spawn_local(daemon.clone().lead_session_checks());
 
@@ -444,12 +445,27 @@ fn parse_request(line: &[u8]) -> serde_json::Result<(protocol::Request, bool, co
         ),
         None => (false, None, None, None, None, None, false, false, false),
     };
+    let (req, expect_endpoint) = if v["op"] == protocol::ON_ENDPOINT {
+        #[derive(serde::Deserialize)]
+        struct Guarded {
+            endpoint: String,
+            request: protocol::Request,
+        }
+        let guarded: Guarded = serde_json::from_value(v)?;
+        if !core::checks_endpoint(&guarded.request) {
+            return Err(<serde_json::Error as serde::de::Error>::custom("this request does not support on_endpoint"));
+        }
+        (guarded.request, Some(guarded.endpoint))
+    } else {
+        (serde_json::from_value(v)?, None)
+    };
     Ok((
-        serde_json::from_value(v)?,
+        req,
         cancel,
         core::CallCtx {
             gone: None,
             expect_udid: udid,
+            expect_endpoint,
             expect_view: view,
             task,
             task_step,
@@ -891,6 +907,20 @@ mod tests {
         drop(first);
         assert!(single_instance(&socket, std::time::Duration::ZERO).await.is_ok(), "free again");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_guarded_action_keeps_its_endpoint_and_cannot_wrap_a_stream_or_omit_the_id() {
+        let (_, _, ctx, _) = parse_request(
+            br#"{"op":"on_endpoint","endpoint":"boot:5","request":{"op":"tap","x":1,"y":1},"expect_udid":"AB"}"#,
+        )
+        .unwrap();
+        assert_eq!(ctx.expect_endpoint.as_deref(), Some("boot:5"));
+        assert_eq!(ctx.expect_udid.as_deref(), Some("AB"));
+        assert!(parse_request(br#"{"op":"on_endpoint","request":{"op":"tap","x":1,"y":1}}"#).is_err());
+        assert!(
+            parse_request(br#"{"op":"on_endpoint","endpoint":"boot:5","request":{"op":"screen_stream"}}"#).is_err()
+        );
     }
 
     /// `Resign` names its device with the top-level `expect_udid` every request has (taken off before the request is

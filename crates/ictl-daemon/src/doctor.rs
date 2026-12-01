@@ -10,7 +10,8 @@ impl Daemon {
     /// can take 5 s for each ffmpeg found, and the phone was held meanwhile)
     pub(crate) async fn doctor_host(&self) -> DoctorHost {
         DoctorHost {
-            usbmuxd: ictl_device::list_devices().await.map(|_| ()).map_err(|e| e.to_string()),
+            listed_at: std::time::Instant::now(),
+            usbmuxd: ictl_device::list_endpoints().await.map_err(|e| e.to_string()),
             usb: ictl_device::host_ios_usb_present().await,
             signed_in: self.account().selected_email().await.is_ok(),
             anisette: self.account().anisette_origin().map_err(|e| e.to_string()),
@@ -24,8 +25,8 @@ impl Daemon {
         let mut fails = 0;
 
         out.push(ictl_l10n::tr!("== 设备连接", "== Device connection").into());
-        match host.usbmuxd {
-            Ok(()) => out.push(ictl_l10n::tr!("✅ usbmuxd 在运行", "✅ usbmuxd is running").into()),
+        match &host.usbmuxd {
+            Ok(_) => out.push(ictl_l10n::tr!("✅ usbmuxd 在运行", "✅ usbmuxd is running").into()),
             Err(e) => {
                 out.push(ictl_l10n::trf!("❌ 连不上 usbmuxd：{e}\n     → {}", "❌ Can't reach usbmuxd: {e}\n     → {}",
                     if cfg!(target_os = "macos") {
@@ -40,11 +41,103 @@ impl Daemon {
         // 判断不了（不是 Linux/macOS）就不报，免得误报「没有设备」
         match host.usb {
             Some(true) => out.push(ictl_l10n::tr!("✅ USB 上有 iPhone/iPad", "✅ An iPhone/iPad is on USB").into()),
+            Some(false) if g.device.as_ref().is_some_and(|d| d.link() == ictl_device::Link::Wifi) => {
+                out.push(ictl_l10n::tr!("当前通过 Wi-Fi 连接", "Connected over Wi-Fi").into());
+            }
             Some(false) => {
                 out.push(ictl_l10n::tr!("❌ USB 上没有 iPhone/iPad\n     → 插好数据线;用 USB-C 转接头的话换一根试试", "❌ No iPhone/iPad on USB\n     → check the data cable; if you use a USB-C adapter, try another cable").into());
                 fails += 1;
             }
             None => {}
+        }
+        if let Ok(eps) = &host.usbmuxd {
+            for udid in g.persisted.wifi_udids.clone() {
+                if self.wifi_scope(&udid).is_err() || self.controlled_elsewhere(g, &udid).is_some() {
+                    continue;
+                }
+                if g.persisted.wifi_is_blocked(&udid) {
+                    out.push(format!("❌ {udid}: {}", crate::wifi::identity_message()));
+                    fails += 1;
+                    continue;
+                }
+                let network =
+                    eps.iter().find(|e| e.udid.eq_ignore_ascii_case(&udid) && e.link == ictl_device::Link::Wifi);
+                if network.is_none() {
+                    out.push(ictl_l10n::trf!("⚠️ {udid}：usbmuxd 没列出 Wi-Fi 端点。唤醒手机，确认手机和主机在同一子网且允许互访。企业或访客 Wi-Fi 可能隔离设备。",
+                        "⚠️ {udid}: no Wi-Fi endpoint in usbmuxd. Wake the phone and check that it shares a subnet with the host and that devices can reach each other. Corporate or guest Wi-Fi may isolate devices."));
+                    if cfg!(target_os = "macos") {
+                        out.push(crate::wifi::finder_hint().into());
+                    }
+                    out.push(
+                        ictl_l10n::tr!(
+                            "若持续缺失，可重启 usbmuxd。",
+                            "If the endpoint is still missing, you can restart usbmuxd."
+                        )
+                        .into(),
+                    );
+                }
+                if let Some(ep) = network.or_else(|| eps.iter().find(|e| e.udid.eq_ignore_ascii_case(&udid))) {
+                    let Ok(_hold) = self.wifi_lease(g, &udid) else { continue };
+                    let active =
+                        g.device.as_ref().filter(|d| d.udid.eq_ignore_ascii_case(&udid) && d.link() == ep.link);
+                    let d = match active {
+                        Some(d) if current_probe(g, ep, host.listed_at) => d.clone(),
+                        Some(_) => {
+                            out.push(ictl_l10n::trf!(
+                                "⚠️ {udid} 的连接在诊断期间变化，请重新运行 doctor",
+                                "⚠️ The connection for {udid} changed during diagnostics. Run doctor again."
+                            ));
+                            continue;
+                        }
+                        None => ictl_device::Device::from_endpoint(ep),
+                    };
+                    match d.wifi_connections().await {
+                        Ok(enabled) => {
+                            out.push(format!(
+                                "{} {udid} · {} · TLS ✓ · EnableWifiConnections={enabled}",
+                                if enabled { "✅" } else { "❌" },
+                                d.link()
+                            ));
+                            fails += u32::from(!enabled);
+                        }
+                        Err(e) => {
+                            // Only the current attachment's own session may revoke its grant.
+                            // A separate diagnostic probe reports its result without changing policy.
+                            if active.is_some() {
+                                self.maybe_block_identity(g).await;
+                            }
+                            out.push(format!("❌ {udid} · {}: {e}", d.link()));
+                            fails += 1;
+                            continue;
+                        }
+                    }
+                    if network.is_some() {
+                        let active =
+                            g.device.as_ref().is_some_and(|d| {
+                                d.udid.eq_ignore_ascii_case(&udid) && d.link() == ictl_device::Link::Wifi
+                            }) && g.state == DeviceState::Ready
+                                && g.connected_at.elapsed() > Duration::from_secs(10);
+                        out.push(
+                            if active {
+                                ictl_l10n::tr!(
+                                    "✅ 无线控制会话仍在线（保活由 usbmuxd 管理）",
+                                    "✅ Wireless control session remains online (heartbeat managed by usbmuxd)"
+                                )
+                            } else {
+                                ictl_l10n::tr!(
+                                    "保活由 usbmuxd 管理；持续连接尚未验证",
+                                    "Heartbeat managed by usbmuxd; sustained connectivity not yet verified"
+                                )
+                            }
+                            .into(),
+                        );
+                    }
+                }
+            }
+        }
+        if g.missing.is_some() && g.waiting() {
+            out.push(ictl_l10n::tr!("正在等待手机重新连接", "Waiting for the phone to reconnect").into());
+            return out.join("\n");
         }
         match (&g.device, &g.info) {
             (Some(d), info) => {
@@ -117,7 +210,7 @@ impl Daemon {
                 fails += 1;
             }
         }
-        out.push(ictl_l10n::trf!("   状态：{}", "   State: {}", g.state.describe()));
+        out.push(ictl_l10n::trf!("   状态：{}", "   State: {}", self.state_describe(g)));
         if let Some(l) = self.devices_line(g) {
             out.push(format!("   {l}"));
         }
@@ -304,15 +397,11 @@ impl Daemon {
         }
         match self.wda(g) {
             _ if native => {}
-            Some(w) if w.ready().await.unwrap_or(false) => out.push(
-                ictl_l10n::tr!(
-                    "✅ WDA 就绪（经 usbmuxd 直连；守护进程不监听端口，wda-bridge 运行时除外）",
-                    "✅ WDA ready (directly over usbmuxd; the daemon listens on no port, except while wda-bridge runs)"
-                )
-                .into(),
-            ),
+            Some(w) if w.ready().await.unwrap_or(false) => {
+                out.push(ictl_l10n::tr!("✅ WDA 就绪", "✅ WDA ready").into())
+            }
             _ => {
-                out.push(ictl_l10n::trf!("❌ WDA 不可用：{}", "❌ WDA unavailable: {}", g.state.describe()));
+                out.push(ictl_l10n::trf!("❌ WDA 不可用：{}", "❌ WDA unavailable: {}", self.state_describe(g)));
                 fails += 1;
             }
         }
@@ -330,8 +419,7 @@ impl Daemon {
         let unlock = self.unlock_cfg(g.device.as_ref().map(|d| d.udid.as_str()));
         if self.cfg.legacy_passcode_file().is_file() {
             out.push(
-                ictl_l10n::tr!("⚠️  有一份旧版本保存的锁屏密码,没记是哪台设备的;同时接着几台时不会用它\n     \
-→ 在要用的设备连着时运行 iphone-control passcode set(USB 上只接着一台时会自动归到那台名下)", "⚠️  There is a passcode saved by an older version without a device; it isn't used while several devices are connected\n     → run iphone-control passcode set while the device you want is connected (with only one device on USB it is assigned to it automatically)")
+                ictl_l10n::tr!("⚠️  旧版锁屏密码还没有绑定设备。请确认目标设备的 UDID，再运行 iphone-control passcode set --device <UDID>", "⚠️  The legacy passcode is still unassigned. Confirm the intended device's UDID and run iphone-control passcode set --device <UDID>.")
                     .into(),
             );
         }
@@ -479,9 +567,14 @@ impl Daemon {
     }
 }
 
+fn current_probe(g: &Inner, listed: &ictl_device::Endpoint, listed_at: std::time::Instant) -> bool {
+    !g.waiting() && g.connected_at <= listed_at && g.device.as_ref().is_some_and(|d| d.is_endpoint(listed))
+}
+
 /// [`Daemon::doctor`]'s checks of this machine ([`Daemon::doctor_host`])
 pub(crate) struct DoctorHost {
-    usbmuxd: Result<(), String>,
+    listed_at: std::time::Instant,
+    usbmuxd: Result<Vec<ictl_device::Endpoint>, String>,
     usb: Option<bool>,
     signed_in: bool,
     anisette: Result<ictl_sign::account::OriginCheck, String>,
@@ -596,6 +689,27 @@ fn ago(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_the_current_generation_can_use_the_active_identity_session() {
+        use ictl_device::{Device, Endpoint, Link};
+        let (daemon, root) = crate::core::tests::test_daemon("doctor-probe-generation");
+        let mut g = daemon.inner.lock().await;
+        let ep = Endpoint {
+            udid: "PHONE".into(),
+            device_id: 5,
+            link: Link::Wifi,
+            network_address: Some("[::1]:0".parse().unwrap()),
+        };
+        g.device = Some(Device::from_endpoint(&ep));
+        let listed_at = g.connected_at;
+        assert!(current_probe(&g, &ep, listed_at));
+        let old = Endpoint { network_address: Some("[::2]:0".parse().unwrap()), ..ep.clone() };
+        assert!(!current_probe(&g, &old, listed_at));
+        g.connected_at += Duration::from_millis(1); // A new session happens to reuse the same address and mux ID.
+        assert!(!current_probe(&g, &ep, listed_at));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn ago_rounds_to_minutes_and_hours() {

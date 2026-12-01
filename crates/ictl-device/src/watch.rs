@@ -1,8 +1,8 @@
-//! USB device attach/detach event stream via usbmuxd's `Listen` protocol.
+//! Device attach/detach event streams via usbmuxd's `Listen` protocol.
 //!
 //! Connects via [`crate::usbmuxd_addr`] (honoring `USBMUXD_SOCKET_ADDRESS`), bounds the
 //! connect + `Listen` handshake by [`crate::QUERY`], and then reads events indefinitely without a
-//! short read timeout. Non-USB (network / unknown) `Attached` events and their matching `Detached`
+//! short read timeout. For the USB-only API, non-USB (network / unknown) `Attached` events and their matching `Detached`
 //! events are filtered out with a bounded per-session set so Wi-Fi churn does not wake the
 //! daemon, while unseen `Detached` IDs are still forwarded so real USB unplugs are never missed.
 
@@ -13,7 +13,7 @@ use std::time::Duration;
 use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdListenEvent};
 use tokio::time::Instant;
 
-use crate::{DeviceError, QUERY, Result, UsbDevice};
+use crate::{DeviceError, Endpoint, QUERY, Result, UsbDevice};
 
 /// Maximum number of non-USB `device_id`s remembered per `Listen` session so unpaired `Attached`
 /// events cannot grow memory without bound.
@@ -42,6 +42,50 @@ pub async fn watch_devices_at(
     on_connected: impl FnOnce(),
     mut on_event: impl FnMut(UsbEvent),
 ) -> Result<()> {
+    let mut filter = UsbEventFilter::new(MAX_TRACKED_NON_USB);
+    listen(addr, handshake_timeout, on_connected, |event| {
+        if let Some(usb) = filter.filter(event) {
+            on_event(usb);
+        }
+    })
+    .await
+}
+
+/// A USB or Wi-Fi attachment on usbmuxd's Listen connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MuxEvent {
+    Attached(Endpoint),
+    Detached(u64),
+}
+
+pub async fn watch_endpoints(on_connected: impl FnOnce(), on_event: impl FnMut(MuxEvent)) -> Result<()> {
+    watch_endpoints_at(&crate::usbmuxd_addr(), QUERY, on_connected, on_event).await
+}
+
+/// Like [`watch_endpoints`], using the specified usbmuxd address and handshake timeout.
+pub async fn watch_endpoints_at(
+    addr: &UsbmuxdAddr,
+    handshake_timeout: Duration,
+    on_connected: impl FnOnce(),
+    mut on_event: impl FnMut(MuxEvent),
+) -> Result<()> {
+    listen(addr, handshake_timeout, on_connected, |event| match event {
+        UsbmuxdListenEvent::Connected(device) => {
+            if let Some(endpoint) = Endpoint::from_mux(device) {
+                on_event(MuxEvent::Attached(endpoint));
+            }
+        }
+        UsbmuxdListenEvent::Disconnected(id) => on_event(MuxEvent::Detached(id)),
+    })
+    .await
+}
+
+async fn listen(
+    addr: &UsbmuxdAddr,
+    handshake_timeout: Duration,
+    on_connected: impl FnOnce(),
+    mut on_event: impl FnMut(UsbmuxdListenEvent),
+) -> Result<()> {
     let deadline = Instant::now() + handshake_timeout;
     // 不用 UsbmuxdConnection::default()：它固定连 /var/run/usbmuxd，不看 USBMUXD_SOCKET_ADDRESS
     let mut mux =
@@ -58,12 +102,8 @@ pub async fn watch_devices_at(
     .await?;
     on_connected();
 
-    let mut filter = UsbEventFilter::new(MAX_TRACKED_NON_USB);
     while let Some(item) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-        let ev = item.map_err(DeviceError::from)?;
-        if let Some(usb) = filter.filter(ev) {
-            on_event(usb);
-        }
+        on_event(item?);
     }
     Ok(())
 }

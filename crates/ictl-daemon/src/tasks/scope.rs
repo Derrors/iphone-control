@@ -86,7 +86,9 @@ pub fn scope_check(req: &Request) -> Option<Check> {
         | Request::SetupStep { .. }
         | Request::WdaForward { .. }
         | Request::PinCurrent { .. }
-        | Request::ListDevices
+        | Request::WifiList
+        | Request::Wifi { .. }
+        | Request::ListDevices { .. }
         | Request::AppLogs { .. }
         | Request::CrashReports { .. }
         | Request::WebTargets

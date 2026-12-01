@@ -38,6 +38,12 @@ impl Daemon {
             ))
             .with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
+        if ctx.task.is_some()
+            && (req.is_device_action() || crate::tasks::observes(&req) || matches!(req, Request::Resign { .. }))
+            && ctx.expect_endpoint.is_none()
+        {
+            ctx.expect_endpoint = Some(self.endpoint_id());
+        }
         if let Some(r) = self.tasks.handle(&req, ctx.task.as_deref(), ctx.peer, &mut ctx.gone).await {
             return r;
         }
@@ -55,12 +61,13 @@ impl Daemon {
         if let crate::tasks::Admission::Actor(t) = &admission
             && t.scoped()
         {
-            match self.scope_gate(t, &req, ctx.task_step, &mut ctx.gone).await {
+            match self.scope_gate(t, &req, ctx.task_step, ctx.expect_endpoint.as_deref(), &mut ctx.gone).await {
                 Ok(g) => gated = g,
                 Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
             }
         }
         // held while the task was paused or waiting for the user: the time in the queue starts now
+        let received_at = queued_at;
         let queued_at = if waited || gated.asked { Instant::now() } else { queued_at };
         // an action of the task that no announced step covers is a step of its own
         let auto = match &admission {
@@ -70,20 +77,27 @@ impl Daemon {
             _ => None,
         };
         let t0 = Instant::now();
-        let looks = crate::tasks::observes(&req);
         // boxed: the request's state machine is large, and a connection's task shouldn't carry it on the stack
-        let resp = Box::pin(self.handle_admitted(req, queued_at, ctx, &admission, gated.unknown_approved)).await;
+        let resp =
+            Box::pin(self.handle_admitted(req, queued_at, received_at, ctx, &admission, gated.unknown_approved)).await;
         if let Some((t, step)) = auto {
             self.tasks.auto_step_done(&t, step, &resp, t0.elapsed().as_millis() as u64);
         }
-        // the agent has seen the screen only once its look succeeded
-        if let crate::tasks::Admission::Actor(t) = &admission
-            && looks
-            && !matches!(resp, Response::Error { .. })
-        {
-            t.observed();
-        }
         resp
+    }
+
+    pub(crate) fn route_valid(&self, g: &Inner) -> Result<(), &'static str> {
+        if self.usb_route_invalidated(g) {
+            return Err(connection_changed());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_endpoint(&self, g: &Inner, endpoint: Option<&str>) -> Result<(), &'static str> {
+        if endpoint.is_some_and(|id| id != self.endpoint_id() || g.waiting() || self.usb_route_invalidated(g)) {
+            return Err(connection_changed());
+        }
+        Ok(())
     }
 
     /// A request's lock, once the tasks still let it through ([`crate::tasks::Tasks::still`]): it may have queued
@@ -124,6 +138,7 @@ impl Daemon {
         task: &crate::tasks::Task,
         req: &Request,
         step: Option<u64>,
+        endpoint: Option<&str>,
         gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Result<Gated, Response> {
         use crate::tasks::{Check, Target};
@@ -134,12 +149,12 @@ impl Daemon {
             Check::Page => return Ok(Gated::default()),
             Check::Always { action, detail } => Target::Always { action, detail },
             Check::Launch(app) => {
-                let mut g = self.lock_counted(gone).await?;
+                let mut g = self.lock_counted(gone, endpoint).await?;
                 Target::Launch(self.resolve_app(&mut g, &app).await.map_err(Response::error)?)
             }
             Check::Foreground => {
                 // the lock is let go before the user is asked (below); the action checks again once it holds it
-                let mut g = self.lock_counted(gone).await?;
+                let mut g = self.lock_counted(gone, endpoint).await?;
                 Target::Foreground(self.front_app(&mut g).await?)
             }
         };
@@ -153,9 +168,14 @@ impl Daemon {
     async fn lock_counted(
         &self,
         gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
+        endpoint: Option<&str>,
     ) -> Result<tokio::sync::MutexGuard<'_, Inner>, Response> {
         let _waiting = Waiting::new(self);
-        acquire(&self.inner, gone).await
+        let g = acquire(&self.inner, gone).await?;
+        self.route_valid(&g).map_err(Response::error)?;
+        self.check_endpoint(&g, endpoint).map_err(Response::error)?;
+        self.gate.check_open().map_err(Response::error)?;
+        Ok(g)
     }
 
     /// The app in front, for a scoped task's check. `Err`: why it can't be told, and so nothing is done
@@ -239,6 +259,7 @@ impl Daemon {
         self: &Arc<Self>,
         req: Request,
         mut queued_at: Instant,
+        received_at: Instant,
         mut ctx: CallCtx,
         admission: &crate::tasks::Admission,
         unknown_approved: bool,
@@ -282,7 +303,7 @@ impl Daemon {
             Lane::Resign => {
                 let Request::Resign { force } = req else { unreachable!("lane") };
                 return self
-                    .resign_now(force, ctx.expect_udid.as_deref())
+                    .resign_now(force, ctx.expect_udid.as_deref(), ctx.expect_endpoint.as_deref())
                     .await
                     .map(Response::text)
                     .unwrap_or_else(Response::error);
@@ -306,6 +327,9 @@ impl Daemon {
                     };
                     let (device, _pass) = {
                         let g = self.inner.lock().await;
+                        if let Err(r) = self.check_attachment(&req, &g, received_at, ctx.expect_endpoint.as_deref()) {
+                            return r;
+                        }
                         if let Err(r) = admit(&req, queued_at, &ctx, g.device.as_ref().map(|d| d.udid.as_str())) {
                             return r;
                         }
@@ -320,13 +344,21 @@ impl Daemon {
                         }
                     };
                     let (target, expression, timeout_ms) = match &req {
-                        Request::WebTargets => return text(self.web_targets(&mut slot, &device).await),
+                        Request::WebTargets => {
+                            let r = self.web_targets(&mut slot, &device).await;
+                            drop(slot);
+                            self.check_wifi_identity(&device).await;
+                            return text(r);
+                        }
                         Request::WebEval { target, expression, timeout_ms } => (target, expression, *timeout_ms),
                         _ => unreachable!("lane"),
                     };
                     let scope = scoped.as_deref().map(|task| crate::web::Scope { task, approved: approved.as_deref() });
                     let timeout = Duration::from_millis(timeout_ms);
-                    match self.web_eval(&mut slot, &device, target, expression, timeout, scope).await {
+                    let result = self.web_eval(&mut slot, &device, target, expression, timeout, scope).await;
+                    drop(slot);
+                    self.check_wifi_identity(&device).await;
+                    match result {
                         Ok(v) => return text(Ok(v)),
                         Err(crate::web::EvalError::Failed(e)) => return text(Err(e)),
                         Err(crate::web::EvalError::Refused(r)) => {
@@ -335,7 +367,6 @@ impl Daemon {
                         // the user is asked without the Web Inspector held; then everything is looked up again: the
                         // task may have been paused or taken over, the page may have gone or changed
                         Err(crate::web::EvalError::Ask(app)) => {
-                            drop(slot);
                             let t = scoped.as_ref().expect("asked only for a scoped task");
                             let target = crate::tasks::Target::Foreground(app.clone());
                             if let Err(r) = t.check_scope(&target, ctx.task_step, &mut ctx.gone).await {
@@ -366,6 +397,9 @@ impl Daemon {
                 }
                 let (device, pass) = {
                     let g = self.inner.lock().await;
+                    if let Err(r) = self.check_attachment(&req, &g, received_at, ctx.expect_endpoint.as_deref()) {
+                        return r;
+                    }
                     if let Err(r) = admit(&req, queued_at, &ctx, g.device.as_ref().map(|d| d.udid.as_str())) {
                         return r;
                     }
@@ -380,7 +414,9 @@ impl Daemon {
                 };
                 let Request::InstallApp { path } = req else { unreachable!("lane") };
                 // install_app clears the app lists itself once installed
-                return text(self.install_app(&device, &pass, &path).await);
+                let r = self.install_app(&device, &pass, &path).await;
+                self.check_wifi_identity(&device).await;
+                return text(r);
             }
             // the checks of this machine first, without the device lock; then the phone's, with it
             Lane::Doctor => {
@@ -391,6 +427,10 @@ impl Daemon {
                         Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
                     };
                 let g = &mut *g;
+                self.maybe_block_identity(g).await;
+                if let Err(r) = self.check_attachment(&req, g, received_at, ctx.expect_endpoint.as_deref()) {
+                    return r;
+                }
                 if let Err(r) = admit(&req, queued_at, &ctx, g.device.as_ref().map(|d| d.udid.as_str())) {
                     return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
                 }
@@ -418,6 +458,9 @@ impl Daemon {
                     }
                 }
                 let mut g = self.inner.lock().await;
+                if let Err(r) = self.check_attachment(&req, &g, received_at, ctx.expect_endpoint.as_deref()) {
+                    return r;
+                }
                 if let Err(r) = admit(&req, queued_at, &ctx, g.device.as_ref().map(|d| d.udid.as_str())) {
                     return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
                 }
@@ -431,7 +474,9 @@ impl Daemon {
                 return match req {
                     Request::CrashReports { filter, name } => {
                         drop(g);
-                        text(self.crash_reports(&device, &filter, &name).await)
+                        let r = self.crash_reports(&device, &filter, &name).await;
+                        self.check_wifi_identity(&device).await;
+                        text(r)
                     }
                     Request::UninstallApp { app } => {
                         // which app: from the lists, with the lock (they are cached there)
@@ -441,9 +486,12 @@ impl Daemon {
                         };
                         drop(g);
                         let r = device.uninstall(&bid).await;
+                        self.check_wifi_identity(&device).await;
                         // an action on the phone: what was read of the screen and the apps is out of date
                         let mut g = self.inner.lock().await;
-                        if pass.current() {
+                        if pass.same_lease()
+                            && g.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&device.udid))
+                        {
                             g.dev.apps.clear();
                             g.elements_cache = None;
                             g.swiped_tree = None;
@@ -483,11 +531,16 @@ impl Daemon {
             }
         };
         let g = &mut *g;
+        self.maybe_block_identity(g).await;
         if let Err(r) = admit(&req, queued_at, &ctx, g.device.as_ref().map(|d| d.udid.as_str())) {
             return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
+        if let Err(r) = self.check_attachment(&req, g, received_at, ctx.expect_endpoint.as_deref()) {
+            return r;
+        }
+        let observation = crate::tasks::observes(&req).then(|| self.gate.generation());
         // a switch let go of the device lock to wait: nothing reaches the old device meanwhile (listing doesn't)
-        if !matches!(req, Request::ListDevices)
+        if !matches!(req, Request::ListDevices { .. } | Request::WifiList | Request::Wifi { on: false, .. })
             && let Err(e) = self.gate.check_open()
         {
             return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
@@ -547,8 +600,17 @@ impl Daemon {
             }
             r
         };
+        self.maybe_block_identity(g).await;
         if invalidates {
             g.elements_cache = None;
+        }
+        if observation.is_some_and(|generation| generation == self.gate.generation())
+            && g.device.is_some()
+            && !self.usb_route_invalidated(g)
+            && !matches!(response, Response::Error { .. })
+            && let crate::tasks::Admission::Actor(t) = admission
+        {
+            t.observed();
         }
         self.publish(g);
         response
@@ -671,7 +733,14 @@ impl Daemon {
             }
             // answered before the device lock is waited for (`Daemon::unlock_reset_now`)
             Request::UnlockReset | Request::UnlockResetDevice { .. } => unreachable!("unlock_reset_now"),
-            Request::ListDevices => Ok(self.list_devices_text(g)),
+            Request::ListDevices { links } => {
+                if links {
+                    data = Some(crate::protocol::Data::Devices { devices: self.listed_devices(g) });
+                }
+                Ok(self.list_devices_text(g, links))
+            }
+            Request::WifiList => Ok(self.wifi_list(g)),
+            Request::Wifi { udid, on } => self.configure_wifi(g, udid.as_deref(), on).await,
             // its own lane: a switch lets go of the device lock while it waits ([`crate::switch`])
             Request::AppLogs { process, grep, since_secs, limit, errors_only } => {
                 self.app_logs(g, &process, &grep, Duration::from_secs(since_secs), limit, errors_only).await
@@ -775,7 +844,9 @@ pub(super) fn lane(req: &Request) -> Lane {
         | Request::WaitForDisappearance { .. }
         | Request::UnlockReset
         | Request::UnlockResetDevice { .. }
-        | Request::ListDevices
+        | Request::ListDevices { .. }
+        | Request::WifiList
+        | Request::Wifi { .. }
         | Request::AppLogs { .. } => Lane::Device,
         Request::SelectDevice { .. } => Lane::Select,
         Request::SetupStep { .. } => Lane::Setup,
@@ -783,6 +854,58 @@ pub(super) fn lane(req: &Request) -> Lane {
         // a stream, served by the connection (`lib::serve_conn`)
         Request::WdaForward { .. } => Lane::Task,
     }
+}
+
+/// These requests reach the endpoint check under Inner before they execute.
+pub(crate) fn checks_endpoint(req: &Request) -> bool {
+    matches!(lane(req), Lane::Device)
+        && !matches!(
+            req,
+            Request::UnlockReset | Request::UnlockResetDevice { .. } | Request::ScreenStream | Request::MjpegStream
+        )
+}
+
+impl Daemon {
+    /// A queued input belongs to the attachment on which it arrived.
+    pub(super) fn check_attachment(
+        &self,
+        req: &Request,
+        g: &Inner,
+        queued_at: Instant,
+        endpoint: Option<&str>,
+    ) -> Result<(), Response> {
+        if let Err(message) = self.check_endpoint(g, endpoint) {
+            return Err(Response::error(message).with_failure(Delivery::NotSent, FailureStage::Preflight));
+        }
+        if matches!(req, Request::Wifi { .. } | Request::SelectDevice { .. }) {
+            return Ok(());
+        }
+        if g.device.as_ref().is_some_and(Device::identity_failed) {
+            return Err(Response::error(crate::wifi::identity_message())
+                .with_failure(Delivery::NotSent, FailureStage::Preflight));
+        }
+        let metadata_only = matches!(
+            req,
+            Request::Daemon
+                | Request::Status
+                | Request::Doctor
+                | Request::WifiList
+                | Request::ListDevices { .. }
+                | Request::UnlockReset
+                | Request::UnlockResetDevice { .. }
+        );
+        if !metadata_only && let Err(message) = self.route_valid(g) {
+            return Err(Response::error(message).with_failure(Delivery::NotSent, FailureStage::Preflight));
+        }
+        if (req.is_device_action() && queued_at < g.connected_at) || (g.waiting() && !metadata_only) {
+            return Err(Response::error(connection_changed()).with_failure(Delivery::NotSent, FailureStage::Preflight));
+        }
+        Ok(())
+    }
+}
+
+fn connection_changed() -> &'static str {
+    ictl_l10n::tr!("设备连接已变化，请重新查看屏幕", "The connection changed; observe the screen again")
 }
 
 /// Says in a request's answer that the phone was unlocked for it first, and how long that took: on the first line,
@@ -899,7 +1022,7 @@ pub(super) fn admit(
     controlled: Option<&str>,
 ) -> Result<(), Response> {
     if let Some(want) = &ctx.expect_udid
-        && controlled != Some(want.as_str())
+        && !controlled.is_some_and(|u| u.eq_ignore_ascii_case(want))
     {
         return Err(Response::error(ictl_l10n::trf!(
             "正在控制的设备变了(原来是 {want},现在{}),没有执行;先用 iphone_list_devices 确认",
@@ -910,7 +1033,7 @@ pub(super) fn admit(
             ))
         )));
     }
-    if req.is_device_action() && queued_at.elapsed() > STALE {
+    if req.is_device_action() && !matches!(req, Request::Wifi { on: false, .. }) && queued_at.elapsed() > STALE {
         return Err(Response::error(ictl_l10n::trf!(
             "守护进程正忙,这个操作排队超过 {} 秒,已放弃执行(以免落到已经变化的屏幕上);先截图看看再重试",
             "The daemon is busy and this action waited in the queue for more than {} seconds, so it was dropped (it could have landed on a changed screen); take a screenshot and try again",

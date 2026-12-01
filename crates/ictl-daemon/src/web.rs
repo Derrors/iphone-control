@@ -43,7 +43,7 @@ impl<E: Into<crate::error::Error>> From<E> for EvalError {
 
 /// The kept Web Inspector connection, for one device
 pub(crate) struct WebConn {
-    udid: String,
+    device: Device,
     w: WebInspector,
     used: Instant,
 }
@@ -130,9 +130,11 @@ impl Daemon {
 
     /// Closes the kept connection after [`WEB_IDLE`], or when the daemon no longer controls its device. Called from
     /// the health check; skipped while a web request is running
-    pub(crate) fn web_housekeeping(&self, controlled: Option<&str>) {
+    pub(crate) fn web_housekeeping(&self, controlled: Option<&Device>) {
         if let Ok(mut slot) = self.web.try_lock()
-            && slot.as_ref().is_some_and(|c| c.used.elapsed() > WEB_IDLE || Some(c.udid.as_str()) != controlled)
+            && slot
+                .as_ref()
+                .is_some_and(|c| c.used.elapsed() > WEB_IDLE || !controlled.is_some_and(|d| d.same_session(&c.device)))
         {
             *slot = None;
         }
@@ -142,7 +144,7 @@ impl Daemon {
 /// The pages, on the kept connection (opened if there is none, or it belongs to another device). A connection that
 /// turns out to be broken is replaced once: listing pages changes nothing on the phone
 async fn web_pages(slot: &mut Option<WebConn>, device: &Device) -> crate::error::Result<(Vec<App>, Vec<Page>)> {
-    if slot.as_ref().is_some_and(|c| c.udid != device.udid) {
+    if slot.as_ref().is_some_and(|c| !device.same_session(&c.device)) {
         *slot = None;
     }
     for attempt in 0..2 {
@@ -151,7 +153,7 @@ async fn web_pages(slot: &mut Option<WebConn>, device: &Device) -> crate::error:
                 ictl_device::DeviceError::Io(e) => closed_by_phone(&e),
                 e => e.to_string(),
             })?;
-            *slot = Some(WebConn { udid: device.udid.clone(), w, used: Instant::now() });
+            *slot = Some(WebConn { device: device.clone(), w, used: Instant::now() });
         }
         let conn = slot.as_mut().ok_or("Web Inspector")?;
         conn.used = Instant::now();

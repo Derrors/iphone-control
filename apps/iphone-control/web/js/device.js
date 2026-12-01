@@ -103,12 +103,21 @@ async function selectDevice(v) {
     if (r.ok) { const u = S.udid; await loadInfo(); if (S.udid === u) show(r.message || tr('已经在控制这台设备')); }
   } finally { S.switching = false; renderFeed(); renderElements(); await loadDeviceState(); }
 }
+function handoffLabel(link) {
+  return link === 'wifi' ? tr('正在换到 Wi-Fi') : tr('正在换到 USB');
+}
+function linkLabel(link, links = []) {
+  if (link === 'usb' || (!link && links.includes('usb'))) return links.includes('wifi') ? tr('USB（Wi-Fi 也可用）') : 'USB';
+  return link === 'wifi' || links.includes('wifi') ? tr('经 Wi-Fi') : '';
+}
 function renderChips() {
   const c = $('#chips'), d = S.daemon, s = S.dstatus;
   if (S.mode === 'detecting') { c.innerHTML = ''; return; }
   const chips = [];
   if (frame.hasAttribute('data-absent')) { c.replaceChildren(); return; }
   const ready = d?.state === 'Ready';
+  const route = S.handoff ? handoffLabel(S.handoff) : linkLabel(S.link, S.links);
+  if (route) chips.push(`<span class="chip">${esc(route)}</span>`);
   chips.push(`<span class="chip"><span class="chip-dot ${ready ? 'ok' : d ? 'warn' : S.stream === 'error' ? 'off' : 'warn'}"></span><span>${ready ? tr('就绪') : d ? tr('未就绪') : S.stream === 'error' ? tr('画面断开') : tr('连接中')}</span></span>`);
   // 不知道锁没锁（WDA 没起来、又没有 HID）时不显示
   if (s && s.locked != null) {
@@ -132,7 +141,7 @@ function renderStatusPanel() {
     const title = item.name || item.model_name || item.model || item.udid;
     const model = item.model_name || item.model;
     const duplicate = list.some(other => other.udid !== item.udid && deviceOptionLabel(other) === deviceOptionLabel(item));
-    const sub = [model && model !== title && model, osVersion(item), duplicate && item.udid].filter(Boolean).join(' · ');
+    const sub = [model && model !== title && model, osVersion(item), linkLabel(null, item.links), duplicate && item.udid].filter(Boolean).join(' · ');
     return `<li><button type="button" class="nav-device" data-device="${esc(item.udid)}" aria-current="${active}" ${S.devicesFixed || guarded() || S.switching ? 'disabled' : ''}>
       ${icon(item.family === 'ipad' ? 'tablet' : 'phone')}<span class="nav-device-copy"><span class="device-name">${esc(title)}</span>${sub ? `<span class="device-sub">${esc(sub)}</span>` : ''}</span></button></li>`;
   });
@@ -152,14 +161,15 @@ function renderStatusPanel() {
   $('#device-identifiers').hidden = !ids.length;
   navigatorHTML('#nav-ids', ids.map(row => fact(row, true)).join(''));
 
-  const error = S.statusErr || S.devicesErr;
+  const error = S.connectionIssue || S.statusErr || S.devicesErr;
   const allChecks = d?.state === 'Preparing' || s?.route === 'native' ? NATIVE_CHECKS : CHECKS;
   const failAt = allChecks.findIndex(check => check.fail.includes(d?.state));
   const checks = d?.state === 'Ready' ? allChecks : allChecks.slice(0, failAt + 1);
   const rows = checks.map((c,i) => {
     const issue = i === failAt;
-    const busy = issue && (d.state === 'WdaStarting' || d.state === 'Preparing');
-    const hint = issue && (c.hint || (busy && s?.route === 'none' ? STARTING_NO_HID : STARTING_HINT[d.state]));
+    const unverifiedWifiWda = d?.state_reason === 'wifi_wda_unverified';
+    const busy = issue && !unverifiedWifiWda && (d.state === 'WdaStarting' || d.state === 'Preparing');
+    const hint = issue && !unverifiedWifiWda && (c.hint || (busy && s?.route === 'none' ? STARTING_NO_HID : STARTING_HINT[d.state]));
     const label = issue ? (busy ? tr('进行中') : tr('需要处理')) : tr('已完成');
     const sign = issue && c.action === 'sign' && d.signed_in;
     return `<li>${icon(issue ? (busy ? 'loader' : 'info') : 'check', issue ? (busy ? 'spin' : '') : 'check-ok')}
@@ -177,16 +187,22 @@ function renderStatusPanel() {
  * ================================================================ */
 async function loadApps() {
   S.appsState = 'loading'; renderApps();
-  const sys = $('#app-sys').checked, target = S.udid;
+  const sys = $('#app-sys').checked, endpoint = S.endpointId, target = S.udid?.toUpperCase();
+  const current = () => endpoint === S.endpointId && target === S.udid?.toUpperCase() && sys === $('#app-sys').checked;
   try {
-    if (S.mode === 'demo') { await sleep(350); S.apps = sys ? ALL_APPS.map(a => ({ name: a.name, bundle_id: a.bundle })) : []; }
-    else {
-      const result = await api(`/api/apps?system=${sys ? 1 : 0}`);
-      if (target !== S.udid || sys !== $('#app-sys').checked) return;
-      S.apps = result.apps || [];
+    let apps;
+    if (S.mode === 'demo') {
+      await sleep(350);
+      apps = sys ? ALL_APPS.map(a => ({ name: a.name, bundle_id: a.bundle })) : [];
+    } else {
+      apps = (await api(`/api/apps?system=${sys ? 1 : 0}`)).apps || [];
     }
-    S.appsState = 'ok';
-  } catch (e) { if (target !== S.udid || sys !== $('#app-sys').checked) return; S.appsState = 'error'; S.appsErr = String(e.message || e); }
+    if (!current()) return;
+    S.apps = apps; S.appsState = 'ok';
+  } catch (e) {
+    if (!current()) return;
+    S.appsState = 'error'; S.appsErr = String(e.message || e);
+  }
   renderApps();
 }
 function renderApps() {
@@ -247,7 +263,8 @@ async function loadElements() {
   renderElements();
 }
 function renderElements() {
-  const ul = $('#elements'), q = $('#el-q').value.trim().toLowerCase(), lock = guarded() || (S.mode === 'live' && (!S.udid || S.switching));
+  const unavailable = S.handoff || (!S.link && S.connectionIssue);
+  const ul = $('#elements'), q = $('#el-q').value.trim().toLowerCase(), lock = guarded() || (S.mode === 'live' && (!S.udid || unavailable || S.switching));
   const list = S.elements.map((e, i) => ({ ...e, i })).filter(e => !q || e.label.toLowerCase().includes(q) || e.type.toLowerCase().includes(q));
   $('#el-count').textContent = S.elState === 'ok' ? `${list.length} ${tr('个')}${S.mode === 'demo' ? tr(' · 演示数据') : ''}` : '';
   if (S.elState === 'loading') { ul.innerHTML = tr('<li class="sr-only">正在读取元素…</li>') + '<li class="skel-row no-tile" aria-hidden="true"><span class="skel-lines"><span class="skel l1"></span><span class="skel l2"></span></span></li>'.repeat(6); return; }

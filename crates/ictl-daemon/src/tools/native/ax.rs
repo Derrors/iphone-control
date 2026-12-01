@@ -70,7 +70,7 @@ impl Daemon {
             }
             g.ax_used = Some(Instant::now());
             if tunnel_timed_out(&r) {
-                drop_tunnel(g).await;
+                self.drop_tunnel(g).await;
                 if !std::mem::replace(&mut rebuilt, true) {
                     continue;
                 }
@@ -191,7 +191,7 @@ impl Daemon {
             }
             g.ax_used = Some(Instant::now());
             if tunnel_timed_out(&r) {
-                drop_tunnel(g).await;
+                self.drop_tunnel(g).await;
                 if !std::mem::replace(&mut rebuilt, true) {
                     continue;
                 }

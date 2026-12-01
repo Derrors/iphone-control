@@ -48,7 +48,9 @@ pub fn wants_alert_check(req: &Request) -> bool {
         | Request::SetupStep { .. }
         | Request::WdaForward { .. }
         | Request::PinCurrent { .. }
-        | Request::ListDevices
+        | Request::WifiList
+        | Request::Wifi { .. }
+        | Request::ListDevices { .. }
         | Request::AppLogs { .. }
         | Request::CrashReports { .. }
         | Request::WebTargets
@@ -95,7 +97,12 @@ pub(crate) fn elements_output_schema() -> Map<String, Value> {
 }
 
 pub(crate) fn with_element_data(mut result: CallToolResult, data: Option<protocol::Data>) -> CallToolResult {
-    if let Some(data @ (protocol::Data::Elements { .. } | protocol::Data::ScrollCollection { .. })) = data {
+    if let Some(
+        data @ (protocol::Data::Devices { .. }
+        | protocol::Data::Elements { .. }
+        | protocol::Data::ScrollCollection { .. }),
+    ) = data
+    {
         result.structured_content = serde_json::to_value(data).ok();
     }
     result
@@ -176,9 +183,8 @@ pub(crate) fn add_delivery_hint(message: &mut String, delivery: Delivery) {
     }
 }
 
-pub(crate) struct InputResult<'a> {
+pub(crate) struct InputResult {
     pub(crate) delivery: Delivery,
     pub(crate) stage: Option<FailureStage>,
     pub(crate) field: Option<&'static str>,
-    pub(crate) udid: Option<&'a str>,
 }

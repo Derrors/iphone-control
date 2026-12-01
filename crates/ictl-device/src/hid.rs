@@ -368,7 +368,7 @@ impl HidSession {
     }
 
     /// 停止屏幕媒体流。必须调用：直接丢掉的话手机端一直挂着这个会话（见 [`crate::Tunnel`]）
-    pub async fn close(mut self) {
+    pub async fn close(mut self) -> bool {
         if let Some((x, y)) = self.contact.take() {
             let _ = tokio::time::timeout(
                 Duration::from_millis(500),
@@ -377,8 +377,9 @@ impl HidSession {
             .await;
         }
         if let Some(s) = self.stream.take() {
-            s.stop().await;
+            return s.stop().await;
         }
+        false
     }
 }
 

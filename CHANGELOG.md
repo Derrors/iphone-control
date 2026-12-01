@@ -6,6 +6,12 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+### New
+
+- After enabling Wi-Fi control over USB, a paired iPhone on the iOS 27+ native backend can stay connected to the same MCP session when unplugged and switch back to USB when reconnected (#238).
+
+- Plugging USB back in during a wireless installation keeps the installation and live view running. The viewer retries H.264 when the phone becomes ready and refreshes the open Apps tab after a handoff (#238).
+
 ## [0.3.3] - 2026-11-29
 
 Several devices at once: give each device its own instance, so two agents can each drive their own phone without affecting each other.

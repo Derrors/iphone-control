@@ -180,21 +180,94 @@ impl Daemon {
         Ok(text)
     }
 
-    /// 旧版本那份不知道是哪台的密码：USB 上只接着一台、正好是要控制的这台、这台还没有自己的密码时，归到它名下。
-    /// 接着多台时不动它（也不用它）。上次归到这台时中断了的，不管接着几台都由这台接着做完（`Config::adopt_legacy_passcode`）
+    /// Only a single-instance host with a single known phone on USB can claim an unbound
+    /// passcode. A migration already staged for this UDID resumes even on a shared host.
     pub(crate) fn adopt_legacy_passcode(&self, g: &Inner) {
         let Some(d) = &g.device else { return };
-        // set aside for this device by an adoption cut short: it finishes, whatever else is connected
         let staged = self.cfg.legacy_passcode_staged_for(&d.udid);
-        let alone = matches!(&g.connected[..], [only] if only.udid == d.udid);
-        if !staged && !(alone && self.cfg.legacy_passcode_file().is_file()) {
-            return;
+        if !staged {
+            if !self.cfg.legacy_passcode_file().is_file() {
+                return;
+            }
+            let only_phone = g.connected.len() == 1 && d.is_endpoint(&g.connected[0]) && d.link() == Link::Usb;
+            // A grant can belong to a sleeping phone that is absent from today's endpoint list.
+            if !only_phone
+                || g.persisted.wifi_udids.iter().any(|u| !d.udid.eq_ignore_ascii_case(u))
+                || self.cfg.shared_with_others()
+            {
+                return;
+            }
         }
-        match self.cfg.adopt_legacy_passcode(&d.udid) {
-            // set for this device meanwhile: that one stays, and the old one isn't used while it has its own
+        match self.cfg.migrate_legacy_passcode(&d.udid, !staged) {
             Ok(false) => {}
-            Ok(true) => self.log.log(&ictl_l10n::log_trf!("旧的锁屏密码只有一份，USB 上只接着 {}，归到它名下", "There is a single passcode saved by an older version and only {} is on USB; assigning it to that device", d.udid)),
-            Err(e) => tracing::warn!("{}", ictl_l10n::log_trf!("把旧的锁屏密码归到 {} 名下失败：{e}", "Assigning the old passcode to {} failed: {e}", d.udid)),
+            Ok(true) => self.log.log(&ictl_l10n::log_trf!(
+                "已将旧版锁屏密码迁移到设备 {}",
+                "Migrated the legacy passcode to device {}",
+                d.udid
+            )),
+            Err(e) => tracing::warn!(
+                "{}",
+                ictl_l10n::log_trf!(
+                    "把旧的锁屏密码归到 {} 名下失败：{e}",
+                    "Assigning the old passcode to {} failed: {e}",
+                    d.udid
+                )
+            ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_unbound_passcode_waits_on_a_shared_host_but_staged_adoption_finishes() {
+        let (initial, dir) = super::super::tests::test_daemon("unbound-passcode");
+        let mut cfg = initial.cfg.clone();
+        cfg.registry = dir.join("registry");
+        let daemon = Daemon::new(cfg);
+        let mut g = daemon.inner.lock().await;
+        let usb = Endpoint { udid: "USB-PHONE".into(), device_id: 1, link: Link::Usb, network_address: None };
+        let wifi = Endpoint { udid: "WIFI-PHONE".into(), device_id: 2, link: Link::Wifi, network_address: None };
+        let staged_dir = daemon.cfg.ensure_passcodes_dir().unwrap();
+        let legacy = daemon.cfg.legacy_passcode_file();
+        std::fs::write(&legacy, "test-only").unwrap();
+        assert!(
+            !daemon.cfg.migrate_legacy_passcode(&usb.udid, false).unwrap(),
+            "a vanished staging file cannot claim the unbound file"
+        );
+        g.device = Some(Device::from_endpoint(&usb));
+        g.connected = vec![usb.clone(), wifi.clone()];
+        g.persisted.set_wifi(&wifi.udid, true);
+        daemon.adopt_legacy_passcode(&g);
+        assert!(legacy.exists() && !daemon.cfg.passcode_file_for(&usb.udid).exists());
+        g.connected.pop(); // The other phone sleeps and disappears from usbmuxd.
+        daemon.adopt_legacy_passcode(&g);
+        assert!(legacy.exists());
+
+        g.persisted.set_wifi(&wifi.udid, false);
+        let pending =
+            crate::instance::Pending { name: "other".into(), udid: wifi.udid.clone(), port: 8203, started: 1 };
+        std::fs::create_dir_all(&daemon.cfg.registry).unwrap();
+        std::fs::write(daemon.cfg.registry.join("other.pending"), serde_json::to_vec(&pending).unwrap()).unwrap();
+        daemon.adopt_legacy_passcode(&g);
+        assert!(legacy.exists());
+        std::fs::rename(&legacy, staged_dir.join(".legacy-for-WIFI-PHONE")).unwrap();
+        daemon.adopt_legacy_passcode(&g);
+        assert!(!daemon.cfg.passcode_file_for(&usb.udid).exists());
+
+        g.device = Some(Device::from_endpoint(&wifi));
+        g.connected.push(wifi.clone());
+        daemon.adopt_legacy_passcode(&g);
+        assert_eq!(std::fs::read(daemon.cfg.passcode_file_for(&wifi.udid)).unwrap(), b"test-only");
+        // On a single-instance host the original USB-only upgrade still succeeds.
+        std::fs::remove_file(daemon.cfg.registry.join("other.pending")).unwrap();
+        std::fs::write(&legacy, "single-device-test").unwrap();
+        g.device = Some(Device::from_endpoint(&usb));
+        g.connected = vec![usb.clone()];
+        daemon.adopt_legacy_passcode(&g);
+        assert_eq!(std::fs::read(daemon.cfg.passcode_file_for(&usb.udid)).unwrap(), b"single-device-test");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

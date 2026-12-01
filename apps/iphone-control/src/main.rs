@@ -146,8 +146,13 @@ enum Command {
         #[arg(long, value_name = "UDID")]
         device: Option<String>,
     },
-    #[command(about = ictl_l10n::tr!("列出 USB 上接着的设备，标出正在控制哪台", "List devices connected over USB and mark the one being controlled"))]
+    #[command(about = ictl_l10n::tr!("列出经 USB 或 Wi-Fi 连接的设备，标出正在控制哪台", "List devices connected over USB or Wi-Fi and mark the one being controlled"))]
     Devices,
+    #[command(about = ictl_l10n::tr!("查看或设置已配对设备的 Wi-Fi 控制", "List or configure Wi-Fi control for paired devices"))]
+    Wifi {
+        #[command(subcommand)]
+        action: Option<WifiAction>,
+    },
     #[command(about = ictl_l10n::tr!("改为控制另一台设备，重启后还记得；auto 改回自动选（正在控制的那台断开才换）", "Control another device, remembered across restarts; auto goes back to automatic (switches only when the controlled one disconnects)"))]
     Select {
         #[arg(help = ictl_l10n::tr!("UDID、设备名或 auto", "UDID, device name or auto"))]
@@ -239,6 +244,26 @@ enum ServiceAction {
         #[command(subcommand)]
         action: ViewerServiceAction,
     },
+}
+
+#[derive(Subcommand)]
+enum WifiAction {
+    #[command(about = ictl_l10n::tr!("经 USB 为这台设备打开 Wi-Fi 控制", "Enable Wi-Fi control for this device over USB"))]
+    On { udid: Option<String> },
+    #[command(about = ictl_l10n::tr!("关闭 Wi-Fi 控制（离线设备可用 UDID 指定）", "Disable Wi-Fi control (use the UDID for an offline device)"))]
+    Off { udid: Option<String> },
+    #[command(about = ictl_l10n::tr!("查看打开了 Wi-Fi 控制的设备和当前连接", "List enabled devices and their current connection"))]
+    List,
+}
+
+impl WifiAction {
+    fn request(action: Option<Self>) -> Request {
+        match action {
+            Some(Self::On { udid }) => Request::Wifi { udid, on: true },
+            Some(Self::Off { udid }) => Request::Wifi { udid, on: false },
+            Some(Self::List) | None => Request::WifiList,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -376,6 +401,7 @@ fn prints_and_exits(command: Option<&Command>) -> bool {
             Command::Status { .. }
                 | Command::Doctor
                 | Command::Devices
+                | Command::Wifi { .. }
                 | Command::McpConfig
                 | Command::Select { .. }
                 | Command::UnlockReset { .. }
@@ -489,7 +515,10 @@ async fn run(named: Option<String>) -> anyhow::Result<()> {
         Command::Doctor => print_text(&cli.socket, Request::Doctor).await,
         // a named instance's setup is its phone's: the guide's other parts (language, proxy, the background service,
         // MCP registration) are the default instance's, and its services are `instance add`'s
-        Command::Setup { .. } if named.is_some() => setup::device_setup(&cli).await,
+        Command::Setup { .. } if named.is_some() => {
+            let udid = setup::device_setup(&cli).await?;
+            guide::offer_wifi(&cli, udid).await
+        }
         Command::Setup { reconfigure } => guide::setup(&cli, reconfigure).await,
         Command::Service { action } => {
             refuse_for_named(named.as_deref(), "instance")?;
@@ -503,7 +532,8 @@ async fn run(named: Option<String>) -> anyhow::Result<()> {
         Command::Passcode { action } => passcode(&cli.data_dir, &cli.socket, action).await,
         // the daemon looks the device up among those connected when it gets the request, not from a snapshot here
         Command::UnlockReset { device } => print_text(&cli.socket, Request::UnlockResetDevice { udid: device }).await,
-        Command::Devices => print_text(&cli.socket, Request::ListDevices).await,
+        Command::Devices => print_text(&cli.socket, Request::ListDevices { links: true }).await,
+        Command::Wifi { action } => print_text(&cli.socket, WifiAction::request(action)).await,
         Command::Select { device } => print_text(&cli.socket, Request::SelectDevice { device }).await,
         Command::WdaBridge { port } => wda_bridge(&cli.socket, port).await,
         Command::Viewer { port, lan, lan_hosts, tls, tls_cert, tls_key, mcp, action } => {
@@ -721,6 +751,40 @@ mod tests {
         ] {
             assert!(!prints(args), "{args:?}");
         }
+    }
+
+    #[test]
+    fn wifi_cli_passes_the_target_to_the_daemon_even_when_offline() {
+        use super::{Cli, Command, WifiAction};
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            let cli = Cli::try_parse_from(std::iter::once("iphone-control").chain(args.iter().copied())).unwrap();
+            let Some(Command::Wifi { action }) = cli.command else { panic!("expected wifi") };
+            WifiAction::request(action)
+        };
+        for args in [&["wifi"][..], &["wifi", "list"]] {
+            assert!(matches!(parse(args), crate::Request::WifiList));
+        }
+        assert!(matches!(parse(&["wifi", "on"]), crate::Request::Wifi { on: true, udid: None }));
+        assert!(
+            matches!(parse(&["wifi","off","offline-id"]), crate::Request::Wifi { on: false, udid: Some(id) } if id == "offline-id")
+        );
+        assert!(Cli::try_parse_from(["iphone-control", "wifi", "off", "one", "two"]).is_err());
+    }
+
+    #[cfg(feature = "debug-cmds")]
+    #[test]
+    fn wifi_probe_requires_an_explicit_device_and_link_for_active_checks() {
+        use super::Cli;
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["iphone-control", "debug", "wifi"].into_iter().chain(args.iter().copied())).is_ok()
+        };
+        assert!(parse(&["--watch-secs", "10"]));
+        assert!(!parse(&["--link", "wifi"]));
+        assert!(!parse(&["--udid", "phone", "--device-mtu"]));
+        assert!(parse(&["--udid", "phone", "--link", "wifi", "--device-mtu", "--mount-ddi", "/tmp/restore"]));
+        assert!(!parse(&["--udid", "phone", "--link", "wifi", "--tap", "10"]));
     }
 
     #[test]

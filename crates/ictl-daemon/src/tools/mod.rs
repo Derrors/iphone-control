@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use ictl_device::{
-    AppInfo, Button, ClipboardRestore, DeviceError, HidSession, Rotation, ScreenSize, apps, hid::ascii_to_usage,
+    AppInfo, Button, ClipboardRestore, DeviceError, HidSession, Rotation, ScreenSize, Tunnel, apps, hid::ascii_to_usage,
 };
 use ictl_ui::{self as elements, TapPoint, Tree};
 use ictl_unlock::UnlockError;
@@ -21,7 +21,7 @@ use ictl_wda::client::SPRINGBOARD;
 use ictl_wda::http::DeviceTransport;
 use ictl_wda::{Launch, WdaClient, WdaError};
 
-use crate::core::{Daemon, Inner, Route, drop_tunnel, hid_supported, wda_down, wda_unavailable};
+use crate::core::{Daemon, Inner, Route, hid_supported, wda_down, wda_unavailable};
 use crate::error::Error;
 use crate::imaging::{self, fmt_g};
 use crate::notify::Event;
@@ -157,7 +157,7 @@ impl Daemon {
     /// whose orientation doesn't matter (it used to answer "landscape without a fresh WDA rotation… or turn it")
     async fn hid_touch_rotation(&self, g: &mut Inner) -> crate::error::Result<Rotation> {
         if !hid_supported(g.info.as_ref()) {
-            return Err(wda_down(&g.state, g.info.as_ref()).into());
+            return Err(wda_down(&g.state, g.state_reason, g.info.as_ref()).into());
         }
         // 原生控制：SpringBoard 直接给出四个方向（lockdown 服务，不用截图）
         if self.native(g)
@@ -194,7 +194,9 @@ impl Daemon {
         match self.route(g) {
             Route::Wda(w) => w.tap(x, y).await.map_err(Error::wda_input),
             Route::Native => Box::pin(self.native_tap(g, x, y)).await,
-            Route::Hid | Route::Unavailable => Err(Error::preflight(wda_down(&g.state, g.info.as_ref()))),
+            Route::Hid | Route::Unavailable => {
+                Err(Error::preflight(wda_down(&g.state, g.state_reason, g.info.as_ref())))
+            }
         }
     }
 
@@ -206,7 +208,7 @@ impl Daemon {
         match Box::pin(t.screenshot_png()).await {
             Ok(p) => Ok(p),
             Err(e) => {
-                drop_tunnel(g).await;
+                self.drop_tunnel(g).await;
                 Err(e.into())
             }
         }
@@ -226,29 +228,29 @@ impl Daemon {
     ) -> crate::error::Result<&'a mut HidSession> {
         // 低版本建隧道只会报 service not found：直接说清楚
         if !hid_supported(g.info.as_ref()) {
-            return Err(wda_down(&g.state, g.info.as_ref()).into());
+            return Err(wda_down(&g.state, g.state_reason, g.info.as_ref()).into());
         }
         let screen = self.screen(g).await?;
         let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         // HID 触摸按设备竖放的坐标归一化
         let screen = screen.portrait();
-        let t = self
+        let was_open = self
             .ensure_tunnel(g, &device)
             .await
-            .map_err(|e| ictl_l10n::trf!("HID 后备路线不可用：{e}", "HID fallback unavailable: {e}"))?;
-        let was_open = t.hid_open();
-        // boxed, as the screenshot above: opening the session is a large future
-        if let Err(e) = Box::pin(t.hid(screen, max_bitrate)).await {
-            drop_tunnel(g).await;
+            .map_err(|e| ictl_l10n::trf!("HID 后备路线不可用：{e}", "HID fallback unavailable: {e}"))?
+            .hid_open();
+        if !was_open {
+            // Media can already be running when opening the HID clients fails. Keep the marker
+            // through failures and daemon exits until the phone acknowledges a stop.
+            let udid = g.hid_orphans.keys().find(|u| u.eq_ignore_ascii_case(&device.udid)).unwrap_or(&device.udid);
+            g.hid_marker = crate::hidmark::mark(&self.cfg.hid_marker_dir(), udid);
+        }
+        let tunnel = g.tunnel.as_mut().expect("刚建好");
+        if let Err(e) = Box::pin(tunnel.hid(screen, max_bitrate)).await {
+            self.drop_tunnel(g).await;
             return Err(ictl_l10n::trf!("HID 后备路线不可用：{e}", "HID fallback unavailable: {e}").into());
         }
-        // a new session: marked until it closes properly, so a daemon that ends without closing it is noticed by the
-        // next one ([`crate::hidmark`])
-        if !was_open {
-            g.hid_marker = crate::hidmark::mark(&self.cfg.hid_marker_dir(), &device.udid);
-        }
-        // 第二次调用直接返回已开好的会话（这样写是为了绕开借用检查对条件返回的限制）
-        Ok(Box::pin(g.tunnel.as_mut().expect("刚建好").hid(screen, max_bitrate)).await?)
+        Ok(g.tunnel.as_mut().and_then(Tunnel::open_hid).expect("刚建好"))
     }
 
     async fn hid_do<F>(&self, g: &mut Inner, f: F) -> crate::error::Result<()>
@@ -265,7 +267,7 @@ impl Daemon {
             // 参数问题（例如不能输入的字符），连接没坏，不用重建
             Err(e @ DeviceError::InvalidInput(_)) => Err(Error::preflight(e)),
             Err(e) => {
-                drop_tunnel(g).await;
+                self.drop_tunnel(g).await;
                 Err(Error::action(
                     Delivery::Unknown,
                     FailureStage::Send,
@@ -309,8 +311,9 @@ impl Daemon {
             )
             .into(),
         };
-        match (current, &pinned) {
-            (None, Some(p)) => Some(ictl_l10n::trf!(
+        let waiting_wifi = g.missing.as_ref().filter(|m| m.link == ictl_device::Link::Wifi).map(|m| m.udid.as_str());
+        match (current, &pinned, waiting_wifi) {
+            (None, Some(p), _) => Some(ictl_l10n::trf!(
                 "设备: 选定的 {p} 没连接{}{how}",
                 "Device: the selected {p} is not connected{}{how}",
                 if others.is_empty() {
@@ -319,7 +322,12 @@ impl Daemon {
                     ictl_l10n::trf!(",接着的有 {}", ", connected are {}", others.join(ictl_l10n::tr!("、", ", ")))
                 }
             )),
-            (Some(_), _) if !others.is_empty() => {
+            (None, None, Some(u)) if !others.is_empty() => Some(ictl_l10n::trf!(
+                "设备: 仍在等待离线的 Wi-Fi 设备 {u},另外接着 {}{how}",
+                "Device: still holding for offline Wi-Fi device {u}; also connected {}{how}",
+                others.join(ictl_l10n::tr!("、", ", "))
+            )),
+            (Some(_), _, _) if !others.is_empty() => {
                 let me = g.info.as_ref().map(crate::core::device_label).unwrap_or_default();
                 let mode = if pinned.is_some() {
                     ictl_l10n::tr!("选定", "selected")
@@ -341,7 +349,24 @@ impl Daemon {
 
     /// The status for people and agents, and the same as data for programs (the control page)
     pub(crate) async fn status(&self, g: &mut Inner) -> (String, StatusData) {
-        let mut daemon_line = ictl_l10n::trf!("守护进程: {}", "Daemon: {}", g.state.describe());
+        let mut daemon_line = ictl_l10n::trf!("守护进程: {}", "Daemon: {}", self.state_describe(g));
+        if let Some(issue) = self.connection_issue(g) {
+            daemon_line.push_str(&format!(" · {issue}"));
+        }
+        if let Some(link) = g.handoff {
+            daemon_line.push_str(&ictl_l10n::trf!(" · 正在换到 {link}", " · Switching to {link}"));
+        }
+        // A sleeping Wi-Fi phone may retain its old WDA session during the grace period.
+        if g.waiting() || self.usb_route_invalidated(g) {
+            return (daemon_line, StatusData::default());
+        }
+        if let Some(d) = &g.device {
+            let links = g.links.get(&d.udid).map(Vec::as_slice).unwrap_or_default();
+            if d.link() == ictl_device::Link::Wifi || links.contains(&ictl_device::Link::Wifi) {
+                daemon_line.push_str(" · ");
+                daemon_line.push_str(crate::devices::link_label(d.link(), links));
+            }
+        }
         if let Some(l) = self.devices_line(g) {
             daemon_line = format!("{l}\n{daemon_line}");
         }
@@ -353,11 +378,12 @@ impl Daemon {
                     let (text, data) = Box::pin(self.native_status(g, &unlock)).await;
                     return (format!("{text}\n{daemon_line}"), data);
                 }
-                let text = format!("{}\n{daemon_line}", wda_down(&g.state, g.info.as_ref()));
+                let text = format!("{}\n{daemon_line}", wda_down(&g.state, g.state_reason, g.info.as_ref()));
                 return (text, StatusData { native: true, ..Default::default() });
             }
             Route::Hid | Route::Unavailable => {
-                let text = format!("{}\n{}\n{daemon_line}", wda_down(&g.state, g.info.as_ref()), needs_wda());
+                let text =
+                    format!("{}\n{}\n{daemon_line}", wda_down(&g.state, g.state_reason, g.info.as_ref()), needs_wda());
                 return (text, StatusData::default());
             }
         };
@@ -412,7 +438,7 @@ impl Daemon {
             Some(p) => (p, "WDA"),
             None => {
                 if !hid_supported(g.info.as_ref()) {
-                    return Err(wda_down(&g.state, g.info.as_ref()).into());
+                    return Err(wda_down(&g.state, g.state_reason, g.info.as_ref()).into());
                 }
                 // the picture comes from CoreDevice's screencaptureservice either way; driven natively that is the
                 // normal path, without it WDA is down and «HID» tells the agent so (taps say «via HID» too)

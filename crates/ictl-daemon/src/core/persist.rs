@@ -26,6 +26,10 @@ pub struct Persisted {
     /// 运行中选定要控制的设备（`iphone-control select`、`iphone_select_device`）；None 是自动选。
     /// 设了 `IPHONE_UDID` 时以它为准，这个不起作用
     pub selected_udid: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub wifi_udids: std::collections::BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub wifi_blocked: std::collections::BTreeSet<String>,
     /// 后台启动的 WDA：最近记下的那个后台启动的 WDA（哪台设备上的哪个进程）。只留给旧版本读
     /// （降级后它据此接上或结束这一个）；新版本看 [`Self::detached_wdas`]，经 [`Self::detached_for`] 等读写
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -139,8 +143,8 @@ impl Persisted {
             .or_else(|| self.detached_wda.as_ref().filter(|d| d.udid.eq_ignore_ascii_case(udid)).map(|d| d.pid))
     }
 
-    /// The background WDA on `udid` that may be attached to again: one this version launched, listening on the
-    /// phone's loopback only. Any other is launched anew, which ends it
+    /// The background WDA on `udid` that may be attached to again: one this version launched listening on loopback
+    /// only (`USE_IP=127.0.0.1`). Anything else is launched anew
     pub fn adoptable_for(&self, udid: &str) -> Option<u64> {
         let pid = self.detached_for(udid)?;
         self.loopback_wdas.iter().any(|(k, p)| k.eq_ignore_ascii_case(udid) && *p == pid).then_some(pid)
@@ -173,12 +177,9 @@ impl Persisted {
             .cloned()
             .unwrap_or_else(|| udid.to_owned());
         let last = Some(DetachedWda { udid: key.clone(), pid });
-        // this version launches and attaches to loopback-only WDAs alone: whatever is recorded now is one
-        let others = self.loopback_wdas.len();
-        self.loopback_wdas.retain(|k, _| !k.eq_ignore_ascii_case(udid) || *k == key);
-        let loopback_changed =
-            self.loopback_wdas.len() != others || self.loopback_wdas.insert(key.clone(), pid) != Some(pid);
-        let changed = loopback_changed || self.detached_wdas.get(&key) != Some(&pid) || self.detached_wda != last;
+        let changed = self.adoptable_for(udid) != Some(pid) || self.detached_wda != last;
+        self.loopback_wdas.retain(|k, _| !k.eq_ignore_ascii_case(udid));
+        self.loopback_wdas.insert(key.clone(), pid);
         self.detached_wdas.insert(key, pid);
         self.detached_wda = last;
         changed
@@ -198,6 +199,33 @@ impl Persisted {
             self.detached_wda = None;
         }
         before != (self.detached_wdas.len(), self.detached_wda.is_some())
+    }
+
+    /// Case-insensitive check for whether `udid` has Wi-Fi control enabled.
+    pub fn wifi_enabled(&self, udid: &str) -> bool {
+        self.wifi_udids.iter().any(|u| u.eq_ignore_ascii_case(udid))
+    }
+
+    /// Case-insensitive check for whether `udid` is blocked after a Wi-Fi identity mismatch.
+    pub fn wifi_is_blocked(&self, udid: &str) -> bool {
+        self.wifi_blocked.iter().any(|u| u.eq_ignore_ascii_case(udid))
+    }
+
+    pub(crate) fn set_wifi(&mut self, udid: &str, on: bool) {
+        self.wifi_udids.retain(|u| !u.eq_ignore_ascii_case(udid));
+        if on {
+            self.wifi_udids.insert(udid.to_owned());
+        }
+        self.wifi_blocked.retain(|u| !u.eq_ignore_ascii_case(udid));
+    }
+
+    pub(crate) fn block_wifi_udid(&mut self, udid: &str) -> bool {
+        if self.wifi_is_blocked(udid) {
+            return false;
+        }
+        let key =
+            self.wifi_udids.iter().find(|u| u.eq_ignore_ascii_case(udid)).cloned().unwrap_or_else(|| udid.to_owned());
+        self.wifi_blocked.insert(key)
     }
 
     /// 记下这次重签的结果：新字段，加上旧版本认的中文整句（这句照旧用 UTC，和旧版本写的一样）

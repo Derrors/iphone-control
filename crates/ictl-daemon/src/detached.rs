@@ -30,11 +30,6 @@ impl StoppedWda {
     }
 }
 
-/// Whether process `pid` in the phone's process list is WDA
-pub(crate) fn is_wda(procs: &[(u64, String)], pid: u64) -> bool {
-    procs.iter().any(|(p, path)| *p == pid && path.contains("WebDriverAgentRunner"))
-}
-
 /// What a stop must find to end process `pid` ([`stop`])
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Expect<'a> {
@@ -73,16 +68,58 @@ pub(crate) fn same_process(executable: Option<&str>, started: Option<&str>, rec_
     }
 }
 
+// A legacy PID can be recognized as the main executable of a WDA bundle installed on this phone.
+// Keep ambiguous records. New records match even fully custom bundles by executable and start time.
+fn identify_legacy_runner(pid: u64, current: &str, apps: &[ictl_device::apps::AppInfo]) -> Result<(), StoppedWda> {
+    fn device_path(path: &str) -> &std::path::Path {
+        let path = path.strip_prefix("file://").unwrap_or(path);
+        std::path::Path::new(path.strip_prefix("/private/").unwrap_or_else(|| path.trim_start_matches('/')))
+    }
+
+    let executable = device_path(current);
+    const STOCK_RUNNER: &str = "com.facebook.WebDriverAgentRunner.xctrunner";
+    if apps.iter().any(|app| {
+        // The signer appends the selected Apple team to the IPA's original bundle ID.
+        let id = app.bundle_id.as_str();
+        let stock = id == STOCK_RUNNER
+            || id.rsplit_once('.').is_some_and(|(base, team)| {
+                base == STOCK_RUNNER && team.len() == 10 && team.bytes().all(|b| b.is_ascii_alphanumeric())
+            });
+        stock
+            && !app.path.is_empty()
+            && !app.executable.is_empty()
+            && executable.parent() == Some(device_path(&app.path))
+            && executable.file_name() == Some(app.executable.as_ref())
+    }) {
+        return Ok(());
+    }
+    Err(StoppedWda::Failed(
+        pid,
+        ictl_l10n::tr!(
+            "旧记录只有进程号，无法确认这台设备上的 WDA，已保留清理记录",
+            "The legacy record contains only a PID. Could not identify WDA on this device. Kept its cleanup record"
+        )
+        .to_owned(),
+    ))
+}
+
 /// Ends the WDA launched in the background earlier (`pid`, as `expect` says it must be) if it still runs: SIGKILL
 /// through AppService (DVT's `kill_app` leaves WDA running), then waits up to 2 s for it to leave the process list.
 /// Another process with that pid, even of the same app, is left alone
-pub(crate) async fn stop(t: &mut Tunnel, pid: u64, expect: Expect<'_>) -> StoppedWda {
+pub(crate) async fn stop(device: &ictl_device::Device, t: &mut Tunnel, pid: u64, expect: Expect<'_>) -> StoppedWda {
     let procs = match t.processes().await {
         Ok(p) => p,
         Err(e) => return StoppedWda::Failed(pid, e.to_string()),
     };
-    if !is_wda(&procs, pid) {
-        return StoppedWda::NotRunning(pid);
+    let Some(current) = executable_of(&procs, pid) else { return StoppedWda::NotRunning(pid) };
+    if matches!(expect, Expect::Legacy) {
+        let apps = match device.list_apps(false).await {
+            Ok(apps) => apps,
+            Err(e) => return StoppedWda::Failed(pid, e.to_string()),
+        };
+        if let Err(outcome) = identify_legacy_runner(pid, &current, &apps) {
+            return outcome;
+        }
     }
     if let Expect::Created { executable, started } = expect {
         let (Some(executable), Some(started)) = (executable, started) else {
@@ -96,7 +133,7 @@ pub(crate) async fn stop(t: &mut Tunnel, pid: u64, expect: Expect<'_>) -> Stoppe
             Ok(s) => s.get(&pid).cloned(),
             Err(e) => return StoppedWda::Failed(pid, e.to_string()),
         };
-        match same_process(executable_of(&procs, pid).as_deref(), now.as_deref(), executable, started) {
+        match same_process(Some(&current), now.as_deref(), executable, started) {
             Same::Yes => {}
             // that pid is another process now (the phone restarted, the app launched again)
             Same::Other => return StoppedWda::NotRunning(pid),
@@ -116,7 +153,7 @@ pub(crate) async fn stop(t: &mut Tunnel, pid: u64, expect: Expect<'_>) -> Stoppe
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        if t.processes().await.is_ok_and(|p| !is_wda(&p, pid)) {
+        if t.processes().await.is_ok_and(|p| executable_of(&p, pid).as_deref() != Some(current.as_str())) {
             return StoppedWda::Ended(pid);
         }
         if Instant::now() >= deadline {
@@ -165,15 +202,22 @@ pub async fn end_recorded(cfg: &Config) -> Vec<(String, StoppedWda)> {
     // an older version's record (state.json) only for a device with no shared record at all, readable or not: one
     // there, of any instance, says what runs on the device now (another instance may have taken its WDA over)
     let any = adopt::devices_recorded(&dir);
-    for (udid, pid) in Persisted::load(&path).detached_all() {
-        if !any.iter().any(|u| u.eq_ignore_ascii_case(&udid)) {
-            recorded.push(Recorded { udid, pid, exe: None, started: None, shared: None });
+    let state = Persisted::load(&path);
+    if cfg.instance.is_none() {
+        for (udid, pid) in state.detached_all() {
+            if !any.iter().any(|u| u.eq_ignore_ascii_case(&udid)) {
+                recorded.push(Recorded { udid, pid, exe: None, started: None, shared: None });
+            }
         }
     }
     if recorded.is_empty() {
         return Vec::new();
     }
-    let connected = ictl_device::list_devices().await.unwrap_or_default();
+    let (connected, _) = crate::devices::merge_endpoints(
+        ictl_device::list_endpoints().await.unwrap_or_default(),
+        &state.wifi_udids,
+        &state.wifi_blocked,
+    );
     // an update or a re-sign holding the phones: leave them to the daemon
     let _lease = match crate::maintenance::shared() {
         Ok(l) => l,
@@ -185,7 +229,7 @@ pub async fn end_recorded(cfg: &Config) -> Vec<(String, StoppedWda)> {
     };
     let mut out = Vec::new();
     for Recorded { udid, pid, exe, started, shared } in recorded {
-        let Some(usb) = connected.iter().find(|d| d.udid.eq_ignore_ascii_case(&udid)) else {
+        let Some(endpoint) = connected.iter().find(|d| d.udid.eq_ignore_ascii_case(&udid)) else {
             out.push((udid, StoppedWda::Failed(pid, ictl_l10n::tr!("没接着", "not connected").to_string())));
             continue;
         };
@@ -237,15 +281,24 @@ pub async fn end_recorded(cfg: &Config) -> Vec<(String, StoppedWda)> {
             out.push((udid, StoppedWda::Failed(pid, why.to_string())));
             continue;
         }
-        let s = match ictl_device::Device::from_usb(usb).open_tunnel().await {
+        let device = ictl_device::Device::from_endpoint(endpoint);
+        let s = match device.open_tunnel().await {
             Ok(mut t) => {
                 let expect = match &shared {
                     Some(_) => Expect::Created { executable: exe.as_deref(), started: started.as_deref() },
                     None => Expect::Legacy,
                 };
-                let s = stop(&mut t, pid, expect).await;
+                let s = stop(&device, &mut t, pid, expect).await;
                 t.close().await;
                 s
+            }
+            Err(_) if device.identity_failed() => {
+                // The daemon is stopped. Record the failed pin before releasing this device's lease.
+                let mut state = Persisted::load(&path);
+                if state.wifi_enabled(&udid) && state.block_wifi_udid(&udid) {
+                    state.save(&path);
+                }
+                StoppedWda::Failed(pid, crate::wifi::identity_message().into())
             }
             Err(e) => StoppedWda::Failed(pid, e.to_string()),
         };
@@ -297,13 +350,33 @@ mod tests {
     }
 
     #[test]
-    fn only_the_wda_runner_with_that_pid_is_wda() {
-        let procs = vec![
-            (10, "/private/var/containers/Bundle/Application/X/WebDriverAgentRunner-Runner.app/WebDriverAgentRunner-Runner".into()),
-            (11, "/Applications/MobileSafari.app/MobileSafari".into()),
-        ];
-        assert!(is_wda(&procs, 10));
-        assert!(!is_wda(&procs, 11), "another app");
-        assert!(!is_wda(&procs, 12), "gone");
+    fn legacy_cleanup_keeps_an_unidentified_live_pid_on_its_own_device() {
+        let standard = "/A/WebDriverAgentRunner-Runner.app/WebDriverAgentRunner-Runner";
+        let custom = "/B/Custom.app/CustomRunner";
+        // Both phones report PID 17. A recognized runner on one says nothing about the other.
+        let app = ictl_device::apps::AppInfo {
+            bundle_id: "com.facebook.WebDriverAgentRunner.xctrunner.ABCDE12345".into(),
+            path: "/A/WebDriverAgentRunner-Runner.app".into(),
+            executable: "WebDriverAgentRunner-Runner".into(),
+            name: "Runner".into(),
+            schemes: vec![],
+        };
+        let custom_name = ictl_device::apps::AppInfo {
+            path: "/private/B/Custom.app".into(),
+            executable: "CustomRunner".into(),
+            ..app.clone()
+        };
+        assert_eq!(identify_legacy_runner(17, standard, &[app]), Ok(()));
+        assert_eq!(identify_legacy_runner(17, custom, &[custom_name]), Ok(()));
+        assert!(!identify_legacy_runner(17, standard, &[]).unwrap_err().gone());
+        assert!(!identify_legacy_runner(17, custom, &[]).unwrap_err().gone());
+    }
+
+    #[test]
+    fn custom_usb_runner_keeps_its_process_identity() {
+        let path = "/private/var/containers/Bundle/Application/X/Custom.app/AutomationHost";
+        let procs = vec![(17, path.into())];
+        assert_eq!(same_process(executable_of(&procs, 17).as_deref(), Some("1"), path, "1"), Same::Yes);
+        assert_eq!(same_process(executable_of(&procs, 17).as_deref(), Some("2"), path, "1"), Same::Other);
     }
 }

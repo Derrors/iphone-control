@@ -31,6 +31,7 @@ Object.assign(EN, {
 });
 Object.assign(EN, {'版本详情':'Details','复制升级命令':'Copy upgrade command','关闭版本信息':'Close version information','关于与更新':'About & updates','完成':'Done','检查更新':'Check for updates','检查中…':'Checking…','发行说明':'Release notes','升级命令':'Upgrade command','复制命令':'Copy command','已复制':'Copied','请选中命令并手动复制。':'Select the command and copy it manually.'});
 /* 中文原文 → 当前语言 */
+Object.assign(EN, { '正在换到 Wi-Fi':'Switching to Wi-Fi', '正在换到 USB':'Switching to USB', 'USB（Wi-Fi 也可用）':'USB (Wi-Fi also available)', '经 Wi-Fi':'via Wi-Fi' });
 Object.assign(EN, { '画面已连接 · 等待屏幕尺寸和方向，仅可观看':'Picture connected · waiting for screen dimensions and orientation (view only)', '没有收到设备画面，3 秒后自动重试。':'No picture received. Retrying in 3 seconds.' });
 Object.assign(EN, {
   '设置': 'Settings', '界面语言': 'Language', '没有可用的 AI': 'No AI available'
@@ -69,7 +70,7 @@ language.addEventListener('change', () => {
  *                                 → { ok, message }
  *
  * 设备面板：
- *   GET  /api/daemon              → { state, state_text, last_error?, device: { name, model, ios, udid }, auto_unlock, devices, fixed, auto }  // 设备列表同 /api/devices
+ *   GET  /api/daemon              → { state, state_reason?, state_text, last_error?, device: { name, model, ios, udid }, auto_unlock, devices, fixed, auto }  // 设备列表同 /api/devices
  *   GET  /api/status              → { wda_ready, locked, foreground, foreground_id, width, height, route: "wda"|"hid"|"none" }
  *   GET  /api/devices             → { devices: [{ udid, name, model, ios, controlled }], fixed, auto }
  *   POST /api/select              { device } // UDID、设备名或 "auto"

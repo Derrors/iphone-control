@@ -54,10 +54,13 @@ impl Daemon {
                 _ => return,
             }
         };
-        {
+        let endpoint = {
             let mut g = self.inner.lock().await;
             // 查证书期间切到了别的设备，或用户已经在重签了
-            if g.device.as_ref().map(|d| d.udid.as_str()) != Some(udid.as_str()) || g.resigning {
+            if !self.can_auto_resign(&g)
+                || g.device.as_ref().map(|d| d.udid.as_str()) != Some(udid.as_str())
+                || g.resigning
+            {
                 return;
             }
             self.log.log(&ictl_l10n::log_trf!(
@@ -74,8 +77,9 @@ impl Daemon {
                 },
             );
             self.publish(&g);
-        }
-        if let Err(e) = self.resign_now(true, Some(&udid)).await {
+            self.endpoint_id()
+        };
+        if let Err(e) = self.resign_now(true, Some(&udid), Some(&endpoint)).await {
             let mut g = self.inner.lock().await;
             self.notify(&mut g, Event::ResignFailed(e.to_string()));
         }
@@ -219,11 +223,22 @@ impl Daemon {
         self: &Arc<Self>,
         force: bool,
         expect: Option<&str>,
+        endpoint: Option<&str>,
     ) -> crate::error::Result<String> {
         let maintenance = crate::maintenance::shared()?;
         let (device, name, pass) = {
             let mut g = self.inner.lock().await;
             let g = &mut *g;
+            // A scheduled check may have queued on USB and resumed after an unplug or a device switch.
+            if !force && !self.can_auto_resign(g) {
+                return Ok(ictl_l10n::tr!("无需自动重签", "No automatic re-sign needed").into());
+            }
+            self.gate.check_open()?;
+            self.route_valid(g)?;
+            self.check_endpoint(g, endpoint)?;
+            if g.missing.is_some() || g.device.as_ref().is_some_and(ictl_device::Device::identity_failed) {
+                return Err(ictl_l10n::tr!("设备连接尚未就绪", "The device connection is not ready").into());
+            }
             // 看这台手机上装的那份，不看最近一次签名：给别的手机签过之后，这台装的还是更早签的、更早到期
             if !force && g.persisted.wda_bundle.is_some() {
                 self.refresh_device_profile(g).await;
@@ -273,12 +288,14 @@ impl Daemon {
             self.log.log(ictl_l10n::log_tr!("开始重签", "Re-signing started"));
             (device, name, pass)
         };
+        let resign_device = device.clone();
+        let resign_timeout =
+            if device.link() == ictl_device::Link::Wifi { Duration::from_secs(30 * 60) } else { RESIGN_TIMEOUT };
         let signed_udid = device.udid.clone();
         let account = self.account();
-        let (wda_dir, unsigned, signed_path) =
-            (self.cfg.wda_dir(), self.cfg.wda_unsigned.clone(), self.cfg.wda_signed());
-        let fetch = self.cfg.wda_unsigned_is_cache() && !unsigned.is_file();
-        if fetch {
+        let (wda_dir, signed_path) = (self.cfg.wda_dir(), self.cfg.wda_signed());
+        let (unsigned, use_cache) = self.cfg.unsigned_wda_source();
+        if use_cache && !unsigned.is_file() {
             self.log.log(&ictl_l10n::log_trf!(
                 "还没有未签名的 WDA 包，先下载 {}",
                 "No unsigned WDA package yet, downloading {} first",
@@ -293,8 +310,8 @@ impl Daemon {
         let joined = tokio::task::spawn_blocking(move || {
             let held = (maintenance, pass);
             let r = tokio::runtime::Handle::current()
-                .block_on(tokio::time::timeout(RESIGN_TIMEOUT, async move {
-                    if fetch {
+                .block_on(tokio::time::timeout(resign_timeout, async move {
+                    if use_cache {
                         crate::wda_pkg::ensure(&unsigned).await?;
                     }
                     let session = account.session().await.map_err(|e| ictl_l10n::Text::of(&e))?;
@@ -316,7 +333,7 @@ impl Daemon {
                     Err(ictl_l10n::textf!(
                         "{} 分钟内没有完成(苹果服务器或安装卡住)",
                         "not finished within {} minutes (Apple's servers or the install got stuck)",
-                        RESIGN_TIMEOUT.as_secs() / 60
+                        resign_timeout.as_secs() / 60
                     ))
                 });
             (r, held)
@@ -329,11 +346,13 @@ impl Daemon {
             }
         };
         // the device signed for is still the one this instance holds (no switch, no other lease since)
-        let current = pass.as_ref().is_some_and(|p| p.current());
-
         let mut g = self.inner.lock().await;
+        let current = pass.as_ref().is_some_and(|p| p.same_lease());
         let g = &mut *g;
         g.resigning = false;
+        if resign_device.identity_failed() {
+            self.maybe_block_identity(g).await;
+        }
         let r = match r {
             Ok(s) => {
                 if s.new_certificate {
@@ -353,10 +372,11 @@ impl Daemon {
                 // 刚用它签成功，本机的证书肯定在团队里
                 g.own_cert = Some((Instant::now(), true));
                 let exp = s.profile.expires.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+                self.forget_detached_for(g, &signed_udid);
                 g.persisted.record_resign(now_secs(), None);
                 // what was signed describes that device: written only while it is still the one held (the lease of
                 // then); otherwise the device controlled now keeps its own, and the next check looks at it again
-                let here = current && g.device.as_ref().is_some_and(|d| d.udid == signed_udid);
+                let here = current && g.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&signed_udid));
                 if here {
                     g.persisted.team_id = Some(s.team_id);
                     g.persisted.wda_bundle = Some(s.bundle_id);
@@ -370,8 +390,6 @@ impl Daemon {
                 g.persisted.save(&self.cfg.state_file());
                 // 新包装上后旧的 runner 会失效，下一轮巡检重新拉起。签名期间切到了别的设备就不动它的会话
                 if here {
-                    // 装新包时旧的后台 WDA 已被结束：忘掉它（进程号可能被别的进程用上），巡检马上重新拉起
-                    self.forget_detached_here(g);
                     self.drop_session(g).await;
                     self.refresh_device_profile(g).await;
                     g.backoff.reset();

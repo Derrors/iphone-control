@@ -142,7 +142,8 @@ async fn setup_inner(cli: &Cli, reconfigure: bool) -> anyhow::Result<()> {
         }
         5 => {
             daemon(cli, false).await?;
-            crate::device_setup(cli).await?;
+            let udid = crate::device_setup(cli).await?;
+            offer_wifi(cli, udid).await?;
         }
         6 => {
             daemon(cli, false).await?;
@@ -179,7 +180,7 @@ async fn full_with(cli: &Cli, force: bool) -> anyhow::Result<()> {
     daemon(cli, changed).await?;
 
     heading("手机", "Phone");
-    crate::device_setup(cli).await?;
+    let udid = crate::device_setup(cli).await?;
 
     heading("自动解锁（可选）", "Auto-unlock (optional)");
     passcode(cli, force).await?;
@@ -191,6 +192,7 @@ async fn full_with(cli: &Cli, force: bool) -> anyhow::Result<()> {
     register_mcp(cli, force)?;
 
     mark_done()?;
+    offer_wifi(cli, udid).await?;
     heading("完成", "All set");
     println!(
         "{}",
@@ -207,6 +209,47 @@ async fn full_with(cli: &Cli, force: bool) -> anyhow::Result<()> {
         )
     );
     Ok(())
+}
+
+pub(crate) async fn offer_wifi(cli: &Cli, udid: String) -> anyhow::Result<()> {
+    match configure_optional_wifi(cli, &udid).await {
+        Err(e) if !e.is::<terminal::Cancelled>() => {
+            eprintln!(
+                "{}",
+                ictl_l10n::trf!(
+                    "Wi-Fi 设置未完成：{e}。稍后可用 USB 接回手机，运行 iphone-control wifi on {udid}。",
+                    "Wi-Fi setup was not completed: {e}. Reconnect USB and run iphone-control wifi on {udid} to retry."
+                )
+            );
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+async fn configure_optional_wifi(cli: &Cli, udid: &str) -> anyhow::Result<()> {
+    let snapshot = crate::client::snapshot(&cli.socket).await?;
+    if !should_offer_wifi(&snapshot, udid) {
+        return Ok(());
+    }
+    if ask_yes(
+        ictl_l10n::tr!("拔线后也想通过 Wi-Fi 控制这台设备吗？", "Control this device over Wi-Fi after unplugging it?"),
+        false,
+    )? {
+        crate::client::print_text(
+            &cli.socket,
+            ictl_daemon::protocol::Request::Wifi { udid: Some(udid.to_owned()), on: true },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn should_offer_wifi(snapshot: &ictl_daemon::core::Snapshot, udid: &str) -> bool {
+    snapshot.native
+        && snapshot.link == Some(ictl_device::Link::Usb)
+        && snapshot.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(udid))
+        && !snapshot.persisted.wifi_enabled(udid)
 }
 
 /// Already set up: make sure the daemon runs, then show where things stand
@@ -641,5 +684,39 @@ fn registered(backend: crate::agent::Backend) -> bool {
             std::fs::read_to_string(dir.join("config.toml"))
                 .is_ok_and(|t| t.lines().any(|l| l.trim() == "[mcp_servers.iphone]"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn wifi_prompt_is_for_the_native_usb_target_only() {
+        let mut snap: ictl_daemon::core::Snapshot = serde_json::from_value(serde_json::json!({
+            "state":{"state":"ready"}, "device":{"udid":"A","name":"","product_type":"","product_version":"27.0"},
+            "link":"usb", "native":true, "persisted":{}, "auto_unlock":false, "unlock_disabled":false,
+            "notify_configured":false, "log_tail":[]
+        }))
+        .unwrap();
+        assert!(should_offer_wifi(&snap, "a"));
+        assert!(!should_offer_wifi(&snap, "B"));
+        snap.native = false;
+        assert!(!should_offer_wifi(&snap, "A"));
+        snap.native = true;
+        snap.link = Some(ictl_device::Link::Wifi);
+        assert!(!should_offer_wifi(&snap, "A"));
+        snap.link = Some(ictl_device::Link::Usb);
+        snap.persisted.wifi_udids.insert("A".into());
+        assert!(!should_offer_wifi(&snap, "A"));
+    }
+
+    #[tokio::test]
+    async fn optional_wifi_failure_allows_setup_to_finish() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("absent.sock");
+        let cli = Cli::parse_from(["iphone-control", "--socket", socket.to_str().unwrap(), "setup"]);
+        offer_wifi(&cli, "test-phone".to_owned()).await.unwrap();
     }
 }

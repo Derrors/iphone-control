@@ -36,6 +36,13 @@ Object.assign(EN, { '画面已连接 · 等待屏幕尺寸和方向，仅可观�
 Object.assign(EN, {
   '设置': 'Settings', '界面语言': 'Language', '没有可用的 AI': 'No AI available'
 });
+Object.assign(EN, {
+  '你补充：': 'You added: ', '等 AI 下一步时送达': 'Reaches the AI at its next step', '已送达 AI': 'Delivered to the AI',
+  '没送到：任务已结束': 'Not delivered: the task ended', '发给 AI': 'Send to the AI',
+  '补充给 AI：它下一步时会看到，例如「用第二个账号」': 'Tell the AI: it sees this at its next step, e.g. “use the second account”',
+  '已发给 AI，它下一步时会看到': 'Sent; the AI sees it at its next step', '没发出去：': 'Not sent: ',
+  '一条最多 2000 个字': 'At most 2000 characters', '还在连接这个任务，稍等一下再发': 'Still connecting to this task; send in a moment'
+});
 function tr(zh) { return LANG === 'en' ? (EN[zh] ?? zh) : zh; }
 /* 静态标记里的文字和提示（aria-label、title、placeholder、alt）开始时译一次 */
 (function translateStatic() {
@@ -92,6 +99,7 @@ language.addEventListener('change', () => {
  *        done    { ok, stopped?, outcome, summary }   outcome：completed|failed|cancelled|rejected|abandoned|interrupted
  *   POST /api/agent/tasks/{id}/pause | resume | takeover | handback | stop
  *   POST /api/agent/tasks/{id}/confirm    { step, approve }
+ *   POST /api/agent/tasks/{id}/say        { text }   给进行中的任务补一句话；事件 note { id, text?, by?, status: pending|delivered|undelivered }
  * 任务在守护进程里（docs/task-control.md）：任务进行中（没有接管时）守护进程拒绝别人的操作，结果里说明原因。
  *
  * 所有 POST 要求同源 Origin + JSON。打不开 /api/info 时（例如直接打开这个文件）进入演示模式，所有数据都在本地模拟。

@@ -272,6 +272,9 @@ body.resizing .stage, body.resizing iframe { pointer-events: none; }
 .step-thought { font-size: var(--fs-sm); line-height: 1.5; color: var(--text); overflow-wrap: anywhere; }
 .step-result { font-size: var(--fs-sm); color: var(--muted); overflow-wrap: anywhere; }
 .step-result.err { color: var(--danger-text); }
+.step-note .step-thought { white-space: pre-wrap; }
+.note-who { font-weight: 600; margin-right: 4px; }
+.step-result.note-undelivered { color: var(--danger-text); }
 .confirm { display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-4); border-radius: var(--r-lg); background: var(--warn-soft); box-shadow: inset 0 0 0 1px var(--warn-line); margin-top: var(--sp-1); }
 .confirm-title { display: flex; align-items: center; gap: var(--sp-2); font-weight: 600; color: var(--warn-text); --od-icon-size: 18px; }
 .confirm-detail { overflow-wrap: anywhere; color: var(--text); }

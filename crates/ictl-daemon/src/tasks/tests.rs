@@ -73,7 +73,7 @@ async fn others_may_look_but_not_act_until_the_user_takes_over() {
     let select = Request::SelectDevice { device: "auto".into() };
     assert!(admit(&ts, &select, None).await.is_err());
 
-    t.control("takeover", None, false, None).unwrap();
+    t.control("takeover", None, false, None, None).unwrap();
     assert!(matches!(admit(&ts, &tap(), None).await, Ok((Admission::Supervisor(_), _))));
     assert!(admit(&ts, &select, None).await.is_err(), "not even while taken over");
 }
@@ -106,12 +106,12 @@ async fn only_the_user_can_revoke_wifi_while_a_task_runs() {
 async fn a_paused_task_holds_its_requests_until_resumed() {
     let ts = Arc::new(tasks());
     let t = open(&ts);
-    t.control("pause", None, false, None).unwrap();
+    t.control("pause", None, false, None, None).unwrap();
     let (ts2, token) = (ts.clone(), t.token.clone());
     let held = tokio::spawn(async move { admit(&ts2, &tap(), Some(&token)).await.map(|(_, w)| w) });
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!held.is_finished());
-    t.control("resume", None, false, None).unwrap();
+    t.control("resume", None, false, None, None).unwrap();
     assert!(matches!(held.await.unwrap(), Ok(true)), "let through, and it says it waited");
 }
 
@@ -119,7 +119,7 @@ async fn a_paused_task_holds_its_requests_until_resumed() {
 async fn a_held_request_whose_caller_left_is_dropped() {
     let ts = tasks();
     let t = open(&ts);
-    t.control("pause", None, false, None).unwrap();
+    t.control("pause", None, false, None, None).unwrap();
     let (tx, rx) = oneshot::channel();
     tx.send(()).unwrap();
     let r = ts.admit(&tap(), Some(&t.token), &mut None, &mut Some(rx)).await;
@@ -133,7 +133,7 @@ async fn getting_ready_for_a_touch_is_not_acting() {
     let ts = tasks();
     let t = open(&ts);
     let prepare = Request::Touch { phase: TouchPhase::Prepare, x: 0.0, y: 0.0 };
-    t.control("takeover", None, false, None).unwrap();
+    t.control("takeover", None, false, None, None).unwrap();
     assert!(matches!(admit(&ts, &prepare, None).await, Ok((Admission::Free, _))));
     assert!(matches!(admit(&ts, &tap(), None).await, Ok((Admission::Supervisor(_), _))), "a tap is acting");
     assert!(!prepare.is_device_action());
@@ -144,9 +144,9 @@ async fn getting_ready_for_a_touch_is_not_acting() {
 async fn after_someone_else_acted_the_agent_looks_before_acting() {
     let ts = tasks();
     let t = open(&ts);
-    t.control("takeover", None, false, None).unwrap();
+    t.control("takeover", None, false, None, None).unwrap();
     assert!(admit(&ts, &tap(), None).await.is_ok());
-    t.control("handback", None, false, None).unwrap();
+    t.control("handback", None, false, None, None).unwrap();
     assert!(message(admit(&ts, &tap(), Some(&t.token)).await).contains("重新看"));
     assert!(admit(&ts, &tap(), Some(&t.token)).await.is_err(), "until it has looked, not just once");
     assert!(admit(&ts, &Request::Status, Some(&t.token)).await.is_ok(), "status isn't acting");
@@ -164,13 +164,13 @@ async fn an_admitted_request_is_checked_again_once_it_has_its_lock() {
     let t = open(&ts);
     let (agent, _) = admit(&ts, &tap(), Some(&t.token)).await.unwrap();
     assert!(matches!(ts.still(&agent, &tap()), Still::Admitted));
-    t.control("pause", None, false, None).unwrap();
+    t.control("pause", None, false, None, None).unwrap();
     assert!(matches!(ts.still(&agent, &tap()), Still::Wait(_)), "waits for the task to run again");
-    t.control("takeover", None, false, None).unwrap();
+    t.control("takeover", None, false, None, None).unwrap();
     assert!(matches!(ts.still(&agent, &tap()), Still::Wait(_)));
     let (user, _) = admit(&ts, &tap(), None).await.unwrap();
     assert!(matches!(user, Admission::Supervisor(_)));
-    t.control("handback", None, false, None).unwrap();
+    t.control("handback", None, false, None, None).unwrap();
     assert!(matches!(ts.still(&user, &tap()), Still::Refused(_)), "the user's tap after handing back");
     assert!(matches!(ts.still(&agent, &tap()), Still::Refused(_)), "the agent looks first");
     let shot = Request::Screenshot { region: None };
@@ -195,6 +195,7 @@ async fn the_agent_cant_control_its_own_task() {
         approve: false,
         by: Some("cli".into()),
         for_pid,
+        text: None,
     };
     let refused = |r: Option<Response>| matches!(r, Some(Response::Error { .. }));
     let pause = |token: Option<&'static str>, peer: Option<u32>, for_pid: Option<u32>| {
@@ -242,7 +243,7 @@ async fn a_task_s_token_is_checked_while_it_is_active() {
     assert!(matches!(check(Some(t.token.clone())).await, Response::Text { text, .. } if text == t.id));
     assert!(matches!(check(Some("nobody's".into())).await, Response::Error { .. }));
     assert!(matches!(check(None).await, Response::Error { .. }));
-    t.control("stop", None, false, None).unwrap();
+    t.control("stop", None, false, None, None).unwrap();
     assert!(matches!(check(Some(t.token.clone())).await, Response::Error { .. }), "ended");
 }
 
@@ -250,11 +251,11 @@ async fn a_task_s_token_is_checked_while_it_is_active() {
 async fn an_ended_or_unknown_token_is_refused_for_everything() {
     let ts = Arc::new(tasks());
     let t = open(&ts);
-    t.control("pause", None, false, None).unwrap();
+    t.control("pause", None, false, None, None).unwrap();
     let (ts2, token) = (ts.clone(), t.token.clone());
     let held = tokio::spawn(async move { admit(&ts2, &Request::Status, Some(&token)).await.map(|_| ()) });
     tokio::time::sleep(Duration::from_millis(20)).await;
-    t.control("stop", None, false, None).unwrap();
+    t.control("stop", None, false, None, None).unwrap();
     assert!(held.await.unwrap().is_err(), "a held request is released with a refusal");
     assert!(message(admit(&ts, &Request::Status, Some(&t.token)).await).contains("结束"));
     assert!(message(admit(&ts, &Request::Status, Some("nobody")).await).contains("结束"));
@@ -277,8 +278,8 @@ async fn a_rejected_confirmation_ends_the_task_as_rejected() {
     });
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(t.info().state, "waiting");
-    assert!(t.control("confirm", Some(99), false, None).is_err(), "another step");
-    t.control("confirm", Some(1), false, None).unwrap();
+    assert!(t.control("confirm", Some(99), false, None, None).is_err(), "another step");
+    t.control("confirm", Some(1), false, None, None).unwrap();
     assert!(matches!(waiting.await.unwrap(), Response::Error { message, .. } if message.contains("拒绝")));
     assert_eq!(t.info().state, "running");
     t.finish(true, "done");
@@ -298,18 +299,18 @@ fn ask(ts: &Arc<Tasks>, t: &Task) -> tokio::task::JoinHandle<Response> {
 async fn a_question_waits_while_the_user_paused_or_took_over() {
     let ts = Arc::new(tasks());
     let t = open(&ts);
-    t.control("pause", None, false, None).unwrap();
+    t.control("pause", None, false, None, None).unwrap();
     let asked = ask(&ts, &t);
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(t.info().state, "paused");
-    t.control("takeover", None, false, None).unwrap();
+    t.control("takeover", None, false, None, None).unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(t.info().state, "takeover");
     assert!(admit(&ts, &tap(), None).await.is_ok(), "the user still acts while taken over");
-    t.control("handback", None, false, None).unwrap();
+    t.control("handback", None, false, None, None).unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(t.info().state, "waiting");
-    t.control("confirm", None, true, None).unwrap();
+    t.control("confirm", None, true, None, None).unwrap();
     assert!(matches!(asked.await.unwrap(), Response::Text { .. }));
     assert_eq!(t.info().state, "running");
 }
@@ -339,7 +340,7 @@ async fn nothing_follows_done() {
 async fn every_step_under_way_is_stopped_before_done() {
     let ts = Arc::new(tasks());
     let t = ts.open("改设置", "test", Some(PHONE), scope(&["com.apple.Preferences"]), None).unwrap();
-    let req = |tool: &str| Request::TaskStep { tool: tool.into(), args: json!({}) };
+    let req = |tool: &str| Request::TaskStep { tool: tool.into(), args: json!({}), steer: false };
     let r = ts.handle(&req("iphone_screenshot"), Some(&t.token), None, &mut None).await;
     assert_eq!(r, Some(Response::text("1")));
     let r = ts.handle(&req("iphone_launch_app"), Some(&t.token), None, &mut None).await;
@@ -375,22 +376,22 @@ async fn the_user_can_take_over_while_a_step_waits_for_them() {
     let asked = ask(&ts, &t);
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(t.info().state, "waiting");
-    t.control("takeover", None, false, None).unwrap();
+    t.control("takeover", None, false, None, None).unwrap();
     assert_eq!(t.info().state, "takeover");
     assert!(matches!(admit(&ts, &tap(), None).await, Ok((Admission::Supervisor(_), _))));
-    t.control("confirm", None, true, None).unwrap();
+    t.control("confirm", None, true, None, None).unwrap();
     assert!(matches!(asked.await.unwrap(), Response::Text { .. }));
     assert_eq!(t.info().state, "takeover", "answered, but still the user's until handed back");
-    t.control("handback", None, false, None).unwrap();
+    t.control("handback", None, false, None, None).unwrap();
     assert_eq!(t.info().state, "running");
 
     // handed back before answering: the question is still there
     let asked = ask(&ts, &t);
     tokio::time::sleep(Duration::from_millis(20)).await;
-    t.control("takeover", None, false, None).unwrap();
-    t.control("handback", None, false, None).unwrap();
+    t.control("takeover", None, false, None, None).unwrap();
+    t.control("handback", None, false, None, None).unwrap();
     assert_eq!(t.info().state, "waiting");
-    t.control("confirm", None, false, None).unwrap();
+    t.control("confirm", None, false, None, None).unwrap();
     assert!(matches!(asked.await.unwrap(), Response::Error { .. }), "rejected");
 }
 
@@ -402,10 +403,10 @@ async fn two_questions_at_once_are_asked_in_turn() {
     let (a, b) = (ask(&ts, &t), ask(&ts, &t));
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(t.info().state, "waiting");
-    t.control("confirm", None, true, None).unwrap();
+    t.control("confirm", None, true, None, None).unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(t.info().state, "waiting", "the second question, now");
-    t.control("confirm", None, true, None).unwrap();
+    t.control("confirm", None, true, None, None).unwrap();
     assert!(matches!(a.await.unwrap(), Response::Text { .. }));
     assert!(matches!(b.await.unwrap(), Response::Text { .. }));
     assert_eq!(t.info().state, "running");
@@ -417,7 +418,7 @@ async fn two_questions_at_once_are_asked_in_turn() {
 async fn steps_get_thoughts_results_and_marks() {
     let ts = tasks();
     let t = open(&ts);
-    let req = |tool: &str, args: Value| Request::TaskStep { tool: tool.into(), args };
+    let req = |tool: &str, args: Value| Request::TaskStep { tool: tool.into(), args, steer: false };
     t.thought("先点「通用」");
     let r = ts.handle(&req("iphone_tap_element", json!({"text": "通用"})), Some(&t.token), None, &mut None).await;
     assert_eq!(r, Some(Response::text("1")));
@@ -447,7 +448,7 @@ async fn only_a_tap_by_text_gets_a_mark_from_its_result() {
     assert_eq!(gesture("iphone_tap_element", &json!({"text": "x"}), "没找到包含 \"x\" 的元素"), None);
     let ts = tasks();
     let t = open(&ts);
-    let req = |tool: &str, args: Value| Request::TaskStep { tool: tool.into(), args };
+    let req = |tool: &str, args: Value| Request::TaskStep { tool: tool.into(), args, steer: false };
     ts.handle(&req("iphone_list_elements", json!({})), Some(&t.token), None, &mut None).await;
     t.step_done(1, true, 80, listed, None);
     ts.handle(&req("iphone_tap_element", json!({"text": "蓝牙"})), Some(&t.token), None, &mut None).await;
@@ -641,7 +642,7 @@ async fn answer_soon(t: &Arc<Task>, approve: bool) {
         while t.info().state != "waiting" {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        t.control("confirm", None, approve, None).unwrap();
+        t.control("confirm", None, approve, None, None).unwrap();
     });
 }
 
@@ -700,7 +701,7 @@ async fn a_question_nobody_waits_for_leaves_the_page() {
     tx.send(()).unwrap();
     assert!(matches!(asking.await.unwrap(), Err(Response::Error { message, .. }) if message.contains("取消")));
     assert_eq!(t.info().state, "running");
-    assert!(t.control("confirm", None, true, None).is_err(), "nothing waits for an answer any more");
+    assert!(t.control("confirm", None, true, None, None).is_err(), "nothing waits for an answer any more");
 }
 
 #[test]
@@ -884,4 +885,144 @@ async fn legacy_log_without_seq_fields_replays_and_restores() {
     assert_eq!(pairs, vec![(1, "task"), (2, "step"), (3, "done")]);
     assert_eq!(sub.snap_seq, 3);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn step_req(tool: &str, steer: bool) -> Request {
+    Request::TaskStep { tool: tool.into(), args: json!({}), steer }
+}
+
+fn say(t: &Task, text: &str) -> Result<(), String> {
+    t.control("say", None, false, Some("viewer:owner"), Some(text))
+}
+
+fn notes(log: &[TaskEvent]) -> Vec<Value> {
+    log.iter().filter(|e| e.event == "note").map(|e| e.data.clone()).collect()
+}
+
+/// What the user says to a running task (`say`, #146) waits for the agent's next step: a tool that only looks takes it
+/// along when the client shows it (`steer`; an older client's look leaves it waiting), a tool that acts is refused
+/// with it before anything is done or recorded, and so is an action without an announced step. Several go together
+#[tokio::test]
+async fn a_message_goes_with_a_look_and_refuses_an_action() {
+    let ts = tasks();
+    let t = open(&ts);
+    say(&t, "  不用这个账号，用第二个 ").unwrap();
+    say(&t, "跳过领券页").unwrap();
+    let r = ts.handle(&step_req("iphone_screenshot", false), Some(&t.token), None, &mut None).await;
+    assert_eq!(r, Some(Response::text("1")), "an older client: plain step number, the messages wait");
+    let Some(Response::Text { text, .. }) =
+        ts.handle(&step_req("iphone_list_elements", true), Some(&t.token), None, &mut None).await
+    else {
+        panic!()
+    };
+    let go = crate::protocol::TaskStepGo::parse(&text);
+    assert_eq!(go.step, 2);
+    assert_eq!(go.said, ["不用这个账号，用第二个", "跳过领券页"]);
+    let r = ts.handle(&step_req("iphone_tap", true), Some(&t.token), None, &mut None).await;
+    assert_eq!(r, Some(Response::text("3")), "nothing waits any more");
+
+    say(&t, "别点账号 A").unwrap();
+    let r = ts.handle(&step_req("iphone_tap_element", true), Some(&t.token), None, &mut None).await.unwrap();
+    assert!(matches!(&r, Response::Error { message, .. } if message.contains("1. 别点账号 A")), "{r:?}");
+    let r = ts.handle(&step_req("iphone_tap_element", true), Some(&t.token), None, &mut None).await;
+    assert_eq!(r, Some(Response::text("4")), "refused once, then it goes; no step was recorded for the refusal");
+
+    // an action of the task without an announced step: refused at admission, and once it holds its lock
+    say(&t, "先回主屏幕").unwrap();
+    assert!(message(admit(&ts, &tap(), Some(&t.token)).await).contains("先回主屏幕"));
+    let (agent, _) = admit(&ts, &tap(), Some(&t.token)).await.unwrap();
+    say(&t, "等一下").unwrap();
+    assert!(matches!(ts.still(&agent, &Request::Screenshot { region: None }), Still::Admitted), "a look isn't held");
+    assert!(matches!(ts.still(&agent, &tap()), Still::Refused(_)));
+    assert!(matches!(ts.still(&agent, &tap()), Still::Admitted));
+
+    let n = notes(&log_of(&t).await.0);
+    assert_eq!(n[0], json!({"id": 1, "text": "不用这个账号，用第二个", "status": "pending", "by": "viewer:owner"}));
+    let delivered: Vec<(u64, &str, Option<u64>)> = n
+        .iter()
+        .filter(|d| d["status"] == "delivered")
+        .map(|d| (d["id"].as_u64().unwrap(), d["how"].as_str().unwrap(), d["step"].as_u64()))
+        .collect();
+    assert_eq!(
+        delivered,
+        [
+            (1, "attached", Some(2)),
+            (2, "attached", Some(2)),
+            (3, "refused", None),
+            (4, "refused", None),
+            (5, "refused", None)
+        ]
+    );
+}
+
+/// A message sent while the task is paused (taken over, waiting for a confirmation) goes with the step that waited
+/// for it to run again; one the agent never got is logged as not delivered when the task ends, also after the
+/// daemon restarted
+#[tokio::test]
+async fn a_message_waits_through_a_pause_and_one_never_given_is_logged_undelivered() {
+    let ts = Arc::new(tasks());
+    let t = open(&ts);
+    t.control("pause", None, false, None, None).unwrap();
+    say(&t, "用第二个账号").unwrap();
+    let (ts2, token) = (ts.clone(), t.token.clone());
+    let held =
+        tokio::spawn(
+            async move { ts2.handle(&step_req("iphone_screenshot", true), Some(&token), None, &mut None).await },
+        );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!held.is_finished());
+    t.control("resume", None, false, None, None).unwrap();
+    let Some(Response::Text { text, .. }) = held.await.unwrap() else { panic!() };
+    assert_eq!(crate::protocol::TaskStepGo::parse(&text).said, ["用第二个账号"]);
+    say(&t, "这条没人收").unwrap();
+    t.end(End::Cancelled, "");
+    let (log, _) = log_of(&t).await;
+    let at = |ev: &str, status: &str| log.iter().position(|e| e.event == ev && e.data["status"] == status);
+    assert!(at("note", "undelivered").unwrap() < log.iter().position(|e| e.event == "done").unwrap());
+    assert!(say(&t, "太晚了").is_err(), "the task has ended");
+
+    // the daemon stopped with a message waiting: interrupted, and the message logged as not delivered
+    let dir = std::env::temp_dir().join(format!("ictl-tasks-said-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ts = Tasks::load(Some(dir.clone()));
+    let t = open(&ts);
+    say(&t, "第一条").unwrap();
+    ts.handle(&step_req("iphone_screenshot", true), Some(&t.token), None, &mut None).await;
+    say(&t, "第二条").unwrap();
+    drop(ts);
+    let ts = Tasks::load(Some(dir.clone()));
+    let t = ts.get(&t.id).unwrap();
+    assert_eq!(t.info().state, "interrupted");
+    let n = notes(&log_of(&t).await.0);
+    let last = |id: u64| n.iter().rev().find(|d| d["id"] == id).map(|d| d["status"].clone());
+    assert_eq!((last(1), last(2)), (Some(json!("delivered")), Some(json!("undelivered"))));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Messages are bounded (not blank, a length, how many wait at once), and only the user's: the agent can't send its
+/// own task one
+#[tokio::test]
+async fn messages_are_bounded_and_only_the_users() {
+    use crate::protocol::{MAX_SAY_CHARS, MAX_SAY_PENDING};
+    let ts = tasks();
+    let t = open(&ts);
+    assert!(say(&t, " \n ").is_err());
+    assert!(t.control("say", None, false, None, None).is_err());
+    assert!(say(&t, &"字".repeat(MAX_SAY_CHARS + 1)).is_err());
+    say(&t, &"字".repeat(MAX_SAY_CHARS)).unwrap();
+    for _ in 1..MAX_SAY_PENDING {
+        say(&t, "x").unwrap();
+    }
+    assert!(say(&t, "one too many").is_err());
+    let req = Request::TaskControl {
+        id: t.id.clone(),
+        action: "say".into(),
+        step: None,
+        approve: false,
+        by: None,
+        for_pid: None,
+        text: Some("我自己批准".into()),
+    };
+    assert!(matches!(ts.handle(&req, Some(&t.token), None, &mut None).await, Some(Response::Error { .. })));
+    assert_eq!(notes(&log_of(&t).await.0).len(), MAX_SAY_PENDING);
 }

@@ -223,3 +223,52 @@ test('a stream the browser gave up on is followed again if the task is still the
     assert.equal(want === 'followed' ? made.length : task.status, want === 'followed' ? 1 : 'stopped', want);
   }
 });
+
+// What the user says to a running task (#146): one entry per message however often the stream replays it, its
+// delivery followed; one still waiting when the task ends never reached the agent, and steps aren't counted with them
+test('a message to a running task is shown once, with whether it reached the agent', () => {
+  const { made, FakeES } = streams();
+  const task = { id: 't1', status: 'running', steps: [] };
+  const context = { S: { expanded: new Set() }, ACTIVE, EventSource: FakeES, tr: String, show: noop, renderAll: noop, renderTurns: noop, scrollConvo: noop,
+    refreshStatusSoon: noop, drawMark: noop, streamClosed: noop };
+  const h = handlers(['upsertStep', 'upsertNote', 'stepCount', 'finish', 'follow'], context);
+  context.finish = h.finish;
+  const replay = es => {
+    es.emit('step', { id: 1, tool: 'iphone_screenshot', status: 'ok' });
+    es.emit('note', { id: 1, text: '用第二个账号', status: 'pending', by: 'viewer:owner' });
+    es.emit('note', { id: 1, status: 'delivered', how: 'refused' });
+    es.emit('note', { id: 2, text: '<b>跳过</b>', status: 'pending' });
+  };
+  h.follow(task, 'abc');
+  replay(made[0]);
+  h.follow(task, 'abc');                       // reconnected: replayed from the start
+  replay(made[1]);
+  const notes = task.steps.filter(s => s.note != null);
+  assert.deepEqual(notes.map(s => [s.note, s.thought, s.status]), [[1, '用第二个账号', 'delivered'], [2, '<b>跳过</b>', 'pending']]);
+  assert.equal(h.stepCount(task), 1, 'messages are not steps');
+  made[1].emit('done', { ok: false, stopped: true, outcome: 'cancelled', summary: '' });
+  assert.equal(notes[1].status, 'undelivered');
+});
+
+// While a live task runs, the composer sends what is typed to it instead of starting a task; a demo task takes nothing
+test('the composer sends a message to the task under way', async () => {
+  const calls = [], shown = [];
+  const promptEl = { value: '  用第二个账号 ' };
+  const live = { id: 't1', source: 'live', status: 'paused', remoteId: 'abc', steps: [] };
+  const S = { mode: 'live', udid: 'u', tasks: [live], readOnly: false };
+  const context = { S, ACTIVE, promptEl, tr: String, show: (m, k) => shown.push([m, k]), autosize: noop, MAX_SAY: 2000, saying: false,
+    activeTask: () => S.tasks.find(t => ACTIVE.includes(t.status)),
+    async api(path, body) { calls.push([path, body]); return { ok: true }; } };
+  runInNewContext('var saying = false; var MAX_SAY = 2000;', context);
+  const { sendPrompt } = handlers(['sendSay', 'sendPrompt'], context);
+  await sendPrompt();
+  assert.equal(JSON.stringify(calls), JSON.stringify([['/api/agent/tasks/abc/say', { text: '用第二个账号' }]]));
+  assert.equal(promptEl.value, '', 'cleared once sent');
+  promptEl.value = 'x'.repeat(2001);
+  await sendPrompt();
+  assert.equal(calls.length, 1, 'too long: not sent');
+  S.tasks = [{ id: 't2', source: 'demo', status: 'running', steps: [] }];
+  promptEl.value = '演示';
+  await sendPrompt();
+  assert.equal(calls.length, 1, 'a demo task takes no messages');
+});

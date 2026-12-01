@@ -114,6 +114,7 @@ iphone-control task run --url https://<那台机器>:8200 --ca cert.pem -- <启�
 | `GET /api/agent/tasks/<id>/events` | 任务的事件（先重放，再跟着推送） |
 | `POST /api/agent/tasks/<id>/pause`（`resume`、`takeover`、`handback`、`stop`） | 控制任务 |
 | `POST /api/agent/tasks/<id>/confirm`，`{"approve": true}` | 回答确认 |
+| `POST /api/agent/tasks/<id>/say`，`{"text": "用第二个账号"}` | 给进行中的任务补一句话，AI 下一次调用工具时看到 |
 | `/mcp`，请求头 `Iphone-Control-Task-Token` | agent 用：只凭任务口令，不用登录 |
 | `POST /api/agent/tasks/finish`，`{ok, summary}`，同样的请求头 | agent 用：结束任务、写总结 |
 

@@ -750,7 +750,11 @@ mod tests {
                     .await
                     .unwrap();
                 assert!(matches!(&r, Response::Error { message, .. } if !message.contains(&opened.id)), "{r:?}");
-                let step = Request::TaskStep { tool: "iphone_tap".into(), args: serde_json::json!({"x": 1, "y": 2}) };
+                let step = Request::TaskStep {
+                    tool: "iphone_tap".into(),
+                    args: serde_json::json!({"x": 1, "y": 2}),
+                    steer: false,
+                };
                 let r = protocol::as_task(Some(opened.token.clone()), None, protocol::call(&socket, &step, None))
                     .await
                     .unwrap();

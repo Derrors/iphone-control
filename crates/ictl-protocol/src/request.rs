@@ -351,9 +351,10 @@ pub enum Request {
     },
     /// Recent tasks, newest last, as a JSON array of [`TaskInfo`]
     TaskList,
-    /// `pause` / `resume` / `takeover` / `handback` / `stop` / `confirm` (with `approve` and the waiting `step`).
+    /// `pause` / `resume` / `takeover` / `handback` / `stop` / `confirm` (with `approve` and the waiting `step`), `say`
+    /// (with `text`: a message for the agent, given with its next step, docs/task-control.md 5.7).
     /// The user's: refused with a task's token, or from the task's agent ([`Request::TaskAgent`]), for everything but
-    /// `stop`
+    /// `stop`. A daemon older than `say` refuses it as an action it can't do now, and ignores `text`
     TaskControl {
         id: String,
         action: String,
@@ -368,6 +369,9 @@ pub enum Request {
         /// it); checked like the connection's own process
         #[serde(default, skip_serializing_if = "Option::is_none")]
         for_pid: Option<u32>,
+        /// `say`'s message
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
     /// From the process that opened the task, with its token, before it starts the agent: every process it starts
     /// from now on (and the ones those start) is the task's agent, whose control requests are refused
@@ -377,11 +381,17 @@ pub enum Request {
     /// The viewer lets an agent on another machine use `/mcp` by its task's token alone (docs/task-control.md 7.6)
     TaskCheck,
     /// With the task's token ([`TASK`]): a tool call starts. Waits while the task isn't running, then records the
-    /// step; the text is the step number. The calls the tool makes carry it ([`TASK_STEP`])
+    /// step; the text is the step number. The calls the tool makes carry it ([`TASK_STEP`]).
+    /// Messages the user sent meanwhile (`say`) refuse a tool that acts, their text in the error; with a tool that only
+    /// looks they go along when `steer` is set: the text is then [`TaskStepGo`] as JSON (see [`TaskStepGo::parse`])
     TaskStep {
         tool: String,
         #[serde(default)]
         args: serde_json::Value,
+        /// The client puts the user's messages in front of the tool's result. Older daemons ignore it and answer the
+        /// step number alone; without it a newer daemon keeps the messages for the next tool that acts
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        steer: bool,
     },
     /// With the task's token: the tool call's result, shown on the page
     TaskStepDone {
@@ -408,6 +418,35 @@ pub enum Request {
         #[serde(default)]
         summary: String,
     },
+}
+
+/// Longest message the user may give a running task (`say`), in characters
+pub const MAX_SAY_CHARS: usize = 2000;
+/// Most messages waiting for the agent at once
+pub const MAX_SAY_PENDING: usize = 20;
+
+/// What [`Request::TaskStep`] answers: the step, and the user's messages to show the agent first
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskStepGo {
+    pub step: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub said: Vec<String>,
+}
+
+impl TaskStepGo {
+    /// The answer's text: the step number alone (as older daemons give it), or this as JSON
+    pub fn parse(text: &str) -> Self {
+        let t = text.trim();
+        if t.starts_with('{') {
+            return serde_json::from_str(t).unwrap_or_default();
+        }
+        Self { step: t.parse().unwrap_or(0), said: Vec::new() }
+    }
+
+    /// The text to answer with: the plain step number when there is nothing to say
+    pub fn text(&self) -> String {
+        if self.said.is_empty() { self.step.to_string() } else { serde_json::to_string(self).unwrap_or_default() }
+    }
 }
 
 impl Request {

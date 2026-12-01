@@ -138,6 +138,19 @@ pub(super) fn first_started(file: &Path) -> Option<u64> {
     serde_json::from_str::<Value>(&line).ok()?["data"]["started"].as_u64()
 }
 
+/// The user's messages (`note` events) whose last word is still `pending`
+fn undelivered(log: &[(u64, TaskEvent)]) -> Vec<(u64, String)> {
+    let mut out: Vec<(u64, String)> = Vec::new();
+    for (_, e) in log.iter().filter(|(_, e)| e.event == "note") {
+        let Some(id) = e.data["id"].as_u64() else { continue };
+        match e.data["status"].as_str() {
+            Some("pending") => out.push((id, e.data["text"].as_str().unwrap_or_default().to_owned())),
+            _ => out.retain(|(i, _)| *i != id),
+        }
+    }
+    out
+}
+
 /// A task from its log; one that hadn't ended is interrupted now
 pub(super) fn restore(file: &Path) -> Option<Task> {
     drop_partial_line(file);
@@ -190,6 +203,14 @@ pub(super) fn restore(file: &Path) -> Option<Task> {
             ended: None,
             declined: Vec::new(),
             agent_below_opener: false,
+            // the user's messages the agent hadn't been given: logged as not delivered when the task is interrupted
+            said: undelivered(&log),
+            last_note: log
+                .iter()
+                .filter(|(_, e)| e.event == "note")
+                .filter_map(|(_, e)| e.data["id"].as_u64())
+                .max()
+                .unwrap_or(0),
             scope: first["apps"]
                 .as_array()
                 .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())

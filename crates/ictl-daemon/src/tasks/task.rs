@@ -155,6 +155,10 @@ impl Task {
         for id in std::mem::take(&mut st.in_flight) {
             self.emit(&mut st, "step", json!({"id": id, "status": "stopped"}));
         }
+        // and what the user said that the agent never got
+        for (id, _) in std::mem::take(&mut st.said) {
+            self.emit(&mut st, "note", json!({"id": id, "status": "undelivered"}));
+        }
         st.status = Status::Ended(end);
         st.ended = Some(now_ms());
         if let Some((_, tx)) = st.confirm.take() {
@@ -246,8 +250,16 @@ impl Task {
         id
     }
 
-    /// A tool call starts: waits while the task isn't running, then records it
-    pub(super) async fn step(&self, tool: &str, args: &Value, gone: &mut Option<oneshot::Receiver<()>>) -> Response {
+    /// A tool call starts: waits while the task isn't running, then records it. What the user said meanwhile (`say`)
+    /// refuses a tool that acts, in the refusal; a tool that only looks goes ahead with it when the client shows it
+    /// (`steer`), else it waits for the next one that acts
+    pub(super) async fn step(
+        &self,
+        tool: &str,
+        args: &Value,
+        steer: bool,
+        gone: &mut Option<oneshot::Receiver<()>>,
+    ) -> Response {
         if let Err(r) = self.wait_running(gone).await {
             return r;
         }
@@ -255,11 +267,44 @@ impl Task {
         if !st.status.active() {
             return refuse(ended_message());
         }
+        let looks = super::tool_looks(tool);
+        if !looks && let Some(r) = self.refuse_with_said(&mut st) {
+            return r;
+        }
         let id = self.begin_step(&mut st, tool, args, gesture(tool, args, ""), "running");
         if tool == "iphone_tap_element" {
             st.taps_by_text.push(id);
         }
-        Response::text(id.to_string())
+        let said = if looks && steer { self.take_said(&mut st, Some(id), "attached") } else { Vec::new() };
+        Response::text(crate::protocol::TaskStepGo { step: id, said }.text())
+    }
+
+    /// The user's messages waiting for the agent, now given to it: logged as delivered (`how`: `attached` to a step's
+    /// result, or `refused` with an action)
+    fn take_said(&self, st: &mut TaskState, step: Option<u64>, how: &str) -> Vec<String> {
+        let said = std::mem::take(&mut st.said);
+        for (id, _) in &said {
+            let mut d = json!({"id": id, "status": "delivered", "how": how});
+            if let Some(s) = step {
+                d["step"] = json!(s);
+            }
+            self.emit(st, "note", d);
+        }
+        said.into_iter().map(|(_, t)| t).collect()
+    }
+
+    /// An action of the task while the user's messages wait: refused, with them, before it does anything, so that a
+    /// correction ("not this account") comes before the action it is about. `None` when there are none
+    pub(super) fn refuse_with_said(&self, st: &mut TaskState) -> Option<Response> {
+        if st.said.is_empty() {
+            return None;
+        }
+        let said = self.take_said(st, None, "refused");
+        let head = ictl_l10n::tr!(
+            "这一步没有执行：用户在任务进行中补充了指令。先按用户的话调整计划，需要时重新看一下屏幕，再决定下一步：",
+            "This step wasn't done: the user added instructions while the task was running. Adjust your plan to them first, look at the screen again if needed, then decide the next step:"
+        );
+        Some(refuse(&format!("{head}\n{}", numbered(&said))))
     }
 
     /// A step's result
@@ -403,16 +448,17 @@ impl Task {
     /// The user's pause, resume and the like, for the daemon's own tests
     #[cfg(test)]
     pub(crate) fn control_as_user(&self, action: &str) -> Result<(), String> {
-        self.control(action, None, false, None)
+        self.control(action, None, false, None, None)
     }
 
-    /// `by`: who asked, for the log (a `control` event after the change)
+    /// `by`: who asked, for the log (a `control` event after the change); `text`: `say`'s message
     pub(super) fn control(
         &self,
         action: &str,
         step: Option<u64>,
         approve: bool,
         by: Option<&str>,
+        text: Option<&str>,
     ) -> Result<(), String> {
         let mut st = self.lock();
         if !st.status.active() {
@@ -421,6 +467,10 @@ impl Task {
         let mut what = json!({"action": action});
         if let Some(by) = by.map(|b| b.trim().chars().take(80).collect::<String>()).filter(|b| !b.is_empty()) {
             what["by"] = json!(by);
+        }
+        if action == "say" {
+            // whatever the task is doing: given with its next step, once it runs again
+            return self.say(&mut st, text, what.get("by").cloned());
         }
         match (action, st.status) {
             ("pause", Status::Running) => self.set_status(&mut st, Status::Paused),
@@ -468,6 +518,45 @@ impl Task {
         self.emit(&mut st, "control", what);
         Ok(())
     }
+}
+
+impl Task {
+    /// The user's message for the agent ([`Self::control`]'s `say`): kept until a step takes it, logged as a `note`
+    fn say(&self, st: &mut TaskState, text: Option<&str>, by: Option<Value>) -> Result<(), String> {
+        let text = text.map(str::trim).unwrap_or_default();
+        if text.is_empty() {
+            return Err(ictl_l10n::tr!("要说的话是空的", "The message is empty").into());
+        }
+        let max = crate::protocol::MAX_SAY_CHARS;
+        if text.chars().count() > max {
+            return Err(ictl_l10n::trf!("一条最多 {max} 个字", "A message is at most {max} characters"));
+        }
+        if st.said.len() >= crate::protocol::MAX_SAY_PENDING {
+            return Err(ictl_l10n::trf!(
+                "已经有 {} 条还没送到 AI：等它下一步拿走再发",
+                "{} messages are already waiting for the AI: send more once it has taken them",
+                st.said.len()
+            ));
+        }
+        st.last_note += 1;
+        let id = st.last_note;
+        st.said.push((id, text.to_owned()));
+        let mut d = json!({"id": id, "text": text, "status": "pending"});
+        if let Some(by) = by {
+            d["by"] = by;
+        }
+        self.emit(st, "note", d);
+        Ok(())
+    }
+}
+
+/// The user's messages, one numbered line each (a message's own line breaks kept, indented)
+pub(crate) fn numbered(said: &[String]) -> String {
+    said.iter()
+        .enumerate()
+        .map(|(i, s)| format!("{}. {}", i + 1, s.replace('\n', "\n   ")))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Where a step touches the screen, for the mark on the page: `{ kind, x, y, x2?, y2? }`.

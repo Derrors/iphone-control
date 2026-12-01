@@ -95,10 +95,10 @@
 | `task_open { title, owner, apps? }` | 任务发起方 | 绑定当前设备并创建任务；首行回 `{id, token}`，随后同一连接作为租约持续推送事件，断连即 `abandoned` |
 | `task_events { id }` | 任意客户端 | 先回放已有事件，再持续推送新事件，任务结束关闭连接 |
 | `task_list` | 任意客户端 | 返回最近任务（含进行中） |
-| `task_control { id, action, step?, approve?, for_pid? }` | 人 / 平台 | 执行 `pause`、`resume`、`takeover`、`handback`、`stop`、`confirm` |
+| `task_control { id, action, step?, approve?, for_pid?, text? }` | 人 / 平台 | 执行 `pause`、`resume`、`takeover`、`handback`、`stop`、`confirm`，以及 `say`（带 `text`，给 Agent 补充指令，见 [5.7](#57-运行中补充指令say)） |
 | `task_agent` | 宿主进程 | 启动 Agent 前声明自身 PID（`SO_PEERCRED` 核验），使其子孙进程发来的控制请求被拦截 |
 | `task_check { token }` | 控制台 | 校验远端 `/mcp` 或 `/tasks/finish` 携带的任务口令是否属于进行中任务 |
-| `task_step { tool, args }` | 执行方（带口令） | 声明工具调用开始：非 `Running` 时挂起等待，通过后登记步骤号 |
+| `task_step { tool, args, steer? }` | 执行方（带口令） | 声明工具调用开始：非 `Running` 时挂起等待，通过后登记步骤号；有待投递的 `say` 时按 [5.7](#57-运行中补充指令say) 处理 |
 | `task_step_done { step, ok, ms, text }` | 执行方 | 回报工具调用耗时与结果 |
 | `task_confirm { action, detail }` | 执行方 | 挂起等待人工确认 |
 | `task_note { text }` | 执行方 / 宿主 | 附加 Agent 说明文本到下一步 |
@@ -139,12 +139,23 @@
 
 ### 5.6 执行方不能控制自己的任务（2.5 的落地版）
 
-`pause`、`resume`、`takeover`、`handback`、`confirm` 只能由人或控制方执行；仅 `stop` 允许 Agent 自行放弃。守护进程拦截以下两类控制请求：
+`pause`、`resume`、`takeover`、`handback`、`confirm`、`say` 只能由人或控制方执行；仅 `stop` 允许 Agent 自行放弃。守护进程拦截以下两类控制请求：
 
 1. **携带任务口令的控制请求**：Agent 环境自带 `IPHONE_CONTROL_TASK_TOKEN`，在自己环境运行 `iphone-control task …` 即被拒。
 2. **来自 Agent 进程树的控制请求**：宿主进程（控制台、`task run`）启动 Agent 前先发 `task_agent` 登记自身 PID（经 `SO_PEERCRED` 校验）。此后任何来自其子孙进程的控制请求均被拒绝（宿主自身发出的放行）。对发往本机控制台 HTTP API 的控制请求，控制台在 Linux 通过 `/proc/net/tcp` + `/proc/*/fd`、在 macOS 通过 `libproc`（`proc_listpids` / `proc_pidfdinfo`，#215）反查源 PID，随 `for_pid` 交由守护进程统一裁决。
 
-所有成功的控制操作均记录 `control` 事件 `{action, by, step?, approve?}`，`by` 标明 `viewer:<令牌名>`（局域网附带 IP）、`cli` 或 `owner`。
+所有成功的控制操作均记录 `control` 事件 `{action, by, step?, approve?}`，`by` 标明 `viewer:<令牌名>`（局域网附带 IP）、`cli` 或 `owner`（`say` 记成 `note` 事件，见 5.7）。
+
+### 5.7 运行中补充指令（`say`）
+
+任务进行中，用户可以给 Agent 补一句话（「不用这个账号，用第二个」「跳过领券页」），不用停掉任务重开，也不用改 Agent CLI（#146）：
+
+- **入口**：控制台在任务进行中把底部输入框变成补充框；命令行 `iphone-control task say <id> <话>`；HTTP `POST /api/agent/tasks/<id>/say`，`{"text": …}`（要 `operate` 令牌和同样的安全头检查）。三者都落到 `task_control { action: "say", text }`，和其他控制操作一样，带任务口令或来自 Agent 进程树的请求被拒绝。
+- **守护进程**：每条话进待投递队列，记 `note` 事件 `{id, text, by, status: "pending"}`；送到后记 `{id, status: "delivered", how, step?}`；任务结束时还没送到的记 `{id, status: "undelivered"}`（在 `done` 之前；守护进程重启时补记）。不能为空，单条最多 2000 字，同时最多 20 条待投递。
+- **投递**：等到任务下一次能执行（暂停、接管、等确认期间发的，恢复后投递）：
+  - 只看屏幕的工具（截图、读元素、`wait_for`、状态、列 App 等）照常执行；客户端声明 `steer`（MCP 都会）时，`task_step` 的回答变成 `{"step", "said": […]}`，MCP 把这些话作为工具结果的第一段放在最前面，带上「用户在任务进行中补充」的标题，和屏幕上读到的文字分开。旧客户端不声明 `steer`，话留到下一个动作。
+  - 会动手机的工具（点击、输入、批量等，认不出的工具也算）在执行之前被拒绝（`Delivery::NotSent`），拒绝文字里就是用户的话，记为已送达（`how: "refused"`）。不经 `task_step` 直接带口令的动作在准入和拿锁后的复核里同样处理，所以批量中途收到的话会让剩下的步骤停下。这样「别点账号 A」不会在 Agent 看到之前被下一次点击抢先。
+- **兼容**：不新增 MCP 工具，没有待投递的话时工具结果和以前一样（D10）；`task_step` 的回答只在有话要带时才变，旧客户端照旧读步骤号。旧守护进程把 `say` 当成「现在不能 say」明确拒绝，不会悄悄丢掉。
 
 ## 6. 相比理想目标架构的已知取舍
 

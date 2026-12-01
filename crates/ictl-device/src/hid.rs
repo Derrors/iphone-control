@@ -258,6 +258,24 @@ impl HidSession {
         .await
     }
 
+    /// Where a finger is down (HID coordinates), if one is
+    pub fn contact(&self) -> Option<(u16, u16)> {
+        self.contact
+    }
+
+    /// Ends the gesture a session lost with its connection left with a finger down at `(x, y)` (HID coordinates): a
+    /// touch and a release there. Until a whole touch arrives through the new session the phone keeps the old finger
+    /// and the next gesture is lost (iPhone19,7, iOS 27.2.1: the first drag after unplugging during a viewer drag
+    /// didn't turn the page, 6 of 6, up to 14 s later; the second always did). A release alone doesn't end it
+    pub async fn finish_at(&mut self, (x, y): (u16, u16)) -> Result<()> {
+        limit(ictl_l10n::text!("HID 触摸", "HID touch"), Duration::from_secs(5), async {
+            self.touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x, y, None).await?;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Ok(self.touch.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y, None).await?)
+        })
+        .await
+    }
+
     /// 长按：按下，按住 `seconds` 秒，抬起。按住时每 100 毫秒重报一次位置：只报一次的话，有的 App（微信）
     /// 会当成轻点（iCTRL 的做法）
     pub async fn long_press(&mut self, x: f64, y: f64, seconds: f64) -> Result<()> {

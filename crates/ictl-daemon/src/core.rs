@@ -11,7 +11,7 @@
 //! 分在几个文件里：这里是状态和设备会话的基本操作，`persist` 是存到 `state.json` 的状态和签名描述文件，`dispatch` 是
 //! 请求的分流、准入和执行
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -384,6 +384,12 @@ pub(crate) struct Inner {
     /// Phones an earlier daemon left "viewed remotely" (it ended with a HID session open), and the tries at clearing
     /// that so far ([`crate::hidmark`])
     pub hid_orphans: HashMap<String, u32>,
+    /// Of [`Self::hid_orphans`], the phones this daemon left so: a session it couldn't stop (the connection was gone
+    /// at a handoff, an unplug or `wifi off`), not an earlier daemon's exit. Said differently when cleared
+    pub hid_lost_here: HashSet<String>,
+    /// A finger left down by a HID session lost with its connection (its release never arrived), by phone, in HID
+    /// coordinates: its gesture is finished when the next session opens ([`ictl_device::HidSession::finish_at`])
+    pub lost_contact: Option<(String, (u16, u16))>,
     /// 原生控制：无障碍会话最近一次使用的时间；空闲超过 [`crate::supervise::AX_IDLE`] 就关掉
     pub ax_used: Option<Instant>,
     /// 原生控制：后台挂开发者镜像（结果：挂上的版本，已挂载为 None；失败时带上「是不是挂载这一步」）
@@ -485,37 +491,54 @@ impl Daemon {
 /// 灵动岛常驻图标、不会自动锁屏，本进程退出、拔插数据线都清不掉（iOS 27 真机）
 pub(crate) async fn close_hid(g: &mut Inner) -> bool {
     g.dev.touch_rotation = None;
+    let contact = g.tunnel.as_ref().and_then(Tunnel::hid_contact);
     let confirmed = match g.tunnel.as_mut() {
         Some(t) => t.close_hid().await,
         None => false,
     };
-    hid_closed(g, confirmed);
+    hid_closed(g, confirmed, contact);
     confirmed
 }
 
-/// Release the marker only on an acknowledged stop. Otherwise the next session must recover it.
-fn hid_closed(g: &mut Inner, confirmed: bool) {
+/// Release the marker only on an acknowledged stop. Otherwise the next session must recover it, and finish the gesture
+/// of a finger `contact` left down
+pub(crate) fn hid_closed(g: &mut Inner, confirmed: bool, contact: Option<(u16, u16)>) {
     if let Some(p) = g.hid_marker.take() {
         if let Some(udid) = p.file_name().and_then(|n| n.to_str()) {
             if !confirmed {
                 tracing::warn!("HID stop for {udid} was not confirmed; keeping the recovery marker");
                 g.hid_orphans.entry(udid.to_owned()).or_default();
+                g.hid_lost_here.insert(udid.to_owned());
+                if let Some(c) = contact {
+                    g.lost_contact = Some((udid.to_owned(), c));
+                }
                 return;
             }
             g.hid_orphans.remove(udid);
+            g.hid_lost_here.remove(udid);
         }
         let _ = std::fs::remove_file(p);
     }
 }
 
+/// The finger a lost session left down on `udid` ([`Inner::lost_contact`]), taken
+pub(crate) fn take_lost_contact(g: &mut Inner, udid: &str) -> Option<(u16, u16)> {
+    let (u, _) = g.lost_contact.as_ref()?;
+    if !u.eq_ignore_ascii_case(udid) {
+        return None;
+    }
+    g.lost_contact.take().map(|(_, c)| c)
+}
+
 /// 丢掉隧道。一律走这里：先停 HID 媒体流再断（见 [`close_hid`]）
 pub(crate) async fn drop_tunnel(g: &mut Inner) {
     g.dev.touch_rotation = None;
+    let contact = g.tunnel.as_ref().and_then(Tunnel::hid_contact);
     let confirmed = match g.tunnel.take() {
         Some(t) => Box::pin(t.close()).await,
         None => false,
     };
-    hid_closed(g, confirmed);
+    hid_closed(g, confirmed, contact);
 }
 
 /// 一台设备的简短说明：`名字(型号 iOS 版本,UDID)`，英文是 `name (model iOS version, UDID)`；读不到名字时只有 UDID
@@ -633,6 +656,8 @@ impl Daemon {
             hid_used: None,
             hid_marker: None,
             hid_orphans: crate::hidmark::left_over(&cfg.hid_marker_dir()),
+            hid_lost_here: HashSet::new(),
+            lost_contact: None,
             ax_used: None,
             preparing: None,
             screen_viewers: 0,

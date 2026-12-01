@@ -84,6 +84,16 @@ pub fn link_label(link: Link, links: &[Link]) -> &'static str {
     }
 }
 
+/// The event log's line for a handoff. The link's bare name: [`link_label`] says 经 Wi-Fi, which read
+/// 「改经 经 Wi-Fi 控制」
+pub(crate) fn switched_log(link: Link) -> String {
+    let label = match link {
+        Link::Usb => "USB",
+        Link::Wifi => "Wi-Fi",
+    };
+    ictl_l10n::log_trf!("改经 {label} 控制", "Switched connection: {label}")
+}
+
 const METADATA_RETRY: Duration = Duration::from_secs(60);
 /// Other devices' details are read in the background, this many at a time, each within [`PROBE_BUDGET`]
 /// (docs/dev/multi-instance-plan.md 4.1)
@@ -196,7 +206,13 @@ impl Daemon {
         let mine = g.lease.as_ref().map(|l| l.udid().to_owned());
         let mut here = Vec::new();
         for d in &devices {
-            if !g.connected.contains(d) && !wireless.is_some_and(|active| active.is_endpoint(d)) {
+            // Unplugged while Wi-Fi was listed too: the same phone, still up, so its details stay. Reading them again
+            // at once fails (the wireless connection takes a few seconds to carry lockdown) and the next read is only
+            // due a minute later; without the iOS version the phone isn't prepared, so it was ready ~70 s after the
+            // unplug instead of ~5 s (iPhone19,7, iOS 27.2.1)
+            let usb_to_wifi = d.link == Link::Wifi
+                && g.connected.iter().any(|c| c.link == Link::Usb && c.udid.eq_ignore_ascii_case(&d.udid));
+            if !g.connected.contains(d) && !wireless.is_some_and(|active| active.is_endpoint(d)) && !usb_to_wifi {
                 g.infos.remove(&d.udid);
             }
             let cached = g.infos.entry(d.udid.clone()).or_default();
@@ -543,6 +559,44 @@ mod tests {
         d.note_connected(&mut g, vec![ep]).await;
         assert_eq!(g.infos["A"].value.as_ref().unwrap().name, "Work phone");
         assert!(g.infos["A"].retry_at.is_none(), "the cached identity required no lockdown probe");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_handoff_log_names_each_link_once() {
+        // in the log's own language, whichever it is
+        let (wifi, usb) = (switched_log(Link::Wifi), switched_log(Link::Usb));
+        assert!(wifi == "改经 Wi-Fi 控制" || wifi == "Switched connection: Wi-Fi", "{wifi}");
+        assert!(usb == "改经 USB 控制" || usb == "Switched connection: USB", "{usb}");
+    }
+
+    #[tokio::test]
+    async fn unplugging_keeps_the_details_for_the_same_phone_on_wifi() {
+        let (d, dir) = crate::core::tests::test_daemon("wifi-unplug-cache");
+        let mut g = d.inner.lock().await;
+        let usb = endpoint("A", 5, Link::Usb);
+        let wifi = Endpoint { network_address: Some("[::1]:0".parse().unwrap()), ..endpoint("A", 6, Link::Wifi) };
+        g.persisted.wifi_udids.insert("A".into());
+        g.device = Some(Device::from_endpoint(&usb));
+        g.connected = vec![usb.clone()];
+        let complete = |udid: &str| DeviceInfo {
+            udid: udid.into(),
+            name: "Work phone".into(),
+            product_type: "iPhone19,7".into(),
+            product_version: "27.2.1".into(),
+        };
+        g.infos.insert("A".into(), CachedInfo { value: Some(complete("A")), retry_at: None });
+        d.note_connected(&mut g, vec![wifi.clone()]).await;
+        assert_eq!(g.connected.as_slice(), std::slice::from_ref(&wifi));
+        assert_eq!(g.infos["A"].value.as_ref().unwrap().product_version, "27.2.1");
+        assert!(g.infos["A"].retry_at.is_none(), "no lockdown read over the new wireless connection");
+
+        // Not a handoff: back on Wi-Fi over another connection (the phone may have restarted) is read afresh
+        g.device = None;
+        g.connected = vec![wifi.clone()];
+        g.infos.insert("A".into(), CachedInfo { value: Some(complete("A")), retry_at: None });
+        d.note_connected(&mut g, vec![Endpoint { device_id: 8, ..wifi }]).await;
+        assert!(g.infos["A"].value.as_ref().is_none_or(|i| i.product_version.is_empty()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -332,8 +332,7 @@ impl Daemon {
             g.offline_wifi = false;
             let same_phone = g.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&seen.udid));
             g.handoff = if same_phone {
-                let label = crate::devices::link_label(seen.link, &[]);
-                self.log.log(&ictl_l10n::log_trf!("改经 {label} 控制", "Switched connection: {label}"));
+                self.log.log(&crate::devices::switched_log(seen.link));
                 Some(seen.link)
             } else {
                 None
@@ -532,14 +531,28 @@ impl Daemon {
         {
             return;
         }
-        match Box::pin(self.hid(g)).await {
-            Ok(_) => {
+        // a gesture left down by the lost session is finished in the session the next action uses, not in this one
+        // that closes at once: the phone swallows the first gesture of each new session until it is
+        let lost = g.lost_contact.take();
+        let opened = Box::pin(self.hid(g)).await.map(|_| ());
+        if g.lost_contact.is_none() {
+            g.lost_contact = lost;
+        }
+        match opened {
+            Ok(()) => {
                 // removes the marker and the entry (`close_hid`)
+                let here = g.hid_lost_here.contains(&udid);
                 if close_hid(g).await {
-                    self.log.log(ictl_l10n::log_tr!(
-                        "上次守护进程退出时没有停掉屏幕媒体流（卡死或被结束）：已清掉手机上残留的「正在被查看」",
-                        "The last daemon ended without stopping the screen media stream (stuck or killed): cleared the phone's leftover \"viewed remotely\""
-                    ));
+                    if here {
+                        // this daemon's own session, lost with its connection (a handoff, an unplug, `wifi off`):
+                        // routine, not the event the log line below is about
+                        tracing::info!("cleared the \"viewed remotely\" state the lost HID session left on {udid}");
+                    } else {
+                        self.log.log(ictl_l10n::log_tr!(
+                            "上次守护进程退出时没有停掉屏幕媒体流（卡死或被结束）：已清掉手机上残留的「正在被查看」",
+                            "The last daemon ended without stopping the screen media stream (stuck or killed): cleared the phone's leftover \"viewed remotely\""
+                        ));
+                    }
                     return;
                 }
             }

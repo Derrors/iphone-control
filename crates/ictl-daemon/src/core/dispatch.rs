@@ -86,6 +86,13 @@ impl Daemon {
         resp
     }
 
+    pub(crate) fn route_valid(&self, g: &Inner) -> Result<(), &'static str> {
+        if self.usb_route_invalidated(g) {
+            return Err(connection_changed());
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_endpoint(&self, g: &Inner, endpoint: Option<&str>) -> Result<(), &'static str> {
         if endpoint.is_some_and(|id| id != self.endpoint_id() || g.waiting() || self.usb_route_invalidated(g)) {
             return Err(connection_changed());
@@ -165,6 +172,7 @@ impl Daemon {
     ) -> Result<tokio::sync::MutexGuard<'_, Inner>, Response> {
         let _waiting = Waiting::new(self);
         let g = acquire(&self.inner, gone).await?;
+        self.route_valid(&g).map_err(Response::error)?;
         self.check_endpoint(&g, endpoint).map_err(Response::error)?;
         self.gate.check_open().map_err(Response::error)?;
         Ok(g)
@@ -481,7 +489,9 @@ impl Daemon {
                         self.check_wifi_identity(&device).await;
                         // an action on the phone: what was read of the screen and the apps is out of date
                         let mut g = self.inner.lock().await;
-                        if pass.current() {
+                        if pass.same_lease()
+                            && g.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&device.udid))
+                        {
                             g.dev.apps.clear();
                             g.elements_cache = None;
                             g.swiped_tree = None;
@@ -874,18 +884,20 @@ impl Daemon {
             return Err(Response::error(crate::wifi::identity_message())
                 .with_failure(Delivery::NotSent, FailureStage::Preflight));
         }
-        if (req.is_device_action() && queued_at < g.connected_at)
-            || (g.waiting()
-                && !matches!(
-                    req,
-                    Request::Daemon
-                        | Request::Status
-                        | Request::Doctor
-                        | Request::WifiList
-                        | Request::ListDevices { .. }
-                        | Request::UnlockReset
-                ))
-        {
+        let metadata_only = matches!(
+            req,
+            Request::Daemon
+                | Request::Status
+                | Request::Doctor
+                | Request::WifiList
+                | Request::ListDevices { .. }
+                | Request::UnlockReset
+                | Request::UnlockResetDevice { .. }
+        );
+        if !metadata_only && let Err(message) = self.route_valid(g) {
+            return Err(Response::error(message).with_failure(Delivery::NotSent, FailureStage::Preflight));
+        }
+        if (req.is_device_action() && queued_at < g.connected_at) || (g.waiting() && !metadata_only) {
             return Err(Response::error(connection_changed()).with_failure(Delivery::NotSent, FailureStage::Preflight));
         }
         Ok(())

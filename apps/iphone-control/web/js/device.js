@@ -3,7 +3,7 @@ const CHECKS = [
   { name: tr('信任这台电脑'), fail: ['NeedsTrust'], hint: tr('运行 <code>iphone-control setup --reconfigure</code> 选「手机」，在设备上点「信任」。') },
   { name: tr('开发者模式'), fail: ['DeveloperModeOff'], hint: tr('在设备「设置 › 隐私与安全性 › 开发者模式」里打开，重启后确认。') },
   { name: tr('WDA 已签名安装'), fail: ['NeedsSigning'], hint: tr('运行 <code>iphone-control sign</code>，用免费 Apple ID 签名并安装。'), action: 'sign' },
-  { name: tr('WDA 运行中'), fail: ['WifiWdaUnverified', 'WdaStarting', 'NeedsUnlock', 'NeedsAutomationPin'], hint: '' }
+  { name: tr('WDA 运行中'), fail: ['WdaStarting', 'NeedsUnlock', 'NeedsAutomationPin'], hint: '' }
 ];
 /* 原生控制（iOS 27 起不用 WDA）：不签名、不启动 WDA，只挂开发者镜像、连无障碍服务 */
 const NATIVE_CHECKS = [...CHECKS.slice(0, 3),
@@ -167,8 +167,9 @@ function renderStatusPanel() {
   const checks = d?.state === 'Ready' ? allChecks : allChecks.slice(0, failAt + 1);
   const rows = checks.map((c,i) => {
     const issue = i === failAt;
-    const busy = issue && (d.state === 'WdaStarting' || d.state === 'Preparing');
-    const hint = issue && (c.hint || (busy && s?.route === 'none' ? STARTING_NO_HID : STARTING_HINT[d.state]));
+    const unverifiedWifiWda = d?.state_reason === 'wifi_wda_unverified';
+    const busy = issue && !unverifiedWifiWda && (d.state === 'WdaStarting' || d.state === 'Preparing');
+    const hint = issue && !unverifiedWifiWda && (c.hint || (busy && s?.route === 'none' ? STARTING_NO_HID : STARTING_HINT[d.state]));
     const label = issue ? (busy ? tr('进行中') : tr('需要处理')) : tr('已完成');
     const sign = issue && c.action === 'sign' && d.signed_in;
     return `<li>${icon(issue ? (busy ? 'loader' : 'info') : 'check', issue ? (busy ? 'spin' : '') : 'check-ok')}

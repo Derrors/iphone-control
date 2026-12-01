@@ -234,6 +234,7 @@ impl Daemon {
                 return Ok(ictl_l10n::tr!("无需自动重签", "No automatic re-sign needed").into());
             }
             self.gate.check_open()?;
+            self.route_valid(g)?;
             self.check_endpoint(g, endpoint)?;
             if g.missing.is_some() || g.device.as_ref().is_some_and(ictl_device::Device::identity_failed) {
                 return Err(ictl_l10n::tr!("设备连接尚未就绪", "The device connection is not ready").into());
@@ -346,7 +347,7 @@ impl Daemon {
         };
         // the device signed for is still the one this instance holds (no switch, no other lease since)
         let mut g = self.inner.lock().await;
-        let current = pass.as_ref().is_some_and(|p| p.current());
+        let current = pass.as_ref().is_some_and(|p| p.same_lease());
         let g = &mut *g;
         g.resigning = false;
         if resign_device.identity_failed() {

@@ -157,7 +157,7 @@ impl Daemon {
     /// whose orientation doesn't matter (it used to answer "landscape without a fresh WDA rotation… or turn it")
     async fn hid_touch_rotation(&self, g: &mut Inner) -> crate::error::Result<Rotation> {
         if !hid_supported(g.info.as_ref()) {
-            return Err(wda_down(&g.state, g.info.as_ref()).into());
+            return Err(wda_down(&g.state, g.state_reason, g.info.as_ref()).into());
         }
         // 原生控制：SpringBoard 直接给出四个方向（lockdown 服务，不用截图）
         if self.native(g)
@@ -194,7 +194,9 @@ impl Daemon {
         match self.route(g) {
             Route::Wda(w) => w.tap(x, y).await.map_err(Error::wda_input),
             Route::Native => Box::pin(self.native_tap(g, x, y)).await,
-            Route::Hid | Route::Unavailable => Err(Error::preflight(wda_down(&g.state, g.info.as_ref()))),
+            Route::Hid | Route::Unavailable => {
+                Err(Error::preflight(wda_down(&g.state, g.state_reason, g.info.as_ref())))
+            }
         }
     }
 
@@ -226,7 +228,7 @@ impl Daemon {
     ) -> crate::error::Result<&'a mut HidSession> {
         // 低版本建隧道只会报 service not found：直接说清楚
         if !hid_supported(g.info.as_ref()) {
-            return Err(wda_down(&g.state, g.info.as_ref()).into());
+            return Err(wda_down(&g.state, g.state_reason, g.info.as_ref()).into());
         }
         let screen = self.screen(g).await?;
         let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
@@ -347,7 +349,7 @@ impl Daemon {
 
     /// The status for people and agents, and the same as data for programs (the control page)
     pub(crate) async fn status(&self, g: &mut Inner) -> (String, StatusData) {
-        let mut daemon_line = ictl_l10n::trf!("守护进程: {}", "Daemon: {}", g.state.describe());
+        let mut daemon_line = ictl_l10n::trf!("守护进程: {}", "Daemon: {}", self.state_describe(g));
         if let Some(issue) = self.connection_issue(g) {
             daemon_line.push_str(&format!(" · {issue}"));
         }
@@ -355,15 +357,15 @@ impl Daemon {
             daemon_line.push_str(&ictl_l10n::trf!(" · 正在换到 {link}", " · Switching to {link}"));
         }
         // A sleeping Wi-Fi phone may retain its old WDA session during the grace period.
-        if g.waiting() {
+        if g.waiting() || self.usb_route_invalidated(g) {
             return (daemon_line, StatusData::default());
         }
         if let Some(d) = &g.device {
-            daemon_line.push_str(" · ");
-            daemon_line.push_str(crate::devices::link_label(
-                d.link(),
-                g.links.get(&d.udid).map(Vec::as_slice).unwrap_or_default(),
-            ));
+            let links = g.links.get(&d.udid).map(Vec::as_slice).unwrap_or_default();
+            if d.link() == ictl_device::Link::Wifi || links.contains(&ictl_device::Link::Wifi) {
+                daemon_line.push_str(" · ");
+                daemon_line.push_str(crate::devices::link_label(d.link(), links));
+            }
         }
         if let Some(l) = self.devices_line(g) {
             daemon_line = format!("{l}\n{daemon_line}");
@@ -376,11 +378,12 @@ impl Daemon {
                     let (text, data) = Box::pin(self.native_status(g, &unlock)).await;
                     return (format!("{text}\n{daemon_line}"), data);
                 }
-                let text = format!("{}\n{daemon_line}", wda_down(&g.state, g.info.as_ref()));
+                let text = format!("{}\n{daemon_line}", wda_down(&g.state, g.state_reason, g.info.as_ref()));
                 return (text, StatusData { native: true, ..Default::default() });
             }
             Route::Hid | Route::Unavailable => {
-                let text = format!("{}\n{}\n{daemon_line}", wda_down(&g.state, g.info.as_ref()), needs_wda());
+                let text =
+                    format!("{}\n{}\n{daemon_line}", wda_down(&g.state, g.state_reason, g.info.as_ref()), needs_wda());
                 return (text, StatusData::default());
             }
         };
@@ -435,7 +438,7 @@ impl Daemon {
             Some(p) => (p, "WDA"),
             None => {
                 if !hid_supported(g.info.as_ref()) {
-                    return Err(wda_down(&g.state, g.info.as_ref()).into());
+                    return Err(wda_down(&g.state, g.state_reason, g.info.as_ref()).into());
                 }
                 // the picture comes from CoreDevice's screencaptureservice either way; driven natively that is the
                 // normal path, without it WDA is down and «HID» tells the agent so (taps say «via HID» too)

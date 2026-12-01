@@ -70,7 +70,7 @@ language.addEventListener('change', () => {
  *                                 → { ok, message }
  *
  * 设备面板：
- *   GET  /api/daemon              → { state, state_text, last_error?, device: { name, model, ios, udid }, auto_unlock, devices, fixed, auto }  // 设备列表同 /api/devices
+ *   GET  /api/daemon              → { state, state_reason?, state_text, last_error?, device: { name, model, ios, udid }, auto_unlock, devices, fixed, auto }  // 设备列表同 /api/devices
  *   GET  /api/status              → { wda_ready, locked, foreground, foreground_id, width, height, route: "wda"|"hid"|"none" }
  *   GET  /api/devices             → { devices: [{ udid, name, model, ios, controlled }], fixed, auto }
  *   POST /api/select              { device } // UDID、设备名或 "auto"

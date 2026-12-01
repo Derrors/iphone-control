@@ -3,7 +3,6 @@ use ictl_device::{Device, Link};
 
 use crate::config::IosBackend;
 use crate::core::{Daemon, Inner};
-use crate::machine::DeviceState;
 
 pub(crate) fn finder_hint() -> &'static str {
     ictl_l10n::tr!(
@@ -249,7 +248,7 @@ impl Daemon {
 fn require_native_wifi(backend: IosBackend, info: &ictl_device::DeviceInfo) -> crate::error::Result<()> {
     match backend.resolved(Some(info)) {
         Some(IosBackend::Native) => Ok(()),
-        Some(_) => Err(DeviceState::WifiWdaUnverified.describe().into()),
+        Some(_) => Err(crate::machine::wifi_wda_unverified_message().into()),
         None => Err(ictl_l10n::tr!(
             "未能读取这台设备的 iOS 版本，请保持 USB 连接后重试",
             "Could not read this device's iOS version. Keep it connected by USB and retry."

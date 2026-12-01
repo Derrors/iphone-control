@@ -12,7 +12,6 @@
 //! 请求的分流、准入和执行
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -111,6 +110,10 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maintenance: Option<bool>,
     pub state: DeviceState,
+    /// Optional structured reason refining `state` (e.g. `"wifi_wda_unverified"` while keeping a backwards-compatible
+    /// base [`DeviceState`] for older CLI/viewer clients).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_reason: Option<String>,
     pub device: Option<DeviceInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<Link>,
@@ -163,6 +166,16 @@ pub struct Snapshot {
     /// `select` refuses every device: the default instance can't read the instance registry. Older daemons don't say
     #[serde(default)]
     pub no_switch: bool,
+}
+
+impl Snapshot {
+    /// Human-readable description of the daemon's state, including optional reason detail.
+    pub fn state_describe(&self) -> String {
+        if self.state_reason.as_deref() == Some(crate::machine::WIFI_WDA_UNVERIFIED) {
+            return crate::machine::wifi_wda_unverified_message();
+        }
+        self.state.describe()
+    }
 }
 
 /// Why this instance can't switch to a device: who has it (what `select` refuses, read when asked)
@@ -333,6 +346,7 @@ pub(crate) struct Inner {
     pub persisted: Persisted,
     pub dev: PerDevice,
     pub state: DeviceState,
+    pub state_reason: Option<&'static str>,
     pub device: Option<Device>,
     pub info: Option<DeviceInfo>,
     /// 最近一轮巡检时 USB 上接着的全部设备
@@ -515,9 +529,9 @@ pub fn device_label(i: &DeviceInfo) -> String {
 }
 
 /// WDA 不可用时的说明。HID 后备路线靠 iOS 27 起才有的 CoreDevice 屏幕服务，低版本不能说「照常用」
-pub(crate) fn wda_down(state: &DeviceState, info: Option<&DeviceInfo>) -> String {
-    if *state == DeviceState::WifiWdaUnverified {
-        return state.describe();
+pub(crate) fn wda_down(state: &DeviceState, state_reason: Option<&str>, info: Option<&DeviceInfo>) -> String {
+    if state_reason == Some(crate::machine::WIFI_WDA_UNVERIFIED) {
+        return crate::machine::wifi_wda_unverified_message();
     }
     // 没接设备时 WDA 不会自己起来，也没有 HID 后备
     if matches!(state, DeviceState::Absent) {
@@ -576,7 +590,7 @@ pub(crate) enum Route<'a> {
 
 /// The error for an action that needs WDA while it is down ([`wda_down`])
 pub(crate) fn wda_unavailable(g: &Inner) -> crate::error::Error {
-    wda_down(&g.state, g.info.as_ref()).into()
+    wda_down(&g.state, g.state_reason, g.info.as_ref()).into()
 }
 
 /// HID 后备路线（免 WDA 截图、点击）只有 iOS 27 起能用；不知道版本时照常尝试
@@ -594,6 +608,7 @@ impl Daemon {
             persisted,
             dev: PerDevice::default(),
             state: DeviceState::Absent,
+            state_reason: None,
             device: None,
             info: None,
             connected: Vec::new(),
@@ -636,6 +651,7 @@ impl Daemon {
             pid: Some(std::process::id()),
             maintenance: None,
             state: DeviceState::Absent,
+            state_reason: None,
             device: None,
             devices: Vec::new(),
             link: None,
@@ -701,7 +717,7 @@ impl Daemon {
     /// No request, task observation or detached work on the old attachment may cross this boundary.
     pub(crate) fn connection_changed(&self, g: &mut Inner, udid: &str) {
         g.connected_at = Instant::now();
-        self.gate.advance(g.lease.as_ref().map(crate::lease::Lease::hold));
+        self.gate.advance_attachment();
         self.gate.revoke_streams();
         self.tasks.connection_changed(udid);
     }
@@ -769,10 +785,34 @@ impl Daemon {
         {
             g.connected_at = Instant::now();
         }
-        if g.state != s {
+        let cleared_reason = g.state_reason.take().is_some();
+        if g.state != s || cleared_reason {
             self.log.log(&ictl_l10n::log_trf!("状态：{}", "State: {}", ictl_l10n::in_own_lang(|| s.describe())));
             g.state = s;
         }
+    }
+
+    /// Marks the active Wi-Fi attachment as needing WDA, which is unsupported over Wi-Fi.
+    /// Keeps a backwards-compatible `DeviceState::WdaStarting` base state alongside `state_reason`
+    /// so older CLI/viewer clients deserialize the snapshot cleanly (D12).
+    pub(crate) fn set_wifi_wda_unverified(&self, g: &mut Inner) {
+        let msg = ictl_l10n::in_own_lang(crate::machine::wifi_wda_unverified_message);
+        let s = DeviceState::WdaStarting { last_error: Some(msg.clone()) };
+        if g.handoff.take().is_some() {
+            g.connected_at = Instant::now();
+        }
+        if g.state != s || g.state_reason != Some(crate::machine::WIFI_WDA_UNVERIFIED) {
+            self.log.log(&ictl_l10n::log_trf!("状态：{msg}", "State: {msg}"));
+            g.state = s;
+            g.state_reason = Some(crate::machine::WIFI_WDA_UNVERIFIED);
+        }
+    }
+
+    pub(crate) fn state_describe(&self, g: &Inner) -> String {
+        if g.state_reason == Some(crate::machine::WIFI_WDA_UNVERIFIED) {
+            return crate::machine::wifi_wda_unverified_message();
+        }
+        g.state.describe()
     }
 
     /// 重读这台手机上的 WDA 描述文件（misagent，一次约几十毫秒）
@@ -830,20 +870,9 @@ impl Daemon {
         g.wda_misses.reset();
     }
 
-    /// Drops the tunnel, and on Wi-Fi also tears down any WDA / MJPEG route that shares its adapter.
+    /// Drops the CoreDevice tunnel (stopping HID media first).
     pub(crate) async fn drop_tunnel(&self, g: &mut Inner) {
         drop_tunnel(g).await;
-        if g.device.as_ref().is_some_and(|d| d.link() == Link::Wifi) && (g.wda.is_some() || g.runner.is_some()) {
-            self.mjpeg_route.send_replace(None);
-            if let Some(r) = g.runner.take() {
-                r.stop();
-            }
-            g.wda = None;
-            g.dev.display = None;
-            g.dev.display_verified_at = None;
-            g.wda_misses.reset();
-            self.wake.notify_one();
-        }
     }
 
     /// Blocks Wi-Fi immediately if the active wireless attachment failed TLS identity verification.
@@ -948,9 +977,14 @@ impl Daemon {
             pid: Some(std::process::id()),
             maintenance: None,
             state: g.state.clone(),
+            state_reason: g.state_reason.map(str::to_owned),
             device,
             devices,
-            endpoint_id: g.device.as_ref().filter(|_| !g.waiting()).map(|_| self.endpoint_id()),
+            endpoint_id: g
+                .device
+                .as_ref()
+                .filter(|_| !g.waiting() && !self.usb_route_invalidated(g))
+                .map(|_| self.endpoint_id()),
             link: g.device.as_ref().filter(|_| g.missing.is_none()).map(Device::link),
             links: g.links.clone(),
             handoff: g.handoff,

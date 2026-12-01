@@ -51,6 +51,7 @@ pub(super) async fn info(ctx: &Ctx) -> Result<Value, String> {
         "model_name": s.device.as_ref().and_then(|d| d.model_name()),
         "family": s.device.as_ref().map_or("unknown", |d| d.family()),
         "state": state_of(&s.state).0,
+        "state_reason": s.state_reason,
         // the picture as H.264 (`/video`) and with which encoder; null: MJPEG only
         "video": ctx.video.as_ref().and_then(|e| e.label()),
         // the phone's own screen video can be tried (`/video?src=device`): iOS 27 and later, not turned off
@@ -65,7 +66,6 @@ pub(super) fn state_of(s: &DeviceState) -> (&'static str, Option<String>) {
         DeviceState::DeveloperModeOff => ("DeveloperModeOff", None),
         DeviceState::NeedsUnlock => ("NeedsUnlock", None),
         DeviceState::NeedsSigning => ("NeedsSigning", None),
-        DeviceState::WifiWdaUnverified => ("WifiWdaUnverified", Some(s.describe())),
         DeviceState::WdaStarting { last_error } => ("WdaStarting", last_error.clone()),
         DeviceState::NeedsAutomationPin => ("NeedsAutomationPin", None),
         DeviceState::Preparing { last_error } => ("Preparing", last_error.clone()),
@@ -86,10 +86,14 @@ pub(super) fn device_json(d: &ictl_device::DeviceInfo) -> Value {
 /// with [`devices`]'s list too (the same snapshot), so the device panel asks one request less each round
 pub(super) async fn daemon(ctx: &Ctx) -> Result<Value, String> {
     let s = crate::client::snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
-    let (state, last_error) = state_of(&s.state);
+    let (state, mut last_error) = state_of(&s.state);
+    if s.state_reason.as_deref() == Some(ictl_daemon::machine::WIFI_WDA_UNVERIFIED) {
+        last_error = Some(ictl_daemon::machine::wifi_wda_unverified_message());
+    }
     let mut v = json!({
         "state": state,
-        "state_text": s.state.describe(),
+        "state_reason": s.state_reason,
+        "state_text": s.state_describe(),
         "link": s.link,
         "handoff": s.handoff,
         "connection_issue": s.connection_issue,

@@ -32,8 +32,8 @@ pub const WDA_PORT: u16 = 8100;
 pub const WDA_BIND_IP: &str = "127.0.0.1";
 
 /// Environment WDA is launched with, in the background (`Tunnel::launch_in_background`) or by XCTest
-pub fn launch_env(address: &str) -> [(&str, &str); 1] {
-    [("USE_IP", address)]
+pub fn launch_env() -> [(&'static str, &'static str); 1] {
+    [("USE_IP", WDA_BIND_IP)]
 }
 
 /// runner 等「Enable UI Automation」密码的时长是 60 秒（runner 自己的超时），多留 5 秒收它的报错
@@ -240,7 +240,7 @@ impl WdaRunner {
             ))
         })??;
         let env = cfg.runner_env.get_or_insert_with(plist::Dictionary::new);
-        for (k, v) in launch_env(WDA_BIND_IP) {
+        for (k, v) in launch_env() {
             env.insert(k.into(), v.into());
         }
 

@@ -210,7 +210,7 @@ impl Daemon {
                 fails += 1;
             }
         }
-        out.push(ictl_l10n::trf!("   状态：{}", "   State: {}", g.state.describe()));
+        out.push(ictl_l10n::trf!("   状态：{}", "   State: {}", self.state_describe(g)));
         if let Some(l) = self.devices_line(g) {
             out.push(format!("   {l}"));
         }
@@ -401,7 +401,7 @@ impl Daemon {
                 out.push(ictl_l10n::tr!("✅ WDA 就绪", "✅ WDA ready").into())
             }
             _ => {
-                out.push(ictl_l10n::trf!("❌ WDA 不可用：{}", "❌ WDA unavailable: {}", g.state.describe()));
+                out.push(ictl_l10n::trf!("❌ WDA 不可用：{}", "❌ WDA unavailable: {}", self.state_describe(g)));
                 fails += 1;
             }
         }

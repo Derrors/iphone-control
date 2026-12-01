@@ -507,7 +507,7 @@ async fn wait_started(reg: &Registered, force: bool) -> anyhow::Result<()> {
         let held = s.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&m.udid));
         let waiting = force && s.state == ictl_daemon::machine::DeviceState::Absent;
         if !(ok_id && ok_version && (held || waiting)) {
-            why = ictl_l10n::trf!("守护进程状态：{}", "the daemon's state: {}", s.state.describe());
+            why = ictl_l10n::trf!("守护进程状态：{}", "the daemon's state: {}", s.state_describe());
             continue;
         }
         // whose viewer answers on the port, asked without a token: what listens there isn't known yet
@@ -537,7 +537,7 @@ async fn list(default_socket: &Path) -> anyhow::Result<()> {
             Ok(Ok(s)) => {
                 let device =
                     s.device.as_ref().map(ictl_daemon::core::device_label).or(udid).unwrap_or_else(|| "-".into());
-                format!("{name:<10} {device:<40} {:<24} :{port}", s.state.describe())
+                format!("{name:<10} {device:<40} {:<24} :{port}", s.state_describe())
             }
             _ => format!(
                 "{name:<10} {:<40} {:<24} :{port}",

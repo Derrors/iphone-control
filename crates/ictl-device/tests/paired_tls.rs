@@ -157,9 +157,11 @@ async fn a_plaintext_refusal_backs_off_only_the_endpoint_that_replied() {
     let mut lockdown = LockdownClient::new(socket.unwrap());
     let (refused, ()) = tokio::join!(lockdown.start_session(&record), async {
         assert_eq!(command(&mut peer).await["Request"].as_string(), Some("StartSession"));
-        reply(&mut peer, &[("Error", "InvalidHostID".into())]).await;
+        // Derrors/idevice v0.1.68-1 defers retry on endpoint/protocol refusals while letting
+        // normal device-state replies (e.g. DeviceLocked, InvalidHostID) avoid a 30 s lockout.
+        reply(&mut peer, &[("EnableSessionSSL", false.into())]).await;
     });
-    assert!(refused.is_err());
+    assert!(matches!(refused, Err(IdeviceError::UnexpectedResponse(_))), "{refused:?}");
     assert!(!old.network_session.identity_failed());
     assert!(
         matches!(old.connect(addr.port()).await, Err(IdeviceError::Socket(e)) if e.kind() == std::io::ErrorKind::WouldBlock)
@@ -167,6 +169,49 @@ async fn a_plaintext_refusal_backs_off_only_the_endpoint_that_replied() {
     let replacement = UsbmuxdProvider { device_id: 2, network_session: Default::default(), ..old };
     let (connected, _) = tokio::join!(replacement.connect(addr.port()), phone.accept());
     assert!(connected.is_ok(), "other attachments for the same UDID may authenticate immediately");
+}
+
+#[tokio::test]
+async fn an_authenticated_network_session_is_not_frozen_by_a_transient_refusal() {
+    use idevice::{
+        provider::{IdeviceProvider, UsbmuxdProvider},
+        usbmuxd::{Connection, UsbmuxdAddr},
+    };
+    let phone = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = phone.local_addr().unwrap();
+    let provider = UsbmuxdProvider {
+        addr: UsbmuxdAddr::TcpSocket(addr),
+        device_id: 1,
+        tag: 1,
+        udid: "TEST".into(),
+        label: "test".into(),
+        connection_type: Connection::Network(addr),
+        network_session: Default::default(),
+    };
+    let device = KeyPair::generate().unwrap();
+    let record = pairing(cert(&device, 1));
+    let accept = acceptor(&TLS13, cert(&device, 2), &device);
+
+    // First connection authenticates the shared NetworkSession.
+    let (first, peer) = tokio::join!(provider.connect(addr.port()), phone.accept());
+    let mut first = first.unwrap();
+    let (peer, _) = peer.unwrap();
+    let (ok, accepted) = tokio::join!(first.start_session(&record, false), accept.accept(peer));
+    ok.unwrap();
+    accepted.unwrap();
+
+    // A transient pre-TLS refusal on a later dial does not freeze the authenticated session.
+    let (second, peer) = tokio::join!(provider.connect(addr.port()), phone.accept());
+    let mut lockdown = LockdownClient::new(second.unwrap());
+    let (mut peer, _) = peer.unwrap();
+    let (refused, ()) = tokio::join!(lockdown.start_session(&record), async {
+        assert_eq!(command(&mut peer).await["Request"].as_string(), Some("StartSession"));
+        reply(&mut peer, &[("EnableSessionSSL", false.into())]).await;
+    });
+    assert!(refused.is_err());
+    assert!(!provider.network_session.identity_failed());
+    let (third, _) = tokio::join!(provider.connect(addr.port()), phone.accept());
+    assert!(third.is_ok(), "an already authenticated session must not enter WouldBlock backoff: {third:?}");
 }
 
 #[tokio::test]

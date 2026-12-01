@@ -137,7 +137,7 @@ impl Daemon {
                 .ok_or_else(|| {
                     ictl_l10n::trf!("这个实例没有在控制 {udid}", "This instance isn't controlling {udid}")
                 })?;
-            if g.waiting() || device.link() != ictl_device::Link::Usb {
+            if g.waiting() || device.link() != ictl_device::Link::Usb || self.usb_route_invalidated(&g) {
                 return Err(ictl_l10n::tr!(
                     "WDA 桥接仅支持 USB，请用数据线连接并等待 USB 就绪",
                     "The WDA bridge requires USB. Connect the cable and wait for USB to be ready"

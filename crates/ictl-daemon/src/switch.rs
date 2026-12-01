@@ -426,7 +426,7 @@ impl Daemon {
         ictl_l10n::trf!(
             "已切换到 {label},之后固定控制这台。状态:{};{wait},先用 iphone-control status 或 iphone_status 确认就绪{pin}",
             "Switched to {label}; it stays selected from now on. State: {}; {wait}, check readiness with iphone-control status or iphone_status first{pin}",
-            g.state.describe()
+            self.state_describe(g)
         )
     }
 }

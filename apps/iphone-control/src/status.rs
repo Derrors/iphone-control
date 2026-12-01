@@ -9,7 +9,7 @@ use crate::client::snapshot;
 
 pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
     let s = snapshot(socket).await?;
-    println!("{}", ictl_l10n::trf!("状态      {}", "State     {}", s.state.describe()));
+    println!("{}", ictl_l10n::trf!("状态      {}", "State     {}", s.state_describe()));
     if let Some(d) = &s.device {
         println!(
             "{}",

@@ -73,7 +73,7 @@ D3 的原则不变：**不让没认证的东西出现在局域网上**。Wi-Fi �
 3. **作用于所有连接**：lockdown、CoreDeviceProxy 以及其他所有走 lockdown TLS 的服务都经过同一个 `create_client_config`，没有「先查一次、后面裸连」的空档。USB 也一样校验，免得两条路行为不同。
 4. **失败**：不匹配时这次连接失败，状态显示「手机身份校验失败」，Wi-Fi 下停止尝试这台、推送通知，请用户插线确认配对；不自动重新配对。
 
-Cargo 通过 `[patch.crates-io]` 锁定[无线补丁 `3fb44ad`](https://github.com/Julian0197/idevice/commit/3fb44ad9a90f5a75244e84e029e49fae48f01dec)，基于上游 `89702099`。依赖和主项目的测试均覆盖错误公钥和无效握手签名。上游合入补丁后可将依赖切回相应的上游提交。
+Cargo 通过 `[patch.crates-io]` 指向维护者 fork [Derrors/idevice](https://github.com/Derrors/idevice) 的 tag `v0.1.68-1`（`Cargo.lock` 锁提交，见 D1）。依赖和主项目的测试均覆盖错误公钥和无效握手签名。
 
 **没合入这个补丁之前，Wi-Fi 控制不放出**（不做成「有风险但可以打开」的开关）：Wi-Fi 上会输入锁屏密码、粘贴文字，冒充的手机能拿到它们。
 
@@ -81,7 +81,7 @@ Cargo 通过 `[patch.crates-io]` 锁定[无线补丁 `3fb44ad`](https://github.c
 
 - **已单独修复**（和 Wi-Fi 无关，D3 的补充）：后台启动 WDA 时在环境里带 `USE_IP=127.0.0.1`，8100、9100 只听手机的回环地址，局域网访问不到；旧版本启动的后台 WDA 重新启动一次。
 - **Wi-Fi 上**（第二版设计，暂未放行）：WDA 只听隧道里手机一侧的地址（`USE_IP=<隧道的服务器地址>`），守护进程经隧道的用户态 TCP 连它，不再经 usbmuxd 连手机端口。隧道重建后地址可能变，变了就重启 WDA；后台启动的 WDA 接回时也先核对它听的地址。绝不回退到连手机的局域网 IP。
-- 恢复无线 WDA 需要两项证据。启动前由手机系统确认即将运行的 runner 及内嵌 WDA 代码来自校验过的制品，并将连接绑定到该进程的监听器。InstallationProxy 提供的版本字段、CoreDevice 的 PID 和路径以及 WDA 的 `/status` 都无法提供完整证据。主机验证下载包的 SHA-256 仅用于下载缓存。此版本在启动或接管任何无线 WDA 前返回 `wifi_wda_unverified`，状态提示改用 USB。
+- 恢复无线 WDA 需要两项证据。启动前由手机系统确认即将运行的 runner 及内嵌 WDA 代码来自校验过的制品，并将连接绑定到该进程的监听器。InstallationProxy 提供的版本字段、CoreDevice 的 PID 和路径以及 WDA 的 `/status` 都无法提供完整证据。主机验证下载包的 SHA-256 仅用于下载缓存。此版本在启动或接管任何无线 WDA 前通过 `Snapshot::state_reason = "wifi_wda_unverified"`（基础 `state` 保持 `wda_starting` 以兼容旧版客户端反序列化）拒绝，状态提示改用 USB。
 - `wda-bridge` 只支持 USB。
 
 ### 4.3 只理会打开了 Wi-Fi 控制的手机

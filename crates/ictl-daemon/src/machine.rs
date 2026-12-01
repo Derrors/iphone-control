@@ -2,6 +2,19 @@
 
 use std::time::{Duration, Instant};
 
+/// Machine-readable [`crate::core::Snapshot::state_reason`] when a Wi-Fi device requires WDA,
+/// whose installed code identity cannot be verified over Wi-Fi.
+pub const WIFI_WDA_UNVERIFIED: &str = "wifi_wda_unverified";
+
+/// User-facing explanation for [`WIFI_WDA_UNVERIFIED`].
+pub fn wifi_wda_unverified_message() -> String {
+    ictl_l10n::tr!(
+        "无法验证手机上 WDA 的代码身份，请通过 USB 使用 WDA",
+        "Cannot verify the installed WDA code identity for Wi-Fi. Connect by USB to use WDA"
+    )
+    .into()
+}
+
 /// 设备状态（docs/architecture.md §3）
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -15,8 +28,6 @@ pub enum DeviceState {
     NeedsUnlock,
     /// 还没签名安装 WDA（iphone-control sign）
     NeedsSigning,
-    /// The installed WDA cannot be identified before a wireless launch.
-    WifiWdaUnverified,
     /// 正在建隧道、挂镜像、启动 WDA，或启动失败在退避
     WdaStarting {
         last_error: Option<String>,
@@ -45,7 +56,6 @@ impl DeviceState {
             Self::DeveloperModeOff => ictl_l10n::tr!("开发者模式未打开：运行 iphone-control setup", "Developer Mode is off: run iphone-control setup").into(),
             Self::NeedsUnlock => ictl_l10n::tr!("手机锁屏，隧道建不起来：请解锁手机", "The phone is locked, the tunnel can't be opened: unlock the phone").into(),
             Self::NeedsSigning => ictl_l10n::tr!("WDA 还没签名安装：运行 iphone-control sign", "WDA not signed and installed yet: run iphone-control sign").into(),
-            Self::WifiWdaUnverified => ictl_l10n::tr!("无法验证手机上 WDA 的代码身份，请通过 USB 使用 WDA", "Cannot verify the installed WDA code identity for Wi-Fi. Connect by USB to use WDA").into(),
             Self::WdaStarting { last_error: None } => ictl_l10n::tr!("正在启动 WDA", "Starting WDA").into(),
             Self::WdaStarting { last_error: Some(e) } => ictl_l10n::trf!("WDA 启动失败，稍后重试：{e}", "WDA failed to start, retrying later: {e}"),
             Self::NeedsAutomationPin => ictl_l10n::tr!("WDA 卡在手机上的「Enable UI Automation」密码框：请在手机上输入锁屏密码", "WDA is stuck at the “Enable UI Automation” passcode prompt on the phone: enter the passcode on the phone").into(),

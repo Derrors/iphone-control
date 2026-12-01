@@ -270,8 +270,21 @@ impl Daemon {
         let now = Instant::now();
         g.handoff = None;
         let since = g.missing.as_ref().map_or(now, |m| m.since);
-        // A sleeping wireless phone can disappear for minutes. Keep its logical selection.
-        if !g.missing.as_ref().is_some_and(|m| m.link == Link::Wifi) {
+        // A sleeping wireless phone can disappear for minutes. Keep its logical selection only
+        // when its wireless route is still allowed and supported (never for a WDA-only device).
+        let keep_missing = g.missing.as_ref().is_some_and(|m| {
+            let known_info = g
+                .info
+                .as_ref()
+                .filter(|i| i.udid.eq_ignore_ascii_case(&m.udid))
+                .or_else(|| g.infos.get(&m.udid).and_then(|c| c.value.as_ref()));
+            m.link == Link::Wifi
+                && g.state_reason != Some(crate::machine::WIFI_WDA_UNVERIFIED)
+                && g.persisted.wifi_enabled(&m.udid)
+                && !g.persisted.wifi_is_blocked(&m.udid)
+                && !self.wifi_backend_unsupported(known_info)
+        });
+        if !keep_missing {
             g.missing = None;
         }
         if let Some(d) = g.device.take() {
@@ -375,7 +388,7 @@ impl Daemon {
         let device = g.device.clone().expect("刚设置过");
 
         if seen.link == Link::Wifi && self.cfg.ios_backend.resolved(g.info.as_ref()) == Some(IosBackend::Wda) {
-            return self.set_state(g, DeviceState::WifiWdaUnverified);
+            return self.set_wifi_wda_unverified(g);
         }
         match device.paired().await {
             Ok(true) => {
@@ -431,7 +444,7 @@ impl Daemon {
             return Box::pin(self.native_online(g, device)).await;
         }
         if device.link() == Link::Wifi {
-            return self.set_state(g, DeviceState::WifiWdaUnverified);
+            return self.set_wifi_wda_unverified(g);
         }
         let bundle = match g.persisted.wda_bundle.clone() {
             Some(b) => b,

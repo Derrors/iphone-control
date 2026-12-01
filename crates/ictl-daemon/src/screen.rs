@@ -328,6 +328,7 @@ impl Daemon {
         low_bandwidth: bool,
     ) -> crate::error::Result<ictl_device::ScreenFeed> {
         self.gate.check_open()?;
+        self.route_valid(g)?;
         if g.waiting() {
             return Err(ictl_l10n::tr!("正在切换连接", "Switching connections").into());
         }

@@ -17,7 +17,6 @@
 //! and drops the intent either way ([`consume_intents`]).
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -38,9 +37,6 @@ pub struct Record {
     pub started: Option<String>,
     #[serde(default)]
     pub loopback: bool,
-    /// The peer address of the authenticated CoreDevice tunnel used to launch a wireless runner.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tunnel_address: Option<IpAddr>,
     pub owner_id: String,
     pub generation: u64,
     #[serde(default)]
@@ -48,13 +44,9 @@ pub struct Record {
 }
 
 impl Record {
-    pub(crate) fn address(&self) -> Option<IpAddr> {
-        if self.loopback { Some(Ipv4Addr::LOCALHOST.into()) } else { self.tunnel_address }
-    }
-
     /// May be attached to: launched as this version does, with its creation identity known, and not to be ended
     pub fn adoptable(&self) -> bool {
-        self.address().is_some() && !self.cleanup_pending && self.executable.is_some() && self.started.is_some()
+        self.loopback && !self.cleanup_pending && self.executable.is_some() && self.started.is_some()
     }
 
     /// Whether the process `pid`, with `executable` and its `started`, is the one recorded (creation identity)
@@ -216,7 +208,6 @@ mod tests {
             executable: Some("/private/var/containers/Bundle/Application/A/WebDriverAgentRunner-Runner.app/R".into()),
             started: Some("786000000.500000".into()),
             loopback: true,
-            tunnel_address: None,
             owner_id: "default".into(),
             generation: 0,
             cleanup_pending: false,

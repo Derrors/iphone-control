@@ -342,10 +342,13 @@ impl Daemon {
     pub(crate) fn list_devices_text(&self, g: &Inner, links: bool) -> String {
         let infos = self.connected_infos(g);
         if infos.is_empty() {
+            let usb_only = !links && g.persisted.wifi_udids.is_empty();
             return match self.pinned(g) {
-                Some(p) => {
-                    ictl_l10n::trf!("没有接着设备(选定的是 {p})", "No device connected (selected: {p})")
+                Some(p) if usb_only => {
+                    ictl_l10n::trf!("USB 上没有接着设备(选定的是 {p})", "No device connected over USB (selected: {p})")
                 }
+                None if usb_only => ictl_l10n::tr!("USB 上没有接着设备", "No device connected over USB").into(),
+                Some(p) => ictl_l10n::trf!("没有接着设备(选定的是 {p})", "No device connected (selected: {p})"),
                 None => ictl_l10n::tr!("没有接着设备", "No device connected").into(),
             };
         }

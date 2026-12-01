@@ -55,11 +55,11 @@ function stageNote() {
   if (S.handoff) return esc(handoffLabel(S.handoff));
   if (S.connectionIssue) return esc(S.connectionIssue);
   const d = S.daemon, name = d?.device?.name || S.deviceName || tr('设备');
+  if (d?.state_reason === 'wifi_wda_unverified') return esc(d.last_error || d.state_text || '');
   switch (d?.state || (frame.hasAttribute('data-absent') ? 'Absent' : null)) {
     case 'Absent': return '<span class="idle-heading">' + tr('未连接设备') + '</span>' + tr('用数据线连接 iPhone 或 iPad。');
     case 'NeedsTrust': case 'DeveloperModeOff':
       return `${esc(name)} ${esc(tr('还没设置好（配对、开发者模式）。在终端运行'))} <code>iphone-control setup --reconfigure</code>${esc(tr('，选「手机」。'))}`;
-    case 'WifiWdaUnverified': return esc(d.last_error);
     case 'NeedsSigning':
       return d.signed_in
         ? `${esc(name)} ${esc(tr('上还没装 WebDriverAgent。'))}<br>${signButton(tr('签名并安装 WDA'))}`

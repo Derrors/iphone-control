@@ -1,11 +1,10 @@
 //! 发往 WDA 的极简 HTTP/1.1。
 //!
-//! WDA is reached through USB or the paired CoreDevice tunnel. The host opens no listener (D3).
+//! WDA is reached only over USB through usbmuxd. The host opens no listener (D3).
 //! idevice 自带的 `WdaClient` 不支持 `excluded_attributes`、appium settings、W3C actions 等，
 //! 所以这里自己发请求：每个请求一条新连接，读够一个完整响应（Content-Length / chunked 结束块）就关掉。
 
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,7 +26,7 @@ pub trait Transport: Send + Sync {
     ) -> impl Future<Output = std::io::Result<(u16, Vec<u8>)>> + Send;
 }
 
-/// The route selected for a WDA process. Readiness, commands and the viewer use the same endpoint.
+/// The USB route selected for a WDA process. Readiness, commands and the viewer use the same endpoint.
 #[derive(Clone)]
 pub struct DeviceTransport {
     route: Route,
@@ -38,7 +37,6 @@ pub struct DeviceTransport {
 enum Route {
     Provider(Arc<dyn IdeviceProvider>),
     Usb(ictl_device::Device),
-    Tunnel { connector: ictl_device::TunnelConnector, address: IpAddr },
 }
 
 impl DeviceTransport {
@@ -47,21 +45,10 @@ impl DeviceTransport {
         Self { route: Route::Provider(provider), port }
     }
 
-    pub fn for_device(device: &ictl_device::Device, tunnel: &ictl_device::Tunnel) -> ictl_device::Result<Self> {
-        let route = match device.link() {
-            ictl_device::Link::Usb => Route::Usb(device.clone()),
-            ictl_device::Link::Wifi => {
-                Route::Tunnel { connector: tunnel.connector(), address: tunnel.server_address() }
-            }
-        };
-        Ok(Self { route, port: crate::runner::WDA_PORT })
-    }
-
-    pub fn bind_address(&self) -> IpAddr {
-        match &self.route {
-            Route::Provider(_) | Route::Usb(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            Route::Tunnel { address, .. } => *address,
-        }
+    /// USB-only transport that checks the mux device ID and UDID pair on each dial.
+    pub fn for_usb(device: &ictl_device::Device) -> ictl_device::Result<Self> {
+        device.usb_provider()?;
+        Ok(Self { route: Route::Usb(device.clone()), port: crate::runner::WDA_PORT })
     }
 
     pub async fn connect_port(&self, port: u16) -> std::io::Result<Box<dyn idevice::ReadWrite>> {
@@ -74,7 +61,6 @@ impl DeviceTransport {
                 .map_err(|e| unavailable(e.to_string()))?
                 .get_socket()
                 .ok_or_else(|| unavailable(ictl_l10n::tr!("连接没有套接字", "the connection has no socket").into())),
-            Route::Tunnel { connector, .. } => connector.connect(port).await.map_err(|e| unavailable(e.to_string())),
         }
     }
 }

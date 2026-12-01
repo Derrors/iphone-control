@@ -747,25 +747,7 @@ pub struct Tunnel {
     screenshots: Option<ScreenCaptureServiceClient<Box<dyn idevice::ReadWrite>>>,
 }
 
-/// A TCP connector to the device side of one authenticated tunnel.
-#[derive(Debug, Clone)]
-pub struct TunnelConnector(AdapterHandle);
-
-impl TunnelConnector {
-    pub async fn connect(&self, port: u16) -> Result<Box<dyn idevice::ReadWrite>> {
-        limit("tunnel TCP", QUERY, async { Ok(Box::new(self.0.clone().connect(port).await?) as _) }).await
-    }
-}
-
 impl Tunnel {
-    pub fn server_address(&self) -> std::net::IpAddr {
-        self.adapter.peer_ip()
-    }
-
-    pub fn connector(&self) -> TunnelConnector {
-        TunnelConnector(self.adapter.clone())
-    }
-
     /// RSD 里是否提供某个服务（例如 iOS 27 的 `com.apple.coredevice.hid.universalhidservice`）
     pub fn has_service(&self, name: &str) -> bool {
         self.handshake.services.contains_key(name)

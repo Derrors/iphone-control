@@ -6,11 +6,15 @@
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-02
+
+经 Wi-Fi 控制已配对的 iPhone；AI 任务进行中可以补充一句话，不用停掉重开。
+
 ### 新功能
 
-- iOS 27 及以上使用原生后端时，已配对的 iPhone 通过 USB 启用无线控制后，拔线可在同一 MCP 会话中继续操作，插回后自动切回 USB（#238）。
-
+- iOS 27 及以上使用原生后端时，已配对的 iPhone 通过 USB 启用无线控制（`iphone-control wifi on`）后，拔线可在同一 MCP 会话中继续操作，几秒内经 Wi-Fi 就绪，插回后自动切回 USB；`wifi off` 立即撤销（#238、#244）。
 - 无线安装期间插回 USB，安装和实时画面可以继续。设备恢复就绪后，控制台会重试 H.264 画面，换线后也会刷新已打开的 App 列表（#238）。
+- 给进行中的 AI 任务补一句话（「用第二个账号」「跳过领券页」），不用停掉重开：在控制台、`iphone-control task say <id> <话>` 或 `POST /api/agent/tasks/<id>/say` 发送，AI 随下一次工具结果看到，工具还在执行时说的也一样（#242、#243）。
 
 ## [0.3.3] - 2026-11-29
 
@@ -515,7 +519,8 @@
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.4...HEAD
+[0.3.4]: https://github.com/Derrors/iphone-control/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/Derrors/iphone-control/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/Derrors/iphone-control/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Derrors/iphone-control/compare/v0.3.0...v0.3.1

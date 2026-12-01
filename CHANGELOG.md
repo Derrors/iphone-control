@@ -6,11 +6,15 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-02
+
+Control a paired iPhone over Wi-Fi, and add a word to a running AI task without stopping it.
+
 ### New
 
-- After enabling Wi-Fi control over USB, a paired iPhone on the iOS 27+ native backend can stay connected to the same MCP session when unplugged and switch back to USB when reconnected (#238).
-
+- After enabling Wi-Fi control over USB (`iphone-control wifi on`), a paired iPhone on the iOS 27+ native backend can stay connected to the same MCP session when unplugged, ready over Wi-Fi within seconds, and switch back to USB when reconnected; `wifi off` revokes it at once (#238, #244).
 - Plugging USB back in during a wireless installation keeps the installation and live view running. The viewer retries H.264 when the phone becomes ready and refreshes the open Apps tab after a handoff (#238).
+- Tell a running AI task something ("use the second account", "skip the coupon page") without stopping it, from the control page, `iphone-control task say <id> <words>` or `POST /api/agent/tasks/<id>/say`: the AI sees it with its next tool result, even when said while a tool is still running (#242, #243).
 
 ## [0.3.3] - 2026-11-29
 
@@ -515,7 +519,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.4...HEAD
+[0.3.4]: https://github.com/Derrors/iphone-control/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/Derrors/iphone-control/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/Derrors/iphone-control/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Derrors/iphone-control/compare/v0.3.0...v0.3.1

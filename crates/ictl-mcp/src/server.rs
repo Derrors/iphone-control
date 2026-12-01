@@ -118,12 +118,13 @@ impl McpServer {
                 return Ok(r.into());
             }
             match task::before(&self.socket, &request.name, &args).await {
-                task::Before::Go(step, said) => {
+                task::Before::Go(step, mut said) => {
                     let t0 = std::time::Instant::now();
                     let mut r = protocol::as_task(None, Some(step), self.call_tool_inner(request)).await;
                     if let Ok(CallToolResponse::Complete(c)) = &mut r {
                         let v = serde_json::to_value(&*c).unwrap_or_default();
-                        task::after(&self.socket, step, &v, t0.elapsed().as_millis() as u64).await;
+                        // before the tool, and while it ran
+                        said.extend(task::after(&self.socket, step, &v, t0.elapsed().as_millis() as u64).await);
                         // the user's words first: the agent reads them before what the tool found
                         if !said.is_empty() {
                             c.content.insert(0, ContentBlock::text(task::said_text(&said)));

@@ -241,4 +241,9 @@ fn steering_leaves_the_other_task_requests_as_they_were() {
     let go = TaskStepGo { step: 3, said: vec!["用第二个账号".into()] };
     assert_eq!(TaskStepGo::parse(&go.text()), go);
     assert_eq!(TaskStepGo { step: 3, said: vec![] }.text(), "3", "nothing said: what older clients read");
+    let done = Request::TaskStepDone { step: 3, ok: true, ms: 1, text: "x".into(), steer: false };
+    assert_eq!(
+        serde_json::to_string(&done).unwrap(),
+        r#"{"op":"task_step_done","step":3,"ok":true,"ms":1,"text":"x"}"#
+    );
 }

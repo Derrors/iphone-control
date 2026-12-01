@@ -608,10 +608,16 @@ impl Tasks {
                 Ok(t) => t.step(tool, args, *steer, gone).await,
                 Err(r) => r,
             },
-            Request::TaskStepDone { step, ok, ms, text } => match self.actor(token) {
+            Request::TaskStepDone { step, ok, ms, text, steer } => match self.actor(token) {
                 Ok(t) => {
                     t.step_done(*step, *ok, *ms, text, None);
-                    Response::text("ok")
+                    // what the user said while the tool ran goes back with its result, a round sooner
+                    let said = if *steer { t.said_with_result(*step, gone) } else { Vec::new() };
+                    if said.is_empty() {
+                        Response::text("ok")
+                    } else {
+                        Response::text(crate::protocol::TaskStepGo { step: *step, said }.text())
+                    }
                 }
                 Err(r) => r,
             },

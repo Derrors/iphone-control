@@ -393,7 +393,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         steer: bool,
     },
-    /// With the task's token: the tool call's result, shown on the page
+    /// With the task's token: the tool call's result, shown on the page. With `steer`, what the user said while the
+    /// tool ran goes back with its result: the text is then [`TaskStepGo`] as JSON instead of `ok`
     TaskStepDone {
         step: u64,
         ok: bool,
@@ -401,6 +402,10 @@ pub enum Request {
         ms: u64,
         #[serde(default)]
         text: String,
+        /// The client puts the user's messages in front of the tool's result (as for [`Request::TaskStep`]). Older
+        /// daemons ignore it and answer `ok`; without it a newer daemon keeps the messages for the next step
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        steer: bool,
     },
     /// With the task's token: waits until the user approves (text) or rejects (error) a sensitive action
     TaskConfirm {

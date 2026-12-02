@@ -152,6 +152,8 @@ impl Daemon {
         Self::hide_wifi(g, udid);
         if g.persisted.block_wifi_udid(udid) {
             g.persisted.save(&self.cfg.state_file());
+            // its heartbeat stops now, not at the next round (one may be minutes away while a request holds `g`)
+            self.sync_discovery(g);
             self.notify(g, crate::notify::Event::WifiIdentity(udid.to_owned()));
             self.publish(g);
             self.wake.notify_one();
@@ -258,6 +260,10 @@ impl Daemon {
         next.try_save(&self.cfg.state_file())?;
         g.persisted = next;
         self.sync_discovery(g);
+        if on && let Some(d) = ictl_device::discovery::get() {
+            // turned on again over USB, maybe after pairing again: not with the pairing record kept from before
+            d.refresh(&udid);
+        }
         self.wake.notify_one();
         if !on {
             if g.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&udid) && d.link() == Link::Wifi)

@@ -284,10 +284,20 @@ fn ioreg_has_ios_device(out: &str) -> bool {
 /// How a [`Device`] reaches its phone: usbmuxd's route (USB through usbmuxd, Wi-Fi straight to the advertised
 /// address over paired, pinned TLS), with the pairing record from usbmuxd, or the one [`discovery`] keeps for a
 /// phone it found itself (Linux's usbmuxd exits once the last phone is unplugged, and has no network devices)
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Transport {
     mux: UsbmuxdProvider,
     pairing: Option<idevice::pairing_file::PairingFile>,
+}
+
+/// Without the pairing record: its `Debug` prints the private keys
+impl std::fmt::Debug for Transport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Transport")
+            .field("mux", &self.mux)
+            .field("pairing", &self.pairing.as_ref().map(|_| "<kept>"))
+            .finish()
+    }
 }
 
 impl IdeviceProvider for Transport {

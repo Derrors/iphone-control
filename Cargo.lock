@@ -1998,6 +1998,7 @@ dependencies = [
  "ictl-ui",
  "ictl-webinspector",
  "idevice",
+ "libc",
  "mdns-sd",
  "plist",
  "rcgen",

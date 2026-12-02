@@ -27,14 +27,22 @@ impl Daemon {
 
         out.push(ictl_l10n::tr!("== 设备连接", "== Device connection").into());
         match &host.usbmuxd {
-            Ok(_) if !host.usbmuxd_up => out.push(
+            // nothing on USB: Linux's usbmuxd has exited after the last phone. A phone on USB without it is the error below
+            Ok(_) if !host.usbmuxd_up && host.usb != Some(true) => out.push(
                 ictl_l10n::tr!(
                     "ℹ️ usbmuxd 没在运行（Linux 上拔掉最后一台手机后它会退出），不影响经 Wi-Fi 控制",
                     "ℹ️ usbmuxd isn't running (on Linux it exits once the last phone is unplugged); control over Wi-Fi is unaffected"
                 )
                 .into(),
             ),
-            Ok(_) => out.push(ictl_l10n::tr!("✅ usbmuxd 在运行", "✅ usbmuxd is running").into()),
+            Ok(_) if host.usbmuxd_up => out.push(ictl_l10n::tr!("✅ usbmuxd 在运行", "✅ usbmuxd is running").into()),
+            Ok(_) => {
+                out.push(ictl_l10n::tr!(
+                    "❌ USB 上接着手机，但 usbmuxd 没在运行\n     → 用的是系统的 usbmuxd 服务（插上手机时由 udev 拉起）：确认已安装 usbmuxd，重新插一次手机",
+                    "❌ A phone is on USB but usbmuxd isn't running\n     → using the system usbmuxd service (udev starts it when the phone is plugged in): make sure usbmuxd is installed and plug the phone in again"
+                ).into());
+                fails += 1;
+            }
             Err(e) => {
                 out.push(ictl_l10n::trf!("❌ 连不上 usbmuxd：{e}\n     → {}", "❌ Can't reach usbmuxd: {e}\n     → {}",
                     if cfg!(target_os = "macos") {
@@ -128,7 +136,8 @@ impl Daemon {
                                 d.udid.eq_ignore_ascii_case(&udid) && d.link() == ictl_device::Link::Wifi
                             }) && g.state == DeviceState::Ready
                                 && g.connected_at.elapsed() > Duration::from_secs(10);
-                        let own = self.cfg.own_wifi_discovery;
+                        // by where this endpoint comes from: usbmuxd may list network devices too (macOS, netmuxd)
+                        let own = network.is_some_and(ictl_device::discovery::owns);
                         out.push(
                             match (active, own) {
                                 (true, false) => ictl_l10n::tr!(
@@ -590,7 +599,6 @@ fn current_probe(g: &Inner, listed: &ictl_device::Endpoint, listed_at: std::time
     !g.waiting() && g.connected_at <= listed_at && g.device.as_ref().is_some_and(|d| d.is_endpoint(listed))
 }
 
-/// [`Daemon::doctor`]'s checks of this machine ([`Daemon::doctor_host`])
 /// What the daemon's own discovery says of a Wi-Fi phone it doesn't reach now
 fn discovery_line(udid: &str, report: Option<&ictl_device::discovery::Report>) -> String {
     let Some(r) = report else {
@@ -614,6 +622,7 @@ fn discovery_line(udid: &str, report: Option<&ictl_device::discovery::Report>) -
     }
 }
 
+/// [`Daemon::doctor`]'s checks of this machine ([`Daemon::doctor_host`])
 pub(crate) struct DoctorHost {
     listed_at: std::time::Instant,
     usbmuxd: Result<Vec<ictl_device::Endpoint>, String>,

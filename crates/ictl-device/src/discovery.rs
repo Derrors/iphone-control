@@ -50,6 +50,8 @@ const PAIRING_MAX: u64 = 64 * 1024;
 
 static DISCOVERY: OnceLock<Discovery> = OnceLock::new();
 static NEXT_ID: AtomicU32 = AtomicU32::new(FIRST_ID);
+/// Numbers each read of a pairing record: only the latest one for a phone may store what it read
+static NEXT_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Starts browsing for, and keeping alive, the phones later named by [`Discovery::set_targets`]. Once per process;
 /// later calls return the running one. `on_change` is called (from any thread) whenever a phone is found or lost, so
@@ -203,8 +205,11 @@ struct Target {
     /// As Wi-Fi control was turned on for it: usbmuxd and its files are case-sensitive
     udid: String,
     pairing: Option<PairingFile>,
-    /// Read the pairing record again before the next attempt, keeping this one should that fail
+    /// Read the pairing record again before the next attempt, keeping this one should that fail. Cleared when the read
+    /// starts: set again meanwhile (`wifi on`), it is read once more after
     reread_pairing: bool,
+    /// The read of the pairing record started last ([`NEXT_READ`])
+    pairing_read: u64,
     /// The attachment kept alive now
     attached: Option<Endpoint>,
     /// The id of the last attachment tried (whose heartbeat may be running)
@@ -228,6 +233,7 @@ impl Target {
             udid: udid.to_owned(),
             pairing: None,
             reread_pairing: false,
+            pairing_read: 0,
             attached: None,
             last_id: None,
             task: None,
@@ -263,7 +269,7 @@ impl Advert {
         let props = s.get_properties();
         let auth_tags =
             props.iter().filter(|p| is_auth_tag_key(p.key())).filter_map(|p| p.val().map(<[u8]>::to_vec)).collect();
-        let mut addresses: Vec<SocketAddr> = s
+        let addresses: Vec<SocketAddr> = s
             .get_addresses()
             .iter()
             .filter_map(|a| match a {
@@ -271,13 +277,11 @@ impl Advert {
                 other => usable(other.to_ip_addr(), 0),
             })
             .collect();
-        addresses.sort_by_key(address_rank);
-        addresses.dedup();
         Self {
             identifier: s.get_property_val("identifier").flatten().map(<[u8]>::to_vec),
             auth_tags,
             mac: s.get_fullname().split_once('@').map(|(mac, _)| mac.to_owned()),
-            addresses,
+            addresses: ordered(addresses),
             seen: Instant::now(),
         }
     }
@@ -329,6 +333,13 @@ fn usable(ip: IpAddr, scope: u32) -> Option<SocketAddr> {
         }
         IpAddr::V6(v6) => Some(SocketAddr::V6(SocketAddrV6::new(v6, 0, 0, 0))),
     }
+}
+
+/// By [`address_rank`], then by address: the same order every time, and each address once
+fn ordered(mut addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    addresses.sort_by_key(|a| (address_rank(a), *a));
+    addresses.dedup();
+    addresses
 }
 
 /// IPv4 before IPv6, routable IPv6 before link-local
@@ -431,7 +442,9 @@ async fn manage(shared: Arc<Shared>) {
                     continue;
                 }
                 if t.pairing.is_none() || t.reread_pairing {
-                    let task = tokio::spawn(load_pairing(shared.clone(), k.clone(), t.udid.clone()));
+                    t.reread_pairing = false;
+                    t.pairing_read = NEXT_READ.fetch_add(1, Ordering::Relaxed);
+                    let task = tokio::spawn(load_pairing(shared.clone(), k.clone(), t.udid.clone(), t.pairing_read));
                     t.task = Some(task.abort_handle());
                 } else {
                     attach.push(k.clone());
@@ -452,13 +465,13 @@ async fn manage(shared: Arc<Shared>) {
 
 /// Reads the pairing record for the target `k`. A failure keeps the record it had: losing it, with usbmuxd gone and
 /// its directory unreadable, would lose the phone until it is plugged in again
-async fn load_pairing(shared: Arc<Shared>, k: String, udid: String) {
+async fn load_pairing(shared: Arc<Shared>, k: String, udid: String, read_id: u64) {
     let read = read_pairing(&udid).await;
     {
         let mut targets = shared.lock_targets();
-        let Some(t) = targets.get_mut(&k) else { return };
+        // a read for a phone let go of (and wanted again) meanwhile is not this one's
+        let Some(t) = targets.get_mut(&k).filter(|t| t.pairing_read == read_id) else { return };
         t.task = None;
-        t.reread_pairing = false;
         match read {
             Ok(p) => t.pairing = Some(p),
             Err(e) => {
@@ -720,16 +733,20 @@ mod tests {
 
     #[test]
     fn ipv4_is_tried_before_ipv6_and_link_local_last() {
-        let mut addresses: Vec<SocketAddr> = vec![
-            SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 0, 0, 3)),
-            "[2001:db8::1]:0".parse().unwrap(),
-            "192.168.10.31:0".parse().unwrap(),
-        ];
-        addresses.sort_by_key(address_rank);
-        assert_eq!(addresses[0], "192.168.10.31:0".parse().unwrap());
-        assert_eq!(addresses[1], "[2001:db8::1]:0".parse().unwrap());
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let link_local = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 0, 0, 3));
+        // in whatever order mDNS gives them, repeated (one per interface it was heard on) apart from each other
+        let addresses = ordered(vec![
+            link_local,
+            a("192.168.10.32:0"),
+            a("[2001:db8::1]:0"),
+            a("192.168.10.31:0"),
+            link_local,
+            a("192.168.10.32:0"),
+        ]);
+        assert_eq!(addresses, [a("192.168.10.31:0"), a("192.168.10.32:0"), a("[2001:db8::1]:0"), link_local]);
         // the interface stays with a link-local address: without it the connection has nowhere to go
-        assert!(matches!(addresses[2], SocketAddr::V6(v6) if v6.scope_id() == 3));
+        assert!(matches!(addresses[3], SocketAddr::V6(v6) if v6.scope_id() == 3));
     }
 
     #[test]

@@ -126,9 +126,9 @@ Viewer 要用令牌登录（见下面的 `viewer`）。持有令牌的人（只�
 
 原生无线控制适用于 iOS 27 及以上。当前配对接口无法核验手机上 WDA 的代码身份，因此 iOS 17～26 或强制 WDA 模式需通过 USB 使用 WDA。
 
-标准 Linux usbmuxd 只发现 USB 设备。无线控制需要能列出已配对网络设备的 usbmuxd。
+Linux 上守护进程自己在局域网里找打开了 Wi-Fi 控制的手机并保活，不需要 usbmuxd 支持网络设备；拔掉最后一台手机后 usbmuxd 退出也不影响。手机和电脑要在同一子网；在容器里运行要用 `--network host`。macOS 上用系统 usbmuxd 发现的网络设备（`ICTL_WIFI_DISCOVERY`，见[配置](./configuration)）。
 
-如果拔线后设备消失，用 USB 接回，在 Finder 中打开这台 iPhone 的「通用」，勾选「接入 Wi-Fi 时显示此 iPhone」，然后点「应用」。即使 `doctor` 已读到手机上的 `EnableWifiConnections=true`，也请核对 Finder 里的选项。企业或访客 Wi-Fi 可能把同一网络名称下的设备分配到不同子网。可用允许设备互访的同一子网复测。
+在 macOS 上如果拔线后设备消失，用 USB 接回，在 Finder 中打开这台 iPhone 的「通用」，勾选「接入 Wi-Fi 时显示此 iPhone」，然后点「应用」。即使 `doctor` 已读到手机上的 `EnableWifiConnections=true`，也请核对 Finder 里的选项。企业或访客 Wi-Fi 可能把同一网络名称下的设备分配到不同子网。可用允许设备互访的同一子网复测。
 
 ## 自动解锁
 

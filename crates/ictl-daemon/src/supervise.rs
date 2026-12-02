@@ -83,6 +83,7 @@ impl Daemon {
             self.poll_start(g).await;
         }
 
+        self.sync_discovery(g);
         let devices = match ictl_device::list_endpoints().await {
             Ok(d) => {
                 g.list_errors = 0;
@@ -349,8 +350,9 @@ impl Daemon {
             }
             match g.device.take() {
                 Some(old) if old.udid.eq_ignore_ascii_case(&seen.udid) => self.log.log(&ictl_l10n::log_trf!(
-                    "手机重新接入（usbmuxd 编号 {} → {}），重建连接",
-                    "Phone reconnected (usbmuxd id {} → {}), reconnecting",
+                    // the id is usbmuxd's, or one `ictl_device::discovery` gave a phone it found on Wi-Fi itself
+                    "手机重新接入（连接编号 {} → {}），重建连接",
+                    "Phone reconnected (connection id {} → {}), reconnecting",
                     old.device_id(),
                     seen.device_id
                 )),

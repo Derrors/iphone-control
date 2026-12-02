@@ -42,6 +42,8 @@ pub const SCREEN_H: &str = "SCREEN_H";
 pub const RESIGN_CHECK_HOURS: &str = "RESIGN_CHECK_HOURS";
 pub const RESIGN_MIN_DAYS: &str = "RESIGN_MIN_DAYS";
 pub const WIFI_HANDOFF_SECS: &str = "ICTL_WIFI_HANDOFF_SECS";
+/// Who finds Wi-Fi phones: `auto` (the default: this daemon on Linux, usbmuxd on macOS), `self`, `usbmuxd`
+pub const WIFI_DISCOVERY: &str = "ICTL_WIFI_DISCOVERY";
 pub const OFFLINE_ALERT_MIN: &str = "OFFLINE_ALERT_MIN";
 pub const DATA_DIR: &str = "ICTL_DATA_DIR";
 pub const SOCKET: &str = "ICTL_SOCKET";
@@ -105,6 +107,7 @@ pub const ALL: &[Var] = &[
     var(RESIGN_CHECK_HOURS, Kind::Setting, true),
     var(RESIGN_MIN_DAYS, Kind::Setting, true),
     var(WIFI_HANDOFF_SECS, Kind::Setting, false),
+    var(WIFI_DISCOVERY, Kind::Setting, false),
     var(OFFLINE_ALERT_MIN, Kind::Setting, true),
     var(DATA_DIR, Kind::Setting, true),
     var(SOCKET, Kind::Setting, true),

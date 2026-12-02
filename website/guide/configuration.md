@@ -53,6 +53,7 @@ iphone-control service restart
 | `RESIGN_MIN_DAYS` | `2` | 描述文件剩余不到几天时重签（仅 WDA 设备） |
 | `RESIGN_CHECK_HOURS` | `6` | 每隔几小时检查一次；手机重新连上或切换设备后 1 分钟内也查一次（仅 WDA 设备） |
 | `ICTL_WIFI_HANDOFF_SECS` | 30 | 拔线后等待同一台手机通过 Wi-Fi 出现的秒数。 |
+| `ICTL_WIFI_DISCOVERY` | `auto` | 谁来发现经 Wi-Fi 的手机。`self`：守护进程自己在局域网里找（Bonjour）并保活，不需要 usbmuxd 支持网络设备；`usbmuxd`：用 usbmuxd 列出的网络设备。`auto` 在 Linux 上是 `self`，在 macOS 上是 `usbmuxd` |
 | `OFFLINE_ALERT_MIN` | `10` | 手机离线超过几分钟推送提醒，`0` 不提醒 |
 
 MCP 服务由 AI 客户端拉起，注册时写进去的环境变量优先于设置文件。引导和 `iphone-control mcp-config` 会把当时的 `IPHONE_CONTROL_LANG=en`、`IPHONE_CONTROL_DEV_TOOLS=1` 写进注册命令，所以改了这两项以后要重新注册：运行 `iphone-control setup --reconfigure` 选「注册 MCP」，再开一个新的会话。

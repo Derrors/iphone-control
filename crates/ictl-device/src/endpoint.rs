@@ -41,12 +41,46 @@ impl Endpoint {
     }
 }
 
+/// usbmuxd's devices, and the Wi-Fi phones [`crate::discovery`] keeps reachable itself (when it runs)
 pub async fn list_endpoints() -> Result<Vec<Endpoint>> {
-    limit(ictl_l10n::text!("列出 usbmuxd 设备", "list usbmuxd devices"), QUERY, async {
-        let mut mux = usbmuxd_addr().connect(0).await?;
+    let found = crate::discovery::get().map(|d| d.endpoints());
+    let tolerate_absent = found.is_some();
+    let listed = limit(ictl_l10n::text!("列出 usbmuxd 设备", "list usbmuxd devices"), QUERY, async {
+        let mut mux = match usbmuxd_addr().connect(0).await {
+            Ok(mux) => mux,
+            // Linux's usbmuxd runs only while a phone is plugged in (its udev rule ends it with the last one): no
+            // usbmuxd then is no USB device, not an error, when the phones on Wi-Fi are found without it
+            Err(e) if tolerate_absent && mux_absent(&e) => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
         Ok(mux.get_devices().await?.into_iter().filter_map(Endpoint::from_mux).collect())
     })
-    .await
+    .await?;
+    Ok(match found {
+        Some(found) => merge_found(listed, found),
+        None => listed,
+    })
+}
+
+/// Whether usbmuxd answers on its socket (Linux's runs only while a phone is plugged in)
+pub async fn usbmuxd_running() -> bool {
+    tokio::time::timeout(QUERY, usbmuxd_addr().connect(0)).await.is_ok_and(|r| r.is_ok())
+}
+
+/// The phones found here that usbmuxd doesn't list over Wi-Fi itself (macOS's does, when discovery is forced on)
+fn merge_found(mut listed: Vec<Endpoint>, found: Vec<Endpoint>) -> Vec<Endpoint> {
+    for e in found {
+        if !listed.iter().any(|l| l.link == Link::Wifi && l.udid.eq_ignore_ascii_case(&e.udid)) {
+            listed.push(e);
+        }
+    }
+    listed
+}
+
+/// usbmuxd's socket isn't there or nothing listens on it: usbmuxd isn't running
+pub(crate) fn mux_absent(e: &idevice::IdeviceError) -> bool {
+    matches!(e, idevice::IdeviceError::Socket(io)
+        if matches!(io.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused))
 }
 
 /// Physical USB endpoints only, including for pairing and setup.
@@ -63,6 +97,37 @@ pub async fn list_devices() -> Result<Vec<UsbDevice>> {
 mod tests {
     use super::*;
     use crate::{Device, DeviceError};
+
+    #[test]
+    fn a_phone_found_on_wifi_is_added_unless_usbmuxd_lists_it_on_wifi_itself() {
+        let usb = Endpoint { udid: "phone-a".into(), device_id: 4, link: Link::Usb, network_address: None };
+        let found = |udid: &str| Endpoint {
+            udid: udid.into(),
+            device_id: 0x7000_0001,
+            link: Link::Wifi,
+            network_address: Some("192.168.10.31:0".parse().unwrap()),
+        };
+        // plugged in too: both are listed, the daemon prefers USB
+        assert_eq!(merge_found(vec![usb.clone()], vec![found("PHONE-A")]), vec![usb.clone(), found("PHONE-A")]);
+        // macOS's usbmuxd lists it on the network already: its entry stays, the one found here isn't added
+        let listed = Endpoint { device_id: 9, link: Link::Wifi, ..usb.clone() };
+        assert_eq!(merge_found(vec![listed.clone()], vec![found("PHONE-A")]), vec![listed]);
+        // usbmuxd not running (Linux, nothing plugged in)
+        assert_eq!(merge_found(Vec::new(), vec![found("PHONE-B")]), vec![found("PHONE-B")]);
+    }
+
+    #[test]
+    fn only_a_missing_or_unanswered_socket_means_usbmuxd_isnt_running() {
+        use std::io::{Error, ErrorKind};
+        for (kind, absent) in [
+            (ErrorKind::NotFound, true),
+            (ErrorKind::ConnectionRefused, true),
+            (ErrorKind::PermissionDenied, false),
+            (ErrorKind::TimedOut, false),
+        ] {
+            assert_eq!(mux_absent(&idevice::IdeviceError::Socket(Error::from(kind))), absent, "{kind:?}");
+        }
+    }
 
     #[test]
     fn same_udid_can_have_two_distinct_connections() {
@@ -93,7 +158,8 @@ mod tests {
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let mut target = Device::from_usb(&UsbDevice { udid: "Phone-A".into(), device_id: 4 });
-        std::sync::Arc::make_mut(&mut target.provider).addr = UsbmuxdAddr::TcpSocket(listener.local_addr().unwrap());
+        std::sync::Arc::make_mut(&mut target.provider).mux.addr =
+            UsbmuxdAddr::TcpSocket(listener.local_addr().unwrap());
         for (udid, expected) in [("Phone-B", false), ("PHONE-A", true)] {
             let (opened, ()) = tokio::join!(target.connect_port(9100), async {
                 let (mut peer, _) = listener.accept().await.unwrap();

@@ -124,11 +124,11 @@ See [Several Devices](./multi-device).
 
 Native wireless control is available on iOS 27 and later. The current paired transport cannot verify the installed WDA code identity. Use USB for WDA on iOS 17–26 or when forcing the WDA backend.
 
-Standard Linux usbmuxd discovers USB devices only. Wireless control requires a usbmuxd that lists paired network devices.
+On Linux the daemon finds Wi-Fi-enabled phones on the local network itself and keeps them alive, so usbmuxd needn't support network devices, and usbmuxd exiting after the last phone is unplugged doesn't matter. The phone and the computer must share a subnet; in a container, use `--network host`. On macOS the network devices the system usbmuxd finds are used (`ICTL_WIFI_DISCOVERY`, see [Configuration](./configuration)).
 
 To enable Wi-Fi for a named instance’s device, run `iphone-control --instance ipad wifi on`. Run `iphone-control --instance ipad wifi` to list that instance’s grants.
 
-If the device disappears after unplugging, reconnect it over USB. In Finder, open the iPhone's General tab, select “Show this iPhone when on Wi-Fi” and click Apply. Check this option even if `doctor` reads `EnableWifiConnections=true` from the phone. Corporate and guest networks can assign devices on the same Wi-Fi name to different subnets. Retry on a shared subnet that allows devices to reach each other.
+On macOS, if the device disappears after unplugging, reconnect it over USB. In Finder, open the iPhone's General tab, select “Show this iPhone when on Wi-Fi” and click Apply. Check this option even if `doctor` reads `EnableWifiConnections=true` from the phone. Corporate and guest networks can assign devices on the same Wi-Fi name to different subnets. Retry on a shared subnet that allows devices to reach each other.
 
 ## Auto-unlock
 

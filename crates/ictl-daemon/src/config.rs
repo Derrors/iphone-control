@@ -52,6 +52,8 @@ pub struct Config {
     /// 0 表示不提醒
     pub offline_alert: Duration,
     pub wifi_handoff: Duration,
+    /// Whether this daemon finds and keeps alive the Wi-Fi phones itself (`ICTL_WIFI_DISCOVERY`)
+    pub own_wifi_discovery: bool,
     pub notify: NotifyConfig,
     /// iOS 27 及以上怎么控制（`ICTL_IOS_BACKEND`）
     pub ios_backend: IosBackend,
@@ -91,6 +93,17 @@ impl IosBackend {
             1..27 => Some(Self::Wda),
             _ => Some(Self::Native),
         }
+    }
+}
+
+/// `ICTL_WIFI_DISCOVERY`: `self` finds Wi-Fi phones over Bonjour and holds their heartbeat in this daemon
+/// (`ictl_device::discovery`); `usbmuxd` takes the network devices usbmuxd lists. `auto` (the default) is `self` on
+/// Linux, whose usbmuxd lists none, and `usbmuxd` on macOS, whose usbmuxd finds them and keeps them alive itself
+pub fn own_wifi_discovery(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("self") => true,
+        Some("usbmuxd") => false,
+        _ => !cfg!(target_os = "macos"),
     }
 }
 
@@ -195,6 +208,8 @@ impl Config {
             resign_check: Duration::from_secs(env_num(crate::protocol::env::RESIGN_CHECK_HOURS, 6u64) * 3600),
             session_check: Duration::from_secs(24 * 3600),
             wifi_handoff: Duration::from_secs(env_num(crate::protocol::env::WIFI_HANDOFF_SECS, 30u64)),
+            // the daemon's own tests never browse the network nor hold a phone's heartbeat
+            own_wifi_discovery: !cfg!(test) && own_wifi_discovery(env(crate::protocol::env::WIFI_DISCOVERY).as_deref()),
             offline_alert: Duration::from_secs(env_num(crate::protocol::env::OFFLINE_ALERT_MIN, 10u64) * 60),
             notify: NotifyConfig {
                 tg_bot_token: env(crate::protocol::env::TG_BOT_TOKEN),

@@ -15,6 +15,7 @@ pub mod apps;
 pub mod ax;
 mod coredevice;
 pub mod ddi;
+pub mod discovery;
 mod endpoint;
 pub mod hid;
 mod media;
@@ -47,7 +48,7 @@ use idevice::{
 };
 
 pub use apps::AppInfo;
-pub use endpoint::{Endpoint, Link, list_devices, list_endpoints};
+pub use endpoint::{Endpoint, Link, list_devices, list_endpoints, usbmuxd_running};
 pub use hid::{Button, HidSession};
 pub use ictl_ui::{Rotation, ScreenSize};
 pub use idevice::usbmuxd::UsbmuxdAddr;
@@ -280,11 +281,51 @@ fn ioreg_has_ios_device(out: &str) -> bool {
     })
 }
 
+/// How a [`Device`] reaches its phone: usbmuxd's route (USB through usbmuxd, Wi-Fi straight to the advertised
+/// address over paired, pinned TLS), with the pairing record from usbmuxd, or the one [`discovery`] keeps for a
+/// phone it found itself (Linux's usbmuxd exits once the last phone is unplugged, and has no network devices)
+#[derive(Debug, Clone)]
+struct Transport {
+    mux: UsbmuxdProvider,
+    pairing: Option<idevice::pairing_file::PairingFile>,
+}
+
+impl IdeviceProvider for Transport {
+    fn connect(
+        &self,
+        port: u16,
+    ) -> std::pin::Pin<Box<dyn Future<Output = std::result::Result<idevice::Idevice, IdeviceError>> + Send>> {
+        self.mux.connect(port)
+    }
+
+    fn label(&self) -> &str {
+        self.mux.label()
+    }
+
+    fn get_pairing_file(
+        &self,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = std::result::Result<idevice::pairing_file::PairingFile, IdeviceError>> + Send>,
+    > {
+        match &self.pairing {
+            Some(p) => {
+                let p = p.clone();
+                Box::pin(async move { Ok(p) })
+            }
+            None => self.mux.get_pairing_file(),
+        }
+    }
+
+    fn requires_network_tls(&self) -> bool {
+        self.mux.requires_network_tls()
+    }
+}
+
 /// 一台设备的句柄。只持有 usbmuxd provider，每次调用按需新建连接；隧道见 [`Device::open_tunnel`]。
 #[derive(Debug, Clone)]
 pub struct Device {
     pub udid: String,
-    provider: Arc<UsbmuxdProvider>,
+    provider: Arc<Transport>,
     link: Link,
 }
 
@@ -311,6 +352,16 @@ impl Device {
     }
 
     pub fn from_endpoint(dev: &Endpoint) -> Self {
+        // a phone found by `discovery` carries the pairing record read for it: usbmuxd may not be there to ask
+        let pairing = match dev.link {
+            Link::Wifi => discovery::pairing_for(dev),
+            Link::Usb => None,
+        };
+        Self::build(dev, pairing)
+    }
+
+    /// `pairing`: the record to use instead of asking usbmuxd for it
+    pub(crate) fn build(dev: &Endpoint, pairing: Option<idevice::pairing_file::PairingFile>) -> Self {
         let provider = UsbmuxdProvider {
             addr: usbmuxd_addr(),
             tag: dev.device_id,
@@ -324,12 +375,17 @@ impl Device {
             network_session: Default::default(),
             label: LABEL.into(),
         };
-        Self { udid: dev.udid.clone(), provider: Arc::new(provider), link: dev.link }
+        Self { udid: dev.udid.clone(), provider: Arc::new(Transport { mux: provider, pairing }), link: dev.link }
+    }
+
+    /// Lockdown's heartbeat to the phone, on a connection of its own ([`discovery`])
+    pub(crate) async fn heartbeat(&self) -> Result<idevice::heartbeat::HeartbeatClient> {
+        Ok(idevice::heartbeat::HeartbeatClient::connect(&*self.provider).await?)
     }
 
     /// usbmuxd 给这次连接分的编号。拔插、USB 重新枚举后会变（UDID 不变），旧编号的连接全部失效
     pub fn device_id(&self) -> u32 {
-        self.provider.device_id
+        self.provider.mux.device_id
     }
 
     /// 是不是 `dev` 这一次连接：UDID 和 usbmuxd 编号都要相同
@@ -338,7 +394,7 @@ impl Device {
     }
 
     pub fn is_endpoint(&self, dev: &Endpoint) -> bool {
-        let network_address = match self.provider.connection_type {
+        let network_address = match self.provider.mux.connection_type {
             Connection::Network(address) => Some(address),
             _ => None,
         };
@@ -358,13 +414,13 @@ impl Device {
     }
 
     pub fn identity_failed(&self) -> bool {
-        self.provider.network_session.identity_failed()
+        self.provider.mux.network_session.identity_failed()
     }
 
     /// Close the sockets held by this Wi-Fi attachment and reject work from all existing clones.
     pub fn disconnect_wifi(&self) {
         if self.link == Link::Wifi {
-            self.provider.network_session.disconnect();
+            self.provider.mux.network_session.disconnect();
         }
     }
 
@@ -379,8 +435,11 @@ impl Device {
     /// usbmuxd 里有没有这台手机的配对记录。只有「没有记录」算 false；连不上 usbmuxd 等错误照常返回，
     /// 免得 usbmuxd 抖一下就让状态变成「请在手机上点信任」
     pub async fn paired(&self) -> Result<bool> {
+        if self.provider.pairing.is_some() {
+            return Ok(true);
+        }
         limit(ictl_l10n::text!("查配对记录", "check the pairing record"), QUERY, async {
-            let mut mux = self.provider.addr.connect(0).await?;
+            let mut mux = self.provider.mux.addr.connect(0).await?;
             match mux.get_pair_record(&self.udid).await {
                 Ok(_) => Ok(true),
                 // 没有记录时 usbmuxd 的应答里没有 PairRecordData；记录损坏同样需要重新配对
@@ -396,12 +455,12 @@ impl Device {
     pub async fn pair(&self, host_name: &str) -> Result<()> {
         self.usb_provider()?;
         limit(ictl_l10n::text!("配对", "pair"), Duration::from_secs(30), async {
-            let mut mux = self.provider.addr.connect(0).await?;
+            let mut mux = self.provider.mux.addr.connect(0).await?;
             let buid = mux.get_buid().await?;
             let mut lockdown = LockdownClient::connect(&*self.provider).await?;
             let host_id = uuid::Uuid::new_v4().to_string().to_uppercase();
             let record = lockdown.pair_once(host_id, buid, Some(host_name)).await?;
-            let mut mux = self.provider.addr.connect(0).await?;
+            let mut mux = self.provider.mux.addr.connect(0).await?;
             mux.save_pair_record(&self.udid, record.serialize()?).await?;
             Ok(())
         })
@@ -595,7 +654,7 @@ impl Device {
     pub async fn connect_port(&self, port: u16) -> Result<Box<dyn idevice::ReadWrite>> {
         self.usb_provider()?;
         let dev = limit(ictl_l10n::text!("连接手机端口", "connect to a port on the phone"), QUERY, async {
-            let mut mux = self.provider.addr.connect(self.device_id()).await?;
+            let mut mux = self.provider.mux.addr.connect(self.device_id()).await?;
             // Use the same mux connection for the lookup and dial. A daemon restart between
             // them closes this socket, so its replacement cannot reinterpret the old number.
             if !mux.get_devices().await?.iter().any(|d| {

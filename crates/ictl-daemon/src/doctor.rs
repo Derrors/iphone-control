@@ -12,6 +12,7 @@ impl Daemon {
         DoctorHost {
             listed_at: std::time::Instant::now(),
             usbmuxd: ictl_device::list_endpoints().await.map_err(|e| e.to_string()),
+            usbmuxd_up: ictl_device::usbmuxd_running().await,
             usb: ictl_device::host_ios_usb_present().await,
             signed_in: self.account().selected_email().await.is_ok(),
             anisette: self.account().anisette_origin().map_err(|e| e.to_string()),
@@ -26,6 +27,13 @@ impl Daemon {
 
         out.push(ictl_l10n::tr!("== 设备连接", "== Device connection").into());
         match &host.usbmuxd {
+            Ok(_) if !host.usbmuxd_up => out.push(
+                ictl_l10n::tr!(
+                    "ℹ️ usbmuxd 没在运行（Linux 上拔掉最后一台手机后它会退出），不影响经 Wi-Fi 控制",
+                    "ℹ️ usbmuxd isn't running (on Linux it exits once the last phone is unplugged); control over Wi-Fi is unaffected"
+                )
+                .into(),
+            ),
             Ok(_) => out.push(ictl_l10n::tr!("✅ usbmuxd 在运行", "✅ usbmuxd is running").into()),
             Err(e) => {
                 out.push(ictl_l10n::trf!("❌ 连不上 usbmuxd：{e}\n     → {}", "❌ Can't reach usbmuxd: {e}\n     → {}",
@@ -62,7 +70,10 @@ impl Daemon {
                 }
                 let network =
                     eps.iter().find(|e| e.udid.eq_ignore_ascii_case(&udid) && e.link == ictl_device::Link::Wifi);
-                if network.is_none() {
+                let found = ictl_device::discovery::get().and_then(|d| d.report(&udid));
+                if network.is_none() && self.cfg.own_wifi_discovery {
+                    out.push(discovery_line(&udid, found.as_ref()));
+                } else if network.is_none() {
                     out.push(ictl_l10n::trf!("⚠️ {udid}：usbmuxd 没列出 Wi-Fi 端点。唤醒手机，确认手机和主机在同一子网且允许互访。企业或访客 Wi-Fi 可能隔离设备。",
                         "⚠️ {udid}: no Wi-Fi endpoint in usbmuxd. Wake the phone and check that it shares a subnet with the host and that devices can reach each other. Corporate or guest Wi-Fi may isolate devices."));
                     if cfg!(target_os = "macos") {
@@ -117,17 +128,25 @@ impl Daemon {
                                 d.udid.eq_ignore_ascii_case(&udid) && d.link() == ictl_device::Link::Wifi
                             }) && g.state == DeviceState::Ready
                                 && g.connected_at.elapsed() > Duration::from_secs(10);
+                        let own = self.cfg.own_wifi_discovery;
                         out.push(
-                            if active {
-                                ictl_l10n::tr!(
+                            match (active, own) {
+                                (true, false) => ictl_l10n::tr!(
                                     "✅ 无线控制会话仍在线（保活由 usbmuxd 管理）",
                                     "✅ Wireless control session remains online (heartbeat managed by usbmuxd)"
-                                )
-                            } else {
-                                ictl_l10n::tr!(
+                                ),
+                                (false, false) => ictl_l10n::tr!(
                                     "保活由 usbmuxd 管理；持续连接尚未验证",
                                     "Heartbeat managed by usbmuxd; sustained connectivity not yet verified"
-                                )
+                                ),
+                                (true, true) => ictl_l10n::tr!(
+                                    "✅ 无线控制会话仍在线（保活由守护进程管理）",
+                                    "✅ Wireless control session remains online (heartbeat held by the daemon)"
+                                ),
+                                (false, true) => ictl_l10n::tr!(
+                                    "保活由守护进程管理；持续连接尚未验证",
+                                    "Heartbeat held by the daemon; sustained connectivity not yet verified"
+                                ),
                             }
                             .into(),
                         );
@@ -572,9 +591,34 @@ fn current_probe(g: &Inner, listed: &ictl_device::Endpoint, listed_at: std::time
 }
 
 /// [`Daemon::doctor`]'s checks of this machine ([`Daemon::doctor_host`])
+/// What the daemon's own discovery says of a Wi-Fi phone it doesn't reach now
+fn discovery_line(udid: &str, report: Option<&ictl_device::discovery::Report>) -> String {
+    let Some(r) = report else {
+        return ictl_l10n::trf!(
+            "⚠️ {udid}：还没开始在局域网里找它，稍后再运行 doctor",
+            "⚠️ {udid}: not being looked for on the network yet; run doctor again shortly"
+        );
+    };
+    let address = r.address.map(|a| a.ip().to_string()).unwrap_or_else(|| "-".into());
+    let error = r.last_error.as_deref().unwrap_or("-");
+    if r.advertised {
+        ictl_l10n::trf!(
+            "⚠️ {udid}：局域网里能看到它（{address}），但连不上：{error}",
+            "⚠️ {udid}: seen on the network ({address}) but unreachable: {error}"
+        )
+    } else {
+        ictl_l10n::trf!(
+            "⚠️ {udid}：局域网里没看到它。唤醒手机，确认它和这台电脑在同一子网、Wi-Fi 允许设备互访（企业或访客 Wi-Fi 可能隔离设备）；在容器里运行要用 --network host。上次：{address}，{error}",
+            "⚠️ {udid}: not seen on the network. Wake the phone and check that it shares a subnet with this computer and that the Wi-Fi lets devices reach each other (corporate or guest Wi-Fi may isolate them); in a container, use --network host. Last: {address}, {error}"
+        )
+    }
+}
+
 pub(crate) struct DoctorHost {
     listed_at: std::time::Instant,
     usbmuxd: Result<Vec<ictl_device::Endpoint>, String>,
+    /// Listing can succeed without usbmuxd when this daemon finds Wi-Fi phones itself
+    usbmuxd_up: bool,
     usb: Option<bool>,
     signed_in: bool,
     anisette: Result<ictl_sign::account::OriginCheck, String>,

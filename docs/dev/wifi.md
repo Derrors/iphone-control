@@ -1,6 +1,6 @@
 # Wi-Fi 控制（设计）
 
-当前 macOS 系统 usbmuxd 支持 USB/Wi-Fi 换线。无线控制使用 iOS 27 及以上的默认原生后端。iOS 17～26 和显式选择 `ICTL_IOS_BACKEND=wda` 的设备需要接 USB 使用 WDA。当前设备服务无法在启动前验证已安装 runner 的代码身份，守护进程会拒绝无线启动和接管。第 8 节保留了这一检查加入前的原型测试。参见[架构](../architecture.md)、[关键决策](../decisions.md)（D3、D5、D10、D11、D17、D18）、[iOS 27 原生控制](ios27-native.md)和 [WDA 依赖调研](wda-dependency-research.md)。
+macOS 上用系统 usbmuxd 列出的网络设备，Linux 上由守护进程自己发现手机、自己保活（8.4），两者都支持 USB/Wi-Fi 换线。无线控制使用 iOS 27 及以上的默认原生后端。iOS 17～26 和显式选择 `ICTL_IOS_BACKEND=wda` 的设备需要接 USB 使用 WDA。当前设备服务无法在启动前验证已安装 runner 的代码身份，守护进程会拒绝无线启动和接管。第 8 节保留了这一检查加入前的原型测试。参见[架构](../architecture.md)、[关键决策](../decisions.md)（D3、D5、D10、D11、D17、D18）、[iOS 27 原生控制](ios27-native.md)和 [WDA 依赖调研](wda-dependency-research.md)。
 
 先用 USB 完成配对、打开开发者模式，运行 `iphone-control wifi on`。拔线后用 `iphone-control status` 查看当前线路。再次插线优先使用 USB。手机离线时也可用 `iphone-control wifi off <UDID>` 撤销授权。
 
@@ -17,8 +17,9 @@
 | 阶段 | 内容 |
 |---|---|
 | 第一版 | macOS；iOS 27 及以上、原生控制（不用 WDA）；系统 usbmuxd 列出的网络设备 |
+| 8.4 | Linux：守护进程自己发现手机、自己保活（`ICTL_WIFI_DISCOVERY`） |
 | 第二版 | iOS 17～26（经 WDA）走 Wi-Fi（控制台的 MJPEG 画面已在 #192 迁至守护进程，Wi-Fi 下复用该通道） |
-| 以后 | Linux 自己发现网络设备、自己保活；iOS 27 起完全不用线的首次配对 |
+| 以后 | iOS 27 起完全不用线的首次配对 |
 
 不做：跨网段、经路由器或 VPN 连手机（手机只接受同一网段来的连接，发现也靠组播）；按 IP 地址直连没配对过的手机；第一次配对、打开开发者模式不用线（这两步手机只在 USB 上答应，第一版仍要接一次线）。
 
@@ -45,13 +46,13 @@
 | B. Remote Pairing 隧道 | Bonjour `_remotepairing._tcp` | 配对验证（X25519 + Ed25519）→ 让手机开一个隧道端口 → TLS-PSK（密钥来自配对验证）→ 隧道、RSD | 另一种配对记录（Remote Pairing），可以经 USB 建，iOS 27 起也能从手机设置里发起、不用线 |
 | C. 老办法：网络 lockdown 直接开服务 | 同 A | lockdown 上逐个启动服务，不建隧道 | 同 A |
 
-**第一版用 A**：和现在的 USB 代码几乎一样，只是 lockdown 那一段从 USB 换成网络；配对记录、隧道、RSD、HID、无障碍、媒体流全都复用。C 拿不到 iOS 17 起的隧道服务，用不上。B 留到「不用线首次配对」那一步（第 8 节以后）：它要另一套配对记录，而且隧道外没有 lockdown 服务，隧道外的那些服务都要改走 RSD 的 `*.shim.remote`。
+**第一版用 A**：和现在的 USB 代码几乎一样，只是 lockdown 那一段从 USB 换成网络；配对记录、隧道、RSD、HID、无障碍、媒体流全都复用。C 拿不到 iOS 17 起的隧道服务，用不上。B 留到「不用线首次配对」那一步（8.5）：它要另一套配对记录，而且隧道外没有 lockdown 服务，隧道外的那些服务都要改走 RSD 的 `*.shim.remote`。
 
 A 的要求和代价：
 
 - **保活（heartbeat）**：主机要一直开着 lockdown 的 `com.apple.mobile.heartbeat` 连接，手机发 `Marco`，主机回 `Polo`。没有它，手机开了服务马上关掉；保活断了，约 10 秒后这台主机在这台手机上的**所有**服务都关掉，包括别的进程的。所以一台手机、一台主机只能有一个保活，由守护进程或 usbmuxd 持有，不能每个连接各开一个。
 - **macOS 的 usbmuxd 自己做发现和保活**：它经 mDNSResponder 发现手机，在设备列表里给出 `ConnectionType: Network` 的一项，并替主机保活。所以第一版在 macOS 上不用自己发现、自己保活，只要不再把网络设备过滤掉（要真机确认 usbmuxd 的保活对本进程的连接也算数，第 9 节）。
-- **Linux 的 usbmuxd 不支持网络设备**。`USBMUXD_SOCKET_ADDRESS` 指向一个能列出网络设备、兼容 usbmuxd 协议的替代实现时，第一版的代码同样能用；守护进程自己发现、保活放在以后（8.4）。
+- **Linux 的 usbmuxd 不支持网络设备**，拔掉最后一台手机后还会退出。守护进程在 Linux 上自己发现、自己保活（8.4）。
 - iOS 26.4 起 Bonjour 实例名里的 MAC 地址是轮换的私有地址，靠 TXT 记录里的 `identifier` 和每台已配对主机一个的 `authTag` 认手机（`authTag = HMAC-SHA256(HKDF-SHA512(HostID), identifier)` 的前 8 字节，idevice 的 `mdns::txt_record_matches` 已经实现）。这只决定「去试哪个地址」，不是认证；认证靠 4.1 的 TLS 校验。
 
 ### 3.2 隧道里还是隧道外
@@ -249,10 +250,29 @@ pub async fn watch_endpoints(on_connected: impl FnOnce(), on_event: impl FnMut(M
 
 - WDA 经隧道（5.5）、`MjpegStream`（5.4）。真机：iPad mini 5 上同样的拔线、插线回归。
 
-### 8.4 以后
+### 8.4 守护进程自己发现、自己保活（Linux 已实现）
 
-- Linux：守护进程自己浏览 `_apple-mobdev2._tcp`、按 `authTag` 认手机（iOS 26.4 以前按 Wi-Fi MAC），用 TCP 连接加自己持有的保活（每台手机一个）。IPv6 链路本地地址要带网卡编号。
-- 不用线的首次配对（iOS 27 起）：Remote Pairing 配对记录和 B 路隧道，隧道外的服务改走 RSD shim。
+系统 usbmuxd 不列网络设备时（Linux），守护进程自己找手机（`crates/ictl-device/src/discovery.rs`）。由 `ICTL_WIFI_DISCOVERY` 决定：`auto`（默认）在 Linux 上是 `self`，在 macOS 上是 `usbmuxd`。macOS 默认不变，因为同一台主机对同一台手机只应有一个保活，而 macOS 的 usbmuxd 已经在保活。
+
+- **发现**：mdns-sd（纯 Rust，不依赖 avahi）浏览 `_apple-mobdev2._tcp`，只监听不发布。只认 `wifi_udids` 里、在本实例范围内、没被封（4.1）、不归别的实例的手机：每台手机只有一个守护进程给它保活。按 TXT 的 `identifier` 和 `authTag` 认（`idevice::mdns::txt_record_matches`，用配对记录的 `HostID`）；iOS 26.4 以前按实例名里的 Wi-Fi MAC。广播只决定去试哪个地址，认证仍靠 4.1 的 TLS 校验。IPv4 优先，其次可路由的 IPv6，最后带网卡编号的链路本地地址。
+- **保活**：每台手机一个任务，经和其他连接相同的固定公钥 TLS 打开 `com.apple.mobile.heartbeat`，收 Marco 回 Polo。服务一开就算这台手机可达：`list_endpoints` 把它列成 Wi-Fi 端点，连接编号从 `0x70000000` 起，每次接入一个新的，守护进程据此认出重新接入。保活断了（超时、`SleepyTime`、连接被关）就不再列出，2 秒起翻倍、最多 30 秒后再试；手机重新广播时马上试。
+- **不依赖 usbmuxd**：Debian 的 udev 规则在拔掉最后一台苹果设备时让 usbmuxd 退出（`usbmuxd -x`）。所以配对记录在内存里缓存（先问 usbmuxd，它不在时直接读 `/var/lib/lockdown/<UDID>.plist`），这些手机的 `Device` 用缓存的记录（`Transport`），不再问 usbmuxd；有发现在运行时，连不上 usbmuxd（套接字不在或被拒）算「USB 上没有设备」而不是出错。守护进程重启时 usbmuxd 不在、配对记录又读不到（权限）的话，要插一次线。
+- **`doctor`**：usbmuxd 没在运行时说明不影响 Wi-Fi；手机没接上时说出是没在局域网里看到（同一子网、AP 隔离、容器要 `--network host`）还是看到了连不上，以及上次的错误。
+
+2026-12-02 实测，主机 Debian 12（`enp1s0-ovs` 192.168.10.100/24），iPhone 15 Pro Max（iOS 27.2.1，192.168.10.31），另插着一台 iPad 让 usbmuxd 先不退出。先用 netmuxd（shim 模式）验证过同一条路，之后换成守护进程自己发现：
+
+| 项目 | 结果 |
+|---|---|
+| 守护进程启动 | 0.7 秒内经 Wi-Fi 找到手机并开始保活，状态「USB（Wi-Fi 也可用）」；`doctor` 经这个端点 TLS ✓ |
+| 拔 iPhone | 守护进程发现拔线后 2.6 秒「经 Wi-Fi」就绪；经 Wi-Fi 启动时钟、开始秒表，读回在走 |
+| 再拔 iPad，usbmuxd 退出 | 一直「就绪 · 经 Wi-Fi」；经 Wi-Fi 停止秒表并读回；`doctor` 新建的配对 TLS 会话通过 |
+| 两台都插回 | udev 拉起 usbmuxd；iPhone 的 USB 端点出现后 0.5 秒换回 USB |
+
+还没测：锁屏休眠后经 Wi-Fi 恢复、长时间运行、IPv6、iOS 26.4 以前按 MAC 认、macOS 上 `ICTL_WIFI_DISCOVERY=self` 和 usbmuxd 的保活是否冲突。
+
+### 8.5 以后
+
+- 不用线的首次配对（iOS 27 起）：Remote Pairing 配对记录和 B 路隧道，隧道外的服务改走 RSD shim。发现手机这一层可以沿用 8.4。
 
 ## 9. 风险与待确认
 
@@ -262,7 +282,7 @@ pub async fn watch_endpoints(on_connected: impl FnOnce(), on_event: impl FnMut(M
 | usbmuxd 的保活不覆盖本进程的连接 | 服务开了就被关 | 8.0 第 5 条；不够就守护进程自己开一个保活（每台手机一个，会话期间一直开着） |
 | WDA 只听回环时 USB 上连不上 | 8.1 的修复不能直接上 | 8.0 第 6 条；不行就改听隧道地址，USB 上也经隧道连 WDA |
 | 手机锁屏休眠时 Wi-Fi 时有时无 | 状态来回变、操作偶尔失败 | 5.2 的「休眠」规则；文字提示按电源键或插线 |
-| usbmuxd 断过一次后很久不再列出这台手机 | Wi-Fi 上长时间离线 | `doctor` 识别并提示重启 usbmuxd；以后自己发现时不受影响 |
+| usbmuxd 断过一次后很久不再列出这台手机 | Wi-Fi 上长时间离线 | `doctor` 识别并提示重启 usbmuxd；自己发现时（8.4）不受影响 |
 | 大块数据经 Wi-Fi 隧道卡住 | 挂镜像、安装失败 | Wi-Fi 上 MTU 1280（8.0 第 7 条） |
 | idevice 补丁维护 | 升级 idevice 时要重打 | 补丁尽量小、带测试，提交上游 |
 | Wi-Fi 慢 | Agent 每步更久 | 不是功能问题；`status` 写明线路，文档说明 |

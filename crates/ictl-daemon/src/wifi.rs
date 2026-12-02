@@ -34,6 +34,50 @@ impl Daemon {
         self.may_take(udid)
     }
 
+    /// The phones this daemon finds and keeps alive over Wi-Fi itself (`ICTL_WIFI_DISCOVERY`): Wi-Fi control on,
+    /// within this instance's scope, identity not refused, and not another instance's (whose daemon keeps it alive:
+    /// one heartbeat per phone and host)
+    pub(crate) fn discovery_targets<'a>(&self, g: &'a Inner) -> Vec<&'a str> {
+        g.persisted
+            .wifi_udids
+            .iter()
+            .filter(|u| {
+                !g.persisted.wifi_is_blocked(u)
+                    && self.wifi_scope(u).is_ok()
+                    && self.controlled_elsewhere(g, u).is_none()
+            })
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// Hands [`Self::discovery_targets`] to `ictl_device::discovery`, starting it for the first one
+    pub(crate) fn sync_discovery(&self, g: &Inner) {
+        if !self.cfg.own_wifi_discovery {
+            return;
+        }
+        let targets = self.discovery_targets(g);
+        let running = match ictl_device::discovery::get() {
+            Some(d) => d,
+            None if targets.is_empty() => return,
+            None => {
+                let wake = self.wake.clone();
+                match ictl_device::discovery::start(move || wake.notify_one()) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        return tracing::warn!(
+                            "{}",
+                            ictl_l10n::log_trf!(
+                                "没能开始在局域网里找手机：{e}",
+                                "Could not start looking for phones on the network: {e}"
+                            )
+                        );
+                    }
+                }
+            }
+        };
+        running.set_targets(targets);
+    }
+
     /// Held across both the permission write and the phone-side change. A background probe
     /// or another daemon can win the lease after an enumeration.
     pub(crate) fn wifi_lease(&self, g: &Inner, udid: &str) -> crate::error::Result<Option<crate::lease::Lease>> {
@@ -213,6 +257,7 @@ impl Daemon {
         next.set_wifi(&udid, on);
         next.try_save(&self.cfg.state_file())?;
         g.persisted = next;
+        self.sync_discovery(g);
         self.wake.notify_one();
         if !on {
             if g.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&udid) && d.link() == Link::Wifi)
@@ -240,7 +285,13 @@ impl Daemon {
             return Ok(ictl_l10n::trf!("已关闭 {udid} 的 Wi-Fi 控制", "Disabled Wi-Fi control for {udid}"));
         }
         let mut message = ictl_l10n::trf!("已打开 {udid} 的 Wi-Fi 控制", "Enabled Wi-Fi control for {udid}");
-        if cfg!(target_os = "macos") {
+        if self.cfg.own_wifi_discovery {
+            message.push('\n');
+            message.push_str(ictl_l10n::tr!(
+                "拔线后守护进程会在局域网里找到它（手机和这台电脑要在同一网段）。",
+                "After unplugging, the daemon finds it on the local network (the phone and this computer must be on the same subnet)."
+            ));
+        } else if cfg!(target_os = "macos") {
             message.push('\n');
             message.push_str(finder_hint());
         } else if cfg!(target_os = "linux") {
@@ -365,6 +416,9 @@ mod tests {
             assert!(daemon.configure_wifi(g, Some(&other.udid), false).await.is_err());
             assert!(g.persisted.wifi_enabled(&other.udid));
         }
+        // one heartbeat per phone and host: an instance finds and keeps alive its own phone only
+        assert_eq!(named.discovery_targets(&ng), ["TABLET"]);
+        assert_eq!(default.discovery_targets(&dg), ["PHONE"]);
 
         ng.device = Some(Device::from_endpoint(&tablet));
         ng.info = Some(DeviceInfo { udid: tablet.udid.clone(), ..Default::default() });
@@ -386,6 +440,8 @@ mod tests {
         named.block_wifi(&mut ng, "tablet").await;
         named.note_connected(&mut ng, vec![tablet.clone(), phone.clone()]).await;
         assert!(ng.connected.is_empty());
+        // nor is a phone whose identity was refused
+        assert!(named.discovery_targets(&ng).is_empty());
         let stored = Persisted::load(&named.cfg.state_file());
         assert!(stored.wifi_is_blocked("TABLET") && stored.wifi_enabled("tablet"));
         let peer = Persisted::load(&default.cfg.state_file());

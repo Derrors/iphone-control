@@ -52,6 +52,9 @@ idevice = { version = "=0.1.68", default-features = false, features = [
     # developer tools (IPHONE_CONTROL_DEV_TOOLS): os_trace logs, crash reports
     "syslog_relay",
     "crashreportcopymobile",
+    # Wi-Fi phones found without usbmuxd (ictl-device's discovery): Bonjour auth tags and lockdown's heartbeat
+    "mdns",
+    "heartbeat",
 ] }
 # transport-streamable-http-server：控制台的 /mcp（MCP over HTTP）
 rmcp = { version = "=3.12.0", features = ["server", "transport-io", "transport-streamable-http-server"] }
@@ -69,6 +72,8 @@ reqwest = { version = "=0.13.5", default-features = false, features = ["form", "
 rustls = { version = "=0.23.46", default-features = false, features = ["ring"] }
 # 控制台的 HTTPS（viewer --lan）：两者已经在依赖树里（idevice、reqwest、plume_core），同样只用 ring
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
+# Bonjour browsing for Wi-Fi phones where usbmuxd lists none (Linux); pure Rust, no mDNS daemon needed
+mdns-sd = { version = "=0.21.7", default-features = false }
 rcgen = { version = "=0.14.10", default-features = false, features = ["ring", "pem"] }
 quick-xml = "=0.42.0"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }

@@ -477,8 +477,28 @@ async function startViewer(binary, dataDir, socketPath, tmpDir) {
   return { proc, port, token: owner.token, getLogs: () => ({ stdout, stderr }) };
 }
 
-async function startChrome(chromePath, tmpDir) {
-  const profileDir = path.join(tmpDir, 'chrome-profile');
+/** Chrome launches that may fail before its DevTools endpoint is up, each in a fresh profile */
+const CHROME_ATTEMPTS = 3;
+
+/**
+ * Chrome on CI now and then never prints its DevTools endpoint. A failed launch is killed and tried again: left
+ * running, its open pipes kept Node from exiting, and the step hung until the job's timeout (10 minutes) although
+ * it had reported FAIL after 15 seconds.
+ */
+async function startChromeWithRetry(chromePath, tmpDir) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await startChrome(chromePath, tmpDir, attempt);
+    } catch (err) {
+      if (attempt >= CHROME_ATTEMPTS) throw err;
+      console.error(`Chrome launch ${attempt}/${CHROME_ATTEMPTS} failed, trying again: ${String(err.message).split('\n')[0]}`);
+    }
+  }
+}
+
+async function startChrome(chromePath, tmpDir, attempt = 1) {
+  // a profile of its own: a killed instance may leave its lock behind
+  const profileDir = path.join(tmpDir, `chrome-profile-${attempt}`);
   const chromeHome = path.join(tmpDir, 'chrome-home');
   fs.mkdirSync(profileDir, { recursive: true });
   fs.mkdirSync(chromeHome, { recursive: true });
@@ -502,7 +522,7 @@ async function startChrome(chromePath, tmpDir) {
 
   const proc = spawn(chromePath, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = '';
-  const wsUrl = await new Promise((resolve, reject) => {
+  const endpoint = new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       reject(new Error(`Timed out waiting for Chrome DevTools endpoint.\nstderr:\n${stderr}`));
     }, 15000);
@@ -528,6 +548,14 @@ async function startChrome(chromePath, tmpDir) {
       }
     });
   });
+  let wsUrl;
+  try {
+    wsUrl = await endpoint;
+  } catch (err) {
+    // not handed to the caller yet, so its cleanup can't end it
+    await killProcess(proc);
+    throw err;
+  }
 
   return { proc, wsUrl, getStderr: () => stderr };
 }
@@ -1256,7 +1284,7 @@ async function main() {
   try {
     mockDaemon = await startMockDaemon(socketPath);
     viewer = await startViewer(binary, dataDir, socketPath, tmpDir);
-    chrome = await startChrome(chromePath, tmpDir);
+    chrome = await startChromeWithRetry(chromePath, tmpDir);
     cdp = await CdpClient.connect(chrome.wsUrl);
 
     const baseUrl = `http://127.0.0.1:${viewer.port}`;
@@ -1297,3 +1325,5 @@ async function main() {
 }
 
 await main();
+// whatever handle is still open (a process, a socket), the result is in: don't wait for the job's timeout
+process.exit(process.exitCode ?? 0);

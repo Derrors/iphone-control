@@ -111,6 +111,8 @@ pub enum DeviceError {
     PasswordProtected,
     #[error("{}", ictl_l10n::trf!("下载开发者镜像失败：{0}", "Failed to download the developer disk image: {0}", .0))]
     Download(String),
+    #[error("{}", ictl_l10n::tr!("开发者镜像没有挂载：运行 iphone-control ddi mount（要联网，只在你运行时）", "The developer disk image isn't mounted: run iphone-control ddi mount (uses the network, only when you run it)"))]
+    DdiNotMounted,
     #[error("{0}")]
     Io(#[from] std::io::Error),
     #[error("{}", ictl_l10n::trf!("idevice：{0}", "idevice: {0}", .0))]

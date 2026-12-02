@@ -449,8 +449,6 @@ impl Daemon {
             self.set_state(g, DeviceState::Preparing { last_error: None });
         }
         let legacy = ictl_device::ddi::legacy(g.info.as_ref().map_or(0, |i| i.major_version()));
-        let (cache, url, user_dir) =
-            (self.cfg.ddi_cache_for(legacy), self.cfg.ddi_url.clone(), self.cfg.ddi_dir.clone());
         // a WDA launched in the background before (WDA control earlier): not wanted now, ended once the image is up
         // (AppService needs it)
         let known = g.persisted.detached_for(&device.udid);
@@ -459,7 +457,7 @@ impl Daemon {
         g.preparing = Some(tokio::task::spawn_local(then_wake(wake, async move {
             let _lease = lease;
             let mut t = device.open_tunnel().await.map_err(|e| (e, false))?;
-            let r = ensure_ddi(&device, &mut t, legacy, &cache, &url, user_dir.as_deref()).await;
+            let r = ensure_ddi(&device, &mut t, legacy).await;
             let stopped = match (&r, known) {
                 (Ok(_), Some(pid)) => Some((device.udid.clone(), detached::stop(&mut t, pid).await)),
                 _ => None,
@@ -646,8 +644,6 @@ impl Daemon {
             ));
         }
         let legacy = ictl_device::ddi::legacy(g.info.as_ref().map_or(0, |i| i.major_version()));
-        let (cache, url, user_dir) =
-            (self.cfg.ddi_cache_for(legacy), self.cfg.ddi_url.clone(), self.cfg.ddi_dir.clone());
         let Ok(lease) = crate::maintenance::shared() else { return };
         let wake = self.wake.clone();
         g.starting = Some(tokio::task::spawn_local(then_wake(wake, async move {
@@ -658,7 +654,7 @@ impl Daemon {
             type Ready = (Option<String>, Result<Detached, DeviceError>, Option<LogStream>);
             let ddi: Result<Ready, (DeviceError, bool)> = async {
                 let mut t = device.open_tunnel().await.map_err(|e| (e, false))?;
-                let r = ensure_ddi(&device, &mut t, legacy, &cache, &url, user_dir.as_deref()).await;
+                let r = ensure_ddi(&device, &mut t, legacy).await;
                 let r = match r {
                     Ok(m) => {
                         if m.is_some() {
@@ -1118,17 +1114,9 @@ fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
-/// 手机重启后开发者镜像可能掉了：没挂就挂上（返回挂上的版本），已挂载时只是一次查询。
-/// 错误带上「是不是挂载这一步」（才可能是缓存坏了）。`legacy`: iOS 17–18 (see [`ictl_device::ddi::legacy`]), `cache` is that
-/// image's cache; cryptexd isn't asked on that path
-async fn ensure_ddi(
-    device: &Device,
-    t: &mut Tunnel,
-    legacy: bool,
-    cache: &std::path::Path,
-    url: &str,
-    user_dir: Option<&std::path::Path>,
-) -> Result<Option<String>, (DeviceError, bool)> {
+/// Whether the developer disk image is mounted. Mounting needs Apple's signing server, so the daemon never does it:
+/// the user runs `iphone-control ddi mount`
+async fn ensure_ddi(device: &Device, t: &mut Tunnel, legacy: bool) -> Result<Option<String>, (DeviceError, bool)> {
     if legacy {
         if device.legacy_ddi_mounted().await.map_err(|e| (e, false))? {
             return Ok(None);
@@ -1136,18 +1124,7 @@ async fn ensure_ddi(
     } else if t.ddi_mounted().await.map_err(|e| (e, false))?.is_some() {
         return Ok(None);
     }
-    let files = ictl_device::ddi::files_for(legacy);
-    let dir = match user_dir {
-        Some(d) => ictl_device::ddi::require_complete(d, files),
-        None if legacy => ictl_device::ddi::ensure_cache(cache, &ictl_device::ddi::personalized_url(url), files).await,
-        None => ictl_device::ddi::ensure_cache(cache, url, files).await,
-    }
-    .map_err(|e| (e, false))?;
-    if legacy {
-        device.mount_legacy_ddi(&dir).await.map_err(|e| (e, true))?;
-        return Ok(Some("personalized".to_owned()));
-    }
-    Ok(Some(t.mount_ddi(&dir).await.map_err(|e| (e, true))?))
+    Err((DeviceError::DdiNotMounted, false))
 }
 
 /// 在挂镜像的隧道上准备 WDA：`known`（这台设备上记下的后台 WDA）那个进程还是 WDA 就直接接上；否则在后台启动一个

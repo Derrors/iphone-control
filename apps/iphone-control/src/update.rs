@@ -22,21 +22,13 @@ use release::{Cache, Release};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn repository(s: &str) -> bool {
-    // Same slug grammar as the signed installer and release workflow.
-    let part = |v: &str, extra: &[u8]| {
-        v.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-            && v.bytes().all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
-    };
-    s.split_once('/').is_some_and(|(owner, repo)| part(owner, b"-") && part(repo, b"-_."))
-}
-
+/// This fork has no update channel: without a publisher nothing checks for, downloads or schedules updates
 pub fn publisher() -> Option<&'static str> {
-    option_env!("ICTL_UPDATE_PUBLISHER").filter(|s| repository(s))
+    None
 }
 
 fn tap() -> Option<&'static str> {
-    option_env!("ICTL_UPDATE_TAP").filter(|s| repository(s))
+    None
 }
 
 pub fn target() -> Option<&'static str> {
@@ -684,16 +676,6 @@ mod tests {
         assert_eq!(read_policy(&file, &install).unwrap(), Policy::Manual);
         fs::remove_file(file.as_path()).unwrap();
         assert_eq!(read_policy(&file, &install).unwrap(), Policy::Manual);
-    }
-
-    #[test]
-    fn only_relative_repository_names_can_be_publishers() {
-        for invalid in
-            ["other", "http://example.org", "owner/repo?key=1", "../repo", "owner/..", "/repo", "owner/repo/extra"]
-        {
-            assert!(!repository(invalid), "{invalid}");
-        }
-        assert!(repository("Example-Org/iphone-control"));
     }
 
     #[test]

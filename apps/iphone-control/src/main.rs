@@ -22,6 +22,7 @@ mod debug;
 mod envfile;
 mod guide;
 mod mcp_bridge;
+mod netguard;
 mod procgroup;
 mod remote;
 mod schedule;
@@ -62,6 +63,11 @@ enum Command {
     },
     #[command(about = ictl_l10n::tr!("常驻守护进程（安装时装成用户服务：macOS 是 launchd，Linux 是 systemd；也可以手动启动）", "The long-running daemon (installed as a user service: launchd on macOS, systemd on Linux; can also be started by hand)"))]
     Daemon,
+    #[command(about = ictl_l10n::tr!("开发者镜像：唯一会联网的命令，只在你运行时联网", "The developer disk image: the only commands that use the network, and only when you run them"))]
+    Ddi {
+        #[command(subcommand)]
+        action: DdiAction,
+    },
     #[command(about = ictl_l10n::tr!("MCP stdio 服务（由 agent 拉起）。--url（或 IPHONE_CONTROL_URL）时转接另一台机器的控制台 /mcp：给只能填命令的 MCP 客户端用", "MCP stdio server (started by the agent). With --url (or IPHONE_CONTROL_URL), a bridge to another machine's viewer /mcp, for MCP clients that only start a command"))]
     Mcp {
         #[arg(long, value_name = "URL", env = ictl_daemon::protocol::env::URL, help = ictl_l10n::tr!("手机接在另一台机器上：那台机器的控制台地址。有任务口令（IPHONE_CONTROL_TASK_TOKEN）就只带它，否则用 IPHONE_CONTROL_VIEWER_TOKEN 登录；task run --url 启动的命令会自动设好", "The phone is on another machine: that machine's viewer. With a task's token (IPHONE_CONTROL_TASK_TOKEN) only that is sent, otherwise the login from IPHONE_CONTROL_VIEWER_TOKEN; a command under task run --url has it set already"))]
@@ -159,6 +165,14 @@ enum Command {
         #[arg(help = ictl_l10n::tr!("resign / session / pin / pin-recovered / unlock / offline / online；不给就全发", "resign / session / pin / pin-recovered / unlock / offline / online; all if not given"))]
         event: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum DdiAction {
+    #[command(about = ictl_l10n::tr!("从 GitHub 下载镜像文件（一次即可）", "Download the image files from GitHub (needed once)"))]
+    Fetch,
+    #[command(about = ictl_l10n::tr!("把镜像挂到手机上：向苹果的 gs.apple.com 请求签名（手机重启后要再做）", "Mount the image on the phone: asks Apple's gs.apple.com for a signature (again after the phone restarts)"))]
+    Mount,
 }
 
 #[derive(Subcommand)]
@@ -353,6 +367,9 @@ async fn run() -> anyhow::Result<()> {
     // 依赖树里 rustls 的 ring 和 aws-lc-rs 都开着，不装默认 provider 的话第一个 HTTPS 请求就 panic
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut cli = Cli::parse();
+    if !matches!(cli.command, Some(Command::Ddi { .. })) {
+        netguard::deny()?;
+    }
     if prints_and_exits(cli.command.as_ref()) {
         restore_sigpipe();
     }
@@ -393,6 +410,7 @@ async fn run() -> anyhow::Result<()> {
             cfg.socket = cli.socket;
             ictl_daemon::run(cfg).await
         }
+        Command::Ddi { action } => ddi(&cli.data_dir, action).await,
         Command::Mcp { url: Some(url), ca, .. } => mcp_bridge::run(&url, ca.as_deref()).await,
         Command::Mcp { url: None, task_token_file, .. } => {
             let token = task_token_file.as_deref().map(read_task_token).transpose()?;
@@ -406,9 +424,9 @@ async fn run() -> anyhow::Result<()> {
         Command::Doctor => print_text(&cli.socket, Request::Doctor).await,
         Command::Setup { reconfigure } => guide::setup(&cli, reconfigure).await,
         Command::Service { action } => service_cmd(&cli.socket, &cli.data_dir, action).await,
-        Command::Login { email } => login(&cli.data_dir, email).await,
-        Command::Sign => print_text(&cli.socket, Request::Resign { force: true }).await,
-        Command::Resign { force } => print_text(&cli.socket, Request::Resign { force }).await,
+        Command::Login { .. } => netguard::refuse("login"),
+        Command::Sign => netguard::refuse("sign"),
+        Command::Resign { .. } => netguard::refuse("resign"),
         Command::Passcode { action } => passcode(&cli.data_dir, &cli.socket, action).await,
         Command::UnlockReset => print_text(&cli.socket, Request::UnlockReset).await,
         Command::Devices => print_text(&cli.socket, Request::ListDevices).await,
@@ -427,8 +445,62 @@ async fn run() -> anyhow::Result<()> {
         Command::Task { url, ca, action } => task::run(&cli.socket, url, ca, action).await,
         #[cfg(feature = "debug-cmds")]
         Command::Debug(args) => debug::run(env_nonempty(ictl_daemon::protocol::env::UDID).as_deref(), args).await,
-        Command::NotifyTest { event } => notify_test(&cli.socket, &cli.data_dir, event.as_deref()).await,
+        Command::NotifyTest { .. } => netguard::refuse("notify-test"),
     }
+}
+
+async fn ddi(data_dir: &Path, action: DdiAction) -> anyhow::Result<()> {
+    use ictl_device::ddi;
+    let cfg = ictl_daemon::Config::from_env(data_dir);
+    let device = ictl_device::Device::find(cfg.udid.as_deref()).await?;
+    let legacy = ddi::legacy(device.info().await?.major_version());
+    let cache = cfg.ddi_cache_for(legacy);
+    let files = ddi::files_for(legacy);
+    match action {
+        DdiAction::Fetch => {
+            let url = if legacy { ddi::personalized_url(&cfg.ddi_url) } else { cfg.ddi_url.clone() };
+            println!("{}", ddi::ensure_cache(&cache, &url, files).await?.display());
+        }
+        DdiAction::Mount => {
+            if !device.developer_mode_enabled().await? {
+                device.reveal_developer_mode().await?;
+                bail!(
+                    "{}",
+                    ictl_l10n::tr!(
+                        "先在手机上打开 设置 → 隐私与安全性 → 开发者模式",
+                        "First turn on Settings → Privacy & Security → Developer Mode on the phone"
+                    )
+                );
+            }
+            if cfg.ddi_dir.is_none() && !ddi::cache_complete(&cache, files) {
+                bail!(
+                    "{}",
+                    ictl_l10n::tr!(
+                        "还没有镜像文件：先运行 iphone-control ddi fetch",
+                        "No image files yet: run iphone-control ddi fetch first"
+                    )
+                );
+            }
+            let dir = ddi::require_complete(cfg.ddi_dir.as_deref().unwrap_or(&cache), files)?;
+            let mut t = device.open_tunnel().await?;
+            let mounted = if legacy {
+                device.legacy_ddi_mounted().await?.then(|| "personalized".to_owned())
+            } else {
+                t.ddi_mounted().await?
+            };
+            let version = match mounted {
+                Some(v) => v,
+                None if legacy => {
+                    device.mount_legacy_ddi(&dir).await?;
+                    "personalized".into()
+                }
+                None => t.mount_ddi(&dir).await?,
+            };
+            t.close().await;
+            println!("{}", ictl_l10n::trf!("开发者镜像已挂载 {version}", "Developer disk image mounted: {version}"));
+        }
+    }
+    Ok(())
 }
 
 async fn report_daemon(report: &mut update::Report, socket: &Path) {
@@ -468,61 +540,6 @@ async fn update_command(action: UpdateAction, socket: &Path) -> anyhow::Result<(
             Ok(())
         }
     }
-}
-
-async fn notify_test(socket: &Path, data_dir: &Path, only: Option<&str>) -> anyhow::Result<()> {
-    use ictl_daemon::notify::{Event, Target, send};
-    let cfg = ictl_daemon::Config::from_env(data_dir).notify;
-    let channels =
-        usize::from(cfg.bark_key.is_some()) + usize::from(cfg.tg_bot_token.is_some() && cfg.tg_chat_id.is_some());
-    if channels == 0 {
-        bail!(
-            "{}",
-            ictl_l10n::tr!(
-                "没有配置通知渠道：运行 iphone-control setup --reconfigure 选「通知」，\
-             或在 ~/.config/iphone-control/env 里填 BARK_KEY、或 TG_BOT_TOKEN + TG_CHAT_ID，再重启守护进程",
-                "No notification channel configured: run iphone-control setup --reconfigure and pick notifications, or set BARK_KEY, or TG_BOT_TOKEN + TG_CHAT_ID, in ~/.config/iphone-control/env and restart the daemon"
-            )
-        );
-    }
-    let events: Vec<Event> =
-        Event::samples().into_iter().filter(|e| only.is_none_or(|n| e.sample_name() == n)).collect();
-    if events.is_empty() {
-        let names: Vec<&str> = Event::samples().iter().map(|e| e.sample_name()).collect();
-        bail!("{}", ictl_l10n::trf!("没有这类事件，可选：{}", "No such event; choose from: {}", names.join(" / ")));
-    }
-    // the device the daemon controls, as a real notification names it; without the daemon, a sample
-    let target = match tokio::time::timeout(Duration::from_secs(2), snapshot(socket)).await {
-        Ok(Ok(s)) if s.device.is_some() => Target::of(s.device.as_ref()),
-        _ => Target::sample(),
-    };
-    let mut failed = 0;
-    for e in &events {
-        let (title, body) = e.title_body(&target);
-        let ok = send(&cfg, &ictl_l10n::trf!("[测试] {title}", "[test] {title}"), &body).await;
-        println!(
-            "{}",
-            ictl_l10n::trf!(
-                "{} {:<14} {title}（{ok}/{channels} 个渠道成功）",
-                "{} {:<14} {title} ({ok}/{channels} channels succeeded)",
-                if ok == channels { "✅" } else { "❌" },
-                e.sample_name()
-            )
-        );
-        failed += usize::from(ok < channels);
-        // Bark 同组消息太密会被手机合并，隔一下
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    }
-    if failed > 0 {
-        bail!(
-            "{}",
-            ictl_l10n::trf!(
-                "{failed} 条没有全部发出去，详见上面的 WARN 日志",
-                "{failed} notification(s) were not sent to every channel, see the WARN log above"
-            )
-        );
-    }
-    Ok(())
 }
 
 /// MCP 进程由客户端直接拉起本程序：显式带上 socket，免得 Claude Code 的环境里没有 XDG_RUNTIME_DIR 时算出别的位置。

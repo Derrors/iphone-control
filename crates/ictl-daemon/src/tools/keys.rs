@@ -188,7 +188,12 @@ pub(super) async fn press_home<T: ictl_wda::http::Transport>(
     let mut alert_checked = false;
     // not looking first (someone watches the screen), the foreground isn't needed either
     if look_first {
-        let before = w.active_app().await.unwrap_or_default();
+        // WDA gone: nothing to press it with (the caller goes on to HID where there is one)
+        let before = match w.active_app().await {
+            Ok(app) => app,
+            Err(e @ WdaError::Unavailable(_)) => return Err(e),
+            Err(_) => String::new(),
+        };
         if before.is_empty() || before == SPRINGBOARD {
             alert_checked = true;
             if let Ok(Some(text)) = w.alert_text().await {
@@ -345,13 +350,22 @@ mod tests {
         app_alert: Option<&'static str>,
         /// Home gets to the home screen (without an alert in the way)
         home_works: bool,
+        /// WDA doesn't answer at all
+        gone: bool,
         /// requests as `METHOD path`, without the session
         seen: Vec<String>,
     }
 
     impl Phone {
         fn new(front: &'static str) -> Self {
-            Self(Mutex::new(State { front, system_alert: None, app_alert: None, home_works: true, seen: vec![] }))
+            Self(Mutex::new(State {
+                front,
+                system_alert: None,
+                app_alert: None,
+                home_works: true,
+                gone: false,
+                seen: vec![],
+            }))
         }
 
         fn with(self, f: impl FnOnce(&mut State)) -> Self {
@@ -373,6 +387,9 @@ mod tests {
             _: Duration,
         ) -> std::io::Result<(u16, Vec<u8>)> {
             let mut p = self.0.lock().unwrap();
+            if p.gone {
+                return Err(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"));
+            }
             let path = path.strip_prefix("/session/S").unwrap_or(path).to_owned();
             p.seen.push(format!("{method} {path}"));
             let value = |v: serde_json::Value| Ok((200, serde_json::json!({ "value": v }).to_string().into_bytes()));
@@ -454,6 +471,15 @@ mod tests {
         // nor the foreground before pressing: the first request is the press
         let first = seen.iter().find(|s| *s != "POST /session").unwrap();
         assert!(first.contains("performIoHidEvent") || first.contains("pressButton"), "{seen:?}");
+    }
+
+    /// WDA gone: given up at once as unavailable (the caller goes on to HID), not pressed nor looked for
+    #[tokio::test]
+    async fn without_wda_home_gives_up_at_once() {
+        let phone = Phone::new(CLOCK).with(|p| p.gone = true);
+        let mut w = WdaClient::new(&phone);
+        let got = press_home(&mut w, false, true).await;
+        assert!(matches!(got, Err(WdaError::Unavailable(_))), "{got:?}");
     }
 
     /// A press that didn't get to the home screen with an alert up (an app's own, one that just came up): looked for

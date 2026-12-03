@@ -206,7 +206,8 @@ impl DeviceTransport {
             connected.store(REUSED, std::sync::atomic::Ordering::Relaxed);
             match self.exchange(sock, &req, timeout).await {
                 Err(Exchange::Unanswered(e)) if method != "GET" => return Err(e),
-                Err(Exchange::Unanswered(_)) => {}
+                // sent again on a new connection: logged as that one
+                Err(Exchange::Unanswered(_)) => connected.store(0, std::sync::atomic::Ordering::Relaxed),
                 r => return r.map_err(Exchange::into_error),
             }
         }
@@ -235,8 +236,13 @@ impl DeviceTransport {
             sock.write_all(req).await.map_err(write_failed)?;
             sock.flush().await.map_err(write_failed)?;
             written = true;
-            let buf =
-                read_response(&mut sock, MAX_RESPONSE_BYTES).await.map_err(|e| Exchange::Failed(after_sent(e)))?;
+            // a connection closed or reset before any byte of the answer (over the tunnel a closed one reads as an
+            // error, not as its end) is unanswered, the same as one read to its end empty
+            let mut seen = Seen { inner: &mut sock, any: false };
+            let read = read_response(&mut seen, MAX_RESPONSE_BYTES).await;
+            let any = seen.any;
+            let buf = read
+                .map_err(|e| if any { Exchange::Failed(after_sent(e)) } else { Exchange::Unanswered(after_sent(e)) })?;
             if buf.is_empty() {
                 return Err(Exchange::Unanswered(after_sent(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
@@ -284,6 +290,27 @@ impl DeviceTransport {
     }
 }
 
+/// Reads through `inner`, noting whether any byte came
+struct Seen<'a, R> {
+    inner: &'a mut R,
+    any: bool,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Seen<'_, R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let r = std::pin::Pin::new(&mut *self.inner).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.any = true;
+        }
+        r
+    }
+}
+
 /// How an [`DeviceTransport::exchange`] failed
 enum Exchange {
     /// No byte of a response came: the request may not have reached WDA
@@ -299,20 +326,24 @@ impl Exchange {
     }
 }
 
-/// The connection can carry another request: the response was framed (length or chunks), read exactly to its end,
-/// and WDA didn't say it closes the connection
+/// The connection can carry another request: an HTTP/1.1 response (1.0 closes by default), framed (length or
+/// chunks), read exactly to its end, and WDA didn't say it closes the connection
 fn reusable(raw: &[u8]) -> bool {
     let Some((split, framing)) = parse_head(raw) else { return false };
     let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
-    if head
-        .split("\r\n")
-        .any(|l| l.split_once(':').is_some_and(|(k, v)| k.trim() == "connection" && v.trim() == "close"))
-    {
+    if !head.starts_with("http/1.1 ") {
         return false;
     }
+    let closes = head.split("\r\n").skip(1).any(|l| {
+        l.split_once(':').is_some_and(|(k, v)| k.trim() == "connection" && v.split(',').any(|t| t.trim() == "close"))
+    });
+    if closes {
+        return false;
+    }
+    let body = &raw[split..];
     match framing {
-        Framing::Length(n) => raw.len() == split + n,
-        Framing::Chunked => framing.complete(&raw[split..]),
+        Framing::Length(n) => body.len() == n,
+        Framing::Chunked => chunked(body).is_some_and(|(_, used)| used == body.len()),
         Framing::UntilEof => false,
     }
 }
@@ -473,7 +504,13 @@ pub(crate) fn parse_response(raw: impl Into<Vec<u8>>) -> std::io::Result<(u16, V
 
 /// The chunked body's data; `None` until it is whole: each chunk followed by its CRLF, the last one (size 0) by any
 /// trailers and the empty line that ends them. A size too large for memory (`size + 2` overflowed) isn't one
-fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
+fn dechunk(body: &[u8]) -> Option<Vec<u8>> {
+    chunked(body).map(|(out, _)| out)
+}
+
+/// A chunked body decoded, and how many bytes of `body` it took (anything after them isn't part of it)
+fn chunked(whole: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let mut body = whole;
     let mut out = Vec::new();
     loop {
         let line_end = body.windows(2).position(|w| w == b"\r\n")?;
@@ -486,7 +523,7 @@ fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
             loop {
                 let end = body.windows(2).position(|w| w == b"\r\n")?;
                 if end == 0 {
-                    return Some(out);
+                    return Some((out, whole.len() - body.len() + 2));
                 }
                 body = &body[end + 2..];
             }
@@ -625,6 +662,66 @@ mod tests {
         assert!(!reusable(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}"));
         assert!(!reusable(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}x"));
         assert!(!reusable(b"HTTP/1.1 200 OK\r\nContent"));
+        // bytes after the last chunk, a close among other tokens, an HTTP/1.0 answer
+        assert!(!reusable(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\nHTTP"));
+        assert!(!reusable(b"HTTP/1.1 200 OK\r\nConnection: keep-alive, Close\r\nContent-Length: 2\r\n\r\n{}"));
+        assert!(!reusable(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}"));
+    }
+
+    /// Answers a request with what `read` says: an error before any byte, or some bytes and then an error
+    #[derive(Debug)]
+    struct Breaks(&'static [u8], std::io::ErrorKind);
+
+    impl tokio::io::AsyncRead for Breaks {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.0.is_empty() {
+                return std::task::Poll::Ready(Err(self.1.into()));
+            }
+            buf.put_slice(self.0);
+            self.0 = b"";
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl tokio::io::AsyncWrite for Breaks {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            b: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(b.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Over the tunnel a connection the other side closed or reset reads as an error, not as its end: before any byte
+    /// of the answer it is unanswered (a GET is sent again), after some it failed
+    #[tokio::test]
+    async fn a_connection_that_errors_before_any_byte_is_unanswered() {
+        let (sender, _connections) = tokio::sync::mpsc::unbounded_channel();
+        let t = DeviceTransport::new(Arc::new(Phone(sender)), crate::runner::WDA_PORT);
+        let req = build_request("GET", "/status", None);
+        for kind in [std::io::ErrorKind::BrokenPipe, std::io::ErrorKind::ConnectionReset] {
+            let r = t.exchange(Box::new(Breaks(b"", kind)), &req, Duration::from_secs(1)).await;
+            assert!(matches!(r, Err(Exchange::Unanswered(_))), "{kind:?}");
+            let r = t.exchange(Box::new(Breaks(b"HTTP/1.1 200", kind)), &req, Duration::from_secs(1)).await;
+            assert!(matches!(r, Err(Exchange::Failed(_))), "{kind:?}");
+        }
     }
 
     #[test]

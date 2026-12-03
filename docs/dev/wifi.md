@@ -261,7 +261,28 @@ pub async fn watch_endpoints(on_connected: impl FnOnce(), on_event: impl FnMut(M
 | 局域网访问 | 从主机连 iPad 局域网地址：8100、9100 被拒，62078 可连 |
 | 插回 | 发现 USB 后 5.4 秒在回环上重新启动 WDA，约 7 秒就绪；经 USB 停止、复位秒表并读回 |
 
-还没测：控制台经 Wi-Fi 的 MJPEG 画面、Wi-Fi 上的自动重签、iPhone 强制 WDA 走 Wi-Fi。
+2026-12-03 晚复测（0.3.5 之后的 main `0d4e05e`，同一台 iPad mini 5，主机 Debian 12，守护进程自己发现）：
+
+| 项目 | 结果 |
+|---|---|
+| 拔线 | 发现拔线后约 13 秒「就绪 · 经 Wi-Fi」（WDA 在隧道地址上重新启动） |
+| 控制台画面 | 经 Wi-Fi 出画面（H.264，由主机 ffmpeg 从 MJPEG 转码）；拉 MJPEG 流约 10～13 帧/秒、每帧 110～160 KB（全分辨率）；点击生效后约 0.3 秒画面变化 |
+| 经 Wi-Fi 重签 | `resign --force` 共 22 秒（签名加经 Wi-Fi 安装），WDA 重启约 9 秒，没有弹「Enable UI Automation」；控制台画面不刷新页面自己恢复 |
+| 控制台点击 | 点一下约 0.8～1.1 秒才执行完（USB 约 0.6 秒），见下面的耗时对照 |
+
+同一组 17 种工具调用各 3 轮（`iphone_status`、Home、启动 App、读界面、按名字点、截图、`wait_for`、`scroll_collect` 等），USB 与 Wi-Fi 对照（USB 那组在 #251 之前测，按 Home 的两项不能直接比）：
+
+| | USB | Wi-Fi |
+|---|---:|---:|
+| 一轮（各调用中位数相加） | 22.5 秒 | 36.0 秒（+60%） |
+| `GET /source` 单次中位 | 0.33 秒 | 0.44 秒 |
+| `POST /actions` 单次中位 | 0.52 秒 | 0.65 秒 |
+| `GET /wda/activeAppInfo` 单次中位 | 0.16 秒 | 0.31 秒 |
+| `locked`、`orientation`、`rotation`、`appium/settings` 单次中位 | 0.01～0.02 秒 | 0.08～0.11 秒 |
+
+每个 WDA 请求在 Wi-Fi 上大约固定多出 70～150 毫秒，与请求大小无关；每个请求都要经隧道新建一条 TCP 连接。小请求在 USB 上几乎不花时间但次数最多（每次调用 3～5 个，控制台每点一下 4 个），Wi-Fi 上多出的时间约一半来自它们。
+
+还没测：iPhone 强制 WDA 走 Wi-Fi。
 
 ### 8.4 守护进程自己发现、自己保活（Linux 已实现）
 
@@ -281,7 +302,15 @@ pub async fn watch_endpoints(on_connected: impl FnOnce(), on_event: impl FnMut(M
 | 再拔 iPad，usbmuxd 退出 | 一直「就绪 · 经 Wi-Fi」；经 Wi-Fi 停止秒表并读回；`doctor` 新建的配对 TLS 会话通过 |
 | 两台都插回 | udev 拉起 usbmuxd；iPhone 的 USB 端点出现后 0.5 秒换回 USB |
 
-还没测：锁屏休眠后经 Wi-Fi 恢复、长时间运行、IPv6、iOS 26.4 以前按 MAC 认、macOS 上 `ICTL_WIFI_DISCOVERY=self` 和 usbmuxd 的保活是否冲突。
+2026-12-03 晚在 iPad mini 5（iPadOS 26.7.3，WDA）上补测保活断开与恢复（守护进程自己发现）：
+
+| 项目 | 结果 |
+|---|---|
+| 锁屏 20 分钟（拔线、只经 Wi-Fi、正在控制它） | 保活没断：守护进程约每 10 秒查一次 WDA 健康（`/status`、`activeAppInfo`、`rotation`，20 分钟 405 个请求），Wi-Fi 没机会休眠。随时可用，代价是锁屏放着也不省电 |
+| 锁屏 20 分钟（只剩保活，控制的是另一台） | 保活也没断，手机一直在网上；插线充电时同样不休眠。真正的休眠路径仍没测到 |
+| 在 iPad 上关掉无线局域网 2 分钟再打开 | 关掉后约 3 秒保活报 `heartbeat timeout`；2 秒后开始重试，每轮依次试 IPv4、可路由 IPv6、链路本地 IPv6（链路本地每次等满 10 秒），一轮约 23 秒，轮与轮之间等 2→4→8→16 秒（`backoff`）；约 35 秒后守护进程报「手机离线」。打开 Wi-Fi 后收到 mDNS 广播 0.9 秒内重新保活（不等退避），约 14 秒后 WDA 在新隧道上重启、「就绪 · 经 Wi-Fi」，经 MCP 读界面正常 |
+
+还没测：真正的锁屏休眠（只剩保活且不充电时仍未休眠）、长时间运行、iOS 26.4 以前按 MAC 认、macOS 上 `ICTL_WIFI_DISCOVERY=self` 和 usbmuxd 的保活是否冲突。可改进：重试时链路本地 IPv6 地址每次等满 10 秒，一轮被拉长；关 Wi-Fi 时状态写「可能锁屏休眠了」，原因不一定是休眠。
 
 ### 8.5 以后
 

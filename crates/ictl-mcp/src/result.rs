@@ -6,7 +6,8 @@ pub fn tap_missed(outcome: Option<protocol::Outcome>) -> bool {
 }
 
 /// 不带 then 的操作做完后要不要查系统弹窗（弹窗挡着时操作都落在弹窗上，WDA 照样报成功）。
-/// 按键自己处理（Home 先查弹窗；锁屏后不用查），结束 App 后前台是主屏，不会冒出新弹窗
+/// 按键自己处理（经 WDA 按 Home：前台是 SpringBoard 时按前查弹窗，按了没回到主屏再查；原生的 Home 按前查；锁屏后不用查），
+/// 结束 App 后前台是主屏，不会冒出新弹窗
 /// Every variant is listed (no `_`), so a new request type has to be decided here
 pub fn wants_alert_check(req: &Request) -> bool {
     match req {

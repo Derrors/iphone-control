@@ -606,6 +606,40 @@ async fn dropping_a_tunnel_keeps_usb_wda_and_mjpeg_route() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Over Wi-Fi WDA is reached through the tunnel (D20): dropping the tunnel (a failed HID fallback, the control
+/// page's stream) drops the WDA session and its MJPEG route with it, and WDA is started again at once instead of
+/// looking ready on a dead connection
+#[tokio::test]
+async fn dropping_the_tunnel_drops_wifi_wda_and_its_mjpeg_route() {
+    let (d, dir) = test_daemon("wifi-drop-tunnel");
+    let mut g = d.inner.lock().await;
+    let usb = Endpoint { udid: "phone".into(), device_id: 4, link: Link::Usb, network_address: None };
+    let wifi = Endpoint {
+        device_id: 5,
+        link: Link::Wifi,
+        network_address: Some("192.168.10.14:0".parse().unwrap()),
+        ..usb.clone()
+    };
+    // a stand-in transport: what is looked at is the link the device is on
+    let transport =
+        DeviceTransport::new(Device::from_endpoint(&usb).usb_provider().unwrap(), ictl_wda::runner::WDA_PORT);
+    g.device = Some(Device::from_endpoint(&wifi));
+    g.wda = Some(WdaClient::new(transport.clone()));
+    g.state = DeviceState::Ready;
+    d.mjpeg_route.send_replace(Some(crate::mjpeg::PublishedRoute {
+        udid: "phone".into(),
+        transport,
+        usb_mux_generation: None,
+    }));
+    let woken = d.wake.notified();
+    d.drop_tunnel(&mut g).await;
+    assert!(g.wda.is_none() && g.runner.is_none());
+    assert!(d.mjpeg_route.borrow().is_none());
+    assert_eq!(g.state, DeviceState::WdaStarting { last_error: None }, "not ready on a dead connection");
+    tokio::time::timeout(std::time::Duration::from_secs(1), woken).await.expect("a round is asked for at once");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn persisted_wifi_helpers_are_case_insensitive() {
     let mut p = Persisted::default();

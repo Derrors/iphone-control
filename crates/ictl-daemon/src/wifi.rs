@@ -312,7 +312,7 @@ impl Daemon {
 
 /// Wi-Fi control needs the CoreDevice tunnel (iOS 17 and later): native control runs in it, and WDA is reached
 /// through it, listening on the phone's tunnel address only (docs/dev/wifi.md 5.5)
-pub(crate) const WIFI_MIN_IOS: u32 = 17;
+pub const WIFI_MIN_IOS: u32 = 17;
 
 fn require_wifi_capable(info: &ictl_device::DeviceInfo) -> crate::error::Result<()> {
     match info.major_version() {

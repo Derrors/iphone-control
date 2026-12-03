@@ -870,9 +870,31 @@ impl Daemon {
         g.wda_misses.reset();
     }
 
-    /// Drops the CoreDevice tunnel (stopping HID media first).
+    /// Drops the CoreDevice tunnel (stopping HID media first). Over Wi-Fi WDA is reached through it (D20): its session
+    /// and the control page's MJPEG route go with it, and WDA is started again at once rather than looking ready on a
+    /// dead connection until three health checks have failed. Over USB WDA doesn't depend on it and stays
     pub(crate) async fn drop_tunnel(&self, g: &mut Inner) {
+        // on Wi-Fi WDA is always reached through the tunnel (`DeviceTransport::for_device`)
+        let wda_through_tunnel = g.wda.is_some() && g.device.as_ref().is_some_and(|d| d.link() == Link::Wifi);
+        if !wda_through_tunnel {
+            return drop_tunnel(g).await;
+        }
+        self.mjpeg_route.send_replace(None);
+        if let Some(r) = g.runner.take() {
+            r.stop();
+        }
+        g.wda = None;
+        g.dev.display = None;
+        g.dev.display_verified_at = None;
+        g.elements_cache = None;
+        g.swiped_tree = None;
+        g.swiped_snap = None;
         drop_tunnel(g).await;
+        g.wda_misses.reset();
+        if g.state == DeviceState::Ready {
+            self.set_state(g, DeviceState::WdaStarting { last_error: None });
+        }
+        self.wake.notify_one();
     }
 
     /// Blocks Wi-Fi immediately if the active wireless attachment failed TLS identity verification.

@@ -471,7 +471,10 @@ impl Daemon {
             }
             return;
         }
-        if !self.confirm_wda_loss(g, runner_alive).await {
+        // back from a sleep (`Absent`, the session kept): no grace, its tunnel may be gone and the phone shows as
+        // unplugged until WDA is up again
+        let resuming = g.state == DeviceState::Absent;
+        if !self.confirm_wda_loss(g, runner_alive && !resuming).await {
             return;
         }
         if g.runner.is_some() {

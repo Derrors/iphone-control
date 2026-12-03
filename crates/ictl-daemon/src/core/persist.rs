@@ -42,7 +42,7 @@ pub struct Persisted {
     /// The background WDAs launched listening on the phone's loopback only (`USE_IP`, see
     /// `ictl_wda::runner::WDA_BIND_IP`), by UDID. One in [`Self::detached_wdas`] but not here was launched by an older
     /// version, listening on every interface (on Wi-Fi anyone on the network could drive the phone): it isn't attached
-    /// to again but launched anew ([`Self::adoptable_for`]). Older versions don't know this field; a WDA they launch
+    /// to again but launched anew ([`Self::detached_binding`]). Older versions don't know this field; a WDA they launch
     /// gets a new pid, so it doesn't match here either
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub loopback_wdas: std::collections::BTreeMap<String, u64>,

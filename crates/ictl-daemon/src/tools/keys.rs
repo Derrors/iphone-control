@@ -4,7 +4,7 @@ use super::*;
 
 impl Daemon {
     /// `watched`: someone watches the screen ([`ictl_protocol::WATCHED`]), so Home is pressed without first looking for
-    /// an alert in the way; only when it didn't get to the home screen
+    /// an alert in the way; only when it didn't get to the home screen ([`press_home`])
     pub(crate) async fn press_button(
         &self,
         g: &mut Inner,
@@ -24,46 +24,39 @@ impl Daemon {
         self.ensure_unlocked(g).await?;
         let xctest_first = ways(g).home_via_xctest;
         if let Some(w) = self.wda(g) {
-            // Home 在系统弹窗（定位、通知权限等）挡着时不生效，WDA 却照样返回成功。弹窗属于 SpringBoard，
-            // 看前台 App 发现不了，要单独查；按之前查（App 静止时约 0.4 秒，按下后动画中查要好几秒）
-            if hid_button == Button::Home
-                && !watched
-                && let Ok(Some(text)) = w.alert_text().await
-            {
-                return Ok((
-                    ictl_l10n::trf!(
-                        "{},按 Home 不会生效,没有按;{TAP_ALERT}",
-                        "{}, pressing Home would have no effect, not pressed; {TAP_ALERT_EN}",
-                        blocking(&text)
-                    ),
-                    true,
-                ));
-            }
             let mut home_worked = None;
             let r = if hid_button == Button::Home {
-                press_home(w, xctest_first).await.map(|(text, worked)| {
-                    home_worked = worked;
-                    text
-                })
+                match press_home(w, xctest_first, !watched).await {
+                    Ok(Home::Alert { text, pressed }) => {
+                        let text = blocking(&text);
+                        return Ok((
+                            match (pressed, watched) {
+                                (false, _) => ictl_l10n::trf!(
+                                    "{text},按 Home 不会生效,没有按;{TAP_ALERT}",
+                                    "{text}, pressing Home would have no effect, not pressed; {TAP_ALERT_EN}"
+                                ),
+                                // the person at the control page sees the alert, and taps it there
+                                (true, true) => ictl_l10n::trf!(
+                                    "{text},按 Home 没有生效,先点弹窗上的按钮",
+                                    "{text}, pressing Home had no effect; first tap a button on the alert"
+                                ),
+                                (true, false) => ictl_l10n::trf!(
+                                    "{text},按 Home 没有生效,没有再按;{TAP_ALERT}",
+                                    "{text}, pressing Home had no effect, not pressed again; {TAP_ALERT_EN}"
+                                ),
+                            },
+                            true,
+                        ));
+                    }
+                    Ok(Home::Pressed(text, worked)) => {
+                        home_worked = worked;
+                        Ok(text)
+                    }
+                    Err(e) => Err(e),
+                }
             } else {
                 w.press_button(wda_name).await.map(|()| ictl_l10n::trf!("已按 {button}", "Pressed {button}"))
             };
-            // not looked for before: an alert is the likely reason Home didn't get to the home screen
-            if watched
-                && hid_button == Button::Home
-                && home_worked.is_none()
-                && r.is_ok()
-                && let Ok(Some(text)) = w.alert_text().await
-            {
-                return Ok((
-                    ictl_l10n::trf!(
-                        "{},按 Home 没有生效,先点弹窗上的按钮",
-                        "{}, pressing Home had no effect; first tap a button on the alert",
-                        blocking(&text)
-                    ),
-                    true,
-                ));
-            }
             if let Some(via_xctest) = home_worked {
                 self.learn(g, |w| w.home_via_xctest = via_xctest);
             }
@@ -164,17 +157,45 @@ fn ways(g: &Inner) -> crate::core::ButtonWays {
     g.persisted.ways_for(g.device.as_ref().map(|d| d.udid.as_str()))
 }
 
+/// What [`press_home`] got to
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Home {
+    /// What to answer, and whether it was the XCTest press that got to the home screen (`None`: neither did)
+    Pressed(String, Option<bool>),
+    /// An alert is in the way: its text, and whether Home was pressed (looked for before pressing: not). Nothing more is
+    /// pressed
+    Alert { text: String, pressed: bool },
+}
+
 /// 按 Home，等主屏真的到前台再说「已按」（紧接着查状态时前台不再是旧 App）。
 /// 两种按法各有设备不认：XCTest 的 home 在 iPhone 12 mini / iOS 26.4.1 上不起作用却报成功；IOHID 的 AC Home
 /// 在 iPhone 18 Pro Max / iOS 27.2.1 上基本不起作用（按住 0.05～0.5 秒都一样）。所以默认先 IOHID，
 /// `xctest_first` 时先 XCTest；[`HOME_SETTLE`] 内没回到主屏（或这一下报错）再换另一种补一次。
 /// 同时返回回到主屏的是不是 XCTest 那一下（都没回到为 `None`），调用方记下来，这台设备下次先用它。
 /// 两种都没回到主屏时，再用第一种补按一次：App 刚到前台、转场动画没走完时 iPadOS 会把两下都忽略
-/// （iPad mini 5 / iPadOS 26.6.1：启动 App 后马上按 Home，约三次有一次这样），转场完了再按就行
-pub(super) async fn press_home(
-    w: &mut WdaClient<DeviceTransport>,
+/// （iPad mini 5 / iPadOS 26.6.1：启动 App 后马上按 Home，约三次有一次这样），转场完了再按就行。
+///
+/// Home 在系统弹窗（定位、通知权限等）挡着时不生效，WDA 却照样返回成功。弹窗属于 SpringBoard：挡着时前台一直报 SpringBoard，
+/// 和在主屏上分不开，要单独查（`/alert/text`，没有弹窗也要等它：iPad mini 5 上中位 1.55 秒，占了按 Home 的大半）。
+/// 所以先看一眼前台（`activeAppInfo`，约 0.15 秒）：是普通 App，就没有系统弹窗挡着，直接按；是 SpringBoard 或读不出，
+/// `look_first` 时先查弹窗，有就不按。按了没回到主屏，再查一次（一个 App 自己的弹窗、刚弹出来的），有就不再按、交给调用方说明；
+/// 没有照旧换另一种按法
+pub(super) async fn press_home<T: ictl_wda::http::Transport>(
+    w: &mut WdaClient<T>,
     xctest_first: bool,
-) -> Result<(String, Option<bool>), WdaError> {
+    look_first: bool,
+) -> Result<Home, WdaError> {
+    let mut alert_checked = false;
+    // not looking first (someone watches the screen), the foreground isn't needed either
+    if look_first {
+        let before = w.active_app().await.unwrap_or_default();
+        if before.is_empty() || before == SPRINGBOARD {
+            alert_checked = true;
+            if let Ok(Some(text)) = w.alert_text().await {
+                return Ok(Home::Alert { text, pressed: false });
+            }
+        }
+    }
     let mut app = String::new();
     let order = if xctest_first { [false, true, false] } else { [true, false, true] };
     for (i, via_hid) in order.into_iter().enumerate() {
@@ -200,12 +221,19 @@ pub(super) async fn press_home(
         loop {
             app = w.active_app().await.unwrap_or_default();
             if app == SPRINGBOARD {
-                return Ok((ictl_l10n::tr!("已按 home", "Pressed home").into(), Some(!via_hid)));
+                return Ok(Home::Pressed(ictl_l10n::tr!("已按 home", "Pressed home").into(), Some(!via_hid)));
             }
             if Instant::now() >= deadline {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        // a press didn't get there: an alert in the way is the likely reason, and pressing on is no use. Once only
+        if !alert_checked {
+            alert_checked = true;
+            if let Ok(Some(text)) = w.alert_text().await {
+                return Ok(Home::Alert { text, pressed: true });
+            }
         }
         if !last {
             tracing::info!(
@@ -217,7 +245,7 @@ pub(super) async fn press_home(
             );
         }
     }
-    Ok((
+    Ok(Home::Pressed(
         ictl_l10n::trf!(
             "已按 home,但前台还是 {app},先截图看看",
             "Pressed home, but the foreground is still {app}; take a screenshot"
@@ -298,4 +326,148 @@ pub(super) fn lock_failed(failed: &[String]) -> String {
         "Couldn't lock the screen: {}. This phone runs iOS below 27, so there is no other way to lock it; take a screenshot to see the screen as it is now",
         failed.join(ictl_l10n::tr!("；", "; "))
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    const CLOCK: &str = "com.apple.mobiletimer";
+
+    /// A phone behind WDA. A system alert belongs to SpringBoard: while one is up the foreground reads SpringBoard and
+    /// Home does nothing. An app's own alert leaves its app in front
+    struct Phone(Mutex<State>);
+
+    struct State {
+        front: &'static str,
+        system_alert: Option<&'static str>,
+        app_alert: Option<&'static str>,
+        /// Home gets to the home screen (without an alert in the way)
+        home_works: bool,
+        /// requests as `METHOD path`, without the session
+        seen: Vec<String>,
+    }
+
+    impl Phone {
+        fn new(front: &'static str) -> Self {
+            Self(Mutex::new(State { front, system_alert: None, app_alert: None, home_works: true, seen: vec![] }))
+        }
+
+        fn with(self, f: impl FnOnce(&mut State)) -> Self {
+            f(&mut self.0.lock().unwrap());
+            self
+        }
+
+        fn seen(&self) -> Vec<String> {
+            self.0.lock().unwrap().seen.clone()
+        }
+    }
+
+    impl ictl_wda::http::Transport for &Phone {
+        async fn send(
+            &self,
+            method: &str,
+            path: &str,
+            _: Option<Vec<u8>>,
+            _: Duration,
+        ) -> std::io::Result<(u16, Vec<u8>)> {
+            let mut p = self.0.lock().unwrap();
+            let path = path.strip_prefix("/session/S").unwrap_or(path).to_owned();
+            p.seen.push(format!("{method} {path}"));
+            let value = |v: serde_json::Value| Ok((200, serde_json::json!({ "value": v }).to_string().into_bytes()));
+            match (method, path.as_str()) {
+                ("POST", "/session") => Ok((200, br#"{"sessionId":"S"}"#.to_vec())),
+                ("GET", "/wda/activeAppInfo") => {
+                    let front = if p.system_alert.is_some() { SPRINGBOARD } else { p.front };
+                    value(serde_json::json!({ "bundleId": front }))
+                }
+                // under a system alert Home does nothing, and WDA says it went fine
+                ("POST", "/wda/pressButton" | "/wda/performIoHidEvent") => {
+                    if p.system_alert.is_none() && p.home_works {
+                        p.front = SPRINGBOARD;
+                    }
+                    value(serde_json::Value::Null)
+                }
+                ("GET", "/alert/text") => match p.system_alert.or(p.app_alert) {
+                    Some(text) => value(text.into()),
+                    None => Ok((
+                        404,
+                        br#"{"value":{"error":"no such alert","message":"An attempt was made to operate on a modal dialog when one was not open"}}"#.to_vec(),
+                    )),
+                },
+                _ => Ok((404, br#"{"value":{"error":"unknown command","message":"no route"}}"#.to_vec())),
+            }
+        }
+    }
+
+    fn presses(seen: &[String]) -> usize {
+        seen.iter().filter(|s| s.contains("pressButton") || s.contains("performIoHidEvent")).count()
+    }
+
+    fn alert_lookups(seen: &[String]) -> usize {
+        seen.iter().filter(|s| s.contains("/alert/text")).count()
+    }
+
+    /// An app in front: no system alert can be in the way, so Home is pressed without `/alert/text` first (1.55 s
+    /// median on an iPad mini 5)
+    #[tokio::test]
+    async fn from_an_app_home_is_pressed_without_looking_for_an_alert_first() {
+        let phone = Phone::new(CLOCK);
+        let mut w = WdaClient::new(&phone);
+        let got = press_home(&mut w, false, true).await.unwrap();
+        assert!(matches!(got, Home::Pressed(_, Some(false))), "{got:?}");
+        let seen = phone.seen();
+        assert_eq!((presses(&seen), alert_lookups(&seen)), (1, 0), "{seen:?}");
+    }
+
+    /// A system alert over an app: the foreground reads SpringBoard, as on the home screen, so the alert is looked for
+    /// first and Home isn't pressed (pressed, it would look as if it got to the home screen)
+    #[tokio::test]
+    async fn under_a_system_alert_the_foreground_reads_springboard_and_home_is_not_pressed() {
+        let phone = Phone::new(CLOCK).with(|p| p.system_alert = Some("“时钟”想给你发送通知"));
+        let mut w = WdaClient::new(&phone);
+        let got = press_home(&mut w, false, true).await.unwrap();
+        assert_eq!(got, Home::Alert { text: "“时钟”想给你发送通知".into(), pressed: false });
+        assert_eq!(presses(&phone.seen()), 0);
+    }
+
+    /// On the home screen, nothing in the way: looked for first (it can't be told from an alert), then pressed
+    #[tokio::test]
+    async fn on_the_home_screen_the_alert_is_still_looked_for_first() {
+        let phone = Phone::new(SPRINGBOARD);
+        let mut w = WdaClient::new(&phone);
+        let got = press_home(&mut w, false, true).await.unwrap();
+        assert!(matches!(got, Home::Pressed(_, Some(false))), "{got:?}");
+        let seen = phone.seen();
+        assert_eq!((presses(&seen), alert_lookups(&seen)), (1, 1), "{seen:?}");
+    }
+
+    /// Watched (the control page): not looked for first, as before (#102)
+    #[tokio::test]
+    async fn watched_home_is_not_looked_first_even_on_the_home_screen() {
+        let phone = Phone::new(SPRINGBOARD);
+        let mut w = WdaClient::new(&phone);
+        press_home(&mut w, false, false).await.unwrap();
+        let seen = phone.seen();
+        assert_eq!(alert_lookups(&seen), 0);
+        // nor the foreground before pressing: the first request is the press
+        let first = seen.iter().find(|s| *s != "POST /session").unwrap();
+        assert!(first.contains("performIoHidEvent") || first.contains("pressButton"), "{seen:?}");
+    }
+
+    /// A press that didn't get to the home screen with an alert up (an app's own, one that just came up): looked for
+    /// once, reported, nothing more pressed
+    #[tokio::test]
+    async fn an_alert_is_looked_for_once_a_press_misses_and_nothing_more_is_pressed() {
+        let phone = Phone::new(CLOCK).with(|p| {
+            p.app_alert = Some("要删除这个闹钟吗？");
+            p.home_works = false;
+        });
+        let mut w = WdaClient::new(&phone);
+        let got = press_home(&mut w, true, true).await.unwrap();
+        assert_eq!(got, Home::Alert { text: "要删除这个闹钟吗？".into(), pressed: true });
+        let seen = phone.seen();
+        assert_eq!((presses(&seen), alert_lookups(&seen)), (1, 1), "{seen:?}");
+    }
 }

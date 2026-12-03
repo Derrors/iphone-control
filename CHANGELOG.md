@@ -6,6 +6,19 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-03
+
+Wi-Fi control on Linux, and for iPhones and iPads on iOS 17–26.
+
+### Upgrade notes
+
+- On Linux the daemon now finds Wi-Fi phones itself. If you pointed `USBMUXD_SOCKET_ADDRESS` at a usbmuxd that lists network devices (such as netmuxd), set `ICTL_WIFI_DISCOVERY=usbmuxd` to keep using it (#247).
+
+### New
+
+- Wi-Fi control works on Linux: the daemon finds the phones Wi-Fi control is on for on the local network and keeps them connected, even after the last phone is unplugged and usbmuxd exits. `ICTL_WIFI_DISCOVERY` chooses who finds them; macOS keeps using its usbmuxd by default (#247).
+- iPhones and iPads on iOS 17–26 can be controlled over Wi-Fi too: `wifi on` and `setup` accept them, WebDriverAgent listens only inside the authenticated connection to the phone, out of reach of the local network, and it is re-signed over Wi-Fi as over USB. Switching between USB and Wi-Fi restarts it, so the device is briefly unavailable (#249).
+
 ## [0.3.4] - 2026-12-02
 
 Control a paired iPhone over Wi-Fi, and add a word to a running AI task without stopping it.
@@ -519,7 +532,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.4...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.5...HEAD
+[0.3.5]: https://github.com/Derrors/iphone-control/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/Derrors/iphone-control/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/Derrors/iphone-control/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/Derrors/iphone-control/compare/v0.3.1...v0.3.2

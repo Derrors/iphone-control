@@ -376,6 +376,9 @@ pub(crate) struct Inner {
     pub offline_target: Option<crate::notify::Target>,
     /// HID 会话最近一次使用的时间；空闲超过 [`crate::supervise::HID_IDLE`] 就关掉（它持有屏幕媒体流）
     pub hid_used: Option<Instant>,
+    /// When [`close_hid`] last closed an open HID session, or a lock-screen read made with it closed ended: the next
+    /// session isn't opened before [`HID_REOPEN_GAP`]
+    pub hid_closed_at: Option<Instant>,
     /// The marker of the HID session open now ([`crate::hidmark`]), removed when it closes properly
     pub hid_marker: Option<std::path::PathBuf>,
     /// Phones an earlier daemon left "viewed remotely" (it ended with a HID session open), and the tries at clearing
@@ -489,12 +492,29 @@ impl Daemon {
 pub(crate) async fn close_hid(g: &mut Inner) -> bool {
     g.dev.touch_rotation = None;
     let contact = g.tunnel.as_ref().and_then(Tunnel::hid_contact);
+    let was_open = g.tunnel.as_ref().is_some_and(Tunnel::hid_open);
     let confirmed = match g.tunnel.as_mut() {
         Some(t) => t.close_hid().await,
         None => false,
     };
+    if was_open {
+        g.hid_closed_at = Some(Instant::now());
+    }
     hid_closed(g, confirmed, contact);
     confirmed
+}
+
+/// A HID session opened right after the last one closed may lose its first touch: native auto-unlock reads the lock
+/// screen with the session closed, and over Wi-Fi the passcode key after it then didn't register, at the 3rd, 4th or
+/// 5th digit, 4 unlocks in 4 (iPhone 15 Pro Max, iOS 27.2.1), once the queries before a tap came off kept connections
+/// in a few milliseconds. On new connections they had kept about 0.45 s between the end of the read and the reopen,
+/// and unlocking worked. Counted from [`Inner::hid_closed_at`]: the close, or the end of a lock-screen read made with
+/// the session closed
+pub(crate) const HID_REOPEN_GAP: Duration = Duration::from_millis(450);
+
+/// How much longer to wait before opening a HID session, `since` the last open one was closed
+pub(crate) fn hid_reopen_in(since: Option<Duration>) -> Option<Duration> {
+    HID_REOPEN_GAP.checked_sub(since?).filter(|d| !d.is_zero())
 }
 
 /// Release the marker only on an acknowledged stop. Otherwise the next session must recover it, and finish the gesture
@@ -648,6 +668,7 @@ impl Daemon {
             offline_since: Some(now),
             offline_target: None,
             hid_used: None,
+            hid_closed_at: None,
             hid_marker: None,
             hid_orphans: crate::hidmark::left_over(&cfg.hid_marker_dir()),
             hid_lost_here: HashSet::new(),
@@ -867,6 +888,8 @@ impl Daemon {
         g.swiped_tree = None;
         g.swiped_snap = None;
         drop_tunnel(g).await;
+        // the next session is on another tunnel
+        g.hid_closed_at = None;
         g.wda_misses.reset();
     }
 

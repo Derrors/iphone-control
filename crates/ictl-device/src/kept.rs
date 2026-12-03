@@ -6,7 +6,7 @@
 //!
 //! A kept connection is used again for [`KEEP_FOR`] after its last answer. Both queries only read, so one that fails
 //! on a kept connection (closed by the phone, the link changed) is asked again on a new one, within the query's
-//! usual time limit.
+//! usual time limit. Two queries at once each get a connection: the one put back last is kept.
 
 use std::time::{Duration, Instant};
 
@@ -51,17 +51,22 @@ impl Kept {
 }
 
 impl Device {
+    /// The kept connections, locked only to take one out or put one back (never across a query)
+    fn kept(&self) -> std::sync::MutexGuard<'_, Kept> {
+        self.provider.kept.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// Whether the phone is locked: lockdown's `PasswordProtected`, true while it needs its passcode (iOS 27's
     /// developer disk image doesn't implement CoreDevice's lock state). A phone without a passcode never reads as
     /// locked. The session is kept for the next time
     pub async fn passcode_locked(&self) -> Result<bool> {
-        let mut kept = self.provider.kept.lock().await;
-        if let Some(mut h) = kept.lockdown.take().filter(Held::fresh)
+        let held = self.kept().lockdown.take().filter(Held::fresh);
+        if let Some(mut h) = held
             && let Ok(Ok(v)) = tokio::time::timeout(KEPT_TRY, h.client.get_value(Some("PasswordProtected"), None)).await
             && let Some(locked) = v.as_boolean()
         {
             h.used = Instant::now();
-            kept.lockdown = Some(h);
+            self.kept().lockdown = Some(h);
             return Ok(locked);
         }
         let (client, locked) =
@@ -75,19 +80,19 @@ impl Device {
                 Ok((lockdown, locked))
             })
             .await?;
-        kept.lockdown = Some(Held { client, used: Instant::now() });
+        self.kept().lockdown = Some(Held { client, used: Instant::now() });
         Ok(locked)
     }
 
     /// SpringBoard reports the four interface orientations separately, even when WDA lacks /rotation. The connection is
     /// kept for the next time
     pub async fn interface_rotation(&self) -> Result<Option<Rotation>> {
-        let mut kept = self.provider.kept.lock().await;
-        if let Some(mut h) = kept.springboard.take().filter(Held::fresh)
+        let held = self.kept().springboard.take().filter(Held::fresh);
+        if let Some(mut h) = held
             && let Ok(Ok(o)) = tokio::time::timeout(KEPT_TRY, h.client.get_interface_orientation()).await
         {
             h.used = Instant::now();
-            kept.springboard = Some(h);
+            self.kept().springboard = Some(h);
             return Ok(rotation_from_interface(o));
         }
         let (client, o): (SpringBoardServicesClient, InterfaceOrientation) =
@@ -97,14 +102,12 @@ impl Device {
                 Ok((springboard, o))
             })
             .await?;
-        kept.springboard = Some(Held { client, used: Instant::now() });
+        self.kept().springboard = Some(Held { client, used: Instant::now() });
         Ok(rotation_from_interface(o))
     }
 
-    /// Closes the kept query connections not used for 20 s; none while a query runs
+    /// Closes the kept query connections not used for 20 s (one taken out for a query isn't there to close)
     pub fn close_idle_queries(&self) {
-        if let Ok(mut kept) = self.provider.kept.try_lock() {
-            kept.drop_idle();
-        }
+        self.kept().drop_idle();
     }
 }

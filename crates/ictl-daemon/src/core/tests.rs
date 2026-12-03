@@ -218,6 +218,29 @@ async fn dropping_an_unconfirmed_hid_session_keeps_its_recovery_marker() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn a_hid_session_is_reopened_only_a_gap_after_the_last_closed() {
+    let ms = Duration::from_millis;
+    assert_eq!(hid_reopen_in(Some(ms(0))), Some(HID_REOPEN_GAP));
+    assert_eq!(hid_reopen_in(Some(ms(7))), Some(HID_REOPEN_GAP - ms(7)));
+    assert_eq!(hid_reopen_in(Some(HID_REOPEN_GAP)), None);
+    assert_eq!(hid_reopen_in(Some(ms(60_000))), None);
+    assert_eq!(hid_reopen_in(None), None, "never closed, or on a new tunnel");
+}
+
+#[tokio::test]
+async fn dropping_the_session_forgets_when_hid_last_closed() {
+    let (d, dir) = test_daemon("hid-reopen-gap");
+    let mut g = d.inner.lock().await;
+    // nothing was open: nothing to wait for
+    close_hid(&mut g).await;
+    assert_eq!(g.hid_closed_at, None);
+    g.hid_closed_at = Some(Instant::now());
+    d.drop_session(&mut g).await;
+    assert_eq!(g.hid_closed_at, None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn a_gesture_a_lost_session_left_down_is_finished_on_that_phone_only() {
     let (d, dir) = test_daemon("hid-lost-contact");

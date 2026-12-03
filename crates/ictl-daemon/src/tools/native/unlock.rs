@@ -29,7 +29,7 @@ impl Daemon {
             disabled: cfg.disabled.clone(),
             timing: ictl_unlock::Timing { wake_settle: NATIVE_WAKE_SETTLE, ..cfg.timing },
         };
-        let mut screen = NativeScreen { d: self, g, read_at: None };
+        let mut screen = NativeScreen { d: self, g };
         let r = Box::pin(ictl_unlock::ensure_unlocked(&mut screen, &cfg)).await;
         if matches!(r, Ok(ictl_unlock::Outcome::Unlocked)) {
             // the lock screen is still sliding away: a tap now is lost (a tap by text right after unlocking did
@@ -44,24 +44,7 @@ impl Daemon {
 struct NativeScreen<'a> {
     d: &'a Daemon,
     g: &'a mut Inner,
-    /// When the lock screen was last read (which closed the HID session): see [`HID_REOPEN_GAP`]
-    read_at: Option<Instant>,
 }
-
-impl NativeScreen<'_> {
-    /// Waits out [`HID_REOPEN_GAP`] before a touch or a key reopens the HID session the last read closed
-    async fn after_read(&mut self) {
-        if let Some(left) = self.read_at.take().and_then(|t| HID_REOPEN_GAP.checked_sub(t.elapsed())) {
-            tokio::time::sleep(left).await;
-        }
-    }
-}
-
-/// A HID session reopened right after the lock screen was read (and the session closed for it) may lose its first
-/// touch: over Wi-Fi a passcode key then didn't register, at the 3rd, 4th or 5th digit, 4 unlocks in 4 (iPhone 15
-/// Pro Max, iOS 27.2.1), once the interface orientation came off a kept connection in a few milliseconds. Asked on a
-/// new connection it took about 0.45 s, which had been the gap, and unlocking worked (2 in 2). Kept here on purpose
-const HID_REOPEN_GAP: Duration = Duration::from_millis(450);
 
 /// Reads the lock screen: with the HID session's screen stream open, the phone hides the lock screen and its
 /// passcode keypad from accessibility (one element, the app's, for every session; iPhone 15 Pro Max, iOS 27.2.1), so
@@ -82,6 +65,9 @@ async fn read_lock_screen(d: &Daemon, g: &mut Inner) -> crate::error::Result<(el
                 "lock screen read {:.0} ms after closing HID, elements shown: {shown}",
                 t0.elapsed().as_secs_f64() * 1000.0
             );
+            // the next touch reopens HID no sooner than the gap after this read, as it used to (the read can take
+            // from 0.1 to 3 s)
+            g.hid_closed_at = Some(Instant::now());
             return Ok(read);
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -129,13 +115,7 @@ impl Screen for NativeScreen<'_> {
 
     async fn check_lock(&mut self, _reported: Option<bool>, _strict: bool) -> ScreenResult<LockCheck> {
         let locked = self.d.native_locked(self.g).await.map_err(unavailable)?;
-        let tree = if locked {
-            let read = read_lock_screen(self.d, self.g).await;
-            self.read_at = Some(Instant::now());
-            read.ok().map(|(src, _, _)| src)
-        } else {
-            None
-        };
+        let tree = if locked { read_lock_screen(self.d, self.g).await.ok().map(|(src, _, _)| src) } else { None };
         Ok(LockCheck { locked, uncertain: false, tree })
     }
 
@@ -148,7 +128,6 @@ impl Screen for NativeScreen<'_> {
     }
 
     async fn press_home(&mut self, _round: u32) -> ScreenResult<()> {
-        self.after_read().await;
         self.d.hid_do(self.g, |h| Box::pin(h.press(Button::Home))).await.map_err(step)
     }
 
@@ -157,7 +136,6 @@ impl Screen for NativeScreen<'_> {
     }
 
     async fn swipe(&mut self, from: (f64, f64), to: (f64, f64), ms: u64) -> ScreenResult<()> {
-        self.after_read().await;
         let rot = self.d.hid_touch_rotation(self.g).await.map_err(step)?;
         let seconds = ms as f64 / 1000.0;
         self.d
@@ -172,14 +150,11 @@ impl Screen for NativeScreen<'_> {
     }
 
     async fn tap(&mut self, x: f64, y: f64, _press_ms: u64) -> ScreenResult<()> {
-        self.after_read().await;
         self.d.native_tap(self.g, x, y).await.map_err(step)
     }
 
     async fn elements(&mut self) -> ScreenResult<Vec<elements::Element>> {
-        let read = read_lock_screen(self.d, self.g).await;
-        self.read_at = Some(Instant::now());
-        let (src, size, _) = read.map_err(step)?;
+        let (src, size, _) = read_lock_screen(self.d, self.g).await.map_err(step)?;
         Ok(Tree::of(&src, size).elements)
     }
 

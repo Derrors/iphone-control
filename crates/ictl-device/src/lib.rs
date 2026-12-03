@@ -290,7 +290,7 @@ struct Transport {
     mux: UsbmuxdProvider,
     pairing: Option<idevice::pairing_file::PairingFile>,
     /// Lockdown connections kept for the queries made before every touch ([`kept`]); shared by clones
-    kept: Arc<tokio::sync::Mutex<kept::Kept>>,
+    kept: Arc<std::sync::Mutex<kept::Kept>>,
 }
 
 /// Without the pairing record: its `Debug` prints the private keys

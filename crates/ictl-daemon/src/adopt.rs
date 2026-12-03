@@ -6,7 +6,9 @@
 //! ([`crate::detached`]). The record says which process it is and whose it is:
 //! - `pid`, `bundle`, `team`, and the process's `executable` as the phone lists it: the proof it is still the
 //!   process that was launched (a pid alone may be another process's after the phone restarted). `loopback`: launched
-//!   listening on the phone's loopback only, as this version does; any other is never attached to;
+//!   listening on the phone's loopback only (reached over USB); `tunnel_address`: listening on the phone's side of
+//!   the tunnel it was launched through (reached over Wi-Fi). One with neither listens on every interface and is never
+//!   attached to;
 //! - `owner_id`: the id of the instance that wrote it (an instance name can be used again, an id isn't);
 //! - `generation`: moved on with every write;
 //! - `cleanup_pending`: an explicit stop couldn't end it: the next holder ends it, it isn't attached to.
@@ -17,6 +19,7 @@
 //! and drops the intent either way ([`consume_intents`]).
 
 use std::io;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -37,6 +40,10 @@ pub struct Record {
     pub started: Option<String>,
     #[serde(default)]
     pub loopback: bool,
+    /// Launched over Wi-Fi, listening on the phone's side of the authenticated tunnel it was launched through only.
+    /// Older versions don't know it (and see `loopback: false`): they don't attach to it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_address: Option<IpAddr>,
     pub owner_id: String,
     pub generation: u64,
     #[serde(default)]
@@ -44,9 +51,15 @@ pub struct Record {
 }
 
 impl Record {
-    /// May be attached to: launched as this version does, with its creation identity known, and not to be ended
+    /// What it listens on: the phone's loopback, or its tunnel address. None: every interface (an older version's)
+    pub fn address(&self) -> Option<IpAddr> {
+        if self.loopback { Some(Ipv4Addr::LOCALHOST.into()) } else { self.tunnel_address }
+    }
+
+    /// May be attached to: launched as this version does, with its creation identity known, and not to be ended.
+    /// Whether it listens where it is reached now is for the caller to check ([`Self::address`])
     pub fn adoptable(&self) -> bool {
-        self.loopback && !self.cleanup_pending && self.executable.is_some() && self.started.is_some()
+        self.address().is_some() && !self.cleanup_pending && self.executable.is_some() && self.started.is_some()
     }
 
     /// Whether the process `pid`, with `executable` and its `started`, is the one recorded (creation identity)
@@ -208,6 +221,7 @@ mod tests {
             executable: Some("/private/var/containers/Bundle/Application/A/WebDriverAgentRunner-Runner.app/R".into()),
             started: Some("786000000.500000".into()),
             loopback: true,
+            tunnel_address: None,
             owner_id: "default".into(),
             generation: 0,
             cleanup_pending: false,
@@ -233,7 +247,11 @@ mod tests {
         let b = write(&dir, "AA", rec(11)).unwrap();
         assert_eq!(read(&dir, "aa").unwrap(), Some(b.clone()));
         assert!(!Record { cleanup_pending: true, ..b.clone() }.adoptable());
-        assert!(!Record { loopback: false, ..b }.adoptable());
+        assert!(!Record { loopback: false, ..b.clone() }.adoptable());
+        // launched over Wi-Fi: listening on its tunnel address only
+        let wireless = Record { loopback: false, tunnel_address: Some("fd35:1::1".parse().unwrap()), ..b };
+        assert!(wireless.adoptable());
+        assert_eq!(wireless.address(), Some("fd35:1::1".parse().unwrap()));
         remove(&dir, "aa").unwrap();
         assert_eq!(read(&dir, "aa").unwrap(), None);
         assert!(read(&dir, "../x").is_err());

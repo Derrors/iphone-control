@@ -115,7 +115,7 @@ Viewer 要用令牌登录（见下面的 `viewer`）。持有令牌的人（只�
 |---|---|
 | `devices` | 列出 USB 和已授权的 Wi-Fi 设备，显示当前线路和自动解锁状态 |
 | `wifi` | 列出已启用 Wi-Fi 控制的设备，包括离线设备 |
-| `wifi on [UDID]` | 首次启用时用 USB 接好已配对、已开开发者模式的 iOS 27+ 原生设备。授权保存在本实例，以后可直接通过 Wi-Fi 连接 |
+| `wifi on [UDID]` | 首次启用时用 USB 接好已配对、已开开发者模式的设备（iOS 17 及以上）。授权保存在本实例，以后可直接通过 Wi-Fi 连接 |
 | `wifi off [UDID]` | 撤销此设备的无线授权。离线时可用 UDID 指定 |
 | `select <UDID\|设备名\|auto>` | 改为控制另一台，重启后还记得；`auto` 改回自动选（有命名实例时不能用） |
 | `instance add <名字> --device <UDID>` | 添加命名实例，见[多实例](./instances)；`--port`、`--force`、`--yes`、`--resume` |
@@ -124,7 +124,7 @@ Viewer 要用令牌登录（见下面的 `viewer`）。持有令牌的人（只�
 
 命名实例可使用 `iphone-control --instance ipad wifi on` 为它的设备启用无线控制。用 `iphone-control --instance ipad wifi` 查看该实例的授权。
 
-原生无线控制适用于 iOS 27 及以上。当前配对接口无法核验手机上 WDA 的代码身份，因此 iOS 17～26 或强制 WDA 模式需通过 USB 使用 WDA。
+iOS 27 及以上经 Wi-Fi 时用原生控制。iOS 17～26（或强制 WDA）经 Wi-Fi 时，WDA 只监听手机经认证隧道里的地址，局域网连不到它；在 USB 和 Wi-Fi 之间换线时 WDA 要重新启动，约 10～60 秒，这段时间读屏、点击会失败。
 
 Linux 上守护进程自己在局域网里找打开了 Wi-Fi 控制的手机并保活，不需要 usbmuxd 支持网络设备；拔掉最后一台手机后 usbmuxd 退出也不影响。手机和电脑要在同一子网；在容器里运行要用 `--network host`。macOS 上用系统 usbmuxd 发现的网络设备（`ICTL_WIFI_DISCOVERY`，见[配置](./configuration)）。
 

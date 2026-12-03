@@ -272,18 +272,9 @@ impl Daemon {
         g.handoff = None;
         let since = g.missing.as_ref().map_or(now, |m| m.since);
         // A sleeping wireless phone can disappear for minutes. Keep its logical selection only
-        // when its wireless route is still allowed and supported (never for a WDA-only device).
+        // while its wireless route is still allowed.
         let keep_missing = g.missing.as_ref().is_some_and(|m| {
-            let known_info = g
-                .info
-                .as_ref()
-                .filter(|i| i.udid.eq_ignore_ascii_case(&m.udid))
-                .or_else(|| g.infos.get(&m.udid).and_then(|c| c.value.as_ref()));
-            m.link == Link::Wifi
-                && g.state_reason != Some(crate::machine::WIFI_WDA_UNVERIFIED)
-                && g.persisted.wifi_enabled(&m.udid)
-                && !g.persisted.wifi_is_blocked(&m.udid)
-                && !self.wifi_backend_unsupported(known_info)
+            m.link == Link::Wifi && g.persisted.wifi_enabled(&m.udid) && !g.persisted.wifi_is_blocked(&m.udid)
         });
         if !keep_missing {
             g.missing = None;
@@ -388,9 +379,6 @@ impl Daemon {
         drop(paused);
         let device = g.device.clone().expect("刚设置过");
 
-        if seen.link == Link::Wifi && self.cfg.ios_backend.resolved(g.info.as_ref()) == Some(IosBackend::Wda) {
-            return self.set_wifi_wda_unverified(g);
-        }
         match device.paired().await {
             Ok(true) => {
                 if g.dev.device_profile == DeviceProfile::NotChecked {
@@ -443,9 +431,6 @@ impl Daemon {
                 drop_tunnel(g).await;
             }
             return Box::pin(self.native_online(g, device)).await;
-        }
-        if device.link() == Link::Wifi {
-            return self.set_wifi_wda_unverified(g);
         }
         let bundle = match g.persisted.wda_bundle.clone() {
             Some(b) => b,
@@ -566,9 +551,11 @@ impl Daemon {
         g.hid_orphans.insert(udid, tries + 1);
     }
 
+    /// Over Wi-Fi as well: a WDA phone kept on Wi-Fi would otherwise run out of its 7-day profile (the install goes
+    /// over lockdown's installation_proxy, with a longer timeout there, see `resign`)
     fn can_auto_resign(&self, g: &Inner) -> bool {
         g.missing.is_none()
-            && g.device.as_ref().is_some_and(|d| d.link() == Link::Usb)
+            && g.device.is_some()
             && g.persisted.wda_bundle.is_some()
             && self.cfg.ios_backend.resolved(g.info.as_ref()) == Some(IosBackend::Wda)
     }
@@ -763,7 +750,7 @@ mod upkeep_tests {
     }
 
     #[tokio::test]
-    async fn wda_upkeep_is_only_for_devices_that_use_wda() {
+    async fn wda_upkeep_is_for_devices_that_use_wda_on_either_link() {
         let (daemon, root) = crate::core::tests::test_daemon("auto-resign-link");
         let ep = Endpoint { udid: "A".into(), device_id: 1, link: Link::Usb, network_address: None };
         let mut g = daemon.inner.lock().await;
@@ -777,12 +764,18 @@ mod upkeep_tests {
         g.info = None;
         assert!(!daemon.can_auto_resign(&g));
         g.info = Some(ictl_device::DeviceInfo { product_version: "26.4".into(), ..Default::default() });
-        g.device = Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..ep }));
+        // kept on Wi-Fi, a WDA phone is re-signed too: its profile runs out in 7 days either way
+        g.device = Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..ep.clone() }));
+        assert!(daemon.can_auto_resign(&g));
+        // not while it is missing (switching over, or asleep)
+        g.missing = Some(crate::devices::Missing {
+            udid: "A".into(),
+            link: Link::Wifi,
+            since: std::time::Instant::now(),
+            was_ready: true,
+        });
         assert!(!daemon.can_auto_resign(&g));
         drop(g);
-        // A check already scheduled on USB must also skip signing after the device moves to Wi-Fi.
-        daemon.resign_now(false, None, None).await.unwrap();
-        assert!(daemon.inner.lock().await.persisted.resign_result.is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 

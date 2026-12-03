@@ -17,7 +17,6 @@ use std::time::{Duration, Instant};
 
 use ictl_device::{Endpoint, Link};
 
-use crate::config::IosBackend;
 use crate::core::{Daemon, Inner};
 use crate::lease::{Claim, Holder};
 use crate::machine::DeviceState;
@@ -132,37 +131,26 @@ impl Daemon {
             && ownership.fixed().is_none_or(|u| u.eq_ignore_ascii_case(&d.udid))
             && !g.connected.iter().any(|e| e.udid.eq_ignore_ascii_case(&d.udid))
         {
-            let known_info = g.info.as_ref().or_else(|| g.infos.get(&d.udid).and_then(|c| c.value.as_ref()));
-            let wifi_unsupported = g.state_reason == Some(crate::machine::WIFI_WDA_UNVERIFIED)
-                || self.wifi_backend_unsupported(known_info);
-            if wifi_unsupported {
-                g.missing = None;
-            } else {
-                let missing = g.missing.get_or_insert_with(|| crate::devices::Missing {
-                    udid: d.udid.clone(),
-                    link: d.link(),
-                    since: now,
-                    was_ready: g.state == crate::machine::DeviceState::Ready,
-                });
-                let grace = match missing.link {
-                    Link::Usb => self.cfg.wifi_handoff,
-                    Link::Wifi => crate::core::TICK * 3,
-                };
-                if now.duration_since(missing.since) < grace {
-                    return Round::Waiting;
-                }
+            let missing = g.missing.get_or_insert_with(|| crate::devices::Missing {
+                udid: d.udid.clone(),
+                link: d.link(),
+                since: now,
+                was_ready: g.state == crate::machine::DeviceState::Ready,
+            });
+            let grace = match missing.link {
+                Link::Usb => self.cfg.wifi_handoff,
+                Link::Wifi => crate::core::TICK * 3,
+            };
+            if now.duration_since(missing.since) < grace {
+                return Round::Waiting;
             }
         }
-        // Only explicit ownership (pin, restricted default, active task) keeps an unsupported Wi-Fi route.
         // A sleeping wireless phone in automatic mode holds its slot only while its wireless route is valid.
         let automatic = matches!(ownership, Ownership::Automatic);
         let mut sleep_hold = None;
         if automatic && let Some(m) = g.missing.as_ref() {
-            let known_info = g.infos.get(&m.udid).and_then(|c| c.value.as_ref());
-            let stale = m.link != Link::Wifi
-                || !g.persisted.wifi_enabled(&m.udid)
-                || g.persisted.wifi_is_blocked(&m.udid)
-                || self.wifi_backend_unsupported(known_info);
+            let stale =
+                m.link != Link::Wifi || !g.persisted.wifi_enabled(&m.udid) || g.persisted.wifi_is_blocked(&m.udid);
             if stale {
                 g.missing = None;
                 g.offline_wifi = false;
@@ -191,23 +179,11 @@ impl Daemon {
             if sleep_hold.as_ref().is_some_and(|u| !u.eq_ignore_ascii_case(&d.udid)) {
                 continue;
             }
-            // A legacy grant may resolve to WDA immediately, or only after the first authenticated read.
-            // Such a phone has no usable wireless route to wait for when resuming from sleep.
-            if automatic && self.wifi_requires_wda(g, &d) {
-                sleep_hold = None;
-                g.missing = None;
-                continue;
-            }
             match self.lease_for(g, &d.udid).await {
                 Leased::Yes => {
                     self.read_leased(g, &d).await;
                     if d.link == Link::Wifi && g.persisted.wifi_is_blocked(&d.udid) {
                         return Round::Offline;
-                    }
-                    if automatic && self.wifi_requires_wda(g, &d) {
-                        sleep_hold = None;
-                        g.missing = None;
-                        continue;
                     }
                     return Round::Device(d);
                 }
@@ -231,14 +207,6 @@ impl Daemon {
             (None, Ownership::Fixed(_), _) | (None, Ownership::Automatic, Some(_)) if not_now => Round::Held,
             _ => Round::Offline,
         }
-    }
-
-    pub(crate) fn wifi_backend_unsupported(&self, info: Option<&ictl_device::DeviceInfo>) -> bool {
-        self.cfg.ios_backend.resolved(info) == Some(IosBackend::Wda)
-    }
-
-    fn wifi_requires_wda(&self, g: &Inner, ep: &Endpoint) -> bool {
-        ep.link == Link::Wifi && self.wifi_backend_unsupported(g.infos.get(&ep.udid).and_then(|c| c.value.as_ref()))
     }
 
     /// After an offline round: in automatic mode the lease goes with the device; selected, it stays (plugged back in,
@@ -377,104 +345,5 @@ impl Daemon {
         {
             tracing::debug!("describing the lease of {} failed: {e}", l.udid());
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ictl_device::DeviceInfo;
-
-    #[tokio::test]
-    async fn legacy_wda_wifi_grant_skips_to_usb_only_when_automatic() {
-        for mode in ["auto", "sleep", "selected", "task"] {
-            let root = std::env::temp_dir().join(format!("ictl-wifi-{mode}-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&root).unwrap();
-            let mut cfg = crate::Config::from_env(&root);
-            cfg.ios_backend = if mode == "selected" { IosBackend::Wda } else { IosBackend::Auto };
-            cfg.registry = root.join("registry");
-            let daemon = Daemon::new(cfg);
-            let mut g = daemon.inner.lock().await;
-            let wifi = Endpoint { udid: "A".into(), device_id: 1, link: Link::Wifi, network_address: None };
-            let usb = Endpoint { udid: "B".into(), device_id: 2, link: Link::Usb, network_address: None };
-            g.connected = vec![wifi.clone(), usb.clone()];
-            g.persisted.set_wifi("A", true);
-            g.persisted.screen_udid = Some("A".into());
-            for (ep, version) in [(&wifi, if mode == "selected" { "27" } else { "26.4" }), (&usb, "27")] {
-                g.infos.entry(ep.udid.clone()).or_default().value =
-                    Some(DeviceInfo { udid: ep.udid.clone(), product_version: version.into(), ..Default::default() });
-            }
-            match mode {
-                "sleep" => {
-                    g.missing = Some(crate::devices::Missing {
-                        udid: "A".into(),
-                        link: Link::Wifi,
-                        since: Instant::now(),
-                        was_ready: true,
-                    });
-                }
-                "selected" => g.persisted.selected_udid = Some("a".into()),
-                "task" => {
-                    daemon.tasks.open("active task", "test", Some("a"), vec![], None).unwrap();
-                }
-                _ => {}
-            }
-            let Round::Device(chosen) = daemon.round_target(&mut g).await else { panic!("{mode}: no device") };
-            if matches!(mode, "selected" | "task") {
-                assert_eq!(chosen, wifi);
-                daemon.online(&mut g, &chosen, None).await;
-                assert_eq!(g.state_reason, Some(crate::machine::WIFI_WDA_UNVERIFIED));
-                assert!(matches!(g.state, DeviceState::WdaStarting { last_error: Some(_) }));
-                assert!(daemon.state_describe(&g).contains("USB"));
-            } else {
-                assert_eq!(chosen, usb);
-                assert!(g.missing.is_none());
-            }
-            assert!(g.persisted.wifi_enabled("A"), "legacy grants can still be revoked explicitly");
-            std::fs::remove_dir_all(root).unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn offline_legacy_wda_device_releases_auto_selection_after_task_ends() {
-        let root = std::env::temp_dir().join(format!("ictl-wifi-task-end-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        let mut cfg = crate::Config::from_env(&root);
-        cfg.ios_backend = IosBackend::Auto;
-        cfg.registry = root.join("registry");
-        let daemon = Daemon::new(cfg);
-        let mut g = daemon.inner.lock().await;
-        let wifi = Endpoint { udid: "A".into(), device_id: 1, link: Link::Wifi, network_address: None };
-        let usb = Endpoint { udid: "B".into(), device_id: 2, link: Link::Usb, network_address: None };
-        g.connected = vec![wifi.clone(), usb.clone()];
-        g.persisted.set_wifi("A", true);
-        g.infos.entry("A".into()).or_default().value =
-            Some(DeviceInfo { udid: "A".into(), product_version: "26.4".into(), ..Default::default() });
-        g.infos.entry("B".into()).or_default().value =
-            Some(DeviceInfo { udid: "B".into(), product_version: "27.0".into(), ..Default::default() });
-        let task = daemon.tasks.open("active task", "test", Some("A"), vec![], None).unwrap();
-
-        let Round::Device(chosen) = daemon.round_target(&mut g).await else { panic!("task should keep A") };
-        assert_eq!(chosen, wifi);
-        daemon.online(&mut g, &chosen, None).await;
-        assert_eq!(g.state_reason, Some(crate::machine::WIFI_WDA_UNVERIFIED));
-
-        // Legacy WDA device goes offline while the task is still running, and its cached info is purged.
-        g.connected = vec![usb.clone()];
-        let now = Instant::now();
-        assert!(matches!(daemon.round_target_at(&mut g, now).await, Round::Offline));
-        daemon.offline(&mut g).await;
-        daemon.offline_lease(&mut g);
-        g.infos.remove("A");
-        assert!(g.missing.is_none(), "unsupported Wi-Fi route must not leave a sleep hold");
-        assert!(matches!(daemon.round_target_at(&mut g, now + crate::core::TICK).await, Round::Offline));
-
-        // Once the task ends, automatic mode must immediately pick the idle USB phone B.
-        assert!(task.end(crate::tasks::End::Completed, "done"));
-        let Round::Device(next) = daemon.round_target_at(&mut g, now + crate::core::TICK * 2).await else {
-            panic!("USB device B should be auto-selected once the task ends");
-        };
-        assert_eq!(next, usb);
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

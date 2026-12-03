@@ -127,7 +127,7 @@ impl Daemon {
             return Box::pin(self.native_replace(g, text, submit)).await;
         }
         // no HID way: the field can't be read without WDA
-        Err(Error::preflight(wda_down(&g.state, g.state_reason, g.info.as_ref())))
+        Err(Error::preflight(wda_down(&g.state, g.info.as_ref())))
     }
 
     /// HID 输入中文等按不出来的文字：经剪贴板粘贴（[`ictl_device::Tunnel::paste_text`]）。

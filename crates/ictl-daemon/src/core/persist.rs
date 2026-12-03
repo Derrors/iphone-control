@@ -46,6 +46,10 @@ pub struct Persisted {
     /// gets a new pid, so it doesn't match here either
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub loopback_wdas: std::collections::BTreeMap<String, u64>,
+    /// The background WDAs launched over Wi-Fi, listening on the phone's side of the tunnel only, by UDID: (pid, that
+    /// address). One is attached to again only through a tunnel with the same address ([`Self::detached_binding`])
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tunnel_wdas: std::collections::BTreeMap<String, (u64, std::net::IpAddr)>,
     /// Which way Home and locking work on each device, by UDID ([`Self::ways_for`]). Kept here, not only in memory:
     /// after a restart or switching devices the first Home on an iPad mini 5 tried the way that doesn't work there,
     /// waited 2 s for the home screen, then pressed again (4.4 s instead of 0.8)
@@ -143,11 +147,20 @@ impl Persisted {
             .or_else(|| self.detached_wda.as_ref().filter(|d| d.udid.eq_ignore_ascii_case(udid)).map(|d| d.pid))
     }
 
-    /// The background WDA on `udid` that may be attached to again: one this version launched listening on loopback
-    /// only (`USE_IP=127.0.0.1`). Anything else is launched anew
-    pub fn adoptable_for(&self, udid: &str) -> Option<u64> {
+    /// The background WDA on `udid` that may be attached to again, and what it listens on: one this version launched
+    /// on the phone's loopback (`USE_IP=127.0.0.1`, over USB) or on its tunnel address (over Wi-Fi). Anything else
+    /// (an older version's, listening on every interface) is launched anew
+    pub fn detached_binding(&self, udid: &str) -> Option<(u64, std::net::IpAddr)> {
         let pid = self.detached_for(udid)?;
-        self.loopback_wdas.iter().any(|(k, p)| k.eq_ignore_ascii_case(udid) && *p == pid).then_some(pid)
+        if let Some((_, &(_, address))) =
+            self.tunnel_wdas.iter().find(|(k, (p, _))| k.eq_ignore_ascii_case(udid) && *p == pid)
+        {
+            return Some((pid, address));
+        }
+        self.loopback_wdas
+            .iter()
+            .any(|(k, p)| k.eq_ignore_ascii_case(udid) && *p == pid)
+            .then_some((pid, std::net::Ipv4Addr::LOCALHOST.into()))
     }
 
     /// Every recorded background WDA: (UDID, pid)
@@ -163,7 +176,7 @@ impl Persisted {
 
     /// Records the WDA launched in the background on `udid` (the other devices' stay); whether anything changed
     /// (then save)
-    pub fn record_detached(&mut self, udid: &str, pid: u64) -> bool {
+    pub fn record_detached(&mut self, udid: &str, pid: u64, address: std::net::IpAddr) -> bool {
         // an older version's only record is overwritten below: keep it among the devices' records first
         if let Some(d) = self.detached_wda.clone()
             && !self.detached_wdas.keys().any(|k| k.eq_ignore_ascii_case(&d.udid))
@@ -177,9 +190,14 @@ impl Persisted {
             .cloned()
             .unwrap_or_else(|| udid.to_owned());
         let last = Some(DetachedWda { udid: key.clone(), pid });
-        let changed = self.adoptable_for(udid) != Some(pid) || self.detached_wda != last;
+        let changed = self.detached_binding(udid) != Some((pid, address)) || self.detached_wda != last;
         self.loopback_wdas.retain(|k, _| !k.eq_ignore_ascii_case(udid));
-        self.loopback_wdas.insert(key.clone(), pid);
+        self.tunnel_wdas.retain(|k, _| !k.eq_ignore_ascii_case(udid));
+        if address.is_loopback() {
+            self.loopback_wdas.insert(key.clone(), pid);
+        } else {
+            self.tunnel_wdas.insert(key.clone(), (pid, address));
+        }
         self.detached_wdas.insert(key, pid);
         self.detached_wda = last;
         changed
@@ -191,6 +209,7 @@ impl Persisted {
         let before = (self.detached_wdas.len(), self.detached_wda.is_some());
         self.detached_wdas.retain(|k, p| !(k.eq_ignore_ascii_case(udid) && pid.is_none_or(|x| x == *p)));
         self.loopback_wdas.retain(|k, p| !(k.eq_ignore_ascii_case(udid) && pid.is_none_or(|x| x == *p)));
+        self.tunnel_wdas.retain(|k, (p, _)| !(k.eq_ignore_ascii_case(udid) && pid.is_none_or(|x| x == *p)));
         if self
             .detached_wda
             .as_ref()

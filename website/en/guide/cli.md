@@ -115,14 +115,14 @@ See [Several Devices](./multi-device).
 |---|---|
 | `devices` | Lists USB and authorized Wi-Fi devices, their links and auto-unlock status |
 | `wifi` | Lists devices enabled for Wi-Fi control, including offline devices |
-| `wifi on [UDID]` | Enrolls a paired iOS 27+ native device over USB with Developer Mode enabled. This instance saves the grant for future Wi-Fi connections |
+| `wifi on [UDID]` | Enrolls a paired device (iOS 17 or later) over USB with Developer Mode enabled. This instance saves the grant for future Wi-Fi connections |
 | `wifi off [UDID]` | Revokes wireless access. Use the UDID when the phone is offline |
 | `select <UDID\|name\|auto>` | Control another device, remembered across restarts; `auto` goes back to automatic choice (not beside named instances) |
 | `instance add <name> --device <UDID>` | Add a named instance, see [Instances](./instances); `--port`, `--force`, `--yes`, `--resume` |
 | `instance list` | List the instances |
 | `instance remove <name> [--purge]` | Stop and remove a named instance |
 
-Native wireless control is available on iOS 27 and later. The current paired transport cannot verify the installed WDA code identity. Use USB for WDA on iOS 17–26 or when forcing the WDA backend.
+Over Wi-Fi, iOS 27 and later is controlled natively. On iOS 17–26 (or with the WDA backend forced), WDA listens only on the phone's address inside the authenticated tunnel, out of reach of the local network; switching between USB and Wi-Fi launches WDA again, which takes about 10–60 seconds, during which reading the screen and tapping fail.
 
 On Linux the daemon finds Wi-Fi-enabled phones on the local network itself and keeps them alive, so usbmuxd needn't support network devices, and usbmuxd exiting after the last phone is unplugged doesn't matter. The phone and the computer must share a subnet; in a container, use `--network host`. On macOS the network devices the system usbmuxd finds are used (`ICTL_WIFI_DISCOVERY`, see [Configuration](./configuration)).
 

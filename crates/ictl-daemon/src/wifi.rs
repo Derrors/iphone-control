@@ -1,7 +1,6 @@
 //! Per-device wireless enrollment and revocation. Only USB can grant access.
 use ictl_device::{Device, Link};
 
-use crate::config::IosBackend;
 use crate::core::{Daemon, Inner};
 
 pub(crate) fn finder_hint() -> &'static str {
@@ -246,7 +245,7 @@ impl Daemon {
             }
             // This can be a different phone from the one currently controlled by the daemon.
             let info = d.info().await?;
-            require_native_wifi(self.cfg.ios_backend, &info)?;
+            require_wifi_capable(&info)?;
             if !d.developer_mode_enabled().await? {
                 return Err(ictl_device::DeviceError::DeveloperModeOff.into());
             }
@@ -311,15 +310,23 @@ impl Daemon {
     }
 }
 
-fn require_native_wifi(backend: IosBackend, info: &ictl_device::DeviceInfo) -> crate::error::Result<()> {
-    match backend.resolved(Some(info)) {
-        Some(IosBackend::Native) => Ok(()),
-        Some(_) => Err(crate::machine::wifi_wda_unverified_message().into()),
-        None => Err(ictl_l10n::tr!(
+/// Wi-Fi control needs the CoreDevice tunnel (iOS 17 and later): native control runs in it, and WDA is reached
+/// through it, listening on the phone's tunnel address only (docs/dev/wifi.md 5.5)
+pub(crate) const WIFI_MIN_IOS: u32 = 17;
+
+fn require_wifi_capable(info: &ictl_device::DeviceInfo) -> crate::error::Result<()> {
+    match info.major_version() {
+        0 => Err(ictl_l10n::tr!(
             "未能读取这台设备的 iOS 版本，请保持 USB 连接后重试",
             "Could not read this device's iOS version. Keep it connected by USB and retry."
         )
         .into()),
+        v if v < WIFI_MIN_IOS => Err(ictl_l10n::trf!(
+            "iOS {v} 不支持经 Wi-Fi 控制（需要 iOS {WIFI_MIN_IOS} 及以上），请用 USB",
+            "iOS {v} can't be controlled over Wi-Fi (iOS {WIFI_MIN_IOS} or later is needed); use USB"
+        )
+        .into()),
+        _ => Ok(()),
     }
 }
 
@@ -330,21 +337,15 @@ mod tests {
     use crate::lease::{self, Claim, Holder};
     use ictl_device::{DeviceInfo, Endpoint};
 
+    /// Native (iOS 27+) and WDA (iOS 17–26, or forced) phones alike: what decides is the CoreDevice tunnel
     #[test]
-    fn only_verified_native_backends_allow_wireless_enrollment() {
-        for (setting, version, allowed) in [
-            (IosBackend::Auto, "27.1", true),
-            (IosBackend::Native, "27", true),
-            (IosBackend::Wda, "27.1", false),
-            (IosBackend::Auto, "26.5", false),
-            (IosBackend::Native, "17.0", false),
-            (IosBackend::Auto, "", false),
-        ] {
+    fn every_phone_with_a_coredevice_tunnel_may_be_enrolled() {
+        for (version, allowed) in [("27.1", true), ("26.7.3", true), ("17.0", true), ("16.7", false), ("", false)] {
             let info = DeviceInfo { product_version: version.into(), ..Default::default() };
-            let result = require_native_wifi(setting, &info);
-            assert_eq!(result.is_ok(), allowed, "{setting:?}, iOS {version}");
+            let result = require_wifi_capable(&info);
+            assert_eq!(result.is_ok(), allowed, "iOS {version}");
             if let Err(e) = result {
-                assert!(e.to_string().contains("USB"));
+                assert!(e.to_string().contains("USB"), "{e}");
             }
         }
     }

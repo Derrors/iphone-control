@@ -64,7 +64,12 @@ AUTO_UNLOCK = dev.T("操作时会自动解锁", "actions unlock automatically")
 PINNED = dev.T("(选定)", "(selected)")
 
 
-def short(text: str, n: int = 170) -> str:
+# a failed check's answer is printed whole (up to FULL_MAX characters) when its summary line had to cut it
+FULL_FROM = 170
+FULL_MAX = 4000
+
+
+def short(text: str, n: int = FULL_FROM) -> str:
     one = " ".join(text.split())
     return one if len(one) <= n else one[: n - 1] + "…"
 
@@ -75,6 +80,11 @@ def check(case: str, what: str, ok: bool, got: str = "") -> bool:
     ok = bool(ok) and not says(got, dev.UNAVAILABLE)
     results.append(bool(ok))
     print(f"{'PASS' if ok else 'FAIL'} [{case}] {what}" + (f"  ← {short(got)}" if got else ""), flush=True)
+    # a failure gets the whole answer too, below its line: the one-line summary cut off what was wrong (the iPad's
+    # `batch` failed once with four answers that looked right in the first 170 characters, and didn't again)
+    if not ok and len(" ".join(got.split())) > FULL_FROM:
+        whole = got if len(got) <= FULL_MAX else got[:FULL_MAX] + f"\n… ({len(got) - FULL_MAX} more characters)"
+        print("    | " + whole.replace("\n", "\n    | "), flush=True)
     return bool(ok)
 
 

@@ -6,6 +6,19 @@
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-03
+
+Linux 上也能经 Wi-Fi 控制；iOS 17–26 的 iPhone 和 iPad 也能经 Wi-Fi 控制。
+
+### 升级注意事项
+
+- Linux 上守护进程现在自己发现经 Wi-Fi 的手机。如果你把 `USBMUXD_SOCKET_ADDRESS` 指向了能列出网络设备的 usbmuxd（比如 netmuxd），请二选一，免得两边同时和同一台手机保持连接：要继续用它，设 `ICTL_WIFI_DISCOVERY=usbmuxd`；要交给守护进程，去掉 `USBMUXD_SOCKET_ADDRESS` 并停掉它（#247）。
+
+### 新功能
+
+- Linux 上可以经 Wi-Fi 控制：守护进程在同一子网里找到打开了 Wi-Fi 控制的手机，拔掉最后一台手机、usbmuxd 退出后仍保持连接。`ICTL_WIFI_DISCOVERY` 选择由谁发现手机；macOS 默认仍用系统的 usbmuxd（#247）。
+- iOS 17–26 的 iPhone 和 iPad 也能经 Wi-Fi 控制：`wifi on` 和 `setup` 里的 Wi-Fi 选项现在都支持这些设备（仍要先经 USB 开启）。自带的 WebDriverAgent 只监听手机经认证隧道里的地址，局域网访问不到。经 Wi-Fi 时也支持自动和手动重签（尚未经真机实测）。在 USB 和 Wi-Fi 之间切换时 WebDriverAgent 要重新启动，设备会有几秒到一分钟不可用（#249）。
+
 ## [0.3.4] - 2026-12-02
 
 经 Wi-Fi 控制已配对的 iPhone；AI 任务进行中可以补充一句话，不用停掉重开。
@@ -519,7 +532,8 @@
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.4...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.5...HEAD
+[0.3.5]: https://github.com/Derrors/iphone-control/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/Derrors/iphone-control/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/Derrors/iphone-control/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/Derrors/iphone-control/compare/v0.3.1...v0.3.2

@@ -6,6 +6,19 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-03
+
+Wi-Fi control on Linux, and for iPhones and iPads on iOS 17–26.
+
+### Upgrade notes
+
+- On Linux the daemon now finds Wi-Fi phones itself. If you pointed `USBMUXD_SOCKET_ADDRESS` at a usbmuxd that lists network devices (such as netmuxd), choose one, so that the two don't both keep the same phone connected: set `ICTL_WIFI_DISCOVERY=usbmuxd` to keep using it, or remove `USBMUXD_SOCKET_ADDRESS` and stop it to let the daemon do it (#247).
+
+### New
+
+- Wi-Fi control works on Linux: the daemon finds Wi-Fi-enabled phones on the same subnet and keeps them connected, even after the last phone is unplugged and usbmuxd exits. `ICTL_WIFI_DISCOVERY` chooses who finds them; macOS keeps using its usbmuxd by default (#247).
+- iPhones and iPads on iOS 17–26 can be controlled over Wi-Fi too: `wifi on` and the Wi-Fi prompt in `setup` now include them (still enabled over USB). The bundled WebDriverAgent listens only on the phone's address inside the authenticated tunnel, out of reach of the local network. Re-signing, automatic and manual, works over Wi-Fi as well (not yet tested on a real device). Switching between USB and Wi-Fi restarts WebDriverAgent, so the device is unavailable for a few seconds to a minute (#249).
+
 ## [0.3.4] - 2026-12-02
 
 Control a paired iPhone over Wi-Fi, and add a word to a running AI task without stopping it.
@@ -519,7 +532,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.4...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.5...HEAD
+[0.3.5]: https://github.com/Derrors/iphone-control/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/Derrors/iphone-control/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/Derrors/iphone-control/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/Derrors/iphone-control/compare/v0.3.1...v0.3.2

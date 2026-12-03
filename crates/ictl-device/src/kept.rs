@@ -1,0 +1,110 @@
+//! The lockdown connections kept for the two queries made before every touch of the control page and every tap:
+//! whether the phone is locked ([`Device::passcode_locked`]) and its interface orientation
+//! ([`Device::interface_rotation`]). Each is a few bytes, but a new connection is a TCP connection and one or two
+//! paired TLS handshakes: over Wi-Fi about 0.2 and 0.45 s, so a touch down on the control page took 0.56–0.95 s
+//! (iPhone 15 Pro Max, iOS 27.2.1) where its up took 3 ms. Kept, a query is one round trip.
+//!
+//! A kept connection is used again for [`KEEP_FOR`] after its last answer. Both queries only read, so one that fails
+//! on a kept connection (closed by the phone, the link changed) is asked again on a new one, within the query's
+//! usual time limit.
+
+use std::time::{Duration, Instant};
+
+use idevice::IdeviceService;
+use idevice::lockdown::LockdownClient;
+use idevice::springboardservices::{InterfaceOrientation, SpringBoardServicesClient};
+
+use crate::{Device, DeviceError, Result, Rotation, limit, rotation_from_interface};
+
+/// A kept connection is asked again for this long after its last answer; older ones are closed
+pub(crate) const KEEP_FOR: Duration = Duration::from_secs(20);
+/// What a kept connection gets to answer before a new one is made (over Wi-Fi it answers in tens of milliseconds)
+const KEPT_TRY: Duration = Duration::from_millis(1500);
+
+#[derive(Default)]
+pub(crate) struct Kept {
+    lockdown: Option<Held<LockdownClient>>,
+    springboard: Option<Held<SpringBoardServicesClient>>,
+}
+
+struct Held<C> {
+    client: C,
+    used: Instant,
+}
+
+impl<C> Held<C> {
+    fn fresh(&self) -> bool {
+        self.used.elapsed() < KEEP_FOR
+    }
+}
+
+impl Kept {
+    /// Closes the connections not used for [`KEEP_FOR`]
+    fn drop_idle(&mut self) {
+        if self.lockdown.as_ref().is_some_and(|h| !h.fresh()) {
+            self.lockdown = None;
+        }
+        if self.springboard.as_ref().is_some_and(|h| !h.fresh()) {
+            self.springboard = None;
+        }
+    }
+}
+
+impl Device {
+    /// Whether the phone is locked: lockdown's `PasswordProtected`, true while it needs its passcode (iOS 27's
+    /// developer disk image doesn't implement CoreDevice's lock state). A phone without a passcode never reads as
+    /// locked. The session is kept for the next time
+    pub async fn passcode_locked(&self) -> Result<bool> {
+        let mut kept = self.provider.kept.lock().await;
+        if let Some(mut h) = kept.lockdown.take().filter(Held::fresh)
+            && let Ok(Ok(v)) = tokio::time::timeout(KEPT_TRY, h.client.get_value(Some("PasswordProtected"), None)).await
+            && let Some(locked) = v.as_boolean()
+        {
+            h.used = Instant::now();
+            kept.lockdown = Some(h);
+            return Ok(locked);
+        }
+        let (client, locked) =
+            limit(ictl_l10n::text!("查锁屏状态", "check the lock state"), Duration::from_secs(5), async {
+                let mut lockdown = LockdownClient::connect(&*self.provider).await?;
+                // asked without a session, lockdown answers "this request was prohibited"
+                let pairing = idevice::provider::IdeviceProvider::get_pairing_file(&*self.provider).await?;
+                lockdown.start_session(&pairing).await?;
+                let v = lockdown.get_value(Some("PasswordProtected"), None).await?;
+                let locked = v.as_boolean().ok_or_else(|| DeviceError::Idevice(format!("PasswordProtected: {v:?}")))?;
+                Ok((lockdown, locked))
+            })
+            .await?;
+        kept.lockdown = Some(Held { client, used: Instant::now() });
+        Ok(locked)
+    }
+
+    /// SpringBoard reports the four interface orientations separately, even when WDA lacks /rotation. The connection is
+    /// kept for the next time
+    pub async fn interface_rotation(&self) -> Result<Option<Rotation>> {
+        let mut kept = self.provider.kept.lock().await;
+        if let Some(mut h) = kept.springboard.take().filter(Held::fresh)
+            && let Ok(Ok(o)) = tokio::time::timeout(KEPT_TRY, h.client.get_interface_orientation()).await
+        {
+            h.used = Instant::now();
+            kept.springboard = Some(h);
+            return Ok(rotation_from_interface(o));
+        }
+        let (client, o): (SpringBoardServicesClient, InterfaceOrientation) =
+            limit(ictl_l10n::text!("读界面方向", "read interface orientation"), Duration::from_secs(2), async {
+                let mut springboard = SpringBoardServicesClient::connect(&*self.provider).await?;
+                let o = springboard.get_interface_orientation().await?;
+                Ok((springboard, o))
+            })
+            .await?;
+        kept.springboard = Some(Held { client, used: Instant::now() });
+        Ok(rotation_from_interface(o))
+    }
+
+    /// Closes the kept query connections not used for 20 s; none while a query runs
+    pub fn close_idle_queries(&self) {
+        if let Ok(mut kept) = self.provider.kept.try_lock() {
+            kept.drop_idle();
+        }
+    }
+}

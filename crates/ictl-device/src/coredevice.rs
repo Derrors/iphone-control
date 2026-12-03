@@ -4,11 +4,10 @@
 use std::time::Duration;
 
 use idevice::core_device::{AppServiceClient, CoreDeviceServiceClient};
-use idevice::lockdown::LockdownClient;
-use idevice::{IdeviceError, IdeviceService, ReadWrite, RsdService};
+use idevice::{IdeviceError, ReadWrite, RsdService};
 use plist::{Dictionary, Value};
 
-use crate::{Device, DeviceError, Result, Tunnel, limit};
+use crate::{DeviceError, Result, Tunnel, limit};
 
 /// AppService through the generic CoreDevice client: idevice's `launch_application` has no payload URL
 struct AppService(CoreDeviceServiceClient<Box<dyn ReadWrite>>);
@@ -81,23 +80,6 @@ impl Tunnel {
             let mut c = AppServiceClient::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
             c.send_signal(pid as u32, signal).await?;
             Ok(())
-        })
-        .await
-    }
-}
-
-impl Device {
-    /// Whether the phone is locked: lockdown's `PasswordProtected`, true while it needs its passcode (iOS 27's
-    /// developer disk image doesn't implement CoreDevice's lock state). A phone without a passcode never reads as
-    /// locked
-    pub async fn passcode_locked(&self) -> Result<bool> {
-        limit(ictl_l10n::text!("查锁屏状态", "check the lock state"), Duration::from_secs(5), async {
-            let mut lockdown = LockdownClient::connect(&*self.provider).await?;
-            // asked without a session, lockdown answers "this request was prohibited"
-            let pairing = idevice::provider::IdeviceProvider::get_pairing_file(&*self.provider).await?;
-            lockdown.start_session(&pairing).await?;
-            let v = lockdown.get_value(Some("PasswordProtected"), None).await?;
-            v.as_boolean().ok_or_else(|| DeviceError::Idevice(format!("PasswordProtected: {v:?}")))
         })
         .await
     }

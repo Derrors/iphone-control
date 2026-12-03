@@ -387,11 +387,11 @@ mod tests {
             _: Duration,
         ) -> std::io::Result<(u16, Vec<u8>)> {
             let mut p = self.0.lock().unwrap();
+            let path = path.strip_prefix("/session/S").unwrap_or(path).to_owned();
+            p.seen.push(format!("{method} {path}"));
             if p.gone {
                 return Err(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"));
             }
-            let path = path.strip_prefix("/session/S").unwrap_or(path).to_owned();
-            p.seen.push(format!("{method} {path}"));
             let value = |v: serde_json::Value| Ok((200, serde_json::json!({ "value": v }).to_string().into_bytes()));
             match (method, path.as_str()) {
                 ("POST", "/session") => Ok((200, br#"{"sessionId":"S"}"#.to_vec())),
@@ -480,6 +480,8 @@ mod tests {
         let mut w = WdaClient::new(&phone);
         let got = press_home(&mut w, false, true).await;
         assert!(matches!(got, Err(WdaError::Unavailable(_))), "{got:?}");
+        // the foreground was the only thing asked: no alert looked for, nothing pressed
+        assert_eq!(phone.seen(), ["GET /wda/activeAppInfo"]);
     }
 
     /// A press that didn't get to the home screen with an alert up (an app's own, one that just came up): looked for

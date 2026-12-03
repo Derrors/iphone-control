@@ -3,7 +3,8 @@
 //! WDA is reached over USB through usbmuxd (listening on the phone's loopback), or over Wi-Fi through the paired,
 //! authenticated CoreDevice tunnel (listening on the phone's tunnel address only). The host opens no listener (D3).
 //! idevice 自带的 `WdaClient` 不支持 `excluded_attributes`、appium settings、W3C actions 等，
-//! 所以这里自己发请求：每个请求一条新连接，读够一个完整响应（Content-Length / chunked 结束块）就关掉。
+//! 所以这里自己发请求：读够一个完整响应（Content-Length / chunked 结束块）为止。连接留着给下一个请求用
+//! （[`IDLE_MAX`]）：经 Wi-Fi 每条新连接都要经隧道建一次，中位 57 毫秒，小请求一半多的时间花在这上面
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
@@ -28,12 +29,25 @@ pub trait Transport: Send + Sync {
     ) -> impl Future<Output = std::io::Result<(u16, Vec<u8>)>> + Send;
 }
 
-/// The route selected for a WDA process. Readiness, commands and the viewer use the same endpoint.
+/// The route selected for a WDA process. Readiness, commands and the viewer use the same endpoint. Clones share the
+/// connections kept for the next request
 #[derive(Clone)]
 pub struct DeviceTransport {
     route: Route,
     port: u16,
+    idle: Arc<std::sync::Mutex<Vec<Idle>>>,
 }
+
+/// A connection to WDA's port whose last response was read whole, kept for the next request
+struct Idle {
+    sock: Box<dyn idevice::ReadWrite>,
+    since: std::time::Instant,
+}
+
+/// A kept connection is used again for this long after its last response (WDA keeps one open for 30 s)
+pub const IDLE_MAX: Duration = Duration::from_secs(10);
+/// Connections kept at once: requests are mostly one at a time
+const IDLE_KEPT: usize = 2;
 
 #[derive(Clone)]
 enum Route {
@@ -49,7 +63,7 @@ enum Route {
 impl DeviceTransport {
     /// USB debug runners receive their device's USB provider directly.
     pub fn new(provider: Arc<dyn IdeviceProvider>, port: u16) -> Self {
-        Self { route: Route::Provider(provider), port }
+        Self { route: Route::Provider(provider), port, idle: Default::default() }
     }
 
     /// On USB, through usbmuxd, checking the mux device ID and UDID pair on each dial; on Wi-Fi, through `tunnel`
@@ -63,7 +77,7 @@ impl DeviceTransport {
                 Route::Tunnel { connector: tunnel.connector(), address: tunnel.server_address() }
             }
         };
-        Ok(Self { route, port: crate::runner::WDA_PORT })
+        Ok(Self { route, port: crate::runner::WDA_PORT, idle: Default::default() })
     }
 
     /// What WDA must listen on (`USE_IP`) to be reached this way: the phone's loopback over USB, its tunnel address
@@ -113,65 +127,193 @@ impl Transport for DeviceTransport {
         timeout: Duration,
     ) -> std::io::Result<(u16, Vec<u8>)> {
         let t0 = std::time::Instant::now();
-        let r = self.send_request(method, path, body.as_deref(), timeout).await;
+        // nanoseconds the connection took, 0 before it is made; [`REUSED`] for a kept one
+        let connected = std::sync::atomic::AtomicU64::new(0);
+        let r = self.send_request(method, path, body.as_deref(), timeout, &connected).await;
+        let connect = match connected.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            REUSED => Some(Connect::Reused),
+            n => Some(Connect::New(Duration::from_nanos(n))),
+        };
+        let took = Took { all: t0.elapsed(), connect };
         match &r {
             Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | AFTER_SENT) => {
-                tracing::warn!("{}", request_log(method, path, t0.elapsed(), &r));
+                tracing::warn!("{}", request_log(method, path, took, &r));
             }
-            _ => tracing::debug!("{}", request_log(method, path, t0.elapsed(), &r)),
+            _ => tracing::debug!("{}", request_log(method, path, took, &r)),
         }
         r
     }
 }
 
-/// 诊断只记录方法、短路径、耗时与状态，不记录请求正文或查询参数。
-fn request_log(method: &str, path: &str, took: Duration, result: &std::io::Result<(u16, Vec<u8>)>) -> String {
+/// How long a request took, and how it got its connection to WDA's port (None: it didn't)
+#[derive(Clone, Copy)]
+struct Took {
+    all: Duration,
+    connect: Option<Connect>,
+}
+
+#[derive(Clone, Copy)]
+enum Connect {
+    /// A new one, and how long that took
+    New(Duration),
+    /// One kept from an earlier request
+    Reused,
+}
+
+/// [`DeviceTransport::send_request`]'s mark for a kept connection (a new one takes at least a nanosecond more)
+const REUSED: u64 = u64::MAX;
+
+/// 诊断只记录方法、短路径、耗时与状态，不记录请求正文或查询参数。耗时后面是其中建连接用的时间
+/// （经 Wi-Fi 时每个请求都要经隧道新建一条，见 docs/dev/wifi.md）
+fn request_log(method: &str, path: &str, took: Took, result: &std::io::Result<(u16, Vec<u8>)>) -> String {
     let short = path.split('?').next().unwrap_or(path);
-    let secs = took.as_secs_f64();
+    let secs = took.all.as_secs_f64();
+    let connect = match took.connect {
+        None => ictl_l10n::tr!("未连上", "not connected").to_owned(),
+        Some(Connect::Reused) => ictl_l10n::tr!("复用连接", "reused connection").to_owned(),
+        Some(Connect::New(c)) => {
+            let c = c.as_secs_f64();
+            ictl_l10n::trf!("建连 {c:.3}s", "connect {c:.3}s")
+        }
+    };
     match result {
         Ok((status, _)) => ictl_l10n::log_trf!(
-            "wda {method} {short} → {status}（{secs:.2}s）",
-            "wda {method} {short} → {status} ({secs:.2}s)"
+            "wda {method} {short} → {status}（{secs:.2}s，{connect}）",
+            "wda {method} {short} → {status} ({secs:.2}s, {connect})"
         ),
         Err(e) => ictl_l10n::log_trf!(
-            "wda {method} {short} 失败（{secs:.2}s）：{e}",
-            "wda {method} {short} failed ({secs:.2}s): {e}"
+            "wda {method} {short} 失败（{secs:.2}s，{connect}）：{e}",
+            "wda {method} {short} failed ({secs:.2}s, {connect}): {e}"
         ),
     }
 }
 
 impl DeviceTransport {
     /// 将所有提前返回的连接错误和请求超时交回外层，保证这些失败也能留下诊断日志。
+    /// 用留着的连接发：一个字节的响应都没收到它就断了（对方早关了它），GET 换新连接再发一次；别的请求不重发
+    /// （可能已经做了），照旧报「已发出」
     async fn send_request(
         &self,
         method: &str,
         path: &str,
         body: Option<&[u8]>,
         timeout: Duration,
+        connected: &std::sync::atomic::AtomicU64,
     ) -> std::io::Result<(u16, Vec<u8>)> {
         let req = build_request(method, path, body);
-        let mut sock = tokio::time::timeout(CONNECT_TIMEOUT, self.connect_port(self.port)).await.map_err(|_| {
+        if let Some(sock) = self.take_idle().await {
+            connected.store(REUSED, std::sync::atomic::Ordering::Relaxed);
+            match self.exchange(sock, &req, timeout).await {
+                Err(Exchange::Unanswered(e)) if method != "GET" => return Err(e),
+                Err(Exchange::Unanswered(_)) => {}
+                r => return r.map_err(Exchange::into_error),
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let sock = tokio::time::timeout(CONNECT_TIMEOUT, self.connect_port(self.port)).await.map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
                 ictl_l10n::tr!("连接 WDA 端口超时", "connecting to the WDA port timed out"),
             )
         })??;
+        connected.store((t0.elapsed().as_nanos() as u64).clamp(1, REUSED - 1), std::sync::atomic::Ordering::Relaxed);
+        self.exchange(sock, &req, timeout).await.map_err(Exchange::into_error)
+    }
+
+    /// One request and its response on `sock`, which is kept for the next request when the response was read whole
+    async fn exchange(
+        &self,
+        mut sock: Box<dyn idevice::ReadWrite>,
+        req: &[u8],
+        timeout: Duration,
+    ) -> Result<(u16, Vec<u8>), Exchange> {
         let mut written = false;
         let fut = async {
             // After writing starts, a failed write/flush isn't evidence that the phone didn't act.
-            let write_failed = |e: std::io::Error| std::io::Error::new(WRITE_FAILED, e);
-            sock.write_all(&req).await.map_err(write_failed)?;
+            let write_failed = |e: std::io::Error| Exchange::Unanswered(std::io::Error::new(WRITE_FAILED, e));
+            sock.write_all(req).await.map_err(write_failed)?;
             sock.flush().await.map_err(write_failed)?;
             written = true;
-            let buf = read_response(&mut sock, MAX_RESPONSE_BYTES).await.map_err(after_sent)?;
-            parse_response(buf).map_err(after_sent)
+            let buf =
+                read_response(&mut sock, MAX_RESPONSE_BYTES).await.map_err(|e| Exchange::Failed(after_sent(e)))?;
+            if buf.is_empty() {
+                return Err(Exchange::Unanswered(after_sent(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    ictl_l10n::tr!("WDA 没有应答就关了连接", "WDA closed the connection without answering"),
+                ))));
+            }
+            let keep = reusable(&buf);
+            let r = parse_response(buf).map_err(|e| Exchange::Failed(after_sent(e)))?;
+            Ok((r, keep))
         };
-        tokio::time::timeout(timeout, fut).await.map_err(|_| {
-            std::io::Error::new(
+        let (r, keep) = tokio::time::timeout(timeout, fut).await.map_err(|_| {
+            Exchange::Failed(std::io::Error::new(
                 if written { std::io::ErrorKind::TimedOut } else { WRITE_FAILED },
                 ictl_l10n::trf!("请求超时（{} 秒）", "request timed out ({} s)", timeout.as_secs_f64()),
-            )
-        })?
+            ))
+        })??;
+        if keep {
+            self.keep(sock);
+        }
+        Ok(r)
+    }
+
+    /// A kept connection still open and under [`IDLE_MAX`] old. One the other side has closed reads its end at once;
+    /// one with bytes waiting has something no request asked for: both are dropped
+    async fn take_idle(&self) -> Option<Box<dyn idevice::ReadWrite>> {
+        loop {
+            let Idle { mut sock, since } = self.idle.lock().unwrap_or_else(|p| p.into_inner()).pop()?;
+            if since.elapsed() >= IDLE_MAX {
+                continue;
+            }
+            let mut one = [0u8; 1];
+            // polled once: nothing to read (Pending) is an open, quiet connection
+            if tokio::time::timeout(Duration::ZERO, sock.read(&mut one)).await.is_err() {
+                return Some(sock);
+            }
+        }
+    }
+
+    fn keep(&self, sock: Box<dyn idevice::ReadWrite>) {
+        let mut idle = self.idle.lock().unwrap_or_else(|p| p.into_inner());
+        idle.retain(|i| i.since.elapsed() < IDLE_MAX);
+        if idle.len() < IDLE_KEPT {
+            idle.push(Idle { sock, since: std::time::Instant::now() });
+        }
+    }
+}
+
+/// How an [`DeviceTransport::exchange`] failed
+enum Exchange {
+    /// No byte of a response came: the request may not have reached WDA
+    Unanswered(std::io::Error),
+    Failed(std::io::Error),
+}
+
+impl Exchange {
+    fn into_error(self) -> std::io::Error {
+        match self {
+            Self::Unanswered(e) | Self::Failed(e) => e,
+        }
+    }
+}
+
+/// The connection can carry another request: the response was framed (length or chunks), read exactly to its end,
+/// and WDA didn't say it closes the connection
+fn reusable(raw: &[u8]) -> bool {
+    let Some((split, framing)) = parse_head(raw) else { return false };
+    let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+    if head
+        .split("\r\n")
+        .any(|l| l.split_once(':').is_some_and(|(k, v)| k.trim() == "connection" && v.trim() == "close"))
+    {
+        return false;
+    }
+    match framing {
+        Framing::Length(n) => raw.len() == split + n,
+        Framing::Chunked => framing.complete(&raw[split..]),
+        Framing::UntilEof => false,
     }
 }
 
@@ -179,7 +321,7 @@ impl DeviceTransport {
 /// 超过就当坏了，不跟着对方给的 Content-Length 无限分配
 pub(crate) const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
-/// 读够一个完整响应就停：WDA 收到 `Connection: close` 也不关连接，不能读到 EOF。
+/// 读够一个完整响应就停：WDA 不关连接（收到 `Connection: close` 也不关），不能读到 EOF；连接留给下一个请求。
 /// 头部只解析一次；正文按 Content-Length 判断，chunked 只在收到结束块后才完整解一次。
 /// 超过 `limit`（含 Content-Length 声明的长度）返回 `InvalidData`
 pub(crate) async fn read_response<R: tokio::io::AsyncRead + Unpin>(
@@ -232,8 +374,7 @@ pub(crate) async fn read_response<R: tokio::io::AsyncRead + Unpin>(
 
 pub(crate) fn build_request(method: &str, path: &str, body: Option<&[u8]>) -> Vec<u8> {
     let body = body.unwrap_or_default();
-    let mut req =
-        format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAccept: application/json\r\n");
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n");
     if method != "GET" || !body.is_empty() {
         req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()));
     }
@@ -393,16 +534,11 @@ mod tests {
         let (sender, mut connections) = tokio::sync::mpsc::unbounded_channel();
         let transport = DeviceTransport::new(Arc::new(Phone(sender)), crate::runner::WDA_PORT);
         let serve = tokio::spawn(async move {
+            // both on one connection: it is kept for the next request
+            let (port, mut socket) = connections.recv().await.unwrap();
+            assert_eq!(port, crate::runner::WDA_PORT);
             for path in ["/status", "/wda/activeAppInfo"] {
-                let (port, mut socket) = connections.recv().await.unwrap();
-                assert_eq!(port, crate::runner::WDA_PORT);
-                let expected = build_request("GET", path, None);
-                let mut received = vec![0; expected.len()];
-                socket.read_exact(&mut received).await.unwrap();
-                assert_eq!(received, expected);
-                let body = r#"{"value":{"ready":true}}"#;
-                let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-                socket.write_all(response.as_bytes()).await.unwrap();
+                answer(&mut socket, "GET", path, None).await;
             }
             let (port, _) = connections.recv().await.unwrap();
             assert_eq!(port, crate::MJPEG_PORT);
@@ -414,13 +550,96 @@ mod tests {
         serve.await.unwrap();
     }
 
+    /// Reads the request expected on `socket` and answers it
+    async fn answer(socket: &mut tokio::io::DuplexStream, method: &str, path: &str, body: Option<&[u8]>) {
+        let expected = build_request(method, path, body);
+        let mut received = vec![0; expected.len()];
+        socket.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, expected);
+        let body = r#"{"value":{"ready":true}}"#;
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        socket.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    /// Reads the request expected on `socket` and closes it without answering (WDA restarted, or it dropped the
+    /// connection between two requests)
+    async fn hang_up(mut socket: tokio::io::DuplexStream, method: &str, path: &str, body: Option<&[u8]>) {
+        let expected = build_request(method, path, body);
+        let mut received = vec![0; expected.len()];
+        socket.read_exact(&mut received).await.unwrap();
+        drop(socket);
+    }
+
+    /// The connection of one request carries the next; one the other side has closed meanwhile is replaced
+    #[tokio::test]
+    async fn a_kept_connection_is_used_again_and_a_closed_one_replaced() {
+        let (sender, mut connections) = tokio::sync::mpsc::unbounded_channel();
+        let transport = DeviceTransport::new(Arc::new(Phone(sender)), crate::runner::WDA_PORT);
+        let serve = tokio::spawn(async move {
+            let (_, mut first) = connections.recv().await.unwrap();
+            answer(&mut first, "GET", "/status", None).await;
+            answer(&mut first, "GET", "/wda/locked", None).await;
+            drop(first);
+            let (_, mut second) = connections.recv().await.unwrap();
+            answer(&mut second, "GET", "/status", None).await;
+            assert!(connections.try_recv().is_err(), "no more connections");
+        });
+        for path in ["/status", "/wda/locked"] {
+            assert_eq!(transport.send("GET", path, None, Duration::from_secs(2)).await.unwrap().0, 200);
+        }
+        // the first one closed: read as closed before anything is written on it
+        tokio::task::yield_now().await;
+        assert_eq!(transport.send("GET", "/status", None, Duration::from_secs(2)).await.unwrap().0, 200);
+        serve.await.unwrap();
+    }
+
+    /// A kept connection closed without an answer: a GET is sent again on a new one; a tap isn't (it may have been
+    /// done), it fails as sent
+    #[tokio::test]
+    async fn only_a_get_is_sent_again_when_a_kept_connection_dies_unanswered() {
+        let (sender, mut connections) = tokio::sync::mpsc::unbounded_channel();
+        let transport = DeviceTransport::new(Arc::new(Phone(sender)), crate::runner::WDA_PORT);
+        let tap: &[u8] = br#"{"actions":[]}"#;
+        let serve = tokio::spawn(async move {
+            let (_, mut first) = connections.recv().await.unwrap();
+            answer(&mut first, "GET", "/status", None).await;
+            hang_up(first, "GET", "/wda/locked", None).await;
+            let (_, mut second) = connections.recv().await.unwrap();
+            answer(&mut second, "GET", "/wda/locked", None).await;
+            hang_up(second, "POST", "/session/S/actions", Some(tap)).await;
+            assert!(connections.try_recv().is_err(), "the tap isn't sent again");
+        });
+        assert_eq!(transport.send("GET", "/status", None, Duration::from_secs(2)).await.unwrap().0, 200);
+        assert_eq!(transport.send("GET", "/wda/locked", None, Duration::from_secs(2)).await.unwrap().0, 200);
+        let e = transport.send("POST", "/session/S/actions", Some(tap.to_vec()), Duration::from_secs(2)).await;
+        assert_eq!(e.unwrap_err().kind(), AFTER_SENT);
+        serve.await.unwrap();
+    }
+
+    #[test]
+    fn only_a_response_read_exactly_to_its_end_leaves_the_connection_usable() {
+        assert!(reusable(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"));
+        assert!(reusable(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"));
+        // read to the connection's end, said to close, or bytes past the end
+        assert!(!reusable(b"HTTP/1.1 200 OK\r\n\r\n{}"));
+        assert!(!reusable(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}"));
+        assert!(!reusable(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}x"));
+        assert!(!reusable(b"HTTP/1.1 200 OK\r\nContent"));
+    }
+
     #[test]
     fn failed_request_log_keeps_endpoint_and_time_without_query() {
         for kind in [std::io::ErrorKind::TimedOut, AFTER_SENT, std::io::ErrorKind::NotConnected] {
             let result = Err(std::io::Error::new(kind, "test failure"));
-            let line = request_log("POST", "/session/A/elements?text=private", Duration::from_millis(1250), &result);
+            let line = request_log(
+                "POST",
+                "/session/A/elements?text=private",
+                Took { all: Duration::from_millis(1250), connect: Some(Connect::New(Duration::from_millis(80))) },
+                &result,
+            );
             assert!(line.contains("POST /session/A/elements"));
             assert!(line.contains("1.25s"));
+            assert!(line.contains("0.080s"), "the connect time: {line}");
             assert!(line.contains("test failure"));
             assert!(!line.contains("private"));
             assert!(!line.contains('?'));
@@ -430,7 +649,7 @@ mod tests {
     #[test]
     fn successful_request_log_does_not_include_response_body() {
         let result = Ok((200, b"private response".to_vec()));
-        let line = request_log("GET", "/status", Duration::from_millis(10), &result);
+        let line = request_log("GET", "/status", Took { all: Duration::from_millis(10), connect: None }, &result);
         assert!(line.contains("GET /status"));
         assert!(line.contains("200"));
         assert!(line.contains("0.01s"));

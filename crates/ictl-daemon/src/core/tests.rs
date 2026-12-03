@@ -76,14 +76,17 @@ fn raw_scroll_collect_validates_scope_and_bounds() {
     }
 }
 
+/// The phone's loopback: where a background WDA reached over USB listens
+const LO: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
 /// Each device keeps its own background WDA: switching to another device and back attaches to it again, and
 /// `service stop` sees all of them. The last one is still written the old way for older versions
 #[test]
 fn each_device_keeps_its_background_wda() {
     let mut p = Persisted::default();
-    assert!(p.record_detached("IPHONE", 10));
-    assert!(p.record_detached("IPAD", 20));
-    assert!(!p.record_detached("ipad", 20), "the same again changes nothing");
+    assert!(p.record_detached("IPHONE", 10, LO));
+    assert!(p.record_detached("IPAD", 20, LO));
+    assert!(!p.record_detached("ipad", 20, LO), "the same again changes nothing");
     assert_eq!(p.detached_for("IPHONE"), Some(10), "switching to the iPad kept the iPhone's");
     assert_eq!(p.detached_for("iPad"), Some(20));
     assert_eq!(p.detached_wda, Some(DetachedWda { udid: "IPAD".into(), pid: 20 }), "the last one, for old versions");
@@ -103,23 +106,46 @@ fn only_a_loopback_only_background_wda_is_attached_to_again() {
     let mut p: Persisted =
         serde_json::from_str(r#"{"detached_wdas":{"IPHONE":7},"detached_wda":{"udid":"IPHONE","pid":7}}"#).unwrap();
     assert_eq!(p.detached_for("IPHONE"), Some(7), "still known: ended when the phone goes native");
-    assert_eq!(p.adoptable_for("IPHONE"), None, "an older version's, listening on every interface");
+    assert_eq!(p.detached_binding("IPHONE"), None, "an older version's, listening on every interface");
 
-    assert!(p.record_detached("iphone", 9), "launched anew");
-    assert_eq!(p.adoptable_for("IPHONE"), Some(9));
-    assert!(!p.record_detached("IPHONE", 9), "attached to again: nothing changed");
+    assert!(p.record_detached("iphone", 9, LO), "launched anew");
+    assert_eq!(p.detached_binding("IPHONE"), Some((9, LO)));
+    assert!(!p.record_detached("IPHONE", 9, LO), "attached to again: nothing changed");
     let json = serde_json::to_value(&p).unwrap();
     assert_eq!(json["loopback_wdas"], serde_json::json!({"IPHONE": 9}));
     assert_eq!(json["detached_wdas"], serde_json::json!({"IPHONE": 9}), "older versions still find it");
 
     // an older version launched another (it doesn't know loopback_wdas): not attached to by this one
     p.detached_wdas.insert("IPHONE".into(), 12);
-    assert_eq!(p.adoptable_for("IPHONE"), None);
+    assert_eq!(p.detached_binding("IPHONE"), None);
 
     assert!(p.forget_detached("IPHONE", None));
     assert!(p.loopback_wdas.is_empty());
     let empty = serde_json::to_value(&p).unwrap();
     assert!(empty.get("loopback_wdas").is_none(), "not written when empty");
+}
+
+/// One launched over Wi-Fi listens on the phone's tunnel address: it is attached to again with that address only (a
+/// new tunnel may have another), and launching it over USB later replaces the record
+#[test]
+fn a_background_wda_launched_over_wifi_keeps_its_tunnel_address() {
+    let tunnel: std::net::IpAddr = "fd35:a1::1".parse().unwrap();
+    let mut p = Persisted::default();
+    assert!(p.record_detached("IPAD", 30, tunnel));
+    assert_eq!(p.detached_binding("ipad"), Some((30, tunnel)));
+    assert!(!p.record_detached("IPAD", 30, tunnel), "attached to again: nothing changed");
+    let json = serde_json::to_value(&p).unwrap();
+    assert_eq!(json["tunnel_wdas"], serde_json::json!({"IPAD": [30, "fd35:a1::1"]}));
+    assert!(json.get("loopback_wdas").is_none(), "not on loopback: older versions don't attach to it");
+    assert_eq!(serde_json::from_value::<Persisted>(json).unwrap().detached_binding("IPAD"), Some((30, tunnel)));
+
+    // plugged in: launched anew on loopback
+    assert!(p.record_detached("IPAD", 31, LO));
+    assert_eq!(p.detached_binding("IPAD"), Some((31, LO)));
+    assert!(p.tunnel_wdas.is_empty());
+    assert!(p.record_detached("IPAD", 32, tunnel));
+    assert!(p.forget_detached("IPAD", Some(32)));
+    assert!(p.tunnel_wdas.is_empty() && p.loopback_wdas.is_empty());
 }
 
 /// A state.json from an older version has only the one record: it is still found, attached to and forgotten
@@ -135,7 +161,7 @@ fn an_older_versions_background_wda_is_still_known() {
     assert_eq!(q.detached_all(), vec![]);
 
     let mut r = p;
-    assert!(r.record_detached("IPAD", 8));
+    assert!(r.record_detached("IPAD", 8, LO));
     assert_eq!(r.detached_all(), vec![("IPAD".into(), 8), ("IPHONE".into(), 7)], "the old record is kept");
     let json = serde_json::to_value(&r).unwrap();
     assert_eq!(json["detached_wdas"], serde_json::json!({"IPAD": 8, "IPHONE": 7}));
@@ -580,6 +606,40 @@ async fn dropping_a_tunnel_keeps_usb_wda_and_mjpeg_route() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Over Wi-Fi WDA is reached through the tunnel (D20): dropping the tunnel (a failed HID fallback, the control
+/// page's stream) drops the WDA session and its MJPEG route with it, and WDA is started again at once instead of
+/// looking ready on a dead connection
+#[tokio::test]
+async fn dropping_the_tunnel_drops_wifi_wda_and_its_mjpeg_route() {
+    let (d, dir) = test_daemon("wifi-drop-tunnel");
+    let mut g = d.inner.lock().await;
+    let usb = Endpoint { udid: "phone".into(), device_id: 4, link: Link::Usb, network_address: None };
+    let wifi = Endpoint {
+        device_id: 5,
+        link: Link::Wifi,
+        network_address: Some("192.168.10.14:0".parse().unwrap()),
+        ..usb.clone()
+    };
+    // a stand-in transport: what is looked at is the link the device is on
+    let transport =
+        DeviceTransport::new(Device::from_endpoint(&usb).usb_provider().unwrap(), ictl_wda::runner::WDA_PORT);
+    g.device = Some(Device::from_endpoint(&wifi));
+    g.wda = Some(WdaClient::new(transport.clone()));
+    g.state = DeviceState::Ready;
+    d.mjpeg_route.send_replace(Some(crate::mjpeg::PublishedRoute {
+        udid: "phone".into(),
+        transport,
+        usb_mux_generation: None,
+    }));
+    let woken = d.wake.notified();
+    d.drop_tunnel(&mut g).await;
+    assert!(g.wda.is_none() && g.runner.is_none());
+    assert!(d.mjpeg_route.borrow().is_none());
+    assert_eq!(g.state, DeviceState::WdaStarting { last_error: None }, "not ready on a dead connection");
+    tokio::time::timeout(std::time::Duration::from_secs(1), woken).await.expect("a round is asked for at once");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn persisted_wifi_helpers_are_case_insensitive() {
     let mut p = Persisted::default();
@@ -685,16 +745,8 @@ fn profile(app_id: &str, devices: &[&str], expires: &str) -> Vec<u8> {
 
 #[test]
 fn wda_down_when_no_device_does_not_promise_recovery() {
-    assert!(wda_down(&DeviceState::Ready, None, None).starts_with("WDA 不可用(刚掉线)"));
-    assert_eq!(
-        wda_down(
-            &DeviceState::WdaStarting { last_error: Some("ignored".into()) },
-            Some(crate::machine::WIFI_WDA_UNVERIFIED),
-            None
-        ),
-        crate::machine::wifi_wda_unverified_message()
-    );
-    let m = wda_down(&DeviceState::Absent, None, None);
+    assert!(wda_down(&DeviceState::Ready, None).starts_with("WDA 不可用(刚掉线)"));
+    let m = wda_down(&DeviceState::Absent, None);
     assert!(m.contains("手机未连接") && !m.contains("1~2 分钟") && !m.contains("可照常用"), "{m}");
 }
 
@@ -702,9 +754,9 @@ fn wda_down_when_no_device_does_not_promise_recovery() {
 fn wda_down_mentions_hid_fallback_only_from_ios_27() {
     let info = |v: &str| DeviceInfo { product_version: v.into(), ..Default::default() };
     let st = DeviceState::WdaStarting { last_error: None };
-    assert!(wda_down(&st, None, Some(&info("27.0.1"))).contains("可照常用"));
-    assert!(wda_down(&st, None, None).contains("可照常用"));
-    let old = wda_down(&st, None, Some(&info("26.6.1")));
+    assert!(wda_down(&st, Some(&info("27.0.1"))).contains("可照常用"));
+    assert!(wda_down(&st, None).contains("可照常用"));
+    let old = wda_down(&st, Some(&info("26.6.1")));
     assert!(old.contains("没有 HID 后备路线") && !old.contains("可照常用"), "{old}");
 }
 
@@ -910,34 +962,6 @@ async fn unlock_reset_takes_a_connected_udid_only() {
     let r = d.handle(Request::UnlockResetDevice { udid: Some(A.into()) }, Instant::now(), right).await;
     assert!(!matches!(r, Response::Error { .. }), "{r:?}");
     assert!(!d.unlock_cfg(Some(A)).disabled_by_failure());
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[tokio::test]
-async fn wifi_wda_unverified_snapshot_stays_compatible_with_older_clients() {
-    #[derive(Deserialize)]
-    struct LegacySnapshot {
-        state: DeviceState,
-    }
-
-    let (d, dir) = test_daemon("wifi-wda-d12");
-    let mut g = d.inner.lock().await;
-    d.set_wifi_wda_unverified(&mut g);
-    d.publish(&g);
-    let snap = d.snap.borrow().clone();
-    assert_eq!(snap.state_reason.as_deref(), Some(crate::machine::WIFI_WDA_UNVERIFIED));
-    assert!(matches!(snap.state, DeviceState::WdaStarting { last_error: Some(_) }));
-    let raw = serde_json::to_string(&snap).unwrap();
-    let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(val["state_reason"], crate::machine::WIFI_WDA_UNVERIFIED);
-    assert_eq!(val["state"]["state"], "wda_starting");
-    // Older clients that only know the pre-Wi-Fi DeviceState variants deserialize without error.
-    let legacy: LegacySnapshot = serde_json::from_str(&raw).unwrap();
-    assert!(matches!(legacy.state, DeviceState::WdaStarting { last_error: Some(ref e) } if e.contains("USB")));
-    ictl_l10n::with_lang(ictl_l10n::Lang::En, || {
-        assert_eq!(snap.state_describe(), crate::machine::wifi_wda_unverified_message());
-        assert!(snap.state_describe().contains("USB"));
-    });
     std::fs::remove_dir_all(dir).unwrap();
 }
 

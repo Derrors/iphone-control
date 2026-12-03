@@ -167,9 +167,8 @@ function renderStatusPanel() {
   const checks = d?.state === 'Ready' ? allChecks : allChecks.slice(0, failAt + 1);
   const rows = checks.map((c,i) => {
     const issue = i === failAt;
-    const unverifiedWifiWda = d?.state_reason === 'wifi_wda_unverified';
-    const busy = issue && !unverifiedWifiWda && (d.state === 'WdaStarting' || d.state === 'Preparing');
-    const hint = issue && !unverifiedWifiWda && (c.hint || (busy && s?.route === 'none' ? STARTING_NO_HID : STARTING_HINT[d.state]));
+    const busy = issue && (d.state === 'WdaStarting' || d.state === 'Preparing');
+    const hint = issue && (c.hint || (busy && s?.route === 'none' ? STARTING_NO_HID : STARTING_HINT[d.state]));
     const label = issue ? (busy ? tr('进行中') : tr('需要处理')) : tr('已完成');
     const sign = issue && c.action === 'sign' && d.signed_in;
     return `<li>${icon(issue ? (busy ? 'loader' : 'info') : 'check', issue ? (busy ? 'spin' : '') : 'check-ok')}

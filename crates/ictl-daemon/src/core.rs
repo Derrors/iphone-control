@@ -110,8 +110,8 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maintenance: Option<bool>,
     pub state: DeviceState,
-    /// Optional structured reason refining `state` (e.g. `"wifi_wda_unverified"` while keeping a backwards-compatible
-    /// base [`DeviceState`] for older CLI/viewer clients).
+    /// Optional structured reason refining `state`, keeping a backwards-compatible base [`DeviceState`] for older
+    /// CLI/viewer clients (D12). None set now (`"wifi_wda_unverified"` was, before WDA worked over Wi-Fi).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_reason: Option<String>,
     pub device: Option<DeviceInfo>,
@@ -171,9 +171,6 @@ pub struct Snapshot {
 impl Snapshot {
     /// Human-readable description of the daemon's state, including optional reason detail.
     pub fn state_describe(&self) -> String {
-        if self.state_reason.as_deref() == Some(crate::machine::WIFI_WDA_UNVERIFIED) {
-            return crate::machine::wifi_wda_unverified_message();
-        }
         self.state.describe()
     }
 }
@@ -552,10 +549,7 @@ pub fn device_label(i: &DeviceInfo) -> String {
 }
 
 /// WDA 不可用时的说明。HID 后备路线靠 iOS 27 起才有的 CoreDevice 屏幕服务，低版本不能说「照常用」
-pub(crate) fn wda_down(state: &DeviceState, state_reason: Option<&str>, info: Option<&DeviceInfo>) -> String {
-    if state_reason == Some(crate::machine::WIFI_WDA_UNVERIFIED) {
-        return crate::machine::wifi_wda_unverified_message();
-    }
+pub(crate) fn wda_down(state: &DeviceState, info: Option<&DeviceInfo>) -> String {
     // 没接设备时 WDA 不会自己起来，也没有 HID 后备
     if matches!(state, DeviceState::Absent) {
         return ictl_l10n::tr!(
@@ -613,7 +607,7 @@ pub(crate) enum Route<'a> {
 
 /// The error for an action that needs WDA while it is down ([`wda_down`])
 pub(crate) fn wda_unavailable(g: &Inner) -> crate::error::Error {
-    wda_down(&g.state, g.state_reason, g.info.as_ref()).into()
+    wda_down(&g.state, g.info.as_ref()).into()
 }
 
 /// HID 后备路线（免 WDA 截图、点击）只有 iOS 27 起能用；不知道版本时照常尝试
@@ -817,26 +811,7 @@ impl Daemon {
         }
     }
 
-    /// Marks the active Wi-Fi attachment as needing WDA, which is unsupported over Wi-Fi.
-    /// Keeps a backwards-compatible `DeviceState::WdaStarting` base state alongside `state_reason`
-    /// so older CLI/viewer clients deserialize the snapshot cleanly (D12).
-    pub(crate) fn set_wifi_wda_unverified(&self, g: &mut Inner) {
-        let msg = ictl_l10n::in_own_lang(crate::machine::wifi_wda_unverified_message);
-        let s = DeviceState::WdaStarting { last_error: Some(msg.clone()) };
-        if g.handoff.take().is_some() {
-            g.connected_at = Instant::now();
-        }
-        if g.state != s || g.state_reason != Some(crate::machine::WIFI_WDA_UNVERIFIED) {
-            self.log.log(&ictl_l10n::log_trf!("状态：{msg}", "State: {msg}"));
-            g.state = s;
-            g.state_reason = Some(crate::machine::WIFI_WDA_UNVERIFIED);
-        }
-    }
-
     pub(crate) fn state_describe(&self, g: &Inner) -> String {
-        if g.state_reason == Some(crate::machine::WIFI_WDA_UNVERIFIED) {
-            return crate::machine::wifi_wda_unverified_message();
-        }
         g.state.describe()
     }
 
@@ -895,9 +870,31 @@ impl Daemon {
         g.wda_misses.reset();
     }
 
-    /// Drops the CoreDevice tunnel (stopping HID media first).
+    /// Drops the CoreDevice tunnel (stopping HID media first). Over Wi-Fi WDA is reached through it (D20): its session
+    /// and the control page's MJPEG route go with it, and WDA is started again at once rather than looking ready on a
+    /// dead connection until three health checks have failed. Over USB WDA doesn't depend on it and stays
     pub(crate) async fn drop_tunnel(&self, g: &mut Inner) {
+        // on Wi-Fi WDA is always reached through the tunnel (`DeviceTransport::for_device`)
+        let wda_through_tunnel = g.wda.is_some() && g.device.as_ref().is_some_and(|d| d.link() == Link::Wifi);
+        if !wda_through_tunnel {
+            return drop_tunnel(g).await;
+        }
+        self.mjpeg_route.send_replace(None);
+        if let Some(r) = g.runner.take() {
+            r.stop();
+        }
+        g.wda = None;
+        g.dev.display = None;
+        g.dev.display_verified_at = None;
+        g.elements_cache = None;
+        g.swiped_tree = None;
+        g.swiped_snap = None;
         drop_tunnel(g).await;
+        g.wda_misses.reset();
+        if g.state == DeviceState::Ready {
+            self.set_state(g, DeviceState::WdaStarting { last_error: None });
+        }
+        self.wake.notify_one();
     }
 
     /// Blocks Wi-Fi immediately if the active wireless attachment failed TLS identity verification.

@@ -39,6 +39,8 @@ mod watchdog;
 mod wda_pkg;
 mod web;
 mod wifi;
+/// Wi-Fi control needs iOS 17 or later (the CoreDevice tunnel), for `setup` to ask only then
+pub use wifi::WIFI_MIN_IOS;
 
 pub use ictl_protocol as protocol;
 

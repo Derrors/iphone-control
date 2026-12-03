@@ -55,7 +55,6 @@ function stageNote() {
   if (S.handoff) return esc(handoffLabel(S.handoff));
   if (S.connectionIssue) return esc(S.connectionIssue);
   const d = S.daemon, name = d?.device?.name || S.deviceName || tr('设备');
-  if (d?.state_reason === 'wifi_wda_unverified') return esc(d.last_error || d.state_text || '');
   switch (d?.state || (frame.hasAttribute('data-absent') ? 'Absent' : null)) {
     case 'Absent': return '<span class="idle-heading">' + tr('未连接设备') + '</span>' + tr('用数据线连接 iPhone 或 iPad。');
     case 'NeedsTrust': case 'DeveloperModeOff':

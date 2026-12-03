@@ -1,6 +1,6 @@
 # Wi-Fi 控制（设计）
 
-macOS 上用系统 usbmuxd 列出的网络设备，Linux 上由守护进程自己发现手机、自己保活（8.4），两者都支持 USB/Wi-Fi 换线。无线控制使用 iOS 27 及以上的默认原生后端。iOS 17～26 和显式选择 `ICTL_IOS_BACKEND=wda` 的设备需要接 USB 使用 WDA。当前设备服务无法在启动前验证已安装 runner 的代码身份，守护进程会拒绝无线启动和接管。第 8 节保留了这一检查加入前的原型测试。参见[架构](../architecture.md)、[关键决策](../decisions.md)（D3、D5、D10、D11、D17、D18）、[iOS 27 原生控制](ios27-native.md)和 [WDA 依赖调研](wda-dependency-research.md)。
+macOS 上用系统 usbmuxd 列出的网络设备，Linux 上由守护进程自己发现手机、自己保活（8.4），两者都支持 USB/Wi-Fi 换线。iOS 27 及以上默认用原生控制；iOS 17～26 和设了 `ICTL_IOS_BACKEND=wda` 的设备经 Wi-Fi 时，WDA 只监听隧道里手机一侧的地址，守护进程经这条隧道连它（5.5、D20）。参见[架构](../architecture.md)、[关键决策](../decisions.md)（D3、D5、D10、D11、D17、D18、D20）、[iOS 27 原生控制](ios27-native.md)和 [WDA 依赖调研](wda-dependency-research.md)。
 
 先用 USB 完成配对、打开开发者模式，运行 `iphone-control wifi on`。拔线后用 `iphone-control status` 查看当前线路。再次插线优先使用 USB。手机离线时也可用 `iphone-control wifi off <UDID>` 撤销授权。
 
@@ -18,7 +18,7 @@ macOS 上用系统 usbmuxd 列出的网络设备，Linux 上由守护进程自�
 |---|---|
 | 第一版 | macOS；iOS 27 及以上、原生控制（不用 WDA）；系统 usbmuxd 列出的网络设备 |
 | 8.4 | Linux：守护进程自己发现手机、自己保活（`ICTL_WIFI_DISCOVERY`） |
-| 第二版 | iOS 17～26（经 WDA）走 Wi-Fi（控制台的 MJPEG 画面已在 #192 迁至守护进程，Wi-Fi 下复用该通道） |
+| 第二版（已实现，D20） | iOS 17～26（经 WDA）走 Wi-Fi：WDA 只听隧道地址、经隧道连；控制台的 MJPEG 画面经守护进程（#192），同一条通道 |
 | 以后 | iOS 27 起完全不用线的首次配对 |
 
 不做：跨网段、经路由器或 VPN 连手机（手机只接受同一网段来的连接，发现也靠组播）；按 IP 地址直连没配对过的手机；第一次配对、打开开发者模式不用线（这两步手机只在 USB 上答应，第一版仍要接一次线）。
@@ -81,8 +81,9 @@ Cargo 通过 `[patch.crates-io]` 指向维护者 fork [Derrors/idevice](https://
 ### 4.2 WDA 只在隧道里
 
 - **已单独修复**（和 Wi-Fi 无关，D3 的补充）：后台启动 WDA 时在环境里带 `USE_IP=127.0.0.1`，8100、9100 只听手机的回环地址，局域网访问不到；旧版本启动的后台 WDA 重新启动一次。
-- **Wi-Fi 上**（第二版设计，暂未放行）：WDA 只听隧道里手机一侧的地址（`USE_IP=<隧道的服务器地址>`），守护进程经隧道的用户态 TCP 连它，不再经 usbmuxd 连手机端口。隧道重建后地址可能变，变了就重启 WDA；后台启动的 WDA 接回时也先核对它听的地址。绝不回退到连手机的局域网 IP。
-- 恢复无线 WDA 需要两项证据。启动前由手机系统确认即将运行的 runner 及内嵌 WDA 代码来自校验过的制品，并将连接绑定到该进程的监听器。InstallationProxy 提供的版本字段、CoreDevice 的 PID 和路径以及 WDA 的 `/status` 都无法提供完整证据。主机验证下载包的 SHA-256 仅用于下载缓存。此版本在启动或接管任何无线 WDA 前通过 `Snapshot::state_reason = "wifi_wda_unverified"`（基础 `state` 保持 `wda_starting` 以兼容旧版客户端反序列化）拒绝，状态提示改用 USB。
+- **Wi-Fi 上**（D20 起放行）：WDA 只听隧道里手机一侧的地址（`USE_IP=<隧道的服务器地址>`，`DeviceTransport::bind_address`），守护进程经这条隧道的用户态 TCP 连它（`Route::Tunnel`、`ictl_device::TunnelConnector`），不经 usbmuxd，绝不连手机的局域网 IP。隧道由配对记录认证、校验固定公钥 TLS（4.1）。
+- **接回后台 WDA 时核对它听的地址**：接管记录（`wda-adopt/<UDID>.json` 的 `loopback`/`tunnel_address`，默认实例另写 `state.json` 的 `loopback_wdas`/`tunnel_wdas`）记下 WDA 启动时听的地址。只有本次连接正好通往这个地址（USB 对回环，Wi-Fi 对同一个隧道地址）才接回，否则在当前地址上重新启动（会先结束旧的）。旧版本看到 `loopback: false` 不会接回无线启动的 WDA。
+- **信任**：USB 上本来也没有加密手段证明监听 8100 的就是我们的 WDA，信任来自「我们签名、我们启动的 runner，经只有本机能走的通道连它」。Wi-Fi 上把「手机回环 + usbmuxd」换成「手机隧道地址 + 经认证的隧道」，信任程度相同（D20）。#238 时曾要求无线启动前先证明 runner 的代码身份（`wifi_wda_unverified`），这在 USB 上同样做不到，D20 撤销了这条要求。
 - `wda-bridge` 只支持 USB。
 
 ### 4.3 只理会打开了 Wi-Fi 控制的手机
@@ -146,13 +147,13 @@ pub async fn watch_endpoints(on_connected: impl FnOnce(), on_event: impl FnMut(M
 - 换线期间（`handoff`）页面显示「正在换到 Wi-Fi / USB」，不发触摸：HID 的 `down` 在旧连接上、`move`/`up` 到了新连接上不成立。守护进程这边也拒绝：触摸序列记下开始时的连接编号，编号变了的 `move`/`up` 一律丢掉，页面重新按下。
 - 低版本 MJPEG 画面（`/stream`、本机编码的 `/video`）已改为向守护进程要（`MjpegStream`，`crates/ictl-daemon/src/mjpeg.rs`），viewer 不再自己连手机。守护进程在 USB 上通过 usbmuxd 连接 9100，无线 WDA 的启动受 4.2 节限制。
 
-### 5.5 iOS 17～26（第二版设计）
+### 5.5 iOS 17～26（已实现，D20）
 
-当前版本在这一阶段需要 USB。以下无线 WDA 设计以 4.2 节的代码身份验证为前提。
-
-- 低于 iOS 27 一律经 WDA。Wi-Fi 上：经隧道挂开发者镜像（已有）、后台启动 WDA 时 `USE_IP` 设为隧道地址（4.2），`WdaClient` 的传输改为经隧道的用户态 TCP（`DeviceTransport` 加一种「经隧道」的连接方式，就绪检查和之后的请求用同一种）。
-- 隧道重建（换线、Wi-Fi 断了又连上）后地址变了就重启 WDA（10～60 秒）。换线期间工具调用退到 HID 的那条路，在低版本上不存在，所以低版本换线期间读屏、点击都会失败，状态写明。
-- 当前仅在通过 USB 控制 WDA 设备时自动重签。无线安装期间插回 USB，守护进程等安装结束后再换线。
+- 低于 iOS 27（或 `ICTL_IOS_BACKEND=wda`）一律经 WDA。Wi-Fi 上：经隧道挂开发者镜像，后台启动 WDA 时 `USE_IP` 设为这条隧道的服务器地址（4.2）；`DeviceTransport::for_device` 在 Wi-Fi 上走 `Route::Tunnel`，就绪检查、之后的请求和控制台的 MJPEG 画面都经它。
+- 这条隧道在 Wi-Fi 上留着（`g.tunnel`），WDA 要经它连；USB 上用完就关。设备断开、换线时随设备一起拆掉。
+- 换线（USB ↔ Wi-Fi）或隧道重建后地址变了：接管记录对不上，WDA 在新地址上重新启动（10～60 秒）。换线期间工具调用退到 HID 的那条路，在低版本上不存在，所以低版本换线期间读屏、点击都会失败。
+- 自动重签在 Wi-Fi 上也做（`can_auto_resign`）：一直经 Wi-Fi 的 WDA 设备否则 7 天后描述文件过期。安装走 lockdown 的 installation_proxy，Wi-Fi 上超时放宽到 30 分钟；无线安装期间插回 USB，守护进程等安装结束后再换线。
+- `wifi on` 对 iOS 17 及以上的设备都可以开（`require_wifi_capable`），`setup` 也对 WDA 设备问「拔线后也想控制吗」。
 
 ## 6. 对 Agent 和用户可见的差别
 
@@ -194,7 +195,7 @@ pub async fn watch_endpoints(on_connected: impl FnOnce(), on_event: impl FnMut(M
 
 2026-11-28 在同一台 iPhone 14（iOS 27.0.1）上复测。usbmuxd 只列出目标手机的网络端点，配对 TLS 和 CoreDeviceProxy/RSD 隧道建立成功。以 1280 MTU 实测，从发起截图到收到 PNG 耗时 1.12 秒；同一条隧道空闲 20 秒后再次截图耗时 0.66 秒。原生 AX 读取成功。调试探针单次请求 HEVC 关键帧时出现 15 秒超时，使用与控制台相同的周期性请求方式后，约 1.69 秒收到 72,608 字节的关键帧。本次使用设备层探针，WDA、MCP 换线和点击仍待独立真机验证。
 
-**历史原型记录。** 以下强制 WDA 的真机结果来自增加无线代码身份检查之前的构建。
+**原型记录。** 以下强制 WDA 的真机结果来自增加无线代码身份检查之前的构建，D20 恢复的就是这条路。
 
 2026-11-29 在同一台 iPhone 14（iOS 27.0.1）上，分别运行默认原生后端和 `ICTL_IOS_BACKEND=wda`。用独立的守护进程经 USB 执行 `wifi on`。拔线后 usbmuxd 只列出该机的网络端点。
 
@@ -246,9 +247,21 @@ pub async fn watch_endpoints(on_connected: impl FnOnce(), on_event: impl FnMut(M
 - 单测：同一台的 USB 项和网络项合并；没打开 Wi-Fi 控制的网络项被忽略；USB 断开后等待窗口内不换到另一台；插回 USB 换回；编号变化的触摸被丢掉；旧 `state.json` 照常读。
 - 真机验收（`docs/dev/regression-cases.md` 加用例）：打开秒表 App → 拔线 → 同一个 MCP 会话点「开始」→ 控制台看到计时 → 插线 → 点「停止」。记录三段耗时：拔线到看到网络项、到就绪、到控制台第一帧。另测：换线中拖动、Wi-Fi 断网时不接管旁边插着线的另一台、锁屏休眠后再操作、`wifi off`。
 
-### 8.3 第二版：iOS 17～26、控制台 MJPEG
+### 8.3 第二版：iOS 17～26、控制台 MJPEG（已实现，D20）
 
-- WDA 经隧道（5.5）、`MjpegStream`（5.4）。真机：iPad mini 5 上同样的拔线、插线回归。
+- WDA 经隧道（5.5）、`MjpegStream`（5.4）。真机：iPad mini 5 上同样的拔线、插线回归（见回归清单 #301）。
+
+2026-12-03 实测，主机 Debian 12（守护进程自己发现手机，8.4），iPad mini 5（iPadOS 26.7.3，WDA，192.168.10.14）：
+
+| 项目 | 结果 |
+|---|---|
+| `wifi on` | 经 USB 打开成功；守护进程随即在局域网里找到它并开始保活 |
+| 拔线 | 发现拔线后 4.8 秒在隧道地址（`fd99:9bbd:7edc::1`）上后台启动 WDA，约 7 秒「就绪 · 经 Wi-Fi」；接管记录 `loopback: false`、`tunnel_address` 为该地址 |
+| 经 Wi-Fi 操作 | 打开时钟、读界面、点「启动」、截图都正常；锁屏后自动解锁 22.7 秒 |
+| 局域网访问 | 从主机连 iPad 局域网地址：8100、9100 被拒，62078 可连 |
+| 插回 | 发现 USB 后 5.4 秒在回环上重新启动 WDA，约 7 秒就绪；经 USB 停止、复位秒表并读回 |
+
+还没测：控制台经 Wi-Fi 的 MJPEG 画面、Wi-Fi 上的自动重签、iPhone 强制 WDA 走 Wi-Fi。
 
 ### 8.4 守护进程自己发现、自己保活（Linux 已实现）
 

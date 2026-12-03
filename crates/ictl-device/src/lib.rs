@@ -816,7 +816,31 @@ pub struct Tunnel {
     screenshots: Option<ScreenCaptureServiceClient<Box<dyn idevice::ReadWrite>>>,
 }
 
+/// TCP to the phone's side of one authenticated tunnel: how WDA is reached over Wi-Fi, listening on that address only
+/// (docs/dev/wifi.md 5.5). Dead once the tunnel is closed
+#[derive(Debug, Clone)]
+pub struct TunnelConnector(AdapterHandle);
+
+impl TunnelConnector {
+    pub async fn connect(&self, port: u16) -> Result<Box<dyn idevice::ReadWrite>> {
+        limit(ictl_l10n::text!("经隧道连接", "connect through the tunnel"), QUERY, async {
+            Ok(Box::new(self.0.clone().connect(port).await?) as Box<dyn idevice::ReadWrite>)
+        })
+        .await
+    }
+}
+
 impl Tunnel {
+    /// The phone's address inside the tunnel: what a WDA reached over Wi-Fi listens on (`USE_IP`). A new tunnel may
+    /// have another one
+    pub fn server_address(&self) -> std::net::IpAddr {
+        self.adapter.peer_ip()
+    }
+
+    pub fn connector(&self) -> TunnelConnector {
+        TunnelConnector(self.adapter.clone())
+    }
+
     /// RSD 里是否提供某个服务（例如 iOS 27 的 `com.apple.coredevice.hid.universalhidservice`）
     pub fn has_service(&self, name: &str) -> bool {
         self.handshake.services.contains_key(name)

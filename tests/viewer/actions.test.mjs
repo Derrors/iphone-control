@@ -211,29 +211,3 @@ test('the Apps tab refreshes on the new ready endpoint and ignores the old respo
   await old;
   assert.deepEqual(S.apps, ['new']);
 });
-
-test('wifi_wda_unverified state_reason renders its error without a retry or re-sign prompt', () => {
-  const S = {
-    handoff: null,
-    connectionIssue: '',
-    deviceName: 'Test Phone',
-    signing: false,
-    daemon: {
-      state: 'WdaStarting',
-      state_reason: 'wifi_wda_unverified',
-      last_error: 'Use USB instead',
-      signed_in: true,
-      device: { name: 'Test Phone' },
-    },
-  };
-  const { stageNote } = handlers(['stageNote', 'signButton'], {
-    ...common,
-    S,
-    esc: String,
-    frame: { hasAttribute: () => false },
-    handoffLabel: String,
-  });
-  const note = stageNote();
-  assert.equal(note, 'Use USB instead');
-  assert.ok(!note.includes('button'));
-});

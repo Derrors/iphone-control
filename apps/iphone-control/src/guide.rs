@@ -245,10 +245,14 @@ async fn configure_optional_wifi(cli: &Cli, udid: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Asked for the device set up, plugged in, not enrolled yet: native or WDA alike (iOS 17 and later; WDA is reached
+/// through the tunnel over Wi-Fi, docs/dev/wifi.md 5.5)
 fn should_offer_wifi(snapshot: &ictl_daemon::core::Snapshot, udid: &str) -> bool {
-    snapshot.native
-        && snapshot.link == Some(ictl_device::Link::Usb)
-        && snapshot.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(udid))
+    snapshot.link == Some(ictl_device::Link::Usb)
+        && snapshot
+            .device
+            .as_ref()
+            .is_some_and(|d| d.udid.eq_ignore_ascii_case(udid) && d.major_version() >= ictl_daemon::WIFI_MIN_IOS)
         && !snapshot.persisted.wifi_enabled(udid)
 }
 
@@ -693,7 +697,7 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn wifi_prompt_is_for_the_native_usb_target_only() {
+    fn wifi_prompt_is_for_the_usb_target_only() {
         let mut snap: ictl_daemon::core::Snapshot = serde_json::from_value(serde_json::json!({
             "state":{"state":"ready"}, "device":{"udid":"A","name":"","product_type":"","product_version":"27.0"},
             "link":"usb", "native":true, "persisted":{}, "auto_unlock":false, "unlock_disabled":false,
@@ -702,9 +706,14 @@ mod tests {
         .unwrap();
         assert!(should_offer_wifi(&snap, "a"));
         assert!(!should_offer_wifi(&snap, "B"));
+        // a WDA device as well
         snap.native = false;
+        assert!(should_offer_wifi(&snap, "A"));
+        // older than iOS 17: no CoreDevice tunnel, `wifi on` would refuse it
+        snap.device.as_mut().unwrap().product_version = "16.7".into();
         assert!(!should_offer_wifi(&snap, "A"));
-        snap.native = true;
+        snap.device.as_mut().unwrap().product_version = "26.7".into();
+        assert!(should_offer_wifi(&snap, "A"));
         snap.link = Some(ictl_device::Link::Wifi);
         assert!(!should_offer_wifi(&snap, "A"));
         snap.link = Some(ictl_device::Link::Usb);

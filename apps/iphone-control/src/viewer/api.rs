@@ -86,10 +86,7 @@ pub(super) fn device_json(d: &ictl_device::DeviceInfo) -> Value {
 /// with [`devices`]'s list too (the same snapshot), so the device panel asks one request less each round
 pub(super) async fn daemon(ctx: &Ctx) -> Result<Value, String> {
     let s = crate::client::snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
-    let (state, mut last_error) = state_of(&s.state);
-    if s.state_reason.as_deref() == Some(ictl_daemon::machine::WIFI_WDA_UNVERIFIED) {
-        last_error = Some(ictl_daemon::machine::wifi_wda_unverified_message());
-    }
+    let (state, last_error) = state_of(&s.state);
     let mut v = json!({
         "state": state,
         "state_reason": s.state_reason,

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use ictl_device::{Device, DeviceError, LogStream, Tunnel};
 use ictl_wda::{WdaClient, WdaError, WdaRunner, http::DeviceTransport};
 
-use crate::core::{Daemon, DeviceProfile, Inner};
+use crate::core::{Daemon, DeviceProfile, Inner, drop_tunnel};
 use crate::detached;
 use crate::machine::DeviceState;
 use crate::notify::Event;
@@ -51,6 +51,8 @@ pub(crate) enum StartOutcome {
         /// 后台 WDA 是接上的还是新启动的
         detached: Detached,
         proof: Box<Proof>,
+        /// Over Wi-Fi, the tunnel WDA is reached through: kept for as long as it is (`g.tunnel`)
+        tunnel: Option<Box<Tunnel>>,
     },
     NeedsUnlock,
     /// 开发者镜像没准备好。`mount_failed`：是挂载这一步失败（才可能是缓存坏了）；
@@ -135,7 +137,7 @@ impl Daemon {
         });
         if self.cfg.instance.is_none()
             && record.is_none()
-            && let Some(pid) = g.persisted.adoptable_for(udid)
+            && let Some((pid, address)) = g.persisted.detached_binding(udid)
         {
             let old = Record {
                 pid,
@@ -143,7 +145,8 @@ impl Daemon {
                 team: g.persisted.team_id.clone(),
                 executable: None,
                 started: None,
-                loopback: true,
+                loopback: address.is_loopback(),
+                tunnel_address: (!address.is_loopback()).then_some(address),
                 owner_id: self.cfg.instance_id.clone(),
                 generation: 0,
                 cleanup_pending: false,
@@ -164,7 +167,7 @@ impl Daemon {
             return None;
         }
         // without its creation identity (an older version's record, moved over) it isn't attached to: launched anew,
-        // listening on the phone's loopback only
+        // listening on the phone's loopback (USB) or its tunnel address (Wi-Fi) only
         (r.adoptable() && r.bundle == bundle).then_some(r)
     }
 
@@ -205,7 +208,7 @@ impl Daemon {
 
     /// The background WDA launched on or attached to on `udid`, recorded for whoever controls the device next. The
     /// default instance also writes it where 0.3.2 looks (state.json), so a downgrade still ends it
-    fn record_adopt(&self, g: &mut Inner, udid: &str, pid: u64, proof: Proof) {
+    fn record_adopt(&self, g: &mut Inner, udid: &str, pid: u64, address: std::net::IpAddr, proof: Proof) {
         let Some(bundle) = g.persisted.wda_bundle.clone() else { return };
         let r = crate::adopt::Record {
             pid,
@@ -213,7 +216,8 @@ impl Daemon {
             team: g.persisted.team_id.clone(),
             executable: proof.executable,
             started: proof.started,
-            loopback: true,
+            loopback: address.is_loopback(),
+            tunnel_address: (!address.is_loopback()).then_some(address),
             owner_id: self.cfg.instance_id.clone(),
             generation: 0,
             cleanup_pending: false,
@@ -221,7 +225,7 @@ impl Daemon {
         if let Err(e) = crate::adopt::write(&self.cfg.adopt_dir(), udid, r) {
             tracing::warn!("writing the background WDA record of {udid} failed: {e}");
         }
-        if self.cfg.instance.is_none() && g.persisted.record_detached(udid, pid) {
+        if self.cfg.instance.is_none() && g.persisted.record_detached(udid, pid, address) {
             g.persisted.save(&self.cfg.state_file());
         }
     }
@@ -235,14 +239,10 @@ impl Daemon {
         true
     }
 
-    /// 在后台启动 WDA：挂开发者镜像（单独开一条隧道，用完关掉）→ 启动 runner 等就绪。
+    /// 在后台启动 WDA：挂开发者镜像（单独开一条隧道）→ 启动 runner 等就绪。经 USB 时隧道用完关掉，WDA 只听手机的回环地址、
+    /// 经 usbmuxd 连；经 Wi-Fi 时 WDA 只听这条隧道里手机一侧的地址、经这条隧道连，隧道留下来（`g.tunnel`）。
     /// 最长约 2 分钟（等「Enable UI Automation」密码时），期间不持锁：工具调用照常走 HID 后备路线
     pub(super) fn spawn_start(&self, g: &mut Inner, device: Device, bundle: String) {
-        // InstallationProxy and CoreDevice expose app metadata and process paths, but no
-        // independently verified identity for the installed code serving both WDA ports.
-        if device.link() == ictl_device::Link::Wifi {
-            return self.set_wifi_wda_unverified(g);
-        }
         // 正在等密码、等解锁时保持这个状态，免得每次重试都在两个状态间来回切、刷日志
         let waiting_pin = g.state == DeviceState::NeedsAutomationPin;
         if !matches!(g.state, DeviceState::NeedsAutomationPin | DeviceState::NeedsUnlock) {
@@ -274,7 +274,7 @@ impl Daemon {
                     tunnel.close().await;
                     tunnel = device.open_tunnel().await.map_err(|e| (e, false))?;
                 }
-                let transport = DeviceTransport::for_usb(&device).map_err(|e| (e, false))?;
+                let transport = DeviceTransport::for_device(&device, &tunnel).map_err(|e| (e, false))?;
                 Ok((mounted, tunnel, transport))
             }
             .await;
@@ -284,7 +284,8 @@ impl Daemon {
                 Err((e, mount_failed)) => return StartOutcome::Ddi { error: e.to_string(), mount_failed },
             };
             let log = open_log(&device).await;
-            let (prepared, proof) = match prepare_detached(&mut tunnel, known, &bundle).await {
+            let (prepared, proof) = match prepare_detached(&mut tunnel, known, transport.bind_address(), &bundle).await
+            {
                 Ok(p) => p,
                 Err(e @ DeviceError::LaunchRefused(_)) => {
                     tunnel.close().await;
@@ -301,7 +302,14 @@ impl Daemon {
                     )));
                 }
             };
-            tunnel.close().await;
+            // over Wi-Fi WDA is reached through this tunnel: it stays open while WDA is used
+            let tunnel = match device.link() {
+                ictl_device::Link::Wifi => Some(Box::new(tunnel)),
+                ictl_device::Link::Usb => {
+                    tunnel.close().await;
+                    None
+                }
+            };
             let (timeout, log) = match prepared {
                 Detached::Adopted(_) => (ADOPT_TIMEOUT, None),
                 Detached::Launched(_) => (start_timeout, log),
@@ -313,8 +321,12 @@ impl Daemon {
                     mounted,
                     detached: prepared,
                     proof: Box::new(proof),
+                    tunnel,
                 },
                 Err(e) => {
+                    if let Some(t) = tunnel {
+                        t.close().await;
+                    }
                     // still waiting for the passcode; this launch just didn't bring the prompt up: try again soon
                     let error = match e {
                         WdaError::NotReadyInTime(_) if waiting_pin => WdaError::NeedsAutomationPin,
@@ -337,7 +349,7 @@ impl Daemon {
         });
         // 后台启动被拒绝和 XCTest 会话启动被拒绝（unexpected response）走同一条路：记失败，查证书
         match outcome {
-            StartOutcome::Ready { runner, mut client, mounted, detached, proof } => {
+            StartOutcome::Ready { runner, mut client, mounted, detached, proof, tunnel } => {
                 if let Some(v) = mounted {
                     self.log.log(&ictl_l10n::log_trf!("开发者镜像已挂载 {v}", "Developer disk image mounted {v}"));
                 }
@@ -353,9 +365,13 @@ impl Daemon {
                 }
                 // this device's record only: the other devices' background WDAs keep running and are attached to
                 // again when switched back to
+                if let Some(tunnel) = tunnel {
+                    drop_tunnel(g).await;
+                    g.tunnel = Some(*tunnel);
+                }
                 if let Some(key) = g.device.as_ref().map(|d| d.udid.clone()) {
                     let transport = client.transport();
-                    self.record_adopt(g, &key, detached.pid(), *proof);
+                    self.record_adopt(g, &key, detached.pid(), transport.bind_address(), *proof);
                     self.mjpeg_route.send_replace(Some(crate::mjpeg::PublishedRoute {
                         udid: key,
                         transport: transport.clone(),
@@ -434,24 +450,33 @@ async fn proof_of(t: &mut Tunnel, procs: &[(u64, String)], pid: u64) -> Proof {
     Proof { executable: detached::executable_of(procs, pid), started }
 }
 
-/// 在挂镜像的隧道上准备 WDA：`known`（这台设备上的接管记录）那个进程还是它（进程号、可执行文件和启动时间都对上）就直接接上；
-/// 否则在后台启动一个（会先结束已在运行的 WDA，包括旧版本用 XCTest 会话启动的）。连同这个进程的创建身份一起返回，记进接管记录
-/// 作证明（[`crate::adopt`]）
+/// 在挂镜像的隧道上准备 WDA：`known`（这台设备上的接管记录）那个进程还是它（进程号、可执行文件和启动时间都对上），
+/// 而且听的正是这次要连的地址（`address`：经 USB 是回环，经 Wi-Fi 是这条隧道里手机一侧的地址），就直接接上；
+/// 否则在后台启动一个（会先结束已在运行的 WDA，包括旧版本用 XCTest 会话启动的、换线前启动的）。连同这个进程的创建身份一起返回，
+/// 记进接管记录作证明（[`crate::adopt`]）
 async fn prepare_detached(
     t: &mut Tunnel,
     known: Option<crate::adopt::Record>,
+    address: std::net::IpAddr,
     bundle: &str,
 ) -> Result<(Detached, Proof), DeviceError> {
     let procs = t.processes().await?;
-    if let Some(r) = known {
+    if let Some(r) = known.filter(|r| listens_on(r, address)) {
         let proof = proof_of(t, &procs, r.pid).await;
         if r.proves(r.pid, proof.executable.as_deref(), proof.started.as_deref()) {
             return Ok((Detached::Adopted(r.pid), proof));
         }
     }
-    let pid = t.launch_in_background(bundle, &ictl_wda::runner::launch_env()).await?;
+    let pid = t.launch_in_background(bundle, &ictl_wda::runner::launch_env(&address.to_string())).await?;
     let procs = t.processes().await.unwrap_or_default();
     Ok((Detached::Launched(pid), proof_of(t, &procs, pid).await))
+}
+
+/// Whether the recorded WDA can be reached where it is to be now: one launched over USB listens on the phone's
+/// loopback, which a tunnel doesn't reach; one launched over Wi-Fi on an earlier tunnel's address, which usbmuxd (and
+/// maybe a new tunnel) doesn't. Either way it is launched again, on the right address
+fn listens_on(r: &crate::adopt::Record, address: std::net::IpAddr) -> bool {
+    r.address() == Some(address)
 }
 
 /// 打开手机系统日志流；打不开只记一笔（后台启动照样进行，只是认不出密码框）
@@ -475,28 +500,55 @@ async fn open_log(device: &Device) -> Option<LogStream> {
 mod tests {
     use super::*;
 
+    fn record(loopback: bool, tunnel_address: Option<&str>) -> crate::adopt::Record {
+        crate::adopt::Record {
+            pid: 42,
+            bundle: "example.wda".into(),
+            team: None,
+            executable: Some("/app/WebDriverAgentRunner-Runner".into()),
+            started: Some("786000000.5".into()),
+            loopback,
+            tunnel_address: tunnel_address.map(|a| a.parse().unwrap()),
+            owner_id: "default".into(),
+            generation: 1,
+            cleanup_pending: false,
+        }
+    }
+
+    /// A WDA is attached to again only where it listens: one launched over USB (loopback) isn't over Wi-Fi, one
+    /// launched over Wi-Fi isn't over USB nor through a tunnel with another address. Then it is launched anew there
+    #[test]
+    fn a_background_wda_is_attached_to_again_only_where_it_listens() {
+        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let tunnel: std::net::IpAddr = "fd35:a1::1".parse().unwrap();
+        let usb = record(true, None);
+        assert!(listens_on(&usb, lo));
+        assert!(!listens_on(&usb, tunnel));
+        let wireless = record(false, Some("fd35:a1::1"));
+        assert!(listens_on(&wireless, tunnel));
+        assert!(!listens_on(&wireless, lo));
+        assert!(!listens_on(&wireless, "fd35:b2::1".parse().unwrap()), "a new tunnel with another address");
+        // an older version's, on every interface: never
+        assert!(!listens_on(&record(false, None), lo));
+    }
+
+    /// The default instance moves an older state.json record over with what it listens on, so a WDA launched over
+    /// Wi-Fi is attached to again through a tunnel with its address
     #[tokio::test]
-    async fn wifi_never_launches_or_attaches_using_a_legacy_verification_record() {
-        let (daemon, dir) = crate::core::tests::test_daemon("wda-wireless-identity");
+    async fn a_wireless_record_in_state_json_keeps_its_address_when_moved_over() {
+        let (daemon, dir) = crate::core::tests::test_daemon("wda-wireless-record");
         let mut inner = daemon.inner.lock().await;
         inner.persisted = serde_json::from_value(serde_json::json!({
             "wda_bundle": "example.wda",
-            "verified_wda_processes": { "TEST": [42, "/app/CustomRunner"] },
             "detached_wdas": { "TEST": 42 },
-            "loopback_wdas": { "TEST": 42 }
+            "tunnel_wdas": { "TEST": [42, "fd35:a1::1"] }
         }))
         .unwrap();
-        let endpoint = ictl_device::Endpoint {
-            udid: "TEST".into(),
-            device_id: 9,
-            link: ictl_device::Link::Wifi,
-            network_address: None,
-        };
-        daemon.spawn_start(&mut inner, Device::from_endpoint(&endpoint), "example.wda".into());
-        assert_eq!(inner.state_reason, Some(crate::machine::WIFI_WDA_UNVERIFIED));
-        assert!(matches!(inner.state, DeviceState::WdaStarting { last_error: Some(_) }));
-        assert!(inner.starting.is_none() && inner.runner.is_none() && inner.wda.is_none());
-        assert!(daemon.mjpeg_route.borrow().is_none());
+        // moved over without its creation identity: known, but not attached to (launched anew)
+        assert_eq!(daemon.adoptable(&mut inner, "TEST", "example.wda"), None);
+        let moved = crate::adopt::read(&daemon.cfg.adopt_dir(), "TEST").unwrap().unwrap();
+        assert_eq!(moved.address(), Some("fd35:a1::1".parse().unwrap()));
+        assert!(!moved.loopback);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -77,7 +77,7 @@ impl Daemon {
         // natively HID is the way, not a fallback: the page's view was checked above as through WDA
         let native = self.native(g);
         if !native && view.is_some() {
-            return Err(Error::preflight(wda_down(&g.state, g.state_reason, g.info.as_ref())));
+            return Err(Error::preflight(wda_down(&g.state, g.info.as_ref())));
         }
         let rot = self.hid_touch_rotation(g).await.map_err(Error::preflight)?;
         self.hid_do(g, move |h| {
@@ -181,7 +181,7 @@ impl Daemon {
                     // no HID fallback below iOS 27: as `send_touch` says it, so the page sends the whole gesture
                     None if !hid_supported(g.info.as_ref()) => {
                         return Err(Response::Error {
-                            message: wda_down(&g.state, g.state_reason, g.info.as_ref()),
+                            message: wda_down(&g.state, g.info.as_ref()),
                             retry_as_gesture: true,
                             failure: None,
                         });
@@ -276,7 +276,7 @@ impl Daemon {
             Route::Native => true,
             Route::Hid if view.is_none() => true,
             Route::Hid | Route::Unavailable => {
-                return Err(Error::preflight(wda_down(&g.state, g.state_reason, g.info.as_ref())));
+                return Err(Error::preflight(wda_down(&g.state, g.info.as_ref())));
             }
         };
         if by_hid {
@@ -330,7 +330,7 @@ impl Daemon {
         }
         let native = self.native(g);
         if view.is_some() && !native {
-            return Err(Error::preflight(wda_down(&g.state, g.state_reason, g.info.as_ref())));
+            return Err(Error::preflight(wda_down(&g.state, g.info.as_ref())));
         }
         let rot = self.hid_touch_rotation(g).await.map_err(Error::preflight)?;
         self.hid_do(g, move |h| {

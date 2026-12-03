@@ -185,13 +185,15 @@ pub(super) async fn press_home<T: ictl_wda::http::Transport>(
     xctest_first: bool,
     look_first: bool,
 ) -> Result<Home, WdaError> {
-    let before = w.active_app().await.unwrap_or_default();
-    let in_app = !before.is_empty() && before != SPRINGBOARD;
     let mut alert_checked = false;
-    if look_first && !in_app {
-        alert_checked = true;
-        if let Ok(Some(text)) = w.alert_text().await {
-            return Ok(Home::Alert { text, pressed: false });
+    // not looking first (someone watches the screen), the foreground isn't needed either
+    if look_first {
+        let before = w.active_app().await.unwrap_or_default();
+        if before.is_empty() || before == SPRINGBOARD {
+            alert_checked = true;
+            if let Ok(Some(text)) = w.alert_text().await {
+                return Ok(Home::Alert { text, pressed: false });
+            }
         }
     }
     let mut app = String::new();
@@ -447,7 +449,11 @@ mod tests {
         let phone = Phone::new(SPRINGBOARD);
         let mut w = WdaClient::new(&phone);
         press_home(&mut w, false, false).await.unwrap();
-        assert_eq!(alert_lookups(&phone.seen()), 0);
+        let seen = phone.seen();
+        assert_eq!(alert_lookups(&seen), 0);
+        // nor the foreground before pressing: the first request is the press
+        let first = seen.iter().find(|s| *s != "POST /session").unwrap();
+        assert!(first.contains("performIoHidEvent") || first.contains("pressButton"), "{seen:?}");
     }
 
     /// A press that didn't get to the home screen with an alert up (an app's own, one that just came up): looked for

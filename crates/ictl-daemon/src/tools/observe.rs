@@ -100,10 +100,9 @@ impl Daemon {
         // a starting point only, confirmed or not: it still has to be read the same again
         let seed = g.swiped_tree.take().filter(|s| s.at.elapsed() < SWIPED_TREE_FRESH).map(|s| s.read);
         let native_seed = g.swiped_snap.take().filter(|s| s.at.elapsed() < SWIPED_TREE_FRESH).map(|s| s.read);
-        let sparse_seed = g.swiped_sparse.take().filter(|(at, _)| at.elapsed() < SWIPED_TREE_FRESH).map(|(_, p)| p);
         let w = match self.route(g) {
             Route::Wda(w) => w,
-            Route::Native => return Box::pin(self.settle_native(g, t0, max, native_seed, sparse_seed)).await,
+            Route::Native => return Box::pin(self.settle_native(g, t0, max, native_seed)).await,
             Route::Hid | Route::Unavailable => {
                 tokio::time::sleep(max.min(Duration::from_millis(500))).await;
                 return Ok(ictl_l10n::tr!("WDA 不可用,等了 0.5 秒", "WDA unavailable, waited 0.5 s").into());
@@ -142,9 +141,8 @@ impl Daemon {
         t0: Instant,
         max: Duration,
         seed: Option<ictl_device::ax::AxScreen>,
-        sparse_seed: Option<i64>,
     ) -> crate::error::Result<String> {
-        let (msg, tree) = Box::pin(self.native_settle(g, max, seed, sparse_seed)).await?;
+        let (msg, tree) = Box::pin(self.native_settle(g, max, seed)).await?;
         let note = alert_note(&tree);
         // no word from it: a screen with few elements that stay the same (a game, a map), judged by the picture
         if msg.is_empty() {
@@ -159,14 +157,17 @@ impl Daemon {
         Ok(msg + &change + &note)
     }
 
-    /// Captures one raw PNG, computes its motion-comparison thumbnail, and caches the raw PNG for an immediately
-    /// following `then=screenshot`
-    async fn capture_thumb(&self, g: &mut Inner) -> crate::error::Result<Vec<u8>> {
+    /// Captures one raw PNG and computes its motion-comparison thumbnail. When `cache` is true, keeps the raw PNG in
+    /// `Inner::screenshot_cache` for an immediately following `then=screenshot` (`motion_note` passes `false` so a
+    /// frame caught mid-loading is never reused).
+    async fn capture_thumb(&self, g: &mut Inner, cache: bool) -> crate::error::Result<Vec<u8>> {
         let (png, via) = self.raw_png(g).await?;
         let captured_at = Instant::now();
         let png = Arc::new(png);
         let thumb = thumbnail(Arc::clone(&png)).await?;
-        g.screenshot_cache = Some(crate::core::CachedShot { at: captured_at, png, via });
+        if cache {
+            g.screenshot_cache = Some(crate::core::CachedShot { at: captured_at, png, via });
+        }
         Ok(thumb)
     }
 
@@ -179,7 +180,7 @@ impl Daemon {
         if before.tree.as_ref().zip(tree).is_none()
             && before.thumb.is_some()
             && thumb.is_none()
-            && let Ok(t) = self.capture_thumb(g).await
+            && let Ok(t) = self.capture_thumb(g, true).await
         {
             g.dev.seen.saw_thumb(t.clone());
             thumb = Some(t);
@@ -198,7 +199,7 @@ impl Daemon {
         let deadline = t0 + max;
         let mut prev: Option<Vec<u8>> = None;
         loop {
-            let cur = self.capture_thumb(g).await?;
+            let cur = self.capture_thumb(g, true).await?;
             // 最后一帧就是操作后的画面：和操作前比（[`Self::change_note`]），也是下一个操作的「操作前」
             g.dev.seen.saw_thumb(cur.clone());
             if let Some(p) = &prev {
@@ -239,7 +240,7 @@ impl Daemon {
             if i > 0 {
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
-            let Ok(t) = self.capture_thumb(g).await else { return String::new() };
+            let Ok(t) = self.capture_thumb(g, false).await else { return String::new() };
             thumbs.push(t);
         }
         let m = imaging::thumb_motion(&thumbs[0], &thumbs[1]);

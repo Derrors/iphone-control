@@ -375,17 +375,13 @@ fn key(udid: &str) -> String {
 
 /// What a UDID can be (the 40-digit hex of old phones, `00008130-…` of new ones): letters, digits and `-`, so one
 /// read from settings can't name a path elsewhere
-pub fn is_valid_udid(udid: &str) -> bool {
-    valid_udid(udid)
+pub fn valid_udid(udid: &str) -> bool {
+    !udid.is_empty() && udid.len() <= 64 && udid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// Whether this host already has a lockdown pairing record for `udid` (via usbmuxd or `/var/lib/lockdown`)
 pub async fn has_pairing_record(udid: &str) -> bool {
     valid_udid(udid) && read_pairing(udid).await.is_ok()
-}
-
-fn valid_udid(udid: &str) -> bool {
-    !udid.is_empty() && udid.len() <= 64 && udid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// mDNS's events, on its own thread: keeps [`Shared::adverts`], and has a phone tried at once when an advertisement

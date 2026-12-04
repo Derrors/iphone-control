@@ -115,7 +115,7 @@ pub fn to_result(r: Response) -> CallToolResult {
         Response::Text { text, data, .. } => {
             with_element_data(CallToolResult::success(vec![ContentBlock::text(text)]), data)
         }
-        Response::Image { jpeg_base64, caption, geometry } => {
+        Response::Image { jpeg_base64, caption, geometry, .. } => {
             let mut result = CallToolResult::success(vec![
                 ContentBlock::image(jpeg_base64, "image/jpeg"),
                 ContentBlock::text(caption),

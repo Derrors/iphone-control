@@ -807,8 +807,8 @@ pub struct Tunnel {
     hid: Option<HidSession>,
     /// remoteAXService（[`ax`]），用时才开
     ax: Option<ax::AxSession>,
-    /// 本次无障碍会话里已确认树为空（只有应用根节点、非 SpringBoard）的 App 进程号，避免游戏等界面每次读树都重连会话
-    ax_empty_pid: Option<i64>,
+    /// 本次无障碍会话里已确认树为空（只有应用根节点、非 SpringBoard）的 App 进程号与记录时间，避免游戏等界面每次读树都重连会话
+    ax_empty_pid: Option<(std::time::Instant, i64)>,
     /// SpringBoard 的进程号和查到的时间（[`ax`] 读盖在 App 上的弹窗用）；SpringBoard 重启过就换了，过一会儿或读不出来时重查
     springboard: Option<(std::time::Instant, i64)>,
     /// SpringBoard 的应用元素，每个无障碍会话问一次（每次读界面省一个请求）

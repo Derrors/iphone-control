@@ -31,7 +31,8 @@ const ACTION_QUIET: Duration = Duration::from_secs(3);
 pub(crate) const HID_IDLE: Duration = Duration::from_secs(120);
 /// 原生控制：无障碍会话空闲这么久就关掉（至少不短于 `hid_idle`）。开着时手机为我们开着无障碍运行时，重开约 1 秒
 pub(crate) const AX_IDLE: Duration = Duration::from_secs(180);
-/// Cached raw PNGs from settle are only kept briefly for an immediately following `then=screenshot`
+/// Cached raw PNGs from settle are swept on the 10 s supervisor tick once older than this (reuse itself is strictly
+/// bounded by each request's `max_age_ms`, e.g. 1500 ms for `then=screenshot`)
 const SCREENSHOT_CACHE_TTL: Duration = Duration::from_secs(5);
 
 pub(crate) fn ax_idle_for(hid_idle: Duration) -> Duration {
@@ -162,7 +163,6 @@ impl Daemon {
                             g.screenshot_cache = None;
                             g.swiped_tree = None;
                             g.swiped_snap = None;
-                            g.swiped_sparse = None;
                             g.dev.sparse_pid = None;
                             g.dev.seen = Default::default();
                         } else {

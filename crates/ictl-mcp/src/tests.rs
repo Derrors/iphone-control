@@ -819,13 +819,13 @@ fn errors_become_tool_errors_with_text() {
     let r = to_result(Response::error("button 只能是 home / volume_up / volume_down / lock"));
     assert_eq!(r.is_error, Some(true));
     assert!(matches!(&r.content[0], ContentBlock::Text(t) if t.text.contains("button 只能是")));
-    let img = to_result(Response::Image { jpeg_base64: "AAAA".into(), caption: "430x932 点".into(), geometry: None });
+    let img = to_result(Response::image("AAAA".into(), "430x932 点".into(), None));
     assert_eq!(img.content.len(), 2);
     assert!(img.structured_content.is_none());
-    let with_geo = to_result(Response::Image {
-        jpeg_base64: "AAAA".into(),
-        caption: "430x932 点".into(),
-        geometry: Some(protocol::ImageGeometry {
+    let with_geo = to_result(Response::image(
+        "AAAA".into(),
+        "430x932 点".into(),
+        Some(protocol::ImageGeometry {
             width: 430,
             height: 932,
             point_width: 430.0,
@@ -833,7 +833,7 @@ fn errors_become_tool_errors_with_text() {
             region: protocol::ImageRegion { x: 0.0, y: 0.0, width: 430.0, height: 932.0 },
             coordinate_scale: 1.0,
         }),
-    });
+    ));
     let sc = with_geo.structured_content.unwrap();
     assert_eq!(sc["type"], "screenshot");
     assert_eq!(sc["point_width"], 430.0);
@@ -858,7 +858,7 @@ async fn then_screenshot_reuses_settled_frame_only_when_settle_succeeded() {
     };
     let daemon = async {
         let ready = || Response::text(json!({"device":{"udid":"A"},"endpoint_id":"usb:1"}).to_string());
-        let img = || Response::Image { jpeg_base64: "AAAA".into(), caption: "430x932".into(), geometry: None };
+        let img = || Response::image("AAAA".into(), "430x932".into(), None);
         let steps = [
             // 1. settle succeeds -> screenshot carries max_age_ms = THEN_SETTLE_MS
             ("daemon", None, ready()),
@@ -919,28 +919,32 @@ async fn silent_device_switch_blocks_actions_until_observed_or_selected() {
     let snap = |udid: &str, name: &str, ep: &str| {
         Response::text(json!({"device": {"udid": udid, "name": name}, "endpoint_id": ep}).to_string())
     };
+    let dev_a = protocol::ResponseDevice { udid: "PHONE-A".into(), name: "iPhone".into() };
+    let dev_b = protocol::ResponseDevice { udid: "IPAD-B".into(), name: "iPad".into() };
     let daemon = async {
         // Expected daemon requests:
-        // 1. iphone_screenshot on A: screenshot + daemon snapshot -> binds A
+        // 1. iphone_screenshot on A (tagged with ResponseDevice -> zero extra daemon IPC!) -> binds A
         // 2. daemon switched to B; iphone_tap -> daemon snapshot returns B -> REFUSED (no tap sent!)
         // 3. iphone_batch -> daemon snapshot returns B -> REFUSED (no steps sent!)
-        // 4. iphone_screenshot on B -> screenshot + daemon snapshot returns B -> warns & rebinds to B
+        // 4. iphone_screenshot on B (tagged with ResponseDevice -> zero extra daemon IPC!) -> warns & rebinds to B
         // 5. iphone_tap on B -> daemon snapshot returns B -> ALLOWED, tap + alert_check sent to B
-        // 6. iphone_select_device("A") -> clears session binding (and sends source="mcp")
-        // 7. iphone_tap on A -> daemon snapshot returns A -> ALLOWED, tap + alert_check sent to A
+        // 6. daemon switched back to A; iphone_list_devices (legacy untagged reply -> falls back to daemon snapshot)
+        //    -> warns & rebinds to A
+        // 7. iphone_select_device("IPAD-B") -> clears session binding (and sends source="mcp")
+        // 8. iphone_tap on B -> daemon snapshot returns B -> ALLOWED, tap + alert_check sent to B
         let exchanges = [
-            ("screenshot", Response::Image { jpeg_base64: "AAAA".into(), caption: "430x932".into(), geometry: None }),
-            ("daemon", snap("PHONE-A", "iPhone", "wifi:1")),
+            ("screenshot", Response::image("AAAA".into(), "430x932".into(), None).with_device(Some(dev_a.clone()))),
             ("daemon", snap("IPAD-B", "iPad", "usb:2")),
             ("daemon", snap("IPAD-B", "iPad", "usb:2")),
-            ("screenshot", Response::Image { jpeg_base64: "BBBB".into(), caption: "744x1133".into(), geometry: None }),
-            ("daemon", snap("IPAD-B", "iPad", "usb:2")),
+            ("screenshot", Response::image("BBBB".into(), "744x1133".into(), None).with_device(Some(dev_b.clone()))),
             ("daemon", snap("IPAD-B", "iPad", "usb:2")),
             ("tap", Response::text("Tapped B")),
             ("alert_check", Response::text("")),
-            ("select_device", Response::text("Switched to iPhone")),
+            ("list_devices", Response::text("iPhone (controlling)\niPad")),
             ("daemon", snap("PHONE-A", "iPhone", "wifi:3")),
-            ("tap", Response::text("Tapped A")),
+            ("select_device", Response::text("Switched to iPad")),
+            ("daemon", snap("IPAD-B", "iPad", "usb:4")),
+            ("tap", Response::text("Tapped B again")),
             ("alert_check", Response::text("")),
         ];
         for (expected_op, reply) in exchanges {
@@ -961,7 +965,7 @@ async fn silent_device_switch_blocks_actions_until_observed_or_selected() {
         }
     };
     let client = async {
-        // 1. First observation binds the session to PHONE-A without warning
+        // 1. First observation binds the session to PHONE-A without warning (and without an extra daemon IPC)
         let shot_a = call("iphone_screenshot", json!({})).await;
         assert_ne!(shot_a.is_error, Some(true));
         assert!(matches!(&shot_a.content[1], ContentBlock::Text(t) if t.text == "430x932"));
@@ -994,11 +998,18 @@ async fn silent_device_switch_blocks_actions_until_observed_or_selected() {
         let tap_b = call("iphone_tap", json!({"x": 50, "y": 60})).await;
         assert_ne!(tap_b.is_error, Some(true));
 
-        // 6. Explicit iphone_select_device clears session binding so acting on PHONE-A works immediately
-        let sel = call("iphone_select_device", json!({"device": "PHONE-A"})).await;
+        // 6. iphone_list_devices (with legacy untagged response) falls back to Request::Daemon, notices switch and rebinds to PHONE-A
+        let listed = call("iphone_list_devices", json!({})).await;
+        assert_ne!(listed.is_error, Some(true));
+        assert!(
+            matches!(&listed.content[0], ContentBlock::Text(t) if t.text.contains("IPAD-B") && t.text.contains("PHONE-A"))
+        );
+
+        // 7. Explicit iphone_select_device clears session binding so acting on IPAD-B works immediately
+        let sel = call("iphone_select_device", json!({"device": "IPAD-B"})).await;
         assert_ne!(sel.is_error, Some(true));
-        let tap_a = call("iphone_tap", json!({"x": 10, "y": 20})).await;
-        assert_ne!(tap_a.is_error, Some(true));
+        let tap_b2 = call("iphone_tap", json!({"x": 10, "y": 20})).await;
+        assert_ne!(tap_b2.is_error, Some(true));
     };
     tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
     std::fs::remove_file(socket).unwrap();

@@ -501,11 +501,7 @@ impl Daemon {
         }
         // 区域放大也记整屏：下一个操作做完后比的是整个画面
         g.dev.seen.saw_thumb(thumb);
-        Ok(Response::Image {
-            jpeg_base64: base64::engine::general_purpose::STANDARD.encode(jpeg),
-            caption,
-            geometry: Some(geometry),
-        })
+        Ok(Response::image(base64::engine::general_purpose::STANDARD.encode(jpeg), caption, Some(geometry)))
     }
 }
 

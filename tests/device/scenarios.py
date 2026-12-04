@@ -59,7 +59,8 @@ from run import Runner, connect
 results: list[bool] = []
 MISSING = "不存在的按钮xyz"
 # seconds without a touch before the daemon closes the HID session (crates/ictl-daemon/src/supervise.rs HID_IDLE,
-# overridable via IPHONE_CONTROL_HID_IDLE_SECS)
+# overridable via IPHONE_CONTROL_HID_IDLE_SECS). When overriding, this value in the test process environment must
+# match the daemon's effective IPHONE_CONTROL_HID_IDLE_SECS (e.g. from ~/.config/iphone-control/env).
 HID_IDLE = int(os.environ.get("IPHONE_CONTROL_HID_IDLE_SECS") or 120)
 AUTO_UNLOCK = dev.T("操作时会自动解锁", "actions unlock automatically")
 PINNED = dev.T("(选定)", "(selected)")

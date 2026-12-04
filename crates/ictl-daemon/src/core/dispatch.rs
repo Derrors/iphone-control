@@ -331,7 +331,7 @@ impl Daemon {
                         Ok(s) => s,
                         Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
                     };
-                    let (device, _pass) = {
+                    let (device, resp_dev, _pass) = {
                         let g = self.inner.lock().await;
                         if let Err(r) = self.check_attachment(&req, &g, received_at, ctx.expect_endpoint.as_deref()) {
                             return r;
@@ -342,8 +342,9 @@ impl Daemon {
                         let Some(device) = g.device.clone() else {
                             return Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected"));
                         };
+                        let resp_dev = response_device(&g);
                         match self.gate.admit(None) {
-                            Ok(p) => (device, p),
+                            Ok(p) => (device, resp_dev, p),
                             Err(e) => {
                                 return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
                             }
@@ -354,7 +355,7 @@ impl Daemon {
                             let r = self.web_targets(&mut slot, &device).await;
                             drop(slot);
                             self.check_wifi_identity(&device).await;
-                            return text(r);
+                            return text(r).with_device(resp_dev);
                         }
                         Request::WebEval { target, expression, timeout_ms } => (target, expression, *timeout_ms),
                         _ => unreachable!("lane"),
@@ -483,6 +484,7 @@ impl Daemon {
                 let Some(device) = g.device.clone() else {
                     return Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected"));
                 };
+                let resp_dev = response_device(&g);
                 let pass = match self.gate.admit(None) {
                     Ok(p) => p,
                     Err(e) => return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight),
@@ -492,7 +494,7 @@ impl Daemon {
                         drop(g);
                         let r = self.crash_reports(&device, &filter, &name).await;
                         self.check_wifi_identity(&device).await;
-                        text(r)
+                        text(r).with_device(resp_dev)
                     }
                     Request::UninstallApp { app } => {
                         // which app: from the lists, with the lock (they are cached there)
@@ -514,7 +516,6 @@ impl Daemon {
                             g.screenshot_cache = None;
                             g.swiped_tree = None;
                             g.swiped_snap = None;
-                            g.swiped_sparse = None;
                         }
                         drop(g);
                         *self.last_action.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
@@ -611,7 +612,6 @@ impl Daemon {
                 g.swiped_tree = None;
                 g.swiped_snap = None;
                 g.screenshot_cache = None;
-                g.swiped_sparse = None;
                 if matches!(
                     req,
                     Request::LaunchApp { .. }
@@ -623,7 +623,9 @@ impl Daemon {
                 }
             }
             // boxed, like the request in `handle`: two of its large state machine on the stack overflowed a test thread
-            let r = Box::pin(self.dispatch(g, req, view, ctx.watched, &mut may_continue)).await;
+            let r = Box::pin(self.dispatch(g, req, view, ctx.watched, &mut may_continue))
+                .await
+                .with_device(response_device(g));
             if acted {
                 g.dev.seen = Default::default();
                 g.screenshot_cache = None;
@@ -955,14 +957,20 @@ pub(super) fn with_unlock_note(r: Response, unlocked: Option<Duration>) -> Respo
         None => s + &note,
     };
     match r {
-        Response::Text { text, outcome, data } => Response::Text { text: add(text), outcome, data },
-        Response::Image { jpeg_base64, caption, geometry } => {
-            Response::Image { jpeg_base64, caption: add(caption), geometry }
+        Response::Text { text, outcome, data, device } => Response::Text { text: add(text), outcome, data, device },
+        Response::Image { jpeg_base64, caption, geometry, device } => {
+            Response::Image { jpeg_base64, caption: add(caption), geometry, device }
         }
         Response::Error { message, retry_as_gesture, failure } => {
             Response::Error { message: add(message), retry_as_gesture, failure }
         }
     }
+}
+
+fn response_device(g: &Inner) -> Option<crate::protocol::ResponseDevice> {
+    let dev = g.device.as_ref()?;
+    let name = g.info.as_ref().map(|i| i.name.clone()).unwrap_or_default();
+    Some(crate::protocol::ResponseDevice { udid: dev.udid.clone(), name })
 }
 
 fn cancelled() -> Response {

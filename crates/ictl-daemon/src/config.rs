@@ -171,10 +171,31 @@ const MIN_HID_IDLE_SECS: u64 = 10;
 const MAX_HID_IDLE_SECS: u64 = 3600;
 
 /// Parses `IPHONE_CONTROL_HID_IDLE_SECS`: defaults to [`crate::supervise::HID_IDLE`] when unset or invalid,
-/// and clamps to `10..=3600` seconds.
+/// and clamps to `10..=3600` seconds (logging a warning on invalid or out-of-range values).
 pub(crate) fn parse_hid_idle_secs(v: Option<&str>) -> Duration {
-    v.and_then(|s| s.trim().parse::<u64>().ok())
-        .map_or(crate::supervise::HID_IDLE, |n| Duration::from_secs(n.clamp(MIN_HID_IDLE_SECS, MAX_HID_IDLE_SECS)))
+    let Some(raw) = v.map(str::trim).filter(|s| !s.is_empty()) else {
+        return crate::supervise::HID_IDLE;
+    };
+    match raw.parse::<u64>() {
+        Ok(n) => {
+            let clamped = n.clamp(MIN_HID_IDLE_SECS, MAX_HID_IDLE_SECS);
+            if clamped != n {
+                tracing::warn!(
+                    "{}={raw} out of range ({MIN_HID_IDLE_SECS}..={MAX_HID_IDLE_SECS}), clamped to {clamped}s",
+                    crate::protocol::env::HID_IDLE_SECS
+                );
+            }
+            Duration::from_secs(clamped)
+        }
+        Err(_) => {
+            tracing::warn!(
+                "{}={raw} is not a valid integer, using default {}s",
+                crate::protocol::env::HID_IDLE_SECS,
+                crate::supervise::HID_IDLE.as_secs()
+            );
+            crate::supervise::HID_IDLE
+        }
+    }
 }
 
 fn env_num<T: std::str::FromStr>(k: &str, default: T) -> T {

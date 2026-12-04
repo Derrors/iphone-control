@@ -55,7 +55,7 @@ iphone-control service restart
 | `ICTL_WIFI_HANDOFF_SECS` | 30 | 拔线后等待同一台手机通过 Wi-Fi 出现的秒数。 |
 | `ICTL_WIFI_DISCOVERY` | `auto` | 谁来发现经 Wi-Fi 的手机。`self`：守护进程自己在局域网里找（Bonjour）并保活，不需要 usbmuxd 支持网络设备；`usbmuxd`：用 usbmuxd 列出的网络设备。`auto` 在 Linux 上是 `self`，在 macOS 上是 `usbmuxd` |
 | `OFFLINE_ALERT_MIN` | `10` | 手机离线超过几分钟推送提醒，`0` 不提醒 |
-| `IPHONE_CONTROL_HID_IDLE_SECS` | `120` | 原生控制或 HID 后备路线在最后一次触摸后，空闲几秒关闭 HID 会话（停止屏幕媒体流、恢复手机自动锁屏）；范围 `10`～`3600`。调小可让手机更快锁屏，调大可减少 AI 思考间隙反复重建媒体流 |
+| `IPHONE_CONTROL_HID_IDLE_SECS` | `120` | 原生控制或 HID 后备路线在最后一次触摸后，空闲几秒关闭 HID 会话（停止屏幕媒体流、恢复手机自动锁屏）；范围 `10`～`3600`。调小可让手机更快锁屏，调大可减少 AI 思考间隙反复重建媒体流；原生控制下无障碍会话的空闲关闭时间（默认 180 秒）也会至少保持同样长 |
 
 MCP 服务由 AI 客户端拉起，注册时写进去的环境变量优先于设置文件。引导和 `iphone-control mcp-config` 会把当时的 `IPHONE_CONTROL_LANG`（`zh` 或 `en`）以及开启时的 `IPHONE_CONTROL_DEV_TOOLS=1` 写进注册命令，所以改了这两项以后要重新注册：运行 `iphone-control setup --reconfigure` 选「注册 MCP」，再开一个新的会话。
 

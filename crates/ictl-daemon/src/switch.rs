@@ -100,17 +100,17 @@ impl Daemon {
                 if let Some(info) = self.resolve_known_offline_local(&g, q) {
                     (info, false)
                 } else {
-                    #[cfg(not(test))]
                     let paired = if looks_like_udid(q) {
                         drop(g);
-                        let ok = ictl_device::discovery::has_pairing_record(q).await;
+                        let ok = self.has_pairing_record(q).await;
                         g = lock_or_gone(&self.inner, gone).await?;
+                        if left(gone) {
+                            return Err(cancelled());
+                        }
                         ok
                     } else {
                         false
                     };
-                    #[cfg(test)]
-                    let paired = false;
                     if paired {
                         let infos = self.connected_infos(&g);
                         if let Ok(i) = resolve_device(&infos, q) {
@@ -163,8 +163,11 @@ impl Daemon {
                 "Already controlling {label}; it stays selected from now on"
             ));
         }
+        // Require holding the target's lease before short-circuiting: after a restart with a persisted
+        // `selected_udid`, another instance may have taken the lease while the device was offline.
         let same_offline = !was_online
             && g.device.is_none()
+            && g.lease.as_ref().is_some_and(|l| l.is_for(&target.udid))
             && g.persisted.selected_udid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&target.udid));
         if same_offline {
             if left(gone) {
@@ -320,7 +323,7 @@ impl Daemon {
         if let Some(udid) = g.persisted.known_udid(q) {
             return Some(ictl_device::DeviceInfo { udid, ..Default::default() });
         }
-        if ictl_device::discovery::is_valid_udid(q) && self.cfg.passcode_file_for(q).is_file() {
+        if ictl_device::discovery::valid_udid(q) && self.cfg.passcode_file_for(q).is_file() {
             return Some(ictl_device::DeviceInfo { udid: q.to_owned(), ..Default::default() });
         }
         None
@@ -533,6 +536,22 @@ impl Daemon {
         Ok(g)
     }
 
+    /// Whether this host has a lockdown pairing record for `udid` (overridden in unit tests via `test_paired_udids`)
+    async fn has_pairing_record(&self, udid: &str) -> bool {
+        #[cfg(not(test))]
+        {
+            ictl_device::discovery::has_pairing_record(udid).await
+        }
+        #[cfg(test)]
+        {
+            self.test_paired_udids
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .any(|u| u.eq_ignore_ascii_case(udid))
+        }
+    }
+
     fn switched(&self, g: &Inner, target: &ictl_device::DeviceInfo, label: &str) -> String {
         let pin = if self.cfg.passcode_file_for(&target.udid).is_file() {
             ""
@@ -569,9 +588,8 @@ fn not_saved(e: &std::io::Error) -> String {
     )
 }
 
-#[cfg(not(test))]
 fn looks_like_udid(q: &str) -> bool {
-    ictl_device::discovery::is_valid_udid(q) && q.len() >= 16 && q.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+    ictl_device::discovery::valid_udid(q) && q.len() >= 16 && q.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
 }
 
 fn select_origin(source: Option<&str>, peer: Option<u32>) -> String {
@@ -1236,6 +1254,58 @@ mod tests {
             let err = d.select_from(B, Some("cli"), Some(99), &mut None).await.unwrap_err().to_string();
             assert!(err.contains("ipad"), "{err}");
             assert_eq!(d.inner.lock().await.device.as_ref().unwrap().udid, A);
+            std::fs::remove_dir_all(dir).unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn same_offline_does_not_bypass_remote_lease_when_unclaimed() {
+        local(async {
+            let (d, dir) = crate::core::tests::test_daemon("offline-same-unclaimed");
+            {
+                let mut g = d.inner.lock().await;
+                // Simulate daemon restart: persisted selected_udid is B, B is offline, we don't hold B's lease yet
+                g.persisted.selected_udid = Some(B.into());
+                g.persisted.set_wifi(B, true);
+            }
+            let _held = try_claim(&d.cfg.devices_dir(), B, Holder::instance("other")).unwrap();
+            let err = d.select_from(B, Some("cli"), Some(123), &mut None).await.unwrap_err().to_string();
+            assert!(err.contains("other"), "unclaimed same_offline must not bypass controlled_elsewhere: {err}");
+            drop(_held);
+
+            // Once free, selecting B claims its lease and succeeds
+            let ok = d.select_from(B, Some("cli"), Some(124), &mut None).await.unwrap();
+            assert!(ok.contains(B), "{ok}");
+            assert!(d.inner.lock().await.lease.as_ref().is_some_and(|l| l.is_for(B)));
+            std::fs::remove_dir_all(dir).unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn offline_select_accepts_paired_unknown_udid_and_rejects_unpaired() {
+        local(async {
+            let (d, dir) = controlling_a("offline-select-paired").await;
+            let paired_only = "00008130-11112222333344CC";
+            let unpaired = "00008130-11112222333344DD";
+            d.inner.lock().await.connected = vec![usb(A, 1)];
+            d.test_paired_udids.lock().unwrap().push(paired_only.into());
+            // Non-UDID strings are rejected even before pairing lookup; unpaired valid-looking UDID is also rejected
+            assert!(d.select_from("short-id", Some("cli"), None, &mut None).await.is_err());
+            assert!(d.select_from(unpaired, Some("cli"), None, &mut None).await.is_err());
+            assert_eq!(d.inner.lock().await.device.as_ref().unwrap().udid, A);
+
+            // A host-paired UDID not yet in g.infos / state.json / passcodes is accepted and pinned offline
+            let said = d.select_from(paired_only, Some("cli"), Some(777), &mut None).await.unwrap();
+            assert!(said.contains(paired_only), "{said}");
+            {
+                let g = d.inner.lock().await;
+                assert!(g.device.is_none());
+                assert_eq!(g.state, crate::machine::DeviceState::Absent);
+                assert_eq!(g.persisted.selected_udid.as_deref(), Some(paired_only));
+                assert!(g.lease.as_ref().is_some_and(|l| l.is_for(paired_only)));
+            }
             std::fs::remove_dir_all(dir).unwrap();
         })
         .await;

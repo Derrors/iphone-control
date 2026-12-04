@@ -13,6 +13,14 @@ struct SessionDevice {
     label: String,
 }
 
+impl SessionDevice {
+    fn from_response(dev: &protocol::ResponseDevice) -> Self {
+        let name = dev.name.trim();
+        let label = if name.is_empty() { dev.udid.clone() } else { format!("{name} ({})", dev.udid) };
+        Self { udid: dev.udid.clone(), label }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct McpServer {
     pub socket: PathBuf,
@@ -223,12 +231,16 @@ impl McpServer {
         let mut resp = self.call_on(&req, target).await;
         if matches!(req, Request::SelectDevice { .. }) && !matches!(resp, Response::Error { .. }) {
             self.clear_session_device();
-        } else if observes_controlled_device(&req)
-            && !matches!(resp, Response::Error { .. })
-            && let Some(cur) = self.snapshot_device().await
-            && let Some(prev) = self.observe_session_device(cur.clone())
-        {
-            prepend_switch_notice(&mut resp, &prev.label, &cur.label);
+        } else if observes_controlled_device(&req) && !matches!(resp, Response::Error { .. }) {
+            let cur = match resp.device() {
+                Some(d) => Some(SessionDevice::from_response(d)),
+                None => self.snapshot_device().await,
+            };
+            if let Some(cur) = cur
+                && let Some(prev) = self.observe_session_device(cur.clone())
+            {
+                prepend_switch_notice(&mut resp, &prev.label, &cur.label);
+            }
         }
         let input = req.reports_delivery().then(|| InputResult {
             delivery: resp.delivery(&req),
@@ -356,7 +368,9 @@ impl McpServer {
                     text += &ictl_l10n::trf!("\n--- 操作后的界面 ---\n{t}", "\n--- Screen after the action ---\n{t}");
                     "ok"
                 }
-                Response::Image { jpeg_base64, caption, geometry } if matches!(read, Request::Screenshot { .. }) => {
+                Response::Image { jpeg_base64, caption, geometry, .. }
+                    if matches!(read, Request::Screenshot { .. }) =>
+                {
                     image = Some((jpeg_base64, caption, geometry));
                     "ok"
                 }
@@ -573,6 +587,7 @@ fn observes_controlled_device(req: &Request) -> bool {
     matches!(
         req,
         Request::Status
+            | Request::ListDevices { .. }
             | Request::Screenshot { .. }
             | Request::ListElements { .. }
             | Request::WaitFor { .. }

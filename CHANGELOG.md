@@ -8,7 +8,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ### Fixes
 
-- On an iPad that isn't held upright (landscape, or upside-down portrait), iOS 27 native control read the home screen, the lock screen and the Touch ID prompt in the panel's portrait coordinates, so auto-unlock tapped beside "Use Passcode", closed the prompt and gave up ("Couldn't bring up the passcode keypad"), and `iphone_tap_element` missed home-screen icons. SpringBoard's elements are now put in screen coordinates.
+- On an iPad held in landscape or upside down, iOS 27 native control now reads the home screen, lock screen and Touch ID prompt in screen coordinates: auto-unlock works again and `iphone_tap_element` hits home-screen icons (#259).
 
 ## [0.3.7] - 2026-12-04
 

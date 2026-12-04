@@ -253,3 +253,96 @@ fn a_paste_that_replaced_the_same_text_is_told_apart_from_one_that_missed() {
     assert_eq!(paste_seen(Some("北京"), "北京", "北京 "), Pasted::Unchanged);
     assert_eq!(paste_seen(Some(""), "", " "), Pasted::Missing);
 }
+
+/// The Touch ID prompt on the lock screen of an iPad Air (iPad15,3, iPadOS 27.2.1), as the accessibility service
+/// gives it: SpringBoard's elements in the panel's portrait coordinates (`portrait` is the panel's size), the
+/// application element in screen points
+fn touch_id_prompt(screen: ScreenSize, buttons: [(f64, f64, f64, f64); 3]) -> elements::Source {
+    let spring = |label: &str, xc_type: i64, frame: (f64, f64, f64, f64)| ictl_ax::Element {
+        object: Some(ictl_ax::ObjectRef { pid: 36, id: 1, is_app: false }),
+        parent: Some(0),
+        depth: 1,
+        label: label.into(),
+        frame: Some(frame),
+        xc_type,
+        is_element: true,
+        enabled: true,
+        visible: true,
+        ..Default::default()
+    };
+    let app = ictl_ax::Element {
+        object: Some(ictl_ax::ObjectRef { pid: 36, id: 0, is_app: true }),
+        frame: Some((0.0, 0.0, screen.width, screen.height)),
+        xc_type: 1,
+        is_element: true,
+        visible: true,
+        ..Default::default()
+    };
+    let els = [
+        app,
+        spring("Touch ID", 48, buttons[0]),
+        spring("Use Passcode", 9, buttons[1]),
+        spring("Cancel", 9, buttons[2]),
+    ];
+    ictl_ax::node::to_node(&els, &[], screen.width, screen.height, &std::collections::HashSet::new(), true)
+}
+
+/// A landscape iPad's lock screen showed the prompt in the panel's portrait coordinates, so the tap on "Use Passcode"
+/// landed beside the sheet and closed it: the keypad never came up and auto-unlock gave up (iPad Air, iPadOS 27.2.1)
+#[test]
+fn use_passcode_is_found_where_it_is_on_a_landscape_ipad() {
+    let screen = ScreenSize { width: 1373.0, height: 954.0 };
+    let prompt = [(433.5, 651.0, 21.5, 71.0), (490.0, 635.0, 32.0, 103.0), (572.5, 661.5, 32.0, 50.0)];
+    let at = |src: &elements::Source| elements::use_passcode_button(&Tree::of(src, screen).elements);
+    let mut src = touch_id_prompt(screen, prompt);
+    let (x, y) = at(&src).expect("the button is in the tree");
+    assert!((x - 506).abs() <= 1 && (y - 686).abs() <= 1, "unturned, it is where the panel has it: {x},{y}");
+    turn_springboard(&mut src, Rotation::TopToRight, screen);
+    let (x, y) = at(&src).expect("the button is in the tree");
+    assert!((x - 686).abs() <= 1 && (y - 506).abs() <= 1, "on the screen: {x},{y}");
+}
+
+/// Held upside down, the same prompt is the panel's portrait turned half a circle: the title above the buttons
+#[test]
+fn the_prompt_is_the_right_way_up_on_an_upside_down_ipad() {
+    let screen = ScreenSize { width: 954.0, height: 1373.0 };
+    let prompt = [(441.5, 750.5, 71.0, 21.5), (425.5, 683.5, 103.0, 32.0), (452.0, 517.0, 50.0, 32.0)];
+    let mut src = touch_id_prompt(screen, prompt);
+    turn_springboard(&mut src, Rotation::UpsideDown, screen);
+    let els = Tree::of(&src, screen).elements;
+    // the prompt as a whole is an Alert named after its title: look at the title's own text
+    let y = |label: &str| els.iter().find(|e| e.label == label && e.kind != "Alert").unwrap().center.1;
+    assert!(
+        y("Touch ID") < y("Use Passcode") && y("Use Passcode") < y("Cancel"),
+        "title, then Use Passcode, then Cancel"
+    );
+    let (x, y) = elements::use_passcode_button(&els).unwrap();
+    assert!((x - 477).abs() <= 1 && (y - 674).abs() <= 1, "{x},{y}");
+}
+
+/// What the screen shows is what `Rotation::to_portrait` takes back to the panel, in every direction; an upright
+/// iPad and the application element are left alone
+#[test]
+fn turning_springboard_is_the_inverse_of_to_portrait() {
+    let prompt = [(433.5, 651.0, 21.5, 71.0), (490.0, 635.0, 32.0, 103.0), (572.5, 661.5, 32.0, 50.0)];
+    for rot in [Rotation::TopToRight, Rotation::TopToLeft, Rotation::UpsideDown, Rotation::Portrait] {
+        let panel = ScreenSize { width: 954.0, height: 1373.0 };
+        let screen = rot.orient(panel);
+        let mut src = touch_id_prompt(screen, prompt);
+        turn_springboard(&mut src, rot, screen);
+        let root = &src.roots[0];
+        assert_eq!((root.frame.w, root.frame.h), (screen.width, screen.height), "{rot:?}: the application element");
+        let labels = ["Touch ID", "Use Passcode", "Cancel"];
+        for (label, was) in labels.into_iter().zip(prompt) {
+            // the prompt as a whole is an Alert named after its title: the title's own text is the StaticText
+            let node = src.nodes().find(|n| n.label == label && n.kind != "Alert").unwrap();
+            let f = node.frame;
+            let back = rot.to_portrait((f.x + f.w / 2.0, f.y + f.h / 2.0), panel);
+            let (cx, cy) = (was.0 + was.2 / 2.0, was.1 + was.3 / 2.0);
+            assert!((back.0 - cx).abs() < 1.0 && (back.1 - cy).abs() < 1.0, "{rot:?} {}: {back:?}", node.label);
+            // frames are in whole points; only a landscape direction swaps width and height
+            let (w, h) = if rot.is_landscape() { (was.3, was.2) } else { (was.2, was.3) };
+            assert!((f.w - w).abs() <= 1.0 && (f.h - h).abs() <= 1.0, "{rot:?} {label}: size {}x{}", f.w, f.h);
+        }
+    }
+}

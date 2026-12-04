@@ -145,11 +145,19 @@ impl Daemon {
             size.height
         );
         let web = self.web_processes(g, &s.app).await;
-        Ok((
-            ictl_ax::node::to_node(&s.app, &s.overlays, size.width, size.height, &web, s.springboard_front),
-            size,
-            s.app_pid,
-        ))
+        let mut source =
+            ictl_ax::node::to_node(&s.app, &s.overlays, size.width, size.height, &web, s.springboard_front);
+        // On an iPad that isn't held upright, SpringBoard (home screen, lock screen, Touch ID prompt) gives its
+        // elements in the panel's own portrait coordinates, while the app element and every other app give screen
+        // coordinates. The flat native tree has no Window for `Tree::of` to see that from, so turn the frames to the
+        // screen here: the two landscape directions as `Rotation::tree_rect` does for WDA, and upside-down.
+        if g.info.as_ref().is_some_and(|i| i.product_type.starts_with("iPad"))
+            && self.bundle_of_pid(g, s.app_pid).await.is_ok_and(|b| b == "com.apple.springboard")
+            && let Some(rot) = self.native_rotation(g).await
+        {
+            turn_springboard(&mut source, rot, size);
+        }
+        Ok((source, size, s.app_pid))
     }
 
     /// Which of the processes in a read are WebKit's web content (a page's elements, listed without a host): from
@@ -546,4 +554,26 @@ fn unlocked_springboard(tree: &Tree) -> bool {
 /// one). Not [`ictl_device::DeviceError::AxUnanswered`]: that is the accessibility daemon, restarted instead
 pub(super) fn tunnel_timed_out<T>(r: &ictl_device::Result<T>) -> bool {
     matches!(r, Err(ictl_device::DeviceError::Timeout(_)))
+}
+
+/// SpringBoard's tree on an iPad turned `rot` (its elements in the panel's portrait coordinates) put in screen
+/// coordinates. The application element is already in them, and so are other apps' trees.
+pub(super) fn turn_springboard(source: &mut elements::Source, rot: Rotation, screen: ScreenSize) {
+    fn turn(n: &mut ictl_ui::Node, rot: Rotation, screen: ScreenSize) {
+        let r = n.frame;
+        n.frame = match rot {
+            Rotation::TopToLeft => ictl_ui::Rect { x: r.y, y: screen.height - r.x - r.w, w: r.h, h: r.w },
+            Rotation::TopToRight => ictl_ui::Rect { x: screen.width - r.y - r.h, y: r.x, w: r.h, h: r.w },
+            Rotation::UpsideDown => ictl_ui::Rect { x: screen.width - r.x - r.w, y: screen.height - r.y - r.h, ..r },
+            Rotation::Portrait => r,
+        };
+        for c in &mut n.children {
+            turn(c, rot, screen);
+        }
+    }
+    for root in &mut source.roots {
+        for child in &mut root.children {
+            turn(child, rot, screen);
+        }
+    }
 }

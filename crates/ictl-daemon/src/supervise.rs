@@ -59,6 +59,10 @@ impl Daemon {
         let g = &mut *guard;
         self.maybe_block_identity(g).await;
 
+        // the lockdown connections kept for the lock and orientation queries, when not used for a while
+        if let Some(d) = &g.device {
+            d.close_idle_queries();
+        }
         if g.tunnel.as_ref().is_some_and(Tunnel::hid_open)
             && g.screen_viewers == 0
             && g.hid_used.is_none_or(|t| t.elapsed() >= HID_IDLE)

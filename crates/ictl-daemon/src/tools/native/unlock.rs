@@ -65,6 +65,9 @@ async fn read_lock_screen(d: &Daemon, g: &mut Inner) -> crate::error::Result<(el
                 "lock screen read {:.0} ms after closing HID, elements shown: {shown}",
                 t0.elapsed().as_secs_f64() * 1000.0
             );
+            // the next touch reopens HID no sooner than the gap after this read, as it used to (the read can take
+            // from 0.1 to 3 s)
+            g.hid_closed_at = Some(Instant::now());
             return Ok(read);
         }
         tokio::time::sleep(Duration::from_millis(150)).await;

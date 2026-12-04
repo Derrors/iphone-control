@@ -18,6 +18,7 @@ pub mod ddi;
 pub mod discovery;
 mod endpoint;
 pub mod hid;
+mod kept;
 mod media;
 mod models;
 pub mod oslog;
@@ -42,7 +43,7 @@ use idevice::{
     mobile_image_mounter::ImageMounter,
     provider::{IdeviceProvider, UsbmuxdProvider},
     rsd::RsdHandshake,
-    springboardservices::{InterfaceOrientation, SpringBoardServicesClient},
+    springboardservices::InterfaceOrientation,
     tcp::handle::AdapterHandle,
     usbmuxd::Connection,
 };
@@ -288,6 +289,8 @@ fn ioreg_has_ios_device(out: &str) -> bool {
 struct Transport {
     mux: UsbmuxdProvider,
     pairing: Option<idevice::pairing_file::PairingFile>,
+    /// Lockdown connections kept for the queries made before every touch ([`kept`]); shared by clones
+    kept: Arc<std::sync::Mutex<kept::Kept>>,
 }
 
 /// Without the pairing record: its `Debug` prints the private keys
@@ -385,7 +388,11 @@ impl Device {
             network_session: Default::default(),
             label: LABEL.into(),
         };
-        Self { udid: dev.udid.clone(), provider: Arc::new(Transport { mux: provider, pairing }), link: dev.link }
+        Self {
+            udid: dev.udid.clone(),
+            provider: Arc::new(Transport { mux: provider, pairing, kept: Default::default() }),
+            link: dev.link,
+        }
     }
 
     /// Lockdown's heartbeat to the phone, on a connection of its own ([`discovery`])
@@ -580,15 +587,6 @@ impl Device {
     pub async fn installed_profiles(&self) -> Result<Vec<Vec<u8>>> {
         limit(ictl_l10n::text!("读描述文件", "read provisioning profiles"), QUERY, async {
             Ok(MisagentClient::connect(&*self.provider).await?.copy_all().await?)
-        })
-        .await
-    }
-
-    /// SpringBoard reports the four interface orientations separately, even when WDA lacks /rotation.
-    pub async fn interface_rotation(&self) -> Result<Option<Rotation>> {
-        limit(ictl_l10n::text!("读界面方向", "read interface orientation"), Duration::from_secs(2), async {
-            let mut springboard = SpringBoardServicesClient::connect(&*self.provider).await?;
-            Ok(rotation_from_interface(springboard.get_interface_orientation().await?))
         })
         .await
     }

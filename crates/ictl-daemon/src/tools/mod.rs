@@ -238,6 +238,11 @@ impl Daemon {
             .map_err(|e| ictl_l10n::trf!("HID 后备路线不可用：{e}", "HID fallback unavailable: {e}"))?
             .hid_open();
         if !was_open {
+            if let Some(left) = crate::core::hid_reopen_in(g.hid_closed_at.map(|t| t.elapsed())) {
+                tracing::debug!("waiting {} ms before reopening HID", left.as_millis());
+                tokio::time::sleep(left).await;
+            }
+            g.hid_closed_at = None;
             // Media can already be running when opening the HID clients fails. Keep the marker
             // through failures and daemon exits until the phone acknowledges a stop.
             let udid = g.hid_orphans.keys().find(|u| u.eq_ignore_ascii_case(&device.udid)).unwrap_or(&device.udid);

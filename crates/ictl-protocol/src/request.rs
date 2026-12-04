@@ -303,6 +303,9 @@ pub enum Request {
     /// 改为控制另一台设备：`device` 是 UDID、设备名或 `auto`（取消选定，改回自动选）
     SelectDevice {
         device: String,
+        /// 发起方（`cli` / `mcp` / `viewer`），仅用于守护进程事件日志；旧客户端不带，旧守护进程忽略
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
     },
     /// Developer tools: the phone's unified log. `process` is an app (name or bundle ID) or a process name, empty for
     /// all; `grep` matches message or subsystem; only lines from the last `since_secs` seconds

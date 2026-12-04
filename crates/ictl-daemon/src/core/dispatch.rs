@@ -298,12 +298,12 @@ impl Daemon {
                 return text(self.pin_current(udid, expect_token).await);
             }
             Lane::Select => {
-                let Request::SelectDevice { device } = &req else { unreachable!("lane") };
+                let Request::SelectDevice { device, source } = &req else { unreachable!("lane") };
                 let controlled = self.inner.lock().await.device.as_ref().map(|d| d.udid.clone());
                 if let Err(r) = admit(&req, queued_at, &ctx, controlled.as_deref()) {
                     return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
                 }
-                return text(self.select(device, &mut ctx.gone).await);
+                return text(self.select_from(device, source.as_deref(), ctx.peer, &mut ctx.gone).await);
             }
             // 重签自己分段持锁：签名、安装要几十秒，期间不挡住别的请求
             Lane::Resign => {

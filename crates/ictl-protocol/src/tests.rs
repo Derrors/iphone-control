@@ -259,3 +259,16 @@ fn screenshot_max_age_is_omitted_when_zero_and_roundtrips() {
     assert!(wire.contains(r#""max_age_ms":1500"#), "{wire}");
     assert_eq!(serde_json::from_str::<Request>(&wire).unwrap(), cached);
 }
+
+#[test]
+fn select_device_source_is_optional_on_the_wire() {
+    let legacy = Request::SelectDevice { device: "auto".into(), source: None };
+    let wire = serde_json::to_string(&legacy).unwrap();
+    assert_eq!(wire, r#"{"op":"select_device","device":"auto"}"#);
+    assert_eq!(serde_json::from_str::<Request>(&wire).unwrap(), legacy);
+
+    let sourced = Request::SelectDevice { device: "00008130-AAAA".into(), source: Some("cli".into()) };
+    let wire = serde_json::to_string(&sourced).unwrap();
+    assert_eq!(wire, r#"{"op":"select_device","device":"00008130-AAAA","source":"cli"}"#);
+    assert_eq!(serde_json::from_str::<Request>(&wire).unwrap(), sourced);
+}

@@ -42,7 +42,7 @@ fn message(r: Result<(Admission, bool), Response>) -> String {
 async fn without_a_task_everything_goes_as_before() {
     let ts = tasks();
     assert!(matches!(admit(&ts, &tap(), None).await, Ok((Admission::Free, false))));
-    let select = Request::SelectDevice { device: "auto".into() };
+    let select = Request::SelectDevice { device: "auto".into(), source: None };
     assert!(matches!(admit(&ts, &select, None).await, Ok((Admission::Free, _))));
 }
 
@@ -70,7 +70,7 @@ async fn others_may_look_but_not_act_until_the_user_takes_over() {
     assert!(admit(&ts, &up, None).await.is_ok(), "a finger that was down can always be lifted");
     let prepare = Request::Touch { phase: TouchPhase::Prepare, x: 0.0, y: 0.0 };
     assert!(matches!(admit(&ts, &prepare, None).await, Ok((Admission::Free, _))), "getting ready touches nothing");
-    let select = Request::SelectDevice { device: "auto".into() };
+    let select = Request::SelectDevice { device: "auto".into(), source: None };
     assert!(admit(&ts, &select, None).await.is_err());
 
     t.control("takeover", None, false, None, None).unwrap();
@@ -86,7 +86,7 @@ async fn the_task_goes_to_its_own_device() {
     let r = ts.admit(&tap(), Some(&t.token), &mut udid, &mut None).await;
     assert!(matches!(r, Ok((Admission::Actor(_), false))));
     assert_eq!(udid.as_deref(), Some(PHONE));
-    let select = Request::SelectDevice { device: "auto".into() };
+    let select = Request::SelectDevice { device: "auto".into(), source: None };
     assert!(admit(&ts, &select, Some(&t.token)).await.is_err());
 }
 

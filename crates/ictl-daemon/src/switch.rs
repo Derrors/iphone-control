@@ -59,7 +59,20 @@ async fn lock_or_gone<'a, T>(
 impl Daemon {
     /// `select <device>` or `select auto`: what to tell the caller
     /// `gone`: the caller going away, checked while waiting and before anything is written
+    #[cfg(test)]
     pub(crate) async fn select(&self, query: &str, gone: &mut Gone) -> Result<String> {
+        self.select_from(query, None, None, gone).await
+    }
+
+    /// `select <device>` or `select auto`, with optional caller `source` (`cli` / `mcp` / `viewer`) and peer PID for
+    /// event logging. Supports selecting a known/paired offline device by UDID so the daemon takes over once online.
+    pub(crate) async fn select_from(
+        &self,
+        query: &str,
+        source: Option<&str>,
+        peer: Option<u32>,
+        gone: &mut Gone,
+    ) -> Result<String> {
         let _latch = lock_or_gone(&self.select_latch, gone).await?;
         // checked again under the latch: the task check before it was made without
         if let Some(why) = self.tasks.switch_refused() {
@@ -71,16 +84,46 @@ impl Daemon {
         if let Ok(d) = ictl_device::list_endpoints().await {
             self.note_connected(&mut g, d).await;
         }
+        let origin = select_origin(source, peer);
         let q = query.trim();
         if q.eq_ignore_ascii_case("auto") || q == ictl_l10n::tr!("自动", "automatic") {
             // gone while the devices were listed: the selection stays as it is
             if left(gone) {
                 return Err(cancelled());
             }
-            return self.select_auto(&mut g).await;
+            return self.select_auto(&mut g, &origin).await;
         }
         let infos = self.connected_infos(&g);
-        let target = infos[resolve_device(&infos, q)?].clone();
+        let (target, was_online) = match resolve_device(&infos, q) {
+            Ok(i) => (infos[i].clone(), true),
+            Err(online_err) => {
+                if let Some(info) = self.resolve_known_offline_local(&g, q) {
+                    (info, false)
+                } else {
+                    #[cfg(not(test))]
+                    let paired = if looks_like_udid(q) {
+                        drop(g);
+                        let ok = ictl_device::discovery::has_pairing_record(q).await;
+                        g = lock_or_gone(&self.inner, gone).await?;
+                        ok
+                    } else {
+                        false
+                    };
+                    #[cfg(test)]
+                    let paired = false;
+                    if paired {
+                        let infos = self.connected_infos(&g);
+                        if let Ok(i) = resolve_device(&infos, q) {
+                            (infos[i].clone(), true)
+                        } else {
+                            (ictl_device::DeviceInfo { udid: q.to_owned(), ..Default::default() }, false)
+                        }
+                    } else {
+                        return Err(online_err.into());
+                    }
+                }
+            }
+        };
         if let Some(u) = &self.cfg.udid
             && !u.eq_ignore_ascii_case(&target.udid)
         {
@@ -99,16 +142,39 @@ impl Daemon {
         }
         self.may_take(&target.udid)?;
         let label = device_label(&target);
-        let same = g.lease.as_ref().is_some_and(|l| l.is_for(&target.udid))
-            || g.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&target.udid));
-        if same {
+        let same_online = was_online
+            && (g.lease.as_ref().is_some_and(|l| l.is_for(&target.udid))
+                || g.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&target.udid)));
+        if same_online {
+            if left(gone) {
+                return Err(cancelled());
+            }
+            let was_pinned = g.persisted.selected_udid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&target.udid));
+            self.persist_selection(&mut g, &target.udid)?;
+            if !was_pinned {
+                let target_log = ictl_l10n::in_own_lang(|| device_label(&target));
+                self.log.log(&ictl_l10n::log_trf!(
+                    "固定控制设备：{target_log}（来源：{origin}）",
+                    "Pinned device: {target_log} (via {origin})"
+                ));
+            }
+            return Ok(ictl_l10n::trf!(
+                "已经在控制 {label},之后固定控制这台",
+                "Already controlling {label}; it stays selected from now on"
+            ));
+        }
+        let same_offline = !was_online
+            && g.device.is_none()
+            && g.persisted.selected_udid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&target.udid));
+        if same_offline {
             if left(gone) {
                 return Err(cancelled());
             }
             self.persist_selection(&mut g, &target.udid)?;
+            self.sync_discovery(&g);
             return Ok(ictl_l10n::trf!(
-                "已经在控制 {label},之后固定控制这台",
-                "Already controlling {label}; it stays selected from now on"
+                "已经选定 {label}（当前离线），之后固定控制这台；设备上线后会自动接管",
+                "Already selected {label} (currently offline); it stays selected from now on and will take over once online"
             ));
         }
         if let Some(by) = self.controlled_elsewhere(&g, &target.udid) {
@@ -119,26 +185,26 @@ impl Daemon {
         drop(g);
         let lease = self.claim_for_switch(&target.udid, holder, &label).await?;
         let g = lock_or_gone(&self.inner, gone).await?;
-        if !g.connected.iter().any(|d| d.udid.eq_ignore_ascii_case(&target.udid)) {
+        if was_online && !g.connected.iter().any(|d| d.udid.eq_ignore_ascii_case(&target.udid)) {
             return Err(ictl_l10n::tr!("设备刚刚断开了", "the device just disconnected").into());
         }
+        let from_log = ictl_l10n::in_own_lang(|| current_device_label(&g));
         let g = if g.device.is_some() { self.drain_old(g).await? } else { g };
         let mut g = g;
         // 7. the caller still there, the registry again, then the selection on disk: otherwise back to the old device
         //    (prepared again by the next round, its lease still held)
-        let mut commit = || {
+        let mut commit = || -> Result<Option<ictl_device::Endpoint>> {
             if left(gone) {
                 return Err(cancelled());
             }
             self.may_take(&target.udid)?;
             // A USB replug or wireless revocation can replace the endpoint while we are draining.
-            let seen = g
-                .connected
-                .iter()
-                .find(|d| d.udid.eq_ignore_ascii_case(&target.udid))
-                .cloned()
-                .ok_or(ictl_l10n::tr!("设备刚刚断开了", "the device just disconnected"))?;
-            self.persist_selection(&mut g, &seen.udid)?;
+            let seen = g.connected.iter().find(|d| d.udid.eq_ignore_ascii_case(&target.udid)).cloned();
+            if was_online && seen.is_none() {
+                return Err(ictl_l10n::tr!("设备刚刚断开了", "the device just disconnected").into());
+            }
+            let udid = seen.as_ref().map_or(target.udid.as_str(), |s| s.udid.as_str());
+            self.persist_selection(&mut g, udid)?;
             Ok(seen)
         };
         let seen = match commit() {
@@ -152,12 +218,42 @@ impl Daemon {
         // 8. the old lease goes with the new one taken; the snapshot says the new device before anything is let in
         //    again (a task opened, or a stream, right after this answer goes by it)
         self.took(&mut g, lease);
-        self.online(&mut g, &seen, None).await;
-        self.maybe_block_identity(&mut g).await;
-        self.describe_lease(&mut g);
-        self.publish(&g);
-        self.gate.reopen();
-        Ok(self.switched(&g, &target, &label))
+        let target_log = ictl_l10n::in_own_lang(|| device_label(&target));
+        if let Some(seen) = seen {
+            self.log.log(&ictl_l10n::log_trf!(
+                "切换设备：{from_log} → {target_log}（来源：{origin}）",
+                "Switched device: {from_log} -> {target_log} (via {origin})"
+            ));
+            self.online(&mut g, &seen, None).await;
+            self.maybe_block_identity(&mut g).await;
+            self.describe_lease(&mut g);
+            self.publish(&g);
+            self.gate.reopen();
+            Ok(self.switched(&g, &target, &label))
+        } else {
+            self.log.log(&ictl_l10n::log_trf!(
+                "切换设备（离线预选）：{from_log} → {target_log}（来源：{origin}）",
+                "Switched device (offline): {from_log} -> {target_log} (via {origin})"
+            ));
+            g.device = None;
+            g.info = None;
+            g.handoff = None;
+            g.missing = None;
+            g.offline_wifi = g.persisted.wifi_enabled(&target.udid) && !g.persisted.wifi_is_blocked(&target.udid);
+            g.offline_since = Some(Instant::now());
+            g.offline_target = (!target.name.is_empty() || !target.product_type.is_empty())
+                .then(|| ictl_l10n::in_own_lang(|| crate::notify::Target::of(Some(&target))));
+            self.set_state(&mut g, crate::machine::DeviceState::Absent);
+            self.sync_discovery(&g);
+            self.describe_lease(&mut g);
+            self.publish(&g);
+            self.gate.reopen();
+            self.wake.notify_one();
+            Ok(ictl_l10n::trf!(
+                "已预选 {label}（当前离线），之后固定控制这台；设备上线后会自动接管，先用 iphone-control status 或 iphone_status 确认就绪",
+                "Selected {label} (currently offline); it stays selected from now on. It will take over automatically once online; check readiness with iphone-control status or iphone_status"
+            ))
+        }
     }
 
     /// The token a selection compare-and-set is made against ([`crate::protocol::Request::PinCurrent`]): this start's
@@ -206,8 +302,32 @@ impl Daemon {
         Ok(self.selection_token())
     }
 
+    /// Resolves an offline query by exact (case-insensitive) UDID match against devices already known to this daemon
+    /// (`g.infos`, `state.json`, or a saved per-device passcode file). Never matches device names or unknown strings.
+    fn resolve_known_offline_local(&self, g: &Inner, q: &str) -> Option<ictl_device::DeviceInfo> {
+        let q = q.trim();
+        if q.is_empty() {
+            return None;
+        }
+        if let Some((udid, entry)) = g.infos.iter().find(|(k, _)| k.eq_ignore_ascii_case(q)) {
+            return Some(
+                entry
+                    .value
+                    .clone()
+                    .unwrap_or_else(|| ictl_device::DeviceInfo { udid: udid.clone(), ..Default::default() }),
+            );
+        }
+        if let Some(udid) = g.persisted.known_udid(q) {
+            return Some(ictl_device::DeviceInfo { udid, ..Default::default() });
+        }
+        if ictl_device::discovery::is_valid_udid(q) && self.cfg.passcode_file_for(q).is_file() {
+            return Some(ictl_device::DeviceInfo { udid: q.to_owned(), ..Default::default() });
+        }
+        None
+    }
+
     /// `select auto`, which a default instance sharing the host with named ones doesn't have
-    async fn select_auto(&self, g: &mut Inner) -> Result<String> {
+    async fn select_auto(&self, g: &mut Inner, origin: &str) -> Result<String> {
         if let Some(u) = &self.cfg.udid {
             return Err(ictl_l10n::trf!(
                 "IPHONE_UDID 固定为 {u};要改回自动选,先从 ~/.config/iphone-control/env 里删掉它,再重启守护进程",
@@ -226,6 +346,10 @@ impl Daemon {
             g.persisted.selected_udid = before;
             return Err(not_saved(&e).into());
         }
+        self.log.log(&ictl_l10n::log_trf!(
+            "切回自动选设备（来源：{origin}）",
+            "Switched to automatic device selection (via {origin})"
+        ));
         if g.missing.is_some() {
             self.offline(g).await;
             g.missing = None;
@@ -445,6 +569,32 @@ fn not_saved(e: &std::io::Error) -> String {
     )
 }
 
+#[cfg(not(test))]
+fn looks_like_udid(q: &str) -> bool {
+    ictl_device::discovery::is_valid_udid(q) && q.len() >= 16 && q.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+}
+
+fn select_origin(source: Option<&str>, peer: Option<u32>) -> String {
+    match (source.map(str::trim).filter(|s| !s.is_empty()), peer) {
+        (Some(src), Some(pid)) => format!("{src} pid {pid}"),
+        (Some(src), None) => src.to_owned(),
+        (None, Some(pid)) => format!("pid {pid}"),
+        (None, None) => ictl_l10n::log_tr!("未知来源", "unknown caller").into(),
+    }
+}
+
+fn current_device_label(g: &Inner) -> String {
+    if let Some(info) = g.info.as_ref().filter(|_| g.device.is_some()) {
+        device_label(info)
+    } else if let Some(dev) = &g.device {
+        dev.udid.clone()
+    } else if let Some(sel) = &g.persisted.selected_udid {
+        sel.clone()
+    } else {
+        ictl_l10n::tr!("无", "none").into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -579,7 +729,7 @@ mod tests {
             since: std::time::Instant::now(),
             was_ready: true,
         });
-        d.select_auto(&mut g).await.unwrap();
+        d.select_auto(&mut g, "test").await.unwrap();
         assert!(g.missing.is_none() && g.device.is_none() && d.controlled_udid().is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -992,6 +1142,100 @@ mod tests {
             assert!(s.no_switch && s.no_auto);
             let e = d.select(B, &mut None).await.unwrap_err().to_string();
             assert!(e.contains(&d.cfg.registry.display().to_string()), "refused, saying why: {e}");
+            std::fs::remove_dir_all(dir).unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn offline_select_pins_known_device_and_logs_caller_source() {
+        local(async {
+            let (d, dir) = controlling_a("offline-select-known").await;
+            std::fs::create_dir_all(d.cfg.logs()).unwrap();
+            {
+                let mut g = d.inner.lock().await;
+                // Only A is currently connected; B is offline but known via Wi-Fi enrollment
+                g.connected = vec![usb(A, 1)];
+                g.persisted.set_wifi(B, true);
+            }
+            // Unknown offline string or typo is still refused
+            assert!(d.select_from("00008130-UNKNOWN", Some("cli"), Some(4242), &mut None).await.is_err());
+            assert!(d.select_from("no-such-phone", Some("cli"), Some(4242), &mut None).await.is_err());
+            assert_eq!(d.inner.lock().await.device.as_ref().unwrap().udid, A);
+
+            // Known offline UDID (case-insensitive) switches cleanly, drops A, takes B's lease, and persists B
+            let said = d.select_from(&B.to_ascii_lowercase(), Some("cli"), Some(4242), &mut None).await.unwrap();
+            assert!(said.contains(B), "{said}");
+            {
+                let g = d.inner.lock().await;
+                assert!(g.device.is_none(), "old online device must be released");
+                assert_eq!(g.state, crate::machine::DeviceState::Absent);
+                assert!(g.offline_wifi, "Wi-Fi enrolled offline device reports Wi-Fi sleep state");
+                assert_eq!(g.persisted.selected_udid.as_deref(), Some(B));
+                assert!(g.lease.as_ref().is_some_and(|l| l.is_for(B)), "lease held for offline target");
+            }
+            assert!(free(&d, A), "old device lease released");
+            assert!(!free(&d, B), "new offline target lease held");
+
+            // Selecting the same offline UDID again succeeds idempotently
+            let again = d.select_from(B, Some("mcp"), Some(5151), &mut None).await.unwrap();
+            assert!(again.contains(B), "{again}");
+
+            // Event log records the switch with caller source and peer PID
+            let events = d.log.tail(20).join("\n");
+            assert!(events.contains("cli pid 4242") && events.contains(B), "{events}");
+
+            // select auto also logs caller source and peer PID
+            let auto_msg = d.select_from("auto", Some("viewer"), Some(6161), &mut None).await.unwrap();
+            assert!(!auto_msg.is_empty());
+            let events = d.log.tail(20).join("\n");
+            assert!(events.contains("viewer pid 6161"), "{events}");
+            std::fs::remove_dir_all(dir).unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn offline_select_still_respects_named_instance_reservation_and_remote_lease() {
+        local(async {
+            let dir = std::env::temp_dir().join(format!("ictl-offline-select-guards-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut cfg = crate::Config::from_env(&dir);
+            cfg.registry = dir.join("instances");
+            let d = Daemon::new(cfg);
+            {
+                let mut g = d.inner.lock().await;
+                // Only A is currently connected; B is offline but known via Wi-Fi enrollment
+                g.connected = vec![usb(A, 1)];
+                let Claim::Got(l) = try_claim(&d.cfg.devices_dir(), A, d.holder(&g)).unwrap() else { panic!("free") };
+                d.took(&mut g, l);
+                g.device = Some(Device::from_endpoint(&usb(A, 1)));
+                g.persisted.set_wifi(B, true);
+            }
+            // Held by another instance -> refused even while offline
+            let _held = try_claim(&d.cfg.devices_dir(), B, Holder::instance("other")).unwrap();
+            let err = d.select_from(B, Some("mcp"), None, &mut None).await.unwrap_err().to_string();
+            assert!(err.contains("other"), "{err}");
+            assert_eq!(d.inner.lock().await.device.as_ref().unwrap().udid, A, "old device kept on refusal");
+            drop(_held);
+
+            // Reserved in registry by a named instance -> default instance refuses even while offline
+            std::fs::create_dir_all(&d.cfg.registry).unwrap();
+            let reg = crate::instance::Registered {
+                name: "ipad".into(),
+                managed: crate::instance::Managed {
+                    socket: dir.join("ipad.sock"),
+                    data_dir: dir.join("instances/ipad"),
+                    udid: B.into(),
+                    port: 8203,
+                    id: "1111".into(),
+                },
+                settings: Vec::new(),
+            };
+            std::fs::write(d.cfg.registry.join("ipad.env"), crate::instance::render(&reg).unwrap()).unwrap();
+            let err = d.select_from(B, Some("cli"), Some(99), &mut None).await.unwrap_err().to_string();
+            assert!(err.contains("ipad"), "{err}");
+            assert_eq!(d.inner.lock().await.device.as_ref().unwrap().udid, A);
             std::fs::remove_dir_all(dir).unwrap();
         })
         .await;

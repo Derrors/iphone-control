@@ -247,3 +247,15 @@ fn steering_leaves_the_other_task_requests_as_they_were() {
         r#"{"op":"task_step_done","step":3,"ok":true,"ms":1,"text":"x"}"#
     );
 }
+
+#[test]
+fn screenshot_max_age_is_omitted_when_zero_and_roundtrips() {
+    let fresh = Request::Screenshot { region: None, max_age_ms: 0 };
+    let wire = serde_json::to_string(&fresh).unwrap();
+    assert_eq!(wire, r#"{"op":"screenshot","region":null}"#, "zero max_age_ms stays wire-identical for older daemons");
+    assert_eq!(serde_json::from_str::<Request>(&wire).unwrap(), fresh);
+    let cached = Request::Screenshot { region: Some((0.0, 10.0, 100.0, 200.0)), max_age_ms: 1500 };
+    let wire = serde_json::to_string(&cached).unwrap();
+    assert!(wire.contains(r#""max_age_ms":1500"#), "{wire}");
+    assert_eq!(serde_json::from_str::<Request>(&wire).unwrap(), cached);
+}

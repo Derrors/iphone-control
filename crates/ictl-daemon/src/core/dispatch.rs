@@ -510,6 +510,7 @@ impl Daemon {
                         {
                             g.dev.apps.clear();
                             g.elements_cache = None;
+                            g.screenshot_cache = None;
                             g.swiped_tree = None;
                             g.swiped_snap = None;
                         }
@@ -607,11 +608,13 @@ impl Daemon {
                 // be found settled on the screen before the tap); a swipe sets it again as it ends
                 g.swiped_tree = None;
                 g.swiped_snap = None;
+                g.screenshot_cache = None;
             }
             // boxed, like the request in `handle`: two of its large state machine on the stack overflowed a test thread
             let r = Box::pin(self.dispatch(g, req, view, ctx.watched, &mut may_continue)).await;
             if acted {
                 g.dev.seen = Default::default();
+                g.screenshot_cache = None;
                 *self.last_action.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
             }
             r
@@ -656,8 +659,9 @@ impl Daemon {
                 Err("screen_stream is a streaming request: open it with open_screen_stream".into())
             }
             Request::MjpegStream => Err("mjpeg_stream is a streaming request: open it with open_mjpeg_stream".into()),
-            Request::Screenshot { region } => {
-                let r = self.screenshot(g, region).await.unwrap_or_else(Response::error);
+            Request::Screenshot { region, max_age_ms } => {
+                let r =
+                    self.screenshot(g, region, Duration::from_millis(max_age_ms)).await.unwrap_or_else(Response::error);
                 return with_unlock_note(r, g.dev.unlocked.take());
             }
             Request::ListElements { filter, limit, max_age_ms, keep_locked } => self

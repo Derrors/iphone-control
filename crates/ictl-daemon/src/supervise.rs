@@ -30,6 +30,8 @@ const ACTION_QUIET: Duration = Duration::from_secs(3);
 pub(crate) const HID_IDLE: Duration = Duration::from_secs(30);
 /// 原生控制：无障碍会话空闲这么久就关掉。开着时手机为我们开着无障碍运行时，每次界面变化都推一棵树；重开约 1 秒
 pub(crate) const AX_IDLE: Duration = Duration::from_secs(60);
+/// Cached raw PNGs from settle are only kept briefly for an immediately following `then=screenshot`
+const SCREENSHOT_CACHE_TTL: Duration = Duration::from_secs(5);
 /// 连续这么多轮列不出设备才当作离线
 const LIST_ERRORS_OFFLINE: u32 = 3;
 /// 开发者镜像连续挂载失败这么多次就清缓存重新下载
@@ -62,6 +64,9 @@ impl Daemon {
         // the lockdown connections kept for the lock and orientation queries, when not used for a while
         if let Some(d) = &g.device {
             d.close_idle_queries();
+        }
+        if g.screenshot_cache.as_ref().is_some_and(|s| s.at.elapsed() >= SCREENSHOT_CACHE_TTL) {
+            g.screenshot_cache = None;
         }
         if g.tunnel.as_ref().is_some_and(Tunnel::hid_open)
             && g.screen_viewers == 0
@@ -148,6 +153,7 @@ impl Daemon {
                             close_hid(g).await;
                             self.mjpeg_route.send_modify(|_| {});
                             g.elements_cache = None;
+                            g.screenshot_cache = None;
                             g.swiped_tree = None;
                             g.dev.seen = Default::default();
                         } else {

@@ -157,6 +157,17 @@ impl Daemon {
         Ok(msg + &change + &note)
     }
 
+    /// Captures one raw PNG, computes its motion-comparison thumbnail, and caches the raw PNG for an immediately
+    /// following `then=screenshot`
+    async fn capture_thumb(&self, g: &mut Inner) -> crate::error::Result<Vec<u8>> {
+        let (png, via) = self.raw_png(g).await?;
+        let captured_at = Instant::now();
+        let png = Arc::new(png);
+        let thumb = thumbnail(Arc::clone(&png)).await?;
+        g.screenshot_cache = Some(crate::core::CachedShot { at: captured_at, png, via });
+        Ok(thumb)
+    }
+
     /// 操作做完、界面稳定后，和操作前（[`PerDevice::before_action`](crate::core::PerDevice)）比有没有变化，
     /// 接在 settle 结果后面的说明。`tree`：稳定时读到的元素树（看画面判断稳定时为 None，用记下的画面指纹）。
     /// 操作前只截过图、没读过元素树时，补截一张图来比（约 0.3 秒）；操作前什么都没看过就不说
@@ -166,8 +177,7 @@ impl Daemon {
         if before.tree.as_ref().zip(tree).is_none()
             && before.thumb.is_some()
             && thumb.is_none()
-            && let Ok(png) = self.raw_png(g).await
-            && let Ok(t) = thumbnail(png).await
+            && let Ok(t) = self.capture_thumb(g).await
         {
             g.dev.seen.saw_thumb(t.clone());
             thumb = Some(t);
@@ -186,8 +196,7 @@ impl Daemon {
         let deadline = t0 + max;
         let mut prev: Option<Vec<u8>> = None;
         loop {
-            let png = self.raw_png(g).await?;
-            let cur = thumbnail(png).await?;
+            let cur = self.capture_thumb(g).await?;
             // 最后一帧就是操作后的画面：和操作前比（[`Self::change_note`]），也是下一个操作的「操作前」
             g.dev.seen.saw_thumb(cur.clone());
             if let Some(p) = &prev {
@@ -228,8 +237,7 @@ impl Daemon {
             if i > 0 {
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
-            let Ok(png) = self.raw_png(g).await else { return String::new() };
-            let Ok(t) = thumbnail(png).await else { return String::new() };
+            let Ok(t) = self.capture_thumb(g).await else { return String::new() };
             thumbs.push(t);
         }
         let m = imaging::thumb_motion(&thumbs[0], &thumbs[1]);

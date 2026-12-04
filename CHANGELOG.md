@@ -6,6 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+### Improvements
+
+- Actions with `then=screenshot` on games, maps and other visually settled screens now reuse the final settled frame instead of capturing a second full-screen screenshot.
+
 ### Fixes
 
 - On an iPad held in landscape or upside down, iOS 27 native control now reads the home screen, lock screen and Touch ID prompt in screen coordinates: auto-unlock works again and `iphone_tap_element` hits home-screen icons (#259).

@@ -129,7 +129,7 @@ pub fn to_request(name: &str, args: &Map<String, Value>) -> Result<Request, Stri
                     .into());
                 }
             };
-            Request::Screenshot { region }
+            Request::Screenshot { region, max_age_ms: 0 }
         }
         "iphone_list_elements" => Request::ListElements {
             filter: a.s_or("filter", "")?,

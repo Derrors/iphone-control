@@ -797,10 +797,13 @@ fn wrong_typed_parameters_are_errors_not_defaults() {
 
 #[test]
 fn screenshot_region_needs_all_four() {
-    assert_eq!(to_request("iphone_screenshot", &Map::new()).unwrap(), Request::Screenshot { region: None });
+    assert_eq!(
+        to_request("iphone_screenshot", &Map::new()).unwrap(),
+        Request::Screenshot { region: None, max_age_ms: 0 }
+    );
     assert_eq!(
         to_request("iphone_screenshot", &args(json!({"x": 0, "y": 55, "width": 430, "height": 40}))).unwrap(),
-        Request::Screenshot { region: Some((0.0, 55.0, 430.0, 40.0)) }
+        Request::Screenshot { region: Some((0.0, 55.0, 430.0, 40.0)), max_age_ms: 0 }
     );
     assert_eq!(
         ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
@@ -836,4 +839,64 @@ fn errors_become_tool_errors_with_text() {
     assert_eq!(sc["point_width"], 430.0);
     assert_eq!(sc["coordinate_scale"], 1.0);
     assert!(to_request("iphone_nope", &Map::new()).is_err());
+}
+
+#[tokio::test]
+async fn then_screenshot_reuses_settled_frame_only_when_settle_succeeded() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let socket = PathBuf::from(format!("/tmp/ictl-then-shot-cache-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let server = McpServer { socket: socket.clone(), task: false, lease: None };
+    let call = |arguments: Value| {
+        let req = CallToolRequestParams::new("iphone_tap").with_arguments(args(arguments));
+        let server = &server;
+        async move {
+            let CallToolResponse::Complete(result) = server.call_tool_inner(req).await.unwrap() else { panic!() };
+            result
+        }
+    };
+    let daemon = async {
+        let ready = || Response::text(json!({"device":{"udid":"A"},"endpoint_id":"usb:1"}).to_string());
+        let img = || Response::Image { jpeg_base64: "AAAA".into(), caption: "430x932".into(), geometry: None };
+        let steps = [
+            // 1. settle succeeds -> screenshot carries max_age_ms = THEN_SETTLE_MS
+            ("daemon", None, ready()),
+            ("tap", None, Response::text("Tapped")),
+            ("settle", None, Response::text("Picture still")),
+            ("screenshot", Some(THEN_SETTLE_MS), img()),
+            // 2. settle fails -> screenshot omits max_age_ms (0) so a fresh frame is fetched
+            ("daemon", None, ready()),
+            ("tap", None, Response::text("Tapped")),
+            ("settle", None, Response::error("settle failed")),
+            ("screenshot", Some(0), img()),
+        ];
+        for (op, expect_max_age, reply) in steps {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            if op == "daemon" {
+                assert_eq!(req["op"], "daemon");
+            } else {
+                assert_eq!(req["request"]["op"], op);
+                if let Some(expected) = expect_max_age {
+                    if expected == 0 {
+                        assert!(req["request"].get("max_age_ms").is_none(), "expected omitted max_age_ms: {req}");
+                    } else {
+                        assert_eq!(req["request"]["max_age_ms"], expected, "{req}");
+                    }
+                }
+            }
+            peer.write_all(format!("{}\n", json!(reply)).as_bytes()).await.unwrap();
+        }
+    };
+    let client = async {
+        let ok = call(json!({"x": 10, "y": 20, "then": "screenshot"})).await;
+        assert_ne!(ok.is_error, Some(true));
+        let after_fail = call(json!({"x": 10, "y": 20, "then": "screenshot"})).await;
+        assert_ne!(after_fail.is_error, Some(true));
+    };
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
+    std::fs::remove_file(socket).unwrap();
 }

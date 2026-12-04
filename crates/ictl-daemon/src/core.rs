@@ -324,6 +324,15 @@ impl<V> PidCache<V> {
 pub(crate) type Prepared =
     std::result::Result<(Option<String>, Option<(String, crate::detached::StoppedWda)>), (DeviceError, bool)>;
 
+/// The last raw PNG captured while waiting for the screen to settle ([`Inner::screenshot_cache`]):
+/// reused by a following `then=screenshot` within its `max_age_ms` window to avoid a second full-screen fetch
+#[derive(Clone)]
+pub(crate) struct CachedShot {
+    pub at: Instant,
+    pub png: Arc<Vec<u8>>,
+    pub via: &'static str,
+}
+
 /// A read taken as a swiped list stopped ([`Inner::swiped_tree`])
 pub(crate) struct Swiped<T> {
     pub at: Instant,
@@ -402,6 +411,8 @@ pub(crate) struct Inner {
     pub low_bandwidth_viewers: usize,
     /// 最近一次读到的元素树。只在调用方允许（max_age_ms）时复用；改变界面的操作做完就清掉
     pub elements_cache: Option<(Instant, ictl_ui::Tree)>,
+    /// 最近一次等稳定时拉回来的原始 PNG 截图。只在调用方允许（max_age_ms）时复用；操作开始或会话重置时清掉
+    pub screenshot_cache: Option<CachedShot>,
     /// 滑动等列表停下时最后读到的树（[`crate::tools`] 的 `settle` 拿来当比较的起点）
     pub swiped_tree: Option<Swiped<ictl_ui::Tree>>,
     /// The same under native control: the frontmost app's last read once the list stopped, without what SpringBoard
@@ -678,6 +689,7 @@ impl Daemon {
             screen_viewers: 0,
             low_bandwidth_viewers: 0,
             elements_cache: None,
+            screenshot_cache: None,
             swiped_tree: None,
             swiped_snap: None,
             dedup: Dedup::default(),
@@ -885,6 +897,7 @@ impl Daemon {
         g.dev.display = None;
         g.dev.display_verified_at = None;
         g.elements_cache = None;
+        g.screenshot_cache = None;
         g.swiped_tree = None;
         g.swiped_snap = None;
         drop_tunnel(g).await;
@@ -910,6 +923,7 @@ impl Daemon {
         g.dev.display = None;
         g.dev.display_verified_at = None;
         g.elements_cache = None;
+        g.screenshot_cache = None;
         g.swiped_tree = None;
         g.swiped_snap = None;
         drop_tunnel(g).await;

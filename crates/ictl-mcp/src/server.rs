@@ -289,11 +289,13 @@ impl McpServer {
                 }
             }
         } else {
+            let mut settled_ok = false;
             if settle {
                 match self.call_on(&Request::Settle { max_ms: opts.settle_ms }, target).await {
                     Response::Text { text: t, .. } => {
                         text += &format!("\n{t}");
                         readback["settle"] = "ok".into();
+                        settled_ok = true;
                     }
                     Response::Error { message, .. } => {
                         text += &ictl_l10n::trf!(
@@ -309,7 +311,9 @@ impl McpServer {
                 Then::Elements(filter) => {
                     Request::ListElements { filter, limit: THEN_LIMIT, max_age_ms: THEN_SETTLE_MS, keep_locked: false }
                 }
-                Then::Screenshot(region) => Request::Screenshot { region },
+                Then::Screenshot(region) => {
+                    Request::Screenshot { region, max_age_ms: if settled_ok { THEN_SETTLE_MS } else { 0 } }
+                }
                 Then::None => unreachable!(),
             };
             let screen = match self.call_on(&read, target).await {

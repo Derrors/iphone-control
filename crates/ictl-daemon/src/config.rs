@@ -52,6 +52,8 @@ pub struct Config {
     /// 0 表示不提醒
     pub offline_alert: Duration,
     pub wifi_handoff: Duration,
+    /// How long an idle HID session (screen media stream) stays open after the last touch (`IPHONE_CONTROL_HID_IDLE_SECS`)
+    pub hid_idle: Duration,
     /// Whether this daemon finds and keeps alive the Wi-Fi phones itself (`ICTL_WIFI_DISCOVERY`)
     pub own_wifi_discovery: bool,
     pub notify: NotifyConfig,
@@ -165,6 +167,16 @@ fn passcode_name(udid: &str) -> String {
     udid.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect()
 }
 
+const MIN_HID_IDLE_SECS: u64 = 10;
+const MAX_HID_IDLE_SECS: u64 = 3600;
+
+/// Parses `IPHONE_CONTROL_HID_IDLE_SECS`: defaults to [`crate::supervise::HID_IDLE`] when unset or invalid,
+/// and clamps to `10..=3600` seconds.
+pub(crate) fn parse_hid_idle_secs(v: Option<&str>) -> Duration {
+    v.and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or(crate::supervise::HID_IDLE, |n| Duration::from_secs(n.clamp(MIN_HID_IDLE_SECS, MAX_HID_IDLE_SECS)))
+}
+
 fn env_num<T: std::str::FromStr>(k: &str, default: T) -> T {
     env(k).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
@@ -208,6 +220,7 @@ impl Config {
             resign_check: Duration::from_secs(env_num(crate::protocol::env::RESIGN_CHECK_HOURS, 6u64) * 3600),
             session_check: Duration::from_secs(24 * 3600),
             wifi_handoff: Duration::from_secs(env_num(crate::protocol::env::WIFI_HANDOFF_SECS, 30u64)),
+            hid_idle: parse_hid_idle_secs(env(crate::protocol::env::HID_IDLE_SECS).as_deref()),
             // the daemon's own tests never browse the network nor hold a phone's heartbeat
             own_wifi_discovery: !cfg!(test) && own_wifi_discovery(env(crate::protocol::env::WIFI_DISCOVERY).as_deref()),
             offline_alert: Duration::from_secs(env_num(crate::protocol::env::OFFLINE_ALERT_MIN, 10u64) * 60),
@@ -631,6 +644,18 @@ mod tests {
         }
         cfg.write_passcode("A", "123456").unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hid_idle_secs_defaults_and_clamps() {
+        assert_eq!(parse_hid_idle_secs(None), crate::supervise::HID_IDLE);
+        assert_eq!(parse_hid_idle_secs(Some("")), crate::supervise::HID_IDLE);
+        assert_eq!(parse_hid_idle_secs(Some("not-a-number")), crate::supervise::HID_IDLE);
+        assert_eq!(parse_hid_idle_secs(Some(" 45 ")), Duration::from_secs(45));
+        assert_eq!(parse_hid_idle_secs(Some("30")), Duration::from_secs(30));
+        assert_eq!(parse_hid_idle_secs(Some("0")), Duration::from_secs(MIN_HID_IDLE_SECS));
+        assert_eq!(parse_hid_idle_secs(Some("5")), Duration::from_secs(MIN_HID_IDLE_SECS));
+        assert_eq!(parse_hid_idle_secs(Some("99999")), Duration::from_secs(MAX_HID_IDLE_SECS));
     }
 
     /// A passcode set again replaces the old one whole and stays private; the single passcode an older version

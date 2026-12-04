@@ -58,8 +58,9 @@ from run import Runner, connect
 
 results: list[bool] = []
 MISSING = "不存在的按钮xyz"
-# seconds without a touch before the daemon closes the HID session (crates/ictl-daemon/src/supervise.rs HID_IDLE)
-HID_IDLE = 30
+# seconds without a touch before the daemon closes the HID session (crates/ictl-daemon/src/supervise.rs HID_IDLE,
+# overridable via IPHONE_CONTROL_HID_IDLE_SECS)
+HID_IDLE = int(os.environ.get("IPHONE_CONTROL_HID_IDLE_SECS") or 120)
 AUTO_UNLOCK = dev.T("操作时会自动解锁", "actions unlock automatically")
 PINNED = dev.T("(选定)", "(selected)")
 
@@ -384,8 +385,8 @@ async def idle(p: Phone):
     for n in range(2):
         await p.home(c)
         await asyncio.sleep(2)
-        # the daemon closes the HID session after 30 s without a touch (supervise::HID_IDLE); not with the control
-        # page showing the screen, when this passes either way
+        # the daemon closes the HID session after HID_IDLE seconds without a touch (supervise::HID_IDLE /
+        # IPHONE_CONTROL_HID_IDLE_SECS); not with the control page showing the screen, when this passes either way
         await asyncio.sleep(HID_IDLE + 5)
         await p.home(c)
         await p.ok(c, "iphone_launch_app", {"app": dev.CLOCK})

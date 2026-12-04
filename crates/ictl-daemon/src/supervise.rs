@@ -25,13 +25,18 @@ const DISPLAY_SAMPLE_GRACE: Duration = Duration::from_secs(30);
 /// or swiping may well go on, and the measurement would sit in WDA's queue before their next gesture
 const ACTION_QUIET: Duration = Duration::from_secs(3);
 
-/// HID 会话空闲这么久就关掉。它持有屏幕媒体流，开着时 iOS 当作屏幕被远程查看：不会自动锁屏，
-/// 还会弹「viewed remotely」通知。重开约 0.5 秒
-pub(crate) const HID_IDLE: Duration = Duration::from_secs(30);
-/// 原生控制：无障碍会话空闲这么久就关掉。开着时手机为我们开着无障碍运行时，每次界面变化都推一棵树；重开约 1 秒
-pub(crate) const AX_IDLE: Duration = Duration::from_secs(60);
+/// HID 会话默认空闲这么久就关掉（可通过 `IPHONE_CONTROL_HID_IDLE_SECS` 调整）。它持有屏幕媒体流，开着时 iOS
+/// 当作屏幕被远程查看：不会自动锁屏，还会弹「viewed remotely」通知。30 秒会和 AI 看图思考间隔（40–80 秒）撞车，
+/// 几乎每步重开（约 0.5–1 秒）；默认 120 秒可覆盖常见思考间隔，操作结束后也能很快恢复自动锁屏
+pub(crate) const HID_IDLE: Duration = Duration::from_secs(120);
+/// 原生控制：无障碍会话空闲这么久就关掉（至少不短于 `hid_idle`）。开着时手机为我们开着无障碍运行时，重开约 1 秒
+pub(crate) const AX_IDLE: Duration = Duration::from_secs(180);
 /// Cached raw PNGs from settle are only kept briefly for an immediately following `then=screenshot`
 const SCREENSHOT_CACHE_TTL: Duration = Duration::from_secs(5);
+
+pub(crate) fn ax_idle_for(hid_idle: Duration) -> Duration {
+    AX_IDLE.max(hid_idle)
+}
 /// 连续这么多轮列不出设备才当作离线
 const LIST_ERRORS_OFFLINE: u32 = 3;
 /// 开发者镜像连续挂载失败这么多次就清缓存重新下载
@@ -70,7 +75,7 @@ impl Daemon {
         }
         if g.tunnel.as_ref().is_some_and(Tunnel::hid_open)
             && g.screen_viewers == 0
-            && g.hid_used.is_none_or(|t| t.elapsed() >= HID_IDLE)
+            && g.hid_used.is_none_or(|t| t.elapsed() >= self.cfg.hid_idle)
             && close_hid(g).await
         {
             tracing::info!(
@@ -81,7 +86,8 @@ impl Daemon {
                 )
             );
         }
-        if g.ax_used.is_none_or(|t| t.elapsed() >= AX_IDLE)
+        let ax_idle = ax_idle_for(self.cfg.hid_idle);
+        if g.ax_used.is_none_or(|t| t.elapsed() >= ax_idle)
             && let Some(t) = g.tunnel.as_mut().filter(|t| t.ax_open())
         {
             t.close_ax().await;
@@ -793,6 +799,14 @@ mod upkeep_tests {
         assert!(!daemon.can_auto_resign(&g));
         drop(g);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ax_idle_is_at_least_hid_idle() {
+        assert_eq!(HID_IDLE, Duration::from_secs(120));
+        assert_eq!(ax_idle_for(Duration::from_secs(30)), AX_IDLE);
+        assert_eq!(ax_idle_for(HID_IDLE), AX_IDLE);
+        assert_eq!(ax_idle_for(Duration::from_secs(300)), Duration::from_secs(300));
     }
 
     /// A `resign` failure inside `spawn_blocking` answers the caller in the request's language while recording the

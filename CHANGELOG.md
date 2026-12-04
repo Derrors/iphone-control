@@ -10,6 +10,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 - Actions with `then=screenshot` on games, maps and other visually settled screens now reuse the final settled frame instead of capturing a second full-screen screenshot.
 - On iOS 27 and later, consecutive taps and swipes in games, maps and other screens with few accessibility elements settle noticeably faster without reconnecting the accessibility service or re-walking the empty tree on every move.
+- Idle HID and accessibility sessions now stay open longer between AI turns (120 s and 180 s by default) to avoid repeatedly rebuilding the screen media stream; set `IPHONE_CONTROL_HID_IDLE_SECS` (10–3600) to adjust the HID idle timeout.
 
 ### Fixes
 

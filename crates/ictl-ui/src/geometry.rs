@@ -123,13 +123,22 @@ impl Rotation {
         }
     }
 
-    /// 竖屏坐标的 `r` 在屏幕上的位置（`s`：屏幕，横的）。只换算两个横屏方向，其余原样：
-    /// 顶边在左 (x, y) → (y, 屏幕高 - x)，顶边在右 (x, y) → (屏幕宽 - y, x)
+    /// 竖屏坐标的 `r` 在屏幕上的位置（`s`：屏幕，在这个方向下的尺寸）。四个方向都换算：
+    /// 顶边在左 (x, y) → (y, 屏幕高 - x)，顶边在右 (x, y) → (屏幕宽 - y, x)，倒过来 → (屏幕宽 - x, 屏幕高 - y)
+    pub fn screen_rect(self, r: Rect, s: ScreenSize) -> Rect {
+        match self {
+            Self::Portrait => r,
+            Self::UpsideDown => Rect { x: s.width - r.x - r.w, y: s.height - r.y - r.h, ..r },
+            Self::TopToLeft => Rect { x: r.y, y: s.height - r.x - r.w, w: r.h, h: r.w },
+            Self::TopToRight => Rect { x: s.width - r.y - r.h, y: r.x, w: r.h, h: r.w },
+        }
+    }
+
+    /// WDA 的元素树里的 `screen_rect`：只换算两个横屏方向，倒过来的原样（WDA 的树有意不换算）
     pub(super) fn tree_rect(self, r: Rect, s: ScreenSize) -> Rect {
         match self {
             Self::Portrait | Self::UpsideDown => r,
-            Self::TopToLeft => Rect { x: r.y, y: s.height - r.x - r.w, w: r.h, h: r.w },
-            Self::TopToRight => Rect { x: s.width - r.y - r.h, y: r.x, w: r.h, h: r.w },
+            Self::TopToLeft | Self::TopToRight => self.screen_rect(r, s),
         }
     }
 }

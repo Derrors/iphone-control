@@ -13,6 +13,9 @@ const REACT: Duration = Duration::from_millis(300);
 /// How often a wait for text to disappear asks lockdown whether the phone is locked (a new connection each time)
 const LOCK_ASK_EVERY: Duration = Duration::from_secs(1);
 
+/// How long a recorded rotation is taken as still right when SpringBoard's frames are turned
+const ROTATION_FRESH: Duration = Duration::from_secs(1);
+
 impl Daemon {
     /// One read of the screen through remoteAXService, as an element tree like WDA's `/source`: the frontmost app's
     /// tree as it is now and SpringBoard's elements over the app. Returns the tree, the screen (as turned now) and the
@@ -122,8 +125,21 @@ impl Daemon {
         g: &mut Inner,
         s: &ictl_device::ax::AxScreen,
     ) -> crate::error::Result<(elements::Source, ScreenSize, i64)> {
+        // On an iPad that isn't held upright, SpringBoard (home screen, lock screen, Touch ID prompt) gives its
+        // elements in the panel's own portrait coordinates, while the app element and every other app give screen
+        // coordinates. The flat native tree has no Window for `Tree::of` to see that from, so its frames are turned
+        // to the screen below. The rotation is read before the size: `screen()` below takes it from
+        // `last_rotation` when the app element has no frame. Only iPads were seen to do this; an iPhone that turns
+        // its home screen (the Max sizes) is left as it was, as not tested
         // the application element covers the screen: its frame is the screen in points, as turned now
         let root = s.app.first().and_then(|e| e.frame).map(|f| ScreenSize { width: f.2, height: f.3 });
+        let turned = root.filter(|r| r.width > 1.0 && r.height > 1.0).map(|r| r.width > r.height);
+        let springboard_turn =
+            if s.springboard_front && g.info.as_ref().is_some_and(|i| i.product_type.starts_with("iPad")) {
+                self.springboard_rotation(g, turned).await
+            } else {
+                None
+            };
         let size = match root.filter(|r| r.width > 1.0 && r.height > 1.0) {
             Some(r) => {
                 if let Some(udid) = g.device.as_ref().map(|d| d.udid.clone())
@@ -145,11 +161,12 @@ impl Daemon {
             size.height
         );
         let web = self.web_processes(g, &s.app).await;
-        Ok((
-            ictl_ax::node::to_node(&s.app, &s.overlays, size.width, size.height, &web, s.springboard_front),
-            size,
-            s.app_pid,
-        ))
+        let mut source =
+            ictl_ax::node::to_node(&s.app, &s.overlays, size.width, size.height, &web, s.springboard_front);
+        if let Some(rot) = springboard_turn {
+            turn_springboard(&mut source, rot, size);
+        }
+        Ok((source, size, s.app_pid))
     }
 
     /// Which of the processes in a read are WebKit's web content (a page's elements, listed without a host): from
@@ -273,6 +290,20 @@ impl Daemon {
     /// The interface's rotation, from SpringBoard (a lockdown service: no tunnel, no screenshot)
     pub(crate) async fn native_rotation(&self, g: &Inner) -> Option<Rotation> {
         Box::pin(g.device.as_ref()?.interface_rotation()).await.ok().flatten()
+    }
+
+    /// The rotation to turn SpringBoard's frames by: the one recorded in the last second if the app element's frame
+    /// agrees with it (`landscape`: that frame is wider than high), or else read from SpringBoard and recorded. A
+    /// settle or a wait reads the tree again and again, and each live read is a lockdown round trip (0.2–0.45 s
+    /// over Wi-Fi when its connection has to be made anew)
+    async fn springboard_rotation(&self, g: &mut Inner, landscape: Option<bool>) -> Option<Rotation> {
+        let recorded = g.dev.last_rotation.map(|(at, r)| (at.elapsed(), r));
+        if let Some(r) = recorded_rotation(recorded, landscape) {
+            return Some(r);
+        }
+        let r = self.native_rotation(g).await?;
+        g.dev.last_rotation = Some((Instant::now(), r));
+        Some(r)
     }
 
     /// Waits for the screen to settle after an action, as through WDA: the tree read again until two reads in a
@@ -546,4 +577,27 @@ fn unlocked_springboard(tree: &Tree) -> bool {
 /// one). Not [`ictl_device::DeviceError::AxUnanswered`]: that is the accessibility daemon, restarted instead
 pub(super) fn tunnel_timed_out<T>(r: &ictl_device::Result<T>) -> bool {
     matches!(r, Err(ictl_device::DeviceError::Timeout(_)))
+}
+
+/// A rotation recorded `age` ago, if it can still be used: it is recent, and it agrees with the live app frame
+/// (`landscape`, if there is one). The interface turns when the foreground does (Home from a landscape-only app),
+/// so a value recorded just before that is older than the screen it is applied to
+pub(super) fn recorded_rotation(recorded: Option<(Duration, Rotation)>, landscape: Option<bool>) -> Option<Rotation> {
+    recorded.filter(|(age, r)| *age < ROTATION_FRESH && landscape.is_none_or(|l| l == r.is_landscape())).map(|(_, r)| r)
+}
+
+/// SpringBoard's tree on an iPad turned `rot` (its elements in the panel's portrait coordinates) put in screen
+/// coordinates. The application element is already in them, and so are other apps' trees.
+pub(super) fn turn_springboard(source: &mut elements::Source, rot: Rotation, screen: ScreenSize) {
+    fn turn(n: &mut ictl_ui::Node, rot: Rotation, screen: ScreenSize) {
+        n.frame = rot.screen_rect(n.frame, screen);
+        for c in &mut n.children {
+            turn(c, rot, screen);
+        }
+    }
+    for root in &mut source.roots {
+        for child in &mut root.children {
+            turn(child, rot, screen);
+        }
+    }
 }

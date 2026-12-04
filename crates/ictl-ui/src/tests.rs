@@ -861,3 +861,23 @@ fn a_cut_read_is_no_touch_id_prompt() {
     assert!(!touch_id_prompt(cut));
     assert_ne!(cover_sheet(cut), CoverSheet::Locked);
 }
+
+#[test]
+fn screen_rect_turns_every_direction_and_tree_rect_leaves_upside_down_alone() {
+    let portrait = ScreenSize { width: 430.0, height: 932.0 };
+    let r = Rect { x: 100.0, y: 200.0, w: 50.0, h: 30.0 };
+    for rot in [Rotation::Portrait, Rotation::TopToLeft, Rotation::TopToRight, Rotation::UpsideDown] {
+        let screen = rot.orient(portrait);
+        let t = rot.screen_rect(r, screen);
+        // the centre goes where `to_portrait` takes it back from
+        let back = rot.to_portrait((t.x + t.w / 2.0, t.y + t.h / 2.0), portrait);
+        assert_eq!(back, (r.x + r.w / 2.0, r.y + r.h / 2.0), "{rot:?}");
+        let (w, h) = if rot.is_landscape() { (r.h, r.w) } else { (r.w, r.h) };
+        assert_eq!((t.w, t.h), (w, h), "{rot:?}");
+    }
+    let land = Rotation::TopToRight.orient(portrait);
+    assert_eq!(Rotation::TopToRight.tree_rect(r, land), Rotation::TopToRight.screen_rect(r, land));
+    assert_eq!(Rotation::TopToLeft.tree_rect(r, land), Rotation::TopToLeft.screen_rect(r, land));
+    assert_eq!(Rotation::UpsideDown.tree_rect(r, portrait), r, "WDA trees stay as they are upside down");
+    assert_ne!(Rotation::UpsideDown.screen_rect(r, portrait), r);
+}

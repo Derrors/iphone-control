@@ -1,0 +1,135 @@
+name: Publish to MCP Registry
+
+# 将根目录的 server.json 经 GitHub OIDC 发布到官方 MCP Registry（registry.modelcontextprotocol.io）。
+# 稳定版发布由 release.yml 在构建和签名完成后自动调用；也支持手动触发（workflow_dispatch）补发已发布的稳定版。
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-mcp-registry
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.21
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check server.json and published release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          server = json.loads(Path("server.json").read_text())
+          name = server["name"]
+          version = server["version"]
+
+          if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version):
+              raise SystemExit(f"only stable semver releases may be published to MCP Registry (got {version!r})")
+
+          in_pkg = False
+          cargo_version = None
+          for line in Path("Cargo.toml").read_text().splitlines():
+              s = line.strip()
+              if s.startswith("["):
+                  in_pkg = s == "[workspace.package]"
+              elif in_pkg:
+                  m = re.match(r'version\s*=\s*"([^"]+)"', s)
+                  if m:
+                      cargo_version = m.group(1)
+                      break
+          if cargo_version != version:
+              raise SystemExit(f"server.json version ({version}) does not match Cargo.toml ({cargo_version})")
+
+          ref_type = os.environ["GITHUB_REF_TYPE"]
+          ref_name = os.environ["GITHUB_REF_NAME"]
+          ref = os.environ["GITHUB_REF"]
+          tag = f"v{version}"
+          if ref_type == "tag":
+              if ref_name != tag:
+                  raise SystemExit(f"tag ({ref_name}) does not match server.json version ({tag})")
+          elif ref != "refs/heads/main":
+              raise SystemExit(f"manual publishes must run from main or a release tag (got {ref})")
+
+          release = json.loads(
+              subprocess.check_output(["gh", "release", "view", tag, "--json", "isDraft,isPrerelease"], text=True)
+          )
+          if release["isDraft"] or release["isPrerelease"]:
+              raise SystemExit(f"GitHub Release {tag} must be published and non-prerelease")
+
+          encoded_name = urllib.parse.quote(name, safe="")
+          encoded_version = urllib.parse.quote(version, safe="")
+          url = f"https://registry.modelcontextprotocol.io/v0.1/servers/{encoded_name}/versions/{encoded_version}"
+          req = urllib.request.Request(url, headers={"User-Agent": "iphone-control-ci"})
+          try:
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  status = resp.status
+          except urllib.error.HTTPError as e:
+              status = e.code
+
+          if status == 200:
+              print(f"{name}@{version} is already published on the MCP Registry; skipping.")
+              already_published = "true"
+          elif status == 404:
+              print(f"{name}@{version} not yet on the MCP Registry; proceeding to publish.")
+              already_published = "false"
+          else:
+              raise SystemExit(f"unexpected HTTP {status} when checking {url}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"already_published={already_published}\n")
+          PY
+
+      - name: Install cosign
+        if: steps.check.outputs.already_published != 'true'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Download and verify mcp-publisher
+        if: steps.check.outputs.already_published != 'true'
+        run: |
+          set -euo pipefail
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+          archive="mcp-publisher_${os}_${arch}.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+
+      - name: Validate server.json
+        if: steps.check.outputs.already_published != 'true'
+        run: ./mcp-publisher validate
+
+      - name: Authenticate to MCP Registry
+        if: steps.check.outputs.already_published != 'true'
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish server to MCP Registry
+        if: steps.check.outputs.already_published != 'true'
+        run: ./mcp-publisher publish

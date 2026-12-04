@@ -58,6 +58,10 @@ def main():
         version = next(p["version"] for p in cargo["packages"] if p["name"] == "iphone-control")
         if tag != f"v{version}":
             raise ValueError("release tag must match the iphone-control Cargo version")
+        for rel in ("server.json", ".claude-plugin/plugin.json"):
+            manifest = ROOT / rel
+            if manifest.exists() and json.loads(manifest.read_text()).get("version") != version:
+                raise ValueError(f"{rel} version must match the iphone-control Cargo version ({version})")
         return
     if args.command == "upload":
         # Re-running a partial job must never replace already published bytes.

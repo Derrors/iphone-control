@@ -322,3 +322,12 @@ jobs:
           git diff --cached --quiet || { git commit -m "iphone-control ${GITHUB_REF_NAME#v}" && git push; }
         env:
           DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+
+  # Publish server.json to the official MCP Registry via GitHub OIDC once stable signing succeeds.
+  mcp-registry:
+    needs: [sign-linux, sign-macos]
+    if: ${{ !contains(github.ref_name, '-') }}
+    permissions:
+      id-token: write
+      contents: read
+    uses: ./.github/workflows/publish-mcp.yml

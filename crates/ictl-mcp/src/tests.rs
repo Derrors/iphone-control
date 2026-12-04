@@ -16,7 +16,7 @@ async fn a_batch_pins_actions_and_readbacks_across_a_wait() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let socket = PathBuf::from(format!("/tmp/ictl-batch-generation-{}.sock", std::process::id()));
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let server = McpServer { socket: socket.clone(), task: false, lease: None };
+    let server = McpServer::new(socket.clone(), false, None);
     let run = || {
         let args = json!({"then":"screenshot","steps":[{"tool":"iphone_press_button","button":"home"},
             {"tool":"wait","seconds":0.01},{"tool":"iphone_tap","x":1,"y":2},{"tool":"iphone_type_text","text":"unexpected"}]});
@@ -63,7 +63,7 @@ async fn a_single_task_or_standalone_action_keeps_its_attachment_through_readbac
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let socket = PathBuf::from(format!("/tmp/ictl-action-attachment-{}.sock", std::process::id()));
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let server = McpServer { socket: socket.clone(), task: false, lease: None };
+    let server = McpServer::new(socket.clone(), false, None);
     let call = |name, arguments: Value| {
         let req = CallToolRequestParams::new(name).with_arguments(args(arguments));
         let server = &server;
@@ -142,7 +142,7 @@ async fn a_single_task_or_standalone_action_keeps_its_attachment_through_readbac
 async fn input_delivery_is_independent_of_field_and_screen_readback() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let socket = PathBuf::from(format!("/tmp/ictl-single-input-{}.sock", std::process::id()));
-    let server = McpServer { socket: socket.clone(), task: false, lease: None };
+    let server = McpServer::new(socket.clone(), false, None);
     let call = |name, args: Value| {
         let req = CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone());
         let server = &server;
@@ -847,7 +847,7 @@ async fn then_screenshot_reuses_settled_frame_only_when_settle_succeeded() {
     let socket = PathBuf::from(format!("/tmp/ictl-then-shot-cache-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&socket);
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let server = McpServer { socket: socket.clone(), task: false, lease: None };
+    let server = McpServer::new(socket.clone(), false, None);
     let call = |arguments: Value| {
         let req = CallToolRequestParams::new("iphone_tap").with_arguments(args(arguments));
         let server = &server;
@@ -896,6 +896,109 @@ async fn then_screenshot_reuses_settled_frame_only_when_settle_succeeded() {
         assert_ne!(ok.is_error, Some(true));
         let after_fail = call(json!({"x": 10, "y": 20, "then": "screenshot"})).await;
         assert_ne!(after_fail.is_error, Some(true));
+    };
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
+    std::fs::remove_file(socket).unwrap();
+}
+
+#[tokio::test]
+async fn silent_device_switch_blocks_actions_until_observed_or_selected() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let socket = PathBuf::from(format!("/tmp/ictl-device-switch-guard-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let server = McpServer::new(socket.clone(), false, None);
+    let call = |name: &'static str, arguments: Value| {
+        let req = CallToolRequestParams::new(name).with_arguments(args(arguments));
+        let server = &server;
+        async move {
+            let CallToolResponse::Complete(result) = server.call_tool_inner(req).await.unwrap() else { panic!() };
+            result
+        }
+    };
+    let snap = |udid: &str, name: &str, ep: &str| {
+        Response::text(json!({"device": {"udid": udid, "name": name}, "endpoint_id": ep}).to_string())
+    };
+    let daemon = async {
+        // Expected daemon requests:
+        // 1. iphone_screenshot on A: screenshot + daemon snapshot -> binds A
+        // 2. daemon switched to B; iphone_tap -> daemon snapshot returns B -> REFUSED (no tap sent!)
+        // 3. iphone_batch -> daemon snapshot returns B -> REFUSED (no steps sent!)
+        // 4. iphone_screenshot on B -> screenshot + daemon snapshot returns B -> warns & rebinds to B
+        // 5. iphone_tap on B -> daemon snapshot returns B -> ALLOWED, tap + alert_check sent to B
+        // 6. iphone_select_device("A") -> clears session binding (and sends source="mcp")
+        // 7. iphone_tap on A -> daemon snapshot returns A -> ALLOWED, tap + alert_check sent to A
+        let exchanges = [
+            ("screenshot", Response::Image { jpeg_base64: "AAAA".into(), caption: "430x932".into(), geometry: None }),
+            ("daemon", snap("PHONE-A", "iPhone", "wifi:1")),
+            ("daemon", snap("IPAD-B", "iPad", "usb:2")),
+            ("daemon", snap("IPAD-B", "iPad", "usb:2")),
+            ("screenshot", Response::Image { jpeg_base64: "BBBB".into(), caption: "744x1133".into(), geometry: None }),
+            ("daemon", snap("IPAD-B", "iPad", "usb:2")),
+            ("daemon", snap("IPAD-B", "iPad", "usb:2")),
+            ("tap", Response::text("Tapped B")),
+            ("alert_check", Response::text("")),
+            ("select_device", Response::text("Switched to iPhone")),
+            ("daemon", snap("PHONE-A", "iPhone", "wifi:3")),
+            ("tap", Response::text("Tapped A")),
+            ("alert_check", Response::text("")),
+        ];
+        for (expected_op, reply) in exchanges {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let op = if req["op"] == protocol::ON_ENDPOINT {
+                req["request"]["op"].as_str().unwrap()
+            } else {
+                req["op"].as_str().unwrap()
+            };
+            assert_eq!(op, expected_op, "unexpected request: {req}");
+            if op == "select_device" {
+                assert_eq!(req["source"], "mcp", "MCP select_device must report source=mcp: {req}");
+            }
+            peer.write_all(format!("{}\n", json!(reply)).as_bytes()).await.unwrap();
+        }
+    };
+    let client = async {
+        // 1. First observation binds the session to PHONE-A without warning
+        let shot_a = call("iphone_screenshot", json!({})).await;
+        assert_ne!(shot_a.is_error, Some(true));
+        assert!(matches!(&shot_a.content[1], ContentBlock::Text(t) if t.text == "430x932"));
+
+        // 2. Daemon silently switched to IPAD-B -> tap is refused before reaching daemon
+        let blocked_tap = call("iphone_tap", json!({"x": 100, "y": 200})).await;
+        assert_eq!(blocked_tap.is_error, Some(true));
+        let data = blocked_tap.structured_content.unwrap();
+        assert_eq!(data["delivery"], "not_sent");
+        assert_eq!(data["stage"], "preflight");
+        assert!(
+            matches!(&blocked_tap.content[0], ContentBlock::Text(t) if t.text.contains("PHONE-A") && t.text.contains("IPAD-B"))
+        );
+
+        // 3. Batch is also refused without sending any step, because refusal did not overwrite session binding
+        let blocked_batch = call("iphone_batch", json!({"steps": [{"tool": "iphone_tap", "x": 1, "y": 2}]})).await;
+        assert_eq!(blocked_batch.is_error, Some(true));
+        assert!(
+            matches!(&blocked_batch.content[0], ContentBlock::Text(t) if t.text.contains("PHONE-A") && t.text.contains("IPAD-B"))
+        );
+
+        // 4. Observing the new device reports the switch and rebinds the session to IPAD-B
+        let shot_b = call("iphone_screenshot", json!({})).await;
+        assert_ne!(shot_b.is_error, Some(true));
+        assert!(
+            matches!(&shot_b.content[1], ContentBlock::Text(t) if t.text.contains("PHONE-A") && t.text.contains("IPAD-B") && t.text.contains("744x1133"))
+        );
+
+        // 5. Subsequent action on IPAD-B is now allowed
+        let tap_b = call("iphone_tap", json!({"x": 50, "y": 60})).await;
+        assert_ne!(tap_b.is_error, Some(true));
+
+        // 6. Explicit iphone_select_device clears session binding so acting on PHONE-A works immediately
+        let sel = call("iphone_select_device", json!({"device": "PHONE-A"})).await;
+        assert_ne!(sel.is_error, Some(true));
+        let tap_a = call("iphone_tap", json!({"x": 10, "y": 20})).await;
+        assert_ne!(tap_a.is_error, Some(true));
     };
     tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
     std::fs::remove_file(socket).unwrap();

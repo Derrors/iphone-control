@@ -16,6 +16,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - On iOS 27 and later, consecutive taps and swipes in games, maps and other screens with few accessibility elements settle noticeably faster without reconnecting the accessibility service or re-walking the empty tree on every move.
 - Idle HID and accessibility sessions now stay open longer between AI turns (120 s and 180 s by default) to avoid repeatedly rebuilding the screen media stream; set `IPHONE_CONTROL_HID_IDLE_SECS` (10–3600) to adjust the HID idle timeout.
 - Device switches (`select` and `select auto`) now record the caller source (`cli`, `mcp`, or `viewer`) and peer PID in the daemon event log.
+- MCP sessions now remember the last controlled device and refuse to send blind taps, swipes, or other actions if the daemon was switched to a different device externally, until the agent inspects the new device or explicitly calls `iphone_select_device`.
 
 ### Fixes
 

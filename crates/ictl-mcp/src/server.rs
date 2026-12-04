@@ -1,8 +1,16 @@
+use std::sync::{Arc, Mutex};
+
 use super::*;
 
 struct Target {
     udid: String,
     endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionDevice {
+    udid: String,
+    label: String,
 }
 
 #[derive(Debug, Clone)]
@@ -13,6 +21,15 @@ pub struct McpServer {
     pub task: bool,
     /// Held for the length of each tool call ([`serve_stdio`]); `None` where the process holds one of its own
     pub lease: Option<Lease>,
+    /// The last device this MCP session observed or acted on; cleared by an explicit `iphone_select_device`.
+    /// Prevents blind taps/swipes/inputs from landing on a different phone after an external device switch.
+    session_device: Arc<Mutex<Option<SessionDevice>>>,
+}
+
+impl McpServer {
+    pub fn new(socket: PathBuf, task: bool, lease: Option<Lease>) -> Self {
+        Self { socket, task, lease, session_device: Arc::new(Mutex::new(None)) }
+    }
 }
 
 /// Takes the host's shared maintenance lease (`ictl_daemon::maintenance::shared`): an update waits while it is held
@@ -54,7 +71,7 @@ pub fn http_service(socket: PathBuf) -> HttpService {
     use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
     let config = StreamableHttpServerConfig::default().with_allowed_hosts(Vec::<String>::new());
     StreamableHttpService::new(
-        move || Ok(McpServer { socket: socket.clone(), task: false, lease: None }),
+        move || Ok(McpServer::new(socket.clone(), false, None)),
         std::sync::Arc::default(),
         config,
     )
@@ -184,9 +201,17 @@ impl McpServer {
         // Pin the whole action, including an implicit alert check or a requested screen.
         // A task's token binds it to a phone, which can still change attachments mid-call.
         let takes_then = ARG_NAMES.get(request.name.as_ref()).is_some_and(|args| args.iter().any(|a| a == "then"));
-        let target = if takes_then {
+        let pin_endpoint = takes_then || matches!(req, Request::ScrollCollect(_));
+        let pin_device =
+            matches!(req, Request::InstallApp { .. } | Request::UninstallApp { .. } | Request::WebEval { .. });
+        let target = if pin_endpoint || pin_device {
             match self.controlled_target().await {
-                Ok(id) => Some(id),
+                Ok(mut id) => {
+                    if !pin_endpoint {
+                        id.endpoint = None;
+                    }
+                    Some(id)
+                }
                 Err((message, stage)) => {
                     return Ok(input_error(message, &request.name, Delivery::NotSent, Some(stage)).into());
                 }
@@ -195,7 +220,16 @@ impl McpServer {
             None
         };
         let target = target.as_ref();
-        let resp = self.call_on(&req, target).await;
+        let mut resp = self.call_on(&req, target).await;
+        if matches!(req, Request::SelectDevice { .. }) && !matches!(resp, Response::Error { .. }) {
+            self.clear_session_device();
+        } else if observes_controlled_device(&req)
+            && !matches!(resp, Response::Error { .. })
+            && let Some(cur) = self.snapshot_device().await
+            && let Some(prev) = self.observe_session_device(cur.clone())
+        {
+            prepend_switch_notice(&mut resp, &prev.label, &cur.label);
+        }
         let input = req.reports_delivery().then(|| InputResult {
             delivery: resp.delivery(&req),
             stage: resp.failure_stage(),
@@ -377,8 +411,9 @@ impl McpServer {
         match self.call(&Request::Daemon).await {
             Response::Text { text, .. } => {
                 if let Ok(snapshot) = serde_json::from_str::<Value>(&text)
-                    && let Some(id) = snapshot["device"]["udid"].as_str().filter(|id| !id.is_empty())
+                    && let Some(cur) = parse_snapshot_device(&snapshot)
                 {
+                    self.check_session_device(&cur)?;
                     let endpoint = match snapshot.get("endpoint_id") {
                         Some(Value::String(endpoint)) if !endpoint.is_empty() => Some(endpoint.clone()),
                         // Early handoff snapshots omitted endpoint_id while waiting, but reported
@@ -394,7 +429,8 @@ impl McpServer {
                             FailureStage::Preflight,
                         )),
                     };
-                    return Ok(Target { udid: id.to_owned(), endpoint });
+                    self.bind_session_device(cur.clone());
+                    return Ok(Target { udid: cur.udid, endpoint });
                 }
             }
             Response::Error { message, failure, .. } => {
@@ -410,6 +446,37 @@ impl McpServer {
             .into(),
             FailureStage::Preflight,
         ))
+    }
+
+    async fn snapshot_device(&self) -> Option<SessionDevice> {
+        let Response::Text { text, .. } = self.call(&Request::Daemon).await else { return None };
+        let snapshot = serde_json::from_str::<Value>(&text).ok()?;
+        parse_snapshot_device(&snapshot)
+    }
+
+    fn check_session_device(&self, current: &SessionDevice) -> Result<(), (String, FailureStage)> {
+        let guard = self.session_device.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(prev) = guard.as_ref()
+            && !prev.udid.eq_ignore_ascii_case(&current.udid)
+        {
+            return Err((device_switched_error(&prev.label, &current.label), FailureStage::Preflight));
+        }
+        Ok(())
+    }
+
+    fn bind_session_device(&self, current: SessionDevice) {
+        *self.session_device.lock().unwrap_or_else(|p| p.into_inner()) = Some(current);
+    }
+
+    fn observe_session_device(&self, current: SessionDevice) -> Option<SessionDevice> {
+        let mut guard = self.session_device.lock().unwrap_or_else(|p| p.into_inner());
+        let prev = guard.as_ref().filter(|p| !p.udid.eq_ignore_ascii_case(&current.udid)).cloned();
+        *guard = Some(current);
+        prev
+    }
+
+    fn clear_session_device(&self) {
+        *self.session_device.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     /// 按顺序执行；某一步出错就停，说明是第几步、后面几步没执行。出错时也按 then 附上当前界面，方便看停在哪
@@ -489,7 +556,65 @@ pub async fn serve_stdio(socket: PathBuf, lease: Option<Lease>, task_token: Opti
         }
         None => task::join_from_env(),
     };
-    let running = McpServer { socket, task, lease }.serve(rmcp::transport::stdio()).await?;
+    let running = McpServer::new(socket, task, lease).serve(rmcp::transport::stdio()).await?;
     running.waiting().await?;
     Ok(())
+}
+
+fn parse_snapshot_device(snapshot: &Value) -> Option<SessionDevice> {
+    let dev = snapshot.get("device")?;
+    let udid = dev.get("udid")?.as_str().filter(|id| !id.is_empty())?;
+    let name = dev.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    let label = if name.is_empty() { udid.to_owned() } else { format!("{name} ({udid})") };
+    Some(SessionDevice { udid: udid.to_owned(), label })
+}
+
+fn observes_controlled_device(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::Status
+            | Request::Screenshot { .. }
+            | Request::ListElements { .. }
+            | Request::WaitFor { .. }
+            | Request::WaitForDisappearance { .. }
+            | Request::ListApps { .. }
+            | Request::AppLogs { .. }
+            | Request::CrashReports { .. }
+            | Request::WebTargets
+    )
+}
+
+fn device_switched_error(previous: &str, current: &str) -> String {
+    ictl_l10n::trf!(
+        "当前控制的设备已从 {previous} 变为 {current}，操作未执行。请先用 iphone_status、iphone_screenshot 或 iphone_list_elements 查看新设备，或用 iphone_select_device 切回原设备",
+        "The controlled device changed from {previous} to {current}; action not sent. Inspect the new device with iphone_status, iphone_screenshot or iphone_list_elements first, or switch back with iphone_select_device"
+    )
+}
+
+fn device_switched_notice(previous: &str, current: &str) -> String {
+    ictl_l10n::trf!(
+        "注意：当前控制的设备已从 {previous} 变为 {current}。",
+        "Note: the controlled device changed from {previous} to {current}."
+    )
+}
+
+fn prepend_switch_notice(resp: &mut Response, previous: &str, current: &str) {
+    let notice = device_switched_notice(previous, current);
+    match resp {
+        Response::Text { text, .. } => {
+            if text.is_empty() {
+                *text = notice;
+            } else {
+                *text = format!("{notice}\n{text}");
+            }
+        }
+        Response::Image { caption, .. } => {
+            if caption.is_empty() {
+                *caption = notice;
+            } else {
+                *caption = format!("{notice}\n{caption}");
+            }
+        }
+        Response::Error { .. } => {}
+    }
 }

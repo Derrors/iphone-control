@@ -644,6 +644,7 @@ impl Device {
                 springboard: None,
                 springboard_app: None,
                 screenshots: None,
+                pasteboard: pasteboard::PasteboardPool::default(),
             })
         })
         .await
@@ -782,12 +783,13 @@ pub struct PendingRestore {
 }
 
 async fn write_back(
+    pasteboard: &mut pasteboard::PasteboardPool,
     adapter: &mut AdapterHandle,
     handshake: &mut RsdHandshake,
     items: &[pasteboard::Item],
 ) -> ClipboardRestore {
     match limit(ictl_l10n::text!("还原剪贴板", "restore the pasteboard"), Duration::from_secs(10), async {
-        pasteboard::write(adapter, handshake, items).await
+        pasteboard.write(adapter, handshake, items).await
     })
     .await
     {
@@ -815,6 +817,8 @@ pub struct Tunnel {
     springboard_app: Option<ictl_ax::ObjectRef>,
     /// 截屏服务的连接，留着复用（[`Tunnel::screenshot_png`]）
     screenshots: Option<ScreenCaptureServiceClient<Box<dyn idevice::ReadWrite>>>,
+    /// 剪贴板服务的读写复用连接（[`Tunnel::paste_text`]、[`Tunnel::restore_pasteboard`]）
+    pasteboard: pasteboard::PasteboardPool,
 }
 
 /// TCP to the phone's side of one authenticated tunnel: how WDA is reached over Wi-Fi, listening on that address only
@@ -865,8 +869,9 @@ impl Tunnel {
         .await
     }
 
-    /// The screen in the format the phone calls `format` (`requestedFormat`; idevice's "jpeg" is refused: «Cannot
-    /// initialize ScreenshotImageFormat from invalid String value jpeg»)
+    /// The screen in the format the phone calls `format` (`requestedFormat`). Probed on iOS 27.2.1 (iPhone 15 Pro Max)
+    /// and iPadOS 26.7.3: Apple's `ScreenshotImageFormat` enum only accepts `"png"` and rejects `jpeg`, `jpg`, `heic`,
+    /// `heif`, `tiff`, `bmp`, `webp`, `avif`, and `raw` with `Cannot initialize ScreenshotImageFormat from invalid String value`.
     pub async fn screenshot_as(&mut self, format: &str) -> Result<Vec<u8>> {
         limit(ictl_l10n::text!("截图", "screenshot"), Duration::from_secs(30), async {
             let port = self
@@ -954,7 +959,7 @@ impl Tunnel {
     /// 不粘，所以这里不还原：调用方等弹窗答完再用返回的 [`PendingRestore`] 调 [`Self::restore_pasteboard`]。
     /// 手机不确认按键，没有输入框获得焦点时什么也粘不上，结果要看屏幕
     pub async fn paste_text(&mut self, text: &str) -> Result<Option<PendingRestore>> {
-        let Tunnel { adapter, handshake, hid, .. } = self;
+        let Tunnel { adapter, handshake, hid, pasteboard, .. } = self;
         let Some(hid) = hid.as_mut() else {
             return Err(DeviceError::InvalidInput(ictl_l10n::text!("HID 会话没开", "The HID session isn't open")));
         };
@@ -966,15 +971,15 @@ impl Tunnel {
         }
         // 读不出来不影响粘贴；连接卡住时别等太久
         let saved = limit(ictl_l10n::text!("读剪贴板", "read the pasteboard"), Duration::from_secs(5), async {
-            pasteboard::read(adapter, handshake).await
+            pasteboard.read(adapter, handshake).await
         })
         .await
         .ok()
         .and_then(|c| c.items);
         let ours = pasteboard::text_items(text);
         let written = limit(ictl_l10n::text!("写剪贴板", "write the pasteboard"), Duration::from_secs(10), async {
-            pasteboard::write(adapter, handshake, &ours).await?;
-            pasteboard::read(adapter, handshake).await
+            pasteboard.write(adapter, handshake, &ours).await?;
+            pasteboard.read(adapter, handshake).await
         })
         .await
         .map_err(|e| {
@@ -986,7 +991,7 @@ impl Tunnel {
         if written.text.as_deref() != Some(text) {
             // 还没粘贴，马上写回
             if let Some(items) = &saved {
-                write_back(adapter, handshake, items).await;
+                write_back(pasteboard, adapter, handshake, items).await;
             }
             return Err(DeviceError::PasteNotSent(ictl_l10n::text!(
                 "文字写进剪贴板后读回来对不上，没有粘贴",
@@ -1004,15 +1009,16 @@ impl Tunnel {
 
     /// 把 [`Self::paste_text`] 存下的原剪贴板写回去。剪贴板已经不是粘贴的那段文字（期间有人复制了别的）就不动它
     pub async fn restore_pasteboard(&mut self, p: PendingRestore) -> ClipboardRestore {
+        let Tunnel { adapter, handshake, pasteboard, .. } = self;
         let now = limit(ictl_l10n::text!("读剪贴板", "read the pasteboard"), Duration::from_secs(5), async {
-            pasteboard::read(&mut self.adapter, &mut self.handshake).await
+            pasteboard.read(adapter, handshake).await
         })
         .await;
         match now {
             Ok(now) if now.text.as_deref() != Some(p.text.as_str()) || now.change_count != p.change_count => {
                 ClipboardRestore::ChangedMeanwhile
             }
-            Ok(_) => write_back(&mut self.adapter, &mut self.handshake, &p.items).await,
+            Ok(_) => write_back(pasteboard, adapter, handshake, &p.items).await,
             Err(e) => ClipboardRestore::Failed(e.to_string()),
         }
     }
@@ -1024,6 +1030,11 @@ impl Tunnel {
             return tokio::time::timeout(Duration::from_secs(3), Box::pin(h.close())).await.unwrap_or(false);
         }
         false
+    }
+
+    /// Closes kept pasteboard RemoteXPC connections that have been idle for 120 s.
+    pub fn close_idle_pasteboard(&mut self) {
+        self.pasteboard.drop_idle();
     }
 
     /// 在后台启动一个 App（DVT processcontrol，选项 `ActivateSuspended`），先结束已在运行的实例，返回进程号。

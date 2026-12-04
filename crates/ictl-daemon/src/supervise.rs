@@ -71,6 +71,9 @@ impl Daemon {
         if let Some(d) = &g.device {
             d.close_idle_queries();
         }
+        if let Some(t) = &mut g.tunnel {
+            t.close_idle_pasteboard();
+        }
         if g.screenshot_cache.as_ref().is_some_and(|s| s.at.elapsed() >= SCREENSHOT_CACHE_TTL) {
             g.screenshot_cache = None;
         }

@@ -327,12 +327,15 @@ impl<V> PidCache<V> {
 pub(crate) type Prepared =
     std::result::Result<(Option<String>, Option<(String, crate::detached::StoppedWda)>), (DeviceError, bool)>;
 
-/// The last raw PNG captured while waiting for the screen to settle ([`Inner::screenshot_cache`]):
-/// reused by a following `then=screenshot` within its `max_age_ms` window to avoid a second full-screen fetch
+/// The last decoded screenshot captured while waiting for the screen to settle ([`Inner::screenshot_cache`]):
+/// reused by a following `then=screenshot` within its `max_age_ms` window to avoid both a second full-screen fetch
+/// and a second PNG decode + thumbnail pass
 #[derive(Clone)]
 pub(crate) struct CachedShot {
     pub at: Instant,
-    pub png: Arc<Vec<u8>>,
+    pub img: Arc<image::DynamicImage>,
+    pub thumb: Vec<u8>,
+    pub png_len: usize,
     pub via: &'static str,
 }
 

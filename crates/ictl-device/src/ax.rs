@@ -172,6 +172,67 @@ impl Tunnel {
         })
     }
 
+    /// Lightweight system-alert read: checks the frontmost PID first.
+    /// - When a regular app is in front (`app_pid != SpringBoard`), skips walking the app's tree
+    ///   entirely and only reads SpringBoard overlays (`OVERLAY_LIMIT`, `STATUS_BAR` pruned).
+    /// - When SpringBoard itself is in front (Home screen or a SpringBoard permission dialog),
+    ///   walks SpringBoard with `WALK_LIMIT` / `WALK_BUDGET` (`STATUS_BAR` pruned) so crowded
+    ///   home screens aren't silently truncated, reuses `should_reconnect_ax` for empty-tree
+    ///   retries, and returns `nothing_read` on a persistent 0-element read so `restart_stuck_ax`
+    ///   can recover a stuck `axauditd`. Intentionally leaves `ax_empty_pid` untouched (the next
+    ///   [`Self::ax_screen`] clears it whenever SpringBoard is in front).
+    pub async fn ax_system_alert(&mut self, wait: Duration) -> Result<AxScreen> {
+        let mut sb = self.springboard_pid().await;
+        let reused = self.ax_open();
+        let mut app = {
+            let s = self.ax().await?;
+            frontmost(s, wait).await?
+        };
+        if sb != Some(app.pid) {
+            let (overlays, overlays_cutoff) = self.ax_overlays_report(app.pid).await;
+            sb = self.springboard.map(|(_, p)| p).or(sb);
+            if sb != Some(app.pid) {
+                return Ok(AxScreen {
+                    app: Vec::new(),
+                    app_complete: true,
+                    app_cutoff: None,
+                    overlays,
+                    overlays_complete: overlays_cutoff.is_none(),
+                    overlays_cutoff,
+                    app_pid: app.pid,
+                    springboard_front: false,
+                    at: Instant::now(),
+                });
+            }
+        }
+        let prune = ictl_ax::tree::trait_bit::STATUS_BAR;
+        let (mut elements, mut app_cutoff) = {
+            let s = self.ax().await?;
+            s.walk_report(app, WALK_LIMIT, WALK_BUDGET, prune).await?
+        };
+        if should_reconnect_ax(elements.len(), reused, None, app.pid, Instant::now()) {
+            tracing::debug!("remoteAXService: SpringBoard {} reads empty on alert check, reconnecting", app.pid);
+            self.close_ax().await;
+            let s = self.ax().await?;
+            app = frontmost(s, wait).await?;
+            (elements, app_cutoff) = s.walk_report(app, WALK_LIMIT, WALK_BUDGET, prune).await?;
+        }
+        if elements.is_empty() {
+            return Err(nothing_read());
+        }
+        Ok(AxScreen {
+            app: elements,
+            app_complete: app_cutoff.is_none(),
+            app_cutoff,
+            overlays: Vec::new(),
+            overlays_complete: true,
+            overlays_cutoff: None,
+            app_pid: app.pid,
+            springboard_front: true,
+            at: Instant::now(),
+        })
+    }
+
     /// What SpringBoard shows over the app of process `app_pid` (alerts, banners, its status bar); empty when
     /// SpringBoard is that app, or can't be read
     pub async fn ax_overlays(&mut self, app_pid: i64) -> (Vec<Element>, bool) {

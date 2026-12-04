@@ -4,12 +4,14 @@
 //! 写入要输入的文字并读回核对，按 Cmd-V 粘贴，再把原来的剪贴板写回去。
 //!
 //! 读用 idevice 的 [`PasteboardServiceClient`]；写原来的内容要原样写回每一项、每一种类型，idevice 只提供写一段文字或一张
-//! 图片，所以写由本模块自己发 `SET`（字段和 idevice `pasteboard_service.rs` 相同）。每次读写各开一条连接：上一条连接上
-//! 晚到的 `PULL_REPLY` 不会被当成 `SET_REPLY`。写入都带 `sourceMetadata`，只写本机（见 [`set_message`]）。剪贴板的内容不写日志。
+//! 图片，所以写由本模块自己发 `SET`（字段和 idevice `pasteboard_service.rs` 相同）。读写分用两条各自复用的长连接
+//! （[`PasteboardPool`]）：既避免每次读写重建 RemoteXPC 握手，又保持读写分离，上一条读连接上晚到的 `PULL_REPLY` 不会
+//! 被当成 `SET_REPLY`。连接断开时自动重连重试一次。写入都带 `sourceMetadata`，只写本机（见 [`set_message`]）。剪贴板的内容不写日志。
 
 use std::borrow::Cow;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, Instant};
 
 use idevice::{
     IdeviceError, ReadWrite, RemoteXpcClient, RsdService,
@@ -139,18 +141,101 @@ impl RsdService for Writer {
     }
 }
 
-/// 读通用剪贴板。`matchSource`：数据是不是直接带着由放进去的 App 决定，不让手机现取每一项
-/// （`allResolved` 遇到别的 App 承诺的大数据可能要等很久）
-pub(crate) async fn read(adapter: &mut AdapterHandle, handshake: &mut RsdHandshake) -> Result<Contents> {
-    let mut c: PasteboardServiceClient<Box<dyn ReadWrite>> =
-        PasteboardServiceClient::connect_rsd(adapter, handshake).await?;
-    let s = c.get_with_policy(GENERAL_PASTEBOARD, DataInclusionPolicy::MatchSource).await?;
-    Ok(Contents::from_snapshot(&s))
+/// Close kept pasteboard RemoteXPC connections after this much idle time (matches `kept::KEEP_FOR`).
+const PASTEBOARD_IDLE: Duration = crate::kept::KEEP_FOR;
+
+struct HeldConn<C> {
+    conn: C,
+    used: Instant,
 }
 
-/// 用 `items` 替换通用剪贴板
-pub(crate) async fn write(adapter: &mut AdapterHandle, handshake: &mut RsdHandshake, items: &[Item]) -> Result<()> {
-    let mut w = Writer::connect_rsd(adapter, handshake).await?;
+impl<C> HeldConn<C> {
+    fn new(conn: C) -> Self {
+        Self { conn, used: Instant::now() }
+    }
+
+    fn fresh_at(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.used) < PASTEBOARD_IDLE
+    }
+}
+
+/// Separate kept reader and writer connections for `com.apple.coredevice.pasteboardservice`.
+/// Keeping read and write on distinct connections avoids `PULL_REPLY`/`SET_REPLY` collisions while
+/// eliminating up to 5 RemoteXPC handshakes per paste + restore cycle.
+///
+/// Cancellation safety: every operation `take()`s the connection out of the pool *before* awaiting
+/// and only stores it back after a complete `Ok` round-trip. If an outer `limit(...)` timeout drops
+/// the future mid-request, the half-read connection is dropped rather than left in the pool with an
+/// unread reply that would desync the next call.
+#[derive(Default)]
+pub(crate) struct PasteboardPool {
+    reader: Option<HeldConn<PasteboardServiceClient<Box<dyn ReadWrite>>>>,
+    writer: Option<HeldConn<Writer>>,
+}
+
+impl PasteboardPool {
+    /// Closes kept connections that have been idle for [`PASTEBOARD_IDLE`].
+    pub(crate) fn drop_idle(&mut self) {
+        let now = Instant::now();
+        if self.reader.as_ref().is_some_and(|h| !h.fresh_at(now)) {
+            self.reader = None;
+        }
+        if self.writer.as_ref().is_some_and(|h| !h.fresh_at(now)) {
+            self.writer = None;
+        }
+    }
+
+    /// 读通用剪贴板。`matchSource`：数据是不是直接带着由放进去的 App 决定，不让手机现取每一项
+    /// （`allResolved` 遇到别的 App 承诺的大数据可能要等很久）
+    pub(crate) async fn read(&mut self, adapter: &mut AdapterHandle, handshake: &mut RsdHandshake) -> Result<Contents> {
+        if let Some(HeldConn { mut conn, used }) = self.reader.take()
+            && Instant::now().saturating_duration_since(used) < PASTEBOARD_IDLE
+        {
+            match conn.get_with_policy(GENERAL_PASTEBOARD, DataInclusionPolicy::MatchSource).await {
+                Ok(s) => {
+                    self.reader = Some(HeldConn::new(conn));
+                    return Ok(Contents::from_snapshot(&s));
+                }
+                Err(e) => {
+                    tracing::debug!("pasteboard read on kept connection failed, reconnecting: {e}");
+                }
+            }
+        }
+        let mut c: PasteboardServiceClient<Box<dyn ReadWrite>> =
+            PasteboardServiceClient::connect_rsd(adapter, handshake).await?;
+        let s = c.get_with_policy(GENERAL_PASTEBOARD, DataInclusionPolicy::MatchSource).await?;
+        self.reader = Some(HeldConn::new(c));
+        Ok(Contents::from_snapshot(&s))
+    }
+
+    /// 用 `items` 替换通用剪贴板
+    pub(crate) async fn write(
+        &mut self,
+        adapter: &mut AdapterHandle,
+        handshake: &mut RsdHandshake,
+        items: &[Item],
+    ) -> Result<()> {
+        if let Some(HeldConn { mut conn, used }) = self.writer.take()
+            && Instant::now().saturating_duration_since(used) < PASTEBOARD_IDLE
+        {
+            match send_set(&mut conn, items).await {
+                Ok(()) => {
+                    self.writer = Some(HeldConn::new(conn));
+                    return Ok(());
+                }
+                Err(e) => {
+                    tracing::debug!("pasteboard write on kept connection failed, reconnecting: {e}");
+                }
+            }
+        }
+        let mut w = Writer::connect_rsd(adapter, handshake).await?;
+        send_set(&mut w, items).await?;
+        self.writer = Some(HeldConn::new(w));
+        Ok(())
+    }
+}
+
+async fn send_set(w: &mut Writer, items: &[Item]) -> Result<()> {
     w.0.send_object(set_message(items), true).await?;
     // SET_REPLY 不带有用的信息，读掉就行
     w.0.recv().await?;
@@ -245,5 +330,13 @@ mod tests {
         let XPCObject::Dictionary(data) = &item["data"] else { panic!("data") };
         let XPCObject::Dictionary(utf8) = &data["public.utf8-plain-text"] else { panic!("utf8") };
         assert!(matches!(&utf8["data"], XPCObject::Data(b) if b == "你好".as_bytes()));
+    }
+
+    #[test]
+    fn pasteboard_held_conn_expires_after_idle_ttl() {
+        let t0 = Instant::now();
+        let held = HeldConn { conn: (), used: t0 };
+        assert!(held.fresh_at(t0 + PASTEBOARD_IDLE - Duration::from_secs(1)));
+        assert!(!held.fresh_at(t0 + PASTEBOARD_IDLE));
     }
 }

@@ -169,6 +169,50 @@ fn the_hid_session_stays_open_until_the_last_touch_has_landed() {
     assert_eq!(touch_lands_in(None), None);
 }
 
+#[test]
+fn sparse_react_wait_skips_after_swipe_and_shortens_tap() {
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+    // Normal UI app always waits full 300 ms REACT
+    assert_eq!(react_wait(Some(t0), false, false, t0 + ms(50)), Some(ms(250)));
+    assert_eq!(react_wait(Some(t0), true, false, t0 + ms(50)), Some(ms(250)));
+    assert_eq!(react_wait(Some(t0), false, false, t0 + ms(300)), None);
+    // Known-sparse game/map: swipe (`has_seed=true`) already waited out drag + scroll read -> 0 ms
+    assert_eq!(react_wait(Some(t0), true, true, t0 + ms(10)), None);
+    // Known-sparse game/map tap (`has_seed=false`): shorter 100 ms reaction pause
+    assert_eq!(react_wait(Some(t0), false, true, t0 + ms(40)), Some(ms(60)));
+    assert_eq!(react_wait(Some(t0), false, true, t0 + ms(100)), None);
+    assert_eq!(react_wait(None, false, false, t0), None);
+}
+
+#[test]
+fn overlay_only_system_alert_screen_reports_springboard_alert_without_app_elements() {
+    let overlay_alert = vec![
+        ictl_ax::Element {
+            object: Some(ictl_ax::ObjectRef { pid: 99, id: 1, is_app: false }),
+            xc_type: 7, // Alert
+            label: "电量不足".into(),
+            frame: Some((40.0, 300.0, 350.0, 180.0)),
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        },
+        ictl_ax::Element {
+            object: Some(ictl_ax::ObjectRef { pid: 99, id: 2, is_app: false }),
+            parent: Some(0),
+            xc_type: 9, // Button
+            label: "关闭".into(),
+            frame: Some((120.0, 420.0, 190.0, 44.0)),
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        },
+    ];
+    let src = ictl_ax::node::to_node(&[], &overlay_alert, 430.0, 932.0, &std::collections::HashSet::new(), false);
+    let tree = Tree::of(&src, ScreenSize { width: 430.0, height: 932.0 });
+    assert_eq!(tree.alert().map(|a| a.label.as_str()), Some("电量不足"));
+}
+
 fn info(version: &str) -> DeviceInfo {
     DeviceInfo {
         udid: "u".into(),

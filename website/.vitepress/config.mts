@@ -7,7 +7,7 @@ export default defineConfig({
   // 发布到 GitHub Pages：https://derrors.github.io/iphone-control/
   base: '/iphone-control/',
   title: 'iphone-control',
-  description: '在 Linux 或 macOS 上通过 USB 控制真实 iPhone，以 MCP 工具交给 AI agent',
+  description: '在 Linux 或 macOS 上通过 USB 或 Wi-Fi 控制真实 iPhone / iPad，以 MCP 工具交给 AI agent',
   head: [['link', { rel: 'icon', type: 'image/svg+xml', href: '/iphone-control/logo.svg' }]],
   lastUpdated: true,
   cleanUrls: true,
@@ -81,7 +81,7 @@ export default defineConfig({
     en: {
       label: 'English',
       lang: 'en-US',
-      description: 'Control a real iPhone over USB from Linux or macOS and hand it to AI agents as MCP tools',
+      description: 'Control real iPhones and iPads over USB or Wi-Fi from Linux or macOS and hand them to AI agents as MCP tools',
       themeConfig: {
         nav: [
           { text: 'Home', link: '/en/' },

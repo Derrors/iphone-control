@@ -1,0 +1,19 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Derrors/iphone-control",
+  "title": "iphone-control",
+  "description": "Control real iPhones & iPads over USB or Wi-Fi (macOS & Linux). Single Rust binary, no Xcode.",
+  "version": "0.3.6",
+  "websiteUrl": "https://derrors.github.io/iphone-control/en/",
+  "icons": [
+    {
+      "src": "https://derrors.github.io/iphone-control/logo.svg",
+      "mimeType": "image/svg+xml",
+      "sizes": ["any"]
+    }
+  ],
+  "repository": {
+    "url": "https://github.com/Derrors/iphone-control",
+    "source": "github"
+  }
+}

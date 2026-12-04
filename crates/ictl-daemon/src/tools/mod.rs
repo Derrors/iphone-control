@@ -115,7 +115,6 @@ impl Daemon {
                 g.elements_cache = None;
                 g.screenshot_cache = None;
                 g.dev.sparse_pid = None;
-                g.dev.rotation_stale = true;
                 self.log.log(&ictl_l10n::log_trf!(
                     "已自动解锁(用时 {:.1} 秒)",
                     "Unlocked automatically ({:.1} s)",
@@ -165,19 +164,12 @@ impl Daemon {
         if !hid_supported(g.info.as_ref()) {
             return Err(wda_down(&g.state, g.info.as_ref()).into());
         }
-        // 原生控制：SpringBoard 直接给出四个方向（lockdown 服务，不用截图）；短窗内复用最近一次确认的方向
-        // （切换 App、按 Home、解锁、以及 AX 根元素宽高翻转时均会标记 `rotation_stale` 强制重查）
-        if self.native(g) {
-            if !g.dev.rotation_stale
-                && let Some(r) = fresh_touch_rotation(g.dev.last_rotation, Instant::now())
-            {
-                return Ok(r);
-            }
-            if let Some(r) = self.native_rotation(g).await {
-                g.dev.last_rotation = Some((Instant::now(), r));
-                g.dev.rotation_stale = false;
-                return Ok(r);
-            }
+        // 原生控制：SpringBoard 直接给出四个方向（lockdown 服务，不用截图，走 120 秒热连接约 7 ms）
+        if self.native(g)
+            && let Some(r) = self.native_rotation(g).await
+        {
+            g.dev.last_rotation = Some((Instant::now(), r));
+            return Ok(r);
         }
         self.sample_display(g, false).await;
         let png = self.hid_screenshot(g).await.map_err(|e| {
@@ -449,12 +441,8 @@ impl Daemon {
         region: Option<(f64, f64, f64, f64)>,
         max_age: Duration,
     ) -> crate::error::Result<Response> {
-        // When `then=screenshot` reuses a frame just captured during `settle` (which itself ran after an
-        // unlocked action, and no lock happened since), skip both the redundant `ensure_unlocked()` round-trip
-        // and the second PNG decode + thumbnail pass.
-        if let Some((shot, age)) =
-            reusable_shot(&g.screenshot_cache, max_age, g.dev.unlocked.is_some(), g.dev.last_lock)
-        {
+        self.ensure_unlocked(g).await?;
+        if let Some((shot, age)) = reusable_shot(&g.screenshot_cache, max_age, g.dev.unlocked.is_some()) {
             let (img, thumb, png_len, via) = (Arc::clone(&shot.img), shot.thumb.clone(), shot.png_len, shot.via);
             if via == "WDA" {
                 self.sample_display(g, false).await;
@@ -479,7 +467,6 @@ impl Daemon {
                 Some(geometry),
             ));
         }
-        self.ensure_unlocked(g).await?;
         let fetched = Instant::now();
         let wda_png = match self.wda(g) {
             Some(w) => w.screenshot_png().await.ok(),
@@ -527,41 +514,27 @@ impl Daemon {
 }
 
 /// Returns the cached decoded screenshot when the caller accepts cached frames (`!max_age.is_zero()`), this request
-/// didn't just unlock the phone, no lock happened since capture, and the frame is within `max_age`
+/// didn't just unlock the phone, and the frame is within `max_age`
 pub(super) fn reusable_shot(
     cache: &Option<crate::core::CachedShot>,
     max_age: Duration,
     unlocked_now: bool,
-    last_lock: Option<Instant>,
 ) -> Option<(&crate::core::CachedShot, Duration)> {
-    reusable_shot_at(cache, max_age, unlocked_now, last_lock, Instant::now())
+    reusable_shot_at(cache, max_age, unlocked_now, Instant::now())
 }
 
 fn reusable_shot_at(
     cache: &Option<crate::core::CachedShot>,
     max_age: Duration,
     unlocked_now: bool,
-    last_lock: Option<Instant>,
     now: Instant,
 ) -> Option<(&crate::core::CachedShot, Duration)> {
     if max_age.is_zero() || unlocked_now {
         return None;
     }
     let shot = cache.as_ref()?;
-    if last_lock.is_some_and(|l| l >= shot.at) {
-        return None;
-    }
     let age = now.saturating_duration_since(shot.at);
     (age <= max_age).then_some((shot, age))
-}
-
-/// How long a native interface rotation read from SpringBoard is reused before the next touch re-queries it.
-/// Cleared earlier on app launch/termination, Home, URL open, unlock, or AX frame aspect change.
-const TOUCH_ROTATION_FRESH: Duration = Duration::from_secs(2);
-
-pub(super) fn fresh_touch_rotation(recorded: Option<(Instant, Rotation)>, now: Instant) -> Option<Rotation> {
-    let (at, r) = recorded?;
-    (now.saturating_duration_since(at) < TOUCH_ROTATION_FRESH).then_some(r)
 }
 
 /// 只给 WDA 短暂掉线留窗口。缓存不能跨进程重启、跨设备或长期代替方向查询。
@@ -885,46 +858,20 @@ mod tests {
         )));
         let shot = Some(crate::core::CachedShot { at: t0, img, thumb: vec![1, 2, 3], png_len: 123, via: "CoreDevice" });
         let max = Duration::from_millis(1500);
-        // fresh and allowed (including a prior lock older than the capture)
-        let (hit, age) = reusable_shot_at(
-            &shot,
-            max,
-            false,
-            t0.checked_sub(Duration::from_secs(10)),
-            t0 + Duration::from_millis(200),
-        )
-        .unwrap();
+        // fresh and allowed
+        let (hit, age) = reusable_shot_at(&shot, max, false, t0 + Duration::from_millis(200)).unwrap();
         assert_eq!(hit.via, "CoreDevice");
         assert_eq!(age, Duration::from_millis(200));
         // exact boundary still hits
-        assert!(reusable_shot_at(&shot, max, false, None, t0 + max).is_some());
+        assert!(reusable_shot_at(&shot, max, false, t0 + max).is_some());
         // expired misses
-        assert!(reusable_shot_at(&shot, max, false, None, t0 + max + Duration::from_millis(1)).is_none());
+        assert!(reusable_shot_at(&shot, max, false, t0 + max + Duration::from_millis(1)).is_none());
         // standalone screenshot (max_age == 0) never reuses cache
-        assert!(reusable_shot_at(&shot, Duration::ZERO, false, None, t0).is_none());
+        assert!(reusable_shot_at(&shot, Duration::ZERO, false, t0).is_none());
         // request that just unlocked the phone never reuses a pre-unlock frame
-        assert!(reusable_shot_at(&shot, max, true, None, t0).is_none());
-        // phone locked at or after capture never reuses a pre-lock frame
-        assert!(reusable_shot_at(&shot, max, false, Some(t0), t0 + Duration::from_millis(10)).is_none());
-        assert!(
-            reusable_shot_at(&shot, max, false, Some(t0 + Duration::from_millis(5)), t0 + Duration::from_millis(10))
-                .is_none()
-        );
+        assert!(reusable_shot_at(&shot, max, true, t0).is_none());
         // empty cache misses
-        assert!(reusable_shot_at(&None, max, false, None, t0).is_none());
-    }
-
-    #[test]
-    fn fresh_touch_rotation_expires_after_ttl() {
-        let t0 = Instant::now();
-        let rec = Some((t0, Rotation::TopToLeft));
-        assert_eq!(fresh_touch_rotation(rec, t0 + Duration::from_millis(500)), Some(Rotation::TopToLeft));
-        assert_eq!(
-            fresh_touch_rotation(rec, t0 + TOUCH_ROTATION_FRESH - Duration::from_millis(1)),
-            Some(Rotation::TopToLeft)
-        );
-        assert_eq!(fresh_touch_rotation(rec, t0 + TOUCH_ROTATION_FRESH), None);
-        assert_eq!(fresh_touch_rotation(None, t0), None);
+        assert!(reusable_shot_at(&None, max, false, t0).is_none());
     }
 
     #[tokio::test]

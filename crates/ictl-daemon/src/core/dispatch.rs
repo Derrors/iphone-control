@@ -620,7 +620,6 @@ impl Daemon {
                         | Request::PressButton { .. }
                 ) {
                     g.dev.sparse_pid = None;
-                    g.dev.rotation_stale = true;
                 }
             }
             // boxed, like the request in `handle`: two of its large state machine on the stack overflowed a test thread

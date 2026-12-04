@@ -175,10 +175,12 @@ impl Tunnel {
     /// Lightweight system-alert read: checks the frontmost PID first.
     /// - When a regular app is in front (`app_pid != SpringBoard`), skips walking the app's tree
     ///   entirely and only reads SpringBoard overlays (`OVERLAY_LIMIT`, `STATUS_BAR` pruned).
-    /// - When SpringBoard itself is in front (Home screen, Spotlight, or a SpringBoard permission
-    ///   dialog), bounds the SpringBoard walk to `OVERLAY_LIMIT` with `STATUS_BAR` pruned so
-    ///   Spotlight's hundreds of search cells don't stall alert checks while system dialogs
-    ///   (`<= 12` elements or top-level `Alert`s) remain fully visible.
+    /// - When SpringBoard itself is in front (Home screen or a SpringBoard permission dialog),
+    ///   walks SpringBoard with `WALK_LIMIT` / `WALK_BUDGET` (`STATUS_BAR` pruned) so crowded
+    ///   home screens aren't silently truncated, reuses `should_reconnect_ax` for empty-tree
+    ///   retries, and returns `nothing_read` on a persistent 0-element read so `restart_stuck_ax`
+    ///   can recover a stuck `axauditd`. Intentionally leaves `ax_empty_pid` untouched (the next
+    ///   [`Self::ax_screen`] clears it whenever SpringBoard is in front).
     pub async fn ax_system_alert(&mut self, wait: Duration) -> Result<AxScreen> {
         let mut sb = self.springboard_pid().await;
         let reused = self.ax_open();
@@ -206,14 +208,17 @@ impl Tunnel {
         let prune = ictl_ax::tree::trait_bit::STATUS_BAR;
         let (mut elements, mut app_cutoff) = {
             let s = self.ax().await?;
-            s.walk_report(app, OVERLAY_LIMIT, OVERLAY_BUDGET, prune).await?
+            s.walk_report(app, WALK_LIMIT, WALK_BUDGET, prune).await?
         };
-        if elements.len() <= 1 && reused {
+        if should_reconnect_ax(elements.len(), reused, None, app.pid, Instant::now()) {
             tracing::debug!("remoteAXService: SpringBoard {} reads empty on alert check, reconnecting", app.pid);
             self.close_ax().await;
             let s = self.ax().await?;
             app = frontmost(s, wait).await?;
-            (elements, app_cutoff) = s.walk_report(app, OVERLAY_LIMIT, OVERLAY_BUDGET, prune).await?;
+            (elements, app_cutoff) = s.walk_report(app, WALK_LIMIT, WALK_BUDGET, prune).await?;
+        }
+        if elements.is_empty() {
+            return Err(nothing_read());
         }
         Ok(AxScreen {
             app: elements,

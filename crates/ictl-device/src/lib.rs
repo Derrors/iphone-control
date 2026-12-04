@@ -1032,6 +1032,11 @@ impl Tunnel {
         false
     }
 
+    /// Closes kept pasteboard RemoteXPC connections that have been idle for 120 s.
+    pub fn close_idle_pasteboard(&mut self) {
+        self.pasteboard.drop_idle();
+    }
+
     /// 在后台启动一个 App（DVT processcontrol，选项 `ActivateSuspended`），先结束已在运行的实例，返回进程号。
     ///
     /// 不带启动参数。前台启动（CoreDevice appservice，或 processcontrol 不带 `ActivateSuspended`）

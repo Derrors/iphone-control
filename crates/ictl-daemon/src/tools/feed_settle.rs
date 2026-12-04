@@ -11,11 +11,11 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ictl_device::ScreenFeed;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast::error::RecvError, mpsc};
 
 use crate::imaging;
@@ -165,7 +165,10 @@ pub(super) async fn settle_from_feed(feed: ScreenFeed, t0: Instant, max: Duratio
     let deadline = t0 + max;
     let first_deadline = (Instant::now() + FIRST_FRAME_TIMEOUT).min(deadline);
 
-    let vf = format!("scale={}:{}:flags=fast_bilinear,format=gray", imaging::THUMB_W, imaging::THUMB_H);
+    // Match `imaging::thumb_of`'s `FilterType::Nearest` (`flags=neighbor`) and normalize limited-range
+    // YUV to full-range `0..255` (`out_range=pc`) so `VISUAL_STILL` and `LOCAL_MOTION` keep identical
+    // sensitivity across the HEVC and PNG settle paths.
+    let vf = format!("scale={}:{}:flags=neighbor:out_range=pc,format=gray", imaging::THUMB_W, imaging::THUMB_H);
     let mut child = tokio::process::Command::new(ffmpeg)
         .args([
             "-hide_banner",
@@ -198,13 +201,31 @@ pub(super) async fn settle_from_feed(feed: ScreenFeed, t0: Instant, max: Duratio
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .ok()?;
 
     let mut stdin = child.stdin.take()?;
     let mut stdout = child.stdout.take()?;
+    let stderr = child.stderr.take()?;
+    let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(2)));
+    let stderr_buf = Arc::clone(&stderr_tail);
+    let _stderr_reader = AbortOnDrop(tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let clipped: String = trimmed.chars().take(200).collect();
+            let mut q = stderr_buf.lock().unwrap_or_else(|p| p.into_inner());
+            if q.len() >= 2 {
+                q.pop_front();
+            }
+            q.push_back(clipped);
+        }
+    }));
     let (ts_tx, mut ts_rx) = mpsc::unbounded_channel::<Instant>();
     let rx_frames = Arc::new(AtomicUsize::new(0));
     let written_frames = Arc::new(AtomicUsize::new(0));
@@ -316,8 +337,9 @@ pub(super) async fn settle_from_feed(feed: ScreenFeed, t0: Instant, max: Duratio
                 }
             }
             Ok(Err(e)) => {
+                let err_tail = stderr_summary(&stderr_tail);
                 tracing::debug!(
-                    "feed_settle fallback: ffmpeg stdout ended (rx={}, written={}, decoded={decoded}): {e}",
+                    "feed_settle fallback: ffmpeg stdout ended (rx={}, written={}, decoded={decoded}, stderr={err_tail:?}): {e}",
                     rx_frames.load(Ordering::Relaxed),
                     written_frames.load(Ordering::Relaxed),
                 );
@@ -325,8 +347,9 @@ pub(super) async fn settle_from_feed(feed: ScreenFeed, t0: Instant, max: Duratio
             }
             Err(_) => {
                 if decoded == 0 {
+                    let err_tail = stderr_summary(&stderr_tail);
                     tracing::debug!(
-                        "feed_settle fallback: timed out waiting for first decoded frame (rx={}, written={})",
+                        "feed_settle fallback: timed out waiting for first decoded frame (rx={}, written={}, stderr={err_tail:?})",
                         rx_frames.load(Ordering::Relaxed),
                         written_frames.load(Ordering::Relaxed),
                     );
@@ -337,9 +360,15 @@ pub(super) async fn settle_from_feed(feed: ScreenFeed, t0: Instant, max: Duratio
     };
 
     drop(_writer);
+    drop(_stderr_reader);
     let _ = child.kill().await;
     let _ = child.wait().await;
     outcome
+}
+
+fn stderr_summary(tail: &Mutex<VecDeque<String>>) -> String {
+    let q = tail.lock().unwrap_or_else(|p| p.into_inner());
+    q.iter().cloned().collect::<Vec<_>>().join("; ")
 }
 
 fn still_moving_msg(max: Duration) -> String {

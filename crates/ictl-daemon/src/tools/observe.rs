@@ -270,9 +270,9 @@ impl Daemon {
         }
     }
 
-    /// 前台是 SpringBoard 时查有没有系统弹窗（权限请求等），有就返回提醒，没有返回空串。
+    /// 前台是 SpringBoard 或有 SpringBoard 系统浮层时查有没有系统弹窗（权限请求等），有就返回提醒，没有返回空串。
     /// 不带 then 的操作做完后调：弹窗挡着时点击、滑动都会落在弹窗上，WDA 却照样报成功。
-    /// 前台是 App 时只多一次约 0.13 秒的查询；在主屏上再多约 0.4 秒
+    /// 只报系统弹窗；App 自有的 `UIAlertController` 弹窗由带判稳的操作经 `alert_note(&tree)` 负责报告。
     /// A system alert in front: the note for the agent, and the alert's own text
     pub(crate) async fn alert_check(&self, g: &mut Inner) -> crate::error::Result<(String, Option<String>)> {
         let w = match self.route(g) {

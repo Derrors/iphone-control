@@ -232,9 +232,6 @@ pub(crate) struct PerDevice {
     pub foreign_wda: Option<bool>,
     /// 最近一次由 WDA 或 SpringBoard 确认的界面旋转及读取时间。只在短暂掉线时给 HID 使用，不持久化
     pub last_rotation: Option<(Instant, Rotation)>,
-    /// 为真时下一次原生 HID 触摸必须重新向 SpringBoard 查方向（切换 App、按 Home、解锁或 AX 根宽高翻转后置位），
-    /// 而不清空 `last_rotation`（`screen()` 仍可用其记住横竖屏）
-    pub rotation_stale: bool,
     /// 开发者镜像连续挂载失败次数，到 3 次清缓存重新下载
     pub ddi_failures: u32,
     /// 原生控制就绪后，上次查开发者镜像和无障碍服务还在不在的时间，和接连几次没查成（[`crate::supervise::native::Liveness`]）

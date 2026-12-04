@@ -20,8 +20,10 @@ use crate::{Device, DeviceError, Result, Rotation, limit, rotation_from_interfac
 /// Aligned with the daemon's default `HID_IDLE` (120 s) so normal AI think intervals don't drop and
 /// re-handshake the lockdown / SpringBoardServices TLS sessions on every step.
 pub(crate) const KEEP_FOR: Duration = Duration::from_secs(120);
-/// What a kept connection gets to answer before a new one is made (over Wi-Fi it answers in tens of milliseconds)
-const KEPT_TRY: Duration = Duration::from_millis(1500);
+/// What a kept connection gets to answer before a new one is made. Healthy warm queries finish in
+/// ~7 ms over USB and tens of milliseconds over Wi-Fi; capping the probe at 400 ms keeps a silently
+/// dropped connection on a dozing Wi-Fi phone from stalling for 1.5 s before falling back to a fresh one.
+const KEPT_TRY: Duration = Duration::from_millis(400);
 
 #[derive(Default)]
 pub(crate) struct Kept {

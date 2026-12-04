@@ -683,8 +683,8 @@ async fn viewer_picture() -> String {
     }
     let Some(version) = version else {
         return ictl_l10n::trf!(
-            "⚠️  没找到 ffmpeg  控制台画面用 MJPEG,流量约为 H.264 的 15 倍,走外网会卡(可选:{})",
-            "⚠️  ffmpeg not found  the viewer's picture uses MJPEG, about 15 times the traffic of H.264, which stutters over the internet (optional: {})",
+            "⚠️  没找到 ffmpeg  控制台画面用 MJPEG,流量约为 H.264 的 15 倍,走外网会卡;iOS 27 起画面判稳也会回退较慢的整屏 PNG 轮询(可选:{})",
+            "⚠️  ffmpeg not found  the viewer's picture uses MJPEG (about 15x H.264 traffic, stutters over the internet) and iOS 27+ visual settling falls back to slower full-screen PNG polling (optional: {})",
             if cfg!(target_os = "macos") { "brew install ffmpeg" } else { "sudo apt install ffmpeg" }
         );
     };
@@ -725,9 +725,9 @@ fn mac_picture(ffmpeg: Option<&str>) -> String {
         ),
         None => ictl_l10n::tr!(
             "✅ 控制台画面用 H.264(VideoToolbox,本程序直接调用,WDA 的画面不需要 ffmpeg)
-   iOS 27 起画面是手机自己的 HEVC 视频:浏览器解不了 HEVC 时要 ffmpeg 转成 H.264,没找到 ffmpeg 就没有画面(可选:brew install ffmpeg)",
+   iOS 27 起画面是手机自己的 HEVC 视频:浏览器解不了 HEVC 时要 ffmpeg 转成 H.264,没找到 ffmpeg 就没有画面,画面判稳也会回退整屏 PNG 轮询(可选:brew install ffmpeg)",
             "✅ The viewer's picture uses H.264 (VideoToolbox, called directly, no ffmpeg needed for WDA's picture)
-   From iOS 27 the picture is the phone's own HEVC video: a browser that can't decode HEVC needs ffmpeg to turn it into H.264, and without ffmpeg it gets no picture (optional: brew install ffmpeg)"
+   From iOS 27 the picture is the phone's own HEVC video: a browser that can't decode HEVC needs ffmpeg to turn it into H.264 (without it, no picture) and visual settling falls back to PNG polling (optional: brew install ffmpeg)"
         )
         .into(),
     }

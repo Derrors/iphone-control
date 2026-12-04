@@ -173,11 +173,6 @@ impl Daemon {
         // the application element covers the screen: its frame is the screen in points, as turned now
         let root = s.app.first().and_then(|e| e.frame).map(|f| ScreenSize { width: f.2, height: f.3 });
         let turned = root.filter(|r| r.width > 1.0 && r.height > 1.0).map(|r| r.width > r.height);
-        if let Some(landscape) = turned
-            && g.dev.last_rotation.is_some_and(|(_, r)| r.is_landscape() != landscape)
-        {
-            g.dev.rotation_stale = true;
-        }
         let springboard_turn =
             if s.springboard_front && g.info.as_ref().is_some_and(|i| i.product_type.starts_with("iPad")) {
                 self.springboard_rotation(g, turned).await
@@ -641,7 +636,8 @@ impl Daemon {
     }
 
     /// A system alert over the screen, natively: inspects SpringBoard overlays when an app is in front (0 app
-    /// elements walked) or a bounded SpringBoard walk when SpringBoard itself is in front.
+    /// elements walked) or SpringBoard itself when SpringBoard is in front. Reports system alerts only; app-owned
+    /// `UIAlertController` dialogs are reported by settle's `alert_note(&tree)`.
     pub(crate) async fn native_alert(&self, g: &mut Inner) -> crate::error::Result<(String, Option<String>)> {
         let screen = self.ax_alert_snapshot(g, AX_WAIT).await?;
         let tree = self.snapshot_tree(g, &screen).await?;

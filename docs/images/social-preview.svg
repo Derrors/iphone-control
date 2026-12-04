@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="iphone-control: Let AI agents operate real iPhones and iPads over USB or Wi-Fi">
+  <title>iphone-control — Social Preview</title>
+  <defs>
+    <linearGradient id="sp-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1220"/>
+      <stop offset="0.55" stop-color="#0b1d33"/>
+      <stop offset="1" stop-color="#082f49"/>
+    </linearGradient>
+    <radialGradient id="sp-glow" cx="0.88" cy="0.24" r="0.48">
+      <stop offset="0" stop-color="#22d3ee" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#22d3ee" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="sp-glow-2" cx="0.14" cy="0.88" r="0.4">
+      <stop offset="0" stop-color="#0ea5e9" stop-opacity="0.14"/>
+      <stop offset="1" stop-color="#0ea5e9" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="sp-dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.2" fill="#67e8f9" fill-opacity="0.11"/>
+    </pattern>
+    <linearGradient id="sp-title" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#a5f3fc"/>
+    </linearGradient>
+    <linearGradient id="logo-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#22d3ee"/>
+      <stop offset="1" stop-color="#0e7490"/>
+    </linearGradient>
+    <linearGradient id="logo-screen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#164e63"/>
+      <stop offset="1" stop-color="#082f49"/>
+    </linearGradient>
+    <linearGradient id="card-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#112238" stop-opacity="0.92"/>
+      <stop offset="1" stop-color="#0c1728" stop-opacity="0.92"/>
+    </linearGradient>
+    <filter id="logo-shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#083344" flood-opacity="0.38"/>
+    </filter>
+  </defs>
+
+  <!-- Full-bleed background -->
+  <rect width="1280" height="640" fill="url(#sp-bg)"/>
+  <rect width="1280" height="640" fill="url(#sp-dots)"/>
+  <rect width="1280" height="640" fill="url(#sp-glow)"/>
+  <rect width="1280" height="640" fill="url(#sp-glow-2)"/>
+
+  <!-- Decorative tap ripples (top-right) -->
+  <g fill="none" stroke="#22d3ee">
+    <circle cx="1148" cy="148" r="44" stroke-opacity="0.5" stroke-width="3"/>
+    <circle cx="1148" cy="148" r="88" stroke-opacity="0.28" stroke-width="2"/>
+    <circle cx="1148" cy="148" r="134" stroke-opacity="0.14" stroke-width="2"/>
+  </g>
+  <circle cx="1148" cy="148" r="14" fill="#fbbf24"/>
+
+  <!-- Brand icon tile -->
+  <g transform="translate(80 76) scale(0.375)">
+    <rect width="512" height="512" rx="116" fill="url(#logo-bg)"/>
+    <g filter="url(#logo-shadow)">
+      <rect x="148" y="64" width="216" height="384" rx="48" fill="#ffffff"/>
+    </g>
+    <rect x="166" y="82" width="180" height="348" rx="32" fill="url(#logo-screen)"/>
+    <rect x="226" y="98" width="60" height="18" rx="9" fill="#0b1220"/>
+    <path d="M256 168 C263 214 278 229 324 236 C278 243 263 258 256 304 C249 258 234 243 188 236 C234 229 249 214 256 168 Z" fill="#ffffff"/>
+    <path d="M310 150 C312 164 316 168 330 170 C316 172 312 176 310 190 C308 176 304 172 290 170 C304 168 308 164 310 150 Z" fill="#67e8f9"/>
+    <rect x="226" y="404" width="60" height="8" rx="4" fill="#ffffff" fill-opacity="0.55"/>
+    <circle cx="366" cy="372" r="74" fill="#fbbf24" stroke="#ffffff" stroke-width="14"/>
+    <path d="M346 330 L346 410 L366 390 L382 424 L398 416 L382 384 L410 382 Z" fill="#0b1220" stroke="#0b1220" stroke-width="6" stroke-linejoin="round"/>
+  </g>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+    <!-- Top pills -->
+    <g transform="translate(310 78)">
+      <rect x="0" y="0" width="122" height="32" rx="16" fill="#0e7490" fill-opacity="0.45" stroke="#22d3ee" stroke-opacity="0.55"/>
+      <text x="61" y="21" text-anchor="middle" font-size="14" font-weight="600" fill="#a5f3fc">MCP Server</text>
+
+      <rect x="134" y="0" width="126" height="32" rx="16" fill="#065f46" fill-opacity="0.45" stroke="#34d399" stroke-opacity="0.55"/>
+      <text x="197" y="21" text-anchor="middle" font-size="14" font-weight="600" fill="#a7f3d0">USB &amp; Wi-Fi</text>
+
+      <rect x="272" y="0" width="144" height="32" rx="16" fill="#1e293b" fill-opacity="0.7" stroke="#64748b" stroke-opacity="0.5"/>
+      <text x="344" y="21" text-anchor="middle" font-size="14" font-weight="600" fill="#e2e8f0">Linux &amp; macOS</text>
+
+      <rect x="428" y="0" width="166" height="32" rx="16" fill="#7c2d12" fill-opacity="0.45" stroke="#fb923c" stroke-opacity="0.5"/>
+      <text x="511" y="21" text-anchor="middle" font-size="14" font-weight="600" fill="#fed7aa">Single Rust Binary</text>
+    </g>
+
+    <!-- Title & Subtitle -->
+    <text x="308" y="182" font-size="68" font-weight="800" letter-spacing="-1" fill="url(#sp-title)">iphone-control</text>
+    <text x="310" y="232" font-size="28" font-weight="600" fill="#e0f2fe">Let AI agents operate real iPhones &amp; iPads</text>
+    <text x="310" y="272" font-size="19" fill="#94a3b8">No Xcode · No paid developer account · No jailbreak · No Apple ID on iOS 27+</text>
+
+    <!-- 3 Feature highlight cards -->
+    <g transform="translate(80 336)">
+      <rect x="0.5" y="0.5" width="352" height="162" rx="18" fill="url(#card-bg)" stroke="#22d3ee" stroke-opacity="0.85"/>
+      <rect x="24" y="24" width="44" height="44" rx="11" fill="url(#logo-bg)"/>
+      <g transform="translate(22 22)"><path d="M24 11 L37 18 L24 25 L11 18 Z" fill="#fff"/><polyline points="11,24 24,31 37,24" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><polyline points="11,30 24,37 37,30" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.6"/></g>
+      <text x="82" y="54" font-size="22" font-weight="700" fill="#f0f9ff">iOS 27+ Native</text>
+      <text x="24" y="106" font-size="16" fill="#cbd5e1">System AX, HID &amp; ~60 fps video.</text>
+      <text x="24" y="132" font-size="16" fill="#94a3b8">Nothing installed; iOS 17–26 uses WDA.</text>
+    </g>
+
+    <g transform="translate(464 336)">
+      <rect x="0.5" y="0.5" width="352" height="162" rx="18" fill="url(#card-bg)" stroke="#155e75" stroke-opacity="0.85"/>
+      <rect x="24" y="24" width="44" height="44" rx="11" fill="url(#logo-bg)"/>
+      <g transform="translate(22 22)" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round"><path d="M11 20 A18 18 0 0 1 37 20" stroke-opacity="0.6"/><path d="M15.5 25 A12 12 0 0 1 32.5 25"/><path d="M20 30 A6 6 0 0 1 28 30"/><circle cx="24" cy="35" r="2.2" fill="#fff" stroke="none"/></g>
+      <text x="82" y="54" font-size="22" font-weight="700" fill="#f0f9ff">Wi-Fi &amp; Multi-Device</text>
+      <text x="24" y="106" font-size="16" fill="#cbd5e1">Unplug to Wi-Fi in seconds.</text>
+      <text x="24" y="132" font-size="16" fill="#94a3b8">Run isolated instances in parallel.</text>
+    </g>
+
+    <g transform="translate(848 336)">
+      <rect x="0.5" y="0.5" width="352" height="162" rx="18" fill="url(#card-bg)" stroke="#155e75" stroke-opacity="0.85"/>
+      <rect x="24" y="24" width="44" height="44" rx="11" fill="url(#logo-bg)"/>
+      <g transform="translate(22 22)"><path d="M24 10 L36 14.5 V23 C36 30.5 31 35.5 24 38 C17 35.5 12 30.5 12 23 V14.5 Z" fill="none" stroke="#fff" stroke-width="3" stroke-linejoin="round"/><polyline points="18.5,24 22.5,28 30,20" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></g>
+      <text x="82" y="54" font-size="22" font-weight="700" fill="#f0f9ff">Human in Control</text>
+      <text x="24" y="106" font-size="16" fill="#cbd5e1">Steer mid-run or take over anytime.</text>
+      <text x="24" y="132" font-size="16" fill="#94a3b8">Approval guard for payments &amp; sends.</text>
+    </g>
+
+    <!-- Bottom bar -->
+    <line x1="80" y1="538" x2="1200" y2="538" stroke="#38bdf8" stroke-opacity="0.22" stroke-width="1"/>
+    <text x="80" y="582" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="19" font-weight="600" fill="#a5f3fc">github.com/Derrors/iphone-control</text>
+    <text x="1200" y="582" text-anchor="end" font-size="18" fill="#94a3b8">Claude Code · Codex · Official MCP Registry · MIT</text>
+  </g>
+</svg>

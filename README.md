@@ -1,6 +1,6 @@
 <div align="center">
   <a href="https://github.com/Derrors/iphone-control">
-    <img src="docs/images/banner.svg" alt="iphone-control: Let AI agents operate a real iPhone" width="100%">
+    <img src="docs/images/banner.svg" alt="iphone-control: Let AI agents operate real iPhones and iPads over USB or Wi-Fi" width="100%">
   </a>
 
   <p align="center">
@@ -68,7 +68,7 @@ Device control has two routes, picked by iOS version:
 ## Features
 
 <p align="center">
-  <img src="docs/images/features.svg" alt="Device control (core): native on iOS 27+, 18 MCP tools, fewer round trips, runs unattended, a person in charge, doctor and alerts. Access: on this machine, remotely. Control page (optional)" width="900">
+  <img src="docs/images/features.svg" alt="Device control (core): native on iOS 27+, USB &amp; Wi-Fi control, 18 MCP tools &amp; batch, multi-device &amp; parallel, human in control, runs unattended. Access: on this machine, remotely. Control page (optional): 60 fps control page" width="900">
 </p>
 
 **Device control (core)**

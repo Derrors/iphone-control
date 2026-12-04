@@ -1,6 +1,6 @@
 <div align="center">
   <a href="https://github.com/Derrors/iphone-control">
-    <img src="docs/images/banner.zh-CN.svg" alt="iphone-control：让 AI agent 操作一台真实的 iPhone" width="100%">
+    <img src="docs/images/banner.zh-CN.svg" alt="iphone-control：让 AI agent 通过 USB 或 Wi-Fi 操作真实的 iPhone 与 iPad" width="100%">
   </a>
 
   <p align="center">
@@ -68,7 +68,7 @@ iphone-control 在 Linux 或 macOS 上用**一个 Rust 二进制**让 AI agent �
 ## 功能特性
 
 <p align="center">
-  <img src="docs/images/features.zh-CN.svg" alt="设备控制（核心）：iOS 27 原生控制、18 个 MCP 工具、少走往返、无人值守、人工把关、诊断与通知。接入：本机接入、远程接入。控制台（可选）" width="900">
+  <img src="docs/images/features.zh-CN.svg" alt="设备控制（核心）：iOS 27 原生控制、USB 与 Wi-Fi 控制、18 个工具与批处理、多设备与多实例并行、人工把关与运行中纠偏、无人值守与自检告警。接入：本机接入、远程接入。控制台（可选）：60 fps 实时控制台" width="900">
 </p>
 
 **设备控制（核心）**

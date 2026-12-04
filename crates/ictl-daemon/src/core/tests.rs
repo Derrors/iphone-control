@@ -507,9 +507,11 @@ async fn queued_request_is_dropped_when_caller_is_gone() {
     let busy = d.inner.lock().await;
     let (tx, rx) = tokio::sync::oneshot::channel();
     tx.send(()).unwrap();
-    let r = d
-        .handle(Request::Status, Instant::now(), CallCtx { gone: Some(rx), expect_udid: None, ..Default::default() })
-        .await;
+    let r = ictl_l10n::scope(
+        ictl_l10n::Lang::Zh,
+        d.handle(Request::Status, Instant::now(), CallCtx { gone: Some(rx), expect_udid: None, ..Default::default() }),
+    )
+    .await;
     drop(busy);
     assert!(matches!(&r, Response::Error { message, .. } if message.contains("已取消")), "{r:?}");
     std::fs::remove_dir_all(dir).unwrap();
@@ -681,7 +683,9 @@ fn persisted_wifi_helpers_are_case_insensitive() {
 async fn coordinate_from_a_previous_view_is_rejected_before_dispatch() {
     let (d, dir) = test_daemon("previous-view");
     let ctx = CallCtx { expect_view: Some("old-view".into()), ..Default::default() };
-    let r = d.handle(Request::Tap { x: 3.0, y: 4.0, count: 1 }, Instant::now(), ctx).await;
+    let r =
+        ictl_l10n::scope(ictl_l10n::Lang::Zh, d.handle(Request::Tap { x: 3.0, y: 4.0, count: 1 }, Instant::now(), ctx))
+            .await;
     assert!(matches!(r, Response::Error { message, retry_as_gesture: false, .. } if message.contains("画面")));
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -733,7 +737,7 @@ async fn a_known_view_losing_its_measurement_cannot_start_a_finger() {
     let ctx = CallCtx { expect_view: Some(g.dev.display.as_ref().unwrap().id.clone()), ..Default::default() };
     drop(g);
     let req = Request::Touch { phase: crate::protocol::TouchPhase::Down, x: 20.0, y: 50.0 };
-    let response = d.handle(req, Instant::now(), ctx).await;
+    let response = ictl_l10n::scope(ictl_l10n::Lang::Zh, d.handle(req, Instant::now(), ctx)).await;
     assert!(matches!(response, Response::Error { message, retry_as_gesture: false, .. } if message.contains("画面")));
     let g = d.inner.lock().await;
     assert!(g.dev.display.is_none());
@@ -746,7 +750,7 @@ async fn a_known_view_losing_its_measurement_cannot_start_a_finger() {
 async fn request_for_another_device_is_refused() {
     let (d, dir) = test_daemon("expect");
     let ctx = CallCtx { gone: None, expect_udid: Some("00008130-AAAA".into()), ..Default::default() };
-    let r = d.handle(Request::Status, Instant::now(), ctx).await;
+    let r = ictl_l10n::scope(ictl_l10n::Lang::Zh, d.handle(Request::Status, Instant::now(), ctx)).await;
     assert!(matches!(&r, Response::Error { message, .. } if message.contains("设备变了")), "{r:?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -768,19 +772,23 @@ fn profile(app_id: &str, devices: &[&str], expires: &str) -> Vec<u8> {
 
 #[test]
 fn wda_down_when_no_device_does_not_promise_recovery() {
-    assert!(wda_down(&DeviceState::Ready, None).starts_with("WDA 不可用(刚掉线)"));
-    let m = wda_down(&DeviceState::Absent, None);
-    assert!(m.contains("手机未连接") && !m.contains("1~2 分钟") && !m.contains("可照常用"), "{m}");
+    ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+        assert!(wda_down(&DeviceState::Ready, None).starts_with("WDA 不可用(刚掉线)"));
+        let m = wda_down(&DeviceState::Absent, None);
+        assert!(m.contains("手机未连接") && !m.contains("1~2 分钟") && !m.contains("可照常用"), "{m}");
+    });
 }
 
 #[test]
 fn wda_down_mentions_hid_fallback_only_from_ios_27() {
-    let info = |v: &str| DeviceInfo { product_version: v.into(), ..Default::default() };
-    let st = DeviceState::WdaStarting { last_error: None };
-    assert!(wda_down(&st, Some(&info("27.0.1"))).contains("可照常用"));
-    assert!(wda_down(&st, None).contains("可照常用"));
-    let old = wda_down(&st, Some(&info("26.6.1")));
-    assert!(old.contains("没有 HID 后备路线") && !old.contains("可照常用"), "{old}");
+    ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+        let info = |v: &str| DeviceInfo { product_version: v.into(), ..Default::default() };
+        let st = DeviceState::WdaStarting { last_error: None };
+        assert!(wda_down(&st, Some(&info("27.0.1"))).contains("可照常用"));
+        assert!(wda_down(&st, None).contains("可照常用"));
+        let old = wda_down(&st, Some(&info("26.6.1")));
+        assert!(old.contains("没有 HID 后备路线") && !old.contains("可照常用"), "{old}");
+    });
 }
 
 const WDA: &str = "com.facebook.WebDriverAgentRunner.xctrunner.TEAM1";
@@ -990,31 +998,34 @@ async fn unlock_reset_takes_a_connected_udid_only() {
 
 #[tokio::test]
 async fn pure_usb_status_and_empty_device_list_keep_usb_text() {
-    use ictl_l10n::{Lang, with_lang};
-    let (d, dir) = test_daemon("pure-usb-d10");
-    let mut g = d.inner.lock().await;
+    use ictl_l10n::{Lang, scope, with_lang};
+    scope(Lang::Zh, async {
+        let (d, dir) = test_daemon("pure-usb-d10");
+        let mut g = d.inner.lock().await;
 
-    // Empty device list without Wi-Fi grants keeps the original USB wording.
-    assert_eq!(d.list_devices_text(&g, false), "USB 上没有接着设备");
-    assert_eq!(with_lang(Lang::En, || d.list_devices_text(&g, false)), "No device connected over USB");
-    g.persisted.selected_udid = Some("AAA".into());
-    assert_eq!(d.list_devices_text(&g, false), "USB 上没有接着设备(选定的是 AAA)");
-    g.persisted.selected_udid = None;
+        // Empty device list without Wi-Fi grants keeps the original USB wording.
+        assert_eq!(d.list_devices_text(&g, false), "USB 上没有接着设备");
+        assert_eq!(with_lang(Lang::En, || d.list_devices_text(&g, false)), "No device connected over USB");
+        g.persisted.selected_udid = Some("AAA".into());
+        assert_eq!(d.list_devices_text(&g, false), "USB 上没有接着设备(选定的是 AAA)");
+        g.persisted.selected_udid = None;
 
-    // Pure USB status omits the redundant ` · USB` link suffix.
-    let usb = Endpoint { udid: "A".into(), device_id: 1, link: Link::Usb, network_address: None };
-    g.device = Some(Device::from_endpoint(&usb));
-    g.connected = vec![usb];
-    g.links.insert("A".into(), vec![Link::Usb]);
-    g.info = Some(DeviceInfo { udid: "A".into(), product_version: "27.0".into(), ..Default::default() });
-    let (text, _) = d.status(&mut g).await;
-    assert!(!text.contains(" · USB"), "pure USB status must stay unchanged: {text}");
+        // Pure USB status omits the redundant ` · USB` link suffix.
+        let usb = Endpoint { udid: "A".into(), device_id: 1, link: Link::Usb, network_address: None };
+        g.device = Some(Device::from_endpoint(&usb));
+        g.connected = vec![usb];
+        g.links.insert("A".into(), vec![Link::Usb]);
+        g.info = Some(DeviceInfo { udid: "A".into(), product_version: "27.0".into(), ..Default::default() });
+        let (text, _) = d.status(&mut g).await;
+        assert!(!text.contains(" · USB"), "pure USB status must stay unchanged: {text}");
 
-    // Once Wi-Fi is also available, status reports the dual link.
-    g.links.insert("A".into(), vec![Link::Usb, Link::Wifi]);
-    let (dual, _) = d.status(&mut g).await;
-    assert!(dual.contains(" · USB（Wi-Fi 也可用）"), "{dual}");
-    std::fs::remove_dir_all(dir).unwrap();
+        // Once Wi-Fi is also available, status reports the dual link.
+        g.links.insert("A".into(), vec![Link::Usb, Link::Wifi]);
+        let (dual, _) = d.status(&mut g).await;
+        assert!(dual.contains(" · USB（Wi-Fi 也可用）"), "{dual}");
+        std::fs::remove_dir_all(dir).unwrap();
+    })
+    .await;
 }
 
 #[tokio::test]

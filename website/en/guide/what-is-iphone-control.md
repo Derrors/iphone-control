@@ -44,7 +44,7 @@ The core is device control: a long-running daemon owns the phone and keeps servi
 Other models and iOS versions should work but are untested — [reports](https://github.com/Derrors/iphone-control/issues) are welcome.
 
 ::: tip Output language
-The CLI, `doctor` output and MCP tool results are in Simplified Chinese by default; set `IPHONE_CONTROL_LANG=en` for English, see [Configuration](./configuration).
+The CLI, `doctor` output and MCP tool results follow your system locale (`zh*` for Simplified Chinese, otherwise English); set `IPHONE_CONTROL_LANG=en` or `zh` to override, see [Configuration](./configuration).
 :::
 
 ## Limitations

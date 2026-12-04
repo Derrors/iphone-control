@@ -32,7 +32,7 @@ MCP 服务每次调用都重新连守护进程，守护进程重启（`service r
 }
 ```
 
-要开启[开发者工具](./tools#开发者工具-显式开启)或英文界面，在 `iphone` 这一项里加 `"env": {"IPHONE_CONTROL_DEV_TOOLS": "1", "IPHONE_CONTROL_LANG": "en"}`。
+要开启[开发者工具](./tools#开发者工具-显式开启)或显式指定语言，在 `iphone` 这一项里加 `"env": {"IPHONE_CONTROL_DEV_TOOLS": "1", "IPHONE_CONTROL_LANG": "zh"}`（或 `"en"`）。
 
 macOS 上没有 `XDG_RUNTIME_DIR`，socket 在 `~/.local/share/iphone-control/ctl.sock`，同样以 `mcp-config` 打印的为准。Claude Desktop 的配置文件在 `~/Library/Application Support/Claude/claude_desktop_config.json`。
 

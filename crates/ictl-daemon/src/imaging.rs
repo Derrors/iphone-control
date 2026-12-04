@@ -301,7 +301,8 @@ mod tests {
 
     #[test]
     fn full_screen_is_scaled_to_points() {
-        let (j, cap) = full_screen(&png(1290, 2796), SCREEN, "WDA").unwrap();
+        let (j, cap) =
+            ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || full_screen(&png(1290, 2796), SCREEN, "WDA").unwrap());
         assert_eq!(jpeg_size(&j), (430, 932));
         assert_eq!(cap, "430x932 点,图像像素即点坐标(经 WDA)");
     }
@@ -316,7 +317,8 @@ mod tests {
     #[test]
     fn portrait_screenshot_with_landscape_size_is_not_squashed() {
         let land = ScreenSize { width: 1024.0, height: 768.0 };
-        let (j, cap) = full_screen(&png(1536, 2048), land, "WDA").unwrap();
+        let (j, cap) =
+            ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || full_screen(&png(1536, 2048), land, "WDA").unwrap());
         assert_eq!(jpeg_size(&j), (768, 1024));
         assert_eq!(cap, "768x1024 点,图像像素即点坐标(经 WDA)");
         let (j, _) = full_screen(&png(2048, 1536), land, "WDA").unwrap();
@@ -346,7 +348,9 @@ mod tests {
     #[test]
     fn region_outside_screen_errors() {
         assert_eq!(
-            plan_zoom(1290, 2796, SCREEN, 500.0, 10.0, 50.0, 50.0).unwrap_err(),
+            ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+                plan_zoom(1290, 2796, SCREEN, 500.0, 10.0, 50.0, 50.0).unwrap_err()
+            }),
             "放大区域不在屏幕内(屏幕 430x932 点)"
         );
     }
@@ -354,7 +358,9 @@ mod tests {
     /// 回归用例 #16：倍数保留 3 位有效数字（2 位会让右边缘差约 1.4 点）
     #[test]
     fn zoom_caption_uses_three_significant_digits() {
-        let (j, cap) = region(&png(1290, 2796), SCREEN, (0.0, 55.0, 430.0, 40.0), "WDA").unwrap();
+        let (j, cap) = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+            region(&png(1290, 2796), SCREEN, (0.0, 55.0, 430.0, 40.0), "WDA").unwrap()
+        });
         assert_eq!(jpeg_size(&j).0, 1200);
         assert_eq!(
             cap,

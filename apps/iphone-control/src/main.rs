@@ -614,13 +614,13 @@ fn refuse_for_named(named: Option<&str>, instead: &str) -> anyhow::Result<()> {
 
 /// MCP 进程由客户端直接拉起本程序：显式带上 socket，免得 Claude Code 的环境里没有 XDG_RUNTIME_DIR 时算出别的位置；
 /// 带 --local，设置文件或环境里连别处的地址、别的实例名都不会把它带走。命名实例的服务名是 iphone-<名字>。
-/// 英文、开发者工具开关写进注册命令：MCP 客户端不带用户 shell 的环境
+/// 语言、开发者工具开关写进注册命令：MCP 客户端不带用户 shell 的环境（也不一定带 LANG）
 fn mcp_config(socket: &Path, named: Option<&str>) -> anyhow::Result<String> {
     Ok(mcp_command(&service::stable_exe()?, socket, named))
 }
 
 fn mcp_command(exe: &Path, socket: &Path, named: Option<&str>) -> String {
-    let lang = if ictl_l10n::is_en() { format!("-e {}=en ", ictl_l10n::ENV) } else { String::new() };
+    let lang = format!("-e {}={} ", ictl_l10n::ENV, ictl_l10n::lang().code());
     let dev = if ictl_mcp::dev_tools_enabled() { "-e IPHONE_CONTROL_DEV_TOOLS=1 " } else { "" };
     let server = named.map(|n| format!("iphone-{n}")).unwrap_or_else(|| "iphone".into());
     format!(
@@ -805,17 +805,23 @@ mod tests {
         assert!(Cli::try_parse_from(["iphone-control", "update", "rollback"]).is_err(), "rollback was removed");
     }
 
-    /// 英文时注册命令带上语言（MCP 客户端不带用户 shell 的环境）；中文时不带
+    /// 注册命令始终带上当前语言（MCP 客户端不带用户 shell 的环境，也不一定带 LANG）
     #[test]
     fn mcp_config_carries_english() {
         let cmd = |l| with_lang(l, || mcp_command(Path::new("/b/iphone-control"), Path::new("/s"), None));
-        assert_eq!(cmd(Lang::Zh), "claude mcp add iphone -s user -- /b/iphone-control --socket /s mcp --local");
+        assert_eq!(
+            cmd(Lang::Zh),
+            "claude mcp add iphone -s user -e IPHONE_CONTROL_LANG=zh -- /b/iphone-control --socket /s mcp --local"
+        );
         assert_eq!(
             cmd(Lang::En),
             "claude mcp add iphone -s user -e IPHONE_CONTROL_LANG=en -- /b/iphone-control --socket /s mcp --local"
         );
         let named = with_lang(Lang::Zh, || mcp_command(Path::new("/b/i"), Path::new("/run/ipad.sock"), Some("ipad")));
-        assert_eq!(named, "claude mcp add iphone-ipad -s user -- /b/i --socket /run/ipad.sock mcp --local");
+        assert_eq!(
+            named,
+            "claude mcp add iphone-ipad -s user -e IPHONE_CONTROL_LANG=zh -- /b/i --socket /run/ipad.sock mcp --local"
+        );
     }
 
     /// `mcp`'s own `--local` or token file, in either form, after any root options; not a prompt that reads the

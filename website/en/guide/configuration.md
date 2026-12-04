@@ -25,7 +25,7 @@ iphone-control service restart
 | Variable | Default | Meaning |
 |---|---|---|
 | `HTTP_PROXY` / `HTTPS_PROXY` | direct | Proxy for Apple, anisette, Developer Disk Image and notification traffic |
-| `IPHONE_CONTROL_LANG` | `zh` | Language: `zh` or `en`. Applies to tool descriptions and results, CLI output, logs and notifications. The MCP server and the CLI each send their own setting and the daemon answers in it; logs and notifications follow the daemon's own setting. See the note below the table |
+| `IPHONE_CONTROL_LANG` | system locale | Language: `zh` or `en`. When unset, follows the system locale (`LC_ALL`, `LC_MESSAGES`, `LANG`, plus `LANGUAGE` when `LANG` is neither `C` nor `POSIX`: `zh*` for Simplified Chinese, otherwise English). Applies to tool descriptions and results, CLI output, logs and notifications. The MCP server and the CLI each send their own setting and the daemon answers in it; logs and notifications follow the daemon's own setting. See the note below the table |
 | `IPHONE_CONTROL_DEV_TOOLS` | off | `1` adds the [developer tools](./tools#developer-tools-opt-in) to the MCP server: logs, crash reports, installing and removing apps, and Web Inspector (JavaScript in web pages and WebViews). See [Security](./security) for the risks. See the note below the table |
 | `IPHONE_CONTROL_INSTANCE` | empty | Like `--instance`: the named instance (one daemon per device, registered by `instance add`) the CLI and the MCP server use; without it the default instance. `daemon` and `viewer` don't take it, only `--instance` on their command line (the default instance's services read the shared settings too) |
 
@@ -56,7 +56,7 @@ iphone-control service restart
 | `ICTL_WIFI_DISCOVERY` | `auto` | Who finds phones on Wi-Fi. `self`: the daemon looks for them on the local network (Bonjour) and keeps them alive, so usbmuxd needn't support network devices; `usbmuxd`: the network devices usbmuxd lists. `auto` is `self` on Linux and `usbmuxd` on macOS |
 | `OFFLINE_ALERT_MIN` | `10` | Notify after the phone has been offline this many minutes; `0` disables |
 
-The AI client starts the MCP server, and variables set in its registration win over the settings file. The guide and `iphone-control mcp-config` put `IPHONE_CONTROL_LANG=en` and `IPHONE_CONTROL_DEV_TOOLS=1` into the registration command when they are set, so after changing either one, register again: run `iphone-control setup --reconfigure`, pick MCP registration, and open a new session.
+The AI client starts the MCP server, and variables set in its registration win over the settings file. The guide and `iphone-control mcp-config` put the active `IPHONE_CONTROL_LANG` (`zh` or `en`) and, when enabled, `IPHONE_CONTROL_DEV_TOOLS=1` into the registration command, so after changing either one, register again: run `iphone-control setup --reconfigure`, pick MCP registration, and open a new session.
 
 For clients configured with JSON, see [Connect an AI Client](./mcp-clients#claude-desktop-cursor-and-others).
 

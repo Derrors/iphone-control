@@ -6,8 +6,10 @@
 //! `trf!` is the `format!` counterpart (same placeholders in both literals).
 //!
 //! The language is read once from `IPHONE_CONTROL_LANG` (`en`/`english`/`en_US…` → English,
-//! `zh`/`chinese`/`zh_CN…` → Chinese). Unset or unknown keeps Simplified Chinese, the language the
-//! project started with, so existing setups don't change.
+//! `zh`/`chinese`/`zh_CN…` → Chinese). When unset or unrecognised, it follows the system locale
+//! (`LC_ALL`, `LC_MESSAGES`, `LANG`, plus `LANGUAGE` when `LANG` is neither `C` nor `POSIX`):
+//! Chinese (`zh*`) uses Simplified Chinese, and anything else (including unset / `C` / `POSIX`)
+//! defaults to English.
 //!
 //! The client decides: the MCP server and the CLI send their language with every request, and the daemon
 //! answers that request in it ([`scope`]). Requests from older clients carry no language and get Chinese.
@@ -33,11 +35,50 @@ pub const ENV: &str = "IPHONE_CONTROL_LANG";
 /// Parse a language name; `None` for anything unrecognised
 pub fn parse(value: &str) -> Option<Lang> {
     let v = value.trim().to_ascii_lowercase();
-    let v = v.split(['_', '-', '.']).next().unwrap_or_default();
+    let v = v.split(['_', '-', '.', '@']).next().unwrap_or_default();
     match v {
         "en" | "english" => Some(Lang::En),
         "zh" | "chinese" | "cn" => Some(Lang::Zh),
         _ => None,
+    }
+}
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|s| !s.trim().is_empty())
+}
+
+fn is_posix_c(locale: &str) -> bool {
+    let base = locale.trim().split(['.', '@']).next().unwrap_or_default();
+    base.eq_ignore_ascii_case("C") || base.eq_ignore_ascii_case("POSIX")
+}
+
+/// Resolve the process language from `IPHONE_CONTROL_LANG` and POSIX/GNU locale variables.
+fn resolve_with(mut get: impl FnMut(&str) -> Option<String>) -> Lang {
+    if let Some(l) = non_empty(get(ENV)).and_then(|v| parse(&v)) {
+        return l;
+    }
+    // POSIX precedence: LC_ALL overrides LC_MESSAGES and LANG (and GNU LANGUAGE).
+    if let Some(v) = non_empty(get("LC_ALL")).or_else(|| non_empty(get("LC_MESSAGES"))) {
+        return match parse(&v) {
+            Some(Lang::Zh) => Lang::Zh,
+            _ => Lang::En,
+        };
+    }
+    let Some(lang) = non_empty(get("LANG")) else {
+        return Lang::En;
+    };
+    if is_posix_c(&lang) {
+        return Lang::En;
+    }
+    // GNU gettext preference list (e.g. Ubuntu desktops with LANG=en_US.UTF-8 and LANGUAGE=zh_CN:zh).
+    if let Some(list) = non_empty(get("LANGUAGE"))
+        && let Some(l) = list.split(':').find_map(parse)
+    {
+        return l;
+    }
+    match parse(&lang) {
+        Some(Lang::Zh) => Lang::Zh,
+        _ => Lang::En,
     }
 }
 
@@ -81,14 +122,14 @@ pub fn lang() -> Lang {
     own_lang()
 }
 
-/// The process's own setting (`IPHONE_CONTROL_LANG`, decided on first use), ignoring a request's language
-/// ([`scope`]) and [`with_lang`]
+/// The process's own setting (`IPHONE_CONTROL_LANG`, or the system locale when unset, decided on first use),
+/// ignoring a request's language ([`scope`]) and [`with_lang`]
 pub fn own_lang() -> Lang {
     match LANG.load(Ordering::Relaxed) {
         1 => Lang::Zh,
         2 => Lang::En,
         _ => {
-            let l = std::env::var(ENV).ok().and_then(|v| parse(&v)).unwrap_or(Lang::Zh);
+            let l = resolve_with(|k| std::env::var(k).ok());
             set(l);
             l
         }
@@ -272,8 +313,49 @@ mod tests {
         assert_eq!(parse(" English "), Some(Lang::En));
         assert_eq!(parse("zh_CN"), Some(Lang::Zh));
         assert_eq!(parse("zh-Hans"), Some(Lang::Zh));
+        assert_eq!(parse("zh@hans"), Some(Lang::Zh));
         assert_eq!(parse("de"), None);
         assert_eq!(parse(""), None);
+    }
+
+    #[test]
+    fn resolves_language_from_env_and_system_locale() {
+        let resolve = |pairs: &[(&str, &str)]| {
+            resolve_with(|k| pairs.iter().find(|(key, _)| *key == k).map(|(_, v)| (*v).to_owned()))
+        };
+        // Explicit IPHONE_CONTROL_LANG always wins over system locale.
+        assert_eq!(resolve(&[(ENV, "zh"), ("LANG", "en_US.UTF-8"), ("LC_ALL", "C")]), Lang::Zh);
+        assert_eq!(resolve(&[(ENV, "en"), ("LANG", "zh_CN.UTF-8"), ("LC_ALL", "zh_CN.UTF-8")]), Lang::En);
+        // Empty or unrecognised IPHONE_CONTROL_LANG falls through to the system locale.
+        assert_eq!(resolve(&[(ENV, ""), ("LANG", "zh_CN.UTF-8")]), Lang::Zh);
+        assert_eq!(resolve(&[(ENV, "fr"), ("LANG", "zh_CN.UTF-8")]), Lang::Zh);
+        assert_eq!(resolve(&[(ENV, "fr"), ("LANG", "en_US.UTF-8")]), Lang::En);
+        // Unset or non-zh locales default to English.
+        assert_eq!(resolve(&[]), Lang::En);
+        assert_eq!(resolve(&[("LANG", "en_US.UTF-8")]), Lang::En);
+        assert_eq!(resolve(&[("LANG", "ja_JP.UTF-8")]), Lang::En);
+        assert_eq!(resolve(&[("LANG", "de_DE.UTF-8")]), Lang::En);
+        assert_eq!(resolve(&[("LANG", "C")]), Lang::En);
+        assert_eq!(resolve(&[("LANG", "C.UTF-8")]), Lang::En);
+        assert_eq!(resolve(&[("LANG", "POSIX")]), Lang::En);
+        // Chinese locales resolve to Chinese.
+        assert_eq!(resolve(&[("LANG", "zh_CN.UTF-8")]), Lang::Zh);
+        assert_eq!(resolve(&[("LANG", "zh_TW.UTF-8")]), Lang::Zh);
+        assert_eq!(resolve(&[("LANG", "zh_HK.UTF-8")]), Lang::Zh);
+        assert_eq!(resolve(&[("LANG", "zh-Hans")]), Lang::Zh);
+        // POSIX precedence: LC_ALL > LC_MESSAGES > LANG; empty values are skipped.
+        assert_eq!(resolve(&[("LC_ALL", "C"), ("LANG", "zh_CN.UTF-8"), ("LANGUAGE", "zh_CN:zh")]), Lang::En);
+        assert_eq!(resolve(&[("LC_ALL", "en_US.UTF-8"), ("LANG", "zh_CN.UTF-8"), ("LANGUAGE", "zh_CN")]), Lang::En);
+        assert_eq!(resolve(&[("LC_ALL", "zh_CN.UTF-8"), ("LANG", "en_US.UTF-8")]), Lang::Zh);
+        assert_eq!(resolve(&[("LC_ALL", ""), ("LC_MESSAGES", "zh_CN.UTF-8"), ("LANG", "en_US.UTF-8")]), Lang::Zh);
+        assert_eq!(resolve(&[("LC_MESSAGES", "en_US.UTF-8"), ("LANG", "zh_CN.UTF-8")]), Lang::En);
+        assert_eq!(resolve(&[("LC_ALL", ""), ("LC_MESSAGES", ""), ("LANG", "zh_CN.UTF-8")]), Lang::Zh);
+        // GNU LANGUAGE preference list applies when LANG is neither C nor POSIX.
+        assert_eq!(resolve(&[("LANG", "en_US.UTF-8"), ("LANGUAGE", "zh_CN:zh:en_US")]), Lang::Zh);
+        assert_eq!(resolve(&[("LANG", "zh_CN.UTF-8"), ("LANGUAGE", "en_US:zh_CN")]), Lang::En);
+        assert_eq!(resolve(&[("LANG", "en_US.UTF-8"), ("LANGUAGE", "fr:de")]), Lang::En);
+        assert_eq!(resolve(&[("LANG", "C.UTF-8"), ("LANGUAGE", "zh_CN:zh")]), Lang::En);
+        assert_eq!(resolve(&[("LANG", "POSIX"), ("LANGUAGE", "zh_CN:zh")]), Lang::En);
     }
 
     #[tokio::test]

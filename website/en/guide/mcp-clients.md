@@ -32,7 +32,7 @@ Add this to the client's MCP configuration, with the program path and arguments 
 }
 ```
 
-To turn on the [developer tools](./tools#developer-tools-opt-in) or English, add `"env": {"IPHONE_CONTROL_DEV_TOOLS": "1", "IPHONE_CONTROL_LANG": "en"}` to the `iphone` entry.
+To turn on the [developer tools](./tools#developer-tools-opt-in) or pin the language, add `"env": {"IPHONE_CONTROL_DEV_TOOLS": "1", "IPHONE_CONTROL_LANG": "en"}` (or `"zh"`) to the `iphone` entry.
 
 macOS has no `XDG_RUNTIME_DIR`, so the socket is `~/.local/share/iphone-control/ctl.sock`; again, use what `mcp-config` prints. Claude Desktop's configuration file is `~/Library/Application Support/Claude/claude_desktop_config.json`.
 

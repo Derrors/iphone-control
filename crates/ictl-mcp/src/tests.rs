@@ -632,7 +632,9 @@ fn unknown_arguments_are_refused() {
 
 #[test]
 fn batch_steps_refuse_unknown_arguments() {
-    let bad = |step: Value| batch_steps(&args(json!({"steps": [step]}))).unwrap_err();
+    let bad = |step: Value| {
+        ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || batch_steps(&args(json!({"steps": [step]}))).unwrap_err())
+    };
     let e = bad(json!({"tool": "iphone_wait_for", "text": "x", "until": "disappeared"}));
     assert!(e.contains("第 1 步") && e.contains("until"), "{e}");
     // a step's then would be ignored (the batch's then applies): refused, not dropped
@@ -672,9 +674,10 @@ fn batch_steps_are_checked_before_anything_runs() {
         }
     );
     // 第 2 步参数错：一步都不执行，报出是第几步
-    let e =
+    let e = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
         batch_steps(&args(json!({"steps": [{"tool": "iphone_tap", "x": 1, "y": 2}, {"tool": "iphone_tap", "x": 1}]})))
-            .unwrap_err();
+            .unwrap_err()
+    });
     assert!(e.contains("第 2 步"), "{e}");
     // 看界面的工具、未知工具、批量套批量都不行
     for bad in ["iphone_screenshot", "iphone_batch", "rm"] {
@@ -800,7 +803,9 @@ fn screenshot_region_needs_all_four() {
         Request::Screenshot { region: Some((0.0, 55.0, 430.0, 40.0)) }
     );
     assert_eq!(
-        to_request("iphone_screenshot", &args(json!({"x": 10, "y": 10}))).unwrap_err(),
+        ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+            to_request("iphone_screenshot", &args(json!({"x": 10, "y": 10}))).unwrap_err()
+        }),
         "放大区域要同时给出 x、y、width、height"
     );
 }

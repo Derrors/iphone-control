@@ -224,7 +224,8 @@ async fn typing_over_a_selection_is_judged_after_one_reread() {
 #[tokio::test]
 async fn replaces_the_focused_field_then_presses_return() {
     let f = Fake::new("SearchField", "wifi");
-    assert_eq!(replace(&f, "蓝牙", true).await.unwrap(), "已替换为 2 个字符，并按了回车");
+    let r = ictl_l10n::scope(ictl_l10n::Lang::Zh, replace(&f, "蓝牙", true)).await.unwrap();
+    assert_eq!(r, "已替换为 2 个字符，并按了回车");
     let f = f.0.into_inner().unwrap();
     assert_eq!(f.value, "蓝牙");
     assert_eq!(f.keys, ["蓝牙", "\n"]);
@@ -234,7 +235,8 @@ async fn replaces_the_focused_field_then_presses_return() {
 #[tokio::test]
 async fn empty_text_empties_the_field() {
     let f = Fake::new("TextField", "wifi");
-    assert_eq!(replace(&f, "", false).await.unwrap(), "已清空输入框");
+    let r = ictl_l10n::scope(ictl_l10n::Lang::Zh, replace(&f, "", false)).await.unwrap();
+    assert_eq!(r, "已清空输入框");
     let f = f.0.into_inner().unwrap();
     assert_eq!((f.value.as_str(), f.keys.len()), ("", 0));
 }
@@ -275,7 +277,7 @@ async fn a_field_holding_the_text_is_left_alone() {
 async fn dropped_last_characters_are_typed_again() {
     let f = Fake::new("TextField", "old");
     f.0.lock().unwrap().drop_next = 2;
-    let r = replace(&f, "故宫博物院", false).await.unwrap();
+    let r = ictl_l10n::scope(ictl_l10n::Lang::Zh, replace(&f, "故宫博物院", false)).await.unwrap();
     assert!(r.contains("2 个字没输进去"), "{r}");
     assert_eq!(f.0.into_inner().unwrap().value, "故宫博物院");
 }
@@ -285,7 +287,7 @@ async fn dropped_last_characters_are_typed_again() {
 async fn a_mismatch_is_refused_without_return() {
     let f = Fake::new("TextField", "wifi");
     f.0.lock().unwrap().mangle = |s| s.to_uppercase();
-    let e = replace(&f, "bluetooth", true).await.unwrap_err();
+    let e = ictl_l10n::scope(ictl_l10n::Lang::Zh, replace(&f, "bluetooth", true)).await.unwrap_err();
     assert!(e.contains("原来的文字已经删掉了") && e.contains("BLUETOOTH") && e.contains("没有按回车"), "{e}");
     assert!(!f.0.into_inner().unwrap().keys.contains(&"\n".to_owned()));
 }
@@ -293,13 +295,15 @@ async fn a_mismatch_is_refused_without_return() {
 #[tokio::test]
 async fn password_fields_and_missing_keyboards_are_refused_untouched() {
     let f = Fake::new("SecureTextField", "secret");
-    assert!(replace(&f, "x", true).await.unwrap_err().contains("密码框"));
+    assert!(ictl_l10n::scope(ictl_l10n::Lang::Zh, replace(&f, "x", true)).await.unwrap_err().contains("密码框"));
     let f = f.0.into_inner().unwrap();
     assert_eq!((f.value.as_str(), f.keys.len()), ("secret", 0));
 
     let f = Fake::new("TextField", "wifi");
     f.0.lock().unwrap().keyboard = false;
-    assert!(replace(&f, "x", false).await.unwrap_err().starts_with("屏幕上没有键盘"));
+    assert!(
+        ictl_l10n::scope(ictl_l10n::Lang::Zh, replace(&f, "x", false)).await.unwrap_err().starts_with("屏幕上没有键盘")
+    );
     assert!(!f.0.into_inner().unwrap().seen.iter().any(|s| s.contains("/element/active")));
 }
 

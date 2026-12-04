@@ -636,10 +636,12 @@ mod tests {
         let agents = Agents::new(Path::new("/nonexistent/ctl.sock")).unwrap();
         let scoped = v(&["com.apple.Preferences", "com.apple.mobiletimer"]);
         for backend in Backend::ALL {
-            let plain = agents.agent_args(backend, Path::new("/x/t.token"), "看看设置", &[]).join("\n");
-            let limited = agents.agent_args(backend, Path::new("/x/t.token"), "看看设置", &scoped).join("\n");
-            assert!(!plain.contains("com.apple.Preferences"), "{backend:?}: no scope, nothing about one");
-            assert!(limited.contains("com.apple.Preferences、com.apple.mobiletimer"), "{backend:?}");
+            ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+                let plain = agents.agent_args(backend, Path::new("/x/t.token"), "看看设置", &[]).join("\n");
+                let limited = agents.agent_args(backend, Path::new("/x/t.token"), "看看设置", &scoped).join("\n");
+                assert!(!plain.contains("com.apple.Preferences"), "{backend:?}: no scope, nothing about one");
+                assert!(limited.contains("com.apple.Preferences、com.apple.mobiletimer"), "{backend:?}");
+            });
         }
     }
 

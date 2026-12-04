@@ -25,7 +25,7 @@ iphone-control service restart
 | 变量 | 默认 | 含义 |
 |---|---|---|
 | `HTTP_PROXY` / `HTTPS_PROXY` | 直连 | 访问苹果、anisette、开发者镜像、推送通知用的代理 |
-| `IPHONE_CONTROL_LANG` | `zh` | 界面语言：`zh` 或 `en`。工具说明和结果、命令行输出、日志、通知都按它。MCP 和命令行各自按自己的设置请求，守护进程按请求的语言回答；日志和通知按守护进程自己的设置。见下方说明 |
+| `IPHONE_CONTROL_LANG` | 跟随系统 | 界面语言：`zh` 或 `en`。未设置时按系统语言自动判断（`LC_ALL`、`LC_MESSAGES`、`LANG`，以及 `LANG` 非 `C`/`POSIX` 时的 `LANGUAGE`：`zh*` 用简体中文，其余默认英文）。工具说明和结果、命令行输出、日志、通知都按它。MCP 和命令行各自按自己的设置请求，守护进程按请求的语言回答；日志和通知按守护进程自己的设置。见下方说明 |
 | `IPHONE_CONTROL_DEV_TOOLS` | 关 | 设为 `1` 时 MCP 服务多出[开发者工具](./tools#开发者工具-显式开启)：日志、崩溃报告、安装和卸载 App、Web Inspector（在网页和 WebView 里执行 JavaScript）。风险见[安全与隐私](./security)。见下方说明 |
 | `IPHONE_CONTROL_INSTANCE` | 空 | 同 `--instance`：命令行和 MCP 服务用哪个命名实例（`instance add` 登记的，一台设备一个守护进程）；不设就是默认实例。`daemon`、`viewer` 不看它，只认命令行上的 `--instance`（默认实例的服务也会读到共用设置里的这一项） |
 
@@ -56,7 +56,7 @@ iphone-control service restart
 | `ICTL_WIFI_DISCOVERY` | `auto` | 谁来发现经 Wi-Fi 的手机。`self`：守护进程自己在局域网里找（Bonjour）并保活，不需要 usbmuxd 支持网络设备；`usbmuxd`：用 usbmuxd 列出的网络设备。`auto` 在 Linux 上是 `self`，在 macOS 上是 `usbmuxd` |
 | `OFFLINE_ALERT_MIN` | `10` | 手机离线超过几分钟推送提醒，`0` 不提醒 |
 
-MCP 服务由 AI 客户端拉起，注册时写进去的环境变量优先于设置文件。引导和 `iphone-control mcp-config` 会把当时的 `IPHONE_CONTROL_LANG=en`、`IPHONE_CONTROL_DEV_TOOLS=1` 写进注册命令，所以改了这两项以后要重新注册：运行 `iphone-control setup --reconfigure` 选「注册 MCP」，再开一个新的会话。
+MCP 服务由 AI 客户端拉起，注册时写进去的环境变量优先于设置文件。引导和 `iphone-control mcp-config` 会把当时的 `IPHONE_CONTROL_LANG`（`zh` 或 `en`）以及开启时的 `IPHONE_CONTROL_DEV_TOOLS=1` 写进注册命令，所以改了这两项以后要重新注册：运行 `iphone-control setup --reconfigure` 选「注册 MCP」，再开一个新的会话。
 
 用 JSON 配置的客户端见[接入 AI 客户端](./mcp-clients#claude-desktop、cursor-等)。
 

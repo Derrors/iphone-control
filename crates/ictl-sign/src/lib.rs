@@ -680,7 +680,10 @@ mod tests {
         let root = std::env::temp_dir().join(format!("ictl-verify-{}", uuid::Uuid::new_v4()));
         let app = signed_fake(&root, true, &["UDID-1"]);
         assert!(verify_signed(&app, "UDID-1", Some(b"CERT-A")).is_ok());
-        assert!(verify_signed(&app, "UDID-2", None).unwrap_err().to_string().contains("没有这台手机"));
+        assert!(
+            ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || verify_signed(&app, "UDID-2", None).unwrap_err().to_string())
+                .contains("没有这台手机")
+        );
         // 描述文件生成后证书被换掉（本地无私钥时 plume 会吊销重建）
         let cert_err =
             ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || verify_signed(&app, "UDID-1", Some(b"CERT-B")).unwrap_err());

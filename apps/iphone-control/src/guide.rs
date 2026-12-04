@@ -597,10 +597,7 @@ fn register_mcp(cli: &Cli, force: bool) -> anyhow::Result<()> {
     let exe = service::stable_exe()?;
     let socket = cli.socket.to_string_lossy().into_owned();
     let exe = exe.to_string_lossy().into_owned();
-    let mut env_args: Vec<String> = Vec::new();
-    if ictl_l10n::is_en() {
-        env_args.push(format!("{}=en", ictl_l10n::ENV));
-    }
+    let mut env_args: Vec<String> = vec![format!("{}={}", ictl_l10n::ENV, ictl_l10n::lang().code())];
     if ictl_mcp::dev_tools_enabled() {
         env_args.push("IPHONE_CONTROL_DEV_TOOLS=1".into());
     }

@@ -9,7 +9,7 @@ iphone-control doctor    # checks each layer and prints a fix for every failure
 
 ## States
 
-Messages are in Simplified Chinese by default, and in English with `IPHONE_CONTROL_LANG=en`. The table lists both wordings. The daemon re-checks every 10 seconds and moves on by itself once the cause is fixed.
+Messages follow your system locale (`zh*` for Simplified Chinese, otherwise English), or `IPHONE_CONTROL_LANG=en|zh` when set. The table lists both wordings. The daemon re-checks every 10 seconds and moves on by itself once the cause is fixed.
 
 | `status` shows | Meaning | What to do |
 |---|---|---|

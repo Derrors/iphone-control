@@ -7,7 +7,7 @@ iphone-control status    # current state, signing info, last log lines
 iphone-control doctor    # checks each layer in order and prints a fix for every failure
 ```
 
-Messages are in Simplified Chinese by default, and in English with `IPHONE_CONTROL_LANG=en`. The default Chinese wording is quoted below so you can match it.
+Messages follow your system locale (`zh*` for Simplified Chinese, otherwise English), or `IPHONE_CONTROL_LANG=en|zh` when set. The Chinese wording is quoted below alongside the English context so you can match either.
 
 ## States
 

@@ -752,10 +752,12 @@ mod tests {
 
     #[test]
     fn no_match_with_filter_names_the_filter() {
-        assert_eq!(no_elements_text("", 0), "没有找到带文字的元素");
-        assert_eq!(no_elements_text("通用", 0), "没有找到带文字的元素");
-        let t = no_elements_text("通用", 12);
-        assert!(t.contains("\"通用\"") && t.contains("12 个"), "{t}");
+        ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+            assert_eq!(no_elements_text("", 0), "没有找到带文字的元素");
+            assert_eq!(no_elements_text("通用", 0), "没有找到带文字的元素");
+            let t = no_elements_text("通用", 12);
+            assert!(t.contains("\"通用\"") && t.contains("12 个"), "{t}");
+        });
     }
 
     #[test]

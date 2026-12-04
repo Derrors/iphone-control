@@ -6,6 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-05
+
+Faster iOS 27 native control and HEVC visual settling, offline device selection, MCP device-switch guard, and turned iPad fixes.
+
 ### New
 
 - `iphone-control select <UDID>` and `iphone_select_device` now accept a known or paired offline device's UDID (such as a sleeping Wi-Fi iPhone), persisting the selection and taking over automatically as soon as it comes online (#264).
@@ -576,7 +580,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.7...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.8...HEAD
+[0.3.8]: https://github.com/Derrors/iphone-control/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/Derrors/iphone-control/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/Derrors/iphone-control/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/Derrors/iphone-control/compare/v0.3.4...v0.3.5

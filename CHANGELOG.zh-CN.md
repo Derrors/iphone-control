@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-05
+
+iOS 27 原生控制与 HEVC 画面判稳大幅提速，新增离线设备预选与 MCP 跨设备防误点保护，并修复 iPad 横屏坐标。
+
 ### 新功能
 
 - `iphone-control select <UDID>` 与 `iphone_select_device` 现支持按 UDID 预选已配对或历史已知的离线设备（如休眠中的 Wi-Fi iPhone），设备一上线即自动接管（#264）。
@@ -576,7 +580,8 @@ Linux 上也能经 Wi-Fi 控制；iOS 17–26 的 iPhone 和 iPad 也能经 Wi-F
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.7...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.8...HEAD
+[0.3.8]: https://github.com/Derrors/iphone-control/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/Derrors/iphone-control/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/Derrors/iphone-control/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/Derrors/iphone-control/compare/v0.3.4...v0.3.5

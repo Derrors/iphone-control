@@ -6,6 +6,16 @@
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-04
+
+控制更快了，经 Wi-Fi 时尤其明显。
+
+### 改进
+
+- iOS 17–26 的设备在 App 里按 Home 更快了：不再先查有没有系统弹窗；在主屏幕上、以及按了没回到主屏幕时照旧会查（#251）。
+- iOS 17–26 的设备连续操作更快了，尤其是经 Wi-Fi 时，不再每次请求都重新连接 WebDriverAgent（#252）。
+- iOS 27 及以上，经 Wi-Fi 时控制台上的触摸以及点击、滑动等操作反应快得多，不再要先等半秒以上才到手机（#254）。
+
 ## [0.3.5] - 2026-12-03
 
 Linux 上也能经 Wi-Fi 控制；iOS 17–26 的 iPhone 和 iPad 也能经 Wi-Fi 控制。
@@ -532,7 +542,8 @@ Linux 上也能经 Wi-Fi 控制；iOS 17–26 的 iPhone 和 iPad 也能经 Wi-F
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.5...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.6...HEAD
+[0.3.6]: https://github.com/Derrors/iphone-control/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/Derrors/iphone-control/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/Derrors/iphone-control/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/Derrors/iphone-control/compare/v0.3.2...v0.3.3

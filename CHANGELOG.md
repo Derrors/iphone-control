@@ -6,6 +6,16 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-04
+
+Faster control, most of all over Wi-Fi.
+
+### Improvements
+
+- On iOS 17–26 devices, pressing Home from an app is quicker: it no longer checks for a system alert first; alerts are still checked on the home screen and when a press doesn't return there (#251).
+- Back-to-back actions on iOS 17–26 devices are quicker, especially over Wi-Fi, without opening a new connection to WebDriverAgent for each request (#252).
+- On iOS 27 and later, touches on the control page, as well as taps and swipes, respond much sooner over Wi-Fi, instead of waiting half a second or more before reaching the phone (#254).
+
 ## [0.3.5] - 2026-12-03
 
 Wi-Fi control on Linux, and for iPhones and iPads on iOS 17–26.
@@ -532,7 +542,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.5...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.6...HEAD
+[0.3.6]: https://github.com/Derrors/iphone-control/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/Derrors/iphone-control/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/Derrors/iphone-control/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/Derrors/iphone-control/compare/v0.3.2...v0.3.3

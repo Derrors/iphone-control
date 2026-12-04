@@ -82,7 +82,9 @@ jobs:
         run: node tests/viewer/smoke.mjs --binary target/debug/iphone-control
 
   # macOS（Apple Silicon）上能编译、测试通过；格式和平台无关，上面已经查过。Intel Mac 的发布包在同一台机器上交叉编译，
-  # 这里也查一遍 x86_64 能编译（只 check，不链接、不跑测试）
+  # 这里也查一遍 x86_64 能编译（只 check，不链接、不跑测试）。
+  # 不在 main 规则集的必过检查里：GitHub 公共 macOS runner 经常排队到 15 分钟超时，避免堵住合入与发版；
+  # 结果照样显示在 PR 上，代码 PR 合入前仍看它确认 macOS 专属代码没编坏。
   macos:
     needs: [changes]
     # changes 在 main 的推送上会跳过，这时照样跑
@@ -99,25 +101,6 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo test --workspace --all-features --locked
       - run: cargo clippy --workspace --all-targets --all-features --locked --target x86_64-apple-darwin -- -D warnings
-
-  # macOS 上的终端菜单 PTY 回归。不在规则集的必过检查里：它靠两个进程之间的时间差模拟按键，
-  # 忙的 macOS runner 上调度一卡就会误报（Linux 上同一个脚本在上面的 rust 里，仍是卡点）。
-  # 结果照样显示在 PR 上，失败时看日志判断是不是真问题
-  macos-terminal:
-    needs: [changes]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') }}
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: terminal
-      # 只要 iphone-control 和它的测试程序（pty_menu 在里面）
-      - run: cargo build -p iphone-control --all-features --locked
-      - run: cargo test -p iphone-control --all-features --locked --no-run
-      - name: Terminal menus (PTY)
-        run: python3 tests/terminal.py --binary target/debug/iphone-control --test-dir target/debug/deps
 
   # 安装方式能用：deb 打得出、装得上；用临时签名发行包校验 install.sh；Homebrew formula 能生成
   packages:

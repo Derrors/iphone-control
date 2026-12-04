@@ -6,6 +6,22 @@
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-04
+
+默认语言改为跟随系统语言，附带的 Agent Skill 现可作为 Claude Code 插件一键安装。
+
+### 升级注意事项
+
+- 未设置 `IPHONE_CONTROL_LANG` 时，输出语言现在改为跟随系统语言（`zh*` 为简体中文，其余为英文），不再固定默认中文。走过首次引导的环境已在 `~/.config/iphone-control/env` 里保存了 `IPHONE_CONTROL_LANG`，不受影响；若在非中文系统上未走引导且希望保持中文，请设置 `IPHONE_CONTROL_LANG=zh`（#257）。
+
+### 新功能
+
+- 可在 Claude Code 中通过 `/plugin install iphone-control --marketplace Derrors/iphone-control` 直接安装官方附带的 Agent Skill（#256）。
+
+### 改进
+
+- 未设置 `IPHONE_CONTROL_LANG` 时，命令行、MCP 工具说明与结果、日志以及控制台会自动按系统语言（`LC_ALL`、`LC_MESSAGES`、`LANG`、`LANGUAGE`）选择中文或英文；`mcp-config` 与首次引导注册 MCP 时现在会始终写入当前 `IPHONE_CONTROL_LANG`，避免不继承终端语言环境的客户端发生语言漂移（#257）。
+
 ## [0.3.6] - 2026-12-04
 
 控制更快了，经 Wi-Fi 时尤其明显。
@@ -542,7 +558,8 @@ Linux 上也能经 Wi-Fi 控制；iOS 17–26 的 iPhone 和 iPad 也能经 Wi-F
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.6...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.7...HEAD
+[0.3.7]: https://github.com/Derrors/iphone-control/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/Derrors/iphone-control/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/Derrors/iphone-control/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/Derrors/iphone-control/compare/v0.3.3...v0.3.4

@@ -6,6 +6,22 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-04
+
+Default language follows your system locale, and the bundled Agent Skill can be installed as a Claude Code plugin.
+
+### Upgrade notes
+
+- When `IPHONE_CONTROL_LANG` is not set, output now follows your system locale (`zh*` for Simplified Chinese, otherwise English) instead of always defaulting to Chinese. Setups that ran `iphone-control` setup already saved `IPHONE_CONTROL_LANG` in `~/.config/iphone-control/env` and are unaffected; otherwise set `IPHONE_CONTROL_LANG=zh` to keep Chinese on a non-Chinese locale (#257).
+
+### New
+
+- Install the bundled Agent Skill directly in Claude Code with `/plugin install iphone-control --marketplace Derrors/iphone-control` (#256).
+
+### Improvements
+
+- CLI output, MCP tool texts, logs and the control page now pick Simplified Chinese or English automatically from your system locale (`LC_ALL`, `LC_MESSAGES`, `LANG`, `LANGUAGE`) when `IPHONE_CONTROL_LANG` is unset, and `mcp-config` / setup always write the active `IPHONE_CONTROL_LANG` into MCP registrations so clients that don't inherit shell locale stay consistent (#257).
+
 ## [0.3.6] - 2026-12-04
 
 Faster control, most of all over Wi-Fi.
@@ -542,7 +558,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.6...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.7...HEAD
+[0.3.7]: https://github.com/Derrors/iphone-control/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/Derrors/iphone-control/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/Derrors/iphone-control/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/Derrors/iphone-control/compare/v0.3.3...v0.3.4

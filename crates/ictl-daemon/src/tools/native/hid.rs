@@ -12,7 +12,7 @@ const CLEAR_WAIT: Duration = Duration::from_millis(1500);
 /// After the paste prompt was answered, a field that already showed the text and doesn't change for this long took
 /// the paste as it was: the pasted text replaced the same text, selected (Spotlight keeps the last search selected).
 /// A paste shows in the field within about half a second of the answer
-pub(super) const PASTE_SAME_SETTLE: Duration = Duration::from_millis(1500);
+pub(super) const PASTE_SAME_SETTLE: Duration = Duration::from_millis(1000);
 /// After Cmd-V, how long only SpringBoard is looked at for the paste prompt before the app is read too: an app pasting
 /// into a web page waits for the prompt's answer, and reading it meanwhile times out and can leave remoteAXService
 /// stuck for a while (Safari, iOS 27.2.1: the prompt came 1.2 s after Cmd-V; read at 1 s, the read timed out and
@@ -423,16 +423,22 @@ impl Daemon {
             let mut renewed = false;
             let typed = loop {
                 let late = Instant::now() >= deadline;
-                // the prompt is SpringBoard's: looked for there first. Until it is answered, an app pasting into a web
-                // page waits and doesn't answer reads (they timed out, and the prompt was never reached)
-                let mut prompt = match self.paste_prompt(g, before).await {
-                    Ok(p) => p,
-                    Err(e) => {
-                        if !self.unstick_ax_while_pasting(g, &mut renewed, &e).await && late {
-                            return Err(Error::readback(e));
+                // Before the prompt is answered, look at SpringBoard first: an app pasting into a web page waits
+                // and doesn't answer reads (they timed out, and the prompt was never reached). Once answered, skip
+                // the extra SpringBoard-only read because `ax_snapshot_with(..., true, ...)` right below reads both
+                // the app and SpringBoard's overlays in one pass and still checks `paste_allow(&tree)`.
+                let mut prompt = if answered.is_none() {
+                    match self.paste_prompt(g, before).await {
+                        Ok(p) => p,
+                        Err(e) => {
+                            if !self.unstick_ax_while_pasting(g, &mut renewed, &e).await && late {
+                                return Err(Error::readback(e));
+                            }
+                            continue;
                         }
-                        continue;
                     }
+                } else {
+                    None
                 };
                 if prompt.is_none() && answered.is_none() && pasted.elapsed() < PROMPT_GRACE && !late {
                     tokio::time::sleep(Duration::from_millis(150)).await;
@@ -456,8 +462,12 @@ impl Daemon {
                         }
                     }
                 }
-                if prompt.is_some() && seen.get_or_insert_with(Instant::now).elapsed() < PROMPT_SHOWN && !late {
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+                if prompt.is_some()
+                    && !late
+                    && let Some(left) = PROMPT_SHOWN.checked_sub(seen.get_or_insert_with(Instant::now).elapsed())
+                    && !left.is_zero()
+                {
+                    tokio::time::sleep(Duration::from_millis(150).min(left)).await;
                     continue;
                 }
                 if let Some((x, y)) = prompt {

@@ -61,6 +61,14 @@ pub fn thumbnail(png: &[u8]) -> Result<Vec<u8>, String> {
     Ok(thumb_of(&img))
 }
 
+/// Decodes a screenshot PNG once to 8-bit RGB and computes its motion-comparison thumbnail, returning both so a
+/// following `then=screenshot` can reuse the decoded RGB8 image without decoding PNG or converting RGBA16 again.
+pub fn decode_with_thumb(png: &[u8]) -> Result<(DynamicImage, Vec<u8>), String> {
+    let img = decode(png)?;
+    let thumb = thumb_of(&img);
+    Ok((img, thumb))
+}
+
 fn thumb_of(img: &DynamicImage) -> Vec<u8> {
     // 最近邻足够：只比较前后两帧，不看画质；比三角滤波快一个数量级
     img.resize_exact(THUMB_W, THUMB_H, FilterType::Nearest).into_luma8().into_raw()
@@ -75,11 +83,29 @@ pub fn answer(
     via: &str,
 ) -> Result<(Vec<u8>, String, ImageGeometry, Vec<u8>), String> {
     let img = decode(png)?;
-    let (jpeg, caption, geometry) = match rect {
-        None => full_screen_of(&img, screen, via)?,
-        Some(r) => region_of(&img, screen, r, via)?,
-    };
+    let (jpeg, caption, geometry) = answer_decoded(&img, screen, rect, via)?;
     Ok((jpeg, caption, geometry, thumb_of(&img)))
+}
+
+/// Formats an already-decoded screenshot image (cached from [`decode_with_thumb`]) into a JPEG answer
+/// without decoding PNG or recomputing the motion thumbnail a second time.
+pub fn answer_decoded(
+    img: &DynamicImage,
+    screen: ScreenSize,
+    rect: Option<(f64, f64, f64, f64)>,
+    via: &str,
+) -> Result<(Vec<u8>, String, ImageGeometry), String> {
+    match rect {
+        None => {
+            if matches!(img, DynamicImage::ImageRgb8(_)) {
+                full_screen_of(img, screen, via)
+            } else {
+                let rgb = DynamicImage::ImageRgb8(img.to_rgb8());
+                full_screen_of(&rgb, screen, via)
+            }
+        }
+        Some(r) => region_of(img, screen, r, via),
+    }
 }
 
 /// 两个指纹的平均逐像素差（0～255）。尺寸不同算完全不同
@@ -229,6 +255,9 @@ fn region_of(
     let p = plan_zoom(img.width(), img.height(), screen, rect.0, rect.1, rect.2, rect.3)?;
     let (cx, cy, cw, ch) = p.crop;
     let mut crop = img.crop_imm(cx, cy, cw, ch);
+    if !matches!(crop, DynamicImage::ImageRgb8(_)) {
+        crop = DynamicImage::ImageRgb8(crop.into_rgb8());
+    }
     if p.out != (cw, ch) {
         crop = crop.resize_exact(p.out.0, p.out.1, filter_for((cw, ch), p.out));
     }
@@ -275,6 +304,33 @@ mod tests {
         assert!(m.mean < 3.0, "{m:?}");
         assert!(m.max_tile >= 4.0, "{m:?}");
         assert_eq!(thumb_motion(&a, &a), Motion { mean: 0.0, max_tile: 0.0 });
+    }
+
+    #[test]
+    fn decoded_cache_answer_matches_raw_png_answer_for_full_and_region() {
+        // 16-bit RGBA PNG like iOS CoreDevice screencaptureservice emits
+        let rgba16 = image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_fn(129, 279, |x, y| {
+            image::Rgba([(x as u16) * 400, (y as u16) * 200, 32000, u16::MAX])
+        });
+        let mut png = Vec::new();
+        DynamicImage::ImageRgba16(rgba16).write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let screen = ScreenSize { width: 43.0, height: 93.0 };
+
+        let (decoded, thumb_cached) = decode_with_thumb(&png).unwrap();
+        let (jpeg_raw, cap_raw, geo_raw, thumb_raw) = answer(&png, screen, None, "CoreDevice").unwrap();
+        let (jpeg_dec, cap_dec, geo_dec) = answer_decoded(&decoded, screen, None, "CoreDevice").unwrap();
+        assert_eq!(cap_dec, cap_raw);
+        assert_eq!(geo_dec, geo_raw);
+        assert_eq!(jpeg_dec, jpeg_raw);
+        assert_eq!(thumb_cached.len(), thumb_raw.len());
+        assert!(thumb_diff(&thumb_cached, &thumb_raw) < 1.0);
+
+        let rect = Some((5.0, 10.0, 20.0, 30.0));
+        let (r_jpeg_raw, r_cap_raw, r_geo_raw, _) = answer(&png, screen, rect, "CoreDevice").unwrap();
+        let (r_jpeg_dec, r_cap_dec, r_geo_dec) = answer_decoded(&decoded, screen, rect, "CoreDevice").unwrap();
+        assert_eq!(r_cap_dec, r_cap_raw);
+        assert_eq!(r_geo_dec, r_geo_raw);
+        assert_eq!(r_jpeg_dec, r_jpeg_raw);
     }
 
     #[test]

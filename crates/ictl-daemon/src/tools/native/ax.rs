@@ -9,6 +9,9 @@ pub(crate) const AX_RESTART_EVERY: Duration = Duration::from_secs(60);
 /// After an action, the screen is first read this long after it started: an app reacts to a tap within about
 /// 0.1 s, a page slides in within about 0.35 s (the second read, which confirms, comes about 0.2 s later)
 const REACT: Duration = Duration::from_millis(300);
+/// Shorter reaction pause before entering visual settle on an app already confirmed sparse (game/map): a tap
+/// starts animating within ~0.1 s, and visual settle itself observes frames >= 150 ms apart.
+const SPARSE_REACT: Duration = Duration::from_millis(100);
 
 /// How often a wait for text to disappear asks lockdown whether the phone is locked (a new connection each time)
 const LOCK_ASK_EVERY: Duration = Duration::from_secs(1);
@@ -90,6 +93,42 @@ impl Daemon {
         }
     }
 
+    /// Lightweight system-alert snapshot ([`ictl_device::Tunnel::ax_system_alert`]) with the same tunnel/axauditd
+    /// recovery as [`Self::ax_snapshot_with`].
+    async fn ax_alert_snapshot(
+        &self,
+        g: &mut Inner,
+        wait: Duration,
+    ) -> crate::error::Result<ictl_device::ax::AxScreen> {
+        let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let (mut restarted, mut rebuilt) = (false, false);
+        loop {
+            let t = self
+                .ensure_tunnel(g, &device)
+                .await
+                .map_err(|e| ictl_l10n::trf!("读界面失败（建隧道）：{e}", "Reading the screen failed (tunnel): {e}"))?;
+            let r = t.ax_system_alert(wait).await;
+            if r.is_err() {
+                t.close_ax().await;
+            }
+            g.ax_used = Some(Instant::now());
+            if tunnel_timed_out(&r) {
+                self.drop_tunnel(g).await;
+                if !std::mem::replace(&mut rebuilt, true) {
+                    continue;
+                }
+            }
+            if let Err(ictl_device::DeviceError::AxUnanswered(e)) = &r
+                && !restarted
+                && Box::pin(self.restart_stuck_ax(g, &device, &e.to_string())).await
+            {
+                restarted = true;
+                continue;
+            }
+            return Ok(r.map_err(|e| ictl_l10n::trf!("读界面失败：{e}", "Reading the screen failed: {e}"))?);
+        }
+    }
+
     /// remoteAXService didn't answer: unless that was already tried within [`AX_RESTART_EVERY`], end axauditd on the
     /// phone ([`ictl_device::Tunnel::restart_ax_daemon`]). Whether it was ended, so the read is worth repeating
     pub(crate) async fn restart_stuck_ax(&self, g: &mut Inner, device: &ictl_device::Device, why: &str) -> bool {
@@ -134,6 +173,11 @@ impl Daemon {
         // the application element covers the screen: its frame is the screen in points, as turned now
         let root = s.app.first().and_then(|e| e.frame).map(|f| ScreenSize { width: f.2, height: f.3 });
         let turned = root.filter(|r| r.width > 1.0 && r.height > 1.0).map(|r| r.width > r.height);
+        if let Some(landscape) = turned
+            && g.dev.last_rotation.is_some_and(|(_, r)| r.is_landscape() != landscape)
+        {
+            g.dev.rotation_stale = true;
+        }
         let springboard_turn =
             if s.springboard_front && g.info.as_ref().is_some_and(|i| i.product_type.starts_with("iPad")) {
                 self.springboard_rotation(g, turned).await
@@ -332,7 +376,15 @@ impl Daemon {
         seed: Option<ictl_device::ax::AxScreen>,
     ) -> crate::error::Result<(String, Tree)> {
         let t0 = Instant::now();
-        if let Some(left) = g.dev.acted_at.and_then(|t| REACT.checked_sub(t.elapsed())) {
+        let pre_now = Instant::now();
+        let sparse_hint = match &seed {
+            Some(s) => is_known_sparse(g.dev.sparse_pid, s.app_pid, s.springboard_front, pre_now),
+            None => g
+                .dev
+                .sparse_pid
+                .is_some_and(|(at, _)| pre_now.saturating_duration_since(at) < crate::core::PidCache::<()>::FOR),
+        };
+        if let Some(left) = react_wait(g.dev.acted_at, seed.is_some(), sparse_hint, pre_now) {
             tokio::time::sleep(left).await;
         }
         let mut snap = match seed {
@@ -352,7 +404,11 @@ impl Daemon {
                     snap.app_pid,
                     prev.elements.len()
                 );
-                return Ok((String::new(), self.with_overlays(g, snap).await?));
+                return Ok((String::new(), self.with_overlays_or(g, snap, prev).await?));
+            }
+            // If we shortened `REACT` based on a prior sparse hint, finish waiting out `REACT` before re-checking.
+            if let Some(left) = g.dev.acted_at.and_then(|t| REACT.checked_sub(t.elapsed())) {
+                tokio::time::sleep(left).await;
             }
             // between two pages (a slide in or back) the tree can be nearly empty for a moment: once more. Few
             // elements twice, and the same: a screen whose changes the tree doesn't show (a game, a map), the caller
@@ -372,7 +428,7 @@ impl Daemon {
                 Instant::now(),
             );
             if sparse {
-                return Ok((String::new(), self.with_overlays(g, snap).await?));
+                return Ok((String::new(), self.with_overlays_or(g, snap, prev).await?));
             }
         } else {
             g.dev.sparse_pid = next_sparse_pid(
@@ -383,6 +439,10 @@ impl Daemon {
                 false,
                 now,
             );
+            // If a sparse-hint tap switched into a rich UIKit app, finish waiting out `REACT` before the confirming read.
+            if sparse_hint && let Some(left) = g.dev.acted_at.and_then(|t| REACT.checked_sub(t.elapsed())) {
+                tokio::time::sleep(left).await;
+            }
         }
         loop {
             if t0.elapsed() >= max {
@@ -399,14 +459,14 @@ impl Daemon {
                         max.as_secs_f64()
                     )
                 };
-                return Ok((msg, self.with_overlays(g, snap).await?));
+                return Ok((msg, self.with_overlays_or(g, snap, prev).await?));
             }
             snap = self.ax_snapshot(g, AX_WAIT, false).await?;
             let cur = self.snapshot_tree(g, &snap).await?;
             let same = cur.close_to(&prev, STILL_TOLERANCE);
             prev = cur;
             if same && !prev.loading {
-                let tree = self.with_overlays(g, snap).await?;
+                let tree = self.with_overlays_or(g, snap, prev).await?;
                 let msg =
                     ictl_l10n::trf!("界面已稳定({:.1} 秒)", "Screen settled ({:.1} s)", t0.elapsed().as_secs_f64());
                 return Ok((msg, tree));
@@ -438,6 +498,33 @@ impl Daemon {
             s.overlays_cutoff = overlays_cutoff;
         }
         self.snapshot_tree(g, &s).await
+    }
+
+    /// Like [`Self::with_overlays`], reusing the already-rendered `prev` tree when SpringBoard has no overlays and
+    /// wasn't cut off (avoids a duplicate `ax_render` + `Tree::of` pass on the common overlay-free settle).
+    async fn with_overlays_or(
+        &self,
+        g: &mut Inner,
+        mut s: ictl_device::ax::AxScreen,
+        mut prev: Tree,
+    ) -> crate::error::Result<Tree> {
+        if let Some(t) = g.tunnel.as_mut() {
+            let (overlays, overlays_cutoff) = t.ax_overlays_report(s.app_pid).await;
+            if overlays.is_empty() && overlays_cutoff.is_none() {
+                return Ok(prev);
+            }
+            if overlays.is_empty() {
+                s.overlays_complete = false;
+                s.overlays_cutoff = overlays_cutoff;
+                apply_ax_completeness(&mut prev, &s);
+                return Ok(prev);
+            }
+            s.overlays = overlays;
+            s.overlays_complete = overlays_cutoff.is_none();
+            s.overlays_cutoff = overlays_cutoff;
+            return self.snapshot_tree(g, &s).await;
+        }
+        Ok(prev)
     }
 
     /// The frontmost app's elements alone, as a read and as a tree
@@ -553,14 +640,33 @@ impl Daemon {
         }
     }
 
-    /// A system alert over the screen, natively: SpringBoard's elements are part of every read
+    /// A system alert over the screen, natively: inspects SpringBoard overlays when an app is in front (0 app
+    /// elements walked) or a bounded SpringBoard walk when SpringBoard itself is in front.
     pub(crate) async fn native_alert(&self, g: &mut Inner) -> crate::error::Result<(String, Option<String>)> {
-        let tree = self.ax_tree(g, AX_WAIT).await?;
+        let screen = self.ax_alert_snapshot(g, AX_WAIT).await?;
+        let tree = self.snapshot_tree(g, &screen).await?;
         Ok(match tree.alert().map(|a| a.label.clone()).filter(|l| !l.is_empty()) {
             Some(text) => (alert_msg(&text), Some(text)),
             None => (String::new(), None),
         })
     }
+}
+
+/// How long [`Daemon::native_settle`] should sleep before its first AX read.
+/// Normal apps wait out [`REACT`] (300 ms); a known-sparse game/map after a swipe (`has_seed`) already waited out
+/// the drag + scroll read and skips straight to visual settle, while a tap waits [`SPARSE_REACT`] (100 ms).
+pub(super) fn react_wait(
+    acted_at: Option<Instant>,
+    has_seed: bool,
+    sparse_hint: bool,
+    now: Instant,
+) -> Option<Duration> {
+    if has_seed && sparse_hint {
+        return None;
+    }
+    let target = if sparse_hint { SPARSE_REACT } else { REACT };
+    let elapsed = now.saturating_duration_since(acted_at?);
+    target.checked_sub(elapsed).filter(|d| !d.is_zero())
 }
 
 pub(super) fn apply_ax_completeness(tree: &mut Tree, s: &ictl_device::ax::AxScreen) {

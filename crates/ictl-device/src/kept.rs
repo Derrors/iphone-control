@@ -16,8 +16,10 @@ use idevice::springboardservices::{InterfaceOrientation, SpringBoardServicesClie
 
 use crate::{Device, DeviceError, Result, Rotation, limit, rotation_from_interface};
 
-/// A kept connection is asked again for this long after its last answer; older ones are closed
-pub(crate) const KEEP_FOR: Duration = Duration::from_secs(20);
+/// A kept connection is asked again for this long after its last answer; older ones are closed.
+/// Aligned with the daemon's default `HID_IDLE` (120 s) so normal AI think intervals don't drop and
+/// re-handshake the lockdown / SpringBoardServices TLS sessions on every step.
+pub(crate) const KEEP_FOR: Duration = Duration::from_secs(120);
 /// What a kept connection gets to answer before a new one is made (over Wi-Fi it answers in tens of milliseconds)
 const KEPT_TRY: Duration = Duration::from_millis(1500);
 
@@ -34,7 +36,11 @@ struct Held<C> {
 
 impl<C> Held<C> {
     fn fresh(&self) -> bool {
-        self.used.elapsed() < KEEP_FOR
+        self.fresh_at(Instant::now())
+    }
+
+    fn fresh_at(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.used) < KEEP_FOR
     }
 }
 
@@ -106,8 +112,23 @@ impl Device {
         Ok(rotation_from_interface(o))
     }
 
-    /// Closes the kept query connections not used for 20 s (one taken out for a query isn't there to close)
+    /// Closes the kept query connections not used for 120 s (one taken out for a query isn't there to close)
     pub fn close_idle_queries(&self) {
         self.kept().drop_idle();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kept_query_connection_stays_fresh_for_keep_for() {
+        let t0 = Instant::now();
+        let h = Held { client: (), used: t0 };
+        assert!(h.fresh_at(t0 + Duration::from_secs(25)), "25 s AI think gap stays warm");
+        assert!(h.fresh_at(t0 + Duration::from_secs(90)), "90 s AI think gap stays warm");
+        assert!(h.fresh_at(t0 + KEEP_FOR - Duration::from_millis(1)));
+        assert!(!h.fresh_at(t0 + KEEP_FOR));
     }
 }

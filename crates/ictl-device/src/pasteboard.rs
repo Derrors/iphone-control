@@ -4,8 +4,9 @@
 //! 写入要输入的文字并读回核对，按 Cmd-V 粘贴，再把原来的剪贴板写回去。
 //!
 //! 读用 idevice 的 [`PasteboardServiceClient`]；写原来的内容要原样写回每一项、每一种类型，idevice 只提供写一段文字或一张
-//! 图片，所以写由本模块自己发 `SET`（字段和 idevice `pasteboard_service.rs` 相同）。每次读写各开一条连接：上一条连接上
-//! 晚到的 `PULL_REPLY` 不会被当成 `SET_REPLY`。写入都带 `sourceMetadata`，只写本机（见 [`set_message`]）。剪贴板的内容不写日志。
+//! 图片，所以写由本模块自己发 `SET`（字段和 idevice `pasteboard_service.rs` 相同）。读写分用两条各自复用的长连接
+//! （[`PasteboardPool`]）：既避免每次读写重建 RemoteXPC 握手，又保持读写分离，上一条读连接上晚到的 `PULL_REPLY` 不会
+//! 被当成 `SET_REPLY`。连接断开时自动重连重试一次。写入都带 `sourceMetadata`，只写本机（见 [`set_message`]）。剪贴板的内容不写日志。
 
 use std::borrow::Cow;
 use std::sync::OnceLock;
@@ -139,18 +140,59 @@ impl RsdService for Writer {
     }
 }
 
-/// 读通用剪贴板。`matchSource`：数据是不是直接带着由放进去的 App 决定，不让手机现取每一项
-/// （`allResolved` 遇到别的 App 承诺的大数据可能要等很久）
-pub(crate) async fn read(adapter: &mut AdapterHandle, handshake: &mut RsdHandshake) -> Result<Contents> {
-    let mut c: PasteboardServiceClient<Box<dyn ReadWrite>> =
-        PasteboardServiceClient::connect_rsd(adapter, handshake).await?;
-    let s = c.get_with_policy(GENERAL_PASTEBOARD, DataInclusionPolicy::MatchSource).await?;
-    Ok(Contents::from_snapshot(&s))
+/// Separate kept reader and writer connections for `com.apple.coredevice.pasteboardservice`.
+/// Keeping read and write on distinct connections avoids `PULL_REPLY`/`SET_REPLY` collisions while
+/// eliminating up to 5 RemoteXPC handshakes per paste + restore cycle.
+#[derive(Default)]
+pub(crate) struct PasteboardPool {
+    reader: Option<PasteboardServiceClient<Box<dyn ReadWrite>>>,
+    writer: Option<Writer>,
 }
 
-/// 用 `items` 替换通用剪贴板
-pub(crate) async fn write(adapter: &mut AdapterHandle, handshake: &mut RsdHandshake, items: &[Item]) -> Result<()> {
-    let mut w = Writer::connect_rsd(adapter, handshake).await?;
+impl PasteboardPool {
+    /// 读通用剪贴板。`matchSource`：数据是不是直接带着由放进去的 App 决定，不让手机现取每一项
+    /// （`allResolved` 遇到别的 App 承诺的大数据可能要等很久）
+    pub(crate) async fn read(&mut self, adapter: &mut AdapterHandle, handshake: &mut RsdHandshake) -> Result<Contents> {
+        if let Some(c) = self.reader.as_mut() {
+            match c.get_with_policy(GENERAL_PASTEBOARD, DataInclusionPolicy::MatchSource).await {
+                Ok(s) => return Ok(Contents::from_snapshot(&s)),
+                Err(e) => {
+                    tracing::debug!("pasteboard read on kept connection failed, reconnecting: {e}");
+                    self.reader = None;
+                }
+            }
+        }
+        let mut c: PasteboardServiceClient<Box<dyn ReadWrite>> =
+            PasteboardServiceClient::connect_rsd(adapter, handshake).await?;
+        let s = c.get_with_policy(GENERAL_PASTEBOARD, DataInclusionPolicy::MatchSource).await?;
+        self.reader = Some(c);
+        Ok(Contents::from_snapshot(&s))
+    }
+
+    /// 用 `items` 替换通用剪贴板
+    pub(crate) async fn write(
+        &mut self,
+        adapter: &mut AdapterHandle,
+        handshake: &mut RsdHandshake,
+        items: &[Item],
+    ) -> Result<()> {
+        if let Some(w) = self.writer.as_mut() {
+            match send_set(w, items).await {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    tracing::debug!("pasteboard write on kept connection failed, reconnecting: {e}");
+                    self.writer = None;
+                }
+            }
+        }
+        let mut w = Writer::connect_rsd(adapter, handshake).await?;
+        send_set(&mut w, items).await?;
+        self.writer = Some(w);
+        Ok(())
+    }
+}
+
+async fn send_set(w: &mut Writer, items: &[Item]) -> Result<()> {
     w.0.send_object(set_message(items), true).await?;
     // SET_REPLY 不带有用的信息，读掉就行
     w.0.recv().await?;

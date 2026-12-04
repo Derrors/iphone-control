@@ -157,18 +157,26 @@ impl Daemon {
         Ok(msg + &change + &note)
     }
 
-    /// Captures one raw PNG and computes its motion-comparison thumbnail. When `cache` is true, keeps the raw PNG in
-    /// `Inner::screenshot_cache` for an immediately following `then=screenshot` (`motion_note` passes `false` so a
-    /// frame caught mid-loading is never reused).
+    /// Captures one raw PNG and computes its motion-comparison thumbnail. When `cache` is true, keeps the decoded
+    /// image and thumbnail in `Inner::screenshot_cache` for an immediately following `then=screenshot` (`motion_note`
+    /// passes `false` so a frame caught mid-loading is never reused).
     async fn capture_thumb(&self, g: &mut Inner, cache: bool) -> crate::error::Result<Vec<u8>> {
         let (png, via) = self.raw_png(g).await?;
         let captured_at = Instant::now();
-        let png = Arc::new(png);
-        let thumb = thumbnail(Arc::clone(&png)).await?;
         if cache {
-            g.screenshot_cache = Some(crate::core::CachedShot { at: captured_at, png, via });
+            let png_len = png.len();
+            let (img, thumb) = decode_with_thumb(png).await?;
+            g.screenshot_cache = Some(crate::core::CachedShot {
+                at: captured_at,
+                img: Arc::new(img),
+                thumb: thumb.clone(),
+                png_len,
+                via,
+            });
+            Ok(thumb)
+        } else {
+            thumbnail(Arc::new(png)).await
         }
-        Ok(thumb)
     }
 
     /// 操作做完、界面稳定后，和操作前（[`PerDevice::before_action`](crate::core::PerDevice)）比有没有变化，
@@ -196,6 +204,17 @@ impl Daemon {
         t0: Instant,
         max: Duration,
     ) -> crate::error::Result<String> {
+        // When native control already has an open HID media stream and `ffmpeg` is available, track
+        // stillness directly from the live 60 fps HEVC feed instead of transferring 2.5–5.3 MB PNGs
+        // on every poll. Leaving `seen.thumb` untouched lets `change_note` take at most one crisp
+        // CoreDevice PNG once settled (apples-to-apples with `before_action` and cached for `then=screenshot`).
+        if self.native(g)
+            && let Some(feed) = g.tunnel.as_mut().and_then(Tunnel::open_hid).and_then(|h| h.screen_feed())
+            && let Some(msg) = feed_settle::settle_from_feed(feed, t0, max).await
+        {
+            g.hid_used = Some(Instant::now());
+            return Ok(msg);
+        }
         let deadline = t0 + max;
         let mut prev: Option<Vec<u8>> = None;
         loop {

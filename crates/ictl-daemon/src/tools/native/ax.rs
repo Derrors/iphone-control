@@ -131,14 +131,15 @@ impl Daemon {
         // to the screen below. The rotation is read before the size: `screen()` below takes it from
         // `last_rotation` when the app element has no frame. Only iPads were seen to do this; an iPhone that turns
         // its home screen (the Max sizes) is left as it was, as not tested
+        // the application element covers the screen: its frame is the screen in points, as turned now
+        let root = s.app.first().and_then(|e| e.frame).map(|f| ScreenSize { width: f.2, height: f.3 });
+        let turned = root.filter(|r| r.width > 1.0 && r.height > 1.0).map(|r| r.width > r.height);
         let springboard_turn =
             if s.springboard_front && g.info.as_ref().is_some_and(|i| i.product_type.starts_with("iPad")) {
-                self.springboard_rotation(g).await
+                self.springboard_rotation(g, turned).await
             } else {
                 None
             };
-        // the application element covers the screen: its frame is the screen in points, as turned now
-        let root = s.app.first().and_then(|e| e.frame).map(|f| ScreenSize { width: f.2, height: f.3 });
         let size = match root.filter(|r| r.width > 1.0 && r.height > 1.0) {
             Some(r) => {
                 if let Some(udid) = g.device.as_ref().map(|d| d.udid.clone())
@@ -291,13 +292,13 @@ impl Daemon {
         Box::pin(g.device.as_ref()?.interface_rotation()).await.ok().flatten()
     }
 
-    /// The rotation to turn SpringBoard's frames by: the one recorded in the last second, or else read from
-    /// SpringBoard and recorded. A settle or a wait reads the tree again and again, and each live read is a lockdown
-    /// round trip (0.2–0.45 s over Wi-Fi when its connection has to be made anew)
-    async fn springboard_rotation(&self, g: &mut Inner) -> Option<Rotation> {
-        if let Some((at, r)) = g.dev.last_rotation
-            && at.elapsed() < ROTATION_FRESH
-        {
+    /// The rotation to turn SpringBoard's frames by: the one recorded in the last second if the app element's frame
+    /// agrees with it (`landscape`: that frame is wider than high), or else read from SpringBoard and recorded. A
+    /// settle or a wait reads the tree again and again, and each live read is a lockdown round trip (0.2–0.45 s
+    /// over Wi-Fi when its connection has to be made anew)
+    async fn springboard_rotation(&self, g: &mut Inner, landscape: Option<bool>) -> Option<Rotation> {
+        let recorded = g.dev.last_rotation.map(|(at, r)| (at.elapsed(), r));
+        if let Some(r) = recorded_rotation(recorded, landscape) {
             return Some(r);
         }
         let r = self.native_rotation(g).await?;
@@ -576,6 +577,13 @@ fn unlocked_springboard(tree: &Tree) -> bool {
 /// one). Not [`ictl_device::DeviceError::AxUnanswered`]: that is the accessibility daemon, restarted instead
 pub(super) fn tunnel_timed_out<T>(r: &ictl_device::Result<T>) -> bool {
     matches!(r, Err(ictl_device::DeviceError::Timeout(_)))
+}
+
+/// A rotation recorded `age` ago, if it can still be used: it is recent, and it agrees with the live app frame
+/// (`landscape`, if there is one). The interface turns when the foreground does (Home from a landscape-only app),
+/// so a value recorded just before that is older than the screen it is applied to
+pub(super) fn recorded_rotation(recorded: Option<(Duration, Rotation)>, landscape: Option<bool>) -> Option<Rotation> {
+    recorded.filter(|(age, r)| *age < ROTATION_FRESH && landscape.is_none_or(|l| l == r.is_landscape())).map(|(_, r)| r)
 }
 
 /// SpringBoard's tree on an iPad turned `rot` (its elements in the panel's portrait coordinates) put in screen

@@ -346,3 +346,19 @@ fn turning_springboard_is_the_inverse_of_to_portrait() {
         }
     }
 }
+
+#[test]
+fn a_recorded_rotation_is_used_only_while_recent_and_the_same_shape_as_the_screen() {
+    let ago = |ms| Duration::from_millis(ms);
+    let landscape = Rotation::TopToRight;
+    // recent and agreeing: used, as it is with no app frame to compare with
+    assert_eq!(recorded_rotation(Some((ago(100), landscape)), Some(true)), Some(landscape));
+    assert_eq!(recorded_rotation(Some((ago(100), landscape)), None), Some(landscape));
+    assert_eq!(recorded_rotation(Some((ago(100), Rotation::UpsideDown)), Some(false)), Some(Rotation::UpsideDown));
+    // recorded in a landscape-only app, the home screen now upright: read again
+    assert_eq!(recorded_rotation(Some((ago(100), landscape)), Some(false)), None);
+    assert_eq!(recorded_rotation(Some((ago(100), Rotation::Portrait)), Some(true)), None);
+    // too old, or never recorded
+    assert_eq!(recorded_rotation(Some((ago(1500), landscape)), Some(true)), None);
+    assert_eq!(recorded_rotation(None, Some(true)), None);
+}

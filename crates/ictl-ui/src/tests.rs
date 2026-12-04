@@ -384,7 +384,7 @@ fn long_text_and_ids_are_clipped_in_description() {
         name: format!("Open.{}", "X".repeat(100)),
         ..Default::default()
     };
-    let d = e.describe();
+    let d = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || e.describe());
     assert!(d.contains("…(共 200 字)") && d.chars().count() < 160, "{d}");
     assert!(filter(std::slice::from_ref(&e), "很长很长").len() == 1, "筛选仍按全文");
 }

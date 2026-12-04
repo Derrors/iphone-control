@@ -348,11 +348,13 @@ mod tests {
     #[test]
     fn a_closed_connection_points_at_the_web_inspector_setting() {
         use ictl_webinspector::Error;
-        let eof = || std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "peer closed connection");
-        let msg = page_error(&Error::Io(eof()));
-        assert!(msg.contains("网页检查器") && msg.contains("peer closed connection"), "{msg}");
-        assert_eq!(closed_by_phone(&eof()), msg);
-        assert!(!page_error(&Error::Protocol("x".into())).contains("网页检查器"));
+        ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+            let eof = || std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "peer closed connection");
+            let msg = page_error(&Error::Io(eof()));
+            assert!(msg.contains("网页检查器") && msg.contains("peer closed connection"), "{msg}");
+            assert_eq!(closed_by_phone(&eof()), msg);
+            assert!(!page_error(&Error::Protocol("x".into())).contains("网页检查器"));
+        });
     }
 
     #[test]

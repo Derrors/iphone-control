@@ -1,6 +1,6 @@
 # CLI
 
-Every command is `iphone-control <command>`. `--help` shows help, `--version` the version. Output is in Simplified Chinese by default; set `IPHONE_CONTROL_LANG=en` for English (the first-run guide asks).
+Every command is `iphone-control <command>`. `--help` shows help, `--version` the version. Output follows your system locale (`zh*` for Simplified Chinese, otherwise English); set `IPHONE_CONTROL_LANG=en` or `zh` to override (the first-run guide also asks).
 
 `iphone-control` with no command runs the [first-run guide](./getting-started#first-run) the first time; once set up, it shows the status (and starts the daemon first if it isn't running).
 
@@ -25,7 +25,7 @@ These go before the command, for example `iphone-control --socket /path/ctl.sock
 
 ## Shell completion
 
-`iphone-control completions <bash|zsh|fish>` writes a completion script to stdout, including the current build's subcommands, options and enum values. It does not read the settings file, acquire a device maintenance lock, or connect to the daemon or a phone. Descriptions default to Chinese; prefix the command with `IPHONE_CONTROL_LANG=en` for English.
+`iphone-control completions <bash|zsh|fish>` writes a completion script to stdout, including the current build's subcommands, options and enum values. It does not read the settings file, acquire a device maintenance lock, or connect to the daemon or a phone. Descriptions follow your system locale; prefix the command with `IPHONE_CONTROL_LANG=en` or `zh` to override.
 
 ```bash
 # Bash: enable in the current session

@@ -122,7 +122,7 @@ async fn a_held_request_whose_caller_left_is_dropped() {
     t.control("pause", None, false, None, None).unwrap();
     let (tx, rx) = oneshot::channel();
     tx.send(()).unwrap();
-    let r = ts.admit(&tap(), Some(&t.token), &mut None, &mut Some(rx)).await;
+    let r = ictl_l10n::scope(ictl_l10n::Lang::Zh, ts.admit(&tap(), Some(&t.token), &mut None, &mut Some(rx))).await;
     assert!(message(r).contains("取消"));
 }
 
@@ -147,7 +147,9 @@ async fn after_someone_else_acted_the_agent_looks_before_acting() {
     t.control("takeover", None, false, None, None).unwrap();
     assert!(admit(&ts, &tap(), None).await.is_ok());
     t.control("handback", None, false, None, None).unwrap();
-    assert!(message(admit(&ts, &tap(), Some(&t.token)).await).contains("重新看"));
+    assert!(
+        message(ictl_l10n::scope(ictl_l10n::Lang::Zh, admit(&ts, &tap(), Some(&t.token))).await).contains("重新看")
+    );
     assert!(admit(&ts, &tap(), Some(&t.token)).await.is_err(), "until it has looked, not just once");
     assert!(admit(&ts, &Request::Status, Some(&t.token)).await.is_ok(), "status isn't acting");
     let look = Request::ListElements { filter: String::new(), limit: 10, max_age_ms: 0, keep_locked: false };
@@ -257,8 +259,14 @@ async fn an_ended_or_unknown_token_is_refused_for_everything() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     t.control("stop", None, false, None, None).unwrap();
     assert!(held.await.unwrap().is_err(), "a held request is released with a refusal");
-    assert!(message(admit(&ts, &Request::Status, Some(&t.token)).await).contains("结束"));
-    assert!(message(admit(&ts, &Request::Status, Some("nobody")).await).contains("结束"));
+    assert!(
+        message(ictl_l10n::scope(ictl_l10n::Lang::Zh, admit(&ts, &Request::Status, Some(&t.token))).await)
+            .contains("结束")
+    );
+    assert!(
+        message(ictl_l10n::scope(ictl_l10n::Lang::Zh, admit(&ts, &Request::Status, Some("nobody"))).await)
+            .contains("结束")
+    );
     assert!(
         ts.handle(&Request::TaskNote { text: "x".into() }, Some(&t.token), None, &mut None)
             .await
@@ -272,10 +280,10 @@ async fn a_rejected_confirmation_ends_the_task_as_rejected() {
     let ts = Arc::new(tasks());
     let t = open(&ts);
     let (ts2, token) = (ts.clone(), t.token.clone());
-    let waiting = tokio::spawn(async move {
+    let waiting = tokio::spawn(ictl_l10n::scope(ictl_l10n::Lang::Zh, async move {
         let req = Request::TaskConfirm { action: "发送消息".into(), detail: "给妈妈".into() };
         ts2.handle(&req, Some(&token), None, &mut None).await.unwrap()
-    });
+    }));
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(t.info().state, "waiting");
     assert!(t.control("confirm", Some(99), false, None, None).is_err(), "another step");
@@ -692,9 +700,9 @@ async fn a_question_nobody_waits_for_leaves_the_page() {
     let t = ts.open("改设置", "test", Some(PHONE), scope(&["com.apple.Preferences"]), None).unwrap();
     let (tx, rx) = oneshot::channel();
     let t2 = t.clone();
-    let asking = tokio::spawn(async move {
+    let asking = tokio::spawn(ictl_l10n::scope(ictl_l10n::Lang::Zh, async move {
         t2.check_scope(&Target::Foreground("com.tencent.xin".into()), None, &mut Some(rx)).await
-    });
+    }));
     while t.info().state != "waiting" {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -1070,11 +1078,21 @@ async fn a_caller_gone_leaves_the_messages() {
     say(&t, "用第二个账号").unwrap();
     let (tx, rx) = oneshot::channel();
     tx.send(()).unwrap();
-    let r = ts.handle(&step_req("iphone_screenshot", true), Some(&t.token), None, &mut Some(rx)).await.unwrap();
+    let r = ictl_l10n::scope(
+        ictl_l10n::Lang::Zh,
+        ts.handle(&step_req("iphone_screenshot", true), Some(&t.token), None, &mut Some(rx)),
+    )
+    .await
+    .unwrap();
     assert!(matches!(&r, Response::Error { message, .. } if message.contains("取消")), "{r:?}");
     let (tx, rx) = oneshot::channel();
     tx.send(()).unwrap();
-    assert!(message(ts.admit(&tap(), Some(&t.token), &mut None, &mut Some(rx)).await).contains("取消"));
+    assert!(
+        message(
+            ictl_l10n::scope(ictl_l10n::Lang::Zh, ts.admit(&tap(), Some(&t.token), &mut None, &mut Some(rx))).await
+        )
+        .contains("取消")
+    );
     let Some(Response::Text { text, .. }) =
         ts.handle(&step_req("iphone_screenshot", true), Some(&t.token), None, &mut None).await
     else {

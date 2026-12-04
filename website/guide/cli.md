@@ -25,7 +25,7 @@
 
 ## Shell 补全
 
-`iphone-control completions <bash|zsh|fish>` 将补全脚本写到标准输出，包含当前构建的子命令、选项和枚举值。它不读取设置文件、不申请设备维护锁，也不连接守护进程或手机。生成的帮助文字默认中文；需要英文时，在命令前设置 `IPHONE_CONTROL_LANG=en`。
+`iphone-control completions <bash|zsh|fish>` 将补全脚本写到标准输出，包含当前构建的子命令、选项和枚举值。它不读取设置文件、不申请设备维护锁，也不连接守护进程或手机。生成的帮助文字默认跟随系统语言；需要显式指定时，在命令前设置 `IPHONE_CONTROL_LANG=zh` 或 `en`。
 
 ```bash
 # Bash：当前会话启用

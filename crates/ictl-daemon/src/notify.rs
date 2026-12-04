@@ -329,9 +329,11 @@ mod tests {
 
     #[test]
     fn texts_match_toolkit() {
-        let t = Target::sample();
-        assert_eq!(Event::NeedsAutomationPin.title_body(&t).0, "iPhone 需要输入锁屏密码");
-        assert_eq!(Event::DeviceOffline { minutes: 10 }.title_body(&t).0, "iPhone 已离线 10 分钟");
+        ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+            let t = Target::sample();
+            assert_eq!(Event::NeedsAutomationPin.title_body(&t).0, "iPhone 需要输入锁屏密码");
+            assert_eq!(Event::DeviceOffline { minutes: 10 }.title_body(&t).0, "iPhone 已离线 10 分钟");
+        });
     }
 
     /// The device by its name, and iOS's own words for an iPad

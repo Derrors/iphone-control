@@ -156,3 +156,42 @@ fn scripts_help_and_errors_do_not_read_settings_create_state_or_contact_the_daem
         assert!(!root.join(name).exists(), "completion created {name}");
     }
 }
+
+#[test]
+fn cli_help_follows_system_locale_unless_explicitly_configured() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let help = |envs: &[(&str, &str)]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_iphone-control"));
+        cmd.arg("--help")
+            .env_clear()
+            .env("HOME", root.join("home"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_RUNTIME_DIR", root.join("runtime"));
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let en = "Control an iPhone from Linux or macOS";
+    let zh = "在 Linux 或 macOS 上控制 iPhone";
+
+    assert!(help(&[]).contains(en));
+    assert!(help(&[("LANG", "en_US.UTF-8")]).contains(en));
+    assert!(help(&[("LANG", "ja_JP.UTF-8")]).contains(en));
+    assert!(help(&[("LANG", "zh_CN.UTF-8")]).contains(zh));
+    assert!(help(&[("LANG", "zh_CN.UTF-8"), ("LC_ALL", "C")]).contains(en));
+    assert!(help(&[("LANG", "zh_CN.UTF-8"), ("IPHONE_CONTROL_LANG", "en")]).contains(en));
+    assert!(help(&[("LANG", "en_US.UTF-8"), ("IPHONE_CONTROL_LANG", "zh")]).contains(zh));
+
+    // Existing setups that saved IPHONE_CONTROL_LANG=zh in the settings file stay Chinese even on an English locale.
+    let cfg = root.join("config/iphone-control");
+    fs::create_dir_all(&cfg).unwrap();
+    fs::write(cfg.join("env"), "IPHONE_CONTROL_LANG=zh\n").unwrap();
+    assert!(help(&[("LANG", "en_US.UTF-8")]).contains(zh));
+    // Explicit env var still overrides the settings file.
+    assert!(help(&[("LANG", "en_US.UTF-8"), ("IPHONE_CONTROL_LANG", "en")]).contains(en));
+}

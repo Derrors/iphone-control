@@ -659,14 +659,16 @@ mod tests {
     fn device_is_found_by_udid_then_name() {
         let ds =
             [dev("00008130-AAAA", "Derrors 的 iPhone"), dev("00008020-BBBB", "Derrors 的 iPad"), dev("C", "iPad 2")];
-        assert_eq!(resolve_device(&ds, "00008020-bbbb"), Ok(1));
-        assert_eq!(resolve_device(&ds, "Derrors 的 iPhone"), Ok(0));
-        assert_eq!(resolve_device(&ds, " iphone "), Ok(0));
-        // 「iPad」两台都包含：要用 UDID 指定
-        assert!(resolve_device(&ds, "ipad").unwrap_err().contains("不止一台"));
-        assert!(resolve_device(&ds, "Mac").unwrap_err().contains("没有接着"));
-        assert!(resolve_device(&[], "x").is_err());
-        // 名字完全相同的优先于包含
-        assert_eq!(resolve_device(&ds, "iPad 2"), Ok(2));
+        ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+            assert_eq!(resolve_device(&ds, "00008020-bbbb"), Ok(1));
+            assert_eq!(resolve_device(&ds, "Derrors 的 iPhone"), Ok(0));
+            assert_eq!(resolve_device(&ds, " iphone "), Ok(0));
+            // 「iPad」两台都包含：要用 UDID 指定
+            assert!(resolve_device(&ds, "ipad").unwrap_err().contains("不止一台"));
+            assert!(resolve_device(&ds, "Mac").unwrap_err().contains("没有接着"));
+            assert!(resolve_device(&[], "x").is_err());
+            // 名字完全相同的优先于包含
+            assert_eq!(resolve_device(&ds, "iPad 2"), Ok(2));
+        });
     }
 }

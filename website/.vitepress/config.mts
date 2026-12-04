@@ -1,16 +1,65 @@
 import { defineConfig } from 'vitepress'
 
 const repo = 'https://github.com/Derrors/iphone-control'
+const siteUrl = 'https://derrors.github.io/iphone-control'
+const zhDescription = '在 Linux 或 macOS 上通过 USB 或 Wi-Fi 控制真实 iPhone / iPad，以 MCP 工具交给 AI agent'
+const enDescription = 'Control real iPhones and iPads over USB or Wi-Fi from Linux or macOS and hand them to AI agents as MCP tools'
 
 // https://vitepress.dev/reference/site-config
 export default defineConfig({
   // 发布到 GitHub Pages：https://derrors.github.io/iphone-control/
   base: '/iphone-control/',
   title: 'iphone-control',
-  description: '在 Linux 或 macOS 上通过 USB 或 Wi-Fi 控制真实 iPhone / iPad，以 MCP 工具交给 AI agent',
-  head: [['link', { rel: 'icon', type: 'image/svg+xml', href: '/iphone-control/logo.svg' }]],
+  description: zhDescription,
+  head: [
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/iphone-control/logo.svg' }],
+    ['meta', { name: 'theme-color', content: '#0e7490' }],
+  ],
   lastUpdated: true,
   cleanUrls: true,
+  sitemap: {
+    hostname: `${siteUrl}/`,
+  },
+
+  transformHead({ pageData }) {
+    if (pageData.isNotFound) return []
+    const isEn = pageData.relativePath.startsWith('en/')
+    const relUrl = pageData.relativePath
+      .replace(/(^|\/)index\.md$/, '$1')
+      .replace(/\.md$/, '')
+    const canonical = `${siteUrl}/${relUrl}`
+    const title =
+      pageData.relativePath === 'en/index.md'
+        ? 'iphone-control — Let AI agents use a real iPhone'
+        : pageData.relativePath === 'index.md'
+          ? 'iphone-control — 让 AI agent 操作真实的 iPhone'
+          : pageData.title
+            ? `${pageData.title} | iphone-control`
+            : 'iphone-control'
+    const description = pageData.description || (isEn ? enDescription : zhDescription)
+    const image = isEn ? `${siteUrl}/og-image.png` : `${siteUrl}/og-image-zh.png`
+    const imageAlt = isEn
+      ? 'iphone-control: Let AI agents operate real iPhones and iPads over USB or Wi-Fi'
+      : 'iphone-control：让 AI agent 通过 USB 或 Wi-Fi 操作真实的 iPhone 与 iPad'
+
+    return [
+      ['link', { rel: 'canonical', href: canonical }],
+      ['meta', { property: 'og:type', content: 'website' }],
+      ['meta', { property: 'og:site_name', content: 'iphone-control' }],
+      ['meta', { property: 'og:locale', content: isEn ? 'en_US' : 'zh_CN' }],
+      ['meta', { property: 'og:title', content: title }],
+      ['meta', { property: 'og:description', content: description }],
+      ['meta', { property: 'og:url', content: canonical }],
+      ['meta', { property: 'og:image', content: image }],
+      ['meta', { property: 'og:image:width', content: '1280' }],
+      ['meta', { property: 'og:image:height', content: '640' }],
+      ['meta', { property: 'og:image:alt', content: imageAlt }],
+      ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
+      ['meta', { name: 'twitter:title', content: title }],
+      ['meta', { name: 'twitter:description', content: description }],
+      ['meta', { name: 'twitter:image', content: image }],
+    ]
+  },
 
   locales: {
     root: {
@@ -81,7 +130,7 @@ export default defineConfig({
     en: {
       label: 'English',
       lang: 'en-US',
-      description: 'Control real iPhones and iPads over USB or Wi-Fi from Linux or macOS and hand them to AI agents as MCP tools',
+      description: enDescription,
       themeConfig: {
         nav: [
           { text: 'Home', link: '/en/' },

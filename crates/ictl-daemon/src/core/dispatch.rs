@@ -509,10 +509,12 @@ impl Daemon {
                             && g.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&device.udid))
                         {
                             g.dev.apps.clear();
+                            g.dev.sparse_pid = None;
                             g.elements_cache = None;
                             g.screenshot_cache = None;
                             g.swiped_tree = None;
                             g.swiped_snap = None;
+                            g.swiped_sparse = None;
                         }
                         drop(g);
                         *self.last_action.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
@@ -609,6 +611,16 @@ impl Daemon {
                 g.swiped_tree = None;
                 g.swiped_snap = None;
                 g.screenshot_cache = None;
+                g.swiped_sparse = None;
+                if matches!(
+                    req,
+                    Request::LaunchApp { .. }
+                        | Request::TerminateApp { .. }
+                        | Request::OpenUrl { .. }
+                        | Request::PressButton { .. }
+                ) {
+                    g.dev.sparse_pid = None;
+                }
             }
             // boxed, like the request in `handle`: two of its large state machine on the stack overflowed a test thread
             let r = Box::pin(self.dispatch(g, req, view, ctx.watched, &mut may_continue)).await;

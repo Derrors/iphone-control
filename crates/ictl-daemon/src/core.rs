@@ -269,6 +269,9 @@ pub(crate) struct PerDevice {
     pub bundles: PidCache<String>,
     /// 原生控制：进程号 → 是不是网页内容进程（WebKit WebContent，网页的元素来自它）
     pub web_pids: PidCache<bool>,
+    /// 原生控制：已确认只有极少无障碍元素（游戏、地图等）的前台非 SpringBoard 进程号；
+    /// 后续滑动和判稳确认仍是这个进程时跳过多余的树遍历与等待，直接检查弹窗并进入画面判稳
+    pub sparse_pid: Option<i64>,
 }
 
 /// What a process of the phone is, by its number, for a while ([`PidCache::FOR`]). A number is given to another
@@ -418,6 +421,9 @@ pub(crate) struct Inner {
     /// The same under native control: the frontmost app's last read once the list stopped, without what SpringBoard
     /// shows over it (that is read once by whoever uses it)
     pub swiped_snap: Option<Swiped<ictl_device::ax::AxScreen>>,
+    /// The sparse frontmost PID verified right after a native swipe, so the immediately following `settle` skips
+    /// querying `frontmost_app` a second time
+    pub swiped_sparse: Option<(Instant, i64)>,
     pub dedup: Dedup,
     /// 各设备最近一次因为证书自动重签的时间（按 UDID，换设备、重插也记着）：[`crate::supervise::resign::CERT_HEAL_EVERY`] 内
     /// 不再自动重签同一台，免得重签也治不好时反复签
@@ -692,6 +698,7 @@ impl Daemon {
             screenshot_cache: None,
             swiped_tree: None,
             swiped_snap: None,
+            swiped_sparse: None,
             dedup: Dedup::default(),
             cert_heals: HashMap::new(),
             own_cert: None,
@@ -900,6 +907,8 @@ impl Daemon {
         g.screenshot_cache = None;
         g.swiped_tree = None;
         g.swiped_snap = None;
+        g.swiped_sparse = None;
+        g.dev.sparse_pid = None;
         drop_tunnel(g).await;
         // the next session is on another tunnel
         g.hid_closed_at = None;
@@ -926,6 +935,8 @@ impl Daemon {
         g.screenshot_cache = None;
         g.swiped_tree = None;
         g.swiped_snap = None;
+        g.swiped_sparse = None;
+        g.dev.sparse_pid = None;
         drop_tunnel(g).await;
         g.wda_misses.reset();
         if g.state == DeviceState::Ready {

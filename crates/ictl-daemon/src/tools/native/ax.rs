@@ -193,11 +193,16 @@ impl Daemon {
     /// The screen's elements through remoteAXService (see [`Self::ax_read`])
     pub(crate) async fn ax_tree(&self, g: &mut Inner, wait: Duration) -> crate::error::Result<Tree> {
         let screen = self.ax_snapshot(g, wait, true).await?;
-        self.snapshot_tree(g, &screen).await
+        let tree = self.snapshot_tree(g, &screen).await?;
+        let has_overlay = screen.overlays.iter().any(|e| e.traits & ictl_ax::tree::trait_bit::STATUS_BAR == 0);
+        let app_elements = if has_overlay { 0 } else { tree.elements.len() };
+        g.dev.sparse_pid =
+            next_sparse_pid(g.dev.sparse_pid, screen.app_pid, screen.springboard_front, app_elements, false);
+        Ok(tree)
     }
 
-    /// The frontmost app's bundle ID (one request, no walk)
-    pub(crate) async fn native_foreground(&self, g: &mut Inner) -> crate::error::Result<String> {
+    /// The frontmost app's PID (one lightweight AX request, no tree walk)
+    async fn native_frontmost_pid(&self, g: &mut Inner) -> crate::error::Result<i64> {
         let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         let (mut restarted, mut rebuilt) = (false, false);
         let r = loop {
@@ -222,7 +227,12 @@ impl Daemon {
             }
             break r;
         };
-        let pid = r.map_err(|e| ictl_l10n::trf!("读前台 App 失败：{e}", "Reading the foreground app failed: {e}"))?;
+        Ok(r.map_err(|e| ictl_l10n::trf!("读前台 App 失败：{e}", "Reading the foreground app failed: {e}"))?)
+    }
+
+    /// The frontmost app's bundle ID (one request, no walk)
+    pub(crate) async fn native_foreground(&self, g: &mut Inner) -> crate::error::Result<String> {
+        let pid = self.native_frontmost_pid(g).await?;
         self.bundle_of_pid(g, pid).await
     }
 
@@ -317,10 +327,31 @@ impl Daemon {
         g: &mut Inner,
         max: Duration,
         seed: Option<ictl_device::ax::AxScreen>,
+        sparse_seed: Option<i64>,
     ) -> crate::error::Result<(String, Tree)> {
         let t0 = Instant::now();
         if let Some(left) = g.dev.acted_at.and_then(|t| REACT.checked_sub(t.elapsed())) {
             tokio::time::sleep(left).await;
+        }
+        // Fast path for a game/map already confirmed sparse: confirm it is still in front (one lightweight PID query,
+        // or already checked by `native_scrolled`), check SpringBoard overlays for alerts, and jump straight to visual
+        // settle instead of sleeping 300 ms and walking the empty app tree twice.
+        if let Some(pid) = g.dev.sparse_pid {
+            let still_sparse = if sparse_seed == Some(pid) {
+                true
+            } else {
+                match self.native_frontmost_pid(g).await {
+                    Ok(front) if front == pid => true,
+                    _ => {
+                        g.dev.sparse_pid = None;
+                        false
+                    }
+                }
+            };
+            if still_sparse {
+                tracing::debug!("native settle: frontmost pid {pid} known sparse, jumping to visual settle");
+                return Ok((String::new(), self.sparse_overlay_tree(g, pid).await?));
+            }
         }
         let mut snap = match seed {
             Some(s) => s,
@@ -337,9 +368,14 @@ impl Daemon {
             let cur = self.snapshot_tree(g, &again).await?;
             let sparse = cur.elements.len() < VISUAL_SETTLE_BELOW && cur.close_to(&prev, STILL_TOLERANCE);
             (snap, prev) = (again, cur);
+            g.dev.sparse_pid =
+                next_sparse_pid(g.dev.sparse_pid, snap.app_pid, snap.springboard_front, prev.elements.len(), sparse);
             if sparse {
                 return Ok((String::new(), self.with_overlays(g, snap).await?));
             }
+        } else {
+            g.dev.sparse_pid =
+                next_sparse_pid(g.dev.sparse_pid, snap.app_pid, snap.springboard_front, prev.elements.len(), false);
         }
         loop {
             if t0.elapsed() >= max {
@@ -382,6 +418,31 @@ impl Daemon {
         Ok(tree)
     }
 
+    /// Builds an overlay-only tree for a known-sparse foreground app so `alert_note` still catches SpringBoard alerts
+    /// without re-walking the app's own empty accessibility tree
+    async fn sparse_overlay_tree(&self, g: &mut Inner, app_pid: i64) -> crate::error::Result<Tree> {
+        let (overlays, overlays_cutoff) = match g.tunnel.as_mut() {
+            Some(t) => {
+                let r = t.ax_overlays_report(app_pid).await;
+                g.ax_used = Some(Instant::now());
+                r
+            }
+            None => (Vec::new(), None),
+        };
+        let snap = ictl_device::ax::AxScreen {
+            app: Vec::new(),
+            app_complete: true,
+            app_cutoff: None,
+            overlays,
+            overlays_complete: overlays_cutoff.is_none(),
+            overlays_cutoff,
+            app_pid,
+            springboard_front: false,
+            at: Instant::now(),
+        };
+        self.snapshot_tree(g, &snap).await
+    }
+
     /// `s`, a read of the app alone, with what SpringBoard shows over it, as a tree
     pub(in crate::tools) async fn with_overlays(
         &self,
@@ -414,9 +475,25 @@ impl Daemon {
         g: &mut Inner,
         vertical: bool,
     ) -> (String, Option<(ictl_device::ax::AxScreen, bool)>) {
+        if let Some(pid) = g.dev.sparse_pid {
+            match self.native_frontmost_pid(g).await {
+                Ok(front) if front == pid => {
+                    tracing::debug!("scroll wait: frontmost pid {pid} already known sparse, skipping tree walk");
+                    g.swiped_sparse = Some((Instant::now(), pid));
+                    return (String::new(), None);
+                }
+                Ok(_) => g.dev.sparse_pid = None,
+                Err(_) => {
+                    g.dev.sparse_pid = None;
+                    return (String::new(), None);
+                }
+            }
+        }
         let t0 = Instant::now();
 
         let Ok((snap, mut prev)) = self.ax_app_read(g).await else { return (String::new(), None) };
+        g.dev.sparse_pid =
+            next_sparse_pid(g.dev.sparse_pid, snap.app_pid, snap.springboard_front, prev.elements.len(), false);
         if prev.elements.len() < VISUAL_SETTLE_BELOW {
             return (String::new(), Some((snap, false)));
         }
@@ -572,6 +649,26 @@ fn unlocked_springboard(tree: &Tree) -> bool {
     tree.elements.iter().any(|e| e.kind == "Icon" || e.name == "SpotlightSearchField")
 }
 
+/// Updates [`crate::core::PerDevice::sparse_pid`] from a read of the frontmost app's own elements.
+///
+/// Only a non-SpringBoard app confirmed sparse by `native_settle` is remembered; switching to SpringBoard,
+/// switching to another PID, or reading a tree with at least `VISUAL_SETTLE_BELOW` elements clears it.
+pub(super) fn next_sparse_pid(
+    current: Option<i64>,
+    app_pid: i64,
+    springboard_front: bool,
+    app_elements: usize,
+    confirmed_sparse: bool,
+) -> Option<i64> {
+    if springboard_front || app_elements >= VISUAL_SETTLE_BELOW {
+        return None;
+    }
+    if confirmed_sparse {
+        return Some(app_pid);
+    }
+    current.filter(|&p| p == app_pid)
+}
+
 /// A read that timed out in the tunnel itself (connecting to the service's port, a query through it): the tunnel
 /// is stuck, and keeping it would time out every read after it. It is dropped (and the read tried once more on a new
 /// one). Not [`ictl_device::DeviceError::AxUnanswered`]: that is the accessibility daemon, restarted instead
@@ -599,5 +696,57 @@ pub(super) fn turn_springboard(source: &mut elements::Source, rot: Rotation, scr
         for child in &mut root.children {
             turn(child, rot, screen);
         }
+    }
+}
+
+#[cfg(test)]
+mod sparse_tests {
+    use super::*;
+
+    #[test]
+    fn sparse_app_pid_is_remembered_only_for_confirmed_non_springboard_apps() {
+        // An unconfirmed read does not mark an app sparse
+        assert_eq!(next_sparse_pid(None, 500, false, 1, false), None);
+        // SpringBoard is never marked sparse even if confirmed with few elements
+        assert_eq!(next_sparse_pid(None, 99, true, 1, true), None);
+        // Confirmed sparse non-SpringBoard app is remembered
+        let s = next_sparse_pid(None, 500, false, 1, true);
+        assert_eq!(s, Some(500));
+        // Another low-element read of the same PID keeps it
+        assert_eq!(next_sparse_pid(s, 500, false, 0, false), Some(500));
+        // Switching to a different PID or SpringBoard clears it
+        assert_eq!(next_sparse_pid(s, 600, false, 1, false), None);
+        assert_eq!(next_sparse_pid(s, 99, true, 1, false), None);
+        // Seeing >= VISUAL_SETTLE_BELOW elements (e.g. an in-app UIKit sheet) clears it
+        assert_eq!(next_sparse_pid(s, 500, false, VISUAL_SETTLE_BELOW, false), None);
+    }
+
+    #[tokio::test]
+    async fn sparse_overlay_tree_still_detects_springboard_alerts_without_app_elements() {
+        let (d, dir) = crate::core::tests::test_daemon("sparse-overlay");
+        let mut g = d.inner.lock().await;
+        g.persisted.screen = Some(ScreenSize { width: 430.0, height: 932.0 });
+        let alert = ictl_ax::Element {
+            xc_type: 7, // Alert
+            label: "允许通知".into(),
+            frame: Some((40.0, 300.0, 350.0, 200.0)),
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        };
+        let snap = ictl_device::ax::AxScreen {
+            app: Vec::new(),
+            app_complete: true,
+            app_cutoff: None,
+            overlays: vec![alert],
+            overlays_complete: true,
+            overlays_cutoff: None,
+            app_pid: 500,
+            springboard_front: false,
+            at: Instant::now(),
+        };
+        let tree = d.snapshot_tree(&mut g, &snap).await.unwrap();
+        assert_eq!(tree.alert().map(|a| a.label.as_str()), Some("允许通知"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

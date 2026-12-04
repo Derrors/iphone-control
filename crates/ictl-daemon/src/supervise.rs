@@ -155,6 +155,9 @@ impl Daemon {
                             g.elements_cache = None;
                             g.screenshot_cache = None;
                             g.swiped_tree = None;
+                            g.swiped_snap = None;
+                            g.swiped_sparse = None;
+                            g.dev.sparse_pid = None;
                             g.dev.seen = Default::default();
                         } else {
                             self.forget_device(g).await;

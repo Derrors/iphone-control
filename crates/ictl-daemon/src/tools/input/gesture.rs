@@ -346,6 +346,7 @@ impl Daemon {
         // as through WDA: a list still scrolling only stops at the next tap; someone watching sees when it stops
         g.swiped_tree = None;
         g.swiped_snap = None;
+        g.swiped_sparse = None;
         let note = if watched {
             String::new()
         } else {

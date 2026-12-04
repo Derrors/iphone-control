@@ -113,6 +113,7 @@ impl Daemon {
                 g.dev.unlocked = Some(took);
                 g.elements_cache = None;
                 g.screenshot_cache = None;
+                g.dev.sparse_pid = None;
                 self.log.log(&ictl_l10n::log_trf!(
                     "已自动解锁(用时 {:.1} 秒)",
                     "Unlocked automatically ({:.1} s)",

@@ -6,6 +6,18 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+### New
+
+- `iphone-control select <UDID>` and `iphone_select_device` now accept a known or paired offline device's UDID (such as a sleeping Wi-Fi iPhone), persisting the selection and taking over automatically as soon as it comes online (#264).
+
+### Improvements
+
+- Actions with `then=screenshot` on games, maps and other visually settled screens now reuse the final settled frame instead of capturing a second full-screen screenshot (#264).
+- On iOS 27 and later, consecutive taps and swipes in games, maps and other screens with few accessibility elements settle noticeably faster without reconnecting the accessibility service or re-walking the empty tree on every move (#264).
+- Idle HID and accessibility sessions now stay open longer between AI turns (120 s and 180 s by default) to avoid repeatedly rebuilding the screen media stream; set `IPHONE_CONTROL_HID_IDLE_SECS` (10–3600) to adjust the HID idle timeout (#264).
+- Device switches (`select` and `select auto`) now record the caller source (`cli`, `mcp`, or `viewer`) and peer PID in the daemon event log (#264).
+- MCP sessions now remember the last controlled device and refuse to send blind taps, swipes, or other actions if the daemon was switched to a different device externally, until the agent inspects the new device or explicitly calls `iphone_select_device` (#264).
+
 ### Fixes
 
 - On an iPad held in landscape or upside down, iOS 27 native control now reads the home screen, lock screen and Touch ID prompt in screen coordinates: auto-unlock works again and `iphone_tap_element` hits home-screen icons (#259).

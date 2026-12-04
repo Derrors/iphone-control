@@ -880,8 +880,7 @@ fn an_unlock_first_is_said_on_the_answers_first_line() {
     assert_eq!(lines[1..], ["--- 操作后的界面 ---", "Button \"设置\""]);
     assert!(outcome.is_some());
     // a screenshot's caption, and an action that failed after the unlock
-    let r =
-        with_unlock_note(Response::Image { jpeg_base64: "x".into(), caption: "430x932".into(), geometry: None }, took);
+    let r = with_unlock_note(Response::image("x".into(), "430x932".into(), None), took);
     assert!(
         matches!(&r, Response::Image { caption, .. } if caption.starts_with("430x932") && caption.contains("14.1"))
     );

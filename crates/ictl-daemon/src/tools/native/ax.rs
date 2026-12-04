@@ -193,7 +193,20 @@ impl Daemon {
     /// The screen's elements through remoteAXService (see [`Self::ax_read`])
     pub(crate) async fn ax_tree(&self, g: &mut Inner, wait: Duration) -> crate::error::Result<Tree> {
         let screen = self.ax_snapshot(g, wait, true).await?;
-        self.snapshot_tree(g, &screen).await
+        let tree = self.snapshot_tree(g, &screen).await?;
+        let has_overlay = screen.overlays.iter().any(|e| e.traits & ictl_ax::tree::trait_bit::STATUS_BAR == 0);
+        // When a non-status-bar overlay is present, `tree.elements` mixes app and overlay elements, so we cannot tell
+        // whether the app itself became rich; clear `sparse_pid` (the safe direction) instead of preserving it.
+        let app_elements = (!has_overlay).then_some(tree.elements.len());
+        g.dev.sparse_pid = next_sparse_pid(
+            g.dev.sparse_pid,
+            screen.app_pid,
+            screen.springboard_front,
+            app_elements,
+            false,
+            Instant::now(),
+        );
+        Ok(tree)
     }
 
     /// The frontmost app's bundle ID (one request, no walk)
@@ -327,7 +340,20 @@ impl Daemon {
             None => self.ax_snapshot(g, AX_WAIT, false).await?,
         };
         let mut prev = self.snapshot_tree(g, &snap).await?;
+        let now = Instant::now();
         if prev.elements.len() < VISUAL_SETTLE_BELOW {
+            // Fast path for a game/map already confirmed sparse: we already read `snap` (or reused `native_scrolled`'s
+            // single read) so app-owned alerts (`UIAlertController`) stay visible and any jump to a rich UIKit screen
+            // immediately falls through to the normal loop. Skip the 300 ms re-check and jump straight to visual settle.
+            if is_known_sparse(g.dev.sparse_pid, snap.app_pid, snap.springboard_front, now) {
+                g.dev.sparse_pid = Some((now, snap.app_pid));
+                tracing::debug!(
+                    "native settle: frontmost pid {} known sparse ({} elements), jumping to visual settle",
+                    snap.app_pid,
+                    prev.elements.len()
+                );
+                return Ok((String::new(), self.with_overlays(g, snap).await?));
+            }
             // between two pages (a slide in or back) the tree can be nearly empty for a moment: once more. Few
             // elements twice, and the same: a screen whose changes the tree doesn't show (a game, a map), the caller
             // looks at the picture. Otherwise the tree goes on telling (Settings → General has 12 or 13 elements,
@@ -337,9 +363,26 @@ impl Daemon {
             let cur = self.snapshot_tree(g, &again).await?;
             let sparse = cur.elements.len() < VISUAL_SETTLE_BELOW && cur.close_to(&prev, STILL_TOLERANCE);
             (snap, prev) = (again, cur);
+            g.dev.sparse_pid = next_sparse_pid(
+                g.dev.sparse_pid,
+                snap.app_pid,
+                snap.springboard_front,
+                Some(prev.elements.len()),
+                sparse,
+                Instant::now(),
+            );
             if sparse {
                 return Ok((String::new(), self.with_overlays(g, snap).await?));
             }
+        } else {
+            g.dev.sparse_pid = next_sparse_pid(
+                g.dev.sparse_pid,
+                snap.app_pid,
+                snap.springboard_front,
+                Some(prev.elements.len()),
+                false,
+                now,
+            );
         }
         loop {
             if t0.elapsed() >= max {
@@ -417,6 +460,14 @@ impl Daemon {
         let t0 = Instant::now();
 
         let Ok((snap, mut prev)) = self.ax_app_read(g).await else { return (String::new(), None) };
+        g.dev.sparse_pid = next_sparse_pid(
+            g.dev.sparse_pid,
+            snap.app_pid,
+            snap.springboard_front,
+            Some(prev.elements.len()),
+            false,
+            Instant::now(),
+        );
         if prev.elements.len() < VISUAL_SETTLE_BELOW {
             return (String::new(), Some((snap, false)));
         }
@@ -572,6 +623,42 @@ fn unlocked_springboard(tree: &Tree) -> bool {
     tree.elements.iter().any(|e| e.kind == "Icon" || e.name == "SpotlightSearchField")
 }
 
+/// Whether `current` remembers `app_pid` as a recently confirmed sparse non-SpringBoard app (within [`crate::core::PidCache::FOR`])
+pub(super) fn is_known_sparse(
+    current: Option<(Instant, i64)>,
+    app_pid: i64,
+    springboard_front: bool,
+    now: Instant,
+) -> bool {
+    !springboard_front
+        && current
+            .is_some_and(|(at, p)| p == app_pid && now.saturating_duration_since(at) < crate::core::PidCache::<()>::FOR)
+}
+
+/// Updates [`crate::core::PerDevice::sparse_pid`] from a read of the frontmost app's own elements.
+///
+/// Only a non-SpringBoard app confirmed sparse by `native_settle` is remembered (for [`crate::core::PidCache::FOR`]);
+/// switching to SpringBoard, switching to another PID, reading with a SpringBoard overlay present
+/// (`app_elements: None`, where the app's own element count cannot be isolated), or reading a tree with at least
+/// `VISUAL_SETTLE_BELOW` elements clears it.
+pub(super) fn next_sparse_pid(
+    current: Option<(Instant, i64)>,
+    app_pid: i64,
+    springboard_front: bool,
+    app_elements: Option<usize>,
+    confirmed_sparse: bool,
+    now: Instant,
+) -> Option<(Instant, i64)> {
+    let count = app_elements?;
+    if springboard_front || count >= VISUAL_SETTLE_BELOW {
+        return None;
+    }
+    if confirmed_sparse {
+        return Some((now, app_pid));
+    }
+    current.filter(|(at, p)| *p == app_pid && now.saturating_duration_since(*at) < crate::core::PidCache::<()>::FOR)
+}
+
 /// A read that timed out in the tunnel itself (connecting to the service's port, a query through it): the tunnel
 /// is stuck, and keeping it would time out every read after it. It is dropped (and the read tried once more on a new
 /// one). Not [`ictl_device::DeviceError::AxUnanswered`]: that is the accessibility daemon, restarted instead
@@ -599,5 +686,90 @@ pub(super) fn turn_springboard(source: &mut elements::Source, rot: Rotation, scr
         for child in &mut root.children {
             turn(child, rot, screen);
         }
+    }
+}
+
+#[cfg(test)]
+mod sparse_tests {
+    use super::*;
+
+    #[test]
+    fn sparse_app_pid_is_remembered_only_for_confirmed_non_springboard_apps() {
+        let t0 = Instant::now();
+        // An unconfirmed read does not mark an app sparse
+        assert_eq!(next_sparse_pid(None, 500, false, Some(1), false, t0), None);
+        // SpringBoard is never marked sparse even if confirmed with few elements
+        assert_eq!(next_sparse_pid(None, 99, true, Some(1), true, t0), None);
+        // Confirmed sparse non-SpringBoard app is remembered and matches `is_known_sparse`
+        let s = next_sparse_pid(None, 500, false, Some(1), true, t0);
+        assert_eq!(s, Some((t0, 500)));
+        assert!(is_known_sparse(s, 500, false, t0 + Duration::from_secs(30)));
+        assert!(!is_known_sparse(s, 500, true, t0 + Duration::from_secs(30)));
+        // TTL expiry clears `sparse_pid` and disables fast path (PID reuse guard)
+        let expired = t0 + crate::core::PidCache::<()>::FOR;
+        assert!(!is_known_sparse(s, 500, false, expired));
+        assert_eq!(next_sparse_pid(s, 500, false, Some(1), false, expired), None);
+        // Another low-element read of the same PID keeps it while fresh
+        assert_eq!(next_sparse_pid(s, 500, false, Some(0), false, t0 + Duration::from_secs(5)), Some((t0, 500)));
+        // A read with SpringBoard overlays present (`None` app count) clears `sparse_pid` instead of preserving it
+        assert_eq!(next_sparse_pid(s, 500, false, None, false, t0), None);
+        // Switching to a different PID or SpringBoard clears it
+        assert_eq!(next_sparse_pid(s, 600, false, Some(1), false, t0), None);
+        assert_eq!(next_sparse_pid(s, 99, true, Some(1), false, t0), None);
+        // Seeing >= VISUAL_SETTLE_BELOW elements (e.g. an in-app UIKit sheet) clears it
+        assert_eq!(next_sparse_pid(s, 500, false, Some(VISUAL_SETTLE_BELOW), false, t0), None);
+    }
+
+    #[tokio::test]
+    async fn sparse_fast_path_preserves_app_and_springboard_alerts() {
+        let (d, dir) = crate::core::tests::test_daemon("sparse-alerts");
+        let mut g = d.inner.lock().await;
+        g.persisted.screen = Some(ScreenSize { width: 430.0, height: 932.0 });
+        let make_alert = |label: &str| ictl_ax::Element {
+            xc_type: 7, // Alert
+            label: label.into(),
+            frame: Some((40.0, 300.0, 350.0, 200.0)),
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        };
+        // 1. App-owned UIAlertController inside a sparse app stays visible because fast path keeps `snap.app`
+        let app_root = ictl_ax::Element {
+            xc_type: 2, // Application
+            frame: Some((0.0, 0.0, 430.0, 932.0)),
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        };
+        let mut app_alert = make_alert("确认退出游戏");
+        app_alert.parent = Some(0);
+        let app_alert_snap = ictl_device::ax::AxScreen {
+            app: vec![app_root, app_alert],
+            app_complete: true,
+            app_cutoff: None,
+            overlays: Vec::new(),
+            overlays_complete: true,
+            overlays_cutoff: None,
+            app_pid: 500,
+            springboard_front: false,
+            at: Instant::now(),
+        };
+        let tree = d.snapshot_tree(&mut g, &app_alert_snap).await.unwrap();
+        assert_eq!(tree.alert().map(|a| a.label.as_str()), Some("确认退出游戏"));
+        // 2. SpringBoard system alert over a sparse app is also detected
+        let sb_alert_snap = ictl_device::ax::AxScreen {
+            app: Vec::new(),
+            app_complete: true,
+            app_cutoff: None,
+            overlays: vec![make_alert("允许通知")],
+            overlays_complete: true,
+            overlays_cutoff: None,
+            app_pid: 500,
+            springboard_front: false,
+            at: Instant::now(),
+        };
+        let tree = d.snapshot_tree(&mut g, &sb_alert_snap).await.unwrap();
+        assert_eq!(tree.alert().map(|a| a.label.as_str()), Some("允许通知"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

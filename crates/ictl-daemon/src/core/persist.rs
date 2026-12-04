@@ -91,6 +91,23 @@ pub struct ResignRecord {
 }
 
 impl Persisted {
+    /// Canonical UDID if `query` matches (case-insensitively) a device this instance already knows from `state.json`
+    pub fn known_udid(&self, query: &str) -> Option<String> {
+        let q = query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        self.wifi_udids
+            .iter()
+            .chain(self.screens.keys())
+            .chain(self.button_ways.keys())
+            .chain(self.detached_wdas.keys())
+            .chain(self.screen_udid.iter())
+            .chain(self.selected_udid.iter())
+            .find(|u| u.eq_ignore_ascii_case(q))
+            .cloned()
+    }
+
     /// The recorded screen size of `udid` (`None`: no device): its own entry, else `screen` if it is this device's
     /// (or from an older version that didn't say whose)
     pub fn screen_for(&self, udid: Option<&str>) -> Option<ScreenSize> {

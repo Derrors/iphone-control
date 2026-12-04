@@ -42,7 +42,7 @@ fn message(r: Result<(Admission, bool), Response>) -> String {
 async fn without_a_task_everything_goes_as_before() {
     let ts = tasks();
     assert!(matches!(admit(&ts, &tap(), None).await, Ok((Admission::Free, false))));
-    let select = Request::SelectDevice { device: "auto".into() };
+    let select = Request::SelectDevice { device: "auto".into(), source: None };
     assert!(matches!(admit(&ts, &select, None).await, Ok((Admission::Free, _))));
 }
 
@@ -64,13 +64,13 @@ async fn others_may_look_but_not_act_until_the_user_takes_over() {
     let t = open(&ts);
     assert!(message(admit(&ts, &tap(), None).await).contains(&t.id));
     assert!(admit(&ts, &Request::Resign { force: true }, None).await.is_err());
-    let shot = Request::Screenshot { region: None };
+    let shot = Request::Screenshot { region: None, max_age_ms: 0 };
     assert!(matches!(admit(&ts, &shot, None).await, Ok((Admission::Free, _))));
     let up = Request::Touch { phase: TouchPhase::Up, x: 0.0, y: 0.0 };
     assert!(admit(&ts, &up, None).await.is_ok(), "a finger that was down can always be lifted");
     let prepare = Request::Touch { phase: TouchPhase::Prepare, x: 0.0, y: 0.0 };
     assert!(matches!(admit(&ts, &prepare, None).await, Ok((Admission::Free, _))), "getting ready touches nothing");
-    let select = Request::SelectDevice { device: "auto".into() };
+    let select = Request::SelectDevice { device: "auto".into(), source: None };
     assert!(admit(&ts, &select, None).await.is_err());
 
     t.control("takeover", None, false, None, None).unwrap();
@@ -86,7 +86,7 @@ async fn the_task_goes_to_its_own_device() {
     let r = ts.admit(&tap(), Some(&t.token), &mut udid, &mut None).await;
     assert!(matches!(r, Ok((Admission::Actor(_), false))));
     assert_eq!(udid.as_deref(), Some(PHONE));
-    let select = Request::SelectDevice { device: "auto".into() };
+    let select = Request::SelectDevice { device: "auto".into(), source: None };
     assert!(admit(&ts, &select, Some(&t.token)).await.is_err());
 }
 
@@ -175,7 +175,7 @@ async fn an_admitted_request_is_checked_again_once_it_has_its_lock() {
     t.control("handback", None, false, None, None).unwrap();
     assert!(matches!(ts.still(&user, &tap()), Still::Refused(_)), "the user's tap after handing back");
     assert!(matches!(ts.still(&agent, &tap()), Still::Refused(_)), "the agent looks first");
-    let shot = Request::Screenshot { region: None };
+    let shot = Request::Screenshot { region: None, max_age_ms: 0 };
     assert!(matches!(ts.still(&agent, &shot), Still::Admitted));
     t.end(End::Cancelled, "");
     assert!(matches!(ts.still(&agent, &shot), Still::Refused(_)));
@@ -617,7 +617,7 @@ fn what_each_request_checks_against_the_scope() {
     // the ways back after a refusal, and looking, are never held
     assert_eq!(scope_check(&Request::PressButton { button: "home".into() }), None);
     assert_eq!(scope_check(&Request::TerminateApp { app: "x".into() }), None);
-    assert_eq!(scope_check(&Request::Screenshot { region: None }), None);
+    assert_eq!(scope_check(&Request::Screenshot { region: None, max_age_ms: 0 }), None);
     assert_eq!(scope_check(&Request::Touch { phase: TouchPhase::Up, x: 0.0, y: 0.0 }), None);
 }
 
@@ -940,7 +940,10 @@ async fn a_message_goes_with_a_look_and_refuses_an_action() {
     assert!(message(admit(&ts, &tap(), Some(&t.token)).await).contains("先回主屏幕"));
     let (agent, _) = admit(&ts, &tap(), Some(&t.token)).await.unwrap();
     say(&t, "等一下").unwrap();
-    assert!(matches!(ts.still(&agent, &Request::Screenshot { region: None }), Still::Admitted), "a look isn't held");
+    assert!(
+        matches!(ts.still(&agent, &Request::Screenshot { region: None, max_age_ms: 0 }), Still::Admitted),
+        "a look isn't held"
+    );
     // asking whether to go on (a tap searching, a scroll: `may_continue`) stops the action and takes nothing
     for _ in 0..2 {
         assert!(matches!(ts.still(&agent, &tap()), Still::Said(_)));

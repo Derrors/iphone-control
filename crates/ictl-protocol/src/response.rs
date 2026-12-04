@@ -42,6 +42,15 @@ impl TaskInfo {
     }
 }
 
+/// The device that answered a [`Response`], attached by the daemon so MCP sessions can track the controlled device
+/// without an extra `Request::Daemon` round-trip. Older daemons omit it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponseDevice {
+    pub udid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Response {
@@ -55,13 +64,19 @@ pub enum Response {
         /// and agents, in their language, and may change. Only some requests have it
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data: Option<Data>,
+        /// Which device answered this request, when one is controlled (omitted by older daemons)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<Box<ResponseDevice>>,
     },
     /// JPEG base64 + 说明文字（尺寸、放大倍数、坐标换算式）+ 结构化几何元数据
     Image {
         jpeg_base64: String,
         caption: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        geometry: Option<ImageGeometry>,
+        geometry: Option<Box<ImageGeometry>>,
+        /// Which device answered this request, when one is controlled (omitted by older daemons)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<Box<ResponseDevice>>,
     },
     Error {
         message: String,
@@ -249,18 +264,34 @@ pub struct AppData {
 
 impl Response {
     pub fn text(s: impl Into<String>) -> Self {
-        Self::Text { text: s.into(), outcome: None, data: None }
+        Self::Text { text: s.into(), outcome: None, data: None, device: None }
     }
     /// Text with its [`Outcome`] (the daemon answers every text request this way)
     pub fn text_with(s: impl Into<String>, outcome: Outcome) -> Self {
-        Self::Text { text: s.into(), outcome: Some(outcome), data: None }
+        Self::Text { text: s.into(), outcome: Some(outcome), data: None, device: None }
     }
     /// Text with its [`Outcome`] and the same facts as [`Data`]
     pub fn text_data(s: impl Into<String>, outcome: Outcome, data: Option<Data>) -> Self {
-        Self::Text { text: s.into(), outcome: Some(outcome), data }
+        Self::Text { text: s.into(), outcome: Some(outcome), data, device: None }
+    }
+    pub fn image(jpeg_base64: String, caption: String, geometry: Option<ImageGeometry>) -> Self {
+        Self::Image { jpeg_base64, caption, geometry: geometry.map(Box::new), device: None }
     }
     pub fn error(s: impl Into<String>) -> Self {
         Self::Error { message: s.into(), retry_as_gesture: false, failure: None }
+    }
+    pub fn with_device(mut self, dev: Option<ResponseDevice>) -> Self {
+        match &mut self {
+            Self::Text { device, .. } | Self::Image { device, .. } => *device = dev.map(Box::new),
+            Self::Error { .. } => {}
+        }
+        self
+    }
+    pub fn device(&self) -> Option<&ResponseDevice> {
+        match self {
+            Self::Text { device, .. } | Self::Image { device, .. } => device.as_deref(),
+            Self::Error { .. } => None,
+        }
     }
     pub fn with_failure(mut self, delivery: Delivery, stage: FailureStage) -> Self {
         if let Self::Error { failure, .. } = &mut self {

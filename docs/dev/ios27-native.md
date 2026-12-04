@@ -48,7 +48,7 @@
 ## 4. 架构与模块分工
 
 - **`crates/ictl-ax`**：`remoteAXService` 的 DTX 会话。握手流程：`_notifyOfPublishedCapabilities:` → 等待 `deviceAPIVersion` → `clientNeedsAccessibility: true`；应答 `hostAPIVersion = 7`；对手机要求回执的消息逐条回空回执。自研帧读取（避免上游 `RemoteServerClient` 遇未知消息直接退出）与两层 `NSKeyedArchive` 解码（含环检测与预算上限，仅解所需字段）；`tree::assemble` 按阅读顺序装配，`node::to_node` 直转 `ictl_ui::Source`。
-- **会话归属与自愈**：无障碍会话与 HID 会话一样归 `Tunnel` 持有并常驻复用，空闲 60 秒关闭（`AX_IDLE`）；连接断开重建但不重放写操作。若手机端 `axauditd` 偶发卡死导致读屏持续超时，守护进程自动通过 AppService 结束 `axauditd` 后重试（#152）。
+- **会话归属与自愈**：无障碍会话与 HID 会话一样归 `Tunnel` 持有并常驻复用，默认空闲 180 秒关闭（`AX_IDLE`，且不短于 HID 空闲时间）；连接断开重建但不重放写操作。若手机端 `axauditd` 偶发卡死导致读屏持续超时，守护进程自动通过 AppService 结束 `axauditd` 后重试（#152）。
 - **守护进程路由与子模块**：`ICTL_IOS_BACKEND`（`auto` / `native` / `wda`）决定 iOS 27+ 路线（iOS 26 及以下始终 WDA）；原生工具实现拆分为 `tools/native/{ax,hid,app,unlock}.rs`。
 - **状态机与向导**：原生就绪 = 已配对 + 开发者模式 + DDI 完整挂载 + 隧道 + 无障碍首读成功，跳过 `NeedsSigning` / `WdaStarting` / `NeedsAutomationPin`；就绪后持续巡检 DDI 与无障碍活体。`setup` 自动跳过 Apple ID 与 WDA 签名，`status` / `doctor` / 控制台均标明「原生」。
 
@@ -64,7 +64,7 @@
 |---|---|
 | 私有协议与属性编号随 iOS 大版本变化 | 每个 iOS 大版本发布后运行全套真机回归；异常时 `status` 报「准备手机失败」，可设 `ICTL_IOS_BACKEND=wda` 切回 WDA（不静默降级） |
 | 推送事件漏发或延迟 | 不依赖推送，每次读界面主动流水线走树并设元素数与时间上限 |
-| 长期挂无障碍会话影响手机 | 空闲 60 秒自动关闭会话，仅操作期间保持 |
+| 长期挂无障碍会话影响手机 | 默认空闲 180 秒自动关闭会话（且不短于 HID 空闲时间），仅操作期间保持 |
 | 锁屏后 `axauditd` 偶发卡死 | 读屏超时自动终止手机端 `axauditd` 后重试恢复（#152） |
 | 自动解锁输错锁屏密码 | 与 WDA 共享 `ictl-unlock` 全局停用标记与逐位核对，绝不二次盲试 |
 

@@ -83,13 +83,21 @@ pub(super) async fn post(
     // says why; the page shows that message
     if name == "select" {
         let Some(device) = b["device"].as_str() else { return (400, json!({"ok": false, "message": "bad action"})) };
-        let v = run_action(&ctx.socket, &Request::SelectDevice { device: device.to_owned() }, None, SHORT).await;
-        // the page follows the device it picked
+        let v = run_action(
+            &ctx.socket,
+            &Request::SelectDevice { device: device.to_owned(), source: Some("viewer".into()) },
+            None,
+            SHORT,
+        )
+        .await;
+        // the page follows the device it picked (including an offline pre-selected UDID)
         if v["ok"] == true
             && let Ok(s) = crate::client::snapshot(&ctx.socket).await
-            && let Some(d) = s.device
         {
-            *ctx.udid.lock().unwrap_or_else(|p| p.into_inner()) = d.udid;
+            let next = s.device.map(|d| d.udid).or(s.pinned).unwrap_or_default();
+            if !next.is_empty() {
+                *ctx.udid.lock().unwrap_or_else(|p| p.into_inner()) = next;
+            }
         }
         return (200, v);
     }

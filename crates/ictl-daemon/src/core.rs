@@ -269,6 +269,9 @@ pub(crate) struct PerDevice {
     pub bundles: PidCache<String>,
     /// 原生控制：进程号 → 是不是网页内容进程（WebKit WebContent，网页的元素来自它）
     pub web_pids: PidCache<bool>,
+    /// 原生控制：已确认只有极少无障碍元素（游戏、地图等）的前台非 SpringBoard 进程号与确认时间（按 [`PidCache::FOR`] 过期）；
+    /// 后续判稳确认仍是这个进程且元素仍很少时跳过 300 毫秒二次复核，保留 App 与 SpringBoard 弹窗并直接进入画面判稳
+    pub sparse_pid: Option<(Instant, i64)>,
 }
 
 /// What a process of the phone is, by its number, for a while ([`PidCache::FOR`]). A number is given to another
@@ -323,6 +326,15 @@ impl<V> PidCache<V> {
 /// the mount itself
 pub(crate) type Prepared =
     std::result::Result<(Option<String>, Option<(String, crate::detached::StoppedWda)>), (DeviceError, bool)>;
+
+/// The last raw PNG captured while waiting for the screen to settle ([`Inner::screenshot_cache`]):
+/// reused by a following `then=screenshot` within its `max_age_ms` window to avoid a second full-screen fetch
+#[derive(Clone)]
+pub(crate) struct CachedShot {
+    pub at: Instant,
+    pub png: Arc<Vec<u8>>,
+    pub via: &'static str,
+}
 
 /// A read taken as a swiped list stopped ([`Inner::swiped_tree`])
 pub(crate) struct Swiped<T> {
@@ -402,6 +414,8 @@ pub(crate) struct Inner {
     pub low_bandwidth_viewers: usize,
     /// 最近一次读到的元素树。只在调用方允许（max_age_ms）时复用；改变界面的操作做完就清掉
     pub elements_cache: Option<(Instant, ictl_ui::Tree)>,
+    /// 最近一次等稳定时拉回来的原始 PNG 截图。只在调用方允许（max_age_ms）时复用；操作开始或会话重置时清掉
+    pub screenshot_cache: Option<CachedShot>,
     /// 滑动等列表停下时最后读到的树（[`crate::tools`] 的 `settle` 拿来当比较的起点）
     pub swiped_tree: Option<Swiped<ictl_ui::Tree>>,
     /// The same under native control: the frontmost app's last read once the list stopped, without what SpringBoard
@@ -476,6 +490,9 @@ pub struct Daemon {
     pub(crate) task_opening: std::sync::atomic::AtomicUsize,
     /// Counts the selections written since the start ([`InstanceIdentity::selection_generation`])
     pub(crate) selection_generation: std::sync::atomic::AtomicU64,
+    /// Unit-test stand-in for host lockdown pairing records (see `switch::has_pairing_record`)
+    #[cfg(test)]
+    pub(crate) test_paired_udids: std::sync::Mutex<Vec<String>>,
 }
 
 impl Daemon {
@@ -678,6 +695,7 @@ impl Daemon {
             screen_viewers: 0,
             low_bandwidth_viewers: 0,
             elements_cache: None,
+            screenshot_cache: None,
             swiped_tree: None,
             swiped_snap: None,
             dedup: Dedup::default(),
@@ -747,6 +765,8 @@ impl Daemon {
             forwards: Arc::default(),
             task_opening: std::sync::atomic::AtomicUsize::new(0),
             selection_generation: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            test_paired_udids: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -885,8 +905,10 @@ impl Daemon {
         g.dev.display = None;
         g.dev.display_verified_at = None;
         g.elements_cache = None;
+        g.screenshot_cache = None;
         g.swiped_tree = None;
         g.swiped_snap = None;
+        g.dev.sparse_pid = None;
         drop_tunnel(g).await;
         // the next session is on another tunnel
         g.hid_closed_at = None;
@@ -910,8 +932,10 @@ impl Daemon {
         g.dev.display = None;
         g.dev.display_verified_at = None;
         g.elements_cache = None;
+        g.screenshot_cache = None;
         g.swiped_tree = None;
         g.swiped_snap = None;
+        g.dev.sparse_pid = None;
         drop_tunnel(g).await;
         g.wda_misses.reset();
         if g.state == DeviceState::Ready {

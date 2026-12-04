@@ -178,7 +178,8 @@ fn outcome_decides_delivery_not_text() {
     assert_eq!(missed.delivery(&tap), Delivery::NotSent);
     let sent_cn = Response::text_with("没找到包含 \"x\" 的元素", Outcome::default());
     assert_eq!(sent_cn.delivery(&tap), Delivery::Sent);
-    let no_outcome = Response::Text { text: "没找到包含 \"x\" 的元素".into(), outcome: None, data: None };
+    let no_outcome =
+        Response::Text { text: "没找到包含 \"x\" 的元素".into(), outcome: None, data: None, device: None };
     assert_eq!(no_outcome.delivery(&tap), Delivery::Sent);
 }
 
@@ -246,4 +247,44 @@ fn steering_leaves_the_other_task_requests_as_they_were() {
         serde_json::to_string(&done).unwrap(),
         r#"{"op":"task_step_done","step":3,"ok":true,"ms":1,"text":"x"}"#
     );
+}
+
+#[test]
+fn screenshot_max_age_is_omitted_when_zero_and_roundtrips() {
+    let fresh = Request::Screenshot { region: None, max_age_ms: 0 };
+    let wire = serde_json::to_string(&fresh).unwrap();
+    assert_eq!(wire, r#"{"op":"screenshot","region":null}"#, "zero max_age_ms stays wire-identical for older daemons");
+    assert_eq!(serde_json::from_str::<Request>(&wire).unwrap(), fresh);
+    let cached = Request::Screenshot { region: Some((0.0, 10.0, 100.0, 200.0)), max_age_ms: 1500 };
+    let wire = serde_json::to_string(&cached).unwrap();
+    assert!(wire.contains(r#""max_age_ms":1500"#), "{wire}");
+    assert_eq!(serde_json::from_str::<Request>(&wire).unwrap(), cached);
+}
+
+#[test]
+fn select_device_source_is_optional_on_the_wire() {
+    let legacy = Request::SelectDevice { device: "auto".into(), source: None };
+    let wire = serde_json::to_string(&legacy).unwrap();
+    assert_eq!(wire, r#"{"op":"select_device","device":"auto"}"#);
+    assert_eq!(serde_json::from_str::<Request>(&wire).unwrap(), legacy);
+
+    let sourced = Request::SelectDevice { device: "00008130-AAAA".into(), source: Some("cli".into()) };
+    let wire = serde_json::to_string(&sourced).unwrap();
+    assert_eq!(wire, r#"{"op":"select_device","device":"00008130-AAAA","source":"cli"}"#);
+    assert_eq!(serde_json::from_str::<Request>(&wire).unwrap(), sourced);
+}
+
+#[test]
+fn response_device_is_omitted_when_none_and_roundtrips() {
+    let plain = Response::text("ok");
+    let wire = serde_json::to_string(&plain).unwrap();
+    assert_eq!(wire, r#"{"kind":"text","text":"ok"}"#);
+    assert_eq!(serde_json::from_str::<Response>(&wire).unwrap(), plain);
+
+    let dev = ResponseDevice { udid: "PHONE-A".into(), name: "iPhone".into() };
+    let tagged = Response::image("AAAA".into(), "430x932".into(), None).with_device(Some(dev.clone()));
+    let wire = serde_json::to_string(&tagged).unwrap();
+    assert!(wire.contains(r#""device":{"udid":"PHONE-A","name":"iPhone"}"#), "{wire}");
+    let decoded: Response = serde_json::from_str(&wire).unwrap();
+    assert_eq!(decoded.device(), Some(&dev));
 }

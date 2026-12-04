@@ -97,6 +97,10 @@ fn is_zero(v: &f64) -> bool {
     *v == 0.0
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// [`Request::Tap`] 一次最多连点几下
 pub const MAX_TAP_COUNT: u32 = 10;
 
@@ -137,6 +141,11 @@ pub enum Request {
     /// 区域单位为点；None 表示整屏
     Screenshot {
         region: Option<(f64, f64, f64, f64)>,
+        /// 守护进程缓存的原始截图不超过这么旧就直接用，不再重新从手机拉取（0 = 总是重截）。
+        /// 用于「等界面稳定」之后紧接着截图：`settle_visually` 刚拉过最后一帧。
+        /// 为 0 时不写进请求，旧版本守护进程照常认（旧守护进程遇到该字段也会忽略并重截）
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        max_age_ms: u64,
     },
     ListElements {
         filter: String,
@@ -294,6 +303,9 @@ pub enum Request {
     /// 改为控制另一台设备：`device` 是 UDID、设备名或 `auto`（取消选定，改回自动选）
     SelectDevice {
         device: String,
+        /// 发起方（`cli` / `mcp` / `viewer`），仅用于守护进程事件日志；旧客户端不带，旧守护进程忽略
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
     },
     /// Developer tools: the phone's unified log. `process` is an app (name or bundle ID) or a process name, empty for
     /// all; `grep` matches message or subsystem; only lines from the last `since_secs` seconds

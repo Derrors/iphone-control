@@ -534,7 +534,9 @@ async fn run(named: Option<String>) -> anyhow::Result<()> {
         Command::UnlockReset { device } => print_text(&cli.socket, Request::UnlockResetDevice { udid: device }).await,
         Command::Devices => print_text(&cli.socket, Request::ListDevices { links: true }).await,
         Command::Wifi { action } => print_text(&cli.socket, WifiAction::request(action)).await,
-        Command::Select { device } => print_text(&cli.socket, Request::SelectDevice { device }).await,
+        Command::Select { device } => {
+            print_text(&cli.socket, Request::SelectDevice { device, source: Some("cli".into()) }).await
+        }
         Command::WdaBridge { port } => wda_bridge(&cli.socket, port).await,
         Command::Viewer { port, lan, lan_hosts, tls, tls_cert, tls_key, mcp, action } => {
             let tls = viewer::tls::Setting { mode: tls, cert: tls_cert, key: tls_key };

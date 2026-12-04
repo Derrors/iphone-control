@@ -80,6 +80,7 @@ impl Tunnel {
     pub async fn ax(&mut self) -> Result<&AxSession> {
         if !self.ax_open() {
             self.ax = None;
+            self.ax_empty_pid = None;
             self.springboard_app = None;
             let port = self
                 .handshake
@@ -115,6 +116,7 @@ impl Tunnel {
 
     /// Closes the session (the phone turns its accessibility runtime off for us)
     pub async fn close_ax(&mut self) {
+        self.ax_empty_pid = None;
         self.springboard_app = None;
         if let Some(s) = self.ax.take() {
             s.close().await;
@@ -126,14 +128,17 @@ impl Tunnel {
     /// accessibility tree first)
     pub async fn ax_screen(&mut self, wait: Duration, overlays: bool) -> Result<AxScreen> {
         let sb = self.springboard_pid().await;
+        let reused = self.ax_open();
         let (mut app, (mut elements, mut app_cutoff)) = {
             let s = self.ax().await?;
             let app = frontmost(s, wait).await?;
             (app, s.walk_report(app, WALK_LIMIT, WALK_BUDGET, 0).await?)
         };
         // A session that lived through the phone locking reads the app's element alone from then on (the passcode
-        // keypad up, a new session read 15 elements): read again on a new one
-        if elements.len() <= 1 {
+        // keypad up, a new session read 15 elements): read again on a new one. Skip the reconnect on a brand-new
+        // session for len == 1, or for a non-SpringBoard app (e.g. a game) recently confirmed empty on this session;
+        // 0 elements always retries once on a fresh session before reporting axauditd stuck.
+        if should_reconnect_ax(elements.len(), reused, self.ax_empty_pid, app.pid, Instant::now()) {
             tracing::debug!("remoteAXService: app {} reads empty, reconnecting", app.pid);
             self.close_ax().await;
             let s = self.ax().await?;
@@ -151,6 +156,9 @@ impl Tunnel {
             if overlays { self.ax_overlays_report(app.pid).await } else { (Vec::new(), None) };
         // reading the overlays may have found SpringBoard's number anew (it had restarted)
         let sb = self.springboard.map(|(_, p)| p).or(sb);
+        let springboard_front = sb == Some(app.pid);
+        let now = Instant::now();
+        self.ax_empty_pid = next_empty_pid(self.ax_empty_pid, elements.len(), springboard_front, app.pid, now);
         Ok(AxScreen {
             app: elements,
             app_complete: app_cutoff.is_none(),
@@ -159,8 +167,8 @@ impl Tunnel {
             overlays_complete: overlays_cutoff.is_none(),
             overlays_cutoff,
             app_pid: app.pid,
-            springboard_front: sb == Some(app.pid),
-            at: Instant::now(),
+            springboard_front,
+            at: now,
         })
     }
 
@@ -264,6 +272,53 @@ impl Tunnel {
 // SpringBoard's application element answers whichever app is in front: its children are the status bar's items
 // and whatever it draws over the app; see `Tunnel::ax_overlays`
 
+/// How long a remembered empty-app PID stays valid within one AX session (matches `ictl-daemon`'s `PidCache::FOR`)
+const AX_EMPTY_PID_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// Whether a read of `len` elements should close and reopen the accessibility session and try once more.
+///
+/// - Zero elements (`len == 0`) always retries once on a fresh session (even if the current session was freshly
+///   opened) before reporting `axauditd` stuck (#152).
+/// - A session kept across a phone lock can return only the app's root element (`len == 1`) until reconnected.
+///   A freshly opened session (`!reused`) cannot be stale in that way, and a non-SpringBoard app (e.g. a game)
+///   recently confirmed empty on this session (`known_empty_pid`) should not trigger a reconnect on every read.
+fn should_reconnect_ax(
+    len: usize,
+    reused: bool,
+    known_empty_pid: Option<(Instant, i64)>,
+    app_pid: i64,
+    now: Instant,
+) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if len > 1 || !reused {
+        return false;
+    }
+    !known_empty_pid.is_some_and(|(at, p)| p == app_pid && now.saturating_duration_since(at) < AX_EMPTY_PID_TTL)
+}
+
+/// Updates the per-session remembered empty-app PID after a non-empty read.
+///
+/// Relies on the phone locking switching the frontmost app to SpringBoard (`springboard_front == true`), which clears
+/// the remembered PID so a post-lock stale session still heals on reconnect. Bounded by [`AX_EMPTY_PID_TTL`] so a
+/// recycled PID on a long-lived session cannot stay cached indefinitely.
+fn next_empty_pid(
+    current: Option<(Instant, i64)>,
+    len: usize,
+    springboard_front: bool,
+    app_pid: i64,
+    now: Instant,
+) -> Option<(Instant, i64)> {
+    if springboard_front || len > 1 {
+        None
+    } else if len == 1 {
+        Some((now, app_pid))
+    } else {
+        current.filter(|(at, _)| now.saturating_duration_since(*at) < AX_EMPTY_PID_TTL)
+    }
+}
+
 /// The frontmost app reads no elements at all, not even its own application element, on a new session too. axauditd
 /// gets stuck this way as well (iPhone19,7, iOS 27.2.1): every app read empty, SpringBoard read as usual, with no
 /// timeout, and neither a new session nor restarting the daemon helped; ending axauditd did. So it is told as the
@@ -332,5 +387,29 @@ mod wedge_tests {
         ] {
             assert!(!is_ax_daemon(other), "{other}");
         }
+    }
+
+    #[test]
+    fn empty_non_springboard_app_does_not_reconnect_ax_every_read() {
+        let t0 = Instant::now();
+        // Fresh session: skips reconnect on len == 1, but len == 0 still retries once before blaming axauditd
+        assert!(!should_reconnect_ax(1, false, None, 500, t0));
+        assert!(should_reconnect_ax(0, false, None, 500, t0));
+        // Reused session seeing an unknown app with len == 1 reconnects once to rule out a post-lock stale session
+        assert!(should_reconnect_ax(1, true, None, 500, t0));
+        // After confirming the non-SpringBoard app is empty, remember its PID and skip further reconnects
+        let remembered = next_empty_pid(None, 1, false, 500, t0);
+        assert_eq!(remembered, Some((t0, 500)));
+        assert!(!should_reconnect_ax(1, true, remembered, 500, t0 + Duration::from_secs(30)));
+        // After AX_EMPTY_PID_TTL expires, PID reuse protection requires reconnecting once
+        assert!(should_reconnect_ax(1, true, remembered, 500, t0 + AX_EMPTY_PID_TTL));
+        // Switching to SpringBoard (e.g. phone locked) or another app still reconnects on len == 1
+        assert!(should_reconnect_ax(1, true, remembered, 99, t0));
+        // SpringBoard is never remembered as empty
+        assert_eq!(next_empty_pid(remembered, 1, true, 99, t0), None);
+        // Opening a native sheet inside the same app (len > 1) clears the remembered PID
+        assert_eq!(next_empty_pid(remembered, 8, false, 500, t0), None);
+        // Zero elements on a reused session always retries even for a remembered empty app
+        assert!(should_reconnect_ax(0, true, remembered, 500, t0));
     }
 }

@@ -103,7 +103,7 @@ If it still happens on a newer version, look on the phone under Settings → Pri
 
 ## "Paired computer" icon stays and the phone won't auto-lock
 
-The HID fallback, taps, swipes and buttons under native control on iOS 27 and later (they go through HID too), and the control page while it shows the phone's own video (iOS 27 and later) open a screen mirroring session; it closes 30 seconds after it was last used (after the page closes). If the icon doesn't go away, restart the daemon (`iphone-control service restart`).
+The HID fallback, taps, swipes and buttons under native control on iOS 27 and later (they go through HID too), and the control page while it shows the phone's own video (iOS 27 and later) open a screen mirroring session; it closes automatically after 120 seconds without use by default (configurable with `IPHONE_CONTROL_HID_IDLE_SECS`; after the page closes). If the icon doesn't go away, restart the daemon (`iphone-control service restart`).
 
 ## Received an unexpected daemon restart alert (`daemon`)
 

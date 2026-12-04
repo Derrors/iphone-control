@@ -129,7 +129,7 @@ pub fn to_request(name: &str, args: &Map<String, Value>) -> Result<Request, Stri
                     .into());
                 }
             };
-            Request::Screenshot { region }
+            Request::Screenshot { region, max_age_ms: 0 }
         }
         "iphone_list_elements" => Request::ListElements {
             filter: a.s_or("filter", "")?,
@@ -190,7 +190,7 @@ pub fn to_request(name: &str, args: &Map<String, Value>) -> Result<Request, Stri
         "iphone_terminate_app" => Request::TerminateApp { app: a.s("app")? },
         "iphone_open_url" => Request::OpenUrl { url: a.s("url")? },
         "iphone_list_devices" => Request::ListDevices { links: a.b_or("links", false)? },
-        "iphone_select_device" => Request::SelectDevice { device: a.s("device")? },
+        "iphone_select_device" => Request::SelectDevice { device: a.s("device")?, source: Some("mcp".into()) },
         "iphone_app_logs" => Request::AppLogs {
             process: a.s_or("process", "")?,
             grep: a.s_or("grep", "")?,

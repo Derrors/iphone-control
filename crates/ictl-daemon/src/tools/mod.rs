@@ -9,6 +9,7 @@ mod scroll;
 
 pub(crate) use input::{Stroke, TapTarget};
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -110,6 +111,9 @@ impl Daemon {
                 let took = t0.elapsed();
                 // the answer says so (`dispatch`), and the event log: the action took seconds longer than usual
                 g.dev.unlocked = Some(took);
+                g.elements_cache = None;
+                g.screenshot_cache = None;
+                g.dev.sparse_pid = None;
                 self.log.log(&ictl_l10n::log_trf!(
                     "已自动解锁(用时 {:.1} 秒)",
                     "Unlocked automatically ({:.1} s)",
@@ -180,11 +184,11 @@ impl Daemon {
     }
 
     /// A screenshot as PNG for comparing pictures: through WDA, or natively through the tunnel; otherwise WDA's
-    /// "unavailable"
-    async fn raw_png(&self, g: &mut Inner) -> crate::error::Result<Vec<u8>> {
+    /// "unavailable". Returns the PNG bytes and the source label used by `imaging::answer`
+    async fn raw_png(&self, g: &mut Inner) -> crate::error::Result<(Vec<u8>, &'static str)> {
         match self.route(g) {
-            Route::Wda(w) => Ok(w.screenshot_png().await?),
-            Route::Native => self.hid_screenshot(g).await,
+            Route::Wda(w) => Ok((w.screenshot_png().await?, "WDA")),
+            Route::Native => Ok((self.hid_screenshot(g).await?, "CoreDevice")),
             Route::Hid | Route::Unavailable => Err(wda_unavailable(g)),
         }
     }
@@ -434,33 +438,44 @@ impl Daemon {
         &self,
         g: &mut Inner,
         region: Option<(f64, f64, f64, f64)>,
+        max_age: Duration,
     ) -> crate::error::Result<Response> {
         self.ensure_unlocked(g).await?;
         let fetched = Instant::now();
-        let wda_png = match self.wda(g) {
-            Some(w) => w.screenshot_png().await.ok(),
-            None => None,
-        };
-        // 给短暂 WDA 掉线时的 HID 留一份近期方向；不把方向永久缓存到磁盘。
-        if wda_png.is_some() {
-            self.sample_display(g, false).await;
-        }
-        let (png, via) = match wda_png {
-            Some(p) => (p, "WDA"),
-            None => {
-                if !hid_supported(g.info.as_ref()) {
-                    return Err(wda_down(&g.state, g.info.as_ref()).into());
+        let (png, via, cached_age) =
+            if let Some((shot, age)) = reusable_shot(&g.screenshot_cache, max_age, g.dev.unlocked.is_some()) {
+                let (png, via) = (Arc::clone(&shot.png), shot.via);
+                if via == "WDA" {
+                    self.sample_display(g, false).await;
                 }
-                // the picture comes from CoreDevice's screencaptureservice either way; driven natively that is the
-                // normal path, without it WDA is down and «HID» tells the agent so (taps say «via HID» too)
-                (
-                    self.hid_screenshot(g)
-                        .await
-                        .map_err(|e| ictl_l10n::trf!("HID 命令失败: {e}", "HID command failed: {e}"))?,
-                    if self.native(g) { "CoreDevice" } else { "HID" },
-                )
-            }
-        };
+                (png, via, Some(age))
+            } else {
+                let wda_png = match self.wda(g) {
+                    Some(w) => w.screenshot_png().await.ok(),
+                    None => None,
+                };
+                // 给短暂 WDA 掉线时的 HID 留一份近期方向；不把方向永久缓存到磁盘。
+                if wda_png.is_some() {
+                    self.sample_display(g, false).await;
+                }
+                let (png, via) = match wda_png {
+                    Some(p) => (p, "WDA"),
+                    None => {
+                        if !hid_supported(g.info.as_ref()) {
+                            return Err(wda_down(&g.state, g.info.as_ref()).into());
+                        }
+                        // the picture comes from CoreDevice's screencaptureservice either way; driven natively that is the
+                        // normal path, without it WDA is down and «HID» tells the agent so (taps say «via HID» too)
+                        (
+                            self.hid_screenshot(g)
+                                .await
+                                .map_err(|e| ictl_l10n::trf!("HID 命令失败: {e}", "HID command failed: {e}"))?,
+                            if self.native(g) { "CoreDevice" } else { "HID" },
+                        )
+                    }
+                };
+                (Arc::new(png), via, None)
+            };
         let screen = self.screen(g).await?;
         // 解码、缩放、JPEG 编码是 CPU 活（1290×2796），放到阻塞线程，不卡住主循环
         // 说明文字在阻塞线程里生成：带上这个请求的语言
@@ -472,18 +487,46 @@ impl Daemon {
         })
         .await
         .map_err(|e| ictl_l10n::trf!("图像处理任务异常：{e}", "Image processing task failed: {e}"))??;
-        tracing::debug!(
-            "screenshot via {via}: {png_len} bytes of PNG in {fetch_ms} ms, processed in {} ms",
-            processed.elapsed().as_millis()
-        );
+        if let Some(age) = cached_age {
+            tracing::debug!(
+                "screenshot via {via} (cached, age {} ms): {png_len} bytes of PNG, processed in {} ms",
+                age.as_millis(),
+                processed.elapsed().as_millis()
+            );
+        } else {
+            tracing::debug!(
+                "screenshot via {via}: {png_len} bytes of PNG in {fetch_ms} ms, processed in {} ms",
+                processed.elapsed().as_millis()
+            );
+        }
         // 区域放大也记整屏：下一个操作做完后比的是整个画面
         g.dev.seen.saw_thumb(thumb);
-        Ok(Response::Image {
-            jpeg_base64: base64::engine::general_purpose::STANDARD.encode(jpeg),
-            caption,
-            geometry: Some(geometry),
-        })
+        Ok(Response::image(base64::engine::general_purpose::STANDARD.encode(jpeg), caption, Some(geometry)))
     }
+}
+
+/// Returns the cached raw PNG when the caller accepts cached frames (`!max_age.is_zero()`), this request didn't just
+/// unlock the phone, and the frame is within `max_age`
+pub(super) fn reusable_shot(
+    cache: &Option<crate::core::CachedShot>,
+    max_age: Duration,
+    unlocked_now: bool,
+) -> Option<(&crate::core::CachedShot, Duration)> {
+    reusable_shot_at(cache, max_age, unlocked_now, Instant::now())
+}
+
+fn reusable_shot_at(
+    cache: &Option<crate::core::CachedShot>,
+    max_age: Duration,
+    unlocked_now: bool,
+    now: Instant,
+) -> Option<(&crate::core::CachedShot, Duration)> {
+    if max_age.is_zero() || unlocked_now {
+        return None;
+    }
+    let shot = cache.as_ref()?;
+    let age = now.saturating_duration_since(shot.at);
+    (age <= max_age).then_some((shot, age))
 }
 
 /// 只给 WDA 短暂掉线留窗口。缓存不能跨进程重启、跨设备或长期代替方向查询。
@@ -509,7 +552,7 @@ pub(crate) fn hid_rotation(w: u32, h: u32, known: Option<(Duration, Rotation)>) 
 }
 
 /// 判断画面动没动用的缩略图。解码是 CPU 活，放到阻塞线程
-async fn thumbnail(png: Vec<u8>) -> crate::error::Result<Vec<u8>> {
+async fn thumbnail(png: Arc<Vec<u8>>) -> crate::error::Result<Vec<u8>> {
     // 阻塞线程上没有请求的语言，带过去（解码失败的报错会返回给调用方）
     let lang = ictl_l10n::lang();
     tokio::task::spawn_blocking(move || ictl_l10n::with_lang(lang, || imaging::thumbnail(&png)))
@@ -785,5 +828,59 @@ mod tests {
         assert_eq!(missing_suffix("", "138 0013 8", "13800138", "13800138000"), Some("000"));
         assert_eq!(missing_suffix("138 00", "138 0013 8", "13800138", "138000"), Some("000"));
         assert_eq!(missing_suffix("", "138 00", "138001", "13800138"), None);
+    }
+
+    #[test]
+    fn cached_settled_screenshot_reused_only_when_fresh_and_allowed() {
+        let t0 = Instant::now();
+        let shot = Some(crate::core::CachedShot { at: t0, png: Arc::new(vec![1, 2, 3]), via: "CoreDevice" });
+        let max = Duration::from_millis(1500);
+        // fresh and allowed
+        let (hit, age) = reusable_shot_at(&shot, max, false, t0 + Duration::from_millis(200)).unwrap();
+        assert_eq!(hit.via, "CoreDevice");
+        assert_eq!(age, Duration::from_millis(200));
+        // exact boundary still hits
+        assert!(reusable_shot_at(&shot, max, false, t0 + max).is_some());
+        // expired misses
+        assert!(reusable_shot_at(&shot, max, false, t0 + max + Duration::from_millis(1)).is_none());
+        // standalone screenshot (max_age == 0) never reuses cache
+        assert!(reusable_shot_at(&shot, Duration::ZERO, false, t0).is_none());
+        // request that just unlocked the phone never reuses a pre-unlock frame
+        assert!(reusable_shot_at(&shot, max, true, t0).is_none());
+        // empty cache misses
+        assert!(reusable_shot_at(&None, max, false, t0).is_none());
+    }
+
+    #[tokio::test]
+    async fn screenshot_reuses_cached_png_and_clears_it_on_drop_session() {
+        let (d, dir) = crate::core::tests::test_daemon("shot-cache");
+        let mut png = Vec::new();
+        let img = image::RgbaImage::from_pixel(40, 80, image::Rgba([30, 120, 210, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let mut g = d.inner.lock().await;
+        g.persisted.screen = Some(ScreenSize { width: 40.0, height: 80.0 });
+        g.screenshot_cache =
+            Some(crate::core::CachedShot { at: Instant::now(), png: Arc::new(png), via: "CoreDevice" });
+        // max_age > 0 hits cache without needing WDA or a live tunnel, and supports region cropping
+        let resp = d.screenshot(&mut g, Some((0.0, 0.0, 20.0, 40.0)), Duration::from_secs(2)).await.unwrap();
+        match resp {
+            Response::Image { jpeg_base64, geometry: Some(geo), .. } => {
+                assert!(!jpeg_base64.is_empty());
+                assert_eq!(geo.point_width, 40.0);
+                assert_eq!(geo.point_height, 80.0);
+                assert_eq!(geo.region.width, 20.0);
+                assert_eq!(geo.region.height, 40.0);
+            }
+            other => panic!("expected cached image response, got {other:?}"),
+        }
+        assert!(g.dev.seen.thumb.is_some(), "cached screenshot still records seen thumb");
+        // max_age == 0 bypasses cache and fails because no device is attached
+        assert!(d.screenshot(&mut g, None, Duration::ZERO).await.is_err());
+        // drop_session invalidates cached screenshot
+        d.drop_session(&mut g).await;
+        assert!(g.screenshot_cache.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

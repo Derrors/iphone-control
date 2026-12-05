@@ -283,6 +283,7 @@ pub(crate) fn spawn(heartbeat: Heartbeat, log: EventLog, run_state: Arc<RunState
                     "No progress for {} s, the daemon is stuck; exiting so the service manager restarts it",
                     silent.as_secs()
                 ));
+                log.flush();
                 std::process::exit(1);
             }
         }

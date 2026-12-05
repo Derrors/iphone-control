@@ -196,10 +196,12 @@ impl<V> PidCache<V> {
 }
 
 /// What preparing a phone for native control gives: the developer disk image's version if it was mounted just now,
-/// and what became of the WDA launched in the background earlier (if one was recorded for it); failed, whether it was
-/// the mount itself
-pub(crate) type Prepared =
-    std::result::Result<(Option<String>, Option<(String, crate::detached::StoppedWda)>), (DeviceError, bool)>;
+/// what became of the WDA launched in the background earlier (if one was recorded for it), and an already-open tunnel
+/// to reuse when the DDI was already mounted; failed, whether it was the mount itself.
+pub(crate) type Prepared = std::result::Result<
+    (Option<String>, Option<(String, crate::detached::StoppedWda)>, Option<Box<Tunnel>>),
+    (DeviceError, bool),
+>;
 
 /// The last decoded screenshot captured while waiting for the screen to settle ([`ReadCaches::screenshot`]):
 /// reused by a following `then=screenshot` within its `max_age_ms` window to avoid both a second full-screen fetch
@@ -404,12 +406,90 @@ pub struct Daemon {
     pub(crate) selection_generation: std::sync::atomic::AtomicU64,
     /// Owned Wi-Fi Bonjour discovery and heartbeat supervisor (started lazily when any Wi-Fi device is enrolled).
     pub(crate) discovery: std::sync::Mutex<Option<ictl_device::discovery::Discovery>>,
+    /// Stat-validated cache of `instance::scan(&cfg.registry_dir())` for hot read paths (`Request::Daemon`, `tick`).
+    pub(crate) registry_cache: std::sync::Mutex<RegistryCache>,
     /// Unit-test stand-in for host lockdown pairing records (see `switch::has_pairing_record`)
     #[cfg(test)]
     pub(crate) test_paired_udids: std::sync::Mutex<Vec<String>>,
 }
 
+/// Stat-validated cache for the multi-instance registry directory.
+/// Uses a Git-style racy-mtime guard (`RACY_WINDOW`) so rapid file creation/edits within the same coarse OS
+/// filesystem timestamp tick never return stale results, while steady-state hot polls (`Request::Daemon`, `tick`)
+/// collapse to a single `stat()` syscall.
+#[derive(Default)]
+pub(crate) struct RegistryCache {
+    dir: std::path::PathBuf,
+    stamp: Option<DirStamp>,
+    observed_wall: Option<std::time::SystemTime>,
+    scan: crate::instance::Scan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirStamp {
+    dev: u64,
+    ino: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+impl DirStamp {
+    fn from_meta(m: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            mtime_sec: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            ctime_sec: m.ctime(),
+            ctime_nsec: m.ctime_nsec(),
+        }
+    }
+}
+
 impl Daemon {
+    /// Cached scan of `self.cfg.registry_dir()`, validated against directory `(dev, ino, mtime, ctime)` with a
+    /// racy-mtime guard so mutations within the same coarse OS tick always re-scan.
+    pub(crate) fn registry_scan(&self) -> std::io::Result<crate::instance::Scan> {
+        const RACY_WINDOW: Duration = Duration::from_millis(50);
+        let dir = self.cfg.registry_dir();
+        let meta = match std::fs::metadata(&dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Single-instance fast path: 1 stat syscall, no read_dir.
+                let mut cache = self.registry_cache.lock().unwrap_or_else(|p| p.into_inner());
+                cache.stamp = None;
+                return Ok(crate::instance::Scan::default());
+            }
+            Err(e) => return Err(e),
+        };
+        if !meta.is_dir() {
+            // Preserve exact ENOTDIR behavior of `instance::scan`.
+            return crate::instance::scan(&dir);
+        }
+        let stamp = DirStamp::from_meta(&meta);
+        let mtime = meta.modified().ok();
+        {
+            let cache = self.registry_cache.lock().unwrap_or_else(|p| p.into_inner());
+            let racy = match (cache.observed_wall, mtime) {
+                (Some(obs), Some(mt)) => obs.duration_since(mt).is_ok_and(|age| age >= RACY_WINDOW),
+                _ => false,
+            };
+            if cache.dir == dir && cache.stamp == Some(stamp) && racy {
+                return Ok(cache.scan.clone());
+            }
+        }
+        let scan = crate::instance::scan(&dir)?;
+        let mut cache = self.registry_cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.dir = dir;
+        cache.stamp = Some(stamp);
+        cache.observed_wall = Some(std::time::SystemTime::now());
+        cache.scan = scan.clone();
+        Ok(scan)
+    }
+
     /// Returns a cloned handle to this daemon's owned Wi-Fi discovery supervisor, if running.
     pub(crate) fn discovery(&self) -> Option<ictl_device::discovery::Discovery> {
         self.discovery.lock().unwrap_or_else(|p| p.into_inner()).clone()
@@ -488,17 +568,18 @@ pub(crate) fn hid_reopen_in(since: Option<Duration>) -> Option<Duration> {
 pub(crate) fn hid_closed(g: &mut Inner, confirmed: bool, contact: Option<(u16, u16)>) {
     if let Some(p) = g.session.hid_marker.take() {
         if let Some(udid) = p.file_name().and_then(|n| n.to_str()) {
+            let key = udid.to_ascii_uppercase();
             if !confirmed {
-                tracing::warn!("HID stop for {udid} was not confirmed; keeping the recovery marker");
-                g.session.hid_orphans.entry(udid.to_owned()).or_default();
-                g.session.hid_lost_here.insert(udid.to_owned());
+                tracing::warn!("HID stop for {key} was not confirmed; keeping the recovery marker");
+                g.session.hid_orphans.entry(key.clone()).or_default();
+                g.session.hid_lost_here.insert(key.clone());
                 if let Some(c) = contact {
-                    g.session.lost_contact = Some((udid.to_owned(), c));
+                    g.session.lost_contact = Some((key, c));
                 }
                 return;
             }
-            g.session.hid_orphans.remove(udid);
-            g.session.hid_lost_here.remove(udid);
+            g.session.hid_orphans.remove(&key);
+            g.session.hid_lost_here.remove(&key);
         }
         let _ = std::fs::remove_file(p);
     }
@@ -722,6 +803,7 @@ impl Daemon {
             task_opening: std::sync::atomic::AtomicUsize::new(0),
             selection_generation: std::sync::atomic::AtomicU64::new(0),
             discovery: std::sync::Mutex::new(None),
+            registry_cache: std::sync::Mutex::new(RegistryCache::default()),
             #[cfg(test)]
             test_paired_udids: std::sync::Mutex::new(Vec::new()),
         })
@@ -867,10 +949,22 @@ impl Daemon {
     /// 丢掉整个会话：runner、WDA 客户端、正在后台启动的任务、隧道（先停 HID 媒体流）
     pub(crate) async fn drop_session(&self, g: &mut Inner) {
         if let Some(h) = g.session.starting.take() {
-            h.abort();
+            if h.is_finished() {
+                if let Ok(crate::supervise::StartOutcome::Ready { tunnel: Some(t), .. }) = h.await {
+                    Box::pin(t.close()).await;
+                }
+            } else {
+                h.abort();
+            }
         }
         if let Some(h) = g.session.preparing.take() {
-            h.abort();
+            if h.is_finished() {
+                if let Ok(Ok((_, _, Some(t)))) = h.await {
+                    Box::pin(t.close()).await;
+                }
+            } else {
+                h.abort();
+            }
         }
         self.clear_wda_session(g);
         close_tunnel_only(g).await;
@@ -1044,6 +1138,8 @@ impl Daemon {
         self.log.log(ictl_l10n::log_tr!("收到停止信号,退出", "Received stop signal, exiting"));
         // 停 HID 媒体流、runner（经系统的 usbmuxd）
         self.drop_session(&mut g).await;
+        // Flush queued event log lines (including the stop entry) before exiting.
+        self.log.flush();
         // the lease stays held until the process ends, and the kernel lets go of it: a re-signing's thread may still be
         // installing on the device after this returns (docs/dev/multi-instance-plan.md 10.5)
         if let Some(l) = g.conn.lease.take() {

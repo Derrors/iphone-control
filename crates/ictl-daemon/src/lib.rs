@@ -1037,6 +1037,9 @@ mod tests {
         );
         report_abnormal_restart(&d3, inc3).await;
         assert!(d3.inner.lock().await.upkeep.dedup.was_sent("daemon"));
+        d1.log.flush();
+        d2.log.flush();
+        d3.log.flush();
 
         let log_text = std::fs::read_to_string(dir.join("logs/daemon.log")).unwrap();
         assert!(log_text.contains("1001") && log_text.contains("605"), "{log_text}");
@@ -1056,6 +1059,7 @@ mod tests {
         assert!(!log_path.exists());
         let first = &protocol::env::REMOVED[0];
         log_removed_env_notices(&log, &[first]);
+        log.flush();
         let content = std::fs::read_to_string(&log_path).unwrap();
         assert!(content.contains(first.name), "{content}");
         assert!(content.contains(first.reason_zh) || content.contains(first.reason_en), "{content}");

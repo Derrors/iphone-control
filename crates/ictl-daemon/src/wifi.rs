@@ -157,7 +157,7 @@ impl Daemon {
         }
         Self::hide_wifi(g, udid);
         if g.persisted.block_wifi_udid(udid) {
-            g.persisted.save(&self.cfg.state_file());
+            g.persisted.save_async(self.cfg.state_file()).await;
             // its heartbeat stops now, not at the next round (one may be minutes away while a request holds `g`)
             self.sync_discovery(g);
             self.notify(g, crate::notify::Event::WifiIdentity(udid.to_owned()));

@@ -82,8 +82,10 @@ impl Task {
                     st.stored_events += 1;
                 }
                 None => {
-                    // what the file has so far, here from now on
-                    st.log = self.file.as_deref().map(|f| read_events_prefix(f, st.stored_bytes)).unwrap_or_default();
+                    // Never read up to 16 MiB synchronously under the mutex on the LocalSet thread: remember the
+                    // already-persisted byte prefix and let `subscribe()` stitch disk prefix + in-memory tail in
+                    // `spawn_blocking`.
+                    st.disk_prefix_bytes = st.stored_bytes;
                     st.on_disk = false;
                     st.log.push((seq, e.clone()));
                     st.stored_events += 1;
@@ -114,7 +116,7 @@ impl Task {
     pub async fn subscribe(&self) -> Subscription {
         enum Source {
             File { path: PathBuf, len: u64 },
-            Memory(Vec<(u64, TaskEvent)>),
+            Hybrid { path: Option<PathBuf>, prefix_len: u64, tail: Vec<(u64, TaskEvent)> },
         }
         let (source, snap_seq, rx, ended) = {
             let st = self.lock();
@@ -123,12 +125,23 @@ impl Task {
             let ended = !st.status.active();
             let source = match self.file.as_deref() {
                 Some(f) if st.on_disk => Source::File { path: f.to_owned(), len: st.stored_bytes },
-                _ => Source::Memory(st.log.clone()),
+                other => Source::Hybrid {
+                    path: other.map(PathBuf::from),
+                    prefix_len: st.disk_prefix_bytes,
+                    tail: st.log.clone(),
+                },
             };
             (source, snap_seq, rx, ended)
         };
         let events = match source {
-            Source::Memory(events) => events,
+            Source::Hybrid { prefix_len: 0, tail, .. } | Source::Hybrid { path: None, tail, .. } => tail,
+            Source::Hybrid { path: Some(path), prefix_len, tail } => {
+                let mut prefix = tokio::task::spawn_blocking(move || read_events_prefix(&path, prefix_len))
+                    .await
+                    .unwrap_or_default();
+                prefix.extend(tail);
+                prefix
+            }
             Source::File { len: 0, .. } => Vec::new(),
             Source::File { path, len } => {
                 tokio::task::spawn_blocking(move || read_events_prefix(&path, len)).await.unwrap_or_default()

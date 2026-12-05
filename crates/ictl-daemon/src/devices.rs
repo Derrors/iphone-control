@@ -170,7 +170,7 @@ impl Aside {
     async fn read(self, d: Endpoint) {
         let Ok(_permit) = self.probes.acquire_owned().await else { return };
         use crate::lease::{Claim, Holder};
-        let info = match crate::lease::try_claim(&self.dir, &d.udid, Holder::probe(&self.me)) {
+        let info = match crate::lease::try_claim_async(&self.dir, &d.udid, Holder::probe(&self.me)).await {
             Ok(Claim::Got(_probe)) => {
                 tokio::time::timeout(PROBE_BUDGET, Device::from_endpoint(&d).info()).await.ok().and_then(Result::ok)
             }
@@ -332,7 +332,7 @@ impl Daemon {
     /// counted as registered (whose it is isn't known), but the default instance switches to none (`select` refuses
     /// every one, saying why), nor goes back to automatic
     pub(crate) fn switchable<'a>(&self, current: Option<&str>, udids: impl IntoIterator<Item = &'a str>) -> Switchable {
-        let scan = self.cfg.instance.is_none().then(|| crate::instance::scan(&self.cfg.registry_dir()).ok());
+        let scan = self.cfg.instance.is_none().then(|| self.registry_scan().ok());
         let no_auto = match &scan {
             Some(Some(s)) => s.any(),
             // a named instance is pinned; a registry that can't be read counts as having some

@@ -67,7 +67,7 @@ impl Daemon {
     /// Whether this is the default instance while named ones are registered or being added: then it controls only
     /// the device selected for it. A registry that can't be read counts as having some
     pub(crate) fn restricted(&self) -> bool {
-        self.cfg.instance.is_none() && self.cfg.shared_with_others()
+        self.cfg.instance.is_none() && self.registry_scan().map(|s| s.any()).unwrap_or(true)
     }
 
     /// How this instance's lease describes it
@@ -239,7 +239,7 @@ impl Daemon {
         let waited = self.claimed.lock().unwrap_or_else(|p| p.into_inner()).take();
         let claim = match waited {
             Some(l) if l.is_for(udid) => Ok(Claim::Got(l)),
-            _ => crate::lease::try_claim(&self.cfg.devices_dir(), udid, self.holder(g)),
+            _ => crate::lease::try_claim_async(&self.cfg.devices_dir(), udid, self.holder(g)).await,
         };
         match claim {
             Ok(Claim::Got(lease)) => {
@@ -274,7 +274,7 @@ impl Daemon {
         let generation = self.gate.advance(Some(hold));
         tracing::info!("took the lease of {udid} (generation {generation})");
         if crate::hidmark::is_left(&self.cfg.hid_marker_dir(), &udid) {
-            g.session.hid_orphans.entry(udid).or_insert(0);
+            g.session.hid_orphans.entry(udid.to_ascii_uppercase()).or_insert(0);
         }
     }
 
@@ -294,7 +294,7 @@ impl Daemon {
                 if d.claim_for.lock().unwrap_or_else(|p| p.into_inner()).as_deref() != Some(udid.as_str()) {
                     break;
                 }
-                match crate::lease::try_claim(&d.cfg.devices_dir(), &udid, holder.clone()) {
+                match crate::lease::try_claim_async(&d.cfg.devices_dir(), &udid, holder.clone()).await {
                     Ok(Claim::Got(l)) => {
                         // kept only while it is still the one wanted (checked with the target's lock held, as a
                         // cancellation takes it before it drops what was got)

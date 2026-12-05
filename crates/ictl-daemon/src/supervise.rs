@@ -274,7 +274,7 @@ impl Daemon {
         if let (Some(size), Some(device)) = (size, &g.conn.device) {
             let udid = device.udid.clone();
             if g.persisted.record_screen_size(&udid, size) {
-                g.persisted.save(&self.cfg.state_file());
+                g.persisted.save_async(self.cfg.state_file()).await;
             }
         }
         let sample = size.zip(rotation);

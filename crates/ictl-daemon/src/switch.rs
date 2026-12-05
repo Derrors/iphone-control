@@ -16,7 +16,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::core::{Daemon, Inner, device_label};
+use crate::core::{Daemon, Inner, PersistedIo, device_label};
 use crate::devices::resolve_device;
 use crate::lease::{Claim, Lease};
 
@@ -150,7 +150,7 @@ impl Daemon {
                 return Err(cancelled());
             }
             let was_pinned = g.persisted.selected_udid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&target.udid));
-            self.persist_selection(&mut g, &target.udid)?;
+            self.persist_selection(&mut g, &target.udid).await?;
             if !was_pinned {
                 let target_log = ictl_l10n::in_own_lang(|| device_label(&target));
                 self.log.log(&ictl_l10n::log_trf!(
@@ -173,7 +173,7 @@ impl Daemon {
             if left(gone) {
                 return Err(cancelled());
             }
-            self.persist_selection(&mut g, &target.udid)?;
+            self.persist_selection(&mut g, &target.udid).await?;
             self.sync_discovery(&g);
             return Ok(ictl_l10n::trf!(
                 "已经选定 {label}（当前离线），之后固定控制这台；设备上线后会自动接管",
@@ -200,7 +200,7 @@ impl Daemon {
         };
         // 7. the caller still there, the registry again, then the selection on disk: otherwise back to the old device
         //    (prepared again by the next round, its lease still held)
-        let mut commit = || -> Result<Option<ictl_device::Endpoint>> {
+        let commit_res: Result<Option<ictl_device::Endpoint>> = async {
             if left(gone) {
                 return Err(cancelled());
             }
@@ -211,10 +211,11 @@ impl Daemon {
                 return Err(ictl_l10n::tr!("设备刚刚断开了", "the device just disconnected").into());
             }
             let udid = seen.as_ref().map_or(target.udid.as_str(), |s| s.udid.as_str());
-            self.persist_selection(&mut g, udid)?;
+            self.persist_selection(&mut g, udid).await?;
             Ok(seen)
-        };
-        let seen = match commit() {
+        }
+        .await;
+        let seen = match commit_res {
             Ok(seen) => seen,
             Err(e) => {
                 self.publish(&g);
@@ -300,7 +301,7 @@ impl Daemon {
             && self.cfg.udid.is_none()
         {
             let before = g.persisted.selected_udid.replace(udid.clone());
-            if let Err(e) = g.persisted.try_save(&self.cfg.state_file()) {
+            if let Err(e) = g.persisted.try_save_async(self.cfg.state_file()).await {
                 g.persisted.selected_udid = before;
                 return Err(not_saved(&e).into());
             }
@@ -350,7 +351,7 @@ impl Daemon {
             .into());
         }
         let before = g.persisted.selected_udid.take();
-        if let Err(e) = g.persisted.try_save(&self.cfg.state_file()) {
+        if let Err(e) = g.persisted.try_save_async(self.cfg.state_file()).await {
             g.persisted.selected_udid = before;
             return Err(not_saved(&e).into());
         }
@@ -398,7 +399,7 @@ impl Daemon {
     }
 
     /// The selection written, on disk, or an error and nothing changed. The selection generation moves on
-    fn persist_selection(&self, g: &mut Inner, udid: &str) -> Result<()> {
+    async fn persist_selection(&self, g: &mut Inner, udid: &str) -> Result<()> {
         if self.cfg.udid.is_some() {
             return Ok(());
         }
@@ -406,7 +407,7 @@ impl Daemon {
         if before.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(udid)) {
             return Ok(());
         }
-        if let Err(e) = g.persisted.try_save(&self.cfg.state_file()) {
+        if let Err(e) = g.persisted.try_save_async(self.cfg.state_file()).await {
             g.persisted.selected_udid = before;
             return Err(not_saved(&e).into());
         }
@@ -418,7 +419,7 @@ impl Daemon {
     async fn claim_for_switch(&self, udid: &str, holder: crate::lease::Holder, label: &str) -> Result<Lease> {
         let deadline = Instant::now() + PROBE_WAIT;
         loop {
-            match crate::lease::try_claim(&self.cfg.devices_dir(), udid, holder.clone()) {
+            match crate::lease::try_claim_async(&self.cfg.devices_dir(), udid, holder.clone()).await {
                 Ok(Claim::Got(l)) => return Ok(l),
                 // this process's own, held by work still going on there since it was let go of
                 Ok(Claim::Held(Some(h))) if h.is_own(self.cfg.instance_name()) => {

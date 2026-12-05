@@ -257,6 +257,17 @@ impl Daemon {
             ));
         }
         let known = self.adoptable(g, &device.udid, &bundle);
+        // Over Wi-Fi, if a tunnel is already open (e.g. carrying HID/screen stream) and the adoptable WDA listens on
+        // that exact tunnel address, try attaching directly over the existing tunnel first so we neither open a
+        // redundant tunnel nor disrupt live streams.
+        let existing_adopt = match (device.link(), g.session.tunnel.as_ref(), known.as_ref()) {
+            (ictl_device::Link::Wifi, Some(existing), Some(k)) if listens_on(k, existing.server_address()) => {
+                DeviceTransport::for_device(&device, existing).ok().map(|transport| {
+                    (transport, k.pid, Proof { executable: k.executable.clone(), started: k.started.clone() })
+                })
+            }
+            _ => None,
+        };
         let legacy = ictl_device::ddi::legacy(g.conn.info.as_ref().map_or(0, |i| i.major_version()));
         let (cache, url, user_dir) =
             (self.cfg.ddi_cache_for(legacy), self.cfg.ddi_url.clone(), self.cfg.ddi_dir.clone());
@@ -264,6 +275,18 @@ impl Daemon {
         let wake = self.wake.clone();
         g.session.starting = Some(tokio::task::spawn_local(then_wake(wake, async move {
             let _lease = lease;
+            if let Some((fast_transport, pid, proof)) = existing_adopt
+                && let Ok((runner, client, _)) = WdaRunner::attach(fast_transport, ADOPT_TIMEOUT, None).await
+            {
+                return StartOutcome::Ready {
+                    runner,
+                    client: Box::new(client),
+                    mounted: None,
+                    detached: Detached::Adopted(pid),
+                    proof: Box::new(proof),
+                    tunnel: None,
+                };
+            }
             // 手机重启后开发者镜像可能掉了；已挂载时只是一次查询。错误带上「是不是挂载这一步」。
             // 镜像好了再在同一条隧道上处理后台 WDA（见 prepare_detached）
             let ddi = async {
@@ -368,6 +391,18 @@ impl Daemon {
                 if let Some(tunnel) = tunnel {
                     close_tunnel_only(g).await;
                     g.session.tunnel = Some(*tunnel);
+                } else if g.conn.device.as_ref().is_some_and(|d| d.link() == ictl_device::Link::Wifi)
+                    && !g
+                        .session
+                        .tunnel
+                        .as_ref()
+                        .is_some_and(|t| t.server_address() == client.transport().bind_address())
+                {
+                    // Fast adopt reused `g.session.tunnel`, which was closed or replaced before `poll_start` ran:
+                    // discard the orphaned client and let the next supervision round start cleanly.
+                    tracing::info!("discarding fast-adopted Wi-Fi WDA client because the existing tunnel changed");
+                    self.wake.notify_one();
+                    return;
                 }
                 if let Some(key) = g.conn.device.as_ref().map(|d| d.udid.clone()) {
                     let transport = client.transport();

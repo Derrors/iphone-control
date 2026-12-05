@@ -50,7 +50,7 @@ impl Daemon {
     /// nothing of the device lane is done on the way (no WDA restart, no cache cleared): it only changes files
     /// `expect`: the caller's [`crate::core::CallCtx::expect_udid`], checked against the device actually re-enabled
     /// (this path skips the device lane, where it is checked otherwise)
-    pub(super) fn unlock_reset_now(&self, req: &Request, expect: Option<&str>) -> Response {
+    pub(super) async fn unlock_reset_now(&self, req: &Request, expect: Option<&str>) -> Response {
         let udid = match req {
             Request::UnlockResetDevice { udid } => udid.as_deref(),
             _ => None,
@@ -62,18 +62,44 @@ impl Daemon {
             ))
             .with_failure(Delivery::NotSent, FailureStage::Preflight);
         };
-        match self.unlock_reset(&g, udid, expect) {
-            Ok(text) => Response::text_with(text, crate::protocol::Outcome::default()),
+        let (udid, label, owns_lease) = match self.resolve_unlock_reset_target(&g, udid, expect) {
+            Ok(v) => v,
+            Err(e) => return Response::error(e.to_string()),
+        };
+        // Keep holding `g` across the blocking fs/flock/fsync work so this daemon cannot start entering a passcode
+        // simultaneously, while offloading the blocking syscalls off the LocalSet thread.
+        let cfg = self.cfg.clone();
+        let log = self.log.clone();
+        let lang = ictl_l10n::lang();
+        let result = tokio::task::spawn_blocking(move || {
+            ictl_l10n::with_lang(lang, || perform_unlock_reset(&cfg, &log, &udid, &label, owns_lease))
+        })
+        .await;
+        drop(g);
+        match result {
+            Ok(Ok(text)) => Response::text_with(text, crate::protocol::Outcome::default()),
+            Ok(Err(e)) => Response::error(e.to_string()),
             Err(e) => Response::error(e.to_string()),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn unlock_reset(
         &self,
         g: &Inner,
         udid: Option<&str>,
         expect: Option<&str>,
     ) -> crate::error::Result<String> {
+        let (udid, label, owns_lease) = self.resolve_unlock_reset_target(g, udid, expect)?;
+        perform_unlock_reset(&self.cfg, &self.log, &udid, &label, owns_lease)
+    }
+
+    fn resolve_unlock_reset_target(
+        &self,
+        g: &Inner,
+        udid: Option<&str>,
+        expect: Option<&str>,
+    ) -> crate::error::Result<(String, String, bool)> {
         let named = match udid {
             // a UDID of a device connected now; not a name (a name no longer the one in the daemon's list would pick
             // another device), and not a device that isn't there (its UDID mistyped, or the wrong one)
@@ -115,71 +141,87 @@ impl Daemon {
             .find(|i| i.udid.eq_ignore_ascii_case(&udid))
             .map(device_label)
             .unwrap_or_else(|| udid.clone());
-        // a device this instance doesn't control: only while no other instance does (that one knows whether it is
-        // entering the passcode now, this one can't), under a short lease of its own meanwhile
-        // (docs/dev/multi-instance-plan.md 4.3)
-        let _probe = if g.conn.lease.as_ref().is_some_and(|l| l.is_for(&udid)) {
-            None
-        } else {
-            use crate::lease::{Claim, Holder};
-            match crate::lease::try_claim(&self.cfg.devices_dir(), &udid, Holder::probe(self.cfg.instance_name())) {
-                Ok(Claim::Got(l)) => Some(l),
-                Ok(Claim::Held(h)) => {
-                    return Err(match h.as_ref().and_then(|h| h.instance_name()) {
-                        Some(n) => ictl_l10n::trf!(
-                            "{label} 由实例 {n} 控制：在那个实例上恢复（iphone-control --instance {n} unlock-reset --device {udid}）",
-                            "{label} is controlled by the instance {n}: re-enable it there (iphone-control --instance {n} unlock-reset --device {udid})"
-                        ),
-                        None => ictl_l10n::trf!("{label} 正被另一个进程使用，稍后再试", "{label} is in use by another process; try again shortly"),
-                    }
-                    .into());
-                }
-                Err(e) => {
-                    return Err(ictl_l10n::trf!("拿不到 {label} 的租约：{e}", "Can't take {label}'s lease: {e}").into());
-                }
-            }
-        };
-        let store = self.cfg.unlock_disabled();
-        let r = store
-            .reset(&udid)
-            .map_err(|e| ictl_l10n::trf!("恢复自动解锁失败：{e}", "Re-enabling auto-unlock failed: {e}"))?;
-        let mut text = match r {
-            ictl_unlock::Reset::Cleared => {
-                self.log.log(&ictl_l10n::log_trf!("已恢复 {udid} 的自动解锁", "Auto-unlock re-enabled for {udid}"));
-                ictl_l10n::trf!("已恢复 {label} 的自动解锁", "Auto-unlock re-enabled for {label}")
-            }
-            ictl_unlock::Reset::WasEnabled => {
-                ictl_l10n::trf!("{label} 的自动解锁没有停用", "Auto-unlock wasn't disabled for {label}")
-            }
-        };
-        let retired = self.cfg.retire_legacy_unlock_disabled().unwrap_or_else(|e| {
-            tracing::warn!(
-                "{}",
-                ictl_l10n::log_trf!(
-                    "撤掉旧版本的停用标记时出错（可能没撤掉，也可能撤了一部分；没撤掉的照旧生效）：{e}",
-                    "Removing the older version's flag failed (it may not be removed, or only in part; what is left still applies): {e}"
-                )
-            );
-            false
-        });
-        if retired {
-            self.log.log(ictl_l10n::log_tr!(
-                "存了锁屏密码的设备都已解除旧版本的停用，撤掉了旧版本留下的全局停用标记；各设备自己的停用记录仍保留",
-                "Every device with a saved passcode is released from the older version's flag, so that global flag is removed; each device's own disabled record stays"
-            ));
-            text += ictl_l10n::tr!(
-                "；已撤掉旧版本留下的全局停用标记（各设备自己的停用记录仍保留）",
-                "; the global flag an older version left is removed (each device's own disabled record stays)"
-            );
-        } else if store.legacy() {
-            text += ictl_l10n::tr!(
-                "；旧版本留下的停用标记还在，其他设备在各自运行 unlock-reset 之前仍是停用的",
-                "; the flag an older version left is still there: other devices stay disabled until unlock-reset is run for each"
-            );
-        }
-        Ok(text)
+        let owns_lease = g.conn.lease.as_ref().is_some_and(|l| l.is_for(&udid));
+        Ok((udid, label, owns_lease))
     }
+}
 
+fn perform_unlock_reset(
+    cfg: &Config,
+    log: &EventLog,
+    udid: &str,
+    label: &str,
+    owns_lease: bool,
+) -> crate::error::Result<String> {
+    // a device this instance doesn't control: only while no other instance does (that one knows whether it is
+    // entering the passcode now, this one can't), under a short lease of its own meanwhile
+    // (docs/dev/multi-instance-plan.md 4.3)
+    let _probe = if owns_lease {
+        None
+    } else {
+        use crate::lease::{Claim, Holder};
+        match crate::lease::try_claim(&cfg.devices_dir(), udid, Holder::probe(cfg.instance_name())) {
+            Ok(Claim::Got(l)) => Some(l),
+            Ok(Claim::Held(h)) => {
+                return Err(match h.as_ref().and_then(|h| h.instance_name()) {
+                    Some(n) => ictl_l10n::trf!(
+                        "{label} 由实例 {n} 控制：在那个实例上恢复（iphone-control --instance {n} unlock-reset --device {udid}）",
+                        "{label} is controlled by the instance {n}: re-enable it there (iphone-control --instance {n} unlock-reset --device {udid})"
+                    ),
+                    None => ictl_l10n::trf!(
+                        "{label} 正被另一个进程使用，稍后再试",
+                        "{label} is in use by another process; try again shortly"
+                    ),
+                }
+                .into());
+            }
+            Err(e) => {
+                return Err(ictl_l10n::trf!("拿不到 {label} 的租约：{e}", "Can't take {label}'s lease: {e}").into());
+            }
+        }
+    };
+    let store = cfg.unlock_disabled();
+    let r = store
+        .reset(udid)
+        .map_err(|e| ictl_l10n::trf!("恢复自动解锁失败：{e}", "Re-enabling auto-unlock failed: {e}"))?;
+    let mut text = match r {
+        ictl_unlock::Reset::Cleared => {
+            log.log(&ictl_l10n::log_trf!("已恢复 {udid} 的自动解锁", "Auto-unlock re-enabled for {udid}"));
+            ictl_l10n::trf!("已恢复 {label} 的自动解锁", "Auto-unlock re-enabled for {label}")
+        }
+        ictl_unlock::Reset::WasEnabled => {
+            ictl_l10n::trf!("{label} 的自动解锁没有停用", "Auto-unlock wasn't disabled for {label}")
+        }
+    };
+    let retired = cfg.retire_legacy_unlock_disabled().unwrap_or_else(|e| {
+        tracing::warn!(
+            "{}",
+            ictl_l10n::log_trf!(
+                "撤掉旧版本的停用标记时出错（可能没撤掉，也可能撤了一部分；没撤掉的照旧生效）：{e}",
+                "Removing the older version's flag failed (it may not be removed, or only in part; what is left still applies): {e}"
+            )
+        );
+        false
+    });
+    if retired {
+        log.log(ictl_l10n::log_tr!(
+            "存了锁屏密码的设备都已解除旧版本的停用，撤掉了旧版本留下的全局停用标记；各设备自己的停用记录仍保留",
+            "Every device with a saved passcode is released from the older version's flag, so that global flag is removed; each device's own disabled record stays"
+        ));
+        text += ictl_l10n::tr!(
+            "；已撤掉旧版本留下的全局停用标记（各设备自己的停用记录仍保留）",
+            "; the global flag an older version left is removed (each device's own disabled record stays)"
+        );
+    } else if store.legacy() {
+        text += ictl_l10n::tr!(
+            "；旧版本留下的停用标记还在，其他设备在各自运行 unlock-reset 之前仍是停用的",
+            "; the flag an older version left is still there: other devices stay disabled until unlock-reset is run for each"
+        );
+    }
+    Ok(text)
+}
+
+impl Daemon {
     /// Only a single-instance host with a single known phone on USB can claim an unbound
     /// passcode. A migration already staged for this UDID resumes even on a shared host.
     pub(crate) fn adopt_legacy_passcode(&self, g: &Inner) {

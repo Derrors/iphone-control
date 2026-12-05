@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use ictl_device::Tunnel;
 
 use crate::Config;
-use crate::core::Persisted;
+use crate::core::{Persisted, PersistedIo};
 
 /// What became of a WDA launched in the background earlier (by its pid)
 #[derive(Debug, Clone, PartialEq, Eq)]

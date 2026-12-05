@@ -12,7 +12,7 @@ use ictl_device::{Device, DeviceError, Endpoint, Link, Rotation, ScreenSize, Tun
 
 use crate::claim::Round;
 use crate::config::IosBackend;
-use crate::core::{Daemon, DeviceProfile, Inner, Route, close_hid, drop_tunnel};
+use crate::core::{Daemon, DeviceProfile, Inner, PersistedIo, Route, close_hid, drop_tunnel};
 use crate::machine::DeviceState;
 use crate::notify::Event;
 
@@ -230,7 +230,7 @@ impl Daemon {
             // 原生控制：方向问 SpringBoard（lockdown 服务），尺寸是读界面时记下的（竖放）
             Route::Native => {
                 let rotation = self.native_rotation(g).await;
-                let size = g.persisted.screen_for(device.as_ref().map(|d| d.udid.as_str()));
+                let size = g.persisted.screen_size_for(device.as_ref().map(|d| d.udid.as_str()));
                 let changed = self.record_display_sample(g, size, rotation, gesture_start).await;
                 return (rotation, changed);
             }
@@ -257,7 +257,7 @@ impl Daemon {
         // Other clients use the last known size for HID even on WDA versions without /rotation.
         if let (Some(size), Some(device)) = (size, &g.device) {
             let udid = device.udid.clone();
-            if g.persisted.record_screen(&udid, size) {
+            if g.persisted.record_screen_size(&udid, size) {
                 g.persisted.save(&self.cfg.state_file());
             }
         }
@@ -276,7 +276,7 @@ impl Daemon {
 
     async fn update_display(&self, g: &mut Inner, sample: Option<(ScreenSize, Rotation)>) -> bool {
         g.dev.display_verified_at = sample.map(|_| Instant::now());
-        if !crate::core::DisplayGeometry::update(&mut g.dev.display, sample) {
+        if !crate::core::update_display_geometry(&mut g.dev.display, sample) {
             return false;
         }
         if g.dev.touch_rotation.is_some() {

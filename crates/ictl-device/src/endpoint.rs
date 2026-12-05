@@ -1,25 +1,9 @@
 //! usbmuxd discovery. Listings and notifications do not contact the phones.
-use std::fmt;
-
 use idevice::usbmuxd::{Connection, UsbmuxdDevice};
 
+pub use ictl_protocol::Link;
+
 use crate::{QUERY, Result, UsbDevice, limit, usbmuxd_addr};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Link {
-    Usb,
-    Wifi,
-}
-
-impl fmt::Display for Link {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Usb => "USB",
-            Self::Wifi => "Wi-Fi",
-        })
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {

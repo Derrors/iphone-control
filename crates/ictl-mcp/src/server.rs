@@ -424,24 +424,23 @@ impl McpServer {
     async fn controlled_target(&self) -> Result<Target, (String, FailureStage)> {
         match self.call(&Request::Daemon).await {
             Response::Text { text, .. } => {
-                if let Ok(snapshot) = serde_json::from_str::<Value>(&text)
-                    && let Some(cur) = parse_snapshot_device(&snapshot)
+                if let Ok(snapshot) = serde_json::from_str::<ictl_protocol::DaemonSnapshot>(&text)
+                    && let Some(cur) = snapshot_session_device(&snapshot)
                 {
                     self.check_session_device(&cur)?;
-                    let endpoint = match snapshot.get("endpoint_id") {
-                        Some(Value::String(endpoint)) if !endpoint.is_empty() => Some(endpoint.clone()),
-                        // Early handoff snapshots omitted endpoint_id while waiting, but reported
-                        // the handoff or connection issue. Only a legacy snapshot may use a UDID alone.
-                        None if ["link", "links", "handoff", "connection_issue"]
-                            .iter()
-                            .all(|key| snapshot.get(*key).is_none()) => None,
-                        _ => return Err((
-                            ictl_l10n::tr!(
-                                "设备连接不可用，操作未执行。请等设备就绪后重新查看屏幕",
-                                "The attachment is unavailable. Wait for the device and observe the screen before acting"
-                            ).into(),
-                            FailureStage::Preflight,
-                        )),
+                    let endpoint = match snapshot.attachment_endpoint() {
+                        ictl_protocol::AttachmentEndpoint::Live(ep) => Some(ep.to_owned()),
+                        ictl_protocol::AttachmentEndpoint::Legacy => None,
+                        ictl_protocol::AttachmentEndpoint::Unavailable => {
+                            return Err((
+                                ictl_l10n::tr!(
+                                    "设备连接不可用，操作未执行。请等设备就绪后重新查看屏幕",
+                                    "The attachment is unavailable. Wait for the device and observe the screen before acting"
+                                )
+                                .into(),
+                                FailureStage::Preflight,
+                            ));
+                        }
                     };
                     self.bind_session_device(cur.clone());
                     return Ok(Target { udid: cur.udid, endpoint });
@@ -464,8 +463,8 @@ impl McpServer {
 
     async fn snapshot_device(&self) -> Option<SessionDevice> {
         let Response::Text { text, .. } = self.call(&Request::Daemon).await else { return None };
-        let snapshot = serde_json::from_str::<Value>(&text).ok()?;
-        parse_snapshot_device(&snapshot)
+        let snapshot = serde_json::from_str::<ictl_protocol::DaemonSnapshot>(&text).ok()?;
+        snapshot_session_device(&snapshot)
     }
 
     fn check_session_device(&self, current: &SessionDevice) -> Result<(), (String, FailureStage)> {
@@ -575,12 +574,14 @@ pub async fn serve_stdio(socket: PathBuf, lease: Option<Lease>, task_token: Opti
     Ok(())
 }
 
-fn parse_snapshot_device(snapshot: &Value) -> Option<SessionDevice> {
-    let dev = snapshot.get("device")?;
-    let udid = dev.get("udid")?.as_str().filter(|id| !id.is_empty())?;
-    let name = dev.get("name").and_then(Value::as_str).unwrap_or("").trim();
-    let label = if name.is_empty() { udid.to_owned() } else { format!("{name} ({udid})") };
-    Some(SessionDevice { udid: udid.to_owned(), label })
+fn snapshot_session_device(snapshot: &ictl_protocol::DaemonSnapshot) -> Option<SessionDevice> {
+    let dev = snapshot.device.as_ref()?;
+    if dev.udid.is_empty() {
+        return None;
+    }
+    let name = dev.name.trim();
+    let label = if name.is_empty() { dev.udid.clone() } else { format!("{name} ({})", dev.udid) };
+    Some(SessionDevice { udid: dev.udid.clone(), label })
 }
 
 fn observes_controlled_device(req: &Request) -> bool {

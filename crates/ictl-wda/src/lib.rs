@@ -9,6 +9,7 @@ pub const MJPEG_PORT: u16 = 9100;
 pub mod client;
 pub mod http;
 pub mod runner;
+mod unlock;
 
 pub use client::{
     IdleSettings, Launch, MULTI_TAP_GAP_MS, SEQUENCE_GAP_MS, WdaClient, drag_steps, multi_tap_steps, swipe_steps,

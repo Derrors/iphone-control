@@ -23,7 +23,7 @@ use ictl_wda::client::SPRINGBOARD;
 use ictl_wda::http::DeviceTransport;
 use ictl_wda::{Launch, WdaClient, WdaError};
 
-use crate::core::{Daemon, Inner, Route, hid_supported, wda_down, wda_unavailable};
+use crate::core::{Daemon, Inner, PersistedIo, Route, hid_supported, wda_down, wda_unavailable};
 use crate::error::Error;
 use crate::imaging::{self, fmt_g};
 use crate::notify::Event;
@@ -144,14 +144,14 @@ impl Daemon {
         }
         // 原生控制每次读界面都记下尺寸（[`Self::ax_read`]）：按现在的方向给
         if self.native(g)
-            && let Some(s) = g.persisted.screen_for(g.device.as_ref().map(|d| d.udid.as_str()))
+            && let Some(s) = g.persisted.screen_size_for(g.device.as_ref().map(|d| d.udid.as_str()))
         {
             let landscape = g.dev.last_rotation.is_some_and(|(_, r)| r.is_landscape());
             return Ok(if landscape { ScreenSize { width: s.height, height: s.width } } else { s });
         }
         // 这台设备记下的尺寸（别的设备的不用；旧版本没记是哪台，照用）
         g.persisted
-            .screen_for(g.device.as_ref().map(|d| d.udid.as_str()))
+            .screen_size_for(g.device.as_ref().map(|d| d.udid.as_str()))
             .or(self.cfg.screen_fallback)
             .ok_or_else(|| ictl_l10n::tr!("WDA 不可用,也不知道屏幕尺寸;等 WDA 起来一次,或在 ~/.config/iphone-control/env 里设 SCREEN_W/SCREEN_H", "WDA is unavailable and the screen size is unknown; wait for WDA to start once, or set SCREEN_W/SCREEN_H in ~/.config/iphone-control/env").into())
     }
@@ -885,7 +885,7 @@ mod tests {
         let png_len = png.len();
         let (decoded, thumb) = imaging::decode_with_thumb(&png).unwrap();
         let mut g = d.inner.lock().await;
-        g.persisted.screen = Some(ScreenSize { width: 40.0, height: 80.0 });
+        g.persisted.screen = Some(ictl_protocol::ScreenSize { width: 40.0, height: 80.0 });
         g.screenshot_cache = Some(crate::core::CachedShot {
             at: Instant::now(),
             img: Arc::new(decoded),

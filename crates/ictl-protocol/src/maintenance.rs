@@ -16,8 +16,8 @@ pub fn host_dir() -> io::Result<PathBuf> {
 fn directory() -> io::Result<PathBuf> {
     // Independent of the socket, XDG runtime directory and executable: a second Viewer, even
     // one talking to a different socket, or a direct WDA client must still count as active.
-    if crate::protocol::running_as_root() {
-        return Ok(crate::protocol::default_data_dir());
+    if crate::running_as_root() {
+        return Ok(crate::default_data_dir());
     }
     Ok(PathBuf::from(std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is not set"))?)
         .join(".local/share/iphone-control"))
@@ -107,7 +107,7 @@ pub fn shared() -> io::Result<File> {
     shared_in(&directory()?)
 }
 
-pub(crate) fn active() -> Option<bool> {
+pub fn active() -> Option<bool> {
     match shared() {
         Ok(_) => Some(false),
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Some(true),

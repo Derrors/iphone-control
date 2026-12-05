@@ -424,7 +424,10 @@ mod tests {
         let (d, dir) = test_daemon("stream-stale-rotation");
         let mut g = d.inner.lock().await;
         let rotation = Rotation::UpsideDown;
-        DisplayGeometry::update(&mut g.dev.display, Some((ScreenSize { width: 393., height: 852. }, rotation)));
+        crate::core::update_display_geometry(
+            &mut g.dev.display,
+            Some((ScreenSize { width: 393., height: 852. }, rotation)),
+        );
         g.dev.display_verified_at = Some(Instant::now());
         g.dev.last_rotation = Some((Instant::now(), rotation));
         g.dev.touch_rotation = Some(rotation);

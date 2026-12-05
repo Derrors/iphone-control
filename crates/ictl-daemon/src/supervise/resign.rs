@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use crate::core::{Daemon, DeviceProfile, Inner};
+use crate::core::{Daemon, DeviceProfile, Inner, PersistedIo};
 use crate::machine::DeviceState;
 use crate::notify::Event;
 

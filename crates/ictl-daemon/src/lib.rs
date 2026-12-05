@@ -15,16 +15,13 @@ pub mod detached;
 pub mod devices;
 mod devtools;
 mod doctor;
-pub mod envfmt;
 pub mod error;
 pub mod eventlog;
 mod forward;
 mod hidmark;
 pub mod imaging;
-pub mod instance;
 pub mod lease;
 pub mod machine;
-pub mod maintenance;
 mod mjpeg;
 pub mod notify;
 pub mod procs;
@@ -43,6 +40,7 @@ mod wifi;
 pub use wifi::WIFI_MIN_IOS;
 
 pub use ictl_protocol as protocol;
+pub use ictl_protocol::{envfmt, instance, maintenance};
 
 use std::sync::Arc;
 use std::time::Instant;

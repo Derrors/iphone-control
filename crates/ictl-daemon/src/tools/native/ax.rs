@@ -182,7 +182,7 @@ impl Daemon {
         let size = match root.filter(|r| r.width > 1.0 && r.height > 1.0) {
             Some(r) => {
                 if let Some(udid) = g.device.as_ref().map(|d| d.udid.clone())
-                    && g.persisted.record_screen(&udid, r.portrait())
+                    && g.persisted.record_screen_size(&udid, r.portrait())
                 {
                     g.persisted.save(&self.cfg.state_file());
                 }
@@ -826,7 +826,7 @@ mod sparse_tests {
     async fn sparse_fast_path_preserves_app_and_springboard_alerts() {
         let (d, dir) = crate::core::tests::test_daemon("sparse-alerts");
         let mut g = d.inner.lock().await;
-        g.persisted.screen = Some(ScreenSize { width: 430.0, height: 932.0 });
+        g.persisted.screen = Some(ictl_protocol::ScreenSize { width: 430.0, height: 932.0 });
         let make_alert = |label: &str| ictl_ax::Element {
             xc_type: 7, // Alert
             label: label.into(),

@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::env;
+use crate::env;
 
 /// The instance without a name
 pub const DEFAULT: &str = "default";
@@ -474,17 +474,57 @@ pub fn resolve(
     Ok(out)
 }
 
+/// Resolved instance layout shared by daemon, viewer, and updater (`root`, `instance`, `instance_id`, `registry`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layout {
+    /// Shared host data root (equal to `data_dir` for the default instance).
+    pub root: PathBuf,
+    /// Named instance name, or `None` for the default instance.
+    pub instance: Option<String>,
+    /// Instance ID (`DEFAULT_ID` for the default instance).
+    pub instance_id: String,
+    /// Instance registry directory.
+    pub registry: PathBuf,
+}
+
+impl Layout {
+    /// Display/log name of this instance (`default` for the default instance).
+    pub fn instance_name(&self) -> &str {
+        self.instance.as_deref().unwrap_or(DEFAULT)
+    }
+}
+
+/// Resolves the shared host root, instance name/ID, and registry directory from process env and the host anchor.
+pub fn resolve_layout(data_dir: &Path) -> Layout {
+    let anchor = anchor().ok().flatten();
+    let default_registry = config_dir().join("instances");
+    resolve_layout_with_anchor(data_dir, anchor.as_ref(), default_registry)
+}
+
+/// Pure variant of [`resolve_layout`] taking an explicit optional [`Anchor`] and fallback registry directory
+/// (used by tests to avoid reading the host's real anchor).
+pub fn resolve_layout_with_anchor(data_dir: &Path, anchor: Option<&Anchor>, default_registry: PathBuf) -> Layout {
+    let instance = env::get(env::INSTANCE).filter(|n| valid_name(n));
+    let registry = anchor.map(|a| a.registry.clone()).unwrap_or(default_registry);
+    let root = match (&instance, anchor) {
+        (None, _) => data_dir.to_owned(),
+        (Some(_), Some(a)) => a.root.clone(),
+        (Some(_), None) => data_dir.parent().and_then(Path::parent).unwrap_or(data_dir).to_owned(),
+    };
+    let instance_id =
+        if instance.is_some() { env::get(env::INSTANCE_ID).unwrap_or_default() } else { DEFAULT_ID.into() };
+    Layout { root, instance, instance_id, registry }
+}
+
 /// The paths of a named instance, worked out when it is added: its data directory under the data root, its socket
 /// under `$XDG_RUNTIME_DIR/iphone-control/instances/<name>/` (or under its data directory without one)
 pub fn paths_for(root: &Path, name: &str) -> (PathBuf, PathBuf) {
     let data = root.join("instances").join(name);
     let socket = match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        Some(run) if !crate::protocol::running_as_root() => {
+        Some(run) if !crate::running_as_root() => {
             PathBuf::from(run).join("iphone-control/instances").join(name).join("ctl.sock")
         }
-        _ if crate::protocol::running_as_root() => {
-            PathBuf::from("/run/iphone-control/instances").join(name).join("ctl.sock")
-        }
+        _ if crate::running_as_root() => PathBuf::from("/run/iphone-control/instances").join(name).join("ctl.sock"),
         _ => data.join("ctl.sock"),
     };
     (data, socket)

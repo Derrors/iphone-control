@@ -1105,7 +1105,7 @@ fn page_actions_map_to_daemon_requests() {
 #[test]
 fn screen_size_only_for_the_viewers_device() {
     let mut p = ictl_daemon::core::Persisted {
-        screen: Some(ictl_device::ScreenSize { width: 932.0, height: 430.0 }),
+        screen: Some(ictl_daemon::protocol::ScreenSize { width: 932.0, height: 430.0 }),
         screen_udid: Some("AAA".into()),
         ..Default::default()
     };
@@ -1120,8 +1120,8 @@ fn screen_size_only_for_the_viewers_device() {
 #[test]
 fn every_device_keeps_its_screen_size() {
     let (phone, pad) = (
-        ictl_device::ScreenSize { width: 430.0, height: 932.0 },
-        ictl_device::ScreenSize { width: 768.0, height: 1024.0 },
+        ictl_daemon::protocol::ScreenSize { width: 430.0, height: 932.0 },
+        ictl_daemon::protocol::ScreenSize { width: 768.0, height: 1024.0 },
     );
     let mut p = ictl_daemon::core::Persisted::default();
     assert!(p.record_screen("PHONE", phone));

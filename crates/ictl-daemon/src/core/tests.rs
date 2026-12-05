@@ -522,17 +522,17 @@ fn display_identity_expires_on_rotation_resize_and_reconnect() {
     let size = ScreenSize { width: 393.0, height: 852.0 };
     let portrait = Some((size, Rotation::Portrait));
     let mut display = None;
-    assert!(DisplayGeometry::update(&mut display, portrait));
+    assert!(crate::core::update_display_geometry(&mut display, portrait));
     let first = display.clone().unwrap().id;
-    assert!(!DisplayGeometry::update(&mut display, portrait));
+    assert!(!crate::core::update_display_geometry(&mut display, portrait));
     assert_eq!(display.as_ref().unwrap().id, first);
-    assert!(DisplayGeometry::update(&mut display, Some((size, Rotation::UpsideDown))));
+    assert!(crate::core::update_display_geometry(&mut display, Some((size, Rotation::UpsideDown))));
     assert_ne!(display.as_ref().unwrap().id, first);
     let zoom = ScreenSize { width: 375.0, height: 812.0 };
-    assert!(DisplayGeometry::update(&mut display, Some((zoom, Rotation::UpsideDown))));
-    assert!(DisplayGeometry::update(&mut display, None));
-    assert!(!DisplayGeometry::update(&mut display, None));
-    assert!(DisplayGeometry::update(&mut display, portrait));
+    assert!(crate::core::update_display_geometry(&mut display, Some((zoom, Rotation::UpsideDown))));
+    assert!(crate::core::update_display_geometry(&mut display, None));
+    assert!(!crate::core::update_display_geometry(&mut display, None));
+    assert!(crate::core::update_display_geometry(&mut display, portrait));
     assert_ne!(display.as_ref().unwrap().id, first);
 }
 
@@ -695,7 +695,7 @@ async fn transient_status_miss_keeps_the_view_and_finger_until_loss_is_confirmed
     let (d, dir) = test_daemon("status-miss-display");
     let mut g = d.inner.lock().await;
     let size = ScreenSize { width: 393., height: 852. };
-    DisplayGeometry::update(&mut g.dev.display, Some((size, Rotation::Portrait)));
+    crate::core::update_display_geometry(&mut g.dev.display, Some((size, Rotation::Portrait)));
     let id = g.dev.display.as_ref().unwrap().id.clone();
     g.dev.touch_rotation = Some(Rotation::Portrait);
     for _ in 1..Misses::LIMIT {
@@ -713,7 +713,10 @@ async fn transient_status_miss_keeps_the_view_and_finger_until_loss_is_confirmed
 async fn drag_continuations_only_validate_the_existing_view() {
     let (d, dir) = test_daemon("display-move-up");
     let mut g = d.inner.lock().await;
-    DisplayGeometry::update(&mut g.dev.display, Some((ScreenSize { width: 393., height: 852. }, Rotation::Portrait)));
+    crate::core::update_display_geometry(
+        &mut g.dev.display,
+        Some((ScreenSize { width: 393., height: 852. }, Rotation::Portrait)),
+    );
     let id = g.dev.display.as_ref().unwrap().id.clone();
     // No WDA in this fixture: resampling would invalidate the geometry before the HID path.
     for phase in [crate::protocol::TouchPhase::Move, crate::protocol::TouchPhase::Up] {
@@ -733,7 +736,7 @@ async fn a_known_view_losing_its_measurement_cannot_start_a_finger() {
     let (d, dir) = test_daemon("lost-display");
     let mut g = d.inner.lock().await;
     let size = ScreenSize { width: 393.0, height: 852.0 };
-    DisplayGeometry::update(&mut g.dev.display, Some((size, Rotation::Portrait)));
+    crate::core::update_display_geometry(&mut g.dev.display, Some((size, Rotation::Portrait)));
     let ctx = CallCtx { expect_view: Some(g.dev.display.as_ref().unwrap().id.clone()), ..Default::default() };
     drop(g);
     let req = Request::Touch { phase: crate::protocol::TouchPhase::Down, x: 20.0, y: 50.0 };

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use ictl_device::{Device, DeviceInfo, Endpoint, Link};
 
-use crate::core::{Daemon, Elsewhere, Inner, device_label};
+use crate::core::{Daemon, Elsewhere, Inner, PersistedIo, device_label};
 
 /// 按 UDID 或设备名找设备，返回下标：先比 UDID（不分大小写），再比设备名，最后是设备名包含这段文字且只有一台
 pub fn resolve_device(devices: &[DeviceInfo], query: &str) -> Result<usize, String> {

@@ -141,19 +141,7 @@ pub fn env(k: &str) -> Option<String> {
     crate::protocol::env::get(k)
 }
 
-/// Where to look for ffmpeg (the viewer's H.264 picture; on macOS only the fallback for the native VideoToolbox
-/// encoder), in order: `ICTL_FFMPEG`, else `ffmpeg` on `PATH` and, on macOS, Homebrew's places (a launchd service
-/// doesn't have them on its `PATH`)
-pub fn ffmpeg_paths() -> Vec<PathBuf> {
-    if let Some(p) = env(crate::protocol::env::FFMPEG) {
-        return vec![PathBuf::from(p)];
-    }
-    let mut v = vec![PathBuf::from("ffmpeg")];
-    if cfg!(target_os = "macos") {
-        v.extend(["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].map(PathBuf::from));
-    }
-    v
-}
+pub use crate::protocol::ffmpeg_paths;
 
 fn wda_unsigned_cache(data_dir: &Path) -> PathBuf {
     data_dir.join("wda/WDA-unsigned.ipa")
@@ -211,24 +199,14 @@ impl Config {
             (Some(width), Some(height)) => Some(ScreenSize { width, height }),
             _ => None,
         };
-        let instance = env(crate::protocol::env::INSTANCE).filter(|n| crate::instance::valid_name(n));
-        let (anchor, registry) = host_registry();
-        // a named instance's data directory is `<root>/instances/<name>`: the root is the anchor's, or that
-        let root = match (&instance, &anchor) {
-            (None, _) => data_dir.to_owned(),
-            (Some(_), Some(a)) => a.root.clone(),
-            (Some(_), None) => data_dir.parent().and_then(Path::parent).unwrap_or(data_dir).to_owned(),
-        };
+        let (anchor, default_registry) = host_registry();
+        let layout = crate::instance::resolve_layout_with_anchor(data_dir, anchor.as_ref(), default_registry);
         Self {
             data_dir: data_dir.to_owned(),
-            root,
-            instance_id: if instance.is_some() {
-                env(crate::protocol::env::INSTANCE_ID).unwrap_or_default()
-            } else {
-                crate::instance::DEFAULT_ID.into()
-            },
-            instance,
-            registry,
+            root: layout.root,
+            instance_id: layout.instance_id,
+            instance: layout.instance,
+            registry: layout.registry,
             // 实际值由命令行给（--socket / ICTL_SOCKET，见 apps/iphone-control）
             socket: crate::protocol::default_socket(),
             udid: env(crate::protocol::env::UDID),

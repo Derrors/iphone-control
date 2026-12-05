@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use ictl_device::{Device, DeviceError};
 
-use crate::core::{Daemon, Inner, drop_tunnel};
+use crate::core::{Daemon, Inner, PersistedIo, drop_tunnel};
 use crate::detached::{self, StoppedWda};
 use crate::machine::DeviceState;
 

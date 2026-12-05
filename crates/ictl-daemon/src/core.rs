@@ -48,6 +48,8 @@ pub(crate) mod tests;
 mod unlock;
 
 pub(crate) use dispatch::{checks_endpoint, in_background};
+pub use ictl_protocol::{DaemonSnapshot as Snapshot, DisplayGeometry, Elsewhere, InstanceIdentity};
+pub(crate) use persist::PersistedIo;
 pub use persist::{ButtonWays, DetachedWda, DeviceProfile, Persisted, ResignRecord, wda_profile, wda_profile_expiry};
 
 /// 一次请求的附带条件（来自请求里的 [`ictl_protocol::CANCEL_ON_CLOSE`]、[`ictl_protocol::EXPECT_UDID`]）
@@ -76,145 +78,19 @@ pub struct CallCtx {
     pub watched: bool,
 }
 
-/// Logical points measured on this connection. A different id invalidates queued coordinates.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DisplayGeometry {
-    pub id: String,
-    pub width: f64,
-    pub height: f64,
-    pub rotation: u16,
-}
-
-impl DisplayGeometry {
-    pub(crate) fn update(current: &mut Option<Self>, measurement: Option<(ScreenSize, Rotation)>) -> bool {
-        let Some((size, rotation)) = measurement else { return current.take().is_some() };
-        let width = size.width;
-        let height = size.height;
-        let rotation = rotation.degrees();
-        if current.as_ref().is_some_and(|v| (v.width, v.height, v.rotation) == (width, height, rotation)) {
-            return false;
-        }
-        *current = Some(Self { id: uuid::Uuid::new_v4().to_string(), width, height, rotation });
-        true
+pub(crate) fn update_display_geometry(
+    current: &mut Option<DisplayGeometry>,
+    measurement: Option<(ScreenSize, Rotation)>,
+) -> bool {
+    let Some((size, rotation)) = measurement else { return current.take().is_some() };
+    let width = size.width;
+    let height = size.height;
+    let rotation = rotation.degrees();
+    if current.as_ref().is_some_and(|v| (v.width, v.height, v.rotation) == (width, height, rotation)) {
+        return false;
     }
-}
-
-/// 快照：`iphone-control status` 显示
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Snapshot {
-    /// Older daemons do not report process identity.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pid: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub maintenance: Option<bool>,
-    pub state: DeviceState,
-    /// Optional structured reason refining `state`, keeping a backwards-compatible base [`DeviceState`] for older
-    /// CLI/viewer clients (D12). None set now (`"wifi_wda_unverified"` was, before WDA worked over Wi-Fi).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state_reason: Option<String>,
-    pub device: Option<DeviceInfo>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link: Option<Link>,
-    /// Unique across reattachments and daemon restarts. Null while absent or changing routes.
-    /// Clients distinguish null from an older daemon which does not report endpoint identity.
-    #[serde(default)]
-    pub endpoint_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handoff: Option<Link>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub connection_issue: Option<String>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub links: HashMap<String, Vec<Link>>,
-    /// USB 上接着的全部设备（读不到名字的只有 UDID）
-    #[serde(default)]
-    pub devices: Vec<DeviceInfo>,
-    #[serde(default)]
-    pub display: Option<DisplayGeometry>,
-    /// 选定的设备：`IPHONE_UDID` 或运行中选的；None 是自动选
-    #[serde(default)]
-    pub pinned: Option<String>,
-    #[serde(default)]
-    pub pinned_by_env: bool,
-    pub persisted: Persisted,
-    /// 当前这台手机上的 WDA 描述文件
-    #[serde(default)]
-    pub device_profile: DeviceProfile,
-    /// 当前这台手机原生控制（iOS 27 起默认，不用 WDA）。旧的守护进程不报，当作 false
-    #[serde(default)]
-    pub native: bool,
-    pub auto_unlock: bool,
-    pub unlock_disabled: bool,
-    pub notify_configured: bool,
-    pub log_tail: Vec<String>,
-    /// Which instance answers ([`InstanceIdentity`]); older daemons don't say
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instance: Option<InstanceIdentity>,
-    /// Tasks being opened now, from before the update intent is looked at until they are listed: an update waits
-    /// for none (docs/dev/multi-instance-plan.md 5.3)
-    #[serde(default)]
-    pub task_opening: usize,
-    /// The other connected devices this instance can't switch to, by UDID, read when the
-    /// snapshot is asked for; older daemons don't say
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub elsewhere: std::collections::BTreeMap<String, Elsewhere>,
-    /// `select auto` is refused: the default instance beside named ones (or a registry that can't be read). Older
-    /// daemons don't say
-    #[serde(default)]
-    pub no_auto: bool,
-    /// `select` refuses every device: the default instance can't read the instance registry. Older daemons don't say
-    #[serde(default)]
-    pub no_switch: bool,
-}
-
-impl Snapshot {
-    /// Human-readable description of the daemon's state, including optional reason detail.
-    pub fn state_describe(&self) -> String {
-        self.state.describe()
-    }
-}
-
-/// Why this instance can't switch to a device: who has it (what `select` refuses, read when asked)
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Elsewhere {
-    /// Another instance controls it now (its lease)
-    Controlled(String),
-    /// Registered to (or being added as) a named instance that doesn't control it now (its service stopped or not
-    /// up yet): the default instance can't take it all the same
-    Registered(String),
-}
-
-impl Elsewhere {
-    /// For a device line, without brackets
-    pub fn describe(&self) -> String {
-        match self {
-            Self::Controlled(n) => ictl_l10n::trf!("由实例 {n} 控制", "controlled by the instance {n}"),
-            Self::Registered(n) => ictl_l10n::trf!("登记给了实例 {n}", "registered to the instance {n}"),
-        }
-    }
-}
-
-/// Which daemon this is (docs/dev/multi-instance-plan.md 3.2, 4.4): reported by the daemon itself, so a command never
-/// infers it from what it would work out on its own
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InstanceIdentity {
-    /// `default` or the instance's name
-    pub name: String,
-    /// [`crate::instance::DEFAULT_ID`] or the id `instance add` gave it
-    pub id: String,
-    pub data_dir: std::path::PathBuf,
-    /// The data root every instance shares
-    pub root: std::path::PathBuf,
-    /// The instance registry it reads (`instance add` refuses one that isn't the registry it writes)
-    #[serde(default)]
-    pub registry: std::path::PathBuf,
-    pub socket: std::path::PathBuf,
-    /// New at every start: a token made with an earlier start's generation is never taken
-    pub boot_id: String,
-    /// Moves on with every selection written
-    pub selection_generation: u64,
+    *current = Some(DisplayGeometry { id: uuid::Uuid::new_v4().to_string(), width, height, rotation });
+    true
 }
 
 /// What is known about the device being controlled. Replaced as a whole when that device goes away or changes
@@ -757,6 +633,7 @@ impl Daemon {
             elsewhere: Default::default(),
             no_auto: false,
             no_switch: false,
+            legacy_without_handoff: false,
         };
         let (snap, _) = watch::channel(first);
         let tasks = crate::tasks::Tasks::load(Some(cfg.data_dir.join("tasks")));
@@ -1096,6 +973,7 @@ impl Daemon {
             elsewhere: Default::default(),
             no_auto: false,
             no_switch: false,
+            legacy_without_handoff: false,
         });
     }
 

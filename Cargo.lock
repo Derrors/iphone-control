@@ -2019,6 +2019,7 @@ dependencies = [
  "base64 0.23.1",
  "ictl-ax",
  "ictl-l10n",
+ "ictl-protocol",
  "ictl-ui",
  "ictl-webinspector",
  "idevice",
@@ -2069,11 +2070,13 @@ dependencies = [
 name = "ictl-protocol"
 version = "0.3.8"
 dependencies = [
+ "ictl-fs",
  "ictl-l10n",
  "libc",
  "serde",
  "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -2119,8 +2122,6 @@ dependencies = [
  "ictl-fs",
  "ictl-l10n",
  "ictl-ui",
- "ictl-wda",
- "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -2135,12 +2136,14 @@ dependencies = [
  "ictl-device",
  "ictl-l10n",
  "ictl-ui",
+ "ictl-unlock",
  "idevice",
  "plist",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

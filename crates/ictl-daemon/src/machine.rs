@@ -2,58 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-/// 设备状态（docs/architecture.md §3）
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum DeviceState {
-    /// usbmuxd 看不到手机
-    Absent,
-    /// 没有配对记录，需要在手机上点「信任」（iphone-control setup）
-    NeedsTrust,
-    DeveloperModeOff,
-    /// 锁屏时建不了隧道（BFU 只能人工解锁）
-    NeedsUnlock,
-    /// 还没签名安装 WDA（iphone-control sign）
-    NeedsSigning,
-    /// 正在建隧道、挂镜像、启动 WDA，或启动失败在退避
-    WdaStarting {
-        last_error: Option<String>,
-    },
-    /// 手机重启后首次启用 UI 自动化，等用户在手机上输锁屏密码
-    NeedsAutomationPin,
-    /// 原生控制（iOS 27 起不用 WDA）：正在挂开发者镜像、连无障碍服务，或失败了在退避
-    Preparing {
-        last_error: Option<String>,
-    },
-    Ready,
-    /// Another instance holds this device's lease (docs/dev/multi-instance-plan.md 4.1): nothing is done with it,
-    /// tried again every round
-    ClaimedElsewhere {
-        by: String,
-    },
-    /// The default instance with named instances registered controls only the device it was given: none is
-    NeedsSelection,
-}
-
-impl DeviceState {
-    pub fn describe(&self) -> String {
-        match self {
-            Self::Absent => ictl_l10n::tr!("手机未连接", "Phone not connected").into(),
-            Self::NeedsTrust => ictl_l10n::tr!("未配对：运行 iphone-control setup，在手机上点「信任」", "Not paired: run iphone-control setup and tap “Trust” on the phone").into(),
-            Self::DeveloperModeOff => ictl_l10n::tr!("开发者模式未打开：运行 iphone-control setup", "Developer Mode is off: run iphone-control setup").into(),
-            Self::NeedsUnlock => ictl_l10n::tr!("手机锁屏，隧道建不起来：请解锁手机", "The phone is locked, the tunnel can't be opened: unlock the phone").into(),
-            Self::NeedsSigning => ictl_l10n::tr!("WDA 还没签名安装：运行 iphone-control sign", "WDA not signed and installed yet: run iphone-control sign").into(),
-            Self::WdaStarting { last_error: None } => ictl_l10n::tr!("正在启动 WDA", "Starting WDA").into(),
-            Self::WdaStarting { last_error: Some(e) } => ictl_l10n::trf!("WDA 启动失败，稍后重试：{e}", "WDA failed to start, retrying later: {e}"),
-            Self::NeedsAutomationPin => ictl_l10n::tr!("WDA 卡在手机上的「Enable UI Automation」密码框：请在手机上输入锁屏密码", "WDA is stuck at the “Enable UI Automation” passcode prompt on the phone: enter the passcode on the phone").into(),
-            Self::Preparing { last_error: None } => ictl_l10n::tr!("正在准备手机（挂载开发者镜像、连接无障碍服务）", "Preparing the phone (mounting the developer disk image, connecting to the accessibility service)").into(),
-            Self::Preparing { last_error: Some(e) } => ictl_l10n::trf!("准备手机失败，稍后重试：{e}", "Preparing the phone failed, retrying later: {e}"),
-            Self::Ready => ictl_l10n::tr!("就绪", "Ready").into(),
-            Self::ClaimedElsewhere { by } => ictl_l10n::trf!("这台设备由实例 {by} 控制：本实例不碰它，它放开后自动接手", "This device is controlled by the instance {by}: this instance leaves it alone and takes over once it is let go"),
-            Self::NeedsSelection => ictl_l10n::tr!("有命名实例时默认实例只控制选定的那台，还没选：用 iphone-control select <UDID> 选一台（别的实例的设备除外）", "With named instances the default instance only controls the device selected for it, and none is: choose one with iphone-control select <UDID> (not another instance's)").into(),
-        }
-    }
-}
+pub use ictl_protocol::DeviceState;
 
 /// WDA 启动失败退避：60s 起翻倍，上限 300s；等自动化密码时固定 [`PIN_RETRY`]；手机重新连上时重置
 #[derive(Debug, Clone)]

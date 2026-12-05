@@ -89,6 +89,14 @@ const MAX_BODY: usize = 16 * 1024;
 const ELEMENT_LIMIT: usize = 300;
 const SPRINGBOARD: &str = "com.apple.springboard";
 
+/// Readiness of the host H.264 encoder probed asynchronously at viewer startup.
+#[derive(Clone)]
+enum VideoState {
+    Probing,
+    Ready(Arc<ictl_video::Encoders>),
+    Unavailable,
+}
+
 /// What every connection shares
 struct Ctx {
     /// Who may reach the page: `127.0.0.1` only, or the local network too (`--lan`)
@@ -109,15 +117,17 @@ struct Ctx {
     agents: Arc<Agents>,
     checking: Arc<tokio::sync::Mutex<()>>,
     check_error: Arc<Mutex<Option<String>>>,
-    /// Bundle id → display name, for the foreground app
-    names: tokio::sync::Mutex<api::AppNames>,
+    /// Bundle id → display name, for the foreground app (short critical section, never held across `.await`)
+    names: Mutex<api::AppNames>,
     device_video_allowed: bool,
-    /// H.264 for the picture; `None`: MJPEG only
-    video: Option<Arc<ictl_video::Encoders>>,
+    /// H.264 encoder state probed asynchronously at startup via driver-keyed cache
+    video: tokio::sync::watch::Receiver<VideoState>,
     /// How much of each H.264 stream its page has read
     acks: Arc<ictl_video::Acks>,
     /// Places for pages getting the phone's HEVC transcoded ([`ictl_video::transcode::MAX_TRANSCODERS`])
     transcoders: ictl_video::transcode::Slots,
+    /// Shared HEVC-to-H.264 transcoders keyed by `(UDID, low)` so multiple tabs share one ffmpeg process
+    hevc: ictl_video::transcode::HevcHub,
     /// The phones' MJPEG streams, one per phone for all its pages
     mjpeg: ictl_video::hub::MjpegHub,
     /// HTTPS on the same port (`--lan`); plain HTTP from the network is then sent there
@@ -158,6 +168,83 @@ impl Ctx {
     fn udid(&self) -> String {
         self.udid.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
+
+    fn video(&self) -> Option<Arc<ictl_video::Encoders>> {
+        match &*self.video.borrow() {
+            VideoState::Ready(e) => Some(e.clone()),
+            VideoState::Probing | VideoState::Unavailable => None,
+        }
+    }
+
+    /// Waits briefly for background encoder probing to settle so cold-start `/video` requests do not receive 404.
+    async fn wait_video(&self, max: Duration) -> VideoState {
+        let mut rx = self.video.clone();
+        let current = rx.borrow().clone();
+        if !matches!(current, VideoState::Probing) {
+            return current;
+        }
+        match tokio::time::timeout(max, rx.wait_for(|s| !matches!(s, VideoState::Probing))).await {
+            Ok(Ok(s)) => s.clone(),
+            Ok(Err(_)) => VideoState::Unavailable,
+            Err(_) => VideoState::Probing,
+        }
+    }
+}
+
+/// Enables OS-level TCP keepalive on accepted viewer sockets so silent NAT/Wi-Fi drops reap half-open connections
+/// (SSE streams, video pipes, keep-alive API sockets) without leaking [`MAX_CONNECTIONS`] permits indefinitely.
+fn enable_tcp_keepalive(stream: &tokio::net::TcpStream) {
+    use std::os::fd::AsRawFd;
+    let fd = stream.as_raw_fd();
+    let one: libc::c_int = 1;
+    // SAFETY: `fd` is a valid TCP socket descriptor owned by `stream`; all option values are valid `c_int` pointers.
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            (&raw const one).cast(),
+            std::mem::size_of_val(&one) as libc::socklen_t,
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let idle: libc::c_int = 30;
+            let intvl: libc::c_int = 10;
+            let cnt: libc::c_int = 3;
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPIDLE,
+                (&raw const idle).cast(),
+                std::mem::size_of_val(&idle) as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPINTVL,
+                (&raw const intvl).cast(),
+                std::mem::size_of_val(&intvl) as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPCNT,
+                (&raw const cnt).cast(),
+                std::mem::size_of_val(&cnt) as libc::socklen_t,
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let idle: libc::c_int = 30;
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPALIVE,
+                (&raw const idle).cast(),
+                std::mem::size_of_val(&idle) as libc::socklen_t,
+            );
+        }
+    }
 }
 
 /// `lan`: also open the page to the local network (`--lan`); `lan_hosts`: more names it answers to there; `tls`:
@@ -197,13 +284,28 @@ pub async fn run(
     // the login tokens and the certificate made here are every instance's (docs/dev/multi-instance-plan.md 3.3)
     let layout = ictl_protocol::instance::resolve_layout(data_dir);
     let shared = layout.root.clone();
+    let lang = ictl_l10n::lang();
     let tls = match tls.enabled(access.is_lan()) {
-        true => Some(Arc::new(tls.load(&shared, &access.names())?)),
+        true => {
+            let tls_cfg = tls.clone();
+            let shared_tls = shared.clone();
+            let names = access.names();
+            let loaded =
+                tokio::task::spawn_blocking(move || ictl_l10n::with_lang(lang, || tls_cfg.load(&shared_tls, &names)))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("TLS load task failed: {e}"))??;
+            Some(Arc::new(loaded))
+        }
         false => None,
     };
     let agents = Agents::new(socket)?;
     let scope = auth::Scope { instance: layout.instance_name().to_owned(), id: layout.instance_id.clone(), port };
-    let auth = auth::Auth::load_for(&shared, scope)?;
+    let auth = {
+        let shared_auth = shared.clone();
+        tokio::task::spawn_blocking(move || ictl_l10n::with_lang(lang, || auth::Auth::load_for(&shared_auth, scope)))
+            .await
+            .map_err(|e| anyhow::anyhow!("auth load task failed: {e}"))??
+    };
     println!(
         "{}",
         ictl_l10n::trf!(
@@ -222,23 +324,7 @@ pub async fn run(
             )
         );
     }
-    let video = match ictl_video::Encoders::detect().await {
-        Ok(e) => {
-            println!("{}", ictl_l10n::trf!("画面编码:H.264,{}", "Picture: H.264, {}", e.describe()));
-            println!(
-                "{}",
-                ictl_l10n::tr!(
-                    "  浏览器不支持 WebCodecs 时自动改用 MJPEG;改设置见 IPHONE_CONTROL_VIEWER_CODEC、IPHONE_CONTROL_VIEWER_QP",
-                    "  Browsers without WebCodecs get MJPEG; settings: IPHONE_CONTROL_VIEWER_CODEC, IPHONE_CONTROL_VIEWER_QP"
-                )
-            );
-            Some(e)
-        }
-        Err(why) => {
-            println!("{}", ictl_l10n::trf!("画面编码:MJPEG({why})", "Picture: MJPEG ({why})"));
-            None
-        }
-    };
+    let (video_tx, video_rx) = tokio::sync::watch::channel(VideoState::Probing);
     let found: Vec<&str> =
         agent::Backend::ALL.iter().filter(|b| b.find().is_some()).map(|b| b.id()).collect::<Vec<_>>();
     println!(
@@ -334,14 +420,15 @@ pub async fn run(
         agents,
         checking: Arc::default(),
         check_error: Arc::default(),
-        names: tokio::sync::Mutex::default(),
+        names: Mutex::default(),
         page_csp: csp_for(&page),
         page_gz: gzip(page.as_bytes()),
         page,
         device_video_allowed,
-        video,
+        video: video_rx,
         acks: Arc::default(),
         transcoders: Default::default(),
+        hevc: Default::default(),
         mjpeg: Default::default(),
         tls,
         mcp: mcp.then(|| ictl_mcp::http_service(socket.to_path_buf())),
@@ -349,6 +436,27 @@ pub async fn run(
         events: events::StateHub::default(),
         signed_in,
     });
+    // Warm up video encoders in the background (using the driver-keyed cache under `shared`) so the HTTP listener
+    // starts accepting connections immediately instead of waiting 1-4 s on ffmpeg hardware probing.
+    tokio::spawn(ictl_l10n::scope(lang, async move {
+        match ictl_video::Encoders::detect_cached(Some(&shared)).await {
+            Ok(e) => {
+                println!("{}", ictl_l10n::trf!("画面编码:H.264,{}", "Picture: H.264, {}", e.describe()));
+                println!(
+                    "{}",
+                    ictl_l10n::tr!(
+                        "  浏览器不支持 WebCodecs 时自动改用 MJPEG;改设置见 IPHONE_CONTROL_VIEWER_CODEC、IPHONE_CONTROL_VIEWER_QP",
+                        "  Browsers without WebCodecs get MJPEG; settings: IPHONE_CONTROL_VIEWER_CODEC, IPHONE_CONTROL_VIEWER_QP"
+                    )
+                );
+                let _ = video_tx.send(VideoState::Ready(e));
+            }
+            Err(why) => {
+                println!("{}", ictl_l10n::trf!("画面编码:MJPEG({why})", "Picture: MJPEG ({why})"));
+                let _ = video_tx.send(VideoState::Unavailable);
+            }
+        }
+    }));
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     let busy = Arc::new(tokio::sync::Semaphore::new(BUSY_ANSWERS));
     let mut last_full: Option<Instant> = None;
@@ -368,6 +476,7 @@ pub async fn run(
                 continue;
             }
         };
+        enable_tcp_keepalive(&client);
         // open to the network: only from the local network (a machine reachable from the internet isn't operated
         // from there)
         if !lan::peer_allowed(peer.ip()) {
@@ -593,9 +702,10 @@ pub async fn serve_test_mcp(data_dir: &Path, socket: &Path, login_token: &str) -
         names: Default::default(),
         udid: Default::default(),
         device_video_allowed: true,
-        video: None,
+        video: tokio::sync::watch::channel(VideoState::Unavailable).1,
         acks: Arc::default(),
         transcoders: Default::default(),
+        hevc: Default::default(),
         mjpeg: Default::default(),
         feeds: Mutex::default(),
         tls: None,

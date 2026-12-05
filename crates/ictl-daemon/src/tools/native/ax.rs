@@ -19,7 +19,87 @@ const LOCK_ASK_EVERY: Duration = Duration::from_secs(1);
 /// How long a recorded rotation is taken as still right when SpringBoard's frames are turned
 const ROTATION_FRESH: Duration = Duration::from_secs(1);
 
+/// Error split for [`Daemon::with_ax_retry`] so callers keep distinct tunnel vs AX error messages
+enum AxRetryErr {
+    Tunnel(ictl_device::DeviceError),
+    Op(ictl_device::DeviceError),
+}
+
+trait AxCall {
+    type Out;
+    fn run<'t>(&mut self, t: &'t mut Tunnel) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't;
+}
+
+struct AxScreenCall {
+    wait: Duration,
+    overlays: bool,
+}
+
+impl AxCall for AxScreenCall {
+    type Out = ictl_device::ax::AxScreen;
+    fn run<'t>(&mut self, t: &'t mut Tunnel) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't {
+        t.ax_screen(self.wait, self.overlays)
+    }
+}
+
+struct AxAlertCall(Duration);
+
+impl AxCall for AxAlertCall {
+    type Out = ictl_device::ax::AxScreen;
+    fn run<'t>(&mut self, t: &'t mut Tunnel) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't {
+        t.ax_system_alert(self.0)
+    }
+}
+
+struct AxFrontmostPidCall(Duration);
+
+impl AxCall for AxFrontmostPidCall {
+    type Out = i64;
+    fn run<'t>(&mut self, t: &'t mut Tunnel) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't {
+        t.ax_frontmost_pid(self.0)
+    }
+}
+
 impl Daemon {
+    /// Runs one remoteAXService call on the device tunnel with unified recovery: closes the AX session on any
+    /// error, drops and rebuilds the tunnel once on a tunnel-level timeout, and restarts `axauditd` once (when
+    /// `restart_stuck` is true) on [`ictl_device::DeviceError::AxUnanswered`].
+    async fn with_ax_retry<C: AxCall>(
+        &self,
+        g: &mut Inner,
+        restart_stuck: bool,
+        mut call: C,
+    ) -> crate::error::Result<std::result::Result<C::Out, AxRetryErr>> {
+        let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let (mut restarted, mut rebuilt) = (false, false);
+        loop {
+            let t = match self.ensure_tunnel(g, &device).await {
+                Ok(t) => t,
+                Err(e) => return Ok(Err(AxRetryErr::Tunnel(e))),
+            };
+            let r = call.run(t).await;
+            if r.is_err() {
+                t.close_ax().await;
+            }
+            g.session.ax_used = Some(Instant::now());
+            if tunnel_timed_out(&r) {
+                self.drop_tunnel(g).await;
+                if !std::mem::replace(&mut rebuilt, true) {
+                    continue;
+                }
+            }
+            if let Err(ictl_device::DeviceError::AxUnanswered(e)) = &r
+                && restart_stuck
+                && !restarted
+                && Box::pin(self.restart_stuck_ax(g, &device, &e.to_string())).await
+            {
+                restarted = true;
+                continue;
+            }
+            return Ok(r.map_err(AxRetryErr::Op));
+        }
+    }
+
     /// One read of the screen through remoteAXService, as an element tree like WDA's `/source`: the frontmost app's
     /// tree as it is now and SpringBoard's elements over the app. Returns the tree, the screen (as turned now) and the
     /// frontmost app's process
@@ -63,33 +143,12 @@ impl Daemon {
         overlays: bool,
         restart_stuck: bool,
     ) -> crate::error::Result<ictl_device::ax::AxScreen> {
-        let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
-        let (mut restarted, mut rebuilt) = (false, false);
-        loop {
-            let t = self
-                .ensure_tunnel(g, &device)
-                .await
-                .map_err(|e| ictl_l10n::trf!("读界面失败（建隧道）：{e}", "Reading the screen failed (tunnel): {e}"))?;
-            let r = t.ax_screen(wait, overlays).await;
-            if r.is_err() {
-                t.close_ax().await;
+        match self.with_ax_retry(g, restart_stuck, AxScreenCall { wait, overlays }).await? {
+            Ok(s) => Ok(s),
+            Err(AxRetryErr::Tunnel(e)) => {
+                Err(ictl_l10n::trf!("读界面失败（建隧道）：{e}", "Reading the screen failed (tunnel): {e}").into())
             }
-            g.session.ax_used = Some(Instant::now());
-            if tunnel_timed_out(&r) {
-                self.drop_tunnel(g).await;
-                if !std::mem::replace(&mut rebuilt, true) {
-                    continue;
-                }
-            }
-            if let Err(ictl_device::DeviceError::AxUnanswered(e)) = &r
-                && restart_stuck
-                && !restarted
-                && Box::pin(self.restart_stuck_ax(g, &device, &e.to_string())).await
-            {
-                restarted = true;
-                continue;
-            }
-            return Ok(r.map_err(|e| ictl_l10n::trf!("读界面失败：{e}", "Reading the screen failed: {e}"))?);
+            Err(AxRetryErr::Op(e)) => Err(ictl_l10n::trf!("读界面失败：{e}", "Reading the screen failed: {e}").into()),
         }
     }
 
@@ -100,32 +159,12 @@ impl Daemon {
         g: &mut Inner,
         wait: Duration,
     ) -> crate::error::Result<ictl_device::ax::AxScreen> {
-        let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
-        let (mut restarted, mut rebuilt) = (false, false);
-        loop {
-            let t = self
-                .ensure_tunnel(g, &device)
-                .await
-                .map_err(|e| ictl_l10n::trf!("读界面失败（建隧道）：{e}", "Reading the screen failed (tunnel): {e}"))?;
-            let r = t.ax_system_alert(wait).await;
-            if r.is_err() {
-                t.close_ax().await;
+        match self.with_ax_retry(g, true, AxAlertCall(wait)).await? {
+            Ok(s) => Ok(s),
+            Err(AxRetryErr::Tunnel(e)) => {
+                Err(ictl_l10n::trf!("读界面失败（建隧道）：{e}", "Reading the screen failed (tunnel): {e}").into())
             }
-            g.session.ax_used = Some(Instant::now());
-            if tunnel_timed_out(&r) {
-                self.drop_tunnel(g).await;
-                if !std::mem::replace(&mut rebuilt, true) {
-                    continue;
-                }
-            }
-            if let Err(ictl_device::DeviceError::AxUnanswered(e)) = &r
-                && !restarted
-                && Box::pin(self.restart_stuck_ax(g, &device, &e.to_string())).await
-            {
-                restarted = true;
-                continue;
-            }
-            return Ok(r.map_err(|e| ictl_l10n::trf!("读界面失败：{e}", "Reading the screen failed: {e}"))?);
+            Err(AxRetryErr::Op(e)) => Err(ictl_l10n::trf!("读界面失败：{e}", "Reading the screen failed: {e}").into()),
         }
     }
 
@@ -173,12 +212,13 @@ impl Daemon {
         // the application element covers the screen: its frame is the screen in points, as turned now
         let root = s.app.first().and_then(|e| e.frame).map(|f| ScreenSize { width: f.2, height: f.3 });
         let turned = root.filter(|r| r.width > 1.0 && r.height > 1.0).map(|r| r.width > r.height);
-        let springboard_turn =
-            if s.springboard_front && g.conn.info.as_ref().is_some_and(|i| i.product_type.starts_with("iPad")) {
-                self.springboard_rotation(g, turned).await
-            } else {
-                None
-            };
+        let has_overlays = s.overlays.iter().any(|e| e.traits & ictl_ax::tree::trait_bit::STATUS_BAR == 0);
+        let is_ipad = g.conn.info.as_ref().is_some_and(|i| i.product_type.starts_with("iPad"));
+        let springboard_turn = if is_ipad && (s.springboard_front || has_overlays) {
+            self.springboard_rotation(g, turned).await
+        } else {
+            None
+        };
         let size = match root.filter(|r| r.width > 1.0 && r.height > 1.0) {
             Some(r) => {
                 if let Some(udid) = g.conn.device.as_ref().map(|d| d.udid.clone())
@@ -200,9 +240,19 @@ impl Daemon {
             size.height
         );
         let web = self.web_processes(g, &s.app).await;
-        let mut source =
-            ictl_ax::node::to_node(&s.app, &s.overlays, size.width, size.height, &web, s.springboard_front);
-        if let Some(rot) = springboard_turn {
+        // When another app is in front on a turned iPad, `s.app` is already in screen coordinates while SpringBoard's
+        // `s.overlays` (alerts, banners, paste prompts) are still in the panel's portrait coordinates.
+        let turned_overlays = match springboard_turn {
+            Some(rot) if !s.springboard_front && rot != Rotation::Portrait && has_overlays => {
+                Some(turn_overlay_elements(&s.overlays, rot, size))
+            }
+            _ => None,
+        };
+        let overlays = turned_overlays.as_deref().unwrap_or(&s.overlays);
+        let mut source = ictl_ax::node::to_node(&s.app, overlays, size.width, size.height, &web, s.springboard_front);
+        if s.springboard_front
+            && let Some(rot) = springboard_turn
+        {
             turn_springboard(&mut source, rot, size);
         }
         Ok((source, size, s.app_pid))
@@ -231,7 +281,18 @@ impl Daemon {
 
     /// The screen's elements through remoteAXService (see [`Self::ax_read`])
     pub(crate) async fn ax_tree(&self, g: &mut Inner, wait: Duration) -> crate::error::Result<Tree> {
-        let screen = self.ax_snapshot(g, wait, true).await?;
+        self.ax_tree_with(g, wait, true).await
+    }
+
+    /// Same as [`Self::ax_tree`], optionally omitting SpringBoard overlays (used on intermediate `scroll_collect`
+    /// viewports where overlays are checked at start and end only).
+    pub(crate) async fn ax_tree_with(
+        &self,
+        g: &mut Inner,
+        wait: Duration,
+        overlays: bool,
+    ) -> crate::error::Result<Tree> {
+        let screen = self.ax_snapshot(g, wait, overlays).await?;
         let tree = self.snapshot_tree(g, &screen).await?;
         let has_overlay = screen.overlays.iter().any(|e| e.traits & ictl_ax::tree::trait_bit::STATUS_BAR == 0);
         // When a non-status-bar overlay is present, `tree.elements` mixes app and overlay elements, so we cannot tell
@@ -248,33 +309,20 @@ impl Daemon {
         Ok(tree)
     }
 
+    /// Single-RTT frontmost app PID query with the unified tunnel/axauditd retry logic.
+    pub(super) async fn native_frontmost_pid(&self, g: &mut Inner) -> crate::error::Result<i64> {
+        match self.with_ax_retry(g, true, AxFrontmostPidCall(AX_WAIT)).await? {
+            Ok(pid) => Ok(pid),
+            Err(AxRetryErr::Tunnel(e)) => Err(e.into()),
+            Err(AxRetryErr::Op(e)) => {
+                Err(ictl_l10n::trf!("读前台 App 失败：{e}", "Reading the foreground app failed: {e}").into())
+            }
+        }
+    }
+
     /// The frontmost app's bundle ID (one request, no walk)
     pub(crate) async fn native_foreground(&self, g: &mut Inner) -> crate::error::Result<String> {
-        let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
-        let (mut restarted, mut rebuilt) = (false, false);
-        let r = loop {
-            let t = self.ensure_tunnel(g, &device).await?;
-            let r = t.ax_frontmost_pid(AX_WAIT).await;
-            if r.is_err() {
-                t.close_ax().await;
-            }
-            g.session.ax_used = Some(Instant::now());
-            if tunnel_timed_out(&r) {
-                self.drop_tunnel(g).await;
-                if !std::mem::replace(&mut rebuilt, true) {
-                    continue;
-                }
-            }
-            if let Err(ictl_device::DeviceError::AxUnanswered(e)) = &r
-                && !restarted
-                && Box::pin(self.restart_stuck_ax(g, &device, &e.to_string())).await
-            {
-                restarted = true;
-                continue;
-            }
-            break r;
-        };
-        let pid = r.map_err(|e| ictl_l10n::trf!("读前台 App 失败：{e}", "Reading the foreground app failed: {e}"))?;
+        let pid = self.native_frontmost_pid(g).await?;
         self.bundle_of_pid(g, pid).await
     }
 
@@ -318,14 +366,22 @@ impl Daemon {
             "Control: native (no WDA from iOS 27: the screen through the accessibility service, touches and keys through HID)"
         )
         .to_owned()];
-        match self.native_locked(g).await {
+        let device = g.conn.device.clone();
+        // Run lockdown lock-state check in parallel with the tunnel AX foreground query.
+        let lock_fut = async {
+            let d =
+                device.ok_or_else(|| crate::error::Error::from(ictl_l10n::tr!("手机未连接", "Phone not connected")))?;
+            Ok::<bool, crate::error::Error>(d.passcode_locked().await?)
+        };
+        let (locked_res, fg_res) = tokio::join!(lock_fut, self.native_foreground(g));
+        match locked_res {
             Ok(locked) => {
                 data.locked = Some(locked);
                 lines.push(ictl_l10n::trf!("锁屏: {}", "Locked: {}", lock_text(locked, false, unlock)));
             }
             Err(e) => lines.push(ictl_l10n::trf!("锁屏: 查不到({e})", "Locked: unknown ({e})")),
         }
-        match self.native_foreground(g).await {
+        match fg_res {
             Ok(app) => {
                 lines.push(ictl_l10n::trf!("前台 App: {app}", "Foreground app: {app}"));
                 data.foreground = Some(app);
@@ -369,7 +425,7 @@ impl Daemon {
         g: &mut Inner,
         max: Duration,
         seed: Option<ictl_device::ax::AxScreen>,
-    ) -> crate::error::Result<(String, Tree)> {
+    ) -> crate::error::Result<(String, bool, Tree)> {
         let t0 = Instant::now();
         let pre_now = Instant::now();
         let sparse_hint = match &seed {
@@ -391,7 +447,7 @@ impl Daemon {
         if prev.elements.len() < VISUAL_SETTLE_BELOW {
             // Fast path for a game/map already confirmed sparse: we already read `snap` (or reused `native_scrolled`'s
             // single read) so app-owned alerts (`UIAlertController`) stay visible and any jump to a rich UIKit screen
-            // immediately falls through to the normal loop. Skip the 300 ms re-check and jump straight to visual settle.
+            // immediately falls through to the normal loop. Skip the re-check and jump straight to visual settle.
             if is_known_sparse(g.dev.sparse_pid, snap.app_pid, snap.springboard_front, now) {
                 g.dev.sparse_pid = Some((now, snap.app_pid));
                 tracing::debug!(
@@ -399,7 +455,7 @@ impl Daemon {
                     snap.app_pid,
                     prev.elements.len()
                 );
-                return Ok((String::new(), self.with_overlays_or(g, snap, prev).await?));
+                return Ok((String::new(), false, self.with_overlays_or(g, snap, prev).await?));
             }
             // If we shortened `REACT` based on a prior sparse hint, finish waiting out `REACT` before re-checking.
             if let Some(left) = g.dev.acted_at.and_then(|t| REACT.checked_sub(t.elapsed())) {
@@ -409,7 +465,7 @@ impl Daemon {
             // elements twice, and the same: a screen whose changes the tree doesn't show (a game, a map), the caller
             // looks at the picture. Otherwise the tree goes on telling (Settings → General has 12 or 13 elements,
             // fewer while it slides in)
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
             let again = self.ax_snapshot(g, AX_WAIT, false).await?;
             let cur = self.snapshot_tree(g, &again).await?;
             let sparse = cur.elements.len() < VISUAL_SETTLE_BELOW && cur.close_to(&prev, STILL_TOLERANCE);
@@ -423,7 +479,7 @@ impl Daemon {
                 Instant::now(),
             );
             if sparse {
-                return Ok((String::new(), self.with_overlays_or(g, snap, prev).await?));
+                return Ok((String::new(), false, self.with_overlays_or(g, snap, prev).await?));
             }
         } else {
             g.dev.sparse_pid = next_sparse_pid(
@@ -454,7 +510,7 @@ impl Daemon {
                         max.as_secs_f64()
                     )
                 };
-                return Ok((msg, self.with_overlays_or(g, snap, prev).await?));
+                return Ok((msg, false, self.with_overlays_or(g, snap, prev).await?));
             }
             snap = self.ax_snapshot(g, AX_WAIT, false).await?;
             let cur = self.snapshot_tree(g, &snap).await?;
@@ -464,12 +520,12 @@ impl Daemon {
                 let tree = self.with_overlays_or(g, snap, prev).await?;
                 let msg =
                     ictl_l10n::trf!("界面已稳定({:.1} 秒)", "Screen settled ({:.1} s)", t0.elapsed().as_secs_f64());
-                return Ok((msg, tree));
+                return Ok((msg, true, tree));
             }
         }
     }
 
-    pub(super) async fn snapshot_tree(
+    pub(in crate::tools) async fn snapshot_tree(
         &self,
         g: &mut Inner,
         s: &ictl_device::ax::AxScreen,
@@ -505,13 +561,13 @@ impl Daemon {
     ) -> crate::error::Result<Tree> {
         if let Some(t) = g.session.tunnel.as_mut() {
             let (overlays, overlays_cutoff) = t.ax_overlays_report(s.app_pid).await;
-            if overlays.is_empty() && overlays_cutoff.is_none() {
-                return Ok(prev);
-            }
-            if overlays.is_empty() {
-                s.overlays_complete = false;
-                s.overlays_cutoff = overlays_cutoff;
-                apply_ax_completeness(&mut prev, &s);
+            let has_overlay = overlays.iter().any(|e| e.traits & ictl_ax::tree::trait_bit::STATUS_BAR == 0);
+            if !has_overlay {
+                if overlays_cutoff.is_some() {
+                    s.overlays_complete = false;
+                    s.overlays_cutoff = overlays_cutoff;
+                    apply_ax_completeness(&mut prev, &s);
+                }
                 return Ok(prev);
             }
             s.overlays = overlays;
@@ -775,6 +831,22 @@ pub(super) fn recorded_rotation(recorded: Option<(Duration, Rotation)>, landscap
     recorded.filter(|(age, r)| *age < ROTATION_FRESH && landscape.is_none_or(|l| l == r.is_landscape())).map(|(_, r)| r)
 }
 
+/// Rotates SpringBoard overlay elements (in panel portrait coordinates on a turned iPad) into screen coordinates
+/// while leaving the frontmost app's own elements untouched.
+fn turn_overlay_elements(overlays: &[ictl_ax::Element], rot: Rotation, screen: ScreenSize) -> Vec<ictl_ax::Element> {
+    overlays
+        .iter()
+        .map(|e| {
+            let mut out = e.clone();
+            if let Some((x, y, w, h)) = e.frame {
+                let r = rot.screen_rect(ictl_ui::Rect { x, y, w, h }, screen);
+                out.frame = Some((r.x, r.y, r.w, r.h));
+            }
+            out
+        })
+        .collect()
+}
+
 /// SpringBoard's tree on an iPad turned `rot` (its elements in the panel's portrait coordinates) put in screen
 /// coordinates. The application element is already in them, and so are other apps' trees.
 pub(super) fn turn_springboard(source: &mut elements::Source, rot: Rotation, screen: ScreenSize) {
@@ -872,6 +944,68 @@ mod sparse_tests {
         };
         let tree = d.snapshot_tree(&mut g, &sb_alert_snap).await.unwrap();
         assert_eq!(tree.alert().map(|a| a.label.as_str()), Some("允许通知"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn landscape_ipad_rotates_springboard_overlays_without_rotating_app() {
+        let (d, dir) = crate::core::tests::test_daemon("ipad-overlay-turn");
+        let mut g = d.inner.lock().await;
+        g.conn.info = Some(ictl_device::DeviceInfo {
+            udid: "IPAD-TEST".into(),
+            name: "iPad".into(),
+            product_type: "iPad11,1".into(),
+            product_version: "27.0".into(),
+        });
+        g.dev.last_rotation = Some((Instant::now(), Rotation::TopToLeft));
+        let app_root = ictl_ax::Element {
+            xc_type: 2,
+            frame: Some((0.0, 0.0, 1024.0, 768.0)),
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        };
+        let app_btn = ictl_ax::Element {
+            parent: Some(0),
+            xc_type: 9,
+            label: "AppButton".into(),
+            frame: Some((100.0, 200.0, 120.0, 44.0)),
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        };
+        // Overlay button in portrait panel coords (x=100, y=50, w=80, h=40)
+        let overlay_btn = ictl_ax::Element {
+            xc_type: 9,
+            label: "Allow Paste".into(),
+            frame: Some((100.0, 50.0, 80.0, 40.0)),
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        };
+        let snap = ictl_device::ax::AxScreen {
+            app: vec![app_root, app_btn],
+            app_complete: true,
+            app_cutoff: None,
+            overlays: vec![overlay_btn],
+            overlays_complete: true,
+            overlays_cutoff: None,
+            app_pid: 500,
+            springboard_front: false,
+            at: Instant::now(),
+        };
+        let tree = d.snapshot_tree(&mut g, &snap).await.unwrap();
+        let app_el = tree.elements.iter().find(|e| e.label == "AppButton").unwrap();
+        // App element stays in screen coordinates: center = (160, 222)
+        assert_eq!(app_el.center, (160, 222));
+        let overlay_el = tree.elements.iter().find(|e| e.label == "Allow Paste").unwrap();
+        let expected = Rotation::TopToLeft.screen_rect(
+            ictl_ui::Rect { x: 100.0, y: 50.0, w: 80.0, h: 40.0 },
+            ScreenSize { width: 1024.0, height: 768.0 },
+        );
+        let expected_center =
+            ((expected.x + expected.w / 2.0).round() as i64, (expected.y + expected.h / 2.0).round() as i64);
+        assert_eq!(overlay_el.center, expected_center);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

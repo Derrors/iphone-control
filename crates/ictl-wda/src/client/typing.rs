@@ -42,12 +42,14 @@ impl<T: Transport> WdaClient<T> {
     /// Empties a field (`POST /element/:id/clear`): WDA deletes the text with the keyboard until the field reads
     /// empty, and answers an error when it doesn't (some custom fields)
     pub async fn clear(&mut self, id: &str) -> Result<()> {
+        self.flush_idle_restore().await;
         self.in_session("POST", &format!("/element/{id}/clear"), Some(json!({})), Duration::from_secs(60))
             .await
             .map(drop)
     }
 
     pub async fn keys(&mut self, text: &str) -> Result<()> {
+        self.flush_idle_restore().await;
         let chars: Vec<String> = text.chars().map(String::from).collect();
         self.in_session("POST", "/wda/keys", Some(json!({"value": chars})), Duration::from_secs(120)).await.map(drop)
     }

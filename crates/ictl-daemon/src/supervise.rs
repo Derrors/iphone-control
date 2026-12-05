@@ -247,9 +247,7 @@ impl Daemon {
             // 原生控制：方向问 SpringBoard（lockdown 服务），尺寸是读界面时记下的（竖放）
             Route::Native => {
                 let rotation = self.native_rotation(g).await;
-                let size = g.persisted.screen_size_for(device.as_ref().map(|d| d.udid.as_str()));
-                let changed = self.record_display_sample(g, size, rotation, gesture_start).await;
-                return (rotation, changed);
+                return self.record_native_display(g, rotation, gesture_start).await;
             }
             Route::Hid | Route::Unavailable => return (None, self.update_display(g, None).await),
         };
@@ -257,6 +255,20 @@ impl Daemon {
             wda.display_sample(previous, refresh, async { device?.interface_rotation().await.ok().flatten() }),
         )
         .await;
+        let changed = self.record_display_sample(g, size, rotation, gesture_start).await;
+        (rotation, changed)
+    }
+
+    /// Records an already-measured native rotation into the published display state (same semantics as
+    /// [`Self::sample_display`] under [`Route::Native`], without a duplicate lockdown query).
+    pub(crate) async fn record_native_display(
+        &self,
+        g: &mut Inner,
+        rotation: Option<Rotation>,
+        gesture_start: bool,
+    ) -> (Option<Rotation>, bool) {
+        let udid = g.conn.device.as_ref().map(|d| d.udid.as_str());
+        let size = g.persisted.screen_size_for(udid);
         let changed = self.record_display_sample(g, size, rotation, gesture_start).await;
         (rotation, changed)
     }

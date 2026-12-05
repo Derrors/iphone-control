@@ -38,6 +38,18 @@ impl Daemon {
         if !start {
             return Ok(None);
         }
+        if matches!(self.route(g), Route::Native) {
+            let pre_rot = self.prepare_native_gesture(g).await?;
+            let Some(id) = view else { return Ok(pre_rot) };
+            let (rotation, _) = match pre_rot {
+                Some(r) => self.record_native_display(g, Some(r), true).await,
+                None => self.sample_display(g, true).await,
+            };
+            if g.dev.display.as_ref().is_none_or(|v| v.id != id) {
+                return Err(changed().into());
+            }
+            return Ok(rotation);
+        }
         self.ensure_unlocked(g).await?;
         let Some(id) = view else { return Ok(None) };
         let (rotation, _) = self.sample_display(g, true).await;
@@ -62,7 +74,7 @@ impl Daemon {
                 "count must be a whole number from 1 to {MAX_TAP_COUNT}"
             )));
         }
-        self.prepare_coordinates(g, view, true).await.map_err(Error::preflight)?;
+        let measured = self.prepare_coordinates(g, view, true).await.map_err(Error::preflight)?;
         let pos = format!("({},{})", fmt_g(x), fmt_g(y));
         let times = if count > 1 { ictl_l10n::trf!(",连点 {count} 下", ", {count} times") } else { String::new() };
         if let Some(w) = self.wda(g) {
@@ -79,7 +91,10 @@ impl Daemon {
         if !native && view.is_some() {
             return Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref())));
         }
-        let rot = self.hid_touch_rotation(g).await.map_err(Error::preflight)?;
+        let rot = match measured {
+            Some(r) => r,
+            None => self.hid_touch_rotation(g).await.map_err(Error::preflight)?,
+        };
         self.hid_do(g, move |h| {
             Box::pin(async move {
                 h.rotation = rot;
@@ -110,7 +125,7 @@ impl Daemon {
             )
             .into());
         }
-        self.prepare_coordinates(g, None, true).await?;
+        let measured = self.prepare_coordinates(g, None, true).await?;
         let n = points.len();
         let list: Vec<String> = points.iter().map(|(x, y)| format!("({},{})", fmt_g(*x), fmt_g(*y))).collect();
         let list = list.join(" ");
@@ -127,7 +142,10 @@ impl Daemon {
             }
         }
         let native = self.native(g);
-        let rot = self.hid_touch_rotation(g).await?;
+        let rot = match measured {
+            Some(r) => r,
+            None => self.hid_touch_rotation(g).await?,
+        };
         let pts = points.to_vec();
         self.hid_do(g, move |h| {
             Box::pin(async move {
@@ -264,7 +282,7 @@ impl Daemon {
         seconds: f64,
         view: Option<&str>,
     ) -> crate::error::Result<String> {
-        self.prepare_coordinates(g, view, true).await.map_err(Error::preflight)?;
+        let measured = self.prepare_coordinates(g, view, true).await.map_err(Error::preflight)?;
         // as for a tap: without WDA (or when it can't be reached) by HID where the phone has it, unless the point was
         // measured on the page's view through WDA
         let by_hid = match self.route(g) {
@@ -280,7 +298,7 @@ impl Daemon {
             }
         };
         if by_hid {
-            Box::pin(self.native_long_press(g, x, y, seconds)).await?;
+            Box::pin(self.native_long_press_with_rotation(g, x, y, seconds, measured)).await?;
         }
         let (px, py, s) = (fmt_g(x), fmt_g(y), fmt_g(seconds));
         // said like the other gestures when HID stood in for WDA (natively it is the way, not a fallback)
@@ -301,7 +319,7 @@ impl Daemon {
         watched: bool,
     ) -> crate::error::Result<String> {
         let Stroke { from, to, seconds, hold } = stroke;
-        self.prepare_coordinates(g, view, true).await.map_err(Error::preflight)?;
+        let measured = self.prepare_coordinates(g, view, true).await.map_err(Error::preflight)?;
         let mut desc = format!("({},{}) → ({},{})", fmt_g(from.0), fmt_g(from.1), fmt_g(to.0), fmt_g(to.1));
         if hold > 0.0 {
             desc = ictl_l10n::trf!("{desc},先按住 {} 秒", "{desc}, held {} s first", fmt_g(hold));
@@ -332,7 +350,10 @@ impl Daemon {
         if view.is_some() && !native {
             return Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref())));
         }
-        let rot = self.hid_touch_rotation(g).await.map_err(Error::preflight)?;
+        let rot = match measured {
+            Some(r) => r,
+            None => self.hid_touch_rotation(g).await.map_err(Error::preflight)?,
+        };
         self.hid_do(g, move |h| {
             Box::pin(async move {
                 h.rotation = rot;
@@ -368,13 +389,14 @@ async fn wait_scrolled(w: &mut WdaClient<DeviceTransport>, vertical: bool) -> (S
     let t0 = Instant::now();
     // (stopped, confirmed by two reads, the last read)
     let r: Result<(bool, bool, Tree), WdaError> = async {
-        let mut prev = w.tree().await?;
+        let view = w.view().await?;
+        let mut prev = w.tree_with_view(view).await?;
         if prev.elements.len() < VISUAL_SETTLE_BELOW {
             return Ok((true, false, prev));
         }
         while t0.elapsed() < SCROLL_SETTLE {
             tokio::time::sleep(Duration::from_millis(30)).await;
-            let cur = w.tree().await?;
+            let cur = w.tree_with_view(view).await?;
             if cur.still_along(&prev, vertical, STILL_TOLERANCE) {
                 return Ok((true, true, cur));
             }

@@ -11,28 +11,70 @@
 //! - an action's `Origin` must be this page at one of those names, against other web pages posting to it.
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const LOOPBACK: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
+/// Periodic TTL for refreshing live NIC IPv4 addresses in `--lan` mode (handles DHCP renewals and boot-before-DHCP).
+const REFRESH_TTL: Duration = Duration::from_secs(15);
+/// Minimum interval between forced refreshes triggered by an unrecognized `Host`/`Origin` header.
+const MISS_REFRESH_MIN: Duration = Duration::from_secs(2);
+
+struct DynamicAddrs {
+    ips: Vec<Ipv4Addr>,
+    strings: Vec<String>,
+    refreshed: Instant,
+    probe: Arc<dyn Fn() -> Vec<Ipv4Addr> + Send + Sync>,
+}
+
+impl std::fmt::Debug for DynamicAddrs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DynamicAddrs").field("ips", &self.ips).finish()
+    }
+}
+
+impl DynamicAddrs {
+    fn new(probe: Arc<dyn Fn() -> Vec<Ipv4Addr> + Send + Sync>) -> Self {
+        let ips: Vec<Ipv4Addr> = probe().into_iter().filter(|a| !a.is_loopback()).collect();
+        let strings = ips.iter().map(Ipv4Addr::to_string).collect();
+        Self { ips, strings, refreshed: Instant::now(), probe }
+    }
+
+    fn refresh_now(&mut self) {
+        self.ips = (self.probe)().into_iter().filter(|a| !a.is_loopback()).collect();
+        self.strings = self.ips.iter().map(Ipv4Addr::to_string).collect();
+        self.refreshed = Instant::now();
+    }
+
+    fn refresh_if_stale(&mut self, max_age: Duration) {
+        if self.refreshed.elapsed() >= max_age {
+            self.refresh_now();
+        }
+    }
+}
 
 /// The names the page answers to
 #[derive(Debug, Clone)]
 pub struct Access {
     lan: bool,
-    /// Besides the loopback names, lowercase; IPv6 addresses in brackets
+    /// Static allowed names besides loopback (hostname, `<host>.local`, `--lan-host`), lowercase; IPv6 in brackets
     hosts: Vec<String>,
-    /// This machine's IPv4 addresses other than loopback, to print
-    addresses: Vec<Ipv4Addr>,
+    /// Live interface IPv4 addresses (refreshed periodically in `--lan` mode so DHCP IP changes never cause permanent 403s)
+    dynamic: Option<Arc<Mutex<DynamicAddrs>>>,
 }
 
 impl Access {
     /// `127.0.0.1` only
     pub fn local() -> Self {
-        Self { lan: false, hosts: Vec::new(), addresses: Vec::new() }
+        Self { lan: false, hosts: Vec::new(), dynamic: None }
     }
 
-    /// Every IPv4 interface: this machine's names and addresses, and `extra` (`--lan-host`)
+    /// Every IPv4 interface: this machine's names and live interface addresses, plus `extra` (`--lan-host`)
     pub fn lan(extra: &[String]) -> Self {
-        let addresses: Vec<Ipv4Addr> = interface_ipv4s().into_iter().filter(|a| !a.is_loopback()).collect();
+        Self::lan_with_probe(extra, Arc::new(interface_ipv4s))
+    }
+
+    fn lan_with_probe(extra: &[String], probe: Arc<dyn Fn() -> Vec<Ipv4Addr> + Send + Sync>) -> Self {
         let mut names: Vec<String> = Vec::new();
         if let Some(h) = hostname() {
             if !h.contains('.') {
@@ -40,10 +82,9 @@ impl Access {
             }
             names.push(h);
         }
-        names.extend(addresses.iter().map(Ipv4Addr::to_string));
         names.extend(extra.iter().cloned());
         let mut a = Self::with_hosts(names);
-        a.addresses = addresses;
+        a.dynamic = Some(Arc::new(Mutex::new(DynamicAddrs::new(probe))));
         a
     }
 
@@ -56,7 +97,7 @@ impl Access {
                 hosts.push(n);
             }
         }
-        Self { lan: true, hosts, addresses: Vec::new() }
+        Self { lan: true, hosts, dynamic: None }
     }
 
     pub fn is_lan(&self) -> bool {
@@ -68,19 +109,56 @@ impl Access {
         if self.lan { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST }
     }
 
-    /// This machine's network addresses (for the startup message)
-    pub fn addresses(&self) -> &[Ipv4Addr] {
-        &self.addresses
+    /// This machine's current non-loopback IPv4 addresses (for the startup message)
+    pub fn addresses(&self) -> Vec<Ipv4Addr> {
+        let Some(dyn_addrs) = &self.dynamic else { return Vec::new() };
+        let mut d = dyn_addrs.lock().unwrap_or_else(|p| p.into_inner());
+        d.refresh_if_stale(REFRESH_TTL);
+        d.ips.clone()
     }
 
     fn knows(&self, name: &str) -> bool {
-        LOOPBACK.contains(&name) || (self.lan && self.hosts.iter().any(|h| h == name))
+        if LOOPBACK.contains(&name) {
+            return true;
+        }
+        if !self.lan {
+            return false;
+        }
+        if self.hosts.iter().any(|h| h == name) {
+            return true;
+        }
+        let Some(dyn_addrs) = &self.dynamic else { return false };
+        let mut d = dyn_addrs.lock().unwrap_or_else(|p| p.into_inner());
+        d.refresh_if_stale(REFRESH_TTL);
+        if d.strings.iter().any(|h| h == name) {
+            return true;
+        }
+        // On a miss, refresh immediately (rate-limited) so a fresh DHCP lease works on the very first request.
+        if d.refreshed.elapsed() >= MISS_REFRESH_MIN {
+            d.refresh_now();
+            return d.strings.iter().any(|h| h == name);
+        }
+        false
     }
 
     /// The names the page answers to, for its certificate: the loopback ones too, IPv6 without brackets
     pub fn names(&self) -> Vec<String> {
         let mut v: Vec<String> = vec!["localhost".into(), "127.0.0.1".into(), "::1".into()];
-        v.extend(self.hosts.iter().map(|h| h.trim_start_matches('[').trim_end_matches(']').to_owned()));
+        for h in &self.hosts {
+            let clean = h.trim_start_matches('[').trim_end_matches(']').to_owned();
+            if !v.contains(&clean) {
+                v.push(clean);
+            }
+        }
+        if let Some(dyn_addrs) = &self.dynamic {
+            let mut d = dyn_addrs.lock().unwrap_or_else(|p| p.into_inner());
+            d.refresh_if_stale(REFRESH_TTL);
+            for s in &d.strings {
+                if !v.contains(s) {
+                    v.push(s.clone());
+                }
+            }
+        }
         v
     }
 
@@ -267,5 +345,22 @@ mod tests {
     #[test]
     fn this_machine_has_addresses() {
         assert!(interface_ipv4s().contains(&Ipv4Addr::LOCALHOST));
+    }
+
+    #[test]
+    fn lan_access_refreshes_interface_ips_after_dhcp_change() {
+        let current = Arc::new(Mutex::new(vec![Ipv4Addr::new(192, 168, 1, 10)]));
+        let probe_ref = current.clone();
+        let a = Access::lan_with_probe(&[], Arc::new(move || probe_ref.lock().unwrap().clone()));
+        assert!(a.host_allowed(&head("192.168.1.10:8202")));
+        assert!(!a.host_allowed(&head("192.168.1.99:8202")));
+
+        // Simulate DHCP lease renewal to a new IP and backdate refresh timestamp past MISS_REFRESH_MIN.
+        *current.lock().unwrap() = vec![Ipv4Addr::new(192, 168, 1, 99)];
+        a.dynamic.as_ref().unwrap().lock().unwrap().refreshed =
+            Instant::now() - MISS_REFRESH_MIN - Duration::from_millis(10);
+        assert!(a.host_allowed(&head("192.168.1.99:8202")), "new DHCP IP must be accepted without restart");
+        assert!(!a.host_allowed(&head("192.168.1.10:8202")), "old released IP must be dropped after refresh");
+        assert_eq!(a.addresses(), vec![Ipv4Addr::new(192, 168, 1, 99)]);
     }
 }

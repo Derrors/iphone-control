@@ -95,8 +95,9 @@ impl AccountDir {
     }
 
     /// `f`'s result with the anisette state it used: the state on disk is the same before and after (provisioning
-    /// writes a new one, so the same bytes both times mean `f` read that one), tried again a few times when it
-    /// changed meanwhile
+    /// writes a new one, so the same bytes both times mean `f` read that one; an empty directory freshly provisioned
+    /// for the configured address during `f` also counts directly without re-running `f`), tried again a few times
+    /// when an already-provisioned state changed meanwhile
     pub(crate) async fn with_state_used<T, F, Fut>(&self, mut f: F) -> Result<(T, StateIdentity)>
     where
         F: FnMut() -> Fut,
@@ -105,8 +106,9 @@ impl AccountDir {
         for _ in 0..3 {
             let before = self.anisette_identity()?;
             let r = f().await?;
-            if self.anisette_identity()? == before {
-                return Ok((r, before));
+            let after = self.anisette_identity()?;
+            if after == before || (before.origin == OriginCheck::Fresh && after.origin == OriginCheck::Known) {
+                return Ok((r, after));
             }
         }
         Err(SignError::Transient(
@@ -424,6 +426,31 @@ mod tests {
             .unwrap();
         assert_eq!(uses, 2, "used again");
         assert_ne!(used, s1, "S2's, not S1's");
+        assert_eq!(used, a.anisette_identity().unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Provisioning an empty directory during `f` transitions Fresh -> Known and succeeds on the first call
+    #[tokio::test]
+    async fn fresh_provisioning_does_not_rerun_closure() {
+        let (a, dir) = acct(false);
+        let state = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
+             <key>keychain_identifier</key><data>AAAAAAAAAAAAAAAAAAAAAA==</data>\
+             <key>adi_pb</key><data>AQID</data>\
+             <key>provisioned_by</key><string>https://ani.example.com</string></dict></plist>";
+        assert_eq!(a.anisette_identity().unwrap().origin, OriginCheck::Fresh);
+        let mut uses = 0;
+        let (val, used) = a
+            .with_state_used(|| {
+                uses += 1;
+                std::fs::write(dir.join("state.plist"), state).unwrap();
+                async { Ok(42usize) }
+            })
+            .await
+            .unwrap();
+        assert_eq!(val, 42);
+        assert_eq!(uses, 1, "must not run f twice on initial provisioning");
+        assert_eq!(used.origin, OriginCheck::Known);
         assert_eq!(used, a.anisette_identity().unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }

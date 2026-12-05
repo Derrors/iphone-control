@@ -14,10 +14,10 @@ impl Daemon {
         self.ensure_unlocked(g).await?;
         if let Some(x) = scan.x {
             let width = self.screen(g).await.map_err(Error::preflight)?.width;
-            if x > width {
+            if !x.is_finite() || x < 0.0 || x > width {
                 return Err(Error::preflight(ictl_l10n::trf!(
-                    "x 超出了屏幕宽度（{} 点），什么都没做",
-                    "x is past the screen's width ({} points); nothing was done",
+                    "x 必须在 0 到屏幕宽度（{} 点）之间，什么都没做",
+                    "x must be between 0 and the screen's width ({} points); nothing was done",
                     width
                 )));
             }
@@ -31,23 +31,51 @@ impl Daemon {
         let mut lines = Vec::new();
         let mut scrolls = 0;
         loop {
-            let page = visible_page(&tree, scan.down);
-            let matched = visible_match(&page, &until);
-            let before = previous.as_ref().map(|t| visible_page(t, scan.down)).unwrap_or_default();
-            for e in new_rows(&before, &page).into_iter().filter(|e| e.matches_filter(&filter)).take(limit - rows.len())
-            {
-                lines.push(e.describe_text());
-                rows.push(ScrollRow {
-                    kind: e.kind.clone(),
-                    label: e.label.clone(),
-                    name: e.name.clone(),
-                    value: e.value.clone(),
-                });
-            }
+            let matched_found = {
+                let page = visible_page(&tree, scan.down);
+                let before = previous.as_ref().map(|t| visible_page(t, scan.down)).unwrap_or_default();
+                for e in
+                    new_rows(&before, &page).into_iter().filter(|e| e.matches_filter(&filter)).take(limit - rows.len())
+                {
+                    lines.push(e.describe_text());
+                    rows.push(ScrollRow {
+                        kind: e.kind.clone(),
+                        label: e.label.clone(),
+                        name: e.name.clone(),
+                        value: e.value.clone(),
+                    });
+                }
+                visible_match(&page, &until).is_some()
+            };
             let end = previous.as_ref().is_some_and(|p| unchanged_viewport(p, &tree));
-            if let Some(reason) = stop_reason(matched.is_some(), rows.len() == limit, end, scrolls == scan.max_scrolls)
+            if let Some(reason) = stop_reason(matched_found, rows.len() == limit, end, scrolls == scan.max_scrolls)
                 .or_else(|| (!may_continue()).then_some(ScrollStop::Interrupted))
             {
+                // Intermediate native scroll viewports skipped SpringBoard overlay walks; check overlays once at the
+                // end so alerts and `g.cache.elements` are accurate for follow-up actions without an extra app walk.
+                if scrolls > 0 && self.native(g) {
+                    if let (Some(t), Some(app_pid)) = (g.session.tunnel.as_mut(), tree.app_pid) {
+                        let (overlays, overlays_cutoff) = t.ax_overlays_report(app_pid).await;
+                        let has_overlay = overlays.iter().any(|e| e.traits & ictl_ax::tree::trait_bit::STATUS_BAR == 0);
+                        if has_overlay {
+                            if let Ok(full) = self.tree(g, Duration::ZERO).await {
+                                tree = full;
+                            }
+                        } else {
+                            if overlays_cutoff.is_some() {
+                                tree.incomplete = true;
+                                if tree.incomplete_reason.is_none() {
+                                    tree.incomplete_reason = Some(elements::IncompleteReason::OverlaysIncomplete);
+                                }
+                            }
+                            g.cache.elements = Some((Instant::now(), tree.clone()));
+                        }
+                    } else if let Ok(full) = self.tree(g, Duration::ZERO).await {
+                        tree = full;
+                    }
+                }
+                let final_page = visible_page(&tree, scan.down);
+                let matched = visible_match(&final_page, &until);
                 let why = match reason {
                     ScrollStop::Interrupted => ictl_l10n::tr!("滚动已中断", "collection interrupted"),
                     ScrollStop::Found => ictl_l10n::tr!("找到目标", "found the target"),
@@ -80,7 +108,7 @@ impl Daemon {
                 return Ok((text, Data::ScrollCollection { stop_reason: reason, scrolls, rows, matched }));
             }
             previous = Some(tree);
-            tree = Box::pin(self.search_scroll(g, scan.down, scan.x)).await?;
+            tree = Box::pin(self.search_scroll_with(g, scan.down, scan.x, false)).await?;
             scrolls += 1;
         }
     }

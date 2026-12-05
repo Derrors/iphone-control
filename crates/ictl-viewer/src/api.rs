@@ -53,7 +53,7 @@ pub(super) async fn info(ctx: &Ctx) -> Result<Value, String> {
         "state": state_of(&s.state).0,
         "state_reason": s.state_reason,
         // the picture as H.264 (`/video`) and with which encoder; null: MJPEG only
-        "video": ctx.video.as_ref().and_then(|e| e.label()),
+        "video": ctx.video().as_ref().and_then(|e| e.label()),
         // the phone's own screen video can be tried (`/video?src=device`): iOS 27 and later, not turned off
         "device_video": ctx.device_video_allowed && live_touch,
     }))
@@ -70,7 +70,7 @@ pub(super) fn state_of(s: &DeviceState) -> (&'static str, Option<String>) {
         DeviceState::NeedsAutomationPin => ("NeedsAutomationPin", None),
         DeviceState::Preparing { last_error } => ("Preparing", last_error.clone()),
         DeviceState::Ready => ("Ready", None),
-        DeviceState::ClaimedElsewhere { by } => ("ClaimedElsewhere", Some(by.clone())),
+        DeviceState::ClaimedElsewhere { .. } => ("ClaimedElsewhere", None),
         DeviceState::NeedsSelection => ("NeedsSelection", None),
     }
 }
@@ -82,11 +82,23 @@ pub(super) fn device_json(d: &ictl_protocol::DeviceInfo) -> Value {
     })
 }
 
-/// `{ state, last_error?, device: { name, model, model_name, family, ios, udid }, auto_unlock, devices, fixed, auto }`:
+fn elsewhere_json(e: &ictl_protocol::Elsewhere) -> Value {
+    let (kind, instance) = match e {
+        ictl_protocol::Elsewhere::Controlled(n) => ("controlled", n.as_str()),
+        ictl_protocol::Elsewhere::Registered(n) => ("registered", n.as_str()),
+    };
+    json!({ "kind": kind, "instance": instance, "label": e.describe() })
+}
+
+/// `{ state, last_error?, claimed_by?, device: { name, model, model_name, family, ios, udid }, auto_unlock, devices, fixed, auto, no_auto, no_switch }`:
 /// with [`devices`]'s list too (the same snapshot), so the device panel asks one request less each round
 pub(super) async fn daemon(ctx: &Ctx) -> Result<Value, String> {
     let s = crate::daemon_snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
     let (state, last_error) = state_of(&s.state);
+    let claimed_by = match &s.state {
+        DeviceState::ClaimedElsewhere { by } => Some(by.as_str()),
+        _ => None,
+    };
     let mut v = json!({
         "state": state,
         "state_reason": s.state_reason,
@@ -95,6 +107,7 @@ pub(super) async fn daemon(ctx: &Ctx) -> Result<Value, String> {
         "handoff": s.handoff,
         "connection_issue": s.connection_issue,
         "last_error": last_error,
+        "claimed_by": claimed_by,
         "device": s.device.as_ref().map(device_json),
         "auto_unlock": s.auto_unlock && !s.unlock_disabled,
         // the page offers to sign and install WDA (NeedsSigning) only with an Apple ID to sign with
@@ -103,13 +116,13 @@ pub(super) async fn daemon(ctx: &Ctx) -> Result<Value, String> {
         "instance": s.instance.as_ref().map(|i| json!({ "name": i.name, "id": i.id })),
     });
     let list = devices_of(&s);
-    for k in ["devices", "fixed", "auto"] {
+    for k in ["devices", "fixed", "auto", "no_auto", "no_switch"] {
         v[k] = list[k].clone();
     }
     Ok(v)
 }
 
-/// `{ devices: [{ udid, name, model, model_name, family, ios, controlled }], fixed }`
+/// `{ devices: [{ udid, name, model, model_name, family, ios, controlled, elsewhere? }], fixed, auto, no_auto, no_switch }`
 pub(super) async fn devices(ctx: &Ctx) -> Result<Value, String> {
     let s = crate::daemon_snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
     Ok(devices_of(&s))
@@ -124,14 +137,23 @@ fn devices_of(s: &ictl_protocol::DaemonSnapshot) -> Value {
             let mut v = device_json(d);
             v["links"] = json!(s.links.get(&d.udid).map(Vec::as_slice).unwrap_or_default());
             v["controlled"] = (cur.as_deref() == Some(d.udid.to_ascii_lowercase().as_str())).into();
+            if let Some((_, e)) = s.elsewhere.iter().find(|(u, _)| u.eq_ignore_ascii_case(&d.udid)) {
+                v["elsewhere"] = elsewhere_json(e);
+            }
             v
         })
         .collect();
-    json!({"devices": list, "fixed": s.pinned_by_env, "auto": s.pinned.is_none()})
+    json!({
+        "devices": list,
+        "fixed": s.pinned_by_env,
+        "auto": s.pinned.is_none(),
+        "no_auto": s.no_auto,
+        "no_switch": s.no_switch,
+    })
 }
 
 /// `{ wda_ready, locked, foreground, foreground_id, width, height, route }`
-pub(super) async fn status(ctx: &Ctx) -> Result<Value, String> {
+pub(super) async fn status(ctx: &Arc<Ctx>) -> Result<Value, String> {
     let status = match polled(&ctx.socket, Request::Status).await? {
         Some(protocol::Data::Status(s)) => s,
         // the phone was busy with an action: the page keeps what it showed and asks again
@@ -139,11 +161,12 @@ pub(super) async fn status(ctx: &Ctx) -> Result<Value, String> {
         _ => protocol::StatusData::default(),
     };
     // the HID fallback needs iOS 27; an older device without WDA can't be operated at all
-    let hid =
-        crate::daemon_snapshot(&ctx.socket).await.ok().and_then(|s| s.device).is_some_and(|d| d.major_version() >= 27);
+    let snap = crate::daemon_snapshot(&ctx.socket).await.ok();
+    let udid = snap.as_ref().and_then(|s| s.device.as_ref()).map(|d| d.udid.as_str()).unwrap_or_default();
+    let hid = snap.as_ref().and_then(|s| s.device.as_ref()).is_some_and(|d| d.major_version() >= 27);
     let mut v = status_json(&status, hid);
     if let Some(id) = v["foreground_id"].as_str().map(str::to_owned) {
-        v["foreground"] = app_name(ctx, &id).await.into();
+        v["foreground"] = app_name(ctx, udid, &id).into();
     }
     Ok(v)
 }
@@ -163,16 +186,20 @@ pub(super) fn status_json(s: &protocol::StatusData, hid: bool) -> Value {
     })
 }
 
-/// App names by bundle ID, and the IDs the app lists didn't have when last read ([`app_name`])
+/// App names by bundle ID, scoped to the current device UDID, and the IDs the app lists didn't have when last read
 #[derive(Default)]
 pub(super) struct AppNames {
+    udid: String,
     known: HashMap<String, String>,
     missed: HashMap<String, std::time::Instant>,
+    refreshing: bool,
 }
 
 /// An ID not in the app lists is looked for again only this much later: a process that isn't an installed app (some
 /// of the system's) is in front for a while, and each status poll would read both lists again meanwhile
 const MISSED_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+/// Upper bound on cached bundle-id -> display-name entries per device.
+const MAX_KNOWN_APPS: usize = 2000;
 
 impl AppNames {
     /// Whether the lists should be read for `bundle`
@@ -180,32 +207,80 @@ impl AppNames {
         !self.known.contains_key(bundle)
             && self.missed.get(bundle).is_none_or(|at| now.saturating_duration_since(*at) >= MISSED_FOR)
     }
+
+    fn reset_if_device_changed(&mut self, udid: &str) {
+        if !udid.is_empty() && !self.udid.eq_ignore_ascii_case(udid) {
+            self.udid = udid.to_owned();
+            self.known.clear();
+            self.missed.clear();
+        }
+    }
 }
 
-/// The display name of an installed app (the home screen for SpringBoard); the bundle id when unknown
-pub(super) async fn app_name(ctx: &Ctx, bundle: &str) -> String {
+struct AppNamesRefreshGuard(Arc<Ctx>);
+impl Drop for AppNamesRefreshGuard {
+    fn drop(&mut self) {
+        self.0.names.lock().unwrap_or_else(|p| p.into_inner()).refreshing = false;
+    }
+}
+
+/// Returns the cached display name immediately (or `bundle` on cache miss) without blocking SSE/status polling,
+/// triggering at most one background `ListApps` refresh when needed.
+pub(super) fn app_name(ctx: &Arc<Ctx>, udid: &str, bundle: &str) -> String {
     if bundle == SPRINGBOARD {
         return ictl_l10n::tr!("主屏幕", "Home Screen").into();
     }
-    let mut names = ctx.names.lock().await;
     let now = std::time::Instant::now();
-    if names.wants_lists(bundle, now) {
-        let mut both = true;
-        for system in [false, true] {
-            match list_apps(ctx, system).await {
-                Ok(list) => names.known.extend(list.into_iter().map(|(n, b)| (b, n))),
-                Err(_) => both = false,
-            }
+    let should_spawn = {
+        let mut names = ctx.names.lock().unwrap_or_else(|p| p.into_inner());
+        names.reset_if_device_changed(udid);
+        if let Some(name) = names.known.get(bundle) {
+            return name.clone();
         }
-        // only when both lists were read: one that didn't come may have it, and is asked again next time
-        if both && !names.known.contains_key(bundle) {
-            if names.missed.len() > 200 {
-                names.missed.clear();
-            }
-            names.missed.insert(bundle.to_owned(), now);
+        if names.wants_lists(bundle, now) && !names.refreshing {
+            names.refreshing = true;
+            true
+        } else {
+            false
         }
+    };
+    if should_spawn {
+        let ctx = ctx.clone();
+        let target_udid = udid.to_owned();
+        let target_bundle = bundle.to_owned();
+        let lang = ictl_l10n::lang();
+        tokio::spawn(ictl_l10n::scope(lang, async move {
+            let _guard = AppNamesRefreshGuard(ctx.clone());
+            let mut fetched = Vec::new();
+            let mut both = true;
+            for system in [false, true] {
+                match list_apps(&ctx, system).await {
+                    Ok(list) => fetched.extend(list),
+                    Err(_) => both = false,
+                }
+            }
+            let mut names = ctx.names.lock().unwrap_or_else(|p| p.into_inner());
+            if !target_udid.is_empty() && !names.udid.eq_ignore_ascii_case(&target_udid) {
+                return;
+            }
+            if names.known.len() + fetched.len() > MAX_KNOWN_APPS {
+                names.known.clear();
+            }
+            for (name, bid) in fetched {
+                if names.known.len() >= MAX_KNOWN_APPS {
+                    break;
+                }
+                names.known.insert(bid, name);
+            }
+            if both && !names.known.contains_key(&target_bundle) {
+                if names.missed.len() > 200 {
+                    names.missed.clear();
+                }
+                names.missed.insert(target_bundle, std::time::Instant::now());
+            }
+        }));
     }
-    names.known.get(bundle).cloned().unwrap_or_else(|| bundle.to_owned())
+    bundle.to_owned()
 }
 
 pub(super) async fn list_apps(ctx: &Ctx, system: bool) -> Result<Vec<(String, String)>, String> {
@@ -319,5 +394,41 @@ mod tests {
         assert!(names.wants_lists("com.example.gone", t0 + MISSED_FOR));
         names.known.insert("com.apple.Preferences".into(), "设置".into());
         assert!(!names.wants_lists("com.apple.Preferences", t0));
+        // Switching to a different device clears cached names and missed entries.
+        names.reset_if_device_changed("UDID-1");
+        names.known.insert("com.example.a".into(), "App A".into());
+        names.reset_if_device_changed("udid-1");
+        assert!(names.known.contains_key("com.example.a"), "case-insensitive same UDID preserves cache");
+        names.reset_if_device_changed("UDID-2");
+        assert!(names.known.is_empty() && names.missed.is_empty());
+    }
+
+    #[test]
+    fn devices_of_exposes_multi_instance_ownership_and_restrictions() {
+        let mut snap = ictl_protocol::DaemonSnapshot::default();
+        snap.devices.push(ictl_protocol::DeviceInfo {
+            udid: "AAA".into(),
+            name: "iPhone A".into(),
+            product_type: "iPhone16,2".into(),
+            product_version: "27.0".into(),
+        });
+        snap.devices.push(ictl_protocol::DeviceInfo {
+            udid: "BBB".into(),
+            name: "iPad B".into(),
+            product_type: "iPad11,1".into(),
+            product_version: "26.4".into(),
+        });
+        snap.device = Some(snap.devices[0].clone());
+        snap.elsewhere.insert("bbb".into(), ictl_protocol::Elsewhere::Controlled("work".into()));
+        snap.no_auto = true;
+        snap.no_switch = false;
+
+        let out = devices_of(&snap);
+        assert_eq!(out["no_auto"], true);
+        assert_eq!(out["no_switch"], false);
+        assert!(out["devices"][0].get("elsewhere").is_none());
+        assert_eq!(out["devices"][1]["elsewhere"]["kind"], "controlled");
+        assert_eq!(out["devices"][1]["elsewhere"]["instance"], "work");
+        assert!(out["devices"][1]["elsewhere"]["label"].as_str().unwrap().contains("work"));
     }
 }

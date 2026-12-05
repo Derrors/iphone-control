@@ -31,22 +31,31 @@ pub mod attr {
     pub const TRAITS: i128 = 77;
 
     /// What a walk asks of each element
-    pub const WALK: [i64; 16] = [
+    pub const WALK: [i64; 12] = [
         CHILDREN as i64,
         NAVIGATION_ORDER as i64,
-        ACTIVATION_POINT as i64,
         FRAME as i64,
         IDENTIFIER as i64,
-        IS_ELEMENT as i64,
         ENABLED as i64,
         FOCUSED as i64,
-        SELECTED as i64,
         VISIBLE as i64,
         LABEL as i64,
         PLACEHOLDER as i64,
         VALUE as i64,
         AUTOMATION_TYPE as i64,
-        IS_REMOTE as i64,
+        TRAITS as i64,
+    ];
+
+    /// What an overlay walk asks of each element (SpringBoard overlays never need input-state flags)
+    pub const OVERLAY: [i64; 9] = [
+        CHILDREN as i64,
+        NAVIGATION_ORDER as i64,
+        FRAME as i64,
+        IDENTIFIER as i64,
+        LABEL as i64,
+        PLACEHOLDER as i64,
+        VALUE as i64,
+        AUTOMATION_TYPE as i64,
         TRAITS as i64,
     ];
 }
@@ -135,50 +144,89 @@ pub fn element(
     parent: Option<usize>,
     depth: usize,
 ) -> (Element, Vec<ObjectRef>) {
-    let a = |k| attrs.int_key(k);
-    let flag = |k, default| a(k).and_then(Obj::as_bool).unwrap_or(default);
-    let mut label = text(a(attr::LABEL));
-    if label.is_empty() {
-        label = text(a(attr::ATTRIBUTED_LABEL));
+    let mut e = Element { object, parent, depth, enabled: true, visible: true, ..Element::default() };
+    let mut attributed_label: Option<&Obj> = None;
+    let mut nav_order: Option<&[Obj]> = None;
+    let mut children: Option<&[Obj]> = None;
+
+    if let Obj::Dict(entries) = attrs {
+        for (k, v) in entries {
+            let Some(k) = k.as_int() else { continue };
+            match k {
+                attr::LABEL => e.label = text(Some(v)),
+                attr::ATTRIBUTED_LABEL => attributed_label = Some(v),
+                attr::VALUE => e.value = text(Some(v)),
+                attr::IDENTIFIER => e.identifier = text(Some(v)),
+                attr::PLACEHOLDER => e.placeholder = text(Some(v)),
+                attr::FRAME => {
+                    if let Obj::Rect(x, y, w, h) = v {
+                        e.frame = Some((*x, *y, *w, *h));
+                    }
+                }
+                attr::ACTIVATION_POINT => {
+                    if let Obj::Point(x, y) = v {
+                        e.activation = Some((*x, *y));
+                    }
+                }
+                attr::AUTOMATION_TYPE => {
+                    if let Some(i) = v.as_int() {
+                        e.xc_type = i as i64;
+                    }
+                }
+                attr::TRAITS => {
+                    if let Some(i) = v.as_int() {
+                        e.traits = i as u64;
+                    }
+                }
+                attr::IS_ELEMENT => {
+                    if let Some(b) = v.as_bool() {
+                        e.is_element = b;
+                    }
+                }
+                attr::ENABLED => {
+                    if let Some(b) = v.as_bool() {
+                        e.enabled = b;
+                    }
+                }
+                attr::SELECTED => {
+                    if let Some(b) = v.as_bool() {
+                        e.selected = b;
+                    }
+                }
+                attr::FOCUSED => {
+                    if let Some(b) = v.as_bool() {
+                        e.focused = b;
+                    }
+                }
+                attr::VISIBLE => {
+                    if let Some(b) = v.as_bool() {
+                        e.visible = b;
+                    }
+                }
+                attr::IS_REMOTE => {
+                    if let Some(b) = v.as_bool() {
+                        e.remote = b;
+                    }
+                }
+                attr::NAVIGATION_ORDER => nav_order = v.as_array(),
+                attr::CHILDREN => children = v.as_array(),
+                _ => {}
+            }
+        }
     }
-    let mut value = text(a(attr::VALUE));
-    let mut identifier = text(a(attr::IDENTIFIER));
+    if e.label.is_empty() && attributed_label.is_some() {
+        e.label = text(attributed_label);
+    }
     // Some apps carry the value in the identifier (Calculator's display: "StandardInputView;value:144")
-    if let Some((name, v)) = identifier.split_once(";value:")
+    if let Some((name, v)) = e.identifier.split_once(";value:")
         && !name.is_empty()
     {
-        if value.is_empty() {
-            value = v.to_owned();
+        if e.value.is_empty() {
+            e.value = v.to_owned();
         }
-        identifier = name.to_owned();
+        e.identifier = name.to_owned();
     }
-    let e = Element {
-        object,
-        parent,
-        depth,
-        label,
-        value,
-        placeholder: text(a(attr::PLACEHOLDER)),
-        identifier,
-        frame: match a(attr::FRAME) {
-            Some(Obj::Rect(x, y, w, h)) => Some((*x, *y, *w, *h)),
-            _ => None,
-        },
-        activation: match a(attr::ACTIVATION_POINT) {
-            Some(Obj::Point(x, y)) => Some((*x, *y)),
-            _ => None,
-        },
-        xc_type: a(attr::AUTOMATION_TYPE).and_then(Obj::as_int).unwrap_or(0) as i64,
-        traits: a(attr::TRAITS).and_then(Obj::as_int).unwrap_or(0) as u64,
-        is_element: flag(attr::IS_ELEMENT, false),
-        enabled: flag(attr::ENABLED, true),
-        selected: flag(attr::SELECTED, false),
-        focused: flag(attr::FOCUSED, false),
-        visible: flag(attr::VISIBLE, true),
-        remote: flag(attr::IS_REMOTE, false),
-    };
-    let list = a(attr::NAVIGATION_ORDER).and_then(Obj::as_array).or_else(|| a(attr::CHILDREN).and_then(Obj::as_array));
-    let kids = list.map(|l| l.iter().filter_map(object_ref).collect()).unwrap_or_default();
+    let kids = nav_order.or(children).map(|l| l.iter().filter_map(object_ref).collect()).unwrap_or_default();
     (e, kids)
 }
 
@@ -202,6 +250,31 @@ pub fn assemble(root: ObjectRef, attrs: &HashMap<ObjectRef, Obj>) -> Vec<Element
             continue;
         }
         let (e, kids) = element(Some(*o), a, parent, depth);
+        out.push(e);
+        let idx = out.len() - 1;
+        for k in kids.into_iter().rev() {
+            stack.push((k, Some(idx), depth + 1));
+        }
+    }
+    out
+}
+
+/// Elements in reading order from `root`, depth first, from already-parsed `(element, children)` entries keyed by
+/// `(pid, id)`. Consumes entries as they are visited so nothing is re-parsed.
+pub(crate) fn assemble_parsed(
+    root: ObjectRef,
+    mut parsed: HashMap<(i64, u64), (Element, Vec<ObjectRef>)>,
+) -> Vec<Element> {
+    let mut out = Vec::with_capacity(parsed.len());
+    let mut stack = vec![(root, None, 0usize)];
+    while let Some((o, parent, depth)) = stack.pop() {
+        if depth > MAX_DEPTH {
+            continue;
+        }
+        // the same element can be listed under two parents; removing on first visit acts as the visited set
+        let Some((mut e, kids)) = parsed.remove(&(o.pid, o.id)) else { continue };
+        e.parent = parent;
+        e.depth = depth;
         out.push(e);
         let idx = out.len() - 1;
         for k in kids.into_iter().rev() {

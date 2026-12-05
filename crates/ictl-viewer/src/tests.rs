@@ -30,9 +30,10 @@ fn test_ctx(dir: &Path, socket: &Path) -> Ctx {
         names: Default::default(),
         udid: Default::default(),
         device_video_allowed: true,
-        video: None,
+        video: tokio::sync::watch::channel(VideoState::Unavailable).1,
         acks: Arc::default(),
         transcoders: Default::default(),
+        hevc: Default::default(),
         mjpeg: Default::default(),
         feeds: Mutex::default(),
         tls: None,
@@ -771,8 +772,26 @@ async fn no_h264_of_the_phone_s_video_without_ffmpeg_is_refused() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     // no daemon: no WDA picture, and opening the phone's video would fail (502) if it were tried
     let mut ctx = test_ctx(temp.path(), &temp.path().join("daemon.sock"));
-    ctx.video = Some(ictl_video::Encoders::native_only());
+    ctx.video = tokio::sync::watch::channel(VideoState::Ready(ictl_video::Encoders::native_only())).1;
     let ctx = Arc::new(ctx);
+    let r = exchange(&ctx, "GET /video?udid=TEST HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".into()).await;
+    assert!(r.starts_with("HTTP/1.1 404"), "{r}");
+    assert!(r.contains("ffmpeg"), "{r}");
+}
+
+#[tokio::test]
+async fn video_waits_for_startup_encoder_probe_instead_of_returning_404() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let (tx, rx) = tokio::sync::watch::channel(VideoState::Probing);
+    let mut ctx = test_ctx(temp.path(), &temp.path().join("daemon.sock"));
+    ctx.video = rx;
+    let ctx = Arc::new(ctx);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = tx.send(VideoState::Ready(ictl_video::Encoders::native_only()));
+    });
+    // Waits for the probe to finish, then hits the real `native_only` HEVC refusal (with "ffmpeg"),
+    // rather than an immediate premature 404 "no H.264 encoder".
     let r = exchange(&ctx, "GET /video?udid=TEST HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".into()).await;
     assert!(r.starts_with("HTTP/1.1 404"), "{r}");
     assert!(r.contains("ffmpeg"), "{r}");

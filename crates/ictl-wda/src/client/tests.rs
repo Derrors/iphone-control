@@ -143,15 +143,21 @@ async fn tap_is_one_gesture_with_quick_waits_then_restores_baseline() {
         (200, r#"{"value":{"waitForIdleTimeout":10,"animationCoolOffTimeout":2}}"#),
         (200, ok),
         (200, ok),
+        // 第二次点击复用意图（NO_COOL_OFF），不再发 /appium/settings
         (200, ok),
-        // 第二次点击不再读设置
-        (200, ok),
+        // 进入轮询再退出也不必重复改回再改小
+        (200, r#"{"value":"<XCUIElementTypeApplication/>"}"#),
+        // 下一个需要默认等待的请求才懒恢复 baseline（2.0）
         (200, ok),
         (200, ok),
     ]);
     let mut c = WdaClient::new(&m);
     c.tap(10.0, 20.0).await.unwrap();
     c.tap(30.0, 40.0).await.unwrap();
+    c.begin_polling().await.unwrap();
+    c.source_xml().await.unwrap();
+    c.end_polling().await;
+    c.press_button("home").await.unwrap();
     let seen = m.seen.lock().unwrap().clone();
     let paths: Vec<_> = seen.iter().map(|s| s.1.as_str()).collect();
     assert_eq!(
@@ -161,18 +167,57 @@ async fn tap_is_one_gesture_with_quick_waits_then_restores_baseline() {
             "/session/A/appium/settings",
             "/session/A/appium/settings",
             "/session/A/actions",
-            "/session/A/appium/settings",
-            "/session/A/appium/settings",
             "/session/A/actions",
+            &format!("/source?format=xml&excluded_attributes={}", elements::SOURCE_EXCLUDED),
             "/session/A/appium/settings",
+            "/session/A/wda/pressButton",
         ]
     );
     let body = |i: usize| serde_json::from_str::<Value>(seen[i].2.as_deref().unwrap()).unwrap();
     assert_eq!(body(2)["settings"]["animationCoolOffTimeout"], 0.0);
-    assert_eq!(body(4)["settings"]["animationCoolOffTimeout"], 2.0);
+    assert_eq!(body(6)["settings"]["animationCoolOffTimeout"], 2.0);
     let a = body(3);
     let steps = a["actions"][0]["actions"].as_array().unwrap();
     assert_eq!(steps.iter().filter(|s| s["type"] == "pointerDown").count(), 1);
+}
+
+#[tokio::test]
+async fn invalid_session_id_forgets_cached_idle_settings() {
+    let ok = r#"{"value":null}"#;
+    let inv = r#"{"value":{"error":"invalid session id","message":"Session does not exist"}}"#;
+    let m = Mock::with(&[
+        (200, r#"{"sessionId":"A"}"#),
+        (200, r#"{"value":{"waitForIdleTimeout":10,"animationCoolOffTimeout":2}}"#),
+        (200, ok),
+        (200, ok),
+        // Second tap hits expired session A on /actions, recreates session B
+        (404, inv),
+        (200, r#"{"sessionId":"B"}"#),
+        (200, ok),
+        // Third tap must re-apply NO_COOL_OFF because session B reset WDA settings to default
+        (200, ok),
+        (200, ok),
+    ]);
+    let mut c = WdaClient::new(&m);
+    c.tap(10.0, 20.0).await.unwrap();
+    c.tap(30.0, 40.0).await.unwrap();
+    c.tap(50.0, 60.0).await.unwrap();
+    let seen = m.seen.lock().unwrap().clone();
+    let paths: Vec<_> = seen.iter().map(|s| s.1.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/session",
+            "/session/A/appium/settings",
+            "/session/A/appium/settings",
+            "/session/A/actions",
+            "/session/A/actions",
+            "/session",
+            "/session/B/actions",
+            "/session/B/appium/settings",
+            "/session/B/actions",
+        ]
+    );
 }
 
 /// 启动不经 XCTest（`launchUnattached`），发出就返回；系统 App 第一次打开时它回 failed to launch，前台是隐私说明页，

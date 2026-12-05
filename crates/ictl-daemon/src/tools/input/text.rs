@@ -278,7 +278,11 @@ pub(super) async fn wda_replace<T: ictl_wda::http::Transport>(
     let old = w.field_text(&field).await.map_err(untouched)?;
     let mut note = String::new();
     if old != text {
-        let gone = ictl_l10n::tr!("原来的文字已经删掉了", "the old text is gone");
+        let gone = if old.is_empty() {
+            ictl_l10n::tr!("输入框原本是空的", "the field was empty")
+        } else {
+            ictl_l10n::tr!("原来的文字已经删掉了", "the old text is gone")
+        };
         let not_submitted = if submit { ictl_l10n::tr!("，没有按回车", ", Return not pressed") } else { "" };
         if !old.is_empty() {
             w.clear(&field.id).await.map_err(|e| match e {
@@ -312,21 +316,37 @@ pub(super) async fn wda_replace<T: ictl_wda::http::Transport>(
                 "{gone}, and the field couldn't be read back after the replacement ({e}){not_submitted}; check with a screenshot"
             )))
         };
+        let mut prev: Option<String> = None;
+        let mut stable = false;
         let mut now = String::new();
         for attempt in 0..READBACK_TRIES {
             if attempt > 0 {
                 tokio::time::sleep(READBACK_EVERY).await;
             }
-            now = w.field_text(&field).await.map_err(unread)?;
+            let read = w.field_text(&field).await.map_err(unread)?;
+            stable = prev.as_deref() == Some(read.as_str());
+            prev = Some(read.clone());
+            now = read;
             if now == text {
                 break;
             }
         }
-        // the app dropped the last characters (as typing sees, `verify_typed`): typed again one by one
+        // the app dropped the last characters (as typing sees, `verify_typed`): only repair once two consecutive
+        // reads agree on the prefix and the original field still holds focus
         if now != text
+            && stable
             && let Some(rest) = repairable_suffix(text, &now)
         {
             for c in rest.chars() {
+                match w.active_element().await.map_err(unread)? {
+                    Some(id) if id == field.id => {}
+                    _ => {
+                        return Err(Failed(Error::readback(ictl_l10n::trf!(
+                            "{gone}，替换后焦点已改变，请查看屏幕确认{not_submitted}",
+                            "{gone}, and focus changed after replacement; inspect the screen{not_submitted}"
+                        ))));
+                    }
+                }
                 w.keys(&c.to_string()).await.map_err(unread)?;
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }

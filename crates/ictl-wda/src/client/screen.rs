@@ -69,10 +69,7 @@ impl<T: Transport> WdaClient<T> {
         if !self.rotation_unsupported {
             match self.rotation().await {
                 Ok(r) => return Some(r),
-                Err(WdaError::Remote { kind, message })
-                    if matches!(kind.as_str(), "unknown command" | "unknown method" | "unsupported operation")
-                        || (kind == "http" && matches!(message.as_str(), "404" | "405")) =>
-                {
+                Err(WdaError::Remote { kind, message }) if unknown_route(&kind, &message) => {
                     self.rotation_unsupported = true;
                 }
                 Err(_) => return None,
@@ -222,6 +219,7 @@ impl<T: Transport> WdaClient<T> {
 
     /// 元素树 XML，排除可见性等慢属性（完整树 7～8 秒，排除后约 0.3 秒）。读得慢就收紧快照上限（[`SnapshotLimits`]）
     pub async fn source_xml(&mut self) -> Result<String> {
+        self.flush_idle_restore().await;
         let level = self.snapshot_level;
         if self.snapshot_applied.unwrap_or(0) != level {
             let l = SNAPSHOT_LEVELS[level];
@@ -283,6 +281,12 @@ impl<T: Transport> WdaClient<T> {
     /// 元素树，带上「谁盖住谁」「有没有加载圈」等信息
     pub async fn tree(&mut self) -> Result<elements::Tree> {
         let view = self.view().await?;
+        self.tree_with_view(view).await
+    }
+
+    /// Same as [`Self::tree`], reusing an already-fetched [`elements::View`] (avoids per-round `GET /orientation`
+    /// while polling for stability or scroll settlement)
+    pub async fn tree_with_view(&mut self, view: elements::View) -> Result<elements::Tree> {
         self.move_detection_point(view.screen).await;
         let mut tree = elements::parse_tree(&self.source_xml().await?, view);
         tree.incomplete |= SNAPSHOT_LEVELS[self.snapshot_read].children.is_some();
@@ -331,7 +335,7 @@ impl<T: Transport> WdaClient<T> {
         let els =
             self.post("/elements", json!({"using": "class name", "value": "XCUIElementTypeSecureTextField"})).await?;
         for e in els.as_array().into_iter().flatten() {
-            let Some(eid) = e.as_object().and_then(|o| o.values().next()).and_then(|v| v.as_str()) else { continue };
+            let Some(eid) = element_id(e) else { continue };
             let v = self.in_session("GET", &format!("/element/{eid}/attribute/value"), None, DEFAULT_TIMEOUT).await?;
             if let Some(p) = v.as_str().and_then(elements::parse_passcode_value) {
                 return Ok(Some(p));

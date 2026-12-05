@@ -302,6 +302,18 @@ pub struct LockCheck {
     pub tree: Option<elements::Source>,
 }
 
+/// Tracks whether WDA's idle wait settings are currently overridden by polling or waiting for lazy restore
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum IdleMode {
+    /// Normal WDA settings (or explicitly managed by the caller via `set_idle_settings`, e.g. unlock)
+    #[default]
+    Normal,
+    /// Inside an explicit `begin_polling` / `swipe_into_polling` .. `end_polling` scope
+    Polling,
+    /// A gesture or poll left WDA in `NO_COOL_OFF`; restore lazily before any call that expects baseline waits
+    DeferredRestore,
+}
+
 pub struct WdaClient<T> {
     transport: T,
     session: Option<String>,
@@ -316,6 +328,8 @@ pub struct WdaClient<T> {
     idle_baseline: Option<IdleSettings>,
     /// What WDA has now, as far as we know: sending the same again is a wasted round trip
     idle_current: Option<IdleSettings>,
+    /// Whether `NO_COOL_OFF` is held for polling or deferred for lazy restore
+    idle_mode: IdleMode,
     /// See [`Self::fast_stream`]
     fast_stream: bool,
     /// 低位为连续无应答数；高位记录长请求后的短探测也未应答，详见 [`Self::stall_reason`]。

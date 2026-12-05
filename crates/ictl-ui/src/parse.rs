@@ -88,6 +88,8 @@ impl Tree {
         }
         w.tree.incomplete = source.incomplete;
         w.tree.screen = Some(view.screen);
+        w.tree.app_pid = source.app_pid;
+        w.tree.app_bundle = source.app_bundle.clone();
         w.tree
     }
 }

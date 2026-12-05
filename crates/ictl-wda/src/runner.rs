@@ -61,6 +61,17 @@ enum AutomationSignal {
     Failed,
 }
 
+/// Extract the `pid <N>` token from a testmanagerd automation-mode log message, if present
+fn testmanagerd_pid(msg: &str) -> Option<u64> {
+    let lower = msg.to_ascii_lowercase();
+    let rest = lower.split_once(" pid ")?.1;
+    let digits: &str = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 /// 手机系统日志里 testmanagerd 关于 automation mode 的信号。后台启动的 runner 没有 XCTest 会话，收不到上面那些
 /// runner 调试日志（它们不进系统日志），只能看 testmanagerd 的：已授权时「Enabling…」和「Finished…」在同一秒；
 /// 手机重启后要先在手机上输密码，输之前一直没有「Finished」。字符串来自开发者镜像 27A5228h 里的 testmanagerd
@@ -76,6 +87,18 @@ fn testmanagerd_signal(msg: &str) -> Option<AutomationSignal> {
     }
 }
 
+/// Like [`testmanagerd_signal`], but ignores failure lines attributed to a different (e.g. just-killed) WDA PID
+fn testmanagerd_signal_for_pid(msg: &str, expected_pid: Option<u64>) -> Option<AutomationSignal> {
+    let signal = testmanagerd_signal(msg)?;
+    if signal == AutomationSignal::Failed
+        && let (Some(want), Some(got)) = (expected_pid, testmanagerd_pid(msg))
+        && got != want
+    {
+        return None;
+    }
+    Some(signal)
+}
+
 /// 后台读系统日志的任务，丢掉就停
 struct Watcher(JoinHandle<()>);
 
@@ -86,17 +109,17 @@ impl Drop for Watcher {
 }
 
 /// 读手机系统日志，把 testmanagerd 的 automation mode 信号记进 `progress`
-fn watch_automation(mut log: LogStream, progress: Arc<Mutex<Progress>>) -> Watcher {
+fn watch_automation(mut log: LogStream, progress: Arc<Mutex<Progress>>, expected_pid: Option<u64>) -> Watcher {
     Watcher(tokio::spawn(async move {
         while let Ok(e) = log.next().await {
             if !e.process.ends_with("/testmanagerd") {
                 continue;
             }
-            let signal = testmanagerd_signal(&e.message);
+            let signal = testmanagerd_signal_for_pid(&e.message, expected_pid);
             if signal.is_some() {
                 tracing::debug!("testmanagerd: {}", e.message);
             }
-            let mut p = progress.lock().unwrap();
+            let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
             match signal {
                 Some(AutomationSignal::Waiting) => {
                     p.automation_wait.get_or_insert_with(tokio::time::Instant::now);
@@ -175,7 +198,7 @@ struct ErrorListener(Arc<Mutex<Progress>>);
 
 impl ErrorListener {
     fn push(&self, s: &str) {
-        self.0.lock().unwrap().errors.push(s.to_owned());
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).errors.push(s.to_owned());
     }
 }
 
@@ -188,7 +211,7 @@ impl XCUITestListener for ErrorListener {
 
     async fn log_debug_message(&mut self, message: &str) -> std::result::Result<(), IdeviceError> {
         tracing::debug!("xctest debug: {message}");
-        let mut p = self.0.lock().unwrap();
+        let mut p = self.0.lock().unwrap_or_else(|e| e.into_inner());
         match automation_signal(message) {
             Some(AutomationSignal::Waiting) => p.automation_wait = Some(tokio::time::Instant::now()),
             Some(AutomationSignal::Done) => p.automation_wait = None,
@@ -215,7 +238,7 @@ impl XCUITestListener for ErrorListener {
 
     async fn did_begin_executing_test_plan(&mut self) -> std::result::Result<(), IdeviceError> {
         tracing::debug!("{}", ictl_l10n::log_tr!("xctest: 开始执行测试计划", "xctest: running the test plan"));
-        self.0.lock().unwrap().plan_started = true;
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).plan_started = true;
         Ok(())
     }
 
@@ -277,7 +300,7 @@ impl WdaRunner {
         let client = WdaClient::new(DeviceTransport::new(provider, WDA_PORT));
 
         let failure = |extra: Option<String>| {
-            let p = progress.lock().unwrap();
+            let p = progress.lock().unwrap_or_else(|e| e.into_inner());
             let mut text = p.errors.clone();
             text.extend(extra);
             let joined = text.join("; ");
@@ -295,7 +318,7 @@ impl WdaRunner {
         let mut fallback_logged = false;
         loop {
             // runner 在等手机上输密码：等满它自己的 60 秒，期间输了密码就能直接就绪
-            if let Some(since) = progress.lock().unwrap().automation_wait {
+            if let Some(since) = progress.lock().unwrap_or_else(|e| e.into_inner()).automation_wait {
                 deadline = deadline.max(since + AUTOMATION_WAIT);
                 if !announced {
                     announced = true;
@@ -318,7 +341,7 @@ impl WdaRunner {
                 };
                 return Err(failure(Some(msg)));
             }
-            let plan_started = progress.lock().unwrap().plan_started;
+            let plan_started = progress.lock().unwrap_or_else(|e| e.into_inner()).plan_started;
             if !plan_started && t0.elapsed() >= PLAN_START_FALLBACK && !fallback_logged {
                 fallback_logged = true;
                 tracing::info!(
@@ -358,15 +381,26 @@ impl WdaRunner {
         timeout: Duration,
         log: Option<LogStream>,
     ) -> Result<(Self, WdaClient<DeviceTransport>, serde_json::Value)> {
+        Self::attach_for_pid(transport, timeout, log, None).await
+    }
+
+    /// Same as [`Self::attach`], ignoring `testmanagerd` automation-mode failures that name a different PID
+    /// (for example a previous runner terminated by `KillExisting` right after the syslog stream was opened)
+    pub async fn attach_for_pid(
+        transport: DeviceTransport,
+        timeout: Duration,
+        log: Option<LogStream>,
+        expected_pid: Option<u64>,
+    ) -> Result<(Self, WdaClient<DeviceTransport>, serde_json::Value)> {
         let client = WdaClient::new(transport);
         let watching = log.is_some();
         let progress = Arc::new(Mutex::new(Progress::default()));
-        let _watcher = log.map(|l| watch_automation(l, progress.clone()));
+        let _watcher = log.map(|l| watch_automation(l, progress.clone(), expected_pid));
         let mut deadline = tokio::time::Instant::now() + timeout;
         let mut announced = false;
         loop {
             let (wait, failed) = {
-                let p = progress.lock().unwrap();
+                let p = progress.lock().unwrap_or_else(|e| e.into_inner());
                 (p.automation_wait, p.errors.first().cloned())
             };
             // testmanagerd 启用 automation mode 失败：runner 起不来了（多半是密码框等超时或被取消）
@@ -505,5 +539,13 @@ mod tests {
         ] {
             assert_eq!(testmanagerd_signal(m), None, "{m}");
         }
+        // Stale failure from a killed previous runner PID is ignored when expected_pid is known
+        let stale = "Failed to enable automation mode for test session with pid 3869: Error Domain=x Code=1";
+        assert_eq!(testmanagerd_signal_for_pid(stale, Some(4000)), None);
+        assert_eq!(testmanagerd_signal_for_pid(stale, Some(3869)), Some(AutomationSignal::Failed));
+        assert_eq!(testmanagerd_signal_for_pid(stale, None), Some(AutomationSignal::Failed));
+        // PID-less failure still reports Failed regardless of expected_pid
+        let generic = "Failed to enable Automation Mode: Error Domain=x Code=1";
+        assert_eq!(testmanagerd_signal_for_pid(generic, Some(4000)), Some(AutomationSignal::Failed));
     }
 }

@@ -5,13 +5,22 @@ use super::*;
 impl Daemon {
     /// 当前界面的元素树。缓存不超过 `max_age` 就直接用（0 = 总是重读）；重读的结果写回缓存
     pub(super) async fn tree(&self, g: &mut Inner, max_age: Duration) -> crate::error::Result<Tree> {
+        self.tree_with_source(g, max_age).await.map(|(tree, _)| tree)
+    }
+
+    /// Like [`Self::tree`], also returning whether the tree came from cache (`true`) or a fresh screen read (`false`).
+    pub(super) async fn tree_with_source(
+        &self,
+        g: &mut Inner,
+        max_age: Duration,
+    ) -> crate::error::Result<(Tree, bool)> {
         if !max_age.is_zero()
             && let Some((t, tree)) = &g.cache.elements
             && t.elapsed() <= max_age
         {
             let tree = tree.clone();
             g.dev.seen.saw_tree(&tree);
-            return Ok(tree);
+            return Ok((tree, true));
         }
         let tree = match self.route(g) {
             Route::Wda(w) => w.tree().await?,
@@ -19,6 +28,24 @@ impl Daemon {
             Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
         };
         g.cache.elements = Some((Instant::now(), tree.clone()));
+        g.dev.seen.saw_tree(&tree);
+        Ok((tree, false))
+    }
+
+    /// Fresh screen tree omitting SpringBoard overlays under native control (used on intermediate `scroll_collect`
+    /// viewports where overlays are checked at start and end only). Does not overwrite `g.cache.elements` with an
+    /// overlay-free native tree.
+    pub(super) async fn tree_without_overlays(&self, g: &mut Inner) -> crate::error::Result<Tree> {
+        let tree = match self.route(g) {
+            Route::Wda(w) => w.tree().await?,
+            Route::Native => Box::pin(self.ax_tree_with(g, super::native::AX_WAIT, false)).await?,
+            Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
+        };
+        if !self.native(g) {
+            g.cache.elements = Some((Instant::now(), tree.clone()));
+        } else {
+            g.cache.elements = None;
+        }
         g.dev.seen.saw_tree(&tree);
         Ok(tree)
     }
@@ -39,6 +66,7 @@ impl Daemon {
                 Route::Hid | Route::Unavailable => false,
             };
             if locked {
+                g.dev.unlocked_at = None;
                 return Err(ictl_l10n::tr!(
                     "手机锁着：只看不操作时不会替你解锁",
                     "The phone is locked: it isn't unlocked for someone who only watches"
@@ -124,8 +152,15 @@ impl Daemon {
         let note = alert_note(&tree);
         // 自己画的加载圈（不是 ActivityIndicator）不在树里，树稳定了页面可能还在加载。
         // 加载中的页面中间是空的：只在这种时候多看一眼画面（约 0.5 秒），平常不多花时间
-        let screen = self.screen(g).await?;
-        let msg = if settled && middle_is_empty(&tree, screen.height) { msg + &self.motion_note(g).await } else { msg };
+        let msg = if settled {
+            let height = match tree.screen {
+                Some(s) => s.height,
+                None => self.screen(g).await?.height,
+            };
+            if middle_is_empty(&tree, height) { msg + &self.motion_note(g).await } else { msg }
+        } else {
+            msg
+        };
         let change = self.change_note(g, Some(&tree)).await;
         g.dev.seen.saw_tree(&tree);
         // 紧接着的 then=elements 直接用这棵树
@@ -142,7 +177,7 @@ impl Daemon {
         max: Duration,
         seed: Option<ictl_device::ax::AxScreen>,
     ) -> crate::error::Result<String> {
-        let (msg, tree) = Box::pin(self.native_settle(g, max, seed)).await?;
+        let (msg, settled, tree) = Box::pin(self.native_settle(g, max, seed)).await?;
         let note = alert_note(&tree);
         // no word from it: a screen with few elements that stay the same (a game, a map), judged by the picture
         if msg.is_empty() {
@@ -151,6 +186,15 @@ impl Daemon {
             let change = self.change_note(g, None).await;
             return Ok(msg + &change + &note);
         }
+        let msg = if settled {
+            let height = match tree.screen {
+                Some(s) => s.height,
+                None => self.screen(g).await?.height,
+            };
+            if middle_is_empty(&tree, height) { msg + &self.motion_note(g).await } else { msg }
+        } else {
+            msg
+        };
         let change = self.change_note(g, Some(&tree)).await;
         g.dev.seen.saw_tree(&tree);
         g.cache.elements = Some((Instant::now(), tree));
@@ -205,14 +249,15 @@ impl Daemon {
         max: Duration,
     ) -> crate::error::Result<String> {
         // When native control already has an open HID media stream and `ffmpeg` is available, track
-        // stillness directly from the live 60 fps HEVC feed instead of transferring 2.5–5.3 MB PNGs
-        // on every poll. Leaving `seen.thumb` untouched lets `change_note` take at most one crisp
-        // CoreDevice PNG once settled (apples-to-apples with `before_action` and cached for `then=screenshot`).
+        // stillness directly from the live 60 fps HEVC feed (reusing the warm decoder) and store the
+        // settled grayscale thumbnail in `seen.thumb` so `change_note` compares immediately without
+        // fetching an extra 3–5 MB CoreDevice PNG.
         if self.native(g)
             && let Some(feed) = g.session.tunnel.as_mut().and_then(Tunnel::open_hid).and_then(|h| h.screen_feed())
-            && let Some(msg) = feed_settle::settle_from_feed(feed, t0, max).await
+            && let Some((msg, thumb)) = feed_settle::settle_from_feed(&mut g.session.feed_decoder, feed, t0, max).await
         {
             g.session.hid_used = Some(Instant::now());
+            g.dev.seen.saw_thumb(thumb);
             return Ok(msg);
         }
         let deadline = t0 + max;
@@ -252,8 +297,22 @@ impl Daemon {
         }
     }
 
-    /// 隔一下截两张图，画面还在动就返回提醒，否则返回空串
+    /// 隔一下看两帧画面，画面还在动就返回提醒，否则返回空串；原生控制优先复用 HEVC 画面流
     pub(super) async fn motion_note(&self, g: &mut Inner) -> String {
+        let moving_msg = || {
+            ictl_l10n::tr!(
+                ";但画面中间是空的、还有东西在动(可能还在加载),要等结果用 iphone_wait_for 或稍后再截图",
+                "; but the middle of the screen is empty and something is still moving (perhaps still loading); to wait for a result use iphone_wait_for or take a screenshot later"
+            )
+            .into()
+        };
+        if self.native(g)
+            && let Some(feed) = g.session.tunnel.as_mut().and_then(Tunnel::open_hid).and_then(|h| h.screen_feed())
+            && let Some(moving) = feed_settle::motion_from_feed(&mut g.session.feed_decoder, feed).await
+        {
+            g.session.hid_used = Some(Instant::now());
+            return if moving { moving_msg() } else { String::new() };
+        }
         let mut thumbs = Vec::new();
         for i in 0..2 {
             if i > 0 {
@@ -264,7 +323,7 @@ impl Daemon {
         }
         let m = imaging::thumb_motion(&thumbs[0], &thumbs[1]);
         if (m.mean >= VISUAL_STILL || m.max_tile >= LOCAL_MOTION) && imaging::mostly_blank(&thumbs[1]) {
-            ictl_l10n::tr!(";但画面中间是空的、还有东西在动(可能还在加载),要等结果用 iphone_wait_for 或稍后再截图", "; but the middle of the screen is empty and something is still moving (perhaps still loading); to wait for a result use iphone_wait_for or take a screenshot later").into()
+            moving_msg()
         } else {
             String::new()
         }
@@ -313,8 +372,14 @@ impl Daemon {
         // 轮询时不等界面空闲：页面还在加载、播放动画时每次读树也只要约 0.2 秒
         w.begin_polling().await?;
         let r = async {
+            let mut view = w.view().await?;
+            let mut view_at = Instant::now();
             loop {
-                let tree = w.tree().await?;
+                if view_at.elapsed() >= Duration::from_secs(2) {
+                    view = w.view().await?;
+                    view_at = Instant::now();
+                }
+                let tree = w.tree_with_view(view).await?;
                 let why = match wait_match_matching(&tree, sel, &desc, disappeared, t0.elapsed()) {
                     Some(result) if !disappeared => return Ok(result),
                     // the lock screen lacks the text too: asked only when it would count as gone
@@ -540,9 +605,10 @@ pub(super) async fn poll_stable(
     max: Duration,
     seed: Option<Tree>,
 ) -> crate::error::Result<Polled> {
+    let view = w.view().await?;
     let first = match seed {
         Some(t) => t,
-        None => w.tree().await?,
+        None => w.tree_with_view(view).await?,
     };
     if first.elements.len() < VISUAL_SETTLE_BELOW {
         return Ok(Polled::FewElements(first));
@@ -567,7 +633,7 @@ pub(super) async fn poll_stable(
         }
         // 一次读树本身约 0.2 秒，两次之间不用再多等
         tokio::time::sleep(Duration::from_millis(30)).await;
-        let cur = w.tree().await?;
+        let cur = w.tree_with_view(view).await?;
         let same = cur.close_to(&prev, STILL_TOLERANCE);
         prev = cur;
         if same && !prev.loading {

@@ -13,6 +13,7 @@ impl<T: Transport> WdaClient<T> {
             lock_state_trusted: false,
             idle_baseline: None,
             idle_current: None,
+            idle_mode: IdleMode::Normal,
             fast_stream: false,
             unanswered: AtomicU32::new(0),
             snapshot_level: 0,
@@ -194,7 +195,7 @@ impl<T: Transport> WdaClient<T> {
                 self.call_or_abandon(method, &format!("/session/{sid}{path}"), body.clone(), timeout, abandon).await;
             match r {
                 Err(WdaError::Remote { kind, .. }) if attempt == 0 && kind == "invalid session id" => {
-                    self.session = None
+                    self.forget_session();
                 }
                 Err(e) if abandon.is_some() && e.no_answer() => {
                     self.forget_session();
@@ -218,6 +219,7 @@ impl<T: Transport> WdaClient<T> {
     pub(super) fn forget_session(&mut self) {
         self.session = None;
         self.idle_current = None;
+        self.idle_mode = IdleMode::Normal;
     }
 
     pub(super) async fn post(&mut self, path: &str, body: Value) -> Result<Value> {
@@ -249,6 +251,7 @@ impl<T: Transport> WdaClient<T> {
 
     pub async fn set_idle_settings(&mut self, s: IdleSettings) -> Result<()> {
         if self.idle_current == Some(s) {
+            self.idle_mode = IdleMode::Normal;
             return Ok(());
         }
         // not known if this fails
@@ -256,6 +259,7 @@ impl<T: Transport> WdaClient<T> {
         let body = json!({"settings": {"waitForIdleTimeout": s.wait_for_idle_timeout, "animationCoolOffTimeout": s.animation_cool_off_timeout}});
         self.post("/appium/settings", body).await?;
         self.idle_current = Some(s);
+        self.idle_mode = IdleMode::Normal;
         Ok(())
     }
 }

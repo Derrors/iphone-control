@@ -26,6 +26,9 @@ const PASTE_AFTER_ANSWER: Duration = Duration::from_millis(2500);
 /// is still there after a tap is tapped again
 const PROMPT_SHOWN: Duration = Duration::from_millis(800);
 
+/// Backoff between failed AX reads while waiting for a paste prompt or field update (avoids 100% CPU spin)
+const PASTE_POLL: Duration = Duration::from_millis(150);
+
 /// Home is answered no sooner than this after it was pressed: what it closes on the home screen animates meanwhile
 const HOME_ANIMATION: Duration = Duration::from_millis(600);
 
@@ -202,7 +205,21 @@ impl Daemon {
 
     /// A tap at a point through HID, the interface's rotation read first
     pub(crate) async fn native_tap(&self, g: &mut Inner, x: f64, y: f64) -> crate::error::Result<()> {
-        let rot = self.hid_touch_rotation(g).await.map_err(Error::preflight)?;
+        self.native_tap_with_rotation(g, x, y, None).await
+    }
+
+    /// Like [`Self::native_tap`], reusing an already-measured interface `rotation` to avoid a duplicate lockdown query.
+    pub(crate) async fn native_tap_with_rotation(
+        &self,
+        g: &mut Inner,
+        x: f64,
+        y: f64,
+        rotation: Option<Rotation>,
+    ) -> crate::error::Result<()> {
+        let rot = match rotation {
+            Some(r) => r,
+            None => self.hid_touch_rotation(g).await.map_err(Error::preflight)?,
+        };
         self.hid_do(g, move |h| {
             Box::pin(async move {
                 h.rotation = rot;
@@ -212,14 +229,18 @@ impl Daemon {
         .await
     }
 
-    pub(crate) async fn native_long_press(
+    pub(crate) async fn native_long_press_with_rotation(
         &self,
         g: &mut Inner,
         x: f64,
         y: f64,
         seconds: f64,
+        rotation: Option<Rotation>,
     ) -> crate::error::Result<()> {
-        let rot = self.hid_touch_rotation(g).await.map_err(Error::preflight)?;
+        let rot = match rotation {
+            Some(r) => r,
+            None => self.hid_touch_rotation(g).await.map_err(Error::preflight)?,
+        };
         self.hid_do(g, move |h| {
             Box::pin(async move {
                 h.rotation = rot;
@@ -423,30 +444,27 @@ impl Daemon {
             let mut renewed = false;
             let typed = loop {
                 let late = Instant::now() >= deadline;
-                // Before the prompt is answered, look at SpringBoard first: an app pasting into a web page waits
-                // and doesn't answer reads (they timed out, and the prompt was never reached). Once answered, skip
-                // the extra SpringBoard-only read because `ax_snapshot_with(..., true, ...)` right below reads both
-                // the app and SpringBoard's overlays in one pass and still checks `paste_allow(&tree)`.
-                let mut prompt = if answered.is_none() {
-                    match self.paste_prompt(g, before).await {
-                        Ok(p) => p,
-                        Err(e) => {
-                            if !self.unstick_ax_while_pasting(g, &mut renewed, &e).await && late {
-                                return Err(Error::readback(e));
-                            }
-                            continue;
+                // Check SpringBoard via lightweight `paste_prompt` on every iteration (even after `answered`):
+                // an app pasting into a web page waits for the prompt and hangs full AX reads, and if a prompt
+                // stayed up or reappeared after the first tap, catching it here avoids blocking `ax_snapshot_with`
+                // AND lets `ax_snapshot_with` below skip the redundant overlay walk (`overlays: false`).
+                let mut prompt = match self.paste_prompt(g, before).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        if !self.unstick_ax_while_pasting(g, &mut renewed, &e).await && late {
+                            return Err(Error::readback(e));
                         }
+                        tokio::time::sleep(PASTE_POLL).await;
+                        continue;
                     }
-                } else {
-                    None
                 };
                 if prompt.is_none() && answered.is_none() && pasted.elapsed() < PROMPT_GRACE && !late {
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    tokio::time::sleep(PASTE_POLL).await;
                     continue;
                 }
                 let mut screen = None;
                 if prompt.is_none() {
-                    match self.ax_snapshot_with(g, AX_WAIT, true, false).await {
+                    match self.ax_snapshot_with(g, AX_WAIT, false, false).await {
                         Ok(s) => {
                             let tree = self.snapshot_tree(g, &s).await.map_err(Error::readback)?;
                             prompt = paste_allow(&tree);
@@ -458,6 +476,7 @@ impl Daemon {
                             if !self.unstick_ax_while_pasting(g, &mut renewed, &e.to_string()).await && late {
                                 return Err(Error::readback(e));
                             }
+                            tokio::time::sleep(PASTE_POLL).await;
                             continue;
                         }
                     }

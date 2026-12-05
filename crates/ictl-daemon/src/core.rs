@@ -146,6 +146,8 @@ pub(crate) struct PerDevice {
     /// 原生控制：已确认只有极少无障碍元素（游戏、地图等）的前台非 SpringBoard 进程号与确认时间（按 [`PidCache::FOR`] 过期）；
     /// 后续判稳确认仍是这个进程且元素仍很少时跳过 300 毫秒二次复核，保留 App 与 SpringBoard 弹窗并直接进入画面判稳
     pub sparse_pid: Option<(Instant, i64)>,
+    /// Last confirmed unlocked time for short-TTL unlock check deduplication (cleared on lock/reconnect/error)
+    pub unlocked_at: Option<Instant>,
 }
 
 /// What a process of the phone is, by its number, for a while ([`PidCache::FOR`]). A number is given to another
@@ -293,6 +295,8 @@ pub(crate) struct SessionState {
     /// Of those, the pages in low-bandwidth mode ([`ictl_protocol::LOW_BANDWIDTH`]): while there are any, the HID
     /// session's video is capped at [`ictl_device::LOW_BANDWIDTH_BITRATE`]
     pub low_bandwidth_viewers: usize,
+    /// Short-idle keepalive `ffmpeg` thumbnail decoder bound to the current HID `ScreenFeed`
+    pub feed_decoder: Option<crate::tools::feed_settle::FeedDecoder>,
 }
 
 /// Short-lived screen/element caches invalidated on mutating actions or session teardown.
@@ -542,6 +546,7 @@ impl Daemon {
 /// 停掉 HID 会话（屏幕媒体流），隧道保留。媒体流不停的话手机一直以为「配对的电脑」在看屏幕：
 /// 灵动岛常驻图标、不会自动锁屏，本进程退出、拔插数据线都清不掉（iOS 27 真机）
 pub(crate) async fn close_hid(g: &mut Inner) -> bool {
+    g.session.feed_decoder = None;
     g.dev.touch_rotation = None;
     let contact = g.session.tunnel.as_ref().and_then(Tunnel::hid_contact);
     let was_open = g.session.tunnel.as_ref().is_some_and(Tunnel::hid_open);
@@ -603,6 +608,8 @@ pub(crate) fn take_lost_contact(g: &mut Inner, udid: &str) -> Option<(u16, u16)>
 /// Closes only the CoreDevice tunnel (stopping HID media first) without touching WDA session state or waking
 /// supervision. Prefer [`Daemon::drop_tunnel`] when WDA over Wi-Fi may be riding on the tunnel.
 pub(crate) async fn close_tunnel_only(g: &mut Inner) {
+    g.session.feed_decoder = None;
+    g.dev.unlocked_at = None;
     g.dev.touch_rotation = None;
     let contact = g.session.tunnel.as_ref().and_then(Tunnel::hid_contact);
     let confirmed = match g.session.tunnel.take() {
@@ -763,6 +770,7 @@ impl Daemon {
                 ax_used: None,
                 screen_viewers: 0,
                 low_bandwidth_viewers: 0,
+                feed_decoder: None,
             },
             cache: ReadCaches::default(),
             upkeep: UpkeepState {
@@ -978,6 +986,7 @@ impl Daemon {
         g.dev.display = None;
         g.dev.display_verified_at = None;
         g.dev.sparse_pid = None;
+        g.dev.unlocked_at = None;
         g.cache.clear();
         g.session.wda_misses.reset();
     }

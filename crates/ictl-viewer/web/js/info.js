@@ -3,6 +3,7 @@ function applyInfo(v) {
   S.login = v.login || null; S.readOnly = S.login?.role === 'view';
   document.documentElement.toggleAttribute('data-readonly', S.readOnly);
   if (S.readOnly) $('#readonly-note').textContent = `${tr('只读登录')}（${S.login.name}）${tr('：能看画面、设备状态和任务，不能操作手机，也不能开始、暂停或确认任务。')}`;
+  const prevVideo = S.video;
   S.video = v.video || null; S.deviceVideo = !!v.device_video;
   S.size = v.width > 0 && v.height > 0 ? { w: v.width, h: v.height } : null;
   frame.toggleAttribute('data-absent', v.state === 'Absent' && !udid && !v.handoff && !v.connection_issue);
@@ -31,7 +32,8 @@ function applyInfo(v) {
       T.warm = 0; V.noDevice = false; V.devRetries = 0; clearTimeout(V.devTimer); V.devTimer = 0;
     }
   }
-  const reconnect = feedId && (retryNative || (retryHost && !(S.deviceVideo && !V.noDevice)) || changed || routeChanged || S.display?.id !== display?.id);
+  const videoUpgraded = !prevVideo && !!S.video && !V.on && !V.off && !(S.deviceVideo && !V.noDevice);
+  const reconnect = feedId && (videoUpgraded || retryNative || (retryHost && !(S.deviceVideo && !V.noDevice)) || changed || routeChanged || S.display?.id !== display?.id);
   S.udid = udid; S.display = display;
   S.link = link; S.links = v.links || []; S.handoff = handoff; S.connectionIssue = v.connection_issue || '';
   if (changed) { renderManual(); syncSend(); }
@@ -74,6 +76,8 @@ function stageNote() {
       return esc(tr('正在准备设备（挂载开发者镜像、连接无障碍服务）…'));
     case 'NeedsUnlock': return esc(tr('设备重启后还没解锁过，在设备上手动解锁一次，画面就会出来。'));
     case 'NeedsAutomationPin': return esc(tr('设备重启后首次启用 UI 自动化，请在设备上输入锁屏密码。'));
+    case 'ClaimedElsewhere': return esc(d.state_text || (d.claimed_by ? `${name} ${tr('正由别的实例控制')}（${d.claimed_by}）` : tr('这台设备正由别的实例控制。')));
+    case 'NeedsSelection': return esc(d.state_text || tr('这台主机有命名实例，请从上方设备列表选定一台未占用的设备。'));
     default: return esc(tr('没有收到设备画面，3 秒后自动重试。'));
   }
 }

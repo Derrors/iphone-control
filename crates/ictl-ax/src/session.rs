@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use plist::Value;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 use tokio::sync::{mpsc, watch};
 
 use crate::archive::{self, Obj, ObjectRef, Param};
@@ -153,19 +153,68 @@ async fn send<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8]) -> Result<()> {
 }
 
 /// The reply a message that wants one gets: `hostAPIVersion` is answered, anything else acknowledged
-fn answer(frame: &Frame) -> Option<Vec<u8>> {
+fn answer(frame: &Frame, selector: Option<&str>) -> Option<Vec<u8>> {
     if !frame.expects_reply {
         return None;
     }
-    let value =
-        (frame.selector().as_deref() == Some("hostAPIVersion")).then(|| Value::Integer(HOST_API_VERSION.into()));
+    let value = (selector == Some("hostAPIVersion")).then(|| Value::Integer(HOST_API_VERSION.into()));
     Some(dtx::reply(frame, value))
+}
+
+struct PendingEntry<T> {
+    object: ObjectRef,
+    meta: T,
+}
+
+/// O(1) pending-request map keyed by `(pid, id)` with FIFO fallback when a response omits its object
+struct PendingMap<T> {
+    by_id: HashMap<(i64, u64), PendingEntry<T>>,
+    order: VecDeque<(i64, u64)>,
+}
+
+impl<T> PendingMap<T> {
+    fn new() -> Self {
+        Self { by_id: HashMap::new(), order: VecDeque::new() }
+    }
+
+    fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+
+    fn contains(&self, object: ObjectRef) -> bool {
+        self.by_id.contains_key(&(object.pid, object.id))
+    }
+
+    fn insert(&mut self, object: ObjectRef, meta: T) {
+        let key = (object.pid, object.id);
+        if self.by_id.insert(key, PendingEntry { object, meta }).is_none() {
+            self.order.push_back(key);
+        }
+    }
+
+    fn take(&mut self, object: Option<ObjectRef>) -> Option<PendingEntry<T>> {
+        if let Some(a) = object {
+            return self.by_id.remove(&(a.pid, a.id));
+        }
+        // Without an object on the response, match the oldest still waiting (answers come in order)
+        while let Some(key) = self.order.pop_front() {
+            if let Some(entry) = self.by_id.remove(&key) {
+                return Some(entry);
+            }
+        }
+        None
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
     /// Handshake on a fresh connection to the service, within `wait`
     pub async fn connect(stream: S, wait: Duration) -> Result<Self> {
-        let (mut reader, mut writer) = tokio::io::split(stream);
+        let (reader, mut writer) = tokio::io::split(stream);
+        let mut reader = BufReader::with_capacity(64 * 1024, reader);
         let capabilities = archive::encode_int_dict(&[
             ("com.apple.private.DTXBlockCompression", 0),
             ("com.apple.private.DTXConnection", 1),
@@ -175,7 +224,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         tokio::time::timeout(wait, async {
             loop {
                 let f = dtx::read_frame(&mut reader).await?;
-                if let Some(b) = answer(&f) {
+                let sel = f.expects_reply.then(|| f.selector()).flatten();
+                if let Some(b) = answer(&f, sel.as_deref()) {
                     send(&mut writer, &b).await?;
                 }
                 if f.identifier == 2 && f.conversation % 2 == 1 {
@@ -211,7 +261,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
 }
 
 async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
-    mut reader: ReadHalf<S>,
+    mut reader: BufReader<ReadHalf<S>>,
     writer: Arc<tokio::sync::Mutex<WriteHalf<S>>>,
     waiter: Waiter,
     pushes: watch::Sender<Option<Arc<PushedAt>>>,
@@ -226,8 +276,9 @@ async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 break;
             }
         };
+        let sel = f.selector();
         // a reply that can't be written in time: the link stopped, the session is done
-        if let Some(b) = answer(&f)
+        if let Some(b) = answer(&f, sel.as_deref())
             && !matches!(
                 tokio::time::timeout(WRITE_TIMEOUT, async { send(&mut *writer.lock().await, &b).await }).await,
                 Ok(Ok(()))
@@ -235,7 +286,7 @@ async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
         {
             break;
         }
-        if f.selector().as_deref() != Some("processDataFromRemoteDevice:") {
+        if sel.as_deref() != Some("processDataFromRemoteDevice:") {
             continue;
         }
         // an NSData holding the archived response
@@ -387,6 +438,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
     /// The attributes [`attr::WALK`] of several elements, asked for at once: by element, those answered (an element
     /// that failed, or gone meanwhile, is left out)
     pub async fn attributes_of(&self, objects: &[ObjectRef]) -> Result<HashMap<ObjectRef, Obj>> {
+        self.attributes_of_attrs(objects, &attr::WALK).await
+    }
+
+    async fn attributes_of_attrs(&self, objects: &[ObjectRef], walk_attrs: &[i64]) -> Result<HashMap<ObjectRef, Obj>> {
         if self.is_closed() {
             return Err(AxError::Closed);
         }
@@ -398,32 +453,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         let (mut rx, flight) = self.start()?;
         let mut closed = self.closed.clone();
         let r = async {
-            let list = Param::Ints(attr::WALK.to_vec());
-            let write = async {
-                let mut w = self.writer.lock().await;
-                for o in objects {
-                    let req = archive::encode_request(
-                        request::ATTRIBUTES,
-                        0,
-                        Some(*o),
-                        &[("attributes", list.clone())],
-                        CLIENT_TYPE,
-                    );
-                    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                    let msg = dtx::invocation(id, "processDataFromHost:", vec![archive::encode_data(&req)], false);
-                    w.write_all(&msg).await?;
+            let params = [("attributes", Param::Ints(walk_attrs.to_vec()))];
+            let mut pending: PendingMap<()> = PendingMap::new();
+            let mut buf = Vec::with_capacity(objects.len() * 384);
+            for &o in objects {
+                if pending.contains(o) {
+                    continue;
                 }
-                w.flush().await?;
-                Ok::<_, AxError>(())
-            };
-            let many = WRITE_TIMEOUT + Duration::from_millis(5) * objects.len() as u32;
-            match tokio::time::timeout(many, write).await {
+                let req = archive::encode_request(request::ATTRIBUTES, 0, Some(o), &params, CLIENT_TYPE);
+                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                buf.extend_from_slice(&dtx::invocation(
+                    id,
+                    "processDataFromHost:",
+                    vec![archive::encode_data(&req)],
+                    false,
+                ));
+                pending.insert(o, ());
+            }
+            let count = pending.len() as u32;
+            let many = WRITE_TIMEOUT + Duration::from_millis(5) * count;
+            match tokio::time::timeout(many, async { send(&mut *self.writer.lock().await, &buf).await }).await {
                 Ok(r) => r?,
                 Err(_) => return Err(write_stalled()),
             }
-            let mut pending: Vec<ObjectRef> = objects.to_vec();
-            let deadline =
-                tokio::time::Instant::now() + REQUEST_TIMEOUT + Duration::from_millis(20) * objects.len() as u32;
+            let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT + Duration::from_millis(20) * count;
             while !pending.is_empty() {
                 let r = tokio::select! {
                     r = tokio::time::timeout_at(deadline, rx.recv()) => match r {
@@ -436,15 +489,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                 if r.request_type != request::ATTRIBUTES {
                     continue;
                 }
-                // the element it answers for; without one, the oldest still waiting (answers come in order)
-                let at = match r.object {
-                    Some(a) => pending.iter().position(|o| (o.pid, o.id) == (a.pid, a.id)),
-                    None => Some(0),
-                };
-                let Some(at) = at else { continue };
-                let o = pending.remove(at);
+                let Some(entry) = pending.take(r.object) else { continue };
                 if r.error == 0 {
-                    out.insert(o, r.result);
+                    out.insert(entry.object, r.result);
                 }
             }
             Ok(Ok(()))
@@ -478,7 +525,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
     }
 
     /// `root` and the elements under it, depth first in reading order, each with [`attr::WALK`]: at most `limit` of
-    /// them, within `budget`. Each level's elements are asked for at once ([`Self::attributes_of`]). Elements with
+    /// them, within `budget`. Requests are pipelined with a sliding window of up to `BATCH` in flight. Elements with
     /// any of the traits `prune` are listed, but not walked into. Also says whether the walk got to the end.
     ///
     /// This is how the screen is read: the phone pushes a tree by itself only when the frontmost app changes (and on
@@ -503,59 +550,158 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         budget: Duration,
         prune: u64,
     ) -> Result<(Vec<Element>, Option<WalkCutoff>)> {
-        let deadline = Instant::now() + budget;
-        let mut attrs: HashMap<ObjectRef, Obj> = HashMap::new();
-        let mut seen = HashSet::from([(root.pid, root.id)]);
-        let mut frontier = VecDeque::from([(root, 0, None)]);
-        let mut missing = Vec::new();
-        let mut cutoff = None;
-        while !frontier.is_empty() {
-            if attrs.len() >= limit {
-                cutoff = Some(WalkCutoff::ElementLimit);
-                break;
-            }
-            if Instant::now() >= deadline {
-                cutoff = Some(WalkCutoff::Timeout);
-                break;
-            }
-            let n = frontier.len().min(BATCH).min(limit - attrs.len());
-            let chunk: Vec<_> = frontier.drain(..n).collect();
-            let objects: Vec<ObjectRef> = chunk.iter().map(|(o, _, _)| *o).collect();
-            let got = self.attributes_of(&objects).await?;
-            for (o, depth, parent) in chunk {
-                let Some(a) = got.get(&o) else {
-                    if let Some(parent) = parent {
-                        missing.push((parent, o));
-                    } else {
-                        cutoff.get_or_insert(WalkCutoff::Unreadable);
-                    }
-                    continue;
-                };
-                let (e, kids) = tree::element(Some(o), a, None, depth);
-                if depth > 0 && e.traits & prune != 0 {
-                    continue;
-                }
-                if depth >= 40 {
-                    if !kids.is_empty() {
-                        cutoff.get_or_insert(WalkCutoff::DepthLimit);
-                    }
-                    continue;
-                }
-                for k in kids {
-                    if seen.insert((k.pid, k.id)) {
-                        frontier.push_back((k, depth + 1, Some(o)));
-                    }
-                }
-            }
-            attrs.extend(got);
+        self.walk_report_attrs(root, limit, budget, prune, &attr::WALK).await
+    }
+
+    async fn walk_report_attrs(
+        &self,
+        root: ObjectRef,
+        limit: usize,
+        budget: Duration,
+        prune: u64,
+        walk_attrs: &[i64],
+    ) -> Result<(Vec<Element>, Option<WalkCutoff>)> {
+        if self.is_closed() {
+            return Err(AxError::Closed);
         }
+        if limit == 0 {
+            return Ok((Vec::new(), Some(WalkCutoff::ElementLimit)));
+        }
+        let deadline = Instant::now() + budget;
+        let mut parsed: HashMap<(i64, u64), (Element, Vec<ObjectRef>)> = HashMap::new();
+        let mut seen = HashSet::from([(root.pid, root.id)]);
+        let mut frontier: VecDeque<(ObjectRef, usize, Option<ObjectRef>)> = VecDeque::from([(root, 0, None)]);
+        let mut missing: Vec<(ObjectRef, ObjectRef)> = Vec::new();
+        let mut cutoff = None;
+
+        {
+            let _one = self.requests.lock().await;
+            let (mut rx, flight) = self.start()?;
+            let mut closed = self.closed.clone();
+            let params = [("attributes", Param::Ints(walk_attrs.to_vec()))];
+            let mut pending: PendingMap<(usize, Option<ObjectRef>)> = PendingMap::new();
+            let mut write_buf = Vec::new();
+            let mut stop_dispatch = false;
+
+            let walk_res: Result<Result<()>> = async {
+                loop {
+                    if !stop_dispatch && !frontier.is_empty() {
+                        if parsed.len() >= limit {
+                            cutoff = Some(WalkCutoff::ElementLimit);
+                            stop_dispatch = true;
+                        } else if Instant::now() >= deadline {
+                            cutoff = Some(WalkCutoff::Timeout);
+                            stop_dispatch = true;
+                        } else {
+                            let avail_window = BATCH.saturating_sub(pending.len());
+                            let avail_limit = limit.saturating_sub(parsed.len() + pending.len());
+                            let to_send = frontier.len().min(avail_window).min(avail_limit);
+                            if to_send > 0 {
+                                write_buf.clear();
+                                for _ in 0..to_send {
+                                    let Some((o, depth, parent)) = frontier.pop_front() else { break };
+                                    let req =
+                                        archive::encode_request(request::ATTRIBUTES, 0, Some(o), &params, CLIENT_TYPE);
+                                    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                                    write_buf.extend_from_slice(&dtx::invocation(
+                                        id,
+                                        "processDataFromHost:",
+                                        vec![archive::encode_data(&req)],
+                                        false,
+                                    ));
+                                    pending.insert(o, (depth, parent));
+                                }
+                                let write_wait = WRITE_TIMEOUT + Duration::from_millis(5) * to_send as u32;
+                                match tokio::time::timeout(write_wait, async {
+                                    send(&mut *self.writer.lock().await, &write_buf).await
+                                })
+                                .await
+                                {
+                                    Ok(r) => r?,
+                                    Err(_) => return Err(write_stalled()),
+                                }
+                            }
+                        }
+                    }
+
+                    if pending.is_empty() {
+                        break;
+                    }
+
+                    let recv_wait = REQUEST_TIMEOUT + Duration::from_millis(20) * pending.len() as u32;
+                    let recv_deadline = tokio::time::Instant::now() + recv_wait;
+                    let first = tokio::select! {
+                        r = tokio::time::timeout_at(recv_deadline, rx.recv()) => match r {
+                            Ok(Some(r)) => r,
+                            Ok(None) => return Err(AxError::Closed),
+                            Err(_) => return Ok(Err(AxError::Timeout("attributes"))),
+                        },
+                        _ = closed.wait_for(|c| *c) => return Err(AxError::Closed),
+                    };
+
+                    let mut process = |r: Response| -> bool {
+                        if r.request_type != request::ATTRIBUTES {
+                            return pending.is_empty();
+                        }
+                        let Some(entry) = pending.take(r.object) else { return pending.is_empty() };
+                        let (o, (depth, parent)) = (entry.object, entry.meta);
+                        if r.error != 0 {
+                            if let Some(parent) = parent {
+                                missing.push((parent, o));
+                            } else {
+                                cutoff.get_or_insert(WalkCutoff::Unreadable);
+                            }
+                            return pending.is_empty();
+                        }
+                        let (e, kids) = tree::element(Some(o), &r.result, None, depth);
+                        let pruned = depth > 0 && e.traits & prune != 0;
+                        if !pruned {
+                            if depth >= 40 {
+                                if !kids.is_empty() {
+                                    cutoff.get_or_insert(WalkCutoff::DepthLimit);
+                                }
+                            } else {
+                                for k in &kids {
+                                    if seen.insert((k.pid, k.id)) {
+                                        frontier.push_back((*k, depth + 1, Some(o)));
+                                    }
+                                }
+                            }
+                        }
+                        parsed.insert((o.pid, o.id), (e, kids));
+                        pending.is_empty()
+                    };
+
+                    let mut done = process(first);
+                    // Drain any already-received replies so newly discovered children flush together
+                    while !done {
+                        match rx.try_recv() {
+                            Ok(r) => done = process(r),
+                            Err(_) => break,
+                        }
+                    }
+                }
+                Ok(Ok(()))
+            }
+            .await;
+
+            match walk_res {
+                Ok(Ok(())) => flight.done(),
+                Ok(Err(e)) => {
+                    flight.done();
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
         // An attribute error alone cannot distinguish a removed child from an unreadable live one.
         // Re-read each affected parent once, only when the rest of the walk completed within budget.
         if cutoff.is_none() && !missing.is_empty() {
             if Instant::now() < deadline {
                 let parents: HashSet<_> = missing.iter().map(|(parent, _)| *parent).collect();
                 let parents: Vec<_> = parents.into_iter().collect();
-                let fresh = self.attributes_of(&parents).await?;
+                let fresh = self.attributes_of_attrs(&parents, walk_attrs).await?;
                 let all_gone = missing.iter().all(|(parent, child)| {
                     fresh.get(parent).is_some_and(|a| {
                         let (_, kids) = tree::element(Some(*parent), a, None, 0);
@@ -569,7 +715,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                 cutoff = Some(WalkCutoff::Timeout);
             }
         }
-        Ok((tree::assemble(root, &attrs), cutoff))
+        Ok((tree::assemble_parsed(root, parsed), cutoff))
     }
 
     /// The elements under `root` as [`Self::walk`] reads them, without the root: the `parent` indexes point into the
@@ -593,7 +739,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         budget: Duration,
         prune: u64,
     ) -> Result<(Vec<Element>, Option<WalkCutoff>)> {
-        let (mut els, cutoff) = self.walk_report(root, limit + 1, budget, prune).await?;
+        let (mut els, cutoff) = self.walk_report_attrs(root, limit + 1, budget, prune, &attr::OVERLAY).await?;
         if !els.is_empty() {
             els.remove(0);
         }
@@ -688,5 +834,152 @@ mod tests {
         });
         assert!(matches!(r, Err(AxError::Closed)), "{r:?}");
         assert!(t0.elapsed() < REQUEST_TIMEOUT, "{:?}", t0.elapsed());
+    }
+
+    /// A mock phone backed by a tree map `(pid, id) -> (label, children)` with optional error/response-ordering/attr
+    /// recording hooks for testing pipelined walks end-to-end over real DTX framing
+    async fn tree_phone<F>(mut handler: F) -> Session<tokio::io::DuplexStream>
+    where
+        F: FnMut(ObjectRef, Vec<i64>) -> Vec<Vec<u8>> + Send + 'static,
+    {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 100u32;
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        let Some(Obj::Data(inner)) = f.first_arg() else { continue };
+                        let Ok(req) = archive::decode(&inner) else { continue };
+                        if req.field("requestType").and_then(Obj::as_int) != Some(request::ATTRIBUTES as i128) {
+                            continue;
+                        }
+                        let Some(obj) = req.field("translation").and_then(tree::object_ref) else { continue };
+                        let attrs = req
+                            .field("parameters")
+                            .and_then(|p| match p {
+                                Obj::Dict(d) => {
+                                    d.iter().find(|(k, _)| k.as_str() == Some("attributes")).map(|(_, v)| v)
+                                }
+                                _ => None,
+                            })
+                            .and_then(Obj::as_array)
+                            .map(|a| a.iter().filter_map(Obj::as_int).map(|i| i as i64).collect())
+                            .unwrap_or_default();
+                        for resp in handler(obj, attrs) {
+                            let id = next_id;
+                            next_id += 1;
+                            let msg = dtx::invocation(
+                                id,
+                                "processDataFromRemoteDevice:",
+                                vec![archive::encode_data(&resp)],
+                                false,
+                            );
+                            if send(&mut w, &msg).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        Session::connect(ours, Duration::from_secs(2)).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn pipelined_walk_handles_out_of_order_replies_and_element_limit() {
+        let obj = |id, is_app| ObjectRef { pid: 42, id, is_app };
+        // Build a 3-level tree: root(1) -> [2, 3]; 2 -> [4, 5]; 3 -> [6]
+        let mut deferred: Option<Vec<u8>> = None;
+        let seen_attrs: Arc<Mutex<Vec<usize>>> = Arc::default();
+        let seen_attrs_phone = seen_attrs.clone();
+        let s = tree_phone(move |o, attrs| {
+            seen_attrs_phone.lock().unwrap().push(attrs.len());
+            match o.id {
+                1 => vec![archive::encode_attr_response(o, 0, Some("root"), &[obj(2, false), obj(3, false)])],
+                // Hold reply for 2 until 3 arrives, then flush 3 before 2 (out-of-order!)
+                2 => {
+                    deferred = Some(archive::encode_attr_response(o, 0, Some("n2"), &[obj(4, false), obj(5, false)]));
+                    Vec::new()
+                }
+                3 => {
+                    let mut out = vec![archive::encode_attr_response(o, 0, Some("n3"), &[obj(6, false)])];
+                    if let Some(d) = deferred.take() {
+                        out.push(d);
+                    }
+                    out
+                }
+                4 => vec![archive::encode_attr_response(o, 0, Some("n4"), &[])],
+                5 => vec![archive::encode_attr_response(o, 0, Some("n5"), &[])],
+                6 => vec![archive::encode_attr_response(o, 0, Some("n6"), &[])],
+                _ => vec![archive::encode_attr_response(o, -25212, None, &[])],
+            }
+        })
+        .await;
+
+        let (els, cutoff) = s.walk_report(obj(1, true), 100, Duration::from_secs(2), 0).await.unwrap();
+        assert_eq!(cutoff, None);
+        let labels: Vec<&str> = els.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["root", "n2", "n4", "n5", "n3", "n6"]);
+        assert!(seen_attrs.lock().unwrap().iter().all(|&n| n == attr::WALK.len()));
+
+        // Element limit cuts off cleanly without leaving stray responses on the stream
+        let (limited, cutoff) = s.walk_report(obj(1, true), 3, Duration::from_secs(2), 0).await.unwrap();
+        assert_eq!(cutoff, Some(WalkCutoff::ElementLimit));
+        assert_eq!(limited.len(), 3);
+
+        // walk_children_report uses the leaner OVERLAY attribute set and drops the root
+        seen_attrs.lock().unwrap().clear();
+        let (kids, cutoff) = s.walk_children_report(obj(1, true), 100, Duration::from_secs(2), 0).await.unwrap();
+        assert_eq!(cutoff, None);
+        let labels: Vec<&str> = kids.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["n2", "n4", "n5", "n3", "n6"]);
+        assert_eq!(kids[0].parent, None);
+        assert_eq!(kids[1].parent, Some(0));
+        assert!(seen_attrs.lock().unwrap().iter().all(|&n| n == attr::OVERLAY.len()));
+    }
+
+    #[tokio::test]
+    async fn pipelined_walk_reports_depth_limit_and_rechecks_missing_children() {
+        let obj = |id| ObjectRef { pid: 7, id, is_app: id == 1 };
+        // Chain of 43 elements (depth 0..42) exceeds the depth 40 cap
+        let deep = tree_phone(move |o, _| {
+            let kids = if o.id < 43 { vec![obj(o.id + 1)] } else { Vec::new() };
+            vec![archive::encode_attr_response(o, 0, Some(&format!("d{}", o.id)), &kids)]
+        })
+        .await;
+        let (els, cutoff) = deep.walk_report(obj(1), 100, Duration::from_secs(2), 0).await.unwrap();
+        assert_eq!(cutoff, Some(WalkCutoff::DepthLimit));
+        assert_eq!(els.len(), 41);
+
+        // Missing child that disappears on parent re-read -> complete walk (cutoff == None)
+        let mut root_reads = 0usize;
+        let transient = tree_phone(move |o, _| match o.id {
+            1 => {
+                root_reads += 1;
+                let kids = if root_reads == 1 { vec![obj(2), obj(3)] } else { vec![obj(2)] };
+                vec![archive::encode_attr_response(o, 0, Some("root"), &kids)]
+            }
+            2 => vec![archive::encode_attr_response(o, 0, Some("alive"), &[])],
+            _ => vec![archive::encode_attr_response(o, -25212, None, &[])],
+        })
+        .await;
+        let (els, cutoff) = transient.walk_report(obj(1), 100, Duration::from_secs(2), 0).await.unwrap();
+        assert_eq!(cutoff, None);
+        assert_eq!(els.len(), 2);
+
+        // Missing child still listed on parent re-read -> WalkCutoff::Unreadable
+        let unreadable = tree_phone(move |o, _| match o.id {
+            1 => vec![archive::encode_attr_response(o, 0, Some("root"), &[obj(2), obj(3)])],
+            2 => vec![archive::encode_attr_response(o, 0, Some("alive"), &[])],
+            _ => vec![archive::encode_attr_response(o, -25212, None, &[])],
+        })
+        .await;
+        let (_, cutoff) = unreadable.walk_report(obj(1), 100, Duration::from_secs(2), 0).await.unwrap();
+        assert_eq!(cutoff, Some(WalkCutoff::Unreadable));
     }
 }

@@ -2002,6 +2002,7 @@ dependencies = [
  "ictl-webinspector",
  "image",
  "libc",
+ "png",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
@@ -2160,9 +2161,11 @@ name = "ictl-video"
 version = "0.3.8"
 dependencies = [
  "anyhow",
+ "ictl-fs",
  "ictl-l10n",
  "ictl-protocol",
  "libc",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

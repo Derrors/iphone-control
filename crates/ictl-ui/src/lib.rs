@@ -63,6 +63,10 @@ pub struct Node {
 pub struct Source {
     pub roots: Vec<Node>,
     pub incomplete: bool,
+    /// Root Application `processId` when reported by WDA `/source` XML
+    pub app_pid: Option<i64>,
+    /// Root Application `bundleId` when reported by WDA `/source` XML
+    pub app_bundle: Option<String>,
 }
 
 /// 屏幕坐标下的矩形（点）
@@ -191,8 +195,10 @@ pub struct Tree {
     pub incomplete_reason: Option<IncompleteReason>,
     /// Oriented screen dimensions in points when this tree was parsed
     pub screen: Option<ScreenSize>,
-    /// Foreground application PID when read natively via `remoteAXService`
+    /// Foreground application PID when read natively via `remoteAXService` or from WDA `/source` XML
     pub app_pid: Option<i64>,
+    /// Foreground application bundle identifier when reported by WDA `/source` XML
+    pub app_bundle: Option<String>,
 }
 
 /// 按名字点击时实际点哪里

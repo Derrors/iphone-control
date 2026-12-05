@@ -516,9 +516,9 @@ function renderManual() {
   $$('[data-key]').forEach(b => { b.disabled = deviceUnavailable; });
   typeEl.disabled = deviceUnavailable; $('#type-btn').disabled = deviceUnavailable; $('#type-submit').disabled = deviceUnavailable;
   $('#url').disabled = deviceUnavailable; $('#url-btn').disabled = deviceUnavailable;
-  deviceEl.disabled = lock || S.switching || !S.devices.length || !!S.devicesFixed;
+  deviceEl.disabled = lock || S.switching || !S.devices.length || !!S.devicesFixed || !!S.noSwitch;
   pickerSync.device();
-  $$('#nav-devices button').forEach(row => { row.disabled = lock || S.switching || !!S.devicesFixed; });
+  $$('#nav-devices button').forEach(row => { row.disabled = lock || S.switching || !!S.devicesFixed || !!S.noSwitch || row.dataset?.elsewhere === '1'; });
   const t = activeTask();
   $('#vt-agent-label').textContent = t ? `AI · ${{ running: tr('执行中'), waiting: tr('待确认'), paused: tr('已暂停'), takeover: tr('接管中') }[t.status] ?? taskStatus(t.status).label}` : tr('AI 助手');
 }

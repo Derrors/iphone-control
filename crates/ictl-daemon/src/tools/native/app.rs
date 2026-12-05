@@ -1,7 +1,6 @@
 //! Native app lifecycle (launch, terminate) and URL scheme resolution.
 
 use super::super::*;
-use super::AX_WAIT;
 
 /// How long an app may take to come to the front
 const LAUNCH_WAIT: Duration = Duration::from_secs(8);
@@ -23,19 +22,37 @@ impl Daemon {
         let t0 = Instant::now();
         self.ensure_tunnel(g, &device).await?.launch_foreground(bundle_id, url).await?;
         loop {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            let (src, size, pid) = self.ax_read(g, AX_WAIT).await?;
-            let tree = Tree::of(&src, size);
-            if let Some(a) = tree.alert().filter(|a| !a.label.is_empty()) {
-                return Ok(ictl_wda::Launch::Blocked(a.label.clone()));
-            }
-            if self.bundle_of_pid(g, pid).await.is_ok_and(|b| b == bundle_id) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            // Poll foreground PID with a single-RTT FRONTMOST_APP request instead of a full 400+ element tree walk.
+            let pid = self.native_frontmost_pid(g).await?;
+            let front = self.bundle_of_pid(g, pid).await.ok();
+            if front.as_deref() == Some(bundle_id) {
                 if let Some(left) = LAUNCH_SETTLE.checked_sub(t0.elapsed()) {
                     tokio::time::sleep(left).await;
                 }
+                if let Ok((_, Some(alert))) = self.native_alert(g).await {
+                    return Ok(ictl_wda::Launch::Blocked(alert));
+                }
                 return Ok(ictl_wda::Launch::Foreground);
             }
+            if front.as_deref() == Some(ictl_wda::client::PRIVACY_SHEET) {
+                return Ok(ictl_wda::Launch::Blocked(
+                    ictl_l10n::tr!(
+                        "第一次打开时的隐私说明页(点「继续」或「接受并继续」后才进入 App)",
+                        "the privacy notice shown on first launch (tap Continue or Accept & Continue to get into the app)"
+                    )
+                    .into(),
+                ));
+            }
+            if t0.elapsed() >= Duration::from_secs(1)
+                && let Ok((_, Some(alert))) = self.native_alert(g).await
+            {
+                return Ok(ictl_wda::Launch::Blocked(alert));
+            }
             if t0.elapsed() >= LAUNCH_WAIT {
+                if let Ok((_, Some(alert))) = self.native_alert(g).await {
+                    return Ok(ictl_wda::Launch::Blocked(alert));
+                }
                 return Ok(ictl_wda::Launch::Slow);
             }
         }

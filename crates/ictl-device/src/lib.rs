@@ -13,7 +13,6 @@
 
 pub mod apps;
 pub mod ax;
-mod coredevice;
 pub mod ddi;
 pub mod discovery;
 mod endpoint;
@@ -21,7 +20,6 @@ pub mod hid;
 mod kept;
 mod media;
 mod models;
-pub mod oslog;
 mod pasteboard;
 mod watch;
 
@@ -33,7 +31,7 @@ use std::time::Duration;
 use idevice::{
     IdeviceError, IdeviceService, RsdService,
     amfi::AmfiClient,
-    core_device::{ImageFormat, ScreenCaptureServiceClient},
+    core_device::{AppServiceClient, ImageFormat, ScreenCaptureServiceClient},
     core_device_proxy::CoreDeviceProxy,
     crashreportcopymobile::CrashReportCopyMobileClient,
     cryptexd::{Cryptex1Assets, install_ddi, installed_ddi},
@@ -41,6 +39,7 @@ use idevice::{
     lockdown::LockdownClient,
     misagent::MisagentClient,
     mobile_image_mounter::ImageMounter,
+    os_trace_relay::{OsTraceRelayClient, OsTraceRelayReceiver, stream_flags},
     provider::{IdeviceProvider, UsbmuxdProvider},
     rsd::RsdHandshake,
     springboardservices::InterfaceOrientation,
@@ -57,7 +56,7 @@ pub use media::{FULL_BITRATE, LOW_BANDWIDTH_BITRATE, ScreenFeed, ScreenFrame, he
 pub use watch::{MuxEvent, UsbEvent, watch_devices, watch_devices_at, watch_endpoints, watch_endpoints_at};
 
 /// A running log stream from the phone; see [`Device::log_stream`]
-pub struct LogStream(oslog::OsLogStream);
+pub struct LogStream(OsTraceRelayReceiver);
 
 /// One line of the phone's unified log
 #[derive(Debug, Clone)]
@@ -87,13 +86,13 @@ impl LogStream {
             pid: e.pid,
             process: e.filename,
             level: match e.level {
-                1 => LogLevel::Info,
-                2 => LogLevel::Debug,
-                0x10 => LogLevel::Error,
-                0x11 => LogLevel::Fault,
-                _ => LogLevel::Notice,
+                idevice::os_trace_relay::LogLevel::Info => LogLevel::Info,
+                idevice::os_trace_relay::LogLevel::Debug => LogLevel::Debug,
+                idevice::os_trace_relay::LogLevel::Error => LogLevel::Error,
+                idevice::os_trace_relay::LogLevel::Fault => LogLevel::Fault,
+                idevice::os_trace_relay::LogLevel::Notice => LogLevel::Notice,
             },
-            subsystem: e.subsystem.map(|(s, c)| format!("{s}:{c}")),
+            subsystem: e.label.map(|l| format!("{}:{}", l.subsystem, l.category)),
             message: e.message,
         })
     }
@@ -147,9 +146,6 @@ pub enum DeviceError {
     LaunchRefused(i64),
 }
 
-/// 同一时间只装一个包，见 [`Device::install`]
-static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 /// usbmuxd、lockdown 这类一问一答的查询的时限。idevice 读应答没有超时，对方接了连接不应答会一直等
 const QUERY: Duration = Duration::from_secs(15);
 
@@ -173,30 +169,9 @@ impl From<IdeviceError> for DeviceError {
             IdeviceError::PairingDialogResponsePending => Self::PairingPending,
             IdeviceError::UserDeniedPairing => Self::PairingDenied,
             IdeviceError::DeveloperModeNotEnabled => Self::DeveloperModeOff,
-            other => {
-                let s = other.to_string();
-                Self::Idevice(device_error_text(&s).unwrap_or(s))
-            }
+            other => Self::Idevice(other.to_string()),
         }
     }
-}
-
-/// What a CoreDevice error says, out of the archive it comes in: idevice gives the error dictionary as text, with
-/// `userInfoWithNSSecureCoding` as the bytes of an NSKeyedArchive holding `NSLocalizedDescription` («The process
-/// identifier of the launched application could not be determined. It may have already terminated.»). None when
-/// there is none
-fn device_error_text(s: &str) -> Option<String> {
-    let start = s.find("userInfoWithNSSecureCoding")?;
-    let rest = &s[start..];
-    let open = rest.find("Data([")? + "Data([".len();
-    let close = rest[open..].find("])")? + open;
-    let bytes: Vec<u8> =
-        rest[open..close].split(',').map(|n| n.trim().parse::<u8>()).collect::<std::result::Result<_, _>>().ok()?;
-    let v = plist::Value::from_reader(std::io::Cursor::new(bytes)).ok()?;
-    let objects = v.as_dictionary()?.get("$objects")?.as_array()?;
-    // the archive's strings: keys and class names have no spaces, a sentence does
-    let text: Vec<&str> = objects.iter().filter_map(|o| o.as_string()).filter(|t| t.contains(' ')).collect();
-    (!text.is_empty()).then(|| text.join(" "))
 }
 
 pub type Result<T> = std::result::Result<T, DeviceError>;
@@ -682,11 +657,8 @@ impl Device {
         })
     }
 
-    /// 上传并安装 .ipa 或 .app 目录
+    /// 上传并安装 .ipa 或 .app 目录（idevice 每次上传到唯一的 PublicStaging 文件名，支持并发安装）
     pub async fn install(&self, package: &Path) -> Result<()> {
-        // idevice 把每个 .ipa 都上传到手机上同一个文件（PublicStaging/idevice.ipa）：同时装两个会互相覆盖
-        // （重签和 iphone_install_app 撞上、两个会话同时安装）。排队等的时间不算进下面的时限
-        let _one_at_a_time = INSTALLING.lock().await;
         // 含上传几十 MB 的包，USB 2 上也就一两分钟
         let timeout = Duration::from_secs(if self.link == Link::Wifi { 1200 } else { 600 });
         limit(ictl_l10n::text!("安装", "install"), timeout, async {
@@ -739,19 +711,16 @@ impl Device {
         .await
     }
 
-    /// Starts the phone's unified log stream (os_trace_relay), every process, without debug messages.
-    /// Asking for debug messages (what idevice's `start_trace` does) makes every process on the phone produce them:
-    /// about 650 lines a second instead of about 80 on an idle iPhone 15 Pro Max (iOS 27.0.1), and gestures got
-    /// slower and some failed while the stream ran. Most info messages go with them, but some processes still send
-    /// Info entries (MobileTimer on iOS 27.2.1); callers that promise default, Error and Fault only drop those.
-    /// Only what is logged from now on: the historical entries (what idevice asks for too) came first, and readers
-    /// took them for new: the WDA runner a past "Enabling Automation Mode" for a passcode prompt now, `app_logs`
-    /// old lines stamped with the time they arrived
+    /// Starts the phone's unified log stream (`os_trace_relay`), every process, live only without debug messages
+    /// (`stream_flags::LIVE`). Asking for debug messages makes every process on the phone emit them (~650 lines/s
+    /// instead of ~80 on an idle iPhone) and visibly slows gestures; asking for historical entries replays past lines
+    /// as if they just happened.
     pub async fn log_stream(&self) -> Result<LogStream> {
-        let flags = oslog::flags::LIVE;
-        let inner =
-            limit(ictl_l10n::text!("打开日志流", "open the log stream"), QUERY, oslog::start(&*self.provider, flags))
-                .await?;
+        let inner = limit(ictl_l10n::text!("打开日志流", "open the log stream"), QUERY, async {
+            let client = OsTraceRelayClient::connect(&*self.provider).await?;
+            Ok(client.start_trace_with_flags(None, 65_535, stream_flags::LIVE).await?)
+        })
+        .await?;
         Ok(LogStream(inner))
     }
 }
@@ -1096,9 +1065,30 @@ impl Tunnel {
         .await
     }
 
+    /// Launches an app in front (a running one comes to the front without restarting), with `url` for it to open;
+    /// returns its process. SpringBoard refuses while the phone is locked
+    pub async fn launch_foreground(&mut self, bundle_id: &str, url: Option<&str>) -> Result<u64> {
+        limit(ictl_l10n::text!("启动 App", "launch the app"), Duration::from_secs(30), async {
+            let mut c = AppServiceClient::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
+            let resp =
+                c.launch_application_with_payload_url(bundle_id, &[], false, false, None, None, None, url).await?;
+            Ok(u64::from(resp.pid))
+        })
+        .await
+    }
+
+    /// Sends `pid` a signal (9 ends it) through CoreDevice AppService
+    pub async fn signal(&mut self, pid: u64, signal: u32) -> Result<()> {
+        limit(ictl_l10n::text!("结束进程", "end a process"), Duration::from_secs(20), async {
+            let mut c = AppServiceClient::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
+            c.send_signal(pid as u32, signal).await?;
+            Ok(())
+        })
+        .await
+    }
+
     /// 手机上正在运行的进程：（进程号，可执行文件路径）
     pub async fn processes(&mut self) -> Result<Vec<(u64, String)>> {
-        use idevice::core_device::AppServiceClient;
         limit(ictl_l10n::text!("列出进程", "list processes"), Duration::from_secs(20), async {
             let mut c = AppServiceClient::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
             Ok(c.list_processes()
@@ -1269,28 +1259,51 @@ mod tests {
         assert!(!ioreg_has_ios_device(without));
     }
 
+    /// Neither debug messages (they slow the phone) nor the past (it was read as new)
+    #[test]
+    fn the_stream_is_live_only() {
+        use idevice::os_trace_relay::stream_flags::*;
+        assert_eq!(LIVE & (DEBUG | HISTORICAL), 0);
+        assert_eq!(LIVE, PAYLOAD | CALLSTACK);
+    }
+
     #[test]
     fn a_coredevice_error_says_what_it_says() {
-        let mut d = plist::Dictionary::new();
-        d.insert("$version".into(), 100000u64.into());
-        d.insert("$archiver".into(), "NSKeyedArchiver".into());
-        d.insert(
+        let mut dict_class = plist::Dictionary::new();
+        dict_class.insert("$classname".into(), "NSDictionary".into());
+        let mut ui = plist::Dictionary::new();
+        ui.insert("$class".into(), plist::Value::Uid(plist::Uid::new(2)));
+        ui.insert("NS.keys".into(), plist::Value::Array(vec![plist::Value::Uid(plist::Uid::new(3))]));
+        ui.insert("NS.objects".into(), plist::Value::Array(vec![plist::Value::Uid(plist::Uid::new(4))]));
+
+        let mut top = plist::Dictionary::new();
+        top.insert("root".into(), plist::Value::Uid(plist::Uid::new(1)));
+        let mut archive = plist::Dictionary::new();
+        archive.insert("$version".into(), 100000u64.into());
+        archive.insert("$archiver".into(), "NSKeyedArchiver".into());
+        archive.insert("$top".into(), plist::Value::Dictionary(top));
+        archive.insert(
             "$objects".into(),
             plist::Value::Array(vec![
                 "$null".into(),
+                plist::Value::Dictionary(ui),
+                plist::Value::Dictionary(dict_class),
                 "NSLocalizedDescription".into(),
                 "The process identifier of the launched application could not be determined.".into(),
             ]),
         );
         let mut bytes = Vec::new();
-        plist::Value::Dictionary(d).to_writer_binary(&mut bytes).unwrap();
-        let s = format!(
-            "device returned an error: Dictionary({{\"userInfoWithNSSecureCoding\": Data({bytes:?}), \"code\": Integer(1)}})"
-        );
-        assert_eq!(
-            device_error_text(&s).as_deref(),
-            Some("The process identifier of the launched application could not be determined.")
-        );
-        assert_eq!(device_error_text("socket closed"), None);
+        plist::Value::Dictionary(archive).to_writer_binary(&mut bytes).unwrap();
+
+        let mut envelope = plist::Dictionary::new();
+        envelope.insert("code".into(), plist::Value::Integer(1i64.into()));
+        envelope.insert("userInfoWithNSSecureCoding".into(), plist::Value::Data(bytes));
+        let formatted = idevice::utils::ns_error::format_ns_error(&plist::Value::Dictionary(envelope)).unwrap();
+        assert_eq!(formatted, "The process identifier of the launched application could not be determined.");
+
+        let err = DeviceError::from(IdeviceError::CoreDevice(idevice::core_device::CoreDeviceError::DeviceError(
+            formatted.clone(),
+        )));
+        assert!(err.to_string().contains(&formatted), "{err}");
     }
 }

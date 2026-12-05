@@ -123,13 +123,34 @@ fn automation_signal(msg: &str) -> Option<AutomationSignal> {
 
 /// 设备拒绝启动 runner（见 `launch_hint`）：还没信任开发者，或签 WDA 的证书已被吊销。守护进程据此判断要不要重签
 pub fn launch_refused(msg: &str) -> bool {
-    msg.contains("unexpected response")
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("unexpected response") {
+        return true;
+    }
+    // 锁屏拒绝不是签名/信任问题，不能据此触发重签
+    if lower.contains("locked") || lower.contains("passcode") {
+        return false;
+    }
+    [
+        "code signature",
+        "not been explicitly trusted",
+        "untrusted",
+        "could not be verified",
+        "unable to verify",
+        "no longer valid",
+        "provisioning profile",
+        "fbsopenapplicationerrordomain",
+        "fbsopenapplicationserviceerrordomain",
+        "requestdenied",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
-/// 手机拒绝启动 runner 时回的是 NSError，但 idevice 收到的是没解开的归档（字段都是 `Uid(n)` 引用），读不出文字，
-/// 只报 `unexpected response`。首次安装后最常见的原因是还没信任开发者（iPad mini 5 / iPadOS 26.6.1 真机：
-/// 点「信任」之前这样报，之后下一次就能启动）；用过的设备则可能是签 WDA 的证书变了（给另一台设备重签时换了证书，
-/// 同一台 iPad 上点 runner 图标提示「无法验证 App」，重签这台后就能启动），两种都在报错里提示一句
+/// 手机拒绝启动 runner 时回的是 NSError（解开后的说明，或未解开时的 `unexpected response`）。首次安装后最常见的
+/// 原因是还没信任开发者（iPad mini 5 / iPadOS 26.6.1 真机：点「信任」之前这样报，之后下一次就能启动）；用过的设备
+/// 则可能是签 WDA 的证书变了（给另一台设备重签时换了证书，同一台 iPad 上点 runner 图标提示「无法验证 App」，重签这台
+/// 后就能启动），两种都在报错里提示一句
 fn launch_hint(msg: String) -> ictl_l10n::Text {
     if launch_refused(&msg) {
         ictl_l10n::textf!(
@@ -434,9 +455,15 @@ mod tests {
         );
         let m = m.to_string();
         assert_eq!(launch_hint("WDA 在限定时间内没有就绪".into()).to_string(), "WDA 在限定时间内没有就绪");
-        // 守护进程据此决定要不要查证书、自动重签：带不带提示都认
+        // 守护进程据此决定要不要查证书、自动重签：带不带提示都认，兼容旧 unexpected response 和解开后的 NSError 文本
         assert!(launch_refused("unexpected response from device: unexpected response"));
         assert!(launch_refused(&m));
+        assert!(launch_refused(
+            "Unable to launch com.example.wda because it has an invalid code signature or has not been explicitly trusted"
+        ));
+        assert!(launch_refused("The identity used to sign the executable is no longer valid."));
+        assert!(launch_refused("FBSOpenApplicationErrorDomain (code 3)"));
+        assert!(!launch_refused("The operation couldn't be completed: RequestDenied (The device is locked.)"));
         assert!(!launch_refused("WDA 在限定时间内没有就绪"));
     }
 

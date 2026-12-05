@@ -1,3 +1,7 @@
+---
+description: "Troubleshoot iphone-control with status and doctor: fix USB/Wi-Fi pairing, Developer Mode, iOS 27 native control, WDA signing, and lock-screen issues."
+---
+
 # FAQ
 
 Start with these two commands; they explain most problems:

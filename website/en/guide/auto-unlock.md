@@ -1,3 +1,7 @@
+---
+description: "Configure optional passcode auto-unlock on real iPhones and iPads with per-digit verification, single-failure lockout, and security considerations."
+---
+
 # Auto-unlock
 
 Off by default. When enabled, MCP actions unlock the phone with your saved passcode if it is locked, and so do the read-only screenshot, element-list and `iphone_wait_for` tools. Native control (iOS 27 and later) follows the same rules as WDA; a device on WDA isn't unlocked while WDA is unavailable.

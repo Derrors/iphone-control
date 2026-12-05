@@ -95,35 +95,48 @@ Device control has two routes, picked by iOS version:
 - **Act on it**: the mouse taps and drags like a finger; system alerts missing from the video are drawn on it and can be tapped
 - **Hand out and steer tasks**: give a task to a local Claude Code or Codex, watch it work, send live instructions mid-run (`say`), or take over at any time
 
+## Why iphone-control?
+
+| Capability | **iphone-control** | Appium / Xcode WDA | macOS iPhone Mirroring tools | Xcode Simulator / `devicectl` |
+| --- | --- | --- | --- | --- |
+| **Runs on Linux** | Yes (x86_64 & arm64) | Needs macOS to build/sign WDA | No (macOS Sequoia only) | No (macOS + Xcode) |
+| **No Xcode / paid Apple Dev account** | Yes | Needs Xcode for WDA signing | Yes | No |
+| **Zero app / Apple ID on phone** | **Yes on iOS 27+** (auto-resigning WDA on iOS 17–26) | No (installs WDA) | Yes | Simulator / Xcode runner |
+| **Real device over USB & Wi-Fi** | **Yes** (Linux self-discovers Wi-Fi) | Mostly USB / manual setup | Wi-Fi via Continuity | USB / local network |
+| **Parallel multi-device** | **Yes** (`instance add` per device) | Heavy per-device WDA setup | Single active mirroring window | Multiple simulators / Xcode |
+| **Live video & mid-run AI steering** | **60 fps viewer + `task say` + approval gates** | No built-in viewer / steering | Occupies desktop focus | No |
+| **Unattended self-recovery** | Daemon recovers from replugs, reboots & stuck WDA | Manual restart | Stops when host sleeps/switches | Manual |
+
+See [Use cases & comparison](https://derrors.github.io/iphone-control/en/guide/use-cases) for real setups (spare iPhone on a Linux box, multi-device farms, QA & Web Inspector).
+
 ## Quick Start
 
 You need an iPhone or iPad (iOS 27+ recommended, iOS 17+ supported) connected by a **data** cable, and a Mac (macOS 11+, Apple Silicon or Intel) or a Linux machine. On iOS 26 and earlier you also need a free Apple ID (use a dedicated one) to sign WebDriverAgent.
 
-**macOS or Linux, one command** (upstream example; for a fork, use the installer asset from its own signed release)
+**1. Install** — one command on macOS or Linux, or use a package manager:
 
 ```bash
+# macOS or Linux (signed installer — verifies Ed25519 manifest & SHA-256)
 curl -fsSLo iphone-control-install.sh https://github.com/Derrors/iphone-control/releases/latest/download/install.sh && sh iphone-control-install.sh
-```
 
-It downloads the release for your machine, verifies the Ed25519 release manifest and archive SHA-256 (Python 3 and OpenSSL 3 required), installs `iphone-control` into `~/.local/bin` and runs the daemon as a per-user service that starts at login (launchd on macOS, systemd on Linux). Run it as your regular user. Use `iphone-control update` to upgrade this managed service. Running `sh iphone-control-install.sh --uninstall` removes it and keeps your data.
-
-Upstream v0.2.0 predates the signed installer. To install that release or migrate an existing script installation, follow the [v0.2.0 instructions](https://derrors.github.io/iphone-control/en/guide/getting-started#legacy-script).
-
-**Or with a package manager**
-
-```bash
-# macOS or Linux (Homebrew)
+# Or Homebrew (macOS / Linux)
 brew install derrors/tap/iphone-control && brew services start iphone-control
 
-# Debian 12+ / Ubuntu 22.04+: the .deb from Releases (amd64 or arm64), pulls in usbmuxd
+# Or Debian 12+ / Ubuntu 22.04+ (.deb from Releases, pulls in usbmuxd)
 sudo apt install ./iphone-control_<version>_amd64.deb && systemctl --user enable --now iphone-control
 ```
 
-On Linux the system usbmuxd is needed (`sudo apt install usbmuxd`; the .deb brings it). Intel Mac packages come with 0.2.14 and later; they are cross-compiled on Apple Silicon and were only tested under Rosetta, not yet on a real Intel Mac.
+<details>
+<summary>Installer details, Linux/Intel Mac notes &amp; v0.2.0 migration</summary>
 
-**Then, on every system**
+- **What the installer does**: downloads the release for your machine, verifies the Ed25519 release manifest and archive SHA-256 (Python 3 and OpenSSL 3 required), installs `iphone-control` into `~/.local/bin` and registers a per-user background service (launchd on macOS, systemd on Linux). Run it as your regular user; for a fork, use the installer asset from its own signed release. Upgrade with `iphone-control update`; uninstall with `sh iphone-control-install.sh --uninstall` (your data stays).
+- **Linux**: requires the system `usbmuxd` (`sudo apt install usbmuxd`; the `.deb` installs it automatically).
+- **Intel Mac**: packages come with 0.2.14 and later; cross-compiled on Apple Silicon and tested under Rosetta, not yet on a real Intel Mac.
+- **v0.2.0 / legacy script**: upstream v0.2.0 predates the signed installer — see [v0.2.0 instructions](https://derrors.github.io/iphone-control/en/guide/getting-started#legacy-script).
 
-Connect the phone with the cable and run:
+</details>
+
+**2. Connect your phone and run the guided setup:**
 
 ```bash
 iphone-control
@@ -131,16 +144,24 @@ iphone-control
 
 The first time, it walks you through setup in the terminal, one step at a time: language, proxy, the background service, pairing, Developer Mode (and on iOS 26 and earlier, Apple ID and signing and installing WebDriverAgent), the optional auto-unlock and notifications, and registering with Claude Code and Codex. Do what it asks on the phone. Steps already done are skipped; afterwards, `iphone-control` just shows the status.
 
-Then open a new Claude Code or Codex session and ask, for example, *“Open Clock, switch to the stopwatch and start it.”* That is device control, complete; the control page is optional.
+**3. Try asking Claude Code or Codex:**
+
+Open a new session and try prompts like:
+- *“Open Settings → Battery, tell me the top three battery-draining apps in the last 24 hours, and return to the Home Screen.”*
+- *“Open Clock, switch to the stopwatch and start it.”*
+- *“Find the top 5 unread newsletters in Mail and summarize them — don't delete or reply to anything.”*
+- *“Open Safari, go to my local dev page, inspect the console/DOM via Web Inspector, and capture a screenshot.”* *(with `IPHONE_CONTROL_DEV_TOOLS=1`)*
+
+That is device control, complete; the control page is optional.
 
 - **Go wireless (optional)**: run `iphone-control wifi on` while the phone is plugged in, then unplug — it stays connected over Wi-Fi within seconds.
 - **Claude Code Plugin (optional)**: install the bundled Agent Skill in Claude Code for guided element selection, batching and troubleshooting:
   ```text
   /plugin install iphone-control --marketplace Derrors/iphone-control
   ```
-- **Browser control page (optional)**: run `iphone-control viewer` (http://127.0.0.1:8200; log in with the link `iphone-control viewer token` prints) to watch the live screen, act on it and hand out or steer tasks for a local Claude Code or Codex; it works from the local network and other machines too, see [Viewer and Remote Use](https://derrors.github.io/iphone-control/en/guide/remote).
+- **Browser control page (optional)**: run `iphone-control viewer` (http://127.0.0.1:8200; log in with the link `iphone-control viewer token` prints) to watch the live screen, act on it and hand out or steer tasks mid-run (`task say`) for a local Claude Code or Codex; it works from the local network and other machines too, see [Viewer and Remote Use](https://derrors.github.io/iphone-control/en/guide/remote).
 
-More: [step-by-step guide](https://derrors.github.io/iphone-control/en/guide/getting-started) · [several devices at once](https://derrors.github.io/iphone-control/en/guide/instances) · [build from source](https://derrors.github.io/iphone-control/en/deploy/source) · [macOS guide](https://derrors.github.io/iphone-control/en/deploy/macos) · [other MCP clients](https://derrors.github.io/iphone-control/en/guide/mcp-clients).
+More: [step-by-step guide](https://derrors.github.io/iphone-control/en/guide/getting-started) · [use cases](https://derrors.github.io/iphone-control/en/guide/use-cases) · [several devices at once](https://derrors.github.io/iphone-control/en/guide/instances) · [build from source](https://derrors.github.io/iphone-control/en/deploy/source) · [macOS guide](https://derrors.github.io/iphone-control/en/deploy/macos) · [other MCP clients](https://derrors.github.io/iphone-control/en/guide/mcp-clients).
 
 ## MCP Tools
 
@@ -208,7 +229,7 @@ Uninstall with `sh iphone-control-install.sh --uninstall`, `brew uninstall iphon
 
 | | |
 | --- | --- |
-| Guide | [What is it](https://derrors.github.io/iphone-control/en/guide/what-is-iphone-control) · [Limitations](https://derrors.github.io/iphone-control/en/guide/what-is-iphone-control#limitations) · [Getting started](https://derrors.github.io/iphone-control/en/guide/getting-started) · [AI clients](https://derrors.github.io/iphone-control/en/guide/mcp-clients) · [Tools](https://derrors.github.io/iphone-control/en/guide/tools) |
+| Guide | [What is it](https://derrors.github.io/iphone-control/en/guide/what-is-iphone-control) · [Use cases & comparison](https://derrors.github.io/iphone-control/en/guide/use-cases) · [Limitations](https://derrors.github.io/iphone-control/en/guide/what-is-iphone-control#limitations) · [Getting started](https://derrors.github.io/iphone-control/en/guide/getting-started) · [AI clients](https://derrors.github.io/iphone-control/en/guide/mcp-clients) · [Tools](https://derrors.github.io/iphone-control/en/guide/tools) |
 | Usage | [Configuration](https://derrors.github.io/iphone-control/en/guide/configuration) · [CLI](https://derrors.github.io/iphone-control/en/guide/cli) · [Several devices](https://derrors.github.io/iphone-control/en/guide/multi-device) · [Several devices at once](https://derrors.github.io/iphone-control/en/guide/instances) · [Notifications](https://derrors.github.io/iphone-control/en/guide/notifications) · [Auto-unlock](https://derrors.github.io/iphone-control/en/guide/auto-unlock) · [Viewer and remote use](https://derrors.github.io/iphone-control/en/guide/remote) |
 | Deployment | [Install](https://derrors.github.io/iphone-control/en/guide/getting-started#install) · [Build from source](https://derrors.github.io/iphone-control/en/deploy/source) · [macOS](https://derrors.github.io/iphone-control/en/deploy/macos) · [Data and backups](https://derrors.github.io/iphone-control/en/deploy/backup) |
 | Problems | [FAQ](https://derrors.github.io/iphone-control/en/troubleshoot/faq) · [Troubleshooting](docs/troubleshooting.md) · [Issues](https://github.com/Derrors/iphone-control/issues) · [Discussions](https://github.com/Derrors/iphone-control/discussions) |

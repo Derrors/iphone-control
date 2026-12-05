@@ -1,3 +1,7 @@
+---
+description: "Complete reference for all 18 core iphone-control MCP tools and 6 opt-in developer tools (logs, crash reports, app install/remove, and Web Inspector)."
+---
+
 # Tools
 
 The MCP server provides 18 tools, 24 with the [developer tools](#developer-tools-opt-in). Coordinates are in **points**, matching the pixels of a full-screen screenshot (430×932 on an iPhone 15 Pro Max), so the agent can tap what it reads off a screenshot. Coordinates follow the screen orientation: after a rotation the same spot has different coordinates, so take a new screenshot. Screen sizes differ per device; an iPad mini 5 is 768×1024 in portrait.

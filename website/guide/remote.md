@@ -1,3 +1,7 @@
+---
+description: "使用 iphone-control viewer 浏览器 60 fps 控制台、局域网 HTTPS、登录与只读令牌、远程 HTTP MCP（/mcp）以及运行中 task say 插话纠偏。"
+---
+
 # 控制台与远程使用
 
 `iphone-control viewer` 是浏览器里的控制台：看实时画面、直接点按滑动输入、看设备面板，把任务交给本机的 Claude Code 或 Codex 执行，暂停、接管、确认它的每一步。这一页讲怎么打开它、怎么从局域网和别的机器用它，以及别的 agent 平台怎么接入。命令和参数的完整列表见[命令行](./cli)。

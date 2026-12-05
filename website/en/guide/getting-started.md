@@ -1,3 +1,7 @@
+---
+description: "Step-by-step guide to install iphone-control on Linux or macOS, pair a real iPhone or iPad, enable Wi-Fi control, and connect Claude Code or Codex."
+---
+
 # Getting Started
 
 Install the program, plug in the phone, run `iphone-control` and follow the guide. It takes about 15 minutes. The steps are the same on Linux and a Mac; Mac details are in [macOS](../deploy/macos).

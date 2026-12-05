@@ -95,37 +95,48 @@ iphone-control 在 Linux 或 macOS 上用**一个 Rust 二进制**让 AI agent �
 - **直接操作**：鼠标像手指一样点按、拖动；看不到的系统弹窗画在画面上，也能点
 - **下达并引导任务**：把任务交给本机的 Claude Code 或 Codex，看着它做，随时插话纠偏（`say`）或直接接管
 
+## 为什么选择 iphone-control？
+
+| 能力 | **iphone-control** | Appium / Xcode WDA | macOS iPhone 镜像类工具 | Xcode 模拟器 / `devicectl` |
+| --- | --- | --- | --- | --- |
+| **在 Linux 上运行** | 支持（x86_64 与 arm64） | 需要 macOS 编译签名 WDA | 不支持（仅 macOS Sequoia） | 不支持（需 macOS + Xcode） |
+| **免 Xcode / 免付费开发者账号** | 支持 | 签名 WDA 需要 Xcode | 支持 | 不支持 |
+| **手机端零安装 / 免 Apple ID** | **iOS 27+ 免安装免账号**（iOS 17–26 用自动续签 WDA） | 需安装 WDA | 支持 | 模拟器 / Xcode runner |
+| **真机 USB 与 Wi-Fi 控制** | **同时支持**（Linux 守护进程自行发现 Wi-Fi） | 以 USB / 手动配置为主 | 经连续互通 Wi-Fi | USB / 局域网 |
+| **多台真机并行控制** | **支持**（按设备建独立命名实例 `instance add`） | 每台单独配 WDA 维护重 | 同一时间仅单窗口镜像 | 多模拟器 / Xcode |
+| **实时画面与运行中人工纠偏** | **60 fps 控制台 + `task say` 插话 + 敏感确认** | 无内置控制台与纠偏 | 会占用桌面焦点 | 无 |
+| **无人值守自恢复** | 拔插、换线、重启与 WDA 卡死自动恢复 | 需手动重启 | 宿主机锁屏/切换即中断 | 手动 |
+
+更多典型用法见[使用场景与方案对比](https://derrors.github.io/iphone-control/guide/use-cases)（闲置 iPhone + Linux 小主机、多机并行、真机测试与 Web Inspector 调试）。
+
 ## 快速开始
 
 需要一部 iPhone 或 iPad（推荐 iOS 27 及以上，iOS 17 起都能用）和能**传数据**的线，以及一台 Mac（macOS 11 及以上，Apple Silicon 或 Intel）或一台 Linux 机器。iOS 26 及以下还要一个免费 Apple ID（建议专门注册一个），用来给 WebDriverAgent 签名。
 
-**macOS 或 Linux，一行命令安装**
-
-以下为上游示例；使用 fork 时，从该 fork 的签名发行版获取安装脚本。
+**1. 安装**——macOS / Linux 一行命令安装，或用包管理器：
 
 ```bash
+# macOS 或 Linux（签名安装脚本，校验 Ed25519 清单与 SHA-256）
 curl -fsSLo iphone-control-install.sh https://github.com/Derrors/iphone-control/releases/latest/download/install.sh && sh iphone-control-install.sh
-```
 
-安装器会下载适合这台机器的版本，用 Python 3 和 OpenSSL 3 验证发行清单签名和安装包 SHA-256，把 `iphone-control` 装到 `~/.local/bin`，并把守护进程装成登录后自动启动的用户服务（macOS 用 launchd，Linux 用 systemd）。以普通用户运行。受管服务用 `iphone-control update` 升级，用 `sh iphone-control-install.sh --uninstall` 卸载，数据保留。国内网络下载 Release 慢的话，先在终端里设好 `HTTPS_PROXY` 再运行。
-
-上游 v0.2.0 发布时还没有签名安装器。安装该版本，或从已有的脚本安装迁移，请按 [v0.2.0 安装与迁移说明](https://derrors.github.io/iphone-control/guide/getting-started#legacy-script)操作。
-
-**或者用包管理器**
-
-```bash
-# macOS 或 Linux（Homebrew）
+# 或用 Homebrew（macOS / Linux）
 brew install derrors/tap/iphone-control && brew services start iphone-control
 
-# Debian 12+ / Ubuntu 22.04+：从 Releases 下载 .deb（amd64 或 arm64），会自动装上 usbmuxd
+# 或 Debian 12+ / Ubuntu 22.04+（从 Releases 下载 .deb，会自动装上 usbmuxd）
 sudo apt install ./iphone-control_<版本>_amd64.deb && systemctl --user enable --now iphone-control
 ```
 
-Linux 上要用系统的 usbmuxd（`sudo apt install usbmuxd`，.deb 会自动装上）。Intel Mac 的包从 0.2.14 起提供，是在 Apple Silicon 上交叉编译的，只在 Rosetta 下跑过测试，还没在真正的 Intel Mac 上用过。
+<details>
+<summary>安装细节、国内代理、Linux / Intel Mac 说明与 v0.2.0 迁移</summary>
 
-**装好以后，各系统都一样**
+- **安装器会做什么**：下载适合本机的发行包，用 Python 3 和 OpenSSL 3 校验 Ed25519 清单签名与压缩包 SHA-256，安装 `iphone-control` 到 `~/.local/bin`，并注册开机自启的用户级后台服务（macOS 为 launchd，Linux 为 systemd）。以普通用户运行；使用 fork 时从对应 fork 的签名发行版获取脚本。升级运行 `iphone-control update`，卸载运行 `sh iphone-control-install.sh --uninstall`（数据保留）。国内网络下载 Release 慢的话，先在终端设好 `HTTPS_PROXY` 再运行。
+- **Linux**：需要系统的 `usbmuxd`（`sudo apt install usbmuxd`，`.deb` 会自动装上）。
+- **Intel Mac**：从 0.2.14 起提供，是在 Apple Silicon 上交叉编译的，只在 Rosetta 下跑过测试，还没在真正的 Intel Mac 上用过。
+- **v0.2.0 / 旧脚本迁移**：上游 v0.2.0 时尚无签名安装器，见 [v0.2.0 安装与迁移说明](https://derrors.github.io/iphone-control/guide/getting-started#legacy-script)。
 
-用数据线接好手机，运行：
+</details>
+
+**2. 接好手机，运行首次设置引导：**
 
 ```bash
 iphone-control
@@ -133,16 +144,24 @@ iphone-control
 
 第一次运行时，它在终端里一步步带你完成设置：语言、代理、后台服务、配对、开发者模式（iOS 26 及以下还有 Apple ID、签名并安装 WebDriverAgent），可选的自动解锁和通知，最后注册到 Claude Code 和 Codex。按提示在手机上操作即可。做过的步骤会跳过；设置好以后再运行 `iphone-control` 只显示状态。
 
-然后打开一个新的 Claude Code 或 Codex 会话，试着说：「打开时钟，切到秒表并启动」。到这里设备控制就完整可用了，控制台不是必需的。
+**3. 打开 Claude Code 或 Codex，直接吩咐它干活：**
+
+开一个新会话，可以试试这些任务：
+- *「打开设置 → 电池，看看过去 24 小时耗电前三的 App 并总结给我，最后回到主屏幕。」*
+- *「打开时钟，切到秒表并启动。」*
+- *「查看备忘录里最近三条笔记的要点并整理成清单，不要修改或删除任何内容。」*
+- *「打开 Safari 访问我的局域网调试页，通过 Web Inspector 检查页面元素并截图反馈。」*（需开启 `IPHONE_CONTROL_DEV_TOOLS=1`）
+
+到这里设备控制就完整可用了，控制台不是必需的。
 
 - **无线控制（可选）**：手机插线时运行 `iphone-control wifi on` 启用授权，之后拔线几秒内即可经 Wi-Fi 继续控制。
 - **Claude Code 插件（可选）**：在 Claude Code 里安装附带的官方 Agent Skill，获得界面选择、批处理与排错指引：
   ```text
   /plugin install iphone-control --marketplace Derrors/iphone-control
   ```
-- **浏览器控制台（可选）**：运行 `iphone-control viewer` 打开控制台（http://127.0.0.1:8200，用 `iphone-control viewer token` 打印的链接登录），在实时画面上直接操作，或把任务交给本机的 Claude Code / Codex 并随时插话纠偏；局域网和别的机器也能用，见[控制台与远程使用](https://derrors.github.io/iphone-control/guide/remote)。
+- **浏览器控制台（可选）**：运行 `iphone-control viewer` 打开控制台（http://127.0.0.1:8200，用 `iphone-control viewer token` 打印的链接登录），在实时画面上直接操作，或把任务交给本机的 Claude Code / Codex 并随时插话纠偏（`task say`）；局域网和别的机器也能用，见[控制台与远程使用](https://derrors.github.io/iphone-control/guide/remote)。
 
-更多：[分步指南](https://derrors.github.io/iphone-control/guide/getting-started) · [同时控制多台（多实例）](https://derrors.github.io/iphone-control/guide/instances) · [从源码编译](https://derrors.github.io/iphone-control/deploy/source) · [macOS 指南](https://derrors.github.io/iphone-control/deploy/macos) · [其他 MCP 客户端](https://derrors.github.io/iphone-control/guide/mcp-clients)
+更多：[分步指南](https://derrors.github.io/iphone-control/guide/getting-started) · [使用场景与对比](https://derrors.github.io/iphone-control/guide/use-cases) · [同时控制多台（多实例）](https://derrors.github.io/iphone-control/guide/instances) · [从源码编译](https://derrors.github.io/iphone-control/deploy/source) · [macOS 指南](https://derrors.github.io/iphone-control/deploy/macos) · [其他 MCP 客户端](https://derrors.github.io/iphone-control/guide/mcp-clients)
 
 ## MCP 工具
 
@@ -210,7 +229,7 @@ iphone-control
 
 | | |
 | --- | --- |
-| 入门 | [什么是 iphone-control](https://derrors.github.io/iphone-control/guide/what-is-iphone-control) · [限制](https://derrors.github.io/iphone-control/guide/what-is-iphone-control#限制) · [快速开始](https://derrors.github.io/iphone-control/guide/getting-started) · [接入 AI 客户端](https://derrors.github.io/iphone-control/guide/mcp-clients) · [工具一览](https://derrors.github.io/iphone-control/guide/tools) |
+| 入门 | [什么是 iphone-control](https://derrors.github.io/iphone-control/guide/what-is-iphone-control) · [使用场景与对比](https://derrors.github.io/iphone-control/guide/use-cases) · [限制](https://derrors.github.io/iphone-control/guide/what-is-iphone-control#限制) · [快速开始](https://derrors.github.io/iphone-control/guide/getting-started) · [接入 AI 客户端](https://derrors.github.io/iphone-control/guide/mcp-clients) · [工具一览](https://derrors.github.io/iphone-control/guide/tools) |
 | 使用 | [配置](https://derrors.github.io/iphone-control/guide/configuration) · [命令行](https://derrors.github.io/iphone-control/guide/cli) · [多台设备](https://derrors.github.io/iphone-control/guide/multi-device) · [同时控制多台（多实例）](https://derrors.github.io/iphone-control/guide/instances) · [通知](https://derrors.github.io/iphone-control/guide/notifications) · [自动解锁](https://derrors.github.io/iphone-control/guide/auto-unlock) · [控制台与远程使用](https://derrors.github.io/iphone-control/guide/remote) |
 | 安装 | [安装](https://derrors.github.io/iphone-control/guide/getting-started#install) · [从源码编译](https://derrors.github.io/iphone-control/deploy/source) · [macOS](https://derrors.github.io/iphone-control/deploy/macos) · [数据与备份](https://derrors.github.io/iphone-control/deploy/backup) |
 | 问题 | [常见问题](https://derrors.github.io/iphone-control/troubleshoot/faq) · [排错（英文）](docs/troubleshooting.md) · [Issues](https://github.com/Derrors/iphone-control/issues) · [讨论区](https://github.com/Derrors/iphone-control/discussions) |

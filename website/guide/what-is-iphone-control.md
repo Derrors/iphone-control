@@ -1,8 +1,12 @@
+---
+description: 什么是 iphone-control：在 Linux 或 macOS 上经 USB 或 Wi-Fi 控制真实 iPhone / iPad 的单 Rust 二进制 MCP 服务，支持 iOS 27 原生控制与 iOS 17–26 自动续签 WDA。
+---
+
 # 什么是 iphone-control？
 
-iphone-control 让 AI agent（例如 Claude）操作一台用数据线接在 Linux 主机或 Mac 上的真实 iPhone 或 iPad：看屏幕、点按钮、输入文字、打开 App，就像人拿着手机一样。
+iphone-control 让 AI agent（例如 Claude、Codex）通过 USB 或 Wi-Fi 操作连在 Linux 主机或 Mac 上的真实 iPhone 或 iPad：看屏幕、点按钮、输入文字、打开 App，就像人拿着手机一样。
 
-它以 [MCP](https://modelcontextprotocol.io)（Model Context Protocol）工具的形式提供能力，支持 MCP 的客户端（Claude Code、Claude Desktop、Cursor 等）都能直接用。
+它以 [MCP](https://modelcontextprotocol.io)（Model Context Protocol）工具的形式提供能力，支持 MCP 的客户端（Claude Code、Codex、Claude Desktop、Cursor 等）都能直接用。
 
 核心是设备控制：一个常驻守护进程独占手机，不开浏览器的控制台也一直提供服务。控制台和远程接入都是可选的，见[控制台与远程使用](./remote)。
 
@@ -10,15 +14,15 @@ iphone-control 让 AI agent（例如 Claude）操作一台用数据线接在 Lin
 
 - 让 agent 在手机上完成任务：查信息、填表、改设置、玩游戏。
 - 在真机上测试自己的 App 或网页；用 Linux 主机就行，不需要 Mac。
-- 把一台闲置 iPhone 变成可以远程脚本化的设备。
-- 在浏览器的控制台里看画面、直接操作，或把任务交给本机的 Claude Code、Codex，每一步都能暂停、接管、确认；局域网和别的机器也能用，见[控制台与远程使用](./remote)。
+- 把一台闲置 iPhone 变成可经 USB 或 Wi-Fi 远程脚本化的设备，甚至用多实例同时驱动多台真机。
+- 在浏览器的控制台里看 ~60 fps 实时画面、直接操作，或把任务交给本机的 Claude Code、Codex，随时暂停、插话纠偏、接管和确认；局域网和别的机器也能用，见[控制台与远程使用](./remote)与[使用场景与方案对比](./use-cases)。
 
 ## 怎么工作
 
-![架构：AI 客户端经 stdio 调用 iphone-control mcp，可选的控制台经 HTTPS 服务浏览器和远程 agent，两者都经 Unix socket 交给守护进程。守护进程是核心：经 USB 操作 iPhone 或 iPad，iOS 27 起用原生控制，iOS 17–26 用 WebDriverAgent，控制台关着也照常运行](/architecture-zh-light.svg){.light-only}
-![架构：AI 客户端经 stdio 调用 iphone-control mcp，可选的控制台经 HTTPS 服务浏览器和远程 agent，两者都经 Unix socket 交给守护进程。守护进程是核心：经 USB 操作 iPhone 或 iPad，iOS 27 起用原生控制，iOS 17–26 用 WebDriverAgent，控制台关着也照常运行](/architecture-zh-dark.svg){.dark-only}
+![架构：AI 客户端经 stdio 调用 iphone-control mcp，可选的控制台经 HTTPS 服务浏览器和远程 agent，两者都经 Unix socket 交给守护进程。守护进程是核心：经 USB 或 Wi-Fi 操作 iPhone 或 iPad，iOS 27 起用原生控制，iOS 17–26 用 WebDriverAgent，控制台关着也照常运行](/architecture-zh-light.svg){.light-only}
+![架构：AI 客户端经 stdio 调用 iphone-control mcp，可选的控制台经 HTTPS 服务浏览器和远程 agent，两者都经 Unix socket 交给守护进程。守护进程是核心：经 USB 或 Wi-Fi 操作 iPhone 或 iPad，iOS 27 起用原生控制，iOS 17–26 用 WebDriverAgent，控制台关着也照常运行](/architecture-zh-dark.svg){.dark-only}
 
-- **守护进程**常驻，独占手机：配对、挂载开发者镜像、建立隧道，再按 iOS 版本自动选择控制路线；USB 热插拔通过系统 `usbmuxd` 立即感知。
+- **守护进程**常驻，独占手机：配对、挂载开发者镜像、建立隧道，再按 iOS 版本自动选择控制路线；USB 热插拔通过系统 `usbmuxd` 立即感知，开启 Wi-Fi 授权后在 Linux 上也能自行发现并保活无线设备。
 - **MCP 服务**由 AI 客户端按需拉起，只是无状态薄客户端，将工具调用转给守护进程。
 
 ### 两条控制路线对比
@@ -56,7 +60,7 @@ iphone-control 让 AI agent（例如 Claude）操作一台用数据线接在 Lin
 
 **使用**
 
-- 一台主机可以接多台 iPhone/iPad，但同一时间只控制一台，见[多台设备](./multi-device)。不要让两份 iphone-control 或其他基于 usbmuxd 的工具连同一台。
+- 一个守护进程同一时间只控制一台 iPhone/iPad（见[多台设备](./multi-device)）；需要同时控制多台时，用[命名实例](./instances)为每台设备各自建一个实例。不要让两份 iphone-control 或其他基于 usbmuxd 的工具连同一台。
 - 游戏、地图、视频这类界面没有元素树，agent 只能看截图按坐标操作。
 - 原生控制（iOS 27 及以上）：屏幕外的列表行读不到，要先滑到才找得到；输入文字一律经剪贴板粘贴，守护进程会自动点「允许粘贴」，输完还原剪贴板。
 - iOS 26 及以下全部经 WebDriverAgent 操作，没有 HID 后备，WDA 重启期间操作会失败。

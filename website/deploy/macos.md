@@ -1,3 +1,7 @@
+---
+description: "在 macOS（Apple Silicon 与 Intel）上部署和运行 iphone-control 的注意事项、Homebrew 安装与已知差异。"
+---
+
 # macOS
 
 iphone-control 也能直接跑在 Mac 上：用 macOS 自带的 usbmuxd，不需要 Xcode，也不需要付费开发者账号。和 Linux 上基本一样，区别见文末的[已知差异](#已知差异)。

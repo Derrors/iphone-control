@@ -1,3 +1,7 @@
+---
+description: "Use the iphone-control 60 fps browser viewer, LAN HTTPS with owner and read-only tokens, remote HTTP MCP (/mcp), and live task steering (task say)."
+---
+
 # Viewer and Remote Use
 
 `iphone-control viewer` is the control page in a browser: watch the live picture, tap, swipe and type on it, see the device panel, hand tasks to a local Claude Code or Codex, and pause, take over or confirm each step. This page covers opening it, using it from the local network and other machines, and how other agent platforms connect. Every command and option is listed in [CLI](./cli).

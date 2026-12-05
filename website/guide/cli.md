@@ -1,3 +1,7 @@
+---
+description: "iphone-control 命令行完整参考：setup、daemon、service、viewer、wifi、instance、task、update、doctor 等子命令用法。"
+---
+
 # 命令行
 
 所有命令都是 `iphone-control <命令>`。`--help` 看帮助，`--version` 看版本。

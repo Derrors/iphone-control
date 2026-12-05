@@ -49,19 +49,26 @@ impl Daemon {
             .collect()
     }
 
-    /// Hands [`Self::discovery_targets`] to `ictl_device::discovery`, starting it for the first one
+    /// Hands [`Self::discovery_targets`] to this daemon's owned `ictl_device::discovery::Discovery`, starting it for
+    /// the first target.
     pub(crate) fn sync_discovery(&self, g: &Inner) {
         if !self.cfg.own_wifi_discovery {
             return;
         }
         let targets = self.discovery_targets(g);
-        let running = match ictl_device::discovery::get() {
-            Some(d) => d,
-            None if targets.is_empty() => return,
-            None => {
+        let running = {
+            let mut slot = self.discovery.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(d) = slot.as_ref() {
+                d.clone()
+            } else if targets.is_empty() {
+                return;
+            } else {
                 let wake = self.wake.clone();
-                match ictl_device::discovery::start(move || wake.notify_one()) {
-                    Ok(d) => d,
+                match ictl_device::discovery::Discovery::start(move || wake.notify_one()) {
+                    Ok(d) => {
+                        *slot = Some(d.clone());
+                        d
+                    }
                     Err(e) => {
                         return tracing::warn!(
                             "{}",
@@ -225,7 +232,7 @@ impl Daemon {
     ) -> crate::error::Result<String> {
         // Revocation must not wait for a wireless phone that may have disappeared.
         if on {
-            self.note_connected(g, ictl_device::list_endpoints().await?).await;
+            self.note_connected(g, self.list_endpoints().await?).await;
         }
         let udid = self.wifi_target(g, query, on)?;
         let _lease = self.wifi_lease(g, &udid)?;
@@ -259,7 +266,7 @@ impl Daemon {
         next.try_save(&self.cfg.state_file())?;
         g.persisted = next;
         self.sync_discovery(g);
-        if on && let Some(d) = ictl_device::discovery::get() {
+        if on && let Some(d) = self.discovery() {
             // turned on again over USB, maybe after pairing again: not with the pairing record kept from before
             d.refresh(&udid);
         }

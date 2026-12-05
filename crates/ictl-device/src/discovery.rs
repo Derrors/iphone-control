@@ -4,25 +4,31 @@
 //! is on for ([`Discovery::set_targets`]) this browses Bonjour `_apple-mobdev2._tcp`, recognises a phone by the
 //! `authTag` it publishes for this host's pairing record (iOS 26.4 and later; before, by the Wi-Fi MAC address in the
 //! instance name), and holds lockdown's heartbeat to it: without one the phone closes, within seconds, every
-//! service it starts for this host. While the heartbeat lives the phone is listed by [`crate::list_endpoints`] as a
-//! Wi-Fi endpoint, and [`crate::Device`] reaches it straight at its address over paired, pinned TLS with the pairing
-//! record kept here, as it does the network devices macOS's usbmuxd lists.
+//! service it starts for this host. While the heartbeat lives the phone is listed by [`crate::list_endpoints_with`]
+//! as a Wi-Fi endpoint, and [`crate::Device::from_endpoint_with`] reaches it straight at its address over paired,
+//! pinned TLS with the pairing record kept here, as it does the network devices macOS's usbmuxd lists.
 //!
 //! An advertisement is unauthenticated multicast: anyone on the network can replay one. It only says which addresses
-//! to try; the phone is authenticated by the TLS check. So every address of every matching advertisement is tried in
-//! turn (the newest first), one that leads elsewhere costs a failed handshake, and the pairing record is never given
-//! up because of one.
+//! to try; the phone is authenticated by the TLS check. Candidate addresses are raced with Happy Eyeballs (RFC 8305)
+//! staggering across IPv4/IPv6 families so a blackholed address never stalls discovery for a full timeout; the first
+//! candidate that completes paired TLS AND the initial Marco/Polo heartbeat exchange wins, and every losing probe is
+//! cancelled immediately. A phone that drops before its first Marco/Polo never flaps the daemon's endpoint list.
 //!
-//! One heartbeat per phone and host: a phone this process found is kept alive by this process only.
+//! One heartbeat per phone and host: [`Discovery`] is an owned handle (no process-global `OnceLock`), cleanly stopping
+//! its mDNS browser and background heartbeat tasks when dropped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use idevice::heartbeat::HeartbeatClient;
 use idevice::pairing_file::PairingFile;
+use idevice::{HeartbeatError, IdeviceError};
 
 use crate::{Device, DeviceError, Endpoint, Link, Result, limit};
 
@@ -35,6 +41,15 @@ const RETRY_MIN: Duration = Duration::from_secs(2);
 const RETRY_MAX: Duration = Duration::from_secs(30);
 /// Connecting, the paired TLS session and starting the heartbeat service
 const ATTACH: Duration = Duration::from_secs(10);
+/// Upper bound on sending a `Polo` reply so a half-open Wi-Fi socket cannot wedge the heartbeat task
+const POLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Stagger delay between Happy Eyeballs candidates: each probe performs TCP + paired Lockdown TLS +
+/// `StartService(heartbeat)` + Heartbeat TLS + the first Marco/Polo (~300-800 ms on healthy Wi-Fi), so waiting 1.2 s
+/// avoids spawning a redundant concurrent heartbeat on healthy dual-stack phones while still beating a 10 s blackhole
+/// by ~8x (and fast failures like ECONNREFUSED kick off the next candidate immediately).
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(1200);
+/// Cap concurrent probes per target so a spoofed mDNS burst with many IPs cannot spawn unbounded handshakes
+const MAX_CONCURRENT_ATTEMPTS: usize = 4;
 /// The phone's first heartbeat interval before it says one (it says 10 s)
 const FIRST_INTERVAL: u64 = 10;
 /// A heartbeat this much later than the interval the phone gave means it is gone
@@ -48,62 +63,88 @@ const LOCKDOWN_DIR: &str = "/var/lib/lockdown";
 /// A pairing record is a few KiB
 const PAIRING_MAX: u64 = 64 * 1024;
 
-static DISCOVERY: OnceLock<Discovery> = OnceLock::new();
-static NEXT_ID: AtomicU32 = AtomicU32::new(FIRST_ID);
-/// Numbers each read of a pairing record: only the latest one for a phone may store what it read
-static NEXT_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Structured reason why a Wi-Fi discovery attempt failed or an active heartbeat session ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LostReason {
+    /// Pairing record could not be read from usbmuxd or `/var/lib/lockdown`.
+    PairingUnavailable(String),
+    /// Paired TLS identity verification failed (device certificate mismatch or rotated pairing).
+    IdentityFailed(String),
+    /// TCP connect, TLS handshake, or heartbeat start failed/timed out before the first Marco/Polo exchange.
+    AttachFailed(String),
+    /// Waiting for the phone's `Marco` ping timed out (phone asleep or off the network).
+    MarcoTimeout(String),
+    /// Phone sent `SleepyTime` before disconnecting.
+    SleepyTime,
+    /// Sending our `Polo` reply failed or timed out (half-open/dead Wi-Fi socket).
+    PoloFailed(String),
+    /// Phone closed or errored the heartbeat stream.
+    Disconnected(String),
+}
 
-/// Starts browsing for, and keeping alive, the phones later named by [`Discovery::set_targets`]. Once per process;
-/// later calls return the running one. `on_change` is called (from any thread) whenever a phone is found or lost, so
-/// the caller lists the endpoints again. Must be called within a Tokio runtime
-pub fn start(on_change: impl Fn() + Send + Sync + 'static) -> Result<&'static Discovery> {
-    if let Some(d) = DISCOVERY.get() {
-        return Ok(d);
+impl LostReason {
+    pub fn is_identity_failure(&self) -> bool {
+        matches!(self, Self::IdentityFailed(_))
     }
-    let mdns = mdns_sd::ServiceDaemon::new().map_err(|e| DeviceError::Idevice(format!("mDNS: {e}")))?;
-    let events = mdns.browse(SERVICE).map_err(|e| DeviceError::Idevice(format!("mDNS: {e}")))?;
-    let shared = Arc::new(Shared {
-        targets: Mutex::new(HashMap::new()),
-        adverts: Mutex::new(HashMap::new()),
-        kick: tokio::sync::Notify::new(),
-        on_change: Box::new(on_change),
-        _mdns: mdns,
-    });
-    let d = DISCOVERY.get_or_init(|| Discovery(shared.clone()));
-    if Arc::ptr_eq(&d.0, &shared) {
-        let browsing = shared.clone();
-        std::thread::Builder::new().name("ictl-mdns".into()).spawn(move || browse(&browsing, &events))?;
-        tokio::spawn(manage(shared));
-        tracing::info!(
-            "{}",
-            ictl_l10n::log_tr!(
-                "开始在局域网里找打开了 Wi-Fi 控制的手机",
-                "Browsing the network for Wi-Fi-enabled phones"
-            )
-        );
+
+    /// Priority when summarizing multiple failed candidates in a Happy Eyeballs round (higher = more actionable).
+    fn priority(&self) -> u8 {
+        match self {
+            Self::IdentityFailed(_) => 6,
+            Self::SleepyTime => 5,
+            Self::PoloFailed(_) => 4,
+            Self::MarcoTimeout(_) => 3,
+            Self::Disconnected(_) => 2,
+            Self::AttachFailed(_) => 1,
+            Self::PairingUnavailable(_) => 0,
+        }
     }
-    Ok(d)
 }
 
-/// The running discovery, if [`start`] was called
-pub fn get() -> Option<&'static Discovery> {
-    DISCOVERY.get()
+impl fmt::Display for LostReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PairingUnavailable(d) => write!(f, "pairing unavailable: {d}"),
+            Self::IdentityFailed(d) => write!(f, "identity verification failed: {d}"),
+            Self::AttachFailed(d) => write!(f, "attach failed: {d}"),
+            Self::MarcoTimeout(d) => write!(f, "heartbeat Marco timeout: {d}"),
+            Self::SleepyTime => f.write_str("device went to sleep (SleepyTime)"),
+            Self::PoloFailed(d) => write!(f, "heartbeat Polo failed: {d}"),
+            Self::Disconnected(d) => write!(f, "heartbeat disconnected: {d}"),
+        }
+    }
 }
 
-/// The pairing record kept for the phone found as `ep`, for [`Device::from_endpoint`]
-pub(crate) fn pairing_for(ep: &Endpoint) -> Option<PairingFile> {
-    let shared = &get()?.0;
-    let targets = shared.lock_targets();
-    let t = targets.get(&key(&ep.udid))?;
-    (t.last_id == Some(ep.device_id)).then(|| t.pairing.clone()).flatten()
+/// Owned handle to a running Wi-Fi Bonjour discovery and heartbeat supervisor.
+///
+/// Cloning shares the same underlying supervisor; dropping the last handle cleanly shuts down the mDNS browser
+/// thread, the manager task, and all active heartbeat tasks.
+#[derive(Clone)]
+pub struct Discovery(Arc<DiscoveryInner>);
+
+struct DiscoveryInner {
+    shared: Arc<Shared>,
+    manager: tokio::task::AbortHandle,
+    mdns: mdns_sd::ServiceDaemon,
 }
 
-/// Whether `ep` is a phone this process found and keeps alive (not one usbmuxd lists)
-pub fn owns(ep: &Endpoint) -> bool {
-    get().is_some_and(|d| d.0.lock_targets().get(&key(&ep.udid)).is_some_and(|t| t.last_id == Some(ep.device_id)))
+impl Drop for DiscoveryInner {
+    fn drop(&mut self) {
+        self.manager.abort();
+        {
+            let mut targets = self.shared.lock_targets();
+            for t in targets.values_mut() {
+                if let Some(task) = t.task.take() {
+                    task.abort();
+                }
+            }
+            // Clear targets so an in-flight probe/heartbeat that was waiting for the lock cannot write back
+            // `t.attached` or invoke `on_change` after shutdown.
+            targets.clear();
+        }
+        let _ = self.mdns.shutdown();
+    }
 }
-
-pub struct Discovery(Arc<Shared>);
 
 /// What [`Discovery`] knows of one phone, for `doctor`
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,19 +155,104 @@ pub struct Report {
     pub advertised: bool,
     /// The address being tried, else the one it was last held at
     pub address: Option<SocketAddr>,
-    /// Why the last attempt failed, or why it was lost
+    /// Human-readable summary of why the last attempt failed or why it was lost
     pub last_error: Option<String>,
+    /// Structured classification of the last failure or loss
+    pub last_reason: Option<LostReason>,
 }
 
 impl Discovery {
+    /// Starts browsing for, and keeping alive, the phones later named by [`Discovery::set_targets`].
+    /// `on_change` is called (from any thread) whenever a phone is found or lost, so the caller lists the endpoints
+    /// again. Must be called within a Tokio runtime.
+    pub fn start(on_change: impl Fn() + Send + Sync + 'static) -> Result<Self> {
+        let mdns = mdns_sd::ServiceDaemon::new().map_err(|e| DeviceError::Idevice(format!("mDNS: {e}")))?;
+        let events = mdns.browse(SERVICE).map_err(|e| DeviceError::Idevice(format!("mDNS: {e}")))?;
+        let shared = Arc::new(Shared::new(on_change));
+        let browsing = Arc::downgrade(&shared);
+        std::thread::Builder::new().name("ictl-mdns".into()).spawn(move || browse(browsing, &events))?;
+        let manager = tokio::spawn(manage(shared.clone())).abort_handle();
+        tracing::info!(
+            "{}",
+            ictl_l10n::log_tr!(
+                "开始在局域网里找打开了 Wi-Fi 控制的手机",
+                "Browsing the network for Wi-Fi-enabled phones"
+            )
+        );
+        Ok(Self(Arc::new(DiscoveryInner { shared, manager, mdns })))
+    }
+
     /// The phones to look for and keep alive (the ones Wi-Fi control is on for). The others are let go of at once
     pub fn set_targets<'a>(&self, udids: impl IntoIterator<Item = &'a str>) {
+        self.0.shared.set_targets(udids);
+    }
+
+    /// Wi-Fi control was turned on again for `udid` (over USB, maybe after pairing again): its pairing record is read
+    /// anew and it is tried at once
+    pub fn refresh(&self, udid: &str) {
+        self.0.shared.refresh(udid);
+    }
+
+    /// The phones reachable now, as Wi-Fi endpoints
+    pub fn endpoints(&self) -> Vec<Endpoint> {
+        self.0.shared.endpoints()
+    }
+
+    pub fn report(&self, udid: &str) -> Option<Report> {
+        self.0.shared.report(udid)
+    }
+
+    /// Whether `ep` is a phone this discovery instance found and keeps alive (not one usbmuxd lists)
+    pub fn owns(&self, ep: &Endpoint) -> bool {
+        self.0.shared.owns(ep)
+    }
+
+    /// The pairing record kept for the phone found as `ep`, for [`Device::from_endpoint_with`]
+    pub(crate) fn pairing_for(&self, ep: &Endpoint) -> Option<PairingFile> {
+        self.0.shared.pairing_for(ep)
+    }
+}
+
+struct Shared {
+    /// By upper-case UDID. Lock order: `targets`, then `adverts`
+    targets: Mutex<HashMap<String, Target>>,
+    /// Advertisements seen, by instance name
+    adverts: Mutex<HashMap<String, Advert>>,
+    kick: tokio::sync::Notify,
+    on_change: Box<dyn Fn() + Send + Sync>,
+    /// Per-instance attachment ID generator (no process-global static counter)
+    next_id: AtomicU32,
+    /// Numbers each read of a pairing record: only the latest one for a phone may store what it read
+    next_read: AtomicU64,
+}
+
+impl Shared {
+    fn new(on_change: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            targets: Mutex::new(HashMap::new()),
+            adverts: Mutex::new(HashMap::new()),
+            kick: tokio::sync::Notify::new(),
+            on_change: Box::new(on_change),
+            next_id: AtomicU32::new(FIRST_ID),
+            next_read: AtomicU64::new(1),
+        }
+    }
+
+    fn lock_targets(&self) -> std::sync::MutexGuard<'_, HashMap<String, Target>> {
+        self.targets.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn lock_adverts(&self) -> std::sync::MutexGuard<'_, HashMap<String, Advert>> {
+        self.adverts.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn set_targets<'a>(&self, udids: impl IntoIterator<Item = &'a str>) {
         let mut wanted: Vec<(String, &str)> = udids.into_iter().map(|u| (key(u), u)).collect();
         let mut keys = std::collections::HashSet::new();
         wanted.retain(|(k, _)| keys.insert(k.clone()));
         let mut changed = false;
         {
-            let mut targets = self.0.lock_targets();
+            let mut targets = self.lock_targets();
             if targets.len() == wanted.len() && wanted.iter().all(|(k, _)| targets.contains_key(k)) {
                 return;
             }
@@ -145,59 +271,54 @@ impl Discovery {
             }
         }
         if changed {
-            (self.0.on_change)();
+            (self.on_change)();
         }
-        self.0.kick.notify_one();
+        self.kick.notify_one();
     }
 
-    /// Wi-Fi control was turned on again for `udid` (over USB, maybe after pairing again): its pairing record is read
-    /// anew and it is tried at once
-    pub fn refresh(&self, udid: &str) {
-        if let Some(t) = self.0.lock_targets().get_mut(&key(udid)) {
+    fn refresh(&self, udid: &str) {
+        if let Some(t) = self.lock_targets().get_mut(&key(udid)) {
             t.reread_pairing = true;
             t.retry_at = None;
-            t.tried.clear();
             t.failures = 0;
+            // If a probe round is currently in flight (not yet attached), abort it AND clear `last_id` so the
+            // cancelled probe cannot race into `attached()` with its stale `round_id` and leave a permanent ghost.
+            if t.attached.is_none()
+                && let Some(task) = t.task.take()
+            {
+                task.abort();
+                t.last_id = None;
+                t.trying = None;
+            }
         }
-        self.0.kick.notify_one();
+        self.kick.notify_one();
     }
 
-    /// The phones reachable now, as Wi-Fi endpoints
-    pub fn endpoints(&self) -> Vec<Endpoint> {
-        self.0.lock_targets().values().filter_map(|t| t.attached.clone()).collect()
+    fn endpoints(&self) -> Vec<Endpoint> {
+        self.lock_targets().values().filter_map(|t| t.attached.clone()).collect()
     }
 
-    pub fn report(&self, udid: &str) -> Option<Report> {
-        let targets = self.0.lock_targets();
+    fn report(&self, udid: &str) -> Option<Report> {
+        let targets = self.lock_targets();
         let t = targets.get(&key(udid))?;
-        let advertised = t.pairing.as_ref().is_some_and(|p| self.0.lock_adverts().values().any(|a| a.matches(p)));
+        let advertised = t.pairing.as_ref().is_some_and(|p| self.lock_adverts().values().any(|a| a.matches(p)));
         Some(Report {
             reachable: t.attached.is_some(),
             advertised,
             address: t.trying.or(t.reached),
-            last_error: t.last_error.clone(),
+            last_error: t.last_reason.as_ref().map(ToString::to_string),
+            last_reason: t.last_reason.clone(),
         })
     }
-}
 
-struct Shared {
-    /// By upper-case UDID. Lock order: `targets`, then `adverts`
-    targets: Mutex<HashMap<String, Target>>,
-    /// Advertisements seen, by instance name
-    adverts: Mutex<HashMap<String, Advert>>,
-    kick: tokio::sync::Notify,
-    on_change: Box<dyn Fn() + Send + Sync>,
-    /// Browsing stops when it is dropped
-    _mdns: mdns_sd::ServiceDaemon,
-}
-
-impl Shared {
-    fn lock_targets(&self) -> std::sync::MutexGuard<'_, HashMap<String, Target>> {
-        self.targets.lock().unwrap_or_else(|p| p.into_inner())
+    fn owns(&self, ep: &Endpoint) -> bool {
+        self.lock_targets().get(&key(&ep.udid)).is_some_and(|t| t.last_id == Some(ep.device_id))
     }
 
-    fn lock_adverts(&self) -> std::sync::MutexGuard<'_, HashMap<String, Advert>> {
-        self.adverts.lock().unwrap_or_else(|p| p.into_inner())
+    fn pairing_for(&self, ep: &Endpoint) -> Option<PairingFile> {
+        let targets = self.lock_targets();
+        let t = targets.get(&key(&ep.udid))?;
+        (t.last_id == Some(ep.device_id)).then(|| t.pairing.clone()).flatten()
     }
 }
 
@@ -208,23 +329,22 @@ struct Target {
     /// Read the pairing record again before the next attempt, keeping this one should that fail. Cleared when the read
     /// starts: set again meanwhile (`wifi on`), it is read once more after
     reread_pairing: bool,
-    /// The read of the pairing record started last ([`NEXT_READ`])
+    /// The read of the pairing record started last (`Shared::next_read`)
     pairing_read: u64,
-    /// The attachment kept alive now
+    /// The attachment kept alive now (populated only AFTER the first Marco/Polo exchange completes)
     attached: Option<Endpoint>,
-    /// The id of the last attachment tried (whose heartbeat may be running)
+    /// The id of the last attachment round tried (whose probe race or heartbeat may be running)
     last_id: Option<u32>,
-    /// Reading the pairing record, an attempt, or a held heartbeat
+    /// Reading the pairing record, a Happy Eyeballs probe race, or a held heartbeat
     task: Option<tokio::task::AbortHandle>,
+    /// Primary candidate address currently being probed
     trying: Option<SocketAddr>,
     /// Where it was last held: tried after the advertised addresses
     reached: Option<SocketAddr>,
-    /// The addresses that failed since the last round began
-    tried: Vec<SocketAddr>,
     retry_at: Option<Instant>,
-    /// Rounds failed (or heartbeats lost before one exchange) in a row
+    /// Rounds failed in a row (reset once a real Marco/Polo exchange succeeds)
     failures: u32,
-    last_error: Option<String>,
+    last_reason: Option<LostReason>,
 }
 
 impl Target {
@@ -239,10 +359,9 @@ impl Target {
             task: None,
             trying: None,
             reached: None,
-            tried: Vec::new(),
             retry_at: None,
             failures: 0,
-            last_error: None,
+            last_reason: None,
         }
     }
 
@@ -369,6 +488,34 @@ fn candidates<'a>(
     out
 }
 
+/// Interleaves address families (RFC 8305 §4 Happy Eyeballs) while keeping relative order within each family and
+/// starting with the first candidate's family. If only one family is present, returns `cands` unchanged.
+fn happy_eyeballs_order(cands: &[SocketAddr]) -> Vec<SocketAddr> {
+    let Some(first) = cands.first() else {
+        return Vec::new();
+    };
+    let prefer_v4 = first.is_ipv4();
+    let mut primary = VecDeque::new();
+    let mut secondary = VecDeque::new();
+    for &addr in cands {
+        if addr.is_ipv4() == prefer_v4 {
+            primary.push_back(addr);
+        } else {
+            secondary.push_back(addr);
+        }
+    }
+    let mut out = Vec::with_capacity(cands.len());
+    while !primary.is_empty() || !secondary.is_empty() {
+        if let Some(a) = primary.pop_front() {
+            out.push(a);
+        }
+        if let Some(b) = secondary.pop_front() {
+            out.push(b);
+        }
+    }
+    out
+}
+
 fn key(udid: &str) -> String {
     udid.to_ascii_uppercase()
 }
@@ -386,8 +533,11 @@ pub async fn has_pairing_record(udid: &str) -> bool {
 
 /// mDNS's events, on its own thread: keeps [`Shared::adverts`], and has a phone tried at once when an advertisement
 /// for it is new or says something new
-fn browse(shared: &Shared, events: &mdns_sd::Receiver<mdns_sd::ServiceEvent>) {
+fn browse(weak: Weak<Shared>, events: &mdns_sd::Receiver<mdns_sd::ServiceEvent>) {
     while let Ok(event) = events.recv() {
+        let Some(shared) = weak.upgrade() else {
+            break;
+        };
         match event {
             mdns_sd::ServiceEvent::ServiceResolved(s) => {
                 let name = s.get_fullname().to_owned();
@@ -417,7 +567,6 @@ fn browse(shared: &Shared, events: &mdns_sd::Receiver<mdns_sd::ServiceEvent>) {
                 for t in shared.lock_targets().values_mut().filter(|t| t.task.is_none()) {
                     if t.pairing.as_ref().is_some_and(|p| advert.matches(p)) {
                         t.retry_at = None;
-                        t.tried.clear();
                         woken = true;
                     }
                 }
@@ -434,8 +583,8 @@ fn browse(shared: &Shared, events: &mdns_sd::Receiver<mdns_sd::ServiceEvent>) {
 }
 
 /// Starts what is due for every phone wanted that has nothing running: reading its pairing record (each on its own,
-/// so a stuck usbmuxd holds up no other phone), or an attempt at its next address. Then waits for the next one due or
-/// a kick (a target or an advertisement changed, something ended)
+/// so a stuck usbmuxd holds up no other phone), or a Happy Eyeballs attach round across its candidate addresses.
+/// Then waits for the next one due or a kick (a target or an advertisement changed, something ended).
 async fn manage(shared: Arc<Shared>) {
     loop {
         let now = Instant::now();
@@ -448,7 +597,7 @@ async fn manage(shared: Arc<Shared>) {
                 }
                 if t.pairing.is_none() || t.reread_pairing {
                     t.reread_pairing = false;
-                    t.pairing_read = NEXT_READ.fetch_add(1, Ordering::Relaxed);
+                    t.pairing_read = shared.next_read.fetch_add(1, Ordering::Relaxed);
                     let task = tokio::spawn(load_pairing(shared.clone(), k.clone(), t.udid.clone(), t.pairing_read));
                     t.task = Some(task.abort_handle());
                 } else {
@@ -490,7 +639,7 @@ async fn load_pairing(shared: Arc<Shared>, k: String, udid: String, read_id: u64
                 if t.pairing.is_none() {
                     t.back_off();
                 }
-                t.last_error = Some(e.to_string());
+                t.last_reason = Some(LostReason::PairingUnavailable(e.to_string()));
             }
         }
     }
@@ -548,58 +697,196 @@ fn read_lockdown_file(dir: &Path, udid: &str) -> std::result::Result<PairingFile
     PairingFile::from_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Tries the phone's next address not tried this round. When every one has failed, the round is over: it waits
-/// longer each time. With none known yet, it waits for an advertisement
+/// Starts a Happy Eyeballs attach round across all candidate addresses for target `k`.
+/// With none known yet, waits for an advertisement.
 fn try_attach(shared: &Arc<Shared>, k: &str) {
     let mut targets = shared.lock_targets();
     let Some(t) = targets.get_mut(k) else { return };
     let Some(pairing) = t.pairing.clone() else { return };
-    let cands = candidates(shared.lock_adverts().values(), (&pairing.host_id, &pairing.wifi_mac_address), t.reached);
-    let Some(address) = cands.iter().copied().find(|a| !t.tried.contains(a)) else {
-        if t.tried.is_empty() {
-            t.retry_at = Some(Instant::now() + RETRY_MAX);
-        } else {
-            t.tried.clear();
-            t.back_off();
-        }
+    let raw_cands =
+        candidates(shared.lock_adverts().values(), (&pairing.host_id, &pairing.wifi_mac_address), t.reached);
+    let cands = happy_eyeballs_order(&raw_cands);
+    let Some(&primary) = cands.first() else {
+        t.retry_at = Some(Instant::now() + RETRY_MAX);
         return;
     };
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let ep = Endpoint { udid: t.udid.clone(), device_id: id, link: Link::Wifi, network_address: Some(address) };
-    t.last_id = Some(id);
-    t.trying = Some(address);
-    let task = tokio::spawn(keep_alive(shared.clone(), ep, pairing));
+    let round_id = shared.next_id.fetch_add(1, Ordering::Relaxed);
+    let udid = t.udid.clone();
+    t.last_id = Some(round_id);
+    t.trying = Some(primary);
+    let task = tokio::spawn(keep_alive_race(shared.clone(), udid, round_id, cands, pairing));
     t.task = Some(task.abort_handle());
 }
 
-/// Holds the phone's heartbeat for as long as it answers: it is listed from the moment the service starts
-async fn keep_alive(shared: Arc<Shared>, ep: Endpoint, pairing: PairingFile) {
-    let device = Device::build(&ep, Some(pairing));
-    let started = limit(ictl_l10n::text!("开始保活", "start the heartbeat"), ATTACH, device.heartbeat()).await;
-    let mut heartbeat = match started {
-        Ok(h) => h,
-        Err(e) => return shared.failed(&ep, e.to_string(), device.identity_failed()),
+/// Races `cands` with Happy Eyeballs staggering: launches the next candidate after `delay` OR immediately when an
+/// in-flight candidate fails, capping concurrency at `max_concurrent`. The first `Ok` cancels all losing tasks.
+async fn race_candidates<T, E, F, Fut>(
+    cands: Vec<SocketAddr>,
+    delay: Duration,
+    max_concurrent: usize,
+    attempt: F,
+) -> std::result::Result<T, Vec<(SocketAddr, E)>>
+where
+    T: Send + 'static,
+    E: Send + 'static,
+    F: Fn(SocketAddr) -> Fut,
+    Fut: Future<Output = std::result::Result<T, E>> + Send + 'static,
+{
+    let max_concurrent = max_concurrent.max(1);
+    let mut iter = cands.into_iter().peekable();
+    let mut in_flight: tokio::task::JoinSet<(SocketAddr, std::result::Result<T, E>)> = tokio::task::JoinSet::new();
+    let mut errors = Vec::new();
+
+    let Some(first) = iter.next() else {
+        return Err(errors);
     };
+    let fut = attempt(first);
+    in_flight.spawn(async move { (first, fut.await) });
+    let mut next_launch = tokio::time::Instant::now() + delay;
+
+    while !in_flight.is_empty() {
+        let can_spawn = iter.peek().is_some() && in_flight.len() < max_concurrent;
+        if can_spawn {
+            tokio::select! {
+                joined = in_flight.join_next() => {
+                    match joined {
+                        Some(Ok((_, Ok(winner)))) => {
+                            in_flight.abort_all();
+                            return Ok(winner);
+                        }
+                        Some(Ok((addr, Err(err)))) => {
+                            errors.push((addr, err));
+                            if let Some(next) = iter.next() {
+                                let fut = attempt(next);
+                                in_flight.spawn(async move { (next, fut.await) });
+                                next_launch = tokio::time::Instant::now() + delay;
+                            }
+                        }
+                        Some(Err(_)) | None => {}
+                    }
+                }
+                () = tokio::time::sleep_until(next_launch) => {
+                    if let Some(next) = iter.next() {
+                        let fut = attempt(next);
+                        in_flight.spawn(async move { (next, fut.await) });
+                        next_launch = tokio::time::Instant::now() + delay;
+                    }
+                }
+            }
+        } else {
+            match in_flight.join_next().await {
+                Some(Ok((_, Ok(winner)))) => {
+                    in_flight.abort_all();
+                    return Ok(winner);
+                }
+                Some(Ok((addr, Err(err)))) => {
+                    errors.push((addr, err));
+                    if let Some(next) = iter.next() {
+                        let fut = attempt(next);
+                        in_flight.spawn(async move { (next, fut.await) });
+                        next_launch = tokio::time::Instant::now() + delay;
+                    }
+                }
+                Some(Err(_)) | None => {}
+            }
+        }
+    }
+    Err(errors)
+}
+
+fn classify_marco_error(e: IdeviceError, initial: bool) -> LostReason {
+    match e {
+        IdeviceError::Heartbeat(HeartbeatError::SleepyTime) => LostReason::SleepyTime,
+        IdeviceError::Heartbeat(HeartbeatError::Timeout) => LostReason::MarcoTimeout(e.to_string()),
+        IdeviceError::DeviceIdentityVerification => LostReason::IdentityFailed(e.to_string()),
+        other if initial => LostReason::AttachFailed(other.to_string()),
+        other => LostReason::Disconnected(other.to_string()),
+    }
+}
+
+/// Sends `Polo` bounded by `timeout` so a half-open Wi-Fi socket cannot stall the heartbeat loop indefinitely.
+async fn send_polo_timed(heartbeat: &mut HeartbeatClient, timeout: Duration) -> std::result::Result<(), LostReason> {
+    match tokio::time::timeout(timeout, heartbeat.send_polo()).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(LostReason::PoloFailed(e.to_string())),
+        Err(_) => Err(LostReason::PoloFailed(format!("send_polo timed out after {} s", timeout.as_secs()))),
+    }
+}
+
+/// Completes the initial `Marco` -> `Polo` exchange before emitting `attached`, preventing asleep phones that accept
+/// TCP + `StartService(heartbeat)` and immediately close from flapping the daemon's endpoint list.
+async fn exchange_first_heartbeat(
+    heartbeat: &mut HeartbeatClient,
+    first_interval: u64,
+    polo_timeout: Duration,
+) -> std::result::Result<u64, LostReason> {
+    let next = heartbeat.get_marco(first_interval + INTERVAL_SLACK).await.map_err(|e| classify_marco_error(e, true))?;
+    send_polo_timed(heartbeat, polo_timeout).await?;
+    Ok(next.clamp(1, 60))
+}
+
+/// Connects paired heartbeat on one candidate address and completes the first Marco/Polo exchange.
+async fn probe_candidate(
+    udid: String,
+    round_id: u32,
+    address: SocketAddr,
+    pairing: PairingFile,
+) -> std::result::Result<(Endpoint, HeartbeatClient, u64), LostReason> {
+    let ep = Endpoint { udid, device_id: round_id, link: Link::Wifi, network_address: Some(address) };
+    let device = Device::build(&ep, Some(pairing));
+    let mut heartbeat =
+        match limit(ictl_l10n::text!("开始保活", "start the heartbeat"), ATTACH, device.heartbeat()).await {
+            Ok(h) => h,
+            Err(e) => {
+                return Err(if device.identity_failed() || matches!(e, DeviceError::IdentityVerification) {
+                    LostReason::IdentityFailed(e.to_string())
+                } else {
+                    LostReason::AttachFailed(e.to_string())
+                });
+            }
+        };
+    let interval = exchange_first_heartbeat(&mut heartbeat, FIRST_INTERVAL, POLO_TIMEOUT).await?;
+    Ok((ep, heartbeat, interval))
+}
+
+/// Races all candidate addresses for a phone, emits `attached` ONLY after the winner completes its first Marco/Polo
+/// exchange, and then holds the heartbeat steady-state loop until lost.
+async fn keep_alive_race(
+    shared: Arc<Shared>,
+    udid: String,
+    round_id: u32,
+    cands: Vec<SocketAddr>,
+    pairing: PairingFile,
+) {
+    let winner = race_candidates(cands, HAPPY_EYEBALLS_DELAY, MAX_CONCURRENT_ATTEMPTS, |addr| {
+        probe_candidate(udid.clone(), round_id, addr, pairing.clone())
+    })
+    .await;
+
+    let (ep, mut heartbeat, mut interval) = match winner {
+        Ok(w) => w,
+        Err(failures) => {
+            shared.failed_round(&udid, round_id, failures);
+            return;
+        }
+    };
+
     shared.attached(&ep);
-    let mut interval = FIRST_INTERVAL;
-    let mut steady = false;
     let lost = loop {
         match heartbeat.get_marco(interval + INTERVAL_SLACK).await {
             Ok(next) => interval = next.clamp(1, 60),
-            Err(e) => break e,
+            Err(e) => break classify_marco_error(e, false),
         }
-        if let Err(e) = heartbeat.send_polo().await {
-            break e;
-        }
-        if !steady {
-            steady = true;
-            shared.steady(&ep);
+        if let Err(reason) = send_polo_timed(&mut heartbeat, POLO_TIMEOUT).await {
+            break reason;
         }
     };
-    shared.lost(&ep, lost.to_string());
+    shared.lost(&ep, lost);
 }
 
 impl Shared {
+    /// Emits `attached` after the first Marco/Polo exchange succeeded: the phone is genuinely awake and authenticated,
+    /// so backoff counters reset cleanly here.
     fn attached(&self, ep: &Endpoint) {
         {
             let mut targets = self.lock_targets();
@@ -607,8 +894,8 @@ impl Shared {
             t.attached = Some(ep.clone());
             t.reached = ep.network_address;
             t.trying = None;
-            t.tried.clear();
-            t.last_error = None;
+            t.failures = 0;
+            t.last_reason = None;
         }
         tracing::info!(
             "{}",
@@ -622,60 +909,60 @@ impl Shared {
         (self.on_change)();
     }
 
-    /// One heartbeat exchanged: the phone is really there, so losing it later starts the waits over. Not before: a
-    /// phone that takes the connection and drops it at once (asleep) must not be retried every 2 s
-    fn steady(&self, ep: &Endpoint) {
-        if let Some(t) = self.lock_targets().get_mut(&key(&ep.udid)).filter(|t| t.last_id == Some(ep.device_id)) {
-            t.failures = 0;
-        }
-    }
-
-    /// An attempt at one address failed: the next one is tried at once. One that answered with another identity
-    /// (the address reused, or an advertisement replayed) is no longer where the phone was held, and has its pairing
-    /// record read again (it may have been paired again) without dropping the one it has
-    fn failed(&self, ep: &Endpoint, error: String, identity: bool) {
+    /// Every candidate address in this round failed before completing a Marco/Polo exchange.
+    /// Any candidate that answered with another identity triggers a pairing re-read (without dropping the pairing
+    /// record already held) and clears `reached` if that address was previously held.
+    fn failed_round(&self, udid: &str, round_id: u32, failures: Vec<(SocketAddr, LostReason)>) {
+        let best = failures.iter().max_by_key(|(_, r)| r.priority()).map(|(_, r)| r.clone());
         {
             let mut targets = self.lock_targets();
-            let Some(t) = targets.get_mut(&key(&ep.udid)).filter(|t| t.last_id == Some(ep.device_id)) else { return };
+            let Some(t) = targets.get_mut(&key(udid)).filter(|t| t.last_id == Some(round_id)) else { return };
             t.task = None;
             t.trying = None;
-            t.tried.extend(ep.network_address);
-            if identity {
-                t.reread_pairing = true;
-                if t.reached == ep.network_address {
-                    t.reached = None;
+            for (addr, reason) in &failures {
+                if reason.is_identity_failure() {
+                    t.reread_pairing = true;
+                    if t.reached == Some(*addr) {
+                        t.reached = None;
+                    }
                 }
+                tracing::debug!(
+                    "{}",
+                    ictl_l10n::log_trf!(
+                        "经 Wi-Fi 连 {}（{}）失败：{reason}",
+                        "Reaching {} over Wi-Fi ({}) failed: {reason}",
+                        udid,
+                        addr
+                    )
+                );
             }
-            t.retry_at = None;
-            tracing::debug!(
-                "{}",
-                ictl_l10n::log_trf!(
-                    "经 Wi-Fi 连 {}（{:?}）失败：{error}",
-                    "Reaching {} over Wi-Fi ({:?}) failed: {error}",
-                    ep.udid,
-                    ep.network_address
-                )
-            );
-            t.last_error = Some(error);
+            t.last_reason = best;
+            t.back_off();
         }
         self.kick.notify_one();
     }
 
     /// The heartbeat of a phone that was listed stopped: it is gone (asleep, off the network)
-    fn lost(&self, ep: &Endpoint, error: String) {
+    fn lost(&self, ep: &Endpoint, reason: LostReason) {
         {
             let mut targets = self.lock_targets();
             let Some(t) = targets.get_mut(&key(&ep.udid)).filter(|t| t.last_id == Some(ep.device_id)) else { return };
             t.task = None;
             t.attached = None;
+            if reason.is_identity_failure() {
+                t.reread_pairing = true;
+                if t.reached == ep.network_address {
+                    t.reached = None;
+                }
+            }
             t.back_off();
-            t.last_error = Some(error.clone());
+            t.last_reason = Some(reason.clone());
         }
         tracing::info!(
             "{}",
             ictl_l10n::log_trf!(
-                "经 Wi-Fi 和 {} 的保活断了：{error}",
-                "Lost the heartbeat to {} over Wi-Fi: {error}",
+                "经 Wi-Fi 和 {} 的保活断了：{reason}",
+                "Lost the heartbeat to {} over Wi-Fi: {reason}",
                 ep.udid
             )
         );
@@ -755,6 +1042,20 @@ mod tests {
     }
 
     #[test]
+    fn happy_eyeballs_interleaves_address_families() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let cands = vec![a("192.168.10.31:0"), a("192.168.10.32:0"), a("[2001:db8::1]:0"), a("[2001:db8::2]:0")];
+        assert_eq!(
+            happy_eyeballs_order(&cands),
+            [a("192.168.10.31:0"), a("[2001:db8::1]:0"), a("192.168.10.32:0"), a("[2001:db8::2]:0")]
+        );
+        // Single-family list stays unchanged
+        let v4_only = vec![a("192.168.10.31:0"), a("192.168.10.32:0")];
+        assert_eq!(happy_eyeballs_order(&v4_only), v4_only);
+        assert!(happy_eyeballs_order(&[]).is_empty());
+    }
+
+    #[test]
     fn only_addresses_a_phone_can_have_are_kept_and_only_link_local_ones_keep_their_interface() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
         for bad in ["127.0.0.1", "0.0.0.0", "224.0.0.251", "255.255.255.255", "::1", "::", "ff02::fb"] {
@@ -804,6 +1105,7 @@ mod tests {
     #[test]
     fn a_pairing_record_is_read_from_the_directory_only_for_a_udid_and_not_through_a_link() {
         let dir = std::env::temp_dir().join(format!("ictl-lockdown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let long = "A".repeat(65);
         for bad in ["", "../etc/passwd", "a/b", "x.plist", long.as_str()] {
@@ -826,5 +1128,176 @@ mod tests {
         assert_eq!(backoff(4), RETRY_MIN * 8);
         assert_eq!(backoff(10), RETRY_MAX);
         assert_eq!(backoff(u32::MAX), RETRY_MAX);
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_races_second_candidate_when_first_stalls_and_cancels_loser() {
+        let blackhole: SocketAddr = "192.168.10.31:0".parse().unwrap();
+        let healthy: SocketAddr = "[2001:db8::1]:0".parse().unwrap();
+        let loser_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let flag = loser_dropped.clone();
+        let started = Instant::now();
+        let winner = race_candidates(vec![blackhole, healthy], Duration::from_millis(30), 4, move |addr| {
+            let flag = flag.clone();
+            async move {
+                if addr == blackhole {
+                    let _guard = DropFlag(flag);
+                    std::future::pending::<std::result::Result<SocketAddr, &'static str>>().await
+                } else {
+                    Ok(addr)
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(winner, healthy);
+        assert!(started.elapsed() < Duration::from_secs(1), "should win right after stagger delay, not full timeout");
+        tokio::task::yield_now().await;
+        assert!(loser_dropped.load(Ordering::SeqCst), "losing blackhole probe must be cancelled on win");
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_starts_next_candidate_immediately_on_fast_failure() {
+        let refused: SocketAddr = "192.168.10.31:0".parse().unwrap();
+        let healthy: SocketAddr = "[2001:db8::1]:0".parse().unwrap();
+        let started = Instant::now();
+        let winner = race_candidates(vec![refused, healthy], Duration::from_secs(10), 4, move |addr| async move {
+            if addr == refused { Err("connection refused") } else { Ok(addr) }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(winner, healthy);
+        assert!(started.elapsed() < Duration::from_millis(500), "fast failure must not wait for stagger delay");
+    }
+
+    #[test]
+    fn classify_heartbeat_errors_into_structured_lost_reasons() {
+        assert_eq!(
+            classify_marco_error(IdeviceError::Heartbeat(HeartbeatError::SleepyTime), false),
+            LostReason::SleepyTime
+        );
+        assert!(matches!(
+            classify_marco_error(IdeviceError::Heartbeat(HeartbeatError::Timeout), false),
+            LostReason::MarcoTimeout(_)
+        ));
+        assert!(classify_marco_error(IdeviceError::DeviceIdentityVerification, true).is_identity_failure());
+        assert!(matches!(
+            classify_marco_error(
+                IdeviceError::Socket(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof")),
+                true
+            ),
+            LostReason::AttachFailed(_)
+        ));
+        assert!(matches!(
+            classify_marco_error(
+                IdeviceError::Socket(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof")),
+                false
+            ),
+            LostReason::Disconnected(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn send_polo_timeout_triggers_polo_failed_reason() {
+        // Tiny duplex buffer that is never drained: write_all blocks until timeout fires.
+        let (client_io, _peer_io) = tokio::io::duplex(4);
+        let mut hb = HeartbeatClient::new(idevice::Idevice::new(Box::new(client_io), "test"));
+        let err = send_polo_timed(&mut hb, Duration::from_millis(30)).await.unwrap_err();
+        assert!(matches!(err, LostReason::PoloFailed(ref msg) if msg.contains("timed out")), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn post_marco_polo_attach_requires_first_exchange_before_succeeding() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // 1) Peer closes immediately before sending Marco -> attach fails (no ghost endpoint emitted)
+        let (client_io, peer_io) = tokio::io::duplex(4096);
+        drop(peer_io);
+        let mut hb = HeartbeatClient::new(idevice::Idevice::new(Box::new(client_io), "test"));
+        let err = exchange_first_heartbeat(&mut hb, 2, Duration::from_secs(1)).await.unwrap_err();
+        assert!(matches!(err, LostReason::AttachFailed(_)), "{err:?}");
+
+        // 2) Peer sends Marco { Interval: 10 }, receives Polo -> exchange succeeds and returns interval
+        let (client_io, mut peer_io) = tokio::io::duplex(4096);
+        let peer_task = tokio::spawn(async move {
+            let mut marco = plist::Dictionary::new();
+            marco.insert("Command".into(), "Marco".into());
+            marco.insert("Interval".into(), 10u64.into());
+            let mut xml = Vec::new();
+            plist::to_writer_xml(&mut xml, &plist::Value::Dictionary(marco)).unwrap();
+            peer_io.write_all(&(xml.len() as u32).to_be_bytes()).await.unwrap();
+            peer_io.write_all(&xml).await.unwrap();
+
+            let mut len_buf = [0u8; 4];
+            peer_io.read_exact(&mut len_buf).await.unwrap();
+            let mut polo_buf = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+            peer_io.read_exact(&mut polo_buf).await.unwrap();
+            let polo: plist::Dictionary = plist::from_bytes(&polo_buf).unwrap();
+            assert_eq!(polo.get("Command").and_then(plist::Value::as_string), Some("Polo"));
+        });
+
+        let mut hb = HeartbeatClient::new(idevice::Idevice::new(Box::new(client_io), "test"));
+        let interval = exchange_first_heartbeat(&mut hb, 2, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(interval, 10);
+        peer_task.await.unwrap();
+    }
+
+    #[test]
+    fn discovery_instances_are_isolated_without_global_state() {
+        let a = Shared::new(|| {});
+        let b = Shared::new(|| {});
+        a.set_targets(["00008130-AAAA"]);
+        assert!(a.report("00008130-AAAA").is_some());
+        assert!(b.report("00008130-AAAA").is_none());
+
+        let ep = Endpoint {
+            udid: "00008130-AAAA".into(),
+            device_id: FIRST_ID,
+            link: Link::Wifi,
+            network_address: Some("192.168.10.31:0".parse().unwrap()),
+        };
+        a.lock_targets().get_mut("00008130-AAAA").unwrap().last_id = Some(FIRST_ID);
+        a.attached(&ep);
+        assert!(a.owns(&ep));
+        assert!(!b.owns(&ep));
+        assert_eq!(a.endpoints(), vec![ep]);
+        assert!(b.endpoints().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refresh_clears_last_id_so_cancelled_probe_cannot_leave_ghost_endpoint() {
+        let changes = Arc::new(AtomicU32::new(0));
+        let counter = changes.clone();
+        let shared = Shared::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        shared.set_targets(["00008130-AAAA"]);
+        let ep = Endpoint {
+            udid: "00008130-AAAA".into(),
+            device_id: FIRST_ID,
+            link: Link::Wifi,
+            network_address: Some("192.168.10.31:0".parse().unwrap()),
+        };
+        {
+            let mut targets = shared.lock_targets();
+            let t = targets.get_mut("00008130-AAAA").unwrap();
+            t.last_id = Some(FIRST_ID);
+            t.task = Some(tokio::spawn(std::future::pending::<()>()).abort_handle());
+        }
+        shared.refresh("00008130-AAAA");
+        // Stale cancelled probe racing into attached() must be ignored
+        shared.attached(&ep);
+        assert!(shared.endpoints().is_empty());
+        assert_eq!(changes.load(Ordering::SeqCst), 0);
     }
 }

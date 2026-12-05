@@ -41,9 +41,14 @@ impl Endpoint {
     }
 }
 
-/// usbmuxd's devices, and the Wi-Fi phones [`crate::discovery`] keeps reachable itself (when it runs)
+/// usbmuxd's devices, without own Wi-Fi discovery (for CLI helpers and tests).
 pub async fn list_endpoints() -> Result<Vec<Endpoint>> {
-    let found = crate::discovery::get().map(|d| d.endpoints());
+    list_endpoints_with(None).await
+}
+
+/// usbmuxd's devices, merged with the Wi-Fi phones `discovery` keeps reachable itself (when running).
+pub async fn list_endpoints_with(discovery: Option<&crate::discovery::Discovery>) -> Result<Vec<Endpoint>> {
+    let found = discovery.map(crate::discovery::Discovery::endpoints);
     let tolerate_absent = found.is_some();
     let listed = limit(ictl_l10n::text!("列出 usbmuxd 设备", "list usbmuxd devices"), QUERY, async {
         let mut mux = match usbmuxd_addr().connect(0).await {

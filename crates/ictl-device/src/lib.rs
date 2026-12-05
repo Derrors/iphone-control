@@ -13,7 +13,6 @@
 
 pub mod apps;
 pub mod ax;
-mod coredevice;
 pub mod ddi;
 pub mod discovery;
 mod endpoint;
@@ -21,7 +20,6 @@ pub mod hid;
 mod kept;
 mod media;
 mod models;
-pub mod oslog;
 mod pasteboard;
 mod watch;
 
@@ -33,7 +31,7 @@ use std::time::Duration;
 use idevice::{
     IdeviceError, IdeviceService, RsdService,
     amfi::AmfiClient,
-    core_device::{ImageFormat, ScreenCaptureServiceClient},
+    core_device::{AppServiceClient, ImageFormat, ScreenCaptureServiceClient},
     core_device_proxy::CoreDeviceProxy,
     crashreportcopymobile::CrashReportCopyMobileClient,
     cryptexd::{Cryptex1Assets, install_ddi, installed_ddi},
@@ -41,6 +39,7 @@ use idevice::{
     lockdown::LockdownClient,
     misagent::MisagentClient,
     mobile_image_mounter::ImageMounter,
+    os_trace_relay::{OsTraceRelayClient, OsTraceRelayReceiver, stream_flags},
     provider::{IdeviceProvider, UsbmuxdProvider},
     rsd::RsdHandshake,
     springboardservices::InterfaceOrientation,
@@ -49,7 +48,7 @@ use idevice::{
 };
 
 pub use apps::AppInfo;
-pub use endpoint::{Endpoint, Link, list_devices, list_endpoints, usbmuxd_running};
+pub use endpoint::{Endpoint, Link, list_devices, list_endpoints, list_endpoints_with, usbmuxd_running};
 pub use hid::{Button, HidSession};
 pub use ictl_ui::{Rotation, ScreenSize};
 pub use idevice::usbmuxd::UsbmuxdAddr;
@@ -57,7 +56,7 @@ pub use media::{FULL_BITRATE, LOW_BANDWIDTH_BITRATE, ScreenFeed, ScreenFrame, he
 pub use watch::{MuxEvent, UsbEvent, watch_devices, watch_devices_at, watch_endpoints, watch_endpoints_at};
 
 /// A running log stream from the phone; see [`Device::log_stream`]
-pub struct LogStream(oslog::OsLogStream);
+pub struct LogStream(OsTraceRelayReceiver);
 
 /// One line of the phone's unified log
 #[derive(Debug, Clone)]
@@ -87,13 +86,13 @@ impl LogStream {
             pid: e.pid,
             process: e.filename,
             level: match e.level {
-                1 => LogLevel::Info,
-                2 => LogLevel::Debug,
-                0x10 => LogLevel::Error,
-                0x11 => LogLevel::Fault,
-                _ => LogLevel::Notice,
+                idevice::os_trace_relay::LogLevel::Info => LogLevel::Info,
+                idevice::os_trace_relay::LogLevel::Debug => LogLevel::Debug,
+                idevice::os_trace_relay::LogLevel::Error => LogLevel::Error,
+                idevice::os_trace_relay::LogLevel::Fault => LogLevel::Fault,
+                idevice::os_trace_relay::LogLevel::Notice => LogLevel::Notice,
             },
-            subsystem: e.subsystem.map(|(s, c)| format!("{s}:{c}")),
+            subsystem: e.label.map(|l| format!("{}:{}", l.subsystem, l.category)),
             message: e.message,
         })
     }
@@ -147,9 +146,6 @@ pub enum DeviceError {
     LaunchRefused(i64),
 }
 
-/// 同一时间只装一个包，见 [`Device::install`]
-static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 /// usbmuxd、lockdown 这类一问一答的查询的时限。idevice 读应答没有超时，对方接了连接不应答会一直等
 const QUERY: Duration = Duration::from_secs(15);
 
@@ -173,30 +169,9 @@ impl From<IdeviceError> for DeviceError {
             IdeviceError::PairingDialogResponsePending => Self::PairingPending,
             IdeviceError::UserDeniedPairing => Self::PairingDenied,
             IdeviceError::DeveloperModeNotEnabled => Self::DeveloperModeOff,
-            other => {
-                let s = other.to_string();
-                Self::Idevice(device_error_text(&s).unwrap_or(s))
-            }
+            other => Self::Idevice(other.to_string()),
         }
     }
-}
-
-/// What a CoreDevice error says, out of the archive it comes in: idevice gives the error dictionary as text, with
-/// `userInfoWithNSSecureCoding` as the bytes of an NSKeyedArchive holding `NSLocalizedDescription` («The process
-/// identifier of the launched application could not be determined. It may have already terminated.»). None when
-/// there is none
-fn device_error_text(s: &str) -> Option<String> {
-    let start = s.find("userInfoWithNSSecureCoding")?;
-    let rest = &s[start..];
-    let open = rest.find("Data([")? + "Data([".len();
-    let close = rest[open..].find("])")? + open;
-    let bytes: Vec<u8> =
-        rest[open..close].split(',').map(|n| n.trim().parse::<u8>()).collect::<std::result::Result<_, _>>().ok()?;
-    let v = plist::Value::from_reader(std::io::Cursor::new(bytes)).ok()?;
-    let objects = v.as_dictionary()?.get("$objects")?.as_array()?;
-    // the archive's strings: keys and class names have no spaces, a sentence does
-    let text: Vec<&str> = objects.iter().filter_map(|o| o.as_string()).filter(|t| t.contains(' ')).collect();
-    (!text.is_empty()).then(|| text.join(" "))
 }
 
 pub type Result<T> = std::result::Result<T, DeviceError>;
@@ -365,9 +340,14 @@ impl Device {
     }
 
     pub fn from_endpoint(dev: &Endpoint) -> Self {
+        Self::from_endpoint_with(dev, None)
+    }
+
+    /// Creates a handle for `dev`, taking any cached Wi-Fi pairing record from `discovery` when present.
+    pub fn from_endpoint_with(dev: &Endpoint, discovery: Option<&discovery::Discovery>) -> Self {
         // a phone found by `discovery` carries the pairing record read for it: usbmuxd may not be there to ask
         let pairing = match dev.link {
-            Link::Wifi => discovery::pairing_for(dev),
+            Link::Wifi => discovery.and_then(|d| d.pairing_for(dev)),
             Link::Usb => None,
         };
         Self::build(dev, pairing)
@@ -562,6 +542,28 @@ impl Device {
             Link::Wifi => self.paired_lockdown().await?,
             Link::Usb => LockdownClient::connect(&*self.provider).await?,
         };
+        // Read the entire root lockdown dictionary in one RPC instead of three sequential keyed queries.
+        let mut info = DeviceInfo { udid: self.udid.clone(), ..Default::default() };
+        match lockdown.get_value(None, None).await {
+            Ok(plist::Value::Dictionary(dict)) => {
+                info = device_info_from_dict(&self.udid, &dict);
+                if !info.name.is_empty() && !info.product_type.is_empty() && !info.product_version.is_empty() {
+                    return Ok(info);
+                }
+                tracing::debug!("lockdown root get_value omitted some identity keys, querying missing fields");
+            }
+            Ok(other) => {
+                tracing::debug!(
+                    "lockdown root get_value returned non-dictionary ({other:?}), falling back to keyed queries"
+                );
+            }
+            Err(e) if matches!(e, IdeviceError::Socket(_) | IdeviceError::DeviceIdentityVerification) => {
+                return Err(e.into());
+            }
+            Err(e) => {
+                tracing::debug!("lockdown root get_value failed ({e}), falling back to keyed queries");
+            }
+        }
         let mut get = async |key: &str| -> String {
             match lockdown.get_value(Some(key), None).await {
                 Ok(v) => v.as_string().map(str::to_owned).unwrap_or_default(),
@@ -574,12 +576,16 @@ impl Device {
                 }
             }
         };
-        Ok(DeviceInfo {
-            udid: self.udid.clone(),
-            name: get("DeviceName").await,
-            product_type: get("ProductType").await,
-            product_version: get("ProductVersion").await,
-        })
+        if info.name.is_empty() {
+            info.name = get("DeviceName").await;
+        }
+        if info.product_type.is_empty() {
+            info.product_type = get("ProductType").await;
+        }
+        if info.product_version.is_empty() {
+            info.product_version = get("ProductVersion").await;
+        }
+        Ok(info)
     }
 
     /// 手机上装着的全部描述文件（.mobileprovision 原始内容，经 misagent 读）。装 App 时随包带的描述文件会留在这里，
@@ -644,6 +650,7 @@ impl Device {
                 springboard: None,
                 springboard_app: None,
                 screenshots: None,
+                app_service: None,
                 pasteboard: pasteboard::PasteboardPool::default(),
             })
         })
@@ -682,11 +689,8 @@ impl Device {
         })
     }
 
-    /// 上传并安装 .ipa 或 .app 目录
+    /// 上传并安装 .ipa 或 .app 目录（idevice 每次上传到唯一的 PublicStaging 文件名，支持并发安装）
     pub async fn install(&self, package: &Path) -> Result<()> {
-        // idevice 把每个 .ipa 都上传到手机上同一个文件（PublicStaging/idevice.ipa）：同时装两个会互相覆盖
-        // （重签和 iphone_install_app 撞上、两个会话同时安装）。排队等的时间不算进下面的时限
-        let _one_at_a_time = INSTALLING.lock().await;
         // 含上传几十 MB 的包，USB 2 上也就一两分钟
         let timeout = Duration::from_secs(if self.link == Link::Wifi { 1200 } else { 600 });
         limit(ictl_l10n::text!("安装", "install"), timeout, async {
@@ -739,19 +743,16 @@ impl Device {
         .await
     }
 
-    /// Starts the phone's unified log stream (os_trace_relay), every process, without debug messages.
-    /// Asking for debug messages (what idevice's `start_trace` does) makes every process on the phone produce them:
-    /// about 650 lines a second instead of about 80 on an idle iPhone 15 Pro Max (iOS 27.0.1), and gestures got
-    /// slower and some failed while the stream ran. Most info messages go with them, but some processes still send
-    /// Info entries (MobileTimer on iOS 27.2.1); callers that promise default, Error and Fault only drop those.
-    /// Only what is logged from now on: the historical entries (what idevice asks for too) came first, and readers
-    /// took them for new: the WDA runner a past "Enabling Automation Mode" for a passcode prompt now, `app_logs`
-    /// old lines stamped with the time they arrived
+    /// Starts the phone's unified log stream (`os_trace_relay`), every process, live only without debug messages
+    /// (`stream_flags::LIVE`). Asking for debug messages makes every process on the phone emit them (~650 lines/s
+    /// instead of ~80 on an idle iPhone) and visibly slows gestures; asking for historical entries replays past lines
+    /// as if they just happened.
     pub async fn log_stream(&self) -> Result<LogStream> {
-        let flags = oslog::flags::LIVE;
-        let inner =
-            limit(ictl_l10n::text!("打开日志流", "open the log stream"), QUERY, oslog::start(&*self.provider, flags))
-                .await?;
+        let inner = limit(ictl_l10n::text!("打开日志流", "open the log stream"), QUERY, async {
+            let client = OsTraceRelayClient::connect(&*self.provider).await?;
+            Ok(client.start_trace_with_flags(None, 65_535, stream_flags::LIVE).await?)
+        })
+        .await?;
         Ok(LogStream(inner))
     }
 }
@@ -815,8 +816,11 @@ pub struct Tunnel {
     springboard: Option<(std::time::Instant, i64)>,
     /// SpringBoard 的应用元素，每个无障碍会话问一次（每次读界面省一个请求）
     springboard_app: Option<ictl_ax::ObjectRef>,
-    /// 截屏服务的连接，留着复用（[`Tunnel::screenshot_png`]）
-    screenshots: Option<ScreenCaptureServiceClient<Box<dyn idevice::ReadWrite>>>,
+    /// 截屏服务的连接，留着复用（[`Tunnel::screenshot_png`]）；每次调用前 `take()` 保证取消安全
+    screenshots: Option<kept::Held<ScreenCaptureServiceClient<Box<dyn idevice::ReadWrite>>>>,
+    /// AppService 的复用连接（[`Tunnel::processes`]、[`Tunnel::launch_foreground`]、[`Tunnel::signal`]）；
+    /// 每次调用前 `take()` 保证取消安全
+    app_service: Option<kept::Held<AppServiceClient<Box<dyn idevice::ReadWrite>>>>,
     /// 剪贴板服务的读写复用连接（[`Tunnel::paste_text`]、[`Tunnel::restore_pasteboard`]）
     pasteboard: pasteboard::PasteboardPool,
 }
@@ -900,22 +904,26 @@ impl Tunnel {
     }
 
     /// The screen as PNG, on the screen capture service's connection kept from the last time: the first request on
-    /// a new one does the service's handshake too (0.82 s against 0.30 s for the next ones on a simple screen). A
-    /// connection that fails is dropped and one new one tried
+    /// a new one does the service's handshake too (0.82 s against 0.30 s for the next ones on a simple screen).
+    ///
+    /// Cancellation safety: the kept connection is `take()`n out *before* awaiting and only restored after a complete
+    /// `Ok` round-trip, so an outer timeout never leaves a half-read RemoteXPC stream in the pool.
     pub async fn screenshot_png(&mut self) -> Result<Vec<u8>> {
         limit(ictl_l10n::text!("截图", "screenshot"), Duration::from_secs(30), async {
-            if let Some(c) = self.screenshots.as_mut() {
-                match c.take_screenshot(None, ImageFormat::Png).await {
-                    Ok(png) => return Ok(png),
+            if let Some(mut h) = self.screenshots.take().filter(kept::Held::fresh) {
+                match h.client.take_screenshot(None, ImageFormat::Png).await {
+                    Ok(png) => {
+                        self.screenshots = Some(kept::Held::new(h.client));
+                        return Ok(png);
+                    }
                     Err(e) => {
                         tracing::debug!("screenshot on the kept connection failed, connecting again: {e}");
-                        self.screenshots = None;
                     }
                 }
             }
             let mut c = ScreenCaptureServiceClient::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
             let png = c.take_screenshot(None, ImageFormat::Png).await?;
-            self.screenshots = Some(c);
+            self.screenshots = Some(kept::Held::new(c));
             Ok(png)
         })
         .await
@@ -1032,9 +1040,16 @@ impl Tunnel {
         false
     }
 
-    /// Closes kept pasteboard RemoteXPC connections that have been idle for 120 s.
-    pub fn close_idle_pasteboard(&mut self) {
+    /// Closes kept tunnel RemoteXPC connections (pasteboard, screen capture, app service) idle for `kept::KEEP_FOR`.
+    pub fn close_idle(&mut self) {
         self.pasteboard.drop_idle();
+        let now = std::time::Instant::now();
+        if self.screenshots.as_ref().is_some_and(|h| !h.fresh_at(now)) {
+            self.screenshots = None;
+        }
+        if self.app_service.as_ref().is_some_and(|h| !h.fresh_at(now)) {
+            self.app_service = None;
+        }
     }
 
     /// 在后台启动一个 App（DVT processcontrol，选项 `ActivateSuspended`），先结束已在运行的实例，返回进程号。
@@ -1096,13 +1111,103 @@ impl Tunnel {
         .await
     }
 
-    /// 手机上正在运行的进程：（进程号，可执行文件路径）
-    pub async fn processes(&mut self) -> Result<Vec<(u64, String)>> {
-        use idevice::core_device::AppServiceClient;
-        limit(ictl_l10n::text!("列出进程", "list processes"), Duration::from_secs(20), async {
+    /// Launches an app in front (a running one comes to the front without restarting), with `url` for it to open;
+    /// returns its process. SpringBoard refuses while the phone is locked. Reuses the kept `AppServiceClient`
+    /// connection (cancel-safe via `take()`, retrying once on a fresh connection only for transport failures).
+    pub async fn launch_foreground(&mut self, bundle_id: &str, url: Option<&str>) -> Result<u64> {
+        limit(ictl_l10n::text!("启动 App", "launch the app"), Duration::from_secs(30), async {
+            if let Some(mut h) = self.app_service.take().filter(kept::Held::fresh) {
+                match h
+                    .client
+                    .launch_application_with_payload_url(bundle_id, &[], false, false, None, None, None, url)
+                    .await
+                {
+                    Ok(resp) => {
+                        self.app_service = Some(kept::Held::new(h.client));
+                        return Ok(u64::from(resp.pid));
+                    }
+                    Err(e) if is_app_service_device_error(&e) => {
+                        self.app_service = Some(kept::Held::new(h.client));
+                        return Err(e.into());
+                    }
+                    Err(e) if is_app_service_transport_error(&e) => {
+                        tracing::debug!("appservice launch on kept connection failed, reconnecting: {e}");
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
             let mut c = AppServiceClient::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
-            Ok(c.list_processes()
-                .await?
+            match c.launch_application_with_payload_url(bundle_id, &[], false, false, None, None, None, url).await {
+                Ok(resp) => {
+                    self.app_service = Some(kept::Held::new(c));
+                    Ok(u64::from(resp.pid))
+                }
+                Err(e) if is_app_service_device_error(&e) => {
+                    self.app_service = Some(kept::Held::new(c));
+                    Err(e.into())
+                }
+                Err(e) => Err(e.into()),
+            }
+        })
+        .await
+    }
+
+    /// Sends `pid` a signal (9 ends it) through CoreDevice AppService, reusing the kept connection.
+    pub async fn signal(&mut self, pid: u64, signal: u32) -> Result<()> {
+        limit(ictl_l10n::text!("结束进程", "end a process"), Duration::from_secs(20), async {
+            if let Some(mut h) = self.app_service.take().filter(kept::Held::fresh) {
+                match h.client.send_signal(pid as u32, signal).await {
+                    Ok(_) => {
+                        self.app_service = Some(kept::Held::new(h.client));
+                        return Ok(());
+                    }
+                    Err(e) if is_app_service_device_error(&e) => {
+                        self.app_service = Some(kept::Held::new(h.client));
+                        return Err(e.into());
+                    }
+                    Err(e) if is_app_service_transport_error(&e) => {
+                        tracing::debug!("appservice signal on kept connection failed, reconnecting: {e}");
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let mut c = AppServiceClient::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
+            match c.send_signal(pid as u32, signal).await {
+                Ok(_) => {
+                    self.app_service = Some(kept::Held::new(c));
+                    Ok(())
+                }
+                Err(e) if is_app_service_device_error(&e) => {
+                    self.app_service = Some(kept::Held::new(c));
+                    Err(e.into())
+                }
+                Err(e) => Err(e.into()),
+            }
+        })
+        .await
+    }
+
+    /// 手机上正在运行的进程：（进程号，可执行文件路径）。复用 `AppServiceClient` 长连接（断线自动重连一次）
+    pub async fn processes(&mut self) -> Result<Vec<(u64, String)>> {
+        limit(ictl_l10n::text!("列出进程", "list processes"), Duration::from_secs(20), async {
+            if let Some(mut h) = self.app_service.take().filter(kept::Held::fresh) {
+                match h.client.list_processes().await {
+                    Ok(procs) => {
+                        self.app_service = Some(kept::Held::new(h.client));
+                        return Ok(procs
+                            .into_iter()
+                            .map(|p| (u64::from(p.pid), p.executable_url.map(|u| u.relative).unwrap_or_default()))
+                            .collect());
+                    }
+                    Err(e) => {
+                        tracing::debug!("appservice list_processes on kept connection failed, reconnecting: {e}");
+                    }
+                }
+            }
+            let mut c = AppServiceClient::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
+            let procs = c.list_processes().await?;
+            self.app_service = Some(kept::Held::new(c));
+            Ok(procs
                 .into_iter()
                 .map(|p| (u64::from(p.pid), p.executable_url.map(|u| u.relative).unwrap_or_default()))
                 .collect())
@@ -1147,6 +1252,36 @@ fn process_starts_of(data: Option<&plist::Value>) -> std::collections::HashMap<u
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Extracts [`DeviceInfo`] from a single root lockdown dictionary (`get_value(None, None)`).
+fn device_info_from_dict(udid: &str, dict: &plist::Dictionary) -> DeviceInfo {
+    let get = |k: &str| dict.get(k).and_then(plist::Value::as_string).map(str::to_owned).unwrap_or_default();
+    DeviceInfo {
+        udid: udid.to_owned(),
+        name: get("DeviceName"),
+        product_type: get("ProductType"),
+        product_version: get("ProductVersion"),
+    }
+}
+
+/// Application-level CoreDevice error cleanly delivered over a live RemoteXPC stream (e.g. device locked, ESRCH):
+/// the connection stayed in sync and mutating RPCs must not be retried.
+fn is_app_service_device_error(e: &IdeviceError) -> bool {
+    matches!(e, IdeviceError::CoreDevice(idevice::core_device::CoreDeviceError::DeviceError(_)))
+}
+
+/// Transport/stream error on an idle kept `AppServiceClient` where reconnecting once is safe.
+fn is_app_service_transport_error(e: &IdeviceError) -> bool {
+    matches!(
+        e,
+        IdeviceError::Socket(_)
+            | IdeviceError::NoEstablishedConnection
+            | IdeviceError::SessionInactive
+            | IdeviceError::Xpc(
+                idevice::xpc::errors::XpcError::HttpStreamReset | idevice::xpc::errors::XpcError::HttpGoAway(_)
+            )
+    )
 }
 
 /// A launch's environment as processcontrol takes it
@@ -1269,28 +1404,85 @@ mod tests {
         assert!(!ioreg_has_ios_device(without));
     }
 
+    /// Neither debug messages (they slow the phone) nor the past (it was read as new)
+    #[test]
+    fn the_stream_is_live_only() {
+        use idevice::os_trace_relay::stream_flags::*;
+        assert_eq!(LIVE & (DEBUG | HISTORICAL), 0);
+        assert_eq!(LIVE, PAYLOAD | CALLSTACK);
+    }
+
     #[test]
     fn a_coredevice_error_says_what_it_says() {
-        let mut d = plist::Dictionary::new();
-        d.insert("$version".into(), 100000u64.into());
-        d.insert("$archiver".into(), "NSKeyedArchiver".into());
-        d.insert(
+        let mut dict_class = plist::Dictionary::new();
+        dict_class.insert("$classname".into(), "NSDictionary".into());
+        let mut ui = plist::Dictionary::new();
+        ui.insert("$class".into(), plist::Value::Uid(plist::Uid::new(2)));
+        ui.insert("NS.keys".into(), plist::Value::Array(vec![plist::Value::Uid(plist::Uid::new(3))]));
+        ui.insert("NS.objects".into(), plist::Value::Array(vec![plist::Value::Uid(plist::Uid::new(4))]));
+
+        let mut top = plist::Dictionary::new();
+        top.insert("root".into(), plist::Value::Uid(plist::Uid::new(1)));
+        let mut archive = plist::Dictionary::new();
+        archive.insert("$version".into(), 100000u64.into());
+        archive.insert("$archiver".into(), "NSKeyedArchiver".into());
+        archive.insert("$top".into(), plist::Value::Dictionary(top));
+        archive.insert(
             "$objects".into(),
             plist::Value::Array(vec![
                 "$null".into(),
+                plist::Value::Dictionary(ui),
+                plist::Value::Dictionary(dict_class),
                 "NSLocalizedDescription".into(),
                 "The process identifier of the launched application could not be determined.".into(),
             ]),
         );
         let mut bytes = Vec::new();
-        plist::Value::Dictionary(d).to_writer_binary(&mut bytes).unwrap();
-        let s = format!(
-            "device returned an error: Dictionary({{\"userInfoWithNSSecureCoding\": Data({bytes:?}), \"code\": Integer(1)}})"
-        );
-        assert_eq!(
-            device_error_text(&s).as_deref(),
-            Some("The process identifier of the launched application could not be determined.")
-        );
-        assert_eq!(device_error_text("socket closed"), None);
+        plist::Value::Dictionary(archive).to_writer_binary(&mut bytes).unwrap();
+
+        let mut envelope = plist::Dictionary::new();
+        envelope.insert("code".into(), plist::Value::Integer(1i64.into()));
+        envelope.insert("userInfoWithNSSecureCoding".into(), plist::Value::Data(bytes));
+        let formatted = idevice::utils::ns_error::format_ns_error(&plist::Value::Dictionary(envelope)).unwrap();
+        assert_eq!(formatted, "The process identifier of the launched application could not be determined.");
+
+        let err = DeviceError::from(IdeviceError::CoreDevice(idevice::core_device::CoreDeviceError::DeviceError(
+            formatted.clone(),
+        )));
+        assert!(err.to_string().contains(&formatted), "{err}");
+    }
+
+    #[test]
+    fn device_info_is_extracted_from_single_root_dictionary() {
+        let mut dict = plist::Dictionary::new();
+        dict.insert("DeviceName".into(), "Test iPhone".into());
+        dict.insert("ProductType".into(), "iPhone16,2".into());
+        dict.insert("ProductVersion".into(), "27.2.1".into());
+        let info = device_info_from_dict("00008130-TEST", &dict);
+        assert_eq!(info.udid, "00008130-TEST");
+        assert_eq!(info.name, "Test iPhone");
+        assert_eq!(info.product_type, "iPhone16,2");
+        assert_eq!(info.product_version, "27.2.1");
+
+        let empty = device_info_from_dict("00008130-TEST", &plist::Dictionary::new());
+        assert_eq!((empty.name.as_str(), empty.product_type.as_str(), empty.product_version.as_str()), ("", "", ""));
+    }
+
+    #[test]
+    fn app_service_errors_distinguish_device_rejection_from_dropped_transport() {
+        let locked = IdeviceError::CoreDevice(idevice::core_device::CoreDeviceError::DeviceError("locked".into()));
+        assert!(is_app_service_device_error(&locked));
+        assert!(!is_app_service_transport_error(&locked));
+
+        let reset = IdeviceError::Xpc(idevice::xpc::errors::XpcError::HttpStreamReset);
+        assert!(is_app_service_transport_error(&reset));
+        assert!(!is_app_service_device_error(&reset));
+
+        let io = IdeviceError::Socket(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"));
+        assert!(is_app_service_transport_error(&io));
+
+        let unexpected = IdeviceError::UnexpectedResponse("bad".into());
+        assert!(!is_app_service_device_error(&unexpected));
+        assert!(!is_app_service_transport_error(&unexpected));
     }
 }

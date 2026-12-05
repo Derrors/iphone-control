@@ -134,20 +134,14 @@ pub fn invocation(identifier: u32, selector: &str, args: Vec<Vec<u8>>, expects_r
 
 /// The reply to a message that wants one: an empty acknowledgement, or a return value
 pub fn reply(to: &Frame, value: Option<Value>) -> Vec<u8> {
-    let with_value = value.is_some();
-    let mut b = Message::new(
+    let payload_header = if value.is_some() { PayloadHeader::return_value() } else { PayloadHeader::new() };
+    Message::new(
         MessageHeader::new(0, 1, to.identifier, to.conversation.wrapping_add(1), to.channel, false),
-        PayloadHeader::new(),
+        payload_header,
         None,
         value,
     )
-    .serialize();
-    if with_value {
-        // The payload header follows the 32-byte message header; its first byte is the type, which idevice
-        // doesn't let us set
-        b[32] = MSG_RETURN_VALUE;
-    }
-    b
+    .serialize()
 }
 
 #[cfg(test)]
@@ -162,6 +156,23 @@ mod tests {
         assert_eq!((f.identifier, f.conversation, f.expects_reply, f.msg_type), (9, 0, true, MSG_INVOCATION));
         assert_eq!(f.selector().as_deref(), Some("clientNeedsAccessibility:"));
         assert_eq!(f.first_arg(), Some(Obj::Bool(true)));
+    }
+
+    #[tokio::test]
+    async fn a_reply_carries_return_value_or_ack_type() {
+        let req = Frame {
+            identifier: 7,
+            conversation: 0,
+            channel: 2,
+            expects_reply: true,
+            msg_type: MSG_INVOCATION,
+            aux: Vec::new(),
+            data: Vec::new(),
+        };
+        let ack = read_frame(&mut &reply(&req, None)[..]).await.unwrap();
+        assert_eq!((ack.identifier, ack.conversation, ack.channel, ack.msg_type), (7, 1, 2, MSG_ACK));
+        let val = read_frame(&mut &reply(&req, Some(Value::Boolean(true)))[..]).await.unwrap();
+        assert_eq!((val.identifier, val.conversation, val.channel, val.msg_type), (7, 1, 2, MSG_RETURN_VALUE));
     }
 
     /// A fragment's 32-byte header and its bytes

@@ -155,9 +155,12 @@ features = [
 [dependencies.num-traits]
 version = "0.2.19"
 
+# iphone-control: 本 crate 只用到 object::macho::* / endian / pod，不用压缩段解压；
+# 关掉 default-features 去掉 compression -> ruzstd（RUSTSEC-2026-0344，见 THIRD_PARTY.md）
 [dependencies.object]
 version = "0.36.5"
-features = ["write"]
+default-features = false
+features = ["macho"]
 
 [dependencies.oid-registry]
 version = "0.7.1"
@@ -223,8 +226,12 @@ default-features = false
 [dependencies.ring]
 version = "0.17.8"
 
+[dependencies.getrandom]
+version = "0.4"
+features = ["sys_rng"]
+
 [dependencies.rsa]
-version = "0.9.7"
+version = "0.10"
 
 [dependencies.scroll]
 version = "0.12.0"

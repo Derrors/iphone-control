@@ -491,4 +491,30 @@ mod tests {
         a.check_origin().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    /// The vendored omnisette state writer replaces `state.plist` whole and private (vendor tests aren't run, so here)
+    #[tokio::test]
+    async fn the_anisette_state_is_replaced_whole_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let (a, dir) = acct(true);
+        let path = dir.join("state.plist");
+        std::fs::write(
+            &path,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
+             <key>keychain_identifier</key><data>AAAAAAAAAAAAAAAAAAAAAA==</data>\
+             <key>adi_pb</key><data>AQID</data></dict></plist>",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(a.confirm_anisette_origin().await.unwrap());
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "state.plist" && n != "state.lock")
+            .collect();
+        assert!(left.is_empty(), "no temporary file left: {left:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -32,12 +32,18 @@ impl From<ictl_ax::AxError> for DeviceError {
 const AX_DAEMON_RESTART: Duration = Duration::from_secs(1);
 
 /// SpringBoard's process number is looked up again this long after it was found: a respring gives it a new one, and
-/// the frontmost app would then not be known as SpringBoard (a tunnel can last for days)
-const SPRINGBOARD_RECHECK: Duration = Duration::from_secs(60);
+/// the frontmost app would then not be known as SpringBoard (a tunnel can last for days). Matched to the daemon's
+/// 10-minute PID cache TTL; if reading SpringBoard's elements ever fails it is re-queried immediately anyway.
+const SPRINGBOARD_RECHECK: Duration = Duration::from_secs(600);
 
 /// A process number found at `found` is still the one to go by at `now`
 fn still_fresh(found: Instant, now: Instant) -> bool {
     now.saturating_duration_since(found) < SPRINGBOARD_RECHECK
+}
+
+/// Whether `app_pid` matches the known SpringBoard process number.
+fn is_springboard_front(springboard: Option<i64>, app_pid: i64) -> bool {
+    springboard == Some(app_pid)
 }
 
 /// The phone's process behind remoteAXService
@@ -213,13 +219,36 @@ impl Tunnel {
         if should_reconnect_ax(elements.len(), reused, None, app.pid, Instant::now()) {
             tracing::debug!("remoteAXService: SpringBoard {} reads empty on alert check, reconnecting", app.pid);
             self.close_ax().await;
+            app = {
+                let s = self.ax().await?;
+                frontmost(s, wait).await?
+            };
+            // Another app may have come to the front during reconnect, or SpringBoard may have restarted under a new
+            // PID; re-check against SpringBoard before walking or claiming `springboard_front: true`.
+            if !is_springboard_front(sb, app.pid) {
+                let (overlays, overlays_cutoff) = self.ax_overlays_report(app.pid).await;
+                sb = self.springboard.map(|(_, p)| p).or(sb);
+                if !is_springboard_front(sb, app.pid) {
+                    return Ok(AxScreen {
+                        app: Vec::new(),
+                        app_complete: true,
+                        app_cutoff: None,
+                        overlays,
+                        overlays_complete: overlays_cutoff.is_none(),
+                        overlays_cutoff,
+                        app_pid: app.pid,
+                        springboard_front: false,
+                        at: Instant::now(),
+                    });
+                }
+            }
             let s = self.ax().await?;
-            app = frontmost(s, wait).await?;
             (elements, app_cutoff) = s.walk_report(app, WALK_LIMIT, WALK_BUDGET, prune).await?;
         }
         if elements.is_empty() {
             return Err(nothing_read());
         }
+        let springboard_front = is_springboard_front(sb, app.pid);
         Ok(AxScreen {
             app: elements,
             app_complete: app_cutoff.is_none(),
@@ -228,7 +257,7 @@ impl Tunnel {
             overlays_complete: true,
             overlays_cutoff: None,
             app_pid: app.pid,
-            springboard_front: true,
+            springboard_front,
             at: Instant::now(),
         })
     }
@@ -408,13 +437,17 @@ async fn frontmost(s: &AxSession, wait: Duration) -> Result<ObjectRef> {
 mod wedge_tests {
     use super::*;
 
-    /// SpringBoard's number is gone by for a minute, then looked up again (it gets a new one when it restarts)
+    /// SpringBoard's number is gone by for 10 minutes, then looked up again (it gets a new one when it restarts)
     #[test]
     fn springboard_s_number_is_looked_up_again() {
         let t0 = Instant::now();
-        assert!(still_fresh(t0, t0 + Duration::from_secs(30)));
+        assert_eq!(SPRINGBOARD_RECHECK, Duration::from_secs(600));
+        assert!(still_fresh(t0, t0 + Duration::from_secs(300)));
         assert!(!still_fresh(t0, t0 + SPRINGBOARD_RECHECK));
         assert!(still_fresh(t0 + Duration::from_secs(5), t0), "a clock read before it: still fresh");
+        assert!(is_springboard_front(Some(42), 42));
+        assert!(!is_springboard_front(Some(42), 99));
+        assert!(!is_springboard_front(None, 42));
     }
 
     /// remoteAXService not answering is an error of its own (the daemon restarts axauditd for it), worded as before

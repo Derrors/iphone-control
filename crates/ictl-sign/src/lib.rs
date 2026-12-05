@@ -305,7 +305,7 @@ impl AccountDir {
         dirs.flatten()
             .filter_map(|e| {
                 let pem = std::fs::read_to_string(e.path().join("key.pem")).ok()?;
-                let key = rsa::RsaPrivateKey::from_pkcs8_pem(&pem).ok()?;
+                let key = rsa::PrivateKey::from_pkcs8_pem(&pem).ok()?;
                 Some(key.to_public_key().to_pkcs1_der().ok()?.as_bytes().to_vec())
             })
             .collect()
@@ -697,7 +697,7 @@ mod tests {
     /// 生成 2048 位密钥不到一秒；仓库里不放私钥文件
     fn key_and_cert() -> (String, Vec<u8>) {
         use rsa::pkcs8::EncodePrivateKey;
-        let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+        let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
         let pair =
             x509_certificate::InMemorySigningKeyPair::from_pkcs8_der(key.to_pkcs8_der().unwrap().as_bytes()).unwrap();
         let mut b = x509_certificate::X509CertificateBuilder::default();

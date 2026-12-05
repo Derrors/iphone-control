@@ -50,7 +50,7 @@ idevice = { version = "=0.1.68", default-features = false, features = [
     "misagent",
     "xctest",
     # developer tools (IPHONE_CONTROL_DEV_TOOLS): os_trace logs, crash reports
-    "syslog_relay",
+    "os_trace_relay",
     "crashreportcopymobile",
     # Wi-Fi phones found without usbmuxd (ictl-device's discovery): Bonjour auth tags and lockdown's heartbeat
     "mdns",
@@ -91,12 +91,12 @@ anyhow = "=1.0.105"
 plist = "=1.10.5"
 uuid = { version = "=1.29.3", features = ["v4"] }
 # 和 plume_core 同一份：比对证书和本机签名私钥的公钥（ictl-sign）
-rsa = "=0.9.10"
+rsa = "=0.10.0"
 x509-certificate = "=0.24.0"
 zip = { version = "=9.8.2", default-features = false, features = ["deflate"] }
 regex = "=1.13.2"
 libc = "=0.2.191"
-sha2 = "=0.11.2"
+sha2 = "=0.11.3"
 
 # vendored Impactor 组件（见 THIRD_PARTY.md）
 plume_core = { path = "vendor/plume_core" }
@@ -119,12 +119,15 @@ ictl-mcp = { path = "crates/ictl-mcp" }
 # 它自己的 [patch] 不生效，所以这里 vendor 打过补丁的副本（docs/decisions.md D6）。
 [patch.crates-io]
 apple-codesign = { path = "vendor/apple-codesign" }
-# idevice 用我们维护的 fork（Derrors/idevice）：上游 master 之上加了自己的修复，按 v<上游版本>-<N> 打 tag 发版。
-# 0.1.68 发版代码的 cryptexd install 会挂住（persistence 字段错、隧道 MSS），fork 包含上游的修复。Cargo.lock 锁着提交
-idevice = { git = "https://github.com/Derrors/idevice", tag = "v0.1.68-1" }
+# idevice / jktcp 用我们维护的 fork（Derrors/idevice、Derrors/jktcp），按 v<上游版本>-<N> 打 tag 发版。
+idevice = { git = "https://github.com/Derrors/idevice", tag = "v0.1.68-2" }
+jktcp = { git = "https://github.com/Derrors/jktcp", tag = "v0.1.8-1" }
 
-# 测试里现场生成 RSA 密钥（ictl-sign）：不开优化的话大数运算要十几秒
-[profile.dev.package.num-bigint-dig]
+# 测试里现场生成 RSA 密钥（ictl-sign）：不开优化的话大数运算要十几秒（rsa 0.10 用 crypto-bigint + crypto-primes）
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
+[profile.dev.package.crypto-primes]
 opt-level = 3
 
 [profile.release]

@@ -270,7 +270,7 @@ impl Daemon {
             .as_ref()
             .filter(|active| active.is_endpoint(d))
             .cloned()
-            .unwrap_or_else(|| Device::from_endpoint(d));
+            .unwrap_or_else(|| self.device_from_endpoint(d));
         if let Ok(info) = device.info().await
             && let Some(cached) = g.infos.get_mut(&d.udid)
         {

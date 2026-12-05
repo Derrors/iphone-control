@@ -11,7 +11,7 @@ impl Daemon {
     pub(crate) async fn doctor_host(&self) -> DoctorHost {
         DoctorHost {
             listed_at: std::time::Instant::now(),
-            usbmuxd: ictl_device::list_endpoints().await.map_err(|e| e.to_string()),
+            usbmuxd: self.list_endpoints().await.map_err(|e| e.to_string()),
             usbmuxd_up: ictl_device::usbmuxd_running().await,
             usb: ictl_device::host_ios_usb_present().await,
             signed_in: self.account().selected_email().await.is_ok(),
@@ -78,7 +78,8 @@ impl Daemon {
                 }
                 let network =
                     eps.iter().find(|e| e.udid.eq_ignore_ascii_case(&udid) && e.link == ictl_device::Link::Wifi);
-                let found = ictl_device::discovery::get().and_then(|d| d.report(&udid));
+                let discovery = self.discovery();
+                let found = discovery.as_ref().and_then(|d| d.report(&udid));
                 if network.is_none() && self.cfg.own_wifi_discovery {
                     out.push(discovery_line(&udid, found.as_ref()));
                 } else if network.is_none() {
@@ -108,7 +109,7 @@ impl Daemon {
                             ));
                             continue;
                         }
-                        None => ictl_device::Device::from_endpoint(ep),
+                        None => self.device_from_endpoint(ep),
                     };
                     match d.wifi_connections().await {
                         Ok(enabled) => {
@@ -137,7 +138,7 @@ impl Daemon {
                             }) && g.state == DeviceState::Ready
                                 && g.connected_at.elapsed() > Duration::from_secs(10);
                         // by where this endpoint comes from: usbmuxd may list network devices too (macOS, netmuxd)
-                        let own = network.is_some_and(ictl_device::discovery::owns);
+                        let own = network.is_some_and(|ep| discovery.as_ref().is_some_and(|d| d.owns(ep)));
                         out.push(
                             match (active, own) {
                                 (true, false) => ictl_l10n::tr!(

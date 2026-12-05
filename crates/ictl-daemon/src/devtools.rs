@@ -68,9 +68,17 @@ impl Daemon {
             let b = buf.clone();
             let task = tokio::spawn(async move {
                 // never cancelled mid-entry (see the module docs); stopped by aborting the task
-                while let Ok(e) = stream.next().await {
-                    if kept(&e) {
-                        b.lock().unwrap_or_else(|p| p.into_inner()).push(Instant::now(), compact(e));
+                loop {
+                    match stream.next().await {
+                        Ok(e) => {
+                            if kept(&e) {
+                                b.lock().unwrap_or_else(|p| p.into_inner()).push(Instant::now(), compact(e));
+                            }
+                        }
+                        Err(e) => {
+                            tracing::debug!("app_logs stream ended: {e}");
+                            break;
+                        }
                     }
                 }
             });

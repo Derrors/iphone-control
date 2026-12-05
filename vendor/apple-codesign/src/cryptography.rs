@@ -25,7 +25,7 @@ use {
     pkcs1::RsaPrivateKey,
     pkcs8::{EncodePrivateKey, ObjectIdentifier, PrivateKeyInfo},
     ring::signature::{Ed25519KeyPair, KeyPair},
-    rsa::{pkcs1::DecodeRsaPrivateKey, BigUint, Oaep, RsaPrivateKey as RsaConstructedKey},
+    rsa::{pkcs1::DecodeRsaPrivateKey, Oaep, PrivateKey as RsaConstructedKey},
     signature::Signer,
     spki::AlgorithmIdentifier,
     std::{
@@ -81,16 +81,7 @@ impl InMemoryRsaKey {
 
 impl From<&InMemoryRsaKey> for RsaConstructedKey {
     fn from(key: &InMemoryRsaKey) -> Self {
-        let key = key.rsa_private_key();
-
-        let n = BigUint::from_bytes_be(key.modulus.as_bytes());
-        let e = BigUint::from_bytes_be(key.public_exponent.as_bytes());
-        let d = BigUint::from_bytes_be(key.private_exponent.as_bytes());
-        let prime1 = BigUint::from_bytes_be(key.prime1.as_bytes());
-        let prime2 = BigUint::from_bytes_be(key.prime2.as_bytes());
-        let primes = vec![prime1, prime2];
-
-        Self::from_components(n, e, d, primes).expect("inputs valid")
+        Self::from_pkcs1_der(key.private_key.as_bytes()).expect("inputs valid")
     }
 }
 
@@ -127,7 +118,7 @@ impl PublicKeyPeerDecrypt for InMemoryRsaKey {
         let key = RsaConstructedKey::from_pkcs1_der(self.private_key.as_bytes())
             .map_err(|e| RemoteSignError::Crypto(format!("failed to parse RSA key: {e}")))?;
 
-        let padding = Oaep::new::<sha2::Sha256>();
+        let padding = Oaep::<rsa::sha2::Sha256>::new();
 
         let plaintext = key
             .decrypt(padding, ciphertext)
@@ -965,8 +956,8 @@ mod test {
 
         InMemoryPrivateKey::from_pkcs8_der(RSA_2048_PKCS8_DER)?;
 
-        let random_key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
-        let random_key_pkcs8 = random_key.to_pkcs8_der().unwrap();
+        let random_key = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
+        let random_key_pkcs8 = rsa::pkcs8::EncodePrivateKey::to_pkcs8_der(&random_key).unwrap();
         InMemorySigningKeyPair::from_pkcs8_der(random_key_pkcs8.as_bytes())?;
 
         Ok(())

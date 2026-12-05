@@ -6,10 +6,9 @@ use apple_codesign::{
 };
 // TODO: why do we have pem and pem_rfc7468 deps again?
 use pem_rfc7468::{LineEnding, encode_string};
-use rand::rngs::OsRng;
 use rcgen::{DnType, KeyPair, PKCS_RSA_SHA256};
 use rsa::{
-    RsaPrivateKey,
+    PrivateKey as RsaPrivateKey,
     pkcs1::EncodeRsaPublicKey,
     pkcs8::{DecodePrivateKey, EncodePrivateKey},
 };
@@ -284,7 +283,7 @@ impl CertificateIdentity {
         certs: Vec<Cert>,
         mut on_certificate_reset: Option<&mut dyn FnMut() -> bool>,
     ) -> Result<(Cert, RsaPrivateKey), Error> {
-        let priv_key = RsaPrivateKey::new(&mut OsRng, 2048)?;
+        let priv_key = RsaPrivateKey::new(&mut getrandom::SysRng, 2048)?;
         let priv_key_der = priv_key.to_pkcs8_der()?;
         let priv_key_pair = KeyPair::from_pkcs8_der_and_sign_algo(&priv_key_der.as_bytes().into(), &PKCS_RSA_SHA256)?;
 

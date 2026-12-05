@@ -3,27 +3,26 @@
 //! HID 后备路线用它输入中文等美式键盘按不出来的文字（[`crate::Tunnel::paste_text`]）：先存下用户原来的剪贴板，
 //! 写入要输入的文字并读回核对，按 Cmd-V 粘贴，再把原来的剪贴板写回去。
 //!
-//! 读用 idevice 的 [`PasteboardServiceClient`]；写原来的内容要原样写回每一项、每一种类型，idevice 只提供写一段文字或一张
-//! 图片，所以写由本模块自己发 `SET`（字段和 idevice `pasteboard_service.rs` 相同）。读写分用两条各自复用的长连接
-//! （[`PasteboardPool`]）：既避免每次读写重建 RemoteXPC 握手，又保持读写分离，上一条读连接上晚到的 `PULL_REPLY` 不会
-//! 被当成 `SET_REPLY`。连接断开时自动重连重试一次。写入都带 `sourceMetadata`，只写本机（见 [`set_message`]）。剪贴板的内容不写日志。
+//! 读写都用 idevice 的 [`PasteboardServiceClient`]（写用 `set_items` 并带 `sourceMetadata`，只写本机），
+//! 分用两条各自复用的长连接（[`PasteboardPool`]）：既避免每次读写重建 RemoteXPC 握手，又保持读写分离，
+//! 上一条读连接上晚到的 `PULL_REPLY` 不会被当成 `SET_REPLY`。连接断开时自动重连重试一次。剪贴板的内容不写日志。
 
-use std::borrow::Cow;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use idevice::{
-    IdeviceError, ReadWrite, RemoteXpcClient, RsdService,
+    ReadWrite, RsdService,
     core_device::{
         DataInclusionPolicy, GENERAL_PASTEBOARD, PasteboardPayload, PasteboardServiceClient, PasteboardSnapshot,
+        PasteboardSourceMetadata, PasteboardWriteItem,
     },
     rsd::RsdHandshake,
     tcp::handle::AdapterHandle,
-    xpc::{Dictionary, XPCObject},
 };
 
 use crate::Result;
+use crate::kept::Held;
 
 const SERVICE: &str = "com.apple.coredevice.pasteboardservice";
 
@@ -31,11 +30,7 @@ const SERVICE: &str = "com.apple.coredevice.pasteboardservice";
 const TEXT_UTIS: [&str; 3] = ["public.utf8-plain-text", "public.plain-text", "public.text"];
 
 /// 剪贴板里的一项：声明的类型（按优先顺序）和每种类型的数据
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Item {
-    pub types: Vec<String>,
-    pub data: Vec<(String, Vec<u8>)>,
-}
+pub(crate) type Item = PasteboardWriteItem;
 
 /// 读到的剪贴板
 #[derive(Debug, Clone)]
@@ -84,78 +79,23 @@ pub(crate) fn text_items(text: &str) -> Vec<Item> {
     }]
 }
 
-/// 写入方的标识（[`set_message`] 的 `sourceMetadata`）：每个进程一个
+/// 写入方的标识（[`source_metadata`]）：每个进程一个
 fn writer_nonce() -> &'static str {
     static NONCE: OnceLock<String> = OnceLock::new();
     NONCE.get_or_init(|| format!("iphone-control-{}", uuid::Uuid::new_v4()))
 }
 
-/// 本进程第几次写剪贴板（[`set_message`] 的 `sourceMetadata`）
+/// 本进程第几次写剪贴板（[`source_metadata`]）
 static WRITES: AtomicI64 = AtomicI64::new(0);
 
-/// `SET` 消息：用 `items` 替换整个通用剪贴板。
-///
-/// 一定要带 `sourceMetadata`：手机上的 dtpasteboardd 只在有它时才按「只写本机」写入（UIPasteboard
+/// 写入都带 `sourceMetadata`：手机上的 dtpasteboardd 只在有它时才按「只写本机」写入（UIPasteboard
 /// `setItemProviders:localOnly:expirationDate:`，Xcode 从电脑同步剪贴板也这样）。不带的话，写进去的内容会经「通用剪贴板」
-/// 提供给机主的其他苹果设备，把那边的剪贴板也换掉。字段：写入方的 nonce、名字、递增的计数
-fn set_message(items: &[Item]) -> XPCObject {
-    let items = items
-        .iter()
-        .map(|item| {
-            let mut data = Dictionary::new();
-            for (uti, bytes) in &item.data {
-                let mut payload = Dictionary::new();
-                payload.insert("data".into(), XPCObject::Data(bytes.clone()));
-                data.insert(uti.clone(), XPCObject::Dictionary(payload));
-            }
-            let mut d = Dictionary::new();
-            d.insert("types".into(), XPCObject::Array(item.types.iter().cloned().map(XPCObject::String).collect()));
-            d.insert("data".into(), XPCObject::Dictionary(data));
-            XPCObject::Dictionary(d)
-        })
-        .collect();
-    let mut msg = Dictionary::new();
-    msg.insert("command".into(), XPCObject::String("SET".into()));
-    msg.insert("pasteboardName".into(), XPCObject::String(GENERAL_PASTEBOARD.into()));
-    msg.insert("items".into(), XPCObject::Array(items));
-    let mut source = Dictionary::new();
-    source.insert("nonce".into(), XPCObject::String(writer_nonce().into()));
-    source.insert("pasteboardName".into(), XPCObject::String("iphone-control".into()));
-    source.insert("changeCount".into(), XPCObject::Int64(WRITES.fetch_add(1, Ordering::Relaxed) + 1));
-    msg.insert("sourceMetadata".into(), XPCObject::Dictionary(source));
-    XPCObject::Dictionary(msg)
-}
-
-/// 只用来发 `SET` 的连接
-struct Writer(RemoteXpcClient<Box<dyn ReadWrite>>);
-
-impl RsdService for Writer {
-    fn rsd_service_name() -> Cow<'static, str> {
-        Cow::Borrowed(SERVICE)
-    }
-
-    async fn from_stream(stream: Box<dyn ReadWrite>) -> std::result::Result<Self, IdeviceError> {
-        let mut inner = RemoteXpcClient::new(stream).await?;
-        inner.do_handshake().await?;
-        Ok(Self(inner))
-    }
-}
-
-/// Close kept pasteboard RemoteXPC connections after this much idle time (matches `kept::KEEP_FOR`).
-const PASTEBOARD_IDLE: Duration = crate::kept::KEEP_FOR;
-
-struct HeldConn<C> {
-    conn: C,
-    used: Instant,
-}
-
-impl<C> HeldConn<C> {
-    fn new(conn: C) -> Self {
-        Self { conn, used: Instant::now() }
-    }
-
-    fn fresh_at(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.used) < PASTEBOARD_IDLE
+/// 提供给机主的其他苹果设备，把那边的剪贴板也换掉
+fn source_metadata() -> PasteboardSourceMetadata {
+    PasteboardSourceMetadata {
+        nonce: writer_nonce().into(),
+        pasteboard_name: "iphone-control".into(),
+        change_count: WRITES.fetch_add(1, Ordering::Relaxed) + 1,
     }
 }
 
@@ -169,12 +109,12 @@ impl<C> HeldConn<C> {
 /// unread reply that would desync the next call.
 #[derive(Default)]
 pub(crate) struct PasteboardPool {
-    reader: Option<HeldConn<PasteboardServiceClient<Box<dyn ReadWrite>>>>,
-    writer: Option<HeldConn<Writer>>,
+    reader: Option<Held<PasteboardServiceClient<Box<dyn ReadWrite>>>>,
+    writer: Option<Held<PasteboardServiceClient<Box<dyn ReadWrite>>>>,
 }
 
 impl PasteboardPool {
-    /// Closes kept connections that have been idle for [`PASTEBOARD_IDLE`].
+    /// Closes kept connections that have been idle for `kept::KEEP_FOR`.
     pub(crate) fn drop_idle(&mut self) {
         let now = Instant::now();
         if self.reader.as_ref().is_some_and(|h| !h.fresh_at(now)) {
@@ -188,12 +128,10 @@ impl PasteboardPool {
     /// 读通用剪贴板。`matchSource`：数据是不是直接带着由放进去的 App 决定，不让手机现取每一项
     /// （`allResolved` 遇到别的 App 承诺的大数据可能要等很久）
     pub(crate) async fn read(&mut self, adapter: &mut AdapterHandle, handshake: &mut RsdHandshake) -> Result<Contents> {
-        if let Some(HeldConn { mut conn, used }) = self.reader.take()
-            && Instant::now().saturating_duration_since(used) < PASTEBOARD_IDLE
-        {
-            match conn.get_with_policy(GENERAL_PASTEBOARD, DataInclusionPolicy::MatchSource).await {
+        if let Some(mut h) = self.reader.take().filter(Held::fresh) {
+            match h.client.get_with_policy(GENERAL_PASTEBOARD, DataInclusionPolicy::MatchSource).await {
                 Ok(s) => {
-                    self.reader = Some(HeldConn::new(conn));
+                    self.reader = Some(Held::new(h.client));
                     return Ok(Contents::from_snapshot(&s));
                 }
                 Err(e) => {
@@ -204,7 +142,7 @@ impl PasteboardPool {
         let mut c: PasteboardServiceClient<Box<dyn ReadWrite>> =
             PasteboardServiceClient::connect_rsd(adapter, handshake).await?;
         let s = c.get_with_policy(GENERAL_PASTEBOARD, DataInclusionPolicy::MatchSource).await?;
-        self.reader = Some(HeldConn::new(c));
+        self.reader = Some(Held::new(c));
         Ok(Contents::from_snapshot(&s))
     }
 
@@ -215,12 +153,11 @@ impl PasteboardPool {
         handshake: &mut RsdHandshake,
         items: &[Item],
     ) -> Result<()> {
-        if let Some(HeldConn { mut conn, used }) = self.writer.take()
-            && Instant::now().saturating_duration_since(used) < PASTEBOARD_IDLE
-        {
-            match send_set(&mut conn, items).await {
+        let meta = source_metadata();
+        if let Some(mut h) = self.writer.take().filter(Held::fresh) {
+            match h.client.set_items(GENERAL_PASTEBOARD, items, Some(&meta)).await {
                 Ok(()) => {
-                    self.writer = Some(HeldConn::new(conn));
+                    self.writer = Some(Held::new(h.client));
                     return Ok(());
                 }
                 Err(e) => {
@@ -228,18 +165,12 @@ impl PasteboardPool {
                 }
             }
         }
-        let mut w = Writer::connect_rsd(adapter, handshake).await?;
-        send_set(&mut w, items).await?;
-        self.writer = Some(HeldConn::new(w));
+        let mut w: PasteboardServiceClient<Box<dyn ReadWrite>> =
+            PasteboardServiceClient::connect_rsd(adapter, handshake).await?;
+        w.set_items(GENERAL_PASTEBOARD, items, Some(&meta)).await?;
+        self.writer = Some(Held::new(w));
         Ok(())
     }
-}
-
-async fn send_set(w: &mut Writer, items: &[Item]) -> Result<()> {
-    w.0.send_object(set_message(items), true).await?;
-    // SET_REPLY 不带有用的信息，读掉就行
-    w.0.recv().await?;
-    Ok(())
 }
 
 /// 手机是否提供剪贴板服务
@@ -314,29 +245,28 @@ mod tests {
     }
 
     #[test]
-    fn set_message_carries_every_item_and_type() {
-        let XPCObject::Dictionary(msg) = set_message(&text_items("你好")) else { panic!("not a dictionary") };
-        assert!(matches!(&msg["command"], XPCObject::String(s) if s == "SET"));
-        assert!(matches!(&msg["pasteboardName"], XPCObject::String(s) if s == "general"));
+    fn text_items_and_source_metadata_mark_local_writes() {
+        let items = text_items("你好");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].types, TEXT_UTIS);
+        assert_eq!(
+            items[0].data.iter().find(|(u, _)| u == "public.utf8-plain-text").map(|(_, b)| b.as_slice()),
+            Some("你好".as_bytes())
+        );
         // 带 sourceMetadata 才只写本机，不经「通用剪贴板」同步到别的设备
-        let XPCObject::Dictionary(source) = &msg["sourceMetadata"] else { panic!("sourceMetadata") };
-        assert!(matches!(&source["nonce"], XPCObject::String(n) if n.starts_with("iphone-control-")));
-        assert!(matches!(&source["pasteboardName"], XPCObject::String(n) if n == "iphone-control"));
-        assert!(matches!(source["changeCount"], XPCObject::Int64(n) if n >= 1));
-        let XPCObject::Array(items) = &msg["items"] else { panic!("items") };
-        let XPCObject::Dictionary(item) = &items[0] else { panic!("item") };
-        let XPCObject::Array(types) = &item["types"] else { panic!("types") };
-        assert_eq!(types.len(), 3);
-        let XPCObject::Dictionary(data) = &item["data"] else { panic!("data") };
-        let XPCObject::Dictionary(utf8) = &data["public.utf8-plain-text"] else { panic!("utf8") };
-        assert!(matches!(&utf8["data"], XPCObject::Data(b) if b == "你好".as_bytes()));
+        let first = source_metadata();
+        let second = source_metadata();
+        assert!(first.nonce.starts_with("iphone-control-"));
+        assert_eq!(first.nonce, second.nonce);
+        assert_eq!(first.pasteboard_name, "iphone-control");
+        assert!(second.change_count > first.change_count);
     }
 
     #[test]
     fn pasteboard_held_conn_expires_after_idle_ttl() {
         let t0 = Instant::now();
-        let held = HeldConn { conn: (), used: t0 };
-        assert!(held.fresh_at(t0 + PASTEBOARD_IDLE - Duration::from_secs(1)));
-        assert!(!held.fresh_at(t0 + PASTEBOARD_IDLE));
+        let held = Held { client: (), used: t0 };
+        assert!(held.fresh_at(t0 + crate::kept::KEEP_FOR - std::time::Duration::from_secs(1)));
+        assert!(!held.fresh_at(t0 + crate::kept::KEEP_FOR));
     }
 }

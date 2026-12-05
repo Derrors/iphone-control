@@ -1,4 +1,8 @@
 /target
+# vendor/ 下的包不是 workspace 成员（见根 Cargo.toml 的 exclude），在那里直接跑 cargo
+# 会就地生成自己的 target/ 和 Cargo.lock；只写 /target 管不到，容易被 git add -A 收进来
+vendor/*/target/
+vendor/*/Cargo.lock
 **/*.rs.bk
 # 测试进程崩溃（如栈溢出）留下的 core dump，落在各个包的根目录；几十上百 MB，还可能含内存里的数据
 /crates/*/core

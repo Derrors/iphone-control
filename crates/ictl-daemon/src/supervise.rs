@@ -72,7 +72,7 @@ impl Daemon {
             d.close_idle_queries();
         }
         if let Some(t) = &mut g.tunnel {
-            t.close_idle_pasteboard();
+            t.close_idle();
         }
         if g.screenshot_cache.as_ref().is_some_and(|s| s.at.elapsed() >= SCREENSHOT_CACHE_TTL) {
             g.screenshot_cache = None;
@@ -103,7 +103,7 @@ impl Daemon {
         }
 
         self.sync_discovery(g);
-        let devices = match ictl_device::list_endpoints().await {
+        let devices = match self.list_endpoints().await {
             Ok(d) => {
                 g.list_errors = 0;
                 d
@@ -378,7 +378,7 @@ impl Daemon {
                 None => {}
             }
             g.usb_mux_generation = self.mux_generation();
-            let d = Device::from_endpoint(seen);
+            let d = self.device_from_endpoint(seen);
             let model =
                 g.info.as_ref().map(|i| format!(" {} iOS {}", i.product_type, i.product_version)).unwrap_or_default();
             self.log.log(&ictl_l10n::log_trf!("手机在线{model}", "Phone online{model}"));

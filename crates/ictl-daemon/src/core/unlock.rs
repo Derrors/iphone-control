@@ -77,7 +77,7 @@ impl Daemon {
         let named = match udid {
             // a UDID of a device connected now; not a name (a name no longer the one in the daemon's list would pick
             // another device), and not a device that isn't there (its UDID mistyped, or the wrong one)
-            Some(q) => match g.connected.iter().find(|d| d.udid.eq_ignore_ascii_case(q.trim())) {
+            Some(q) => match g.conn.connected.iter().find(|d| d.udid.eq_ignore_ascii_case(q.trim())) {
                 Some(d) => Some(d.udid.clone()),
                 None => {
                     return Err(ictl_l10n::trf!(
@@ -89,7 +89,7 @@ impl Daemon {
             },
             None => None,
         };
-        let target = named.or_else(|| g.device.as_ref().map(|d| d.udid.clone()));
+        let target = named.or_else(|| g.conn.device.as_ref().map(|d| d.udid.clone()));
         if let (Some(want), Some(t)) = (expect, target.as_deref())
             && !want.eq_ignore_ascii_case(t)
         {
@@ -118,7 +118,7 @@ impl Daemon {
         // a device this instance doesn't control: only while no other instance does (that one knows whether it is
         // entering the passcode now, this one can't), under a short lease of its own meanwhile
         // (docs/dev/multi-instance-plan.md 4.3)
-        let _probe = if g.lease.as_ref().is_some_and(|l| l.is_for(&udid)) {
+        let _probe = if g.conn.lease.as_ref().is_some_and(|l| l.is_for(&udid)) {
             None
         } else {
             use crate::lease::{Claim, Holder};
@@ -183,13 +183,14 @@ impl Daemon {
     /// Only a single-instance host with a single known phone on USB can claim an unbound
     /// passcode. A migration already staged for this UDID resumes even on a shared host.
     pub(crate) fn adopt_legacy_passcode(&self, g: &Inner) {
-        let Some(d) = &g.device else { return };
+        let Some(d) = &g.conn.device else { return };
         let staged = self.cfg.legacy_passcode_staged_for(&d.udid);
         if !staged {
             if !self.cfg.legacy_passcode_file().is_file() {
                 return;
             }
-            let only_phone = g.connected.len() == 1 && d.is_endpoint(&g.connected[0]) && d.link() == Link::Usb;
+            let only_phone =
+                g.conn.connected.len() == 1 && d.is_endpoint(&g.conn.connected[0]) && d.link() == Link::Usb;
             // A grant can belong to a sleeping phone that is absent from today's endpoint list.
             if !only_phone
                 || g.persisted.wifi_udids.iter().any(|u| !d.udid.eq_ignore_ascii_case(u))
@@ -237,12 +238,12 @@ mod tests {
             !daemon.cfg.migrate_legacy_passcode(&usb.udid, false).unwrap(),
             "a vanished staging file cannot claim the unbound file"
         );
-        g.device = Some(Device::from_endpoint(&usb));
-        g.connected = vec![usb.clone(), wifi.clone()];
+        g.conn.device = Some(Device::from_endpoint(&usb));
+        g.conn.connected = vec![usb.clone(), wifi.clone()];
         g.persisted.set_wifi(&wifi.udid, true);
         daemon.adopt_legacy_passcode(&g);
         assert!(legacy.exists() && !daemon.cfg.passcode_file_for(&usb.udid).exists());
-        g.connected.pop(); // The other phone sleeps and disappears from usbmuxd.
+        g.conn.connected.pop(); // The other phone sleeps and disappears from usbmuxd.
         daemon.adopt_legacy_passcode(&g);
         assert!(legacy.exists());
 
@@ -257,15 +258,15 @@ mod tests {
         daemon.adopt_legacy_passcode(&g);
         assert!(!daemon.cfg.passcode_file_for(&usb.udid).exists());
 
-        g.device = Some(Device::from_endpoint(&wifi));
-        g.connected.push(wifi.clone());
+        g.conn.device = Some(Device::from_endpoint(&wifi));
+        g.conn.connected.push(wifi.clone());
         daemon.adopt_legacy_passcode(&g);
         assert_eq!(std::fs::read(daemon.cfg.passcode_file_for(&wifi.udid)).unwrap(), b"test-only");
         // On a single-instance host the original USB-only upgrade still succeeds.
         std::fs::remove_file(daemon.cfg.registry.join("other.pending")).unwrap();
         std::fs::write(&legacy, "single-device-test").unwrap();
-        g.device = Some(Device::from_endpoint(&usb));
-        g.connected = vec![usb.clone()];
+        g.conn.device = Some(Device::from_endpoint(&usb));
+        g.conn.connected = vec![usb.clone()];
         daemon.adopt_legacy_passcode(&g);
         assert_eq!(std::fs::read(daemon.cfg.passcode_file_for(&usb.udid)).unwrap(), b"single-device-test");
         std::fs::remove_dir_all(dir).unwrap();

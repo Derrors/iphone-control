@@ -1,3 +1,5 @@
+use std::time::SystemTime;
+
 use super::dispatch::{Lane, Waiting, admit, check_request, lane, recheck_front, with_unlock_note};
 use super::*;
 
@@ -206,15 +208,15 @@ async fn dropping_an_unconfirmed_hid_session_keeps_its_recovery_marker() {
     let (d, dir) = test_daemon("hid-close-ack");
     let mut g = d.inner.lock().await;
     let marker = crate::hidmark::mark(&d.cfg.hid_marker_dir(), "PHONE").unwrap();
-    g.hid_marker = Some(marker.clone());
-    drop_tunnel(&mut g).await;
-    assert!(marker.is_file() && g.hid_orphans.contains_key("PHONE"));
+    g.session.hid_marker = Some(marker.clone());
+    close_tunnel_only(&mut g).await;
+    assert!(marker.is_file() && g.session.hid_orphans.contains_key("PHONE"));
     // No second teardown, or cleanup of another phone, can clear this marker.
-    drop_tunnel(&mut g).await;
+    close_tunnel_only(&mut g).await;
     assert!(marker.is_file());
-    g.hid_marker = Some(marker.clone());
+    g.session.hid_marker = Some(marker.clone());
     hid_closed(&mut g, true, None);
-    assert!(!marker.exists() && !g.hid_orphans.contains_key("PHONE"));
+    assert!(!marker.exists() && !g.session.hid_orphans.contains_key("PHONE"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -234,10 +236,10 @@ async fn dropping_the_session_forgets_when_hid_last_closed() {
     let mut g = d.inner.lock().await;
     // nothing was open: nothing to wait for
     close_hid(&mut g).await;
-    assert_eq!(g.hid_closed_at, None);
-    g.hid_closed_at = Some(Instant::now());
+    assert_eq!(g.session.hid_closed_at, None);
+    g.session.hid_closed_at = Some(Instant::now());
     d.drop_session(&mut g).await;
-    assert_eq!(g.hid_closed_at, None);
+    assert_eq!(g.session.hid_closed_at, None);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -247,21 +249,21 @@ async fn a_gesture_a_lost_session_left_down_is_finished_on_that_phone_only() {
     let mut g = d.inner.lock().await;
     let dir_m = d.cfg.hid_marker_dir();
     // lost with its connection, a finger down: kept for that phone's next session, and this daemon's leftover
-    g.hid_marker = crate::hidmark::mark(&dir_m, "PHONE");
+    g.session.hid_marker = crate::hidmark::mark(&dir_m, "PHONE");
     hid_closed(&mut g, false, Some((100, 200)));
-    assert!(g.hid_lost_here.contains("PHONE"));
+    assert!(g.session.hid_lost_here.contains("PHONE"));
     assert_eq!(take_lost_contact(&mut g, "other"), None);
     assert_eq!(take_lost_contact(&mut g, "phone"), Some((100, 200)));
     assert_eq!(take_lost_contact(&mut g, "PHONE"), None, "finished once");
     // stopped properly: its release went with it, nothing to finish; no longer this daemon's leftover
-    g.hid_marker = crate::hidmark::mark(&dir_m, "PHONE");
+    g.session.hid_marker = crate::hidmark::mark(&dir_m, "PHONE");
     hid_closed(&mut g, true, Some((1, 2)));
-    assert!(g.lost_contact.is_none());
-    assert!(!g.hid_lost_here.contains("PHONE") && !g.hid_orphans.contains_key("PHONE"));
+    assert!(g.session.lost_contact.is_none());
+    assert!(!g.session.hid_lost_here.contains("PHONE") && !g.session.hid_orphans.contains_key("PHONE"));
     // lost with no finger down: nothing to finish
-    g.hid_marker = crate::hidmark::mark(&dir_m, "PHONE");
+    g.session.hid_marker = crate::hidmark::mark(&dir_m, "PHONE");
     hid_closed(&mut g, false, None);
-    assert!(g.lost_contact.is_none());
+    assert!(g.session.lost_contact.is_none());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -273,7 +275,7 @@ async fn a_marker_an_earlier_daemon_left_is_not_this_daemons() {
     crate::hidmark::mark(&cfg.hid_marker_dir(), "PHONE").unwrap();
     let d = Daemon::new(cfg);
     let g = d.inner.lock().await;
-    assert!(g.hid_orphans.contains_key("PHONE") && !g.hid_lost_here.contains("PHONE"));
+    assert!(g.session.hid_orphans.contains_key("PHONE") && !g.session.hid_lost_here.contains("PHONE"));
     drop(g);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -283,11 +285,11 @@ async fn a_touch_cannot_continue_on_a_different_connection() {
     let (d, dir) = test_daemon("wifi-touch");
     let mut g = d.inner.lock().await;
     let endpoint = Endpoint { udid: "test".into(), device_id: 6, link: Link::Wifi, network_address: None };
-    g.device = Some(Device::from_endpoint(&endpoint));
+    g.conn.device = Some(Device::from_endpoint(&endpoint));
     g.dev.touch_device_id = Some(5);
     g.dev.touch_rotation = Some(Rotation::Portrait);
     let req = Request::Touch { phase: crate::protocol::TouchPhase::Move, x: 1., y: 2. };
-    assert!(d.check_attachment(&req, &g, g.connected_at - Duration::from_millis(1), None).is_err());
+    assert!(d.check_attachment(&req, &g, g.conn.connected_at - Duration::from_millis(1), None).is_err());
     assert!(d.touch(&mut g, crate::protocol::TouchPhase::Move, 1., 2., None).await.is_err());
     assert!(g.dev.touch_rotation.is_none());
     std::fs::remove_dir_all(dir).unwrap();
@@ -322,7 +324,7 @@ async fn the_route_without_wda_follows_the_ios_version_and_backend() {
         cfg.ios_backend = backend;
         let d = Daemon::new(cfg);
         let mut g = d.inner.lock().await;
-        g.info = version.map(info);
+        g.conn.info = version.map(info);
         assert_eq!(kind(d.route(&mut g)), want, "{backend:?} {version:?}");
         drop(g);
         std::fs::remove_dir_all(dir).unwrap();
@@ -556,24 +558,24 @@ fn wireless_revocation_survives_a_busy_queue_with_or_without_udid() {
 async fn a_handoff_exposes_errors_and_signing_prompt_while_staying_active_during_initial_start() {
     let (d, dir) = test_daemon("handoff-needs-signing");
     let mut g = d.inner.lock().await;
-    g.handoff = Some(Link::Wifi);
+    g.conn.handoff = Some(Link::Wifi);
     d.set_state(&mut g, DeviceState::Preparing { last_error: None });
-    assert_eq!(g.handoff, Some(Link::Wifi));
+    assert_eq!(g.conn.handoff, Some(Link::Wifi));
     d.set_state(&mut g, DeviceState::WdaStarting { last_error: None });
-    assert_eq!(g.handoff, Some(Link::Wifi));
+    assert_eq!(g.conn.handoff, Some(Link::Wifi));
 
     let queued = Instant::now() - Duration::from_millis(1);
     d.set_state(&mut g, DeviceState::WdaStarting { last_error: Some("boom".into()) });
-    assert!(g.handoff.is_none());
+    assert!(g.conn.handoff.is_none());
     assert!(d.check_attachment(&Request::Tap { x: 0., y: 0., count: 1 }, &g, queued, None).is_err());
 
-    g.handoff = Some(Link::Wifi);
+    g.conn.handoff = Some(Link::Wifi);
     d.set_state(&mut g, DeviceState::Preparing { last_error: Some("ddi failed".into()) });
-    assert!(g.handoff.is_none());
+    assert!(g.conn.handoff.is_none());
 
-    g.handoff = Some(Link::Wifi);
+    g.conn.handoff = Some(Link::Wifi);
     d.set_state(&mut g, DeviceState::NeedsSigning);
-    assert!(g.handoff.is_none());
+    assert!(g.conn.handoff.is_none());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -582,15 +584,15 @@ async fn sleeping_wifi_blocks_actions_and_streams_without_claiming_handoff() {
     let (d, dir) = test_daemon("wifi-sleep-guard");
     let mut g = d.inner.lock().await;
     let ep = Endpoint { udid: "phone".into(), device_id: 9, link: Link::Wifi, network_address: None };
-    g.device = Some(Device::from_endpoint(&ep));
-    g.missing = Some(crate::devices::Missing {
+    g.conn.device = Some(Device::from_endpoint(&ep));
+    g.conn.missing = Some(crate::devices::Missing {
         udid: "phone".into(),
         link: Link::Wifi,
         since: Instant::now(),
         was_ready: true,
     });
-    g.handoff = None;
-    g.offline_wifi = true;
+    g.conn.handoff = None;
+    g.conn.offline_wifi = true;
     d.publish(&g);
     assert!(g.waiting());
     let snapshot = serde_json::to_value(&*d.snap.borrow()).unwrap();
@@ -602,9 +604,9 @@ async fn sleeping_wifi_blocks_actions_and_streams_without_claiming_handoff() {
     assert!(status.ends_with(&d.connection_issue(&g).unwrap()), "{status}");
 
     // Once offline, devices_line explains why another USB phone was not auto-selected.
-    g.device = None;
+    g.conn.device = None;
     let other = Endpoint { udid: "other".into(), device_id: 2, link: Link::Usb, network_address: None };
-    g.connected = vec![other];
+    g.conn.connected = vec![other];
     let line = d.devices_line(&g).expect("should explain why other USB device is idle");
     assert!(line.contains("phone") && line.contains("other"), "{line}");
     std::fs::remove_dir_all(dir).unwrap();
@@ -618,15 +620,15 @@ async fn dropping_a_tunnel_keeps_usb_wda_and_mjpeg_route() {
     let usb_dev = Device::from_endpoint(&usb);
     let transport = DeviceTransport::new(usb_dev.usb_provider().unwrap(), ictl_wda::runner::WDA_PORT);
 
-    g.device = Some(usb_dev);
-    g.wda = Some(WdaClient::new(transport.clone()));
+    g.conn.device = Some(usb_dev);
+    g.session.wda = Some(WdaClient::new(transport.clone()));
     d.mjpeg_route.send_replace(Some(crate::mjpeg::PublishedRoute {
         udid: "phone".into(),
         transport: transport.clone(),
         usb_mux_generation: Some(0),
     }));
     d.drop_tunnel(&mut g).await;
-    assert!(g.wda.is_some(), "USB WDA does not depend on the CoreDevice tunnel");
+    assert!(g.session.wda.is_some(), "USB WDA does not depend on the CoreDevice tunnel");
     assert!(d.mjpeg_route.borrow().is_some());
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -648,9 +650,9 @@ async fn dropping_the_tunnel_drops_wifi_wda_and_its_mjpeg_route() {
     // a stand-in transport: what is looked at is the link the device is on
     let transport =
         DeviceTransport::new(Device::from_endpoint(&usb).usb_provider().unwrap(), ictl_wda::runner::WDA_PORT);
-    g.device = Some(Device::from_endpoint(&wifi));
-    g.wda = Some(WdaClient::new(transport.clone()));
-    g.state = DeviceState::Ready;
+    g.conn.device = Some(Device::from_endpoint(&wifi));
+    g.session.wda = Some(WdaClient::new(transport.clone()));
+    g.conn.state = DeviceState::Ready;
     d.mjpeg_route.send_replace(Some(crate::mjpeg::PublishedRoute {
         udid: "phone".into(),
         transport,
@@ -658,9 +660,9 @@ async fn dropping_the_tunnel_drops_wifi_wda_and_its_mjpeg_route() {
     }));
     let woken = d.wake.notified();
     d.drop_tunnel(&mut g).await;
-    assert!(g.wda.is_none() && g.runner.is_none());
+    assert!(g.session.wda.is_none() && g.session.runner.is_none());
     assert!(d.mjpeg_route.borrow().is_none());
-    assert_eq!(g.state, DeviceState::WdaStarting { last_error: None }, "not ready on a dead connection");
+    assert_eq!(g.conn.state, DeviceState::WdaStarting { last_error: None }, "not ready on a dead connection");
     tokio::time::timeout(std::time::Duration::from_secs(1), woken).await.expect("a round is asked for at once");
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -928,13 +930,13 @@ async fn unlock_reset_re_enables_only_its_device() {
 }
 
 fn connect(g: &mut Inner, udid: &str, name: &str) {
-    g.connected.push(Endpoint {
+    g.conn.connected.push(Endpoint {
         udid: udid.into(),
-        device_id: g.connected.len() as u32 + 1,
+        device_id: g.conn.connected.len() as u32 + 1,
         link: Link::Usb,
         network_address: None,
     });
-    g.infos.entry(udid.into()).or_default().value =
+    g.conn.infos.entry(udid.into()).or_default().value =
         Some(ictl_device::DeviceInfo { udid: udid.into(), name: name.into(), ..Default::default() });
 }
 
@@ -1014,15 +1016,15 @@ async fn pure_usb_status_and_empty_device_list_keep_usb_text() {
 
         // Pure USB status omits the redundant ` · USB` link suffix.
         let usb = Endpoint { udid: "A".into(), device_id: 1, link: Link::Usb, network_address: None };
-        g.device = Some(Device::from_endpoint(&usb));
-        g.connected = vec![usb];
-        g.links.insert("A".into(), vec![Link::Usb]);
-        g.info = Some(DeviceInfo { udid: "A".into(), product_version: "27.0".into(), ..Default::default() });
+        g.conn.device = Some(Device::from_endpoint(&usb));
+        g.conn.connected = vec![usb];
+        g.conn.links.insert("A".into(), vec![Link::Usb]);
+        g.conn.info = Some(DeviceInfo { udid: "A".into(), product_version: "27.0".into(), ..Default::default() });
         let (text, _) = d.status(&mut g).await;
         assert!(!text.contains(" · USB"), "pure USB status must stay unchanged: {text}");
 
         // Once Wi-Fi is also available, status reports the dual link.
-        g.links.insert("A".into(), vec![Link::Usb, Link::Wifi]);
+        g.conn.links.insert("A".into(), vec![Link::Usb, Link::Wifi]);
         let (dual, _) = d.status(&mut g).await;
         assert!(dual.contains(" · USB（Wi-Fi 也可用）"), "{dual}");
         std::fs::remove_dir_all(dir).unwrap();
@@ -1035,8 +1037,8 @@ async fn invalidated_usb_route_rejects_requests_without_expect_endpoint_and_hide
     let (d, dir) = test_daemon("invalid-usb-route");
     let mut g = d.inner.lock().await;
     let usb = Endpoint { udid: "A".into(), device_id: 1, link: Link::Usb, network_address: None };
-    g.device = Some(Device::from_endpoint(&usb));
-    g.usb_mux_generation = 1;
+    g.conn.device = Some(Device::from_endpoint(&usb));
+    g.conn.usb_mux_generation = 1;
     d.mux_session.send_replace(1);
     d.publish(&g);
     assert!(d.snap.borrow().endpoint_id.is_some());
@@ -1068,7 +1070,7 @@ async fn brief_wifi_dropout_preserves_same_lease_for_app_cache_invalidation_whil
         panic!("expected lease");
     };
     d.took(&mut g, lease);
-    g.device = Some(Device::from_endpoint(&wifi));
+    g.conn.device = Some(Device::from_endpoint(&wifi));
     g.dev.apps.insert(
         false,
         vec![AppInfo {
@@ -1092,7 +1094,7 @@ async fn brief_wifi_dropout_preserves_same_lease_for_app_cache_invalidation_whil
     assert!(pass.same_lease(), "lease stayed the same across brief Wi-Fi dropout");
 
     // In-flight install/uninstall completion still clears g.dev.apps for the same device.
-    if pass.same_lease() && g.device.as_ref().is_some_and(|dev| dev.udid.eq_ignore_ascii_case("A")) {
+    if pass.same_lease() && g.conn.device.as_ref().is_some_and(|dev| dev.udid.eq_ignore_ascii_case("A")) {
         g.dev.apps.clear();
     }
     assert!(g.dev.apps.is_empty(), "app cache must be invalidated when install finishes during brief Wi-Fi dropout");

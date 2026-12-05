@@ -912,7 +912,7 @@ mod tests {
     async fn a_resign_for_another_device_is_refused_before_signing() {
         let (d, dir) = core::tests::test_daemon("resign-expect");
         let usb = ictl_device::UsbDevice { udid: "00008130-00000000000000AA".into(), device_id: 1 };
-        d.inner.lock().await.device = Some(ictl_device::Device::from_usb(&usb));
+        d.inner.lock().await.conn.device = Some(ictl_device::Device::from_usb(&usb));
         let (req, _, ctx, _) =
             parse_request(br#"{"op":"resign","force":true,"expect_udid":"00008020-00000000000000BB"}"#).unwrap();
         assert_eq!(req, protocol::Request::Resign { force: true });
@@ -921,7 +921,7 @@ mod tests {
             matches!(&r, protocol::Response::Error { message, .. } if message.contains("00008020-00000000000000BB")),
             "{r:?}"
         );
-        assert!(!d.inner.lock().await.resigning, "never started");
+        assert!(!d.inner.lock().await.upkeep.resigning, "never started");
         let log = std::fs::read_to_string(dir.join("logs/daemon.log")).unwrap_or_default();
         assert!(!log.contains("开始重签") && !log.contains("Re-signing started"), "{log}");
         std::fs::remove_dir_all(dir).unwrap();
@@ -980,7 +980,7 @@ mod tests {
         let rs2 = watchdog::RunState::new(state_file.clone());
         let inc1 = rs2.on_startup_at(base + 10, 1002, true).expect("unexpected exit detected");
         report_abnormal_restart(&d1, inc1).await;
-        assert!(d1.inner.lock().await.dedup.was_sent("daemon"));
+        assert!(d1.inner.lock().await.upkeep.dedup.was_sent("daemon"));
 
         // Daemon 2 also crashes 5 s later -> Daemon 3 logs suppression and does not emit a second notification.
         let d2 = make_daemon();
@@ -989,7 +989,7 @@ mod tests {
         assert_eq!(inc2.suppressed_by_cooldown, Some(1));
         assert!(inc2.notify.is_none());
         report_abnormal_restart(&d2, inc2).await;
-        assert!(!d2.inner.lock().await.dedup.was_sent("daemon"));
+        assert!(!d2.inner.lock().await.upkeep.dedup.was_sent("daemon"));
 
         // Watchdog triggers after cooldown expires -> Daemon 4 logs watchdog cause and dispatches summary alert.
         let after_cd = base + 10 + watchdog::ALERT_COOLDOWN.as_secs();
@@ -1007,7 +1007,7 @@ mod tests {
             })
         );
         report_abnormal_restart(&d3, inc3).await;
-        assert!(d3.inner.lock().await.dedup.was_sent("daemon"));
+        assert!(d3.inner.lock().await.upkeep.dedup.was_sent("daemon"));
 
         let log_text = std::fs::read_to_string(dir.join("logs/daemon.log")).unwrap();
         assert!(log_text.contains("1001") && log_text.contains("605"), "{log_text}");

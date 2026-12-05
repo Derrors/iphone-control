@@ -77,7 +77,7 @@ impl Daemon {
         // natively HID is the way, not a fallback: the page's view was checked above as through WDA
         let native = self.native(g);
         if !native && view.is_some() {
-            return Err(Error::preflight(wda_down(&g.state, g.info.as_ref())));
+            return Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref())));
         }
         let rot = self.hid_touch_rotation(g).await.map_err(Error::preflight)?;
         self.hid_do(g, move |h| {
@@ -160,7 +160,7 @@ impl Daemon {
     ) -> Result<(), Response> {
         if phase == TouchPhase::Prepare {
             self.hid(g).await.map_err(Response::error)?;
-            g.hid_used = Some(Instant::now());
+            g.session.hid_used = Some(Instant::now());
             return Ok(());
         }
         let measured = self.prepare_coordinates(g, view, phase == TouchPhase::Down).await.map_err(Response::error)?;
@@ -179,9 +179,9 @@ impl Daemon {
                         r
                     }
                     // no HID fallback below iOS 27: as `send_touch` says it, so the page sends the whole gesture
-                    None if !hid_supported(g.info.as_ref()) => {
+                    None if !hid_supported(g.conn.info.as_ref()) => {
                         return Err(Response::Error {
-                            message: wda_down(&g.state, g.info.as_ref()),
+                            message: wda_down(&g.conn.state, g.conn.info.as_ref()),
                             retry_as_gesture: true,
                             failure: None,
                         });
@@ -190,7 +190,7 @@ impl Daemon {
                 }
             };
             g.dev.touch_rotation = Some(rotation);
-            g.dev.touch_device_id = g.device.as_ref().map(ictl_device::Device::device_id);
+            g.dev.touch_device_id = g.conn.device.as_ref().map(ictl_device::Device::device_id);
         }
         self.send_touch(g, phase, x, y).await
     }
@@ -202,7 +202,7 @@ impl Daemon {
         x: f64,
         y: f64,
     ) -> Result<(), Response> {
-        if g.dev.touch_device_id != g.device.as_ref().map(ictl_device::Device::device_id) {
+        if g.dev.touch_device_id != g.conn.device.as_ref().map(ictl_device::Device::device_id) {
             g.dev.touch_rotation = None;
             return Err(Response::error(ictl_l10n::tr!(
                 "连接已变化，请重新按下",
@@ -217,7 +217,7 @@ impl Daemon {
             )));
         };
         // Reuse the open session without another WDA screen-size lookup on every move.
-        let h = match g.tunnel.as_mut().and_then(|t| t.open_hid()) {
+        let h = match g.session.tunnel.as_mut().and_then(|t| t.open_hid()) {
             Some(h) => h,
             None => match self.hid(g).await {
                 Ok(h) => h,
@@ -233,7 +233,7 @@ impl Daemon {
         };
         h.rotation = rot;
         let result = Box::pin(h.touch(contact, x, y)).await;
-        g.hid_used = Some(Instant::now());
+        g.session.hid_used = Some(Instant::now());
         match result {
             // the finger is up once that was sent, not before: an up refused below leaves it down, to be lifted
             Ok(()) if !contact => g.dev.touch_rotation = None,
@@ -270,13 +270,13 @@ impl Daemon {
         let by_hid = match self.route(g) {
             Route::Wda(w) => match w.touch_and_hold(x, y, seconds).await {
                 Ok(()) => false,
-                Err(WdaError::Unavailable(_)) if view.is_none() && hid_supported(g.info.as_ref()) => true,
+                Err(WdaError::Unavailable(_)) if view.is_none() && hid_supported(g.conn.info.as_ref()) => true,
                 Err(e) => return Err(Error::wda_input(e)),
             },
             Route::Native => true,
             Route::Hid if view.is_none() => true,
             Route::Hid | Route::Unavailable => {
-                return Err(Error::preflight(wda_down(&g.state, g.info.as_ref())));
+                return Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref())));
             }
         };
         if by_hid {
@@ -313,15 +313,15 @@ impl Daemon {
                 // someone watches the screen ([`crate::protocol::WATCHED`]): they see when it stops
                 Ok(()) if watched => {
                     w.end_polling().await;
-                    g.swiped_tree = None;
-                    g.swiped_snap = None;
+                    g.cache.swiped_tree = None;
+                    g.cache.swiped_snap = None;
                     return Ok(ictl_l10n::trf!("已滑动 {desc}", "Swiped {desc}"));
                 }
                 Ok(()) => {
                     let vertical = (to.1 - from.1).abs() >= (to.0 - from.0).abs();
                     let (note, tree) = wait_scrolled(w, vertical).await;
-                    g.swiped_tree = tree.map(|(t, still)| crate::core::Swiped::now(t, still));
-                    g.swiped_snap = None;
+                    g.cache.swiped_tree = tree.map(|(t, still)| crate::core::Swiped::now(t, still));
+                    g.cache.swiped_snap = None;
                     return Ok(ictl_l10n::trf!("已滑动 {desc}{note}", "Swiped {desc}{note}"));
                 }
                 Err(WdaError::Unavailable(_)) if view.is_none() => {}
@@ -330,7 +330,7 @@ impl Daemon {
         }
         let native = self.native(g);
         if view.is_some() && !native {
-            return Err(Error::preflight(wda_down(&g.state, g.info.as_ref())));
+            return Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref())));
         }
         let rot = self.hid_touch_rotation(g).await.map_err(Error::preflight)?;
         self.hid_do(g, move |h| {
@@ -344,14 +344,14 @@ impl Daemon {
             return Ok(ictl_l10n::trf!("已滑动 {desc}(经 HID)", "Swiped {desc} (via HID)"));
         }
         // as through WDA: a list still scrolling only stops at the next tap; someone watching sees when it stops
-        g.swiped_tree = None;
-        g.swiped_snap = None;
+        g.cache.swiped_tree = None;
+        g.cache.swiped_snap = None;
         let note = if watched {
             String::new()
         } else {
             let vertical = (to.1 - from.1).abs() >= (to.0 - from.0).abs();
             let (note, snap) = Box::pin(self.native_scrolled(g, vertical)).await;
-            g.swiped_snap = snap.map(|(s, still)| crate::core::Swiped::now(s, still));
+            g.cache.swiped_snap = snap.map(|(s, still)| crate::core::Swiped::now(s, still));
             note
         };
         Ok(ictl_l10n::trf!("已滑动 {desc}{note}", "Swiped {desc}{note}"))

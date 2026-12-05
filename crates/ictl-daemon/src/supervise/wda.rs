@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use ictl_device::{Device, DeviceError, LogStream, Tunnel};
 use ictl_wda::{WdaClient, WdaError, WdaRunner, http::DeviceTransport};
 
-use crate::core::{Daemon, DeviceProfile, Inner, PersistedIo, drop_tunnel};
+use crate::core::{Daemon, DeviceProfile, Inner, PersistedIo, close_tunnel_only};
 use crate::detached;
 use crate::machine::DeviceState;
 use crate::notify::Event;
@@ -71,7 +71,7 @@ impl Daemon {
     /// 按客户端记录的连续无应答或长请求后的失败短探测判断是否需恢复。
     /// 尚未判定时再探测一次；正常回答或远端错误都表明仍有响应，会清零计数。
     pub(super) async fn xctest_stalled(&self, g: &mut Inner) -> bool {
-        let Some(w) = g.wda.as_ref() else { return false };
+        let Some(w) = g.session.wda.as_ref() else { return false };
         if !w.stalled()
             && let Err(e) = w.xctest_responsive().await
             && e.no_answer()
@@ -90,7 +90,7 @@ impl Daemon {
     /// WDA 卡死（[`WdaClient::stalled`]）：丢掉会话，重新启动。巡检和每个工具请求开头都会检查：
     /// 工具调用接连不断时巡检抢不到设备，不能只靠它
     pub(crate) async fn restart_stalled_wda(&self, g: &mut Inner) {
-        let Some(reason) = g.wda.as_ref().and_then(|w| w.stall_reason()) else { return };
+        let Some(reason) = g.session.wda.as_ref().and_then(|w| w.stall_reason()) else { return };
         let why = reason.describe();
         // 请求入口也会走这里，未必刚检查过 /status，不宣称它此刻正常。
         self.log.log(&ictl_l10n::log_trf!(
@@ -101,8 +101,8 @@ impl Daemon {
         self.forget_detached_here(g);
         self.update_display(g, None).await;
         self.drop_session(g).await;
-        let (Some(device), Some(bundle)) = (g.device.clone(), g.persisted.wda_bundle.clone()) else { return };
-        if g.starting.is_none() && g.backoff.ready(Instant::now()) {
+        let (Some(device), Some(bundle)) = (g.conn.device.clone(), g.persisted.wda_bundle.clone()) else { return };
+        if g.session.starting.is_none() && g.session.backoff.ready(Instant::now()) {
             self.spawn_start(g, device, bundle);
         }
     }
@@ -110,7 +110,7 @@ impl Daemon {
     /// Forgets the background WDA recorded for the device in use (it didn't answer): the next background launch
     /// replaces it
     pub(super) fn forget_detached_here(&self, g: &mut Inner) {
-        let Some(udid) = g.device.as_ref().map(|d| d.udid.clone()) else { return };
+        let Some(udid) = g.conn.device.as_ref().map(|d| d.udid.clone()) else { return };
         self.forget_detached_for(g, &udid);
     }
 
@@ -232,7 +232,7 @@ impl Daemon {
 
     /// Keep an active view and finger through the same transient status misses as the runner.
     pub(crate) async fn confirm_wda_loss(&self, g: &mut Inner, runner_alive: bool) -> bool {
-        if runner_alive && !g.wda_misses.hit() {
+        if runner_alive && !g.session.wda_misses.hit() {
             return false;
         }
         self.update_display(g, None).await;
@@ -244,8 +244,8 @@ impl Daemon {
     /// 最长约 2 分钟（等「Enable UI Automation」密码时），期间不持锁：工具调用照常走 HID 后备路线
     pub(super) fn spawn_start(&self, g: &mut Inner, device: Device, bundle: String) {
         // 正在等密码、等解锁时保持这个状态，免得每次重试都在两个状态间来回切、刷日志
-        let waiting_pin = g.state == DeviceState::NeedsAutomationPin;
-        if !matches!(g.state, DeviceState::NeedsAutomationPin | DeviceState::NeedsUnlock) {
+        let waiting_pin = g.conn.state == DeviceState::NeedsAutomationPin;
+        if !matches!(g.conn.state, DeviceState::NeedsAutomationPin | DeviceState::NeedsUnlock) {
             self.set_state(g, DeviceState::WdaStarting { last_error: None });
         }
         let start_timeout = if waiting_pin { PIN_ATTEMPT } else { WDA_START_TIMEOUT };
@@ -257,12 +257,12 @@ impl Daemon {
             ));
         }
         let known = self.adoptable(g, &device.udid, &bundle);
-        let legacy = ictl_device::ddi::legacy(g.info.as_ref().map_or(0, |i| i.major_version()));
+        let legacy = ictl_device::ddi::legacy(g.conn.info.as_ref().map_or(0, |i| i.major_version()));
         let (cache, url, user_dir) =
             (self.cfg.ddi_cache_for(legacy), self.cfg.ddi_url.clone(), self.cfg.ddi_dir.clone());
         let Ok(lease) = crate::maintenance::shared() else { return };
         let wake = self.wake.clone();
-        g.starting = Some(tokio::task::spawn_local(then_wake(wake, async move {
+        g.session.starting = Some(tokio::task::spawn_local(then_wake(wake, async move {
             let _lease = lease;
             // 手机重启后开发者镜像可能掉了；已挂载时只是一次查询。错误带上「是不是挂载这一步」。
             // 镜像好了再在同一条隧道上处理后台 WDA（见 prepare_detached）
@@ -340,10 +340,10 @@ impl Daemon {
 
     /// 后台启动做完了就收结果
     pub(super) async fn poll_start(self: &Arc<Self>, g: &mut Inner) {
-        if !g.starting.as_ref().is_some_and(|h| h.is_finished()) {
+        if !g.session.starting.as_ref().is_some_and(|h| h.is_finished()) {
             return;
         }
-        let h = g.starting.take().expect("刚检查过");
+        let h = g.session.starting.take().expect("刚检查过");
         let outcome = h.await.unwrap_or_else(|e| {
             StartOutcome::Wda(WdaError::StartFailed(ictl_l10n::textf!("启动任务异常：{e}", "Start task failed: {e}")))
         });
@@ -366,38 +366,39 @@ impl Daemon {
                 // this device's record only: the other devices' background WDAs keep running and are attached to
                 // again when switched back to
                 if let Some(tunnel) = tunnel {
-                    drop_tunnel(g).await;
-                    g.tunnel = Some(*tunnel);
+                    close_tunnel_only(g).await;
+                    g.session.tunnel = Some(*tunnel);
                 }
-                if let Some(key) = g.device.as_ref().map(|d| d.udid.clone()) {
+                if let Some(key) = g.conn.device.as_ref().map(|d| d.udid.clone()) {
                     let transport = client.transport();
                     self.record_adopt(g, &key, detached.pid(), transport.bind_address(), *proof);
                     self.mjpeg_route.send_replace(Some(crate::mjpeg::PublishedRoute {
                         udid: key,
                         transport: transport.clone(),
                         usb_mux_generation: g
+                            .conn
                             .device
                             .as_ref()
                             .filter(|d| d.link() == ictl_device::Link::Usb)
-                            .map(|_| g.usb_mux_generation),
+                            .map(|_| g.conn.usb_mux_generation),
                     }));
                 }
                 g.dev.ddi_failures = 0;
-                g.runner = Some(runner);
+                g.session.runner = Some(runner);
                 // the live viewer's picture at 60 fps, so it follows the pointer (see `WdaClient::fast_stream`)
                 client.fast_stream();
-                g.wda = Some(*client);
+                g.session.wda = Some(*client);
                 // 状态在下面 online() 的健康检查里变成 Ready
             }
             StartOutcome::NeedsUnlock => {
                 // 不退避的话，紧接着的 online() 会立刻重新启动，状态被改回「正在启动」，用户看不到要解锁
-                g.backoff.retry_after(Instant::now(), crate::machine::UNLOCK_RETRY);
+                g.session.backoff.retry_after(Instant::now(), crate::machine::UNLOCK_RETRY);
                 self.set_state(g, DeviceState::NeedsUnlock);
             }
             StartOutcome::Ddi { error: e, mount_failed } => {
                 // 只有挂载失败才可能是缓存坏了；ICTL_DDI_DIR 是用户自己的文件，从不删
                 self.ddi_failed(g, mount_failed);
-                g.backoff.failed(Instant::now());
+                g.session.backoff.failed(Instant::now());
                 self.set_state(
                     g,
                     DeviceState::WdaStarting {
@@ -406,7 +407,7 @@ impl Daemon {
                 );
             }
             StartOutcome::Wda(WdaError::NeedsAutomationPin) => {
-                g.backoff.waiting_for_pin(Instant::now());
+                g.session.backoff.waiting_for_pin(Instant::now());
                 self.set_state(g, DeviceState::NeedsAutomationPin);
                 self.notify(g, Event::NeedsAutomationPin);
             }
@@ -417,7 +418,7 @@ impl Daemon {
                     StartOutcome::Wda(error) => (error, false),
                     _ => unreachable!("上面只匹配了这两种"),
                 };
-                g.backoff.failed(Instant::now());
+                g.session.backoff.failed(Instant::now());
                 // 接上的后台 WDA 没应答：忘掉它，下一次重新后台启动（会先结束它）
                 self.forget_detached_here(g);
                 // StartFailed 自己就以「WDA 启动失败：」开头，日志和状态里再加一遍就重复了

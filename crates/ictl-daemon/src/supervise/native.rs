@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use ictl_device::{Device, DeviceError};
 
-use crate::core::{Daemon, Inner, PersistedIo, drop_tunnel};
+use crate::core::{Daemon, Inner, PersistedIo, close_tunnel_only};
 use crate::detached::{self, StoppedWda};
 use crate::machine::DeviceState;
 
@@ -66,8 +66,8 @@ impl Daemon {
     /// [`Self::online`] for a phone driven natively: the developer disk image mounted in the background (as before
     /// WDA starts), then the accessibility service's handshake and a first read of the screen
     pub(super) async fn native_online(&self, g: &mut Inner, device: Device) {
-        if g.preparing.as_ref().is_some_and(|h| h.is_finished()) {
-            let h = g.preparing.take().expect("刚检查过");
+        if g.session.preparing.as_ref().is_some_and(|h| h.is_finished()) {
+            let h = g.session.preparing.take().expect("刚检查过");
             let r = h.await.unwrap_or_else(|e| {
                 Err((DeviceError::Idevice(ictl_l10n::trf!("准备任务异常：{e}", "Preparing task failed: {e}")), false))
             });
@@ -80,7 +80,7 @@ impl Daemon {
                     if let Some(v) = mounted {
                         self.log.log(&ictl_l10n::log_trf!("开发者镜像已挂载 {v}", "Developer disk image mounted {v}"));
                         // a tunnel opened before the image was mounted doesn't list the accessibility service
-                        drop_tunnel(g).await;
+                        close_tunnel_only(g).await;
                         self.restart_ax_after_mount(g, &device).await;
                     }
                     match Box::pin(self.native_check(g, &device)).await {
@@ -91,24 +91,24 @@ impl Daemon {
                             ));
                             g.dev.alive_checked = Some(Instant::now());
                             g.dev.alive_misses = 0;
-                            g.backoff.reset();
+                            g.session.backoff.reset();
                             self.set_state(g, DeviceState::Ready);
                             self.sample_display(g, false).await;
                         }
                         Err(e) => {
                             self.log.log(&ictl_l10n::log_trf!("准备手机失败：{e}", "Preparing the phone failed: {e}"));
-                            g.backoff.failed(Instant::now());
+                            g.session.backoff.failed(Instant::now());
                             self.set_state(g, DeviceState::Preparing { last_error: Some(e) });
                         }
                     }
                 }
                 Err((DeviceError::PasswordProtected, _)) => {
-                    g.backoff.retry_after(Instant::now(), crate::machine::UNLOCK_RETRY);
+                    g.session.backoff.retry_after(Instant::now(), crate::machine::UNLOCK_RETRY);
                     self.set_state(g, DeviceState::NeedsUnlock);
                 }
                 Err((e, mount_failed)) => {
                     self.ddi_failed(g, mount_failed);
-                    g.backoff.failed(Instant::now());
+                    g.session.backoff.failed(Instant::now());
                     let e = ictl_l10n::trf!("开发者镜像：{e}", "Developer disk image: {e}");
                     self.log.log(&ictl_l10n::log_trf!("准备手机失败：{e}", "Preparing the phone failed: {e}"));
                     self.set_state(g, DeviceState::Preparing { last_error: Some(e) });
@@ -116,7 +116,7 @@ impl Daemon {
             }
             return;
         }
-        if g.state == DeviceState::Ready {
+        if g.conn.state == DeviceState::Ready {
             self.sample_display(g, false).await;
             let due = g.dev.alive_checked.is_none_or(|t| t.elapsed() >= LIVENESS_EVERY);
             // ready still: nothing more this round. Gone: prepared again right away, below
@@ -124,14 +124,14 @@ impl Daemon {
                 return;
             }
         }
-        if g.preparing.is_some() || !g.backoff.ready(Instant::now()) {
+        if g.session.preparing.is_some() || !g.session.backoff.ready(Instant::now()) {
             return;
         }
         // retrying: the last error stays up until this round's outcome
-        if !matches!(g.state, DeviceState::Preparing { .. }) {
+        if !matches!(g.conn.state, DeviceState::Preparing { .. }) {
             self.set_state(g, DeviceState::Preparing { last_error: None });
         }
-        let legacy = ictl_device::ddi::legacy(g.info.as_ref().map_or(0, |i| i.major_version()));
+        let legacy = ictl_device::ddi::legacy(g.conn.info.as_ref().map_or(0, |i| i.major_version()));
         let (cache, url, user_dir) =
             (self.cfg.ddi_cache_for(legacy), self.cfg.ddi_url.clone(), self.cfg.ddi_dir.clone());
         // a WDA launched in the background before (WDA control earlier): not wanted now, ended once the image is up
@@ -145,7 +145,7 @@ impl Daemon {
         };
         let Ok(lease) = crate::maintenance::shared() else { return };
         let wake = self.wake.clone();
-        g.preparing = Some(tokio::task::spawn_local(then_wake(wake, async move {
+        g.session.preparing = Some(tokio::task::spawn_local(then_wake(wake, async move {
             let _lease = lease;
             let mut t = device.open_tunnel().await.map_err(|e| (e, false))?;
             let r = ensure_ddi(&device, &mut t, legacy, &cache, &url, user_dir.as_deref()).await;
@@ -201,7 +201,7 @@ impl Daemon {
     /// something else) or the tunnel can't be used. Then the phone is back to being prepared, and true
     async fn native_gone(&self, g: &mut Inner, device: &Device) -> bool {
         g.dev.alive_checked = Some(Instant::now());
-        let legacy = ictl_device::ddi::legacy(g.info.as_ref().map_or(0, |i| i.major_version()));
+        let legacy = ictl_device::ddi::legacy(g.conn.info.as_ref().map_or(0, |i| i.major_version()));
         let found = tokio::time::timeout(LIVENESS_WAIT, async {
             let t = self.ensure_tunnel(g, device).await.map_err(|e| e.to_string())?;
             if !t.ax_supported() {
@@ -224,7 +224,7 @@ impl Daemon {
             Liveness::Prepare(why) => {
                 self.log.log(&ictl_l10n::log_trf!("原生控制：{why}", "Native control: {why}"));
                 // the tunnel lists the services as they were when it was opened
-                drop_tunnel(g).await;
+                close_tunnel_only(g).await;
                 self.set_state(g, DeviceState::Preparing { last_error: Some(why) });
                 true
             }
@@ -259,7 +259,7 @@ impl Daemon {
                 break;
             }
             // the tunnel lists the services as they were when it was opened
-            drop_tunnel(g).await;
+            close_tunnel_only(g).await;
             if attempt == 1 {
                 return Err(ictl_l10n::tr!(
                     "手机没有提供无障碍服务（remoteAXService）：开发者镜像可能没挂上",

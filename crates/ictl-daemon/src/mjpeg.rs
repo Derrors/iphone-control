@@ -30,8 +30,8 @@ impl Daemon {
     }
 
     pub(crate) fn usb_route_invalidated(&self, g: &crate::core::Inner) -> bool {
-        g.device.as_ref().is_some_and(|d| d.link() == ictl_device::Link::Usb)
-            && g.usb_mux_generation != self.mux_generation()
+        g.conn.device.as_ref().is_some_and(|d| d.link() == ictl_device::Link::Usb)
+            && g.conn.usb_mux_generation != self.mux_generation()
     }
 }
 

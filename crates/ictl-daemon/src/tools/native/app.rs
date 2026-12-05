@@ -19,7 +19,7 @@ impl Daemon {
         bundle_id: &str,
         url: Option<&str>,
     ) -> crate::error::Result<ictl_wda::Launch> {
-        let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         let t0 = Instant::now();
         self.ensure_tunnel(g, &device).await?.launch_foreground(bundle_id, url).await?;
         loop {
@@ -43,7 +43,7 @@ impl Daemon {
 
     /// Ends `bundle_id`'s process (SIGKILL through CoreDevice); Ok(false) when it wasn't running
     pub(crate) async fn native_terminate(&self, g: &mut Inner, bundle_id: &str) -> crate::error::Result<bool> {
-        let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         let procs = self.ensure_tunnel(g, &device).await?.processes().await?;
         let mut apps = self.list_apps(g, false).await?;
         apps.extend(self.list_apps(g, true).await?);

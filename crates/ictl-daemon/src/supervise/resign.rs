@@ -23,14 +23,14 @@ impl Daemon {
     /// （别处新建证书时把它吊销了）。都不是就多半是还没信任开发者，留给用户（状态里有提示）。
     /// 同一台 [`CERT_HEAL_EVERY`] 内只自动重签一次
     pub(super) fn maybe_heal_certificate(self: &Arc<Self>, g: &mut Inner) {
-        let Some(udid) = g.device.as_ref().map(|d| d.udid.clone()) else { return };
-        if g.resigning || g.persisted.wda_bundle.is_none() {
+        let Some(udid) = g.conn.device.as_ref().map(|d| d.udid.clone()) else { return };
+        if g.upkeep.resigning || g.persisted.wda_bundle.is_none() {
             return;
         }
-        if g.cert_heals.get(&udid).is_some_and(|t| t.elapsed() < CERT_HEAL_EVERY) {
+        if g.upkeep.cert_heals.get(&udid).is_some_and(|t| t.elapsed() < CERT_HEAL_EVERY) {
             return;
         }
-        g.cert_heals.insert(udid.clone(), Instant::now());
+        g.upkeep.cert_heals.insert(udid.clone(), Instant::now());
         tokio::task::spawn_local(self.clone().heal_certificate(udid, g.dev.foreign_wda));
     }
 
@@ -58,8 +58,8 @@ impl Daemon {
             let mut g = self.inner.lock().await;
             // 查证书期间切到了别的设备，或用户已经在重签了
             if !self.can_auto_resign(&g)
-                || g.device.as_ref().map(|d| d.udid.as_str()) != Some(udid.as_str())
-                || g.resigning
+                || g.conn.device.as_ref().map(|d| d.udid.as_str()) != Some(udid.as_str())
+                || g.upkeep.resigning
             {
                 return;
             }
@@ -100,7 +100,7 @@ impl Daemon {
         .await;
         match r {
             Ok(Ok(Ok(Some(listed)))) => {
-                self.inner.lock().await.own_cert = Some((Instant::now(), listed));
+                self.inner.lock().await.upkeep.own_cert = Some((Instant::now(), listed));
                 Some(listed)
             }
             Ok(Ok(Err(e))) => {
@@ -176,9 +176,9 @@ impl Daemon {
         let schedule = outcome.schedule(every);
         match outcome {
             SessionCheckOutcome::Ok(listed) => {
-                g.dedup.clear("session");
+                g.upkeep.dedup.clear("session");
                 if let Some(l) = listed {
-                    g.own_cert = Some((now, l));
+                    g.upkeep.own_cert = Some((now, l));
                     if !l {
                         self.log.log(ictl_l10n::log_tr!(
                             "本机的签名证书已不在 Apple ID 的团队里（别处新建证书时把它吊销了）：用它签的 WDA 起不来，会自动重签",
@@ -236,7 +236,7 @@ impl Daemon {
             self.gate.check_open()?;
             self.route_valid(g)?;
             self.check_endpoint(g, endpoint)?;
-            if g.missing.is_some() || g.device.as_ref().is_some_and(ictl_device::Device::identity_failed) {
+            if g.conn.missing.is_some() || g.conn.device.as_ref().is_some_and(ictl_device::Device::identity_failed) {
                 return Err(ictl_l10n::tr!("设备连接尚未就绪", "The device connection is not ready").into());
             }
             // 看这台手机上装的那份，不看最近一次签名：给别的手机签过之后，这台装的还是更早签的、更早到期
@@ -258,14 +258,14 @@ impl Daemon {
                     ));
                 }
             }
-            if g.resigning {
+            if g.upkeep.resigning {
                 return Ok(ictl_l10n::tr!(
                     "正在重签,稍后用 iphone-control status 查看结果",
                     "Re-signing, check the result later with iphone-control status"
                 )
                 .into());
             }
-            let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+            let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
             if let Some(want) = expect
                 && !want.eq_ignore_ascii_case(&device.udid)
             {
@@ -279,12 +279,13 @@ impl Daemon {
             // held until the result is written: a switch doesn't wait for a re-signing, it is refused meanwhile
             let pass = self.gate.admit(Some(crate::admission::Long::Resign))?;
             let name = g
+                .conn
                 .info
                 .as_ref()
                 .map(|i| i.name.clone())
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| "iphone-control".into());
-            g.resigning = true;
+            g.upkeep.resigning = true;
             self.log.log(ictl_l10n::log_tr!("开始重签", "Re-signing started"));
             (device, name, pass)
         };
@@ -349,7 +350,7 @@ impl Daemon {
         let mut g = self.inner.lock().await;
         let current = pass.as_ref().is_some_and(|p| p.same_lease());
         let g = &mut *g;
-        g.resigning = false;
+        g.upkeep.resigning = false;
         if resign_device.identity_failed() {
             self.maybe_block_identity(g).await;
         }
@@ -370,13 +371,13 @@ impl Daemon {
                     self.notify(g, Event::CertificateChanged { revoked: s.revoked_certificate });
                 }
                 // 刚用它签成功，本机的证书肯定在团队里
-                g.own_cert = Some((Instant::now(), true));
+                g.upkeep.own_cert = Some((Instant::now(), true));
                 let exp = s.profile.expires.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
                 self.forget_detached_for(g, &signed_udid);
                 g.persisted.record_resign(now_secs(), None);
                 // what was signed describes that device: written only while it is still the one held (the lease of
                 // then); otherwise the device controlled now keeps its own, and the next check looks at it again
-                let here = current && g.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&signed_udid));
+                let here = current && g.conn.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&signed_udid));
                 if here {
                     g.persisted.team_id = Some(s.team_id);
                     g.persisted.wda_bundle = Some(s.bundle_id);
@@ -392,10 +393,10 @@ impl Daemon {
                 if here {
                     self.drop_session(g).await;
                     self.refresh_device_profile(g).await;
-                    g.backoff.reset();
+                    g.session.backoff.reset();
                     self.wake.notify_one();
                 }
-                g.dedup.clear("resign");
+                g.upkeep.dedup.clear("resign");
                 let expires = crate::eventlog::format_local(exp);
                 // 事件日志按守护进程的语言，返回给调用方的按请求的语言
                 self.log.log(&ictl_l10n::log_trf!(
@@ -512,16 +513,16 @@ mod tests {
         {
             let mut g = d.inner.lock().await;
             assert_eq!(d.apply_session_check(&mut g, transient, now, true), (SESSION_CHECK_TRANSIENT_RETRY, true));
-            assert!(!g.dedup.was_sent("session"), "transient glitch must not trigger SessionExpired");
+            assert!(!g.upkeep.dedup.was_sent("session"), "transient glitch must not trigger SessionExpired");
             assert_eq!(
                 d.apply_session_check(&mut g, timeout_outcome, now, true),
                 (SESSION_CHECK_TRANSIENT_RETRY, true)
             );
-            assert!(!g.dedup.was_sent("session"));
+            assert!(!g.upkeep.dedup.was_sent("session"));
 
             // NotLoggedIn: the usual schedule, no alert
             assert_eq!(d.apply_session_check(&mut g, not_logged_in, now, true), (every, true));
-            assert!(!g.dedup.was_sent("session"));
+            assert!(!g.upkeep.dedup.was_sent("session"));
 
             // a configuration this instance may not use the session with: another one leads
             let mis = SessionCheckOutcome::Misconfigured("origin".into());
@@ -529,19 +530,19 @@ mod tests {
 
             // expired, but the notification was claimed by a leader before: logged only
             d.apply_session_check(&mut g, expired.clone(), now, false);
-            assert!(!g.dedup.was_sent("session"));
+            assert!(!g.upkeep.dedup.was_sent("session"));
             // Real SessionInvalid does alert via Event::SessionExpired.
             d.apply_session_check(&mut g, expired, now, true);
-            assert!(g.dedup.was_sent("session"), "confirmed session invalidation must alert");
+            assert!(g.upkeep.dedup.was_sent("session"), "confirmed session invalidation must alert");
 
             // A subsequent transient error does not wipe the session alert dedup state.
             d.apply_session_check(&mut g, SessionCheckOutcome::Transient("blip".into()), now, true);
-            assert!(g.dedup.was_sent("session"));
+            assert!(g.upkeep.dedup.was_sent("session"));
 
             // Recovery clears dedup and records own_cert.
             d.apply_session_check(&mut g, SessionCheckOutcome::Ok(Some(true)), now, true);
-            assert!(!g.dedup.was_sent("session"));
-            assert_eq!(g.own_cert, Some((now, true)));
+            assert!(!g.upkeep.dedup.was_sent("session"));
+            assert_eq!(g.upkeep.own_cert, Some((now, true)));
         }
 
         let log_text = std::fs::read_to_string(dir.join("logs/daemon.log")).unwrap();

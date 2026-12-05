@@ -60,18 +60,4 @@ ignore = [
   # 而这些都由 vendored apple-codesign 和 plume_core 钉着。
   # 回来重新处理的条件：上述上游迁到 crypto-bigint 0.7 之后跟上。
   "RUSTSEC-2026-0387",
-
-  # ─────────────────────────────────────────────────────────────────────────
-  # RUSTSEC-2026-0344 — ruzstd 0.7.3，解压炸弹：极小输入可耗尽内存
-  # 路径：vendor/apple-codesign -> object -> ruzstd
-  #
-  # object 用 ruzstd 解压 Mach-O 里 zstd 压缩的段。本项目交给 apple-codesign 的二进制
-  # 都来自用户自己的机器（待签名的 app、从 Appium 官方下载并校验过 sha256 的
-  # WebDriverAgent），不是任意第三方输入。
-  # 注意：**这条的前提比上面两条弱** —— 它只需要一个恶意的 Mach-O 文件，不需要计时预言机。
-  # 用户若去签一个来源不明的 app，确实可能被打到 OOM（发布档用 panic = "abort"，等于进程被杀）。
-  # 影响范围限于那一次签名命令，不涉及守护进程与设备控制。
-  # 回来重新处理的条件：object 升到带 ruzstd >=0.9.1 的版本（需要重新 vendor
-  # apple-codesign，或改 [patch] 单独提 object）。这条是四条里最该先解决的。
-  "RUSTSEC-2026-0344",
 ]

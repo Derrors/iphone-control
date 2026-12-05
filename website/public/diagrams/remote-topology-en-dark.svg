@@ -51,8 +51,8 @@
   <text x="40" y="332" style="font-size:14px;font-weight:700;fill:#e6edf3">3. Remote AI Client (Another Host)</text>
   <rect x="372" y="313" width="58" height="24" rx="12.0" fill="#3d444d"/>
   <text x="401.0" y="329.32" text-anchor="middle" style="font-size:12px;font-weight:600;fill:#e6edf3">Bearer</text>
-  <text x="40" y="358" style="font-size:12px;fill:#9198a1">Direct HTTPS /mcp (Bearer token)</text>
-  <text x="40" y="378" style="font-size:12px;fill:#9198a1">Or iphone-control mcp --url for stdio clients</text>
+  <text x="40" y="358" style="font-size:12px;fill:#9198a1">Direct HTTPS /mcp (6h keep-alive, Bearer)</text>
+  <text x="40" y="378" style="font-size:12px;fill:#9198a1">Or mcp --url (auto re-handshake on 404)</text>
   <rect x="24" y="412" width="420" height="92" rx="12" fill="#1d1533" stroke="#a78bfa" stroke-width="1.5"/>
   <text x="40" y="440" style="font-size:14px;font-weight:700;fill:#c4b5fd">4. External Platform (task run --url)</text>
   <rect x="382" y="421" width="48" height="24" rx="12.0" fill="#6d28d9"/>
@@ -90,13 +90,13 @@
   <text x="867" y="316" class="label" text-anchor="middle" style="font-size:11px">0600</text>
   <rect x="898" y="126" width="278" height="174" rx="14" fill="#151b23" stroke="#22d3ee" stroke-width="1.5"/>
   <text x="914" y="156" style="font-size:15px;font-weight:700;fill:#22d3ee">iphone-control daemon</text>
-  <text x="914" y="184" style="font-size:12px;fill:#9198a1">• Sole owner of the USB phone</text>
+  <text x="914" y="184" style="font-size:12px;fill:#9198a1">• Sole owner of the USB / Wi-Fi phone</text>
   <text x="914" y="205" style="font-size:12px;fill:#9198a1">• Task admission, app scope &amp; logs</text>
   <text x="914" y="226" style="font-size:12px;fill:#9198a1">• Local PID check (/proc · libproc)</text>
   <text x="914" y="247" style="font-size:12px;fill:#9198a1">• Streams HEVC / MJPEG to viewer</text>
   <text x="914" y="268" style="font-size:12px;fill:#9198a1">• Serves local MCP with viewer off</text>
   <line x1="1037" y1="300" x2="1037" y2="356" stroke="#9198a1" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
-  <text x="1050" y="334" class="label" style="font-size:12px">USB · usbmuxd</text>
+  <text x="1050" y="334" class="label" style="font-size:12px">USB / Wi-Fi</text>
   <rect x="926" y="360" width="222" height="144" rx="20" fill="#0d1117"/>
   <rect x="936" y="370" width="202" height="124" rx="14" fill="url(#screen)"/>
   <text x="1037" y="412" text-anchor="middle" style="font-size:17px;font-weight:700;fill:#ffffff">iPhone / iPad</text>

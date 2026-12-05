@@ -161,3 +161,18 @@ jobs:
       - uses: gitleaks/gitleaks-action@v3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # 依赖的已知漏洞。Cargo.lock 把全部版本钉死（含 vendor/ 和两个 fork），之前没有任何环节
+  # 会发现上游新公布的漏洞——加这一步补掉这个盲区。
+  # 不加 --deny warnings：有漏洞才挂，unmaintained / yanked 只作提示。前者是安全问题，
+  # 后者是维护状况，不该共用一个闸门。
+  # 豁免条目连同「实际暴露面」和「何时必须回来处理」写在 .cargo/audit.toml
+  # （cargo-audit 只认这个路径，放仓库根目录不生效）。
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install --locked cargo-audit
+      - run: cargo audit

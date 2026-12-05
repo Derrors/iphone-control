@@ -1,4 +1,9 @@
-# vendored from Impactor v2.7.2 (b13d995)；本仓库只把 workspace 继承改成了显式版本，源码未改
+# vendored from Impactor v2.7.2 (b13d995)。本仓库的改动（见 THIRD_PARTY.md）：workspace 继承改成显式版本；
+# **源码也改过**，重新 vendor 时别把这些覆盖掉：
+#   - src/auth/anisette_data.rs：只小写请求头的名字，不小写值。上游把值也小写了，X-MMe-Client-Info
+#     会变成 `<mac os x;…>`，苹果 GSA 从 2026-11 起一直返回 403（#171、#172）
+#   - src/utils/certificate.rs：私钥用 write_private() 落盘——0600 权限、写全、fsync、rename。
+#     上游就地写、用默认 umask（0644），且可能留下写了一半的私钥（#232）；另外跟进了 rcgen 的 API 变化
 [package]
 name = "plume_core"
 description = "Core library for Impactor tools."

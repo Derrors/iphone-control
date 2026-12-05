@@ -1,0 +1,77 @@
+# cargo-audit 的配置（CI 的 audit 任务读它；cargo-audit 只认 .cargo/audit.toml，
+# 放在仓库根目录是不生效的）。
+#
+# 规矩：每条豁免都要写明「实际暴露面是什么」和「什么情况下必须回来重新处理」。
+# 只写一句「暂不处理」的条目请直接删掉——那等于把盲区又糊回去。
+#
+# CI 跑的是 `cargo audit`（不加 --deny warnings）：有漏洞就挂，unmaintained / yanked
+# 只作为提示显示。前者是安全问题，后者是维护状况，不该用同一个闸门。
+
+[advisories]
+ignore = [
+  # ─────────────────────────────────────────────────────────────────────────
+  # RUSTSEC-2026-0620 — curve25519-dalek AVX-512 后端标量乘法算错
+  # 路径：vendor/apple-codesign 0.29.0 -> spake2 0.4.0 -> curve25519-dalek 4.1.3
+  #
+  # 不受影响，两道独立保险：
+  #  1. 缺陷只在 AVX-512 后端。对 4.0.0–4.1.3 区间，该后端**只有用 nightly 编译**时才可能
+  #     被运行时选中（见公告版本对照表）；serial / fiat / simd(AVX2) 都不受影响，且只限
+  #     x86_64。本项目固定 stable（CI 与发布 1.99.1，MSRV 1.89）。
+  #  2. 唯一引入 spake2 的是 apple-codesign 的远程签名（vendor/apple-codesign/src/
+  #     remote_signing/），本仓库从不调用（`grep -rn remote_signing crates/ apps/` 无结果）。
+  #
+  # 为什么不升版本：curve25519-dalek 4.x 线没有修复版（4.1.3 即 4.x 最新，修复在 >=5.1.0），
+  # 而 spake2 0.4.0 锁死 `curve25519-dalek = "4"`。彻底去掉要给整个 remote_signing 模块加
+  # feature 门，涉及 vendored crate 里 7 个文件，而按上面两条实际安全收益为零。
+  #
+  # 回来重新处理的条件：本项目改用 nightly 构建或显式开 avx512 后端；spake2 发布用
+  # curve25519-dalek 5 的正式版（目前只有 0.5.0-pre.0）；或本仓库开始用到远程签名。
+  "RUSTSEC-2026-0620",
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # RUSTSEC-2023-0071 — rsa 0.9.10，Marvin 攻击：可能通过时序侧信道恢复私钥
+  #
+  # ⚠ 这条**没有解决**，只是评估为当前架构下不可利用。不是「不受影响」。
+  #
+  # 攻击前提是攻击者能反复提交自选密文、并测量**RSA 私钥运算**的耗时（解密或签名），
+  # 据此恢复私钥。本项目里：
+  #  - crates/ictl-sign 直接依赖 rsa，但只做两件事：用 from_pkcs8_pem 读本地私钥、用
+  #    EncodeRsaPublicKey 编码其**公钥**，以便和证书里的公钥比对（lib.rs:32-33、308）。
+  #    **不执行任何 RSA 私钥运算。**（lib.rs:699-700 现场生成 2048 位密钥的那处在测试里。）
+  #  - vendor/apple-codesign 与 idevice fork 会做真正的签名，但都在用户本机、用用户自己的
+  #    密钥完成，不对外暴露任何可计时的预言机；本项目不提供远程签名服务。
+  # 也就是说，缺少「远程可计时预言机」这个必要条件。
+  #
+  # 为什么现在不升：workspace 固定 `rsa = "=0.9.10"`（Cargo.toml:94），修复版 >=0.10.0 是
+  # 破坏性大版本；ictl-sign 要改代码，vendor/apple-codesign 和我们的 idevice fork 各自也钉着
+  # 0.9 线，得三处一起换。属于需要单独排期的改造，不能顺手升。
+  #
+  # 回来重新处理的条件：本项目一旦提供任何远程签名/解密接口，立刻变成可利用，必须先升级；
+  # 或 apple-codesign 与 idevice 上游都迁到 rsa 0.10 之后，一并跟上。
+  "RUSTSEC-2023-0071",
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # RUSTSEC-2026-0387 — crypto-bigint 0.5.5，本应常量时间的运算存在时序差异
+  # 路径：elliptic-curve（apple-codesign、ecdsa、p256、primeorder）与 srp（plume_core）
+  #
+  # 同样缺少可计时预言机：椭圆曲线运算发生在本机签名与 TLS 握手里，不对外暴露计时接口；
+  # srp 只在苹果 GSA 登录时用一次，由我们主动发起。
+  # 不能顺手升：修复版 >=0.7.6 要 elliptic-curve / p256 / ecdsa / srp 整条链一起换大版本，
+  # 而这些都由 vendored apple-codesign 和 plume_core 钉着。
+  # 回来重新处理的条件：上述上游迁到 crypto-bigint 0.7 之后跟上。
+  "RUSTSEC-2026-0387",
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # RUSTSEC-2026-0344 — ruzstd 0.7.3，解压炸弹：极小输入可耗尽内存
+  # 路径：vendor/apple-codesign -> object -> ruzstd
+  #
+  # object 用 ruzstd 解压 Mach-O 里 zstd 压缩的段。本项目交给 apple-codesign 的二进制
+  # 都来自用户自己的机器（待签名的 app、从 Appium 官方下载并校验过 sha256 的
+  # WebDriverAgent），不是任意第三方输入。
+  # 注意：**这条的前提比上面两条弱** —— 它只需要一个恶意的 Mach-O 文件，不需要计时预言机。
+  # 用户若去签一个来源不明的 app，确实可能被打到 OOM（发布档用 panic = "abort"，等于进程被杀）。
+  # 影响范围限于那一次签名命令，不涉及守护进程与设备控制。
+  # 回来重新处理的条件：object 升到带 ruzstd >=0.9.1 的版本（需要重新 vendor
+  # apple-codesign，或改 [patch] 单独提 object）。这条是四条里最该先解决的。
+  "RUSTSEC-2026-0344",
+]

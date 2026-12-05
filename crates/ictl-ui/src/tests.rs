@@ -412,6 +412,17 @@ fn find_shown_ignores_text_typed_into_fields() {
     let mut more = els.clone();
     more.push(Element { kind: "StaticText".into(), label: "家常红烧肉".into(), ..Default::default() });
     assert_eq!(find_shown(&more, "红烧肉")[0].label, "家常红烧肉");
+
+    // MatchMode::Exact checks only label/name (never value), consistent with find_matching
+    let with_value =
+        vec![Element {
+            kind: "StaticText".into(), label: "状态".into(), value: "已连接".into(), ..Default::default()
+        }];
+    let exact = Selector { text: "已连接", mode: MatchMode::Exact, ..Default::default() };
+    assert!(find_shown_matching(&with_value, exact).is_empty());
+    assert!(find_matching(&with_value, exact).is_empty());
+    // Auto/Contains still match non-editable value
+    assert_eq!(find_shown(&with_value, "已连接").len(), 1);
 }
 
 #[test]

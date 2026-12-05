@@ -95,6 +95,8 @@ pub struct WebInspector {
     open_sessions: HashSet<String>,
     /// Bytes read but not yet a whole message: reading appends here, so a read cancelled by a timeout loses nothing
     rbuf: Vec<u8>,
+    /// Reusable heap read buffer so `read_message`'s future doesn't hold a 64 KiB array on the stack across `.await`
+    scratch: Vec<u8>,
     /// Pieces of a message the phone split up (`WIRPartialMessageKey`)
     partial: Vec<u8>,
     reported: bool,
@@ -112,6 +114,7 @@ impl WebInspector {
             data: HashMap::new(),
             open_sessions: HashSet::new(),
             rbuf: Vec::new(),
+            scratch: Vec::new(),
             partial: Vec::new(),
             reported: false,
             broken: false,
@@ -340,16 +343,18 @@ impl WebInspector {
     /// Reads one message. Cancel-safe: bytes go into [`Self::rbuf`] first, and a single `read` call loses nothing when
     /// it is cancelled, so a timeout around this never leaves the stream out of step
     async fn read_message(&mut self) -> Result<Dictionary> {
+        if self.scratch.is_empty() {
+            self.scratch.resize(64 * 1024, 0);
+        }
         loop {
             if let Some(body) = take_frame(&mut self.rbuf)? {
                 return Ok(plist::from_bytes(&body)?);
             }
-            let mut chunk = [0u8; 64 * 1024];
-            let n = self.socket.read(&mut chunk).await?;
+            let n = self.socket.read(&mut self.scratch).await?;
             if n == 0 {
                 return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
             }
-            self.rbuf.extend_from_slice(&chunk[..n]);
+            self.rbuf.extend_from_slice(&self.scratch[..n]);
         }
     }
 
@@ -476,10 +481,16 @@ fn parse_listing(app_id: &str, arg: &Dictionary) -> Vec<Page> {
         .filter_map(Value::as_dictionary)
         .filter_map(|p| {
             let s = |k: &str| p.get(k).and_then(Value::as_string).unwrap_or_default().to_owned();
+            let kind = p
+                .get("WIRTypeKey")
+                .and_then(Value::as_string)
+                .map(|v| v.strip_prefix("WIRType").unwrap_or(v))
+                .unwrap_or_default()
+                .to_owned();
             Some(Page {
                 app_id: app_id.to_owned(),
                 id: p.get("WIRPageIdentifierKey")?.as_unsigned_integer()?,
-                kind: s("WIRTypeKey").trim_start_matches("WIRType").to_owned(),
+                kind,
                 title: s("WIRTitleKey"),
                 url: s("WIRURLKey"),
                 in_use: p.get("WIRConnectionIdentifierKey").is_some(),

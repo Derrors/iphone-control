@@ -234,26 +234,51 @@ pub fn find_shown<'a>(elements: &'a [Element], text: &str) -> Vec<&'a Element> {
     find_shown_matching(elements, Selector::text(text))
 }
 
+fn contains_lowercased(hay: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if hay.len() < needle_lower.len() {
+        return false;
+    }
+    if hay.is_ascii() && needle_lower.is_ascii() {
+        return hay.as_bytes().windows(needle_lower.len()).any(|w| w.eq_ignore_ascii_case(needle_lower.as_bytes()));
+    }
+    hay.to_lowercase().contains(needle_lower)
+}
+
+fn shown_exact(e: &Element, text: &str) -> bool {
+    if EDITABLE.contains(&e.kind.as_str()) {
+        (e.label != e.value && e.label == text) || (e.name != e.value && e.name == text)
+    } else {
+        e.label == text || e.name == text
+    }
+}
+
+fn shown_contains(e: &Element, lower: &str) -> bool {
+    if !EDITABLE.contains(&e.kind.as_str()) {
+        return contains_lowercased(&e.label, lower)
+            || contains_lowercased(&e.name, lower)
+            || contains_lowercased(&e.value, lower);
+    }
+    (e.label != e.value && contains_lowercased(&e.label, lower))
+        || (e.name != e.value && contains_lowercased(&e.name, lower))
+}
+
 /// 同 [`find_shown`]，同时支持 `kind`、`id`、`mode` 组合条件
 pub fn find_shown_matching<'a>(elements: &'a [Element], sel: Selector<'_>) -> Vec<&'a Element> {
     let pool: Vec<_> = elements.iter().filter(|e| sel.matches_structure(e)).collect();
     if sel.text.is_empty() {
         return pool;
     }
-    let shown = |e: &Element| -> Vec<String> {
-        if !EDITABLE.contains(&e.kind.as_str()) {
-            return vec![e.label.clone(), e.name.clone(), e.value.clone()];
-        }
-        [&e.label, &e.name].into_iter().filter(|s| **s != e.value).cloned().collect()
-    };
     if matches!(sel.mode, MatchMode::Auto | MatchMode::Exact) {
-        let exact: Vec<_> = pool.iter().copied().filter(|e| shown(e).iter().any(|s| s == sel.text)).collect();
+        let exact: Vec<_> = pool.iter().copied().filter(|e| shown_exact(e, sel.text)).collect();
         if !exact.is_empty() || sel.mode == MatchMode::Exact {
             return exact;
         }
     }
     let t = sel.text.to_lowercase();
-    pool.into_iter().filter(|e| shown(e).iter().any(|s| s.to_lowercase().contains(&t))).collect()
+    pool.into_iter().filter(|e| shown_contains(e, &t)).collect()
 }
 
 /// 屏幕上输入框里的内容，用来核对输入有没有丢字。有密码框时返回 None（值是圆点，核对不了）

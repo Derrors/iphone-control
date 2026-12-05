@@ -59,6 +59,7 @@ impl<T: Transport> WdaClient<T> {
     pub async fn swipe_into_polling(&mut self, from: (f64, f64), to: (f64, f64), hold_ms: u64, ms: u64) -> Result<()> {
         self.baseline().await.map_err(WdaError::before_input)?;
         self.set_idle_settings(IdleSettings::NO_COOL_OFF).await.map_err(WdaError::before_input)?;
+        self.idle_mode = IdleMode::Polling;
         let r = self.actions(&drag_steps(from, to, hold_ms, ms)).await;
         if r.is_err() {
             self.end_polling().await;
@@ -70,18 +71,33 @@ impl<T: Transport> WdaClient<T> {
     /// 用完调 [`Self::end_polling`] 恢复
     pub async fn begin_polling(&mut self) -> Result<()> {
         self.baseline().await?;
-        self.set_idle_settings(IdleSettings::NO_COOL_OFF).await
+        self.set_idle_settings(IdleSettings::NO_COOL_OFF).await?;
+        self.idle_mode = IdleMode::Polling;
+        Ok(())
     }
 
+    /// Ends the polling scope. Restoration to baseline is deferred until a baseline-expecting call runs
+    /// (or [`Self::flush_idle_restore`] is called), avoiding redundant `/appium/settings` round trips between
+    /// consecutive gestures and polls.
     pub async fn end_polling(&mut self) {
+        if self.idle_current.is_some() && self.idle_current != self.idle_baseline {
+            self.idle_mode = IdleMode::DeferredRestore;
+        } else {
+            self.idle_mode = IdleMode::Normal;
+        }
+    }
+
+    /// Restores the baseline WDA wait settings if a prior gesture or poll deferred the restore.
+    pub async fn flush_idle_restore(&mut self) {
+        if self.idle_mode != IdleMode::DeferredRestore {
+            return;
+        }
+        self.idle_mode = IdleMode::Normal;
         let b = self.idle_baseline.unwrap_or(IdleSettings::DEFAULT);
         if let Err(e) = self.set_idle_settings(b).await {
             tracing::warn!(
                 "{}",
-                ictl_l10n::log_trf!(
-                    "轮询后恢复 WDA 等待设置失败：{e}",
-                    "Restoring the WDA wait settings after polling failed: {e}"
-                )
+                ictl_l10n::log_trf!("恢复 WDA 等待设置失败：{e}", "Restoring the WDA wait settings failed: {e}")
             );
         }
     }
@@ -100,25 +116,17 @@ impl<T: Transport> WdaClient<T> {
         Ok(b)
     }
 
-    /// 发一个手势，期间把等待设置临时换成 `during`（见 [`Self::tap`]），做完恢复
+    /// 发一个手势，期间把等待设置临时换成 `during`（见 [`Self::tap`]）；恢复延迟到下一个需要默认等待的请求，
+    /// 连续手势或紧接轮询省掉两次 `/appium/settings` 往返
     pub(super) async fn quick_gesture(&mut self, steps: &[PointerStep], during: IdleSettings) -> Result<()> {
         self.quick_actions(actions_body(steps), during).await
     }
 
     pub(super) async fn quick_actions(&mut self, body: Value, during: IdleSettings) -> Result<()> {
-        let baseline = self.baseline().await.map_err(WdaError::before_input)?;
+        self.baseline().await.map_err(WdaError::before_input)?;
         self.set_idle_settings(during).await.map_err(WdaError::before_input)?;
-        let r = self.post("/actions", body).await.map(drop);
-        if let Err(e) = self.set_idle_settings(baseline).await {
-            tracing::warn!(
-                "{}",
-                ictl_l10n::log_trf!(
-                    "手势后恢复 WDA 等待设置失败：{e}",
-                    "Restoring the WDA wait settings after the gesture failed: {e}"
-                )
-            );
-        }
-        r
+        self.idle_mode = IdleMode::DeferredRestore;
+        self.post("/actions", body).await.map(drop)
     }
 
     /// 一次 W3C actions 请求。注意：多次点击合并成一个请求会漏键，解锁时每位单独发
@@ -129,6 +137,7 @@ impl<T: Transport> WdaClient<T> {
     /// home / volumeUp / volumeDown，走 XCTest 的 `XCUIDevice pressButton`。
     /// iPhone 12 mini（iOS 26.4.1）上 home 不起作用但照样报成功，见 [`Self::press_home_hid`]
     pub async fn press_button(&mut self, name: &str) -> Result<()> {
+        self.flush_idle_restore().await;
         self.post("/wda/pressButton", json!({"name": name})).await.map(drop)
     }
 
@@ -151,6 +160,7 @@ impl<T: Transport> WdaClient<T> {
     }
 
     pub async fn lock(&mut self) -> Result<()> {
+        self.flush_idle_restore().await;
         self.post("/wda/lock", json!({})).await.map(drop)
     }
 
@@ -167,6 +177,7 @@ impl<T: Transport> WdaClient<T> {
             Err(WdaError::Remote { message, .. }) if message.contains("failed to launch") => {}
             // older WDA without the route: launch as before
             Err(WdaError::Remote { kind, message }) if unknown_route(&kind, &message) => {
+                self.flush_idle_restore().await;
                 self.in_session("POST", "/wda/apps/launch", Some(body), Duration::from_secs(60)).await?;
             }
             Err(e) => return Err(e),
@@ -237,6 +248,7 @@ impl<T: Transport> WdaClient<T> {
     /// 不等的话 App 冷启动时还是黑屏，紧接着截图会把两帧黑屏当成「画面已静止」（iPad Safari 真机）。
     /// 返回结果和前台 App；在原来的前台 App 里打开（Safari 里开网址）时等 1 秒没换就算打开了
     pub async fn open_url(&mut self, url: &str) -> Result<(Launch, String)> {
+        self.flush_idle_restore().await;
         let started = tokio::time::Instant::now();
         let before = self.active_app().await.unwrap_or_default();
         self.in_session("POST", "/url", Some(json!({"url": url})), Duration::from_secs(60)).await?;

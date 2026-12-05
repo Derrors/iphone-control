@@ -196,20 +196,32 @@ fn is_key_char(label: &str) -> bool {
 /// Where each element goes, in screen points; None = left out
 fn place(els: &[Element], keyboard: &HashSet<i64>, web: &HashSet<i64>) -> Vec<Option<Frame>> {
     let app_pid = els.first().map_or(0, Element::pid);
-    let mut offset: HashMap<i64, (f64, f64)> = HashMap::new();
-    let mut host: Option<Frame> = None;
+    // Fallback offset per remote pid when remote elements appear as siblings right after their host rather than as
+    // descendants of the `REMOTE_HOST` element.
+    let mut pid_offset: HashMap<i64, (f64, f64)> = HashMap::new();
+    // Subtree-scoped `REMOTE_HOST` frame inherited along `e.parent` so nested remote subtrees and multiple hosts for
+    // the same remote process each get their own enclosing host offset.
+    let mut subtree_host: Vec<Option<Frame>> = Vec::with_capacity(els.len());
+    let mut last_host: Option<Frame> = None;
     let mut out = Vec::with_capacity(els.len());
     for (i, e) in els.iter().enumerate() {
+        let parent_host = e.parent.and_then(|p| subtree_host.get(p).copied().flatten());
+        let my_host = if e.traits & trait_bit::REMOTE_HOST != 0 && e.frame.is_some() {
+            last_host = e.frame;
+            e.frame
+        } else {
+            if e.pid() == app_pid {
+                last_host = None;
+            }
+            parent_host
+        };
+        subtree_host.push(my_host);
+
         let parent_out = e.parent.map(|p| out.get(p).copied().flatten().is_some());
         if parent_out == Some(false) {
             // under something left out
             out.push(None);
             continue;
-        }
-        if e.traits & trait_bit::REMOTE_HOST != 0 && e.frame.is_some() {
-            host = e.frame;
-        } else if e.pid() == app_pid {
-            host = None;
         }
         let Some((x, y, w, h)) = e.frame else {
             out.push(Some((0.0, 0.0, 0.0, 0.0)));
@@ -219,14 +231,24 @@ fn place(els: &[Element], keyboard: &HashSet<i64>, web: &HashSet<i64>) -> Vec<Op
             out.push(Some((x, y, w, h)));
             continue;
         }
-        if let Some(hf) = host
-            && !offset.contains_key(&e.pid())
-            && w <= hf.2 + 1.0
-            && h <= hf.3 + 1.0
-        {
-            offset.insert(e.pid(), (hf.0, hf.1));
-        }
-        match offset.get(&e.pid()) {
+        let chosen_offset = if let Some(hf) = parent_host {
+            if w <= hf.2 + 1.0 && h <= hf.3 + 1.0 {
+                pid_offset.entry(e.pid()).or_insert((hf.0, hf.1));
+                Some((hf.0, hf.1))
+            } else {
+                pid_offset.get(&e.pid()).copied()
+            }
+        } else {
+            if let Some(hf) = last_host
+                && !pid_offset.contains_key(&e.pid())
+                && w <= hf.2 + 1.0
+                && h <= hf.3 + 1.0
+            {
+                pid_offset.insert(e.pid(), (hf.0, hf.1));
+            }
+            pid_offset.get(&e.pid()).copied()
+        };
+        match chosen_offset {
             Some((dx, dy)) => out.push(Some((x + dx, y + dy, w, h))),
             // the keyboard is kept (it marks the keyboard as shown) even when its keys can't be placed
             None if keyboard.contains(&e.pid()) => out.push(Some((0.0, 0.0, 0.0, 0.0))),
@@ -282,8 +304,23 @@ pub fn to_node(
     let mut out = node("Application", &root, (0.0, 0.0, width, height));
     // the keyboard's keys, gathered under one Keyboard element at the end (drawn over the app)
     let mut kb_keys: Vec<(usize, Frame)> = Vec::new();
-    let children = children(app, &placed, Some(0), 0, &keyboard, &mut kb_keys);
-    if springboard_front && looks_like_dialog(app) {
+    let is_dialog = springboard_front && looks_like_dialog(app);
+    // For a synthesized SpringBoard Alert, exclude STATUS_BAR items (and their descendants) from both the alert
+    // bounding box and its children so status bar buttons/time never pollute the dialog rect or button list.
+    let alert_placed = if is_dialog {
+        let filtered: Vec<Option<Frame>> = app
+            .iter()
+            .zip(&placed)
+            .enumerate()
+            .map(|(i, (e, f))| if i > 0 && e.traits & trait_bit::STATUS_BAR != 0 { None } else { *f })
+            .collect();
+        Some(inherit_skips(app, filtered))
+    } else {
+        None
+    };
+    let effective_placed = alert_placed.as_deref().unwrap_or(&placed);
+    let children = build_children(app, effective_placed, Some(0), &keyboard, &mut kb_keys);
+    if is_dialog {
         let title = app
             .iter()
             .skip(1)
@@ -295,7 +332,7 @@ pub fn to_node(
             ..Default::default()
         };
         let boxes: Vec<(usize, Frame)> =
-            placed.iter().enumerate().skip(1).filter_map(|(i, f)| f.map(|f| (i, f))).collect();
+            effective_placed.iter().enumerate().skip(1).filter_map(|(i, f)| f.map(|f| (i, f))).collect();
         let mut alert = node("Alert", &a, keys_box(&boxes).unwrap_or((0.0, 0.0, width, height)));
         alert.children = children;
         out.children.push(alert);
@@ -321,34 +358,60 @@ pub fn to_node(
 
 /// The roots of `els` (SpringBoard's overlays have no parent), each with its own children
 fn children_of(els: &[Element], placed: &[Option<Frame>]) -> Vec<Node> {
-    children(els, placed, None, 0, &HashSet::new(), &mut Vec::new())
+    build_children(els, placed, None, &HashSet::new(), &mut Vec::new())
 }
 
-/// The elements whose parent is `parent` (None: the roots of a list), each with its own children. A keyboard
-/// process's elements aren't nodes: their keys go to `kb_keys`, what is under them takes their place
-fn children(
+/// Builds the nested `Node` forest under `root_parent` in O(N) using a single-pass adjacency index.
+/// A keyboard process's elements aren't nodes: their keys go to `kb_keys`, what is under them takes their place.
+fn build_children(
     els: &[Element],
     placed: &[Option<Frame>],
-    parent: Option<usize>,
+    root_parent: Option<usize>,
+    keyboard: &HashSet<i64>,
+    kb_keys: &mut Vec<(usize, Frame)>,
+) -> Vec<Node> {
+    let mut roots = Vec::new();
+    let mut by_parent: Vec<Vec<usize>> = vec![Vec::new(); els.len()];
+    for (i, e) in els.iter().enumerate() {
+        match e.parent {
+            None => roots.push(i),
+            Some(p) if p < els.len() => by_parent[p].push(i),
+            Some(_) => {}
+        }
+    }
+    let start = match root_parent {
+        None => roots.as_slice(),
+        Some(p) if p < els.len() => by_parent[p].as_slice(),
+        Some(_) => &[],
+    };
+    collect_nodes(els, placed, &by_parent, start, 0, keyboard, kb_keys)
+}
+
+fn collect_nodes(
+    els: &[Element],
+    placed: &[Option<Frame>],
+    by_parent: &[Vec<usize>],
+    indices: &[usize],
     depth: usize,
     keyboard: &HashSet<i64>,
     kb_keys: &mut Vec<(usize, Frame)>,
 ) -> Vec<Node> {
-    let mut out = Vec::new();
-    for (i, e) in els.iter().enumerate() {
-        if e.parent != parent || depth > 80 {
-            continue;
-        }
+    if depth > 80 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(indices.len());
+    for &i in indices {
         let Some(frame) = placed[i] else { continue };
+        let e = &els[i];
         if keyboard.contains(&e.pid()) {
             if is_key_char(&e.label) && frame.2 > 0.0 && frame.3 > 0.0 {
                 kb_keys.push((i, frame));
             }
-            out.extend(children(els, placed, Some(i), depth + 1, keyboard, kb_keys));
+            out.extend(collect_nodes(els, placed, by_parent, &by_parent[i], depth + 1, keyboard, kb_keys));
             continue;
         }
         let mut n = node(kind(e), e, frame);
-        n.children = children(els, placed, Some(i), depth + 1, keyboard, kb_keys);
+        n.children = collect_nodes(els, placed, by_parent, &by_parent[i], depth + 1, keyboard, kb_keys);
         out.push(n);
     }
     out
@@ -585,6 +648,32 @@ mod tests {
         let bar = |id, label: &str, xc| Element { traits: trait_bit::STATUS_BAR, ..el(39, id, Some(0), label, xc, f) };
         let status_only = vec![els[0].clone(), bar(6, "18:36", 48), bar(7, "Wi-Fi", 9), bar(8, "电池", 9)];
         assert!(alert(&status_only, true).is_none());
+        // status bar items alongside a real dialog must not enter the Alert box or its children
+        let mut with_status = els.clone();
+        with_status.push(bar(9, "18:36", 48));
+        with_status.push(bar(10, "电池", 9));
+        let a_clean = alert(&with_status, true).expect("dialog alert");
+        assert_eq!(a_clean.children.len(), 4, "status bar items excluded from alert children");
+        assert!(a_clean.frame.y >= 380.0, "status bar frame must not stretch alert box: {:?}", a_clean.frame);
+    }
+
+    #[test]
+    fn multiple_remote_hosts_for_same_pid_inherit_their_own_subtree_offsets() {
+        let mut host1 = el(10, 2, Some(0), "", 1, (20.0, 80.0, 180.0, 200.0));
+        host1.traits = trait_bit::REMOTE_HOST;
+        let mut host2 = el(10, 3, Some(0), "", 1, (220.0, 300.0, 180.0, 200.0));
+        host2.traits = trait_bit::REMOTE_HOST;
+        let els = vec![
+            el(10, 1, None, "主屏", 2, (0.0, 0.0, 430.0, 932.0)),
+            host1,                                                    // idx 1
+            el(77, 1, Some(1), "容器1", 1, (5.0, 5.0, 100.0, 80.0)),  // idx 2
+            el(77, 2, Some(2), "北京", 48, (10.0, 20.0, 40.0, 20.0)), // idx 3 (nested under host1)
+            host2,                                                    // idx 4
+            el(77, 3, Some(4), "深圳", 48, (15.0, 25.0, 40.0, 20.0)), // idx 5 (same pid 77 under host2)
+        ];
+        let s = tree(&els);
+        assert_eq!(frame(find(&s, "北京").unwrap()), (30.0, 100.0, 40.0, 20.0));
+        assert_eq!(frame(find(&s, "深圳").unwrap()), (235.0, 325.0, 40.0, 20.0));
     }
 
     /// A read: the app's elements, SpringBoard's over it, the web content processes, SpringBoard in front

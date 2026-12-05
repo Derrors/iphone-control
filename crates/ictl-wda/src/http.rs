@@ -274,8 +274,13 @@ impl DeviceTransport {
                 continue;
             }
             let mut one = [0u8; 1];
-            // polled once: nothing to read (Pending) is an open, quiet connection
-            if tokio::time::timeout(Duration::ZERO, sock.read(&mut one)).await.is_err() {
+            // polled once without creating a timer: Pending means an open, quiet connection
+            let quiet = std::future::poll_fn(|cx| {
+                let mut buf = tokio::io::ReadBuf::new(&mut one);
+                std::task::Poll::Ready(std::pin::Pin::new(&mut *sock).poll_read(cx, &mut buf).is_pending())
+            })
+            .await;
+            if quiet {
                 return Some(sock);
             }
         }

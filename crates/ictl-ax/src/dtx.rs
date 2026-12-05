@@ -34,7 +34,7 @@ impl Frame {
         if self.msg_type != MSG_INVOCATION || self.data.is_empty() {
             return None;
         }
-        archive::decode(&self.data).ok().and_then(|o| o.as_str().map(str::to_owned))
+        archive::decode_root_string(&self.data)
     }
 
     /// The first auxiliary argument, unarchived (for `processDataFromRemoteDevice:` an NSData holding another

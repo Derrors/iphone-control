@@ -101,6 +101,31 @@ const MAX_DEPTH: usize = 200;
 const BUDGET_PER_BYTE: usize = 8;
 const BUDGET_FLOOR: usize = 10_000;
 
+/// Decodes an archive whose root is a scalar string (such as a DTX invocation selector) without constructing a
+/// full `Reader`, cycle-tracking `HashSet`, or intermediate [`Obj`].
+pub(crate) fn decode_root_string(bytes: &[u8]) -> Option<String> {
+    let top = Value::from_reader(Cursor::new(bytes)).ok()?;
+    let dict = top.as_dictionary()?;
+    let objects = dict.get("$objects")?.as_array()?;
+    let root = dict.get("$top")?.as_dictionary().and_then(|t| t.get("root").or_else(|| t.values().next()))?;
+    let val = match root {
+        Value::Uid(u) => objects.get(usize::try_from(u.get()).ok()?)?,
+        other => other,
+    };
+    match val {
+        Value::String(s) if s != "$null" => Some(s.clone()),
+        Value::Dictionary(d) => {
+            let s = d.get("NS.string")?;
+            let resolved = match s {
+                Value::Uid(u) => objects.get(usize::try_from(u.get()).ok()?)?,
+                other => other,
+            };
+            resolved.as_string().map(str::to_owned)
+        }
+        _ => None,
+    }
+}
+
 /// Decodes one archive
 pub fn decode(bytes: &[u8]) -> Result<Obj> {
     decode_within(bytes, bytes.len().saturating_mul(BUDGET_PER_BYTE).saturating_add(BUDGET_FLOOR)).map(|(o, _)| o)
@@ -179,17 +204,16 @@ impl Reader<'_> {
         }
     }
 
-    fn class_name(&self, d: &Dictionary) -> String {
+    fn class_name(&self, d: &Dictionary) -> &str {
         d.get("$class")
             .and_then(|c| match c {
-                Value::Uid(u) => self.objects.get(u.get() as usize),
+                Value::Uid(u) => usize::try_from(u.get()).ok().and_then(|i| self.objects.get(i)),
                 _ => None,
             })
             .and_then(Value::as_dictionary)
             .and_then(|c| c.get("$classname"))
             .and_then(Value::as_string)
             .unwrap_or("")
-            .to_owned()
     }
 
     fn list(&self, d: &Dictionary, key: &str, depth: usize) -> Vec<Obj> {
@@ -201,7 +225,7 @@ impl Reader<'_> {
 
     fn instance(&self, d: &Dictionary, depth: usize) -> Obj {
         let class = self.class_name(d);
-        match class.as_str() {
+        match class {
             "NSDictionary" | "NSMutableDictionary" => {
                 let keys = self.list(d, "NS.keys", depth);
                 let values = self.list(d, "NS.objects", depth);
@@ -225,10 +249,10 @@ impl Reader<'_> {
                 } else if let Some(n) = text("NS.pointval").map(|s| numbers(&s)).filter(|n| n.len() == 2) {
                     Obj::Point(n[0], n[1])
                 } else {
-                    self.object(class, d, depth)
+                    self.object(class.to_owned(), d, depth)
                 }
             }
-            _ => self.object(class, d, depth),
+            _ => self.object(class.to_owned(), d, depth),
         }
     }
 
@@ -395,6 +419,67 @@ pub fn encode_request(
     let class = w.class("AXPTranslatorRequest");
     d.insert("$class".into(), Value::Uid(class));
     w.objects[root.get() as usize] = Value::Dictionary(d);
+    w.finish(root)
+}
+
+#[cfg(test)]
+pub(crate) fn encode_attr_response(
+    object: ObjectRef,
+    error: i64,
+    label: Option<&str>,
+    children: &[ObjectRef],
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    let root = w.add(Value::Boolean(false));
+
+    let encode_obj = |w: &mut Writer, o: ObjectRef| {
+        let id = w.add(Value::Integer(o.id.into()));
+        let class = w.class("AXPTranslationObject");
+        let mut t = Dictionary::new();
+        t.insert("$class".into(), Value::Uid(class));
+        t.insert("isApplicationElement".into(), Value::Boolean(o.is_app));
+        t.insert("objectID".into(), Value::Uid(id));
+        t.insert("pid".into(), Value::Integer(o.pid.into()));
+        w.add(Value::Dictionary(t))
+    };
+
+    let assoc = encode_obj(&mut w, object);
+    let result_uid = if error != 0 {
+        Uid::new(0)
+    } else {
+        let mut keys = Vec::new();
+        let mut vals = Vec::new();
+        if let Some(l) = label {
+            keys.push(Value::Uid(w.add(Value::Integer((crate::tree::attr::LABEL as i64).into()))));
+            vals.push(Value::Uid(w.add(Value::String(l.into()))));
+        }
+        if !children.is_empty() {
+            let kids: Vec<Value> = children.iter().map(|c| Value::Uid(encode_obj(&mut w, *c))).collect();
+            let arr_class = w.class("NSArray");
+            let mut arr = Dictionary::new();
+            arr.insert("NS.objects".into(), Value::Array(kids));
+            arr.insert("$class".into(), Value::Uid(arr_class));
+            let arr_uid = w.add(Value::Dictionary(arr));
+            keys.push(Value::Uid(w.add(Value::Integer((crate::tree::attr::CHILDREN as i64).into()))));
+            vals.push(Value::Uid(arr_uid));
+        }
+        let dict_class = w.class("NSDictionary");
+        let mut dict = Dictionary::new();
+        dict.insert("NS.keys".into(), Value::Array(keys));
+        dict.insert("NS.objects".into(), Value::Array(vals));
+        dict.insert("$class".into(), Value::Uid(dict_class));
+        w.add(Value::Dictionary(dict))
+    };
+
+    let mut resp = Dictionary::new();
+    resp.insert("associatedRequestType".into(), Value::Integer(crate::session::request::ATTRIBUTES.into()));
+    resp.insert("notification".into(), Value::Integer(0i64.into()));
+    resp.insert("error".into(), Value::Integer(error.into()));
+    resp.insert("associatedTranslationObject".into(), Value::Uid(assoc));
+    resp.insert("resultData".into(), Value::Uid(result_uid));
+    let resp_class = w.class("AXPTranslatorResponse");
+    resp.insert("$class".into(), Value::Uid(resp_class));
+    w.objects[root.get() as usize] = Value::Dictionary(resp);
     w.finish(root)
 }
 

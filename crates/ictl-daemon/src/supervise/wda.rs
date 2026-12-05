@@ -333,11 +333,11 @@ impl Daemon {
                     None
                 }
             };
-            let (timeout, log) = match prepared {
-                Detached::Adopted(_) => (ADOPT_TIMEOUT, None),
-                Detached::Launched(_) => (start_timeout, log),
+            let (timeout, log, pid) = match prepared {
+                Detached::Adopted(_) => (ADOPT_TIMEOUT, None, None),
+                Detached::Launched(pid) => (start_timeout, log, Some(pid)),
             };
-            match WdaRunner::attach(transport, timeout, log).await {
+            match WdaRunner::attach_for_pid(transport, timeout, log, pid).await {
                 Ok((runner, client, _)) => StartOutcome::Ready {
                     runner,
                     client: Box::new(client),

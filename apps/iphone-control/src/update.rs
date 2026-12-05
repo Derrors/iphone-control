@@ -135,15 +135,14 @@ impl Report {
 /// `path`, then the directory synced. The directory must exist: callers create it with the permissions it needs
 /// (the updater's store is private and checked, see `transaction::Store::open`)
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    let dir = path.parent().ok_or_else(|| {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| {
         anyhow::anyhow!("{}", ictl_l10n::trf!("没有上级目录：{}", "no parent directory: {}", path.display()))
     })?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(bytes)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path)?;
-    fs::File::open(dir)?.sync_all()?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow::anyhow!("{}", ictl_l10n::trf!("无效路径：{}", "invalid path: {}", path.display())))?;
+    ictl_fs::write_atomic_in_existing(dir, name, bytes, 0o600)?;
     Ok(())
 }
 

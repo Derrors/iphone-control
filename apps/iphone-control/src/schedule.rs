@@ -1,8 +1,6 @@
 //! Run checks outside the daemon so that stopping the daemon cannot kill its updater.
 //! The launcher selects the *old* executable for crash recovery, even if the new one cannot start.
 use std::fs::{self, File};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -43,21 +41,11 @@ pub fn set_policy(socket: &Path, policy: update::Policy) -> Result<()> {
 
 // Keep concurrent policy writes and service-manager changes in the same order. The shared
 // maintenance lease also prevents launchctl bootout from terminating an active replacement.
-fn configuration_locks() -> Result<(File, File)> {
+fn configuration_locks() -> Result<(ictl_fs::FileLock, File)> {
     let config = envfile::config_dir();
     fs::create_dir_all(&config)?;
-    let lock = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(config.join("update-schedule.lock"))?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(std::io::Error::last_os_error())
-            .context(ictl_l10n::tr!("锁不住自动更新的设置", "could not lock the update schedule"));
-    }
+    let lock = ictl_fs::FileLock::lock_exclusive(&config.join("update-schedule.lock"))
+        .context(ictl_l10n::tr!("锁不住自动更新的设置", "could not lock the update schedule"))?;
     Ok((lock, ictl_daemon::maintenance::shared()?))
 }
 

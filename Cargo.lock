@@ -1992,6 +1992,7 @@ dependencies = [
  "base64 0.23.1",
  "ictl-ax",
  "ictl-device",
+ "ictl-fs",
  "ictl-l10n",
  "ictl-protocol",
  "ictl-sign",
@@ -2037,6 +2038,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ictl-fs"
+version = "0.3.8"
+dependencies = [
+ "libc",
+ "uuid",
+]
+
+[[package]]
 name = "ictl-l10n"
 version = "0.3.8"
 dependencies = [
@@ -2072,6 +2081,7 @@ name = "ictl-sign"
 version = "0.3.8"
 dependencies = [
  "getrandom 0.4.3",
+ "ictl-fs",
  "ictl-l10n",
  "libc",
  "omnisette",
@@ -2106,10 +2116,10 @@ dependencies = [
 name = "ictl-unlock"
 version = "0.3.8"
 dependencies = [
+ "ictl-fs",
  "ictl-l10n",
  "ictl-ui",
  "ictl-wda",
- "libc",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -2375,6 +2385,7 @@ dependencies = [
  "ictl-ax",
  "ictl-daemon",
  "ictl-device",
+ "ictl-fs",
  "ictl-l10n",
  "ictl-mcp",
  "ictl-sign",

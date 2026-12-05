@@ -14,9 +14,7 @@
 //! it again; a crash between the two may miss one, which the next day's check sends. A round the maintenance lease
 //! isn't to be had for (an update) isn't run, and stays due.
 
-use std::fs::{File, OpenOptions};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -77,9 +75,7 @@ impl CheckState {
 
 /// The leader's lock, if no one else holds it
 fn try_lead(path: &Path) -> Option<File> {
-    let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(path).ok()?;
-    // SAFETY: a valid descriptor, owned by `f` for as long as the lock is held
-    (unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(f)
+    ictl_fs::FileLock::try_lock_exclusive(path).ok().map(ictl_fs::FileLock::into_file)
 }
 
 impl Daemon {

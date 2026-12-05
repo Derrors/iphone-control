@@ -132,7 +132,6 @@ async fn instance_lock(root: &std::path::Path, name: &str, wait: std::time::Dura
 /// The lock beside `socket` (`ctl.lock`) a daemon holds for as long as it runs, if none does now: whoever holds it
 /// knows no daemon serves that socket (`instance remove` deletes an instance only while holding it). Never waits
 pub fn try_lifecycle_lock(socket: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let file = match std::fs::OpenOptions::new()
         .read(true)
@@ -147,49 +146,28 @@ pub fn try_lifecycle_lock(socket: &std::path::Path) -> std::io::Result<Option<st
             if let Some(dir) = socket.parent() {
                 std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
             }
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(socket.with_extension("lock"))?
+            ictl_fs::open_lock_file(&socket.with_extension("lock"), 0o600)?
         }
         Err(e) => return Err(e),
     };
-    // SAFETY: a valid descriptor, owned by `file` for as long as the lock is held
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(Some(file));
+    match ictl_fs::try_flock_nonblocking(&file, true) {
+        Ok(()) => Ok(Some(file)),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(e),
     }
-    let e = std::io::Error::last_os_error();
-    if e.kind() == std::io::ErrorKind::WouldBlock { Ok(None) } else { Err(e) }
 }
 
 /// The lock beside the socket (`ctl.lock`), held while the daemon runs; waits up to `wait` for another daemon that is
 /// stopping, and gives up at once when one answers on the socket
 async fn single_instance(socket: &std::path::Path, wait: std::time::Duration) -> anyhow::Result<std::fs::File> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
     let path = socket.with_extension("lock");
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)?;
+    let file = ictl_fs::open_lock_file(&path, 0o600)?;
     let deadline = Instant::now() + wait;
     loop {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(file);
-        }
-        // held by another daemon (or interrupted): wait for it below. Anything else (a file system without flock)
-        // won't change by waiting, and isn't another daemon
-        let e = std::io::Error::last_os_error();
-        if !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) {
-            return Err(anyhow::Error::new(e).context(path.display().to_string()));
+        match ictl_fs::try_flock_nonblocking(&file, true) {
+            Ok(()) => return Ok(file),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(anyhow::Error::new(e).context(path.display().to_string())),
         }
         let running =
             || ictl_l10n::trf!("已经有守护进程在运行（{}）", "A daemon is already running ({})", socket.display());

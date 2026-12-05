@@ -1,0 +1,20 @@
+[package]
+name = "ictl-fs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "原子落盘、目录同步与文件锁原语"
+
+[dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true
+
+[features]
+# Exposes thread-local directory sync recording for crash-ordering unit tests in workspace crates.
+test-hooks = []

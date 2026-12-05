@@ -273,21 +273,11 @@ impl Bundle {
 /// The bundle made here (PEM: certificate and key), made now if needed: with the lock held, so two viewers starting at
 /// once make one, and each reads a whole one
 fn ensure_made(data_dir: &Path, names: &[String], now: u64) -> anyhow::Result<Vec<u8>> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::DirBuilderExt;
     let dir = data_dir.join(DIR);
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(data_dir.join(LOCK))?;
-    // SAFETY: a valid descriptor, owned by `lock` for as long as it is held; waited for: a certificate is made in
-    // milliseconds
-    if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
+    // waited for: a certificate is made in milliseconds
+    let _lock = ictl_fs::FileLock::lock_exclusive(&data_dir.join(LOCK))?;
     let bundle_f = dir.join(BUNDLE);
     let current = std::fs::read(&bundle_f).ok().and_then(|b| Bundle::parse(&b)).or_else(|| legacy(&dir));
     if let Some(b) = &current
@@ -369,28 +359,9 @@ fn legacy(dir: &Path) -> Option<Bundle> {
 }
 
 /// Writes `data` to a new temporary file beside `file` (with `mode` from the start: the key is only ever this
-/// user's), syncs it and renames it into place: `file` is the old content or all of the new. The temporary file is
-/// made here, never one already there (a leftover with other permissions would keep them)
+/// user's), syncs it and renames it into place: `file` is the old content or all of the new.
 fn write_atomic(file: &Path, data: &[u8], mode: u32) -> io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = file.with_file_name(format!(".{name}.{}-{n}.tmp", std::process::id()));
-    let f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
-    let r = (|| {
-        let mut f = f;
-        // the umask may have taken bits off
-        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, file)
-    })();
-    if r.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    r
+    ictl_fs::write_atomic_path_existing(file, data, mode)
 }
 
 /// Year, month, day of a Unix time (UTC)

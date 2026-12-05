@@ -57,7 +57,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # vendor/ 是上游代码，不格式化；只检查本仓库的包
       - name: fmt
-        run: for p in ictl-ax ictl-ui ictl-l10n ictl-webinspector ictl-device ictl-wda ictl-sign ictl-unlock ictl-daemon ictl-mcp ictl-protocol iphone-control; do cargo fmt -p $p -- --check; done
+        run: for p in ictl-ax ictl-fs ictl-ui ictl-l10n ictl-webinspector ictl-device ictl-wda ictl-sign ictl-unlock ictl-daemon ictl-mcp ictl-protocol iphone-control; do cargo fmt -p $p -- --check; done
       # --all-features：默认不编的 debug-cmds（调试子命令）也要能编译
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       # rustdoc 断链与公开项引用私有项检查：两条互补（默认查 private_intra_doc_links，--document-private-items 补查私有注释里的断链）

@@ -939,8 +939,8 @@ mod tests {
             let e = d.select(B, &mut None).await.unwrap_err().to_string();
             assert!(e.contains("ipad"), "{e}");
             drop(theirs);
-            // state.json can't be replaced: a directory where its temporary file goes
-            std::fs::create_dir_all(d.cfg.state_file().with_extension("json.tmp")).unwrap();
+            // state.json can't be replaced: a directory in its place makes rename fail (even as root)
+            std::fs::create_dir_all(d.cfg.state_file()).unwrap();
             let e = d.select(B, &mut None).await.unwrap_err().to_string();
             assert!(e.contains("state.json"), "{e}");
             let g = d.inner.lock().await;

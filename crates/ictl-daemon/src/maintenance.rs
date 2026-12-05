@@ -1,11 +1,10 @@
 //! A shared lease covers every host client and device operation. The updater alone takes the
 //! exclusive lease, across daemon restarts. The kernel cancels either lease on process death.
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
-use std::os::fd::AsRawFd;
+use std::fs::File;
+use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 /// The host's own directory for what isn't any one installation's: the maintenance lock, the instance registry's
@@ -30,17 +29,10 @@ fn lock(dir: &Path, operation: libc::c_int) -> io::Result<File> {
     if owner.uid() != unsafe { libc::geteuid() } || owner.mode() & 0o022 != 0 {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "unsafe host maintenance directory"));
     }
-    let f = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o600)
-        .open(dir.join("maintenance.lock"))?;
+    let f = ictl_fs::open_lock_file(&dir.join("maintenance.lock"), 0o600)?;
     // Separate open file descriptions, including within the same process, conflict.
-    if unsafe { libc::flock(f.as_raw_fd(), operation | libc::LOCK_NB) } != 0 {
-        let e = io::Error::last_os_error();
+    let exclusive = operation == libc::LOCK_EX;
+    if let Err(e) = ictl_fs::try_flock_nonblocking(&f, exclusive) {
         if e.kind() == io::ErrorKind::WouldBlock {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -97,18 +89,7 @@ fn remember(dir: &Path, journal: &Path) -> io::Result<()> {
             format!("recover the pending transaction at {}", path.display()),
         ));
     }
-    let temp = dir.join("maintenance.pending.tmp");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&temp)?;
-    file.write_all(journal.as_os_str().as_bytes())?;
-    file.sync_all()?;
-    std::fs::rename(temp, dir.join("maintenance.pending"))?;
-    File::open(dir)?.sync_all()
+    ictl_fs::write_atomic_in_existing(dir, "maintenance.pending", journal.as_os_str().as_bytes(), 0o600)
 }
 
 fn shared_in(dir: &Path) -> io::Result<File> {

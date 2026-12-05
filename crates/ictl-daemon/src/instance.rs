@@ -76,38 +76,24 @@ pub fn anchor() -> io::Result<Option<Anchor>> {
 pub fn write_anchor(a: &Anchor) -> io::Result<()> {
     let p = anchor_path()?;
     let dir = p.parent().unwrap_or(Path::new("."));
-    ictl_unlock::durable::write_atomic(
-        dir,
-        ANCHOR_FILE,
-        &serde_json::to_vec_pretty(a).map_err(io::Error::other)?,
-        0o600,
-    )
+    ictl_fs::write_atomic(dir, ANCHOR_FILE, &serde_json::to_vec_pretty(a).map_err(io::Error::other)?, 0o600)
 }
 
 /// `registry.lock` in the registry directory, waited for up to `wait` (an error of kind `WouldBlock` then). Taken by
 /// every command that changes the registry or the services, and by an update for its whole run; never by a daemon
 pub fn lock_registry(dir: &Path, wait: std::time::Duration) -> io::Result<std::fs::File> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(dir.join("registry.lock"))?;
+    let f = ictl_fs::open_lock_file(&dir.join("registry.lock"), 0o600)?;
     let deadline = std::time::Instant::now() + wait;
     loop {
-        // SAFETY: a valid descriptor, owned by `f` for as long as the lock is held
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(f);
+        match ictl_fs::try_flock_nonblocking(&f, true) {
+            Ok(()) => return Ok(f),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => return Err(e),
         }
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::WouldBlock || std::time::Instant::now() >= deadline {
-            return Err(e);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 
@@ -121,8 +107,7 @@ pub fn lock_path(root: &Path, name: &str) -> PathBuf {
 /// The instance `name`'s lifecycle lock, if no one holds it: held by its daemon for as long as it runs, and by
 /// `instance remove` while it removes the instance. Never waits
 pub fn try_lock(root: &Path, name: &str) -> io::Result<Option<std::fs::File>> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::DirBuilderExt;
     if !valid_name(name) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("not an instance name: {name:?}")));
     }
@@ -130,25 +115,16 @@ pub fn try_lock(root: &Path, name: &str) -> io::Result<Option<std::fs::File>> {
     if let Some(dir) = p.parent() {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     }
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&p)?;
-    // SAFETY: a valid descriptor, owned by `f` for as long as the lock is held
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(Some(f));
+    match ictl_fs::FileLock::try_lock_exclusive(&p) {
+        Ok(lock) => Ok(Some(lock.into_file())),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(e),
     }
-    let e = io::Error::last_os_error();
-    if e.kind() == io::ErrorKind::WouldBlock { Ok(None) } else { Err(e) }
 }
 
 /// `name` in the registry directory `dir` replaced whole, private, on disk (`<n>.env`, `<n>.pending`)
 pub fn write_file(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
-    ictl_unlock::durable::write_atomic(dir, name, data, 0o600)
+    ictl_fs::write_atomic(dir, name, data, 0o600)
 }
 
 /// The registry directory: the anchor's, or the one next to the settings file. An anchor that can't be read is an

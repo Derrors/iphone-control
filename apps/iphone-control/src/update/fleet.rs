@@ -18,8 +18,6 @@
 //!   recover` to start, while the intent is gone already (tasks can be opened again).
 
 use std::fs::File;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -354,18 +352,11 @@ pub(crate) fn recorded_members() -> Vec<Member> {
 /// The updater's lock; `None` when another updater holds it
 fn take_lock(root: &Path) -> Result<Option<File>> {
     std::fs::create_dir_all(root)?;
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(root.join(LOCK))?;
+    let f = ictl_fs::open_lock_file(&root.join(LOCK), 0o600)?;
     // tests: another test spawning a process holds a copy of a lock just let go of until that child execs (as in
     // `transaction::tests::open_once_free`): tried again for a moment there; once otherwise
     for _ in 0..if cfg!(test) { 100 } else { 1 } {
-        // SAFETY: a valid descriptor, owned by `f` for as long as the lock is held
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        if ictl_fs::try_flock_nonblocking(&f, true).is_ok() {
             return Ok(Some(f));
         }
         if cfg!(test) {
@@ -967,7 +958,6 @@ fn locks_hold(locks: &str, files: &[(u64, u64, u64)]) -> bool {
 /// Whether one of the Homebrew installation's locks (`<prefix>/var/homebrew/locks/*.lock`, flocked while `brew`
 /// works) is held. `Some(false)` with no such directory; `None` when it, or a lock in it, can't be read or tried
 fn brew_locked(dir: &Path) -> Option<bool> {
-    use std::os::fd::AsRawFd;
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
@@ -975,9 +965,8 @@ fn brew_locked(dir: &Path) -> Option<bool> {
     };
     for e in entries {
         let f = std::fs::File::open(e.ok()?.path()).ok()?;
-        // SAFETY: a valid descriptor, owned by `f`; a shared lock taken and let go of with it
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
-            let err = std::io::Error::last_os_error();
+        // a shared lock taken and let go of with `f` (read-only, never creating lock files)
+        if let Err(err) = ictl_fs::try_flock_nonblocking(&f, false) {
             return if err.kind() == std::io::ErrorKind::WouldBlock { Some(true) } else { None };
         }
     }
@@ -1407,7 +1396,6 @@ mod tests {
     /// A lock or a directory that can't be read isn't taken for none: only one that isn't there is
     #[test]
     fn package_locks_that_can_t_be_read_count_as_held() {
-        use std::os::fd::AsRawFd;
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("file");
         std::fs::write(&file, b"").unwrap();
@@ -1432,7 +1420,7 @@ mod tests {
         std::fs::create_dir(&locks).unwrap();
         let held = std::fs::File::create(locks.join("update.lock")).unwrap();
         assert_eq!(brew_locked(&locks), Some(false));
-        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let _held = ictl_fs::FileLock::lock_exclusive_file(held).unwrap();
         assert_eq!(brew_locked(&locks), Some(true), "brew at work");
     }
 

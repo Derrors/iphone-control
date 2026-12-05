@@ -77,18 +77,12 @@ pub fn pack(root: &Path, out: &Path) -> io::Result<()> {
 
 /// 在 `out` 同一个目录里写一个临时文件，写完 fsync 后改名成 `out`；出错就删掉临时文件，`out` 不动
 fn write_atomically(out: &Path, write: impl FnOnce(File) -> io::Result<()>) -> io::Result<()> {
-    let name = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = out.with_file_name(format!(".{name}.{}.part", uuid::Uuid::new_v4()));
-    let r = File::create(&tmp).and_then(|f| {
-        let sync = f.try_clone()?;
-        write(f)?;
-        sync.sync_all()
-    });
-    let r = r.and_then(|()| std::fs::rename(&tmp, out));
-    if r.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    r
+    let dir = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let name = out
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid ipa path: {}", out.display())))?;
+    ictl_fs::write_atomic_with_existing(dir, name, 0o644, write)
 }
 
 /// 根目录直接是 `X.app/` 的 zip（Appium 发布的 WDA 真机包）改成 ipa：每项加上 `Payload/` 前缀，

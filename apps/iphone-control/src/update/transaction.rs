@@ -3,7 +3,6 @@
 //! original file. Each rename is synced before the next step.
 use std::fs::{self, File};
 use std::io;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -100,10 +99,8 @@ impl Store {
             "{}",
             ictl_l10n::tr!("更新器的锁文件不安全", "unsafe updater lock")
         );
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(io::Error::last_os_error())
-                .context(ictl_l10n::tr!("另一个安装正在进行", "another installation transaction is running"));
-        }
+        ictl_fs::try_flock_nonblocking(&lock, true)
+            .context(ictl_l10n::tr!("另一个安装正在进行", "another installation transaction is running"))?;
         let dir = state_dir(binary)?;
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => File::open(parent)?.sync_all()?,

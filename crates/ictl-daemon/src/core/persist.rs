@@ -308,19 +308,10 @@ impl Persisted {
     /// [`Self::save`] that says when it failed: for what mustn't be taken as done unless it is on disk (the
     /// selected device, docs/dev/multi-instance-plan.md 4.1)
     pub(crate) fn try_save(&self, path: &Path) -> std::io::Result<()> {
-        use std::io::Write;
-        let tmp = path.with_extension("json.tmp");
         // nothing written when it doesn't serialize: an empty file in its place would lose the whole state
         let data = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        // sync before the rename, or a power cut can leave state.json empty
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&data)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)?;
-        if let Some(dir) = path.parent() {
-            std::fs::File::open(dir)?.sync_all()?;
-        }
-        Ok(())
+        // atomic replace with 0600 temp file, fsync, rename, and dir sync
+        ictl_fs::write_atomic_path_existing(path, &data, 0o600)
     }
 
     /// 描述文件还剩多久；不知道返回 None

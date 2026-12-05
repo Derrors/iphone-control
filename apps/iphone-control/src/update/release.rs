@@ -2,8 +2,6 @@
 //! per-publisher/platform flock through the response and atomic cache replacement.
 use std::fs::{self, File};
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -135,23 +133,7 @@ pub(super) fn write_json(path: &Path, data: &impl Serialize) -> Result<()> {
 
 fn lock(dir: &Path) -> Result<File> {
     fs::create_dir_all(dir)?;
-    let f = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(dir.join("check.lock"))?;
-    loop {
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            return Ok(f);
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err.into());
-        }
-    }
+    Ok(ictl_fs::FileLock::lock_exclusive(&dir.join("check.lock"))?.into_file())
 }
 
 fn now() -> u64 {

@@ -10,8 +10,6 @@
 //! and other keys are kept. A new file starts from `packaging/env.example`, so it documents itself. Mode 0600: it holds
 //! notification secrets.
 
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -80,24 +78,8 @@ impl EnvFile {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        // a name of its own: two commands saving at once must not write into the same temporary file
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = self.path.with_extension(format!("{}.{n}.tmp", std::process::id()));
-        let written = (|| {
-            let mut f = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&tmp)?;
-            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            f.write_all(self.text.as_bytes())?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, &self.path)
-        })();
-        if written.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        Ok(written?)
+        ictl_fs::write_atomic_path(&self.path, self.text.as_bytes(), 0o600)?;
+        Ok(())
     }
 }
 
@@ -145,6 +127,7 @@ pub fn load_into_process(inv: &instance::Invocation) -> anyhow::Result<Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     /// A key set twice takes its last value, as the shell and systemd read the file; a last empty one unsets it
     #[test]

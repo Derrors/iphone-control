@@ -21,7 +21,7 @@ use std::time::Duration;
 use ictl_ui as elements;
 
 mod disable;
-pub mod durable;
+pub use ictl_fs as durable;
 mod wda;
 
 pub use disable::{DeviceFlag, DisableStore, Migration, Reset};

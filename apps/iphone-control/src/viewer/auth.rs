@@ -78,24 +78,8 @@ pub fn tokens_file(data_dir: &Path) -> PathBuf {
 /// Runs `f` holding the lock beside the tokens file: commands changing tokens at once (and the first start making
 /// them) read and write one after the other instead of one losing the other's change
 fn locked<T>(data_dir: &Path, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
     std::fs::create_dir_all(data_dir)?;
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(tokens_file(data_dir).with_extension("lock"))?;
-    while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        let e = io::Error::last_os_error();
-        // a signal while waiting: wait again
-        if e.kind() != io::ErrorKind::Interrupted {
-            return Err(e.into());
-        }
-    }
+    let _lock = ictl_fs::FileLock::lock_exclusive(&tokens_file(data_dir).with_extension("lock"))?;
     f()
 }
 
@@ -254,24 +238,7 @@ fn now() -> u64 {
 
 /// Only this user may read it; written whole or not at all
 fn write_private(file: &Path, data: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    // a name of its own: two commands changing tokens at once must not write into the same temporary file
-    let tmp = file.with_extension(format!("{}.{}.tmp", std::process::id(), &new_token()?[..8]));
-    let written = (|| {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, file)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
+    ictl_fs::write_atomic_path(file, data, 0o600)
 }
 
 /// Who a request is logged in as

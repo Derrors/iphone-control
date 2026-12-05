@@ -1,27 +1,54 @@
-//! File-system steps that survive a power cut, for what auto-unlock keeps on disk: the passcodes and the records of
-//! auto-unlock disabled after a failure ([`crate::DisableStore`]).
+//! Durable file-system primitives shared across the workspace: power-cut-safe directory creation,
+//! atomic file replacement, and advisory `flock` file locks.
 //!
-//! Syncing a file keeps its data, not its name: the name is an entry in its directory, kept only once the directory is
-//! synced too. The same goes for a directory made just now, whose name is an entry in its parent. So every rename and
-//! removal is followed by a sync of the directory it changed, and every directory made by [`create_dir_all`] by a sync
-//! of its parent.
+//! Syncing a file keeps its data, not its name: the name is an entry in its directory, kept only once
+//! the directory is synced too. The same goes for a directory made just now, whose name is an entry in
+//! its parent. Every rename and removal is therefore followed by a sync of the directory it changed,
+//! and every directory made by [`create_dir_all`] by a sync of its parent.
+
+pub mod lock;
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// `dir` synced: the entries made, renamed or removed in it are on disk when it returns
+pub use lock::{FileLock, open_lock_file, try_flock_nonblocking};
+
+#[cfg(any(test, feature = "test-hooks"))]
+mod hooks {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        /// The directories synced on this thread, in order: a power cut keeps what was synced and may lose the rest.
+        static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn record(dir: &Path) {
+        SYNCED.with(|s| s.borrow_mut().push(dir.to_owned()));
+    }
+
+    /// Returns and clears the directories synced via [`crate::sync_dir`] on the current thread.
+    pub fn take_synced_dirs() -> Vec<PathBuf> {
+        SYNCED.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub use hooks::take_synced_dirs;
+
+/// `dir` synced: the entries made, renamed or removed in it are on disk when it returns.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(test)]
-    tests::SYNCED.with(|s| s.borrow_mut().push(dir.to_owned()));
+    #[cfg(any(test, feature = "test-hooks"))]
+    hooks::record(dir);
     File::open(dir)?.sync_all()
 }
 
 /// `dir` and the directories above it that are missing, each made and its parent synced, so none of them is lost
 /// with a power cut. The parent of `dir` itself is synced even when `dir` was there already: whoever made it may have
-/// stopped before syncing
+/// stopped before syncing.
 pub fn create_dir_all(dir: &Path) -> io::Result<()> {
     let mut missing = Vec::new();
     let mut p = dir;
@@ -47,7 +74,7 @@ pub fn create_dir_all(dir: &Path) -> io::Result<()> {
     for d in missing.iter().rev() {
         match std::fs::create_dir(d) {
             Ok(()) => {}
-            // made meanwhile by another process: synced below all the same
+            // Made meanwhile by another process: synced below all the same.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
@@ -61,7 +88,7 @@ pub fn create_dir_all(dir: &Path) -> io::Result<()> {
 
 /// [`create_dir_all`] for `dir` inside `base`, and every directory from `base` down to `dir` kept in its parent, made
 /// now or not: one made earlier by something that didn't sync its parent (a plain `create_dir_all`, an older
-/// version) would otherwise still be lost with a power cut, taking whatever is written inside it along
+/// version) would otherwise still be lost with a power cut, taking whatever is written inside it along.
 pub fn create_dir_all_from(base: &Path, dir: &Path) -> io::Result<()> {
     let rest = dir.strip_prefix(base).map_err(|_| {
         io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not inside {}", dir.display(), base.display()))
@@ -78,7 +105,7 @@ pub fn create_dir_all_from(base: &Path, dir: &Path) -> io::Result<()> {
 
 /// `base` with every directory above it that is missing, then each of `subdirs` inside it, every one of them kept in
 /// its parent ([`create_dir_all`], [`create_dir_all_from`]). For the start of a data directory: run before anything
-/// makes directories in it the plain way, which wouldn't keep a missing directory above it
+/// makes directories in it the plain way, which wouldn't keep a missing directory above it.
 pub fn create_tree(base: &Path, subdirs: &[&str]) -> io::Result<()> {
     create_dir_all(base)?;
     for d in subdirs {
@@ -87,21 +114,69 @@ pub fn create_tree(base: &Path, subdirs: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
-/// `name` in `dir` replaced whole by `data` with permissions `mode`, on disk (data and name) when it returns. The
-/// temporary file it is written to first is created with `mode` and set to exactly `mode` on its descriptor before
-/// anything is written (the umask could leave it different), and named after `name`
-/// (`.<name>.tmp-<pid>-<n>`), so a copy a crash left behind is found by [`remove_temps`]
+/// `name` in `dir` replaced whole by `data` with permissions `mode`, on disk (data and name) when it returns.
+///
+/// The temporary file is created with `O_CREAT | O_EXCL` (`create_new`), set to exactly `mode` on its descriptor
+/// before anything is written (so a restrictive or permissive umask does not alter it), synced, renamed over `name`,
+/// and followed by syncing `dir`. Its name follows `.<name>.tmp-<pid>-<n>` so a leftover from a crash is found by
+/// [`remove_temps`].
 pub fn write_atomic(dir: &Path, name: &str, data: &[u8], mode: u32) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    static SEQ: AtomicU64 = AtomicU64::new(0);
+    write_atomic_with(dir, name, mode, |mut f| f.write_all(data))
+}
+
+/// Like [`write_atomic`], requiring `dir` to already exist (useful when callers create and verify the directory
+/// with strict ownership and permissions before writing).
+pub fn write_atomic_in_existing(dir: &Path, name: &str, data: &[u8], mode: u32) -> io::Result<()> {
+    write_atomic_with_existing(dir, name, mode, |mut f| f.write_all(data))
+}
+
+/// Like [`write_atomic`], splitting `path` into its parent directory and file name.
+pub fn write_atomic_path(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("invalid atomic target path: {}", path.display()))
+    })?;
+    write_atomic(parent(path), name, data, mode)
+}
+
+/// Like [`write_atomic_path`], requiring the parent directory to already exist.
+pub fn write_atomic_path_existing(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("no parent directory: {}", path.display()))
+    })?;
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("invalid atomic target path: {}", path.display()))
+    })?;
+    write_atomic_in_existing(dir, name, data, mode)
+}
+
+/// Like [`write_atomic`], letting `write` stream directly into the freshly created temporary [`File`] before
+/// syncing and renaming it into place.
+pub fn write_atomic_with(
+    dir: &Path,
+    name: &str,
+    mode: u32,
+    write: impl FnOnce(File) -> io::Result<()>,
+) -> io::Result<()> {
     create_dir_all(dir)?;
+    write_atomic_with_existing(dir, name, mode, write)
+}
+
+/// Like [`write_atomic_with`], requiring `dir` to already exist.
+pub fn write_atomic_with_existing(
+    dir: &Path,
+    name: &str,
+    mode: u32,
+    write: impl FnOnce(File) -> io::Result<()>,
+) -> io::Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!("{}{}-{n}", temp_prefix(name), std::process::id()));
     let r = (|| {
-        let mut f = OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+        let f = OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
         f.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        f.write_all(data)?;
-        f.sync_all()?;
+        let sync = f.try_clone()?;
+        write(f)?;
+        sync.sync_all()?;
         std::fs::rename(&tmp, dir.join(name))?;
         sync_dir(dir)
     })();
@@ -112,7 +187,7 @@ pub fn write_atomic(dir: &Path, name: &str, data: &[u8], mode: u32) -> io::Resul
 }
 
 /// The temporaries [`write_atomic`] left for `name` in `dir` (a crash between writing one and renaming it) removed,
-/// on disk when it returns. The caller makes sure no write of `name` is under way
+/// on disk when it returns. The caller makes sure no write of `name` is under way.
 pub fn remove_temps(dir: &Path, name: &str) -> io::Result<()> {
     let prefix = temp_prefix(name);
     let entries = match std::fs::read_dir(dir) {
@@ -138,7 +213,7 @@ fn temp_prefix(name: &str) -> String {
     format!(".{name}.tmp-")
 }
 
-/// `name` in `dir` removed, on disk when it returns; not being there is fine
+/// `name` in `dir` removed, on disk when it returns; not being there is fine.
 pub fn remove(dir: &Path, name: &str) -> io::Result<()> {
     match std::fs::remove_file(dir.join(name)) {
         Ok(()) => sync_dir(dir),
@@ -155,30 +230,19 @@ fn parent(p: &Path) -> &Path {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-    use std::cell::RefCell;
-    use std::path::PathBuf;
-
-    thread_local! {
-        /// The directories synced on this thread, in order: a power cut keeps what was synced and may lose the rest
-        pub(crate) static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
-    }
-
-    pub(crate) fn synced() -> Vec<PathBuf> {
-        SYNCED.with(|s| std::mem::take(&mut *s.borrow_mut()))
-    }
 
     /// A data directory whose parent and grandparent are missing too: each directory made is kept in its parent, top
-    /// down, before the subdirectories in it
+    /// down, before the subdirectories in it.
     #[test]
     fn a_new_tree_is_kept_from_the_first_missing_directory_down() {
         let root = std::env::temp_dir().join(format!("ictl-durable-tree-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let data = root.join("new/share/iphone-control");
-        synced();
+        take_synced_dirs();
         create_tree(&data, &["secrets", "logs"]).unwrap();
-        let got = synced();
+        let got = take_synced_dirs();
         let at =
             |p: &Path| got.iter().position(|q| q == p).unwrap_or_else(|| panic!("{} not synced: {got:?}", p.display()));
         // new/ in the root, share/ in new/, iphone-control/ in share/, secrets/ and logs/ in iphone-control/
@@ -190,14 +254,14 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// Directories made earlier without syncing (a plain `create_dir_all`) are kept too, from the base down
+    /// Directories made earlier without syncing (a plain `create_dir_all`) are kept too, from the base down.
     #[test]
     fn directories_made_earlier_are_kept_from_the_base_down() {
         let root = std::env::temp_dir().join(format!("ictl-durable-from-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join("data/secrets")).unwrap();
-        synced();
+        take_synced_dirs();
         create_dir_all_from(&root.join("data"), &root.join("data/secrets/passcodes")).unwrap();
-        let got = synced();
+        let got = take_synced_dirs();
         let at = |p: &Path| {
             got.iter().rposition(|q| q == p).unwrap_or_else(|| panic!("{} not synced: {got:?}", p.display()))
         };
@@ -207,26 +271,43 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// Every directory made is followed by a sync of its parent, top down, before anything is written inside it
+    /// Every directory made is followed by a sync of its parent, top down, before anything is written inside it.
     #[test]
     fn a_new_directory_is_kept_by_syncing_its_parent() {
         let root = std::env::temp_dir().join(format!("ictl-durable-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
-        synced();
+        take_synced_dirs();
         write_atomic(&root.join("secrets/unlock-disabled"), "A", b"x", 0o600).unwrap();
         assert_eq!(
-            synced(),
+            take_synced_dirs(),
             [root.clone(), root.join("secrets"), root.join("secrets/unlock-disabled")],
             "secrets/ in the root, unlock-disabled/ in secrets/, then the file's name"
         );
-        // there already: its parent once more (its maker may have stopped before syncing), then the file
+        // There already: its parent once more (its maker may have stopped before syncing), then the file.
         write_atomic(&root.join("secrets/unlock-disabled"), "B", b"y", 0o600).unwrap();
-        assert_eq!(synced(), [root.join("secrets"), root.join("secrets/unlock-disabled")]);
-        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(take_synced_dirs(), [root.join("secrets"), root.join("secrets/unlock-disabled")]);
         let mode = std::fs::metadata(root.join("secrets/unlock-disabled/A")).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         let left: Vec<_> = std::fs::read_dir(root.join("secrets/unlock-disabled")).unwrap().flatten().collect();
         assert_eq!(left.len(), 2, "no temporary file left");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn write_atomic_with_cleans_up_temp_on_closure_error() {
+        let root = std::env::temp_dir().join(format!("ictl-atomic-err-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        write_atomic(&root, "target.bin", b"old", 0o600).unwrap();
+
+        let err = write_atomic_with(&root, "target.bin", 0o600, |mut f| {
+            f.write_all(b"partial")?;
+            Err(io::Error::other("boom"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert_eq!(std::fs::read(root.join("target.bin")).unwrap(), b"old");
+        let left: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1, "failed write must remove temp file");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

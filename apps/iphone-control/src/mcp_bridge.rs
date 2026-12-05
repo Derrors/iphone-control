@@ -553,6 +553,17 @@ mod tests {
         })
     }
 
+    /// Writes one HTTP/1.1 response with `Connection: close` so `reqwest`'s pool never reuses a mock socket that
+    /// handles only a single request.
+    async fn write_http_response(socket: &mut tokio::net::TcpStream, status: &str, extra_headers: &str, body: &str) {
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nConnection: close\r\n{extra_headers}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = socket.write_all(resp.as_bytes()).await;
+        let _ = socket.shutdown().await;
+    }
+
     /// When a viewer restarts or evicts an idle session (HTTP 404 with `Delivery::NotSent`), the bridge transparently
     /// replays `initialize` + `notifications/initialized` once under a single-flight lock (never emitting a duplicate
     /// `initialize` reply on stdout) and retries the failed call on the fresh session.
@@ -579,7 +590,7 @@ mod tests {
                 tokio::spawn(async move {
                     let (headers, body) = read_http_post(&mut socket).await;
                     if headers.starts_with("DELETE ") {
-                        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+                        write_http_response(&mut socket, "200 OK", "", "").await;
                         return;
                     }
                     let method = body["method"].as_str().unwrap_or("");
@@ -593,21 +604,16 @@ mod tests {
                             "result": {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1"}}
                         })
                         .to_string();
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nmcp-session-id: {sid}\r\nContent-Length: {}\r\n\r\n{reply}",
-                            reply.len()
-                        );
-                        let _ = socket.write_all(resp.as_bytes()).await;
+                        let extra = format!("Content-Type: application/json\r\nmcp-session-id: {sid}\r\n");
+                        write_http_response(&mut socket, "200 OK", &extra, &reply).await;
                     } else if method == "notifications/initialized" {
-                        let _ = socket.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n").await;
+                        write_http_response(&mut socket, "202 Accepted", "", "").await;
                     } else {
                         let sid = header_value(&headers, "mcp-session-id");
                         // Simulate sess-1 having expired on the server before any tool call arrives.
                         if sid.as_deref() == Some("sess-1") {
                             expire_first.fetch_add(1, Ordering::SeqCst);
-                            let msg = "Not Found: Session not found";
-                            let resp = format!("HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\n\r\n{msg}", msg.len());
-                            let _ = socket.write_all(resp.as_bytes()).await;
+                            write_http_response(&mut socket, "404 Not Found", "", "Not Found: Session not found").await;
                             return;
                         }
                         let cur = active_sid.lock().unwrap().clone();
@@ -618,11 +624,7 @@ mod tests {
                             "result": {"content": [{"type": "text", "text": format!("ok-on-{cur}")}]}
                         })
                         .to_string();
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
-                            reply.len()
-                        );
-                        let _ = socket.write_all(resp.as_bytes()).await;
+                        write_http_response(&mut socket, "200 OK", "Content-Type: application/json\r\n", &reply).await;
                     }
                 });
             }
@@ -691,7 +693,7 @@ mod tests {
                 tokio::spawn(async move {
                     let (headers, body) = read_http_post(&mut socket).await;
                     if headers.starts_with("DELETE ") {
-                        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+                        write_http_response(&mut socket, "200 OK", "", "").await;
                         return;
                     }
                     if body["method"] == "initialize" {
@@ -702,13 +704,15 @@ mod tests {
                             "result": {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1"}}
                         })
                         .to_string();
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nmcp-session-id: sess-1\r\nContent-Length: {}\r\n\r\n{reply}",
-                            reply.len()
-                        );
-                        let _ = socket.write_all(resp.as_bytes()).await;
+                        write_http_response(
+                            &mut socket,
+                            "200 OK",
+                            "Content-Type: application/json\r\nmcp-session-id: sess-1\r\n",
+                            &reply,
+                        )
+                        .await;
                     } else {
-                        let _ = socket.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n").await;
+                        write_http_response(&mut socket, "401 Unauthorized", "", "").await;
                     }
                 });
             }
@@ -760,7 +764,7 @@ mod tests {
                 tokio::spawn(async move {
                     let (headers, body) = read_http_post(&mut socket).await;
                     if headers.starts_with("DELETE ") {
-                        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+                        write_http_response(&mut socket, "200 OK", "", "").await;
                         return;
                     }
                     let method = body["method"].as_str().unwrap_or("");
@@ -774,26 +778,19 @@ mod tests {
                             "result": {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1"}}
                         })
                         .to_string();
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nmcp-session-id: {new_sid}\r\nContent-Length: {}\r\n\r\n{reply}",
-                            reply.len()
-                        );
-                        let _ = socket.write_all(resp.as_bytes()).await;
+                        let extra = format!("Content-Type: application/json\r\nmcp-session-id: {new_sid}\r\n");
+                        write_http_response(&mut socket, "200 OK", &extra, &reply).await;
                     } else if method == "notifications/initialized" {
                         if sid.as_deref() == Some("sess-2") {
-                            let _ = socket
-                                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
-                                .await;
+                            write_http_response(&mut socket, "500 Internal Server Error", "", "").await;
                         } else {
-                            let _ = socket.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n").await;
+                            write_http_response(&mut socket, "202 Accepted", "", "").await;
                         }
                     } else if sid.as_deref() == Some("sess-1") {
-                        let msg = "Not Found: Session not found";
-                        let resp = format!("HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\n\r\n{msg}", msg.len());
-                        let _ = socket.write_all(resp.as_bytes()).await;
+                        write_http_response(&mut socket, "404 Not Found", "", "Not Found: Session not found").await;
                     } else if sid.as_deref() == Some("sess-2") {
                         saw_zombie_call.fetch_add(1, Ordering::SeqCst);
-                        let _ = socket.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await;
+                        write_http_response(&mut socket, "400 Bad Request", "", "").await;
                     } else {
                         assert_eq!(sid.as_deref(), Some("sess-3"));
                         let reply = json!({
@@ -802,11 +799,7 @@ mod tests {
                             "result": {"content": [{"type": "text", "text": "ok-on-sess-3"}]}
                         })
                         .to_string();
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
-                            reply.len()
-                        );
-                        let _ = socket.write_all(resp.as_bytes()).await;
+                        write_http_response(&mut socket, "200 OK", "Content-Type: application/json\r\n", &reply).await;
                     }
                 });
             }

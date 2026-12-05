@@ -3,7 +3,7 @@
 #   - src/auth/anisette_data.rs：只小写请求头的名字，不小写值。上游把值也小写了，X-MMe-Client-Info
 #     会变成 `<mac os x;…>`，苹果 GSA 从 2026-11 起一直返回 403（#171、#172）
 #   - src/utils/certificate.rs：私钥用 write_private() 落盘——0600 权限、写全、fsync、rename。
-#     上游就地写、用默认 umask（0644），且可能留下写了一半的私钥（#232）；另外跟进了 rcgen 的 API 变化
+#     上游就地写、用默认 umask（0644），且可能留下写了一半的私钥（#232）；另外跟进了 rcgen 0.14 与 rsa 0.10（修 RUSTSEC-2023-0071）的 API 变化
 [package]
 name = "plume_core"
 description = "Core library for Impactor tools."
@@ -35,7 +35,8 @@ aes-gcm = "0.11.0-rc.3"
 cbc = { version = "0.2", features = ["alloc"] }
 pbkdf2 = "0.13"
 hmac = "0.13"
-rsa = "0.9"
+rsa = "0.10"
+getrandom = { version = "0.4", features = ["sys_rng"] }
 # Certificates
 x509-certificate = "0.24"
 pem = "3.0"

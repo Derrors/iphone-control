@@ -32,11 +32,13 @@
     &nbsp;·&nbsp;
     <a href="README.zh-CN.md">🌐 简体中文</a>
   </p>
-
-  <br>
-  <img src="docs/images/demo-stopwatch.webp" alt="Claude Code on the left calls iphone_launch_app and iphone_tap_element; on the right, the iPhone shows the Clock stopwatch running" width="900">
-  <p><sub>Asking Claude Code to “open Clock, switch to the stopwatch and start it”. Left: Claude Code’s tool calls (first part only). Right: the phone afterwards.</sub></p>
 </div>
+
+https://github.com/user-attachments/assets/c30c1eff-f016-4837-b8bc-9b90bc41b01a
+
+<p align="center">
+  <sub>Claude Code driving a real iPhone 15 Pro Max (iOS 27.2.1, native control) over Wi-Fi from Linux: searching Apple Maps and steering mid-run to Sensō-ji Temple, then creating a Clock alarm, changing it from 07:30 to 08:15 mid-task (<code>say</code>), and pausing for human approval before deleting it. Idle waits sped up; ~60 fps hardware HEVC stream.</sub>
+</p>
 
 ## Overview
 

@@ -120,9 +120,8 @@ ictl-mcp = { path = "crates/ictl-mcp" }
 [patch.crates-io]
 apple-codesign = { path = "vendor/apple-codesign" }
 # idevice / jktcp 用我们维护的 fork（Derrors/idevice、Derrors/jktcp），按 v<上游版本>-<N> 打 tag 发版。
-# 注意：双机真机回归与评审通过前先钉在具体 commit rev，通过后切到 tag = "v0.1.68-2" / "v0.1.8-1"。
-idevice = { git = "https://github.com/Derrors/idevice", rev = "953b899" }
-jktcp = { git = "https://github.com/Derrors/jktcp", rev = "c910d50" }
+idevice = { git = "https://github.com/Derrors/idevice", tag = "v0.1.68-2" }
+jktcp = { git = "https://github.com/Derrors/jktcp", tag = "v0.1.8-1" }
 
 # 测试里现场生成 RSA 密钥（ictl-sign）：不开优化的话大数运算要十几秒（rsa 0.10 用 crypto-bigint + crypto-primes）
 [profile.dev.package.crypto-bigint]

@@ -480,17 +480,12 @@ impl DeviceProfile {
 /// Three-state wire representation of optional JSON fields during deserialization so clients can distinguish a
 /// legacy daemon that omitted `endpoint_id` and all handoff keys from a handoff-aware daemon reporting explicit
 /// `null` values (e.g. `"endpoint_id": null` or `"handoff": null`).
-#[derive(Debug)]
+#[derive(Debug, Default)]
 enum WireField<T> {
+    #[default]
     Missing,
     Null,
     Present(T),
-}
-
-impl<T> Default for WireField<T> {
-    fn default() -> Self {
-        Self::Missing
-    }
 }
 
 impl<T> WireField<T> {

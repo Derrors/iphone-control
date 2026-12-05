@@ -18,7 +18,7 @@ iphone-control select auto                 # 改回自动选
 
 agent 用 `iphone_list_devices` 和 `iphone_select_device`，效果一样。
 
-- 只能选 USB 上接着的设备。先比 UDID，再比设备名；设备名包含这段文字且只有一台时也行，对上多台就报错，要用 UDID 指定。
+- 可选 USB 或 Wi-Fi 已连接的设备；先比 UDID，再比设备名（设备名包含这段文字且只有一台也行，对上多台就报错，要用 UDID 指定）。已配对或历史已知的离线设备也可按 UDID 预选，上线后自动接管。
 - 切换后要等新设备就绪：原生控制（iOS 27 及以上）或切回仍在后台运行的 WDA 设备只需几秒，WDA 首次冷启动要 10~60 秒。先用 `status`（或 `iphone_status`）确认。iOS 26 及以下没装过 WDA 的设备要先[安装](#给新设备安装)。
 - 浏览器控制台 `iphone-control viewer` 也能切换，见[在控制台里切换](#control-page)。
 
@@ -26,7 +26,7 @@ agent 用 `iphone_list_devices` 和 `iphone_select_device`，效果一样。
 
 `iphone-control viewer` 页面上方的设备选择框用来切换控制哪台设备。
 
-- **页面跟着守护进程走。** 在别处换了设备（另一个标签页、`iphone-control select`、`iphone_select_device` 工具，或拔掉后自动换了一台），页面 10 秒内会发现，提示一句，并把实时画面和面板（App、元素）换到新设备上。
+- **页面实时跟着守护进程走。** 控制台通过 `/api/events` SSE 推送实时同步状态：在别处换了设备（另一个标签页、`iphone-control select`、`iphone_select_device` 工具，或拔掉后自动换了一台），页面会立刻收到变更、提示一句，并把实时画面和面板（App、元素）换到新设备上。
 - **操作只发给页面显示的那台。** 页面发出的每个操作都带着它显示的设备；守护进程已经不控制那台时，操作会被拒绝，不会发到另一部手机上。
 - **新设备没就绪时**，画面区域会说明原因：
   - 没有连上设备：用数据线连上，确认数据线能传数据。
@@ -35,7 +35,7 @@ agent 用 `iphone_list_devices` 和 `iphone_select_device`，效果一样。
   - 正在启动 WDA：通常 10~60 秒。
   - 设备重启后还没解锁过：在设备上手动解锁一次；首次启用 UI 自动化时在设备上输入锁屏密码。
 - **没装 WDA 的设备**（iOS 26 及以下）：已登录 Apple ID 时，画面区域有「签名并安装 WDA」按钮，大约 1~2 分钟，期间保持手机解锁。没登录时，它会提示在终端运行 `iphone-control setup --reconfigure`，选「Apple ID」。
-- 同一时间只控制一台，不能并排看两部手机。
+- 同一时间只控制一台，不能并排看两部手机；启用[多实例](./instances)时，设备列表会标出归属其他实例的设备并禁用对应选项，且禁用「自动」选项。
 - AI 任务执行中不能切换；设了 `IPHONE_UDID` 时也不能切换。
 
 ## 控制哪一台

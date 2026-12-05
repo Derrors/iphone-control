@@ -37,8 +37,8 @@ Only one device is controlled at a time; every other tool acts on it. With one d
 
 | Tool | Parameters | Notes |
 |---|---|---|
-| `iphone_list_devices` | — | Every iPhone/iPad on USB: name, model, iOS version, UDID; marks the one being controlled and whether it has an auto-unlock passcode |
-| `iphone_select_device` | `device`: UDID, device name, or `auto` | Switches to that device and keeps controlling it, also after a restart. A unique substring of the name works too. `auto` goes back to automatic choice: the controlled device is kept until it disconnects. Ready in seconds under native control (iOS 27+) or when re-attaching a running background WDA; a cold WDA start takes 10–60 s. Refused when `IPHONE_UDID` is set |
+| `iphone_list_devices` | `links` (default false) | Every iPhone/iPad connected over USB or Wi-Fi: name, model, iOS version, UDID; marks the one being controlled and whether it has an auto-unlock passcode. With `links: true`, also includes each device's USB and Wi-Fi links |
+| `iphone_select_device` | `device`: UDID, device name, or `auto` | Switches to that device and keeps controlling it, also after a restart. A unique substring of the name works too, and a known/paired offline device can be pre-selected by UDID to take over automatically once online. `auto` goes back to automatic choice: the controlled device is kept until it disconnects. Ready in seconds under native control (iOS 27+) or when re-attaching a running background WDA; a cold WDA start takes 10–60 s. Refused when `IPHONE_UDID` is set (or `auto` when named instances exist) |
 
 ## Developer tools (opt-in)
 

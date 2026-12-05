@@ -42,7 +42,7 @@ iphone-control --instance ipad mcp-config        # 打印注册 MCP 的命令，
 
 - 每个命令都认 `--instance <名字>`，也可以设环境变量 `IPHONE_CONTROL_INSTANCE`。命令行上写了 `--socket` 时，环境和设置文件里的实例名不起作用。
 - `mcp-config` 生成的命令是 `iphone-control --socket <绝对路径> mcp --local`：`--local` 让它只连这个 socket，设置文件里的 `IPHONE_CONTROL_URL`、别的实例名都带不走它。两个 agent 各注册一个，就各控制各的设备。
-- 控制台 `http://127.0.0.1:<端口>/`：所有实例共用一套登录令牌和证书，但登录会话按实例分开。
+- 控制台 `http://127.0.0.1:<端口>/`：所有实例共用一套登录令牌和证书，但登录会话按实例分开；设备选择框会自动标出由其他实例占用的设备并禁用对应选项，命名实例或存在命名实例时的默认实例也会遵守对应的切换限制。
 - 实例自己的设置（比如这台设备的通知）写在 `instances/<名字>.env` 空行以下；写成空值表示清掉共用 `env` 里的那一项。空行以上是 `instance add` 写的，不要改。
 
 ## 共用的和分开的

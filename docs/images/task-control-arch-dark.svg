@@ -65,7 +65,7 @@
   <text x="902" y="207" style="font-size:11px;fill:#9198a1">• 仅放行 /mcp 与 /tasks/finish</text>
   <rect x="606" y="230" width="554" height="76" rx="10" fill="#0d1117" stroke="#a78bfa" stroke-width="1.2"/>
   <text x="620" y="254" style="font-size:13px;font-weight:700;fill:#c4b5fd">iphone-control viewer（hyper HTTP/1.1 + 首字节 TLS + 令牌鉴权）</text>
-  <text x="620" y="276" style="font-size:11px;fill:#9198a1">• /mcp 支持 Content-Length 与 chunked（≤1 MiB）；错误令牌限速 20 次/分（不影响正确令牌）</text>
+  <text x="620" y="276" style="font-size:11px;fill:#9198a1">• /mcp 6h 会话保活（mcp --url 404 自动重握手）· /api/events SSE 状态推送 · 限速 20 次/分</text>
   <text x="620" y="294" style="font-size:11px;fill:#9198a1">• 只读令牌仅放行 GET + /api/video/ack，禁止操作、切设备、开任务与自动解锁</text>
   <line x1="294" y1="322" x2="294" y2="368" stroke="#22d3ee" stroke-width="2.5" marker-end="url(#arrow)"/>
   <text x="308" y="350" class="label" style="font-size:12px">Unix Socket（控制面 + 数据面）</text>

@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" role="img" aria-label="控制台实时画面自动选择流程：iOS 27 及以上优先直出手机硬件 HEVC（浏览器不支持时经 ffmpeg 转码为 H.264，最多 4 路）；iOS 17–26 在 macOS 上直调 VideoToolbox、在 Linux 上经 ffmpeg 硬件或软件编码为 H.264，无编码器时自动回退 MJPEG">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" role="img" aria-label="控制台实时画面自动选择流程：iOS 27 及以上优先直出手机硬件 HEVC（浏览器不支持时按设备与画质档位共享 GPU 加速转码为 H.264 并支持 GOP 秒开）；iOS 17–26 在 macOS 上直调 VideoToolbox、在 Linux 上经 ffmpeg 硬件或软件编码为 H.264，无编码器时自动回退 MJPEG">
   <title>控制台实时画面自动选路与回退</title>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
@@ -59,8 +59,8 @@
   <text x="616" y="164" style="font-size:12px;fill:#9198a1">• 弱网模式：与手机重新协商码率上限 6 Mbit/s → 2 Mbit/s（同机所有页面共享）</text>
   <rect x="600" y="192" width="574" height="86" rx="12" fill="#0b2a33" stroke="#22d3ee" stroke-width="1.5"/>
   <text x="616" y="220" style="font-size:14px;font-weight:700;fill:#22d3ee">方案 2：HEVC → H.264 实时转码（Firefox / 多数 Linux Chrome）</text>
-  <text x="616" y="244" style="font-size:12px;fill:#9198a1">• 本机 ffmpeg 将手机 HEVC 转为 H.264（同机最多 4 路并发，超限返回 503 自动重试）</text>
-  <text x="616" y="264" style="font-size:12px;fill:#9198a1">• 落后时暂停送帧，追上后请求关键帧重新对齐；弱网模式独立提高 QP 至 26</text>
+  <text x="616" y="244" style="font-size:12px;fill:#9198a1">• 按（设备，画质档位）共享 1 路 GPU 解码/转码，新标签页回放最近 GOP 秒开画面</text>
+  <text x="616" y="264" style="font-size:12px;fill:#9198a1">• 每页独立流控，追平按需唤醒关键帧；弱网提至 QP 26；弱网与软编限缩 1280px/30fps</text>
   <rect x="308" y="312" width="210" height="92" rx="12" fill="#151b23" stroke="#3d444d" stroke-width="1.5"/>
   <text x="413" y="344" text-anchor="middle" style="font-size:13px;font-weight:700">WDA 9100 MJPEG</text>
   <text x="413" y="366" text-anchor="middle" style="font-size:12px;fill:#9198a1">本机有编码器且浏览器</text>
@@ -72,7 +72,7 @@
   <rect x="600" y="290" width="574" height="88" rx="12" fill="#151b23" stroke="#3d444d" stroke-width="1.5"/>
   <text x="616" y="318" style="font-size:14px;font-weight:700;fill:#e6edf3">方案 3：本机编码 H.264（macOS VideoToolbox 免 ffmpeg / Linux ffmpeg）</text>
   <text x="616" y="342" style="font-size:12px;fill:#9198a1">• 流量约为 MJPEG 的 1/15（静止近零，滚动 300–450 KB/s）；多页共享 1 路 WDA 上游防过载</text>
-  <text x="616" y="362" style="font-size:12px;fill:#9198a1">• Linux 探测顺序：NVENC → VAAPI → QSV → V4L2 → x264；弱网模式单页 QP 20→26</text>
+  <text x="616" y="362" style="font-size:12px;fill:#9198a1">• Linux 探测：NVENC → VAAPI → QSV → V4L2 → x264（结果缓存）；弱网 QP 20→26</text>
   <rect x="600" y="390" width="574" height="72" rx="12" fill="#2b2111" stroke="#d4a72c" stroke-width="1.5"/>
   <text x="616" y="416" style="font-size:14px;font-weight:700;fill:#f0c869">方案 4：MJPEG 兜底（/stream · 无 ffmpeg 或旧浏览器）</text>
   <text x="616" y="440" style="font-size:12px;fill:#9198a1">• 仍自动丢弃静止重复帧、慢链只发最新一帧；滚动带宽约 4–10 MB/s（建议 Linux 安装 ffmpeg）</text>

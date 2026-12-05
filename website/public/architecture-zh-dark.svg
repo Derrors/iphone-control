@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 660" width="1200" height="660" role="img" aria-label="iphone-control 架构：AI 客户端经 stdio 调用 iphone-control mcp，可选的控制台（iphone-control viewer）经 HTTPS 服务浏览器和远程 agent，两者都经 Unix socket 交给守护进程。守护进程是核心：经 USB 操作 iPhone 或 iPad，iOS 27 起用原生控制，iOS 17–26 用 WebDriverAgent，控制台关着也照常运行">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 660" width="1200" height="660" role="img" aria-label="iphone-control 架构：AI 客户端经 stdio 调用 iphone-control mcp，可选的控制台（iphone-control viewer）经 HTTPS 服务浏览器和远程 agent，两者都经 Unix socket 交给守护进程。守护进程是核心：经 USB 或 Wi-Fi 操作 iPhone 或 iPad，iOS 27 起用原生控制，iOS 17–26 用 WebDriverAgent，控制台关着也照常运行">
   <title>iphone-control 整体架构</title>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
@@ -73,15 +73,15 @@
   <text x="444" y="362" style="font-size:18px;font-weight:700;fill:#e6edf3">WebDriverAgent</text>
   <rect x="748" y="343" width="98" height="24" rx="12.0" fill="#3d444d"/>
   <text x="797.0" y="359.32" text-anchor="middle" style="font-size:12px;font-weight:600;fill:#e6edf3">iOS 17–26</text>
-  <text x="444" y="394" style="font-size:14px;fill:#9198a1">运行于手机回环，免费 Apple ID 签名</text>
+  <text x="444" y="394" style="font-size:14px;fill:#9198a1">运行于回环 / Wi-Fi 隧道，免费 Apple ID 签名</text>
   <text x="444" y="418" style="font-size:14px;fill:#9198a1">7 天描述文件到期前自动重签</text>
   <rect x="420" y="458" width="440" height="116" rx="14" fill="#0d1117" stroke="#155e75" stroke-width="1.5"/>
   <text x="444" y="498" style="font-size:18px;font-weight:700;fill:#e6edf3">任务监管与守护</text>
-  <text x="444" y="530" style="font-size:14px;fill:#9198a1">暂停 · 接管 · 敏感操作前人工确认</text>
-  <text x="444" y="554" style="font-size:14px;fill:#9198a1">热插拔即时唤醒 · 镜像 · 自动解锁 · 通知</text>
+  <text x="444" y="530" style="font-size:14px;fill:#9198a1">暂停 · 插话 · 接管 · 敏感操作前人工确认</text>
+  <text x="444" y="554" style="font-size:14px;fill:#9198a1">热插拔与 Wi-Fi 发现 · 镜像 · 自动解锁 · 通知</text>
   <line x1="890" y1="300" x2="984" y2="300" stroke="#9198a1" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
-  <text x="937" y="284" class="label" text-anchor="middle" style="font-size:14px">USB</text>
-  <text x="937" y="324" class="label" text-anchor="middle" style="font-size:14px">usbmuxd</text>
+  <text x="937" y="284" class="label" text-anchor="middle" style="font-size:13px">USB / Wi-Fi</text>
+  <text x="937" y="324" class="label" text-anchor="middle" style="font-size:12px">usbmuxd·TLS</text>
   <rect x="990" y="88" width="180" height="360" rx="36" fill="#0d1117"/>
   <rect x="1002" y="100" width="156" height="336" rx="26" fill="url(#screen)"/>
   <rect x="1050" y="112" width="60" height="16" rx="8" fill="#0b1220"/>

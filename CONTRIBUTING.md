@@ -120,7 +120,7 @@ Every pull request must pass the tests below, and its description must show it: 
 - `cargo test`, clippy with `-D warnings` and `cargo fmt --check` ([commands above](#building-and-testing-without-a-phone)) pass on your machine. CI runs them on Linux and macOS, plus the MSRV check, gitleaks and the package checks; a pull request with a failing check isn't merged.
 - New behaviour and every bug fix come with a unit test when the logic can run without a phone (parsing, decisions, state, arguments, protocol). For a fix, the test fails without it. Name the tests in the pull request, or say why there can't be one.
 - Don't delete, `#[ignore]` or loosen an existing test to make a change pass. If a test is wrong, fix it and explain why in the pull request.
-- Tests marked `#[ignore]` are run by hand when their area changes, and named in the pull request: `slow_page_stays_close_to_live` (`apps/iphone-control/src/video/`, needs ffmpeg) and `measure_recording` (`video/vt.rs`, macOS only). Run one with `cargo test --workspace --all-features --locked -- --ignored --nocapture <name>`.
+- Tests marked `#[ignore]` are run by hand when their area changes, and named in the pull request: `slow_page_stays_close_to_live` (`crates/ictl-video/src/`, needs ffmpeg) and `measure_recording` (`crates/ictl-video/src/vt.rs`, macOS only). Run one with `cargo test --workspace --all-features --locked -- --ignored --nocapture <name>`.
 
 ### 2. Real-device regression — every pull request that touches the phone
 
@@ -154,7 +154,7 @@ Part 2 checks that a change doesn't break what already works; this part shows th
 
 - Keep them focused; describe what changed and why.
 - The tests above pass and are reported in the template ([Required tests](#required-tests)). Bug fixes and features without real-device results are not merged.
-- Required CI checks (`rust`, `msrv`, `secrets`, `packages`) must pass: format, clippy with `-D warnings`, unit tests and terminal-menu PTY tests on Linux, the MSRV check, gitleaks, and package checks (`.deb`, `install.sh`, the Homebrew formula). The `macos` check (clippy, tests, and `x86_64-apple-darwin` check) is reported on PRs as a non-blocking check so GitHub macOS runner queues don't block merges; if it fails, check whether the failure is real before merging code changes.
+- Required CI checks (`rust`, `msrv`, `secrets`, `packages`) must pass: format, clippy with `-D warnings`, unit tests, headless Chrome viewer smoke tests and terminal-menu PTY tests on Linux, the MSRV check, gitleaks, and package checks (`.deb`, `install.sh`, the Homebrew formula). PRs also run `audit` (`cargo audit` dependency advisory check); `macos` (clippy, tests, and `x86_64-apple-darwin` check) is reported on PRs as a non-blocking check so GitHub macOS runner queues don't block merges; if it fails, check whether the failure is real before merging code changes.
 - User-visible changes get a line in [CHANGELOG.md](CHANGELOG.md) and [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md) under *Unreleased* (a Chinese line is welcome but optional for outside contributors; maintainers add it before release). See [Changelog entries](#changelog-entries).
 
 ### Changelog entries
@@ -168,7 +168,7 @@ The changelog is the release notes, so write for someone deciding whether to upg
 
 ## Documentation site
 
-The user guide at [derrors.github.io/iphone-control](https://derrors.github.io/iphone-control/) is a VitePress site in [`website/`](website/) (Chinese at the root, English under `en/`; keep both in step). Preview it with `cd website && pnpm install && pnpm docs:dev`. [`docs.yml`](.github/workflows/docs.yml) builds it on pull requests and pushes to `main` that change `website/` (dead links fail the build) and deploys it from `main`. Changes elsewhere, including `docs/`, don't trigger it.
+The user guide at [derrors.github.io/iphone-control](https://derrors.github.io/iphone-control/) is a VitePress site in [`website/`](website/) (Chinese at the root, English under `en/`; keep both in step). Preview it with `cd website && pnpm install && pnpm docs:dev`. [`docs.yml`](.github/workflows/docs.yml) builds it on pull requests that change `website/` (dead links fail the build) and deploys it from `main` on changes to `website/` or `Cargo.toml` (which sets the displayed version). Changes elsewhere, including `docs/`, don't trigger it.
 
 ## Releasing (maintainers)
 

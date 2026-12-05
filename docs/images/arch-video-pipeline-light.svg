@@ -63,13 +63,13 @@
   <line x1="522" y1="216" x2="554" y2="216" stroke="#0891b2" stroke-width="2" marker-end="url(#arrow)"/>
   <line x1="522" y1="282" x2="554" y2="282" stroke="#0891b2" stroke-width="2" marker-end="url(#arrow)"/>
   <rect x="556" y="174" width="332" height="70" rx="12" fill="#ffffff" stroke="#16a34a" stroke-width="1.5"/>
-  <text x="570" y="200" style="font-size:14px;font-weight:700;fill:#15803d">直通转发（video/device.rs）</text>
+  <text x="570" y="200" style="font-size:14px;font-weight:700;fill:#15803d">直通转发（ictl-video/device.rs）</text>
   <rect x="826" y="181" width="48" height="24" rx="12.0" fill="#16a34a"/>
   <text x="850.0" y="197.32" text-anchor="middle" style="font-size:12px;font-weight:600;fill:#ffffff">首选</text>
   <text x="570" y="224" style="font-size:12px;fill:#59636e">零编码开销；落后时丢非关键帧并请求新关键帧</text>
   <rect x="556" y="254" width="332" height="68" rx="12" fill="#ffffff" stroke="#a5f3fc" stroke-width="1.5"/>
-  <text x="570" y="280" style="font-size:14px;font-weight:700;fill:#1f2328">按需转码 H.264（video/transcode.rs）</text>
-  <text x="570" y="304" style="font-size:12px;fill:#59636e">浏览器解不了 HEVC 时由 ffmpeg 转码（并发上限 4 路）</text>
+  <text x="570" y="279" style="font-size:14px;font-weight:700;fill:#1f2328">共享转码 H.264（HevcHub · transcode.rs）</text>
+  <text x="570" y="302" style="font-size:11px;fill:#59636e">按 (UDID, 弱网) 共享 1 路 GPU 解码/转码 + GOP 回放</text>
   <line x1="888" y1="209" x2="920" y2="209" stroke="#16a34a" stroke-width="2" marker-end="url(#arrow-green)"/>
   <line x1="888" y1="288" x2="920" y2="288" stroke="#0891b2" stroke-width="2" marker-end="url(#arrow-brand)"/>
   <rect x="922" y="174" width="242" height="148" rx="14" fill="#ffffff" stroke="#a5f3fc" stroke-width="1.5"/>
@@ -86,24 +86,24 @@
   <text x="50" y="432" style="font-size:14px;font-weight:700;fill:#1f2328">WDA MJPEG :9100</text>
   <text x="50" y="458" style="font-size:12px;fill:#59636e">原尺寸转发硬件 JPEG</text>
   <text x="50" y="478" style="font-size:12px;fill:#59636e">（不缩放/不旋转防超 CPU）</text>
-  <text x="50" y="498" style="font-size:12px;fill:#59636e">仅监听手机回环 127.0.0.1</text>
+  <text x="50" y="498" style="font-size:12px;fill:#59636e">仅听回环或 Wi-Fi 隧道地址</text>
   <text x="50" y="518" style="font-size:12px;fill:#59636e">静止时重复发送约 25 fps</text>
   <line x1="246" y1="478" x2="278" y2="478" stroke="#59636e" stroke-width="2" marker-end="url(#arrow)"/>
   <rect x="280" y="404" width="242" height="148" rx="14" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5"/>
   <text x="294" y="432" style="font-size:14px;font-weight:700;fill:#1f2328">mjpeg.rs 透传转发</text>
   <text x="294" y="456" style="font-size:12px;fill:#59636e">响应 Request::MjpegStream</text>
-  <text x="294" y="474" style="font-size:12px;fill:#59636e">经 usbmuxd 直连手机 9100</text>
+  <text x="294" y="474" style="font-size:12px;fill:#59636e">经 USB 或 Wi-Fi 隧道连 9100</text>
   <text x="294" y="492" style="font-size:12px;fill:#59636e">全程不拿设备锁</text>
   <text x="294" y="510" style="font-size:12px;fill:#59636e">（长操作/点击不阻塞画面）</text>
-  <text x="294" y="528" style="font-size:12px;fill:#59636e">由 Viewer MjpegHub 单路复用</text>
+  <text x="294" y="528" style="font-size:12px;fill:#59636e">由 ictl-video MjpegHub 复用</text>
   <line x1="522" y1="478" x2="554" y2="478" stroke="#59636e" stroke-width="2" marker-end="url(#arrow)"/>
   <rect x="556" y="404" width="332" height="148" rx="14" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5"/>
   <text x="570" y="430" style="font-size:14px;font-weight:700;fill:#1f2328">MjpegHub 单路去重 → 每页独立编码</text>
   <text x="570" y="454" style="font-size:11px;fill:#59636e">• 每台手机只拉 1 路 MJPEG，丢弃完全相同的静止帧</text>
   <text x="570" y="472" style="font-size:11px;fill:#59636e">• macOS：直调 VideoToolbox（vt.rs，免 ffmpeg）</text>
-  <text x="570" y="490" style="font-size:11px;fill:#59636e">• Linux：ffmpeg 探测 NVENC/VAAPI/QSV/V4L2/x264</text>
+  <text x="570" y="490" style="font-size:11px;fill:#59636e">• Linux：NVENC/VAAPI/QSV/V4L2/x264（缓存至 json）</text>
   <text x="570" y="508" style="font-size:11px;fill:#59636e">• FLV 封装即时出帧 + K 帧补刷 + sps.rs 改写零重排</text>
-  <text x="570" y="526" style="font-size:11px;fill:#59636e">• 无编码器 / 不支持 WebCodecs → /stream MJPEG 兜底</text>
+  <text x="570" y="526" style="font-size:11px;fill:#59636e">• 启动后台探测（503 稍候）· 就绪后经 SSE 自动升级</text>
   <line x1="888" y1="478" x2="920" y2="478" stroke="#59636e" stroke-width="2" marker-end="url(#arrow)"/>
   <rect x="922" y="404" width="242" height="148" rx="14" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5"/>
   <text x="936" y="432" style="font-size:14px;font-weight:700;fill:#1f2328">WebCodecs H.264 / MJPEG</text>

@@ -6,9 +6,19 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+### Improvements
+
+- Screen reads, screenshots, visual settling on iOS 27+, and consecutive actions on WDA devices are noticeably faster over both USB and Wi-Fi (#275).
+- Control page tabs watching an iOS 27+ device through HEVC-to-H.264 transcoding now share one GPU-accelerated transcoder per device and quality mode, open faster via cached encoder probing, and receive live status changes immediately without polling (#275).
+- In multi-instance setups, the control page now clearly labels devices controlled by another instance and respects pinned or locked switching rules (#275).
+- Remote HTTP MCP sessions (`/mcp` and `mcp --url`) now stay alive for up to 6 hours and reconnect automatically if the viewer restarts or a session expires (#274).
+- Wi-Fi device discovery on Linux connects faster on dual-stack networks and recovers more reliably after device sleep or address changes, and LAN control pages stay reachable after host DHCP address changes (#272, #275).
+
 ### Fixes
 
 - AI tasks started from the control page now follow the page's chosen language even when `~/.claude/settings.json` sets another `language` or the phone's own UI is in another language (#269).
+- Stopping the daemon cleanly during restarts or upgrades no longer mislabels active AI tasks as abandoned, and `iphone-control update` now reports failed service restarts instead of exiting successfully (#274).
+- Improved tunnel stability and resolved security advisories in the underlying RSA and compression dependencies used for signing and device connections (#272).
 
 ## [0.3.8] - 2026-12-05
 

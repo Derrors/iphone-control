@@ -55,7 +55,8 @@ iphone-control viewer token remove 客厅电视            # 用它登录的浏�
 iphone-control viewer --lan    # 或设置文件里 IPHONE_CONTROL_VIEWER_LAN=1
 ```
 
-- 还是同一个端口，同时监听局域网。只接受回环、私有网段（10/8、172.16/12、192.168/16）、链路本地和 100.64/10（Tailscale）来的连接；`Host` 只认本机的名字和地址，别的名字用 `--lan-host` 加。
+- 还是同一个端口，同时监听局域网。只接受回环、私有网段（10/8、172.16/12、192.168/16）、链路本地和 100.64/10（Tailscale）来的连接；`Host` 只认本机的名字和动态刷新的本机网卡 IPv4（DHCP 换址后自动放行），别的名字用 `--lan-host` 加。
+- **实时状态推送**：页面通过 `/api/events`（SSE）实时接收设备状态、切换设备、任务列表与编码器就绪通知，不再依赖定时轮询。
 - **局域网里用 HTTPS**：浏览器只在 HTTPS 或 localhost 上提供 WebCodecs，用 HTTPS 打开时画面才能是 H.264 或手机自己的 HEVC（HTTP 下只能退回每秒几 MB 的 MJPEG），令牌和画面也加了密。局域网来的 `http://` 会跳到 `https://`；本机的 `http://127.0.0.1` 照旧。
 - **证书**：默认用本机生成的自签证书（数据目录的 `viewer-tls/`，一直沿用；出现新的 IP 时重新生成）。浏览器第一次打开会提示不受信任：在警告页的证书详情里核对 SHA-256 指纹，和启动时或 `iphone-control service status` 显示的一致就继续访问。
 - **不想看到警告**：用自己的证书，`--tls-cert`/`--tls-key`（或 `IPHONE_CONTROL_VIEWER_TLS_CERT`/`_KEY`），比如 mkcert 生成、装到你电脑上的本地 CA，或者 `tailscale cert` 拿到的正式证书。

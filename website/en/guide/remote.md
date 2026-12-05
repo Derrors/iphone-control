@@ -55,7 +55,8 @@ iphone-control viewer token remove living-room-tv            # browsers that use
 iphone-control viewer --lan    # or IPHONE_CONTROL_VIEWER_LAN=1 in the settings file
 ```
 
-- Same port, listening on the local network too. Only connections from loopback, private ranges (10/8, 172.16/12, 192.168/16), link-local and 100.64/10 (Tailscale) are accepted; `Host` must be one of this machine's names or addresses, and `--lan-host` adds another name.
+- Same port, listening on the local network too. Only connections from loopback, private ranges (10/8, 172.16/12, 192.168/16), link-local and 100.64/10 (Tailscale) are accepted; `Host` must be one of this machine's names or dynamically refreshed local NIC IPv4 addresses (so DHCP lease changes keep working), and `--lan-host` adds another name.
+- **Real-time updates**: the page receives device status, device switches, task lists and encoder-ready notifications over `/api/events` (SSE) instead of periodic polling.
 - **HTTPS on the network**: browsers only offer WebCodecs on HTTPS or localhost, so only over HTTPS can the picture be H.264 or the phone's own HEVC (over HTTP it falls back to MJPEG at several MB/s), and the token and picture are encrypted. `http://` from the network is redirected to `https://`; `http://127.0.0.1` on this machine works as before.
 - **The certificate** is a self-signed one made on this machine (in `viewer-tls/` in the data directory, kept; made again when a new address shows up). The first time, the browser warns that it isn't trusted: in the warning's certificate details, check that the SHA-256 fingerprint matches the one printed at startup or by `iphone-control service status`, then go on.
 - **No warning**: use a certificate of your own with `--tls-cert`/`--tls-key` (or `IPHONE_CONTROL_VIEWER_TLS_CERT`/`_KEY`), such as one from a local CA made with mkcert and installed on your computer, or a real one from `tailscale cert`.

@@ -74,13 +74,30 @@ pub type HttpService = rmcp::transport::streamable_http_server::StreamableHttpSe
     rmcp::transport::streamable_http_server::session::local::LocalSessionManager,
 >;
 
+/// Idle lifetime for Streamable HTTP MCP sessions. `rmcp`'s 300 s default evicts idle agent clients and long-wait
+/// calls (`iphone_confirm`, paused tasks, slow installs); 6 hours covers extended sessions while still cleaning up
+/// abandoned zombies.
+pub(crate) const HTTP_SESSION_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+/// Periodic SSE comment/ping interval to keep reverse proxies and idle client streams alive.
+pub(crate) const HTTP_SSE_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(20);
+
+pub(crate) fn http_session_manager() -> rmcp::transport::streamable_http_server::session::local::LocalSessionManager {
+    use rmcp::transport::streamable_http_server::session::local::{LocalSessionManager, SessionConfig};
+    let mut session_config = SessionConfig::default();
+    session_config.keep_alive = Some(HTTP_SESSION_KEEP_ALIVE);
+    let mut manager = LocalSessionManager::default();
+    manager.session_config = session_config;
+    manager
+}
+
 /// The service behind `/mcp`. It doesn't check `Host` or `Origin`: the viewer does, with the names of its page
 pub fn http_service(socket: PathBuf) -> HttpService {
     use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-    let config = StreamableHttpServerConfig::default().with_allowed_hosts(Vec::<String>::new());
+    let mut config = StreamableHttpServerConfig::default().with_allowed_hosts(Vec::<String>::new());
+    config.sse_keep_alive = Some(HTTP_SSE_KEEP_ALIVE);
     StreamableHttpService::new(
         move || Ok(McpServer::new(socket.clone(), false, None)),
-        std::sync::Arc::default(),
+        std::sync::Arc::new(http_session_manager()),
         config,
     )
 }

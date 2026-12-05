@@ -1014,3 +1014,13 @@ async fn silent_device_switch_blocks_actions_until_observed_or_selected() {
     tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
     std::fs::remove_file(socket).unwrap();
 }
+
+#[test]
+fn http_service_configures_extended_session_and_sse_keep_alive() {
+    let svc = http_service(PathBuf::from("/tmp/ictl-test.sock"));
+    assert_eq!(svc.config.sse_keep_alive, Some(HTTP_SSE_KEEP_ALIVE));
+    assert!(svc.config.allowed_hosts.is_empty());
+    let mgr = http_session_manager();
+    assert_eq!(mgr.session_config.keep_alive, Some(HTTP_SESSION_KEEP_ALIVE));
+    assert!(mgr.session_config.keep_alive.unwrap() >= Duration::from_secs(3600));
+}

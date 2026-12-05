@@ -16,6 +16,28 @@ use super::{Availability, InstallMethod, Report, archive, deb_asset, digest, ins
 /// Where the .deb puts its systemd user unit (`deploy/deb/iphone-control.service`)
 const DEB_UNIT: &str = "/usr/lib/systemd/user/iphone-control.service";
 
+/// Result of running a package manager upgrade + optional default-daemon restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PackageOutcome {
+    /// Whether the package manager actually replaced/upgraded the installed package.
+    upgraded: bool,
+    /// Whether the default background service is healthy on the target version (true when it wasn't running or
+    /// restarted and answered with the new version; false if a running service failed to confirm restart).
+    restarted: bool,
+}
+
+/// Computes fleet commit/restart parameters from `apply_package`'s outcome.
+fn resolve_package_fleet_plan<'a>(
+    result: &Result<PackageOutcome>,
+    latest: &'a str,
+    current: &'a str,
+) -> (&'a str, bool, bool) {
+    match result {
+        Ok(PackageOutcome { upgraded: true, restarted }) => (latest, true, *restarted),
+        Ok(PackageOutcome { upgraded: false, .. }) | Err(_) => (current, false, true),
+    }
+}
+
 pub(super) async fn apply(socket: &Path, report: &Report) -> Result<()> {
     let exe = report.executable.as_deref().context(ictl_l10n::tr!("缺少安装路径", "missing installation path"))?;
     let latest =
@@ -69,10 +91,23 @@ pub(super) async fn apply(socket: &Path, report: &Report) -> Result<()> {
     }
     let result = apply_package(socket, report, exe, latest, &members).await;
     crate::service::resume_viewer(paused);
-    let Some(f) = fleet.as_mut() else { return result };
-    // the named daemons on what is installed now: the new version, or still the old one
-    let installed = if result.is_ok() { latest } else { env!("CARGO_PKG_VERSION") };
-    if result.is_ok() {
+    let Some(f) = fleet.as_mut() else {
+        let outcome = result?;
+        ensure!(
+            !outcome.upgraded || outcome.restarted,
+            "{}",
+            ictl_l10n::tr!(
+                "新版本已经装好，但默认后台服务未能确认重启成功：查看上方提示后手动重启",
+                "The new version is installed, but the default background service couldn't be confirmed to restart: see the instructions above"
+            )
+        );
+        return Ok(());
+    };
+    // Only commit the fleet to `latest` and check named daemons against `latest` when the package manager actually
+    // upgraded the package. If it reported no upgrade (or failed), bring named daemons back on the current version.
+    let (installed, mark_committed, default_restarted) =
+        resolve_package_fleet_plan(&result, latest, env!("CARGO_PKG_VERSION"));
+    if mark_committed {
         f.at(super::fleet::Phase::Committed)?;
     }
     if let Err(e) = f.start_daemons(installed).await {
@@ -86,9 +121,27 @@ pub(super) async fn apply(socket: &Path, report: &Report) -> Result<()> {
             )
         );
     }
-    let up = f.start_viewers().await;
-    f.finish(up)?;
-    result
+    let viewers_up = f.start_viewers().await;
+    let clean = default_restarted && viewers_up;
+    f.finish(clean)?;
+    let _outcome = result?;
+    ensure!(
+        default_restarted,
+        "{}",
+        ictl_l10n::tr!(
+            "新版本已经装好，但默认后台服务未能确认重启成功：查看上方提示后运行 iphone-control update recover",
+            "The new version is installed, but the default background service couldn't be confirmed to restart: check the instructions above and run iphone-control update recover"
+        )
+    );
+    ensure!(
+        viewers_up,
+        "{}",
+        ictl_l10n::tr!(
+            "程序已升级，但部分控制台未能恢复运行：查看上方输出后运行 iphone-control update recover",
+            "The program was updated, but some viewers failed to start again: check the output above and run iphone-control update recover"
+        )
+    );
+    Ok(())
 }
 
 /// The package manager's run, under the maintenance lock's exclusive lease, with the named daemons stopped once it
@@ -134,7 +187,7 @@ async fn apply_package(
     exe: &Path,
     latest: &str,
     members: &[super::fleet::Member],
-) -> Result<()> {
+) -> Result<PackageOutcome> {
     match (report.install_method, report.availability) {
         (InstallMethod::Homebrew, Availability::BrewCheck) => {
             let cellar = exe
@@ -145,7 +198,7 @@ async fn apply_package(
             let brew = install::brew_program(cellar)
                 .context(ictl_l10n::tr!("找不到 Homebrew 程序", "cannot locate the Homebrew executable"))?;
             let upgraded = exclusive_package(members, homebrew(&brew, cellar, tap, latest)).await?;
-            if upgraded {
+            let restarted = if upgraded {
                 let running = brew_service_running(&brew).await;
                 restart(
                     socket,
@@ -154,16 +207,18 @@ async fn apply_package(
                     &[brew.as_os_str(), "services".as_ref(), "restart".as_ref(), "iphone-control".as_ref()],
                     "brew services restart iphone-control",
                 )
-                .await;
-            }
-            Ok(())
+                .await
+            } else {
+                true
+            };
+            Ok(PackageOutcome { upgraded, restarted })
         }
         (InstallMethod::Debian, Availability::Available) => {
             let repo = publisher().context(ictl_l10n::tr!("缺少发布者", "missing release publisher"))?;
             let target =
                 super::target().context(ictl_l10n::tr!("不支持的 Debian 架构", "unsupported Debian architecture"))?;
             let upgraded = exclusive_package(members, debian(repo, target, latest, exe)).await?;
-            if upgraded {
+            let restarted = if upgraded {
                 let running = deb_service_running().await;
                 restart(
                     socket,
@@ -172,9 +227,11 @@ async fn apply_package(
                     &["systemctl".as_ref(), "--user".as_ref(), "restart".as_ref(), "iphone-control".as_ref()],
                     "systemctl --user restart iphone-control",
                 )
-                .await;
-            }
-            Ok(())
+                .await
+            } else {
+                true
+            };
+            Ok(PackageOutcome { upgraded, restarted })
         }
         _ => bail!("{}", report.guidance),
     }
@@ -214,15 +271,16 @@ async fn brew_service_running(brew: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Restarts the background service if it was `running` and waits until the daemon answers with `version`. Failing
-/// that only prints what to run: the new program is installed either way
-async fn restart(socket: &Path, version: &str, running: bool, cmd: &[&std::ffi::OsStr], by_hand: &str) {
-    restart_daemon(socket, version, running, cmd, by_hand).await;
+/// Restarts the background service if it was `running` and waits until the daemon answers with `version`.
+/// Returns `true` when the service was not running or confirmed healthy on `version`, `false` otherwise.
+async fn restart(socket: &Path, version: &str, running: bool, cmd: &[&std::ffi::OsStr], by_hand: &str) -> bool {
+    let ok = restart_daemon(socket, version, running, cmd, by_hand).await;
     // the control page's own service runs the old program until it starts again
     crate::service::restart_viewer_if_running();
+    ok
 }
 
-async fn restart_daemon(socket: &Path, version: &str, running: bool, cmd: &[&std::ffi::OsStr], by_hand: &str) {
+async fn restart_daemon(socket: &Path, version: &str, running: bool, cmd: &[&std::ffi::OsStr], by_hand: &str) -> bool {
     if !running {
         println!(
             "{}",
@@ -231,7 +289,7 @@ async fn restart_daemon(socket: &Path, version: &str, running: bool, cmd: &[&std
                 "The background service isn't running, so nothing to restart. Viewer and MCP clients use the new version when they next start."
             )
         );
-        return;
+        return true;
     }
     println!("{}", ictl_l10n::tr!("正在重启后台服务…", "Restarting the background service…"));
     let restarted = match Command::new(cmd[0]).args(&cmd[1..]).status().await {
@@ -255,6 +313,7 @@ async fn restart_daemon(socket: &Path, version: &str, running: bool, cmd: &[&std
             )
         );
     }
+    restarted
 }
 
 async fn wait_for_daemon(socket: &Path, version: &str, within: Duration) -> bool {
@@ -511,6 +570,27 @@ esac
         assert!(homebrew(&brew, &cellar, tap, "1.2.3").await.unwrap(), "upgraded");
         assert_eq!(active.canonicalize().unwrap(), rack.join("1.2.3"));
         assert!(!homebrew(&brew, &cellar, tap, "1.2.3").await.unwrap(), "already there: nothing to restart");
+    }
+
+    #[test]
+    fn package_fleet_plan_only_commits_and_targets_latest_when_upgraded() {
+        assert_eq!(
+            resolve_package_fleet_plan(&Ok(PackageOutcome { upgraded: true, restarted: true }), "0.4.0", "0.3.8"),
+            ("0.4.0", true, true)
+        );
+        assert_eq!(
+            resolve_package_fleet_plan(&Ok(PackageOutcome { upgraded: true, restarted: false }), "0.4.0", "0.3.8"),
+            ("0.4.0", true, false)
+        );
+        // Package manager reported nothing upgraded: do NOT mark fleet Committed or require daemons on `latest`.
+        assert_eq!(
+            resolve_package_fleet_plan(&Ok(PackageOutcome { upgraded: false, restarted: true }), "0.4.0", "0.3.8"),
+            ("0.3.8", false, true)
+        );
+        assert_eq!(
+            resolve_package_fleet_plan(&Err(anyhow::anyhow!("apt failed")), "0.4.0", "0.3.8"),
+            ("0.3.8", false, true)
+        );
     }
 
     #[cfg(target_os = "linux")]

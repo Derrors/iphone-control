@@ -698,11 +698,21 @@ pub async fn apply(socket: &Path, background: bool, report: super::Report) -> Re
         }
     }
     crate::service::resume_viewer(paused);
+    let mut viewers_up = true;
     if let Some(f) = fleet.as_ref().filter(|_| settled) {
-        let up = f.start_viewers().await;
-        f.finish(up)?;
+        viewers_up = f.start_viewers().await;
+        f.finish(viewers_up)?;
     }
-    result
+    result?;
+    ensure!(
+        viewers_up,
+        "{}",
+        ictl_l10n::tr!(
+            "程序已升级，但部分控制台未能恢复运行：查看上方输出后运行 iphone-control update recover",
+            "The program was updated, but some viewers failed to start again: check the output above and run iphone-control update recover"
+        )
+    );
+    Ok(())
 }
 
 /// [`service::pause_viewer`], unless an AI task is running
@@ -806,6 +816,9 @@ pub async fn recover(socket: &Path, scheduled: bool) -> Result<()> {
     let service = service::managed(&store.binary, &receipt.service)?;
     let paused = pause_viewer(socket).await?;
     let result = async {
+        // Stop any running named-instance viewers recorded for this update before `check_clients` / `exclusive()`:
+        // each named viewer holds the shared maintenance lease and would otherwise make `update recover` fail as busy.
+        super::fleet::stop_viewers_for(&members).await?;
         // the named daemons the update recorded may run (some started on the new program before it was killed):
         // they are let past, and stopped by the recovery with the program
         check_clients(service::managed_pid(&service, true)?, &member_pids(&members))?;

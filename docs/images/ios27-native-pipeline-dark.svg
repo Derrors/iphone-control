@@ -40,7 +40,7 @@
   <text x="44" y="142" class="label" style="font-size:12px">tools/native/ 子模块</text>
   <rect x="40" y="160" width="220" height="52" rx="10" fill="#0d1117" stroke="#155e75" stroke-width="1.5"/>
   <text x="52" y="182" style="font-size:13px;font-weight:700;fill:#e6edf3">native/ax.rs</text>
-  <text x="52" y="200" style="font-size:11px;fill:#9198a1">按层流水线走树 · 自愈</text>
+  <text x="52" y="200" style="font-size:11px;fill:#9198a1">64 并发流水线走树 · 自愈</text>
   <rect x="40" y="224" width="220" height="52" rx="10" fill="#0d1117" stroke="#155e75" stroke-width="1.5"/>
   <text x="52" y="246" style="font-size:13px;font-weight:700;fill:#e6edf3">native/hid.rs</text>
   <text x="52" y="264" style="font-size:11px;fill:#9198a1">触控 · 按键 · 剪贴板粘贴</text>
@@ -75,7 +75,7 @@
   <text x="492" y="112" style="font-size:14px;font-weight:700;fill:#22d3ee">1. remoteAXService（读界面 · ictl-ax）</text>
   <rect x="1068" y="93" width="94" height="24" rx="12.0" fill="#0e7490"/>
   <text x="1115.0" y="109.32" text-anchor="middle" style="font-size:12px;font-weight:600;fill:#ffffff">空闲 180s 关闭</text>
-  <text x="492" y="133" style="font-size:12px;fill:#9198a1">• DTX 握手回答 hostAPIVersion=7；按层批量并发请求属性（≤400 元素 / 4s，0.45–1.2s/屏）</text>
+  <text x="492" y="133" style="font-size:12px;fill:#9198a1">• DTX 握手回答 hostAPIVersion=7；64 并发滑动窗口流水线请求属性（≤400 元素 / 4s）</text>
   <text x="492" y="153" style="font-size:12px;fill:#9198a1">• 叠加读取 SpringBoard 弹窗层（≤80 元素），零 XML 直转 ictl_ui::Source；axauditd 卡死自动重启</text>
   <line x1="436" y1="131.0" x2="474" y2="131.0" stroke="#22d3ee" stroke-width="2" marker-end="url(#arrow-brand)"/>
   <rect x="476" y="184" width="700" height="86" rx="12" fill="#1d1533" stroke="#a78bfa" stroke-width="1.5"/>
@@ -83,11 +83,11 @@
   <rect x="1068" y="189" width="94" height="24" rx="12.0" fill="#6d28d9"/>
   <text x="1115.0" y="205.32" text-anchor="middle" style="font-size:12px;font-weight:600;fill:#ffffff">空闲 120s 关闭</text>
   <text x="492" y="229" style="font-size:12px;fill:#9198a1">• 归一化坐标 0..65535 注入点击/滑动/长按/按键；输入中文经剪贴板粘贴 + 自动点「允许粘贴」+ 还原</text>
-  <text x="492" y="249" style="font-size:12px;fill:#9198a1">• 同会话附带 CoreDevice HEVC 屏幕媒体流（~60fps）；读锁屏前先关 HID 会话防锁屏元素为空</text>
+  <text x="492" y="249" style="font-size:12px;fill:#9198a1">• 同会话附带 ~60fps HEVC 屏幕流（供控制台与 8s 常驻热 FeedDecoder 画面判稳）；读锁屏前先关 HID</text>
   <line x1="436" y1="227.0" x2="474" y2="227.0" stroke="#22d3ee" stroke-width="2" marker-end="url(#arrow-brand)"/>
   <rect x="476" y="280" width="700" height="58" rx="12" fill="#151b23" stroke="#3d444d" stroke-width="1.5"/>
   <text x="492" y="304" style="font-size:14px;font-weight:700;fill:#e6edf3">3. screencaptureservice（截图）</text>
-  <text x="492" y="325" style="font-size:12px;fill:#9198a1">• CoreDevice 原生截屏（约 0.5 秒），按设备点尺寸缩放或裁切区域放大</text>
+  <text x="492" y="325" style="font-size:12px;fill:#9198a1">• CoreDevice 原生截屏（约 0.5 秒），流式 PNG 解码 + 快速整数盒滤缩放或裁切区域放大</text>
   <line x1="436" y1="309.0" x2="474" y2="309.0" stroke="#22d3ee" stroke-width="2" marker-end="url(#arrow-brand)"/>
   <rect x="476" y="348" width="700" height="58" rx="12" fill="#151b23" stroke="#3d444d" stroke-width="1.5"/>
   <text x="492" y="372" style="font-size:14px;font-weight:700;fill:#e6edf3">4. CoreDevice AppService（App 启停与链接）</text>

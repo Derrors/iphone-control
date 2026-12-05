@@ -48,7 +48,7 @@ MCP 服务经本机的 Unix socket 找守护进程。客户端在另一台电脑
 
 控制台（`iphone-control viewer`，或装成服务的 `service viewer install`）在同一个端口上还提供 MCP over HTTP（Streamable HTTP），路径是 `/mcp`，工具和上面的 stdio 方式完全一样。适合只能填 URL 的客户端，以及另一台电脑上的 agent。
 
-- **登录**：和控制台一样要令牌，请求头 `Authorization: Bearer <令牌>`。`iphone-control viewer token` 显示令牌和下面这条命令。
+- **登录**：和控制台一样要令牌，请求头 `Authorization: Bearer <令牌>`。`iphone-control viewer token` 显示令牌和下面这条命令。HTTP `/mcp` 会话默认保活 **6 小时**；通过 `iphone-control mcp --url` 桥接时，若控制台重启或会话过期返回 404，桥接会自动重新握手恢复会话。
 - **本机**：`http://127.0.0.1:8200/mcp`（端口跟着控制台）。Claude Code：`claude mcp add --transport http iphone http://127.0.0.1:8200/mcp --header "Authorization: Bearer <令牌>"`；配置文件里写 `{"type": "http", "url": "http://127.0.0.1:8200/mcp", "headers": {"Authorization": "Bearer <令牌>"}}`。
 - **局域网里另一台电脑**：控制台要开 `--lan`（`IPHONE_CONTROL_VIEWER_LAN=1`），地址是 `https://<这台机器的 IP>:8200/mcp`。证书是本机生成的自签证书时，客户端要信任它：把那台机器上的 `~/.local/share/iphone-control/viewer-tls/cert.pem` 拷过来，Node 写的客户端（Claude Code 等）用 `NODE_EXTRA_CA_CERTS=cert.pem` 启动；也可以用 `--tls-cert`/`--tls-key` 换成自己的证书。客户端配了代理时，把这台机器的 IP 加进 `NO_PROXY`。
 - **在任务里**：agent 平台用 `task run` 开任务时，让 agent 的 MCP 请求带上请求头 `Iphone-Control-Task-Token: <IPHONE_CONTROL_TASK_TOKEN 的值>`，作用和 stdio 方式下的环境变量一样（每一步显示在控制台上，暂停时等待，多出 `iphone_confirm`）。**只带这个请求头、不带登录令牌也行**：任务进行中，`/mcp` 认这个任务口令，agent 只能为这个任务操作手机，碰不到暂停、确认这些控制接口。跨机器时就该这样：登录令牌留在平台手里，agent 只拿任务口令。

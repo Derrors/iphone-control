@@ -42,7 +42,7 @@ iphone-control --instance ipad mcp-config        # the MCP registration, server 
 
 - Every command takes `--instance <name>`, or the environment variable `IPHONE_CONTROL_INSTANCE`. A `--socket` on the command line wins over an instance named in the environment or the settings file.
 - `mcp-config` prints `iphone-control --socket <absolute path> mcp --local`: `--local` keeps it on that socket, whatever `IPHONE_CONTROL_URL` or instance name the settings file has. Register one per agent and each controls its own device.
-- Control page `http://127.0.0.1:<port>/`: every instance takes the same login tokens and certificate, but logins are per instance.
+- Control page `http://127.0.0.1:<port>/`: every instance takes the same login tokens and certificate, but logins are per instance; the device picker labels and disables devices controlled by another instance and respects pinned/locked switching rules.
 - An instance's own settings (this device's notifications, say) go below the blank line of `instances/<name>.env`; an empty value clears the shared one. Above the blank line is what `instance add` wrote: don't change it.
 
 ## Shared and separate

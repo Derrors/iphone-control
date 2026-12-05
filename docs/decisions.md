@@ -4,7 +4,7 @@
 
 ## D1：基于 idevice，而不是从协议层自己写
 
-- **决定**：设备通讯全部基于 `idevice`。版本用 `[patch.crates-io]` 指向我们维护的 fork [Derrors/idevice](https://github.com/Derrors/idevice) 的 tag（现为 `v0.1.68-1`）：上游 master 之上加我们自己的修复，按 `v<上游版本>-<N>` 打 tag，Cargo.lock 锁住提交。2026-11-30 之前锁的是上游 master 的 `89702099`（0.1.68 发版代码的 cryptexd install 会挂住，修复在 master、未发版），fork 包含它。
+- **决定**：设备通讯全部基于 `idevice`。版本用 `[patch.crates-io]` 指向我们维护的 fork [Derrors/idevice](https://github.com/Derrors/idevice) 的 tag（现为 `v0.1.68-2`）以及用户态 TCP 栈 fork [Derrors/jktcp](https://github.com/Derrors/jktcp)（现为 `v0.1.8-1`）：上游之上加我们自己的修复与性能加固，按 `v<上游版本>-<N>` 打 tag，Cargo.lock 锁住提交。2026-11-30 之前锁的是上游 master 的 `89702099`（0.1.68 发版代码的 cryptexd install 会挂住，修复在 master、未发版），fork 包含它。
 - **理由**：它已覆盖我们需要的全部能力：usbmuxd、lockdown、CoreDeviceProxy 用户态隧道、RSD、cryptexd 个性化镜像安装、universalhidservice/indigo HID、screencaptureservice、XCTest 启动 WDA、WDA 客户端；MIT；StikDebug、CrossCode 等在生产中使用；Impactor 也依赖它，和签名部分同源。
 - **代价**：0.2.0 之前每个小版本都可能有破坏性变更；主要一人维护；fork 要自己跟上游同步；`tss` 自述部分支持、TCP 栈自述 "naive"。
 - **重新评估**：spike 第 4、5 项不过时（已全部通过，见 [spike-results](dev/archive/spike-results.md)）。
@@ -94,7 +94,7 @@
 - **决定**：日志、崩溃报告、安装、卸载和 Web Inspector 的 6 个工具由 `IPHONE_CONTROL_DEV_TOOLS` 控制，默认关闭。开关只在 MCP 层决定提不提供，守护进程始终接受这些请求。日志只要默认、Error、Fault 级别，不开 Debug、Info。Web Inspector 保留一条连接复用，只有连接层的错误才重开。卸载只接受 Bundle ID 或完整显示名（不分大小写），不像启动、结束 App 那样模糊匹配，并拒绝卸载 WDA。
 - **理由**：
   - 默认关闭：不改变默认的工具列表（D10），用不到的 agent 不必多读工具说明。能连上控制接口（权限 0600）的人本来就能操控手机，在守护进程再加一道开关隔离不了什么。
-  - 日志：idevice 默认的 `StreamFlags` 带 Debug，手机上每个进程都开始产生 Debug 消息。真机上约 650 行/秒，不开时约 80 行/秒；开着时手势变慢、失败（`crates/ictl-device/src/oslog.rs`）。
+  - 日志：idevice 默认的 `StreamFlags` 带 Debug，手机上每个进程都开始产生 Debug 消息。真机上约 650 行/秒，不开时约 80 行/秒；开着时手势变慢、失败（现由 `crates/ictl-device/src/logs.rs` 经 `Derrors/idevice` 的 `os_trace_relay` 与 `stream_flags::LIVE` 仅订阅 Default/Error/Fault）。
   - Web Inspector：刚关闭后新开一条连接约 8 秒，几轮连接、断开后手机不再向新连接报告 Safari，要重启 Safari；保留的连接上列表和执行只要几毫秒（iPhone 15 Pro Max，iOS 27.0.1，`crates/ictl-daemon/src/web.rs`）。
   - 卸载连同数据一起删掉，猜错名字的代价比启动错 App 大得多。
 - **代价**：开关挡不住能连上控制接口的本机进程，真正的边界是 socket 权限；开关要对 MCP 进程生效：写在设置文件里，或注册 MCP 时用 `-e` 设（首次运行引导和 `mcp-config` 会带上）；看不到 Debug、Info 级别的日志；保留的连接要 5 分钟没有请求才关。
@@ -145,6 +145,8 @@
   - 依赖苹果没公开的协议：RTCP 反馈照上游对 Device Hub 的抓包；上游提醒不回 RCTL 时剧烈运动会花屏，回了之后的长时间表现还没测过。
 - **重新评估**：长时间运行出现花屏或断流时；浏览器普遍能软解 HEVC 时，可以去掉对硬件解码的依赖。
 - **补充（2026-11-13）**：背景里说“改缩放没有明显改善”，指的是缩小。WDA 的截图由 testmanagerd 用硬件编成 JPEG（质量 0.25）交给它；缩放不是 100% 时，WDA 要逐帧解码、用 CoreGraphics 缩放、再重新编码，这正是 CPU 超限的来源（`cpu_resource_fatal` 报告里 13 个采样有 11 个在这条调用栈上）。改成原尺寸后 WDA 直接转发那张 JPEG：iPhone 15 Pro Max（iOS 27.0.1）上帧率不变（约 34 fps），每帧更小（约 80 KB 对 104 KB）；拉本机编码的画面时，原来每 1.5～2.5 分钟被杀一次，改后竖屏连拉 15 分钟没再被杀。横屏同理：`mjpegFixOrientation` 让 WDA 逐帧旋转、重新编码，横屏 2 分钟就被杀（92%），所以也关掉，改由页面转正（MJPEG 的 img 由浏览器按 EXIF 方向转正）。所以 D15 那条路（浏览器解不了 HEVC、设备低于 iOS 27）不再需要“不看就关页面”。手机自己的视频仍是 iOS 27 上的首选：帧率更高，主机不用编码。
+
+- **补充（2026-12-06）**：浏览器解不了 HEVC 时，iOS 27+ 转码路线（`ictl-video/src/transcode.rs`）已升级为按 `(UDID, 弱网档位)` 共享单路 `ScreenStream` 与单个 `ffmpeg` 转码进程的 `HevcHub`，开启 GPU 硬件 HEVC 解码（失败自动回退 CPU 解码），新标签页加入即回放最近 GOP 首帧出画，并按 ffmpeg 版本与显卡驱动缓存探测结果到 `video-encoder.json`（#275）。
 
 ## D17：任务和租约放进守护进程（2026-11-12）
 

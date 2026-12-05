@@ -1,3 +1,7 @@
+---
+description: "将 iphone-control MCP 服务接入 Claude Code（含官方插件）、Codex、Claude Desktop、Cursor 及远程 HTTP MCP 客户端的配置方法。"
+---
+
 # 接入 AI 客户端
 
 MCP 服务由客户端按需拉起，命令是 `iphone-control --socket <路径> mcp`。首次运行引导的最后一步会替你注册到 Claude Code 和 Codex；其他客户端照下面手动配置。不确定时运行 `iphone-control mcp-config`，它会打印这台机器上正确的命令。

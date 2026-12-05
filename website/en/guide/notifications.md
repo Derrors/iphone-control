@@ -1,3 +1,7 @@
+---
+description: "Configure Telegram or Bark alerts for offline devices, post-reboot unlock prompts, WebDriverAgent re-sign failures, and daemon restarts."
+---
+
 # Notifications
 
 The daemon notifies you when the phone needs attention, through whichever channels are configured.

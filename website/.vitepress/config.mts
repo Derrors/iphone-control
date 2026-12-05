@@ -1,9 +1,21 @@
-import { defineConfig } from 'vitepress'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { defineConfig, type HeadConfig } from 'vitepress'
 
 const repo = 'https://github.com/Derrors/iphone-control'
 const siteUrl = 'https://derrors.github.io/iphone-control'
 const zhDescription = '在 Linux 或 macOS 上通过 USB 或 Wi-Fi 控制真实 iPhone / iPad，以 MCP 工具交给 AI agent'
 const enDescription = 'Control real iPhones and iPads over USB or Wi-Fi from Linux or macOS and hand them to AI agents as MCP tools'
+
+const appVersion = (() => {
+  try {
+    const toml = readFileSync(resolve(__dirname, '../../Cargo.toml'), 'utf-8')
+    const match = toml.match(/\[workspace\.package\][\s\S]*?version\s*=\s*"([^"]+)"/)
+    return match?.[1] ?? '0.3.8'
+  } catch {
+    return '0.3.8'
+  }
+})()
 
 // https://vitepress.dev/reference/site-config
 export default defineConfig({
@@ -14,6 +26,7 @@ export default defineConfig({
   head: [
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/iphone-control/logo.svg' }],
     ['meta', { name: 'theme-color', content: '#0e7490' }],
+    ['meta', { name: 'google-site-verification', content: 'osmFcLITb1PweI3KahdAMaFgUk7PKR2EXa55JZtN9Co' }],
   ],
   lastUpdated: true,
   cleanUrls: true,
@@ -27,6 +40,9 @@ export default defineConfig({
     const relUrl = pageData.relativePath
       .replace(/(^|\/)index\.md$/, '$1')
       .replace(/\.md$/, '')
+    const baseRel = isEn ? relUrl.replace(/^en\//, '') : relUrl
+    const zhUrl = `${siteUrl}/${baseRel}`
+    const enUrl = `${siteUrl}/en/${baseRel}`
     const canonical = `${siteUrl}/${relUrl}`
     const title =
       pageData.relativePath === 'en/index.md'
@@ -42,11 +58,15 @@ export default defineConfig({
       ? 'iphone-control: Let AI agents operate real iPhones and iPads over USB or Wi-Fi'
       : 'iphone-control：让 AI agent 通过 USB 或 Wi-Fi 操作真实的 iPhone 与 iPad'
 
-    return [
+    const heads: HeadConfig[] = [
       ['link', { rel: 'canonical', href: canonical }],
+      ['link', { rel: 'alternate', hreflang: 'zh-CN', href: zhUrl }],
+      ['link', { rel: 'alternate', hreflang: 'en', href: enUrl }],
+      ['link', { rel: 'alternate', hreflang: 'x-default', href: enUrl }],
       ['meta', { property: 'og:type', content: 'website' }],
       ['meta', { property: 'og:site_name', content: 'iphone-control' }],
       ['meta', { property: 'og:locale', content: isEn ? 'en_US' : 'zh_CN' }],
+      ['meta', { property: 'og:locale:alternate', content: isEn ? 'zh_CN' : 'en_US' }],
       ['meta', { property: 'og:title', content: title }],
       ['meta', { property: 'og:description', content: description }],
       ['meta', { property: 'og:url', content: canonical }],
@@ -59,6 +79,33 @@ export default defineConfig({
       ['meta', { name: 'twitter:description', content: description }],
       ['meta', { name: 'twitter:image', content: image }],
     ]
+
+    if (pageData.relativePath === 'index.md' || pageData.relativePath === 'en/index.md') {
+      const jsonLd = {
+        '@context': 'https://schema.org',
+        '@type': 'SoftwareApplication',
+        name: 'iphone-control',
+        applicationCategory: 'DeveloperApplication',
+        operatingSystem: 'Linux, macOS',
+        softwareVersion: appVersion,
+        license: 'https://opensource.org/licenses/MIT',
+        url: canonical,
+        codeRepository: repo,
+        downloadUrl: `${repo}/releases/latest`,
+        image,
+        description,
+        inLanguage: isEn ? 'en' : 'zh-CN',
+        isAccessibleForFree: true,
+        offers: {
+          '@type': 'Offer',
+          price: '0',
+          priceCurrency: 'USD',
+        },
+      }
+      heads.push(['script', { type: 'application/ld+json' }, JSON.stringify(jsonLd)])
+    }
+
+    return heads
   },
 
   locales: {
@@ -69,6 +116,7 @@ export default defineConfig({
         nav: [
           { text: '首页', link: '/' },
           { text: '指南', link: '/guide/what-is-iphone-control' },
+          { text: '场景与对比', link: '/guide/use-cases' },
           { text: '更新日志', link: `${repo}/blob/main/CHANGELOG.zh-CN.md` },
         ],
         sidebar: [
@@ -76,6 +124,7 @@ export default defineConfig({
             text: '指南',
             items: [
               { text: '什么是 iphone-control？', link: '/guide/what-is-iphone-control' },
+              { text: '使用场景与方案对比', link: '/guide/use-cases' },
               { text: '快速开始', link: '/guide/getting-started' },
               { text: '接入 AI 客户端', link: '/guide/mcp-clients' },
               { text: '工具一览', link: '/guide/tools' },
@@ -135,6 +184,7 @@ export default defineConfig({
         nav: [
           { text: 'Home', link: '/en/' },
           { text: 'Guide', link: '/en/guide/what-is-iphone-control' },
+          { text: 'Use Cases', link: '/en/guide/use-cases' },
           { text: 'Changelog', link: `${repo}/blob/main/CHANGELOG.md` },
         ],
         sidebar: [
@@ -142,6 +192,7 @@ export default defineConfig({
             text: 'Guide',
             items: [
               { text: 'What is iphone-control?', link: '/en/guide/what-is-iphone-control' },
+              { text: 'Use Cases & Comparison', link: '/en/guide/use-cases' },
               { text: 'Getting Started', link: '/en/guide/getting-started' },
               { text: 'Connect an AI Client', link: '/en/guide/mcp-clients' },
               { text: 'Tools', link: '/en/guide/tools' },

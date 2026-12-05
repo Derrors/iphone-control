@@ -1,3 +1,7 @@
+---
+description: "iphone-control 环境变量与 ~/.config/iphone-control/env 配置参考：语言、代理、iOS 后端、Wi-Fi 发现、HID 空闲超时与开发者工具。"
+---
+
 # 配置
 
 全部通过环境变量配置，都可以不填。

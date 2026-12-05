@@ -1,8 +1,12 @@
+---
+description: What is iphone-control? A single Rust binary MCP server for controlling real iPhones and iPads over USB or Wi-Fi from Linux or macOS — native on iOS 27+, auto-resigning WDA on iOS 17–26.
+---
+
 # What is iphone-control?
 
-iphone-control lets an AI agent such as Claude use a real iPhone or iPad that is plugged into a Linux machine or a Mac: look at the screen, tap buttons, type, open apps — like a person holding the phone.
+iphone-control lets an AI agent such as Claude or Codex operate a real iPhone or iPad over USB or Wi-Fi from a Linux machine or a Mac: look at the screen, tap buttons, type, open apps — like a person holding the phone.
 
-It works as a set of [MCP](https://modelcontextprotocol.io) (Model Context Protocol) tools, so any MCP client — Claude Code, Claude Desktop, Cursor and others — can use it directly.
+It works as a set of [MCP](https://modelcontextprotocol.io) (Model Context Protocol) tools, so any MCP client — Claude Code, Codex, Claude Desktop, Cursor and others — can use it directly.
 
 The core is device control: a long-running daemon owns the phone and keeps serving with the browser's control page closed. The control page and remote access are optional; see [Viewer and Remote Use](./remote).
 
@@ -10,15 +14,15 @@ The core is device control: a long-running daemon owns the phone and keeps servi
 
 - Let an agent get things done on the phone: look things up, fill in forms, change settings, play games.
 - Test your own app or website on a real device; a Linux box will do, no Mac needed.
-- Turn a spare iPhone into a device you can script remotely.
-- Watch and act on the phone from a control page in the browser, or hand tasks to a local Claude Code or Codex and pause, take over or confirm each step; from the local network and other machines too, see [Viewer and Remote Use](./remote).
+- Turn a spare iPhone into a device you can script over USB or Wi-Fi — or drive several devices in parallel with named instances.
+- Watch ~60 fps live video and act on the phone from a control page in the browser, or hand tasks to a local Claude Code or Codex and pause, steer mid-run, take over or confirm each step; from the local network and other machines too, see [Viewer and Remote Use](./remote) and [Use Cases & Comparison](./use-cases).
 
 ## How it works
 
-![Architecture: AI clients use iphone-control mcp over stdio, and the optional control page serves browsers and remote agents over HTTPS; both talk to the daemon over a Unix socket. The daemon is the core: it drives the iPhone or iPad over USB, natively on iOS 27 and later and through WebDriverAgent on iOS 17–26, and keeps running with the control page closed](/architecture-light.svg){.light-only}
-![Architecture: AI clients use iphone-control mcp over stdio, and the optional control page serves browsers and remote agents over HTTPS; both talk to the daemon over a Unix socket. The daemon is the core: it drives the iPhone or iPad over USB, natively on iOS 27 and later and through WebDriverAgent on iOS 17–26, and keeps running with the control page closed](/architecture-dark.svg){.dark-only}
+![Architecture: AI clients use iphone-control mcp over stdio, and the optional control page serves browsers and remote agents over HTTPS; both talk to the daemon over a Unix socket. The daemon is the core: it drives the iPhone or iPad over USB or Wi-Fi, natively on iOS 27 and later and through WebDriverAgent on iOS 17–26, and keeps running with the control page closed](/architecture-light.svg){.light-only}
+![Architecture: AI clients use iphone-control mcp over stdio, and the optional control page serves browsers and remote agents over HTTPS; both talk to the daemon over a Unix socket. The daemon is the core: it drives the iPhone or iPad over USB or Wi-Fi, natively on iOS 27 and later and through WebDriverAgent on iOS 17–26, and keeps running with the control page closed](/architecture-dark.svg){.dark-only}
 
-- A **daemon** runs all the time and owns the phone: it pairs, mounts the Developer Disk Image, opens a tunnel, and picks the right control route by iOS version; USB plug and unplug events wake it immediately via `usbmuxd`.
+- A **daemon** runs all the time and owns the phone: it pairs, mounts the Developer Disk Image, opens a tunnel, and picks the right control route by iOS version; USB plug and unplug events wake it immediately via `usbmuxd`, and once Wi-Fi control is authorized it discovers and keeps wireless devices alive on Linux too.
 - The **MCP server** is started by the AI client on demand as a thin client that forwards tool calls to the daemon.
 
 ### Comparing the two control routes
@@ -56,7 +60,7 @@ The CLI, `doctor` output and MCP tool results follow your system locale (`zh*` f
 
 **Usage**
 
-- A host can have several iPhones and iPads connected, but controls one at a time; see [Several devices](./multi-device). Don't run two copies of iphone-control, or other usbmuxd-based tools, against the same device.
+- One daemon controls one iPhone or iPad at a time (see [Several devices](./multi-device)); to drive several devices concurrently, create a [named instance](./instances) for each device. Don't run two copies of iphone-control, or other usbmuxd-based tools, against the same device.
 - Games, maps and video have no element tree; agents work from screenshots and coordinates there.
 - Native control (iOS 27 and later): rows off the screen aren't listed, so a long list has to be scrolled to them first; text is always pasted, and the daemon taps *Allow Paste* itself and puts the pasteboard back afterwards.
 - On iOS 26 and earlier everything goes through WebDriverAgent, with no HID fallback, and actions fail while it restarts.

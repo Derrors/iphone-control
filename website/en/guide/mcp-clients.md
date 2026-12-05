@@ -1,3 +1,7 @@
+---
+description: "Connect iphone-control as an MCP server to Claude Code (with the official plugin), Codex, Claude Desktop, Cursor, or remote HTTP MCP clients."
+---
+
 # Connect an AI Client
 
 The client starts the MCP server on demand with `iphone-control --socket <path> mcp`. The last step of the first-run guide registers it with Claude Code and Codex for you; configure other clients by hand as below. When in doubt, run `iphone-control mcp-config` — it prints the right command for this machine.

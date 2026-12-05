@@ -1,3 +1,7 @@
+---
+description: "Security and privacy model of iphone-control: local state storage, Wi-Fi TLS public-key pinning, viewer tokens, human approval gates, and opt-in dev tools."
+---
+
 # Security and Privacy
 
 iphone-control is a remote control for a phone: whoever can reach it can do anything the owner can do while the phone is unlocked. Treat the host like the phone itself.

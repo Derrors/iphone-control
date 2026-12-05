@@ -1,3 +1,7 @@
+---
+description: "在一台 Linux 或 macOS 主机上连接多台 USB 与 Wi-Fi iPhone/iPad，通过 devices / select 或 MCP 工具按需切换控制对象。"
+---
+
 # 多台设备
 
 一台主机可以接多台 iPhone/iPad，但一个守护进程同一时间只控制一台：所有工具和命令都作用在它上面。只接一台时不用管这一页。要让两个 agent 各控制一台、同时进行，见[同时控制多台（多实例）](./instances)。

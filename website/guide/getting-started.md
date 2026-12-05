@@ -1,3 +1,7 @@
+---
+description: "在 Linux 或 macOS 上安装 iphone-control、配对真实 iPhone/iPad、启用 Wi-Fi 无线控制并接入 Claude Code 或 Codex 的完整分步指南。"
+---
+
 # 快速开始
 
 装好程序、接上手机、运行 `iphone-control`，跟着引导走完，大约 15 分钟。Linux 和 Mac 的步骤相同，Mac 的细节见 [macOS](../deploy/macos)。

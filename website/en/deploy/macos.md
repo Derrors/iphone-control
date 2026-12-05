@@ -1,3 +1,7 @@
+---
+description: "Install and run iphone-control on macOS (Apple Silicon and Intel) without Xcode via signed installer or Homebrew, plus macOS known differences."
+---
+
 # macOS
 
 iphone-control also runs directly on a Mac, using the usbmuxd that ships with macOS. No Xcode and no paid developer account. It works much like on Linux; the differences are listed under [Known differences](#known-differences).

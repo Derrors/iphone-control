@@ -1,3 +1,7 @@
+---
+description: "iphone-control 数据目录结构、Apple ID 签名凭据与配置备份还原说明。"
+---
+
 # 数据与备份
 
 ## 数据目录里有什么

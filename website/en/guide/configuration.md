@@ -1,3 +1,7 @@
+---
+description: "Environment variables and ~/.config/iphone-control/env settings for iphone-control: locale, proxy, iOS backend, Wi-Fi discovery, HID idle timeouts, and dev tools."
+---
+
 # Configuration
 
 Everything is configured with environment variables, and all of them are optional.

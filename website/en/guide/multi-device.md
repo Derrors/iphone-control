@@ -1,3 +1,7 @@
+---
+description: "Connect multiple USB and Wi-Fi iPhones or iPads to one Linux or macOS host and switch the active device via CLI or MCP tools."
+---
+
 # Several Devices
 
 A host can have several iPhones and iPads connected, but it controls one at a time: every tool and command acts on that one. With a single device you can skip this page. For two agents to control a device each at the same time, see [Several Devices at Once](./instances).

@@ -1,3 +1,7 @@
+---
+description: "Full iphone-control CLI reference covering setup, daemon, service, viewer, wifi, instance, task, update, doctor, and shell completions."
+---
+
 # CLI
 
 Every command is `iphone-control <command>`. `--help` shows help, `--version` the version. Output follows your system locale (`zh*` for Simplified Chinese, otherwise English); set `IPHONE_CONTROL_LANG=en` or `zh` to override (the first-run guide also asks).

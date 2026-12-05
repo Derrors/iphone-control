@@ -1,3 +1,7 @@
+---
+description: "Run isolated named instances with iphone-control instance add so multiple AI agents can drive separate real iPhones or iPads in parallel."
+---
+
 # Several Devices at Once (Instances)
 
 One daemon controls one device at a time (see [Several Devices](./multi-device)). For two agents to control a device each without getting in each other's way, give every device an **instance**: a daemon, control socket, control page port and data directory of its own. What you had before is the **default instance**; it keeps running as it is.

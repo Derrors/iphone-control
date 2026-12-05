@@ -1,3 +1,7 @@
+---
+description: "Understand what iphone-control stores in its local data directory and how to back up or migrate Apple ID sessions, signing keys, and config."
+---
+
 # Data and Backups
 
 ## What's in the data directory

@@ -1,3 +1,7 @@
+---
+description: "iphone-control 常见问题与排查方法：使用 status 与 doctor 逐层定位 USB/Wi-Fi、开发者模式、WDA 签名、iOS 27 原生控制与锁屏问题。"
+---
+
 # 常见问题
 
 先运行这两个命令，大多数问题都能看出来：

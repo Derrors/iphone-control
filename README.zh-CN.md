@@ -32,11 +32,13 @@
     &nbsp;·&nbsp;
     <a href="README.md">🌐 English</a>
   </p>
-
-  <br>
-  <img src="docs/images/demo-stopwatch.webp" alt="左边 Claude Code 调用 iphone_launch_app 和 iphone_tap_element，右边 iPhone 上时钟的秒表正在计时" width="900">
-  <p><sub>让 Claude Code「打开时钟，切到秒表并启动」。左边是 Claude Code 的工具调用（只截了前半段），右边是完成后的手机。</sub></p>
 </div>
+
+https://github.com/user-attachments/assets/c30c1eff-f016-4837-b8bc-9b90bc41b01a
+
+<p align="center">
+  <sub>Claude Code 从 Linux 经 Wi-Fi 无线控制真实 iPhone 15 Pro Max（iOS 27.2.1 原生控制）：先在地图中搜索并在运行中插话改查浅草寺，再在时钟里创建闹钟、运行中将 07:30 改为 08:15（<code>say</code>），并在删除前暂停等待人工确认。空闲等待段已加速；画面为手机端约 60 fps 硬件 HEVC 实时流。</sub>
+</p>
 
 ## 简介
 

@@ -59,9 +59,27 @@ impl Daemon {
     /// 每 10 秒一次。有请求在用设备就跳过这一轮（巡检不排队，下一轮再来）。返回这一轮跑了没有（拿不到设备锁时
     /// 没跑：被唤醒的一轮就再来，见 `lib.rs` 的主循环）
     pub async fn tick(self: Arc<Self>) -> bool {
-        let Ok(_lease) = crate::maintenance::shared() else {
-            self.heartbeat.beat();
-            return true;
+        let _lease = match crate::maintenance::shared() {
+            Ok(lease) => lease,
+            // An updater holds the exclusive maintenance lock (or a pending journal exists): wait quietly and keep
+            // the watchdog happy until maintenance completes.
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                self.heartbeat.beat();
+                return true;
+            }
+            // Persistent host-directory / permission / I/O error: surface it and do NOT feed the watchdog so a broken
+            // daemon cannot silently stop supervising forever.
+            Err(e) => {
+                let msg = ictl_l10n::log_trf!(
+                    "获取维护共享锁失败（非升级占用）：{e}",
+                    "Failed to acquire shared maintenance lock (not held by an update): {e}"
+                );
+                tracing::error!("{msg}");
+                if self.maintenance_err_due() {
+                    self.log.log(&msg);
+                }
+                return false;
+            }
         };
         let Ok(mut guard) = self.inner.try_lock() else { return false };
         let g = &mut *guard;
@@ -134,8 +152,9 @@ impl Daemon {
     /// TaskOpen reads the published device under the same latch. Keep selection and publication atomic with it.
     async fn tick_connected<'a>(self: &'a Arc<Self>, mut guard: tokio::sync::MutexGuard<'a, Inner>) -> bool {
         // TaskOpen and select may already hold the latch while waiting for Inner.
+        // Do not beat the watchdog here: a legitimate switch/task-open finishes well within STUCK_AFTER (600 s),
+        // whereas a wedged latch must not silence the watchdog forever.
         let Ok(_latch) = self.select_latch.try_lock() else {
-            self.heartbeat.beat();
             return false;
         };
         let g = &mut *guard;
@@ -403,11 +422,7 @@ impl Daemon {
         let device = g.conn.device.clone().expect("刚设置过");
 
         match device.paired().await {
-            Ok(true) => {
-                if g.dev.device_profile == DeviceProfile::NotChecked {
-                    self.refresh_device_profile(g).await;
-                }
-            }
+            Ok(true) => {}
             Ok(false) => {
                 self.update_display(g, None).await;
                 return self.set_state(g, DeviceState::NeedsTrust);
@@ -454,6 +469,10 @@ impl Daemon {
                 close_tunnel_only(g).await;
             }
             return Box::pin(self.native_online(g, device)).await;
+        }
+        // WDA-only: read installed provisioning profiles via misagent once per connect (skipped on native iOS 27+).
+        if g.dev.device_profile == DeviceProfile::NotChecked {
+            self.refresh_device_profile(g).await;
         }
         let bundle = match g.persisted.wda_bundle.clone() {
             Some(b) => b,

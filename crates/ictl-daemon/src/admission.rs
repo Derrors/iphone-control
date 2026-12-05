@@ -250,6 +250,11 @@ impl Pass {
         self.gate.lease_generation() == self.lease_generation
     }
 
+    /// Whether streams under this pass have already been revoked ([`Gate::revoke_streams`])
+    pub fn is_revoked(&self) -> bool {
+        *self.gate.revoked.borrow() != self.epoch
+    }
+
     /// Resolves once the streams of this pass are to end ([`Gate::revoke_streams`])
     pub async fn revoked(&self) {
         let mut rx = self.gate.revoked.subscribe();

@@ -377,6 +377,10 @@ pub struct Daemon {
     pub(crate) rotation: watch::Sender<Option<u32>>,
     /// The rotation sampler is running
     pub(crate) rotation_sampling: std::sync::atomic::AtomicBool,
+    /// Wakes the idle-backed-off rotation sampler immediately when an action finishes
+    pub(crate) rotation_wake: tokio::sync::Notify,
+    /// Last time a non-WouldBlock maintenance lock error was recorded in the event log (rate-limited to avoid spam)
+    pub(crate) maintenance_err_logged: std::sync::Mutex<Option<Instant>>,
     /// New at every start ([`InstanceIdentity::boot_id`])
     pub(crate) boot_id: String,
     /// Work on the device without the device lock, and switching devices ([`crate::admission`])
@@ -428,6 +432,24 @@ impl Daemon {
     pub(crate) fn acting_now(&self, within: Duration) -> bool {
         self.waiting.load(std::sync::atomic::Ordering::SeqCst) > 0
             || self.last_action.lock().unwrap_or_else(|p| p.into_inner()).is_some_and(|t| t.elapsed() < within)
+    }
+
+    /// Records that a device action just completed and wakes any idle-backed-off rotation sampler.
+    pub(crate) fn record_action(&self) {
+        *self.last_action.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+        self.rotation_wake.notify_one();
+    }
+
+    /// Rate-limits persistent maintenance lock error logging in `daemon.log` to at most once every 5 minutes.
+    pub(crate) fn maintenance_err_due(&self) -> bool {
+        const INTERVAL: Duration = Duration::from_secs(300);
+        let mut last = self.maintenance_err_logged.lock().unwrap_or_else(|p| p.into_inner());
+        if last.is_none_or(|t| t.elapsed() >= INTERVAL) {
+            *last = Some(Instant::now());
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -687,6 +709,8 @@ impl Daemon {
             probed: Default::default(),
             rotation: watch::channel(None).0,
             rotation_sampling: std::sync::atomic::AtomicBool::new(false),
+            rotation_wake: tokio::sync::Notify::new(),
+            maintenance_err_logged: std::sync::Mutex::new(None),
             boot_id: uuid::Uuid::new_v4().to_string(),
             gate: Arc::default(),
             select_latch: tokio::sync::Mutex::new(()),

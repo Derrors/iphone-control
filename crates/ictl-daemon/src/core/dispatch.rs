@@ -555,7 +555,7 @@ impl Daemon {
                         g.cache.clear();
                     }
                     drop(g);
-                    *self.last_action.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+                    self.record_action();
                     return text(r.map(|()| ictl_l10n::trf!("已卸载 {bid}", "Uninstalled {bid}")).map_err(Into::into));
                 }
                 _ => unreachable!("lane"),
@@ -665,7 +665,7 @@ impl Daemon {
             if acted {
                 g.dev.seen = Default::default();
                 g.cache.screenshot = None;
-                *self.last_action.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+                self.record_action();
             }
             r
         };

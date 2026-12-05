@@ -219,6 +219,7 @@ impl Daemon {
             Err(e) => {
                 self.publish(&g);
                 drop(switch_guard);
+                self.wake.notify_one();
                 return Err(e);
             }
         };
@@ -532,6 +533,7 @@ impl Daemon {
             g.conn.offline_target = None;
             g.conn.device = None;
             g.conn.info = None;
+            self.set_state(&mut g, crate::machine::DeviceState::Absent);
         }
         Ok((g, switch_guard))
     }
@@ -1119,6 +1121,36 @@ mod tests {
             };
             assert_eq!(snap().await.elsewhere.get(B), Some(&Elsewhere::Controlled("ipad".into())));
             drop(theirs);
+            std::fs::remove_dir_all(dir).unwrap();
+        })
+        .await;
+    }
+
+    /// `drain_old` clears the state to `Absent`, and a commit rollback after draining wakes supervision immediately
+    /// so the old device is re-prepared instead of sitting in `Absent` until the next 10 s tick.
+    #[tokio::test]
+    async fn drain_old_resets_state_and_commit_rollback_wakes_supervision() {
+        local(async {
+            let (d, dir) = controlling_a("drain-rollback-wake").await;
+            {
+                let mut g = d.inner.lock().await;
+                g.conn.state = crate::machine::DeviceState::Ready;
+            }
+            // Make `persist_selection` fail inside `commit()` AFTER `drain_old` has completed by replacing the
+            // target state file with a directory (rename onto a directory fails with EISDIR).
+            std::fs::create_dir_all(d.cfg.state_file()).unwrap();
+            let notified = d.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            assert!(d.select(B, &mut None).await.is_err());
+            let g = d.inner.lock().await;
+            assert_eq!(g.conn.state, crate::machine::DeviceState::Absent, "drain_old must reset Ready -> Absent");
+            assert!(g.conn.device.is_none());
+            drop(g);
+            tokio::time::timeout(std::time::Duration::from_millis(200), notified)
+                .await
+                .expect("commit rollback must notify daemon.wake");
+            assert!(d.gate.check_open().is_ok(), "SwitchGuard must reopen gate on rollback");
             std::fs::remove_dir_all(dir).unwrap();
         })
         .await;

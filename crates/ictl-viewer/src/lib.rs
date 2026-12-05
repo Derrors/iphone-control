@@ -89,6 +89,14 @@ const MAX_BODY: usize = 16 * 1024;
 const ELEMENT_LIMIT: usize = 300;
 const SPRINGBOARD: &str = "com.apple.springboard";
 
+/// Readiness of the host H.264 encoder probed asynchronously at viewer startup.
+#[derive(Clone)]
+enum VideoState {
+    Probing,
+    Ready(Arc<ictl_video::Encoders>),
+    Unavailable,
+}
+
 /// What every connection shares
 struct Ctx {
     /// Who may reach the page: `127.0.0.1` only, or the local network too (`--lan`)
@@ -112,8 +120,8 @@ struct Ctx {
     /// Bundle id → display name, for the foreground app (short critical section, never held across `.await`)
     names: Mutex<api::AppNames>,
     device_video_allowed: bool,
-    /// H.264 for the picture; populated asynchronously at startup via driver-keyed cache (`None`: still probing or MJPEG only)
-    video: Arc<Mutex<Option<Arc<ictl_video::Encoders>>>>,
+    /// H.264 encoder state probed asynchronously at startup via driver-keyed cache
+    video: tokio::sync::watch::Receiver<VideoState>,
     /// How much of each H.264 stream its page has read
     acks: Arc<ictl_video::Acks>,
     /// Places for pages getting the phone's HEVC transcoded ([`ictl_video::transcode::MAX_TRANSCODERS`])
@@ -162,7 +170,24 @@ impl Ctx {
     }
 
     fn video(&self) -> Option<Arc<ictl_video::Encoders>> {
-        self.video.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        match &*self.video.borrow() {
+            VideoState::Ready(e) => Some(e.clone()),
+            VideoState::Probing | VideoState::Unavailable => None,
+        }
+    }
+
+    /// Waits briefly for background encoder probing to settle so cold-start `/video` requests do not receive 404.
+    async fn wait_video(&self, max: Duration) -> VideoState {
+        let mut rx = self.video.clone();
+        let current = rx.borrow().clone();
+        if !matches!(current, VideoState::Probing) {
+            return current;
+        }
+        match tokio::time::timeout(max, rx.wait_for(|s| !matches!(s, VideoState::Probing))).await {
+            Ok(Ok(s)) => s.clone(),
+            Ok(Err(_)) => VideoState::Unavailable,
+            Err(_) => VideoState::Probing,
+        }
     }
 }
 
@@ -299,7 +324,7 @@ pub async fn run(
             )
         );
     }
-    let video: Arc<Mutex<Option<Arc<ictl_video::Encoders>>>> = Arc::default();
+    let (video_tx, video_rx) = tokio::sync::watch::channel(VideoState::Probing);
     let found: Vec<&str> =
         agent::Backend::ALL.iter().filter(|b| b.find().is_some()).map(|b| b.id()).collect::<Vec<_>>();
     println!(
@@ -400,7 +425,7 @@ pub async fn run(
         page_gz: gzip(page.as_bytes()),
         page,
         device_video_allowed,
-        video: video.clone(),
+        video: video_rx,
         acks: Arc::default(),
         transcoders: Default::default(),
         hevc: Default::default(),
@@ -424,10 +449,11 @@ pub async fn run(
                         "  Browsers without WebCodecs get MJPEG; settings: IPHONE_CONTROL_VIEWER_CODEC, IPHONE_CONTROL_VIEWER_QP"
                     )
                 );
-                *video.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                let _ = video_tx.send(VideoState::Ready(e));
             }
             Err(why) => {
                 println!("{}", ictl_l10n::trf!("画面编码:MJPEG({why})", "Picture: MJPEG ({why})"));
+                let _ = video_tx.send(VideoState::Unavailable);
             }
         }
     }));
@@ -676,7 +702,7 @@ pub async fn serve_test_mcp(data_dir: &Path, socket: &Path, login_token: &str) -
         names: Default::default(),
         udid: Default::default(),
         device_video_allowed: true,
-        video: Arc::default(),
+        video: tokio::sync::watch::channel(VideoState::Unavailable).1,
         acks: Arc::default(),
         transcoders: Default::default(),
         hevc: Default::default(),

@@ -561,13 +561,13 @@ impl Daemon {
     ) -> crate::error::Result<Tree> {
         if let Some(t) = g.session.tunnel.as_mut() {
             let (overlays, overlays_cutoff) = t.ax_overlays_report(s.app_pid).await;
-            if overlays.is_empty() && overlays_cutoff.is_none() {
-                return Ok(prev);
-            }
-            if overlays.is_empty() {
-                s.overlays_complete = false;
-                s.overlays_cutoff = overlays_cutoff;
-                apply_ax_completeness(&mut prev, &s);
+            let has_overlay = overlays.iter().any(|e| e.traits & ictl_ax::tree::trait_bit::STATUS_BAR == 0);
+            if !has_overlay {
+                if overlays_cutoff.is_some() {
+                    s.overlays_complete = false;
+                    s.overlays_cutoff = overlays_cutoff;
+                    apply_ax_completeness(&mut prev, &s);
+                }
                 return Ok(prev);
             }
             s.overlays = overlays;

@@ -579,7 +579,7 @@ pub(super) async fn settle_from_feed(
 pub(super) async fn motion_from_feed(slot: &mut Option<FeedDecoder>, feed: ScreenFeed) -> Option<bool> {
     let decoder = acquire_decoder(slot, feed)?;
     let (epoch, mut last_seq, mut last_lag, _guard) = decoder.begin_use();
-    let deadline = Instant::now() + FIRST_FRAME_TIMEOUT + MOTION_SAMPLE_GAP;
+    let mut deadline = Instant::now() + FIRST_FRAME_TIMEOUT + MOTION_SAMPLE_GAP;
     let first_deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
     let mut first: Option<(Instant, Vec<u8>)> = None;
     let mut broken = false;
@@ -590,11 +590,17 @@ pub(super) async fn motion_from_feed(slot: &mut Option<FeedDecoder>, feed: Scree
             NextFrame::Frame(frame) => {
                 if frame.lag_epoch != last_lag {
                     last_lag = frame.lag_epoch;
+                    deadline = deadline.max(frame.at + Duration::from_millis(500));
                     first = Some((frame.at, frame.thumb));
                     continue;
                 }
                 match &first {
-                    None => first = Some((frame.at, frame.thumb)),
+                    None => {
+                        // Allow at least 500 ms after the first decoded frame so static VFR screens survive
+                        // `media.rs`'s 300 ms PLI cooldown without falling back to CoreDevice PNG captures.
+                        deadline = deadline.max(frame.at + Duration::from_millis(500));
+                        first = Some((frame.at, frame.thumb));
+                    }
                     Some((t1, thumb1)) if frame.at.saturating_duration_since(*t1) >= MOTION_SAMPLE_GAP => {
                         let m = imaging::thumb_motion(thumb1, &frame.thumb);
                         let moving = (m.mean >= VISUAL_STILL || m.max_tile >= LOCAL_MOTION)

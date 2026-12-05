@@ -115,3 +115,84 @@ test('multi-instance device switcher labels/disables elsewhere devices, hides au
   context.S.daemon = { state: 'ClaimedElsewhere', claimed_by: 'work', state_text: '' };
   assert.ok(stageNote().includes('work'));
 });
+
+test('renderManual preserves noSwitch and elsewhere locks, and applyInfo upgrades MJPEG when encoder probe finishes', () => {
+  const renderManualMatch = html.match(/^function renderManual\([^]*?^}/m);
+  const applyInfoMatch = html.match(/^function applyInfo\([^]*?^}/m);
+  assert.ok(renderManualMatch && applyInfoMatch);
+
+  const deviceEl = { disabled: false };
+  const navOwn = { disabled: false, dataset: {} };
+  const navElsewhere = { disabled: true, dataset: { elsewhere: '1' } };
+  const makeEl = () => ({ disabled: false, textContent: '', hidden: false, dataset: {}, replaceChildren() {}, toggleAttribute() {} });
+  const els = new Map();
+  const $ = sel => { if (!els.has(sel)) els.set(sel, makeEl()); return els.get(sel); };
+  let connected = 0;
+  const ctx = {
+    S: {
+      mode: 'live',
+      udid: 'AAA',
+      switching: false,
+      devicesFixed: false,
+      noSwitch: false,
+      devices: [{ udid: 'AAA' }, { udid: 'BBB' }],
+      video: null,
+      deviceVideo: false,
+      display: { id: 'd1' },
+      deviceState: 'Ready',
+      handoff: null,
+      link: 'usb',
+      endpointId: 'ep1',
+      stream: 'ok',
+      devTab: 'status',
+      infoWarning: '',
+    },
+    V: { on: false, off: false, noDevice: false, devRetries: 0, offRetries: 0, devTimer: 0, offTimer: 0 },
+    T: { fails: 0, warm: 0 },
+    feedId: 'f1',
+    document: { documentElement: { toggleAttribute() {} } },
+    frame: makeEl(),
+    marks: makeEl(),
+    hoverDot: null,
+    appNames: { map: null, loading: false },
+    deviceEl,
+    typeEl: makeEl(),
+    $,
+    $$: sel => (sel === '#nav-devices button' ? [navOwn, navElsewhere] : []),
+    guarded: () => false,
+    pickerSync: { device() {} },
+    activeTask: () => null,
+    taskStatus: () => ({ label: '' }),
+    tr: s => s,
+    cancelGestures() {},
+    highlight() {},
+    syncSend() {},
+    connect: () => { connected++; },
+    loadDeviceState() {},
+    feedError() {},
+    loadApps() {},
+    show() {},
+    clearTimeout() {},
+  };
+  const { renderManual, applyInfo } = runInNewContext(
+    renderManualMatch[0] + '\n' + applyInfoMatch[0] + '\n({ renderManual, applyInfo })',
+    ctx,
+  );
+
+  renderManual();
+  assert.equal(deviceEl.disabled, false);
+  assert.equal(navOwn.disabled, false);
+  assert.equal(navElsewhere.disabled, true, 'elsewhere device button must remain disabled after renderManual');
+
+  ctx.S.noSwitch = true;
+  renderManual();
+  assert.equal(deviceEl.disabled, true, 'noSwitch must keep device select disabled after renderManual');
+  assert.equal(navOwn.disabled, true, 'noSwitch must keep nav-device buttons disabled after renderManual');
+
+  // Startup encoder probe finishes while page is showing MJPEG: applyInfo reconnects to upgrade to H.264.
+  applyInfo({ udid: 'AAA', state: 'Ready', display: { id: 'd1' }, link: 'usb', endpoint_id: 'ep1', video: 'VAAPI', device_video: false });
+  assert.equal(connected, 1, 'transition from video=null to video=VAAPI must reconnect to upgrade to H.264');
+  // Steady-state info with same encoder does not reconnect again.
+  applyInfo({ udid: 'AAA', state: 'Ready', display: { id: 'd1' }, link: 'usb', endpoint_id: 'ep1', video: 'VAAPI', device_video: false });
+  assert.equal(connected, 1);
+});

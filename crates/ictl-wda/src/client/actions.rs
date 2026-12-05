@@ -92,7 +92,6 @@ impl<T: Transport> WdaClient<T> {
         if self.idle_mode != IdleMode::DeferredRestore {
             return;
         }
-        self.idle_mode = IdleMode::Normal;
         let b = self.idle_baseline.unwrap_or(IdleSettings::DEFAULT);
         if let Err(e) = self.set_idle_settings(b).await {
             tracing::warn!(

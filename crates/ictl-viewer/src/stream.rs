@@ -48,9 +48,14 @@ pub(super) async fn picture(ctx: Arc<Ctx>, head: &Head, feed: Option<FeedGuard>)
         };
     }
     let video = if head.path == "/video" {
-        match ctx.video().filter(|e| e.label().is_some()) {
-            Some(e) => Some(e),
-            None => return reply(404, "text/plain", "no H.264 encoder"),
+        match ctx.wait_video(Duration::from_secs(5)).await {
+            crate::VideoState::Ready(e) if e.label().is_some() => Some(e),
+            crate::VideoState::Probing => {
+                return reply_with(503, "text/plain", "probing video encoders", &[("Retry-After", "1")]);
+            }
+            crate::VideoState::Ready(_) | crate::VideoState::Unavailable => {
+                return reply(404, "text/plain", "no H.264 encoder");
+            }
         }
     } else {
         None

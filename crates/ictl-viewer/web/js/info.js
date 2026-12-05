@@ -3,6 +3,7 @@ function applyInfo(v) {
   S.login = v.login || null; S.readOnly = S.login?.role === 'view';
   document.documentElement.toggleAttribute('data-readonly', S.readOnly);
   if (S.readOnly) $('#readonly-note').textContent = `${tr('只读登录')}（${S.login.name}）${tr('：能看画面、设备状态和任务，不能操作手机，也不能开始、暂停或确认任务。')}`;
+  const prevVideo = S.video;
   S.video = v.video || null; S.deviceVideo = !!v.device_video;
   S.size = v.width > 0 && v.height > 0 ? { w: v.width, h: v.height } : null;
   frame.toggleAttribute('data-absent', v.state === 'Absent' && !udid && !v.handoff && !v.connection_issue);
@@ -31,7 +32,8 @@ function applyInfo(v) {
       T.warm = 0; V.noDevice = false; V.devRetries = 0; clearTimeout(V.devTimer); V.devTimer = 0;
     }
   }
-  const reconnect = feedId && (retryNative || (retryHost && !(S.deviceVideo && !V.noDevice)) || changed || routeChanged || S.display?.id !== display?.id);
+  const videoUpgraded = !prevVideo && !!S.video && !V.on && !V.off && !(S.deviceVideo && !V.noDevice);
+  const reconnect = feedId && (videoUpgraded || retryNative || (retryHost && !(S.deviceVideo && !V.noDevice)) || changed || routeChanged || S.display?.id !== display?.id);
   S.udid = udid; S.display = display;
   S.link = link; S.links = v.links || []; S.handoff = handoff; S.connectionIssue = v.connection_issue || '';
   if (changed) { renderManual(); syncSend(); }

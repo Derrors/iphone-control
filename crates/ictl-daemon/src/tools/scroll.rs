@@ -56,7 +56,8 @@ impl Daemon {
                 if scrolls > 0 && self.native(g) {
                     if let (Some(t), Some(app_pid)) = (g.session.tunnel.as_mut(), tree.app_pid) {
                         let (overlays, overlays_cutoff) = t.ax_overlays_report(app_pid).await;
-                        if !overlays.is_empty() {
+                        let has_overlay = overlays.iter().any(|e| e.traits & ictl_ax::tree::trait_bit::STATUS_BAR == 0);
+                        if has_overlay {
                             if let Ok(full) = self.tree(g, Duration::ZERO).await {
                                 tree = full;
                             }

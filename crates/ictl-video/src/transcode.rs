@@ -702,6 +702,8 @@ pub async fn serve_subscriber(
     let mut last_seq = snap.seq;
     let mut sent_config_gen: u64 = 0;
     let mut need_key = true;
+    let mut lagged = false;
+    let mut wake_on_catchup = false;
 
     if let Some(cfg) = &snap.config
         && let Some(m) = config_message(&cfg.avcc, cfg.size, cfg.label, &ack_guard.id)
@@ -713,16 +715,56 @@ pub async fn serve_subscriber(
         sent_config_gen = cfg.generation;
         if snap.valid && !snap.frames.is_empty() {
             need_key = false;
+            let replay_deadline = Instant::now() + Duration::from_secs(2);
             for (key, data) in &snap.frames {
                 let m = message(if *key { 1 } else { 2 }, data);
                 let len = m.len();
-                match out_tx.try_send(m) {
-                    Ok(()) => flow.sent(len, Instant::now()),
-                    Err(mpsc::error::TrySendError::Full(_)) => {
+                let mut msg = Some(m);
+                loop {
+                    let now = Instant::now();
+                    if acked.has_changed().unwrap_or(false) {
+                        flow.ack(*acked.borrow_and_update(), now);
+                    }
+                    if flow.behind(now) {
                         need_key = true;
+                        lagged = true;
+                        wake_on_catchup = true;
                         break;
                     }
-                    Err(mpsc::error::TrySendError::Closed(_)) => return,
+                    let Some(rem) = replay_deadline.checked_duration_since(now) else {
+                        need_key = true;
+                        lagged = true;
+                        wake_on_catchup = true;
+                        break;
+                    };
+                    let reserved = tokio::select! {
+                        biased;
+                        r = acked.changed() => {
+                            if r.is_err() {
+                                return;
+                            }
+                            flow.ack(*acked.borrow_and_update(), Instant::now());
+                            continue;
+                        }
+                        p = tokio::time::timeout(rem, out_tx.reserve()) => p,
+                    };
+                    match reserved {
+                        Ok(Ok(permit)) => {
+                            permit.send(msg.take().expect("replay message pending"));
+                            flow.sent(len, Instant::now());
+                            break;
+                        }
+                        Ok(Err(_)) => return,
+                        Err(_) => {
+                            need_key = true;
+                            lagged = true;
+                            wake_on_catchup = true;
+                            break;
+                        }
+                    }
+                }
+                if need_key {
+                    break;
                 }
             }
         }
@@ -731,6 +773,9 @@ pub async fn serve_subscriber(
     if !shared.alive.load(Ordering::Acquire) {
         return;
     }
+
+    let mut recovery_tick = tokio::time::interval(Duration::from_millis(250));
+    recovery_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -756,7 +801,12 @@ pub async fn serve_subscriber(
                         HubEvent::Frame { key, data } => {
                             let now = Instant::now();
                             if need_key {
-                                if !key || flow.behind(now) || out_tx.capacity() < QUEUE {
+                                if !key {
+                                    continue;
+                                }
+                                // Only enforce empty-queue / not-behind gating when recovering from lag; initial
+                                // sync must not drop the first keyframe because `Config` just occupied one slot.
+                                if lagged && (flow.behind(now) || out_tx.capacity() < QUEUE) {
                                     continue;
                                 }
                                 // If the encoder changed config while this tab was lagged, emit the latest config first.
@@ -772,11 +822,12 @@ pub async fn serve_subscriber(
                                     sent_config_gen = cfg.generation;
                                 }
                                 need_key = false;
+                                lagged = false;
+                                wake_on_catchup = false;
                             } else if flow.behind(now) {
                                 need_key = true;
-                                if shared.tx.receiver_count() <= 1 {
-                                    shared.wake_key.notify_one();
-                                }
+                                lagged = true;
+                                wake_on_catchup = true;
                                 continue;
                             }
                             let m = message(if key { 1 } else { 2 }, &data);
@@ -785,9 +836,8 @@ pub async fn serve_subscriber(
                                 Ok(()) => flow.sent(len, now),
                                 Err(mpsc::error::TrySendError::Full(_)) => {
                                     need_key = true;
-                                    if shared.tx.receiver_count() <= 1 {
-                                        shared.wake_key.notify_one();
-                                    }
+                                    lagged = true;
+                                    wake_on_catchup = true;
                                 }
                                 Err(mpsc::error::TrySendError::Closed(_)) => return,
                             }
@@ -799,9 +849,8 @@ pub async fn serve_subscriber(
                         return;
                     }
                     need_key = true;
-                    if shared.tx.receiver_count() <= 1 {
-                        shared.wake_key.notify_one();
-                    }
+                    lagged = true;
+                    wake_on_catchup = true;
                 }
                 Err(broadcast::error::RecvError::Closed) => return,
             },
@@ -809,7 +858,24 @@ pub async fn serve_subscriber(
                 if r.is_err() {
                     return;
                 }
-                flow.ack(*acked.borrow_and_update(), Instant::now());
+                let now = Instant::now();
+                flow.ack(*acked.borrow_and_update(), now);
+                if (lagged || wake_on_catchup) && !flow.behind(now) && out_tx.capacity() == QUEUE {
+                    lagged = false;
+                    if wake_on_catchup && shared.tx.receiver_count() <= 1 {
+                        wake_on_catchup = false;
+                        shared.wake_key.notify_one();
+                    }
+                }
+            }
+            _ = recovery_tick.tick() => {
+                if (lagged || wake_on_catchup) && !flow.behind(Instant::now()) && out_tx.capacity() == QUEUE {
+                    lagged = false;
+                    if wake_on_catchup && shared.tx.receiver_count() <= 1 {
+                        wake_on_catchup = false;
+                        shared.wake_key.notify_one();
+                    }
+                }
             }
         }
     }
@@ -909,5 +975,116 @@ mod tests {
             .await
             .unwrap();
         drop(phone_w2);
+    }
+
+    async fn read_msg(r: &mut tokio::io::DuplexStream) -> Option<(u8, Vec<u8>)> {
+        let mut head = [0u8; 5];
+        if r.read_exact(&mut head).await.is_err() {
+            return None;
+        }
+        let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        let mut payload = vec![0u8; len];
+        r.read_exact(&mut payload).await.ok()?;
+        Some((head[0], payload))
+    }
+
+    fn make_test_shared() -> (Arc<SharedHevc>, broadcast::Sender<(u64, HubEvent)>) {
+        let (tx, _) = broadcast::channel(HUB_BROADCAST);
+        let slots = Slots::new(1);
+        let slot = slots.take().unwrap();
+        let shared = Arc::new(SharedHevc {
+            tx: tx.clone(),
+            gop: Arc::new(Mutex::new(GopBuffer::default())),
+            alive: Arc::new(AtomicBool::new(true)),
+            wake_key: Arc::new(Notify::new()),
+            _slot: slot,
+            _pump: AbortOnDrop(tokio::spawn(std::future::pending())),
+        });
+        (shared, tx)
+    }
+
+    #[tokio::test]
+    async fn serve_subscriber_delivers_first_keyframe_immediately_after_config() {
+        let (shared, tx) = make_test_shared();
+        let rx = tx.subscribe();
+        let snap = shared.gop.lock().unwrap().snapshot();
+        let sub = HevcSubscription { shared: shared.clone(), rx, snap };
+        let acks = Arc::new(Acks::default());
+        let (mut client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let serve_task = tokio::spawn(serve_subscriber(sub, acks, server_side));
+
+        // Emit Config and the first keyframe back-to-back without yielding; the keyframe must NOT be dropped
+        // just because Config momentarily occupies one slot in `out_tx`.
+        let (s1, cfg) = shared.gop.lock().unwrap().record_config(vec![1, 0x42, 0x00, 0x1e], (430, 932), "x264");
+        let (s2, key) = shared.gop.lock().unwrap().record_frame(true, vec![0xaa, 0xbb, 0xcc]);
+        let _ = tx.send((s1, HubEvent::Config(cfg)));
+        let _ = tx.send((s2, HubEvent::Frame { key: true, data: key }));
+
+        let m1 = tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
+        let m2 = tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
+        assert_eq!(m1.0, 0, "first message must be config");
+        assert_eq!(m2, (1, vec![0xaa, 0xbb, 0xcc]), "first keyframe after config must not be dropped");
+
+        shared.alive.store(false, Ordering::Release);
+        let _ = tx.send((s2 + 1, HubEvent::Ended));
+        tokio::time::timeout(Duration::from_secs(2), serve_task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn serve_subscriber_replays_full_gop_larger_than_queue_and_wakes_key_after_catchup() {
+        let (shared, tx) = make_test_shared();
+        {
+            let mut g = shared.gop.lock().unwrap();
+            g.record_config(vec![1, 0x42, 0x00, 0x1e], (430, 932), "x264");
+            g.record_frame(true, vec![0u8; 4]);
+            for i in 1u8..20 {
+                g.record_frame(false, vec![i; 4]);
+            }
+        }
+        let rx = tx.subscribe();
+        let snap = shared.gop.lock().unwrap().snapshot();
+        assert_eq!(snap.frames.len(), 20);
+        assert!(snap.frames.len() > QUEUE);
+        let sub = HevcSubscription { shared: shared.clone(), rx, snap };
+        let acks = Arc::new(Acks::default());
+        let (mut client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let serve_task = tokio::spawn(serve_subscriber(sub, acks, server_side));
+
+        // 1 config + all 20 GOP frames must arrive intact without truncating at `QUEUE = 8`.
+        let cfg_msg = tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
+        assert_eq!(cfg_msg.0, 0);
+        for i in 0u8..20 {
+            let msg = tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
+            assert_eq!(msg.0, if i == 0 { 1 } else { 2 });
+            assert_eq!(msg.1, vec![i; 4]);
+        }
+
+        // Force broadcast lag while the subscriber is alone, then verify `wake_key` fires on catchup and a fresh
+        // keyframe resumes delivery.
+        let wake_wait = shared.wake_key.notified();
+        tokio::pin!(wake_wait);
+        for _ in 0..(HUB_BROADCAST + 4) {
+            let (seq, data) = shared.gop.lock().unwrap().record_frame(false, vec![0x55; 4]);
+            let _ = tx.send((seq, HubEvent::Frame { key: false, data }));
+        }
+        tokio::time::timeout(Duration::from_secs(2), wake_wait).await.expect("sole lagged subscriber must wake key");
+
+        let (seq, key) = shared.gop.lock().unwrap().record_frame(true, vec![0xde, 0xad]);
+        let _ = tx.send((seq, HubEvent::Frame { key: true, data: key }));
+
+        let mut got_resumed = false;
+        while let Ok(Some((kind, payload))) =
+            tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await
+        {
+            if kind == 1 && payload == [0xde, 0xad] {
+                got_resumed = true;
+                break;
+            }
+        }
+        assert!(got_resumed, "subscriber must resume on the woken keyframe");
+
+        shared.alive.store(false, Ordering::Release);
+        let _ = tx.send((seq + 1, HubEvent::Ended));
+        tokio::time::timeout(Duration::from_secs(2), serve_task).await.unwrap().unwrap();
     }
 }

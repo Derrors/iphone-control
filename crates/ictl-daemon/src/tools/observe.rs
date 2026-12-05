@@ -152,8 +152,15 @@ impl Daemon {
         let note = alert_note(&tree);
         // 自己画的加载圈（不是 ActivityIndicator）不在树里，树稳定了页面可能还在加载。
         // 加载中的页面中间是空的：只在这种时候多看一眼画面（约 0.5 秒），平常不多花时间
-        let screen = self.screen(g).await?;
-        let msg = if settled && middle_is_empty(&tree, screen.height) { msg + &self.motion_note(g).await } else { msg };
+        let msg = if settled {
+            let height = match tree.screen {
+                Some(s) => s.height,
+                None => self.screen(g).await?.height,
+            };
+            if middle_is_empty(&tree, height) { msg + &self.motion_note(g).await } else { msg }
+        } else {
+            msg
+        };
         let change = self.change_note(g, Some(&tree)).await;
         g.dev.seen.saw_tree(&tree);
         // 紧接着的 then=elements 直接用这棵树
@@ -179,8 +186,15 @@ impl Daemon {
             let change = self.change_note(g, None).await;
             return Ok(msg + &change + &note);
         }
-        let screen = self.screen(g).await?;
-        let msg = if settled && middle_is_empty(&tree, screen.height) { msg + &self.motion_note(g).await } else { msg };
+        let msg = if settled {
+            let height = match tree.screen {
+                Some(s) => s.height,
+                None => self.screen(g).await?.height,
+            };
+            if middle_is_empty(&tree, height) { msg + &self.motion_note(g).await } else { msg }
+        } else {
+            msg
+        };
         let change = self.change_note(g, Some(&tree)).await;
         g.dev.seen.saw_tree(&tree);
         g.cache.elements = Some((Instant::now(), tree));

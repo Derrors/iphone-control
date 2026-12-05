@@ -147,7 +147,7 @@ function renderStatusPanel() {
     const duplicate = list.some(other => other.udid !== item.udid && deviceOptionLabel(other) === deviceOptionLabel(item));
     const elsewhere = item.elsewhere?.label || '';
     const sub = [model && model !== title && model, osVersion(item), linkLabel(null, item.links), elsewhere, duplicate && item.udid].filter(Boolean).join(' · ');
-    return `<li><button type="button" class="nav-device" data-device="${esc(item.udid)}" aria-current="${active}" ${elsewhere || S.noSwitch || S.devicesFixed || guarded() || S.switching ? 'disabled' : ''}>
+    return `<li><button type="button" class="nav-device" data-device="${esc(item.udid)}"${elsewhere ? ' data-elsewhere="1"' : ''} aria-current="${active}" ${elsewhere || S.noSwitch || S.devicesFixed || guarded() || S.switching ? 'disabled' : ''}>
       ${icon(item.family === 'ipad' ? 'tablet' : 'phone')}<span class="nav-device-copy"><span class="device-name">${esc(title)}</span>${sub ? `<span class="device-sub">${esc(sub)}</span>` : ''}</span></button></li>`;
   });
   const empty = S.mode === 'detecting' ? tr('正在查找…') : S.devicesErr ? tr('不可用') : tr('没有设备');

@@ -43,8 +43,11 @@ const RETRY_MAX: Duration = Duration::from_secs(30);
 const ATTACH: Duration = Duration::from_secs(10);
 /// Upper bound on sending a `Polo` reply so a half-open Wi-Fi socket cannot wedge the heartbeat task
 const POLO_TIMEOUT: Duration = Duration::from_secs(5);
-/// RFC 8305 §5 Connection Attempt Delay between staggered Happy Eyeballs candidates
-const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+/// Stagger delay between Happy Eyeballs candidates: each probe performs TCP + paired Lockdown TLS +
+/// `StartService(heartbeat)` + Heartbeat TLS + the first Marco/Polo (~300-800 ms on healthy Wi-Fi), so waiting 1.2 s
+/// avoids spawning a redundant concurrent heartbeat on healthy dual-stack phones while still beating a 10 s blackhole
+/// by ~8x (and fast failures like ECONNREFUSED kick off the next candidate immediately).
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(1200);
 /// Cap concurrent probes per target so a spoofed mDNS burst with many IPs cannot spawn unbounded handshakes
 const MAX_CONCURRENT_ATTEMPTS: usize = 4;
 /// The phone's first heartbeat interval before it says one (it says 10 s)
@@ -134,9 +137,10 @@ impl Drop for DiscoveryInner {
                 if let Some(task) = t.task.take() {
                     task.abort();
                 }
-                t.attached = None;
-                t.trying = None;
             }
+            // Clear targets so an in-flight probe/heartbeat that was waiting for the lock cannot write back
+            // `t.attached` or invoke `on_change` after shutdown.
+            targets.clear();
         }
         let _ = self.mdns.shutdown();
     }
@@ -277,12 +281,13 @@ impl Shared {
             t.reread_pairing = true;
             t.retry_at = None;
             t.failures = 0;
-            // If a probe round is currently in flight (not yet attached), abort it so the fresh pairing record is
-            // picked up immediately instead of waiting for stale candidates to time out.
+            // If a probe round is currently in flight (not yet attached), abort it AND clear `last_id` so the
+            // cancelled probe cannot race into `attached()` with its stale `round_id` and leave a permanent ghost.
             if t.attached.is_none()
                 && let Some(task) = t.task.take()
             {
                 task.abort();
+                t.last_id = None;
                 t.trying = None;
             }
         }
@@ -1267,5 +1272,32 @@ mod tests {
         assert!(!b.owns(&ep));
         assert_eq!(a.endpoints(), vec![ep]);
         assert!(b.endpoints().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refresh_clears_last_id_so_cancelled_probe_cannot_leave_ghost_endpoint() {
+        let changes = Arc::new(AtomicU32::new(0));
+        let counter = changes.clone();
+        let shared = Shared::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        shared.set_targets(["00008130-AAAA"]);
+        let ep = Endpoint {
+            udid: "00008130-AAAA".into(),
+            device_id: FIRST_ID,
+            link: Link::Wifi,
+            network_address: Some("192.168.10.31:0".parse().unwrap()),
+        };
+        {
+            let mut targets = shared.lock_targets();
+            let t = targets.get_mut("00008130-AAAA").unwrap();
+            t.last_id = Some(FIRST_ID);
+            t.task = Some(tokio::spawn(std::future::pending::<()>()).abort_handle());
+        }
+        shared.refresh("00008130-AAAA");
+        // Stale cancelled probe racing into attached() must be ignored
+        shared.attached(&ep);
+        assert!(shared.endpoints().is_empty());
+        assert_eq!(changes.load(Ordering::SeqCst), 0);
     }
 }

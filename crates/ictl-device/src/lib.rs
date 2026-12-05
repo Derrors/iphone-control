@@ -543,28 +543,21 @@ impl Device {
             Link::Usb => LockdownClient::connect(&*self.provider).await?,
         };
         // Read the entire root lockdown dictionary in one RPC instead of three sequential keyed queries.
+        let mut info = DeviceInfo { udid: self.udid.clone(), ..Default::default() };
         match lockdown.get_value(None, None).await {
             Ok(plist::Value::Dictionary(dict)) => {
-                let info = device_info_from_dict(&self.udid, &dict);
-                if !info.name.is_empty() || !info.product_type.is_empty() || !info.product_version.is_empty() {
+                info = device_info_from_dict(&self.udid, &dict);
+                if !info.name.is_empty() && !info.product_type.is_empty() && !info.product_version.is_empty() {
                     return Ok(info);
                 }
-                tracing::debug!("lockdown root get_value omitted identity keys, falling back to keyed queries");
+                tracing::debug!("lockdown root get_value omitted some identity keys, querying missing fields");
             }
             Ok(other) => {
                 tracing::debug!(
                     "lockdown root get_value returned non-dictionary ({other:?}), falling back to keyed queries"
                 );
             }
-            Err(e)
-                if matches!(
-                    e,
-                    IdeviceError::Socket(_)
-                        | IdeviceError::DeviceIdentityVerification
-                        | IdeviceError::PasswordProtected
-                        | IdeviceError::DeviceLocked
-                ) =>
-            {
+            Err(e) if matches!(e, IdeviceError::Socket(_) | IdeviceError::DeviceIdentityVerification) => {
                 return Err(e.into());
             }
             Err(e) => {
@@ -583,12 +576,16 @@ impl Device {
                 }
             }
         };
-        Ok(DeviceInfo {
-            udid: self.udid.clone(),
-            name: get("DeviceName").await,
-            product_type: get("ProductType").await,
-            product_version: get("ProductVersion").await,
-        })
+        if info.name.is_empty() {
+            info.name = get("DeviceName").await;
+        }
+        if info.product_type.is_empty() {
+            info.product_type = get("ProductType").await;
+        }
+        if info.product_version.is_empty() {
+            info.product_version = get("ProductVersion").await;
+        }
+        Ok(info)
     }
 
     /// 手机上装着的全部描述文件（.mobileprovision 原始内容，经 misagent 读）。装 App 时随包带的描述文件会留在这里，

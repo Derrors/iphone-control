@@ -192,12 +192,17 @@ pub async fn ensure_cache(dir: &Path, base_url: &str, files: &[&str]) -> Result<
     Ok(dir.to_owned())
 }
 
-/// Writes the body of `resp` to `to`, piece by piece, flushing and syncing before rename
+/// Writes the body of `resp` to `to`, piece by piece, rejecting empty bodies and syncing before rename.
 async fn save_body(mut resp: reqwest::Response, to: &Path, name: &str) -> Result<()> {
     use tokio::io::AsyncWriteExt;
     let mut f = tokio::fs::File::create(to).await?;
+    let mut written: u64 = 0;
     while let Some(piece) = resp.chunk().await.map_err(|e| DeviceError::Download(format!("{name}: {e}")))? {
         f.write_all(&piece).await?;
+        written += piece.len() as u64;
+    }
+    if written == 0 {
+        return Err(DeviceError::Download(format!("{name}: empty response body")));
     }
     f.flush().await?;
     f.sync_all().await?;

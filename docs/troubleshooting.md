@@ -57,7 +57,7 @@ iOS 27 and later are controlled natively by default, which needs only pairing, D
 
 ## The phone shows a "paired computer" icon and won't auto-lock
 
-The HID fallback keeps a screen-mirroring session open while it is in use (the Dynamic Island shows a computer icon), and so do taps, swipes and buttons under native control on iOS 27 and later, which go through HID; the control page showing the phone's own video uses the same session. It closes after 30 seconds of inactivity. If the icon stays, restart the daemon; stopping it closes the session.
+The HID fallback keeps a screen-mirroring session open while it is in use (the Dynamic Island shows a computer icon), and so do taps, swipes and buttons under native control on iOS 27 and later, which go through HID; the control page showing the phone's own video uses the same session. It closes after 120 seconds of inactivity by default (configurable via `IPHONE_CONTROL_HID_IDLE_SECS`). If the icon stays, restart the daemon; stopping it closes the session.
 
 ## macOS
 

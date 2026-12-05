@@ -182,17 +182,18 @@
 
 - **显式开启**：默认仅监听 `127.0.0.1`；指定 `--lan`（或 `IPHONE_CONTROL_VIEWER_LAN=1`）才监听所有 IPv4 网卡。
 - **来源地址白名单**：仅接受回环、私网（`10/8`、`172.16/12`、`192.168/16`）、链路本地（`169.254/16`）与 CGNAT（`100.64/10`，Tailscale）来源连接，公网直连直接断开。
-- **反 DNS Rebinding 与 CSRF**：`Host` 仅放行回环名、主机名 / `.local`、启动时本机 IPv4 及 `--lan-host` 白名单；带 Cookie 的写操作强制校验 `Origin` 属于本控制台自身；只读接口检查 `Sec-Fetch-Site`。
+- **反 DNS Rebinding 与 CSRF**：`Host` 仅放行回环名、主机名 / `.local`、动态刷新的本机网卡 IPv4（15 秒 TTL + 未命中时 2 秒限频刷新，DHCP 续租换址不会永久 403）及 `--lan-host` 白名单；带 Cookie 的写操作强制校验 `Origin` 属于本控制台自身；只读接口检查 `Sec-Fetch-Site`。
 
 ### 7.3 HTTPS 与同端口分流
 
 - **按首字节分流**：同一端口窥视连接首字节，`0x16`（TLS ClientHello）走 `tokio-rustls`（握手限时 10 秒），其余走明文 HTTP。本机回环明文照常服务；局域网明文返回 `307` 重定向至 `https://<合法 Host>:<端口><路径>`（不用 308 以免切换 `--tls off` 后被浏览器缓存锁死）。
 - **默认策略**：`--tls auto` 在启用 `--lan` 或提供自定义证书时自动开启 HTTPS（使局域网浏览器处于安全上下文，从而启用 WebCodecs HEVC / H.264 画面并加密令牌）；也可设 `--tls on|off`。
 - **证书管理**：支持用户自定义 PEM（`--tls-cert` / `--tls-key`，如 `mkcert`、`tailscale cert`），默认自动生成 ECDSA P-256 自签证书（800 天，存 `viewer-tls/`，私钥 `0600`），SAN 覆盖回环、主机名、`.local`、本机 IP 与 `--lan-host`，启动与 `service status` 均打印 SHA-256 指纹供首次核对；本机新增 IP 或剩余不足 30 天时自动轮换（序列号取时间戳防 Firefox 冲突）。
+- **实时状态推送（`/api/events`）**：控制台页面通过 `GET /api/events` SSE 长连接接收守护进程快照、设备切换、任务列表与编码器就绪状态更新，取代旧版定时轮询；启动后台编码器探测完成后经该推送通知页面自动从 MJPEG 升回 H.264。
 
 ### 7.4 HTTP MCP（`/mcp`）
 
-- **协议与传输**：在控制台同端口提供 Streamable HTTP（基于 `rmcp`），工具集与 stdio `iphone-control mcp` 共享同一个 `McpServer`，无任何功能差异（[D10](decisions.md#d10与-toolkit-工具接口一致)）。底层由 `hyper` 解析请求与分块输出 SSE，POST 支持 `Content-Length` 与 `Transfer-Encoding: chunked`（上限 **1 MiB**，同时携带两者或重复 `Content-Length` 拒绝以防走私）。
+- **协议与传输**：在控制台同端口提供 Streamable HTTP（基于 `rmcp`，`http_service` 配置 **6 小时**会话保活），工具集与 stdio `iphone-control mcp` 共享同一个 `McpServer`，无任何功能差异（[D10](decisions.md#d10与-toolkit-工具接口一致)）。底层由 `hyper` 解析请求与分块输出 SSE，POST 支持 `Content-Length` 与 `Transfer-Encoding: chunked`（上限 **1 MiB**，同时携带两者或重复 `Content-Length` 拒绝以防走私）。
 - **按请求绑定任务**：HTTP 单进程服务多客户端，因此通过请求头 `Iphone-Control-Task-Token` 按请求绑定任务（`protocol::as_task` / `in_task`），带口令即自动暴露 `iphone_confirm` 并记录步骤。
 - **开关**：`--mcp on|off`（`IPHONE_CONTROL_VIEWER_MCP`，默认开启）。
 
@@ -218,5 +219,5 @@
 
 ### 7.7 远端 stdio 转接与 `task --url`
 
-- **`iphone-control mcp --url <控制台> [--ca <PEM>]`**：在 JSON-RPC 层将本地 stdio 桥接到远端 `/mcp`（Streamable HTTP），独立管理 `Mcp-Session-Id` 与协议版本；普通请求并发转发，通知与服务端回复有序发送，HTTP 故障转回标准 JSON-RPC 错误避免客户端挂死，stdin 关闭时发送 `DELETE` 清理会话。有 `IPHONE_CONTROL_TASK_TOKEN` 时仅携带任务口令，否则携带 `IPHONE_CONTROL_VIEWER_TOKEN`。
+- **`iphone-control mcp --url <控制台> [--ca <PEM>]`**：在 JSON-RPC 层将本地 stdio 桥接到远端 `/mcp`（Streamable HTTP），独立管理 `Mcp-Session-Id` 与协议版本；普通请求并发转发，通知与服务端回复有序发送，HTTP 故障转回标准 JSON-RPC 错误避免客户端挂死，遇远端会话过期或控制台重启返回 HTTP `404` 时自动单飞重新握手并重放当前请求（不重放非幂等已发送动作），stdin 关闭时发送 `DELETE` 清理会话。有 `IPHONE_CONTROL_TASK_TOKEN` 时仅携带任务口令，否则携带 `IPHONE_CONTROL_VIEWER_TOKEN`。
 - **`task … --url`**：`--url` 与 `--ca` 作用于所有 `task` 子命令（自动回退读取 `IPHONE_CONTROL_URL` / `IPHONE_CONTROL_CA`），使远程控制与事件订阅体验与本机保持一致。

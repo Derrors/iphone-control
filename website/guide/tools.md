@@ -47,8 +47,8 @@ MCP 服务提供 18 个工具，开启[开发者工具](#开发者工具-显式�
 
 | 工具 | 作用 |
 |---|---|
-| `iphone_list_devices` | 列出 USB 上接着的 iPhone/iPad：名字、型号、iOS 版本、UDID，标出正在控制哪台、有没有设自动解锁密码 |
-| `iphone_select_device` | 改为控制另一台（UDID 或设备名），重启后还记得；`auto` 改回自动选。切过去后，原生控制几秒就绪，WDA 要 10~60 秒。设了 `IPHONE_UDID` 时不能切换 |
+| `iphone_list_devices` | 列出经 USB 或 Wi-Fi 连接的 iPhone/iPad：名字、型号、iOS 版本、UDID，标出正在控制哪台、有没有设自动解锁密码；`links: true` 时附带各设备连接线路 |
+| `iphone_select_device` | 改为控制另一台（UDID 或设备名；已配对或历史已知的离线设备也可按 UDID 预选，上线后自动接管），重启后还记得；`auto` 改回自动选。切过去后，原生控制几秒就绪，WDA 要 10~60 秒。设了 `IPHONE_UDID` 时不能切换 |
 
 详见[多台设备](./multi-device)。
 

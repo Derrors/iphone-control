@@ -55,15 +55,15 @@ impl Drop for Viewer {
         // after `Daemon::shutdown`
         tokio::task::spawn_local(async move {
             let mut g = d.inner.lock().await;
-            g.screen_viewers = g.screen_viewers.saturating_sub(1);
+            g.session.screen_viewers = g.session.screen_viewers.saturating_sub(1);
             if low {
-                g.low_bandwidth_viewers = g.low_bandwidth_viewers.saturating_sub(1);
+                g.session.low_bandwidth_viewers = g.session.low_bandwidth_viewers.saturating_sub(1);
                 // the last page in low-bandwidth mode is gone: the others get the full rate (their connections wait
                 // for the new stream, see the module docs)
                 let full = video_bitrate(&g);
-                if g.low_bandwidth_viewers == 0
-                    && g.screen_viewers > 0
-                    && g.tunnel.as_mut().and_then(Tunnel::open_hid).is_some_and(|h| h.max_bitrate() < full)
+                if g.session.low_bandwidth_viewers == 0
+                    && g.session.screen_viewers > 0
+                    && g.session.tunnel.as_mut().and_then(Tunnel::open_hid).is_some_and(|h| h.max_bitrate() < full)
                 {
                     close_hid(&mut g).await;
                     tracing::info!(
@@ -76,7 +76,7 @@ impl Drop for Viewer {
                 }
             }
             // the idle countdown starts now
-            g.hid_used = Some(Instant::now());
+            g.session.hid_used = Some(Instant::now());
         });
     }
 }
@@ -289,11 +289,11 @@ impl Daemon {
             } => g,
             () = page_gone(reader) => return None,
         };
-        if g.connected_at != attachment {
+        if g.conn.connected_at != attachment {
             return None;
         }
         let feed = self.open_feed(&mut g, expect_udid, low_bandwidth).await.ok()?;
-        g.hid_used = Some(Instant::now());
+        g.session.hid_used = Some(Instant::now());
         let frames = feed.subscribe()?;
         Some((feed, frames))
     }
@@ -312,12 +312,12 @@ impl Daemon {
         }
         let g = &mut *g;
         let feed = self.open_feed(g, expect_udid, low_bandwidth).await?;
-        g.screen_viewers += 1;
+        g.session.screen_viewers += 1;
         if low_bandwidth {
-            g.low_bandwidth_viewers += 1;
+            g.session.low_bandwidth_viewers += 1;
         }
-        g.hid_used = Some(Instant::now());
-        Ok((feed, Viewer(self.clone(), low_bandwidth), g.connected_at))
+        g.session.hid_used = Some(Instant::now());
+        Ok((feed, Viewer(self.clone(), low_bandwidth), g.conn.connected_at))
     }
 
     /// [`Self::screen_feed`] without counting the page
@@ -332,18 +332,22 @@ impl Daemon {
         if g.waiting() {
             return Err(ictl_l10n::tr!("正在切换连接", "Switching connections").into());
         }
-        let udid =
-            g.device.as_ref().map(|d| d.udid.clone()).ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let udid = g
+            .conn
+            .device
+            .as_ref()
+            .map(|d| d.udid.clone())
+            .ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         if expect_udid.is_some_and(|u| !u.eq_ignore_ascii_case(&udid)) {
             return Err(ictl_l10n::tr!("正在控制的设备变了", "The controlled device changed").into());
         }
-        if !hid_supported(g.info.as_ref()) {
+        if !hid_supported(g.conn.info.as_ref()) {
             return Err(
                 ictl_l10n::tr!("屏幕媒体流要 iOS 27 及以上", "The screen media stream needs iOS 27 or later").into()
             );
         }
         let rate = if low_bandwidth { ictl_device::LOW_BANDWIDTH_BITRATE } else { video_bitrate(g) };
-        if g.tunnel.as_mut().and_then(Tunnel::open_hid).is_some_and(|h| h.max_bitrate() != rate) {
+        if g.session.tunnel.as_mut().and_then(Tunnel::open_hid).is_some_and(|h| h.max_bitrate() != rate) {
             close_hid(g).await;
             tracing::info!(
                 "{}",
@@ -371,7 +375,7 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{DisplayGeometry, tests::test_daemon};
+    use crate::core::tests::test_daemon;
     use ictl_device::{Rotation, ScreenSize};
 
     /// One sampler however many pages watch; it stops once none does, and the next page starts it again
@@ -424,7 +428,10 @@ mod tests {
         let (d, dir) = test_daemon("stream-stale-rotation");
         let mut g = d.inner.lock().await;
         let rotation = Rotation::UpsideDown;
-        DisplayGeometry::update(&mut g.dev.display, Some((ScreenSize { width: 393., height: 852. }, rotation)));
+        crate::core::update_display_geometry(
+            &mut g.dev.display,
+            Some((ScreenSize { width: 393., height: 852. }, rotation)),
+        );
         g.dev.display_verified_at = Some(Instant::now());
         g.dev.last_rotation = Some((Instant::now(), rotation));
         g.dev.touch_rotation = Some(rotation);

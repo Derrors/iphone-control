@@ -9,10 +9,9 @@
 //! It is a hint for others to show (`devices` lists a device another instance controls by it, without reading the
 //! device): it may be half written or out of date.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -148,28 +147,19 @@ pub fn try_claim(dir: &Path, udid: &str, holder: Holder) -> io::Result<Claim> {
     let p = path(dir, udid)?;
     ensure_dir(dir)?;
     // std opens with O_CLOEXEC: a child the daemon starts doesn't keep the lease after it ends
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&p)?;
+    let file = ictl_fs::open_lock_file(&p, 0o600)?;
     // a few tries a few milliseconds apart: [`holder`] takes a shared lock for an instant on a lease no one holds
     for tries_left in (0..3).rev() {
-        // SAFETY: a valid descriptor, owned by `file` for as long as the lease is held
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            break;
+        match ictl_fs::try_flock_nonblocking(&file, true) {
+            Ok(()) => break,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if tries_left == 0 {
+                    return Ok(Claim::Held(read_hint(&file)));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
         }
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::WouldBlock {
-            return Err(e);
-        }
-        if tries_left == 0 {
-            return Ok(Claim::Held(read_hint(&file)));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
     }
     write_hint(&file, &holder)?;
     Ok(Claim::Got(Lease { file: std::sync::Arc::new(file), udid: udid.to_owned(), described: holder }))
@@ -180,8 +170,7 @@ pub fn try_claim(dir: &Path, udid: &str, holder: Holder) -> io::Result<Claim> {
 pub fn holder(dir: &Path, udid: &str) -> Option<Holder> {
     let file = File::open(path(dir, udid).ok()?).ok()?;
     // held: a shared lock can't be taken while an exclusive one is
-    // SAFETY: a valid descriptor, owned by `file`
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+    if ictl_fs::try_flock_nonblocking(&file, false).is_ok() {
         return None;
     }
     read_hint(&file)

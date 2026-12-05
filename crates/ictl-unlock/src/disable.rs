@@ -24,10 +24,7 @@
 //! Files and directories are written as [`crate::durable`] describes: each change is on disk, names included, before
 //! the next step.
 
-use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::durable::{self, remove};
@@ -203,21 +200,10 @@ impl DisableStore {
         Ok(true)
     }
 
-    fn lock(&self) -> io::Result<File> {
+    fn lock(&self) -> io::Result<ictl_fs::FileLock> {
         durable::create_dir_all(&self.dir)?;
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(self.dir.join(LOCK))?;
         // short sections only (a few small writes), so waiting for it is fine
-        // SAFETY: a valid descriptor, owned by `f` for as long as the lock is used
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(f)
+        ictl_fs::FileLock::lock_exclusive(&self.dir.join(LOCK))
     }
 
     /// The devices with a record of their own (file names)
@@ -570,9 +556,9 @@ mod tests {
     #[test]
     fn the_first_record_keeps_the_directories_it_made() {
         let (s, root) = store();
-        crate::durable::tests::synced();
+        ictl_fs::take_synced_dirs();
         s.device(A).disable("wrong").unwrap();
-        let synced = crate::durable::tests::synced();
+        let synced = ictl_fs::take_synced_dirs();
         let at = |p: &Path| {
             synced.iter().position(|q| q == p).unwrap_or_else(|| panic!("{} not synced: {synced:?}", p.display()))
         };

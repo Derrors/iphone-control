@@ -141,19 +141,7 @@ pub fn env(k: &str) -> Option<String> {
     crate::protocol::env::get(k)
 }
 
-/// Where to look for ffmpeg (the viewer's H.264 picture; on macOS only the fallback for the native VideoToolbox
-/// encoder), in order: `ICTL_FFMPEG`, else `ffmpeg` on `PATH` and, on macOS, Homebrew's places (a launchd service
-/// doesn't have them on its `PATH`)
-pub fn ffmpeg_paths() -> Vec<PathBuf> {
-    if let Some(p) = env(crate::protocol::env::FFMPEG) {
-        return vec![PathBuf::from(p)];
-    }
-    let mut v = vec![PathBuf::from("ffmpeg")];
-    if cfg!(target_os = "macos") {
-        v.extend(["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].map(PathBuf::from));
-    }
-    v
-}
+pub use crate::protocol::ffmpeg_paths;
 
 fn wda_unsigned_cache(data_dir: &Path) -> PathBuf {
     data_dir.join("wda/WDA-unsigned.ipa")
@@ -211,24 +199,14 @@ impl Config {
             (Some(width), Some(height)) => Some(ScreenSize { width, height }),
             _ => None,
         };
-        let instance = env(crate::protocol::env::INSTANCE).filter(|n| crate::instance::valid_name(n));
-        let (anchor, registry) = host_registry();
-        // a named instance's data directory is `<root>/instances/<name>`: the root is the anchor's, or that
-        let root = match (&instance, &anchor) {
-            (None, _) => data_dir.to_owned(),
-            (Some(_), Some(a)) => a.root.clone(),
-            (Some(_), None) => data_dir.parent().and_then(Path::parent).unwrap_or(data_dir).to_owned(),
-        };
+        let (anchor, default_registry) = host_registry();
+        let layout = crate::instance::resolve_layout_with_anchor(data_dir, anchor.as_ref(), default_registry);
         Self {
             data_dir: data_dir.to_owned(),
-            root,
-            instance_id: if instance.is_some() {
-                env(crate::protocol::env::INSTANCE_ID).unwrap_or_default()
-            } else {
-                crate::instance::DEFAULT_ID.into()
-            },
-            instance,
-            registry,
+            root: layout.root,
+            instance_id: layout.instance_id,
+            instance: layout.instance,
+            registry: layout.registry,
             // 实际值由命令行给（--socket / ICTL_SOCKET，见 apps/iphone-control）
             socket: crate::protocol::default_socket(),
             udid: env(crate::protocol::env::UDID),
@@ -404,7 +382,7 @@ impl Config {
     pub fn ensure_passcodes_dir(&self) -> std::io::Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         let dir = self.passcodes_dir();
-        ictl_unlock::durable::create_dir_all_from(&self.root, &dir)?;
+        ictl_fs::create_dir_all_from(&self.root, &dir)?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         Ok(dir)
     }
@@ -418,8 +396,8 @@ impl Config {
         let _lock = self.passcodes_lock()?;
         let dir = self.ensure_passcodes_dir()?;
         let name = passcode_name(udid);
-        ictl_unlock::durable::remove_temps(&dir, &name)?;
-        ictl_unlock::durable::write_atomic(&dir, &name, code.as_bytes(), 0o600)
+        ictl_fs::remove_temps(&dir, &name)?;
+        ictl_fs::write_atomic(&dir, &name, code.as_bytes(), 0o600)
     }
     /// `passcode clear --device`: `udid`'s passcode gone, with any copy of it a crash left while it was being written
     /// The old passcode set aside for it by an adoption cut short goes first: removed after the passcode, a crash in
@@ -428,9 +406,9 @@ impl Config {
         let _lock = self.passcodes_lock()?;
         let dir = self.passcodes_dir();
         let name = passcode_name(udid);
-        ictl_unlock::durable::remove(&dir, &format!("{LEGACY_STAGED}{name}"))?;
-        ictl_unlock::durable::remove_temps(&dir, &name)?;
-        ictl_unlock::durable::remove(&dir, &name)?;
+        ictl_fs::remove(&dir, &format!("{LEGACY_STAGED}{name}"))?;
+        ictl_fs::remove_temps(&dir, &name)?;
+        ictl_fs::remove(&dir, &name)?;
         // the device that held up an older version's flag may have been this one. Not retiring it is the safe way
         // to fail: the passcode is cleared all the same
         let _ = self.retire_legacy_locked();
@@ -477,9 +455,9 @@ impl Config {
         }
         let legacy = self.legacy_passcode_file();
         let secrets = legacy.parent().unwrap_or(Path::new("."));
-        ictl_unlock::durable::remove(secrets, "passcode")?;
+        ictl_fs::remove(secrets, "passcode")?;
         if secrets.is_dir() {
-            ictl_unlock::durable::sync_dir(secrets)?;
+            ictl_fs::sync_dir(secrets)?;
         }
         // no passcode left: no device is unlocked automatically, so an older version's flag has nothing to guard
         let _ = self.retire_legacy_locked();
@@ -531,8 +509,8 @@ impl Config {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
                 Err(e) => return Err(e),
             }
-            ictl_unlock::durable::sync_dir(&dir)?;
-            ictl_unlock::durable::sync_dir(legacy.parent().unwrap_or(Path::new(".")))?;
+            ictl_fs::sync_dir(&dir)?;
+            ictl_fs::sync_dir(legacy.parent().unwrap_or(Path::new(".")))?;
         }
         // an older version may have left it readable by others: private before it becomes this device's passcode
         {
@@ -547,27 +525,14 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
             Err(e) => return Err(e),
         };
-        ictl_unlock::durable::sync_dir(&dir)?;
-        ictl_unlock::durable::remove(&dir, &mine)?;
+        ictl_fs::sync_dir(&dir)?;
+        ictl_fs::remove(&dir, &mine)?;
         Ok(given)
     }
     fn passcodes_lock(&self) -> std::io::Result<std::fs::File> {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
         let secrets = self.root.join("secrets");
-        ictl_unlock::durable::create_dir_all_from(&self.root, &secrets)?;
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(secrets.join("passcodes.lock"))?;
-        // SAFETY: a valid descriptor, owned by `f` for as long as the lock is used
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(f)
+        ictl_fs::create_dir_all_from(&self.root, &secrets)?;
+        Ok(ictl_fs::FileLock::lock_exclusive(&secrets.join("passcodes.lock"))?.into_file())
     }
     /// The single flag 0.3.2 and earlier kept for all devices; still written, as the shadow of
     /// [`Self::unlock_disabled`], so a downgraded daemon keeps every device disabled
@@ -600,9 +565,9 @@ impl Config {
         // records, their shadow); a directory above them made by a plain call could be lost with a power cut,
         // taking them along ([`ictl_unlock::durable`])
         if self.root != self.data_dir {
-            ictl_unlock::durable::create_tree(&self.root, &["secrets", "logs"])?;
+            ictl_fs::create_tree(&self.root, &["secrets", "logs"])?;
         }
-        ictl_unlock::durable::create_tree(&self.data_dir, &["secrets", "logs"])?;
+        ictl_fs::create_tree(&self.data_dir, &["secrets", "logs"])?;
         for d in ["wda", "ddi"] {
             std::fs::create_dir_all(self.data_dir.join(d))?;
         }

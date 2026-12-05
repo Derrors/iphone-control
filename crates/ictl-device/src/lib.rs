@@ -19,7 +19,6 @@ mod endpoint;
 pub mod hid;
 mod kept;
 mod media;
-mod models;
 mod pasteboard;
 mod watch;
 
@@ -194,21 +193,7 @@ pub struct UsbDevice {
     pub device_id: u32,
 }
 
-/// 设备基本信息（lockdown 不开会话就能读）
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-pub struct DeviceInfo {
-    pub udid: String,
-    pub name: String,
-    pub product_type: String,
-    pub product_version: String,
-}
-
-impl DeviceInfo {
-    /// iOS 主版本号，读不出返回 0
-    pub fn major_version(&self) -> u32 {
-        self.product_version.split('.').next().and_then(|s| s.parse().ok()).unwrap_or(0)
-    }
-}
+pub use ictl_protocol::{DeviceInfo, models};
 
 /// usbmuxd 地址：环境变量 `USBMUXD_SOCKET_ADDRESS` 优先，否则默认 `/var/run/usbmuxd`
 pub fn usbmuxd_addr() -> UsbmuxdAddr {

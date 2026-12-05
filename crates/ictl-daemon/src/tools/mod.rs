@@ -23,7 +23,7 @@ use ictl_wda::client::SPRINGBOARD;
 use ictl_wda::http::DeviceTransport;
 use ictl_wda::{Launch, WdaClient, WdaError};
 
-use crate::core::{Daemon, Inner, Route, hid_supported, wda_down, wda_unavailable};
+use crate::core::{Daemon, Inner, PersistedIo, Route, hid_supported, wda_down, wda_unavailable};
 use crate::error::Error;
 use crate::imaging::{self, fmt_g};
 use crate::notify::Event;
@@ -96,7 +96,7 @@ pub(super) fn describe_selector(text: &str, sel: &crate::protocol::ElementSelect
 impl Daemon {
     /// 配置了密码就在锁屏时自动解锁；没配置而手机锁着则报错（与 toolkit 一致）
     pub(crate) async fn ensure_unlocked(&self, g: &mut Inner) -> crate::error::Result<()> {
-        let cfg = self.unlock_cfg(g.device.as_ref().map(|d| d.udid.as_str()));
+        let cfg = self.unlock_cfg(g.conn.device.as_ref().map(|d| d.udid.as_str()));
         let t0 = Instant::now();
         if let Some(left) = g.dev.last_lock.and_then(|t| LOCK_SETTLE.checked_sub(t.elapsed())) {
             tokio::time::sleep(left).await;
@@ -112,8 +112,8 @@ impl Daemon {
                 let took = t0.elapsed();
                 // the answer says so (`dispatch`), and the event log: the action took seconds longer than usual
                 g.dev.unlocked = Some(took);
-                g.elements_cache = None;
-                g.screenshot_cache = None;
+                g.cache.elements = None;
+                g.cache.screenshot = None;
                 g.dev.sparse_pid = None;
                 self.log.log(&ictl_l10n::log_trf!(
                     "已自动解锁(用时 {:.1} 秒)",
@@ -144,14 +144,14 @@ impl Daemon {
         }
         // 原生控制每次读界面都记下尺寸（[`Self::ax_read`]）：按现在的方向给
         if self.native(g)
-            && let Some(s) = g.persisted.screen_for(g.device.as_ref().map(|d| d.udid.as_str()))
+            && let Some(s) = g.persisted.screen_size_for(g.conn.device.as_ref().map(|d| d.udid.as_str()))
         {
             let landscape = g.dev.last_rotation.is_some_and(|(_, r)| r.is_landscape());
             return Ok(if landscape { ScreenSize { width: s.height, height: s.width } } else { s });
         }
         // 这台设备记下的尺寸（别的设备的不用；旧版本没记是哪台，照用）
         g.persisted
-            .screen_for(g.device.as_ref().map(|d| d.udid.as_str()))
+            .screen_size_for(g.conn.device.as_ref().map(|d| d.udid.as_str()))
             .or(self.cfg.screen_fallback)
             .ok_or_else(|| ictl_l10n::tr!("WDA 不可用,也不知道屏幕尺寸;等 WDA 起来一次,或在 ~/.config/iphone-control/env 里设 SCREEN_W/SCREEN_H", "WDA is unavailable and the screen size is unknown; wait for WDA to start once, or set SCREEN_W/SCREEN_H in ~/.config/iphone-control/env").into())
     }
@@ -161,8 +161,8 @@ impl Daemon {
     /// A device below iOS 27 has no HID fallback: said at once, like every other action, not after a screenshot
     /// whose orientation doesn't matter (it used to answer "landscape without a fresh WDA rotation… or turn it")
     async fn hid_touch_rotation(&self, g: &mut Inner) -> crate::error::Result<Rotation> {
-        if !hid_supported(g.info.as_ref()) {
-            return Err(wda_down(&g.state, g.info.as_ref()).into());
+        if !hid_supported(g.conn.info.as_ref()) {
+            return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into());
         }
         // 原生控制：SpringBoard 直接给出四个方向（lockdown 服务，不用截图，走 120 秒热连接约 7 ms）
         if self.native(g)
@@ -199,13 +199,13 @@ impl Daemon {
         match self.route(g) {
             Route::Wda(w) => w.tap(x, y).await.map_err(Error::wda_input),
             Route::Native => Box::pin(self.native_tap(g, x, y)).await,
-            Route::Hid | Route::Unavailable => Err(Error::preflight(wda_down(&g.state, g.info.as_ref()))),
+            Route::Hid | Route::Unavailable => Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref()))),
         }
     }
 
     /// 经隧道截图（WDA 不可用时）。失败就丢掉隧道，下次重建
     async fn hid_screenshot(&self, g: &mut Inner) -> crate::error::Result<Vec<u8>> {
-        let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         let t = self.ensure_tunnel(g, &device).await?;
         // boxed: the screenshot service's future is large (tens of KB), and every tool that may take one carries it
         match Box::pin(t.screenshot_png()).await {
@@ -230,11 +230,11 @@ impl Daemon {
         max_bitrate: u32,
     ) -> crate::error::Result<&'a mut HidSession> {
         // 低版本建隧道只会报 service not found：直接说清楚
-        if !hid_supported(g.info.as_ref()) {
-            return Err(wda_down(&g.state, g.info.as_ref()).into());
+        if !hid_supported(g.conn.info.as_ref()) {
+            return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into());
         }
         let screen = self.screen(g).await?;
-        let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         // HID 触摸按设备竖放的坐标归一化
         let screen = screen.portrait();
         let was_open = self
@@ -243,17 +243,18 @@ impl Daemon {
             .map_err(|e| ictl_l10n::trf!("HID 后备路线不可用：{e}", "HID fallback unavailable: {e}"))?
             .hid_open();
         if !was_open {
-            if let Some(left) = crate::core::hid_reopen_in(g.hid_closed_at.map(|t| t.elapsed())) {
+            if let Some(left) = crate::core::hid_reopen_in(g.session.hid_closed_at.map(|t| t.elapsed())) {
                 tracing::debug!("waiting {} ms before reopening HID", left.as_millis());
                 tokio::time::sleep(left).await;
             }
-            g.hid_closed_at = None;
+            g.session.hid_closed_at = None;
             // Media can already be running when opening the HID clients fails. Keep the marker
             // through failures and daemon exits until the phone acknowledges a stop.
-            let udid = g.hid_orphans.keys().find(|u| u.eq_ignore_ascii_case(&device.udid)).unwrap_or(&device.udid);
-            g.hid_marker = crate::hidmark::mark(&self.cfg.hid_marker_dir(), udid);
+            let udid =
+                g.session.hid_orphans.keys().find(|u| u.eq_ignore_ascii_case(&device.udid)).unwrap_or(&device.udid);
+            g.session.hid_marker = crate::hidmark::mark(&self.cfg.hid_marker_dir(), udid);
         }
-        let tunnel = g.tunnel.as_mut().expect("刚建好");
+        let tunnel = g.session.tunnel.as_mut().expect("刚建好");
         if let Err(e) = Box::pin(tunnel.hid(screen, max_bitrate)).await {
             self.drop_tunnel(g).await;
             return Err(ictl_l10n::trf!("HID 后备路线不可用：{e}", "HID fallback unavailable: {e}").into());
@@ -261,13 +262,13 @@ impl Daemon {
         // the gesture a lost session left with a finger down (a viewer drag during an unplug): finished where it was,
         // before anything else is sent, or the phone swallows the next one
         if !was_open && let Some(contact) = crate::core::take_lost_contact(g, &device.udid) {
-            let hid = g.tunnel.as_mut().and_then(Tunnel::open_hid).expect("刚建好");
+            let hid = g.session.tunnel.as_mut().and_then(Tunnel::open_hid).expect("刚建好");
             match hid.finish_at(contact).await {
                 Ok(()) => tracing::info!("finished the gesture the lost HID session left down on {}", device.udid),
                 Err(e) => tracing::warn!("finishing the gesture left down on {} failed: {e}", device.udid),
             }
         }
-        Ok(g.tunnel.as_mut().and_then(Tunnel::open_hid).expect("刚建好"))
+        Ok(g.session.tunnel.as_mut().and_then(Tunnel::open_hid).expect("刚建好"))
     }
 
     async fn hid_do<F>(&self, g: &mut Inner, f: F) -> crate::error::Result<()>
@@ -278,7 +279,7 @@ impl Daemon {
             -> std::pin::Pin<Box<dyn std::future::Future<Output = ictl_device::Result<()>> + Send + 'h>>,
     {
         let r = f(self.hid(g).await.map_err(|e| Error::action(Delivery::NotSent, FailureStage::Connect, e))?).await;
-        g.hid_used = Some(Instant::now());
+        g.session.hid_used = Some(Instant::now());
         match r {
             Ok(()) => Ok(()),
             // 参数问题（例如不能输入的字符），连接没坏，不用重建
@@ -297,7 +298,7 @@ impl Daemon {
     /// 接着多台、或选定的那台没接时，说明在控制哪台、怎么切换；只接着一台时为空（输出和原来一样）
     pub(crate) fn devices_line(&self, g: &Inner) -> Option<String> {
         let pinned = self.pinned(g);
-        let current = g.device.as_ref().map(|d| d.udid.as_str());
+        let current = g.conn.device.as_ref().map(|d| d.udid.as_str());
         // one select refuses (another instance has it, or it is registered to one) is said so, as `devices` does
         let infos: Vec<_> = self.connected_infos(g).into_iter().filter(|i| Some(i.udid.as_str()) != current).collect();
         let sw = self.switchable(current, infos.iter().map(|i| i.udid.as_str()));
@@ -328,7 +329,8 @@ impl Daemon {
             )
             .into(),
         };
-        let waiting_wifi = g.missing.as_ref().filter(|m| m.link == ictl_device::Link::Wifi).map(|m| m.udid.as_str());
+        let waiting_wifi =
+            g.conn.missing.as_ref().filter(|m| m.link == ictl_device::Link::Wifi).map(|m| m.udid.as_str());
         match (current, &pinned, waiting_wifi) {
             (None, Some(p), _) => Some(ictl_l10n::trf!(
                 "设备: 选定的 {p} 没连接{}{how}",
@@ -345,7 +347,7 @@ impl Daemon {
                 others.join(ictl_l10n::tr!("、", ", "))
             )),
             (Some(_), _, _) if !others.is_empty() => {
-                let me = g.info.as_ref().map(crate::core::device_label).unwrap_or_default();
+                let me = g.conn.info.as_ref().map(crate::core::device_label).unwrap_or_default();
                 let mode = if pinned.is_some() {
                     ictl_l10n::tr!("选定", "selected")
                 } else if sw.no_auto {
@@ -370,15 +372,15 @@ impl Daemon {
         if let Some(issue) = self.connection_issue(g) {
             daemon_line.push_str(&format!(" · {issue}"));
         }
-        if let Some(link) = g.handoff {
+        if let Some(link) = g.conn.handoff {
             daemon_line.push_str(&ictl_l10n::trf!(" · 正在换到 {link}", " · Switching to {link}"));
         }
         // A sleeping Wi-Fi phone may retain its old WDA session during the grace period.
         if g.waiting() || self.usb_route_invalidated(g) {
             return (daemon_line, StatusData::default());
         }
-        if let Some(d) = &g.device {
-            let links = g.links.get(&d.udid).map(Vec::as_slice).unwrap_or_default();
+        if let Some(d) = &g.conn.device {
+            let links = g.conn.links.get(&d.udid).map(Vec::as_slice).unwrap_or_default();
             if d.link() == ictl_device::Link::Wifi || links.contains(&ictl_device::Link::Wifi) {
                 daemon_line.push_str(" · ");
                 daemon_line.push_str(crate::devices::link_label(d.link(), links));
@@ -387,19 +389,19 @@ impl Daemon {
         if let Some(l) = self.devices_line(g) {
             daemon_line = format!("{l}\n{daemon_line}");
         }
-        let unlock = self.unlock_cfg(g.device.as_ref().map(|d| d.udid.as_str()));
+        let unlock = self.unlock_cfg(g.conn.device.as_ref().map(|d| d.udid.as_str()));
         let w = match self.route(g) {
             Route::Wda(w) => w,
             Route::Native => {
-                if g.state == crate::machine::DeviceState::Ready {
+                if g.conn.state == crate::machine::DeviceState::Ready {
                     let (text, data) = Box::pin(self.native_status(g, &unlock)).await;
                     return (format!("{text}\n{daemon_line}"), data);
                 }
-                let text = format!("{}\n{daemon_line}", wda_down(&g.state, g.info.as_ref()));
+                let text = format!("{}\n{daemon_line}", wda_down(&g.conn.state, g.conn.info.as_ref()));
                 return (text, StatusData { native: true, ..Default::default() });
             }
             Route::Hid | Route::Unavailable => {
-                let text = format!("{}\n{}\n{daemon_line}", wda_down(&g.state, g.info.as_ref()), needs_wda());
+                let text = format!("{}\n{}\n{daemon_line}", wda_down(&g.conn.state, g.conn.info.as_ref()), needs_wda());
                 return (text, StatusData::default());
             }
         };
@@ -442,7 +444,7 @@ impl Daemon {
         max_age: Duration,
     ) -> crate::error::Result<Response> {
         self.ensure_unlocked(g).await?;
-        if let Some((shot, age)) = reusable_shot(&g.screenshot_cache, max_age, g.dev.unlocked.is_some()) {
+        if let Some((shot, age)) = reusable_shot(&g.cache.screenshot, max_age, g.dev.unlocked.is_some()) {
             let (img, thumb, png_len, via) = (Arc::clone(&shot.img), shot.thumb.clone(), shot.png_len, shot.via);
             if via == "WDA" {
                 self.sample_display(g, false).await;
@@ -479,8 +481,8 @@ impl Daemon {
         let (png, via) = match wda_png {
             Some(p) => (p, "WDA"),
             None => {
-                if !hid_supported(g.info.as_ref()) {
-                    return Err(wda_down(&g.state, g.info.as_ref()).into());
+                if !hid_supported(g.conn.info.as_ref()) {
+                    return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into());
                 }
                 // the picture comes from CoreDevice's screencaptureservice either way; driven natively that is the
                 // normal path, without it WDA is down and «HID» tells the agent so (taps say «via HID» too)
@@ -606,7 +608,7 @@ fn needs_wda() -> &'static str {
 /// The screen video's bitrate cap for a HID session opened now: low while a page in low-bandwidth mode watches
 /// (`crate::screen` opens the session again when that changes)
 pub(crate) fn video_bitrate(g: &Inner) -> u32 {
-    if g.low_bandwidth_viewers > 0 { ictl_device::LOW_BANDWIDTH_BITRATE } else { ictl_device::FULL_BITRATE }
+    if g.session.low_bandwidth_viewers > 0 { ictl_device::LOW_BANDWIDTH_BITRATE } else { ictl_device::FULL_BITRATE }
 }
 
 #[cfg(test)]
@@ -757,7 +759,7 @@ mod tests {
         let mut g = d.inner.lock().await;
         // Older devices cannot open a HID session. Only a Down that already passed
         // coordinate preparation can opt in to the whole-gesture fallback.
-        g.info = Some(ictl_device::DeviceInfo { product_version: "18.0".into(), ..Default::default() });
+        g.conn.info = Some(ictl_device::DeviceInfo { product_version: "18.0".into(), ..Default::default() });
         for phase in [TouchPhase::Down, TouchPhase::Move, TouchPhase::Up] {
             g.dev.touch_rotation = Some(Rotation::Portrait);
             let err = d.send_touch(&mut g, phase, 20., 50.).await.unwrap_err();
@@ -775,8 +777,8 @@ mod tests {
     async fn no_hid_fallback_is_said_before_any_orientation_check() {
         let (d, dir) = crate::core::tests::test_daemon("no-hid-touch");
         let mut g = d.inner.lock().await;
-        g.info = Some(ictl_device::DeviceInfo { product_version: "26.7.3".into(), ..Default::default() });
-        g.state = crate::machine::DeviceState::WdaStarting { last_error: None };
+        g.conn.info = Some(ictl_device::DeviceInfo { product_version: "26.7.3".into(), ..Default::default() });
+        g.conn.state = crate::machine::DeviceState::WdaStarting { last_error: None };
         let down = |e: &str| e.contains("没有 HID 后备路线") || e.contains("no HID fallback");
         let tap = d.tap(&mut g, 20., 50., 1, None).await.unwrap_err().to_string();
         assert!(down(&tap), "{tap}");
@@ -885,8 +887,8 @@ mod tests {
         let png_len = png.len();
         let (decoded, thumb) = imaging::decode_with_thumb(&png).unwrap();
         let mut g = d.inner.lock().await;
-        g.persisted.screen = Some(ScreenSize { width: 40.0, height: 80.0 });
-        g.screenshot_cache = Some(crate::core::CachedShot {
+        g.persisted.screen = Some(ictl_protocol::ScreenSize { width: 40.0, height: 80.0 });
+        g.cache.screenshot = Some(crate::core::CachedShot {
             at: Instant::now(),
             img: Arc::new(decoded),
             thumb: thumb.clone(),
@@ -910,7 +912,7 @@ mod tests {
         assert!(d.screenshot(&mut g, None, Duration::ZERO).await.is_err());
         // drop_session invalidates cached screenshot
         d.drop_session(&mut g).await;
-        assert!(g.screenshot_cache.is_none());
+        assert!(g.cache.screenshot.is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

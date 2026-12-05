@@ -11,11 +11,14 @@ description = "iphone-control 命令行入口"
 
 [dependencies]
 ictl-l10n.workspace = true
+ictl-protocol.workspace = true
 ictl-daemon.workspace = true
 ictl-device.workspace = true
-ictl-ax.workspace = true
+ictl-ax = { workspace = true, optional = true }
 ictl-mcp.workspace = true
 ictl-sign.workspace = true
+ictl-update.workspace = true
+ictl-viewer.workspace = true
 ictl-wda = { workspace = true, optional = true }
 clap = { workspace = true, features = ["string"] }
 clap_complete.workspace = true
@@ -24,35 +27,24 @@ termion.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
 rustls.workspace = true
-tokio-rustls.workspace = true
-http.workspace = true
-http-body-util.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
-http-body.workspace = true
-tokio-util.workspace = true
-bytes.workspace = true
-rcgen.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
-plist.workspace = true
-semver = "=1.0.28"
-tempfile = "=3.27.0"
-chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
-flate2 = "=1.1.11"
-ring = "=0.17.14"
-tar = { version = "=0.4.46", default-features = false }
+chrono.workspace = true
 uuid.workspace = true
 libc.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[dev-dependencies]
+ictl-fs.workspace = true
+ictl-viewer = { workspace = true, features = ["test-hooks"] }
+tempfile.workspace = true
+
 [features]
 # `iphone-control debug …` 真机诊断子命令（直接调设备层和 WDA，不经守护进程），开发时用，默认不编进去：
 #   cargo build --features debug-cmds
-debug-cmds = ["dep:ictl-wda", "ictl-device/debug-cmds"]
+debug-cmds = ["dep:ictl-wda", "dep:ictl-ax", "ictl-device/debug-cmds"]
 
 # `cargo deb -p iphone-control` (release workflow): the Debian/Ubuntu package
 [package.metadata.deb]

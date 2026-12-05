@@ -111,7 +111,7 @@ impl Daemon {
         let way = match outcome {
             Ok(way) => Some(way),
             // WDA 在、只是没锁上：没有 HID 后备时如实说两种办法各自怎么了，不能说成「WDA 不可用」
-            Err(failed) if !failed.is_empty() && !hid_supported(g.info.as_ref()) => {
+            Err(failed) if !failed.is_empty() && !hid_supported(g.conn.info.as_ref()) => {
                 return Err(lock_failed(&failed).into());
             }
             Err(_) => None,
@@ -140,7 +140,7 @@ impl Daemon {
 
     /// Records how a button works on the current device, in `state.json` ([`crate::core::Persisted::button_ways`])
     fn learn(&self, g: &mut Inner, f: impl FnOnce(&mut crate::core::ButtonWays)) {
-        let Some(udid) = g.device.as_ref().map(|d| d.udid.clone()) else { return };
+        let Some(udid) = g.conn.device.as_ref().map(|d| d.udid.clone()) else { return };
         if g.persisted.record_ways(&udid, f) {
             g.persisted.save(&self.cfg.state_file());
         }
@@ -154,7 +154,7 @@ impl Daemon {
 
 /// What is known of the current device's buttons ([`crate::core::Persisted::ways_for`])
 fn ways(g: &Inner) -> crate::core::ButtonWays {
-    g.persisted.ways_for(g.device.as_ref().map(|d| d.udid.as_str()))
+    g.persisted.ways_for(g.conn.device.as_ref().map(|d| d.udid.as_str()))
 }
 
 /// What [`press_home`] got to

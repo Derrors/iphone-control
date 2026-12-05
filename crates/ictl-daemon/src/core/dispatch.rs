@@ -243,6 +243,95 @@ pub(super) fn recheck_front(t: &crate::tasks::Task, app: &str, unknown_approved:
 }
 
 impl Daemon {
+    /// Waits until a request is still admitted by any active task (or cancelled by the caller), used by lanes that run
+    /// without acquiring [`Self::inner`] through [`Self::lock_admitted`].
+    async fn wait_task_admitted(
+        &self,
+        req: &Request,
+        admission: &crate::tasks::Admission,
+        queued_at: &mut Instant,
+        gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Result<(), Response> {
+        if gone.as_mut().is_some_and(|g| g.try_recv().is_ok()) {
+            return Err(cancelled());
+        }
+        loop {
+            match self.tasks.still(admission, req) {
+                crate::tasks::Still::Admitted => return Ok(()),
+                crate::tasks::Still::Refused(r) => return Err(r),
+                crate::tasks::Still::Said(t) => {
+                    if let Some(r) = t.said_refusal(gone) {
+                        return Err(r);
+                    }
+                }
+                crate::tasks::Still::Wait(t) => {
+                    t.wait_running(gone).await?;
+                    *queued_at = Instant::now();
+                }
+            }
+        }
+    }
+
+    /// Validates attachment, staleness, expected device, and admission gate under `Inner`, returning the active
+    /// [`Device`], its response metadata, and an admission [`crate::admission::Pass`] for off-lock work.
+    fn admit_pass(
+        &self,
+        g: &Inner,
+        req: &Request,
+        queued_at: Instant,
+        received_at: Instant,
+        ctx: &CallCtx,
+        long: Option<crate::admission::Long>,
+    ) -> Result<(Device, Option<crate::protocol::ResponseDevice>, crate::admission::Pass), Response> {
+        self.check_attachment(req, g, received_at, ctx.expect_endpoint.as_deref())?;
+        if let Err(r) = admit(req, queued_at, ctx, g.conn.device.as_ref().map(|d| d.udid.as_str())) {
+            return Err(r.with_failure(Delivery::NotSent, FailureStage::Preflight));
+        }
+        let Some(device) = g.conn.device.clone() else {
+            return Err(Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected")));
+        };
+        let resp_dev = response_device(g);
+        let pass = self
+            .gate
+            .admit(long)
+            .map_err(|e| Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight))?;
+        Ok((device, resp_dev, pass))
+    }
+
+    /// Common off-lock execution path for requests that run with an admission [`crate::admission::Pass`] (`Lane::Install`
+    /// and read-only `Lane::Apart` operations): waits for task admission, acquires a pass under `Inner`, drops `Inner`,
+    /// executes `work`, and checks Wi-Fi TLS identity afterwards.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_with_pass<F, Fut>(
+        &self,
+        req: &Request,
+        queued_at: &mut Instant,
+        received_at: Instant,
+        ctx: &mut CallCtx,
+        admission: &crate::tasks::Admission,
+        long: Option<crate::admission::Long>,
+        work: F,
+    ) -> Response
+    where
+        F: FnOnce(Device, Option<crate::protocol::ResponseDevice>, crate::admission::Pass) -> Fut,
+        Fut: std::future::Future<Output = (Device, crate::admission::Pass, Response)>,
+    {
+        if let Err(r) = self.wait_task_admitted(req, admission, queued_at, &mut ctx.gone).await {
+            return r;
+        }
+        let (device, resp_dev, pass) = {
+            let g = self.inner.lock().await;
+            match self.admit_pass(&g, req, *queued_at, received_at, ctx, long) {
+                Ok(v) => v,
+                Err(r) => return r,
+            }
+        };
+        let (device, pass, response) = work(device, resp_dev, pass).await;
+        self.check_wifi_identity(&device).await;
+        drop(pass);
+        response
+    }
+
     /// A task's scope from names or bundle IDs: the bundle IDs, each once. `Err` names the app that isn't there
     pub(crate) async fn resolve_scope(&self, apps: &[String]) -> crate::error::Result<Vec<String>> {
         let apps: Vec<&str> = apps.iter().map(|a| a.trim()).filter(|a| !a.is_empty()).collect();
@@ -299,7 +388,7 @@ impl Daemon {
             }
             Lane::Select => {
                 let Request::SelectDevice { device, source } = &req else { unreachable!("lane") };
-                let controlled = self.inner.lock().await.device.as_ref().map(|d| d.udid.clone());
+                let controlled = self.inner.lock().await.conn.device.as_ref().map(|d| d.udid.clone());
                 if let Err(r) = admit(&req, queued_at, &ctx, controlled.as_deref()) {
                     return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
                 }
@@ -333,21 +422,9 @@ impl Daemon {
                     };
                     let (device, resp_dev, _pass) = {
                         let g = self.inner.lock().await;
-                        if let Err(r) = self.check_attachment(&req, &g, received_at, ctx.expect_endpoint.as_deref()) {
-                            return r;
-                        }
-                        if let Err(r) = admit(&req, queued_at, &ctx, g.device.as_ref().map(|d| d.udid.as_str())) {
-                            return r;
-                        }
-                        let Some(device) = g.device.clone() else {
-                            return Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected"));
-                        };
-                        let resp_dev = response_device(&g);
-                        match self.gate.admit(None) {
-                            Ok(p) => (device, resp_dev, p),
-                            Err(e) => {
-                                return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
-                            }
+                        match self.admit_pass(&g, &req, queued_at, received_at, &ctx, None) {
+                            Ok(v) => v,
+                            Err(r) => return r,
                         }
                     };
                     let (target, expression, timeout_ms) = match &req {
@@ -387,48 +464,26 @@ impl Daemon {
             }
             // an install can take minutes and doesn't hold the device lock; installs queue among themselves
             Lane::Install => {
-                if ctx.gone.as_mut().is_some_and(|g| g.try_recv().is_ok()) {
-                    return cancelled();
-                }
-                loop {
-                    match self.tasks.still(admission, &req) {
-                        crate::tasks::Still::Admitted => break,
-                        crate::tasks::Still::Refused(r) => return r,
-                        crate::tasks::Still::Said(t) => {
-                            if let Some(r) = t.said_refusal(&mut ctx.gone) {
-                                return r;
-                            }
-                        }
-                        crate::tasks::Still::Wait(t) => {
-                            if let Err(r) = t.wait_running(&mut ctx.gone).await {
-                                return r;
-                            }
-                            queued_at = Instant::now();
-                        }
-                    }
-                }
-                let (device, pass) = {
-                    let g = self.inner.lock().await;
-                    if let Err(r) = self.check_attachment(&req, &g, received_at, ctx.expect_endpoint.as_deref()) {
-                        return r;
-                    }
-                    if let Err(r) = admit(&req, queued_at, &ctx, g.device.as_ref().map(|d| d.udid.as_str())) {
-                        return r;
-                    }
-                    let Some(device) = g.device.clone() else {
-                        return Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected"));
-                    };
-                    // long: a switch is refused while it runs, rather than waiting minutes for it
-                    match self.gate.admit(Some(crate::admission::Long::Install)) {
-                        Ok(p) => (device, p),
-                        Err(e) => return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight),
-                    }
+                let path = match &req {
+                    Request::InstallApp { path } => path.clone(),
+                    _ => unreachable!("lane"),
                 };
-                let Request::InstallApp { path } = req else { unreachable!("lane") };
-                // install_app clears the app lists itself once installed
-                let r = self.install_app(&device, &pass, &path).await;
-                self.check_wifi_identity(&device).await;
-                return text(r);
+                // long: a switch is refused while it runs, rather than waiting minutes for it
+                return self
+                    .run_with_pass(
+                        &req,
+                        &mut queued_at,
+                        received_at,
+                        &mut ctx,
+                        admission,
+                        Some(crate::admission::Long::Install),
+                        |device, _resp_dev, pass| async move {
+                            // install_app clears the app lists itself once installed
+                            let r = self.install_app(&device, &pass, &path).await;
+                            (device, pass, text(r))
+                        },
+                    )
+                    .await;
             }
             // the checks of this machine first, without the device lock; then the phone's, with it
             Lane::Doctor => {
@@ -443,7 +498,7 @@ impl Daemon {
                 if let Err(r) = self.check_attachment(&req, g, received_at, ctx.expect_endpoint.as_deref()) {
                     return r;
                 }
-                if let Err(r) = admit(&req, queued_at, &ctx, g.device.as_ref().map(|d| d.udid.as_str())) {
+                if let Err(r) = admit(&req, queued_at, &ctx, g.conn.device.as_ref().map(|d| d.udid.as_str())) {
                     return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
                 }
                 if let Err(e) = self.gate.check_open() {
@@ -453,77 +508,58 @@ impl Daemon {
             }
             // lockdown services of their own (crash reports, uninstalling): taking seconds, they don't hold the
             // device lock, which taps and reads wait for; like installs
-            Lane::Apart => {
-                if ctx.gone.as_mut().is_some_and(|g| g.try_recv().is_ok()) {
-                    return cancelled();
+            Lane::Apart => match &req {
+                Request::CrashReports { filter, name } => {
+                    let (filter, name) = (filter.clone(), name.clone());
+                    return self
+                        .run_with_pass(
+                            &req,
+                            &mut queued_at,
+                            received_at,
+                            &mut ctx,
+                            admission,
+                            None,
+                            |device, resp_dev, pass| async move {
+                                let r = self.crash_reports(&device, &filter, &name).await;
+                                (device, pass, text(r).with_device(resp_dev))
+                            },
+                        )
+                        .await;
                 }
-                loop {
-                    match self.tasks.still(admission, &req) {
-                        crate::tasks::Still::Admitted => break,
-                        crate::tasks::Still::Refused(r) => return r,
-                        crate::tasks::Still::Said(t) => {
-                            if let Some(r) = t.said_refusal(&mut ctx.gone) {
-                                return r;
-                            }
-                        }
-                        crate::tasks::Still::Wait(t) => {
-                            if let Err(r) = t.wait_running(&mut ctx.gone).await {
-                                return r;
-                            }
-                            queued_at = Instant::now();
-                        }
+                Request::UninstallApp { app } => {
+                    let app = app.clone();
+                    if let Err(r) = self.wait_task_admitted(&req, admission, &mut queued_at, &mut ctx.gone).await {
+                        return r;
                     }
-                }
-                let mut g = self.inner.lock().await;
-                if let Err(r) = self.check_attachment(&req, &g, received_at, ctx.expect_endpoint.as_deref()) {
-                    return r;
-                }
-                if let Err(r) = admit(&req, queued_at, &ctx, g.device.as_ref().map(|d| d.udid.as_str())) {
-                    return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
-                }
-                let Some(device) = g.device.clone() else {
-                    return Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected"));
-                };
-                let resp_dev = response_device(&g);
-                let pass = match self.gate.admit(None) {
-                    Ok(p) => p,
-                    Err(e) => return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight),
-                };
-                return match req {
-                    Request::CrashReports { filter, name } => {
-                        drop(g);
-                        let r = self.crash_reports(&device, &filter, &name).await;
-                        self.check_wifi_identity(&device).await;
-                        text(r).with_device(resp_dev)
+                    let mut g = self.inner.lock().await;
+                    let (device, _resp_dev, pass) = match self.admit_pass(&g, &req, queued_at, received_at, &ctx, None)
+                    {
+                        Ok(v) => v,
+                        Err(r) => return r,
+                    };
+                    // which app: from the lists, with the lock (they are cached there)
+                    let bid = match self.uninstall_target_of(&mut g, &app).await {
+                        Ok(b) => b,
+                        Err(e) => return text(Err(e)),
+                    };
+                    drop(g);
+                    let r = device.uninstall(&bid).await;
+                    self.check_wifi_identity(&device).await;
+                    // an action on the phone: what was read of the screen and the apps is out of date
+                    let mut g = self.inner.lock().await;
+                    if pass.same_lease()
+                        && g.conn.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&device.udid))
+                    {
+                        g.dev.apps.clear();
+                        g.dev.sparse_pid = None;
+                        g.cache.clear();
                     }
-                    Request::UninstallApp { app } => {
-                        // which app: from the lists, with the lock (they are cached there)
-                        let bid = match self.uninstall_target_of(&mut g, &app).await {
-                            Ok(b) => b,
-                            Err(e) => return text(Err(e)),
-                        };
-                        drop(g);
-                        let r = device.uninstall(&bid).await;
-                        self.check_wifi_identity(&device).await;
-                        // an action on the phone: what was read of the screen and the apps is out of date
-                        let mut g = self.inner.lock().await;
-                        if pass.same_lease()
-                            && g.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&device.udid))
-                        {
-                            g.dev.apps.clear();
-                            g.dev.sparse_pid = None;
-                            g.elements_cache = None;
-                            g.screenshot_cache = None;
-                            g.swiped_tree = None;
-                            g.swiped_snap = None;
-                        }
-                        drop(g);
-                        *self.last_action.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
-                        text(r.map(|()| ictl_l10n::trf!("已卸载 {bid}", "Uninstalled {bid}")).map_err(Into::into))
-                    }
-                    _ => unreachable!("lane"),
-                };
-            }
+                    drop(g);
+                    *self.last_action.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+                    return text(r.map(|()| ictl_l10n::trf!("已卸载 {bid}", "Uninstalled {bid}")).map_err(Into::into));
+                }
+                _ => unreachable!("lane"),
+            },
             Lane::Device => {}
         }
 
@@ -552,7 +588,7 @@ impl Daemon {
         };
         let g = &mut *g;
         self.maybe_block_identity(g).await;
-        if let Err(r) = admit(&req, queued_at, &ctx, g.device.as_ref().map(|d| d.udid.as_str())) {
+        if let Err(r) = admit(&req, queued_at, &ctx, g.conn.device.as_ref().map(|d| d.udid.as_str())) {
             return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
         if let Err(r) = self.check_attachment(&req, g, received_at, ctx.expect_endpoint.as_deref()) {
@@ -574,7 +610,7 @@ impl Daemon {
         let invalidates = req.is_device_action() && !keeps_cache;
         // WDA 卡死（经 XCTest 的请求接连没有应答）：先重启它，这个请求按 WDA 正在启动处理。工具调用接连不断时巡检抢不到设备，
         // 等不到它来重启
-        if g.wda.as_ref().is_some_and(|w| w.stalled()) {
+        if g.session.wda.as_ref().is_some_and(|w| w.stalled()) {
             self.restart_stalled_wda(g).await;
         }
         let mut may_continue = |req: &Request| {
@@ -609,9 +645,9 @@ impl Daemon {
                 g.dev.acted_at = Some(Instant::now());
                 // what an earlier swipe read is no starting point after this action (a tap right after a swipe would
                 // be found settled on the screen before the tap); a swipe sets it again as it ends
-                g.swiped_tree = None;
-                g.swiped_snap = None;
-                g.screenshot_cache = None;
+                g.cache.swiped_tree = None;
+                g.cache.swiped_snap = None;
+                g.cache.screenshot = None;
                 if matches!(
                     req,
                     Request::LaunchApp { .. }
@@ -628,17 +664,17 @@ impl Daemon {
                 .with_device(response_device(g));
             if acted {
                 g.dev.seen = Default::default();
-                g.screenshot_cache = None;
+                g.cache.screenshot = None;
                 *self.last_action.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
             }
             r
         };
         self.maybe_block_identity(g).await;
         if invalidates {
-            g.elements_cache = None;
+            g.cache.elements = None;
         }
         if observation.is_some_and(|generation| generation == self.gate.generation())
-            && g.device.is_some()
+            && g.conn.device.is_some()
             && !self.usb_route_invalidated(g)
             && !matches!(response, Response::Error { .. })
             && let crate::tasks::Admission::Actor(t) = admission
@@ -914,7 +950,7 @@ impl Daemon {
         if matches!(req, Request::Wifi { .. } | Request::SelectDevice { .. }) {
             return Ok(());
         }
-        if g.device.as_ref().is_some_and(Device::identity_failed) {
+        if g.conn.device.as_ref().is_some_and(Device::identity_failed) {
             return Err(Response::error(crate::wifi::identity_message())
                 .with_failure(Delivery::NotSent, FailureStage::Preflight));
         }
@@ -931,7 +967,7 @@ impl Daemon {
         if !metadata_only && let Err(message) = self.route_valid(g) {
             return Err(Response::error(message).with_failure(Delivery::NotSent, FailureStage::Preflight));
         }
-        if (req.is_device_action() && queued_at < g.connected_at) || (g.waiting() && !metadata_only) {
+        if (req.is_device_action() && queued_at < g.conn.connected_at) || (g.waiting() && !metadata_only) {
             return Err(Response::error(connection_changed()).with_failure(Delivery::NotSent, FailureStage::Preflight));
         }
         Ok(())
@@ -968,8 +1004,8 @@ pub(super) fn with_unlock_note(r: Response, unlocked: Option<Duration>) -> Respo
 }
 
 fn response_device(g: &Inner) -> Option<crate::protocol::ResponseDevice> {
-    let dev = g.device.as_ref()?;
-    let name = g.info.as_ref().map(|i| i.name.clone()).unwrap_or_default();
+    let dev = g.conn.device.as_ref()?;
+    let name = g.conn.info.as_ref().map(|i| i.name.clone()).unwrap_or_default();
     Some(crate::protocol::ResponseDevice { udid: dev.udid.clone(), name })
 }
 

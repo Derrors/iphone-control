@@ -57,7 +57,7 @@ impl Daemon {
         // 判断不了（不是 Linux/macOS）就不报，免得误报「没有设备」
         match host.usb {
             Some(true) => out.push(ictl_l10n::tr!("✅ USB 上有 iPhone/iPad", "✅ An iPhone/iPad is on USB").into()),
-            Some(false) if g.device.as_ref().is_some_and(|d| d.link() == ictl_device::Link::Wifi) => {
+            Some(false) if g.conn.device.as_ref().is_some_and(|d| d.link() == ictl_device::Link::Wifi) => {
                 out.push(ictl_l10n::tr!("当前通过 Wi-Fi 连接", "Connected over Wi-Fi").into());
             }
             Some(false) => {
@@ -99,7 +99,7 @@ impl Daemon {
                 if let Some(ep) = network.or_else(|| eps.iter().find(|e| e.udid.eq_ignore_ascii_case(&udid))) {
                     let Ok(_hold) = self.wifi_lease(g, &udid) else { continue };
                     let active =
-                        g.device.as_ref().filter(|d| d.udid.eq_ignore_ascii_case(&udid) && d.link() == ep.link);
+                        g.conn.device.as_ref().filter(|d| d.udid.eq_ignore_ascii_case(&udid) && d.link() == ep.link);
                     let d = match active {
                         Some(d) if current_probe(g, ep, host.listed_at) => d.clone(),
                         Some(_) => {
@@ -133,10 +133,10 @@ impl Daemon {
                     }
                     if network.is_some() {
                         let active =
-                            g.device.as_ref().is_some_and(|d| {
+                            g.conn.device.as_ref().is_some_and(|d| {
                                 d.udid.eq_ignore_ascii_case(&udid) && d.link() == ictl_device::Link::Wifi
-                            }) && g.state == DeviceState::Ready
-                                && g.connected_at.elapsed() > Duration::from_secs(10);
+                            }) && g.conn.state == DeviceState::Ready
+                                && g.conn.connected_at.elapsed() > Duration::from_secs(10);
                         // by where this endpoint comes from: usbmuxd may list network devices too (macOS, netmuxd)
                         let own = network.is_some_and(|ep| discovery.as_ref().is_some_and(|d| d.owns(ep)));
                         out.push(
@@ -164,11 +164,11 @@ impl Daemon {
                 }
             }
         }
-        if g.missing.is_some() && g.waiting() {
+        if g.conn.missing.is_some() && g.waiting() {
             out.push(ictl_l10n::tr!("正在等待手机重新连接", "Waiting for the phone to reconnect").into());
             return out.join("\n");
         }
-        match (&g.device, &g.info) {
+        match (&g.conn.device, &g.conn.info) {
             (Some(d), info) => {
                 let i = info.clone().unwrap_or_default();
                 out.push(ictl_l10n::trf!(
@@ -198,18 +198,18 @@ impl Daemon {
                 }
             }
             // 选定的那台没接、别的接着：usbmuxd 没问题，不是重启它能解决的
-            (None, _) if self.pinned(g).is_some() && !g.connected.is_empty() => {
+            (None, _) if self.pinned(g).is_some() && !g.conn.connected.is_empty() => {
                 let p = self.pinned(g).unwrap_or_default();
                 // what select would do (as the device hints say): a named instance doesn't switch, the default
                 // one only to a device no other instance has or is registered to
-                let sw = self.switchable(None, g.connected.iter().map(|d| d.udid.as_str()));
+                let sw = self.switchable(None, g.conn.connected.iter().map(|d| d.udid.as_str()));
                 let how = match (&self.cfg.instance, &self.cfg.udid) {
                     (Some(_), _) => None,
                     (None, Some(_)) => Some(ictl_l10n::tr!(
                         "或改 ~/.config/iphone-control/env 里的 IPHONE_UDID",
                         "or change IPHONE_UDID in ~/.config/iphone-control/env"
                     )),
-                    (None, None) if !sw.free(None, g.connected.iter().map(|d| d.udid.as_str())) => None,
+                    (None, None) if !sw.free(None, g.conn.connected.iter().map(|d| d.udid.as_str())) => None,
                     // beside named instances the default one can't go back to automatic
                     (None, None) if sw.no_auto => Some(ictl_l10n::tr!(
                         "或 iphone-control select 换成接着的另一台",
@@ -297,7 +297,7 @@ impl Daemon {
             Some(b) => {
                 out.push(ictl_l10n::trf!("✅ WDA 已签名 {b}", "✅ WDA signed {b}"));
                 // 接着手机时看手机上装的那份：最近一次签名可能是给别的手机签的
-                if g.device.is_some() {
+                if g.conn.device.is_some() {
                     self.refresh_device_profile(g).await;
                 }
                 let whose = match &g.dev.device_profile {
@@ -347,8 +347,8 @@ impl Daemon {
                 }
                 // 描述文件有效不代表能启动：签 WDA 的证书一被吊销（同一个 Apple ID 在别处新建证书、满了吊销旧的），
                 // 每台设备上用它签的 WDA 都起不来
-                match (g.device.is_some(), g.dev.foreign_wda) {
-                    (true, Some(true)) if g.state == DeviceState::Ready => out.push(ictl_l10n::tr!(
+                match (g.conn.device.is_some(), g.dev.foreign_wda) {
+                    (true, Some(true)) if g.conn.state == DeviceState::Ready => out.push(ictl_l10n::tr!(
                         "⚠️  这台设备上的 WDA 不是本机的签名证书签的(别的机器或旧的数据目录签的)  现在能用;签它的证书一被吊销就起不来,那时守护进程会自动重签",
                         "⚠️  The WDA on this device wasn't signed with this machine's certificate (another machine or an old data directory signed it)  works now; once that certificate is revoked it won't start, and the daemon re-signs it then"
                     ).into()),
@@ -368,7 +368,7 @@ impl Daemon {
                     ),
                     _ => {}
                 }
-                match g.own_cert {
+                match g.upkeep.own_cert {
                     Some((at, true)) => out.push(ictl_l10n::trf!(
                         "✅ 本机的签名证书还在 Apple ID 的团队里  {}前查过",
                         "✅ This machine's signing certificate is still in the Apple ID's team  checked {} ago",
@@ -445,7 +445,7 @@ impl Daemon {
         } else {
             out.push(ictl_l10n::tr!("⚠️  没有配置通知  重签失败、手机离线、需要输密码时不会提醒你", "⚠️  No notifications configured  you won't be alerted when re-signing fails, the phone goes offline or a passcode is needed").into());
         }
-        let unlock = self.unlock_cfg(g.device.as_ref().map(|d| d.udid.as_str()));
+        let unlock = self.unlock_cfg(g.conn.device.as_ref().map(|d| d.udid.as_str()));
         if self.cfg.legacy_passcode_file().is_file() {
             out.push(
                 ictl_l10n::tr!("⚠️  旧版锁屏密码还没有绑定设备。请确认目标设备的 UDID，再运行 iphone-control passcode set --device <UDID>", "⚠️  The legacy passcode is still unassigned. Confirm the intended device's UDID and run iphone-control passcode set --device <UDID>.")
@@ -459,7 +459,7 @@ impl Daemon {
             fails += 1;
         } else if unlock.enabled() {
             out.push(ictl_l10n::tr!("✅ 自动解锁已启用(这台设备)", "✅ Auto-unlock enabled (this device)").into());
-        } else if g.device.is_some() {
+        } else if g.conn.device.is_some() {
             out.push(ictl_l10n::tr!("⚠️  这台设备没设自动解锁密码  锁屏时需要人工解锁(可选:iphone-control passcode set)", "⚠️  No auto-unlock passcode for this device  unlock it by hand when locked (optional: iphone-control passcode set)").into());
         } else {
             out.push(
@@ -597,7 +597,7 @@ impl Daemon {
 }
 
 fn current_probe(g: &Inner, listed: &ictl_device::Endpoint, listed_at: std::time::Instant) -> bool {
-    !g.waiting() && g.connected_at <= listed_at && g.device.as_ref().is_some_and(|d| d.is_endpoint(listed))
+    !g.waiting() && g.conn.connected_at <= listed_at && g.conn.device.as_ref().is_some_and(|d| d.is_endpoint(listed))
 }
 
 /// What the daemon's own discovery says of a Wi-Fi phone it doesn't reach now
@@ -755,12 +755,12 @@ mod tests {
             link: Link::Wifi,
             network_address: Some("[::1]:0".parse().unwrap()),
         };
-        g.device = Some(Device::from_endpoint(&ep));
-        let listed_at = g.connected_at;
+        g.conn.device = Some(Device::from_endpoint(&ep));
+        let listed_at = g.conn.connected_at;
         assert!(current_probe(&g, &ep, listed_at));
         let old = Endpoint { network_address: Some("[::2]:0".parse().unwrap()), ..ep.clone() };
         assert!(!current_probe(&g, &old, listed_at));
-        g.connected_at += Duration::from_millis(1); // A new session happens to reuse the same address and mux ID.
+        g.conn.connected_at += Duration::from_millis(1); // A new session happens to reuse the same address and mux ID.
         assert!(!current_probe(&g, &ep, listed_at));
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -3,9 +3,15 @@
 
 mod client;
 pub mod env;
+pub mod envfmt;
+pub mod instance;
+pub mod maintenance;
+pub mod models;
 mod paths;
 mod request;
 mod response;
+pub mod snapshot;
+pub mod time;
 
 #[cfg(test)]
 mod tests;
@@ -14,3 +20,4 @@ pub use client::*;
 pub use paths::*;
 pub use request::*;
 pub use response::*;
+pub use snapshot::*;

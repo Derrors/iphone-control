@@ -73,6 +73,16 @@ impl Drop for Handoff<'_> {
     }
 }
 
+/// Keeps admission closed across a device switch (`drain_old` through `select_from`), reopening the gate on any
+/// early return, cancellation, or panic.
+pub(crate) struct SwitchGuard<'a>(&'a Gate);
+
+impl Drop for SwitchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.reopen();
+    }
+}
+
 /// Held by work on the device that goes on without the device lock
 #[derive(Debug)]
 pub struct Pass {
@@ -173,6 +183,17 @@ impl Gate {
         let mut s = self.lock();
         s.closed = true;
         s.long.iter().map(|(_, w)| *w).collect()
+    }
+
+    /// Closes the gate for a switch and returns a [`SwitchGuard`] that reopens it on drop.
+    /// If long work (re-signing, installing) is under way, leaves the gate open and returns it.
+    pub(crate) fn close_guard(&self) -> Result<SwitchGuard<'_>, Vec<Long>> {
+        let mut s = self.lock();
+        if !s.long.is_empty() {
+            return Err(s.long.iter().map(|(_, w)| *w).collect());
+        }
+        s.closed = true;
+        Ok(SwitchGuard(self))
     }
 
     /// Opens it again (the switch went back, or is done)
@@ -302,5 +323,30 @@ mod tests {
         let later = gate.admit(None).unwrap();
         assert!(later.current() && later.same_lease());
         tokio::time::timeout(Duration::from_millis(50), later.revoked()).await.expect_err("taken after the revocation");
+    }
+
+    /// `close_guard` refuses when long work is active without closing the gate, and its RAII guard reopens the gate on
+    /// drop (early return, future cancellation, or unwind)
+    #[test]
+    fn switch_guard_reopens_gate_on_drop_and_leaves_open_when_long_work_runs() {
+        let gate = Arc::new(Gate::default());
+        let install = gate.admit(Some(Long::Install)).unwrap();
+        assert_eq!(gate.close_guard().err(), Some(vec![Long::Install]));
+        gate.check_open().expect("gate stays open when long work rejects a switch");
+        drop(install);
+
+        {
+            let _guard = gate.close_guard().expect("no long work");
+            assert!(gate.check_open().is_err(), "gate is closed while SwitchGuard is alive");
+        }
+        gate.check_open().expect("dropping SwitchGuard reopens the gate");
+
+        let g = gate.clone();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = g.close_guard().expect("close for unwind test");
+            panic!("simulated failure during switch");
+        }));
+        assert!(res.is_err());
+        gate.check_open().expect("unwinding through SwitchGuard reopens the gate");
     }
 }

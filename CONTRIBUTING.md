@@ -21,12 +21,12 @@ cargo test --workspace --all-features --locked
 # Linux/macOS PTY regression; temporary settings only, no daemon or device actions
 python3 tests/terminal.py --binary target/debug/iphone-control --test-dir target/debug/deps
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-# the control page's tests (Node 22, no packages): the page is apps/iphone-control/web/, put together by build.rs
+# the control page's tests (Node 22, no packages): the page is crates/ictl-viewer/web/, put together by build.rs
 node --test tests/viewer/*.test.mjs
 # headless Chrome / Chromium CDP smoke test (Node 22, no packages; isolated temp dir & mock daemon, no device touched)
 node tests/viewer/smoke.mjs --binary target/debug/iphone-control
 # vendor/ is upstream code and isn't formatted; check only this repository's packages:
-for p in ictl-ax ictl-ui ictl-l10n ictl-webinspector ictl-device ictl-wda ictl-sign ictl-unlock ictl-daemon ictl-mcp ictl-protocol iphone-control; do cargo fmt -p $p -- --check; done
+for p in ictl-fs ictl-ax ictl-ui ictl-l10n ictl-webinspector ictl-device ictl-wda ictl-sign ictl-unlock ictl-daemon ictl-mcp ictl-protocol ictl-video ictl-update ictl-viewer iphone-control; do cargo fmt -p $p -- --check; done
 ```
 
 Or, without Rust installed:

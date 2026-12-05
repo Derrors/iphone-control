@@ -15,11 +15,8 @@
 //!   not while other instances share the directory ([`AccountDir::require_known_origin`]). A state provisioned with
 //!   another address than the one configured is never sent to the configured one.
 
-use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::fs::File;
+use std::io;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -156,22 +153,13 @@ impl AccountDir {
 
     pub(crate) async fn lock_within(&self, wait: Duration) -> Result<AccountLock> {
         crate::restrict_dir(&self.dir)?;
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(self.dir.join(LOCK_FILE))?;
+        let f = ictl_fs::open_lock_file(&self.dir.join(LOCK_FILE), 0o600)?;
         let deadline = tokio::time::Instant::now() + wait;
         loop {
-            // SAFETY: a valid descriptor, owned by `f` for as long as the lock is used
-            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(AccountLock(f));
-            }
-            let e = io::Error::last_os_error();
-            if e.kind() != io::ErrorKind::WouldBlock {
-                return Err(e.into());
+            match ictl_fs::try_flock_nonblocking(&f, true) {
+                Ok(()) => return Ok(AccountLock(f)),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(SignError::AccountBusy);
@@ -205,7 +193,12 @@ impl AccountDir {
             return Ok(commit.generation);
         }
         let next = Commit { generation: commit.generation + 1, accounts_sha256: digest };
-        write_whole(&self.dir, COMMIT_FILE, &serde_json::to_vec_pretty(&next).map_err(io::Error::other)?)?;
+        ictl_fs::write_atomic(
+            &self.dir,
+            COMMIT_FILE,
+            &serde_json::to_vec_pretty(&next).map_err(io::Error::other)?,
+            0o600,
+        )?;
         Ok(next.generation)
     }
 
@@ -227,26 +220,6 @@ impl AccountDir {
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-/// `name` in `dir` replaced whole by `data`, private, on disk (data and name)
-fn write_whole(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dir.join(format!(".{name}.tmp-{}-{n}", std::process::id()));
-    let r = (|| {
-        let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, dir.join(name))?;
-        File::open(dir)?.sync_all()
-    })();
-    if r.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    r
 }
 
 #[cfg(test)]

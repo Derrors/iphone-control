@@ -63,7 +63,7 @@ impl Daemon {
         overlays: bool,
         restart_stuck: bool,
     ) -> crate::error::Result<ictl_device::ax::AxScreen> {
-        let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         let (mut restarted, mut rebuilt) = (false, false);
         loop {
             let t = self
@@ -74,7 +74,7 @@ impl Daemon {
             if r.is_err() {
                 t.close_ax().await;
             }
-            g.ax_used = Some(Instant::now());
+            g.session.ax_used = Some(Instant::now());
             if tunnel_timed_out(&r) {
                 self.drop_tunnel(g).await;
                 if !std::mem::replace(&mut rebuilt, true) {
@@ -100,7 +100,7 @@ impl Daemon {
         g: &mut Inner,
         wait: Duration,
     ) -> crate::error::Result<ictl_device::ax::AxScreen> {
-        let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         let (mut restarted, mut rebuilt) = (false, false);
         loop {
             let t = self
@@ -111,7 +111,7 @@ impl Daemon {
             if r.is_err() {
                 t.close_ax().await;
             }
-            g.ax_used = Some(Instant::now());
+            g.session.ax_used = Some(Instant::now());
             if tunnel_timed_out(&r) {
                 self.drop_tunnel(g).await;
                 if !std::mem::replace(&mut rebuilt, true) {
@@ -174,15 +174,15 @@ impl Daemon {
         let root = s.app.first().and_then(|e| e.frame).map(|f| ScreenSize { width: f.2, height: f.3 });
         let turned = root.filter(|r| r.width > 1.0 && r.height > 1.0).map(|r| r.width > r.height);
         let springboard_turn =
-            if s.springboard_front && g.info.as_ref().is_some_and(|i| i.product_type.starts_with("iPad")) {
+            if s.springboard_front && g.conn.info.as_ref().is_some_and(|i| i.product_type.starts_with("iPad")) {
                 self.springboard_rotation(g, turned).await
             } else {
                 None
             };
         let size = match root.filter(|r| r.width > 1.0 && r.height > 1.0) {
             Some(r) => {
-                if let Some(udid) = g.device.as_ref().map(|d| d.udid.clone())
-                    && g.persisted.record_screen(&udid, r.portrait())
+                if let Some(udid) = g.conn.device.as_ref().map(|d| d.udid.clone())
+                    && g.persisted.record_screen_size(&udid, r.portrait())
                 {
                     g.persisted.save(&self.cfg.state_file());
                 }
@@ -216,7 +216,7 @@ impl Daemon {
         pids.sort_unstable();
         pids.dedup();
         if pids.iter().any(|p| g.dev.web_pids.get(*p).is_none())
-            && let Some(device) = g.device.clone()
+            && let Some(device) = g.conn.device.clone()
             && let Ok(t) = self.ensure_tunnel(g, &device).await
             && let Ok(procs) = t.processes().await
         {
@@ -250,7 +250,7 @@ impl Daemon {
 
     /// The frontmost app's bundle ID (one request, no walk)
     pub(crate) async fn native_foreground(&self, g: &mut Inner) -> crate::error::Result<String> {
-        let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         let (mut restarted, mut rebuilt) = (false, false);
         let r = loop {
             let t = self.ensure_tunnel(g, &device).await?;
@@ -258,7 +258,7 @@ impl Daemon {
             if r.is_err() {
                 t.close_ax().await;
             }
-            g.ax_used = Some(Instant::now());
+            g.session.ax_used = Some(Instant::now());
             if tunnel_timed_out(&r) {
                 self.drop_tunnel(g).await;
                 if !std::mem::replace(&mut rebuilt, true) {
@@ -282,7 +282,7 @@ impl Daemon {
         if let Some(b) = g.dev.bundles.get(pid) {
             return Ok(b.clone());
         }
-        let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         let procs = self.ensure_tunnel(g, &device).await?.processes().await?;
         let exe = procs
             .into_iter()
@@ -341,7 +341,7 @@ impl Daemon {
 
     /// The interface's rotation, from SpringBoard (a lockdown service: no tunnel, no screenshot)
     pub(crate) async fn native_rotation(&self, g: &Inner) -> Option<Rotation> {
-        Box::pin(g.device.as_ref()?.interface_rotation()).await.ok().flatten()
+        Box::pin(g.conn.device.as_ref()?.interface_rotation()).await.ok().flatten()
     }
 
     /// The rotation to turn SpringBoard's frames by: the one recorded in the last second if the app element's frame
@@ -486,7 +486,7 @@ impl Daemon {
         g: &mut Inner,
         mut s: ictl_device::ax::AxScreen,
     ) -> crate::error::Result<Tree> {
-        if let Some(t) = g.tunnel.as_mut() {
+        if let Some(t) = g.session.tunnel.as_mut() {
             let (overlays, overlays_cutoff) = t.ax_overlays_report(s.app_pid).await;
             s.overlays = overlays;
             s.overlays_complete = overlays_cutoff.is_none();
@@ -503,7 +503,7 @@ impl Daemon {
         mut s: ictl_device::ax::AxScreen,
         mut prev: Tree,
     ) -> crate::error::Result<Tree> {
-        if let Some(t) = g.tunnel.as_mut() {
+        if let Some(t) = g.session.tunnel.as_mut() {
             let (overlays, overlays_cutoff) = t.ax_overlays_report(s.app_pid).await;
             if overlays.is_empty() && overlays_cutoff.is_none() {
                 return Ok(prev);
@@ -532,7 +532,7 @@ impl Daemon {
     /// After a swipe, waits for the list to stop (at most [`SCROLL_SETTLE`]): two reads in a row with the elements
     /// in the same place along the swipe. Says when it was still moving; a screen with few elements isn't waited for
     /// Also returns the read that saw it stop, confirmed by two reads, or the one read of a screen with few elements
-    /// (not confirmed), for the next look at the screen ([`crate::core::Inner::swiped_snap`]); none when it was still
+    /// (not confirmed), for the next look at the screen ([`crate::core::ReadCaches::swiped_snap`]); none when it was still
     /// moving
     pub(crate) async fn native_scrolled(
         &self,
@@ -826,7 +826,7 @@ mod sparse_tests {
     async fn sparse_fast_path_preserves_app_and_springboard_alerts() {
         let (d, dir) = crate::core::tests::test_daemon("sparse-alerts");
         let mut g = d.inner.lock().await;
-        g.persisted.screen = Some(ScreenSize { width: 430.0, height: 932.0 });
+        g.persisted.screen = Some(ictl_protocol::ScreenSize { width: 430.0, height: 932.0 });
         let make_alert = |label: &str| ictl_ax::Element {
             xc_type: 7, // Alert
             label: label.into(),

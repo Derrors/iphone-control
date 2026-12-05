@@ -127,7 +127,7 @@ impl Daemon {
             return Box::pin(self.native_replace(g, text, submit)).await;
         }
         // no HID way: the field can't be read without WDA
-        Err(Error::preflight(wda_down(&g.state, g.info.as_ref())))
+        Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref())))
     }
 
     /// HID 输入中文等按不出来的文字：经剪贴板粘贴（[`ictl_device::Tunnel::paste_text`]）。
@@ -139,8 +139,8 @@ impl Daemon {
         let n = text.chars().count();
         self.restore_pasteboard(g, false).await;
         self.hid(g).await.map_err(|e| Error::action(Delivery::NotSent, FailureStage::Connect, e))?;
-        let r = Box::pin(g.tunnel.as_mut().expect("hid() 刚建好隧道").paste_text(text)).await;
-        g.hid_used = Some(Instant::now());
+        let r = Box::pin(g.session.tunnel.as_mut().expect("hid() 刚建好隧道").paste_text(text)).await;
+        g.session.hid_used = Some(Instant::now());
         let pending = match r {
             Ok(p) => p,
             Err(e @ (DeviceError::InvalidInput(_) | DeviceError::PasteNotSent(_))) => return Err(Error::preflight(e)),
@@ -190,7 +190,7 @@ impl Daemon {
             return;
         }
         let Some((_, p)) = g.dev.pending_paste.take() else { return };
-        let Some(device) = g.device.clone() else { return };
+        let Some(device) = g.conn.device.clone() else { return };
         let r = match self.ensure_tunnel(g, &device).await {
             Ok(t) => Box::pin(t.restore_pasteboard(p)).await,
             Err(e) => ClipboardRestore::Failed(e.to_string()),

@@ -14,6 +14,7 @@ debug-cmds = ["idevice/tunnel_mtu_probe"]
 
 [dependencies]
 ictl-ax.workspace = true
+ictl-protocol.workspace = true
 ictl-ui.workspace = true
 ictl-l10n.workspace = true
 ictl-webinspector.workspace = true

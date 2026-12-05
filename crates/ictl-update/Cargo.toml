@@ -1,0 +1,36 @@
+[package]
+name = "ictl-update"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "发行版检查、自动更新事务、多实例编队升级与后台服务管理"
+
+[dependencies]
+ictl-fs.workspace = true
+ictl-l10n.workspace = true
+ictl-protocol.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+flate2.workspace = true
+libc.workspace = true
+plist.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+rustls.workspace = true
+

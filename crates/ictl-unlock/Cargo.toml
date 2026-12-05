@@ -10,14 +10,13 @@ homepage.workspace = true
 description = "锁屏自动解锁（默认关闭）"
 
 [dependencies]
+ictl-fs.workspace = true
 ictl-l10n.workspace = true
 ictl-ui.workspace = true
-ictl-wda.workspace = true
-libc.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
+ictl-fs = { workspace = true, features = ["test-hooks"] }
 uuid.workspace = true

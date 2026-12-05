@@ -20,7 +20,7 @@ impl Daemon {
         }
         self.gate.check_open()?;
         let g = self.inner.lock().await;
-        if !g.lease.as_ref().is_some_and(|l| l.is_for(udid)) {
+        if !g.conn.lease.as_ref().is_some_and(|l| l.is_for(udid)) {
             return Err(ictl_l10n::trf!(
                 "这个实例没有在控制 {udid}，不能替它做设置",
                 "This instance doesn't control {udid}, so it can't do its setup"
@@ -28,6 +28,7 @@ impl Daemon {
             .into());
         }
         let device = g
+            .conn
             .device
             .clone()
             .filter(|d| d.udid.eq_ignore_ascii_case(udid))

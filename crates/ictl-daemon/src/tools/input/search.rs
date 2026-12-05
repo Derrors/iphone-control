@@ -132,7 +132,7 @@ impl Daemon {
         Box::pin(self.swipe(g, Stroke { from, to, seconds: SEARCH_SWIPE_SECONDS, hold: 0.0 }, None, false)).await?;
         // the read that saw the list stop is the screen now: not read again (about 0.3 s a swipe, 8 to 15 a search)
         if let Some(tree) = self.swiped(g).await {
-            g.elements_cache = Some((Instant::now(), tree.clone()));
+            g.cache.elements = Some((Instant::now(), tree.clone()));
             g.dev.seen.saw_tree(&tree);
             return Ok(tree);
         }
@@ -144,10 +144,10 @@ impl Daemon {
     /// SpringBoard shows over it (an alert) is read now
     async fn swiped(&self, g: &mut Inner) -> Option<Tree> {
         let usable = |at: &Instant, still: bool| still && at.elapsed() < SWIPED_TREE_FRESH;
-        if let Some(s) = g.swiped_tree.take().filter(|s| usable(&s.at, s.still)) {
+        if let Some(s) = g.cache.swiped_tree.take().filter(|s| usable(&s.at, s.still)) {
             return Some(s.read);
         }
-        let s = g.swiped_snap.take().filter(|s| usable(&s.at, s.still))?;
+        let s = g.cache.swiped_snap.take().filter(|s| usable(&s.at, s.still))?;
         Box::pin(self.with_overlays(g, s.read)).await.ok()
     }
 
@@ -301,7 +301,7 @@ impl Daemon {
             return Err(Error::preflight(stopped_searching(scrolled + back)));
         }
         if let Some(drift) = self.check_tap_target_context(g, &tree, x, y).await {
-            g.elements_cache = None;
+            g.cache.elements = None;
             return Ok((drift, true));
         }
         self.tap_at(g, x, y).await?;
@@ -334,7 +334,7 @@ impl Daemon {
         let mut current_landscape = None;
         if let Route::Native = self.route(g) {
             if tree.app_pid.is_some()
-                && let Some(t) = g.tunnel.as_mut()
+                && let Some(t) = g.session.tunnel.as_mut()
                 && let Ok(pid) = t.ax_frontmost_pid(Duration::from_millis(500)).await
             {
                 current_pid = Some(pid);

@@ -15,16 +15,13 @@ pub mod detached;
 pub mod devices;
 mod devtools;
 mod doctor;
-pub mod envfmt;
 pub mod error;
 pub mod eventlog;
 mod forward;
 mod hidmark;
 pub mod imaging;
-pub mod instance;
 pub mod lease;
 pub mod machine;
-pub mod maintenance;
 mod mjpeg;
 pub mod notify;
 pub mod procs;
@@ -43,6 +40,7 @@ mod wifi;
 pub use wifi::WIFI_MIN_IOS;
 
 pub use ictl_protocol as protocol;
+pub use ictl_protocol::{envfmt, instance, maintenance};
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -132,7 +130,6 @@ async fn instance_lock(root: &std::path::Path, name: &str, wait: std::time::Dura
 /// The lock beside `socket` (`ctl.lock`) a daemon holds for as long as it runs, if none does now: whoever holds it
 /// knows no daemon serves that socket (`instance remove` deletes an instance only while holding it). Never waits
 pub fn try_lifecycle_lock(socket: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let file = match std::fs::OpenOptions::new()
         .read(true)
@@ -147,49 +144,28 @@ pub fn try_lifecycle_lock(socket: &std::path::Path) -> std::io::Result<Option<st
             if let Some(dir) = socket.parent() {
                 std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
             }
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(socket.with_extension("lock"))?
+            ictl_fs::open_lock_file(&socket.with_extension("lock"), 0o600)?
         }
         Err(e) => return Err(e),
     };
-    // SAFETY: a valid descriptor, owned by `file` for as long as the lock is held
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(Some(file));
+    match ictl_fs::try_flock_nonblocking(&file, true) {
+        Ok(()) => Ok(Some(file)),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(e),
     }
-    let e = std::io::Error::last_os_error();
-    if e.kind() == std::io::ErrorKind::WouldBlock { Ok(None) } else { Err(e) }
 }
 
 /// The lock beside the socket (`ctl.lock`), held while the daemon runs; waits up to `wait` for another daemon that is
 /// stopping, and gives up at once when one answers on the socket
 async fn single_instance(socket: &std::path::Path, wait: std::time::Duration) -> anyhow::Result<std::fs::File> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
     let path = socket.with_extension("lock");
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)?;
+    let file = ictl_fs::open_lock_file(&path, 0o600)?;
     let deadline = Instant::now() + wait;
     loop {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(file);
-        }
-        // held by another daemon (or interrupted): wait for it below. Anything else (a file system without flock)
-        // won't change by waiting, and isn't another daemon
-        let e = std::io::Error::last_os_error();
-        if !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) {
-            return Err(anyhow::Error::new(e).context(path.display().to_string()));
+        match ictl_fs::try_flock_nonblocking(&file, true) {
+            Ok(()) => return Ok(file),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(anyhow::Error::new(e).context(path.display().to_string())),
         }
         let running =
             || ictl_l10n::trf!("已经有守护进程在运行（{}）", "A daemon is already running ({})", socket.display());
@@ -936,7 +912,7 @@ mod tests {
     async fn a_resign_for_another_device_is_refused_before_signing() {
         let (d, dir) = core::tests::test_daemon("resign-expect");
         let usb = ictl_device::UsbDevice { udid: "00008130-00000000000000AA".into(), device_id: 1 };
-        d.inner.lock().await.device = Some(ictl_device::Device::from_usb(&usb));
+        d.inner.lock().await.conn.device = Some(ictl_device::Device::from_usb(&usb));
         let (req, _, ctx, _) =
             parse_request(br#"{"op":"resign","force":true,"expect_udid":"00008020-00000000000000BB"}"#).unwrap();
         assert_eq!(req, protocol::Request::Resign { force: true });
@@ -945,7 +921,7 @@ mod tests {
             matches!(&r, protocol::Response::Error { message, .. } if message.contains("00008020-00000000000000BB")),
             "{r:?}"
         );
-        assert!(!d.inner.lock().await.resigning, "never started");
+        assert!(!d.inner.lock().await.upkeep.resigning, "never started");
         let log = std::fs::read_to_string(dir.join("logs/daemon.log")).unwrap_or_default();
         assert!(!log.contains("开始重签") && !log.contains("Re-signing started"), "{log}");
         std::fs::remove_dir_all(dir).unwrap();
@@ -1004,7 +980,7 @@ mod tests {
         let rs2 = watchdog::RunState::new(state_file.clone());
         let inc1 = rs2.on_startup_at(base + 10, 1002, true).expect("unexpected exit detected");
         report_abnormal_restart(&d1, inc1).await;
-        assert!(d1.inner.lock().await.dedup.was_sent("daemon"));
+        assert!(d1.inner.lock().await.upkeep.dedup.was_sent("daemon"));
 
         // Daemon 2 also crashes 5 s later -> Daemon 3 logs suppression and does not emit a second notification.
         let d2 = make_daemon();
@@ -1013,7 +989,7 @@ mod tests {
         assert_eq!(inc2.suppressed_by_cooldown, Some(1));
         assert!(inc2.notify.is_none());
         report_abnormal_restart(&d2, inc2).await;
-        assert!(!d2.inner.lock().await.dedup.was_sent("daemon"));
+        assert!(!d2.inner.lock().await.upkeep.dedup.was_sent("daemon"));
 
         // Watchdog triggers after cooldown expires -> Daemon 4 logs watchdog cause and dispatches summary alert.
         let after_cd = base + 10 + watchdog::ALERT_COOLDOWN.as_secs();
@@ -1031,7 +1007,7 @@ mod tests {
             })
         );
         report_abnormal_restart(&d3, inc3).await;
-        assert!(d3.inner.lock().await.dedup.was_sent("daemon"));
+        assert!(d3.inner.lock().await.upkeep.dedup.was_sent("daemon"));
 
         let log_text = std::fs::read_to_string(dir.join("logs/daemon.log")).unwrap();
         assert!(log_text.contains("1001") && log_text.contains("605"), "{log_text}");

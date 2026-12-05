@@ -398,8 +398,8 @@ impl Daemon {
         // a paste through the WDA-down path may still wait to be put back
         self.restore_pasteboard(g, false).await;
         self.hid(g).await.map_err(|e| Error::action(Delivery::NotSent, FailureStage::Connect, e))?;
-        let r = Box::pin(g.tunnel.as_mut().expect("hid() 刚建好隧道").paste_text(text)).await;
-        g.hid_used = Some(Instant::now());
+        let r = Box::pin(g.session.tunnel.as_mut().expect("hid() 刚建好隧道").paste_text(text)).await;
+        g.session.hid_used = Some(Instant::now());
         let pending = match r {
             Ok(p) => p,
             Err(e @ (DeviceError::InvalidInput(_) | DeviceError::PasteNotSent(_))) => return Err(Error::preflight(e)),
@@ -519,7 +519,7 @@ impl Daemon {
         g: &mut Inner,
         before: &ictl_device::ax::AxScreen,
     ) -> Result<Option<(f64, f64)>, String> {
-        let Some(t) = g.tunnel.as_mut() else { return Ok(None) };
+        let Some(t) = g.session.tunnel.as_mut() else { return Ok(None) };
         let s = match t.ax_frontmost_pid(Duration::from_secs(1)).await {
             Ok(pid) if pid != before.app_pid => {
                 self.ax_snapshot_with(g, AX_WAIT, false, false).await.map_err(|e| e.to_string())?
@@ -554,7 +554,7 @@ impl Daemon {
         if *renewed {
             return false;
         }
-        let Some(device) = g.device.clone() else { return false };
+        let Some(device) = g.conn.device.clone() else { return false };
         *renewed = Box::pin(self.restart_stuck_ax(g, &device, why)).await;
         *renewed
     }

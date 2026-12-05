@@ -13,7 +13,7 @@ const UNLOCK_SETTLE: Duration = Duration::from_millis(700);
 impl Daemon {
     /// Whether the phone is locked (lockdown's `PasswordProtected`)
     pub(crate) async fn native_locked(&self, g: &mut Inner) -> crate::error::Result<bool> {
-        let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         Ok(device.passcode_locked().await?)
     }
 
@@ -51,8 +51,8 @@ struct NativeScreen<'a> {
 /// the session is closed first, and the elements come back a moment after. The next tap opens it again (about 0.5 s).
 /// Not before the last touch has landed ([`TOUCH_LANDS`])
 async fn read_lock_screen(d: &Daemon, g: &mut Inner) -> crate::error::Result<(elements::Source, ScreenSize, i64)> {
-    let was_open = g.tunnel.as_ref().is_some_and(ictl_device::Tunnel::hid_open);
-    if was_open && let Some(left) = touch_lands_in(g.hid_used.map(|t| t.elapsed())) {
+    let was_open = g.session.tunnel.as_ref().is_some_and(ictl_device::Tunnel::hid_open);
+    if was_open && let Some(left) = touch_lands_in(g.session.hid_used.map(|t| t.elapsed())) {
         tokio::time::sleep(left).await;
     }
     crate::core::close_hid(g).await;
@@ -67,7 +67,7 @@ async fn read_lock_screen(d: &Daemon, g: &mut Inner) -> crate::error::Result<(el
             );
             // the next touch reopens HID no sooner than the gap after this read, as it used to (the read can take
             // from 0.1 to 3 s)
-            g.hid_closed_at = Some(Instant::now());
+            g.session.hid_closed_at = Some(Instant::now());
             return Ok(read);
         }
         tokio::time::sleep(Duration::from_millis(150)).await;

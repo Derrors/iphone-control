@@ -143,8 +143,8 @@ impl Daemon {
         self.may_take(&target.udid)?;
         let label = device_label(&target);
         let same_online = was_online
-            && (g.lease.as_ref().is_some_and(|l| l.is_for(&target.udid))
-                || g.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&target.udid)));
+            && (g.conn.lease.as_ref().is_some_and(|l| l.is_for(&target.udid))
+                || g.conn.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&target.udid)));
         if same_online {
             if left(gone) {
                 return Err(cancelled());
@@ -166,8 +166,8 @@ impl Daemon {
         // Require holding the target's lease before short-circuiting: after a restart with a persisted
         // `selected_udid`, another instance may have taken the lease while the device was offline.
         let same_offline = !was_online
-            && g.device.is_none()
-            && g.lease.as_ref().is_some_and(|l| l.is_for(&target.udid))
+            && g.conn.device.is_none()
+            && g.conn.lease.as_ref().is_some_and(|l| l.is_for(&target.udid))
             && g.persisted.selected_udid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&target.udid));
         if same_offline {
             if left(gone) {
@@ -188,12 +188,16 @@ impl Daemon {
         drop(g);
         let lease = self.claim_for_switch(&target.udid, holder, &label).await?;
         let g = lock_or_gone(&self.inner, gone).await?;
-        if was_online && !g.connected.iter().any(|d| d.udid.eq_ignore_ascii_case(&target.udid)) {
+        if was_online && !g.conn.connected.iter().any(|d| d.udid.eq_ignore_ascii_case(&target.udid)) {
             return Err(ictl_l10n::tr!("设备刚刚断开了", "the device just disconnected").into());
         }
         let from_log = ictl_l10n::in_own_lang(|| current_device_label(&g));
-        let g = if g.device.is_some() { self.drain_old(g).await? } else { g };
-        let mut g = g;
+        let (mut g, switch_guard) = if g.conn.device.is_some() {
+            let (g, sg) = self.drain_old(g).await?;
+            (g, Some(sg))
+        } else {
+            (g, None)
+        };
         // 7. the caller still there, the registry again, then the selection on disk: otherwise back to the old device
         //    (prepared again by the next round, its lease still held)
         let mut commit = || -> Result<Option<ictl_device::Endpoint>> {
@@ -202,7 +206,7 @@ impl Daemon {
             }
             self.may_take(&target.udid)?;
             // A USB replug or wireless revocation can replace the endpoint while we are draining.
-            let seen = g.connected.iter().find(|d| d.udid.eq_ignore_ascii_case(&target.udid)).cloned();
+            let seen = g.conn.connected.iter().find(|d| d.udid.eq_ignore_ascii_case(&target.udid)).cloned();
             if was_online && seen.is_none() {
                 return Err(ictl_l10n::tr!("设备刚刚断开了", "the device just disconnected").into());
             }
@@ -214,7 +218,7 @@ impl Daemon {
             Ok(seen) => seen,
             Err(e) => {
                 self.publish(&g);
-                self.gate.reopen();
+                drop(switch_guard);
                 return Err(e);
             }
         };
@@ -231,26 +235,26 @@ impl Daemon {
             self.maybe_block_identity(&mut g).await;
             self.describe_lease(&mut g);
             self.publish(&g);
-            self.gate.reopen();
+            drop(switch_guard);
             Ok(self.switched(&g, &target, &label))
         } else {
             self.log.log(&ictl_l10n::log_trf!(
                 "切换设备（离线预选）：{from_log} → {target_log}（来源：{origin}）",
                 "Switched device (offline): {from_log} -> {target_log} (via {origin})"
             ));
-            g.device = None;
-            g.info = None;
-            g.handoff = None;
-            g.missing = None;
-            g.offline_wifi = g.persisted.wifi_enabled(&target.udid) && !g.persisted.wifi_is_blocked(&target.udid);
-            g.offline_since = Some(Instant::now());
-            g.offline_target = (!target.name.is_empty() || !target.product_type.is_empty())
+            g.conn.device = None;
+            g.conn.info = None;
+            g.conn.handoff = None;
+            g.conn.missing = None;
+            g.conn.offline_wifi = g.persisted.wifi_enabled(&target.udid) && !g.persisted.wifi_is_blocked(&target.udid);
+            g.conn.offline_since = Some(Instant::now());
+            g.conn.offline_target = (!target.name.is_empty() || !target.product_type.is_empty())
                 .then(|| ictl_l10n::in_own_lang(|| crate::notify::Target::of(Some(&target))));
             self.set_state(&mut g, crate::machine::DeviceState::Absent);
             self.sync_discovery(&g);
             self.describe_lease(&mut g);
             self.publish(&g);
-            self.gate.reopen();
+            drop(switch_guard);
             self.wake.notify_one();
             Ok(ictl_l10n::trf!(
                 "已预选 {label}（当前离线），之后固定控制这台；设备上线后会自动接管，先用 iphone-control status 或 iphone_status 确认就绪",
@@ -282,7 +286,7 @@ impl Daemon {
             )
             .into());
         }
-        let current = g.device.as_ref().map(|d| d.udid.clone()).or_else(|| self.pinned(&g));
+        let current = g.conn.device.as_ref().map(|d| d.udid.clone()).or_else(|| self.pinned(&g));
         if !current.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(udid)) {
             return Err(ictl_l10n::trf!(
                 "默认实例现在控制的不是 {udid}，没有固定",
@@ -312,7 +316,7 @@ impl Daemon {
         if q.is_empty() {
             return None;
         }
-        if let Some((udid, entry)) = g.infos.iter().find(|(k, _)| k.eq_ignore_ascii_case(q)) {
+        if let Some((udid, entry)) = g.conn.infos.iter().find(|(k, _)| k.eq_ignore_ascii_case(q)) {
             return Some(
                 entry
                     .value
@@ -353,17 +357,17 @@ impl Daemon {
             "切回自动选设备（来源：{origin}）",
             "Switched to automatic device selection (via {origin})"
         ));
-        if g.missing.is_some() {
+        if g.conn.missing.is_some() {
             self.offline(g).await;
-            g.missing = None;
+            g.conn.missing = None;
             self.offline_lease(g);
             self.publish(g);
             self.wake.notify_one();
         }
         self.selection_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(match g.info.as_ref().filter(|_| g.device.is_some()) {
+        Ok(match g.conn.info.as_ref().filter(|_| g.conn.device.is_some()) {
             Some(i) => ictl_l10n::trf!("已改回自动选;正在控制 {},它断开时换成别的接着的设备", "Back to automatic; controlling {}, switches to another connected device when it disconnects", device_label(i)),
-            None if g.connected.is_empty() => ictl_l10n::tr!("已改回自动选;现在没接设备,接上后自动控制它", "Back to automatic; no device connected now, it takes over the next one plugged in").into(),
+            None if g.conn.connected.is_empty() => ictl_l10n::tr!("已改回自动选;现在没接设备,接上后自动控制它", "Back to automatic; no device connected now, it takes over the next one plugged in").into(),
             None => ictl_l10n::tr!("已改回自动选;10 秒内接管接着的设备,先用 iphone-control status 或 iphone_status 确认就绪", "Back to automatic; it takes over a connected device within 10 seconds, check readiness with iphone-control status or iphone_status first").into(),
         })
     }
@@ -469,7 +473,7 @@ impl Daemon {
         // Physical detach/replug can occur while the round waits without Inner.
         #[cfg(not(test))]
         self.note_connected(&mut g, self.list_endpoints().await.ok()?).await;
-        if !g.connected.contains(target) {
+        if !g.conn.connected.contains(target) {
             self.wake.notify_one();
             return None;
         }
@@ -477,27 +481,24 @@ impl Daemon {
     }
 
     /// Steps 2 to 6 for the device controlled now: the gate closed, the work on it ended or waited for, its session
-    /// closed. `Err`: back as it was (the gate open, the device kept), saying what is under way. On success the gate
-    /// stays closed, for the caller to open
+    /// closed. `Err`: back as it was (the gate reopened automatically via [`crate::admission::SwitchGuard`], the
+    /// device kept), saying what is under way. On success returns the RAII guard keeping the gate closed until the
+    /// caller publishes the new state and drops it.
     async fn drain_old<'a>(
         &'a self,
         mut g: tokio::sync::MutexGuard<'a, Inner>,
-    ) -> Result<tokio::sync::MutexGuard<'a, Inner>> {
-        // 2. closed under the device lock: a request that gets the lock after this finds it so
-        let long = self.gate.close();
-        // 3. long work isn't waited for (v1 doesn't queue a switch behind it)
-        if !long.is_empty() {
-            self.gate.reopen();
+    ) -> Result<(tokio::sync::MutexGuard<'a, Inner>, crate::admission::SwitchGuard<'a>)> {
+        // 2 & 3. closed under the device lock; long work isn't waited for (v1 doesn't queue a switch behind it)
+        let switch_guard = self.gate.close_guard().map_err(|long| {
             let what: Vec<&str> = long.iter().map(|l| l.describe()).collect();
-            return Err(ictl_l10n::trf!(
+            ictl_l10n::trf!(
                 "当前设备上{}，没有切换；做完后再切换",
                 "{} on the current device; not switched. Switch once it is done",
                 what.join(ictl_l10n::tr!("、", ", "))
             )
-            .into());
-        }
-        let starting = g.starting.take();
-        let preparing = g.preparing.take();
+        })?;
+        let starting = g.session.starting.take();
+        let preparing = g.session.preparing.take();
         drop(g);
         // 4. without the device lock: work let in may need it to finish
         self.gate.revoke_streams();
@@ -511,8 +512,7 @@ impl Daemon {
             let _ = h.await;
         }
         if let Err(left) = self.gate.drain(DRAIN).await {
-            // 5. back: the old device, its lease and the selection as they were
-            self.gate.reopen();
+            // 5. back: `switch_guard` drops and reopens the gate; the old device, its lease and selection stay as they were
             return Err(ictl_l10n::trf!(
                 "当前设备上还有 {left} 个操作在进行（{} 秒内没结束），没有切换；稍后再试",
                 "{left} operations are still under way on the current device (not done within {} s); not switched. Try again shortly",
@@ -522,18 +522,18 @@ impl Daemon {
         }
         // 6. the old device's session closes
         let mut g = self.inner.lock().await;
-        if let Some(old) = g.device.clone() {
+        if let Some(old) = g.conn.device.clone() {
             self.connection_changed(&mut g, &old.udid);
             self.forget_device(&mut g).await;
             old.disconnect_wifi();
-            g.handoff = None;
-            g.missing = None;
-            g.offline_wifi = false;
-            g.offline_target = None;
-            g.device = None;
-            g.info = None;
+            g.conn.handoff = None;
+            g.conn.missing = None;
+            g.conn.offline_wifi = false;
+            g.conn.offline_target = None;
+            g.conn.device = None;
+            g.conn.info = None;
         }
-        Ok(g)
+        Ok((g, switch_guard))
     }
 
     /// Whether this host has a lockdown pairing record for `udid` (overridden in unit tests via `test_paired_udids`)
@@ -602,9 +602,9 @@ fn select_origin(source: Option<&str>, peer: Option<u32>) -> String {
 }
 
 fn current_device_label(g: &Inner) -> String {
-    if let Some(info) = g.info.as_ref().filter(|_| g.device.is_some()) {
+    if let Some(info) = g.conn.info.as_ref().filter(|_| g.conn.device.is_some()) {
         device_label(info)
-    } else if let Some(dev) = &g.device {
+    } else if let Some(dev) = &g.conn.device {
         dev.udid.clone()
     } else if let Some(sel) = &g.persisted.selected_udid {
         sel.clone()
@@ -633,10 +633,10 @@ mod tests {
     async fn controlling_a(tag: &str) -> (Arc<Daemon>, std::path::PathBuf) {
         let (d, dir) = crate::core::tests::test_daemon(tag);
         let mut g = d.inner.lock().await;
-        g.connected = vec![usb(A, 1), usb(B, 2)];
+        g.conn.connected = vec![usb(A, 1), usb(B, 2)];
         let Claim::Got(l) = try_claim(&d.cfg.devices_dir(), A, d.holder(&g)).unwrap() else { panic!("free") };
         d.took(&mut g, l);
-        g.device = Some(Device::from_endpoint(&usb(A, 1)));
+        g.conn.device = Some(Device::from_endpoint(&usb(A, 1)));
         drop(g);
         (d, dir)
     }
@@ -655,9 +655,9 @@ mod tests {
             let (d, dir) = controlling_a(if revoke { "handoff-revoke" } else { "handoff-drain" }).await;
             let target = usb(A, 3);
             let mut g = d.inner.lock().await;
-            g.device = Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) }));
+            g.conn.device = Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) }));
             g.persisted.set_wifi(A, true);
-            g.connected = vec![target.clone()];
+            g.conn.connected = vec![target.clone()];
             let request = d.gate.admit(None).unwrap();
             let stream = d.gate.admit(None).unwrap();
             let (drained, ()) = tokio::join!(d.drain_for_handoff(g, &target), async {
@@ -665,11 +665,11 @@ mod tests {
                 assert!(d.gate.admit(None).is_err());
                 drop(stream);
                 let mut g = d.inner.lock().await;
-                assert_eq!(g.device.as_ref().unwrap().link(), Link::Wifi);
+                assert_eq!(g.conn.device.as_ref().unwrap().link(), Link::Wifi);
                 assert!(request.current());
                 if revoke {
                     d.block_wifi(&mut g, A).await;
-                    assert!(g.device.is_none());
+                    assert!(g.conn.device.is_none());
                     assert!(!request.current());
                 }
                 drop(request);
@@ -691,8 +691,8 @@ mod tests {
         let (d, dir) = controlling_a("handoff-long-work").await;
         let target = usb(A, 3);
         let mut g = d.inner.lock().await;
-        g.device = Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) }));
-        g.connected = vec![target.clone()];
+        g.conn.device = Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) }));
+        g.conn.connected = vec![target.clone()];
         let install = d.gate.admit(Some(Long::Install)).unwrap();
         let resign = d.gate.admit(Some(Long::Resign)).unwrap();
         let stream = d.gate.admit(None).unwrap();
@@ -707,7 +707,7 @@ mod tests {
             assert!(timeout(Duration::ZERO, stream.revoked()).await.is_err());
             assert_eq!(d.endpoint_id(), endpoint);
             g = d.inner.lock().await;
-            assert_eq!(g.device.as_ref().unwrap().link(), Link::Wifi);
+            assert_eq!(g.conn.device.as_ref().unwrap().link(), Link::Wifi);
         }
         drop(install);
         assert!(timeout(Duration::ZERO, d.wake.notified()).await.is_err(), "re-signing is still active");
@@ -722,7 +722,7 @@ mod tests {
         let (mut g, paused) = drained.expect("short work drained");
         assert!(d.gate.check_open().is_err());
         d.online(&mut g, &target, Some(paused)).await;
-        assert_eq!(g.device.as_ref().unwrap().link(), Link::Usb);
+        assert_eq!(g.conn.device.as_ref().unwrap().link(), Link::Usb);
         assert_ne!(d.endpoint_id(), endpoint);
         assert!(d.gate.check_open().is_ok());
         std::fs::remove_dir_all(dir).unwrap();
@@ -733,22 +733,22 @@ mod tests {
         let (d, dir) = controlling_a("handoff-deferred").await;
         let target = usb(A, 3);
         let mut g = d.inner.lock().await;
-        g.device = Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) }));
-        g.connected = vec![target.clone()];
+        g.conn.device = Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) }));
+        g.conn.connected = vec![target.clone()];
         let install = d.gate.admit(Some(crate::admission::Long::Install)).unwrap();
         assert!(d.drain_for_handoff(g, &target).await.is_none());
         assert!(install.current());
         g = d.inner.lock().await;
-        assert_eq!(g.device.as_ref().unwrap().link(), Link::Wifi);
+        assert_eq!(g.conn.device.as_ref().unwrap().link(), Link::Wifi);
         drop(install);
-        g.missing = Some(crate::devices::Missing {
+        g.conn.missing = Some(crate::devices::Missing {
             udid: A.into(),
             link: Link::Wifi,
             since: std::time::Instant::now(),
             was_ready: true,
         });
         d.select_auto(&mut g, "test").await.unwrap();
-        assert!(g.missing.is_none() && g.device.is_none() && d.controlled_udid().is_none());
+        assert!(g.conn.missing.is_none() && g.conn.device.is_none() && d.controlled_udid().is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -758,9 +758,9 @@ mod tests {
             let (d, dir) = controlling_a("handoff-long-revoke").await;
             let target = usb(A, 3);
             let mut g = d.inner.lock().await;
-            g.device = Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) }));
+            g.conn.device = Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) }));
             g.persisted.set_wifi(A, true);
-            g.connected = vec![target.clone()];
+            g.conn.connected = vec![target.clone()];
             let install = d.gate.admit(Some(crate::admission::Long::Install)).unwrap();
             let stream = d.gate.admit(None).unwrap();
             assert!(d.drain_for_handoff(g, &target).await.is_none());
@@ -768,10 +768,10 @@ mod tests {
             if block_identity {
                 d.block_wifi(&mut g, A).await;
             } else {
-                g.connected.clear(); // Revoke locally after the cable was removed again.
+                g.conn.connected.clear(); // Revoke locally after the cable was removed again.
                 d.configure_wifi(&mut g, Some(A), false).await.unwrap();
             }
-            assert!(g.device.is_none() && !install.current());
+            assert!(g.conn.device.is_none() && !install.current());
             tokio::time::timeout(std::time::Duration::ZERO, stream.revoked()).await.expect("revoked immediately");
             std::fs::remove_dir_all(dir).unwrap();
         }
@@ -785,7 +785,7 @@ mod tests {
             let wireless = Endpoint { link: Link::Wifi, ..usb(B, 2) };
             {
                 let mut g = d.inner.lock().await;
-                g.connected = vec![usb(A, 1), wireless];
+                g.conn.connected = vec![usb(A, 1), wireless];
                 g.persisted.set_wifi(B, true);
             }
             let pass = d.gate.admit(None).unwrap();
@@ -803,11 +803,11 @@ mod tests {
             {
                 let mut g = d.inner.lock().await;
                 g.persisted.set_wifi(B, false);
-                g.connected = vec![usb(A, 1), phone_usb.clone()];
+                g.conn.connected = vec![usb(A, 1), phone_usb.clone()];
             }
             drop(pass);
             select.await.unwrap().unwrap();
-            assert!(d.inner.lock().await.device.as_ref().unwrap().is_endpoint(&phone_usb));
+            assert!(d.inner.lock().await.conn.device.as_ref().unwrap().is_endpoint(&phone_usb));
             std::fs::remove_dir_all(dir).unwrap();
         })
         .await;
@@ -837,7 +837,7 @@ mod tests {
             // the snapshot says B as the answer comes back: a task or a stream opened right after goes by it
             assert_eq!(d.controlled_udid().as_deref(), Some(B));
             let g = d.inner.lock().await;
-            assert!(g.lease.as_ref().is_some_and(|l| l.is_for(B)));
+            assert!(g.conn.lease.as_ref().is_some_and(|l| l.is_for(B)));
             assert_eq!(g.persisted.selected_udid.as_deref(), Some(B));
             drop(g);
             assert!(free(&d, A), "the old lease went");
@@ -868,7 +868,7 @@ mod tests {
             *d.claim_for.lock().unwrap() = Some(A.into());
             *d.claimed.lock().unwrap() = Some(l);
             let mut g = d.inner.lock().await;
-            g.connected = vec![usb(B, 2)];
+            g.conn.connected = vec![usb(B, 2)];
             assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Device(u) if u.udid == B));
             drop(g);
             assert!(free(&d, A), "let go of");
@@ -888,9 +888,9 @@ mod tests {
             let mut g = d.inner.lock().await;
             d.let_go(&mut g).await;
             assert!(!free(&d, A), "still held by the re-signing");
-            g.connected = vec![usb(B, 2)];
+            g.conn.connected = vec![usb(B, 2)];
             assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Offline));
-            assert!(g.lease.is_none(), "B isn't taken while A's work goes on");
+            assert!(g.conn.lease.is_none(), "B isn't taken while A's work goes on");
             drop(resign);
             assert!(free(&d, A));
             assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Device(u) if u.udid == B));
@@ -917,7 +917,7 @@ mod tests {
             assert!(e.contains('1'), "{e}");
             assert!(short.current(), "the old lease is still the one held");
             let g = d.inner.lock().await;
-            assert!(g.lease.as_ref().is_some_and(|l| l.is_for(A)) && g.device.is_some());
+            assert!(g.conn.lease.as_ref().is_some_and(|l| l.is_for(A)) && g.conn.device.is_some());
             assert_eq!(g.persisted.selected_udid, None);
             drop(g);
             assert!(free(&d, B), "the new lease was let go");
@@ -939,12 +939,12 @@ mod tests {
             let e = d.select(B, &mut None).await.unwrap_err().to_string();
             assert!(e.contains("ipad"), "{e}");
             drop(theirs);
-            // state.json can't be replaced: a directory where its temporary file goes
-            std::fs::create_dir_all(d.cfg.state_file().with_extension("json.tmp")).unwrap();
+            // state.json can't be replaced: a directory in its place makes rename fail (even as root)
+            std::fs::create_dir_all(d.cfg.state_file()).unwrap();
             let e = d.select(B, &mut None).await.unwrap_err().to_string();
             assert!(e.contains("state.json"), "{e}");
             let g = d.inner.lock().await;
-            assert!(g.lease.as_ref().is_some_and(|l| l.is_for(A)));
+            assert!(g.conn.lease.as_ref().is_some_and(|l| l.is_for(A)));
             assert_eq!(g.persisted.selected_udid, None);
             drop(g);
             assert!(free(&d, B));
@@ -964,12 +964,12 @@ mod tests {
             let mut cfg = crate::Config::from_env(&dir);
             cfg.registry = dir.join("instances");
             let d = Daemon::new(cfg);
-            d.inner.lock().await.connected = vec![usb(A, 1), usb(B, 2)];
+            d.inner.lock().await.conn.connected = vec![usb(A, 1), usb(B, 2)];
             // not registered yet: automatic, the first one
             let mut g = d.inner.lock().await;
             assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Device(u) if u.udid == A));
             // controlling A when a named instance appears (`instance add` about to pin it): A is kept
-            g.device = Some(Device::from_endpoint(&usb(A, 1)));
+            g.conn.device = Some(Device::from_endpoint(&usb(A, 1)));
             drop(g);
             std::fs::create_dir_all(&d.cfg.registry).unwrap();
             let p = crate::instance::Pending { name: "ipad".into(), udid: B.into(), port: 8203, started: 1 };
@@ -982,15 +982,15 @@ mod tests {
             let listed = ictl_l10n::with_lang(ictl_l10n::Lang::En, || d.list_devices_text(&g, false));
             assert!(listed.contains("none selected") && !listed.contains("automatic"), "{listed}");
             // gone: none other is chosen
-            g.device = None;
+            g.conn.device = None;
             drop(g);
             assert!(d.select("auto", &mut None).await.is_err());
             let e = d.select(B, &mut None).await.unwrap_err().to_string();
             assert!(e.contains("ipad"), "{e}");
             let mut g = d.inner.lock().await;
             assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Held));
-            assert_eq!(g.state, crate::machine::DeviceState::NeedsSelection);
-            assert!(g.lease.is_none(), "let go of");
+            assert_eq!(g.conn.state, crate::machine::DeviceState::NeedsSelection);
+            assert!(g.conn.lease.is_none(), "let go of");
             drop(g);
             assert!(free(&d, A));
             std::fs::remove_dir_all(dir).unwrap();
@@ -1005,16 +1005,16 @@ mod tests {
         local(async {
             let (d, dir) = crate::core::tests::test_daemon("claimed-elsewhere");
             let mut g = d.inner.lock().await;
-            g.connected = vec![usb(A, 1)];
+            g.conn.connected = vec![usb(A, 1)];
             g.persisted.selected_udid = Some(A.to_ascii_lowercase());
             let Claim::Got(theirs) = try_claim(&d.cfg.devices_dir(), A, Holder::instance("phone")).unwrap() else {
                 panic!()
             };
             assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Held));
-            assert_eq!(g.state, crate::machine::DeviceState::ClaimedElsewhere { by: "phone".into() });
+            assert_eq!(g.conn.state, crate::machine::DeviceState::ClaimedElsewhere { by: "phone".into() });
             drop(theirs);
             assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Device(_)));
-            assert!(g.lease.as_ref().is_some_and(|l| l.is_for(A)));
+            assert!(g.conn.lease.as_ref().is_some_and(|l| l.is_for(A)));
             drop(g);
             std::fs::remove_dir_all(dir).unwrap();
         })
@@ -1075,10 +1075,10 @@ mod tests {
             cfg.registry = dir.join("instances");
             let d = Daemon::new(cfg);
             let mut g = d.inner.lock().await;
-            g.connected = vec![usb(A, 1), usb(B, 2), usb(C, 3)];
+            g.conn.connected = vec![usb(A, 1), usb(B, 2), usb(C, 3)];
             let Claim::Got(l) = try_claim(&d.cfg.devices_dir(), A, d.holder(&g)).unwrap() else { panic!("free") };
             d.took(&mut g, l);
-            g.device = Some(Device::from_endpoint(&usb(A, 1)));
+            g.conn.device = Some(Device::from_endpoint(&usb(A, 1)));
             g.persisted.selected_udid = Some(A.into());
             // no named instance yet: select auto is offered
             let listed = with_lang(Lang::En, || d.list_devices_text(&g, false));
@@ -1137,10 +1137,10 @@ mod tests {
             std::fs::write(&cfg.registry, "not a directory").unwrap();
             let d = Daemon::new(cfg);
             let mut g = d.inner.lock().await;
-            g.connected = vec![usb(A, 1), usb(B, 2)];
+            g.conn.connected = vec![usb(A, 1), usb(B, 2)];
             let Claim::Got(l) = try_claim(&d.cfg.devices_dir(), A, d.holder(&g)).unwrap() else { panic!("free") };
             d.took(&mut g, l);
-            g.device = Some(Device::from_endpoint(&usb(A, 1)));
+            g.conn.device = Some(Device::from_endpoint(&usb(A, 1)));
             g.persisted.selected_udid = Some(A.into());
             d.publish(&g);
             let line = with_lang(Lang::En, || d.devices_line(&g)).unwrap();
@@ -1173,24 +1173,24 @@ mod tests {
             {
                 let mut g = d.inner.lock().await;
                 // Only A is currently connected; B is offline but known via Wi-Fi enrollment
-                g.connected = vec![usb(A, 1)];
+                g.conn.connected = vec![usb(A, 1)];
                 g.persisted.set_wifi(B, true);
             }
             // Unknown offline string or typo is still refused
             assert!(d.select_from("00008130-UNKNOWN", Some("cli"), Some(4242), &mut None).await.is_err());
             assert!(d.select_from("no-such-phone", Some("cli"), Some(4242), &mut None).await.is_err());
-            assert_eq!(d.inner.lock().await.device.as_ref().unwrap().udid, A);
+            assert_eq!(d.inner.lock().await.conn.device.as_ref().unwrap().udid, A);
 
             // Known offline UDID (case-insensitive) switches cleanly, drops A, takes B's lease, and persists B
             let said = d.select_from(&B.to_ascii_lowercase(), Some("cli"), Some(4242), &mut None).await.unwrap();
             assert!(said.contains(B), "{said}");
             {
                 let g = d.inner.lock().await;
-                assert!(g.device.is_none(), "old online device must be released");
-                assert_eq!(g.state, crate::machine::DeviceState::Absent);
-                assert!(g.offline_wifi, "Wi-Fi enrolled offline device reports Wi-Fi sleep state");
+                assert!(g.conn.device.is_none(), "old online device must be released");
+                assert_eq!(g.conn.state, crate::machine::DeviceState::Absent);
+                assert!(g.conn.offline_wifi, "Wi-Fi enrolled offline device reports Wi-Fi sleep state");
                 assert_eq!(g.persisted.selected_udid.as_deref(), Some(B));
-                assert!(g.lease.as_ref().is_some_and(|l| l.is_for(B)), "lease held for offline target");
+                assert!(g.conn.lease.as_ref().is_some_and(|l| l.is_for(B)), "lease held for offline target");
             }
             assert!(free(&d, A), "old device lease released");
             assert!(!free(&d, B), "new offline target lease held");
@@ -1224,17 +1224,17 @@ mod tests {
             {
                 let mut g = d.inner.lock().await;
                 // Only A is currently connected; B is offline but known via Wi-Fi enrollment
-                g.connected = vec![usb(A, 1)];
+                g.conn.connected = vec![usb(A, 1)];
                 let Claim::Got(l) = try_claim(&d.cfg.devices_dir(), A, d.holder(&g)).unwrap() else { panic!("free") };
                 d.took(&mut g, l);
-                g.device = Some(Device::from_endpoint(&usb(A, 1)));
+                g.conn.device = Some(Device::from_endpoint(&usb(A, 1)));
                 g.persisted.set_wifi(B, true);
             }
             // Held by another instance -> refused even while offline
             let _held = try_claim(&d.cfg.devices_dir(), B, Holder::instance("other")).unwrap();
             let err = d.select_from(B, Some("mcp"), None, &mut None).await.unwrap_err().to_string();
             assert!(err.contains("other"), "{err}");
-            assert_eq!(d.inner.lock().await.device.as_ref().unwrap().udid, A, "old device kept on refusal");
+            assert_eq!(d.inner.lock().await.conn.device.as_ref().unwrap().udid, A, "old device kept on refusal");
             drop(_held);
 
             // Reserved in registry by a named instance -> default instance refuses even while offline
@@ -1253,7 +1253,47 @@ mod tests {
             std::fs::write(d.cfg.registry.join("ipad.env"), crate::instance::render(&reg).unwrap()).unwrap();
             let err = d.select_from(B, Some("cli"), Some(99), &mut None).await.unwrap_err().to_string();
             assert!(err.contains("ipad"), "{err}");
-            assert_eq!(d.inner.lock().await.device.as_ref().unwrap().udid, A);
+            assert_eq!(d.inner.lock().await.conn.device.as_ref().unwrap().udid, A);
+            std::fs::remove_dir_all(dir).unwrap();
+        })
+        .await;
+    }
+
+    /// Cancelling a switch while `drain_old` waits for in-flight work drops `SwitchGuard` and reopens the gate.
+    #[tokio::test]
+    async fn a_cancelled_switch_reopens_the_admission_gate() {
+        local(async {
+            let dir = std::env::temp_dir().join(format!("ictl-switch-cancel-gate-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut cfg = crate::Config::from_env(&dir);
+            cfg.registry = dir.join("instances");
+            let d = Daemon::new(cfg);
+            {
+                let mut g = d.inner.lock().await;
+                g.conn.connected = vec![usb(A, 1), usb(B, 2)];
+                let Claim::Got(l) = try_claim(&d.cfg.devices_dir(), A, d.holder(&g)).unwrap() else { panic!("free") };
+                d.took(&mut g, l);
+                g.conn.device = Some(Device::from_endpoint(&usb(A, 1)));
+            }
+            // Hold a short pass so `drain_old` closes the gate and parks in `gate.drain(DRAIN)`.
+            let in_flight = d.gate.admit(None).unwrap();
+            let d2 = d.clone();
+            let task = tokio::task::spawn_local(async move { d2.select(B, &mut None).await });
+            for _ in 0..50 {
+                if d.gate.check_open().is_err() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(d.gate.check_open().is_err(), "drain_old must close the gate while waiting");
+            // Cancel the switch future mid-drain: SwitchGuard must reopen the gate on drop.
+            task.abort();
+            let _ = task.await;
+            d.gate.check_open().expect("aborted switch must reopen the admission gate");
+            drop(in_flight);
+            // Subsequent switch still succeeds cleanly.
+            d.select(B, &mut None).await.expect("subsequent switch succeeds after cancelled switch");
+            assert_eq!(d.inner.lock().await.conn.device.as_ref().unwrap().udid, B);
             std::fs::remove_dir_all(dir).unwrap();
         })
         .await;
@@ -1277,7 +1317,7 @@ mod tests {
             // Once free, selecting B claims its lease and succeeds
             let ok = d.select_from(B, Some("cli"), Some(124), &mut None).await.unwrap();
             assert!(ok.contains(B), "{ok}");
-            assert!(d.inner.lock().await.lease.as_ref().is_some_and(|l| l.is_for(B)));
+            assert!(d.inner.lock().await.conn.lease.as_ref().is_some_and(|l| l.is_for(B)));
             std::fs::remove_dir_all(dir).unwrap();
         })
         .await;
@@ -1289,22 +1329,22 @@ mod tests {
             let (d, dir) = controlling_a("offline-select-paired").await;
             let paired_only = "00008130-11112222333344CC";
             let unpaired = "00008130-11112222333344DD";
-            d.inner.lock().await.connected = vec![usb(A, 1)];
+            d.inner.lock().await.conn.connected = vec![usb(A, 1)];
             d.test_paired_udids.lock().unwrap().push(paired_only.into());
             // Non-UDID strings are rejected even before pairing lookup; unpaired valid-looking UDID is also rejected
             assert!(d.select_from("short-id", Some("cli"), None, &mut None).await.is_err());
             assert!(d.select_from(unpaired, Some("cli"), None, &mut None).await.is_err());
-            assert_eq!(d.inner.lock().await.device.as_ref().unwrap().udid, A);
+            assert_eq!(d.inner.lock().await.conn.device.as_ref().unwrap().udid, A);
 
             // A host-paired UDID not yet in g.infos / state.json / passcodes is accepted and pinned offline
             let said = d.select_from(paired_only, Some("cli"), Some(777), &mut None).await.unwrap();
             assert!(said.contains(paired_only), "{said}");
             {
                 let g = d.inner.lock().await;
-                assert!(g.device.is_none());
-                assert_eq!(g.state, crate::machine::DeviceState::Absent);
+                assert!(g.conn.device.is_none());
+                assert_eq!(g.conn.state, crate::machine::DeviceState::Absent);
                 assert_eq!(g.persisted.selected_udid.as_deref(), Some(paired_only));
-                assert!(g.lease.as_ref().is_some_and(|l| l.is_for(paired_only)));
+                assert!(g.conn.lease.as_ref().is_some_and(|l| l.is_for(paired_only)));
             }
             std::fs::remove_dir_all(dir).unwrap();
         })

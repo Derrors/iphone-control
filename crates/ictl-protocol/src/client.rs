@@ -431,6 +431,24 @@ pub async fn task_check(socket: &std::path::Path, token: &str) -> Result<String,
     }
 }
 
+/// Fetches and decodes the typed [`crate::DaemonSnapshot`] from `socket` (`Request::Daemon`).
+/// Returns `Ok(Ok(snapshot))` on success, `Ok(Err(message))` if the daemon replied with an error or
+/// unexpected response, and `Err(io::Error)` on transport or JSON decode failure.
+pub async fn snapshot(
+    socket: &std::path::Path,
+    timeout: Option<std::time::Duration>,
+) -> std::io::Result<Result<crate::DaemonSnapshot, String>> {
+    match call(socket, &Request::Daemon, timeout).await? {
+        Response::Text { text, .. } => {
+            serde_json::from_str(&text).map(Ok).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        }
+        Response::Error { message, .. } => Ok(Err(message)),
+        Response::Image { .. } => {
+            Ok(Err(ictl_l10n::tr!("守护进程返回了意外的响应", "The daemon sent an unexpected response").into()))
+        }
+    }
+}
+
 /// Recent tasks ([`Request::TaskList`])
 pub async fn task_list(socket: &std::path::Path) -> Result<Vec<TaskInfo>, String> {
     match call(socket, &Request::TaskList, Some(std::time::Duration::from_secs(10))).await.map_err(|e| e.to_string())? {

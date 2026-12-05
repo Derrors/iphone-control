@@ -700,11 +700,9 @@ mod tests {
     /// A daemon's lifecycle lock held: remove can't take it (so the instance isn't removed under it); let go: it can
     #[tokio::test]
     async fn a_running_daemon_keeps_its_lifecycle_lock() {
-        use std::os::fd::AsRawFd;
         let tmp = tempfile::tempdir().unwrap();
         let socket = tmp.path().join("ctl.sock");
-        let held = std::fs::File::create(socket.with_extension("lock")).unwrap();
-        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let held = ictl_fs::FileLock::lock_exclusive(&socket.with_extension("lock")).unwrap();
         assert!(ictl_daemon::try_lifecycle_lock(&socket).unwrap().is_none());
         drop(held);
         // A parallel test may have forked with this descriptor. Use the same bounded wait as instance remove.

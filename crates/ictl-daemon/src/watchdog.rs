@@ -258,18 +258,10 @@ fn load_state(path: &Path) -> PersistedRunState {
 }
 
 fn save_state(path: &Path, state: &PersistedRunState) {
-    use std::io::Write;
-    let tmp = path.with_extension("json.tmp");
-    let r = serde_json::to_vec_pretty(state).map_err(std::io::Error::other).and_then(|data| {
-        std::fs::File::create(&tmp)
-            .and_then(|mut f| {
-                f.write_all(&data)?;
-                f.sync_all()
-            })
-            .and_then(|_| std::fs::rename(&tmp, path))
-    });
+    let r = serde_json::to_vec_pretty(state)
+        .map_err(std::io::Error::other)
+        .and_then(|data| ictl_fs::write_atomic_path_existing(path, &data, 0o600));
     if let Err(e) = r {
-        let _ = std::fs::remove_file(&tmp);
         tracing::warn!("{}", ictl_l10n::log_trf!("保存 run-state.json 失败：{e}", "Saving run-state.json failed: {e}"));
     }
 }

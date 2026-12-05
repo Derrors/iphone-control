@@ -37,3 +37,17 @@ pub fn default_socket() -> PathBuf {
         None => default_data_dir().join("ctl.sock"),
     }
 }
+
+/// Where to look for `ffmpeg` (viewer H.264 encoding and native HEVC visual settle), in order:
+/// `ICTL_FFMPEG`, else `ffmpeg` on `PATH` and, on macOS, Homebrew's places (a launchd service
+/// doesn't have them on its `PATH`).
+pub fn ffmpeg_paths() -> Vec<PathBuf> {
+    if let Some(p) = crate::env::get(crate::env::FFMPEG) {
+        return vec![PathBuf::from(p)];
+    }
+    let mut v = vec![PathBuf::from("ffmpeg")];
+    if cfg!(target_os = "macos") {
+        v.extend(["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].map(PathBuf::from));
+    }
+    v
+}

@@ -12,14 +12,12 @@
 //! 请求的分流、准入和执行
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use ictl_device::{AppInfo, Device, DeviceError, DeviceInfo, Endpoint, Link, Rotation, ScreenSize, Tunnel};
 use ictl_unlock::UnlockConfig;
 use ictl_wda::{WdaClient, WdaRunner, http::DeviceTransport};
-use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
@@ -48,6 +46,8 @@ pub(crate) mod tests;
 mod unlock;
 
 pub(crate) use dispatch::{checks_endpoint, in_background};
+pub use ictl_protocol::{DaemonSnapshot as Snapshot, DisplayGeometry, Elsewhere, InstanceIdentity};
+pub(crate) use persist::PersistedIo;
 pub use persist::{ButtonWays, DetachedWda, DeviceProfile, Persisted, ResignRecord, wda_profile, wda_profile_expiry};
 
 /// 一次请求的附带条件（来自请求里的 [`ictl_protocol::CANCEL_ON_CLOSE`]、[`ictl_protocol::EXPECT_UDID`]）
@@ -76,145 +76,19 @@ pub struct CallCtx {
     pub watched: bool,
 }
 
-/// Logical points measured on this connection. A different id invalidates queued coordinates.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DisplayGeometry {
-    pub id: String,
-    pub width: f64,
-    pub height: f64,
-    pub rotation: u16,
-}
-
-impl DisplayGeometry {
-    pub(crate) fn update(current: &mut Option<Self>, measurement: Option<(ScreenSize, Rotation)>) -> bool {
-        let Some((size, rotation)) = measurement else { return current.take().is_some() };
-        let width = size.width;
-        let height = size.height;
-        let rotation = rotation.degrees();
-        if current.as_ref().is_some_and(|v| (v.width, v.height, v.rotation) == (width, height, rotation)) {
-            return false;
-        }
-        *current = Some(Self { id: uuid::Uuid::new_v4().to_string(), width, height, rotation });
-        true
+pub(crate) fn update_display_geometry(
+    current: &mut Option<DisplayGeometry>,
+    measurement: Option<(ScreenSize, Rotation)>,
+) -> bool {
+    let Some((size, rotation)) = measurement else { return current.take().is_some() };
+    let width = size.width;
+    let height = size.height;
+    let rotation = rotation.degrees();
+    if current.as_ref().is_some_and(|v| (v.width, v.height, v.rotation) == (width, height, rotation)) {
+        return false;
     }
-}
-
-/// 快照：`iphone-control status` 显示
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Snapshot {
-    /// Older daemons do not report process identity.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pid: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub maintenance: Option<bool>,
-    pub state: DeviceState,
-    /// Optional structured reason refining `state`, keeping a backwards-compatible base [`DeviceState`] for older
-    /// CLI/viewer clients (D12). None set now (`"wifi_wda_unverified"` was, before WDA worked over Wi-Fi).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state_reason: Option<String>,
-    pub device: Option<DeviceInfo>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link: Option<Link>,
-    /// Unique across reattachments and daemon restarts. Null while absent or changing routes.
-    /// Clients distinguish null from an older daemon which does not report endpoint identity.
-    #[serde(default)]
-    pub endpoint_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handoff: Option<Link>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub connection_issue: Option<String>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub links: HashMap<String, Vec<Link>>,
-    /// USB 上接着的全部设备（读不到名字的只有 UDID）
-    #[serde(default)]
-    pub devices: Vec<DeviceInfo>,
-    #[serde(default)]
-    pub display: Option<DisplayGeometry>,
-    /// 选定的设备：`IPHONE_UDID` 或运行中选的；None 是自动选
-    #[serde(default)]
-    pub pinned: Option<String>,
-    #[serde(default)]
-    pub pinned_by_env: bool,
-    pub persisted: Persisted,
-    /// 当前这台手机上的 WDA 描述文件
-    #[serde(default)]
-    pub device_profile: DeviceProfile,
-    /// 当前这台手机原生控制（iOS 27 起默认，不用 WDA）。旧的守护进程不报，当作 false
-    #[serde(default)]
-    pub native: bool,
-    pub auto_unlock: bool,
-    pub unlock_disabled: bool,
-    pub notify_configured: bool,
-    pub log_tail: Vec<String>,
-    /// Which instance answers ([`InstanceIdentity`]); older daemons don't say
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instance: Option<InstanceIdentity>,
-    /// Tasks being opened now, from before the update intent is looked at until they are listed: an update waits
-    /// for none (docs/dev/multi-instance-plan.md 5.3)
-    #[serde(default)]
-    pub task_opening: usize,
-    /// The other connected devices this instance can't switch to, by UDID, read when the
-    /// snapshot is asked for; older daemons don't say
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub elsewhere: std::collections::BTreeMap<String, Elsewhere>,
-    /// `select auto` is refused: the default instance beside named ones (or a registry that can't be read). Older
-    /// daemons don't say
-    #[serde(default)]
-    pub no_auto: bool,
-    /// `select` refuses every device: the default instance can't read the instance registry. Older daemons don't say
-    #[serde(default)]
-    pub no_switch: bool,
-}
-
-impl Snapshot {
-    /// Human-readable description of the daemon's state, including optional reason detail.
-    pub fn state_describe(&self) -> String {
-        self.state.describe()
-    }
-}
-
-/// Why this instance can't switch to a device: who has it (what `select` refuses, read when asked)
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Elsewhere {
-    /// Another instance controls it now (its lease)
-    Controlled(String),
-    /// Registered to (or being added as) a named instance that doesn't control it now (its service stopped or not
-    /// up yet): the default instance can't take it all the same
-    Registered(String),
-}
-
-impl Elsewhere {
-    /// For a device line, without brackets
-    pub fn describe(&self) -> String {
-        match self {
-            Self::Controlled(n) => ictl_l10n::trf!("由实例 {n} 控制", "controlled by the instance {n}"),
-            Self::Registered(n) => ictl_l10n::trf!("登记给了实例 {n}", "registered to the instance {n}"),
-        }
-    }
-}
-
-/// Which daemon this is (docs/dev/multi-instance-plan.md 3.2, 4.4): reported by the daemon itself, so a command never
-/// infers it from what it would work out on its own
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InstanceIdentity {
-    /// `default` or the instance's name
-    pub name: String,
-    /// [`crate::instance::DEFAULT_ID`] or the id `instance add` gave it
-    pub id: String,
-    pub data_dir: std::path::PathBuf,
-    /// The data root every instance shares
-    pub root: std::path::PathBuf,
-    /// The instance registry it reads (`instance add` refuses one that isn't the registry it writes)
-    #[serde(default)]
-    pub registry: std::path::PathBuf,
-    pub socket: std::path::PathBuf,
-    /// New at every start: a token made with an earlier start's generation is never taken
-    pub boot_id: String,
-    /// Moves on with every selection written
-    pub selection_generation: u64,
+    *current = Some(DisplayGeometry { id: uuid::Uuid::new_v4().to_string(), width, height, rotation });
+    true
 }
 
 /// What is known about the device being controlled. Replaced as a whole when that device goes away or changes
@@ -327,7 +201,7 @@ impl<V> PidCache<V> {
 pub(crate) type Prepared =
     std::result::Result<(Option<String>, Option<(String, crate::detached::StoppedWda)>), (DeviceError, bool)>;
 
-/// The last decoded screenshot captured while waiting for the screen to settle ([`Inner::screenshot_cache`]):
+/// The last decoded screenshot captured while waiting for the screen to settle ([`ReadCaches::screenshot`]):
 /// reused by a following `then=screenshot` within its `max_age_ms` window to avoid both a second full-screen fetch
 /// and a second PNG decode + thumbnail pass
 #[derive(Clone)]
@@ -339,7 +213,7 @@ pub(crate) struct CachedShot {
     pub via: &'static str,
 }
 
-/// A read taken as a swiped list stopped ([`Inner::swiped_tree`])
+/// A read taken as a swiped list stopped ([`ReadCaches::swiped_tree`])
 pub(crate) struct Swiped<T> {
     pub at: Instant,
     pub read: T,
@@ -354,9 +228,8 @@ impl<T> Swiped<T> {
     }
 }
 
-pub(crate) struct Inner {
-    pub persisted: Persisted,
-    pub dev: PerDevice,
+/// Controlled device attachment, link inventory, lease, handoff, and offline grace tracking.
+pub(crate) struct ConnectionState {
     pub state: DeviceState,
     pub state_reason: Option<&'static str>,
     pub device: Option<Device>,
@@ -375,20 +248,25 @@ pub(crate) struct Inner {
     pub lease: Option<crate::lease::Lease>,
     /// 每次 USB 接入的设备信息；字段不齐时限制重试频率
     pub infos: HashMap<String, crate::devices::CachedInfo>,
+    /// 连续列不出设备的次数（usbmuxd 抖一下不立刻当成离线）
+    pub list_errors: u32,
+    pub offline_since: Option<Instant>,
+    /// The device that went offline, for the notification once it has been gone long enough (its details are gone)
+    pub offline_target: Option<crate::notify::Target>,
+}
+
+/// Active transport and control sessions (CoreDevice tunnel, WDA, HID, AX, background bring-up, screen viewers).
+pub(crate) struct SessionState {
     /// HID 和截图用的隧道（HID 会话归它所有）
     pub tunnel: Option<Tunnel>,
     pub runner: Option<WdaRunner>,
     pub wda: Option<WdaClient<DeviceTransport>>,
     /// 后台启动 WDA 的任务（含挂开发者镜像），巡检里收结果
     pub starting: Option<JoinHandle<StartOutcome>>,
-    pub resigning: bool,
+    /// 原生控制：后台挂开发者镜像（结果：挂上的版本，已挂载为 None；失败时带上「是不是挂载这一步」）
+    pub preparing: Option<JoinHandle<Prepared>>,
     pub wda_misses: Misses,
     pub backoff: Backoff,
-    /// 连续列不出设备的次数（usbmuxd 抖一下不立刻当成离线）
-    pub list_errors: u32,
-    pub offline_since: Option<Instant>,
-    /// The device that went offline, for the notification once it has been gone long enough (its details are gone)
-    pub offline_target: Option<crate::notify::Target>,
     /// HID 会话最近一次使用的时间；空闲超过 [`crate::supervise::HID_IDLE`] 就关掉（它持有屏幕媒体流）
     pub hid_used: Option<Instant>,
     /// When [`close_hid`] last closed an open HID session, or a lock-screen read made with it closed ended: the next
@@ -407,23 +285,41 @@ pub(crate) struct Inner {
     pub lost_contact: Option<(String, (u16, u16))>,
     /// 原生控制：无障碍会话最近一次使用的时间；空闲超过 [`crate::supervise::AX_IDLE`] 就关掉
     pub ax_used: Option<Instant>,
-    /// 原生控制：后台挂开发者镜像（结果：挂上的版本，已挂载为 None；失败时带上「是不是挂载这一步」）
-    pub preparing: Option<JoinHandle<Prepared>>,
     /// Control pages watching the screen media stream (`screen.rs`): while there are any, the HID session (which owns
     /// the stream) stays open however long it is idle
     pub screen_viewers: usize,
     /// Of those, the pages in low-bandwidth mode ([`ictl_protocol::LOW_BANDWIDTH`]): while there are any, the HID
     /// session's video is capped at [`ictl_device::LOW_BANDWIDTH_BITRATE`]
     pub low_bandwidth_viewers: usize,
+}
+
+/// Short-lived screen/element caches invalidated on mutating actions or session teardown.
+#[derive(Default)]
+pub(crate) struct ReadCaches {
     /// 最近一次读到的元素树。只在调用方允许（max_age_ms）时复用；改变界面的操作做完就清掉
-    pub elements_cache: Option<(Instant, ictl_ui::Tree)>,
+    pub elements: Option<(Instant, ictl_ui::Tree)>,
     /// 最近一次等稳定时拉回来的原始 PNG 截图。只在调用方允许（max_age_ms）时复用；操作开始或会话重置时清掉
-    pub screenshot_cache: Option<CachedShot>,
+    pub screenshot: Option<CachedShot>,
     /// 滑动等列表停下时最后读到的树（[`crate::tools`] 的 `settle` 拿来当比较的起点）
     pub swiped_tree: Option<Swiped<ictl_ui::Tree>>,
     /// The same under native control: the frontmost app's last read once the list stopped, without what SpringBoard
     /// shows over it (that is read once by whoever uses it)
     pub swiped_snap: Option<Swiped<ictl_device::ax::AxScreen>>,
+}
+
+impl ReadCaches {
+    /// Clears all short-lived read and post-swipe settle caches.
+    pub(crate) fn clear(&mut self) {
+        self.elements = None;
+        self.screenshot = None;
+        self.swiped_tree = None;
+        self.swiped_snap = None;
+    }
+}
+
+/// Background signing health, automatic re-signing cadence, and notification deduplication.
+pub(crate) struct UpkeepState {
+    pub resigning: bool,
     pub dedup: Dedup,
     /// 各设备最近一次因为证书自动重签的时间（按 UDID，换设备、重插也记着）：[`crate::supervise::resign::CERT_HEAL_EVERY`] 内
     /// 不再自动重签同一台，免得重签也治不好时反复签
@@ -433,10 +329,19 @@ pub(crate) struct Inner {
     pub next_resign: Instant,
 }
 
+pub(crate) struct Inner {
+    pub persisted: Persisted,
+    pub dev: PerDevice,
+    pub conn: ConnectionState,
+    pub session: SessionState,
+    pub cache: ReadCaches,
+    pub upkeep: UpkeepState,
+}
+
 impl Inner {
     /// True while switching links or holding a briefly missing wireless phone in its grace window.
     pub(crate) fn waiting(&self) -> bool {
-        self.handoff.is_some() || (self.device.is_some() && self.missing.is_some())
+        self.conn.handoff.is_some() || (self.conn.device.is_some() && self.conn.missing.is_some())
     }
 }
 
@@ -465,7 +370,7 @@ pub struct Daemon {
     /// When the last action was done: background checks wait for a quiet moment (`dispatch::quiet_before`)
     last_action: std::sync::Mutex<Option<Instant>>,
     /// Details of devices other than the controlled one, read in the background (a lockdown query can take up to
-    /// 15 s, which the device lock shouldn't wait for); taken into [`Inner::infos`] at the next round
+    /// 15 s, which the device lock shouldn't wait for); taken into [`ConnectionState::infos`] at the next round
     pub(crate) probed: crate::devices::Probed,
     /// The interface rotation (degrees) for the pages watching the screen video, sampled once for all of them
     /// while any watches (see [`crate::screen`])
@@ -530,14 +435,14 @@ impl Daemon {
 /// 灵动岛常驻图标、不会自动锁屏，本进程退出、拔插数据线都清不掉（iOS 27 真机）
 pub(crate) async fn close_hid(g: &mut Inner) -> bool {
     g.dev.touch_rotation = None;
-    let contact = g.tunnel.as_ref().and_then(Tunnel::hid_contact);
-    let was_open = g.tunnel.as_ref().is_some_and(Tunnel::hid_open);
-    let confirmed = match g.tunnel.as_mut() {
+    let contact = g.session.tunnel.as_ref().and_then(Tunnel::hid_contact);
+    let was_open = g.session.tunnel.as_ref().is_some_and(Tunnel::hid_open);
+    let confirmed = match g.session.tunnel.as_mut() {
         Some(t) => t.close_hid().await,
         None => false,
     };
     if was_open {
-        g.hid_closed_at = Some(Instant::now());
+        g.session.hid_closed_at = Some(Instant::now());
     }
     hid_closed(g, confirmed, contact);
     confirmed
@@ -547,7 +452,7 @@ pub(crate) async fn close_hid(g: &mut Inner) -> bool {
 /// screen with the session closed, and over Wi-Fi the passcode key after it then didn't register, at the 3rd, 4th or
 /// 5th digit, 4 unlocks in 4 (iPhone 15 Pro Max, iOS 27.2.1), once the queries before a tap came off kept connections
 /// in a few milliseconds. On new connections they had kept about 0.45 s between the end of the read and the reopen,
-/// and unlocking worked. Counted from [`Inner::hid_closed_at`]: the close, or the end of a lock-screen read made with
+/// and unlocking worked. Counted from [`SessionState::hid_closed_at`]: the close, or the end of a lock-screen read made with
 /// the session closed
 pub(crate) const HID_REOPEN_GAP: Duration = Duration::from_millis(450);
 
@@ -559,38 +464,39 @@ pub(crate) fn hid_reopen_in(since: Option<Duration>) -> Option<Duration> {
 /// Release the marker only on an acknowledged stop. Otherwise the next session must recover it, and finish the gesture
 /// of a finger `contact` left down
 pub(crate) fn hid_closed(g: &mut Inner, confirmed: bool, contact: Option<(u16, u16)>) {
-    if let Some(p) = g.hid_marker.take() {
+    if let Some(p) = g.session.hid_marker.take() {
         if let Some(udid) = p.file_name().and_then(|n| n.to_str()) {
             if !confirmed {
                 tracing::warn!("HID stop for {udid} was not confirmed; keeping the recovery marker");
-                g.hid_orphans.entry(udid.to_owned()).or_default();
-                g.hid_lost_here.insert(udid.to_owned());
+                g.session.hid_orphans.entry(udid.to_owned()).or_default();
+                g.session.hid_lost_here.insert(udid.to_owned());
                 if let Some(c) = contact {
-                    g.lost_contact = Some((udid.to_owned(), c));
+                    g.session.lost_contact = Some((udid.to_owned(), c));
                 }
                 return;
             }
-            g.hid_orphans.remove(udid);
-            g.hid_lost_here.remove(udid);
+            g.session.hid_orphans.remove(udid);
+            g.session.hid_lost_here.remove(udid);
         }
         let _ = std::fs::remove_file(p);
     }
 }
 
-/// The finger a lost session left down on `udid` ([`Inner::lost_contact`]), taken
+/// The finger a lost session left down on `udid` ([`SessionState::lost_contact`]), taken
 pub(crate) fn take_lost_contact(g: &mut Inner, udid: &str) -> Option<(u16, u16)> {
-    let (u, _) = g.lost_contact.as_ref()?;
+    let (u, _) = g.session.lost_contact.as_ref()?;
     if !u.eq_ignore_ascii_case(udid) {
         return None;
     }
-    g.lost_contact.take().map(|(_, c)| c)
+    g.session.lost_contact.take().map(|(_, c)| c)
 }
 
-/// 丢掉隧道。一律走这里：先停 HID 媒体流再断（见 [`close_hid`]）
-pub(crate) async fn drop_tunnel(g: &mut Inner) {
+/// Closes only the CoreDevice tunnel (stopping HID media first) without touching WDA session state or waking
+/// supervision. Prefer [`Daemon::drop_tunnel`] when WDA over Wi-Fi may be riding on the tunnel.
+pub(crate) async fn close_tunnel_only(g: &mut Inner) {
     g.dev.touch_rotation = None;
-    let contact = g.tunnel.as_ref().and_then(Tunnel::hid_contact);
-    let confirmed = match g.tunnel.take() {
+    let contact = g.session.tunnel.as_ref().and_then(Tunnel::hid_contact);
+    let confirmed = match g.session.tunnel.take() {
         Some(t) => Box::pin(t.close()).await,
         None => false,
     };
@@ -666,7 +572,7 @@ pub(crate) enum Route<'a> {
 
 /// The error for an action that needs WDA while it is down ([`wda_down`])
 pub(crate) fn wda_unavailable(g: &Inner) -> crate::error::Error {
-    wda_down(&g.state, g.info.as_ref()).into()
+    wda_down(&g.conn.state, g.conn.info.as_ref()).into()
 }
 
 /// HID 后备路线（免 WDA 截图、点击）只有 iOS 27 起能用；不知道版本时照常尝试
@@ -683,48 +589,51 @@ impl Daemon {
         let inner = Inner {
             persisted,
             dev: PerDevice::default(),
-            state: DeviceState::Absent,
-            state_reason: None,
-            device: None,
-            info: None,
-            connected: Vec::new(),
-            usb_mux_generation: 0,
-            links: HashMap::new(),
-            missing: None,
-            handoff: None,
-            offline_wifi: false,
-            connected_at: now,
-            lease: None,
-            infos: HashMap::new(),
-            tunnel: None,
-            runner: None,
-            wda: None,
-            starting: None,
-            resigning: false,
-            wda_misses: Misses::default(),
-            backoff: Backoff::default(),
-            list_errors: 0,
-            offline_since: Some(now),
-            offline_target: None,
-            hid_used: None,
-            hid_closed_at: None,
-            hid_marker: None,
-            hid_orphans: crate::hidmark::left_over(&cfg.hid_marker_dir()),
-            hid_lost_here: HashSet::new(),
-            lost_contact: None,
-            ax_used: None,
-            preparing: None,
-            screen_viewers: 0,
-            low_bandwidth_viewers: 0,
-            elements_cache: None,
-            screenshot_cache: None,
-            swiped_tree: None,
-            swiped_snap: None,
-            dedup: Dedup::default(),
-            cert_heals: HashMap::new(),
-            own_cert: None,
-            // 启动一分钟后再做第一次重签检查和会话验证，先让设备就绪
-            next_resign: now + Duration::from_secs(60),
+            conn: ConnectionState {
+                state: DeviceState::Absent,
+                state_reason: None,
+                device: None,
+                info: None,
+                connected: Vec::new(),
+                usb_mux_generation: 0,
+                links: HashMap::new(),
+                missing: None,
+                handoff: None,
+                offline_wifi: false,
+                connected_at: now,
+                lease: None,
+                infos: HashMap::new(),
+                list_errors: 0,
+                offline_since: Some(now),
+                offline_target: None,
+            },
+            session: SessionState {
+                tunnel: None,
+                runner: None,
+                wda: None,
+                starting: None,
+                preparing: None,
+                wda_misses: Misses::default(),
+                backoff: Backoff::default(),
+                hid_used: None,
+                hid_closed_at: None,
+                hid_marker: None,
+                hid_orphans: crate::hidmark::left_over(&cfg.hid_marker_dir()),
+                hid_lost_here: HashSet::new(),
+                lost_contact: None,
+                ax_used: None,
+                screen_viewers: 0,
+                low_bandwidth_viewers: 0,
+            },
+            cache: ReadCaches::default(),
+            upkeep: UpkeepState {
+                resigning: false,
+                dedup: Dedup::default(),
+                cert_heals: HashMap::new(),
+                own_cert: None,
+                // 启动一分钟后再做第一次重签检查和会话验证，先让设备就绪
+                next_resign: now + Duration::from_secs(60),
+            },
         };
         let first = Snapshot {
             version: Some(env!("CARGO_PKG_VERSION").into()),
@@ -757,6 +666,7 @@ impl Daemon {
             elsewhere: Default::default(),
             no_auto: false,
             no_switch: false,
+            legacy_without_handoff: false,
         };
         let (snap, _) = watch::channel(first);
         let tasks = crate::tasks::Tasks::load(Some(cfg.data_dir.join("tasks")));
@@ -799,7 +709,7 @@ impl Daemon {
 
     /// No request, task observation or detached work on the old attachment may cross this boundary.
     pub(crate) fn connection_changed(&self, g: &mut Inner, udid: &str) {
-        g.connected_at = Instant::now();
+        g.conn.connected_at = Instant::now();
         self.gate.advance_attachment();
         self.gate.revoke_streams();
         self.tasks.connection_changed(udid);
@@ -826,10 +736,12 @@ impl Daemon {
 
     /// 接着的全部设备，读不到名字的只有 UDID
     pub(crate) fn connected_infos(&self, g: &Inner) -> Vec<DeviceInfo> {
-        g.connected
+        g.conn
+            .connected
             .iter()
             .map(|d| {
-                g.infos
+                g.conn
+                    .infos
                     .get(&d.udid)
                     .and_then(|entry| entry.value.clone())
                     .unwrap_or_else(|| DeviceInfo { udid: d.udid.clone(), ..Default::default() })
@@ -838,14 +750,14 @@ impl Daemon {
     }
 
     pub(crate) fn notify(&self, g: &mut Inner, e: Event) {
-        if !g.dedup.should_send(&e, Instant::now()) {
+        if !g.upkeep.dedup.should_send(&e, Instant::now()) {
             return;
         }
         // 通知和事件日志按守护进程自己的语言：触发它的可能是另一种语言的请求（例如自动解锁失败）
         // the device it is about; one that went offline has lost its details, so the one kept then
-        let target = match (&e, &g.offline_target) {
+        let target = match (&e, &g.conn.offline_target) {
             (Event::WifiOffline { .. } | Event::DeviceOffline { .. }, Some(t)) => t.clone(),
-            _ => ictl_l10n::in_own_lang(|| notify::Target::of(g.info.as_ref())),
+            _ => ictl_l10n::in_own_lang(|| notify::Target::of(g.conn.info.as_ref())),
         };
         let (title, body) = ictl_l10n::in_own_lang(|| e.title_body(&target));
         self.log.log(&ictl_l10n::log_trf!("通知：{title}", "Notification: {title}"));
@@ -864,24 +776,24 @@ impl Daemon {
             DeviceState::Absent
                 | DeviceState::Preparing { last_error: None }
                 | DeviceState::WdaStarting { last_error: None }
-        ) && (g.handoff.take().is_some() || (s == DeviceState::Ready && s != g.state))
+        ) && (g.conn.handoff.take().is_some() || (s == DeviceState::Ready && s != g.conn.state))
         {
-            g.connected_at = Instant::now();
+            g.conn.connected_at = Instant::now();
         }
-        let cleared_reason = g.state_reason.take().is_some();
-        if g.state != s || cleared_reason {
+        let cleared_reason = g.conn.state_reason.take().is_some();
+        if g.conn.state != s || cleared_reason {
             self.log.log(&ictl_l10n::log_trf!("状态：{}", "State: {}", ictl_l10n::in_own_lang(|| s.describe())));
-            g.state = s;
+            g.conn.state = s;
         }
     }
 
     pub(crate) fn state_describe(&self, g: &Inner) -> String {
-        g.state.describe()
+        g.conn.state.describe()
     }
 
     /// 重读这台手机上的 WDA 描述文件（misagent，一次约几十毫秒）
     pub(crate) async fn refresh_device_profile(&self, g: &mut Inner) {
-        let Some(d) = g.device.clone() else {
+        let Some(d) = g.conn.device.clone() else {
             g.dev.device_profile = DeviceProfile::NotChecked;
             return;
         };
@@ -912,30 +824,34 @@ impl Daemon {
         };
     }
 
-    /// 丢掉整个会话：runner、WDA 客户端、正在后台启动的任务、隧道（先停 HID 媒体流）
-    pub(crate) async fn drop_session(&self, g: &mut Inner) {
+    /// Clears the active WDA session, its published MJPEG route, measured display state,
+    /// read caches, and consecutive miss counter. Callers decide whether to abort in-flight
+    /// background start/prepare tasks ([`Self::drop_session`]) or preserve them ([`Self::drop_tunnel`]).
+    pub(crate) fn clear_wda_session(&self, g: &mut Inner) {
         self.mjpeg_route.send_replace(None);
-        if let Some(h) = g.starting.take() {
-            h.abort();
-        }
-        if let Some(h) = g.preparing.take() {
-            h.abort();
-        }
-        if let Some(r) = g.runner.take() {
+        if let Some(r) = g.session.runner.take() {
             r.stop();
         }
-        g.wda = None;
+        g.session.wda = None;
         g.dev.display = None;
         g.dev.display_verified_at = None;
-        g.elements_cache = None;
-        g.screenshot_cache = None;
-        g.swiped_tree = None;
-        g.swiped_snap = None;
         g.dev.sparse_pid = None;
-        drop_tunnel(g).await;
+        g.cache.clear();
+        g.session.wda_misses.reset();
+    }
+
+    /// 丢掉整个会话：runner、WDA 客户端、正在后台启动的任务、隧道（先停 HID 媒体流）
+    pub(crate) async fn drop_session(&self, g: &mut Inner) {
+        if let Some(h) = g.session.starting.take() {
+            h.abort();
+        }
+        if let Some(h) = g.session.preparing.take() {
+            h.abort();
+        }
+        self.clear_wda_session(g);
+        close_tunnel_only(g).await;
         // the next session is on another tunnel
-        g.hid_closed_at = None;
-        g.wda_misses.reset();
+        g.session.hid_closed_at = None;
     }
 
     /// Drops the CoreDevice tunnel (stopping HID media first). Over Wi-Fi WDA is reached through it (D20): its session
@@ -943,25 +859,14 @@ impl Daemon {
     /// dead connection until three health checks have failed. Over USB WDA doesn't depend on it and stays
     pub(crate) async fn drop_tunnel(&self, g: &mut Inner) {
         // on Wi-Fi WDA is always reached through the tunnel (`DeviceTransport::for_device`)
-        let wda_through_tunnel = g.wda.is_some() && g.device.as_ref().is_some_and(|d| d.link() == Link::Wifi);
+        let wda_through_tunnel =
+            g.session.wda.is_some() && g.conn.device.as_ref().is_some_and(|d| d.link() == Link::Wifi);
         if !wda_through_tunnel {
-            return drop_tunnel(g).await;
+            return close_tunnel_only(g).await;
         }
-        self.mjpeg_route.send_replace(None);
-        if let Some(r) = g.runner.take() {
-            r.stop();
-        }
-        g.wda = None;
-        g.dev.display = None;
-        g.dev.display_verified_at = None;
-        g.elements_cache = None;
-        g.screenshot_cache = None;
-        g.swiped_tree = None;
-        g.swiped_snap = None;
-        g.dev.sparse_pid = None;
-        drop_tunnel(g).await;
-        g.wda_misses.reset();
-        if g.state == DeviceState::Ready {
+        self.clear_wda_session(g);
+        close_tunnel_only(g).await;
+        if g.conn.state == DeviceState::Ready {
             self.set_state(g, DeviceState::WdaStarting { last_error: None });
         }
         self.wake.notify_one();
@@ -970,7 +875,7 @@ impl Daemon {
     /// Blocks Wi-Fi immediately if the active wireless attachment failed TLS identity verification.
     pub(crate) async fn maybe_block_identity(&self, g: &mut Inner) -> bool {
         if let Some(udid) =
-            g.device.as_ref().filter(|d| d.link() == Link::Wifi && d.identity_failed()).map(|d| d.udid.clone())
+            g.conn.device.as_ref().filter(|d| d.link() == Link::Wifi && d.identity_failed()).map(|d| d.udid.clone())
         {
             self.block_wifi(g, &udid).await;
             return true;
@@ -983,17 +888,17 @@ impl Daemon {
         g: &'a mut Inner,
         device: &Device,
     ) -> Result<&'a mut Tunnel, DeviceError> {
-        if g.tunnel.is_none() {
+        if g.session.tunnel.is_none() {
             // boxed: the tunnel's handshake is a large future (about 35 KB), and nearly every tool may open one
-            g.tunnel = Some(Box::pin(device.open_tunnel()).await?);
+            g.session.tunnel = Some(Box::pin(device.open_tunnel()).await?);
         }
-        Ok(g.tunnel.as_mut().expect("刚建好"))
+        Ok(g.session.tunnel.as_mut().expect("刚建好"))
     }
 
     /// 不再控制当前这台（断开、重新接入、换设备）：停掉它的会话，清掉关于它的一切
     pub(crate) async fn forget_device(&self, g: &mut Inner) {
         // 还连着就先把 HID 粘贴前的剪贴板写回去：之后就没人管它了
-        if g.dev.pending_paste.is_some() && g.tunnel.is_some() {
+        if g.dev.pending_paste.is_some() && g.session.tunnel.is_some() {
             self.restore_pasteboard(g, false).await;
         }
         self.drop_session(g).await;
@@ -1002,13 +907,13 @@ impl Daemon {
 
     /// WDA 可用就返回客户端（本进程 runner 存活）
     pub(crate) fn wda<'a>(&self, g: &'a mut Inner) -> Option<&'a mut WdaClient<DeviceTransport>> {
-        if g.runner.as_ref().is_some_and(|r| r.alive()) { g.wda.as_mut() } else { None }
+        if g.session.runner.as_ref().is_some_and(|r| r.alive()) { g.session.wda.as_mut() } else { None }
     }
 
     /// How an action reaches the device in use now ([`Route`])
     pub(crate) fn route<'a>(&self, g: &'a mut Inner) -> Route<'a> {
         let native = self.native(g);
-        let hid = hid_supported(g.info.as_ref());
+        let hid = hid_supported(g.conn.info.as_ref());
         match self.wda(g) {
             Some(w) => Route::Wda(w),
             None if native => Route::Native,
@@ -1052,13 +957,14 @@ impl Daemon {
     /// 发布快照给不拿锁的读者（`status`）。日志尾巴在读的时候再取
     pub(crate) fn publish(&self, g: &Inner) {
         self.heartbeat.beat();
-        self.tasks.device_is(g.device.as_ref().map(|d| d.udid.as_str()));
-        let unlock = self.unlock_cfg(g.device.as_ref().map(|d| d.udid.as_str()));
+        self.tasks.device_is(g.conn.device.as_ref().map(|d| d.udid.as_str()));
+        let unlock = self.unlock_cfg(g.conn.device.as_ref().map(|d| d.udid.as_str()));
         let pinned = self.pinned(g);
         let devices = self.connected_infos(g);
         // USB identity is available even when lockdown refuses the metadata connection.
-        let device = g.device.as_ref().map(|selected| {
-            g.info
+        let device = g.conn.device.as_ref().map(|selected| {
+            g.conn
+                .info
                 .as_ref()
                 .or_else(|| devices.iter().find(|info| info.udid.eq_ignore_ascii_case(&selected.udid)))
                 .cloned()
@@ -1068,18 +974,19 @@ impl Daemon {
             version: Some(env!("CARGO_PKG_VERSION").into()),
             pid: Some(std::process::id()),
             maintenance: None,
-            state: g.state.clone(),
-            state_reason: g.state_reason.map(str::to_owned),
+            state: g.conn.state.clone(),
+            state_reason: g.conn.state_reason.map(str::to_owned),
             device,
             devices,
             endpoint_id: g
+                .conn
                 .device
                 .as_ref()
                 .filter(|_| !g.waiting() && !self.usb_route_invalidated(g))
                 .map(|_| self.endpoint_id()),
-            link: g.device.as_ref().filter(|_| g.missing.is_none()).map(Device::link),
-            links: g.links.clone(),
-            handoff: g.handoff,
+            link: g.conn.device.as_ref().filter(|_| g.conn.missing.is_none()).map(Device::link),
+            links: g.conn.links.clone(),
+            handoff: g.conn.handoff,
             connection_issue: self.connection_issue(g),
             display: g.dev.display.clone(),
             pinned,
@@ -1096,6 +1003,7 @@ impl Daemon {
             elsewhere: Default::default(),
             no_auto: false,
             no_switch: false,
+            legacy_without_handoff: false,
         });
     }
 
@@ -1114,7 +1022,7 @@ impl Daemon {
         self.drop_session(&mut g).await;
         // the lease stays held until the process ends, and the kernel lets go of it: a re-signing's thread may still be
         // installing on the device after this returns (docs/dev/multi-instance-plan.md 10.5)
-        if let Some(l) = g.lease.take() {
+        if let Some(l) = g.conn.lease.take() {
             std::mem::forget(l);
         }
     }

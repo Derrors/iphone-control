@@ -7,7 +7,7 @@ impl Daemon {
         if let Some(a) = g.dev.apps.get(&include_system) {
             return Ok(a.clone());
         }
-        let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         let a = device.list_apps(include_system).await?;
         g.dev.apps.insert(include_system, a.clone());
         Ok(a)

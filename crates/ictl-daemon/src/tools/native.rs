@@ -29,6 +29,6 @@ fn native_for(backend: IosBackend, info: Option<&DeviceInfo>) -> bool {
 impl Daemon {
     /// The current phone is driven natively (no WDA): see [`native_for`]
     pub(crate) fn native(&self, g: &Inner) -> bool {
-        native_for(self.cfg.ios_backend, g.info.as_ref())
+        native_for(self.cfg.ios_backend, g.conn.info.as_ref())
     }
 }

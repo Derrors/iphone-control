@@ -6,7 +6,7 @@ impl Daemon {
     /// 当前界面的元素树。缓存不超过 `max_age` 就直接用（0 = 总是重读）；重读的结果写回缓存
     pub(super) async fn tree(&self, g: &mut Inner, max_age: Duration) -> crate::error::Result<Tree> {
         if !max_age.is_zero()
-            && let Some((t, tree)) = &g.elements_cache
+            && let Some((t, tree)) = &g.cache.elements
             && t.elapsed() <= max_age
         {
             let tree = tree.clone();
@@ -18,7 +18,7 @@ impl Daemon {
             Route::Native => Box::pin(self.ax_tree(g, super::native::AX_WAIT)).await?,
             Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
         };
-        g.elements_cache = Some((Instant::now(), tree.clone()));
+        g.cache.elements = Some((Instant::now(), tree.clone()));
         g.dev.seen.saw_tree(&tree);
         Ok(tree)
     }
@@ -98,8 +98,8 @@ impl Daemon {
         let t0 = Instant::now();
         // 刚滑完读到的树：只作比较的起点，是不是真稳定还要看下一次读到的
         // a starting point only, confirmed or not: it still has to be read the same again
-        let seed = g.swiped_tree.take().filter(|s| s.at.elapsed() < SWIPED_TREE_FRESH).map(|s| s.read);
-        let native_seed = g.swiped_snap.take().filter(|s| s.at.elapsed() < SWIPED_TREE_FRESH).map(|s| s.read);
+        let seed = g.cache.swiped_tree.take().filter(|s| s.at.elapsed() < SWIPED_TREE_FRESH).map(|s| s.read);
+        let native_seed = g.cache.swiped_snap.take().filter(|s| s.at.elapsed() < SWIPED_TREE_FRESH).map(|s| s.read);
         let w = match self.route(g) {
             Route::Wda(w) => w,
             Route::Native => return Box::pin(self.settle_native(g, t0, max, native_seed)).await,
@@ -129,7 +129,7 @@ impl Daemon {
         let change = self.change_note(g, Some(&tree)).await;
         g.dev.seen.saw_tree(&tree);
         // 紧接着的 then=elements 直接用这棵树
-        g.elements_cache = Some((Instant::now(), tree));
+        g.cache.elements = Some((Instant::now(), tree));
         Ok(msg + &change + &note)
     }
 
@@ -153,7 +153,7 @@ impl Daemon {
         }
         let change = self.change_note(g, Some(&tree)).await;
         g.dev.seen.saw_tree(&tree);
-        g.elements_cache = Some((Instant::now(), tree));
+        g.cache.elements = Some((Instant::now(), tree));
         Ok(msg + &change + &note)
     }
 
@@ -166,7 +166,7 @@ impl Daemon {
         if cache {
             let png_len = png.len();
             let (img, thumb) = decode_with_thumb(png).await?;
-            g.screenshot_cache = Some(crate::core::CachedShot {
+            g.cache.screenshot = Some(crate::core::CachedShot {
                 at: captured_at,
                 img: Arc::new(img),
                 thumb: thumb.clone(),
@@ -209,10 +209,10 @@ impl Daemon {
         // on every poll. Leaving `seen.thumb` untouched lets `change_note` take at most one crisp
         // CoreDevice PNG once settled (apples-to-apples with `before_action` and cached for `then=screenshot`).
         if self.native(g)
-            && let Some(feed) = g.tunnel.as_mut().and_then(Tunnel::open_hid).and_then(|h| h.screen_feed())
+            && let Some(feed) = g.session.tunnel.as_mut().and_then(Tunnel::open_hid).and_then(|h| h.screen_feed())
             && let Some(msg) = feed_settle::settle_from_feed(feed, t0, max).await
         {
-            g.hid_used = Some(Instant::now());
+            g.session.hid_used = Some(Instant::now());
             return Ok(msg);
         }
         let deadline = t0 + max;

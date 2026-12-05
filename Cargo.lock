@@ -1992,6 +1992,7 @@ dependencies = [
  "base64 0.23.1",
  "ictl-ax",
  "ictl-device",
+ "ictl-fs",
  "ictl-l10n",
  "ictl-protocol",
  "ictl-sign",
@@ -2018,6 +2019,7 @@ dependencies = [
  "base64 0.23.1",
  "ictl-ax",
  "ictl-l10n",
+ "ictl-protocol",
  "ictl-ui",
  "ictl-webinspector",
  "idevice",
@@ -2033,6 +2035,14 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "ictl-fs"
+version = "0.3.8"
+dependencies = [
+ "libc",
  "uuid",
 ]
 
@@ -2060,11 +2070,13 @@ dependencies = [
 name = "ictl-protocol"
 version = "0.3.8"
 dependencies = [
+ "ictl-fs",
  "ictl-l10n",
  "libc",
  "serde",
  "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -2072,6 +2084,7 @@ name = "ictl-sign"
 version = "0.3.8"
 dependencies = [
  "getrandom 0.4.3",
+ "ictl-fs",
  "ictl-l10n",
  "libc",
  "omnisette",
@@ -2106,13 +2119,88 @@ dependencies = [
 name = "ictl-unlock"
 version = "0.3.8"
 dependencies = [
+ "ictl-fs",
  "ictl-l10n",
  "ictl-ui",
- "ictl-wda",
- "libc",
- "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "ictl-update"
+version = "0.3.8"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "flate2",
+ "ictl-fs",
+ "ictl-l10n",
+ "ictl-protocol",
+ "libc",
+ "plist",
+ "reqwest 0.13.5",
+ "ring",
+ "rustls",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "ictl-video"
+version = "0.3.8"
+dependencies = [
+ "anyhow",
+ "ictl-l10n",
+ "ictl-protocol",
+ "libc",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "ictl-viewer"
+version = "0.3.8"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "chrono",
+ "clap",
+ "flate2",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ictl-fs",
+ "ictl-l10n",
+ "ictl-mcp",
+ "ictl-protocol",
+ "ictl-update",
+ "ictl-video",
+ "libc",
+ "rcgen",
+ "reqwest 0.13.5",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
  "tracing",
  "uuid",
 ]
@@ -2125,12 +2213,14 @@ dependencies = [
  "ictl-device",
  "ictl-l10n",
  "ictl-ui",
+ "ictl-unlock",
  "idevice",
  "plist",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -2361,40 +2451,29 @@ name = "iphone-control"
 version = "0.3.8"
 dependencies = [
  "anyhow",
- "bytes",
  "chrono",
  "clap",
  "clap_complete",
  "console",
- "flate2",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-util",
  "ictl-ax",
  "ictl-daemon",
  "ictl-device",
+ "ictl-fs",
  "ictl-l10n",
  "ictl-mcp",
+ "ictl-protocol",
  "ictl-sign",
+ "ictl-update",
+ "ictl-viewer",
  "ictl-wda",
  "libc",
- "plist",
- "rcgen",
  "reqwest 0.13.5",
- "ring",
  "rustls",
- "semver",
  "serde",
  "serde_json",
- "sha2 0.11.3",
- "tar",
  "tempfile",
  "termion",
  "tokio",
- "tokio-rustls",
- "tokio-util",
  "tracing",
  "tracing-subscriber",
  "uuid",

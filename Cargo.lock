@@ -2162,6 +2162,7 @@ dependencies = [
  "anyhow",
  "ictl-l10n",
  "ictl-protocol",
+ "libc",
  "serde_json",
  "tokio",
  "tracing",

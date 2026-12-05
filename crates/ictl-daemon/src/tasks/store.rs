@@ -186,6 +186,7 @@ pub(super) fn restore(file: &Path) -> Option<Task> {
             // read again from the file when wanted
             log: Vec::new(),
             on_disk: true,
+            disk_prefix_bytes: 0,
             next_seq: last_seq,
             stored_events,
             stored_bytes: file_len,

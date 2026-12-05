@@ -165,6 +165,28 @@ pub fn try_claim(dir: &Path, udid: &str, holder: Holder) -> io::Result<Claim> {
     Ok(Claim::Got(Lease { file: std::sync::Arc::new(file), udid: udid.to_owned(), described: holder }))
 }
 
+/// Async variant of [`try_claim`] for Tokio / `LocalSet` callers: retries with `tokio::time::sleep` instead of
+/// blocking the executor thread via `std::thread::sleep`.
+pub async fn try_claim_async(dir: &Path, udid: &str, holder: Holder) -> io::Result<Claim> {
+    let p = path(dir, udid)?;
+    ensure_dir(dir)?;
+    let file = ictl_fs::open_lock_file(&p, 0o600)?;
+    for tries_left in (0..3).rev() {
+        match ictl_fs::try_flock_nonblocking(&file, true) {
+            Ok(()) => break,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if tries_left == 0 {
+                    return Ok(Claim::Held(read_hint(&file)));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    write_hint(&file, &holder)?;
+    Ok(Claim::Got(Lease { file: std::sync::Arc::new(file), udid: udid.to_owned(), described: holder }))
+}
+
 /// What the holder of `udid`'s lease says of itself, without taking it; `None` when no one holds it or the hint can't
 /// be read
 pub fn holder(dir: &Path, udid: &str) -> Option<Holder> {
@@ -176,10 +198,57 @@ pub fn holder(dir: &Path, udid: &str) -> Option<Holder> {
     read_hint(&file)
 }
 
-fn write_hint(file: &File, holder: &Holder) -> io::Result<()> {
+/// Serializes `holder` into an exact [`HINT_LEN`]-byte space-padded JSON record.
+/// Multi-byte UTF-8 or JSON-escaped fields are trimmed on char boundaries before serialization so the buffer is never
+/// sliced mid-string or mid-codepoint (which previously produced invalid JSON that [`read_hint`] discarded).
+fn encode_hint(holder: &Holder) -> io::Result<Vec<u8>> {
     let mut buf = serde_json::to_vec(holder).map_err(io::Error::other)?;
-    buf.truncate(HINT_LEN);
-    buf.resize(HINT_LEN, b' ');
+    if buf.len() <= HINT_LEN {
+        buf.resize(HINT_LEN, b' ');
+        return Ok(buf);
+    }
+    let mut trimmed = holder.clone();
+    // Trim expendable display fields first (`name` -> `model` -> `ios` -> `by`), preserving `by` and `pid` whenever possible.
+    fn shrink_to_fit(trimmed: &mut Holder, pick: impl Fn(&mut Holder) -> &mut String) -> io::Result<Option<Vec<u8>>> {
+        loop {
+            let buf = serde_json::to_vec(trimmed).map_err(io::Error::other)?;
+            if buf.len() <= HINT_LEN {
+                return Ok(Some(buf));
+            }
+            let field = pick(trimmed);
+            if field.is_empty() {
+                return Ok(None);
+            }
+            // Drop excess characters proportionally (at least 1) on valid UTF-8 char boundaries.
+            let over = buf.len() - HINT_LEN;
+            let chars = field.chars().count();
+            let drop_chars = (over / 3).max(1).min(chars);
+            let keep = chars - drop_chars;
+            if let Some((idx, _)) = field.char_indices().nth(keep) {
+                field.truncate(idx);
+            } else {
+                field.clear();
+            }
+        }
+    }
+    for pick in [
+        (|h: &mut Holder| &mut h.name) as fn(&mut Holder) -> &mut String,
+        |h| &mut h.model,
+        |h| &mut h.ios,
+        |h| &mut h.by,
+    ] {
+        if let Some(mut fitted) = shrink_to_fit(&mut trimmed, pick)? {
+            fitted.resize(HINT_LEN, b' ');
+            return Ok(fitted);
+        }
+    }
+    let mut minimal = serde_json::to_vec(&trimmed).map_err(io::Error::other)?;
+    minimal.resize(HINT_LEN, b' ');
+    Ok(minimal)
+}
+
+fn write_hint(file: &File, holder: &Holder) -> io::Result<()> {
+    let buf = encode_hint(holder)?;
     file.write_all_at(&buf, 0)
 }
 
@@ -249,6 +318,32 @@ mod tests {
         for bad in ["", "../x", "a/b", "a b"] {
             assert!(try_claim(&d, bad, Holder::probe("x")).is_err(), "{bad:?}");
         }
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cjk_and_escaped_long_hints_always_roundtrip_as_valid_json() {
+        let d = dir();
+        let Claim::Got(mut l) = try_claim_async(&d, "BBBB", Holder::instance("phone-cjk")).await.unwrap() else {
+            panic!("free")
+        };
+        // 96 CJK/emoji/quote chars per field serialize well past 512 bytes when combined.
+        let long_cjk = ictl_device::DeviceInfo {
+            udid: "BBBB".into(),
+            name: "测试📱\"设备\"".repeat(32),
+            product_type: "型号🔥\"Pro\"".repeat(32),
+            product_version: "版本\"27.2.1\"".repeat(32),
+        };
+        l.describe(Holder::instance("phone-cjk").with_device(Some(&long_cjk))).unwrap();
+        let h = holder(&d, "BBBB").expect("hint must remain valid JSON after trimming");
+        assert_eq!(h.instance_name(), Some("phone-cjk"));
+        assert_eq!(h.pid, std::process::id());
+        // Second caller via try_claim_async sees Held(Some(h)) without blocking thread.
+        match try_claim_async(&d, "bbbb", Holder::probe("other")).await.unwrap() {
+            Claim::Held(Some(seen)) => assert_eq!(seen.instance_name(), Some("phone-cjk")),
+            other => panic!("expected Held(Some), got {other:?}"),
+        }
+        drop(l);
         std::fs::remove_dir_all(d).unwrap();
     }
 }

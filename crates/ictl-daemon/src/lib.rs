@@ -180,6 +180,8 @@ async fn single_instance(socket: &std::path::Path, wait: std::time::Duration) ->
 const RETRY_ROUND: std::time::Duration = std::time::Duration::from_millis(200);
 /// Clients served at once on the control socket; more wait in its queue
 const MAX_CONNECTIONS: usize = 256;
+/// Bounded grace window for in-flight control connections to finish writing their reply on SIGTERM/SIGINT
+const SHUTDOWN_CONN_DRAIN: std::time::Duration = std::time::Duration::from_secs(3);
 
 async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Result<()> {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -197,6 +199,7 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
 
     let mut tick = tokio::time::interval(core::TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     // 每个连接一个任务；请求在任务里等设备锁，主循环本身从不阻塞，停止信号随时能处理
     let mut conns = JoinSet::new();
     // the round running, and whether it was asked for (`Daemon::wake`)
@@ -244,7 +247,7 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
             // at most MAX_CONNECTIONS clients at once: more wait in the socket's queue
             r = listener.accept(), if conns.len() < MAX_CONNECTIONS => match r {
                 Ok((stream, _)) => {
-                    conns.spawn_local(serve_conn(daemon.clone(), stream));
+                    conns.spawn_local(serve_conn(daemon.clone(), stream, shutdown_rx.clone()));
                 }
                 Err(e) => {
                     tracing::warn!("{}", ictl_l10n::log_trf!("控制接口 accept 失败：{e}", "Accepting on the control socket failed: {e}"));
@@ -259,19 +262,24 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
     let _ = std::fs::write(protocol::stopping_marker(&daemon.cfg.socket), b"");
     drop(listener);
     let _ = std::fs::remove_file(&daemon.cfg.socket);
-    // 先取消事件监听、排队和执行中的请求、巡检（放掉设备锁），再停 HID 媒体流、runner、usbmuxd。
+    // 先取消事件监听、周期检查和巡检，再关闭准入/撤销流并给正在执行中的控制连接留一个短暂排空窗口，
+    // 让已经收到请求的短连接尽量把 JSON 响应写完，再兜底中止剩余连接并停 HID 媒体流、runner、usbmuxd。
     // 自动解锁被打断时停用标记会留着（ictl-unlock），不会因此输错第二次
     watcher.abort();
     let _ = watcher.await;
     // a check under way keeps the leader's lock in its own thread until it ends
     sessions.abort();
     let _ = sessions.await;
-    conns.abort_all();
-    while conns.join_next().await.is_some() {}
     if let Some((t, _)) = ticking {
         t.abort();
         let _ = t.await;
     }
+    daemon.gate.close();
+    daemon.gate.revoke_streams();
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(SHUTDOWN_CONN_DRAIN, async { while conns.join_next().await.is_some() {} }).await;
+    conns.abort_all();
+    while conns.join_next().await.is_some() {}
     daemon.shutdown().await;
     run_state.mark_clean_shutdown();
     Ok(())
@@ -304,14 +312,26 @@ async fn report_abnormal_restart(daemon: &Daemon, incident: watchdog::AbnormalRe
     }
 }
 
-async fn serve_conn(daemon: Arc<Daemon>, stream: tokio::net::UnixStream) {
+async fn serve_conn(
+    daemon: Arc<Daemon>,
+    stream: tokio::net::UnixStream,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
     // the process on the other end: a task's agent may not control its task (`tasks::Tasks::handle`)
     let peer = stream.peer_cred().ok().and_then(|c| c.pid()).and_then(|p| u32::try_from(p).ok());
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
     loop {
         let mut line = Vec::new();
-        match (&mut reader).take(MAX_REQUEST_LINE + 1).read_until(b'\n', &mut line).await {
+        let read = {
+            let mut limited = (&mut reader).take(MAX_REQUEST_LINE + 1);
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|&s| s) => break,
+                r = limited.read_until(b'\n', &mut line) => r,
+            }
+        };
+        match read {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
@@ -365,7 +385,7 @@ async fn serve_conn(daemon: Arc<Daemon>, stream: tokio::net::UnixStream) {
                     Ok(lease),
                 ) => {
                     drop(lease);
-                    ictl_l10n::scope(lang, task_stream(&daemon, reader, w, req, peer)).await;
+                    ictl_l10n::scope(lang, task_stream(&daemon, reader, w, req, peer, shutdown)).await;
                     return;
                 }
                 (Ok((req, false, ctx, lang)), Ok(_lease)) => {
@@ -480,6 +500,7 @@ async fn task_stream(
     mut w: tokio::net::unix::OwnedWriteHalf,
     req: protocol::Request,
     peer: Option<u32>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     async fn send<T: serde::Serialize>(w: &mut tokio::net::unix::OwnedWriteHalf, v: &T) -> bool {
         let mut line = serde_json::to_string(v).unwrap_or_default();
@@ -556,6 +577,10 @@ async fn task_stream(
     if ok && !sub.ended {
         loop {
             tokio::select! {
+                biased;
+                // Daemon is stopping: exit cleanly without marking the task abandoned, so restart recovery records
+                // it as `interrupted` by daemon restart rather than opener disconnect.
+                _ = shutdown.wait_for(|&s| s) => return,
                 e = rx.recv() => match e {
                     Ok((seq, e)) => {
                         if seq <= last_seq {
@@ -599,8 +624,8 @@ async fn task_stream(
             }
         }
     }
-    // the opener went away before the task ended
-    if lease && task.is_active() {
+    // the opener went away before the task ended (never abandon if the daemon itself is shutting down)
+    if lease && task.is_active() && !*shutdown.borrow() {
         task.abandon();
         daemon.log.log(&ictl_l10n::log_trf!(
             "任务 {} 的发起方断开，任务中断",
@@ -650,8 +675,9 @@ mod tests {
                 let listener = tokio::net::UnixListener::bind(&socket).unwrap();
                 let daemon = d.clone();
                 tokio::task::spawn_local(async move {
+                    let (_tx, rx) = tokio::sync::watch::channel(false);
                     while let Ok((s, _)) = listener.accept().await {
-                        tokio::task::spawn_local(serve_conn(daemon.clone(), s));
+                        tokio::task::spawn_local(serve_conn(daemon.clone(), s, rx.clone()));
                     }
                 });
                 let req = protocol::Request::PinCurrent {
@@ -684,8 +710,9 @@ mod tests {
                 let listener = tokio::net::UnixListener::bind(&socket).unwrap();
                 let daemon = d.clone();
                 tokio::task::spawn_local(async move {
+                    let (_tx, rx) = tokio::sync::watch::channel(false);
                     while let Ok((s, _)) = listener.accept().await {
-                        tokio::task::spawn_local(serve_conn(daemon.clone(), s));
+                        tokio::task::spawn_local(serve_conn(daemon.clone(), s, rx.clone()));
                     }
                 });
                 std::fs::write(d.cfg.update_intent(), b"9.9.9").unwrap();
@@ -712,8 +739,9 @@ mod tests {
                 let listener = tokio::net::UnixListener::bind(&socket).unwrap();
                 let daemon = d.clone();
                 tokio::task::spawn_local(async move {
+                    let (_tx, rx) = tokio::sync::watch::channel(false);
                     while let Ok((s, _)) = listener.accept().await {
-                        tokio::task::spawn_local(serve_conn(daemon.clone(), s));
+                        tokio::task::spawn_local(serve_conn(daemon.clone(), s, rx.clone()));
                     }
                 });
                 let (opened, mut events) = protocol::open_task(&socket, "看看设置", "test", &[]).await.unwrap();
@@ -782,7 +810,8 @@ mod tests {
                 let (r, w) = ours.into_split();
                 let (daemon, id) = (d.clone(), t.id.clone());
                 let follow = tokio::task::spawn_local(async move {
-                    task_stream(&daemon, BufReader::new(r), w, protocol::Request::TaskEvents { id }, None).await
+                    let (_tx, rx) = tokio::sync::watch::channel(false);
+                    task_stream(&daemon, BufReader::new(r), w, protocol::Request::TaskEvents { id }, None, rx).await
                 });
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 // more than the channel holds, while nobody reads the socket
@@ -825,7 +854,8 @@ mod tests {
                 let (r, w) = ours.into_split();
                 let (daemon, id) = (d.clone(), t.id.clone());
                 let follow = tokio::task::spawn_local(async move {
-                    task_stream(&daemon, BufReader::new(r), w, protocol::Request::TaskEvents { id }, None).await
+                    let (_tx, rx) = tokio::sync::watch::channel(false);
+                    task_stream(&daemon, BufReader::new(r), w, protocol::Request::TaskEvents { id }, None, rx).await
                 });
                 let mut lines = tokio::io::BufReader::new(theirs).lines();
                 // Read the initial answer + `task` event + enough live events to move `last_seq` well past the cap.
@@ -922,6 +952,7 @@ mod tests {
             "{r:?}"
         );
         assert!(!d.inner.lock().await.upkeep.resigning, "never started");
+        d.log.flush();
         let log = std::fs::read_to_string(dir.join("logs/daemon.log")).unwrap_or_default();
         assert!(!log.contains("开始重签") && !log.contains("Re-signing started"), "{log}");
         std::fs::remove_dir_all(dir).unwrap();
@@ -1008,6 +1039,9 @@ mod tests {
         );
         report_abnormal_restart(&d3, inc3).await;
         assert!(d3.inner.lock().await.upkeep.dedup.was_sent("daemon"));
+        d1.log.flush();
+        d2.log.flush();
+        d3.log.flush();
 
         let log_text = std::fs::read_to_string(dir.join("logs/daemon.log")).unwrap();
         assert!(log_text.contains("1001") && log_text.contains("605"), "{log_text}");
@@ -1027,6 +1061,7 @@ mod tests {
         assert!(!log_path.exists());
         let first = &protocol::env::REMOVED[0];
         log_removed_env_notices(&log, &[first]);
+        log.flush();
         let content = std::fs::read_to_string(&log_path).unwrap();
         assert!(content.contains(first.name), "{content}");
         assert!(content.contains(first.reason_zh) || content.contains(first.reason_en), "{content}");

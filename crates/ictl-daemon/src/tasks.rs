@@ -98,8 +98,11 @@ struct TaskState {
     /// `task` and `done` always allowed through.
     log: Vec<(u64, TaskEvent)>,
     /// Every stored event is in [`Task::file`]: read from there asynchronously without holding this mutex. Off without
-    /// a file, and from the first write to it that fails (the events so far are read into [`Self::log`] then).
+    /// a file, and from the first write to it that fails (any prior disk bytes are remembered in
+    /// [`Self::disk_prefix_bytes`] and merged off-thread in [`Task::subscribe`]).
     on_disk: bool,
+    /// Bytes already written to [`Task::file`] before falling back to in-memory [`Self::log`] on disk write failure.
+    disk_prefix_bytes: u64,
     /// Highest monotonic sequence number emitted for this task (1-based; 0 before the first event).
     next_seq: u64,
     /// Number of events persisted to [`Task::file`] (or held in [`Self::log`] when `!on_disk`).
@@ -379,6 +382,7 @@ impl Tasks {
                 status: Status::Running,
                 log: Vec::new(),
                 on_disk,
+                disk_prefix_bytes: 0,
                 next_seq: 0,
                 stored_events: 0,
                 stored_bytes: 0,

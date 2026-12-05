@@ -72,16 +72,27 @@ impl Daemon {
                 Err((DeviceError::Idevice(ictl_l10n::trf!("准备任务异常：{e}", "Preparing task failed: {e}")), false))
             });
             match r {
-                Ok((mounted, stopped)) => {
+                Ok((mounted, stopped, prepared_tunnel)) => {
                     g.dev.ddi_failures = 0;
                     if let Some((udid, s)) = stopped {
                         self.detached_stopped(g, &udid, s);
                     }
                     if let Some(v) = mounted {
+                        if let Some(t) = prepared_tunnel {
+                            Box::pin(t.close()).await;
+                        }
                         self.log.log(&ictl_l10n::log_trf!("开发者镜像已挂载 {v}", "Developer disk image mounted {v}"));
                         // a tunnel opened before the image was mounted doesn't list the accessibility service
                         close_tunnel_only(g).await;
                         self.restart_ax_after_mount(g, &device).await;
+                    } else if let Some(t) = prepared_tunnel {
+                        // Reuse the already-open DDI-check tunnel if no tunnel is open yet, saving a second
+                        // CoreDevice tunnel handshake on reconnect/handoff.
+                        if g.session.tunnel.is_none() {
+                            g.session.tunnel = Some(*t);
+                        } else {
+                            Box::pin(t.close()).await;
+                        }
                     }
                     match Box::pin(self.native_check(g, &device)).await {
                         Ok(()) => {
@@ -161,8 +172,21 @@ impl Daemon {
                 }
                 _ => None,
             };
-            t.close().await;
-            r.map(|m| (m, stopped))
+            match r {
+                Ok(None) => {
+                    // DDI was already mounted: keep the tunnel open so `native_check` reuses it directly.
+                    Ok((None, stopped, Some(Box::new(t))))
+                }
+                Ok(Some(v)) => {
+                    // Pre-mount RSD handshake lacks remoteAXService: close this tunnel so a fresh one is opened.
+                    t.close().await;
+                    Ok((Some(v), stopped, None))
+                }
+                Err(e) => {
+                    t.close().await;
+                    Err(e)
+                }
+            }
         })));
     }
 

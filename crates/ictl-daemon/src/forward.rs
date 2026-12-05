@@ -148,9 +148,17 @@ impl Daemon {
             (device, self.gate.admit(None)?)
         };
         let open = self.forwards.open();
+        // Release the selection latch before network/usbmuxd I/O so supervision, switches, and task opens aren't
+        // stalled by a slow connect_port; `open` is already counted, so `TaskOpen::end_all` cancels us via `ended()`.
+        drop(_latch);
         let phone = tokio::select! {
             biased;
             () = pass.revoked() => return Err(crate::admission::switching()),
+            () = self.forwards.ended(open.1) => return Err(ictl_l10n::tr!(
+                "有任务打开，WDA 桥接已关闭",
+                "A task opened, so the WDA bridge was closed"
+            )
+            .into()),
             result = device.connect_port(ictl_wda::runner::WDA_PORT) => result.map_err(|e| e.to_string())?,
         };
         Ok((phone, pass, open))

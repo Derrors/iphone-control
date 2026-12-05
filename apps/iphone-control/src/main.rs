@@ -331,7 +331,40 @@ fn main() -> anyhow::Result<()> {
     // 命名实例再叠上它自己的登记（instances/<名字>.env）。只连本机的 MCP 服务（`mcp --local`，控制台给它的 agent 起的
     // `mcp --task-token-file`）不读连别处用的地址和实例名：读了会连到别处，或者和这个参数冲突、服务起不来
     let named = envfile::load_into_process(&invocation(std::env::args_os().skip(1)))?;
-    tokio::runtime::Runtime::new()?.block_on(run(named))
+    // 依赖树里 rustls 的 ring 和 aws-lc-rs 都开着，不装默认 provider 的话第一个 HTTPS 请求就 panic
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let cli = Cli::parse();
+    // Parse CLI and restore SIGPIPE before spawning any Tokio worker threads (also matches restore_sigpipe's SAFETY).
+    if prints_and_exits(cli.command.as_ref()) {
+        restore_sigpipe();
+    }
+    build_runtime(cli.command.as_ref())?.block_on(run(cli, named))
+}
+
+/// Sizes the Tokio runtime to the subcommand instead of spawning one worker thread per CPU core on every invocation.
+fn build_runtime(command: Option<&Command>) -> std::io::Result<tokio::runtime::Runtime> {
+    let mut builder = match command {
+        Some(Command::Daemon | Command::WdaBridge { .. }) => {
+            let mut b = tokio::runtime::Builder::new_multi_thread();
+            b.worker_threads(2);
+            b
+        }
+        #[cfg(feature = "debug-cmds")]
+        Some(Command::Debug(_)) => {
+            let mut b = tokio::runtime::Builder::new_multi_thread();
+            b.worker_threads(2);
+            b
+        }
+        Some(Command::Viewer { action: None, .. }) => {
+            let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+            let mut b = tokio::runtime::Builder::new_multi_thread();
+            b.worker_threads(workers);
+            b
+        }
+        // MCP stdio/bridge and one-shot CLI commands run cleanly on a single runtime thread (+ on-demand blocking pool).
+        _ => tokio::runtime::Builder::new_current_thread(),
+    };
+    builder.enable_all().build()
 }
 
 /// What decides which settings are read, off the raw arguments before clap (which caches the language, known only
@@ -386,6 +419,24 @@ fn invocation(args: impl IntoIterator<Item = std::ffi::OsString>) -> ictl_daemon
     inv
 }
 
+/// Whether the subcommand acquires a shared maintenance lease at startup.
+/// `Command::Instance` is intentionally excluded because `instance add/remove` must lock `registry.lock` BEFORE
+/// `maintenance::shared()` (matching `ictl_update::fleet`'s `registry.lock -> maintenance::exclusive()` order).
+fn takes_startup_maintenance_lock(command: Option<&Command>) -> bool {
+    !matches!(
+        command,
+        Some(
+            Command::Daemon
+                | Command::Update { .. }
+                | Command::McpConfig
+                | Command::Mcp { .. }
+                | Command::Status { .. }
+                | Command::Instance { .. }
+                | Command::Completions { .. }
+        )
+    )
+}
+
 /// Commands that ask once, print the result and end; see [`restore_sigpipe`]
 fn prints_and_exits(command: Option<&Command>) -> bool {
     matches!(
@@ -432,15 +483,9 @@ fn read_task_token(f: &std::path::Path) -> anyhow::Result<String> {
 }
 
 /// `named`: the named instance this command is for ([`envfile::load_into_process`])
-async fn run(named: Option<String>) -> anyhow::Result<()> {
-    // 依赖树里 rustls 的 ring 和 aws-lc-rs 都开着，不装默认 provider 的话第一个 HTTPS 请求就 panic
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut cli = Cli::parse();
+async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
     // the leases a command takes itself are where its daemon's are, for the data directory given (`client`)
     client::set_data_dir(&cli.data_dir);
-    if prints_and_exits(cli.command.as_ref()) {
-        restore_sigpipe();
-    }
     let quiet = matches!(cli.command, Some(Command::Mcp { .. }));
     // ICTL_LOG 留空（配置文件里常见的 `ICTL_LOG=`）当作没设；原来空值会生成一个什么都不放行的过滤器
     let filter = env_nonempty(ictl_daemon::protocol::env::LOG)
@@ -457,17 +502,12 @@ async fn run(named: Option<String>) -> anyhow::Result<()> {
     // Lifetime clients hold this through pauses and confirmations, and direct-device CLI
     // commands participate even when they bypass the daemon. The MCP server, which agents keep running for hours,
     // takes it for each tool call instead (`ictl_mcp::serve_stdio`); over --url it talks to another machine.
-    let _client = match &cli.command {
-        Some(
-            Command::Daemon
-            | Command::Update { .. }
-            | Command::McpConfig
-            | Command::Mcp { .. }
-            | Command::Status { .. }
-            | Command::Instance { action: instance_cmd::InstanceAction::Check { .. } }
-            | Command::Completions { .. },
-        ) => None,
-        _ => Some(ictl_daemon::maintenance::shared()?),
+    // `instance add/remove` must acquire `registry.lock` before `maintenance::shared()` (same order as `fleet`
+    // takes `registry.lock` -> `maintenance::exclusive()`), so `Command::Instance` handles maintenance locking itself.
+    let _client = if takes_startup_maintenance_lock(cli.command.as_ref()) {
+        Some(ictl_daemon::maintenance::shared()?)
+    } else {
+        None
     };
     let Some(command) = cli.command.take() else {
         refuse_for_named(named.as_deref(), "instance add")?;
@@ -847,5 +887,38 @@ mod tests {
         use clap::Parser;
         assert!(super::Cli::try_parse_from(["i", "--instance", "ipad", "status"]).is_ok(), "clap takes it too");
         assert!(super::Cli::try_parse_from(["i", "mcp", "--local", "--url", "https://a:1"]).is_err());
+    }
+
+    #[test]
+    fn instance_subcommands_do_not_preacquire_maintenance_lock() {
+        use clap::Parser;
+        for args in [
+            &["i", "instance", "add", "ipad", "--device", "00008130-00000000000000AA"][..],
+            &["i", "instance", "remove", "ipad"],
+            &["i", "instance", "list"],
+            &["i", "instance", "check", "ipad"],
+            &["i", "daemon"],
+            &["i", "mcp"],
+            &["i", "status"],
+            &["i", "update"],
+        ] {
+            let cli = super::Cli::try_parse_from(args).unwrap();
+            assert!(!super::takes_startup_maintenance_lock(cli.command.as_ref()), "{args:?}");
+        }
+        for args in [&["i", "doctor"][..], &["i", "devices"], &["i", "select", "auto"], &["i", "viewer"]] {
+            let cli = super::Cli::try_parse_from(args).unwrap();
+            assert!(super::takes_startup_maintenance_lock(cli.command.as_ref()), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn runtime_builder_builds_for_each_subcommand_tier() {
+        use clap::Parser;
+        for args in [&["i", "status"][..], &["i", "mcp"], &["i", "daemon"], &["i", "viewer"], &["i", "wda-bridge"]] {
+            let cli = super::Cli::try_parse_from(args).unwrap();
+            let rt = super::build_runtime(cli.command.as_ref()).expect("runtime builds");
+            let val = rt.block_on(async { 42 });
+            assert_eq!(val, 42, "{args:?}");
+        }
     }
 }

@@ -1106,3 +1106,41 @@ async fn brief_wifi_dropout_preserves_same_lease_for_app_cache_invalidation_whil
     assert!(!pass2.same_lease(), "letting go of the lease invalidates same_lease");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn registry_scan_caches_steady_state_and_detects_rapid_mutations() {
+    let dir = std::env::temp_dir().join(format!("ictl-regcache-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = Config::from_env(&dir);
+    cfg.registry = dir.join("instances");
+    let d = Daemon::new(cfg);
+
+    // Missing registry directory returns empty scan cleanly.
+    assert!(!d.registry_scan().unwrap().any());
+
+    // Creating directory + writing a pending file within the same coarse OS tick must be seen immediately.
+    std::fs::create_dir_all(&d.cfg.registry).unwrap();
+    assert!(!d.registry_scan().unwrap().any());
+    let p = crate::instance::Pending {
+        name: "ipad".into(),
+        udid: "00008130-00000000000000AA".into(),
+        port: 8203,
+        started: 1,
+    };
+    let pending_path = d.cfg.registry.join("ipad.pending");
+    std::fs::write(&pending_path, serde_json::to_vec(&p).unwrap()).unwrap();
+    let scan = d.registry_scan().unwrap();
+    assert_eq!(scan.reserved_by("00008130-00000000000000AA"), Some("ipad"));
+
+    // After aging past the racy window, steady-state lookup hits the cache and returns the same data.
+    std::thread::sleep(Duration::from_millis(60));
+    let scan2 = d.registry_scan().unwrap();
+    assert_eq!(scan2.reserved_by("00008130-00000000000000AA"), Some("ipad"));
+    let scan3 = d.registry_scan().unwrap();
+    assert_eq!(scan3.reserved_by("00008130-00000000000000AA"), Some("ipad"));
+
+    // Removing the file updates dir mtime/ctime and invalidates the cache immediately.
+    std::fs::remove_file(&pending_path).unwrap();
+    assert!(!d.registry_scan().unwrap().any());
+    std::fs::remove_dir_all(dir).unwrap();
+}

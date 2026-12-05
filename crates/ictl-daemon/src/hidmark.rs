@@ -35,21 +35,27 @@ pub(crate) fn left_over(dir: &Path) -> HashMap<String, u32> {
 /// Whether an earlier daemon (of this instance or another) left `udid`'s marker: read again whenever this instance
 /// takes the device's lease, since another may have had it meanwhile (docs/dev/multi-instance-plan.md 4.6)
 pub(crate) fn is_left(dir: &Path, udid: &str) -> bool {
-    sanitize(udid).is_some_and(|n| dir.join(n).is_file())
+    let Some(name) = sanitize(udid) else { return false };
+    // Check canonical uppercase name first; fall back to exact spelling for markers written by older versions on
+    // case-sensitive filesystems.
+    dir.join(&name).is_file() || (name != udid && dir.join(udid).is_file())
 }
 
 /// The marker for `udid` in `dir`, if any, removed
 #[cfg(test)]
 pub(crate) fn clear(dir: &Path, udid: &str) {
     if let Some(name) = sanitize(udid) {
-        let _ = std::fs::remove_file(dir.join(name));
+        let _ = std::fs::remove_file(dir.join(&name));
+        if name != udid {
+            let _ = std::fs::remove_file(dir.join(udid));
+        }
     }
 }
 
-/// A UDID as a file name: letters, digits and dashes only
-fn sanitize(udid: &str) -> Option<String> {
+/// A UDID as a canonical uppercase file name: letters, digits and dashes only (matches `lease.rs`).
+pub(crate) fn sanitize(udid: &str) -> Option<String> {
     (!udid.is_empty() && udid.len() <= 64 && udid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-        .then(|| udid.to_owned())
+        .then(|| udid.to_ascii_uppercase())
 }
 
 #[cfg(test)]
@@ -61,13 +67,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ictl-hidmark-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(left_over(&dir).is_empty(), "no directory yet");
-        let p = mark(&dir, "00008130-0019295E012B803A").unwrap();
+        let p = mark(&dir, "00008130-0019295e012b803a").unwrap();
         assert!(p.is_file());
+        assert_eq!(p.file_name().and_then(|n| n.to_str()), Some("00008130-0019295E012B803A"));
         assert!(mark(&dir, "../escape").is_none(), "not a UDID");
-        // the next daemon finds it
+        assert!(is_left(&dir, "00008130-0019295e012b803a"));
+        assert!(is_left(&dir, "00008130-0019295E012B803A"));
+        // the next daemon finds it normalized to uppercase
         assert_eq!(left_over(&dir), HashMap::from([("00008130-0019295E012B803A".to_owned(), 0)]));
-        clear(&dir, "00008130-0019295E012B803A");
+        clear(&dir, "00008130-0019295e012b803a");
         assert!(left_over(&dir).is_empty());
+        // legacy lowercase marker left by an older daemon is still recognized and normalized
+        std::fs::write(dir.join("00008130-0019295e012b803a"), b"").unwrap();
+        assert!(is_left(&dir, "00008130-0019295e012b803a"));
+        assert_eq!(left_over(&dir), HashMap::from([("00008130-0019295E012B803A".to_owned(), 0)]));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

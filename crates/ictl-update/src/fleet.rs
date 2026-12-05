@@ -602,20 +602,7 @@ impl<M: Machine> Fleet<M> {
     /// runs. Their daemons are stopped only once the exclusive lease is held ([`stop_daemons`])
     pub async fn stop_viewers(&mut self) -> Result<()> {
         self.at(Phase::Stopping)?;
-        let m = &self.m;
-        for member in &self.record.members {
-            let v = m.services(&member.name).1;
-            if m.state(&v) != Some(false) {
-                m.stop(&v)?;
-            }
-        }
-        for _ in 0..STOP_TRIES {
-            if self.record.members.iter().all(|member| m.state(&m.services(&member.name).1) == Some(false)) {
-                return Ok(());
-            }
-            m.sleep(Duration::from_millis(200)).await;
-        }
-        bail!("{}", ictl_l10n::tr!("命名实例的控制台没有停下", "the named instances' viewers didn't stop"))
+        stop_viewers_with(&self.m, &self.record.members).await
     }
 
     /// The named daemons that were running started again, each checked to answer as itself with `version`
@@ -640,6 +627,28 @@ impl<M: Machine> Fleet<M> {
         remove(&self.root, INTENT)?;
         if viewers_up { remove(&self.root, RECORD) } else { Ok(()) }
     }
+}
+
+/// Stops and confirms stopped the named instances' viewers (`update recover` needs this before `check_clients`
+/// because a running named viewer holds the shared maintenance lease and appears in `ps`).
+pub(crate) async fn stop_viewers_for(members: &[Member]) -> Result<()> {
+    stop_viewers_with(&Real, members).await
+}
+
+async fn stop_viewers_with(m: &impl Machine, members: &[Member]) -> Result<()> {
+    for member in members {
+        let v = m.services(&member.name).1;
+        if m.state(&v) != Some(false) {
+            m.stop(&v)?;
+        }
+    }
+    for _ in 0..STOP_TRIES {
+        if members.iter().all(|member| m.state(&m.services(&member.name).1) == Some(false)) {
+            return Ok(());
+        }
+        m.sleep(Duration::from_millis(200)).await;
+    }
+    bail!("{}", ictl_l10n::tr!("命名实例的控制台没有停下", "the named instances' viewers didn't stop"))
 }
 
 /// The named daemons stopped and confirmed stopped (the viewers are already)

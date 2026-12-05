@@ -9,6 +9,8 @@ pub use ictl_protocol::{ButtonWays, DetachedWda, DeviceProfile, Persisted, Resig
 pub(crate) trait PersistedIo: Sized {
     fn load(path: &Path) -> Self;
     fn save(&self, path: &Path);
+    async fn save_async(&self, path: std::path::PathBuf);
+    async fn try_save_async(&self, path: std::path::PathBuf) -> std::io::Result<()>;
     fn screen_size_for(&self, udid: Option<&str>) -> Option<ictl_device::ScreenSize>;
     fn record_screen_size(&mut self, udid: &str, size: ictl_device::ScreenSize) -> bool;
 }
@@ -33,6 +35,17 @@ impl PersistedIo for Persisted {
         if let Err(e) = self.try_save(path) {
             tracing::warn!("{}", ictl_l10n::log_trf!("保存 state.json 失败：{e}", "Saving state.json failed: {e}"));
         }
+    }
+
+    async fn save_async(&self, path: std::path::PathBuf) {
+        if let Err(e) = self.try_save_async(path).await {
+            tracing::warn!("{}", ictl_l10n::log_trf!("保存 state.json 失败：{e}", "Saving state.json failed: {e}"));
+        }
+    }
+
+    async fn try_save_async(&self, path: std::path::PathBuf) -> std::io::Result<()> {
+        let snapshot = self.clone();
+        tokio::task::spawn_blocking(move || snapshot.try_save(&path)).await.map_err(std::io::Error::other)?
     }
 
     fn screen_size_for(&self, udid: Option<&str>) -> Option<ictl_device::ScreenSize> {

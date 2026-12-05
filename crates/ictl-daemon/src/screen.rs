@@ -21,6 +21,8 @@
 //! the connection stays and waits for the next media stream ([`Daemon::reopen_feed`]): the page sees the picture
 //! pause instead of losing it and reconnecting each time.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -33,9 +35,10 @@ use crate::core::{Daemon, close_hid, hid_supported};
 use crate::protocol::{Response, SCREEN_KEYFRAME, ScreenMsg};
 use crate::tools::video_bitrate;
 
-/// How often the interface rotation is asked of WDA while streaming (about 20 ms each, only when the device lock is
-/// free). Once for all the pages watching ([`Daemon::sample_rotation`]), not once per page
-const ROTATION_EVERY: Duration = Duration::from_secs(1);
+/// Fastest rotation sampling interval (when active or after a rotation change) and idle cap (when unchanged and quiet).
+/// Once for all the pages watching ([`Daemon::sample_rotation`]), not once per page.
+const ROTATION_MIN: Duration = Duration::from_secs(1);
+const ROTATION_MAX: Duration = Duration::from_secs(5);
 
 /// A media stream that closed under a page is waited for again after this long ([`Daemon::reopen_feed`])
 const REOPEN_AFTER: Duration = Duration::from_millis(200);
@@ -172,11 +175,19 @@ impl Daemon {
                         if reopened > REOPEN_TRIES {
                             return;
                         }
-                        let reopened = tokio::select! {
-                            r = self.reopen_feed(&mut reader, expect_udid.as_deref(), low_bandwidth, attachment) => r,
-                            () = &mut revoked => None,
+                        let Some((f, sub)) = self
+                            .reopen_feed(
+                                &mut reader,
+                                expect_udid.as_deref(),
+                                low_bandwidth,
+                                attachment,
+                                &pass,
+                                revoked.as_mut(),
+                            )
+                            .await
+                        else {
+                            return;
                         };
-                        let Some((f, sub)) = reopened else { return };
                         (feed, frames) = (f, sub);
                         need_key = true;
                         feed.request_keyframe();
@@ -223,9 +234,9 @@ impl Daemon {
         }
     }
 
-    /// Starts the one rotation sampler for all the watching pages unless it runs: it samples every
-    /// [`ROTATION_EVERY`] and publishes to [`Daemon::rotation`] while anyone subscribes, then stops. Before, each page
-    /// sampled for itself, N lock attempts a second for N pages
+    /// Starts the one rotation sampler for all the watching pages unless it runs: it samples at [`ROTATION_MIN`]
+    /// while active or changing, backs off up to [`ROTATION_MAX`] while idle and unchanged, and wakes immediately on
+    /// [`Daemon::rotation_wake`] after actions. Publishes to [`Daemon::rotation`] while anyone subscribes, then stops.
     fn sample_rotation(self: &Arc<Self>) {
         use std::sync::atomic::Ordering::SeqCst;
         if self.rotation_sampling.swap(true, SeqCst) {
@@ -235,6 +246,8 @@ impl Daemon {
         self.rotation.send_replace(None);
         let d = self.clone();
         tokio::task::spawn_local(async move {
+            let mut interval = ROTATION_MIN;
+            let mut last: Option<u32> = None;
             loop {
                 if d.rotation.receiver_count() == 0 {
                     d.rotation_sampling.store(false, SeqCst);
@@ -243,10 +256,28 @@ impl Daemon {
                         return;
                     }
                 }
-                if let Some(r) = d.current_rotation().await {
-                    d.rotation.send_if_modified(|v| v.replace(r) != Some(r));
+                match d.current_rotation().await {
+                    Some(r) => {
+                        let changed = last != Some(r);
+                        last = Some(r);
+                        d.rotation.send_if_modified(|v| v.replace(r) != Some(r));
+                        if changed || d.acting_now(ROTATION_MAX) {
+                            interval = ROTATION_MIN;
+                        } else {
+                            interval = (interval + Duration::from_secs(1)).min(ROTATION_MAX);
+                        }
+                    }
+                    None => {
+                        // Lock was busy or switching: stay responsive.
+                        interval = ROTATION_MIN;
+                    }
                 }
-                tokio::time::sleep(ROTATION_EVERY).await;
+                tokio::select! {
+                    () = tokio::time::sleep(interval) => {}
+                    () = d.rotation_wake.notified() => {
+                        interval = ROTATION_MIN;
+                    }
+                }
             }
         });
     }
@@ -269,27 +300,31 @@ impl Daemon {
 
     /// The next media stream after the last one closed under a watching page (see the module docs): taken once the
     /// device is free (unlocking holds it until done), for the same device and rate. `None` when there is none to be
-    /// had: the page went meanwhile, the device changed or went, the HID session can't be opened.
+    /// had: the page went meanwhile, the pass was revoked, the device changed or went, or the HID session can't be opened.
     ///
-    /// Only the wait races the page going away (`reader` at its end): a page that closes during an unlock doesn't get
-    /// the stream opened again for nobody. Once the device lock is taken nothing is cancelled: opening the HID session
-    /// must not stop halfway (a media stream started and never stopped, see `Tunnel::hid`)
-    async fn reopen_feed(
+    /// Only the wait races `revoked` and the page going away (`reader` at its end): a page that closes during an unlock
+    /// doesn't get the stream opened again for nobody. Once the device lock is taken nothing is cancelled: opening the
+    /// HID session must not stop halfway (a media stream started and never stopped, see `Tunnel::hid`)
+    async fn reopen_feed<F: Future<Output = ()>>(
         self: &Arc<Self>,
         reader: &mut tokio::io::BufReader<OwnedReadHalf>,
         expect_udid: Option<&str>,
         low_bandwidth: bool,
         attachment: Instant,
+        pass: &crate::admission::Pass,
+        mut revoked: Pin<&mut F>,
     ) -> Option<(ictl_device::ScreenFeed, tokio::sync::broadcast::Receiver<ictl_device::ScreenFrame>)> {
         // whoever closed it may go on with the device for a moment (the next digit of the passcode)
         let mut g = tokio::select! {
+            biased;
+            () = revoked.as_mut() => return None,
+            () = page_gone(reader) => return None,
             g = async {
                 tokio::time::sleep(REOPEN_AFTER).await;
                 self.inner.lock().await
             } => g,
-            () = page_gone(reader) => return None,
         };
-        if g.conn.connected_at != attachment {
+        if !pass.current() || pass.is_revoked() || g.conn.connected_at != attachment {
             return None;
         }
         let feed = self.open_feed(&mut g, expect_udid, low_bandwidth).await.ok()?;
@@ -391,7 +426,7 @@ mod tests {
                 }
                 assert!(d.rotation_sampling.load(SeqCst));
                 drop(pages);
-                tokio::time::timeout(ROTATION_EVERY * 3, async {
+                tokio::time::timeout(ROTATION_MIN * 3, async {
                     while d.rotation_sampling.load(SeqCst) {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
@@ -411,14 +446,44 @@ mod tests {
     #[tokio::test]
     async fn a_page_that_goes_away_stops_waiting_for_the_next_stream() {
         let (d, dir) = test_daemon("stream-reopen-gone");
+        let pass = d.gate.admit(None).unwrap();
+        let revoked = pass.revoked();
+        tokio::pin!(revoked);
         let held = d.inner.lock().await;
         let (ours, page) = tokio::net::UnixStream::pair().unwrap();
         let (r, _w) = ours.into_split();
         let mut reader = tokio::io::BufReader::new(r);
         drop(page);
-        let reopened =
-            tokio::time::timeout(Duration::from_secs(2), d.reopen_feed(&mut reader, None, false, Instant::now())).await;
+        let reopened = tokio::time::timeout(
+            Duration::from_secs(2),
+            d.reopen_feed(&mut reader, None, false, Instant::now(), &pass, revoked.as_mut()),
+        )
+        .await;
         assert!(matches!(reopened, Ok(None)), "ended without the lock");
+        drop(held);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Revoking the stream pass ends `reopen_feed` before taking `inner`, and also stops it after locking if the pass
+    /// became revoked right as the lock was acquired.
+    #[tokio::test]
+    async fn revoking_the_pass_stops_reopen_feed_without_taking_the_lock() {
+        let (d, dir) = test_daemon("stream-reopen-revoked");
+        let pass = d.gate.admit(None).unwrap();
+        let revoked = pass.revoked();
+        tokio::pin!(revoked);
+        let held = d.inner.lock().await;
+        let (ours, _page) = tokio::net::UnixStream::pair().unwrap();
+        let (r, _w) = ours.into_split();
+        let mut reader = tokio::io::BufReader::new(r);
+        d.gate.revoke_streams();
+        let reopened = tokio::time::timeout(
+            Duration::from_secs(2),
+            d.reopen_feed(&mut reader, None, false, Instant::now(), &pass, revoked.as_mut()),
+        )
+        .await;
+        assert!(matches!(reopened, Ok(None)), "revoked stream exited before taking inner");
+        assert!(pass.is_revoked());
         drop(held);
         std::fs::remove_dir_all(dir).unwrap();
     }

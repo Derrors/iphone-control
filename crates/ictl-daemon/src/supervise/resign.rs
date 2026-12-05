@@ -545,6 +545,7 @@ mod tests {
             assert_eq!(g.upkeep.own_cert, Some((now, true)));
         }
 
+        d.log.flush();
         let log_text = std::fs::read_to_string(dir.join("logs/daemon.log")).unwrap();
         assert!(log_text.contains("anisette down"), "{log_text}");
         let notify_lines = log_text.lines().filter(|l| l.contains("通知：") || l.contains("Notification:")).count();

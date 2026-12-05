@@ -60,7 +60,9 @@ fn fill_rgb_row(color: png::ColorType, src: &[u8], dst: &mut [u8], w: usize) -> 
             if src.len() < w * 4 {
                 return Err(decode_err("truncated RGBA PNG row"));
             }
-            for (s, d) in src[..w * 4].chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+            let (src_px, _) = src[..w * 4].as_chunks::<4>();
+            let (dst_px, _) = dst.as_chunks_mut::<3>();
+            for (s, d) in src_px.iter().zip(dst_px) {
                 d[0] = s[0];
                 d[1] = s[1];
                 d[2] = s[2];
@@ -70,7 +72,8 @@ fn fill_rgb_row(color: png::ColorType, src: &[u8], dst: &mut [u8], w: usize) -> 
             if src.len() < w {
                 return Err(decode_err("truncated grayscale PNG row"));
             }
-            for (&g, d) in src[..w].iter().zip(dst.chunks_exact_mut(3)) {
+            let (dst_px, _) = dst.as_chunks_mut::<3>();
+            for (&g, d) in src[..w].iter().zip(dst_px) {
                 d[0] = g;
                 d[1] = g;
                 d[2] = g;
@@ -80,7 +83,9 @@ fn fill_rgb_row(color: png::ColorType, src: &[u8], dst: &mut [u8], w: usize) -> 
             if src.len() < w * 2 {
                 return Err(decode_err("truncated grayscale-alpha PNG row"));
             }
-            for (s, d) in src[..w * 2].chunks_exact(2).zip(dst.chunks_exact_mut(3)) {
+            let (src_px, _) = src[..w * 2].as_chunks::<2>();
+            let (dst_px, _) = dst.as_chunks_mut::<3>();
+            for (s, d) in src_px.iter().zip(dst_px) {
                 d[0] = s[0];
                 d[1] = s[0];
                 d[2] = s[0];

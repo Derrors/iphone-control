@@ -124,6 +124,18 @@ impl Daemon {
         down: bool,
         x: Option<f64>,
     ) -> crate::error::Result<Tree> {
+        self.search_scroll_with(g, down, x, true).await
+    }
+
+    /// Like [`Self::search_scroll`], optionally skipping SpringBoard overlay walks on intermediate viewports when
+    /// `overlays` is false. Under native control, an overlay-free tree is not stored in `g.cache.elements`.
+    pub(in crate::tools) async fn search_scroll_with(
+        &self,
+        g: &mut Inner,
+        down: bool,
+        x: Option<f64>,
+        overlays: bool,
+    ) -> crate::error::Result<Tree> {
         let screen = self.screen(g).await.map_err(Error::preflight)?;
         let (mut from, mut to) = search_stroke(screen.width, screen.height, down);
         if let Some(x) = x {
@@ -131,24 +143,32 @@ impl Daemon {
         }
         Box::pin(self.swipe(g, Stroke { from, to, seconds: SEARCH_SWIPE_SECONDS, hold: 0.0 }, None, false)).await?;
         // the read that saw the list stop is the screen now: not read again (about 0.3 s a swipe, 8 to 15 a search)
-        if let Some(tree) = self.swiped(g).await {
-            g.cache.elements = Some((Instant::now(), tree.clone()));
+        if let Some(tree) = self.swiped_with(g, overlays).await {
+            if overlays || !self.native(g) {
+                g.cache.elements = Some((Instant::now(), tree.clone()));
+            } else {
+                g.cache.elements = None;
+            }
             g.dev.seen.saw_tree(&tree);
             return Ok(tree);
         }
-        self.tree(g, Duration::ZERO).await
+        if overlays { self.tree(g, Duration::ZERO).await } else { self.tree_without_overlays(g).await }
     }
 
     /// The tree read as the last swipe's list stopped, if still fresh ([`SWIPED_TREE_FRESH`]) and confirmed still by
     /// two reads (a screen with few elements isn't); taken. Under native control that read was of the app alone: what
-    /// SpringBoard shows over it (an alert) is read now
-    async fn swiped(&self, g: &mut Inner) -> Option<Tree> {
+    /// SpringBoard shows over it (an alert) is read now when `overlays` is true.
+    async fn swiped_with(&self, g: &mut Inner, overlays: bool) -> Option<Tree> {
         let usable = |at: &Instant, still: bool| still && at.elapsed() < SWIPED_TREE_FRESH;
         if let Some(s) = g.cache.swiped_tree.take().filter(|s| usable(&s.at, s.still)) {
             return Some(s.read);
         }
         let s = g.cache.swiped_snap.take().filter(|s| usable(&s.at, s.still))?;
-        Box::pin(self.with_overlays(g, s.read)).await.ok()
+        if overlays {
+            Box::pin(self.with_overlays(g, s.read)).await.ok()
+        } else {
+            Box::pin(self.snapshot_tree(g, &s.read)).await.ok()
+        }
     }
 
     pub(crate) async fn tap_element(
@@ -161,7 +181,7 @@ impl Daemon {
         self.ensure_unlocked(g).await.map_err(Error::preflight)?;
         let sel = ui_selector(text, selector);
         let target_desc = describe_selector(text, selector);
-        let mut tree = self.tree(g, max_age).await.map_err(Error::preflight)?;
+        let (mut tree, mut from_cache) = self.tree_with_source(g, max_age).await.map_err(Error::preflight)?;
         // 屏幕上没有、又要边滑边找：慢滑一小段（不带惯性，不会把要找的甩过去）、等停下再读树，
         // 找到文字完全相同的或滑到底为止。一路上记下第一次看到包含它的是滑了几次的时候
         let mut scrolled = 0;
@@ -213,6 +233,7 @@ impl Daemon {
             }
         }
         if scrolled + back > 0 {
+            from_cache = false;
             let pace = (TARGET_REST_GAP, TARGET_REST_MAX);
             tree = target_at_rest_matching(tree, (sel, index), pace, async || self.tree(g, Duration::ZERO).await.ok())
                 .await;
@@ -300,11 +321,12 @@ impl Daemon {
         if !may_continue() {
             return Err(Error::preflight(stopped_searching(scrolled + back)));
         }
-        if let Some(drift) = self.check_tap_target_context(g, &tree, x, y).await {
+        let (drift, measured_rot) = self.check_tap_target_context(g, &tree, from_cache, x, y).await;
+        if let Some(drift) = drift {
             g.cache.elements = None;
             return Ok((drift, true));
         }
-        self.tap_at(g, x, y).await?;
+        self.tap_at_with_rotation(g, x, y, measured_rot).await?;
         let note = if matches.len() > 1 {
             ictl_l10n::trf!("(共匹配 {} 个,点的是第 {index} 个)", " ({} matches, tapped number {index})", matches.len())
         } else {
@@ -326,27 +348,62 @@ impl Daemon {
     }
 
     /// Lightweight TOCTOU check right before tapping an element: verify the tap point stays inside the tree's screen,
-    /// the orientation didn't flip, and (under native control) the foreground app PID didn't switch since the tree was
-    /// read. Returns a user-facing refusal message if context drifted; silently skips unreadable probes so transient
-    /// errors don't break normal taps.
-    async fn check_tap_target_context(&self, g: &mut Inner, tree: &Tree, x: f64, y: f64) -> Option<String> {
+    /// the orientation didn't flip, and (when tapping from a cached tree) the foreground app didn't switch since the
+    /// tree was read (PID under native control; bundle ID under WDA). Under native control, always measures live
+    /// interface rotation and returns it so [`Self::tap_at_with_rotation`] skips a duplicate lockdown query.
+    async fn check_tap_target_context(
+        &self,
+        g: &mut Inner,
+        tree: &Tree,
+        from_cache: bool,
+        x: f64,
+        y: f64,
+    ) -> (Option<String>, Option<Rotation>) {
         let mut current_pid = None;
+        let mut current_bundle = None;
         let mut current_landscape = None;
-        if let Route::Native = self.route(g) {
-            if tree.app_pid.is_some()
-                && let Some(t) = g.session.tunnel.as_mut()
-                && let Ok(pid) = t.ax_frontmost_pid(Duration::from_millis(500)).await
-            {
-                current_pid = Some(pid);
+        let mut measured_rot = None;
+        match self.route(g) {
+            Route::Native => {
+                if from_cache
+                    && tree.app_pid.is_some()
+                    && let Some(t) = g.session.tunnel.as_mut()
+                    && let Ok(pid) = t.ax_frontmost_pid(Duration::from_millis(500)).await
+                {
+                    current_pid = Some(pid);
+                }
+                if let Some(rot) = self.native_rotation(g).await {
+                    g.dev.last_rotation = Some((Instant::now(), rot));
+                    current_landscape = Some(rot.is_landscape());
+                    measured_rot = Some(rot);
+                }
             }
-            if tree.screen.is_some()
-                && let Some(rot) = self.native_rotation(g).await
-            {
-                current_landscape = Some(rot.is_landscape());
+            Route::Wda(w) if from_cache => {
+                if tree.app_bundle.is_some()
+                    && let Ok(bundle) = w.active_app().await
+                    && !bundle.is_empty()
+                {
+                    current_bundle = Some(bundle);
+                }
+                if tree.screen.is_some()
+                    && let Ok(rot) = w.orientation().await
+                {
+                    current_landscape = Some(rot.is_landscape());
+                }
             }
+            Route::Wda(_) | Route::Hid | Route::Unavailable => {}
         }
-        target_context_drift(tree.screen, (x, y), current_landscape, tree.app_pid, current_pid)
-            .map(TargetDrift::message)
+        let drift = target_context_drift(
+            tree.screen,
+            (x, y),
+            current_landscape,
+            tree.app_pid,
+            current_pid,
+            tree.app_bundle.as_deref(),
+            current_bundle.as_deref(),
+        )
+        .map(TargetDrift::message);
+        (drift, measured_rot)
     }
 }
 
@@ -384,8 +441,17 @@ pub(super) fn target_context_drift(
     current_landscape: Option<bool>,
     tree_pid: Option<i64>,
     current_pid: Option<i64>,
+    tree_bundle: Option<&str>,
+    current_bundle: Option<&str>,
 ) -> Option<TargetDrift> {
     if let (Some(expected), Some(actual)) = (tree_pid, current_pid)
+        && expected != actual
+    {
+        return Some(TargetDrift::ForegroundChanged);
+    }
+    if let (Some(expected), Some(actual)) = (tree_bundle, current_bundle)
+        && !expected.is_empty()
+        && !actual.is_empty()
         && expected != actual
     {
         return Some(TargetDrift::ForegroundChanged);

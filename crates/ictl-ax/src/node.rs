@@ -353,7 +353,7 @@ pub fn to_node(
         .collect();
     let shown = inherit_skips(overlays, shown);
     out.children.extend(children_of(overlays, &shown));
-    Source { roots: vec![out], incomplete: false }
+    Source { roots: vec![out], incomplete: false, app_pid: None, app_bundle: None }
 }
 
 /// The roots of `els` (SpringBoard's overlays have no parent), each with its own children

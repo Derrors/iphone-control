@@ -1,6 +1,6 @@
 //! 各工具请求的实现：优先 WDA，WDA 连不上时坐标类操作退到 HID。调用方持有设备锁。
 
-mod feed_settle;
+pub(crate) mod feed_settle;
 mod input;
 mod keys;
 mod launch;
@@ -36,6 +36,8 @@ pub(crate) use observe::{Repeats, Seen};
 
 /// 锁屏后至少等这么久再自动解锁：锁屏过渡没走完就唤醒，WDA 第一下上滑卡约 16 秒后报 `point.x != INFINITY`
 pub(crate) const LOCK_SETTLE: Duration = Duration::from_secs(3);
+/// Short TTL for recently confirmed unlocked state (cleared immediately on lock, reconnect, or check error)
+const UNLOCK_CACHE_TTL: Duration = Duration::from_millis(1500);
 /// 元素少于这么多个就按画面判断是否稳定（游戏只有几个状态栏元素；普通 App 页面通常几十个）
 const VISUAL_SETTLE_BELOW: usize = 12;
 /// 两帧缩略图平均逐像素差低于这个值算静止（0～255）。游戏背景的轻微摆动约 1～2，消除动画几十
@@ -96,6 +98,9 @@ pub(super) fn describe_selector(text: &str, sel: &crate::protocol::ElementSelect
 impl Daemon {
     /// 配置了密码就在锁屏时自动解锁；没配置而手机锁着则报错（与 toolkit 一致）
     pub(crate) async fn ensure_unlocked(&self, g: &mut Inner) -> crate::error::Result<()> {
+        if unlock_cache_fresh(g.dev.unlocked_at, g.dev.last_lock, Instant::now()) {
+            return Ok(());
+        }
         let cfg = self.unlock_cfg(g.conn.device.as_ref().map(|d| d.udid.as_str()));
         let t0 = Instant::now();
         if let Some(left) = g.dev.last_lock.and_then(|t| LOCK_SETTLE.checked_sub(t.elapsed())) {
@@ -112,6 +117,7 @@ impl Daemon {
                 let took = t0.elapsed();
                 // the answer says so (`dispatch`), and the event log: the action took seconds longer than usual
                 g.dev.unlocked = Some(took);
+                g.dev.unlocked_at = Some(Instant::now());
                 g.cache.elements = None;
                 g.cache.screenshot = None;
                 g.dev.sparse_pid = None;
@@ -122,18 +128,56 @@ impl Daemon {
                 ));
                 Ok(())
             }
-            Ok(ictl_unlock::Outcome::NotLocked) => Ok(()),
+            Ok(ictl_unlock::Outcome::NotLocked) => {
+                g.dev.unlocked_at = Some(Instant::now());
+                Ok(())
+            }
             Err(e @ (UnlockError::WrongPasscode | UnlockError::Uncertain(_))) => {
+                g.dev.unlocked_at = None;
                 self.notify(g, Event::UnlockDisabled);
                 Err(ictl_l10n::trf!("{e},已推送通知", "{e}, notification sent").into())
             }
             Err(UnlockError::NoPasscode) if self.cfg.legacy_passcode_file().is_file() => {
+                g.dev.unlocked_at = None;
                 Err(ictl_l10n::tr!("手机已锁屏,需要人工解锁:旧版本保存的锁屏密码没记是哪台设备的,同时接着几台时不会用它;\
 在这台设备连着时运行 iphone-control passcode set 重新设置", "The phone is locked and has to be unlocked by hand: the passcode saved by an older version has no device, and it isn't used while several devices are connected; run iphone-control passcode set while this device is connected to set it again")
                     .into())
             }
-            Err(e) => Err(e.into()),
+            Err(e) => {
+                g.dev.unlocked_at = None;
+                Err(e.into())
+            }
         }
+    }
+
+    /// Native gesture preflight: verifies the phone is unlocked and measures live interface rotation in a single
+    /// parallel round trip (`passcode_locked` + `interface_rotation`), or skips `passcode_locked` when the short
+    /// unlock TTL is warm. Falls back to full [`Self::ensure_unlocked`] (discarding the pre-unlock rotation) if
+    /// locked, recently locked, or unreadable.
+    pub(super) async fn prepare_native_gesture(&self, g: &mut Inner) -> crate::error::Result<Option<Rotation>> {
+        let now = Instant::now();
+        if unlock_cache_fresh(g.dev.unlocked_at, g.dev.last_lock, now) {
+            let rot = self.native_rotation(g).await;
+            if let Some(r) = rot {
+                g.dev.last_rotation = Some((Instant::now(), r));
+            }
+            return Ok(rot);
+        }
+        let settling_lock = g.dev.last_lock.is_some_and(|t| now.saturating_duration_since(t) < LOCK_SETTLE);
+        if !settling_lock && let Some(device) = g.conn.device.clone() {
+            let (locked_res, rot_res) = tokio::join!(device.passcode_locked(), Box::pin(device.interface_rotation()));
+            if matches!(locked_res, Ok(false)) {
+                g.dev.unlocked_at = Some(Instant::now());
+                let rot = rot_res.ok().flatten();
+                if let Some(r) = rot {
+                    g.dev.last_rotation = Some((Instant::now(), r));
+                }
+                return Ok(rot);
+            }
+            g.dev.unlocked_at = None;
+        }
+        self.ensure_unlocked(g).await?;
+        Ok(None)
     }
 
     pub(crate) async fn screen(&self, g: &mut Inner) -> crate::error::Result<ScreenSize> {
@@ -194,11 +238,17 @@ impl Daemon {
         }
     }
 
-    /// A tap at a point: through WDA, or natively through HID
-    async fn tap_at(&self, g: &mut Inner, x: f64, y: f64) -> crate::error::Result<()> {
+    /// A tap at a point: through WDA, or natively through HID (reusing an already-measured `rotation` when present).
+    async fn tap_at_with_rotation(
+        &self,
+        g: &mut Inner,
+        x: f64,
+        y: f64,
+        rotation: Option<Rotation>,
+    ) -> crate::error::Result<()> {
         match self.route(g) {
             Route::Wda(w) => w.tap(x, y).await.map_err(Error::wda_input),
-            Route::Native => Box::pin(self.native_tap(g, x, y)).await,
+            Route::Native => Box::pin(self.native_tap_with_rotation(g, x, y, rotation)).await,
             Route::Hid | Route::Unavailable => Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref()))),
         }
     }
@@ -525,6 +575,14 @@ pub(super) fn reusable_shot(
     reusable_shot_at(cache, max_age, unlocked_now, Instant::now())
 }
 
+/// Whether the recently confirmed unlocked state is still within [`UNLOCK_CACHE_TTL`] and outside [`LOCK_SETTLE`].
+fn unlock_cache_fresh(unlocked_at: Option<Instant>, last_lock: Option<Instant>, now: Instant) -> bool {
+    if last_lock.is_some_and(|t| now.saturating_duration_since(t) < LOCK_SETTLE) {
+        return false;
+    }
+    unlocked_at.is_some_and(|t| now.saturating_duration_since(t) < UNLOCK_CACHE_TTL)
+}
+
 fn reusable_shot_at(
     cache: &Option<crate::core::CachedShot>,
     max_age: Duration,
@@ -848,6 +906,17 @@ mod tests {
         assert_eq!(missing_suffix("", "138 0013 8", "13800138", "13800138000"), Some("000"));
         assert_eq!(missing_suffix("138 00", "138 0013 8", "13800138", "138000"), Some("000"));
         assert_eq!(missing_suffix("", "138 00", "138001", "13800138"), None);
+    }
+
+    #[test]
+    fn unlock_cache_respects_ttl_and_lock_settle() {
+        let t0 = Instant::now();
+        assert!(!unlock_cache_fresh(None, None, t0));
+        assert!(unlock_cache_fresh(Some(t0), None, t0 + Duration::from_millis(500)));
+        assert!(!unlock_cache_fresh(Some(t0), None, t0 + UNLOCK_CACHE_TTL));
+        // a recent lock disables the unlock cache until LOCK_SETTLE has passed
+        assert!(!unlock_cache_fresh(Some(t0), Some(t0), t0 + Duration::from_millis(500)));
+        assert!(unlock_cache_fresh(Some(t0 + LOCK_SETTLE), Some(t0), t0 + LOCK_SETTLE + Duration::from_millis(200)));
     }
 
     #[test]

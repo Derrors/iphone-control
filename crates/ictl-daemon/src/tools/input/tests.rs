@@ -61,26 +61,51 @@ async fn a_target_that_never_settles_is_waited_for_a_while_only() {
 #[test]
 fn target_context_drift_detects_foreground_orientation_and_bounds() {
     let portrait = Some(ScreenSize { width: 430.0, height: 932.0 });
-    assert_eq!(target_context_drift(portrait, (215.0, 466.0), Some(false), Some(100), Some(100)), None);
+    assert_eq!(target_context_drift(portrait, (215.0, 466.0), Some(false), Some(100), Some(100), None, None), None);
     // unknown live probes don't block taps
-    assert_eq!(target_context_drift(portrait, (215.0, 466.0), None, Some(100), None), None);
-    // foreground app switched between tree read and tap
+    assert_eq!(target_context_drift(portrait, (215.0, 466.0), None, Some(100), None, None, None), None);
+    // foreground app switched between tree read and tap (native PID)
     assert_eq!(
-        target_context_drift(portrait, (215.0, 466.0), Some(false), Some(100), Some(200)),
+        target_context_drift(portrait, (215.0, 466.0), Some(false), Some(100), Some(200), None, None),
+        Some(TargetDrift::ForegroundChanged)
+    );
+    // foreground app switched between cached WDA tree read and tap (bundle ID)
+    assert_eq!(
+        target_context_drift(
+            portrait,
+            (215.0, 466.0),
+            Some(false),
+            None,
+            None,
+            Some("com.apple.Preferences"),
+            Some("com.apple.Preferences"),
+        ),
+        None
+    );
+    assert_eq!(
+        target_context_drift(
+            portrait,
+            (215.0, 466.0),
+            Some(false),
+            None,
+            None,
+            Some("com.apple.Preferences"),
+            Some("com.apple.mobilesafari"),
+        ),
         Some(TargetDrift::ForegroundChanged)
     );
     // phone rotated from portrait to landscape before tap
     assert_eq!(
-        target_context_drift(portrait, (215.0, 466.0), Some(true), Some(100), Some(100)),
+        target_context_drift(portrait, (215.0, 466.0), Some(true), Some(100), Some(100), None, None),
         Some(TargetDrift::OrientationChanged)
     );
     // point outside screen bounds
     assert_eq!(
-        target_context_drift(portrait, (500.0, 100.0), Some(false), Some(100), Some(100)),
+        target_context_drift(portrait, (500.0, 100.0), Some(false), Some(100), Some(100), None, None),
         Some(TargetDrift::OutOfBounds)
     );
     assert_eq!(
-        target_context_drift(portrait, (f64::NAN, 100.0), Some(false), Some(100), Some(100)),
+        target_context_drift(portrait, (f64::NAN, 100.0), Some(false), Some(100), Some(100), None, None),
         Some(TargetDrift::OutOfBounds)
     );
 }
@@ -101,6 +126,12 @@ struct Field {
     gone: bool,
     /// its text is selected: the next keys replace it (a search field keeps its last search, selected)
     selected: bool,
+    /// element id returned by `/element/active` (switches on the 2nd+ active check if `switch_active_to` is set)
+    active_id: &'static str,
+    switch_active_to: Option<&'static str>,
+    active_checks: usize,
+    /// scripted `/attribute/value` responses for testing unstable readbacks
+    scripted_values: std::collections::VecDeque<String>,
     /// requests as `METHOD path`, and the text of every `/wda/keys`
     seen: Vec<String>,
     keys: Vec<String>,
@@ -117,6 +148,10 @@ impl Fake {
             mangle: str::to_owned,
             gone: false,
             selected: false,
+            active_id: "F",
+            switch_active_to: None,
+            active_checks: 0,
+            scripted_values: std::collections::VecDeque::new(),
             seen: vec![],
             keys: vec![],
         }))
@@ -143,12 +178,17 @@ impl ictl_wda::http::Transport for &Fake {
             ("POST", "/elements") => {
                 value(if f.keyboard { serde_json::json!([{"ELEMENT": "K"}]) } else { serde_json::json!([]) })
             }
-            ("GET", "/element/active") => value(serde_json::json!({"ELEMENT": "F"})),
+            ("GET", "/element/active") => {
+                f.active_checks += 1;
+                let id = if f.active_checks >= 2 { f.switch_active_to.unwrap_or(f.active_id) } else { f.active_id };
+                value(serde_json::json!({"ELEMENT": id}))
+            }
             ("GET", "/element/F/attribute/type") => value(format!("XCUIElementType{}", f.kind).into()),
             ("GET", "/element/F/attribute/placeholderValue") => value(f.placeholder.into()),
             // an empty field reads its placeholder
             ("GET", "/element/F/attribute/value") => {
-                value(if f.value.is_empty() { f.placeholder.into() } else { f.value.clone().into() })
+                let current = f.scripted_values.pop_front().unwrap_or_else(|| f.value.clone());
+                value(if current.is_empty() { f.placeholder.into() } else { current.into() })
             }
             ("POST", "/element/F/clear") => {
                 f.value.clear();
@@ -313,4 +353,38 @@ async fn an_unreachable_wda_leaves_the_field_untouched() {
     let f = Fake::new("TextField", "wifi");
     f.0.lock().unwrap().gone = true;
     assert!(replace(&f, "x", false).await.unwrap_err().starts_with("untouched"));
+}
+
+#[tokio::test]
+async fn wda_replace_refuses_repair_when_field_still_changing_or_focus_moved() {
+    // 1. Field still changing on the final readback -> must not inject duplicate suffix keys
+    let f = Fake::new("TextField", "old");
+    {
+        let mut guard = f.0.lock().unwrap();
+        guard.drop_next = 2;
+        // 1st value read is `old`, followed by 5 readbacks where the last two differ ("故宫" -> "故宫博")
+        guard.scripted_values = ["old", "故", "故", "故宫", "故宫", "故宫博"].into_iter().map(str::to_owned).collect();
+    }
+    let e = ictl_l10n::scope(ictl_l10n::Lang::Zh, replace(&f, "故宫博物院", true)).await.unwrap_err();
+    assert!(e.contains("故宫博") && e.contains("没有按回车"), "{e}");
+    assert_eq!(f.0.into_inner().unwrap().keys, ["故宫博物院"]);
+
+    // 2. Focus moved away from the original element before suffix repair -> refuse without sending repair keys
+    let f = Fake::new("TextField", "old");
+    {
+        let mut guard = f.0.lock().unwrap();
+        guard.drop_next = 2;
+        guard.switch_active_to = Some("OTHER");
+    }
+    let e = ictl_l10n::scope(ictl_l10n::Lang::Zh, replace(&f, "故宫博物院", true)).await.unwrap_err();
+    assert!(e.contains("焦点已改变") && e.contains("没有按回车"), "{e}");
+    assert_eq!(f.0.into_inner().unwrap().keys, ["故宫博物院"]);
+}
+
+#[tokio::test]
+async fn wda_replace_empty_field_mismatch_does_not_claim_old_text_was_deleted() {
+    let f = Fake::new("TextField", "");
+    f.0.lock().unwrap().mangle = |s| s.to_uppercase();
+    let e = ictl_l10n::scope(ictl_l10n::Lang::Zh, replace(&f, "abc", true)).await.unwrap_err();
+    assert!(e.contains("输入框原本是空的") && !e.contains("原来的文字已经删掉了"), "{e}");
 }

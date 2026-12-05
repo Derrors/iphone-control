@@ -83,21 +83,41 @@ impl Source {
                 skipped += usize::from(!empty);
                 continue;
             }
-            let mut attr: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+            let is_first_root = open.is_empty() && src.roots.is_empty();
+            let mut kind_attr: Option<String> = None;
+            let mut label = String::new();
+            let mut name = String::new();
+            let mut value = String::new();
+            let (mut x, mut y, mut w, mut h) = (0.0, 0.0, 0.0, 0.0);
             for a in e.attributes().flatten() {
-                let k = a.key.as_ref().to_owned();
-                let v = a.normalized_value(XmlVersion::Implicit1_0).map(|c| c.into_owned()).unwrap_or_default();
-                attr.insert(k, v);
+                let k = a.key.as_ref();
+                let val = || a.normalized_value(XmlVersion::Implicit1_0).map(|c| c.into_owned()).unwrap_or_default();
+                match k {
+                    "type" => kind_attr = Some(val()),
+                    "label" => label = val().trim().to_owned(),
+                    "name" => name = val().trim().to_owned(),
+                    "value" => value = val().trim().to_owned(),
+                    "x" => x = val().parse::<f64>().unwrap_or(0.0),
+                    "y" => y = val().parse::<f64>().unwrap_or(0.0),
+                    "width" => w = val().parse::<f64>().unwrap_or(0.0),
+                    "height" => h = val().parse::<f64>().unwrap_or(0.0),
+                    "processId" if is_first_root => src.app_pid = val().trim().parse::<i64>().ok(),
+                    "bundleId" if is_first_root => {
+                        let b = val().trim().to_owned();
+                        if !b.is_empty() {
+                            src.app_bundle = Some(b);
+                        }
+                    }
+                    _ => {}
+                }
             }
-            let text = |k: &str| attr.get(k).map(|s| s.trim().to_owned()).unwrap_or_default();
-            let num = |k: &str| attr.get(k).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-            let kind = attr.get("type").cloned().unwrap_or_else(|| e.name().as_ref().to_owned());
+            let kind = kind_attr.unwrap_or_else(|| e.name().as_ref().to_owned());
             let n = Node {
                 kind: kind.strip_prefix("XCUIElementType").unwrap_or(&kind).to_owned(),
-                label: text("label"),
-                name: text("name"),
-                value: text("value"),
-                frame: Rect { x: num("x"), y: num("y"), w: num("width"), h: num("height") },
+                label,
+                name,
+                value,
+                frame: Rect { x, y, w, h },
                 children: Vec::new(),
             };
             if empty {
@@ -116,14 +136,15 @@ impl Source {
     /// 写成 WDA `/source` 那样的 XML（[`Self::from_xml`] 读回来是同样的树）
     pub fn to_xml(&self) -> String {
         let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
-        for r in &self.roots {
-            write_node(&mut out, r, 0);
+        for (i, r) in self.roots.iter().enumerate() {
+            let meta = if i == 0 { Some((self.app_pid, self.app_bundle.as_deref())) } else { None };
+            write_node(&mut out, r, 0, meta);
         }
         out
     }
 }
 
-fn write_node(out: &mut String, n: &Node, depth: usize) {
+fn write_node(out: &mut String, n: &Node, depth: usize, app_meta: Option<(Option<i64>, Option<&str>)>) {
     let kind = &n.kind;
     let _ = write!(out, "<XCUIElementType{kind} type=\"XCUIElementType{kind}\"");
     for (k, v) in [("label", &n.label), ("name", &n.name), ("value", &n.value)] {
@@ -135,6 +156,16 @@ fn write_node(out: &mut String, n: &Node, depth: usize) {
     }
     let f = n.frame;
     let _ = write!(out, " x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"", f.x, f.y, f.w, f.h);
+    if let Some((pid, bundle)) = app_meta {
+        if let Some(pid) = pid {
+            let _ = write!(out, " processId=\"{pid}\"");
+        }
+        if let Some(bundle) = bundle {
+            out.push_str(" bundleId=\"");
+            esc(bundle, out);
+            out.push('"');
+        }
+    }
     // no deeper than `from_xml` reads
     if n.children.is_empty() || depth + 1 >= MAX_DEPTH {
         out.push_str("/>");
@@ -142,7 +173,7 @@ fn write_node(out: &mut String, n: &Node, depth: usize) {
     }
     out.push('>');
     for c in &n.children {
-        write_node(out, c, depth + 1);
+        write_node(out, c, depth + 1, None);
     }
     let _ = write!(out, "</XCUIElementType{kind}>");
 }

@@ -477,21 +477,39 @@ impl DeviceProfile {
     }
 }
 
-/// Three-state wire representation of `endpoint_id` during deserialization so clients can distinguish a
-/// legacy daemon that omitted `endpoint_id` (along with all handoff fields) from a handoff-aware daemon
-/// reporting `"endpoint_id": null`.
-#[derive(Debug, Default)]
-enum WireEndpointId {
-    #[default]
+/// Three-state wire representation of optional JSON fields during deserialization so clients can distinguish a
+/// legacy daemon that omitted `endpoint_id` and all handoff keys from a handoff-aware daemon reporting explicit
+/// `null` values (e.g. `"endpoint_id": null` or `"handoff": null`).
+#[derive(Debug)]
+enum WireField<T> {
     Missing,
     Null,
-    Present(String),
+    Present(T),
 }
 
-impl<'de> Deserialize<'de> for WireEndpointId {
+impl<T> Default for WireField<T> {
+    fn default() -> Self {
+        Self::Missing
+    }
+}
+
+impl<T> WireField<T> {
+    fn is_present_key(&self) -> bool {
+        !matches!(self, Self::Missing)
+    }
+
+    fn into_option(self) -> Option<T> {
+        match self {
+            Self::Present(v) => Some(v),
+            Self::Missing | Self::Null => None,
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for WireField<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match Option::<String>::deserialize(deserializer)? {
-            Some(s) => Ok(Self::Present(s)),
+        match Option::<T>::deserialize(deserializer)? {
+            Some(v) => Ok(Self::Present(v)),
             None => Ok(Self::Null),
         }
     }
@@ -501,53 +519,43 @@ impl<'de> Deserialize<'de> for WireEndpointId {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct DaemonSnapshot {
     /// Older daemons do not report process identity.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub maintenance: Option<bool>,
     pub state: DeviceState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub state_reason: Option<String>,
     pub device: Option<DeviceInfo>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<Link>,
     /// Unique across reattachments and daemon restarts. Serialized as `null` while absent or changing routes.
-    #[serde(default)]
     pub endpoint_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub handoff: Option<Link>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub connection_issue: Option<String>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub links: HashMap<String, Vec<Link>>,
-    #[serde(default)]
     pub devices: Vec<DeviceInfo>,
-    #[serde(default)]
     pub display: Option<DisplayGeometry>,
-    #[serde(default)]
     pub pinned: Option<String>,
-    #[serde(default)]
     pub pinned_by_env: bool,
     pub persisted: Persisted,
-    #[serde(default)]
     pub device_profile: DeviceProfile,
-    #[serde(default)]
     pub native: bool,
     pub auto_unlock: bool,
     pub unlock_disabled: bool,
     pub notify_configured: bool,
     pub log_tail: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub instance: Option<InstanceIdentity>,
-    #[serde(default)]
     pub task_opening: usize,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub elsewhere: BTreeMap<String, Elsewhere>,
-    #[serde(default)]
     pub no_auto: bool,
-    #[serde(default)]
     pub no_switch: bool,
     /// True only when deserialized from a legacy pre-handoff JSON snapshot that omitted `endpoint_id`
     /// as well as all handoff metadata (`link`, `links`, `handoff`, `connection_issue`).
@@ -564,11 +572,11 @@ struct WireDaemonSnapshot {
     state: DeviceState,
     state_reason: Option<String>,
     device: Option<DeviceInfo>,
-    link: Option<Link>,
-    endpoint_id: WireEndpointId,
-    handoff: Option<Link>,
-    connection_issue: Option<String>,
-    links: Option<HashMap<String, Vec<Link>>>,
+    link: WireField<Link>,
+    endpoint_id: WireField<String>,
+    handoff: WireField<Link>,
+    connection_issue: WireField<String>,
+    links: WireField<HashMap<String, Vec<Link>>>,
     devices: Vec<DeviceInfo>,
     display: Option<DisplayGeometry>,
     pinned: Option<String>,
@@ -596,11 +604,11 @@ impl Default for WireDaemonSnapshot {
             state: DeviceState::default(),
             state_reason: None,
             device: None,
-            link: None,
-            endpoint_id: WireEndpointId::Missing,
-            handoff: None,
-            connection_issue: None,
-            links: None,
+            link: WireField::Missing,
+            endpoint_id: WireField::Missing,
+            handoff: WireField::Missing,
+            connection_issue: WireField::Missing,
+            links: WireField::Missing,
             devices: Vec::new(),
             display: None,
             pinned: None,
@@ -624,15 +632,11 @@ impl Default for WireDaemonSnapshot {
 impl<'de> Deserialize<'de> for DaemonSnapshot {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let w = WireDaemonSnapshot::deserialize(deserializer)?;
-        let handoff_aware = !matches!(w.endpoint_id, WireEndpointId::Missing)
-            || w.link.is_some()
-            || w.links.is_some()
-            || w.handoff.is_some()
-            || w.connection_issue.is_some();
-        let endpoint_id = match w.endpoint_id {
-            WireEndpointId::Present(s) => Some(s),
-            WireEndpointId::Missing | WireEndpointId::Null => None,
-        };
+        let handoff_aware = w.endpoint_id.is_present_key()
+            || w.link.is_present_key()
+            || w.links.is_present_key()
+            || w.handoff.is_present_key()
+            || w.connection_issue.is_present_key();
         Ok(Self {
             version: w.version,
             pid: w.pid,
@@ -640,11 +644,11 @@ impl<'de> Deserialize<'de> for DaemonSnapshot {
             state: w.state,
             state_reason: w.state_reason,
             device: w.device,
-            link: w.link,
-            endpoint_id,
-            handoff: w.handoff,
-            connection_issue: w.connection_issue,
-            links: w.links.unwrap_or_default(),
+            link: w.link.into_option(),
+            endpoint_id: w.endpoint_id.into_option(),
+            handoff: w.handoff.into_option(),
+            connection_issue: w.connection_issue.into_option(),
+            links: w.links.into_option().unwrap_or_default(),
             devices: w.devices,
             display: w.display,
             pinned: w.pinned,
@@ -717,6 +721,16 @@ mod tests {
 
         let with_links: DaemonSnapshot = serde_json::from_str(r#"{"device":{"udid":"A"},"links":{}}"#).unwrap();
         assert_eq!(with_links.attachment_endpoint(), AttachmentEndpoint::Unavailable);
+
+        for explicit_null in [
+            r#"{"device":{"udid":"A"},"handoff":null}"#,
+            r#"{"device":{"udid":"A"},"link":null}"#,
+            r#"{"device":{"udid":"A"},"links":null}"#,
+            r#"{"device":{"udid":"A"},"connection_issue":null}"#,
+        ] {
+            let snap: DaemonSnapshot = serde_json::from_str(explicit_null).unwrap();
+            assert_eq!(snap.attachment_endpoint(), AttachmentEndpoint::Unavailable, "{explicit_null}");
+        }
     }
 
     #[test]

@@ -314,7 +314,7 @@ impl Daemon {
     ) -> Response
     where
         F: FnOnce(Device, Option<crate::protocol::ResponseDevice>, crate::admission::Pass) -> Fut,
-        Fut: std::future::Future<Output = (Device, Response)>,
+        Fut: std::future::Future<Output = (Device, crate::admission::Pass, Response)>,
     {
         if let Err(r) = self.wait_task_admitted(req, admission, queued_at, &mut ctx.gone).await {
             return r;
@@ -326,8 +326,9 @@ impl Daemon {
                 Err(r) => return r,
             }
         };
-        let (device, response) = work(device, resp_dev, pass).await;
+        let (device, pass, response) = work(device, resp_dev, pass).await;
         self.check_wifi_identity(&device).await;
+        drop(pass);
         response
     }
 
@@ -479,7 +480,7 @@ impl Daemon {
                         |device, _resp_dev, pass| async move {
                             // install_app clears the app lists itself once installed
                             let r = self.install_app(&device, &pass, &path).await;
-                            (device, text(r))
+                            (device, pass, text(r))
                         },
                     )
                     .await;
@@ -518,9 +519,9 @@ impl Daemon {
                             &mut ctx,
                             admission,
                             None,
-                            |device, resp_dev, _pass| async move {
+                            |device, resp_dev, pass| async move {
                                 let r = self.crash_reports(&device, &filter, &name).await;
-                                (device, text(r).with_device(resp_dev))
+                                (device, pass, text(r).with_device(resp_dev))
                             },
                         )
                         .await;

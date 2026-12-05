@@ -74,6 +74,8 @@ function stageNote() {
       return esc(tr('正在准备设备（挂载开发者镜像、连接无障碍服务）…'));
     case 'NeedsUnlock': return esc(tr('设备重启后还没解锁过，在设备上手动解锁一次，画面就会出来。'));
     case 'NeedsAutomationPin': return esc(tr('设备重启后首次启用 UI 自动化，请在设备上输入锁屏密码。'));
+    case 'ClaimedElsewhere': return esc(d.state_text || (d.claimed_by ? `${name} ${tr('正由别的实例控制')}（${d.claimed_by}）` : tr('这台设备正由别的实例控制。')));
+    case 'NeedsSelection': return esc(d.state_text || tr('这台主机有命名实例，请从上方设备列表选定一台未占用的设备。'));
     default: return esc(tr('没有收到设备画面，3 秒后自动重试。'));
   }
 }

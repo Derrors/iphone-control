@@ -24,7 +24,7 @@ function renderDeviceStateUI() {
 }
 function applyDaemonState(v) {
   S.daemon = v;
-  S.devices = v?.devices || []; S.devicesFixed = !!v?.fixed; S.devicesErr = ''; S.statusErr = '';
+  S.devices = v?.devices || []; S.devicesFixed = !!v?.fixed; S.noAuto = !!v?.no_auto; S.noSwitch = !!v?.no_switch; S.devicesErr = ''; S.statusErr = '';
   renderDeviceStateUI();
 }
 function applyStatusState(v) {
@@ -37,7 +37,7 @@ async function loadDeviceState() {
   if (S.mode === 'demo') {
     S.daemon = { state: 'Ready', device: demoDev, auto_unlock: true };
     S.dstatus = { wda_ready: true, locked: D.screen === 'lock', foreground: foreground(), width: DW(), height: DH(), route: 'wda' };
-    S.devices = DEMO_DEVICES.map(d => ({ ...d, controlled: d === demoDev })); S.statusErr = ''; S.devicesErr = '';
+    S.devices = DEMO_DEVICES.map(d => ({ ...d, controlled: d === demoDev })); S.noAuto = false; S.noSwitch = false; S.statusErr = ''; S.devicesErr = '';
   } else if (S.mode === 'live') {
     const udid = S.udid, sequence = ++statusSequence;
     // /api/daemon 也带着设备列表（和它读同一份快照）：一轮两个请求
@@ -50,7 +50,7 @@ async function loadDeviceState() {
     if (s.status === 'fulfilled' && s.value.busy) refreshStatusSoon();
     else S.dstatus = s.status === 'fulfilled' ? s.value : null;
     S.statusErr = d.status === 'rejected' ? String(d.reason.message) : s.status === 'rejected' ? String(s.reason.message) : '';
-    if (l.status === 'fulfilled') { S.devices = l.value.devices || []; S.devicesFixed = !!l.value.fixed; S.devicesErr = ''; } else { S.devices = []; S.devicesErr = String(l.reason.message); }
+    if (l.status === 'fulfilled') { S.devices = l.value.devices || []; S.devicesFixed = !!l.value.fixed; S.noAuto = !!l.value.no_auto; S.noSwitch = !!l.value.no_switch; S.devicesErr = ''; } else { S.devices = []; S.devicesErr = String(l.reason.message); }
   }
   renderDeviceStateUI();
 }
@@ -69,15 +69,19 @@ function renderDevices() {
   }
   const cur = S.devices.find(d => d.controlled);
   const labels = S.devices.map(deviceOptionLabel);
-  deviceEl.innerHTML = S.devices.map((d, index) => {
+  const placeholder = !cur && S.noAuto ? `<option value="" selected disabled>${esc(tr('请选择设备'))}</option>` : '';
+  const options = S.devices.map((d, index) => {
     const name = labels[index];
     const duplicate = labels.indexOf(name) !== labels.lastIndexOf(name);
-    const label = duplicate ? name + ' · ' + d.udid : name;
-    return `<option value="${esc(d.udid)}"${d.controlled ? ' selected' : ''}>${esc(label)}</option>`;
-  }).join('')
-    + `<option value="auto"${cur ? '' : ' selected'}>${tr('自动选择')}</option>`;
-  deviceEl.disabled = guarded() || S.switching || S.devicesFixed;
-  deviceEl.title = [deviceEl.selectedOptions[0]?.textContent, S.devicesFixed && tr('已用 IPHONE_UDID 固定设备，不能切换')].filter(Boolean).join(' · ');
+    const base = duplicate ? name + ' · ' + d.udid : name;
+    const elsewhere = d.elsewhere?.label || '';
+    const label = elsewhere ? `${base} · ${elsewhere}` : base;
+    return `<option value="${esc(d.udid)}"${d.controlled ? ' selected' : ''}${elsewhere ? ' disabled' : ''}>${esc(label)}</option>`;
+  }).join('');
+  const autoOpt = S.noAuto ? '' : `<option value="auto"${cur ? '' : ' selected'}>${tr('自动选择')}</option>`;
+  deviceEl.innerHTML = placeholder + options + autoOpt;
+  deviceEl.disabled = guarded() || S.switching || S.devicesFixed || S.noSwitch;
+  deviceEl.title = [deviceEl.selectedOptions[0]?.textContent, S.noSwitch ? tr('该实例已固定为登记设备，不能切换') : S.devicesFixed && tr('已用 IPHONE_UDID 固定设备，不能切换')].filter(Boolean).join(' · ');
   pickerSync.device();
 }
 deviceEl.addEventListener('change', () => selectDevice(deviceEl.value));
@@ -86,7 +90,7 @@ $('#nav-devices').addEventListener('click', ev => {
   if (row && !row.disabled && row.getAttribute('aria-current') !== 'true') selectDevice(row.dataset.device);
 });
 async function selectDevice(v) {
-  if (guarded() || S.switching || S.devicesFixed) return;
+  if (!v || guarded() || S.switching || S.devicesFixed || S.noSwitch) return;
   if (S.mode === 'demo') {
     const next = v === 'auto' ? demoDev : DEMO_DEVICES.find(d => d.udid === v);
     if (!next || next === demoDev) { show(v === 'auto' ? `${tr('已改为自动选择：继续控制')} ${demoDev.name}` : tr('已经在控制这台设备')); return; }
@@ -141,8 +145,9 @@ function renderStatusPanel() {
     const title = item.name || item.model_name || item.model || item.udid;
     const model = item.model_name || item.model;
     const duplicate = list.some(other => other.udid !== item.udid && deviceOptionLabel(other) === deviceOptionLabel(item));
-    const sub = [model && model !== title && model, osVersion(item), linkLabel(null, item.links), duplicate && item.udid].filter(Boolean).join(' · ');
-    return `<li><button type="button" class="nav-device" data-device="${esc(item.udid)}" aria-current="${active}" ${S.devicesFixed || guarded() || S.switching ? 'disabled' : ''}>
+    const elsewhere = item.elsewhere?.label || '';
+    const sub = [model && model !== title && model, osVersion(item), linkLabel(null, item.links), elsewhere, duplicate && item.udid].filter(Boolean).join(' · ');
+    return `<li><button type="button" class="nav-device" data-device="${esc(item.udid)}" aria-current="${active}" ${elsewhere || S.noSwitch || S.devicesFixed || guarded() || S.switching ? 'disabled' : ''}>
       ${icon(item.family === 'ipad' ? 'tablet' : 'phone')}<span class="nav-device-copy"><span class="device-name">${esc(title)}</span>${sub ? `<span class="device-sub">${esc(sub)}</span>` : ''}</span></button></li>`;
   });
   const empty = S.mode === 'detecting' ? tr('正在查找…') : S.devicesErr ? tr('不可用') : tr('没有设备');
@@ -164,7 +169,8 @@ function renderStatusPanel() {
   const error = S.connectionIssue || S.statusErr || S.devicesErr;
   const allChecks = d?.state === 'Preparing' || s?.route === 'native' ? NATIVE_CHECKS : CHECKS;
   const failAt = allChecks.findIndex(check => check.fail.includes(d?.state));
-  const checks = d?.state === 'Ready' ? allChecks : allChecks.slice(0, failAt + 1);
+  const multiState = d?.state === 'ClaimedElsewhere' || d?.state === 'NeedsSelection';
+  const checks = multiState ? [] : d?.state === 'Ready' ? allChecks : allChecks.slice(0, failAt + 1);
   const rows = checks.map((c,i) => {
     const issue = i === failAt;
     const busy = issue && (d.state === 'WdaStarting' || d.state === 'Preparing');
@@ -177,8 +183,11 @@ function renderStatusPanel() {
       ${sign ? `<button type="button" class="btn btn-sm" data-action="sign"${S.signing ? ' disabled' : ''}>${esc(S.signing ? tr('正在签名安装…') : tr('签名并安装 WDA'))}</button>` : ''}
       ${issue && d.last_error ? `<span class="check-err">${esc(d.last_error)}</span>` : ''}</div></li>`;
   });
+  const note = multiState
+    ? (d.state_text || (d.state === 'ClaimedElsewhere' ? tr('这台设备正由别的实例控制。') : tr('这台主机有命名实例，请从上方设备列表选定一台未占用的设备。')))
+    : (error || (!d ? tr('还没有拿到守护进程状态。') : ''));
   navigatorHTML('#nav-checks', (rows.length ? `<ol class="nav-check-list">${rows.join('')}</ol>` : '') +
-    (error || !d ? `<p class="check-hint">${esc(error || tr('还没有拿到守护进程状态。'))}</p>` : ''));
+    (note ? `<p class="check-hint">${esc(note)}</p>` : ''));
 }
 
 /* ================================================================

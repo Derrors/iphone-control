@@ -63,3 +63,55 @@ test('state SSE stream applies info/daemon/status/tasks and pauses polling while
   stopStateEvents();
   assert.equal(made[0].closed, true);
 });
+
+test('multi-instance device switcher labels/disables elsewhere devices, hides auto on no_auto, and locks on no_switch', () => {
+  const names = ['renderDevices', 'stageNote'];
+  const fns = names.map(name => {
+    const match = html.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^}`, 'm'));
+    assert.ok(match, name);
+    return match[0];
+  });
+  const deviceEl = { innerHTML: '', disabled: false, title: '', selectedOptions: [{ textContent: 'iPhone A' }] };
+  const context = {
+    S: {
+      mode: 'live',
+      udid: 'AAA',
+      switching: false,
+      devicesFixed: false,
+      noAuto: true,
+      noSwitch: false,
+      devicesErr: '',
+      handoff: null,
+      connectionIssue: '',
+      deviceName: 'iPhone A',
+      daemon: { state: 'NeedsSelection', state_text: '请选定一台设备' },
+      devices: [
+        { udid: 'AAA', name: 'iPhone A', controlled: true },
+        { udid: 'BBB', name: 'iPad B', controlled: false, elsewhere: { kind: 'controlled', instance: 'work', label: '由实例 work 控制' } },
+      ],
+    },
+    deviceEl,
+    frame: { hasAttribute: () => false },
+    deviceOptionLabel: d => d.name,
+    guarded: () => false,
+    pickerSync: { device: () => {} },
+    esc: s => String(s ?? ''),
+    tr: s => s,
+    handoffLabel: s => s,
+    signButton: s => s,
+  };
+  const { renderDevices, stageNote } = runInNewContext(fns.join('\n') + '\n({ renderDevices, stageNote })', context);
+  renderDevices();
+  assert.ok(!deviceEl.innerHTML.includes('value="auto"'), 'no_auto must omit the automatic option');
+  assert.ok(deviceEl.innerHTML.includes('value="BBB" disabled'), 'elsewhere device must be disabled');
+  assert.ok(deviceEl.innerHTML.includes('由实例 work 控制'), 'elsewhere owner label must be displayed');
+  assert.equal(deviceEl.disabled, false);
+
+  context.S.noSwitch = true;
+  renderDevices();
+  assert.equal(deviceEl.disabled, true, 'no_switch must disable the device switcher');
+  assert.equal(stageNote(), '请选定一台设备');
+
+  context.S.daemon = { state: 'ClaimedElsewhere', claimed_by: 'work', state_text: '' };
+  assert.ok(stageNote().includes('work'));
+});

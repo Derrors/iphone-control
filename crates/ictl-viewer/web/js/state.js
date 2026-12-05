@@ -56,7 +56,7 @@ const S = {
   display: null, size: null, video: null, deviceVideo: false, family: 'unknown', stream: 'connecting', rtt: null,
   view: 'agent', devOpen: false, devTab: 'status',
   daemon: null, dstatus: null, statusErr: '',
-  devices: [], devicesErr: '',
+  devices: [], devicesErr: '', noAuto: false, noSwitch: false,
   apps: [], appsState: 'idle', appsErr: '',
   scope: [], scopeApps: null, scopeAppsFor: '', scopeErr: '',
   elements: [], elState: 'idle', elErr: '',

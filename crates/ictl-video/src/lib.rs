@@ -73,6 +73,9 @@ const BASE_WINDOW: Duration = Duration::from_secs(10);
 const RATE_WINDOW: Duration = Duration::from_secs(5);
 /// No report for this long (one got lost, the page is gone or its timers are throttled): stop waiting for them
 const REPORTS_STALE: Duration = Duration::from_secs(3);
+/// Hard cap on unacknowledged message timestamps kept in [`Flow::in_flight`], bounding memory on non-acking clients
+/// while preserving initial RTT measurement before the first report arrives.
+const MAX_IN_FLIGHT: usize = 512;
 
 /// Pages' reports of how much of each picture stream they have read, by stream id
 #[derive(Default)]
@@ -129,6 +132,12 @@ struct Flow {
 impl Flow {
     fn sent(&mut self, len: usize, now: Instant) {
         self.sent += len as u64;
+        if self.heard.is_some_and(|t| now.saturating_duration_since(t) > REPORTS_STALE) {
+            self.in_flight.clear();
+        }
+        while self.in_flight.len() >= MAX_IN_FLIGHT {
+            self.in_flight.pop_front();
+        }
         self.in_flight.push_back((self.sent, now));
     }
 
@@ -717,5 +726,23 @@ mod tests {
         let id = g.id.clone();
         drop(g);
         assert!(!acks.report(&id, 43), "gone with the stream");
+    }
+
+    #[test]
+    fn flow_in_flight_stays_bounded_without_acks_and_clears_when_stale() {
+        let mut f = Flow::default();
+        let t0 = Instant::now();
+        for i in 0..(MAX_IN_FLIGHT * 3) {
+            f.sent(100, t0 + Duration::from_millis(i as u64));
+        }
+        assert_eq!(f.in_flight.len(), MAX_IN_FLIGHT);
+        assert_eq!(f.in_flight.back().unwrap().0, (MAX_IN_FLIGHT * 3 * 100) as u64);
+        // Once a report arrives and later goes stale past REPORTS_STALE, subsequent sends drop stale entries.
+        let t1 = t0 + Duration::from_secs(10);
+        f.ack(100, t1);
+        f.sent(100, t1 + Duration::from_millis(10));
+        assert!(f.in_flight.len() > 1);
+        f.sent(100, t1 + REPORTS_STALE + Duration::from_secs(1));
+        assert_eq!(f.in_flight.len(), 1);
     }
 }

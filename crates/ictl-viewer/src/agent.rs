@@ -24,6 +24,47 @@ pub const MAX_PROMPT: usize = 4000;
 /// `MAX_APP_LEN` characters
 pub const MAX_SCOPE_APPS: usize = 30;
 const MAX_APP_LEN: usize = 200;
+/// Hard per-line memory cap when reading agent stdout/stderr; oversized lines are drained to `\n` without allocating.
+const MAX_AGENT_LINE: usize = 1024 * 1024;
+/// Maximum time to wait for stderr EOF after the agent leader exits (a grandchild may keep the pipe open).
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Reads a single `\n`-delimited line (raw bytes, never failing on non-UTF-8) capped at `limit` bytes.
+/// Bytes beyond `limit` up to the next `\n` (or EOF) are drained without growing memory. Returns `Ok(None)` at EOF.
+async fn read_line_capped<R: tokio::io::AsyncBufRead + Unpin>(
+    r: &mut R,
+    limit: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut out = Vec::new();
+    let mut saw_any = false;
+    let mut truncated = false;
+    loop {
+        let buf = r.fill_buf().await?;
+        if buf.is_empty() {
+            return Ok(saw_any.then_some(out));
+        }
+        saw_any = true;
+        if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            if !truncated {
+                let take = limit.saturating_sub(out.len()).min(nl);
+                out.extend_from_slice(&buf[..take]);
+            }
+            r.consume(nl + 1);
+            return Ok(Some(out));
+        }
+        let n = buf.len();
+        if !truncated {
+            let rem = limit.saturating_sub(out.len());
+            if n <= rem {
+                out.extend_from_slice(buf);
+            } else {
+                out.extend_from_slice(&buf[..rem]);
+                truncated = true;
+            }
+        }
+        r.consume(n);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
@@ -367,11 +408,11 @@ impl Agents {
         let mut running = Running { agents: self, pid, waited: false };
         let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("no stdout"))?;
         let stderr = child.stderr.take().ok_or_else(|| anyhow::anyhow!("no stderr"))?;
-        let errs = tokio::spawn(async move {
+        let mut errs = tokio::spawn(async move {
             let mut tail: Vec<String> = Vec::new();
             // by bytes like stdout: stopping at a line that isn't UTF-8 would leave the pipe full and the agent stuck
-            let mut lines = BufReader::new(stderr).split(b'\n');
-            while let Ok(Some(l)) = lines.next_segment().await {
+            let mut reader = BufReader::new(stderr);
+            while let Ok(Some(l)) = read_line_capped(&mut reader, MAX_AGENT_LINE).await {
                 tail.push(String::from_utf8_lossy(&l).trim_end_matches('\r').to_owned());
                 if tail.len() > 20 {
                     tail.remove(0);
@@ -382,10 +423,10 @@ impl Agents {
         let (mut summary, mut failure, mut last_text) = (None, None, None);
         let mut ended = false;
         // by bytes: a line that isn't UTF-8 (an agent printing raw output) is skipped, not the end of reading
-        let mut lines = BufReader::new(stdout).split(b'\n');
+        let mut reader = BufReader::new(stdout);
         loop {
             tokio::select! {
-                line = lines.next_segment() => {
+                line = read_line_capped(&mut reader, MAX_AGENT_LINE) => {
                     let Some(line) = line? else { break };
                     let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
                     match parse_line(backend, &v) {
@@ -398,7 +439,7 @@ impl Agents {
                         None => {}
                     }
                 }
-                // the task ended elsewhere (stopped, interrupted) or the daemon went away: stop the agent too
+                // the task ended elsewhere (stopped, interrupted) or the daemon went away: stop the agent group too
                 e = lease.next(), if !ended => {
                     if e.is_none_or(|e| e.event == "done") {
                         ended = true;
@@ -411,8 +452,22 @@ impl Agents {
         }
         let status = child.wait().await?;
         running.waited = true;
-        let tail = errs.await.unwrap_or_default();
+        // Bound stderr drain so a grandchild holding stderr open can never hang the runner; clean up the whole group.
+        let tail = match tokio::time::timeout(STDERR_DRAIN_TIMEOUT, &mut errs).await {
+            Ok(Ok(tail)) => tail,
+            Ok(Err(_)) => Vec::new(),
+            Err(_) => {
+                errs.abort();
+                if let Some(pid) = pid {
+                    crate::procgroup::stop_and_wait(&[pid]).await;
+                }
+                Vec::new()
+            }
+        };
         if ended {
+            if let Some(pid) = pid {
+                crate::procgroup::stop_and_wait(&[pid]).await;
+            }
             return Ok(());
         }
         let ok = status.success() && failure.is_none();
@@ -788,5 +843,20 @@ mod tests {
         assert_eq!(parse_line(Backend::Codex, &w), None);
         let f = json!({"type": "turn.failed", "error": {"message": "quota"}});
         assert_eq!(parse_line(Backend::Codex, &f), Some(Out::Failure("quota".into())));
+    }
+
+    #[tokio::test]
+    async fn read_line_capped_bounds_oversized_lines_and_preserves_following_lines() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"ok-\xff\n");
+        raw.extend(std::iter::repeat_n(b'x', 200));
+        raw.push(b'\n');
+        raw.extend_from_slice(b"after");
+        let mut reader = BufReader::new(&raw[..]);
+        assert_eq!(read_line_capped(&mut reader, 32).await.unwrap(), Some(b"ok-\xff".to_vec()));
+        let capped = read_line_capped(&mut reader, 32).await.unwrap().unwrap();
+        assert_eq!(capped.len(), 32);
+        assert_eq!(read_line_capped(&mut reader, 32).await.unwrap(), Some(b"after".to_vec()));
+        assert_eq!(read_line_capped(&mut reader, 32).await.unwrap(), None);
     }
 }

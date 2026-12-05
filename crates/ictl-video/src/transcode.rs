@@ -8,16 +8,18 @@
 //! met by stopping: frames stop going to ffmpeg while the page is behind or its queue is full, and once it caught up
 //! the phone is asked for a keyframe and a new ffmpeg starts from it (its first frame is a keyframe too).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use ictl_protocol::{SCREEN_KEYFRAME, ScreenMsg};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, broadcast, mpsc};
 
 use super::flv::{self, Packet};
 use super::{AbortOnDrop, Acks, Encoders, Flow, QUEUE, STREAM_IDLE, config_message, message, send_video};
@@ -27,10 +29,16 @@ use super::{AbortOnDrop, Acks, Encoders, Flow, QUEUE, STREAM_IDLE, config_messag
 const INPUT_QUEUE: usize = 32;
 /// Largest message accepted from the daemon (a keyframe is well under 1 MB)
 const MAX_MESSAGE: usize = 16 * 1024 * 1024;
-/// ffmpeg failing this many times in a row on one connection: the page is told (it falls back to MJPEG)
+/// ffmpeg failing this many times in a row on one connection: fall back from GPU decode to CPU decode, then to the
+/// next encoder, before ending the stream (the page falls back to MJPEG)
 const TRIES: usize = 3;
 /// Asking for a keyframe again while none came to start ffmpeg at
 const ASK_EVERY: Duration = Duration::from_millis(500);
+/// Broadcast buffer for subscribers sharing one transcoder ([`HevcHub`])
+const HUB_BROADCAST: usize = 128;
+/// Maximum frames/bytes buffered from the latest H.264 keyframe so newly joining tabs decode immediately
+const MAX_GOP_FRAMES: usize = 180;
+const MAX_GOP_BYTES: usize = 4 * 1024 * 1024;
 
 /// Transcoding pages at once, at most: each runs its own ffmpeg that decodes the phone's 60 fps HEVC and encodes it
 /// again, a core or more apiece without a hardware decoder (and hardware encoders take only a few sessions)
@@ -137,18 +145,7 @@ impl Transcoder {
             }
         });
         let errors = Arc::new(Mutex::new(VecDeque::new()));
-        let e = errors.clone();
-        let logger = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(l)) = lines.next_line().await {
-                tracing::debug!("ffmpeg (HEVC): {l}");
-                let mut q = e.lock().unwrap_or_else(|p| p.into_inner());
-                if q.len() >= 4 {
-                    q.pop_front();
-                }
-                q.push_back(l);
-            }
-        });
+        let logger = tokio::spawn(super::ffmpeg::drain_stderr(stderr, "ffmpeg (HEVC)", errors.clone(), 4));
         Ok(Self { input, out, errors, tasks: vec![writer, reader, logger], _child: child })
     }
 
@@ -160,7 +157,7 @@ impl Transcoder {
 }
 
 /// Asks the phone for a keyframe (through the daemon). False when the stream is gone
-async fn ask(w: &mut tokio::net::unix::OwnedWriteHalf, asked: &mut Option<Instant>) -> bool {
+async fn ask<W: AsyncWrite + Unpin>(w: &mut W, asked: &mut Option<Instant>) -> bool {
     *asked = Some(Instant::now());
     w.write_all(&[SCREEN_KEYFRAME]).await.is_ok()
 }
@@ -172,15 +169,23 @@ async fn next_packet(t: &mut Option<Transcoder>) -> Option<Result<Packet, String
     }
 }
 
-/// The encoder failed [`TRIES`] times in a row without a frame: the next one, as the MJPEG pictures do
-/// ([`Encoders::give_up`]), and the command for it. False when there is none, or when ffmpeg only stood in for the
-/// encoder in use (the built-in one), whose failure here isn't that encoder's: the page gets the error and may retry
+/// The transcoder failed [`TRIES`] times in a row without a frame: first drop GPU HEVC decode to CPU HEVC decode
+/// (keeping the hardware H.264 encoder), and only if that also fails give up the encoder ([`Encoders::give_up`]) for
+/// the next one. False when none is left, or when ffmpeg stood in for the native JPEG-only encoder.
 async fn next_encoder(enc: &Encoders, cmd: &mut super::ffmpeg::HevcCommand, failures: &mut usize) -> bool {
+    if cmd.hw_decode {
+        tracing::debug!("HEVC GPU decode failed on {}, falling back to CPU HEVC decode", cmd.label);
+        if let Ok(c) = enc.hevc_command_for(cmd.points, cmd.qp, cmd.low, false) {
+            *cmd = c;
+            *failures = 0;
+            return true;
+        }
+    }
     let Some(index) = cmd.encoder else { return false };
     if !enc.give_up(index).await {
         return false;
     }
-    match enc.hevc_command(cmd.points, cmd.qp) {
+    match enc.hevc_command_for(cmd.points, cmd.qp, cmd.low, true) {
         Ok(c) => {
             *cmd = c;
             *failures = 0;
@@ -364,9 +369,456 @@ pub async fn serve(
     }
 }
 
+/// Why subscribing to [`HevcHub`] failed before streaming started
+#[derive(Debug)]
+pub enum SubscribeError {
+    /// No ffmpeg / working H.264 encoder (caller answers HTTP 404)
+    NoEncoder(String),
+    /// All [`MAX_TRANSCODERS`] shared transcoder slots are occupied by other devices/modes (caller answers HTTP 503)
+    Busy,
+    /// Opening the phone's screen stream from the daemon failed (caller answers HTTP 502)
+    Stream(String),
+}
+
+#[derive(Clone)]
+struct HubConfig {
+    generation: u64,
+    avcc: Arc<Vec<u8>>,
+    size: (u32, u32),
+    label: &'static str,
+}
+
+#[derive(Clone)]
+enum HubEvent {
+    Config(HubConfig),
+    Frame { key: bool, data: Arc<Vec<u8>> },
+    Ended,
+}
+
+#[derive(Default)]
+struct GopBuffer {
+    seq: u64,
+    config: Option<HubConfig>,
+    frames: Vec<(bool, Arc<Vec<u8>>)>,
+    bytes: usize,
+    valid: bool,
+}
+
+struct GopSnapshot {
+    seq: u64,
+    config: Option<HubConfig>,
+    frames: Vec<(bool, Arc<Vec<u8>>)>,
+    valid: bool,
+}
+
+impl GopBuffer {
+    fn snapshot(&self) -> GopSnapshot {
+        GopSnapshot { seq: self.seq, config: self.config.clone(), frames: self.frames.clone(), valid: self.valid }
+    }
+
+    fn record_config(&mut self, avcc: Vec<u8>, size: (u32, u32), label: &'static str) -> (u64, HubConfig) {
+        self.seq += 1;
+        let generation = self.config.as_ref().map_or(1, |c| c.generation + 1);
+        let cfg = HubConfig { generation, avcc: Arc::new(avcc), size, label };
+        self.config = Some(cfg.clone());
+        self.frames.clear();
+        self.bytes = 0;
+        self.valid = false;
+        (self.seq, cfg)
+    }
+
+    fn record_frame(&mut self, key: bool, data: Vec<u8>) -> (u64, Arc<Vec<u8>>) {
+        self.seq += 1;
+        let data = Arc::new(data);
+        if key {
+            self.frames.clear();
+            self.bytes = data.len();
+            self.valid = self.bytes <= MAX_GOP_BYTES;
+            if self.valid {
+                self.frames.push((true, data.clone()));
+            }
+        } else if self.valid {
+            if self.frames.len() < MAX_GOP_FRAMES && self.bytes + data.len() <= MAX_GOP_BYTES {
+                self.bytes += data.len();
+                self.frames.push((false, data.clone()));
+            } else {
+                self.frames.clear();
+                self.bytes = 0;
+                self.valid = false;
+            }
+        }
+        (self.seq, data)
+    }
+}
+
+struct SharedHevc {
+    tx: broadcast::Sender<(u64, HubEvent)>,
+    gop: Arc<Mutex<GopBuffer>>,
+    alive: Arc<AtomicBool>,
+    /// Signaled when a sole subscriber falls behind and wants a fresh keyframe promptly.
+    wake_key: Arc<Notify>,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+    _pump: AbortOnDrop,
+}
+
+type HevcKey = (String, bool);
+type HevcSlot = Arc<tokio::sync::Mutex<Weak<SharedHevc>>>;
+
+/// Shared HEVC-to-H.264 transcoders keyed by `(UDID, low_bandwidth)`: multiple viewer tabs watching the same phone
+/// share one daemon `ScreenStream`, one `Slots` permit, and one `ffmpeg` process, while each tab keeps its own
+/// congestion control (`Flow` / `Acks`) and drops to the next keyframe without interrupting sibling tabs.
+#[derive(Default)]
+pub struct HevcHub {
+    streams: Mutex<HashMap<HevcKey, HevcSlot>>,
+}
+
+/// One viewer tab's subscription to a shared HEVC-to-H.264 stream.
+pub struct HevcSubscription {
+    shared: Arc<SharedHevc>,
+    rx: broadcast::Receiver<(u64, HubEvent)>,
+    snap: GopSnapshot,
+}
+
+impl HevcHub {
+    /// Subscribes to the shared transcoder for `(udid, low)`, starting one with `open` if none is live yet.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn subscribe<R, W, F, Fut>(
+        &self,
+        udid: &str,
+        low: bool,
+        enc: Arc<Encoders>,
+        points: Option<(f64, f64)>,
+        qp: u8,
+        slots: &Slots,
+        open: F,
+    ) -> Result<HevcSubscription, SubscribeError>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(R, W), String>>,
+    {
+        let key = (udid.to_ascii_uppercase(), low);
+        let entry = {
+            let mut streams = self.streams.lock().unwrap_or_else(|p| p.into_inner());
+            streams.retain(|_, s| Arc::strong_count(s) > 1 || s.try_lock().map_or(true, |w| w.strong_count() > 0));
+            streams.entry(key).or_default().clone()
+        };
+        let mut current = entry.lock().await;
+        let shared = match current.upgrade().filter(|s| s.alive.load(Ordering::Acquire)) {
+            Some(s) => s,
+            None => {
+                // Validate ffmpeg / encoder availability before claiming a slot or opening the phone's screen stream.
+                let cmd = enc.hevc_command_for(points, qp, low, true).map_err(SubscribeError::NoEncoder)?;
+                let slot = slots.take().ok_or(SubscribeError::Busy)?;
+                let (src, daemon_w) = open().await.map_err(SubscribeError::Stream)?;
+                let (tx, _) = broadcast::channel(HUB_BROADCAST);
+                let gop = Arc::new(Mutex::new(GopBuffer::default()));
+                let alive = Arc::new(AtomicBool::new(true));
+                let wake_key = Arc::new(Notify::new());
+                let pump = tokio::spawn(run_shared_transcoder(
+                    enc,
+                    cmd,
+                    src,
+                    daemon_w,
+                    tx.clone(),
+                    gop.clone(),
+                    alive.clone(),
+                    wake_key.clone(),
+                ));
+                let s = Arc::new(SharedHevc { tx, gop, alive, wake_key, _slot: slot, _pump: AbortOnDrop(pump) });
+                *current = Arc::downgrade(&s);
+                s
+            }
+        };
+        // Subscribe under the GOP lock so `snap.seq` and `rx` have zero gap or reordering.
+        let (rx, snap) = {
+            let gop = shared.gop.lock().unwrap_or_else(|p| p.into_inner());
+            (shared.tx.subscribe(), gop.snapshot())
+        };
+        Ok(HevcSubscription { shared, rx, snap })
+    }
+}
+
+struct AliveGuard {
+    alive: Arc<AtomicBool>,
+    tx: broadcast::Sender<(u64, HubEvent)>,
+}
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        let _ = self.tx.send((u64::MAX, HubEvent::Ended));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_shared_transcoder<R, W>(
+    enc: Arc<Encoders>,
+    mut cmd: super::ffmpeg::HevcCommand,
+    mut src: R,
+    mut daemon_w: W,
+    tx: broadcast::Sender<(u64, HubEvent)>,
+    gop: Arc<Mutex<GopBuffer>>,
+    alive: Arc<AtomicBool>,
+    wake_key: Arc<Notify>,
+) where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let _alive = AliveGuard { alive, tx: tx.clone() };
+    let (msg_tx, mut msgs) = mpsc::channel::<(u8, Vec<u8>)>(8);
+    let _reader = AbortOnDrop(tokio::spawn(async move {
+        loop {
+            let mut head = [0u8; 5];
+            if src.read_exact(&mut head).await.is_err() {
+                return;
+            }
+            let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+            if len > MAX_MESSAGE {
+                return;
+            }
+            let mut body = vec![0u8; len];
+            if src.read_exact(&mut body).await.is_err() || msg_tx.send((head[0], body)).await.is_err() {
+                return;
+            }
+        }
+    }));
+
+    let mut session: Option<Transcoder> = None;
+    let mut produced = false;
+    let mut failures: usize = 0;
+    let mut asked: Option<Instant> = None;
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        tokio::select! {
+            m = msgs.recv() => {
+                let Some((kind, body)) = m else { return };
+                let key = match ScreenMsg::from_byte(kind) {
+                    Some(ScreenMsg::Key) => true,
+                    Some(ScreenMsg::Delta) => false,
+                    _ => continue,
+                };
+                if session.is_none() {
+                    if !key {
+                        continue;
+                    }
+                    match Transcoder::spawn(&cmd.ffmpeg, &cmd.args) {
+                        Ok(t) => {
+                            session = Some(t);
+                            produced = false;
+                        }
+                        Err(e) => {
+                            tracing::debug!("{e}");
+                            return;
+                        }
+                    }
+                }
+                let Some(t) = &session else { continue };
+                match t.input.try_send(body) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        session = None;
+                        if !ask(&mut daemon_w, &mut asked).await {
+                            return;
+                        }
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        let why = session.take().as_ref().map(Transcoder::error).unwrap_or_default();
+                        tracing::debug!("HEVC to H.264 ended: {why}");
+                        failures += 1;
+                        if !produced && failures >= TRIES && !next_encoder(&enc, &mut cmd, &mut failures).await {
+                            return;
+                        }
+                        if !ask(&mut daemon_w, &mut asked).await {
+                            return;
+                        }
+                    }
+                }
+            }
+            p = next_packet(&mut session) => match p {
+                Some(Ok(Packet::Config(avcc))) => {
+                    let size = cmd.points.map_or((0, 0), |(w, h)| (w.min(h) as u32, w.max(h) as u32));
+                    let (seq, cfg) = gop.lock().unwrap_or_else(|p| p.into_inner()).record_config(avcc, size, cmd.label);
+                    let _ = tx.send((seq, HubEvent::Config(cfg)));
+                }
+                Some(Ok(Packet::Frame { key, data })) => {
+                    produced = true;
+                    failures = 0;
+                    let (seq, data) = gop.lock().unwrap_or_else(|p| p.into_inner()).record_frame(key, data);
+                    let _ = tx.send((seq, HubEvent::Frame { key, data }));
+                }
+                end => {
+                    let why = match end {
+                        Some(Err(e)) => e,
+                        _ => session.as_ref().map(Transcoder::error).unwrap_or_default(),
+                    };
+                    tracing::debug!("HEVC to H.264 ended: {why}");
+                    session = None;
+                    failures += 1;
+                    if !produced && failures >= TRIES && !next_encoder(&enc, &mut cmd, &mut failures).await {
+                        return;
+                    }
+                    if !ask(&mut daemon_w, &mut asked).await {
+                        return;
+                    }
+                }
+            },
+            _ = wake_key.notified() => {
+                // Only restart ffmpeg when this subscriber is alone; with sibling tabs active, let them keep the
+                // shared stream running smoothly and let the lagging tab resume on the next GOP keyframe.
+                if tx.receiver_count() <= 1 && asked.is_none_or(|t| t.elapsed() >= ASK_EVERY) {
+                    session = None;
+                    if !ask(&mut daemon_w, &mut asked).await {
+                        return;
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                if session.is_none()
+                    && asked.is_none_or(|t| t.elapsed() >= ASK_EVERY)
+                    && !ask(&mut daemon_w, &mut asked).await
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Streams a shared HEVC-to-H.264 subscription (`sub`) to one viewer page (`client`) with independent congestion
+/// control (`acks` / `Flow`). A slow tab drops frames until the next keyframe without disrupting sibling tabs.
+pub async fn serve_subscriber(
+    sub: HevcSubscription,
+    acks: Arc<Acks>,
+    client: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+) {
+    let HevcSubscription { shared, mut rx, snap } = sub;
+    let (ack_guard, mut acked) = acks.register();
+    let mut flow = Flow::default();
+
+    let (out_tx, out_rx) = mpsc::channel(QUEUE);
+    let _writer = AbortOnDrop(tokio::spawn(send_video(client, out_rx, STREAM_IDLE)));
+
+    let mut last_seq = snap.seq;
+    let mut sent_config_gen: u64 = 0;
+    let mut need_key = true;
+
+    if let Some(cfg) = &snap.config
+        && let Some(m) = config_message(&cfg.avcc, cfg.size, cfg.label, &ack_guard.id)
+    {
+        flow.sent(m.len(), Instant::now());
+        if out_tx.send(m).await.is_err() {
+            return;
+        }
+        sent_config_gen = cfg.generation;
+        if snap.valid && !snap.frames.is_empty() {
+            need_key = false;
+            for (key, data) in &snap.frames {
+                let m = message(if *key { 1 } else { 2 }, data);
+                let len = m.len();
+                match out_tx.try_send(m) {
+                    Ok(()) => flow.sent(len, Instant::now()),
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        need_key = true;
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => return,
+                }
+            }
+        }
+    }
+
+    if !shared.alive.load(Ordering::Acquire) {
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            _ = out_tx.closed() => return,
+            ev = rx.recv() => match ev {
+                Ok((_, HubEvent::Ended)) => return,
+                Ok((seq, ev)) => {
+                    if seq <= last_seq {
+                        continue;
+                    }
+                    last_seq = seq;
+                    match ev {
+                        HubEvent::Ended => return,
+                        HubEvent::Config(cfg) => {
+                            if let Some(m) = config_message(&cfg.avcc, cfg.size, cfg.label, &ack_guard.id) {
+                                flow.sent(m.len(), Instant::now());
+                                if out_tx.send(m).await.is_err() {
+                                    return;
+                                }
+                                sent_config_gen = cfg.generation;
+                            }
+                        }
+                        HubEvent::Frame { key, data } => {
+                            let now = Instant::now();
+                            if need_key {
+                                if !key || flow.behind(now) || out_tx.capacity() < QUEUE {
+                                    continue;
+                                }
+                                // If the encoder changed config while this tab was lagged, emit the latest config first.
+                                let latest_cfg = shared.gop.lock().unwrap_or_else(|p| p.into_inner()).config.clone();
+                                if let Some(cfg) = latest_cfg
+                                    && cfg.generation != sent_config_gen
+                                    && let Some(m) = config_message(&cfg.avcc, cfg.size, cfg.label, &ack_guard.id)
+                                {
+                                    flow.sent(m.len(), Instant::now());
+                                    if out_tx.send(m).await.is_err() {
+                                        return;
+                                    }
+                                    sent_config_gen = cfg.generation;
+                                }
+                                need_key = false;
+                            } else if flow.behind(now) {
+                                need_key = true;
+                                if shared.tx.receiver_count() <= 1 {
+                                    shared.wake_key.notify_one();
+                                }
+                                continue;
+                            }
+                            let m = message(if key { 1 } else { 2 }, &data);
+                            let len = m.len();
+                            match out_tx.try_send(m) {
+                                Ok(()) => flow.sent(len, now),
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    need_key = true;
+                                    if shared.tx.receiver_count() <= 1 {
+                                        shared.wake_key.notify_one();
+                                    }
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => return,
+                            }
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if !shared.alive.load(Ordering::Acquire) {
+                        return;
+                    }
+                    need_key = true;
+                    if shared.tx.receiver_count() <= 1 {
+                        shared.wake_key.notify_one();
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
+            r = acked.changed() => {
+                if r.is_err() {
+                    return;
+                }
+                flow.ack(*acked.borrow_and_update(), Instant::now());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn transcoding_pages_are_limited_and_their_places_come_back() {
@@ -377,5 +829,85 @@ mod tests {
         let c = slots.take().expect("a page left: its place is free");
         assert!(slots.take().is_none());
         drop((b, c));
+    }
+
+    #[test]
+    fn gop_buffer_replays_current_gop_and_resets_on_new_keyframe_or_overflow() {
+        let mut g = GopBuffer::default();
+        let (s1, cfg) = g.record_config(vec![1, 2, 3], (430, 932), "x264");
+        assert_eq!((s1, cfg.generation), (1, 1));
+        assert!(!g.snapshot().valid);
+        g.record_frame(false, vec![9]);
+        assert!(!g.snapshot().valid, "delta before keyframe is not replayable");
+        g.record_frame(true, vec![10, 11]);
+        g.record_frame(false, vec![12]);
+        let snap = g.snapshot();
+        assert!(snap.valid);
+        assert_eq!(snap.frames.len(), 2);
+        assert!(snap.frames[0].0 && !snap.frames[1].0);
+        // New keyframe replaces previous GOP.
+        g.record_frame(true, vec![20]);
+        let snap2 = g.snapshot();
+        assert!(snap2.valid && snap2.frames.len() == 1 && snap2.frames[0].1.as_slice() == [20]);
+        // Oversized delta invalidates replay buffer to keep memory bounded.
+        g.record_frame(false, vec![0; MAX_GOP_BYTES + 1]);
+        let snap3 = g.snapshot();
+        assert!(!snap3.valid && snap3.frames.is_empty());
+    }
+
+    #[tokio::test]
+    async fn hevc_hub_shares_one_slot_and_stream_per_device_and_mode() {
+        let enc = Encoders::dummy_x264_for_test();
+        let hub = HevcHub::default();
+        let slots = Slots::new(1);
+        let opened = Arc::new(AtomicUsize::new(0));
+        let (phone_w1, daemon_r1) = tokio::io::duplex(4096);
+        let (daemon_w1, _phone_r1) = tokio::io::duplex(4096);
+        let pair1 = Mutex::new(Some((daemon_r1, daemon_w1)));
+
+        let open1 = || {
+            let opened = opened.clone();
+            let p = pair1.lock().unwrap().take();
+            async move {
+                opened.fetch_add(1, Ordering::SeqCst);
+                p.ok_or_else(|| "opened twice".into())
+            }
+        };
+        let sub1 = hub.subscribe("udid-a", false, enc.clone(), None, 20, &slots, open1).await.unwrap();
+        // Second tab (case-insensitive UDID, same `low`) reuses the same shared stream & single slot!
+        let sub2 = hub
+            .subscribe("UDID-A", false, enc.clone(), None, 20, &slots, || async {
+                opened.fetch_add(1, Ordering::SeqCst);
+                Err::<(tokio::io::DuplexStream, tokio::io::DuplexStream), _>("must not reopen".into())
+            })
+            .await
+            .unwrap();
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+
+        // A different mode (`low = true`) needs a second slot -> Busy when Slots::new(1) is full.
+        let busy = hub
+            .subscribe("UDID-A", true, enc.clone(), None, 26, &slots, || async {
+                Ok::<_, String>((tokio::io::duplex(64).0, tokio::io::duplex(64).1))
+            })
+            .await;
+        assert!(matches!(busy, Err(SubscribeError::Busy)));
+
+        // Closing the upstream phone stream terminates active subscribers cleanly rather than hanging.
+        let acks = Arc::new(Acks::default());
+        let (client_side, server_side) = tokio::io::duplex(4096);
+        let serve_task = tokio::spawn(serve_subscriber(sub2, acks, server_side));
+        drop(phone_w1);
+        tokio::time::timeout(Duration::from_secs(2), serve_task).await.unwrap().unwrap();
+        drop(client_side);
+
+        // Dropping the remaining subscriber releases the slot so another device/mode can subscribe.
+        drop(sub1);
+        let (phone_w2, daemon_r2) = tokio::io::duplex(4096);
+        let (daemon_w2, _phone_r2) = tokio::io::duplex(4096);
+        let _sub3 = hub
+            .subscribe("UDID-B", true, enc, None, 26, &slots, || async move { Ok((daemon_r2, daemon_w2)) })
+            .await
+            .unwrap();
+        drop(phone_w2);
     }
 }

@@ -139,20 +139,32 @@ impl Tls {
         self.serving.read().unwrap_or_else(|p| p.into_inner()).fingerprint.clone()
     }
 
-    /// The certificate another viewer wrote since, taken; one that doesn't load is tried again later
-    fn reload(&self) {
-        let Some(bundle) = &self.bundle else { return };
-        let now_stamp = stamp(bundle);
-        {
+    /// The certificate another viewer wrote since, taken; one that doesn't load is tried again later.
+    /// Offloads blocking filesystem stat/read and PEM parsing to a blocking thread so async workers never stall.
+    async fn reload(&self) {
+        let Some(bundle) = self.bundle.clone() else { return };
+        let prev_stamp = {
             let s = self.serving.read().unwrap_or_else(|p| p.into_inner());
-            if now_stamp == s.stamp || s.tried.elapsed() < RELOAD_EVERY {
+            if s.tried.elapsed() < RELOAD_EVERY {
                 return;
             }
-        }
+            s.stamp
+        };
+        let bundle_for_log = bundle.clone();
+        let loaded = tokio::task::spawn_blocking(move || {
+            let now_stamp = stamp(&bundle);
+            if now_stamp == prev_stamp {
+                return Ok(None);
+            }
+            let pem = std::fs::read(&bundle).map_err(anyhow::Error::from)?;
+            let (acc, fp) = acceptor(&pem, &pem, &bundle)?;
+            Ok::<_, anyhow::Error>(Some((acc, fp, now_stamp)))
+        })
+        .await;
         let mut s = self.serving.write().unwrap_or_else(|p| p.into_inner());
         s.tried = std::time::Instant::now();
-        match std::fs::read(bundle).map_err(anyhow::Error::from).and_then(|pem| acceptor(&pem, &pem, bundle)) {
-            Ok((acceptor, fingerprint)) => {
+        match loaded {
+            Ok(Ok(Some((acceptor, fingerprint, now_stamp)))) => {
                 if fingerprint != s.fingerprint {
                     tracing::info!(
                         "{}",
@@ -164,7 +176,9 @@ impl Tls {
                 }
                 (s.acceptor, s.fingerprint, s.stamp) = (acceptor, fingerprint, now_stamp);
             }
-            Err(e) => tracing::warn!("{}: {e}", bundle.display()),
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => tracing::warn!("{}: {e}", bundle_for_log.display()),
+            Err(e) => tracing::warn!("TLS bundle reload task failed: {e}"),
         }
     }
 
@@ -176,7 +190,7 @@ impl Tls {
         if n == 0 || first[0] != HANDSHAKE {
             return Ok(Conn::Plain(tcp));
         }
-        self.reload();
+        self.reload().await;
         let acceptor = self.serving.read().unwrap_or_else(|p| p.into_inner()).acceptor.clone();
         let s = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await.map_err(timed_out)??;
         Ok(Conn::Tls(Box::new(s)))
@@ -515,20 +529,20 @@ mod tests {
 
     /// A viewer takes the certificate another one made since, at its next TLS connection; a bundle that doesn't load
     /// leaves the one served before
-    #[test]
-    fn a_certificate_another_viewer_made_is_taken_without_a_restart() {
+    #[tokio::test]
+    async fn a_certificate_another_viewer_made_is_taken_without_a_restart() {
         let tmp = tempfile::tempdir().unwrap();
         let a = Tls::made(tmp.path(), &names(&["localhost"])).unwrap();
         let before = a.fingerprint();
         let other = Tls::made(tmp.path(), &names(&["localhost", "nas.local"])).unwrap();
-        a.reload();
+        a.reload().await;
         assert_eq!(a.fingerprint(), before, "not tried again within a second");
-        std::thread::sleep(RELOAD_EVERY + Duration::from_millis(100));
-        a.reload();
+        tokio::time::sleep(RELOAD_EVERY + Duration::from_millis(100)).await;
+        a.reload().await;
         assert_eq!(a.fingerprint(), other.fingerprint(), "taken");
         write_atomic(&tmp.path().join(DIR).join(BUNDLE), b"broken", 0o600).unwrap();
-        std::thread::sleep(RELOAD_EVERY + Duration::from_millis(100));
-        a.reload();
+        tokio::time::sleep(RELOAD_EVERY + Duration::from_millis(100)).await;
+        a.reload().await;
         assert_eq!(a.fingerprint(), other.fingerprint(), "kept");
     }
 

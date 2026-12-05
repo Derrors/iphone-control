@@ -48,7 +48,7 @@ pub(super) async fn picture(ctx: Arc<Ctx>, head: &Head, feed: Option<FeedGuard>)
         };
     }
     let video = if head.path == "/video" {
-        match ctx.video.clone().filter(|e| e.label().is_some()) {
+        match ctx.video().filter(|e| e.label().is_some()) {
             Some(e) => Some(e),
             None => return reply(404, "text/plain", "no H.264 encoder"),
         }
@@ -67,36 +67,43 @@ pub(super) async fn picture(ctx: Arc<Ctx>, head: &Head, feed: Option<FeedGuard>)
     let remote = match tokio::time::timeout(ictl_video::STREAM_IDLE, ctx.mjpeg.subscribe(&udid, connect)).await {
         Ok(Ok(r)) => r,
         // no WDA (iOS 27 driven natively, or WDA down): the phone's own HEVC video transcoded to H.264, for a page
-        // that can't decode HEVC
+        // that can't decode HEVC. Shared via `ctx.hevc` so multiple tabs watching the same phone use one daemon stream
+        // and one ffmpeg transcoder instead of multiplying GPU/CPU load and exhausting `Slots`.
         _ if ctx.device_video_allowed && video.is_some() => {
             let Some(enc) = video else { unreachable!("checked") };
             // the screen in points, to cut the video's padding off by
             let points =
                 crate::daemon_snapshot(&ctx.socket).await.ok().and_then(|s| s.display).map(|d| (d.width, d.height));
             let qp = if low { enc.qp().max(ictl_video::LOW_BANDWIDTH_QP) } else { enc.qp() };
-            // no ffmpeg to transcode with (macOS encodes WDA's JPEG without it, not HEVC): refused, so the page gives
-            // this route up instead of retrying a 200 with nothing in it; before the phone's video is opened
-            let cmd = match enc.hevc_command(points, qp) {
-                Ok(c) => c,
-                Err(e) => return reply(404, "text/plain; charset=utf-8", e),
-            };
-            // one ffmpeg per page: past the limit the page retries shortly (it shows "retrying")
-            let Some(slot) = ctx.transcoders.take() else {
-                return reply_with(
-                    503,
-                    "text/plain",
-                    "too many pages transcoding the phone's video",
-                    &[("Retry-After", "10")],
-                );
-            };
-            let (src, w) = match ictl_video::device::open(&ctx.socket, &udid, low).await {
+            let socket = ctx.socket.clone();
+            let target_udid = udid.clone();
+            let sub = match ctx
+                .hevc
+                .subscribe(&udid, low, enc, points, qp, &ctx.transcoders, || async move {
+                    ictl_video::device::open(&socket, &target_udid, low).await
+                })
+                .await
+            {
                 Ok(s) => s,
-                Err(e) => return reply(502, "text/plain; charset=utf-8", e),
+                Err(ictl_video::transcode::SubscribeError::NoEncoder(e)) => {
+                    return reply(404, "text/plain; charset=utf-8", e);
+                }
+                Err(ictl_video::transcode::SubscribeError::Busy) => {
+                    return reply_with(
+                        503,
+                        "text/plain",
+                        "too many pages transcoding the phone's video",
+                        &[("Retry-After", "10")],
+                    );
+                }
+                Err(ictl_video::transcode::SubscribeError::Stream(e)) => {
+                    return reply(502, "text/plain; charset=utf-8", e);
+                }
             };
             let acks = ctx.acks.clone();
             return octet_stream(lang, move |pipe| async move {
-                let (_feed, _slot) = (feed, slot);
-                ictl_video::transcode::serve(enc, cmd, acks, src, w, pipe).await;
+                let _feed = feed;
+                ictl_video::transcode::serve_subscriber(sub, acks, pipe).await;
             });
         }
         _ => return reply(502, "text/plain", "device feed unavailable"),

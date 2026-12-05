@@ -41,6 +41,16 @@ pub const LOW_BANDWIDTH_QP: u8 = 26;
 /// A keyframe every this many frames. Frames only flow while the screen changes, and a page that falls behind gets a
 /// keyframe by restarting the encoder, so keyframes are rarely needed and cost about as much as 40 other frames
 pub const GOP_FRAMES: u32 = 600;
+/// Keyframe interval for shared HEVC -> H.264 transcoding so joining or lagging tabs recover on a keyframe quickly
+/// without restarting ffmpeg for sibling tabs
+pub const HEVC_GOP_FRAMES: u32 = 120;
+/// Maximum long-edge pixels when downscaling HEVC -> H.264 (low-bandwidth mode or CPU x264)
+const HEVC_DOWNSCALE_MAX: u32 = 1280;
+/// Cache file name inside the shared data directory for probed encoder settings
+const ENCODER_CACHE_FILE: &str = "video-encoder.json";
+const ENCODER_CACHE_SCHEMA: u32 = 1;
+/// Maximum bytes captured per stderr line from ffmpeg; longer lines are drained without growing memory
+const MAX_STDERR_LINE: usize = 4096;
 /// More copies than this would mean the measurement went wrong; the copies cost little, so it is only a cap
 const MAX_KICKS: usize = 4;
 /// Size of the test frame (any size the real frames could have; small enough to be quick)
@@ -51,7 +61,7 @@ const CALIBRATE_FOR: Duration = Duration::from_secs(8);
 /// What `IPHONE_CONTROL_VIEWER_CODEC` accepts besides `auto` and `mjpeg`
 pub const IDS: [&str; 6] = ["nvenc", "vaapi", "qsv", "v4l2m2m", "videotoolbox", "x264"];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     /// NVIDIA; `hw_jpeg`: the JPEG is decoded by the GPU too
     Nvenc { hw_jpeg: bool },
@@ -97,6 +107,11 @@ impl Kind {
     /// Runs in an ffmpeg process (everything but [`Kind::Native`])
     pub fn needs_ffmpeg(&self) -> bool {
         !matches!(self, Self::Native)
+    }
+
+    /// Whether this encoder's backend can also decode the phone's HEVC stream on the GPU before H.264 encoding
+    pub fn supports_hw_hevc_decode(&self) -> bool {
+        matches!(self, Self::Nvenc { .. } | Self::Vaapi { .. } | Self::Qsv | Self::VideoToolbox)
     }
 
     pub fn describe(&self) -> String {
@@ -302,7 +317,22 @@ pub fn args(kind: &Kind, w: u32, h: u32, qp: u8, old: bool) -> Vec<String> {
 /// portrait framebuffer padded to multiples of 16) into H.264 in FLV with `kind`, for a page that can't decode HEVC
 /// while WDA's MJPEG isn't there ([`super::transcode`]). `points`: the screen in points, portrait; the padding is cut
 /// off by it (1328×2896 → 1290×2796 for 430×932 at ×3). `None` for the native encoder, which takes JPEG only
+#[cfg(test)]
 pub fn hevc_args(kind: &Kind, points: Option<(f64, f64)>, qp: u8, old: bool) -> Option<Vec<String>> {
+    hevc_args_with(kind, points, qp, old, false, false)
+}
+
+/// Builds the ffmpeg command line that turns the phone's own HEVC video into H.264 in FLV, with explicit GPU HEVC
+/// decoding (`hw_decode`) and optional resolution/fps downscaling (`downscale`: max long edge 1280 px, even
+/// dimensions, 30 fps) for low-bandwidth or software x264 transcoding.
+pub fn hevc_args_with(
+    kind: &Kind,
+    points: Option<(f64, f64)>,
+    qp: u8,
+    old: bool,
+    hw_decode: bool,
+    downscale: bool,
+) -> Option<Vec<String>> {
     let qp_s = qp.to_string();
     // the padding off, to even sizes (4:2:0); the scale is the padded width over the width in points, rounded
     let crop = points.filter(|(w, h)| *w > 1.0 && *h > 1.0).map(|(w, h)| {
@@ -310,11 +340,20 @@ pub fn hevc_args(kind: &Kind, points: Option<(f64, f64)>, qp: u8, old: bool) -> 
         format!("crop=w='2*floor(min(iw,{pw}*round(iw/{pw}))/2)':h='2*floor(min(ih,{ph}*round(iw/{pw}))/2)':x=0:y=0,")
     });
     let crop = crop.unwrap_or_default();
+    let scale_fps = if downscale {
+        format!(
+            "scale=w='if(gt(max(iw,ih),{m}),max(2,2*round(iw*{m}/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),{m}),max(2,2*round(ih*{m}/max(iw,ih)/2)),ih)',fps=30,",
+            m = HEVC_DOWNSCALE_MAX
+        )
+    } else {
+        String::new()
+    };
+    let pre = format!("{crop}{scale_fps}");
     let (input, filter, codec): (Vec<String>, String, Vec<String>) = match kind {
         Kind::Native => return None,
         Kind::Nvenc { .. } => (
-            Vec::new(),
-            format!("{crop}format=nv12"),
+            if hw_decode { strings(&["-hwaccel", "cuda"]) } else { Vec::new() },
+            format!("{pre}format=nv12"),
             strings(&[
                 "-c:v",
                 "h264_nvenc",
@@ -337,24 +376,39 @@ pub fn hevc_args(kind: &Kind, points: Option<(f64, f64)>, qp: u8, old: bool) -> 
             if !old {
                 codec.extend(strings(&["-async_depth", "1"]));
             }
-            (strings(&["-vaapi_device", &node.to_string_lossy()]), format!("{crop}format=nv12,hwupload"), codec)
+            let node_s = node.to_string_lossy().into_owned();
+            let input = if hw_decode {
+                vec![
+                    "-init_hw_device".into(),
+                    format!("vaapi=va:{node_s}"),
+                    "-filter_hw_device".into(),
+                    "va".into(),
+                    "-hwaccel".into(),
+                    "vaapi".into(),
+                    "-hwaccel_device".into(),
+                    "va".into(),
+                ]
+            } else {
+                strings(&["-vaapi_device", &node_s])
+            };
+            (input, format!("{pre}format=nv12,hwupload"), codec)
         }
         Kind::Qsv => (
-            Vec::new(),
-            format!("{crop}format=nv12"),
+            if hw_decode { strings(&["-hwaccel", "qsv"]) } else { Vec::new() },
+            format!("{pre}format=nv12"),
             strings(&["-c:v", "h264_qsv", "-global_quality", &qp_s, "-look_ahead", "0", "-async_depth", "1"]),
         ),
         Kind::V4l2m2m => {
-            (Vec::new(), format!("{crop}format=nv12"), strings(&["-c:v", "h264_v4l2m2m", "-b:v", &bitrate(qp)]))
+            (Vec::new(), format!("{pre}format=nv12"), strings(&["-c:v", "h264_v4l2m2m", "-b:v", &bitrate(qp)]))
         }
         Kind::VideoToolbox => (
-            Vec::new(),
-            format!("{crop}format=nv12"),
+            if hw_decode { strings(&["-hwaccel", "videotoolbox"]) } else { Vec::new() },
+            format!("{pre}format=nv12"),
             strings(&["-c:v", "h264_videotoolbox", "-realtime", "1", "-b:v", &bitrate(qp)]),
         ),
         Kind::X264 => (
             Vec::new(),
-            format!("{crop}format=yuv420p"),
+            format!("{pre}format=yuv420p"),
             strings(&[
                 "-c:v",
                 "libx264",
@@ -389,7 +443,7 @@ pub fn hevc_args(kind: &Kind, points: Option<(f64, f64)>, qp: u8, old: bool) -> 
         "-bf",
         "0",
         "-g",
-        &GOP_FRAMES.to_string(),
+        &HEVC_GOP_FRAMES.to_string(),
         "-f",
         "flv",
         "-flvflags",
@@ -430,6 +484,69 @@ struct Current {
     software: bool,
 }
 
+/// Fingerprint of host GPU/driver + ffmpeg version + viewer codec/QP settings used to validate `video-encoder.json`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct CacheKey {
+    schema: u32,
+    codec_env: String,
+    qp: u8,
+    ffmpeg_path: Option<String>,
+    ffmpeg_version: Option<String>,
+    devices: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct CachedEncoder {
+    key: CacheKey,
+    kind: Kind,
+    kicks: usize,
+    software: bool,
+}
+
+fn cache_devices() -> Vec<String> {
+    let mut devs = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(rel) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
+            let rel = rel.trim();
+            if !rel.is_empty() {
+                devs.push(format!("kernel:{rel}"));
+            }
+        }
+        if Path::new("/dev/nvidiactl").exists() {
+            devs.push("nvidia".into());
+        }
+        for node in render_nodes() {
+            let name = node.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let vendor = gpu_vendor(&node).unwrap_or_default();
+            let device = std::fs::read_to_string(format!("/sys/class/drm/{name}/device/device"))
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_default();
+            devs.push(format!("dri:{name}:{vendor}:{device}"));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        devs.push(format!("{}:{}", std::env::consts::OS, std::env::consts::ARCH));
+    }
+    devs
+}
+
+fn load_encoder_cache(path: &Path, expected: &CacheKey) -> Option<CachedEncoder> {
+    let raw = std::fs::read(path).ok()?;
+    let cached: CachedEncoder = serde_json::from_slice(&raw).ok()?;
+    (cached.key == *expected && cached.kicks <= MAX_KICKS).then_some(cached)
+}
+
+fn save_encoder_cache(path: &Path, entry: &CachedEncoder) {
+    if let Ok(bytes) = serde_json::to_vec(entry)
+        && let Err(e) = ictl_fs::write_atomic_path(path, &bytes, 0o600)
+    {
+        tracing::debug!("saving video encoder cache {} failed: {e}", path.display());
+    }
+}
+
 /// The encoders of this machine and the one in use, shared by every picture connection
 pub struct Encoders {
     /// `None`: only the native encoder (macOS without ffmpeg)
@@ -437,8 +554,10 @@ pub struct Encoders {
     qp: u8,
     old: bool,
     list: Vec<Kind>,
-    /// A test frame (from ffmpeg itself, or VideoToolbox's JPEG encoder without ffmpeg)
-    sample: Arc<Vec<u8>>,
+    /// A test frame (generated lazily on first calibration so cached startups spawn zero extra ffmpeg processes)
+    sample: tokio::sync::OnceCell<Arc<Vec<u8>>>,
+    /// Optional disk cache (`<shared>/video-encoder.json`) and its fingerprint key, invalidated/updated on `give_up`
+    cache: Option<(PathBuf, CacheKey)>,
     current: Mutex<Option<Current>>,
     /// Only one picks at a time (picking starts processes and takes a second or two)
     picking: tokio::sync::Mutex<()>,
@@ -451,16 +570,25 @@ pub struct HevcCommand {
     pub label: &'static str,
     /// The encoder in use, when it is the one ffmpeg runs here (its index, for [`Encoders::give_up`])
     pub encoder: Option<usize>,
-    /// What it was made for, to make the next encoder's ([`Encoders::hevc_command`]): the screen in points and the
-    /// quantizer
+    /// What it was made for, to make the next encoder's ([`Encoders::hevc_command_for`]): the screen in points, the
+    /// quantizer, low-bandwidth flag, and whether GPU HEVC decode is currently enabled
     pub points: Option<(f64, f64)>,
     pub qp: u8,
+    pub low: bool,
+    pub hw_decode: bool,
 }
 
 impl Encoders {
-    /// Finds and checks an encoder. `Err`: why the page keeps MJPEG (no ffmpeg, none works, or turned off)
+    /// Finds and checks an encoder without reading or writing a disk cache.
     pub async fn detect() -> Result<Arc<Self>, String> {
+        Self::detect_cached(None).await
+    }
+
+    /// Finds and checks an encoder, reusing `<cache_dir>/video-encoder.json` when the host GPU/driver, ffmpeg version,
+    /// and codec/QP settings match. `Err`: why the page keeps MJPEG (no ffmpeg, none works, or turned off).
+    pub async fn detect_cached(cache_dir: Option<&Path>) -> Result<Arc<Self>, String> {
         let want = env(ictl_protocol::env::VIEWER_CODEC).map(|v| v.to_ascii_lowercase());
+        let codec_env = want.as_deref().unwrap_or("auto").to_owned();
         let want = want.as_deref().filter(|v| *v != "auto");
         if want == Some("mjpeg") {
             return Err(ictl_l10n::tr!("IPHONE_CONTROL_VIEWER_CODEC=mjpeg", "IPHONE_CONTROL_VIEWER_CODEC=mjpeg").into());
@@ -495,11 +623,14 @@ impl Encoders {
                 break;
             }
         }
-        let (ffmpeg, old) = match found {
-            Some((p, v)) => (Some(p), is_old(&v)),
+        let (ffmpeg, ffmpeg_version, old) = match found {
+            Some((p, v)) => {
+                let old = is_old(&v);
+                (Some(p), Some(v), old)
+            }
             None => {
                 list.retain(|k| !k.needs_ffmpeg());
-                (None, false)
+                (None, None, false)
             }
         };
         if list.is_empty() {
@@ -509,20 +640,41 @@ impl Encoders {
             )
             .to_owned());
         }
-        let sample = Arc::new(match &ffmpeg {
-            Some(f) => sample_jpeg(f).await?,
-            None => native_sample().await?,
+        let qp = qp_from(env(ictl_protocol::env::VIEWER_QP).as_deref());
+        let cache = cache_dir.map(|dir| {
+            let key = CacheKey {
+                schema: ENCODER_CACHE_SCHEMA,
+                codec_env,
+                qp,
+                ffmpeg_path: ffmpeg.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                ffmpeg_version,
+                devices: cache_devices(),
+            };
+            (dir.join(ENCODER_CACHE_FILE), key)
+        });
+        let cached_current = cache.as_ref().and_then(|(path, key)| {
+            let entry = load_encoder_cache(path, key)?;
+            let index = list.iter().position(|k| k == &entry.kind)?;
+            tracing::debug!(
+                "picture encoder cache hit: {} ({} copies after each frame)",
+                list[index].id(),
+                entry.kicks
+            );
+            Some(Current { index, kicks: entry.kicks, software: entry.software })
         });
         let e = Arc::new(Self {
             ffmpeg,
-            qp: qp_from(env(ictl_protocol::env::VIEWER_QP).as_deref()),
+            qp,
             old,
             list,
-            sample,
-            current: Mutex::new(None),
+            sample: tokio::sync::OnceCell::new(),
+            cache,
+            current: Mutex::new(cached_current),
             picking: tokio::sync::Mutex::new(()),
         });
-        e.pick_from(0).await?;
+        if cached_current.is_none() {
+            e.pick_from(0).await?;
+        }
         Ok(e)
     }
 
@@ -534,10 +686,39 @@ impl Encoders {
             qp: 20,
             old: false,
             list: vec![Kind::Native],
-            sample: Arc::default(),
+            sample: tokio::sync::OnceCell::new(),
+            cache: None,
             current: Mutex::new(Some(Current { index: 0, kicks: 0, software: false })),
             picking: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Test-only encoder with a placeholder ffmpeg path so hub/command unit tests run without `ffmpeg` on PATH.
+    #[cfg(test)]
+    pub(crate) fn dummy_x264_for_test() -> Arc<Self> {
+        Arc::new(Self {
+            ffmpeg: Some(PathBuf::from("ffmpeg")),
+            qp: 20,
+            old: false,
+            list: vec![Kind::X264],
+            sample: tokio::sync::OnceCell::new(),
+            cache: None,
+            current: Mutex::new(Some(Current { index: 0, kicks: 0, software: true })),
+            picking: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    async fn sample_frame(&self) -> Result<Arc<Vec<u8>>, String> {
+        self.sample
+            .get_or_try_init(|| async {
+                let bytes = match &self.ffmpeg {
+                    Some(f) => sample_jpeg(f).await?,
+                    None => native_sample().await?,
+                };
+                Ok(Arc::new(bytes))
+            })
+            .await
+            .cloned()
     }
 
     fn current(&self) -> Option<Current> {
@@ -571,9 +752,21 @@ impl Encoders {
     }
 
     /// ffmpeg and its command line for transcoding the phone's own HEVC video with the encoder in use
-    /// (`hevc_args`); the native encoder (JPEG only) is replaced by VideoToolbox through ffmpeg. `Err` without
+    /// (`hevc_args_with`); the native encoder (JPEG only) is replaced by VideoToolbox through ffmpeg. `Err` without
     /// ffmpeg or a working encoder
     pub fn hevc_command(&self, points: Option<(f64, f64)>, qp: u8) -> Result<HevcCommand, String> {
+        self.hevc_command_for(points, qp, false, true)
+    }
+
+    /// Like [`Self::hevc_command`], with explicit `low` bandwidth mode (enables downscale + 30 fps) and `hw_decode`
+    /// preference (automatically cleared for backends without GPU HEVC decode).
+    pub fn hevc_command_for(
+        &self,
+        points: Option<(f64, f64)>,
+        qp: u8,
+        low: bool,
+        hw_decode: bool,
+    ) -> Result<HevcCommand, String> {
         let c = self.current().ok_or_else(|| ictl_l10n::tr!("没有可用的编码器", "no working encoder").to_owned())?;
         let ffmpeg = self.ffmpeg.clone().ok_or_else(|| {
             ictl_l10n::tr!("没有 ffmpeg,转不了手机的 HEVC 画面", "no ffmpeg to transcode the phone's HEVC picture")
@@ -583,10 +776,22 @@ impl Encoders {
             Kind::Native => (&Kind::VideoToolbox, true),
             k => (k, false),
         };
-        let args = hevc_args(kind, points, qp, self.old).ok_or("no encoder for HEVC input")?;
+        let hw_decode = hw_decode && kind.supports_hw_hevc_decode();
+        let downscale = low || matches!(kind, Kind::X264);
+        let args =
+            hevc_args_with(kind, points, qp, self.old, hw_decode, downscale).ok_or("no encoder for HEVC input")?;
         // the encoder in use, unless ffmpeg stands in for it (the built-in one takes JPEG only): only then is a failure
         // here that encoder's, to give up ([`Self::give_up`])
-        Ok(HevcCommand { ffmpeg, args, label: kind.label(), encoder: (!stand_in).then_some(c.index), points, qp })
+        Ok(HevcCommand {
+            ffmpeg,
+            args,
+            label: kind.label(),
+            encoder: (!stand_in).then_some(c.index),
+            points,
+            qp,
+            low,
+            hw_decode,
+        })
     }
 
     /// The quantizer set for the picture (`IPHONE_CONTROL_VIEWER_QP`)
@@ -653,6 +858,10 @@ impl Encoders {
                     tracing::debug!("picture encoder {}: {} copies after each frame", self.list[i].id(), kicks);
                     *self.current.lock().unwrap_or_else(|p| p.into_inner()) =
                         Some(Current { index: i, kicks, software });
+                    if let Some((path, key)) = &self.cache {
+                        let entry = CachedEncoder { key: key.clone(), kind: self.list[i].clone(), kicks, software };
+                        save_encoder_cache(path, &entry);
+                    }
                     return Ok(());
                 }
                 Err(e) => {
@@ -662,6 +871,9 @@ impl Encoders {
             }
         }
         *self.current.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        if let Some((path, _)) = &self.cache {
+            let _ = std::fs::remove_file(path);
+        }
         Err(ictl_l10n::trf!("没有能用的 H.264 编码器({last})", "No working H.264 encoder ({last})"))
     }
 
@@ -669,6 +881,7 @@ impl Encoders {
     /// frame is written until a frame comes out, then, once nothing more comes, written minus out is what stays held.
     /// Also whether the native encoder runs in software
     async fn calibrate(&self, kind: &Kind) -> Result<(usize, bool), String> {
+        let sample = self.sample_frame().await?;
         let (w, h) = SAMPLE;
         let (info_tx, info) = tokio::sync::oneshot::channel();
         let mut s = self.session(kind, (w, h), self.qp, 0, 0, Some(info_tx))?;
@@ -678,7 +891,7 @@ impl Encoders {
             if Instant::now() > deadline {
                 return Err(ictl_l10n::tr!("测试帧编码超时", "timed out encoding a test frame").into());
             }
-            s.push(self.sample.clone());
+            s.push(sample.clone());
             // the writer sends it before the next round (it is small), so every push is one frame written
             out += s.frames_within(Duration::from_millis(300)).await?;
         }
@@ -902,18 +1115,7 @@ impl Process {
             }
         });
         let errors = Arc::new(Mutex::new(VecDeque::new()));
-        let e = errors.clone();
-        let logger = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(l)) = lines.next_line().await {
-                tracing::debug!("ffmpeg: {l}");
-                let mut e = e.lock().unwrap_or_else(|p| p.into_inner());
-                if e.len() == 3 {
-                    e.pop_front();
-                }
-                e.push_back(l);
-            }
-        });
+        let logger = tokio::spawn(drain_stderr(stderr, "ffmpeg", errors.clone(), 3));
         Ok(Self { input, out, written, errors, tasks: vec![writer, reader, logger], _child: child })
     }
 
@@ -938,6 +1140,64 @@ impl Process {
             e.iter().cloned().collect::<Vec<_>>().join("; ")
         }
     }
+}
+
+/// Drains an ffmpeg stderr stream to EOF using raw byte reads so invalid UTF-8 never aborts reading (which would
+/// leave the pipe closed and kill ffmpeg with `SIGPIPE`). Captures up to `keep` recent lines, capping each at
+/// [`MAX_STDERR_LINE`] bytes without allocating unboundedly on long lines.
+pub(crate) async fn drain_stderr<R: tokio::io::AsyncRead + Unpin>(
+    stderr: R,
+    prefix: &'static str,
+    errors: Arc<Mutex<VecDeque<String>>>,
+    keep: usize,
+) {
+    let mut reader = BufReader::new(stderr);
+    let mut line = Vec::new();
+    let mut truncated = false;
+    loop {
+        let buf = match reader.fill_buf().await {
+            Ok([]) | Err(_) => break,
+            Ok(b) => b,
+        };
+        if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            if !truncated {
+                let take = MAX_STDERR_LINE.saturating_sub(line.len()).min(nl);
+                line.extend_from_slice(&buf[..take]);
+            }
+            reader.consume(nl + 1);
+            push_stderr_line(&mut line, prefix, &errors, keep);
+            truncated = false;
+        } else {
+            let n = buf.len();
+            if !truncated {
+                let rem = MAX_STDERR_LINE.saturating_sub(line.len());
+                if n <= rem {
+                    line.extend_from_slice(buf);
+                } else {
+                    line.extend_from_slice(&buf[..rem]);
+                    truncated = true;
+                }
+            }
+            reader.consume(n);
+        }
+    }
+    if !line.is_empty() {
+        push_stderr_line(&mut line, prefix, &errors, keep);
+    }
+}
+
+fn push_stderr_line(line: &mut Vec<u8>, prefix: &'static str, errors: &Mutex<VecDeque<String>>, keep: usize) {
+    while line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    let text = String::from_utf8_lossy(line).into_owned();
+    line.clear();
+    tracing::debug!("{prefix}: {text}");
+    let mut q = errors.lock().unwrap_or_else(|p| p.into_inner());
+    while q.len() >= keep {
+        q.pop_front();
+    }
+    q.push_back(text);
 }
 
 #[cfg(test)]
@@ -1066,7 +1326,7 @@ mod tests {
             }
         };
         let mut s = e.start(SAMPLE.0, SAMPLE.1, e.qp()).unwrap();
-        s.push(e.sample.clone());
+        s.push(e.sample_frame().await.unwrap());
         let mut config = None;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
@@ -1080,5 +1340,71 @@ mod tests {
             }
         }
         assert!(flv::codec_string(&config.expect("config before the frame")).unwrap().starts_with("avc1."));
+    }
+
+    #[test]
+    fn hevc_hw_decode_and_downscale_flags() {
+        let va = Kind::Vaapi { node: "/dev/dri/renderD128".into(), hw_jpeg: true };
+        let hw = hevc_args_with(&va, Some((430.0, 932.0)), 26, false, true, true).unwrap().join(" ");
+        assert!(hw.contains("-init_hw_device vaapi=va:/dev/dri/renderD128"), "{hw}");
+        assert!(hw.contains("-hwaccel vaapi -hwaccel_device va"), "{hw}");
+        assert!(hw.contains("fps=30,format=nv12,hwupload"), "{hw}");
+        assert!(hw.contains("-g 120"), "{hw}");
+
+        let nv = hevc_args_with(&Kind::Nvenc { hw_jpeg: true }, None, 20, false, true, false).unwrap().join(" ");
+        assert!(nv.contains("-hwaccel cuda"), "{nv}");
+        assert!(!nv.contains("fps=30"), "{nv}");
+
+        let sw = hevc_args_with(&Kind::X264, Some((430.0, 932.0)), 20, false, true, true).unwrap().join(" ");
+        assert!(!sw.contains("-hwaccel"), "{sw}");
+        assert!(sw.contains("scale=w="), "{sw}");
+        assert!(sw.contains("fps=30,format=yuv420p"), "{sw}");
+    }
+
+    #[tokio::test]
+    async fn drain_stderr_handles_non_utf8_and_caps_oversized_lines() {
+        let mut input = Vec::new();
+        input.extend_from_slice(b"bad \xff\xfe bytes\r\n");
+        input.extend(std::iter::repeat_n(b'a', MAX_STDERR_LINE * 3));
+        input.push(b'\n');
+        input.extend_from_slice(b"tail line");
+
+        let errors = Arc::new(Mutex::new(VecDeque::new()));
+        drain_stderr(&input[..], "test", errors.clone(), 3).await;
+        let lines: Vec<String> = errors.lock().unwrap().iter().cloned().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("bad") && lines[0].contains("bytes"), "{lines:?}");
+        assert_eq!(lines[1].len(), MAX_STDERR_LINE);
+        assert_eq!(lines[2], "tail line");
+    }
+
+    #[test]
+    fn encoder_cache_roundtrip_and_key_mismatch() {
+        let dir = std::env::temp_dir().join(format!("ictl-enc-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(ENCODER_CACHE_FILE);
+        let key = CacheKey {
+            schema: ENCODER_CACHE_SCHEMA,
+            codec_env: "auto".into(),
+            qp: 20,
+            ffmpeg_path: Some("/usr/bin/ffmpeg".into()),
+            ffmpeg_version: Some("ffmpeg version 7.1".into()),
+            devices: vec!["dri:renderD128:0x1002:0x15bf".into()],
+        };
+        let entry = CachedEncoder {
+            key: key.clone(),
+            kind: Kind::Vaapi { node: "/dev/dri/renderD128".into(), hw_jpeg: true },
+            kicks: 1,
+            software: false,
+        };
+        save_encoder_cache(&path, &entry);
+        assert_eq!(load_encoder_cache(&path, &key), Some(entry));
+        let mut other = key.clone();
+        other.ffmpeg_version = Some("ffmpeg version 8.0".into());
+        assert_eq!(load_encoder_cache(&path, &other), None);
+        let mut other_dev = key;
+        other_dev.devices = vec!["dri:renderD128:0x8086:0x1234".into()];
+        assert_eq!(load_encoder_cache(&path, &other_dev), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

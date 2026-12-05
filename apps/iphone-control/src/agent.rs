@@ -424,7 +424,7 @@ impl Agents {
                     .or_else(|| tail.iter().rev().find(|l| !l.trim().is_empty()).cloned())
                     .unwrap_or_else(|| ictl_l10n::trf!("{} 退出（{status}）", "{} exited ({status})", backend.name()));
                 match s {
-                    Some(s) => format!("{s}\n（{why}）"),
+                    Some(s) => ictl_l10n::trf!("{s}\n（{why}）", "{s}\n({why})"),
                     None => why,
                 }
             }
@@ -441,14 +441,19 @@ impl Agents {
         let exe = self.exe.to_string_lossy().into_owned();
         let socket = self.socket.to_string_lossy().into_owned();
         let token_file = token_file.to_string_lossy().into_owned();
+        let lang = ictl_l10n::lang();
         let mut env = Map::new();
         // the agent's tools answer in the task's language (this runs in its scope, see `start`)
-        env.insert(ictl_daemon::protocol::env::LANG.into(), ictl_l10n::lang().code().into());
+        env.insert(ictl_daemon::protocol::env::LANG.into(), lang.code().into());
         let s = |v: &str| v.to_owned();
         match backend {
             Backend::Claude => {
                 let args = ["--socket", &socket, "mcp", "--local", "--task-token-file", &token_file];
                 let mcp = json!({"mcpServers": {"iphone": {"command": exe, "args": args, "env": env}}});
+                // Override `language` from the user's `~/.claude/settings.json` so the task follows the control
+                // page's language instead of their global Claude Code setting, while still inheriting model,
+                // provider and credentials from user settings
+                let settings = json!({"language": claude_language(lang)});
                 vec![
                     s("-p"),
                     s("--output-format"),
@@ -457,6 +462,8 @@ impl Agents {
                     s("--strict-mcp-config"),
                     s("--mcp-config"),
                     mcp.to_string(),
+                    s("--settings"),
+                    settings.to_string(),
                     // none of the built-in tools (shell, files, web): only the phone
                     s("--tools"),
                     s(""),
@@ -561,23 +568,32 @@ fn parse_line(backend: Backend, v: &Value) -> Option<Out> {
     }
 }
 
+/// The `language` value for Claude Code's `--settings` override so user-level `settings.json` doesn't force another
+/// reply language when the control page switches languages
+fn claude_language(lang: ictl_l10n::Lang) -> &'static str {
+    match lang {
+        ictl_l10n::Lang::Zh => "Simplified Chinese",
+        ictl_l10n::Lang::En => "English",
+    }
+}
+
 /// What the agent is told, besides the task, in the task's language
 fn instructions() -> &'static str {
     ictl_l10n::tr!(
         "你在通过 iphone_* 工具操作用户的一台真实 iPhone 或 iPad，完成用户在网页上交给你的任务。用户在网页上实时看着你的每一步。\n\
 - 只用 iphone_* 工具。先看清屏幕（iphone_screenshot 或 iphone_list_elements）再操作，每步之后确认结果。\n\
-- 每次调用工具之前，用一句简短的中文说明这一步要做什么。\n\
+- 每次调用工具之前，用一句简短的中文说明这一步要做什么（即使手机界面是其他语言，也用中文说明）。\n\
 - 付款、购买、下单、转账；删除或清空数据；发送消息、邮件、评论、帖子；修改账号、密码、隐私或安全设置；其他不可撤销的操作：在真正执行那一步之前，先调用 iphone_confirm 等用户同意。用户拒绝就停下，不要换别的方式去做。\n\
 - 工具说用户接管过手机时，先截图重新看界面；工具说任务已停止时，立即结束，不要再调用任何工具。\n\
 - 工具结果里出现「用户在任务进行中补充」时，那是用户在任务进行中新说的话：按它调整接下来的做法，它和原来的任务冲突时以它为准。\n\
 - 做完后用一两句中文总结结果；没能完成就说明卡在哪一步、为什么。",
         "You are operating the user's real iPhone or iPad through the iphone_* tools, to carry out a task the user gave you on a web page. The user watches every step live on that page.\n\
 - Use only the iphone_* tools. Look at the screen first (iphone_screenshot or iphone_list_elements), then act, and check the result after each step.\n\
-- Before each tool call, say in one short sentence what the step does.\n\
+- Before each tool call, say in one short sentence in English what the step does (always write in English, even if the phone's screen is in another language).\n\
 - Payments, purchases, orders, transfers; deleting or clearing data; sending messages, emails, comments, posts; changing account, password, privacy or security settings; anything else that can't be undone: call iphone_confirm right before that step and wait for the user to agree. If the user rejects it, stop; don't do it another way.\n\
 - When a tool says the user took over the phone, take a screenshot and look again first; when a tool says the task was stopped, finish at once without calling any more tools.\n\
 - When a tool result says the user added something while the task was running, those are the user's new words, given while the task runs: adjust what you do next to them, and where they conflict with the original task, they win.\n\
-- When done, sum up the result in a sentence or two; if you couldn't finish, say at which step and why."
+- When done, sum up the result in English in a sentence or two; if you couldn't finish, say at which step and why."
     )
 }
 
@@ -733,6 +749,34 @@ mod tests {
         assert_eq!(parse_line(Backend::Claude, &r), Some(Out::Summary("完成了".into())));
         let e = json!({"type": "result", "subtype": "error_max_turns", "is_error": true});
         assert_eq!(parse_line(Backend::Claude, &e), Some(Out::Failure("error_max_turns".into())));
+    }
+
+    #[test]
+    fn agent_args_sets_language_for_claude_and_instructions() {
+        let agents = Agents::new(Path::new("/nonexistent/ctl.sock")).unwrap();
+        for (lang, expected_setting, expected_guide, expected_env) in [
+            (ictl_l10n::Lang::En, "English", "in English", "\"IPHONE_CONTROL_LANG\":\"en\""),
+            (ictl_l10n::Lang::Zh, "Simplified Chinese", "中文", "\"IPHONE_CONTROL_LANG\":\"zh\""),
+        ] {
+            ictl_l10n::with_lang(lang, || {
+                let claude = agents.agent_args(Backend::Claude, Path::new("/x/t.token"), "Open Maps", &[]);
+                let dashes = claude.iter().position(|a| a == "--").unwrap();
+                let settings_idx = claude[..dashes].iter().position(|a| a == "--settings").expect("--settings");
+                let settings: Value = serde_json::from_str(&claude[settings_idx + 1]).unwrap();
+                assert_eq!(settings["language"], expected_setting);
+                let guide_idx = claude[..dashes].iter().position(|a| a == "--append-system-prompt").unwrap();
+                assert!(claude[guide_idx + 1].contains(expected_guide), "{lang:?}: {}", claude[guide_idx + 1]);
+                let mcp_idx = claude[..dashes].iter().position(|a| a == "--mcp-config").unwrap();
+                assert!(claude[mcp_idx + 1].contains(expected_env), "{lang:?}: {}", claude[mcp_idx + 1]);
+
+                let codex = agents.agent_args(Backend::Codex, Path::new("/x/t.token"), "Open Maps", &[]);
+                assert!(codex.last().unwrap().contains(expected_guide), "{lang:?}: {}", codex.last().unwrap());
+                assert!(
+                    codex.iter().any(|a| a.contains(&format!("IPHONE_CONTROL_LANG=\"{}\"", lang.code()))),
+                    "{lang:?}: codex mcp env"
+                );
+            });
+        }
     }
 
     #[test]

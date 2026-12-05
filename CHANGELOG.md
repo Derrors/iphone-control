@@ -6,6 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+### Fixes
+
+- AI tasks started from the control page now follow the page's chosen language even when `~/.claude/settings.json` sets another `language` or the phone's own UI is in another language.
+
 ## [0.3.8] - 2026-12-05
 
 Faster iOS 27 native control and HEVC visual settling, offline device selection, MCP device-switch guard, and turned iPad fixes.

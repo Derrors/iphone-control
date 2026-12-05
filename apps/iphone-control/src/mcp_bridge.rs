@@ -104,15 +104,24 @@ where
 struct ForwardError {
     message: String,
     delivery: protocol::Delivery,
-    /// HTTP 404 while presenting a previously established `mcp-session-id`: the session expired or the viewer restarted
-    /// before the request was dispatched (`Delivery::NotSent`), so a single re-handshake + retry is safe.
-    session_expired: bool,
+    /// HTTP 404 returned for the exact `mcp-session-id` sent on this request (`Delivery::NotSent`), so a single
+    /// re-handshake + retry can match the exact expired session ID without TOCTOU.
+    expired_sid: Option<String>,
 }
 
 impl From<String> for ForwardError {
     fn from(message: String) -> Self {
-        Self { message, delivery: protocol::Delivery::Unknown, session_expired: false }
+        Self { message, delivery: protocol::Delivery::Unknown, expired_sid: None }
     }
+}
+
+enum SendSession<'a> {
+    /// Snapshot shared `(id, version)` once and update shared `Session` from response headers / initialize result.
+    Shared,
+    /// Send without session headers and do not mutate shared `Session`; return `(new_sid, new_version)` to caller.
+    Fresh,
+    /// Send explicit `(id, version)` headers without reading or mutating shared `Session`.
+    Explicit { id: Option<&'a str>, version: Option<&'a str> },
 }
 
 struct Link {
@@ -129,18 +138,20 @@ impl Link {
         self.session.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn with_headers(&self, mut r: reqwest::RequestBuilder, include_session: bool) -> reqwest::RequestBuilder {
+    fn with_headers(
+        &self,
+        mut r: reqwest::RequestBuilder,
+        sid: Option<&str>,
+        version: Option<&str>,
+    ) -> reqwest::RequestBuilder {
         if let Some(t) = &self.task {
             r = r.header(protocol::TASK_TOKEN_HEADER, t);
         }
-        if include_session {
-            let s = self.session();
-            if let Some(id) = &s.id {
-                r = r.header("mcp-session-id", id);
-            }
-            if let Some(v) = &s.version {
-                r = r.header("mcp-protocol-version", v);
-            }
+        if let Some(id) = sid {
+            r = r.header("mcp-session-id", id);
+        }
+        if let Some(v) = version {
+            r = r.header("mcp-protocol-version", v);
         }
         r
     }
@@ -148,19 +159,17 @@ impl Link {
     /// Sends one message; a request that fails gets a JSON-RPC error, so the client doesn't wait for ever
     async fn forward(&self, msg: Value) {
         let id = msg.get("method").and(msg.get("id")).cloned().filter(|i| !i.is_null());
-        let first_sid = self.session().id.clone();
-        let mut res = self.send(&msg, id.as_ref(), true, true).await;
+        let mut res = self.send_with(&msg, id.as_ref(), true, SendSession::Shared).await;
         // Transparently re-establish an expired remote session (HTTP 404, guaranteed Delivery::NotSent) once.
         // Never retry on 401/403 (invalid credentials) or Delivery::Unknown (side effects may have occurred).
         if let Err(ref e) = res
-            && e.session_expired
             && e.delivery == protocol::Delivery::NotSent
             && msg["method"] != "initialize"
             && msg["method"] != "notifications/initialized"
-            && let Some(expired_sid) = first_sid.as_deref()
+            && let Some(expired_sid) = e.expired_sid.as_deref()
             && self.reinitialize(expired_sid).await.is_ok()
         {
-            res = self.send(&msg, id.as_ref(), true, true).await;
+            res = self.send_with(&msg, id.as_ref(), true, SendSession::Shared).await;
         }
         if let Err(e) = res {
             match id {
@@ -199,6 +208,8 @@ impl Link {
 
     /// Replays the cached `initialize` + `notifications/initialized` handshake under a single-flight lock so concurrent
     /// expired-session 404s share one new session and never emit duplicate `initialize` replies to stdout.
+    /// Shared `Session` is updated only after both steps succeed so concurrent callers never race ahead with a
+    /// half-initialized session ID or treat a failed handshake as completed.
     async fn reinitialize(&self, expired_sid: &str) -> Result<(), ForwardError> {
         let _guard = self.reinit_lock.lock().await;
         let (init_req, initialized) = {
@@ -211,33 +222,50 @@ impl Link {
                 return Err(ForwardError {
                     message: "no cached initialize request".into(),
                     delivery: protocol::Delivery::NotSent,
-                    session_expired: false,
+                    expired_sid: None,
                 });
             };
             (init_req, s.initialized)
         };
         let init_id = init_req.get("id").cloned().filter(|i| !i.is_null());
-        // Send without session headers so concurrent sibling requests still see `expired_sid` -> 404 -> wait on
-        // `reinit_lock` instead of firing session-less requests mid-handshake.
-        self.send(&init_req, init_id.as_ref(), false, false).await?;
+        let (new_sid, new_version) = self.send_with(&init_req, init_id.as_ref(), false, SendSession::Fresh).await?;
         if initialized {
             let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-            self.send(&notif, None, false, true).await?;
+            self.send_with(
+                &notif,
+                None,
+                false,
+                SendSession::Explicit { id: new_sid.as_deref(), version: new_version.as_deref() },
+            )
+            .await?;
+        }
+        let mut s = self.session();
+        s.id = new_sid;
+        if new_version.is_some() {
+            s.version = new_version;
         }
         Ok(())
     }
 
-    async fn send(
+    async fn send_with(
         &self,
         msg: &Value,
         id: Option<&Value>,
         forward_output: bool,
-        include_session: bool,
-    ) -> Result<(), ForwardError> {
-        let had_session = include_session && self.session().id.is_some();
+        mode: SendSession<'_>,
+    ) -> Result<(Option<String>, Option<String>), ForwardError> {
+        let (sent_sid, sent_version) = match mode {
+            SendSession::Shared => {
+                let s = self.session();
+                (s.id.clone(), s.version.clone())
+            }
+            SendSession::Fresh => (None, None),
+            SendSession::Explicit { id, version } => (id.map(str::to_owned), version.map(str::to_owned)),
+        };
+        let update_shared = matches!(mode, SendSession::Shared);
         let r = self.remote.request(reqwest::Method::POST, "/mcp");
         let r = self
-            .with_headers(r, include_session)
+            .with_headers(r, sent_sid.as_deref(), sent_version.as_deref())
             .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
             .json(msg);
         let resp = r.send().await.map_err(|e| ForwardError {
@@ -247,13 +275,14 @@ impl Link {
                 protocol::Delivery::Unknown
             },
             message: format!("{}: {e}", self.remote.base()),
-            session_expired: false,
+            expired_sid: None,
         })?;
-        if let Some(sid) = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()) {
-            self.session().id = Some(sid.to_owned());
+        let resp_sid = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()).map(str::to_owned);
+        if update_shared && let Some(sid) = &resp_sid {
+            self.session().id = Some(sid.clone());
         }
         if resp.status() == reqwest::StatusCode::ACCEPTED {
-            return missing_reply(id);
+            return missing_reply(id).map(|()| (resp_sid, None));
         }
         if !resp.status().is_success() {
             let status = resp.status();
@@ -261,13 +290,17 @@ impl Link {
                 401 | 403 | 404 => protocol::Delivery::NotSent,
                 _ => protocol::Delivery::Unknown,
             };
-            let session_expired = had_session && status == reqwest::StatusCode::NOT_FOUND;
-            return Err(ForwardError { message: remote::failure(resp).await, delivery, session_expired });
+            let expired_sid = (status == reqwest::StatusCode::NOT_FOUND).then_some(sent_sid).flatten();
+            return Err(ForwardError { message: remote::failure(resp).await, delivery, expired_sid });
         }
         let initialize = msg["method"] == "initialize";
-        let pass = |v: Value| {
+        let mut resp_version: Option<String> = None;
+        let mut pass = |v: Value| {
             if initialize && let Some(version) = v["result"]["protocolVersion"].as_str() {
-                self.session().version = Some(version.to_owned());
+                if update_shared {
+                    self.session().version = Some(version.to_owned());
+                }
+                resp_version = Some(version.to_owned());
             }
             let answered = id.is_some_and(|id| v.get("id") == Some(id) && v.get("method").is_none());
             if forward_output {
@@ -287,14 +320,14 @@ impl Link {
                 if let Ok(v) = serde_json::from_str::<Value>(&data)
                     && pass(v)
                 {
-                    return Ok(());
+                    return Ok((resp_sid, resp_version));
                 }
             }
-            return missing_reply(id);
+            return missing_reply(id).map(|()| (resp_sid, resp_version));
         }
         let text = resp.text().await.map_err(|e| e.to_string())?;
         if text.trim().is_empty() {
-            return missing_reply(id);
+            return missing_reply(id).map(|()| (resp_sid, resp_version));
         }
         let reply = serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())?;
         let mut answered = false;
@@ -306,15 +339,20 @@ impl Link {
             }
             message => answered = pass(message),
         }
-        if answered { Ok(()) } else { missing_reply(id) }
+        if answered { Ok((resp_sid, resp_version)) } else { missing_reply(id).map(|()| (resp_sid, resp_version)) }
     }
 
     /// Ends the session on the viewer (best effort)
     async fn end(&self) {
-        if self.session().id.is_none() {
+        let (sid, version) = {
+            let s = self.session();
+            (s.id.clone(), s.version.clone())
+        };
+        if sid.is_none() {
             return;
         }
-        let r = self.with_headers(self.remote.request(reqwest::Method::DELETE, "/mcp"), true);
+        let r =
+            self.with_headers(self.remote.request(reqwest::Method::DELETE, "/mcp"), sid.as_deref(), version.as_deref());
         let _ = r.timeout(std::time::Duration::from_secs(3)).send().await;
     }
 }
@@ -694,6 +732,110 @@ mod tests {
         assert_eq!(reply["id"], 2);
         assert_eq!(reply["error"]["data"]["delivery"], "not_sent");
         assert_eq!(init_count.load(Ordering::SeqCst), 1, "401 must not trigger re-initialize");
+
+        drop(to_bridge);
+        bridge_task.await.unwrap().unwrap();
+        server.abort();
+    }
+
+    /// If `notifications/initialized` fails during a re-handshake, the half-initialized session ID must NOT replace
+    /// the shared session; subsequent requests must still see the old expired ID and cleanly re-handshake again.
+    #[tokio::test]
+    async fn failed_rehandshake_initialized_never_exposes_half_initialized_session() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::BufReader;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let init_count = Arc::new(AtomicUsize::new(0));
+        let init_count_srv = init_count.clone();
+        let saw_zombie_call = Arc::new(AtomicUsize::new(0));
+        let saw_zombie_call_srv = saw_zombie_call.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let init_count = init_count_srv.clone();
+                let saw_zombie_call = saw_zombie_call_srv.clone();
+                tokio::spawn(async move {
+                    let (headers, body) = read_http_post(&mut socket).await;
+                    if headers.starts_with("DELETE ") {
+                        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+                        return;
+                    }
+                    let method = body["method"].as_str().unwrap_or("");
+                    let sid = header_value(&headers, "mcp-session-id");
+                    if method == "initialize" {
+                        let n = init_count.fetch_add(1, Ordering::SeqCst) + 1;
+                        let new_sid = format!("sess-{n}");
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": body["id"],
+                            "result": {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1"}}
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nmcp-session-id: {new_sid}\r\nContent-Length: {}\r\n\r\n{reply}",
+                            reply.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if method == "notifications/initialized" {
+                        if sid.as_deref() == Some("sess-2") {
+                            let _ = socket
+                                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        } else {
+                            let _ = socket.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n").await;
+                        }
+                    } else if sid.as_deref() == Some("sess-1") {
+                        let msg = "Not Found: Session not found";
+                        let resp = format!("HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\n\r\n{msg}", msg.len());
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if sid.as_deref() == Some("sess-2") {
+                        saw_zombie_call.fetch_add(1, Ordering::SeqCst);
+                        let _ = socket.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await;
+                    } else {
+                        assert_eq!(sid.as_deref(), Some("sess-3"));
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": body["id"],
+                            "result": {"content": [{"type": "text", "text": "ok-on-sess-3"}]}
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
+                            reply.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let remote = Remote::new(&url, None, None).unwrap();
+        let (mut to_bridge, from_client) = tokio::io::duplex(1 << 16);
+        let (to_client, from_bridge) = tokio::io::duplex(1 << 16);
+        let bridge_task = tokio::spawn(bridge(remote, None, BufReader::new(from_client), to_client));
+        let mut answers = BufReader::new(from_bridge).lines();
+
+        to_bridge
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n")
+            .await
+            .unwrap();
+        let _init: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        to_bridge.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n").await.unwrap();
+        // First call triggers re-handshake into sess-2 whose notifications/initialized fails with 500.
+        to_bridge.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n").await.unwrap();
+        let r2: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r2["id"], 2);
+        assert!(r2["error"].is_object(), "failed re-handshake must fail the request: {r2}");
+        // Next call must NOT use half-initialized sess-2; it hits sess-1 (404) and re-handshakes cleanly into sess-3.
+        to_bridge.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n").await.unwrap();
+        let r3: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r3["id"], 3);
+        assert_eq!(r3["result"]["content"][0]["text"], "ok-on-sess-3", "{r3}");
+        assert_eq!(saw_zombie_call.load(Ordering::SeqCst), 0, "zombie half-initialized sess-2 must never be sent");
+        assert_eq!(init_count.load(Ordering::SeqCst), 3);
 
         drop(to_bridge);
         bridge_task.await.unwrap().unwrap();

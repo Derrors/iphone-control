@@ -93,12 +93,13 @@ impl EventLog {
     }
 
     /// Waits (up to 2 s) for all previously queued log lines to be written to disk.
-    /// Called on clean daemon shutdown and before watchdog process exit.
+    /// Called on clean daemon shutdown and before watchdog process exit. Uses `try_send` so a full queue on a wedged
+    /// filesystem can never deadlock the watchdog or prevent process exit.
     pub fn flush(&self) {
         let tx = { self.inner.writer.lock().unwrap_or_else(|p| p.into_inner()).clone() };
         let Some(tx) = tx else { return };
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if tx.send(LogMsg::Flush(ack_tx)).is_ok() {
+        if tx.try_send(LogMsg::Flush(ack_tx)).is_ok() {
             let _ = ack_rx.recv_timeout(Duration::from_secs(2));
         }
     }
@@ -147,6 +148,7 @@ impl EventLog {
             let skip = ring.len().saturating_sub(n);
             return ring.iter().skip(skip).cloned().collect();
         }
+        self.flush();
         read_tail_from_disk(&self.inner.path, n)
     }
 }

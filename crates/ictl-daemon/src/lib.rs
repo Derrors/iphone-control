@@ -577,6 +577,10 @@ async fn task_stream(
     if ok && !sub.ended {
         loop {
             tokio::select! {
+                biased;
+                // Daemon is stopping: exit cleanly without marking the task abandoned, so restart recovery records
+                // it as `interrupted` by daemon restart rather than opener disconnect.
+                _ = shutdown.wait_for(|&s| s) => return,
                 e = rx.recv() => match e {
                     Ok((seq, e)) => {
                         if seq <= last_seq {
@@ -616,15 +620,12 @@ async fn task_stream(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 },
-                // Daemon is stopping: exit cleanly without marking the task abandoned, so restart recovery records
-                // it as `interrupted` by daemon restart rather than opener disconnect.
-                _ = shutdown.wait_for(|&s| s) => return,
                 () = wait_closed(&mut reader) => break,
             }
         }
     }
-    // the opener went away before the task ended
-    if lease && task.is_active() {
+    // the opener went away before the task ended (never abandon if the daemon itself is shutting down)
+    if lease && task.is_active() && !*shutdown.borrow() {
         task.abandon();
         daemon.log.log(&ictl_l10n::log_trf!(
             "任务 {} 的发起方断开，任务中断",
@@ -951,6 +952,7 @@ mod tests {
             "{r:?}"
         );
         assert!(!d.inner.lock().await.upkeep.resigning, "never started");
+        d.log.flush();
         let log = std::fs::read_to_string(dir.join("logs/daemon.log")).unwrap_or_default();
         assert!(!log.contains("开始重签") && !log.contains("Re-signing started"), "{log}");
         std::fs::remove_dir_all(dir).unwrap();

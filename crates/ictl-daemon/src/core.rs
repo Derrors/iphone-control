@@ -422,6 +422,7 @@ pub(crate) struct RegistryCache {
     dir: std::path::PathBuf,
     stamp: Option<DirStamp>,
     observed_wall: Option<std::time::SystemTime>,
+    observed_at: Option<Instant>,
     scan: crate::instance::Scan,
 }
 
@@ -451,9 +452,11 @@ impl DirStamp {
 
 impl Daemon {
     /// Cached scan of `self.cfg.registry_dir()`, validated against directory `(dev, ino, mtime, ctime)` with a
-    /// racy-mtime guard so mutations within the same coarse OS tick always re-scan.
+    /// racy-mtime guard (`RACY_WINDOW`) and a bounded fallback TTL (`MAX_CACHE_AGE`) so in-place `.env` overwrites
+    /// cannot stay stale indefinitely.
     pub(crate) fn registry_scan(&self) -> std::io::Result<crate::instance::Scan> {
         const RACY_WINDOW: Duration = Duration::from_millis(50);
+        const MAX_CACHE_AGE: Duration = Duration::from_secs(30);
         let dir = self.cfg.registry_dir();
         let meta = match std::fs::metadata(&dir) {
             Ok(m) => m,
@@ -461,6 +464,7 @@ impl Daemon {
                 // Single-instance fast path: 1 stat syscall, no read_dir.
                 let mut cache = self.registry_cache.lock().unwrap_or_else(|p| p.into_inner());
                 cache.stamp = None;
+                cache.observed_at = None;
                 return Ok(crate::instance::Scan::default());
             }
             Err(e) => return Err(e),
@@ -473,11 +477,12 @@ impl Daemon {
         let mtime = meta.modified().ok();
         {
             let cache = self.registry_cache.lock().unwrap_or_else(|p| p.into_inner());
-            let racy = match (cache.observed_wall, mtime) {
+            let settled = match (cache.observed_wall, mtime) {
                 (Some(obs), Some(mt)) => obs.duration_since(mt).is_ok_and(|age| age >= RACY_WINDOW),
                 _ => false,
             };
-            if cache.dir == dir && cache.stamp == Some(stamp) && racy {
+            let fresh = cache.observed_at.is_some_and(|at| at.elapsed() < MAX_CACHE_AGE);
+            if cache.dir == dir && cache.stamp == Some(stamp) && settled && fresh {
                 return Ok(cache.scan.clone());
             }
         }
@@ -486,6 +491,7 @@ impl Daemon {
         cache.dir = dir;
         cache.stamp = Some(stamp);
         cache.observed_wall = Some(std::time::SystemTime::now());
+        cache.observed_at = Some(Instant::now());
         cache.scan = scan.clone();
         Ok(scan)
     }
@@ -604,6 +610,36 @@ pub(crate) async fn close_tunnel_only(g: &mut Inner) {
         None => false,
     };
     hid_closed(g, confirmed, contact);
+}
+
+/// Aborts or reaps a background WDA start task, closing any `Tunnel` it already returned so its TUN adapter shuts down
+/// cleanly. When `wait` is true (caller does not hold `self.inner`), awaits the aborted handle as well.
+pub(crate) async fn close_starting(h: tokio::task::JoinHandle<crate::supervise::StartOutcome>, wait: bool) {
+    if h.is_finished() || wait {
+        if !h.is_finished() {
+            h.abort();
+        }
+        if let Ok(crate::supervise::StartOutcome::Ready { tunnel: Some(t), .. }) = h.await {
+            Box::pin(t.close()).await;
+        }
+    } else {
+        h.abort();
+    }
+}
+
+/// Aborts or reaps a background native-prepare task, closing any `Tunnel` it already returned.
+/// When `wait` is true (caller does not hold `self.inner`), awaits the aborted handle as well.
+pub(crate) async fn close_preparing(h: tokio::task::JoinHandle<Prepared>, wait: bool) {
+    if h.is_finished() || wait {
+        if !h.is_finished() {
+            h.abort();
+        }
+        if let Ok(Ok((_, _, Some(t)))) = h.await {
+            Box::pin(t.close()).await;
+        }
+    } else {
+        h.abort();
+    }
 }
 
 /// 一台设备的简短说明：`名字(型号 iOS 版本,UDID)`，英文是 `name (model iOS version, UDID)`；读不到名字时只有 UDID
@@ -949,22 +985,10 @@ impl Daemon {
     /// 丢掉整个会话：runner、WDA 客户端、正在后台启动的任务、隧道（先停 HID 媒体流）
     pub(crate) async fn drop_session(&self, g: &mut Inner) {
         if let Some(h) = g.session.starting.take() {
-            if h.is_finished() {
-                if let Ok(crate::supervise::StartOutcome::Ready { tunnel: Some(t), .. }) = h.await {
-                    Box::pin(t.close()).await;
-                }
-            } else {
-                h.abort();
-            }
+            close_starting(h, false).await;
         }
         if let Some(h) = g.session.preparing.take() {
-            if h.is_finished() {
-                if let Ok(Ok((_, _, Some(t)))) = h.await {
-                    Box::pin(t.close()).await;
-                }
-            } else {
-                h.abort();
-            }
+            close_preparing(h, false).await;
         }
         self.clear_wda_session(g);
         close_tunnel_only(g).await;

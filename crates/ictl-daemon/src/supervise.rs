@@ -67,18 +67,19 @@ impl Daemon {
                 self.heartbeat.beat();
                 return true;
             }
-            // Persistent host-directory / permission / I/O error: surface it and do NOT feed the watchdog so a broken
-            // daemon cannot silently stop supervising forever.
+            // Persistent host-directory / permission / I/O error: surface it (rate-limited) and do NOT feed the
+            // watchdog so a broken daemon cannot silently stop supervising forever. Return `true` so a woken loop
+            // waits for the normal 10 s tick rather than retrying every 200 ms.
             Err(e) => {
-                let msg = ictl_l10n::log_trf!(
-                    "获取维护共享锁失败（非升级占用）：{e}",
-                    "Failed to acquire shared maintenance lock (not held by an update): {e}"
-                );
-                tracing::error!("{msg}");
                 if self.maintenance_err_due() {
+                    let msg = ictl_l10n::log_trf!(
+                        "获取维护共享锁失败（非升级占用）：{e}",
+                        "Failed to acquire shared maintenance lock (not held by an update): {e}"
+                    );
+                    tracing::error!("{msg}");
                     self.log.log(&msg);
                 }
-                return false;
+                return true;
             }
         };
         let Ok(mut guard) = self.inner.try_lock() else { return false };
@@ -862,6 +863,7 @@ mod upkeep_tests {
         assert!(err.contains(want_other), "caller got: {err}");
         assert!(!err.contains(want_own), "caller mixed languages: {err}");
 
+        d.log.flush();
         let log = std::fs::read_to_string(dir.join("logs/daemon.log")).unwrap();
         assert!(log.contains(want_own), "daemon log got: {log}");
         assert!(!log.contains(want_other), "daemon log polluted by caller language: {log}");

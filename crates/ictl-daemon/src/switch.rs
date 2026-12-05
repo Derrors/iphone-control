@@ -300,11 +300,10 @@ impl Daemon {
         if !g.persisted.selected_udid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&udid))
             && self.cfg.udid.is_none()
         {
-            let before = g.persisted.selected_udid.replace(udid.clone());
-            if let Err(e) = g.persisted.try_save_async(self.cfg.state_file()).await {
-                g.persisted.selected_udid = before;
-                return Err(not_saved(&e).into());
-            }
+            let mut next = g.persisted.clone();
+            next.selected_udid = Some(udid.clone());
+            next.try_save_async(self.cfg.state_file()).await.map_err(|e| not_saved(&e))?;
+            g.persisted = next;
         }
         // moved on even when it was selected already: the token confirmed is spent
         self.selection_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -350,11 +349,10 @@ impl Daemon {
             )
             .into());
         }
-        let before = g.persisted.selected_udid.take();
-        if let Err(e) = g.persisted.try_save_async(self.cfg.state_file()).await {
-            g.persisted.selected_udid = before;
-            return Err(not_saved(&e).into());
-        }
+        let mut next = g.persisted.clone();
+        next.selected_udid = None;
+        next.try_save_async(self.cfg.state_file()).await.map_err(|e| not_saved(&e))?;
+        g.persisted = next;
         self.log.log(&ictl_l10n::log_trf!(
             "切回自动选设备（来源：{origin}）",
             "Switched to automatic device selection (via {origin})"
@@ -403,14 +401,13 @@ impl Daemon {
         if self.cfg.udid.is_some() {
             return Ok(());
         }
-        let before = g.persisted.selected_udid.replace(udid.to_owned());
-        if before.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(udid)) {
+        if g.persisted.selected_udid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(udid)) {
             return Ok(());
         }
-        if let Err(e) = g.persisted.try_save_async(self.cfg.state_file()).await {
-            g.persisted.selected_udid = before;
-            return Err(not_saved(&e).into());
-        }
+        let mut next = g.persisted.clone();
+        next.selected_udid = Some(udid.to_owned());
+        next.try_save_async(self.cfg.state_file()).await.map_err(|e| not_saved(&e))?;
+        g.persisted = next;
         self.selection_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
@@ -504,14 +501,12 @@ impl Daemon {
         drop(g);
         // 4. without the device lock: work let in may need it to finish
         self.gate.revoke_streams();
-        // aborted, they end at their next await: waited for, so nothing of them is left on the old device
+        // aborted, they end at their next await: waited for, and any completed tunnel is closed cleanly
         if let Some(h) = starting {
-            h.abort();
-            let _ = h.await;
+            crate::core::close_starting(h, true).await;
         }
         if let Some(h) = preparing {
-            h.abort();
-            let _ = h.await;
+            crate::core::close_preparing(h, true).await;
         }
         if let Err(left) = self.gate.drain(DRAIN).await {
             // 5. back: `switch_guard` drops and reopens the gate; the old device, its lease and selection stay as they were

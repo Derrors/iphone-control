@@ -33,7 +33,10 @@ fn resolve_package_fleet_plan<'a>(
     current: &'a str,
 ) -> (&'a str, bool, bool) {
     match result {
-        Ok(PackageOutcome { upgraded: true, restarted }) => (latest, true, *restarted),
+        Ok(PackageOutcome { upgraded: true, restarted: true }) => (latest, true, true),
+        // Leave `update-fleet.json` in `Phase::Package` when the default daemon did not confirm restart so a subsequent
+        // `update recover` still restarts and verifies it (`fleet::recover_with` checks `Phase::Package`).
+        Ok(PackageOutcome { upgraded: true, restarted: false }) => (latest, false, false),
         Ok(PackageOutcome { upgraded: false, .. }) | Err(_) => (current, false, true),
     }
 }
@@ -580,7 +583,7 @@ esac
         );
         assert_eq!(
             resolve_package_fleet_plan(&Ok(PackageOutcome { upgraded: true, restarted: false }), "0.4.0", "0.3.8"),
-            ("0.4.0", true, false)
+            ("0.4.0", false, false)
         );
         // Package manager reported nothing upgraded: do NOT mark fleet Committed or require daemons on `latest`.
         assert_eq!(

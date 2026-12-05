@@ -154,7 +154,7 @@ Part 2 checks that a change doesn't break what already works; this part shows th
 
 - Keep them focused; describe what changed and why.
 - The tests above pass and are reported in the template ([Required tests](#required-tests)). Bug fixes and features without real-device results are not merged.
-- Required CI checks (`rust`, `msrv`, `secrets`, `packages`, `audit`, `changes`) must pass: format, clippy with `-D warnings`, unit tests, headless Chrome viewer smoke tests and terminal-menu PTY tests on Linux, the MSRV check, gitleaks, dependency security audit (`cargo audit`), and package checks (`.deb`, `install.sh`, the Homebrew formula). The `macos` check (clippy, tests, and `x86_64-apple-darwin` check) is reported on PRs as a non-blocking check so GitHub macOS runner queues don't block merges; if it fails, check whether the failure is real before merging code changes.
+- Required CI checks (`rust`, `msrv`, `secrets`, `packages`) must pass: format, clippy with `-D warnings`, unit tests, headless Chrome viewer smoke tests and terminal-menu PTY tests on Linux, the MSRV check, gitleaks, and package checks (`.deb`, `install.sh`, the Homebrew formula). PRs also run `audit` (`cargo audit` dependency advisory check); `macos` (clippy, tests, and `x86_64-apple-darwin` check) is reported on PRs as a non-blocking check so GitHub macOS runner queues don't block merges; if it fails, check whether the failure is real before merging code changes.
 - User-visible changes get a line in [CHANGELOG.md](CHANGELOG.md) and [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md) under *Unreleased* (a Chinese line is welcome but optional for outside contributors; maintainers add it before release). See [Changelog entries](#changelog-entries).
 
 ### Changelog entries

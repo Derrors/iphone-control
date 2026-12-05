@@ -18,13 +18,13 @@
 | `iphone-control daemon` | 常驻，作为用户服务运行（macOS 为 launchd，Linux 为 systemd 用户服务；由 `install.sh`、`service install`、`brew services` 或 `.deb` 装好），也可前台运行 | 唯一与设备通信的进程。维护设备状态机，独占隧道与设备会话，提供本地控制接口 |
 | `iphone-control mcp` | 每个 agent 会话一个 | MCP stdio 服务，将工具调用转为守护进程请求；`--url` 时转为把 stdio 桥接到另一台机器控制台的 `/mcp`（`mcp_bridge.rs`，遇 HTTP 404 会话过期自动单飞重建会话并重放） |
 | `iphone-control viewer` | 显式开启，可装为独立后台服务（`service viewer install`） | 基于 `ictl-viewer`（`hyper` HTTP/1.1）的控制台网页、`/api/events` SSE 实时状态推送与同端口 HTTP MCP（`/mcp`，6 小时会话保活）；强制令牌登录，`--lan` 时按首字节分流 HTTPS 并动态刷新本机网卡 IPv4；负责经 `ictl-video` 提供实时画面编码/共享转码与内建 AI 任务编排 |
-| `iphone-control task run` | 每个外部 AI 任务一个 | 开任务、以连接持有租约、在独立进程组里运行命令（`task.rs`、`procgroup.rs`）；`--url` 时经远端控制台执行（`remote.rs`） |
+| `iphone-control task run` | 每个外部 AI 任务一个 | 开任务、以连接持有租约、在独立进程组里运行命令（`apps/iphone-control/src/task.rs` 复用 `ictl-viewer/src/procgroup.rs`）；`--url` 时经远端控制台执行（`remote.rs`） |
 | `usbmuxd` | 系统服务（Linux 发行版包由 udev 拉起，macOS 内置）；守护进程不启停它 | GPL-3.0 独立进程，不链接；提供 USB 设备列表、`Listen` 热插拔事件流与端口复用 |
 | `iphone-control`（无子命令）、`setup`、`service`、`doctor`、`sign` 等 | 一次性 | 首次运行引导（`guide.rs`）、服务管理与运维命令。除 `completions` 外启动时自动加载 `~/.config/iphone-control/env`（已有环境变量优先） |
 
 ### 多实例
 
-一台设备一个守护进程（[D19](decisions.md#d19一台主机同时控制多台设备每台设备一个守护进程多实例2026-11-29)、[multi-instance-plan.md](dev/multi-instance-plan.md)）。命令行、服务、MCP 在读设置之前按 `--instance`/`IPHONE_CONTROL_INSTANCE` 找到实例（共享路径与配置类型在 `ictl-protocol::instance`，登记与解析由 `ictl-daemon/src/instance.rs` 配合 TTL/mtime 缓存 `RegistryCache` 完成），命名实例的 socket、数据目录、设备、端口、ID 只取自登记。共用的东西在数据根（默认实例的数据目录）：账号目录（账号锁、凭据代次，`ictl-sign/src/account.rs`）、密码和停用记录、设备租约（`lease.rs`）、后台 WDA 的接管记录（`adopt.rs`）、控制台令牌和证书包。设备的租约由巡检拿（`claim.rs`）；不持设备锁做事的拿准入凭据（`admission.rs`），`select` 换台经 RAII `SwitchGuard` 按 `switch.rs` 的 8 步走；每日会话检查由领导实例做（`supervise/session.rs`）；有命名实例时升级经 `crates/ictl-update`（`fleet.rs`）一起处理所有实例，且严格校验每个服务的停止与拉起结果。控制台 `/api/daemon` 与 `/api/devices` 通过类型化 DTO（`DaemonSnapshot`）向页面暴露 `claimed_by`、`elsewhere`、`no_auto` 与 `no_switch`，多实例下自动标注占用实例并禁用冲突切换。
+一台设备一个守护进程（[D19](decisions.md#d19一台主机同时控制多台设备每台设备一个守护进程多实例2026-11-29)、[multi-instance-plan.md](dev/multi-instance-plan.md)）。命令行、服务、MCP 在读设置之前按 `--instance`/`IPHONE_CONTROL_INSTANCE` 找到实例（登记、解析与共享路径统一在 `ictl-protocol::instance`，守护进程侧通过 `ictl-daemon/src/core.rs` 中的 racy-mtime 缓存 `RegistryCache` 避免热路径重复扫盘），命名实例的 socket、数据目录、设备、端口、ID 只取自登记。共用的东西在数据根（默认实例的数据目录）：账号目录（账号锁、凭据代次，`ictl-sign/src/account.rs`）、密码和停用记录、设备租约（`lease.rs`）、后台 WDA 的接管记录（`adopt.rs`）、控制台令牌和证书包。设备的租约由巡检拿（`claim.rs`）；不持设备锁做事的拿准入凭据（`admission.rs`），`select` 换台经 RAII `SwitchGuard` 按 `switch.rs` 的 8 步走；每日会话检查由领导实例做（`supervise/session.rs`）；有命名实例时升级经 `crates/ictl-update`（`fleet.rs`）一起处理所有实例，且严格校验每个服务的停止与拉起结果。控制台 `/api/daemon` 与 `/api/devices` 通过类型化 DTO（`DaemonSnapshot`）向页面暴露 `claimed_by`、`elsewhere`、`no_auto` 与 `no_switch`，多实例下自动标注占用实例并禁用冲突切换。
 
 ### 本地控制接口与网络边界
 
@@ -59,19 +59,19 @@
 
 任务由守护进程集中管理（`tasks/`，完整设计见 [task-control.md](task-control.md)、[D17](decisions.md#d17任务和租约放进守护进程2026-11-12)）：
 
-- **租约与准入**：`task_open` 的连接即租约，客户端意外断连立即转 `abandoned`；守护进程优雅停机时先关闭活动任务并落盘为 `interrupted`，避免重启/升级误记为 `abandoned`。`Daemon::handle` 在排队拿锁前先过 `Tasks::admit`，拿锁后再由 `Tasks::still` 二次核对。任务绑定创建时的设备 UDID；非 `Running` 时任务动作挂起等待，其余客户端只读（人接管期间可操作，交还后要求 Agent 重新观察）；限定 App（`apps`）越界时与 `iphone_confirm` 复用同一套人工确认机制。
+- **租约与准入**：`task_open` 的连接即租约，客户端意外断连立即转 `abandoned`；守护进程优雅停机时，`task_stream` 收到 `shutdown` 信号直接退出而不调用 `task.abandon()`（避免误记为 `abandoned`），未结束的任务由下次守护进程启动恢复（`tasks/store.rs:restore`）补写 `done` 并标为 `interrupted`。`Daemon::handle` 在排队拿锁前先过 `Tasks::admit`，拿锁后再由 `Tasks::still` 二次核对。任务绑定创建时的设备 UDID；非 `Running` 时任务动作挂起等待，其余客户端只读（人接管期间可操作，交还后要求 Agent 重新观察）；限定 App（`apps`）越界时与 `iphone_confirm` 复用同一套人工确认机制。
 - **内建 Runner 与落盘**：控制台 `ictl-viewer/src/agent.rs` 在独立进程组（`procgroup.rs`）中拉起本地 Claude Code（`--tools ""`、`--strict-mcp-config`）或 Codex（只读沙箱，`default_tools_approval_mode="approve"`，由 `iphone_confirm` 把关）并注入 `IPHONE_CONTROL_TASK_TOKEN`；停止任务时等待整个进程组退出并限时排空 stderr（行长上限 1 MiB）。事件追加落盘到 `tasks/<id>.jsonl`（最多 50 个任务，单任务上限 16,384 条或 16 MiB，满额后仍保底写首条 `task` 与终态 `done`）；重放采用「持锁拍快照 + 放锁 `spawn_blocking` 读精确前缀」，不阻塞主循环。
 
 ### 并发模型与锁隔离
 
-主循环全部运行在单线程 `tokio::task::LocalSet` 中（详见 `crates/ictl-daemon/src/core.rs` 顶注；`plume_core` 签名、图像缩放编码、锁屏密码文件读取、TLS/令牌加载等阻塞 I/O 与计算均已放入 `spawn_blocking`，事件日志 `EventLog` 采用内存环形缓冲 + 后台异步文件写入线程，避免慢磁盘阻塞主循环）。内部可变状态在 `core/state.rs` 按领域拆分为 `DeviceSlot`、`SessionState`、`ObservationState`、`UpkeepState` 与 `InstanceRuntime`，配合严格锁顺序与 `SwitchGuard` RAII 保证状态切换与取消安全。2026-11 评估过迁移多线程 runtime，但 rustc 对跨 `await` 泛型高阶生命周期的 `Send` 推断存在局限，会连带波及 `ictl-ax` / `ictl-device`，且实测单线程并未拖慢实时视频转发，因此保持单线程 `LocalSet` 并通过精细车道隔离保证低延迟：
+主循环全部运行在单线程 `tokio::task::LocalSet` 中（详见 `crates/ictl-daemon/src/core.rs` 顶注；`plume_core` 签名、图像缩放编码、锁屏密码文件读取、TLS/令牌加载等阻塞 I/O 与计算均已放入 `spawn_blocking`，事件日志 `EventLog` 采用内存环形缓冲 + 后台异步文件写入线程，避免慢磁盘阻塞主循环）。内部可变状态 `Inner`（`crates/ictl-daemon/src/core.rs`）按领域拆分为 `Persisted`、`PerDevice`、`ConnectionState`、`SessionState`、`ReadCaches` 与 `UpkeepState`（子模块为 `core/{dispatch,persist,unlock}.rs`），配合严格锁顺序与 `SwitchGuard` RAII 保证状态切换与取消安全。2026-11 评估过迁移多线程 runtime，但 rustc 对跨 `await` 泛型高阶生命周期的 `Send` 推断存在局限，会连带波及 `ictl-ax` / `ictl-device`，且实测单线程并未拖慢实时视频转发，因此保持单线程 `LocalSet` 并通过精细车道隔离保证低延迟：
 
 | 请求 / 任务类型（`core/dispatch.rs`） | 锁策略 | 保护与兜底机制 |
 |---|---|---|
 | `status`、`devices` 快照读取 | **无锁**（读取 `watch` 通道快照） | 长操作期间秒级响应 |
 | 屏幕视频流（`ScreenStream` / `MjpegStream`）、任务事件流 | **不持设备锁** | 画面转发与事件回放不受慢操作阻塞 |
 | `iphone_web_targets`、`iphone_web_eval` | **独立 Web Inspector 锁** | 慢网页 JS 不挡点击与截图 |
-| `iphone_install_app`、卸载、崩溃报告（`Lane::Apart`） | **不持设备锁**（安装间在 `Device::install` 互斥） | 耗时的 lockdown/AFC 传输不挡界面读写 |
+| `iphone_install_app`、卸载、崩溃报告（`Lane::Apart`） | **不持设备锁**（通过 `Derrors/idevice` 唯一 `PublicStaging` 文件名支持并发安装，无全局互斥锁） | 耗时的 lockdown/AFC 传输不挡界面读写 |
 | `doctor`（`Lane::Doctor`） | **先无锁查本机，再持设备锁查手机** | usbmuxd / Apple ID / ffmpeg 检查不占设备锁 |
 | WDA 启动/原生准备、7 天重签、Apple ID 会话检查 | **后台异步 / 三段式**（持锁取参 → 无锁耗时 → 持锁回写） | 启动与重签期间 HID 后备与只读查询仍可用 |
 | 10 秒定期巡检 | **`try_lock`** | 设备正忙直接跳过本轮，不排队抢锁 |
@@ -100,7 +100,7 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 
 以下每条均来自真实设备长期运行经验：
 
-- **毫秒级热插拔、Wi-Fi 发现与容错**：守护进程后台维护一条 `usbmuxd` `Listen` 长连接（`ictl-device/watch.rs` + `ictl-daemon/watch.rs`），收到 USB 接入/断开事件立即唤醒巡检（`Daemon::wake`），发现延迟从最多 10 秒降至毫秒级；用上限 1024 的有界集合滤除噪音，断连按 1s → 30s 指数退避（稳定存活满 10 秒重置）静默重连，停机时立即取消并释放 socket。Linux 上还为每个守护进程独立运行 Bonjour Wi-Fi 发现实例（`ictl-device/discovery.rs`），使用 RFC 8305 Happy Eyeballs（250ms 交错双栈拨号），等待首个 Marco/Polo 心跳成功后再暴露端点，并按 `LostReason` 区分 `SleepyTime` 快速重试与异常退避。同时保留 10 秒定时巡检兜底；列设备连续 3 轮失败才判离线。`doctor` 另核对 sysfs（Linux）或 IORegistry（macOS）的 Apple USB 设备（`05ac`），区分「线没接好」与「usbmuxd 异常」。
+- **毫秒级热插拔、Wi-Fi 发现与容错**：守护进程后台维护一条 `usbmuxd` `Listen` 长连接（`ictl-device/watch.rs` + `ictl-daemon/watch.rs`），收到 USB 接入/断开事件立即唤醒巡检（`Daemon::wake`），发现延迟从最多 10 秒降至毫秒级；用上限 1024 的有界集合滤除噪音，断连按 1s → 30s 指数退避（稳定存活满 10 秒重置）静默重连，停机时立即取消并释放 socket。Linux 上还为每个守护进程独立运行 Bonjour Wi-Fi 发现实例（`ictl-device/discovery.rs`），使用 RFC 8305 Happy Eyeballs（1.2 秒交错双栈拨号，快失败如 `ECONNREFUSED` 立即切下一候选，最多 4 并发），等待首个 Marco/Polo 心跳成功后再暴露端点；断连统一按 2s → 30s 指数退避并在收到新 mDNS 广播时立刻唤醒，同时通过 `LostReason` 做结构化诊断并在 `IdentityFailed` 时重读配对记录并清除旧可达状态。同时保留 10 秒定时巡检兜底；列设备连续 3 轮失败才判离线。`doctor` 另核对 sysfs（Linux）或 IORegistry（macOS）的 Apple USB 设备（`05ac`），区分「线没接好」与「usbmuxd 异常」。
 - **用户态隧道（无 root）**：基于 CoreDeviceProxy + `Derrors/jktcp`（`v0.1.8-1`，滑动窗口 + RFC 7323 Window Scale + 动态 RTT/RTO + 快速重传 + 取消安全排空）用户态 TCP 栈，不创建 TUN 网卡。重启后首次解锁（BFU）前建隧道报 `PasswordProtected` → `NeedsUnlock`（每 20 秒重试）。WDA 掉线或 usbmuxd 重启时一并丢弃旧隧道，避免复用失效句柄白白退避。
 - **HID 会话与残留清理**：HID 会话归 `Tunnel` 所有，默认空闲 120 秒关闭（可通过 `IPHONE_CONTROL_HID_IDLE_SECS` 调整），重开约 0.5 秒。关闭时必须先停媒体流再断隧道，否则手机灵动岛常驻「正在被查看」且不自动锁屏。若上次守护进程异常退出遗留 `hid-open/<UDID>` 标记，新进程就绪后自动开关一次 HID 清理手机状态（`hidmark.rs`）。
 - **开发者镜像（DDI）**：每次就绪前先 `installed_ddi()`（已挂载约 1 秒），未挂载再执行个性化 + TSS 挂载；iOS 17–18 经 lockdown `mobile_image_mounter` 挂经典个性化镜像（`ddi/personalized/`）。默认缓存连续 3 次**挂载**失败才清缓存重下（隧道失败不计入）；设了 `ICTL_DDI_DIR` 则不下载也不删除用户目录。
@@ -127,12 +127,12 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 | `ictl-sign` | Apple ID 登录（含 2FA）、会话与账号锁（`account.rs`）、设备注册、App ID 与描述文件、`.app`/`.ipa` 签名（含 `.xctest` 修复）、签后自检、Anisette / 苹果服务瞬断分类与退避重试（基于 `vendor/` 下的 `plume_core`/`plume_store`/`omnisette`/`apple-codesign`） | `ictl-fs`、`ictl-l10n` |
 | `ictl-unlock` | 锁屏密码键盘定位、逐位输入核对、第 2 位前原子落盘这台设备的停用记录（`disable.rs`：按设备、加锁、旧版标记迁移与双写影子），纯 `Screen` trait 抽象（不依赖 `ictl-wda`，由 `ictl-wda` 与 `ictl-daemon` 分别实现） | `ictl-fs`、`ictl-l10n`、`ictl-ui` |
 | `ictl-mcp` | MCP 服务（18 核心 + 6 可选开发者工具 + 任务内 `iphone_confirm`，支持 `then` 回读），同时提供 stdio 与给控制台复用的 Streamable HTTP（`http_service`，6 小时会话保活）；完全不依赖设备与守护进程 crate | `ictl-l10n`、`ictl-protocol` |
-| `ictl-video` | 控制台实时视频管线：`HevcHub`（按 `(UDID, low)` 共享单路 HEVC → H.264 转码 + GPU 解码 + GOP 回放）、`MjpegHub`（单路去重）、原生 macOS VideoToolbox（`vt/`）、ffmpeg 探测与 `video-encoder.json` 驱动键缓存（`ffmpeg.rs`）、`sps.rs` 零重排改写、`flv.rs`、`flow.rs` 拥塞流控 | `ictl-fs`、`ictl-l10n`、`ictl-protocol` |
+| `ictl-video` | 控制台实时视频管线：`HevcHub`（按 `(UDID, low)` 共享单路 HEVC → H.264 转码 + GPU 解码 + GOP 回放）、`MjpegHub`（单路去重）、原生 macOS VideoToolbox（`vt/`）、ffmpeg 探测与 `video-encoder.json` 驱动键缓存（`ffmpeg.rs`）、`sps.rs` 零重排改写、`flv.rs`、`Flow` / `Acks` 拥塞流控（`lib.rs`） | `ictl-fs`、`ictl-l10n`、`ictl-protocol` |
 | `ictl-update` | 签名自更新（Ed25519 校验、事务日志替换、60 秒健康回退）、多实例协同升级（`fleet.rs`）、Homebrew / `.deb` 托管渠道分发与服务严格重校验 | `ictl-fs`、`ictl-l10n`、`ictl-protocol` |
 | `ictl-device` | usbmuxd 枚举与 `Listen` 热插拔流（`watch.rs`）、Linux Bonjour Wi-Fi 发现与 Happy Eyeballs 心跳保活（`discovery.rs`）、配对与固定公钥 TLS、lockdown、CoreDeviceProxy 隧道（`Derrors/idevice v0.1.68-2` + `Derrors/jktcp v0.1.8-1`）、DDI、HID 与按键、截图、HEVC 媒体流（`media.rs`）、App 管理、`os_trace_relay` 日志、崩溃报告、型号表 | `ictl-ax`、`ictl-l10n`、`ictl-protocol`、`ictl-ui`、`ictl-webinspector` |
 | `ictl-wda` | 后台 WDA 启动/接管（USB 回环 / Wi-Fi 隧道）与密码框识别、WDA HTTP 客户端（区分写前/写后失败防误重放、`DeferredRestore` 懒恢复）、XML `/source` 解析为 `ictl_ui::Tree`、WDA 侧 `ictl_unlock::Screen` 实现（`unlock.rs`） | `ictl-device`、`ictl-l10n`、`ictl-ui`、`ictl-unlock` |
 | `ictl-viewer` | 控制台服务端与前端（`hyper` HTTP/1.1、`head`/`io`/`routes`/`api`/`actions`/`stream`/`pipe`/`auth`/`lan`/`tls`/`mcp`/`peer`/`events`/`agent`/`procgroup`、`web/` 由 `build.rs` 构建期拼装）；提供 `/api/events` SSE 推送、动态 LAN IP 刷新、后台编码器预热与多实例设备视图 | `ictl-fs`、`ictl-l10n`、`ictl-mcp`、`ictl-protocol`、`ictl-update`、`ictl-video` |
-| `ictl-daemon` | 常驻守护进程核心：`core/{state,persist,dispatch}`、`supervise/{native,wda,resign,session}`、`watch`、`watchdog`、`instance`（`RegistryCache`）、`lease`、`claim`、`admission`、`switch`（`SwitchGuard`）、`adopt`、`eventlog`（异步写盘）、`imaging`（流式 PNG + 整数盒滤）、`tools/{observe,feed_settle,input/*,keys,launch,scroll,native/*}`、`tasks/{task,scope,store}`、`screen`、`mjpeg`、`hidmark`、`devtools`、`web`、`devices`、`doctor`、`notify` | `ictl-ax`、`ictl-device`、`ictl-fs`、`ictl-l10n`、`ictl-protocol`、`ictl-sign`、`ictl-ui`、`ictl-unlock`、`ictl-wda`、`ictl-webinspector` |
+| `ictl-daemon` | 常驻守护进程核心：`core.rs`（`Inner` 6 个领域结构体 + `RegistryCache`）与 `core/{dispatch,persist,unlock}`、`supervise/{native,wda,resign,session}`、`watch`、`watchdog`、`lease`、`claim`、`admission`、`switch`（`SwitchGuard`）、`adopt`、`eventlog`（异步写盘）、`imaging`（流式 PNG + 整数盒滤）、`tools/{observe,feed_settle,input/*,keys,launch,scroll,native/*}`、`tasks/{task,scope,store}`、`screen`、`mjpeg`、`hidmark`、`devtools`、`web`、`devices`、`doctor`、`notify` | `ictl-ax`、`ictl-device`、`ictl-fs`、`ictl-l10n`、`ictl-protocol`、`ictl-sign`、`ictl-ui`、`ictl-unlock`、`ictl-wda`、`ictl-webinspector` |
 | `apps/iphone-control` | 单一可执行 CLI 入口：`guide`、`setup`、`service`、`daemon`、`mcp` / `mcp_bridge`、`status`、`doctor`、`account`、`bridge`、`task` / `remote`、`instance`、`viewer`、`update`、`completions` 及可选 `debug-cmds` 特性（仅 `debug-cmds` 启用 `ictl-ax` / `ictl-wda`） | `ictl-daemon`、`ictl-device`、`ictl-l10n`、`ictl-mcp`、`ictl-protocol`、`ictl-sign`、`ictl-update`、`ictl-viewer`（可选 `ictl-ax`、`ictl-wda`） |
 
 ## 5. 截图与坐标

@@ -13,6 +13,9 @@ members = [
     "crates/ictl-unlock",
     "crates/ictl-daemon",
     "crates/ictl-mcp",
+    "crates/ictl-video",
+    "crates/ictl-update",
+    "crates/ictl-viewer",
     "apps/iphone-control",
 ]
 # vendor/ 下是 Impactor 的组件（MPL-2.0 / MIT），作为路径依赖使用，但不算本 workspace 成员：
@@ -98,6 +101,12 @@ zip = { version = "=9.8.2", default-features = false, features = ["deflate"] }
 regex = "=1.13.2"
 libc = "=0.2.191"
 sha2 = "=0.11.3"
+semver = "=1.0.28"
+tempfile = "=3.27.0"
+chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
+flate2 = "=1.1.11"
+ring = "=0.17.14"
+tar = { version = "=0.4.46", default-features = false }
 
 # vendored Impactor 组件（见 THIRD_PARTY.md）
 plume_core = { path = "vendor/plume_core" }
@@ -116,6 +125,9 @@ ictl-sign = { path = "crates/ictl-sign" }
 ictl-unlock = { path = "crates/ictl-unlock" }
 ictl-daemon = { path = "crates/ictl-daemon" }
 ictl-mcp = { path = "crates/ictl-mcp" }
+ictl-video = { path = "crates/ictl-video" }
+ictl-update = { path = "crates/ictl-update" }
+ictl-viewer = { path = "crates/ictl-viewer" }
 
 # Impactor 给 apple-codesign 0.29.0 打的权限补丁（0o755）。作为 git 依赖引用 Impactor 时
 # 它自己的 [patch] 不生效，所以这里 vendor 打过补丁的副本（docs/decisions.md D6）。

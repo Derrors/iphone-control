@@ -5,42 +5,35 @@
 //! setup、login、passcode 需要交互，直接在本进程里做。除静态补全外，命令启动时先读 ~/.config/iphone-control/env（[`envfile`]）。
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use account::{login, passcode, read_line, read_secret};
 use anyhow::bail;
-use bridge::{HEAD_TIMEOUT, MAX_HEAD, wda_bridge};
+use bridge::wda_bridge;
 use clap::{Parser, Subcommand};
-use client::{print_text, snapshot};
+use client::print_text;
 use ictl_daemon::config::env as env_nonempty;
 use ictl_daemon::protocol::{self, Request};
+use ictl_update::{self as update, envfile, report_daemon, schedule, service, shell_quote};
+use ictl_viewer::{self as viewer, agent, procgroup};
 use service_cmd::service_cmd;
 use setup::{device_setup, wait_until};
 use status::{notify_test, status};
 use viewer_cmd::{ViewerAt, viewer_token};
 
 mod account;
-mod agent;
 mod bridge;
 mod client;
 mod completions;
 #[cfg(feature = "debug-cmds")]
 mod debug;
-mod envfile;
 mod guide;
 mod instance_cmd;
 mod mcp_bridge;
-mod procgroup;
 mod remote;
-mod schedule;
-mod service;
 mod service_cmd;
 mod setup;
 mod status;
 mod task;
-mod update;
-mod video;
-mod viewer;
 mod viewer_cmd;
 
 #[derive(Parser)]
@@ -546,7 +539,13 @@ async fn run(named: Option<String>) -> anyhow::Result<()> {
                     // the tokens are every instance's
                     viewer_token(&ictl_daemon::Config::from_env(&cli.data_dir).root, &at, action, new)
                 }
-                None => viewer::run(&cli.socket, &cli.data_dir, port, lan, &lan_hosts, &tls, mcp).await,
+                None => {
+                    let signed_in: viewer::SignedInCheck = std::sync::Arc::new(|dir| {
+                        let account = client::account_dir(dir);
+                        Box::pin(async move { account.selected_email().await.is_ok() })
+                    });
+                    viewer::run(&cli.socket, &cli.data_dir, port, lan, &lan_hosts, &tls, mcp, signed_in).await
+                }
             }
         }
         Command::Task { url, ca, action } => task::run(&cli.socket, url, ca, action).await,
@@ -554,14 +553,6 @@ async fn run(named: Option<String>) -> anyhow::Result<()> {
         Command::Debug(args) => debug::run(env_nonempty(ictl_daemon::protocol::env::UDID).as_deref(), args).await,
         Command::NotifyTest { event } => notify_test(&cli.socket, &cli.data_dir, event.as_deref()).await,
     }
-}
-
-async fn report_daemon(report: &mut update::Report, socket: &Path) {
-    report.daemon_version = tokio::time::timeout(Duration::from_secs(1), snapshot(socket))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .and_then(|s| s.version);
 }
 
 async fn update_command(action: UpdateAction, socket: &Path) -> anyhow::Result<()> {
@@ -630,14 +621,6 @@ fn mcp_command(exe: &Path, socket: &Path, named: Option<&str>) -> String {
         shell_quote(&exe.to_string_lossy()),
         shell_quote(&socket.to_string_lossy())
     )
-}
-
-fn shell_quote(s: &str) -> String {
-    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+=:@%".contains(c)) {
-        s.to_owned()
-    } else {
-        format!("'{}'", s.replace('\'', r"'\''"))
-    }
 }
 
 #[cfg(test)]

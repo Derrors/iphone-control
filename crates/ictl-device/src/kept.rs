@@ -32,17 +32,21 @@ pub(crate) struct Kept {
     springboard: Option<Held<SpringBoardServicesClient>>,
 }
 
-struct Held<C> {
-    client: C,
-    used: Instant,
+pub(crate) struct Held<C> {
+    pub(crate) client: C,
+    pub(crate) used: Instant,
 }
 
 impl<C> Held<C> {
-    fn fresh(&self) -> bool {
+    pub(crate) fn new(client: C) -> Self {
+        Self { client, used: Instant::now() }
+    }
+
+    pub(crate) fn fresh(&self) -> bool {
         self.fresh_at(Instant::now())
     }
 
-    fn fresh_at(&self, now: Instant) -> bool {
+    pub(crate) fn fresh_at(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.used) < KEEP_FOR
     }
 }

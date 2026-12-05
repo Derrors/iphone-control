@@ -493,12 +493,31 @@ pub struct Daemon {
     pub(crate) task_opening: std::sync::atomic::AtomicUsize,
     /// Counts the selections written since the start ([`InstanceIdentity::selection_generation`])
     pub(crate) selection_generation: std::sync::atomic::AtomicU64,
+    /// Owned Wi-Fi Bonjour discovery and heartbeat supervisor (started lazily when any Wi-Fi device is enrolled).
+    pub(crate) discovery: std::sync::Mutex<Option<ictl_device::discovery::Discovery>>,
     /// Unit-test stand-in for host lockdown pairing records (see `switch::has_pairing_record`)
     #[cfg(test)]
     pub(crate) test_paired_udids: std::sync::Mutex<Vec<String>>,
 }
 
 impl Daemon {
+    /// Returns a cloned handle to this daemon's owned Wi-Fi discovery supervisor, if running.
+    pub(crate) fn discovery(&self) -> Option<ictl_device::discovery::Discovery> {
+        self.discovery.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Lists usbmuxd endpoints merged with any Wi-Fi phones kept alive by this daemon's own discovery.
+    pub(crate) async fn list_endpoints(&self) -> ictl_device::Result<Vec<Endpoint>> {
+        let discovery = self.discovery();
+        ictl_device::list_endpoints_with(discovery.as_ref()).await
+    }
+
+    /// Creates a [`Device`] handle for `ep`, carrying any cached Wi-Fi pairing record from this daemon's discovery.
+    pub(crate) fn device_from_endpoint(&self, ep: &Endpoint) -> Device {
+        let discovery = self.discovery();
+        Device::from_endpoint_with(ep, discovery.as_ref())
+    }
+
     /// Whether an action was done in the last `within`, or one waits for the device lock: slow background requests
     /// to WDA wait for a quiet moment ([`ictl_protocol::BACKGROUND`], the screen size in `sample_display`)
     pub(crate) fn acting_now(&self, within: Duration) -> bool {
@@ -768,6 +787,7 @@ impl Daemon {
             forwards: Arc::default(),
             task_opening: std::sync::atomic::AtomicUsize::new(0),
             selection_generation: std::sync::atomic::AtomicU64::new(0),
+            discovery: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_paired_udids: std::sync::Mutex::new(Vec::new()),
         })

@@ -81,7 +81,7 @@ impl Daemon {
         let mut g = lock_or_gone(&self.inner, gone).await?;
         // unit tests set the devices themselves: a host's usbmuxd (macOS has one) would list none
         #[cfg(not(test))]
-        if let Ok(d) = ictl_device::list_endpoints().await {
+        if let Ok(d) = self.list_endpoints().await {
             self.note_connected(&mut g, d).await;
         }
         let origin = select_origin(source, peer);
@@ -468,7 +468,7 @@ impl Daemon {
         }
         // Physical detach/replug can occur while the round waits without Inner.
         #[cfg(not(test))]
-        self.note_connected(&mut g, ictl_device::list_endpoints().await.ok()?).await;
+        self.note_connected(&mut g, self.list_endpoints().await.ok()?).await;
         if !g.connected.contains(target) {
             self.wake.notify_one();
             return None;

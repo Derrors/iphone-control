@@ -9,7 +9,7 @@
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use idevice::{
     ReadWrite, RsdService,
@@ -22,6 +22,7 @@ use idevice::{
 };
 
 use crate::Result;
+use crate::kept::Held;
 
 const SERVICE: &str = "com.apple.coredevice.pasteboardservice";
 
@@ -98,24 +99,6 @@ fn source_metadata() -> PasteboardSourceMetadata {
     }
 }
 
-/// Close kept pasteboard RemoteXPC connections after this much idle time (matches `kept::KEEP_FOR`).
-const PASTEBOARD_IDLE: Duration = crate::kept::KEEP_FOR;
-
-struct HeldConn<C> {
-    conn: C,
-    used: Instant,
-}
-
-impl<C> HeldConn<C> {
-    fn new(conn: C) -> Self {
-        Self { conn, used: Instant::now() }
-    }
-
-    fn fresh_at(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.used) < PASTEBOARD_IDLE
-    }
-}
-
 /// Separate kept reader and writer connections for `com.apple.coredevice.pasteboardservice`.
 /// Keeping read and write on distinct connections avoids `PULL_REPLY`/`SET_REPLY` collisions while
 /// eliminating up to 5 RemoteXPC handshakes per paste + restore cycle.
@@ -126,12 +109,12 @@ impl<C> HeldConn<C> {
 /// unread reply that would desync the next call.
 #[derive(Default)]
 pub(crate) struct PasteboardPool {
-    reader: Option<HeldConn<PasteboardServiceClient<Box<dyn ReadWrite>>>>,
-    writer: Option<HeldConn<PasteboardServiceClient<Box<dyn ReadWrite>>>>,
+    reader: Option<Held<PasteboardServiceClient<Box<dyn ReadWrite>>>>,
+    writer: Option<Held<PasteboardServiceClient<Box<dyn ReadWrite>>>>,
 }
 
 impl PasteboardPool {
-    /// Closes kept connections that have been idle for [`PASTEBOARD_IDLE`].
+    /// Closes kept connections that have been idle for `kept::KEEP_FOR`.
     pub(crate) fn drop_idle(&mut self) {
         let now = Instant::now();
         if self.reader.as_ref().is_some_and(|h| !h.fresh_at(now)) {
@@ -145,12 +128,10 @@ impl PasteboardPool {
     /// 读通用剪贴板。`matchSource`：数据是不是直接带着由放进去的 App 决定，不让手机现取每一项
     /// （`allResolved` 遇到别的 App 承诺的大数据可能要等很久）
     pub(crate) async fn read(&mut self, adapter: &mut AdapterHandle, handshake: &mut RsdHandshake) -> Result<Contents> {
-        if let Some(HeldConn { mut conn, used }) = self.reader.take()
-            && Instant::now().saturating_duration_since(used) < PASTEBOARD_IDLE
-        {
-            match conn.get_with_policy(GENERAL_PASTEBOARD, DataInclusionPolicy::MatchSource).await {
+        if let Some(mut h) = self.reader.take().filter(Held::fresh) {
+            match h.client.get_with_policy(GENERAL_PASTEBOARD, DataInclusionPolicy::MatchSource).await {
                 Ok(s) => {
-                    self.reader = Some(HeldConn::new(conn));
+                    self.reader = Some(Held::new(h.client));
                     return Ok(Contents::from_snapshot(&s));
                 }
                 Err(e) => {
@@ -161,7 +142,7 @@ impl PasteboardPool {
         let mut c: PasteboardServiceClient<Box<dyn ReadWrite>> =
             PasteboardServiceClient::connect_rsd(adapter, handshake).await?;
         let s = c.get_with_policy(GENERAL_PASTEBOARD, DataInclusionPolicy::MatchSource).await?;
-        self.reader = Some(HeldConn::new(c));
+        self.reader = Some(Held::new(c));
         Ok(Contents::from_snapshot(&s))
     }
 
@@ -173,12 +154,10 @@ impl PasteboardPool {
         items: &[Item],
     ) -> Result<()> {
         let meta = source_metadata();
-        if let Some(HeldConn { mut conn, used }) = self.writer.take()
-            && Instant::now().saturating_duration_since(used) < PASTEBOARD_IDLE
-        {
-            match conn.set_items(GENERAL_PASTEBOARD, items, Some(&meta)).await {
+        if let Some(mut h) = self.writer.take().filter(Held::fresh) {
+            match h.client.set_items(GENERAL_PASTEBOARD, items, Some(&meta)).await {
                 Ok(()) => {
-                    self.writer = Some(HeldConn::new(conn));
+                    self.writer = Some(Held::new(h.client));
                     return Ok(());
                 }
                 Err(e) => {
@@ -189,7 +168,7 @@ impl PasteboardPool {
         let mut w: PasteboardServiceClient<Box<dyn ReadWrite>> =
             PasteboardServiceClient::connect_rsd(adapter, handshake).await?;
         w.set_items(GENERAL_PASTEBOARD, items, Some(&meta)).await?;
-        self.writer = Some(HeldConn::new(w));
+        self.writer = Some(Held::new(w));
         Ok(())
     }
 }
@@ -286,8 +265,8 @@ mod tests {
     #[test]
     fn pasteboard_held_conn_expires_after_idle_ttl() {
         let t0 = Instant::now();
-        let held = HeldConn { conn: (), used: t0 };
-        assert!(held.fresh_at(t0 + PASTEBOARD_IDLE - Duration::from_secs(1)));
-        assert!(!held.fresh_at(t0 + PASTEBOARD_IDLE));
+        let held = Held { client: (), used: t0 };
+        assert!(held.fresh_at(t0 + crate::kept::KEEP_FOR - std::time::Duration::from_secs(1)));
+        assert!(!held.fresh_at(t0 + crate::kept::KEEP_FOR));
     }
 }

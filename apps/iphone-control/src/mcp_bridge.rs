@@ -45,6 +45,17 @@ struct Session {
     init_request: Option<Value>,
     /// Whether the client already sent `notifications/initialized`.
     initialized: bool,
+    /// Whether the remote `/mcp` server advertised server-side per-principal device-switch memory
+    /// ([`ictl_mcp::SESSION_GUARD_HEADER`]).
+    server_session_guard: bool,
+    /// Whether this bridge session has previously observed or acted on a device (reset on explicit
+    /// `iphone_select_device`). Used as a local guard when talking to older remote viewers without
+    /// server-side per-principal device memory.
+    had_device_session: bool,
+    /// Set after a 404 session rebuild against an older viewer (without server-side principal memory) when
+    /// `had_device_session` was true; blocks device-pinned tool calls until an observing tool or
+    /// `iphone_select_device` succeeds on the rebuilt session.
+    needs_reobserve_after_rebuild: bool,
 }
 
 /// One MCP client's messages from `input` to the viewer, and its answers to `output`, until `input` ends
@@ -104,6 +115,7 @@ where
 struct ForwardError {
     message: String,
     delivery: protocol::Delivery,
+    stage: &'static str,
     /// HTTP 404 returned for the exact `mcp-session-id` sent on this request (`Delivery::NotSent`), so a single
     /// re-handshake + retry can match the exact expired session ID without TOCTOU.
     expired_sid: Option<String>,
@@ -111,8 +123,27 @@ struct ForwardError {
 
 impl From<String> for ForwardError {
     fn from(message: String) -> Self {
-        Self { message, delivery: protocol::Delivery::Unknown, expired_sid: None }
+        Self { message, delivery: protocol::Delivery::Unknown, stage: "transport", expired_sid: None }
     }
+}
+
+fn rebuilt_session_guard_error() -> ForwardError {
+    ForwardError {
+        message: ictl_l10n::tr!(
+            "远端 MCP 会话已重建（连接过期或旧版控制台已重启），无法确认当前控制的设备未发生变化，操作未执行。请先用 iphone_status、iphone_screenshot 或 iphone_list_elements 查看当前设备后再重试，或用 iphone_select_device 指定设备",
+            "Remote MCP session was rebuilt (expired or older viewer restarted) and the controlled device cannot be verified unchanged; action not sent. Inspect the current device with iphone_status, iphone_screenshot or iphone_list_elements first, or select it with iphone_select_device"
+        )
+        .into(),
+        delivery: protocol::Delivery::NotSent,
+        stage: "preflight",
+        expired_sid: None,
+    }
+}
+
+struct SendOutcome {
+    sid: Option<String>,
+    version: Option<String>,
+    server_session_guard: bool,
 }
 
 enum SendSession<'a> {
@@ -159,7 +190,17 @@ impl Link {
     /// Sends one message; a request that fails gets a JSON-RPC error, so the client doesn't wait for ever
     async fn forward(&self, msg: Value) {
         let id = msg.get("method").and(msg.get("id")).cloned().filter(|i| !i.is_null());
-        let mut res = self.send_with(&msg, id.as_ref(), true, SendSession::Shared).await;
+        let tool_name = (msg["method"] == "tools/call").then(|| msg["params"]["name"].as_str()).flatten();
+        let device_pinned = tool_name.is_some_and(ictl_mcp::requires_session_device);
+
+        // If a prior 404 rebuild happened against an older remote viewer without server-side principal memory,
+        // keep refusing device-pinned tool calls until the agent observes the screen or selects a device.
+        let mut res = if self.task.is_none() && device_pinned && self.session().needs_reobserve_after_rebuild {
+            Err(rebuilt_session_guard_error())
+        } else {
+            self.send_with(&msg, id.as_ref(), true, SendSession::Shared).await
+        };
+
         // Transparently re-establish an expired remote session (HTTP 404, guaranteed Delivery::NotSent) once.
         // Never retry on 401/403 (invalid credentials) or Delivery::Unknown (side effects may have occurred).
         if let Err(ref e) = res
@@ -169,30 +210,35 @@ impl Link {
             && let Some(expired_sid) = e.expired_sid.as_deref()
             && self.reinitialize(expired_sid).await.is_ok()
         {
-            res = self.send_with(&msg, id.as_ref(), true, SendSession::Shared).await;
+            if self.task.is_none() && device_pinned && self.session().needs_reobserve_after_rebuild {
+                res = Err(rebuilt_session_guard_error());
+            } else {
+                res = self.send_with(&msg, id.as_ref(), true, SendSession::Shared).await;
+            }
         }
         if let Err(e) = res {
             match id {
                 Some(id) => {
                     let reply = if msg["method"] == "tools/call"
-                        && msg["params"]["name"].as_str().is_some_and(ictl_mcp::reports_input)
+                        && (tool_name.is_some_and(ictl_mcp::reports_input) || e.stage == "preflight")
                     {
-                        let hint = if e.delivery == protocol::Delivery::NotSent {
-                            ictl_l10n::tr!("输入未发出", "The input was not sent")
+                        let message = if e.stage == "preflight" {
+                            e.message
                         } else {
-                            ictl_l10n::tr!(
-                                "未收到远端工具结果；先读屏确认，再决定是否重试",
-                                "No remote tool result; inspect the screen before retrying"
-                            )
+                            let hint = if e.delivery == protocol::Delivery::NotSent {
+                                ictl_l10n::tr!("输入未发出", "The input was not sent")
+                            } else {
+                                ictl_l10n::tr!(
+                                    "未收到远端工具结果；先读屏确认，再决定是否重试",
+                                    "No remote tool result; inspect the screen before retrying"
+                                )
+                            };
+                            ictl_l10n::trf!("{}。{hint}", "{}. {hint}", e.message.trim_end_matches(['.', '。']))
                         };
                         json!({"jsonrpc": "2.0", "id": id, "error": {
                             "code": -32603,
-                            "message": ictl_l10n::trf!(
-                                "{}。{hint}",
-                                "{}. {hint}",
-                                e.message.trim_end_matches(['.', '。'])
-                            ),
-                            "data": {"delivery": e.delivery, "stage": "transport"}
+                            "message": message,
+                            "data": {"delivery": e.delivery, "stage": e.stage}
                         }})
                         .to_string()
                     } else {
@@ -222,27 +268,34 @@ impl Link {
                 return Err(ForwardError {
                     message: "no cached initialize request".into(),
                     delivery: protocol::Delivery::NotSent,
+                    stage: "transport",
                     expired_sid: None,
                 });
             };
             (init_req, s.initialized)
         };
         let init_id = init_req.get("id").cloned().filter(|i| !i.is_null());
-        let (new_sid, new_version) = self.send_with(&init_req, init_id.as_ref(), false, SendSession::Fresh).await?;
+        let outcome = self.send_with(&init_req, init_id.as_ref(), false, SendSession::Fresh).await?;
         if initialized {
             let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
             self.send_with(
                 &notif,
                 None,
                 false,
-                SendSession::Explicit { id: new_sid.as_deref(), version: new_version.as_deref() },
+                SendSession::Explicit { id: outcome.sid.as_deref(), version: outcome.version.as_deref() },
             )
             .await?;
         }
         let mut s = self.session();
-        s.id = new_sid;
-        if new_version.is_some() {
-            s.version = new_version;
+        s.id = outcome.sid;
+        if outcome.version.is_some() {
+            s.version = outcome.version;
+        }
+        s.server_session_guard = outcome.server_session_guard;
+        // Against an older viewer without server-side per-principal device memory, require re-observation before
+        // sending device-pinned actions if this bridge had already interacted with a device.
+        if self.task.is_none() && s.had_device_session && !s.server_session_guard {
+            s.needs_reobserve_after_rebuild = true;
         }
         Ok(())
     }
@@ -253,7 +306,7 @@ impl Link {
         id: Option<&Value>,
         forward_output: bool,
         mode: SendSession<'_>,
-    ) -> Result<(Option<String>, Option<String>), ForwardError> {
+    ) -> Result<SendOutcome, ForwardError> {
         let (sent_sid, sent_version) = match mode {
             SendSession::Shared => {
                 let s = self.session();
@@ -275,14 +328,26 @@ impl Link {
                 protocol::Delivery::Unknown
             },
             message: format!("{}: {e}", self.remote.base()),
+            stage: "transport",
             expired_sid: None,
         })?;
         let resp_sid = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()).map(str::to_owned);
-        if update_shared && let Some(sid) = &resp_sid {
-            self.session().id = Some(sid.clone());
+        let server_session_guard = resp
+            .headers()
+            .get(ictl_mcp::SESSION_GUARD_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim() == "1");
+        if update_shared {
+            let mut s = self.session();
+            if let Some(sid) = &resp_sid {
+                s.id = Some(sid.clone());
+            }
+            if msg["method"] == "initialize" || server_session_guard {
+                s.server_session_guard = server_session_guard;
+            }
         }
         if resp.status() == reqwest::StatusCode::ACCEPTED {
-            return missing_reply(id).map(|()| (resp_sid, None));
+            return missing_reply(id).map(|()| SendOutcome { sid: resp_sid, version: None, server_session_guard });
         }
         if !resp.status().is_success() {
             let status = resp.status();
@@ -291,9 +356,15 @@ impl Link {
                 _ => protocol::Delivery::Unknown,
             };
             let expired_sid = (status == reqwest::StatusCode::NOT_FOUND).then_some(sent_sid).flatten();
-            return Err(ForwardError { message: remote::failure(resp).await, delivery, expired_sid });
+            return Err(ForwardError {
+                message: remote::failure(resp).await,
+                delivery,
+                stage: "transport",
+                expired_sid,
+            });
         }
         let initialize = msg["method"] == "initialize";
+        let tool_name = (msg["method"] == "tools/call").then(|| msg["params"]["name"].as_str()).flatten();
         let mut resp_version: Option<String> = None;
         let mut pass = |v: Value| {
             if initialize && let Some(version) = v["result"]["protocolVersion"].as_str() {
@@ -303,6 +374,20 @@ impl Link {
                 resp_version = Some(version.to_owned());
             }
             let answered = id.is_some_and(|id| v.get("id") == Some(id) && v.get("method").is_none());
+            if answered
+                && update_shared
+                && let Some(tool) = tool_name
+                && v.get("error").is_none()
+                && v["result"]["isError"].as_bool() != Some(true)
+            {
+                let mut s = self.session();
+                if tool == "iphone_select_device" || ictl_mcp::observes_device_tool(tool) {
+                    s.had_device_session = true;
+                    s.needs_reobserve_after_rebuild = false;
+                } else if ictl_mcp::requires_session_device(tool) {
+                    s.had_device_session = true;
+                }
+            }
             if forward_output {
                 let _ = self.tx.send(v.to_string());
             }
@@ -320,14 +405,22 @@ impl Link {
                 if let Ok(v) = serde_json::from_str::<Value>(&data)
                     && pass(v)
                 {
-                    return Ok((resp_sid, resp_version));
+                    return Ok(SendOutcome { sid: resp_sid, version: resp_version, server_session_guard });
                 }
             }
-            return missing_reply(id).map(|()| (resp_sid, resp_version));
+            return missing_reply(id).map(|()| SendOutcome {
+                sid: resp_sid,
+                version: resp_version,
+                server_session_guard,
+            });
         }
         let text = resp.text().await.map_err(|e| e.to_string())?;
         if text.trim().is_empty() {
-            return missing_reply(id).map(|()| (resp_sid, resp_version));
+            return missing_reply(id).map(|()| SendOutcome {
+                sid: resp_sid,
+                version: resp_version,
+                server_session_guard,
+            });
         }
         let reply = serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())?;
         let mut answered = false;
@@ -339,7 +432,11 @@ impl Link {
             }
             message => answered = pass(message),
         }
-        if answered { Ok((resp_sid, resp_version)) } else { missing_reply(id).map(|()| (resp_sid, resp_version)) }
+        if answered {
+            Ok(SendOutcome { sid: resp_sid, version: resp_version, server_session_guard })
+        } else {
+            missing_reply(id).map(|()| SendOutcome { sid: resp_sid, version: resp_version, server_session_guard })
+        }
     }
 
     /// Ends the session on the viewer (best effort)
@@ -833,5 +930,240 @@ mod tests {
         drop(to_bridge);
         bridge_task.await.unwrap().unwrap();
         server.abort();
+    }
+
+    /// Against an older remote viewer that does NOT advertise `X-Iphone-Control-Session-Guard: 1`, once the bridge
+    /// has already interacted with a device, an HTTP 404 session rebuild must refuse transparent replay of
+    /// device-pinned actions (`Delivery::NotSent`, `stage: "preflight"`) and keep blocking blind retries until an
+    /// observing tool (e.g. `iphone_status`) or `iphone_select_device` runs on the rebuilt session.
+    #[tokio::test]
+    async fn expired_session_on_legacy_viewer_blocks_mutating_replay_until_reobserved() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::BufReader;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let init_count = Arc::new(AtomicUsize::new(0));
+        let init_count_srv = init_count.clone();
+        let tap_reached_server = Arc::new(AtomicUsize::new(0));
+        let tap_reached_srv = tap_reached_server.clone();
+        let expire_sess1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let expire_srv = expire_sess1.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let init_count = init_count_srv.clone();
+                let tap_reached = tap_reached_srv.clone();
+                let expire = expire_srv.clone();
+                tokio::spawn(async move {
+                    let (headers, body) = read_http_post(&mut socket).await;
+                    if headers.starts_with("DELETE ") {
+                        write_http_response(&mut socket, "200 OK", "", "").await;
+                        return;
+                    }
+                    let method = body["method"].as_str().unwrap_or("");
+                    let sid = header_value(&headers, "mcp-session-id");
+                    if method == "initialize" {
+                        let n = init_count.fetch_add(1, Ordering::SeqCst) + 1;
+                        let new_sid = format!("sess-{n}");
+                        let reply = json!({
+                            "jsonrpc": "2.0", "id": body["id"],
+                            "result": {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "old", "version": "1"}}
+                        })
+                        .to_string();
+                        // Intentionally omit X-Iphone-Control-Session-Guard to simulate an older viewer.
+                        let extra = format!("Content-Type: application/json\r\nmcp-session-id: {new_sid}\r\n");
+                        write_http_response(&mut socket, "200 OK", &extra, &reply).await;
+                    } else if method == "notifications/initialized" {
+                        write_http_response(&mut socket, "202 Accepted", "", "").await;
+                    } else if sid.as_deref() == Some("sess-1") && expire.load(Ordering::SeqCst) {
+                        write_http_response(&mut socket, "404 Not Found", "", "Not Found: Session not found").await;
+                    } else {
+                        let tool = body["params"]["name"].as_str().unwrap_or("");
+                        if tool == "iphone_tap" {
+                            tap_reached.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let reply = json!({
+                            "jsonrpc": "2.0", "id": body["id"],
+                            "result": {"content": [{"type": "text", "text": format!("ok-{tool}-on-{}", sid.unwrap_or_default())}]}
+                        })
+                        .to_string();
+                        write_http_response(&mut socket, "200 OK", "Content-Type: application/json\r\n", &reply).await;
+                    }
+                });
+            }
+        });
+
+        let remote = Remote::new(&url, None, None).unwrap();
+        let (mut to_bridge, from_client) = tokio::io::duplex(1 << 16);
+        let (to_client, from_bridge) = tokio::io::duplex(1 << 16);
+        let bridge_task = tokio::spawn(bridge(remote, None, BufReader::new(from_client), to_client));
+        let mut answers = BufReader::new(from_bridge).lines();
+        let mut send = async |line: &str| {
+            to_bridge.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        };
+
+        send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#).await;
+        let _init: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).await;
+
+        // 1. Observe a device on sess-1 -> marks `had_device_session = true`.
+        send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"iphone_screenshot","arguments":{}}}"#)
+            .await;
+        let r2: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r2["result"]["content"][0]["text"], "ok-iphone_screenshot-on-sess-1");
+
+        // 2. sess-1 expires on the older viewer; client calls iphone_tap -> bridge re-handshakes to sess-2
+        //    but REFUSES to replay iphone_tap so it cannot land on a different phone.
+        expire_sess1.store(true, Ordering::SeqCst);
+        send(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"iphone_tap","arguments":{"x":1,"y":2}}}"#).await;
+        let r3: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r3["id"], 3);
+        assert_eq!(r3["error"]["data"]["delivery"], "not_sent");
+        assert_eq!(r3["error"]["data"]["stage"], "preflight");
+        assert_eq!(tap_reached_server.load(Ordering::SeqCst), 0, "tap must not replay on rebuilt legacy session");
+        assert_eq!(init_count.load(Ordering::SeqCst), 2, "re-handshake still re-established sess-2");
+
+        // 3. A blind retry of iphone_tap (or iphone_batch) without first observing is STILL refused.
+        send(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"iphone_batch","arguments":{"steps":[]}}}"#).await;
+        let r4: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r4["error"]["data"]["delivery"], "not_sent");
+        assert_eq!(r4["error"]["data"]["stage"], "preflight");
+
+        // 4. Read-only iphone_status succeeds on sess-2 and clears the rebuild guard, unblocking subsequent iphone_tap.
+        send(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"iphone_status","arguments":{}}}"#)
+            .await;
+        let r5: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r5["result"]["content"][0]["text"], "ok-iphone_status-on-sess-2");
+
+        send(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"iphone_tap","arguments":{"x":1,"y":2}}}"#).await;
+        let r6: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r6["result"]["content"][0]["text"], "ok-iphone_tap-on-sess-2");
+        assert_eq!(tap_reached_server.load(Ordering::SeqCst), 1);
+
+        drop(to_bridge);
+        bridge_task.await.unwrap().unwrap();
+        server.abort();
+    }
+
+    /// End-to-end test across `mcp_bridge` + real `ictl_viewer::serve_test_mcp` restart:
+    /// Viewer #1 observes PHONE-A (persisting principal fingerprint to `mcp-devices.json`); Viewer #1 is replaced by
+    /// Viewer #2 on the same `data_dir` while the daemon switches to IPAD-B. The next `iphone_tap` hits HTTP 404,
+    /// re-handshakes cleanly, and Viewer #2 rejects the tap with `delivery=not_sent`, `stage=preflight`, naming both
+    /// PHONE-A and IPAD-B until the client observes IPAD-B.
+    #[tokio::test]
+    async fn viewer_restart_preserves_device_switch_guard_end_to_end_through_bridge() {
+        use tokio::io::BufReader;
+
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = temp.path().join("daemon.sock");
+        let daemon_listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let active_dev = Arc::new(Mutex::new(("PHONE-A".to_owned(), "iPhone".to_owned(), "usb:1".to_owned())));
+        let active_dev_srv = active_dev.clone();
+        let tap_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tap_count_srv = tap_count.clone();
+        let daemon = tokio::spawn(async move {
+            while let Ok((mut peer, _)) = daemon_listener.accept().await {
+                let mut line = String::new();
+                if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let op = if req["op"] == protocol::ON_ENDPOINT {
+                    req["request"]["op"].as_str().unwrap().to_owned()
+                } else {
+                    req["op"].as_str().unwrap().to_owned()
+                };
+                let (udid, name, ep) = active_dev_srv.lock().unwrap().clone();
+                let reply = match op.as_str() {
+                    "daemon" => protocol::Response::text(
+                        json!({"device": {"udid": udid, "name": name}, "endpoint_id": ep}).to_string(),
+                    ),
+                    "status" => protocol::Response::text(format!("Ready on {udid}"))
+                        .with_device(Some(protocol::ResponseDevice { udid, name })),
+                    "tap" => {
+                        tap_count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        protocol::Response::text(format!("Tapped {udid}"))
+                    }
+                    "alert_check" => protocol::Response::text(""),
+                    other => protocol::Response::error(format!("unexpected op {other}")),
+                };
+                let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
+            }
+        });
+
+        let login = "o".repeat(64);
+        let viewer1_url = ictl_viewer::serve_test_mcp(temp.path(), &socket, &login).await.unwrap();
+        let viewer1_addr = viewer1_url.strip_prefix("http://").unwrap().to_owned();
+
+        // Thin TCP proxy on a stable port whose upstream switches from Viewer #1 to Viewer #2 to simulate a real
+        // viewer process restart at the same URL.
+        let upstream = Arc::new(Mutex::new(viewer1_addr));
+        let upstream_srv = upstream.clone();
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", proxy_listener.local_addr().unwrap());
+        let proxy = tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = proxy_listener.accept().await {
+                let target = upstream_srv.lock().unwrap().clone();
+                tokio::spawn(async move {
+                    if let Ok(mut outbound) = tokio::net::TcpStream::connect(&target).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    }
+                });
+            }
+        });
+
+        let remote = Remote::new(&proxy_url, None, Some(login.clone())).unwrap();
+        let (mut to_bridge, from_client) = tokio::io::duplex(1 << 16);
+        let (to_client, from_bridge) = tokio::io::duplex(1 << 16);
+        let bridge_task = tokio::spawn(bridge(remote, None, BufReader::new(from_client), to_client));
+        let mut answers = BufReader::new(from_bridge).lines();
+        let mut send = async |line: &str| {
+            to_bridge.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        };
+
+        send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#).await;
+        let _init: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).await;
+
+        // 1. Observe PHONE-A via Viewer #1 -> persisted to `mcp-devices.json`.
+        send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"iphone_status","arguments":{}}}"#)
+            .await;
+        let r2: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        assert_ne!(r2["result"]["isError"], true, "{r2}");
+
+        // 2. Restart viewer (start fresh Viewer #2 against the SAME temp data_dir) and switch daemon to IPAD-B.
+        *active_dev.lock().unwrap() = ("IPAD-B".into(), "iPad".into(), "usb:2".into());
+        let viewer2_url = ictl_viewer::serve_test_mcp(temp.path(), &socket, &login).await.unwrap();
+        *upstream.lock().unwrap() = viewer2_url.strip_prefix("http://").unwrap().to_owned();
+
+        // 3. Tap hits HTTP 404 on Viewer #2 -> bridge single-flight re-handshakes (sees Session-Guard header)
+        //    -> replays to Viewer #2 -> Viewer #2 inherited PHONE-A from disk and BLOCKS the tap with both labels!
+        send(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"iphone_tap","arguments":{"x":10,"y":20}}}"#).await;
+        let r3: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r3["result"]["isError"], true, "{r3}");
+        assert_eq!(r3["result"]["structuredContent"]["delivery"], "not_sent");
+        assert_eq!(r3["result"]["structuredContent"]["stage"], "preflight");
+        let text = r3["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("PHONE-A") && text.contains("IPAD-B"), "{text}");
+        assert_eq!(tap_count.load(std::sync::atomic::Ordering::SeqCst), 0, "tap must never reach IPAD-B");
+
+        // 4. Observe IPAD-B -> gets switch notice and updates binding -> next tap succeeds on IPAD-B.
+        send(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"iphone_status","arguments":{}}}"#)
+            .await;
+        let r4: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        let status_text = r4["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(status_text.contains("PHONE-A") && status_text.contains("IPAD-B"), "{status_text}");
+
+        send(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"iphone_tap","arguments":{"x":10,"y":20}}}"#).await;
+        let r5: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        assert_ne!(r5["result"]["isError"], true, "{r5}");
+        assert_eq!(tap_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        drop(to_bridge);
+        bridge_task.await.unwrap().unwrap();
+        proxy.abort();
+        daemon.abort();
     }
 }

@@ -22,14 +22,26 @@ use super::server::Reply;
 pub const MAX_BODY: usize = 1024 * 1024;
 
 /// Hands the request (its head and whole `body`) to `svc`; its answer streams (SSE) until it ends or the client goes
-/// away
-pub async fn serve(svc: &ictl_mcp::HttpService, parts: http::request::Parts, body: Bytes) -> Reply {
+/// away. When `session_guard` is true (authenticated non-task caller), advertises [`ictl_mcp::SESSION_GUARD_HEADER`]
+/// so `iphone-control mcp --url` knows server-side per-principal device memory is active across 404 session rebuilds.
+pub async fn serve(
+    svc: &ictl_mcp::HttpService,
+    parts: http::request::Parts,
+    body: Bytes,
+    session_guard: bool,
+) -> Reply {
     let (mut parts, body) = svc.handle(http::Request::from_parts(parts, Full::new(body))).await.into_parts();
     // how it goes over the connection is hyper's
     parts.headers.remove(http::header::CONNECTION);
     parts.headers.remove(http::header::TRANSFER_ENCODING);
     // as every answer of the viewer's
     parts.headers.insert(http::header::REFERRER_POLICY, http::HeaderValue::from_static("no-referrer"));
+    if session_guard {
+        parts.headers.insert(
+            http::header::HeaderName::from_static(ictl_mcp::SESSION_GUARD_HEADER),
+            http::HeaderValue::from_static("1"),
+        );
+    }
     hyper::Response::from_parts(parts, body.map_err(|never| match never {}).boxed_unsync())
 }
 
@@ -53,7 +65,7 @@ mod tests {
             b = b.header(*k, *v);
         }
         let (parts, ()) = b.body(()).unwrap().into_parts();
-        let r = serve(svc, parts, Bytes::from(body.to_owned())).await;
+        let r = serve(svc, parts, Bytes::from(body.to_owned()), false).await;
         let (parts, body) = r.into_parts();
         let body = body.collect().await.unwrap().to_bytes();
         (parts.status.as_u16(), parts.headers, String::from_utf8_lossy(&body).into_owned())
@@ -81,5 +93,216 @@ mod tests {
         let with_task = [sid[0], sid[1], ("Iphone-Control-Task-Token", "abc")];
         let (_, _, body) = exchange(&svc, list, &with_task).await;
         assert!(body.contains("iphone_confirm"), "a task's agent gets the confirm tool: {body}");
+    }
+
+    #[tokio::test]
+    async fn http_principal_device_persists_across_restarts_isolates_sessions_and_prunes_orphans() {
+        use ictl_protocol::{self as protocol, Response};
+        use serde_json::{Value, json};
+        use std::collections::HashSet;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = temp.path().join("daemon.sock");
+        let state_path = temp.path().join("mcp-devices.json");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+        let current_device = Arc::new(Mutex::new(("PHONE-A".to_owned(), "iPhone".to_owned(), "usb:1".to_owned())));
+        let current_srv = current_device.clone();
+        let daemon = tokio::spawn(async move {
+            while let Ok((mut peer, _)) = listener.accept().await {
+                let mut line = String::new();
+                if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let op = if req["op"] == protocol::ON_ENDPOINT {
+                    req["request"]["op"].as_str().unwrap().to_owned()
+                } else {
+                    req["op"].as_str().unwrap().to_owned()
+                };
+                let (udid, name, ep) = current_srv.lock().unwrap().clone();
+                let reply = match op.as_str() {
+                    "daemon" => {
+                        Response::text(json!({"device": {"udid": udid, "name": name}, "endpoint_id": ep}).to_string())
+                    }
+                    "status" => Response::text(format!("Ready on {udid}"))
+                        .with_device(Some(protocol::ResponseDevice { udid, name })),
+                    "select_device" => Response::text("Switched"),
+                    "tap" => Response::text(format!("Tapped {udid}")),
+                    "alert_check" => Response::text(""),
+                    other => Response::error(format!("unexpected op {other}")),
+                };
+                let _ = peer.write_all(format!("{}\n", json!(reply)).as_bytes()).await;
+            }
+        });
+
+        async fn post_mcp(
+            svc: &ictl_mcp::HttpService,
+            principal: Option<&str>,
+            sid: Option<&str>,
+            body: Value,
+        ) -> (u16, Option<String>, Option<Value>) {
+            let mut b = http::Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("Host", "127.0.0.1:8202")
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream");
+            if let Some(s) = sid {
+                b = b.header("Mcp-Session-Id", s).header("Mcp-Protocol-Version", "2025-06-18");
+            }
+            let (mut parts, ()) = b.body(()).unwrap().into_parts();
+            if let Some(p) = principal {
+                parts.extensions.insert(ictl_mcp::Principal(p.to_owned()));
+            }
+            let r = serve(svc, parts, Bytes::from(body.to_string()), principal.is_some()).await;
+            let (parts, body) = r.into_parts();
+            let status = parts.status.as_u16();
+            let resp_sid = parts.headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).map(str::to_owned);
+            let bytes = body.collect().await.unwrap().to_bytes();
+            let text = String::from_utf8_lossy(&bytes);
+            let json_msg = if text.trim().is_empty() {
+                None
+            } else if text.contains("data:") {
+                text.lines()
+                    .filter_map(|l| l.strip_prefix("data:").map(str::trim))
+                    .filter(|d| !d.is_empty())
+                    .find_map(|d| serde_json::from_str::<Value>(d).ok())
+            } else {
+                serde_json::from_str::<Value>(&text).ok()
+            };
+            (status, resp_sid, json_msg)
+        }
+
+        async fn open_session(svc: &ictl_mcp::HttpService, principal: &str) -> String {
+            let init = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}
+            });
+            let (st, sid, _) = post_mcp(svc, Some(principal), None, init).await;
+            assert_eq!(st, 200);
+            let sid = sid.expect("session id");
+            let (st2, _, _) = post_mcp(
+                svc,
+                Some(principal),
+                Some(&sid),
+                json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            )
+            .await;
+            assert_eq!(st2, 202);
+            sid
+        }
+
+        // 1. Instance #1: Session 1 (fp-p1) observes PHONE-A -> persisted with 0600 permissions.
+        {
+            let (svc1, _store1) = ictl_mcp::http_service_with_state(socket.clone(), Some(state_path.clone()));
+            let s1 = open_session(&svc1, "fp-p1").await;
+            let (_, _, r) = post_mcp(
+                &svc1,
+                Some("fp-p1"),
+                Some(&s1),
+                json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "iphone_status", "arguments": {}}}),
+            )
+            .await;
+            assert_ne!(r.unwrap()["result"]["isError"], true);
+            assert!(state_path.is_file());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(&state_path).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+
+            // 2. Concurrent Session 2 (same principal fp-p1) selects & observes IPAD-B.
+            // Session 1 retains its independent PHONE-A belief and blocks iphone_tap!
+            let s2 = open_session(&svc1, "fp-p1").await;
+            *current_device.lock().unwrap() = ("IPAD-B".into(), "iPad".into(), "usb:2".into());
+            let _ = post_mcp(
+                &svc1,
+                Some("fp-p1"),
+                Some(&s2),
+                json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "iphone_select_device", "arguments": {"device": "IPAD-B"}}}),
+            )
+            .await;
+            let _ = post_mcp(
+                &svc1,
+                Some("fp-p1"),
+                Some(&s2),
+                json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "iphone_status", "arguments": {}}}),
+            )
+            .await;
+
+            let (_, _, s1_blocked) = post_mcp(
+                &svc1,
+                Some("fp-p1"),
+                Some(&s1),
+                json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "iphone_tap", "arguments": {"x": 10, "y": 20}}}),
+            )
+            .await;
+            let s1_blocked = s1_blocked.unwrap();
+            assert_eq!(s1_blocked["result"]["isError"], true, "{s1_blocked}");
+            assert_eq!(s1_blocked["result"]["structuredContent"]["delivery"], "not_sent");
+            assert_eq!(s1_blocked["result"]["structuredContent"]["stage"], "preflight");
+            let s1_msg = s1_blocked["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(s1_msg.contains("PHONE-A") && s1_msg.contains("IPAD-B"), "{s1_msg}");
+        }
+
+        // 3. Simulate full viewer restart: Instance #2 loads `mcp-devices.json` (fp-p1 -> IPAD-B).
+        // Daemon switches to PHONE-C; direct third-party HTTP client initializes & calls iphone_tap -> blocked!
+        *current_device.lock().unwrap() = ("PHONE-C".into(), "iPhone C".into(), "usb:3".into());
+        let (svc2, store2) = ictl_mcp::http_service_with_state(socket.clone(), Some(state_path.clone()));
+        let s3 = open_session(&svc2, "fp-p1").await;
+        let (_, _, blocked) = post_mcp(
+            &svc2,
+            Some("fp-p1"),
+            Some(&s3),
+            json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "iphone_tap", "arguments": {"x": 10, "y": 20}}}),
+        )
+        .await;
+        let blocked = blocked.unwrap();
+        assert_eq!(blocked["result"]["isError"], true, "{blocked}");
+        assert_eq!(blocked["result"]["structuredContent"]["delivery"], "not_sent");
+        assert_eq!(blocked["result"]["structuredContent"]["stage"], "preflight");
+        let msg = blocked["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            msg.contains("IPAD-B")
+                && msg.contains("PHONE-C")
+                && msg.contains("iphone_status")
+                && msg.contains("iphone_select_device"),
+            "inherited switch error must name both devices and give actionable recovery tools: {msg}"
+        );
+
+        // 4. Brand-new principal fp-p2 has no prior history and acts on PHONE-C without false refusal.
+        let s4 = open_session(&svc2, "fp-p2").await;
+        let (_, _, ok_p2) = post_mcp(
+            &svc2,
+            Some("fp-p2"),
+            Some(&s4),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "iphone_tap", "arguments": {"x": 10, "y": 20}}}),
+        )
+        .await;
+        assert_ne!(ok_p2.unwrap()["result"]["isError"], true);
+
+        // 4b. Reusing another principal's session ID with a different token is refused before reaching the daemon.
+        let (_, _, hijack) = post_mcp(
+            &svc2,
+            Some("fp-p1"),
+            Some(&s4),
+            json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "iphone_tap", "arguments": {"x": 10, "y": 20}}}),
+        )
+        .await;
+        let hijack = hijack.unwrap();
+        assert_eq!(hijack["result"]["isError"], true, "{hijack}");
+        assert_eq!(hijack["result"]["structuredContent"]["delivery"], "not_sent");
+        assert_eq!(hijack["result"]["structuredContent"]["stage"], "preflight");
+
+        // 5. Pruning orphaned principals removes rotated/deleted fp-p1 from both memory and disk.
+        let active: HashSet<String> = ["fp-p2".to_owned()].into_iter().collect();
+        store2.retain(&active);
+        let disk: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        assert!(disk.get("fp-p1").is_none() && disk.get("fp-p2").is_some(), "{disk}");
+
+        daemon.abort();
     }
 }

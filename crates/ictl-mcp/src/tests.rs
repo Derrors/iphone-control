@@ -1024,3 +1024,27 @@ fn http_service_configures_extended_session_and_sse_keep_alive() {
     assert_eq!(mgr.session_config.keep_alive, Some(HTTP_SESSION_KEEP_ALIVE));
     assert!(mgr.session_config.keep_alive.unwrap() >= Duration::from_secs(3600));
 }
+
+#[test]
+fn requires_session_device_matches_every_pinned_tool() {
+    for tool in tools_with(true) {
+        let name = tool.name.as_ref();
+        let takes_then = ARG_NAMES.get(name).is_some_and(|args| args.iter().any(|a| a == "then"));
+        let expected_pinned = takes_then
+            || matches!(
+                name,
+                "iphone_batch"
+                    | "iphone_scroll_collect"
+                    | "iphone_install_app"
+                    | "iphone_uninstall_app"
+                    | "iphone_web_eval"
+            );
+        assert_eq!(requires_session_device(name), expected_pinned, "requires_session_device mismatch for tool {name}");
+        let is_select = name == "iphone_select_device";
+        let is_observe = observes_device_tool(name);
+        let roles = usize::from(expected_pinned) + usize::from(is_observe) + usize::from(is_select);
+        assert_eq!(roles, 1, "tool {name} must belong to exactly one of pinned / observing / select_device");
+    }
+    assert!(!requires_session_device(task::CONFIRM_TOOL));
+    assert!(!observes_device_tool(task::CONFIRM_TOOL));
+}

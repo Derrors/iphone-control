@@ -241,6 +241,17 @@ fn write_private(file: &Path, data: &[u8]) -> io::Result<()> {
     ictl_fs::write_atomic_path(file, data, 0o600)
 }
 
+/// Deterministic, one-way principal identifier derived from a login token secret using domain-separated SHA-256.
+/// Passed to `ictl_mcp::Principal` so MCP never sees raw token secrets, duplicate token names cannot collide,
+/// and rotating a token (`--new`) yields a fresh principal identity.
+pub fn principal_id(token: &str) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"ictl-mcp-principal\0");
+    ctx.update(token.as_bytes());
+    let digest = ctx.finish();
+    digest.as_ref()[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Who a request is logged in as
 #[derive(Debug, Clone)]
 pub struct Who {
@@ -249,6 +260,8 @@ pub struct Who {
     /// With `Authorization: Bearer` (a program), not a session cookie (a browser): no `Origin` needed, since a web
     /// page can't make a browser send it
     pub bearer: bool,
+    /// Stable, opaque per-token fingerprint ([`principal_id`]) for cross-session HTTP `/mcp` device tracking
+    pub principal: String,
     /// The token's session value: tells whether this very token is still there ([`Auth::knows`])
     session: String,
 }
@@ -300,6 +313,7 @@ struct Known {
     name: String,
     role: Role,
     token: String,
+    principal: String,
     /// The session cookie's value: HMAC-SHA256, under the token, of a text naming the viewer ([`Scope`])
     session: String,
     /// The value of before (the same text for every viewer), still taken by the default instance's viewer, where
@@ -315,7 +329,8 @@ impl Known {
             format!("iphone-control viewer session v2 instance={} id={} port={}", scope.instance, scope.id, scope.port);
         let session = hex(v2.as_bytes());
         let v1 = scope.is_default().then(|| hex(b"iphone-control viewer session v1"));
-        Self { name: e.name, role: e.role, token: e.token, session, v1 }
+        let principal = principal_id(&e.token);
+        Self { name: e.name, role: e.role, token: e.token, principal, session, v1 }
     }
 
     /// Whether `session` is this token's, for this viewer
@@ -324,7 +339,13 @@ impl Known {
     }
 
     fn who(&self, bearer: bool) -> Who {
-        Who { name: self.name.clone(), role: self.role, bearer, session: self.session.clone() }
+        Who {
+            name: self.name.clone(),
+            role: self.role,
+            bearer,
+            principal: self.principal.clone(),
+            session: self.session.clone(),
+        }
     }
 }
 
@@ -332,6 +353,7 @@ impl Known {
 struct Tokens {
     known: Vec<Known>,
     modified: Option<Stamp>,
+    generation: u64,
 }
 
 /// What tells that the tokens file changed: its time alone misses a change within the same second on file systems
@@ -375,7 +397,7 @@ impl Auth {
     /// The tokens in `data_dir` ([`load`]), for the viewer `scope` says
     pub fn load_for(data_dir: &Path, scope: Scope) -> anyhow::Result<Self> {
         let known = load(data_dir)?.into_iter().map(|e| Known::of(e, &scope)).collect();
-        Ok(Self::with(Some(data_dir.to_owned()), Tokens { known, modified: stamp(data_dir) }, scope))
+        Ok(Self::with(Some(data_dir.to_owned()), Tokens { known, modified: stamp(data_dir), generation: 1 }, scope))
     }
 
     /// These tokens and no file
@@ -383,7 +405,7 @@ impl Auth {
     pub fn fixed(entries: Vec<Entry>, port: u16) -> Self {
         let scope = Scope::default_instance(port);
         let known = entries.into_iter().map(|e| Known::of(e, &scope)).collect();
-        Self::with(None, Tokens { known, modified: None }, scope)
+        Self::with(None, Tokens { known, modified: None, generation: 1 }, scope)
     }
 
     fn with(data_dir: Option<PathBuf>, tokens: Tokens, scope: Scope) -> Self {
@@ -398,9 +420,28 @@ impl Auth {
             && stamp(dir) != t.modified
             && let Ok(Some((v, modified))) = read_stamped(dir)
         {
-            *t = Tokens { known: v.into_iter().map(|e| Known::of(e, &self.scope)).collect(), modified };
+            let generation = t.generation.saturating_add(1);
+            *t = Tokens { known: v.into_iter().map(|e| Known::of(e, &self.scope)).collect(), modified, generation };
         }
         t
+    }
+
+    /// Monotonic token-reload generation, incremented whenever `viewer-tokens.json` is re-read from disk.
+    pub fn generation(&self) -> u64 {
+        self.tokens().generation
+    }
+
+    /// Principal fingerprints of all currently live tokens (for pruning orphaned entries in `mcp-devices.json`).
+    pub fn active_principals(&self) -> std::collections::HashSet<String> {
+        self.active_principals_with_generation().1
+    }
+
+    /// Atomic snapshot of `(generation, active_principals)` read under a single tokens lock so reload-triggered
+    /// pruning cannot apply an older generation's token set after a newer reload.
+    pub fn active_principals_with_generation(&self) -> (u64, std::collections::HashSet<String>) {
+        let t = self.tokens();
+        let set = t.known.iter().map(|k| k.principal.clone()).collect();
+        (t.generation, set)
     }
 
     /// Whether the token `who` logged in with is still there (not removed or replaced since): a stream it opened
@@ -597,7 +638,7 @@ mod tests {
     }
 
     fn who(name: &str, role: Role, bearer: bool) -> Verdict {
-        Verdict::Ok(Who { name: name.into(), role, bearer, session: String::new() })
+        Verdict::Ok(Who { name: name.into(), role, bearer, principal: String::new(), session: String::new() })
     }
 
     #[test]
@@ -716,7 +757,7 @@ mod tests {
         let scoped = |instance: &str, id: &str, port| {
             let scope = Scope { instance: instance.into(), id: id.into(), port };
             let known = tokens().into_iter().map(|e| Known::of(e, &scope)).collect();
-            Auth::with(None, Tokens { known, modified: None }, scope)
+            Auth::with(None, Tokens { known, modified: None, generation: 1 }, scope)
         };
         let cookie = |a: &Auth| a.set_cookie(OWNER, false).split(';').next().unwrap().to_owned();
         let default = Auth::fixed(tokens(), 8200);
@@ -752,7 +793,10 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1100));
         let tv = add(tmp.path(), "tv", Role::View).unwrap();
         let Verdict::Ok(watching) = auth.try_token(&tv.token) else { panic!("tv's token") };
-        assert_eq!(watching, Who { name: "tv".into(), role: Role::View, bearer: true, session: String::new() });
+        assert_eq!(
+            watching,
+            Who { name: "tv".into(), role: Role::View, bearer: true, principal: String::new(), session: String::new() }
+        );
         std::thread::sleep(Duration::from_millis(1100));
         let renewed = renew(tmp.path(), OWNER).unwrap();
         assert_eq!(auth.try_token(&owner.token), Verdict::Wrong, "the old token");
@@ -805,5 +849,30 @@ mod tests {
         for used in LOGIN_PAGE.split("data-t=\"").skip(1).filter_map(|s| s.split('"').next()) {
             assert!(keys.contains(&used), "the page uses {used}, which LOGIN_TEXT doesn't have");
         }
+    }
+
+    #[test]
+    fn principal_id_is_unique_per_token_secret_and_generation_tracks_reloads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let auth = Auth::load(tmp.path(), 8202).unwrap();
+        let g1 = auth.generation();
+        let owner1 = get(tmp.path(), OWNER).unwrap();
+        let fp1 = principal_id(&owner1.token);
+        assert_eq!(fp1.len(), 32);
+        assert!(!fp1.contains(&owner1.token[..8]), "principal fingerprint must not leak token bytes");
+        assert_eq!(fp1, principal_id(&owner1.token), "deterministic across restarts");
+        let Verdict::Ok(w1) = auth.try_token(&owner1.token) else { panic!() };
+        assert_eq!(w1.principal, fp1);
+        assert!(auth.active_principals().contains(&fp1));
+
+        // Rotating the same-named `owner` token produces a fresh principal fingerprint and bumps reload generation.
+        std::thread::sleep(Duration::from_millis(1100));
+        let owner2 = renew(tmp.path(), OWNER).unwrap();
+        let fp2 = principal_id(&owner2.token);
+        assert_ne!(fp1, fp2, "renewed token with the same name must get a distinct principal id");
+        let g2 = auth.generation();
+        assert!(g2 > g1, "token file reload must advance generation");
+        let active = auth.active_principals();
+        assert!(!active.contains(&fp1) && active.contains(&fp2));
     }
 }

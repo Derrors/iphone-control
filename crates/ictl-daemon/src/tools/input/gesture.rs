@@ -220,6 +220,12 @@ impl Daemon {
         x: f64,
         y: f64,
     ) -> Result<(), Response> {
+        let Some(rot) = g.session.hid.touch_rotation else {
+            return Err(Response::error(ictl_l10n::tr!(
+                "没有按下的手指,先发 down",
+                "No finger is down; send down first"
+            )));
+        };
         if g.session.hid.touch_device_id != g.conn.device.as_ref().map(ictl_device::Device::device_id) {
             g.session.hid.touch_rotation = None;
             g.session.hid.touch_device_id = None;
@@ -229,12 +235,6 @@ impl Daemon {
             )));
         }
         let contact = phase != TouchPhase::Up;
-        let Some(rot) = g.session.hid.touch_rotation else {
-            return Err(Response::error(ictl_l10n::tr!(
-                "没有按下的手指,先发 down",
-                "No finger is down; send down first"
-            )));
-        };
         // Reuse the open session without another WDA screen-size lookup on every move.
         let h = match g.session.tunnel.as_mut().and_then(|t| t.open_hid()) {
             Some(h) => h,

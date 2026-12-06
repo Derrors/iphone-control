@@ -64,7 +64,7 @@
 
 ### 并发模型与锁隔离
 
-主循环全部运行在单线程 `tokio::task::LocalSet` 中（详见 `crates/ictl-daemon/src/core.rs` 顶注；`plume_core` 签名、图像缩放编码、锁屏密码文件读取、TLS/令牌加载等阻塞 I/O 与计算均已放入 `spawn_blocking`，事件日志 `EventLog` 采用内存环形缓冲 + 后台异步文件写入线程，避免慢磁盘阻塞主循环）。内部可变状态 `Inner`（`crates/ictl-daemon/src/core.rs`）按领域拆分为 `Persisted`、`PerDevice`、`ConnectionState`、`SessionState`、`ReadCaches` 与 `UpkeepState`（子模块为 `core/{dispatch,persist,unlock}.rs`），配合严格锁顺序与 `SwitchGuard` RAII 保证状态切换与取消安全。2026-11 评估过迁移多线程 runtime，但 rustc 对跨 `await` 泛型高阶生命周期的 `Send` 推断存在局限，会连带波及 `ictl-ax` / `ictl-device`，且实测单线程并未拖慢实时视频转发，因此保持单线程 `LocalSet` 并通过精细车道隔离保证低延迟：
+主循环全部运行在单线程 `tokio::task::LocalSet` 中（详见 `crates/ictl-daemon/src/core.rs` 顶注；`plume_core` 签名、图像缩放编码、锁屏密码文件读取、TLS/令牌加载等阻塞 I/O 与计算均已放入 `spawn_blocking`，事件日志 `EventLog` 采用内存环形缓冲 + 后台异步文件写入线程，避免慢磁盘阻塞主循环）。内部可变状态 `Inner`（`crates/ictl-daemon/src/core.rs`）按领域拆分为 `Persisted`、`PerDevice`、`ConnectionState`、`SessionState`（含 `HidState`）、`SessionCaches` 与 `UpkeepState`（子模块为 `core/{dispatch,persist,unlock}.rs`），配合严格锁顺序与 `SwitchGuard` RAII 保证状态切换与取消安全。2026-11 评估过迁移多线程 runtime，但 rustc 对跨 `await` 泛型高阶生命周期的 `Send` 推断存在局限，会连带波及 `ictl-ax` / `ictl-device`，且实测单线程并未拖慢实时视频转发，因此保持单线程 `LocalSet` 并通过精细车道隔离保证低延迟：
 
 | 请求 / 任务类型（`core/dispatch.rs`） | 锁策略 | 保护与兜底机制 |
 |---|---|---|

@@ -216,13 +216,13 @@ async fn dropping_an_unconfirmed_hid_session_keeps_its_recovery_marker() {
     let (d, dir) = test_daemon("hid-close-ack");
     let mut g = d.inner.lock().await;
     let marker = crate::hidmark::mark(&d.cfg.hid_marker_dir(), "PHONE").unwrap();
-    g.session.hid_marker = Some(marker.clone());
+    g.session.hid.marker = Some(marker.clone());
     close_tunnel_only(&mut g).await;
     assert!(marker.is_file() && g.session.hid_orphans.contains_key("PHONE"));
     // No second teardown, or cleanup of another phone, can clear this marker.
     close_tunnel_only(&mut g).await;
     assert!(marker.is_file());
-    g.session.hid_marker = Some(marker.clone());
+    g.session.hid.marker = Some(marker.clone());
     hid_closed(&mut g, true, None);
     assert!(!marker.exists() && !g.session.hid_orphans.contains_key("PHONE"));
     cleanup_test_daemon(&d, dir);
@@ -244,10 +244,10 @@ async fn dropping_the_session_forgets_when_hid_last_closed() {
     let mut g = d.inner.lock().await;
     // nothing was open: nothing to wait for
     close_hid(&mut g).await;
-    assert_eq!(g.session.hid_closed_at, None);
-    g.session.hid_closed_at = Some(Instant::now());
+    assert_eq!(g.session.hid.closed_at, None);
+    g.session.hid.closed_at = Some(Instant::now());
     d.drop_session(&mut g).await;
-    assert_eq!(g.session.hid_closed_at, None);
+    assert_eq!(g.session.hid.closed_at, None);
     cleanup_test_daemon(&d, dir);
 }
 
@@ -257,19 +257,19 @@ async fn a_gesture_a_lost_session_left_down_is_finished_on_that_phone_only() {
     let mut g = d.inner.lock().await;
     let dir_m = d.cfg.hid_marker_dir();
     // lost with its connection, a finger down: kept for that phone's next session, and this daemon's leftover
-    g.session.hid_marker = crate::hidmark::mark(&dir_m, "PHONE");
+    g.session.hid.marker = crate::hidmark::mark(&dir_m, "PHONE");
     hid_closed(&mut g, false, Some((100, 200)));
     assert!(g.session.hid_lost_here.contains("PHONE"));
     assert_eq!(take_lost_contact(&mut g, "other"), None);
     assert_eq!(take_lost_contact(&mut g, "phone"), Some((100, 200)));
     assert_eq!(take_lost_contact(&mut g, "PHONE"), None, "finished once");
     // stopped properly: its release went with it, nothing to finish; no longer this daemon's leftover
-    g.session.hid_marker = crate::hidmark::mark(&dir_m, "PHONE");
+    g.session.hid.marker = crate::hidmark::mark(&dir_m, "PHONE");
     hid_closed(&mut g, true, Some((1, 2)));
     assert!(g.session.lost_contact.is_none());
     assert!(!g.session.hid_lost_here.contains("PHONE") && !g.session.hid_orphans.contains_key("PHONE"));
     // lost with no finger down: nothing to finish
-    g.session.hid_marker = crate::hidmark::mark(&dir_m, "PHONE");
+    g.session.hid.marker = crate::hidmark::mark(&dir_m, "PHONE");
     hid_closed(&mut g, false, None);
     assert!(g.session.lost_contact.is_none());
     cleanup_test_daemon(&d, dir);
@@ -294,12 +294,50 @@ async fn a_touch_cannot_continue_on_a_different_connection() {
     let mut g = d.inner.lock().await;
     let endpoint = Endpoint { udid: "test".into(), device_id: 6, link: Link::Wifi, network_address: None };
     g.conn.device = Some(Device::from_endpoint(&endpoint));
-    g.dev.touch_device_id = Some(5);
-    g.dev.touch_rotation = Some(Rotation::Portrait);
+    g.session.hid.touch_device_id = Some(5);
+    g.session.hid.touch_rotation = Some(Rotation::Portrait);
     let req = Request::Touch { phase: crate::protocol::TouchPhase::Move, x: 1., y: 2. };
     assert!(d.check_attachment(&req, &g, g.conn.connected_at - Duration::from_millis(1), None).is_err());
     assert!(d.touch(&mut g, crate::protocol::TouchPhase::Move, 1., 2., None).await.is_err());
-    assert!(g.dev.touch_rotation.is_none());
+    assert!(g.session.hid.touch_rotation.is_none());
+    assert!(g.session.hid.touch_device_id.is_none());
+    cleanup_test_daemon(&d, dir);
+}
+
+#[tokio::test]
+async fn touch_move_distinguishes_closed_hid_from_changed_connection() {
+    let (d, dir) = test_daemon("touch-move-error-order");
+    let mut g = d.inner.lock().await;
+    let endpoint = Endpoint { udid: "test".into(), device_id: 6, link: Link::Wifi, network_address: None };
+    g.conn.device = Some(Device::from_endpoint(&endpoint));
+
+    // After close_hid clears both touch fields, Move must report "no finger is down" rather than "connection changed".
+    g.session.hid.touch_rotation = Some(Rotation::Portrait);
+    g.session.hid.touch_device_id = Some(6);
+    close_hid(&mut g).await;
+    let after_close =
+        ictl_l10n::scope(ictl_l10n::Lang::Zh, d.touch(&mut g, crate::protocol::TouchPhase::Move, 1., 2., None))
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(&after_close, Response::Error { message, .. } if message.contains("没有按下的手指")),
+        "Move after close_hid must report no finger down: {after_close:?}"
+    );
+
+    // While a finger is still down (touch_rotation is Some) and the device id changes, Move must report
+    // "connection changed" and clear both touch fields.
+    g.session.hid.touch_rotation = Some(Rotation::Portrait);
+    g.session.hid.touch_device_id = Some(5);
+    let after_swap =
+        ictl_l10n::scope(ictl_l10n::Lang::Zh, d.touch(&mut g, crate::protocol::TouchPhase::Move, 1., 2., None))
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(&after_swap, Response::Error { message, .. } if message.contains("连接已变化")),
+        "Move with active finger on swapped device id must report connection changed: {after_swap:?}"
+    );
+    assert!(g.session.hid.touch_rotation.is_none());
+    assert!(g.session.hid.touch_device_id.is_none());
     cleanup_test_daemon(&d, dir);
 }
 
@@ -921,15 +959,15 @@ async fn transient_status_miss_keeps_the_view_and_finger_until_loss_is_confirmed
     let size = ScreenSize { width: 393., height: 852. };
     crate::core::update_display_geometry(&mut g.dev.display, Some((size, Rotation::Portrait)));
     let id = g.dev.display.as_ref().unwrap().id.clone();
-    g.dev.touch_rotation = Some(Rotation::Portrait);
+    g.session.hid.touch_rotation = Some(Rotation::Portrait);
     for _ in 1..Misses::LIMIT {
         assert!(!d.confirm_wda_loss(&mut g, true).await);
         assert_eq!(g.dev.display.as_ref().unwrap().id, id);
-        assert_eq!(g.dev.touch_rotation, Some(Rotation::Portrait));
+        assert_eq!(g.session.hid.touch_rotation, Some(Rotation::Portrait));
     }
     assert!(d.confirm_wda_loss(&mut g, true).await);
     assert!(g.dev.display.is_none());
-    assert!(g.dev.touch_rotation.is_none());
+    assert!(g.session.hid.touch_rotation.is_none());
     cleanup_test_daemon(&d, dir);
 }
 
@@ -944,7 +982,7 @@ async fn drag_continuations_only_validate_the_existing_view() {
     let id = g.dev.display.as_ref().unwrap().id.clone();
     // No WDA in this fixture: resampling would invalidate the geometry before the HID path.
     for phase in [crate::protocol::TouchPhase::Move, crate::protocol::TouchPhase::Up] {
-        g.dev.touch_rotation = Some(Rotation::Portrait);
+        g.session.hid.touch_rotation = Some(Rotation::Portrait);
         let _ = d.touch(&mut g, phase, 20., 50., Some(&id)).await;
         assert_eq!(g.dev.display.as_ref().unwrap().id, id);
         let stale = d.touch(&mut g, phase, 20., 50., Some("old")).await.unwrap_err();
@@ -968,7 +1006,147 @@ async fn a_known_view_losing_its_measurement_cannot_start_a_finger() {
     assert!(matches!(response, Response::Error { message, retry_as_gesture: false, .. } if message.contains("画面")));
     let g = d.inner.lock().await;
     assert!(g.dev.display.is_none());
-    assert!(g.dev.touch_rotation.is_none());
+    assert!(g.session.hid.touch_rotation.is_none());
+    cleanup_test_daemon(&d, dir);
+}
+
+#[tokio::test]
+async fn observe_rotation_without_display_sample_invalidates_stale_view_and_touch() {
+    let (d, dir) = test_daemon("observe-rotation-invalidation");
+    let mut g = d.inner.lock().await;
+    let size = ScreenSize { width: 393.0, height: 852.0 };
+    assert!(
+        d.record_display_sample(&mut g, Some(size), Some(Rotation::Portrait), false, RotationSource::SpringBoard).await
+    );
+    let old_id = g.dev.display.as_ref().unwrap().id.clone();
+    let verified_at = g.dev.display_verified_at.unwrap();
+    g.session.hid.touch_rotation = Some(Rotation::Portrait);
+    g.session.hid.touch_device_id = Some(7);
+
+    // Observing the same rotation keeps the view token, verified_at, and active drag intact.
+    assert!(!d.observe_rotation(&mut g, Rotation::Portrait, RotationSource::SpringBoard).await);
+    assert_eq!(g.dev.display.as_ref().unwrap().id, old_id);
+    assert_eq!(g.dev.display_verified_at, Some(verified_at));
+    assert_eq!(g.session.hid.touch_rotation, Some(Rotation::Portrait));
+
+    // Observing a different rotation outside sample_display must invalidate the old view token
+    // and clear the active finger immediately so gesture.rs rejects stale `expect_view` requests.
+    assert!(d.observe_rotation(&mut g, Rotation::TopToLeft, RotationSource::SpringBoard).await);
+    assert_eq!(g.dev.last_rotation().map(|(_, r)| r), Some(Rotation::TopToLeft));
+    assert!(g.dev.display.is_none());
+    assert!(g.dev.display_verified_at.is_none());
+    assert!(g.session.hid.touch_rotation.is_none());
+    assert!(g.session.hid.touch_device_id.is_none());
+
+    let err_move = ictl_l10n::scope(
+        ictl_l10n::Lang::Zh,
+        d.touch(&mut g, crate::protocol::TouchPhase::Move, 20., 50., Some(&old_id)),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err_move, Response::Error { message, retry_as_gesture: false, .. } if message.contains("画面")),
+        "stale view id must be rejected on Move: {err_move:?}"
+    );
+    let err_start = ictl_l10n::scope(ictl_l10n::Lang::Zh, d.tap(&mut g, 20., 50., 1, Some(&old_id))).await.unwrap_err();
+    assert!(err_start.to_string().contains("画面"), "stale view id must be rejected on start: {err_start}");
+
+    cleanup_test_daemon(&d, dir);
+}
+
+#[tokio::test]
+async fn session_caches_and_hid_state_reset_cleanly_while_preserving_recovery_ledger() {
+    let (d, dir) = test_daemon("session-caches-hid-reset");
+    let mut g = d.inner.lock().await;
+    let now = Instant::now();
+
+    // Populate every SessionCaches field
+    g.cache.elements = Some((now, ictl_ui::Tree::default()));
+    g.cache.screenshot = Some(CachedShot {
+        at: now,
+        img: Arc::new(image::DynamicImage::new_rgba8(1, 1)),
+        thumb: vec![1, 2, 3],
+        png_len: 10,
+        via: "CoreDevice",
+    });
+    g.cache.swiped_tree = Some(Swiped::now(ictl_ui::Tree::default(), true));
+    g.cache.swiped_snap = Some(Swiped::now(
+        ictl_device::ax::AxScreen {
+            app: Vec::new(),
+            app_complete: true,
+            app_cutoff: None,
+            overlays: Vec::new(),
+            overlays_complete: true,
+            overlays_cutoff: None,
+            app_pid: 1,
+            springboard_front: false,
+            at: now,
+        },
+        true,
+    ));
+    g.cache.sparse_pid = Some((now, 42));
+    g.cache.unlocked_at = Some(now);
+    g.cache.seen.saw_thumb(vec![9, 9]);
+    g.cache.before_action = Some(g.cache.seen.clone());
+    g.cache.repeats.start(&Request::Status);
+    g.cache.acted_at = Some(now);
+
+    // Populate HidState ephemeral fields
+    g.session.hid.used = Some(now);
+    g.session.hid.closed_at = Some(now);
+    g.session.hid.touch_rotation = Some(Rotation::Portrait);
+    g.session.hid.touch_device_id = Some(9);
+
+    // Populate cross-session recovery ledger (must survive close_hid, drop_session, and forget_device)
+    g.session.hid_orphans.insert("PHONE-A".into(), 1);
+    g.session.hid_lost_here.insert("PHONE-A".into());
+    g.session.lost_contact = Some(("PHONE-A".into(), (12, 34)));
+
+    // Populate device-scoped PerDevice fields (must survive drop_session, cleared on forget_device)
+    g.dev.last_lock = Some(now);
+    g.dev.bundles.insert(42, "com.example.app".into());
+    d.observe_rotation(&mut g, Rotation::TopToRight, RotationSource::SpringBoard).await;
+
+    // 1. close_hid clears active HID/touch fields without wiping SessionCaches, closed_at, or recovery ledger
+    close_hid(&mut g).await;
+    assert!(g.session.hid.touch_rotation.is_none());
+    assert!(g.session.hid.touch_device_id.is_none());
+    assert!(g.session.hid.used.is_none());
+    assert!(g.session.hid.closed_at.is_some());
+    assert!(g.cache.unlocked_at.is_some() && g.cache.sparse_pid.is_some() && g.cache.seen.thumb.is_some());
+    assert!(g.session.hid_orphans.contains_key("PHONE-A") && g.session.lost_contact.is_some());
+
+    // 2. drop_session resets every SessionCaches field + HidState::closed_at while keeping recovery ledger & PerDevice
+    g.session.hid.used = Some(now);
+    g.session.hid.touch_rotation = Some(Rotation::Portrait);
+    g.session.hid.touch_device_id = Some(9);
+    d.drop_session(&mut g).await;
+    assert!(g.cache.elements.is_none());
+    assert!(g.cache.screenshot.is_none());
+    assert!(g.cache.swiped_tree.is_none());
+    assert!(g.cache.swiped_snap.is_none());
+    assert!(g.cache.sparse_pid.is_none());
+    assert!(g.cache.unlocked_at.is_none());
+    assert!(g.cache.seen.tree.is_none() && g.cache.seen.thumb.is_none());
+    assert!(g.cache.before_action.is_none());
+    assert_eq!(g.cache.repeats, Default::default());
+    assert!(g.cache.acted_at.is_none());
+    assert!(g.session.hid.used.is_none() && g.session.hid.closed_at.is_none());
+    assert!(g.session.hid.touch_rotation.is_none() && g.session.hid.touch_device_id.is_none());
+    assert!(g.session.hid_orphans.contains_key("PHONE-A") && g.session.hid_lost_here.contains("PHONE-A"));
+    assert_eq!(g.session.lost_contact, Some(("PHONE-A".into(), (12, 34))));
+    assert!(g.dev.last_lock.is_some());
+    assert_eq!(g.dev.bundles.get(42).map(String::as_str), Some("com.example.app"));
+    assert_eq!(g.dev.last_rotation().map(|(_, r)| r), Some(Rotation::TopToRight));
+
+    // 3. forget_device clears device-scoped PerDevice state while STILL preserving cross-session recovery ledger
+    d.forget_device(&mut g).await;
+    assert!(g.dev.last_lock.is_none());
+    assert!(g.dev.bundles.get(42).is_none());
+    assert!(g.dev.last_rotation().is_none());
+    assert!(g.session.hid_orphans.contains_key("PHONE-A") && g.session.hid_lost_here.contains("PHONE-A"));
+    assert_eq!(g.session.lost_contact, Some(("PHONE-A".into(), (12, 34))));
+
     cleanup_test_daemon(&d, dir);
 }
 

@@ -420,7 +420,7 @@ impl Daemon {
         self.restore_pasteboard(g, false).await;
         self.hid(g).await.map_err(|e| Error::action(Delivery::NotSent, FailureStage::Connect, e))?;
         let r = Box::pin(g.session.tunnel.as_mut().expect("hid() 刚建好隧道").paste_text(text)).await;
-        g.session.hid_used = Some(Instant::now());
+        g.session.hid.used = Some(Instant::now());
         let pending = match r {
             Ok(p) => p,
             Err(e @ (DeviceError::InvalidInput(_) | DeviceError::PasteNotSent(_))) => return Err(Error::preflight(e)),

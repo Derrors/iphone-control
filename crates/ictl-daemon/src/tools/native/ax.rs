@@ -298,8 +298,8 @@ impl Daemon {
         // When a non-status-bar overlay is present, `tree.elements` mixes app and overlay elements, so we cannot tell
         // whether the app itself became rich; clear `sparse_pid` (the safe direction) instead of preserving it.
         let app_elements = (!has_overlay).then_some(tree.elements.len());
-        g.dev.sparse_pid = next_sparse_pid(
-            g.dev.sparse_pid,
+        g.cache.sparse_pid = next_sparse_pid(
+            g.cache.sparse_pid,
             screen.app_pid,
             screen.springboard_front,
             app_elements,
@@ -405,12 +405,12 @@ impl Daemon {
     /// settle or a wait reads the tree again and again, and each live read is a lockdown round trip (0.2–0.45 s
     /// over Wi-Fi when its connection has to be made anew)
     async fn springboard_rotation(&self, g: &mut Inner, landscape: Option<bool>) -> Option<Rotation> {
-        let recorded = g.dev.last_rotation.map(|(at, r)| (at.elapsed(), r));
+        let recorded = g.dev.last_rotation().map(|(at, r)| (at.elapsed(), r));
         if let Some(r) = recorded_rotation(recorded, landscape) {
             return Some(r);
         }
         let r = self.native_rotation(g).await?;
-        g.dev.last_rotation = Some((Instant::now(), r));
+        self.observe_rotation(g, r, crate::core::RotationSource::SpringBoard).await;
         Some(r)
     }
 
@@ -429,13 +429,13 @@ impl Daemon {
         let t0 = Instant::now();
         let pre_now = Instant::now();
         let sparse_hint = match &seed {
-            Some(s) => is_known_sparse(g.dev.sparse_pid, s.app_pid, s.springboard_front, pre_now),
+            Some(s) => is_known_sparse(g.cache.sparse_pid, s.app_pid, s.springboard_front, pre_now),
             None => g
-                .dev
+                .cache
                 .sparse_pid
                 .is_some_and(|(at, _)| pre_now.saturating_duration_since(at) < crate::core::PidCache::<()>::FOR),
         };
-        if let Some(left) = react_wait(g.dev.acted_at, seed.is_some(), sparse_hint, pre_now) {
+        if let Some(left) = react_wait(g.cache.acted_at, seed.is_some(), sparse_hint, pre_now) {
             tokio::time::sleep(left).await;
         }
         let mut snap = match seed {
@@ -448,8 +448,8 @@ impl Daemon {
             // Fast path for a game/map already confirmed sparse: we already read `snap` (or reused `native_scrolled`'s
             // single read) so app-owned alerts (`UIAlertController`) stay visible and any jump to a rich UIKit screen
             // immediately falls through to the normal loop. Skip the re-check and jump straight to visual settle.
-            if is_known_sparse(g.dev.sparse_pid, snap.app_pid, snap.springboard_front, now) {
-                g.dev.sparse_pid = Some((now, snap.app_pid));
+            if is_known_sparse(g.cache.sparse_pid, snap.app_pid, snap.springboard_front, now) {
+                g.cache.sparse_pid = Some((now, snap.app_pid));
                 tracing::debug!(
                     "native settle: frontmost pid {} known sparse ({} elements), jumping to visual settle",
                     snap.app_pid,
@@ -458,7 +458,7 @@ impl Daemon {
                 return Ok((String::new(), false, self.with_overlays_or(g, snap, prev).await?));
             }
             // If we shortened `REACT` based on a prior sparse hint, finish waiting out `REACT` before re-checking.
-            if let Some(left) = g.dev.acted_at.and_then(|t| REACT.checked_sub(t.elapsed())) {
+            if let Some(left) = g.cache.acted_at.and_then(|t| REACT.checked_sub(t.elapsed())) {
                 tokio::time::sleep(left).await;
             }
             // between two pages (a slide in or back) the tree can be nearly empty for a moment: once more. Few
@@ -470,8 +470,8 @@ impl Daemon {
             let cur = self.snapshot_tree(g, &again).await?;
             let sparse = cur.elements.len() < VISUAL_SETTLE_BELOW && cur.close_to(&prev, STILL_TOLERANCE);
             (snap, prev) = (again, cur);
-            g.dev.sparse_pid = next_sparse_pid(
-                g.dev.sparse_pid,
+            g.cache.sparse_pid = next_sparse_pid(
+                g.cache.sparse_pid,
                 snap.app_pid,
                 snap.springboard_front,
                 Some(prev.elements.len()),
@@ -482,8 +482,8 @@ impl Daemon {
                 return Ok((String::new(), false, self.with_overlays_or(g, snap, prev).await?));
             }
         } else {
-            g.dev.sparse_pid = next_sparse_pid(
-                g.dev.sparse_pid,
+            g.cache.sparse_pid = next_sparse_pid(
+                g.cache.sparse_pid,
                 snap.app_pid,
                 snap.springboard_front,
                 Some(prev.elements.len()),
@@ -491,7 +491,7 @@ impl Daemon {
                 now,
             );
             // If a sparse-hint tap switched into a rich UIKit app, finish waiting out `REACT` before the confirming read.
-            if sparse_hint && let Some(left) = g.dev.acted_at.and_then(|t| REACT.checked_sub(t.elapsed())) {
+            if sparse_hint && let Some(left) = g.cache.acted_at.and_then(|t| REACT.checked_sub(t.elapsed())) {
                 tokio::time::sleep(left).await;
             }
         }
@@ -588,7 +588,7 @@ impl Daemon {
     /// After a swipe, waits for the list to stop (at most [`SCROLL_SETTLE`]): two reads in a row with the elements
     /// in the same place along the swipe. Says when it was still moving; a screen with few elements isn't waited for
     /// Also returns the read that saw it stop, confirmed by two reads, or the one read of a screen with few elements
-    /// (not confirmed), for the next look at the screen ([`crate::core::ReadCaches::swiped_snap`]); none when it was still
+    /// (not confirmed), for the next look at the screen ([`crate::core::SessionCaches::swiped_snap`]); none when it was still
     /// moving
     pub(crate) async fn native_scrolled(
         &self,
@@ -598,8 +598,8 @@ impl Daemon {
         let t0 = Instant::now();
 
         let Ok((snap, mut prev)) = self.ax_app_read(g).await else { return (String::new(), None) };
-        g.dev.sparse_pid = next_sparse_pid(
-            g.dev.sparse_pid,
+        g.cache.sparse_pid = next_sparse_pid(
+            g.cache.sparse_pid,
             snap.app_pid,
             snap.springboard_front,
             Some(prev.elements.len()),
@@ -793,7 +793,7 @@ pub(super) fn is_known_sparse(
             .is_some_and(|(at, p)| p == app_pid && now.saturating_duration_since(at) < crate::core::PidCache::<()>::FOR)
 }
 
-/// Updates [`crate::core::PerDevice::sparse_pid`] from a read of the frontmost app's own elements.
+/// Updates [`crate::core::SessionCaches::sparse_pid`] from a read of the frontmost app's own elements.
 ///
 /// Only a non-SpringBoard app confirmed sparse by `native_settle` is remembered (for [`crate::core::PidCache::FOR`]);
 /// switching to SpringBoard, switching to another PID, reading with a SpringBoard overlay present
@@ -957,7 +957,7 @@ mod sparse_tests {
             product_type: "iPad11,1".into(),
             product_version: "27.0".into(),
         });
-        g.dev.last_rotation = Some((Instant::now(), Rotation::TopToLeft));
+        d.observe_rotation(&mut g, Rotation::TopToLeft, crate::core::RotationSource::SpringBoard).await;
         let app_root = ictl_ax::Element {
             xc_type: 2,
             frame: Some((0.0, 0.0, 1024.0, 768.0)),

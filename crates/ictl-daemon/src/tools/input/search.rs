@@ -149,7 +149,7 @@ impl Daemon {
             } else {
                 g.cache.elements = None;
             }
-            g.dev.seen.saw_tree(&tree);
+            g.cache.seen.saw_tree(&tree);
             return Ok(tree);
         }
         if overlays { self.tree(g, Duration::ZERO).await } else { self.tree_without_overlays(g).await }
@@ -253,7 +253,7 @@ impl Daemon {
             && !text.is_empty()
             && !reachable_exact_matching(&tree, sel, index);
         // 点之前刚读的树就是操作前的界面（比操作开始前记下的更新）
-        g.dev.before_action = Some(std::mem::take(&mut g.dev.seen));
+        g.cache.before_action = Some(std::mem::take(&mut g.cache.seen));
         let matches = elements::find_matching(&tree.elements, sel);
         if matches.is_empty() {
             let limited = self.snapshot_note(g, &tree);
@@ -373,7 +373,7 @@ impl Daemon {
                     current_pid = Some(pid);
                 }
                 if let Some(rot) = self.native_rotation(g).await {
-                    g.dev.last_rotation = Some((Instant::now(), rot));
+                    self.observe_rotation(g, rot, crate::core::RotationSource::SpringBoard).await;
                     current_landscape = Some(rot.is_landscape());
                     measured_rot = Some(rot);
                 }

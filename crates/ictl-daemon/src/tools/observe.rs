@@ -19,7 +19,7 @@ impl Daemon {
             && t.elapsed() <= max_age
         {
             let tree = tree.clone();
-            g.dev.seen.saw_tree(&tree);
+            g.cache.seen.saw_tree(&tree);
             return Ok((tree, true));
         }
         let tree = match self.route(g) {
@@ -28,7 +28,7 @@ impl Daemon {
             Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
         };
         g.cache.elements = Some((Instant::now(), tree.clone()));
-        g.dev.seen.saw_tree(&tree);
+        g.cache.seen.saw_tree(&tree);
         Ok((tree, false))
     }
 
@@ -46,7 +46,7 @@ impl Daemon {
         } else {
             g.cache.elements = None;
         }
-        g.dev.seen.saw_tree(&tree);
+        g.cache.seen.saw_tree(&tree);
         Ok(tree)
     }
 
@@ -66,7 +66,7 @@ impl Daemon {
                 Route::Hid | Route::Unavailable => false,
             };
             if locked {
-                g.dev.unlocked_at = None;
+                g.cache.unlocked_at = None;
                 return Err(ictl_l10n::tr!(
                     "手机锁着：只看不操作时不会替你解锁",
                     "The phone is locked: it isn't unlocked for someone who only watches"
@@ -162,7 +162,7 @@ impl Daemon {
             msg
         };
         let change = self.change_note(g, Some(&tree)).await;
-        g.dev.seen.saw_tree(&tree);
+        g.cache.seen.saw_tree(&tree);
         // 紧接着的 then=elements 直接用这棵树
         g.cache.elements = Some((Instant::now(), tree));
         Ok(msg + &change + &note)
@@ -196,14 +196,14 @@ impl Daemon {
             msg
         };
         let change = self.change_note(g, Some(&tree)).await;
-        g.dev.seen.saw_tree(&tree);
+        g.cache.seen.saw_tree(&tree);
         g.cache.elements = Some((Instant::now(), tree));
         Ok(msg + &change + &note)
     }
 
     /// Captures one raw PNG and computes its motion-comparison thumbnail. When `cache` is true, keeps the decoded
-    /// image and thumbnail in `Inner::screenshot_cache` for an immediately following `then=screenshot` (`motion_note`
-    /// passes `false` so a frame caught mid-loading is never reused).
+    /// image and thumbnail in [`crate::core::SessionCaches::screenshot`] for an immediately following
+    /// `then=screenshot` (`motion_note` passes `false` so a frame caught mid-loading is never reused).
     async fn capture_thumb(&self, g: &mut Inner, cache: bool) -> crate::error::Result<Vec<u8>> {
         let (png, via) = self.raw_png(g).await?;
         let captured_at = Instant::now();
@@ -223,22 +223,22 @@ impl Daemon {
         }
     }
 
-    /// 操作做完、界面稳定后，和操作前（[`PerDevice::before_action`](crate::core::PerDevice)）比有没有变化，
+    /// 操作做完、界面稳定后，和操作前（[`SessionCaches::before_action`](crate::core::SessionCaches::before_action)）比有没有变化，
     /// 接在 settle 结果后面的说明。`tree`：稳定时读到的元素树（看画面判断稳定时为 None，用记下的画面指纹）。
     /// 操作前只截过图、没读过元素树时，补截一张图来比（约 0.3 秒）；操作前什么都没看过就不说
     async fn change_note(&self, g: &mut Inner, tree: Option<&Tree>) -> String {
-        let Some(before) = g.dev.before_action.take() else { return String::new() };
-        let mut thumb = g.dev.seen.thumb.clone();
+        let Some(before) = g.cache.before_action.take() else { return String::new() };
+        let mut thumb = g.cache.seen.thumb.clone();
         if before.tree.as_ref().zip(tree).is_none()
             && before.thumb.is_some()
             && thumb.is_none()
             && let Ok(t) = self.capture_thumb(g, true).await
         {
-            g.dev.seen.saw_thumb(t.clone());
+            g.cache.seen.saw_thumb(t.clone());
             thumb = Some(t);
         }
         let change = compare(&before, tree, thumb.as_deref());
-        let n = g.dev.repeats.settled(change);
+        let n = g.cache.repeats.settled(change);
         change_text(change) + &repeat_text(n)
     }
 
@@ -254,10 +254,11 @@ impl Daemon {
         // fetching an extra 3–5 MB CoreDevice PNG.
         if self.native(g)
             && let Some(feed) = g.session.tunnel.as_mut().and_then(Tunnel::open_hid).and_then(|h| h.screen_feed())
-            && let Some((msg, thumb)) = feed_settle::settle_from_feed(&mut g.session.feed_decoder, feed, t0, max).await
+            && let Some((msg, thumb)) =
+                feed_settle::settle_from_feed(&mut g.session.hid.feed_decoder, feed, t0, max).await
         {
-            g.session.hid_used = Some(Instant::now());
-            g.dev.seen.saw_thumb(thumb);
+            g.session.hid.used = Some(Instant::now());
+            g.cache.seen.saw_thumb(thumb);
             return Ok(msg);
         }
         let deadline = t0 + max;
@@ -265,7 +266,7 @@ impl Daemon {
         loop {
             let cur = self.capture_thumb(g, true).await?;
             // 最后一帧就是操作后的画面：和操作前比（[`Self::change_note`]），也是下一个操作的「操作前」
-            g.dev.seen.saw_thumb(cur.clone());
+            g.cache.seen.saw_thumb(cur.clone());
             if let Some(p) = &prev {
                 let m = imaging::thumb_motion(p, &cur);
                 if m.mean < VISUAL_STILL {
@@ -308,9 +309,9 @@ impl Daemon {
         };
         if self.native(g)
             && let Some(feed) = g.session.tunnel.as_mut().and_then(Tunnel::open_hid).and_then(|h| h.screen_feed())
-            && let Some(moving) = feed_settle::motion_from_feed(&mut g.session.feed_decoder, feed).await
+            && let Some(moving) = feed_settle::motion_from_feed(&mut g.session.hid.feed_decoder, feed).await
         {
-            g.session.hid_used = Some(Instant::now());
+            g.session.hid.used = Some(Instant::now());
             return if moving { moving_msg() } else { String::new() };
         }
         let mut thumbs = Vec::new();
@@ -670,7 +671,7 @@ pub(super) fn no_elements_text(filter: &str, total: usize) -> String {
 }
 
 /// 有人读过的界面：元素树、画面指纹（截图时记下），从上一个操作做完以后算。
-/// 下一个操作开始时它就是「操作前的界面」（[`PerDevice::before_action`](crate::core::PerDevice)）
+/// 下一个操作开始时它就是「操作前的界面」（[`SessionCaches::before_action`](crate::core::SessionCaches::before_action)）
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Seen {
     at: Option<Instant>,
@@ -734,7 +735,7 @@ pub(super) fn change_text(c: Change) -> String {
 }
 
 /// 同一个操作原样连续做了几次、界面都没变。操作开始时 [`Self::start`]，等界面稳定比较完 [`Self::settled`]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Repeats {
     /// 正在做的操作
     acting: Option<String>,

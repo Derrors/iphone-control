@@ -79,7 +79,7 @@ impl Drop for Viewer {
                 }
             }
             // the idle countdown starts now
-            g.session.hid_used = Some(Instant::now());
+            g.session.hid.used = Some(Instant::now());
         });
     }
 }
@@ -318,7 +318,7 @@ impl Daemon {
             return None;
         }
         let feed = self.open_feed(&mut g, expect_udid, low_bandwidth).await.ok()?;
-        g.session.hid_used = Some(Instant::now());
+        g.session.hid.used = Some(Instant::now());
         let frames = feed.subscribe()?;
         Some((feed, frames))
     }
@@ -341,7 +341,7 @@ impl Daemon {
         if low_bandwidth {
             g.session.low_bandwidth_viewers += 1;
         }
-        g.session.hid_used = Some(Instant::now());
+        g.session.hid.used = Some(Instant::now());
         Ok((feed, Viewer(self.clone(), low_bandwidth), g.conn.connected_at))
     }
 
@@ -519,19 +519,21 @@ mod tests {
         let (d, dir) = test_daemon("stream-stale-rotation");
         let mut g = d.inner.lock().await;
         let rotation = Rotation::UpsideDown;
-        crate::core::update_display_geometry(
-            &mut g.dev.display,
-            Some((ScreenSize { width: 393., height: 852. }, rotation)),
-        );
-        g.dev.display_verified_at = Some(Instant::now());
-        g.dev.last_rotation = Some((Instant::now(), rotation));
-        g.dev.touch_rotation = Some(rotation);
+        d.record_display_sample(
+            &mut g,
+            Some(ScreenSize { width: 393., height: 852. }),
+            Some(rotation),
+            false,
+            crate::core::RotationSource::Wda,
+        )
+        .await;
+        g.session.hid.touch_rotation = Some(rotation);
         drop(g);
 
         assert_eq!(d.current_rotation().await, None);
         let g = d.inner.lock().await;
         assert!(g.dev.display.is_none());
-        assert!(g.dev.touch_rotation.is_none());
+        assert!(g.session.hid.touch_rotation.is_none());
         crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 

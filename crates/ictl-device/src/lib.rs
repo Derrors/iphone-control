@@ -1222,6 +1222,9 @@ impl Tunnel {
 /// Upper bound on waiting for the userspace TCP/TUN adapter (`jktcp`) to flush and shut down on teardown.
 /// When a wireless device disappears without sending RST and the peer socket send buffer is full, `adapter.close()`
 /// can block indefinitely in `flush_outbox`; capping it prevents callers holding the daemon device lock from wedging.
+/// Note: on timeout, dropping the handle unblocks the caller immediately, but the `jktcp` driver task can remain
+/// parked in `flush_outbox` (`self.peer.write(...).await`) holding its socket fd until the write errors out; the
+/// root fix is bounding `flush_outbox` in `Derrors/jktcp` (tracked in Track F3).
 const ADAPTER_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Awaits `close` for at most `limit`, returning `true` if it finished in time and `false` on timeout.

@@ -292,7 +292,7 @@ pub fn args(kind: &Kind, w: u32, h: u32, qp: u8, old: bool) -> Vec<String> {
             }
         }
         Kind::Qsv | Kind::V4l2m2m | Kind::Native | Kind::VideoToolbox => (Vec::new(), sw_scale),
-        Kind::X264 => (Vec::new(), format!("scale={w}:{h},format=yuv420p")),
+        Kind::X264 => (Vec::new(), format!("scale={w}:{h}")),
     };
     let mut a = common_prefix_args();
     a.extend(strings(&["-fflags", "nobuffer"]));
@@ -308,6 +308,9 @@ pub fn args(kind: &Kind, w: u32, h: u32, qp: u8, old: bool) -> Vec<String> {
     ]));
     a.extend(strings(&["-vf", &filter]));
     a.extend(encoder_codec_args(kind, qp, old));
+    if matches!(kind, Kind::X264) {
+        a.extend(strings(&["-pix_fmt", "yuv420p"]));
+    }
     a.extend(flv_output_args(GOP_FRAMES));
     a
 }
@@ -1281,5 +1284,262 @@ mod tests {
         other_dev.devices = vec!["dri:renderD128:0x8086:0x1234".into()];
         assert_eq!(load_encoder_cache(&path, &other_dev), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mjpeg_args_snapshots_cover_all_kinds_and_versions() {
+        let vaapi_node = PathBuf::from("/dev/dri/renderD128");
+        let cases: &[(Kind, bool, &str)] = &[
+            (
+                Kind::Nvenc { hw_jpeg: true },
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -hwaccel cuda -hwaccel_output_format cuda -f mpjpeg -i pipe:0 -fps_mode passthrough -an -vf scale_cuda=968:2098:format=nv12 -c:v h264_nvenc -preset p4 -tune ll -rc constqp -qp 20 -delay 0 -zerolatency 1 -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::Nvenc { hw_jpeg: true },
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -hwaccel cuda -hwaccel_output_format cuda -f mpjpeg -i pipe:0 -vsync passthrough -an -vf scale_cuda=968:2098:format=nv12 -c:v h264_nvenc -preset p4 -tune ll -rc constqp -qp 20 -delay 0 -zerolatency 1 -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::Nvenc { hw_jpeg: false },
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -fps_mode passthrough -an -vf scale=968:2098,format=nv12 -c:v h264_nvenc -preset p4 -tune ll -rc constqp -qp 20 -delay 0 -zerolatency 1 -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::Nvenc { hw_jpeg: false },
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -vsync passthrough -an -vf scale=968:2098,format=nv12 -c:v h264_nvenc -preset p4 -tune ll -rc constqp -qp 20 -delay 0 -zerolatency 1 -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::Vaapi { node: vaapi_node.clone(), hw_jpeg: true },
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -hwaccel vaapi -hwaccel_device /dev/dri/renderD128 -hwaccel_output_format vaapi -f mpjpeg -i pipe:0 -fps_mode passthrough -an -vf scale_vaapi=w=968:h=2098:format=nv12 -c:v h264_vaapi -rc_mode CQP -qp 20 -async_depth 1 -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::Vaapi { node: vaapi_node.clone(), hw_jpeg: true },
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -hwaccel vaapi -hwaccel_device /dev/dri/renderD128 -hwaccel_output_format vaapi -f mpjpeg -i pipe:0 -vsync passthrough -an -vf scale_vaapi=w=968:h=2098:format=nv12 -c:v h264_vaapi -rc_mode CQP -qp 20 -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::Vaapi { node: vaapi_node.clone(), hw_jpeg: false },
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -vaapi_device /dev/dri/renderD128 -f mpjpeg -i pipe:0 -fps_mode passthrough -an -vf scale=968:2098,format=nv12,hwupload -c:v h264_vaapi -rc_mode CQP -qp 20 -async_depth 1 -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::Vaapi { node: vaapi_node, hw_jpeg: false },
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -vaapi_device /dev/dri/renderD128 -f mpjpeg -i pipe:0 -vsync passthrough -an -vf scale=968:2098,format=nv12,hwupload -c:v h264_vaapi -rc_mode CQP -qp 20 -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::Qsv,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -fps_mode passthrough -an -vf scale=968:2098,format=nv12 -c:v h264_qsv -global_quality 20 -look_ahead 0 -async_depth 1 -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::Qsv,
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -vsync passthrough -an -vf scale=968:2098,format=nv12 -c:v h264_qsv -global_quality 20 -look_ahead 0 -async_depth 1 -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::V4l2m2m,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -fps_mode passthrough -an -vf scale=968:2098,format=nv12 -c:v h264_v4l2m2m -b:v 4000k -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::V4l2m2m,
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -vsync passthrough -an -vf scale=968:2098,format=nv12 -c:v h264_v4l2m2m -b:v 4000k -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::Native,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -fps_mode passthrough -an -vf scale=968:2098,format=nv12 -c:v h264_videotoolbox -realtime 1 -b:v 4000k -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::Native,
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -vsync passthrough -an -vf scale=968:2098,format=nv12 -c:v h264_videotoolbox -realtime 1 -b:v 4000k -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::VideoToolbox,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -fps_mode passthrough -an -vf scale=968:2098,format=nv12 -c:v h264_videotoolbox -realtime 1 -b:v 4000k -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::VideoToolbox,
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -vsync passthrough -an -vf scale=968:2098,format=nv12 -c:v h264_videotoolbox -realtime 1 -b:v 4000k -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::X264,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -fps_mode passthrough -an -vf scale=968:2098 -c:v libx264 -preset veryfast -tune zerolatency -crf 19 -pix_fmt yuv420p -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::X264,
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -vsync passthrough -an -vf scale=968:2098 -c:v libx264 -preset veryfast -tune zerolatency -crf 19 -pix_fmt yuv420p -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+        ];
+        for (kind, old, expected) in cases {
+            let got = args(kind, 968, 2097, 20, *old);
+            let exp: Vec<String> = expected.split_whitespace().map(str::to_owned).collect();
+            assert_eq!(got, exp, "args mismatch for kind={kind:?} old={old}");
+        }
+    }
+
+    #[test]
+    fn hevc_args_snapshots_cover_all_kinds_and_options() {
+        assert!(hevc_args_with(&Kind::Native, None, 20, false, false, false).is_none());
+        assert!(hevc_args_with(&Kind::Native, Some((430.0, 932.0)), 26, true, true, true).is_none());
+
+        struct HevcCase {
+            kind: Kind,
+            points: Option<(f64, f64)>,
+            qp: u8,
+            old: bool,
+            hw_decode: bool,
+            downscale: bool,
+            expected: &'static str,
+        }
+        let case = |kind, points, qp, old, hw_decode, downscale, expected| HevcCase {
+            kind,
+            points,
+            qp,
+            old,
+            hw_decode,
+            downscale,
+            expected,
+        };
+        let va = Kind::Vaapi { node: PathBuf::from("/dev/dri/renderD128"), hw_jpeg: true };
+        let pts = Some((932.0, 430.0));
+        let cases = [
+            case(
+                Kind::Nvenc { hw_jpeg: true },
+                None,
+                20,
+                false,
+                false,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -fps_mode passthrough -an -vf format=nv12 -c:v h264_nvenc -preset p4 -tune ll -rc constqp -qp 20 -delay 0 -zerolatency 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                Kind::Nvenc { hw_jpeg: false },
+                pts,
+                26,
+                true,
+                true,
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -hwaccel cuda -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',fps=30,format=nv12 -c:v h264_nvenc -preset p4 -tune ll -rc constqp -qp 26 -delay 0 -zerolatency 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                va.clone(),
+                None,
+                20,
+                false,
+                false,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -vaapi_device /dev/dri/renderD128 -f hevc -i pipe:0 -fps_mode passthrough -an -vf format=nv12,hwupload -c:v h264_vaapi -rc_mode CQP -qp 20 -async_depth 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                va.clone(),
+                pts,
+                26,
+                false,
+                true,
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va -hwaccel vaapi -hwaccel_device va -f hevc -i pipe:0 -fps_mode passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',fps=30,format=nv12,hwupload -c:v h264_vaapi -rc_mode CQP -qp 26 -async_depth 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                va,
+                None,
+                20,
+                true,
+                false,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -vaapi_device /dev/dri/renderD128 -f hevc -i pipe:0 -vsync passthrough -an -vf format=nv12,hwupload -c:v h264_vaapi -rc_mode CQP -qp 20 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                Kind::Qsv,
+                None,
+                20,
+                false,
+                false,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -fps_mode passthrough -an -vf format=nv12 -c:v h264_qsv -global_quality 20 -look_ahead 0 -async_depth 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                Kind::Qsv,
+                pts,
+                20,
+                true,
+                true,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -hwaccel qsv -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,format=nv12 -c:v h264_qsv -global_quality 20 -look_ahead 0 -async_depth 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                Kind::V4l2m2m,
+                None,
+                20,
+                false,
+                true,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -fps_mode passthrough -an -vf format=nv12 -c:v h264_v4l2m2m -b:v 4000k -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                Kind::V4l2m2m,
+                pts,
+                26,
+                true,
+                false,
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',fps=30,format=nv12 -c:v h264_v4l2m2m -b:v 2000k -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                Kind::VideoToolbox,
+                None,
+                20,
+                false,
+                false,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -fps_mode passthrough -an -vf format=nv12 -c:v h264_videotoolbox -realtime 1 -b:v 4000k -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                Kind::VideoToolbox,
+                pts,
+                26,
+                true,
+                true,
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -hwaccel videotoolbox -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',fps=30,format=nv12 -c:v h264_videotoolbox -realtime 1 -b:v 2000k -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                Kind::X264,
+                None,
+                20,
+                false,
+                false,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -fps_mode passthrough -an -vf format=yuv420p -c:v libx264 -preset veryfast -tune zerolatency -crf 19 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                Kind::X264,
+                pts,
+                26,
+                true,
+                true,
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',fps=30,format=yuv420p -c:v libx264 -preset veryfast -tune zerolatency -crf 25 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+        ];
+        for c in &cases {
+            let got = hevc_args_with(&c.kind, c.points, c.qp, c.old, c.hw_decode, c.downscale).unwrap();
+            let exp: Vec<String> = c.expected.split_whitespace().map(str::to_owned).collect();
+            assert_eq!(
+                got, exp,
+                "hevc_args_with mismatch for kind={:?} points={:?} qp={} old={} hw_decode={} downscale={}",
+                c.kind, c.points, c.qp, c.old, c.hw_decode, c.downscale
+            );
+        }
     }
 }

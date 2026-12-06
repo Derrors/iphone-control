@@ -8,7 +8,6 @@ pub use ictl_protocol::{ButtonWays, DetachedWda, DeviceProfile, Persisted, Resig
 /// Daemon-local persistence and screen-size adapter methods for [`Persisted`].
 pub(crate) trait PersistedIo: Sized {
     fn load(path: &Path) -> Self;
-    fn save(&self, path: &Path);
     async fn save_async(&self, path: std::path::PathBuf);
     async fn try_save_async(&self, path: std::path::PathBuf) -> std::io::Result<()>;
     fn screen_size_for(&self, udid: Option<&str>) -> Option<ictl_device::ScreenSize>;
@@ -29,12 +28,6 @@ impl PersistedIo for Persisted {
             );
             Self::default()
         })
-    }
-
-    fn save(&self, path: &Path) {
-        if let Err(e) = self.try_save(path) {
-            tracing::warn!("{}", ictl_l10n::log_trf!("保存 state.json 失败：{e}", "Saving state.json failed: {e}"));
-        }
     }
 
     async fn save_async(&self, path: std::path::PathBuf) {

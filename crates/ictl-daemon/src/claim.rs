@@ -64,10 +64,20 @@ enum Leased {
 }
 
 impl Daemon {
+    /// Registry scan when this is the default instance and named instances exist (or the registry cannot be read).
+    /// Returns `None` when unrestricted. Reused by [`Self::round_target_at`] so it only scans once per round.
+    fn restricted_scan(&self) -> Option<std::io::Result<crate::instance::Scan>> {
+        if self.cfg.instance.is_some() {
+            return None;
+        }
+        let scan = self.registry_scan();
+        scan.as_ref().map_or(true, |s| s.any()).then_some(scan)
+    }
+
     /// Whether this is the default instance while named ones are registered or being added: then it controls only
     /// the device selected for it. A registry that can't be read counts as having some
     pub(crate) fn restricted(&self) -> bool {
-        self.cfg.instance.is_none() && self.registry_scan().map(|s| s.any()).unwrap_or(true)
+        self.restricted_scan().is_some()
     }
 
     /// How this instance's lease describes it
@@ -104,13 +114,15 @@ impl Daemon {
     pub(crate) async fn round_target_at(self: &Arc<Self>, g: &mut Inner, now: Instant) -> Round {
         let ownership = if let Some(u) = self.pinned(g) {
             Ownership::Fixed(u)
-        } else if self.restricted() {
+        } else if let Some(scan) = self.restricted_scan() {
             // the device controlled now is kept, as if selected (`instance add` is about to pin it): none other is
             // chosen, and none a named instance has or is getting
-            let keep =
-                g.conn.device.as_ref().map(|d| d.udid.clone()).filter(|u| {
-                    crate::instance::scan(&self.cfg.registry_dir()).is_ok_and(|s| s.reserved_by(u).is_none())
-                });
+            let keep = g
+                .conn
+                .device
+                .as_ref()
+                .map(|d| d.udid.clone())
+                .filter(|u| scan.as_ref().is_ok_and(|s| s.reserved_by(u).is_none()));
             match keep {
                 Some(u) => Ownership::Fixed(u),
                 None => {

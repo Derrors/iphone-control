@@ -75,7 +75,7 @@ impl Daemon {
                 Ok((mounted, stopped, prepared_tunnel)) => {
                     g.dev.ddi_failures = 0;
                     if let Some((udid, s)) = stopped {
-                        self.detached_stopped(g, &udid, s);
+                        self.detached_stopped(g, &udid, s).await;
                     }
                     if let Some(v) = mounted {
                         if let Some(t) = prepared_tunnel {
@@ -192,7 +192,7 @@ impl Daemon {
 
     /// What became of the WDA launched in the background earlier on `udid`, a phone driven natively: forgotten once
     /// it is gone; one that may still run stays recorded (tried again the next time the phone is prepared)
-    fn detached_stopped(&self, g: &mut Inner, udid: &str, s: StoppedWda) {
+    async fn detached_stopped(&self, g: &mut Inner, udid: &str, s: StoppedWda) {
         let pid = match s {
             StoppedWda::Ended(pid) => {
                 self.log.log(&ictl_l10n::log_trf!(
@@ -217,7 +217,7 @@ impl Daemon {
             tracing::warn!("removing the background WDA record of {udid} failed: {e}");
         }
         if g.persisted.forget_detached(udid, Some(pid)) {
-            g.persisted.save(&self.cfg.state_file());
+            g.persisted.save_async(self.cfg.state_file()).await;
         }
     }
 

@@ -205,8 +205,10 @@ impl Daemon {
 
     /// 每次 HID 触摸前重新截图核对横竖，不依赖上次截图（转屏、回主屏、解锁都可能改变方向）。
     /// 截图只给宽高，不能分辨横屏左右；短暂掉线时借用近期实测方向，过期或不匹配就不触摸。
-    /// A device below iOS 27 has no HID fallback: said at once, like every other action, not after a screenshot
-    /// whose orientation doesn't matter (it used to answer "landscape without a fresh WDA rotation… or turn it")
+    ///
+    /// Backstop: callers already gate HID fallback on [`After::has_hid`] before entering this helper; rejecting
+    /// `After::None` / `Route::Unavailable` here ensures a future caller without that guard still fails fast with
+    /// [`wda_down`] rather than taking a pointless screenshot.
     async fn hid_touch_rotation(&self, g: &mut Inner) -> crate::error::Result<Rotation> {
         let native = match self.route(g) {
             Route::Wda { then: After::Native, .. } | Route::Native => true,

@@ -98,7 +98,7 @@ impl Daemon {
             "WDA is considered stuck: {why}; restarting WDA"
         ));
         // 后台启动的那个不能再接上：忘掉它，重新后台启动时会先结束它
-        self.forget_detached_here(g);
+        self.forget_detached_here(g).await;
         self.update_display(g, None).await;
         self.drop_session(g).await;
         let (Some(device), Some(bundle)) = (g.conn.device.clone(), g.persisted.wda_bundle.clone()) else { return };
@@ -109,18 +109,18 @@ impl Daemon {
 
     /// Forgets the background WDA recorded for the device in use (it didn't answer): the next background launch
     /// replaces it
-    pub(super) fn forget_detached_here(&self, g: &mut Inner) {
+    pub(super) async fn forget_detached_here(&self, g: &mut Inner) {
         let Some(udid) = g.conn.device.as_ref().map(|d| d.udid.clone()) else { return };
-        self.forget_detached_for(g, &udid);
+        self.forget_detached_for(g, &udid).await;
     }
 
     /// Called only with the device lease, including the pass held by a re-sign installation.
-    pub(super) fn forget_detached_for(&self, g: &mut Inner, udid: &str) {
+    pub(super) async fn forget_detached_for(&self, g: &mut Inner, udid: &str) {
         if let Err(e) = crate::adopt::remove(&self.cfg.adopt_dir(), udid) {
             tracing::warn!("removing the background WDA record of {udid} failed: {e}");
         }
         if g.persisted.forget_detached(udid, None) {
-            g.persisted.save(&self.cfg.state_file());
+            g.persisted.save_async(self.cfg.state_file()).await;
         }
     }
 
@@ -197,7 +197,7 @@ impl Daemon {
             g.dev.foreign_wda = None;
             return None;
         }
-        g.persisted.save(&self.cfg.state_file());
+        g.persisted.save_async(self.cfg.state_file()).await;
         self.log.log(&ictl_l10n::log_trf!(
             "接手这台设备上已装的 WDA（{}，本机账号签的），不用重新签名",
             "Took over the WDA installed on this device ({}, signed by this host's account), no signing needed",
@@ -207,8 +207,16 @@ impl Daemon {
     }
 
     /// The background WDA launched on or attached to on `udid`, recorded for whoever controls the device next. The
-    /// default instance also writes it where 0.3.2 looks (state.json), so a downgrade still ends it
-    fn record_adopt(&self, g: &mut Inner, udid: &str, pid: u64, address: std::net::IpAddr, proof: Proof) {
+    /// default instance also writes it where 0.3.2 looks (state.json), so a downgrade still ends it — only when the
+    /// primary adopt record succeeds, keeping the two records consistent.
+    pub(crate) async fn record_adopt(
+        &self,
+        g: &mut Inner,
+        udid: &str,
+        pid: u64,
+        address: std::net::IpAddr,
+        proof: Proof,
+    ) {
         let Some(bundle) = g.persisted.wda_bundle.clone() else { return };
         let r = crate::adopt::Record {
             pid,
@@ -224,9 +232,10 @@ impl Daemon {
         };
         if let Err(e) = crate::adopt::write(&self.cfg.adopt_dir(), udid, r) {
             tracing::warn!("writing the background WDA record of {udid} failed: {e}");
+            return;
         }
         if self.cfg.instance.is_none() && g.persisted.record_detached(udid, pid, address) {
-            g.persisted.save(&self.cfg.state_file());
+            g.persisted.save_async(self.cfg.state_file()).await;
         }
     }
 
@@ -405,11 +414,11 @@ impl Daemon {
                     return;
                 }
                 if let Some(key) = g.conn.device.as_ref().map(|d| d.udid.clone()) {
-                    let transport = client.transport();
-                    self.record_adopt(g, &key, detached.pid(), transport.bind_address(), *proof);
+                    let transport = client.transport().clone();
+                    self.record_adopt(g, &key, detached.pid(), transport.bind_address(), *proof).await;
                     self.mjpeg_route.send_replace(Some(crate::mjpeg::PublishedRoute {
                         udid: key,
-                        transport: transport.clone(),
+                        transport,
                         usb_mux_generation: g
                             .conn
                             .device
@@ -455,7 +464,7 @@ impl Daemon {
                 };
                 g.session.backoff.failed(Instant::now());
                 // 接上的后台 WDA 没应答：忘掉它，下一次重新后台启动（会先结束它）
-                self.forget_detached_here(g);
+                self.forget_detached_here(g).await;
                 // StartFailed 自己就以「WDA 启动失败：」开头，日志和状态里再加一遍就重复了
                 let e = match e {
                     WdaError::StartFailed(m) | WdaError::NotReadyInTime(m) => m.to_string(),
@@ -585,6 +594,29 @@ mod tests {
         let moved = crate::adopt::read(&daemon.cfg.adopt_dir(), "TEST").unwrap().unwrap();
         assert_eq!(moved.address(), Some("fd35:a1::1".parse().unwrap()));
         assert!(!moved.loopback);
+        crate::core::tests::cleanup_test_daemon(&daemon, dir);
+    }
+
+    #[tokio::test]
+    async fn record_adopt_skips_legacy_state_when_primary_write_fails() {
+        let (daemon, dir) = crate::core::tests::test_daemon("wda-adopt-write-fail");
+        let mut inner = daemon.inner.lock().await;
+        inner.persisted.wda_bundle = Some("example.wda".into());
+        // Place a plain file where `adopt_dir()` expects a directory so `adopt::write` fails.
+        std::fs::write(daemon.cfg.adopt_dir(), b"not a directory").unwrap();
+        daemon
+            .record_adopt(
+                &mut inner,
+                "TEST-UDID",
+                777,
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                Proof::default(),
+            )
+            .await;
+        assert!(
+            inner.persisted.detached_binding("TEST-UDID").is_none(),
+            "legacy state.json must not record a detached WDA when primary adopt::write failed"
+        );
         crate::core::tests::cleanup_test_daemon(&daemon, dir);
     }
 }

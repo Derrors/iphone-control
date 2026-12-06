@@ -142,61 +142,91 @@ pub(crate) fn ensure_dir(dir: &Path) -> io::Result<()> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
-/// Takes the lease of `udid` if no one holds it, describing the holder as `holder`. Never waits
-pub fn try_claim(dir: &Path, udid: &str, holder: Holder) -> io::Result<Claim> {
+const CLAIM_ATTEMPTS: usize = 3;
+const CLAIM_RETRY_GAP: std::time::Duration = std::time::Duration::from_millis(5);
+
+fn open_lease_file(dir: &Path, udid: &str) -> io::Result<File> {
     let p = path(dir, udid)?;
     ensure_dir(dir)?;
     // std opens with O_CLOEXEC: a child the daemon starts doesn't keep the lease after it ends
-    let file = ictl_fs::open_lock_file(&p, 0o600)?;
+    ictl_fs::open_lock_file(&p, 0o600)
+}
+
+/// One non-blocking claim attempt: `Ok(None)` = lock acquired, `Ok(Some(hint))` = still held on final try,
+/// `Err(WouldBlock)` = retry after [`CLAIM_RETRY_GAP`], `Err(other)` = I/O error.
+fn try_lock_once(file: &File, last_try: bool) -> io::Result<Option<Option<Holder>>> {
+    match ictl_fs::try_flock_nonblocking(file, true) {
+        Ok(()) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock && last_try => Ok(Some(live_hint(file))),
+        Err(e) => Err(e),
+    }
+}
+
+fn finish_claim(file: File, udid: &str, holder: Holder) -> io::Result<Claim> {
+    write_hint(&file, &holder)?;
+    Ok(Claim::Got(Lease { file: std::sync::Arc::new(file), udid: udid.to_owned(), described: holder }))
+}
+
+/// Takes the lease of `udid` if no one holds it, describing the holder as `holder`. Never waits
+pub fn try_claim(dir: &Path, udid: &str, holder: Holder) -> io::Result<Claim> {
+    let file = open_lease_file(dir, udid)?;
     // a few tries a few milliseconds apart: [`holder`] takes a shared lock for an instant on a lease no one holds
-    for tries_left in (0..3).rev() {
-        match ictl_fs::try_flock_nonblocking(&file, true) {
-            Ok(()) => break,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if tries_left == 0 {
-                    return Ok(Claim::Held(read_hint(&file)));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+    for tries_left in (0..CLAIM_ATTEMPTS).rev() {
+        match try_lock_once(&file, tries_left == 0) {
+            Ok(None) => return finish_claim(file, udid, holder),
+            Ok(Some(hint)) => return Ok(Claim::Held(hint)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(CLAIM_RETRY_GAP),
             Err(e) => return Err(e),
         }
     }
-    write_hint(&file, &holder)?;
-    Ok(Claim::Got(Lease { file: std::sync::Arc::new(file), udid: udid.to_owned(), described: holder }))
+    unreachable!("loop always returns on tries_left == 0")
 }
 
 /// Async variant of [`try_claim`] for Tokio / `LocalSet` callers: retries with `tokio::time::sleep` instead of
 /// blocking the executor thread via `std::thread::sleep`.
 pub async fn try_claim_async(dir: &Path, udid: &str, holder: Holder) -> io::Result<Claim> {
-    let p = path(dir, udid)?;
-    ensure_dir(dir)?;
-    let file = ictl_fs::open_lock_file(&p, 0o600)?;
-    for tries_left in (0..3).rev() {
-        match ictl_fs::try_flock_nonblocking(&file, true) {
-            Ok(()) => break,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if tries_left == 0 {
-                    return Ok(Claim::Held(read_hint(&file)));
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
+    let file = open_lease_file(dir, udid)?;
+    for tries_left in (0..CLAIM_ATTEMPTS).rev() {
+        match try_lock_once(&file, tries_left == 0) {
+            Ok(None) => return finish_claim(file, udid, holder),
+            Ok(Some(hint)) => return Ok(Claim::Held(hint)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => tokio::time::sleep(CLAIM_RETRY_GAP).await,
             Err(e) => return Err(e),
         }
     }
-    write_hint(&file, &holder)?;
-    Ok(Claim::Got(Lease { file: std::sync::Arc::new(file), udid: udid.to_owned(), described: holder }))
+    unreachable!("loop always returns on tries_left == 0")
 }
 
-/// What the holder of `udid`'s lease says of itself, without taking it; `None` when no one holds it or the hint can't
-/// be read
+/// Best-effort liveness probe via `kill(pid, 0)`: returns `true` when the PID exists (including `EPERM` when owned by
+/// another user) and `false` on `ESRCH` or invalid/zero PIDs, filtering stale hints from exited processes.
+fn pid_alive(pid: u32) -> bool {
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if raw <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 only probes process existence without delivering a signal.
+    if unsafe { libc::kill(raw, 0) } == 0 {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+fn live_hint(file: &File) -> Option<Holder> {
+    read_hint(file).filter(|h| pid_alive(h.pid))
+}
+
+/// What the holder of `udid`'s lease says of itself, without taking it; `None` when no one holds it, the hint can't
+/// be read, or the recorded PID has already exited
 pub fn holder(dir: &Path, udid: &str) -> Option<Holder> {
     let file = File::open(path(dir, udid).ok()?).ok()?;
     let probe = file.try_clone().ok()?;
-    // held: a shared lock can't be taken while an exclusive one is
-    if ictl_fs::FileLock::try_lock_shared_file(probe).is_ok() {
-        return None;
+    // held: a shared lock fails with WouldBlock while an exclusive lock is held; any other error is treated as unknown.
+    match ictl_fs::FileLock::try_lock_shared_file(probe) {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => live_hint(&file),
+        _ => None,
     }
-    read_hint(&file)
 }
 
 /// Serializes `holder` into an exact [`HINT_LEN`]-byte space-padded JSON record.
@@ -345,6 +375,31 @@ mod tests {
             other => panic!("expected Held(Some), got {other:?}"),
         }
         drop(l);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn holder_and_try_claim_ignore_dead_pid_hints() {
+        let d = dir();
+        let Claim::Got(mut lease) = try_claim(&d, "DEAD", Holder::instance("live")).unwrap() else { panic!("free") };
+        assert_eq!(holder(&d, "DEAD").and_then(|h| h.instance_name().map(str::to_owned)).as_deref(), Some("live"));
+
+        // Spawn and reap a short-lived child to obtain a guaranteed-dead PID.
+        let mut child = std::process::Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let dead_pid = child.id();
+        let _ = child.wait().unwrap();
+        assert!(!pid_alive(dead_pid), "reaped child PID must not probe alive");
+        assert!(pid_alive(std::process::id()), "current process PID must probe alive");
+        assert!(!pid_alive(0), "PID 0 must not probe alive");
+
+        // Simulate a stale hint written by an exited process while another process holds the flock before rewriting it.
+        lease.describe(Holder { by: format!("{INSTANCE}stale"), pid: dead_pid, ..Holder::default() }).unwrap();
+        assert_eq!(holder(&d, "DEAD"), None, "holder() must filter out stale dead-PID hints");
+        assert!(
+            matches!(try_claim(&d, "DEAD", Holder::probe("other")).unwrap(), Claim::Held(None)),
+            "try_claim() must still report Held but drop stale dead-PID hint"
+        );
+        drop(lease);
         std::fs::remove_dir_all(d).unwrap();
     }
 }

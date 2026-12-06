@@ -58,12 +58,21 @@ enum Route {
         connector: ictl_device::TunnelConnector,
         address: IpAddr,
     },
+    #[cfg(any(test, feature = "test-hooks"))]
+    TestTunnel(IpAddr),
 }
 
 impl DeviceTransport {
     /// USB debug runners receive their device's USB provider directly.
     pub fn new(provider: Arc<dyn IdeviceProvider>, port: u16) -> Self {
         Self { route: Route::Provider(provider), port, idle: Default::default() }
+    }
+
+    /// Test-only tunnel transport stand-in whose [`Self::rides_tunnel`] is `true` without needing a live CoreDevice
+    /// tunnel.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn for_test_tunnel(address: IpAddr, port: u16) -> Self {
+        Self { route: Route::TestTunnel(address), port, idle: Default::default() }
     }
 
     /// On USB, through usbmuxd, checking the mux device ID and UDID pair on each dial; on Wi-Fi, through `tunnel`
@@ -86,6 +95,18 @@ impl DeviceTransport {
         match &self.route {
             Route::Provider(_) | Route::Usb(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
             Route::Tunnel { address, .. } => *address,
+            #[cfg(any(test, feature = "test-hooks"))]
+            Route::TestTunnel(address) => *address,
+        }
+    }
+
+    /// Whether this WDA transport rides over a CoreDevice tunnel (Wi-Fi), so dropping the tunnel tears down WDA too.
+    pub fn rides_tunnel(&self) -> bool {
+        match self.route {
+            Route::Tunnel { .. } => true,
+            #[cfg(any(test, feature = "test-hooks"))]
+            Route::TestTunnel(_) => true,
+            Route::Provider(_) | Route::Usb(_) => false,
         }
     }
 
@@ -100,6 +121,8 @@ impl DeviceTransport {
                 .get_socket()
                 .ok_or_else(|| unavailable(ictl_l10n::tr!("连接没有套接字", "the connection has no socket").into())),
             Route::Tunnel { connector, .. } => connector.connect(port).await.map_err(|e| unavailable(e.to_string())),
+            #[cfg(any(test, feature = "test-hooks"))]
+            Route::TestTunnel(_) => Err(unavailable("test tunnel".into())),
         }
     }
 }

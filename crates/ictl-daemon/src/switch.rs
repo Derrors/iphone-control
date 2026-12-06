@@ -26,6 +26,15 @@ pub(crate) const DRAIN: Duration = if cfg!(test) { Duration::from_millis(300) } 
 pub(crate) const EXIT_DRAIN: Duration = Duration::from_secs(20);
 /// How long it waits for a probe (another instance reading the device's details) to let go of the new one
 const PROBE_WAIT: Duration = Duration::from_secs(2);
+/// Initial backoff after a Wi-Fi->USB handoff drain times out while short operations remain active
+const HANDOFF_BACKOFF_INITIAL: Duration = Duration::from_secs(10);
+/// Upper bound on backoff between repeated handoff drain attempts
+const HANDOFF_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+fn handoff_backoff_delay(timeouts: u32) -> Duration {
+    let shift = timeouts.saturating_sub(1).min(3);
+    HANDOFF_BACKOFF_INITIAL.saturating_mul(1u32 << shift).min(HANDOFF_BACKOFF_MAX)
+}
 
 type Result<T> = crate::error::Result<T>;
 
@@ -453,12 +462,28 @@ impl Daemon {
         guard: tokio::sync::MutexGuard<'a, Inner>,
         target: &ictl_device::Endpoint,
     ) -> Option<(tokio::sync::MutexGuard<'a, Inner>, crate::admission::Handoff<'a>)> {
+        self.drain_for_handoff_with_timeout(guard, target, DRAIN).await
+    }
+
+    async fn drain_for_handoff_with_timeout<'a>(
+        &'a self,
+        guard: tokio::sync::MutexGuard<'a, Inner>,
+        target: &ictl_device::Endpoint,
+        drain_timeout: Duration,
+    ) -> Option<(tokio::sync::MutexGuard<'a, Inner>, crate::admission::Handoff<'a>)> {
         // USB is visible but Wi-Fi is still serving. Deferred rounds publish here, including their watchdog beat.
         self.publish(&guard);
+        if let Some((until, _)) = guard.conn.handoff_backoff
+            && Instant::now() < until
+        {
+            return None;
+        }
         let generation = self.gate.generation();
         let paused = self.gate.try_pause_for_handoff(&self.wake)?;
+        // Long work (Install/Resign) returns `None` immediately without closing the gate or revoking streams,
+        // and wakes us when it finishes, so it does not trigger timeout backoff.
         drop(guard);
-        let drained = self.gate.drain(DRAIN).await;
+        let drained = self.gate.drain(drain_timeout).await;
         let mut g = self.inner.lock().await;
         if self.maybe_block_identity(&mut g).await || self.gate.generation() != generation {
             // wifi off or identity failure retired the old endpoint while its work drained.
@@ -466,16 +491,24 @@ impl Daemon {
             return None;
         }
         if let Err(left) = drained {
-            tracing::info!("deferring handoff while {left} operations finish on the old endpoint");
+            let timeouts = g.conn.handoff_backoff.map_or(0, |(_, n)| n).saturating_add(1);
+            let delay = handoff_backoff_delay(timeouts);
+            g.conn.handoff_backoff = Some((Instant::now() + delay, timeouts));
+            tracing::info!(
+                "deferring handoff for {}s while {left} operations finish on the old endpoint (timeout #{timeouts})",
+                delay.as_secs()
+            );
             return None;
         }
         // Physical detach/replug can occur while the round waits without Inner.
         #[cfg(not(test))]
         self.note_connected(&mut g, self.list_endpoints().await.ok()?).await;
         if !g.conn.connected.contains(target) {
+            g.conn.handoff_backoff = None;
             self.wake.notify_one();
             return None;
         }
+        g.conn.handoff_backoff = None;
         Some((g, paused))
     }
 
@@ -1377,5 +1410,62 @@ mod tests {
             crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn drain_for_handoff_backs_off_after_short_drain_timeout() {
+        use std::time::{Duration, Instant};
+        use tokio::time::timeout;
+
+        assert_eq!(super::handoff_backoff_delay(1), Duration::from_secs(10));
+        assert_eq!(super::handoff_backoff_delay(2), Duration::from_secs(20));
+        assert_eq!(super::handoff_backoff_delay(3), Duration::from_secs(40));
+        assert_eq!(super::handoff_backoff_delay(4), Duration::from_secs(60));
+        assert_eq!(super::handoff_backoff_delay(10), Duration::from_secs(60));
+
+        let (d, dir) = controlling_a("handoff-timeout-backoff").await;
+        let target = usb(A, 3);
+        let mut g = d.inner.lock().await;
+        g.conn.device = Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) }));
+        g.conn.connected = vec![target.clone()];
+        let stuck = d.gate.admit(None).unwrap();
+
+        // First timeout records a 10 s backoff (timeout #1).
+        assert!(d.drain_for_handoff_with_timeout(g, &target, Duration::from_millis(10)).await.is_none());
+        g = d.inner.lock().await;
+        assert_eq!(g.conn.handoff_backoff.map(|(_, n)| n), Some(1));
+
+        // While inside the backoff window, another stream admitted on Wi-Fi is NOT revoked and drain returns at once.
+        let bystander = d.gate.admit(None).unwrap();
+        assert!(
+            timeout(Duration::from_millis(50), d.drain_for_handoff_with_timeout(g, &target, Duration::from_millis(10)))
+                .await
+                .expect("backed-off handoff returns immediately")
+                .is_none()
+        );
+        assert!(
+            timeout(Duration::ZERO, bystander.revoked()).await.is_err(),
+            "backed-off handoff must not revoke active streams or close the gate"
+        );
+        g = d.inner.lock().await;
+        assert_eq!(g.conn.handoff_backoff.map(|(_, n)| n), Some(1));
+
+        // Simulate backoff expiry: a second timeout advances the counter to #2.
+        g.conn.handoff_backoff = Some((Instant::now() - Duration::from_secs(1), 1));
+        assert!(d.drain_for_handoff_with_timeout(g, &target, Duration::from_millis(10)).await.is_none());
+        g = d.inner.lock().await;
+        assert_eq!(g.conn.handoff_backoff.map(|(_, n)| n), Some(2));
+
+        // Once the stuck operation finishes and backoff expires, handoff succeeds and clears handoff_backoff.
+        drop(stuck);
+        drop(bystander);
+        g.conn.handoff_backoff = Some((Instant::now() - Duration::from_secs(1), 2));
+        let (g, _paused) = d
+            .drain_for_handoff_with_timeout(g, &target, Duration::from_millis(50))
+            .await
+            .expect("handoff drains once short work finishes");
+        assert!(g.conn.handoff_backoff.is_none());
+        drop(g);
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 }

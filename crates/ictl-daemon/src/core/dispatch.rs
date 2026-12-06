@@ -28,6 +28,9 @@ impl Daemon {
         if let Err(e) = check_request(&req) {
             return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
+        // Snapshot the monotonic attachment generation at request entry so actions cannot cross an attachment change
+        // even if two transitions fall within the same coarse OS clock tick.
+        let received_gen = self.gate.generation();
         let reset = matches!(req, Request::UnlockReset | Request::UnlockResetDevice { .. });
         // re-enabling auto-unlock is the user's decision, after checking the passcode: never an AI task's, which could
         // also name a device other than the one it is bound to
@@ -67,7 +70,6 @@ impl Daemon {
             }
         }
         // held while the task was paused or waiting for the user: the time in the queue starts now
-        let received_at = queued_at;
         let queued_at = if waited || gated.asked { Instant::now() } else { queued_at };
         // an action of the task that no announced step covers is a step of its own
         let auto = match &admission {
@@ -79,7 +81,7 @@ impl Daemon {
         let t0 = Instant::now();
         // boxed: the request's state machine is large, and a connection's task shouldn't carry it on the stack
         let resp =
-            Box::pin(self.handle_admitted(req, queued_at, received_at, ctx, &admission, gated.unknown_approved)).await;
+            Box::pin(self.handle_admitted(req, queued_at, received_gen, ctx, &admission, gated.unknown_approved)).await;
         if let Some((t, step)) = auto {
             self.tasks.auto_step_done(&t, step, &resp, t0.elapsed().as_millis() as u64);
         }
@@ -272,11 +274,11 @@ impl Daemon {
         g: &Inner,
         req: &Request,
         queued_at: Instant,
-        received_at: Instant,
+        received_gen: u64,
         ctx: &CallCtx,
         long: Option<crate::admission::Long>,
     ) -> Result<(Device, Option<crate::protocol::ResponseDevice>, crate::admission::Pass), Response> {
-        self.check_attachment(req, g, received_at, ctx.expect_endpoint.as_deref())?;
+        self.check_attachment(req, g, received_gen, ctx.expect_endpoint.as_deref())?;
         if let Err(r) = admit(req, queued_at, ctx, g.conn.device.as_ref().map(|d| d.udid.as_str())) {
             return Err(r.with_failure(Delivery::NotSent, FailureStage::Preflight));
         }
@@ -300,7 +302,7 @@ impl Daemon {
         &self,
         req: &Request,
         queued_at: &mut Instant,
-        received_at: Instant,
+        received_gen: u64,
         ctx: &mut CallCtx,
         admission: &crate::tasks::Admission,
         long: Option<crate::admission::Long>,
@@ -315,7 +317,7 @@ impl Daemon {
                 Ok(g) => g,
                 Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
             };
-            match self.admit_pass(&g, req, *queued_at, received_at, ctx, long) {
+            match self.admit_pass(&g, req, *queued_at, received_gen, ctx, long) {
                 Ok(v) => v,
                 Err(r) => return r,
             }
@@ -348,7 +350,7 @@ impl Daemon {
         self: &Arc<Self>,
         req: Request,
         mut queued_at: Instant,
-        received_at: Instant,
+        received_gen: u64,
         mut ctx: CallCtx,
         admission: &crate::tasks::Admission,
         unknown_approved: bool,
@@ -444,7 +446,7 @@ impl Daemon {
                                 continue;
                             }
                         }
-                        match self.admit_pass(&g, &req, queued_at, received_at, &ctx, None) {
+                        match self.admit_pass(&g, &req, queued_at, received_gen, &ctx, None) {
                             Ok(v) => v,
                             Err(r) => return r,
                         }
@@ -495,7 +497,7 @@ impl Daemon {
                     .run_with_pass(
                         &req,
                         &mut queued_at,
-                        received_at,
+                        received_gen,
                         &mut ctx,
                         admission,
                         Some(crate::admission::Long::Install),
@@ -517,7 +519,7 @@ impl Daemon {
                     };
                 let g = &mut *g;
                 self.maybe_block_identity(g).await;
-                if let Err(r) = self.check_attachment(&req, g, received_at, ctx.expect_endpoint.as_deref()) {
+                if let Err(r) = self.check_attachment(&req, g, received_gen, ctx.expect_endpoint.as_deref()) {
                     return r;
                 }
                 if let Err(r) = admit(&req, queued_at, &ctx, g.conn.device.as_ref().map(|d| d.udid.as_str())) {
@@ -537,7 +539,7 @@ impl Daemon {
                         .run_with_pass(
                             &req,
                             &mut queued_at,
-                            received_at,
+                            received_gen,
                             &mut ctx,
                             admission,
                             None,
@@ -559,7 +561,7 @@ impl Daemon {
                             Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
                         };
                         let (device, _resp_dev, pass) =
-                            match self.admit_pass(&g, &req, queued_at, received_at, &ctx, None) {
+                            match self.admit_pass(&g, &req, queued_at, received_gen, &ctx, None) {
                                 Ok(v) => v,
                                 Err(r) => return r,
                             };
@@ -652,7 +654,7 @@ impl Daemon {
         if let Err(r) = admit(&req, queued_at, &ctx, g.conn.device.as_ref().map(|d| d.udid.as_str())) {
             return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
-        if let Err(r) = self.check_attachment(&req, g, received_at, ctx.expect_endpoint.as_deref()) {
+        if let Err(r) = self.check_attachment(&req, g, received_gen, ctx.expect_endpoint.as_deref()) {
             return r;
         }
         let observation = crate::tasks::observes(&req).then(|| self.gate.generation());
@@ -1005,12 +1007,12 @@ pub(crate) fn checks_endpoint(req: &Request) -> bool {
 }
 
 impl Daemon {
-    /// A queued input belongs to the attachment on which it arrived.
+    /// A queued input belongs to the attachment generation on which it arrived.
     pub(super) fn check_attachment(
         &self,
         req: &Request,
         g: &Inner,
-        queued_at: Instant,
+        received_gen: u64,
         endpoint: Option<&str>,
     ) -> Result<(), Response> {
         if let Err(message) = self.check_endpoint(g, endpoint) {
@@ -1036,7 +1038,7 @@ impl Daemon {
         if !metadata_only && let Err(message) = self.route_valid(g) {
             return Err(Response::error(message).with_failure(Delivery::NotSent, FailureStage::Preflight));
         }
-        if (req.is_device_action() && queued_at < g.conn.connected_at) || (g.waiting() && !metadata_only) {
+        if (req.is_device_action() && received_gen != self.gate.generation()) || (g.waiting() && !metadata_only) {
             return Err(Response::error(connection_changed()).with_failure(Delivery::NotSent, FailureStage::Preflight));
         }
         Ok(())

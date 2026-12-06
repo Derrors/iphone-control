@@ -296,7 +296,7 @@ pub async fn end_recorded(cfg: &Config) -> Vec<(String, StoppedWda)> {
                 // The daemon is stopped. Record the failed pin before releasing this device's lease.
                 let mut state = Persisted::load(&path);
                 if state.wifi_enabled(&udid) && state.block_wifi_udid(&udid) {
-                    state.save(&path);
+                    state.save_async(path.clone()).await;
                 }
                 StoppedWda::Failed(pid, crate::wifi::identity_message().into())
             }
@@ -328,7 +328,7 @@ pub async fn end_recorded(cfg: &Config) -> Vec<(String, StoppedWda)> {
         }
     }
     if changed {
-        p.save(&path);
+        p.save_async(path).await;
     }
     out
 }

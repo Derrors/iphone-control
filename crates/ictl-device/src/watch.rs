@@ -371,18 +371,9 @@ mod tests {
             d
         }
 
-        /// Short directory under `/tmp` so Unix socket paths stay well below macOS's 104-byte `SUN_LEN`.
-        fn short_temp_dir(tag: &str) -> std::path::PathBuf {
-            let mut hex = uuid::Uuid::new_v4().simple().to_string();
-            hex.truncate(12);
-            let dir = std::path::Path::new("/tmp").join(format!("ictl-{tag}-{hex}"));
-            std::fs::create_dir_all(&dir).unwrap();
-            dir
-        }
-
         #[tokio::test]
         async fn watch_devices_at_streams_usb_and_filters_network_over_usbmuxd_plist_protocol() {
-            let dir = short_temp_dir("mw");
+            let dir = ictl_fs::short_temp_dir("mw");
             let sock = dir.join("s.sock");
             let listener = UnixListener::bind(&sock).unwrap();
 
@@ -434,7 +425,7 @@ mod tests {
 
         #[tokio::test]
         async fn watch_devices_at_times_out_when_handshake_stalls() {
-            let dir = short_temp_dir("ms");
+            let dir = ictl_fs::short_temp_dir("ms");
             let sock = dir.join("s.sock");
             let listener = UnixListener::bind(&sock).unwrap();
 
@@ -459,7 +450,7 @@ mod tests {
 
         #[tokio::test]
         async fn watch_devices_at_errors_when_listen_rejected() {
-            let dir = short_temp_dir("mr");
+            let dir = ictl_fs::short_temp_dir("mr");
             let sock = dir.join("s.sock");
             let listener = UnixListener::bind(&sock).unwrap();
 

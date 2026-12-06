@@ -467,9 +467,8 @@ mod tests {
 
     #[tokio::test]
     async fn open_stream_helpers_preserve_buffered_bytes_and_surface_errors() {
-        let dir = std::env::temp_dir().join(format!("ictl-proto-streams-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let sock = dir.join("ctl.sock");
+        let dir = ictl_fs::short_temp_dir("ps");
+        let sock = dir.join("s.sock");
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
 
         let server = tokio::spawn(async move {

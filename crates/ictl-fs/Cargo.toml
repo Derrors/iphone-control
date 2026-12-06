@@ -16,5 +16,5 @@ libc.workspace = true
 uuid.workspace = true
 
 [features]
-# Exposes thread-local directory sync recording for crash-ordering unit tests in workspace crates.
+# Exposes test-only helpers (sync_dir recording, short /tmp dirs for Unix sockets) for workspace crates.
 test-hooks = []

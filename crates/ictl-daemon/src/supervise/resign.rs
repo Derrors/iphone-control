@@ -54,7 +54,7 @@ impl Daemon {
     }
 
     async fn heal_certificate(self: Arc<Self>, udid: String, foreign: Option<bool>) {
-        let Ok(_lease) = crate::maintenance::shared() else { return };
+        let Ok(_lease) = self.cfg.maintenance_shared() else { return };
         if self.account().selected_email().await.is_err() {
             return;
         }
@@ -286,7 +286,7 @@ impl Daemon {
             &mut Option<tokio::sync::oneshot::Receiver<()>>,
         )>,
     ) -> Result<String, ResignFailure> {
-        let maintenance = crate::maintenance::shared().map_err(|e| ResignFailure::Error(e.into()))?;
+        let maintenance = self.cfg.maintenance_shared().map_err(|e| ResignFailure::Error(e.into()))?;
         let (device, name, pass, resign_guard) = loop {
             let mut g =
                 match &mut gate {
@@ -621,8 +621,7 @@ mod tests {
     async fn session_check_transient_failure_logs_and_retries_sooner_without_alerting() {
         let dir = std::env::temp_dir().join(format!("ictl-session-check-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("logs")).unwrap();
-        let mut cfg = crate::config::Config::from_env(&dir);
-        cfg.notify = crate::config::NotifyConfig::default();
+        let cfg = crate::config::Config::for_test(&dir);
         let d = Daemon::new(cfg);
 
         // Verify classification separates transient / timeout from real session invalidation.

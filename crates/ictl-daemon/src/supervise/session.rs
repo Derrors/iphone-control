@@ -56,9 +56,12 @@ impl CheckState {
         std::fs::read(dir.join(STATE_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
-    pub(crate) fn save(&self, dir: &Path) -> std::io::Result<()> {
+    pub(crate) async fn save_async(&self, dir: &Path) -> std::io::Result<()> {
+        let dir = dir.to_owned();
         let data = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        ictl_unlock::durable::write_atomic(dir, STATE_FILE, &data, 0o600)
+        tokio::task::spawn_blocking(move || ictl_fs::write_atomic(&dir, STATE_FILE, &data, 0o600))
+            .await
+            .map_err(std::io::Error::other)?
     }
 
     /// Claims the notification of `(generation, round)`; false when it was claimed already
@@ -124,7 +127,7 @@ impl Daemon {
             return Some(lead);
         }
         // an update under way: not run this round, still due
-        let Ok(maintenance) = crate::maintenance::shared() else { return Some(lead) };
+        let Ok(maintenance) = self.cfg.maintenance_shared() else { return Some(lead) };
         let account = self.account();
         let g0 = match account.credentials_generation().await {
             Ok(g) => g,
@@ -136,7 +139,7 @@ impl Daemon {
         st.round += 1;
         st.generation = g0;
         let round = st.round;
-        if let Err(e) = st.save(&dir) {
+        if let Err(e) = st.save_async(&dir).await {
             tracing::warn!("saving the session check's state failed: {e}");
             return Some(lead);
         }
@@ -192,7 +195,7 @@ async fn settle(
     let mut st = CheckState::load(dir);
     if now != g0 {
         st.due = now_secs();
-        st.save(dir)?;
+        st.save_async(dir).await?;
         return Ok(Settled::Stale);
     }
     let (next, keep) = outcome.schedule(every);
@@ -201,7 +204,7 @@ async fn settle(
     st.last = Some(outcome.describe());
     st.last_at = Some(now_secs());
     // a claim that isn't on disk isn't sent: a leader taking over would send it again
-    st.save(dir)?;
+    st.save_async(dir).await?;
     drop(lock);
     Ok(Settled::Done { notify, keep })
 }
@@ -250,14 +253,14 @@ mod tests {
 
     /// A notification is claimed once per generation and round, across leaders (the state is read again), and only a
     /// bounded number are kept
-    #[test]
-    fn a_notification_is_claimed_once() {
+    #[tokio::test]
+    async fn a_notification_is_claimed_once() {
         let dir = std::env::temp_dir().join(format!("ictl-session-state-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut st = CheckState::load(&dir);
         assert_eq!(st, CheckState::default());
         assert!(st.claim(3, 7));
-        st.save(&dir).unwrap();
+        st.save_async(&dir).await.unwrap();
         let mut next_leader = CheckState::load(&dir);
         assert!(!next_leader.claim(3, 7), "claimed by the leader before");
         assert!(next_leader.claim(3, 8), "another round");

@@ -420,7 +420,6 @@ mod tests {
                 ]
             );
             server.await.unwrap();
-            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[tokio::test]
@@ -445,7 +444,6 @@ mod tests {
             assert!(matches!(err, DeviceError::Timeout(_)), "expected Timeout, got {err:?}");
             let _ = hold_tx.send(());
             server.await.unwrap();
-            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[tokio::test]
@@ -469,7 +467,6 @@ mod tests {
             assert!(!connected);
             assert!(matches!(err, DeviceError::Idevice(_)), "expected Idevice error, got {err:?}");
             server.await.unwrap();
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

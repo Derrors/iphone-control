@@ -121,11 +121,15 @@ impl Tls {
 
     /// The certificate made here, made (again) when there is none, it doesn't cover all of `names`, or it ends soon
     pub fn made(data_dir: &Path, names: &[String]) -> anyhow::Result<Self> {
+        Self::made_at(data_dir, names, std::time::Instant::now())
+    }
+
+    fn made_at(data_dir: &Path, names: &[String], tried: std::time::Instant) -> anyhow::Result<Self> {
         let dir = data_dir.join(DIR);
         let pem = ensure_made(data_dir, names, now())?;
         let bundle = dir.join(BUNDLE);
         let (acceptor, fingerprint) = acceptor(&pem, &pem, &bundle)?;
-        let serving = Serving { acceptor, fingerprint, stamp: stamp(&bundle), tried: std::time::Instant::now() };
+        let serving = Serving { acceptor, fingerprint, stamp: stamp(&bundle), tried };
         Ok(Self {
             serving: std::sync::RwLock::new(serving),
             bundle: Some(bundle),
@@ -142,10 +146,14 @@ impl Tls {
     /// The certificate another viewer wrote since, taken; one that doesn't load is tried again later.
     /// Offloads blocking filesystem stat/read and PEM parsing to a blocking thread so async workers never stall.
     async fn reload(&self) {
+        self.reload_at(std::time::Instant::now()).await;
+    }
+
+    async fn reload_at(&self, at: std::time::Instant) {
         let Some(bundle) = self.bundle.clone() else { return };
         let prev_stamp = {
             let s = self.serving.read().unwrap_or_else(|p| p.into_inner());
-            if s.tried.elapsed() < RELOAD_EVERY {
+            if at.saturating_duration_since(s.tried) < RELOAD_EVERY {
                 return;
             }
             s.stamp
@@ -162,7 +170,7 @@ impl Tls {
         })
         .await;
         let mut s = self.serving.write().unwrap_or_else(|p| p.into_inner());
-        s.tried = std::time::Instant::now();
+        s.tried = at;
         match loaded {
             Ok(Ok(Some((acceptor, fingerprint, now_stamp)))) => {
                 if fingerprint != s.fingerprint {
@@ -531,19 +539,20 @@ mod tests {
     /// leaves the one served before
     #[tokio::test]
     async fn a_certificate_another_viewer_made_is_taken_without_a_restart() {
+        let t0 = std::time::Instant::now();
         let tmp = tempfile::tempdir().unwrap();
-        let a = Tls::made(tmp.path(), &names(&["localhost"])).unwrap();
+        let a = Tls::made_at(tmp.path(), &names(&["localhost"]), t0).unwrap();
         let before = a.fingerprint();
-        let other = Tls::made(tmp.path(), &names(&["localhost", "nas.local"])).unwrap();
-        a.reload().await;
-        assert_eq!(a.fingerprint(), before, "not tried again within a second");
-        tokio::time::sleep(RELOAD_EVERY + Duration::from_millis(100)).await;
-        a.reload().await;
-        assert_eq!(a.fingerprint(), other.fingerprint(), "taken");
+        let other = Tls::made_at(tmp.path(), &names(&["localhost", "nas.local"]), t0).unwrap();
+        a.reload_at(t0 + RELOAD_EVERY - Duration::from_millis(1)).await;
+        assert_eq!(a.fingerprint(), before, "not tried again within RELOAD_EVERY");
+        a.reload_at(t0 + RELOAD_EVERY).await;
+        assert_eq!(a.fingerprint(), other.fingerprint(), "taken once RELOAD_EVERY elapses");
         write_atomic(&tmp.path().join(DIR).join(BUNDLE), b"broken", 0o600).unwrap();
-        tokio::time::sleep(RELOAD_EVERY + Duration::from_millis(100)).await;
-        a.reload().await;
-        assert_eq!(a.fingerprint(), other.fingerprint(), "kept");
+        a.reload_at(t0 + RELOAD_EVERY * 2 - Duration::from_millis(1)).await;
+        assert_eq!(a.fingerprint(), other.fingerprint(), "throttled until next RELOAD_EVERY window");
+        a.reload_at(t0 + RELOAD_EVERY * 2).await;
+        assert_eq!(a.fingerprint(), other.fingerprint(), "broken bundle keeps previous certificate");
     }
 
     #[test]

@@ -185,18 +185,12 @@ pub(crate) fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<(
     write_atomic(path, &serde_json::to_vec(value)?)
 }
 
-fn state_dir_with(repo: &str, get: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
-    get("XDG_CACHE_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| crate::envfile::home_with(get).join(".cache"))
-        .join("iphone-control/updates")
-        .join(repo)
-        .join(target().unwrap_or("unsupported"))
+fn state_dir_in<F: Fn(&str) -> Option<std::ffi::OsString>>(repo: &str, env: &ictl_protocol::PathEnv<F>) -> PathBuf {
+    env.cache_dir().join("updates").join(repo).join(target().unwrap_or("unsupported"))
 }
 
 fn state_dir(repo: &str) -> PathBuf {
-    state_dir_with(repo, &|k| std::env::var_os(k))
+    state_dir_in(repo, &ictl_protocol::PathEnv::process())
 }
 
 fn policy_file(repo: &str, exe: &Path, method: InstallMethod) -> PathBuf {
@@ -926,28 +920,35 @@ mod tests {
 
     #[test]
     fn state_dir_pins_existing_resolution() {
-        let lookup = |pairs: &'static [(&'static str, &'static str)]| {
-            move |k: &str| pairs.iter().rev().find(|(key, _)| *key == k).map(|(_, v)| std::ffi::OsString::from(v))
+        let env = |root: bool, pairs: &'static [(&'static str, &'static str)]| {
+            ictl_protocol::PathEnv::new(root, move |k: &str| {
+                pairs.iter().rev().find(|(key, _)| *key == k).map(|(_, v)| std::ffi::OsString::from(v))
+            })
         };
         let suffix = PathBuf::from("iphone-control/updates/owner/repo").join(target().unwrap_or("unsupported"));
         assert_eq!(
-            state_dir_with("owner/repo", &lookup(&[("HOME", "/home/u"), ("XDG_CACHE_HOME", "/var/cache/u")])),
+            state_dir_in("owner/repo", &env(false, &[("HOME", "/home/u"), ("XDG_CACHE_HOME", "/var/cache/u")])),
             PathBuf::from("/var/cache/u").join(&suffix)
         );
         assert_eq!(
-            state_dir_with("owner/repo", &lookup(&[("HOME", "/home/u"), ("XDG_CACHE_HOME", "")])),
+            state_dir_in("owner/repo", &env(false, &[("HOME", "/home/u"), ("XDG_CACHE_HOME", "")])),
             PathBuf::from("/home/u/.cache").join(&suffix)
         );
         assert_eq!(
-            state_dir_with("owner/repo", &lookup(&[("HOME", "/home/u"), ("XDG_CACHE_HOME", "rel/cache")])),
+            state_dir_in("owner/repo", &env(false, &[("HOME", "/home/u"), ("XDG_CACHE_HOME", "rel/cache")])),
             PathBuf::from("rel/cache").join(&suffix)
         );
         assert_eq!(
-            state_dir_with("owner/repo", &lookup(&[("HOME", "rel/home")])),
+            state_dir_in("owner/repo", &env(false, &[("HOME", "rel/home")])),
             PathBuf::from("rel/home/.cache").join(&suffix)
         );
-        assert_eq!(state_dir_with("owner/repo", &lookup(&[])), PathBuf::from("/.cache").join(&suffix));
-        // Pre-fix behavior (updated in E1-b implementation commit): empty HOME yields relative `.cache/...`
-        assert_eq!(state_dir_with("owner/repo", &lookup(&[("HOME", "")])), PathBuf::from(".cache").join(&suffix));
+        assert_eq!(state_dir_in("owner/repo", &env(false, &[])), PathBuf::from("/.cache").join(&suffix));
+        // Empty HOME is treated as unset and falls back to `/.cache/...`
+        assert_eq!(state_dir_in("owner/repo", &env(false, &[("HOME", "")])), PathBuf::from("/.cache").join(&suffix));
+        // Root reads XDG_CACHE_HOME / HOME the same as non-root
+        assert_eq!(
+            state_dir_in("owner/repo", &env(true, &[("HOME", "/root")])),
+            PathBuf::from("/root/.cache").join(&suffix)
+        );
     }
 }

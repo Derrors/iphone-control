@@ -173,7 +173,7 @@ pub(crate) async fn passcode(data_dir: &Path, socket: &Path, action: PasscodeAct
             );
         }
         PasscodeAction::Clear { device, .. } => {
-            let d = target_device(socket, device.as_deref()).await?;
+            let d = target_device(socket, data_dir, device.as_deref()).await?;
             cfg.clear_passcode(&d.udid)?;
             println!(
                 "{}",
@@ -185,7 +185,7 @@ pub(crate) async fn passcode(data_dir: &Path, socket: &Path, action: PasscodeAct
             );
         }
         PasscodeAction::Set { device } => {
-            let d = target_device(socket, device.as_deref()).await?;
+            let d = target_device(socket, data_dir, device.as_deref()).await?;
             println!("{}", ictl_l10n::trf!("设备：{}", "Device: {}", ictl_daemon::core::device_label(&d)));
             println!(
                 "{}",

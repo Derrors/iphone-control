@@ -484,8 +484,6 @@ fn read_task_token(f: &std::path::Path) -> anyhow::Result<String> {
 
 /// `named`: the named instance this command is for ([`envfile::load_into_process`])
 async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
-    // the leases a command takes itself are where its daemon's are, for the data directory given (`client`)
-    client::set_data_dir(&cli.data_dir);
     let quiet = matches!(cli.command, Some(Command::Mcp { .. }));
     // ICTL_LOG 留空（配置文件里常见的 `ICTL_LOG=`）当作没设；原来空值会生成一个什么都不放行的过滤器
     let filter = env_nonempty(ictl_daemon::protocol::env::LOG)
@@ -570,7 +568,7 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
         Command::Select { device } => {
             print_text(&cli.socket, Request::SelectDevice { device, source: Some("cli".into()) }).await
         }
-        Command::WdaBridge { port } => wda_bridge(&cli.socket, port).await,
+        Command::WdaBridge { port } => wda_bridge(&cli.socket, &cli.data_dir, port).await,
         Command::Viewer { port, lan, lan_hosts, tls, tls_cert, tls_key, mcp, action } => {
             let tls = viewer::tls::Setting { mode: tls, cert: tls_cert, key: tls_key };
             match action {
@@ -590,7 +588,9 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
         }
         Command::Task { url, ca, action } => task::run(&cli.socket, url, ca, action).await,
         #[cfg(feature = "debug-cmds")]
-        Command::Debug(args) => debug::run(env_nonempty(ictl_daemon::protocol::env::UDID).as_deref(), args).await,
+        Command::Debug(args) => {
+            debug::run(&cli.data_dir, env_nonempty(ictl_daemon::protocol::env::UDID).as_deref(), args).await
+        }
         Command::NotifyTest { event } => notify_test(&cli.socket, &cli.data_dir, event.as_deref()).await,
     }
 }
@@ -690,9 +690,14 @@ mod tests {
         cmd.args(["--exact", test_name, "--test-threads=1"])
             .env("ICTL_TEST_CLI_ENV_CASE", "1")
             .env_remove(ictl_daemon::protocol::env::URL)
+            .env_remove(ictl_daemon::protocol::env::DATA_DIR)
+            .env_remove(ictl_daemon::protocol::env::INSTANCE)
+            .env_remove(ictl_daemon::protocol::env::INSTANCE_ID)
             .env_remove(ictl_daemon::protocol::env::VIEWER_LAN)
             .env_remove(ictl_daemon::protocol::env::VIEWER_PORT)
-            .env_remove(ictl_daemon::protocol::env::VIEWER_LAN_HOSTS);
+            .env_remove(ictl_daemon::protocol::env::VIEWER_LAN_HOSTS)
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CONFIG_HOME");
         for &(k, v) in envs {
             cmd.env(k, v);
         }
@@ -943,6 +948,60 @@ mod tests {
             let rt = super::build_runtime(cli.command.as_ref()).expect("runtime builds");
             let val = rt.block_on(async { 42 });
             assert_eq!(val, 42, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn client_devices_dir_follows_explicit_data_dir_and_named_instance() {
+        use clap::Parser;
+        use std::path::PathBuf;
+
+        if std::env::var_os("ICTL_TEST_CLI_ENV_CASE").is_none() {
+            let tmp = std::env::temp_dir().join(format!("ictl-client-devices-dir-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            std::fs::create_dir_all(&tmp).unwrap();
+            let home = tmp.to_str().unwrap();
+
+            // 1) Default instance: explicit --data-dir can vary freely within one process (no OnceLock)
+            run_isolated_cli_env_case(
+                "tests::client_devices_dir_follows_explicit_data_dir_and_named_instance",
+                &[("HOME", home)],
+            );
+            // 2) Named instance without anchor: lease dir resolves to shared host root (<root>/devices)
+            run_isolated_cli_env_case(
+                "tests::client_devices_dir_follows_explicit_data_dir_and_named_instance",
+                &[("HOME", home), (ictl_daemon::protocol::env::INSTANCE, "ipad")],
+            );
+            // 3) Named instance with host anchor: lease dir follows anchored root
+            if !ictl_daemon::protocol::running_as_root() {
+                run_isolated_cli_env_case(
+                    "tests::client_devices_dir_follows_explicit_data_dir_and_named_instance",
+                    &[("HOME", home), (ictl_daemon::protocol::env::INSTANCE, "ipad"), ("ICTL_TEST_WRITE_ANCHOR", "1")],
+                );
+            }
+            let _ = std::fs::remove_dir_all(&tmp);
+            return;
+        }
+
+        if std::env::var_os(ictl_daemon::protocol::env::INSTANCE).is_none() {
+            let cli_a = super::Cli::try_parse_from(["iphone-control", "--data-dir", "/custom/a", "status"]).unwrap();
+            let cli_b = super::Cli::try_parse_from(["iphone-control", "--data-dir", "/custom/b", "status"]).unwrap();
+            assert_eq!(crate::client::devices_dir(&cli_a.data_dir), PathBuf::from("/custom/a/devices"));
+            assert_eq!(crate::client::devices_dir(&cli_b.data_dir), PathBuf::from("/custom/b/devices"));
+        } else if std::env::var_os("ICTL_TEST_WRITE_ANCHOR").is_none() {
+            let cli =
+                super::Cli::try_parse_from(["iphone-control", "--data-dir", "/shared/root/instances/ipad", "status"])
+                    .unwrap();
+            assert_eq!(crate::client::devices_dir(&cli.data_dir), PathBuf::from("/shared/root/devices"));
+        } else {
+            let anchor = ictl_daemon::protocol::instance::Anchor {
+                root: PathBuf::from("/anchored/root"),
+                registry: PathBuf::from("/anchored/config/instances"),
+            };
+            ictl_daemon::protocol::instance::write_anchor(&anchor).unwrap();
+            let cli = super::Cli::try_parse_from(["iphone-control", "--data-dir", "/other/instances/ipad", "status"])
+                .unwrap();
+            assert_eq!(crate::client::devices_dir(&cli.data_dir), PathBuf::from("/anchored/root/devices"));
         }
     }
 }

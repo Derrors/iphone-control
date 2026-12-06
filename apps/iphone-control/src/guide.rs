@@ -432,7 +432,7 @@ async fn reinstall_service(cli: &Cli) -> anyhow::Result<()> {
 
 async fn passcode(cli: &Cli, force: bool) -> anyhow::Result<()> {
     let cfg = ictl_daemon::Config::from_env(&cli.data_dir);
-    let device = crate::client::target_device(&cli.socket, None).await?;
+    let device = crate::client::target_device(&cli.socket, &cli.data_dir, None).await?;
     let set = cfg.passcode_file_for(&device.udid).is_file();
     println!(
         "{}",

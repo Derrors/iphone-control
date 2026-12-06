@@ -10,10 +10,10 @@ use crate::client::{snapshot, target_from_snapshot};
 /// 显式开启：127.0.0.1:port → 手机上的 WDA 8100。只绑本机回环地址。
 /// 本机的其他用户、浏览器里的网页都能访问到，而 WDA 没有认证。
 /// 浏览器那条路（DNS rebinding）靠检查 Host 头挡住；本机其他用户挡不住，用完就停。
-pub(crate) async fn wda_bridge(socket: &Path, port: u16) -> anyhow::Result<()> {
+pub(crate) async fn wda_bridge(socket: &Path, data_dir: &Path, port: u16) -> anyhow::Result<()> {
     // 和守护进程控制同一台（WDA 只在那台上跑着）
     let snap = snapshot(socket).await.ok();
-    let target = target_from_snapshot(snap.as_ref(), None).await?;
+    let target = target_from_snapshot(snap.as_ref(), data_dir, None).await?;
     if snap.is_some_and(|s| {
         s.link == Some(ictl_device::Link::Wifi)
             && s.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&target.udid))

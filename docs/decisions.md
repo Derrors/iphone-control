@@ -209,3 +209,13 @@
 - **代价**：运动期端到端延迟增加约 1 帧（29～40 ms）—— 帧 N 必须等帧 N+1 到达才被顶出管线，而不是由紧随其后的副本立刻顶出；且「延迟必须大于帧间隔」是避开运动期补帧的必要条件，低延迟与省开销不可兼得。
 - **重新评估**：在 iPad（WDA/MJPEG 路线）真机上对比开启前后的主观跟手延迟与主机 CPU/GPU 占用；若额外一帧延迟对交互操作体感明显、而省下的编码开销收益不大，可把 `KICK_DELAY` 退回立即补帧或只在软件编码（x264）路径启用。
 
+## D22：不单独拆分 `ictl-types` crate，共享协议与值类型继续留在 `ictl-protocol`（2026-12-07）
+
+- **背景**：E1-a（#305）将守护进程内部持久化状态（`Persisted`、`DetachedWda`、`ButtonWays`）移出 `ictl-protocol`、E1-b 将路径解析收口到 `ictl-protocol::PathEnv` 之后，曾评估是否继续按 E1-c 拆出一个只放跨 crate 共享基础值类型（屏幕尺寸、请求/响应数据结构、只读视图等）的 `ictl-types` crate。
+- **决定**：不拆分 `ictl-types`，继续由 `ictl-protocol` 承载跨进程协议与共享视图类型，将此作为显式架构决策记录下来。
+- **理由**：
+  - 经过 E1-a 清理后，`ictl-protocol` 已经只包含面向跨进程边界的类型与轻量辅助（`env`、`paths`/`PathEnv`、`instance`、`maintenance`、`snapshot`、请求/响应与 Unix socket 客户端），依赖树非常轻（不含 `tokio` 以外的网络/TLS/设备栈），不存在循环依赖，也不再暴露守护进程私有落盘结构。
+  - 工作区目前已有十余个 crate；再拆一层 `ictl-types` 会增加新的 `Cargo.toml`、跨 crate re-export、文档边界与版本维护成本，但换不来可观测的编译时间或依赖图收益。
+- **代价**：只需要单个值类型的内部 crate 仍要依赖 `ictl-protocol`（连带可见其 `paths`/`env`/`maintenance` 模块）；修改 `ictl-protocol` 中任意辅助模块时，依赖它的上层 crate 仍需增量重编。
+- **重新评估**：当出现不愿引入 Unix socket / 环境变量 / 维护锁辅助的外部独立消费方（例如独立 SDK、WASM/浏览器侧或跨平台轻客户端），或者 `ictl-protocol` 因新增重依赖导致上层 crate 增量编译时间显著劣化时，再将纯数据结构拆出为 `ictl-types`。
+

@@ -50,13 +50,13 @@ pub(crate) async fn device_setup(cli: &Cli) -> anyhow::Result<String> {
         );
     }
     // 和守护进程控制同一台：第 5 步的签名安装是守护进程对它正在控制的那台做的
-    let target = target_device(socket, None).await?;
+    let target = target_device(socket, &cli.data_dir, None).await?;
     let udid = Some(target.udid.clone());
     let device = Device::find(udid.as_deref()).await?;
     println!("{}", ictl_l10n::trf!("  手机 {}", "  Phone {}", ictl_daemon::core::device_label(&target)));
 
     println!("{}", ictl_l10n::tr!("[2/6] 配对", "[2/6] Pairing"));
-    if setup_step(socket, &device.udid, SetupStepKind::PairStatus).await? == "paired" {
+    if setup_step(socket, &cli.data_dir, &device.udid, SetupStepKind::PairStatus).await? == "paired" {
         println!("{}", ictl_l10n::tr!("  已配对", "  Already paired"));
     } else {
         println!(
@@ -67,7 +67,7 @@ pub(crate) async fn device_setup(cli: &Cli) -> anyhow::Result<String> {
             )
         );
         let ok = wait_until(Duration::from_secs(300), Duration::from_secs(5), || async {
-            match setup_step(socket, &device.udid, SetupStepKind::Pair).await {
+            match setup_step(socket, &cli.data_dir, &device.udid, SetupStepKind::Pair).await {
                 Ok(done) => done == "paired",
                 Err(e) => {
                     eprintln!("  {e}");
@@ -83,12 +83,13 @@ pub(crate) async fn device_setup(cli: &Cli) -> anyhow::Result<String> {
     }
 
     println!("{}", ictl_l10n::tr!("[3/6] 开发者模式", "[3/6] Developer Mode"));
-    let dev_mode_on =
-        || async { setup_step(socket, &device.udid, SetupStepKind::DevModeStatus).await.is_ok_and(|s| s == "on") };
+    let dev_mode_on = || async {
+        setup_step(socket, &cli.data_dir, &device.udid, SetupStepKind::DevModeStatus).await.is_ok_and(|s| s == "on")
+    };
     if dev_mode_on().await {
         println!("{}", ictl_l10n::tr!("  已打开", "  Already on"));
     } else {
-        let _ = setup_step(socket, &device.udid, SetupStepKind::DevModeReveal).await;
+        let _ = setup_step(socket, &cli.data_dir, &device.udid, SetupStepKind::DevModeReveal).await;
         println!(
             "{}",
             ictl_l10n::tr!(
@@ -223,7 +224,7 @@ async fn wait_device_ready(socket: &Path, udid: &str, timeout: Duration, every: 
 /// daemon this command talks to. When no instance holds it (the daemon hasn't taken it yet, or doesn't run), here,
 /// under a short lease of this command's own, let go of before anything else is asked of the daemon. Answers as
 /// [`SetupStepKind`] says
-async fn setup_step(socket: &Path, udid: &str, step: SetupStepKind) -> anyhow::Result<String> {
+async fn setup_step(socket: &Path, data_dir: &Path, udid: &str, step: SetupStepKind) -> anyhow::Result<String> {
     use ictl_daemon::lease::{Claim, Holder};
     let refused = match ask(socket, Request::SetupStep { udid: udid.to_owned(), step }).await {
         Ok(Response::Text { text, .. }) => return Ok(text),
@@ -233,7 +234,7 @@ async fn setup_step(socket: &Path, udid: &str, step: SetupStepKind) -> anyhow::R
         }
         Err(e) => e.to_string(),
     };
-    let _lease = match ictl_daemon::lease::try_claim(&devices_dir(), udid, Holder::probe("setup"))? {
+    let _lease = match ictl_daemon::lease::try_claim(&devices_dir(data_dir), udid, Holder::probe("setup"))? {
         Claim::Got(l) => l,
         // an instance holds it, and refused: its answer stands
         Claim::Held(_) => bail!("{refused}"),

@@ -2,7 +2,7 @@
 //! 不经守护进程。`wda`、`e2e` 会启动 XCTest、`hid` 会开屏幕媒体流，和守护进程同时跑会互相干扰：
 //! 先停掉守护进程。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
@@ -221,11 +221,11 @@ async fn e2e_with_wda(
     r
 }
 
-fn claim_debug_device(udid: &str) -> anyhow::Result<ictl_daemon::lease::Lease> {
+fn claim_debug_device(data_dir: &Path, udid: &str) -> anyhow::Result<ictl_daemon::lease::Lease> {
     // the device's lease for as long as this runs: not while a daemon (of any instance) controls it
     // (docs/dev/multi-instance-plan.md 4.5)
     match ictl_daemon::lease::try_claim(
-        &crate::client::devices_dir(),
+        &crate::client::devices_dir(data_dir),
         udid,
         ictl_daemon::lease::Holder::probe("debug"),
     )? {
@@ -242,13 +242,13 @@ fn claim_debug_device(udid: &str) -> anyhow::Result<ictl_daemon::lease::Lease> {
     }
 }
 
-pub async fn run(udid: Option<&str>, args: DebugArgs) -> anyhow::Result<()> {
+pub async fn run(data_dir: &Path, udid: Option<&str>, args: DebugArgs) -> anyhow::Result<()> {
     let screen = ScreenSize { width: args.width, height: args.height };
     if let Check::Wifi(probe) = args.check {
-        return wifi::run(probe, screen, udid).await;
+        return wifi::run(data_dir, probe, screen, udid).await;
     }
     let device = Device::find(udid).await?;
-    let _lease = claim_debug_device(&device.udid)?;
+    let _lease = claim_debug_device(data_dir, &device.udid)?;
     let info = device.info().await?;
     println!("{}", ictl_l10n::trf!("手机 {} iOS {}", "Phone {} iOS {}", info.product_type, info.product_version));
     match args.check {

@@ -42,17 +42,9 @@ pub fn valid_name(name: &str) -> bool {
         && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
-fn config_dir_with(get: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
-    get("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(get("HOME").unwrap_or_else(|| "/".into())).join(".config"))
-        .join("iphone-control")
-}
-
 /// `~/.config/iphone-control` (`XDG_CONFIG_HOME` if set)
 pub fn config_dir() -> PathBuf {
-    config_dir_with(&|k| std::env::var_os(k))
+    crate::PathEnv::process().config_dir()
 }
 
 /// Where the registry and the data root are, once an instance was added
@@ -511,25 +503,20 @@ pub fn resolve_layout_with_anchor(data_dir: &Path, anchor: Option<&Anchor>, defa
     Layout { root, instance, instance_id, registry }
 }
 
-fn paths_for_with(
-    is_root: bool,
+fn paths_for_in<F: Fn(&str) -> Option<std::ffi::OsString>>(
+    env: &crate::PathEnv<F>,
     root: &Path,
     name: &str,
-    get: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) -> (PathBuf, PathBuf) {
     let data = root.join("instances").join(name);
-    let socket = match get("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        Some(run) if !is_root => PathBuf::from(run).join("iphone-control/instances").join(name).join("ctl.sock"),
-        _ if is_root => PathBuf::from("/run/iphone-control/instances").join(name).join("ctl.sock"),
-        _ => data.join("ctl.sock"),
-    };
+    let socket = env.named_socket(&data, name);
     (data, socket)
 }
 
 /// The paths of a named instance, worked out when it is added: its data directory under the data root, its socket
 /// under `$XDG_RUNTIME_DIR/iphone-control/instances/<name>/` (or under its data directory without one)
 pub fn paths_for(root: &Path, name: &str) -> (PathBuf, PathBuf) {
-    paths_for_with(crate::running_as_root(), root, name, &|k| std::env::var_os(k))
+    paths_for_in(&crate::PathEnv::process(), root, name)
 }
 
 #[cfg(test)]
@@ -739,60 +726,62 @@ mod tests {
 
     #[test]
     fn config_dir_and_named_paths_pin_existing_resolution() {
-        let lookup = |pairs: &'static [(&'static str, &'static str)]| {
-            move |k: &str| pairs.iter().rev().find(|(key, _)| *key == k).map(|(_, v)| std::ffi::OsString::from(v))
+        let env = |root: bool, pairs: &'static [(&'static str, &'static str)]| {
+            crate::PathEnv::new(root, move |k: &str| {
+                pairs.iter().rev().find(|(key, _)| *key == k).map(|(_, v)| std::ffi::OsString::from(v))
+            })
         };
 
-        // config_dir: explicit XDG, empty XDG -> HOME, relative XDG kept as-is, missing HOME -> /, empty HOME (pre-fix quirk)
+        // config_dir: explicit XDG, empty XDG -> HOME, relative XDG/HOME kept as-is, missing or empty HOME -> /
         assert_eq!(
-            config_dir_with(&lookup(&[("HOME", "/home/u"), ("XDG_CONFIG_HOME", "/etc/custom")])),
+            env(false, &[("HOME", "/home/u"), ("XDG_CONFIG_HOME", "/etc/custom")]).config_dir(),
             PathBuf::from("/etc/custom/iphone-control")
         );
         assert_eq!(
-            config_dir_with(&lookup(&[("HOME", "/home/u"), ("XDG_CONFIG_HOME", "")])),
+            env(false, &[("HOME", "/home/u"), ("XDG_CONFIG_HOME", "")]).config_dir(),
             PathBuf::from("/home/u/.config/iphone-control")
         );
         assert_eq!(
-            config_dir_with(&lookup(&[("HOME", "/home/u"), ("XDG_CONFIG_HOME", "rel/cfg")])),
+            env(false, &[("HOME", "/home/u"), ("XDG_CONFIG_HOME", "rel/cfg")]).config_dir(),
             PathBuf::from("rel/cfg/iphone-control")
         );
-        assert_eq!(config_dir_with(&lookup(&[("HOME", "rel/home")])), PathBuf::from("rel/home/.config/iphone-control"));
-        assert_eq!(config_dir_with(&lookup(&[])), PathBuf::from("/.config/iphone-control"));
-        // Pre-fix behavior (updated in E1-b implementation commit): empty HOME yields relative `.config/iphone-control`
-        assert_eq!(config_dir_with(&lookup(&[("HOME", "")])), PathBuf::from(".config/iphone-control"));
+        assert_eq!(env(false, &[("HOME", "rel/home")]).config_dir(), PathBuf::from("rel/home/.config/iphone-control"));
+        assert_eq!(env(false, &[]).config_dir(), PathBuf::from("/.config/iphone-control"));
+        // Empty HOME is treated as unset so config_dir never drifts into a cwd-relative path
+        assert_eq!(env(false, &[("HOME", "")]).config_dir(), PathBuf::from("/.config/iphone-control"));
         // Root reads XDG_CONFIG_HOME / HOME the same as non-root
-        assert_eq!(config_dir_with(&lookup(&[("HOME", "/root")])), PathBuf::from("/root/.config/iphone-control"));
+        assert_eq!(env(true, &[("HOME", "/root")]).config_dir(), PathBuf::from("/root/.config/iphone-control"));
         assert_eq!(
-            config_dir_with(&lookup(&[("HOME", "/root"), ("XDG_CONFIG_HOME", "/etc/root-cfg")])),
+            env(true, &[("HOME", "/root"), ("XDG_CONFIG_HOME", "/etc/root-cfg")]).config_dir(),
             PathBuf::from("/etc/root-cfg/iphone-control")
         );
 
         // paths_for: absolute XDG_RUNTIME_DIR, empty XDG -> data/ctl.sock, relative XDG kept as-is, root ignores XDG
         let data_root = Path::new("/data/root");
         assert_eq!(
-            paths_for_with(false, data_root, "ipad", &lookup(&[("XDG_RUNTIME_DIR", "/run/user/1000")])),
+            paths_for_in(&env(false, &[("XDG_RUNTIME_DIR", "/run/user/1000")]), data_root, "ipad"),
             (
                 PathBuf::from("/data/root/instances/ipad"),
                 PathBuf::from("/run/user/1000/iphone-control/instances/ipad/ctl.sock")
             )
         );
         assert_eq!(
-            paths_for_with(false, data_root, "ipad", &lookup(&[("XDG_RUNTIME_DIR", "")])),
+            paths_for_in(&env(false, &[("XDG_RUNTIME_DIR", "")]), data_root, "ipad"),
             (PathBuf::from("/data/root/instances/ipad"), PathBuf::from("/data/root/instances/ipad/ctl.sock"))
         );
         assert_eq!(
-            paths_for_with(false, data_root, "ipad", &lookup(&[("XDG_RUNTIME_DIR", "rel/run")])),
+            paths_for_in(&env(false, &[("XDG_RUNTIME_DIR", "rel/run")]), data_root, "ipad"),
             (
                 PathBuf::from("/data/root/instances/ipad"),
                 PathBuf::from("rel/run/iphone-control/instances/ipad/ctl.sock")
             )
         );
         assert_eq!(
-            paths_for_with(false, data_root, "ipad", &lookup(&[])),
+            paths_for_in(&env(false, &[]), data_root, "ipad"),
             (PathBuf::from("/data/root/instances/ipad"), PathBuf::from("/data/root/instances/ipad/ctl.sock"))
         );
         assert_eq!(
-            paths_for_with(true, data_root, "ipad", &lookup(&[("XDG_RUNTIME_DIR", "/run/user/0")])),
+            paths_for_in(&env(true, &[("XDG_RUNTIME_DIR", "/run/user/0")]), data_root, "ipad"),
             (PathBuf::from("/data/root/instances/ipad"), PathBuf::from("/run/iphone-control/instances/ipad/ctl.sock"))
         );
     }

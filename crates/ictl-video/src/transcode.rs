@@ -38,6 +38,8 @@ const HUB_BROADCAST: usize = 128;
 /// Maximum frames/bytes buffered from the latest H.264 keyframe so newly joining tabs decode immediately
 const MAX_GOP_FRAMES: usize = 180;
 const MAX_GOP_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum GOP byte size replayed when a lagged subscriber catches up, avoiding a huge burst over slow links
+const MAX_CATCHUP_GOP_BYTES: usize = 512 * 1024;
 
 /// Transcoding pages at once, at most: each runs its own ffmpeg that decodes the phone's 60 fps HEVC and encodes it
 /// again, a core or more apiece without a hardware decoder (and hardware encoders take only a few sessions)
@@ -183,6 +185,7 @@ enum HubEvent {
 #[derive(Default)]
 struct GopBuffer {
     seq: u64,
+    key_seq: u64,
     config: Option<HubConfig>,
     frames: Vec<(bool, Arc<Vec<u8>>)>,
     bytes: usize,
@@ -191,6 +194,7 @@ struct GopBuffer {
 
 struct GopSnapshot {
     seq: u64,
+    key_seq: u64,
     config: Option<HubConfig>,
     frames: Vec<(bool, Arc<Vec<u8>>)>,
     valid: bool,
@@ -198,7 +202,13 @@ struct GopSnapshot {
 
 impl GopBuffer {
     fn snapshot(&self) -> GopSnapshot {
-        GopSnapshot { seq: self.seq, config: self.config.clone(), frames: self.frames.clone(), valid: self.valid }
+        GopSnapshot {
+            seq: self.seq,
+            key_seq: self.key_seq,
+            config: self.config.clone(),
+            frames: self.frames.clone(),
+            valid: self.valid,
+        }
     }
 
     fn record_config(&mut self, avcc: Vec<u8>, size: (u32, u32), label: &'static str) -> (u64, HubConfig) {
@@ -208,6 +218,7 @@ impl GopBuffer {
         self.config = Some(cfg.clone());
         self.frames.clear();
         self.bytes = 0;
+        self.key_seq = 0;
         self.valid = false;
         (self.seq, cfg)
     }
@@ -220,7 +231,10 @@ impl GopBuffer {
             self.bytes = data.len();
             self.valid = self.bytes <= MAX_GOP_BYTES;
             if self.valid {
+                self.key_seq = self.seq;
                 self.frames.push((true, data.clone()));
+            } else {
+                self.key_seq = 0;
             }
         } else if self.valid {
             if self.frames.len() < MAX_GOP_FRAMES && self.bytes + data.len() <= MAX_GOP_BYTES {
@@ -229,6 +243,7 @@ impl GopBuffer {
             } else {
                 self.frames.clear();
                 self.bytes = 0;
+                self.key_seq = 0;
                 self.valid = false;
             }
         }
@@ -470,8 +485,80 @@ async fn run_shared_transcoder<R, W>(
     }
 }
 
+/// Outcome of replaying a buffered GOP snapshot to a subscriber.
+enum ReplayOutcome {
+    Done,
+    FellBehind,
+    Closed,
+}
+
+/// Emits the snapshot's decoder config when newer than `sent_config_gen`, then replays all frames in
+/// `snap.frames` paced by `out_tx` capacity, client acks, and a bounded deadline.
+async fn replay_gop(
+    snap: &GopSnapshot,
+    ack_id: &str,
+    out_tx: &mpsc::Sender<Vec<u8>>,
+    acked: &mut tokio::sync::watch::Receiver<u64>,
+    flow: &mut Flow,
+    sent_config_gen: &mut u64,
+) -> ReplayOutcome {
+    if let Some(cfg) = &snap.config
+        && cfg.generation != *sent_config_gen
+        && let Some(m) = config_message(&cfg.avcc, cfg.size, cfg.label, ack_id)
+    {
+        flow.sent(m.len(), Instant::now());
+        if out_tx.send(m).await.is_err() {
+            return ReplayOutcome::Closed;
+        }
+        *sent_config_gen = cfg.generation;
+    }
+    if !snap.valid || snap.frames.is_empty() {
+        return ReplayOutcome::Done;
+    }
+    let replay_deadline = Instant::now() + Duration::from_secs(2);
+    for (key, data) in &snap.frames {
+        let m = message(if *key { 1 } else { 2 }, data);
+        let len = m.len();
+        let mut msg = Some(m);
+        loop {
+            let now = Instant::now();
+            if acked.has_changed().unwrap_or(false) {
+                flow.ack(*acked.borrow_and_update(), now);
+            }
+            if flow.behind(now) {
+                return ReplayOutcome::FellBehind;
+            }
+            let Some(rem) = replay_deadline.checked_duration_since(now) else {
+                return ReplayOutcome::FellBehind;
+            };
+            let reserved = tokio::select! {
+                biased;
+                r = acked.changed() => {
+                    if r.is_err() {
+                        return ReplayOutcome::Closed;
+                    }
+                    flow.ack(*acked.borrow_and_update(), Instant::now());
+                    continue;
+                }
+                p = tokio::time::timeout(rem, out_tx.reserve()) => p,
+            };
+            match reserved {
+                Ok(Ok(permit)) => {
+                    permit.send(msg.take().expect("replay message pending"));
+                    flow.sent(len, Instant::now());
+                    break;
+                }
+                Ok(Err(_)) => return ReplayOutcome::Closed,
+                Err(_) => return ReplayOutcome::FellBehind,
+            }
+        }
+    }
+    ReplayOutcome::Done
+}
+
 /// Streams a shared HEVC-to-H.264 subscription (`sub`) to one viewer page (`client`) with independent congestion
-/// control (`acks` / `Flow`). A slow tab drops frames until the next keyframe without disrupting sibling tabs.
+/// control (`acks` / `Flow`). A slow tab drops frames while behind, then recovers on catchup by replaying the shared
+/// GOP buffer when small enough (or waiting for / waking a fresh keyframe) without disrupting sibling tabs.
 pub async fn serve_subscriber(
     sub: HevcSubscription,
     acks: Arc<Acks>,
@@ -489,68 +576,20 @@ pub async fn serve_subscriber(
     let mut need_key = true;
     let mut lagged = false;
     let mut wake_on_catchup = false;
+    // Keyframe sequence of the last GOP attempted during lag catchup; avoids re-replaying the same GOP in a loop if
+    // a slow subscriber keeps falling behind during replay.
+    let mut attempted_catchup_key_seq: Option<u64> = None;
 
-    if let Some(cfg) = &snap.config
-        && let Some(m) = config_message(&cfg.avcc, cfg.size, cfg.label, &ack_guard.id)
-    {
-        flow.sent(m.len(), Instant::now());
-        if out_tx.send(m).await.is_err() {
-            return;
-        }
-        sent_config_gen = cfg.generation;
-        if snap.valid && !snap.frames.is_empty() {
-            need_key = false;
-            let replay_deadline = Instant::now() + Duration::from_secs(2);
-            for (key, data) in &snap.frames {
-                let m = message(if *key { 1 } else { 2 }, data);
-                let len = m.len();
-                let mut msg = Some(m);
-                loop {
-                    let now = Instant::now();
-                    if acked.has_changed().unwrap_or(false) {
-                        flow.ack(*acked.borrow_and_update(), now);
-                    }
-                    if flow.behind(now) {
-                        need_key = true;
-                        lagged = true;
-                        wake_on_catchup = true;
-                        break;
-                    }
-                    let Some(rem) = replay_deadline.checked_duration_since(now) else {
-                        need_key = true;
-                        lagged = true;
-                        wake_on_catchup = true;
-                        break;
-                    };
-                    let reserved = tokio::select! {
-                        biased;
-                        r = acked.changed() => {
-                            if r.is_err() {
-                                return;
-                            }
-                            flow.ack(*acked.borrow_and_update(), Instant::now());
-                            continue;
-                        }
-                        p = tokio::time::timeout(rem, out_tx.reserve()) => p,
-                    };
-                    match reserved {
-                        Ok(Ok(permit)) => {
-                            permit.send(msg.take().expect("replay message pending"));
-                            flow.sent(len, Instant::now());
-                            break;
-                        }
-                        Ok(Err(_)) => return,
-                        Err(_) => {
-                            need_key = true;
-                            lagged = true;
-                            wake_on_catchup = true;
-                            break;
-                        }
-                    }
-                }
-                if need_key {
-                    break;
-                }
+    if snap.config.is_some() {
+        let has_gop = snap.valid && !snap.frames.is_empty();
+        match replay_gop(&snap, &ack_guard.id, &out_tx, &mut acked, &mut flow, &mut sent_config_gen).await {
+            ReplayOutcome::Closed => return,
+            ReplayOutcome::Done if has_gop => need_key = false,
+            ReplayOutcome::Done => {}
+            ReplayOutcome::FellBehind => {
+                need_key = true;
+                lagged = true;
+                wake_on_catchup = true;
             }
         }
     }
@@ -563,6 +602,7 @@ pub async fn serve_subscriber(
     recovery_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        let mut try_catchup = false;
         tokio::select! {
             _ = out_tx.closed() => return,
             ev = rx.recv() => match ev {
@@ -609,6 +649,7 @@ pub async fn serve_subscriber(
                                 need_key = false;
                                 lagged = false;
                                 wake_on_catchup = false;
+                                attempted_catchup_key_seq = None;
                             } else if flow.behind(now) {
                                 need_key = true;
                                 lagged = true;
@@ -643,23 +684,53 @@ pub async fn serve_subscriber(
                 if r.is_err() {
                     return;
                 }
-                let now = Instant::now();
-                flow.ack(*acked.borrow_and_update(), now);
-                if (lagged || wake_on_catchup) && !flow.behind(now) && out_tx.capacity() == QUEUE {
-                    lagged = false;
-                    if wake_on_catchup && shared.tx.receiver_count() <= 1 {
-                        wake_on_catchup = false;
-                        shared.wake_key.notify_one();
-                    }
-                }
+                flow.ack(*acked.borrow_and_update(), Instant::now());
+                try_catchup = true;
             }
             _ = recovery_tick.tick() => {
-                if (lagged || wake_on_catchup) && !flow.behind(Instant::now()) && out_tx.capacity() == QUEUE {
-                    lagged = false;
-                    if wake_on_catchup && shared.tx.receiver_count() <= 1 {
+                try_catchup = true;
+            }
+        }
+
+        if try_catchup && (lagged || wake_on_catchup) && !flow.behind(Instant::now()) && out_tx.capacity() == QUEUE {
+            let maybe_replay = if need_key {
+                let gop = shared.gop.lock().unwrap_or_else(|p| p.into_inner());
+                let can_replay = gop.valid
+                    && !gop.frames.is_empty()
+                    && gop.bytes <= MAX_CATCHUP_GOP_BYTES
+                    && gop.key_seq != 0
+                    && attempted_catchup_key_seq != Some(gop.key_seq);
+                // Subscribe under the GOP lock before replacing `rx` so `snap.seq` and `new_rx` have zero gap
+                // and `receiver_count()` never dips transiently to zero.
+                can_replay.then(|| (shared.tx.subscribe(), gop.snapshot()))
+            } else {
+                None
+            };
+            if let Some((new_rx, snap)) = maybe_replay {
+                rx = new_rx;
+                attempted_catchup_key_seq = Some(snap.key_seq);
+                last_seq = snap.seq;
+                match replay_gop(&snap, &ack_guard.id, &out_tx, &mut acked, &mut flow, &mut sent_config_gen).await {
+                    ReplayOutcome::Closed => return,
+                    ReplayOutcome::Done => {
+                        need_key = false;
+                        lagged = false;
                         wake_on_catchup = false;
-                        shared.wake_key.notify_one();
+                        if !shared.alive.load(Ordering::Acquire) {
+                            return;
+                        }
                     }
+                    ReplayOutcome::FellBehind => {
+                        need_key = true;
+                        lagged = true;
+                        wake_on_catchup = true;
+                    }
+                }
+            } else {
+                lagged = false;
+                if wake_on_catchup && shared.tx.receiver_count() <= 1 {
+                    wake_on_catchup = false;
+                    shared.wake_key.notify_one();
                 }
             }
         }
@@ -844,12 +915,12 @@ mod tests {
             assert_eq!(msg.1, vec![i; 4]);
         }
 
-        // Force broadcast lag while the subscriber is alone, then verify `wake_key` fires on catchup and a fresh
-        // keyframe resumes delivery.
+        // Force broadcast lag while the subscriber is alone with a GOP larger than `MAX_CATCHUP_GOP_BYTES`
+        // (132 × 4 KiB > 512 KiB), verifying catchup skips oversized GOP replay, wakes key, and resumes on the fresh keyframe.
         let wake_wait = shared.wake_key.notified();
         tokio::pin!(wake_wait);
         for _ in 0..(HUB_BROADCAST + 4) {
-            let (seq, data) = shared.gop.lock().unwrap().record_frame(false, vec![0x55; 4]);
+            let (seq, data) = shared.gop.lock().unwrap().record_frame(false, vec![0x55; 4096]);
             let _ = tx.send((seq, HubEvent::Frame { key: false, data }));
         }
         tokio::time::timeout(Duration::from_secs(2), wake_wait).await.expect("sole lagged subscriber must wake key");
@@ -870,6 +941,153 @@ mod tests {
 
         shared.alive.store(false, Ordering::Release);
         let _ = tx.send((seq + 1, HubEvent::Ended));
+        tokio::time::timeout(Duration::from_secs(2), serve_task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn serve_subscriber_recovers_lagged_tab_via_gop_replay_without_waking_key() {
+        let (shared, tx) = make_test_shared();
+        {
+            let mut g = shared.gop.lock().unwrap();
+            g.record_config(vec![1, 0x42, 0x00, 0x1e], (430, 932), "x264");
+            g.record_frame(true, vec![0x01; 4]);
+        }
+        // Hold a second active receiver so this tab is NOT alone (`receiver_count() > 1`), matching multi-tab viewing.
+        let _sibling_rx = tx.subscribe();
+        let rx = tx.subscribe();
+        let snap = shared.gop.lock().unwrap().snapshot();
+        let sub = HevcSubscription { shared: shared.clone(), rx, snap };
+        let acks = Arc::new(Acks::default());
+        let (mut client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let serve_task = tokio::spawn(serve_subscriber(sub, acks, server_side));
+
+        // Drain initial config + keyframe.
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap().0,
+            0
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap(),
+            (1, vec![0x01; 4])
+        );
+
+        let wake_wait = shared.wake_key.notified();
+        tokio::pin!(wake_wait);
+
+        // Overflow the broadcast ring so this tab lags, ending with a fresh config + small GOP (key + 3 deltas)
+        // and NO further keyframe afterwards (like a phone screen that went still).
+        for _ in 0..(HUB_BROADCAST + 4) {
+            let (seq, data) = shared.gop.lock().unwrap().record_frame(false, vec![0x22; 4]);
+            let _ = tx.send((seq, HubEvent::Frame { key: false, data }));
+        }
+        let (seq_cfg, cfg) = shared.gop.lock().unwrap().record_config(vec![1, 0x64, 0x00, 0x28], (430, 932), "x264");
+        let _ = tx.send((seq_cfg, HubEvent::Config(cfg)));
+        let (seq_k, k) = shared.gop.lock().unwrap().record_frame(true, vec![0xaa, 0xbb]);
+        let _ = tx.send((seq_k, HubEvent::Frame { key: true, data: k }));
+        for i in 1u8..=3 {
+            let (seq_d, d) = shared.gop.lock().unwrap().record_frame(false, vec![i; 4]);
+            let _ = tx.send((seq_d, HubEvent::Frame { key: false, data: d }));
+        }
+
+        // Catchup must emit the updated config (gen 2) and replay the buffered GOP (key + 3 deltas) without waking ffmpeg.
+        let mut saw_new_cfg = false;
+        let mut saw_key = false;
+        let mut deltas = Vec::new();
+        while deltas.len() < 3 {
+            let (kind, payload) =
+                tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
+            match kind {
+                0 => saw_new_cfg = true,
+                1 if payload == [0xaa, 0xbb] => saw_key = true,
+                2 if saw_key => deltas.push(payload),
+                _ => {}
+            }
+        }
+        assert!(saw_new_cfg, "catchup GOP replay must emit updated decoder config first");
+        assert_eq!(deltas, vec![vec![1; 4], vec![2; 4], vec![3; 4]]);
+
+        // Subsequent live delta arrives immediately without waiting for another keyframe.
+        let (seq_live, live) = shared.gop.lock().unwrap().record_frame(false, vec![0x99; 4]);
+        let _ = tx.send((seq_live, HubEvent::Frame { key: false, data: live }));
+        let msg = tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
+        assert_eq!(msg, (2, vec![0x99; 4]));
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), wake_wait).await.is_err(),
+            "multi-tab GOP catchup must never wake/restart ffmpeg"
+        );
+
+        shared.alive.store(false, Ordering::Release);
+        let _ = tx.send((seq_live + 1, HubEvent::Ended));
+        tokio::time::timeout(Duration::from_secs(2), serve_task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn serve_subscriber_does_not_loop_replaying_same_gop_after_catchup_falls_behind() {
+        let (shared, tx) = make_test_shared();
+        {
+            let mut g = shared.gop.lock().unwrap();
+            g.record_config(vec![1, 0x42, 0x00, 0x1e], (430, 932), "x264");
+            g.record_frame(true, vec![0x10; 4]);
+        }
+        let rx = tx.subscribe();
+        let snap = shared.gop.lock().unwrap().snapshot();
+        let sub = HevcSubscription { shared: shared.clone(), rx, snap };
+        let acks = Arc::new(Acks::default());
+        let (mut client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let serve_task = tokio::spawn(serve_subscriber(sub, acks.clone(), server_side));
+
+        // Read initial config (and extract stream ack id) + keyframe.
+        let (kind, cfg_payload) =
+            tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
+        assert_eq!(kind, 0);
+        let cfg_json: serde_json::Value = serde_json::from_slice(&cfg_payload).unwrap();
+        let stream_id = cfg_json["stream"].as_str().unwrap().to_owned();
+        let key_msg = tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
+        assert_eq!(key_msg, (1, vec![0x10; 4]));
+
+        // Establish a slow reported ack rate so a multi-frame GOP replay trips `flow.behind` mid-replay:
+        // acknowledge bytes in two small steps > 20 ms apart.
+        let initial_bytes = (5 + cfg_payload.len() + 5 + 4) as u64;
+        assert!(acks.report(&stream_id, 5));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(acks.report(&stream_id, initial_bytes));
+
+        // Push a new GOP (`seq_k` + 9 × 8 KiB deltas), then overflow the broadcast ring with tiny deltas so `seq_k`
+        // is evicted from `rx` (forcing lag catchup rather than live keyframe delivery) while `GopBuffer` remains
+        // valid and under `MAX_CATCHUP_GOP_BYTES` (~80.5 KiB total, yet far larger than the slow measured rate
+        // allowance so catchup replay aborts midway).
+        let (seq_k, k) = shared.gop.lock().unwrap().record_frame(true, vec![0xaa; 8 * 1024]);
+        let _ = tx.send((seq_k, HubEvent::Frame { key: true, data: k }));
+        for _ in 0..9 {
+            let (seq_d, d) = shared.gop.lock().unwrap().record_frame(false, vec![0xbb; 8 * 1024]);
+            let _ = tx.send((seq_d, HubEvent::Frame { key: false, data: d }));
+        }
+        let mut last_sent_seq = seq_k;
+        for _ in 0..(HUB_BROADCAST + 2) {
+            let (seq, data) = shared.gop.lock().unwrap().record_frame(false, vec![0x33; 4]);
+            last_sent_seq = seq;
+            let _ = tx.send((seq, HubEvent::Frame { key: false, data }));
+        }
+
+        // First catchup attempts replay of `seq_k`, sends the keyframe, then trips `flow.behind` before finishing.
+        let mut total_read = initial_bytes;
+        let first_replay =
+            tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
+        assert_eq!(first_replay, (1, vec![0xaa; 8 * 1024]));
+        total_read += (5 + first_replay.1.len()) as u64;
+
+        // Once the client acknowledges everything sent so far, the next catchup MUST NOT replay the same `seq_k` GOP
+        // a second time — instead it falls back to `wake_key` for this sole subscriber.
+        let wake_wait = shared.wake_key.notified();
+        tokio::pin!(wake_wait);
+        assert!(acks.report(&stream_id, total_read));
+        tokio::time::timeout(Duration::from_secs(2), wake_wait)
+            .await
+            .expect("second catchup on same GOP must fall back to wake_key instead of looping");
+
+        shared.alive.store(false, Ordering::Release);
+        let _ = tx.send((last_sent_seq + 1, HubEvent::Ended));
         tokio::time::timeout(Duration::from_secs(2), serve_task).await.unwrap().unwrap();
     }
 

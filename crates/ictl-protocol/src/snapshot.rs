@@ -89,6 +89,9 @@ pub enum DeviceState {
     },
     /// The default instance beside named instances controls only an explicitly selected device
     NeedsSelection,
+    /// A future state emitted by a newer daemon that this client does not recognize yet
+    #[serde(other)]
+    Unknown,
 }
 
 impl DeviceState {
@@ -139,6 +142,7 @@ impl DeviceState {
                 "With named instances the default instance only controls the device selected for it, and none is: choose one with iphone-control select <UDID> (not another instance's)"
             )
             .into(),
+            Self::Unknown => ictl_l10n::tr!("未知状态（请升级客户端）", "Unknown state (upgrade client)").into(),
         }
     }
 }

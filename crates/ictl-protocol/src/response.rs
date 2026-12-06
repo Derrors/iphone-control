@@ -114,8 +114,9 @@ pub struct ImageGeometry {
 #[serde(rename_all = "snake_case")]
 pub enum Delivery {
     NotSent,
-    Unknown,
     Sent,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +127,8 @@ pub enum FailureStage {
     Send,
     Reply,
     Readback,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,9 +155,9 @@ pub struct Outcome {
 }
 
 /// What [`Request::Status`], [`Request::ListElements`], [`Request::ListApps`] and [`Request::AlertCheck`] report, as
-/// data ([`Response::Text`]'s `data`)
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+/// data ([`Response::Text`]'s `data`). Unknown future `"type"` tags deserialize losslessly into [`Data::Unknown`] so
+/// older clients can keep reading responses from newer daemons.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Data {
     Status(StatusData),
     Devices {
@@ -163,15 +166,11 @@ pub enum Data {
     Elements {
         elements: Vec<ElementData>,
         /// Matches in the observed tree before the caller's limit. Older daemons do not report this.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         matched_count: Option<usize>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         truncated: Option<bool>,
         /// True when the underlying accessibility read stopped before reaching the end of the tree.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         incomplete: Option<bool>,
         /// Machine-readable reason when `incomplete` is true (e.g. `element_limit`, `timeout`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         incomplete_reason: Option<String>,
     },
     ScrollCollection {
@@ -189,6 +188,122 @@ pub enum Data {
     },
     /// Nothing was read: a [`BACKGROUND`] request gave way to an action
     Busy,
+    /// A future `Data` variant whose `"type"` tag is not known to this client; preserves the raw JSON object.
+    Unknown(serde_json::Value),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum KnownData {
+    Status(StatusData),
+    Devices {
+        devices: Vec<ListedDevice>,
+    },
+    Elements {
+        elements: Vec<ElementData>,
+        #[serde(default)]
+        matched_count: Option<usize>,
+        #[serde(default)]
+        truncated: Option<bool>,
+        #[serde(default)]
+        incomplete: Option<bool>,
+        #[serde(default)]
+        incomplete_reason: Option<String>,
+    },
+    ScrollCollection {
+        stop_reason: ScrollStop,
+        scrolls: u32,
+        rows: Vec<ScrollRow>,
+        matched: Option<Box<ScrollMatch>>,
+    },
+    Apps {
+        apps: Vec<AppData>,
+    },
+    Alert {
+        text: Option<String>,
+    },
+    Busy,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum KnownDataRef<'a> {
+    Status(&'a StatusData),
+    Devices {
+        devices: &'a [ListedDevice],
+    },
+    Elements {
+        elements: &'a [ElementData],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        matched_count: &'a Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        truncated: &'a Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        incomplete: &'a Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        incomplete_reason: &'a Option<String>,
+    },
+    ScrollCollection {
+        stop_reason: &'a ScrollStop,
+        scrolls: &'a u32,
+        rows: &'a [ScrollRow],
+        matched: &'a Option<Box<ScrollMatch>>,
+    },
+    Apps {
+        apps: &'a [AppData],
+    },
+    Alert {
+        text: &'a Option<String>,
+    },
+    Busy,
+}
+
+impl Serialize for Data {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Status(s) => KnownDataRef::Status(s).serialize(serializer),
+            Self::Devices { devices } => KnownDataRef::Devices { devices }.serialize(serializer),
+            Self::Elements { elements, matched_count, truncated, incomplete, incomplete_reason } => {
+                KnownDataRef::Elements { elements, matched_count, truncated, incomplete, incomplete_reason }
+                    .serialize(serializer)
+            }
+            Self::ScrollCollection { stop_reason, scrolls, rows, matched } => {
+                KnownDataRef::ScrollCollection { stop_reason, scrolls, rows, matched }.serialize(serializer)
+            }
+            Self::Apps { apps } => KnownDataRef::Apps { apps }.serialize(serializer),
+            Self::Alert { text } => KnownDataRef::Alert { text }.serialize(serializer),
+            Self::Busy => KnownDataRef::Busy.serialize(serializer),
+            Self::Unknown(raw) => raw.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Data {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        let Some(tag) = raw.get("type").and_then(serde_json::Value::as_str) else {
+            return Err(serde::de::Error::missing_field("type"));
+        };
+        match tag {
+            "status" | "devices" | "elements" | "scroll_collection" | "apps" | "alert" | "busy" => {
+                let known = KnownData::deserialize(raw).map_err(serde::de::Error::custom)?;
+                Ok(match known {
+                    KnownData::Status(s) => Self::Status(s),
+                    KnownData::Devices { devices } => Self::Devices { devices },
+                    KnownData::Elements { elements, matched_count, truncated, incomplete, incomplete_reason } => {
+                        Self::Elements { elements, matched_count, truncated, incomplete, incomplete_reason }
+                    }
+                    KnownData::ScrollCollection { stop_reason, scrolls, rows, matched } => {
+                        Self::ScrollCollection { stop_reason, scrolls, rows, matched }
+                    }
+                    KnownData::Apps { apps } => Self::Apps { apps },
+                    KnownData::Alert { text } => Self::Alert { text },
+                    KnownData::Busy => Self::Busy,
+                })
+            }
+            _ => Ok(Self::Unknown(raw)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -236,6 +351,8 @@ pub enum ScrollStop {
     End,
     MaxScrolls,
     Limit,
+    #[serde(other)]
+    Unknown,
 }
 
 /// The matched element's visible bounds and an uncovered point in the final viewport.

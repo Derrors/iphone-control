@@ -12,10 +12,10 @@
 //!
 //! Held frames: ffmpeg keeps the newest frame until the next one arrives (one frame with VAAPI on an AMD 780M:
 //! the `mpjpeg` input and the decoder wait for more). The phone's repeated frames are dropped before ffmpeg, so on a
-//! screen that stopped changing the last change would wait, up to forever. Each frame is therefore written again
-//! `kicks` times right after itself: the copies push it out (16 ms instead of up to seconds on that machine) and
-//! encode to about 100 bytes each. `kicks` is measured when an encoder is picked: frames written minus frames out
-//! once the output has settled ([`Encoders::calibrate`]).
+//! screen that stopped changing the last change would wait, up to forever. During motion each incoming frame already
+//! pushes the previous one out; only once no newer frame arrives within [`KICK_DELAY`] is the last frame written
+//! `kicks` more times to flush it out (each copy encodes to about 100 bytes). `kicks` is measured when an encoder is
+//! picked: frames written minus frames out once the output has settled ([`Encoders::calibrate`]).
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -52,6 +52,10 @@ const ENCODER_CACHE_FILE: &str = "video-encoder.json";
 const ENCODER_CACHE_SCHEMA: u32 = 1;
 /// More copies than this would mean the measurement went wrong; the copies cost little, so it is only a cap
 const MAX_KICKS: usize = 4;
+/// Idle grace before sending duplicate `kicks` copies of the last MJPEG frame. WDA streams at ~25–34 fps (29–40 ms
+/// per frame), so waiting 50 ms skips all kick copies during continuous motion while flushing a newly still screen
+/// promptly.
+const KICK_DELAY: Duration = Duration::from_millis(50);
 /// Size of the test frame (any size the real frames could have; small enough to be quick)
 const SAMPLE: (u32, u32) = (480, 1040);
 /// How long picking one encoder may take, start-up of the GPU included
@@ -1050,30 +1054,73 @@ struct Process {
     flv: FlvProcess,
 }
 
+type MjpegWriterHandle = (watch::Sender<Option<Arc<Vec<u8>>>>, Arc<AtomicUsize>);
+
+/// Spawns the MJPEG stdin writer task. Writes each incoming frame once immediately, then delays duplicate
+/// `kicks` copies until `kick_delay` elapses without a newer frame so active motion avoids redundant JPEG decode
+/// and H.264 encode work while still flushing the final frame when the screen becomes still.
+fn spawn_mjpeg_writer<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
+    mut stdin: W,
+    kicks: usize,
+    kick_delay: Duration,
+) -> (MjpegWriterHandle, JoinHandle<()>) {
+    let (input, mut rx) = watch::channel::<Option<Arc<Vec<u8>>>>(None);
+    let written = Arc::new(AtomicUsize::new(0));
+    let w = written.clone();
+    // the newest frame wins: if ffmpeg falls behind, frames in between are skipped rather than queued
+    let writer = tokio::spawn(async move {
+        let mut pending: Option<Vec<u8>> = None;
+        loop {
+            if let Some(ref part) = pending {
+                match tokio::time::timeout(kick_delay, rx.changed()).await {
+                    Ok(Ok(())) => {
+                        // A newer frame arrived within `kick_delay` and will push the previous one out on its own.
+                        pending = None;
+                    }
+                    Ok(Err(_)) => return,
+                    Err(_) => {
+                        let mut sent = 0usize;
+                        for _ in 0..kicks {
+                            if rx.has_changed().unwrap_or(false) {
+                                break;
+                            }
+                            if stdin.write_all(part).await.is_err() {
+                                return;
+                            }
+                            sent += 1;
+                        }
+                        if sent > 0 {
+                            if stdin.flush().await.is_err() {
+                                return;
+                            }
+                            w.fetch_add(sent, Ordering::Relaxed);
+                        }
+                        pending = None;
+                        continue;
+                    }
+                }
+            } else if rx.changed().await.is_err() {
+                return;
+            }
+
+            let Some(j) = rx.borrow_and_update().clone() else { continue };
+            let part = mjpeg::part(&j);
+            if stdin.write_all(&part).await.is_err() || stdin.flush().await.is_err() {
+                return;
+            }
+            w.fetch_add(1, Ordering::Relaxed);
+            if kicks > 0 {
+                pending = Some(part);
+            }
+        }
+    });
+    ((input, written), writer)
+}
+
 impl Process {
     fn spawn(ffmpeg: &Path, args: &[String], kicks: usize) -> Result<Self, String> {
-        let (flv, (input, written)) = FlvProcess::spawn(ffmpeg, args, "ffmpeg", 3, |mut stdin| {
-            let (input, mut rx) = watch::channel::<Option<Arc<Vec<u8>>>>(None);
-            let written = Arc::new(AtomicUsize::new(0));
-            let w = written.clone();
-            // the newest frame wins: if ffmpeg falls behind, frames in between are skipped rather than queued
-            let writer = tokio::spawn(async move {
-                while rx.changed().await.is_ok() {
-                    let Some(j) = rx.borrow_and_update().clone() else { continue };
-                    let part = mjpeg::part(&j);
-                    for _ in 0..=kicks {
-                        if stdin.write_all(&part).await.is_err() {
-                            return;
-                        }
-                    }
-                    if stdin.flush().await.is_err() {
-                        return;
-                    }
-                    w.fetch_add(1 + kicks, Ordering::Relaxed);
-                }
-            });
-            ((input, written), writer)
-        })?;
+        let (flv, (input, written)) =
+            FlvProcess::spawn(ffmpeg, args, "ffmpeg", 3, |stdin| spawn_mjpeg_writer(stdin, kicks, KICK_DELAY))?;
         Ok(Self { input, written, flv })
     }
 
@@ -1541,5 +1588,54 @@ mod tests {
                 c.kind, c.points, c.qp, c.old, c.hw_decode, c.downscale
             );
         }
+    }
+
+    #[tokio::test]
+    async fn mjpeg_writer_skips_kicks_during_motion_and_flushes_on_idle() {
+        let (mut pipe_r, pipe_w) = tokio::io::duplex(64 * 1024);
+        let ((input, written), writer) = spawn_mjpeg_writer(pipe_w, 2, Duration::from_millis(60));
+
+        // Drain pipe on a background task so writes never block.
+        let reader = tokio::spawn(async move {
+            let mut all = Vec::new();
+            let _ = pipe_r.read_to_end(&mut all).await;
+            all
+        });
+
+        let frames: Vec<Arc<Vec<u8>>> = (1u8..=4).map(|i| Arc::new(vec![0xff, 0xd8, i, 0xff, 0xd9])).collect();
+        for f in &frames {
+            input.send_replace(Some(f.clone()));
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        // All 4 frames arrived faster than `kick_delay`, so zero kick copies should have been sent yet.
+        assert_eq!(written.load(Ordering::Relaxed), 4, "active motion must skip duplicate kick copies");
+
+        // Once motion stops past `kick_delay`, the 2 kick copies of the final frame flush out.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(written.load(Ordering::Relaxed), 6, "idle screen must flush final frame with kicks");
+
+        drop(input);
+        writer.await.unwrap();
+        let bytes = reader.await.unwrap();
+        let mut expected = Vec::new();
+        for f in &frames {
+            expected.extend_from_slice(&mjpeg::part(f));
+        }
+        let last_part = mjpeg::part(frames.last().unwrap());
+        expected.extend_from_slice(&last_part);
+        expected.extend_from_slice(&last_part);
+        assert_eq!(bytes, expected);
+
+        // With `kicks == 0` (calibration path), no kicks are ever added even after idle.
+        let (mut pipe_r0, pipe_w0) = tokio::io::duplex(4096);
+        let ((input0, written0), writer0) = spawn_mjpeg_writer(pipe_w0, 0, Duration::from_millis(20));
+        input0.send_replace(Some(frames[0].clone()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(written0.load(Ordering::Relaxed), 1);
+        drop(input0);
+        writer0.await.unwrap();
+        let mut out0 = Vec::new();
+        pipe_r0.read_to_end(&mut out0).await.unwrap();
+        assert_eq!(out0, mjpeg::part(&frames[0]));
     }
 }

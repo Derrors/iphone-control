@@ -769,16 +769,32 @@ pub(crate) fn wda_down(state: &DeviceState, info: Option<&DeviceInfo>) -> String
     )
 }
 
-/// How an action reaches the device in use, decided once per action ([`Daemon::route`]). An action that has a way for
-/// each matches all four (no `_`): a new action then has to say what it does natively and with WDA down too, which
-/// is where a forgotten branch used to hide.
-///
-/// Not for fallback chains: an action that tries WDA and goes on over HID when WDA turns out unreachable (taps,
-/// swipes, typing, buttons, screenshots) starts with `self.wda(g)` and falls through, since the route was WDA when it
-/// started. Nor for questions only WDA answers (its snapshot limits, `doctor`)
+/// Fallback path when WDA turns out unreachable (`WdaError::Unavailable`) mid-call on a fallback-capable action
+/// (taps, swipes, typing, buttons, screenshots). Carried inside [`Route::Wda`] so fallback chains decide routing once
+/// via [`Daemon::route`] instead of interleaving separate `wda` / `native` / `hid_supported` checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum After {
+    /// Full native control (iOS 27+ configured to run natively)
+    Native,
+    /// HID-only fallback (iOS 27+ configured to use WDA, or unknown version)
+    Hid,
+    /// No fallback available (below iOS 27)
+    None,
+}
+
+impl After {
+    /// Whether the phone has CoreDevice / HID operations available (`Native` or `Hid`).
+    pub(crate) fn has_hid(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// How an action reaches the device in use, decided once per action ([`Daemon::route`]). Every action matches all four
+/// variants (no `_`), including fallback chains via [`Route::Wda`]'s `then: After`: a new action always has to say
+/// what it does on WDA, natively, on HID fallback, and when WDA is down without HID.
 pub(crate) enum Route<'a> {
-    /// WDA is up
-    Wda(&'a mut WdaClient<DeviceTransport>),
+    /// WDA is up (`then` names the fallback if WDA turns out unreachable mid-call)
+    Wda { client: &'a mut WdaClient<DeviceTransport>, then: After },
     /// iOS 27 and later driven natively, without WDA
     Native,
     /// WDA is down on a device that has the HID fallback (iOS 27 and later set to use WDA): screenshots, touches and
@@ -1216,20 +1232,32 @@ impl Daemon {
         g.dev = PerDevice::default();
     }
 
-    /// WDA 可用就返回客户端（本进程 runner 存活）
-    pub(crate) fn wda<'a>(&self, g: &'a mut Inner) -> Option<&'a mut WdaClient<DeviceTransport>> {
+    /// WDA 可用就返回客户端（本进程 runner 存活）。模块外统一走 [`Self::route`]
+    fn wda<'a>(&self, g: &'a mut Inner) -> Option<&'a mut WdaClient<DeviceTransport>> {
         if g.session.runner.as_ref().is_some_and(|r| r.alive()) { g.session.wda.as_mut() } else { None }
+    }
+
+    /// Fallback route when WDA is absent or turns out unreachable ([`After`])
+    pub(crate) fn after_wda(&self, g: &Inner) -> After {
+        if self.native(g) {
+            After::Native
+        } else if hid_supported(g.conn.info.as_ref()) {
+            After::Hid
+        } else {
+            After::None
+        }
     }
 
     /// How an action reaches the device in use now ([`Route`])
     pub(crate) fn route<'a>(&self, g: &'a mut Inner) -> Route<'a> {
-        let native = self.native(g);
-        let hid = hid_supported(g.conn.info.as_ref());
+        let then = self.after_wda(g);
         match self.wda(g) {
-            Some(w) => Route::Wda(w),
-            None if native => Route::Native,
-            None if hid => Route::Hid,
-            None => Route::Unavailable,
+            Some(client) => Route::Wda { client, then },
+            None => match then {
+                After::Native => Route::Native,
+                After::Hid => Route::Hid,
+                After::None => Route::Unavailable,
+            },
         }
     }
 

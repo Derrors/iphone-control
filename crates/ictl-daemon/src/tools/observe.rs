@@ -23,7 +23,7 @@ impl Daemon {
             return Ok((tree, true));
         }
         let tree = match self.route(g) {
-            Route::Wda(w) => w.tree().await?,
+            Route::Wda { client: w, .. } => w.tree().await?,
             Route::Native => Box::pin(self.ax_tree(g, super::native::AX_WAIT)).await?,
             Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
         };
@@ -36,16 +36,12 @@ impl Daemon {
     /// viewports where overlays are checked at start and end only). Does not overwrite `g.cache.elements` with an
     /// overlay-free native tree.
     pub(super) async fn tree_without_overlays(&self, g: &mut Inner) -> crate::error::Result<Tree> {
-        let tree = match self.route(g) {
-            Route::Wda(w) => w.tree().await?,
-            Route::Native => Box::pin(self.ax_tree_with(g, super::native::AX_WAIT, false)).await?,
+        let (tree, cacheable) = match self.route(g) {
+            Route::Wda { client: w, .. } => (w.tree().await?, true),
+            Route::Native => (Box::pin(self.ax_tree_with(g, super::native::AX_WAIT, false)).await?, false),
             Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
         };
-        if !self.native(g) {
-            g.cache.elements = Some((Instant::now(), tree.clone()));
-        } else {
-            g.cache.elements = None;
-        }
+        g.cache.elements = cacheable.then(|| (Instant::now(), tree.clone()));
         g.cache.seen.saw_tree(&tree);
         Ok(tree)
     }
@@ -61,7 +57,7 @@ impl Daemon {
         if keep_locked {
             // only looking (a read-only viewer): the passcode isn't typed for it
             let locked = match self.route(g) {
-                Route::Wda(w) => w.locked().await?,
+                Route::Wda { client: w, .. } => w.locked().await?,
                 Route::Native => self.native_locked(g).await?,
                 Route::Hid | Route::Unavailable => false,
             };
@@ -108,11 +104,11 @@ impl Daemon {
 
     /// 上一次读的元素树受了快照上限或原生无障碍截断时，接在结果后面的说明（含换行）；没有限制时为空
     pub(super) fn snapshot_note(&self, g: &mut Inner, tree: &Tree) -> String {
-        self.wda(g)
-            .and_then(|w| w.snapshot_note())
-            .or_else(|| incomplete_note(tree))
-            .map(|n| format!("\n{n}"))
-            .unwrap_or_default()
+        let wda_note = match self.route(g) {
+            Route::Wda { client: w, .. } => w.snapshot_note(),
+            Route::Native | Route::Hid | Route::Unavailable => None,
+        };
+        wda_note.or_else(|| incomplete_note(tree)).map(|n| format!("\n{n}")).unwrap_or_default()
     }
 
     /// 等界面稳定，最多等 `max`：
@@ -129,7 +125,7 @@ impl Daemon {
         let seed = g.cache.swiped_tree.take().filter(|s| s.at.elapsed() < SWIPED_TREE_FRESH).map(|s| s.read);
         let native_seed = g.cache.swiped_snap.take().filter(|s| s.at.elapsed() < SWIPED_TREE_FRESH).map(|s| s.read);
         let w = match self.route(g) {
-            Route::Wda(w) => w,
+            Route::Wda { client: w, .. } => w,
             Route::Native => return Box::pin(self.settle_native(g, t0, max, native_seed)).await,
             Route::Hid | Route::Unavailable => {
                 tokio::time::sleep(max.min(Duration::from_millis(500))).await;
@@ -242,6 +238,14 @@ impl Daemon {
         change_text(change) + &repeat_text(n)
     }
 
+    /// Live HEVC screen feed when running natively with an already-open HID media stream.
+    fn native_screen_feed(&self, g: &mut Inner) -> Option<ictl_device::ScreenFeed> {
+        match self.route(g) {
+            Route::Native => g.session.tunnel.as_mut().and_then(Tunnel::open_hid).and_then(|h| h.screen_feed()),
+            Route::Wda { .. } | Route::Hid | Route::Unavailable => None,
+        }
+    }
+
     pub(super) async fn settle_visually(
         &self,
         g: &mut Inner,
@@ -252,8 +256,7 @@ impl Daemon {
         // stillness directly from the live 60 fps HEVC feed (reusing the warm decoder) and store the
         // settled grayscale thumbnail in `seen.thumb` so `change_note` compares immediately without
         // fetching an extra 3–5 MB CoreDevice PNG.
-        if self.native(g)
-            && let Some(feed) = g.session.tunnel.as_mut().and_then(Tunnel::open_hid).and_then(|h| h.screen_feed())
+        if let Some(feed) = self.native_screen_feed(g)
             && let Some((msg, thumb)) =
                 feed_settle::settle_from_feed(&mut g.session.hid.feed_decoder, feed, t0, max).await
         {
@@ -307,8 +310,7 @@ impl Daemon {
             )
             .into()
         };
-        if self.native(g)
-            && let Some(feed) = g.session.tunnel.as_mut().and_then(Tunnel::open_hid).and_then(|h| h.screen_feed())
+        if let Some(feed) = self.native_screen_feed(g)
             && let Some(moving) = feed_settle::motion_from_feed(&mut g.session.hid.feed_decoder, feed).await
         {
             g.session.hid.used = Some(Instant::now());
@@ -336,7 +338,7 @@ impl Daemon {
     /// A system alert in front: the note for the agent, and the alert's own text
     pub(crate) async fn alert_check(&self, g: &mut Inner) -> crate::error::Result<(String, Option<String>)> {
         let w = match self.route(g) {
-            Route::Wda(w) => w,
+            Route::Wda { client: w, .. } => w,
             Route::Native => return Box::pin(self.native_alert(g)).await,
             Route::Hid | Route::Unavailable => return Ok((String::new(), None)),
         };
@@ -362,7 +364,7 @@ impl Daemon {
         self.ensure_unlocked(g).await?;
         let t0 = Instant::now();
         let w = match self.route(g) {
-            Route::Wda(w) => w,
+            Route::Wda { client: w, .. } => w,
             Route::Native => {
                 return Box::pin(self.native_wait_for(g, text, selector, timeout, disappeared, may_continue)).await;
             }

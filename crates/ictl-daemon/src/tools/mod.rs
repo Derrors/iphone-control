@@ -23,7 +23,7 @@ use ictl_wda::client::SPRINGBOARD;
 use ictl_wda::http::DeviceTransport;
 use ictl_wda::{Launch, WdaClient, WdaError};
 
-use crate::core::{Daemon, Inner, PersistedIo, Route, hid_supported, wda_down, wda_unavailable};
+use crate::core::{After, Daemon, Inner, PersistedIo, Route, wda_down, wda_unavailable};
 use crate::error::Error;
 use crate::imaging::{self, fmt_g};
 use crate::notify::Event;
@@ -107,7 +107,7 @@ impl Daemon {
             tokio::time::sleep(left).await;
         }
         let r = match self.route(g) {
-            Route::Wda(wda) => ictl_unlock::ensure_unlocked(wda, &cfg).await,
+            Route::Wda { client: wda, .. } => ictl_unlock::ensure_unlocked(wda, &cfg).await,
             Route::Native => Box::pin(self.native_unlock(g, &cfg)).await,
             // nothing reads the lock screen without WDA: the action says what it can't do
             Route::Hid | Route::Unavailable => return Ok(()),
@@ -181,21 +181,24 @@ impl Daemon {
     }
 
     pub(crate) async fn screen(&self, g: &mut Inner) -> crate::error::Result<ScreenSize> {
-        if let Some(w) = self.wda(g)
-            && let Ok(s) = w.screen_size().await
-        {
-            return Ok(s);
-        }
+        let native = match self.route(g) {
+            Route::Wda { client: w, then } => {
+                if let Ok(s) = w.screen_size().await {
+                    return Ok(s);
+                }
+                then == After::Native
+            }
+            Route::Native => true,
+            Route::Hid | Route::Unavailable => false,
+        };
+        let saved = g.persisted.screen_size_for(g.conn.device.as_ref().map(|d| d.udid.as_str()));
         // 原生控制每次读界面都记下尺寸（[`Self::ax_read`]）：按现在的方向给
-        if self.native(g)
-            && let Some(s) = g.persisted.screen_size_for(g.conn.device.as_ref().map(|d| d.udid.as_str()))
-        {
+        if native && let Some(s) = saved {
             let landscape = g.dev.last_rotation().is_some_and(|(_, r)| r.is_landscape());
             return Ok(if landscape { ScreenSize { width: s.height, height: s.width } } else { s });
         }
         // 这台设备记下的尺寸（别的设备的不用；旧版本没记是哪台，照用）
-        g.persisted
-            .screen_size_for(g.conn.device.as_ref().map(|d| d.udid.as_str()))
+        saved
             .or(self.cfg.screen_fallback)
             .ok_or_else(|| ictl_l10n::tr!("WDA 不可用,也不知道屏幕尺寸;等 WDA 起来一次,或在 ~/.config/iphone-control/env 里设 SCREEN_W/SCREEN_H", "WDA is unavailable and the screen size is unknown; wait for WDA to start once, or set SCREEN_W/SCREEN_H in ~/.config/iphone-control/env").into())
     }
@@ -205,13 +208,15 @@ impl Daemon {
     /// A device below iOS 27 has no HID fallback: said at once, like every other action, not after a screenshot
     /// whose orientation doesn't matter (it used to answer "landscape without a fresh WDA rotation… or turn it")
     async fn hid_touch_rotation(&self, g: &mut Inner) -> crate::error::Result<Rotation> {
-        if !hid_supported(g.conn.info.as_ref()) {
-            return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into());
-        }
+        let native = match self.route(g) {
+            Route::Wda { then: After::Native, .. } | Route::Native => true,
+            Route::Wda { then: After::Hid, .. } | Route::Hid => false,
+            Route::Wda { then: After::None, .. } | Route::Unavailable => {
+                return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into());
+            }
+        };
         // 原生控制：SpringBoard 直接给出四个方向（lockdown 服务，不用截图，走 120 秒热连接约 7 ms）
-        if self.native(g)
-            && let Some(r) = self.native_rotation(g).await
-        {
+        if native && let Some(r) = self.native_rotation(g).await {
             self.observe_rotation(g, r, crate::core::RotationSource::SpringBoard).await;
             return Ok(r);
         }
@@ -232,7 +237,7 @@ impl Daemon {
     /// "unavailable". Returns the PNG bytes and the source label used by `imaging::answer`
     async fn raw_png(&self, g: &mut Inner) -> crate::error::Result<(Vec<u8>, &'static str)> {
         match self.route(g) {
-            Route::Wda(w) => Ok((w.screenshot_png().await?, "WDA")),
+            Route::Wda { client: w, .. } => Ok((w.screenshot_png().await?, "WDA")),
             Route::Native => Ok((self.hid_screenshot(g).await?, "CoreDevice")),
             Route::Hid | Route::Unavailable => Err(wda_unavailable(g)),
         }
@@ -247,7 +252,7 @@ impl Daemon {
         rotation: Option<Rotation>,
     ) -> crate::error::Result<()> {
         match self.route(g) {
-            Route::Wda(w) => w.tap(x, y).await.map_err(Error::wda_input),
+            Route::Wda { client: w, .. } => w.tap(x, y).await.map_err(Error::wda_input),
             Route::Native => Box::pin(self.native_tap_with_rotation(g, x, y, rotation)).await,
             Route::Hid | Route::Unavailable => Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref()))),
         }
@@ -280,7 +285,7 @@ impl Daemon {
         max_bitrate: u32,
     ) -> crate::error::Result<&'a mut HidSession> {
         // 低版本建隧道只会报 service not found：直接说清楚
-        if !hid_supported(g.conn.info.as_ref()) {
+        if !self.after_wda(g).has_hid() {
             return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into());
         }
         let screen = self.screen(g).await?;
@@ -343,6 +348,25 @@ impl Daemon {
                 ))
             }
         }
+    }
+
+    /// Like [`Self::hid_do`], setting `h.rotation` from `measured` (or probing via [`Self::hid_touch_rotation`] first).
+    async fn hid_do_rotated<F>(&self, g: &mut Inner, measured: Option<Rotation>, f: F) -> crate::error::Result<()>
+    where
+        F: for<'h> FnOnce(
+            &'h mut HidSession,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = ictl_device::Result<()>> + Send + 'h>>,
+    {
+        let rot = match measured {
+            Some(r) => r,
+            None => self.hid_touch_rotation(g).await.map_err(Error::preflight)?,
+        };
+        self.hid_do(g, move |h| {
+            h.rotation = rot;
+            f(h)
+        })
+        .await
     }
 
     /// 接着多台、或选定的那台没接时，说明在控制哪台、怎么切换；只接着一台时为空（输出和原来一样）
@@ -441,7 +465,7 @@ impl Daemon {
         }
         let unlock = self.unlock_cfg(g.conn.device.as_ref().map(|d| d.udid.as_str()));
         let w = match self.route(g) {
-            Route::Wda(w) => w,
+            Route::Wda { client: w, .. } => w,
             Route::Native => {
                 if g.conn.state == crate::machine::DeviceState::Ready {
                     let (text, data) = Box::pin(self.native_status(g, &unlock)).await;
@@ -520,29 +544,30 @@ impl Daemon {
             ));
         }
         let fetched = Instant::now();
-        let wda_png = match self.wda(g) {
-            Some(w) => w.screenshot_png().await.ok(),
-            None => None,
+        let wda_or_after = match self.route(g) {
+            Route::Wda { client: w, then } => match w.screenshot_png().await {
+                Ok(p) => Ok(p),
+                Err(_) => Err(then),
+            },
+            Route::Native => Err(After::Native),
+            Route::Hid => Err(After::Hid),
+            Route::Unavailable => Err(After::None),
         };
-        // 给短暂 WDA 掉线时的 HID 留一份近期方向；不把方向永久缓存到磁盘。
-        if wda_png.is_some() {
-            self.sample_display(g, false).await;
-        }
-        let (png, via) = match wda_png {
-            Some(p) => (p, "WDA"),
-            None => {
-                if !hid_supported(g.conn.info.as_ref()) {
-                    return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into());
-                }
-                // the picture comes from CoreDevice's screencaptureservice either way; driven natively that is the
-                // normal path, without it WDA is down and «HID» tells the agent so (taps say «via HID» too)
-                (
-                    self.hid_screenshot(g)
-                        .await
-                        .map_err(|e| ictl_l10n::trf!("HID 命令失败: {e}", "HID command failed: {e}"))?,
-                    if self.native(g) { "CoreDevice" } else { "HID" },
-                )
+        let (png, via) = match wda_or_after {
+            Ok(p) => {
+                // 给短暂 WDA 掉线时的 HID 留一份近期方向；不把方向永久缓存到磁盘。
+                self.sample_display(g, false).await;
+                (p, "WDA")
             }
+            Err(After::None) => return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into()),
+            // the picture comes from CoreDevice's screencaptureservice either way; driven natively that is the
+            // normal path, without it WDA is down and «HID» tells the agent so (taps say «via HID» too)
+            Err(after @ (After::Native | After::Hid)) => (
+                self.hid_screenshot(g)
+                    .await
+                    .map_err(|e| ictl_l10n::trf!("HID 命令失败: {e}", "HID command failed: {e}"))?,
+                if after == After::Native { "CoreDevice" } else { "HID" },
+            ),
         };
         let screen = self.screen(g).await?;
         // 解码、缩放、JPEG 编码是 CPU 活（1290×2796），放到阻塞线程，不卡住主循环

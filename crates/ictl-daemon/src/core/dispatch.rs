@@ -216,7 +216,7 @@ impl Daemon {
             ))
         };
         match self.route(g) {
-            Route::Wda(w) => w.active_app().await.map_err(|e| unknown(e.to_string())),
+            Route::Wda { client: w, .. } => w.active_app().await.map_err(|e| unknown(e.to_string())),
             Route::Native => Box::pin(self.native_foreground(g)).await.map_err(|e| unknown(e.to_string())),
             Route::Hid | Route::Unavailable => Err(unknown(ictl_l10n::tr!("WDA 不可用", "WDA unavailable").into())),
         }

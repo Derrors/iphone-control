@@ -13,87 +13,104 @@ impl Daemon {
         self.ensure_unlocked(g).await.map_err(Error::preflight)?;
         let n = text.chars().count();
         *field_verified = (!text.is_empty()).then_some(false);
-        if let Some(w) = self.wda(g) {
-            // /wda/keys 没有输入框获得焦点时也返回成功，其实什么都没输：先看屏幕上有没有键盘
-            let mut before = None;
-            let typed = match w.keyboard_shown().await {
-                Ok(false) => {
-                    return Err(Error::preflight(ictl_l10n::tr!(
-                        "屏幕上没有键盘(没有输入框获得焦点),什么都没输;先点一下输入框,截图确认键盘出来了再输入",
-                        "No keyboard on screen (no text field has focus), nothing typed; tap a text field first and check with a screenshot that the keyboard is up"
-                    )));
-                }
-                Ok(true) if text.is_empty() => Ok(()),
-                Ok(true) => {
-                    if text.chars().any(|c| !c.is_control()) {
-                        before = readable_focus(w).await;
+        let fallback = match self.route(g) {
+            Route::Wda { client: w, then } => {
+                // /wda/keys 没有输入框获得焦点时也返回成功，其实什么都没输：先看屏幕上有没有键盘
+                let mut before = None;
+                let typed = match w.keyboard_shown().await {
+                    Ok(false) => {
+                        return Err(Error::preflight(ictl_l10n::tr!(
+                            "屏幕上没有键盘(没有输入框获得焦点),什么都没输;先点一下输入框,截图确认键盘出来了再输入",
+                            "No keyboard on screen (no text field has focus), nothing typed; tap a text field first and check with a screenshot that the keyboard is up"
+                        )));
                     }
-                    w.keys(text).await
-                }
-                Err(e @ WdaError::Unavailable(_)) => Err(e),
-                Err(e) => return Err(Error::preflight(e)),
-            };
-            match typed {
-                Ok(()) => {
-                    // 有的 App 边输入边刷新输入框，会吞掉一部分字（高德搜索框「故宫博物院」只剩「故宫博」），WDA 照样报成功：
-                    // 输完读回输入框核对，少了结尾几个字就补上；对不上就不按回车
-                    let field = verify_typed(w, before.as_ref(), text).await;
-                    if !text.is_empty() {
-                        *field_verified = Some(matches!(field, Typed::Ok | Typed::Fixed(_)));
+                    Ok(true) if text.is_empty() => Ok(()),
+                    Ok(true) => {
+                        if text.chars().any(|c| !c.is_control()) {
+                            before = readable_focus(w).await;
+                        }
+                        w.keys(text).await
                     }
-                    let note = match field {
-                        Typed::Ok => String::new(),
-                        Typed::Unknown if text.chars().any(|c| !c.is_control()) => ictl_l10n::tr!(
-                            "(无法读回输入框，请查看屏幕确认)",
-                            " (field contents could not be verified; inspect the screen)"
-                        )
-                        .into(),
-                        Typed::Unknown => String::new(),
-                        Typed::Fixed(k) => ictl_l10n::trf!(
-                            "(第一次有 {k} 个字没输进去,已补上)",
-                            " ({k} characters were dropped the first time and typed again)"
-                        ),
-                        Typed::FocusChanged => {
-                            return Err(Error::readback(ictl_l10n::tr!(
-                                "输入后焦点已改变，请查看屏幕确认；未再输入或按回车",
-                                "Focus changed after typing. Inspect the screen; no further keys or Return were sent."
-                            )));
+                    Err(e @ WdaError::Unavailable(_)) => Err(e),
+                    Err(e) => return Err(Error::preflight(e)),
+                };
+                match typed {
+                    Ok(()) => {
+                        // 有的 App 边输入边刷新输入框，会吞掉一部分字（高德搜索框「故宫博物院」只剩「故宫博」），WDA 照样报成功：
+                        // 输完读回输入框核对，少了结尾几个字就补上；对不上就不按回车
+                        let field = verify_typed(w, before.as_ref(), text).await;
+                        if !text.is_empty() {
+                            *field_verified = Some(matches!(field, Typed::Ok | Typed::Fixed(_)));
                         }
-                        Typed::Mismatch(now) => {
-                            return Err(Error::readback(ictl_l10n::trf!(
-                                "输入了 {n} 个字符,但输入框里现在是「{now}」,和要输入的「{text}」对不上(App 可能吞掉了部分字符){};截图确认后再处理",
-                                "Typed {n} characters, but the field now contains “{now}”, which doesn't match “{text}” (the app may have swallowed some characters){}; check with a screenshot before going on",
-                                if submit { ictl_l10n::tr!(",没有按回车", ", Return not pressed") } else { "" }
-                            )));
-                        }
-                    };
-                    if submit {
-                        w.keys("\n").await.map_err(|e| {
-                            if text.is_empty() {
-                                return Error::wda_input(e);
-                            }
-                            Error::action(
-                                Delivery::Sent,
-                                FailureStage::Send,
-                                ictl_l10n::trf!(
-                                    "文字已输入{note},按回车失败:{e}",
-                                    "Text typed{note}, pressing Return failed: {e}"
-                                ),
+                        let note = match field {
+                            Typed::Ok => String::new(),
+                            Typed::Unknown if text.chars().any(|c| !c.is_control()) => ictl_l10n::tr!(
+                                "(无法读回输入框，请查看屏幕确认)",
+                                " (field contents could not be verified; inspect the screen)"
                             )
-                        })?;
+                            .into(),
+                            Typed::Unknown => String::new(),
+                            Typed::Fixed(k) => ictl_l10n::trf!(
+                                "(第一次有 {k} 个字没输进去,已补上)",
+                                " ({k} characters were dropped the first time and typed again)"
+                            ),
+                            Typed::FocusChanged => {
+                                return Err(Error::readback(ictl_l10n::tr!(
+                                    "输入后焦点已改变，请查看屏幕确认；未再输入或按回车",
+                                    "Focus changed after typing. Inspect the screen; no further keys or Return were sent."
+                                )));
+                            }
+                            Typed::Mismatch(now) => {
+                                return Err(Error::readback(ictl_l10n::trf!(
+                                    "输入了 {n} 个字符,但输入框里现在是「{now}」,和要输入的「{text}」对不上(App 可能吞掉了部分字符){};截图确认后再处理",
+                                    "Typed {n} characters, but the field now contains “{now}”, which doesn't match “{text}” (the app may have swallowed some characters){}; check with a screenshot before going on",
+                                    if submit {
+                                        ictl_l10n::tr!(",没有按回车", ", Return not pressed")
+                                    } else {
+                                        ""
+                                    }
+                                )));
+                            }
+                        };
+                        if submit {
+                            w.keys("\n").await.map_err(|e| {
+                                if text.is_empty() {
+                                    return Error::wda_input(e);
+                                }
+                                Error::action(
+                                    Delivery::Sent,
+                                    FailureStage::Send,
+                                    ictl_l10n::trf!(
+                                        "文字已输入{note},按回车失败:{e}",
+                                        "Text typed{note}, pressing Return failed: {e}"
+                                    ),
+                                )
+                            })?;
+                        }
+                        return Ok(ictl_l10n::trf!(
+                            "已输入 {n} 个字符{note}{}",
+                            "Typed {n} characters{note}{}",
+                            if submit { ictl_l10n::tr!(",并按了回车", " and pressed Return") } else { "" }
+                        ));
                     }
-                    return Ok(ictl_l10n::trf!(
-                        "已输入 {n} 个字符{note}{}",
-                        "Typed {n} characters{note}{}",
-                        if submit { ictl_l10n::tr!(",并按了回车", " and pressed Return") } else { "" }
-                    ));
+                    Err(WdaError::Unavailable(_)) if then.has_hid() => then,
+                    Err(e) => return Err(Error::wda_input(e)),
                 }
-                Err(WdaError::Unavailable(_)) => {}
-                Err(e) => return Err(Error::wda_input(e)),
             }
-        }
-        if self.native(g) {
-            return Box::pin(self.native_type(g, text, submit, field_verified)).await;
+            Route::Native => After::Native,
+            Route::Hid => After::Hid,
+            Route::Unavailable => After::None,
+        };
+        match fallback {
+            After::Native => return Box::pin(self.native_type(g, text, submit, field_verified)).await,
+            After::None => {
+                return Err(Error::action(
+                    Delivery::NotSent,
+                    FailureStage::Connect,
+                    wda_down(&g.conn.state, g.conn.info.as_ref()),
+                ));
+            }
+            After::Hid => {}
         }
         let payload = if submit { format!("{text}\n") } else { text.to_owned() };
         // 美式键盘按得出来的直接按键，不动剪贴板
@@ -113,21 +130,21 @@ impl Daemon {
         submit: bool,
     ) -> crate::error::Result<(String, Delivery)> {
         self.ensure_unlocked(g).await.map_err(Error::preflight)?;
-        let native = self.native(g);
-        if let Some(w) = self.wda(g) {
-            match wda_replace(w, text, submit).await {
+        match self.route(g) {
+            Route::Wda { client: w, then } => match wda_replace(w, text, submit).await {
                 Ok(m) => return Ok(m),
                 Err(WdaReplace::Failed(e)) => return Err(e),
                 // WDA went away before anything was changed
-                Err(WdaReplace::Untouched(e)) if !native => return Err(Error::wda_input(e)),
-                Err(WdaReplace::Untouched(_)) => {}
+                Err(WdaReplace::Untouched(_)) if then == After::Native => {}
+                Err(WdaReplace::Untouched(e)) => return Err(Error::wda_input(e)),
+            },
+            Route::Native => {}
+            // no HID way: the field can't be read without WDA
+            Route::Hid | Route::Unavailable => {
+                return Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref())));
             }
         }
-        if native {
-            return Box::pin(self.native_replace(g, text, submit)).await;
-        }
-        // no HID way: the field can't be read without WDA
-        Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref())))
+        Box::pin(self.native_replace(g, text, submit)).await
     }
 
     /// HID 输入中文等按不出来的文字：经剪贴板粘贴（[`ictl_device::Tunnel::paste_text`]）。

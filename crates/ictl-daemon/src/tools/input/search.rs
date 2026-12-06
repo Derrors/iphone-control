@@ -144,7 +144,7 @@ impl Daemon {
         Box::pin(self.swipe(g, Stroke { from, to, seconds: SEARCH_SWIPE_SECONDS, hold: 0.0 }, None, false)).await?;
         // the read that saw the list stop is the screen now: not read again (about 0.3 s a swipe, 8 to 15 a search)
         if let Some(tree) = self.swiped_with(g, overlays).await {
-            if overlays || !self.native(g) {
+            if overlays || !matches!(self.route(g), Route::Native) {
                 g.cache.elements = Some((Instant::now(), tree.clone()));
             } else {
                 g.cache.elements = None;
@@ -378,7 +378,7 @@ impl Daemon {
                     measured_rot = Some(rot);
                 }
             }
-            Route::Wda(w) if from_cache => {
+            Route::Wda { client: w, .. } if from_cache => {
                 if tree.app_bundle.is_some()
                     && let Ok(bundle) = w.active_app().await
                     && !bundle.is_empty()
@@ -391,7 +391,7 @@ impl Daemon {
                     current_landscape = Some(rot.is_landscape());
                 }
             }
-            Route::Wda(_) | Route::Hid | Route::Unavailable => {}
+            Route::Wda { .. } | Route::Hid | Route::Unavailable => {}
         }
         let drift = target_context_drift(
             tree.screen,

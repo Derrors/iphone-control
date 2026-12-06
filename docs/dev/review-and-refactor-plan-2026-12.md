@@ -6,7 +6,7 @@
 
 ## 一、起因
 
-用户 2026-12-05 要求对当时的 main 做一次整体 review，七个问题：
+用户 2026-12-06 要求对当时的 main（#277 已合）做一次整体 review，七个问题：
 
 1. 架构设计是否合理、是否有腐化迹象、能否改进；
 2. 功能实现是否合理、代码是否优雅、有无潜在缺陷、临时修复、未处理的技术债、可优化空间；
@@ -35,11 +35,10 @@ review 会话在独立 worktree 里工作，不碰开发会话的工作树和两
 
 ## 三、批次总表
 
+#275、#276、#277 在这次请求之前就已合并，不算在这一轮里。
+
 | 批次 | 内容 | PR | 状态 |
 |---|---|---|---|
-| — | 共享 HEVC hub、流水线化 AX、流式 PNG、端到端工具性能 | #275 | 已合 |
-| — | 文档与站点对齐（架构图、16 crate、VitePress、skill、MCP 工具描述） | #276 | 已合 |
-| — | 首轮 review 的 P1/P2 问题与日志 I/O | #277 | 已合 |
 | — | idevice → v0.1.68-3，去掉手写的码率补丁 | #283 | 已合 |
 | — | 解锁逐位输入与 `DisableStore` 不变量的测试 | #284 | 已合 |
 | — | idevice → v0.1.68-4，改用 `ProcessControlClient::launch_with_options` | #286 | 已合 |
@@ -50,9 +49,9 @@ review 会话在独立 worktree 里工作，不碰开发会话的工作树和两
 | **C1+C2+C4** | GOP 追帧重放、MJPEG 延迟踢、协议枚举容错 | #287 | 已合 |
 | **C3** | HTTP 会话重建后保住设备切换守卫（principal 指纹 + 会话守卫头） | #288 | 已合 |
 | **D-a2a** | 并发、附着身份（`Gate::generation`）、退避、持久化加固 | #290 | 已合 |
-| **D-a2b** | 跨 crate 去重：流 opener、PNG 头校验、setup 就绪判定、HEVC AP 遍历 | #292 | review 中（已退回补一个测试） |
+| **D-a2b** | 跨 crate 去重：流 opener、PNG 头校验、setup 就绪判定、HEVC AP 遍历 | #292 | 已合 |
 | **D-a3** | 任务令牌、cookie（v3 带时间戳）、CSRF、HTTP MCP 会话上限、取消记账 | #296 | review 中 |
-| **D-c1** | 性能：MJPEG relay 下沉、跳过 HEVC 环内滤波、passthrough 退避、stale-ack 冲刷 | #294 | review 中（已退回 3 项 + 要求 rebase） |
+| **D-c1** | 性能：MJPEG relay 下沉、跳过 HEVC 环内滤波、passthrough 退避、stale-ack 冲刷 | #294 | review 中（3 项已改好，还差一处测试） |
 | **E1** | *待补* | — | 未开始 |
 | **E2** | *待补*；**要先和用户对齐威胁模型才能开工** | — | 未开始 |
 | — | CI 稳定性：smoke teardown 不再在 PASS 之后崩、ax wedge 去时序依赖 | #295 | 已合 |
@@ -82,7 +81,7 @@ review 会话在独立 worktree 里工作，不碰开发会话的工作树和两
 
 ## 五、真机回归清单（要用户配合）
 
-review 会话所在的主机只接了 iPhone（iOS 27，原生控制路径），**iPad 的 WDA/MJPEG 路径、双机回归、jktcp 抓包都做不了**。代码层面变异测试能给到相当强的保证，但「手机上真的还好用」这件事下面这些项还没人验过。
+主机上接着 iPhone（iOS 27，原生控制）和 iPad（iPadOS 26.7.3，WDA/MJPEG），但这一轮 review 会话**只在 iPhone 上冒烟过**，没有切到 iPad：iPad 上启动 WDA 可能要用户手输密码。下面这些项都还没在真机上验过。
 
 | # | 项目 | 要验什么 |
 |---|---|---|
@@ -121,4 +120,4 @@ review 会话所在的主机只接了 iPhone（iOS 27，原生控制路径），
 - 看日志**别对整行 `grep error`**：URL 和设备名里都有 owner 名 `derrors`。判 CI 任务用 `gh pr checks N --json name,bucket`。
 - `git fetch origin pull/N/head:refs/pr/N` **不加 `+` 时，非快进更新会被静默拒绝**。对端 force-push 后必须用 `+refs/pull/N/head:refs/pr/N`，并和 `gh pr view N --json headRefOid` 对一遍，否则会评审到旧 head。
 - 两个 fork 的 PR 要带 `-R Derrors/idevice` / `-R Derrors/jktcp`，否则 `gh` 会去上游仓库解析编号。
-- 本机不装发布版，用 `ictl-deploy.sh` 部署 `origin/main`，每次合并后都跑。手机锁着时重启守护进程建不起隧道：先预编译、再经 MCP 按 Home 解锁、**等 30 秒左右**再部署（间隔太短会触发 axauditd 卡死，放着约 10 秒会自己恢复）。
+- 本机不装发布版，用 `ictl-deploy.sh` 部署 `origin/main`，每次合并后都跑。手机锁着时重启守护进程建不起隧道：先预编译、再经 MCP 按 Home 解锁、再部署。部署后 axauditd 可能一时不应答：2026-12-06 见过一次，重启守护进程 3 分 20 秒后才自己恢复，原因没查明。部署脚本只等 180 秒，报失败时过几分钟用 `iphone-control status` 复查。

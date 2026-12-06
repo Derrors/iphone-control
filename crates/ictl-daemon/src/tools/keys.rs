@@ -59,7 +59,7 @@ impl Daemon {
                     w.press_button(wda_name).await.map(|()| ictl_l10n::trf!("已按 {button}", "Pressed {button}"))
                 };
                 if let Some(via_xctest) = home_worked {
-                    self.learn(g, |w| w.home_via_xctest = via_xctest);
+                    self.learn(g, |w| w.home_via_xctest = via_xctest).await;
                 }
                 match r {
                     Ok(text) => return Ok((text, false)),
@@ -135,7 +135,7 @@ impl Daemon {
                     )
                 });
             }
-            self.learn(g, |w| w.lock_via_wda = wda);
+            self.learn(g, |w| w.lock_via_wda = wda).await;
             return self.locked_now(g);
         }
         self.hid_do(g, |h| Box::pin(h.press(Button::Lock))).await?;
@@ -143,10 +143,10 @@ impl Daemon {
     }
 
     /// Records how a button works on the current device, in `state.json` ([`crate::core::Persisted::button_ways`])
-    fn learn(&self, g: &mut Inner, f: impl FnOnce(&mut crate::core::ButtonWays)) {
+    async fn learn(&self, g: &mut Inner, f: impl FnOnce(&mut crate::core::ButtonWays)) {
         let Some(udid) = g.conn.device.as_ref().map(|d| d.udid.clone()) else { return };
         if g.persisted.record_ways(&udid, f) {
-            g.persisted.save(&self.cfg.state_file());
+            g.persisted.save_async(self.cfg.state_file()).await;
         }
     }
 

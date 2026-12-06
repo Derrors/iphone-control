@@ -9,6 +9,9 @@ repository.workspace = true
 homepage.workspace = true
 description = "WDA：启动 XCTest runner、HTTP 客户端"
 
+[features]
+test-hooks = []
+
 [dependencies]
 ictl-l10n.workspace = true
 ictl-device.workspace = true

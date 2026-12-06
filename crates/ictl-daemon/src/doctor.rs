@@ -9,8 +9,9 @@ impl Daemon {
     /// What [`Self::doctor`] checks without the phone, done before it takes the device lock (`ffmpeg -version` alone
     /// can take 5 s for each ffmpeg found, and the phone was held meanwhile)
     pub(crate) async fn doctor_host(&self) -> DoctorHost {
+        let listed_gen = self.gate.generation();
         DoctorHost {
-            listed_at: std::time::Instant::now(),
+            listed_gen,
             usbmuxd: self.list_endpoints().await.map_err(|e| e.to_string()),
             usbmuxd_up: ictl_device::usbmuxd_running().await,
             usb: ictl_device::host_ios_usb_present().await,
@@ -101,7 +102,7 @@ impl Daemon {
                     let active =
                         g.conn.device.as_ref().filter(|d| d.udid.eq_ignore_ascii_case(&udid) && d.link() == ep.link);
                     let d = match active {
-                        Some(d) if current_probe(g, ep, host.listed_at) => d.clone(),
+                        Some(d) if current_probe(g, ep, host.listed_gen, self.gate.generation()) => d.clone(),
                         Some(_) => {
                             out.push(ictl_l10n::trf!(
                                 "⚠️ {udid} 的连接在诊断期间变化，请重新运行 doctor",
@@ -595,8 +596,8 @@ impl Daemon {
     }
 }
 
-fn current_probe(g: &Inner, listed: &ictl_device::Endpoint, listed_at: std::time::Instant) -> bool {
-    !g.waiting() && g.conn.connected_at <= listed_at && g.conn.device.as_ref().is_some_and(|d| d.is_endpoint(listed))
+fn current_probe(g: &Inner, listed: &ictl_device::Endpoint, listed_gen: u64, current_gen: u64) -> bool {
+    !g.waiting() && current_gen == listed_gen && g.conn.device.as_ref().is_some_and(|d| d.is_endpoint(listed))
 }
 
 /// What the daemon's own discovery says of a Wi-Fi phone it doesn't reach now
@@ -624,7 +625,7 @@ fn discovery_line(udid: &str, report: Option<&ictl_device::discovery::Report>) -
 
 /// [`Daemon::doctor`]'s checks of this machine ([`Daemon::doctor_host`])
 pub(crate) struct DoctorHost {
-    listed_at: std::time::Instant,
+    listed_gen: u64,
     usbmuxd: Result<Vec<ictl_device::Endpoint>, String>,
     /// Listing can succeed without usbmuxd when this daemon finds Wi-Fi phones itself
     usbmuxd_up: bool,
@@ -755,12 +756,12 @@ mod tests {
             network_address: Some("[::1]:0".parse().unwrap()),
         };
         g.conn.device = Some(Device::from_endpoint(&ep));
-        let listed_at = g.conn.connected_at;
-        assert!(current_probe(&g, &ep, listed_at));
+        let listed_gen = daemon.gate.generation();
+        assert!(current_probe(&g, &ep, listed_gen, daemon.gate.generation()));
         let old = Endpoint { network_address: Some("[::2]:0".parse().unwrap()), ..ep.clone() };
-        assert!(!current_probe(&g, &old, listed_at));
-        g.conn.connected_at += Duration::from_millis(1); // A new session happens to reuse the same address and mux ID.
-        assert!(!current_probe(&g, &ep, listed_at));
+        assert!(!current_probe(&g, &old, listed_gen, daemon.gate.generation()));
+        daemon.gate.advance_attachment(); // A new session happens to reuse the same address and mux ID.
+        assert!(!current_probe(&g, &ep, listed_gen, daemon.gate.generation()));
         crate::core::tests::cleanup_test_daemon(&daemon, root);
     }
 

@@ -105,7 +105,7 @@ impl Daemon {
             Ok(pass) => self.screen_feed(expect_udid.as_deref(), low_bandwidth, &pass).await.map(|f| (f, pass)),
             Err(e) => Err(crate::error::Error::from(e)),
         };
-        let ((feed, viewer, attachment), pass) = match opened {
+        let ((feed, viewer), pass) = match opened {
             Ok(f) => f,
             Err(e) => {
                 let mut line = serde_json::to_string(&Response::error(e)).unwrap_or_default();
@@ -170,7 +170,6 @@ impl Daemon {
                                 &mut reader,
                                 expect_udid.as_deref(),
                                 low_bandwidth,
-                                attachment,
                                 &pass,
                                 revoked.as_mut(),
                             )
@@ -300,7 +299,6 @@ impl Daemon {
         reader: &mut tokio::io::BufReader<OwnedReadHalf>,
         expect_udid: Option<&str>,
         low_bandwidth: bool,
-        attachment: Instant,
         pass: &crate::admission::Pass,
         mut revoked: Pin<&mut F>,
     ) -> Option<(ictl_device::ScreenFeed, tokio::sync::broadcast::Receiver<ictl_device::ScreenFrame>)> {
@@ -314,7 +312,7 @@ impl Daemon {
                 self.inner.lock().await
             } => g,
         };
-        if !pass.current() || pass.is_revoked() || g.conn.connected_at != attachment {
+        if !pass.current() || pass.is_revoked() {
             return None;
         }
         let feed = self.open_feed(&mut g, expect_udid, low_bandwidth).await.ok()?;
@@ -330,7 +328,7 @@ impl Daemon {
         expect_udid: Option<&str>,
         low_bandwidth: bool,
         pass: &crate::admission::Pass,
-    ) -> crate::error::Result<(ictl_device::ScreenFeed, Viewer, Instant)> {
+    ) -> crate::error::Result<(ictl_device::ScreenFeed, Viewer)> {
         let mut g = self.inner.lock().await;
         if !pass.current() {
             return Err(crate::admission::switching().into());
@@ -342,7 +340,7 @@ impl Daemon {
             g.session.low_bandwidth_viewers += 1;
         }
         g.session.hid.used = Some(Instant::now());
-        Ok((feed, Viewer(self.clone(), low_bandwidth), g.conn.connected_at))
+        Ok((feed, Viewer(self.clone(), low_bandwidth)))
     }
 
     /// [`Self::screen_feed`] without counting the page
@@ -482,7 +480,7 @@ mod tests {
         drop(page);
         let reopened = tokio::time::timeout(
             Duration::from_secs(2),
-            d.reopen_feed(&mut reader, None, false, Instant::now(), &pass, revoked.as_mut()),
+            d.reopen_feed(&mut reader, None, false, &pass, revoked.as_mut()),
         )
         .await;
         assert!(matches!(reopened, Ok(None)), "ended without the lock");
@@ -505,7 +503,7 @@ mod tests {
         d.gate.revoke_streams();
         let reopened = tokio::time::timeout(
             Duration::from_secs(2),
-            d.reopen_feed(&mut reader, None, false, Instant::now(), &pass, revoked.as_mut()),
+            d.reopen_feed(&mut reader, None, false, &pass, revoked.as_mut()),
         )
         .await;
         assert!(matches!(reopened, Ok(None)), "revoked stream exited before taking inner");

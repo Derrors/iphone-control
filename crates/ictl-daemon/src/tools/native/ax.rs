@@ -224,7 +224,7 @@ impl Daemon {
                 if let Some(udid) = g.conn.device.as_ref().map(|d| d.udid.clone())
                     && g.persisted.record_screen_size(&udid, r.portrait())
                 {
-                    g.persisted.save(&self.cfg.state_file());
+                    g.persisted.save_async(self.cfg.state_file()).await;
                 }
                 r
             }

@@ -157,6 +157,17 @@ fn passcode_name(udid: &str) -> String {
 
 const MIN_HID_IDLE_SECS: u64 = 10;
 const MAX_HID_IDLE_SECS: u64 = 3600;
+const MAX_RESIGN_MIN_DAYS: u64 = 3650;
+const MIN_RESIGN_CHECK_HOURS: u64 = 1;
+const MAX_RESIGN_CHECK_HOURS: u64 = 24 * 365;
+const MAX_OFFLINE_ALERT_MIN: u64 = 60 * 24 * 365;
+const MAX_WIFI_HANDOFF_SECS: u64 = 86_400 * 365;
+
+/// Converts an integer count of `unit_secs`-sized units into a [`Duration`], clamping `raw` into `min_units..=max_units`
+/// so user-configured env vars can never overflow `u64` multiplication or subsequent `Instant + Duration`.
+fn scaled_duration(raw: u64, unit_secs: u64, min_units: u64, max_units: u64) -> Duration {
+    Duration::from_secs(raw.clamp(min_units, max_units).saturating_mul(unit_secs))
+}
 
 /// Parses `IPHONE_CONTROL_HID_IDLE_SECS`: defaults to [`crate::supervise::HID_IDLE`] when unset or invalid,
 /// and clamps to `10..=3600` seconds (logging a warning on invalid or out-of-range values).
@@ -215,14 +226,34 @@ impl Config {
             ddi_dir: env(crate::protocol::env::DDI_DIR).map(PathBuf::from),
             anisette_url: env(crate::protocol::env::ANISETTE_URL),
             screen_fallback,
-            resign_min: Duration::from_secs(env_num(crate::protocol::env::RESIGN_MIN_DAYS, 2u64) * 86400),
-            resign_check: Duration::from_secs(env_num(crate::protocol::env::RESIGN_CHECK_HOURS, 6u64) * 3600),
+            resign_min: scaled_duration(
+                env_num(crate::protocol::env::RESIGN_MIN_DAYS, 2u64),
+                86400,
+                0,
+                MAX_RESIGN_MIN_DAYS,
+            ),
+            resign_check: scaled_duration(
+                env_num(crate::protocol::env::RESIGN_CHECK_HOURS, 6u64),
+                3600,
+                MIN_RESIGN_CHECK_HOURS,
+                MAX_RESIGN_CHECK_HOURS,
+            ),
             session_check: Duration::from_secs(24 * 3600),
-            wifi_handoff: Duration::from_secs(env_num(crate::protocol::env::WIFI_HANDOFF_SECS, 30u64)),
+            wifi_handoff: scaled_duration(
+                env_num(crate::protocol::env::WIFI_HANDOFF_SECS, 30u64),
+                1,
+                0,
+                MAX_WIFI_HANDOFF_SECS,
+            ),
             hid_idle: parse_hid_idle_secs(env(crate::protocol::env::HID_IDLE_SECS).as_deref()),
             // the daemon's own tests never browse the network nor hold a phone's heartbeat
             own_wifi_discovery: !cfg!(test) && own_wifi_discovery(env(crate::protocol::env::WIFI_DISCOVERY).as_deref()),
-            offline_alert: Duration::from_secs(env_num(crate::protocol::env::OFFLINE_ALERT_MIN, 10u64) * 60),
+            offline_alert: scaled_duration(
+                env_num(crate::protocol::env::OFFLINE_ALERT_MIN, 10u64),
+                60,
+                0,
+                MAX_OFFLINE_ALERT_MIN,
+            ),
             notify: NotifyConfig {
                 tg_bot_token: env(crate::protocol::env::TG_BOT_TOKEN),
                 tg_chat_id: env(crate::protocol::env::TG_CHAT_ID),
@@ -642,6 +673,29 @@ mod tests {
         assert_eq!(parse_hid_idle_secs(Some("0")), Duration::from_secs(MIN_HID_IDLE_SECS));
         assert_eq!(parse_hid_idle_secs(Some("5")), Duration::from_secs(MIN_HID_IDLE_SECS));
         assert_eq!(parse_hid_idle_secs(Some("99999")), Duration::from_secs(MAX_HID_IDLE_SECS));
+    }
+
+    #[test]
+    fn env_duration_clamps_prevent_overflow() {
+        assert_eq!(
+            scaled_duration(u64::MAX, 86400, 0, MAX_RESIGN_MIN_DAYS),
+            Duration::from_secs(MAX_RESIGN_MIN_DAYS * 86400)
+        );
+        assert_eq!(
+            scaled_duration(u64::MAX, 3600, MIN_RESIGN_CHECK_HOURS, MAX_RESIGN_CHECK_HOURS),
+            Duration::from_secs(MAX_RESIGN_CHECK_HOURS * 3600)
+        );
+        assert_eq!(
+            scaled_duration(0, 3600, MIN_RESIGN_CHECK_HOURS, MAX_RESIGN_CHECK_HOURS),
+            Duration::from_secs(MIN_RESIGN_CHECK_HOURS * 3600)
+        );
+        assert_eq!(
+            scaled_duration(u64::MAX, 60, 0, MAX_OFFLINE_ALERT_MIN),
+            Duration::from_secs(MAX_OFFLINE_ALERT_MIN * 60)
+        );
+        assert_eq!(scaled_duration(u64::MAX, 1, 0, MAX_WIFI_HANDOFF_SECS), Duration::from_secs(MAX_WIFI_HANDOFF_SECS));
+        // Clamped upper bound must safely add to Instant::now() without overflowing.
+        assert!(std::time::Instant::now().checked_add(Duration::from_secs(MAX_RESIGN_CHECK_HOURS * 3600)).is_some());
     }
 
     /// A passcode set again replaces the old one whole and stays private; the single passcode an older version

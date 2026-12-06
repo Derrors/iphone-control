@@ -176,12 +176,23 @@ async fn single_instance(socket: &std::path::Path, wait: std::time::Duration) ->
     }
 }
 
-/// A supervision round asked for that couldn't take the device is asked for again this much later
+/// Initial delay before retrying a woken supervision round that couldn't acquire the device/latch
 const RETRY_ROUND: std::time::Duration = std::time::Duration::from_millis(200);
+/// Upper bound on retry backoff for consecutive skipped woken supervision rounds
+const RETRY_ROUND_MAX: std::time::Duration = std::time::Duration::from_secs(1);
+/// Idle timeout waiting for the next JSON request line on a non-streaming control connection
+const CONN_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Write timeout flushing a single JSON response line on a control connection
+const CONN_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Clients served at once on the control socket; more wait in its queue
 const MAX_CONNECTIONS: usize = 256;
 /// Bounded grace window for in-flight control connections to finish writing their reply on SIGTERM/SIGINT
 const SHUTDOWN_CONN_DRAIN: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn retry_round_delay(misses: u32) -> std::time::Duration {
+    let shift = misses.saturating_sub(1).min(3);
+    RETRY_ROUND.saturating_mul(1u32 << shift).min(RETRY_ROUND_MAX)
+}
 
 async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Result<()> {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -209,6 +220,7 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
     // waited 10 s for the next round when switching back to it
     let mut woken = false;
     let mut retry: Option<tokio::time::Instant> = None;
+    let mut retry_misses: u32 = 0;
     loop {
         if woken && ticking.is_none() {
             woken = false;
@@ -225,8 +237,14 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
                 let asked = ticking.take().is_some_and(|(_, asked)| asked);
                 match r.unwrap_or(true) {
                     // a round that ran did what the one waiting to be retried would have
-                    true => retry = None,
-                    false if asked => retry = Some(tokio::time::Instant::now() + RETRY_ROUND),
+                    true => {
+                        retry = None;
+                        retry_misses = 0;
+                    }
+                    false if asked => {
+                        retry_misses = retry_misses.saturating_add(1);
+                        retry = Some(tokio::time::Instant::now() + retry_round_delay(retry_misses));
+                    }
                     false => {}
                 }
             }
@@ -238,7 +256,10 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
                     ticking = Some((tokio::task::spawn_local(daemon.clone().tick()), false));
                 }
             }
-            () = daemon.wake.notified() => woken = true,
+            () = daemon.wake.notified() => {
+                woken = true;
+                retry_misses = 0;
+            }
             () = tokio::time::sleep_until(retry.unwrap_or_else(tokio::time::Instant::now)), if retry.is_some() => {
                 retry = None;
                 woken = true;
@@ -312,10 +333,16 @@ async fn report_abnormal_restart(daemon: &Daemon, incident: watchdog::AbnormalRe
     }
 }
 
-async fn serve_conn(
+async fn serve_conn(daemon: Arc<Daemon>, stream: tokio::net::UnixStream, shutdown: tokio::sync::watch::Receiver<bool>) {
+    serve_conn_with_timeouts(daemon, stream, shutdown, CONN_IDLE_TIMEOUT, CONN_WRITE_TIMEOUT).await;
+}
+
+async fn serve_conn_with_timeouts(
     daemon: Arc<Daemon>,
     stream: tokio::net::UnixStream,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
+    idle_timeout: std::time::Duration,
+    write_timeout: std::time::Duration,
 ) {
     // the process on the other end: a task's agent may not control its task (`tasks::Tasks::handle`)
     let peer = stream.peer_cred().ok().and_then(|c| c.pid()).and_then(|p| u32::try_from(p).ok());
@@ -328,7 +355,10 @@ async fn serve_conn(
             tokio::select! {
                 biased;
                 _ = shutdown.wait_for(|&s| s) => break,
-                r = limited.read_until(b'\n', &mut line) => r,
+                r = tokio::time::timeout(idle_timeout, limited.read_until(b'\n', &mut line)) => match r {
+                    Ok(r) => r,
+                    Err(_) => break,
+                },
             }
         };
         match read {
@@ -367,7 +397,7 @@ async fn serve_conn(
                         ));
                         let mut line = serde_json::to_string(&r).unwrap_or_default();
                         line.push('\n');
-                        let _ = w.write_all(line.as_bytes()).await;
+                        let _ = tokio::time::timeout(write_timeout, w.write_all(line.as_bytes())).await;
                         return;
                     }
                     ictl_l10n::scope(lang, daemon.wda_forward(reader, w, &udid)).await;
@@ -419,7 +449,8 @@ async fn serve_conn(
         };
         let mut out = serde_json::to_string(&resp).unwrap_or_default();
         out.push('\n');
-        if w.write_all(out.as_bytes()).await.is_err() || line.len() as u64 > MAX_REQUEST_LINE {
+        let wrote = tokio::time::timeout(write_timeout, w.write_all(out.as_bytes())).await;
+        if !matches!(wrote, Ok(Ok(()))) || line.len() as u64 > MAX_REQUEST_LINE {
             break;
         }
     }
@@ -954,7 +985,7 @@ mod tests {
             matches!(&r, protocol::Response::Error { message, .. } if message.contains("00008020-00000000000000BB")),
             "{r:?}"
         );
-        assert!(!d.inner.lock().await.upkeep.resigning, "never started");
+        assert!(!d.is_resigning(), "never started");
         d.log.flush();
         let log = std::fs::read_to_string(dir.join("logs/daemon.log")).unwrap_or_default();
         assert!(!log.contains("开始重签") && !log.contains("Re-signing started"), "{log}");
@@ -1074,5 +1105,61 @@ mod tests {
         assert!(content.contains(first.reason_zh) || content.contains(first.reason_en), "{content}");
         log.shutdown();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retry_round_delay_backs_off_and_caps() {
+        use std::time::Duration;
+        assert_eq!(retry_round_delay(1), Duration::from_millis(200));
+        assert_eq!(retry_round_delay(2), Duration::from_millis(400));
+        assert_eq!(retry_round_delay(3), Duration::from_millis(800));
+        assert_eq!(retry_round_delay(4), Duration::from_secs(1));
+        assert_eq!(retry_round_delay(20), Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn control_socket_closes_idle_and_stalled_connections() {
+        use std::time::Duration;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (d, dir) = core::tests::test_daemon("conn-timeouts");
+                let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+                // 1. An idle peer that never sends a request is closed once idle_timeout expires.
+                let (server, _idle_peer) = tokio::net::UnixStream::pair().unwrap();
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    serve_conn_with_timeouts(
+                        d.clone(),
+                        server,
+                        shutdown_rx.clone(),
+                        Duration::from_millis(40),
+                        Duration::from_secs(1),
+                    ),
+                )
+                .await
+                .expect("idle control connection must close after idle_timeout");
+
+                // 2. A peer that sends requests but never reads responses hits write_timeout once the socket buffer fills.
+                let (server, mut stalled_peer) = tokio::net::UnixStream::pair().unwrap();
+                let d2 = d.clone();
+                let serve_task = tokio::task::spawn_local(serve_conn_with_timeouts(
+                    d2,
+                    server,
+                    shutdown_rx,
+                    Duration::from_secs(2),
+                    Duration::from_millis(40),
+                ));
+                // Flood small `daemon` requests without reading responses so the server's write side fills the Unix socket
+                // buffer and blocks until write_timeout aborts the connection.
+                let batch = "{\"op\":\"daemon\"}\n".repeat(4096);
+                let _ = stalled_peer.write_all(batch.as_bytes()).await;
+                tokio::time::timeout(Duration::from_secs(3), serve_task)
+                    .await
+                    .expect("stalled control connection must close after write_timeout")
+                    .unwrap();
+                core::tests::cleanup_test_daemon(&d, dir);
+            })
+            .await;
     }
 }

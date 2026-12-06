@@ -297,7 +297,9 @@ async fn a_touch_cannot_continue_on_a_different_connection() {
     g.session.hid.touch_device_id = Some(5);
     g.session.hid.touch_rotation = Some(Rotation::Portrait);
     let req = Request::Touch { phase: crate::protocol::TouchPhase::Move, x: 1., y: 2. };
-    assert!(d.check_attachment(&req, &g, g.conn.connected_at - Duration::from_millis(1), None).is_err());
+    let old_gen = d.gate.generation();
+    d.gate.advance_attachment();
+    assert!(d.check_attachment(&req, &g, old_gen, None).is_err());
     assert!(d.touch(&mut g, crate::protocol::TouchPhase::Move, 1., 2., None).await.is_err());
     assert!(g.session.hid.touch_rotation.is_none());
     assert!(g.session.hid.touch_device_id.is_none());
@@ -963,10 +965,10 @@ async fn a_handoff_exposes_errors_and_signing_prompt_while_staying_active_during
     d.set_state(&mut g, DeviceState::WdaStarting { last_error: None });
     assert_eq!(g.conn.handoff, Some(Link::Wifi));
 
-    let queued = Instant::now() - Duration::from_millis(1);
+    let queued_gen = d.gate.generation();
     d.set_state(&mut g, DeviceState::WdaStarting { last_error: Some("boom".into()) });
     assert!(g.conn.handoff.is_none());
-    assert!(d.check_attachment(&Request::Tap { x: 0., y: 0., count: 1 }, &g, queued, None).is_err());
+    assert!(d.check_attachment(&Request::Tap { x: 0., y: 0., count: 1 }, &g, queued_gen, None).is_err());
 
     g.conn.handoff = Some(Link::Wifi);
     d.set_state(&mut g, DeviceState::Preparing { last_error: Some("ddi failed".into()) });
@@ -975,6 +977,29 @@ async fn a_handoff_exposes_errors_and_signing_prompt_while_staying_active_during
     g.conn.handoff = Some(Link::Wifi);
     d.set_state(&mut g, DeviceState::NeedsSigning);
     assert!(g.conn.handoff.is_none());
+    cleanup_test_daemon(&d, dir);
+}
+
+#[tokio::test]
+async fn non_handoff_ready_transition_preserves_attachment_generation_and_allows_queued_actions() {
+    let (d, dir) = test_daemon("non-handoff-ready-gen");
+    let mut g = d.inner.lock().await;
+    let ep = Endpoint { udid: "SIM-PHONE".into(), device_id: 7, link: Link::Usb, network_address: None };
+    g.conn.device = Some(Device::from_endpoint(&ep));
+    g.conn.connected = vec![ep];
+    g.conn.state = DeviceState::Preparing { last_error: None };
+
+    let received_gen = d.gate.generation();
+    let endpoint_before = d.endpoint_id();
+    d.set_state(&mut g, DeviceState::Ready);
+
+    assert_eq!(d.gate.generation(), received_gen, "non-handoff Ready does not replace the attachment");
+    assert_eq!(d.endpoint_id(), endpoint_before);
+    assert!(
+        d.check_attachment(&Request::Tap { x: 10., y: 20., count: 1 }, &g, received_gen, Some(&endpoint_before))
+            .is_ok(),
+        "actions queued on the same attachment before Preparing->Ready must stay admitted"
+    );
     cleanup_test_daemon(&d, dir);
 }
 
@@ -997,7 +1022,7 @@ async fn sleeping_wifi_blocks_actions_and_streams_without_claiming_handoff() {
     let snapshot = serde_json::to_value(&*d.snap.borrow()).unwrap();
     assert_eq!(snapshot["device"]["udid"], "phone");
     assert_eq!(snapshot.get("endpoint_id"), Some(&serde_json::Value::Null));
-    assert!(d.check_attachment(&Request::Tap { x: 0., y: 0., count: 1 }, &g, Instant::now(), None).is_err());
+    assert!(d.check_attachment(&Request::Tap { x: 0., y: 0., count: 1 }, &g, d.gate.generation(), None).is_err());
     assert_eq!(d.controlled_udid(), None);
     let (status, _) = d.status(&mut g).await;
     assert!(status.ends_with(&d.connection_issue(&g).unwrap()), "{status}");
@@ -1046,9 +1071,8 @@ async fn dropping_the_tunnel_drops_wifi_wda_and_its_mjpeg_route() {
         network_address: Some("192.168.10.14:0".parse().unwrap()),
         ..usb.clone()
     };
-    // a stand-in transport: what is looked at is the link the device is on
-    let transport =
-        DeviceTransport::new(Device::from_endpoint(&usb).usb_provider().unwrap(), ictl_wda::runner::WDA_PORT);
+    // A tunnel transport (Wi-Fi WDA): drop_tunnel checks `transport.rides_tunnel()`, not `device.link()`.
+    let transport = DeviceTransport::for_test_tunnel("fd00::1".parse().unwrap(), ictl_wda::runner::WDA_PORT);
     g.conn.device = Some(Device::from_endpoint(&wifi));
     g.session.wda = Some(WdaClient::new(transport.clone()));
     g.conn.state = DeviceState::Ready;
@@ -1063,6 +1087,51 @@ async fn dropping_the_tunnel_drops_wifi_wda_and_its_mjpeg_route() {
     assert!(d.mjpeg_route.borrow().is_none());
     assert_eq!(g.conn.state, DeviceState::WdaStarting { last_error: None }, "not ready on a dead connection");
     tokio::time::timeout(std::time::Duration::from_secs(1), woken).await.expect("a round is asked for at once");
+    cleanup_test_daemon(&d, dir);
+}
+
+#[tokio::test]
+async fn drop_tunnel_checks_transport_rides_tunnel() {
+    let (d, dir) = test_daemon("drop-tunnel-transport");
+    let mut g = d.inner.lock().await;
+    let usb = Endpoint { udid: "phone".into(), device_id: 4, link: Link::Usb, network_address: None };
+    let wifi = Endpoint {
+        device_id: 5,
+        link: Link::Wifi,
+        network_address: Some("192.168.10.14:0".parse().unwrap()),
+        ..usb.clone()
+    };
+    // Even if g.conn.device is Link::Wifi, a non-tunnel transport must not be torn down by drop_tunnel.
+    let non_tunnel =
+        DeviceTransport::new(Device::from_endpoint(&usb).usb_provider().unwrap(), ictl_wda::runner::WDA_PORT);
+    assert!(!non_tunnel.rides_tunnel());
+    g.conn.device = Some(Device::from_endpoint(&wifi));
+    g.session.wda = Some(WdaClient::new(non_tunnel.clone()));
+    g.conn.state = DeviceState::Ready;
+    d.mjpeg_route.send_replace(Some(crate::mjpeg::PublishedRoute {
+        udid: "phone".into(),
+        transport: non_tunnel,
+        usb_mux_generation: None,
+    }));
+    d.drop_tunnel(&mut g).await;
+    assert!(g.session.wda.is_some(), "non-tunnel transport must survive drop_tunnel");
+    assert!(d.mjpeg_route.borrow().is_some());
+
+    // Conversely, a tunnel transport tears down WDA even if g.conn.device is absent or USB.
+    let tunnel = DeviceTransport::for_test_tunnel("fd00::2".parse().unwrap(), ictl_wda::runner::WDA_PORT);
+    assert!(tunnel.rides_tunnel());
+    g.conn.device = Some(Device::from_endpoint(&usb));
+    g.session.wda = Some(WdaClient::new(tunnel.clone()));
+    g.conn.state = DeviceState::Ready;
+    d.mjpeg_route.send_replace(Some(crate::mjpeg::PublishedRoute {
+        udid: "phone".into(),
+        transport: tunnel,
+        usb_mux_generation: None,
+    }));
+    d.drop_tunnel(&mut g).await;
+    assert!(g.session.wda.is_none(), "tunnel transport must be dropped by drop_tunnel");
+    assert!(d.mjpeg_route.borrow().is_none());
+    assert_eq!(g.conn.state, DeviceState::WdaStarting { last_error: None });
     cleanup_test_daemon(&d, dir);
 }
 
@@ -1483,7 +1552,6 @@ fn simulated_phone_daemon(tag: &str) -> (Arc<Daemon>, std::path::PathBuf, Arc<st
         g.conn.connected = vec![ep];
         g.conn.state = DeviceState::Ready;
         g.conn.missing = None;
-        g.conn.connected_at = Instant::now() - Duration::from_secs(5);
     }
     (d, dir, ops, ipa.to_string_lossy().into_owned())
 }
@@ -1835,13 +1903,12 @@ async fn invalidated_usb_route_rejects_requests_without_expect_endpoint_and_hide
     assert!(d.route_valid(&g).is_err());
     d.publish(&g);
     assert!(d.snap.borrow().endpoint_id.is_none(), "invalidated USB route must not publish an endpoint_id");
-    assert!(d.check_attachment(&Request::Tap { x: 1.0, y: 1.0, count: 1 }, &g, Instant::now(), None).is_err());
-    assert!(
-        d.check_attachment(&Request::InstallApp { path: "/tmp/app.ipa".into() }, &g, Instant::now(), None).is_err()
-    );
-    assert!(d.check_attachment(&Request::WebTargets, &g, Instant::now(), None).is_err());
+    let current_gen = d.gate.generation();
+    assert!(d.check_attachment(&Request::Tap { x: 1.0, y: 1.0, count: 1 }, &g, current_gen, None).is_err());
+    assert!(d.check_attachment(&Request::InstallApp { path: "/tmp/app.ipa".into() }, &g, current_gen, None).is_err());
+    assert!(d.check_attachment(&Request::WebTargets, &g, current_gen, None).is_err());
     // Metadata-only requests still work without dialing the invalidated USB handle.
-    assert!(d.check_attachment(&Request::ListDevices { links: false }, &g, Instant::now(), None).is_ok());
+    assert!(d.check_attachment(&Request::ListDevices { links: false }, &g, current_gen, None).is_ok());
     cleanup_test_daemon(&d, dir);
 }
 

@@ -257,7 +257,11 @@ pub(crate) struct ConnectionState {
     /// The previous attachment while waiting for this phone to reappear.
     pub missing: Option<crate::devices::Missing>,
     pub handoff: Option<Link>,
+    /// Next retry deadline and consecutive timeout count after [`Daemon::drain_for_handoff`] timed out waiting on
+    /// in-flight short work, preventing back-to-back 5 s gate closures and stream revocations.
+    pub handoff_backoff: Option<(Instant, u32)>,
     pub offline_wifi: bool,
+    /// Wall-clock timestamp when the current attachment became ready (used for doctor's sustained Wi-Fi duration check).
     pub connected_at: Instant,
     /// The lease of the device this instance controls or is to control (docs/dev/multi-instance-plan.md 4.1)
     pub lease: Option<crate::lease::Lease>,
@@ -385,7 +389,6 @@ impl SessionCaches {
 
 /// Background signing health, automatic re-signing cadence, and notification deduplication.
 pub(crate) struct UpkeepState {
-    pub resigning: bool,
     pub dedup: Dedup,
     /// 各设备最近一次因为证书自动重签的时间（按 UDID，换设备、重插也记着）：[`crate::supervise::resign::CERT_HEAL_EVERY`] 内
     /// 不再自动重签同一台，免得重签也治不好时反复签
@@ -451,8 +454,11 @@ pub struct Daemon {
     pub(crate) boot_id: String,
     /// Work on the device without the device lock, and switching devices ([`crate::admission`])
     pub(crate) gate: Arc<crate::admission::Gate>,
+    /// A re-signing/install thread is currently running (cleared via RAII [`crate::supervise::resign::ResignGuard`],
+    /// even if the requesting future is cancelled or the blocking task panics).
+    pub(crate) resigning: Arc<std::sync::atomic::AtomicBool>,
     /// Held while the selected device changes, and while a task is opened (docs/dev/multi-instance-plan.md 4.1):
-    /// waited for before taking the device lock. Supervision already holds Inner and only tries the latch once.
+    /// waited for before taking the device lock. Supervision checks this latch before taking `inner`.
     pub(crate) select_latch: tokio::sync::Mutex<()>,
     /// A lease taken in the background after a probe let go of it, for the next round ([`crate::lease`])
     pub(crate) claimed: std::sync::Mutex<Option<crate::lease::Lease>>,
@@ -833,6 +839,7 @@ impl Daemon {
                 links: HashMap::new(),
                 missing: None,
                 handoff: None,
+                handoff_backoff: None,
                 offline_wifi: false,
                 connected_at: now,
                 lease: None,
@@ -859,7 +866,6 @@ impl Daemon {
             },
             cache: SessionCaches::default(),
             upkeep: UpkeepState {
-                resigning: false,
                 dedup: Dedup::default(),
                 cert_heals: HashMap::new(),
                 own_cert: None,
@@ -923,6 +929,7 @@ impl Daemon {
             maintenance_err_logged: std::sync::Mutex::new(None),
             boot_id: uuid::Uuid::new_v4().to_string(),
             gate: Arc::default(),
+            resigning: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             select_latch: tokio::sync::Mutex::new(()),
             claimed: std::sync::Mutex::new(None),
             claim_for: std::sync::Mutex::new(None),
@@ -946,9 +953,15 @@ impl Daemon {
         format!("{}:{}", self.boot_id, self.gate.generation())
     }
 
+    /// Whether a background re-signing/install thread is currently active.
+    pub(crate) fn is_resigning(&self) -> bool {
+        self.resigning.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// No request, task observation or detached work on the old attachment may cross this boundary.
     pub(crate) fn connection_changed(&self, g: &mut Inner, udid: &str) {
         g.conn.connected_at = Instant::now();
+        g.conn.handoff_backoff = None;
         self.gate.advance_attachment();
         self.gate.revoke_streams();
         self.tasks.connection_changed(udid);
@@ -1015,9 +1028,19 @@ impl Daemon {
             DeviceState::Absent
                 | DeviceState::Preparing { last_error: None }
                 | DeviceState::WdaStarting { last_error: None }
-        ) && (g.conn.handoff.take().is_some() || (s == DeviceState::Ready && s != g.conn.state))
-        {
-            g.conn.connected_at = Instant::now();
+        ) {
+            let ended_handoff = g.conn.handoff.take().is_some();
+            if ended_handoff {
+                // Handoff hid `endpoint_id` (`g.waiting() == true`); advance the attachment generation when
+                // clearing it so actions queued during the handoff cannot run on the newly ready link.
+                self.gate.advance_attachment();
+            }
+            // A non-handoff transition to `Ready` (e.g. `Preparing` / `WdaStarting` -> `Ready`) happens on the
+            // same attachment: `endpoint_id()` intentionally stays unchanged so queued actions remain valid, while
+            // `connected_at` still refreshes for `doctor`'s 10 s sustained-connectivity check.
+            if ended_handoff || (s == DeviceState::Ready && s != g.conn.state) {
+                g.conn.connected_at = Instant::now();
+            }
         }
         let cleared_reason = g.conn.state_reason.take().is_some();
         if g.conn.state != s || cleared_reason {
@@ -1185,9 +1208,7 @@ impl Daemon {
     /// and the control page's MJPEG route go with it, and WDA is started again at once rather than looking ready on a
     /// dead connection until three health checks have failed. Over USB WDA doesn't depend on it and stays
     pub(crate) async fn drop_tunnel(&self, g: &mut Inner) {
-        // on Wi-Fi WDA is always reached through the tunnel (`DeviceTransport::for_device`)
-        let wda_through_tunnel =
-            g.session.wda.is_some() && g.conn.device.as_ref().is_some_and(|d| d.link() == Link::Wifi);
+        let wda_through_tunnel = g.session.wda.as_ref().is_some_and(|w| w.transport().rides_tunnel());
         if !wda_through_tunnel {
             return close_tunnel_only(g).await;
         }

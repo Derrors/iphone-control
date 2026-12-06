@@ -17,6 +17,25 @@ pub(crate) const SESSION_CHECK_TRANSIENT_RETRY: Duration = Duration::from_secs(6
 /// 因为证书自动重签同一台设备的最短间隔：重签也治不好时（例如其实是没信任开发者）不反复签
 pub(crate) const CERT_HEAL_EVERY: Duration = Duration::from_secs(6 * 3600);
 
+/// RAII guard holding [`Daemon::resigning`] true while a background re-signing/install thread runs.
+/// Moved into the blocking thread alongside the maintenance lease and admission pass so cancellation
+/// of the caller future never clears the flag prematurely, while panics or normal completion always clear it.
+pub(crate) struct ResignGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl ResignGuard {
+    fn acquire(flag: &Arc<std::sync::atomic::AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
+            .ok()
+            .map(|_| Self(flag.clone()))
+    }
+}
+
+impl Drop for ResignGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 impl Daemon {
     /// 设备拒绝启动 WDA（只报 unexpected response）时，看是不是证书的问题，是就自动重签这台（见 `ictl_sign` 的模块说明）：
     /// 设备上的 WDA 不是本机的证书签的（别的机器、旧的数据目录签的，签它的证书多半被吊销了），或本机的证书已不在团队里
@@ -24,7 +43,7 @@ impl Daemon {
     /// 同一台 [`CERT_HEAL_EVERY`] 内只自动重签一次
     pub(super) fn maybe_heal_certificate(self: &Arc<Self>, g: &mut Inner) {
         let Some(udid) = g.conn.device.as_ref().map(|d| d.udid.clone()) else { return };
-        if g.upkeep.resigning || g.persisted.wda_bundle.is_none() {
+        if self.is_resigning() || g.persisted.wda_bundle.is_none() {
             return;
         }
         if g.upkeep.cert_heals.get(&udid).is_some_and(|t| t.elapsed() < CERT_HEAL_EVERY) {
@@ -59,7 +78,7 @@ impl Daemon {
             // 查证书期间切到了别的设备，或用户已经在重签了
             if !self.can_auto_resign(&g)
                 || g.conn.device.as_ref().map(|d| d.udid.as_str()) != Some(udid.as_str())
-                || g.upkeep.resigning
+                || self.is_resigning()
             {
                 return;
             }
@@ -268,7 +287,7 @@ impl Daemon {
         )>,
     ) -> Result<String, ResignFailure> {
         let maintenance = crate::maintenance::shared().map_err(|e| ResignFailure::Error(e.into()))?;
-        let (device, name, pass) = loop {
+        let (device, name, pass, resign_guard) = loop {
             let mut g =
                 match &mut gate {
                     Some((req, admission, queued_at, gone)) => {
@@ -333,7 +352,7 @@ impl Daemon {
                     ));
                 }
             }
-            if g.upkeep.resigning {
+            if self.is_resigning() {
                 return Ok(ictl_l10n::tr!(
                     "正在重签,稍后用 iphone-control status 查看结果",
                     "Re-signing, check the result later with iphone-control status"
@@ -360,6 +379,13 @@ impl Daemon {
             // held until the result is written: a switch doesn't wait for a re-signing, it is refused meanwhile
             let pass =
                 self.gate.admit(Some(crate::admission::Long::Resign)).map_err(|e| ResignFailure::Error(e.into()))?;
+            let Some(resign_guard) = ResignGuard::acquire(&self.resigning) else {
+                return Ok(ictl_l10n::tr!(
+                    "正在重签,稍后用 iphone-control status 查看结果",
+                    "Re-signing, check the result later with iphone-control status"
+                )
+                .into());
+            };
             let name = g
                 .conn
                 .info
@@ -367,9 +393,8 @@ impl Daemon {
                 .map(|i| i.name.clone())
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| "iphone-control".into());
-            g.upkeep.resigning = true;
             self.log.log(ictl_l10n::log_tr!("开始重签", "Re-signing started"));
-            break (device, name, pass);
+            break (device, name, pass, resign_guard);
         };
         let resign_device = device.clone();
         let resign_timeout =
@@ -387,11 +412,11 @@ impl Daemon {
         }
         // plume_core 的签名 future 不是 Send（持有 &mut dyn FnMut 和非 Send 的私钥），放到阻塞线程里 block_on；
         // 错误用 Text 保留双语：日志和落盘按守护进程自己的语言，返回给调用方再按请求语言，不会互相串味
-        // the maintenance lease and the pass (with the device's lease it holds) go into the blocking thread and come
-        // back with its result: should this future be dropped (the caller gone, the daemon stopping), they are let go
-        // of only once the thread is done with the device, not before
+        // the maintenance lease, the pass (with the device's lease it holds), and the RAII resign guard go into the
+        // blocking thread and come back with its result: should this future be dropped (the caller gone, the daemon
+        // stopping) or the thread panic, they are released only once the thread is done with the device, and never stuck
         let joined = tokio::task::spawn_blocking(move || {
-            let held = (maintenance, pass);
+            let held = (maintenance, pass, resign_guard);
             let r = tokio::runtime::Handle::current()
                 .block_on(tokio::time::timeout(resign_timeout, async move {
                     if use_cache {
@@ -422,17 +447,17 @@ impl Daemon {
             (r, held)
         })
         .await;
-        let (r, pass): (Result<ictl_sign::Signed, ictl_l10n::Text>, _) = match joined {
-            Ok((r, (_maintenance, pass))) => (r, Some(pass)),
+        let (r, pass, resign_guard): (Result<ictl_sign::Signed, ictl_l10n::Text>, _, _) = match joined {
+            Ok((r, (_maintenance, pass, resign_guard))) => (r, Some(pass), Some(resign_guard)),
             Err(e) => {
-                (Err(ictl_l10n::textf!("签名任务异常退出：{e}", "The signing task exited abnormally: {e}")), None)
+                (Err(ictl_l10n::textf!("签名任务异常退出：{e}", "The signing task exited abnormally: {e}")), None, None)
             }
         };
         // the device signed for is still the one this instance holds (no switch, no other lease since)
         let mut g = self.inner.lock().await;
         let current = pass.as_ref().is_some_and(|p| p.same_lease());
         let g = &mut *g;
-        g.upkeep.resigning = false;
+        drop(resign_guard);
         if resign_device.identity_failed() {
             self.maybe_block_identity(g).await;
         }
@@ -455,7 +480,7 @@ impl Daemon {
                 // 刚用它签成功，本机的证书肯定在团队里
                 g.upkeep.own_cert = Some((Instant::now(), true));
                 let exp = s.profile.expires.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-                self.forget_detached_for(g, &signed_udid);
+                self.forget_detached_for(g, &signed_udid).await;
                 g.persisted.record_resign(now_secs(), None);
                 // what was signed describes that device: written only while it is still the one held (the lease of
                 // then); otherwise the device controlled now keeps its own, and the next check looks at it again
@@ -470,7 +495,7 @@ impl Daemon {
                         "{signed_udid}, re-signed, is no longer the device controlled: the result isn't recorded for the one controlled now"
                     ));
                 }
-                g.persisted.save(&self.cfg.state_file());
+                g.persisted.save_async(self.cfg.state_file()).await;
                 // 新包装上后旧的 runner 会失效，下一轮巡检重新拉起。签名期间切到了别的设备就不动它的会话
                 if here {
                     self.drop_session(g).await;
@@ -492,7 +517,7 @@ impl Daemon {
             }
             Err(e) => {
                 g.persisted.record_resign(now_secs(), Some(ictl_l10n::in_own_lang(|| e.to_string())));
-                g.persisted.save(&self.cfg.state_file());
+                g.persisted.save_async(self.cfg.state_file()).await;
                 self.log.log(&ictl_l10n::log_trf!("重签失败：{e}", "Re-signing failed: {e}"));
                 Err(ResignFailure::Error(e.to_string().into()))
             }
@@ -570,6 +595,27 @@ pub(super) fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn resign_guard_clears_flag_on_drop_and_panic() {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = ResignGuard::acquire(&flag).expect("initial acquire succeeds");
+        assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+        assert!(ResignGuard::acquire(&flag).is_none(), "concurrent acquire must be rejected while held");
+        drop(guard);
+        assert!(!flag.load(std::sync::atomic::Ordering::Acquire), "normal drop clears flag");
+
+        let guard = ResignGuard::acquire(&flag).expect("re-acquire after drop succeeds");
+        let err = tokio::task::spawn_blocking(move || {
+            let _held = guard;
+            panic!("simulated resign thread panic");
+        })
+        .await
+        .expect_err("blocking task must report panic");
+        assert!(err.is_panic());
+        assert!(!flag.load(std::sync::atomic::Ordering::Acquire), "panic unwind must clear resigning flag");
+        assert!(ResignGuard::acquire(&flag).is_some(), "subsequent re-sign is not permanently stuck");
+    }
 
     #[tokio::test]
     async fn session_check_transient_failure_logs_and_retries_sooner_without_alerting() {

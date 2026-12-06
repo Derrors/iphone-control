@@ -79,6 +79,11 @@ impl Daemon {
                 return true;
             }
         };
+        // Acquire in the same `select_latch -> inner` order as `select_from` and `task_stream` so a
+        // held selection latch skips the round immediately without polling usbmuxd or fighting `inner`.
+        // Do not beat the watchdog here: a legitimate switch/task-open finishes well within STUCK_AFTER (600 s),
+        // whereas a wedged latch must not silence the watchdog forever.
+        let Ok(latch) = self.select_latch.try_lock() else { return false };
         let Ok(mut guard) = self.inner.try_lock() else { return false };
         let g = &mut *guard;
         self.maybe_block_identity(g).await;
@@ -144,17 +149,23 @@ impl Daemon {
         };
         self.maybe_block_identity(g).await;
         self.note_connected(g, devices).await;
-        self.tick_connected(guard).await
+        self.tick_connected_locked(guard, latch).await
+    }
+
+    #[cfg(test)]
+    async fn tick_connected<'a>(self: &'a Arc<Self>, guard: tokio::sync::MutexGuard<'a, Inner>) -> bool {
+        let Ok(latch) = self.select_latch.try_lock() else {
+            return false;
+        };
+        self.tick_connected_locked(guard, latch).await
     }
 
     /// TaskOpen reads the published device under the same latch. Keep selection and publication atomic with it.
-    async fn tick_connected<'a>(self: &'a Arc<Self>, mut guard: tokio::sync::MutexGuard<'a, Inner>) -> bool {
-        // TaskOpen and select may already hold the latch while waiting for Inner.
-        // Do not beat the watchdog here: a legitimate switch/task-open finishes well within STUCK_AFTER (600 s),
-        // whereas a wedged latch must not silence the watchdog forever.
-        let Ok(_latch) = self.select_latch.try_lock() else {
-            return false;
-        };
+    async fn tick_connected_locked<'a>(
+        self: &'a Arc<Self>,
+        mut guard: tokio::sync::MutexGuard<'a, Inner>,
+        _latch: tokio::sync::MutexGuard<'a, ()>,
+    ) -> bool {
         let g = &mut *guard;
         if self.gate.check_open().is_ok() {
             match self.round_target(g).await {
@@ -201,6 +212,7 @@ impl Daemon {
                             guard = drained;
                             Some(pause)
                         } else {
+                            g.conn.handoff_backoff = None;
                             None
                         };
                     let g = &mut *guard;
@@ -217,7 +229,8 @@ impl Daemon {
         let now = Instant::now();
         // 不该做的这一轮不算数：换到用 WDA 的设备后下一轮就做，不用再等一个周期
         if now >= g.upkeep.next_resign && self.can_auto_resign(g) {
-            g.upkeep.next_resign = now + self.cfg.resign_check;
+            g.upkeep.next_resign =
+                now.checked_add(self.cfg.resign_check).unwrap_or_else(|| now + Duration::from_secs(365 * 86400));
             let d = self.clone();
             tokio::task::spawn_local(async move {
                 if let Err(e) = d.resign_now(false, None, None).await {
@@ -258,6 +271,7 @@ impl Daemon {
     pub(crate) async fn offline(&self, g: &mut Inner) {
         let now = Instant::now();
         g.conn.handoff = None;
+        g.conn.handoff_backoff = None;
         let since = g.conn.missing.as_ref().map_or(now, |m| m.since);
         // A sleeping wireless phone can disappear for minutes. Keep its logical selection only
         // while its wireless route is still allowed.
@@ -676,6 +690,19 @@ mod connection_tests {
             g = d.inner.lock().await;
         }
         drop(g);
+        crate::core::tests::cleanup_test_daemon(&d, dir);
+    }
+
+    #[tokio::test]
+    async fn tick_skips_immediately_when_select_latch_is_held() {
+        let (d, dir) = test_daemon("supervision-latch-first");
+        let _latch = d.select_latch.lock().await;
+        // Even while inner is unlocked, tick() must check select_latch first and return false without taking inner
+        // or calling list_endpoints().
+        let ran = tokio::time::timeout(Duration::from_millis(200), d.clone().tick())
+            .await
+            .expect("tick must return immediately when select_latch is held");
+        assert!(!ran);
         crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 }

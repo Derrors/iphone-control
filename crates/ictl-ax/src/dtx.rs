@@ -1,7 +1,9 @@
 //! DTX framing for remoteAXService: reading whole messages, writing method invocations and replies.
 //!
-//! idevice's `RemoteServerClient` stops its read loop at a message it can't decode, so messages are read here
-//! frame by frame. Invocations reuse idevice's message types.
+//! `remoteAXService` sends hundreds of custom-archived accessibility frames per second and relies on raw wire
+//! channel IDs plus 64-way coalesced batch writes (`session.rs`), so frames are read directly here without
+//! `RemoteServerClient`'s channel-sign routing or redundant `ns_keyed_archive` decoding. Invocations and replies
+//! reuse idevice's message types.
 
 use idevice::dvt::message::{Aux, AuxValue, Message, MessageHeader, PayloadHeader};
 use plist::Value;

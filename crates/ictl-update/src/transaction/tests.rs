@@ -76,15 +76,24 @@ struct TestService {
 }
 
 impl TestService {
-    fn terminate(&self) {
+    fn terminate(&self, strict: bool) {
         if let Some(mut child) = self.child.borrow_mut().take() {
             let _ = child.kill();
-            child.wait().unwrap();
+            let res = child.wait();
+            if strict {
+                res.unwrap();
+            }
         } else if let Ok(mut orphan) = UnixStream::connect(&self.socket) {
             // A replacement launched by the killed worker is still running under its supervisor.
-            orphan.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            writeln!(orphan, "fixture-stop").unwrap();
-            assert_eq!(BufReader::new(orphan).read_line(&mut String::new()).unwrap(), 0);
+            let _ = orphan.set_read_timeout(Some(Duration::from_secs(2)));
+            if writeln!(orphan, "fixture-stop").is_ok() {
+                let res = BufReader::new(orphan).read_line(&mut String::new());
+                if strict {
+                    assert_eq!(res.unwrap(), 0);
+                }
+            } else if strict {
+                panic!("failed to send fixture-stop to orphan fixture at {}", self.socket.display());
+            }
         }
         let _ = fs::remove_file(&self.socket);
     }
@@ -92,7 +101,8 @@ impl TestService {
 
 impl Drop for TestService {
     fn drop(&mut self) {
-        self.terminate();
+        // Never panic during unwind (which aborts the whole test binary) or tear down strictly on Drop.
+        self.terminate(false);
     }
 }
 
@@ -106,7 +116,7 @@ impl Services for TestService {
         Ok(self.child.borrow().is_some())
     }
     async fn stop(&self) -> Result<()> {
-        self.terminate();
+        self.terminate(true);
         Ok(())
     }
     async fn start_healthy(&self, version: &str) -> Result<()> {

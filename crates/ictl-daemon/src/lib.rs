@@ -375,7 +375,7 @@ async fn serve_conn_with_timeouts(
             });
             // Status snapshots remain available throughout maintenance (including health probes).
             let needs_device = parsed.as_ref().is_ok_and(|(r, ..)| !matches!(r, protocol::Request::Daemon));
-            let lease = needs_device.then(maintenance::shared).transpose();
+            let lease = needs_device.then(|| daemon.cfg.maintenance_shared()).transpose();
             match (parsed, lease) {
                 (_, Err(e)) => protocol::Response::error(e.to_string()),
                 // Streams until either side closes: the connection is the stream's from here on. The lease is only
@@ -1028,11 +1028,7 @@ mod tests {
     async fn abnormal_restart_reports_to_log_and_throttles_notifications_across_restarts() {
         let dir = std::env::temp_dir().join(format!("ictl-abnormal-restart-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("logs")).unwrap();
-        let make_daemon = || {
-            let mut cfg = Config::from_env(&dir);
-            cfg.notify = config::NotifyConfig::default();
-            Daemon::new(cfg)
-        };
+        let make_daemon = || Daemon::new(Config::for_test(&dir));
         let d1 = make_daemon();
         let state_file = d1.cfg.run_state_file();
         let base = 1_000_000u64;

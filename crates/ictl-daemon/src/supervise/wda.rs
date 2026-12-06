@@ -273,7 +273,7 @@ impl Daemon {
         let legacy = ictl_device::ddi::legacy(g.conn.info.as_ref().map_or(0, |i| i.major_version()));
         let (cache, url, user_dir) =
             (self.cfg.ddi_cache_for(legacy), self.cfg.ddi_url.clone(), self.cfg.ddi_dir.clone());
-        let Ok(lease) = crate::maintenance::shared() else { return };
+        let Ok(lease) = self.cfg.maintenance_shared() else { return };
         let wake = self.wake.clone();
         g.session.starting = Some(tokio::task::spawn_local(then_wake(wake, async move {
             let _lease = lease;

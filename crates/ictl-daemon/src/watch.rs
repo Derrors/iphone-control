@@ -266,7 +266,7 @@ mod tests {
             let sock = dir.join("s.sock");
             let addr = UsbmuxdAddr::UnixSocket(sock.to_string_lossy().into_owned());
 
-            let daemon = Daemon::new(Config::from_env(&dir));
+            let daemon = Daemon::new(Config::for_test(&dir));
             let policy = Policy {
                 min_backoff: Duration::from_millis(20),
                 max_backoff: Duration::from_millis(80),
@@ -339,8 +339,6 @@ mod tests {
                 .expect("usbmuxd socket must close when watcher aborts")
                 .unwrap();
             assert_eq!(n, 0, "expected EOF on peer socket after watcher abort");
-
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

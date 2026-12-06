@@ -200,7 +200,7 @@ fn resign_result_is_shown_in_the_reader_language() {
 pub(crate) fn test_daemon(tag: &str) -> (Arc<Daemon>, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("ictl-core-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    (Daemon::new(Config::from_env(&dir)), dir)
+    (Daemon::new(Config::for_test(&dir)), dir)
 }
 
 /// Shuts down the daemon's background task-log and event-log writer threads before removing `dir`, preventing
@@ -279,7 +279,7 @@ async fn a_gesture_a_lost_session_left_down_is_finished_on_that_phone_only() {
 async fn a_marker_an_earlier_daemon_left_is_not_this_daemons() {
     let dir = std::env::temp_dir().join(format!("ictl-core-hid-earlier-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let cfg = Config::from_env(&dir);
+    let cfg = Config::for_test(&dir);
     crate::hidmark::mark(&cfg.hid_marker_dir(), "PHONE").unwrap();
     let d = Daemon::new(cfg);
     let g = d.inner.lock().await;
@@ -368,7 +368,7 @@ async fn the_route_without_wda_follows_the_ios_version_and_backend() {
     ] {
         let dir = std::env::temp_dir().join(format!("ictl-core-route-{}-{version:?}-{backend:?}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut cfg = Config::from_env(&dir);
+        let mut cfg = Config::for_test(&dir);
         cfg.ios_backend = backend;
         let d = Daemon::new(cfg);
         let mut g = d.inner.lock().await;
@@ -388,7 +388,7 @@ async fn the_route_without_wda_follows_the_ios_version_and_backend() {
 async fn fallback_actions_fail_fast_on_unavailable_route() {
     let dir = std::env::temp_dir().join(format!("ictl-core-route-unavail-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut cfg = Config::from_env(&dir);
+    let mut cfg = Config::for_test(&dir);
     cfg.ios_backend = crate::config::IosBackend::Wda;
     let d = Daemon::new(cfg);
     let mut g = d.inner.lock().await;
@@ -1516,7 +1516,7 @@ async fn unlock_reset_re_enables_only_its_device() {
     std::fs::create_dir_all(dir.join("logs")).unwrap();
     std::fs::write(dir.join("logs/UNLOCK-DISABLED"), "1700000000 still locked after entering the whole passcode\n")
         .unwrap();
-    let d = Daemon::new(Config::from_env(&dir));
+    let d = Daemon::new(Config::for_test(&dir));
     d.cfg.write_passcode(A, "1111").unwrap();
     d.cfg.write_passcode(B, "2222").unwrap();
     assert!(d.unlock_cfg(Some(A)).disabled_by_failure() && d.unlock_cfg(Some(B)).disabled_by_failure());
@@ -1963,7 +1963,7 @@ async fn brief_wifi_dropout_preserves_same_lease_for_app_cache_invalidation_whil
 fn registry_scan_caches_steady_state_and_detects_rapid_mutations() {
     let dir = std::env::temp_dir().join(format!("ictl-regcache-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut cfg = Config::from_env(&dir);
+    let mut cfg = Config::for_test(&dir);
     cfg.registry = dir.join("instances");
     let d = Daemon::new(cfg);
 

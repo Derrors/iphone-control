@@ -219,7 +219,7 @@ pub async fn end_recorded(cfg: &Config) -> Vec<(String, StoppedWda)> {
         &state.wifi_blocked,
     );
     // an update or a re-sign holding the phones: leave them to the daemon
-    let _lease = match crate::maintenance::shared() {
+    let _lease = match cfg.maintenance_shared() {
         Ok(l) => l,
         Err(e) => {
             let why =

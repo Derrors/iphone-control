@@ -526,6 +526,22 @@ mod tests {
             }
         }
 
+        // Our own PID must never be returned. Under parallel `cargo test`, a sibling test's `fork` can briefly hold
+        // our `O_CLOEXEC` socket FD in `/proc/<child>/fd` until `exec` runs; retry briefly only if another PID is
+        // transiently seen, while forbidding our own PID on every probe.
+        let assert_own_end_skipped = |client: SocketAddr, server: SocketAddr, label: &str| {
+            let own_pid = std::process::id();
+            let settled_none = (0..50).any(|_| match local_client(client, server) {
+                None => true,
+                Some(pid) => {
+                    assert_ne!(pid, own_pid, "{label}: own PID must never be returned");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    false
+                }
+            });
+            assert!(settled_none, "{label}: own endpoint must resolve to None once transient fork/exec completes");
+        };
+
         let check_child = |listener: TcpListener| {
             let addr = listener.local_addr().unwrap();
             let mut child = KillOnDrop(
@@ -546,7 +562,7 @@ mod tests {
                 })
             });
             assert_eq!(found, Some(child.0.id()), "child PID for {peer} -> {addr}");
-            assert_eq!(local_client(addr, peer), None, "our own end must be skipped");
+            assert_own_end_skipped(addr, peer, "our own end");
             // Drop stdin so the worker exits cleanly before KillOnDrop runs.
             drop(child.0.stdin.take());
         };
@@ -557,7 +573,7 @@ mod tests {
         // An in-process loopback client shares our own PID and must be skipped.
         let _self_client = TcpStream::connect(v4_addr).unwrap();
         let (_self_server, self_peer) = v4.accept().unwrap();
-        assert_eq!(local_client(self_peer, v4_addr), None, "own PID must not be returned");
+        assert_own_end_skipped(self_peer, v4_addr, "in-process loopback client");
         check_child(v4);
 
         // IPv6 loopback (required on macOS; skipped only if the host/container has no IPv6 loopback).

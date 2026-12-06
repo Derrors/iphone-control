@@ -529,6 +529,5 @@ mod tests {
         assert_eq!(fwd_bytes, b"HTTP/1.1 200 OK");
 
         server.await.unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

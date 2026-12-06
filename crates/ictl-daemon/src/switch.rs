@@ -992,7 +992,7 @@ mod tests {
         local(async {
             let dir = std::env::temp_dir().join(format!("ictl-core-restricted-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
-            let mut cfg = crate::Config::from_env(&dir);
+            let mut cfg = crate::Config::for_test(&dir);
             cfg.registry = dir.join("instances");
             let d = Daemon::new(cfg);
             d.inner.lock().await.conn.connected = vec![usb(A, 1), usb(B, 2)];
@@ -1102,7 +1102,7 @@ mod tests {
         local(async {
             let dir = std::env::temp_dir().join(format!("ictl-core-registered-elsewhere-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
-            let mut cfg = crate::Config::from_env(&dir);
+            let mut cfg = crate::Config::for_test(&dir);
             cfg.registry = dir.join("instances");
             let d = Daemon::new(cfg);
             let mut g = d.inner.lock().await;
@@ -1193,7 +1193,7 @@ mod tests {
         local(async {
             let dir = std::env::temp_dir().join(format!("ictl-core-unreadable-registry-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
-            let mut cfg = crate::Config::from_env(&dir);
+            let mut cfg = crate::Config::for_test(&dir);
             cfg.registry = dir.join("instances");
             std::fs::write(&cfg.registry, "not a directory").unwrap();
             let d = Daemon::new(cfg);
@@ -1279,7 +1279,7 @@ mod tests {
         local(async {
             let dir = std::env::temp_dir().join(format!("ictl-offline-select-guards-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
-            let mut cfg = crate::Config::from_env(&dir);
+            let mut cfg = crate::Config::for_test(&dir);
             cfg.registry = dir.join("instances");
             let d = Daemon::new(cfg);
             {
@@ -1326,7 +1326,7 @@ mod tests {
         local(async {
             let dir = std::env::temp_dir().join(format!("ictl-switch-cancel-gate-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
-            let mut cfg = crate::Config::from_env(&dir);
+            let mut cfg = crate::Config::for_test(&dir);
             cfg.registry = dir.join("instances");
             let d = Daemon::new(cfg);
             {

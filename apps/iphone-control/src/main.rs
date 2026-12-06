@@ -685,6 +685,27 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn run_isolated_cli_env_case(test_name: &str, envs: &[(&str, &str)]) {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", test_name, "--test-threads=1"])
+            .env("ICTL_TEST_CLI_ENV_CASE", "1")
+            .env_remove(ictl_daemon::protocol::env::URL)
+            .env_remove(ictl_daemon::protocol::env::VIEWER_LAN)
+            .env_remove(ictl_daemon::protocol::env::VIEWER_PORT)
+            .env_remove(ictl_daemon::protocol::env::VIEWER_LAN_HOSTS);
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{test_name} failed with envs={envs:?}:\nstdout: {stdout}\nstderr: {stderr}");
+        assert!(
+            stdout.contains("running 1 test") && stdout.contains("1 passed; 0 failed"),
+            "{test_name} did not run exactly 1 passing test with envs={envs:?}:\nstdout: {stdout}\nstderr: {stderr}"
+        );
+    }
+
     #[test]
     fn the_remote_viewer_from_a_flag_or_the_environment() {
         use clap::Parser;
@@ -696,55 +717,58 @@ mod tests {
             Some(super::Command::Mcp { url, .. }) => url,
             _ => panic!("not mcp"),
         };
-        // SAFETY: only this test sets this variable
-        unsafe { std::env::remove_var(ictl_daemon::protocol::env::URL) };
-        assert_eq!(task(&["i", "task", "pause", "abc"]), None);
-        assert_eq!(mcp(&["i", "mcp"]), None, "the local stdio server, as before");
-        assert_eq!(task(&["i", "task", "--url", "https://a:1", "pause", "abc"]).as_deref(), Some("https://a:1"));
-        assert_eq!(task(&["i", "task", "approve", "abc", "--url", "https://a:1"]).as_deref(), Some("https://a:1"));
-        assert_eq!(mcp(&["i", "mcp", "--url", "https://a:1"]).as_deref(), Some("https://a:1"));
-        // the token file is for the local server only: never silently dropped for a bridge
-        let both = ["i", "mcp", "--url", "https://a:1", "--task-token-file", "/x/t.token"];
-        assert!(super::Cli::try_parse_from(both).is_err());
-        assert!(super::Cli::try_parse_from(["i", "mcp", "--task-token-file", "/x/t.token"]).is_ok());
-        unsafe { std::env::set_var(ictl_daemon::protocol::env::URL, "https://b:2") };
-        assert!(
-            super::Cli::try_parse_from(["i", "mcp", "--task-token-file", "/x/t.token"]).is_err(),
-            "nor for one from the environment"
-        );
-        assert_eq!(task(&["i", "task", "finish", "done"]).as_deref(), Some("https://b:2"));
-        assert_eq!(mcp(&["i", "mcp"]).as_deref(), Some("https://b:2"));
-        unsafe { std::env::remove_var(ictl_daemon::protocol::env::URL) };
+        if std::env::var_os("ICTL_TEST_CLI_ENV_CASE").is_none() {
+            run_isolated_cli_env_case("tests::the_remote_viewer_from_a_flag_or_the_environment", &[]);
+            run_isolated_cli_env_case(
+                "tests::the_remote_viewer_from_a_flag_or_the_environment",
+                &[(ictl_daemon::protocol::env::URL, "https://b:2")],
+            );
+            return;
+        }
+        if std::env::var_os(ictl_daemon::protocol::env::URL).is_none() {
+            assert_eq!(task(&["i", "task", "pause", "abc"]), None);
+            assert_eq!(mcp(&["i", "mcp"]), None, "the local stdio server, as before");
+            assert_eq!(task(&["i", "task", "--url", "https://a:1", "pause", "abc"]).as_deref(), Some("https://a:1"));
+            assert_eq!(task(&["i", "task", "approve", "abc", "--url", "https://a:1"]).as_deref(), Some("https://a:1"));
+            assert_eq!(mcp(&["i", "mcp", "--url", "https://a:1"]).as_deref(), Some("https://a:1"));
+            // the token file is for the local server only: never silently dropped for a bridge
+            let both = ["i", "mcp", "--url", "https://a:1", "--task-token-file", "/x/t.token"];
+            assert!(super::Cli::try_parse_from(both).is_err());
+            assert!(super::Cli::try_parse_from(["i", "mcp", "--task-token-file", "/x/t.token"]).is_ok());
+        } else {
+            assert!(
+                super::Cli::try_parse_from(["i", "mcp", "--task-token-file", "/x/t.token"]).is_err(),
+                "nor for one from the environment"
+            );
+            assert_eq!(task(&["i", "task", "finish", "done"]).as_deref(), Some("https://b:2"));
+            assert_eq!(mcp(&["i", "mcp"]).as_deref(), Some("https://b:2"));
+        }
     }
 
     #[test]
     fn viewer_settings_from_the_environment() {
         use clap::Parser;
-        let parse = |lan: Option<&str>| {
-            // SAFETY: only this test sets these variables
-            unsafe {
-                match lan {
-                    Some(v) => std::env::set_var(ictl_daemon::protocol::env::VIEWER_LAN, v),
-                    None => std::env::remove_var(ictl_daemon::protocol::env::VIEWER_LAN),
-                }
-                std::env::set_var(ictl_daemon::protocol::env::VIEWER_PORT, "8202");
-                std::env::set_var(ictl_daemon::protocol::env::VIEWER_LAN_HOSTS, "nas.example,nas2");
+        if std::env::var_os("ICTL_TEST_CLI_ENV_CASE").is_none() {
+            let base = [
+                (ictl_daemon::protocol::env::VIEWER_PORT, "8202"),
+                (ictl_daemon::protocol::env::VIEWER_LAN_HOSTS, "nas.example,nas2"),
+            ];
+            for v in ["1", "yes", "on", "true", "0", "no", "off", "false"] {
+                run_isolated_cli_env_case(
+                    "tests::viewer_settings_from_the_environment",
+                    &[base[0], base[1], (ictl_daemon::protocol::env::VIEWER_LAN, v)],
+                );
             }
-            match super::Cli::try_parse_from(["iphone-control", "viewer"]).map(|c| c.command) {
-                Ok(Some(super::Command::Viewer { port, lan, lan_hosts, action: None, .. })) => (port, lan, lan_hosts),
-                other => panic!("{lan:?}: {:?}", other.err()),
+            run_isolated_cli_env_case("tests::viewer_settings_from_the_environment", &base);
+            return;
+        }
+        let lan_env = std::env::var(ictl_daemon::protocol::env::VIEWER_LAN).ok();
+        let want_lan = matches!(lan_env.as_deref(), Some("1" | "yes" | "on" | "true"));
+        match super::Cli::try_parse_from(["iphone-control", "viewer"]).map(|c| c.command) {
+            Ok(Some(super::Command::Viewer { port, lan, lan_hosts, action: None, .. })) => {
+                assert_eq!((port, lan, lan_hosts), (8202, want_lan, vec!["nas.example".to_owned(), "nas2".to_owned()]));
             }
-        };
-        for v in ["1", "yes", "on", "true"] {
-            assert!(parse(Some(v)).1, "{v}");
-        }
-        for v in ["0", "no", "off", "false"] {
-            assert!(!parse(Some(v)).1, "{v}");
-        }
-        assert_eq!(parse(None), (8202, false, vec!["nas.example".to_owned(), "nas2".to_owned()]));
-        unsafe {
-            std::env::remove_var(ictl_daemon::protocol::env::VIEWER_PORT);
-            std::env::remove_var(ictl_daemon::protocol::env::VIEWER_LAN_HOSTS);
+            other => panic!("{lan_env:?}: {:?}", other.err()),
         }
     }
     use ictl_l10n::{Lang, with_lang};

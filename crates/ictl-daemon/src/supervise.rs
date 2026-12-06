@@ -56,7 +56,7 @@ impl Daemon {
     /// 每 10 秒一次。有请求在用设备就跳过这一轮（巡检不排队，下一轮再来）。返回这一轮跑了没有（拿不到设备锁时
     /// 没跑：被唤醒的一轮就再来，见 `lib.rs` 的主循环）
     pub async fn tick(self: Arc<Self>) -> bool {
-        let _lease = match crate::maintenance::shared() {
+        let _lease = match self.cfg.maintenance_shared() {
             Ok(lease) => lease,
             // An updater holds the exclusive maintenance lock (or a pending journal exists): wait quietly and keep
             // the watchdog happy until maintenance completes.
@@ -824,7 +824,7 @@ mod upkeep_tests {
     async fn resign_error_follows_caller_language_without_polluting_daemon_log() {
         let dir = std::env::temp_dir().join(format!("ictl-resign-lang-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("logs")).unwrap();
-        let mut cfg = crate::Config::from_env(&dir);
+        let mut cfg = crate::Config::for_test(&dir);
         let unsigned = dir.join("unsigned.ipa");
         std::fs::write(&unsigned, b"stub").unwrap();
         cfg.wda_unsigned = Some(unsigned);

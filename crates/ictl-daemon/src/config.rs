@@ -59,6 +59,10 @@ pub struct Config {
     pub notify: NotifyConfig,
     /// iOS 27 及以上怎么控制（`ICTL_IOS_BACKEND`）
     pub ios_backend: IosBackend,
+    /// When set by [`Config::for_test`], maintenance leases live inside the test's temporary directory instead of
+    /// touching the host's `HOME/.local/share/iphone-control/maintenance.lock`.
+    #[cfg(test)]
+    pub(crate) maintenance_dir: Option<PathBuf>,
 }
 
 /// iOS 27 及以上的手机怎么控制（`ICTL_IOS_BACKEND`）。iOS 26 及以下没有 HID，总是 WDA
@@ -261,7 +265,55 @@ impl Config {
                 bark_key: env(crate::protocol::env::BARK_KEY),
             },
             ios_backend: IosBackend::parse(env(crate::protocol::env::IOS_BACKEND).as_deref()),
+            #[cfg(test)]
+            maintenance_dir: None,
         }
+    }
+
+    /// Returns an isolated configuration rooted at `data_dir` without reading any host environment variables
+    /// (`IPHONE_UDID`, `TG_BOT_TOKEN`, `BARK_KEY`, `ICTL_IOS_BACKEND`, `HOME`, `XDG_RUNTIME_DIR`, etc.).
+    #[cfg(test)]
+    pub fn for_test(data_dir: &Path) -> Self {
+        let registry = data_dir.join("instances");
+        let layout = crate::instance::resolve_layout_with_anchor(data_dir, None, registry);
+        Self {
+            data_dir: data_dir.to_owned(),
+            root: layout.root,
+            instance_id: layout.instance_id,
+            instance: layout.instance,
+            registry: layout.registry,
+            socket: data_dir.join("daemon.sock"),
+            udid: None,
+            wda_unsigned: None,
+            ddi_url: ictl_device::ddi::DEFAULT_BASE_URL.into(),
+            ddi_dir: None,
+            anisette_url: None,
+            screen_fallback: None,
+            resign_min: Duration::from_secs(2 * 86400),
+            resign_check: Duration::from_secs(6 * 3600),
+            session_check: Duration::from_secs(24 * 3600),
+            wifi_handoff: Duration::from_secs(30),
+            hid_idle: crate::supervise::HID_IDLE,
+            own_wifi_discovery: false,
+            offline_alert: Duration::from_secs(10 * 60),
+            notify: NotifyConfig {
+                tg_bot_token: None,
+                tg_chat_id: None,
+                bark_server: "https://api.day.app".into(),
+                bark_key: None,
+            },
+            ios_backend: IosBackend::Auto,
+            maintenance_dir: Some(data_dir.join("maintenance")),
+        }
+    }
+
+    /// Acquires a shared maintenance lease (isolated to `maintenance_dir` under `Config::for_test`).
+    pub(crate) fn maintenance_shared(&self) -> std::io::Result<std::fs::File> {
+        #[cfg(test)]
+        if let Some(dir) = &self.maintenance_dir {
+            return crate::maintenance::shared_in(dir);
+        }
+        crate::maintenance::shared()
     }
 
     pub fn logs(&self) -> PathBuf {
@@ -621,7 +673,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("ictl-still-{}", uuid::Uuid::new_v4()));
         let data = root.join("instances/ipad");
         std::fs::create_dir_all(&data).unwrap();
-        let mut cfg = Config::from_env(&data);
+        let mut cfg = Config::for_test(&data);
         cfg.registry = root.join("registry");
         std::fs::create_dir_all(&cfg.registry).unwrap();
         (cfg.instance, cfg.instance_id) = (Some("ipad".into()), "3f2a".into());
@@ -654,7 +706,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("ictl-config-cold-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let data = root.join("new/share/iphone-control");
-        let cfg = Config::from_env(&data);
+        let cfg = Config::for_test(&data);
         cfg.prepare_dirs().unwrap();
         for d in ["secrets", "logs", "account", "wda", "ddi"] {
             assert!(data.join(d).is_dir(), "{d}");
@@ -705,7 +757,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("ictl-config-passcode-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let cfg = Config::from_env(&dir);
+        let cfg = Config::for_test(&dir);
         cfg.write_passcode("A", "123456").unwrap();
         cfg.write_passcode("A", "2468").unwrap();
         let f = cfg.passcode_file_for("A");
@@ -737,7 +789,7 @@ mod tests {
     fn an_older_versions_flag_goes_once_every_device_with_a_passcode_is_released() {
         let dir = std::env::temp_dir().join(format!("ictl-config-retire-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let cfg = Config::from_env(&dir);
+        let cfg = Config::for_test(&dir);
         cfg.prepare_dirs().unwrap();
         cfg.write_passcode("A", "1111").unwrap();
         cfg.write_passcode("B", "2222").unwrap();
@@ -771,7 +823,7 @@ mod tests {
     fn an_old_passcode_cut_short_goes_to_its_device_only() {
         let dir = std::env::temp_dir().join(format!("ictl-config-adopt-cut-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let cfg = Config::from_env(&dir);
+        let cfg = Config::for_test(&dir);
         let staged = |u: &str| cfg.passcodes_dir().join(format!("{LEGACY_STAGED}{u}"));
         // cut after the link, before the name set aside was removed
         cfg.ensure_passcodes_dir().unwrap();
@@ -786,7 +838,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
 
         // cut after moving it aside, before the link
-        let cfg = Config::from_env(&dir);
+        let cfg = Config::for_test(&dir);
         cfg.ensure_passcodes_dir().unwrap();
         std::fs::write(staged("A"), "1111").unwrap();
         assert!(!cfg.adopt_legacy_passcode("B").unwrap());
@@ -796,7 +848,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
 
         // cut short, then `passcode clear --device A`: the next round doesn't link it back
-        let cfg = Config::from_env(&dir);
+        let cfg = Config::for_test(&dir);
         cfg.ensure_passcodes_dir().unwrap();
         std::fs::write(staged("A"), "1111").unwrap();
         std::fs::hard_link(staged("A"), cfg.passcode_file_for("A")).unwrap();
@@ -806,7 +858,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
 
         // an old passcode left readable by others becomes the device's private one
-        let cfg = Config::from_env(&dir);
+        let cfg = Config::for_test(&dir);
         cfg.ensure_passcodes_dir().unwrap();
         std::fs::write(cfg.legacy_passcode_file(), "1111").unwrap();
         {
@@ -819,7 +871,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
 
         // cleared meanwhile: nothing comes back
-        let cfg = Config::from_env(&dir);
+        let cfg = Config::for_test(&dir);
         cfg.ensure_passcodes_dir().unwrap();
         std::fs::write(cfg.legacy_passcode_file(), "1111").unwrap();
         std::fs::write(staged("A"), "1111").unwrap();
@@ -832,7 +884,7 @@ mod tests {
     #[test]
     fn explicitly_configured_unsigned_wda_at_the_cache_path_is_user_owned() {
         let dir = Path::new("/data/test-instance");
-        let mut cfg = Config::from_env(dir);
+        let mut cfg = Config::for_test(dir);
         cfg.wda_unsigned = None;
         let (cache, may_download) = cfg.unsigned_wda_source();
         assert!(may_download);
@@ -851,5 +903,22 @@ mod tests {
         };
         let s = format!("{n:?}");
         assert!(!s.contains("secret") && s.contains("<set>") && s.contains("api.day.app"), "{s}");
+    }
+
+    #[test]
+    fn for_test_isolates_paths_and_defaults_from_host_environment() {
+        let dir = std::env::temp_dir().join(format!("ictl-config-fortest-{}", uuid::Uuid::new_v4()));
+        let cfg = Config::for_test(&dir);
+        assert_eq!(cfg.data_dir, dir);
+        assert_eq!(cfg.root, dir);
+        assert_eq!(cfg.socket, dir.join("daemon.sock"));
+        assert_eq!(cfg.registry, dir.join("instances"));
+        assert_eq!(cfg.maintenance_dir, Some(dir.join("maintenance")));
+        assert!(cfg.udid.is_none());
+        assert!(!cfg.notify.any());
+        assert!(!cfg.own_wifi_discovery);
+        assert_eq!(cfg.ios_backend, IosBackend::Auto);
+        let _lease = cfg.maintenance_shared().expect("isolated maintenance lock needs no writable HOME");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

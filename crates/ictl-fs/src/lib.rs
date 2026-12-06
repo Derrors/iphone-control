@@ -39,11 +39,47 @@ mod hooks {
 #[cfg(any(test, feature = "test-hooks"))]
 pub use hooks::take_synced_dirs;
 
-/// Creates and returns a fresh short `0700` temporary directory under `/tmp` so Unix domain socket paths inside it
-/// (e.g. `dir.join("s.sock")`) stay well below macOS's 104-byte `SUN_LEN` limit even when `std::env::temp_dir()`
-/// resolves to a long `/var/folders/.../T/` path. Keep `tag` short (a few ASCII chars).
+/// RAII guard for a short `0700` temporary directory under `/tmp` created by [`short_temp_dir`].
+/// Automatically removes the directory and its contents on [`Drop`], even when a test panics.
 #[cfg(any(test, feature = "test-hooks"))]
-pub fn short_temp_dir(tag: &str) -> std::path::PathBuf {
+#[derive(Debug, PartialEq, Eq)]
+pub struct ShortTempDir(std::path::PathBuf);
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl ShortTempDir {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl std::ops::Deref for ShortTempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl AsRef<Path> for ShortTempDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for ShortTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Creates and returns an RAII-guarded short `0700` temporary directory under `/tmp` so Unix domain socket paths
+/// inside it (e.g. `dir.join("s.sock")`) stay well below macOS's 104-byte `SUN_LEN` limit even when
+/// `std::env::temp_dir()` resolves to a long `/var/folders/.../T/` path. Keep `tag` short (a few ASCII chars).
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn short_temp_dir(tag: &str) -> ShortTempDir {
     use std::os::unix::fs::DirBuilderExt;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -56,7 +92,7 @@ pub fn short_temp_dir(tag: &str) -> std::path::PathBuf {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = Path::new("/tmp").join(format!("ictl-{tag}-{pid:x}-{salt:04x}-{seq:x}"));
         match builder.create(&dir) {
-            Ok(()) => return dir,
+            Ok(()) => return ShortTempDir(dir),
             // Never adopt an existing directory: a pre-created entry in /tmp could be owned by
             // another local user and hijack sockets created inside it.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -342,10 +378,12 @@ mod tests {
     fn short_temp_dir_is_unique_private_and_under_sun_len() {
         let d1 = short_temp_dir("ut");
         let d2 = short_temp_dir("ut");
-        assert_ne!(d1, d2);
+        assert_ne!(d1.path(), d2.path());
+        let p1 = d1.path().to_path_buf();
+        let p2 = d2.path().to_path_buf();
         for d in [&d1, &d2] {
             assert!(d.starts_with("/tmp"), "must live under /tmp: {}", d.display());
-            let meta = std::fs::metadata(d).unwrap();
+            let meta = std::fs::metadata(d.path()).unwrap();
             assert!(meta.is_dir());
             assert_eq!(meta.permissions().mode() & 0o777, 0o700);
             let sock = d.join("s.sock");
@@ -355,7 +393,10 @@ mod tests {
                 sock.display(),
                 sock.as_os_str().len()
             );
-            std::fs::remove_dir_all(d).unwrap();
         }
+        drop(d1);
+        drop(d2);
+        assert!(!p1.exists(), "ShortTempDir must remove directory on drop");
+        assert!(!p2.exists(), "ShortTempDir must remove directory on drop");
     }
 }

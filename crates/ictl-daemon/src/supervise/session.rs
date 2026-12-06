@@ -56,9 +56,36 @@ impl CheckState {
         std::fs::read(dir.join(STATE_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
-    pub(crate) fn save(&self, dir: &Path) -> std::io::Result<()> {
-        let data = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        ictl_unlock::durable::write_atomic(dir, STATE_FILE, &data, 0o600)
+    /// Writes the state atomically on a blocking thread while moving `guard` into the blocking
+    /// closure so cancelling the future cannot drop `guard` before the write completes.
+    pub(crate) async fn save_async_with<G: Send + 'static>(
+        &self,
+        dir: &Path,
+        guard: G,
+    ) -> (std::io::Result<()>, Option<G>) {
+        self.save_async_with_writer(dir, guard, |dir, data| ictl_fs::write_atomic(dir, STATE_FILE, data, 0o600)).await
+    }
+
+    async fn save_async_with_writer<G, F>(&self, dir: &Path, guard: G, write: F) -> (std::io::Result<()>, Option<G>)
+    where
+        G: Send + 'static,
+        F: FnOnce(&Path, &[u8]) -> std::io::Result<()> + Send + 'static,
+    {
+        let dir = dir.to_owned();
+        let data = match serde_json::to_vec_pretty(self) {
+            Ok(d) => d,
+            Err(e) => return (Err(std::io::Error::other(e)), Some(guard)),
+        };
+        match tokio::task::spawn_blocking(move || {
+            let held = guard;
+            let res = write(&dir, &data);
+            (res, held)
+        })
+        .await
+        {
+            Ok((res, guard)) => (res, Some(guard)),
+            Err(e) => (Err(std::io::Error::other(e)), None),
+        }
     }
 
     /// Claims the notification of `(generation, round)`; false when it was claimed already
@@ -124,7 +151,7 @@ impl Daemon {
             return Some(lead);
         }
         // an update under way: not run this round, still due
-        let Ok(maintenance) = crate::maintenance::shared() else { return Some(lead) };
+        let Ok(maintenance) = self.cfg.maintenance_shared() else { return Some(lead) };
         let account = self.account();
         let g0 = match account.credentials_generation().await {
             Ok(g) => g,
@@ -136,10 +163,13 @@ impl Daemon {
         st.round += 1;
         st.generation = g0;
         let round = st.round;
-        if let Err(e) = st.save(&dir) {
+        // both locks travel with the blocking write so aborting this task cannot release them mid-write
+        let (saved, guards) = st.save_async_with(&dir, (lead, maintenance)).await;
+        if let Err(e) = saved {
             tracing::warn!("saving the session check's state failed: {e}");
-            return Some(lead);
+            return guards.map(|(lead, _)| lead);
         }
+        let (lead, maintenance) = guards?;
         // the lock goes with the check: a daemon stopping meanwhile doesn't let go of it before the check ends
         let (outcome, lead) = self.check_session_with(lead).await;
         drop(maintenance);
@@ -187,12 +217,31 @@ async fn settle(
     outcome: &SessionCheckOutcome,
     every: Duration,
 ) -> std::io::Result<Settled> {
+    settle_with_writer(account, dir, g0, round, outcome, every, |dir, data| {
+        ictl_fs::write_atomic(dir, STATE_FILE, data, 0o600)
+    })
+    .await
+}
+
+async fn settle_with_writer<F>(
+    account: &ictl_sign::AccountDir,
+    dir: &Path,
+    g0: u64,
+    round: u64,
+    outcome: &SessionCheckOutcome,
+    every: Duration,
+    write: F,
+) -> std::io::Result<Settled>
+where
+    F: FnOnce(&Path, &[u8]) -> std::io::Result<()> + Send + 'static,
+{
     let lock = account.lock().await.map_err(std::io::Error::other)?;
     let now = account.generation_locked(&lock).map_err(std::io::Error::other)?;
     let mut st = CheckState::load(dir);
     if now != g0 {
         st.due = now_secs();
-        st.save(dir)?;
+        let (saved, _lock) = st.save_async_with_writer(dir, lock, write).await;
+        saved?;
         return Ok(Settled::Stale);
     }
     let (next, keep) = outcome.schedule(every);
@@ -200,9 +249,10 @@ async fn settle(
     st.due = now_secs() + next.as_secs();
     st.last = Some(outcome.describe());
     st.last_at = Some(now_secs());
-    // a claim that isn't on disk isn't sent: a leader taking over would send it again
-    st.save(dir)?;
-    drop(lock);
+    // a claim that isn't on disk isn't sent: a leader taking over would send it again;
+    // the account lock travels into the blocking write so cancellation cannot drop it early
+    let (saved, _lock) = st.save_async_with_writer(dir, lock, write).await;
+    saved?;
     Ok(Settled::Done { notify, keep })
 }
 
@@ -250,14 +300,15 @@ mod tests {
 
     /// A notification is claimed once per generation and round, across leaders (the state is read again), and only a
     /// bounded number are kept
-    #[test]
-    fn a_notification_is_claimed_once() {
+    #[tokio::test]
+    async fn a_notification_is_claimed_once() {
         let dir = std::env::temp_dir().join(format!("ictl-session-state-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut st = CheckState::load(&dir);
         assert_eq!(st, CheckState::default());
         assert!(st.claim(3, 7));
-        st.save(&dir).unwrap();
+        let (saved, _) = st.save_async_with(&dir, ()).await;
+        saved.unwrap();
         let mut next_leader = CheckState::load(&dir);
         assert!(!next_leader.claim(3, 7), "claimed by the leader before");
         assert!(next_leader.claim(3, 8), "another round");
@@ -285,7 +336,148 @@ mod tests {
         let a = try_lead(&p).expect("free");
         assert!(try_lead(&p).is_none(), "held");
         drop(a);
-        assert!(try_lead(&p).is_some());
+        // Another test in the same binary may fork/exec a child that transiently inherits the flock fd until exec.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let reclaimed = loop {
+            if let Some(f) = try_lead(&p) {
+                break Some(f);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(reclaimed.is_some(), "leader lock should be free once holder drops");
+        drop(reclaimed);
         std::fs::remove_file(p).unwrap();
+    }
+
+    /// Aborting an in-flight async save must not release the account lock or leader lock until
+    /// the blocking write finishes, preventing a concurrent instance from interleaving a newer write.
+    #[tokio::test]
+    async fn cancelling_save_keeps_lock_until_blocking_write_finishes() {
+        use std::sync::mpsc;
+
+        // Helper: waits until `try_acquire` succeeds after `release_tx` lets the blocking thread finish.
+        async fn wait_for_unlock<T>(mut try_acquire: impl FnMut() -> Option<T>) -> T {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(lock) = try_acquire() {
+                    return lock;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "lock was never released after write finished");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        // 1) `settle` Done branch holds the account lock across future cancellation
+        {
+            let (a, dir) = account();
+            let g0 = a.credentials_generation().await.unwrap();
+            let lock_path = dir.join(".lock");
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let task = tokio::spawn({
+                let (a, dir) = (a.clone(), dir.clone());
+                async move {
+                    settle_with_writer(
+                        &a,
+                        &dir,
+                        g0,
+                        4,
+                        &SessionCheckOutcome::Expired("code 1100".into()),
+                        Duration::from_secs(24 * 3600),
+                        move |d, data| {
+                            entered_tx.send(()).unwrap();
+                            release_rx.recv().unwrap();
+                            ictl_fs::write_atomic(d, STATE_FILE, data, 0o600)
+                        },
+                    )
+                    .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), entered_rx).await.expect("blocking write started").unwrap();
+            task.abort();
+            let _ = task.await;
+            assert!(
+                ictl_fs::FileLock::try_lock_exclusive(&lock_path).is_err(),
+                "account lock must stay held while settle's Done write is still running"
+            );
+            release_tx.send(()).unwrap();
+            let _after = wait_for_unlock(|| ictl_fs::FileLock::try_lock_exclusive(&lock_path).ok()).await;
+            let st = CheckState::load(&dir);
+            assert_eq!(st.notified, vec![(g0, 4)], "in-flight Done write still committed cleanly");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // 2) `settle` Stale branch holds the account lock across future cancellation
+        {
+            let (a, dir) = account();
+            let g0 = a.credentials_generation().await.unwrap();
+            std::fs::write(dir.join("accounts.json"), b"{\"a\":99}").unwrap();
+            let lock_path = dir.join(".lock");
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let task = tokio::spawn({
+                let (a, dir) = (a.clone(), dir.clone());
+                async move {
+                    settle_with_writer(
+                        &a,
+                        &dir,
+                        g0,
+                        5,
+                        &SessionCheckOutcome::Ok(None),
+                        Duration::from_secs(24 * 3600),
+                        move |d, data| {
+                            entered_tx.send(()).unwrap();
+                            release_rx.recv().unwrap();
+                            ictl_fs::write_atomic(d, STATE_FILE, data, 0o600)
+                        },
+                    )
+                    .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), entered_rx).await.expect("blocking write started").unwrap();
+            task.abort();
+            let _ = task.await;
+            assert!(
+                ictl_fs::FileLock::try_lock_exclusive(&lock_path).is_err(),
+                "account lock must stay held while settle's Stale write is still running"
+            );
+            release_tx.send(()).unwrap();
+            let _after = wait_for_unlock(|| ictl_fs::FileLock::try_lock_exclusive(&lock_path).ok()).await;
+            assert!(dir.join(STATE_FILE).exists(), "in-flight Stale write still landed cleanly");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // 3) `CheckState::save_async_with` (session_round) holds the leader lock across cancellation
+        {
+            let dir = std::env::temp_dir().join(format!("ictl-session-cancel-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let lead_path = dir.join("account-check.lock");
+            let lead = try_lead(&lead_path).expect("free");
+            let st = CheckState { round: 9, generation: 2, ..Default::default() };
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let task = tokio::spawn({
+                let dir = dir.clone();
+                async move {
+                    st.save_async_with_writer(&dir, lead, move |d, data| {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        ictl_fs::write_atomic(d, STATE_FILE, data, 0o600)
+                    })
+                    .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), entered_rx).await.expect("blocking write started").unwrap();
+            task.abort();
+            let _ = task.await;
+            assert!(try_lead(&lead_path).is_none(), "leader lock must stay held until blocking save finishes");
+            release_tx.send(()).unwrap();
+            let _after = wait_for_unlock(|| try_lead(&lead_path)).await;
+            assert_eq!(CheckState::load(&dir).round, 9);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 }

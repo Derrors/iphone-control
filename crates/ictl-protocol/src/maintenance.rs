@@ -29,19 +29,21 @@ fn lock(dir: &Path, operation: libc::c_int) -> io::Result<File> {
     if owner.uid() != unsafe { libc::geteuid() } || owner.mode() & 0o022 != 0 {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "unsafe host maintenance directory"));
     }
-    let f = ictl_fs::open_lock_file(&dir.join("maintenance.lock"), 0o600)?;
+    let path = dir.join("maintenance.lock");
     // Separate open file descriptions, including within the same process, conflict.
-    let exclusive = operation == libc::LOCK_EX;
-    if let Err(e) = ictl_fs::try_flock_nonblocking(&f, exclusive) {
-        if e.kind() == io::ErrorKind::WouldBlock {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Busy: host update or device client is active; retry when idle",
-            ));
-        }
-        return Err(e);
+    let res = if operation == libc::LOCK_EX {
+        ictl_fs::FileLock::try_lock_exclusive(&path)
+    } else {
+        ictl_fs::FileLock::try_lock_shared(&path)
+    };
+    match res {
+        Ok(lock) => Ok(lock.into_file()),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Busy: host update or device client is active; retry when idle",
+        )),
+        Err(e) => Err(e),
     }
-    Ok(f)
 }
 
 /// Busy is not always a client: the daemon itself holds the shared lease while it works on the phone (every

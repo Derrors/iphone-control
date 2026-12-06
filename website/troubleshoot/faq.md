@@ -13,6 +13,8 @@ iphone-control doctor    # 逐层检查，每项失败都给出修复办法
 
 ## 状态说明
 
+提示文字默认跟随系统语言（`zh*` 为简体中文，其余为英文），设了 `IPHONE_CONTROL_LANG=zh|en` 时按设置显示。守护进程每 10 秒自动重试一次，原因排除后会自行恢复。
+
 | `status` 显示 | 含义 | 怎么办 |
 |---|---|---|
 | 手机未连接 | usbmuxd 看不到手机 | 检查数据线、解锁手机；Linux 上确认装了系统的 usbmuxd（`sudo apt install usbmuxd`）。接着多台时，选定的那台没接也显示这个：看 `status` 的「选设备」行，或运行 `select auto`，见[多台设备](../guide/multi-device) |

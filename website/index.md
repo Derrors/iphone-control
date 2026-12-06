@@ -25,10 +25,10 @@ features:
     details: 直连系统无障碍、HID 与 CoreDevice，免安装免 Apple ID；iOS 17–26 用自动续签 WDA。
   - icon: 📶
     title: USB 与 Wi-Fi 控制
-    details: USB 授权一次后拔线续连；Linux 守护进程自行发现保活，不依赖 usbmuxd。
+    details: USB 授权一次后拔线续连；Linux 守护进程自行发现保活，不要求 usbmuxd 支持网络设备。
   - icon: 🤖
     title: 为 AI Agent 设计
-    details: 18 个 MCP 工具加 6 个开发者工具，支持 20 步批处理与操作后界面回传。
+    details: 18 个 MCP 工具加 6 个开发者工具，支持 20 步批处理、列表采集与操作后界面回传。
   - icon: 📱
     title: 多设备与并行实例
     details: 随时切换多台 USB / Wi-Fi 设备，或用命名实例让多个 agent 同时各控一台。
@@ -37,10 +37,10 @@ features:
     details: 随时暂停、接管或运行中发话纠偏；付款、删除、发消息前强制人工确认。
   - icon: 🔁
     title: 无人值守与自检
-    details: 拔插、重启、断连后后台自愈，内置分层自检 doctor 与 Bark / Telegram 告警。
+    details: 拔插、Wi-Fi 断连、重启后后台自愈，内置分层自检 doctor 与 Bark / Telegram 告警。
   - icon: 🖥️
-    title: 60 fps 控制台与远程
-    details: 浏览器看原生实时画面、直接操作并派发任务，按需开启 HTTPS 与 HTTP MCP。
+    title: 可选 60 fps 控制台与远程
+    details: 浏览器看原生实时画面、直接操作并派发 AI 任务，按需开启带令牌登录的 HTTPS 与 HTTP MCP。
   - icon: 📦
     title: 单 Rust 二进制
     details: 支持 Linux 与 macOS，提供签名脚本、Homebrew 与 .deb，附引导和 Agent Skill。

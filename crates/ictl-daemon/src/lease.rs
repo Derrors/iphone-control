@@ -191,8 +191,9 @@ pub async fn try_claim_async(dir: &Path, udid: &str, holder: Holder) -> io::Resu
 /// be read
 pub fn holder(dir: &Path, udid: &str) -> Option<Holder> {
     let file = File::open(path(dir, udid).ok()?).ok()?;
+    let probe = file.try_clone().ok()?;
     // held: a shared lock can't be taken while an exclusive one is
-    if ictl_fs::try_flock_nonblocking(&file, false).is_ok() {
+    if ictl_fs::FileLock::try_lock_shared_file(probe).is_ok() {
         return None;
     }
     read_hint(&file)

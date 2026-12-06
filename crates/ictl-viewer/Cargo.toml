@@ -37,12 +37,10 @@ tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
-uuid.workspace = true
 
 [features]
 test-hooks = []
 
 [dev-dependencies]
 ictl-video = { workspace = true, features = ["test-hooks"] }
-reqwest.workspace = true
 tempfile.workspace = true

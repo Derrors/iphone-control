@@ -810,6 +810,6 @@ mod tests;
 /// Measuring the encoder on a recording of the phone's real picture: traffic, size per frame, time per frame and
 /// SSIM of what the page would show against what the encoder was given. Records come from the viewer's `/stream`
 /// (repeated frames already dropped), one JPEG per file named `<ms since start>.jpg`:
-/// `ICTL_RECORDING=<dir> ICTL_QPS=20,24 cargo test --release -p iphone-control measure_recording -- --ignored --nocapture`
+/// `ICTL_RECORDING=<dir> ICTL_QPS=20,24 cargo test --release -p ictl-video measure_recording -- --ignored --nocapture`
 #[cfg(test)]
 mod measure;

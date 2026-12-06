@@ -215,15 +215,6 @@ impl Scan {
         let r = self.registered.iter().find(|r| r.managed.udid.eq_ignore_ascii_case(udid)).map(|r| r.name.as_str());
         r.or_else(|| self.pending.iter().find(|p| p.udid.eq_ignore_ascii_case(udid)).map(|p| p.name.as_str()))
     }
-
-    /// The devices named instances have or are getting (upper case)
-    pub fn reserved_udids(&self) -> Vec<String> {
-        self.registered
-            .iter()
-            .map(|r| r.managed.udid.to_ascii_uppercase())
-            .chain(self.pending.iter().map(|p| p.udid.to_ascii_uppercase()))
-            .collect()
-    }
 }
 
 /// Reads `<dir>/<name>.env`; `None` when there is none
@@ -579,7 +570,7 @@ mod tests {
         std::fs::write(dir.join("notes.txt"), b"ignored").unwrap();
         let s = scan(&dir).unwrap();
         assert!(s.any() && s.registered.is_empty());
-        assert_eq!(s.reserved_udids(), ["AA"]);
+        assert_eq!(s.reserved_by("AA"), Some("ipad"));
         std::fs::write(dir.join("ipad.pending"), b"half").unwrap();
         assert!(scan(&dir).is_err());
         std::fs::remove_dir_all(dir).unwrap();

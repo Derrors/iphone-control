@@ -9,13 +9,13 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ictl_device::ScreenFeed;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use ictl_video::process::{PipedFfmpeg, drain_stderr, format_errors_clipped};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{Notify, broadcast::error::RecvError, watch};
 
 use crate::imaging;
@@ -39,12 +39,6 @@ const IDLE_KEEPALIVE: Duration = Duration::from_secs(8);
 /// Re-request a keyframe at this cadence while still waiting for an IDR (even if 60 fps delta frames
 /// keep arriving) or if the feed goes silent on a static VFR screen.
 const KEYFRAME_RETRY: Duration = Duration::from_millis(150);
-/// Cap on one stderr line kept for diagnostics (drain to EOF even on oversized/non-UTF-8 lines).
-const STDERR_LINE_CAP: usize = 4096;
-/// HEVC Access Unit Delimiter (NAL type 35, `pic_type = 2` for I/P/B) appended after each frame written
-/// to `ffmpeg`'s raw HEVC stdin so the parser flushes the just-written access unit immediately even when
-/// iOS stops sending subsequent P-frames on a completely static screen.
-const HEVC_AUD: [u8; 7] = [0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50];
 
 const THUMB_BYTES: usize = (imaging::THUMB_W * imaging::THUMB_H) as usize;
 
@@ -174,7 +168,7 @@ struct SharedControl {
     lag_epoch: AtomicUsize,
     rx_frames: AtomicUsize,
     written_frames: AtomicUsize,
-    stderr_tail: Mutex<VecDeque<String>>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
     wake: Notify,
 }
 
@@ -216,46 +210,36 @@ impl FeedDecoder {
         // YUV to full-range `0..255` (`out_range=pc`) so `VISUAL_STILL` and `LOCAL_MOTION` keep identical
         // sensitivity across the HEVC and PNG settle paths.
         let vf = format!("scale={}:{}:flags=neighbor:out_range=pc,format=gray", imaging::THUMB_W, imaging::THUMB_H);
-        let mut child = tokio::process::Command::new(ffmpeg)
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostats",
-                "-probesize",
-                "32",
-                "-analyzeduration",
-                "0",
-                // No `-fflags nobuffer`: with it, ffmpeg's HEVC input drops the initial parameter sets / IDR
-                // and subsequent delta frames fail with missing RPS references.
-                "-flags",
-                "low_delay",
-                "-threads",
-                "1",
-                "-f",
-                "hevc",
-                "-i",
-                "pipe:0",
-                "-vf",
-                &vf,
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "gray",
-                "-flush_packets",
-                "1",
-                "pipe:1",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .ok()?;
-
-        let mut stdin = child.stdin.take()?;
-        let mut stdout = child.stdout.take()?;
-        let stderr = child.stderr.take()?;
+        let args = [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostats",
+            "-probesize",
+            "32",
+            "-analyzeduration",
+            "0",
+            // No `-fflags nobuffer`: with it, ffmpeg's HEVC input drops the initial parameter sets / IDR
+            // and subsequent delta frames fail with missing RPS references.
+            "-flags",
+            "low_delay",
+            "-threads",
+            "1",
+            "-f",
+            "hevc",
+            "-i",
+            "pipe:0",
+            "-vf",
+            &vf,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "-flush_packets",
+            "1",
+            "pipe:1",
+        ];
+        let PipedFfmpeg { mut child, mut stdin, mut stdout, stderr } = PipedFfmpeg::spawn(ffmpeg, &args).ok()?;
         let ctrl = Arc::new(SharedControl {
             active: AtomicBool::new(false),
             epoch: AtomicUsize::new(0),
@@ -263,14 +247,12 @@ impl FeedDecoder {
             lag_epoch: AtomicUsize::new(0),
             rx_frames: AtomicUsize::new(0),
             written_frames: AtomicUsize::new(0),
-            stderr_tail: Mutex::new(VecDeque::with_capacity(2)),
+            stderr_tail: Arc::new(Mutex::new(VecDeque::with_capacity(2))),
             wake: Notify::new(),
         });
 
-        let stderr_ctrl = Arc::clone(&ctrl);
-        let _stderr = AbortOnDrop(tokio::spawn(async move {
-            drain_stderr(stderr, &stderr_ctrl.stderr_tail).await;
-        }));
+        let stderr_tail = Arc::clone(&ctrl.stderr_tail);
+        let _stderr = AbortOnDrop(tokio::spawn(drain_stderr(stderr, "feed_settle ffmpeg", stderr_tail, 2)));
 
         let writer_ctrl = Arc::clone(&ctrl);
         let writer = AbortOnDrop(tokio::spawn(async move {
@@ -320,10 +302,7 @@ impl FeedDecoder {
                                 need_key = false;
                             }
                             last_written = Instant::now();
-                            if stdin.write_all(&frame.data).await.is_err()
-                                || stdin.write_all(&HEVC_AUD).await.is_err()
-                                || stdin.flush().await.is_err()
-                            {
+                            if ictl_video::hevc::write_frame(&mut stdin, &frame.data).await.is_err() {
                                 break;
                             }
                             writer_ctrl.written_frames.fetch_add(1, Ordering::Relaxed);
@@ -419,49 +398,6 @@ fn acquire_decoder(slot: &mut Option<FeedDecoder>, feed: ScreenFeed) -> Option<&
         *slot = FeedDecoder::spawn(feed);
     }
     slot.as_mut()
-}
-
-/// Drains `stderr` as raw bytes to EOF so non-UTF-8 or oversized lines never stop draining or cause SIGPIPE.
-async fn drain_stderr<R: AsyncRead + Unpin>(mut reader: R, tail: &Mutex<VecDeque<String>>) {
-    let mut chunk = [0u8; 4096];
-    let mut line = Vec::with_capacity(256);
-    let mut skipping = false;
-    let push_line = |buf: &mut Vec<u8>| {
-        if buf.is_empty() {
-            return;
-        }
-        let text = String::from_utf8_lossy(buf);
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            let clipped: String = trimmed.chars().take(200).collect();
-            let mut q = tail.lock().unwrap_or_else(|p| p.into_inner());
-            if q.len() >= 2 {
-                q.pop_front();
-            }
-            q.push_back(clipped);
-        }
-        buf.clear();
-    };
-    loop {
-        match reader.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                for &b in &chunk[..n] {
-                    if b == b'\n' || b == b'\r' {
-                        push_line(&mut line);
-                        skipping = false;
-                    } else if !skipping {
-                        if line.len() < STDERR_LINE_CAP {
-                            line.push(b);
-                        } else {
-                            skipping = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    push_line(&mut line);
 }
 
 /// Attempts to visually settle the screen using the live HEVC `feed`, reusing a warm [`FeedDecoder`] when available.
@@ -631,8 +567,7 @@ pub(super) async fn motion_from_feed(slot: &mut Option<FeedDecoder>, feed: Scree
 }
 
 fn stderr_summary(tail: &Mutex<VecDeque<String>>) -> String {
-    let q = tail.lock().unwrap_or_else(|p| p.into_inner());
-    q.iter().cloned().collect::<Vec<_>>().join("; ")
+    format_errors_clipped(tail, 200)
 }
 
 fn still_moving_msg(max: Duration) -> String {

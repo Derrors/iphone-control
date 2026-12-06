@@ -50,7 +50,7 @@ For Zsh, add `fpath=(~/.zsh/completions $fpath)` before `compinit` in `~/.zshrc`
 
 ## Host software updates
 
-Run `iphone-control update` to check the publisher's latest stable release. It reports when you are up to date. When an upgrade is available, it first says what it will do (from which version to which, and whether the background service restarts), asks whether to continue, then upgrades through the installation method of the running executable. In a script or without a terminal, add `--yes` to upgrade without asking.
+Run `iphone-control update` to check the publisher's latest stable release. It reports when you are up to date. When an upgrade is available, it first says what it will do (from which version to which, and whether the background service restarts), asks whether to continue, then upgrades through the installation method of the running executable. In a script or without a terminal, add `-y` / `--yes` to upgrade without asking.
 
 | Installation | What `iphone-control update` does |
 | --- | --- |
@@ -93,7 +93,7 @@ These commands find the service set up by the one-command install, `iphone-contr
 |---|---|
 | `setup` | Runs the whole guide again: language, proxy, background service, pairing, Developer Mode, Apple ID, signing and installing WDA, auto-unlock, notifications, MCP registration. Done steps are skipped; on iOS 27 and later (native control) the Apple ID and WDA steps are too. The phone part only acts on the controlled device |
 | `setup --reconfigure` | Set up one part again, picked from a menu: all of it, language, proxy, background service, Apple ID (sign in again and re-sign WDA), phone (pairing, Developer Mode, WDA), auto-unlock passcode, notifications, MCP registration (Claude Code, Codex) |
-| `login [email]` | Sign in to the Apple ID (devices on WDA only). The password and code are only typed here; without an email it asks for one |
+| `login [email]` | Sign in to the Apple ID (devices on WDA only). The password and code are only typed here; without an email it asks for one. Also offers two non-login maintenance flags: `--reprovision-anisette` (discard the old anisette state and provision a fresh one from the configured address) and `--confirm-anisette-origin` (record that the existing state came from the configured address when known; see [Instances](./instances)) |
 | `sign` | Sign and install WDA now (devices on WDA only), same as `resign --force`. Registers the device with the Apple ID |
 | `resign [--force]` | Re-sign only when fewer than `RESIGN_MIN_DAYS` days remain; `--force` re-signs now. Without `--force` it doesn't register a device that has never had WDA |
 
@@ -122,7 +122,7 @@ See [Several Devices](./multi-device).
 | `wifi on [UDID]` | Enrolls a paired device (iOS 17 or later) over USB with Developer Mode enabled. This instance saves the grant for future Wi-Fi connections |
 | `wifi off [UDID]` | Revokes wireless access. Use the UDID when the phone is offline |
 | `select <UDID\|name\|auto>` | Control another device, remembered across restarts; `auto` goes back to automatic choice (not beside named instances) |
-| `instance add <name> --device <UDID>` | Add a named instance, see [Instances](./instances); `--port`, `--force`, `--yes`, `--resume` |
+| `instance add <name> --device <UDID>` | Add a named instance, see [Instances](./instances); `--port`, `--force`, `-y` / `--yes`, `--resume` |
 | `instance list` | List the instances |
 | `instance remove <name> [--purge]` | Stop and remove a named instance |
 
@@ -163,7 +163,7 @@ The `debug` subcommand for diagnostics isn't compiled by default; see the [contr
 
 ## Notes
 
-- **Need the daemon running:** the phone part of `setup`, `status`, `doctor`, `sign`, `resign`, `devices`, `select`, `unlock-reset`, `wda-bridge`, `viewer`, `task`, and MCP tool calls.
+- **Need the daemon running:** the phone part of `setup`, `status`, `doctor`, `sign`, `resign`, `devices`, `wifi`, `select`, `unlock-reset`, `wda-bridge`, `viewer`, `task`, and MCP tool calls.
 - **Need an interactive terminal:** `iphone-control` with no command (the first time), `setup`, `login`, `passcode set`.
 - **Settings:** every command except `completions` reads `~/.config/iphone-control/env` when it starts; a variable already in the environment wins. See [Configuration](./configuration#settings-file).
 

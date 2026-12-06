@@ -11,7 +11,6 @@ description = "iphone-control 命令行入口"
 
 [dependencies]
 ictl-l10n.workspace = true
-ictl-protocol.workspace = true
 ictl-daemon.workspace = true
 ictl-device.workspace = true
 ictl-ax = { workspace = true, optional = true }
@@ -28,7 +27,6 @@ tokio.workspace = true
 anyhow.workspace = true
 rustls.workspace = true
 reqwest.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 uuid.workspace = true

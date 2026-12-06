@@ -14,8 +14,6 @@ pub enum Kind {
     Setting,
     /// Where notifications go: on the notifications page
     Notify,
-    /// An experiment that is off by default: in docs/architecture.md
-    Experiment,
     /// Set by this program for a command it starts (`task run`, the control page's agent), read by
     /// `iphone-control` inside it
     Given,
@@ -303,7 +301,6 @@ mod tests {
         for page in ["website/guide/notifications.md", "website/en/guide/notifications.md"] {
             check(page, &[Kind::Notify]);
         }
-        check("docs/architecture.md", &[Kind::Experiment]);
         check("docs/dev/release-updates.md", &[Kind::Build]);
         let template = read("packaging/env.example");
         let in_template = mentioned(&template);

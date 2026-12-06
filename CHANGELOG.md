@@ -13,12 +13,16 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - In multi-instance setups, the control page now clearly labels devices controlled by another instance and respects pinned or locked switching rules (#275).
 - Remote HTTP MCP sessions (`/mcp` and `mcp --url`) now stay alive for up to 6 hours and reconnect automatically if the viewer restarts or a session expires (#274).
 - Wi-Fi device discovery on Linux connects faster on dual-stack networks and recovers more reliably after device sleep or address changes, and LAN control pages stay reachable after host DHCP address changes (#272, #275).
+- Updated underlying dependencies (`mdns-sd` 0.22.1, `rmcp` 3.12.1, and routine minor/patch updates) (#278, #279, #280).
 
 ### Fixes
 
 - AI tasks started from the control page now follow the page's chosen language even when `~/.claude/settings.json` sets another `language` or the phone's own UI is in another language (#269).
 - Stopping the daemon cleanly during restarts or upgrades no longer mislabels active AI tasks as abandoned, and `iphone-control update` now reports failed service restarts instead of exiting successfully (#274).
 - Improved tunnel stability and resolved security advisories in the underlying RSA and compression dependencies used for signing and device connections (#272).
+- Corrupt task event logs are now quarantined into `tasks/corrupt/` instead of being silently dropped; the control page SSE stream emits explicit offline events when the daemon disconnects; HEVC RTP packet reordering handles out-of-order frames reliably; and iOS 27+ accessibility tree reads enforce a single end-to-end deadline while daemon event log writes move off the main loop (#277).
+- Fixed HEVC-to-H.264 control-page transcoding (used on Firefox and most Linux Chrome) holding back the final frame after motion stops by appending an HEVC Access Unit Delimiter after every frame via a shared `ffmpeg` pipeline helper.
+- Bounded CoreDevice tunnel adapter teardown (`Tunnel::close`) to 3 seconds so silently vanished Wi-Fi devices can no longer wedge the daemon device lock until watchdog termination.
 
 ## [0.3.8] - 2026-12-05
 

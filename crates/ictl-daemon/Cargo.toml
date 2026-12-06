@@ -21,6 +21,7 @@ ictl-wda.workspace = true
 ictl-sign.workspace = true
 ictl-unlock.workspace = true
 ictl-protocol.workspace = true
+ictl-video.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
 serde.workspace = true

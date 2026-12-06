@@ -18,7 +18,7 @@ pub mod session;
 pub mod tree;
 
 pub use archive::{Obj, ObjectRef};
-pub use session::{PushedAt, Response, Session, WalkCutoff};
+pub use session::{PushedAt, Response, Session, TimeoutDetail, TimeoutOp, TimeoutPhase, WalkCutoff};
 pub use tree::{Element, Pushed};
 
 /// The service's name in the phone's RSD list
@@ -33,7 +33,7 @@ pub enum AxError {
     #[error("remoteAXService: {0}")]
     Protocol(String),
     #[error("remoteAXService: no answer to {0} in time")]
-    Timeout(&'static str),
+    Timeout(TimeoutDetail),
     #[error("remoteAXService: connection closed")]
     Closed,
 }

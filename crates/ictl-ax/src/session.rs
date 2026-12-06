@@ -7,7 +7,7 @@
 //! `deviceAPIVersion` before `clientNeedsAccessibility:` keeps it answering without WDA (round 3).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -78,6 +78,117 @@ pub enum WalkCutoff {
     Unreadable,
 }
 
+/// Which phase of a `remoteAXService` operation hit its timeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutPhase {
+    /// Waiting to acquire the session's exclusive request lock (`Session::requests`).
+    Lock,
+    /// Caller's time budget had already elapsed before the request was sent.
+    Budget,
+    /// Writing the request frame(s) onto the stream did not complete in time.
+    Write,
+    /// Waiting for the matching reply frame(s) from the phone timed out.
+    Reply,
+}
+
+impl std::fmt::Display for TimeoutPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Lock => "lock",
+            Self::Budget => "budget",
+            Self::Write => "write",
+            Self::Reply => "reply",
+        })
+    }
+}
+
+/// Which `remoteAXService` operation timed out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutOp {
+    /// Initial DTX handshake (`deviceAPIVersion`).
+    DeviceApiVersion,
+    /// `FRONTMOST_APP` (request type 4).
+    FrontmostApp,
+    /// `APP_OBJECT` (request type 1).
+    AppObject,
+    /// `ATTRIBUTES` (request type 5, single or pipelined batch).
+    Attributes,
+    /// `ATTRIBUTE` (request type 2).
+    Attribute,
+    /// `TREE_DUMP` (request type 11).
+    TreeDump,
+    /// Any other numeric `AXPTranslatorRequest` type.
+    Request(i64),
+}
+
+impl TimeoutOp {
+    pub fn from_request_type(request_type: i64) -> Self {
+        match request_type {
+            request::APP_OBJECT => Self::AppObject,
+            request::ATTRIBUTE => Self::Attribute,
+            request::FRONTMOST_APP => Self::FrontmostApp,
+            request::ATTRIBUTES => Self::Attributes,
+            request::TREE_DUMP => Self::TreeDump,
+            other => Self::Request(other),
+        }
+    }
+}
+
+impl std::fmt::Display for TimeoutOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DeviceApiVersion => f.write_str("deviceAPIVersion"),
+            Self::FrontmostApp => f.write_str("frontmost_app"),
+            Self::AppObject => f.write_str("app_object"),
+            Self::Attributes => f.write_str("attributes"),
+            Self::Attribute => f.write_str("attribute"),
+            Self::TreeDump => f.write_str("tree_dump"),
+            Self::Request(n) => write!(f, "request({n})"),
+        }
+    }
+}
+
+/// Structured diagnostics for an [`AxError::Timeout`] or stalled-write I/O timeout (never carries screen text).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeoutDetail {
+    /// Which request or handshake step timed out.
+    pub op: TimeoutOp,
+    /// Which phase inside the call hit the timeout.
+    pub phase: TimeoutPhase,
+    /// How long this call or phase waited before timing out.
+    pub waited: Duration,
+    /// Time budget allowed for this call or phase.
+    pub budget: Duration,
+    /// Number of non-matching/late reply frames passed over before timing out.
+    pub skipped_replies: usize,
+    /// Age of this AX session when the timeout occurred.
+    pub session_age: Duration,
+    /// Time since the last DTX frame of any kind was received on this session (`None` if no frame was ever received).
+    pub since_last_frame: Option<Duration>,
+}
+
+impl std::fmt::Display for TimeoutDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} [phase={}, waited={}ms/{}ms",
+            self.op,
+            self.phase,
+            self.waited.as_millis(),
+            self.budget.as_millis()
+        )?;
+        if self.skipped_replies > 0 {
+            write!(f, ", skipped={}", self.skipped_replies)?;
+        }
+        write!(f, ", session={}ms", self.session_age.as_millis())?;
+        match self.since_last_frame {
+            Some(d) => write!(f, ", last_frame={}ms", d.as_millis())?,
+            None => f.write_str(", last_frame=none")?,
+        }
+        f.write_str("]")
+    }
+}
+
 /// A pushed tree and when it came
 #[derive(Debug, Clone)]
 pub struct PushedAt {
@@ -96,6 +207,10 @@ pub struct Session<S> {
     waiter: Waiter,
     pushes: watch::Receiver<Option<Arc<PushedAt>>>,
     closed: watch::Receiver<bool>,
+    /// Monotonic timestamp when [`Session::connect`] started (used for [`TimeoutDetail::session_age`]).
+    opened_at: Instant,
+    /// `0` if no DTX frame has ever been received; otherwise `1 + nanos_since_opened` of the latest received frame.
+    last_frame_nanos: Arc<AtomicU64>,
     /// A request stopped halfway (cancelled, or its write failed): what is on the stream is no longer known (half a
     /// message written, an answer still to come for nobody), so the session counts as closed and is opened again
     abandoned: AtomicBool,
@@ -144,9 +259,44 @@ impl Drop for InFlight<'_> {
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A write that didn't finish in time: the link, not the service (an unanswered service is [`AxError::Timeout`],
-/// which the daemon restarts it for)
-fn write_stalled() -> AxError {
-    AxError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "writing a request took too long"))
+/// which the daemon restarts it for).
+fn write_stalled(detail: TimeoutDetail) -> AxError {
+    AxError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("writing {detail}")))
+}
+
+fn record_frame(opened_at: Instant, last_frame_nanos: &AtomicU64) {
+    let nanos = opened_at.elapsed().as_nanos().min((u64::MAX - 1) as u128) as u64;
+    last_frame_nanos.store(nanos + 1, Ordering::Release);
+}
+
+fn since_last_frame_at(opened_at: Instant, last_frame_nanos: &AtomicU64, now: Instant) -> Option<Duration> {
+    let raw = last_frame_nanos.load(Ordering::Acquire);
+    if raw == 0 {
+        return None;
+    }
+    let last = opened_at + Duration::from_nanos(raw - 1);
+    Some(now.saturating_duration_since(last))
+}
+
+fn build_timeout_detail(
+    opened_at: Instant,
+    last_frame_nanos: &AtomicU64,
+    op: TimeoutOp,
+    phase: TimeoutPhase,
+    started: Instant,
+    budget: Duration,
+    skipped_replies: usize,
+) -> TimeoutDetail {
+    let now = Instant::now();
+    TimeoutDetail {
+        op,
+        phase,
+        waited: now.saturating_duration_since(started),
+        budget,
+        skipped_replies,
+        session_age: now.saturating_duration_since(opened_at),
+        since_last_frame: since_last_frame_at(opened_at, last_frame_nanos, now),
+    }
 }
 
 async fn send<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8]) -> Result<()> {
@@ -216,43 +366,69 @@ impl<T> PendingMap<T> {
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
     /// Handshake on a fresh connection to the service, within `wait`
     pub async fn connect(stream: S, wait: Duration) -> Result<Self> {
+        let opened_at = Instant::now();
+        let deadline = tokio::time::Instant::now() + wait;
+        let last_frame_nanos = Arc::new(AtomicU64::new(0));
+        let make_hs_detail = |phase: TimeoutPhase| {
+            build_timeout_detail(opened_at, &last_frame_nanos, TimeoutOp::DeviceApiVersion, phase, opened_at, wait, 0)
+        };
         let (reader, mut writer) = tokio::io::split(stream);
         let mut reader = BufReader::with_capacity(64 * 1024, reader);
         let capabilities = archive::encode_int_dict(&[
             ("com.apple.private.DTXBlockCompression", 0),
             ("com.apple.private.DTXConnection", 1),
         ]);
-        send(&mut writer, &dtx::invocation(1, "_notifyOfPublishedCapabilities:", vec![capabilities], false)).await?;
-        send(&mut writer, &dtx::invocation(2, "deviceAPIVersion", Vec::new(), true)).await?;
-        tokio::time::timeout(wait, async {
-            loop {
-                let f = dtx::read_frame(&mut reader).await?;
-                let sel = f.expects_reply.then(|| f.selector()).flatten();
-                if let Some(b) = answer(&f, sel.as_deref()) {
-                    send(&mut writer, &b).await?;
-                }
-                if f.identifier == 2 && f.conversation % 2 == 1 {
-                    return Ok::<_, AxError>(());
-                }
+        let cap_msg = dtx::invocation(1, "_notifyOfPublishedCapabilities:", vec![capabilities], false);
+        tokio::time::timeout_at(deadline, send(&mut writer, &cap_msg))
+            .await
+            .map_err(|_| write_stalled(make_hs_detail(TimeoutPhase::Write)))??;
+        let ver_msg = dtx::invocation(2, "deviceAPIVersion", Vec::new(), true);
+        tokio::time::timeout_at(deadline, send(&mut writer, &ver_msg))
+            .await
+            .map_err(|_| write_stalled(make_hs_detail(TimeoutPhase::Write)))??;
+        loop {
+            let f = tokio::time::timeout_at(deadline, dtx::read_frame(&mut reader))
+                .await
+                .map_err(|_| AxError::Timeout(make_hs_detail(TimeoutPhase::Reply)))??;
+            record_frame(opened_at, &last_frame_nanos);
+            let sel = f.expects_reply.then(|| f.selector()).flatten();
+            if let Some(b) = answer(&f, sel.as_deref()) {
+                tokio::time::timeout_at(deadline, send(&mut writer, &b))
+                    .await
+                    .map_err(|_| write_stalled(make_hs_detail(TimeoutPhase::Write)))??;
             }
-        })
-        .await
-        .map_err(|_| AxError::Timeout("deviceAPIVersion"))??;
+            if f.identifier == 2 && f.conversation % 2 == 1 {
+                break;
+            }
+        }
         // The translator answers only a client that needs accessibility; it then pushes the screen's tree after
         // every change
         let yes = archive::encode_scalar(Value::Boolean(true));
-        send(&mut writer, &dtx::invocation(3, "clientNeedsAccessibility:", vec![yes], false)).await?;
+        let need_msg = dtx::invocation(3, "clientNeedsAccessibility:", vec![yes], false);
+        tokio::time::timeout_at(deadline, send(&mut writer, &need_msg))
+            .await
+            .map_err(|_| write_stalled(make_hs_detail(TimeoutPhase::Write)))??;
 
         let writer = Arc::new(tokio::sync::Mutex::new(writer));
         let waiter: Waiter = Arc::default();
         let (push_tx, pushes) = watch::channel(None);
         let (closed_tx, closed) = watch::channel(false);
-        let reader = tokio::spawn(read_loop(reader, writer.clone(), waiter.clone(), push_tx, closed_tx));
+        let reader = tokio::spawn(read_loop(
+            reader,
+            writer.clone(),
+            waiter.clone(),
+            push_tx,
+            closed_tx,
+            opened_at,
+            last_frame_nanos.clone(),
+        ));
         Ok(Self {
             writer,
             waiter,
             pushes,
             closed,
+            opened_at,
+            last_frame_nanos,
             abandoned: AtomicBool::new(false),
             stale_request_types: Mutex::default(),
             requests: tokio::sync::Mutex::new(()),
@@ -268,6 +444,8 @@ async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
     waiter: Waiter,
     pushes: watch::Sender<Option<Arc<PushedAt>>>,
     closed: watch::Sender<bool>,
+    opened_at: Instant,
+    last_frame_nanos: Arc<AtomicU64>,
 ) {
     loop {
         let f = match dtx::read_frame(&mut reader).await {
@@ -277,6 +455,7 @@ async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 break;
             }
         };
+        record_frame(opened_at, &last_frame_nanos);
         let sel = f.selector();
         // a reply that can't be written in time: the link stopped, the session is done
         if let Some(b) = answer(&f, sel.as_deref())
@@ -354,6 +533,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         self.reader.abort();
     }
 
+    fn timeout_detail(
+        &self,
+        op: TimeoutOp,
+        phase: TimeoutPhase,
+        started: Instant,
+        budget: Duration,
+        skipped_replies: usize,
+    ) -> TimeoutDetail {
+        build_timeout_detail(self.opened_at, &self.last_frame_nanos, op, phase, started, budget, skipped_replies)
+    }
+
     /// The last tree the phone pushed
     pub fn latest(&self) -> Option<Arc<PushedAt>> {
         self.pushes.borrow().clone()
@@ -415,10 +605,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         if self.is_closed() {
             return Err(AxError::Closed);
         }
-        let deadline = tokio::time::Instant::now() + budget;
+        let started = Instant::now();
+        let started_tokio = tokio::time::Instant::now();
+        let deadline = started_tokio + budget;
+        let op = TimeoutOp::from_request_type(request_type);
         let _one = match tokio::time::timeout_at(deadline, self.requests.lock()).await {
             Ok(g) => g,
-            Err(_) => return Err(AxError::Timeout("request")),
+            Err(_) => return Err(AxError::Timeout(self.timeout_detail(op, TimeoutPhase::Lock, started, budget, 0))),
         };
         if self.is_closed() {
             return Err(AxError::Closed);
@@ -430,7 +623,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             return Err(AxError::Closed);
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(AxError::Timeout("request"));
+            return Err(AxError::Timeout(self.timeout_detail(op, TimeoutPhase::Budget, started, budget, 0)));
         }
         let (mut rx, flight) = self.start()?;
         let mut closed = self.closed.clone();
@@ -440,13 +633,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             let msg = dtx::invocation(id, "processDataFromHost:", vec![body], false);
             let per_write = tokio::time::Instant::now() + WRITE_TIMEOUT;
             let write_deadline = per_write.min(deadline);
+            let write_budget = write_deadline.saturating_duration_since(started_tokio);
             match tokio::time::timeout_at(write_deadline, async { send(&mut *self.writer.lock().await, &msg).await })
                 .await
             {
                 Ok(r) => r?,
-                Err(_) if deadline <= per_write => return Err(AxError::Timeout("request")),
-                Err(_) => return Err(write_stalled()),
+                Err(_) => {
+                    return Err(write_stalled(self.timeout_detail(op, TimeoutPhase::Write, started, write_budget, 0)));
+                }
             }
+            let mut skipped_replies = 0usize;
             loop {
                 let r = tokio::select! {
                     r = tokio::time::timeout_at(deadline, rx.recv()) => match r {
@@ -454,7 +650,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                         Ok(None) => return Err(AxError::Closed),
                         Err(_) => {
                             self.stale_request_types.lock().unwrap_or_else(|p| p.into_inner()).insert(request_type);
-                            return Ok(Err(AxError::Timeout("request")));
+                            return Ok(Err(AxError::Timeout(self.timeout_detail(
+                                op,
+                                TimeoutPhase::Reply,
+                                started,
+                                budget,
+                                skipped_replies,
+                            ))));
                         }
                     },
                     _ = closed.wait_for(|c| *c) => return Err(AxError::Closed),
@@ -463,6 +665,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                 if r.request_type == request_type && same_object && accept(&r) {
                     return Ok(Ok(r));
                 }
+                skipped_replies += 1;
                 tracing::debug!("remoteAXService: passed over a late answer to request type {}", r.request_type);
             }
         }
@@ -603,6 +806,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         let mut pending: PendingMap<(usize, Option<ObjectRef>)> = PendingMap::new();
         let mut write_buf = Vec::new();
         let mut stop_dispatch = false;
+        let mut batch_skipped = 0usize;
 
         let walk_res: Result<Result<()>> = async {
             loop {
@@ -639,22 +843,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                                 ));
                                 pending.insert(o, (depth, parent));
                             }
+                            let write_started = Instant::now();
                             let now = tokio::time::Instant::now();
                             let write_wait = WRITE_TIMEOUT + Duration::from_millis(5) * to_send as u32;
                             let per_write_deadline = now + write_wait;
                             let write_deadline = per_write_deadline.min(deadline);
+                            let write_budget = write_deadline.saturating_duration_since(now);
                             match tokio::time::timeout_at(write_deadline, async {
                                 send(&mut *self.writer.lock().await, &write_buf).await
                             })
                             .await
                             {
                                 Ok(r) => r?,
-                                Err(_) if deadline <= per_write_deadline => {
+                                Err(_) if !parsed.is_empty() && deadline <= per_write_deadline => {
                                     cutoff.get_or_insert(WalkCutoff::Timeout);
                                     leave_abandoned = true;
                                     break;
                                 }
-                                Err(_) => return Err(write_stalled()),
+                                Err(_) => {
+                                    return Err(write_stalled(self.timeout_detail(
+                                        TimeoutOp::Attributes,
+                                        TimeoutPhase::Write,
+                                        write_started,
+                                        write_budget,
+                                        0,
+                                    )));
+                                }
                             }
                         }
                     }
@@ -670,6 +884,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                     leave_abandoned = true;
                     break;
                 }
+                let recv_started = Instant::now();
                 let recv_wait = REQUEST_TIMEOUT + Duration::from_millis(20) * pending.len() as u32;
                 let per_batch_deadline = now + recv_wait;
                 let recv_deadline = per_batch_deadline.min(deadline);
@@ -682,16 +897,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                             leave_abandoned = true;
                             break;
                         }
-                        Err(_) => return Ok(Err(AxError::Timeout("attributes"))),
+                        Err(_) => {
+                            return Ok(Err(AxError::Timeout(self.timeout_detail(
+                                TimeoutOp::Attributes,
+                                TimeoutPhase::Reply,
+                                recv_started,
+                                recv_wait,
+                                batch_skipped,
+                            ))));
+                        }
                     },
                     _ = closed.wait_for(|c| *c) => return Err(AxError::Closed),
                 };
 
                 let mut process = |r: Response| -> bool {
                     if r.request_type != request::ATTRIBUTES {
+                        batch_skipped += 1;
                         return pending.is_empty();
                     }
-                    let Some(entry) = pending.take(r.object) else { return pending.is_empty() };
+                    let Some(entry) = pending.take(r.object) else {
+                        batch_skipped += 1;
+                        return pending.is_empty();
+                    };
+                    batch_skipped = 0;
                     let (o, (depth, parent)) = (entry.object, entry.meta);
                     if r.error != 0 {
                         if let Some(parent) = parent {
@@ -753,10 +981,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                         recheck_pending.insert(parent, ());
                     }
                     let count = recheck_pending.len() as u32;
+                    let write_started = Instant::now();
                     let now = tokio::time::Instant::now();
                     let write_wait = WRITE_TIMEOUT + Duration::from_millis(5) * count;
                     let per_write_deadline = now + write_wait;
                     let write_deadline = per_write_deadline.min(deadline);
+                    let write_budget = write_deadline.saturating_duration_since(now);
                     let wrote = match tokio::time::timeout_at(write_deadline, async {
                         send(&mut *self.writer.lock().await, &write_buf).await
                     })
@@ -771,13 +1001,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                             leave_abandoned = true;
                             false
                         }
-                        Err(_) => return Err(write_stalled()),
+                        Err(_) => {
+                            return Err(write_stalled(self.timeout_detail(
+                                TimeoutOp::Attributes,
+                                TimeoutPhase::Write,
+                                write_started,
+                                write_budget,
+                                0,
+                            )));
+                        }
                     };
                     if wrote {
                         let mut fresh = HashMap::new();
-                        let per_batch_deadline =
-                            tokio::time::Instant::now() + REQUEST_TIMEOUT + Duration::from_millis(20) * count;
+                        let recheck_started = Instant::now();
+                        let recheck_wait = REQUEST_TIMEOUT + Duration::from_millis(20) * count;
+                        let per_batch_deadline = tokio::time::Instant::now() + recheck_wait;
                         let recv_deadline = per_batch_deadline.min(deadline);
+                        let mut recheck_skipped = 0usize;
                         while !recheck_pending.is_empty() {
                             if tokio::time::Instant::now() >= deadline {
                                 cutoff = Some(WalkCutoff::Timeout);
@@ -793,14 +1033,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                                         leave_abandoned = true;
                                         break;
                                     }
-                                    Err(_) => return Ok(Err(AxError::Timeout("attributes"))),
+                                    Err(_) => {
+                                        return Ok(Err(AxError::Timeout(self.timeout_detail(
+                                            TimeoutOp::Attributes,
+                                            TimeoutPhase::Reply,
+                                            recheck_started,
+                                            recheck_wait,
+                                            recheck_skipped,
+                                        ))));
+                                    }
                                 },
                                 _ = closed.wait_for(|c| *c) => return Err(AxError::Closed),
                             };
                             if r.request_type != request::ATTRIBUTES {
+                                recheck_skipped += 1;
                                 continue;
                             }
-                            let Some(entry) = recheck_pending.take(r.object) else { continue };
+                            let Some(entry) = recheck_pending.take(r.object) else {
+                                recheck_skipped += 1;
+                                continue;
+                            };
                             if r.error == 0 {
                                 fresh.insert(entry.object, r.result);
                             }
@@ -1523,5 +1775,354 @@ mod tests {
             other => panic!("expected AxError::Protocol, got {other:?}"),
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn timeout_detail_reports_all_four_request_phases_without_screen_text() {
+        assert_eq!(TimeoutOp::from_request_type(request::APP_OBJECT).to_string(), "app_object");
+        assert_eq!(TimeoutOp::from_request_type(request::ATTRIBUTE).to_string(), "attribute");
+        assert_eq!(TimeoutOp::from_request_type(request::FRONTMOST_APP).to_string(), "frontmost_app");
+        assert_eq!(TimeoutOp::from_request_type(request::ATTRIBUTES).to_string(), "attributes");
+        assert_eq!(TimeoutOp::from_request_type(request::TREE_DUMP).to_string(), "tree_dump");
+        assert_eq!(TimeoutOp::from_request_type(99).to_string(), "request(99)");
+
+        // 1. Lock phase & Budget phase on an idle connected session.
+        let (_keep, rx) = tokio::sync::oneshot::channel();
+        let s = phone(rx).await;
+        {
+            let _held = s.requests.lock().await;
+            let err = s.frontmost_app_within(Duration::from_millis(60)).await.unwrap_err();
+            match err {
+                AxError::Timeout(d) => {
+                    assert_eq!(d.op, TimeoutOp::FrontmostApp);
+                    assert_eq!(d.phase, TimeoutPhase::Lock);
+                    assert_eq!(d.budget, Duration::from_millis(60));
+                    assert!(d.waited >= Duration::from_millis(45), "{d:?}");
+                    assert_eq!(d.skipped_replies, 0);
+                    assert!(d.since_last_frame.is_some(), "{d:?}");
+                    let text = d.to_string();
+                    assert!(text.contains("frontmost_app [phase=lock,"), "{text}");
+                    assert!(!text.contains("skipped="), "{text}");
+                    assert!(!text.contains("last_frame=none"), "{text}");
+                }
+                other => panic!("expected Lock Timeout, got {other:?}"),
+            }
+        }
+        let err = s.frontmost_app_within(Duration::ZERO).await.unwrap_err();
+        match err {
+            AxError::Timeout(d) => {
+                assert_eq!(d.op, TimeoutOp::FrontmostApp);
+                assert_eq!(d.phase, TimeoutPhase::Budget);
+                assert_eq!(d.budget, Duration::ZERO);
+                assert_eq!(d.skipped_replies, 0);
+                assert!(d.to_string().contains("frontmost_app [phase=budget,"), "{d}");
+            }
+            other => panic!("expected Budget Timeout, got {other:?}"),
+        }
+
+        // 2. Write phase: backpressured stream with budget < WRITE_TIMEOUT must still return Io(TimedOut)
+        //    (never AxError::Timeout) and abandon the half-written session.
+        let (ours, theirs) = tokio::io::duplex(64);
+        let (park_tx, park_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("clientNeedsAccessibility:") => break,
+                    _ => {}
+                }
+            }
+            // Stop reading while keeping the peer handle open so the 64-byte duplex stalls the next write.
+            let _ = park_rx.await;
+        });
+        let stalled = Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        let err = stalled.frontmost_app_within(Duration::from_millis(80)).await.unwrap_err();
+        match err {
+            AxError::Io(io) => {
+                assert_eq!(io.kind(), std::io::ErrorKind::TimedOut, "{io:?}");
+                let msg = io.to_string();
+                assert!(msg.contains("writing frontmost_app [phase=write,"), "{msg}");
+                assert!(msg.contains("waited="), "{msg}");
+                assert!(msg.contains("session="), "{msg}");
+                assert!(msg.contains("last_frame="), "{msg}");
+            }
+            other => panic!("expected write-stalled Io(TimedOut), got {other:?}"),
+        }
+        assert!(stalled.is_closed(), "stalled write must abandon the session");
+        drop(park_tx);
+        server.abort();
+
+        // 3. Reply phase: counts skipped non-matching replies and never leaks screen text from skipped payloads.
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 100u32;
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        for id in [1u64, 2] {
+                            let body = archive::encode_attr_response(
+                                ObjectRef { pid: 10, id, is_app: false },
+                                0,
+                                Some("SECRET_SCREEN_TEXT_42"),
+                                &[],
+                            );
+                            let msg = dtx::invocation(
+                                next_id,
+                                "processDataFromRemoteDevice:",
+                                vec![archive::encode_data(&body)],
+                                false,
+                            );
+                            next_id += 1;
+                            let _ = send(&mut w, &msg).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let s = Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        // Wait briefly after handshake so incoming stray replies in `read_loop` demonstrably advance `last_frame`.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let err = s.frontmost_app_within(Duration::from_millis(120)).await.unwrap_err();
+        match err {
+            AxError::Timeout(d) => {
+                assert_eq!(d.op, TimeoutOp::FrontmostApp);
+                assert_eq!(d.phase, TimeoutPhase::Reply);
+                assert_eq!(d.budget, Duration::from_millis(120));
+                assert!(d.waited >= Duration::from_millis(90), "{d:?}");
+                assert_eq!(d.skipped_replies, 2);
+                assert!(d.session_age >= d.waited + Duration::from_millis(45), "{d:?}");
+                let since_last = d.since_last_frame.expect("stray replies must update last_frame");
+                assert!(
+                    since_last + Duration::from_millis(30) < d.session_age,
+                    "read_loop must advance last_frame after connect: {d:?}"
+                );
+                let text = d.to_string();
+                assert!(text.contains("frontmost_app [phase=reply,"), "{text}");
+                assert!(text.contains("skipped=2"), "{text}");
+                assert!(!text.contains("SECRET_SCREEN_TEXT_42"), "must never log screen text: {text}");
+            }
+            other => panic!("expected Reply Timeout, got {other:?}"),
+        }
+        assert!(!s.is_closed(), "clean write + reply timeout keeps session open");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn connect_timeout_reports_handshake_phase_and_last_frame() {
+        // 1. Silent peer: handshake writes fit in 1 MiB duplex and time out waiting for deviceAPIVersion reply.
+        let (ours, _theirs) = tokio::io::duplex(1 << 20);
+        let err = match Session::connect(ours, Duration::from_millis(80)).await {
+            Ok(_) => panic!("expected handshake timeout"),
+            Err(e) => e,
+        };
+        match err {
+            AxError::Timeout(d) => {
+                assert_eq!(d.op, TimeoutOp::DeviceApiVersion);
+                assert_eq!(d.phase, TimeoutPhase::Reply);
+                assert_eq!(d.since_last_frame, None);
+                let text = d.to_string();
+                assert!(text.contains("deviceAPIVersion [phase=reply,"), "{text}");
+                assert!(text.contains("last_frame=none"), "{text}");
+            }
+            other => panic!("expected DeviceApiVersion Reply Timeout, got {other:?}"),
+        }
+
+        // 2. Peer sends hostAPIVersion (updating last_frame) then never replies to deviceAPIVersion.
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            if dtx::read_frame(&mut r).await.is_ok() {
+                let ask = dtx::invocation(50, "hostAPIVersion", Vec::new(), true);
+                let _ = send(&mut w, &ask).await;
+                let _ = dtx::read_frame(&mut r).await;
+                std::future::pending::<()>().await;
+            }
+        });
+        let err = match Session::connect(ours, Duration::from_millis(120)).await {
+            Ok(_) => panic!("expected handshake timeout after hostAPIVersion"),
+            Err(e) => e,
+        };
+        match err {
+            AxError::Timeout(d) => {
+                assert_eq!(d.op, TimeoutOp::DeviceApiVersion);
+                assert_eq!(d.phase, TimeoutPhase::Reply);
+                assert!(d.since_last_frame.is_some(), "{d:?}");
+                assert!(!d.to_string().contains("last_frame=none"), "{d}");
+            }
+            other => panic!("expected DeviceApiVersion Reply Timeout, got {other:?}"),
+        }
+        server.abort();
+
+        // 3. Backpressured peer during handshake: write stall returns Io(TimedOut), not AxError::Timeout.
+        let (ours, _theirs) = tokio::io::duplex(64);
+        let err = match Session::connect(ours, Duration::from_millis(80)).await {
+            Ok(_) => panic!("expected handshake write stall"),
+            Err(e) => e,
+        };
+        match err {
+            AxError::Io(io) => {
+                assert_eq!(io.kind(), std::io::ErrorKind::TimedOut, "{io:?}");
+                assert!(io.to_string().contains("writing deviceAPIVersion [phase=write,"), "{io}");
+            }
+            other => panic!("expected handshake write-stalled Io(TimedOut), got {other:?}"),
+        }
+
+        // 4. Peer answers `deviceAPIVersion` and then stops reading so the final `clientNeedsAccessibility:` write
+        //    stalls: `Session::connect` must bound that final write to `wait` and return `Io(TimedOut)` promptly.
+        let (ours, theirs) = tokio::io::duplex(64);
+        let (park_tx, park_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                if f.selector().as_deref() == Some("deviceAPIVersion") {
+                    let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    break;
+                }
+            }
+            let _ = park_rx.await;
+        });
+        let t0 = Instant::now();
+        let err = match Session::connect(ours, Duration::from_millis(80)).await {
+            Ok(_) => panic!("expected clientNeedsAccessibility write stall"),
+            Err(e) => e,
+        };
+        let elapsed = t0.elapsed();
+        match err {
+            AxError::Io(io) => {
+                assert_eq!(io.kind(), std::io::ErrorKind::TimedOut, "{io:?}");
+                let msg = io.to_string();
+                assert!(msg.contains("writing deviceAPIVersion [phase=write,"), "{msg}");
+                assert!(
+                    !msg.contains("last_frame=none"),
+                    "deviceAPIVersion reply must be recorded before stall: {msg}"
+                );
+            }
+            other => panic!("expected clientNeedsAccessibility write-stalled Io(TimedOut), got {other:?}"),
+        }
+        assert!(elapsed < Duration::from_millis(350), "final handshake write overran 80ms budget: {elapsed:?}");
+        drop(park_tx);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn walk_write_stall_and_attributes_reply_timeout_classify_correctly() {
+        let obj = |id: u64| ObjectRef { pid: 10, id, is_app: id == 1 };
+
+        // 1. Empty walk stalled in write with budget < WRITE_TIMEOUT must return Io(TimedOut),
+        //    NOT Ok(([], Some(WalkCutoff::Timeout))) which would misclassify as nothing_read / axauditd stuck.
+        let (ours, theirs) = tokio::io::duplex(64);
+        let (park_tx, park_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("clientNeedsAccessibility:") => break,
+                    _ => {}
+                }
+            }
+            let _ = park_rx.await;
+        });
+        let s = Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        let err = s.walk_report(obj(1), 400, Duration::from_millis(80), 0).await.unwrap_err();
+        match err {
+            AxError::Io(io) => {
+                assert_eq!(io.kind(), std::io::ErrorKind::TimedOut, "{io:?}");
+                assert!(io.to_string().contains("writing attributes [phase=write,"), "{io}");
+            }
+            other => panic!("expected empty walk write stall to return Io(TimedOut), got {other:?}"),
+        }
+        assert!(s.is_closed(), "stalled write must abandon the session");
+        drop(park_tx);
+        server.abort();
+
+        // 2. Non-empty walk (root already parsed) stalled on child batch write with budget < WRITE_TIMEOUT
+        //    preserves partial elements with WalkCutoff::Timeout and abandons the half-written session.
+        let (ours, theirs) = tokio::io::duplex(64);
+        let (park_tx2, park_rx2) = tokio::sync::oneshot::channel::<()>();
+        let server2 = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        let body = archive::encode_attr_response(obj(1), 0, Some("root"), &[obj(2), obj(3)]);
+                        let msg = dtx::invocation(
+                            100,
+                            "processDataFromRemoteDevice:",
+                            vec![archive::encode_data(&body)],
+                            false,
+                        );
+                        let _ = send(&mut w, &msg).await;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let _ = park_rx2.await;
+        });
+        let s2 = Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        let (els, cutoff) = s2.walk_report(obj(1), 400, Duration::from_millis(120), 0).await.unwrap();
+        assert_eq!(els.len(), 1, "root element must be preserved on partial walk write timeout");
+        assert_eq!(cutoff, Some(WalkCutoff::Timeout));
+        assert!(s2.is_closed(), "aborted child batch write must abandon the session");
+        drop(park_tx2);
+        server2.abort();
+
+        // 3. Attributes batch reply timeout (budget > REQUEST_TIMEOUT): reports TimeoutOp::Attributes + Reply + skipped.
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let server3 = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 100u32;
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        // Send one non-matching APP_OBJECT reply, then leave ATTRIBUTES unanswered.
+                        let stray = encode_app_object_reply(obj(1));
+                        let msg = dtx::invocation(
+                            next_id,
+                            "processDataFromRemoteDevice:",
+                            vec![archive::encode_data(&stray)],
+                            false,
+                        );
+                        next_id += 1;
+                        let _ = send(&mut w, &msg).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let s3 = Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        let err = s3.walk_report(obj(1), 400, REQUEST_TIMEOUT + Duration::from_millis(600), 0).await.unwrap_err();
+        match err {
+            AxError::Timeout(d) => {
+                assert_eq!(d.op, TimeoutOp::Attributes);
+                assert_eq!(d.phase, TimeoutPhase::Reply);
+                assert_eq!(d.skipped_replies, 1);
+                assert!(d.waited >= REQUEST_TIMEOUT - Duration::from_millis(50), "{d:?}");
+                assert!(d.since_last_frame.is_some(), "{d:?}");
+                let text = d.to_string();
+                assert!(text.contains("attributes [phase=reply,"), "{text}");
+                assert!(text.contains("skipped=1"), "{text}");
+            }
+            other => panic!("expected Attributes Reply Timeout, got {other:?}"),
+        }
+        assert!(s3.is_closed(), "batch attributes reply timeout must abandon the session");
+        server3.abort();
     }
 }

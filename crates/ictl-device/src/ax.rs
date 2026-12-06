@@ -667,9 +667,7 @@ async fn frontmost_until<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
         let Some(rem) = remaining_budget(deadline, Instant::now()) else {
             return match last_protocol_err {
                 Some(e) => Err(ictl_ax::AxError::Protocol(e).into()),
-                None => Err(DeviceError::AxUnanswered(
-                    "remoteAXService: frontmost_app [phase=budget, waited=0ms/0ms]".into(),
-                )),
+                None => s.frontmost_app_within(Duration::ZERO).await.map_err(DeviceError::from),
             };
         };
         match s.frontmost_app_within(rem).await {
@@ -1416,5 +1414,33 @@ mod wedge_tests {
             }
             other => panic!("expected Timeout to be preserved, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn frontmost_until_expired_budget_delegates_to_session_budget_detail() {
+        use tokio::io::AsyncWriteExt;
+
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            while let Ok(f) = ictl_ax::dtx::read_frame(&mut r).await {
+                if f.selector().as_deref() == Some("deviceAPIVersion") {
+                    let rep = ictl_ax::dtx::reply(&f, Some(plist::Value::Integer(7u64.into())));
+                    let _ = w.write_all(&rep).await;
+                }
+            }
+        });
+        let session = ictl_ax::Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        let err = frontmost_until(&session, Instant::now()).await.unwrap_err();
+        match err {
+            DeviceError::AxUnanswered(w) => {
+                let s = w.to_string();
+                assert!(s.contains("remoteAXService: frontmost_app [phase=budget,"), "{s}");
+                assert!(s.contains("session="), "{s}");
+                assert!(!s.contains("last_frame=none"), "must carry real session last_frame: {s}");
+            }
+            other => panic!("expected AxUnanswered with session budget detail, got {other:?}"),
+        }
+        server.abort();
     }
 }

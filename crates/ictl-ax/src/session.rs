@@ -996,7 +996,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                             r?;
                             true
                         }
-                        Err(_) if !parsed.is_empty() && deadline <= per_write_deadline => {
+                        Err(_) if deadline <= per_write_deadline => {
                             cutoff = Some(WalkCutoff::Timeout);
                             leave_abandoned = true;
                             false
@@ -1974,6 +1974,42 @@ mod tests {
             }
             other => panic!("expected handshake write-stalled Io(TimedOut), got {other:?}"),
         }
+
+        // 4. Peer answers `deviceAPIVersion` and then stops reading so the final `clientNeedsAccessibility:` write
+        //    stalls: `Session::connect` must bound that final write to `wait` and return `Io(TimedOut)` promptly.
+        let (ours, theirs) = tokio::io::duplex(64);
+        let (park_tx, park_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                if f.selector().as_deref() == Some("deviceAPIVersion") {
+                    let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    break;
+                }
+            }
+            let _ = park_rx.await;
+        });
+        let t0 = Instant::now();
+        let err = match Session::connect(ours, Duration::from_millis(80)).await {
+            Ok(_) => panic!("expected clientNeedsAccessibility write stall"),
+            Err(e) => e,
+        };
+        let elapsed = t0.elapsed();
+        match err {
+            AxError::Io(io) => {
+                assert_eq!(io.kind(), std::io::ErrorKind::TimedOut, "{io:?}");
+                let msg = io.to_string();
+                assert!(msg.contains("writing deviceAPIVersion [phase=write,"), "{msg}");
+                assert!(
+                    !msg.contains("last_frame=none"),
+                    "deviceAPIVersion reply must be recorded before stall: {msg}"
+                );
+            }
+            other => panic!("expected clientNeedsAccessibility write-stalled Io(TimedOut), got {other:?}"),
+        }
+        assert!(elapsed < Duration::from_millis(350), "final handshake write overran 80ms budget: {elapsed:?}");
+        drop(park_tx);
+        server.abort();
     }
 
     #[tokio::test]

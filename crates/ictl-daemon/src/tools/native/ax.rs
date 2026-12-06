@@ -22,13 +22,14 @@ const ROTATION_FRESH: Duration = Duration::from_secs(1);
 /// Error split for [`Daemon::with_ax_retry`] so callers keep distinct tunnel vs AX error messages
 #[derive(Debug)]
 pub(super) enum AxRetryErr {
+    NotConnected,
     Tunnel(ictl_device::DeviceError),
     Op(ictl_device::DeviceError),
 }
 
 impl AxRetryErr {
     /// Returns the diagnostic reason when `remoteAXService` itself went unanswered (the only failure that may restart
-    /// `axauditd`), or `None` for tunnel timeouts, tunnel open errors, and protocol/I/O failures.
+    /// `axauditd`), or `None` for tunnel timeouts, tunnel open errors, disconnect, and protocol/I/O failures.
     pub(super) fn ax_unanswered(&self) -> Option<String> {
         match self {
             Self::Op(ictl_device::DeviceError::AxUnanswered(why)) => Some(why.to_string()),
@@ -38,6 +39,7 @@ impl AxRetryErr {
 
     pub(super) fn into_read_error(self) -> crate::error::Error {
         match self {
+            Self::NotConnected => ictl_l10n::tr!("手机未连接", "Phone not connected").into(),
             Self::Tunnel(e) => {
                 ictl_l10n::trf!("读界面失败（建隧道）：{e}", "Reading the screen failed (tunnel): {e}").into()
             }
@@ -164,9 +166,11 @@ impl Daemon {
         g: &mut Inner,
         restart_stuck: bool,
         call: C,
-    ) -> crate::error::Result<std::result::Result<C::Out, AxRetryErr>> {
-        let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
-        Ok(run_ax_retry(restart_stuck, DaemonAxRetryOps { daemon: self, g, device, call }).await)
+    ) -> std::result::Result<C::Out, AxRetryErr> {
+        let Some(device) = g.conn.device.clone() else {
+            return Err(AxRetryErr::NotConnected);
+        };
+        run_ax_retry(restart_stuck, DaemonAxRetryOps { daemon: self, g, device, call }).await
     }
 
     /// One read of the screen through remoteAXService, as an element tree like WDA's `/source`: the frontmost app's
@@ -210,7 +214,7 @@ impl Daemon {
         wait: Duration,
         overlays: bool,
         restart_stuck: bool,
-    ) -> crate::error::Result<std::result::Result<ictl_device::ax::AxScreen, AxRetryErr>> {
+    ) -> std::result::Result<ictl_device::ax::AxScreen, AxRetryErr> {
         self.with_ax_retry(g, restart_stuck, AxScreenCall { wait, overlays }).await
     }
 
@@ -221,7 +225,7 @@ impl Daemon {
         g: &mut Inner,
         wait: Duration,
         restart_stuck: bool,
-    ) -> crate::error::Result<std::result::Result<i64, AxRetryErr>> {
+    ) -> std::result::Result<i64, AxRetryErr> {
         self.with_ax_retry(g, restart_stuck, AxFrontmostPidCall(wait)).await
     }
 
@@ -235,7 +239,7 @@ impl Daemon {
         overlays: bool,
         restart_stuck: bool,
     ) -> crate::error::Result<ictl_device::ax::AxScreen> {
-        self.ax_snapshot_typed(g, wait, overlays, restart_stuck).await?.map_err(AxRetryErr::into_read_error)
+        self.ax_snapshot_typed(g, wait, overlays, restart_stuck).await.map_err(AxRetryErr::into_read_error)
     }
 
     /// Lightweight system-alert snapshot ([`ictl_device::Tunnel::ax_system_alert`]) with the same tunnel/axauditd
@@ -245,7 +249,7 @@ impl Daemon {
         g: &mut Inner,
         wait: Duration,
     ) -> crate::error::Result<ictl_device::ax::AxScreen> {
-        self.with_ax_retry(g, true, AxAlertCall(wait)).await?.map_err(AxRetryErr::into_read_error)
+        self.with_ax_retry(g, true, AxAlertCall(wait)).await.map_err(AxRetryErr::into_read_error)
     }
 
     /// remoteAXService didn't answer: unless that was already tried within [`AX_RESTART_EVERY`], end axauditd on the
@@ -388,8 +392,9 @@ impl Daemon {
 
     /// Single-RTT frontmost app PID query with the unified tunnel/axauditd retry logic.
     pub(super) async fn native_frontmost_pid(&self, g: &mut Inner) -> crate::error::Result<i64> {
-        match self.with_ax_retry(g, true, AxFrontmostPidCall(AX_WAIT)).await? {
+        match self.with_ax_retry(g, true, AxFrontmostPidCall(AX_WAIT)).await {
             Ok(pid) => Ok(pid),
+            Err(AxRetryErr::NotConnected) => Err(ictl_l10n::tr!("手机未连接", "Phone not connected").into()),
             Err(AxRetryErr::Tunnel(e)) => Err(e.into()),
             Err(AxRetryErr::Op(e)) => {
                 Err(ictl_l10n::trf!("读前台 App 失败：{e}", "Reading the foreground app failed: {e}").into())

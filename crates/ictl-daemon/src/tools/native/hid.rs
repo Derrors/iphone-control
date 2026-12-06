@@ -424,12 +424,8 @@ impl Daemon {
                 let mut prompt = match self.paste_prompt(g, before).await {
                     Ok(p) => p,
                     Err(err) => {
-                        let restarted = match err.ax_unanswered() {
-                            Some(why) => self.unstick_ax_while_pasting(g, &mut renewed, why).await,
-                            None => false,
-                        };
-                        if !restarted && late {
-                            return Err(Error::readback(err.into_message()));
+                        if !self.unstick_ax_while_pasting(g, &mut renewed, &err).await && late {
+                            return Err(Error::readback(err.into_read_error()));
                         }
                         tokio::time::sleep(PASTE_POLL).await;
                         continue;
@@ -442,30 +438,19 @@ impl Daemon {
                 let mut screen = None;
                 if prompt.is_none() {
                     match self.ax_snapshot_typed(g, AX_WAIT, false, false).await {
-                        Ok(Ok(s)) => {
+                        Ok(s) => {
                             let tree = self.snapshot_tree(g, &s).await.map_err(Error::readback)?;
                             prompt = paste_allow(&tree);
                             screen = Some(s);
                         }
-                        // Only `DeviceError::AxUnanswered` triggers restarting `axauditd`; protocol errors and tunnel
-                        // timeouts (already retried by `with_ax_retry`) keep polling until `deadline`.
-                        Ok(Err(err)) => {
-                            let err = PasteReadErr::from_ax_retry(err);
-                            tracing::debug!("reading the field after pasting: {}", err.message());
-                            let restarted = match err.ax_unanswered() {
-                                Some(why) => self.unstick_ax_while_pasting(g, &mut renewed, why).await,
-                                None => false,
-                            };
+                        // `unstick_ax_while_pasting` restarts `axauditd` only for `DeviceError::AxUnanswered`;
+                        // protocol errors, disconnect, and tunnel timeouts keep polling until `deadline`.
+                        Err(err) => {
+                            let restarted = self.unstick_ax_while_pasting(g, &mut renewed, &err).await;
+                            let read_err = err.into_read_error();
+                            tracing::debug!("reading the field after pasting: {read_err}");
                             if !restarted && late {
-                                return Err(Error::readback(err.into_message()));
-                            }
-                            tokio::time::sleep(PASTE_POLL).await;
-                            continue;
-                        }
-                        Err(e) => {
-                            tracing::debug!("reading the field after pasting: {e}");
-                            if late {
-                                return Err(Error::readback(e));
+                                return Err(Error::readback(read_err));
                             }
                             tokio::time::sleep(PASTE_POLL).await;
                             continue;
@@ -526,20 +511,16 @@ impl Daemon {
     /// elements over it, put over `before`'s (Notes: the prompt is one of them).
     ///
     /// Uses [`Self::ax_frontmost_pid_typed`] (keeping the 1 s Safari-hang budget) so tunnel/write timeouts drop and
-    /// rebuild the tunnel without restarting `axauditd`, while `AxUnanswered` is preserved as
-    /// [`PasteReadErr::AxUnanswered`].
+    /// rebuild the tunnel without restarting `axauditd`, while preserving [`super::ax::AxRetryErr`] for
+    /// [`Self::unstick_ax_while_pasting`].
     async fn paste_prompt(
         &self,
         g: &mut Inner,
         before: &ictl_device::ax::AxScreen,
-    ) -> Result<Option<(f64, f64)>, PasteReadErr> {
+    ) -> Result<Option<(f64, f64)>, super::ax::AxRetryErr> {
         let s = match self.ax_frontmost_pid_typed(g, Duration::from_secs(1), false).await {
-            Ok(Ok(pid)) if pid != before.app_pid => match self.ax_snapshot_typed(g, AX_WAIT, false, false).await {
-                Ok(Ok(s)) => s,
-                Ok(Err(err)) => return Err(PasteReadErr::from_ax_retry(err)),
-                Err(e) => return Err(PasteReadErr::Other(e.to_string())),
-            },
-            Ok(Ok(_)) => {
+            Ok(pid) if pid != before.app_pid => self.ax_snapshot_typed(g, AX_WAIT, false, false).await?,
+            Ok(_) => {
                 let Some(t) = g.session.tunnel.as_mut() else { return Ok(None) };
                 let mut s = before.clone();
                 let (overlays, overlays_cutoff) = t.ax_overlays_report(before.app_pid).await;
@@ -548,85 +529,52 @@ impl Daemon {
                 s.overlays_cutoff = overlays_cutoff;
                 s
             }
-            Ok(Err(err)) => match PasteReadErr::from_frontmost_retry(err) {
+            Err(err) => match frontmost_retry_to_paste_err(err) {
                 Some(e) => return Err(e),
                 None => return Ok(None),
             },
-            Err(e) => {
-                tracing::debug!("paste prompt: the app in front: {e}");
-                return Ok(None);
-            }
         };
         Ok(self.snapshot_tree(g, &s).await.ok().as_ref().and_then(paste_allow))
     }
 
     /// remoteAXService stopped answering after a paste (Safari, iOS 27.2.1, the first paste after the phone sat idle
     /// for minutes: from Cmd-V on, not even the app in front is answered, so the prompt can't be found and the paste
-    /// never goes in). axauditd is restarted once ([`Self::restart_stuck_ax`]), after which the prompt reads at once;
-    /// its elements get new references, so the field is then known as the focused one (`renewed`). Whether it was
-    /// restarted now
-    async fn unstick_ax_while_pasting(&self, g: &mut Inner, renewed: &mut bool, why: &str) -> bool {
+    /// never goes in). axauditd is restarted once ([`Self::restart_stuck_ax`]) and only when `err` is
+    /// `DeviceError::AxUnanswered`, after which the prompt reads at once; its elements get new references, so the field
+    /// is then known as the focused one (`renewed`). Whether it was restarted now
+    pub(super) async fn unstick_ax_while_pasting(
+        &self,
+        g: &mut Inner,
+        renewed: &mut bool,
+        err: &super::ax::AxRetryErr,
+    ) -> bool {
+        let Some(why) = err.ax_unanswered() else {
+            return false;
+        };
         tracing::debug!("reading the screen after pasting: {why}");
         if *renewed {
             return false;
         }
         let Some(device) = g.conn.device.clone() else { return false };
-        *renewed = Box::pin(self.restart_stuck_ax(g, &device, why)).await;
+        *renewed = Box::pin(self.restart_stuck_ax(g, &device, &why)).await;
         *renewed
     }
 }
 
-/// Typed classification of read failures during paste polling so only `DeviceError::AxUnanswered` restarts `axauditd`.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum PasteReadErr {
-    AxUnanswered { why: String, display: String },
-    Other(String),
-}
-
-impl PasteReadErr {
-    pub(super) fn from_ax_retry(err: super::ax::AxRetryErr) -> Self {
-        match err.ax_unanswered() {
-            Some(why) => Self::AxUnanswered { why, display: err.into_read_error().to_string() },
-            None => Self::Other(err.into_read_error().to_string()),
+/// Filters frontmost-app lookup errors during [`Daemon::paste_prompt`]: surfaces `AxUnanswered`, tunnel/write
+/// timeouts, and tunnel-open failures to the paste loop, while ignoring protocol errors (e.g. "no frontmost app") and
+/// disconnects so polling continues as `Ok(None)`.
+pub(super) fn frontmost_retry_to_paste_err(err: super::ax::AxRetryErr) -> Option<super::ax::AxRetryErr> {
+    match err {
+        super::ax::AxRetryErr::Op(DeviceError::AxUnanswered(_) | DeviceError::Timeout(_))
+        | super::ax::AxRetryErr::Tunnel(_) => Some(err),
+        super::ax::AxRetryErr::NotConnected => {
+            tracing::debug!("paste prompt: the app in front: phone not connected");
+            None
         }
-    }
-
-    pub(super) fn from_frontmost_retry(err: super::ax::AxRetryErr) -> Option<Self> {
-        match err {
-            super::ax::AxRetryErr::Op(DeviceError::AxUnanswered(why)) => {
-                let why_str = why.to_string();
-                let display = super::ax::AxRetryErr::Op(DeviceError::AxUnanswered(why)).into_read_error().to_string();
-                Some(Self::AxUnanswered { why: why_str, display })
-            }
-            super::ax::AxRetryErr::Op(DeviceError::Timeout(why)) => {
-                Some(Self::Other(super::ax::AxRetryErr::Op(DeviceError::Timeout(why)).into_read_error().to_string()))
-            }
-            super::ax::AxRetryErr::Tunnel(e) => {
-                Some(Self::Other(super::ax::AxRetryErr::Tunnel(e).into_read_error().to_string()))
-            }
-            super::ax::AxRetryErr::Op(other) => {
-                tracing::debug!("paste prompt: the app in front: {other}");
-                None
-            }
-        }
-    }
-
-    pub(super) fn ax_unanswered(&self) -> Option<&str> {
-        match self {
-            Self::AxUnanswered { why, .. } => Some(why),
-            Self::Other(_) => None,
-        }
-    }
-
-    pub(super) fn message(&self) -> &str {
-        match self {
-            Self::AxUnanswered { display, .. } | Self::Other(display) => display,
-        }
-    }
-
-    pub(super) fn into_message(self) -> String {
-        match self {
-            Self::AxUnanswered { display, .. } | Self::Other(display) => display,
+        super::ax::AxRetryErr::Op(other) => {
+            tracing::debug!("paste prompt: the app in front: {other}");
+            None
         }
     }
 }

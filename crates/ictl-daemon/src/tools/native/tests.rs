@@ -521,7 +521,22 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_un
     assert_eq!(ops.drops, 0);
     assert!(ops.restarts.is_empty());
 
-    // 5. Protocol/Idevice errors return immediately without dropping tunnel or restarting axauditd.
+    // 5. Repeated AxUnanswered with `restart_ok: true` must restart axauditd at most ONCE and then return the error.
+    let mut ops = FakeAxOps {
+        outcomes: VecDeque::from([
+            Ok(Err(ictl_device::DeviceError::AxUnanswered("remoteAXService: frontmost_app [phase=reply]".into()))),
+            Ok(Err(ictl_device::DeviceError::AxUnanswered("remoteAXService: frontmost_app [phase=reply]".into()))),
+        ]),
+        drops: 0,
+        restarts: Vec::new(),
+        restart_ok: true,
+    };
+    let err = run_ax_retry::<u32, _>(true, &mut ops).await.unwrap_err();
+    assert!(matches!(err, AxRetryErr::Op(ictl_device::DeviceError::AxUnanswered(_))), "{err:?}");
+    assert_eq!(ops.restarts.len(), 1, "consecutive AxUnanswered must restart axauditd only once");
+    assert_eq!(ops.drops, 0);
+
+    // 6. Protocol/Idevice errors return immediately without dropping tunnel or restarting axauditd.
     let mut ops = FakeAxOps {
         outcomes: VecDeque::from([Ok(Err(ictl_device::DeviceError::from(ictl_ax::AxError::Protocol(
             "no frontmost app".into(),
@@ -537,45 +552,44 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_un
 }
 
 #[test]
-fn paste_read_err_restarts_ax_only_for_unanswered_not_tunnel_or_protocol() {
+fn paste_frontmost_retry_filter_and_ax_retry_err_classify_correctly() {
     use ictl_device::DeviceError;
 
     // 1. AxUnanswered preserves clean diagnostic `why` for axauditd restart and localized display for readback error.
     let reason =
         "remoteAXService: frontmost_app [phase=reply, waited=1000ms/1000ms, session=4000ms, last_frame=1000ms]";
-    let from_snap = PasteReadErr::from_ax_retry(AxRetryErr::Op(DeviceError::AxUnanswered(reason.into())));
-    assert_eq!(from_snap.ax_unanswered(), Some(reason));
-    assert!(from_snap.message().contains(reason), "{}", from_snap.message());
+    let ax_err = AxRetryErr::Op(DeviceError::AxUnanswered(reason.into()));
+    assert_eq!(ax_err.ax_unanswered().as_deref(), Some(reason));
+    assert!(ax_err.into_read_error().to_string().contains(reason));
 
-    let from_front = PasteReadErr::from_frontmost_retry(AxRetryErr::Op(DeviceError::AxUnanswered(reason.into())))
+    let from_front = frontmost_retry_to_paste_err(AxRetryErr::Op(DeviceError::AxUnanswered(reason.into())))
         .expect("AxUnanswered must surface to paste loop");
-    assert_eq!(from_front.ax_unanswered(), Some(reason));
-    assert!(from_front.into_message().contains(reason));
+    assert_eq!(from_front.ax_unanswered().as_deref(), Some(reason));
+    assert!(from_front.into_read_error().to_string().contains(reason));
 
     // 2. Tunnel/write Timeout must NEVER trigger axauditd restart.
     let write_timeout =
         "remoteAXService: writing frontmost_app [phase=write, waited=80ms/80ms, session=200ms, last_frame=20ms]";
-    let from_snap_to = PasteReadErr::from_ax_retry(AxRetryErr::Op(DeviceError::Timeout(write_timeout.into())));
-    assert_eq!(from_snap_to.ax_unanswered(), None);
-    let from_front_to = PasteReadErr::from_frontmost_retry(AxRetryErr::Op(DeviceError::Timeout(write_timeout.into())))
-        .expect("tunnel timeout surfaces as non-restart read error");
+    let to_err = AxRetryErr::Op(DeviceError::Timeout(write_timeout.into()));
+    assert_eq!(to_err.ax_unanswered(), None);
+    let from_front_to = frontmost_retry_to_paste_err(to_err).expect("tunnel timeout surfaces as non-restart error");
     assert_eq!(from_front_to.ax_unanswered(), None);
 
     // 3. Tunnel open failure must NEVER trigger axauditd restart.
-    let from_snap_tun = PasteReadErr::from_ax_retry(AxRetryErr::Tunnel(DeviceError::Timeout("open tunnel".into())));
-    assert_eq!(from_snap_tun.ax_unanswered(), None);
-    let from_front_tun =
-        PasteReadErr::from_frontmost_retry(AxRetryErr::Tunnel(DeviceError::Timeout("open tunnel".into())))
-            .expect("tunnel open error surfaces as non-restart read error");
+    let tun_err = AxRetryErr::Tunnel(DeviceError::Timeout("open tunnel".into()));
+    assert_eq!(tun_err.ax_unanswered(), None);
+    let from_front_tun = frontmost_retry_to_paste_err(tun_err).expect("tunnel open error surfaces as non-restart");
     assert_eq!(from_front_tun.ax_unanswered(), None);
 
-    // 4. Protocol/Idevice error must NEVER trigger axauditd restart (and frontmost lookup falls through as None).
-    let from_snap_proto = PasteReadErr::from_ax_retry(AxRetryErr::Op(DeviceError::Idevice("no frontmost app".into())));
-    assert_eq!(from_snap_proto.ax_unanswered(), None);
-    assert_eq!(
-        PasteReadErr::from_frontmost_retry(AxRetryErr::Op(DeviceError::Idevice("no frontmost app".into()))),
-        None
-    );
+    // 4. Protocol/Idevice error and NotConnected never restart axauditd, and frontmost lookup returns None (keep polling).
+    let proto_err = AxRetryErr::Op(DeviceError::Idevice("no frontmost app".into()));
+    assert_eq!(proto_err.ax_unanswered(), None);
+    assert!(frontmost_retry_to_paste_err(proto_err).is_none());
+
+    assert_eq!(AxRetryErr::NotConnected.ax_unanswered(), None);
+    assert!(frontmost_retry_to_paste_err(AxRetryErr::NotConnected).is_none());
+    let not_conn_msg = AxRetryErr::NotConnected.into_read_error().to_string();
+    assert!(not_conn_msg == "手机未连接" || not_conn_msg == "Phone not connected", "{not_conn_msg}");
 }
 
 #[tokio::test]

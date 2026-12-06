@@ -210,17 +210,9 @@ pub async fn call(
     call_expecting(socket, req, timeout, None).await
 }
 
-/// A [`BACKGROUND`] request: answered with [`Data::Busy`] instead of keeping an action waiting
-pub async fn call_background(
-    socket: &std::path::Path,
-    req: &Request,
-    timeout: Option<std::time::Duration>,
-) -> std::io::Result<Response> {
-    call_background_expecting(socket, req, timeout, None).await
-}
-
-/// Like [`call_background`], scoped to `expect_udid` ([`EXPECT_UDID`]) so a background probe cannot silently return
-/// status from another device after a switch.
+/// A [`BACKGROUND`] request (answered with [`Data::Busy`] instead of keeping an action waiting), scoped to
+/// `expect_udid` ([`EXPECT_UDID`]) so a background probe cannot silently return status from another device after a
+/// switch.
 pub async fn call_background_expecting(
     socket: &std::path::Path,
     req: &Request,

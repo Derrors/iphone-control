@@ -753,10 +753,10 @@ mod tests {
         };
         let screen = ictl_device::ScreenSize { width: 430.0, height: 932.0 };
         let top = elements::parse_tree(&xml(&row("Apple账户、iCloud+等", 200)), screen);
-        assert!(input::reachable(&top, "App", 0), "a row that contains it");
-        assert!(!input::reachable_exact(&top, "App", 0), "but not the one asked for");
+        assert!(input::reachable(&top, elements::Selector::text("App"), 0), "a row that contains it");
+        assert!(!input::reachable_exact(&top, elements::Selector::text("App"), 0), "but not the one asked for");
         let bottom = elements::parse_tree(&xml(&(row("钱包与 Apple Pay", 300) + &row("App", 600))), screen);
-        assert!(input::reachable_exact(&bottom, "App", 0));
+        assert!(input::reachable_exact(&bottom, elements::Selector::text("App"), 0));
     }
 
     /// 边滑边找的一次滑动在屏幕正中竖着滑，往下找时手指往上；滑的距离不到半屏，前后两屏有重叠

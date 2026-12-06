@@ -15,6 +15,7 @@ description: "Understand what iphone-control stores in its local data directory 
 | `secrets/unlock-disabled/` | Per-device auto-unlock disabled records | Losing these removes a safeguard: a device that previously failed auto-unlock could retry a wrong passcode |
 | `viewer-tokens.json` | The viewer's login tokens (keep them like passwords, out of backups that sync elsewhere) | The viewer makes a new `owner` on its next start; browsers and MCP clients that logged in need the new one |
 | `viewer-tls/` | The self-signed certificate and key for the viewer's HTTPS on the local network (secret too) | Made again with a new fingerprint: browsers warn once more, and `--ca` needs the new certificate |
+| `mcp-devices.json` | Last-observed device per HTTP MCP token (per instance, so device-switch protection survives viewer restarts and session rebuilds) | Nothing to back up; losing it just asks clients to observe the device again before acting |
 | `video-encoder.json` | Cached H.264 encoder probe result for the control page | Nothing to back up; re-probed automatically on startup |
 | `tasks/` | The last 50 AI tasks | The page no longer shows earlier tasks; nothing else |
 | `hid-open/` | Which phones have the screen media stream open (empty files) | Nothing to back up |

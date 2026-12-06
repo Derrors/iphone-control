@@ -1,6 +1,6 @@
 //! 设备层：一台 iPhone 的全部底层能力，基于 `idevice`。
 //!
-//! - 发现：usbmuxd `get_devices` 与 `Listen` 热插拔事件流（[`watch_devices`]）；`doctor` 另用 sysfs（Linux）或 IORegistry（macOS）看 USB 上有没有 iPhone/iPad
+//! - 发现：usbmuxd `get_devices` 与 `Listen` 热插拔事件流（[`watch_endpoints`]）；`doctor` 另用 sysfs（Linux）或 IORegistry（macOS）看 USB 上有没有 iPhone/iPad
 //! - 配对、设备信息、开发者模式：lockdown / amfi
 //! - 隧道：CoreDeviceProxy + jktcp 用户态 TCP 栈（免 root、不建网卡），RSD 握手（[`Tunnel`]）
 //! - 开发者镜像：`cryptexd::installed_ddi` / `install_ddi`（个性化 + TSS）；DDI 下载见 [`ddi`]
@@ -52,7 +52,7 @@ pub use hid::{Button, HidSession};
 pub use ictl_ui::{Rotation, ScreenSize};
 pub use idevice::usbmuxd::UsbmuxdAddr;
 pub use media::{FULL_BITRATE, LOW_BANDWIDTH_BITRATE, ScreenFeed, ScreenFrame, hevc_codec, hevc_has_parameter_sets};
-pub use watch::{MuxEvent, UsbEvent, watch_devices, watch_devices_at, watch_endpoints, watch_endpoints_at};
+pub use watch::{MuxEvent, watch_endpoints, watch_endpoints_at};
 
 /// A running log stream from the phone; see [`Device::log_stream`]
 pub struct LogStream(OsTraceRelayReceiver);

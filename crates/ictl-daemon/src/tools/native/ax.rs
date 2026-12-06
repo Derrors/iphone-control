@@ -734,7 +734,7 @@ impl Daemon {
             let (src, size, _) = self.ax_render(g, &screen).await?;
             let mut tree = Tree::of(&src, size);
             apply_ax_completeness(&mut tree, &screen);
-            let why = match super::observe::wait_match_matching(&tree, sel, &desc, disappeared, t0.elapsed()) {
+            let why = match super::observe::wait_match(&tree, sel, &desc, disappeared, t0.elapsed()) {
                 Some(result) if !disappeared => return Ok(result),
                 Some(result) => {
                     // the read first (costs nothing more), then lockdown: it says locked before the read shows the
@@ -761,7 +761,7 @@ impl Daemon {
                         _ => Waited::Covered,
                     }
                 }
-                None => Waited::after_matching(&tree, sel, disappeared),
+                None => Waited::after(&tree, sel, disappeared),
             };
             if t0.elapsed() >= timeout {
                 return Err(super::observe::wait_timeout(&desc, !selector.is_empty(), timeout, why));

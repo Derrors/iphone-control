@@ -145,8 +145,6 @@ pub fn env(k: &str) -> Option<String> {
     crate::protocol::env::get(k)
 }
 
-pub use crate::protocol::ffmpeg_paths;
-
 fn wda_unsigned_cache(data_dir: &Path) -> PathBuf {
     data_dir.join("wda/WDA-unsigned.ipa")
 }
@@ -461,7 +459,7 @@ impl Config {
     pub fn passcodes_dir(&self) -> PathBuf {
         self.root.join("secrets/passcodes")
     }
-    /// 建好 [`Self::passcodes_dir`]，只有自己能进；新建的目录在上一级目录里也落盘（[`ictl_unlock::durable`]）
+    /// 建好 [`Self::passcodes_dir`]，只有自己能进；新建的目录在上一级目录里也落盘（[`ictl_fs`]）
     pub fn ensure_passcodes_dir(&self) -> std::io::Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         let dir = self.passcodes_dir();
@@ -646,7 +644,7 @@ impl Config {
         // first, before any plain create_dir_all: the data directory and every directory above it made now, then
         // secrets/ and logs/, each kept in its parent. Auto-unlock writes durably inside those (passcodes, disabled
         // records, their shadow); a directory above them made by a plain call could be lost with a power cut,
-        // taking them along ([`ictl_unlock::durable`])
+        // taking them along ([`ictl_fs`])
         if self.root != self.data_dir {
             ictl_fs::create_tree(&self.root, &["secrets", "logs"])?;
         }
@@ -700,7 +698,7 @@ mod tests {
     use super::*;
 
     /// A first start where the data directory and the ones above it don't exist yet: everything is made, and a
-    /// passcode can be written (the order of the syncs is tested in `ictl_unlock::durable`)
+    /// passcode can be written (the order of the syncs is tested in `ictl_fs`)
     #[test]
     fn a_first_start_makes_the_data_directory_and_above() {
         let root = std::env::temp_dir().join(format!("ictl-config-cold-{}", std::process::id()));

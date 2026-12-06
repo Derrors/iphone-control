@@ -25,12 +25,12 @@ async fn rest_from(first: f64, ys: &[Option<f64>]) -> (usize, Option<i64>) {
     let mut reads = ys.iter().copied();
     let mut n = 0;
     let pace = (Duration::from_millis(1), Duration::from_millis(200));
-    let tree = target_at_rest(settings_at(first), ("隐私与安全", 0), pace, async || {
+    let tree = target_at_rest(settings_at(first), (elements::Selector::text("隐私与安全"), 0), pace, async || {
         n += 1;
         reads.next().flatten().map(settings_at)
     })
     .await;
-    (n, target_place(&tree, "隐私与安全", 0).map(|(c, _)| c.1))
+    (n, target_place(&tree, elements::Selector::text("隐私与安全"), 0).map(|(c, _)| c.1))
 }
 
 /// Found by scrolling, the row is tapped only once it is where it was a read before: a list still creeping by a

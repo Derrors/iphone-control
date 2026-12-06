@@ -664,7 +664,7 @@ async fn viewer_picture() -> String {
         .into();
     }
     let mut version = None;
-    for p in crate::config::ffmpeg_paths() {
+    for p in crate::protocol::ffmpeg_paths() {
         // killed if it doesn't answer in time (the timeout drops it; without this it would run on)
         let run = tokio::process::Command::new(&p)
             .arg("-version")

@@ -1427,15 +1427,15 @@ fn wda_profile_is_the_one_on_this_phone() {
         profile(&format!("TEAM1.{WDA}"), &["00008020-000925043499002E"], "2026-11-13T12:26:31Z"),
         b"not a profile".to_vec(),
     ];
-    assert_eq!(wda_profile_expiry(&ps, Some("TEAM1"), WDA, iphone), Some(at("2026-11-10T15:35:00Z")));
+    assert_eq!(wda_profile(&ps, Some("TEAM1"), WDA, iphone).map(|p| p.expires), Some(at("2026-11-10T15:35:00Z")));
     // UDID 大小写不敏感；装过两次取晚的
     let mut twice = ps.clone();
     twice.push(profile(&format!("TEAM1.{WDA}"), &[&iphone.to_lowercase()], "2026-11-12T00:00:00Z"));
-    assert_eq!(wda_profile_expiry(&twice, Some("TEAM1"), WDA, iphone), Some(at("2026-11-12T00:00:00Z")));
+    assert_eq!(wda_profile(&twice, Some("TEAM1"), WDA, iphone).map(|p| p.expires), Some(at("2026-11-12T00:00:00Z")));
     // 没装过：没有包含这台手机的
-    assert_eq!(wda_profile_expiry(&ps, Some("TEAM1"), WDA, "00008101-AAAA"), None);
+    assert_eq!(wda_profile(&ps, Some("TEAM1"), WDA, "00008101-AAAA").map(|p| p.expires), None);
     // 不知道团队 ID 时只看 Bundle ID
-    assert!(wda_profile_expiry(&ps, None, WDA, iphone).is_some());
+    assert!(wda_profile(&ps, None, WDA, iphone).is_some());
 }
 
 #[test]

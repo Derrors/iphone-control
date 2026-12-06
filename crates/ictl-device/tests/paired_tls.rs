@@ -157,7 +157,7 @@ async fn a_plaintext_refusal_backs_off_only_the_endpoint_that_replied() {
     let mut lockdown = LockdownClient::new(socket.unwrap());
     let (refused, ()) = tokio::join!(lockdown.start_session(&record), async {
         assert_eq!(command(&mut peer).await["Request"].as_string(), Some("StartSession"));
-        // Derrors/idevice v0.1.68-1 defers retry on endpoint/protocol refusals while letting
+        // Derrors/idevice (since v0.1.68-1) defers retry on endpoint/protocol refusals while letting
         // normal device-state replies (e.g. DeviceLocked, InvalidHostID) avoid a 30 s lockout.
         reply(&mut peer, &[("EnableSessionSSL", false.into())]).await;
     });

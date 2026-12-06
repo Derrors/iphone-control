@@ -40,7 +40,7 @@ mod wifi;
 pub use wifi::WIFI_MIN_IOS;
 
 pub use ictl_protocol as protocol;
-pub use ictl_protocol::{envfmt, instance, maintenance};
+pub use ictl_protocol::{instance, maintenance};
 
 use std::sync::Arc;
 use std::time::Instant;

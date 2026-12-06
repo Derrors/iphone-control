@@ -7,22 +7,13 @@ use super::Stroke;
 /// 手指移 300 点，0.3 秒滚了 618 点，0.6 秒 420 点，1 秒 282 点；W3C 在抬起前停一下也去不掉惯性）
 const SEARCH_SWIPE_SECONDS: f64 = 1.0;
 
-/// 边滑边找找到之后、点之前，隔这么久再读一次，看要点的那个是不是还在原处（[`target_at_rest_matching`]）
+/// 边滑边找找到之后、点之前，隔这么久再读一次，看要点的那个是不是还在原处（[`target_at_rest`]）
 const TARGET_REST_GAP: Duration = Duration::from_millis(250);
 /// 最多等这么久让它停在原处；到时照样点最后一次读到的位置
 const TARGET_REST_MAX: Duration = Duration::from_millis(2000);
 
-/// 要点的那个匹配（按 [`elements::find`] 的第 `index` 个）在哪里：中心和大小
-#[cfg(test)]
-pub(super) fn target_place(tree: &Tree, text: &str, index: usize) -> Option<((i64, i64), (i64, i64))> {
-    target_place_matching(tree, elements::Selector::text(text), index)
-}
-
-pub(super) fn target_place_matching(
-    tree: &Tree,
-    sel: elements::Selector<'_>,
-    index: usize,
-) -> Option<((i64, i64), (i64, i64))> {
+/// 要点的那个匹配（按 [`elements::find_matching`] 的第 `index` 个）在哪里：中心和大小
+pub(super) fn target_place(tree: &Tree, sel: elements::Selector<'_>, index: usize) -> Option<((i64, i64), (i64, i64))> {
     elements::find_matching(&tree.elements, sel).get(index).map(|e| (e.center, e.size))
 }
 
@@ -31,17 +22,7 @@ pub(super) fn target_place_matching(
 /// 6 次只进去 1 次；先停 2 秒再点 4 次进去 3 次）。所以点之前再读（`read`，隔 `gap`，用的是 [`TARGET_REST_GAP`]），
 /// 直到它连着两次在同一个地方，最多 `max`（[`TARGET_REST_MAX`]）；返回最后读到的树。读失败了、它不见了就不再等，
 /// 用手上最新的那棵
-#[cfg(test)]
 pub(super) async fn target_at_rest(
-    tree: Tree,
-    (text, index): (&str, usize),
-    pace: (Duration, Duration),
-    read: impl AsyncFnMut() -> Option<Tree>,
-) -> Tree {
-    target_at_rest_matching(tree, (elements::Selector::text(text), index), pace, read).await
-}
-
-pub(super) async fn target_at_rest_matching(
     mut tree: Tree,
     (sel, index): (elements::Selector<'_>, usize),
     (gap, max): (Duration, Duration),
@@ -49,10 +30,10 @@ pub(super) async fn target_at_rest_matching(
 ) -> Tree {
     let t0 = Instant::now();
     while t0.elapsed() < max {
-        let Some(was) = target_place_matching(&tree, sel, index) else { break };
+        let Some(was) = target_place(&tree, sel, index) else { break };
         tokio::time::sleep(gap).await;
         let Some(next) = read().await else { break };
-        let still = target_place_matching(&next, sel, index) == Some(was);
+        let still = target_place(&next, sel, index) == Some(was);
         tree = next;
         if still {
             break;
@@ -70,26 +51,14 @@ fn reachable_in(tree: &Tree, matches: &[&elements::Element], index: usize) -> bo
     }
 }
 
-/// 有能点到的匹配，按 [`elements::find`]：没有文字完全相同的就算包含它的
-#[cfg(test)]
-pub(in crate::tools) fn reachable(tree: &Tree, text: &str, index: usize) -> bool {
-    reachable_matching(tree, elements::Selector::text(text), index)
-}
-
-pub(in crate::tools) fn reachable_matching(tree: &Tree, sel: elements::Selector<'_>, index: usize) -> bool {
+/// 有能点到的匹配，按 [`elements::find_matching`]：没有文字完全相同的就算包含它的
+pub(in crate::tools) fn reachable(tree: &Tree, sel: elements::Selector<'_>, index: usize) -> bool {
     reachable_in(tree, &elements::find_matching(&tree.elements, sel), index)
 }
 
 /// 有能点到的、文字（标签或名字）完全相同的匹配。边滑边找只在这时停下：当前屏只有包含它的（找「App」时的
-/// 「Apple账户」）不算，要找的多半在后面
-#[cfg(test)]
-pub(in crate::tools) fn reachable_exact(tree: &Tree, text: &str, index: usize) -> bool {
-    reachable_exact_matching(tree, elements::Selector::text(text), index)
-}
-
-/// Preferred scroll-stop match for `sel`: when `mode == Contains` or `text` is empty, any matching element stops
-/// scrolling immediately; otherwise require an exact text match first.
-pub(in crate::tools) fn reachable_exact_matching(tree: &Tree, sel: elements::Selector<'_>, index: usize) -> bool {
+/// 「Apple账户」）不算，要找的多半在后面；当 `mode == Contains` 或 `text` 为空时任意匹配即停
+pub(in crate::tools) fn reachable_exact(tree: &Tree, sel: elements::Selector<'_>, index: usize) -> bool {
     let exact_sel = match sel.mode {
         elements::MatchMode::Contains => sel,
         elements::MatchMode::Auto | elements::MatchMode::Exact => {
@@ -197,10 +166,10 @@ impl Daemon {
             };
             let mut partial_at = None;
             loop {
-                if reachable_exact_matching(&tree, sel, index) {
+                if reachable_exact(&tree, sel, index) {
                     break;
                 }
-                if partial_at.is_none() && reachable_matching(&tree, sel, index) {
+                if partial_at.is_none() && reachable(&tree, sel, index) {
                     partial_at = Some(scrolled);
                 }
                 if at_end || scrolled >= s.max {
@@ -217,11 +186,11 @@ impl Daemon {
                 tree = next;
             }
             // 没有文字完全相同的，包含它的又已经滑过去了：往回滑到看到它的地方（多滑一次，前后两屏有重叠）
-            if !reachable_exact_matching(&tree, sel, index)
-                && !reachable_matching(&tree, sel, index)
+            if !reachable_exact(&tree, sel, index)
+                && !reachable(&tree, sel, index)
                 && let Some(k) = partial_at
             {
-                while back <= scrolled - k && !reachable_matching(&tree, sel, index) {
+                while back <= scrolled - k && !reachable(&tree, sel, index) {
                     if !may_continue() {
                         return Err(Error::preflight(stopped_searching(scrolled + back)));
                     }
@@ -235,8 +204,7 @@ impl Daemon {
         if scrolled + back > 0 {
             from_cache = false;
             let pace = (TARGET_REST_GAP, TARGET_REST_MAX);
-            tree = target_at_rest_matching(tree, (sel, index), pace, async || self.tree(g, Duration::ZERO).await.ok())
-                .await;
+            tree = target_at_rest(tree, (sel, index), pace, async || self.tree(g, Duration::ZERO).await.ok()).await;
         }
         let searched = match (scrolled, at_end, back) {
             (0, ..) => String::new(),
@@ -251,7 +219,7 @@ impl Daemon {
         let partial_only = scroll.is_some()
             && sel.mode == elements::MatchMode::Auto
             && !text.is_empty()
-            && !reachable_exact_matching(&tree, sel, index);
+            && !reachable_exact(&tree, sel, index);
         // 点之前刚读的树就是操作前的界面（比操作开始前记下的更新）
         g.cache.before_action = Some(std::mem::take(&mut g.cache.seen));
         let matches = elements::find_matching(&tree.elements, sel);

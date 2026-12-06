@@ -383,7 +383,7 @@ impl Daemon {
                     view_at = Instant::now();
                 }
                 let tree = w.tree_with_view(view).await?;
-                let why = match wait_match_matching(&tree, sel, &desc, disappeared, t0.elapsed()) {
+                let why = match wait_match(&tree, sel, &desc, disappeared, t0.elapsed()) {
                     Some(result) if !disappeared => return Ok(result),
                     // the lock screen lacks the text too: asked only when it would count as gone
                     Some(result) => match w.check_lock(None, true).await {
@@ -396,7 +396,7 @@ impl Daemon {
                             Waited::Covered
                         }
                     },
-                    None => Waited::after_matching(&tree, sel, disappeared),
+                    None => Waited::after(&tree, sel, disappeared),
                 };
                 if t0.elapsed() >= timeout {
                     return Err(wait_timeout(&desc, !selector.is_empty(), timeout, why));
@@ -422,12 +422,7 @@ pub(super) fn wait_interrupted(text: &str, waited: Duration) -> Error {
     ))
 }
 
-#[cfg(test)]
-pub(super) fn wait_match(tree: &Tree, text: &str, disappeared: bool, elapsed: Duration) -> Option<String> {
-    wait_match_matching(tree, elements::Selector::text(text), text, disappeared, elapsed)
-}
-
-pub(super) fn wait_match_matching(
+pub(super) fn wait_match(
     tree: &Tree,
     sel: elements::Selector<'_>,
     desc: &str,
@@ -457,7 +452,7 @@ pub(super) enum Waited {
     NotAppeared,
     /// Waiting for it to disappear: it was read, still there
     Present,
-    /// Not seen, but the read can't tell it is gone: nothing read, or cut short ([`wait_match_matching`])
+    /// Not seen, but the read can't tell it is gone: nothing read, or cut short ([`wait_match`])
     Unread,
     /// Not seen, but something is over the screen (notification center, control center, a lock screen not known
     /// by its marks), or whether the phone is locked couldn't be found out
@@ -465,13 +460,8 @@ pub(super) enum Waited {
 }
 
 impl Waited {
-    /// A read where the text didn't count as appeared, or as gone ([`wait_match_matching`] gave nothing)
-    #[cfg(test)]
-    pub(super) fn after(tree: &Tree, text: &str, disappeared: bool) -> Self {
-        Self::after_matching(tree, elements::Selector::text(text), disappeared)
-    }
-
-    pub(super) fn after_matching(tree: &Tree, sel: elements::Selector<'_>, disappeared: bool) -> Self {
+    /// A read where the text didn't count as appeared, or as gone ([`wait_match`] gave nothing)
+    pub(super) fn after(tree: &Tree, sel: elements::Selector<'_>, disappeared: bool) -> Self {
         if !disappeared {
             Self::NotAppeared
         } else if elements::find_shown_matching(&tree.elements, sel).is_empty() {
@@ -539,12 +529,14 @@ mod wait_tests {
     fn disappearance_requires_a_readable_complete_screen_without_the_target() {
         let screen = ScreenSize { width: 390.0, height: 844.0 };
         let mut tree = elements::parse_tree(r#"<Button label="Clock" x="0" y="0" width="80" height="40"/>"#, screen);
-        assert!(wait_match(&tree, "Clock", false, Duration::ZERO).is_some());
-        assert!(wait_match(&tree, "Clock", true, Duration::ZERO).is_none());
-        assert!(wait_match(&tree, "Timer", true, Duration::ZERO).is_some());
+        assert!(wait_match(&tree, elements::Selector::text("Clock"), "Clock", false, Duration::ZERO).is_some());
+        assert!(wait_match(&tree, elements::Selector::text("Clock"), "Clock", true, Duration::ZERO).is_none());
+        assert!(wait_match(&tree, elements::Selector::text("Timer"), "Timer", true, Duration::ZERO).is_some());
         tree.incomplete = true;
-        assert!(wait_match(&tree, "Timer", true, Duration::ZERO).is_none());
-        assert!(wait_match(&Tree::default(), "Timer", true, Duration::ZERO).is_none());
+        assert!(wait_match(&tree, elements::Selector::text("Timer"), "Timer", true, Duration::ZERO).is_none());
+        assert!(
+            wait_match(&Tree::default(), elements::Selector::text("Timer"), "Timer", true, Duration::ZERO).is_none()
+        );
     }
 
     /// The timeout says why: still there, not read in full, or not appeared
@@ -552,13 +544,13 @@ mod wait_tests {
     fn a_timeout_tells_present_from_unread() {
         let screen = ScreenSize { width: 390.0, height: 844.0 };
         let mut tree = elements::parse_tree(r#"<Button label="Clock" x="0" y="0" width="80" height="40"/>"#, screen);
-        assert_eq!(Waited::after(&tree, "Clock", true), Waited::Present);
-        assert_eq!(Waited::after(&tree, "Clock", false), Waited::NotAppeared);
+        assert_eq!(Waited::after(&tree, elements::Selector::text("Clock"), true), Waited::Present);
+        assert_eq!(Waited::after(&tree, elements::Selector::text("Clock"), false), Waited::NotAppeared);
         tree.incomplete = true;
-        assert_eq!(Waited::after(&tree, "Timer", true), Waited::Unread);
+        assert_eq!(Waited::after(&tree, elements::Selector::text("Timer"), true), Waited::Unread);
         // read even though cut short: it is still there
-        assert_eq!(Waited::after(&tree, "Clock", true), Waited::Present);
-        assert_eq!(Waited::after(&Tree::default(), "Timer", true), Waited::Unread);
+        assert_eq!(Waited::after(&tree, elements::Selector::text("Clock"), true), Waited::Present);
+        assert_eq!(Waited::after(&Tree::default(), elements::Selector::text("Timer"), true), Waited::Unread);
         let msg = |w| wait_timeout("Clock", false, Duration::from_secs(2), w).to_string();
         let all = [Waited::NotAppeared, Waited::Present, Waited::Unread, Waited::Covered].map(msg);
         assert!(all.iter().collect::<std::collections::HashSet<_>>().len() == 4, "{all:?}");

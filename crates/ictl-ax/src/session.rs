@@ -25,7 +25,7 @@ const HOST_API_VERSION: u64 = 7;
 /// The cached-tree client type Xcode uses
 const CLIENT_TYPE: i64 = 2;
 /// One request's answer takes 5–60 ms over USB
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Request types: the cases of `-[AXPTranslator processTranslatorRequest:]`
 pub mod request {
@@ -100,6 +100,10 @@ pub struct Session<S> {
     /// A request stopped halfway (cancelled, or its write failed): what is on the stream is no longer known (half a
     /// message written, an answer still to come for nobody), so the session counts as closed and is opened again
     abandoned: AtomicBool,
+    /// Request types that previously timed out after being written onto the wire: a subsequent request of the same type
+    /// cannot safely distinguish a late reply (especially an error or unkeyed reply), so reusing the session for that
+    /// type abandons it and forces a clean reconnect.
+    stale_request_types: Mutex<HashSet<i64>>,
     requests: tokio::sync::Mutex<()>,
     next_id: AtomicU32,
     reader: tokio::task::JoinHandle<()>,
@@ -253,6 +257,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             changes,
             closed,
             abandoned: AtomicBool::new(false),
+            stale_request_types: Mutex::default(),
             requests: tokio::sync::Mutex::new(()),
             next_id: AtomicU32::new(4),
             reader,
@@ -349,6 +354,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         *self.closed.borrow() || self.abandoned.load(Ordering::SeqCst)
     }
 
+    fn abandon(&self) {
+        self.abandoned.store(true, Ordering::SeqCst);
+        self.reader.abort();
+    }
+
     /// The last tree the phone pushed
     pub fn latest(&self) -> Option<Arc<PushedAt>> {
         self.pushes.borrow().clone()
@@ -387,33 +397,80 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         object: Option<ObjectRef>,
         params: &[(&str, Param)],
     ) -> Result<Response> {
+        self.request_within(request_type, object, params, REQUEST_TIMEOUT).await
+    }
+
+    /// Like [`Self::request`], bounding lock acquisition, socket send, and reply wait to a single `budget`.
+    pub async fn request_within(
+        &self,
+        request_type: i64,
+        object: Option<ObjectRef>,
+        params: &[(&str, Param)],
+        budget: Duration,
+    ) -> Result<Response> {
+        self.request_matching_within(request_type, object, params, budget, |_| true).await
+    }
+
+    async fn request_matching_within<F>(
+        &self,
+        request_type: i64,
+        object: Option<ObjectRef>,
+        params: &[(&str, Param)],
+        budget: Duration,
+        mut accept: F,
+    ) -> Result<Response>
+    where
+        F: FnMut(&Response) -> bool,
+    {
         if self.is_closed() {
             return Err(AxError::Closed);
         }
-        let _one = self.requests.lock().await;
+        let deadline = tokio::time::Instant::now() + budget;
+        let _one = match tokio::time::timeout_at(deadline, self.requests.lock()).await {
+            Ok(g) => g,
+            Err(_) => return Err(AxError::Timeout("request")),
+        };
+        if self.is_closed() {
+            return Err(AxError::Closed);
+        }
+        if self.stale_request_types.lock().unwrap_or_else(|p| p.into_inner()).contains(&request_type) {
+            // A previous request of this exact type timed out on the wire; late replies (especially errors or unkeyed
+            // responses like `APP_OBJECT` / `FRONTMOST_APP`) cannot be safely distinguished, so force a clean session.
+            self.abandon();
+            return Err(AxError::Closed);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(AxError::Timeout("request"));
+        }
         let (mut rx, flight) = self.start()?;
         let mut closed = self.closed.clone();
         let r = async {
             let body = archive::encode_data(&archive::encode_request(request_type, 0, object, params, CLIENT_TYPE));
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let msg = dtx::invocation(id, "processDataFromHost:", vec![body], false);
-            match tokio::time::timeout(WRITE_TIMEOUT, async { send(&mut *self.writer.lock().await, &msg).await }).await
+            let per_write = tokio::time::Instant::now() + WRITE_TIMEOUT;
+            let write_deadline = per_write.min(deadline);
+            match tokio::time::timeout_at(write_deadline, async { send(&mut *self.writer.lock().await, &msg).await })
+                .await
             {
                 Ok(r) => r?,
+                Err(_) if deadline <= per_write => return Err(AxError::Timeout("request")),
                 Err(_) => return Err(write_stalled()),
             }
-            let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
             loop {
                 let r = tokio::select! {
                     r = tokio::time::timeout_at(deadline, rx.recv()) => match r {
                         Ok(Some(r)) => r,
                         Ok(None) => return Err(AxError::Closed),
-                        Err(_) => return Ok(Err(AxError::Timeout("request"))),
+                        Err(_) => {
+                            self.stale_request_types.lock().unwrap_or_else(|p| p.into_inner()).insert(request_type);
+                            return Ok(Err(AxError::Timeout("request")));
+                        }
                     },
                     _ = closed.wait_for(|c| *c) => return Err(AxError::Closed),
                 };
                 let same_object = object.is_none_or(|o| r.object.is_none_or(|a| (a.pid, a.id) == (o.pid, o.id)));
-                if r.request_type == request_type && same_object {
+                if r.request_type == request_type && same_object && accept(&r) {
                     return Ok(Ok(r));
                 }
                 tracing::debug!("remoteAXService: passed over a late answer to request type {}", r.request_type);
@@ -450,6 +507,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             return Ok(out);
         }
         let _one = self.requests.lock().await;
+        if self.is_closed() {
+            return Err(AxError::Closed);
+        }
+        if self.stale_request_types.lock().unwrap_or_else(|p| p.into_inner()).contains(&request::ATTRIBUTES) {
+            self.abandon();
+            return Err(AxError::Closed);
+        }
         let (mut rx, flight) = self.start()?;
         let mut closed = self.closed.clone();
         let r = async {
@@ -482,7 +546,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                     r = tokio::time::timeout_at(deadline, rx.recv()) => match r {
                         Ok(Some(r)) => r,
                         Ok(None) => return Err(AxError::Closed),
-                        Err(_) => return Ok(Err(AxError::Timeout("attributes"))),
+                        Err(_) => {
+                            self.stale_request_types
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(request::ATTRIBUTES);
+                            return Ok(Err(AxError::Timeout("attributes")));
+                        }
                     },
                     _ = closed.wait_for(|c| *c) => return Err(AxError::Closed),
                 };
@@ -508,14 +578,43 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
 
     /// The frontmost application's element
     pub async fn frontmost_app(&self) -> Result<ObjectRef> {
-        let r = self.request(request::FRONTMOST_APP, None, &[]).await?;
+        self.frontmost_app_within(REQUEST_TIMEOUT).await
+    }
+
+    /// Like [`Self::frontmost_app`], bounded to `budget.min(REQUEST_TIMEOUT)`.
+    pub async fn frontmost_app_within(&self, budget: Duration) -> Result<ObjectRef> {
+        let r = self.request_within(request::FRONTMOST_APP, None, &[], budget.min(REQUEST_TIMEOUT)).await?;
         tree::object_ref(&r.result).ok_or_else(|| AxError::Protocol("no frontmost app".into()))
     }
 
     /// The application element of process `pid`, in front or not
     pub async fn app_object(&self, pid: i64) -> Result<ObjectRef> {
-        let r = self.request(request::APP_OBJECT, None, &[("pid", Param::Int(pid))]).await?;
-        tree::object_ref(&r.result).ok_or_else(|| AxError::Protocol(format!("no application element for pid {pid}")))
+        self.app_object_within(pid, REQUEST_TIMEOUT).await
+    }
+
+    /// Like [`Self::app_object`], bounded to `budget.min(REQUEST_TIMEOUT)`.
+    pub async fn app_object_within(&self, pid: i64, budget: Duration) -> Result<ObjectRef> {
+        let r = self
+            .request_matching_within(
+                request::APP_OBJECT,
+                None,
+                &[("pid", Param::Int(pid))],
+                budget.min(REQUEST_TIMEOUT),
+                // Sessions with a prior timed-out `APP_OBJECT` are already abandoned by `request_matching_within`, so
+                // an untainted session safely accepts explicit empty/error answers while still skipping stray objects
+                // belonging to another PID.
+                |r| r.error != 0 || tree::object_ref(&r.result).is_none_or(|o| o.pid == pid),
+            )
+            .await
+            .map_err(|e| match e {
+                AxError::Protocol(msg) => AxError::Protocol(format!("no application element for pid {pid} ({msg})")),
+                other => other,
+            })?;
+        match tree::object_ref(&r.result) {
+            Some(o) if o.pid == pid => Ok(o),
+            Some(o) => Err(AxError::Protocol(format!("application element pid mismatch: wanted {pid}, got {}", o.pid))),
+            None => Err(AxError::Protocol(format!("no application element for pid {pid}"))),
+        }
     }
 
     /// The attributes [`attr::WALK`] of one element
@@ -567,155 +666,271 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         if limit == 0 {
             return Ok((Vec::new(), Some(WalkCutoff::ElementLimit)));
         }
-        let deadline = Instant::now() + budget;
+        let deadline = tokio::time::Instant::now() + budget;
+        let _one = match tokio::time::timeout_at(deadline, self.requests.lock()).await {
+            Ok(g) => g,
+            Err(_) => return Ok((Vec::new(), Some(WalkCutoff::Timeout))),
+        };
+        if self.is_closed() {
+            return Err(AxError::Closed);
+        }
+        if self.stale_request_types.lock().unwrap_or_else(|p| p.into_inner()).contains(&request::ATTRIBUTES) {
+            self.abandon();
+            return Err(AxError::Closed);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok((Vec::new(), Some(WalkCutoff::Timeout)));
+        }
+
         let mut parsed: HashMap<(i64, u64), (Element, Vec<ObjectRef>)> = HashMap::new();
         let mut seen = HashSet::from([(root.pid, root.id)]);
         let mut frontier: VecDeque<(ObjectRef, usize, Option<ObjectRef>)> = VecDeque::from([(root, 0, None)]);
         let mut missing: Vec<(ObjectRef, ObjectRef)> = Vec::new();
         let mut cutoff = None;
+        // Set whenever we stop early with in-flight requests or an interrupted write on the wire, so dropping
+        // `InFlight` without `done()` marks this session closed and prevents late replies from polluting the next read.
+        let mut leave_abandoned = false;
 
-        {
-            let _one = self.requests.lock().await;
-            let (mut rx, flight) = self.start()?;
-            let mut closed = self.closed.clone();
-            let params = [("attributes", Param::Ints(walk_attrs.to_vec()))];
-            let mut pending: PendingMap<(usize, Option<ObjectRef>)> = PendingMap::new();
-            let mut write_buf = Vec::new();
-            let mut stop_dispatch = false;
+        let (mut rx, flight) = self.start()?;
+        let mut closed = self.closed.clone();
+        let params = [("attributes", Param::Ints(walk_attrs.to_vec()))];
+        let mut pending: PendingMap<(usize, Option<ObjectRef>)> = PendingMap::new();
+        let mut write_buf = Vec::new();
+        let mut stop_dispatch = false;
 
-            let walk_res: Result<Result<()>> = async {
-                loop {
-                    if !stop_dispatch && !frontier.is_empty() {
-                        if parsed.len() >= limit {
-                            cutoff = Some(WalkCutoff::ElementLimit);
-                            stop_dispatch = true;
-                        } else if Instant::now() >= deadline {
-                            cutoff = Some(WalkCutoff::Timeout);
-                            stop_dispatch = true;
+        let walk_res: Result<Result<()>> = async {
+            loop {
+                if tokio::time::Instant::now() >= deadline {
+                    if !pending.is_empty() || !frontier.is_empty() {
+                        cutoff.get_or_insert(WalkCutoff::Timeout);
+                        if !pending.is_empty() {
+                            leave_abandoned = true;
+                        }
+                    }
+                    break;
+                }
+
+                if !stop_dispatch && !frontier.is_empty() {
+                    if parsed.len() >= limit {
+                        cutoff = Some(WalkCutoff::ElementLimit);
+                        stop_dispatch = true;
+                    } else {
+                        let avail_window = BATCH.saturating_sub(pending.len());
+                        let avail_limit = limit.saturating_sub(parsed.len() + pending.len());
+                        let to_send = frontier.len().min(avail_window).min(avail_limit);
+                        if to_send > 0 {
+                            write_buf.clear();
+                            for _ in 0..to_send {
+                                let Some((o, depth, parent)) = frontier.pop_front() else { break };
+                                let req =
+                                    archive::encode_request(request::ATTRIBUTES, 0, Some(o), &params, CLIENT_TYPE);
+                                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                                write_buf.extend_from_slice(&dtx::invocation(
+                                    id,
+                                    "processDataFromHost:",
+                                    vec![archive::encode_data(&req)],
+                                    false,
+                                ));
+                                pending.insert(o, (depth, parent));
+                            }
+                            let now = tokio::time::Instant::now();
+                            let write_wait = WRITE_TIMEOUT + Duration::from_millis(5) * to_send as u32;
+                            let per_write_deadline = now + write_wait;
+                            let write_deadline = per_write_deadline.min(deadline);
+                            match tokio::time::timeout_at(write_deadline, async {
+                                send(&mut *self.writer.lock().await, &write_buf).await
+                            })
+                            .await
+                            {
+                                Ok(r) => r?,
+                                Err(_) if deadline <= per_write_deadline => {
+                                    cutoff.get_or_insert(WalkCutoff::Timeout);
+                                    leave_abandoned = true;
+                                    break;
+                                }
+                                Err(_) => return Err(write_stalled()),
+                            }
+                        }
+                    }
+                }
+
+                if pending.is_empty() {
+                    break;
+                }
+
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    cutoff.get_or_insert(WalkCutoff::Timeout);
+                    leave_abandoned = true;
+                    break;
+                }
+                let recv_wait = REQUEST_TIMEOUT + Duration::from_millis(20) * pending.len() as u32;
+                let per_batch_deadline = now + recv_wait;
+                let recv_deadline = per_batch_deadline.min(deadline);
+                let first = tokio::select! {
+                    r = tokio::time::timeout_at(recv_deadline, rx.recv()) => match r {
+                        Ok(Some(r)) => r,
+                        Ok(None) => return Err(AxError::Closed),
+                        Err(_) if deadline <= per_batch_deadline => {
+                            cutoff.get_or_insert(WalkCutoff::Timeout);
+                            leave_abandoned = true;
+                            break;
+                        }
+                        Err(_) => return Ok(Err(AxError::Timeout("attributes"))),
+                    },
+                    _ = closed.wait_for(|c| *c) => return Err(AxError::Closed),
+                };
+
+                let mut process = |r: Response| -> bool {
+                    if r.request_type != request::ATTRIBUTES {
+                        return pending.is_empty();
+                    }
+                    let Some(entry) = pending.take(r.object) else { return pending.is_empty() };
+                    let (o, (depth, parent)) = (entry.object, entry.meta);
+                    if r.error != 0 {
+                        if let Some(parent) = parent {
+                            missing.push((parent, o));
                         } else {
-                            let avail_window = BATCH.saturating_sub(pending.len());
-                            let avail_limit = limit.saturating_sub(parsed.len() + pending.len());
-                            let to_send = frontier.len().min(avail_window).min(avail_limit);
-                            if to_send > 0 {
-                                write_buf.clear();
-                                for _ in 0..to_send {
-                                    let Some((o, depth, parent)) = frontier.pop_front() else { break };
-                                    let req =
-                                        archive::encode_request(request::ATTRIBUTES, 0, Some(o), &params, CLIENT_TYPE);
-                                    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                                    write_buf.extend_from_slice(&dtx::invocation(
-                                        id,
-                                        "processDataFromHost:",
-                                        vec![archive::encode_data(&req)],
-                                        false,
-                                    ));
-                                    pending.insert(o, (depth, parent));
-                                }
-                                let write_wait = WRITE_TIMEOUT + Duration::from_millis(5) * to_send as u32;
-                                match tokio::time::timeout(write_wait, async {
-                                    send(&mut *self.writer.lock().await, &write_buf).await
-                                })
-                                .await
-                                {
-                                    Ok(r) => r?,
-                                    Err(_) => return Err(write_stalled()),
+                            cutoff.get_or_insert(WalkCutoff::Unreadable);
+                        }
+                        return pending.is_empty();
+                    }
+                    let (e, kids) = tree::element(Some(o), &r.result, None, depth);
+                    let pruned = depth > 0 && e.traits & prune != 0;
+                    if !pruned {
+                        if depth >= 40 {
+                            if !kids.is_empty() {
+                                cutoff.get_or_insert(WalkCutoff::DepthLimit);
+                            }
+                        } else {
+                            for k in &kids {
+                                if seen.insert((k.pid, k.id)) {
+                                    frontier.push_back((*k, depth + 1, Some(o)));
                                 }
                             }
                         }
                     }
+                    parsed.insert((o.pid, o.id), (e, kids));
+                    pending.is_empty()
+                };
 
-                    if pending.is_empty() {
-                        break;
-                    }
-
-                    let recv_wait = REQUEST_TIMEOUT + Duration::from_millis(20) * pending.len() as u32;
-                    let recv_deadline = tokio::time::Instant::now() + recv_wait;
-                    let first = tokio::select! {
-                        r = tokio::time::timeout_at(recv_deadline, rx.recv()) => match r {
-                            Ok(Some(r)) => r,
-                            Ok(None) => return Err(AxError::Closed),
-                            Err(_) => return Ok(Err(AxError::Timeout("attributes"))),
-                        },
-                        _ = closed.wait_for(|c| *c) => return Err(AxError::Closed),
-                    };
-
-                    let mut process = |r: Response| -> bool {
-                        if r.request_type != request::ATTRIBUTES {
-                            return pending.is_empty();
-                        }
-                        let Some(entry) = pending.take(r.object) else { return pending.is_empty() };
-                        let (o, (depth, parent)) = (entry.object, entry.meta);
-                        if r.error != 0 {
-                            if let Some(parent) = parent {
-                                missing.push((parent, o));
-                            } else {
-                                cutoff.get_or_insert(WalkCutoff::Unreadable);
-                            }
-                            return pending.is_empty();
-                        }
-                        let (e, kids) = tree::element(Some(o), &r.result, None, depth);
-                        let pruned = depth > 0 && e.traits & prune != 0;
-                        if !pruned {
-                            if depth >= 40 {
-                                if !kids.is_empty() {
-                                    cutoff.get_or_insert(WalkCutoff::DepthLimit);
-                                }
-                            } else {
-                                for k in &kids {
-                                    if seen.insert((k.pid, k.id)) {
-                                        frontier.push_back((*k, depth + 1, Some(o)));
-                                    }
-                                }
-                            }
-                        }
-                        parsed.insert((o.pid, o.id), (e, kids));
-                        pending.is_empty()
-                    };
-
-                    let mut done = process(first);
-                    // Drain any already-received replies so newly discovered children flush together
-                    while !done {
-                        match rx.try_recv() {
-                            Ok(r) => done = process(r),
-                            Err(_) => break,
-                        }
+                let mut done = process(first);
+                // Drain any already-received replies so newly discovered children flush together
+                while !done {
+                    match rx.try_recv() {
+                        Ok(r) => done = process(r),
+                        Err(_) => break,
                     }
                 }
-                Ok(Ok(()))
             }
-            .await;
 
-            match walk_res {
-                Ok(Ok(())) => flight.done(),
-                Ok(Err(e)) => {
-                    flight.done();
-                    return Err(e);
-                }
-                Err(e) => return Err(e),
-            }
-        }
-
-        // An attribute error alone cannot distinguish a removed child from an unreadable live one.
-        // Re-read each affected parent once, only when the rest of the walk completed within budget.
-        if cutoff.is_none() && !missing.is_empty() {
-            if Instant::now() < deadline {
-                let parents: HashSet<_> = missing.iter().map(|(parent, _)| *parent).collect();
-                let parents: Vec<_> = parents.into_iter().collect();
-                let fresh = self.attributes_of_attrs(&parents, walk_attrs).await?;
-                let all_gone = missing.iter().all(|(parent, child)| {
-                    fresh.get(parent).is_some_and(|a| {
-                        let (_, kids) = tree::element(Some(*parent), a, None, 0);
-                        !kids.contains(child) && kids.iter().all(|k| seen.contains(&(k.pid, k.id)))
+            // An attribute error alone cannot distinguish a removed child from an unreadable live one.
+            // Re-read each affected parent once under the SAME lock and unified deadline.
+            if cutoff.is_none() && !missing.is_empty() {
+                if tokio::time::Instant::now() >= deadline {
+                    cutoff = Some(WalkCutoff::Timeout);
+                } else {
+                    let mut recheck_pending: PendingMap<()> = PendingMap::new();
+                    write_buf.clear();
+                    for &(parent, _) in &missing {
+                        if recheck_pending.contains(parent) {
+                            continue;
+                        }
+                        let req = archive::encode_request(request::ATTRIBUTES, 0, Some(parent), &params, CLIENT_TYPE);
+                        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                        write_buf.extend_from_slice(&dtx::invocation(
+                            id,
+                            "processDataFromHost:",
+                            vec![archive::encode_data(&req)],
+                            false,
+                        ));
+                        recheck_pending.insert(parent, ());
+                    }
+                    let count = recheck_pending.len() as u32;
+                    let now = tokio::time::Instant::now();
+                    let write_wait = WRITE_TIMEOUT + Duration::from_millis(5) * count;
+                    let per_write_deadline = now + write_wait;
+                    let write_deadline = per_write_deadline.min(deadline);
+                    let wrote = match tokio::time::timeout_at(write_deadline, async {
+                        send(&mut *self.writer.lock().await, &write_buf).await
                     })
-                });
-                if !all_gone {
-                    cutoff = Some(WalkCutoff::Unreadable);
+                    .await
+                    {
+                        Ok(r) => {
+                            r?;
+                            true
+                        }
+                        Err(_) if deadline <= per_write_deadline => {
+                            cutoff = Some(WalkCutoff::Timeout);
+                            leave_abandoned = true;
+                            false
+                        }
+                        Err(_) => return Err(write_stalled()),
+                    };
+                    if wrote {
+                        let mut fresh = HashMap::new();
+                        let per_batch_deadline =
+                            tokio::time::Instant::now() + REQUEST_TIMEOUT + Duration::from_millis(20) * count;
+                        let recv_deadline = per_batch_deadline.min(deadline);
+                        while !recheck_pending.is_empty() {
+                            if tokio::time::Instant::now() >= deadline {
+                                cutoff = Some(WalkCutoff::Timeout);
+                                leave_abandoned = true;
+                                break;
+                            }
+                            let r = tokio::select! {
+                                r = tokio::time::timeout_at(recv_deadline, rx.recv()) => match r {
+                                    Ok(Some(r)) => r,
+                                    Ok(None) => return Err(AxError::Closed),
+                                    Err(_) if deadline <= per_batch_deadline => {
+                                        cutoff = Some(WalkCutoff::Timeout);
+                                        leave_abandoned = true;
+                                        break;
+                                    }
+                                    Err(_) => return Ok(Err(AxError::Timeout("attributes"))),
+                                },
+                                _ = closed.wait_for(|c| *c) => return Err(AxError::Closed),
+                            };
+                            if r.request_type != request::ATTRIBUTES {
+                                continue;
+                            }
+                            let Some(entry) = recheck_pending.take(r.object) else { continue };
+                            if r.error == 0 {
+                                fresh.insert(entry.object, r.result);
+                            }
+                        }
+                        if cutoff.is_none() {
+                            let all_gone = missing.iter().all(|(parent, child)| {
+                                fresh.get(parent).is_some_and(|a| {
+                                    let (_, kids) = tree::element(Some(*parent), a, None, 0);
+                                    !kids.contains(child) && kids.iter().all(|k| seen.contains(&(k.pid, k.id)))
+                                })
+                            });
+                            if !all_gone {
+                                cutoff = Some(WalkCutoff::Unreadable);
+                            }
+                        }
+                    }
                 }
-            } else {
-                cutoff = Some(WalkCutoff::Timeout);
             }
+            Ok(Ok(()))
         }
-        Ok((tree::assemble_parsed(root, parsed), cutoff))
+        .await;
+
+        match walk_res {
+            Ok(Ok(())) => {
+                if !leave_abandoned {
+                    flight.done();
+                }
+                Ok((tree::assemble_parsed(root, parsed), cutoff))
+            }
+            Ok(Err(e)) => {
+                // Single-batch timeout leaves unanswered attributes requests in flight: abandon the session so late
+                // replies cannot collide with a subsequent walk on the same objects.
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// The elements under `root` as [`Self::walk`] reads them, without the root: the `parent` indexes point into the
@@ -751,17 +966,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
 
     /// Tells the phone this client no longer needs accessibility (it then closes the connection)
     pub async fn close(&self) {
+        self.close_within(Duration::from_secs(1)).await;
+    }
+
+    /// Like [`Self::close`], clamping the final notification write to `budget` so callers operating under an absolute
+    /// deadline never stall for a full second when tearing down a slow session.
+    pub async fn close_within(&self, budget: Duration) {
         // half a request may be on the stream: nothing more is written, the connection just goes
-        if self.abandoned.load(Ordering::SeqCst) {
+        if self.abandoned.load(Ordering::SeqCst) || budget.is_zero() {
             self.reader.abort();
             return;
         }
         let no = archive::encode_scalar(Value::Boolean(false));
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let msg = dtx::invocation(id, "clientNeedsAccessibility:", vec![no], false);
-        let _ =
-            tokio::time::timeout(Duration::from_secs(1), async { send(&mut *self.writer.lock().await, &msg).await })
-                .await;
+        let _ = tokio::time::timeout(budget.min(Duration::from_secs(1)), async {
+            send(&mut *self.writer.lock().await, &msg).await
+        })
+        .await;
         self.reader.abort();
     }
 }
@@ -981,5 +1203,419 @@ mod tests {
         .await;
         let (_, cutoff) = unreadable.walk_report(obj(1), 100, Duration::from_secs(2), 0).await.unwrap();
         assert_eq!(cutoff, Some(WalkCutoff::Unreadable));
+    }
+
+    /// A mock phone that delays each reply asynchronously (simulating a slow device whose replies trickle in after
+    /// all requests have already been dispatched).
+    async fn slow_tree_phone<F>(mut handler: F) -> Session<tokio::io::DuplexStream>
+    where
+        F: FnMut(ObjectRef) -> (Duration, Vec<u8>) + Send + 'static,
+    {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 100u32;
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        let Some(Obj::Data(inner)) = f.first_arg() else { continue };
+                        let Ok(req) = archive::decode(&inner) else { continue };
+                        if req.field("requestType").and_then(Obj::as_int) != Some(request::ATTRIBUTES as i128) {
+                            continue;
+                        }
+                        let Some(obj) = req.field("translation").and_then(tree::object_ref) else { continue };
+                        let (delay, resp) = handler(obj);
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        let id = next_id;
+                        next_id += 1;
+                        let msg = dtx::invocation(
+                            id,
+                            "processDataFromRemoteDevice:",
+                            vec![archive::encode_data(&resp)],
+                            false,
+                        );
+                        if send(&mut w, &msg).await.is_err() {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        Session::connect(ours, Duration::from_secs(2)).await.unwrap()
+    }
+
+    /// P2 regression: a 21-node tree whose replies trickle in slower than the walk budget (even after all 20 child
+    /// requests have already been dispatched) must cut off at the budget with `WalkCutoff::Timeout`, return the nodes
+    /// already received, and abandon the session so late replies cannot poison the next read.
+    #[tokio::test]
+    async fn slow_tree_walk_honors_total_budget_and_isolates_late_replies() {
+        let obj = |id| ObjectRef { pid: 77, id, is_app: id == 1 };
+        let children: Vec<ObjectRef> = (2..=21).map(obj).collect();
+        let s = slow_tree_phone(move |o| {
+            if o.id == 1 {
+                (Duration::ZERO, archive::encode_attr_response(o, 0, Some("root"), &children))
+            } else {
+                // 20 children * 25ms = 500ms total (> 180ms budget), yet each reply is well below REQUEST_TIMEOUT.
+                (Duration::from_millis(25), archive::encode_attr_response(o, 0, Some(&format!("c{}", o.id)), &[]))
+            }
+        })
+        .await;
+
+        let budget = Duration::from_millis(180);
+        let t0 = Instant::now();
+        let (els, cutoff) = s.walk_report(obj(1), 400, budget, 0).await.unwrap();
+        let elapsed = t0.elapsed();
+
+        assert_eq!(cutoff, Some(WalkCutoff::Timeout), "must report Timeout once total budget expires");
+        assert!(elapsed < Duration::from_millis(380), "walk overran budget: {elapsed:?}");
+        assert!(!els.is_empty() && els.len() < 21, "should return partial tree read before budget, got {}", els.len());
+        assert!(s.is_closed(), "session with in-flight late replies must be abandoned to prevent poisoning next read");
+        assert!(matches!(s.walk_report(obj(1), 400, budget, 0).await, Err(AxError::Closed)));
+    }
+
+    /// Unified deadline covers lock acquisition and parent re-reads as well.
+    #[tokio::test]
+    async fn walk_budget_bounds_lock_wait_and_parent_reread() {
+        let obj = |id| ObjectRef { pid: 88, id, is_app: id == 1 };
+
+        // 1. Waiting on `self.requests` past the budget returns Timeout without abandoning a healthy session.
+        let s = tree_phone(move |o, _| vec![archive::encode_attr_response(o, 0, Some("root"), &[])]).await;
+        let held = s.requests.lock().await;
+        let t0 = Instant::now();
+        let (els, cutoff) = s.walk_report(obj(1), 400, Duration::from_millis(60), 0).await.unwrap();
+        assert_eq!(cutoff, Some(WalkCutoff::Timeout));
+        assert!(els.is_empty());
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        assert!(!s.is_closed(), "no wire traffic occurred, so the session remains reusable");
+        drop(held);
+        let (els, cutoff) = s.walk_report(obj(1), 400, Duration::from_secs(1), 0).await.unwrap();
+        assert_eq!(cutoff, None);
+        assert_eq!(els.len(), 1);
+
+        // 2. Parent re-read for a missing child shares the same deadline and abandons on expiry.
+        let mut root_hits = 0usize;
+        let slow_reread = slow_tree_phone(move |o| match o.id {
+            1 => {
+                root_hits += 1;
+                if root_hits == 1 {
+                    (Duration::ZERO, archive::encode_attr_response(o, 0, Some("root"), &[obj(2), obj(3)]))
+                } else {
+                    // Slow re-read exceeds remaining budget (well below REQUEST_TIMEOUT).
+                    (Duration::from_millis(300), archive::encode_attr_response(o, 0, Some("root"), &[obj(2)]))
+                }
+            }
+            2 => (Duration::ZERO, archive::encode_attr_response(o, 0, Some("alive"), &[])),
+            _ => (Duration::ZERO, archive::encode_attr_response(o, -25212, None, &[])),
+        })
+        .await;
+        let t0 = Instant::now();
+        let (els, cutoff) = slow_reread.walk_report(obj(1), 400, Duration::from_millis(120), 0).await.unwrap();
+        assert_eq!(cutoff, Some(WalkCutoff::Timeout));
+        assert!(t0.elapsed() < Duration::from_millis(260), "parent re-read overran budget: {:?}", t0.elapsed());
+        assert_eq!(els.len(), 2, "root and alive child preserved");
+        assert!(slow_reread.is_closed(), "in-flight parent re-read abandoned session");
+    }
+
+    /// P2 regression: `frontmost_app_within`, `app_object_within`, and `close_within` strictly honor caller-supplied
+    /// remaining budgets instead of falling back to full `REQUEST_TIMEOUT` (2 s) or `close` (1 s).
+    #[tokio::test]
+    async fn request_within_and_close_within_honor_caller_budget() {
+        let (_keep, rx) = tokio::sync::oneshot::channel();
+        let s = phone(rx).await;
+
+        let t0 = Instant::now();
+        let err = s.frontmost_app_within(Duration::from_millis(120)).await.unwrap_err();
+        assert!(matches!(err, AxError::Timeout(_)), "{err:?}");
+        assert!(t0.elapsed() < Duration::from_millis(350), "frontmost_app_within overran: {:?}", t0.elapsed());
+        assert!(!s.is_closed(), "read timeout after clean write keeps session open");
+
+        let t1 = Instant::now();
+        let err = s.app_object_within(42, Duration::from_millis(120)).await.unwrap_err();
+        assert!(matches!(err, AxError::Timeout(_)), "{err:?}");
+        assert!(t1.elapsed() < Duration::from_millis(350), "app_object_within overran: {:?}", t1.elapsed());
+
+        // Closing with a zero budget aborts immediately without stalling for 1 s.
+        let t2 = Instant::now();
+        s.close_within(Duration::ZERO).await;
+        assert!(t2.elapsed() < Duration::from_millis(100), "close_within(ZERO) stalled: {:?}", t2.elapsed());
+    }
+
+    /// Encodes a synthetic `AXPTranslatorResponse` carrying a single `AXPTranslationObject` as `resultData`.
+    fn encode_app_object_reply(obj: ObjectRef) -> Vec<u8> {
+        use plist::{Dictionary, Uid};
+        let mut cls_obj = Dictionary::new();
+        cls_obj.insert("$classname".into(), Value::String("AXPTranslationObject".into()));
+        cls_obj.insert("$classes".into(), Value::Array(vec![Value::String("AXPTranslationObject".into())]));
+        let mut cls_resp = Dictionary::new();
+        cls_resp.insert("$classname".into(), Value::String("AXPTranslatorResponse".into()));
+        cls_resp.insert("$classes".into(), Value::Array(vec![Value::String("AXPTranslatorResponse".into())]));
+
+        let mut trans = Dictionary::new();
+        trans.insert("$class".into(), Value::Uid(Uid::new(4)));
+        trans.insert("isApplicationElement".into(), Value::Boolean(obj.is_app));
+        trans.insert("objectID".into(), Value::Uid(Uid::new(3)));
+        trans.insert("pid".into(), Value::Integer(obj.pid.into()));
+
+        let mut resp = Dictionary::new();
+        resp.insert("$class".into(), Value::Uid(Uid::new(5)));
+        resp.insert("associatedRequestType".into(), Value::Integer(request::APP_OBJECT.into()));
+        resp.insert("notification".into(), Value::Integer(0i64.into()));
+        resp.insert("error".into(), Value::Integer(0i64.into()));
+        resp.insert("resultData".into(), Value::Uid(Uid::new(2)));
+
+        let mut top = Dictionary::new();
+        top.insert("root".into(), Value::Uid(Uid::new(1)));
+
+        let mut archive = Dictionary::new();
+        archive.insert("$version".into(), Value::Integer(100_000u64.into()));
+        archive.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+        archive.insert("$top".into(), Value::Dictionary(top));
+        archive.insert(
+            "$objects".into(),
+            Value::Array(vec![
+                Value::String("$null".into()),
+                Value::Dictionary(resp),
+                Value::Dictionary(trans),
+                Value::Integer(obj.id.into()),
+                Value::Dictionary(cls_obj),
+                Value::Dictionary(cls_resp),
+            ]),
+        );
+        let mut out = Vec::new();
+        Value::Dictionary(archive).to_writer_binary(&mut out).unwrap();
+        out
+    }
+
+    /// P2 regression: (1) after an `app_object` request times out, reusing the session for another `app_object`
+    /// abandons the session (`Closed`) instead of delivering the late reply from the previous PID; (2) even on a clean
+    /// session, `app_object_within` ignores any stray reply whose `ObjectRef.pid` does not match the requested PID.
+    #[tokio::test]
+    async fn timed_out_app_object_isolates_late_pid_reply_and_validates_target_pid() {
+        // 1. Timeout on PID 11, then reuse for PID 22 while server replies [PID 11, PID 22]: must isolate as Closed.
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 100u32;
+            let mut pending = Vec::new();
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        let Some(Obj::Data(inner)) = f.first_arg() else { continue };
+                        let Ok(req) = archive::decode(&inner) else { continue };
+                        if req.field("requestType").and_then(Obj::as_int) != Some(request::APP_OBJECT as i128) {
+                            continue;
+                        }
+                        let pid =
+                            req.field("parameters").and_then(|p| p.field("pid")).and_then(Obj::as_int).unwrap_or(0)
+                                as i64;
+                        pending.push(pid);
+                        if pending.len() == 2 {
+                            for p in pending.drain(..) {
+                                let body = encode_app_object_reply(ObjectRef { pid: p, id: p as u64, is_app: true });
+                                let msg = dtx::invocation(
+                                    next_id,
+                                    "processDataFromRemoteDevice:",
+                                    vec![archive::encode_data(&body)],
+                                    false,
+                                );
+                                next_id += 1;
+                                if send(&mut w, &msg).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let s = Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        assert!(matches!(s.app_object_within(11, Duration::from_millis(60)).await, Err(AxError::Timeout(_))));
+        let err = s.app_object_within(22, Duration::from_millis(500)).await.unwrap_err();
+        assert!(matches!(err, AxError::Closed), "tainted session must isolate late APP_OBJECT replies: {err:?}");
+        assert!(s.is_closed());
+        server.abort();
+
+        // 2. Clean session where server emits a mismatched PID 11 before PID 22: only PID 22 is accepted.
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let server2 = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 100u32;
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        for p in [11i64, 22] {
+                            let body = encode_app_object_reply(ObjectRef { pid: p, id: p as u64 * 10, is_app: true });
+                            let msg = dtx::invocation(
+                                next_id,
+                                "processDataFromRemoteDevice:",
+                                vec![archive::encode_data(&body)],
+                                false,
+                            );
+                            next_id += 1;
+                            if send(&mut w, &msg).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let s2 = Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        let got = s2.app_object_within(22, Duration::from_secs(1)).await.unwrap();
+        assert_eq!(got, ObjectRef { pid: 22, id: 220, is_app: true });
+        server2.abort();
+    }
+
+    /// P2 regression: on a clean (untainted) session, an explicit empty/null `APP_OBJECT` reply with `error == 0`
+    /// must return `AxError::Protocol` immediately instead of stalling for the full 2 s `REQUEST_TIMEOUT`.
+    #[tokio::test]
+    async fn empty_app_object_reply_returns_protocol_error_immediately() {
+        use plist::{Dictionary, Uid};
+        let encode_null_app_object = || {
+            let mut cls_resp = Dictionary::new();
+            cls_resp.insert("$classname".into(), Value::String("AXPTranslatorResponse".into()));
+            cls_resp.insert("$classes".into(), Value::Array(vec![Value::String("AXPTranslatorResponse".into())]));
+            let mut resp = Dictionary::new();
+            resp.insert("$class".into(), Value::Uid(Uid::new(2)));
+            resp.insert("associatedRequestType".into(), Value::Integer(request::APP_OBJECT.into()));
+            resp.insert("notification".into(), Value::Integer(0i64.into()));
+            resp.insert("error".into(), Value::Integer(0i64.into()));
+            resp.insert("resultData".into(), Value::Uid(Uid::new(0)));
+            let mut top = Dictionary::new();
+            top.insert("root".into(), Value::Uid(Uid::new(1)));
+            let mut archive = Dictionary::new();
+            archive.insert("$version".into(), Value::Integer(100_000u64.into()));
+            archive.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+            archive.insert("$top".into(), Value::Dictionary(top));
+            archive.insert(
+                "$objects".into(),
+                Value::Array(vec![Value::String("$null".into()), Value::Dictionary(resp), Value::Dictionary(cls_resp)]),
+            );
+            let mut out = Vec::new();
+            Value::Dictionary(archive).to_writer_binary(&mut out).unwrap();
+            out
+        };
+
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 100u32;
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        let body = encode_null_app_object();
+                        let msg = dtx::invocation(
+                            next_id,
+                            "processDataFromRemoteDevice:",
+                            vec![archive::encode_data(&body)],
+                            false,
+                        );
+                        next_id += 1;
+                        if send(&mut w, &msg).await.is_err() {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let s = Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        let t0 = Instant::now();
+        let err = s.app_object_within(99, Duration::from_secs(2)).await.unwrap_err();
+        let elapsed = t0.elapsed();
+        assert!(matches!(err, AxError::Protocol(ref m) if m.contains("99")), "expected Protocol error, got {err:?}");
+        assert!(elapsed < Duration::from_millis(300), "empty APP_OBJECT reply stalled for {elapsed:?}");
+        assert!(!s.is_closed(), "clean protocol error must keep session open");
+        server.abort();
+    }
+
+    /// P3 regression: when `APP_OBJECT` for PID 99 returns a non-zero translator error code (e.g. `error = 7`),
+    /// `app_object_within` must preserve both the target PID (`99`) and the original error code (`7`) in the returned
+    /// `AxError::Protocol` message.
+    #[tokio::test]
+    async fn nonzero_app_object_error_includes_target_pid_and_error_code() {
+        use plist::{Dictionary, Uid};
+        let encode_err_app_object = |code: i64| {
+            let mut cls_resp = Dictionary::new();
+            cls_resp.insert("$classname".into(), Value::String("AXPTranslatorResponse".into()));
+            cls_resp.insert("$classes".into(), Value::Array(vec![Value::String("AXPTranslatorResponse".into())]));
+            let mut resp = Dictionary::new();
+            resp.insert("$class".into(), Value::Uid(Uid::new(2)));
+            resp.insert("associatedRequestType".into(), Value::Integer(request::APP_OBJECT.into()));
+            resp.insert("notification".into(), Value::Integer(0i64.into()));
+            resp.insert("error".into(), Value::Integer(code.into()));
+            resp.insert("resultData".into(), Value::Uid(Uid::new(0)));
+            let mut top = Dictionary::new();
+            top.insert("root".into(), Value::Uid(Uid::new(1)));
+            let mut archive = Dictionary::new();
+            archive.insert("$version".into(), Value::Integer(100_000u64.into()));
+            archive.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+            archive.insert("$top".into(), Value::Dictionary(top));
+            archive.insert(
+                "$objects".into(),
+                Value::Array(vec![Value::String("$null".into()), Value::Dictionary(resp), Value::Dictionary(cls_resp)]),
+            );
+            let mut out = Vec::new();
+            Value::Dictionary(archive).to_writer_binary(&mut out).unwrap();
+            out
+        };
+
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 100u32;
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        let body = encode_err_app_object(7);
+                        let msg = dtx::invocation(
+                            next_id,
+                            "processDataFromRemoteDevice:",
+                            vec![archive::encode_data(&body)],
+                            false,
+                        );
+                        next_id += 1;
+                        if send(&mut w, &msg).await.is_err() {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let s = Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        let err = s.app_object_within(99, Duration::from_secs(2)).await.unwrap_err();
+        match err {
+            AxError::Protocol(msg) => {
+                assert!(msg.contains("99"), "error must mention target PID 99: {msg}");
+                assert!(msg.contains("error 7"), "error must preserve original code 7: {msg}");
+            }
+            other => panic!("expected AxError::Protocol, got {other:?}"),
+        }
+        server.abort();
     }
 }

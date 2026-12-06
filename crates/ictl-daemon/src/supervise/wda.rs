@@ -585,6 +585,6 @@ mod tests {
         let moved = crate::adopt::read(&daemon.cfg.adopt_dir(), "TEST").unwrap().unwrap();
         assert_eq!(moved.address(), Some("fd35:a1::1".parse().unwrap()));
         assert!(!moved.loopback);
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&daemon, dir);
     }
 }

@@ -1,4 +1,6 @@
 function applyInfo(v) {
+  const wasOffline = !!S.daemonOffline;
+  S.daemonOffline = null;
   const udid = v.udid || null;
   S.login = v.login || null; S.readOnly = S.login?.role === 'view';
   document.documentElement.toggleAttribute('data-readonly', S.readOnly);
@@ -26,6 +28,8 @@ function applyInfo(v) {
     cancelGestures(!routeChanged); // A previous contact cannot be released through a new connection.
     T.fails = 0;
     S.rtt = null; S.elements = []; S.elState = 'idle';
+    if (typeof SA !== 'undefined') { SA.seq = (SA.seq || 0) + 1; SA.busy = false; }
+    if (S.sysAlert) { S.sysAlert = null; if (typeof renderSysAlert === 'function') renderSysAlert(); }
     highlight(null); marks.replaceChildren(); hoverDot = null;
     if (changed || routeChanged) {
       S.daemon = null; S.dstatus = null; S.apps = []; S.appsState = 'idle'; appNames.map = null; appNames.loading = false;
@@ -33,7 +37,7 @@ function applyInfo(v) {
     }
   }
   const videoUpgraded = !prevVideo && !!S.video && !V.on && !V.off && !(S.deviceVideo && !V.noDevice);
-  const reconnect = feedId && (videoUpgraded || retryNative || (retryHost && !(S.deviceVideo && !V.noDevice)) || changed || routeChanged || S.display?.id !== display?.id);
+  const reconnect = feedId && (wasOffline && S.stream === 'error' || videoUpgraded || retryNative || (retryHost && !(S.deviceVideo && !V.noDevice)) || changed || routeChanged || S.display?.id !== display?.id);
   S.udid = udid; S.display = display;
   S.link = link; S.links = v.links || []; S.handoff = handoff; S.connectionIssue = v.connection_issue || '';
   if (changed) { renderManual(); syncSend(); }
@@ -54,6 +58,10 @@ function signButton(label) {
 }
 /* 没有画面时，按守护进程的状态说清楚卡在哪、怎么办 */
 function stageNote() {
+  if (S.daemonOffline) {
+    const at = typeof S.daemonOffline.lastOkMs === 'number' ? `（${tr('最后成功采样')} ${new Date(S.daemonOffline.lastOkMs).toLocaleTimeString()}）` : '';
+    return `${esc(tr('守护进程连接已断开'))}${esc(at)}<br><span class="stage-err">${esc(S.daemonOffline.error || tr('守护进程未响应'))}</span>`;
+  }
   if (S.handoff) return esc(handoffLabel(S.handoff));
   if (S.connectionIssue) return esc(S.connectionIssue);
   const d = S.daemon, name = d?.device?.name || S.deviceName || tr('设备');
@@ -289,6 +297,10 @@ function startStateEvents() {
   es.addEventListener('tasks', e => {
     if (stateEvents !== es) return;
     const v = parse(e); if (Array.isArray(v) && wantsTasks()) adoptTask(v);
+  });
+  es.addEventListener('offline', e => {
+    if (stateEvents !== es) return;
+    const v = parse(e); if (v) applyDaemonOffline(v);
   });
 }
 /* 标签页在后台时不问（看不见的页面不用跟）；SSE 正常连通时由服务端推送，不再重复轮询 */

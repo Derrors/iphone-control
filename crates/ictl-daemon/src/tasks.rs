@@ -28,9 +28,10 @@ mod task;
 #[cfg(test)]
 mod tests;
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use tokio::sync::{Notify, broadcast, oneshot};
@@ -38,7 +39,10 @@ use tokio::sync::{Notify, broadcast, oneshot};
 use crate::protocol::{Request, Response, TaskEvent, TaskInfo, TouchPhase};
 
 pub use scope::{Check, Target, scope_check};
-use store::{MAX_LOG_BYTES, MAX_LOG_EVENTS, drop_unreadable, first_started, restore};
+use store::{
+    HeaderRead, MAX_LOG_BYTES, MAX_LOG_EVENTS, PendingLine, RestoreResult, TaskWriter, first_started,
+    quarantine_corrupt, restore,
+};
 use task::request_gesture;
 
 /// Task logs kept on disk, and the tasks listed (their events are read from the logs, see `TaskState::on_disk`)
@@ -93,21 +97,36 @@ impl Status {
 
 struct TaskState {
     status: Status,
-    /// The events so far (each paired with its monotonic sequence number), kept here only while they aren't all in the
-    /// task's file ([`Self::on_disk`]). Both disk and in-memory logs are bounded by `max_events` / `max_bytes`, with
-    /// `task` and `done` always allowed through.
+    /// The events so far (each paired with its monotonic sequence number), used only when [`Task::file`] is `None`
+    /// (in-memory tasks with no disk directory). Bounded by `max_events` / `max_bytes`, with `task` and `done` always
+    /// allowed through.
     log: Vec<(u64, TaskEvent)>,
-    /// Every stored event is in [`Task::file`]: read from there asynchronously without holding this mutex. Off without
-    /// a file, and from the first write to it that fails (any prior disk bytes are remembered in
-    /// [`Self::disk_prefix_bytes`] and merged off-thread in [`Task::subscribe`]).
-    on_disk: bool,
-    /// Bytes already written to [`Task::file`] before falling back to in-memory [`Self::log`] on disk write failure.
-    disk_prefix_bytes: u64,
+    /// Strictly ordered queue of accepted events not yet confirmed written to [`Task::file`]. Always pushed at the back
+    /// by [`Task::emit`] and popped strictly from the front by [`Task::writer`] only after `write_all` confirms the
+    /// exact contiguous prefix on disk. On transient OS I/O errors (e.g. `PermissionDenied`, `ENOSPC`), unwritten lines
+    /// remain here in order and are retried on subsequent emits, flushes, or shutdown so history and terminal `done`
+    /// recover once the disk is writable again.
+    unflushed: VecDeque<PendingLine>,
+    /// Exact byte length already confirmed written to [`Task::file`] for the contiguous prefix `1..=flushed_seq`.
+    flushed_bytes: u64,
+    /// When startup recovery observed an unterminated trailing half-line that could not be truncated immediately (e.g.
+    /// the file was temporarily read-only), stores the last valid line-end byte offset so [`Task::writer`] truncates
+    /// the partial tail before appending any recovery events once the file becomes writable again.
+    truncate_to: Option<u64>,
+    /// Highest contiguous sequence number confirmed on disk in [`Task::file`].
+    flushed_seq: u64,
+    /// True while this task is actively queued (or currently being drained) by [`Task::writer`].
+    writer_queued: bool,
+    /// True after a transient OS I/O error left entries in [`Self::unflushed`]; cleared when re-scheduled.
+    writer_retry: bool,
+    /// Set when this task is evicted past [`KEEP`] and its log file is scheduled for removal, preventing any late write
+    /// from recreating the deleted file.
+    evicted: bool,
     /// Highest monotonic sequence number emitted for this task (1-based; 0 before the first event).
     next_seq: u64,
-    /// Number of events persisted to [`Task::file`] (or held in [`Self::log`] when `!on_disk`).
+    /// Number of events accepted for persistence (in [`Task::file`] + [`Self::unflushed`], or [`Self::log`]).
     stored_events: usize,
-    /// Exact byte length written to [`Task::file`] (or cumulative serialized bytes in [`Self::log`] when `!on_disk`).
+    /// Cumulative serialized bytes accepted for persistence.
     stored_bytes: u64,
     /// Whether this task has already logged a one-time warning after hitting the log cap.
     capped: bool,
@@ -163,7 +182,9 @@ pub struct Task {
     /// The process that opened it (holds the lease); only it may name the agent
     opener: Option<u32>,
     file: Option<PathBuf>,
-    st: Mutex<TaskState>,
+    /// Declared before `st` so dropping the last `Task` drains queued appends while `st` is still alive.
+    writer: Option<Arc<TaskWriter>>,
+    st: Arc<Mutex<TaskState>>,
     tx: broadcast::Sender<(u64, TaskEvent)>,
     /// Wakes requests held for the task when its status changes
     changed: Notify,
@@ -200,7 +221,14 @@ pub enum Admission {
 
 pub struct Tasks {
     dir: Option<PathBuf>,
+    writer: Option<Arc<TaskWriter>>,
     list: Mutex<Vec<Arc<Task>>>,
+}
+
+impl Drop for Tasks {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 fn now_ms() -> u64 {
@@ -281,21 +309,38 @@ fn acts(req: &Request) -> bool {
 }
 
 impl Tasks {
-    /// Loads the task logs in `dir` (None: nothing on disk, for tests); tasks that hadn't ended are interrupted
+    /// Loads the task logs in `dir` (None: nothing on disk, for tests); tasks that hadn't ended are interrupted.
+    ///
+    /// Distinguishes OS I/O errors (such as transient permission or descriptor failures) from confirmed corrupt files:
+    /// unreadable files caused by I/O errors are preserved intact on disk, while confirmed corrupt `.jsonl` files are
+    /// quarantined under `<dir>/corrupt/`.
     pub fn load(dir: Option<PathBuf>) -> Self {
         let mut list = Vec::new();
+        let writer = dir.as_ref().map(|_| Arc::new(TaskWriter::new()));
         if let Some(dir) = &dir {
             let _ = std::fs::create_dir_all(dir);
             let mut files: Vec<(u64, PathBuf)> = Vec::new();
-            for p in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
-                if !p.extension().is_some_and(|x| x == "jsonl") {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let p = entry.path();
+                if !p.extension().is_some_and(|x| x == "jsonl") || entry.file_type().is_ok_and(|t| t.is_dir()) {
                     continue;
                 }
                 match first_started(&p) {
-                    Some(t) => files.push((t, p)),
-                    // its first line was cut short (a power cut while it was written): no task to show, and left
-                    // alone it would never count towards the limit, so never go
-                    None => drop_unreadable(&p),
+                    HeaderRead::Started(t) => files.push((t, p)),
+                    // Confirmed empty, truncated, or malformed header: quarantine out of the active directory.
+                    HeaderRead::Corrupt => quarantine_corrupt(&p),
+                    // OS I/O failure (e.g. EACCES, EMFILE): keep the file intact so restoring permissions or
+                    // resources lets the next load recover its full history and terminal state.
+                    HeaderRead::Io(err) => {
+                        tracing::warn!(
+                            "{}",
+                            ictl_l10n::log_trf!(
+                                "读取任务日志失败，保留原文件（{}）：{err}",
+                                "Reading a task log failed; keeping the file intact ({}): {err}",
+                                p.display()
+                            )
+                        );
+                    }
                 }
             }
             files.sort();
@@ -304,13 +349,42 @@ impl Tasks {
                 let _ = std::fs::remove_file(p);
             }
             for (_, p) in files {
-                match restore(&p) {
-                    Some(t) => list.push(Arc::new(t)),
-                    None => drop_unreadable(&p),
+                match restore(&p, writer.clone()) {
+                    RestoreResult::Restored(t) => list.push(Arc::from(t)),
+                    RestoreResult::Corrupt => quarantine_corrupt(&p),
+                    RestoreResult::Io(err) => {
+                        tracing::warn!(
+                            "{}",
+                            ictl_l10n::log_trf!(
+                                "恢复任务日志失败，保留原文件（{}）：{err}",
+                                "Restoring a task log failed; keeping the file intact ({}): {err}",
+                                p.display()
+                            )
+                        );
+                    }
                 }
             }
+            if let Some(w) = &writer {
+                // Ensure any `interrupted` terminal records appended during recovery are durable before returning.
+                w.flush(Duration::from_secs(5));
+            }
         }
-        Self { dir, list: Mutex::new(list) }
+        Self { dir, writer, list: Mutex::new(list) }
+    }
+
+    /// Waits (up to 5 s) for all queued background task-log writes and deletions to finish without closing the writer.
+    pub fn flush(&self) {
+        if let Some(w) = &self.writer {
+            w.flush(Duration::from_secs(5));
+        }
+    }
+
+    /// Closes the background task-log writer and waits for queued/deferred writes to drain within a single shared
+    /// shutdown deadline so a wedged filesystem cannot stall daemon exit or wait twice across `shutdown()` + `Drop`.
+    pub fn shutdown(&self) {
+        if let Some(w) = &self.writer {
+            w.shutdown();
+        }
     }
 
     fn list(&self) -> std::sync::MutexGuard<'_, Vec<Arc<Task>>> {
@@ -367,9 +441,9 @@ impl Tasks {
         }
         let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
         let file = self.dir.as_ref().map(|d| d.join(format!("{id}.jsonl")));
-        let on_disk = file.is_some();
         let task = Arc::new(Task {
             file,
+            writer: self.writer.clone(),
             id,
             token: uuid::Uuid::new_v4().simple().to_string(),
             title: title.chars().take(4000).collect(),
@@ -378,11 +452,16 @@ impl Tasks {
             opener,
             // after every task before it, even within the same millisecond: logs are ordered by it on the next start
             started: now_ms().max(list.iter().map(|t| t.started + 1).max().unwrap_or(0)),
-            st: Mutex::new(TaskState {
+            st: Arc::new(Mutex::new(TaskState {
                 status: Status::Running,
                 log: Vec::new(),
-                on_disk,
-                disk_prefix_bytes: 0,
+                unflushed: VecDeque::new(),
+                flushed_bytes: 0,
+                truncate_to: None,
+                flushed_seq: 0,
+                writer_queued: false,
+                writer_retry: false,
+                evicted: false,
                 next_seq: 0,
                 stored_events: 0,
                 stored_bytes: 0,
@@ -403,7 +482,7 @@ impl Tasks {
                 agent_below_opener: false,
                 said: Vec::new(),
                 last_note: 0,
-            }),
+            })),
             tx: broadcast::channel(4096).0,
             changed: Notify::new(),
         });
@@ -414,8 +493,13 @@ impl Tasks {
         }
         if list.len() >= KEEP {
             let old = list.remove(0);
+            old.evict();
             if let Some(f) = &old.file {
-                let _ = std::fs::remove_file(f);
+                if let Some(w) = &self.writer {
+                    w.enqueue_remove(f.clone());
+                } else {
+                    let _ = std::fs::remove_file(f);
+                }
             }
         }
         list.push(task.clone());

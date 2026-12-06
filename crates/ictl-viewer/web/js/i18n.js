@@ -43,6 +43,12 @@ Object.assign(EN, {
   '已发给 AI，它下一步时会看到': 'Sent; the AI sees it at its next step', '没发出去：': 'Not sent: ',
   '一条最多 2000 个字': 'At most 2000 characters', '还在连接这个任务，稍等一下再发': 'Still connecting to this task; send in a moment'
 });
+Object.assign(EN, {
+  '守护进程未响应': 'Daemon not responding',
+  '服务断开': 'Daemon offline',
+  '守护进程连接已断开': 'Disconnected from daemon',
+  '最后成功采样': 'Last successful sample'
+});
 function tr(zh) { return LANG === 'en' ? (EN[zh] ?? zh) : zh; }
 /* 静态标记里的文字和提示（aria-label、title、placeholder、alt）开始时译一次 */
 (function translateStatic() {
@@ -72,7 +78,7 @@ language.addEventListener('change', () => {
  * 画面与手动操作，都经守护进程，和 MCP 工具一样排队、自动解锁、只作用于这个页面跟着的设备：
  *   GET  /stream                  → WebDriverAgent 的 MJPEG 画面
  *   GET  /api/info                → { width, height, udid, device, warning?, tasks? }  // ?tasks=1 时带上任务列表（同 GET /api/agent/tasks 的 tasks）
- *   GET  /api/events              SSE：info | daemon | status | tasks（有订阅者时按需采样并仅在变化时推送）
+ *   GET  /api/events              SSE：info | daemon | status | tasks | offline（有订阅者时按需采样并仅在变化时推送）
  *   POST /api/tap | swipe | long_press | type | button | launch_app | terminate_app | open_url | tap_element | wait_for
  *                                 → { ok, message }
  *

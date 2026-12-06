@@ -676,7 +676,7 @@ mod tests {
             assert_eq!(d.gate.admit(None).is_ok(), revoke, "no stream may open between draining and retirement");
             drop(drained);
             assert!(d.gate.check_open().is_ok());
-            std::fs::remove_dir_all(dir).unwrap();
+            crate::core::tests::cleanup_test_daemon(&d, dir);
         }
     }
 
@@ -723,7 +723,7 @@ mod tests {
         assert_eq!(g.conn.device.as_ref().unwrap().link(), Link::Usb);
         assert_ne!(d.endpoint_id(), endpoint);
         assert!(d.gate.check_open().is_ok());
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[tokio::test]
@@ -747,7 +747,7 @@ mod tests {
         });
         d.select_auto(&mut g, "test").await.unwrap();
         assert!(g.conn.missing.is_none() && g.conn.device.is_none() && d.controlled_udid().is_none());
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[tokio::test]
@@ -771,7 +771,7 @@ mod tests {
             }
             assert!(g.conn.device.is_none() && !install.current());
             tokio::time::timeout(std::time::Duration::ZERO, stream.revoked()).await.expect("revoked immediately");
-            std::fs::remove_dir_all(dir).unwrap();
+            crate::core::tests::cleanup_test_daemon(&d, dir);
         }
     }
 
@@ -806,7 +806,7 @@ mod tests {
             drop(pass);
             select.await.unwrap().unwrap();
             assert!(d.inner.lock().await.conn.device.as_ref().unwrap().is_endpoint(&phone_usb));
-            std::fs::remove_dir_all(dir).unwrap();
+            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -849,7 +849,7 @@ mod tests {
             assert!(!free(&d, B));
             assert_eq!(d.identity().selection_generation, 2);
             d.gate.check_open().unwrap();
-            std::fs::remove_dir_all(dir).unwrap();
+            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -871,7 +871,7 @@ mod tests {
             drop(g);
             assert!(free(&d, A), "let go of");
             assert!(d.claim_for.lock().unwrap().is_none());
-            std::fs::remove_dir_all(dir).unwrap();
+            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -893,7 +893,7 @@ mod tests {
             assert!(free(&d, A));
             assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Device(u) if u.udid == B));
             drop(g);
-            std::fs::remove_dir_all(dir).unwrap();
+            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -920,7 +920,7 @@ mod tests {
             drop(g);
             assert!(free(&d, B), "the new lease was let go");
             d.gate.check_open().unwrap();
-            std::fs::remove_dir_all(dir).unwrap();
+            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -947,7 +947,7 @@ mod tests {
             drop(g);
             assert!(free(&d, B));
             assert_eq!(d.identity().selection_generation, 0);
-            std::fs::remove_dir_all(dir).unwrap();
+            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -991,7 +991,7 @@ mod tests {
             assert!(g.conn.lease.is_none(), "let go of");
             drop(g);
             assert!(free(&d, A));
-            std::fs::remove_dir_all(dir).unwrap();
+            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1014,7 +1014,7 @@ mod tests {
             assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Device(_)));
             assert!(g.conn.lease.as_ref().is_some_and(|l| l.is_for(A)));
             drop(g);
-            std::fs::remove_dir_all(dir).unwrap();
+            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1055,7 +1055,7 @@ mod tests {
             let line = with_lang(Lang::En, || d.devices_line(&g)).unwrap();
             assert!(line.contains("select") && !line.contains("controlled by"), "{line}");
             drop(g);
-            std::fs::remove_dir_all(dir).unwrap();
+            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1117,7 +1117,7 @@ mod tests {
             };
             assert_eq!(snap().await.elsewhere.get(B), Some(&Elsewhere::Controlled("ipad".into())));
             drop(theirs);
-            std::fs::remove_dir_all(dir).unwrap();
+            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1147,7 +1147,7 @@ mod tests {
                 .await
                 .expect("commit rollback must notify daemon.wake");
             assert!(d.gate.check_open().is_ok(), "SwitchGuard must reopen gate on rollback");
-            std::fs::remove_dir_all(dir).unwrap();
+            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1188,7 +1188,7 @@ mod tests {
             assert!(s.no_switch && s.no_auto);
             let e = d.select(B, &mut None).await.unwrap_err().to_string();
             assert!(e.contains(&d.cfg.registry.display().to_string()), "refused, saying why: {e}");
-            std::fs::remove_dir_all(dir).unwrap();
+            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1236,7 +1236,7 @@ mod tests {
             assert!(!auto_msg.is_empty());
             let events = d.log.tail(20).join("\n");
             assert!(events.contains("viewer pid 6161"), "{events}");
-            std::fs::remove_dir_all(dir).unwrap();
+            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1282,7 +1282,7 @@ mod tests {
             let err = d.select_from(B, Some("cli"), Some(99), &mut None).await.unwrap_err().to_string();
             assert!(err.contains("ipad"), "{err}");
             assert_eq!(d.inner.lock().await.conn.device.as_ref().unwrap().udid, A);
-            std::fs::remove_dir_all(dir).unwrap();
+            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1322,7 +1322,7 @@ mod tests {
             // Subsequent switch still succeeds cleanly.
             d.select(B, &mut None).await.expect("subsequent switch succeeds after cancelled switch");
             assert_eq!(d.inner.lock().await.conn.device.as_ref().unwrap().udid, B);
-            std::fs::remove_dir_all(dir).unwrap();
+            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1346,7 +1346,7 @@ mod tests {
             let ok = d.select_from(B, Some("cli"), Some(124), &mut None).await.unwrap();
             assert!(ok.contains(B), "{ok}");
             assert!(d.inner.lock().await.conn.lease.as_ref().is_some_and(|l| l.is_for(B)));
-            std::fs::remove_dir_all(dir).unwrap();
+            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1374,7 +1374,7 @@ mod tests {
                 assert_eq!(g.persisted.selected_udid.as_deref(), Some(paired_only));
                 assert!(g.conn.lease.as_ref().is_some_and(|l| l.is_for(paired_only)));
             }
-            std::fs::remove_dir_all(dir).unwrap();
+            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }

@@ -509,7 +509,8 @@ async fn a_task_s_events_are_kept_on_disk_not_in_memory() {
     let mut rx = t.subscribe().await.rx;
     t.thought("看一下");
     t.step_done(1, true, 5, "ok", None);
-    assert!(t.lock().log.is_empty() && t.lock().on_disk);
+    ts.flush();
+    assert!(t.lock().log.is_empty() && t.lock().unflushed.is_empty());
     let mut sent = Vec::new();
     while let Ok((_, e)) = rx.try_recv() {
         sent.push(e);
@@ -518,14 +519,18 @@ async fn a_task_s_events_are_kept_on_disk_not_in_memory() {
     assert_eq!(log.first().map(|e| e.event.as_str()), Some("task"));
     assert_eq!(log[1..], sent[..], "what was sent, from the file");
 
-    // the file can't be written any more: from here on in memory, with what came before
+    // the file can't be written any more: unwritten events stay queued in memory alongside the flushed disk prefix
     let file = t.file.clone().unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
     t.end(End::Completed, "好了");
     let (after, ended) = log_of(&t).await;
-    assert!(ended && !t.lock().on_disk);
+    assert!(ended && t.lock().writer_retry && !t.lock().unflushed.is_empty());
     assert_eq!(after[..log.len()], log[..]);
     assert_eq!(after.last().map(|e| e.event.as_str()), Some("done"));
+    drop(t);
+    ts.shutdown();
+    drop(ts);
+    let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -550,6 +555,8 @@ async fn a_log_cut_short_still_ends_with_its_end() {
     assert_eq!(names, ["task", "step", "done"], "{log:?}");
     assert_eq!(log[2].data["outcome"], "interrupted");
     assert!(std::fs::read_to_string(&file).unwrap().ends_with('\n'));
+    ts.shutdown();
+    drop(ts);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -578,6 +585,8 @@ async fn logs_survive_a_restart_and_unfinished_tasks_are_interrupted() {
     let ts = Tasks::load(Some(dir.clone()));
     let (log, _) = log_of(&ts.get(&running.id).unwrap()).await;
     assert_eq!(log.iter().filter(|e| e.event == "done").count(), 1);
+    ts.shutdown();
+    drop(ts);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -719,8 +728,12 @@ fn the_scope_survives_a_restart() {
     let ts = Tasks::load(Some(dir.clone()));
     let t = ts.open("改设置", "test", Some(PHONE), scope(&["com.apple.Preferences"]), None).unwrap();
     t.end(End::Completed, "");
+    drop(ts);
     let ts = Tasks::load(Some(dir.clone()));
     assert_eq!(ts.get(&t.id).unwrap().info().apps, scope(&["com.apple.Preferences"]));
+    drop(t);
+    ts.shutdown();
+    drop(ts);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -732,12 +745,16 @@ fn only_the_newest_logs_are_kept() {
     for _ in 0..KEEP + 3 {
         open(&ts).end(End::Completed, "");
     }
+    ts.flush();
     assert_eq!(ts.infos().len(), KEEP);
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), KEEP);
+    ts.shutdown();
+    drop(ts);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A log cut short (power cut) is removed instead of lying there forever, outside the limit
+/// Confirmed corrupt logs (empty or truncated first line) are quarantined out of the active directory instead of lying
+/// there forever, while non-log files are untouched.
 #[test]
 fn unreadable_logs_are_removed() {
     let dir = std::env::temp_dir().join(format!("ictl-tasks-bad-{}", std::process::id()));
@@ -751,10 +768,18 @@ fn unreadable_logs_are_removed() {
     drop(ts);
     let ts = Tasks::load(Some(dir.clone()));
     assert_eq!(ts.infos().len(), 1);
-    let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
-    left.sort();
-    assert_eq!(left.len(), 2, "{left:?}");
-    assert!(left.iter().any(|n| n == "notes.txt"), "only task logs are touched");
+    let top_jsonl: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .collect();
+    assert_eq!(top_jsonl.len(), 1, "{top_jsonl:?}");
+    assert!(dir.join("notes.txt").is_file(), "only task logs are touched");
+    assert!(dir.join("corrupt/cut.jsonl").is_file(), "corrupt log quarantined");
+    assert!(dir.join("corrupt/empty.jsonl").is_file(), "empty log quarantined");
+    ts.shutdown();
+    drop(ts);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -791,6 +816,9 @@ async fn task_log_caps_ordinary_events_but_keeps_task_and_done_by_count() {
     assert!(ended);
     assert_eq!(log.last().unwrap().event, "done");
     assert_eq!(log.last().unwrap().data["outcome"], "completed");
+    drop(t);
+    reloaded.shutdown();
+    drop(reloaded);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -818,6 +846,7 @@ async fn task_log_caps_ordinary_events_by_bytes_and_still_writes_done() {
     assert_eq!(t.lock().stored_bytes, before_done_bytes);
     assert_eq!(t.lock().stored_events, before_done_count);
     t.end(End::Completed, "finished");
+    ts.flush();
 
     let file = t.file.clone().unwrap();
     let on_disk_len = std::fs::metadata(&file).unwrap().len();
@@ -831,6 +860,9 @@ async fn task_log_caps_ordinary_events_by_bytes_and_still_writes_done() {
     let reloaded = Tasks::load(Some(dir.clone()));
     let info = reloaded.infos().into_iter().find(|i| i.id == t.id).unwrap();
     assert_eq!(info.state, "completed");
+    drop(t);
+    reloaded.shutdown();
+    drop(reloaded);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -851,6 +883,7 @@ async fn async_subscribe_reads_exact_prefix_without_duplicates_under_concurrent_
     };
     t.step_done(2, true, 1, "second", None);
     t.end(End::Completed, "all done");
+    ts.flush();
 
     let prefix = read_events_prefix(&path, snap_len);
     assert_eq!(prefix.last().unwrap().0, snap_seq, "prefix stops exactly at snap_len");
@@ -865,6 +898,9 @@ async fn async_subscribe_reads_exact_prefix_without_duplicates_under_concurrent_
     let seqs: Vec<u64> = combined.iter().map(|(s, _)| *s).collect();
     assert_eq!(seqs, vec![1, 2, 3, 4], "every event seen once with strictly increasing seq");
     assert_eq!(combined.last().unwrap().1, "done");
+    drop(t);
+    ts.shutdown();
+    drop(ts);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -892,6 +928,9 @@ async fn legacy_log_without_seq_fields_replays_and_restores() {
     let pairs: Vec<(u64, &str)> = sub.events.iter().map(|(s, e)| (*s, e.event.as_str())).collect();
     assert_eq!(pairs, vec![(1, "task"), (2, "step"), (3, "done")]);
     assert_eq!(sub.snap_seq, 3);
+    drop(t);
+    ts.shutdown();
+    drop(ts);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1016,6 +1055,9 @@ async fn a_message_waits_through_a_pause_and_one_never_given_is_logged_undeliver
     let n = notes(&log_of(&t).await.0);
     let last = |id: u64| n.iter().rev().find(|d| d["id"] == id).map(|d| d["status"].clone());
     assert_eq!((last(1), last(2)), (Some(json!("delivered")), Some(json!("undelivered"))));
+    drop(t);
+    ts.shutdown();
+    drop(ts);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1071,6 +1113,572 @@ async fn a_question_after_a_message_is_not_asked() {
     assert!(matches!(&r, Response::Error { message, .. } if message.contains("数量改成 2")), "{r:?}");
     t.finish(true, "done");
     assert_eq!(t.info().state, "completed", "the out-of-date question wasn't a rejection");
+}
+
+/// Revoking read permission on an intact task log (while keeping parent dir writable) must NOT delete or quarantine
+/// the log on startup recovery; once read permissions are restored, the full history and terminal state reload intact.
+#[tokio::test]
+async fn io_error_preserves_intact_task_log_until_permissions_are_restored() {
+    use std::os::unix::fs::PermissionsExt;
+    if crate::protocol::running_as_root() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ictl-tasks-eperm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ts = Tasks::load(Some(dir.clone()));
+    let t = open(&ts);
+    t.thought("核对历史");
+    t.step_done(1, true, 12, "ok", None);
+    t.end(End::Completed, "做完了");
+    let expected = log_of(&t).await.0;
+    let file = t.file.clone().unwrap();
+    let id = t.id.clone();
+    drop(ts);
+
+    // Readable log reloads normally.
+    let ok_load = Tasks::load(Some(dir.clone()));
+    assert_eq!(ok_load.infos().len(), 1);
+    assert_eq!(ok_load.get(&id).unwrap().info().state, "completed");
+    drop(ok_load);
+
+    // Strip read permission while keeping parent directory writable (reproduces P1 deletion bug).
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let blocked = Tasks::load(Some(dir.clone()));
+    assert_eq!(blocked.infos().len(), 0);
+    assert!(file.exists(), "intact log must not be deleted or moved on an OS I/O error");
+    assert!(!dir.join("corrupt").exists(), "I/O failure must not trigger quarantine");
+    drop(blocked);
+
+    // Restore read permission: full history and terminal outcome reload cleanly.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let recovered = Tasks::load(Some(dir.clone()));
+    assert_eq!(recovered.infos().len(), 1);
+    let rec = recovered.get(&id).unwrap();
+    assert_eq!(rec.info().state, "completed");
+    let (reloaded_log, ended) = log_of(&rec).await;
+    assert!(ended);
+    assert_eq!(reloaded_log, expected);
+    drop(rec);
+    recovered.shutdown();
+    drop(recovered);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Burst writes under slow-disk backpressure must keep foreground emits non-blocking, preserve every single event
+/// (including steps emitted during saturation AND new steps emitted after the queue drains) in strict sequence order,
+/// and recover the exact same sequence numbers across a restart.
+#[tokio::test]
+async fn async_writer_preserves_full_history_across_transient_saturation_and_post_drain_steps() {
+    let dir = std::env::temp_dir().join(format!("ictl-tasks-slowdisk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ts = Tasks::load(Some(dir.clone()));
+    ts.writer.as_ref().unwrap().set_test_delay(Duration::from_millis(20));
+
+    let t = open(&ts);
+    let start = Instant::now();
+    for i in 1..=1100 {
+        t.step_done(i, true, 1, &format!("step-{i}"), None);
+    }
+    let emit_elapsed = start.elapsed();
+    // 1100 emits must never block on synchronous per-event disk I/O.
+    assert!(emit_elapsed < Duration::from_millis(250), "foreground emits blocked for {emit_elapsed:?}");
+
+    // Wait for the burst to drain completely, then emit another step after recovery.
+    ts.flush();
+    t.step_done(1101, true, 1, "post-drain-step", None);
+    t.end(End::Completed, "finished after transient saturation");
+
+    // Live subscription sees all 1103 events (task + 1101 steps + done) in strict sequence order.
+    let sub = t.subscribe().await;
+    assert!(sub.ended);
+    let live_seqs: Vec<u64> = sub.events.iter().map(|(s, _)| *s).collect();
+    assert_eq!(live_seqs.len(), 1103, "task + 1101 steps + done");
+    assert_eq!(live_seqs, (1..=1103).collect::<Vec<u64>>());
+    assert_eq!(sub.events.first().unwrap().1.event, "task");
+    assert_eq!(sub.events.last().unwrap().1.event, "done");
+
+    // Restart recovery must replay every single event and sequence number — including the post-drain step — intact.
+    let id = t.id.clone();
+    drop(t);
+    drop(ts);
+    let reloaded = Tasks::load(Some(dir.clone()));
+    let rec = reloaded.get(&id).unwrap();
+    assert_eq!(rec.info().state, "completed");
+    let rec_sub = rec.subscribe().await;
+    assert!(rec_sub.ended);
+    let disk_seqs: Vec<u64> = rec_sub.events.iter().map(|(s, _)| *s).collect();
+    assert_eq!(disk_seqs, live_seqs, "restarted history must match every live event sequence number");
+    assert_eq!(rec_sub.events.len(), 1103);
+    assert_eq!(rec_sub.events[1101].1.data["result"], "post-drain-step");
+    assert_eq!(rec_sub.events.last().unwrap().1.event, "done");
+    assert_eq!(rec_sub.events.last().unwrap().1.data["outcome"], "completed");
+    drop(rec);
+    drop(reloaded);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// P1 regression: subscribing to an older task's history (which submits a flush barrier) while a new task bursts >1024
+/// events under slow-disk backpressure must never write the new task's later steps or `done` ahead of its `task`
+/// header, nor trigger quarantine on restart.
+#[tokio::test]
+async fn subscribing_old_task_never_reorders_or_quarantines_new_task_burst() {
+    let dir = std::env::temp_dir().join(format!("ictl-tasks-flush-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ts = Tasks::load(Some(dir.clone()));
+    ts.writer.as_ref().unwrap().set_test_delay(Duration::from_millis(25));
+
+    let old = open(&ts);
+    old.step_done(1, true, 1, "old-step", None);
+    old.end(End::Completed, "old done");
+
+    let new_id;
+    let new_file;
+    {
+        // Concurrently subscribe to the older task (enqueuing a flush barrier) right before a new task bursts 1102 events.
+        let old_sub_fut = old.subscribe();
+        tokio::pin!(old_sub_fut);
+        // Poll once so `flush_async` is registered on the writer queue ahead of the new task.
+        let mut sub_done = false;
+        tokio::select! {
+            biased;
+            _ = &mut old_sub_fut => { sub_done = true; }
+            _ = tokio::task::yield_now() => {}
+        }
+
+        let new_task = open(&ts);
+        new_id = new_task.id.clone();
+        new_file = new_task.file.clone().unwrap();
+        for i in 1..=1100 {
+            new_task.step_done(i, true, 1, &format!("new-step-{i}"), None);
+        }
+        new_task.end(End::Completed, "new done");
+        if !sub_done {
+            let old_sub = old_sub_fut.await;
+            assert!(old_sub.ended);
+        }
+    }
+
+    drop(old);
+    drop(ts);
+
+    // Inspect raw JSONL on disk: line 1 must be seq 1 (`task`), last line must be seq 1102 (`done`), strictly ordered.
+    let raw = std::fs::read_to_string(&new_file).unwrap();
+    let lines: Vec<serde_json::Value> = raw.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 1102, "expected task + 1100 steps + done on disk");
+    assert_eq!(lines[0]["event"], "task");
+    assert_eq!(lines[0]["seq"], 1);
+    assert_eq!(lines.last().unwrap()["event"], "done");
+    assert_eq!(lines.last().unwrap()["seq"], 1102);
+    let raw_seqs: Vec<u64> = lines.iter().map(|v| v["seq"].as_u64().unwrap()).collect();
+    assert_eq!(raw_seqs, (1..=1102).collect::<Vec<u64>>(), "on-disk JSONL lines must be strictly in sequence order");
+
+    // Restart recovery must load both tasks intact with zero files quarantined.
+    let reloaded = Tasks::load(Some(dir.clone()));
+    assert!(!dir.join("corrupt").exists(), "valid task log must not be quarantined");
+    let rec = reloaded.get(&new_id).expect("new task must survive restart intact");
+    assert_eq!(rec.info().state, "completed");
+    let rec_sub = rec.subscribe().await;
+    assert_eq!(rec_sub.events.len(), 1102);
+    assert_eq!(rec_sub.events.first().unwrap().1.event, "task");
+    assert_eq!(rec_sub.events.last().unwrap().1.event, "done");
+    drop(rec);
+    drop(reloaded);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// P1 regression: a transient write permission error (`PermissionDenied`) mid-task must keep unwritten events in order
+/// and flush them — including terminal `done` — once write permissions are restored, so restart recovery sees
+/// `completed` instead of `interrupted`.
+#[tokio::test]
+async fn write_permission_recovery_persists_pending_steps_and_completed_done() {
+    use std::os::unix::fs::PermissionsExt;
+    if crate::protocol::running_as_root() {
+        return;
+    }
+    for restore_before_end in [true, false] {
+        let dir =
+            std::env::temp_dir().join(format!("ictl-tasks-write-eperm-{restore_before_end}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ts = Tasks::load(Some(dir.clone()));
+        let t = open(&ts);
+        let id = t.id.clone();
+        let file = t.file.clone().unwrap();
+        // Flush `task` header to disk first.
+        ts.flush();
+        assert!(file.is_file());
+
+        // Temporarily revoke write permission while keeping file readable.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        t.step_done(1, true, 5, "step-during-readonly", None);
+        ts.flush();
+
+        if restore_before_end {
+            // Restore write permission, then emit another step and complete the task.
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            t.step_done(2, true, 6, "step-after-restore", None);
+            t.end(End::Completed, "all done");
+        } else {
+            // Keep write permission revoked through `end(Completed)`, then restore right before shutdown.
+            t.step_done(2, true, 6, "step-still-readonly", None);
+            t.end(End::Completed, "all done");
+            ts.flush();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let live_sub = t.subscribe().await;
+        assert!(live_sub.ended);
+        let live_seqs: Vec<u64> = live_sub.events.iter().map(|(s, _)| *s).collect();
+        assert_eq!(live_seqs, vec![1, 2, 3, 4], "restore_before_end={restore_before_end}");
+
+        drop(t);
+        ts.shutdown();
+        drop(ts);
+
+        let reloaded = Tasks::load(Some(dir.clone()));
+        let rec = reloaded.get(&id).expect("task reloaded");
+        assert_eq!(
+            rec.info().state,
+            "completed",
+            "restore_before_end={restore_before_end}: completed task must not become interrupted on restart"
+        );
+        let rec_sub = rec.subscribe().await;
+        assert!(rec_sub.ended);
+        let disk_seqs: Vec<u64> = rec_sub.events.iter().map(|(s, _)| *s).collect();
+        assert_eq!(disk_seqs, live_seqs, "restore_before_end={restore_before_end}: full history must recover");
+        assert_eq!(rec_sub.events.last().unwrap().1.event, "done");
+        assert_eq!(rec_sub.events.last().unwrap().1.data["outcome"], "completed");
+        drop(rec);
+        drop(reloaded);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// P1 regression: once write permission is restored, an already-completed idle task must automatically flush its
+/// pending events and terminal `done` record on background backoff retry — without requiring any new event, explicit
+/// `flush()`, or clean `shutdown()` — so a subsequent crash/SIGKILL recovery still sees `completed`.
+#[tokio::test]
+async fn write_permission_recovery_flushes_idle_completed_task_without_shutdown() {
+    use std::os::unix::fs::PermissionsExt;
+    if crate::protocol::running_as_root() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ictl-tasks-idle-recovery-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ts = Tasks::load(Some(dir.clone()));
+    let t = open(&ts);
+    let id = t.id.clone();
+    let file = t.file.clone().unwrap();
+    ts.flush();
+    assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 1);
+
+    // Revoke write permission, emit a step, and finish the task while disk is unwritable.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    t.step_done(1, true, 5, "step-while-readonly", None);
+    t.end(End::Completed, "finished while readonly");
+    ts.flush();
+    assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 1, "still only header while readonly");
+
+    // Restore write permission and stay completely idle (no new events, no flush, no shutdown).
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if std::fs::read_to_string(&file).unwrap().lines().count() == 3 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "idle completed task failed to auto-flush after write permission recovered: {}",
+            std::fs::read_to_string(&file).unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Simulate abrupt restart (reload from disk BEFORE shutting down `ts`).
+    let reloaded = Tasks::load(Some(dir.clone()));
+    let rec = reloaded.get(&id).expect("task reloaded");
+    assert_eq!(rec.info().state, "completed", "auto-flushed idle task must recover as completed");
+    let rec_sub = rec.subscribe().await;
+    assert!(rec_sub.ended);
+    let disk_seqs: Vec<u64> = rec_sub.events.iter().map(|(s, _)| *s).collect();
+    assert_eq!(disk_seqs, vec![1, 2, 3]);
+    assert_eq!(rec_sub.events.last().unwrap().1.event, "done");
+    assert_eq!(rec_sub.events.last().unwrap().1.data["outcome"], "completed");
+
+    drop(rec);
+    drop(reloaded);
+    drop(t);
+    ts.shutdown();
+    drop(ts);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// P1 regression: when disk writes fail with > `MAX_COALESCE` (64) queued events, the writer thread must enter capped
+/// exponential backoff instead of busy-spinning CPU or stalling `flush()` until timeout, and still flush all queued
+/// events in strict order once disk writes recover.
+#[tokio::test]
+async fn unwritable_log_with_large_backlog_backs_off_without_spinning_cpu_or_stalling_flush() {
+    use std::os::unix::fs::PermissionsExt;
+    if crate::protocol::running_as_root() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ictl-tasks-backlog-backoff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ts = Tasks::load(Some(dir.clone()));
+    let writer = ts.writer.as_ref().unwrap().clone();
+    let t = open(&ts);
+    let id = t.id.clone();
+    let file = t.file.clone().unwrap();
+    ts.flush();
+
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    for i in 1..=130u64 {
+        t.step_done(i, true, 1, &format!("step-{i}"), None);
+    }
+
+    // Explicit flush must complete promptly (one retry attempt) rather than spinning until its 200ms timeout.
+    let flush_start = Instant::now();
+    writer.flush_async(Duration::from_millis(200)).await;
+    let flush_elapsed = flush_start.elapsed();
+    assert!(
+        flush_elapsed < Duration::from_millis(120),
+        "flush stalled on unwritable >64-event backlog: {flush_elapsed:?}"
+    );
+
+    // Over 350ms of idle time while unwritable, exponential backoff must keep attempts tiny (no CPU spin).
+    let before = writer.write_attempts();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let delta = writer.write_attempts().saturating_sub(before);
+    assert!(delta <= 4, "writer thread spun on unwritable backlog ({delta} attempts in 350ms)");
+
+    // Restoring write permissions automatically flushes header + all 130 steps in exact sequence order.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if std::fs::read_to_string(&file).unwrap().lines().count() == 131 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "backlog did not drain after write permission restored (got {} lines)",
+            std::fs::read_to_string(&file).unwrap().lines().count()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    drop(t);
+    ts.shutdown();
+    drop(ts);
+
+    let reloaded = Tasks::load(Some(dir.clone()));
+    let rec = reloaded.get(&id).expect("task reloaded");
+    let rec_sub = rec.subscribe().await;
+    let seqs: Vec<u64> = rec_sub.events.iter().map(|(s, _)| *s).collect();
+    assert_eq!(seqs, (1..=132).collect::<Vec<u64>>(), "header + 130 steps + restart interrupted done");
+    drop(rec);
+    drop(reloaded);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// P2 regression: `Tasks::shutdown()` and `Tasks` / `TaskWriter` `Drop` share a single bounded shutdown deadline so a
+/// wedged or extremely slow filesystem never stalls daemon exit until systemd SIGKILLs the process.
+#[tokio::test]
+async fn writer_shutdown_and_drop_share_single_bounded_deadline_under_wedged_disk() {
+    let dir = std::env::temp_dir().join(format!("ictl-tasks-wedged-drop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ts = Tasks::load(Some(dir.clone()));
+    // Single-batch disk write stalls for 2.0 s, far exceeding the 250 ms shutdown budget.
+    ts.writer.as_ref().unwrap().set_test_delay(Duration::from_secs(2));
+    ts.writer.as_ref().unwrap().set_test_shutdown_budget(Duration::from_millis(250));
+
+    let t = open(&ts);
+    t.thought("writing on wedged disk");
+    drop(t);
+    // Give the writer thread a moment to enter the simulated slow disk write.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let start = Instant::now();
+    ts.shutdown();
+    drop(ts);
+    let elapsed = start.elapsed();
+    // Shutdown + Drop must share the single 250 ms deadline (neither waiting twice nor waiting 2.0 s for join).
+    assert!(
+        elapsed < Duration::from_millis(700),
+        "shutdown + drop stalled for {elapsed:?} instead of respecting shared 250ms budget"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// P1 regression: during clean `shutdown()`, if task 1's initial shutdown retry fails while task 2 is being flushed
+/// and task 1's file recovers write permissions well before the 5 s shutdown deadline, the writer thread must continue
+/// processing backoff retries within the same shutdown deadline so BOTH completed tasks recover as `completed`.
+#[tokio::test]
+async fn clean_shutdown_continues_backoff_retries_and_flushes_recovered_completed_task() {
+    use std::os::unix::fs::PermissionsExt;
+    if crate::protocol::running_as_root() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ictl-tasks-shutdown-retry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ts = Tasks::load(Some(dir.clone()));
+    let writer = ts.writer.as_ref().unwrap().clone();
+
+    let t1 = open(&ts);
+    let id1 = t1.id.clone();
+    let file1 = t1.file.clone().unwrap();
+    ts.flush();
+    // Revoke write permission on task 1, record a step, and finish it while unwritable so it enters retry.
+    std::fs::set_permissions(&file1, std::fs::Permissions::from_mode(0o444)).unwrap();
+    t1.step_done(1, true, 5, "t1-step", None);
+    t1.end(End::Completed, "t1 completed");
+    ts.flush();
+
+    let t2 = open(&ts);
+    let id2 = t2.id.clone();
+    let file2 = t2.file.clone().unwrap();
+    ts.flush();
+    // Revoke write permission on task 2 as well, then finish it so BOTH completed tasks sit in `retry_tasks`.
+    std::fs::set_permissions(&file2, std::fs::Permissions::from_mode(0o444)).unwrap();
+    t2.step_done(1, true, 5, "t2-step", None);
+    t2.end(End::Completed, "t2 completed");
+    ts.flush();
+    assert_eq!(std::fs::read_to_string(&file1).unwrap().lines().count(), 1);
+    assert_eq!(std::fs::read_to_string(&file2).unwrap().lines().count(), 1);
+
+    // Restore task 2 immediately, then wait deterministically until BOTH initial shutdown attempts have completed
+    // (task 2 flushed, task 1 failed back into `retry_tasks`) before restoring task 1's write permission — avoiding
+    // wall-clock sleep races on slow CI runners while strictly proving task 1 flushes via shutdown backoff retry.
+    let attempts_before = writer.write_attempts();
+    std::fs::set_permissions(&file2, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let writer_bg = writer.clone();
+    let t1_bg = t1.clone();
+    let t2_bg = t2.clone();
+    let file1_bg = file1.clone();
+    let restorer = std::thread::spawn(move || {
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let t2_flushed = t2_bg.lock().unflushed.is_empty();
+            let t1_retrying = {
+                let st = t1_bg.lock();
+                !st.writer_queued && st.writer_retry && !st.unflushed.is_empty()
+            };
+            if writer_bg.write_attempts() >= attempts_before + 2 && t2_flushed && t1_retrying {
+                break;
+            }
+            if Instant::now() >= wait_deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let attempts_at_restore = writer_bg.write_attempts();
+        std::fs::set_permissions(&file1_bg, std::fs::Permissions::from_mode(0o644)).unwrap();
+        attempts_at_restore
+    });
+
+    let start = Instant::now();
+    drop(t1);
+    drop(t2);
+    ts.shutdown();
+    drop(ts);
+    let attempts_at_restore = restorer.join().unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        writer.write_attempts() > attempts_at_restore,
+        "expected task 1 to flush on a subsequent shutdown backoff retry after write permission recovered \
+         (attempts_before={attempts_before}, at_restore={attempts_at_restore}, final={})",
+        writer.write_attempts()
+    );
+    assert!(elapsed < Duration::from_secs(3), "clean shutdown should exit promptly once retries drain: {elapsed:?}");
+
+    let reloaded = Tasks::load(Some(dir.clone()));
+    for (label, id) in [("task1", &id1), ("task2", &id2)] {
+        let rec = reloaded.get(id).unwrap_or_else(|| panic!("{label} reloaded"));
+        assert_eq!(rec.info().state, "completed", "{label} must recover as completed after shutdown retry");
+        let sub = rec.subscribe().await;
+        assert!(sub.ended);
+        let seqs: Vec<u64> = sub.events.iter().map(|(s, _)| *s).collect();
+        assert_eq!(seqs, vec![1, 2, 3], "{label} must keep all events in order");
+        assert_eq!(sub.events.last().unwrap().1.event, "done");
+        assert_eq!(sub.events.last().unwrap().1.data["outcome"], "completed");
+    }
+    drop(reloaded);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// P2 regression: when startup recovery opens a read-only task log containing an undelivered user note (`pending`) and
+/// a trailing unterminated half-line of JSON, initial truncation fails with `PermissionDenied`. Once write permission
+/// is later restored and recovery events (`note(undelivered)` + `done(interrupted)`) flush on retry/shutdown, the
+/// writer MUST first truncate the trailing half-line at the last complete newline offset instead of gluing
+/// `note(undelivered)` onto the corrupt half-line.
+#[tokio::test]
+async fn readonly_startup_with_trailing_partial_line_truncates_before_appending_recovery_events() {
+    use std::os::unix::fs::PermissionsExt;
+    if crate::protocol::running_as_root() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ictl-tasks-ro-partial-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ts = Tasks::load(Some(dir.clone()));
+    let t = open(&ts);
+    let id = t.id.clone();
+    let file = t.file.clone().unwrap();
+    say(&t, "请先别点提交").unwrap();
+    ts.flush();
+    drop(t);
+    ts.shutdown();
+    drop(ts);
+
+    // Append an unterminated partial JSON line (crash mid-write) and make the log read-only before recovery.
+    let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+    std::io::Write::write_all(&mut f, br#"{"t":1,"seq":3,"event":"step","data":{"id":1,"sta"#).unwrap();
+    drop(f);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    // First startup while read-only: truncation fails, recovery queues `note(undelivered)` + `done(interrupted)`.
+    let ro = Tasks::load(Some(dir.clone()));
+    let ro_task = ro.get(&id).expect("restored while read-only");
+    let live_sub = ro_task.subscribe().await;
+    assert!(live_sub.ended);
+    let live_notes: Vec<&str> = live_sub
+        .events
+        .iter()
+        .filter(|(_, e)| e.event == "note")
+        .filter_map(|(_, e)| e.data["status"].as_str())
+        .collect();
+    assert_eq!(live_notes, vec!["pending", "undelivered"], "live view must show pending + undelivered");
+    drop(ro_task);
+
+    // Restore write permission and cleanly shut down so the writer truncates the half-line and flushes recovery events.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    ro.shutdown();
+    drop(ro);
+
+    // Every persisted line on disk must parse cleanly as valid JSON (no glued half-line).
+    let raw = std::fs::read_to_string(&file).unwrap();
+    assert!(raw.ends_with('\n'), "log must end with newline: {raw:?}");
+    for (idx, line) in raw.lines().enumerate() {
+        let parsed: serde_json::Result<serde_json::Value> = serde_json::from_str(line);
+        assert!(parsed.is_ok(), "line {idx} is unparseable (glued onto half-line?): {line:?}");
+    }
+
+    // Reload from disk: task is `interrupted` and the note history preserves BOTH `pending` and `undelivered`.
+    let reloaded = Tasks::load(Some(dir.clone()));
+    let rec = reloaded.get(&id).expect("reloaded after recovery");
+    assert_eq!(rec.info().state, "interrupted");
+    let rec_sub = rec.subscribe().await;
+    assert!(rec_sub.ended);
+    let note_statuses: Vec<&str> = rec_sub
+        .events
+        .iter()
+        .filter(|(_, e)| e.event == "note")
+        .filter_map(|(_, e)| e.data["status"].as_str())
+        .collect();
+    assert_eq!(note_statuses, vec!["pending", "undelivered"], "undelivered note must not be swallowed");
+    assert_eq!(rec_sub.events.last().unwrap().1.event, "done");
+    assert_eq!(rec_sub.events.last().unwrap().1.data["outcome"], "interrupted");
+    drop(rec);
+    reloaded.shutdown();
+    drop(reloaded);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A caller gone by the time its step would take the user's messages (the answer would never reach it): they stay

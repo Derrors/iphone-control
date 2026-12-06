@@ -45,7 +45,7 @@ mod persist;
 pub(crate) mod tests;
 mod unlock;
 
-pub(crate) use dispatch::{checks_endpoint, in_background};
+pub(crate) use dispatch::{TaskCheck, checks_endpoint, in_background};
 pub use ictl_protocol::{DaemonSnapshot as Snapshot, DisplayGeometry, Elsewhere, InstanceIdentity};
 pub(crate) use persist::PersistedIo;
 pub use persist::{ButtonWays, DetachedWda, DeviceProfile, Persisted, ResignRecord, wda_profile, wda_profile_expiry};
@@ -415,6 +415,20 @@ pub struct Daemon {
     /// Unit-test stand-in for host lockdown pairing records (see `switch::has_pairing_record`)
     #[cfg(test)]
     pub(crate) test_paired_udids: std::sync::Mutex<Vec<String>>,
+    /// Test-only async barrier/resolver for `uninstall_target_of` so unit tests can pause/takeover/stop a task while
+    /// app resolution is in flight and assert no uninstall request reaches the simulated device.
+    #[cfg(test)]
+    pub(crate) test_uninstall_resolve: std::sync::Mutex<Option<UninstallResolveHook>>,
+    /// Test-only mock device sink capturing `install:<path>` / `uninstall:<bid>` calls right at device submission.
+    #[cfg(test)]
+    pub(crate) test_device_ops: std::sync::Mutex<Option<Arc<std::sync::Mutex<Vec<String>>>>>,
+}
+
+#[cfg(test)]
+pub(crate) struct UninstallResolveHook {
+    pub(crate) entered: Arc<tokio::sync::Notify>,
+    pub(crate) release: Arc<tokio::sync::Notify>,
+    pub(crate) bundle_id: String,
 }
 
 /// Stat-validated cache for the multi-instance registry directory.
@@ -850,6 +864,10 @@ impl Daemon {
             registry_cache: std::sync::Mutex::new(RegistryCache::default()),
             #[cfg(test)]
             test_paired_udids: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            test_uninstall_resolve: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_device_ops: std::sync::Mutex::new(None),
         })
     }
 
@@ -1171,8 +1189,9 @@ impl Daemon {
         self.log.log(ictl_l10n::log_tr!("收到停止信号,退出", "Received stop signal, exiting"));
         // 停 HID 媒体流、runner（经系统的 usbmuxd）
         self.drop_session(&mut g).await;
-        // Flush queued event log lines (including the stop entry) before exiting.
-        self.log.flush();
+        // Flush and close queued task/event logs within their bounded shutdown budgets before exiting.
+        self.tasks.shutdown();
+        self.log.shutdown();
         // the lease stays held until the process ends, and the kernel lets go of it: a re-signing's thread may still be
         // installing on the device after this returns (docs/dev/multi-instance-plan.md 10.5)
         if let Some(l) = g.conn.lease.take() {

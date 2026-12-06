@@ -311,6 +311,9 @@ mod tests {
         g.conn.connected = vec![usb.clone()];
         daemon.adopt_legacy_passcode(&g);
         assert_eq!(std::fs::read(daemon.cfg.passcode_file_for(&usb.udid)).unwrap(), b"single-device-test");
-        std::fs::remove_dir_all(dir).unwrap();
+        drop(g);
+        initial.tasks.shutdown();
+        initial.log.shutdown();
+        crate::core::tests::cleanup_test_daemon(&daemon, dir);
     }
 }

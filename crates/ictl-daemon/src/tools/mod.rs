@@ -826,7 +826,7 @@ mod tests {
             );
             assert!(g.dev.touch_rotation.is_none());
         }
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     /// Without WDA, a device below iOS 27 gets the usual "no HID fallback" for taps, swipes and a finger, at once:
@@ -852,7 +852,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(g.dev.touch_rotation.is_none());
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[test]
@@ -982,6 +982,6 @@ mod tests {
         // drop_session invalidates cached screenshot
         d.drop_session(&mut g).await;
         assert!(g.cache.screenshot.is_none());
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 }

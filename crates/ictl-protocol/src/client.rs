@@ -225,7 +225,18 @@ pub async fn call_background(
     req: &Request,
     timeout: Option<std::time::Duration>,
 ) -> std::io::Result<Response> {
-    exchange_on(socket, req, timeout, None, None, Some(BACKGROUND)).await.map_err(|e| e.source)
+    call_background_expecting(socket, req, timeout, None).await
+}
+
+/// Like [`call_background`], scoped to `expect_udid` ([`EXPECT_UDID`]) so a background probe cannot silently return
+/// status from another device after a switch.
+pub async fn call_background_expecting(
+    socket: &std::path::Path,
+    req: &Request,
+    timeout: Option<std::time::Duration>,
+    expect_udid: Option<&str>,
+) -> std::io::Result<Response> {
+    exchange_on(socket, req, timeout, expect_udid, None, Some(BACKGROUND)).await.map_err(|e| e.source)
 }
 
 /// 同 [`call`]；`expect_udid` 见 [`EXPECT_UDID`]

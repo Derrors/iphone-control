@@ -4,25 +4,55 @@
 use super::*;
 
 /// One daemon request whose answer the page needs as data ([`protocol::Data`], not the text: that is worded for
-/// people and agents and may change)
-pub(super) async fn data_of(socket: &Path, req: Request) -> Result<Option<protocol::Data>, String> {
-    answer_data(protocol::call(socket, &req, Some(Duration::from_secs(60))).await)
+/// people and agents and may change), scoped to `expect_udid` when provided.
+async fn data_of_for(socket: &Path, req: Request, expect_udid: Option<&str>) -> Result<Option<protocol::Data>, String> {
+    answer_data_for(
+        protocol::call_expecting(socket, &req, Some(Duration::from_secs(60)), expect_udid).await,
+        expect_udid.unwrap_or_default(),
+    )
 }
 
-/// [`data_of`] for a check the page repeats anyway: [`protocol::Data::Busy`] when an action wanted the phone
-/// ([`protocol::BACKGROUND`])
-pub(super) async fn polled(socket: &Path, req: Request) -> Result<Option<protocol::Data>, String> {
-    answer_data(protocol::call_background(socket, &req, Some(Duration::from_secs(60))).await)
+/// [`data_of_for`] on the background lane ([`protocol::BACKGROUND`]): returns [`protocol::Data::Busy`] instead of
+/// blocking an incoming user or agent action.
+async fn polled_for(
+    socket: &Path,
+    req: Request,
+    timeout: Duration,
+    expect_udid: Option<&str>,
+) -> Result<Option<protocol::Data>, String> {
+    answer_data_for(
+        protocol::call_background_expecting(socket, &req, Some(timeout), expect_udid).await,
+        expect_udid.unwrap_or_default(),
+    )
 }
 
-fn answer_data(r: std::io::Result<Response>) -> Result<Option<protocol::Data>, String> {
+fn answer_data_for(r: std::io::Result<Response>, expected_udid: &str) -> Result<Option<protocol::Data>, String> {
     match r {
-        Ok(Response::Text { data, .. }) => Ok(data),
+        Ok(Response::Text { data, device, .. }) => {
+            if !expected_udid.is_empty()
+                && let Some(d) = device.as_deref()
+                && !d.udid.eq_ignore_ascii_case(expected_udid)
+            {
+                return Err(device_changed_error(expected_udid, &d.udid));
+            }
+            Ok(data)
+        }
         Ok(Response::Error { message, .. }) => Err(message),
         Ok(Response::Image { caption, .. }) => Err(caption),
         Err(e) => Err(e.to_string()),
     }
 }
+
+fn device_changed_error(expected: &str, actual: &str) -> String {
+    ictl_l10n::trf!(
+        "正在控制的设备已切换（期望 {expected}，当前 {}）",
+        "The controlled device changed (expected {expected}, now {})",
+        if actual.is_empty() { ictl_l10n::tr!("没有设备", "no device") } else { actual }
+    )
+}
+
+/// Maximum time direct HTTP `/api/daemon` waits for the signing-account check before falling back to `false`.
+const SIGNED_IN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Screen size in points (portrait) for turning a click on the picture into a tap, and the device the viewer follows.
 /// It follows the device the daemon controls: switched on this page, on another page, with `iphone-control select`,
@@ -30,11 +60,15 @@ fn answer_data(r: std::io::Result<Response>) -> Result<Option<protocol::Data>, S
 /// then its actions carry the old UDID and are refused, never sent to a phone the user isn't looking at
 pub(super) async fn info(ctx: &Ctx) -> Result<Value, String> {
     let s = crate::daemon_snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
+    Ok(info_from_snapshot(ctx, &s))
+}
+
+pub(super) fn info_from_snapshot(ctx: &Ctx, s: &ictl_protocol::DaemonSnapshot) -> Value {
     let udid = s.device.as_ref().map(|d| d.udid.as_str()).unwrap_or_default();
     *ctx.udid.lock().unwrap_or_else(|p| p.into_inner()) = udid.to_owned();
     let screen = screen_of(&s.persisted, udid);
     let live_touch = s.device.as_ref().is_some_and(|d| d.major_version() >= 27);
-    Ok(json!({
+    json!({
         "display": s.display,
         "width": screen.map(|s| s.width),
         "height": screen.map(|s| s.height),
@@ -56,7 +90,7 @@ pub(super) async fn info(ctx: &Ctx) -> Result<Value, String> {
         "video": ctx.video().as_ref().and_then(|e| e.label()),
         // the phone's own screen video can be tried (`/video?src=device`): iOS 27 and later, not turned off
         "device_video": ctx.device_video_allowed && live_touch,
-    }))
+    })
 }
 
 pub(super) fn state_of(s: &DeviceState) -> (&'static str, Option<String>) {
@@ -94,6 +128,16 @@ fn elsewhere_json(e: &ictl_protocol::Elsewhere) -> Value {
 /// with [`devices`]'s list too (the same snapshot), so the device panel asks one request less each round
 pub(super) async fn daemon(ctx: &Ctx) -> Result<Value, String> {
     let s = crate::daemon_snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
+    let signed_in = check_signed_in(ctx, SIGNED_IN_TIMEOUT).await.unwrap_or(false);
+    Ok(daemon_from_snapshot_sync(&s, signed_in))
+}
+
+/// Checks whether a signing account is configured within `timeout`, returning `None` if the check times out.
+pub(super) async fn check_signed_in(ctx: &Ctx, timeout: Duration) -> Option<bool> {
+    tokio::time::timeout(timeout, (ctx.signed_in)(&ctx.data_dir)).await.ok()
+}
+
+pub(super) fn daemon_from_snapshot_sync(s: &ictl_protocol::DaemonSnapshot, signed_in: bool) -> Value {
     let (state, last_error) = state_of(&s.state);
     let claimed_by = match &s.state {
         DeviceState::ClaimedElsewhere { by } => Some(by.as_str()),
@@ -111,15 +155,15 @@ pub(super) async fn daemon(ctx: &Ctx) -> Result<Value, String> {
         "device": s.device.as_ref().map(device_json),
         "auto_unlock": s.auto_unlock && !s.unlock_disabled,
         // the page offers to sign and install WDA (NeedsSigning) only with an Apple ID to sign with
-        "signed_in": (ctx.signed_in)(&ctx.data_dir).await,
+        "signed_in": signed_in,
         // whose viewer this is (`instance add` checks it reaches its own daemon)
         "instance": s.instance.as_ref().map(|i| json!({ "name": i.name, "id": i.id })),
     });
-    let list = devices_of(&s);
+    let list = devices_of(s);
     for k in ["devices", "fixed", "auto", "no_auto", "no_switch"] {
         v[k] = list[k].clone();
     }
-    Ok(v)
+    v
 }
 
 /// `{ devices: [{ udid, name, model, model_name, family, ios, controlled, elsewhere? }], fixed, auto, no_auto, no_switch }`
@@ -152,18 +196,46 @@ fn devices_of(s: &ictl_protocol::DaemonSnapshot) -> Value {
     })
 }
 
+/// Determines the single device UDID for a multi-RPC HTTP read: uses `X-Ictl-Device` when provided by the page,
+/// otherwise resolves the currently controlled device from the daemon snapshot first.
+async fn resolve_target_udid(ctx: &Ctx, expected_udid: Option<&str>) -> Result<Option<String>, String> {
+    if let Some(want) = expected_udid.filter(|u| !u.is_empty()) {
+        return Ok(Some(want.to_owned()));
+    }
+    let snap = crate::daemon_snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
+    Ok(snap.device.map(|d| d.udid))
+}
+
 /// `{ wda_ready, locked, foreground, foreground_id, width, height, route }`
-pub(super) async fn status(ctx: &Arc<Ctx>) -> Result<Value, String> {
-    let status = match polled(&ctx.socket, Request::Status).await? {
+pub(super) async fn status(ctx: &Arc<Ctx>, expected_udid: Option<&str>) -> Result<Value, String> {
+    // Determine target device first so `Request::Status` is bound to the exact same UDID used for `route` and `app_name`.
+    let snap = crate::daemon_snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
+    let dev = snap.device.as_ref();
+    let udid = dev.map(|d| d.udid.as_str()).unwrap_or_default();
+    if let Some(want) = expected_udid.filter(|u| !u.is_empty())
+        && !udid.eq_ignore_ascii_case(want)
+    {
+        return Err(device_changed_error(want, udid));
+    }
+    let Some(dev) = dev else {
+        return Ok(status_json(&protocol::StatusData::default(), false));
+    };
+    let hid = dev.major_version() >= 27;
+    sample_status(ctx, &dev.udid, hid, Duration::from_secs(60)).await
+}
+
+/// Bounded background `/api/status` probe scoped to `(udid, hid)`, verifying both request (`expect_udid`) and response
+/// device identity so a mid-flight device switch never mixes one device's status with another device's route/apps.
+pub(super) async fn sample_status(ctx: &Arc<Ctx>, udid: &str, hid: bool, timeout: Duration) -> Result<Value, String> {
+    if udid.is_empty() {
+        return Ok(status_json(&protocol::StatusData::default(), false));
+    }
+    let status = match polled_for(&ctx.socket, Request::Status, timeout, Some(udid)).await? {
         Some(protocol::Data::Status(s)) => s,
         // the phone was busy with an action: the page keeps what it showed and asks again
         Some(protocol::Data::Busy) => return Ok(json!({"busy": true})),
         _ => protocol::StatusData::default(),
     };
-    // the HID fallback needs iOS 27; an older device without WDA can't be operated at all
-    let snap = crate::daemon_snapshot(&ctx.socket).await.ok();
-    let udid = snap.as_ref().and_then(|s| s.device.as_ref()).map(|d| d.udid.as_str()).unwrap_or_default();
-    let hid = snap.as_ref().and_then(|s| s.device.as_ref()).is_some_and(|d| d.major_version() >= 27);
     let mut v = status_json(&status, hid);
     if let Some(id) = v["foreground_id"].as_str().map(str::to_owned) {
         v["foreground"] = app_name(ctx, udid, &id).into();
@@ -190,9 +262,9 @@ pub(super) fn status_json(s: &protocol::StatusData, hid: bool) -> Value {
 #[derive(Default)]
 pub(super) struct AppNames {
     udid: String,
-    known: HashMap<String, String>,
-    missed: HashMap<String, std::time::Instant>,
-    refreshing: bool,
+    pub(super) known: HashMap<String, String>,
+    pub(super) missed: HashMap<String, std::time::Instant>,
+    pub(super) refreshing: bool,
 }
 
 /// An ID not in the app lists is looked for again only this much later: a process that isn't an installed app (some
@@ -254,8 +326,14 @@ pub(super) fn app_name(ctx: &Arc<Ctx>, udid: &str, bundle: &str) -> String {
             let mut fetched = Vec::new();
             let mut both = true;
             for system in [false, true] {
-                match list_apps(&ctx, system).await {
-                    Ok(list) => fetched.extend(list),
+                let expect = (!target_udid.is_empty()).then_some(target_udid.as_str());
+                match list_apps_background(&ctx, system, expect).await {
+                    Ok(Some(list)) => fetched.extend(list),
+                    // Busy (yielded to a foreground user/agent action) or error: leave uncached to retry next round.
+                    Ok(None) => {
+                        both = false;
+                        break;
+                    }
                     Err(_) => both = false,
                 }
             }
@@ -283,18 +361,40 @@ pub(super) fn app_name(ctx: &Arc<Ctx>, udid: &str, bundle: &str) -> String {
     bundle.to_owned()
 }
 
-pub(super) async fn list_apps(ctx: &Ctx, system: bool) -> Result<Vec<(String, String)>, String> {
-    Ok(match data_of(&ctx.socket, Request::ListApps { include_system: system }).await? {
+async fn list_apps_for(ctx: &Ctx, system: bool, expect_udid: Option<&str>) -> Result<Vec<(String, String)>, String> {
+    let req = Request::ListApps { include_system: system };
+    let data = data_of_for(&ctx.socket, req, expect_udid).await?;
+    Ok(match data {
         Some(protocol::Data::Apps { apps }) => apps.into_iter().map(|a| (a.name, a.bundle_id)).collect(),
         _ => Vec::new(),
     })
 }
 
-/// `{ apps: [{ name, bundle_id }] }`: the user's apps, and with `system` the system's too
-pub(super) async fn apps(ctx: &Ctx, system: bool) -> Result<Value, String> {
-    let mut all = list_apps(ctx, false).await?;
+/// Background-lane `ListApps` used for foreground app display-name hydration: returns `Ok(None)` when the daemon
+/// yielded to an incoming user/agent action (`Data::Busy`) so the caller retries later without blocking actions.
+async fn list_apps_background(
+    ctx: &Ctx,
+    system: bool,
+    expect_udid: Option<&str>,
+) -> Result<Option<Vec<(String, String)>>, String> {
+    let req = Request::ListApps { include_system: system };
+    let data = polled_for(&ctx.socket, req, Duration::from_secs(60), expect_udid).await?;
+    Ok(match data {
+        Some(protocol::Data::Busy) => None,
+        Some(protocol::Data::Apps { apps }) => Some(apps.into_iter().map(|a| (a.name, a.bundle_id)).collect()),
+        _ => Some(Vec::new()),
+    })
+}
+
+/// `{ apps: [{ name, bundle_id }] }`: the user's apps, and with `system` the system's too, bound to one device across
+/// both sub-queries so a switch never concatenates two devices' app lists.
+pub(super) async fn apps(ctx: &Ctx, system: bool, expected_udid: Option<&str>) -> Result<Value, String> {
+    let Some(udid) = resolve_target_udid(ctx, expected_udid).await? else {
+        return Err(ictl_l10n::tr!("手机未连接", "Phone not connected").into());
+    };
+    let mut all = list_apps_for(ctx, false, Some(&udid)).await?;
     if system {
-        all.extend(list_apps(ctx, true).await?);
+        all.extend(list_apps_for(ctx, true, Some(&udid)).await?);
     }
     let mut seen = std::collections::HashSet::new();
     all.retain(|(_, b)| seen.insert(b.clone()));
@@ -303,9 +403,22 @@ pub(super) async fn apps(ctx: &Ctx, system: bool) -> Result<Value, String> {
 
 /// `{ elements: [{ type, label, x, y, width, height }] }`, `x`/`y` the top-left corner in points
 /// `keep_locked`: a read-only visitor, for whom a locked phone isn't unlocked
-pub(super) async fn elements(ctx: &Ctx, filter: &str, keep_locked: bool) -> Result<Value, String> {
+pub(super) async fn elements(
+    ctx: &Ctx,
+    filter: &str,
+    keep_locked: bool,
+    expected_udid: Option<&str>,
+) -> Result<Value, String> {
     let req = Request::ListElements { filter: filter.to_owned(), limit: ELEMENT_LIMIT, max_age_ms: 0, keep_locked };
-    Ok(serde_json::to_value(element_list(data_of(&ctx.socket, req).await?)).expect("element list is JSON"))
+    let expect = expected_udid.filter(|u| !u.is_empty());
+    Ok(serde_json::to_value(element_list(data_of_for(&ctx.socket, req, expect).await?)).expect("element list is JSON"))
+}
+
+fn is_device_changed_error(message: &str) -> bool {
+    message.contains("正在控制的设备变了")
+        || message.contains("The controlled device changed")
+        || message.contains("正在切换设备")
+        || message.contains("Switching devices")
 }
 
 /// A system alert on the phone (a permission prompt and the like): `{ alert: null }` or
@@ -314,18 +427,59 @@ pub(super) async fn elements(ctx: &Ctx, filter: &str, keep_locked: bool) -> Resu
 /// (iOS 27, D16) can leave such an alert out: a location prompt showed there only as the dimmed screen behind it,
 /// while WDA's screenshot had it. The page asks while it shows that video and puts the alert next to the picture.
 /// `AlertCheck` is two quick WDA calls (the foreground app; the alert's text only when SpringBoard is in front); the
-/// element tree is only read when there is an alert
-pub(super) async fn alert(ctx: &Ctx, keep_locked: bool) -> Result<Value, String> {
-    let text = match polled(&ctx.socket, Request::AlertCheck).await? {
+/// element tree is only read when there is an alert, always via the read-only (`keep_locked: true`) background lane so
+/// it never unlocks the phone or blocks foreground actions. Both sub-queries target the same device UDID so a mid-flight
+/// switch discards the stale alert instead of combining one device's text with another device's buttons, while a
+/// same-device tree-read failure or foreground preemption (`Data::Busy`) preserves the already-fetched alert text with
+/// cleared buttons so the page still surfaces the prompt and retries buttons on the next tick.
+pub(super) async fn alert(ctx: &Ctx, expected_udid: Option<&str>) -> Result<Value, String> {
+    let Some(udid) = resolve_target_udid(ctx, expected_udid).await? else {
+        return Ok(json!({"alert": null}));
+    };
+    let text = match polled_for(&ctx.socket, Request::AlertCheck, Duration::from_secs(60), Some(&udid)).await? {
         Some(protocol::Data::Alert { text: Some(text) }) => text,
         Some(protocol::Data::Busy) => return Ok(json!({"busy": true})),
         _ => return Ok(json!({"alert": null})),
     };
-    let req = Request::ListElements { filter: String::new(), limit: ELEMENT_LIMIT, max_age_ms: 0, keep_locked };
-    // without its buttons the page still says there is an alert
-    let els = data_of(&ctx.socket, req).await.map(element_list).unwrap_or_default();
-    let (frame, buttons) = alert_parts(&els.elements);
-    Ok(json!({"alert": {"text": text, "frame": frame, "buttons": buttons}}))
+    let req = Request::ListElements { filter: String::new(), limit: ELEMENT_LIMIT, max_age_ms: 0, keep_locked: true };
+    let text_only = |t: String| json!({"alert": {"text": t, "frame": Value::Null, "buttons": []}});
+    match protocol::call_background_expecting(&ctx.socket, &req, Some(Duration::from_secs(60)), Some(&udid)).await {
+        Ok(Response::Text { data, device, .. }) => {
+            if let Some(d) = device.as_deref()
+                && !d.udid.eq_ignore_ascii_case(&udid)
+            {
+                return Err(device_changed_error(&udid, &d.udid));
+            }
+            match data {
+                Some(protocol::Data::Busy) => Ok(text_only(text)),
+                other => {
+                    let els = element_list(other);
+                    let (frame, buttons) = alert_parts(&els.elements);
+                    Ok(json!({"alert": {"text": text, "frame": frame, "buttons": buttons}}))
+                }
+            }
+        }
+        Ok(Response::Error { message, failure, .. }) => {
+            if failure.is_some_and(|f| f.stage == protocol::FailureStage::Preflight)
+                || is_device_changed_error(&message)
+            {
+                return Err(message);
+            }
+            match protocol::snapshot(&ctx.socket, Some(Duration::from_secs(5))).await {
+                Ok(Ok(snap)) => {
+                    let actual = snap.device.as_ref().map(|d| d.udid.as_str()).unwrap_or_default();
+                    if !actual.eq_ignore_ascii_case(&udid) {
+                        return Err(device_changed_error(&udid, actual));
+                    }
+                    Ok(text_only(text))
+                }
+                Ok(Err(_)) => Ok(text_only(text)),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        Ok(Response::Image { caption, .. }) => Err(caption),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// The elements in a [`protocol::Data::Elements`] as the page's JSON: `{ type, label, x, y, width, height }`

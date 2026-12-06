@@ -368,7 +368,7 @@ mod tests {
             let off = daemon.wifi_target(&g, Some("DEVICE-A"), false).unwrap_err().to_string();
             assert!(off.contains("not found"), "{off}");
         });
-        std::fs::remove_dir_all(root).unwrap();
+        crate::core::tests::cleanup_test_daemon(&daemon, root);
     }
 
     #[tokio::test]
@@ -385,7 +385,7 @@ mod tests {
             assert!(daemon.wifi_target(&g, Some("phone"), on).is_err());
             assert_eq!(daemon.wifi_target(&g, Some("device-a"), on).unwrap(), "DEVICE-A");
         }
-        std::fs::remove_dir_all(root).unwrap();
+        crate::core::tests::cleanup_test_daemon(&daemon, root);
     }
 
     #[tokio::test]
@@ -467,7 +467,9 @@ mod tests {
         assert!(!stored.wifi_enabled("TABLET") && !stored.wifi_is_blocked("tablet"));
         assert!(Persisted::load(&default.cfg.state_file()).wifi_enabled("TABLET"));
         assert!(dg.conn.lease.as_ref().unwrap().is_for("PHONE"));
-        std::fs::remove_dir_all(root).unwrap();
+        named.tasks.shutdown();
+        named.log.shutdown();
+        crate::core::tests::cleanup_test_daemon(&default, root);
     }
 
     #[tokio::test]
@@ -487,6 +489,8 @@ mod tests {
         assert!(daemon.configure_wifi(&mut g, Some("tablet"), false).await.is_err());
         assert!(Persisted::load(&daemon.cfg.state_file()).wifi_enabled("tablet"));
         assert!(!daemon.wifi_list(&g).contains("TABLET"));
-        std::fs::remove_dir_all(root).unwrap();
+        initial.tasks.shutdown();
+        initial.log.shutdown();
+        crate::core::tests::cleanup_test_daemon(&daemon, root);
     }
 }

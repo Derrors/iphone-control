@@ -223,6 +223,11 @@ impl Daemon {
             )
             .into());
         }
+        #[cfg(test)]
+        if let Some(ops) = self.test_device_ops.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            ops.lock().unwrap_or_else(|p| p.into_inner()).push(format!("install:{path}"));
+            return Ok(ictl_l10n::trf!("已安装 {path}", "Installed {path}"));
+        }
         device.install(p).await?;
         // Clear the cached app list whenever this device is still under the same lease (including across a brief
         // Wi-Fi disappearance that advanced the attachment generation without dropping `g.dev`).
@@ -237,6 +242,15 @@ impl Daemon {
     /// match exactly: a bundle ID or the whole display name. The app lists are read again first, so an app installed
     /// a moment ago is found. The uninstall itself is the caller's, without the device lock (`core`'s `Lane::Apart`)
     pub(crate) async fn uninstall_target_of(&self, g: &mut Inner, app: &str) -> crate::error::Result<String> {
+        #[cfg(test)]
+        if let Some((entered, release, bid)) = {
+            let guard = self.test_uninstall_resolve.lock().unwrap_or_else(|p| p.into_inner());
+            guard.as_ref().map(|h| (h.entered.clone(), h.release.clone(), h.bundle_id.clone()))
+        } {
+            entered.notify_one();
+            release.notified().await;
+            return Ok(bid);
+        }
         g.dev.apps.clear();
         let mut all = self.list_apps(g, false).await?;
         all.extend(self.list_apps(g, true).await?);

@@ -78,3 +78,117 @@ test('no alert: nothing shown, and alert text can\'t inject markup', async () =>
   await evil.pollAlert();
   assert.doesNotMatch(evil.el.innerHTML, /<img|<b>/);
 });
+
+// Helper that loads both alert handlers and applyInfo so real switch/route/display transitions run together.
+function switchablePage({ apiImpl } = {}) {
+  const el = { hidden: true, innerHTML: '' };
+  const taps = [];
+  const noop = () => {};
+  const context = {
+    S: {
+      mode: 'live', udid: 'DEVICE-A', endpointId: 'ep-a', link: 'usb', handoff: null,
+      display: { id: 'view-a', width: 430, height: 932, rotation: 0 }, deviceState: 'Ready',
+      switching: false, sysAlert: null,
+    },
+    V: { device: true, noDevice: false, devRetries: 0, devTimer: 0, off: false, offRetries: 0, offTimer: 0 },
+    T: { fails: 0, warm: 0 },
+    SA: { busy: false, key: '', quietUntil: 0, seq: 0 },
+    appNames: {}, feedId: 'feed-1', hoverDot: null,
+    document: { hidden: false, documentElement: { toggleAttribute: noop } },
+    frame: { toggleAttribute: noop, dataset: {} },
+    marks: { replaceChildren: noop },
+    Date, tr: String, icon: () => '', setTimeout: () => {}, clearTimeout: noop,
+    esc: s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
+    $: () => el, guarded: () => false, dims: () => ({ W: 430, H: 932 }),
+    cancelGestures: noop, highlight: noop, connect: noop, loadDeviceState: noop,
+    renderManual: noop, syncSend: noop, loadApps: noop, show: noop, feedError: noop,
+    async api(path, body, device) { return apiImpl(path, body, device); },
+    async act(path, body) { taps.push([path, context.S.udid, body]); return { ok: true }; },
+  };
+  const names = ['pollAlert', 'renderSysAlert', 'tapSysAlert', 'applyInfo'];
+  const fns = names.map(n => html.match(new RegExp(`^(?:async )?function ${n}\\([^]*?^}`, 'm'))[0]);
+  return { el, taps, context, ...runInNewContext(fns.join('\n') + `\n({${names}})`, context) };
+}
+
+test('P1 regression: switching devices hides an already-shown alert and clicking an old button sends zero requests', async () => {
+  const p = switchablePage({ apiImpl: async () => ({ alert: prompt }) });
+  await p.pollAlert();
+  assert.equal(p.el.hidden, false);
+  assert.match(p.el.innerHTML, /不允许/);
+
+  // Switch from device A to device B via applyInfo: old alert must vanish immediately.
+  p.applyInfo({
+    udid: 'DEVICE-B', endpoint_id: 'ep-b', link: 'usb', state: 'Ready',
+    display: { id: 'view-b', width: 393, height: 852, rotation: 0 }, live_touch: true, device_video: true,
+  });
+  assert.equal(p.context.S.sysAlert, null);
+  assert.equal(p.el.hidden, true);
+  assert.equal(p.el.innerHTML, '');
+
+  // Attempting to tap any old button index after switching must send zero device requests.
+  await p.tapSysAlert(0);
+  await p.tapSysAlert(2);
+  assert.deepEqual(p.taps, [], 'stale alert buttons must never tap the new device');
+});
+
+test('P1 regression: an in-flight alert response from device A delivered after switching to device B is discarded', async () => {
+  let deliverA;
+  const inFlight = new Promise(resolve => { deliverA = resolve; });
+  const p = switchablePage({ apiImpl: () => inFlight });
+
+  // Start polling while on device A.
+  const polling = p.pollAlert();
+  assert.equal(p.context.SA.busy, true);
+
+  // Switch to device B before device A's /api/alert resolves.
+  p.applyInfo({
+    udid: 'DEVICE-B', endpoint_id: 'ep-b', link: 'usb', state: 'Ready',
+    display: { id: 'view-b', width: 393, height: 852, rotation: 0 }, live_touch: true, device_video: true,
+  });
+
+  // Now deliver device A's successful alert response.
+  deliverA({ alert: prompt });
+  await polling;
+
+  assert.equal(p.context.S.sysAlert, null, 'late device A alert must be discarded');
+  assert.equal(p.el.hidden, true, 'device B must never display device A alert');
+  assert.equal(p.el.innerHTML, '');
+
+  await p.tapSysAlert(1);
+  assert.deepEqual(p.taps, [], 'clicking after late response must produce zero device requests');
+});
+
+test('P1 regression: tapSysAlert double-checks sampled device, endpoint, and display even if state mutated directly', async () => {
+  const p = switchablePage({ apiImpl: async () => ({ alert: prompt }) });
+  await p.pollAlert();
+  assert.equal(p.el.hidden, false);
+
+  // Even without applyInfo clearing S.sysAlert, a changed endpoint_id, display.id, or udid must reject the tap.
+  p.context.S.endpointId = 'ep-a-reconnected';
+  await p.tapSysAlert(2);
+  assert.deepEqual(p.taps, [], 'endpoint mismatch must block tap');
+  assert.equal(p.context.S.sysAlert, null);
+  assert.equal(p.el.hidden, true);
+
+  // Re-poll on the new endpoint, then mutate display.id (e.g. rotation) and verify tap is blocked.
+  await p.pollAlert();
+  assert.equal(p.el.hidden, false);
+  p.context.S.display = { id: 'view-a-rotated', width: 932, height: 430, rotation: 90 };
+  await p.tapSysAlert(1);
+  assert.deepEqual(p.taps, [], 'display mismatch must block tap');
+  assert.equal(p.el.hidden, true);
+});
+
+test('P2 regression: degraded text-only alert clears old buttons while showing the new prompt text', async () => {
+  let reply = { alert: prompt };
+  const p = switchablePage({ apiImpl: async () => reply });
+  await p.pollAlert();
+  assert.match(p.el.innerHTML, /不允许/);
+
+  reply = { alert: { text: '允许“相机”访问照片？', frame: null, buttons: [] } };
+  await p.pollAlert();
+  assert.equal(p.el.hidden, false);
+  assert.match(p.el.innerHTML, /允许“相机”访问照片？/);
+  assert.doesNotMatch(p.el.innerHTML, /不允许/, 'old buttons must be cleared');
+  assert.doesNotMatch(p.el.innerHTML, /data-action="sys-alert-tap"/);
+});

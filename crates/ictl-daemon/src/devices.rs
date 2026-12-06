@@ -486,7 +486,7 @@ mod tests {
             let extended = old.replace(" auto-unlock", " · USB auto-unlock");
             assert!(d.list_devices_text(&g, true).lines().any(|line| line == extended));
         });
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[test]
@@ -542,7 +542,7 @@ mod tests {
         assert!(matches!(d.round_target_at(&mut g, now + crate::core::TICK * 3).await, crate::claim::Round::Offline));
         d.offline(&mut g).await;
         assert!(matches!(d.round_target_at(&mut g, now + crate::core::TICK * 4).await, crate::claim::Round::Offline));
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[tokio::test]
@@ -565,7 +565,7 @@ mod tests {
         d.note_connected(&mut g, vec![ep]).await;
         assert_eq!(g.conn.infos["A"].value.as_ref().unwrap().name, "Work phone");
         assert!(g.conn.infos["A"].retry_at.is_none(), "the cached identity required no lockdown probe");
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[test]
@@ -603,7 +603,7 @@ mod tests {
         g.conn.infos.insert("A".into(), CachedInfo { value: Some(complete("A")), retry_at: None });
         d.note_connected(&mut g, vec![Endpoint { device_id: 8, ..wifi }]).await;
         assert!(g.conn.infos["A"].value.as_ref().is_none_or(|i| i.product_version.is_empty()));
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[tokio::test]
@@ -615,7 +615,7 @@ mod tests {
         g.persisted.wifi_udids.insert("offline".into());
         d.configure_wifi(&mut g, Some("OFFLINE"), false).await.unwrap();
         assert!(!crate::core::Persisted::load(&d.cfg.state_file()).wifi_udids.contains("offline"));
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     fn dev(udid: &str, name: &str) -> DeviceInfo {

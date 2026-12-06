@@ -23,9 +23,22 @@ function renderDeviceStateUI() {
   renderDevices(); renderChips(); renderFeed(); if (S.devTab === 'status') renderStatusPanel();
 }
 function applyDaemonState(v) {
+  S.daemonOffline = null;
   S.daemon = v;
   S.devices = v?.devices || []; S.devicesFixed = !!v?.fixed; S.noAuto = !!v?.no_auto; S.noSwitch = !!v?.no_switch; S.devicesErr = ''; S.statusErr = '';
   renderDeviceStateUI();
+}
+function applyDaemonOffline(v) {
+  const err = v?.error || tr('守护进程未响应');
+  const lastOkMs = typeof v?.last_ok_ms === 'number' ? v.last_ok_ms : null;
+  S.daemon = null; S.dstatus = null; S.devices = []; S.deviceState = null;
+  if (typeof SA !== 'undefined') { SA.seq = (SA.seq || 0) + 1; SA.busy = false; }
+  if (S.sysAlert) { S.sysAlert = null; if (typeof renderSysAlert === 'function') renderSysAlert(); }
+  S.statusErr = err; S.devicesErr = err;
+  S.daemonOffline = { error: err, lastOkMs };
+  renderDeviceStateUI();
+  feedError();
+  showStageNote();
 }
 function applyStatusState(v) {
   if (v?.busy) { refreshStatusSoon(); return; }
@@ -101,6 +114,8 @@ async function selectDevice(v) {
     return;
   }
   cancelGestures(); S.switching = true; deviceEl.disabled = true; pickerSync.device();
+  if (typeof SA !== 'undefined') { SA.seq = (SA.seq || 0) + 1; SA.busy = false; }
+  if (S.sysAlert) { S.sysAlert = null; if (typeof renderSysAlert === 'function') renderSysAlert(); }
   try {
     const r = await act('/api/select', { device: v }, true);
     // /api/info 确认当前设备后才重新启用输入
@@ -119,10 +134,10 @@ function renderChips() {
   if (S.mode === 'detecting') { c.innerHTML = ''; return; }
   const chips = [];
   if (frame.hasAttribute('data-absent')) { c.replaceChildren(); return; }
-  const ready = d?.state === 'Ready';
+  const ready = !S.daemonOffline && d?.state === 'Ready';
   const route = S.handoff ? handoffLabel(S.handoff) : linkLabel(S.link, S.links);
-  if (route) chips.push(`<span class="chip">${esc(route)}</span>`);
-  chips.push(`<span class="chip"><span class="chip-dot ${ready ? 'ok' : d ? 'warn' : S.stream === 'error' ? 'off' : 'warn'}"></span><span>${ready ? tr('就绪') : d ? tr('未就绪') : S.stream === 'error' ? tr('画面断开') : tr('连接中')}</span></span>`);
+  if (route && !S.daemonOffline) chips.push(`<span class="chip">${esc(route)}</span>`);
+  chips.push(`<span class="chip"><span class="chip-dot ${S.daemonOffline ? 'off' : ready ? 'ok' : d ? 'warn' : S.stream === 'error' ? 'off' : 'warn'}"></span><span>${S.daemonOffline ? tr('服务断开') : ready ? tr('就绪') : d ? tr('未就绪') : S.stream === 'error' ? tr('画面断开') : tr('连接中')}</span></span>`);
   // 不知道锁没锁（WDA 没起来、又没有 HID）时不显示
   if (s && s.locked != null) {
     chips.push(`<span class="chip"><span class="k">${tr('屏幕')}</span><span>${s.locked ? tr('已锁定') : tr('未锁定')}</span></span>`);

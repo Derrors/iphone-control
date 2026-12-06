@@ -1,4 +1,4 @@
-const SA = { busy: false, key: '', quietUntil: 0 };
+const SA = { busy: false, key: '', quietUntil: 0, seq: 0 };
 function alertQuiet() { SA.quietUntil = Date.now() + 3000; }
 async function alertLoop() {
   const t0 = performance.now();
@@ -8,17 +8,52 @@ async function alertLoop() {
 }
 async function pollAlert() {
   if (SA.busy || Date.now() < SA.quietUntil) return;
-  if (S.mode !== 'live' || document.hidden || !V.device) {
+  if (S.mode !== 'live' || document.hidden || !V.device || S.switching || S.handoff) {
     if (S.sysAlert) { S.sysAlert = null; renderSysAlert(); }
     return;
   }
+  const target = {
+    udid: S.udid?.toUpperCase() || null,
+    endpointId: S.endpointId || null,
+    link: S.link || null,
+    handoff: S.handoff || null,
+    view: S.display?.id || null,
+  };
+  const seq = SA.seq = (SA.seq || 0) + 1;
+  const sameTarget = () =>
+    seq === SA.seq &&
+    S.mode === 'live' && V.device && !S.switching && !S.handoff &&
+    (S.udid?.toUpperCase() || null) === target.udid &&
+    (S.endpointId || null) === target.endpointId &&
+    (S.link || null) === target.link &&
+    (S.handoff || null) === target.handoff &&
+    (S.display?.id || null) === target.view;
   SA.busy = true;
   // busy：手机正在执行操作，这次没查（让操作先走），保留上次的结果
-  try { const v = await api('/api/alert'); if (!v.busy) S.sysAlert = v.alert || null; } catch { /* 下一轮再问 */ } finally { SA.busy = false; }
+  try {
+    const v = await api('/api/alert', undefined, S.udid);
+    if (!sameTarget()) { renderSysAlert(); return; }
+    if (!v.busy) S.sysAlert = v.alert ? { ...v.alert, _ctx: target } : null;
+  } catch { /* 下一轮再问 */ } finally {
+    if (seq === SA.seq) SA.busy = false;
+  }
   renderSysAlert();
 }
 function renderSysAlert() {
-  const el = $('#sys-alert'), a = S.sysAlert, locked = guarded();
+  const el = $('#sys-alert');
+  let a = S.sysAlert;
+  if (a && a._ctx && (
+    S.mode !== 'live' || !V.device || S.switching || S.handoff ||
+    (S.udid?.toUpperCase() || null) !== a._ctx.udid ||
+    (S.endpointId || null) !== a._ctx.endpointId ||
+    (S.link || null) !== a._ctx.link ||
+    (S.handoff || null) !== a._ctx.handoff ||
+    (S.display?.id || null) !== a._ctx.view
+  )) {
+    S.sysAlert = null;
+    a = null;
+  }
+  const locked = guarded();
   const f = a && a.frame, d = f ? dims() : null;
   const key = a ? JSON.stringify([a, locked, d]) : '';
   if (key === SA.key) return;
@@ -31,8 +66,9 @@ function renderSysAlert() {
   // 整行宽的是弹窗的操作按钮；窄的（「精确位置：打开」这类开关）做成小标签
   const wide = b => !f || !b.width || b.width >= f.width * 0.6;
   const btn = (b, i, cls) => `<button type="button" class="${cls}" data-action="sys-alert-tap" data-i="${i}"${locked ? ' disabled' : ''}>${esc(b.label)}</button>`;
-  const chips = a.buttons.map((b, i) => wide(b) ? '' : btn(b, i, 'sa-chip')).join('');
-  const acts = a.buttons.map((b, i) => wide(b) ? btn(b, i, 'sa-btn') : '').join('');
+  const buttons = Array.isArray(a.buttons) ? a.buttons : [];
+  const chips = buttons.map((b, i) => wide(b) ? '' : btn(b, i, 'sa-chip')).join('');
+  const acts = buttons.map((b, i) => wide(b) ? btn(b, i, 'sa-btn') : '').join('');
   const [title, ...rest] = String(a.text).split('\n');
   el.innerHTML = `<div class="sa-box" style="${pos}"><div class="sa-card" role="alertdialog" aria-label="${esc(title)}">
       <p class="sa-title">${esc(title)}</p>${rest.length ? `<p class="sa-msg">${esc(rest.join('\n'))}</p>` : ''}
@@ -40,10 +76,22 @@ function renderSysAlert() {
     </div><p class="sa-note">${icon('alert')}<span>${locked ? tr('AI 任务进行中：要自己点，先接管。') : tr('实时画面里看不到这个系统弹窗，点这里就是点手机上的按钮')}</span></p></div>`;
 }
 async function tapSysAlert(i) {
-  const b = S.sysAlert && S.sysAlert.buttons[i];
-  if (!b || !S.display || guarded()) return;
-  await act('/api/tap', { x: b.x, y: b.y, view: S.display.id });
-  S.sysAlert = null; renderSysAlert();
+  const a = S.sysAlert, b = a && Array.isArray(a.buttons) && a.buttons[i];
+  if (!b || !S.display || S.switching || S.handoff || guarded()) return;
+  const c = a._ctx;
+  if (c && (
+    S.mode !== 'live' || !V.device ||
+    (S.udid?.toUpperCase() || null) !== c.udid ||
+    (S.endpointId || null) !== c.endpointId ||
+    (S.link || null) !== c.link ||
+    (S.handoff || null) !== c.handoff ||
+    (S.display?.id || null) !== c.view
+  )) {
+    S.sysAlert = null; renderSysAlert();
+    return;
+  }
+  await act('/api/tap', { x: b.x, y: b.y, view: c?.view || S.display.id });
+  if (S.sysAlert === a) { S.sysAlert = null; renderSysAlert(); }
   setTimeout(pollAlert, 800);
 }
 /* ---------- 任务的 App 范围：开任务时可以限定只在哪些 App 里操作（守护进程强制，见 docs/task-control.md 5.5）。

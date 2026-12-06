@@ -51,7 +51,7 @@ pub use endpoint::{Endpoint, Link, list_devices, list_endpoints, list_endpoints_
 pub use hid::{Button, HidSession};
 pub use ictl_ui::{Rotation, ScreenSize};
 pub use idevice::usbmuxd::UsbmuxdAddr;
-pub use media::{FULL_BITRATE, LOW_BANDWIDTH_BITRATE, ScreenFeed, ScreenFrame, hevc_codec};
+pub use media::{FULL_BITRATE, LOW_BANDWIDTH_BITRATE, ScreenFeed, ScreenFrame, hevc_codec, hevc_has_parameter_sets};
 pub use watch::{MuxEvent, UsbEvent, watch_devices, watch_devices_at, watch_endpoints, watch_endpoints_at};
 
 /// A running log stream from the phone; see [`Device::log_stream`]
@@ -338,10 +338,19 @@ impl Device {
         Self::build(dev, pairing)
     }
 
+    /// Creates a handle for `dev` using an explicit usbmuxd socket address (for isolated testing or custom mux sockets).
+    pub fn from_endpoint_at(dev: &Endpoint, addr: UsbmuxdAddr) -> Self {
+        Self::build_at(dev, None, addr)
+    }
+
     /// `pairing`: the record to use instead of asking usbmuxd for it
     pub(crate) fn build(dev: &Endpoint, pairing: Option<idevice::pairing_file::PairingFile>) -> Self {
+        Self::build_at(dev, pairing, usbmuxd_addr())
+    }
+
+    fn build_at(dev: &Endpoint, pairing: Option<idevice::pairing_file::PairingFile>, addr: UsbmuxdAddr) -> Self {
         let provider = UsbmuxdProvider {
-            addr: usbmuxd_addr(),
+            addr,
             tag: dev.device_id,
             udid: dev.udid.clone(),
             device_id: dev.device_id,

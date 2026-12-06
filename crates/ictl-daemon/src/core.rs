@@ -1191,7 +1191,7 @@ impl Daemon {
         self.drop_session(&mut g).await;
         // Flush and close queued task/event logs within their bounded shutdown budgets before exiting.
         self.tasks.shutdown();
-        self.log.flush();
+        self.log.shutdown();
         // the lease stays held until the process ends, and the kernel lets go of it: a re-signing's thread may still be
         // installing on the device after this returns (docs/dev/multi-instance-plan.md 10.5)
         if let Some(l) = g.conn.lease.take() {

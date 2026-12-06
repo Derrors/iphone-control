@@ -692,7 +692,7 @@ mod tests {
                     matches!(&r, protocol::Response::Error { message, .. } if message.contains("00008150-000C") && !message.contains("missing field")),
                     "{r:?}"
                 );
-                std::fs::remove_dir_all(dir).unwrap();
+                core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }
@@ -722,7 +722,8 @@ mod tests {
                 std::fs::remove_file(d.cfg.update_intent()).unwrap();
                 let (_opened, _events) = protocol::open_task(&socket, "看看设置", "test", &[]).await.unwrap();
                 assert_eq!(d.task_opening.load(std::sync::atomic::Ordering::SeqCst), 0, "listed: no longer counted");
-                std::fs::remove_dir_all(dir).unwrap();
+                drop(_events);
+                core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }
@@ -791,7 +792,7 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 let named = vec!["没有这个 App".to_owned()];
                 assert!(protocol::open_task(&socket, "改设置", "test", &named).await.is_err());
-                std::fs::remove_dir_all(dir).unwrap();
+                core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }
@@ -834,7 +835,7 @@ mod tests {
                 let sub = t.subscribe().await;
                 assert_eq!(got.len(), 1 + sub.events.len(), "the answer line, then every event once");
                 assert!(got.last().unwrap().contains("\"done\""), "{}", got.last().unwrap());
-                std::fs::remove_dir_all(dir).unwrap();
+                core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }
@@ -902,7 +903,9 @@ mod tests {
                 let reloaded = tasks::Tasks::load(Some(dir.join("tasks")));
                 let info = reloaded.infos().into_iter().find(|i| i.id == t.id).unwrap();
                 assert_eq!(info.state, "cancelled");
-                std::fs::remove_dir_all(dir).unwrap();
+                reloaded.shutdown();
+                drop(reloaded);
+                core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }
@@ -955,7 +958,7 @@ mod tests {
         d.log.flush();
         let log = std::fs::read_to_string(dir.join("logs/daemon.log")).unwrap_or_default();
         assert!(!log.contains("开始重签") && !log.contains("Re-signing started"), "{log}");
-        std::fs::remove_dir_all(dir).unwrap();
+        core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[test]
@@ -1048,7 +1051,11 @@ mod tests {
         assert!(log_text.contains("抑制 1") || log_text.contains("1 suppressed"), "{log_text}");
         let notify_lines = log_text.lines().filter(|l| l.contains("通知：") || l.contains("Notification:")).count();
         assert_eq!(notify_lines, 2, "only the first crash and the post-cooldown watchdog summary notify:\n{log_text}");
-        std::fs::remove_dir_all(dir).unwrap();
+        d1.tasks.shutdown();
+        d1.log.shutdown();
+        d2.tasks.shutdown();
+        d2.log.shutdown();
+        crate::core::tests::cleanup_test_daemon(&d3, dir);
     }
 
     #[test]
@@ -1065,6 +1072,7 @@ mod tests {
         let content = std::fs::read_to_string(&log_path).unwrap();
         assert!(content.contains(first.name), "{content}");
         assert!(content.contains(first.reason_zh) || content.contains(first.reason_en), "{content}");
+        log.shutdown();
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

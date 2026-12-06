@@ -387,22 +387,46 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         object: Option<ObjectRef>,
         params: &[(&str, Param)],
     ) -> Result<Response> {
+        self.request_within(request_type, object, params, REQUEST_TIMEOUT).await
+    }
+
+    /// Like [`Self::request`], bounding lock acquisition, socket send, and reply wait to a single `budget`.
+    pub async fn request_within(
+        &self,
+        request_type: i64,
+        object: Option<ObjectRef>,
+        params: &[(&str, Param)],
+        budget: Duration,
+    ) -> Result<Response> {
         if self.is_closed() {
             return Err(AxError::Closed);
         }
-        let _one = self.requests.lock().await;
+        let deadline = tokio::time::Instant::now() + budget;
+        let _one = match tokio::time::timeout_at(deadline, self.requests.lock()).await {
+            Ok(g) => g,
+            Err(_) => return Err(AxError::Timeout("request")),
+        };
+        if self.is_closed() {
+            return Err(AxError::Closed);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(AxError::Timeout("request"));
+        }
         let (mut rx, flight) = self.start()?;
         let mut closed = self.closed.clone();
         let r = async {
             let body = archive::encode_data(&archive::encode_request(request_type, 0, object, params, CLIENT_TYPE));
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let msg = dtx::invocation(id, "processDataFromHost:", vec![body], false);
-            match tokio::time::timeout(WRITE_TIMEOUT, async { send(&mut *self.writer.lock().await, &msg).await }).await
+            let per_write = tokio::time::Instant::now() + WRITE_TIMEOUT;
+            let write_deadline = per_write.min(deadline);
+            match tokio::time::timeout_at(write_deadline, async { send(&mut *self.writer.lock().await, &msg).await })
+                .await
             {
                 Ok(r) => r?,
+                Err(_) if deadline <= per_write => return Err(AxError::Timeout("request")),
                 Err(_) => return Err(write_stalled()),
             }
-            let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
             loop {
                 let r = tokio::select! {
                     r = tokio::time::timeout_at(deadline, rx.recv()) => match r {
@@ -508,13 +532,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
 
     /// The frontmost application's element
     pub async fn frontmost_app(&self) -> Result<ObjectRef> {
-        let r = self.request(request::FRONTMOST_APP, None, &[]).await?;
+        self.frontmost_app_within(REQUEST_TIMEOUT).await
+    }
+
+    /// Like [`Self::frontmost_app`], bounded to `budget.min(REQUEST_TIMEOUT)`.
+    pub async fn frontmost_app_within(&self, budget: Duration) -> Result<ObjectRef> {
+        let r = self.request_within(request::FRONTMOST_APP, None, &[], budget.min(REQUEST_TIMEOUT)).await?;
         tree::object_ref(&r.result).ok_or_else(|| AxError::Protocol("no frontmost app".into()))
     }
 
     /// The application element of process `pid`, in front or not
     pub async fn app_object(&self, pid: i64) -> Result<ObjectRef> {
-        let r = self.request(request::APP_OBJECT, None, &[("pid", Param::Int(pid))]).await?;
+        self.app_object_within(pid, REQUEST_TIMEOUT).await
+    }
+
+    /// Like [`Self::app_object`], bounded to `budget.min(REQUEST_TIMEOUT)`.
+    pub async fn app_object_within(&self, pid: i64, budget: Duration) -> Result<ObjectRef> {
+        let r = self
+            .request_within(request::APP_OBJECT, None, &[("pid", Param::Int(pid))], budget.min(REQUEST_TIMEOUT))
+            .await?;
         tree::object_ref(&r.result).ok_or_else(|| AxError::Protocol(format!("no application element for pid {pid}")))
     }
 
@@ -863,17 +899,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
 
     /// Tells the phone this client no longer needs accessibility (it then closes the connection)
     pub async fn close(&self) {
+        self.close_within(Duration::from_secs(1)).await;
+    }
+
+    /// Like [`Self::close`], clamping the final notification write to `budget` so callers operating under an absolute
+    /// deadline never stall for a full second when tearing down a slow session.
+    pub async fn close_within(&self, budget: Duration) {
         // half a request may be on the stream: nothing more is written, the connection just goes
-        if self.abandoned.load(Ordering::SeqCst) {
+        if self.abandoned.load(Ordering::SeqCst) || budget.is_zero() {
             self.reader.abort();
             return;
         }
         let no = archive::encode_scalar(Value::Boolean(false));
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let msg = dtx::invocation(id, "clientNeedsAccessibility:", vec![no], false);
-        let _ =
-            tokio::time::timeout(Duration::from_secs(1), async { send(&mut *self.writer.lock().await, &msg).await })
-                .await;
+        let _ = tokio::time::timeout(budget.min(Duration::from_secs(1)), async {
+            send(&mut *self.writer.lock().await, &msg).await
+        })
+        .await;
         self.reader.abort();
     }
 }
@@ -1210,5 +1253,29 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(260), "parent re-read overran budget: {:?}", t0.elapsed());
         assert_eq!(els.len(), 2, "root and alive child preserved");
         assert!(slow_reread.is_closed(), "in-flight parent re-read abandoned session");
+    }
+
+    /// P2 regression: `frontmost_app_within`, `app_object_within`, and `close_within` strictly honor caller-supplied
+    /// remaining budgets instead of falling back to full `REQUEST_TIMEOUT` (2 s) or `close` (1 s).
+    #[tokio::test]
+    async fn request_within_and_close_within_honor_caller_budget() {
+        let (_keep, rx) = tokio::sync::oneshot::channel();
+        let s = phone(rx).await;
+
+        let t0 = Instant::now();
+        let err = s.frontmost_app_within(Duration::from_millis(120)).await.unwrap_err();
+        assert!(matches!(err, AxError::Timeout(_)), "{err:?}");
+        assert!(t0.elapsed() < Duration::from_millis(350), "frontmost_app_within overran: {:?}", t0.elapsed());
+        assert!(!s.is_closed(), "read timeout after clean write keeps session open");
+
+        let t1 = Instant::now();
+        let err = s.app_object_within(42, Duration::from_millis(120)).await.unwrap_err();
+        assert!(matches!(err, AxError::Timeout(_)), "{err:?}");
+        assert!(t1.elapsed() < Duration::from_millis(350), "app_object_within overran: {:?}", t1.elapsed());
+
+        // Closing with a zero budget aborts immediately without stalling for 1 s.
+        let t2 = Instant::now();
+        s.close_within(Duration::ZERO).await;
+        assert!(t2.elapsed() < Duration::from_millis(100), "close_within(ZERO) stalled: {:?}", t2.elapsed());
     }
 }

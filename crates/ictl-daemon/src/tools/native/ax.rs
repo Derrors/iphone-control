@@ -944,7 +944,7 @@ mod sparse_tests {
         };
         let tree = d.snapshot_tree(&mut g, &sb_alert_snap).await.unwrap();
         assert_eq!(tree.alert().map(|a| a.label.as_str()), Some("允许通知"));
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[tokio::test]
@@ -1006,6 +1006,6 @@ mod sparse_tests {
         let expected_center =
             ((expected.x + expected.w / 2.0).round() as i64, (expected.y + expected.h / 2.0).round() as i64);
         assert_eq!(overlay_el.center, expected_center);
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 }

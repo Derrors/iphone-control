@@ -40,7 +40,7 @@ use crate::protocol::{Request, Response, TaskEvent, TaskInfo, TouchPhase};
 
 pub use scope::{Check, Target, scope_check};
 use store::{
-    DeferredLine, HeaderRead, MAX_LOG_BYTES, MAX_LOG_EVENTS, RestoreResult, TaskWriter, first_started,
+    HeaderRead, MAX_LOG_BYTES, MAX_LOG_EVENTS, PendingLine, RestoreResult, TaskWriter, first_started,
     quarantine_corrupt, restore,
 };
 use task::request_gesture;
@@ -97,32 +97,32 @@ impl Status {
 
 struct TaskState {
     status: Status,
-    /// The events so far (each paired with its monotonic sequence number), kept here only while they aren't all in the
-    /// task's file ([`Self::on_disk`]). Both disk and in-memory logs are bounded by `max_events` / `max_bytes`, with
-    /// `task` and `done` always allowed through.
+    /// The events so far (each paired with its monotonic sequence number), used only when [`Task::file`] is `None`
+    /// (in-memory tasks with no disk directory). Bounded by `max_events` / `max_bytes`, with `task` and `done` always
+    /// allowed through.
     log: Vec<(u64, TaskEvent)>,
-    /// Events already accepted for [`Task::file`] and waiting for disk confirmation; drained as the writer flushes
-    /// each line, or moved into [`Self::log`] if writing fails with an OS I/O error or the writer is unavailable.
-    pending_disk: VecDeque<(u64, TaskEvent)>,
-    /// Serialized JSONL lines buffered in order while [`Task::writer`]'s bounded ordinary queue is temporarily full,
-    /// drained back to disk by the writer once queue capacity frees up so transient backpressure never drops history.
-    deferred_lines: VecDeque<DeferredLine>,
-    /// True while this task is registered on [`TaskWriter`]'s backlog queue; while set, all new lines append to
-    /// [`Self::deferred_lines`] instead of bypassing earlier deferred lines via the main writer queue.
-    in_backlog: bool,
-    /// Every stored event is in [`Task::file`] (or queued in [`Self::pending_disk`] for it): read asynchronously
-    /// without holding this mutex. Off without a file, or after a fatal disk write error / writer unavailability
-    /// (any prior disk bytes are remembered in [`Self::disk_prefix_bytes`] and merged off-thread in [`Task::subscribe`]).
-    on_disk: bool,
-    /// Exact byte length already confirmed written to [`Task::file`] by [`Task::writer`].
+    /// Strictly ordered queue of accepted events not yet confirmed written to [`Task::file`]. Always pushed at the back
+    /// by [`Task::emit`] and popped strictly from the front by [`Task::writer`] only after `write_all` confirms the
+    /// exact contiguous prefix on disk. On transient OS I/O errors (e.g. `PermissionDenied`, `ENOSPC`), unwritten lines
+    /// remain here in order and are retried on subsequent emits, flushes, or shutdown so history and terminal `done`
+    /// recover once the disk is writable again.
+    unflushed: VecDeque<PendingLine>,
+    /// Exact byte length already confirmed written to [`Task::file`] for the contiguous prefix `1..=flushed_seq`.
     flushed_bytes: u64,
-    /// Bytes already written to [`Task::file`] before falling back to in-memory [`Self::log`] on disk write failure.
-    disk_prefix_bytes: u64,
+    /// Highest contiguous sequence number confirmed on disk in [`Task::file`].
+    flushed_seq: u64,
+    /// True while this task is actively queued (or currently being drained) by [`Task::writer`].
+    writer_queued: bool,
+    /// True after a transient OS I/O error left entries in [`Self::unflushed`]; cleared when re-scheduled.
+    writer_retry: bool,
+    /// Set when this task is evicted past [`KEEP`] and its log file is scheduled for removal, preventing any late write
+    /// from recreating the deleted file.
+    evicted: bool,
     /// Highest monotonic sequence number emitted for this task (1-based; 0 before the first event).
     next_seq: u64,
-    /// Number of events persisted to [`Task::file`] (or held in [`Self::log`] when `!on_disk`).
+    /// Number of events accepted for persistence (in [`Task::file`] + [`Self::unflushed`], or [`Self::log`]).
     stored_events: usize,
-    /// Exact byte length written to [`Task::file`] (or cumulative serialized bytes in [`Self::log`] when `!on_disk`).
+    /// Cumulative serialized bytes accepted for persistence.
     stored_bytes: u64,
     /// Whether this task has already logged a one-time warning after hitting the log cap.
     capped: bool,
@@ -437,7 +437,6 @@ impl Tasks {
         }
         let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
         let file = self.dir.as_ref().map(|d| d.join(format!("{id}.jsonl")));
-        let on_disk = file.is_some();
         let task = Arc::new(Task {
             file,
             writer: self.writer.clone(),
@@ -452,12 +451,12 @@ impl Tasks {
             st: Arc::new(Mutex::new(TaskState {
                 status: Status::Running,
                 log: Vec::new(),
-                pending_disk: VecDeque::new(),
-                deferred_lines: VecDeque::new(),
-                in_backlog: false,
-                on_disk,
+                unflushed: VecDeque::new(),
                 flushed_bytes: 0,
-                disk_prefix_bytes: 0,
+                flushed_seq: 0,
+                writer_queued: false,
+                writer_retry: false,
+                evicted: false,
                 next_seq: 0,
                 stored_events: 0,
                 stored_bytes: 0,
@@ -489,6 +488,7 @@ impl Tasks {
         }
         if list.len() >= KEEP {
             let old = list.remove(0);
+            old.evict();
             if let Some(f) = &old.file {
                 if let Some(w) = &self.writer {
                     w.enqueue_remove(f.clone());

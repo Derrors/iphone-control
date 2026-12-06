@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -18,31 +19,21 @@ pub(super) const MAX_LOG_EVENTS: usize = 16_384;
 /// Maximum serialized byte size of a single task's `.jsonl` log before ordinary events stop being persisted (`task`
 /// and `done` are always allowed through so restart recovery never misclassifies a finished task as `interrupted`).
 pub(super) const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
-/// Maximum number of ordinary (non-`task`/`done`) write commands queued directly in [`TaskWriter`].
-/// Events emitted while the queue is temporarily saturated are preserved in per-task order and drained to disk as
-/// capacity recovers, so transient slow-disk bursts never lose task history.
-pub(super) const WRITE_QUEUE_CAP: usize = 1024;
-/// Maximum consecutive same-file appends coalesced per file open on the writer thread.
+/// Maximum consecutive lines written per file open for one task on the writer thread.
 const MAX_COALESCE: usize = 64;
 /// Total time budget shared across flushing and joining the background task-log writer thread on shutdown/drop.
 pub(super) const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 
-/// Serialized JSONL line buffered in [`TaskState::deferred_lines`] while the bounded writer queue is temporarily full.
-pub(super) struct DeferredLine {
+/// One accepted task event waiting to be written (or retried after a transient OS I/O error) to [`Task::file`].
+///
+/// Stored strictly in monotonic `seq` order in [`TaskState::unflushed`] and popped strictly from the front only after
+/// `write_all` confirms the contiguous prefix on disk.
+pub(super) struct PendingLine {
     pub(super) seq: u64,
+    pub(super) event: TaskEvent,
     pub(super) line: String,
-}
-
-/// Outcome of attempting to enqueue a serialized JSONL append into [`TaskWriter`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum EnqueueResult {
-    /// Accepted directly into the FIFO writer queue.
-    Enqueued,
-    /// Bounded ordinary queue is temporarily full; the task has been registered on the backlog queue so the caller
-    /// should buffer this line in `TaskState::deferred_lines` for ordered catch-up writes once capacity recovers.
-    Backpressured,
-    /// Writer is already closed (shutting down) or failed to start; caller should fall back to in-memory logging.
-    Unavailable,
+    /// Writer generation when this line was emitted, so flush barriers only wait for lines emitted before the barrier.
+    pub(super) generation: u64,
 }
 
 #[derive(serde::Deserialize)]
@@ -69,20 +60,48 @@ pub(super) enum RestoreResult {
     Io(std::io::Error),
 }
 
-enum WriteCmd {
-    Append { state: Weak<Mutex<TaskState>>, file: PathBuf, seq: u64, line: String, essential: bool },
-    Remove(PathBuf),
-    FlushSync(mpsc::SyncSender<()>),
-    FlushAsync(oneshot::Sender<()>),
+struct DirtyTask {
+    state: Weak<Mutex<TaskState>>,
+    file: PathBuf,
+    /// Generation of the oldest unflushed line in this task's `unflushed` deque.
+    min_generation: u64,
+}
+
+enum FlushReply {
+    Sync(mpsc::SyncSender<()>),
+    Async(oneshot::Sender<()>),
+}
+
+impl FlushReply {
+    fn send(self) {
+        match self {
+            Self::Sync(tx) => {
+                let _ = tx.send(());
+            }
+            Self::Async(tx) => {
+                let _ = tx.send(());
+            }
+        }
+    }
+}
+
+struct FlushWaiter {
+    target_generation: u64,
+    reply: FlushReply,
 }
 
 struct QueueState {
-    items: VecDeque<WriteCmd>,
-    /// Tasks that hit `ordinary_cap` and have ordered lines waiting in `TaskState::deferred_lines`.
-    /// Drained by the writer thread once earlier queued writes complete (and before completing any flush barrier).
-    backlogged: VecDeque<(Weak<Mutex<TaskState>>, PathBuf)>,
-    ordinary_queued: usize,
-    ordinary_cap: usize,
+    /// Tasks with unflushed lines ready to write (at most one entry per task).
+    dirty: VecDeque<DirtyTask>,
+    /// Evicted log files waiting to be deleted, tagged with the generation at eviction time.
+    removes: VecDeque<(PathBuf, u64)>,
+    /// Tasks whose previous write hit a transient OS I/O error (e.g. `PermissionDenied`, `ENOSPC`).
+    /// Retried automatically on that task's next `emit()`, or once per explicit `flush()` / `shutdown()`.
+    retry_tasks: Vec<(Weak<Mutex<TaskState>>, PathBuf)>,
+    /// One-shot retries activated by a flush or shutdown barrier, tagged with that barrier's generation.
+    pending_retries: VecDeque<(Weak<Mutex<TaskState>>, PathBuf, u64)>,
+    /// Flush barriers waiting until all work with `generation <= target_generation` has been processed.
+    flushes: VecDeque<FlushWaiter>,
     closed: bool,
     exited: bool,
     /// Shared deadline established on the first shutdown/drop call so `Daemon::shutdown` + `Drop` never wait twice
@@ -94,17 +113,58 @@ struct QueueState {
     shutdown_budget: Duration,
 }
 
+impl QueueState {
+    fn has_work_up_to(&self, target: u64) -> bool {
+        self.dirty.iter().any(|d| d.min_generation <= target)
+            || self.removes.iter().any(|(_, g)| *g <= target)
+            || self.pending_retries.iter().any(|(_, _, g)| *g <= target)
+    }
+
+    fn drain_ready_flushes(&mut self) -> Vec<FlushReply> {
+        let mut ready = Vec::new();
+        while let Some(front) = self.flushes.front() {
+            if self.has_work_up_to(front.target_generation) {
+                break;
+            }
+            if let Some(w) = self.flushes.pop_front() {
+                ready.push(w.reply);
+            }
+        }
+        ready
+    }
+
+    fn activate_retries(&mut self, generation: u64) {
+        for (state, file) in self.retry_tasks.drain(..) {
+            if state.strong_count() == 0 {
+                continue;
+            }
+            if !self.pending_retries.iter().any(|(_, f, _)| *f == file) {
+                self.pending_retries.push_back((state, file, generation));
+            }
+        }
+    }
+
+    fn record_retry(&mut self, state: Weak<Mutex<TaskState>>, file: PathBuf) {
+        self.retry_tasks.retain(|(s, _)| s.strong_count() > 0);
+        if !self.retry_tasks.iter().any(|(_, f)| *f == file) {
+            self.retry_tasks.push((state, file));
+        }
+    }
+}
+
 struct TaskWriterInner {
+    generation: AtomicU64,
     queue: Mutex<QueueState>,
     cv: Condvar,
 }
 
-/// Bounded, FIFO-ordered background writer shared across all tasks in a [`super::Tasks`] instance.
+/// Ordered background writer shared across all tasks in a [`super::Tasks`] instance.
 ///
-/// Appends never perform blocking filesystem I/O on the daemon's `LocalSet` thread. When the bounded ordinary queue is
-/// temporarily full under slow-disk backpressure, excess lines stay buffered in strict per-task order and are drained
-/// back to disk once capacity frees up; only a fatal disk I/O error or writer shutdown switches a task to in-memory
-/// storage. Shutdown and `Drop` share a single bounded deadline so a wedged filesystem cannot stall daemon exit.
+/// Every task owns its single ordered `TaskState::unflushed` queue (bounded by `MAX_LOG_EVENTS` / `MAX_LOG_BYTES`).
+/// Foreground `emit()` never blocks on disk I/O; the writer thread always drains strictly from the front of each
+/// task's queue in contiguous sequence order, retries unwritten lines after transient I/O errors once the disk is
+/// writable again, and isolates flush barriers by generation so subscribing to an older task never reorders or blocks
+/// on newer tasks. Shutdown and `Drop` share a single bounded deadline so a wedged filesystem cannot stall daemon exit.
 pub(super) struct TaskWriter {
     inner: Arc<TaskWriterInner>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -112,17 +172,15 @@ pub(super) struct TaskWriter {
 
 impl TaskWriter {
     pub(super) fn new() -> Self {
-        Self::with_capacity(WRITE_QUEUE_CAP)
-    }
-
-    pub(super) fn with_capacity(ordinary_cap: usize) -> Self {
         Self {
             inner: Arc::new(TaskWriterInner {
+                generation: AtomicU64::new(1),
                 queue: Mutex::new(QueueState {
-                    items: VecDeque::new(),
-                    backlogged: VecDeque::new(),
-                    ordinary_queued: 0,
-                    ordinary_cap,
+                    dirty: VecDeque::new(),
+                    removes: VecDeque::new(),
+                    retry_tasks: Vec::new(),
+                    pending_retries: VecDeque::new(),
+                    flushes: VecDeque::new(),
                     closed: false,
                     exited: false,
                     shutdown_deadline: None,
@@ -138,9 +196,8 @@ impl TaskWriter {
     }
 
     #[cfg(test)]
-    pub(super) fn set_test_limits(&self, ordinary_cap: usize, write_delay: Duration) {
+    pub(super) fn set_test_delay(&self, write_delay: Duration) {
         let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
-        q.ordinary_cap = ordinary_cap;
         q.write_delay = write_delay;
     }
 
@@ -159,6 +216,10 @@ impl TaskWriter {
         {
             SHUTDOWN_BUDGET
         }
+    }
+
+    pub(super) fn current_generation(&self) -> u64 {
+        self.inner.generation.load(Ordering::SeqCst)
     }
 
     fn ensure_started(&self) -> bool {
@@ -182,99 +243,80 @@ impl TaskWriter {
         }
     }
 
-    /// Returns whether the writer is still open for new lines (used by tasks already in backlog mode).
-    pub(super) fn is_open(&self) -> bool {
-        !self.inner.queue.lock().unwrap_or_else(|p| p.into_inner()).closed
-    }
-
-    /// Enqueues an ordered append for `file`.
-    ///
-    /// When the bounded ordinary queue is temporarily full, atomically registers `(state, file)` on the backlog queue
-    /// (when `register_backlog` is true) and returns [`EnqueueResult::Backpressured`] so the caller buffers the line
-    /// in `TaskState::deferred_lines` without dropping history or blocking the `LocalSet`.
-    pub(super) fn enqueue_append(
-        &self,
-        state: Weak<Mutex<TaskState>>,
-        file: PathBuf,
-        seq: u64,
-        line: String,
-        essential: bool,
-        register_backlog: bool,
-    ) -> EnqueueResult {
+    /// Schedules a task with unflushed lines onto the writer queue. Returns `false` if the writer is already closed or
+    /// failed to start.
+    pub(super) fn schedule(&self, state: Weak<Mutex<TaskState>>, file: PathBuf, min_generation: u64) -> bool {
         if !self.ensure_started() {
-            return EnqueueResult::Unavailable;
+            return false;
         }
         let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
         if q.closed {
-            return EnqueueResult::Unavailable;
+            return false;
         }
-        if !essential && q.ordinary_queued >= q.ordinary_cap {
-            if register_backlog {
-                q.backlogged.push_back((state, file));
-                self.inner.cv.notify_one();
-            }
-            return EnqueueResult::Backpressured;
-        }
-        if !essential {
-            q.ordinary_queued += 1;
-        }
-        q.items.push_back(WriteCmd::Append { state, file, seq, line, essential });
+        q.retry_tasks.retain(|(_, f)| *f != file);
+        q.dirty.push_back(DirtyTask { state, file, min_generation });
         self.inner.cv.notify_one();
-        EnqueueResult::Enqueued
+        true
     }
 
-    /// Enqueues an old log file removal ordered after any earlier appends to it.
+    /// Enqueues an old log file removal ordered with respect to the current writer generation.
     pub(super) fn enqueue_remove(&self, file: PathBuf) {
         if !self.ensure_started() {
             let _ = std::fs::remove_file(file);
             return;
         }
+        let generation = self.current_generation();
         let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
         if q.closed {
             drop(q);
             let _ = std::fs::remove_file(file);
             return;
         }
-        q.items.push_back(WriteCmd::Remove(file));
+        q.retry_tasks.retain(|(_, f)| *f != file);
+        q.removes.push_back((file, generation));
         self.inner.cv.notify_one();
     }
 
-    /// Blocks up to `timeout` until all previously enqueued and deferred task-log writes have been processed.
+    /// Blocks up to `timeout` until all task-log writes and removals emitted before this call have been processed.
     pub(super) fn flush(&self, timeout: Duration) {
         if self.thread.lock().unwrap_or_else(|p| p.into_inner()).is_none() {
             return;
         }
+        let target_generation = self.inner.generation.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::sync_channel(1);
         {
             let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
             if q.closed {
                 return;
             }
-            q.items.push_back(WriteCmd::FlushSync(tx));
+            q.activate_retries(target_generation);
+            q.flushes.push_back(FlushWaiter { target_generation, reply: FlushReply::Sync(tx) });
             self.inner.cv.notify_one();
         }
         let _ = rx.recv_timeout(timeout);
     }
 
-    /// Asynchronously waits up to `timeout` until all previously enqueued and deferred task-log writes have been
-    /// processed, without blocking the current tokio worker thread.
+    /// Asynchronously waits up to `timeout` until all task-log writes and removals emitted before this call have been
+    /// processed, without blocking the current tokio worker thread or waiting for tasks created afterward.
     pub(super) async fn flush_async(&self, timeout: Duration) {
         if self.thread.lock().unwrap_or_else(|p| p.into_inner()).is_none() {
             return;
         }
+        let target_generation = self.inner.generation.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         {
             let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
             if q.closed {
                 return;
             }
-            q.items.push_back(WriteCmd::FlushAsync(tx));
+            q.activate_retries(target_generation);
+            q.flushes.push_back(FlushWaiter { target_generation, reply: FlushReply::Async(tx) });
             self.inner.cv.notify_one();
         }
         let _ = tokio::time::timeout(timeout, rx).await;
     }
 
-    /// Closes the writer and waits up to the shared shutdown budget for queued/deferred writes to drain and the
+    /// Closes the writer and waits up to the shared shutdown budget for queued/retried writes to drain and the
     /// background thread to exit. Subsequent calls (including [`Drop`]) reuse the same deadline and return immediately
     /// once elapsed, detaching a wedged writer thread instead of stalling daemon exit.
     pub(super) fn shutdown(&self) {
@@ -283,9 +325,13 @@ impl TaskWriter {
 
     pub(super) fn shutdown_within(&self, budget: Duration) {
         let has_thread = self.thread.lock().unwrap_or_else(|p| p.into_inner()).is_some();
+        let target_generation = self.inner.generation.fetch_add(1, Ordering::SeqCst);
         let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
         let deadline = *q.shutdown_deadline.get_or_insert_with(|| Instant::now() + budget);
-        q.closed = true;
+        if !q.closed {
+            q.activate_retries(target_generation);
+            q.closed = true;
+        }
         self.inner.cv.notify_all();
         if !has_thread {
             q.exited = true;
@@ -329,26 +375,21 @@ impl Drop for TaskWriter {
     }
 }
 
-struct PendingAppend {
-    state: Weak<Mutex<TaskState>>,
-    seq: u64,
-    line: String,
-}
-
 struct WriterExitGuard(Arc<TaskWriterInner>);
 
 impl Drop for WriterExitGuard {
     fn drop(&mut self) {
         let mut q = self.0.queue.lock().unwrap_or_else(|p| p.into_inner());
+        q.flushes.clear();
         q.exited = true;
         self.0.cv.notify_all();
     }
 }
 
 enum NextWork {
-    AppendBatch { file: PathBuf, batch: Vec<PendingAppend>, delay: Duration },
-    DrainBacklog { state: Weak<Mutex<TaskState>>, file: PathBuf, delay: Duration },
-    NonAppend(WriteCmd),
+    WriteTask { state: Weak<Mutex<TaskState>>, file: PathBuf, delay: Duration, from_retry: bool },
+    Remove(PathBuf),
+    FlushReplies(Vec<FlushReply>),
     Exit,
 }
 
@@ -363,210 +404,206 @@ fn writer_loop(inner: Arc<TaskWriterInner>) {
                 {
                     return;
                 }
-                if !q.items.is_empty() || !q.backlogged.is_empty() {
-                    break;
+                let ready = q.drain_ready_flushes();
+                if !ready.is_empty() {
+                    break NextWork::FlushReplies(ready);
                 }
-                if q.closed {
-                    return;
+                if q.dirty.is_empty() && q.removes.is_empty() && q.pending_retries.is_empty() {
+                    if q.closed {
+                        break NextWork::Exit;
+                    }
+                    q = inner.cv.wait(q).unwrap_or_else(|p| p.into_inner());
+                    continue;
                 }
-                q = inner.cv.wait(q).unwrap_or_else(|p| p.into_inner());
-            }
-            #[cfg(test)]
-            let delay = q.write_delay;
-            #[cfg(not(test))]
-            let delay = Duration::ZERO;
 
-            // Flush barriers must wait until every backlogged task has drained its deferred lines so subscribers and
-            // shutdown recovery observe the complete ordered history.
-            let flush_at_front = matches!(q.items.front(), Some(WriteCmd::FlushSync(_) | WriteCmd::FlushAsync(_)));
-            if (flush_at_front || q.items.is_empty()) && !q.backlogged.is_empty() {
-                let (state, file) = q.backlogged.pop_front().expect("checked non-empty");
-                NextWork::DrainBacklog { state, file, delay }
-            } else if let Some(first) = q.items.pop_front() {
-                match first {
-                    WriteCmd::Append { state, file, seq, line, essential } => {
-                        if !essential {
-                            q.ordinary_queued = q.ordinary_queued.saturating_sub(1);
-                        }
-                        let mut batch = Vec::with_capacity(1);
-                        batch.push(PendingAppend { state, seq, line });
-                        while batch.len() < MAX_COALESCE {
-                            let same_file =
-                                matches!(q.items.front(), Some(WriteCmd::Append { file: f, .. }) if *f == file);
-                            if !same_file {
-                                break;
-                            }
-                            if let Some(WriteCmd::Append { state, seq, line, essential, .. }) = q.items.pop_front() {
-                                if !essential {
-                                    q.ordinary_queued = q.ordinary_queued.saturating_sub(1);
-                                }
-                                batch.push(PendingAppend { state, seq, line });
-                            }
-                        }
-                        NextWork::AppendBatch { file, batch, delay }
+                #[cfg(test)]
+                let delay = q.write_delay;
+                #[cfg(not(test))]
+                let delay = Duration::ZERO;
+
+                // When a flush barrier is waiting, prioritize work emitted up to that barrier's generation so newly
+                // opened tasks (higher generation) neither stall the flush nor get reordered.
+                if let Some(target) = q.flushes.front().map(|f| f.target_generation) {
+                    if let Some(idx) = q.dirty.iter().position(|d| d.min_generation <= target) {
+                        let task = q.dirty.remove(idx).expect("index valid");
+                        break NextWork::WriteTask { state: task.state, file: task.file, delay, from_retry: false };
                     }
-                    WriteCmd::Remove(file) => {
-                        // Drop any pending backlog entries for a file that is being evicted.
-                        q.backlogged.retain(|(_, f)| *f != file);
-                        NextWork::NonAppend(WriteCmd::Remove(file))
+                    if let Some(idx) = q.pending_retries.iter().position(|(_, _, g)| *g <= target) {
+                        let (state, file, _) = q.pending_retries.remove(idx).expect("index valid");
+                        break NextWork::WriteTask { state, file, delay, from_retry: true };
                     }
-                    other => NextWork::NonAppend(other),
+                    if let Some(idx) = q.removes.iter().position(|(_, g)| *g <= target) {
+                        let (file, _) = q.removes.remove(idx).expect("index valid");
+                        q.dirty.retain(|d| d.file != file);
+                        q.retry_tasks.retain(|(_, f)| *f != file);
+                        q.pending_retries.retain(|(_, f, _)| *f != file);
+                        break NextWork::Remove(file);
+                    }
                 }
-            } else {
-                NextWork::Exit
+
+                // Otherwise drain dirty tasks, removals, and pending retries in generation order.
+                let next_dirty_gen = q.dirty.front().map(|d| d.min_generation);
+                let next_remove_gen = q.removes.front().map(|(_, g)| *g);
+                if next_remove_gen.is_some_and(|rg| next_dirty_gen.is_none_or(|dg| rg < dg)) {
+                    let (file, _) = q.removes.pop_front().expect("checked non-empty");
+                    q.dirty.retain(|d| d.file != file);
+                    q.retry_tasks.retain(|(_, f)| *f != file);
+                    q.pending_retries.retain(|(_, f, _)| *f != file);
+                    break NextWork::Remove(file);
+                } else if let Some(task) = q.dirty.pop_front() {
+                    break NextWork::WriteTask { state: task.state, file: task.file, delay, from_retry: false };
+                } else if let Some((state, file, _)) = q.pending_retries.pop_front() {
+                    break NextWork::WriteTask { state, file, delay, from_retry: true };
+                } else if let Some((file, _)) = q.removes.pop_front() {
+                    q.dirty.retain(|d| d.file != file);
+                    q.retry_tasks.retain(|(_, f)| *f != file);
+                    q.pending_retries.retain(|(_, f, _)| *f != file);
+                    break NextWork::Remove(file);
+                }
             }
         };
 
         match work {
-            NextWork::AppendBatch { file, batch, delay } => {
-                if !delay.is_zero() {
-                    std::thread::sleep(delay);
-                }
-                write_append_batch(&file, batch);
-            }
-            NextWork::DrainBacklog { state, file, delay } => {
-                let (batch, more) = take_backlog_batch(&state);
-                if !batch.is_empty() {
-                    if !delay.is_zero() {
-                        std::thread::sleep(delay);
-                    }
-                    write_append_batch(&file, batch);
-                }
-                if more {
-                    // Re-register before returning to the top of the loop so any Flush barrier waits for remaining
-                    // deferred lines from this task.
-                    let mut q = inner.queue.lock().unwrap_or_else(|p| p.into_inner());
-                    q.backlogged.push_back((state, file));
+            NextWork::FlushReplies(replies) => {
+                for r in replies {
+                    r.send();
                 }
             }
-            NextWork::NonAppend(cmd) => handle_non_append(cmd),
+            NextWork::Remove(file) => {
+                let _ = std::fs::remove_file(file);
+            }
+            NextWork::WriteTask { state, file, delay, from_retry } => {
+                write_task_batch(&inner, &state, &file, delay, from_retry);
+            }
             NextWork::Exit => return,
         }
     }
 }
 
-/// Pops up to [`MAX_COALESCE`] deferred lines from a backlogged task while strictly respecting `TaskState -> Queue`
-/// lock ordering (called without holding the queue lock). Clears `in_backlog` atomically once `deferred_lines` empties.
-fn take_backlog_batch(state: &Weak<Mutex<TaskState>>) -> (Vec<PendingAppend>, bool) {
+/// Drains up to [`MAX_COALESCE`] entries strictly from the front of one task's `unflushed` deque in contiguous
+/// sequence order. On transient OS I/O errors, leaves unwritten lines intact in `unflushed` and registers the task for
+/// retry on its next `emit()`, `flush()`, or `shutdown()`.
+///
+/// Strictly maintains `TaskState -> QueueState` lock order (never holds `QueueState` while locking `TaskState`).
+fn write_task_batch(
+    inner: &TaskWriterInner,
+    state: &Weak<Mutex<TaskState>>,
+    file: &Path,
+    delay: Duration,
+    from_retry: bool,
+) {
     let Some(st_arc) = state.upgrade() else {
-        return (Vec::new(), false);
-    };
-    let mut st = st_arc.lock().unwrap_or_else(|p| p.into_inner());
-    if !st.on_disk {
-        st.deferred_lines.clear();
-        st.in_backlog = false;
-        return (Vec::new(), false);
-    }
-    let mut batch = Vec::with_capacity(st.deferred_lines.len().min(MAX_COALESCE));
-    while batch.len() < MAX_COALESCE {
-        let Some(item) = st.deferred_lines.pop_front() else {
-            break;
-        };
-        batch.push(PendingAppend { state: state.clone(), seq: item.seq, line: item.line });
-    }
-    let more = !st.deferred_lines.is_empty();
-    if !more {
-        st.in_backlog = false;
-    }
-    (batch, more)
-}
-
-fn handle_non_append(cmd: WriteCmd) {
-    match cmd {
-        WriteCmd::Remove(file) => {
-            let _ = std::fs::remove_file(file);
-        }
-        WriteCmd::FlushSync(tx) => {
-            let _ = tx.send(());
-        }
-        WriteCmd::FlushAsync(tx) => {
-            let _ = tx.send(());
-        }
-        WriteCmd::Append { .. } => unreachable!("handled in loop"),
-    }
-}
-
-/// Writes a coalesced batch of appends to `file` using a single open/close while preserving per-line all-or-nothing
-/// rollback and updating each task's `flushed_bytes` / in-memory fallback state.
-fn write_append_batch(file: &Path, batch: Vec<PendingAppend>) {
-    let active: Vec<PendingAppend> = batch
-        .into_iter()
-        .filter(|item| item.state.upgrade().is_some_and(|st| st.lock().unwrap_or_else(|p| p.into_inner()).on_disk))
-        .collect();
-    if active.is_empty() {
         return;
+    };
+    let batch: Vec<(u64, String)> = {
+        let mut st = st_arc.lock().unwrap_or_else(|p| p.into_inner());
+        if st.evicted || st.unflushed.is_empty() {
+            if !from_retry {
+                st.writer_queued = false;
+            }
+            st.writer_retry = false;
+            return;
+        }
+        if from_retry {
+            if st.writer_queued {
+                // Already actively scheduled on `dirty` by a concurrent `emit()`.
+                return;
+            }
+            st.writer_queued = true;
+            st.writer_retry = false;
+        }
+        st.unflushed.iter().take(MAX_COALESCE).map(|p| (p.seq, p.line.clone())).collect()
+    };
+    let peeked_last_seq = batch.last().map_or(0, |(s, _)| *s);
+
+    if !delay.is_zero() {
+        std::thread::sleep(delay);
     }
-    let mut handle = match std::fs::OpenOptions::new().create(true).append(true).open(file) {
-        Ok(f) => f,
-        Err(err) => {
-            tracing::warn!("{}", ictl_l10n::log_trf!("写任务日志失败：{err}", "Writing the task log failed: {err}"));
-            for item in active {
-                fallback_to_memory(&item.state);
-            }
-            return;
-        }
-    };
-    let mut pos = match handle.seek(SeekFrom::End(0)) {
-        Ok(p) => p,
-        Err(err) => {
-            tracing::warn!("{}", ictl_l10n::log_trf!("写任务日志失败：{err}", "Writing the task log failed: {err}"));
-            for item in active {
-                fallback_to_memory(&item.state);
-            }
-            return;
-        }
-    };
-    let mut failed = false;
-    for item in active {
-        if failed {
-            fallback_to_memory(&item.state);
-            continue;
-        }
-        let still_on_disk = item.state.upgrade().is_some_and(|st| st.lock().unwrap_or_else(|p| p.into_inner()).on_disk);
-        if !still_on_disk {
-            continue;
-        }
-        let line_bytes = item.line.as_bytes();
-        // All of the line or none of it: a partial write (e.g. ENOSPC) is rolled back to `pos`.
-        match handle.write_all(line_bytes) {
-            Ok(()) => {
-                pos += line_bytes.len() as u64;
-                if let Some(st_arc) = item.state.upgrade() {
-                    let mut st = st_arc.lock().unwrap_or_else(|p| p.into_inner());
-                    if st.on_disk {
-                        st.flushed_bytes = pos;
-                        while st.pending_disk.front().is_some_and(|(s, _)| *s <= item.seq) {
-                            st.pending_disk.pop_front();
+
+    let mut written_count: usize = 0;
+    let mut last_written_seq: u64 = 0;
+    let mut final_pos: u64 = 0;
+    let mut io_failed = false;
+
+    match std::fs::OpenOptions::new().create(true).append(true).open(file) {
+        Ok(mut handle) => match handle.seek(SeekFrom::End(0)) {
+            Ok(mut pos) => {
+                for (seq, line) in &batch {
+                    let line_bytes = line.as_bytes();
+                    // All of the line or none of it: a partial write (e.g. ENOSPC) is rolled back to `pos`.
+                    match handle.write_all(line_bytes) {
+                        Ok(()) => {
+                            pos += line_bytes.len() as u64;
+                            final_pos = pos;
+                            written_count += 1;
+                            last_written_seq = *seq;
+                        }
+                        Err(err) => {
+                            let _ = handle.set_len(pos);
+                            tracing::warn!(
+                                "{}",
+                                ictl_l10n::log_trf!("写任务日志失败：{err}", "Writing the task log failed: {err}")
+                            );
+                            io_failed = true;
+                            break;
                         }
                     }
                 }
             }
             Err(err) => {
-                let _ = handle.set_len(pos);
                 tracing::warn!(
                     "{}",
                     ictl_l10n::log_trf!("写任务日志失败：{err}", "Writing the task log failed: {err}")
                 );
-                failed = true;
-                fallback_to_memory(&item.state);
+                io_failed = true;
             }
+        },
+        Err(err) => {
+            tracing::warn!("{}", ictl_l10n::log_trf!("写任务日志失败：{err}", "Writing the task log failed: {err}"));
+            io_failed = true;
         }
     }
-}
 
-fn fallback_to_memory(state: &Weak<Mutex<TaskState>>) {
-    let Some(st_arc) = state.upgrade() else { return };
     let mut st = st_arc.lock().unwrap_or_else(|p| p.into_inner());
-    if !st.on_disk {
+    if written_count > 0 && !st.evicted {
+        // Confirm strictly contiguous prefix only: every popped item must match the exact front sequence number.
+        let mut popped = 0;
+        for (written_seq, _) in batch.iter().take(written_count) {
+            if st.unflushed.front().is_some_and(|p| p.seq == *written_seq) {
+                st.unflushed.pop_front();
+                popped += 1;
+            } else {
+                break;
+            }
+        }
+        if popped == written_count {
+            st.flushed_bytes = final_pos;
+            st.flushed_seq = last_written_seq;
+        }
+    }
+
+    if st.evicted || st.unflushed.is_empty() {
+        st.writer_queued = false;
+        st.writer_retry = false;
         return;
     }
-    st.disk_prefix_bytes = st.flushed_bytes;
-    st.on_disk = false;
-    st.deferred_lines.clear();
-    st.in_backlog = false;
-    while let Some(entry) = st.pending_disk.pop_front() {
-        st.log.push(entry);
+
+    let new_events_arrived = st.unflushed.back().is_some_and(|p| p.seq > peeked_last_seq);
+    if io_failed && !new_events_arrived {
+        st.writer_queued = false;
+        st.writer_retry = true;
+        let mut q = inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+        q.record_retry(state.clone(), file.to_owned());
+        return;
     }
+
+    // Either this batch succeeded with more unflushed lines remaining, or a brand-new event arrived concurrently while
+    // a failed attempt was in flight (e.g. right after permissions were restored): re-schedule in strict order.
+    let next_min_generation = st.unflushed.front().expect("checked non-empty").generation;
+    st.writer_queued = true;
+    st.writer_retry = false;
+    let mut q = inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+    q.dirty.push_back(DirtyTask { state: state.clone(), file: file.to_owned(), min_generation: next_min_generation });
 }
 
 pub(super) fn encode_line(seq: u64, e: &TaskEvent) -> String {
@@ -858,12 +895,12 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
             status: Status::Running,
             // read again from the file when wanted
             log: Vec::new(),
-            pending_disk: VecDeque::new(),
-            deferred_lines: VecDeque::new(),
-            in_backlog: false,
-            on_disk: true,
+            unflushed: VecDeque::new(),
             flushed_bytes: file_len,
-            disk_prefix_bytes: 0,
+            flushed_seq: last_seq,
+            writer_queued: false,
+            writer_retry: false,
+            evicted: false,
             next_seq: last_seq,
             stored_events,
             stored_bytes: file_len,

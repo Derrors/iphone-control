@@ -6,25 +6,31 @@
 //! are cleared and an explicit `offline` event (with the last successful sample timestamp) is broadcast to existing and
 //! newly connected subscribers; once the daemon recovers, a fresh full snapshot is emitted.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
 
 use super::{Ctx, api, protocol};
 
-/// How often the shared sampler checks daemon snapshots (`info`, `daemon`, `tasks`) while subscribers exist.
+/// How often the shared sampler probes core daemon health (`info`, `daemon`) while subscribers exist.
 const SNAPSHOT_EVERY: Duration = Duration::from_secs(2);
-/// Short independent deadline for each health-sampler RPC so a daemon that accepts socket connections but stops
-/// replying transitions subscribers to `offline` within seconds instead of hanging on the 180 s snapshot timeout.
+/// Short independent deadline for each core daemon snapshot probe so a daemon that accepts socket connections but
+/// stops replying transitions subscribers to `offline` within seconds instead of hanging on the 180 s snapshot timeout.
 const SAMPLE_TIMEOUT: Duration = Duration::from_millis(2500);
 /// Maximum age of a cached online snapshot before a newly arriving (or lagged) subscriber treats it as stale/offline
-/// rather than replaying a cached `Ready` state while a hung sample is still in flight.
-const STALE_AFTER: Duration = Duration::from_secs(4);
-/// Short bound for optional `/api/status` polls inside the sampler so a busy phone never stalls daemon health checks.
-const STATUS_SAMPLE_TIMEOUT: Duration = Duration::from_secs(3);
+/// rather than replaying a cached `Ready` state. Strictly larger than `SNAPSHOT_EVERY + SAMPLE_TIMEOUT` (4.5 s) so a
+/// healthy slow-ish daemon probe within `SAMPLE_TIMEOUT` never falsely expires.
+const STALE_AFTER: Duration = Duration::from_secs(5);
+/// Independent bound for background `task_list` probes (never blocks the core daemon health cadence).
+const TASKS_SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Independent bound for background `/api/status` probes (never blocks the core daemon health cadence).
+const STATUS_SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Independent bound for background signing-account checks (never blocks the core daemon health cadence).
+const SIGNED_IN_SAMPLE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Sample `/api/status` (which touches the phone via the background lane) every N snapshot rounds unless state changed.
 const STATUS_EVERY_ROUNDS: u32 = 5;
 const CHANNEL_CAP: usize = 32;
@@ -92,6 +98,41 @@ impl StateCache {
         }
         *slot = Some(data.clone());
         Some(StateEvent { event, data })
+    }
+
+    /// Updates an optional auxiliary channel (`tasks` or `status`) only while the daemon is currently online, without
+    /// clearing `offline` or extending `last_ok_at` (daemon liveness is owned solely by the core snapshot cadence).
+    pub(super) fn update_aux(&mut self, event: &'static str, value: &Value) -> Option<StateEvent> {
+        if self.offline.is_some() {
+            return None;
+        }
+        let slot = match event {
+            "status" => &mut self.status,
+            "tasks" => &mut self.tasks,
+            _ => return None,
+        };
+        let data = value.to_string();
+        if slot.as_deref() == Some(data.as_str()) {
+            return None;
+        }
+        *slot = Some(data.clone());
+        Some(StateEvent { event, data })
+    }
+
+    /// Updates `signed_in` inside the cached `daemon` event without touching `last_ok_at` or clearing `offline`.
+    pub(super) fn update_signed_in(&mut self, signed_in: bool) -> Option<StateEvent> {
+        if self.offline.is_some() {
+            return None;
+        }
+        let raw = self.daemon.as_deref()?;
+        let mut v: Value = serde_json::from_str(raw).ok()?;
+        if v.get("signed_in").and_then(Value::as_bool) == Some(signed_in) {
+            return None;
+        }
+        v["signed_in"] = json!(signed_in);
+        let data = v.to_string();
+        self.daemon = Some(data.clone());
+        Some(StateEvent { event: "daemon", data })
     }
 
     /// Marks the daemon unreachable, clears stale online snapshots so recovery emits a fresh full snapshot and new
@@ -272,6 +313,18 @@ impl StateHub {
         }
     }
 
+    fn publish_aux(&self, event: &'static str, value: &Value) {
+        if let Some(changed) = self.cache.lock().unwrap_or_else(|p| p.into_inner()).update_aux(event, value) {
+            let _ = self.tx.send(changed);
+        }
+    }
+
+    fn publish_signed_in(&self, signed_in: bool) {
+        if let Some(changed) = self.cache.lock().unwrap_or_else(|p| p.into_inner()).update_signed_in(signed_in) {
+            let _ = self.tx.send(changed);
+        }
+    }
+
     fn publish_offline(&self, error: &str) {
         if let Some(ev) = self.cache.lock().unwrap_or_else(|p| p.into_inner()).mark_offline(error) {
             let _ = self.tx.send(ev);
@@ -287,14 +340,43 @@ impl StateHub {
     }
 }
 
+/// Tracks optional non-blocking auxiliary probe tasks (`signed_in`, `tasks`, `status`) so they never block the core
+/// daemon health cadence and are always aborted on offline transitions or sampler shutdown.
+#[derive(Default)]
+struct AuxProbes {
+    signed_in: Option<JoinHandle<()>>,
+    tasks: Option<JoinHandle<()>>,
+    status: Option<JoinHandle<()>>,
+}
+
+impl AuxProbes {
+    fn abort_all(&mut self) {
+        for slot in [&mut self.signed_in, &mut self.tasks, &mut self.status] {
+            if let Some(h) = slot.take() {
+                h.abort();
+            }
+        }
+    }
+}
+
+impl Drop for AuxProbes {
+    fn drop(&mut self) {
+        self.abort_all();
+    }
+}
+
 async fn run_sampler(weak: Weak<Ctx>) {
     let mut round: u32 = 0;
     let mut prev_device_state: Option<(String, String)> = None;
+    let online_epoch = Arc::new(AtomicU64::new(0));
+    let cached_signed_in = Arc::new(AtomicBool::new(false));
+    let mut aux = AuxProbes::default();
     loop {
         let Some(ctx) = weak.upgrade() else {
             return;
         };
         if ctx.events.tx.receiver_count() == 0 {
+            aux.abort_all();
             ctx.events.cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
             ctx.events.running.store(false, Ordering::SeqCst);
             // A subscriber may have arrived right before `running` was cleared: re-claim if so.
@@ -308,40 +390,93 @@ async fn run_sampler(weak: Weak<Ctx>) {
             return;
         }
 
+        let tick_start = Instant::now();
         let interval = ctx.events.sample_interval();
         let sample_timeout = ctx.events.sample_timeout();
+        let tasks_timeout = sample_timeout.min(TASKS_SAMPLE_TIMEOUT);
         let status_timeout = sample_timeout.min(STATUS_SAMPLE_TIMEOUT);
-        let mut changed_identity = false;
-        match api::sample_state(&ctx, sample_timeout).await {
-            Ok((info, daemon)) => {
-                let key = (
-                    info["udid"].as_str().unwrap_or_default().to_owned(),
-                    info["state"].as_str().unwrap_or_default().to_owned(),
-                );
-                if prev_device_state.as_ref() != Some(&key) {
-                    changed_identity = true;
+        let signed_in_timeout = sample_timeout.min(SIGNED_IN_SAMPLE_TIMEOUT);
+
+        let sleep_for = match crate::daemon_snapshot_timeout(&ctx.socket, sample_timeout).await {
+            Ok(snap) => {
+                let cur_epoch = online_epoch.load(Ordering::SeqCst);
+                let info = api::info_from_snapshot(&ctx, &snap);
+                let daemon = api::daemon_from_snapshot_sync(&snap, cached_signed_in.load(Ordering::SeqCst));
+                let udid = info["udid"].as_str().unwrap_or_default().to_owned();
+                let hid = snap.device.as_ref().is_some_and(|d| d.major_version() >= 27);
+                let key = (udid.clone(), info["state"].as_str().unwrap_or_default().to_owned());
+                let changed_identity = if prev_device_state.as_ref() != Some(&key) {
                     prev_device_state = Some(key);
-                }
+                    true
+                } else {
+                    false
+                };
                 ctx.events.publish("info", &info);
                 ctx.events.publish("daemon", &daemon);
-                if let Ok(Ok(tasks)) = tokio::time::timeout(sample_timeout, protocol::task_list(&ctx.socket)).await {
-                    ctx.events.publish("tasks", &json!(tasks));
+
+                // Refresh signing-account status asynchronously with its own timeout; never stalls daemon health.
+                if aux.signed_in.as_ref().is_none_or(JoinHandle::is_finished) {
+                    let ctx_bg = ctx.clone();
+                    let epoch_bg = online_epoch.clone();
+                    let flag_bg = cached_signed_in.clone();
+                    aux.signed_in = Some(tokio::spawn(async move {
+                        if let Some(val) = api::check_signed_in(&ctx_bg, signed_in_timeout).await {
+                            flag_bg.store(val, Ordering::SeqCst);
+                            if epoch_bg.load(Ordering::SeqCst) == cur_epoch {
+                                ctx_bg.events.publish_signed_in(val);
+                            }
+                        }
+                    }));
                 }
+
+                // Refresh task list asynchronously with its own timeout; never delays the next health tick.
+                if aux.tasks.as_ref().is_none_or(JoinHandle::is_finished) {
+                    let ctx_bg = ctx.clone();
+                    let epoch_bg = online_epoch.clone();
+                    aux.tasks = Some(tokio::spawn(async move {
+                        if let Ok(Ok(tasks)) =
+                            tokio::time::timeout(tasks_timeout, protocol::task_list(&ctx_bg.socket)).await
+                            && epoch_bg.load(Ordering::SeqCst) == cur_epoch
+                        {
+                            ctx_bg.events.publish_aux("tasks", &json!(tasks));
+                        }
+                    }));
+                }
+
+                // Refresh device status asynchronously with its own timeout; slow phone queries never trigger offline.
                 if (round.is_multiple_of(STATUS_EVERY_ROUNDS) || changed_identity)
-                    && let Ok(Ok(status)) = tokio::time::timeout(status_timeout, api::status(&ctx)).await
-                    && status.get("busy").and_then(Value::as_bool) != Some(true)
+                    && aux.status.as_ref().is_none_or(JoinHandle::is_finished)
                 {
-                    ctx.events.publish("status", &status);
+                    let ctx_bg = ctx.clone();
+                    let epoch_bg = online_epoch.clone();
+                    aux.status = Some(tokio::spawn(async move {
+                        if let Ok(Ok(status)) = tokio::time::timeout(
+                            status_timeout,
+                            api::sample_status(&ctx_bg, &udid, hid, status_timeout),
+                        )
+                        .await
+                            && status.get("busy").and_then(Value::as_bool) != Some(true)
+                            && epoch_bg.load(Ordering::SeqCst) == cur_epoch
+                        {
+                            ctx_bg.events.publish_aux("status", &status);
+                        }
+                    }));
                 }
+
+                // Pace core health checks from the start of the tick so a slow reply still refreshes within STALE_AFTER.
+                interval.saturating_sub(tick_start.elapsed()).max(Duration::from_millis(20).min(interval))
             }
             Err(err) => {
+                online_epoch.fetch_add(1, Ordering::SeqCst);
+                aux.abort_all();
                 prev_device_state = None;
-                ctx.events.publish_offline(&err);
+                ctx.events.publish_offline(&err.to_string());
+                interval
             }
-        }
+        };
         round = round.wrapping_add(1);
         drop(ctx);
-        tokio::time::sleep(interval).await;
+        tokio::time::sleep(sleep_for).await;
     }
 }
 

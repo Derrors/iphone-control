@@ -1575,3 +1575,167 @@ async fn state_events_report_offline_when_daemon_accepts_connections_but_hangs()
     server.abort();
     let _ = server.await;
 }
+
+/// P2 regression: slow or hanging optional `/api/status` polls must never delay the core daemon health cadence or
+/// push cached snapshots past `stale_after`, so opening a second subscriber never triggers a false `offline` event.
+#[tokio::test]
+async fn slow_status_query_does_not_mark_healthy_daemon_offline() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let snap_json = serde_json::to_string(&ictl_protocol::DaemonSnapshot {
+        state: ictl_protocol::DeviceState::Ready,
+        device: Some(ictl_protocol::DeviceInfo {
+            udid: "SIM-SLOW-STATUS".into(),
+            name: "Busy Phone".into(),
+            product_type: "iPhone17,1".into(),
+            product_version: "27.0".into(),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let mut held_status = Vec::new();
+        while let Ok((mut peer, _)) = listener.accept().await {
+            let mut line = String::new();
+            if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap_or_default();
+            match req["op"].as_str() {
+                Some("daemon") => {
+                    let reply = Response::text(snap_json.clone());
+                    let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
+                }
+                Some("task_list") => {
+                    let reply = Response::text("[]");
+                    let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
+                }
+                Some("status") => {
+                    // Keep the status probe open without replying (simulates a slow phone status check).
+                    held_status.push(peer);
+                }
+                _ => {
+                    let reply = Response::error("unsupported");
+                    let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
+                }
+            }
+        }
+    });
+
+    let ctx = Arc::new(test_ctx(temp.path(), &socket));
+    // Same ratio as production (interval=2s, sample_timeout=2.5s, stale_after=5s).
+    ctx.events.set_timing(Duration::from_millis(80), Duration::from_millis(250), Duration::from_millis(380));
+
+    let (_init1, mut rx1) = ctx.events.subscribe(&ctx);
+    let (mut got_info, mut got_daemon) = (false, false);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !(got_info && got_daemon) {
+            let ev = rx1.recv().await.unwrap();
+            assert_ne!(ev.event, "offline", "healthy daemon must not go offline during slow status");
+            if ev.event == "info" {
+                got_info = true;
+            } else if ev.event == "daemon" {
+                got_daemon = true;
+            }
+        }
+    })
+    .await
+    .expect("initial Ready events");
+
+    // Wait longer than `stale_after` while `/api/status` stays stalled: core health ticks must keep the cache fresh.
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    let (init2, _rx2) = ctx.events.subscribe(&ctx);
+    assert!(init2.iter().any(|e| e.event == "info"), "new subscriber must see info: {init2:?}");
+    assert!(init2.iter().any(|e| e.event == "daemon"), "new subscriber must see daemon: {init2:?}");
+    assert!(!init2.iter().any(|e| e.event == "offline"), "slow status caused false offline: {init2:?}");
+
+    // Existing subscriber must not have received any false `offline` event either.
+    while let Ok(ev) = rx1.try_recv() {
+        assert_ne!(ev.event, "offline", "existing subscriber received false offline: {ev:?}");
+    }
+
+    drop(rx1);
+    server.abort();
+    let _ = server.await;
+}
+
+/// P2 regression: a stalled `signed_in` check must never block the core daemon health loop from reporting `offline`
+/// when the daemon stops.
+#[tokio::test]
+async fn stalled_signed_in_check_does_not_block_offline_detection() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let snap_json = serde_json::to_string(&ictl_protocol::DaemonSnapshot {
+        state: ictl_protocol::DeviceState::Ready,
+        device: Some(ictl_protocol::DeviceInfo {
+            udid: "SIM-SIGNED-IN".into(),
+            name: "SignedIn iPhone".into(),
+            product_type: "iPhone17,1".into(),
+            product_version: "27.0".into(),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    let mock_daemon = tokio::spawn(async move {
+        while let Ok((mut peer, _)) = listener.accept().await {
+            let mut line = String::new();
+            if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap_or_default();
+            let reply = match req["op"].as_str() {
+                Some("daemon") => Response::text(snap_json.clone()),
+                Some("task_list") => Response::text("[]"),
+                _ => Response::error("unsupported"),
+            };
+            let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
+        }
+    });
+
+    let mut raw_ctx = test_ctx(temp.path(), &socket);
+    raw_ctx.signed_in = Arc::new(|_| Box::pin(std::future::pending::<bool>()));
+    let ctx = Arc::new(raw_ctx);
+    ctx.events.set_timing(Duration::from_millis(50), Duration::from_millis(150), Duration::from_millis(250));
+
+    let (_init1, mut rx1) = ctx.events.subscribe(&ctx);
+    let (mut got_info, mut got_daemon) = (false, false);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !(got_info && got_daemon) {
+            let ev = rx1.recv().await.unwrap();
+            if ev.event == "info" {
+                got_info = true;
+            } else if ev.event == "daemon" {
+                got_daemon = true;
+            }
+        }
+    })
+    .await
+    .expect("initial Ready events even while signed_in pends");
+
+    // Stop the mock daemon while `signed_in` is still hanging forever.
+    mock_daemon.abort();
+    let _ = mock_daemon.await;
+    let _ = std::fs::remove_file(&socket);
+
+    // Existing subscriber must receive `offline` promptly (well below 8 sample timeouts).
+    let off = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let ev = rx1.recv().await.unwrap();
+            if ev.event == "offline" {
+                return ev;
+            }
+        }
+    })
+    .await
+    .expect("offline event must arrive promptly despite stalled signed_in check");
+    let parsed: Value = serde_json::from_str(&off.data).unwrap();
+    assert_eq!(parsed["offline"], true);
+
+    drop(rx1);
+}

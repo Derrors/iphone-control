@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 
 use crate::protocol::{Request, Response, TaskEvent, TaskInfo};
 
-use super::store::{DeferredLine, EnqueueResult, encode_line, read_events_prefix};
+use super::store::{PendingLine, encode_line, read_events_prefix};
 use super::{Asked, End, Status, Subscription, Task, TaskState, cancelled, ended_message, now_ms, refuse};
 
 /// A thought sent this soon after a step started belongs to that step (it comes from the agent's output, which
@@ -75,66 +75,21 @@ impl Task {
             let _ = self.tx.send((seq, e));
             return;
         }
-        if st.on_disk {
-            let outcome = match (self.file.as_deref(), self.writer.as_deref()) {
-                (Some(f), Some(w)) => {
-                    if st.in_backlog || !st.deferred_lines.is_empty() {
-                        // Preserve strict per-task ordering: never let new lines (including `done`) leapfrog earlier
-                        // deferred lines still waiting for the writer thread.
-                        if w.is_open() {
-                            st.deferred_lines.push_back(DeferredLine { seq, line });
-                            EnqueueResult::Backpressured
-                        } else {
-                            EnqueueResult::Unavailable
-                        }
-                    } else {
-                        match w.enqueue_append(
-                            std::sync::Arc::downgrade(&self.st),
-                            f.to_owned(),
-                            seq,
-                            line.clone(),
-                            essential,
-                            true,
-                        ) {
-                            EnqueueResult::Enqueued => EnqueueResult::Enqueued,
-                            EnqueueResult::Backpressured => {
-                                tracing::warn!(
-                                    "{}",
-                                    ictl_l10n::log_trf!(
-                                        "任务 {} 日志写入队列暂时拥塞，将在队列恢复后按序补写",
-                                        "Task {} log writer queue is temporarily full; deferring lines for ordered catch-up writes",
-                                        self.id
-                                    )
-                                );
-                                st.deferred_lines.push_back(DeferredLine { seq, line });
-                                st.in_backlog = true;
-                                EnqueueResult::Backpressured
-                            }
-                            EnqueueResult::Unavailable => EnqueueResult::Unavailable,
-                        }
+        if let Some(f) = self.file.as_deref() {
+            if !st.evicted {
+                let generation = self.writer.as_deref().map_or(0, |w| w.current_generation());
+                st.unflushed.push_back(PendingLine { seq, event: e.clone(), line, generation });
+                st.stored_events += 1;
+                st.stored_bytes = st.stored_bytes.saturating_add(line_bytes);
+                if !st.writer_queued
+                    && let Some(w) = self.writer.as_deref()
+                {
+                    let min_generation = st.unflushed.front().map_or(generation, |p| p.generation);
+                    st.writer_queued = true;
+                    st.writer_retry = false;
+                    if !w.schedule(std::sync::Arc::downgrade(&self.st), f.to_owned(), min_generation) {
+                        st.writer_queued = false;
                     }
-                }
-                _ => EnqueueResult::Unavailable,
-            };
-            match outcome {
-                EnqueueResult::Enqueued | EnqueueResult::Backpressured => {
-                    st.pending_disk.push_back((seq, e.clone()));
-                    st.stored_events += 1;
-                    st.stored_bytes = st.stored_bytes.saturating_add(line_bytes);
-                }
-                EnqueueResult::Unavailable => {
-                    // Writer is unavailable or shutting down: fall back to memory without blocking the LocalSet,
-                    // preserving the flushed prefix + every pending event in order.
-                    st.disk_prefix_bytes = st.flushed_bytes;
-                    st.on_disk = false;
-                    st.deferred_lines.clear();
-                    st.in_backlog = false;
-                    while let Some(entry) = st.pending_disk.pop_front() {
-                        st.log.push(entry);
-                    }
-                    st.log.push((seq, e.clone()));
-                    st.stored_events += 1;
-                    st.stored_bytes = st.stored_bytes.saturating_add(line_bytes);
                 }
             }
         } else {
@@ -143,6 +98,14 @@ impl Task {
             st.stored_bytes = st.stored_bytes.saturating_add(line_bytes);
         }
         let _ = self.tx.send((seq, e));
+    }
+
+    /// Marks this task evicted past [`super::KEEP`] so no late write can recreate its deleted log file.
+    pub(super) fn evict(&self) {
+        let mut st = self.lock();
+        st.evicted = true;
+        st.unflushed.clear();
+        st.writer_retry = false;
     }
 
     fn set_status(&self, st: &mut TaskState, s: Status) {
@@ -160,7 +123,10 @@ impl Task {
     /// then subscribes to `tx` under the lock and stitches any flushed disk prefix with un-flushed / in-memory events.
     pub async fn subscribe(&self) -> Subscription {
         if let Some(w) = self.writer.as_deref() {
-            w.flush_async(Duration::from_secs(2)).await;
+            let needs_flush = !self.lock().unflushed.is_empty();
+            if needs_flush {
+                w.flush_async(Duration::from_secs(2)).await;
+            }
         }
         enum Source {
             File { path: PathBuf, len: u64 },
@@ -172,19 +138,13 @@ impl Task {
             let snap_seq = st.next_seq;
             let ended = !st.status.active();
             let source = match self.file.as_deref() {
-                Some(f) if st.on_disk && st.pending_disk.is_empty() => {
-                    Source::File { path: f.to_owned(), len: st.flushed_bytes }
-                }
-                Some(f) if st.on_disk => Source::Hybrid {
+                Some(f) if st.unflushed.is_empty() => Source::File { path: f.to_owned(), len: st.flushed_bytes },
+                Some(f) => Source::Hybrid {
                     path: Some(f.to_owned()),
                     prefix_len: st.flushed_bytes,
-                    tail: st.pending_disk.iter().cloned().collect(),
+                    tail: st.unflushed.iter().map(|p| (p.seq, p.event.clone())).collect(),
                 },
-                other => Source::Hybrid {
-                    path: other.map(PathBuf::from),
-                    prefix_len: st.disk_prefix_bytes,
-                    tail: st.log.clone(),
-                },
+                None => Source::Hybrid { path: None, prefix_len: 0, tail: st.log.clone() },
             };
             (source, snap_seq, rx, ended)
         };

@@ -203,6 +203,14 @@ pub(crate) fn test_daemon(tag: &str) -> (Arc<Daemon>, std::path::PathBuf) {
     (Daemon::new(Config::from_env(&dir)), dir)
 }
 
+/// Shuts down the daemon's background task-log and event-log writer threads before removing `dir`, preventing
+/// `DirectoryNotEmpty` races with `remove_dir_all` (especially on macOS APFS).
+pub(crate) fn cleanup_test_daemon(d: &Daemon, dir: impl AsRef<std::path::Path>) {
+    d.tasks.shutdown();
+    d.log.shutdown();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn dropping_an_unconfirmed_hid_session_keeps_its_recovery_marker() {
     let (d, dir) = test_daemon("hid-close-ack");
@@ -217,7 +225,7 @@ async fn dropping_an_unconfirmed_hid_session_keeps_its_recovery_marker() {
     g.session.hid_marker = Some(marker.clone());
     hid_closed(&mut g, true, None);
     assert!(!marker.exists() && !g.session.hid_orphans.contains_key("PHONE"));
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }
 
 #[test]
@@ -240,7 +248,7 @@ async fn dropping_the_session_forgets_when_hid_last_closed() {
     g.session.hid_closed_at = Some(Instant::now());
     d.drop_session(&mut g).await;
     assert_eq!(g.session.hid_closed_at, None);
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
@@ -264,7 +272,7 @@ async fn a_gesture_a_lost_session_left_down_is_finished_on_that_phone_only() {
     g.session.hid_marker = crate::hidmark::mark(&dir_m, "PHONE");
     hid_closed(&mut g, false, None);
     assert!(g.session.lost_contact.is_none());
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
@@ -277,7 +285,7 @@ async fn a_marker_an_earlier_daemon_left_is_not_this_daemons() {
     let g = d.inner.lock().await;
     assert!(g.session.hid_orphans.contains_key("PHONE") && !g.session.hid_lost_here.contains("PHONE"));
     drop(g);
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
@@ -292,7 +300,7 @@ async fn a_touch_cannot_continue_on_a_different_connection() {
     assert!(d.check_attachment(&req, &g, g.conn.connected_at - Duration::from_millis(1), None).is_err());
     assert!(d.touch(&mut g, crate::protocol::TouchPhase::Move, 1., 2., None).await.is_err());
     assert!(g.dev.touch_rotation.is_none());
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }
 
 /// Without WDA, the route follows the device and the backend setting: iOS 27 natively by default, the HID fallback
@@ -327,7 +335,7 @@ async fn the_route_without_wda_follows_the_ios_version_and_backend() {
         g.conn.info = version.map(info);
         assert_eq!(kind(d.route(&mut g)), want, "{backend:?} {version:?}");
         drop(g);
-        std::fs::remove_dir_all(dir).unwrap();
+        cleanup_test_daemon(&d, dir);
     }
 }
 
@@ -364,7 +372,7 @@ async fn a_background_check_gives_way_to_actions() {
     assert!(!busy(&d.handle(Request::Status, Instant::now(), bg()).await), "status: 1 s after");
     assert!(busy(&d.handle(Request::AlertCheck, Instant::now(), bg()).await), "the alert check: 4 s after");
     assert!(!busy(&d.handle(Request::AlertCheck, Instant::now(), CallCtx::default()).await), "unless asked outright");
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }
 
 /// An action counts as waiting for the phone (background checks give way) only while it waits for the lock, not
@@ -399,7 +407,7 @@ async fn waiting_for_a_paused_task_doesnt_hold_off_the_checks() {
     assert_eq!(d.waiting.load(SeqCst), 0);
     drop(held);
     assert!(web.await.is_ok());
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }
 
 /// A scoped task's action on the app in front is checked again with the lock held; it can't act blind. Unscoped
@@ -426,7 +434,7 @@ async fn a_scoped_action_is_checked_again_with_the_lock_held() {
     let r = d.scope_recheck(&mut g, &tap, &crate::tasks::Admission::Actor(open), false).await;
     assert!(r.is_ok(), "no scope: nothing to look up");
     drop(g);
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }
 
 /// The app in front, read again with the lock held: within the scope it goes on; another one is refused and
@@ -516,7 +524,7 @@ async fn queued_request_is_dropped_when_caller_is_gone() {
     .await;
     drop(busy);
     assert!(matches!(&r, Response::Error { message, .. } if message.contains("已取消")), "{r:?}");
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }
 
 #[test]
@@ -576,7 +584,7 @@ async fn a_handoff_exposes_errors_and_signing_prompt_while_staying_active_during
     g.conn.handoff = Some(Link::Wifi);
     d.set_state(&mut g, DeviceState::NeedsSigning);
     assert!(g.conn.handoff.is_none());
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
@@ -609,7 +617,7 @@ async fn sleeping_wifi_blocks_actions_and_streams_without_claiming_handoff() {
     g.conn.connected = vec![other];
     let line = d.devices_line(&g).expect("should explain why other USB device is idle");
     assert!(line.contains("phone") && line.contains("other"), "{line}");
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
@@ -630,7 +638,7 @@ async fn dropping_a_tunnel_keeps_usb_wda_and_mjpeg_route() {
     d.drop_tunnel(&mut g).await;
     assert!(g.session.wda.is_some(), "USB WDA does not depend on the CoreDevice tunnel");
     assert!(d.mjpeg_route.borrow().is_some());
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }
 
 /// Over Wi-Fi WDA is reached through the tunnel (D20): dropping the tunnel (a failed HID fallback, the control
@@ -664,7 +672,7 @@ async fn dropping_the_tunnel_drops_wifi_wda_and_its_mjpeg_route() {
     assert!(d.mjpeg_route.borrow().is_none());
     assert_eq!(g.conn.state, DeviceState::WdaStarting { last_error: None }, "not ready on a dead connection");
     tokio::time::timeout(std::time::Duration::from_secs(1), woken).await.expect("a round is asked for at once");
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }
 
 #[test]
@@ -689,7 +697,7 @@ async fn coordinate_from_a_previous_view_is_rejected_before_dispatch() {
         ictl_l10n::scope(ictl_l10n::Lang::Zh, d.handle(Request::Tap { x: 3.0, y: 4.0, count: 1 }, Instant::now(), ctx))
             .await;
     assert!(matches!(r, Response::Error { message, retry_as_gesture: false, .. } if message.contains("画面")));
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
@@ -708,7 +716,7 @@ async fn transient_status_miss_keeps_the_view_and_finger_until_loss_is_confirmed
     assert!(d.confirm_wda_loss(&mut g, true).await);
     assert!(g.dev.display.is_none());
     assert!(g.dev.touch_rotation.is_none());
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
@@ -730,7 +738,7 @@ async fn drag_continuations_only_validate_the_existing_view() {
             matches!(stale, Response::Error { message, retry_as_gesture: false, .. } if message.contains("画面") || message.contains("display changed"))
         );
     }
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
@@ -747,7 +755,7 @@ async fn a_known_view_losing_its_measurement_cannot_start_a_finger() {
     let g = d.inner.lock().await;
     assert!(g.dev.display.is_none());
     assert!(g.dev.touch_rotation.is_none());
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }
 
 /// 批量执行要求的设备不是正在控制的那台（例如拔线后改控了另一台）：不执行
@@ -757,7 +765,7 @@ async fn request_for_another_device_is_refused() {
     let ctx = CallCtx { gone: None, expect_udid: Some("00008130-AAAA".into()), ..Default::default() };
     let r = ictl_l10n::scope(ictl_l10n::Lang::Zh, d.handle(Request::Status, Instant::now(), ctx)).await;
     assert!(matches!(&r, Response::Error { message, .. } if message.contains("设备变了")), "{r:?}");
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }
 
 /// 手机上的描述文件：CMS 外壳里包着 XML plist（同 ictl-sign 的解析方式）
@@ -926,7 +934,7 @@ async fn unlock_reset_re_enables_only_its_device() {
     assert!(text.contains("is removed"), "{text}");
     assert!(!dir.join("logs/UNLOCK-DISABLED").exists() && !d.unlock_cfg(Some("NEW-DEVICE")).disabled_by_failure());
     drop(g);
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }
 
 /// Sets up a daemon connected to a simulated USB phone with an action recorder, returning the daemon, temp dir,
@@ -1024,7 +1032,7 @@ async fn queued_install_and_uninstall_respect_task_pause_takeover_and_stop() {
                         }
                         _ => unreachable!(),
                     }
-                    std::fs::remove_dir_all(dir).unwrap();
+                    cleanup_test_daemon(&d, dir);
                 }
             }
         })
@@ -1099,7 +1107,7 @@ async fn uninstall_rechecks_task_state_after_async_app_resolution() {
                     }
                     _ => unreachable!(),
                 }
-                std::fs::remove_dir_all(dir).unwrap();
+                cleanup_test_daemon(&d, dir);
             }
         })
         .await;
@@ -1152,7 +1160,7 @@ async fn client_cancel_during_uninstall_resolution_returns_not_sent_without_subm
                 assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight), "with_task={with_task}: {resp:?}");
                 assert!(ops.lock().unwrap().is_empty(), "with_task={with_task}: cancelled uninstall reached device!");
                 assert!(d.gate.check_open().is_ok(), "admission pass leaked after cancellation");
-                std::fs::remove_dir_all(dir).unwrap();
+                cleanup_test_daemon(&d, dir);
             }
 
             // Shared preflight check used by UninstallApp, Web, and Resign returns Refused(NotSent) on first read.
@@ -1170,7 +1178,7 @@ async fn client_cancel_during_uninstall_resolution_returns_not_sent_without_subm
                 }
                 _ => panic!("expected Refused on cancelled oneshot"),
             }
-            std::fs::remove_dir_all(dir).unwrap();
+            cleanup_test_daemon(&d, dir);
         })
         .await;
 }
@@ -1209,7 +1217,7 @@ async fn unlock_reset_is_refused_while_busy_and_to_tasks() {
     assert!(matches!(&old, Response::Error { message, .. } if message.contains("--device")), "{old:?}");
     let task = CallCtx { task: Some("some-task-token".into()), ..Default::default() };
     assert!(refused(&d.handle(req(), Instant::now(), task).await));
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }
 
 /// unlock-reset --device takes the UDID of a device connected now, in either case: never a name (which may be
@@ -1243,7 +1251,7 @@ async fn unlock_reset_takes_a_connected_udid_only() {
     let r = d.handle(Request::UnlockResetDevice { udid: Some(A.into()) }, Instant::now(), right).await;
     assert!(!matches!(r, Response::Error { .. }), "{r:?}");
     assert!(!d.unlock_cfg(Some(A)).disabled_by_failure());
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
@@ -1273,7 +1281,7 @@ async fn pure_usb_status_and_empty_device_list_keep_usb_text() {
         g.conn.links.insert("A".into(), vec![Link::Usb, Link::Wifi]);
         let (dual, _) = d.status(&mut g).await;
         assert!(dual.contains(" · USB（Wi-Fi 也可用）"), "{dual}");
-        std::fs::remove_dir_all(dir).unwrap();
+        cleanup_test_daemon(&d, dir);
     })
     .await;
 }
@@ -1303,7 +1311,7 @@ async fn invalidated_usb_route_rejects_requests_without_expect_endpoint_and_hide
     assert!(d.check_attachment(&Request::WebTargets, &g, Instant::now(), None).is_err());
     // Metadata-only requests still work without dialing the invalidated USB handle.
     assert!(d.check_attachment(&Request::ListDevices { links: false }, &g, Instant::now(), None).is_ok());
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
@@ -1350,7 +1358,7 @@ async fn brief_wifi_dropout_preserves_same_lease_for_app_cache_invalidation_whil
     let pass2 = d.gate.admit(Some(crate::admission::Long::Install)).unwrap();
     d.let_go(&mut g).await;
     assert!(!pass2.same_lease(), "letting go of the lease invalidates same_lease");
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }
 
 #[test]
@@ -1388,5 +1396,5 @@ fn registry_scan_caches_steady_state_and_detects_rapid_mutations() {
     // Removing the file updates dir mtime/ctime and invalidates the cache immediately.
     std::fs::remove_file(&pending_path).unwrap();
     assert!(!d.registry_scan().unwrap().any());
-    std::fs::remove_dir_all(dir).unwrap();
+    cleanup_test_daemon(&d, dir);
 }

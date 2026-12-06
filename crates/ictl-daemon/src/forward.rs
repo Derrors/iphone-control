@@ -190,6 +190,6 @@ mod tests {
         let error = d.open_forward(udid).await.err().expect("Wi-Fi bridge refused");
         assert!(error.contains("USB"), "{error}");
         assert_eq!(d.gate.in_progress(), 0);
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 }

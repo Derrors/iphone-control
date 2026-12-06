@@ -762,7 +762,7 @@ mod tests {
         assert!(!current_probe(&g, &old, listed_at));
         g.conn.connected_at += Duration::from_millis(1); // A new session happens to reuse the same address and mux ID.
         assert!(!current_probe(&g, &ep, listed_at));
-        std::fs::remove_dir_all(root).unwrap();
+        crate::core::tests::cleanup_test_daemon(&daemon, root);
     }
 
     #[test]

@@ -239,12 +239,45 @@ impl VideoPipeline {
     }
 
     fn push(&mut self, seq: u16, timestamp: u32, marker: bool, payload: &[u8], watched: bool) -> Vec<CompletedFrame> {
-        let next = *self.next_seq.get_or_insert(seq);
+        let mut out = Vec::new();
+        let next = match self.next_seq {
+            Some(n) => n,
+            None => {
+                // Before the initial sequence number is established, do not lock `next_seq` on a packet that clearly
+                // starts mid-picture (trailing slice with `first_slice_segment_in_pic_flag == 0`, or an FU continuation
+                // fragment): buffer it so an out-of-order first slice/start fragment can still reassemble the complete
+                // initial keyframe instead of emitting/ACKing a partial picture and dropping the earlier packet.
+                if payload_starts_mid_picture(payload) {
+                    if self.reorder.len() >= MAX_REORDER_BUFFER {
+                        self.reorder.clear();
+                        self.keyframe_wanted = true;
+                    }
+                    self.reorder.entry(seq).or_insert_with(|| ReorderPacket {
+                        timestamp,
+                        marker,
+                        payload: payload.to_vec(),
+                    });
+                    return out;
+                }
+                let mut discarded = false;
+                self.reorder.retain(|&k, _| {
+                    let keep = !seq_less_than(k, seq);
+                    if !keep {
+                        discarded = true;
+                    }
+                    keep
+                });
+                if discarded {
+                    self.keyframe_wanted = true;
+                }
+                self.next_seq = Some(seq);
+                seq
+            }
+        };
         if seq_less_than(seq, next) {
-            return Vec::new();
+            return out;
         }
 
-        let mut out = Vec::new();
         if seq == next {
             // In-order fast path: depacketize directly from the incoming slice without copying into `reorder`.
             self.next_seq = Some(next.wrapping_add(1));
@@ -497,6 +530,7 @@ impl Assembler {
         let mut key = false;
         let mut has = [false; 3];
         let mut vcl = false;
+        let mut has_first_slice = false;
         for n in nal_units(&self.current) {
             match nal_type(n) {
                 Some(t @ 32..=34) => {
@@ -507,16 +541,31 @@ impl Assembler {
                     }
                 }
                 Some(t) if t <= 31 => {
+                    if !vcl {
+                        has_first_slice = is_first_slice_nal(n);
+                    }
                     vcl = true;
                     key |= (16..=23).contains(&t);
                 }
                 _ => {}
             }
         }
-        if !vcl || !watched {
+        if !vcl {
             // 留着缓冲区的容量，下一帧接着用
             self.current.clear();
-            return vcl.then_some(None);
+            return None;
+        }
+        if !has_first_slice {
+            // Missing the picture's leading slice (ITU-T H.265 §7.3.6.1 `first_slice_segment_in_pic_flag == 0`):
+            // drop the incomplete frame without broadcasting or ACKing and request a fresh keyframe.
+            self.current.clear();
+            self.dropped = true;
+            return None;
+        }
+        if !watched {
+            // 留着缓冲区的容量，下一帧接着用
+            self.current.clear();
+            return Some(None);
         }
         let data = std::mem::take(&mut self.current);
         let data = if key && has != [true; 3] && self.params.iter().all(Option::is_some) {
@@ -550,10 +599,67 @@ pub(crate) fn nal_units(data: &[u8]) -> Vec<&[u8]> {
     starts.iter().enumerate().map(|(k, &s)| &data[s..starts.get(k + 1).copied().unwrap_or(data.len())]).collect()
 }
 
+/// Returns the raw NAL unit bytes after an Annex-B 3-byte or 4-byte start code.
+fn nal_body(nal: &[u8]) -> Option<&[u8]> {
+    if nal.starts_with(&[0, 0, 0, 1]) { Some(&nal[4..]) } else { nal.strip_prefix(&[0, 0, 1]) }
+}
+
 /// 一个带起始码的 NAL 的类型（HEVC：首字节的第 2～7 位）
 fn nal_type(nal: &[u8]) -> Option<u8> {
-    let body = if nal.starts_with(&[0, 0, 0, 1]) { &nal[4..] } else { nal.strip_prefix(&[0, 0, 1])? };
-    body.first().map(|b| (b >> 1) & 0x3f)
+    nal_body(nal)?.first().map(|b| (b >> 1) & 0x3f)
+}
+
+/// For a raw HEVC VCL NAL unit (`nal_unit_type <= 31`, without Annex-B start code), returns whether ITU-T H.265
+/// §7.3.6.1 `first_slice_segment_in_pic_flag` (byte 2 MSB) is set.
+#[inline]
+fn raw_vcl_is_first_slice(nal: &[u8]) -> bool {
+    nal.get(2).is_some_and(|&b| b & 0x80 != 0)
+}
+
+/// Like [`raw_vcl_is_first_slice`], for an Annex-B framed NAL unit.
+fn is_first_slice_nal(nal: &[u8]) -> bool {
+    nal_body(nal).is_some_and(raw_vcl_is_first_slice)
+}
+
+/// Returns `true` if an RFC 7798 HEVC RTP payload definitely begins mid-NAL or mid-picture (an FU non-start fragment,
+/// or a single VCL slice / AP whose first VCL slice has `first_slice_segment_in_pic_flag == 0`).
+fn payload_starts_mid_picture(payload: &[u8]) -> bool {
+    if payload.len() < HEVC_NAL_HEADER_LEN {
+        return false;
+    }
+    match (payload[0] >> 1) & 0x3f {
+        NAL_TYPE_FU => {
+            if payload.len() < HEVC_NAL_HEADER_LEN + 1 {
+                return true;
+            }
+            let fu_header = payload[2];
+            if fu_header & 0x80 == 0 {
+                return true;
+            }
+            let fu_type = fu_header & 0x3f;
+            fu_type <= 31 && payload.get(3).is_some_and(|&b| b & 0x80 == 0)
+        }
+        NAL_TYPE_AP => {
+            let mut off = HEVC_NAL_HEADER_LEN;
+            while off + 2 <= payload.len() {
+                let size = u16::from_be_bytes([payload[off], payload[off + 1]]) as usize;
+                off += 2;
+                let Some(nal) = payload.get(off..off + size) else {
+                    break;
+                };
+                if nal.len() >= HEVC_NAL_HEADER_LEN {
+                    let t = (nal[0] >> 1) & 0x3f;
+                    if t <= 31 {
+                        return !raw_vcl_is_first_slice(nal);
+                    }
+                }
+                off += size;
+            }
+            false
+        }
+        t if t <= 31 => !raw_vcl_is_first_slice(payload),
+        _ => false,
+    }
 }
 
 /// WebCodecs 的 HEVC 编码串（例如 `hvc1.1.6.L150.B0`），从一帧（关键帧，带 SPS）里的 SPS 算出来
@@ -922,9 +1028,10 @@ mod tests {
     /// with their respective timestamps, never merging frames 2 and 3 or dropping frame 3's ACK.
     #[test]
     fn hevc_cross_frame_reordering_keeps_frames_and_acks_separate() {
-        let f1 = [0x28u8, 0x01, 0x11]; // IDR slice
-        let f2 = [0x02u8, 0x01, 0x22]; // P slice
-        let f3 = [0x02u8, 0x01, 0x33]; // P slice
+        // First slices set H.265 `first_slice_segment_in_pic_flag` (byte 2 bit 7 = 0x80).
+        let f1 = [0x28u8, 0x01, 0x91]; // IDR slice 1
+        let f2 = [0x02u8, 0x01, 0xA2]; // P slice 1
+        let f3 = [0x02u8, 0x01, 0xB3]; // P slice 1
 
         let run = |order: &[(u16, u32, bool, &[u8])]| {
             let mut p = VideoPipeline::new();
@@ -964,8 +1071,8 @@ mod tests {
         let fu_start = [0x62u8, 0x01, 0x81, 0xAA, 0xBB];
         let fu_end = [0x62u8, 0x01, 0x41, 0xCC, 0xDD];
         let mut p = VideoPipeline::new();
-        // Prime cursor with frame 0.
-        let r0 = p.push(10, 100, true, &[0x28, 0x01, 0x01], true);
+        // Prime cursor with frame 0 (first_slice = 1).
+        let r0 = p.push(10, 100, true, &[0x28, 0x01, 0x81], true);
         assert_eq!(r0.len(), 1);
         assert_eq!(r0[0].ack_ts, Some(100));
 
@@ -989,7 +1096,7 @@ mod tests {
         // 1. Out-of-order across 65535 -> 0 boundary.
         let mut p = VideoPipeline::new();
         let mut acks = Vec::new();
-        for &(seq, ts, tag) in &[(65534u16, 100u32, 1u8), (1, 400, 4), (0, 300, 3), (65535, 200, 2)] {
+        for &(seq, ts, tag) in &[(65534u16, 100u32, 0x81u8), (1, 400, 0x84), (0, 300, 0x83), (65535, 200, 0x82)] {
             for done in p.push(seq, ts, true, &[0x02, 0x01, tag], true) {
                 if let Some(t) = done.ack_ts {
                     acks.push(t);
@@ -1001,11 +1108,11 @@ mod tests {
 
         // 2. Gap skip across wraparound: 65534 delivered, 65535 lost, 0..=MAX_REORDER_BUFFER buffered.
         let mut p = VideoPipeline::new();
-        assert_eq!(p.push(65534, 10, true, &[0x02, 0x01, 0x01], true).len(), 1);
+        assert_eq!(p.push(65534, 10, true, &[0x02, 0x01, 0x81], true).len(), 1);
         let mut out_acks = Vec::new();
         for offset in 0u16..=(MAX_REORDER_BUFFER as u16) {
             let ts = 20 + u32::from(offset);
-            for done in p.push(offset, ts, true, &[0x02, 0x01, (offset & 0xff) as u8], true) {
+            for done in p.push(offset, ts, true, &[0x02, 0x01, 0x80 | ((offset & 0x7f) as u8)], true) {
                 if let Some(t) = done.ack_ts {
                     out_acks.push(t);
                 }
@@ -1026,16 +1133,17 @@ mod tests {
     #[test]
     fn hevc_lost_first_slice_never_emits_or_acks_partial_frame() {
         let mut p = VideoPipeline::new();
-        // Frame 1 (seq 1, ts 100): complete single-slice frame.
-        let r1 = p.push(1, 100, true, &[0x28, 0x01, 0x11], true);
+        // Frame 1 (seq 1, ts 100): complete single-slice frame (`first_slice = 1`).
+        let r1 = p.push(1, 100, true, &[0x28, 0x01, 0x91], true);
         assert_eq!(r1.len(), 1);
         assert_eq!(r1[0].ack_ts, Some(100));
 
-        // Frame 2 (ts 200) has two slices: seq 2 (slice 1, marker=false) is LOST; seq 3 (slice 2, marker=true) arrives.
-        assert!(p.push(3, 200, true, &[0x02, 0x01, 0xEE], true).is_empty());
+        // Frame 2 (ts 200) has two slices: seq 2 (slice 1, marker=false) is LOST; seq 3 (slice 2, `first_slice = 0`,
+        // marker=true) arrives.
+        assert!(p.push(3, 200, true, &[0x02, 0x01, 0x2E], true).is_empty());
 
-        // Frame 3 (ts 300) is a complete two-slice frame (seq 4 + seq 5), followed by single-slice frames until the
-        // reorder buffer exceeds MAX_REORDER_BUFFER and skips past seq 2.
+        // Frame 3 (ts 300) is a complete two-slice frame (seq 4 slice 1 `first_slice = 1` + seq 5 slice 2
+        // `first_slice = 0`), followed by single-slice frames until the reorder buffer exceeds MAX_REORDER_BUFFER.
         let mut frames = Vec::new();
         let mut acks = Vec::new();
         let mut collect = |res: Vec<CompletedFrame>| {
@@ -1049,24 +1157,77 @@ mod tests {
             }
         };
         collect(p.push(4, 300, false, &[0x02, 0x01, 0xA1], true));
-        collect(p.push(5, 300, true, &[0x02, 0x01, 0xA2], true));
+        collect(p.push(5, 300, true, &[0x02, 0x01, 0x22], true));
         for offset in 0u16..(MAX_REORDER_BUFFER as u16 - 2) {
             let seq = 6 + offset;
             let ts = 400 + u32::from(offset) * 100;
-            collect(p.push(seq, ts, true, &[0x02, 0x01, (offset as u8).wrapping_add(1)], true));
+            collect(p.push(seq, ts, true, &[0x02, 0x01, 0x80 | ((offset & 0x7f) as u8)], true));
         }
         assert!(p.take_keyframe_wanted(), "gap skip must request a keyframe");
         assert!(!acks.contains(&200), "partial frame (ts 200) must NOT be ACKed: {acks:?}");
         assert!(
-            !frames.iter().any(|f| nal_units(&f.data).iter().any(|n| n.ends_with(&[0x02, 0x01, 0xEE]))),
+            !frames.iter().any(|f| nal_units(&f.data).iter().any(|n| n.ends_with(&[0x02, 0x01, 0x2E]))),
             "partial frame slice 2 must NEVER be broadcast"
         );
         // Frame 3 (ts 300) is contiguous after seq 3 with a new timestamp -> confirmed clean picture start with both slices.
         assert_eq!(acks[0], 300, "resumes at first confirmed clean picture start (ts 300)");
         let f3_nals = nal_units(&frames[0].data);
         assert!(f3_nals.iter().any(|n| n.ends_with(&[0x02, 0x01, 0xA1])), "frame 3 missing slice 1");
-        assert!(f3_nals.iter().any(|n| n.ends_with(&[0x02, 0x01, 0xA2])), "frame 3 missing slice 2");
+        assert!(f3_nals.iter().any(|n| n.ends_with(&[0x02, 0x01, 0x22])), "frame 3 missing slice 2");
         assert_eq!(frames.len(), MAX_REORDER_BUFFER - 1);
         assert_eq!(acks.len(), MAX_REORDER_BUFFER - 1);
+    }
+
+    /// P2 regression: when the very first frame of a stream is a two-slice IDR and packet 2 (slice 2, `marker = true`,
+    /// `first_slice_segment_in_pic_flag = 0`) arrives before packet 1 (slice 1, `first_slice_segment_in_pic_flag = 1`),
+    /// the pipeline must NOT emit or ACK the partial keyframe on packet 2; once packet 1 arrives, both slices assemble
+    /// into one complete keyframe and ACK timestamp 200. If packet 1 never arrives, the partial picture is discarded
+    /// without ACK and a fresh keyframe is requested.
+    #[test]
+    fn hevc_startup_reordered_first_keyframe_never_emits_or_acks_partial_slice() {
+        // Real H.265 IDR_N_LP (type 20 => header [0x28, 0x01]):
+        // slice 1 sets `first_slice_segment_in_pic_flag = 1` (0xAF), slice 2 clears it (0x20).
+        let idr_slice1 = [0x28u8, 0x01, 0xAF, 0x11];
+        let idr_slice2 = [0x28u8, 0x01, 0x20, 0x22];
+
+        // 1. Slice 2 (seq 11, marker=true) arrives first, followed by Slice 1 (seq 10, marker=false).
+        let mut p = VideoPipeline::new();
+        let r_second = p.push(11, 200, true, &idr_slice2, true);
+        assert!(
+            r_second.is_empty(),
+            "trailing slice at startup must not emit or ACK partial keyframe (got {} entries)",
+            r_second.len()
+        );
+        assert!(!p.take_keyframe_wanted());
+
+        let r_first = p.push(10, 200, false, &idr_slice1, true);
+        assert_eq!(r_first.len(), 1, "complete two-slice IDR should emit once slice 1 arrives");
+        assert_eq!(r_first[0].ack_ts, Some(200));
+        let frame = r_first[0].frame.as_ref().expect("keyframe payload");
+        assert!(frame.key);
+        let nals = nal_units(&frame.data);
+        assert_eq!(nals.len(), 2, "must contain both slice 1 and slice 2");
+        assert!(nals[0].ends_with(&idr_slice1), "first NAL must be slice 1");
+        assert!(nals[1].ends_with(&idr_slice2), "second NAL must be slice 2");
+
+        // 2. Slice 2 (seq 11, ts 200) arrives first, slice 1 (seq 10) is LOST, then frame 2 (seq 12, ts 300) arrives.
+        let mut p = VideoPipeline::new();
+        assert!(p.push(11, 200, true, &idr_slice2, true).is_empty());
+        let r_next = p.push(12, 300, true, &[0x02, 0x01, 0x90, 0x33], true);
+        assert_eq!(r_next.len(), 1);
+        assert_eq!(r_next[0].ack_ts, Some(300), "only complete frame 2 may be ACKed, never partial ts 200");
+        assert!(p.take_keyframe_wanted(), "discarded partial initial keyframe must request a fresh keyframe");
+
+        // 3. Startup FU continuation (end fragment, marker=true) arrives before FU start (`first_slice = 1`).
+        let fu_start = [0x62u8, 0x01, 0x94, 0xAF, 0xAA]; // FU start, FuType = 20 (IDR), first_slice = 1
+        let fu_end = [0x62u8, 0x01, 0x54, 0xBB, 0xCC]; // FU end, FuType = 20 (IDR)
+        let mut p = VideoPipeline::new();
+        assert!(p.push(51, 200, true, &fu_end, true).is_empty());
+        let r_fu = p.push(50, 200, false, &fu_start, true);
+        assert_eq!(r_fu.len(), 1);
+        assert_eq!(r_fu[0].ack_ts, Some(200));
+        let f = r_fu[0].frame.as_ref().unwrap();
+        assert!(f.key);
+        assert!(nal_units(&f.data).iter().any(|n| n.ends_with(&[0x28, 0x01, 0xAF, 0xAA, 0xBB, 0xCC])));
     }
 }

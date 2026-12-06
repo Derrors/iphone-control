@@ -84,6 +84,11 @@ impl Tunnel {
 
     /// The session, opened (again) if needed
     pub async fn ax(&mut self) -> Result<&AxSession> {
+        self.ax_within(Instant::now() + CONNECT_WAIT).await
+    }
+
+    /// Opens (or reuses) the accessibility session, bounding both port connection and DTX handshake to `deadline`.
+    async fn ax_within(&mut self, deadline: Instant) -> Result<&AxSession> {
         if !self.ax_open() {
             self.ax = None;
             self.ax_empty_pid = None;
@@ -94,22 +99,27 @@ impl Tunnel {
                 .get(ictl_ax::SERVICE)
                 .map(|s| s.port)
                 .ok_or_else(|| DeviceError::Idevice(format!("the phone offers no {}", ictl_ax::SERVICE)))?;
+            let rem1 = remaining_budget(deadline, Instant::now()).ok_or_else(|| {
+                DeviceError::AxUnanswered(ictl_l10n::text!("连接无障碍服务", "connect to the accessibility service"))
+            })?;
             // the tunnel's own connect has no time limit: one that doesn't come is the tunnel's fault (a timeout, the
             // tunnel is rebuilt), not the accessibility daemon's
             let adapter = &mut self.adapter;
             let stream: Box<dyn ReadWrite> = Box::new(
                 limit(
                     ictl_l10n::text!("连接无障碍服务的端口", "connect to the accessibility service's port"),
-                    CONNECT_WAIT,
+                    rem1.min(CONNECT_WAIT),
                     async { Ok(adapter.connect(port).await?) },
                 )
                 .await?,
             );
-            let s = limit(
-                ictl_l10n::text!("连接无障碍服务", "connect to the accessibility service"),
-                CONNECT_WAIT,
-                async { Ok(AxSession::connect(stream, CONNECT_WAIT).await?) },
-            )
+            let rem2 = remaining_budget(deadline, Instant::now()).ok_or_else(|| {
+                DeviceError::AxUnanswered(ictl_l10n::text!("连接无障碍服务", "connect to the accessibility service"))
+            })?;
+            let hs_wait = rem2.min(CONNECT_WAIT);
+            let s = limit(ictl_l10n::text!("连接无障碍服务", "connect to the accessibility service"), hs_wait, async {
+                Ok(AxSession::connect(stream, hs_wait).await?)
+            })
             .await
             .map_err(|e| match e {
                 DeviceError::Timeout(what) => DeviceError::AxUnanswered(what),
@@ -129,6 +139,15 @@ impl Tunnel {
         }
     }
 
+    /// Like [`Self::close_ax`], clamping teardown to the remaining time before `deadline`.
+    async fn close_ax_within(&mut self, deadline: Instant) {
+        self.ax_empty_pid = None;
+        self.springboard_app = None;
+        if let Some(s) = self.ax.take() {
+            s.close_within(deadline.saturating_duration_since(Instant::now())).await;
+        }
+    }
+
     /// The screen's elements as they are now: a walk of the frontmost app's tree, and (with `overlays`)
     /// SpringBoard's elements over the app. `wait` bounds a session's opening and the first request (an app that just came up builds its
     /// accessibility tree first)
@@ -141,6 +160,7 @@ impl Tunnel {
             let walk_deadline = Instant::now() + WALK_BUDGET;
             (app, walk_deadline, s.walk_report(app, WALK_LIMIT, WALK_BUDGET, 0).await?)
         };
+        let had_initial_elements = !elements.is_empty();
         // A session that lived through the phone locking reads the app's element alone from then on (the passcode
         // keypad up, a new session read 15 elements): read again on a new one. Skip the reconnect when the first walk
         // already hit `WalkCutoff::Timeout` (keep what was read instead of burning a second full budget), on a
@@ -151,28 +171,39 @@ impl Tunnel {
             && let Some(rem) = remaining_budget(walk_deadline, now)
         {
             tracing::debug!("remoteAXService: app {} reads empty, reconnecting ({rem:?} budget left)", app.pid);
-            let prev = elements;
-            self.close_ax().await;
-            let s = self.ax().await?;
-            app = frontmost(s, wait.min(rem)).await?;
-            if let Some(walk_rem) = remaining_budget(walk_deadline, Instant::now()) {
-                let (retry_els, retry_cutoff) = s.walk_report(app, WALK_LIMIT, walk_rem, 0).await?;
-                if retry_els.is_empty() && !prev.is_empty() && retry_cutoff == Some(ictl_ax::WalkCutoff::Timeout) {
-                    elements = prev;
-                    app_cutoff = retry_cutoff;
-                } else {
-                    elements = retry_els;
-                    app_cutoff = retry_cutoff;
+            let prev_app = app;
+            let prev_els = elements;
+            self.close_ax_within(walk_deadline).await;
+            let retry_res = async {
+                let s = self.ax_within(walk_deadline).await?;
+                let frontmost_deadline = (Instant::now() + wait).min(walk_deadline);
+                let new_app = frontmost_until(s, frontmost_deadline).await?;
+                let (retry_els, retry_cutoff) = match remaining_budget(walk_deadline, Instant::now()) {
+                    Some(walk_rem) => s.walk_report(new_app, WALK_LIMIT, walk_rem, 0).await?,
+                    None => (Vec::new(), Some(ictl_ax::WalkCutoff::Timeout)),
+                };
+                Ok::<_, DeviceError>((new_app, retry_els, retry_cutoff))
+            }
+            .await;
+            match retry_res {
+                Ok((new_app, retry_els, retry_cutoff)) => {
+                    (app, elements, app_cutoff) =
+                        resolve_retry_result(prev_app, prev_els, new_app, retry_els, retry_cutoff);
                 }
-            } else {
-                elements = prev;
-                app_cutoff = Some(ictl_ax::WalkCutoff::Timeout);
+                Err(e) if is_timeout_err(&e) && !prev_els.is_empty() => {
+                    // Reconnect or frontmost lookup exhausted `walk_deadline`: preserve the first read's root object
+                    // and elements together so identity remains consistent within the budget.
+                    app = prev_app;
+                    elements = prev_els;
+                    app_cutoff = Some(ictl_ax::WalkCutoff::Timeout);
+                }
+                Err(e) => return Err(e),
             }
         }
         if let Some(reason) = app_cutoff {
             tracing::debug!("remoteAXService: walk cut ({reason:?}) at {} elements", elements.len());
         }
-        if elements.is_empty() {
+        if elements.is_empty() && !(had_initial_elements && app_cutoff == Some(ictl_ax::WalkCutoff::Timeout)) {
             tracing::debug!("remoteAXService: app {} reads no elements on a new session either", app.pid);
             return Err(nothing_read());
         }
@@ -236,6 +267,7 @@ impl Tunnel {
             let s = self.ax().await?;
             s.walk_report(app, WALK_LIMIT, WALK_BUDGET, prune).await?
         };
+        let had_initial_elements = !elements.is_empty();
         let now = Instant::now();
         if should_reconnect_ax(elements.len(), app_cutoff, reused, None, app.pid, now)
             && let Some(rem) = remaining_budget(walk_deadline, now)
@@ -244,47 +276,58 @@ impl Tunnel {
                 "remoteAXService: SpringBoard {} reads empty on alert check, reconnecting ({rem:?} budget left)",
                 app.pid
             );
-            let prev = elements;
-            self.close_ax().await;
-            app = {
-                let s = self.ax().await?;
-                frontmost(s, wait.min(rem)).await?
-            };
-            // Another app may have come to the front during reconnect, or SpringBoard may have restarted under a new
-            // PID; re-check against SpringBoard before walking or claiming `springboard_front: true`.
-            if !is_springboard_front(sb, app.pid) {
-                let (overlays, overlays_cutoff) = self.ax_overlays_report(app.pid).await;
-                sb = self.springboard.map(|(_, p)| p).or(sb);
-                if !is_springboard_front(sb, app.pid) {
-                    return Ok(AxScreen {
-                        app: Vec::new(),
-                        app_complete: true,
-                        app_cutoff: None,
-                        overlays,
-                        overlays_complete: overlays_cutoff.is_none(),
-                        overlays_cutoff,
-                        app_pid: app.pid,
-                        springboard_front: false,
-                        at: Instant::now(),
-                    });
-                }
+            let prev_app = app;
+            let prev_els = elements;
+            self.close_ax_within(walk_deadline).await;
+            let new_app_res = async {
+                let s = self.ax_within(walk_deadline).await?;
+                let frontmost_deadline = (Instant::now() + wait).min(walk_deadline);
+                frontmost_until(s, frontmost_deadline).await
             }
-            if let Some(walk_rem) = remaining_budget(walk_deadline, Instant::now()) {
-                let s = self.ax().await?;
-                let (retry_els, retry_cutoff) = s.walk_report(app, WALK_LIMIT, walk_rem, prune).await?;
-                if retry_els.is_empty() && !prev.is_empty() && retry_cutoff == Some(ictl_ax::WalkCutoff::Timeout) {
-                    elements = prev;
-                    app_cutoff = retry_cutoff;
-                } else {
-                    elements = retry_els;
-                    app_cutoff = retry_cutoff;
+            .await;
+            match new_app_res {
+                Ok(new_app) => {
+                    // Another app may have come to the front during reconnect, or SpringBoard may have restarted under
+                    // a new PID; re-check against SpringBoard before walking or claiming `springboard_front: true`.
+                    if !is_springboard_front(sb, new_app.pid) {
+                        let overlay_deadline = walk_deadline.min(Instant::now() + OVERLAY_BUDGET);
+                        let (overlays, overlays_cutoff) =
+                            self.ax_overlays_report_until(new_app.pid, overlay_deadline).await;
+                        sb = self.springboard.map(|(_, p)| p).or(sb);
+                        if !is_springboard_front(sb, new_app.pid) {
+                            return Ok(AxScreen {
+                                app: Vec::new(),
+                                app_complete: true,
+                                app_cutoff: None,
+                                overlays,
+                                overlays_complete: overlays_cutoff.is_none(),
+                                overlays_cutoff,
+                                app_pid: new_app.pid,
+                                springboard_front: false,
+                                at: Instant::now(),
+                            });
+                        }
+                    }
+                    let (retry_els, retry_cutoff) = match self.ax_within(walk_deadline).await {
+                        Ok(s) => match remaining_budget(walk_deadline, Instant::now()) {
+                            Some(walk_rem) => s.walk_report(new_app, WALK_LIMIT, walk_rem, prune).await?,
+                            None => (Vec::new(), Some(ictl_ax::WalkCutoff::Timeout)),
+                        },
+                        Err(e) if is_timeout_err(&e) => (Vec::new(), Some(ictl_ax::WalkCutoff::Timeout)),
+                        Err(e) => return Err(e),
+                    };
+                    (app, elements, app_cutoff) =
+                        resolve_retry_result(prev_app, prev_els, new_app, retry_els, retry_cutoff);
                 }
-            } else {
-                elements = prev;
-                app_cutoff = Some(ictl_ax::WalkCutoff::Timeout);
+                Err(e) if is_timeout_err(&e) && !prev_els.is_empty() => {
+                    app = prev_app;
+                    elements = prev_els;
+                    app_cutoff = Some(ictl_ax::WalkCutoff::Timeout);
+                }
+                Err(e) => return Err(e),
             }
         }
-        if elements.is_empty() {
+        if elements.is_empty() && !(had_initial_elements && app_cutoff == Some(ictl_ax::WalkCutoff::Timeout)) {
             return Err(nothing_read());
         }
         let springboard_front = is_springboard_front(sb, app.pid);
@@ -310,11 +353,23 @@ impl Tunnel {
 
     /// Same as [`Self::ax_overlays`], returning the specific [`ictl_ax::WalkCutoff`] when the walk stopped early
     pub async fn ax_overlays_report(&mut self, app_pid: i64) -> (Vec<Element>, Option<ictl_ax::WalkCutoff>) {
-        let deadline = Instant::now() + OVERLAY_BUDGET;
+        self.ax_overlays_report_until(app_pid, Instant::now() + OVERLAY_BUDGET).await
+    }
+
+    async fn ax_overlays_report_until(
+        &mut self,
+        app_pid: i64,
+        deadline: Instant,
+    ) -> (Vec<Element>, Option<ictl_ax::WalkCutoff>) {
         let mut tried = None;
         loop {
-            let Some(sb) = self.springboard_pid().await else {
-                return (Vec::new(), Some(ictl_ax::WalkCutoff::Unreadable));
+            let Some(rem) = remaining_budget(deadline, Instant::now()) else {
+                return (Vec::new(), Some(ictl_ax::WalkCutoff::Timeout));
+            };
+            let sb = match tokio::time::timeout(rem, self.springboard_pid()).await {
+                Ok(Some(sb)) => sb,
+                Ok(None) => return (Vec::new(), Some(ictl_ax::WalkCutoff::Unreadable)),
+                Err(_) => return (Vec::new(), Some(ictl_ax::WalkCutoff::Timeout)),
             };
             if sb == app_pid {
                 return (Vec::new(), None);
@@ -323,12 +378,15 @@ impl Tunnel {
             if tried == Some(sb) {
                 return (Vec::new(), Some(ictl_ax::WalkCutoff::Unreadable));
             }
-            let Some(rem) = remaining_budget(deadline, Instant::now()) else {
+            if remaining_budget(deadline, Instant::now()).is_none() {
                 return (Vec::new(), Some(ictl_ax::WalkCutoff::Timeout));
-            };
-            match self.springboard_elements(sb, rem).await {
+            }
+            match self.springboard_elements_until(sb, deadline).await {
                 Ok(r) => return r,
                 Err(e) => {
+                    if is_timeout_err(&e) && remaining_budget(deadline, Instant::now()).is_none() {
+                        return (Vec::new(), Some(ictl_ax::WalkCutoff::Timeout));
+                    }
                     tracing::debug!("SpringBoard's elements: {e}");
                     self.springboard_app = None;
                     // it may have restarted under another number: found again, and read once more if so
@@ -341,24 +399,20 @@ impl Tunnel {
         }
     }
 
-    /// The elements SpringBoard (process `sb`) shows: alerts, banners, the status bar
-    async fn springboard_elements(
+    /// The elements SpringBoard (process `sb`) shows: alerts, banners, the status bar, with session open, root lookup,
+    /// and child walk all sharing the same absolute `deadline`.
+    async fn springboard_elements_until(
         &mut self,
         sb: i64,
-        budget: Duration,
+        deadline: Instant,
     ) -> Result<(Vec<Element>, Option<ictl_ax::WalkCutoff>)> {
         // Ensure the session is open first: reopening clears any stale `springboard_app` from a closed/abandoned one.
-        let _ = self.ax().await?;
-        let root = match self.springboard_app {
-            Some(o) => o,
-            None => {
-                let o = self.ax().await?.app_object(sb).await?;
-                self.springboard_app = Some(o);
-                o
-            }
-        };
-        let s = self.ax().await?;
-        Ok(s.walk_children_report(root, OVERLAY_LIMIT, budget, ictl_ax::tree::trait_bit::STATUS_BAR).await?)
+        let _ = self.ax_within(deadline).await?;
+        let mut root_slot = self.springboard_app;
+        let s = self.ax.as_ref().expect("just opened");
+        let res = walk_overlay_with_session(s, &mut root_slot, sb, OVERLAY_LIMIT, deadline).await;
+        self.springboard_app = root_slot;
+        res
     }
 
     /// Ends axauditd, the phone's process behind remoteAXService; the next connection starts it again. It can get stuck
@@ -482,15 +536,86 @@ fn nothing_read() -> DeviceError {
     DeviceError::AxUnanswered(ictl_l10n::text!("没有读到界面元素", "no screen elements read"))
 }
 
+/// Returns whether `e` represents a timeout during AX session open or request handling.
+fn is_timeout_err(e: &DeviceError) -> bool {
+    matches!(e, DeviceError::Timeout(_) | DeviceError::AxUnanswered(_))
+}
+
+/// Resolves a reconnect retry's outcome against the first read `(prev_app, prev_els)`.
+///
+/// Reuses `(prev_app, prev_els)` on a timed-out empty retry ONLY when `new_app.pid == prev_app.pid` (same app
+/// identity). If another app came to the foreground before the retry timed out (`new_app.pid != prev_app.pid`), never
+/// attaches `prev_els` (from the old app) onto `new_app.pid`.
+fn resolve_retry_result(
+    prev_app: ObjectRef,
+    prev_els: Vec<Element>,
+    new_app: ObjectRef,
+    retry_els: Vec<Element>,
+    retry_cutoff: Option<ictl_ax::WalkCutoff>,
+) -> (ObjectRef, Vec<Element>, Option<ictl_ax::WalkCutoff>) {
+    if retry_els.is_empty() && !prev_els.is_empty() && retry_cutoff == Some(ictl_ax::WalkCutoff::Timeout) {
+        if new_app.pid == prev_app.pid {
+            return (prev_app, prev_els, retry_cutoff);
+        }
+        return (new_app, Vec::new(), retry_cutoff);
+    }
+    (new_app, retry_els, retry_cutoff)
+}
+
+/// Resolves SpringBoard's root object (if not yet cached) and walks its overlay children under a single shared
+/// absolute `deadline`.
+async fn walk_overlay_with_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
+    s: &ictl_ax::Session<S>,
+    root_slot: &mut Option<ObjectRef>,
+    sb: i64,
+    limit: usize,
+    deadline: Instant,
+) -> Result<(Vec<Element>, Option<ictl_ax::WalkCutoff>)> {
+    let root = match *root_slot {
+        Some(o) => o,
+        None => {
+            let Some(rem) = remaining_budget(deadline, Instant::now()) else {
+                return Ok((Vec::new(), Some(ictl_ax::WalkCutoff::Timeout)));
+            };
+            let o = match s.app_object_within(sb, rem).await {
+                Ok(o) => o,
+                Err(ictl_ax::AxError::Timeout(_)) => {
+                    return Ok((Vec::new(), Some(ictl_ax::WalkCutoff::Timeout)));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            *root_slot = Some(o);
+            o
+        }
+    };
+    let Some(walk_rem) = remaining_budget(deadline, Instant::now()) else {
+        return Ok((Vec::new(), Some(ictl_ax::WalkCutoff::Timeout)));
+    };
+    Ok(s.walk_children_report(root, limit, walk_rem, ictl_ax::tree::trait_bit::STATUS_BAR).await?)
+}
+
 /// The frontmost app's element, asked again for up to `wait` while the phone has none (between two apps)
 async fn frontmost(s: &AxSession, wait: Duration) -> Result<ObjectRef> {
-    let deadline = Instant::now() + wait;
+    frontmost_until(s, Instant::now() + wait).await
+}
+
+/// Like [`frontmost`], bounding every `frontmost_app` RPC and retry sleep to the absolute `deadline`.
+async fn frontmost_until<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
+    s: &ictl_ax::Session<S>,
+    deadline: Instant,
+) -> Result<ObjectRef> {
     loop {
-        match s.frontmost_app().await {
+        let Some(rem) = remaining_budget(deadline, Instant::now()) else {
+            return Err(DeviceError::AxUnanswered("remoteAXService: frontmost_app".into()));
+        };
+        match s.frontmost_app_within(rem).await {
             Ok(app) => return Ok(app),
-            Err(ictl_ax::AxError::Protocol(e)) if Instant::now() < deadline => {
+            Err(ictl_ax::AxError::Protocol(e)) => {
+                let Some(left) = remaining_budget(deadline, Instant::now()) else {
+                    return Err(ictl_ax::AxError::Protocol(e).into());
+                };
                 tracing::debug!("remoteAXService: no frontmost app yet: {e}");
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                tokio::time::sleep(Duration::from_millis(200).min(left)).await;
             }
             Err(e) => return Err(e.into()),
         }
@@ -593,5 +718,191 @@ mod wedge_tests {
         assert_eq!(remaining_budget(deadline, t0 + Duration::from_secs(1)), Some(Duration::from_secs(3)));
         assert_eq!(remaining_budget(deadline, deadline), None);
         assert_eq!(remaining_budget(deadline, deadline + Duration::from_millis(50)), None);
+    }
+
+    /// P2 regression: when a reconnect retry times out with no elements after another app (pid 22) came to the
+    /// foreground, `resolve_retry_result` must NEVER attach app A's (pid 11) cached root element onto app B's PID;
+    /// reusing the first read's root element is only allowed when both reads refer to the same app PID.
+    #[test]
+    fn retry_fallback_verifies_app_identity_before_reusing_previous_elements() {
+        let app_a = ObjectRef { pid: 11, id: 1, is_app: true };
+        let app_b = ObjectRef { pid: 22, id: 1, is_app: true };
+        let root_a = Element { object: Some(app_a), label: "AppA".into(), ..Default::default() };
+        let root_b = Element { object: Some(app_b), label: "AppB".into(), ..Default::default() };
+        let timeout = Some(ictl_ax::WalkCutoff::Timeout);
+
+        // App switched A (11) -> B (22) and retry timed out empty: must NOT attach pid 11's root onto pid 22.
+        let (out_app, out_els, out_cutoff) =
+            resolve_retry_result(app_a, vec![root_a.clone()], app_b, Vec::new(), timeout);
+        assert_eq!(out_app.pid, 22);
+        assert!(out_els.is_empty(), "must not attach App A element onto App B: {out_els:?}");
+        assert_eq!(out_cutoff, timeout);
+
+        // Same app A (11) -> A (11) and retry timed out empty: preserves App A's root with matching PID 11.
+        let (out_app, out_els, out_cutoff) =
+            resolve_retry_result(app_a, vec![root_a.clone()], app_a, Vec::new(), timeout);
+        assert_eq!(out_app.pid, 11);
+        assert_eq!(out_els.len(), 1);
+        assert_eq!(out_els[0].pid(), 11);
+        assert_eq!(out_cutoff, timeout);
+
+        // App switched A (11) -> B (22) and retry returned App B elements: returns App B consistently.
+        let (out_app, out_els, out_cutoff) =
+            resolve_retry_result(app_a, vec![root_a.clone()], app_b, vec![root_b], None);
+        assert_eq!(out_app.pid, 22);
+        assert_eq!(out_els.len(), 1);
+        assert_eq!(out_els[0].pid(), 22);
+        assert_eq!(out_cutoff, None);
+
+        // Non-timeout empty retry on same app still returns empty so stuck `axauditd` detection triggers.
+        let (out_app, out_els, out_cutoff) = resolve_retry_result(app_a, vec![root_a], app_a, Vec::new(), None);
+        assert_eq!(out_app.pid, 11);
+        assert!(out_els.is_empty());
+        assert_eq!(out_cutoff, None);
+    }
+
+    /// Encodes a minimal NSKeyedArchiver `AXPTranslatorResponse` returning `obj` for `req_type` (`APP_OBJECT` or
+    /// `FRONTMOST_APP`).
+    fn encode_object_response(req_type: i64, obj: ObjectRef) -> Vec<u8> {
+        use plist::{Dictionary, Uid, Value};
+        // Objects table:
+        // 0: "$null"
+        // 1: root AXPTranslatorResponse dict
+        // 2: AXPTranslationObject dict
+        // 3: objectID integer
+        // 4: $class AXPTranslationObject
+        // 5: $class AXPTranslatorResponse
+        let mut cls_obj = Dictionary::new();
+        cls_obj.insert("$classname".into(), Value::String("AXPTranslationObject".into()));
+        cls_obj.insert("$classes".into(), Value::Array(vec![Value::String("AXPTranslationObject".into())]));
+        let mut cls_resp = Dictionary::new();
+        cls_resp.insert("$classname".into(), Value::String("AXPTranslatorResponse".into()));
+        cls_resp.insert("$classes".into(), Value::Array(vec![Value::String("AXPTranslatorResponse".into())]));
+
+        let mut trans = Dictionary::new();
+        trans.insert("$class".into(), Value::Uid(Uid::new(4)));
+        trans.insert("isApplicationElement".into(), Value::Boolean(obj.is_app));
+        trans.insert("objectID".into(), Value::Uid(Uid::new(3)));
+        trans.insert("pid".into(), Value::Integer(obj.pid.into()));
+
+        let mut resp = Dictionary::new();
+        resp.insert("$class".into(), Value::Uid(Uid::new(5)));
+        resp.insert("associatedRequestType".into(), Value::Integer(req_type.into()));
+        resp.insert("notification".into(), Value::Integer(0i64.into()));
+        resp.insert("error".into(), Value::Integer(0i64.into()));
+        resp.insert("resultData".into(), Value::Uid(Uid::new(2)));
+
+        let mut top = Dictionary::new();
+        top.insert("root".into(), Value::Uid(Uid::new(1)));
+
+        let mut archive = Dictionary::new();
+        archive.insert("$version".into(), Value::Integer(100_000u64.into()));
+        archive.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+        archive.insert("$top".into(), Value::Dictionary(top));
+        archive.insert(
+            "$objects".into(),
+            Value::Array(vec![
+                Value::String("$null".into()),
+                Value::Dictionary(resp),
+                Value::Dictionary(trans),
+                Value::Integer(obj.id.into()),
+                Value::Dictionary(cls_obj),
+                Value::Dictionary(cls_resp),
+            ]),
+        );
+        let mut out = Vec::new();
+        Value::Dictionary(archive).to_writer_binary(&mut out).unwrap();
+        out
+    }
+
+    /// P2 regression: overlay root-object lookup (`app_object`) and child walk must share one absolute deadline so a
+    /// slow `app_object` lookup does not leave a full fresh `OVERLAY_BUDGET` for the walk afterward.
+    #[tokio::test]
+    async fn overlay_root_lookup_and_walk_share_single_absolute_deadline() {
+        use tokio::io::AsyncWriteExt;
+
+        let sb_obj = ObjectRef { pid: 55, id: 1, is_app: true };
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 100u32;
+            while let Ok(f) = ictl_ax::dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let rep = ictl_ax::dtx::reply(&f, Some(plist::Value::Integer(7u64.into())));
+                        let _ = w.write_all(&rep).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        let Some(ictl_ax::Obj::Data(inner)) = f.first_arg() else { continue };
+                        let Ok(req) = ictl_ax::archive::decode(&inner) else { continue };
+                        if req.field("requestType").and_then(ictl_ax::Obj::as_int)
+                            == Some(ictl_ax::session::request::APP_OBJECT as i128)
+                        {
+                            // Delay root-object lookup by 250 ms out of the 500 ms total budget.
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            let body = encode_object_response(ictl_ax::session::request::APP_OBJECT, sb_obj);
+                            let msg = ictl_ax::dtx::invocation(
+                                next_id,
+                                "processDataFromRemoteDevice:",
+                                vec![ictl_ax::archive::encode_data(&body)],
+                                false,
+                            );
+                            next_id += 1;
+                            if w.write_all(&msg).await.is_err() {
+                                return;
+                            }
+                        }
+                        // Leave ATTRIBUTES unanswered so the walk runs until its remaining budget expires.
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let session = ictl_ax::Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        let mut root_slot = None;
+        let t0 = Instant::now();
+        let budget = Duration::from_millis(500);
+        let (els, cutoff) =
+            walk_overlay_with_session(&session, &mut root_slot, sb_obj.pid, OVERLAY_LIMIT, t0 + budget).await.unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(root_slot, Some(sb_obj), "root object resolved and cached");
+        assert!(els.is_empty());
+        assert_eq!(cutoff, Some(ictl_ax::WalkCutoff::Timeout));
+        // Must stay bounded to ~500 ms total (NOT 250 ms + 500 ms = 750 ms).
+        assert!(
+            elapsed < Duration::from_millis(650),
+            "overlay root lookup + walk overran shared 500ms budget: {elapsed:?}"
+        );
+
+        server.abort();
+    }
+
+    /// P2 regression: a slow reconnect handshake or `frontmost_app` lookup during retry must be cut off at the shared
+    /// `walk_deadline` instead of waiting full `CONNECT_WAIT` / `REQUEST_TIMEOUT`.
+    #[tokio::test]
+    async fn slow_frontmost_during_retry_cuts_off_at_shared_deadline() {
+        use tokio::io::AsyncWriteExt;
+
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            while let Ok(f) = ictl_ax::dtx::read_frame(&mut r).await {
+                if f.selector().as_deref() == Some("deviceAPIVersion") {
+                    let rep = ictl_ax::dtx::reply(&f, Some(plist::Value::Integer(7u64.into())));
+                    let _ = w.write_all(&rep).await;
+                }
+                // Intentionally never reply to FRONTMOST_APP.
+            }
+        });
+
+        let session = ictl_ax::Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        let t0 = Instant::now();
+        let err = frontmost_until(&session, t0 + Duration::from_millis(200)).await.unwrap_err();
+        let elapsed = t0.elapsed();
+        assert!(is_timeout_err(&err), "{err:?}");
+        assert!(elapsed < Duration::from_millis(450), "frontmost_until overran 200ms deadline: {elapsed:?}");
+
+        server.abort();
     }
 }

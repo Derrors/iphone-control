@@ -8,18 +8,45 @@
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 pub const MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// Lines kept in memory for zero-I/O `tail()` (status snapshots request 15 lines).
 const RING_CAP: usize = 64;
 /// Bounded queue between `log()` callers and the background writer thread.
 const QUEUE_CAP: usize = 1024;
+/// Maximum time [`EventLog::shutdown`] waits for the background writer thread to drain and exit.
+const SHUTDOWN_BUDGET: Duration = Duration::from_secs(2);
 
 enum LogMsg {
     Line(String),
     Flush(mpsc::SyncSender<()>),
+}
+
+enum WriterLookup {
+    Sender(mpsc::SyncSender<LogMsg>),
+    SpawnFailed,
+    Closed,
+}
+
+#[derive(Debug)]
+struct WriterState {
+    tx: Option<mpsc::SyncSender<LogMsg>>,
+    closed: bool,
+    exited: bool,
+    shutdown_deadline: Option<Instant>,
+}
+
+#[derive(Debug)]
+struct WriterExitGuard(Arc<(Mutex<WriterState>, Condvar)>);
+
+impl Drop for WriterExitGuard {
+    fn drop(&mut self) {
+        let mut st = self.0.0.lock().unwrap_or_else(|p| p.into_inner());
+        st.exited = true;
+        self.0.1.notify_all();
+    }
 }
 
 #[derive(Debug)]
@@ -28,8 +55,51 @@ struct Inner {
     max: u64,
     ring: Mutex<VecDeque<String>>,
     /// Lazily spawned on first `log()`, so unit tests that construct a `Daemon` without logging spawn no extra thread.
-    /// Dropping the last `Arc<Inner>` drops the sender and lets the background writer thread exit cleanly.
-    writer: Mutex<Option<mpsc::SyncSender<LogMsg>>>,
+    /// Dropping the last `Arc<Inner>` or calling [`EventLog::shutdown`] closes the channel and waits up to
+    /// [`SHUTDOWN_BUDGET`] for the writer thread to drain and exit cleanly.
+    writer: Arc<(Mutex<WriterState>, Condvar)>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Inner {
+    fn shutdown(&self) {
+        let has_thread = self.thread.lock().unwrap_or_else(|p| p.into_inner()).is_some();
+        let (lock, cv) = &*self.writer;
+        let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let deadline = *st.shutdown_deadline.get_or_insert_with(|| Instant::now() + SHUTDOWN_BUDGET);
+        st.closed = true;
+        // Dropping the sender closes the channel so the writer drains remaining lines and exits.
+        drop(st.tx.take());
+        if !has_thread {
+            st.exited = true;
+            return;
+        }
+        while !st.exited {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if rem.is_zero() {
+                break;
+            }
+            let (guard, res) = cv.wait_timeout(st, rem).unwrap_or_else(|p| p.into_inner());
+            st = guard;
+            if res.timed_out() {
+                break;
+            }
+        }
+        let exited = st.exited;
+        drop(st);
+        let handle = self.thread.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if exited && let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -45,7 +115,18 @@ impl EventLog {
     fn with_max(dir: &Path, max: u64) -> Self {
         let path = dir.join("daemon.log");
         let seed = read_tail_from_disk(&path, RING_CAP);
-        Self { inner: Arc::new(Inner { path, max, ring: Mutex::new(VecDeque::from(seed)), writer: Mutex::new(None) }) }
+        Self {
+            inner: Arc::new(Inner {
+                path,
+                max,
+                ring: Mutex::new(VecDeque::from(seed)),
+                writer: Arc::new((
+                    Mutex::new(WriterState { tx: None, closed: false, exited: false, shutdown_deadline: None }),
+                    Condvar::new(),
+                )),
+                thread: Mutex::new(None),
+            }),
+        }
     }
 
     #[cfg(test)]
@@ -63,9 +144,8 @@ impl EventLog {
             }
             ring.push_back(line.clone());
         }
-        let sender = self.ensure_writer();
-        match sender {
-            Some(tx) => match tx.try_send(LogMsg::Line(line)) {
+        match self.ensure_writer() {
+            WriterLookup::Sender(tx) => match tx.try_send(LogMsg::Line(line)) {
                 Ok(()) => {}
                 Err(mpsc::TrySendError::Full(_)) => {
                     tracing::warn!("event log writer queue full; dropping line from disk");
@@ -81,7 +161,7 @@ impl EventLog {
                 }
                 Err(mpsc::TrySendError::Disconnected(LogMsg::Flush(_))) => {}
             },
-            None => {
+            WriterLookup::SpawnFailed => {
                 if let Err(e) = append_line(&self.inner.path, self.inner.max, &line) {
                     tracing::warn!(
                         "{}",
@@ -89,6 +169,7 @@ impl EventLog {
                     );
                 }
             }
+            WriterLookup::Closed => {}
         }
     }
 
@@ -96,23 +177,35 @@ impl EventLog {
     /// Called on clean daemon shutdown and before watchdog process exit. Uses `try_send` so a full queue on a wedged
     /// filesystem can never deadlock the watchdog or prevent process exit.
     pub fn flush(&self) {
-        let tx = { self.inner.writer.lock().unwrap_or_else(|p| p.into_inner()).clone() };
+        let tx = { self.inner.writer.0.lock().unwrap_or_else(|p| p.into_inner()).tx.clone() };
         let Some(tx) = tx else { return };
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         if tx.try_send(LogMsg::Flush(ack_tx)).is_ok() {
-            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+            let _ = ack_rx.recv_timeout(SHUTDOWN_BUDGET);
         }
     }
 
-    fn ensure_writer(&self) -> Option<mpsc::SyncSender<LogMsg>> {
-        let mut slot = self.inner.writer.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(tx) = slot.as_ref() {
-            return Some(tx.clone());
+    /// Closes the background event-log writer channel and waits (up to 2 s) for queued lines to drain
+    /// and the writer thread to exit, detaching if the filesystem is wedged.
+    pub fn shutdown(&self) {
+        self.inner.shutdown();
+    }
+
+    fn ensure_writer(&self) -> WriterLookup {
+        let mut thread_slot = self.inner.thread.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = self.inner.writer.0.lock().unwrap_or_else(|p| p.into_inner());
+        if st.closed {
+            return WriterLookup::Closed;
+        }
+        if let Some(tx) = st.tx.as_ref() {
+            return WriterLookup::Sender(tx.clone());
         }
         let (tx, rx) = mpsc::sync_channel::<LogMsg>(QUEUE_CAP);
         let path = self.inner.path.clone();
         let max = self.inner.max;
+        let state_arc = self.inner.writer.clone();
         let spawned = std::thread::Builder::new().name("ictl-eventlog".into()).spawn(move || {
+            let _guard = WriterExitGuard(state_arc);
             while let Ok(msg) = rx.recv() {
                 match msg {
                     LogMsg::Line(line) => {
@@ -130,11 +223,12 @@ impl EventLog {
             }
         });
         match spawned {
-            Ok(_) => {
-                *slot = Some(tx.clone());
-                Some(tx)
+            Ok(h) => {
+                *thread_slot = Some(h);
+                st.tx = Some(tx.clone());
+                WriterLookup::Sender(tx)
             }
-            Err(_) => None,
+            Err(_) => WriterLookup::SpawnFailed,
         }
     }
 
@@ -215,6 +309,8 @@ mod tests {
         // Reopening seeds the ring from disk.
         let reopened = EventLog::with_max(&dir, 64);
         assert_eq!(reopened.tail(5), disk_tail);
+        log.shutdown();
+        reopened.shutdown();
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

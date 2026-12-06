@@ -24,6 +24,9 @@ fn answer_data(r: std::io::Result<Response>) -> Result<Option<protocol::Data>, S
     }
 }
 
+/// Maximum time direct HTTP `/api/daemon` waits for the signing-account check before falling back to `false`.
+const SIGNED_IN_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Screen size in points (portrait) for turning a click on the picture into a tap, and the device the viewer follows.
 /// It follows the device the daemon controls: switched on this page, on another page, with `iphone-control select`,
 /// or automatically after an unplug. The page notices `udid` changing and moves its picture and panels over; until
@@ -33,7 +36,7 @@ pub(super) async fn info(ctx: &Ctx) -> Result<Value, String> {
     Ok(info_from_snapshot(ctx, &s))
 }
 
-fn info_from_snapshot(ctx: &Ctx, s: &ictl_protocol::DaemonSnapshot) -> Value {
+pub(super) fn info_from_snapshot(ctx: &Ctx, s: &ictl_protocol::DaemonSnapshot) -> Value {
     let udid = s.device.as_ref().map(|d| d.udid.as_str()).unwrap_or_default();
     *ctx.udid.lock().unwrap_or_else(|p| p.into_inner()) = udid.to_owned();
     let screen = screen_of(&s.persisted, udid);
@@ -98,10 +101,16 @@ fn elsewhere_json(e: &ictl_protocol::Elsewhere) -> Value {
 /// with [`devices`]'s list too (the same snapshot), so the device panel asks one request less each round
 pub(super) async fn daemon(ctx: &Ctx) -> Result<Value, String> {
     let s = crate::daemon_snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
-    Ok(daemon_from_snapshot(ctx, &s).await)
+    let signed_in = check_signed_in(ctx, SIGNED_IN_TIMEOUT).await.unwrap_or(false);
+    Ok(daemon_from_snapshot_sync(&s, signed_in))
 }
 
-async fn daemon_from_snapshot(ctx: &Ctx, s: &ictl_protocol::DaemonSnapshot) -> Value {
+/// Checks whether a signing account is configured within `timeout`, returning `None` if the check times out.
+pub(super) async fn check_signed_in(ctx: &Ctx, timeout: Duration) -> Option<bool> {
+    tokio::time::timeout(timeout, (ctx.signed_in)(&ctx.data_dir)).await.ok()
+}
+
+pub(super) fn daemon_from_snapshot_sync(s: &ictl_protocol::DaemonSnapshot, signed_in: bool) -> Value {
     let (state, last_error) = state_of(&s.state);
     let claimed_by = match &s.state {
         DeviceState::ClaimedElsewhere { by } => Some(by.as_str()),
@@ -119,7 +128,7 @@ async fn daemon_from_snapshot(ctx: &Ctx, s: &ictl_protocol::DaemonSnapshot) -> V
         "device": s.device.as_ref().map(device_json),
         "auto_unlock": s.auto_unlock && !s.unlock_disabled,
         // the page offers to sign and install WDA (NeedsSigning) only with an Apple ID to sign with
-        "signed_in": (ctx.signed_in)(&ctx.data_dir).await,
+        "signed_in": signed_in,
         // whose viewer this is (`instance add` checks it reaches its own daemon)
         "instance": s.instance.as_ref().map(|i| json!({ "name": i.name, "id": i.id })),
     });
@@ -128,14 +137,6 @@ async fn daemon_from_snapshot(ctx: &Ctx, s: &ictl_protocol::DaemonSnapshot) -> V
         v[k] = list[k].clone();
     }
     v
-}
-
-/// Fetches a single bounded daemon snapshot for the SSE health sampler and derives both `info` and `daemon` payloads.
-pub(super) async fn sample_state(ctx: &Ctx, timeout: Duration) -> Result<(Value, Value), String> {
-    let s = crate::daemon_snapshot_timeout(&ctx.socket, timeout).await.map_err(|e| e.to_string())?;
-    let info = info_from_snapshot(ctx, &s);
-    let daemon = daemon_from_snapshot(ctx, &s).await;
-    Ok((info, daemon))
 }
 
 /// `{ devices: [{ udid, name, model, model_name, family, ios, controlled, elsewhere? }], fixed, auto, no_auto, no_switch }`
@@ -180,6 +181,21 @@ pub(super) async fn status(ctx: &Arc<Ctx>) -> Result<Value, String> {
     let snap = crate::daemon_snapshot(&ctx.socket).await.ok();
     let udid = snap.as_ref().and_then(|s| s.device.as_ref()).map(|d| d.udid.as_str()).unwrap_or_default();
     let hid = snap.as_ref().and_then(|s| s.device.as_ref()).is_some_and(|d| d.major_version() >= 27);
+    let mut v = status_json(&status, hid);
+    if let Some(id) = v["foreground_id"].as_str().map(str::to_owned) {
+        v["foreground"] = app_name(ctx, udid, &id).into();
+    }
+    Ok(v)
+}
+
+/// Bounded background `/api/status` probe for the SSE sampler, reusing the snapshot's `(udid, hid)` without a second
+/// daemon snapshot RPC.
+pub(super) async fn sample_status(ctx: &Arc<Ctx>, udid: &str, hid: bool, timeout: Duration) -> Result<Value, String> {
+    let status = match answer_data(protocol::call_background(&ctx.socket, &Request::Status, Some(timeout)).await)? {
+        Some(protocol::Data::Status(s)) => s,
+        Some(protocol::Data::Busy) => return Ok(json!({"busy": true})),
+        _ => protocol::StatusData::default(),
+    };
     let mut v = status_json(&status, hid);
     if let Some(id) = v["foreground_id"].as_str().map(str::to_owned) {
         v["foreground"] = app_name(ctx, udid, &id).into();

@@ -637,6 +637,6 @@ mod tests {
         assert!(log_text.contains("anisette down"), "{log_text}");
         let notify_lines = log_text.lines().filter(|l| l.contains("通知：") || l.contains("Notification:")).count();
         assert_eq!(notify_lines, 1, "only confirmed expiration should dispatch a notification:\n{log_text}");
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 }

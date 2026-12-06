@@ -438,7 +438,7 @@ mod tests {
                 assert!(d.rotation_sampling.load(SeqCst));
             })
             .await;
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     /// While the device is held (an unlock), a page that goes away ends the wait for the next media stream at once,
@@ -461,7 +461,7 @@ mod tests {
         .await;
         assert!(matches!(reopened, Ok(None)), "ended without the lock");
         drop(held);
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     /// Revoking the stream pass ends `reopen_feed` before taking `inner`, and also stops it after locking if the pass
@@ -485,7 +485,7 @@ mod tests {
         assert!(matches!(reopened, Ok(None)), "revoked stream exited before taking inner");
         assert!(pass.is_revoked());
         drop(held);
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[tokio::test]
@@ -506,6 +506,6 @@ mod tests {
         let g = d.inner.lock().await;
         assert!(g.dev.display.is_none());
         assert!(g.dev.touch_rotation.is_none());
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 }

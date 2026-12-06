@@ -190,7 +190,7 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(50), &mut relayed).await.is_err(), "same device: goes on");
         d.fake_controlled("tablet");
         tokio::time::timeout(Duration::from_secs(1), relayed).await.expect("ended by the switch");
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[tokio::test]
@@ -208,7 +208,7 @@ mod tests {
         assert!(selected(&d, Some("PHONE"), &mut routes).is_ok());
         d.mux_session.send_modify(|generation| *generation += 1);
         assert!(selected(&d, Some("PHONE"), &mut routes).is_err());
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     /// Asked for a device the daemon doesn't control (the page hasn't noticed a switch): refused, nothing opened
@@ -221,6 +221,6 @@ mod tests {
         d.fake_controlled("phone");
         let e = selected(&d, Some("tablet"), &mut routes).err().unwrap();
         assert!(e.contains("changed") || e.contains("变了"), "{e}");
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 }

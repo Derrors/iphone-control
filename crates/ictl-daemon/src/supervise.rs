@@ -693,7 +693,7 @@ mod connection_tests {
         assert!(ran && task.is_active());
         assert!(d.controlled_udid().is_none());
         assert!(d.select_latch.try_lock().is_ok());
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[tokio::test]
@@ -738,7 +738,8 @@ mod connection_tests {
             );
             g = d.inner.lock().await;
         }
-        std::fs::remove_dir_all(dir).unwrap();
+        drop(g);
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 }
 
@@ -768,7 +769,8 @@ mod display_tests {
         assert!(d.record_display_sample(&mut g, None, Some(Rotation::Portrait), false).await);
         assert!(g.dev.display.is_none());
         assert!(g.dev.touch_rotation.is_none());
-        std::fs::remove_dir_all(dir).unwrap();
+        drop(g);
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[tokio::test]
@@ -785,7 +787,8 @@ mod display_tests {
             assert!(g.dev.display.is_none());
             assert!(g.dev.touch_rotation.is_none());
         }
-        std::fs::remove_dir_all(dir).unwrap();
+        drop(g);
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 }
 
@@ -836,7 +839,7 @@ mod upkeep_tests {
         });
         assert!(!daemon.can_auto_resign(&g));
         drop(g);
-        std::fs::remove_dir_all(root).unwrap();
+        crate::core::tests::cleanup_test_daemon(&daemon, root);
     }
 
     #[test]
@@ -885,6 +888,6 @@ mod upkeep_tests {
         assert!(recorded.contains(want_own), "state.json got: {recorded}");
         assert!(!recorded.contains(want_other), "state.json polluted by caller language: {recorded}");
 
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 }

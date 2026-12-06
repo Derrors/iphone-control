@@ -100,35 +100,31 @@ impl Daemon {
         Ok(())
     }
 
-    /// Checks whether a request is still admitted by the active task (and its caller hasn't cancelled).
+    /// Non-blocking pre-flight check of caller cancellation and task admission, safe to call while holding locks.
     ///
-    /// Returns `Ok(true)` when admitted right away, `Ok(false)` when it waited for the task to resume (or a steering
-    /// message was already consumed elsewhere) and the caller must re-acquire its lock and re-validate state, or
-    /// `Err(Response)` when refused/cancelled.
-    pub(crate) async fn check_task_admitted(
+    /// Consumes `gone` at most once: on cancellation it returns [`TaskCheck::Refused`] (`Delivery::NotSent`) directly so
+    /// callers never re-read an already-drained oneshot receiver and accidentally re-enter their dispatch loop.
+    pub(crate) fn preflight_task_check(
         &self,
         req: &Request,
         admission: &crate::tasks::Admission,
-        queued_at: &mut Instant,
         gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
-    ) -> Result<bool, Response> {
+    ) -> TaskCheck {
         if gone.as_mut().is_some_and(|rx| rx.try_recv().is_ok()) {
-            return Err(cancelled().with_failure(Delivery::NotSent, FailureStage::Preflight));
+            *gone = None;
+            return TaskCheck::Refused(cancelled().with_failure(Delivery::NotSent, FailureStage::Preflight));
         }
         match self.tasks.still(admission, req) {
-            crate::tasks::Still::Admitted => Ok(true),
-            crate::tasks::Still::Refused(r) => Err(r.with_failure(Delivery::NotSent, FailureStage::Preflight)),
-            crate::tasks::Still::Said(t) => {
-                if let Some(r) = t.said_refusal(gone) {
-                    return Err(r.with_failure(Delivery::NotSent, FailureStage::Preflight));
-                }
-                Ok(false)
+            crate::tasks::Still::Admitted => TaskCheck::Admitted,
+            crate::tasks::Still::Refused(r) => {
+                TaskCheck::Refused(r.with_failure(Delivery::NotSent, FailureStage::Preflight))
             }
-            crate::tasks::Still::Wait(t) => {
-                t.wait_running(gone).await.map_err(|r| r.with_failure(Delivery::NotSent, FailureStage::Preflight))?;
-                *queued_at = Instant::now();
-                Ok(false)
-            }
+            // answered to the client: the user's messages are taken now (else re-check on next iteration)
+            crate::tasks::Still::Said(t) => match t.said_refusal(gone) {
+                Some(r) => TaskCheck::Refused(r.with_failure(Delivery::NotSent, FailureStage::Preflight)),
+                None => TaskCheck::Retry,
+            },
+            crate::tasks::Still::Wait(t) => TaskCheck::Wait(t),
         }
     }
 
@@ -146,21 +142,15 @@ impl Daemon {
         gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
         counted: bool,
     ) -> Result<tokio::sync::MutexGuard<'a, T>, Response> {
-        use crate::tasks::Still;
         loop {
             let waiting = counted.then(|| Waiting::new(self));
             let g = acquire(lock, gone).await?;
             drop(waiting);
-            match self.tasks.still(admission, req) {
-                Still::Admitted => return Ok(g),
-                Still::Refused(r) => return Err(r),
-                // answered to the client: the user's messages are taken now (else checked again)
-                Still::Said(t) => {
-                    if let Some(r) = t.said_refusal(gone) {
-                        return Err(r);
-                    }
-                }
-                Still::Wait(t) => {
+            match self.preflight_task_check(req, admission, gone) {
+                TaskCheck::Admitted => return Ok(g),
+                TaskCheck::Refused(r) => return Err(r),
+                TaskCheck::Retry => {}
+                TaskCheck::Wait(t) => {
                     drop(g);
                     t.wait_running(gone).await?;
                     *queued_at = Instant::now();
@@ -431,16 +421,27 @@ impl Daemon {
                         Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
                     };
                     let (device, resp_dev, _pass) = {
-                        let g = self.inner.lock().await;
-                        // Re-check task state after waiting for `self.inner` so pause/takeover/stop never slip through.
-                        if !matches!(self.tasks.still(admission, &req), crate::tasks::Still::Admitted)
-                            || ctx.gone.as_mut().is_some_and(|rx| rx.try_recv().is_ok())
-                        {
-                            drop(g);
-                            drop(slot);
-                            match self.check_task_admitted(&req, admission, &mut queued_at, &mut ctx.gone).await {
-                                Ok(_) => continue,
-                                Err(r) => return r,
+                        let g = match acquire(&self.inner, &mut ctx.gone).await {
+                            Ok(g) => g,
+                            Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+                        };
+                        // Re-check caller cancellation and task state after waiting for `self.inner`.
+                        match self.preflight_task_check(&req, admission, &mut ctx.gone) {
+                            TaskCheck::Admitted => {}
+                            TaskCheck::Refused(r) => return r,
+                            TaskCheck::Retry => {
+                                drop(g);
+                                drop(slot);
+                                continue;
+                            }
+                            TaskCheck::Wait(t) => {
+                                drop(g);
+                                drop(slot);
+                                if let Err(r) = t.wait_running(&mut ctx.gone).await {
+                                    return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
+                                }
+                                queued_at = Instant::now();
+                                continue;
                             }
                         }
                         match self.admit_pass(&g, &req, queued_at, received_at, &ctx, None) {
@@ -567,21 +568,27 @@ impl Daemon {
                             Ok(b) => b,
                             Err(e) => return text(Err(e)),
                         };
-                        // Re-check task state after the async app-list resolution and right before submitting the
-                        // destructive uninstall to the device: release `pass` before potentially awaiting resumption
-                        // so pauses/takeovers never block device switches, then re-validate from the start.
+                        // Re-check caller cancellation and task state after the async app-list resolution and right
+                        // before submitting the destructive uninstall to the device: on cancellation return `NotSent`
+                        // immediately without re-entering the loop; on pause/takeover release `pass` first, await
+                        // resumption, then re-validate from the start.
                         drop(g);
-                        let mut pass = Some(pass);
-                        if !matches!(self.tasks.still(admission, &req), crate::tasks::Still::Admitted)
-                            || ctx.gone.as_mut().is_some_and(|rx| rx.try_recv().is_ok())
-                        {
-                            drop(pass.take());
-                            match self.check_task_admitted(&req, admission, &mut queued_at, &mut ctx.gone).await {
-                                Ok(_) => continue,
-                                Err(r) => return r,
+                        match self.preflight_task_check(&req, admission, &mut ctx.gone) {
+                            TaskCheck::Admitted => break (device, pass, bid),
+                            TaskCheck::Refused(r) => return r,
+                            TaskCheck::Retry => {
+                                drop(pass);
+                                continue;
+                            }
+                            TaskCheck::Wait(t) => {
+                                drop(pass);
+                                if let Err(r) = t.wait_running(&mut ctx.gone).await {
+                                    return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
+                                }
+                                queued_at = Instant::now();
+                                continue;
                             }
                         }
-                        break (device, pass.expect("still held"), bid);
                     };
                     #[cfg(test)]
                     let r = if let Some(ops) = self.test_device_ops.lock().unwrap_or_else(|p| p.into_inner()).clone() {
@@ -661,9 +668,17 @@ impl Daemon {
         if g.session.wda.as_ref().is_some_and(|w| w.stalled()) {
             self.restart_stalled_wda(g).await;
         }
+        let mut caller_cancelled = false;
         let mut may_continue = |req: &Request| {
-            !ctx.gone.as_mut().is_some_and(|rx| rx.try_recv().is_ok())
-                && matches!(self.tasks.still(admission, req), crate::tasks::Still::Admitted)
+            if caller_cancelled {
+                return false;
+            }
+            if ctx.gone.as_mut().is_some_and(|rx| rx.try_recv().is_ok()) {
+                caller_cancelled = true;
+                ctx.gone = None;
+                return false;
+            }
+            matches!(self.tasks.still(admission, req), crate::tasks::Still::Admitted)
         };
         let response = if background {
             // an action that comes meanwhile gets the phone at once: the check is read-only, dropping it is safe
@@ -1099,6 +1114,18 @@ fn gave_way() -> Response {
         crate::protocol::Outcome::default(),
         Some(crate::protocol::Data::Busy),
     )
+}
+
+/// Non-blocking result of [`Daemon::preflight_task_check`].
+pub(crate) enum TaskCheck {
+    /// Caller is still alive and the task still admits this request; proceed without dropping locks.
+    Admitted,
+    /// Caller cancelled or the task refused this request; return immediately with `Delivery::NotSent`.
+    Refused(Response),
+    /// A pending steering note was consumed elsewhere; release locks and loop to re-check.
+    Retry,
+    /// Task is paused/takeover/waiting; release locks/passes, await [`crate::tasks::Task::wait_running`], then loop.
+    Wait(Arc<crate::tasks::Task>),
 }
 
 /// What [`Daemon::scope_gate`] found: whether the user was asked, and whether what they allowed was an action on a

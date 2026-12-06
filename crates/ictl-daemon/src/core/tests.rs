@@ -1105,6 +1105,76 @@ async fn uninstall_rechecks_task_state_after_async_app_resolution() {
         .await;
 }
 
+/// P1 regression: when the client cancels (`CallCtx::gone`) while `UninstallApp` is resolving its target bundle ID
+/// (and the task is still running / admitted, or there is no task), the daemon must return `Delivery::NotSent` right
+/// away without consuming the one-shot cancellation signal twice, looping back, or submitting uninstall to the device.
+#[tokio::test]
+async fn client_cancel_during_uninstall_resolution_returns_not_sent_without_submitting() {
+    use crate::protocol::{Delivery, FailureStage};
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            for with_task in [true, false] {
+                let (d, dir, ops, _ipa) = simulated_phone_daemon(&format!("p1-uninstall-cancel-{with_task}"));
+                let entered = Arc::new(tokio::sync::Notify::new());
+                let release = Arc::new(tokio::sync::Notify::new());
+                *d.test_uninstall_resolve.lock().unwrap() = Some(UninstallResolveHook {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                    bundle_id: "com.example.demo".into(),
+                });
+                let token = if with_task {
+                    let task = d.tasks.open("取消卸载测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
+                    Some(crate::tasks::Tasks::token_of(&task).to_owned())
+                } else {
+                    None
+                };
+                let (gone_tx, gone_rx) = tokio::sync::oneshot::channel();
+                let d2 = d.clone();
+                let req_task = tokio::task::spawn_local(async move {
+                    let ctx = CallCtx { task: token, gone: Some(gone_rx), ..Default::default() };
+                    d2.handle(Request::UninstallApp { app: "Demo".into() }, Instant::now(), ctx).await
+                });
+
+                tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.expect("entered resolve hook");
+                // Caller cancels while the task remains running and admitted.
+                gone_tx.send(()).unwrap();
+                release.notify_one();
+
+                let resp = tokio::time::timeout(Duration::from_secs(2), req_task).await.unwrap().unwrap();
+                let req = Request::UninstallApp { app: "Demo".into() };
+                assert!(
+                    matches!(resp, Response::Error { .. }),
+                    "with_task={with_task}: expected refusal, got {resp:?}"
+                );
+                assert_eq!(resp.delivery(&req), Delivery::NotSent, "with_task={with_task}: {resp:?}");
+                assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight), "with_task={with_task}: {resp:?}");
+                assert!(ops.lock().unwrap().is_empty(), "with_task={with_task}: cancelled uninstall reached device!");
+                assert!(d.gate.check_open().is_ok(), "admission pass leaked after cancellation");
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+
+            // Shared preflight check used by UninstallApp, Web, and Resign returns Refused(NotSent) on first read.
+            let (d, dir, _ops, _ipa) = simulated_phone_daemon("p1-preflight-cancel");
+            let task = d.tasks.open("通用取消测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
+            let admission = crate::tasks::Admission::Actor(task);
+            let req = Request::WebTargets;
+            let (gone_tx, gone_rx) = tokio::sync::oneshot::channel();
+            gone_tx.send(()).unwrap();
+            let mut gone = Some(gone_rx);
+            match d.preflight_task_check(&req, &admission, &mut gone) {
+                crate::core::TaskCheck::Refused(resp) => {
+                    assert_eq!(resp.delivery(&req), Delivery::NotSent);
+                    assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight));
+                }
+                _ => panic!("expected Refused on cancelled oneshot"),
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        })
+        .await;
+}
+
 fn connect(g: &mut Inner, udid: &str, name: &str) {
     g.conn.connected.push(Endpoint {
         udid: udid.into(),

@@ -135,21 +135,39 @@ impl Tunnel {
     pub async fn ax_screen(&mut self, wait: Duration, overlays: bool) -> Result<AxScreen> {
         let sb = self.springboard_pid().await;
         let reused = self.ax_open();
-        let (mut app, (mut elements, mut app_cutoff)) = {
+        let (mut app, walk_deadline, (mut elements, mut app_cutoff)) = {
             let s = self.ax().await?;
             let app = frontmost(s, wait).await?;
-            (app, s.walk_report(app, WALK_LIMIT, WALK_BUDGET, 0).await?)
+            let walk_deadline = Instant::now() + WALK_BUDGET;
+            (app, walk_deadline, s.walk_report(app, WALK_LIMIT, WALK_BUDGET, 0).await?)
         };
         // A session that lived through the phone locking reads the app's element alone from then on (the passcode
-        // keypad up, a new session read 15 elements): read again on a new one. Skip the reconnect on a brand-new
-        // session for len == 1, or for a non-SpringBoard app (e.g. a game) recently confirmed empty on this session;
-        // 0 elements always retries once on a fresh session before reporting axauditd stuck.
-        if should_reconnect_ax(elements.len(), reused, self.ax_empty_pid, app.pid, Instant::now()) {
-            tracing::debug!("remoteAXService: app {} reads empty, reconnecting", app.pid);
+        // keypad up, a new session read 15 elements): read again on a new one. Skip the reconnect when the first walk
+        // already hit `WalkCutoff::Timeout` (keep what was read instead of burning a second full budget), on a
+        // brand-new session for len == 1, or for a non-SpringBoard app (e.g. a game) recently confirmed empty on this
+        // session; 0 elements (without timeout) retries once on a fresh session using only the remaining budget.
+        let now = Instant::now();
+        if should_reconnect_ax(elements.len(), app_cutoff, reused, self.ax_empty_pid, app.pid, now)
+            && let Some(rem) = remaining_budget(walk_deadline, now)
+        {
+            tracing::debug!("remoteAXService: app {} reads empty, reconnecting ({rem:?} budget left)", app.pid);
+            let prev = elements;
             self.close_ax().await;
             let s = self.ax().await?;
-            app = frontmost(s, wait).await?;
-            (elements, app_cutoff) = s.walk_report(app, WALK_LIMIT, WALK_BUDGET, 0).await?;
+            app = frontmost(s, wait.min(rem)).await?;
+            if let Some(walk_rem) = remaining_budget(walk_deadline, Instant::now()) {
+                let (retry_els, retry_cutoff) = s.walk_report(app, WALK_LIMIT, walk_rem, 0).await?;
+                if retry_els.is_empty() && !prev.is_empty() && retry_cutoff == Some(ictl_ax::WalkCutoff::Timeout) {
+                    elements = prev;
+                    app_cutoff = retry_cutoff;
+                } else {
+                    elements = retry_els;
+                    app_cutoff = retry_cutoff;
+                }
+            } else {
+                elements = prev;
+                app_cutoff = Some(ictl_ax::WalkCutoff::Timeout);
+            }
         }
         if let Some(reason) = app_cutoff {
             tracing::debug!("remoteAXService: walk cut ({reason:?}) at {} elements", elements.len());
@@ -164,7 +182,8 @@ impl Tunnel {
         let sb = self.springboard.map(|(_, p)| p).or(sb);
         let springboard_front = sb == Some(app.pid);
         let now = Instant::now();
-        self.ax_empty_pid = next_empty_pid(self.ax_empty_pid, elements.len(), springboard_front, app.pid, now);
+        self.ax_empty_pid =
+            next_empty_pid(self.ax_empty_pid, elements.len(), app_cutoff, springboard_front, app.pid, now);
         Ok(AxScreen {
             app: elements,
             app_complete: app_cutoff.is_none(),
@@ -212,16 +231,24 @@ impl Tunnel {
             }
         }
         let prune = ictl_ax::tree::trait_bit::STATUS_BAR;
+        let walk_deadline = Instant::now() + WALK_BUDGET;
         let (mut elements, mut app_cutoff) = {
             let s = self.ax().await?;
             s.walk_report(app, WALK_LIMIT, WALK_BUDGET, prune).await?
         };
-        if should_reconnect_ax(elements.len(), reused, None, app.pid, Instant::now()) {
-            tracing::debug!("remoteAXService: SpringBoard {} reads empty on alert check, reconnecting", app.pid);
+        let now = Instant::now();
+        if should_reconnect_ax(elements.len(), app_cutoff, reused, None, app.pid, now)
+            && let Some(rem) = remaining_budget(walk_deadline, now)
+        {
+            tracing::debug!(
+                "remoteAXService: SpringBoard {} reads empty on alert check, reconnecting ({rem:?} budget left)",
+                app.pid
+            );
+            let prev = elements;
             self.close_ax().await;
             app = {
                 let s = self.ax().await?;
-                frontmost(s, wait).await?
+                frontmost(s, wait.min(rem)).await?
             };
             // Another app may have come to the front during reconnect, or SpringBoard may have restarted under a new
             // PID; re-check against SpringBoard before walking or claiming `springboard_front: true`.
@@ -242,8 +269,20 @@ impl Tunnel {
                     });
                 }
             }
-            let s = self.ax().await?;
-            (elements, app_cutoff) = s.walk_report(app, WALK_LIMIT, WALK_BUDGET, prune).await?;
+            if let Some(walk_rem) = remaining_budget(walk_deadline, Instant::now()) {
+                let s = self.ax().await?;
+                let (retry_els, retry_cutoff) = s.walk_report(app, WALK_LIMIT, walk_rem, prune).await?;
+                if retry_els.is_empty() && !prev.is_empty() && retry_cutoff == Some(ictl_ax::WalkCutoff::Timeout) {
+                    elements = prev;
+                    app_cutoff = retry_cutoff;
+                } else {
+                    elements = retry_els;
+                    app_cutoff = retry_cutoff;
+                }
+            } else {
+                elements = prev;
+                app_cutoff = Some(ictl_ax::WalkCutoff::Timeout);
+            }
         }
         if elements.is_empty() {
             return Err(nothing_read());
@@ -271,6 +310,7 @@ impl Tunnel {
 
     /// Same as [`Self::ax_overlays`], returning the specific [`ictl_ax::WalkCutoff`] when the walk stopped early
     pub async fn ax_overlays_report(&mut self, app_pid: i64) -> (Vec<Element>, Option<ictl_ax::WalkCutoff>) {
+        let deadline = Instant::now() + OVERLAY_BUDGET;
         let mut tried = None;
         loop {
             let Some(sb) = self.springboard_pid().await else {
@@ -283,7 +323,10 @@ impl Tunnel {
             if tried == Some(sb) {
                 return (Vec::new(), Some(ictl_ax::WalkCutoff::Unreadable));
             }
-            match self.springboard_elements(sb).await {
+            let Some(rem) = remaining_budget(deadline, Instant::now()) else {
+                return (Vec::new(), Some(ictl_ax::WalkCutoff::Timeout));
+            };
+            match self.springboard_elements(sb, rem).await {
                 Ok(r) => return r,
                 Err(e) => {
                     tracing::debug!("SpringBoard's elements: {e}");
@@ -299,7 +342,11 @@ impl Tunnel {
     }
 
     /// The elements SpringBoard (process `sb`) shows: alerts, banners, the status bar
-    async fn springboard_elements(&mut self, sb: i64) -> Result<(Vec<Element>, Option<ictl_ax::WalkCutoff>)> {
+    async fn springboard_elements(
+        &mut self,
+        sb: i64,
+        budget: Duration,
+    ) -> Result<(Vec<Element>, Option<ictl_ax::WalkCutoff>)> {
         // Ensure the session is open first: reopening clears any stale `springboard_app` from a closed/abandoned one.
         let _ = self.ax().await?;
         let root = match self.springboard_app {
@@ -311,7 +358,7 @@ impl Tunnel {
             }
         };
         let s = self.ax().await?;
-        Ok(s.walk_children_report(root, OVERLAY_LIMIT, OVERLAY_BUDGET, ictl_ax::tree::trait_bit::STATUS_BAR).await?)
+        Ok(s.walk_children_report(root, OVERLAY_LIMIT, budget, ictl_ax::tree::trait_bit::STATUS_BAR).await?)
     }
 
     /// Ends axauditd, the phone's process behind remoteAXService; the next connection starts it again. It can get stuck
@@ -367,20 +414,32 @@ impl Tunnel {
 /// How long a remembered empty-app PID stays valid within one AX session (matches `ictl-daemon`'s `PidCache::FOR`)
 const AX_EMPTY_PID_TTL: Duration = Duration::from_secs(10 * 60);
 
+/// Returns the non-zero time remaining before `deadline`, or `None` once the budget is exhausted.
+fn remaining_budget(deadline: Instant, now: Instant) -> Option<Duration> {
+    let rem = deadline.saturating_duration_since(now);
+    (!rem.is_zero()).then_some(rem)
+}
+
 /// Whether a read of `len` elements should close and reopen the accessibility session and try once more.
 ///
-/// - Zero elements (`len == 0`) always retries once on a fresh session (even if the current session was freshly
-///   opened) before reporting `axauditd` stuck (#152).
-/// - A session kept across a phone lock can return only the app's root element (`len == 1`) until reconnected.
-///   A freshly opened session (`!reused`) cannot be stale in that way, and a non-SpringBoard app (e.g. a game)
-///   recently confirmed empty on this session (`known_empty_pid`) should not trigger a reconnect on every read.
+/// - A walk that already stopped due to [`ictl_ax::WalkCutoff::Timeout`] never triggers a reconnect, preserving any
+///   partial elements already read instead of granting a second full walk budget.
+/// - Zero elements (`len == 0`) without a timeout retries once on a fresh session (even if the current session was
+///   freshly opened) before reporting `axauditd` stuck (#152), using only the remaining budget.
+/// - A session kept across a phone lock can return only the app's root element (`len == 1`, `cutoff == None`) until
+///   reconnected. A freshly opened session (`!reused`) cannot be stale in that way, and a non-SpringBoard app (e.g. a
+///   game) recently confirmed empty on this session (`known_empty_pid`) should not trigger a reconnect on every read.
 fn should_reconnect_ax(
     len: usize,
+    cutoff: Option<ictl_ax::WalkCutoff>,
     reused: bool,
     known_empty_pid: Option<(Instant, i64)>,
     app_pid: i64,
     now: Instant,
 ) -> bool {
+    if cutoff == Some(ictl_ax::WalkCutoff::Timeout) {
+        return false;
+    }
     if len == 0 {
         return true;
     }
@@ -392,19 +451,22 @@ fn should_reconnect_ax(
 
 /// Updates the per-session remembered empty-app PID after a non-empty read.
 ///
-/// Relies on the phone locking switching the frontmost app to SpringBoard (`springboard_front == true`), which clears
-/// the remembered PID so a post-lock stale session still heals on reconnect. Bounded by [`AX_EMPTY_PID_TTL`] so a
-/// recycled PID on a long-lived session cannot stay cached indefinitely.
+/// Only complete reads (`cutoff.is_none()`) record an empty app PID; a timed-out or unreadable walk that happened to
+/// return just the root element is never misclassified as an empty app. Relies on the phone locking switching the
+/// frontmost app to SpringBoard (`springboard_front == true`), which clears the remembered PID so a post-lock stale
+/// session still heals on reconnect. Bounded by [`AX_EMPTY_PID_TTL`] so a recycled PID on a long-lived session cannot
+/// stay cached indefinitely.
 fn next_empty_pid(
     current: Option<(Instant, i64)>,
     len: usize,
+    cutoff: Option<ictl_ax::WalkCutoff>,
     springboard_front: bool,
     app_pid: i64,
     now: Instant,
 ) -> Option<(Instant, i64)> {
     if springboard_front || len > 1 {
         None
-    } else if len == 1 {
+    } else if len == 1 && cutoff.is_none() {
         Some((now, app_pid))
     } else {
         current.filter(|(at, _)| now.saturating_duration_since(*at) < AX_EMPTY_PID_TTL)
@@ -488,24 +550,48 @@ mod wedge_tests {
     #[test]
     fn empty_non_springboard_app_does_not_reconnect_ax_every_read() {
         let t0 = Instant::now();
-        // Fresh session: skips reconnect on len == 1, but len == 0 still retries once before blaming axauditd
-        assert!(!should_reconnect_ax(1, false, None, 500, t0));
-        assert!(should_reconnect_ax(0, false, None, 500, t0));
-        // Reused session seeing an unknown app with len == 1 reconnects once to rule out a post-lock stale session
-        assert!(should_reconnect_ax(1, true, None, 500, t0));
+        // Fresh session: skips reconnect on len == 1, but len == 0 (without timeout) still retries once before blaming axauditd
+        assert!(!should_reconnect_ax(1, None, false, None, 500, t0));
+        assert!(should_reconnect_ax(0, None, false, None, 500, t0));
+        // Reused session seeing an unknown app with len == 1 and complete walk reconnects once to rule out a post-lock stale session
+        assert!(should_reconnect_ax(1, None, true, None, 500, t0));
         // After confirming the non-SpringBoard app is empty, remember its PID and skip further reconnects
-        let remembered = next_empty_pid(None, 1, false, 500, t0);
+        let remembered = next_empty_pid(None, 1, None, false, 500, t0);
         assert_eq!(remembered, Some((t0, 500)));
-        assert!(!should_reconnect_ax(1, true, remembered, 500, t0 + Duration::from_secs(30)));
+        assert!(!should_reconnect_ax(1, None, true, remembered, 500, t0 + Duration::from_secs(30)));
         // After AX_EMPTY_PID_TTL expires, PID reuse protection requires reconnecting once
-        assert!(should_reconnect_ax(1, true, remembered, 500, t0 + AX_EMPTY_PID_TTL));
+        assert!(should_reconnect_ax(1, None, true, remembered, 500, t0 + AX_EMPTY_PID_TTL));
         // Switching to SpringBoard (e.g. phone locked) or another app still reconnects on len == 1
-        assert!(should_reconnect_ax(1, true, remembered, 99, t0));
+        assert!(should_reconnect_ax(1, None, true, remembered, 99, t0));
         // SpringBoard is never remembered as empty
-        assert_eq!(next_empty_pid(remembered, 1, true, 99, t0), None);
+        assert_eq!(next_empty_pid(remembered, 1, None, true, 99, t0), None);
         // Opening a native sheet inside the same app (len > 1) clears the remembered PID
-        assert_eq!(next_empty_pid(remembered, 8, false, 500, t0), None);
-        // Zero elements on a reused session always retries even for a remembered empty app
-        assert!(should_reconnect_ax(0, true, remembered, 500, t0));
+        assert_eq!(next_empty_pid(remembered, 8, None, false, 500, t0), None);
+        // Zero elements on a reused session (complete/unreadable) always retries even for a remembered empty app
+        assert!(should_reconnect_ax(0, None, true, remembered, 500, t0));
+        assert!(should_reconnect_ax(0, Some(ictl_ax::WalkCutoff::Unreadable), true, remembered, 500, t0));
+    }
+
+    /// P2 regression: a walk that timed out returning only the root element (or zero elements) must NOT trigger a
+    /// reconnect with a second full walk budget — neither for a regular app nor for SpringBoard — and must not cache
+    /// that app PID as genuinely empty; retries after a non-timeout empty walk only receive the remaining budget.
+    #[test]
+    fn timed_out_walk_never_reconnects_or_grants_second_budget() {
+        let t0 = Instant::now();
+        let timeout = Some(ictl_ax::WalkCutoff::Timeout);
+        // Reused session, unknown app, len == 1 due to Timeout -> must keep the root element and NOT reconnect.
+        assert!(!should_reconnect_ax(1, timeout, true, None, 500, t0));
+        // SpringBoard alert branch (`known_empty_pid = None`), len == 1 due to Timeout -> must NOT reconnect.
+        assert!(!should_reconnect_ax(1, timeout, true, None, 99, t0));
+        // Zero elements due to Timeout -> budget already exhausted, must NOT reconnect for another 4s.
+        assert!(!should_reconnect_ax(0, timeout, true, None, 500, t0));
+        assert!(!should_reconnect_ax(0, timeout, false, None, 500, t0));
+        // A timed-out walk that only read the root element must NOT mark the app as empty.
+        assert_eq!(next_empty_pid(None, 1, timeout, false, 500, t0), None);
+        // Remaining budget shrinks monotonically and yields `None` once the deadline is reached.
+        let deadline = t0 + WALK_BUDGET;
+        assert_eq!(remaining_budget(deadline, t0 + Duration::from_secs(1)), Some(Duration::from_secs(3)));
+        assert_eq!(remaining_budget(deadline, deadline), None);
+        assert_eq!(remaining_budget(deadline, deadline + Duration::from_millis(50)), None);
     }
 }

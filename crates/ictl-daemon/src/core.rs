@@ -45,7 +45,7 @@ mod persist;
 pub(crate) mod tests;
 mod unlock;
 
-pub(crate) use dispatch::{checks_endpoint, in_background};
+pub(crate) use dispatch::{TaskCheck, checks_endpoint, in_background};
 pub use ictl_protocol::{DaemonSnapshot as Snapshot, DisplayGeometry, Elsewhere, InstanceIdentity};
 pub(crate) use persist::PersistedIo;
 pub use persist::{ButtonWays, DetachedWda, DeviceProfile, Persisted, ResignRecord, wda_profile, wda_profile_expiry};
@@ -1189,8 +1189,8 @@ impl Daemon {
         self.log.log(ictl_l10n::log_tr!("收到停止信号,退出", "Received stop signal, exiting"));
         // 停 HID 媒体流、runner（经系统的 usbmuxd）
         self.drop_session(&mut g).await;
-        // Flush queued event and task logs (including the stop entry) before exiting.
-        self.tasks.flush();
+        // Flush and close queued task/event logs within their bounded shutdown budgets before exiting.
+        self.tasks.shutdown();
         self.log.flush();
         // the lease stays held until the process ends, and the kernel lets go of it: a re-signing's thread may still be
         // installing on the device after this returns (docs/dev/multi-instance-plan.md 10.5)

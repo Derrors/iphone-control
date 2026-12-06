@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 
 use crate::protocol::{Request, Response, TaskEvent, TaskInfo};
 
-use super::store::{encode_line, read_events_prefix};
+use super::store::{DeferredLine, EnqueueResult, encode_line, read_events_prefix};
 use super::{Asked, End, Status, Subscription, Task, TaskState, cancelled, ended_message, now_ms, refuse};
 
 /// A thought sent this soon after a step started belongs to that step (it comes from the agent's output, which
@@ -76,47 +76,71 @@ impl Task {
             return;
         }
         if st.on_disk {
-            let enqueued = match (self.file.as_deref(), self.writer.as_deref()) {
+            let outcome = match (self.file.as_deref(), self.writer.as_deref()) {
                 (Some(f), Some(w)) => {
-                    w.enqueue_append(std::sync::Arc::downgrade(&self.st), f.to_owned(), seq, line.clone(), essential)
+                    if st.in_backlog || !st.deferred_lines.is_empty() {
+                        // Preserve strict per-task ordering: never let new lines (including `done`) leapfrog earlier
+                        // deferred lines still waiting for the writer thread.
+                        if w.is_open() {
+                            st.deferred_lines.push_back(DeferredLine { seq, line });
+                            EnqueueResult::Backpressured
+                        } else {
+                            EnqueueResult::Unavailable
+                        }
+                    } else {
+                        match w.enqueue_append(
+                            std::sync::Arc::downgrade(&self.st),
+                            f.to_owned(),
+                            seq,
+                            line.clone(),
+                            essential,
+                            true,
+                        ) {
+                            EnqueueResult::Enqueued => EnqueueResult::Enqueued,
+                            EnqueueResult::Backpressured => {
+                                tracing::warn!(
+                                    "{}",
+                                    ictl_l10n::log_trf!(
+                                        "任务 {} 日志写入队列暂时拥塞，将在队列恢复后按序补写",
+                                        "Task {} log writer queue is temporarily full; deferring lines for ordered catch-up writes",
+                                        self.id
+                                    )
+                                );
+                                st.deferred_lines.push_back(DeferredLine { seq, line });
+                                st.in_backlog = true;
+                                EnqueueResult::Backpressured
+                            }
+                            EnqueueResult::Unavailable => EnqueueResult::Unavailable,
+                        }
+                    }
                 }
-                _ => false,
+                _ => EnqueueResult::Unavailable,
             };
-            if enqueued {
-                st.pending_disk.push_back((seq, e.clone()));
-                st.stored_events += 1;
-                st.stored_bytes = st.stored_bytes.saturating_add(line_bytes);
-            } else {
-                // Queue is saturated (slow disk backpressure) or writer unavailable: immediately fall back to memory
-                // without blocking the LocalSet thread, preserving the flushed prefix + every pending event in order.
-                tracing::warn!(
-                    "{}",
-                    ictl_l10n::log_trf!(
-                        "任务 {} 日志写入队列已满，改为内存保存（终态 done 仍会尽力落盘）",
-                        "Task {} log writer queue is full; switching to in-memory log (terminal done will still be persisted best-effort)",
-                        self.id
-                    )
-                );
-                st.disk_prefix_bytes = st.flushed_bytes;
-                st.on_disk = false;
-                while let Some(entry) = st.pending_disk.pop_front() {
-                    st.log.push(entry);
+            match outcome {
+                EnqueueResult::Enqueued | EnqueueResult::Backpressured => {
+                    st.pending_disk.push_back((seq, e.clone()));
+                    st.stored_events += 1;
+                    st.stored_bytes = st.stored_bytes.saturating_add(line_bytes);
                 }
-                st.log.push((seq, e.clone()));
-                st.stored_events += 1;
-                st.stored_bytes = st.stored_bytes.saturating_add(line_bytes);
+                EnqueueResult::Unavailable => {
+                    // Writer is unavailable or shutting down: fall back to memory without blocking the LocalSet,
+                    // preserving the flushed prefix + every pending event in order.
+                    st.disk_prefix_bytes = st.flushed_bytes;
+                    st.on_disk = false;
+                    st.deferred_lines.clear();
+                    st.in_backlog = false;
+                    while let Some(entry) = st.pending_disk.pop_front() {
+                        st.log.push(entry);
+                    }
+                    st.log.push((seq, e.clone()));
+                    st.stored_events += 1;
+                    st.stored_bytes = st.stored_bytes.saturating_add(line_bytes);
+                }
             }
         } else {
             st.log.push((seq, e.clone()));
             st.stored_events += 1;
             st.stored_bytes = st.stored_bytes.saturating_add(line_bytes);
-            // If we previously fell back due to queue pressure (not a fatal write error) and a disk log exists, still
-            // append terminal `done` best-effort so restart recovery sees the real terminal outcome.
-            if name == "done"
-                && let (Some(f), Some(w)) = (self.file.as_deref(), self.writer.as_deref())
-            {
-                w.enqueue_best_effort_done(f.to_owned(), line);
-            }
         }
         let _ = self.tx.send((seq, e));
     }

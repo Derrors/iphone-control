@@ -73,13 +73,21 @@ pub fn no_signed_in() -> SignedInCheck {
     Arc::new(|_| Box::pin(async { false }))
 }
 
-/// Fetches a typed daemon snapshot over the control socket (3-minute bound).
-pub(crate) async fn daemon_snapshot(socket: &Path) -> anyhow::Result<ictl_protocol::DaemonSnapshot> {
-    match ictl_protocol::snapshot(socket, Some(Duration::from_secs(180))).await {
+/// Fetches a typed daemon snapshot over the control socket with a caller-specified timeout.
+pub(crate) async fn daemon_snapshot_timeout(
+    socket: &Path,
+    timeout: Duration,
+) -> anyhow::Result<ictl_protocol::DaemonSnapshot> {
+    match ictl_protocol::snapshot(socket, Some(timeout)).await {
         Ok(Ok(s)) => Ok(s),
         Ok(Err(msg)) => anyhow::bail!("{msg}"),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Fetches a typed daemon snapshot over the control socket (3-minute bound).
+pub(crate) async fn daemon_snapshot(socket: &Path) -> anyhow::Result<ictl_protocol::DaemonSnapshot> {
+    daemon_snapshot_timeout(socket, Duration::from_secs(180)).await
 }
 
 /// The control page, put together from `web/` by build.rs

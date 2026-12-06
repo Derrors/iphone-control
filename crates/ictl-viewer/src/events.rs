@@ -8,7 +8,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -17,6 +17,14 @@ use super::{Ctx, api, protocol};
 
 /// How often the shared sampler checks daemon snapshots (`info`, `daemon`, `tasks`) while subscribers exist.
 const SNAPSHOT_EVERY: Duration = Duration::from_secs(2);
+/// Short independent deadline for each health-sampler RPC so a daemon that accepts socket connections but stops
+/// replying transitions subscribers to `offline` within seconds instead of hanging on the 180 s snapshot timeout.
+const SAMPLE_TIMEOUT: Duration = Duration::from_millis(2500);
+/// Maximum age of a cached online snapshot before a newly arriving (or lagged) subscriber treats it as stale/offline
+/// rather than replaying a cached `Ready` state while a hung sample is still in flight.
+const STALE_AFTER: Duration = Duration::from_secs(4);
+/// Short bound for optional `/api/status` polls inside the sampler so a busy phone never stalls daemon health checks.
+const STATUS_SAMPLE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Sample `/api/status` (which touches the phone via the background lane) every N snapshot rounds unless state changed.
 const STATUS_EVERY_ROUNDS: u32 = 5;
 const CHANNEL_CAP: usize = 32;
@@ -46,20 +54,28 @@ pub(super) struct StateCache {
     daemon: Option<String>,
     status: Option<String>,
     tasks: Option<String>,
-    /// Set whenever daemon sampling fails; cleared on the next successful sample. While set, stale online channels are
-    /// cleared so newly connected subscribers immediately see the offline status instead of a stale `Ready` snapshot.
+    /// Set whenever daemon sampling fails or expires; cleared on the next successful sample. While set, stale online
+    /// channels are cleared so newly connected subscribers immediately see the offline status instead of stale `Ready`.
     offline: Option<String>,
     /// Unix timestamp in milliseconds of the last successful daemon sample (included in `offline` events).
     last_ok_ms: Option<u64>,
+    /// Monotonic instant of the last successful daemon sample, used to detect stale cached snapshots on subscriber join.
+    last_ok_at: Option<Instant>,
 }
 
 impl StateCache {
     /// Records `value` for `event` and returns a [`StateEvent`] only if its serialized JSON changed.
     pub(super) fn update(&mut self, event: &'static str, value: &Value) -> Option<StateEvent> {
-        self.update_at(event, value, now_ms())
+        self.update_at(event, value, now_ms(), Instant::now())
     }
 
-    fn update_at(&mut self, event: &'static str, value: &Value, sample_ms: u64) -> Option<StateEvent> {
+    fn update_at(
+        &mut self,
+        event: &'static str,
+        value: &Value,
+        sample_ms: u64,
+        sample_at: Instant,
+    ) -> Option<StateEvent> {
         let data = value.to_string();
         let slot = match event {
             "info" => &mut self.info,
@@ -70,6 +86,7 @@ impl StateCache {
         };
         self.offline = None;
         self.last_ok_ms = Some(sample_ms);
+        self.last_ok_at = Some(sample_at);
         if slot.as_deref() == Some(data.as_str()) {
             return None;
         }
@@ -84,6 +101,7 @@ impl StateCache {
         self.daemon = None;
         self.status = None;
         self.tasks = None;
+        self.last_ok_at = None;
         let data = json!({
             "offline": true,
             "error": error,
@@ -95,6 +113,23 @@ impl StateCache {
         }
         self.offline = Some(data.clone());
         Some(StateEvent { event: "offline", data })
+    }
+
+    /// If cached online snapshots have aged past `stale_after` without a fresh successful sample, clears them and
+    /// transitions the cache to an explicit `offline` state so neither existing nor newly joining subscribers see stale
+    /// `Ready` data while a hung sample is still in flight.
+    fn expire_if_stale(&mut self, now: Instant, stale_after: Duration) -> Option<StateEvent> {
+        if self.offline.is_some() {
+            return None;
+        }
+        let has_online = self.info.is_some() || self.daemon.is_some() || self.status.is_some() || self.tasks.is_some();
+        if !has_online {
+            return None;
+        }
+        if self.last_ok_at.is_some_and(|t| now.saturating_duration_since(t) >= stale_after) {
+            return self.mark_offline(ictl_l10n::tr!("守护进程未响应", "Daemon not responding"));
+        }
+        None
     }
 
     /// Current cached events in display order, sent immediately to newly connected subscribers.
@@ -119,7 +154,15 @@ impl StateCache {
         self.status = None;
         self.tasks = None;
         self.offline = None;
+        self.last_ok_at = None;
     }
+}
+
+#[cfg(test)]
+struct TimingConfig {
+    interval: Duration,
+    sample_timeout: Duration,
+    stale_after: Duration,
 }
 
 /// Shared on-demand state broadcaster owned by [`Ctx`].
@@ -128,7 +171,7 @@ pub(super) struct StateHub {
     cache: Mutex<StateCache>,
     running: AtomicBool,
     #[cfg(test)]
-    interval: Mutex<Duration>,
+    timing: Mutex<TimingConfig>,
 }
 
 impl Default for StateHub {
@@ -139,23 +182,40 @@ impl Default for StateHub {
             cache: Mutex::default(),
             running: AtomicBool::new(false),
             #[cfg(test)]
-            interval: Mutex::new(SNAPSHOT_EVERY),
+            timing: Mutex::new(TimingConfig {
+                interval: SNAPSHOT_EVERY,
+                sample_timeout: SAMPLE_TIMEOUT,
+                stale_after: STALE_AFTER,
+            }),
         }
     }
 }
 
 impl StateHub {
-    /// Subscribes one SSE client, returning any cached snapshot events plus the live stream, and starts the single
-    /// shared sampler if it is not already running.
+    /// Subscribes one SSE client, returning any fresh cached snapshot events (or `offline` if the cache is stale or the
+    /// daemon is down) plus the live stream, and starts the single shared sampler if it is not already running.
     pub(super) fn subscribe(&self, ctx: &Arc<Ctx>) -> (Vec<StateEvent>, broadcast::Receiver<StateEvent>) {
+        // Expire stale online snapshots before registering `rx` so existing subscribers hear the `offline` transition
+        // and the new subscriber receives it once in `initial`.
+        self.expire_stale();
         let rx = self.tx.subscribe();
-        let initial = self.snapshot();
+        let initial = self.cache.lock().unwrap_or_else(|p| p.into_inner()).snapshot();
         self.ensure_running(ctx);
         (initial, rx)
     }
 
     pub(super) fn snapshot(&self) -> Vec<StateEvent> {
+        self.expire_stale();
         self.cache.lock().unwrap_or_else(|p| p.into_inner()).snapshot()
+    }
+
+    fn expire_stale(&self) {
+        let stale_after = self.stale_after();
+        if let Some(ev) =
+            self.cache.lock().unwrap_or_else(|p| p.into_inner()).expire_if_stale(Instant::now(), stale_after)
+        {
+            let _ = self.tx.send(ev);
+        }
     }
 
     #[cfg(test)]
@@ -165,17 +225,44 @@ impl StateHub {
 
     #[cfg(test)]
     pub(super) fn set_interval(&self, d: Duration) {
-        *self.interval.lock().unwrap_or_else(|p| p.into_inner()) = d;
+        self.timing.lock().unwrap_or_else(|p| p.into_inner()).interval = d;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_timing(&self, interval: Duration, sample_timeout: Duration, stale_after: Duration) {
+        *self.timing.lock().unwrap_or_else(|p| p.into_inner()) = TimingConfig { interval, sample_timeout, stale_after };
     }
 
     fn sample_interval(&self) -> Duration {
         #[cfg(test)]
         {
-            *self.interval.lock().unwrap_or_else(|p| p.into_inner())
+            self.timing.lock().unwrap_or_else(|p| p.into_inner()).interval
         }
         #[cfg(not(test))]
         {
             SNAPSHOT_EVERY
+        }
+    }
+
+    fn sample_timeout(&self) -> Duration {
+        #[cfg(test)]
+        {
+            self.timing.lock().unwrap_or_else(|p| p.into_inner()).sample_timeout
+        }
+        #[cfg(not(test))]
+        {
+            SAMPLE_TIMEOUT
+        }
+    }
+
+    fn stale_after(&self) -> Duration {
+        #[cfg(test)]
+        {
+            self.timing.lock().unwrap_or_else(|p| p.into_inner()).stale_after
+        }
+        #[cfg(not(test))]
+        {
+            STALE_AFTER
         }
     }
 
@@ -222,15 +309,10 @@ async fn run_sampler(weak: Weak<Ctx>) {
         }
 
         let interval = ctx.events.sample_interval();
+        let sample_timeout = ctx.events.sample_timeout();
+        let status_timeout = sample_timeout.min(STATUS_SAMPLE_TIMEOUT);
         let mut changed_identity = false;
-        let sampled = match api::info(&ctx).await {
-            Ok(info) => match api::daemon(&ctx).await {
-                Ok(daemon) => Ok((info, daemon)),
-                Err(e) => Err(e),
-            },
-            Err(e) => Err(e),
-        };
-        match sampled {
+        match api::sample_state(&ctx, sample_timeout).await {
             Ok((info, daemon)) => {
                 let key = (
                     info["udid"].as_str().unwrap_or_default().to_owned(),
@@ -242,11 +324,11 @@ async fn run_sampler(weak: Weak<Ctx>) {
                 }
                 ctx.events.publish("info", &info);
                 ctx.events.publish("daemon", &daemon);
-                if let Ok(tasks) = protocol::task_list(&ctx.socket).await {
+                if let Ok(Ok(tasks)) = tokio::time::timeout(sample_timeout, protocol::task_list(&ctx.socket)).await {
                     ctx.events.publish("tasks", &json!(tasks));
                 }
                 if (round.is_multiple_of(STATUS_EVERY_ROUNDS) || changed_identity)
-                    && let Ok(status) = api::status(&ctx).await
+                    && let Ok(Ok(status)) = tokio::time::timeout(status_timeout, api::status(&ctx)).await
                     && status.get("busy").and_then(Value::as_bool) != Some(true)
                 {
                     ctx.events.publish("status", &status);
@@ -306,10 +388,14 @@ mod tests {
     #[test]
     fn state_cache_offline_clears_stale_ready_and_replays_full_snapshot_on_recovery() {
         let mut c = StateCache::default();
+        let t0 = Instant::now();
         let info = json!({"udid": "u1", "state": "Ready"});
         let daemon = json!({"state": "Ready"});
-        assert!(c.update_at("info", &info, 1_700_000_000_000).is_some());
-        assert!(c.update_at("daemon", &daemon, 1_700_000_000_000).is_some());
+        assert!(c.update_at("info", &info, 1_700_000_000_000, t0).is_some());
+        assert!(c.update_at("daemon", &daemon, 1_700_000_000_000, t0).is_some());
+
+        // Still fresh before `STALE_AFTER`: does not expire.
+        assert!(c.expire_if_stale(t0 + Duration::from_secs(3), STALE_AFTER).is_none());
 
         // Daemon goes away: emits explicit offline event with last_ok_ms and clears stale Ready snapshot.
         let off = c.mark_offline("connection refused").expect("first offline emits");
@@ -326,11 +412,22 @@ mod tests {
         assert_eq!(snap[0].event, "offline");
 
         // Daemon recovers with the exact same JSON payload as before: must re-emit full snapshot!
-        assert!(c.update_at("info", &info, 1_700_000_010_000).is_some());
-        assert!(c.update_at("daemon", &daemon, 1_700_000_010_000).is_some());
+        let t1 = t0 + Duration::from_secs(10);
+        assert!(c.update_at("info", &info, 1_700_000_010_000, t1).is_some());
+        assert!(c.update_at("daemon", &daemon, 1_700_000_010_000, t1).is_some());
         let recovered = c.snapshot();
         let names: Vec<&str> = recovered.iter().map(|e| e.event).collect();
         assert_eq!(names, ["info", "daemon"]);
+
+        // Aging past `STALE_AFTER` without a fresh sample expires cached Ready to offline with `last_ok_ms`.
+        let stale = c.expire_if_stale(t1 + STALE_AFTER, STALE_AFTER).expect("stale cache expires");
+        assert_eq!(stale.event, "offline");
+        let stale_val: Value = serde_json::from_str(&stale.data).unwrap();
+        assert_eq!(stale_val["offline"], true);
+        assert_eq!(stale_val["last_ok_ms"], 1_700_000_010_000u64);
+        let after_stale = c.snapshot();
+        assert_eq!(after_stale.len(), 1);
+        assert_eq!(after_stale[0].event, "offline");
     }
 
     #[test]

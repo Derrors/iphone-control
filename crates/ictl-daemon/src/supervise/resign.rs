@@ -296,14 +296,25 @@ impl Daemon {
             // 看这台手机上装的那份，不看最近一次签名：给别的手机签过之后，这台装的还是更早签的、更早到期
             if !force && g.persisted.wda_bundle.is_some() {
                 self.refresh_device_profile(&mut g).await;
-                if let Some((req, admission, queued_at, gone)) = &mut gate
-                    && (!matches!(self.tasks.still(admission, req), crate::tasks::Still::Admitted)
-                        || gone.as_mut().is_some_and(|rx| rx.try_recv().is_ok()))
-                {
-                    drop(g);
-                    match self.check_task_admitted(req, admission, queued_at, gone).await {
-                        Ok(_) => continue,
-                        Err(r) => return Err(ResignFailure::Refused(r)),
+                if let Some((req, admission, queued_at, gone)) = &mut gate {
+                    match self.preflight_task_check(req, admission, gone) {
+                        crate::core::TaskCheck::Admitted => {}
+                        crate::core::TaskCheck::Refused(r) => return Err(ResignFailure::Refused(r)),
+                        crate::core::TaskCheck::Retry => {
+                            drop(g);
+                            continue;
+                        }
+                        crate::core::TaskCheck::Wait(t) => {
+                            drop(g);
+                            t.wait_running(gone).await.map_err(|r| {
+                                ResignFailure::Refused(r.with_failure(
+                                    crate::protocol::Delivery::NotSent,
+                                    crate::protocol::FailureStage::Preflight,
+                                ))
+                            })?;
+                            **queued_at = Instant::now();
+                            continue;
+                        }
                     }
                 }
                 if g.dev.device_profile == DeviceProfile::Missing {

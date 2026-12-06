@@ -1130,47 +1130,86 @@ async fn io_error_preserves_intact_task_log_until_permissions_are_restored() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// Bounded ordered background writing keeps foreground emits fast even on a slow disk, preserves event ordering, and
-/// ensures terminal `done` remains recoverable across restarts even if queue backpressure triggers in-memory fallback.
+/// Transient write-queue saturation under slow-disk backpressure must keep foreground emits non-blocking, preserve
+/// every single event (including steps emitted during saturation AND new steps emitted after the queue drains) in
+/// strict sequence order, and recover the exact same sequence numbers across a restart.
 #[tokio::test]
-async fn async_writer_stays_nonblocking_ordered_and_recovers_done_under_slow_disk_backpressure() {
+async fn async_writer_preserves_full_history_across_transient_saturation_and_post_drain_steps() {
     let dir = std::env::temp_dir().join(format!("ictl-tasks-slowdisk-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let ts = Tasks::load(Some(dir.clone()));
-    // Small queue cap + 30ms artificial per-batch disk delay.
-    ts.writer.as_ref().unwrap().set_test_limits(4, Duration::from_millis(30));
+    // Keep production default queue capacity (1024) and inject a brief per-batch write delay so a burst > 1024
+    // saturates the ordinary queue before catching up.
+    ts.writer.as_ref().unwrap().set_test_limits(super::store::WRITE_QUEUE_CAP, Duration::from_millis(20));
 
     let t = open(&ts);
     let start = Instant::now();
-    for i in 1..=20 {
+    for i in 1..=1100 {
         t.step_done(i, true, 1, &format!("step-{i}"), None);
     }
     let emit_elapsed = start.elapsed();
-    // 20 emits must never block waiting for 20 * 30ms synchronous disk writes.
-    assert!(emit_elapsed < Duration::from_millis(100), "foreground emits blocked for {emit_elapsed:?}");
-    t.end(End::Completed, "finished under slow disk");
+    // 1100 emits must never block on synchronous per-event disk I/O.
+    assert!(emit_elapsed < Duration::from_millis(250), "foreground emits blocked for {emit_elapsed:?}");
 
-    // Live subscription sees every single event in strict sequence order with terminal `done`.
+    // Wait for the saturated queue + backlog to drain completely, then emit another step after recovery.
+    ts.flush();
+    t.step_done(1101, true, 1, "post-drain-step", None);
+    t.end(End::Completed, "finished after transient saturation");
+
+    // Live subscription sees all 1103 events (task + 1101 steps + done) in strict sequence order.
     let sub = t.subscribe().await;
     assert!(sub.ended);
-    let seqs: Vec<u64> = sub.events.iter().map(|(s, _)| *s).collect();
-    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "sequence numbers must be strictly increasing: {seqs:?}");
+    let live_seqs: Vec<u64> = sub.events.iter().map(|(s, _)| *s).collect();
+    assert_eq!(live_seqs.len(), 1103, "task + 1101 steps + done");
+    assert_eq!(live_seqs, (1..=1103).collect::<Vec<u64>>());
     assert_eq!(sub.events.first().unwrap().1.event, "task");
     assert_eq!(sub.events.last().unwrap().1.event, "done");
-    assert_eq!(sub.events.len(), 22, "task + 20 steps + done");
 
-    // Restart recovery must see `completed` (best-effort done was persisted in order after header), not `interrupted`.
+    // Restart recovery must replay every single event and sequence number — including the post-drain step — intact.
     let id = t.id.clone();
+    drop(t);
     drop(ts);
     let reloaded = Tasks::load(Some(dir.clone()));
     let rec = reloaded.get(&id).unwrap();
     assert_eq!(rec.info().state, "completed");
-    let (disk_log, ended) = log_of(&rec).await;
-    assert!(ended);
-    assert_eq!(disk_log.first().unwrap().event, "task");
-    assert_eq!(disk_log.last().unwrap().event, "done");
-    assert_eq!(disk_log.last().unwrap().data["outcome"], "completed");
+    let rec_sub = rec.subscribe().await;
+    assert!(rec_sub.ended);
+    let disk_seqs: Vec<u64> = rec_sub.events.iter().map(|(s, _)| *s).collect();
+    assert_eq!(disk_seqs, live_seqs, "restarted history must match every live event sequence number");
+    assert_eq!(rec_sub.events.len(), 1103);
+    assert_eq!(rec_sub.events[1101].1.data["result"], "post-drain-step");
+    assert_eq!(rec_sub.events.last().unwrap().1.event, "done");
+    assert_eq!(rec_sub.events.last().unwrap().1.data["outcome"], "completed");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// P2 regression: `Tasks::shutdown()` and `Tasks` / `TaskWriter` `Drop` share a single bounded shutdown deadline so a
+/// wedged or extremely slow filesystem never stalls daemon exit until systemd SIGKILLs the process.
+#[tokio::test]
+async fn writer_shutdown_and_drop_share_single_bounded_deadline_under_wedged_disk() {
+    let dir = std::env::temp_dir().join(format!("ictl-tasks-wedged-drop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ts = Tasks::load(Some(dir.clone()));
+    // Single-batch disk write stalls for 2.0 s, far exceeding the 250 ms shutdown budget.
+    ts.writer.as_ref().unwrap().set_test_limits(super::store::WRITE_QUEUE_CAP, Duration::from_secs(2));
+    ts.writer.as_ref().unwrap().set_test_shutdown_budget(Duration::from_millis(250));
+
+    let t = open(&ts);
+    t.thought("writing on wedged disk");
+    drop(t);
+    // Give the writer thread a moment to enter the simulated slow disk write.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let start = Instant::now();
+    ts.shutdown();
+    drop(ts);
+    let elapsed = start.elapsed();
+    // Shutdown + Drop must share the single 250 ms deadline (neither waiting twice nor waiting 2.0 s for join).
+    assert!(
+        elapsed < Duration::from_millis(700),
+        "shutdown + drop stalled for {elapsed:?} instead of respecting shared 250ms budget"
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A caller gone by the time its step would take the user's messages (the answer would never reach it): they stay

@@ -40,7 +40,8 @@ use crate::protocol::{Request, Response, TaskEvent, TaskInfo, TouchPhase};
 
 pub use scope::{Check, Target, scope_check};
 use store::{
-    HeaderRead, MAX_LOG_BYTES, MAX_LOG_EVENTS, RestoreResult, TaskWriter, first_started, quarantine_corrupt, restore,
+    DeferredLine, HeaderRead, MAX_LOG_BYTES, MAX_LOG_EVENTS, RestoreResult, TaskWriter, first_started,
+    quarantine_corrupt, restore,
 };
 use task::request_gesture;
 
@@ -100,11 +101,17 @@ struct TaskState {
     /// task's file ([`Self::on_disk`]). Both disk and in-memory logs are bounded by `max_events` / `max_bytes`, with
     /// `task` and `done` always allowed through.
     log: Vec<(u64, TaskEvent)>,
-    /// Events already enqueued to [`Task::writer`] and waiting for disk confirmation; drained as the writer flushes
-    /// each line, or moved into [`Self::log`] if writing fails or hits queue backpressure.
+    /// Events already accepted for [`Task::file`] and waiting for disk confirmation; drained as the writer flushes
+    /// each line, or moved into [`Self::log`] if writing fails with an OS I/O error or the writer is unavailable.
     pending_disk: VecDeque<(u64, TaskEvent)>,
+    /// Serialized JSONL lines buffered in order while [`Task::writer`]'s bounded ordinary queue is temporarily full,
+    /// drained back to disk by the writer once queue capacity frees up so transient backpressure never drops history.
+    deferred_lines: VecDeque<DeferredLine>,
+    /// True while this task is registered on [`TaskWriter`]'s backlog queue; while set, all new lines append to
+    /// [`Self::deferred_lines`] instead of bypassing earlier deferred lines via the main writer queue.
+    in_backlog: bool,
     /// Every stored event is in [`Task::file`] (or queued in [`Self::pending_disk`] for it): read asynchronously
-    /// without holding this mutex. Off without a file, and from the first write failure or queue backpressure fallback
+    /// without holding this mutex. Off without a file, or after a fatal disk write error / writer unavailability
     /// (any prior disk bytes are remembered in [`Self::disk_prefix_bytes`] and merged off-thread in [`Task::subscribe`]).
     on_disk: bool,
     /// Exact byte length already confirmed written to [`Task::file`] by [`Task::writer`].
@@ -216,7 +223,7 @@ pub struct Tasks {
 
 impl Drop for Tasks {
     fn drop(&mut self) {
-        self.flush();
+        self.shutdown();
     }
 }
 
@@ -361,10 +368,18 @@ impl Tasks {
         Self { dir, writer, list: Mutex::new(list) }
     }
 
-    /// Waits (up to 5 s) for all queued background task-log writes and deletions to finish.
+    /// Waits (up to 5 s) for all queued background task-log writes and deletions to finish without closing the writer.
     pub fn flush(&self) {
         if let Some(w) = &self.writer {
             w.flush(Duration::from_secs(5));
+        }
+    }
+
+    /// Closes the background task-log writer and waits for queued/deferred writes to drain within a single shared
+    /// shutdown deadline so a wedged filesystem cannot stall daemon exit or wait twice across `shutdown()` + `Drop`.
+    pub fn shutdown(&self) {
+        if let Some(w) = &self.writer {
+            w.shutdown();
         }
     }
 
@@ -438,6 +453,8 @@ impl Tasks {
                 status: Status::Running,
                 log: Vec::new(),
                 pending_disk: VecDeque::new(),
+                deferred_lines: VecDeque::new(),
+                in_backlog: false,
                 on_disk,
                 flushed_bytes: 0,
                 disk_prefix_bytes: 0,

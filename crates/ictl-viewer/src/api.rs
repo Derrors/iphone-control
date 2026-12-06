@@ -30,11 +30,15 @@ fn answer_data(r: std::io::Result<Response>) -> Result<Option<protocol::Data>, S
 /// then its actions carry the old UDID and are refused, never sent to a phone the user isn't looking at
 pub(super) async fn info(ctx: &Ctx) -> Result<Value, String> {
     let s = crate::daemon_snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
+    Ok(info_from_snapshot(ctx, &s))
+}
+
+fn info_from_snapshot(ctx: &Ctx, s: &ictl_protocol::DaemonSnapshot) -> Value {
     let udid = s.device.as_ref().map(|d| d.udid.as_str()).unwrap_or_default();
     *ctx.udid.lock().unwrap_or_else(|p| p.into_inner()) = udid.to_owned();
     let screen = screen_of(&s.persisted, udid);
     let live_touch = s.device.as_ref().is_some_and(|d| d.major_version() >= 27);
-    Ok(json!({
+    json!({
         "display": s.display,
         "width": screen.map(|s| s.width),
         "height": screen.map(|s| s.height),
@@ -56,7 +60,7 @@ pub(super) async fn info(ctx: &Ctx) -> Result<Value, String> {
         "video": ctx.video().as_ref().and_then(|e| e.label()),
         // the phone's own screen video can be tried (`/video?src=device`): iOS 27 and later, not turned off
         "device_video": ctx.device_video_allowed && live_touch,
-    }))
+    })
 }
 
 pub(super) fn state_of(s: &DeviceState) -> (&'static str, Option<String>) {
@@ -94,6 +98,10 @@ fn elsewhere_json(e: &ictl_protocol::Elsewhere) -> Value {
 /// with [`devices`]'s list too (the same snapshot), so the device panel asks one request less each round
 pub(super) async fn daemon(ctx: &Ctx) -> Result<Value, String> {
     let s = crate::daemon_snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
+    Ok(daemon_from_snapshot(ctx, &s).await)
+}
+
+async fn daemon_from_snapshot(ctx: &Ctx, s: &ictl_protocol::DaemonSnapshot) -> Value {
     let (state, last_error) = state_of(&s.state);
     let claimed_by = match &s.state {
         DeviceState::ClaimedElsewhere { by } => Some(by.as_str()),
@@ -115,11 +123,19 @@ pub(super) async fn daemon(ctx: &Ctx) -> Result<Value, String> {
         // whose viewer this is (`instance add` checks it reaches its own daemon)
         "instance": s.instance.as_ref().map(|i| json!({ "name": i.name, "id": i.id })),
     });
-    let list = devices_of(&s);
+    let list = devices_of(s);
     for k in ["devices", "fixed", "auto", "no_auto", "no_switch"] {
         v[k] = list[k].clone();
     }
-    Ok(v)
+    v
+}
+
+/// Fetches a single bounded daemon snapshot for the SSE health sampler and derives both `info` and `daemon` payloads.
+pub(super) async fn sample_state(ctx: &Ctx, timeout: Duration) -> Result<(Value, Value), String> {
+    let s = crate::daemon_snapshot_timeout(&ctx.socket, timeout).await.map_err(|e| e.to_string())?;
+    let info = info_from_snapshot(ctx, &s);
+    let daemon = daemon_from_snapshot(ctx, &s).await;
+    Ok((info, daemon))
 }
 
 /// `{ devices: [{ udid, name, model, model_name, family, ios, controlled, elsewhere? }], fixed, auto, no_auto, no_switch }`

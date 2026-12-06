@@ -18,8 +18,8 @@
 use idevice::{
     ReadWrite, RsdService,
     core_device::{
-        CallInfoBlob, DisplayServiceClient, HevcDepacketizer, RtpPacket, build_frame_ack, build_keyframe_request,
-        build_liveness, build_rctl, build_screen_audio_offer, build_screen_video_offer, build_start_audio_parameters,
+        CallInfoBlob, DisplayServiceClient, RtpPacket, build_frame_ack, build_keyframe_request, build_liveness,
+        build_rctl, build_screen_audio_offer, build_screen_video_offer, build_start_audio_parameters,
         build_start_video_parameters, is_rtcp, negotiation::build_screen_media_blob,
     },
     rsd::RsdHandshake,
@@ -174,8 +174,11 @@ fn receive(
     })
 }
 
-/// RTP reorder buffer bound (matches `idevice`'s `HevcDepacketizer`).
+/// RTP reorder buffer bound (matches RFC 7798 / `idevice`).
 const MAX_REORDER_BUFFER: usize = 128;
+const HEVC_NAL_HEADER_LEN: usize = 2;
+const NAL_TYPE_AP: u8 = 48;
+const NAL_TYPE_FU: u8 = 49;
 
 /// Modular 16-bit RTP sequence comparison (RFC 1982): true if `a` precedes `b`.
 #[inline]
@@ -198,20 +201,22 @@ struct CompletedFrame {
     ack_ts: Option<u32>,
 }
 
-/// Reorders incoming HEVC RTP packets while preserving each packet's `(timestamp, marker)` metadata before feeding
-/// strictly ordered packets into `HevcDepacketizer` and [`Assembler`].
+/// Single-layer RTP reorderer + RFC 7798 HEVC depacketizer + frame assembler.
 ///
-/// Relying on `HevcDepacketizer`'s internal byte-only reorder buffer loses per-packet timestamp and marker boundaries
-/// whenever packets arrive out of order across frames or fragments, causing adjacent frames to merge into one output
-/// frame and dropping RTCP frame acknowledgments.
+/// Reorders out-of-order RTP packets in modular 16-bit sequence order while keeping each packet's `(timestamp, marker)`
+/// intact, depacketizes single/AP/FU NAL units directly into [`Assembler`] (zero-copy on the in-order hot path, without
+/// double-buffering through a second reorder queue), and after any sequence gap skips packets until a contiguous
+/// timestamp transition confirms a clean new picture start so partial pictures are never broadcast or ACKed.
 struct VideoPipeline {
     reorder: BTreeMap<u16, ReorderPacket>,
     next_seq: Option<u16>,
-    depack: HevcDepacketizer,
+    fu_buffer: Vec<u8>,
+    fu_active: bool,
     asm: Assembler,
-    /// Timestamp of a frame damaged by a packet-loss gap skip; remaining packets of that timestamp are discarded
-    /// instead of emitting or acknowledging a partial picture.
-    corrupt_ts: Option<u32>,
+    /// Timestamp whose picture may have lost leading packets across a sequence gap (or an orphan FU continuation);
+    /// all remaining packets with this timestamp are skipped until a contiguous packet with a new timestamp confirms
+    /// the start of a complete picture.
+    skip_corrupt_ts: Option<u32>,
     keyframe_wanted: bool,
 }
 
@@ -220,25 +225,35 @@ impl VideoPipeline {
         Self {
             reorder: BTreeMap::new(),
             next_seq: None,
-            depack: HevcDepacketizer::new(),
+            fu_buffer: Vec::new(),
+            fu_active: false,
             asm: Assembler::default(),
-            corrupt_ts: None,
+            skip_corrupt_ts: None,
             keyframe_wanted: false,
         }
     }
 
+    fn reset_fu(&mut self) {
+        self.fu_active = false;
+        self.fu_buffer.clear();
+    }
+
     fn push(&mut self, seq: u16, timestamp: u32, marker: bool, payload: &[u8], watched: bool) -> Vec<CompletedFrame> {
-        if self.next_seq.is_none() {
-            self.next_seq = Some(seq);
-        }
-        if let Some(next) = self.next_seq
-            && seq_less_than(seq, next)
-        {
+        let next = *self.next_seq.get_or_insert(seq);
+        if seq_less_than(seq, next) {
             return Vec::new();
         }
-        self.reorder.entry(seq).or_insert_with(|| ReorderPacket { timestamp, marker, payload: payload.to_vec() });
 
         let mut out = Vec::new();
+        if seq == next {
+            // In-order fast path: depacketize directly from the incoming slice without copying into `reorder`.
+            self.next_seq = Some(next.wrapping_add(1));
+            self.process_ordered(timestamp, marker, payload, watched, &mut out);
+            self.drain_in_order(watched, &mut out);
+            return out;
+        }
+
+        self.reorder.entry(seq).or_insert_with(|| ReorderPacket { timestamp, marker, payload: payload.to_vec() });
         self.drain_in_order(watched, &mut out);
 
         // Stalled on a lost packet: skip the gap to the earliest buffered packet in modular 16-bit sequence order.
@@ -246,13 +261,14 @@ impl VideoPipeline {
             && let Some(next) = self.next_seq
             && let Some(earliest) = self.reorder.keys().copied().min_by_key(|&k| k.wrapping_sub(next))
         {
-            if let Some(ts) = self.asm.abort_current() {
-                self.corrupt_ts = Some(ts);
-            }
+            let earliest_ts = self.reorder[&earliest].timestamp;
+            self.asm.abort_current();
+            self.reset_fu();
+            // Even if no frame was in progress in `asm`, the missing packet(s) before `earliest` may have carried the
+            // leading slice(s) of `earliest_ts`. Skip `earliest_ts` until a contiguous new timestamp confirms a clean
+            // picture start.
+            self.skip_corrupt_ts = Some(earliest_ts);
             self.keyframe_wanted = true;
-            // Reset depacketizer cursor & any in-flight FU so strictly ordered feeding resumes at `earliest`
-            // (parameter sets remain cached in `self.asm.params`).
-            self.depack = HevcDepacketizer::new();
             self.next_seq = Some(earliest);
             self.reorder.retain(|&k, _| !seq_less_than(k, earliest));
             self.drain_in_order(watched, &mut out);
@@ -267,32 +283,119 @@ impl VideoPipeline {
                 break;
             };
             self.next_seq = Some(next.wrapping_add(1));
+            self.process_ordered(pkt.timestamp, pkt.marker, &pkt.payload, watched, out);
+        }
+    }
 
-            if self.corrupt_ts == Some(pkt.timestamp) {
-                if pkt.marker {
-                    self.corrupt_ts = None;
-                }
-                continue;
+    fn process_ordered(
+        &mut self,
+        timestamp: u32,
+        marker: bool,
+        payload: &[u8],
+        watched: bool,
+        out: &mut Vec<CompletedFrame>,
+    ) {
+        if let Some(corrupt_ts) = self.skip_corrupt_ts {
+            if timestamp == corrupt_ts {
+                return;
             }
-            self.corrupt_ts = None;
+            // Strict sequence continuity across a timestamp boundary confirms a clean new picture start.
+            self.skip_corrupt_ts = None;
+        }
 
-            if let Some(Some(f)) = self.asm.new_timestamp(pkt.timestamp, watched) {
+        if self.asm.timestamp.is_some_and(|t| t != timestamp) {
+            self.reset_fu();
+            if let Some(Some(f)) = self.asm.new_timestamp(timestamp, watched) {
                 out.push(CompletedFrame { frame: Some(f), ack_ts: None });
             }
-            self.depack.push(next, pkt.timestamp, &pkt.payload);
-            let annexb = self.depack.take_output();
-            if !annexb.is_empty() {
-                self.asm.push(&annexb);
-            }
-            if pkt.marker
-                && let Some(f) = self.asm.complete(watched)
-            {
-                out.push(CompletedFrame { frame: f, ack_ts: Some(pkt.timestamp) });
-            }
-            if self.asm.take_dropped() {
+        } else {
+            self.asm.timestamp = Some(timestamp);
+        }
+
+        if !self.depacketize(timestamp, payload) {
+            return;
+        }
+
+        if marker {
+            if self.fu_active {
+                // Frame ended mid-FU (missing end fragment): drop partial picture and request a keyframe.
+                self.reset_fu();
+                self.asm.abort_current();
                 self.keyframe_wanted = true;
+            } else if let Some(f) = self.asm.complete(watched) {
+                out.push(CompletedFrame { frame: f, ack_ts: Some(timestamp) });
             }
         }
+        if self.asm.take_dropped() {
+            self.keyframe_wanted = true;
+        }
+    }
+
+    /// Depacketizes one RFC 7798 HEVC RTP payload into `self.asm`. Returns `false` if this packet revealed a missing
+    /// fragment and the whole current timestamp was marked corrupt.
+    fn depacketize(&mut self, timestamp: u32, payload: &[u8]) -> bool {
+        if payload.len() < HEVC_NAL_HEADER_LEN {
+            return true;
+        }
+        let ntype = (payload[0] >> 1) & 0x3f;
+        match ntype {
+            NAL_TYPE_AP => {
+                self.reset_fu();
+                let mut off = HEVC_NAL_HEADER_LEN;
+                while off + 2 <= payload.len() {
+                    let size = u16::from_be_bytes([payload[off], payload[off + 1]]) as usize;
+                    off += 2;
+                    let Some(nal) = payload.get(off..off + size) else {
+                        break;
+                    };
+                    self.asm.push_nal(nal);
+                    off += size;
+                }
+            }
+            NAL_TYPE_FU => {
+                if payload.len() < HEVC_NAL_HEADER_LEN + 1 {
+                    return true;
+                }
+                let fu_header = payload[2];
+                let start = fu_header & 0x80 != 0;
+                let end = fu_header & 0x40 != 0;
+                let fu_type = fu_header & 0x3f;
+                let frag = &payload[3..];
+                if start {
+                    let b0 = (payload[0] & 0x81) | (fu_type << 1);
+                    let b1 = payload[1];
+                    self.fu_buffer.clear();
+                    self.fu_buffer.push(b0);
+                    self.fu_buffer.push(b1);
+                    self.fu_buffer.extend_from_slice(frag);
+                    self.fu_active = true;
+                } else if self.fu_active {
+                    if self.fu_buffer.len() + frag.len() > MAX_FRAME_BYTES {
+                        self.reset_fu();
+                        self.asm.mark_overflow();
+                        self.keyframe_wanted = true;
+                        return true;
+                    }
+                    self.fu_buffer.extend_from_slice(frag);
+                } else {
+                    // Orphan middle/end fragment without a start fragment: the leading part of this frame is missing.
+                    self.asm.abort_current();
+                    self.skip_corrupt_ts = Some(timestamp);
+                    self.keyframe_wanted = true;
+                    return false;
+                }
+                if end && self.fu_active {
+                    self.fu_active = false;
+                    self.asm.push_nal(&self.fu_buffer);
+                    self.fu_buffer.clear();
+                }
+            }
+            _ => {
+                self.reset_fu();
+                self.asm.push_nal(payload);
+            }
+        }
+        true
     }
 
     fn take_keyframe_wanted(&mut self) -> bool {
@@ -325,26 +428,51 @@ impl Assembler {
         done
     }
 
+    #[cfg(test)]
     fn push(&mut self, annexb: &[u8]) {
         if self.overflow {
             return;
         }
         if self.current.len() + annexb.len() > MAX_FRAME_BYTES {
-            self.current.clear();
-            self.overflow = true;
-            self.dropped = true;
+            self.mark_overflow();
             return;
         }
         self.current.extend_from_slice(annexb);
     }
 
-    /// Discards any incomplete frame currently buffered (e.g. across an RTP packet-loss gap), returning its timestamp
-    /// if a frame was in progress.
-    fn abort_current(&mut self) -> Option<u32> {
-        let in_progress = !self.current.is_empty() || self.overflow;
+    /// Appends one complete raw HEVC NAL unit with an Annex-B 4-byte start code.
+    fn push_nal(&mut self, nal: &[u8]) {
+        if nal.len() < HEVC_NAL_HEADER_LEN || self.overflow {
+            return;
+        }
+        if self.current.len() + 4 + nal.len() > MAX_FRAME_BYTES {
+            self.mark_overflow();
+            return;
+        }
+        self.current.extend_from_slice(&[0, 0, 0, 1]);
+        self.current.extend_from_slice(nal);
+    }
+
+    fn mark_overflow(&mut self) {
+        self.current.clear();
+        self.overflow = true;
+        self.dropped = true;
+    }
+
+    /// Discards any incomplete frame currently buffered (e.g. across an RTP packet-loss gap), preserving any parameter
+    /// sets already seen in the buffer for subsequent keyframes.
+    fn abort_current(&mut self) {
+        for n in nal_units(&self.current) {
+            if let Some(t @ 32..=34) = nal_type(n) {
+                let slot = &mut self.params[usize::from(t - 32)];
+                if slot.as_deref() != Some(n) {
+                    *slot = Some(n.to_vec());
+                }
+            }
+        }
         self.current.clear();
         self.overflow = false;
-        in_progress.then_some(self.timestamp).flatten()
+        self.timestamp = None;
     }
 
     /// 丢过超大的帧吗（问一次就清掉）
@@ -885,8 +1013,60 @@ mod tests {
         }
         assert!(p.reorder.is_empty(), "stale packets left after wraparound gap skip");
         assert!(p.take_keyframe_wanted(), "gap skip must request a fresh keyframe");
-        assert_eq!(out_acks.len(), MAX_REORDER_BUFFER + 1);
-        assert_eq!(out_acks[0], 20);
+        // Packet 0 (ts 20) immediately follows the lost 65535 and could have lost leading slices, so it is skipped;
+        // emission and ACKs resume at the first contiguous new timestamp (offset 1, ts 21).
+        assert_eq!(out_acks.len(), MAX_REORDER_BUFFER);
+        assert_eq!(out_acks[0], 21);
         assert_eq!(*out_acks.last().unwrap(), 20 + MAX_REORDER_BUFFER as u32);
+    }
+
+    /// P2 regression: when a two-slice frame loses its first slice RTP packet across a sequence gap, the remaining
+    /// second slice must NOT be broadcast as a partial picture or ACKed; emission and ACKs must only resume once a
+    /// contiguous timestamp transition confirms a clean new picture start.
+    #[test]
+    fn hevc_lost_first_slice_never_emits_or_acks_partial_frame() {
+        let mut p = VideoPipeline::new();
+        // Frame 1 (seq 1, ts 100): complete single-slice frame.
+        let r1 = p.push(1, 100, true, &[0x28, 0x01, 0x11], true);
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].ack_ts, Some(100));
+
+        // Frame 2 (ts 200) has two slices: seq 2 (slice 1, marker=false) is LOST; seq 3 (slice 2, marker=true) arrives.
+        assert!(p.push(3, 200, true, &[0x02, 0x01, 0xEE], true).is_empty());
+
+        // Frame 3 (ts 300) is a complete two-slice frame (seq 4 + seq 5), followed by single-slice frames until the
+        // reorder buffer exceeds MAX_REORDER_BUFFER and skips past seq 2.
+        let mut frames = Vec::new();
+        let mut acks = Vec::new();
+        let mut collect = |res: Vec<CompletedFrame>| {
+            for done in res {
+                if let Some(t) = done.ack_ts {
+                    acks.push(t);
+                }
+                if let Some(f) = done.frame {
+                    frames.push(f);
+                }
+            }
+        };
+        collect(p.push(4, 300, false, &[0x02, 0x01, 0xA1], true));
+        collect(p.push(5, 300, true, &[0x02, 0x01, 0xA2], true));
+        for offset in 0u16..(MAX_REORDER_BUFFER as u16 - 2) {
+            let seq = 6 + offset;
+            let ts = 400 + u32::from(offset) * 100;
+            collect(p.push(seq, ts, true, &[0x02, 0x01, (offset as u8).wrapping_add(1)], true));
+        }
+        assert!(p.take_keyframe_wanted(), "gap skip must request a keyframe");
+        assert!(!acks.contains(&200), "partial frame (ts 200) must NOT be ACKed: {acks:?}");
+        assert!(
+            !frames.iter().any(|f| nal_units(&f.data).iter().any(|n| n.ends_with(&[0x02, 0x01, 0xEE]))),
+            "partial frame slice 2 must NEVER be broadcast"
+        );
+        // Frame 3 (ts 300) is contiguous after seq 3 with a new timestamp -> confirmed clean picture start with both slices.
+        assert_eq!(acks[0], 300, "resumes at first confirmed clean picture start (ts 300)");
+        let f3_nals = nal_units(&frames[0].data);
+        assert!(f3_nals.iter().any(|n| n.ends_with(&[0x02, 0x01, 0xA1])), "frame 3 missing slice 1");
+        assert!(f3_nals.iter().any(|n| n.ends_with(&[0x02, 0x01, 0xA2])), "frame 3 missing slice 2");
+        assert_eq!(frames.len(), MAX_REORDER_BUFFER - 1);
+        assert_eq!(acks.len(), MAX_REORDER_BUFFER - 1);
     }
 }

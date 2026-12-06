@@ -304,6 +304,43 @@ async fn a_touch_cannot_continue_on_a_different_connection() {
     cleanup_test_daemon(&d, dir);
 }
 
+#[tokio::test]
+async fn touch_move_distinguishes_closed_hid_from_changed_connection() {
+    let (d, dir) = test_daemon("touch-move-error-order");
+    let mut g = d.inner.lock().await;
+    let endpoint = Endpoint { udid: "test".into(), device_id: 6, link: Link::Wifi, network_address: None };
+    g.conn.device = Some(Device::from_endpoint(&endpoint));
+
+    // After close_hid clears both touch fields, Move must report "no finger is down" rather than "connection changed".
+    g.session.hid.touch_rotation = Some(Rotation::Portrait);
+    g.session.hid.touch_device_id = Some(6);
+    close_hid(&mut g).await;
+    let after_close =
+        ictl_l10n::scope(ictl_l10n::Lang::Zh, d.touch(&mut g, crate::protocol::TouchPhase::Move, 1., 2., None))
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(&after_close, Response::Error { message, .. } if message.contains("没有按下的手指")),
+        "Move after close_hid must report no finger down: {after_close:?}"
+    );
+
+    // While a finger is still down (touch_rotation is Some) and the device id changes, Move must report
+    // "connection changed" and clear both touch fields.
+    g.session.hid.touch_rotation = Some(Rotation::Portrait);
+    g.session.hid.touch_device_id = Some(5);
+    let after_swap =
+        ictl_l10n::scope(ictl_l10n::Lang::Zh, d.touch(&mut g, crate::protocol::TouchPhase::Move, 1., 2., None))
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(&after_swap, Response::Error { message, .. } if message.contains("连接已变化")),
+        "Move with active finger on swapped device id must report connection changed: {after_swap:?}"
+    );
+    assert!(g.session.hid.touch_rotation.is_none());
+    assert!(g.session.hid.touch_device_id.is_none());
+    cleanup_test_daemon(&d, dir);
+}
+
 /// Without WDA, the route follows the device and the backend setting: iOS 27 natively by default, the HID fallback
 /// when set to use WDA, nothing below iOS 27; an unknown version is given the HID fallback, as before
 #[tokio::test]

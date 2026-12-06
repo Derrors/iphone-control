@@ -195,6 +195,7 @@
 
 - **协议与传输**：在控制台同端口提供 Streamable HTTP（基于 `rmcp`，`http_service` 配置 **6 小时**会话保活），工具集与 stdio `iphone-control mcp` 共享同一个 `McpServer`，无任何功能差异（[D10](decisions.md#d10与-toolkit-工具接口一致)）。底层由 `hyper` 解析请求与分块输出 SSE，POST 支持 `Content-Length` 与 `Transfer-Encoding: chunked`（上限 **1 MiB**，同时携带两者或重复 `Content-Length` 拒绝以防走私）。
 - **按请求绑定任务**：HTTP 单进程服务多客户端，因此通过请求头 `Iphone-Control-Task-Token` 按请求绑定任务（`protocol::as_task` / `in_task`），带口令即自动暴露 `iphone_confirm` 并记录步骤。
+- **跨会话设备切换护栏（`/mcp`）**：非任务调用在鉴权通过后由控制台向请求注入令牌的域分隔 SHA-256 指纹（`ictl_mcp::Principal`，`ictl-mcp` 始终不接触令牌明文与鉴权细节），按主体记住最后观察/操作的设备并仅在变更时以 `0600` 原子写入该实例独立的 `<data_dir>/mcp-devices.json`（上限 256 条，启动及令牌轮换/删除热重载时自动清理孤儿指纹）。无论是 `mcp --url` 桥接还是第三方直连 HTTP MCP 客户端，在 6 小时会话过期或控制台重启 404 重建新会话时，新会话都会快照继承该主体的设备记忆（各活跃会话仍持有独立信念、互不覆盖）：若受控设备已切换，首次设备操作直接返回 `delivery=not_sent`、`stage=preflight` 并列出新旧设备名与可操作的重绑指引（`iphone_status` / `iphone_screenshot` / `iphone_list_elements` / `iphone_select_device`）。
 - **开关**：`--mcp on|off`（`IPHONE_CONTROL_VIEWER_MCP`，默认开启）。
 
 ### 7.5 登录认证与限速
@@ -219,5 +220,5 @@
 
 ### 7.7 远端 stdio 转接与 `task --url`
 
-- **`iphone-control mcp --url <控制台> [--ca <PEM>]`**：在 JSON-RPC 层将本地 stdio 桥接到远端 `/mcp`（Streamable HTTP），独立管理 `Mcp-Session-Id` 与协议版本；普通请求并发转发，通知与服务端回复有序发送，HTTP 故障转回标准 JSON-RPC 错误避免客户端挂死，遇远端会话过期或控制台重启返回 HTTP `404` 时自动单飞重新握手并重放当前请求（不重放非幂等已发送动作），stdin 关闭时发送 `DELETE` 清理会话。有 `IPHONE_CONTROL_TASK_TOKEN` 时仅携带任务口令，否则携带 `IPHONE_CONTROL_VIEWER_TOKEN`。
+- **`iphone-control mcp --url <控制台> [--ca <PEM>]`**：在 JSON-RPC 层将本地 stdio 桥接到远端 `/mcp`（Streamable HTTP），独立管理 `Mcp-Session-Id` 与协议版本；普通请求并发转发，通知与服务端回复有序发送，HTTP 故障转回标准 JSON-RPC 错误避免客户端挂死，遇远端会话过期或控制台重启返回 HTTP `404` 时自动单飞重新握手并重放当前请求（不重放非幂等已发送动作；若远端为不带 `X-Iphone-Control-Session-Guard: 1` 的旧版控制台且本会话此前已有设备交互，则重建后拒绝透明重放改屏/设备绑定工具，返回 `delivery=not_sent`、`stage=preflight` 要求先读屏确认），stdin 关闭时发送 `DELETE` 清理会话。有 `IPHONE_CONTROL_TASK_TOKEN` 时仅携带任务口令，否则携带 `IPHONE_CONTROL_VIEWER_TOKEN`。
 - **`task … --url`**：`--url` 与 `--ca` 作用于所有 `task` 子命令（自动回退读取 `IPHONE_CONTROL_URL` / `IPHONE_CONTROL_CA`），使远程控制与事件订阅体验与本机保持一致。

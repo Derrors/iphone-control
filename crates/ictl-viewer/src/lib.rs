@@ -142,6 +142,12 @@ struct Ctx {
     tls: Option<Arc<tls::Tls>>,
     /// MCP over HTTP at `/mcp` (`--mcp`, on by default)
     mcp: Option<ictl_mcp::HttpService>,
+    /// Handle to `/mcp`'s per-principal device store for pruning orphaned token fingerprints on reload
+    mcp_principals: Option<ictl_mcp::PrincipalStore>,
+    /// Last `auth::Auth::generation` for which [`Self::mcp_principals`] was pruned (fast-path check)
+    mcp_pruned_gen: std::sync::atomic::AtomicU64,
+    /// Serializes reload-triggered principal pruning so an older generation can never overwrite a newer prune
+    mcp_prune_lock: Mutex<u64>,
     /// The login every HTTP request needs ([`auth`]); `None` only in tests
     auth: Option<auth::Auth>,
     /// Shared on-demand SSE state broadcaster for `GET /api/events`
@@ -181,6 +187,24 @@ impl Ctx {
         match &*self.video.borrow() {
             VideoState::Ready(e) => Some(e.clone()),
             VideoState::Probing | VideoState::Unavailable => None,
+        }
+    }
+
+    /// Prunes orphaned token fingerprints from `/mcp`'s per-principal device store whenever `viewer-tokens.json`
+    /// has been reloaded since the last prune (fast-path single atomic load in steady state, serialized by
+    /// `mcp_prune_lock` on reloads so an older generation can never overwrite a newer prune).
+    fn prune_mcp_principals_if_reloaded(&self) {
+        use std::sync::atomic::Ordering;
+        let (Some(store), Some(auth)) = (&self.mcp_principals, &self.auth) else { return };
+        if self.mcp_pruned_gen.load(Ordering::Acquire) == auth.generation() {
+            return;
+        }
+        let mut last_pruned = self.mcp_prune_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let (tok_gen, active) = auth.active_principals_with_generation();
+        if tok_gen > *last_pruned {
+            store.retain(&active);
+            *last_pruned = tok_gen;
+            self.mcp_pruned_gen.store(tok_gen, Ordering::Release);
         }
     }
 
@@ -417,6 +441,15 @@ pub async fn run(
             )
         );
     }
+    let (mcp_svc, mcp_principals, mcp_pruned_gen) = if mcp {
+        let (svc, store) =
+            ictl_mcp::http_service_with_state(socket.to_path_buf(), Some(data_dir.join("mcp-devices.json")));
+        let (tok_gen, active) = auth.active_principals_with_generation();
+        store.retain(&active);
+        (Some(svc), Some(store), tok_gen)
+    } else {
+        (None, None, 0)
+    };
     let page = page_in(ictl_l10n::lang());
     let ctx = Arc::new(Ctx {
         access,
@@ -439,7 +472,10 @@ pub async fn run(
         hevc: Default::default(),
         mjpeg: Default::default(),
         tls,
-        mcp: mcp.then(|| ictl_mcp::http_service(socket.to_path_buf())),
+        mcp: mcp_svc,
+        mcp_principals,
+        mcp_pruned_gen: std::sync::atomic::AtomicU64::new(mcp_pruned_gen),
+        mcp_prune_lock: Mutex::new(mcp_pruned_gen),
         auth: Some(auth),
         events: events::StateHub::default(),
         signed_in,
@@ -696,6 +732,11 @@ fn gzip(data: &[u8]) -> Vec<u8> {
 pub async fn serve_test_mcp(data_dir: &Path, socket: &Path, login_token: &str) -> anyhow::Result<String> {
     let entry =
         auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: login_token.to_owned(), created: 0 };
+    let auth = auth::Auth::fixed(vec![entry], 8202);
+    let (mcp_svc, mcp_store) =
+        ictl_mcp::http_service_with_state(socket.to_owned(), Some(data_dir.join("mcp-devices.json")));
+    let (pruned_gen, active) = auth.active_principals_with_generation();
+    mcp_store.retain(&active);
     let ctx = Arc::new(Ctx {
         access: lan::Access::local(),
         agents: Agents::new(socket)?,
@@ -717,8 +758,11 @@ pub async fn serve_test_mcp(data_dir: &Path, socket: &Path, login_token: &str) -
         mjpeg: Default::default(),
         feeds: Mutex::default(),
         tls: None,
-        mcp: Some(ictl_mcp::http_service(socket.to_owned())),
-        auth: Some(auth::Auth::fixed(vec![entry], 8202)),
+        mcp: Some(mcp_svc),
+        mcp_principals: Some(mcp_store),
+        mcp_pruned_gen: std::sync::atomic::AtomicU64::new(pruned_gen),
+        mcp_prune_lock: Mutex::new(pruned_gen),
+        auth: Some(auth),
         events: events::StateHub::default(),
         signed_in: no_signed_in(),
     });

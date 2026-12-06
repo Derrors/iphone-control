@@ -38,6 +38,9 @@ fn test_ctx(dir: &Path, socket: &Path) -> Ctx {
         feeds: Mutex::default(),
         tls: None,
         mcp: None,
+        mcp_principals: None,
+        mcp_pruned_gen: std::sync::atomic::AtomicU64::new(0),
+        mcp_prune_lock: Mutex::new(0),
         auth: None,
         events: events::StateHub::default(),
         signed_in: no_signed_in(),
@@ -1054,6 +1057,99 @@ fn screen_size_only_for_the_viewers_device() {
     assert!(screen_of(&p, "BBB").is_none(), "another device's size would put taps in the wrong place");
     p.screen_udid = None;
     assert!(screen_of(&p, "BBB").is_some(), "older state without a device");
+}
+
+#[tokio::test]
+async fn mcp_advertises_session_guard_and_prunes_orphaned_principals_on_token_rotation() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
+    let daemon_task = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        while let Ok((mut peer, _)) = daemon.accept().await {
+            let mut line = String::new();
+            if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let reply = if req["op"] == "task_check" {
+                Response::text("t1")
+            } else {
+                Response::text("Ready")
+                    .with_device(Some(ictl_protocol::ResponseDevice { udid: "PHONE-A".into(), name: "iPhone".into() }))
+            };
+            let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
+        }
+    });
+
+    let auth = auth::Auth::load(temp.path(), 8202).unwrap();
+    let owner1 = auth::get(temp.path(), auth::OWNER).unwrap();
+    let fp1 = auth::principal_id(&owner1.token);
+    let state_path = temp.path().join("mcp-devices.json");
+    let (mcp_svc, mcp_store) = ictl_mcp::http_service_with_state(socket.clone(), Some(state_path.clone()));
+    let mut ctx = test_ctx(temp.path(), &socket);
+    ctx.mcp = Some(mcp_svc);
+    ctx.mcp_principals = Some(mcp_store);
+    let init_gen = auth.generation();
+    ctx.mcp_pruned_gen = std::sync::atomic::AtomicU64::new(init_gen);
+    ctx.mcp_prune_lock = Mutex::new(init_gen);
+    ctx.auth = Some(auth);
+    let ctx = Arc::new(ctx);
+
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+    let post_mcp = |header: &str, body: &str| {
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8202\r\n{header}\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+
+    // 1. Task token call omits X-Iphone-Control-Session-Guard (tasks are UDID-pinned by the daemon).
+    let task_resp = exchange(&ctx, post_mcp("Iphone-Control-Task-Token: t-token", init)).await;
+    assert!(task_resp.starts_with("HTTP/1.1 200"), "{task_resp}");
+    assert!(!task_resp.to_ascii_lowercase().contains(ictl_mcp::SESSION_GUARD_HEADER), "{task_resp}");
+
+    // 2. Authenticated operate token receives X-Iphone-Control-Session-Guard: 1 and persists fp1 -> PHONE-A.
+    let auth_hdr = format!("Authorization: Bearer {}", owner1.token);
+    let init_resp = exchange(&ctx, post_mcp(&auth_hdr, init)).await;
+    assert!(init_resp.starts_with("HTTP/1.1 200"), "{init_resp}");
+    assert!(
+        init_resp.to_ascii_lowercase().contains(&format!("{}: 1", ictl_mcp::SESSION_GUARD_HEADER)),
+        "authenticated /mcp must advertise session guard header: {init_resp}"
+    );
+    let sid = init_resp
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("mcp-session-id").then(|| v.trim().to_owned())
+        })
+        .expect("mcp-session-id");
+    let notif = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    let sid_hdr = format!("{auth_hdr}\r\nMcp-Session-Id: {sid}\r\nMcp-Protocol-Version: 2025-06-18");
+    let _ = exchange(&ctx, post_mcp(&sid_hdr, notif)).await;
+    let status_call =
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"iphone_status","arguments":{}}}"#;
+    let status_resp = exchange(&ctx, post_mcp(&sid_hdr, status_call)).await;
+    assert!(status_resp.starts_with("HTTP/1.1 200"), "{status_resp}");
+    let persisted: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(persisted[&fp1]["udid"], "PHONE-A", "{persisted}");
+
+    // 3. Rotate the owner token on disk; next authenticated /mcp request reloads tokens and prunes orphaned fp1.
+    std::thread::sleep(Duration::from_millis(1100));
+    let owner2 = auth::renew(temp.path(), auth::OWNER).unwrap();
+    let fp2 = auth::principal_id(&owner2.token);
+    assert_ne!(fp1, fp2);
+    let auth_hdr2 = format!("Authorization: Bearer {}", owner2.token);
+    let init_resp2 = exchange(&ctx, post_mcp(&auth_hdr2, init)).await;
+    assert!(init_resp2.starts_with("HTTP/1.1 200"), "{init_resp2}");
+    let after_prune: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    assert!(
+        after_prune.get(&fp1).is_none(),
+        "rotated token fingerprint must be pruned from mcp-devices.json: {after_prune}"
+    );
+
+    daemon_task.abort();
 }
 
 /// Switching to another device and back: the first one's size is still known (the HID fallback needs it while

@@ -138,7 +138,17 @@ pub(super) async fn route(
                 Err(BodyError::Broken) => return reply(400, "text/plain", "bad body"),
             };
             let svc = ctx.mcp.as_ref().expect("checked above");
-            super::mcp::serve(svc, parts, body).await
+            let mut parts = parts;
+            let session_guard = if !pass.agent
+                && let Some(who) = &pass.who
+            {
+                ctx.prune_mcp_principals_if_reloaded();
+                parts.extensions.insert(ictl_mcp::Principal(who.principal.clone()));
+                true
+            } else {
+                false
+            };
+            super::mcp::serve(svc, parts, body, session_guard).await
         }
         ("POST", p) if p.starts_with("/api/") => {
             let b = match action_body(&ctx, &head, &pass, body).await {

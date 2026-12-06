@@ -199,22 +199,79 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-async function killProcess(proc) {
-  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
-  const exited = new Promise(resolve => proc.once('exit', resolve));
-  try {
-    proc.kill('SIGTERM');
-  } catch {
-    return;
-  }
-  const timer = setTimeout(() => {
-    if (proc.exitCode === null && proc.signalCode === null) {
-      try { proc.kill('SIGKILL'); } catch { /* already gone */ }
+function waitWithTimeout(promise, ms) {
+  return new Promise(resolve => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(false);
+      }
+    }, ms);
+    timer.unref();
+    promise.then(
+      () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(true);
+        }
+      },
+      () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(true);
+        }
+      },
+    );
+  });
+}
+
+async function killProcess(proc, { processGroup = false, closed = null } = {}) {
+  if (!proc) return;
+  const signalTarget = sig => {
+    if (processGroup && process.platform !== 'win32' && proc.pid) {
+      try {
+        process.kill(-proc.pid, sig);
+        return true;
+      } catch (err) {
+        if (err && err.code === 'ESRCH') return false;
+      }
     }
-  }, 3000);
-  timer.unref();
-  await exited;
-  clearTimeout(timer);
+    try {
+      proc.kill(sig);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  if (proc.exitCode === null && proc.signalCode === null) {
+    const exited = new Promise(resolve => proc.once('exit', resolve));
+    if (signalTarget('SIGTERM')) {
+      const timer = setTimeout(() => {
+        if (proc.exitCode === null && proc.signalCode === null) {
+          signalTarget('SIGKILL');
+        }
+      }, 3000);
+      timer.unref();
+      await exited;
+      clearTimeout(timer);
+    }
+  }
+  if (closed) {
+    await waitWithTimeout(closed, 1500);
+  }
+}
+
+function removeTempDir(dir) {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch (err) {
+    // Teardown failure on a lingering profile file must never turn a passing smoke run red.
+    console.warn(`WARN: failed to remove temp dir ${dir}: ${err && err.message ? err.message : err}`);
+  }
 }
 
 /**
@@ -436,45 +493,53 @@ async function startViewer(binary, dataDir, socketPath, tmpDir) {
     ['--data-dir', dataDir, '--socket', socketPath, 'viewer', '--port', '0', '--tls', 'off'],
     { env, stdio: ['ignore', 'pipe', 'pipe'] },
   );
+  const closed = new Promise(resolve => proc.once('close', resolve));
 
   let stdout = '';
   let stderr = '';
-  const port = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error(`Timed out waiting for viewer to listen.\nstdout:\n${stdout}\nstderr:\n${stderr}`));
-    }, 15000);
+  let port;
+  let owner;
+  try {
+    port = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`Timed out waiting for viewer to listen.\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+      }, 15000);
 
-    const onExit = (code, signal) => {
-      clearTimeout(timer);
-      reject(new Error(`Viewer exited early (code=${code}, signal=${signal}).\nstdout:\n${stdout}\nstderr:\n${stderr}`));
-    };
-    proc.once('exit', onExit);
-    proc.once('error', err => {
-      clearTimeout(timer);
-      reject(err);
-    });
-
-    proc.stderr.on('data', chunk => {
-      stderr += chunk.toString('utf8');
-      if (stderr.length > 32768) stderr = stderr.slice(-32768);
-    });
-    proc.stdout.on('data', chunk => {
-      stdout += chunk.toString('utf8');
-      if (stdout.length > 32768) stdout = stdout.slice(-32768);
-      const m = stdout.match(/http:\/\/127\.0\.0\.1:(\d+)\//);
-      if (m) {
+      const onExit = (code, signal) => {
         clearTimeout(timer);
-        proc.off('exit', onExit);
-        resolve(Number(m[1]));
-      }
-    });
-  });
+        reject(new Error(`Viewer exited early (code=${code}, signal=${signal}).\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+      };
+      proc.once('exit', onExit);
+      proc.once('error', err => {
+        clearTimeout(timer);
+        reject(err);
+      });
 
-  const tokensPath = path.join(dataDir, 'viewer-tokens.json');
-  const tokens = JSON.parse(fs.readFileSync(tokensPath, 'utf8'));
-  const owner = tokens.find(t => t.name === 'owner');
-  assert.ok(owner && typeof owner.token === 'string' && owner.token.length >= 16, 'owner token should be generated');
-  return { proc, port, token: owner.token, getLogs: () => ({ stdout, stderr }) };
+      proc.stderr.on('data', chunk => {
+        stderr += chunk.toString('utf8');
+        if (stderr.length > 32768) stderr = stderr.slice(-32768);
+      });
+      proc.stdout.on('data', chunk => {
+        stdout += chunk.toString('utf8');
+        if (stdout.length > 32768) stdout = stdout.slice(-32768);
+        const m = stdout.match(/http:\/\/127\.0\.0\.1:(\d+)\//);
+        if (m) {
+          clearTimeout(timer);
+          proc.off('exit', onExit);
+          resolve(Number(m[1]));
+        }
+      });
+    });
+
+    const tokensPath = path.join(dataDir, 'viewer-tokens.json');
+    const tokens = JSON.parse(fs.readFileSync(tokensPath, 'utf8'));
+    owner = tokens.find(t => t.name === 'owner');
+    assert.ok(owner && typeof owner.token === 'string' && owner.token.length >= 16, 'owner token should be generated');
+  } catch (err) {
+    await killProcess(proc, { closed });
+    throw err;
+  }
+  return { proc, closed, port, token: owner.token, getLogs: () => ({ stdout, stderr }) };
 }
 
 /** Chrome launches that may fail before its DevTools endpoint is up, each in a fresh profile */
@@ -520,7 +585,12 @@ async function startChrome(chromePath, tmpDir, attempt = 1) {
     'about:blank',
   ];
 
-  const proc = spawn(chromePath, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  // Give Chrome its own process group on POSIX so teardown can terminate its helper processes
+  // (storage/network services) before removing the profile directory.
+  const processGroup = process.platform !== 'win32';
+  const proc = spawn(chromePath, args, { env, stdio: ['ignore', 'pipe', 'pipe'], detached: processGroup });
+  const exited = new Promise(resolve => proc.once('exit', resolve));
+  const closed = new Promise(resolve => proc.once('close', resolve));
   let stderr = '';
   const endpoint = new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -553,11 +623,11 @@ async function startChrome(chromePath, tmpDir, attempt = 1) {
     wsUrl = await endpoint;
   } catch (err) {
     // not handed to the caller yet, so its cleanup can't end it
-    await killProcess(proc);
+    await killProcess(proc, { processGroup, closed });
     throw err;
   }
 
-  return { proc, wsUrl, getStderr: () => stderr };
+  return { proc, exited, closed, processGroup, wsUrl, getStderr: () => stderr };
 }
 
 class CdpClient {
@@ -1265,13 +1335,47 @@ async function main() {
   let cdp = null;
   let page = null;
 
-  const cleanup = async () => {
-    if (page) { await page.close(); page = null; }
-    if (cdp) { cdp.close(); cdp = null; }
-    if (chrome) { await killProcess(chrome.proc); chrome = null; }
-    if (viewer) { await killProcess(viewer.proc); viewer = null; }
-    if (mockDaemon) { await mockDaemon.close(); mockDaemon = null; }
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+  let cleaning = null;
+  const cleanup = () => {
+    if (cleaning) return cleaning;
+    cleaning = (async () => {
+      if (page) {
+        const p = page;
+        page = null;
+        try { await p.close(); } catch { /* ignore */ }
+      }
+      let askedBrowserClose = false;
+      if (cdp) {
+        const c = cdp;
+        cdp = null;
+        if (chrome) {
+          // Ask Chrome to flush profile state and exit its helper processes cleanly before signaling.
+          askedBrowserClose = true;
+          try { await c.send('Browser.close', {}, undefined, 2000); } catch { /* ignore */ }
+        }
+        c.close();
+      }
+      if (chrome) {
+        const ch = chrome;
+        chrome = null;
+        if (askedBrowserClose) {
+          await waitWithTimeout(ch.exited, 2000);
+        }
+        await killProcess(ch.proc, { processGroup: ch.processGroup, closed: ch.closed });
+      }
+      if (viewer) {
+        const v = viewer;
+        viewer = null;
+        await killProcess(v.proc, { closed: v.closed });
+      }
+      if (mockDaemon) {
+        const d = mockDaemon;
+        mockDaemon = null;
+        try { await d.close(); } catch { /* ignore */ }
+      }
+      removeTempDir(tmpDir);
+    })();
+    return cleaning;
   };
 
   const onSignal = sig => {

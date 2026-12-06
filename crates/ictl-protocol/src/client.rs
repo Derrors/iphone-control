@@ -508,6 +508,7 @@ mod tests {
             let req: serde_json::Value = serde_json::from_str(&req_line).unwrap();
             assert_eq!(req["op"], "wda_forward");
             assert_eq!(req["udid"], "PHONE-3");
+            assert!(req.get(EXPECT_UDID).is_none());
             let mut reply = serde_json::to_string(&Response::text("ok")).unwrap();
             reply.push('\n');
             reply.push_str("HTTP/1.1 200 OK");

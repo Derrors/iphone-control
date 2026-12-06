@@ -57,6 +57,8 @@ pub fn short_temp_dir(tag: &str) -> std::path::PathBuf {
         let dir = Path::new("/tmp").join(format!("ictl-{tag}-{pid:x}-{salt:04x}-{seq:x}"));
         match builder.create(&dir) {
             Ok(()) => return dir,
+            // Never adopt an existing directory: a pre-created entry in /tmp could be owned by
+            // another local user and hijack sockets created inside it.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => panic!("failed to create short temp dir {}: {e}", dir.display()),
         }

@@ -799,4 +799,68 @@ mod tests {
         let reference = thumb_of(&image::load_from_memory(&bytes).unwrap());
         assert!(thumb_diff(&streaming, &reference) <= 1.0, "diff={}", thumb_diff(&streaming, &reference));
     }
+
+    fn png_crc32(kind: &[u8; 4], data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in kind.iter().chain(data.iter()) {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+
+    fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&png_crc32(kind, data).to_be_bytes());
+    }
+
+    /// Minimal syntactically valid PNG header + empty IDAT + IEND so `png::Decoder::read_info` succeeds.
+    fn png_header_only(w: u32, h: u32, bit_depth: u8, color_type: u8, interlace: u8) -> Vec<u8> {
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[bit_depth, color_type, 0, 0, interlace]);
+        png_chunk(&mut out, b"IHDR", &ihdr);
+        png_chunk(&mut out, b"IDAT", &[]);
+        png_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn open_streaming_png_preserves_three_state_error_and_fallback_semantics() {
+        // 1. Oversized PNG (> MAX_DECODE_PIXELS) must fail closed as Some(Err(..)), never None fallback.
+        let oversized = png_header_only(10_000, 10_000, 8, 2, 0);
+        let err_open = match open_streaming_png(&oversized) {
+            Some(Err(e)) => e,
+            Some(Ok(_)) => panic!("oversized PNG must not open"),
+            None => panic!("oversized PNG must not fall back to None"),
+        };
+        assert!(err_open.contains("10000x10000"), "{err_open}");
+        assert!(matches!(decode_png_streaming(&oversized, true), Some(Err(_))));
+        assert!(matches!(decode_png_streaming(&oversized, false), Some(Err(_))));
+        assert!(matches!(thumbnail_png_streaming(&oversized), Some(Err(_))));
+
+        // 2. Corrupt PNG header must also fail closed as Some(Err(..)), not None fallback.
+        let corrupt = b"\x89PNG\r\n\x1a\nnot-a-valid-chunk";
+        assert!(matches!(open_streaming_png(corrupt), Some(Err(_))));
+        assert!(matches!(decode_png_streaming(corrupt, true), Some(Err(_))));
+        assert!(matches!(thumbnail_png_streaming(corrupt), Some(Err(_))));
+
+        // 3. Non-PNG bytes (e.g. JPEG) must return None so callers fall back to `image`.
+        let non_png = b"\xff\xd8\xff\xe0\x00\x10JFIF";
+        assert!(open_streaming_png(non_png).is_none());
+        assert!(decode_png_streaming(non_png, true).is_none());
+        assert!(thumbnail_png_streaming(non_png).is_none());
+
+        // 4. Interlaced PNG must return None so callers fall back to `image`.
+        let interlaced = png_header_only(16, 16, 8, 2, 1);
+        assert!(open_streaming_png(&interlaced).is_none());
+        assert!(decode_png_streaming(&interlaced, true).is_none());
+        assert!(thumbnail_png_streaming(&interlaced).is_none());
+    }
 }

@@ -183,4 +183,91 @@ mod tests {
         assert_eq!(env.data_dir(), PathBuf::from(SYSTEM_DATA_DIR));
         assert_eq!(env.socket(), PathBuf::from(SYSTEM_SOCKET));
     }
+
+    #[test]
+    fn public_zero_arg_path_helpers_wire_to_process_env() {
+        let run_case = |mode: &str, envs: &[(&str, &str)]| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "paths::tests::public_zero_arg_path_helpers_wire_to_process_env", "--test-threads=1"])
+                .env("ICTL_TEST_PROCESS_PATH_ENV", mode)
+                .env_remove("HOME")
+                .env_remove("XDG_DATA_HOME")
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("XDG_CACHE_HOME")
+                .env_remove("XDG_RUNTIME_DIR");
+            for &(k, v) in envs {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "mode={mode} failed:\nstdout: {stdout}\nstderr: {stderr}");
+            assert!(
+                stdout.contains("running 1 test") && stdout.contains("1 passed; 0 failed"),
+                "mode={mode} did not run exactly 1 passing test:\nstdout: {stdout}\nstderr: {stderr}"
+            );
+        };
+
+        let Some(mode) = std::env::var_os("ICTL_TEST_PROCESS_PATH_ENV") else {
+            run_case(
+                "distinct",
+                &[
+                    ("HOME", "/t/home"),
+                    ("XDG_DATA_HOME", "/t/data"),
+                    ("XDG_CONFIG_HOME", "/t/config"),
+                    ("XDG_CACHE_HOME", "/t/cache"),
+                    ("XDG_RUNTIME_DIR", "/t/runtime"),
+                ],
+            );
+            run_case("empty_home", &[("HOME", "")]);
+            return;
+        };
+
+        let root = running_as_root();
+        match mode.to_str() {
+            Some("distinct") => {
+                assert_eq!(crate::instance::config_dir(), PathBuf::from("/t/config/iphone-control"));
+                if !root {
+                    assert_eq!(default_data_dir(), PathBuf::from("/t/data/iphone-control"));
+                    assert_eq!(default_socket(), PathBuf::from("/t/runtime/iphone-control/ctl.sock"));
+                    assert_eq!(
+                        crate::instance::paths_for(Path::new("/t/root"), "ipad"),
+                        (
+                            PathBuf::from("/t/root/instances/ipad"),
+                            PathBuf::from("/t/runtime/iphone-control/instances/ipad/ctl.sock")
+                        )
+                    );
+                    assert_eq!(
+                        crate::maintenance::host_dir().unwrap(),
+                        PathBuf::from("/t/home/.local/share/iphone-control")
+                    );
+                } else {
+                    assert_eq!(default_data_dir(), PathBuf::from(SYSTEM_DATA_DIR));
+                    assert_eq!(default_socket(), PathBuf::from(SYSTEM_SOCKET));
+                    assert_eq!(
+                        crate::instance::paths_for(Path::new("/t/root"), "ipad"),
+                        (
+                            PathBuf::from("/t/root/instances/ipad"),
+                            PathBuf::from("/run/iphone-control/instances/ipad/ctl.sock")
+                        )
+                    );
+                    assert_eq!(crate::maintenance::host_dir().unwrap(), PathBuf::from(SYSTEM_DATA_DIR));
+                }
+            }
+            Some("empty_home") => {
+                assert_eq!(crate::instance::config_dir(), PathBuf::from("/.config/iphone-control"));
+                if !root {
+                    assert_eq!(default_data_dir(), PathBuf::from(SYSTEM_DATA_DIR));
+                    assert_eq!(default_socket(), PathBuf::from(SYSTEM_DATA_DIR).join("ctl.sock"));
+                    let err = crate::maintenance::host_dir().unwrap_err();
+                    assert!(err.to_string().contains("HOME is not set"), "{err}");
+                } else {
+                    assert_eq!(default_data_dir(), PathBuf::from(SYSTEM_DATA_DIR));
+                    assert_eq!(default_socket(), PathBuf::from(SYSTEM_SOCKET));
+                    assert_eq!(crate::maintenance::host_dir().unwrap(), PathBuf::from(SYSTEM_DATA_DIR));
+                }
+            }
+            other => panic!("unexpected ICTL_TEST_PROCESS_PATH_ENV={other:?}"),
+        }
+    }
 }

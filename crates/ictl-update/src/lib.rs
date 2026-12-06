@@ -951,4 +951,59 @@ mod tests {
             PathBuf::from("/root/.cache").join(&suffix)
         );
     }
+
+    #[test]
+    fn process_env_home_and_state_dir_wire_to_path_env() {
+        let run_case = |mode: &str, envs: &[(&str, &str)]| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "tests::process_env_home_and_state_dir_wire_to_path_env", "--test-threads=1"])
+                .env("ICTL_TEST_UPDATE_PATH_ENV", mode)
+                .env_remove("HOME")
+                .env_remove("XDG_DATA_HOME")
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("XDG_CACHE_HOME")
+                .env_remove("XDG_RUNTIME_DIR");
+            for &(k, v) in envs {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "mode={mode} failed:\nstdout: {stdout}\nstderr: {stderr}");
+            assert!(
+                stdout.contains("running 1 test") && stdout.contains("1 passed; 0 failed"),
+                "mode={mode} did not run exactly 1 passing test:\nstdout: {stdout}\nstderr: {stderr}"
+            );
+        };
+
+        let Some(mode) = std::env::var_os("ICTL_TEST_UPDATE_PATH_ENV") else {
+            run_case(
+                "distinct",
+                &[
+                    ("HOME", "/t/home"),
+                    ("XDG_DATA_HOME", "/t/data"),
+                    ("XDG_CONFIG_HOME", "/t/config"),
+                    ("XDG_CACHE_HOME", "/t/cache"),
+                    ("XDG_RUNTIME_DIR", "/t/runtime"),
+                ],
+            );
+            run_case("empty_home", &[("HOME", "")]);
+            return;
+        };
+
+        let suffix = PathBuf::from("iphone-control/updates/owner/repo").join(target().unwrap_or("unsupported"));
+        match mode.to_str() {
+            Some("distinct") => {
+                assert_eq!(crate::envfile::home(), PathBuf::from("/t/home"));
+                assert_eq!(crate::envfile::config_dir(), PathBuf::from("/t/config/iphone-control"));
+                assert_eq!(state_dir("owner/repo"), PathBuf::from("/t/cache").join(&suffix));
+            }
+            Some("empty_home") => {
+                assert_eq!(crate::envfile::home(), PathBuf::from("/"));
+                assert_eq!(crate::envfile::config_dir(), PathBuf::from("/.config/iphone-control"));
+                assert_eq!(state_dir("owner/repo"), PathBuf::from("/.cache").join(&suffix));
+            }
+            other => panic!("unexpected ICTL_TEST_UPDATE_PATH_ENV={other:?}"),
+        }
+    }
 }

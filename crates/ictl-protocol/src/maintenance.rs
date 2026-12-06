@@ -15,10 +15,6 @@ pub fn host_dir() -> io::Result<PathBuf> {
     crate::PathEnv::process().host_dir()
 }
 
-fn directory() -> io::Result<PathBuf> {
-    host_dir()
-}
-
 fn lock(dir: &Path, operation: libc::c_int) -> io::Result<File> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     let owner = dir.metadata()?;
@@ -45,7 +41,7 @@ fn lock(dir: &Path, operation: libc::c_int) -> io::Result<File> {
 /// Busy is not always a client: the daemon itself holds the shared lease while it works on the phone (every
 /// status tick, starting WDA, re-signing, the Apple ID check), from milliseconds to a couple of minutes
 pub fn exclusive() -> io::Result<File> {
-    lock(&directory()?, libc::LOCK_EX).map_err(|e| {
+    lock(&host_dir()?, libc::LOCK_EX).map_err(|e| {
         if e.kind() == io::ErrorKind::WouldBlock {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -74,7 +70,7 @@ fn pending(dir: &Path) -> io::Result<Option<PathBuf>> {
 /// Called under the exclusive lease, before the durable transaction journal is created.
 /// Removing the journal at commit makes this pointer inert, even if the updater then dies.
 pub fn mark_pending(journal: &Path) -> io::Result<()> {
-    remember(&directory()?, journal)
+    remember(&host_dir()?, journal)
 }
 
 fn remember(dir: &Path, journal: &Path) -> io::Result<()> {
@@ -105,7 +101,7 @@ pub fn shared_in(dir: &Path) -> io::Result<File> {
 }
 
 pub fn shared() -> io::Result<File> {
-    shared_in(&directory()?)
+    shared_in(&host_dir()?)
 }
 
 pub fn active() -> Option<bool> {

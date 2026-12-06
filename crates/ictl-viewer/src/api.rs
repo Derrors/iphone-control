@@ -4,19 +4,26 @@
 use super::*;
 
 /// One daemon request whose answer the page needs as data ([`protocol::Data`], not the text: that is worded for
-/// people and agents and may change)
-pub(super) async fn data_of(socket: &Path, req: Request) -> Result<Option<protocol::Data>, String> {
-    answer_data(protocol::call(socket, &req, Some(Duration::from_secs(60))).await)
+/// people and agents and may change), scoped to `expect_udid` when provided.
+async fn data_of_for(socket: &Path, req: Request, expect_udid: Option<&str>) -> Result<Option<protocol::Data>, String> {
+    answer_data_for(
+        protocol::call_expecting(socket, &req, Some(Duration::from_secs(60)), expect_udid).await,
+        expect_udid.unwrap_or_default(),
+    )
 }
 
-/// [`data_of`] for a check the page repeats anyway: [`protocol::Data::Busy`] when an action wanted the phone
-/// ([`protocol::BACKGROUND`])
-pub(super) async fn polled(socket: &Path, req: Request) -> Result<Option<protocol::Data>, String> {
-    answer_data(protocol::call_background(socket, &req, Some(Duration::from_secs(60))).await)
-}
-
-fn answer_data(r: std::io::Result<Response>) -> Result<Option<protocol::Data>, String> {
-    answer_data_for(r, "")
+/// [`data_of_for`] on the background lane ([`protocol::BACKGROUND`]): returns [`protocol::Data::Busy`] instead of
+/// blocking an incoming user or agent action.
+async fn polled_for(
+    socket: &Path,
+    req: Request,
+    timeout: Duration,
+    expect_udid: Option<&str>,
+) -> Result<Option<protocol::Data>, String> {
+    answer_data_for(
+        protocol::call_background_expecting(socket, &req, Some(timeout), expect_udid).await,
+        expect_udid.unwrap_or_default(),
+    )
 }
 
 fn answer_data_for(r: std::io::Result<Response>, expected_udid: &str) -> Result<Option<protocol::Data>, String> {
@@ -189,6 +196,16 @@ fn devices_of(s: &ictl_protocol::DaemonSnapshot) -> Value {
     })
 }
 
+/// Determines the single device UDID for a multi-RPC HTTP read: uses `X-Ictl-Device` when provided by the page,
+/// otherwise resolves the currently controlled device from the daemon snapshot first.
+async fn resolve_target_udid(ctx: &Ctx, expected_udid: Option<&str>) -> Result<Option<String>, String> {
+    if let Some(want) = expected_udid.filter(|u| !u.is_empty()) {
+        return Ok(Some(want.to_owned()));
+    }
+    let snap = crate::daemon_snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
+    Ok(snap.device.map(|d| d.udid))
+}
+
 /// `{ wda_ready, locked, foreground, foreground_id, width, height, route }`
 pub(super) async fn status(ctx: &Arc<Ctx>, expected_udid: Option<&str>) -> Result<Value, String> {
     // Determine target device first so `Request::Status` is bound to the exact same UDID used for `route` and `app_name`.
@@ -213,10 +230,7 @@ pub(super) async fn sample_status(ctx: &Arc<Ctx>, udid: &str, hid: bool, timeout
     if udid.is_empty() {
         return Ok(status_json(&protocol::StatusData::default(), false));
     }
-    let status = match answer_data_for(
-        protocol::call_background_expecting(&ctx.socket, &Request::Status, Some(timeout), Some(udid)).await,
-        udid,
-    )? {
+    let status = match polled_for(&ctx.socket, Request::Status, timeout, Some(udid)).await? {
         Some(protocol::Data::Status(s)) => s,
         // the phone was busy with an action: the page keeps what it showed and asks again
         Some(protocol::Data::Busy) => return Ok(json!({"busy": true})),
@@ -248,9 +262,9 @@ pub(super) fn status_json(s: &protocol::StatusData, hid: bool) -> Value {
 #[derive(Default)]
 pub(super) struct AppNames {
     udid: String,
-    known: HashMap<String, String>,
-    missed: HashMap<String, std::time::Instant>,
-    refreshing: bool,
+    pub(super) known: HashMap<String, String>,
+    pub(super) missed: HashMap<String, std::time::Instant>,
+    pub(super) refreshing: bool,
 }
 
 /// An ID not in the app lists is looked for again only this much later: a process that isn't an installed app (some
@@ -313,8 +327,13 @@ pub(super) fn app_name(ctx: &Arc<Ctx>, udid: &str, bundle: &str) -> String {
             let mut both = true;
             for system in [false, true] {
                 let expect = (!target_udid.is_empty()).then_some(target_udid.as_str());
-                match list_apps_for(&ctx, system, expect).await {
-                    Ok(list) => fetched.extend(list),
+                match list_apps_background(&ctx, system, expect).await {
+                    Ok(Some(list)) => fetched.extend(list),
+                    // Busy (yielded to a foreground user/agent action) or error: leave uncached to retry next round.
+                    Ok(None) => {
+                        both = false;
+                        break;
+                    }
                     Err(_) => both = false,
                 }
             }
@@ -342,27 +361,40 @@ pub(super) fn app_name(ctx: &Arc<Ctx>, udid: &str, bundle: &str) -> String {
     bundle.to_owned()
 }
 
-pub(super) async fn list_apps(ctx: &Ctx, system: bool) -> Result<Vec<(String, String)>, String> {
-    list_apps_for(ctx, system, None).await
-}
-
 async fn list_apps_for(ctx: &Ctx, system: bool, expect_udid: Option<&str>) -> Result<Vec<(String, String)>, String> {
     let req = Request::ListApps { include_system: system };
-    let data = answer_data_for(
-        protocol::call_expecting(&ctx.socket, &req, Some(Duration::from_secs(60)), expect_udid).await,
-        expect_udid.unwrap_or_default(),
-    )?;
+    let data = data_of_for(&ctx.socket, req, expect_udid).await?;
     Ok(match data {
         Some(protocol::Data::Apps { apps }) => apps.into_iter().map(|a| (a.name, a.bundle_id)).collect(),
         _ => Vec::new(),
     })
 }
 
-/// `{ apps: [{ name, bundle_id }] }`: the user's apps, and with `system` the system's too
-pub(super) async fn apps(ctx: &Ctx, system: bool) -> Result<Value, String> {
-    let mut all = list_apps(ctx, false).await?;
+/// Background-lane `ListApps` used for foreground app display-name hydration: returns `Ok(None)` when the daemon
+/// yielded to an incoming user/agent action (`Data::Busy`) so the caller retries later without blocking actions.
+async fn list_apps_background(
+    ctx: &Ctx,
+    system: bool,
+    expect_udid: Option<&str>,
+) -> Result<Option<Vec<(String, String)>>, String> {
+    let req = Request::ListApps { include_system: system };
+    let data = polled_for(&ctx.socket, req, Duration::from_secs(60), expect_udid).await?;
+    Ok(match data {
+        Some(protocol::Data::Busy) => None,
+        Some(protocol::Data::Apps { apps }) => Some(apps.into_iter().map(|a| (a.name, a.bundle_id)).collect()),
+        _ => Some(Vec::new()),
+    })
+}
+
+/// `{ apps: [{ name, bundle_id }] }`: the user's apps, and with `system` the system's too, bound to one device across
+/// both sub-queries so a switch never concatenates two devices' app lists.
+pub(super) async fn apps(ctx: &Ctx, system: bool, expected_udid: Option<&str>) -> Result<Value, String> {
+    let Some(udid) = resolve_target_udid(ctx, expected_udid).await? else {
+        return Err(ictl_l10n::tr!("手机未连接", "Phone not connected").into());
+    };
+    let mut all = list_apps_for(ctx, false, Some(&udid)).await?;
     if system {
-        all.extend(list_apps(ctx, true).await?);
+        all.extend(list_apps_for(ctx, true, Some(&udid)).await?);
     }
     let mut seen = std::collections::HashSet::new();
     all.retain(|(_, b)| seen.insert(b.clone()));
@@ -371,9 +403,15 @@ pub(super) async fn apps(ctx: &Ctx, system: bool) -> Result<Value, String> {
 
 /// `{ elements: [{ type, label, x, y, width, height }] }`, `x`/`y` the top-left corner in points
 /// `keep_locked`: a read-only visitor, for whom a locked phone isn't unlocked
-pub(super) async fn elements(ctx: &Ctx, filter: &str, keep_locked: bool) -> Result<Value, String> {
+pub(super) async fn elements(
+    ctx: &Ctx,
+    filter: &str,
+    keep_locked: bool,
+    expected_udid: Option<&str>,
+) -> Result<Value, String> {
     let req = Request::ListElements { filter: filter.to_owned(), limit: ELEMENT_LIMIT, max_age_ms: 0, keep_locked };
-    Ok(serde_json::to_value(element_list(data_of(&ctx.socket, req).await?)).expect("element list is JSON"))
+    let expect = expected_udid.filter(|u| !u.is_empty());
+    Ok(serde_json::to_value(element_list(data_of_for(&ctx.socket, req, expect).await?)).expect("element list is JSON"))
 }
 
 /// A system alert on the phone (a permission prompt and the like): `{ alert: null }` or
@@ -382,16 +420,19 @@ pub(super) async fn elements(ctx: &Ctx, filter: &str, keep_locked: bool) -> Resu
 /// (iOS 27, D16) can leave such an alert out: a location prompt showed there only as the dimmed screen behind it,
 /// while WDA's screenshot had it. The page asks while it shows that video and puts the alert next to the picture.
 /// `AlertCheck` is two quick WDA calls (the foreground app; the alert's text only when SpringBoard is in front); the
-/// element tree is only read when there is an alert
-pub(super) async fn alert(ctx: &Ctx, keep_locked: bool) -> Result<Value, String> {
-    let text = match polled(&ctx.socket, Request::AlertCheck).await? {
+/// element tree is only read when there is an alert. Both sub-queries target the same device UDID so a mid-flight
+/// switch discards the stale alert instead of combining one device's text with another device's buttons.
+pub(super) async fn alert(ctx: &Ctx, keep_locked: bool, expected_udid: Option<&str>) -> Result<Value, String> {
+    let Some(udid) = resolve_target_udid(ctx, expected_udid).await? else {
+        return Ok(json!({"alert": null}));
+    };
+    let text = match polled_for(&ctx.socket, Request::AlertCheck, Duration::from_secs(60), Some(&udid)).await? {
         Some(protocol::Data::Alert { text: Some(text) }) => text,
         Some(protocol::Data::Busy) => return Ok(json!({"busy": true})),
         _ => return Ok(json!({"alert": null})),
     };
     let req = Request::ListElements { filter: String::new(), limit: ELEMENT_LIMIT, max_age_ms: 0, keep_locked };
-    // without its buttons the page still says there is an alert
-    let els = data_of(&ctx.socket, req).await.map(element_list).unwrap_or_default();
+    let els = element_list(data_of_for(&ctx.socket, req, Some(&udid)).await?);
     let (frame, buttons) = alert_parts(&els.elements);
     Ok(json!({"alert": {"text": text, "frame": frame, "buttons": buttons}}))
 }

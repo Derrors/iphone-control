@@ -375,6 +375,97 @@ async fn a_background_check_gives_way_to_actions() {
     cleanup_test_daemon(&d, dir);
 }
 
+/// P2 regression: a background `ListApps` request (used by Viewer to hydrate foreground app display names) holding the
+/// device lock during a slow usbmuxd/installation_proxy call must immediately yield (`Data::Busy`) when a foreground
+/// user query arrives instead of blocking it for the duration of the device RPC.
+#[tokio::test]
+async fn background_list_apps_yields_immediately_to_foreground_query() {
+    let (d, dir) = test_daemon("bg-list-apps-yield");
+    let mux_sock = dir.join("usbmuxd.sock");
+    let listener = tokio::net::UnixListener::bind(&mux_sock).unwrap();
+    let accepted = Arc::new(tokio::sync::Notify::new());
+    let accepted_srv = accepted.clone();
+    let mux_server = tokio::spawn(async move {
+        if let Ok((peer, _)) = listener.accept().await {
+            accepted_srv.notify_one();
+            // Hold the usbmuxd socket open for 600 ms without replying (simulates a slow installation_proxy query).
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            drop(peer);
+        }
+    });
+
+    {
+        let mut g = d.inner.lock().await;
+        let ep = Endpoint { udid: "PHONE-A".into(), device_id: 7, link: Link::Usb, network_address: None };
+        g.conn.device = Some(Device::from_endpoint_at(
+            &ep,
+            ictl_device::UsbmuxdAddr::UnixSocket(mux_sock.to_string_lossy().into_owned()),
+        ));
+        g.conn.state = DeviceState::Ready;
+        // Pre-populate the system-apps cache so a foreground cached query completes instantly once it gets the lock.
+        g.dev.apps.insert(
+            true,
+            vec![ictl_device::AppInfo {
+                name: "Settings".into(),
+                bundle_id: "com.apple.Preferences".into(),
+                executable: "Preferences".into(),
+                path: "/Applications/Preferences.app".into(),
+                schemes: Vec::new(),
+            }],
+        );
+    }
+
+    let bg_ctx = CallCtx { background: true, expect_udid: Some("PHONE-A".into()), ..Default::default() };
+    let bg_fut = async {
+        let resp = d.handle(Request::ListApps { include_system: false }, Instant::now(), bg_ctx).await;
+        (resp, Instant::now())
+    };
+    let fg_fut = async {
+        // Wait until the background `ListApps` has acquired `d.inner` and dialed our stalling usbmuxd socket.
+        tokio::time::timeout(Duration::from_secs(2), accepted.notified())
+            .await
+            .expect("background ListApps entered usbmuxd I/O");
+
+        // A foreground user query hitting the daemon cache must preempt the background ListApps immediately
+        // (< 150 ms), NOT stall for 600 ms waiting on usbmuxd.
+        let t0 = Instant::now();
+        let fg_resp = d
+            .handle(
+                Request::ListApps { include_system: true },
+                Instant::now(),
+                CallCtx { expect_udid: Some("PHONE-A".into()), ..Default::default() },
+            )
+            .await;
+        (fg_resp, t0, t0.elapsed())
+    };
+
+    let ((bg_resp, bg_done), (fg_resp, fg_start, fg_elapsed)) =
+        tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(bg_fut, fg_fut) })
+            .await
+            .expect("background yield and foreground query complete without stalling");
+
+    assert!(
+        fg_elapsed < Duration::from_millis(150),
+        "foreground query was blocked by background ListApps for {fg_elapsed:?}"
+    );
+    assert!(
+        bg_done.saturating_duration_since(fg_start) < Duration::from_millis(200),
+        "background ListApps did not yield promptly when foreground arrived"
+    );
+    assert!(
+        matches!(fg_resp, Response::Text { data: Some(crate::protocol::Data::Apps { ref apps }), .. } if apps.len() == 1),
+        "foreground cached query must succeed: {fg_resp:?}"
+    );
+    assert!(
+        matches!(bg_resp, Response::Text { data: Some(crate::protocol::Data::Busy), .. }),
+        "background ListApps must yield with Data::Busy: {bg_resp:?}"
+    );
+
+    mux_server.abort();
+    let _ = mux_server.await;
+    cleanup_test_daemon(&d, dir);
+}
+
 /// An action counts as waiting for the phone (background checks give way) only while it waits for the lock, not
 /// while its task is paused: the page's checks went on giving way for as long as the pause lasted
 #[tokio::test]

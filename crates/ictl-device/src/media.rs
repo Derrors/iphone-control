@@ -151,6 +151,18 @@ fn receive(
                     keyframe_wanted = true;
                 }
                 _ = rctl.tick() => {
+                    for done in pipe.flush_expired(Instant::now()) {
+                        if let Some(ts) = done.ack_ts {
+                            received = received.wrapping_add(1);
+                            let _ = video.send_to(device_port, build_frame_ack(our_ssrc, ts)).await;
+                        }
+                        if let Some(f) = done.frame {
+                            let _ = frames.send(f);
+                        }
+                    }
+                    if pipe.take_keyframe_wanted() {
+                        keyframe_wanted = true;
+                    }
                     if device_port != 0 {
                         let clock = (start.elapsed().as_millis() & 0xffff) as u16;
                         let rel = last_seq.wrapping_sub(first_seq.unwrap_or(last_seq));
@@ -176,6 +188,10 @@ fn receive(
 
 /// RTP reorder buffer bound (matches RFC 7798 / `idevice`).
 const MAX_REORDER_BUFFER: usize = 128;
+/// Maximum subsequent packets to hold a parameter-less initial IDR keyframe before expiring and requesting a new one.
+const STARTUP_KEY_HOLD_PACKETS: usize = 8;
+/// Maximum wall-clock time to hold a parameter-less initial IDR keyframe waiting for late startup VPS/SPS/PPS packets.
+const STARTUP_KEY_HOLD_WINDOW: Duration = Duration::from_millis(150);
 const HEVC_NAL_HEADER_LEN: usize = 2;
 const NAL_TYPE_AP: u8 = 48;
 const NAL_TYPE_FU: u8 = 49;
@@ -201,6 +217,20 @@ struct CompletedFrame {
     ack_ts: Option<u32>,
 }
 
+/// Initial IDR keyframe that completed before full VPS/SPS/PPS parameter sets arrived.
+///
+/// Held within bounded packet/time limits ([`STARTUP_KEY_HOLD_PACKETS`], [`STARTUP_KEY_HOLD_WINDOW`]) so late startup
+/// parameter packets (`seq < next_seq`) can complete this exact first frame instead of ACKing an undecodable picture
+/// and forcing a second keyframe round-trip.
+struct PendingStartupKey {
+    ack_ts: Option<u32>,
+    data: Vec<u8>,
+    watched: bool,
+    since: Instant,
+    packets_since: usize,
+    trailing: Vec<CompletedFrame>,
+}
+
 /// Single-layer RTP reorderer + RFC 7798 HEVC depacketizer + frame assembler.
 ///
 /// Reorders out-of-order RTP packets in modular 16-bit sequence order while keeping each packet's `(timestamp, marker)`
@@ -218,6 +248,9 @@ struct VideoPipeline {
     /// the start of a complete picture.
     skip_corrupt_ts: Option<u32>,
     keyframe_wanted: bool,
+    /// True once the initial startup keyframe has been resolved (either completed with full params or expired).
+    startup_key_resolved: bool,
+    pending_startup_key: Option<PendingStartupKey>,
 }
 
 impl VideoPipeline {
@@ -230,6 +263,8 @@ impl VideoPipeline {
             asm: Assembler::default(),
             skip_corrupt_ts: None,
             keyframe_wanted: false,
+            startup_key_resolved: false,
+            pending_startup_key: None,
         }
     }
 
@@ -239,7 +274,19 @@ impl VideoPipeline {
     }
 
     fn push(&mut self, seq: u16, timestamp: u32, marker: bool, payload: &[u8], watched: bool) -> Vec<CompletedFrame> {
-        let mut out = Vec::new();
+        self.push_at(seq, timestamp, marker, payload, watched, Instant::now())
+    }
+
+    fn push_at(
+        &mut self,
+        seq: u16,
+        timestamp: u32,
+        marker: bool,
+        payload: &[u8],
+        watched: bool,
+        now: Instant,
+    ) -> Vec<CompletedFrame> {
+        let mut out = self.flush_expired(now);
         let next = match self.next_seq {
             Some(n) => n,
             None => {
@@ -260,22 +307,24 @@ impl VideoPipeline {
                     });
                     return out;
                 }
-                let mut discarded = false;
+                let mut discarded_vcl = false;
                 let mut dropped_payloads = Vec::new();
                 self.reorder.retain(|&k, pkt| {
                     let keep = !seq_less_than(k, seq);
                     if !keep {
-                        discarded = true;
                         dropped_payloads.push(std::mem::take(&mut pkt.payload));
                     }
                     keep
                 });
                 for dropped in dropped_payloads {
+                    if !is_param_only_payload(&dropped) {
+                        discarded_vcl = true;
+                    }
                     if !self.asm.has_all_params() {
                         self.harvest_param_sets(&dropped);
                     }
                 }
-                if discarded {
+                if discarded_vcl {
                     self.keyframe_wanted = true;
                 }
                 self.next_seq = Some(seq);
@@ -284,24 +333,32 @@ impl VideoPipeline {
         };
         if seq_less_than(seq, next) {
             // Late arrival before `next`: during startup (before all VPS/SPS/PPS parameter sets are known), still
-            // harvest any parameter-set NALs (32..=34) so a late parameter packet can complete the in-progress first
-            // keyframe (or any subsequent keyframe) instead of leaving viewers without codec configuration.
+            // harvest any parameter-set NALs (32..=34) so a late parameter packet can complete a held or in-progress
+            // first keyframe (or any subsequent keyframe) instead of leaving viewers without codec configuration.
             if !self.asm.has_all_params() {
                 self.harvest_param_sets(payload);
+                if self.asm.has_all_params() {
+                    self.try_complete_pending_startup_key(watched, &mut out);
+                }
             }
             return out;
+        }
+
+        if let Some(pending) = &mut self.pending_startup_key {
+            pending.packets_since += 1;
         }
 
         if seq == next {
             // In-order fast path: depacketize directly from the incoming slice without copying into `reorder`.
             self.next_seq = Some(next.wrapping_add(1));
-            self.process_ordered(timestamp, marker, payload, watched, &mut out);
-            self.drain_in_order(watched, &mut out);
+            self.process_ordered(timestamp, marker, payload, watched, now, &mut out);
+            self.drain_in_order(watched, now, &mut out);
+            self.expire_startup_if_bounded(now, &mut out);
             return out;
         }
 
         self.reorder.entry(seq).or_insert_with(|| ReorderPacket { timestamp, marker, payload: payload.to_vec() });
-        self.drain_in_order(watched, &mut out);
+        self.drain_in_order(watched, now, &mut out);
 
         // Stalled on a lost packet: skip the gap to the earliest buffered packet in modular 16-bit sequence order.
         if self.reorder.len() > MAX_REORDER_BUFFER
@@ -318,19 +375,106 @@ impl VideoPipeline {
             self.keyframe_wanted = true;
             self.next_seq = Some(earliest);
             self.reorder.retain(|&k, _| !seq_less_than(k, earliest));
-            self.drain_in_order(watched, &mut out);
+            self.drain_in_order(watched, now, &mut out);
         }
 
+        self.expire_startup_if_bounded(now, &mut out);
         out
     }
 
-    fn drain_in_order(&mut self, watched: bool, out: &mut Vec<CompletedFrame>) {
+    /// Expires any held parameter-less startup keyframe whose hold window has elapsed without receiving full VPS/SPS/PPS.
+    fn flush_expired(&mut self, now: Instant) -> Vec<CompletedFrame> {
+        let mut out = Vec::new();
+        if self
+            .pending_startup_key
+            .as_ref()
+            .is_some_and(|p| now.saturating_duration_since(p.since) >= STARTUP_KEY_HOLD_WINDOW)
+        {
+            self.expire_pending_startup_key(&mut out);
+        }
+        out
+    }
+
+    fn expire_startup_if_bounded(&mut self, now: Instant, out: &mut Vec<CompletedFrame>) {
+        if self.pending_startup_key.as_ref().is_some_and(|p| {
+            p.packets_since >= STARTUP_KEY_HOLD_PACKETS
+                || now.saturating_duration_since(p.since) >= STARTUP_KEY_HOLD_WINDOW
+        }) {
+            self.expire_pending_startup_key(out);
+        }
+    }
+
+    fn expire_pending_startup_key(&mut self, out: &mut Vec<CompletedFrame>) {
+        let Some(pending) = self.pending_startup_key.take() else {
+            return;
+        };
+        // Drop the undecodable parameter-less startup keyframe without emitting or ACKing it and ask for a fresh one.
+        self.startup_key_resolved = true;
+        self.keyframe_wanted = true;
+        out.extend(pending.trailing);
+    }
+
+    fn try_complete_pending_startup_key(&mut self, watched_now: bool, out: &mut Vec<CompletedFrame>) {
+        if !self.asm.has_all_params() {
+            return;
+        }
+        let Some(pending) = self.pending_startup_key.take() else {
+            return;
+        };
+        let frame = if pending.watched || watched_now {
+            self.asm.with_prepended_params(&pending.data).map(|data| ScreenFrame { key: true, data: Arc::new(data) })
+        } else {
+            None
+        };
+        self.startup_key_resolved = true;
+        out.push(CompletedFrame { frame, ack_ts: pending.ack_ts });
+        out.extend(pending.trailing);
+    }
+
+    fn drain_in_order(&mut self, watched: bool, now: Instant, out: &mut Vec<CompletedFrame>) {
         while let Some(next) = self.next_seq {
             let Some(pkt) = self.reorder.remove(&next) else {
                 break;
             };
             self.next_seq = Some(next.wrapping_add(1));
-            self.process_ordered(pkt.timestamp, pkt.marker, &pkt.payload, watched, out);
+            self.process_ordered(pkt.timestamp, pkt.marker, &pkt.payload, watched, now, out);
+        }
+    }
+
+    fn emit_assembled(
+        &mut self,
+        assembled: Assembled,
+        ack_ts: Option<u32>,
+        now: Instant,
+        out: &mut Vec<CompletedFrame>,
+    ) {
+        match assembled {
+            Assembled::PendingStartupKey { data, watched } => {
+                if self.pending_startup_key.is_some() {
+                    self.expire_pending_startup_key(out);
+                }
+                self.pending_startup_key = Some(PendingStartupKey {
+                    ack_ts,
+                    data,
+                    watched,
+                    since: now,
+                    packets_since: 0,
+                    trailing: Vec::new(),
+                });
+            }
+            Assembled::Ready(frame) => {
+                let is_complete_key = frame.as_ref().is_some_and(|f| f.key) && self.asm.has_all_params();
+                if is_complete_key {
+                    self.startup_key_resolved = true;
+                    // A fresh complete keyframe supersedes any stale parameter-less startup keyframe and its deltas.
+                    self.pending_startup_key = None;
+                    out.push(CompletedFrame { frame, ack_ts });
+                } else if let Some(pending) = &mut self.pending_startup_key {
+                    pending.trailing.push(CompletedFrame { frame, ack_ts });
+                } else {
+                    out.push(CompletedFrame { frame, ack_ts });
+                }
+            }
         }
     }
 
@@ -340,6 +484,7 @@ impl VideoPipeline {
         marker: bool,
         payload: &[u8],
         watched: bool,
+        now: Instant,
         out: &mut Vec<CompletedFrame>,
     ) {
         if let Some(corrupt_ts) = self.skip_corrupt_ts {
@@ -350,10 +495,11 @@ impl VideoPipeline {
             self.skip_corrupt_ts = None;
         }
 
+        let hold_startup = !self.startup_key_resolved && self.pending_startup_key.is_none();
         if self.asm.timestamp.is_some_and(|t| t != timestamp) {
             self.reset_fu();
-            if let Some(Some(f)) = self.asm.new_timestamp(timestamp, watched) {
-                out.push(CompletedFrame { frame: Some(f), ack_ts: None });
+            if let Some(a) = self.asm.new_timestamp_for_pipeline(timestamp, watched, hold_startup) {
+                self.emit_assembled(a, None, now, out);
             }
         } else {
             self.asm.timestamp = Some(timestamp);
@@ -362,6 +508,9 @@ impl VideoPipeline {
         if !self.depacketize(timestamp, payload) {
             return;
         }
+        if self.pending_startup_key.is_some() && self.asm.has_all_params() {
+            self.try_complete_pending_startup_key(watched, out);
+        }
 
         if marker {
             if self.fu_active {
@@ -369,8 +518,11 @@ impl VideoPipeline {
                 self.reset_fu();
                 self.asm.abort_current();
                 self.keyframe_wanted = true;
-            } else if let Some(f) = self.asm.complete(watched) {
-                out.push(CompletedFrame { frame: f, ack_ts: Some(timestamp) });
+            } else {
+                let hold_startup = !self.startup_key_resolved && self.pending_startup_key.is_none();
+                if let Some(a) = self.asm.complete_for_pipeline(watched, hold_startup) {
+                    self.emit_assembled(a, Some(timestamp), now, out);
+                }
             }
         }
         if self.asm.take_dropped() || self.asm.take_keyframe_needed() {
@@ -493,9 +645,33 @@ struct Assembler {
     need_keyframe: bool,
 }
 
+/// Outcome of finishing one frame inside [`Assembler::complete_for_pipeline`].
+enum Assembled {
+    /// Complete frame ready for broadcast/accounting (`None` when `watched` was false).
+    Ready(Option<ScreenFrame>),
+    /// Initial startup IDR keyframe completed before all VPS/SPS/PPS parameter sets arrived; hold briefly so late
+    /// startup parameter packets can complete this same frame.
+    PendingStartupKey { data: Vec<u8>, watched: bool },
+}
+
 impl Assembler {
     fn has_all_params(&self) -> bool {
         self.params.iter().all(Option::is_some)
+    }
+
+    /// Prepends cached `[VPS, SPS, PPS]` in order before all non-parameter NAL units of `raw_data`.
+    fn with_prepended_params(&self, raw_data: &[u8]) -> Option<Vec<u8>> {
+        if !self.has_all_params() {
+            return None;
+        }
+        let mut v: Vec<u8> = self.params.iter().flatten().flatten().copied().collect();
+        v.extend(
+            nal_units(raw_data)
+                .into_iter()
+                .filter(|n| !matches!(nal_type(n), Some(32..=34)))
+                .flat_map(|n| n.iter().copied()),
+        );
+        Some(v)
     }
 
     /// Stores a single raw HEVC parameter-set NAL (VPS=32, SPS=33, PPS=34) with an Annex-B 4-byte start code.
@@ -516,8 +692,19 @@ impl Assembler {
     }
 
     /// 新的时间戳开始了新的一帧：上一帧要是还没随 marker 结束，就在这里结束（返回值同 [`Self::complete`]）
+    #[cfg(test)]
     fn new_timestamp(&mut self, ts: u32, watched: bool) -> Option<Option<ScreenFrame>> {
         let done = if self.timestamp.is_some_and(|t| t != ts) { self.complete(watched) } else { None };
+        self.timestamp = Some(ts);
+        done
+    }
+
+    fn new_timestamp_for_pipeline(&mut self, ts: u32, watched: bool, hold_incomplete_key: bool) -> Option<Assembled> {
+        let done = if self.timestamp.is_some_and(|t| t != ts) {
+            self.complete_for_pipeline(watched, hold_incomplete_key)
+        } else {
+            None
+        };
         self.timestamp = Some(ts);
         done
     }
@@ -539,6 +726,7 @@ impl Assembler {
         if nal.len() < HEVC_NAL_HEADER_LEN || self.overflow {
             return;
         }
+        self.record_param_nal(nal);
         if self.current.len() + 4 + nal.len() > MAX_FRAME_BYTES {
             self.mark_overflow();
             return;
@@ -588,7 +776,15 @@ impl Assembler {
     /// 结束攒着的一帧。`None`：没有画面数据（只有参数集、AUD，或超大被丢了），参数集留下；`Some(None)`：是一帧，
     /// 但没人看（`watched` 为 false），只记下参数集、不复制不分配（Agent 操作时媒体流开着，常常没人看）；
     /// `Some(Some(帧))`：要发给订阅者的一帧
+    #[cfg(test)]
     fn complete(&mut self, watched: bool) -> Option<Option<ScreenFrame>> {
+        match self.complete_for_pipeline(watched, false)? {
+            Assembled::Ready(f) => Some(f),
+            Assembled::PendingStartupKey { .. } => unreachable!("hold_incomplete_key is false"),
+        }
+    }
+
+    fn complete_for_pipeline(&mut self, watched: bool, hold_incomplete_key: bool) -> Option<Assembled> {
         if std::mem::take(&mut self.overflow) {
             self.current.clear();
             return None;
@@ -629,6 +825,10 @@ impl Assembler {
             return None;
         }
         if key && !self.has_all_params() {
+            if hold_incomplete_key {
+                let data = std::mem::take(&mut self.current);
+                return Some(Assembled::PendingStartupKey { data, watched });
+            }
             // Completed keyframe lacks VPS/SPS/PPS configuration (e.g. parameter-set packet arrived late or was lost):
             // keep requesting a keyframe so decoders do not stay stuck without codec config.
             self.need_keyframe = true;
@@ -636,22 +836,18 @@ impl Assembler {
         if !watched {
             // 留着缓冲区的容量，下一帧接着用
             self.current.clear();
-            return Some(None);
+            return Some(Assembled::Ready(None));
         }
         let data = std::mem::take(&mut self.current);
-        let data = if key && has != [true; 3] && self.params.iter().all(Option::is_some) {
-            let mut v: Vec<u8> = self.params.iter().flatten().flatten().copied().collect();
-            v.extend(
-                nal_units(&data)
-                    .into_iter()
-                    .filter(|n| !matches!(nal_type(n), Some(32..=34)))
-                    .flat_map(|n| n.iter().copied()),
-            );
-            v
+        let data = if key
+            && has != [true; 3]
+            && let Some(prepended) = self.with_prepended_params(&data)
+        {
+            prepended
         } else {
             data
         };
-        Some(Some(ScreenFrame { key, data: Arc::new(data) }))
+        Some(Assembled::Ready(Some(ScreenFrame { key, data: Arc::new(data) })))
     }
 }
 
@@ -760,6 +956,39 @@ fn payload_has_sps_or_pps_without_vps(payload: &[u8]) -> bool {
                 off += size;
             }
             has_sps_or_pps && !has_vps
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` if an RFC 7798 HEVC RTP payload contains only parameter-set NAL units (VPS=32, SPS=33, PPS=34) and
+/// no picture slice data.
+fn is_param_only_payload(payload: &[u8]) -> bool {
+    if payload.len() < HEVC_NAL_HEADER_LEN {
+        return false;
+    }
+    match (payload[0] >> 1) & 0x3f {
+        32..=34 => true,
+        NAL_TYPE_AP => {
+            let mut count = 0usize;
+            let mut off = HEVC_NAL_HEADER_LEN;
+            while off + 2 <= payload.len() {
+                let size = u16::from_be_bytes([payload[off], payload[off + 1]]) as usize;
+                off += 2;
+                let Some(nal) = payload.get(off..off + size) else {
+                    return false;
+                };
+                if nal.len() < HEVC_NAL_HEADER_LEN {
+                    return false;
+                }
+                let t = (nal[0] >> 1) & 0x3f;
+                if !(32..=34).contains(&t) {
+                    return false;
+                }
+                count += 1;
+                off += size;
+            }
+            count > 0
         }
         _ => false,
     }
@@ -1139,12 +1368,29 @@ mod tests {
         assert!(feed.subscribe().is_none());
     }
 
+    /// Builds an RFC 7798 Aggregation Packet (NAL type 48) from raw HEVC NAL units.
+    fn build_ap(nals: &[&[u8]]) -> Vec<u8> {
+        let mut ap = vec![0x60u8, 0x01];
+        for nal in nals {
+            ap.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+            ap.extend_from_slice(nal);
+        }
+        ap
+    }
+
+    const TEST_VPS: &[u8] = &[0x40, 0x01, 0x0C, 0x01, 0xFF];
+    const TEST_SPS: &[u8] = &[
+        0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xB0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x96,
+        0xA0, 0x02,
+    ];
+    const TEST_PPS: &[u8] = &[0x44, 0x01, 0xC1, 0x72, 0xB4];
+
     /// P2 regression: swapping arrival order across frames (1, 3, 2) must still emit 3 distinct frames and 3 frame ACKs
     /// with their respective timestamps, never merging frames 2 and 3 or dropping frame 3's ACK.
     #[test]
     fn hevc_cross_frame_reordering_keeps_frames_and_acks_separate() {
         // First slices set H.265 `first_slice_segment_in_pic_flag` (byte 2 bit 7 = 0x80).
-        let f1 = [0x28u8, 0x01, 0x91]; // IDR slice 1
+        let f1 = build_ap(&[TEST_VPS, TEST_SPS, TEST_PPS, &[0x28, 0x01, 0x91]]); // complete initial IDR
         let f2 = [0x02u8, 0x01, 0xA2]; // P slice 1
         let f3 = [0x02u8, 0x01, 0xB3]; // P slice 1
 
@@ -1186,8 +1432,9 @@ mod tests {
         let fu_start = [0x62u8, 0x01, 0x81, 0xAA, 0xBB];
         let fu_end = [0x62u8, 0x01, 0x41, 0xCC, 0xDD];
         let mut p = VideoPipeline::new();
-        // Prime cursor with frame 0 (first_slice = 1).
-        let r0 = p.push(10, 100, true, &[0x28, 0x01, 0x81], true);
+        // Prime cursor with a complete initial IDR frame 0 (first_slice = 1).
+        let f0 = build_ap(&[TEST_VPS, TEST_SPS, TEST_PPS, &[0x28, 0x01, 0x81]]);
+        let r0 = p.push(10, 100, true, &f0, true);
         assert_eq!(r0.len(), 1);
         assert_eq!(r0[0].ack_ts, Some(100));
 
@@ -1248,8 +1495,9 @@ mod tests {
     #[test]
     fn hevc_lost_first_slice_never_emits_or_acks_partial_frame() {
         let mut p = VideoPipeline::new();
-        // Frame 1 (seq 1, ts 100): complete single-slice frame (`first_slice = 1`).
-        let r1 = p.push(1, 100, true, &[0x28, 0x01, 0x91], true);
+        // Frame 1 (seq 1, ts 100): complete initial keyframe (`first_slice = 1`).
+        let f1 = build_ap(&[TEST_VPS, TEST_SPS, TEST_PPS, &[0x28, 0x01, 0x91]]);
+        let r1 = p.push(1, 100, true, &f1, true);
         assert_eq!(r1.len(), 1);
         assert_eq!(r1[0].ack_ts, Some(100));
 
@@ -1304,8 +1552,9 @@ mod tests {
         // slice 1 sets `first_slice_segment_in_pic_flag = 1` (0xAF), slice 2 clears it (0x20).
         let idr_slice1 = [0x28u8, 0x01, 0xAF, 0x11];
         let idr_slice2 = [0x28u8, 0x01, 0x20, 0x22];
+        let pkt1_with_params = build_ap(&[TEST_VPS, TEST_SPS, TEST_PPS, &idr_slice1]);
 
-        // 1. Slice 2 (seq 11, marker=true) arrives first, followed by Slice 1 (seq 10, marker=false).
+        // 1. Slice 2 (seq 11, marker=true) arrives first, followed by packet 1 (seq 10, params + slice 1).
         let mut p = VideoPipeline::new();
         let r_second = p.push(11, 200, true, &idr_slice2, true);
         assert!(
@@ -1315,15 +1564,15 @@ mod tests {
         );
         assert!(!p.take_keyframe_wanted());
 
-        let r_first = p.push(10, 200, false, &idr_slice1, true);
-        assert_eq!(r_first.len(), 1, "complete two-slice IDR should emit once slice 1 arrives");
+        let r_first = p.push(10, 200, false, &pkt1_with_params, true);
+        assert_eq!(r_first.len(), 1, "complete two-slice IDR should emit once packet 1 arrives");
         assert_eq!(r_first[0].ack_ts, Some(200));
         let frame = r_first[0].frame.as_ref().expect("keyframe payload");
         assert!(frame.key);
         let nals = nal_units(&frame.data);
-        assert_eq!(nals.len(), 2, "must contain both slice 1 and slice 2");
-        assert!(nals[0].ends_with(&idr_slice1), "first NAL must be slice 1");
-        assert!(nals[1].ends_with(&idr_slice2), "second NAL must be slice 2");
+        assert_eq!(nals.len(), 5, "must contain VPS, SPS, PPS, slice 1, and slice 2");
+        assert!(nals[3].ends_with(&idr_slice1), "fourth NAL must be slice 1");
+        assert!(nals[4].ends_with(&idr_slice2), "fifth NAL must be slice 2");
 
         // 2. Slice 2 (seq 11, ts 200) arrives first, slice 1 (seq 10) is LOST, then frame 2 (seq 12, ts 300) arrives.
         let mut p = VideoPipeline::new();
@@ -1333,45 +1582,35 @@ mod tests {
         assert_eq!(r_next[0].ack_ts, Some(300), "only complete frame 2 may be ACKed, never partial ts 200");
         assert!(p.take_keyframe_wanted(), "discarded partial initial keyframe must request a fresh keyframe");
 
-        // 3. Startup FU continuation (end fragment, marker=true) arrives before FU start (`first_slice = 1`).
+        // 3. Startup FU continuation (end fragment, marker=true) arrives before FU start (`first_slice = 1`),
+        //    with parameter packet preceding or arriving alongside.
+        let ap_params = build_ap(&[TEST_VPS, TEST_SPS, TEST_PPS]);
         let fu_start = [0x62u8, 0x01, 0x94, 0xAF, 0xAA]; // FU start, FuType = 20 (IDR), first_slice = 1
         let fu_end = [0x62u8, 0x01, 0x54, 0xBB, 0xCC]; // FU end, FuType = 20 (IDR)
         let mut p = VideoPipeline::new();
         assert!(p.push(51, 200, true, &fu_end, true).is_empty());
-        let r_fu = p.push(50, 200, false, &fu_start, true);
+        assert!(p.push(50, 200, false, &fu_start, true).is_empty(), "held until VPS/SPS/PPS arrive");
+        let r_fu = p.push(49, 200, false, &ap_params, true);
         assert_eq!(r_fu.len(), 1);
         assert_eq!(r_fu[0].ack_ts, Some(200));
         let f = r_fu[0].frame.as_ref().unwrap();
         assert!(f.key);
+        assert!(hevc_has_parameter_sets(&f.data));
         assert!(nal_units(&f.data).iter().any(|n| n.ends_with(&[0x28, 0x01, 0xAF, 0xAA, 0xBB, 0xCC])));
     }
 
-    /// P2 regression: when the initial IDR's VPS/SPS/PPS aggregation packet arrives after slice 1 (either before
-    /// slice 2 completes the first frame, or right after slice 2 finishes it), late parameter sets must still be
-    /// harvested so the first frame (when harvested in time) and all subsequent slice-only IDRs carry full codec
-    /// configuration (`hevc_codec` is `Some`), and any keyframe completed without parameter sets keeps requesting a
-    /// fresh keyframe.
+    /// P2/P3 regression: when the initial IDR's VPS/SPS/PPS aggregation packet arrives after slice 1 (either before
+    /// slice 2 completes the first frame, or right after slice 2 finishes it), late parameter sets complete the VERY
+    /// FIRST keyframe AND all subsequent slice-only IDRs carry full codec configuration (`hevc_has_parameter_sets` and
+    /// `hevc_codec` are both valid).
     #[test]
     fn hevc_late_startup_parameter_set_packet_still_yields_decodable_keyframes() {
-        let vps = [0x40u8, 0x01, 0x0C, 0x01, 0xFF];
-        // Real iPhone HEVC SPS (Main profile, level 5.0 => `hvc1.1.6.L150.B0`).
-        let sps = [
-            0x42u8, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xB0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00,
-            0x96, 0xA0, 0x02,
-        ];
-        let pps = [0x44u8, 0x01, 0xC1, 0x72, 0xB4];
-        // RFC 7798 Aggregation Packet (NAL type 48 => [0x60, 0x01]) carrying VPS + SPS + PPS.
-        let mut ap_params = vec![0x60u8, 0x01];
-        for nal in [vps.as_slice(), sps.as_slice(), pps.as_slice()] {
-            ap_params.extend_from_slice(&(nal.len() as u16).to_be_bytes());
-            ap_params.extend_from_slice(nal);
-        }
+        let ap_params = build_ap(&[TEST_VPS, TEST_SPS, TEST_PPS]);
         let idr_slice1 = [0x28u8, 0x01, 0xAF, 0x11]; // IDR_N_LP, first_slice = 1
         let idr_slice2 = [0x28u8, 0x01, 0x20, 0x22]; // IDR_N_LP, first_slice = 0
         let next_idr = [0x28u8, 0x01, 0xBF, 0x33]; // Follow-up slice-only IDR
 
         // Case 1 (11, 10, 12): slice 1 arrives before the parameter packet, then params, then slice 2.
-        // Both the very first keyframe and a follow-up slice-only IDR must carry full codec config.
         let mut p = VideoPipeline::new();
         assert!(p.push(11, 100, false, &idr_slice1, true).is_empty());
         assert!(p.push(10, 100, false, &ap_params, true).is_empty());
@@ -1380,6 +1619,7 @@ mod tests {
         assert_eq!(first[0].ack_ts, Some(100));
         let f1 = first[0].frame.as_ref().expect("first keyframe");
         assert!(f1.key);
+        assert!(hevc_has_parameter_sets(&f1.data));
         assert_eq!(
             hevc_codec(&f1.data).as_deref(),
             Some("hvc1.1.6.L150.B0"),
@@ -1394,16 +1634,22 @@ mod tests {
         assert_eq!(hevc_codec(&f2.data).as_deref(), Some("hvc1.1.6.L150.B0"));
 
         // Case 2 (11, 12, 10): both slices finish before the parameter packet arrives.
-        // The pipeline requests a fresh keyframe on frame 1, harvests late params from seq 10, and prepends them to
-        // the follow-up slice-only IDR.
+        // The startup hold keeps frame 1 un-ACKed until seq 10 delivers VPS/SPS/PPS, then emits the complete first
+        // keyframe immediately AND prepends params to follow-up slice-only IDRs.
         let mut p2 = VideoPipeline::new();
         assert!(p2.push(11, 100, false, &idr_slice1, true).is_empty());
-        let first2 = p2.push(12, 100, true, &idr_slice2, true);
-        assert_eq!(first2.len(), 1);
-        assert!(hevc_codec(&first2[0].frame.as_ref().unwrap().data).is_none());
-        assert!(p2.take_keyframe_wanted(), "keyframe missing VPS/SPS/PPS must request a fresh keyframe");
+        assert!(p2.push(12, 100, true, &idr_slice2, true).is_empty(), "held pending startup params");
+        assert!(!p2.take_keyframe_wanted());
 
-        assert!(p2.push(10, 100, false, &ap_params, true).is_empty());
+        let first2 = p2.push(10, 100, false, &ap_params, true);
+        assert_eq!(first2.len(), 1, "late parameter packet must complete held first keyframe immediately");
+        assert_eq!(first2[0].ack_ts, Some(100));
+        let f1_held = first2[0].frame.as_ref().expect("completed held first keyframe");
+        assert!(f1_held.key);
+        assert!(hevc_has_parameter_sets(&f1_held.data));
+        assert_eq!(hevc_codec(&f1_held.data).as_deref(), Some("hvc1.1.6.L150.B0"));
+        assert!(!p2.take_keyframe_wanted());
+
         let second2 = p2.push(13, 200, true, &next_idr, true);
         assert_eq!(second2.len(), 1);
         let f2_late = second2[0].frame.as_ref().expect("follow-up IDR after late params");
@@ -1458,5 +1704,143 @@ mod tests {
         let after_gap = p_lost.push(12, 200, true, &[0x02, 0x01, 0x90], true);
         assert!(after_gap.iter().all(|c| c.ack_ts != Some(100)), "undecodable VPS-less frame must never be ACKed");
         assert!(p_lost.take_keyframe_wanted(), "missing VPS must trigger a fresh keyframe request");
+    }
+
+    /// P3 regression: exhaustively tests all 130 arrival permutations across four packetization layouts of a two-slice
+    /// HEVC keyframe (2 + 2 + 6 + 120 = 130), proving EVERY permutation emits a single decodable first keyframe
+    /// carrying VPS + SPS + PPS + slice1 + slice2 with `ack_ts = Some(100)`, and verifies both packet-count and
+    /// wall-clock bounds expire a permanently missing parameter packet without ACKing the undecodable IDR.
+    #[test]
+    fn hevc_all_130_startup_packet_permutations_yield_decodable_first_keyframe_and_bounded_hold_expires() {
+        fn permute(n: usize) -> Vec<Vec<usize>> {
+            fn rec(cur: &mut Vec<usize>, used: &mut [bool], out: &mut Vec<Vec<usize>>) {
+                if cur.len() == used.len() {
+                    out.push(cur.clone());
+                    return;
+                }
+                for i in 0..used.len() {
+                    if !used[i] {
+                        used[i] = true;
+                        cur.push(i);
+                        rec(cur, used, out);
+                        cur.pop();
+                        used[i] = false;
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            rec(&mut Vec::new(), &mut vec![false; n], &mut out);
+            out
+        }
+
+        type PacketSpec = (u16, bool, Vec<u8>);
+        let slice1 = [0x28u8, 0x01, 0xAF, 0x11]; // IDR_N_LP, first_slice = 1
+        let slice2 = [0x28u8, 0x01, 0x20, 0x22]; // IDR_N_LP, first_slice = 0
+        let layouts: Vec<(&str, Vec<PacketSpec>)> = vec![
+            (
+                "vps + ap(sps,pps,s1,s2)",
+                vec![(10, false, TEST_VPS.to_vec()), (11, true, build_ap(&[TEST_SPS, TEST_PPS, &slice1, &slice2]))],
+            ),
+            (
+                "ap(vps,sps,pps) + ap(s1,s2)",
+                vec![(10, false, build_ap(&[TEST_VPS, TEST_SPS, TEST_PPS])), (11, true, build_ap(&[&slice1, &slice2]))],
+            ),
+            (
+                "ap(vps,sps,pps) + s1 + s2",
+                vec![
+                    (10, false, build_ap(&[TEST_VPS, TEST_SPS, TEST_PPS])),
+                    (11, false, slice1.to_vec()),
+                    (12, true, slice2.to_vec()),
+                ],
+            ),
+            (
+                "vps + sps + pps + s1 + s2",
+                vec![
+                    (10, false, TEST_VPS.to_vec()),
+                    (11, false, TEST_SPS.to_vec()),
+                    (12, false, TEST_PPS.to_vec()),
+                    (13, false, slice1.to_vec()),
+                    (14, true, slice2.to_vec()),
+                ],
+            ),
+        ];
+
+        let mut total_cases = 0usize;
+        for (name, pkts) in &layouts {
+            for order in permute(pkts.len()) {
+                total_cases += 1;
+                let mut pipe = VideoPipeline::new();
+                let mut emitted = Vec::new();
+                for &idx in &order {
+                    let (seq, marker, ref payload) = pkts[idx];
+                    emitted.extend(pipe.push(seq, 100, marker, payload, true));
+                }
+                assert_eq!(
+                    emitted.len(),
+                    1,
+                    "layout `{name}` order {order:?} must emit exactly 1 complete first frame, got {}",
+                    emitted.len()
+                );
+                assert_eq!(emitted[0].ack_ts, Some(100), "layout `{name}` order {order:?} must ACK frame 1");
+                let f = emitted[0].frame.as_ref().expect("keyframe data");
+                assert!(f.key, "layout `{name}` order {order:?} must be keyframe");
+                assert!(hevc_has_parameter_sets(&f.data), "layout `{name}` order {order:?} missing VPS/SPS/PPS");
+                assert_eq!(
+                    hevc_codec(&f.data).as_deref(),
+                    Some("hvc1.1.6.L150.B0"),
+                    "layout `{name}` order {order:?} invalid codec"
+                );
+                let nals = nal_units(&f.data);
+                let types: Vec<Option<u8>> = nals.iter().map(|n| nal_type(n)).collect();
+                assert_eq!(
+                    types,
+                    vec![Some(32), Some(33), Some(34), Some(20), Some(20)],
+                    "layout `{name}` order {order:?} NAL order mismatch"
+                );
+                assert!(nals[3].ends_with(&slice1), "layout `{name}` order {order:?} slice 1 out of order");
+                assert!(nals[4].ends_with(&slice2), "layout `{name}` order {order:?} slice 2 out of order");
+            }
+        }
+        assert_eq!(total_cases, 130);
+
+        // 1. Packet-count bound expiry: parameter packet permanently lost -> after STARTUP_KEY_HOLD_PACKETS deltas,
+        //    the undecodable IDR (ts 100) is dropped without ACK and keyframe_wanted becomes true.
+        let ap_slices = build_ap(&[&slice1, &slice2]);
+        let t0 = Instant::now();
+        let mut p_pkt = VideoPipeline::new();
+        assert!(p_pkt.push_at(11, 100, true, &ap_slices, true, t0).is_empty());
+        let mut acks = Vec::new();
+        for i in 0..STARTUP_KEY_HOLD_PACKETS {
+            let seq = 12 + i as u16;
+            let ts = 200 + (i as u32) * 100;
+            for done in p_pkt.push_at(seq, ts, true, &[0x02, 0x01, 0x90], true, t0) {
+                if let Some(a) = done.ack_ts {
+                    acks.push(a);
+                }
+            }
+        }
+        assert!(!acks.contains(&100), "expired parameter-less startup IDR must never be ACKed: {acks:?}");
+        assert_eq!(acks.len(), STARTUP_KEY_HOLD_PACKETS, "trailing delta accounting resumes after expiry");
+        assert!(p_pkt.take_keyframe_wanted(), "expired startup hold must request a fresh keyframe");
+
+        // 2. Time bound expiry (`flush_expired` on rctl tick): quiet stream after parameter-less IDR expires at
+        //    STARTUP_KEY_HOLD_WINDOW without emitting/ACKing ts 100 and triggers a fresh keyframe request.
+        let mut p_time = VideoPipeline::new();
+        assert!(p_time.push_at(11, 100, true, &ap_slices, true, t0).is_empty());
+        assert!(p_time.flush_expired(t0 + STARTUP_KEY_HOLD_WINDOW - Duration::from_millis(1)).is_empty());
+        assert!(!p_time.take_keyframe_wanted());
+        assert!(p_time.flush_expired(t0 + STARTUP_KEY_HOLD_WINDOW).is_empty());
+        assert!(p_time.take_keyframe_wanted(), "time-expired startup hold must request a fresh keyframe");
+
+        // 3. In-order trailing parameter packet (`seq=11` after `seq=10` IDR) also completes the held startup keyframe
+        //    immediately without waiting for expiry or another keyframe.
+        let mut p_in_order = VideoPipeline::new();
+        assert!(p_in_order.push_at(10, 100, true, &ap_slices, true, t0).is_empty());
+        let ap_params = build_ap(&[TEST_VPS, TEST_SPS, TEST_PPS]);
+        let completed = p_in_order.push_at(11, 100, false, &ap_params, true, t0);
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].ack_ts, Some(100));
+        let f = completed[0].frame.as_ref().expect("completed startup keyframe");
+        assert!(f.key && hevc_has_parameter_sets(&f.data));
     }
 }

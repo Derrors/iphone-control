@@ -109,6 +109,10 @@ struct TaskState {
     unflushed: VecDeque<PendingLine>,
     /// Exact byte length already confirmed written to [`Task::file`] for the contiguous prefix `1..=flushed_seq`.
     flushed_bytes: u64,
+    /// When startup recovery observed an unterminated trailing half-line that could not be truncated immediately (e.g.
+    /// the file was temporarily read-only), stores the last valid line-end byte offset so [`Task::writer`] truncates
+    /// the partial tail before appending any recovery events once the file becomes writable again.
+    truncate_to: Option<u64>,
     /// Highest contiguous sequence number confirmed on disk in [`Task::file`].
     flushed_seq: u64,
     /// True while this task is actively queued (or currently being drained) by [`Task::writer`].
@@ -453,6 +457,7 @@ impl Tasks {
                 log: Vec::new(),
                 unflushed: VecDeque::new(),
                 flushed_bytes: 0,
+                truncate_to: None,
                 flushed_seq: 0,
                 writer_queued: false,
                 writer_retry: false,

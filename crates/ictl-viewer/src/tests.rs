@@ -2204,3 +2204,351 @@ async fn http_status_route_never_mixes_two_devices_across_switch() {
     server.abort();
     let _ = server.await;
 }
+
+/// P2 regression: multi-RPC `GET /api/apps?system=1` and `GET /api/alert` must bind every sub-query to a single device
+/// UDID (via `X-Ictl-Device` or an initial daemon snapshot) and reject either daemon `expect_udid` errors or mismatched
+/// `ResponseDevice` metadata instead of concatenating two devices' app lists or mixing device A's alert text with
+/// device B's buttons (or silently swallowing `ListElements` errors).
+#[tokio::test]
+async fn http_apps_and_alert_routes_never_mix_two_devices_across_switch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+    // Modes:
+    // 0: apps -> first list_apps (user) returns A, second list_apps (system) errors due to switch to B.
+    // 1: apps -> first list_apps (user) returns A, second list_apps (system) returns B's ResponseDevice without error.
+    // 2: apps -> both sub-queries stay on A -> HTTP 200 with A's user + system apps.
+    // 3: alert -> alert_check returns A's alert, list_elements errors due to switch to B -> HTTP 502.
+    // 4: alert -> alert_check returns A's alert, list_elements returns B's buttons with B's ResponseDevice -> HTTP 502.
+    // 5: alert -> both alert_check and list_elements stay on A -> HTTP 200 with A's text and A's button.
+    let mode = Arc::new(AtomicUsize::new(0));
+    let seen_expect = Arc::new(std::sync::Mutex::new(Vec::<(String, Option<String>)>::new()));
+
+    let snap_a = serde_json::to_string(&ictl_protocol::DaemonSnapshot {
+        state: ictl_protocol::DeviceState::Ready,
+        device: Some(ictl_protocol::DeviceInfo {
+            udid: "DEVICE-A".into(),
+            name: "Phone A".into(),
+            product_type: "iPhone17,1".into(),
+            product_version: "27.0".into(),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let dev_a = || Some(Box::new(ictl_protocol::ResponseDevice { udid: "DEVICE-A".into(), name: "Phone A".into() }));
+    let dev_b = || Some(Box::new(ictl_protocol::ResponseDevice { udid: "DEVICE-B".into(), name: "Phone B".into() }));
+
+    let mode_srv = mode.clone();
+    let seen_srv = seen_expect.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut peer, _)) = listener.accept().await {
+            let mut line = String::new();
+            if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap_or_default();
+            let op = req["op"].as_str().unwrap_or_default().to_owned();
+            let expect = req["expect_udid"].as_str().map(str::to_owned);
+            seen_srv.lock().unwrap().push((op.clone(), expect.clone()));
+            let m = mode_srv.load(Ordering::SeqCst);
+
+            let reply = match op.as_str() {
+                "daemon" => Response::text(snap_a.clone()),
+                "list_apps" => {
+                    let include_system = req["include_system"].as_bool().unwrap_or(false);
+                    if !include_system {
+                        Response::Text {
+                            text: "ok".into(),
+                            outcome: None,
+                            data: Some(ictl_protocol::Data::Apps {
+                                apps: vec![ictl_protocol::AppData {
+                                    name: "User App A".into(),
+                                    bundle_id: "com.a.user".into(),
+                                }],
+                            }),
+                            device: dev_a(),
+                        }
+                    } else if m == 0 {
+                        Response::error("The controlled device changed (it was DEVICE-A, now it is DEVICE-B)")
+                    } else if m == 1 {
+                        Response::Text {
+                            text: "ok".into(),
+                            outcome: None,
+                            data: Some(ictl_protocol::Data::Apps {
+                                apps: vec![ictl_protocol::AppData {
+                                    name: "System App B".into(),
+                                    bundle_id: "com.b.sys".into(),
+                                }],
+                            }),
+                            device: dev_b(),
+                        }
+                    } else {
+                        Response::Text {
+                            text: "ok".into(),
+                            outcome: None,
+                            data: Some(ictl_protocol::Data::Apps {
+                                apps: vec![
+                                    ictl_protocol::AppData {
+                                        name: "User App A".into(),
+                                        bundle_id: "com.a.user".into(),
+                                    },
+                                    ictl_protocol::AppData {
+                                        name: "System App A".into(),
+                                        bundle_id: "com.a.sys".into(),
+                                    },
+                                ],
+                            }),
+                            device: dev_a(),
+                        }
+                    }
+                }
+                "alert_check" => Response::Text {
+                    text: "ok".into(),
+                    outcome: None,
+                    data: Some(ictl_protocol::Data::Alert { text: Some("Allow Phone A?".into()) }),
+                    device: dev_a(),
+                },
+                "list_elements" => {
+                    if m == 3 {
+                        Response::error("The controlled device changed (it was DEVICE-A, now it is DEVICE-B)")
+                    } else if m == 4 {
+                        Response::Text {
+                            text: "ok".into(),
+                            outcome: None,
+                            data: Some(ictl_protocol::Data::Elements {
+                                elements: vec![
+                                    ictl_protocol::ElementData {
+                                        kind: "Alert".into(),
+                                        label: "Phone B Alert".into(),
+                                        x: 50.0,
+                                        y: 200.0,
+                                        width: 280.0,
+                                        height: 160.0,
+                                    },
+                                    ictl_protocol::ElementData {
+                                        kind: "Button".into(),
+                                        label: "Allow B".into(),
+                                        x: 100.0,
+                                        y: 300.0,
+                                        width: 120.0,
+                                        height: 40.0,
+                                    },
+                                ],
+                                matched_count: None,
+                                truncated: None,
+                                incomplete: None,
+                                incomplete_reason: None,
+                            }),
+                            device: dev_b(),
+                        }
+                    } else {
+                        Response::Text {
+                            text: "ok".into(),
+                            outcome: None,
+                            data: Some(ictl_protocol::Data::Elements {
+                                elements: vec![
+                                    ictl_protocol::ElementData {
+                                        kind: "Alert".into(),
+                                        label: "Allow Phone A?".into(),
+                                        x: 50.0,
+                                        y: 200.0,
+                                        width: 280.0,
+                                        height: 160.0,
+                                    },
+                                    ictl_protocol::ElementData {
+                                        kind: "Button".into(),
+                                        label: "Allow A".into(),
+                                        x: 100.0,
+                                        y: 300.0,
+                                        width: 120.0,
+                                        height: 40.0,
+                                    },
+                                ],
+                                matched_count: None,
+                                truncated: None,
+                                incomplete: None,
+                                incomplete_reason: None,
+                            }),
+                            device: dev_a(),
+                        }
+                    }
+                }
+                _ => Response::error("unsupported"),
+            };
+            let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
+        }
+    });
+
+    let ctx = Arc::new(test_ctx(temp.path(), &socket));
+
+    // Apps Mode 0: switch to B between user and system list_apps (daemon rejects expect_udid).
+    mode.store(0, Ordering::SeqCst);
+    let r = exchange(
+        &ctx,
+        "GET /api/apps?system=1 HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nX-Ictl-Device: DEVICE-A\r\n\r\n".into(),
+    )
+    .await;
+    assert!(r.starts_with("HTTP/1.1 502"), "device switch during /api/apps must fail instead of mixing: {r}");
+
+    // Apps Mode 1: no X-Ictl-Device header (resolves via daemon snapshot), second sub-query carries device B metadata.
+    mode.store(1, Ordering::SeqCst);
+    let r = exchange(&ctx, "GET /api/apps?system=1 HTTP/1.1\r\nHost: 127.0.0.1:8202\r\n\r\n".into()).await;
+    assert!(r.starts_with("HTTP/1.1 502"), "mismatched ResponseDevice on second list_apps must fail: {r}");
+
+    // Apps Mode 2: both sub-queries belong to device A -> 200 with deduplicated A apps only.
+    mode.store(2, Ordering::SeqCst);
+    let r = exchange(
+        &ctx,
+        "GET /api/apps?system=1 HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nX-Ictl-Device: DEVICE-A\r\n\r\n".into(),
+    )
+    .await;
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    let body: Value = serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let ids: Vec<&str> = body["apps"].as_array().unwrap().iter().map(|a| a["bundle_id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec!["com.a.user", "com.a.sys"]);
+
+    // Alert Mode 3: switch to B between alert_check and list_elements -> error must NOT be swallowed as empty buttons.
+    mode.store(3, Ordering::SeqCst);
+    let r = exchange(&ctx, "GET /api/alert HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nX-Ictl-Device: DEVICE-A\r\n\r\n".into())
+        .await;
+    assert!(
+        r.starts_with("HTTP/1.1 502"),
+        "device switch during /api/alert must fail instead of returning stale alert: {r}"
+    );
+
+    // Alert Mode 4: list_elements returns device B metadata -> must fail instead of mixing A text with B buttons.
+    mode.store(4, Ordering::SeqCst);
+    let r = exchange(&ctx, "GET /api/alert HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nX-Ictl-Device: DEVICE-A\r\n\r\n".into())
+        .await;
+    assert!(r.starts_with("HTTP/1.1 502"), "mismatched ResponseDevice on /api/alert list_elements must fail: {r}");
+
+    // Alert Mode 5: no X-Ictl-Device header (resolves via daemon snapshot), both sub-queries match A -> 200 with A's button.
+    mode.store(5, Ordering::SeqCst);
+    let r = exchange(&ctx, "GET /api/alert HTTP/1.1\r\nHost: 127.0.0.1:8202\r\n\r\n".into()).await;
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    let body: Value = serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["alert"]["text"], "Allow Phone A?");
+    assert_eq!(body["alert"]["buttons"][0]["label"], "Allow A");
+
+    // Verify every single list_apps / alert_check / list_elements RPC was explicitly bound to DEVICE-A.
+    {
+        let log = seen_expect.lock().unwrap();
+        for (op, expect) in log.iter() {
+            if matches!(op.as_str(), "list_apps" | "alert_check" | "list_elements") {
+                assert_eq!(expect.as_deref(), Some("DEVICE-A"), "sub-RPC {op} must send expect_udid=DEVICE-A");
+            }
+        }
+    }
+
+    server.abort();
+    let _ = server.await;
+}
+
+/// P2 regression: background foreground-app display-name lookup (`app_name`) must send `ListApps` on the daemon's
+/// `background` lane (with `expect_udid`), and when the daemon replies `Data::Busy` (yielded to a foreground action),
+/// it must NOT poison the bundle ID in `missed` for 60 s so the next round retries and resolves the display name.
+#[tokio::test]
+async fn background_app_name_refresh_uses_background_lane_and_retries_after_busy() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+    let return_busy = Arc::new(AtomicBool::new(true));
+    let received = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+
+    let busy_srv = return_busy.clone();
+    let recv_srv = received.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut peer, _)) = listener.accept().await {
+            let mut line = String::new();
+            if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap_or_default();
+            recv_srv.lock().unwrap().push(req.clone());
+            let reply = if req["op"] == "list_apps" {
+                if busy_srv.load(Ordering::SeqCst) {
+                    Response::Text {
+                        text: "busy".into(),
+                        outcome: None,
+                        data: Some(ictl_protocol::Data::Busy),
+                        device: Some(Box::new(ictl_protocol::ResponseDevice {
+                            udid: "DEVICE-A".into(),
+                            name: "Phone A".into(),
+                        })),
+                    }
+                } else {
+                    let apps = if req["include_system"].as_bool().unwrap_or(false) {
+                        vec![]
+                    } else {
+                        vec![ictl_protocol::AppData { name: "Foo App".into(), bundle_id: "com.example.foo".into() }]
+                    };
+                    Response::Text {
+                        text: "ok".into(),
+                        outcome: None,
+                        data: Some(ictl_protocol::Data::Apps { apps }),
+                        device: Some(Box::new(ictl_protocol::ResponseDevice {
+                            udid: "DEVICE-A".into(),
+                            name: "Phone A".into(),
+                        })),
+                    }
+                }
+            } else {
+                Response::error("unsupported")
+            };
+            let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
+        }
+    });
+
+    let ctx = Arc::new(test_ctx(temp.path(), &socket));
+
+    // Round 1: daemon replies Busy on the background ListApps call.
+    assert_eq!(api::app_name(&ctx, "DEVICE-A", "com.example.foo"), "com.example.foo");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while ctx.names.lock().unwrap().refreshing || received.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first background app_name refresh finishes");
+
+    {
+        let reqs = received.lock().unwrap();
+        assert_eq!(reqs.len(), 1, "Busy on first ListApps must stop without issuing second system ListApps: {reqs:?}");
+        assert_eq!(reqs[0]["op"], "list_apps");
+        assert_eq!(reqs[0]["background"], true, "app_name refresh must use the daemon background lane");
+        assert_eq!(reqs[0]["expect_udid"], "DEVICE-A", "app_name refresh must bind to target device UDID");
+    }
+    assert!(
+        !ctx.names.lock().unwrap().missed.contains_key("com.example.foo"),
+        "Busy response must not suppress retries for 60s"
+    );
+
+    // Round 2: daemon is no longer busy -> immediate retry resolves and caches "Foo App".
+    return_busy.store(false, Ordering::SeqCst);
+    assert_eq!(api::app_name(&ctx, "DEVICE-A", "com.example.foo"), "com.example.foo");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while ctx.names.lock().unwrap().refreshing || !ctx.names.lock().unwrap().known.contains_key("com.example.foo") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("second background app_name refresh populates cache");
+
+    assert_eq!(api::app_name(&ctx, "DEVICE-A", "com.example.foo"), "Foo App");
+    for req in received.lock().unwrap().iter() {
+        assert_eq!(req["background"], true, "every app_name ListApps call must be on background lane: {req}");
+        assert_eq!(req["expect_udid"], "DEVICE-A");
+    }
+
+    server.abort();
+    let _ = server.await;
+}

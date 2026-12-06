@@ -74,9 +74,12 @@ pub(super) async fn route(
                 "daemon" => daemon(&ctx).await,
                 "status" => status(&ctx, head.device.as_deref()).await,
                 "devices" => devices(&ctx).await,
-                "apps" => apps(&ctx, head.query("system").is_some_and(|v| v == "1")).await,
-                "elements" => elements(&ctx, &head.query("filter").unwrap_or_default(), pass.watches()).await,
-                "alert" => alert(&ctx, pass.watches()).await,
+                "apps" => apps(&ctx, head.query("system").is_some_and(|v| v == "1"), head.device.as_deref()).await,
+                "elements" => {
+                    elements(&ctx, &head.query("filter").unwrap_or_default(), pass.watches(), head.device.as_deref())
+                        .await
+                }
+                "alert" => alert(&ctx, pass.watches(), head.device.as_deref()).await,
                 "agent/backends" => Ok(json!({"backends": agent::backends()})),
                 // every task the daemon knows, also those started elsewhere (`iphone-control task run`)
                 "agent/tasks" => protocol::task_list(&ctx.socket).await.map(|t| json!({"tasks": t})),

@@ -615,7 +615,7 @@ fn write_task_batch(
     let Some(st_arc) = state.upgrade() else {
         return;
     };
-    let batch: Vec<(u64, String)> = {
+    let (batch, truncate_to): (Vec<(u64, String)>, Option<u64>) = {
         let mut st = st_arc.lock().unwrap_or_else(|p| p.into_inner());
         if st.evicted || st.unflushed.is_empty() {
             if !from_retry {
@@ -632,7 +632,7 @@ fn write_task_batch(
             st.writer_queued = true;
             st.writer_retry = false;
         }
-        st.unflushed.iter().take(MAX_COALESCE).map(|p| (p.seq, p.line.clone())).collect()
+        (st.unflushed.iter().take(MAX_COALESCE).map(|p| (p.seq, p.line.clone())).collect(), st.truncate_to)
     };
 
     #[cfg(test)]
@@ -646,28 +646,57 @@ fn write_task_batch(
     let mut last_written_seq: u64 = 0;
     let mut final_pos: u64 = 0;
     let mut io_failed = false;
+    let mut truncated = false;
 
     match std::fs::OpenOptions::new().create(true).append(true).open(file) {
         Ok(mut handle) => match handle.seek(SeekFrom::End(0)) {
             Ok(mut pos) => {
-                for (seq, line) in &batch {
-                    let line_bytes = line.as_bytes();
-                    // All of the line or none of it: a partial write (e.g. ENOSPC) is rolled back to `pos`.
-                    match handle.write_all(line_bytes) {
-                        Ok(()) => {
-                            pos += line_bytes.len() as u64;
-                            final_pos = pos;
-                            written_count += 1;
-                            last_written_seq = *seq;
+                // If startup recovery observed an unterminated half-line while the file was read-only, truncate back to
+                // the last complete newline before appending so the first recovery line is never glued onto garbage.
+                let mut ready_to_append = true;
+                if let Some(target_len) = truncate_to {
+                    if pos > target_len {
+                        match handle.set_len(target_len).and_then(|()| handle.seek(SeekFrom::End(0))) {
+                            Ok(new_pos) => {
+                                pos = new_pos;
+                                truncated = true;
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "{}",
+                                    ictl_l10n::log_trf!(
+                                        "截不掉任务日志的半行：{err}",
+                                        "Couldn't cut a task log's half line: {err}"
+                                    )
+                                );
+                                io_failed = true;
+                                ready_to_append = false;
+                            }
                         }
-                        Err(err) => {
-                            let _ = handle.set_len(pos);
-                            tracing::warn!(
-                                "{}",
-                                ictl_l10n::log_trf!("写任务日志失败：{err}", "Writing the task log failed: {err}")
-                            );
-                            io_failed = true;
-                            break;
+                    } else {
+                        truncated = true;
+                    }
+                }
+                if ready_to_append {
+                    for (seq, line) in &batch {
+                        let line_bytes = line.as_bytes();
+                        // All of the line or none of it: a partial write (e.g. ENOSPC) is rolled back to `pos`.
+                        match handle.write_all(line_bytes) {
+                            Ok(()) => {
+                                pos += line_bytes.len() as u64;
+                                final_pos = pos;
+                                written_count += 1;
+                                last_written_seq = *seq;
+                            }
+                            Err(err) => {
+                                let _ = handle.set_len(pos);
+                                tracing::warn!(
+                                    "{}",
+                                    ictl_l10n::log_trf!("写任务日志失败：{err}", "Writing the task log failed: {err}")
+                                );
+                                io_failed = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -687,6 +716,9 @@ fn write_task_batch(
     }
 
     let mut st = st_arc.lock().unwrap_or_else(|p| p.into_inner());
+    if truncated {
+        st.truncate_to = None;
+    }
     if written_count > 0 && !st.evicted {
         // Confirm strictly contiguous prefix only: every popped item must match the exact front sequence number.
         let mut popped = 0;
@@ -982,7 +1014,7 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
         return RestoreResult::Corrupt;
     }
 
-    let mut file_len = valid_bytes;
+    let mut truncate_to = None;
     if has_trailing_partial {
         let r = std::fs::OpenOptions::new().write(true).open(file).and_then(|f| f.set_len(valid_bytes));
         if let Err(e) = r {
@@ -990,7 +1022,7 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
                 "{}",
                 ictl_l10n::log_trf!("截不掉任务日志的半行：{e}", "Couldn't cut a task log's half line: {e}")
             );
-            file_len = std::fs::metadata(file).map(|m| m.len()).unwrap_or(valid_bytes);
+            truncate_to = Some(valid_bytes);
         }
     }
 
@@ -1019,15 +1051,16 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
             // read again from the file when wanted
             log: Vec::new(),
             unflushed: VecDeque::new(),
-            flushed_bytes: file_len,
+            flushed_bytes: valid_bytes,
+            truncate_to,
             flushed_seq: last_seq,
             writer_queued: false,
             writer_retry: false,
             evicted: false,
             next_seq: last_seq,
             stored_events,
-            stored_bytes: file_len,
-            capped: stored_events >= MAX_LOG_EVENTS || file_len >= MAX_LOG_BYTES,
+            stored_bytes: valid_bytes,
+            capped: stored_events >= MAX_LOG_EVENTS || valid_bytes >= MAX_LOG_BYTES,
             max_events: MAX_LOG_EVENTS,
             max_bytes: MAX_LOG_BYTES,
             next_step: max_step.unwrap_or(0) + 1,

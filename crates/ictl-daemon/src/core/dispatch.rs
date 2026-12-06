@@ -619,7 +619,8 @@ impl Daemon {
         }
 
         // a check the page repeats anyway: only while nothing else wants the phone ([`ictl_protocol::BACKGROUND`])
-        let background = ctx.background && matches!(req, Request::Status | Request::AlertCheck);
+        let background =
+            ctx.background && matches!(req, Request::Status | Request::AlertCheck | Request::ListApps { .. });
         // someone is acting on the phone: a slow check now would sit in WDA's queue before their next action (giving
         // up waiting for its answer doesn't stop WDA working on it)
         let acting = || {

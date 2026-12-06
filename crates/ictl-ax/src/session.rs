@@ -605,10 +605,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                 // belonging to another PID.
                 |r| r.error != 0 || tree::object_ref(&r.result).is_none_or(|o| o.pid == pid),
             )
-            .await?;
-        if r.error != 0 {
-            return Err(AxError::Protocol(format!("no application element for pid {pid} (error {})", r.error)));
-        }
+            .await
+            .map_err(|e| match e {
+                AxError::Protocol(msg) => AxError::Protocol(format!("no application element for pid {pid} ({msg})")),
+                other => other,
+            })?;
         match tree::object_ref(&r.result) {
             Some(o) if o.pid == pid => Ok(o),
             Some(o) => Err(AxError::Protocol(format!("application element pid mismatch: wanted {pid}, got {}", o.pid))),
@@ -1545,6 +1546,76 @@ mod tests {
         assert!(matches!(err, AxError::Protocol(ref m) if m.contains("99")), "expected Protocol error, got {err:?}");
         assert!(elapsed < Duration::from_millis(300), "empty APP_OBJECT reply stalled for {elapsed:?}");
         assert!(!s.is_closed(), "clean protocol error must keep session open");
+        server.abort();
+    }
+
+    /// P3 regression: when `APP_OBJECT` for PID 99 returns a non-zero translator error code (e.g. `error = 7`),
+    /// `app_object_within` must preserve both the target PID (`99`) and the original error code (`7`) in the returned
+    /// `AxError::Protocol` message.
+    #[tokio::test]
+    async fn nonzero_app_object_error_includes_target_pid_and_error_code() {
+        use plist::{Dictionary, Uid};
+        let encode_err_app_object = |code: i64| {
+            let mut cls_resp = Dictionary::new();
+            cls_resp.insert("$classname".into(), Value::String("AXPTranslatorResponse".into()));
+            cls_resp.insert("$classes".into(), Value::Array(vec![Value::String("AXPTranslatorResponse".into())]));
+            let mut resp = Dictionary::new();
+            resp.insert("$class".into(), Value::Uid(Uid::new(2)));
+            resp.insert("associatedRequestType".into(), Value::Integer(request::APP_OBJECT.into()));
+            resp.insert("notification".into(), Value::Integer(0i64.into()));
+            resp.insert("error".into(), Value::Integer(code.into()));
+            resp.insert("resultData".into(), Value::Uid(Uid::new(0)));
+            let mut top = Dictionary::new();
+            top.insert("root".into(), Value::Uid(Uid::new(1)));
+            let mut archive = Dictionary::new();
+            archive.insert("$version".into(), Value::Integer(100_000u64.into()));
+            archive.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+            archive.insert("$top".into(), Value::Dictionary(top));
+            archive.insert(
+                "$objects".into(),
+                Value::Array(vec![Value::String("$null".into()), Value::Dictionary(resp), Value::Dictionary(cls_resp)]),
+            );
+            let mut out = Vec::new();
+            Value::Dictionary(archive).to_writer_binary(&mut out).unwrap();
+            out
+        };
+
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 100u32;
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        let body = encode_err_app_object(7);
+                        let msg = dtx::invocation(
+                            next_id,
+                            "processDataFromRemoteDevice:",
+                            vec![archive::encode_data(&body)],
+                            false,
+                        );
+                        next_id += 1;
+                        if send(&mut w, &msg).await.is_err() {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let s = Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        let err = s.app_object_within(99, Duration::from_secs(2)).await.unwrap_err();
+        match err {
+            AxError::Protocol(msg) => {
+                assert!(msg.contains("99"), "error must mention target PID 99: {msg}");
+                assert!(msg.contains("error 7"), "error must preserve original code 7: {msg}");
+            }
+            other => panic!("expected AxError::Protocol, got {other:?}"),
+        }
         server.abort();
     }
 }

@@ -1604,6 +1604,83 @@ async fn clean_shutdown_continues_backoff_retries_and_flushes_recovered_complete
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// P2 regression: when startup recovery opens a read-only task log containing an undelivered user note (`pending`) and
+/// a trailing unterminated half-line of JSON, initial truncation fails with `PermissionDenied`. Once write permission
+/// is later restored and recovery events (`note(undelivered)` + `done(interrupted)`) flush on retry/shutdown, the
+/// writer MUST first truncate the trailing half-line at the last complete newline offset instead of gluing
+/// `note(undelivered)` onto the corrupt half-line.
+#[tokio::test]
+async fn readonly_startup_with_trailing_partial_line_truncates_before_appending_recovery_events() {
+    use std::os::unix::fs::PermissionsExt;
+    if crate::protocol::running_as_root() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ictl-tasks-ro-partial-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ts = Tasks::load(Some(dir.clone()));
+    let t = open(&ts);
+    let id = t.id.clone();
+    let file = t.file.clone().unwrap();
+    say(&t, "请先别点提交").unwrap();
+    ts.flush();
+    drop(t);
+    ts.shutdown();
+    drop(ts);
+
+    // Append an unterminated partial JSON line (crash mid-write) and make the log read-only before recovery.
+    let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+    std::io::Write::write_all(&mut f, br#"{"t":1,"seq":3,"event":"step","data":{"id":1,"sta"#).unwrap();
+    drop(f);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    // First startup while read-only: truncation fails, recovery queues `note(undelivered)` + `done(interrupted)`.
+    let ro = Tasks::load(Some(dir.clone()));
+    let ro_task = ro.get(&id).expect("restored while read-only");
+    let live_sub = ro_task.subscribe().await;
+    assert!(live_sub.ended);
+    let live_notes: Vec<&str> = live_sub
+        .events
+        .iter()
+        .filter(|(_, e)| e.event == "note")
+        .filter_map(|(_, e)| e.data["status"].as_str())
+        .collect();
+    assert_eq!(live_notes, vec!["pending", "undelivered"], "live view must show pending + undelivered");
+    drop(ro_task);
+
+    // Restore write permission and cleanly shut down so the writer truncates the half-line and flushes recovery events.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    ro.shutdown();
+    drop(ro);
+
+    // Every persisted line on disk must parse cleanly as valid JSON (no glued half-line).
+    let raw = std::fs::read_to_string(&file).unwrap();
+    assert!(raw.ends_with('\n'), "log must end with newline: {raw:?}");
+    for (idx, line) in raw.lines().enumerate() {
+        let parsed: serde_json::Result<serde_json::Value> = serde_json::from_str(line);
+        assert!(parsed.is_ok(), "line {idx} is unparseable (glued onto half-line?): {line:?}");
+    }
+
+    // Reload from disk: task is `interrupted` and the note history preserves BOTH `pending` and `undelivered`.
+    let reloaded = Tasks::load(Some(dir.clone()));
+    let rec = reloaded.get(&id).expect("reloaded after recovery");
+    assert_eq!(rec.info().state, "interrupted");
+    let rec_sub = rec.subscribe().await;
+    assert!(rec_sub.ended);
+    let note_statuses: Vec<&str> = rec_sub
+        .events
+        .iter()
+        .filter(|(_, e)| e.event == "note")
+        .filter_map(|(_, e)| e.data["status"].as_str())
+        .collect();
+    assert_eq!(note_statuses, vec!["pending", "undelivered"], "undelivered note must not be swallowed");
+    assert_eq!(rec_sub.events.last().unwrap().1.event, "done");
+    assert_eq!(rec_sub.events.last().unwrap().1.data["outcome"], "interrupted");
+    drop(rec);
+    reloaded.shutdown();
+    drop(reloaded);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A caller gone by the time its step would take the user's messages (the answer would never reach it): they stay
 #[tokio::test]
 async fn a_caller_gone_leaves_the_messages() {

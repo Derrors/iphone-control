@@ -28,6 +28,8 @@ function applyInfo(v) {
     cancelGestures(!routeChanged); // A previous contact cannot be released through a new connection.
     T.fails = 0;
     S.rtt = null; S.elements = []; S.elState = 'idle';
+    if (typeof SA !== 'undefined') { SA.seq = (SA.seq || 0) + 1; SA.busy = false; }
+    if (S.sysAlert) { S.sysAlert = null; if (typeof renderSysAlert === 'function') renderSysAlert(); }
     highlight(null); marks.replaceChildren(); hoverDot = null;
     if (changed || routeChanged) {
       S.daemon = null; S.dstatus = null; S.apps = []; S.appsState = 'idle'; appNames.map = null; appNames.loading = false;

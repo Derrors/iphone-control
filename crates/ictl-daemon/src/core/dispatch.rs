@@ -619,8 +619,14 @@ impl Daemon {
         }
 
         // a check the page repeats anyway: only while nothing else wants the phone ([`ictl_protocol::BACKGROUND`])
-        let background =
-            ctx.background && matches!(req, Request::Status | Request::AlertCheck | Request::ListApps { .. });
+        let background = ctx.background
+            && matches!(
+                req,
+                Request::Status
+                    | Request::AlertCheck
+                    | Request::ListApps { .. }
+                    | Request::ListElements { keep_locked: true, .. }
+            );
         // someone is acting on the phone: a slow check now would sit in WDA's queue before their next action (giving
         // up waiting for its answer doesn't stop WDA working on it)
         let acting = || {
@@ -1100,7 +1106,7 @@ async fn acquire<'a, T>(
 /// press right after it waited that long; the status check is about 0.2 s
 fn quiet_before(req: &Request) -> Duration {
     match req {
-        Request::AlertCheck => Duration::from_secs(4),
+        Request::AlertCheck | Request::ListElements { .. } => Duration::from_secs(4),
         _ => Duration::from_secs(1),
     }
 }

@@ -2552,3 +2552,144 @@ async fn background_app_name_refresh_uses_background_lane_and_retries_after_busy
     server.abort();
     let _ = server.await;
 }
+
+/// P2 regression: `GET /api/alert` must issue `ListElements` as a read-only (`keep_locked: true`) background request
+/// bound to the target device UDID; when the SAME device fails to read the element tree or yields with `Data::Busy`,
+/// the route must return HTTP 200 preserving the fetched alert text with empty buttons and null frame, whereas an
+/// actual device switch (preflight rejection, switched snapshot, or mismatched `ResponseDevice`) must return HTTP 502.
+#[tokio::test]
+async fn http_alert_preserves_text_on_same_device_tree_error_and_busy_while_rejecting_switch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+    // Modes:
+    // 0: same device A, list_elements returns tree read error ("Reading the screen failed: AX timeout") -> HTTP 200
+    // 1: same device A, list_elements yields Data::Busy -> HTTP 200 preserving text & empty buttons
+    // 2: device switch -> list_elements returns FailureStage::Preflight error -> HTTP 502
+    // 3: device switch -> list_elements returns generic error AND daemon snapshot is now DEVICE-B -> HTTP 502
+    // 4: device switch -> list_elements returns ResponseDevice=DEVICE-B -> HTTP 502
+    let mode = Arc::new(AtomicUsize::new(0));
+    let seen_list_elements = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+
+    let snap_for = |udid: &str| {
+        serde_json::to_string(&ictl_protocol::DaemonSnapshot {
+            state: ictl_protocol::DeviceState::Ready,
+            device: Some(ictl_protocol::DeviceInfo {
+                udid: udid.into(),
+                name: format!("Phone {udid}"),
+                product_type: "iPhone17,1".into(),
+                product_version: "27.0".into(),
+            }),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let snap_a = snap_for("DEVICE-A");
+    let snap_b = snap_for("DEVICE-B");
+    let dev_a = || Some(Box::new(ictl_protocol::ResponseDevice { udid: "DEVICE-A".into(), name: "Phone A".into() }));
+    let dev_b = || Some(Box::new(ictl_protocol::ResponseDevice { udid: "DEVICE-B".into(), name: "Phone B".into() }));
+
+    let mode_srv = mode.clone();
+    let seen_srv = seen_list_elements.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut peer, _)) = listener.accept().await {
+            let mut line = String::new();
+            if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap_or_default();
+            let m = mode_srv.load(Ordering::SeqCst);
+            let reply = match req["op"].as_str() {
+                Some("daemon") => Response::text(if m == 3 { snap_b.clone() } else { snap_a.clone() }),
+                Some("alert_check") => Response::Text {
+                    text: "ok".into(),
+                    outcome: None,
+                    data: Some(ictl_protocol::Data::Alert { text: Some("Allow Camera?".into()) }),
+                    device: dev_a(),
+                },
+                Some("list_elements") => {
+                    seen_srv.lock().unwrap().push(req.clone());
+                    match m {
+                        0 => Response::error("Reading the screen failed: AX timeout"),
+                        1 => Response::Text {
+                            text: "busy".into(),
+                            outcome: None,
+                            data: Some(ictl_protocol::Data::Busy),
+                            device: dev_a(),
+                        },
+                        2 => Response::error("Switching devices; this wasn't carried out")
+                            .with_failure(ictl_protocol::Delivery::NotSent, ictl_protocol::FailureStage::Preflight),
+                        3 => Response::error("Reading the screen failed: device gone"),
+                        _ => Response::Text {
+                            text: "ok".into(),
+                            outcome: None,
+                            data: Some(ictl_protocol::Data::Elements {
+                                elements: vec![],
+                                matched_count: None,
+                                truncated: None,
+                                incomplete: None,
+                                incomplete_reason: None,
+                            }),
+                            device: dev_b(),
+                        },
+                    }
+                }
+                _ => Response::error("unsupported"),
+            };
+            let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
+        }
+    });
+
+    let ctx = Arc::new(test_ctx(temp.path(), &socket));
+    let get_alert = "GET /api/alert HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nX-Ictl-Device: DEVICE-A\r\n\r\n";
+
+    // Mode 0: same-device element-tree error preserves alert text and clears buttons/frame.
+    mode.store(0, Ordering::SeqCst);
+    let r0 = exchange(&ctx, get_alert.into()).await;
+    assert!(r0.starts_with("HTTP/1.1 200"), "same-device tree error must preserve alert text: {r0}");
+    let body0: Value = serde_json::from_str(r0.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body0["alert"]["text"], "Allow Camera?");
+    assert!(body0["alert"]["frame"].is_null());
+    assert_eq!(body0["alert"]["buttons"], json!([]));
+
+    // Mode 1: background list_elements yields Data::Busy -> preserves alert text with empty buttons.
+    mode.store(1, Ordering::SeqCst);
+    let r1 = exchange(&ctx, get_alert.into()).await;
+    assert!(r1.starts_with("HTTP/1.1 200"), "background busy tree read must preserve alert text: {r1}");
+    let body1: Value = serde_json::from_str(r1.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body1["alert"]["text"], "Allow Camera?");
+    assert!(body1["alert"]["frame"].is_null());
+    assert_eq!(body1["alert"]["buttons"], json!([]));
+
+    // Mode 2: Preflight device-switch error -> HTTP 502.
+    mode.store(2, Ordering::SeqCst);
+    let r2 = exchange(&ctx, get_alert.into()).await;
+    assert!(r2.starts_with("HTTP/1.1 502"), "preflight switch error must return 502: {r2}");
+
+    // Mode 3: generic error while daemon snapshot already switched to DEVICE-B -> HTTP 502.
+    mode.store(3, Ordering::SeqCst);
+    let r3 = exchange(&ctx, get_alert.into()).await;
+    assert!(r3.starts_with("HTTP/1.1 502"), "switched daemon snapshot must return 502: {r3}");
+
+    // Mode 4: ResponseDevice mismatch -> HTTP 502.
+    mode.store(4, Ordering::SeqCst);
+    let r4 = exchange(&ctx, get_alert.into()).await;
+    assert!(r4.starts_with("HTTP/1.1 502"), "ResponseDevice mismatch must return 502: {r4}");
+
+    {
+        let reqs = seen_list_elements.lock().unwrap();
+        assert_eq!(reqs.len(), 5);
+        for req in reqs.iter() {
+            assert_eq!(req["background"], true, "alert ListElements must use background lane: {req}");
+            assert_eq!(req["keep_locked"], true, "alert ListElements must be read-only (keep_locked=true): {req}");
+            assert_eq!(req["expect_udid"], "DEVICE-A", "alert ListElements must bind to DEVICE-A: {req}");
+        }
+    }
+
+    server.abort();
+    let _ = server.await;
+}

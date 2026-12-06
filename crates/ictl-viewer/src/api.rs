@@ -414,15 +414,25 @@ pub(super) async fn elements(
     Ok(serde_json::to_value(element_list(data_of_for(&ctx.socket, req, expect).await?)).expect("element list is JSON"))
 }
 
+fn is_device_changed_error(message: &str) -> bool {
+    message.contains("正在控制的设备变了")
+        || message.contains("The controlled device changed")
+        || message.contains("正在切换设备")
+        || message.contains("Switching devices")
+}
+
 /// A system alert on the phone (a permission prompt and the like): `{ alert: null }` or
 /// `{ alert: { text, frame?: { x, y, width, height }, buttons: [{ label, x, y, width }] } }` in points: the alert's
 /// box (top left), each button's center and width. The page draws it where the real one is. The phone's own video
 /// (iOS 27, D16) can leave such an alert out: a location prompt showed there only as the dimmed screen behind it,
 /// while WDA's screenshot had it. The page asks while it shows that video and puts the alert next to the picture.
 /// `AlertCheck` is two quick WDA calls (the foreground app; the alert's text only when SpringBoard is in front); the
-/// element tree is only read when there is an alert. Both sub-queries target the same device UDID so a mid-flight
-/// switch discards the stale alert instead of combining one device's text with another device's buttons.
-pub(super) async fn alert(ctx: &Ctx, keep_locked: bool, expected_udid: Option<&str>) -> Result<Value, String> {
+/// element tree is only read when there is an alert, always via the read-only (`keep_locked: true`) background lane so
+/// it never unlocks the phone or blocks foreground actions. Both sub-queries target the same device UDID so a mid-flight
+/// switch discards the stale alert instead of combining one device's text with another device's buttons, while a
+/// same-device tree-read failure or foreground preemption (`Data::Busy`) preserves the already-fetched alert text with
+/// cleared buttons so the page still surfaces the prompt and retries buttons on the next tick.
+pub(super) async fn alert(ctx: &Ctx, expected_udid: Option<&str>) -> Result<Value, String> {
     let Some(udid) = resolve_target_udid(ctx, expected_udid).await? else {
         return Ok(json!({"alert": null}));
     };
@@ -431,10 +441,45 @@ pub(super) async fn alert(ctx: &Ctx, keep_locked: bool, expected_udid: Option<&s
         Some(protocol::Data::Busy) => return Ok(json!({"busy": true})),
         _ => return Ok(json!({"alert": null})),
     };
-    let req = Request::ListElements { filter: String::new(), limit: ELEMENT_LIMIT, max_age_ms: 0, keep_locked };
-    let els = element_list(data_of_for(&ctx.socket, req, Some(&udid)).await?);
-    let (frame, buttons) = alert_parts(&els.elements);
-    Ok(json!({"alert": {"text": text, "frame": frame, "buttons": buttons}}))
+    let req = Request::ListElements { filter: String::new(), limit: ELEMENT_LIMIT, max_age_ms: 0, keep_locked: true };
+    let text_only = |t: String| json!({"alert": {"text": t, "frame": Value::Null, "buttons": []}});
+    match protocol::call_background_expecting(&ctx.socket, &req, Some(Duration::from_secs(60)), Some(&udid)).await {
+        Ok(Response::Text { data, device, .. }) => {
+            if let Some(d) = device.as_deref()
+                && !d.udid.eq_ignore_ascii_case(&udid)
+            {
+                return Err(device_changed_error(&udid, &d.udid));
+            }
+            match data {
+                Some(protocol::Data::Busy) => Ok(text_only(text)),
+                other => {
+                    let els = element_list(other);
+                    let (frame, buttons) = alert_parts(&els.elements);
+                    Ok(json!({"alert": {"text": text, "frame": frame, "buttons": buttons}}))
+                }
+            }
+        }
+        Ok(Response::Error { message, failure, .. }) => {
+            if failure.is_some_and(|f| f.stage == protocol::FailureStage::Preflight)
+                || is_device_changed_error(&message)
+            {
+                return Err(message);
+            }
+            match protocol::snapshot(&ctx.socket, Some(Duration::from_secs(5))).await {
+                Ok(Ok(snap)) => {
+                    let actual = snap.device.as_ref().map(|d| d.udid.as_str()).unwrap_or_default();
+                    if !actual.eq_ignore_ascii_case(&udid) {
+                        return Err(device_changed_error(&udid, actual));
+                    }
+                    Ok(text_only(text))
+                }
+                Ok(Err(_)) => Ok(text_only(text)),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        Ok(Response::Image { caption, .. }) => Err(caption),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// The elements in a [`protocol::Data::Elements`] as the page's JSON: `{ type, label, x, y, width, height }`

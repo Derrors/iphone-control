@@ -225,23 +225,87 @@ impl Daemon {
         expect: Option<&str>,
         endpoint: Option<&str>,
     ) -> crate::error::Result<String> {
-        let maintenance = crate::maintenance::shared()?;
-        let (device, name, pass) = {
-            let mut g = self.inner.lock().await;
-            let g = &mut *g;
+        match self.resign_inner(force, expect, endpoint, None).await {
+            Ok(msg) => Ok(msg),
+            Err(ResignFailure::Error(e)) => Err(e),
+            Err(ResignFailure::Refused(r)) => match r {
+                crate::protocol::Response::Error { message, .. } => Err(message.into()),
+                _ => Err("refused".into()),
+            },
+        }
+    }
+
+    /// Request-dispatched re-sign (`Lane::Resign`): acquires `Inner` through [`Self::lock_admitted`] and re-checks task
+    /// admission after any async profile lookup before registering/signing/installing on the phone.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn resign_admitted(
+        self: &Arc<Self>,
+        force: bool,
+        expect: Option<&str>,
+        endpoint: Option<&str>,
+        req: &crate::protocol::Request,
+        admission: &crate::tasks::Admission,
+        queued_at: &mut Instant,
+        gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> crate::protocol::Response {
+        match self.resign_inner(force, expect, endpoint, Some((req, admission, queued_at, gone))).await {
+            Ok(msg) => crate::protocol::Response::text(msg),
+            Err(ResignFailure::Error(e)) => crate::protocol::Response::error(e),
+            Err(ResignFailure::Refused(r)) => r,
+        }
+    }
+
+    async fn resign_inner(
+        self: &Arc<Self>,
+        force: bool,
+        expect: Option<&str>,
+        endpoint: Option<&str>,
+        mut gate: Option<(
+            &crate::protocol::Request,
+            &crate::tasks::Admission,
+            &mut Instant,
+            &mut Option<tokio::sync::oneshot::Receiver<()>>,
+        )>,
+    ) -> Result<String, ResignFailure> {
+        let maintenance = crate::maintenance::shared().map_err(|e| ResignFailure::Error(e.into()))?;
+        let (device, name, pass) = loop {
+            let mut g =
+                match &mut gate {
+                    Some((req, admission, queued_at, gone)) => {
+                        self.lock_admitted(&self.inner, req, admission, queued_at, gone, true).await.map_err(|r| {
+                            ResignFailure::Refused(r.with_failure(
+                                crate::protocol::Delivery::NotSent,
+                                crate::protocol::FailureStage::Preflight,
+                            ))
+                        })?
+                    }
+                    None => self.inner.lock().await,
+                };
             // A scheduled check may have queued on USB and resumed after an unplug or a device switch.
-            if !force && !self.can_auto_resign(g) {
+            if !force && !self.can_auto_resign(&g) {
                 return Ok(ictl_l10n::tr!("无需自动重签", "No automatic re-sign needed").into());
             }
-            self.gate.check_open()?;
-            self.route_valid(g)?;
-            self.check_endpoint(g, endpoint)?;
+            self.gate.check_open().map_err(|e| ResignFailure::Error(e.into()))?;
+            self.route_valid(&g).map_err(|e| ResignFailure::Error(e.into()))?;
+            self.check_endpoint(&g, endpoint).map_err(|e| ResignFailure::Error(e.into()))?;
             if g.conn.missing.is_some() || g.conn.device.as_ref().is_some_and(ictl_device::Device::identity_failed) {
-                return Err(ictl_l10n::tr!("设备连接尚未就绪", "The device connection is not ready").into());
+                return Err(ResignFailure::Error(
+                    ictl_l10n::tr!("设备连接尚未就绪", "The device connection is not ready").into(),
+                ));
             }
             // 看这台手机上装的那份，不看最近一次签名：给别的手机签过之后，这台装的还是更早签的、更早到期
             if !force && g.persisted.wda_bundle.is_some() {
-                self.refresh_device_profile(g).await;
+                self.refresh_device_profile(&mut g).await;
+                if let Some((req, admission, queued_at, gone)) = &mut gate
+                    && (!matches!(self.tasks.still(admission, req), crate::tasks::Still::Admitted)
+                        || gone.as_mut().is_some_and(|rx| rx.try_recv().is_ok()))
+                {
+                    drop(g);
+                    match self.check_task_admitted(req, admission, queued_at, gone).await {
+                        Ok(_) => continue,
+                        Err(r) => return Err(ResignFailure::Refused(r)),
+                    }
+                }
                 if g.dev.device_profile == DeviceProfile::Missing {
                     // 自动重签不替没装过的手机注册设备（占 Apple ID 的设备名额），交给用户决定
                     return Ok(
@@ -265,19 +329,26 @@ impl Daemon {
                 )
                 .into());
             }
-            let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+            let device = g
+                .conn
+                .device
+                .clone()
+                .ok_or_else(|| ResignFailure::Error(ictl_l10n::tr!("手机未连接", "Phone not connected").into()))?;
             if let Some(want) = expect
                 && !want.eq_ignore_ascii_case(&device.udid)
             {
-                return Err(ictl_l10n::trf!(
-                    "正在控制的是 {}，不是要签名的 {want}，没有签名",
-                    "The device being controlled is {}, not {want} to be signed; nothing was signed",
-                    device.udid
-                )
-                .into());
+                return Err(ResignFailure::Error(
+                    ictl_l10n::trf!(
+                        "正在控制的是 {}，不是要签名的 {want}，没有签名",
+                        "The device being controlled is {}, not {want} to be signed; nothing was signed",
+                        device.udid
+                    )
+                    .into(),
+                ));
             }
             // held until the result is written: a switch doesn't wait for a re-signing, it is refused meanwhile
-            let pass = self.gate.admit(Some(crate::admission::Long::Resign))?;
+            let pass =
+                self.gate.admit(Some(crate::admission::Long::Resign)).map_err(|e| ResignFailure::Error(e.into()))?;
             let name = g
                 .conn
                 .info
@@ -287,7 +358,7 @@ impl Daemon {
                 .unwrap_or_else(|| "iphone-control".into());
             g.upkeep.resigning = true;
             self.log.log(ictl_l10n::log_tr!("开始重签", "Re-signing started"));
-            (device, name, pass)
+            break (device, name, pass);
         };
         let resign_device = device.clone();
         let resign_timeout =
@@ -412,12 +483,17 @@ impl Daemon {
                 g.persisted.record_resign(now_secs(), Some(ictl_l10n::in_own_lang(|| e.to_string())));
                 g.persisted.save(&self.cfg.state_file());
                 self.log.log(&ictl_l10n::log_trf!("重签失败：{e}", "Re-signing failed: {e}"));
-                Err(e.to_string().into())
+                Err(ResignFailure::Error(e.to_string().into()))
             }
         };
         self.publish(g);
         r
     }
+}
+
+enum ResignFailure {
+    Error(crate::error::Error),
+    Refused(crate::protocol::Response),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

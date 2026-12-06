@@ -24,13 +24,14 @@ test('state SSE stream applies info/daemon/status/tasks and pauses polling while
     addEventListener(name, f) { this.on[name] = f; }
     close() { this.closed = true; }
   }
-  const applied = { info: [], daemon: [], status: [], tasks: [], polls: 0 };
+  const applied = { info: [], daemon: [], status: [], tasks: [], offline: [], polls: 0 };
   const context = {
     S: { mode: 'live' },
     document: { hidden: false },
     EventSource: FakeES,
     applyInfo: v => applied.info.push(v),
     applyDaemonState: v => applied.daemon.push(v),
+    applyDaemonOffline: v => applied.offline.push(v),
     applyStatusState: v => applied.status.push(v),
     wantsTasks: () => true,
     adoptTask: v => applied.tasks.push(v),
@@ -48,10 +49,15 @@ test('state SSE stream applies info/daemon/status/tasks and pauses polling while
   made[0].on.daemon({ data: JSON.stringify({ state: 'Ready', devices: [] }) });
   made[0].on.status({ data: JSON.stringify({ locked: false, route: 'native' }) });
   made[0].on.tasks({ data: JSON.stringify([{ id: 't1', state: 'running' }]) });
+  made[0].on.offline({ data: JSON.stringify({ offline: true, error: 'daemon down', last_ok_ms: 1700000000000 }) });
   assert.equal(applied.info.length, 1);
   assert.equal(applied.daemon.length, 1);
   assert.equal(applied.status.length, 1);
   assert.equal(applied.tasks.length, 1);
+  assert.equal(applied.offline.length, 1);
+  assert.equal(applied.offline[0].offline, true);
+  assert.equal(applied.offline[0].error, 'daemon down');
+  assert.equal(applied.offline[0].last_ok_ms, 1700000000000);
 
   await pollInfo();
   assert.equal(applied.polls, 0, 'polling paused while SSE stream is open');
@@ -195,4 +201,40 @@ test('renderManual preserves noSwitch and elsewhere locks, and applyInfo upgrade
   // Steady-state info with same encoder does not reconnect again.
   applyInfo({ udid: 'AAA', state: 'Ready', display: { id: 'd1' }, link: 'usb', endpoint_id: 'ep1', video: 'VAAPI', device_video: false });
   assert.equal(connected, 1);
+
+  // Daemon offline clears Ready state and shows offline note; recovery triggers reconnect.
+  const offlineFns = ['applyDaemonOffline', 'stageNote'].map(name => {
+    const match = html.match(new RegExp(`^function ${name}\\([^]*?^}`, 'm'));
+    assert.ok(match, name);
+    return match[0];
+  });
+  let feedErrors = 0, stageShown = 0, uiRendered = 0;
+  ctx.S.daemon = { state: 'Ready', devices: [{ udid: 'AAA' }] };
+  ctx.S.dstatus = { locked: false };
+  ctx.S.stream = 'ok';
+  ctx.feedError = () => { feedErrors++; ctx.S.stream = 'error'; };
+  ctx.showStageNote = () => { stageShown++; };
+  ctx.renderDeviceStateUI = () => { uiRendered++; };
+  ctx.esc = s => String(s ?? '');
+  ctx.handoffLabel = s => s;
+  ctx.signButton = s => s;
+  const { applyDaemonOffline, stageNote } = runInNewContext(
+    offlineFns.join('\n') + '\n({ applyDaemonOffline, stageNote })',
+    ctx,
+  );
+  applyDaemonOffline({ offline: true, error: 'connection refused', last_ok_ms: 1700000000000 });
+  assert.equal(ctx.S.daemon, null, 'stale Ready daemon state cleared');
+  assert.equal(ctx.S.dstatus, null, 'stale device status cleared');
+  assert.equal(ctx.S.devices.length, 0);
+  assert.equal(ctx.S.daemonOffline.error, 'connection refused');
+  assert.equal(ctx.S.daemonOffline.lastOkMs, 1700000000000);
+  assert.equal(feedErrors, 1);
+  assert.equal(stageShown, 1);
+  assert.equal(uiRendered, 1);
+  assert.ok(stageNote().includes('connection refused'), 'stageNote surfaces daemon disconnect error');
+
+  // When daemon recovers and emits fresh info, daemonOffline clears and video reconnects.
+  applyInfo({ udid: 'AAA', state: 'Ready', display: { id: 'd1' }, link: 'usb', endpoint_id: 'ep1', video: 'VAAPI', device_video: false });
+  assert.equal(ctx.S.daemonOffline, null);
+  assert.equal(connected, 2, 'recovery from daemon offline reconnects video');
 });

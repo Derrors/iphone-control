@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 
 use crate::protocol::{Request, Response, TaskEvent, TaskInfo};
 
-use super::store::{append_line, encode_line, read_events_prefix};
+use super::store::{encode_line, read_events_prefix};
 use super::{Asked, End, Status, Subscription, Task, TaskState, cancelled, ended_message, now_ms, refuse};
 
 /// A thought sent this soon after a step started belongs to that step (it comes from the agent's output, which
@@ -76,26 +76,47 @@ impl Task {
             return;
         }
         if st.on_disk {
-            match self.file.as_deref().and_then(|f| append_line(f, &line)) {
-                Some(new_len) => {
-                    st.stored_bytes = new_len;
-                    st.stored_events += 1;
+            let enqueued = match (self.file.as_deref(), self.writer.as_deref()) {
+                (Some(f), Some(w)) => {
+                    w.enqueue_append(std::sync::Arc::downgrade(&self.st), f.to_owned(), seq, line.clone(), essential)
                 }
-                None => {
-                    // Never read up to 16 MiB synchronously under the mutex on the LocalSet thread: remember the
-                    // already-persisted byte prefix and let `subscribe()` stitch disk prefix + in-memory tail in
-                    // `spawn_blocking`.
-                    st.disk_prefix_bytes = st.stored_bytes;
-                    st.on_disk = false;
-                    st.log.push((seq, e.clone()));
-                    st.stored_events += 1;
-                    st.stored_bytes = st.stored_bytes.saturating_add(line_bytes);
+                _ => false,
+            };
+            if enqueued {
+                st.pending_disk.push_back((seq, e.clone()));
+                st.stored_events += 1;
+                st.stored_bytes = st.stored_bytes.saturating_add(line_bytes);
+            } else {
+                // Queue is saturated (slow disk backpressure) or writer unavailable: immediately fall back to memory
+                // without blocking the LocalSet thread, preserving the flushed prefix + every pending event in order.
+                tracing::warn!(
+                    "{}",
+                    ictl_l10n::log_trf!(
+                        "任务 {} 日志写入队列已满，改为内存保存（终态 done 仍会尽力落盘）",
+                        "Task {} log writer queue is full; switching to in-memory log (terminal done will still be persisted best-effort)",
+                        self.id
+                    )
+                );
+                st.disk_prefix_bytes = st.flushed_bytes;
+                st.on_disk = false;
+                while let Some(entry) = st.pending_disk.pop_front() {
+                    st.log.push(entry);
                 }
+                st.log.push((seq, e.clone()));
+                st.stored_events += 1;
+                st.stored_bytes = st.stored_bytes.saturating_add(line_bytes);
             }
         } else {
             st.log.push((seq, e.clone()));
             st.stored_events += 1;
             st.stored_bytes = st.stored_bytes.saturating_add(line_bytes);
+            // If we previously fell back due to queue pressure (not a fatal write error) and a disk log exists, still
+            // append terminal `done` best-effort so restart recovery sees the real terminal outcome.
+            if name == "done"
+                && let (Some(f), Some(w)) = (self.file.as_deref(), self.writer.as_deref())
+            {
+                w.enqueue_best_effort_done(f.to_owned(), line);
+            }
         }
         let _ = self.tx.send((seq, e));
     }
@@ -111,9 +132,12 @@ impl Task {
     }
 
     /// Takes a consistent snapshot of the task's stored history and its live broadcast receiver without holding the
-    /// task mutex during disk reads: the lock only subscribes to `tx` and records the exact file byte length (or clones
-    /// the in-memory fallback), and the file prefix is then read on a blocking thread.
+    /// task mutex during disk reads: waits briefly for queued background writes to flush (without blocking the runtime),
+    /// then subscribes to `tx` under the lock and stitches any flushed disk prefix with un-flushed / in-memory events.
     pub async fn subscribe(&self) -> Subscription {
+        if let Some(w) = self.writer.as_deref() {
+            w.flush_async(Duration::from_secs(2)).await;
+        }
         enum Source {
             File { path: PathBuf, len: u64 },
             Hybrid { path: Option<PathBuf>, prefix_len: u64, tail: Vec<(u64, TaskEvent)> },
@@ -124,7 +148,14 @@ impl Task {
             let snap_seq = st.next_seq;
             let ended = !st.status.active();
             let source = match self.file.as_deref() {
-                Some(f) if st.on_disk => Source::File { path: f.to_owned(), len: st.stored_bytes },
+                Some(f) if st.on_disk && st.pending_disk.is_empty() => {
+                    Source::File { path: f.to_owned(), len: st.flushed_bytes }
+                }
+                Some(f) if st.on_disk => Source::Hybrid {
+                    path: Some(f.to_owned()),
+                    prefix_len: st.flushed_bytes,
+                    tail: st.pending_disk.iter().cloned().collect(),
+                },
                 other => Source::Hybrid {
                     path: other.map(PathBuf::from),
                     prefix_len: st.disk_prefix_bytes,

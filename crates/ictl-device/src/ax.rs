@@ -300,6 +300,8 @@ impl Tunnel {
 
     /// The elements SpringBoard (process `sb`) shows: alerts, banners, the status bar
     async fn springboard_elements(&mut self, sb: i64) -> Result<(Vec<Element>, Option<ictl_ax::WalkCutoff>)> {
+        // Ensure the session is open first: reopening clears any stale `springboard_app` from a closed/abandoned one.
+        let _ = self.ax().await?;
         let root = match self.springboard_app {
             Some(o) => o,
             None => {

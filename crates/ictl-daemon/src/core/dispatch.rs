@@ -100,12 +100,44 @@ impl Daemon {
         Ok(())
     }
 
+    /// Checks whether a request is still admitted by the active task (and its caller hasn't cancelled).
+    ///
+    /// Returns `Ok(true)` when admitted right away, `Ok(false)` when it waited for the task to resume (or a steering
+    /// message was already consumed elsewhere) and the caller must re-acquire its lock and re-validate state, or
+    /// `Err(Response)` when refused/cancelled.
+    pub(crate) async fn check_task_admitted(
+        &self,
+        req: &Request,
+        admission: &crate::tasks::Admission,
+        queued_at: &mut Instant,
+        gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Result<bool, Response> {
+        if gone.as_mut().is_some_and(|rx| rx.try_recv().is_ok()) {
+            return Err(cancelled().with_failure(Delivery::NotSent, FailureStage::Preflight));
+        }
+        match self.tasks.still(admission, req) {
+            crate::tasks::Still::Admitted => Ok(true),
+            crate::tasks::Still::Refused(r) => Err(r.with_failure(Delivery::NotSent, FailureStage::Preflight)),
+            crate::tasks::Still::Said(t) => {
+                if let Some(r) = t.said_refusal(gone) {
+                    return Err(r.with_failure(Delivery::NotSent, FailureStage::Preflight));
+                }
+                Ok(false)
+            }
+            crate::tasks::Still::Wait(t) => {
+                t.wait_running(gone).await.map_err(|r| r.with_failure(Delivery::NotSent, FailureStage::Preflight))?;
+                *queued_at = Instant::now();
+                Ok(false)
+            }
+        }
+    }
+
     /// A request's lock, once the tasks still let it through ([`crate::tasks::Tasks::still`]): it may have queued
     /// behind other requests while the user paused, took over or handed back. A task's request waits for the task to
     /// run again, without the lock
     /// `counted`: while it waits for the lock it counts in [`Daemon::waiting`] (background checks give way to it); not
     /// while it waits for a paused task, which may be for minutes: the page's checks go on meanwhile
-    pub(super) async fn lock_admitted<'a, T>(
+    pub(crate) async fn lock_admitted<'a, T>(
         &self,
         lock: &'a Mutex<T>,
         req: &Request,
@@ -243,35 +275,6 @@ pub(super) fn recheck_front(t: &crate::tasks::Task, app: &str, unknown_approved:
 }
 
 impl Daemon {
-    /// Waits until a request is still admitted by any active task (or cancelled by the caller), used by lanes that run
-    /// without acquiring [`Self::inner`] through [`Self::lock_admitted`].
-    async fn wait_task_admitted(
-        &self,
-        req: &Request,
-        admission: &crate::tasks::Admission,
-        queued_at: &mut Instant,
-        gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
-    ) -> Result<(), Response> {
-        if gone.as_mut().is_some_and(|g| g.try_recv().is_ok()) {
-            return Err(cancelled());
-        }
-        loop {
-            match self.tasks.still(admission, req) {
-                crate::tasks::Still::Admitted => return Ok(()),
-                crate::tasks::Still::Refused(r) => return Err(r),
-                crate::tasks::Still::Said(t) => {
-                    if let Some(r) = t.said_refusal(gone) {
-                        return Err(r);
-                    }
-                }
-                crate::tasks::Still::Wait(t) => {
-                    t.wait_running(gone).await?;
-                    *queued_at = Instant::now();
-                }
-            }
-        }
-    }
-
     /// Validates attachment, staleness, expected device, and admission gate under `Inner`, returning the active
     /// [`Device`], its response metadata, and an admission [`crate::admission::Pass`] for off-lock work.
     fn admit_pass(
@@ -299,8 +302,9 @@ impl Daemon {
     }
 
     /// Common off-lock execution path for requests that run with an admission [`crate::admission::Pass`] (`Lane::Install`
-    /// and read-only `Lane::Apart` operations): waits for task admission, acquires a pass under `Inner`, drops `Inner`,
-    /// executes `work`, and checks Wi-Fi TLS identity afterwards.
+    /// and read-only `Lane::Apart` operations): acquires `Inner` through [`Self::lock_admitted`] so task pauses,
+    /// takeovers, or stops while queued are never bypassed, takes a pass under `Inner`, drops `Inner`, executes `work`,
+    /// and checks Wi-Fi TLS identity afterwards.
     #[allow(clippy::too_many_arguments)]
     async fn run_with_pass<F, Fut>(
         &self,
@@ -316,11 +320,11 @@ impl Daemon {
         F: FnOnce(Device, Option<crate::protocol::ResponseDevice>, crate::admission::Pass) -> Fut,
         Fut: std::future::Future<Output = (Device, crate::admission::Pass, Response)>,
     {
-        if let Err(r) = self.wait_task_admitted(req, admission, queued_at, &mut ctx.gone).await {
-            return r;
-        }
         let (device, resp_dev, pass) = {
-            let g = self.inner.lock().await;
+            let g = match self.lock_admitted(&self.inner, req, admission, queued_at, &mut ctx.gone, true).await {
+                Ok(g) => g,
+                Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+            };
             match self.admit_pass(&g, req, *queued_at, received_at, ctx, long) {
                 Ok(v) => v,
                 Err(r) => return r,
@@ -398,10 +402,16 @@ impl Daemon {
             Lane::Resign => {
                 let Request::Resign { force } = req else { unreachable!("lane") };
                 return self
-                    .resign_now(force, ctx.expect_udid.as_deref(), ctx.expect_endpoint.as_deref())
-                    .await
-                    .map(Response::text)
-                    .unwrap_or_else(Response::error);
+                    .resign_admitted(
+                        force,
+                        ctx.expect_udid.as_deref(),
+                        ctx.expect_endpoint.as_deref(),
+                        &req,
+                        admission,
+                        &mut queued_at,
+                        &mut ctx.gone,
+                    )
+                    .await;
             }
             // Web Inspector talks to the page, not to WDA: its own lock, the device lock only to look up the device
             Lane::Web => {
@@ -422,6 +432,17 @@ impl Daemon {
                     };
                     let (device, resp_dev, _pass) = {
                         let g = self.inner.lock().await;
+                        // Re-check task state after waiting for `self.inner` so pause/takeover/stop never slip through.
+                        if !matches!(self.tasks.still(admission, &req), crate::tasks::Still::Admitted)
+                            || ctx.gone.as_mut().is_some_and(|rx| rx.try_recv().is_ok())
+                        {
+                            drop(g);
+                            drop(slot);
+                            match self.check_task_admitted(&req, admission, &mut queued_at, &mut ctx.gone).await {
+                                Ok(_) => continue,
+                                Err(r) => return r,
+                            }
+                        }
                         match self.admit_pass(&g, &req, queued_at, received_at, &ctx, None) {
                             Ok(v) => v,
                             Err(r) => return r,
@@ -528,21 +549,48 @@ impl Daemon {
                 }
                 Request::UninstallApp { app } => {
                     let app = app.clone();
-                    if let Err(r) = self.wait_task_admitted(&req, admission, &mut queued_at, &mut ctx.gone).await {
-                        return r;
-                    }
-                    let mut g = self.inner.lock().await;
-                    let (device, _resp_dev, pass) = match self.admit_pass(&g, &req, queued_at, received_at, &ctx, None)
-                    {
-                        Ok(v) => v,
-                        Err(r) => return r,
+                    let (device, pass, bid) = loop {
+                        let mut g = match self
+                            .lock_admitted(&self.inner, &req, admission, &mut queued_at, &mut ctx.gone, true)
+                            .await
+                        {
+                            Ok(g) => g,
+                            Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+                        };
+                        let (device, _resp_dev, pass) =
+                            match self.admit_pass(&g, &req, queued_at, received_at, &ctx, None) {
+                                Ok(v) => v,
+                                Err(r) => return r,
+                            };
+                        // which app: from the lists, with the lock (they are cached there)
+                        let bid = match self.uninstall_target_of(&mut g, &app).await {
+                            Ok(b) => b,
+                            Err(e) => return text(Err(e)),
+                        };
+                        // Re-check task state after the async app-list resolution and right before submitting the
+                        // destructive uninstall to the device: release `pass` before potentially awaiting resumption
+                        // so pauses/takeovers never block device switches, then re-validate from the start.
+                        drop(g);
+                        let mut pass = Some(pass);
+                        if !matches!(self.tasks.still(admission, &req), crate::tasks::Still::Admitted)
+                            || ctx.gone.as_mut().is_some_and(|rx| rx.try_recv().is_ok())
+                        {
+                            drop(pass.take());
+                            match self.check_task_admitted(&req, admission, &mut queued_at, &mut ctx.gone).await {
+                                Ok(_) => continue,
+                                Err(r) => return r,
+                            }
+                        }
+                        break (device, pass.expect("still held"), bid);
                     };
-                    // which app: from the lists, with the lock (they are cached there)
-                    let bid = match self.uninstall_target_of(&mut g, &app).await {
-                        Ok(b) => b,
-                        Err(e) => return text(Err(e)),
+                    #[cfg(test)]
+                    let r = if let Some(ops) = self.test_device_ops.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                        ops.lock().unwrap_or_else(|p| p.into_inner()).push(format!("uninstall:{bid}"));
+                        Ok(())
+                    } else {
+                        device.uninstall(&bid).await
                     };
-                    drop(g);
+                    #[cfg(not(test))]
                     let r = device.uninstall(&bid).await;
                     self.check_wifi_identity(&device).await;
                     // an action on the phone: what was read of the screen and the apps is out of date

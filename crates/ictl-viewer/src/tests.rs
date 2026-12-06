@@ -1308,3 +1308,142 @@ async fn state_events_stream_lifecycle_and_permissions() {
     .await
     .expect("sampler stops when no subscribers remain");
 }
+
+/// P2 regression: when the daemon stops, `GET /api/events` must broadcast an explicit `offline` event (with
+/// `last_ok_ms`) to existing subscribers and must NOT replay a stale `Ready` snapshot to newly connected subscribers;
+/// when the daemon comes back, it emits a fresh full snapshot again.
+#[tokio::test]
+async fn state_events_report_daemon_offline_and_recover_with_full_snapshot() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = temp.path().join("daemon.sock");
+
+    let spawn_mock_daemon = |sock: std::path::PathBuf| {
+        let _ = std::fs::remove_file(&sock);
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let snap_json = serde_json::to_string(&ictl_protocol::DaemonSnapshot {
+            state: ictl_protocol::DeviceState::Ready,
+            device: Some(ictl_protocol::DeviceInfo {
+                udid: "SIM-UDID".into(),
+                name: "Test iPhone".into(),
+                product_type: "iPhone17,1".into(),
+                product_version: "27.0".into(),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut peer, _)) = listener.accept().await {
+                let mut line = String::new();
+                if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap_or_default();
+                let reply = match req["op"].as_str() {
+                    Some("daemon") => Response::text(snap_json.clone()),
+                    Some("task_list") => Response::text("[]"),
+                    Some("status") => Response::text_data(
+                        "ok",
+                        Default::default(),
+                        Some(ictl_protocol::Data::Status(ictl_protocol::StatusData {
+                            wda_ready: false,
+                            locked: Some(false),
+                            possibly_locked: false,
+                            foreground: Some("com.apple.springboard".into()),
+                            width: Some(393.0),
+                            height: Some(852.0),
+                            native: true,
+                        })),
+                    ),
+                    _ => Response::error("unsupported"),
+                };
+                let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
+            }
+        })
+    };
+
+    let mock_daemon = spawn_mock_daemon(socket.clone());
+    let ctx = Arc::new(test_ctx(temp.path(), &socket));
+    ctx.events.set_interval(Duration::from_millis(40));
+
+    // Existing subscriber receives initial Ready info + daemon events.
+    let (init1, mut rx1) = ctx.events.subscribe(&ctx);
+    assert!(init1.is_empty());
+    let mut got_info = false;
+    let mut got_daemon = false;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !(got_info && got_daemon) {
+            let ev = rx1.recv().await.unwrap();
+            if ev.event == "info" {
+                let v: Value = serde_json::from_str(&ev.data).unwrap();
+                assert_eq!(v["state"], "Ready");
+                got_info = true;
+            } else if ev.event == "daemon" {
+                let v: Value = serde_json::from_str(&ev.data).unwrap();
+                assert_eq!(v["state"], "Ready");
+                got_daemon = true;
+            }
+        }
+    })
+    .await
+    .expect("initial Ready events");
+
+    // Stop the mock daemon and remove its socket: `/api/daemon` now returns 502 and SSE must publish `offline`.
+    mock_daemon.abort();
+    let _ = mock_daemon.await;
+    let _ = std::fs::remove_file(&socket);
+
+    let daemon_http = exchange(&ctx, "GET /api/daemon HTTP/1.1\r\nHost: 127.0.0.1:8202\r\n\r\n".into()).await;
+    assert!(daemon_http.starts_with("HTTP/1.1 502"), "{daemon_http}");
+
+    let offline_ev = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let ev = rx1.recv().await.unwrap();
+            if ev.event == "offline" {
+                return ev;
+            }
+        }
+    })
+    .await
+    .expect("existing subscriber receives offline event");
+    let off_val: Value = serde_json::from_str(&offline_ev.data).unwrap();
+    assert_eq!(off_val["offline"], true);
+    assert!(off_val["last_ok_ms"].as_u64().is_some_and(|t| t > 0), "must include last_ok_ms: {off_val}");
+
+    // A newly connected subscriber during the outage must receive `offline`, NEVER stale `Ready`.
+    let (init2, mut rx2) = ctx.events.subscribe(&ctx);
+    assert_eq!(init2.len(), 1, "new subscriber should get only offline snapshot: {init2:?}");
+    assert_eq!(init2[0].event, "offline");
+    assert!(!init2.iter().any(|e| e.data.contains("\"Ready\"")), "stale Ready must not be sent: {init2:?}");
+
+    // Restart mock daemon: existing subscribers receive fresh full `info` and `daemon` snapshots again.
+    let mock_daemon2 = spawn_mock_daemon(socket.clone());
+    let (mut rec_info, mut rec_daemon) = (false, false);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !(rec_info && rec_daemon) {
+            let ev = rx2.recv().await.unwrap();
+            if ev.event == "info" {
+                let v: Value = serde_json::from_str(&ev.data).unwrap();
+                assert_eq!(v["state"], "Ready");
+                rec_info = true;
+            } else if ev.event == "daemon" {
+                let v: Value = serde_json::from_str(&ev.data).unwrap();
+                assert_eq!(v["state"], "Ready");
+                rec_daemon = true;
+            }
+        }
+    })
+    .await
+    .expect("fresh Ready snapshot after daemon recovery");
+
+    let snap3 = ctx.events.snapshot();
+    assert!(snap3.iter().any(|e| e.event == "info"));
+    assert!(snap3.iter().any(|e| e.event == "daemon"));
+    assert!(!snap3.iter().any(|e| e.event == "offline"));
+
+    drop(rx1);
+    drop(rx2);
+    mock_daemon2.abort();
+    let _ = mock_daemon2.await;
+}

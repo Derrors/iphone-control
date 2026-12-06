@@ -2,11 +2,13 @@
 //!
 //! Inspired by `vphoned`'s `GuestEventPublisher`: when no control page is connected, no background sampling runs at
 //! all. While one or more pages are subscribed, a single shared sampler polls the daemon and broadcasts an SSE event
-//! only when the canonical JSON payload for that channel actually changed.
+//! only when the canonical JSON payload for that channel actually changed. When daemon sampling fails, stale snapshots
+//! are cleared and an explicit `offline` event (with the last successful sample timestamp) is broadcast to existing and
+//! newly connected subscribers; once the daemon recovers, a fresh full snapshot is emitted.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -18,6 +20,10 @@ const SNAPSHOT_EVERY: Duration = Duration::from_secs(2);
 /// Sample `/api/status` (which touches the phone via the background lane) every N snapshot rounds unless state changed.
 const STATUS_EVERY_ROUNDS: u32 = 5;
 const CHANNEL_CAP: usize = 32;
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
 
 /// One SSE message emitted by [`StateHub`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,11 +46,20 @@ pub(super) struct StateCache {
     daemon: Option<String>,
     status: Option<String>,
     tasks: Option<String>,
+    /// Set whenever daemon sampling fails; cleared on the next successful sample. While set, stale online channels are
+    /// cleared so newly connected subscribers immediately see the offline status instead of a stale `Ready` snapshot.
+    offline: Option<String>,
+    /// Unix timestamp in milliseconds of the last successful daemon sample (included in `offline` events).
+    last_ok_ms: Option<u64>,
 }
 
 impl StateCache {
     /// Records `value` for `event` and returns a [`StateEvent`] only if its serialized JSON changed.
     pub(super) fn update(&mut self, event: &'static str, value: &Value) -> Option<StateEvent> {
+        self.update_at(event, value, now_ms())
+    }
+
+    fn update_at(&mut self, event: &'static str, value: &Value, sample_ms: u64) -> Option<StateEvent> {
         let data = value.to_string();
         let slot = match event {
             "info" => &mut self.info,
@@ -53,6 +68,8 @@ impl StateCache {
             "tasks" => &mut self.tasks,
             _ => return None,
         };
+        self.offline = None;
+        self.last_ok_ms = Some(sample_ms);
         if slot.as_deref() == Some(data.as_str()) {
             return None;
         }
@@ -60,8 +77,31 @@ impl StateCache {
         Some(StateEvent { event, data })
     }
 
+    /// Marks the daemon unreachable, clears stale online snapshots so recovery emits a fresh full snapshot and new
+    /// subscribers never receive stale `Ready` data, and returns an `offline` event if the offline payload changed.
+    pub(super) fn mark_offline(&mut self, error: &str) -> Option<StateEvent> {
+        self.info = None;
+        self.daemon = None;
+        self.status = None;
+        self.tasks = None;
+        let data = json!({
+            "offline": true,
+            "error": error,
+            "last_ok_ms": self.last_ok_ms,
+        })
+        .to_string();
+        if self.offline.as_deref() == Some(data.as_str()) {
+            return None;
+        }
+        self.offline = Some(data.clone());
+        Some(StateEvent { event: "offline", data })
+    }
+
     /// Current cached events in display order, sent immediately to newly connected subscribers.
     pub(super) fn snapshot(&self) -> Vec<StateEvent> {
+        if let Some(data) = &self.offline {
+            return vec![StateEvent { event: "offline", data: data.clone() }];
+        }
         let mut out = Vec::with_capacity(4);
         for (event, slot) in
             [("info", &self.info), ("daemon", &self.daemon), ("status", &self.status), ("tasks", &self.tasks)]
@@ -78,6 +118,7 @@ impl StateCache {
         self.daemon = None;
         self.status = None;
         self.tasks = None;
+        self.offline = None;
     }
 }
 
@@ -86,12 +127,20 @@ pub(super) struct StateHub {
     tx: broadcast::Sender<StateEvent>,
     cache: Mutex<StateCache>,
     running: AtomicBool,
+    #[cfg(test)]
+    interval: Mutex<Duration>,
 }
 
 impl Default for StateHub {
     fn default() -> Self {
         let (tx, _) = broadcast::channel(CHANNEL_CAP);
-        Self { tx, cache: Mutex::default(), running: AtomicBool::new(false) }
+        Self {
+            tx,
+            cache: Mutex::default(),
+            running: AtomicBool::new(false),
+            #[cfg(test)]
+            interval: Mutex::new(SNAPSHOT_EVERY),
+        }
     }
 }
 
@@ -114,9 +163,31 @@ impl StateHub {
         self.running.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
+    pub(super) fn set_interval(&self, d: Duration) {
+        *self.interval.lock().unwrap_or_else(|p| p.into_inner()) = d;
+    }
+
+    fn sample_interval(&self) -> Duration {
+        #[cfg(test)]
+        {
+            *self.interval.lock().unwrap_or_else(|p| p.into_inner())
+        }
+        #[cfg(not(test))]
+        {
+            SNAPSHOT_EVERY
+        }
+    }
+
     fn publish(&self, event: &'static str, value: &Value) {
         if let Some(changed) = self.cache.lock().unwrap_or_else(|p| p.into_inner()).update(event, value) {
             let _ = self.tx.send(changed);
+        }
+    }
+
+    fn publish_offline(&self, error: &str) {
+        if let Some(ev) = self.cache.lock().unwrap_or_else(|p| p.into_inner()).mark_offline(error) {
+            let _ = self.tx.send(ev);
         }
     }
 
@@ -150,33 +221,45 @@ async fn run_sampler(weak: Weak<Ctx>) {
             return;
         }
 
+        let interval = ctx.events.sample_interval();
         let mut changed_identity = false;
-        if let Ok(info) = api::info(&ctx).await {
-            let key = (
-                info["udid"].as_str().unwrap_or_default().to_owned(),
-                info["state"].as_str().unwrap_or_default().to_owned(),
-            );
-            if prev_device_state.as_ref() != Some(&key) {
-                changed_identity = true;
-                prev_device_state = Some(key);
+        let sampled = match api::info(&ctx).await {
+            Ok(info) => match api::daemon(&ctx).await {
+                Ok(daemon) => Ok((info, daemon)),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        match sampled {
+            Ok((info, daemon)) => {
+                let key = (
+                    info["udid"].as_str().unwrap_or_default().to_owned(),
+                    info["state"].as_str().unwrap_or_default().to_owned(),
+                );
+                if prev_device_state.as_ref() != Some(&key) {
+                    changed_identity = true;
+                    prev_device_state = Some(key);
+                }
+                ctx.events.publish("info", &info);
+                ctx.events.publish("daemon", &daemon);
+                if let Ok(tasks) = protocol::task_list(&ctx.socket).await {
+                    ctx.events.publish("tasks", &json!(tasks));
+                }
+                if (round.is_multiple_of(STATUS_EVERY_ROUNDS) || changed_identity)
+                    && let Ok(status) = api::status(&ctx).await
+                    && status.get("busy").and_then(Value::as_bool) != Some(true)
+                {
+                    ctx.events.publish("status", &status);
+                }
             }
-            ctx.events.publish("info", &info);
-        }
-        if let Ok(daemon) = api::daemon(&ctx).await {
-            ctx.events.publish("daemon", &daemon);
-        }
-        if let Ok(tasks) = protocol::task_list(&ctx.socket).await {
-            ctx.events.publish("tasks", &json!(tasks));
-        }
-        if (round.is_multiple_of(STATUS_EVERY_ROUNDS) || changed_identity)
-            && let Ok(status) = api::status(&ctx).await
-            && status.get("busy").and_then(Value::as_bool) != Some(true)
-        {
-            ctx.events.publish("status", &status);
+            Err(err) => {
+                prev_device_state = None;
+                ctx.events.publish_offline(&err);
+            }
         }
         round = round.wrapping_add(1);
         drop(ctx);
-        tokio::time::sleep(SNAPSHOT_EVERY).await;
+        tokio::time::sleep(interval).await;
     }
 }
 
@@ -218,6 +301,36 @@ mod tests {
         assert_eq!(changed.event, "status");
         assert!(changed.sse_frame().starts_with("event: status\ndata: "));
         assert!(changed.sse_frame().ends_with("\n\n"));
+    }
+
+    #[test]
+    fn state_cache_offline_clears_stale_ready_and_replays_full_snapshot_on_recovery() {
+        let mut c = StateCache::default();
+        let info = json!({"udid": "u1", "state": "Ready"});
+        let daemon = json!({"state": "Ready"});
+        assert!(c.update_at("info", &info, 1_700_000_000_000).is_some());
+        assert!(c.update_at("daemon", &daemon, 1_700_000_000_000).is_some());
+
+        // Daemon goes away: emits explicit offline event with last_ok_ms and clears stale Ready snapshot.
+        let off = c.mark_offline("connection refused").expect("first offline emits");
+        assert_eq!(off.event, "offline");
+        let parsed: Value = serde_json::from_str(&off.data).unwrap();
+        assert_eq!(parsed["offline"], true);
+        assert_eq!(parsed["error"], "connection refused");
+        assert_eq!(parsed["last_ok_ms"], 1_700_000_000_000u64);
+        // Repeated identical error is deduplicated.
+        assert!(c.mark_offline("connection refused").is_none());
+        // New subscribers see only the offline event, never stale Ready.
+        let snap = c.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].event, "offline");
+
+        // Daemon recovers with the exact same JSON payload as before: must re-emit full snapshot!
+        assert!(c.update_at("info", &info, 1_700_000_010_000).is_some());
+        assert!(c.update_at("daemon", &daemon, 1_700_000_010_000).is_some());
+        let recovered = c.snapshot();
+        let names: Vec<&str> = recovered.iter().map(|e| e.event).collect();
+        assert_eq!(names, ["info", "daemon"]);
     }
 
     #[test]

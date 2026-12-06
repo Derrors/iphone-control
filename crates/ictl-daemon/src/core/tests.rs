@@ -929,6 +929,182 @@ async fn unlock_reset_re_enables_only_its_device() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Sets up a daemon connected to a simulated USB phone with an action recorder, returning the daemon, temp dir,
+/// recorded device operations, and a dummy `.ipa` path.
+fn simulated_phone_daemon(tag: &str) -> (Arc<Daemon>, std::path::PathBuf, Arc<std::sync::Mutex<Vec<String>>>, String) {
+    let (d, dir) = test_daemon(tag);
+    let ops = Arc::new(std::sync::Mutex::new(Vec::new()));
+    *d.test_device_ops.lock().unwrap() = Some(ops.clone());
+    let ipa = dir.join("demo.ipa");
+    std::fs::write(&ipa, b"dummy").unwrap();
+    let ep = Endpoint { udid: "SIM-PHONE".into(), device_id: 7, link: Link::Usb, network_address: None };
+    {
+        let mut g = d.inner.try_lock().expect("inner unlocked");
+        g.conn.device = Some(Device::from_endpoint(&ep));
+        g.conn.connected = vec![ep];
+        g.conn.state = DeviceState::Ready;
+        g.conn.missing = None;
+        g.conn.connected_at = Instant::now() - Duration::from_secs(5);
+    }
+    (d, dir, ops, ipa.to_string_lossy().into_owned())
+}
+
+/// P1 regression: an `InstallApp` or `UninstallApp` queued behind the device lock must never submit to the device if
+/// the task is paused, taken over (and handed back), or stopped while waiting for the lock.
+#[tokio::test]
+async fn queued_install_and_uninstall_respect_task_pause_takeover_and_stop() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            for kind in ["install", "uninstall"] {
+                for action in ["pause", "takeover", "stop"] {
+                    let (d, dir, ops, ipa) = simulated_phone_daemon(&format!("p1-{kind}-{action}"));
+                    if kind == "uninstall" {
+                        let entered = Arc::new(tokio::sync::Notify::new());
+                        let release = Arc::new(tokio::sync::Notify::new());
+                        release.notify_one();
+                        *d.test_uninstall_resolve.lock().unwrap() =
+                            Some(UninstallResolveHook { entered, release, bundle_id: "com.example.demo".into() });
+                    }
+                    let task = d.tasks.open("安装卸载测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
+                    let token = crate::tasks::Tasks::token_of(&task).to_owned();
+                    // Hold the device lock so the incoming install/uninstall queues right behind it.
+                    let held = d.inner.lock().await;
+                    let req = if kind == "install" {
+                        Request::InstallApp { path: ipa.clone() }
+                    } else {
+                        Request::UninstallApp { app: "com.example.demo".into() }
+                    };
+                    let d2 = d.clone();
+                    let req_task = tokio::task::spawn_local(async move {
+                        let ctx = CallCtx { task: Some(token), ..Default::default() };
+                        d2.handle(req, Instant::now(), ctx).await
+                    });
+                    // Let the request pass initial `tasks.admit` and block on `self.inner`.
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    assert!(!req_task.is_finished(), "{kind}/{action}: should still be waiting on device lock");
+
+                    // Pause, take over, or stop the task while the request is queued on the lock.
+                    task.control_as_user(action).unwrap();
+                    drop(held);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    assert!(
+                        ops.lock().unwrap().is_empty(),
+                        "{kind}/{action}: device must not receive request while task is {action}: {:?}",
+                        *ops.lock().unwrap()
+                    );
+
+                    match action {
+                        "stop" => {
+                            let resp = tokio::time::timeout(Duration::from_secs(2), req_task).await.unwrap().unwrap();
+                            assert!(
+                                matches!(resp, Response::Error { .. }),
+                                "{kind}/stop: expected refusal, got {resp:?}"
+                            );
+                            assert!(ops.lock().unwrap().is_empty());
+                        }
+                        "takeover" => {
+                            assert!(!req_task.is_finished(), "{kind}/takeover: must stay held during takeover");
+                            // Handing back sets `recheck = true`: queued action must be refused so the agent looks first.
+                            task.control_as_user("handback").unwrap();
+                            let resp = tokio::time::timeout(Duration::from_secs(2), req_task).await.unwrap().unwrap();
+                            assert!(
+                                matches!(resp, Response::Error { .. }),
+                                "{kind}/takeover: expected recheck refusal after handback, got {resp:?}"
+                            );
+                            assert!(ops.lock().unwrap().is_empty(), "{kind}/takeover: device must never be touched");
+                        }
+                        "pause" => {
+                            assert!(!req_task.is_finished(), "{kind}/pause: must stay held while paused");
+                            // Stopping from pause must reject without ever touching the device.
+                            task.control_as_user("stop").unwrap();
+                            let resp = tokio::time::timeout(Duration::from_secs(2), req_task).await.unwrap().unwrap();
+                            assert!(matches!(resp, Response::Error { .. }), "{kind}/pause->stop: got {resp:?}");
+                            assert!(ops.lock().unwrap().is_empty());
+                        }
+                        _ => unreachable!(),
+                    }
+                    std::fs::remove_dir_all(dir).unwrap();
+                }
+            }
+        })
+        .await;
+}
+
+/// P1 regression: `UninstallApp` resolves the target bundle ID asynchronously under `Inner`; pausing, taking over,
+/// or stopping the task during that async resolution must block the subsequent `device.uninstall` submission.
+#[tokio::test]
+async fn uninstall_rechecks_task_state_after_async_app_resolution() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            for action in ["pause", "takeover", "stop", "allow"] {
+                let (d, dir, ops, _ipa) = simulated_phone_daemon(&format!("p1-uninstall-resolve-{action}"));
+                let entered = Arc::new(tokio::sync::Notify::new());
+                let release = Arc::new(tokio::sync::Notify::new());
+                *d.test_uninstall_resolve.lock().unwrap() = Some(UninstallResolveHook {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                    bundle_id: "com.example.demo".into(),
+                });
+                let task = d.tasks.open("卸载解析竞态测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
+                let token = crate::tasks::Tasks::token_of(&task).to_owned();
+                let d2 = d.clone();
+                let req_task = tokio::task::spawn_local(async move {
+                    let ctx = CallCtx { task: Some(token), ..Default::default() };
+                    d2.handle(Request::UninstallApp { app: "Demo".into() }, Instant::now(), ctx).await
+                });
+
+                // Wait until `uninstall_target_of` has started its async resolution.
+                tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.expect("entered resolve hook");
+                if action != "allow" {
+                    task.control_as_user(action).unwrap();
+                }
+                // Let async resolution finish.
+                release.notify_one();
+
+                match action {
+                    "allow" => {
+                        let resp = tokio::time::timeout(Duration::from_secs(2), req_task).await.unwrap().unwrap();
+                        assert!(matches!(resp, Response::Text { .. }), "allow: expected ok, got {resp:?}");
+                        assert_eq!(*ops.lock().unwrap(), vec!["uninstall:com.example.demo"]);
+                    }
+                    "stop" => {
+                        let resp = tokio::time::timeout(Duration::from_secs(2), req_task).await.unwrap().unwrap();
+                        assert!(matches!(resp, Response::Error { .. }), "stop: expected refusal, got {resp:?}");
+                        assert!(ops.lock().unwrap().is_empty(), "stop: uninstall must not reach device");
+                    }
+                    "takeover" => {
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        assert!(!req_task.is_finished(), "takeover: must wait instead of uninstalling");
+                        assert!(ops.lock().unwrap().is_empty());
+                        task.control_as_user("handback").unwrap();
+                        let resp = tokio::time::timeout(Duration::from_secs(2), req_task).await.unwrap().unwrap();
+                        assert!(
+                            matches!(resp, Response::Error { .. }),
+                            "takeover: expected recheck refusal, got {resp:?}"
+                        );
+                        assert!(ops.lock().unwrap().is_empty(), "takeover: uninstall must never reach device");
+                    }
+                    "pause" => {
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        assert!(!req_task.is_finished(), "pause: must wait instead of uninstalling");
+                        assert!(ops.lock().unwrap().is_empty());
+                        // Also verify the admission gate wasn't left pinned while paused: another pass can still be taken.
+                        assert!(d.gate.check_open().is_ok());
+                        task.control_as_user("stop").unwrap();
+                        let resp = tokio::time::timeout(Duration::from_secs(2), req_task).await.unwrap().unwrap();
+                        assert!(matches!(resp, Response::Error { .. }), "pause->stop: got {resp:?}");
+                        assert!(ops.lock().unwrap().is_empty());
+                    }
+                    _ => unreachable!(),
+                }
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        })
+        .await;
+}
+
 fn connect(g: &mut Inner, udid: &str, name: &str) {
     g.conn.connected.push(Endpoint {
         udid: udid.into(),

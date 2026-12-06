@@ -719,6 +719,7 @@ fn the_scope_survives_a_restart() {
     let ts = Tasks::load(Some(dir.clone()));
     let t = ts.open("改设置", "test", Some(PHONE), scope(&["com.apple.Preferences"]), None).unwrap();
     t.end(End::Completed, "");
+    drop(ts);
     let ts = Tasks::load(Some(dir.clone()));
     assert_eq!(ts.get(&t.id).unwrap().info().apps, scope(&["com.apple.Preferences"]));
     std::fs::remove_dir_all(dir).unwrap();
@@ -732,12 +733,14 @@ fn only_the_newest_logs_are_kept() {
     for _ in 0..KEEP + 3 {
         open(&ts).end(End::Completed, "");
     }
+    ts.flush();
     assert_eq!(ts.infos().len(), KEEP);
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), KEEP);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A log cut short (power cut) is removed instead of lying there forever, outside the limit
+/// Confirmed corrupt logs (empty or truncated first line) are quarantined out of the active directory instead of lying
+/// there forever, while non-log files are untouched.
 #[test]
 fn unreadable_logs_are_removed() {
     let dir = std::env::temp_dir().join(format!("ictl-tasks-bad-{}", std::process::id()));
@@ -751,10 +754,16 @@ fn unreadable_logs_are_removed() {
     drop(ts);
     let ts = Tasks::load(Some(dir.clone()));
     assert_eq!(ts.infos().len(), 1);
-    let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
-    left.sort();
-    assert_eq!(left.len(), 2, "{left:?}");
-    assert!(left.iter().any(|n| n == "notes.txt"), "only task logs are touched");
+    let top_jsonl: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .collect();
+    assert_eq!(top_jsonl.len(), 1, "{top_jsonl:?}");
+    assert!(dir.join("notes.txt").is_file(), "only task logs are touched");
+    assert!(dir.join("corrupt/cut.jsonl").is_file(), "corrupt log quarantined");
+    assert!(dir.join("corrupt/empty.jsonl").is_file(), "empty log quarantined");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -818,6 +827,7 @@ async fn task_log_caps_ordinary_events_by_bytes_and_still_writes_done() {
     assert_eq!(t.lock().stored_bytes, before_done_bytes);
     assert_eq!(t.lock().stored_events, before_done_count);
     t.end(End::Completed, "finished");
+    ts.flush();
 
     let file = t.file.clone().unwrap();
     let on_disk_len = std::fs::metadata(&file).unwrap().len();
@@ -851,6 +861,7 @@ async fn async_subscribe_reads_exact_prefix_without_duplicates_under_concurrent_
     };
     t.step_done(2, true, 1, "second", None);
     t.end(End::Completed, "all done");
+    ts.flush();
 
     let prefix = read_events_prefix(&path, snap_len);
     assert_eq!(prefix.last().unwrap().0, snap_seq, "prefix stops exactly at snap_len");
@@ -1071,6 +1082,95 @@ async fn a_question_after_a_message_is_not_asked() {
     assert!(matches!(&r, Response::Error { message, .. } if message.contains("数量改成 2")), "{r:?}");
     t.finish(true, "done");
     assert_eq!(t.info().state, "completed", "the out-of-date question wasn't a rejection");
+}
+
+/// Revoking read permission on an intact task log (while keeping parent dir writable) must NOT delete or quarantine
+/// the log on startup recovery; once read permissions are restored, the full history and terminal state reload intact.
+#[tokio::test]
+async fn io_error_preserves_intact_task_log_until_permissions_are_restored() {
+    use std::os::unix::fs::PermissionsExt;
+    if crate::protocol::running_as_root() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ictl-tasks-eperm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ts = Tasks::load(Some(dir.clone()));
+    let t = open(&ts);
+    t.thought("核对历史");
+    t.step_done(1, true, 12, "ok", None);
+    t.end(End::Completed, "做完了");
+    let expected = log_of(&t).await.0;
+    let file = t.file.clone().unwrap();
+    let id = t.id.clone();
+    drop(ts);
+
+    // Readable log reloads normally.
+    let ok_load = Tasks::load(Some(dir.clone()));
+    assert_eq!(ok_load.infos().len(), 1);
+    assert_eq!(ok_load.get(&id).unwrap().info().state, "completed");
+    drop(ok_load);
+
+    // Strip read permission while keeping parent directory writable (reproduces P1 deletion bug).
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let blocked = Tasks::load(Some(dir.clone()));
+    assert_eq!(blocked.infos().len(), 0);
+    assert!(file.exists(), "intact log must not be deleted or moved on an OS I/O error");
+    assert!(!dir.join("corrupt").exists(), "I/O failure must not trigger quarantine");
+    drop(blocked);
+
+    // Restore read permission: full history and terminal outcome reload cleanly.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let recovered = Tasks::load(Some(dir.clone()));
+    assert_eq!(recovered.infos().len(), 1);
+    let rec = recovered.get(&id).unwrap();
+    assert_eq!(rec.info().state, "completed");
+    let (reloaded_log, ended) = log_of(&rec).await;
+    assert!(ended);
+    assert_eq!(reloaded_log, expected);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Bounded ordered background writing keeps foreground emits fast even on a slow disk, preserves event ordering, and
+/// ensures terminal `done` remains recoverable across restarts even if queue backpressure triggers in-memory fallback.
+#[tokio::test]
+async fn async_writer_stays_nonblocking_ordered_and_recovers_done_under_slow_disk_backpressure() {
+    let dir = std::env::temp_dir().join(format!("ictl-tasks-slowdisk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ts = Tasks::load(Some(dir.clone()));
+    // Small queue cap + 30ms artificial per-batch disk delay.
+    ts.writer.as_ref().unwrap().set_test_limits(4, Duration::from_millis(30));
+
+    let t = open(&ts);
+    let start = Instant::now();
+    for i in 1..=20 {
+        t.step_done(i, true, 1, &format!("step-{i}"), None);
+    }
+    let emit_elapsed = start.elapsed();
+    // 20 emits must never block waiting for 20 * 30ms synchronous disk writes.
+    assert!(emit_elapsed < Duration::from_millis(100), "foreground emits blocked for {emit_elapsed:?}");
+    t.end(End::Completed, "finished under slow disk");
+
+    // Live subscription sees every single event in strict sequence order with terminal `done`.
+    let sub = t.subscribe().await;
+    assert!(sub.ended);
+    let seqs: Vec<u64> = sub.events.iter().map(|(s, _)| *s).collect();
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "sequence numbers must be strictly increasing: {seqs:?}");
+    assert_eq!(sub.events.first().unwrap().1.event, "task");
+    assert_eq!(sub.events.last().unwrap().1.event, "done");
+    assert_eq!(sub.events.len(), 22, "task + 20 steps + done");
+
+    // Restart recovery must see `completed` (best-effort done was persisted in order after header), not `interrupted`.
+    let id = t.id.clone();
+    drop(ts);
+    let reloaded = Tasks::load(Some(dir.clone()));
+    let rec = reloaded.get(&id).unwrap();
+    assert_eq!(rec.info().state, "completed");
+    let (disk_log, ended) = log_of(&rec).await;
+    assert!(ended);
+    assert_eq!(disk_log.first().unwrap().event, "task");
+    assert_eq!(disk_log.last().unwrap().event, "done");
+    assert_eq!(disk_log.last().unwrap().data["outcome"], "completed");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A caller gone by the time its step would take the user's messages (the answer would never reach it): they stay

@@ -26,6 +26,7 @@ use idevice::{
     tcp::handle::{AdapterHandle, UdpSocketHandle},
 };
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -100,8 +101,7 @@ fn receive(
     mut keyframe: mpsc::UnboundedReceiver<()>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut depack = HevcDepacketizer::new();
-        let mut asm = Assembler::default();
+        let mut pipe = VideoPipeline::new();
         // 手机发 RTP 的端口（RTCP 回到这里），收到第一个包才知道
         let mut device_port = 0u16;
         let (mut media_ssrc, mut first_seq, mut last_seq) = (0u32, None::<u16>, 0u16);
@@ -123,24 +123,24 @@ fn receive(
                     let Some(p) = RtpPacket::parse(&dg.data) else { continue };
                     device_port = dg.source_port;
                     media_ssrc = p.ssrc;
-                    first_seq.get_or_insert(p.sequence_number);
-                    last_seq = p.sequence_number;
+                    if first_seq.is_none() {
+                        first_seq = Some(p.sequence_number);
+                        last_seq = p.sequence_number;
+                    } else if seq_less_than(last_seq, p.sequence_number) {
+                        last_seq = p.sequence_number;
+                    }
                     // 没人订阅时照样解包、扫一遍 NAL（要记参数集、数帧回确认），但不复制成帧、不进广播队列（新订阅者会要关键帧，参数集补在它前面）
                     let watched = frames.receiver_count() > 0;
-                    // 新的时间戳开始了新的一帧：上一帧要是还没随 marker 结束，先把它发出去
-                    if let Some(Some(f)) = asm.new_timestamp(p.timestamp, watched) {
-                        let _ = frames.send(f);
-                    }
-                    depack.push(p.sequence_number, p.timestamp, p.payload);
-                    asm.push(&depack.take_output());
-                    if p.marker && let Some(f) = asm.complete(watched) {
-                        received = received.wrapping_add(1);
-                        let _ = video.send_to(device_port, build_frame_ack(our_ssrc, p.timestamp)).await;
-                        if let Some(f) = f {
+                    for done in pipe.push(p.sequence_number, p.timestamp, p.marker, p.payload, watched) {
+                        if let Some(ts) = done.ack_ts {
+                            received = received.wrapping_add(1);
+                            let _ = video.send_to(device_port, build_frame_ack(our_ssrc, ts)).await;
+                        }
+                        if let Some(f) = done.frame {
                             let _ = frames.send(f);
                         }
                     }
-                    if asm.take_dropped() {
+                    if pipe.take_keyframe_wanted() {
                         keyframe_wanted = true;
                     }
                 }
@@ -172,6 +172,132 @@ fn receive(
             }
         }
     })
+}
+
+/// RTP reorder buffer bound (matches `idevice`'s `HevcDepacketizer`).
+const MAX_REORDER_BUFFER: usize = 128;
+
+/// Modular 16-bit RTP sequence comparison (RFC 1982): true if `a` precedes `b`.
+#[inline]
+fn seq_less_than(a: u16, b: u16) -> bool {
+    let diff = b.wrapping_sub(a);
+    diff != 0 && diff < 0x8000
+}
+
+struct ReorderPacket {
+    timestamp: u32,
+    marker: bool,
+    payload: Vec<u8>,
+}
+
+/// One frame completed in RTP sequence order by [`VideoPipeline`].
+struct CompletedFrame {
+    /// Annex-B frame to broadcast (`None` when `watched` was false).
+    frame: Option<ScreenFrame>,
+    /// RTP timestamp to acknowledge via RTCP frame-ack (`Some` when closed by the frame's RTP marker bit).
+    ack_ts: Option<u32>,
+}
+
+/// Reorders incoming HEVC RTP packets while preserving each packet's `(timestamp, marker)` metadata before feeding
+/// strictly ordered packets into `HevcDepacketizer` and [`Assembler`].
+///
+/// Relying on `HevcDepacketizer`'s internal byte-only reorder buffer loses per-packet timestamp and marker boundaries
+/// whenever packets arrive out of order across frames or fragments, causing adjacent frames to merge into one output
+/// frame and dropping RTCP frame acknowledgments.
+struct VideoPipeline {
+    reorder: BTreeMap<u16, ReorderPacket>,
+    next_seq: Option<u16>,
+    depack: HevcDepacketizer,
+    asm: Assembler,
+    /// Timestamp of a frame damaged by a packet-loss gap skip; remaining packets of that timestamp are discarded
+    /// instead of emitting or acknowledging a partial picture.
+    corrupt_ts: Option<u32>,
+    keyframe_wanted: bool,
+}
+
+impl VideoPipeline {
+    fn new() -> Self {
+        Self {
+            reorder: BTreeMap::new(),
+            next_seq: None,
+            depack: HevcDepacketizer::new(),
+            asm: Assembler::default(),
+            corrupt_ts: None,
+            keyframe_wanted: false,
+        }
+    }
+
+    fn push(&mut self, seq: u16, timestamp: u32, marker: bool, payload: &[u8], watched: bool) -> Vec<CompletedFrame> {
+        if self.next_seq.is_none() {
+            self.next_seq = Some(seq);
+        }
+        if let Some(next) = self.next_seq
+            && seq_less_than(seq, next)
+        {
+            return Vec::new();
+        }
+        self.reorder.entry(seq).or_insert_with(|| ReorderPacket { timestamp, marker, payload: payload.to_vec() });
+
+        let mut out = Vec::new();
+        self.drain_in_order(watched, &mut out);
+
+        // Stalled on a lost packet: skip the gap to the earliest buffered packet in modular 16-bit sequence order.
+        if self.reorder.len() > MAX_REORDER_BUFFER
+            && let Some(next) = self.next_seq
+            && let Some(earliest) = self.reorder.keys().copied().min_by_key(|&k| k.wrapping_sub(next))
+        {
+            if let Some(ts) = self.asm.abort_current() {
+                self.corrupt_ts = Some(ts);
+            }
+            self.keyframe_wanted = true;
+            // Reset depacketizer cursor & any in-flight FU so strictly ordered feeding resumes at `earliest`
+            // (parameter sets remain cached in `self.asm.params`).
+            self.depack = HevcDepacketizer::new();
+            self.next_seq = Some(earliest);
+            self.reorder.retain(|&k, _| !seq_less_than(k, earliest));
+            self.drain_in_order(watched, &mut out);
+        }
+
+        out
+    }
+
+    fn drain_in_order(&mut self, watched: bool, out: &mut Vec<CompletedFrame>) {
+        while let Some(next) = self.next_seq {
+            let Some(pkt) = self.reorder.remove(&next) else {
+                break;
+            };
+            self.next_seq = Some(next.wrapping_add(1));
+
+            if self.corrupt_ts == Some(pkt.timestamp) {
+                if pkt.marker {
+                    self.corrupt_ts = None;
+                }
+                continue;
+            }
+            self.corrupt_ts = None;
+
+            if let Some(Some(f)) = self.asm.new_timestamp(pkt.timestamp, watched) {
+                out.push(CompletedFrame { frame: Some(f), ack_ts: None });
+            }
+            self.depack.push(next, pkt.timestamp, &pkt.payload);
+            let annexb = self.depack.take_output();
+            if !annexb.is_empty() {
+                self.asm.push(&annexb);
+            }
+            if pkt.marker
+                && let Some(f) = self.asm.complete(watched)
+            {
+                out.push(CompletedFrame { frame: f, ack_ts: Some(pkt.timestamp) });
+            }
+            if self.asm.take_dropped() {
+                self.keyframe_wanted = true;
+            }
+        }
+    }
+
+    fn take_keyframe_wanted(&mut self) -> bool {
+        std::mem::take(&mut self.keyframe_wanted)
+    }
 }
 
 /// 一帧最多这么大。手机的关键帧几十 KB 到一两 MB；超过就是丢了 marker 又一直是同一个时间戳之类的坏数据
@@ -210,6 +336,15 @@ impl Assembler {
             return;
         }
         self.current.extend_from_slice(annexb);
+    }
+
+    /// Discards any incomplete frame currently buffered (e.g. across an RTP packet-loss gap), returning its timestamp
+    /// if a frame was in progress.
+    fn abort_current(&mut self) -> Option<u32> {
+        let in_progress = !self.current.is_empty() || self.overflow;
+        self.current.clear();
+        self.overflow = false;
+        in_progress.then_some(self.timestamp).flatten()
     }
 
     /// 丢过超大的帧吗（问一次就清掉）
@@ -653,5 +788,105 @@ mod tests {
         drop(frames);
         assert!(matches!(sub.recv().await, Err(broadcast::error::RecvError::Closed)));
         assert!(feed.subscribe().is_none());
+    }
+
+    /// P2 regression: swapping arrival order across frames (1, 3, 2) must still emit 3 distinct frames and 3 frame ACKs
+    /// with their respective timestamps, never merging frames 2 and 3 or dropping frame 3's ACK.
+    #[test]
+    fn hevc_cross_frame_reordering_keeps_frames_and_acks_separate() {
+        let f1 = [0x28u8, 0x01, 0x11]; // IDR slice
+        let f2 = [0x02u8, 0x01, 0x22]; // P slice
+        let f3 = [0x02u8, 0x01, 0x33]; // P slice
+
+        let run = |order: &[(u16, u32, bool, &[u8])]| {
+            let mut p = VideoPipeline::new();
+            let mut frames = Vec::new();
+            let mut acks = Vec::new();
+            for &(seq, ts, marker, payload) in order {
+                for done in p.push(seq, ts, marker, payload, true) {
+                    if let Some(t) = done.ack_ts {
+                        acks.push(t);
+                    }
+                    if let Some(f) = done.frame {
+                        frames.push(f);
+                    }
+                }
+            }
+            (frames, acks)
+        };
+
+        let (in_order_frames, in_order_acks) = run(&[(1, 100, true, &f1), (2, 200, true, &f2), (3, 300, true, &f3)]);
+        let (reordered_frames, reordered_acks) = run(&[(1, 100, true, &f1), (3, 300, true, &f3), (2, 200, true, &f2)]);
+
+        assert_eq!(in_order_frames.len(), 3);
+        assert_eq!(in_order_acks, vec![100, 200, 300]);
+        assert_eq!(reordered_frames.len(), 3, "frames 2 and 3 must not merge");
+        assert_eq!(reordered_acks, vec![100, 200, 300], "every frame must be ACKed with its own timestamp");
+        for (a, b) in in_order_frames.iter().zip(reordered_frames.iter()) {
+            assert_eq!(a.key, b.key);
+            assert_eq!(a.data, b.data);
+        }
+    }
+
+    /// Reordered FU-A fragments of one frame (end fragment with marker=true arriving before start fragment) still
+    /// reassemble one complete NAL and emit the frame ACK once the start fragment completes the sequence.
+    #[test]
+    fn hevc_fragment_reordering_emits_frame_and_ack() {
+        // FU header: NAL type 49 => [0x62, 0x01], then FU header [S|E|FuType=1]
+        let fu_start = [0x62u8, 0x01, 0x81, 0xAA, 0xBB];
+        let fu_end = [0x62u8, 0x01, 0x41, 0xCC, 0xDD];
+        let mut p = VideoPipeline::new();
+        // Prime cursor with frame 0.
+        let r0 = p.push(10, 100, true, &[0x28, 0x01, 0x01], true);
+        assert_eq!(r0.len(), 1);
+        assert_eq!(r0[0].ack_ts, Some(100));
+
+        // Fragment 2 (seq 12, marker=true) arrives before fragment 1 (seq 11, marker=false).
+        assert!(p.push(12, 200, true, &fu_end, true).is_empty());
+        let r1 = p.push(11, 200, false, &fu_start, true);
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].ack_ts, Some(200));
+        let frame = r1[0].frame.as_ref().unwrap();
+        // Reassembled NAL (type 1, header [0x02, 0x01]) with payload [0xAA, 0xBB, 0xCC, 0xDD]
+        assert!(
+            nal_units(&frame.data).iter().any(|n| n.ends_with(&[0x02, 0x01, 0xAA, 0xBB, 0xCC, 0xDD])),
+            "unexpected reassembled bytes: {:02X?}",
+            frame.data
+        );
+    }
+
+    /// Out-of-order frames and packet-loss gap skipping preserve order across 16-bit RTP sequence wraparound.
+    #[test]
+    fn hevc_reordering_and_gap_skip_handle_u16_wraparound() {
+        // 1. Out-of-order across 65535 -> 0 boundary.
+        let mut p = VideoPipeline::new();
+        let mut acks = Vec::new();
+        for &(seq, ts, tag) in &[(65534u16, 100u32, 1u8), (1, 400, 4), (0, 300, 3), (65535, 200, 2)] {
+            for done in p.push(seq, ts, true, &[0x02, 0x01, tag], true) {
+                if let Some(t) = done.ack_ts {
+                    acks.push(t);
+                }
+            }
+        }
+        assert_eq!(acks, vec![100, 200, 300, 400]);
+        assert!(p.reorder.is_empty());
+
+        // 2. Gap skip across wraparound: 65534 delivered, 65535 lost, 0..=MAX_REORDER_BUFFER buffered.
+        let mut p = VideoPipeline::new();
+        assert_eq!(p.push(65534, 10, true, &[0x02, 0x01, 0x01], true).len(), 1);
+        let mut out_acks = Vec::new();
+        for offset in 0u16..=(MAX_REORDER_BUFFER as u16) {
+            let ts = 20 + u32::from(offset);
+            for done in p.push(offset, ts, true, &[0x02, 0x01, (offset & 0xff) as u8], true) {
+                if let Some(t) = done.ack_ts {
+                    out_acks.push(t);
+                }
+            }
+        }
+        assert!(p.reorder.is_empty(), "stale packets left after wraparound gap skip");
+        assert!(p.take_keyframe_wanted(), "gap skip must request a fresh keyframe");
+        assert_eq!(out_acks.len(), MAX_REORDER_BUFFER + 1);
+        assert_eq!(out_acks[0], 20);
+        assert_eq!(*out_acks.last().unwrap(), 20 + MAX_REORDER_BUFFER as u32);
     }
 }

@@ -1065,7 +1065,7 @@ mod wedge_tests {
     }
 
     /// P2 regression: when `remoteAXService` timely answers every `FRONTMOST_APP` query with an empty/null result until
-    /// the retry budget (450 ms) runs out, `frontmost_until` must return the protocol error (`no frontmost app`) and
+    /// the retry budget (550 ms) runs out, `frontmost_until` must return the protocol error (`no frontmost app`) and
     /// NOT `DeviceError::AxUnanswered` (which would cause the daemon to kill and restart `axauditd`).
     #[tokio::test]
     async fn frontmost_protocol_empty_replies_do_not_escalate_to_ax_unanswered() {
@@ -1111,10 +1111,11 @@ mod wedge_tests {
         });
 
         let session = ictl_ax::Session::connect(ours, Duration::from_secs(2)).await.unwrap();
-        let err = frontmost_until(&session, Instant::now() + Duration::from_millis(450)).await.unwrap_err();
+        // Two 200 ms retry pauses fit comfortably inside 550 ms (~150 ms jitter margin) and stop cleanly at attempt 3.
+        let err = frontmost_until(&session, Instant::now() + Duration::from_millis(550)).await.unwrap_err();
         assert!(
             calls.load(Ordering::SeqCst) >= 3,
-            "expected 3 timely replies within 450ms, got {}",
+            "expected 3 timely replies within 550ms, got {}",
             calls.load(Ordering::SeqCst)
         );
         assert!(
@@ -1193,8 +1194,9 @@ mod wedge_tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::AsyncWriteExt;
 
-        // 1. Each reply takes 89 ms within a 600 ms total budget: attempts 1 & 2 succeed (~578 ms elapsed including
-        //    two 200 ms sleeps), leaving only ~22 ms for attempt 3 so attempt 3 times out on the total deadline.
+        // 1. Total budget (700 ms) is strictly below `REQUEST_TIMEOUT` (2 s): attempt 1 replies empty immediately
+        //    (leaving ~500 ms of jitter margin above the 200 ms retry pause), and attempt 2 is left unanswered so it
+        //    deterministically times out on the truncated total deadline rather than racing runner scheduling.
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_srv = calls.clone();
         let (ours, theirs) = tokio::io::duplex(1 << 20);
@@ -1213,19 +1215,21 @@ mod wedge_tests {
                         if req.field("requestType").and_then(ictl_ax::Obj::as_int)
                             == Some(ictl_ax::session::request::FRONTMOST_APP as i128)
                         {
-                            calls_srv.fetch_add(1, Ordering::SeqCst);
-                            tokio::time::sleep(Duration::from_millis(89)).await;
-                            let body = encode_null_response(ictl_ax::session::request::FRONTMOST_APP);
-                            let msg = ictl_ax::dtx::invocation(
-                                next_id,
-                                "processDataFromRemoteDevice:",
-                                vec![ictl_ax::archive::encode_data(&body)],
-                                false,
-                            );
-                            next_id += 1;
-                            if w.write_all(&msg).await.is_err() {
-                                return;
+                            let n = calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                            if n == 1 {
+                                let body = encode_null_response(ictl_ax::session::request::FRONTMOST_APP);
+                                let msg = ictl_ax::dtx::invocation(
+                                    next_id,
+                                    "processDataFromRemoteDevice:",
+                                    vec![ictl_ax::archive::encode_data(&body)],
+                                    false,
+                                );
+                                next_id += 1;
+                                if w.write_all(&msg).await.is_err() {
+                                    return;
+                                }
                             }
+                            // Attempt 2 intentionally left unanswered so it times out on the < REQUEST_TIMEOUT budget.
                         }
                     }
                     _ => {}
@@ -1234,11 +1238,11 @@ mod wedge_tests {
         });
 
         let session = ictl_ax::Session::connect(ours, Duration::from_secs(2)).await.unwrap();
-        let err = frontmost_until(&session, Instant::now() + Duration::from_millis(600)).await.unwrap_err();
-        assert!(
-            calls.load(Ordering::SeqCst) >= 3,
-            "expected attempt 3 to be truncated by budget, got {}",
-            calls.load(Ordering::SeqCst)
+        let err = frontmost_until(&session, Instant::now() + Duration::from_millis(700)).await.unwrap_err();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "expected attempt 1 to reply empty and attempt 2 to be truncated by budget"
         );
         assert!(
             matches!(&err, DeviceError::Idevice(msg) if msg.contains("no frontmost app")),
@@ -1248,12 +1252,14 @@ mod wedge_tests {
         server.abort();
 
         // 2. Real mid-retry hang: attempt 1 replies empty promptly, then attempt 2 has >= REQUEST_TIMEOUT remaining
-        //    and hangs for the full 2 s REQUEST_TIMEOUT -> MUST still report AxUnanswered.
+        //    (budget = REQUEST_TIMEOUT + 1 s, giving ~800 ms jitter margin above the 200 ms pause without lengthening
+        //    the 2 s request timeout) and hangs for the full REQUEST_TIMEOUT -> MUST still report AxUnanswered.
+        let calls2 = Arc::new(AtomicUsize::new(0));
+        let calls2_srv = calls2.clone();
         let (ours2, theirs2) = tokio::io::duplex(1 << 20);
         let server2 = tokio::spawn(async move {
             let (mut r, mut w) = tokio::io::split(theirs2);
             let mut next_id = 100u32;
-            let mut seen = 0usize;
             while let Ok(f) = ictl_ax::dtx::read_frame(&mut r).await {
                 match f.selector().as_deref() {
                     Some("deviceAPIVersion") => {
@@ -1266,8 +1272,8 @@ mod wedge_tests {
                         if req.field("requestType").and_then(ictl_ax::Obj::as_int)
                             == Some(ictl_ax::session::request::FRONTMOST_APP as i128)
                         {
-                            seen += 1;
-                            if seen == 1 {
+                            let n = calls2_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                            if n == 1 {
                                 let body = encode_null_response(ictl_ax::session::request::FRONTMOST_APP);
                                 let msg = ictl_ax::dtx::invocation(
                                     next_id,
@@ -1289,7 +1295,11 @@ mod wedge_tests {
         });
 
         let session2 = ictl_ax::Session::connect(ours2, Duration::from_secs(2)).await.unwrap();
-        let err2 = frontmost_until(&session2, Instant::now() + Duration::from_millis(2600)).await.unwrap_err();
+        let err2 =
+            frontmost_until(&session2, Instant::now() + ictl_ax::session::REQUEST_TIMEOUT + Duration::from_secs(1))
+                .await
+                .unwrap_err();
+        assert_eq!(calls2.load(Ordering::SeqCst), 2, "expected attempt 1 to reply empty and attempt 2 to hang");
         assert!(
             matches!(err2, DeviceError::AxUnanswered(_)),
             "genuine full-timeout hang must report AxUnanswered: {err2:?}"

@@ -548,11 +548,16 @@ mod tests {
         assert_eq!(a.fingerprint(), before, "not tried again within RELOAD_EVERY");
         a.reload_at(t0 + RELOAD_EVERY).await;
         assert_eq!(a.fingerprint(), other.fingerprint(), "taken once RELOAD_EVERY elapses");
-        write_atomic(&tmp.path().join(DIR).join(BUNDLE), b"broken", 0o600).unwrap();
+        // Write a third valid certificate so the throttle assertion actually proves `s.tried = at` was updated.
+        let third = Tls::made_at(tmp.path(), &names(&["localhost", "nas.local", "nas2.local"]), t0).unwrap();
+        assert_ne!(third.fingerprint(), other.fingerprint());
         a.reload_at(t0 + RELOAD_EVERY * 2 - Duration::from_millis(1)).await;
         assert_eq!(a.fingerprint(), other.fingerprint(), "throttled until next RELOAD_EVERY window");
         a.reload_at(t0 + RELOAD_EVERY * 2).await;
-        assert_eq!(a.fingerprint(), other.fingerprint(), "broken bundle keeps previous certificate");
+        assert_eq!(a.fingerprint(), third.fingerprint(), "third certificate taken once second window elapses");
+        write_atomic(&tmp.path().join(DIR).join(BUNDLE), b"broken", 0o600).unwrap();
+        a.reload_at(t0 + RELOAD_EVERY * 3).await;
+        assert_eq!(a.fingerprint(), third.fingerprint(), "broken bundle keeps previous certificate");
     }
 
     #[test]

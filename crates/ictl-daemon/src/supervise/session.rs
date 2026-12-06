@@ -169,9 +169,7 @@ impl Daemon {
             tracing::warn!("saving the session check's state failed: {e}");
             return guards.map(|(lead, _)| lead);
         }
-        let Some((lead, maintenance)) = guards else {
-            return None;
-        };
+        let (lead, maintenance) = guards?;
         // the lock goes with the check: a daemon stopping meanwhile doesn't let go of it before the check ends
         let (outcome, lead) = self.check_session_with(lead).await;
         drop(maintenance);
@@ -338,7 +336,19 @@ mod tests {
         let a = try_lead(&p).expect("free");
         assert!(try_lead(&p).is_none(), "held");
         drop(a);
-        assert!(try_lead(&p).is_some());
+        // Another test in the same binary may fork/exec a child that transiently inherits the flock fd until exec.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let reclaimed = loop {
+            if let Some(f) = try_lead(&p) {
+                break Some(f);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(reclaimed.is_some(), "leader lock should be free once holder drops");
+        drop(reclaimed);
         std::fs::remove_file(p).unwrap();
     }
 
@@ -365,7 +375,7 @@ mod tests {
             let (a, dir) = account();
             let g0 = a.credentials_generation().await.unwrap();
             let lock_path = dir.join(".lock");
-            let (entered_tx, entered_rx) = mpsc::channel();
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = mpsc::channel();
             let task = tokio::spawn({
                 let (a, dir) = (a.clone(), dir.clone());
@@ -386,7 +396,7 @@ mod tests {
                     .await
                 }
             });
-            entered_rx.recv_timeout(Duration::from_secs(5)).expect("blocking write started");
+            tokio::time::timeout(Duration::from_secs(5), entered_rx).await.expect("blocking write started").unwrap();
             task.abort();
             let _ = task.await;
             assert!(
@@ -406,7 +416,7 @@ mod tests {
             let g0 = a.credentials_generation().await.unwrap();
             std::fs::write(dir.join("accounts.json"), b"{\"a\":99}").unwrap();
             let lock_path = dir.join(".lock");
-            let (entered_tx, entered_rx) = mpsc::channel();
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = mpsc::channel();
             let task = tokio::spawn({
                 let (a, dir) = (a.clone(), dir.clone());
@@ -427,7 +437,7 @@ mod tests {
                     .await
                 }
             });
-            entered_rx.recv_timeout(Duration::from_secs(5)).expect("blocking write started");
+            tokio::time::timeout(Duration::from_secs(5), entered_rx).await.expect("blocking write started").unwrap();
             task.abort();
             let _ = task.await;
             assert!(
@@ -447,7 +457,7 @@ mod tests {
             let lead_path = dir.join("account-check.lock");
             let lead = try_lead(&lead_path).expect("free");
             let st = CheckState { round: 9, generation: 2, ..Default::default() };
-            let (entered_tx, entered_rx) = mpsc::channel();
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = mpsc::channel();
             let task = tokio::spawn({
                 let dir = dir.clone();
@@ -460,7 +470,7 @@ mod tests {
                     .await
                 }
             });
-            entered_rx.recv_timeout(Duration::from_secs(5)).expect("blocking write started");
+            tokio::time::timeout(Duration::from_secs(5), entered_rx).await.expect("blocking write started").unwrap();
             task.abort();
             let _ = task.await;
             assert!(try_lead(&lead_path).is_none(), "leader lock must stay held until blocking save finishes");

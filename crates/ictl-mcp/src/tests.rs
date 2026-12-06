@@ -1021,8 +1021,134 @@ fn http_service_configures_extended_session_and_sse_keep_alive() {
     assert_eq!(svc.config.sse_keep_alive, Some(HTTP_SSE_KEEP_ALIVE));
     assert!(svc.config.allowed_hosts.is_empty());
     let mgr = http_session_manager();
-    assert_eq!(mgr.session_config.keep_alive, Some(HTTP_SESSION_KEEP_ALIVE));
-    assert!(mgr.session_config.keep_alive.unwrap() >= Duration::from_secs(3600));
+    assert_eq!(mgr.inner.session_config.keep_alive, Some(HTTP_SESSION_KEEP_ALIVE));
+    assert!(mgr.inner.session_config.keep_alive.unwrap() >= Duration::from_secs(3600));
+    assert_eq!(MAX_HTTP_SESSIONS, 64);
+}
+
+#[tokio::test]
+async fn bounded_session_manager_evicts_lru_at_cap_and_closes_task_sessions() {
+    use rmcp::transport::streamable_http_server::session::SessionManager;
+
+    let (_, _, sessions) = http_service_with_sessions(PathBuf::from("/tmp/ictl-test.sock"), None, 2);
+    assert_eq!(sessions.max_sessions(), 2);
+
+    // Create 2 sessions (fills cap) via the underlying SessionManager trait.
+    let mgr = BoundedSessionManager::new(2);
+    let (s1, _t1) = mgr.create_session().await.unwrap();
+    let (s2, _t2) = mgr.create_session().await.unwrap();
+    assert_eq!(mgr.active_sessions().await, 2);
+    assert!(mgr.has_session(&s1).await.unwrap());
+    assert!(mgr.has_session(&s2).await.unwrap());
+
+    // Touch s1 so s2 becomes the least-recently-used session.
+    mgr.bind_task(s1.as_ref(), "id:task-1");
+    mgr.touch(&s1);
+
+    // Creating s3 must evict s2 (LRU), keeping s1 active and capping total count at 2.
+    let (s3, _t3) = mgr.create_session().await.unwrap();
+    assert_eq!(mgr.active_sessions().await, 2);
+    assert!(mgr.has_session(&s1).await.unwrap(), "touched MRU session must survive eviction");
+    assert!(!mgr.has_session(&s2).await.unwrap(), "LRU session must be evicted when cap is reached");
+    assert!(mgr.has_session(&s3).await.unwrap());
+
+    // Closing task-1 immediately tears down s1 while leaving unbound s3 intact.
+    assert_eq!(mgr.close_task_sessions("id:task-1").await, 1);
+    assert!(!mgr.has_session(&s1).await.unwrap());
+    assert!(mgr.has_session(&s3).await.unwrap());
+    assert_eq!(mgr.active_sessions().await, 1);
+    assert_eq!(mgr.close_task_sessions("id:task-1").await, 0, "idempotent second close");
+}
+
+#[tokio::test]
+async fn call_tool_in_task_cancellation_emits_step_done_and_preserves_said() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let temp = std::path::PathBuf::from(format!("/tmp/ictl-mcp-cancel-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&temp);
+    let listener = tokio::net::UnixListener::bind(&temp).unwrap();
+
+    let (tool_started_tx, tool_started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (step_done_tx, step_done_rx) = tokio::sync::oneshot::channel::<Value>();
+    let daemon = tokio::spawn(async move {
+        let mut started_tx = Some(tool_started_tx);
+        let mut done_tx = Some(step_done_tx);
+        let mut held_conns = Vec::new();
+        while let Ok((mut peer, _)) = listener.accept().await {
+            let mut line = String::new();
+            let mut reader = BufReader::new(&mut peer);
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap();
+            match req["op"].as_str() {
+                Some("task_step") => {
+                    let go = json!({"step": 7, "said": ["别点确认按钮"]}).to_string();
+                    let reply = format!("{}\n", serde_json::to_string(&Response::text(go)).unwrap());
+                    peer.write_all(reply.as_bytes()).await.unwrap();
+                }
+                Some("status") => {
+                    // Stall until the MCP call is cancelled.
+                    if let Some(tx) = started_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    held_conns.push(peer);
+                }
+                Some("task_step_done") => {
+                    if let Some(tx) = done_tx.take() {
+                        let _ = tx.send(req);
+                    }
+                    let more = json!({"step": 7, "said": ["顺便看下电量"]}).to_string();
+                    let reply = format!("{}\n", serde_json::to_string(&Response::text(more)).unwrap());
+                    peer.write_all(reply.as_bytes()).await.unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        held_conns
+    });
+
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        tool_started_rx.await.unwrap();
+        let _ = cancel_tx.send(());
+    });
+
+    let server = McpServer::new(temp.clone(), true, None);
+    let params = CallToolRequestParams::new("iphone_status");
+    let resp = protocol::as_task(
+        Some("tok-cancel".into()),
+        None,
+        server.call_tool_in_task_until(params, async {
+            let _ = cancel_rx.await;
+        }),
+    )
+    .await
+    .unwrap();
+
+    let CallToolResponse::Complete(res) = resp else {
+        panic!("expected Complete response");
+    };
+    assert_eq!(res.is_error, Some(true));
+    let texts: Vec<&str> = res.content.iter().filter_map(|c| c.as_text().map(|t| t.text.as_str())).collect();
+    assert!(
+        texts.first().is_some_and(|t| t.contains("别点确认按钮") && t.contains("顺便看下电量")),
+        "cancelled tool result must prepend preserved `said` from before and after cancellation: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("调用已取消") || t.contains("Call cancelled")),
+        "cancelled tool result must still carry cancellation text: {texts:?}"
+    );
+
+    let done_req = tokio::time::timeout(Duration::from_secs(2), step_done_rx).await.unwrap().unwrap();
+    assert_eq!(done_req["step"], 7);
+    assert_eq!(done_req["ok"], false);
+    assert_eq!(done_req["steer"], true);
+    assert_eq!(done_req["task"], "tok-cancel");
+
+    daemon.abort();
+    let _ = std::fs::remove_file(&temp);
 }
 
 #[test]

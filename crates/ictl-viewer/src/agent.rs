@@ -363,9 +363,19 @@ impl Agents {
 
     /// A request on behalf of the task (its token): a note or the end
     async fn as_task(&self, token: &str, req: Request) {
-        let call = protocol::call(&self.socket, &req, Some(Duration::from_secs(10)));
-        if let Err(e) = protocol::as_task(Some(token.to_owned()), None, call).await {
+        if let Err(e) = self.as_task_checked(token, req).await {
             tracing::warn!("task: {e}");
+        }
+    }
+
+    /// Like [`Self::as_task`], surfacing transport failures and daemon error responses to the caller.
+    async fn as_task_checked(&self, token: &str, req: Request) -> anyhow::Result<()> {
+        let call = protocol::call(&self.socket, &req, Some(Duration::from_secs(10)));
+        match protocol::as_task(Some(token.to_owned()), None, call).await {
+            Ok(Response::Text { .. }) => Ok(()),
+            Ok(Response::Error { message, .. }) => anyhow::bail!("{message}"),
+            Ok(Response::Image { caption, .. }) => anyhow::bail!("{caption}"),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -398,8 +408,10 @@ impl Agents {
             .process_group(0)
             .kill_on_drop(true);
         // the agent and what it starts may not control its task (answer its own confirmations, resume itself);
-        // said before it starts, so nothing it does comes first
-        self.as_task(token, Request::TaskAgent).await;
+        // said before it starts, so nothing it does comes first — refuse to spawn if registration fails
+        self.as_task_checked(token, Request::TaskAgent)
+            .await
+            .map_err(|e| anyhow::anyhow!("task agent registration failed: {e}"))?;
         let mut child = cmd.spawn()?;
         let pid = child.id();
         if let Some(pid) = pid {
@@ -858,5 +870,66 @@ mod tests {
         assert_eq!(capped.len(), 32);
         assert_eq!(read_line_capped(&mut reader, 32).await.unwrap(), Some(b"after".to_vec()));
         assert_eq!(read_line_capped(&mut reader, 32).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn run_fails_without_spawning_agent_when_task_agent_registration_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::AsyncWriteExt;
+
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = temp.path().join("d.sock");
+        let marker = temp.path().join("spawned");
+        let script = temp.path().join("fake-agent.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let daemon = tokio::spawn(async move {
+            let mut leases = Vec::new();
+            for _ in 0..4 {
+                let Ok((mut peer, _)) = listener.accept().await else { break };
+                let mut line = String::new();
+                let mut reader = BufReader::new(&mut peer);
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                match req["op"].as_str() {
+                    Some("task_open") => {
+                        let opened = json!({"id": "t1", "token": "tok-1"}).to_string();
+                        let reply = format!("{}\n", serde_json::to_string(&Response::text(opened)).unwrap());
+                        peer.write_all(reply.as_bytes()).await.unwrap();
+                        leases.push(peer);
+                    }
+                    // First task_agent returns daemon error; second drops the socket (EOF).
+                    Some("task_agent") if leases.len() == 1 => {
+                        let reply = format!(
+                            "{}\n",
+                            serde_json::to_string(&Response::error("agent isolation refused")).unwrap()
+                        );
+                        let _ = peer.write_all(reply.as_bytes()).await;
+                    }
+                    _ => {}
+                }
+            }
+            leases
+        });
+
+        let agents = Agents::new(&socket).unwrap();
+        // Case 1: daemon returns Response::Error for TaskAgent -> run() fails and never spawns the binary.
+        let (opened1, mut lease1) = protocol::open_task(&socket, "test 1", "claude", &[]).await.unwrap();
+        let err1 = agents.run(&opened1.token, &mut lease1, Backend::Claude, &script, "test 1", &[]).await.unwrap_err();
+        assert!(err1.to_string().contains("agent isolation refused"), "{err1:#}");
+        assert!(!marker.exists(), "agent process must not be spawned when TaskAgent returns an error");
+
+        // Case 2: daemon drops the connection on TaskAgent -> run() fails and never spawns the binary.
+        let (opened2, mut lease2) = protocol::open_task(&socket, "test 2", "claude", &[]).await.unwrap();
+        let err2 = agents.run(&opened2.token, &mut lease2, Backend::Claude, &script, "test 2", &[]).await.unwrap_err();
+        assert!(err2.to_string().contains("task agent registration failed"), "{err2:#}");
+        assert!(!marker.exists(), "agent process must not be spawned when TaskAgent hits transport error");
+
+        drop((lease1, lease2));
+        daemon.abort();
     }
 }

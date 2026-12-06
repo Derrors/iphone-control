@@ -2059,6 +2059,7 @@ name = "ictl-mcp"
 version = "0.3.8"
 dependencies = [
  "anyhow",
+ "futures-core",
  "http",
  "ictl-fs",
  "ictl-l10n",

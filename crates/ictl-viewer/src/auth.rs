@@ -40,6 +40,9 @@ const MAX_FAILURES: usize = 20;
 const WINDOW: Duration = Duration::from_secs(60);
 /// How long a browser stays logged in
 const SESSION_DAYS: u64 = 30;
+const SESSION_SECS: u64 = SESSION_DAYS * 24 * 60 * 60;
+/// Maximum tolerated forward clock skew when validating timestamped `v3` session cookies
+const MAX_CLOCK_SKEW_SECS: u64 = 300;
 
 /// What a token may do
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +255,16 @@ pub fn principal_id(token: &str) -> String {
     digest.as_ref()[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Domain-separated SHA-256 key derived from a task token so HTTP MCP session cleanup never stores raw task secrets.
+pub fn task_token_key(token: &str) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"ictl-task-session\0");
+    ctx.update(token.as_bytes());
+    let digest = ctx.finish();
+    let hex: String = digest.as_ref()[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!("tok:{hex}")
+}
+
 /// Who a request is logged in as
 #[derive(Debug, Clone)]
 pub struct Who {
@@ -314,27 +327,56 @@ struct Known {
     role: Role,
     token: String,
     principal: String,
-    /// The session cookie's value: HMAC-SHA256, under the token, of a text naming the viewer ([`Scope`])
+    /// HMAC-SHA256 key derived from `token`, reused to mint and verify timestamped `v3` session cookies.
+    hmac_key: ring::hmac::Key,
+    /// Domain prefix for timestamped `v3` session cookies: `iphone-control viewer session v3 instance=… id=… port=…`.
+    v3_prefix: String,
+    /// Legacy `v2` static session cookie (still accepted for pre-upgrade browsers and used as Bearer `Who::session`).
     session: String,
-    /// The value of before (the same text for every viewer), still taken by the default instance's viewer, where
-    /// browsers logged in before
+    /// Legacy `v1` static session cookie (still taken by the default instance's viewer for pre-v2 browsers).
     v1: Option<String>,
 }
 
 impl Known {
     fn of(e: Entry, scope: &Scope) -> Self {
-        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, e.token.as_bytes());
-        let hex = |text: &[u8]| ring::hmac::sign(&key, text).as_ref().iter().map(|x| format!("{x:02x}")).collect();
+        let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, e.token.as_bytes());
+        let hex = |text: &[u8]| ring::hmac::sign(&hmac_key, text).as_ref().iter().map(|x| format!("{x:02x}")).collect();
+        let v3_prefix =
+            format!("iphone-control viewer session v3 instance={} id={} port={}", scope.instance, scope.id, scope.port);
         let v2 =
             format!("iphone-control viewer session v2 instance={} id={} port={}", scope.instance, scope.id, scope.port);
         let session = hex(v2.as_bytes());
         let v1 = scope.is_default().then(|| hex(b"iphone-control viewer session v1"));
         let principal = principal_id(&e.token);
-        Self { name: e.name, role: e.role, token: e.token, principal, session, v1 }
+        Self { name: e.name, role: e.role, token: e.token, principal, hmac_key, v3_prefix, session, v1 }
     }
 
-    /// Whether `session` is this token's, for this viewer
-    fn has(&self, session: &str) -> bool {
+    /// Mints a timestamped `v3` session cookie value `<issued_unix_secs>.<hmac_hex>` bound to this token and viewer.
+    fn issue_v3(&self, issued_at: u64) -> String {
+        let msg = format!("{} iat={issued_at}", self.v3_prefix);
+        let mac: String =
+            ring::hmac::sign(&self.hmac_key, msg.as_bytes()).as_ref().iter().map(|x| format!("{x:02x}")).collect();
+        format!("{issued_at}.{mac}")
+    }
+
+    /// Whether `session` is valid for this token and viewer at Unix timestamp `now` (enforcing server-side 30-day
+    /// expiry on `v3` cookies while preserving compatibility with legacy `v1`/`v2` cookies and Bearer `Who::session`).
+    fn has_at(&self, session: &str, now: u64) -> bool {
+        if let Some((ts_str, mac)) = session.split_once('.') {
+            if ts_str.is_empty() || !ts_str.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            let Ok(issued) = ts_str.parse::<u64>() else {
+                return false;
+            };
+            if issued > now.saturating_add(MAX_CLOCK_SKEW_SECS) || now.saturating_sub(issued) > SESSION_SECS {
+                return false;
+            }
+            let msg = format!("{} iat={issued}", self.v3_prefix);
+            let expected: String =
+                ring::hmac::sign(&self.hmac_key, msg.as_bytes()).as_ref().iter().map(|x| format!("{x:02x}")).collect();
+            return same(mac, &expected);
+        }
         same(session, &self.session) || self.v1.as_deref().is_some_and(|v| same(session, v))
     }
 
@@ -347,6 +389,10 @@ impl Known {
             session: self.session.clone(),
         }
     }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// The tokens, read again when the file changes (`viewer token …` while the viewer runs)
@@ -380,6 +426,9 @@ pub struct Auth {
     /// One per port: cookies aren't separated by port, and another viewer on this machine has other tokens
     cookie: String,
     failures: Mutex<VecDeque<Instant>>,
+    /// Dedicated failure window for wrong `Iphone-Control-Task-Token` headers so task-token floods are blocked before
+    /// hitting the daemon's `task_check` RPC without letting `/login` spam cut off a running remote task.
+    task_failures: Mutex<VecDeque<Instant>>,
 }
 
 impl Auth {
@@ -410,7 +459,14 @@ impl Auth {
 
     fn with(data_dir: Option<PathBuf>, tokens: Tokens, scope: Scope) -> Self {
         let cookie = format!("ictl_viewer_{}", scope.port);
-        Self { data_dir, scope, tokens: Mutex::new(tokens), cookie, failures: Mutex::default() }
+        Self {
+            data_dir,
+            scope,
+            tokens: Mutex::new(tokens),
+            cookie,
+            failures: Mutex::default(),
+            task_failures: Mutex::default(),
+        }
     }
 
     /// The tokens, read again if the file changed. A file that can't be read leaves them as they were
@@ -444,14 +500,22 @@ impl Auth {
         (t.generation, set)
     }
 
-    /// Whether the token `who` logged in with is still there (not removed or replaced since): a stream it opened
-    /// ends when it isn't
+    /// Whether the token `who` logged in with is still there (not removed, replaced, or expired since): a stream it
+    /// opened ends when it isn't
     pub fn knows(&self, who: &Who) -> bool {
-        self.tokens().known.iter().any(|k| k.has(&who.session))
+        self.knows_at(who, unix_now())
+    }
+
+    fn knows_at(&self, who: &Who, now: u64) -> bool {
+        self.tokens().known.iter().any(|k| k.has_at(&who.session, now))
     }
 
     /// The request's session cookie or `Authorization: Bearer` token
     pub fn check(&self, head: &[u8]) -> Verdict {
+        self.check_at(head, unix_now())
+    }
+
+    fn check_at(&self, head: &[u8], now: u64) -> Verdict {
         let text = String::from_utf8_lossy(head);
         let mut bearer = None;
         for line in text.split("\r\n").skip(1) {
@@ -460,9 +524,9 @@ impl Auth {
             if k.eq_ignore_ascii_case("cookie") {
                 let ours = v.split(';').filter_map(|c| c.trim().split_once('=')).find(|(n, _)| *n == self.cookie);
                 if let Some((_, v)) = ours
-                    && let Some(k) = self.tokens().known.iter().find(|k| k.has(v.trim()))
+                    && let Some(k) = self.tokens().known.iter().find(|k| k.has_at(v.trim(), now))
                 {
-                    // the value it came with: an earlier login's (v1) is known by it too ([`Self::knows`])
+                    // the value it came with: an earlier login's (v1/v2) or timestamped v3 is checked by `knows` too
                     return Verdict::Ok(Who { session: v.trim().to_owned(), ..k.who(false) });
                 }
             } else if k.eq_ignore_ascii_case("authorization") {
@@ -490,33 +554,51 @@ impl Auth {
         }
     }
 
-    /// A wrong token (or task token, see `viewer::login_gate`) was sent: [`Verdict::Wrong`], or
-    /// [`Verdict::Limited`] once there were too many. Checked and counted under one lock: two wrong tokens at the
-    /// same moment can't both slip under the limit
+    /// A wrong login token was sent: [`Verdict::Wrong`], or [`Verdict::Limited`] once there were too many. Checked
+    /// and counted under one lock: two wrong tokens at the same moment can't both slip under the limit
     pub fn failed(&self) -> Verdict {
-        let mut f = self.failures.lock().unwrap_or_else(|p| p.into_inner());
-        let now = Instant::now();
-        if recent_failures(&mut f, now) >= MAX_FAILURES {
-            return Verdict::Limited;
-        }
-        // counted up to the limit only: a flood doesn't keep it going after the minute
-        f.push_back(now);
-        Verdict::Wrong
+        record_failure(&self.failures)
+    }
+
+    /// Whether wrong task tokens have already reached `MAX_FAILURES` within `WINDOW`; checked BEFORE calling
+    /// `protocol::task_check` so floods cannot bypass rate limiting or exhaust the daemon's control socket.
+    pub fn task_token_limited(&self) -> bool {
+        let mut f = self.task_failures.lock().unwrap_or_else(|p| p.into_inner());
+        recent_failures(&mut f, Instant::now()) >= MAX_FAILURES
+    }
+
+    /// Records a wrong `Iphone-Control-Task-Token` attempt against the dedicated task-token failure window.
+    pub fn task_token_failed(&self) -> Verdict {
+        record_failure(&self.task_failures)
     }
 
     /// `Set-Cookie` for a browser that logged in with the token named `name`; `secure` over HTTPS (the browser then
-    /// only sends it there)
+    /// only sends it there). Issues a timestamped `v3` cookie enforced server-side for `SESSION_DAYS` days.
     pub fn set_cookie(&self, name: &str, secure: bool) -> String {
-        let session =
-            self.tokens().known.iter().find(|k| k.name == name).map(|k| k.session.clone()).unwrap_or_default();
+        self.set_cookie_at(name, secure, unix_now())
+    }
+
+    fn set_cookie_at(&self, name: &str, secure: bool, now: u64) -> String {
+        let session = self.tokens().known.iter().find(|k| k.name == name).map(|k| k.issue_v3(now)).unwrap_or_default();
         format!(
             "{}={}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{}",
             self.cookie,
             session,
-            SESSION_DAYS * 24 * 60 * 60,
+            SESSION_SECS,
             if secure { "; Secure" } else { "" }
         )
     }
+}
+
+fn record_failure(failures: &Mutex<VecDeque<Instant>>) -> Verdict {
+    let mut f = failures.lock().unwrap_or_else(|p| p.into_inner());
+    let now = Instant::now();
+    if recent_failures(&mut f, now) >= MAX_FAILURES {
+        return Verdict::Limited;
+    }
+    // counted up to the limit only: a flood doesn't keep it going after the minute
+    f.push_back(now);
+    Verdict::Wrong
 }
 
 /// Drops the failures older than [`WINDOW`] and counts the rest
@@ -882,5 +964,56 @@ mod tests {
         assert!(g2 > g1, "token file reload must advance generation");
         let active = auth.active_principals();
         assert!(!active.contains(&fp1) && active.contains(&fp2));
+    }
+
+    #[test]
+    fn v3_session_cookie_enforces_server_side_expiry_and_tamper_resistance() {
+        let auth = Auth::fixed(vec![entry(OWNER, Role::Operate, 'a')], 8202);
+        let t0 = 1_750_000_000u64;
+        let raw_cookie = auth.set_cookie_at(OWNER, false, t0);
+        let pair = raw_cookie.split(';').next().unwrap().to_owned();
+        let (_, val) = pair.split_once('=').unwrap();
+        assert!(val.starts_with(&format!("{t0}.")), "v3 cookie must embed issued timestamp: {val}");
+
+        // Valid at issuance and up to the exact 30-day boundary.
+        let Verdict::Ok(w) = auth.check_at(&head(&[&format!("Cookie: {pair}")]), t0) else { panic!("valid at t0") };
+        assert!(auth.knows_at(&w, t0 + SESSION_SECS), "still valid at exact 30-day expiry boundary");
+        assert!(matches!(auth.check_at(&head(&[&format!("Cookie: {pair}")]), t0 + SESSION_SECS), Verdict::Ok(_)));
+
+        // Expired 1 second past 30 days: both `check_at` and `knows_at` must reject it.
+        assert_eq!(auth.check_at(&head(&[&format!("Cookie: {pair}")]), t0 + SESSION_SECS + 1), Verdict::Missing);
+        assert!(!auth.knows_at(&w, t0 + SESSION_SECS + 1), "expired cookie must terminate open streams");
+
+        // Clock skew tolerance: small backward skew (<= 300 s) accepted, far-future timestamp rejected.
+        assert!(matches!(
+            auth.check_at(&head(&[&format!("Cookie: {pair}")]), t0 - MAX_CLOCK_SKEW_SECS),
+            Verdict::Ok(_)
+        ));
+        assert_eq!(auth.check_at(&head(&[&format!("Cookie: {pair}")]), t0 - MAX_CLOCK_SKEW_SECS - 1), Verdict::Missing);
+
+        // Tampering with the timestamp invalidates the HMAC.
+        let (_, mac) = val.split_once('.').unwrap();
+        let tampered = format!("ictl_viewer_8202={}.{mac}", t0 + 1);
+        assert_eq!(auth.check_at(&head(&[&format!("Cookie: {tampered}")]), t0 + 1), Verdict::Missing);
+    }
+
+    #[test]
+    fn task_token_failures_rate_limit_independently_of_login_failures() {
+        let auth = Auth::fixed(vec![entry(OWNER, Role::Operate, 'a')], 8202);
+        assert!(!auth.task_token_limited());
+        for _ in 0..MAX_FAILURES {
+            assert_eq!(auth.task_token_failed(), Verdict::Wrong);
+        }
+        assert!(auth.task_token_limited());
+        assert_eq!(auth.task_token_failed(), Verdict::Limited);
+        // Login failure counter stays independent.
+        assert_eq!(auth.try_token("wrong-login"), Verdict::Wrong);
+        // Domain-separated task_token_key is deterministic, pinned by golden vector, and never leaks raw token text.
+        assert_eq!(task_token_key("test-task-token"), "tok:2dce41619d8d7e28e480607745985bec");
+        let k1 = task_token_key("secret-task-token-123");
+        assert!(k1.starts_with("tok:") && k1.len() == 36);
+        assert!(!k1.contains("secret"));
+        assert_eq!(k1, task_token_key("secret-task-token-123"));
+        assert_ne!(k1, task_token_key("secret-task-token-456"));
     }
 }

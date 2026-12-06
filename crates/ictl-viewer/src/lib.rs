@@ -51,7 +51,8 @@ use std::time::{Duration, Instant};
 
 use actions::{SHORT, post, updates};
 use head::{
-    Head, Pass, TASK_PATHS, action_allowed, fetch_site_ok, https_location, keepable, percent_decode, task_events_id,
+    Head, Pass, TASK_PATHS, action_allowed, fetch_site_ok, https_location, keepable, percent_decode,
+    side_effect_get_allowed, task_events_id,
 };
 use ictl_protocol::{self as protocol, DeviceState, Request, Response};
 use serde_json::{Value, json};
@@ -142,6 +143,8 @@ struct Ctx {
     tls: Option<Arc<tls::Tls>>,
     /// MCP over HTTP at `/mcp` (`--mcp`, on by default)
     mcp: Option<ictl_mcp::HttpService>,
+    /// Handle to `/mcp`'s bounded session manager for closing task-bound sessions when a task ends
+    mcp_sessions: Option<ictl_mcp::HttpSessions>,
     /// Handle to `/mcp`'s per-principal device store for pruning orphaned token fingerprints on reload
     mcp_principals: Option<ictl_mcp::PrincipalStore>,
     /// Last `auth::Auth::generation` for which [`Self::mcp_principals`] was pruned (fast-path check)
@@ -206,6 +209,30 @@ impl Ctx {
             *last_pruned = tok_gen;
             self.mcp_pruned_gen.store(tok_gen, Ordering::Release);
         }
+    }
+
+    /// Associates an active HTTP MCP session with a task ID and/or hashed task token so it is closed on task end.
+    fn bind_task_mcp_session(&self, session_id: &str, task_id: Option<&str>, task_token: Option<&str>) {
+        let Some(sessions) = &self.mcp_sessions else { return };
+        if let Some(id) = task_id.filter(|s| !s.is_empty()) {
+            sessions.bind_task(session_id, &format!("id:{id}"));
+        }
+        if let Some(tok) = task_token.filter(|s| !s.is_empty()) {
+            sessions.bind_task(session_id, &auth::task_token_key(tok));
+        }
+    }
+
+    /// Closes all HTTP MCP sessions bound to a finished, stopped, or rejected task.
+    async fn close_task_mcp_sessions(&self, task_id: Option<&str>, task_token: Option<&str>) -> usize {
+        let Some(sessions) = &self.mcp_sessions else { return 0 };
+        let mut closed = 0;
+        if let Some(id) = task_id.filter(|s| !s.is_empty()) {
+            closed += sessions.close_task(&format!("id:{id}")).await;
+        }
+        if let Some(tok) = task_token.filter(|s| !s.is_empty()) {
+            closed += sessions.close_task(&auth::task_token_key(tok)).await;
+        }
+        closed
     }
 
     /// Waits briefly for background encoder probing to settle so cold-start `/video` requests do not receive 404.
@@ -441,14 +468,17 @@ pub async fn run(
             )
         );
     }
-    let (mcp_svc, mcp_principals, mcp_pruned_gen) = if mcp {
-        let (svc, store) =
-            ictl_mcp::http_service_with_state(socket.to_path_buf(), Some(data_dir.join("mcp-devices.json")));
+    let (mcp_svc, mcp_principals, mcp_sessions, mcp_pruned_gen) = if mcp {
+        let (svc, store, sessions) = ictl_mcp::http_service_with_sessions(
+            socket.to_path_buf(),
+            Some(data_dir.join("mcp-devices.json")),
+            ictl_mcp::MAX_HTTP_SESSIONS,
+        );
         let (tok_gen, active) = auth.active_principals_with_generation();
         store.retain(&active);
-        (Some(svc), Some(store), tok_gen)
+        (Some(svc), Some(store), Some(sessions), tok_gen)
     } else {
-        (None, None, 0)
+        (None, None, None, 0)
     };
     let page = page_in(ictl_l10n::lang());
     let ctx = Arc::new(Ctx {
@@ -473,6 +503,7 @@ pub async fn run(
         mjpeg: Default::default(),
         tls,
         mcp: mcp_svc,
+        mcp_sessions,
         mcp_principals,
         mcp_pruned_gen: std::sync::atomic::AtomicU64::new(mcp_pruned_gen),
         mcp_prune_lock: Mutex::new(mcp_pruned_gen),
@@ -733,8 +764,11 @@ pub async fn serve_test_mcp(data_dir: &Path, socket: &Path, login_token: &str) -
     let entry =
         auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: login_token.to_owned(), created: 0 };
     let auth = auth::Auth::fixed(vec![entry], 8202);
-    let (mcp_svc, mcp_store) =
-        ictl_mcp::http_service_with_state(socket.to_owned(), Some(data_dir.join("mcp-devices.json")));
+    let (mcp_svc, mcp_store, mcp_sessions) = ictl_mcp::http_service_with_sessions(
+        socket.to_owned(),
+        Some(data_dir.join("mcp-devices.json")),
+        ictl_mcp::MAX_HTTP_SESSIONS,
+    );
     let (pruned_gen, active) = auth.active_principals_with_generation();
     mcp_store.retain(&active);
     let ctx = Arc::new(Ctx {
@@ -759,6 +793,7 @@ pub async fn serve_test_mcp(data_dir: &Path, socket: &Path, login_token: &str) -
         feeds: Mutex::default(),
         tls: None,
         mcp: Some(mcp_svc),
+        mcp_sessions: Some(mcp_sessions),
         mcp_principals: Some(mcp_store),
         mcp_pruned_gen: std::sync::atomic::AtomicU64::new(pruned_gen),
         mcp_prune_lock: Mutex::new(pruned_gen),

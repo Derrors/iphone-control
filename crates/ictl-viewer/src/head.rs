@@ -52,6 +52,8 @@ pub(super) struct Pass {
     /// Came in by the token of an active task, without a login: an agent, which may only work for its task
     /// ([`TASK_PATHS`])
     pub(super) agent: bool,
+    /// Active task ID returned by `protocol::task_check` when authenticated by a task token
+    pub(super) task_id: Option<String>,
 }
 
 /// What an agent may use with its task's token alone: the tools, and ending the task with a summary
@@ -112,6 +114,9 @@ pub(super) struct Head {
     pub(super) transfer_chunked_only: bool,
     /// `Accept-Encoding` takes gzip ([`accepts_gzip`])
     pub(super) gzip: bool,
+    /// True when the request includes a custom header (`X-Ictl-Lang`, `X-Ictl-Device`, or `X-Requested-With`) that
+    /// cross-origin browsers cannot attach without CORS preflight and top-level navigations never send.
+    pub(super) has_custom_header: bool,
 }
 
 impl Head {
@@ -161,6 +166,7 @@ impl Head {
             chunked: false,
             transfer_chunked_only: false,
             gzip: false,
+            has_custom_header: false,
         };
         let mut hosts = 0;
         // every `Accept-Encoding` line together: they make one list (RFC 9110 §5.3)
@@ -182,12 +188,21 @@ impl Head {
                 "content-length" if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) => return None,
                 "content-length" => h.content_length = Some(v.parse().ok()?),
                 "sec-fetch-site" => h.fetch_site = Some(v.to_ascii_lowercase()),
-                "x-ictl-lang" => h.lang = ictl_l10n::parse(v),
+                "x-ictl-lang" => {
+                    if !v.is_empty() {
+                        h.has_custom_header = true;
+                    }
+                    h.lang = ictl_l10n::parse(v);
+                }
                 "accept-encoding" => {
                     accept.push_str(v);
                     accept.push(',');
                 }
-                "x-ictl-device" if !v.is_empty() => h.device = Some(v.to_owned()),
+                "x-ictl-device" if !v.is_empty() => {
+                    h.has_custom_header = true;
+                    h.device = Some(v.to_owned());
+                }
+                "x-requested-with" if !v.is_empty() => h.has_custom_header = true,
                 "connection" => h.close |= v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")),
                 "transfer-encoding" => {
                     // a second Transfer-Encoding line adds codings to the first
@@ -274,4 +289,18 @@ pub(super) fn action_allowed(req: &Head, access: &lan::Access, port: u16, tls: b
 /// `Sec-Fetch-Site`. Requests without it (curl, older browsers) come from this machine anyway
 pub(super) fn fetch_site_ok(req: &Head) -> bool {
     req.fetch_site.as_deref().is_none_or(|s| matches!(s, "same-origin" | "none"))
+}
+
+/// Guards GET endpoints with device side effects (e.g. `GET /api/elements`, which unlocks a locked phone for
+/// `operate` tokens) against cross-site top-level navigation CSRF on `--lan --tls off` where browsers omit
+/// `Sec-Fetch-Site` on non-trustworthy plain-HTTP origins while still attaching `SameSite=Lax` cookies.
+///
+/// Allowed when:
+/// - No-auth test mode (`pass.who.is_none()`) or program auth (`Authorization: Bearer` / task token), which browsers
+///   cannot be made to send cross-origin;
+/// - Browser explicitly asserts `Sec-Fetch-Site: same-origin`; or
+/// - Caller sends a custom header (`X-Ictl-Lang`, `X-Ictl-Device`, or `X-Requested-With`), which the control page
+///   always attaches via `fetch()` and which top-level navigations / cross-origin simple requests cannot set.
+pub(super) fn side_effect_get_allowed(req: &Head, pass: &Pass) -> bool {
+    pass.who.is_none() || pass.program() || req.fetch_site.as_deref() == Some("same-origin") || req.has_custom_header
 }

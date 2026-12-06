@@ -400,20 +400,25 @@ async fn login_gate(
         ));
     }
     let mut v = match a.check(raw) {
-        Verdict::Ok(w) => return Ok(Pass { who: Some(w), agent: false }),
+        Verdict::Ok(w) => return Ok(Pass { who: Some(w), agent: false, task_id: None }),
         v => v,
     };
-    // an agent on another machine: its task's token instead of a login, only for that task (docs/task-control.md 7.6)
-    // (checked even after too many wrong tokens: a running task isn't cut off by someone sending wrong ones)
+    // an agent on another machine: its task's token instead of a login, only for that task (docs/task-control.md 7.6).
+    // Gate daemon `task_check` behind rate limiting so wrong task-token floods cannot brute-force or exhaust the
+    // daemon's control socket; wrong login tokens on `/login` use a separate counter so they never cut off a valid task.
     if super::TASK_PATHS.contains(&head.path.as_str())
         && let Some(t) = &head.task_token
     {
-        if protocol::task_check(&ctx.socket, t).await.is_ok() {
-            return Ok(Pass { who: None, agent: true });
-        }
-        // a wrong task token counts like a wrong login (once, when no login token was sent with it)
-        if v == Verdict::Missing {
-            v = a.failed();
+        if v == Verdict::Limited || a.task_token_limited() {
+            v = Verdict::Limited;
+        } else {
+            match protocol::task_check(&ctx.socket, t).await {
+                Ok(task_id) => return Ok(Pass { who: None, agent: true, task_id: Some(task_id) }),
+                Err(_) => {
+                    ctx.close_task_mcp_sessions(None, Some(t)).await;
+                    v = a.task_token_failed();
+                }
+            }
         }
     }
     let status = if v == Verdict::Limited { 429 } else { 401 };

@@ -400,7 +400,13 @@ impl Tasks {
     }
 
     fn by_token(&self, token: &str) -> Option<Arc<Task>> {
-        self.list().iter().find(|t| !t.token.is_empty() && t.token == token).cloned()
+        if token.is_empty() {
+            return None;
+        }
+        // Constant-time comparison across all stored tasks so neither prefix bytes nor task position leak via timing.
+        self.list().iter().fold(None, |found, t| {
+            if !t.token.is_empty() && constant_time_eq(&t.token, token) { Some(t.clone()) } else { found }
+        })
     }
 
     pub fn infos(&self) -> Vec<TaskInfo> {
@@ -753,6 +759,12 @@ impl Tasks {
             );
         }
     }
+}
+
+/// Constant-time string equality (scans every byte when lengths match, avoiding timing oracles on task tokens).
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| std::hint::black_box(acc | (x ^ y))) == 0
 }
 
 /// A control request that comes from inside the task: it carries a task's token, or one of `pids` (the

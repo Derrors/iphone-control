@@ -981,6 +981,29 @@ async fn a_handoff_exposes_errors_and_signing_prompt_while_staying_active_during
 }
 
 #[tokio::test]
+async fn non_handoff_ready_transition_preserves_attachment_generation_and_allows_queued_actions() {
+    let (d, dir) = test_daemon("non-handoff-ready-gen");
+    let mut g = d.inner.lock().await;
+    let ep = Endpoint { udid: "SIM-PHONE".into(), device_id: 7, link: Link::Usb, network_address: None };
+    g.conn.device = Some(Device::from_endpoint(&ep));
+    g.conn.connected = vec![ep];
+    g.conn.state = DeviceState::Preparing { last_error: None };
+
+    let received_gen = d.gate.generation();
+    let endpoint_before = d.endpoint_id();
+    d.set_state(&mut g, DeviceState::Ready);
+
+    assert_eq!(d.gate.generation(), received_gen, "non-handoff Ready does not replace the attachment");
+    assert_eq!(d.endpoint_id(), endpoint_before);
+    assert!(
+        d.check_attachment(&Request::Tap { x: 10., y: 20., count: 1 }, &g, received_gen, Some(&endpoint_before))
+            .is_ok(),
+        "actions queued on the same attachment before Preparing->Ready must stay admitted"
+    );
+    cleanup_test_daemon(&d, dir);
+}
+
+#[tokio::test]
 async fn sleeping_wifi_blocks_actions_and_streams_without_claiming_handoff() {
     let (d, dir) = test_daemon("wifi-sleep-guard");
     let mut g = d.inner.lock().await;

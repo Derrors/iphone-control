@@ -264,7 +264,7 @@ impl Daemon {
             }
         }
         next.set_wifi(&udid, on);
-        next.try_save(&self.cfg.state_file())?;
+        next.try_save_async(self.cfg.state_file()).await?;
         g.persisted = next;
         self.sync_discovery(g);
         if on && let Some(d) = self.discovery() {

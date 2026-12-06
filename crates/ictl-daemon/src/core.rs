@@ -1035,6 +1035,9 @@ impl Daemon {
                 // clearing it so actions queued during the handoff cannot run on the newly ready link.
                 self.gate.advance_attachment();
             }
+            // A non-handoff transition to `Ready` (e.g. `Preparing` / `WdaStarting` -> `Ready`) happens on the
+            // same attachment: `endpoint_id()` intentionally stays unchanged so queued actions remain valid, while
+            // `connected_at` still refreshes for `doctor`'s 10 s sustained-connectivity check.
             if ended_handoff || (s == DeviceState::Ready && s != g.conn.state) {
                 g.conn.connected_at = Instant::now();
             }

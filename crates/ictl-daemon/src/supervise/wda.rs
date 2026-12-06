@@ -209,14 +209,7 @@ impl Daemon {
     /// The background WDA launched on or attached to on `udid`, recorded for whoever controls the device next. The
     /// default instance also writes it where 0.3.2 looks (state.json), so a downgrade still ends it — only when the
     /// primary adopt record succeeds, keeping the two records consistent.
-    pub(crate) async fn record_adopt(
-        &self,
-        g: &mut Inner,
-        udid: &str,
-        pid: u64,
-        address: std::net::IpAddr,
-        proof: Proof,
-    ) {
+    async fn record_adopt(&self, g: &mut Inner, udid: &str, pid: u64, address: std::net::IpAddr, proof: Proof) {
         let Some(bundle) = g.persisted.wda_bundle.clone() else { return };
         let r = crate::adopt::Record {
             pid,

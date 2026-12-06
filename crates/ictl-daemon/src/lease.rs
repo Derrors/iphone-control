@@ -179,7 +179,7 @@ pub fn try_claim(dir: &Path, udid: &str, holder: Holder) -> io::Result<Claim> {
             Err(e) => return Err(e),
         }
     }
-    unreachable!("loop always returns on tries_left == 0")
+    Ok(Claim::Held(None))
 }
 
 /// Async variant of [`try_claim`] for Tokio / `LocalSet` callers: retries with `tokio::time::sleep` instead of
@@ -194,7 +194,7 @@ pub async fn try_claim_async(dir: &Path, udid: &str, holder: Holder) -> io::Resu
             Err(e) => return Err(e),
         }
     }
-    unreachable!("loop always returns on tries_left == 0")
+    Ok(Claim::Held(None))
 }
 
 /// Best-effort liveness probe via `kill(pid, 0)`: returns `true` when the PID exists (including `EPERM` when owned by

@@ -14,8 +14,11 @@
 //! the `mpjpeg` input and the decoder wait for more). The phone's repeated frames are dropped before ffmpeg, so on a
 //! screen that stopped changing the last change would wait, up to forever. During motion each incoming frame already
 //! pushes the previous one out; only once no newer frame arrives within [`KICK_DELAY`] is the last frame written
-//! `kicks` more times to flush it out (each copy encodes to about 100 bytes). `kicks` is measured when an encoder is
-//! picked: frames written minus frames out once the output has settled ([`Encoders::calibrate`]).
+//! `kicks` more times to flush it out (each copy encodes to about 100 bytes). Trade-off (see `docs/decisions.md` D21):
+//! skipping immediate kicks eliminates `kicks` duplicate JPEG decodes and H.264 encodes per frame during motion, at
+//! the cost of ~1 frame (29–40 ms at WDA's ~25–34 fps) of extra end-to-end motion latency because frame N waits for
+//! frame N+1 rather than an immediate duplicate copy to push it out of ffmpeg's pipeline. `kicks` is measured when an
+//! encoder is picked: frames written minus frames out once the output has settled ([`Encoders::calibrate`]).
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -54,7 +57,8 @@ const ENCODER_CACHE_SCHEMA: u32 = 1;
 const MAX_KICKS: usize = 4;
 /// Idle grace before sending duplicate `kicks` copies of the last MJPEG frame. WDA streams at ~25–34 fps (29–40 ms
 /// per frame), so waiting 50 ms skips all kick copies during continuous motion while flushing a newly still screen
-/// promptly.
+/// promptly — trading ~1 frame (29–40 ms) of extra end-to-end motion latency to eliminate `kicks` duplicate JPEG
+/// decodes and H.264 encodes per frame (`docs/decisions.md` D21).
 const KICK_DELAY: Duration = Duration::from_millis(50);
 /// Size of the test frame (any size the real frames could have; small enough to be quick)
 const SAMPLE: (u32, u32) = (480, 1040);
@@ -1058,7 +1062,8 @@ type MjpegWriterHandle = (watch::Sender<Option<Arc<Vec<u8>>>>, Arc<AtomicUsize>)
 
 /// Spawns the MJPEG stdin writer task. Writes each incoming frame once immediately, then delays duplicate
 /// `kicks` copies until `kick_delay` elapses without a newer frame so active motion avoids redundant JPEG decode
-/// and H.264 encode work while still flushing the final frame when the screen becomes still.
+/// and H.264 encode work (at the cost of ~1 frame of motion latency; see `docs/decisions.md` D21) while still
+/// flushing the final frame when the screen becomes still.
 fn spawn_mjpeg_writer<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
     mut stdin: W,
     kicks: usize,

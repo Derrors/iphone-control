@@ -487,13 +487,21 @@ async fn run_shared_transcoder<R, W>(
 
 /// Outcome of replaying a buffered GOP snapshot to a subscriber.
 enum ReplayOutcome {
-    Done,
+    /// Emitted config (if newer) and replayed all buffered GOP frames.
+    Replayed,
+    /// No GOP frames were replayed (config was missing/malformed or the snapshot held no valid GOP).
+    NoFrames,
+    /// Subscriber fell behind or exceeded the replay deadline before finishing all frames.
     FellBehind,
+    /// Output writer or ack channel closed.
     Closed,
 }
 
 /// Emits the snapshot's decoder config when newer than `sent_config_gen`, then replays all frames in
 /// `snap.frames` paced by `out_tx` capacity, client acks, and a bounded deadline.
+///
+/// Returns [`ReplayOutcome::NoFrames`] without replaying any frames when the snapshot has no valid decoder config
+/// (including malformed `avcc` that fails [`config_message`]) or has no valid buffered GOP.
 async fn replay_gop(
     snap: &GopSnapshot,
     ack_id: &str,
@@ -502,10 +510,13 @@ async fn replay_gop(
     flow: &mut Flow,
     sent_config_gen: &mut u64,
 ) -> ReplayOutcome {
-    if let Some(cfg) = &snap.config
-        && cfg.generation != *sent_config_gen
-        && let Some(m) = config_message(&cfg.avcc, cfg.size, cfg.label, ack_id)
-    {
+    let Some(cfg) = &snap.config else {
+        return ReplayOutcome::NoFrames;
+    };
+    if cfg.generation != *sent_config_gen {
+        let Some(m) = config_message(&cfg.avcc, cfg.size, cfg.label, ack_id) else {
+            return ReplayOutcome::NoFrames;
+        };
         flow.sent(m.len(), Instant::now());
         if out_tx.send(m).await.is_err() {
             return ReplayOutcome::Closed;
@@ -513,7 +524,7 @@ async fn replay_gop(
         *sent_config_gen = cfg.generation;
     }
     if !snap.valid || snap.frames.is_empty() {
-        return ReplayOutcome::Done;
+        return ReplayOutcome::NoFrames;
     }
     let replay_deadline = Instant::now() + Duration::from_secs(2);
     for (key, data) in &snap.frames {
@@ -553,7 +564,7 @@ async fn replay_gop(
             }
         }
     }
-    ReplayOutcome::Done
+    ReplayOutcome::Replayed
 }
 
 /// Streams a shared HEVC-to-H.264 subscription (`sub`) to one viewer page (`client`) with independent congestion
@@ -577,15 +588,14 @@ pub async fn serve_subscriber(
     let mut lagged = false;
     let mut wake_on_catchup = false;
     // Keyframe sequence of the last GOP attempted during lag catchup; avoids re-replaying the same GOP in a loop if
-    // a slow subscriber keeps falling behind during replay.
+    // a slow subscriber keeps falling behind during replay, and resets once a live frame is successfully sent.
     let mut attempted_catchup_key_seq: Option<u64> = None;
 
     if snap.config.is_some() {
-        let has_gop = snap.valid && !snap.frames.is_empty();
         match replay_gop(&snap, &ack_guard.id, &out_tx, &mut acked, &mut flow, &mut sent_config_gen).await {
             ReplayOutcome::Closed => return,
-            ReplayOutcome::Done if has_gop => need_key = false,
-            ReplayOutcome::Done => {}
+            ReplayOutcome::Replayed => need_key = false,
+            ReplayOutcome::NoFrames => {}
             ReplayOutcome::FellBehind => {
                 need_key = true;
                 lagged = true;
@@ -636,15 +646,20 @@ pub async fn serve_subscriber(
                                 }
                                 // If the encoder changed config while this tab was lagged, emit the latest config first.
                                 let latest_cfg = shared.gop.lock().unwrap_or_else(|p| p.into_inner()).config.clone();
-                                if let Some(cfg) = latest_cfg
-                                    && cfg.generation != sent_config_gen
-                                    && let Some(m) = config_message(&cfg.avcc, cfg.size, cfg.label, &ack_guard.id)
-                                {
-                                    flow.sent(m.len(), Instant::now());
-                                    if out_tx.send(m).await.is_err() {
-                                        return;
+                                if let Some(cfg) = latest_cfg {
+                                    if cfg.generation != sent_config_gen {
+                                        let Some(m) = config_message(&cfg.avcc, cfg.size, cfg.label, &ack_guard.id)
+                                        else {
+                                            continue;
+                                        };
+                                        flow.sent(m.len(), Instant::now());
+                                        if out_tx.send(m).await.is_err() {
+                                            return;
+                                        }
+                                        sent_config_gen = cfg.generation;
                                     }
-                                    sent_config_gen = cfg.generation;
+                                } else if sent_config_gen == 0 {
+                                    continue;
                                 }
                                 need_key = false;
                                 lagged = false;
@@ -659,7 +674,10 @@ pub async fn serve_subscriber(
                             let m = message(if key { 1 } else { 2 }, &data);
                             let len = m.len();
                             match out_tx.try_send(m) {
-                                Ok(()) => flow.sent(len, now),
+                                Ok(()) => {
+                                    flow.sent(len, now);
+                                    attempted_catchup_key_seq = None;
+                                }
                                 Err(mpsc::error::TrySendError::Full(_)) => {
                                     need_key = true;
                                     lagged = true;
@@ -700,8 +718,11 @@ pub async fn serve_subscriber(
                     && gop.bytes <= MAX_CATCHUP_GOP_BYTES
                     && gop.key_seq != 0
                     && attempted_catchup_key_seq != Some(gop.key_seq);
-                // Subscribe under the GOP lock before replacing `rx` so `snap.seq` and `new_rx` have zero gap
-                // and `receiver_count()` never dips transiently to zero.
+                // Two-half race defense against the producer (`record_frame` under GOP lock, then `tx.send`):
+                // 1. Subscribing under the GOP lock before replacing `rx` eliminates the "subscribed after send" gap
+                //    (and keeps `receiver_count()` from dipping transiently to zero).
+                // 2. Setting `last_seq = snap.seq` below deduplicates the symmetric "subscribed before send" overlap
+                //    where a frame already included in `snap` is broadcast to `new_rx` afterwards.
                 can_replay.then(|| (shared.tx.subscribe(), gop.snapshot()))
             } else {
                 None
@@ -712,12 +733,17 @@ pub async fn serve_subscriber(
                 last_seq = snap.seq;
                 match replay_gop(&snap, &ack_guard.id, &out_tx, &mut acked, &mut flow, &mut sent_config_gen).await {
                     ReplayOutcome::Closed => return,
-                    ReplayOutcome::Done => {
+                    ReplayOutcome::Replayed => {
                         need_key = false;
                         lagged = false;
                         wake_on_catchup = false;
-                        if !shared.alive.load(Ordering::Acquire) {
-                            return;
+                    }
+                    ReplayOutcome::NoFrames => {
+                        need_key = true;
+                        lagged = false;
+                        if wake_on_catchup && shared.tx.receiver_count() <= 1 {
+                            wake_on_catchup = false;
+                            shared.wake_key.notify_one();
                         }
                     }
                     ReplayOutcome::FellBehind => {
@@ -725,6 +751,9 @@ pub async fn serve_subscriber(
                         lagged = true;
                         wake_on_catchup = true;
                     }
+                }
+                if !shared.alive.load(Ordering::Acquire) {
+                    return;
                 }
             } else {
                 lagged = false;
@@ -1088,6 +1117,315 @@ mod tests {
 
         shared.alive.store(false, Ordering::Release);
         let _ = tx.send((last_sent_seq + 1, HubEvent::Ended));
+        tokio::time::timeout(Duration::from_secs(2), serve_task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn serve_subscriber_skips_gop_replay_when_config_cannot_be_built() {
+        let (shared, tx) = make_test_shared();
+        // Truncated AVCC (< 4 bytes) causes `config_message` to return `None`; neither initial subscribe nor catchup
+        // may emit H.264 frames before a valid decoder config has been sent.
+        {
+            let mut g = shared.gop.lock().unwrap();
+            g.record_config(vec![1, 0x42], (430, 932), "x264");
+            g.record_frame(true, vec![0xaa, 0xbb]);
+            g.record_frame(false, vec![0xcc]);
+        }
+        let _sibling_rx = tx.subscribe();
+        let rx = tx.subscribe();
+        let snap = shared.gop.lock().unwrap().snapshot();
+        let sub = HevcSubscription { shared: shared.clone(), rx, snap };
+        let acks = Arc::new(Acks::default());
+        let (mut client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let serve_task = tokio::spawn(serve_subscriber(sub, acks, server_side));
+
+        // Initial subscribe must send zero frames and keep `need_key = true` (subsequent delta is also ignored).
+        let (seq_d, d) = shared.gop.lock().unwrap().record_frame(false, vec![0xdd]);
+        let _ = tx.send((seq_d, HubEvent::Frame { key: false, data: d }));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), read_msg(&mut client_side)).await.is_err(),
+            "must not replay or forward frames when initial config_message returns None"
+        );
+
+        // Once a valid config + keyframe arrive, the subscriber syncs cleanly.
+        let (seq_cfg, cfg) = shared.gop.lock().unwrap().record_config(vec![1, 0x42, 0x00, 0x1e], (430, 932), "x264");
+        let _ = tx.send((seq_cfg, HubEvent::Config(cfg)));
+        let (seq_k, k) = shared.gop.lock().unwrap().record_frame(true, vec![0x11, 0x22]);
+        let _ = tx.send((seq_k, HubEvent::Frame { key: true, data: k }));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap().0,
+            0
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap(),
+            (1, vec![0x11, 0x22])
+        );
+
+        // Catchup path: replace config with a malformed AVCC + GOP, then overflow the broadcast ring so catchup runs.
+        {
+            let mut g = shared.gop.lock().unwrap();
+            let (s_bad, bad_cfg) = g.record_config(vec![1, 0x64], (430, 932), "x264");
+            let _ = tx.send((s_bad, HubEvent::Config(bad_cfg)));
+            let (s_k2, k2) = g.record_frame(true, vec![0xee]);
+            let _ = tx.send((s_k2, HubEvent::Frame { key: true, data: k2 }));
+            for _ in 0..(HUB_BROADCAST + 2) {
+                let (s_f, f) = g.record_frame(false, vec![0xff]);
+                let _ = tx.send((s_f, HubEvent::Frame { key: false, data: f }));
+            }
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(350), read_msg(&mut client_side)).await.is_err(),
+            "catchup must not replay GOP frames when updated config_message returns None"
+        );
+
+        // Subsequent valid config + keyframe restores delivery.
+        let (seq_ok, ok_cfg) = shared.gop.lock().unwrap().record_config(vec![1, 0x64, 0x00, 0x28], (430, 932), "x264");
+        let _ = tx.send((seq_ok, HubEvent::Config(ok_cfg)));
+        let (seq_k3, k3) = shared.gop.lock().unwrap().record_frame(true, vec![0x77, 0x88]);
+        let _ = tx.send((seq_k3, HubEvent::Frame { key: true, data: k3 }));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap().0,
+            0
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap(),
+            (1, vec![0x77, 0x88])
+        );
+
+        shared.alive.store(false, Ordering::Release);
+        let _ = tx.send((seq_k3 + 1, HubEvent::Ended));
+        tokio::time::timeout(Duration::from_secs(2), serve_task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn serve_subscriber_exits_when_hub_dies_during_catchup_fell_behind() {
+        let (shared, tx) = make_test_shared();
+        {
+            let mut g = shared.gop.lock().unwrap();
+            g.record_config(vec![1, 0x42, 0x00, 0x1e], (430, 932), "x264");
+            g.record_frame(true, vec![0x10; 4]);
+        }
+        let rx = tx.subscribe();
+        let snap = shared.gop.lock().unwrap().snapshot();
+        let sub = HevcSubscription { shared: shared.clone(), rx, snap };
+        let acks = Arc::new(Acks::default());
+        let (mut client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let serve_task = tokio::spawn(serve_subscriber(sub, acks.clone(), server_side));
+
+        let (kind, cfg_payload) =
+            tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
+        assert_eq!(kind, 0);
+        let stream_id =
+            serde_json::from_slice::<serde_json::Value>(&cfg_payload).unwrap()["stream"].as_str().unwrap().to_owned();
+        let key_msg = tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
+        assert_eq!(key_msg, (1, vec![0x10; 4]));
+
+        // Establish a slow ack rate (~200 B/s), then send one unacked 1 KiB delta so `flow.behind` stays true while
+        // `rx` lags. Acking 1 KiB later raises the measured rate only to ~30 KB/s (allowance ~18 KiB), so replaying a
+        // 32 KiB keyframe immediately trips `flow.behind` on frame 2 -> `ReplayOutcome::FellBehind` in < 1 ms.
+        let initial_bytes = (5 + cfg_payload.len() + 5 + 4) as u64;
+        assert!(acks.report(&stream_id, initial_bytes - 5));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(acks.report(&stream_id, initial_bytes));
+
+        let (seq_hold, hold) = shared.gop.lock().unwrap().record_frame(false, vec![0x44; 1024]);
+        let _ = tx.send((seq_hold, HubEvent::Frame { key: false, data: hold }));
+        let hold_msg = tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
+        assert_eq!(hold_msg.0, 2);
+
+        // Overflow `rx` while `alive == true` with a GOP (< MAX_CATCHUP_GOP_BYTES) whose 32 KiB keyframe immediately
+        // trips `flow.behind` mid-replay once catchup starts.
+        {
+            let mut g = shared.gop.lock().unwrap();
+            let (seq_k, k) = g.record_frame(true, vec![0xaa; 32 * 1024]);
+            let _ = tx.send((seq_k, HubEvent::Frame { key: true, data: k }));
+            for _ in 0..4 {
+                let (seq_d, d) = g.record_frame(false, vec![0xbb; 32 * 1024]);
+                let _ = tx.send((seq_d, HubEvent::Frame { key: false, data: d }));
+            }
+            for _ in 0..(HUB_BROADCAST + 2) {
+                let (seq_t, t) = g.record_frame(false, vec![0x33; 4]);
+                let _ = tx.send((seq_t, HubEvent::Frame { key: false, data: t }));
+            }
+        }
+        // Let `serve_subscriber` consume `RecvError::Lagged` while `alive` is still true.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Simulate hub death whose `Ended` broadcast happened just before `shared.tx.subscribe()` on catchup:
+        // `alive` flips false and no further event will ever arrive on `new_rx`.
+        shared.alive.store(false, Ordering::Release);
+
+        // Unblock catchup via ack: `replay_gop` returns `FellBehind` well before the 2 s deadline, and the post-match
+        // `alive` check must exit `serve_subscriber` promptly while `client_side` and `tx` are still open.
+        assert!(acks.report(&stream_id, initial_bytes + (5 + hold_msg.1.len()) as u64));
+        tokio::time::timeout(Duration::from_secs(1), serve_task)
+            .await
+            .expect("subscriber must exit on FellBehind when hub is no longer alive")
+            .unwrap();
+        drop((client_side, tx));
+    }
+
+    #[tokio::test]
+    async fn serve_subscriber_allows_second_catchup_on_same_gop_after_live_frame_delivery() {
+        let (shared, tx) = make_test_shared();
+        {
+            let mut g = shared.gop.lock().unwrap();
+            g.record_config(vec![1, 0x42, 0x00, 0x1e], (430, 932), "x264");
+            g.record_frame(true, vec![0x01; 4]);
+        }
+        let _sibling_rx = tx.subscribe();
+        let rx = tx.subscribe();
+        let snap = shared.gop.lock().unwrap().snapshot();
+        let sub = HevcSubscription { shared: shared.clone(), rx, snap };
+        let acks = Arc::new(Acks::default());
+        let (mut client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let serve_task = tokio::spawn(serve_subscriber(sub, acks.clone(), server_side));
+
+        let (kind, cfg_payload) =
+            tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
+        assert_eq!(kind, 0);
+        let stream_id =
+            serde_json::from_slice::<serde_json::Value>(&cfg_payload).unwrap()["stream"].as_str().unwrap().to_owned();
+        let init_key = tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
+        assert_eq!(init_key, (1, vec![0x01; 4]));
+        let mut total_read = (5 + cfg_payload.len() + 5 + init_key.1.len()) as u64;
+
+        let wake_wait = shared.wake_key.notified();
+        tokio::pin!(wake_wait);
+
+        // First lag on GOP `seq_k`: overflow `rx` with tiny deltas so catchup #1 replays `seq_k` + 130 deltas.
+        {
+            let mut g = shared.gop.lock().unwrap();
+            let (seq_k, k) = g.record_frame(true, vec![0xaa; 4]);
+            let _ = tx.send((seq_k, HubEvent::Frame { key: true, data: k }));
+            for _ in 0..(HUB_BROADCAST + 2) {
+                let (seq_d, d) = g.record_frame(false, vec![0x11; 4]);
+                let _ = tx.send((seq_d, HubEvent::Frame { key: false, data: d }));
+            }
+        }
+        let mut saw_first_key = false;
+        let mut first_deltas = 0usize;
+        while first_deltas < HUB_BROADCAST + 2 {
+            let (k, payload) =
+                tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
+            total_read += (5 + payload.len()) as u64;
+            match k {
+                1 if payload == [0xaa; 4] => saw_first_key = true,
+                2 if saw_first_key && payload == [0x11; 4] => first_deltas += 1,
+                _ => {}
+            }
+        }
+        assert!(saw_first_key);
+
+        // Deliver a live delta on the same GOP; successful live `try_send` must clear `attempted_catchup_key_seq`.
+        let (seq_live, live) = shared.gop.lock().unwrap().record_frame(false, vec![0x22; 4]);
+        let _ = tx.send((seq_live, HubEvent::Frame { key: false, data: live }));
+        let live_msg = tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
+        assert_eq!(live_msg, (2, vec![0x22; 4]));
+        total_read += (5 + live_msg.1.len()) as u64;
+
+        // Trigger a second lag on the exact same GOP (`seq_k` unchanged) via `flow.behind`:
+        // measure a low initial rate (~200 B/s), leave a 4 KiB live delta unacked, then send one more delta.
+        assert!(acks.report(&stream_id, total_read - 5));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(acks.report(&stream_id, total_read));
+
+        let (seq_big, big) = shared.gop.lock().unwrap().record_frame(false, vec![0x33; 4096]);
+        let _ = tx.send((seq_big, HubEvent::Frame { key: false, data: big }));
+        let big_msg = tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
+        assert_eq!(big_msg.0, 2);
+        total_read += (5 + big_msg.1.len()) as u64;
+
+        let (seq_drop, drop_frame) = shared.gop.lock().unwrap().record_frame(false, vec![0x44; 4]);
+        let _ = tx.send((seq_drop, HubEvent::Frame { key: false, data: drop_frame }));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Acking the 4 KiB delta clears `flow.behind` (and raises the measured rate well above the ~5.5 KiB GOP);
+        // catchup #2 must replay the same `seq_k` GOP again up to `[0x44; 4]` without waking ffmpeg.
+        assert!(acks.report(&stream_id, total_read));
+        let mut saw_second_key = false;
+        let mut saw_trailing_delta = false;
+        while !saw_trailing_delta {
+            let (k, payload) =
+                tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
+            match k {
+                1 if payload == [0xaa; 4] => saw_second_key = true,
+                2 if saw_second_key && payload == [0x44; 4] => saw_trailing_delta = true,
+                _ => {}
+            }
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), wake_wait).await.is_err(),
+            "second catchup on same GOP must replay instead of waking ffmpeg"
+        );
+
+        shared.alive.store(false, Ordering::Release);
+        let _ = tx.send((seq_drop + 1, HubEvent::Ended));
+        tokio::time::timeout(Duration::from_secs(2), serve_task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn serve_subscriber_catchup_deduplicates_frames_already_in_gop_snapshot() {
+        let (shared, tx) = make_test_shared();
+        {
+            let mut g = shared.gop.lock().unwrap();
+            g.record_config(vec![1, 0x42, 0x00, 0x1e], (430, 932), "x264");
+            g.record_frame(true, vec![0x01; 4]);
+        }
+        let _sibling_rx = tx.subscribe();
+        let rx = tx.subscribe();
+        let snap = shared.gop.lock().unwrap().snapshot();
+        let sub = HevcSubscription { shared: shared.clone(), rx, snap };
+        let acks = Arc::new(Acks::default());
+        let (mut client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let serve_task = tokio::spawn(serve_subscriber(sub, acks, server_side));
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap().0,
+            0
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap(),
+            (1, vec![0x01; 4])
+        );
+
+        // Hold the GOP lock across overflowing `rx` and recording the trailing frame `seq_overlap` so catchup
+        // deterministically snapshots `seq_overlap` BEFORE the producer broadcasts it on `tx`.
+        let (seq_overlap, overlap) = {
+            let mut g = shared.gop.lock().unwrap();
+            let (seq_k, k) = g.record_frame(true, vec![0xaa; 4]);
+            let _ = tx.send((seq_k, HubEvent::Frame { key: true, data: k }));
+            for _ in 0..(HUB_BROADCAST + 2) {
+                let (seq_d, d) = g.record_frame(false, vec![0x11; 4]);
+                let _ = tx.send((seq_d, HubEvent::Frame { key: false, data: d }));
+            }
+            g.record_frame(false, vec![0xbb; 4])
+        };
+
+        // Wait until catchup replays the GOP through `seq_overlap` (`[0xbb; 4]`).
+        let mut saw_key = false;
+        let mut saw_overlap = false;
+        while !saw_overlap {
+            let (k, payload) =
+                tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
+            match k {
+                1 if payload == [0xaa; 4] => saw_key = true,
+                2 if saw_key && payload == [0xbb; 4] => saw_overlap = true,
+                _ => {}
+            }
+        }
+
+        // Now broadcast `seq_overlap` (already replayed via `snap`) followed by a fresh delta `[0xcc; 4]`.
+        // `last_seq = snap.seq` must drop the duplicate `seq_overlap` so `[0xcc; 4]` is the very next frame delivered.
+        let _ = tx.send((seq_overlap, HubEvent::Frame { key: false, data: overlap }));
+        let (seq_next, next) = shared.gop.lock().unwrap().record_frame(false, vec![0xcc; 4]);
+        let _ = tx.send((seq_next, HubEvent::Frame { key: false, data: next }));
+
+        let msg = tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
+        assert_eq!(msg, (2, vec![0xcc; 4]), "frame already replayed in catchup snapshot must not be delivered twice");
+
+        shared.alive.store(false, Ordering::Release);
+        let _ = tx.send((seq_next + 1, HubEvent::Ended));
         tokio::time::timeout(Duration::from_secs(2), serve_task).await.unwrap().unwrap();
     }
 

@@ -444,6 +444,89 @@ fn all_request_variants_keep_stable_wire_op_names() {
 }
 
 #[test]
+fn all_data_variants_round_trip_and_never_fall_into_unknown() {
+    // Exhaustive match with no `_` wildcard forces any newly added `Data` variant to be added here, which in turn
+    // catches forgetting to update the known-tag list inside `Data::deserialize`.
+    fn expected_tag(d: &Data) -> &'static str {
+        match d {
+            Data::Status(_) => "status",
+            Data::Devices { .. } => "devices",
+            Data::Elements { .. } => "elements",
+            Data::ScrollCollection { .. } => "scroll_collection",
+            Data::Apps { .. } => "apps",
+            Data::Alert { .. } => "alert",
+            Data::Busy => "busy",
+            Data::Unknown(_) => panic!("golden cases must not include Data::Unknown"),
+        }
+    }
+
+    let cases: Vec<Data> = vec![
+        Data::Status(StatusData {
+            wda_ready: true,
+            locked: Some(false),
+            possibly_locked: false,
+            foreground: Some("com.apple.Preferences".into()),
+            width: Some(430.0),
+            height: Some(932.0),
+            native: true,
+        }),
+        Data::Devices {
+            devices: vec![ListedDevice { udid: "u1".into(), name: "iPhone".into(), links: vec!["usb".into()] }],
+        },
+        Data::Elements {
+            elements: vec![ElementData {
+                kind: "Button".into(),
+                label: "OK".into(),
+                x: 10.0,
+                y: 20.0,
+                width: 80.0,
+                height: 44.0,
+            }],
+            matched_count: Some(1),
+            truncated: Some(false),
+            incomplete: Some(false),
+            incomplete_reason: None,
+        },
+        Data::ScrollCollection {
+            stop_reason: ScrollStop::Found,
+            scrolls: 2,
+            rows: vec![ScrollRow {
+                kind: "StaticText".into(),
+                label: "Row".into(),
+                name: "row-1".into(),
+                value: "1".into(),
+            }],
+            matched: Some(Box::new(ScrollMatch {
+                element: ElementData {
+                    kind: "Button".into(),
+                    label: "Target".into(),
+                    x: 10.0,
+                    y: 20.0,
+                    width: 50.0,
+                    height: 30.0,
+                },
+                point: (35.0, 35.0),
+            })),
+        },
+        Data::Apps { apps: vec![AppData { name: "Settings".into(), bundle_id: "com.apple.Preferences".into() }] },
+        Data::Alert { text: Some("Allow?".into()) },
+        Data::Busy,
+    ];
+
+    let mut tags = std::collections::HashSet::new();
+    for case in &cases {
+        let want_tag = expected_tag(case);
+        assert!(tags.insert(want_tag), "duplicate Data case for type={want_tag}");
+        let val = serde_json::to_value(case).unwrap();
+        assert_eq!(val["type"].as_str(), Some(want_tag), "unexpected type wire tag for {case:?}: {val}");
+        let roundtrip: Data = serde_json::from_value(val).unwrap();
+        assert!(!matches!(roundtrip, Data::Unknown(_)), "known Data variant {want_tag} fell into Data::Unknown");
+        assert_eq!(&roundtrip, case, "round-trip mismatch for Data type={want_tag}");
+    }
+    assert_eq!(tags.len(), 7, "update golden test list whenever Data variants change");
+}
+
+#[test]
 fn protocol_enums_and_data_tolerate_unknown_future_variants() {
     // Unknown Delivery degrades fail-safely to Delivery::Unknown.
     assert_eq!(serde_json::from_str::<Delivery>(r#""queued_later""#).unwrap(), Delivery::Unknown);

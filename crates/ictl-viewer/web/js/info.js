@@ -86,6 +86,7 @@ function stageNote() {
     case 'NeedsAutomationPin': return esc(tr('设备重启后首次启用 UI 自动化，请在设备上输入锁屏密码。'));
     case 'ClaimedElsewhere': return esc(d.state_text || (d.claimed_by ? `${name} ${tr('正由别的实例控制')}（${d.claimed_by}）` : tr('这台设备正由别的实例控制。')));
     case 'NeedsSelection': return esc(d.state_text || tr('这台主机有命名实例，请从上方设备列表选定一台未占用的设备。'));
+    case 'Unknown': return esc(d.state_text || tr('未知状态（请升级客户端）'));
     default: return esc(tr('没有收到设备画面，3 秒后自动重试。'));
   }
 }

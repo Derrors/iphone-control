@@ -697,11 +697,12 @@ mod tests {
             cmd.env(k, v);
         }
         let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{test_name} failed with envs={envs:?}:\nstdout: {stdout}\nstderr: {stderr}");
         assert!(
-            out.status.success(),
-            "{test_name} failed with envs={envs:?}:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+            stdout.contains("running 1 test") && stdout.contains("1 passed; 0 failed"),
+            "{test_name} did not run exactly 1 passing test with envs={envs:?}:\nstdout: {stdout}\nstderr: {stderr}"
         );
     }
 

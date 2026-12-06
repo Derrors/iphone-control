@@ -17,7 +17,7 @@
 | omnisette（Impactor 3rdparty） | anisette 数据 | **MPL-2.0**（目录内 LICENSE；早期文档误写为 MIT，读源码后更正） | vendor 到 `vendor/omnisette`，`src/lib.rs` 加了 v3 服务地址的 getter/setter，`src/remote_anisette_v3.rs` 增加 15s 连接 / 30s 请求超时并消除服务端异常与断连时的 `panic!`/`.unwrap()` 和 WebSocket 死循环（#224），新增 `src/state_file.rs` 为多实例提供带锁原子读写与来源校验（改动处均有 `// iphone-control:` 注释，保持 MPL-2.0）；Cargo.toml 把本地 anisette 改成可选 feature `local-anisette`，本项目不启用，所以不编译没有许可证声明的 `android-loader`/`sysv64` 和 AGPL-3.0 的 `remove-async-await` | 同 plume_core |
 | plume_utils（Impactor） | Bundle、Signer | MIT（Impactor 根 LICENSE） | **未 vendor**：`ictl-sign/src/bundle.rs` 改写自它的 `bundle.rs`，签名流程在 `ictl-sign/src/lib.rs` 重写 | 文件头注明来源和版权 |
 | apple-codesign 0.29.0 | 代码签名 | **MPL-2.0** | vendor 到 `vendor/apple-codesign`（Impactor 打过 0o755 权限补丁的副本；去掉了上游的 tests/、docs/、src/testdata/；升级 `zip`/`dialoguer`/`rsa 0.10.0` 并关闭 `object` 的默认 `compression` 特性以消除安全告警），经 `[patch.crates-io]` 替换 | 以 MPL-2.0 随仓库提供源码 |
-| rmcp 3.12.0 | MCP SDK | Apache-2.0（部分历史代码 MIT） | crates.io 依赖 | 保留 NOTICE/版权声明 |
+| rmcp 3.12.1 | MCP SDK | Apache-2.0（部分历史代码 MIT） | crates.io 依赖 | 保留 NOTICE/版权声明 |
 | tokio、reqwest、quick-xml、image、clap、serde 等 | 通用 | MIT / Apache-2.0 | crates.io 依赖 | 保留声明：`THIRD_PARTY_LICENSES.html` 由 cargo-about 按 Cargo.lock 生成，含许可证全文，放在每个发布的压缩包里（.deb 里在 `/usr/share/doc/iphone-control/`），和 `LICENSE`、`THIRD_PARTY.md` 一起 |
 | WebDriverAgent（Appium） | 手机端代理 | BSD-3-Clause（Facebook 原始） | 第一次签名前在用户的机器上下载 Appium 官方的未签名真机包（v16.15.3，校验 sha256）打成 IPA，项目本身不分发；计划改为本项目 macOS CI 编译 | 不分发时没有义务；改为自己编译并分发时要保留 BSD 声明 |
 | usbmuxd | USB 守护进程 | **GPL-3.0**（以其 README 为准；GitHub 显示 GPL-2.0 有误） | 系统包（Linux 上用发行版的包，.deb 只声明依赖；macOS 自带），独立进程，不链接 | 不随项目分发，没有额外义务（以前的 Docker 镜像里带着它，要提供对应源码） |

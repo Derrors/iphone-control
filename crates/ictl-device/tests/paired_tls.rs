@@ -329,3 +329,159 @@ async fn wifi_tunnel_requests_the_ipv6_minimum_and_clamps_the_peer_reply() {
         }
     );
 }
+
+#[derive(Debug)]
+struct OutboundWireTap<S> {
+    inner: S,
+    sent: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for OutboundWireTap<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for OutboundWireTap<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match std::pin::Pin::new(&mut self.inner).poll_write(cx, buf) {
+            std::task::Poll::Ready(Ok(n)) => {
+                self.sent.lock().unwrap().extend_from_slice(&buf[..n]);
+                std::task::Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+fn tls_app_data_plaintext_lengths(wire: &[u8], total_plaintext: usize) -> Vec<usize> {
+    let mut pos = 0;
+    let mut rec_lens = Vec::new();
+    while pos < wire.len() {
+        assert!(pos + 5 <= wire.len(), "truncated TLS record header");
+        let content_type = wire[pos];
+        let rec_len = u16::from_be_bytes([wire[pos + 3], wire[pos + 4]]) as usize;
+        assert!(pos + 5 + rec_len <= wire.len(), "truncated TLS record body");
+        if content_type == 0x17 {
+            rec_lens.push(rec_len);
+        }
+        pos += 5 + rec_len;
+    }
+    assert!(!rec_lens.is_empty(), "expected at least one TLS application-data record");
+    let total_cipher: usize = rec_lens.iter().sum();
+    let total_overhead = total_cipher.checked_sub(total_plaintext).expect("ciphertext must exceed plaintext");
+    assert_eq!(total_overhead % rec_lens.len(), 0, "AEAD record overhead must be uniform: {rec_lens:?}");
+    let per_rec = total_overhead / rec_lens.len();
+    assert!(matches!(per_rec, 16 | 17 | 24), "unexpected AEAD per-record overhead {per_rec}");
+    rec_lens.into_iter().map(|n| n - per_rec).collect()
+}
+
+/// Regression guard (case 324): iOS `CoreDeviceProxy` drains its lockdown TLS socket with an 8192-byte
+/// buffer per readiness event without draining residual plaintext left in the TLS buffer, so any outbound
+/// TLS application record larger than 8192 bytes plaintext stalls the tunnel. Verify through a real paired
+/// TLS loopback (TLS 1.2 and TLS 1.3, both `CoreDeviceProxy::new` and `CoreDeviceProxy::with_mtu`) that
+/// `idevice` caps every outbound TLS record to <= 8192 bytes plaintext.
+#[tokio::test]
+async fn core_device_proxy_caps_outbound_tls_records_to_8192_bytes() {
+    use idevice::core_device_proxy::CoreDeviceProxy;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let device = KeyPair::generate().unwrap();
+    let record = pairing(cert(&device, 1));
+    let payload_big: Vec<u8> = (0..25_476).map(|i| (i % 251) as u8).collect();
+    let payload_exact: Vec<u8> = (0..8_192).map(|i| ((i * 3) % 251) as u8).collect();
+
+    for (version, mtu) in [(&TLS12, None), (&TLS13, None), (&TLS12, Some(16000u16)), (&TLS13, Some(16000u16))] {
+        let accept = acceptor(version, cert(&device, 2), &device);
+        let (phone, peer) = tokio::io::duplex(256 * 1024);
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tapped = OutboundWireTap { inner: phone, sent: Arc::clone(&sent) };
+        let mut socket = Idevice::new(Box::new(tapped), "test");
+        if mtu.is_none() {
+            socket.require_network_tls(NetworkSession::default());
+        }
+
+        let expected_big = payload_big.clone();
+        let expected_exact = payload_exact.clone();
+        let ((), ()) = tokio::join!(
+            async {
+                socket.start_session(&record, false).await.unwrap();
+                let mut proxy = match mtu {
+                    Some(m) => CoreDeviceProxy::with_mtu(socket, m).await.unwrap(),
+                    None => CoreDeviceProxy::new(socket).await.unwrap(),
+                };
+                // 1) Large burst via CoreDeviceProxy::send (mirrors batched jktcp outbox flush).
+                sent.lock().unwrap().clear();
+                proxy.send(&payload_big).await.unwrap();
+                let send_plain = tls_app_data_plaintext_lengths(&sent.lock().unwrap(), payload_big.len());
+                assert_eq!(send_plain, vec![8192, 8192, 8192, 900], "CoreDeviceProxy::send ({version:?}, mtu={mtu:?})");
+
+                // 2) Large burst + exact 8192-byte packet via the inner tunnel stream handed to jktcp.
+                let mut stream = proxy.into_tunnel().into_inner();
+                sent.lock().unwrap().clear();
+                stream.write_all(&payload_big).await.unwrap();
+                stream.flush().await.unwrap();
+                let stream_plain = tls_app_data_plaintext_lengths(&sent.lock().unwrap(), payload_big.len());
+                assert_eq!(
+                    stream_plain,
+                    vec![8192, 8192, 8192, 900],
+                    "CoreDeviceProxy tunnel write_all ({version:?}, mtu={mtu:?})"
+                );
+
+                sent.lock().unwrap().clear();
+                stream.write_all(&payload_exact).await.unwrap();
+                stream.flush().await.unwrap();
+                let exact_plain = tls_app_data_plaintext_lengths(&sent.lock().unwrap(), payload_exact.len());
+                assert_eq!(exact_plain, vec![8192], "exact 8192-byte write ({version:?}, mtu={mtu:?})");
+            },
+            async {
+                let mut tls = accept.accept(peer).await.unwrap();
+                let mut magic = [0; 8];
+                tls.read_exact(&mut magic).await.unwrap();
+                assert_eq!(&magic, b"CDTunnel");
+                let size = tls.read_u16().await.unwrap();
+                let mut body = vec![0; size as usize];
+                tls.read_exact(&mut body).await.unwrap();
+                let response = br#"{"clientParameters":{"address":"fd00::1","mtu":16000},"serverAddress":"fd00::2","serverRSDPort":1234}"#;
+                tls.write_all(&magic).await.unwrap();
+                tls.write_u16(response.len() as u16).await.unwrap();
+                tls.write_all(response).await.unwrap();
+                tls.flush().await.unwrap();
+
+                let mut got_send = vec![0; expected_big.len()];
+                tls.read_exact(&mut got_send).await.unwrap();
+                assert_eq!(got_send, expected_big);
+
+                let mut got_stream = vec![0; expected_big.len()];
+                tls.read_exact(&mut got_stream).await.unwrap();
+                assert_eq!(got_stream, expected_big);
+
+                let mut got_exact = vec![0; expected_exact.len()];
+                tls.read_exact(&mut got_exact).await.unwrap();
+                assert_eq!(got_exact, expected_exact);
+            }
+        );
+    }
+}

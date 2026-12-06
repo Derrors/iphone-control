@@ -10,7 +10,7 @@
 //! - falling behind can't be met by encoding fewer frames. Frames first wait while the page is behind (`Hold`: up to
 //!   `HOLD`; over Wi-Fi a report is now and then a few hundred ms late though the link keeps up) and go together
 //!   once it caught up; past that they are dropped until a keyframe, which is asked for (one is 15–50 KB and arrives
-//!   about 20 ms later, but asking is limited to every `ASK_EVERY`, so the picture stopped for 0.5 to 1 s).
+//!   about 20 ms later, with per-page exponential backoff from `ASK_MIN` up to `ASK_MAX` while lagging).
 //!
 //! Browsers that can't decode HEVC (most without hardware decoding: Firefox, Chrome on most Linux) get the H.264
 //! picture or MJPEG instead; the page decides (`isConfigSupported`).
@@ -24,14 +24,59 @@ use tokio::sync::mpsc;
 
 use super::{AbortOnDrop, Acks, Flow, QUEUE, STREAM_IDLE, message, send_video};
 
-/// Asking for keyframes at most this often while dropping frames
-const ASK_EVERY: Duration = Duration::from_millis(500);
+/// Initial keyframe request interval while a lagging page drops frames
+const ASK_MIN: Duration = Duration::from_millis(500);
+/// Upper bound on per-page exponential backoff for repeated lag keyframe requests, protecting the phone's
+/// shared HEVC encoder and healthy sibling tabs from 2 Hz IDR storms
+const ASK_MAX: Duration = Duration::from_secs(4);
 /// How long frames wait for a page that is behind before they are dropped until a keyframe
 const HOLD: Duration = Duration::from_millis(400);
 /// … and how much of them
 const HOLD_BYTES: usize = 1024 * 1024;
 /// Largest message accepted from the daemon (a keyframe is well under 1 MB)
 const MAX_MESSAGE: usize = 16 * 1024 * 1024;
+
+/// Per-page keyframe request pacer with exponential backoff (`500 ms -> 1 s -> 2 s -> 4 s`) during sustained lag.
+/// Catching up via `/api/ack` bypasses escalated lag backoff down to [`ASK_MIN`], and delivering a keyframe resets
+/// the backoff streak to zero.
+#[derive(Default)]
+struct KeyframePacer {
+    last: Option<Instant>,
+    streak: u32,
+}
+
+impl KeyframePacer {
+    fn interval(&self) -> Duration {
+        let shift = self.streak.saturating_sub(1).min(3);
+        ASK_MIN.saturating_mul(1u32 << shift).min(ASK_MAX)
+    }
+
+    fn try_request(&mut self, now: Instant, caught_up: bool) -> bool {
+        let wait = if caught_up { ASK_MIN } else { self.interval() };
+        if self.last.is_some_and(|t| now.saturating_duration_since(t) < wait) {
+            return false;
+        }
+        self.last = Some(now);
+        self.streak = if caught_up { 1 } else { self.streak.saturating_add(1) };
+        true
+    }
+
+    fn on_keyframe_delivered(&mut self) {
+        self.streak = 0;
+    }
+}
+
+async fn request_keyframe(
+    daemon_w: &mut tokio::net::unix::OwnedWriteHalf,
+    pacer: &mut KeyframePacer,
+    now: Instant,
+    caught_up: bool,
+) -> bool {
+    if !pacer.try_request(now, caught_up) {
+        return true;
+    }
+    daemon_w.write_all(&[SCREEN_KEYFRAME]).await.is_ok()
+}
 
 /// Opens the daemon's screen stream for `udid`. `Err`: why there is none (an older iOS, no device, the phone
 /// locked when the tunnel had to be opened…); the caller answers the page with that
@@ -81,7 +126,7 @@ pub async fn serve(
 
     // dropping frames until a keyframe (the page fell behind, or its queue was full)
     let mut need_key = false;
-    let mut asked: Option<Instant> = None;
+    let mut pacer = KeyframePacer::default();
     let mut held = Hold::default();
     loop {
         let wait_until = held.deadline().map(tokio::time::Instant::from_std);
@@ -114,11 +159,8 @@ pub async fn serve(
                         let key = k == ScreenMsg::Key;
                         // frames were dropped: only a keyframe continues the picture
                         if need_key && !key {
-                            if asked.is_none_or(|t| t.elapsed() >= ASK_EVERY) {
-                                asked = Some(now);
-                                if daemon_w.write_all(&[SCREEN_KEYFRAME]).await.is_err() {
-                                    return;
-                                }
+                            if !request_keyframe(&mut daemon_w, &mut pacer, now, false).await {
+                                return;
                             }
                             continue;
                         }
@@ -129,11 +171,8 @@ pub async fn serve(
                             if held.expired(now) {
                                 held.clear();
                                 need_key = true;
-                                if asked.is_none_or(|t| t.elapsed() >= ASK_EVERY) {
-                                    asked = Some(now);
-                                    if daemon_w.write_all(&[SCREEN_KEYFRAME]).await.is_err() {
-                                        return;
-                                    }
+                                if !request_keyframe(&mut daemon_w, &mut pacer, now, false).await {
+                                    return;
                                 }
                             }
                             continue;
@@ -142,6 +181,7 @@ pub async fn serve(
                             Sent::Yes => {
                                 if key {
                                     need_key = false;
+                                    pacer.on_keyframe_delivered();
                                 }
                             }
                             Sent::Full => need_key = true,
@@ -156,14 +196,16 @@ pub async fn serve(
                     return;
                 }
                 let bytes = *acked.borrow_and_update();
-                flow.ack(bytes, Instant::now());
+                let now = Instant::now();
+                flow.ack(bytes, now);
                 // caught up while frames waited: they go now, in order
-                if !held.is_empty() && !flow.behind(Instant::now()) {
+                if !held.is_empty() && !flow.behind(now) {
                     for (m, key) in held.take() {
                         match send(&out_tx, &mut flow, m, Instant::now()) {
                             Sent::Yes => {
                                 if key {
                                     need_key = false;
+                                    pacer.on_keyframe_delivered();
                                 }
                             }
                             Sent::Full => {
@@ -174,23 +216,17 @@ pub async fn serve(
                         }
                     }
                 }
-                // caught up after dropping frames: a keyframe now rather than at the next request
-                if need_key && !flow.behind(Instant::now()) && asked.is_none_or(|t| t.elapsed() >= ASK_EVERY) {
-                    asked = Some(Instant::now());
-                    if daemon_w.write_all(&[SCREEN_KEYFRAME]).await.is_err() {
-                        return;
-                    }
+                // caught up after dropping frames: a keyframe now rather than waiting for escalated lag backoff
+                if need_key && !flow.behind(Instant::now()) && !request_keyframe(&mut daemon_w, &mut pacer, Instant::now(), true).await {
+                    return;
                 }
             }
             // frames waited as long as they may and the page is still behind: drop them, a keyframe instead
             () = async { tokio::time::sleep_until(wait_until.unwrap_or_else(tokio::time::Instant::now)).await }, if wait_until.is_some() => {
                 held.clear();
                 need_key = true;
-                if asked.is_none_or(|t| t.elapsed() >= ASK_EVERY) {
-                    asked = Some(Instant::now());
-                    if daemon_w.write_all(&[SCREEN_KEYFRAME]).await.is_err() {
-                        return;
-                    }
+                if !request_keyframe(&mut daemon_w, &mut pacer, Instant::now(), false).await {
+                    return;
                 }
             }
         }
@@ -282,5 +318,35 @@ mod tests {
         assert!(h.is_empty() && h.bytes == 0);
         h.push(vec![2; HOLD_BYTES + 1], false, t0);
         assert!(h.expired(t0), "too much waiting");
+    }
+
+    #[test]
+    fn keyframe_pacer_backs_off_under_sustained_lag_and_recovers_on_catchup() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut p = KeyframePacer::default();
+
+        // First lag request goes out immediately; subsequent sustained-lag requests back off 500ms -> 1s -> 2s -> 4s.
+        assert!(p.try_request(ms(0), false));
+        assert!(!p.try_request(ms(499), false));
+        assert!(p.try_request(ms(500), false));
+        assert!(!p.try_request(ms(1499), false));
+        assert!(p.try_request(ms(1500), false));
+        assert!(!p.try_request(ms(3499), false));
+        assert!(p.try_request(ms(3500), false));
+        assert!(!p.try_request(ms(7499), false));
+        assert!(p.try_request(ms(7500), false), "capped at ASK_MAX (4 s)");
+        assert!(!p.try_request(ms(11499), false));
+        assert!(p.try_request(ms(11500), false), "stays capped at 4 s");
+
+        // Catching up bypasses the 4 s lag backoff down to ASK_MIN (500 ms), without firing immediately after a just-sent ask.
+        assert!(!p.try_request(ms(11900), true), "still respects ASK_MIN right after a request");
+        assert!(p.try_request(ms(12000), true), "catch-up asks after ASK_MIN instead of waiting 4 s");
+
+        // Delivering a keyframe resets streak back to 0, so a future lag event restarts from 500 ms.
+        p.on_keyframe_delivered();
+        assert_eq!(p.interval(), ASK_MIN);
+        assert!(p.try_request(ms(12500), false));
+        assert_eq!(p.interval(), ASK_MIN);
     }
 }

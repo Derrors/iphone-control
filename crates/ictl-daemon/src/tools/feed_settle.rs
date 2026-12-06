@@ -210,35 +210,7 @@ impl FeedDecoder {
         // YUV to full-range `0..255` (`out_range=pc`) so `VISUAL_STILL` and `LOCAL_MOTION` keep identical
         // sensitivity across the HEVC and PNG settle paths.
         let vf = format!("scale={}:{}:flags=neighbor:out_range=pc,format=gray", imaging::THUMB_W, imaging::THUMB_H);
-        let args = [
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostats",
-            "-probesize",
-            "32",
-            "-analyzeduration",
-            "0",
-            // No `-fflags nobuffer`: with it, ffmpeg's HEVC input drops the initial parameter sets / IDR
-            // and subsequent delta frames fail with missing RPS references.
-            "-flags",
-            "low_delay",
-            "-threads",
-            "1",
-            "-f",
-            "hevc",
-            "-i",
-            "pipe:0",
-            "-vf",
-            &vf,
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "gray",
-            "-flush_packets",
-            "1",
-            "pipe:1",
-        ];
+        let args = decoder_args(&vf);
         let PipedFfmpeg { mut child, mut stdin, mut stdout, stderr } = PipedFfmpeg::spawn(ffmpeg, &args).ok()?;
         let ctrl = Arc::new(SharedControl {
             active: AtomicBool::new(false),
@@ -566,6 +538,42 @@ pub(super) async fn motion_from_feed(slot: &mut Option<FeedDecoder>, feed: Scree
     result
 }
 
+fn decoder_args(vf: &str) -> [&str; 27] {
+    [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostats",
+        "-probesize",
+        "32",
+        "-analyzeduration",
+        "0",
+        // No `-fflags nobuffer`: with it, ffmpeg's HEVC input drops the initial parameter sets / IDR
+        // and subsequent delta frames fail with missing RPS references.
+        "-flags",
+        "low_delay",
+        // Skip HEVC in-loop deblocking and SAO filters: frames are downscaled ~28x to 48x104 grayscale
+        // motion thumbnails where loop-filter CPU overhead yields negligible difference.
+        "-skip_loop_filter",
+        "all",
+        "-threads",
+        "1",
+        "-f",
+        "hevc",
+        "-i",
+        "pipe:0",
+        "-vf",
+        vf,
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "gray",
+        "-flush_packets",
+        "1",
+        "pipe:1",
+    ]
+}
+
 fn stderr_summary(tail: &Mutex<VecDeque<String>>) -> String {
     format_errors_clipped(tail, 200)
 }
@@ -581,6 +589,17 @@ fn still_moving_msg(max: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_args_skip_loop_filter_without_nobuffer() {
+        let vf = format!("scale={}:{}:flags=neighbor:out_range=pc,format=gray", imaging::THUMB_W, imaging::THUMB_H);
+        let args = decoder_args(&vf);
+        let skip_idx = args.iter().position(|&a| a == "-skip_loop_filter").expect("skip_loop_filter present");
+        assert_eq!(args[skip_idx + 1], "all");
+        let input_idx = args.iter().position(|&a| a == "-i").expect("input flag present");
+        assert!(skip_idx < input_idx, "-skip_loop_filter must precede -i pipe:0");
+        assert!(!args.contains(&"nobuffer"), "must not pass -fflags nobuffer to HEVC input");
+    }
 
     #[test]
     fn tracker_waits_for_full_window_and_detects_stillness_without_quantization_lag() {

@@ -341,14 +341,20 @@ pub async fn serve(
             Ev::Acked(bytes) => {
                 flow.ack(bytes, Instant::now());
                 // caught up: the newest picture, encoded against the last one sent
-                if waiting && !flow.behind(Instant::now()) {
-                    waiting = false;
-                    if let (Some(s), Some(j)) = (&session, &last) {
-                        s.push(j.clone());
-                    }
+                if let (Some(s), Some(j)) =
+                    (&session, take_waiting_if_ready(&mut waiting, &flow, Instant::now(), &last))
+                {
+                    s.push(j);
                 }
             }
             Ev::Tick => {
+                // If the browser's final ack was lost on a still screen, `flow.behind` clears after its stale
+                // window; flush the held newest frame here so the picture never freezes on the penultimate frame.
+                if let (Some(s), Some(j)) =
+                    (&session, take_waiting_if_ready(&mut waiting, &flow, Instant::now(), &last))
+                {
+                    s.push(j);
+                }
                 // the queue was full: once it has drained, a new session gives a keyframe now instead of at the next
                 // scheduled one
                 if need_key && out_tx.capacity() == QUEUE && restarted.elapsed() >= RESTART_EVERY {
@@ -363,6 +369,21 @@ pub async fn serve(
             }
         }
     }
+}
+
+/// Releases the held newest frame when `waiting` is set and `flow` is no longer behind (either via an incoming ack
+/// or after the stale-ack window expires on `Ev::Tick`).
+fn take_waiting_if_ready(
+    waiting: &mut bool,
+    flow: &Flow,
+    now: Instant,
+    last: &Option<Arc<Vec<u8>>>,
+) -> Option<Arc<Vec<u8>>> {
+    if *waiting && !flow.behind(now) {
+        *waiting = false;
+        return last.clone();
+    }
+    None
 }
 
 enum Ev {
@@ -549,6 +570,31 @@ mod tests {
         assert!(!f.behind(ms(2150)));
         assert!(f.behind(ms(2250)));
         assert!(!f.behind(ms(4500)), "nothing heard for over 3 s");
+    }
+
+    #[test]
+    fn tick_flushes_waiting_frame_after_lost_ack_stale_window() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut f = Flow::default();
+        f.sent(100, ms(0));
+        f.ack(100, ms(50));
+        f.sent(100, ms(100));
+
+        let last = Some(Arc::new(vec![0xFF, 0xD8, 0xFF, 0xD9]));
+        let mut waiting = true;
+        assert!(f.behind(ms(600)), "page is behind while ack is still within stale window");
+        assert!(
+            take_waiting_if_ready(&mut waiting, &f, ms(600), &last).is_none(),
+            "held frame stays waiting while behind"
+        );
+        assert!(waiting);
+
+        // Final ack is lost on a still screen: after Flow's stale window expires, Ev::Tick flushes `last` once.
+        let flushed = take_waiting_if_ready(&mut waiting, &f, ms(4000), &last);
+        assert_eq!(flushed.as_deref(), last.as_deref());
+        assert!(!waiting, "waiting clears once the held frame is flushed");
+        assert!(take_waiting_if_ready(&mut waiting, &f, ms(4200), &last).is_none(), "subsequent tick does not resend");
     }
 
     /// Over Wi-Fi the reports come 100 ms after the frames as a rule and now and then 450 ms: such a late one isn't

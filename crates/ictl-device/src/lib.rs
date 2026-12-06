@@ -141,8 +141,8 @@ pub enum DeviceError {
     PasteNotSent(ictl_l10n::Text),
     /// 手机拒绝启动 App（[`Tunnel::launch_in_background`] 回了 NSError）。签名证书被吊销时就是这样：
     /// 手机日志里 amfid 报 `The identity used to sign the executable is no longer valid`
-    #[error("{}", ictl_l10n::trf!("手机拒绝启动（NSError code {0}）", "The phone refused to launch it (NSError code {0})", .0))]
-    LaunchRefused(i64),
+    #[error("{}", ictl_l10n::trf!("手机拒绝启动（{0}）", "The phone refused to launch it ({0})", .0))]
+    LaunchRefused(String),
 }
 
 /// usbmuxd、lockdown 这类一问一答的查询的时限。idevice 读应答没有超时，对方接了连接不应答会一直等
@@ -1048,37 +1048,23 @@ impl Tunnel {
     /// 用来启动 WDA 时，runner 自己合成测试配置，不需要主机持有 XCTest 会话（见 `docs/dev/wda-dependency-research.md`）。
     /// `env` 是这个进程的环境变量（WDA 的 `USE_IP` 就靠它）
     pub async fn launch_in_background(&mut self, bundle_id: &str, env: &[(&str, &str)]) -> Result<u64> {
-        use idevice::dvt::{message::AuxValue, remote_server::RemoteServerClient};
+        use idevice::dvt::{
+            errors::DvtError, process_control::ProcessControlClient, remote_server::RemoteServerClient,
+        };
         limit(ictl_l10n::text!("后台启动 App", "launch an app in the background"), Duration::from_secs(60), async {
             let mut dvt: RemoteServerClient<Box<dyn idevice::ReadWrite>> =
                 RemoteServerClient::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
-            let mut ch = dvt.make_channel("com.apple.instruments.server.services.processcontrol").await?;
+            let mut pc = ProcessControlClient::new(&mut dvt).await?;
             let mut opts = plist::Dictionary::new();
             opts.insert("StartSuspendedKey".into(), plist::Value::Boolean(false));
             opts.insert("ActivateSuspended".into(), plist::Value::Boolean(true));
             opts.insert("KillExisting".into(), plist::Value::Boolean(true));
-            ch.call_method(
-                Some(plist::Value::String(
-                    "launchSuspendedProcessWithDevicePath:bundleIdentifier:environment:arguments:options:".into(),
-                )),
-                Some(vec![
-                    AuxValue::archived_value(""),
-                    AuxValue::archived_value(bundle_id.to_owned()),
-                    AuxValue::archived_value(environment(env)),
-                    AuxValue::archived_value(plist::Value::Array(vec![])),
-                    AuxValue::archived_value(opts),
-                ]),
-                true,
-            )
-            .await?;
-            let reply = ch.read_message().await?;
-            match reply.data.as_ref().and_then(|d| d.as_unsigned_integer()) {
-                Some(pid) => Ok(pid),
-                // 失败时回的是 NSError 归档，idevice 只解出 Uid 引用（读不出 domain、说明），只有错误码
-                None => match reply.data.as_ref().and_then(|d| d.as_dictionary()?.get("NSCode")?.as_signed_integer()) {
-                    Some(code) => Err(DeviceError::LaunchRefused(code)),
-                    None => Err(DeviceError::Idevice(format!("processcontrol: {:?}", reply.data))),
-                },
+            match pc.launch_with_options(bundle_id, environment(env), Vec::new(), opts).await {
+                Ok(pid) => Ok(pid),
+                Err(IdeviceError::Dvt(DvtError::LaunchFailed(info))) => {
+                    Err(DeviceError::LaunchRefused(format_launch_error(&info)))
+                }
+                Err(e) => Err(e.into()),
             }
         })
         .await
@@ -1293,6 +1279,17 @@ fn is_app_service_transport_error(e: &IdeviceError) -> bool {
                 idevice::xpc::errors::XpcError::HttpStreamReset | idevice::xpc::errors::XpcError::HttpGoAway(_)
             )
     )
+}
+
+/// Formats a structured `NSError` from `ProcessControlClient::launch_with_options`, keeping the numeric
+/// `NSError code` visible whenever present alongside any decoded domain/description.
+fn format_launch_error(info: &idevice::utils::ns_error::NsErrorInfo) -> String {
+    match (info.format_message(), info.code) {
+        (Some(msg), Some(code)) if !msg.contains(&format!("code {code}")) => format!("NSError code {code}: {msg}"),
+        (Some(msg), _) => msg,
+        (None, Some(code)) => format!("NSError code {code}"),
+        (None, None) => "NSError".into(),
+    }
 }
 
 /// A launch's environment as processcontrol takes it
@@ -1511,5 +1508,41 @@ mod tests {
         let completed = close_adapter_bounded(std::future::pending::<()>(), Duration::from_millis(40)).await;
         assert!(!completed, "stalled adapter close must time out instead of blocking forever");
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn launch_refused_formats_structured_ns_error_info() {
+        use idevice::utils::ns_error::NsErrorInfo;
+
+        let code_only = NsErrorInfo {
+            domain: None,
+            code: Some(3),
+            localized_description: None,
+            localized_failure_reason: None,
+            underlying: None,
+        };
+        assert_eq!(format_launch_error(&code_only), "NSError code 3");
+
+        let with_desc = NsErrorInfo {
+            domain: Some("FBSOpenApplicationServiceErrorDomain".into()),
+            code: Some(1),
+            localized_description: Some("The request to open failed.".into()),
+            localized_failure_reason: None,
+            underlying: None,
+        };
+        assert_eq!(format_launch_error(&with_desc), "NSError code 1: The request to open failed.");
+
+        let domain_and_code = NsErrorInfo {
+            domain: Some("DTXErrorDomain".into()),
+            code: Some(7),
+            localized_description: None,
+            localized_failure_reason: None,
+            underlying: None,
+        };
+        assert_eq!(format_launch_error(&domain_and_code), "DTXErrorDomain (code 7)");
+
+        let err = DeviceError::LaunchRefused(format_launch_error(&with_desc));
+        let zh = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || err.to_string());
+        assert_eq!(zh, "手机拒绝启动（NSError code 1: The request to open failed.）");
     }
 }

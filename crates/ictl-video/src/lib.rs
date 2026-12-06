@@ -229,6 +229,59 @@ fn config_message(avcc: &[u8], size: (u32, u32), encoder: &str, stream: &str) ->
     Some(message(0, v.to_string().as_bytes()))
 }
 
+trait EncoderSession: Send {
+    fn size(&self) -> (u32, u32);
+    fn index(&self) -> usize;
+    fn push(&self, jpeg: Arc<Vec<u8>>);
+    fn next(&mut self) -> impl std::future::Future<Output = Option<Result<Packet, String>>> + Send;
+    fn error(&self) -> String;
+}
+
+impl EncoderSession for ffmpeg::Session {
+    fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    fn index(&self) -> usize {
+        self.index
+    }
+
+    fn push(&self, jpeg: Arc<Vec<u8>>) {
+        ffmpeg::Session::push(self, jpeg);
+    }
+
+    fn next(&mut self) -> impl std::future::Future<Output = Option<Result<Packet, String>>> + Send {
+        ffmpeg::Session::next(self)
+    }
+
+    fn error(&self) -> String {
+        ffmpeg::Session::error(self)
+    }
+}
+
+trait EncoderFactory: Send + Sync {
+    type Session: EncoderSession;
+    fn start(&self, width: u32, height: u32, qp: u8) -> Result<Self::Session, String>;
+    fn label(&self) -> Option<&str>;
+    fn give_up(&self, index: usize) -> impl std::future::Future<Output = bool> + Send;
+}
+
+impl EncoderFactory for Arc<Encoders> {
+    type Session = ffmpeg::Session;
+
+    fn start(&self, width: u32, height: u32, qp: u8) -> Result<Self::Session, String> {
+        Encoders::start(self, width, height, qp)
+    }
+
+    fn label(&self) -> Option<&str> {
+        Encoders::label(self)
+    }
+
+    fn give_up(&self, index: usize) -> impl std::future::Future<Output = bool> + Send {
+        Encoders::give_up(self, index)
+    }
+}
+
 /// Sends the picture of `src` (a phone's shared MJPEG stream) to `client` until either ends. The HTTP head is already
 /// sent
 pub async fn serve(
@@ -237,6 +290,18 @@ pub async fn serve(
     acks: Arc<Acks>,
     src: hub::Subscription,
     client: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+) {
+    serve_with(enc, qp, acks, src, client, Duration::from_millis(200), Instant::now).await
+}
+
+async fn serve_with<B: EncoderFactory>(
+    enc: B,
+    qp: u8,
+    acks: Arc<Acks>,
+    src: hub::Subscription,
+    client: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    tick_every: Duration,
+    mut clock: impl FnMut() -> Instant,
 ) {
     let (ack_guard, mut acked) = acks.register();
     let mut flow = Flow::default();
@@ -248,7 +313,7 @@ pub async fn serve(
     let (out_tx, out_rx) = mpsc::channel(QUEUE);
     let _writer = AbortOnDrop(tokio::spawn(send_video(client, out_rx, STREAM_IDLE)));
 
-    let mut session: Option<ffmpeg::Session> = None;
+    let mut session: Option<B::Session> = None;
     let mut last: Option<Arc<Vec<u8>>> = None;
     // frames out of the current session; one that fails before any is the encoder's fault
     let mut produced = false;
@@ -257,8 +322,8 @@ pub async fn serve(
     let mut need_key = false;
     // the page is behind: the newest picture (`last`) waits instead of going to the encoder
     let mut waiting = false;
-    let mut restarted = Instant::now();
-    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    let mut restarted = clock();
+    let mut tick = tokio::time::interval(tick_every);
 
     loop {
         let ev = tokio::select! {
@@ -280,13 +345,13 @@ pub async fn serve(
             Ev::Frame(Some(j)) => {
                 let Some(size) = mjpeg::jpeg_size(&j) else { continue };
                 // a new size (the screen turned): a new session, whose first frame is a keyframe of that size
-                if session.as_ref().is_none_or(|s| s.size != size) {
+                if session.as_ref().is_none_or(|s| s.size() != size) {
                     let Some(s) = start(&enc, size, qp) else { return };
                     session = Some(s);
                     produced = false;
                 }
                 last = Some(j);
-                if flow.behind(Instant::now()) {
+                if flow.behind(clock()) {
                     waiting = true;
                 } else if let (Some(s), Some(j)) = (&session, &last) {
                     s.push(j.clone());
@@ -294,8 +359,8 @@ pub async fn serve(
             }
             Ev::Packet(Some(Ok(Packet::Config(avcc)))) => {
                 let (Some(s), Some(label)) = (&session, enc.label()) else { continue };
-                let Some(m) = config_message(&avcc, s.size, label, &ack_guard.id) else { continue };
-                flow.sent(m.len(), Instant::now());
+                let Some(m) = config_message(&avcc, s.size(), label, &ack_guard.id) else { continue };
+                flow.sent(m.len(), clock());
                 // small and needed before any frame: wait for room
                 if out_tx.send(m).await.is_err() {
                     return;
@@ -310,7 +375,7 @@ pub async fn serve(
                 let m = message(if key { 1 } else { 2 }, &data);
                 let len = m.len();
                 match out_tx.try_send(m) {
-                    Ok(()) => flow.sent(len, Instant::now()),
+                    Ok(()) => flow.sent(len, clock()),
                     Err(mpsc::error::TrySendError::Full(_)) => need_key = true,
                     Err(mpsc::error::TrySendError::Closed(_)) => return,
                 }
@@ -325,7 +390,7 @@ pub async fn serve(
                 tracing::debug!("picture encoder ended: {why}");
                 failures += 1;
                 // never got a frame out (this size, these frames), or keeps failing: try the next encoder
-                if (!produced || failures >= TRIES) && !enc.give_up(s.index).await {
+                if (!produced || failures >= TRIES) && !enc.give_up(s.index()).await {
                     return;
                 }
                 if !produced || failures >= TRIES {
@@ -339,30 +404,49 @@ pub async fn serve(
                 produced = false;
             }
             Ev::Acked(bytes) => {
-                flow.ack(bytes, Instant::now());
+                let now = clock();
+                flow.ack(bytes, now);
                 // caught up: the newest picture, encoded against the last one sent
-                if waiting && !flow.behind(Instant::now()) {
-                    waiting = false;
-                    if let (Some(s), Some(j)) = (&session, &last) {
-                        s.push(j.clone());
-                    }
+                if let (Some(s), Some(j)) = (&session, take_waiting_if_ready(&mut waiting, &flow, now, &last)) {
+                    s.push(j);
                 }
             }
             Ev::Tick => {
+                let now = clock();
+                // If the browser's final ack was lost on a still screen, `flow.behind` clears after its stale
+                // window; flush the held newest frame here so the picture never freezes on the penultimate frame.
+                if let (Some(s), Some(j)) = (&session, take_waiting_if_ready(&mut waiting, &flow, now, &last)) {
+                    s.push(j);
+                }
                 // the queue was full: once it has drained, a new session gives a keyframe now instead of at the next
                 // scheduled one
-                if need_key && out_tx.capacity() == QUEUE && restarted.elapsed() >= RESTART_EVERY {
+                if need_key && out_tx.capacity() == QUEUE && now.saturating_duration_since(restarted) >= RESTART_EVERY {
                     let (Some(j), Some(old)) = (&last, &session) else { continue };
-                    let size = old.size;
+                    let size = old.size();
                     let Some(s) = start(&enc, size, qp) else { return };
                     s.push(j.clone());
                     session = Some(s);
                     produced = false;
-                    restarted = Instant::now();
+                    restarted = now;
                 }
             }
         }
     }
+}
+
+/// Releases the held newest frame when `waiting` is set and `flow` is no longer behind (either via an incoming ack
+/// or after the stale-ack window expires on `Ev::Tick`).
+fn take_waiting_if_ready(
+    waiting: &mut bool,
+    flow: &Flow,
+    now: Instant,
+    last: &Option<Arc<Vec<u8>>>,
+) -> Option<Arc<Vec<u8>>> {
+    if *waiting && !flow.behind(now) {
+        *waiting = false;
+        return last.clone();
+    }
+    None
 }
 
 enum Ev {
@@ -372,7 +456,7 @@ enum Ev {
     Tick,
 }
 
-fn start(enc: &Encoders, size: (u32, u32), qp: u8) -> Option<ffmpeg::Session> {
+fn start<B: EncoderFactory>(enc: &B, size: (u32, u32), qp: u8) -> Option<B::Session> {
     enc.start(size.0, size.1, qp).map_err(|e| tracing::debug!("{e}")).ok()
 }
 
@@ -459,7 +543,7 @@ impl Drop for AbortOnDrop {
     }
 }
 
-async fn next_packet(s: &mut Option<ffmpeg::Session>) -> Option<Result<Packet, String>> {
+async fn next_packet<S: EncoderSession>(s: &mut Option<S>) -> Option<Result<Packet, String>> {
     match s {
         Some(s) => s.next().await,
         None => std::future::pending().await,
@@ -549,6 +633,31 @@ mod tests {
         assert!(!f.behind(ms(2150)));
         assert!(f.behind(ms(2250)));
         assert!(!f.behind(ms(4500)), "nothing heard for over 3 s");
+    }
+
+    #[test]
+    fn tick_flushes_waiting_frame_after_lost_ack_stale_window() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut f = Flow::default();
+        f.sent(100, ms(0));
+        f.ack(100, ms(50));
+        f.sent(100, ms(100));
+
+        let last = Some(Arc::new(vec![0xFF, 0xD8, 0xFF, 0xD9]));
+        let mut waiting = true;
+        assert!(f.behind(ms(600)), "page is behind while ack is still within stale window");
+        assert!(
+            take_waiting_if_ready(&mut waiting, &f, ms(600), &last).is_none(),
+            "held frame stays waiting while behind"
+        );
+        assert!(waiting);
+
+        // Final ack is lost on a still screen: after Flow's stale window expires, Ev::Tick flushes `last` once.
+        let flushed = take_waiting_if_ready(&mut waiting, &f, ms(4000), &last);
+        assert_eq!(flushed.as_deref(), last.as_deref());
+        assert!(!waiting, "waiting clears once the held frame is flushed");
+        assert!(take_waiting_if_ready(&mut waiting, &f, ms(4200), &last).is_none(), "subsequent tick does not resend");
     }
 
     /// Over Wi-Fi the reports come 100 ms after the frames as a rule and now and then 450 ms: such a late one isn't
@@ -746,5 +855,319 @@ mod tests {
         assert!(f.in_flight.len() > 1);
         f.sent(100, t1 + REPORTS_STALE + Duration::from_secs(1));
         assert_eq!(f.in_flight.len(), 1);
+    }
+
+    /// Minimal JPEG with valid SOI + SOF0 dimensions `(w, h)` and a trailing tag byte to distinguish frames.
+    fn fake_jpeg(w: u16, h: u16, tag: u8) -> Vec<u8> {
+        vec![
+            0xFF,
+            0xD8,
+            0xFF,
+            0xC0,
+            0x00,
+            0x0B,
+            0x08,
+            (h >> 8) as u8,
+            h as u8,
+            (w >> 8) as u8,
+            w as u8,
+            0xFF,
+            0xD9,
+            tag,
+        ]
+    }
+
+    async fn read_video_msg(r: &mut (impl AsyncRead + Unpin)) -> (u8, Vec<u8>, usize) {
+        let mut head = [0u8; 5];
+        r.read_exact(&mut head).await.unwrap();
+        let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        let mut body = vec![0u8; len];
+        r.read_exact(&mut body).await.unwrap();
+        (head[0], body, 5 + len)
+    }
+
+    struct FakeSession {
+        size: (u32, u32),
+        tx: mpsc::UnboundedSender<Result<Packet, String>>,
+        rx: mpsc::UnboundedReceiver<Result<Packet, String>>,
+        sent_config: std::sync::atomic::AtomicBool,
+        pushed_tags: Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    impl EncoderSession for FakeSession {
+        fn size(&self) -> (u32, u32) {
+            self.size
+        }
+
+        fn index(&self) -> usize {
+            0
+        }
+
+        fn push(&self, jpeg: Arc<Vec<u8>>) {
+            let tag = *jpeg.last().unwrap_or(&0);
+            self.pushed_tags.lock().unwrap().push(tag);
+            let first = !self.sent_config.swap(true, std::sync::atomic::Ordering::SeqCst);
+            if first {
+                let _ = self.tx.send(Ok(Packet::Config(vec![1, 0x64, 0, 0x28, 0xFF])));
+            }
+            let _ = self.tx.send(Ok(Packet::Frame { key: first, data: vec![tag] }));
+        }
+
+        async fn next(&mut self) -> Option<Result<Packet, String>> {
+            self.rx.recv().await
+        }
+
+        fn error(&self) -> String {
+            "fake encoder ended".into()
+        }
+    }
+
+    type FakeSessionLog = ((u32, u32), Arc<std::sync::Mutex<Vec<u8>>>);
+
+    #[derive(Clone, Default)]
+    struct FakeEncoders {
+        sessions: Arc<std::sync::Mutex<Vec<FakeSessionLog>>>,
+    }
+
+    impl EncoderFactory for FakeEncoders {
+        type Session = FakeSession;
+
+        fn start(&self, width: u32, height: u32, _qp: u8) -> Result<Self::Session, String> {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let pushed_tags = Arc::new(std::sync::Mutex::new(Vec::new()));
+            self.sessions.lock().unwrap().push(((width, height), pushed_tags.clone()));
+            Ok(FakeSession {
+                size: (width, height),
+                tx,
+                rx,
+                sent_config: std::sync::atomic::AtomicBool::new(false),
+                pushed_tags,
+            })
+        }
+
+        fn label(&self) -> Option<&str> {
+            Some("Fake")
+        }
+
+        async fn give_up(&self, _index: usize) -> bool {
+            false
+        }
+    }
+
+    /// Drives the real `serve_with` `tokio::select!` loop to pin the `Ev::Tick` stale-ack recovery branch:
+    /// if `Ev::Tick` stops flushing `waiting`, the final frame on a still screen is never encoded or delivered.
+    #[tokio::test]
+    async fn serve_tick_flushes_waiting_frame_after_lost_ack_stale_window() {
+        let clock = Arc::new(std::sync::Mutex::new(Instant::now()));
+        let tick_clock = clock.clone();
+        let (mut phone, src) = tokio::io::duplex(64 * 1024);
+        let (client, mut browser) = tokio::io::duplex(64 * 1024);
+        let hub = hub::MjpegHub::default();
+        let sub = hub.subscribe("A", || async { Ok(src) }).await.unwrap();
+        let acks = Arc::new(Acks::default());
+        let enc = FakeEncoders::default();
+        let _server = AbortOnDrop(tokio::spawn(serve_with(
+            enc.clone(),
+            28,
+            acks.clone(),
+            sub,
+            client,
+            Duration::from_millis(5),
+            move || *tick_clock.lock().unwrap(),
+        )));
+
+        phone.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        phone.write_all(&mjpeg::part(&fake_jpeg(64, 128, 1))).await.unwrap();
+
+        let (kind, cfg_body, n0) =
+            tokio::time::timeout(Duration::from_secs(2), read_video_msg(&mut browser)).await.expect("config delivered");
+        assert_eq!(kind, 0);
+        let cfg: serde_json::Value = serde_json::from_slice(&cfg_body).unwrap();
+        let stream_id = cfg["stream"].as_str().unwrap().to_owned();
+        let (kind, body, n1) = tokio::time::timeout(Duration::from_secs(2), read_video_msg(&mut browser))
+            .await
+            .expect("first keyframe delivered");
+        assert_eq!((kind, body.as_slice()), (1, &[1][..]));
+
+        // Report receipt of config + frame 1 so Flow enables ack-based pacing (RTT = 50 ms, allowance = 350 ms).
+        *clock.lock().unwrap() += Duration::from_millis(50);
+        assert!(acks.report(&stream_id, (n0 + n1) as u64));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Frame 2 is delivered while caught up, but its ack is lost on a still screen.
+        *clock.lock().unwrap() += Duration::from_millis(50);
+        phone.write_all(&mjpeg::part(&fake_jpeg(64, 128, 2))).await.unwrap();
+        let (kind, body, _) = tokio::time::timeout(Duration::from_secs(2), read_video_msg(&mut browser))
+            .await
+            .expect("frame 2 delivered");
+        assert_eq!((kind, body.as_slice()), (2, &[2][..]));
+
+        // Past allowance (350 ms) but inside REPORTS_STALE (3 s): frame 3 must be held in `waiting`, not pushed.
+        *clock.lock().unwrap() += Duration::from_millis(500);
+        phone.write_all(&mjpeg::part(&fake_jpeg(64, 128, 3))).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), read_video_msg(&mut browser)).await.is_err(),
+            "frame 3 stays held while page is behind inside REPORTS_STALE"
+        );
+        {
+            let sessions = enc.sessions.lock().unwrap();
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(*sessions[0].1.lock().unwrap(), vec![1, 2]);
+        }
+
+        // Advance past REPORTS_STALE without sending any ack: Ev::Tick must flush frame 3 once.
+        *clock.lock().unwrap() += Duration::from_millis(4000);
+        let (kind, body, _) = tokio::time::timeout(Duration::from_secs(2), read_video_msg(&mut browser))
+            .await
+            .expect("Ev::Tick flushes held frame 3 after lost-ack stale window expires");
+        assert_eq!((kind, body.as_slice()), (2, &[3][..]));
+
+        // Subsequent ticks must not re-encode frame 3.
+        *clock.lock().unwrap() += Duration::from_millis(500);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), read_video_msg(&mut browser)).await.is_err(),
+            "held frame is flushed only once"
+        );
+        let sessions = enc.sessions.lock().unwrap();
+        assert_eq!(*sessions[0].1.lock().unwrap(), vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn serve_acked_flushes_waiting_frame_and_rotation_restarts_encoder_session() {
+        let clock = Arc::new(std::sync::Mutex::new(Instant::now()));
+        let tick_clock = clock.clone();
+        let (mut phone, src) = tokio::io::duplex(64 * 1024);
+        let (client, mut browser) = tokio::io::duplex(64 * 1024);
+        let hub = hub::MjpegHub::default();
+        let sub = hub.subscribe("A", || async { Ok(src) }).await.unwrap();
+        let acks = Arc::new(Acks::default());
+        let enc = FakeEncoders::default();
+        let _server = AbortOnDrop(tokio::spawn(serve_with(
+            enc.clone(),
+            28,
+            acks.clone(),
+            sub,
+            client,
+            // Long tick interval so Ev::Tick cannot mask a broken Ev::Acked flush.
+            Duration::from_secs(3600),
+            move || *tick_clock.lock().unwrap(),
+        )));
+
+        phone.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        phone.write_all(&mjpeg::part(&fake_jpeg(64, 128, 1))).await.unwrap();
+        let (kind, cfg_body, n0) = read_video_msg(&mut browser).await;
+        assert_eq!(kind, 0);
+        let stream_id =
+            serde_json::from_slice::<serde_json::Value>(&cfg_body).unwrap()["stream"].as_str().unwrap().to_owned();
+        let (kind, body, n1) = read_video_msg(&mut browser).await;
+        assert_eq!((kind, body.as_slice()), (1, &[1][..]));
+
+        *clock.lock().unwrap() += Duration::from_millis(50);
+        let mut total = (n0 + n1) as u64;
+        assert!(acks.report(&stream_id, total));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        *clock.lock().unwrap() += Duration::from_millis(50);
+        phone.write_all(&mjpeg::part(&fake_jpeg(64, 128, 2))).await.unwrap();
+        let (kind, body, n2) = read_video_msg(&mut browser).await;
+        assert_eq!((kind, body.as_slice()), (2, &[2][..]));
+        total += n2 as u64;
+
+        // Fall behind and hold frame 3; then catch up via Ev::Acked before REPORTS_STALE.
+        *clock.lock().unwrap() += Duration::from_millis(500);
+        phone.write_all(&mjpeg::part(&fake_jpeg(64, 128, 3))).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(30), read_video_msg(&mut browser)).await.is_err());
+
+        *clock.lock().unwrap() += Duration::from_millis(20);
+        assert!(acks.report(&stream_id, total));
+        let (kind, body, n3) = tokio::time::timeout(Duration::from_secs(2), read_video_msg(&mut browser))
+            .await
+            .expect("Ev::Acked immediately flushes waiting frame");
+        assert_eq!((kind, body.as_slice()), (2, &[3][..]));
+        total += n3 as u64;
+        assert!(acks.report(&stream_id, total));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Rotating the screen (128x64) starts a new encoder session and emits a fresh config + keyframe.
+        phone.write_all(&mjpeg::part(&fake_jpeg(128, 64, 4))).await.unwrap();
+        let (kind, cfg_body, _) = tokio::time::timeout(Duration::from_secs(2), read_video_msg(&mut browser))
+            .await
+            .expect("rotated config delivered");
+        assert_eq!(kind, 0);
+        let cfg: serde_json::Value = serde_json::from_slice(&cfg_body).unwrap();
+        assert_eq!((cfg["width"].as_u64(), cfg["height"].as_u64()), (Some(128), Some(64)));
+        let (kind, body, _) = tokio::time::timeout(Duration::from_secs(2), read_video_msg(&mut browser))
+            .await
+            .expect("rotated keyframe delivered");
+        assert_eq!((kind, body.as_slice()), (1, &[4][..]));
+
+        let sessions = enc.sessions.lock().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].0, (64, 128));
+        assert_eq!(sessions[1].0, (128, 64));
+    }
+
+    #[tokio::test]
+    async fn serve_tick_restarts_encoder_for_keyframe_after_full_queue_drains() {
+        let clock = Arc::new(std::sync::Mutex::new(Instant::now()));
+        let tick_clock = clock.clone();
+        let (mut phone, src) = tokio::io::duplex(64 * 1024);
+        // Tiny browser pipe so pausing reads stalls `send_video` and fills `out_tx` (capacity QUEUE).
+        let (client, mut browser) = tokio::io::duplex(8);
+        let hub = hub::MjpegHub::default();
+        let sub = hub.subscribe("A", || async { Ok(src) }).await.unwrap();
+        let acks = Arc::new(Acks::default());
+        let enc = FakeEncoders::default();
+        let _server = AbortOnDrop(tokio::spawn(serve_with(
+            enc.clone(),
+            28,
+            acks,
+            sub,
+            client,
+            Duration::from_millis(5),
+            move || *tick_clock.lock().unwrap(),
+        )));
+
+        phone.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        phone.write_all(&mjpeg::part(&fake_jpeg(64, 128, 1))).await.unwrap();
+        let (kind, _, _) =
+            tokio::time::timeout(Duration::from_secs(2), read_video_msg(&mut browser)).await.expect("initial config");
+        assert_eq!(kind, 0);
+        let (kind, body, _) =
+            tokio::time::timeout(Duration::from_secs(2), read_video_msg(&mut browser)).await.expect("initial keyframe");
+        assert_eq!((kind, body.as_slice()), (1, &[1][..]));
+
+        // Stop reading from `browser` and push more than QUEUE + 2 frames one-by-one so `out_tx` overflows
+        // and sets `need_key = true` while `RESTART_EVERY` has not yet elapsed.
+        let mut pushed = 1usize;
+        for tag in 2u8..=(QUEUE as u8 + 6) {
+            phone.write_all(&mjpeg::part(&fake_jpeg(64, 128, tag))).await.unwrap();
+            let want = pushed + 1;
+            for _ in 0..100 {
+                if enc.sessions.lock().unwrap()[0].1.lock().unwrap().len() >= want {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            pushed = want;
+        }
+        assert_eq!(enc.sessions.lock().unwrap().len(), 1, "no restart before queue drains and RESTART_EVERY elapses");
+
+        // Drain every queued delta frame from `browser` so `out_tx.capacity() == QUEUE`, then advance past RESTART_EVERY.
+        while let Ok((kind, _, _)) = tokio::time::timeout(Duration::from_millis(50), read_video_msg(&mut browser)).await
+        {
+            assert_eq!(kind, 2, "only previously queued delta frames before restart");
+        }
+        *clock.lock().unwrap() += RESTART_EVERY + Duration::from_millis(10);
+
+        let (kind, _, _) = tokio::time::timeout(Duration::from_secs(2), read_video_msg(&mut browser))
+            .await
+            .expect("Ev::Tick restarts encoder after queue drains");
+        assert_eq!(kind, 0, "restarted encoder emits a fresh config");
+        let (kind, _, _) = tokio::time::timeout(Duration::from_secs(2), read_video_msg(&mut browser))
+            .await
+            .expect("restarted encoder emits an immediate keyframe");
+        assert_eq!(kind, 1);
+        assert_eq!(enc.sessions.lock().unwrap().len(), 2);
     }
 }

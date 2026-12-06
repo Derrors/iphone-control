@@ -2,8 +2,9 @@
 //!
 //! `remoteAXService` sends hundreds of custom-archived accessibility frames per second and relies on raw wire
 //! channel IDs plus 64-way coalesced batch writes (`session.rs`), so frames are read directly here without
-//! `RemoteServerClient`'s channel-sign routing or redundant `ns_keyed_archive` decoding. Invocations and replies
-//! reuse idevice's message types.
+//! `RemoteServerClient`'s channel-sign routing (where `idevice::dvt::message::Message::from_reader` negates
+//! `wire_channel` via `wire_channel.wrapping_neg()` on even `conversation_index`) or redundant
+//! `ns_keyed_archive` decoding. Invocations and replies reuse idevice's message types.
 
 use idevice::dvt::message::{Aux, AuxValue, Message, MessageHeader, PayloadHeader};
 use plist::Value;

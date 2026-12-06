@@ -16,6 +16,8 @@ use crate::protocol::Response;
 
 /// Connecting to WDA's port and sending the request, at most
 const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
+/// Read buffer size for the offloaded MJPEG relay worker (covers a full 60 fps JPEG frame in one copy)
+const RELAY_BUF_BYTES: usize = 256 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct PublishedRoute {
@@ -110,36 +112,89 @@ fn selected(
     Ok(route.clone())
 }
 
-async fn open(transport: &DeviceTransport) -> std::io::Result<impl AsyncRead + AsyncWrite + Unpin> {
+async fn open(transport: &DeviceTransport) -> std::io::Result<impl AsyncRead + AsyncWrite + Unpin + Send + 'static> {
     let mut phone = transport.connect_port(ictl_wda::MJPEG_PORT).await?;
     phone.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await?;
     phone.flush().await?;
     Ok(phone)
 }
 
-/// Passes what the phone sends to the client until either side is done. The client sends nothing after its request:
-/// end of input from it means it went away (a still screen would otherwise never show that, nothing being written)
+/// Passes what the phone sends to the client on a worker task (`tokio::spawn`, 256 KiB `copy_buf`) so 60 fps MJPEG
+/// byte copies never tie up the daemon's single-threaded `LocalSet`. The client sends nothing after its request:
+/// end of input from it means it went away (a still screen would otherwise never show that, nothing being written).
 async fn relay(
-    phone: impl AsyncRead + AsyncWrite + Unpin,
-    mut client_r: impl AsyncRead + Unpin,
-    mut client_w: impl AsyncWrite + Unpin,
+    phone: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    mut client_r: impl AsyncRead + Unpin + Send + 'static,
+    mut client_w: impl AsyncWrite + Unpin + Send + 'static,
     until: impl Future<Output = ()>,
 ) {
-    let (mut from_phone, _to_phone) = tokio::io::split(phone);
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut worker = tokio::spawn(async move {
+        let (from_phone, _to_phone) = tokio::io::split(phone);
+        let mut buffered = BufReader::with_capacity(RELAY_BUF_BYTES, from_phone);
+        tokio::select! {
+            biased;
+            _ = stop_rx => {}
+            _ = tokio::io::copy_buf(&mut buffered, &mut client_w) => {}
+            _ = async {
+                let mut b = [0u8; 64];
+                while matches!(client_r.read(&mut b).await, Ok(n) if n > 0) {}
+            } => {}
+        }
+    });
     tokio::select! {
         biased;
-        () = until => {}
-        _ = tokio::io::copy(&mut from_phone, &mut client_w) => {}
-        _ = async {
-            let mut b = [0u8; 64];
-            while matches!(client_r.read(&mut b).await, Ok(n) if n > 0) {}
-        } => {}
+        () = until => {
+            let _ = stop_tx.send(());
+            let _ = (&mut worker).await;
+        }
+        _ = &mut worker => {}
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll};
+
     use super::*;
+
+    struct DropTrackIo<T> {
+        inner: T,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl<T> Drop for DropTrackIo<T> {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl<T: AsyncRead + Unpin> AsyncRead for DropTrackIo<T> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<T: AsyncWrite + Unpin> AsyncWrite for DropTrackIo<T> {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
 
     /// The phone's bytes reach the client as they are; the client going away closes the phone's side, also on a
     /// still screen (nothing to write that would fail)
@@ -175,6 +230,55 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), stream).await.unwrap().unwrap();
         assert_eq!(page.read(&mut [0]).await.unwrap(), 0);
         assert_eq!(phone.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn relay_copies_large_payload_and_cancels_even_when_writer_is_stalled() {
+        // 1. Multi-frame payload larger than RELAY_BUF_BYTES transfers intact.
+        let payload: Vec<u8> = (0..(RELAY_BUF_BYTES + 17_321)).map(|i| (i % 251) as u8).collect();
+        let (mut phone, phone_end) = tokio::io::duplex(64 * 1024);
+        let (client, mut page) = tokio::io::duplex(64 * 1024);
+        let (client_r, client_w) = tokio::io::split(client);
+        let relayed = tokio::spawn(relay(phone_end, client_r, client_w, std::future::pending()));
+        let expected = payload.clone();
+        let writer = tokio::spawn(async move {
+            phone.write_all(&payload).await.unwrap();
+            phone.shutdown().await.unwrap();
+        });
+        let mut got = Vec::new();
+        page.read_to_end(&mut got).await.unwrap();
+        writer.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), relayed).await.unwrap().unwrap();
+        assert_eq!(got, expected);
+
+        // 2. When the client stops reading and fills the write buffer, `until` must await the spawned worker and
+        // drop the phone stream BEFORE `relay` returns (no `.await` between return and assertion under current-thread
+        // tokio, so omitting `(&mut worker).await` fails deterministically).
+        let (mut phone, phone_end) = tokio::io::duplex(64);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let tracked = DropTrackIo { inner: phone_end, dropped: dropped.clone() };
+        let (client, _stalled_page) = tokio::io::duplex(64);
+        let (client_r, client_w) = tokio::io::split(client);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let feeder = tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_millis(50), phone.write_all(&vec![0xAA; 1024])).await;
+            let _ = stop_tx.send(());
+            phone
+        });
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            relay(tracked, client_r, client_w, async move {
+                let _ = stop_rx.await;
+            }),
+        )
+        .await
+        .expect("until cancels stalled copy_buf immediately");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "relay must await its worker and drop the phone stream before returning"
+        );
+        let mut phone = feeder.await.unwrap();
+        assert_eq!(phone.read(&mut [0]).await.unwrap(), 0, "phone socket closed after cancel");
     }
 
     /// The daemon switching to another device ends the relay (the page asks again, for the new one)

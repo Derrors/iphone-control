@@ -154,7 +154,7 @@ impl Daemon {
             Ok(None) => g.persisted.detached_for(&device.udid).map(|pid| (pid, None)),
             Err(_) => None,
         };
-        let Ok(lease) = crate::maintenance::shared() else { return };
+        let Ok(lease) = self.cfg.maintenance_shared() else { return };
         let wake = self.wake.clone();
         g.session.preparing = Some(tokio::task::spawn_local(then_wake(wake, async move {
             let _lease = lease;

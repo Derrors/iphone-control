@@ -297,6 +297,19 @@ mod tests {
         std::env::temp_dir().join(format!("ictl-lease-{}", uuid::Uuid::new_v4()))
     }
 
+    /// Polls until `pred` returns `Some`, tolerating a brief window where a parallel test in the same
+    /// binary forks a child process that inherits the flock fd until `exec` closes `O_CLOEXEC` descriptors.
+    fn wait_released<T>(mut pred: impl FnMut() -> Option<T>, msg: &str) -> T {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if let Some(v) = pred() {
+                return v;
+            }
+            assert!(std::time::Instant::now() < deadline, "{msg}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     /// One holder at a time, across separate opens (as in two processes), whatever the case of the UDID; the others
     /// see who holds it; dropped, it is free again
     #[test]
@@ -320,16 +333,26 @@ mod tests {
         let h = holder(&d, "00008020-000925043499002E").unwrap();
         assert_eq!((h.name.as_str(), h.ios.as_str(), h.pid), ("iPad", "26.1", std::process::id()));
         drop(a);
-        assert_eq!(holder(&d, "00008020-000925043499002E"), None, "no one holds it");
+        wait_released(|| holder(&d, "00008020-000925043499002E").is_none().then_some(()), "no one holds it");
         // work going on under it keeps it held after the lease itself went
-        let Claim::Got(again) = try_claim(&d, "00008020-000925043499002E", Holder::instance("ipad")).unwrap() else {
-            panic!("free")
-        };
+        let again = wait_released(
+            || match try_claim(&d, "00008020-000925043499002E", Holder::instance("ipad")).unwrap() {
+                Claim::Got(l) => Some(l),
+                Claim::Held(_) => None,
+            },
+            "free",
+        );
         let hold = again.hold();
         drop(again);
         assert!(matches!(try_claim(&d, "00008020-000925043499002E", Holder::probe("x")).unwrap(), Claim::Held(_)));
         drop(hold);
-        assert!(matches!(try_claim(&d, "00008020-000925043499002E", Holder::probe("default")).unwrap(), Claim::Got(_)));
+        let _reclaimed = wait_released(
+            || match try_claim(&d, "00008020-000925043499002E", Holder::probe("default")).unwrap() {
+                Claim::Got(l) => Some(l),
+                Claim::Held(_) => None,
+            },
+            "free after hold dropped",
+        );
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "one file per device");
         std::fs::remove_dir_all(d).unwrap();
     }
@@ -344,7 +367,13 @@ mod tests {
         l.describe(Holder::instance("phone").with_device(Some(&long))).unwrap();
         assert_eq!(holder(&d, "AAAA").unwrap().name.len(), 96);
         drop(l);
-        let Claim::Got(_p) = try_claim(&d, "aaaa", Holder::probe("phone")).unwrap() else { panic!() };
+        let _p = wait_released(
+            || match try_claim(&d, "aaaa", Holder::probe("phone")).unwrap() {
+                Claim::Got(l) => Some(l),
+                Claim::Held(_) => None,
+            },
+            "free after lease dropped",
+        );
         assert!(holder(&d, "AAAA").unwrap().is_probe());
         for bad in ["", "../x", "a/b", "a b"] {
             assert!(try_claim(&d, bad, Holder::probe("x")).is_err(), "{bad:?}");

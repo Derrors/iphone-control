@@ -651,7 +651,7 @@ mod tests {
 
     #[test]
     fn passcode_file_is_per_device_and_stays_in_its_dir() {
-        let cfg = crate::Config::from_env(std::path::Path::new("/data"));
+        let cfg = crate::Config::for_test(std::path::Path::new("/data"));
         assert_eq!(
             cfg.passcode_file_for("00008020-000925043499002E"),
             cfg.passcodes_dir().join("00008020-000925043499002E")

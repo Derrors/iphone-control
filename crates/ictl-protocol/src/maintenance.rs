@@ -94,7 +94,10 @@ fn remember(dir: &Path, journal: &Path) -> io::Result<()> {
     ictl_fs::write_atomic_in_existing(dir, "maintenance.pending", journal.as_os_str().as_bytes(), 0o600)
 }
 
-fn shared_in(dir: &Path) -> io::Result<File> {
+/// Takes a shared maintenance lease inside `dir` (checking `maintenance.pending`). Production callers use
+/// [`shared`] so every installation shares one host-wide directory; tests may pass a temporary directory via
+/// `shared_in` to avoid touching the developer's `HOME` or contending with a live host update.
+pub fn shared_in(dir: &Path) -> io::Result<File> {
     let lease = lock(dir, libc::LOCK_SH)?;
     if let Some(journal) = pending(dir)? {
         return Err(io::Error::new(

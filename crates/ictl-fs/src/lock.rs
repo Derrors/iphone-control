@@ -44,8 +44,8 @@ impl FileLock {
 
     /// Acquires an exclusive lock on an already-opened [`File`] without blocking.
     ///
-    /// On failure, returns the original [`File`] alongside the error so retry loops can reuse the descriptor
-    /// without ever holding an unlocked or raw locked `File`.
+    /// On failure, returns the original unlocked [`File`] alongside the error so retry loops can reuse the
+    /// descriptor while ensuring locked descriptors always remain wrapped in [`FileLock`].
     pub fn try_lock_exclusive_file(file: File) -> Result<Self, (File, io::Error)> {
         match try_flock_nonblocking(&file, true) {
             Ok(()) => Ok(Self(file)),

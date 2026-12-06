@@ -1494,4 +1494,21 @@ mod tests {
         let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
         assert!(!super::viewer_answers(free, "ipad").await, "nothing listening");
     }
+
+    #[tokio::test]
+    async fn take_lock_returns_none_while_held_and_blocks_recover() {
+        let (m, tmp) = two();
+        let record = tmp.path().join(RECORD);
+        std::fs::write(&record, b"untouched").unwrap();
+        let held = take_lock(&m.root()).unwrap().expect("free");
+        assert!(take_lock(&m.root()).unwrap().is_none(), "second take_lock maps WouldBlock to None");
+        let err = recover_with(&m, "1.1.0").await.unwrap_err().to_string();
+        assert!(
+            err.contains("还在运行") || err.contains("still running"),
+            "recover_with must report running updater: {err}"
+        );
+        assert_eq!(std::fs::read(&record).unwrap(), b"untouched");
+        drop(held);
+        assert!(take_lock(&m.root()).unwrap().is_some(), "lock must be free immediately after drop");
+    }
 }

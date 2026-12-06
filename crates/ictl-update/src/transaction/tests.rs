@@ -168,20 +168,6 @@ fn spawn_fixture(spawn: impl Fn() -> io::Result<Child>) -> io::Result<Child> {
     spawn()
 }
 
-/// [`Store::open`] once the updater lock is free: a test that spawns a process meanwhile briefly holds a copy of a
-/// dropped lock's descriptor in the child until it execs, and the lock with it (as in `maintenance::tests`)
-fn open_once_free(binary: &Path, receipt: PathBuf) -> Store {
-    for _ in 0..100 {
-        match Store::open(binary, receipt.clone()) {
-            Err(e) if e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::WouldBlock) => {
-                std::thread::sleep(Duration::from_millis(20))
-            }
-            r => return r.unwrap(),
-        }
-    }
-    Store::open(binary, receipt).unwrap()
-}
-
 impl Fixture {
     fn new(reported: &str) -> Self {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
@@ -329,7 +315,7 @@ async fn interrupted_worker() {
     let dir = PathBuf::from(dir);
     let b = dir.join("iphone-control");
     let c = dir.join("patch");
-    let store = open_once_free(&b, dir.join("receipt.json"));
+    let store = Store::open(&b, dir.join("receipt.json")).unwrap();
     let old = receipt(&b, "0.2.0", digest(&b).unwrap());
     let new = receipt(&b, "0.2.1", digest(&c).unwrap());
     let host = Interrupted {
@@ -375,7 +361,7 @@ async fn recovers_after_process_death_using_only_durable_records() {
             "{phase}: the worker ended otherwise ({status}):\n{}",
             fs::read_to_string(&log).unwrap_or_default()
         );
-        let store = open_once_free(&binary, receipt_file);
+        let store = Store::open(&binary, receipt_file).unwrap();
         let mut tx: Transaction = read_json(&store.journal()).unwrap().unwrap();
         assert_eq!(
             digest(&store.binary).unwrap(),

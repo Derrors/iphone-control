@@ -335,17 +335,7 @@ mod tests {
         let a = try_lead(&p).expect("free");
         assert!(try_lead(&p).is_none(), "held");
         drop(a);
-        // Another test in the same binary may fork/exec a child that transiently inherits the flock fd until exec.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let reclaimed = loop {
-            if let Some(f) = try_lead(&p) {
-                break Some(f);
-            }
-            if Instant::now() >= deadline {
-                break None;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
+        let reclaimed = try_lead(&p);
         assert!(reclaimed.is_some(), "leader lock should be free once holder drops");
         drop(reclaimed);
         std::fs::remove_file(p).unwrap();

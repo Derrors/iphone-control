@@ -700,7 +700,9 @@ mod tests {
         let held = ictl_fs::FileLock::lock_exclusive(&socket.with_extension("lock")).unwrap();
         assert!(ictl_daemon::try_lifecycle_lock(&socket).unwrap().is_none());
         drop(held);
-        // A parallel test may have forked with this descriptor. Use the same bounded wait as instance remove.
+        let free = ictl_daemon::try_lifecycle_lock(&socket).unwrap();
+        assert!(free.is_some(), "lifecycle lock should be free immediately after drop");
+        drop(free);
         assert!(held_lifecycle(tmp.path(), "tablet", &socket).await.unwrap().is_some());
         let never = tmp.path().join("other/ctl.sock");
         assert!(ictl_daemon::try_lifecycle_lock(&never).unwrap().is_some(), "never started: free");

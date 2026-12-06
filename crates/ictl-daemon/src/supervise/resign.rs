@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use crate::core::{Daemon, DeviceProfile, Inner, PersistedIo};
+use crate::core::{Daemon, DeviceProfile, Inner};
 use crate::machine::DeviceState;
 use crate::notify::Event;
 
@@ -342,7 +342,7 @@ impl Daemon {
                         ictl_l10n::tr!("这台手机上没有装当前 Apple ID 签的 WDA,不自动重签;要装就运行 iphone-control setup", "No WDA signed by the current Apple ID on this phone, not re-signing automatically; run iphone-control setup to install it").into()
                     );
                 }
-                if let Some(left) = g.dev.device_profile.left(&g.persisted)
+                if let Some(left) = g.dev.device_profile.left_with_fallback(g.persisted.profile_expires)
                     && left > self.cfg.resign_min
                 {
                     return Ok(ictl_l10n::trf!(

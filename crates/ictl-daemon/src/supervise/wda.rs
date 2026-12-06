@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use ictl_device::{Device, DeviceError, LogStream, Tunnel};
 use ictl_wda::{WdaClient, WdaError, WdaRunner, http::DeviceTransport};
 
-use crate::core::{Daemon, DeviceProfile, Inner, PersistedIo, close_tunnel_only};
+use crate::core::{Daemon, DeviceProfile, Inner, close_tunnel_only};
 use crate::detached;
 use crate::machine::DeviceState;
 use crate::notify::Event;

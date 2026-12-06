@@ -530,7 +530,7 @@ pub(super) fn alert_parts(els: &[Value]) -> (Value, Vec<Value>) {
 
 /// The recorded screen size, only if it belongs to `udid` (a size recorded by an older version, without
 /// a device, is used as is, like the daemon does)
-pub(super) fn screen_of(p: &ictl_protocol::Persisted, udid: &str) -> Option<ictl_protocol::ScreenSize> {
+pub(super) fn screen_of(p: &ictl_protocol::PersistedView, udid: &str) -> Option<ictl_protocol::ScreenSize> {
     p.screen_for(Some(udid)).map(|s| s.portrait())
 }
 

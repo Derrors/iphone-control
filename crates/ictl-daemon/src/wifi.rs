@@ -1,7 +1,7 @@
 //! Per-device wireless enrollment and revocation. Only USB can grant access.
 use ictl_device::{Device, Link};
 
-use crate::core::{Daemon, Inner, PersistedIo};
+use crate::core::{Daemon, Inner};
 
 pub(crate) fn finder_hint() -> &'static str {
     ictl_l10n::tr!(

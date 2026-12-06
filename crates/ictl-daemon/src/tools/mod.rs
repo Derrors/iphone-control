@@ -23,7 +23,7 @@ use ictl_wda::client::SPRINGBOARD;
 use ictl_wda::http::DeviceTransport;
 use ictl_wda::{Launch, WdaClient, WdaError};
 
-use crate::core::{After, Daemon, Inner, PersistedIo, Route, wda_down, wda_unavailable};
+use crate::core::{After, Daemon, Inner, Route, wda_down, wda_unavailable};
 use crate::error::Error;
 use crate::imaging::{self, fmt_g};
 use crate::notify::Event;

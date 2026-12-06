@@ -47,8 +47,10 @@ mod unlock;
 
 pub(crate) use dispatch::{TaskCheck, checks_endpoint, in_background};
 pub use ictl_protocol::{DaemonSnapshot as Snapshot, DisplayGeometry, Elsewhere, InstanceIdentity};
-pub(crate) use persist::PersistedIo;
-pub use persist::{ButtonWays, DetachedWda, DeviceProfile, Persisted, ResignRecord, wda_profile, wda_profile_expiry};
+pub(crate) use persist::{ButtonWays, Persisted};
+#[cfg(test)]
+pub(crate) use persist::{DetachedWda, ResignRecord};
+pub use persist::{DeviceProfile, wda_profile, wda_profile_expiry};
 
 /// 一次请求的附带条件（来自请求里的 [`ictl_protocol::CANCEL_ON_CLOSE`]、[`ictl_protocol::EXPECT_UDID`]）
 #[derive(Default)]
@@ -889,7 +891,7 @@ impl Daemon {
             display: None,
             pinned: cfg.udid.clone().or_else(|| inner.persisted.selected_udid.clone()),
             pinned_by_env: cfg.udid.is_some(),
-            persisted: inner.persisted.clone(),
+            persisted: inner.persisted.to_wire(),
             device_profile: DeviceProfile::NotChecked,
             native: false,
             auto_unlock: false,
@@ -1351,7 +1353,7 @@ impl Daemon {
             display: g.dev.display.clone(),
             pinned,
             pinned_by_env: self.cfg.udid.is_some(),
-            persisted: g.persisted.clone(),
+            persisted: g.persisted.to_wire(),
             device_profile: g.dev.device_profile.clone(),
             native: self.native(g),
             auto_unlock: unlock.enabled(),

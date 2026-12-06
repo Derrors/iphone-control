@@ -311,7 +311,7 @@ impl Daemon {
                     }
                     _ => ictl_l10n::tr!("描述文件", "The provisioning profile"),
                 };
-                match g.dev.device_profile.left(&g.persisted) {
+                match g.dev.device_profile.left_with_fallback(g.persisted.profile_expires) {
                     _ if g.dev.device_profile == DeviceProfile::Missing => {
                         out.push(
                             ictl_l10n::tr!("❌ 这台手机上没有装当前 Apple ID 签的 WDA\n     → iphone-control setup(会把这台手机注册到 Apple ID 并装上 WDA)", "❌ No WDA signed by the current Apple ID on this phone\n     → iphone-control setup (registers this phone with the Apple ID and installs WDA)")

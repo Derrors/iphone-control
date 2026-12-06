@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::io::Write as _;
-use std::path::Path;
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -95,6 +94,8 @@ struct PrincipalDevices {
     state: Mutex<PrincipalMap>,
     io_lock: Mutex<()>,
     path: Option<PathBuf>,
+    #[cfg(test)]
+    persist_count: AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -138,7 +139,13 @@ impl PrincipalDevices {
                 state.entries.insert(k, dev);
             }
         }
-        Self { state: Mutex::new(state), io_lock: Mutex::new(()), path }
+        Self {
+            state: Mutex::new(state),
+            io_lock: Mutex::new(()),
+            path,
+            #[cfg(test)]
+            persist_count: AtomicU64::new(0),
+        }
     }
 
     fn get(&self, principal: &str) -> Option<SessionDevice> {
@@ -212,40 +219,10 @@ impl PrincipalDevices {
             bytes.push(b'\n');
             bytes
         };
-        let _ = write_atomic_private(path, &payload);
+        #[cfg(test)]
+        self.persist_count.fetch_add(1, Ordering::SeqCst);
+        let _ = ictl_fs::write_atomic_path(path, &payload, 0o600);
     }
-}
-
-/// Atomically writes `data` to `path` with `0o600` permissions on Unix via a sibling temp file + `sync_all` + rename.
-fn write_atomic_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("mcp-devices.json");
-    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
 }
 
 /// Handle to the HTTP `/mcp` per-principal device store ([`http_service_with_state`]), allowing the host server
@@ -1019,15 +996,28 @@ mod principal_tests {
             );
         }
         assert_eq!(devices.state.lock().unwrap().entries.len(), MAX_PRINCIPAL_DEVICES);
+        assert_eq!(devices.persist_count.load(Ordering::SeqCst), 300);
         assert!(devices.get("fp-000").is_none(), "oldest entries must be evicted");
         let kept = devices.get("fp-299").expect("newest entries must be retained");
         assert!(kept.inherited, "values loaded from PrincipalDevices are marked inherited");
+        // Setting the exact same device again must not trigger another disk write.
+        devices.set("fp-299", &SessionDevice { udid: "UDID-299".into(), label: "Dev 299".into(), inherited: false });
+        assert_eq!(devices.persist_count.load(Ordering::SeqCst), 300, "unchanged set must skip persisting to disk");
+        // Changing the device (or label) must persist.
+        devices.set("fp-299", &SessionDevice { udid: "UDID-299B".into(), label: "Dev 299B".into(), inherited: false });
+        assert_eq!(devices.persist_count.load(Ordering::SeqCst), 301);
+
         let reloaded = PrincipalDevices::load(Some(state_path.clone()));
         assert_eq!(reloaded.state.lock().unwrap().entries.len(), MAX_PRINCIPAL_DEVICES);
+        assert_eq!(reloaded.get("fp-299").unwrap().udid, "UDID-299B");
 
         let active: HashSet<String> = ["fp-299".to_owned()].into_iter().collect();
         reloaded.retain(&active);
         assert_eq!(reloaded.state.lock().unwrap().entries.len(), 1);
+        assert_eq!(reloaded.persist_count.load(Ordering::SeqCst), 1);
+        // Repeating retain when nothing is orphaned must also skip persisting.
+        reloaded.retain(&active);
+        assert_eq!(reloaded.persist_count.load(Ordering::SeqCst), 1, "no-op retain must skip persisting to disk");
         let disk: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
         assert!(disk.get("fp-299").is_some() && disk.get("fp-298").is_none());
         let _ = std::fs::remove_dir_all(&dir);

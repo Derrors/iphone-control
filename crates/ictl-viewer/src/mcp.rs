@@ -246,6 +246,10 @@ mod tests {
             assert_eq!(s1_blocked["result"]["structuredContent"]["stage"], "preflight");
             let s1_msg = s1_blocked["result"]["content"][0]["text"].as_str().unwrap();
             assert!(s1_msg.contains("PHONE-A") && s1_msg.contains("IPAD-B"), "{s1_msg}");
+            assert!(
+                !s1_msg.contains("该令牌上次操作的设备是") && !s1_msg.contains("last acted on"),
+                "same-session switch must use active-session wording, not inherited wording: {s1_msg}"
+            );
         }
 
         // 3. Simulate full viewer restart: Instance #2 loads `mcp-devices.json` (fp-p1 -> IPAD-B).
@@ -269,8 +273,9 @@ mod tests {
             msg.contains("IPAD-B")
                 && msg.contains("PHONE-C")
                 && msg.contains("iphone_status")
-                && msg.contains("iphone_select_device"),
-            "inherited switch error must name both devices and give actionable recovery tools: {msg}"
+                && msg.contains("iphone_select_device")
+                && (msg.contains("该令牌上次操作的设备是") || msg.contains("last acted on")),
+            "inherited switch error must use distinct inherited wording, name both devices, and give actionable recovery tools: {msg}"
         );
 
         // 4. Brand-new principal fp-p2 has no prior history and acts on PHONE-C without false refusal.

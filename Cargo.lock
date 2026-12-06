@@ -2060,6 +2060,7 @@ version = "0.3.8"
 dependencies = [
  "anyhow",
  "http",
+ "ictl-fs",
  "ictl-l10n",
  "ictl-protocol",
  "rmcp",

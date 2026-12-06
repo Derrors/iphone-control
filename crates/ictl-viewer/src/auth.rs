@@ -853,6 +853,14 @@ mod tests {
 
     #[test]
     fn principal_id_is_unique_per_token_secret_and_generation_tracks_reloads() {
+        // Golden vector: SHA-256(b"ictl-mcp-principal\0" || b"test-token-vector")[..16].
+        // Pins the domain-separation prefix and truncation so future refactors cannot silently drop it.
+        assert_eq!(
+            principal_id("test-token-vector"),
+            "0da494c0c9ed75d825f1c3cf77d01f12",
+            "principal_id must keep its domain-separated SHA-256 golden vector"
+        );
+
         let tmp = tempfile::tempdir().unwrap();
         let auth = Auth::load(tmp.path(), 8202).unwrap();
         let g1 = auth.generation();

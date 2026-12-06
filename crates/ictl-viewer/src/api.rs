@@ -106,6 +106,7 @@ pub(super) fn state_of(s: &DeviceState) -> (&'static str, Option<String>) {
         DeviceState::Ready => ("Ready", None),
         DeviceState::ClaimedElsewhere { .. } => ("ClaimedElsewhere", None),
         DeviceState::NeedsSelection => ("NeedsSelection", None),
+        DeviceState::Unknown => ("Unknown", None),
     }
 }
 

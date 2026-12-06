@@ -120,6 +120,11 @@ test('multi-instance device switcher labels/disables elsewhere devices, hides au
 
   context.S.daemon = { state: 'ClaimedElsewhere', claimed_by: 'work', state_text: '' };
   assert.ok(stageNote().includes('work'));
+
+  context.S.daemon = { state: 'Unknown', state_text: '未知状态（请升级客户端）' };
+  assert.equal(stageNote(), '未知状态（请升级客户端）');
+  context.S.daemon = { state: 'Unknown', state_text: '' };
+  assert.equal(stageNote(), '未知状态（请升级客户端）');
 });
 
 test('renderManual preserves noSwitch and elsewhere locks, and applyInfo upgrades MJPEG when encoder probe finishes', () => {

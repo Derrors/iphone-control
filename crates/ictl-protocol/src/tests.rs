@@ -288,3 +288,360 @@ fn response_device_is_omitted_when_none_and_roundtrips() {
     let decoded: Response = serde_json::from_str(&wire).unwrap();
     assert_eq!(decoded.device(), Some(&dev));
 }
+
+/// Golden test pinning every `Request` variant's wire `op` name and round-trip serialization.
+/// The exhaustive match intentionally has no wildcard arm so adding a variant forces adding a golden fixture.
+#[test]
+fn all_request_variants_keep_stable_wire_op_names() {
+    fn expected_op(r: &Request) -> &'static str {
+        match r {
+            Request::Status => "status",
+            Request::ScreenStream => "screen_stream",
+            Request::MjpegStream => "mjpeg_stream",
+            Request::Screenshot { .. } => "screenshot",
+            Request::ListElements { .. } => "list_elements",
+            Request::ScrollCollect(_) => "scroll_collect",
+            Request::Tap { .. } => "tap",
+            Request::TapSequence { .. } => "tap_sequence",
+            Request::TapElement { .. } => "tap_element",
+            Request::LongPress { .. } => "long_press",
+            Request::Swipe { .. } => "swipe",
+            Request::TypeText { .. } => "type_text",
+            Request::ReplaceText { .. } => "replace_text",
+            Request::PressButton { .. } => "press_button",
+            Request::Touch { .. } => "touch",
+            Request::ListApps { .. } => "list_apps",
+            Request::LaunchApp { .. } => "launch_app",
+            Request::TerminateApp { .. } => "terminate_app",
+            Request::OpenUrl { .. } => "open_url",
+            Request::Settle { .. } => "settle",
+            Request::AlertCheck => "alert_check",
+            Request::WaitFor { .. } => "wait_for",
+            Request::WaitForDisappearance { .. } => "wait_for_disappearance",
+            Request::Daemon => "daemon",
+            Request::Doctor => "doctor",
+            Request::Resign { .. } => "resign",
+            Request::UnlockReset => "unlock_reset",
+            Request::UnlockResetDevice { .. } => "unlock_reset_device",
+            Request::SetupStep { .. } => "setup_step",
+            Request::PinCurrent { .. } => "pin_current",
+            Request::WdaForward { .. } => "wda_forward",
+            Request::ListDevices { .. } => "list_devices",
+            Request::Wifi { .. } => "wifi",
+            Request::WifiList => "wifi_list",
+            Request::SelectDevice { .. } => "select_device",
+            Request::AppLogs { .. } => "app_logs",
+            Request::CrashReports { .. } => "crash_reports",
+            Request::InstallApp { .. } => "install_app",
+            Request::UninstallApp { .. } => "uninstall_app",
+            Request::WebTargets => "web_targets",
+            Request::WebEval { .. } => "web_eval",
+            Request::TaskOpen { .. } => "task_open",
+            Request::TaskEvents { .. } => "task_events",
+            Request::TaskList => "task_list",
+            Request::TaskControl { .. } => "task_control",
+            Request::TaskAgent => "task_agent",
+            Request::TaskCheck => "task_check",
+            Request::TaskStep { .. } => "task_step",
+            Request::TaskStepDone { .. } => "task_step_done",
+            Request::TaskConfirm { .. } => "task_confirm",
+            Request::TaskNote { .. } => "task_note",
+            Request::TaskFinish { .. } => "task_finish",
+        }
+    }
+
+    let cases: Vec<Request> = vec![
+        Request::Status,
+        Request::ScreenStream,
+        Request::MjpegStream,
+        Request::Screenshot { region: Some((1.0, 2.0, 30.0, 40.0)), max_age_ms: 500 },
+        Request::ListElements { filter: "ok".into(), limit: 50, max_age_ms: 200, keep_locked: true },
+        Request::ScrollCollect(ScrollCollect {
+            down: true,
+            max_scrolls: 5,
+            filter: String::new(),
+            until: "Done".into(),
+            limit: 20,
+            x: Some(120.0),
+        }),
+        Request::Tap { x: 10.0, y: 20.0, count: 2 },
+        Request::TapSequence { points: vec![(1.0, 2.0), (3.0, 4.0)] },
+        Request::TapElement {
+            text: "OK".into(),
+            index: 0,
+            max_age_ms: 0,
+            scroll: Some(ScrollSearch { down: true, max: 3 }),
+            selector: ElementSelector { kind: Some("Button".into()), id: None, mode: MatchMode::Exact },
+        },
+        Request::LongPress { x: 10.0, y: 20.0, seconds: 1.5 },
+        Request::Swipe { from: (10.0, 200.0), to: (10.0, 50.0), seconds: 0.3, hold: 0.2 },
+        Request::TypeText { text: "hello".into(), submit: true },
+        Request::ReplaceText { text: "world".into(), submit: false },
+        Request::PressButton { button: "home".into() },
+        Request::Touch { phase: TouchPhase::Move, x: 5.0, y: 6.0 },
+        Request::ListApps { include_system: false },
+        Request::LaunchApp { app: "com.apple.Preferences".into() },
+        Request::TerminateApp { app: "com.apple.Preferences".into() },
+        Request::OpenUrl { url: "https://example.com".into() },
+        Request::Settle { max_ms: 1500 },
+        Request::AlertCheck,
+        Request::WaitFor { text: "Ready".into(), timeout_ms: 3000, selector: ElementSelector::default() },
+        Request::WaitForDisappearance {
+            text: "Loading".into(),
+            timeout_ms: 3000,
+            selector: ElementSelector::default(),
+        },
+        Request::Daemon,
+        Request::Doctor,
+        Request::Resign { force: true },
+        Request::UnlockReset,
+        Request::UnlockResetDevice { udid: Some("PHONE-1".into()) },
+        Request::SetupStep { udid: "PHONE-1".into(), step: SetupStepKind::PairStatus },
+        Request::PinCurrent { udid: "PHONE-1".into(), expect_token: "boot:1".into() },
+        Request::WdaForward { udid: "PHONE-1".into() },
+        Request::ListDevices { links: true },
+        Request::Wifi { udid: Some("PHONE-1".into()), on: true },
+        Request::WifiList,
+        Request::SelectDevice { device: "PHONE-1".into(), source: Some("cli".into()) },
+        Request::AppLogs { process: "Safari".into(), grep: "err".into(), since_secs: 60, limit: 50, errors_only: true },
+        Request::CrashReports { filter: "WDA".into(), name: String::new() },
+        Request::InstallApp { path: "/tmp/app.ipa".into() },
+        Request::UninstallApp { app: "com.example.app".into() },
+        Request::WebTargets,
+        Request::WebEval { target: "1".into(), expression: "document.title".into(), timeout_ms: 5000 },
+        Request::TaskOpen { title: "demo".into(), owner: "claude".into(), apps: vec!["com.apple.Preferences".into()] },
+        Request::TaskEvents { id: "t1".into() },
+        Request::TaskList,
+        Request::TaskControl {
+            id: "t1".into(),
+            action: "say".into(),
+            step: Some(2),
+            approve: true,
+            by: Some("viewer".into()),
+            for_pid: Some(42),
+            text: Some("hi".into()),
+        },
+        Request::TaskAgent,
+        Request::TaskCheck,
+        Request::TaskStep { tool: "iphone_tap".into(), args: serde_json::json!({"x": 1}), steer: true },
+        Request::TaskStepDone { step: 1, ok: true, ms: 12, text: "done".into(), steer: true },
+        Request::TaskConfirm { action: "pay".into(), detail: "confirm".into() },
+        Request::TaskNote { text: "checking".into() },
+        Request::TaskFinish { ok: true, summary: "all good".into() },
+    ];
+
+    let mut ops = std::collections::HashSet::new();
+    for req in &cases {
+        let want_op = expected_op(req);
+        assert!(ops.insert(want_op), "duplicate Request case for op={want_op}");
+        let wire = serde_json::to_string(req).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(val["op"].as_str(), Some(want_op), "unexpected op wire tag for {req:?}: {wire}");
+        let roundtrip: Request = serde_json::from_str(&wire).unwrap();
+        assert_eq!(&roundtrip, req, "round-trip mismatch for op={want_op}");
+    }
+    assert_eq!(ops.len(), 52, "update golden test list whenever Request variants change");
+}
+
+#[test]
+fn all_data_variants_round_trip_and_never_fall_into_unknown() {
+    // Exhaustive match with no `_` wildcard forces any newly added `Data` variant to be added here, which in turn
+    // catches forgetting to update the known-tag list inside `Data::deserialize`.
+    fn expected_tag(d: &Data) -> &'static str {
+        match d {
+            Data::Status(_) => "status",
+            Data::Devices { .. } => "devices",
+            Data::Elements { .. } => "elements",
+            Data::ScrollCollection { .. } => "scroll_collection",
+            Data::Apps { .. } => "apps",
+            Data::Alert { .. } => "alert",
+            Data::Busy => "busy",
+            Data::Unknown(_) => panic!("golden cases must not include Data::Unknown"),
+        }
+    }
+
+    let cases: Vec<Data> = vec![
+        Data::Status(StatusData {
+            wda_ready: true,
+            locked: Some(false),
+            possibly_locked: false,
+            foreground: Some("com.apple.Preferences".into()),
+            width: Some(430.0),
+            height: Some(932.0),
+            native: true,
+        }),
+        Data::Devices {
+            devices: vec![ListedDevice { udid: "u1".into(), name: "iPhone".into(), links: vec!["usb".into()] }],
+        },
+        Data::Elements {
+            elements: vec![ElementData {
+                kind: "Button".into(),
+                label: "OK".into(),
+                x: 10.0,
+                y: 20.0,
+                width: 80.0,
+                height: 44.0,
+            }],
+            matched_count: Some(1),
+            truncated: Some(false),
+            incomplete: Some(false),
+            incomplete_reason: None,
+        },
+        Data::ScrollCollection {
+            stop_reason: ScrollStop::Found,
+            scrolls: 2,
+            rows: vec![ScrollRow {
+                kind: "StaticText".into(),
+                label: "Row".into(),
+                name: "row-1".into(),
+                value: "1".into(),
+            }],
+            matched: Some(Box::new(ScrollMatch {
+                element: ElementData {
+                    kind: "Button".into(),
+                    label: "Target".into(),
+                    x: 10.0,
+                    y: 20.0,
+                    width: 50.0,
+                    height: 30.0,
+                },
+                point: (35.0, 35.0),
+            })),
+        },
+        Data::Apps { apps: vec![AppData { name: "Settings".into(), bundle_id: "com.apple.Preferences".into() }] },
+        Data::Alert { text: Some("Allow?".into()) },
+        Data::Busy,
+    ];
+
+    let mut tags = std::collections::HashSet::new();
+    for case in &cases {
+        let want_tag = expected_tag(case);
+        assert!(tags.insert(want_tag), "duplicate Data case for type={want_tag}");
+        let val = serde_json::to_value(case).unwrap();
+        assert_eq!(val["type"].as_str(), Some(want_tag), "unexpected type wire tag for {case:?}: {val}");
+        let roundtrip: Data = serde_json::from_value(val).unwrap();
+        assert!(!matches!(roundtrip, Data::Unknown(_)), "known Data variant {want_tag} fell into Data::Unknown");
+        assert_eq!(&roundtrip, case, "round-trip mismatch for Data type={want_tag}");
+    }
+    assert_eq!(tags.len(), 7, "update golden test list whenever Data variants change");
+}
+
+#[test]
+fn protocol_enums_and_data_tolerate_unknown_future_variants() {
+    // Unknown Delivery degrades fail-safely to Delivery::Unknown.
+    assert_eq!(serde_json::from_str::<Delivery>(r#""queued_later""#).unwrap(), Delivery::Unknown);
+    assert_eq!(serde_json::from_str::<Delivery>(r#""unknown""#).unwrap(), Delivery::Unknown);
+    assert_eq!(serde_json::to_string(&Delivery::Unknown).unwrap(), r#""unknown""#);
+
+    // Unknown FailureStage and ScrollStop deserialize to Unknown without breaking Responses.
+    assert_eq!(serde_json::from_str::<FailureStage>(r#""rate_limit""#).unwrap(), FailureStage::Unknown);
+    assert_eq!(serde_json::from_str::<ScrollStop>(r#""timeout""#).unwrap(), ScrollStop::Unknown);
+    let future_err: Response = serde_json::from_str(
+        r#"{"kind":"error","message":"later","failure":{"delivery":"deferred","stage":"handshake"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        future_err,
+        Response::Error {
+            message: "later".into(),
+            retry_as_gesture: false,
+            failure: Some(ActionFailure { delivery: Delivery::Unknown, stage: FailureStage::Unknown }),
+        }
+    );
+
+    // Unknown DeviceState (with or without extra fields) deserializes to DeviceState::Unknown, including inside snapshots.
+    assert_eq!(serde_json::from_str::<DeviceState>(r#"{"state":"calibrating"}"#).unwrap(), DeviceState::Unknown);
+    assert_eq!(
+        serde_json::from_str::<DeviceState>(r#"{"state":"calibrating","progress":42,"detail":"step"}"#).unwrap(),
+        DeviceState::Unknown
+    );
+    assert!(!DeviceState::Unknown.describe().is_empty());
+    let snap: DaemonSnapshot = serde_json::from_str(r#"{"state":{"state":"future_phase","extra":true}}"#).unwrap();
+    assert_eq!(snap.state, DeviceState::Unknown);
+
+    // Unknown Data variant inside Response::Text preserves raw JSON losslessly and round-trips cleanly.
+    let raw_data = serde_json::json!({"type": "future_metrics", "fps": 60, "tags": ["a", "b"]});
+    let resp_json = serde_json::json!({"kind": "text", "text": "metrics", "data": raw_data}).to_string();
+    let decoded: Response = serde_json::from_str(&resp_json).unwrap();
+    assert_eq!(
+        decoded,
+        Response::Text {
+            text: "metrics".into(),
+            outcome: None,
+            data: Some(Data::Unknown(raw_data.clone())),
+            device: None
+        }
+    );
+    let reencoded: serde_json::Value = serde_json::from_str(&serde_json::to_string(&decoded).unwrap()).unwrap();
+    assert_eq!(reencoded["data"], raw_data);
+
+    // Known Data variants still validate strictly; missing "type" is rejected rather than hidden as Unknown.
+    assert!(serde_json::from_str::<Data>(r#"{"type":"apps","apps":"not_an_array"}"#).is_err());
+    assert!(serde_json::from_str::<Data>(r#"{"apps":[]}"#).is_err());
+    assert!(serde_json::from_str::<Data>(r#"42"#).is_err());
+}
+
+#[test]
+fn legacy_wire_fixtures_deserialize_compatibly() {
+    // Legacy client requests omitting newer optional fields.
+    assert_eq!(
+        serde_json::from_str::<Request>(r#"{"op":"screenshot","region":null}"#).unwrap(),
+        Request::Screenshot { region: None, max_age_ms: 0 }
+    );
+    assert_eq!(
+        serde_json::from_str::<Request>(r#"{"op":"list_elements","filter":"","limit":50}"#).unwrap(),
+        Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false }
+    );
+    assert_eq!(
+        serde_json::from_str::<Request>(r#"{"op":"list_devices"}"#).unwrap(),
+        Request::ListDevices { links: false }
+    );
+    assert_eq!(
+        serde_json::from_str::<Request>(r#"{"op":"select_device","device":"auto"}"#).unwrap(),
+        Request::SelectDevice { device: "auto".into(), source: None }
+    );
+    assert_eq!(
+        serde_json::from_str::<Request>(r#"{"op":"task_step","tool":"iphone_tap"}"#).unwrap(),
+        Request::TaskStep { tool: "iphone_tap".into(), args: serde_json::Value::Null, steer: false }
+    );
+
+    // Legacy daemon responses omitting newer fields (outcome/data/device/geometry/failure/native/matched_count).
+    assert_eq!(
+        serde_json::from_str::<Response>(r#"{"kind":"text","text":"ok"}"#).unwrap(),
+        Response::Text { text: "ok".into(), outcome: None, data: None, device: None }
+    );
+    assert_eq!(
+        serde_json::from_str::<Response>(r#"{"kind":"image","jpeg_base64":"AA==","caption":"cap"}"#).unwrap(),
+        Response::Image { jpeg_base64: "AA==".into(), caption: "cap".into(), geometry: None, device: None }
+    );
+    let legacy_status: Data = serde_json::from_str(
+        r#"{"type":"status","wda_ready":true,"locked":false,"possibly_locked":false,"foreground":null,"width":393.0,"height":852.0}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        legacy_status,
+        Data::Status(StatusData {
+            wda_ready: true,
+            locked: Some(false),
+            possibly_locked: false,
+            foreground: None,
+            width: Some(393.0),
+            height: Some(852.0),
+            native: false,
+        })
+    );
+    let legacy_elements: Data = serde_json::from_str(r#"{"type":"elements","elements":[]}"#).unwrap();
+    assert_eq!(
+        legacy_elements,
+        Data::Elements {
+            elements: Vec::new(),
+            matched_count: None,
+            truncated: None,
+            incomplete: None,
+            incomplete_reason: None,
+        }
+    );
+    let legacy_snap: DaemonSnapshot = serde_json::from_str(r#"{"state":{"state":"ready"}}"#).unwrap();
+    assert_eq!(legacy_snap.state, DeviceState::Ready);
+    assert_eq!(legacy_snap.attachment_endpoint(), AttachmentEndpoint::Legacy);
+}

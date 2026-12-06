@@ -84,6 +84,7 @@ impl Daemon {
                     }
                     ScrollStop::Limit => ictl_l10n::tr!("已达到行数上限", "row limit reached"),
                     ScrollStop::MaxScrolls => ictl_l10n::tr!("已达到滚动次数上限", "scroll limit reached"),
+                    ScrollStop::Unknown => ictl_l10n::tr!("滚动已停止", "scrolling stopped"),
                 };
                 let n = rows.len();
                 let mut text = ictl_l10n::trf!(

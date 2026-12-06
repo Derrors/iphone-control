@@ -18,15 +18,21 @@ You need Rust 1.89 or later (CI pins 1.99.1) and a C compiler. Everything except
 ```bash
 # --all-features also builds the debug-cmds feature, as CI does
 cargo test --workspace --all-features --locked
+# regression-case catalog and device-test helper checks (offline, no phone needed)
+python3 tests/check_regression_cases.py
+python3 -m unittest discover -s tests/device -p 'test_*.py'
 # Linux/macOS PTY regression; temporary settings only, no daemon or device actions
 python3 tests/terminal.py --binary target/debug/iphone-control --test-dir target/debug/deps
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+# rustdoc link checks (public items and private comments)
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked --document-private-items
 # the control page's tests (Node 22, no packages): the page is crates/ictl-viewer/web/, put together by build.rs
 node --test tests/viewer/*.test.mjs
 # headless Chrome / Chromium CDP smoke test (Node 22, no packages; isolated temp dir & mock daemon, no device touched)
 node tests/viewer/smoke.mjs --binary target/debug/iphone-control
 # vendor/ is upstream code and isn't formatted; check only this repository's packages:
-for p in ictl-fs ictl-ax ictl-ui ictl-l10n ictl-webinspector ictl-device ictl-wda ictl-sign ictl-unlock ictl-daemon ictl-mcp ictl-protocol ictl-video ictl-update ictl-viewer iphone-control; do cargo fmt -p $p -- --check; done
+for p in ictl-ax ictl-fs ictl-ui ictl-l10n ictl-webinspector ictl-device ictl-wda ictl-sign ictl-unlock ictl-daemon ictl-mcp ictl-protocol ictl-video ictl-update ictl-viewer iphone-control; do cargo fmt -p $p -- --check; done
 ```
 
 Or, without Rust installed:
@@ -154,7 +160,7 @@ Part 2 checks that a change doesn't break what already works; this part shows th
 
 - Keep them focused; describe what changed and why.
 - The tests above pass and are reported in the template ([Required tests](#required-tests)). Bug fixes and features without real-device results are not merged.
-- Required CI checks (`rust`, `msrv`, `secrets`, `packages`) must pass: format, clippy with `-D warnings`, unit tests, headless Chrome viewer smoke tests and terminal-menu PTY tests on Linux, the MSRV check, gitleaks, and package checks (`.deb`, `install.sh`, the Homebrew formula). PRs also run `audit` (`cargo audit` dependency advisory check); `macos` (clippy, tests, and `x86_64-apple-darwin` check) is reported on PRs as a non-blocking check so GitHub macOS runner queues don't block merges; if it fails, check whether the failure is real before merging code changes.
+- Required CI checks (`rust`, `msrv`, `secrets`, `packages`) must pass: format, clippy with `-D warnings`, rustdoc (`-D warnings`, public and private items), regression-case and device-helper checks, unit tests, headless Chrome viewer smoke tests and terminal-menu PTY tests on Linux, the MSRV check, gitleaks, and package checks (`.deb`, `install.sh`, the Homebrew formula). PRs also run `audit` (`cargo audit` dependency advisory check); `macos` (clippy, tests, and `x86_64-apple-darwin` check) is reported on PRs as a non-blocking check so GitHub macOS runner queues don't block merges; if it fails, check whether the failure is real before merging code changes.
 - User-visible changes get a line in [CHANGELOG.md](CHANGELOG.md) and [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md) under *Unreleased* (a Chinese line is welcome but optional for outside contributors; maintainers add it before release). See [Changelog entries](#changelog-entries).
 
 ### Changelog entries

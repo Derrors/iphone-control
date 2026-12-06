@@ -117,7 +117,7 @@ pub fn write(dir: &Path, udid: &str, mut r: Record) -> io::Result<Record> {
     let before = read(dir, udid).ok().flatten().map_or(0, |o| o.generation);
     r.generation = (before + 1).max(floor);
     let data = serde_json::to_vec_pretty(&r).map_err(io::Error::other)?;
-    ictl_unlock::durable::write_atomic(dir, &name, &data, 0o600)?;
+    ictl_fs::write_atomic(dir, &name, &data, 0o600)?;
     Ok(r)
 }
 
@@ -165,7 +165,7 @@ pub fn add_intent(dir: &Path, udid: &str, i: &Intent) -> io::Result<()> {
     let id: String = i.owner_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(40).collect();
     let name = format!("{u}.intent-{id}-{}.json", uuid::Uuid::new_v4().simple());
     let data = serde_json::to_vec_pretty(i).map_err(io::Error::other)?;
-    ictl_unlock::durable::write_atomic(dir, &name, &data, 0o600)
+    ictl_fs::write_atomic(dir, &name, &data, 0o600)
 }
 
 /// The intents for `udid` consumed against `record`: one that still matches it (its generation and process) means

@@ -544,11 +544,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         build_timeout_detail(self.opened_at, &self.last_frame_nanos, op, phase, started, budget, skipped_replies)
     }
 
-    /// The last tree the phone pushed
-    pub fn latest(&self) -> Option<Arc<PushedAt>> {
-        self.pushes.borrow().clone()
-    }
-
     /// Waits up to `timeout` for a tree pushed after `since`, preferring a complete one: an initial tree is
     /// returned only when no complete one follows within `timeout`
     pub async fn wait_push(&self, since: Instant, timeout: Duration) -> Option<Arc<PushedAt>> {
@@ -685,23 +680,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         Ok(r)
     }
 
-    /// The frontmost application's element
-    pub async fn frontmost_app(&self) -> Result<ObjectRef> {
-        self.frontmost_app_within(REQUEST_TIMEOUT).await
-    }
-
-    /// Like [`Self::frontmost_app`], bounded to `budget.min(REQUEST_TIMEOUT)`.
+    /// The frontmost application's element, bounded to `budget.min(REQUEST_TIMEOUT)`.
     pub async fn frontmost_app_within(&self, budget: Duration) -> Result<ObjectRef> {
         let r = self.request_within(request::FRONTMOST_APP, None, &[], budget.min(REQUEST_TIMEOUT)).await?;
         tree::object_ref(&r.result).ok_or_else(|| AxError::Protocol("no frontmost app".into()))
     }
 
-    /// The application element of process `pid`, in front or not
-    pub async fn app_object(&self, pid: i64) -> Result<ObjectRef> {
-        self.app_object_within(pid, REQUEST_TIMEOUT).await
-    }
-
-    /// Like [`Self::app_object`], bounded to `budget.min(REQUEST_TIMEOUT)`.
+    /// The application element of process `pid` (in front or not), bounded to `budget.min(REQUEST_TIMEOUT)`.
     pub async fn app_object_within(&self, pid: i64, budget: Duration) -> Result<ObjectRef> {
         let r = self
             .request_matching_within(
@@ -726,31 +711,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         }
     }
 
-    /// The attributes [`attr::WALK`] of one element
-    pub async fn attributes(&self, object: ObjectRef) -> Result<Obj> {
-        let list = Param::Ints(attr::WALK.to_vec());
-        Ok(self.request(request::ATTRIBUTES, Some(object), &[("attributes", list)]).await?.result)
-    }
-
     /// `root` and the elements under it, depth first in reading order, each with [`attr::WALK`]: at most `limit` of
     /// them, within `budget`. Requests are pipelined with a sliding window of up to `BATCH` in flight. Elements with
-    /// any of the traits `prune` are listed, but not walked into. Also says whether the walk got to the end.
+    /// any of the traits `prune` are listed, but not walked into. Returns the specific [`WalkCutoff`] reason when the
+    /// walk stopped early.
     ///
     /// This is how the screen is read: the phone pushes a tree by itself only when the frontmost app changes (and on
     /// connecting), not when an app changes its own screen (iPhone 15 Pro Max, iOS 27.2.1, 2026-11-15).
     /// Asking for a tree dump (request type 11) closes the connection
-    pub async fn walk(
-        &self,
-        root: ObjectRef,
-        limit: usize,
-        budget: Duration,
-        prune: u64,
-    ) -> Result<(Vec<Element>, bool)> {
-        let (els, cutoff) = self.walk_report(root, limit, budget, prune).await?;
-        Ok((els, cutoff.is_none()))
-    }
-
-    /// Same as [`Self::walk`], returning the specific [`WalkCutoff`] reason when the walk stopped early
     pub async fn walk_report(
         &self,
         root: ObjectRef,
@@ -1091,20 +1059,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         }
     }
 
-    /// The elements under `root` as [`Self::walk`] reads them, without the root: the `parent` indexes point into the
-    /// returned list (None for the root's children)
-    pub async fn walk_children(
-        &self,
-        root: ObjectRef,
-        limit: usize,
-        budget: Duration,
-        prune: u64,
-    ) -> Result<(Vec<Element>, bool)> {
-        let (els, cutoff) = self.walk_children_report(root, limit, budget, prune).await?;
-        Ok((els, cutoff.is_none()))
-    }
-
-    /// Same as [`Self::walk_children`], returning the specific [`WalkCutoff`] reason when the walk stopped early
+    /// The elements under `root` as [`Self::walk_report`] reads them, without the root (the `parent` indexes point
+    /// into the returned list, `None` for the root's children), returning the specific [`WalkCutoff`] reason when the
+    /// walk stopped early
     pub async fn walk_children_report(
         &self,
         root: ObjectRef,

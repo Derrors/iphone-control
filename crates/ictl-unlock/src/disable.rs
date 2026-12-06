@@ -21,13 +21,13 @@
 //! are in line every device counts as disabled ([`DeviceFlag::is_disabled`]), so a migration that failed at start-up
 //! (a read-only directory, a full disk) keeps auto-unlock off instead of trusting half of what is there.
 //!
-//! Files and directories are written as [`crate::durable`] describes: each change is on disk, names included, before
+//! Files and directories are written as [`ictl_fs`] describes: each change is on disk, names included, before
 //! the next step.
 
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::durable::{self, remove};
+use ictl_fs::remove;
 
 const LEGACY: &str = "LEGACY";
 const RELEASED: &str = ".legacy-released";
@@ -201,7 +201,7 @@ impl DisableStore {
     }
 
     fn lock(&self) -> io::Result<ictl_fs::FileLock> {
-        durable::create_dir_all(&self.dir)?;
+        ictl_fs::create_dir_all(&self.dir)?;
         // short sections only (a few small writes), so waiting for it is fine
         ictl_fs::FileLock::lock_exclusive(&self.dir.join(LOCK))
     }
@@ -323,13 +323,12 @@ fn now() -> u64 {
 
 /// `name` in `dir` replaced by `text`, private, on disk (file and name) when it returns
 fn write(dir: &Path, name: &str, text: &str) -> io::Result<()> {
-    durable::write_atomic(dir, name, text.as_bytes(), 0o600)
+    ictl_fs::write_atomic(dir, name, text.as_bytes(), 0o600)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::durable::remove;
 
     fn store() -> (DisableStore, PathBuf) {
         let root = std::env::temp_dir().join(format!("ictl-disable-{}", uuid::Uuid::new_v4()));

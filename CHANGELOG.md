@@ -12,6 +12,9 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - Control page tabs watching an iOS 27+ device through HEVC-to-H.264 transcoding now share one GPU-accelerated transcoder per device and quality mode, open faster via cached encoder probing, and receive live status changes immediately without polling (#275).
 - In multi-instance setups, the control page now clearly labels devices controlled by another instance and respects pinned or locked switching rules (#275).
 - Remote HTTP MCP sessions (`/mcp` and `mcp --url`) now stay alive for up to 6 hours and reconnect automatically if the viewer restarts or a session expires (#274).
+- Remote HTTP MCP sessions (`/mcp` and `mcp --url`) now preserve device-switch protection across viewer restarts and session rebuilds, preventing blind actions if the daemon switched devices meanwhile (#288).
+- Control-page tabs watching an iOS 27+ device recover faster after network lag without interrupting other tabs or restarting the encoder (#287, #294).
+- Control-page H.264 streaming from WebDriverAgent uses less CPU during motion (#287, #294).
 - Wi-Fi device discovery on Linux connects faster on dual-stack networks and recovers more reliably after device sleep or address changes, and LAN control pages stay reachable after host DHCP address changes (#272, #275).
 - Updated underlying dependencies (`mdns-sd` 0.22.1, `rmcp` 3.12.1, and routine minor/patch updates) (#278, #279, #280).
 
@@ -21,9 +24,16 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - Stopping the daemon cleanly during restarts or upgrades no longer mislabels active AI tasks as abandoned, and `iphone-control update` now reports failed service restarts instead of exiting successfully (#274).
 - Improved tunnel stability and resolved security advisories in the underlying RSA and compression dependencies used for signing and device connections (#272).
 - Corrupt task event logs are now quarantined into `tasks/corrupt/` instead of being silently dropped; the control page SSE stream emits explicit offline events when the daemon disconnects; HEVC RTP packet reordering handles out-of-order frames reliably; and iOS 27+ accessibility tree reads enforce a single end-to-end deadline while daemon event log writes move off the main loop (#277).
-- Fixed HEVC-to-H.264 control-page transcoding (used on Firefox and most Linux Chrome) holding back the final frame after motion stops by appending an HEVC Access Unit Delimiter after every frame via a shared `ffmpeg` pipeline helper.
-- Bounded CoreDevice tunnel adapter teardown (`Tunnel::close`) to 3 seconds so silently vanished Wi-Fi devices can no longer wedge the daemon device lock until watchdog termination.
-- Fixed frequent `remoteAXService: attributes` timeouts and 15-second tunnel stalls on iOS 27+ (over both USB and Wi-Fi when the HID screen stream is closed or right after unlock) by bumping `idevice` to `v0.1.68-6`, capping `CoreDeviceProxy` socket writes to 8192 bytes so outbound TLS records stay within iOS's 8192-byte per-read buffer.
+- Control-page HEVC-to-H.264 video (used on Firefox and most Linux Chrome) no longer holds back the final frame after motion stops (#282).
+- A Wi-Fi device dropping out silently can no longer stall the daemon while tearing down the old connection (#282).
+- A stalled local client on the daemon socket can no longer block other clients indefinitely (#290).
+- An interrupted background WebDriverAgent re-sign no longer prevents future re-signs (#290).
+- Control-page H.264 streaming from WebDriverAgent no longer freezes on the penultimate frame if a final browser acknowledgement is lost (#294).
+- Control-page login sessions now expire server-side after 30 days (#296).
+- Finished or cancelled AI tasks now clean up their HTTP MCP sessions promptly (#296).
+- Cancelling an in-flight AI task step now still records the stopped step on the control page instead of leaving it unfinished (#296).
+- Fixed frequent iOS 27+ accessibility timeouts and tunnel stalls over USB and Wi-Fi when the screen stream is closed or right after unlocking (#304).
+- Commands run with an empty `HOME` environment variable no longer resolve data or maintenance paths relative to the current working directory (#306).
 - On iOS 27+, a stalled accessibility connection now rebuilds the tunnel instead of unnecessarily restarting the accessibility service on the phone (#307).
 
 ## [0.3.8] - 2026-12-05

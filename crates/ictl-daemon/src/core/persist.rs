@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -293,7 +292,12 @@ impl Persisted {
 
 /// 从手机上的描述文件（原始内容）里挑 WDA 的：app-id 是「团队 ID.WDA Bundle ID」（不知道团队 ID 时只看 Bundle ID）、
 /// 设备列表里有这台手机，取最晚到期的那份。装过几次会留下几份，旧的过期了也还在
-pub fn wda_profile(profiles: &[Vec<u8>], team: Option<&str>, bundle: &str, udid: &str) -> Option<ictl_sign::Profile> {
+pub(crate) fn wda_profile(
+    profiles: &[Vec<u8>],
+    team: Option<&str>,
+    bundle: &str,
+    udid: &str,
+) -> Option<ictl_sign::Profile> {
     profiles
         .iter()
         .filter_map(|p| ictl_sign::Profile::parse(p))
@@ -304,8 +308,4 @@ pub fn wda_profile(profiles: &[Vec<u8>], team: Option<&str>, bundle: &str, udid:
                 && p.devices.iter().any(|d| d.eq_ignore_ascii_case(udid))
         })
         .max_by_key(|p| p.expires)
-}
-
-pub fn wda_profile_expiry(profiles: &[Vec<u8>], team: Option<&str>, bundle: &str, udid: &str) -> Option<SystemTime> {
-    wda_profile(profiles, team, bundle, udid).map(|p| p.expires)
 }

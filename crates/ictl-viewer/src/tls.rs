@@ -308,7 +308,7 @@ fn ensure_made(data_dir: &Path, names: &[String], now: u64) -> anyhow::Result<Ve
         let pem = b.render()?;
         if std::fs::read(&bundle_f).ok().as_deref() != Some(&pem[..]) {
             // the older version's pair, taken over once
-            write_atomic(&bundle_f, &pem, 0o600)?;
+            ictl_fs::write_atomic_path_existing(&bundle_f, &pem, 0o600)?;
         }
         // the three files exported from it (`cert.pem` is what a remote `--ca` copies): written again when a stop
         // after the bundle left them out of date
@@ -346,7 +346,7 @@ fn ensure_made(data_dir: &Path, names: &[String], now: u64) -> anyhow::Result<Ve
         key: key.serialize_pem().into_bytes(),
     };
     let pem = b.render()?;
-    write_atomic(&bundle_f, &pem, 0o600)?;
+    ictl_fs::write_atomic_path_existing(&bundle_f, &pem, 0o600)?;
     export(&dir, &b)?;
     Ok(pem)
 }
@@ -366,9 +366,11 @@ fn export(dir: &Path, b: &Bundle) -> anyhow::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    write_atomic(&dir.join("key.pem"), &b.key, 0o600)?;
-    write_atomic(&dir.join("cert.pem"), &b.cert, 0o644)?;
-    write_atomic(&meta_f, &serde_json::to_vec_pretty(&b.made)?, 0o644)?;
+    // Key file is created as 0o600 from birth (temp file beside target, synced and renamed into place) so it is only
+    // ever readable by this user.
+    ictl_fs::write_atomic_path_existing(&dir.join("key.pem"), &b.key, 0o600)?;
+    ictl_fs::write_atomic_path_existing(&dir.join("cert.pem"), &b.cert, 0o644)?;
+    ictl_fs::write_atomic_path_existing(&meta_f, &serde_json::to_vec_pretty(&b.made)?, 0o644)?;
     Ok(())
 }
 
@@ -378,12 +380,6 @@ fn legacy(dir: &Path) -> Option<Bundle> {
     let (cert, key) = (std::fs::read(dir.join("cert.pem")).ok()?, std::fs::read(dir.join("key.pem")).ok()?);
     acceptor(&cert, &key, &dir.join("cert.pem")).ok()?;
     Some(Bundle { made, cert, key })
-}
-
-/// Writes `data` to a new temporary file beside `file` (with `mode` from the start: the key is only ever this
-/// user's), syncs it and renames it into place: `file` is the old content or all of the new.
-fn write_atomic(file: &Path, data: &[u8], mode: u32) -> io::Result<()> {
-    ictl_fs::write_atomic_path_existing(file, data, mode)
 }
 
 /// Year, month, day of a Unix time (UTC)
@@ -461,7 +457,7 @@ mod tests {
         let key = dir.path().join("key.pem");
         std::fs::write(&key, "old").unwrap();
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
-        write_atomic(&key, b"new", 0o600).unwrap();
+        ictl_fs::write_atomic_path_existing(&key, b"new", 0o600).unwrap();
         assert_eq!(std::fs::read_to_string(&key).unwrap(), "new");
         assert_eq!(std::fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
         let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
@@ -555,7 +551,7 @@ mod tests {
         assert_eq!(a.fingerprint(), other.fingerprint(), "throttled until next RELOAD_EVERY window");
         a.reload_at(t0 + RELOAD_EVERY * 2).await;
         assert_eq!(a.fingerprint(), third.fingerprint(), "third certificate taken once second window elapses");
-        write_atomic(&tmp.path().join(DIR).join(BUNDLE), b"broken", 0o600).unwrap();
+        ictl_fs::write_atomic_path_existing(&tmp.path().join(DIR).join(BUNDLE), b"broken", 0o600).unwrap();
         a.reload_at(t0 + RELOAD_EVERY * 3).await;
         assert_eq!(a.fingerprint(), third.fingerprint(), "broken bundle keeps previous certificate");
     }

@@ -50,7 +50,7 @@ iphone-control --instance ipad mcp-config        # 打印注册 MCP 的命令，
 | 共用 | 分开 |
 |---|---|
 | Apple ID 账号、签名证书、Anisette 状态 | 守护进程、控制接口、控制台端口 |
-| 锁屏密码、自动解锁停用记录（按设备） | `state.json`、任务、日志 |
+| 锁屏密码、自动解锁停用记录（按设备） | `state.json`、`mcp-devices.json`、任务、日志 |
 | 控制台登录令牌和证书 | WDA 安装包、开发者镜像缓存 |
 
 **一台设备同一时间只归一个实例。** 每个实例控制设备前先拿这台设备的租约（`devices/<UDID>.lock`），另一个实例拿着时状态显示「这台设备由实例 X 控制」，`devices` 在那一行后面标出来，不会去读它。

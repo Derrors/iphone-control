@@ -323,18 +323,12 @@ pub fn args(kind: &Kind, w: u32, h: u32, qp: u8, old: bool) -> Vec<String> {
     a
 }
 
-/// The ffmpeg command line (without the program) that turns the phone's own HEVC video (Annex-B on stdin, the
+/// Builds the ffmpeg command line (without the program) that turns the phone's own HEVC video (Annex-B on stdin, the
 /// portrait framebuffer padded to multiples of 16) into H.264 in FLV with `kind`, for a page that can't decode HEVC
 /// while WDA's MJPEG isn't there ([`super::transcode`]). `points`: the screen in points, portrait; the padding is cut
-/// off by it (1328×2896 → 1290×2796 for 430×932 at ×3). `None` for the native encoder, which takes JPEG only
-#[cfg(test)]
-pub fn hevc_args(kind: &Kind, points: Option<(f64, f64)>, qp: u8, old: bool) -> Option<Vec<String>> {
-    hevc_args_with(kind, points, qp, old, false, false)
-}
-
-/// Builds the ffmpeg command line that turns the phone's own HEVC video into H.264 in FLV, with explicit GPU HEVC
-/// decoding (`hw_decode`) and optional resolution/fps downscaling (`downscale`: max long edge 1280 px, even
-/// dimensions, 30 fps) for low-bandwidth or software x264 transcoding.
+/// off by it (1328×2896 → 1290×2796 for 430×932 at ×3). Supports explicit GPU HEVC decoding (`hw_decode`) and optional
+/// resolution/fps downscaling (`downscale`: max long edge 1280 px, even dimensions, 30 fps) for low-bandwidth or
+/// software x264 transcoding. `None` for the native encoder, which takes JPEG only.
 pub fn hevc_args_with(
     kind: &Kind,
     points: Option<(f64, f64)>,
@@ -508,7 +502,7 @@ pub struct Encoders {
     picking: tokio::sync::Mutex<()>,
 }
 
-/// How to turn the phone's HEVC into H.264 ([`Encoders::hevc_command`])
+/// How to turn the phone's HEVC into H.264 ([`Encoders::hevc_command_for`])
 pub struct HevcCommand {
     pub ffmpeg: PathBuf,
     pub args: Vec<String>,
@@ -697,14 +691,9 @@ impl Encoders {
     }
 
     /// ffmpeg and its command line for transcoding the phone's own HEVC video with the encoder in use
-    /// (`hevc_args_with`); the native encoder (JPEG only) is replaced by VideoToolbox through ffmpeg. `Err` without
-    /// ffmpeg or a working encoder
-    pub fn hevc_command(&self, points: Option<(f64, f64)>, qp: u8) -> Result<HevcCommand, String> {
-        self.hevc_command_for(points, qp, false, true)
-    }
-
-    /// Like [`Self::hevc_command`], with explicit `low` bandwidth mode (enables downscale + 30 fps) and `hw_decode`
-    /// preference (automatically cleared for backends without GPU HEVC decode).
+    /// (`hevc_args_with`), with explicit `low` bandwidth mode (enables downscale + 30 fps) and `hw_decode` preference
+    /// (automatically cleared for backends without GPU HEVC decode); the native encoder (JPEG only) is replaced by
+    /// VideoToolbox through ffmpeg. `Err` without ffmpeg or a working encoder.
     pub fn hevc_command_for(
         &self,
         points: Option<(f64, f64)>,
@@ -1154,7 +1143,7 @@ mod tests {
     /// The phone's HEVC in, its padding cut off by the screen's points, H.264 in FLV out; none for the native encoder
     #[test]
     fn hevc_is_transcoded_with_the_padding_cut_off() {
-        let a = hevc_args(&Kind::X264, Some((932.0, 430.0)), 20, false).unwrap();
+        let a = hevc_args_with(&Kind::X264, Some((932.0, 430.0)), 20, false, false, false).unwrap();
         let at = |flag: &str| a.iter().position(|x| x == flag).map(|i| a[i + 1].as_str());
         assert_eq!(at("-f"), Some("hevc"), "the input");
         assert!(!a.iter().any(|x| x == "nobuffer"), "the HEVC input would lose its start");
@@ -1169,15 +1158,25 @@ mod tests {
         assert_eq!(a.last().map(String::as_str), Some("pipe:1"));
         assert!(a.windows(2).any(|w| w == ["-f", "flv"]));
         // without the screen's size: no crop
-        let vf = hevc_args(&Kind::Qsv, None, 20, false).unwrap();
+        let vf = hevc_args_with(&Kind::Qsv, None, 20, false, false, false).unwrap();
         assert!(vf.iter().any(|x| x == "format=nv12"));
-        let vaapi =
-            hevc_args(&Kind::Vaapi { node: "/dev/dri/renderD128".into(), hw_jpeg: true }, None, 20, false).unwrap();
+        let vaapi = hevc_args_with(
+            &Kind::Vaapi { node: "/dev/dri/renderD128".into(), hw_jpeg: true },
+            None,
+            20,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
         assert!(vaapi.windows(2).any(|w| w == ["-vaapi_device", "/dev/dri/renderD128"]));
         assert!(vaapi.iter().any(|x| x == "format=nv12,hwupload"));
-        assert!(hevc_args(&Kind::Native, None, 20, false).is_none(), "JPEG in only");
+        assert!(hevc_args_with(&Kind::Native, None, 20, false, false, false).is_none(), "JPEG in only");
         for k in [Kind::Nvenc { hw_jpeg: false }, Kind::V4l2m2m, Kind::VideoToolbox] {
-            assert!(hevc_args(&k, Some((430.0, 932.0)), 20, true).unwrap().iter().any(|x| x == "-vsync"), "old ffmpeg");
+            assert!(
+                hevc_args_with(&k, Some((430.0, 932.0)), 20, true, false, false).unwrap().iter().any(|x| x == "-vsync"),
+                "old ffmpeg"
+            );
         }
     }
 

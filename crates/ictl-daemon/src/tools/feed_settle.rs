@@ -110,10 +110,10 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Resolves an executable `ffmpeg` path once per process from [`crate::config::ffmpeg_paths`].
+/// Resolves an executable `ffmpeg` path once per process from [`crate::protocol::ffmpeg_paths`].
 fn cached_ffmpeg() -> Option<&'static Path> {
     static FFMPEG: OnceLock<Option<PathBuf>> = OnceLock::new();
-    FFMPEG.get_or_init(|| find_ffmpeg(&crate::config::ffmpeg_paths())).as_deref()
+    FFMPEG.get_or_init(|| find_ffmpeg(&crate::protocol::ffmpeg_paths())).as_deref()
 }
 
 fn find_ffmpeg(candidates: &[PathBuf]) -> Option<PathBuf> {

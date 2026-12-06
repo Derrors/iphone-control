@@ -353,13 +353,8 @@ impl Tunnel {
     }
 
     /// What SpringBoard shows over the app of process `app_pid` (alerts, banners, its status bar); empty when
-    /// SpringBoard is that app, or can't be read
-    pub async fn ax_overlays(&mut self, app_pid: i64) -> (Vec<Element>, bool) {
-        let (els, cutoff) = self.ax_overlays_report(app_pid).await;
-        (els, cutoff.is_none())
-    }
-
-    /// Same as [`Self::ax_overlays`], returning the specific [`ictl_ax::WalkCutoff`] when the walk stopped early
+    /// SpringBoard is that app, or can't be read. Returns the specific [`ictl_ax::WalkCutoff`] when the walk stopped
+    /// early
     pub async fn ax_overlays_report(&mut self, app_pid: i64) -> (Vec<Element>, Option<ictl_ax::WalkCutoff>) {
         self.ax_overlays_report_until(app_pid, Instant::now() + OVERLAY_BUDGET).await
     }
@@ -486,7 +481,7 @@ impl Tunnel {
 }
 
 // SpringBoard's application element answers whichever app is in front: its children are the status bar's items
-// and whatever it draws over the app; see `Tunnel::ax_overlays`
+// and whatever it draws over the app; see `Tunnel::ax_overlays_report`
 
 /// How long a remembered empty-app PID stays valid within one AX session (matches `ictl-daemon`'s `PidCache::FOR`)
 const AX_EMPTY_PID_TTL: Duration = Duration::from_secs(10 * 60);

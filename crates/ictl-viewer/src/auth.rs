@@ -145,7 +145,8 @@ fn read(data_dir: &Path) -> anyhow::Result<Option<Vec<Entry>>> {
 fn save(data_dir: &Path, v: &[Entry]) -> anyhow::Result<()> {
     let mut json = serde_json::to_vec_pretty(v)?;
     json.push(b'\n');
-    write_private(&tokens_file(data_dir), &json)?;
+    // Only this user may read it; written whole or not at all.
+    ictl_fs::write_atomic_path(&tokens_file(data_dir), &json, 0o600)?;
     Ok(())
 }
 
@@ -237,11 +238,6 @@ fn new_token() -> io::Result<String> {
 
 fn now() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
-/// Only this user may read it; written whole or not at all
-fn write_private(file: &Path, data: &[u8]) -> io::Result<()> {
-    ictl_fs::write_atomic_path(file, data, 0o600)
 }
 
 /// Deterministic, one-way principal identifier derived from a login token secret using domain-separated SHA-256.
@@ -486,11 +482,6 @@ impl Auth {
     /// Monotonic token-reload generation, incremented whenever `viewer-tokens.json` is re-read from disk.
     pub fn generation(&self) -> u64 {
         self.tokens().generation
-    }
-
-    /// Principal fingerprints of all currently live tokens (for pruning orphaned entries in `mcp-devices.json`).
-    pub fn active_principals(&self) -> std::collections::HashSet<String> {
-        self.active_principals_with_generation().1
     }
 
     /// Atomic snapshot of `(generation, active_principals)` read under a single tokens lock so reload-triggered
@@ -948,7 +939,7 @@ mod tests {
         assert_eq!(fp1, principal_id(&owner1.token), "deterministic across restarts");
         let Verdict::Ok(w1) = auth.try_token(&owner1.token) else { panic!() };
         assert_eq!(w1.principal, fp1);
-        assert!(auth.active_principals().contains(&fp1));
+        assert!(auth.active_principals_with_generation().1.contains(&fp1));
 
         // Rotating the same-named `owner` token produces a fresh principal fingerprint and bumps reload generation.
         std::thread::sleep(Duration::from_millis(1100));
@@ -957,7 +948,7 @@ mod tests {
         assert_ne!(fp1, fp2, "renewed token with the same name must get a distinct principal id");
         let g2 = auth.generation();
         assert!(g2 > g1, "token file reload must advance generation");
-        let active = auth.active_principals();
+        let (_, active) = auth.active_principals_with_generation();
         assert!(!active.contains(&fp1) && active.contains(&fp2));
     }
 

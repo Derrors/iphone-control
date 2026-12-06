@@ -10,6 +10,7 @@ homepage.workspace = true
 description = "MCP stdio 服务（18 个 iphone_* 工具）"
 
 [dependencies]
+futures-core.workspace = true
 ictl-fs.workspace = true
 ictl-l10n.workspace = true
 ictl-protocol.workspace = true

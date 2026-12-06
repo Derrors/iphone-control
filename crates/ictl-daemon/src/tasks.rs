@@ -400,7 +400,17 @@ impl Tasks {
     }
 
     fn by_token(&self, token: &str) -> Option<Arc<Task>> {
-        self.list().iter().find(|t| !t.token.is_empty() && t.token == token).cloned()
+        if token.is_empty() {
+            return None;
+        }
+        // Constant-time comparison across all stored tasks so neither prefix bytes nor task position leak via timing.
+        self.list().iter().fold(None, |found, t| {
+            if !t.token.is_empty() && ictl_protocol::constant_time_eq(&t.token, token) {
+                Some(t.clone())
+            } else {
+                found
+            }
+        })
     }
 
     pub fn infos(&self) -> Vec<TaskInfo> {

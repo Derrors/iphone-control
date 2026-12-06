@@ -313,10 +313,7 @@ pub(crate) fn request_principal(context: &RequestContext<RoleServer>) -> Option<
 }
 
 /// MCP over HTTP (Streamable HTTP, one session per client) for the viewer's `/mcp`
-pub type HttpService = rmcp::transport::streamable_http_server::StreamableHttpService<
-    McpServer,
-    rmcp::transport::streamable_http_server::session::local::LocalSessionManager,
->;
+pub type HttpService = rmcp::transport::streamable_http_server::StreamableHttpService<McpServer, BoundedSessionManager>;
 
 /// Idle lifetime for Streamable HTTP MCP sessions. `rmcp`'s 300 s default evicts idle agent clients and long-wait
 /// calls (`iphone_confirm`, paused tasks, slow installs); 6 hours covers extended sessions while still cleaning up
@@ -324,36 +321,330 @@ pub type HttpService = rmcp::transport::streamable_http_server::StreamableHttpSe
 pub(crate) const HTTP_SESSION_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
 /// Periodic SSE comment/ping interval to keep reverse proxies and idle client streams alive.
 pub(crate) const HTTP_SSE_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(20);
+/// Maximum concurrent Streamable HTTP `/mcp` sessions retained in memory before evicting the least-recently-used one.
+pub const MAX_HTTP_SESSIONS: usize = 64;
 
-pub(crate) fn http_session_manager() -> rmcp::transport::streamable_http_server::session::local::LocalSessionManager {
-    use rmcp::transport::streamable_http_server::session::local::{LocalSessionManager, SessionConfig};
-    let mut session_config = SessionConfig::default();
-    session_config.keep_alive = Some(HTTP_SESSION_KEEP_ALIVE);
-    let mut manager = LocalSessionManager::default();
-    manager.session_config = session_config;
-    manager
+#[derive(Debug, Default)]
+struct SessionMeta {
+    clock: u64,
+    last_used: HashMap<rmcp::transport::streamable_http_server::session::SessionId, u64>,
+    by_task: HashMap<String, HashSet<rmcp::transport::streamable_http_server::session::SessionId>>,
+    task_of: HashMap<rmcp::transport::streamable_http_server::session::SessionId, Vec<String>>,
+}
+
+impl SessionMeta {
+    fn touch(&mut self, id: &rmcp::transport::streamable_http_server::session::SessionId) {
+        if let Some(ts) = self.last_used.get_mut(id) {
+            self.clock = self.clock.saturating_add(1);
+            *ts = self.clock;
+        }
+    }
+
+    fn record_new(&mut self, id: rmcp::transport::streamable_http_server::session::SessionId) {
+        self.clock = self.clock.saturating_add(1);
+        self.last_used.insert(id, self.clock);
+    }
+
+    fn bind_task(&mut self, session_id: &str, task_key: &str) {
+        let Some(id) = self.last_used.keys().find(|k| k.as_ref() == session_id).cloned() else {
+            return;
+        };
+        let keys = self.task_of.entry(id.clone()).or_default();
+        if !keys.iter().any(|k| k == task_key) {
+            keys.push(task_key.to_owned());
+        }
+        self.by_task.entry(task_key.to_owned()).or_default().insert(id);
+    }
+
+    fn take_task_sessions(
+        &mut self,
+        task_key: &str,
+    ) -> Vec<rmcp::transport::streamable_http_server::session::SessionId> {
+        let Some(ids) = self.by_task.remove(task_key) else {
+            return Vec::new();
+        };
+        let list: Vec<_> = ids.into_iter().collect();
+        for id in &list {
+            self.remove(id);
+        }
+        list
+    }
+
+    fn remove(&mut self, id: &rmcp::transport::streamable_http_server::session::SessionId) {
+        self.last_used.remove(id);
+        if let Some(keys) = self.task_of.remove(id) {
+            for k in keys {
+                if let Some(set) = self.by_task.get_mut(&k) {
+                    set.remove(id);
+                    if set.is_empty() {
+                        self.by_task.remove(&k);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Session manager wrapping `rmcp`'s `LocalSessionManager` with a hard session cap (LRU eviction) and
+/// explicit task-bound session teardown when an AI task finishes or stops.
+#[derive(Debug)]
+pub struct BoundedSessionManager {
+    pub(crate) inner: rmcp::transport::streamable_http_server::session::local::LocalSessionManager,
+    max_sessions: usize,
+    create_lock: tokio::sync::Mutex<()>,
+    meta: Mutex<SessionMeta>,
+}
+
+impl BoundedSessionManager {
+    pub(crate) fn new(max_sessions: usize) -> Self {
+        use rmcp::transport::streamable_http_server::session::local::{LocalSessionManager, SessionConfig};
+        let mut session_config = SessionConfig::default();
+        session_config.keep_alive = Some(HTTP_SESSION_KEEP_ALIVE);
+        let mut inner = LocalSessionManager::default();
+        inner.session_config = session_config;
+        Self {
+            inner,
+            max_sessions: max_sessions.max(1),
+            create_lock: tokio::sync::Mutex::new(()),
+            meta: Mutex::new(SessionMeta::default()),
+        }
+    }
+
+    pub(crate) fn touch(&self, id: &rmcp::transport::streamable_http_server::session::SessionId) {
+        self.meta.lock().unwrap_or_else(|p| p.into_inner()).touch(id);
+    }
+
+    async fn evict_to_fit(&self) {
+        // Bound iterations defensively so termination never relies solely on rmcp's internal remove-before-close order.
+        for _ in 0..=self.max_sessions {
+            let active_ids: Vec<rmcp::transport::streamable_http_server::session::SessionId> = {
+                let sessions = self.inner.sessions.read().await;
+                if sessions.len() < self.max_sessions {
+                    return;
+                }
+                sessions.keys().cloned().collect()
+            };
+            let evict = {
+                let mut meta = self.meta.lock().unwrap_or_else(|p| p.into_inner());
+                let live: HashSet<&rmcp::transport::streamable_http_server::session::SessionId> =
+                    active_ids.iter().collect();
+                let stale: Vec<_> = meta.last_used.keys().filter(|id| !live.contains(id)).cloned().collect();
+                for id in stale {
+                    meta.remove(&id);
+                }
+                active_ids.iter().min_by_key(|id| meta.last_used.get(*id).copied().unwrap_or(0)).cloned()
+            };
+            let Some(evict) = evict else { return };
+            self.meta.lock().unwrap_or_else(|p| p.into_inner()).remove(&evict);
+            let _ =
+                rmcp::transport::streamable_http_server::session::SessionManager::close_session(&self.inner, &evict)
+                    .await;
+        }
+    }
+
+    /// Associates an active HTTP MCP session with an opaque `task_key` so [`Self::close_task_sessions`] can close it
+    /// immediately when the task ends.
+    pub fn bind_task(&self, session_id: &str, task_key: &str) {
+        if !session_id.is_empty() && !task_key.is_empty() {
+            self.meta.lock().unwrap_or_else(|p| p.into_inner()).bind_task(session_id, task_key);
+        }
+    }
+
+    /// Closes all active HTTP MCP sessions bound to `task_key`, returning the number of sessions closed.
+    pub async fn close_task_sessions(&self, task_key: &str) -> usize {
+        if task_key.is_empty() {
+            return 0;
+        }
+        let ids = self.meta.lock().unwrap_or_else(|p| p.into_inner()).take_task_sessions(task_key);
+        let count = ids.len();
+        for id in ids {
+            let _ =
+                rmcp::transport::streamable_http_server::session::SessionManager::close_session(&self.inner, &id).await;
+        }
+        count
+    }
+
+    /// Number of sessions currently held by the underlying session map.
+    pub async fn active_sessions(&self) -> usize {
+        self.inner.sessions.read().await.len()
+    }
+}
+
+impl rmcp::transport::streamable_http_server::session::SessionManager for BoundedSessionManager {
+    type Error = rmcp::transport::streamable_http_server::session::local::LocalSessionManagerError;
+    type Transport = rmcp::transport::streamable_http_server::session::local::SessionTransport;
+
+    async fn create_session(
+        &self,
+    ) -> Result<(rmcp::transport::streamable_http_server::session::SessionId, Self::Transport), Self::Error> {
+        let _guard = self.create_lock.lock().await;
+        self.evict_to_fit().await;
+        let (id, transport) = self.inner.create_session().await?;
+        self.meta.lock().unwrap_or_else(|p| p.into_inner()).record_new(id.clone());
+        Ok((id, transport))
+    }
+
+    async fn initialize_session(
+        &self,
+        id: &rmcp::transport::streamable_http_server::session::SessionId,
+        message: rmcp::model::ClientJsonRpcMessage,
+    ) -> Result<rmcp::model::ServerJsonRpcMessage, Self::Error> {
+        self.touch(id);
+        self.inner.initialize_session(id, message).await
+    }
+
+    async fn has_session(
+        &self,
+        id: &rmcp::transport::streamable_http_server::session::SessionId,
+    ) -> Result<bool, Self::Error> {
+        self.inner.has_session(id).await
+    }
+
+    async fn close_session(
+        &self,
+        id: &rmcp::transport::streamable_http_server::session::SessionId,
+    ) -> Result<(), Self::Error> {
+        self.meta.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+        self.inner.close_session(id).await
+    }
+
+    async fn create_stream(
+        &self,
+        id: &rmcp::transport::streamable_http_server::session::SessionId,
+        message: rmcp::model::ClientJsonRpcMessage,
+    ) -> Result<
+        impl futures_core::Stream<Item = rmcp::transport::streamable_http_server::session::ServerSseMessage>
+        + Send
+        + Sync
+        + 'static,
+        Self::Error,
+    > {
+        self.touch(id);
+        self.inner.create_stream(id, message).await
+    }
+
+    async fn accept_message(
+        &self,
+        id: &rmcp::transport::streamable_http_server::session::SessionId,
+        message: rmcp::model::ClientJsonRpcMessage,
+    ) -> Result<(), Self::Error> {
+        self.touch(id);
+        self.inner.accept_message(id, message).await
+    }
+
+    async fn create_standalone_stream(
+        &self,
+        id: &rmcp::transport::streamable_http_server::session::SessionId,
+    ) -> Result<
+        impl futures_core::Stream<Item = rmcp::transport::streamable_http_server::session::ServerSseMessage>
+        + Send
+        + Sync
+        + 'static,
+        Self::Error,
+    > {
+        self.touch(id);
+        self.inner.create_standalone_stream(id).await
+    }
+
+    async fn resume(
+        &self,
+        id: &rmcp::transport::streamable_http_server::session::SessionId,
+        last_event_id: String,
+    ) -> Result<
+        impl futures_core::Stream<Item = rmcp::transport::streamable_http_server::session::ServerSseMessage>
+        + Send
+        + Sync
+        + 'static,
+        Self::Error,
+    > {
+        self.touch(id);
+        self.inner.resume(id, last_event_id).await
+    }
+
+    async fn restore_session(
+        &self,
+        id: rmcp::transport::streamable_http_server::session::SessionId,
+    ) -> Result<rmcp::transport::streamable_http_server::session::RestoreOutcome<Self::Transport>, Self::Error> {
+        let _guard = self.create_lock.lock().await;
+        if !self.inner.has_session(&id).await? {
+            self.evict_to_fit().await;
+        }
+        let outcome = self.inner.restore_session(id.clone()).await?;
+        if matches!(outcome, rmcp::transport::streamable_http_server::session::RestoreOutcome::Restored(_)) {
+            self.meta.lock().unwrap_or_else(|p| p.into_inner()).record_new(id);
+        }
+        Ok(outcome)
+    }
+
+    fn event_store(&self) -> Option<Arc<dyn rmcp::transport::streamable_http_server::session::EventStore>> {
+        self.inner.event_store()
+    }
+}
+
+/// Handle to the bounded HTTP `/mcp` session registry, allowing the host server to bind task sessions and close
+/// them immediately when a task finishes or is stopped.
+#[derive(Debug, Clone)]
+pub struct HttpSessions(Arc<BoundedSessionManager>);
+
+impl HttpSessions {
+    /// Associates an active HTTP MCP session ID with an opaque task key (e.g. task ID or hashed task token).
+    pub fn bind_task(&self, session_id: &str, task_key: &str) {
+        self.0.bind_task(session_id, task_key);
+    }
+
+    /// Closes all active HTTP MCP sessions bound to `task_key`, returning how many were closed.
+    pub async fn close_task(&self, task_key: &str) -> usize {
+        self.0.close_task_sessions(task_key).await
+    }
+
+    /// Returns the number of currently open HTTP MCP sessions.
+    pub async fn active_count(&self) -> usize {
+        self.0.active_sessions().await
+    }
+
+    /// Configured hard cap on concurrent HTTP MCP sessions.
+    pub fn max_sessions(&self) -> usize {
+        self.0.max_sessions
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn http_session_manager() -> BoundedSessionManager {
+    BoundedSessionManager::new(MAX_HTTP_SESSIONS)
 }
 
 /// The service behind `/mcp`, without on-disk principal device persistence (in-memory only).
 pub fn http_service(socket: PathBuf) -> HttpService {
-    http_service_with_state(socket, None).0
+    http_service_with_sessions(socket, None, MAX_HTTP_SESSIONS).0
 }
 
 /// The service behind `/mcp` with per-principal last-observed-device memory, optionally persisted atomically (`0600`)
 /// to `state_path` (each instance's own `data_dir/mcp-devices.json`) so device-switch protection survives both
 /// idle session eviction and viewer restarts.
 pub fn http_service_with_state(socket: PathBuf, state_path: Option<PathBuf>) -> (HttpService, PrincipalStore) {
+    let (svc, store, _) = http_service_with_sessions(socket, state_path, MAX_HTTP_SESSIONS);
+    (svc, store)
+}
+
+/// Like [`http_service_with_state`], also returning [`HttpSessions`] for task-end cleanup and allowing callers/tests
+/// to set `max_sessions`.
+pub fn http_service_with_sessions(
+    socket: PathBuf,
+    state_path: Option<PathBuf>,
+    max_sessions: usize,
+) -> (HttpService, PrincipalStore, HttpSessions) {
     use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
     let mut config = StreamableHttpServerConfig::default().with_allowed_hosts(Vec::<String>::new());
     config.sse_keep_alive = Some(HTTP_SSE_KEEP_ALIVE);
     let store = Arc::new(PrincipalDevices::load(state_path));
     let store_factory = store.clone();
+    let sessions = Arc::new(BoundedSessionManager::new(max_sessions));
     let svc = StreamableHttpService::new(
         move || Ok(McpServer::new_http(socket.clone(), store_factory.clone())),
-        std::sync::Arc::new(http_session_manager()),
+        sessions.clone(),
         config,
     );
-    (svc, PrincipalStore(store))
+    (svc, PrincipalStore(store), HttpSessions(sessions))
 }
 
 impl ServerHandler for McpServer {
@@ -414,43 +705,86 @@ impl McpServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        self.call_tool_in_task_until(request, context.ct.cancelled()).await
+    }
+
+    pub(crate) async fn call_tool_in_task_until(
+        &self,
+        request: CallToolRequestParams,
+        cancel: impl std::future::Future<Output = ()>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        tokio::pin!(cancel);
         // working for a task: the daemon holds or refuses the calls; announce each so the page shows the tool
         let name = request.name.clone();
         let args = request.arguments.clone().unwrap_or_default();
-        let work = async {
-            if request.name == task::CONFIRM_TOOL {
-                if let Err(e) = check_args(&request.name, &args, &[], false) {
-                    return Ok(CallToolResult::error(vec![ContentBlock::text(e)]).into());
-                }
-                let r = match task::confirm(&self.socket, &args).await {
+        if request.name == task::CONFIRM_TOOL {
+            if let Err(e) = check_args(&request.name, &args, &[], false) {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(e)]).into());
+            }
+            let r = tokio::select! {
+                r = task::confirm(&self.socket, &args) => match r {
                     Ok(m) => CallToolResult::success(vec![ContentBlock::text(m)]),
                     Err(m) => CallToolResult::error(vec![ContentBlock::text(m)]),
-                };
-                return Ok(r.into());
+                },
+                _ = &mut cancel => {
+                    input_error(ictl_l10n::tr!("调用已取消", "Call cancelled"), &name, Delivery::Unknown, None)
+                }
+            };
+            return Ok(r.into());
+        }
+        let before = tokio::select! {
+            b = task::before(&self.socket, &request.name, &args) => b,
+            _ = &mut cancel => {
+                return Ok(
+                    input_error(ictl_l10n::tr!("调用已取消", "Call cancelled"), &name, Delivery::Unknown, None).into()
+                );
             }
-            match task::before(&self.socket, &request.name, &args).await {
-                task::Before::Go(step, mut said) => {
-                    let t0 = std::time::Instant::now();
-                    let mut r = protocol::as_task(None, Some(step), self.call_tool_inner(request)).await;
-                    if let Ok(CallToolResponse::Complete(c)) = &mut r {
-                        let v = serde_json::to_value(&*c).unwrap_or_default();
-                        // before the tool, and while it ran
-                        said.extend(task::after(&self.socket, step, &v, t0.elapsed().as_millis() as u64).await);
-                        // the user's words first: the agent reads them before what the tool found
+        };
+        match before {
+            task::Before::Go(step, mut said) => {
+                let t0 = std::time::Instant::now();
+                let outcome = tokio::select! {
+                    r = protocol::as_task(None, Some(step), self.call_tool_inner(request)) => Some(r),
+                    _ = &mut cancel => None,
+                };
+                match outcome {
+                    Some(mut r) => {
+                        if let Ok(CallToolResponse::Complete(c)) = &mut r {
+                            let v = serde_json::to_value(&*c).unwrap_or_default();
+                            // before the tool, and while it ran
+                            said.extend(task::after(&self.socket, step, &v, t0.elapsed().as_millis() as u64).await);
+                            // the user's words first: the agent reads them before what the tool found
+                            if !said.is_empty() {
+                                c.content.insert(0, ContentBlock::text(task::said_text(&said)));
+                            }
+                        }
+                        r
+                    }
+                    None => {
+                        // Tool was cancelled after `task::before` opened `step` and drained user steering messages:
+                        // always emit `TaskStepDone { ok: false }` (bounded so a dead daemon cannot stall cancel)
+                        // and preserve `said` in the cancelled result.
+                        let mut c =
+                            input_error(ictl_l10n::tr!("调用已取消", "Call cancelled"), &name, Delivery::Unknown, None);
+                        let v = serde_json::to_value(&c).unwrap_or_default();
+                        if let Ok(more) = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            task::after(&self.socket, step, &v, t0.elapsed().as_millis() as u64),
+                        )
+                        .await
+                        {
+                            said.extend(more);
+                        }
                         if !said.is_empty() {
                             c.content.insert(0, ContentBlock::text(task::said_text(&said)));
                         }
+                        Ok(c.into())
                     }
-                    r
-                }
-                task::Before::Refuse(m) => {
-                    Ok(input_error(m, &name, Delivery::NotSent, Some(FailureStage::Preflight)).into())
                 }
             }
-        };
-        tokio::select! {
-            r = work => r,
-            _ = context.ct.cancelled() => Ok(input_error(ictl_l10n::tr!("调用已取消", "Call cancelled"), &name, Delivery::Unknown, None).into()),
+            task::Before::Refuse(m) => {
+                Ok(input_error(m, &name, Delivery::NotSent, Some(FailureStage::Preflight)).into())
+            }
         }
     }
 

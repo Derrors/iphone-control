@@ -21,3 +21,13 @@ pub use paths::*;
 pub use request::*;
 pub use response::*;
 pub use snapshot::*;
+
+/// Constant-time byte-slice equality backed by `subtle::ConstantTimeEq`.
+///
+/// Shared across `ictl-daemon` and `ictl-viewer` for task tokens, auth tokens, and session MACs so the workspace keeps
+/// a single audited constant-time comparison implementation (unlike `ring::constant_time::verify_slices_are_equal`,
+/// which is deprecated in `ring` 0.17).
+pub fn constant_time_eq(a: impl AsRef<[u8]>, b: impl AsRef<[u8]>) -> bool {
+    use subtle::ConstantTimeEq;
+    a.as_ref().ct_eq(b.as_ref()).into()
+}

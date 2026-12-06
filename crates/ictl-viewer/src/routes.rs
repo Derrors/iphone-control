@@ -76,6 +76,9 @@ pub(super) async fn route(
                 "devices" => devices(&ctx).await,
                 "apps" => apps(&ctx, head.query("system").is_some_and(|v| v == "1"), head.device.as_deref()).await,
                 "elements" => {
+                    if !super::side_effect_get_allowed(&head, &pass) {
+                        return reply(403, "text/plain", "forbidden");
+                    }
                     elements(&ctx, &head.query("filter").unwrap_or_default(), pass.watches(), head.device.as_deref())
                         .await
                 }
@@ -109,7 +112,10 @@ pub(super) async fn route(
             };
             let r = protocol::as_task(Some(token.clone()), None, protocol::call(&ctx.socket, &req, Some(SHORT))).await;
             let (code, v) = match r {
-                Ok(Response::Text { .. }) => (200, json!({"ok": true})),
+                Ok(Response::Text { .. }) => {
+                    ctx.close_task_mcp_sessions(pass.task_id.as_deref(), Some(token)).await;
+                    (200, json!({"ok": true}))
+                }
                 Ok(Response::Error { message, .. }) => (409, json!({"ok": false, "message": message})),
                 Ok(Response::Image { caption, .. }) => (409, json!({"ok": false, "message": caption})),
                 Err(e) => (502, json!({"ok": false, "message": e.to_string()})),
@@ -139,6 +145,7 @@ pub(super) async fn route(
             };
             let svc = ctx.mcp.as_ref().expect("checked above");
             let mut parts = parts;
+            let req_session_id = parts.headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).map(str::to_owned);
             let session_guard = if !pass.agent
                 && let Some(who) = &pass.who
             {
@@ -148,7 +155,19 @@ pub(super) async fn route(
             } else {
                 false
             };
-            super::mcp::serve(svc, parts, body, session_guard).await
+            let resp = super::mcp::serve(svc, parts, body, session_guard).await;
+            if head.task_token.is_some() || pass.task_id.is_some() {
+                let sid = resp
+                    .headers()
+                    .get("mcp-session-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+                    .or(req_session_id);
+                if let Some(sid) = sid {
+                    ctx.bind_task_mcp_session(&sid, pass.task_id.as_deref(), head.task_token.as_deref());
+                }
+            }
+            resp
         }
         ("POST", p) if p.starts_with("/api/") => {
             let b = match action_body(&ctx, &head, &pass, body).await {

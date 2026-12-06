@@ -3,7 +3,7 @@ use super::api::*;
 use super::head::*;
 use super::*;
 use ictl_protocol::TouchPhase;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 /// Requests on one connection, as the viewer serves them ([`server::serve_conn`])
 async fn serve(
@@ -38,6 +38,7 @@ fn test_ctx(dir: &Path, socket: &Path) -> Ctx {
         feeds: Mutex::default(),
         tls: None,
         mcp: None,
+        mcp_sessions: None,
         mcp_principals: None,
         mcp_pruned_gen: std::sync::atomic::AtomicU64::new(0),
         mcp_prune_lock: Mutex::new(0),
@@ -2788,4 +2789,337 @@ async fn http_alert_preserves_text_on_same_device_tree_error_and_busy_while_reje
 
     server.abort();
     let _ = server.await;
+}
+
+/// Security regression (Batch D-a3): flooding wrong `Iphone-Control-Task-Token` values must rate-limit (429) BEFORE
+/// calling daemon `task_check`, preventing brute-force bypass and daemon control-socket exhaustion, while login-form
+/// spam uses its own counter so a valid remote task is not cut off.
+#[tokio::test]
+async fn task_token_rate_limit_blocks_daemon_task_check_flood_without_blocking_valid_login() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = temp.path().join("ctl.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let checks = Arc::new(AtomicUsize::new(0));
+    let checks_srv = checks.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut peer, _)) = listener.accept().await {
+            let mut line = String::new();
+            let mut reader = tokio::io::BufReader::new(&mut peer);
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let reply = if req["op"] == "task_check" {
+                checks_srv.fetch_add(1, Ordering::SeqCst);
+                if req["task"] == "good-task" { Response::text("task-1") } else { Response::error("unknown task") }
+            } else {
+                Response::text("ok")
+            };
+            let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
+        }
+    });
+
+    let owner_tok = "o".repeat(64);
+    let make_ctx = || {
+        let mut ctx = test_ctx(temp.path(), &socket);
+        let entry =
+            auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: owner_tok.clone(), created: 0 };
+        ctx.auth = Some(auth::Auth::fixed(vec![entry], 8202));
+        let (svc, store, sessions) = ictl_mcp::http_service_with_sessions(socket.clone(), None, 8);
+        ctx.mcp = Some(svc);
+        ctx.mcp_principals = Some(store);
+        ctx.mcp_sessions = Some(sessions);
+        Arc::new(ctx)
+    };
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+    let post_mcp = |extra: &str| {
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\n{extra}Content-Length: {}\r\n\r\n{init}",
+            init.len()
+        )
+    };
+
+    // 1. 20 wrong task tokens exhaust the task-token rate limit; the 21st attempt (even with a valid token) is
+    //    rejected 429 BEFORE calling daemon `task_check`.
+    let ctx1 = make_ctx();
+    for i in 0..20 {
+        let r = exchange(&ctx1, post_mcp(&format!("Iphone-Control-Task-Token: wrong-{i}\r\n"))).await;
+        assert!(r.starts_with("HTTP/1.1 401"), "attempt {i} should be 401: {r}");
+    }
+    assert_eq!(checks.load(Ordering::SeqCst), 20);
+    let limited_wrong = exchange(&ctx1, post_mcp("Iphone-Control-Task-Token: wrong-21\r\n")).await;
+    assert!(limited_wrong.starts_with("HTTP/1.1 429"), "21st wrong attempt must be 429: {limited_wrong}");
+    let limited_good = exchange(&ctx1, post_mcp("Iphone-Control-Task-Token: good-task\r\n")).await;
+    assert!(
+        limited_good.starts_with("HTTP/1.1 429"),
+        "rate-limited task-token gate must block before task_check: {limited_good}"
+    );
+    assert_eq!(checks.load(Ordering::SeqCst), 20, "rate-limited attempts must not hit daemon task_check");
+
+    // Valid Bearer login still works during a task-token flood.
+    let ok_bearer = exchange(&ctx1, post_mcp(&format!("Authorization: Bearer {owner_tok}\r\n"))).await;
+    assert!(ok_bearer.starts_with("HTTP/1.1 200"), "valid Bearer must not be locked out: {ok_bearer}");
+
+    // 2. Login-token flood does NOT cut off a valid task token (no Authorization header), but a request carrying BOTH
+    //    a rate-limited bad Bearer token AND a task token is rejected 429 without hitting daemon `task_check`.
+    checks.store(0, Ordering::SeqCst);
+    let ctx2 = make_ctx();
+    for _ in 0..20 {
+        let r = exchange(&ctx2, post_mcp("Authorization: Bearer bad-login\r\n")).await;
+        assert!(r.starts_with("HTTP/1.1 401"), "{r}");
+    }
+    let bad_both =
+        exchange(&ctx2, post_mcp("Authorization: Bearer bad-login\r\nIphone-Control-Task-Token: good-task\r\n")).await;
+    assert!(bad_both.starts_with("HTTP/1.1 429"), "rate-limited bad Bearer + task token must be 429: {bad_both}");
+    assert_eq!(checks.load(Ordering::SeqCst), 0, "must not call task_check when login check already returned Limited");
+    let valid_task = exchange(&ctx2, post_mcp("Iphone-Control-Task-Token: good-task\r\n")).await;
+    assert!(valid_task.starts_with("HTTP/1.1 200"), "login spam must not cut off a running task's token: {valid_task}");
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
+
+    server.abort();
+}
+
+/// Security regression (Batch D-a3): over `--lan --tls off`, browsers omit `Sec-Fetch-Site` on non-trustworthy
+/// plain-HTTP origins while still sending `SameSite=Lax` cookies on cross-site top-level GET navigations.
+/// Side-effecting `GET /api/elements` (which unlocks a locked phone for `operate` tokens) must therefore require
+/// `Sec-Fetch-Site: same-origin` or a custom header (`X-Ictl-Lang` / `X-Ictl-Device` / `X-Requested-With`) for
+/// cookie-authenticated requests, while still allowing Bearer-authenticated program calls.
+#[tokio::test]
+async fn side_effect_get_elements_requires_custom_header_over_plain_lan_cookie() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = temp.path().join("ctl.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let daemon_calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = daemon_calls.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut peer, _)) = listener.accept().await {
+            let mut line = String::new();
+            let mut reader = tokio::io::BufReader::new(&mut peer);
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            calls_srv.fetch_add(1, Ordering::SeqCst);
+            let reply = Response::Text {
+                text: "ok".into(),
+                outcome: None,
+                data: Some(ictl_protocol::Data::Elements {
+                    elements: Vec::new(),
+                    matched_count: None,
+                    truncated: None,
+                    incomplete: None,
+                    incomplete_reason: None,
+                }),
+                device: None,
+            };
+            let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
+        }
+    });
+
+    let owner_tok = "b".repeat(64);
+    let mut ctx = test_ctx(temp.path(), &socket);
+    ctx.access = lan::Access::with_hosts(["192.168.10.100".into()]);
+    let auth = auth::Auth::fixed(
+        vec![auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: owner_tok.clone(), created: 0 }],
+        8202,
+    );
+    let cookie = auth.set_cookie("owner", false).split(';').next().unwrap().to_owned();
+    ctx.auth = Some(auth);
+    let ctx = Arc::new(ctx);
+
+    // 1. Plain HTTP LAN cookie GET without Sec-Fetch-Site or custom header -> 403 Forbidden, 0 daemon calls.
+    let csrf_get = format!("GET /api/elements HTTP/1.1\r\nHost: 192.168.10.100:8202\r\nCookie: {cookie}\r\n\r\n");
+    let r = exchange(&ctx, csrf_get).await;
+    assert!(r.starts_with("HTTP/1.1 403"), "bare cookie GET /api/elements on plain LAN must be 403: {r}");
+    assert_eq!(daemon_calls.load(Ordering::SeqCst), 0, "blocked GET must never reach daemon");
+
+    // 2. Cookie GET with custom header (`X-Ictl-Lang`, as sent by the viewer page's fetch) -> 200 OK.
+    let page_get = format!(
+        "GET /api/elements HTTP/1.1\r\nHost: 192.168.10.100:8202\r\nCookie: {cookie}\r\nX-Ictl-Lang: zh\r\n\r\n"
+    );
+    let r = exchange(&ctx, page_get).await;
+    assert!(r.starts_with("HTTP/1.1 200"), "cookie GET with X-Ictl-Lang must succeed: {r}");
+    assert_eq!(daemon_calls.load(Ordering::SeqCst), 1);
+
+    // 3. Cookie GET with `Sec-Fetch-Site: same-origin` -> 200 OK.
+    let same_origin_get = format!(
+        "GET /api/elements HTTP/1.1\r\nHost: 192.168.10.100:8202\r\nCookie: {cookie}\r\nSec-Fetch-Site: same-origin\r\n\r\n"
+    );
+    let r = exchange(&ctx, same_origin_get).await;
+    assert!(r.starts_with("HTTP/1.1 200"), "same-origin cookie GET must succeed: {r}");
+    assert_eq!(daemon_calls.load(Ordering::SeqCst), 2);
+
+    // 4. Program Bearer auth without custom header or Sec-Fetch-Site -> 200 OK.
+    let bearer_get =
+        format!("GET /api/elements HTTP/1.1\r\nHost: 192.168.10.100:8202\r\nAuthorization: Bearer {owner_tok}\r\n\r\n");
+    let r = exchange(&ctx, bearer_get).await;
+    assert!(r.starts_with("HTTP/1.1 200"), "Bearer GET must succeed without custom header: {r}");
+    assert_eq!(daemon_calls.load(Ordering::SeqCst), 3);
+
+    server.abort();
+}
+
+/// Security regression (Batch D-a3): finishing or stopping an AI task must immediately close all HTTP `/mcp` sessions
+/// bound to that task rather than letting them linger in RAM for the 6-hour idle timeout.
+#[tokio::test]
+async fn task_finish_and_stop_immediately_close_bound_http_mcp_sessions() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = temp.path().join("ctl.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((mut peer, _)) = listener.accept().await {
+            let mut line = String::new();
+            let mut reader = tokio::io::BufReader::new(&mut peer);
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let reply = match req["op"].as_str() {
+                Some("task_check") if req["task"] == "tok-finish" => Response::text("task-fin"),
+                Some("task_check") if req["task"] == "tok-stop" => Response::text("task-stp"),
+                Some("task_finish") | Some("task_control") => Response::text("ok"),
+                _ => Response::error("unexpected"),
+            };
+            let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
+        }
+    });
+
+    let owner_tok = "c".repeat(64);
+    let mut ctx = test_ctx(temp.path(), &socket);
+    ctx.auth = Some(auth::Auth::fixed(
+        vec![auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: owner_tok.clone(), created: 0 }],
+        8202,
+    ));
+    let (svc, store, sessions) = ictl_mcp::http_service_with_sessions(socket.clone(), None, 4);
+    ctx.mcp = Some(svc);
+    ctx.mcp_principals = Some(store);
+    ctx.mcp_sessions = Some(sessions.clone());
+    let ctx = Arc::new(ctx);
+
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+    let extract_sid = |resp: &str| {
+        resp.lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("mcp-session-id").then(|| v.trim().to_owned())
+            })
+            .expect("mcp-session-id header")
+    };
+
+    // 1. Open HTTP MCP session with task token `tok-finish`, then finish the task -> session closes immediately.
+    let r = exchange(
+        &ctx,
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nIphone-Control-Task-Token: tok-finish\r\n\
+             Content-Length: {}\r\n\r\n{init}",
+            init.len()
+        ),
+    )
+    .await;
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    let sid1 = extract_sid(&r);
+    assert_eq!(sessions.active_count().await, 1);
+
+    let finish_body = r#"{"ok":true,"summary":"done"}"#;
+    let fin = exchange(
+        &ctx,
+        format!(
+            "POST /api/agent/tasks/finish HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+             Iphone-Control-Task-Token: tok-finish\r\nContent-Length: {}\r\n\r\n{finish_body}",
+            finish_body.len()
+        ),
+    )
+    .await;
+    assert!(fin.starts_with("HTTP/1.1 200"), "{fin}");
+    assert_eq!(sessions.active_count().await, 0, "task finish must close bound HTTP MCP session");
+
+    // Reusing the closed session ID gets 404 from rmcp.
+    let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+    let after_fin = exchange(
+        &ctx,
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nAuthorization: Bearer {owner_tok}\r\n\
+             Mcp-Session-Id: {sid1}\r\nMcp-Protocol-Version: 2025-06-18\r\nContent-Length: {}\r\n\r\n{list}",
+            list.len()
+        ),
+    )
+    .await;
+    assert!(after_fin.starts_with("HTTP/1.1 404"), "closed task session must return 404: {after_fin}");
+
+    // 2. Open HTTP MCP session with task token `tok-stop` (task_id = `task-stp`), then stop via page API -> closed!
+    let r2 = exchange(
+        &ctx,
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nIphone-Control-Task-Token: tok-stop\r\n\
+             Content-Length: {}\r\n\r\n{init}",
+            init.len()
+        ),
+    )
+    .await;
+    assert!(r2.starts_with("HTTP/1.1 200"), "{r2}");
+    let _sid2 = extract_sid(&r2);
+    assert_eq!(sessions.active_count().await, 1);
+
+    let stop = exchange(
+        &ctx,
+        format!(
+            "POST /api/agent/tasks/task-stp/stop HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+             Authorization: Bearer {owner_tok}\r\nContent-Length: 2\r\n\r\n{{}}"
+        ),
+    )
+    .await;
+    assert!(stop.starts_with("HTTP/1.1 200"), "{stop}");
+    assert_eq!(sessions.active_count().await, 0, "task stop must close bound HTTP MCP session by task id");
+
+    // 3. End-to-end HTTP session cap + LRU eviction through real `/mcp` requests (cap = 2):
+    //    open s1 and s2, send `tools/list` on s1 (making s2 LRU), then open s3 -> s2 is evicted (404), s1 stays (200).
+    let (svc_cap, store_cap, cap_sessions) = ictl_mcp::http_service_with_sessions(socket.clone(), None, 2);
+    let mut cap_ctx = test_ctx(temp.path(), &socket);
+    cap_ctx.auth = Some(auth::Auth::fixed(
+        vec![auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: owner_tok.clone(), created: 0 }],
+        8202,
+    ));
+    cap_ctx.mcp = Some(svc_cap);
+    cap_ctx.mcp_principals = Some(store_cap);
+    cap_ctx.mcp_sessions = Some(cap_sessions.clone());
+    let cap_ctx = Arc::new(cap_ctx);
+
+    let init_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\nAuthorization: Bearer {owner_tok}\r\n\
+         Content-Length: {}\r\n\r\n{init}",
+        init.len()
+    );
+    let list_req = |sid: &str| {
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nAuthorization: Bearer {owner_tok}\r\n\
+             Mcp-Session-Id: {sid}\r\nMcp-Protocol-Version: 2025-06-18\r\nContent-Length: {}\r\n\r\n{list}",
+            list.len()
+        )
+    };
+    let s1 = extract_sid(&exchange(&cap_ctx, init_req.clone()).await);
+    let s2 = extract_sid(&exchange(&cap_ctx, init_req.clone()).await);
+    assert_eq!(cap_sessions.active_count().await, 2);
+    let s1_alive = exchange(&cap_ctx, list_req(&s1)).await;
+    assert!(s1_alive.starts_with("HTTP/1.1 200"), "s1 must succeed and refresh LRU: {s1_alive}");
+    let _s3 = extract_sid(&exchange(&cap_ctx, init_req).await);
+    assert_eq!(cap_sessions.active_count().await, 2, "session count must stay capped at 2");
+    assert!(
+        exchange(&cap_ctx, list_req(&s2)).await.starts_with("HTTP/1.1 404"),
+        "LRU session s2 must be evicted when s3 is created"
+    );
+    assert!(
+        exchange(&cap_ctx, list_req(&s1)).await.starts_with("HTTP/1.1 200"),
+        "recently used session s1 must survive eviction"
+    );
+
+    server.abort();
 }

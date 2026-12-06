@@ -645,3 +645,13 @@ fn legacy_wire_fixtures_deserialize_compatibly() {
     assert_eq!(legacy_snap.state, DeviceState::Ready);
     assert_eq!(legacy_snap.attachment_endpoint(), AttachmentEndpoint::Legacy);
 }
+
+#[test]
+fn constant_time_eq_handles_equal_empty_and_mismatched_inputs() {
+    assert!(constant_time_eq("", ""));
+    assert!(constant_time_eq("abc123", "abc123"));
+    assert!(!constant_time_eq("abc123", "bbc123"));
+    assert!(!constant_time_eq("abc123", "abc124"));
+    assert!(!constant_time_eq("abc123", "abc12"));
+    assert!(!constant_time_eq("", "a"));
+}

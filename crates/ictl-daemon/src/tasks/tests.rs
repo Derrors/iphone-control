@@ -1479,6 +1479,30 @@ async fn unwritable_log_with_large_backlog_backs_off_without_spinning_cpu_or_sta
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn by_token_uses_constant_time_full_scan_and_rejects_mismatches() {
+    let ts = tasks();
+    let t1 = open(&ts);
+    let tok1 = t1.token.clone();
+    t1.end(End::Completed, "done");
+    let t2 = open(&ts);
+    let tok2 = t2.token.clone();
+
+    assert!(ts.by_token("").is_none());
+    assert!(ts.by_token(&tok1[..tok1.len() - 1]).is_none(), "prefix must not match");
+    assert!(ts.by_token(&format!("{tok2}0")).is_none(), "longer token must not match");
+    let mut wrong_last = tok2.clone();
+    let flipped = if wrong_last.ends_with('a') { 'b' } else { 'a' };
+    wrong_last.pop();
+    wrong_last.push(flipped);
+    assert!(ts.by_token(&wrong_last).is_none(), "single-byte mismatch must not match");
+    assert_eq!(ts.by_token(&tok1).unwrap().id, t1.id);
+    assert_eq!(ts.by_token(&tok2).unwrap().id, t2.id);
+    assert!(ictl_protocol::constant_time_eq("abc", "abc"));
+    assert!(!ictl_protocol::constant_time_eq("abc", "abd"));
+    assert!(!ictl_protocol::constant_time_eq("abc", "abcd"));
+}
+
 /// P2 regression: `Tasks::shutdown()` and `Tasks` / `TaskWriter` `Drop` share a single bounded shutdown deadline so a
 /// wedged or extremely slow filesystem never stalls daemon exit until systemd SIGKILLs the process.
 #[tokio::test]

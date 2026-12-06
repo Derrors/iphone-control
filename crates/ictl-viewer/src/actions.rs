@@ -75,7 +75,12 @@ pub(super) async fn post(
         && let Some((id, action)) = rest.split_once('/')
     {
         return match ctx.agents.control(id, action, b, caller.by, caller.pid).await {
-            Ok(()) => (200, json!({"ok": true})),
+            Ok(()) => {
+                if action == "stop" {
+                    ctx.close_task_mcp_sessions(Some(id), None).await;
+                }
+                (200, json!({"ok": true}))
+            }
             Err(m) => conflict(m),
         };
     }

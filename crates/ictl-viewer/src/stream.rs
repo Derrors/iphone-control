@@ -221,6 +221,43 @@ pub(super) fn events(head: &Head, mut tasks: protocol::TaskStream) -> Reply {
     )
 }
 
+struct CloseTaskMcpOnDrop {
+    sessions: Option<ictl_mcp::HttpSessions>,
+    id_key: String,
+    tok_key: String,
+    closed: bool,
+}
+
+impl CloseTaskMcpOnDrop {
+    async fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        if let Some(sessions) = &self.sessions {
+            sessions.close_task(&self.id_key).await;
+            sessions.close_task(&self.tok_key).await;
+        }
+    }
+}
+
+impl Drop for CloseTaskMcpOnDrop {
+    fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        if let Some(sessions) = self.sessions.take() {
+            let id_key = std::mem::take(&mut self.id_key);
+            let tok_key = std::mem::take(&mut self.tok_key);
+            tokio::spawn(async move {
+                sessions.close_task(&id_key).await;
+                sessions.close_task(&tok_key).await;
+            });
+        }
+    }
+}
+
 /// `POST /api/agent/tasks/open` (docs/task-control.md 7.6): a task opened from another machine, as `task_open` on
 /// the socket. The answer is server-sent events: `opened` with `{id, token}` first, then the task's events until it
 /// ends. The connection is the task's lease: when the client goes away before the task ended, it is abandoned (the
@@ -242,11 +279,18 @@ pub(super) async fn open_task(ctx: &Ctx, head: &Head, b: &Value, by: &str) -> Re
     };
     let first = format!("event: opened\ndata: {}\n\n", json!({"id": opened.id, "token": opened.token}));
     let lang = head.lang;
+    let mut mcp_guard = CloseTaskMcpOnDrop {
+        sessions: ctx.mcp_sessions.clone(),
+        id_key: format!("id:{}", opened.id),
+        tok_key: crate::auth::task_token_key(&opened.token),
+        closed: false,
+    };
     stream(
         "text/event-stream",
         streamed(move |mut pipe| {
             in_lang(lang, async move {
                 if pipe.write_all(first.as_bytes()).await.is_err() {
+                    mcp_guard.close().await;
                     return;
                 }
                 loop {
@@ -254,16 +298,21 @@ pub(super) async fn open_task(ctx: &Ctx, head: &Head, b: &Value, by: &str) -> Re
                         e = lease.next() => match e {
                             Some(e) => {
                                 if pipe.write_all(sse(&e).as_bytes()).await.is_err() || e.event == "done" {
+                                    mcp_guard.close().await;
                                     return;
                                 }
                             }
                             // the daemon went away (restarting): the task was interrupted, which the client learns
                             // from the end
-                            None => return,
+                            None => {
+                                mcp_guard.close().await;
+                                return;
+                            }
                         },
                         // a comment now and then keeps proxies from closing a quiet connection
                         _ = tokio::time::sleep(Duration::from_secs(15)) => {
                             if pipe.write_all(b": ping\n\n").await.is_err() {
+                                mcp_guard.close().await;
                                 return;
                             }
                         }

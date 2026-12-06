@@ -196,22 +196,6 @@ pub struct InstanceIdentity {
     pub selection_generation: u64,
 }
 
-/// Which way the buttons work on a device, learned when one way didn't and the other did.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ButtonWays {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub home_via_xctest: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub lock_via_wda: bool,
-}
-
-/// A background WDA process recorded in `state.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DetachedWda {
-    pub udid: String,
-    pub pid: u64,
-}
-
 /// One WDA re-signing result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResignRecord {
@@ -222,15 +206,30 @@ pub struct ResignRecord {
     pub error: Option<String>,
 }
 
-/// Non-secret daemon state persisted to `state.json` and mirrored in [`DaemonSnapshot`].
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+impl ResignRecord {
+    /// Formats this resign record in the active reader language and local time zone.
+    pub fn display_text(&self) -> String {
+        let when = crate::time::format_local(self.at);
+        match &self.error {
+            None => ictl_l10n::trf!("{when} 成功", "{when} succeeded"),
+            Some(e) => ictl_l10n::trf!("{when} 失败：{e}", "{when} failed: {e}"),
+        }
+    }
+}
+
+/// Read-only wire projection of persisted daemon state mirrored in [`DaemonSnapshot::persisted`].
+///
+/// Only fields consumed by external clients (CLI `status` / `setup` / `guide` and the web viewer)
+/// cross the control socket; daemon-internal `state.json` fields (`team_id`, `selected_udid`,
+/// `wifi_blocked`, `detached_wda`, `detached_wdas`, `loopback_wdas`, `tunnel_wdas`, `button_ways`)
+/// remain private to `ictl-daemon`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Persisted {
-    pub team_id: Option<String>,
+pub struct PersistedView {
     pub wda_bundle: Option<String>,
     /// Profile expiry (Unix seconds)
     pub profile_expires: Option<u64>,
-    /// Portrait screen size of the last device (kept for backwards compatibility)
+    /// Portrait screen size of the last device (kept for backwards compatibility with older viewers)
     pub screen: Option<ScreenSize>,
     pub screen_udid: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -239,41 +238,11 @@ pub struct Persisted {
     pub last_resign: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resign_result: Option<ResignRecord>,
-    pub selected_udid: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub wifi_udids: BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub wifi_blocked: BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detached_wda: Option<DetachedWda>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub detached_wdas: BTreeMap<String, u64>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub loopback_wdas: BTreeMap<String, u64>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub tunnel_wdas: BTreeMap<String, (u64, std::net::IpAddr)>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub button_ways: BTreeMap<String, ButtonWays>,
 }
 
-impl Persisted {
-    /// Canonical UDID if `query` matches (case-insensitively) a device already known from `state.json`.
-    pub fn known_udid(&self, query: &str) -> Option<String> {
-        let q = query.trim();
-        if q.is_empty() {
-            return None;
-        }
-        self.wifi_udids
-            .iter()
-            .chain(self.screens.keys())
-            .chain(self.button_ways.keys())
-            .chain(self.detached_wdas.keys())
-            .chain(self.screen_udid.iter())
-            .chain(self.selected_udid.iter())
-            .find(|u| u.eq_ignore_ascii_case(q))
-            .cloned()
-    }
-
+impl PersistedView {
     /// Recorded screen size for `udid`.
     pub fn screen_for(&self, udid: Option<&str>) -> Option<ScreenSize> {
         if let Some(u) = udid
@@ -289,170 +258,19 @@ impl Persisted {
         self.screen.filter(|_| same)
     }
 
-    /// Records `udid`'s screen size; returns whether anything changed.
-    pub fn record_screen(&mut self, udid: &str, size: ScreenSize) -> bool {
-        let changed = self.screen != Some(size)
-            || self.screen_udid.as_deref() != Some(udid)
-            || self.screens.get(udid) != Some(&size);
-        self.screen = Some(size);
-        self.screen_udid = Some(udid.to_owned());
-        self.screens.insert(udid.to_owned(), size);
-        changed
-    }
-
-    /// How the buttons work on `udid`, as learned so far.
-    pub fn ways_for(&self, udid: Option<&str>) -> ButtonWays {
-        udid.and_then(|u| self.button_ways.iter().find(|(k, _)| k.eq_ignore_ascii_case(u)).map(|(_, w)| *w))
-            .unwrap_or_default()
-    }
-
-    /// Changes what is known of `udid`'s buttons with `f`; returns whether anything changed.
-    pub fn record_ways(&mut self, udid: &str, f: impl FnOnce(&mut ButtonWays)) -> bool {
-        let key =
-            self.button_ways.keys().find(|k| k.eq_ignore_ascii_case(udid)).cloned().unwrap_or_else(|| udid.to_owned());
-        let before = self.button_ways.get(&key).copied().unwrap_or_default();
-        let mut now = before;
-        f(&mut now);
-        if now == before {
-            return false;
-        }
-        self.button_ways.insert(key, now);
-        true
-    }
-
-    /// The background WDA PID recorded for `udid`.
-    pub fn detached_for(&self, udid: &str) -> Option<u64> {
-        self.detached_wdas
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(udid))
-            .map(|(_, p)| *p)
-            .or_else(|| self.detached_wda.as_ref().filter(|d| d.udid.eq_ignore_ascii_case(udid)).map(|d| d.pid))
-    }
-
-    /// The background WDA on `udid` that may be attached to again, and what address it listens on.
-    pub fn detached_binding(&self, udid: &str) -> Option<(u64, std::net::IpAddr)> {
-        let pid = self.detached_for(udid)?;
-        if let Some((_, &(_, address))) =
-            self.tunnel_wdas.iter().find(|(k, (p, _))| k.eq_ignore_ascii_case(udid) && *p == pid)
-        {
-            return Some((pid, address));
-        }
-        self.loopback_wdas
-            .iter()
-            .any(|(k, p)| k.eq_ignore_ascii_case(udid) && *p == pid)
-            .then_some((pid, std::net::Ipv4Addr::LOCALHOST.into()))
-    }
-
-    /// Every recorded background WDA: `(UDID, pid)`.
-    pub fn detached_all(&self) -> Vec<(String, u64)> {
-        let mut all: Vec<_> = self.detached_wdas.iter().map(|(u, p)| (u.clone(), *p)).collect();
-        if let Some(d) = &self.detached_wda
-            && !all.iter().any(|(u, _)| u.eq_ignore_ascii_case(&d.udid))
-        {
-            all.push((d.udid.clone(), d.pid));
-        }
-        all
-    }
-
-    /// Records the background WDA launched on `udid`; returns whether anything changed.
-    pub fn record_detached(&mut self, udid: &str, pid: u64, address: std::net::IpAddr) -> bool {
-        if let Some(d) = self.detached_wda.clone()
-            && !self.detached_wdas.keys().any(|k| k.eq_ignore_ascii_case(&d.udid))
-        {
-            self.detached_wdas.insert(d.udid, d.pid);
-        }
-        let key = self
-            .detached_wdas
-            .keys()
-            .find(|k| k.eq_ignore_ascii_case(udid))
-            .cloned()
-            .unwrap_or_else(|| udid.to_owned());
-        let last = Some(DetachedWda { udid: key.clone(), pid });
-        let changed = self.detached_binding(udid) != Some((pid, address)) || self.detached_wda != last;
-        self.loopback_wdas.retain(|k, _| !k.eq_ignore_ascii_case(udid));
-        self.tunnel_wdas.retain(|k, _| !k.eq_ignore_ascii_case(udid));
-        if address.is_loopback() {
-            self.loopback_wdas.insert(key.clone(), pid);
-        } else {
-            self.tunnel_wdas.insert(key.clone(), (pid, address));
-        }
-        self.detached_wdas.insert(key, pid);
-        self.detached_wda = last;
-        changed
-    }
-
-    /// Forgets the background WDA recorded for `udid`; returns whether anything changed.
-    pub fn forget_detached(&mut self, udid: &str, pid: Option<u64>) -> bool {
-        let before = (self.detached_wdas.len(), self.detached_wda.is_some());
-        self.detached_wdas.retain(|k, p| !(k.eq_ignore_ascii_case(udid) && pid.is_none_or(|x| x == *p)));
-        self.loopback_wdas.retain(|k, p| !(k.eq_ignore_ascii_case(udid) && pid.is_none_or(|x| x == *p)));
-        self.tunnel_wdas.retain(|k, (p, _)| !(k.eq_ignore_ascii_case(udid) && pid.is_none_or(|x| x == *p)));
-        if self
-            .detached_wda
-            .as_ref()
-            .is_some_and(|d| d.udid.eq_ignore_ascii_case(udid) && pid.is_none_or(|x| x == d.pid))
-        {
-            self.detached_wda = None;
-        }
-        before != (self.detached_wdas.len(), self.detached_wda.is_some())
-    }
-
     /// Case-insensitive check for whether `udid` has Wi-Fi control enabled.
     pub fn wifi_enabled(&self, udid: &str) -> bool {
         self.wifi_udids.iter().any(|u| u.eq_ignore_ascii_case(udid))
     }
 
-    /// Case-insensitive check for whether `udid` is blocked after a Wi-Fi identity mismatch.
-    pub fn wifi_is_blocked(&self, udid: &str) -> bool {
-        self.wifi_blocked.iter().any(|u| u.eq_ignore_ascii_case(udid))
-    }
-
-    pub fn set_wifi(&mut self, udid: &str, on: bool) {
-        self.wifi_udids.retain(|u| !u.eq_ignore_ascii_case(udid));
-        if on {
-            self.wifi_udids.insert(udid.to_owned());
-        }
-        self.wifi_blocked.retain(|u| !u.eq_ignore_ascii_case(udid));
-    }
-
-    pub fn block_wifi_udid(&mut self, udid: &str) -> bool {
-        if self.wifi_is_blocked(udid) {
-            return false;
-        }
-        let key =
-            self.wifi_udids.iter().find(|u| u.eq_ignore_ascii_case(udid)).cloned().unwrap_or_else(|| udid.to_owned());
-        self.wifi_blocked.insert(key)
-    }
-
-    /// Records the latest resign outcome in both structured and legacy formats.
-    pub fn record_resign(&mut self, at: u64, error: Option<String>) {
-        let when = crate::time::format_utc(at);
-        self.last_resign = Some(match &error {
-            None => format!("{when} 成功"),
-            Some(e) => format!("{when} 失败：{e}"),
-        });
-        self.resign_result = Some(ResignRecord { at, error });
-    }
-
     /// Latest resign outcome formatted in the active language.
     pub fn last_resign_text(&self) -> Option<String> {
-        let Some(r) = &self.resign_result else { return self.last_resign.clone() };
-        let when = crate::time::format_local(r.at);
-        Some(match &r.error {
-            None => ictl_l10n::trf!("{when} 成功", "{when} succeeded"),
-            Some(e) => ictl_l10n::trf!("{when} 失败：{e}", "{when} failed: {e}"),
-        })
+        self.resign_result.as_ref().map(ResignRecord::display_text).or_else(|| self.last_resign.clone())
     }
 
     /// Remaining lifetime of the last signed profile, if known.
     pub fn profile_left(&self) -> Option<Duration> {
         self.profile_expires.and_then(left_until)
-    }
-
-    /// Atomically persists `self` as pretty JSON to an existing directory with `0o600` permissions.
-    pub fn try_save(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let data = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        ictl_fs::write_atomic_path_existing(path, &data, 0o600)
     }
 }
 
@@ -472,12 +290,19 @@ pub enum DeviceProfile {
 }
 
 impl DeviceProfile {
-    pub fn left(&self, persisted: &Persisted) -> Option<Duration> {
+    /// Remaining profile lifetime, falling back to `fallback_expires` (from `state.json`) only when
+    /// the on-device profile could not be checked.
+    pub fn left_with_fallback(&self, fallback_expires: Option<u64>) -> Option<Duration> {
         match self {
             Self::Expires(e) => left_until(*e),
             Self::Missing => None,
-            Self::NotChecked | Self::Unknown(_) => persisted.profile_left(),
+            Self::NotChecked | Self::Unknown(_) => fallback_expires.and_then(left_until),
         }
+    }
+
+    /// Remaining profile lifetime using [`PersistedView::profile_expires`] as the fallback.
+    pub fn left(&self, persisted: &PersistedView) -> Option<Duration> {
+        self.left_with_fallback(persisted.profile_expires)
     }
 }
 
@@ -542,7 +367,7 @@ pub struct DaemonSnapshot {
     pub display: Option<DisplayGeometry>,
     pub pinned: Option<String>,
     pub pinned_by_env: bool,
-    pub persisted: Persisted,
+    pub persisted: PersistedView,
     pub device_profile: DeviceProfile,
     pub native: bool,
     pub auto_unlock: bool,
@@ -580,7 +405,7 @@ struct WireDaemonSnapshot {
     display: Option<DisplayGeometry>,
     pinned: Option<String>,
     pinned_by_env: bool,
-    persisted: Persisted,
+    persisted: PersistedView,
     device_profile: DeviceProfile,
     native: bool,
     auto_unlock: bool,
@@ -612,7 +437,7 @@ impl Default for WireDaemonSnapshot {
             display: None,
             pinned: None,
             pinned_by_env: false,
-            persisted: Persisted::default(),
+            persisted: PersistedView::default(),
             device_profile: DeviceProfile::default(),
             native: false,
             auto_unlock: false,
@@ -740,5 +565,125 @@ mod tests {
         assert!(v["endpoint_id"].is_null());
         let roundtrip: DaemonSnapshot = serde_json::from_value(v).unwrap();
         assert_eq!(roundtrip.attachment_endpoint(), AttachmentEndpoint::Unavailable);
+    }
+
+    /// Captured verbatim from pre-E1-a `c97ee09` (`DaemonSnapshot` with full `Persisted` on the wire).
+    const PRE_E1A_SNAPSHOT_JSON: &str = r#"{"version":"0.3.8","pid":4242,"state":{"state":"ready"},"device":{"udid":"PHONE-UDID-1","name":"iPhone","product_type":"iPhone16,2","product_version":"27.2.1"},"link":"usb","endpoint_id":"usb:1","devices":[{"udid":"PHONE-UDID-1","name":"iPhone","product_type":"iPhone16,2","product_version":"27.2.1"}],"display":null,"pinned":"PHONE-UDID-1","pinned_by_env":false,"persisted":{"team_id":"TEAM123456","wda_bundle":"com.example.WebDriverAgentRunner.xctrunner","profile_expires":1800000000,"screen":{"width":430.0,"height":932.0},"screen_udid":"PHONE-UDID-1","screens":{"PAD-UDID-2":{"width":768.0,"height":1024.0},"PHONE-UDID-1":{"width":430.0,"height":932.0}},"last_resign":"2026-12-06 10:00:00 成功","resign_result":{"at":1796551200},"selected_udid":"PHONE-UDID-1","wifi_udids":["PAD-UDID-2","PHONE-UDID-1"],"wifi_blocked":["BLOCKED-UDID"],"detached_wda":{"udid":"PAD-UDID-2","pid":4321},"detached_wdas":{"PAD-UDID-2":4321,"PHONE-UDID-1":1234},"loopback_wdas":{"PHONE-UDID-1":1234},"tunnel_wdas":{"PAD-UDID-2":[4321,"fd00::2"]},"button_ways":{"PHONE-UDID-1":{"home_via_xctest":true,"lock_via_wda":true}}},"device_profile":{"Expires":1800000000},"native":true,"auto_unlock":true,"unlock_disabled":false,"notify_configured":true,"log_tail":["State: Ready"],"task_opening":0,"no_auto":false,"no_switch":false}"#;
+
+    #[test]
+    fn new_client_reads_pre_e1a_daemon_snapshot_fixture() {
+        let snap: DaemonSnapshot = serde_json::from_str(PRE_E1A_SNAPSHOT_JSON).unwrap();
+        assert_eq!(snap.version.as_deref(), Some("0.3.8"));
+        assert_eq!(snap.pinned.as_deref(), Some("PHONE-UDID-1"));
+        assert_eq!(snap.persisted.wda_bundle.as_deref(), Some("com.example.WebDriverAgentRunner.xctrunner"));
+        assert_eq!(snap.persisted.profile_expires, Some(1_800_000_000));
+        assert_eq!(snap.persisted.screen, Some(ScreenSize { width: 430.0, height: 932.0 }));
+        assert_eq!(snap.persisted.screen_udid.as_deref(), Some("PHONE-UDID-1"));
+        assert_eq!(snap.persisted.screen_for(Some("pad-udid-2")), Some(ScreenSize { width: 768.0, height: 1024.0 }));
+        assert_eq!(snap.persisted.last_resign.as_deref(), Some("2026-12-06 10:00:00 成功"));
+        assert_eq!(snap.persisted.resign_result, Some(ResignRecord { at: 1_796_551_200, error: None }));
+        assert!(snap.persisted.wifi_enabled("phone-udid-1"));
+        assert!(snap.persisted.wifi_enabled("PAD-UDID-2"));
+        assert!(!snap.persisted.wifi_enabled("BLOCKED-UDID"));
+        assert!(snap.device_profile.left(&snap.persisted).is_some());
+    }
+
+    /// Verifies both directions of mixed-version coexistence during rolling updates:
+    /// 1) A legacy pre-E1-a client (old `Persisted` schema) decodes snapshots emitted by the new daemon, and
+    /// 2) None of the daemon-internal `state.json` fields appear on the wire under `"persisted"`.
+    #[test]
+    fn old_client_reads_new_daemon_snapshot_and_internal_fields_stay_off_wire() {
+        #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+        struct LegacyButtonWays {
+            #[serde(default)]
+            home_via_xctest: bool,
+            #[serde(default)]
+            lock_via_wda: bool,
+        }
+        #[derive(Debug, PartialEq, Eq, Deserialize)]
+        struct LegacyDetachedWda {
+            udid: String,
+            pid: u64,
+        }
+        #[derive(Debug, Default, Deserialize)]
+        #[serde(default)]
+        struct LegacyPersisted {
+            team_id: Option<String>,
+            wda_bundle: Option<String>,
+            profile_expires: Option<u64>,
+            screen: Option<ScreenSize>,
+            screen_udid: Option<String>,
+            screens: BTreeMap<String, ScreenSize>,
+            last_resign: Option<String>,
+            resign_result: Option<ResignRecord>,
+            selected_udid: Option<String>,
+            wifi_udids: BTreeSet<String>,
+            wifi_blocked: BTreeSet<String>,
+            detached_wda: Option<LegacyDetachedWda>,
+            detached_wdas: BTreeMap<String, u64>,
+            loopback_wdas: BTreeMap<String, u64>,
+            tunnel_wdas: BTreeMap<String, (u64, std::net::IpAddr)>,
+            button_ways: BTreeMap<String, LegacyButtonWays>,
+        }
+        #[derive(Debug, Deserialize)]
+        struct LegacySnapshot {
+            persisted: LegacyPersisted,
+        }
+
+        // First sanity-check that LegacySnapshot faithfully decodes the genuine pre-E1-a fixture with all 16 fields.
+        let pre: LegacySnapshot = serde_json::from_str(PRE_E1A_SNAPSHOT_JSON).unwrap();
+        assert_eq!(pre.persisted.team_id.as_deref(), Some("TEAM123456"));
+        assert_eq!(pre.persisted.selected_udid.as_deref(), Some("PHONE-UDID-1"));
+        assert!(pre.persisted.wifi_blocked.contains("BLOCKED-UDID"));
+        assert_eq!(pre.persisted.detached_wda, Some(LegacyDetachedWda { udid: "PAD-UDID-2".into(), pid: 4321 }));
+        assert_eq!(pre.persisted.detached_wdas.get("PHONE-UDID-1"), Some(&1234));
+        assert_eq!(pre.persisted.loopback_wdas.get("PHONE-UDID-1"), Some(&1234));
+        assert!(pre.persisted.tunnel_wdas.contains_key("PAD-UDID-2"));
+        assert_eq!(
+            pre.persisted.button_ways.get("PHONE-UDID-1"),
+            Some(&LegacyButtonWays { home_via_xctest: true, lock_via_wda: true })
+        );
+
+        // Now decode the pre-E1-a fixture into the new snapshot and re-emit as a new daemon would.
+        let new_snap: DaemonSnapshot = serde_json::from_str(PRE_E1A_SNAPSHOT_JSON).unwrap();
+        let wire_json = serde_json::to_string(&new_snap).unwrap();
+        let wire_val: serde_json::Value = serde_json::from_str(&wire_json).unwrap();
+        let wire_persisted = wire_val["persisted"].as_object().expect("wire snapshot keeps `persisted` key");
+
+        // Internal daemon-only fields must never appear on the wire.
+        for internal in [
+            "team_id",
+            "selected_udid",
+            "wifi_blocked",
+            "detached_wda",
+            "detached_wdas",
+            "loopback_wdas",
+            "tunnel_wdas",
+            "button_ways",
+        ] {
+            assert!(!wire_persisted.contains_key(internal), "internal field `{internal}` leaked on wire: {wire_val}");
+        }
+
+        // Old viewer / CLI binary reading the new daemon's JSON succeeds and gets every field it reads.
+        let legacy_read: LegacySnapshot = serde_json::from_str(&wire_json).unwrap();
+        assert_eq!(legacy_read.persisted.wda_bundle.as_deref(), Some("com.example.WebDriverAgentRunner.xctrunner"));
+        assert_eq!(legacy_read.persisted.profile_expires, Some(1_800_000_000));
+        assert_eq!(legacy_read.persisted.screen, Some(ScreenSize { width: 430.0, height: 932.0 }));
+        assert_eq!(legacy_read.persisted.screen_udid.as_deref(), Some("PHONE-UDID-1"));
+        assert_eq!(legacy_read.persisted.screens.get("PAD-UDID-2"), Some(&ScreenSize { width: 768.0, height: 1024.0 }));
+        assert_eq!(legacy_read.persisted.last_resign.as_deref(), Some("2026-12-06 10:00:00 成功"));
+        assert_eq!(legacy_read.persisted.resign_result, Some(ResignRecord { at: 1_796_551_200, error: None }));
+        assert_eq!(
+            legacy_read.persisted.wifi_udids,
+            BTreeSet::from(["PAD-UDID-2".to_owned(), "PHONE-UDID-1".to_owned()])
+        );
+        assert!(legacy_read.persisted.team_id.is_none());
+        assert!(legacy_read.persisted.selected_udid.is_none());
+        assert!(legacy_read.persisted.wifi_blocked.is_empty());
+        assert!(legacy_read.persisted.detached_wda.is_none());
+        assert!(legacy_read.persisted.detached_wdas.is_empty());
+        assert!(legacy_read.persisted.loopback_wdas.is_empty());
+        assert!(legacy_read.persisted.tunnel_wdas.is_empty());
+        assert!(legacy_read.persisted.button_ways.is_empty());
     }
 }

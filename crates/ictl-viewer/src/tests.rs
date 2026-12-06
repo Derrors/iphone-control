@@ -1049,13 +1049,16 @@ fn page_actions_map_to_daemon_requests() {
 
 #[test]
 fn screen_size_only_for_the_viewers_device() {
-    let mut p = ictl_protocol::Persisted {
+    let mut p = ictl_protocol::PersistedView {
         screen: Some(ictl_protocol::ScreenSize { width: 932.0, height: 430.0 }),
         screen_udid: Some("AAA".into()),
         ..Default::default()
     };
     assert_eq!(screen_of(&p, "aaa").map(|s| (s.width, s.height)), Some((430.0, 932.0)), "portrait");
     assert!(screen_of(&p, "BBB").is_none(), "another device's size would put taps in the wrong place");
+    p.screens.insert("BBB".into(), ictl_protocol::ScreenSize { width: 768.0, height: 1024.0 });
+    assert_eq!(screen_of(&p, "bbb").map(|s| (s.width, s.height)), Some((768.0, 1024.0)));
+    p.screens.clear();
     p.screen_udid = None;
     assert!(screen_of(&p, "BBB").is_some(), "older state without a device");
 }
@@ -1151,32 +1154,6 @@ async fn mcp_advertises_session_guard_and_prunes_orphaned_principals_on_token_ro
     );
 
     daemon_task.abort();
-}
-
-/// Switching to another device and back: the first one's size is still known (the HID fallback needs it while
-/// its WDA is down)
-#[test]
-fn every_device_keeps_its_screen_size() {
-    let (phone, pad) = (
-        ictl_protocol::ScreenSize { width: 430.0, height: 932.0 },
-        ictl_protocol::ScreenSize { width: 768.0, height: 1024.0 },
-    );
-    let mut p = ictl_protocol::Persisted::default();
-    assert!(p.record_screen("PHONE", phone));
-    assert!(!p.record_screen("PHONE", phone), "nothing new: not saved again");
-    assert!(p.record_screen("PAD", pad));
-    assert_eq!(p.screen_for(Some("phone")), Some(phone), "after the switch, the phone's own");
-    assert_eq!(p.screen_for(Some("PAD")), Some(pad));
-    assert_eq!(p.screen_udid.as_deref(), Some("PAD"), "the last one stays where older versions look");
-    assert_eq!(p.screen_for(Some("OTHER")), None);
-    assert_eq!(p.screen_for(None), None);
-    // state.json from 0.2.3 (no `screens`) still reads, and an older version reads ours
-    let old: ictl_protocol::Persisted =
-        serde_json::from_str(r#"{"screen":{"width":430.0,"height":932.0},"screen_udid":"PHONE"}"#).unwrap();
-    assert_eq!(old.screen_for(Some("PHONE")), Some(phone));
-    let json = serde_json::to_value(&p).unwrap();
-    assert_eq!(json["screen_udid"], "PAD");
-    assert_eq!(json["screens"]["PHONE"]["width"], 430.0);
 }
 
 #[test]

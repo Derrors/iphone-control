@@ -1442,12 +1442,188 @@ fn wda_profile_is_the_one_on_this_phone() {
 fn device_profile_left_falls_back_to_signing_record_only_when_unknown() {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let p = Persisted { profile_expires: Some(now + 6 * 86400), ..Default::default() };
+    let wire = p.to_wire();
     let days = |d: Option<Duration>| d.map(|d| (d.as_secs() + 3600) / 86400);
-    assert_eq!(days(DeviceProfile::Expires(now + 4 * 86400).left(&p)), Some(4));
-    assert_eq!(days(DeviceProfile::Unknown("x".into()).left(&p)), Some(6));
-    assert_eq!(days(DeviceProfile::NotChecked.left(&p)), Some(6));
-    assert_eq!(DeviceProfile::Missing.left(&p), None);
-    assert_eq!(DeviceProfile::Expires(now - 10).left(&p), Some(Duration::ZERO));
+    assert_eq!(days(DeviceProfile::Expires(now + 4 * 86400).left_with_fallback(p.profile_expires)), Some(4));
+    assert_eq!(days(DeviceProfile::Unknown("x".into()).left_with_fallback(p.profile_expires)), Some(6));
+    assert_eq!(days(DeviceProfile::NotChecked.left_with_fallback(p.profile_expires)), Some(6));
+    assert_eq!(DeviceProfile::Missing.left_with_fallback(p.profile_expires), None);
+    assert_eq!(DeviceProfile::Expires(now - 10).left_with_fallback(p.profile_expires), Some(Duration::ZERO));
+    assert_eq!(days(DeviceProfile::Expires(now + 4 * 86400).left(&wire)), Some(4));
+    assert_eq!(days(DeviceProfile::Unknown("x".into()).left(&wire)), Some(6));
+    assert_eq!(days(DeviceProfile::NotChecked.left(&wire)), Some(6));
+    assert_eq!(DeviceProfile::Missing.left(&wire), None);
+    assert_eq!(DeviceProfile::Expires(now - 10).left(&wire), Some(Duration::ZERO));
+}
+
+/// Switching to another device and back: the first one's size is still known (the HID fallback needs it while
+/// its WDA is down)
+#[test]
+fn every_device_keeps_its_screen_size() {
+    let (phone, pad) = (
+        ictl_protocol::ScreenSize { width: 430.0, height: 932.0 },
+        ictl_protocol::ScreenSize { width: 768.0, height: 1024.0 },
+    );
+    let mut p = Persisted::default();
+    assert!(p.record_screen("PHONE", phone));
+    assert!(!p.record_screen("PHONE", phone), "nothing new: not saved again");
+    assert!(p.record_screen("PAD", pad));
+    assert_eq!(p.screen_for(Some("phone")), Some(phone), "after the switch, the phone's own");
+    assert_eq!(p.screen_for(Some("PAD")), Some(pad));
+    assert_eq!(p.screen_udid.as_deref(), Some("PAD"), "the last one stays where older versions look");
+    assert_eq!(p.screen_for(Some("OTHER")), None);
+    assert_eq!(p.screen_for(None), None);
+    // state.json from 0.2.3 (no `screens`) still reads, and an older version reads ours
+    let old: Persisted =
+        serde_json::from_str(r#"{"screen":{"width":430.0,"height":932.0},"screen_udid":"PHONE"}"#).unwrap();
+    assert_eq!(old.screen_for(Some("PHONE")), Some(phone));
+    let json = serde_json::to_value(&p).unwrap();
+    assert_eq!(json["screen_udid"], "PAD");
+    assert_eq!(json["screens"]["PHONE"]["width"], 430.0);
+}
+
+/// Captured verbatim from pre-E1-a `c97ee09` (`serde_json::to_string_pretty(&Persisted { .. })`).
+const PRE_E1A_STATE_JSON: &str = r#"{
+  "team_id": "TEAM123456",
+  "wda_bundle": "com.example.WebDriverAgentRunner.xctrunner",
+  "profile_expires": 1800000000,
+  "screen": {
+    "width": 430.0,
+    "height": 932.0
+  },
+  "screen_udid": "PHONE-UDID-1",
+  "screens": {
+    "PAD-UDID-2": {
+      "width": 768.0,
+      "height": 1024.0
+    },
+    "PHONE-UDID-1": {
+      "width": 430.0,
+      "height": 932.0
+    }
+  },
+  "last_resign": "2026-12-06 10:00:00 成功",
+  "resign_result": {
+    "at": 1796551200
+  },
+  "selected_udid": "PHONE-UDID-1",
+  "wifi_udids": [
+    "PAD-UDID-2",
+    "PHONE-UDID-1"
+  ],
+  "wifi_blocked": [
+    "BLOCKED-UDID"
+  ],
+  "detached_wda": {
+    "udid": "PAD-UDID-2",
+    "pid": 4321
+  },
+  "detached_wdas": {
+    "PAD-UDID-2": 4321,
+    "PHONE-UDID-1": 1234
+  },
+  "loopback_wdas": {
+    "PHONE-UDID-1": 1234
+  },
+  "tunnel_wdas": {
+    "PAD-UDID-2": [
+      4321,
+      "fd00::2"
+    ]
+  },
+  "button_ways": {
+    "PHONE-UDID-1": {
+      "home_via_xctest": true,
+      "lock_via_wda": true
+    }
+  }
+}"#;
+
+/// E1-a: moving `Persisted` out of `ictl-protocol` must preserve the `state.json` disk format byte-for-byte
+/// across both upgrades (new daemon loading a pre-E1-a `state.json`) and downgrades (re-saved file matches
+/// the exact pre-E1-a layout).
+#[test]
+fn state_json_format_is_unchanged_for_upgrade_and_downgrade() {
+    let dir = std::env::temp_dir().join(format!("ictl-e1a-state-json-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let old_path = dir.join("state-old.json");
+    let new_path = dir.join("state-new.json");
+    std::fs::write(&old_path, PRE_E1A_STATE_JSON).unwrap();
+
+    // Upgrade: load genuine pre-E1-a state.json and check all 16 fields.
+    let loaded = Persisted::load(&old_path);
+    assert_eq!(loaded.team_id.as_deref(), Some("TEAM123456"));
+    assert_eq!(loaded.wda_bundle.as_deref(), Some("com.example.WebDriverAgentRunner.xctrunner"));
+    assert_eq!(loaded.profile_expires, Some(1_800_000_000));
+    assert_eq!(loaded.screen, Some(ictl_protocol::ScreenSize { width: 430.0, height: 932.0 }));
+    assert_eq!(loaded.screen_udid.as_deref(), Some("PHONE-UDID-1"));
+    assert_eq!(loaded.screens.len(), 2);
+    assert_eq!(loaded.last_resign.as_deref(), Some("2026-12-06 10:00:00 成功"));
+    assert_eq!(loaded.resign_result, Some(ResignRecord { at: 1_796_551_200, error: None }));
+    assert_eq!(loaded.selected_udid.as_deref(), Some("PHONE-UDID-1"));
+    assert!(loaded.wifi_enabled("phone-udid-1") && loaded.wifi_enabled("PAD-UDID-2"));
+    assert!(loaded.wifi_is_blocked("blocked-udid"));
+    assert_eq!(loaded.detached_wda, Some(DetachedWda { udid: "PAD-UDID-2".into(), pid: 4321 }));
+    assert_eq!(loaded.detached_for("PHONE-UDID-1"), Some(1234));
+    assert_eq!(loaded.detached_binding("PHONE-UDID-1"), Some((1234, LO)));
+    assert_eq!(loaded.detached_binding("PAD-UDID-2"), Some((4321, "fd00::2".parse().unwrap())));
+    assert_eq!(loaded.ways_for(Some("PHONE-UDID-1")), ButtonWays { home_via_xctest: true, lock_via_wda: true });
+
+    // Downgrade: saving back produces byte-for-byte identical JSON to the pre-E1-a file.
+    loaded.try_save(&new_path).unwrap();
+    let resaved = std::fs::read_to_string(&new_path).unwrap();
+    assert_eq!(resaved, PRE_E1A_STATE_JSON);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// E1-a: both initial (`Daemon::new`) and live (`publish`) snapshots keep the `"persisted"` wire key
+/// populated with externally read fields while omitting all daemon-internal `state.json` bookkeeping.
+#[tokio::test]
+async fn daemon_snapshot_omits_internal_persisted_fields_from_wire() {
+    let dir = std::env::temp_dir().join(format!("ictl-e1a-snap-wire-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("state.json"), PRE_E1A_STATE_JSON).unwrap();
+    let d = Daemon::new(Config::for_test(&dir));
+
+    let check = |snap: &Snapshot, label: &str| {
+        let v = serde_json::to_value(snap).unwrap();
+        let persisted = v["persisted"].as_object().expect("wire snapshot keeps `persisted` object");
+        assert_eq!(
+            persisted.get("wda_bundle").and_then(|x| x.as_str()),
+            Some("com.example.WebDriverAgentRunner.xctrunner"),
+            "{label}"
+        );
+        assert_eq!(persisted.get("profile_expires").and_then(|x| x.as_u64()), Some(1_800_000_000), "{label}");
+        assert_eq!(persisted.get("screen_udid").and_then(|x| x.as_str()), Some("PHONE-UDID-1"), "{label}");
+        assert_eq!(persisted["screens"]["PAD-UDID-2"]["width"], 768.0, "{label}");
+        assert_eq!(persisted.get("last_resign").and_then(|x| x.as_str()), Some("2026-12-06 10:00:00 成功"), "{label}");
+        assert_eq!(persisted["resign_result"]["at"], 1_796_551_200, "{label}");
+        assert_eq!(persisted["wifi_udids"], serde_json::json!(["PAD-UDID-2", "PHONE-UDID-1"]), "{label}");
+        for internal in [
+            "team_id",
+            "selected_udid",
+            "wifi_blocked",
+            "detached_wda",
+            "detached_wdas",
+            "loopback_wdas",
+            "tunnel_wdas",
+            "button_ways",
+        ] {
+            assert!(!persisted.contains_key(internal), "{label}: `{internal}` leaked on wire: {v}");
+        }
+    };
+
+    // 1) Initial snapshot constructed in Daemon::new from state.json on disk.
+    check(&d.snap.borrow(), "initial snapshot");
+    // 2) Live snapshot published via Daemon::publish.
+    {
+        let g = d.inner.lock().await;
+        d.publish(&g);
+    }
+    check(&d.snap.borrow(), "published snapshot");
+    cleanup_test_daemon(&d, dir);
 }
 
 #[test]

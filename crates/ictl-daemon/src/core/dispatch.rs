@@ -606,8 +606,7 @@ impl Daemon {
                         && g.conn.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&device.udid))
                     {
                         g.dev.apps.clear();
-                        g.dev.sparse_pid = None;
-                        g.cache.clear();
+                        g.cache.reset();
                     }
                     drop(g);
                     self.record_action();
@@ -709,10 +708,10 @@ impl Daemon {
             let acted = req.is_device_action();
             if acted {
                 // 这个操作之前读过的界面就是「操作前」；操作期间读的（按名字点击先读树）也是操作前，操作完都不再算
-                g.dev.before_action = g.dev.seen.take_fresh();
-                g.dev.repeats.start(&req);
+                g.cache.before_action = g.cache.seen.take_fresh();
+                g.cache.repeats.start(&req);
                 // 原生控制等界面稳定时，从这之后手机推来的树算起
-                g.dev.acted_at = Some(Instant::now());
+                g.cache.acted_at = Some(Instant::now());
                 // what an earlier swipe read is no starting point after this action (a tap right after a swipe would
                 // be found settled on the screen before the tap); a swipe sets it again as it ends
                 g.cache.swiped_tree = None;
@@ -725,7 +724,7 @@ impl Daemon {
                         | Request::OpenUrl { .. }
                         | Request::PressButton { .. }
                 ) {
-                    g.dev.sparse_pid = None;
+                    g.cache.sparse_pid = None;
                 }
             }
             // boxed, like the request in `handle`: two of its large state machine on the stack overflowed a test thread
@@ -733,7 +732,7 @@ impl Daemon {
                 .await
                 .with_device(response_device(g));
             if acted {
-                g.dev.seen = Default::default();
+                g.cache.seen = Default::default();
                 g.cache.screenshot = None;
                 self.record_action();
             }
@@ -813,7 +812,7 @@ impl Daemon {
                     // nothing was tapped: there is no "before the action" to compare the screen with, or the next
                     // settle would say the tap may not have taken effect
                     if missed {
-                        g.dev.before_action = None;
+                        g.cache.before_action = None;
                     }
                     t
                 })

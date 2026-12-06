@@ -178,7 +178,7 @@ impl Daemon {
     ) -> Result<(), Response> {
         if phase == TouchPhase::Prepare {
             self.hid(g).await.map_err(Response::error)?;
-            g.session.hid_used = Some(Instant::now());
+            g.session.hid.used = Some(Instant::now());
             return Ok(());
         }
         let measured = self.prepare_coordinates(g, view, phase == TouchPhase::Down).await.map_err(Response::error)?;
@@ -193,7 +193,7 @@ impl Daemon {
                 };
                 match fresh {
                     Some(r) => {
-                        g.dev.last_rotation = Some((Instant::now(), r));
+                        self.observe_rotation(g, r, crate::core::RotationSource::Wda).await;
                         r
                     }
                     // no HID fallback below iOS 27: as `send_touch` says it, so the page sends the whole gesture
@@ -207,8 +207,8 @@ impl Daemon {
                     None => self.hid_touch_rotation(g).await.map_err(Response::error)?,
                 }
             };
-            g.dev.touch_rotation = Some(rotation);
-            g.dev.touch_device_id = g.conn.device.as_ref().map(ictl_device::Device::device_id);
+            g.session.hid.touch_rotation = Some(rotation);
+            g.session.hid.touch_device_id = g.conn.device.as_ref().map(ictl_device::Device::device_id);
         }
         self.send_touch(g, phase, x, y).await
     }
@@ -220,15 +220,16 @@ impl Daemon {
         x: f64,
         y: f64,
     ) -> Result<(), Response> {
-        if g.dev.touch_device_id != g.conn.device.as_ref().map(ictl_device::Device::device_id) {
-            g.dev.touch_rotation = None;
+        if g.session.hid.touch_device_id != g.conn.device.as_ref().map(ictl_device::Device::device_id) {
+            g.session.hid.touch_rotation = None;
+            g.session.hid.touch_device_id = None;
             return Err(Response::error(ictl_l10n::tr!(
                 "连接已变化，请重新按下",
                 "Connection changed; touch down again"
             )));
         }
         let contact = phase != TouchPhase::Up;
-        let Some(rot) = g.dev.touch_rotation else {
+        let Some(rot) = g.session.hid.touch_rotation else {
             return Err(Response::error(ictl_l10n::tr!(
                 "没有按下的手指,先发 down",
                 "No finger is down; send down first"
@@ -240,7 +241,7 @@ impl Daemon {
             None => match self.hid(g).await {
                 Ok(h) => h,
                 Err(message) => {
-                    g.dev.touch_rotation = None;
+                    g.session.hid.touch_rotation = None;
                     return Err(Response::Error {
                         message: message.into(),
                         retry_as_gesture: phase == TouchPhase::Down,
@@ -251,22 +252,22 @@ impl Daemon {
         };
         h.rotation = rot;
         let result = Box::pin(h.touch(contact, x, y)).await;
-        g.session.hid_used = Some(Instant::now());
+        g.session.hid.used = Some(Instant::now());
         match result {
             // the finger is up once that was sent, not before: an up refused below leaves it down, to be lifted
-            Ok(()) if !contact => g.dev.touch_rotation = None,
+            Ok(()) if !contact => g.session.hid.touch_rotation = None,
             Ok(()) => {}
             // refused before anything was sent (a point that isn't a number, an unknown screen size): the tunnel and
             // its sessions are fine; a finger that is down stays where it was
             Err(e @ ictl_device::DeviceError::InvalidInput(_)) => {
                 if phase == TouchPhase::Down {
-                    g.dev.touch_rotation = None;
+                    g.session.hid.touch_rotation = None;
                 }
                 return Err(Response::error(e.to_string()).with_failure(Delivery::NotSent, FailureStage::Preflight));
             }
             Err(e) => {
                 // A failed write may still have reached the phone.
-                g.dev.touch_rotation = None;
+                g.session.hid.touch_rotation = None;
                 self.drop_tunnel(g).await;
                 return Err(Response::error(ictl_l10n::trf!("HID 命令失败: {e}", "HID command failed: {e}")));
             }

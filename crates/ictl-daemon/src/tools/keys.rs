@@ -148,7 +148,7 @@ impl Daemon {
 
     pub(super) fn locked_now(&self, g: &mut Inner) -> crate::error::Result<String> {
         g.dev.last_lock = Some(Instant::now());
-        g.dev.unlocked_at = None;
+        g.cache.unlocked_at = None;
         Ok(ictl_l10n::tr!("已锁屏", "Locked").into())
     }
 }

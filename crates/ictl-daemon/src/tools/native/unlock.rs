@@ -52,7 +52,7 @@ struct NativeScreen<'a> {
 /// Not before the last touch has landed ([`TOUCH_LANDS`])
 async fn read_lock_screen(d: &Daemon, g: &mut Inner) -> crate::error::Result<(elements::Source, ScreenSize, i64)> {
     let was_open = g.session.tunnel.as_ref().is_some_and(ictl_device::Tunnel::hid_open);
-    if was_open && let Some(left) = touch_lands_in(g.session.hid_used.map(|t| t.elapsed())) {
+    if was_open && let Some(left) = touch_lands_in(g.session.hid.used.map(|t| t.elapsed())) {
         tokio::time::sleep(left).await;
     }
     crate::core::close_hid(g).await;
@@ -67,7 +67,7 @@ async fn read_lock_screen(d: &Daemon, g: &mut Inner) -> crate::error::Result<(el
             );
             // the next touch reopens HID no sooner than the gap after this read, as it used to (the read can take
             // from 0.1 to 3 s)
-            g.session.hid_closed_at = Some(Instant::now());
+            g.session.hid.closed_at = Some(Instant::now());
             return Ok(read);
         }
         tokio::time::sleep(Duration::from_millis(150)).await;

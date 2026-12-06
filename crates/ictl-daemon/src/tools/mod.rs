@@ -98,7 +98,7 @@ pub(super) fn describe_selector(text: &str, sel: &crate::protocol::ElementSelect
 impl Daemon {
     /// 配置了密码就在锁屏时自动解锁；没配置而手机锁着则报错（与 toolkit 一致）
     pub(crate) async fn ensure_unlocked(&self, g: &mut Inner) -> crate::error::Result<()> {
-        if unlock_cache_fresh(g.dev.unlocked_at, g.dev.last_lock, Instant::now()) {
+        if unlock_cache_fresh(g.cache.unlocked_at, g.dev.last_lock, Instant::now()) {
             return Ok(());
         }
         let cfg = self.unlock_cfg(g.conn.device.as_ref().map(|d| d.udid.as_str()));
@@ -117,10 +117,10 @@ impl Daemon {
                 let took = t0.elapsed();
                 // the answer says so (`dispatch`), and the event log: the action took seconds longer than usual
                 g.dev.unlocked = Some(took);
-                g.dev.unlocked_at = Some(Instant::now());
+                g.cache.unlocked_at = Some(Instant::now());
                 g.cache.elements = None;
                 g.cache.screenshot = None;
-                g.dev.sparse_pid = None;
+                g.cache.sparse_pid = None;
                 self.log.log(&ictl_l10n::log_trf!(
                     "已自动解锁(用时 {:.1} 秒)",
                     "Unlocked automatically ({:.1} s)",
@@ -129,22 +129,22 @@ impl Daemon {
                 Ok(())
             }
             Ok(ictl_unlock::Outcome::NotLocked) => {
-                g.dev.unlocked_at = Some(Instant::now());
+                g.cache.unlocked_at = Some(Instant::now());
                 Ok(())
             }
             Err(e @ (UnlockError::WrongPasscode | UnlockError::Uncertain(_))) => {
-                g.dev.unlocked_at = None;
+                g.cache.unlocked_at = None;
                 self.notify(g, Event::UnlockDisabled);
                 Err(ictl_l10n::trf!("{e},已推送通知", "{e}, notification sent").into())
             }
             Err(UnlockError::NoPasscode) if self.cfg.legacy_passcode_file().is_file() => {
-                g.dev.unlocked_at = None;
+                g.cache.unlocked_at = None;
                 Err(ictl_l10n::tr!("手机已锁屏,需要人工解锁:旧版本保存的锁屏密码没记是哪台设备的,同时接着几台时不会用它;\
 在这台设备连着时运行 iphone-control passcode set 重新设置", "The phone is locked and has to be unlocked by hand: the passcode saved by an older version has no device, and it isn't used while several devices are connected; run iphone-control passcode set while this device is connected to set it again")
                     .into())
             }
             Err(e) => {
-                g.dev.unlocked_at = None;
+                g.cache.unlocked_at = None;
                 Err(e.into())
             }
         }
@@ -156,10 +156,10 @@ impl Daemon {
     /// locked, recently locked, or unreadable.
     pub(super) async fn prepare_native_gesture(&self, g: &mut Inner) -> crate::error::Result<Option<Rotation>> {
         let now = Instant::now();
-        if unlock_cache_fresh(g.dev.unlocked_at, g.dev.last_lock, now) {
+        if unlock_cache_fresh(g.cache.unlocked_at, g.dev.last_lock, now) {
             let rot = self.native_rotation(g).await;
             if let Some(r) = rot {
-                g.dev.last_rotation = Some((Instant::now(), r));
+                self.observe_rotation(g, r, crate::core::RotationSource::SpringBoard).await;
             }
             return Ok(rot);
         }
@@ -167,14 +167,14 @@ impl Daemon {
         if !settling_lock && let Some(device) = g.conn.device.clone() {
             let (locked_res, rot_res) = tokio::join!(device.passcode_locked(), Box::pin(device.interface_rotation()));
             if matches!(locked_res, Ok(false)) {
-                g.dev.unlocked_at = Some(Instant::now());
+                g.cache.unlocked_at = Some(Instant::now());
                 let rot = rot_res.ok().flatten();
                 if let Some(r) = rot {
-                    g.dev.last_rotation = Some((Instant::now(), r));
+                    self.observe_rotation(g, r, crate::core::RotationSource::SpringBoard).await;
                 }
                 return Ok(rot);
             }
-            g.dev.unlocked_at = None;
+            g.cache.unlocked_at = None;
         }
         self.ensure_unlocked(g).await?;
         Ok(None)
@@ -190,7 +190,7 @@ impl Daemon {
         if self.native(g)
             && let Some(s) = g.persisted.screen_size_for(g.conn.device.as_ref().map(|d| d.udid.as_str()))
         {
-            let landscape = g.dev.last_rotation.is_some_and(|(_, r)| r.is_landscape());
+            let landscape = g.dev.last_rotation().is_some_and(|(_, r)| r.is_landscape());
             return Ok(if landscape { ScreenSize { width: s.height, height: s.width } } else { s });
         }
         // 这台设备记下的尺寸（别的设备的不用；旧版本没记是哪台，照用）
@@ -212,7 +212,7 @@ impl Daemon {
         if self.native(g)
             && let Some(r) = self.native_rotation(g).await
         {
-            g.dev.last_rotation = Some((Instant::now(), r));
+            self.observe_rotation(g, r, crate::core::RotationSource::SpringBoard).await;
             return Ok(r);
         }
         self.sample_display(g, false).await;
@@ -224,7 +224,7 @@ impl Daemon {
         })?;
         let (w, h) = imaging::png_size(&png)
             .ok_or(ictl_l10n::tr!("无法读取截图尺寸，没有发送触摸", "Can't read the screenshot size, no touch sent"))?;
-        let known = g.dev.last_rotation.map(|(at, r)| (at.elapsed(), r));
+        let known = g.dev.last_rotation().map(|(at, r)| (at.elapsed(), r));
         Ok(hid_rotation(w, h, known)?)
     }
 
@@ -293,16 +293,16 @@ impl Daemon {
             .map_err(|e| ictl_l10n::trf!("HID 后备路线不可用：{e}", "HID fallback unavailable: {e}"))?
             .hid_open();
         if !was_open {
-            if let Some(left) = crate::core::hid_reopen_in(g.session.hid_closed_at.map(|t| t.elapsed())) {
+            if let Some(left) = crate::core::hid_reopen_in(g.session.hid.closed_at.map(|t| t.elapsed())) {
                 tracing::debug!("waiting {} ms before reopening HID", left.as_millis());
                 tokio::time::sleep(left).await;
             }
-            g.session.hid_closed_at = None;
+            g.session.hid.closed_at = None;
             // Media can already be running when opening the HID clients fails. Keep the marker
             // through failures and daemon exits until the phone acknowledges a stop.
             let udid =
                 g.session.hid_orphans.keys().find(|u| u.eq_ignore_ascii_case(&device.udid)).unwrap_or(&device.udid);
-            g.session.hid_marker = crate::hidmark::mark(&self.cfg.hid_marker_dir(), udid);
+            g.session.hid.marker = crate::hidmark::mark(&self.cfg.hid_marker_dir(), udid);
         }
         let tunnel = g.session.tunnel.as_mut().expect("刚建好");
         if let Err(e) = Box::pin(tunnel.hid(screen, max_bitrate)).await {
@@ -329,7 +329,7 @@ impl Daemon {
             -> std::pin::Pin<Box<dyn std::future::Future<Output = ictl_device::Result<()>> + Send + 'h>>,
     {
         let r = f(self.hid(g).await.map_err(|e| Error::action(Delivery::NotSent, FailureStage::Connect, e))?).await;
-        g.session.hid_used = Some(Instant::now());
+        g.session.hid.used = Some(Instant::now());
         match r {
             Ok(()) => Ok(()),
             // 参数问题（例如不能输入的字符），连接没坏，不用重建
@@ -512,7 +512,7 @@ impl Daemon {
                 age.as_millis(),
                 processed.elapsed().as_millis()
             );
-            g.dev.seen.saw_thumb(thumb);
+            g.cache.seen.saw_thumb(thumb);
             return Ok(Response::image(
                 base64::engine::general_purpose::STANDARD.encode(jpeg),
                 caption,
@@ -560,7 +560,7 @@ impl Daemon {
             processed.elapsed().as_millis()
         );
         // 区域放大也记整屏：下一个操作做完后比的是整个画面
-        g.dev.seen.saw_thumb(thumb);
+        g.cache.seen.saw_thumb(thumb);
         Ok(Response::image(base64::engine::general_purpose::STANDARD.encode(jpeg), caption, Some(geometry)))
     }
 }
@@ -819,12 +819,12 @@ mod tests {
         // coordinate preparation can opt in to the whole-gesture fallback.
         g.conn.info = Some(ictl_device::DeviceInfo { product_version: "18.0".into(), ..Default::default() });
         for phase in [TouchPhase::Down, TouchPhase::Move, TouchPhase::Up] {
-            g.dev.touch_rotation = Some(Rotation::Portrait);
+            g.session.hid.touch_rotation = Some(Rotation::Portrait);
             let err = d.send_touch(&mut g, phase, 20., 50.).await.unwrap_err();
             assert!(
                 matches!(err, Response::Error { retry_as_gesture, .. } if retry_as_gesture == (phase == TouchPhase::Down))
             );
-            assert!(g.dev.touch_rotation.is_none());
+            assert!(g.session.hid.touch_rotation.is_none());
         }
         crate::core::tests::cleanup_test_daemon(&d, dir);
     }
@@ -851,7 +851,7 @@ mod tests {
             Err(Response::Error { message, retry_as_gesture: true, .. }) => assert!(down(&message), "{message}"),
             other => panic!("{other:?}"),
         }
-        assert!(g.dev.touch_rotation.is_none());
+        assert!(g.session.hid.touch_rotation.is_none());
         crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
@@ -976,12 +976,17 @@ mod tests {
             }
             other => panic!("expected cached image response, got {other:?}"),
         }
-        assert_eq!(g.dev.seen.thumb.as_deref(), Some(thumb.as_slice()), "cached screenshot records exact cached thumb");
+        assert_eq!(
+            g.cache.seen.thumb.as_deref(),
+            Some(thumb.as_slice()),
+            "cached screenshot records exact cached thumb"
+        );
         // max_age == 0 bypasses cache and fails because no device is attached
         assert!(d.screenshot(&mut g, None, Duration::ZERO).await.is_err());
-        // drop_session invalidates cached screenshot
+        // drop_session invalidates cached screenshot and seen fingerprint
         d.drop_session(&mut g).await;
         assert!(g.cache.screenshot.is_none());
+        assert!(g.cache.seen.thumb.is_none());
         crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 }

@@ -76,6 +76,19 @@ pub struct CallCtx {
     pub watched: bool,
 }
 
+/// How long an existing verified display geometry may survive a transient incomplete passive sample
+/// (e.g. a temporary timeout during a drag) when the observed fields still agree.
+pub(crate) const DISPLAY_SAMPLE_GRACE: Duration = Duration::from_secs(30);
+
+/// Where a live interface rotation observation came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RotationSource {
+    /// SpringBoard lockdown query (`Device::interface_rotation`)
+    SpringBoard,
+    /// WebDriverAgent `GET /rotation` (or `WdaClient::display_sample`)
+    Wda,
+}
+
 pub(crate) fn update_display_geometry(
     current: &mut Option<DisplayGeometry>,
     measurement: Option<(ScreenSize, Rotation)>,
@@ -92,7 +105,10 @@ pub(crate) fn update_display_geometry(
 }
 
 /// What is known about the device being controlled. Replaced as a whole when that device goes away or changes
-/// ([`Daemon::forget_device`]), so a new field can't be left holding the previous device's value
+/// ([`Daemon::forget_device`]), so a new field can't be left holding the previous device's value.
+///
+/// Session-scoped screen/action caches live in [`SessionCaches`] (`Inner::cache`) and active HID/touch state
+/// lives in [`HidState`] (`SessionState::hid`), so reconnects and HID teardowns reset them as a unit.
 #[derive(Default)]
 pub(crate) struct PerDevice {
     pub display: Option<DisplayGeometry>,
@@ -104,8 +120,10 @@ pub(crate) struct PerDevice {
     /// 新建的。这时 WDA 起不来多半是签它的证书被吊销了，用本机的证书重签就好（[`Daemon::heal_certificate`]）。
     /// None：不知道（没读到描述文件、本机还没签过名）
     pub foreign_wda: Option<bool>,
-    /// 最近一次由 WDA 或 SpringBoard 确认的界面旋转及读取时间。只在短暂掉线时给 HID 使用，不持久化
-    pub last_rotation: Option<(Instant, Rotation)>,
+    /// 最近一次由 WDA 或 SpringBoard 确认的界面旋转及读取时间。只在短暂掉线时给 HID 使用，不持久化。
+    /// 模块私有：外部只读（[`Self::last_rotation`]），写入一律经 [`Daemon::observe_rotation`] /
+    /// [`Daemon::record_display_sample`]，确保新方向与已发布 `display` 冲突时立刻作废旧视图令牌。
+    last_rotation: Option<(Instant, Rotation)>,
     /// 开发者镜像连续挂载失败次数，到 3 次清缓存重新下载
     pub ddi_failures: u32,
     /// 原生控制就绪后，上次查开发者镜像和无障碍服务还在不在的时间，和接连几次没查成（[`crate::supervise::native::Liveness`]）
@@ -113,24 +131,11 @@ pub(crate) struct PerDevice {
     pub alive_misses: u32,
     /// 最近一次经本进程锁屏的时间（自动解锁要等锁屏过渡走完，见 [`crate::tools::LOCK_SETTLE`]）
     pub last_lock: Option<Instant>,
-    /// The orientation of the finger the web viewer is moving (`Request::Touch`), worked out when it touched down
-    pub touch_rotation: Option<Rotation>,
-    pub touch_device_id: Option<u32>,
     pub apps: HashMap<bool, Vec<AppInfo>>,
     /// Log capture for `AppLogs` (developer tools), started by the first request
     pub log_capture: Option<crate::devtools::Capture>,
     /// HID 粘贴前存下的剪贴板和粘贴的时间，等着写回（[`Daemon::restore_pasteboard`]）
     pub pending_paste: Option<(Instant, ictl_device::PendingRestore)>,
-    /// 上一个操作做完以后读过的界面（元素树、截图的指纹）
-    pub seen: crate::tools::Seen,
-    /// 最近一个操作开始前的界面：操作做完、界面稳定时和它比，告诉调用方界面变没变（`Daemon::settle`）。
-    /// 按名字点击会在点之前读树，用那棵树
-    pub before_action: Option<crate::tools::Seen>,
-    /// 最近一个操作原样是什么（请求的 JSON），和它连续几次做完界面都没变：同一个操作原样重做、界面还是不变，
-    /// 结果里说是第几次了（[`crate::tools::Repeats`]）
-    pub repeats: crate::tools::Repeats,
-    /// 最近一个操作开始的时间：原生控制等界面稳定时，从这之后的推送算起
-    pub acted_at: Option<Instant>,
     /// 原生控制：上次因为无障碍服务不应答而重启手机上 axauditd 的时间（`tools::native::AX_RESTART_EVERY` 内只重启一次）
     pub ax_restarted: Option<Instant>,
     /// Whether taking over the WDA another instance left on this device was tried ([`Daemon::take_over_wda`]): once
@@ -143,11 +148,17 @@ pub(crate) struct PerDevice {
     pub bundles: PidCache<String>,
     /// 原生控制：进程号 → 是不是网页内容进程（WebKit WebContent，网页的元素来自它）
     pub web_pids: PidCache<bool>,
-    /// 原生控制：已确认只有极少无障碍元素（游戏、地图等）的前台非 SpringBoard 进程号与确认时间（按 [`PidCache::FOR`] 过期）；
-    /// 后续判稳确认仍是这个进程且元素仍很少时跳过 300 毫秒二次复核，保留 App 与 SpringBoard 弹窗并直接进入画面判稳
-    pub sparse_pid: Option<(Instant, i64)>,
-    /// Last confirmed unlocked time for short-TTL unlock check deduplication (cleared on lock/reconnect/error)
-    pub unlocked_at: Option<Instant>,
+}
+
+impl PerDevice {
+    /// Most recently observed interface rotation and when it was read.
+    pub(crate) fn last_rotation(&self) -> Option<(Instant, Rotation)> {
+        self.last_rotation
+    }
+
+    fn set_last_rotation(&mut self, rotation: Rotation) {
+        self.last_rotation = Some((Instant::now(), rotation));
+    }
 }
 
 /// What a process of the phone is, by its number, for a while ([`PidCache::FOR`]). A number is given to another
@@ -205,7 +216,7 @@ pub(crate) type Prepared = std::result::Result<
     (DeviceError, bool),
 >;
 
-/// The last decoded screenshot captured while waiting for the screen to settle ([`ReadCaches::screenshot`]):
+/// The last decoded screenshot captured while waiting for the screen to settle ([`SessionCaches::screenshot`]):
 /// reused by a following `then=screenshot` within its `max_age_ms` window to avoid both a second full-screen fetch
 /// and a second PNG decode + thumbnail pass
 #[derive(Clone)]
@@ -217,7 +228,7 @@ pub(crate) struct CachedShot {
     pub via: &'static str,
 }
 
-/// A read taken as a swiped list stopped ([`ReadCaches::swiped_tree`])
+/// A read taken as a swiped list stopped ([`SessionCaches::swiped_tree`])
 pub(crate) struct Swiped<T> {
     pub at: Instant,
     pub read: T,
@@ -259,6 +270,48 @@ pub(crate) struct ConnectionState {
     pub offline_target: Option<crate::notify::Target>,
 }
 
+/// Ephemeral state bound to the active CoreDevice tunnel's HID media stream and in-progress touch gestures.
+///
+/// Cross-session recovery ledgers ([`SessionState::hid_orphans`], [`SessionState::hid_lost_here`],
+/// [`SessionState::lost_contact`]) deliberately live outside this struct so [`Self::clear_active`] and
+/// [`Self::reset`] never discard recovery records needed when the device reconnects.
+#[derive(Default)]
+pub(crate) struct HidState {
+    /// HID 会话最近一次使用的时间；空闲超过 [`crate::supervise::HID_IDLE`] 就关掉（它持有屏幕媒体流）
+    pub used: Option<Instant>,
+    /// When [`close_hid`] last closed an open HID session, or a lock-screen read made with it closed ended: the next
+    /// session isn't opened before [`HID_REOPEN_GAP`]
+    pub closed_at: Option<Instant>,
+    /// The marker of the HID session open now ([`crate::hidmark`]), removed when it closes properly
+    pub marker: Option<std::path::PathBuf>,
+    /// The orientation of the finger the web viewer is moving (`Request::Touch`), worked out when it touched down
+    pub touch_rotation: Option<Rotation>,
+    /// Device id of the active `Request::Touch` finger
+    pub touch_device_id: Option<u32>,
+    /// Short-idle keepalive `ffmpeg` thumbnail decoder bound to the current HID `ScreenFeed`
+    pub feed_decoder: Option<crate::tools::feed_settle::FeedDecoder>,
+}
+
+impl HidState {
+    /// Clears state tied to an active HID media stream / touch gesture while the underlying tunnel may remain open
+    /// ([`close_hid`]). Preserves [`Self::closed_at`] (for [`HID_REOPEN_GAP`] on the same tunnel) and
+    /// [`Self::marker`] (taken by [`hid_closed`] once close confirmation is known).
+    pub(crate) fn clear_active(&mut self) {
+        self.feed_decoder = None;
+        self.touch_rotation = None;
+        self.touch_device_id = None;
+        self.used = None;
+    }
+
+    /// Full reset when the tunnel or session is torn down ([`close_tunnel_only`], [`Daemon::drop_session`]):
+    /// clears active HID/touch state and [`Self::closed_at`] (the next session will run on a new tunnel).
+    /// Preserves [`Self::marker`] until [`hid_closed`] consumes it.
+    pub(crate) fn reset(&mut self) {
+        self.clear_active();
+        self.closed_at = None;
+    }
+}
+
 /// Active transport and control sessions (CoreDevice tunnel, WDA, HID, AX, background bring-up, screen viewers).
 pub(crate) struct SessionState {
     /// HID 和截图用的隧道（HID 会话归它所有）
@@ -271,21 +324,17 @@ pub(crate) struct SessionState {
     pub preparing: Option<JoinHandle<Prepared>>,
     pub wda_misses: Misses,
     pub backoff: Backoff,
-    /// HID 会话最近一次使用的时间；空闲超过 [`crate::supervise::HID_IDLE`] 就关掉（它持有屏幕媒体流）
-    pub hid_used: Option<Instant>,
-    /// When [`close_hid`] last closed an open HID session, or a lock-screen read made with it closed ended: the next
-    /// session isn't opened before [`HID_REOPEN_GAP`]
-    pub hid_closed_at: Option<Instant>,
-    /// The marker of the HID session open now ([`crate::hidmark`]), removed when it closes properly
-    pub hid_marker: Option<std::path::PathBuf>,
+    /// Ephemeral HID media/touch state for the current tunnel
+    pub hid: HidState,
     /// Phones an earlier daemon left "viewed remotely" (it ended with a HID session open), and the tries at clearing
-    /// that so far ([`crate::hidmark`])
+    /// that so far ([`crate::hidmark`]). Cross-session ledger: survives [`HidState::reset`] and [`Daemon::forget_device`].
     pub hid_orphans: HashMap<String, u32>,
     /// Of [`Self::hid_orphans`], the phones this daemon left so: a session it couldn't stop (the connection was gone
     /// at a handoff, an unplug or `wifi off`), not an earlier daemon's exit. Said differently when cleared
     pub hid_lost_here: HashSet<String>,
     /// A finger left down by a HID session lost with its connection (its release never arrived), by phone, in HID
-    /// coordinates: its gesture is finished when the next session opens ([`ictl_device::HidSession::finish_at`])
+    /// coordinates: its gesture is finished when the next session opens ([`ictl_device::HidSession::finish_at`]).
+    /// Cross-session ledger: survives [`HidState::reset`] and [`Daemon::forget_device`].
     pub lost_contact: Option<(String, (u16, u16))>,
     /// 原生控制：无障碍会话最近一次使用的时间；空闲超过 [`crate::supervise::AX_IDLE`] 就关掉
     pub ax_used: Option<Instant>,
@@ -295,13 +344,12 @@ pub(crate) struct SessionState {
     /// Of those, the pages in low-bandwidth mode ([`ictl_protocol::LOW_BANDWIDTH`]): while there are any, the HID
     /// session's video is capped at [`ictl_device::LOW_BANDWIDTH_BITRATE`]
     pub low_bandwidth_viewers: usize,
-    /// Short-idle keepalive `ffmpeg` thumbnail decoder bound to the current HID `ScreenFeed`
-    pub feed_decoder: Option<crate::tools::feed_settle::FeedDecoder>,
 }
 
-/// Short-lived screen/element caches invalidated on mutating actions or session teardown.
+/// Short-lived screen, observation, unlock-TTL, and sparse-app caches invalidated together on session teardown,
+/// wireless sleep, or app uninstall ([`Self::reset`]).
 #[derive(Default)]
-pub(crate) struct ReadCaches {
+pub(crate) struct SessionCaches {
     /// 最近一次读到的元素树。只在调用方允许（max_age_ms）时复用；改变界面的操作做完就清掉
     pub elements: Option<(Instant, ictl_ui::Tree)>,
     /// 最近一次等稳定时拉回来的原始 PNG 截图。只在调用方允许（max_age_ms）时复用；操作开始或会话重置时清掉
@@ -311,15 +359,27 @@ pub(crate) struct ReadCaches {
     /// The same under native control: the frontmost app's last read once the list stopped, without what SpringBoard
     /// shows over it (that is read once by whoever uses it)
     pub swiped_snap: Option<Swiped<ictl_device::ax::AxScreen>>,
+    /// 原生控制：已确认只有极少无障碍元素（游戏、地图等）的前台非 SpringBoard 进程号与确认时间（按 [`PidCache::FOR`] 过期）；
+    /// 后续判稳确认仍是这个进程且元素仍很少时跳过 300 毫秒二次复核，保留 App 与 SpringBoard 弹窗并直接进入画面判稳
+    pub sparse_pid: Option<(Instant, i64)>,
+    /// Last confirmed unlocked time for short-TTL unlock check deduplication (cleared on lock/reconnect/error)
+    pub unlocked_at: Option<Instant>,
+    /// 上一个操作做完以后读过的界面（元素树、截图的指纹）
+    pub seen: crate::tools::Seen,
+    /// 最近一个操作开始前的界面：操作做完、界面稳定时和它比，告诉调用方界面变没变（`Daemon::settle`）。
+    /// 按名字点击会在点之前读树，用那棵树
+    pub before_action: Option<crate::tools::Seen>,
+    /// 最近一个操作原样是什么（请求的 JSON），和它连续几次做完界面都没变：同一个操作原样重做、界面还是不变，
+    /// 结果里说是第几次了（[`crate::tools::Repeats`]）
+    pub repeats: crate::tools::Repeats,
+    /// 最近一个操作开始的时间：原生控制等界面稳定时，从这之后的推送算起
+    pub acted_at: Option<Instant>,
 }
 
-impl ReadCaches {
-    /// Clears all short-lived read and post-swipe settle caches.
-    pub(crate) fn clear(&mut self) {
-        self.elements = None;
-        self.screenshot = None;
-        self.swiped_tree = None;
-        self.swiped_snap = None;
+impl SessionCaches {
+    /// Resets every session-scoped cache field to its default empty state.
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -340,7 +400,7 @@ pub(crate) struct Inner {
     pub dev: PerDevice,
     pub conn: ConnectionState,
     pub session: SessionState,
-    pub cache: ReadCaches,
+    pub cache: SessionCaches,
     pub upkeep: UpkeepState,
 }
 
@@ -560,8 +620,7 @@ impl Daemon {
 /// 停掉 HID 会话（屏幕媒体流），隧道保留。媒体流不停的话手机一直以为「配对的电脑」在看屏幕：
 /// 灵动岛常驻图标、不会自动锁屏，本进程退出、拔插数据线都清不掉（iOS 27 真机）
 pub(crate) async fn close_hid(g: &mut Inner) -> bool {
-    g.session.feed_decoder = None;
-    g.dev.touch_rotation = None;
+    g.session.hid.clear_active();
     let contact = g.session.tunnel.as_ref().and_then(Tunnel::hid_contact);
     let was_open = g.session.tunnel.as_ref().is_some_and(Tunnel::hid_open);
     let confirmed = match g.session.tunnel.as_mut() {
@@ -569,7 +628,7 @@ pub(crate) async fn close_hid(g: &mut Inner) -> bool {
         None => false,
     };
     if was_open {
-        g.session.hid_closed_at = Some(Instant::now());
+        g.session.hid.closed_at = Some(Instant::now());
     }
     hid_closed(g, confirmed, contact);
     confirmed
@@ -579,7 +638,7 @@ pub(crate) async fn close_hid(g: &mut Inner) -> bool {
 /// screen with the session closed, and over Wi-Fi the passcode key after it then didn't register, at the 3rd, 4th or
 /// 5th digit, 4 unlocks in 4 (iPhone 15 Pro Max, iOS 27.2.1), once the queries before a tap came off kept connections
 /// in a few milliseconds. On new connections they had kept about 0.45 s between the end of the read and the reopen,
-/// and unlocking worked. Counted from [`SessionState::hid_closed_at`]: the close, or the end of a lock-screen read made with
+/// and unlocking worked. Counted from [`HidState::closed_at`]: the close, or the end of a lock-screen read made with
 /// the session closed
 pub(crate) const HID_REOPEN_GAP: Duration = Duration::from_millis(450);
 
@@ -591,7 +650,7 @@ pub(crate) fn hid_reopen_in(since: Option<Duration>) -> Option<Duration> {
 /// Release the marker only on an acknowledged stop. Otherwise the next session must recover it, and finish the gesture
 /// of a finger `contact` left down
 pub(crate) fn hid_closed(g: &mut Inner, confirmed: bool, contact: Option<(u16, u16)>) {
-    if let Some(p) = g.session.hid_marker.take() {
+    if let Some(p) = g.session.hid.marker.take() {
         if let Some(udid) = p.file_name().and_then(|n| n.to_str()) {
             let key = udid.to_ascii_uppercase();
             if !confirmed {
@@ -622,9 +681,8 @@ pub(crate) fn take_lost_contact(g: &mut Inner, udid: &str) -> Option<(u16, u16)>
 /// Closes only the CoreDevice tunnel (stopping HID media first) without touching WDA session state or waking
 /// supervision. Prefer [`Daemon::drop_tunnel`] when WDA over Wi-Fi may be riding on the tunnel.
 pub(crate) async fn close_tunnel_only(g: &mut Inner) {
-    g.session.feed_decoder = None;
-    g.dev.unlocked_at = None;
-    g.dev.touch_rotation = None;
+    g.session.hid.reset();
+    g.cache.unlocked_at = None;
     let contact = g.session.tunnel.as_ref().and_then(Tunnel::hid_contact);
     let confirmed = match g.session.tunnel.take() {
         Some(t) => Box::pin(t.close()).await,
@@ -775,18 +833,15 @@ impl Daemon {
                 preparing: None,
                 wda_misses: Misses::default(),
                 backoff: Backoff::default(),
-                hid_used: None,
-                hid_closed_at: None,
-                hid_marker: None,
+                hid: HidState::default(),
                 hid_orphans: crate::hidmark::left_over(&cfg.hid_marker_dir()),
                 hid_lost_here: HashSet::new(),
                 lost_contact: None,
                 ax_used: None,
                 screen_viewers: 0,
                 low_bandwidth_viewers: 0,
-                feed_decoder: None,
             },
-            cache: ReadCaches::default(),
+            cache: SessionCaches::default(),
             upkeep: UpkeepState {
                 resigning: false,
                 dedup: Dedup::default(),
@@ -992,8 +1047,99 @@ impl Daemon {
         };
     }
 
+    /// Single write entry point for live interface rotation observations outside a full `(size, rotation)` display
+    /// sample.
+    ///
+    /// Updates [`PerDevice::last_rotation`]. If a published `display` view exists whose rotation disagrees with
+    /// `rotation`, invalidates `display` (releasing any active viewer drag via [`close_hid`]) and wakes the
+    /// rotation sampler so stale `expect_view` tokens cannot act on the rotated screen.
+    /// Returns `true` if `display` was invalidated.
+    pub(crate) async fn observe_rotation(&self, g: &mut Inner, rotation: Rotation, source: RotationSource) -> bool {
+        g.dev.set_last_rotation(rotation);
+        if let Some(prev) = g.dev.display.as_ref().map(|v| v.rotation)
+            && prev != rotation.degrees()
+        {
+            tracing::debug!(
+                "rotation changed via {source:?} ({prev}° -> {}°); invalidating cached display view",
+                rotation.degrees()
+            );
+            let changed = self.update_display(g, None).await;
+            if changed {
+                self.rotation_wake.notify_one();
+            }
+            return changed;
+        }
+        false
+    }
+
+    /// Records an already-measured native rotation into the published display state (same semantics as
+    /// [`Self::sample_display`] under [`Route::Native`], without a duplicate lockdown query).
+    pub(crate) async fn record_native_display(
+        &self,
+        g: &mut Inner,
+        rotation: Option<Rotation>,
+        gesture_start: bool,
+    ) -> (Option<Rotation>, bool) {
+        let udid = g.conn.device.as_ref().map(|d| d.udid.as_str());
+        let size = g.persisted.screen_size_for(udid);
+        let changed = self.record_display_sample(g, size, rotation, gesture_start, RotationSource::SpringBoard).await;
+        (rotation, changed)
+    }
+
+    /// Records a (possibly partial) `(size, rotation)` display measurement into `PerDevice::display` and
+    /// `PerDevice::last_rotation`. Returns `true` if the published `display` changed.
+    pub(crate) async fn record_display_sample(
+        &self,
+        g: &mut Inner,
+        size: Option<ScreenSize>,
+        rotation: Option<Rotation>,
+        gesture_start: bool,
+        source: RotationSource,
+    ) -> bool {
+        // Other clients use the last known size for HID even on WDA versions without /rotation.
+        if let (Some(size), Some(device)) = (size, &g.conn.device) {
+            let udid = device.udid.clone();
+            if g.persisted.record_screen_size(&udid, size) {
+                g.persisted.save_async(self.cfg.state_file()).await;
+            }
+        }
+        if let Some((size, r)) = size.zip(rotation) {
+            g.dev.set_last_rotation(r);
+            return self.update_display(g, Some((size, r))).await;
+        }
+        if let Some(r) = rotation
+            && self.observe_rotation(g, r, source).await
+        {
+            return true;
+        }
+        if !gesture_start
+            && g.dev.display_verified_at.is_some_and(|at| at.elapsed() < DISPLAY_SAMPLE_GRACE)
+            && let Some(view) = &g.dev.display
+            && size.is_none_or(|s| (s.width, s.height) == (view.width, view.height))
+            && rotation.is_none_or(|r| r.degrees() == view.rotation)
+        {
+            return false;
+        }
+        self.update_display(g, None).await
+    }
+
+    pub(crate) async fn update_display(&self, g: &mut Inner, sample: Option<(ScreenSize, Rotation)>) -> bool {
+        g.dev.display_verified_at = sample.map(|_| Instant::now());
+        if !update_display_geometry(&mut g.dev.display, sample) {
+            return false;
+        }
+        if g.session.hid.touch_rotation.is_some() {
+            close_hid(g).await;
+        } else if let Some((size, _)) = sample
+            && let Some(hid) = g.session.tunnel.as_mut().and_then(Tunnel::open_hid)
+        {
+            hid.screen = size;
+        }
+        true
+    }
+
     /// Clears the active WDA session, its published MJPEG route, measured display state,
-    /// read caches, and consecutive miss counter. Callers decide whether to abort in-flight
+    /// session caches, and consecutive miss counter. Callers decide whether to abort in-flight
     /// background start/prepare tasks ([`Self::drop_session`]) or preserve them ([`Self::drop_tunnel`]).
     pub(crate) fn clear_wda_session(&self, g: &mut Inner) {
         self.mjpeg_route.send_replace(None);
@@ -1003,9 +1149,7 @@ impl Daemon {
         g.session.wda = None;
         g.dev.display = None;
         g.dev.display_verified_at = None;
-        g.dev.sparse_pid = None;
-        g.dev.unlocked_at = None;
-        g.cache.clear();
+        g.cache.reset();
         g.session.wda_misses.reset();
     }
 
@@ -1019,8 +1163,6 @@ impl Daemon {
         }
         self.clear_wda_session(g);
         close_tunnel_only(g).await;
-        // the next session is on another tunnel
-        g.session.hid_closed_at = None;
     }
 
     /// Drops the CoreDevice tunnel (stopping HID media first). Over Wi-Fi WDA is reached through it (D20): its session

@@ -8,19 +8,16 @@ mod wda;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ictl_device::{Device, DeviceError, Endpoint, Link, Rotation, ScreenSize, Tunnel};
+use ictl_device::{Device, DeviceError, Endpoint, Link, Rotation, Tunnel};
 
 use crate::claim::Round;
 use crate::config::IosBackend;
-use crate::core::{Daemon, DeviceProfile, Inner, PersistedIo, Route, close_hid, close_tunnel_only};
+use crate::core::{Daemon, DeviceProfile, Inner, RotationSource, Route, close_hid, close_tunnel_only};
 use crate::machine::DeviceState;
 use crate::notify::Event;
 
 pub(crate) use wda::StartOutcome;
 
-/// Three 10-second supervisor intervals. A missing background sample within this
-/// window can leave a verified gesture running, but can never authorize a new one.
-const DISPLAY_SAMPLE_GRACE: Duration = Duration::from_secs(30);
 /// How long after an action an old screen size isn't measured again ([`Daemon::sample_display`]): someone tapping
 /// or swiping may well go on, and the measurement would sit in WDA's queue before their next gesture
 const ACTION_QUIET: Duration = Duration::from_secs(3);
@@ -98,7 +95,7 @@ impl Daemon {
         }
         if g.session.tunnel.as_ref().is_some_and(Tunnel::hid_open)
             && g.session.screen_viewers == 0
-            && g.session.hid_used.is_none_or(|t| t.elapsed() >= self.cfg.hid_idle)
+            && g.session.hid.used.is_none_or(|t| t.elapsed() >= self.cfg.hid_idle)
             && close_hid(g).await
         {
             tracing::info!(
@@ -176,15 +173,14 @@ impl Daemon {
                         g.conn.offline_wifi = sleeping;
                         self.set_state(g, DeviceState::Absent);
                         g.dev.display = None;
+                        g.dev.display_verified_at = None;
                         self.publish(g);
                         if sleeping {
                             // Network advertisements can vanish briefly during sleep. Keep the paired
                             // tunnel and WDA session until the endpoint changes or the grace period ends.
                             close_hid(g).await;
                             self.mjpeg_route.send_modify(|_| {});
-                            g.cache.clear();
-                            g.dev.sparse_pid = None;
-                            g.dev.seen = Default::default();
+                            g.cache.reset();
                         } else {
                             self.forget_device(g).await;
                         }
@@ -255,67 +251,8 @@ impl Daemon {
             wda.display_sample(previous, refresh, async { device?.interface_rotation().await.ok().flatten() }),
         )
         .await;
-        let changed = self.record_display_sample(g, size, rotation, gesture_start).await;
+        let changed = self.record_display_sample(g, size, rotation, gesture_start, RotationSource::Wda).await;
         (rotation, changed)
-    }
-
-    /// Records an already-measured native rotation into the published display state (same semantics as
-    /// [`Self::sample_display`] under [`Route::Native`], without a duplicate lockdown query).
-    pub(crate) async fn record_native_display(
-        &self,
-        g: &mut Inner,
-        rotation: Option<Rotation>,
-        gesture_start: bool,
-    ) -> (Option<Rotation>, bool) {
-        let udid = g.conn.device.as_ref().map(|d| d.udid.as_str());
-        let size = g.persisted.screen_size_for(udid);
-        let changed = self.record_display_sample(g, size, rotation, gesture_start).await;
-        (rotation, changed)
-    }
-
-    async fn record_display_sample(
-        &self,
-        g: &mut Inner,
-        size: Option<ScreenSize>,
-        rotation: Option<Rotation>,
-        gesture_start: bool,
-    ) -> bool {
-        if let Some(r) = rotation {
-            g.dev.last_rotation = Some((Instant::now(), r));
-        }
-        // Other clients use the last known size for HID even on WDA versions without /rotation.
-        if let (Some(size), Some(device)) = (size, &g.conn.device) {
-            let udid = device.udid.clone();
-            if g.persisted.record_screen_size(&udid, size) {
-                g.persisted.save_async(self.cfg.state_file()).await;
-            }
-        }
-        let sample = size.zip(rotation);
-        if sample.is_none()
-            && !gesture_start
-            && g.dev.display_verified_at.is_some_and(|at| at.elapsed() < DISPLAY_SAMPLE_GRACE)
-            && let Some(view) = &g.dev.display
-            && size.is_none_or(|s| (s.width, s.height) == (view.width, view.height))
-            && rotation.is_none_or(|r| r.degrees() == view.rotation)
-        {
-            return false;
-        }
-        self.update_display(g, sample).await
-    }
-
-    async fn update_display(&self, g: &mut Inner, sample: Option<(ScreenSize, Rotation)>) -> bool {
-        g.dev.display_verified_at = sample.map(|_| Instant::now());
-        if !crate::core::update_display_geometry(&mut g.dev.display, sample) {
-            return false;
-        }
-        if g.dev.touch_rotation.is_some() {
-            close_hid(g).await;
-        } else if let Some((size, _)) = sample
-            && let Some(hid) = g.session.tunnel.as_mut().and_then(Tunnel::open_hid)
-        {
-            hid.screen = size;
-        }
-        true
     }
 
     pub(crate) async fn offline(&self, g: &mut Inner) {
@@ -745,8 +682,10 @@ mod connection_tests {
 
 #[cfg(test)]
 mod display_tests {
+    use ictl_device::ScreenSize;
+
     use super::*;
-    use crate::core::tests::test_daemon;
+    use crate::core::{DISPLAY_SAMPLE_GRACE, RotationSource, tests::test_daemon};
 
     const SIZE: ScreenSize = ScreenSize { width: 393., height: 852. };
 
@@ -754,21 +693,23 @@ mod display_tests {
     async fn passive_display_sample_absence_only_holds_the_last_verified_view_temporarily() {
         let (d, dir) = test_daemon("display-grace");
         let mut g = d.inner.lock().await;
-        d.record_display_sample(&mut g, Some(SIZE), Some(Rotation::Portrait), false).await;
+        d.record_display_sample(&mut g, Some(SIZE), Some(Rotation::Portrait), false, RotationSource::Wda).await;
         let id = g.dev.display.as_ref().unwrap().id.clone();
-        g.dev.touch_rotation = Some(Rotation::Portrait);
+        g.session.hid.touch_rotation = Some(Rotation::Portrait);
 
         // A timeout/unknown sample during a drag should not tear down the video or finger.
-        assert!(!d.record_display_sample(&mut g, Some(SIZE), None, false).await);
+        assert!(!d.record_display_sample(&mut g, Some(SIZE), None, false, RotationSource::Wda).await);
         assert_eq!(g.dev.display.as_ref().unwrap().id, id);
-        assert_eq!(g.dev.touch_rotation, Some(Rotation::Portrait));
-        assert!(!d.record_display_sample(&mut g, Some(SIZE), Some(Rotation::Portrait), false).await);
+        assert_eq!(g.session.hid.touch_rotation, Some(Rotation::Portrait));
+        assert!(
+            !d.record_display_sample(&mut g, Some(SIZE), Some(Rotation::Portrait), false, RotationSource::Wda).await
+        );
 
         // A fresh rotation alone does not extend the validity of an old complete sample.
         g.dev.display_verified_at = Some(Instant::now() - DISPLAY_SAMPLE_GRACE);
-        assert!(d.record_display_sample(&mut g, None, Some(Rotation::Portrait), false).await);
+        assert!(d.record_display_sample(&mut g, None, Some(Rotation::Portrait), false, RotationSource::Wda).await);
         assert!(g.dev.display.is_none());
-        assert!(g.dev.touch_rotation.is_none());
+        assert!(g.session.hid.touch_rotation.is_none());
         drop(g);
         crate::core::tests::cleanup_test_daemon(&d, dir);
     }
@@ -781,11 +722,11 @@ mod display_tests {
         for (size, rotation, start) in
             [(None, Some(Rotation::TopToLeft), false), (Some(resized), None, false), (Some(SIZE), None, true)]
         {
-            d.record_display_sample(&mut g, Some(SIZE), Some(Rotation::Portrait), false).await;
-            g.dev.touch_rotation = Some(Rotation::Portrait);
-            assert!(d.record_display_sample(&mut g, size, rotation, start).await);
+            d.record_display_sample(&mut g, Some(SIZE), Some(Rotation::Portrait), false, RotationSource::Wda).await;
+            g.session.hid.touch_rotation = Some(Rotation::Portrait);
+            assert!(d.record_display_sample(&mut g, size, rotation, start, RotationSource::Wda).await);
             assert!(g.dev.display.is_none());
-            assert!(g.dev.touch_rotation.is_none());
+            assert!(g.session.hid.touch_rotation.is_none());
         }
         drop(g);
         crate::core::tests::cleanup_test_daemon(&d, dir);

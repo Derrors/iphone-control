@@ -279,14 +279,14 @@ impl McpServer {
 }
 
 /// Takes the host's shared maintenance lease (`ictl_daemon::maintenance::shared`): an update waits while it is held
-pub type Lease = fn() -> std::io::Result<std::fs::File>;
+pub type Lease = fn() -> std::io::Result<ictl_fs::FileLock>;
 
 /// How long a tool call waits for an update that holds the maintenance lock before it goes on without the lease
 /// (the daemon then answers, or `protocol::connect` waits for it to be back)
 pub(crate) const LEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// The lease for one tool call: taken, waited for while an update runs, or `None` (going on without)
-pub(crate) async fn hold(take: Lease) -> Option<std::fs::File> {
+pub(crate) async fn hold(take: Lease) -> Option<ictl_fs::FileLock> {
     let started = std::time::Instant::now();
     loop {
         match take() {

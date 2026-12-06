@@ -11,13 +11,12 @@
 //! set against what was confirmed → `<n>.env` written, the reservation gone → the services started and checked, or
 //! stopped and the registration removed again.
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use ictl_daemon::instance::{self, Managed, Pending, Registered};
-use ictl_daemon::protocol::{Request, Response};
+use ictl_daemon::protocol::{FileLock, Request, Response};
 
 use crate::client::{ask, snapshot};
 
@@ -107,7 +106,7 @@ fn check(name: &str) -> anyhow::Result<()> {
 }
 
 /// `registry.lock`, waited for a while
-fn lock_registry(dir: &Path) -> anyhow::Result<File> {
+fn lock_registry(dir: &Path) -> anyhow::Result<FileLock> {
     instance::lock_registry(dir, LOCK_WAIT).map_err(|e| {
         if e.kind() == std::io::ErrorKind::WouldBlock {
             anyhow::anyhow!(
@@ -626,11 +625,7 @@ async fn remove(name: &str, purge: bool) -> anyhow::Result<()> {
 /// its own in the data root (kept while it is removed: a daemon starting meanwhile waits for it, then finds no
 /// registration), and the one beside its socket (a daemon of before without the first). `None`: a daemon still holds
 /// one
-async fn held_lifecycle(
-    root: &Path,
-    name: &str,
-    socket: &Path,
-) -> anyhow::Result<Option<(std::fs::File, std::fs::File)>> {
+async fn held_lifecycle(root: &Path, name: &str, socket: &Path) -> anyhow::Result<Option<(FileLock, FileLock)>> {
     for _ in 0..50 {
         if let Some(own) = instance::try_lock(root, name)?
             && let Some(beside) = ictl_daemon::try_lifecycle_lock(socket)?

@@ -107,9 +107,9 @@ impl Drop for TestService {
 }
 
 impl Services for TestService {
-    fn exclusive(&self) -> Result<File> {
+    fn exclusive(&self) -> Result<ictl_fs::FileLock> {
         ensure!(!self.busy.get(), "busy: fixture device control");
-        Ok(File::open(&self.binary)?)
+        Ok(ictl_fs::FileLock::try_lock_shared(&self.binary.with_extension("exclusive.lock"))?)
     }
 
     async fn idle(&self, _: &Receipt) -> Result<bool> {
@@ -300,8 +300,8 @@ impl Interrupted {
     }
 }
 impl Services for Interrupted {
-    fn exclusive(&self) -> Result<File> {
-        Ok(File::open("/dev/null")?)
+    fn exclusive(&self) -> Result<ictl_fs::FileLock> {
+        self.host.exclusive()
     }
     async fn idle(&self, _: &Receipt) -> Result<bool> {
         Ok(true)

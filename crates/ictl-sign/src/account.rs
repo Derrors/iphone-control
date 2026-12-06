@@ -15,7 +15,6 @@
 //!   not while other instances share the directory ([`AccountDir::require_known_origin`]). A state provisioned with
 //!   another address than the one configured is never sent to the configured one.
 
-use std::fs::File;
 use std::io;
 use std::time::Duration;
 
@@ -31,7 +30,7 @@ const LOCK_FILE: &str = ".lock";
 const COMMIT_FILE: &str = "commit.json";
 
 /// Held while the account's files are changed
-pub struct AccountLock(#[allow(dead_code)] File);
+pub struct AccountLock(#[allow(dead_code)] ictl_fs::FileLock);
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct Commit {
@@ -155,13 +154,13 @@ impl AccountDir {
 
     pub(crate) async fn lock_within(&self, wait: Duration) -> Result<AccountLock> {
         crate::restrict_dir(&self.dir)?;
-        let f = ictl_fs::open_lock_file(&self.dir.join(LOCK_FILE), 0o600)?;
+        let mut f = ictl_fs::open_lock_file(&self.dir.join(LOCK_FILE), 0o600)?;
         let deadline = tokio::time::Instant::now() + wait;
         loop {
-            match ictl_fs::try_flock_nonblocking(&f, true) {
-                Ok(()) => return Ok(AccountLock(f)),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(e) => return Err(e.into()),
+            match ictl_fs::FileLock::try_lock_exclusive_file(f) {
+                Ok(lock) => return Ok(AccountLock(lock)),
+                Err((file, e)) if e.kind() == io::ErrorKind::WouldBlock => f = file,
+                Err((_, e)) => return Err(e.into()),
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(SignError::AccountBusy);

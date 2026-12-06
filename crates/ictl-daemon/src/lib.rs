@@ -108,11 +108,15 @@ const INSTANCE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// The instance `name`'s lifecycle lock ([`instance::try_lock`]), waited for up to `wait` (another daemon of it may be
 /// stopping, or `instance remove` at work)
-async fn instance_lock(root: &std::path::Path, name: &str, wait: std::time::Duration) -> anyhow::Result<std::fs::File> {
+async fn instance_lock(
+    root: &std::path::Path,
+    name: &str,
+    wait: std::time::Duration,
+) -> anyhow::Result<ictl_fs::FileLock> {
     let deadline = Instant::now() + wait;
     loop {
-        if let Some(f) = instance::try_lock(root, name)? {
-            return Ok(f);
+        if let Some(lock) = instance::try_lock(root, name)? {
+            return Ok(lock);
         }
         if Instant::now() >= deadline {
             bail!(
@@ -129,7 +133,7 @@ async fn instance_lock(root: &std::path::Path, name: &str, wait: std::time::Dura
 
 /// The lock beside `socket` (`ctl.lock`) a daemon holds for as long as it runs, if none does now: whoever holds it
 /// knows no daemon serves that socket (`instance remove` deletes an instance only while holding it). Never waits
-pub fn try_lifecycle_lock(socket: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+pub fn try_lifecycle_lock(socket: &std::path::Path) -> std::io::Result<Option<ictl_fs::FileLock>> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = match std::fs::OpenOptions::new()
         .read(true)
@@ -148,24 +152,24 @@ pub fn try_lifecycle_lock(socket: &std::path::Path) -> std::io::Result<Option<st
         }
         Err(e) => return Err(e),
     };
-    match ictl_fs::try_flock_nonblocking(&file, true) {
-        Ok(()) => Ok(Some(file)),
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-        Err(e) => Err(e),
+    match ictl_fs::FileLock::try_lock_exclusive_file(file) {
+        Ok(lock) => Ok(Some(lock)),
+        Err((_, e)) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err((_, e)) => Err(e),
     }
 }
 
 /// The lock beside the socket (`ctl.lock`), held while the daemon runs; waits up to `wait` for another daemon that is
 /// stopping, and gives up at once when one answers on the socket
-async fn single_instance(socket: &std::path::Path, wait: std::time::Duration) -> anyhow::Result<std::fs::File> {
+async fn single_instance(socket: &std::path::Path, wait: std::time::Duration) -> anyhow::Result<ictl_fs::FileLock> {
     let path = socket.with_extension("lock");
-    let file = ictl_fs::open_lock_file(&path, 0o600)?;
+    let mut file = ictl_fs::open_lock_file(&path, 0o600)?;
     let deadline = Instant::now() + wait;
     loop {
-        match ictl_fs::try_flock_nonblocking(&file, true) {
-            Ok(()) => return Ok(file),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(e) => return Err(anyhow::Error::new(e).context(path.display().to_string())),
+        match ictl_fs::FileLock::try_lock_exclusive_file(file) {
+            Ok(lock) => return Ok(lock),
+            Err((f, e)) if e.kind() == std::io::ErrorKind::WouldBlock => file = f,
+            Err((_, e)) => return Err(anyhow::Error::new(e).context(path.display().to_string())),
         }
         let running =
             || ictl_l10n::trf!("已经有守护进程在运行（{}）", "A daemon is already running ({})", socket.display());

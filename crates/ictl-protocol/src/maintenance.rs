@@ -1,7 +1,6 @@
 //! A shared lease covers every host client and device operation. The updater alone takes the
 //! exclusive lease, across daemon restarts. The kernel cancels either lease on process death.
 use std::ffi::OsString;
-use std::fs::File;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -15,7 +14,7 @@ pub fn host_dir() -> io::Result<PathBuf> {
     crate::PathEnv::process().host_dir()
 }
 
-fn lock(dir: &Path, operation: libc::c_int) -> io::Result<File> {
+fn lock(dir: &Path, operation: libc::c_int) -> io::Result<ictl_fs::FileLock> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     let owner = dir.metadata()?;
     if owner.uid() != unsafe { libc::geteuid() } || owner.mode() & 0o022 != 0 {
@@ -29,7 +28,7 @@ fn lock(dir: &Path, operation: libc::c_int) -> io::Result<File> {
         ictl_fs::FileLock::try_lock_shared(&path)
     };
     match res {
-        Ok(lock) => Ok(lock.into_file()),
+        Ok(lock) => Ok(lock),
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "Busy: host update or device client is active; retry when idle",
@@ -40,7 +39,7 @@ fn lock(dir: &Path, operation: libc::c_int) -> io::Result<File> {
 
 /// Busy is not always a client: the daemon itself holds the shared lease while it works on the phone (every
 /// status tick, starting WDA, re-signing, the Apple ID check), from milliseconds to a couple of minutes
-pub fn exclusive() -> io::Result<File> {
+pub fn exclusive() -> io::Result<ictl_fs::FileLock> {
     lock(&host_dir()?, libc::LOCK_EX).map_err(|e| {
         if e.kind() == io::ErrorKind::WouldBlock {
             io::Error::new(
@@ -89,7 +88,7 @@ fn remember(dir: &Path, journal: &Path) -> io::Result<()> {
 /// Takes a shared maintenance lease inside `dir` (checking `maintenance.pending`). Production callers use
 /// [`shared`] so every installation shares one host-wide directory; tests may pass a temporary directory via
 /// `shared_in` to avoid touching the developer's `HOME` or contending with a live host update.
-pub fn shared_in(dir: &Path) -> io::Result<File> {
+pub fn shared_in(dir: &Path) -> io::Result<ictl_fs::FileLock> {
     let lease = lock(dir, libc::LOCK_SH)?;
     if let Some(journal) = pending(dir)? {
         return Err(io::Error::new(
@@ -100,7 +99,7 @@ pub fn shared_in(dir: &Path) -> io::Result<File> {
     Ok(lease)
 }
 
-pub fn shared() -> io::Result<File> {
+pub fn shared() -> io::Result<ictl_fs::FileLock> {
     shared_in(&host_dir()?)
 }
 
@@ -126,44 +125,16 @@ mod tests {
         std::fs::write(&install, "prepared").unwrap();
         drop(lease);
         // refused for the journal left behind, not because the lock is still held
-        assert!(is_pending(&shared_once_free(&dir).unwrap_err()));
+        assert!(is_pending(&shared_in(&dir).unwrap_err()));
         assert_eq!(remember(&dir, &other).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         std::fs::remove_file(install).unwrap();
-        shared_once_free(&dir).unwrap();
+        shared_in(&dir).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The refusal for a pending transaction ([`shared_in`]), not for a lock held by someone
     fn is_pending(e: &io::Error) -> bool {
         e.kind() == io::ErrorKind::WouldBlock && e.to_string().contains("recovery pending")
-    }
-
-    /// [`shared_in`] once the lock is free again (see [`once_free`]): a refusal for a pending transaction is returned
-    /// at once
-    fn shared_once_free(dir: &Path) -> io::Result<File> {
-        for _ in 0..100 {
-            match shared_in(dir) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock && !is_pending(&e) => {
-                    std::thread::sleep(std::time::Duration::from_millis(20))
-                }
-                r => return r,
-            }
-        }
-        shared_in(dir)
-    }
-    /// A lock that is free again: another test spawning a process meanwhile (procs.rs) briefly holds a copy of the
-    /// dropped descriptor in the child until it execs, and the lock with it
-    fn once_free(dir: &Path, operation: libc::c_int) -> File {
-        for _ in 0..100 {
-            match lock(dir, operation) {
-                Ok(f) => return f,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(20))
-                }
-                Err(e) => panic!("{e}"),
-            }
-        }
-        panic!("still locked after 2 s");
     }
 
     #[test]
@@ -175,10 +146,10 @@ mod tests {
         drop(client);
         assert!(lock(&dir, libc::LOCK_EX).is_err());
         drop(signing);
-        let update = once_free(&dir, libc::LOCK_EX);
+        let update = lock(&dir, libc::LOCK_EX).unwrap();
         assert!(lock(&dir, libc::LOCK_SH).is_err());
         drop(update);
-        once_free(&dir, libc::LOCK_SH);
+        lock(&dir, libc::LOCK_SH).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

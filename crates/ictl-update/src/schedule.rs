@@ -1,6 +1,6 @@
 //! Run checks outside the daemon so that stopping the daemon cannot kill its updater.
 //! The launcher selects the *old* executable for crash recovery, even if the new one cannot start.
-use std::fs::{self, File};
+use std::fs;
 use std::path::Path;
 use std::process::Command;
 
@@ -41,7 +41,7 @@ pub fn set_policy(socket: &Path, policy: update::Policy) -> Result<()> {
 
 // Keep concurrent policy writes and service-manager changes in the same order. The shared
 // maintenance lease also prevents launchctl bootout from terminating an active replacement.
-fn configuration_locks() -> Result<(ictl_fs::FileLock, File)> {
+fn configuration_locks() -> Result<(ictl_fs::FileLock, ictl_fs::FileLock)> {
     let config = envfile::config_dir();
     fs::create_dir_all(&config)?;
     let lock = ictl_fs::FileLock::lock_exclusive(&config.join("update-schedule.lock"))

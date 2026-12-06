@@ -16,6 +16,7 @@
     <a href="https://m8ven.ai/mcp/derrors-iphone-control-1pcmse?s=readme"><img src="https://m8ven.ai/badge/mcp/derrors-iphone-control-1pcmse?variant=verified" alt="M8ven verified"></a>
     <a href="https://mcpservers.org/servers/derrors/iphone-control"><img src="https://mcpservers.org/badge.svg" alt="Listed on mcpservers.org"></a>
     <a href="https://mcprush.com/to/iphone-control-mcp?ref=badge"><img src="https://mcprush.com/badge/iphone-control-mcp/score.svg" alt="Iphone Control MCP on mcprush"></a>
+    <a href="https://hol.org/registry/plugins/io.github.derrors%2Fiphone-control?utm_source=hol_marketplace&utm_medium=plugins_badge&utm_campaign=plugins&utm_content=io.github.derrors%2Fiphone-control"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3Dio.github.derrors%252Fiphone-control%26metric%3Drelease" alt="HOL Guard"></a>
   </p>
 
   <p align="center">

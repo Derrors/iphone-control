@@ -405,7 +405,11 @@ impl Tasks {
         }
         // Constant-time comparison across all stored tasks so neither prefix bytes nor task position leak via timing.
         self.list().iter().fold(None, |found, t| {
-            if !t.token.is_empty() && constant_time_eq(&t.token, token) { Some(t.clone()) } else { found }
+            if !t.token.is_empty() && ictl_protocol::constant_time_eq(&t.token, token) {
+                Some(t.clone())
+            } else {
+                found
+            }
         })
     }
 
@@ -759,12 +763,6 @@ impl Tasks {
             );
         }
     }
-}
-
-/// Constant-time string equality (scans every byte when lengths match, avoiding timing oracles on task tokens).
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| std::hint::black_box(acc | (x ^ y))) == 0
 }
 
 /// A control request that comes from inside the task: it carries a task's token, or one of `pids` (the

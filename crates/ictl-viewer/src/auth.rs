@@ -375,9 +375,10 @@ impl Known {
             let msg = format!("{} iat={issued}", self.v3_prefix);
             let expected: String =
                 ring::hmac::sign(&self.hmac_key, msg.as_bytes()).as_ref().iter().map(|x| format!("{x:02x}")).collect();
-            return same(mac, &expected);
+            return ictl_protocol::constant_time_eq(mac, &expected);
         }
-        same(session, &self.session) || self.v1.as_deref().is_some_and(|v| same(session, v))
+        ictl_protocol::constant_time_eq(session, &self.session)
+            || self.v1.as_deref().is_some_and(|v| ictl_protocol::constant_time_eq(session, v))
     }
 
     fn who(&self, bearer: bool) -> Who {
@@ -546,8 +547,9 @@ impl Auth {
     pub fn try_token(&self, presented: &str) -> Verdict {
         // every token is compared, so the time doesn't tell how many there are before the right one
         let tokens = self.tokens();
-        let found =
-            tokens.known.iter().fold(None, |found, k| if same(presented.trim(), &k.token) { Some(k) } else { found });
+        let found = tokens.known.iter().fold(None, |found, k| {
+            if ictl_protocol::constant_time_eq(presented.trim(), &k.token) { Some(k) } else { found }
+        });
         match found {
             Some(k) => Verdict::Ok(k.who(true)),
             None => self.failed(),
@@ -607,13 +609,6 @@ fn recent_failures(f: &mut std::collections::VecDeque<Instant>, now: Instant) ->
         f.pop_front();
     }
     f.len()
-}
-
-/// Equal, in a time that doesn't depend on where they differ (ring's `verify_slices_are_equal` is deprecated in
-/// 0.17 and promises nothing about side channels)
-fn same(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// The login page ([`login_page`]); its words are filled in from [`LOGIN_TEXT`]

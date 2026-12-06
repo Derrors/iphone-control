@@ -1498,9 +1498,9 @@ fn by_token_uses_constant_time_full_scan_and_rejects_mismatches() {
     assert!(ts.by_token(&wrong_last).is_none(), "single-byte mismatch must not match");
     assert_eq!(ts.by_token(&tok1).unwrap().id, t1.id);
     assert_eq!(ts.by_token(&tok2).unwrap().id, t2.id);
-    assert!(constant_time_eq("abc", "abc"));
-    assert!(!constant_time_eq("abc", "abd"));
-    assert!(!constant_time_eq("abc", "abcd"));
+    assert!(ictl_protocol::constant_time_eq("abc", "abc"));
+    assert!(!ictl_protocol::constant_time_eq("abc", "abd"));
+    assert!(!ictl_protocol::constant_time_eq("abc", "abcd"));
 }
 
 /// P2 regression: `Tasks::shutdown()` and `Tasks` / `TaskWriter` `Drop` share a single bounded shutdown deadline so a

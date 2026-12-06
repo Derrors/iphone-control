@@ -415,7 +415,8 @@ impl BoundedSessionManager {
     }
 
     async fn evict_to_fit(&self) {
-        loop {
+        // Bound iterations defensively so termination never relies solely on rmcp's internal remove-before-close order.
+        for _ in 0..=self.max_sessions {
             let active_ids: Vec<rmcp::transport::streamable_http_server::session::SessionId> = {
                 let sessions = self.inner.sessions.read().await;
                 if sessions.len() < self.max_sessions {

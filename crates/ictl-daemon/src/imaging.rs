@@ -145,17 +145,22 @@ fn sample_luma_row(
 
 type DecodedPng = (DynamicImage, Option<Vec<u8>>);
 
-/// Streams a non-interlaced PNG row-by-row with `STRIP_16 | EXPAND` directly into an 8-bit RGB buffer
-/// (plus an optional 48×104 grayscale thumbnail in the same pass), avoiding the ~29 MB intermediate RGBA16 frame
-/// allocated by `image::load_from_memory` on iOS 16-bit screenshots. Returns `None` for non-PNG or interlaced inputs
-/// so the caller falls back to `image::load_from_memory`.
-fn decode_png_streaming(bytes: &[u8], with_thumb: bool) -> Option<Result<DecodedPng, String>> {
+struct StreamingPng<'a> {
+    reader: png::Reader<Cursor<&'a [u8]>>,
+    color: png::ColorType,
+    w: u32,
+    h: u32,
+}
+
+/// Validates and opens a non-interlaced PNG with `STRIP_16 | EXPAND` into an 8-bit row reader.
+/// Returns `None` for non-PNG, interlaced, or unsupported color/depth inputs so callers fall back to `image`.
+fn open_streaming_png(bytes: &[u8]) -> Option<Result<StreamingPng<'_>, String>> {
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;
     }
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::STRIP_16 | png::Transformations::EXPAND);
-    let mut reader = match decoder.read_info() {
+    let reader = match decoder.read_info() {
         Ok(r) => r,
         Err(e) => return Some(Err(decode_err(e))),
     };
@@ -175,6 +180,18 @@ fn decode_png_streaming(bytes: &[u8], with_thumb: bool) -> Option<Result<Decoded
     if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_DECODE_PIXELS {
         return Some(Err(decode_err(format!("invalid PNG dimensions {w}x{h}"))));
     }
+    Some(Ok(StreamingPng { reader, color, w, h }))
+}
+
+/// Streams a non-interlaced PNG row-by-row with `STRIP_16 | EXPAND` directly into an 8-bit RGB buffer
+/// (plus an optional 48×104 grayscale thumbnail in the same pass), avoiding the ~29 MB intermediate RGBA16 frame
+/// allocated by `image::load_from_memory` on iOS 16-bit screenshots. Returns `None` for non-PNG or interlaced inputs
+/// so the caller falls back to `image::load_from_memory`.
+fn decode_png_streaming(bytes: &[u8], with_thumb: bool) -> Option<Result<DecodedPng, String>> {
+    let StreamingPng { mut reader, color, w, h } = match open_streaming_png(bytes)? {
+        Ok(p) => p,
+        Err(e) => return Some(Err(e)),
+    };
     let (wu, hu) = (w as usize, h as usize);
     let mut rgb = vec![0u8; wu * hu * 3];
     let (tw, th) = (THUMB_W as usize, THUMB_H as usize);
@@ -211,31 +228,10 @@ fn decode_png_streaming(bytes: &[u8], with_thumb: bool) -> Option<Result<Decoded
 /// Computes the `THUMB_W × THUMB_H` grayscale thumbnail from a non-interlaced PNG row-by-row with zero full-frame
 /// allocation (~20 KiB peak instead of ~29 MB).
 fn thumbnail_png_streaming(bytes: &[u8]) -> Option<Result<Vec<u8>, String>> {
-    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return None;
-    }
-    let mut decoder = png::Decoder::new(Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::STRIP_16 | png::Transformations::EXPAND);
-    let mut reader = match decoder.read_info() {
-        Ok(r) => r,
-        Err(e) => return Some(Err(decode_err(e))),
+    let StreamingPng { mut reader, color, w, h } = match open_streaming_png(bytes)? {
+        Ok(p) => p,
+        Err(e) => return Some(Err(e)),
     };
-    if reader.info().interlaced {
-        return None;
-    }
-    let (color, depth) = reader.output_color_type();
-    if depth != png::BitDepth::Eight
-        || !matches!(
-            color,
-            png::ColorType::Rgb | png::ColorType::Rgba | png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha
-        )
-    {
-        return None;
-    }
-    let (w, h) = (reader.info().width, reader.info().height);
-    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_DECODE_PIXELS {
-        return Some(Err(decode_err(format!("invalid PNG dimensions {w}x{h}"))));
-    }
     let (wu, hu) = (w as usize, h as usize);
     let (tw, th) = (THUMB_W as usize, THUMB_H as usize);
     let x_samples: [usize; THUMB_W as usize] = std::array::from_fn(|tx| nearest_sample(tx, tw, wu));

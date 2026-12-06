@@ -66,18 +66,6 @@ impl KeyframePacer {
     }
 }
 
-async fn request_keyframe(
-    daemon_w: &mut tokio::net::unix::OwnedWriteHalf,
-    pacer: &mut KeyframePacer,
-    now: Instant,
-    caught_up: bool,
-) -> bool {
-    if !pacer.try_request(now, caught_up) {
-        return true;
-    }
-    daemon_w.write_all(&[SCREEN_KEYFRAME]).await.is_ok()
-}
-
 /// Opens the daemon's screen stream for `udid`. `Err`: why there is none (an older iOS, no device, the phone
 /// locked when the tunnel had to be opened…); the caller answers the page with that
 pub async fn open(
@@ -159,7 +147,7 @@ pub async fn serve(
                         let key = k == ScreenMsg::Key;
                         // frames were dropped: only a keyframe continues the picture
                         if need_key && !key {
-                            if !request_keyframe(&mut daemon_w, &mut pacer, now, false).await {
+                            if pacer.try_request(now, false) && daemon_w.write_all(&[SCREEN_KEYFRAME]).await.is_err() {
                                 return;
                             }
                             continue;
@@ -171,7 +159,9 @@ pub async fn serve(
                             if held.expired(now) {
                                 held.clear();
                                 need_key = true;
-                                if !request_keyframe(&mut daemon_w, &mut pacer, now, false).await {
+                                if pacer.try_request(now, false)
+                                    && daemon_w.write_all(&[SCREEN_KEYFRAME]).await.is_err()
+                                {
                                     return;
                                 }
                             }
@@ -201,7 +191,7 @@ pub async fn serve(
                 // caught up while frames waited: they go now, in order
                 if !held.is_empty() && !flow.behind(now) {
                     for (m, key) in held.take() {
-                        match send(&out_tx, &mut flow, m, Instant::now()) {
+                        match send(&out_tx, &mut flow, m, now) {
                             Sent::Yes => {
                                 if key {
                                     need_key = false;
@@ -217,7 +207,11 @@ pub async fn serve(
                     }
                 }
                 // caught up after dropping frames: a keyframe now rather than waiting for escalated lag backoff
-                if need_key && !flow.behind(Instant::now()) && !request_keyframe(&mut daemon_w, &mut pacer, Instant::now(), true).await {
+                if need_key
+                    && !flow.behind(now)
+                    && pacer.try_request(now, true)
+                    && daemon_w.write_all(&[SCREEN_KEYFRAME]).await.is_err()
+                {
                     return;
                 }
             }
@@ -225,7 +219,7 @@ pub async fn serve(
             () = async { tokio::time::sleep_until(wait_until.unwrap_or_else(tokio::time::Instant::now)).await }, if wait_until.is_some() => {
                 held.clear();
                 need_key = true;
-                if !request_keyframe(&mut daemon_w, &mut pacer, Instant::now(), false).await {
+                if pacer.try_request(Instant::now(), false) && daemon_w.write_all(&[SCREEN_KEYFRAME]).await.is_err() {
                     return;
                 }
             }

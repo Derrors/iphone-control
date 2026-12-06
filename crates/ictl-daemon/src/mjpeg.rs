@@ -154,7 +154,47 @@ async fn relay(
 
 #[cfg(test)]
 mod tests {
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll};
+
     use super::*;
+
+    struct DropTrackIo<T> {
+        inner: T,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl<T> Drop for DropTrackIo<T> {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl<T: AsyncRead + Unpin> AsyncRead for DropTrackIo<T> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<T: AsyncWrite + Unpin> AsyncWrite for DropTrackIo<T> {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
 
     /// The phone's bytes reach the client as they are; the client going away closes the phone's side, also on a
     /// still screen (nothing to write that would fail)
@@ -211,20 +251,33 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), relayed).await.unwrap().unwrap();
         assert_eq!(got, expected);
 
-        // 2. When the client stops reading and fills the write buffer, `until` still aborts cleanly and closes phone.
+        // 2. When the client stops reading and fills the write buffer, `until` must await the spawned worker and
+        // drop the phone stream BEFORE `relay` returns (no `.await` between return and assertion under current-thread
+        // tokio, so omitting `(&mut worker).await` fails deterministically).
         let (mut phone, phone_end) = tokio::io::duplex(64);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let tracked = DropTrackIo { inner: phone_end, dropped: dropped.clone() };
         let (client, _stalled_page) = tokio::io::duplex(64);
         let (client_r, client_w) = tokio::io::split(client);
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let relayed = tokio::spawn(relay(phone_end, client_r, client_w, async move {
-            let _ = stop_rx.await;
-        }));
-        let _ = tokio::time::timeout(Duration::from_millis(50), phone.write_all(&vec![0xAA; 1024])).await;
-        let _ = stop_tx.send(());
-        tokio::time::timeout(Duration::from_secs(1), relayed)
-            .await
-            .expect("until cancels stalled copy_buf immediately")
-            .unwrap();
+        let feeder = tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_millis(50), phone.write_all(&vec![0xAA; 1024])).await;
+            let _ = stop_tx.send(());
+            phone
+        });
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            relay(tracked, client_r, client_w, async move {
+                let _ = stop_rx.await;
+            }),
+        )
+        .await
+        .expect("until cancels stalled copy_buf immediately");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "relay must await its worker and drop the phone stream before returning"
+        );
+        let mut phone = feeder.await.unwrap();
         assert_eq!(phone.read(&mut [0]).await.unwrap(), 0, "phone socket closed after cancel");
     }
 

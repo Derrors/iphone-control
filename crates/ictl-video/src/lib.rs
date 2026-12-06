@@ -1048,7 +1048,8 @@ mod tests {
             acks.clone(),
             sub,
             client,
-            Duration::from_millis(5),
+            // Long tick interval so Ev::Tick cannot mask a broken Ev::Acked flush.
+            Duration::from_secs(3600),
             move || *tick_clock.lock().unwrap(),
         )));
 
@@ -1104,5 +1105,69 @@ mod tests {
         assert_eq!(sessions.len(), 2);
         assert_eq!(sessions[0].0, (64, 128));
         assert_eq!(sessions[1].0, (128, 64));
+    }
+
+    #[tokio::test]
+    async fn serve_tick_restarts_encoder_for_keyframe_after_full_queue_drains() {
+        let clock = Arc::new(std::sync::Mutex::new(Instant::now()));
+        let tick_clock = clock.clone();
+        let (mut phone, src) = tokio::io::duplex(64 * 1024);
+        // Tiny browser pipe so pausing reads stalls `send_video` and fills `out_tx` (capacity QUEUE).
+        let (client, mut browser) = tokio::io::duplex(8);
+        let hub = hub::MjpegHub::default();
+        let sub = hub.subscribe("A", || async { Ok(src) }).await.unwrap();
+        let acks = Arc::new(Acks::default());
+        let enc = FakeEncoders::default();
+        let _server = AbortOnDrop(tokio::spawn(serve_with(
+            enc.clone(),
+            28,
+            acks,
+            sub,
+            client,
+            Duration::from_millis(5),
+            move || *tick_clock.lock().unwrap(),
+        )));
+
+        phone.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        phone.write_all(&mjpeg::part(&fake_jpeg(64, 128, 1))).await.unwrap();
+        let (kind, _, _) =
+            tokio::time::timeout(Duration::from_secs(2), read_video_msg(&mut browser)).await.expect("initial config");
+        assert_eq!(kind, 0);
+        let (kind, body, _) =
+            tokio::time::timeout(Duration::from_secs(2), read_video_msg(&mut browser)).await.expect("initial keyframe");
+        assert_eq!((kind, body.as_slice()), (1, &[1][..]));
+
+        // Stop reading from `browser` and push more than QUEUE + 2 frames one-by-one so `out_tx` overflows
+        // and sets `need_key = true` while `RESTART_EVERY` has not yet elapsed.
+        let mut pushed = 1usize;
+        for tag in 2u8..=(QUEUE as u8 + 6) {
+            phone.write_all(&mjpeg::part(&fake_jpeg(64, 128, tag))).await.unwrap();
+            let want = pushed + 1;
+            for _ in 0..100 {
+                if enc.sessions.lock().unwrap()[0].1.lock().unwrap().len() >= want {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            pushed = want;
+        }
+        assert_eq!(enc.sessions.lock().unwrap().len(), 1, "no restart before queue drains and RESTART_EVERY elapses");
+
+        // Drain every queued delta frame from `browser` so `out_tx.capacity() == QUEUE`, then advance past RESTART_EVERY.
+        while let Ok((kind, _, _)) = tokio::time::timeout(Duration::from_millis(50), read_video_msg(&mut browser)).await
+        {
+            assert_eq!(kind, 2, "only previously queued delta frames before restart");
+        }
+        *clock.lock().unwrap() += RESTART_EVERY + Duration::from_millis(10);
+
+        let (kind, _, _) = tokio::time::timeout(Duration::from_secs(2), read_video_msg(&mut browser))
+            .await
+            .expect("Ev::Tick restarts encoder after queue drains");
+        assert_eq!(kind, 0, "restarted encoder emits a fresh config");
+        let (kind, _, _) = tokio::time::timeout(Duration::from_secs(2), read_video_msg(&mut browser))
+            .await
+            .expect("restarted encoder emits an immediate keyframe");
+        assert_eq!(kind, 1);
+        assert_eq!(enc.sessions.lock().unwrap().len(), 2);
     }
 }

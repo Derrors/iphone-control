@@ -82,11 +82,11 @@ impl Task {
                 st.stored_events += 1;
                 st.stored_bytes = st.stored_bytes.saturating_add(line_bytes);
                 if !st.writer_queued
+                    && !st.writer_retry
                     && let Some(w) = self.writer.as_deref()
                 {
                     let min_generation = st.unflushed.front().map_or(generation, |p| p.generation);
                     st.writer_queued = true;
-                    st.writer_retry = false;
                     if !w.schedule(std::sync::Arc::downgrade(&self.st), f.to_owned(), min_generation) {
                         st.writer_queued = false;
                     }

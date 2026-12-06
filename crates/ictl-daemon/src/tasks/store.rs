@@ -21,6 +21,10 @@ pub(super) const MAX_LOG_EVENTS: usize = 16_384;
 pub(super) const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum consecutive lines written per file open for one task on the writer thread.
 const MAX_COALESCE: usize = 64;
+/// Initial retry delay after a transient OS I/O error on the task-log writer thread.
+const RETRY_BASE: Duration = Duration::from_millis(100);
+/// Maximum capped exponential backoff interval for automatic disk-recovery retries.
+const RETRY_MAX: Duration = Duration::from_secs(2);
 /// Total time budget shared across flushing and joining the background task-log writer thread on shutdown/drop.
 pub(super) const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 
@@ -90,16 +94,31 @@ struct FlushWaiter {
     reply: FlushReply,
 }
 
+struct RetryTask {
+    state: Weak<Mutex<TaskState>>,
+    file: PathBuf,
+    next_attempt: Instant,
+    backoff: Duration,
+}
+
+struct PendingRetry {
+    state: Weak<Mutex<TaskState>>,
+    file: PathBuf,
+    generation: u64,
+    prev_backoff: Duration,
+}
+
 struct QueueState {
     /// Tasks with unflushed lines ready to write (at most one entry per task).
     dirty: VecDeque<DirtyTask>,
     /// Evicted log files waiting to be deleted, tagged with the generation at eviction time.
     removes: VecDeque<(PathBuf, u64)>,
     /// Tasks whose previous write hit a transient OS I/O error (e.g. `PermissionDenied`, `ENOSPC`).
-    /// Retried automatically on that task's next `emit()`, or once per explicit `flush()` / `shutdown()`.
-    retry_tasks: Vec<(Weak<Mutex<TaskState>>, PathBuf)>,
+    /// Retried automatically on capped exponential backoff ([`RETRY_BASE`]..=[`RETRY_MAX`]) so even idle completed
+    /// tasks flush once the disk recovers, and also activated immediately on explicit `flush()` / `shutdown()`.
+    retry_tasks: Vec<RetryTask>,
     /// One-shot retries activated by a flush or shutdown barrier, tagged with that barrier's generation.
-    pending_retries: VecDeque<(Weak<Mutex<TaskState>>, PathBuf, u64)>,
+    pending_retries: VecDeque<PendingRetry>,
     /// Flush barriers waiting until all work with `generation <= target_generation` has been processed.
     flushes: VecDeque<FlushWaiter>,
     closed: bool,
@@ -117,7 +136,7 @@ impl QueueState {
     fn has_work_up_to(&self, target: u64) -> bool {
         self.dirty.iter().any(|d| d.min_generation <= target)
             || self.removes.iter().any(|(_, g)| *g <= target)
-            || self.pending_retries.iter().any(|(_, _, g)| *g <= target)
+            || self.pending_retries.iter().any(|r| r.generation <= target)
     }
 
     fn drain_ready_flushes(&mut self) -> Vec<FlushReply> {
@@ -134,26 +153,49 @@ impl QueueState {
     }
 
     fn activate_retries(&mut self, generation: u64) {
-        for (state, file) in self.retry_tasks.drain(..) {
-            if state.strong_count() == 0 {
+        for r in self.retry_tasks.drain(..) {
+            if r.state.strong_count() == 0 {
                 continue;
             }
-            if !self.pending_retries.iter().any(|(_, f, _)| *f == file) {
-                self.pending_retries.push_back((state, file, generation));
+            if !self.pending_retries.iter().any(|p| p.file == r.file) {
+                self.pending_retries.push_back(PendingRetry {
+                    state: r.state,
+                    file: r.file,
+                    generation,
+                    prev_backoff: r.backoff,
+                });
             }
         }
     }
 
-    fn record_retry(&mut self, state: Weak<Mutex<TaskState>>, file: PathBuf) {
-        self.retry_tasks.retain(|(s, _)| s.strong_count() > 0);
-        if !self.retry_tasks.iter().any(|(_, f)| *f == file) {
-            self.retry_tasks.push((state, file));
-        }
+    fn record_retry(&mut self, state: Weak<Mutex<TaskState>>, file: PathBuf, prev_backoff: Option<Duration>) {
+        self.retry_tasks.retain(|r| r.state.strong_count() > 0 && r.file != file);
+        let backoff = prev_backoff.map_or(RETRY_BASE, |b| b.saturating_mul(2).min(RETRY_MAX));
+        self.retry_tasks.push(RetryTask { state, file, next_attempt: Instant::now() + backoff, backoff });
+    }
+
+    fn pop_due_retry(&mut self, now: Instant) -> Option<RetryTask> {
+        self.retry_tasks.retain(|r| r.state.strong_count() > 0);
+        let idx = self
+            .retry_tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.next_attempt <= now)
+            .min_by_key(|(_, r)| r.next_attempt)
+            .map(|(i, _)| i)?;
+        Some(self.retry_tasks.remove(idx))
+    }
+
+    fn next_retry_at(&mut self) -> Option<Instant> {
+        self.retry_tasks.retain(|r| r.state.strong_count() > 0);
+        self.retry_tasks.iter().map(|r| r.next_attempt).min()
     }
 }
 
 struct TaskWriterInner {
     generation: AtomicU64,
+    #[cfg(test)]
+    write_attempts: AtomicU64,
     queue: Mutex<QueueState>,
     cv: Condvar,
 }
@@ -175,6 +217,8 @@ impl TaskWriter {
         Self {
             inner: Arc::new(TaskWriterInner {
                 generation: AtomicU64::new(1),
+                #[cfg(test)]
+                write_attempts: AtomicU64::new(0),
                 queue: Mutex::new(QueueState {
                     dirty: VecDeque::new(),
                     removes: VecDeque::new(),
@@ -193,6 +237,11 @@ impl TaskWriter {
             }),
             thread: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn write_attempts(&self) -> u64 {
+        self.inner.write_attempts.load(Ordering::SeqCst)
     }
 
     #[cfg(test)]
@@ -253,7 +302,7 @@ impl TaskWriter {
         if q.closed {
             return false;
         }
-        q.retry_tasks.retain(|(_, f)| *f != file);
+        q.retry_tasks.retain(|r| r.file != file);
         q.dirty.push_back(DirtyTask { state, file, min_generation });
         self.inner.cv.notify_one();
         true
@@ -272,7 +321,8 @@ impl TaskWriter {
             let _ = std::fs::remove_file(file);
             return;
         }
-        q.retry_tasks.retain(|(_, f)| *f != file);
+        q.retry_tasks.retain(|r| r.file != file);
+        q.pending_retries.retain(|r| r.file != file);
         q.removes.push_back((file, generation));
         self.inner.cv.notify_one();
     }
@@ -387,7 +437,13 @@ impl Drop for WriterExitGuard {
 }
 
 enum NextWork {
-    WriteTask { state: Weak<Mutex<TaskState>>, file: PathBuf, delay: Duration, from_retry: bool },
+    WriteTask {
+        state: Weak<Mutex<TaskState>>,
+        file: PathBuf,
+        delay: Duration,
+        from_retry: bool,
+        prev_backoff: Option<Duration>,
+    },
     Remove(PathBuf),
     FlushReplies(Vec<FlushReply>),
     Exit,
@@ -408,37 +464,77 @@ fn writer_loop(inner: Arc<TaskWriterInner>) {
                 if !ready.is_empty() {
                     break NextWork::FlushReplies(ready);
                 }
-                if q.dirty.is_empty() && q.removes.is_empty() && q.pending_retries.is_empty() {
-                    if q.closed {
-                        break NextWork::Exit;
-                    }
-                    q = inner.cv.wait(q).unwrap_or_else(|p| p.into_inner());
-                    continue;
-                }
 
                 #[cfg(test)]
                 let delay = q.write_delay;
                 #[cfg(not(test))]
                 let delay = Duration::ZERO;
 
+                if q.dirty.is_empty() && q.removes.is_empty() && q.pending_retries.is_empty() {
+                    if q.closed {
+                        break NextWork::Exit;
+                    }
+                    let now = Instant::now();
+                    if let Some(r) = q.pop_due_retry(now) {
+                        break NextWork::WriteTask {
+                            state: r.state,
+                            file: r.file,
+                            delay,
+                            from_retry: true,
+                            prev_backoff: Some(r.backoff),
+                        };
+                    }
+                    if let Some(due) = q.next_retry_at() {
+                        let wait = due.saturating_duration_since(now);
+                        if !wait.is_zero() {
+                            q = inner.cv.wait_timeout(q, wait).unwrap_or_else(|p| p.into_inner()).0;
+                        }
+                    } else {
+                        q = inner.cv.wait(q).unwrap_or_else(|p| p.into_inner());
+                    }
+                    continue;
+                }
+
                 // When a flush barrier is waiting, prioritize work emitted up to that barrier's generation so newly
                 // opened tasks (higher generation) neither stall the flush nor get reordered.
                 if let Some(target) = q.flushes.front().map(|f| f.target_generation) {
                     if let Some(idx) = q.dirty.iter().position(|d| d.min_generation <= target) {
                         let task = q.dirty.remove(idx).expect("index valid");
-                        break NextWork::WriteTask { state: task.state, file: task.file, delay, from_retry: false };
+                        break NextWork::WriteTask {
+                            state: task.state,
+                            file: task.file,
+                            delay,
+                            from_retry: false,
+                            prev_backoff: None,
+                        };
                     }
-                    if let Some(idx) = q.pending_retries.iter().position(|(_, _, g)| *g <= target) {
-                        let (state, file, _) = q.pending_retries.remove(idx).expect("index valid");
-                        break NextWork::WriteTask { state, file, delay, from_retry: true };
+                    if let Some(idx) = q.pending_retries.iter().position(|r| r.generation <= target) {
+                        let r = q.pending_retries.remove(idx).expect("index valid");
+                        break NextWork::WriteTask {
+                            state: r.state,
+                            file: r.file,
+                            delay,
+                            from_retry: true,
+                            prev_backoff: Some(r.prev_backoff),
+                        };
                     }
                     if let Some(idx) = q.removes.iter().position(|(_, g)| *g <= target) {
                         let (file, _) = q.removes.remove(idx).expect("index valid");
                         q.dirty.retain(|d| d.file != file);
-                        q.retry_tasks.retain(|(_, f)| *f != file);
-                        q.pending_retries.retain(|(_, f, _)| *f != file);
+                        q.retry_tasks.retain(|r| r.file != file);
+                        q.pending_retries.retain(|r| r.file != file);
                         break NextWork::Remove(file);
                     }
+                } else if !q.closed
+                    && let Some(r) = q.pop_due_retry(Instant::now())
+                {
+                    break NextWork::WriteTask {
+                        state: r.state,
+                        file: r.file,
+                        delay,
+                        from_retry: true,
+                        prev_backoff: Some(r.backoff),
+                    };
                 }
 
                 // Otherwise drain dirty tasks, removals, and pending retries in generation order.
@@ -447,17 +543,29 @@ fn writer_loop(inner: Arc<TaskWriterInner>) {
                 if next_remove_gen.is_some_and(|rg| next_dirty_gen.is_none_or(|dg| rg < dg)) {
                     let (file, _) = q.removes.pop_front().expect("checked non-empty");
                     q.dirty.retain(|d| d.file != file);
-                    q.retry_tasks.retain(|(_, f)| *f != file);
-                    q.pending_retries.retain(|(_, f, _)| *f != file);
+                    q.retry_tasks.retain(|r| r.file != file);
+                    q.pending_retries.retain(|r| r.file != file);
                     break NextWork::Remove(file);
                 } else if let Some(task) = q.dirty.pop_front() {
-                    break NextWork::WriteTask { state: task.state, file: task.file, delay, from_retry: false };
-                } else if let Some((state, file, _)) = q.pending_retries.pop_front() {
-                    break NextWork::WriteTask { state, file, delay, from_retry: true };
+                    break NextWork::WriteTask {
+                        state: task.state,
+                        file: task.file,
+                        delay,
+                        from_retry: false,
+                        prev_backoff: None,
+                    };
+                } else if let Some(r) = q.pending_retries.pop_front() {
+                    break NextWork::WriteTask {
+                        state: r.state,
+                        file: r.file,
+                        delay,
+                        from_retry: true,
+                        prev_backoff: Some(r.prev_backoff),
+                    };
                 } else if let Some((file, _)) = q.removes.pop_front() {
                     q.dirty.retain(|d| d.file != file);
-                    q.retry_tasks.retain(|(_, f)| *f != file);
-                    q.pending_retries.retain(|(_, f, _)| *f != file);
+                    q.retry_tasks.retain(|r| r.file != file);
+                    q.pending_retries.retain(|r| r.file != file);
                     break NextWork::Remove(file);
                 }
             }
@@ -472,8 +580,8 @@ fn writer_loop(inner: Arc<TaskWriterInner>) {
             NextWork::Remove(file) => {
                 let _ = std::fs::remove_file(file);
             }
-            NextWork::WriteTask { state, file, delay, from_retry } => {
-                write_task_batch(&inner, &state, &file, delay, from_retry);
+            NextWork::WriteTask { state, file, delay, from_retry, prev_backoff } => {
+                write_task_batch(&inner, &state, &file, delay, from_retry, prev_backoff);
             }
             NextWork::Exit => return,
         }
@@ -482,7 +590,7 @@ fn writer_loop(inner: Arc<TaskWriterInner>) {
 
 /// Drains up to [`MAX_COALESCE`] entries strictly from the front of one task's `unflushed` deque in contiguous
 /// sequence order. On transient OS I/O errors, leaves unwritten lines intact in `unflushed` and registers the task for
-/// retry on its next `emit()`, `flush()`, or `shutdown()`.
+/// capped exponential-backoff retry (plus immediate activation on explicit `flush()` / `shutdown()`).
 ///
 /// Strictly maintains `TaskState -> QueueState` lock order (never holds `QueueState` while locking `TaskState`).
 fn write_task_batch(
@@ -491,6 +599,7 @@ fn write_task_batch(
     file: &Path,
     delay: Duration,
     from_retry: bool,
+    prev_backoff: Option<Duration>,
 ) {
     let Some(st_arc) = state.upgrade() else {
         return;
@@ -514,7 +623,9 @@ fn write_task_batch(
         }
         st.unflushed.iter().take(MAX_COALESCE).map(|p| (p.seq, p.line.clone())).collect()
     };
-    let peeked_last_seq = batch.last().map_or(0, |(s, _)| *s);
+
+    #[cfg(test)]
+    inner.write_attempts.fetch_add(1, Ordering::SeqCst);
 
     if !delay.is_zero() {
         std::thread::sleep(delay);
@@ -588,17 +699,18 @@ fn write_task_batch(
         return;
     }
 
-    let new_events_arrived = st.unflushed.back().is_some_and(|p| p.seq > peeked_last_seq);
-    if io_failed && !new_events_arrived {
+    if io_failed {
         st.writer_queued = false;
         st.writer_retry = true;
+        // Reset backoff to RETRY_BASE if this attempt still made forward progress; otherwise double up to RETRY_MAX.
+        // Never spin-requeue onto `dirty` on I/O failure (even when > MAX_COALESCE lines remain queued).
+        let next_prev = if written_count > 0 { None } else { prev_backoff };
         let mut q = inner.queue.lock().unwrap_or_else(|p| p.into_inner());
-        q.record_retry(state.clone(), file.to_owned());
+        q.record_retry(state.clone(), file.to_owned(), next_prev);
         return;
     }
 
-    // Either this batch succeeded with more unflushed lines remaining, or a brand-new event arrived concurrently while
-    // a failed attempt was in flight (e.g. right after permissions were restored): re-schedule in strict order.
+    // Batch succeeded with more unflushed lines remaining: re-schedule immediately in strict order.
     let next_min_generation = st.unflushed.front().expect("checked non-empty").generation;
     st.writer_queued = true;
     st.writer_retry = false;

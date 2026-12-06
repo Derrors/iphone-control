@@ -189,9 +189,12 @@ pub(super) async fn status(ctx: &Arc<Ctx>) -> Result<Value, String> {
 }
 
 /// Bounded background `/api/status` probe for the SSE sampler, reusing the snapshot's `(udid, hid)` without a second
-/// daemon snapshot RPC.
+/// daemon snapshot RPC and scoping the status query to `udid` when a device is active.
 pub(super) async fn sample_status(ctx: &Arc<Ctx>, udid: &str, hid: bool, timeout: Duration) -> Result<Value, String> {
-    let status = match answer_data(protocol::call_background(&ctx.socket, &Request::Status, Some(timeout)).await)? {
+    let expect = (!udid.is_empty()).then_some(udid);
+    let status = match answer_data(
+        protocol::call_background_expecting(&ctx.socket, &Request::Status, Some(timeout), expect).await,
+    )? {
         Some(protocol::Data::Status(s)) => s,
         Some(protocol::Data::Busy) => return Ok(json!({"busy": true})),
         _ => protocol::StatusData::default(),

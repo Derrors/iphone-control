@@ -406,13 +406,28 @@ impl Tunnel {
         sb: i64,
         deadline: Instant,
     ) -> Result<(Vec<Element>, Option<ictl_ax::WalkCutoff>)> {
-        // Ensure the session is open first: reopening clears any stale `springboard_app` from a closed/abandoned one.
-        let _ = self.ax_within(deadline).await?;
-        let mut root_slot = self.springboard_app;
-        let s = self.ax.as_ref().expect("just opened");
-        let res = walk_overlay_with_session(s, &mut root_slot, sb, OVERLAY_LIMIT, deadline).await;
-        self.springboard_app = root_slot;
-        res
+        let mut retried_closed = false;
+        loop {
+            let reused = self.ax.as_ref().is_some_and(|s| !s.is_closed());
+            // Ensure the session is open first: reopening clears any stale `springboard_app` from a closed/abandoned one.
+            let _ = self.ax_within(deadline).await?;
+            let mut root_slot = self.springboard_app;
+            let s = self.ax.as_ref().expect("just opened");
+            let res = walk_overlay_with_session(s, &mut root_slot, sb, OVERLAY_LIMIT, deadline).await;
+            self.springboard_app = root_slot;
+            if reused
+                && !retried_closed
+                && matches!(&res, Err(ictl_ax::AxError::Closed))
+                && remaining_budget(deadline, Instant::now()).is_some()
+            {
+                // A reused session isolated itself due to a prior timed-out request (or closed while idle): reopen once
+                // cleanly within the same deadline instead of reporting Unreadable.
+                retried_closed = true;
+                self.springboard_app = None;
+                continue;
+            }
+            return Ok(res?);
+        }
     }
 
     /// Ends axauditd, the phone's process behind remoteAXService; the next connection starts it again. It can get stuck
@@ -570,19 +585,26 @@ async fn walk_overlay_with_session<S: tokio::io::AsyncRead + tokio::io::AsyncWri
     sb: i64,
     limit: usize,
     deadline: Instant,
-) -> Result<(Vec<Element>, Option<ictl_ax::WalkCutoff>)> {
+) -> ictl_ax::Result<(Vec<Element>, Option<ictl_ax::WalkCutoff>)> {
     let root = match *root_slot {
-        Some(o) => o,
-        None => {
+        Some(o) if o.pid == sb => o,
+        _ => {
+            *root_slot = None;
             let Some(rem) = remaining_budget(deadline, Instant::now()) else {
                 return Ok((Vec::new(), Some(ictl_ax::WalkCutoff::Timeout)));
             };
             let o = match s.app_object_within(sb, rem).await {
-                Ok(o) => o,
+                Ok(o) if o.pid == sb => o,
+                Ok(o) => {
+                    return Err(ictl_ax::AxError::Protocol(format!(
+                        "application element pid mismatch: wanted {sb}, got {}",
+                        o.pid
+                    )));
+                }
                 Err(ictl_ax::AxError::Timeout(_)) => {
                     return Ok((Vec::new(), Some(ictl_ax::WalkCutoff::Timeout)));
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(e),
             };
             *root_slot = Some(o);
             o
@@ -591,7 +613,7 @@ async fn walk_overlay_with_session<S: tokio::io::AsyncRead + tokio::io::AsyncWri
     let Some(walk_rem) = remaining_budget(deadline, Instant::now()) else {
         return Ok((Vec::new(), Some(ictl_ax::WalkCutoff::Timeout)));
     };
-    Ok(s.walk_children_report(root, limit, walk_rem, ictl_ax::tree::trait_bit::STATUS_BAR).await?)
+    s.walk_children_report(root, limit, walk_rem, ictl_ax::tree::trait_bit::STATUS_BAR).await
 }
 
 /// The frontmost app's element, asked again for up to `wait` while the phone has none (between two apps)
@@ -600,13 +622,20 @@ async fn frontmost(s: &AxSession, wait: Duration) -> Result<ObjectRef> {
 }
 
 /// Like [`frontmost`], bounding every `frontmost_app` RPC and retry sleep to the absolute `deadline`.
+///
+/// Preserves the last timely [`ictl_ax::AxError::Protocol`] response (e.g. "no frontmost app") when the retry budget
+/// expires between attempts, returning [`DeviceError::AxUnanswered`] only when the service genuinely failed to reply.
 async fn frontmost_until<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
     s: &ictl_ax::Session<S>,
     deadline: Instant,
 ) -> Result<ObjectRef> {
+    let mut last_protocol_err: Option<String> = None;
     loop {
         let Some(rem) = remaining_budget(deadline, Instant::now()) else {
-            return Err(DeviceError::AxUnanswered("remoteAXService: frontmost_app".into()));
+            return match last_protocol_err {
+                Some(e) => Err(ictl_ax::AxError::Protocol(e).into()),
+                None => Err(DeviceError::AxUnanswered("remoteAXService: frontmost_app".into())),
+            };
         };
         match s.frontmost_app_within(rem).await {
             Ok(app) => return Ok(app),
@@ -615,7 +644,12 @@ async fn frontmost_until<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
                     return Err(ictl_ax::AxError::Protocol(e).into());
                 };
                 tracing::debug!("remoteAXService: no frontmost app yet: {e}");
-                tokio::time::sleep(Duration::from_millis(200).min(left)).await;
+                let pause = Duration::from_millis(200);
+                if left <= pause {
+                    return Err(ictl_ax::AxError::Protocol(e).into());
+                }
+                last_protocol_err = Some(e);
+                tokio::time::sleep(pause).await;
             }
             Err(e) => return Err(e.into()),
         }
@@ -902,6 +936,185 @@ mod wedge_tests {
         let elapsed = t0.elapsed();
         assert!(is_timeout_err(&err), "{err:?}");
         assert!(elapsed < Duration::from_millis(450), "frontmost_until overran 200ms deadline: {elapsed:?}");
+
+        server.abort();
+    }
+
+    /// Encodes a synthetic `AXPTranslatorResponse` with `resultData = $null` (e.g. "no frontmost app").
+    fn encode_null_response(req_type: i64) -> Vec<u8> {
+        use plist::{Dictionary, Uid, Value};
+        let mut cls_resp = Dictionary::new();
+        cls_resp.insert("$classname".into(), Value::String("AXPTranslatorResponse".into()));
+        cls_resp.insert("$classes".into(), Value::Array(vec![Value::String("AXPTranslatorResponse".into())]));
+
+        let mut resp = Dictionary::new();
+        resp.insert("$class".into(), Value::Uid(Uid::new(2)));
+        resp.insert("associatedRequestType".into(), Value::Integer(req_type.into()));
+        resp.insert("notification".into(), Value::Integer(0i64.into()));
+        resp.insert("error".into(), Value::Integer(0i64.into()));
+        resp.insert("resultData".into(), Value::Uid(Uid::new(0)));
+
+        let mut top = Dictionary::new();
+        top.insert("root".into(), Value::Uid(Uid::new(1)));
+
+        let mut archive = Dictionary::new();
+        archive.insert("$version".into(), Value::Integer(100_000u64.into()));
+        archive.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+        archive.insert("$top".into(), Value::Dictionary(top));
+        archive.insert(
+            "$objects".into(),
+            Value::Array(vec![Value::String("$null".into()), Value::Dictionary(resp), Value::Dictionary(cls_resp)]),
+        );
+        let mut out = Vec::new();
+        Value::Dictionary(archive).to_writer_binary(&mut out).unwrap();
+        out
+    }
+
+    /// P2 regression: when PID 11's overlay root lookup times out and the session is reused for PID 22 while replies
+    /// arrive in original request order ([PID 11, PID 22]), `walk_overlay_with_session` must never cache PID 11's root
+    /// object in `root_slot`.
+    #[tokio::test]
+    async fn overlay_root_lookup_never_caches_late_reply_from_previous_pid() {
+        use tokio::io::AsyncWriteExt;
+
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 100u32;
+            let mut pending = Vec::new();
+            while let Ok(f) = ictl_ax::dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let rep = ictl_ax::dtx::reply(&f, Some(plist::Value::Integer(7u64.into())));
+                        let _ = w.write_all(&rep).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        let Some(ictl_ax::Obj::Data(inner)) = f.first_arg() else { continue };
+                        let Ok(req) = ictl_ax::archive::decode(&inner) else { continue };
+                        if req.field("requestType").and_then(ictl_ax::Obj::as_int)
+                            != Some(ictl_ax::session::request::APP_OBJECT as i128)
+                        {
+                            continue;
+                        }
+                        let pid = req
+                            .field("parameters")
+                            .and_then(|p| p.field("pid"))
+                            .and_then(ictl_ax::Obj::as_int)
+                            .unwrap_or(0) as i64;
+                        pending.push(pid);
+                        if pending.len() == 2 {
+                            for p in pending.drain(..) {
+                                let body = encode_object_response(
+                                    ictl_ax::session::request::APP_OBJECT,
+                                    ObjectRef { pid: p, id: p as u64, is_app: true },
+                                );
+                                let msg = ictl_ax::dtx::invocation(
+                                    next_id,
+                                    "processDataFromRemoteDevice:",
+                                    vec![ictl_ax::archive::encode_data(&body)],
+                                    false,
+                                );
+                                next_id += 1;
+                                if w.write_all(&msg).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let session = ictl_ax::Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        let mut root_slot = None;
+        let (els, cutoff) = walk_overlay_with_session(
+            &session,
+            &mut root_slot,
+            11,
+            OVERLAY_LIMIT,
+            Instant::now() + Duration::from_millis(60),
+        )
+        .await
+        .unwrap();
+        assert!(els.is_empty());
+        assert_eq!(cutoff, Some(ictl_ax::WalkCutoff::Timeout));
+        assert!(root_slot.is_none());
+
+        let err = walk_overlay_with_session(
+            &session,
+            &mut root_slot,
+            22,
+            OVERLAY_LIMIT,
+            Instant::now() + Duration::from_millis(500),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ictl_ax::AxError::Closed), "{err:?}");
+        assert!(root_slot.is_none(), "stale PID 11 root must never be cached for PID 22: {root_slot:?}");
+        assert!(session.is_closed());
+
+        server.abort();
+    }
+
+    /// P2 regression: when `remoteAXService` timely answers every `FRONTMOST_APP` query with an empty/null result until
+    /// the retry budget (450 ms) runs out, `frontmost_until` must return the protocol error (`no frontmost app`) and
+    /// NOT `DeviceError::AxUnanswered` (which would cause the daemon to kill and restart `axauditd`).
+    #[tokio::test]
+    async fn frontmost_protocol_empty_replies_do_not_escalate_to_ax_unanswered() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 100u32;
+            while let Ok(f) = ictl_ax::dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let rep = ictl_ax::dtx::reply(&f, Some(plist::Value::Integer(7u64.into())));
+                        let _ = w.write_all(&rep).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        let Some(ictl_ax::Obj::Data(inner)) = f.first_arg() else { continue };
+                        let Ok(req) = ictl_ax::archive::decode(&inner) else { continue };
+                        if req.field("requestType").and_then(ictl_ax::Obj::as_int)
+                            == Some(ictl_ax::session::request::FRONTMOST_APP as i128)
+                        {
+                            calls_srv.fetch_add(1, Ordering::SeqCst);
+                            let body = encode_null_response(ictl_ax::session::request::FRONTMOST_APP);
+                            let msg = ictl_ax::dtx::invocation(
+                                next_id,
+                                "processDataFromRemoteDevice:",
+                                vec![ictl_ax::archive::encode_data(&body)],
+                                false,
+                            );
+                            next_id += 1;
+                            if w.write_all(&msg).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let session = ictl_ax::Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        let err = frontmost_until(&session, Instant::now() + Duration::from_millis(450)).await.unwrap_err();
+        assert!(
+            calls.load(Ordering::SeqCst) >= 3,
+            "expected 3 timely replies within 450ms, got {}",
+            calls.load(Ordering::SeqCst)
+        );
+        assert!(
+            matches!(&err, DeviceError::Idevice(msg) if msg.contains("no frontmost app")),
+            "timely empty frontmost replies must preserve Protocol error, never AxUnanswered: {err:?}"
+        );
+        assert!(!matches!(err, DeviceError::AxUnanswered(_)));
 
         server.abort();
     }

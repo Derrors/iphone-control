@@ -100,6 +100,10 @@ pub struct Session<S> {
     /// A request stopped halfway (cancelled, or its write failed): what is on the stream is no longer known (half a
     /// message written, an answer still to come for nobody), so the session counts as closed and is opened again
     abandoned: AtomicBool,
+    /// Request types that previously timed out after being written onto the wire: a subsequent request of the same type
+    /// cannot safely distinguish a late reply (especially an error or unkeyed reply), so reusing the session for that
+    /// type abandons it and forces a clean reconnect.
+    stale_request_types: Mutex<HashSet<i64>>,
     requests: tokio::sync::Mutex<()>,
     next_id: AtomicU32,
     reader: tokio::task::JoinHandle<()>,
@@ -253,6 +257,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             changes,
             closed,
             abandoned: AtomicBool::new(false),
+            stale_request_types: Mutex::default(),
             requests: tokio::sync::Mutex::new(()),
             next_id: AtomicU32::new(4),
             reader,
@@ -349,6 +354,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         *self.closed.borrow() || self.abandoned.load(Ordering::SeqCst)
     }
 
+    fn abandon(&self) {
+        self.abandoned.store(true, Ordering::SeqCst);
+        self.reader.abort();
+    }
+
     /// The last tree the phone pushed
     pub fn latest(&self) -> Option<Arc<PushedAt>> {
         self.pushes.borrow().clone()
@@ -398,6 +408,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         params: &[(&str, Param)],
         budget: Duration,
     ) -> Result<Response> {
+        self.request_matching_within(request_type, object, params, budget, |_| true).await
+    }
+
+    async fn request_matching_within<F>(
+        &self,
+        request_type: i64,
+        object: Option<ObjectRef>,
+        params: &[(&str, Param)],
+        budget: Duration,
+        mut accept: F,
+    ) -> Result<Response>
+    where
+        F: FnMut(&Response) -> bool,
+    {
         if self.is_closed() {
             return Err(AxError::Closed);
         }
@@ -407,6 +431,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             Err(_) => return Err(AxError::Timeout("request")),
         };
         if self.is_closed() {
+            return Err(AxError::Closed);
+        }
+        if self.stale_request_types.lock().unwrap_or_else(|p| p.into_inner()).contains(&request_type) {
+            // A previous request of this exact type timed out on the wire; late replies (especially errors or unkeyed
+            // responses like `APP_OBJECT` / `FRONTMOST_APP`) cannot be safely distinguished, so force a clean session.
+            self.abandon();
             return Err(AxError::Closed);
         }
         if tokio::time::Instant::now() >= deadline {
@@ -432,12 +462,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                     r = tokio::time::timeout_at(deadline, rx.recv()) => match r {
                         Ok(Some(r)) => r,
                         Ok(None) => return Err(AxError::Closed),
-                        Err(_) => return Ok(Err(AxError::Timeout("request"))),
+                        Err(_) => {
+                            self.stale_request_types.lock().unwrap_or_else(|p| p.into_inner()).insert(request_type);
+                            return Ok(Err(AxError::Timeout("request")));
+                        }
                     },
                     _ = closed.wait_for(|c| *c) => return Err(AxError::Closed),
                 };
                 let same_object = object.is_none_or(|o| r.object.is_none_or(|a| (a.pid, a.id) == (o.pid, o.id)));
-                if r.request_type == request_type && same_object {
+                if r.request_type == request_type && same_object && accept(&r) {
                     return Ok(Ok(r));
                 }
                 tracing::debug!("remoteAXService: passed over a late answer to request type {}", r.request_type);
@@ -474,6 +507,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             return Ok(out);
         }
         let _one = self.requests.lock().await;
+        if self.is_closed() {
+            return Err(AxError::Closed);
+        }
+        if self.stale_request_types.lock().unwrap_or_else(|p| p.into_inner()).contains(&request::ATTRIBUTES) {
+            self.abandon();
+            return Err(AxError::Closed);
+        }
         let (mut rx, flight) = self.start()?;
         let mut closed = self.closed.clone();
         let r = async {
@@ -506,7 +546,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                     r = tokio::time::timeout_at(deadline, rx.recv()) => match r {
                         Ok(Some(r)) => r,
                         Ok(None) => return Err(AxError::Closed),
-                        Err(_) => return Ok(Err(AxError::Timeout("attributes"))),
+                        Err(_) => {
+                            self.stale_request_types
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(request::ATTRIBUTES);
+                            return Ok(Err(AxError::Timeout("attributes")));
+                        }
                     },
                     _ = closed.wait_for(|c| *c) => return Err(AxError::Closed),
                 };
@@ -549,9 +595,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
     /// Like [`Self::app_object`], bounded to `budget.min(REQUEST_TIMEOUT)`.
     pub async fn app_object_within(&self, pid: i64, budget: Duration) -> Result<ObjectRef> {
         let r = self
-            .request_within(request::APP_OBJECT, None, &[("pid", Param::Int(pid))], budget.min(REQUEST_TIMEOUT))
+            .request_matching_within(
+                request::APP_OBJECT,
+                None,
+                &[("pid", Param::Int(pid))],
+                budget.min(REQUEST_TIMEOUT),
+                |r| r.error != 0 || tree::object_ref(&r.result).is_some_and(|o| o.pid == pid),
+            )
             .await?;
-        tree::object_ref(&r.result).ok_or_else(|| AxError::Protocol(format!("no application element for pid {pid}")))
+        match tree::object_ref(&r.result) {
+            Some(o) if o.pid == pid => Ok(o),
+            Some(o) => Err(AxError::Protocol(format!("application element pid mismatch: wanted {pid}, got {}", o.pid))),
+            None => Err(AxError::Protocol(format!("no application element for pid {pid}"))),
+        }
     }
 
     /// The attributes [`attr::WALK`] of one element
@@ -609,6 +665,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             Err(_) => return Ok((Vec::new(), Some(WalkCutoff::Timeout))),
         };
         if self.is_closed() {
+            return Err(AxError::Closed);
+        }
+        if self.stale_request_types.lock().unwrap_or_else(|p| p.into_inner()).contains(&request::ATTRIBUTES) {
+            self.abandon();
             return Err(AxError::Closed);
         }
         if tokio::time::Instant::now() >= deadline {
@@ -1277,5 +1337,141 @@ mod tests {
         let t2 = Instant::now();
         s.close_within(Duration::ZERO).await;
         assert!(t2.elapsed() < Duration::from_millis(100), "close_within(ZERO) stalled: {:?}", t2.elapsed());
+    }
+
+    /// Encodes a synthetic `AXPTranslatorResponse` carrying a single `AXPTranslationObject` as `resultData`.
+    fn encode_app_object_reply(obj: ObjectRef) -> Vec<u8> {
+        use plist::{Dictionary, Uid};
+        let mut cls_obj = Dictionary::new();
+        cls_obj.insert("$classname".into(), Value::String("AXPTranslationObject".into()));
+        cls_obj.insert("$classes".into(), Value::Array(vec![Value::String("AXPTranslationObject".into())]));
+        let mut cls_resp = Dictionary::new();
+        cls_resp.insert("$classname".into(), Value::String("AXPTranslatorResponse".into()));
+        cls_resp.insert("$classes".into(), Value::Array(vec![Value::String("AXPTranslatorResponse".into())]));
+
+        let mut trans = Dictionary::new();
+        trans.insert("$class".into(), Value::Uid(Uid::new(4)));
+        trans.insert("isApplicationElement".into(), Value::Boolean(obj.is_app));
+        trans.insert("objectID".into(), Value::Uid(Uid::new(3)));
+        trans.insert("pid".into(), Value::Integer(obj.pid.into()));
+
+        let mut resp = Dictionary::new();
+        resp.insert("$class".into(), Value::Uid(Uid::new(5)));
+        resp.insert("associatedRequestType".into(), Value::Integer(request::APP_OBJECT.into()));
+        resp.insert("notification".into(), Value::Integer(0i64.into()));
+        resp.insert("error".into(), Value::Integer(0i64.into()));
+        resp.insert("resultData".into(), Value::Uid(Uid::new(2)));
+
+        let mut top = Dictionary::new();
+        top.insert("root".into(), Value::Uid(Uid::new(1)));
+
+        let mut archive = Dictionary::new();
+        archive.insert("$version".into(), Value::Integer(100_000u64.into()));
+        archive.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+        archive.insert("$top".into(), Value::Dictionary(top));
+        archive.insert(
+            "$objects".into(),
+            Value::Array(vec![
+                Value::String("$null".into()),
+                Value::Dictionary(resp),
+                Value::Dictionary(trans),
+                Value::Integer(obj.id.into()),
+                Value::Dictionary(cls_obj),
+                Value::Dictionary(cls_resp),
+            ]),
+        );
+        let mut out = Vec::new();
+        Value::Dictionary(archive).to_writer_binary(&mut out).unwrap();
+        out
+    }
+
+    /// P2 regression: (1) after an `app_object` request times out, reusing the session for another `app_object`
+    /// abandons the session (`Closed`) instead of delivering the late reply from the previous PID; (2) even on a clean
+    /// session, `app_object_within` ignores any stray reply whose `ObjectRef.pid` does not match the requested PID.
+    #[tokio::test]
+    async fn timed_out_app_object_isolates_late_pid_reply_and_validates_target_pid() {
+        // 1. Timeout on PID 11, then reuse for PID 22 while server replies [PID 11, PID 22]: must isolate as Closed.
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 100u32;
+            let mut pending = Vec::new();
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        let Some(Obj::Data(inner)) = f.first_arg() else { continue };
+                        let Ok(req) = archive::decode(&inner) else { continue };
+                        if req.field("requestType").and_then(Obj::as_int) != Some(request::APP_OBJECT as i128) {
+                            continue;
+                        }
+                        let pid =
+                            req.field("parameters").and_then(|p| p.field("pid")).and_then(Obj::as_int).unwrap_or(0)
+                                as i64;
+                        pending.push(pid);
+                        if pending.len() == 2 {
+                            for p in pending.drain(..) {
+                                let body = encode_app_object_reply(ObjectRef { pid: p, id: p as u64, is_app: true });
+                                let msg = dtx::invocation(
+                                    next_id,
+                                    "processDataFromRemoteDevice:",
+                                    vec![archive::encode_data(&body)],
+                                    false,
+                                );
+                                next_id += 1;
+                                if send(&mut w, &msg).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let s = Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        assert!(matches!(s.app_object_within(11, Duration::from_millis(60)).await, Err(AxError::Timeout(_))));
+        let err = s.app_object_within(22, Duration::from_millis(500)).await.unwrap_err();
+        assert!(matches!(err, AxError::Closed), "tainted session must isolate late APP_OBJECT replies: {err:?}");
+        assert!(s.is_closed());
+        server.abort();
+
+        // 2. Clean session where server emits a mismatched PID 11 before PID 22: only PID 22 is accepted.
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let server2 = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 100u32;
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        for p in [11i64, 22] {
+                            let body = encode_app_object_reply(ObjectRef { pid: p, id: p as u64 * 10, is_app: true });
+                            let msg = dtx::invocation(
+                                next_id,
+                                "processDataFromRemoteDevice:",
+                                vec![archive::encode_data(&body)],
+                                false,
+                            );
+                            next_id += 1;
+                            if send(&mut w, &msg).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let s2 = Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        let got = s2.app_object_within(22, Duration::from_secs(1)).await.unwrap();
+        assert_eq!(got, ObjectRef { pid: 22, id: 220, is_app: true });
+        server2.abort();
     }
 }

@@ -67,6 +67,11 @@ pub(super) struct StateCache {
     last_ok_ms: Option<u64>,
     /// Monotonic instant of the last successful daemon sample, used to detect stale cached snapshots on subscriber join.
     last_ok_at: Option<Instant>,
+    /// UDID that the current `status` slot and any in-flight status probe belong to.
+    status_udid: Option<String>,
+    /// Incremented on every device identity change, offline transition, or cache reset so late status replies from a
+    /// previous device are never cached or broadcast.
+    status_epoch: u64,
 }
 
 impl StateCache {
@@ -98,6 +103,32 @@ impl StateCache {
         }
         *slot = Some(data.clone());
         Some(StateEvent { event, data })
+    }
+
+    /// Clears any cached status from the previous device/state and advances the status epoch so late replies from an
+    /// aborted or previously in-flight probe cannot overwrite the new device's status.
+    fn reset_status(&mut self, udid: &str) -> u64 {
+        self.status = None;
+        self.status_udid = Some(udid.to_owned());
+        self.status_epoch = self.status_epoch.wrapping_add(1);
+        self.status_epoch
+    }
+
+    /// Updates `"status"` only while the daemon is online and the active `(status_epoch, status_udid)` still matches
+    /// the device for which this status query was launched.
+    pub(super) fn update_status(
+        &mut self,
+        expected_epoch: u64,
+        expected_udid: &str,
+        value: &Value,
+    ) -> Option<StateEvent> {
+        if self.offline.is_some()
+            || self.status_epoch != expected_epoch
+            || self.status_udid.as_deref() != Some(expected_udid)
+        {
+            return None;
+        }
+        self.update_aux("status", value)
     }
 
     /// Updates an optional auxiliary channel (`tasks` or `status`) only while the daemon is currently online, without
@@ -143,6 +174,8 @@ impl StateCache {
         self.status = None;
         self.tasks = None;
         self.last_ok_at = None;
+        self.status_udid = None;
+        self.status_epoch = self.status_epoch.wrapping_add(1);
         let data = json!({
             "offline": true,
             "error": error,
@@ -196,6 +229,8 @@ impl StateCache {
         self.tasks = None;
         self.offline = None;
         self.last_ok_at = None;
+        self.status_udid = None;
+        self.status_epoch = self.status_epoch.wrapping_add(1);
     }
 }
 
@@ -319,6 +354,18 @@ impl StateHub {
         }
     }
 
+    fn reset_status(&self, udid: &str) -> u64 {
+        self.cache.lock().unwrap_or_else(|p| p.into_inner()).reset_status(udid)
+    }
+
+    fn publish_status(&self, expected_epoch: u64, expected_udid: &str, value: &Value) {
+        if let Some(changed) =
+            self.cache.lock().unwrap_or_else(|p| p.into_inner()).update_status(expected_epoch, expected_udid, value)
+        {
+            let _ = self.tx.send(changed);
+        }
+    }
+
     fn publish_signed_in(&self, signed_in: bool) {
         if let Some(changed) = self.cache.lock().unwrap_or_else(|p| p.into_inner()).update_signed_in(signed_in) {
             let _ = self.tx.send(changed);
@@ -367,7 +414,8 @@ impl Drop for AuxProbes {
 
 async fn run_sampler(weak: Weak<Ctx>) {
     let mut round: u32 = 0;
-    let mut prev_device_state: Option<(String, String)> = None;
+    let mut prev_device_state: Option<(String, String, Option<String>)> = None;
+    let mut cur_status_epoch: u64 = 0;
     let online_epoch = Arc::new(AtomicU64::new(0));
     let cached_signed_in = Arc::new(AtomicBool::new(false));
     let mut aux = AuxProbes::default();
@@ -404,13 +452,26 @@ async fn run_sampler(weak: Weak<Ctx>) {
                 let daemon = api::daemon_from_snapshot_sync(&snap, cached_signed_in.load(Ordering::SeqCst));
                 let udid = info["udid"].as_str().unwrap_or_default().to_owned();
                 let hid = snap.device.as_ref().is_some_and(|d| d.major_version() >= 27);
-                let key = (udid.clone(), info["state"].as_str().unwrap_or_default().to_owned());
+                let key = (
+                    udid.clone(),
+                    info["state"].as_str().unwrap_or_default().to_owned(),
+                    info["endpoint_id"].as_str().map(str::to_owned),
+                );
                 let changed_identity = if prev_device_state.as_ref() != Some(&key) {
                     prev_device_state = Some(key);
                     true
                 } else {
                     false
                 };
+                if changed_identity {
+                    // Abort any in-flight status probe for the previous device and clear cached status BEFORE
+                    // publishing the new `info`, so neither live nor newly joining subscribers ever see the new device
+                    // paired with the previous device's status, and the new device probes status immediately.
+                    if let Some(h) = aux.status.take() {
+                        h.abort();
+                    }
+                    cur_status_epoch = ctx.events.reset_status(&udid);
+                }
                 ctx.events.publish("info", &info);
                 ctx.events.publish("daemon", &daemon);
 
@@ -449,16 +510,18 @@ async fn run_sampler(weak: Weak<Ctx>) {
                 {
                     let ctx_bg = ctx.clone();
                     let epoch_bg = online_epoch.clone();
+                    let status_epoch = cur_status_epoch;
+                    let status_udid = udid.clone();
                     aux.status = Some(tokio::spawn(async move {
                         if let Ok(Ok(status)) = tokio::time::timeout(
                             status_timeout,
-                            api::sample_status(&ctx_bg, &udid, hid, status_timeout),
+                            api::sample_status(&ctx_bg, &status_udid, hid, status_timeout),
                         )
                         .await
                             && status.get("busy").and_then(Value::as_bool) != Some(true)
                             && epoch_bg.load(Ordering::SeqCst) == cur_epoch
                         {
-                            ctx_bg.events.publish_aux("status", &status);
+                            ctx_bg.events.publish_status(status_epoch, &status_udid, &status);
                         }
                     }));
                 }

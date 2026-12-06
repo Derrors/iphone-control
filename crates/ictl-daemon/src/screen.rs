@@ -143,23 +143,13 @@ impl Daemon {
                 r = frames.recv() => match r {
                     Ok(f) => {
                         reopened = 0;
-                        if need_key && !f.key {
+                        let (out, ask_keyframe) = encode_screen_frame(&f, &mut need_key, &mut codec);
+                        if ask_keyframe {
+                            feed.request_keyframe();
+                        }
+                        let Some(out) = out else {
                             continue;
-                        }
-                        let mut out = Vec::new();
-                        if f.key {
-                            need_key = false;
-                            if let Some(c) = ictl_device::hevc_codec(&f.data)
-                                && codec.as_deref() != Some(c.as_str())
-                            {
-                                out.extend(ScreenMsg::Config.frame(serde_json::json!({ "codec": c }).to_string().as_bytes()));
-                                codec = Some(c);
-                            }
-                        }
-                        if codec.is_none() {
-                            continue;
-                        }
-                        out.extend(if f.key { ScreenMsg::Key } else { ScreenMsg::Delta }.frame(&f.data));
+                        };
                         out
                     }
                     // this connection fell more than the feed's buffer behind: go on from the next keyframe
@@ -407,6 +397,40 @@ impl Daemon {
     }
 }
 
+/// Encodes one [`ictl_device::ScreenFrame`] for a streaming client, emitting a `Config` message whenever the codec
+/// changes. Keeps `need_key == true` and asks for another keyframe (`returns (_, true)`) if a keyframe arrives before
+/// any valid HEVC SPS/codec configuration is known so viewers never stall on a black screen.
+fn encode_screen_frame(
+    f: &ictl_device::ScreenFrame,
+    need_key: &mut bool,
+    codec: &mut Option<String>,
+) -> (Option<Vec<u8>>, bool) {
+    if *need_key && !f.key {
+        return (None, false);
+    }
+    let mut out = Vec::new();
+    let mut ask_keyframe = false;
+    if f.key {
+        if let Some(c) = ictl_device::hevc_codec(&f.data) {
+            *need_key = false;
+            if codec.as_deref() != Some(c.as_str()) {
+                out.extend(ScreenMsg::Config.frame(serde_json::json!({ "codec": c }).to_string().as_bytes()));
+                *codec = Some(c);
+            }
+        } else if codec.is_some() {
+            *need_key = false;
+        } else {
+            // Keyframe carried no SPS/codec config yet: keep waiting for a decodable keyframe and re-request one.
+            ask_keyframe = true;
+        }
+    }
+    if codec.is_none() {
+        return (None, ask_keyframe);
+    }
+    out.extend(if f.key { ScreenMsg::Key } else { ScreenMsg::Delta }.frame(&f.data));
+    (Some(out), ask_keyframe)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,5 +531,42 @@ mod tests {
         assert!(g.dev.display.is_none());
         assert!(g.dev.touch_rotation.is_none());
         crate::core::tests::cleanup_test_daemon(&d, dir);
+    }
+
+    /// P2 regression: a keyframe that lacks HEVC SPS/codec config must NOT clear `need_key`; it must skip output,
+    /// request another keyframe, keep skipping deltas, and only clear `need_key` once a decodable keyframe with SPS
+    /// arrives.
+    #[test]
+    fn keyframe_without_codec_config_keeps_requesting_until_decodable_keyframe_arrives() {
+        use std::sync::Arc;
+        let mut need_key = true;
+        let mut codec = None;
+
+        // 1. Keyframe without SPS: skipped, need_key stays true, asks for a fresh keyframe.
+        let bare_key = ictl_device::ScreenFrame { key: true, data: Arc::new(vec![0, 0, 0, 1, 0x28, 0x01, 0xAF]) };
+        let (out, ask) = encode_screen_frame(&bare_key, &mut need_key, &mut codec);
+        assert!(out.is_none(), "undecodable keyframe must not be emitted");
+        assert!(ask, "must request a fresh keyframe when codec config is still unknown");
+        assert!(need_key, "need_key must remain true until a decodable keyframe arrives");
+        assert!(codec.is_none());
+
+        // 2. Subsequent delta while still unconfigured: skipped.
+        let delta = ictl_device::ScreenFrame { key: false, data: Arc::new(vec![0, 0, 0, 1, 0x02, 0x01, 0x90]) };
+        let (out, ask) = encode_screen_frame(&delta, &mut need_key, &mut codec);
+        assert!(out.is_none());
+        assert!(!ask);
+        assert!(need_key);
+
+        // 3. Decodable keyframe carrying real HEVC SPS: emits Config + Key and clears need_key.
+        let sps_and_idr = vec![
+            0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xB0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+            0x00, 0x96, 0xA0, 0x02, 0, 0, 0, 1, 0x28, 0x01, 0xAF,
+        ];
+        let good_key = ictl_device::ScreenFrame { key: true, data: Arc::new(sps_and_idr) };
+        let (out, ask) = encode_screen_frame(&good_key, &mut need_key, &mut codec);
+        assert!(out.is_some(), "decodable keyframe must emit Config + Key");
+        assert!(!ask);
+        assert!(!need_key, "need_key clears once codec config is established");
+        assert_eq!(codec.as_deref(), Some("hvc1.1.6.L150.B0"));
     }
 }

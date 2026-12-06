@@ -275,6 +275,12 @@ impl VideoPipeline {
             }
         };
         if seq_less_than(seq, next) {
+            // Late arrival before `next`: during startup (before all VPS/SPS/PPS parameter sets are known), still
+            // harvest any parameter-set NALs (32..=34) so a late parameter packet can complete the in-progress first
+            // keyframe (or any subsequent keyframe) instead of leaving viewers without codec configuration.
+            if !self.asm.has_all_params() {
+                self.harvest_param_sets(payload);
+            }
             return out;
         }
 
@@ -359,8 +365,32 @@ impl VideoPipeline {
                 out.push(CompletedFrame { frame: f, ack_ts: Some(timestamp) });
             }
         }
-        if self.asm.take_dropped() {
+        if self.asm.take_dropped() || self.asm.take_keyframe_needed() {
             self.keyframe_wanted = true;
+        }
+    }
+
+    /// Extracts HEVC parameter-set NAL units (VPS=32, SPS=33, PPS=34) from a late single-NAL or aggregation packet
+    /// without altering the ordered VCL assembly state.
+    fn harvest_param_sets(&mut self, payload: &[u8]) {
+        if payload.len() < HEVC_NAL_HEADER_LEN {
+            return;
+        }
+        match (payload[0] >> 1) & 0x3f {
+            32..=34 => self.asm.record_param_nal(payload),
+            NAL_TYPE_AP => {
+                let mut off = HEVC_NAL_HEADER_LEN;
+                while off + 2 <= payload.len() {
+                    let size = u16::from_be_bytes([payload[off], payload[off + 1]]) as usize;
+                    off += 2;
+                    let Some(nal) = payload.get(off..off + size) else {
+                        break;
+                    };
+                    self.asm.record_param_nal(nal);
+                    off += size;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -451,9 +481,32 @@ struct Assembler {
     overflow: bool,
     /// 丢过超大的帧，还没告诉调用方（它要请手机补一个关键帧）
     dropped: bool,
+    /// A keyframe completed without full VPS/SPS/PPS parameter sets: ask the phone for a fresh decodable keyframe.
+    need_keyframe: bool,
 }
 
 impl Assembler {
+    fn has_all_params(&self) -> bool {
+        self.params.iter().all(Option::is_some)
+    }
+
+    /// Stores a single raw HEVC parameter-set NAL (VPS=32, SPS=33, PPS=34) with an Annex-B 4-byte start code.
+    fn record_param_nal(&mut self, raw_nal: &[u8]) {
+        let Some(t) = raw_nal.first().map(|b| (b >> 1) & 0x3f) else {
+            return;
+        };
+        if !(32..=34).contains(&t) {
+            return;
+        }
+        let slot = &mut self.params[usize::from(t - 32)];
+        if slot.as_deref().and_then(|s| s.strip_prefix(&[0, 0, 0, 1])) != Some(raw_nal) {
+            let mut annexb = Vec::with_capacity(4 + raw_nal.len());
+            annexb.extend_from_slice(&[0, 0, 0, 1]);
+            annexb.extend_from_slice(raw_nal);
+            *slot = Some(annexb);
+        }
+    }
+
     /// 新的时间戳开始了新的一帧：上一帧要是还没随 marker 结束，就在这里结束（返回值同 [`Self::complete`]）
     fn new_timestamp(&mut self, ts: u32, watched: bool) -> Option<Option<ScreenFrame>> {
         let done = if self.timestamp.is_some_and(|t| t != ts) { self.complete(watched) } else { None };
@@ -513,6 +566,11 @@ impl Assembler {
         std::mem::take(&mut self.dropped)
     }
 
+    /// Returns whether a keyframe completed without full parameter sets (clears the flag).
+    fn take_keyframe_needed(&mut self) -> bool {
+        std::mem::take(&mut self.need_keyframe)
+    }
+
     /// 攒好的一帧（[`Self::complete`]，有人在看）
     #[cfg(test)]
     fn finish(&mut self) -> Option<ScreenFrame> {
@@ -561,6 +619,11 @@ impl Assembler {
             self.current.clear();
             self.dropped = true;
             return None;
+        }
+        if key && !self.has_all_params() {
+            // Completed keyframe lacks VPS/SPS/PPS configuration (e.g. parameter-set packet arrived late or was lost):
+            // keep requesting a keyframe so decoders do not stay stuck without codec config.
+            self.need_keyframe = true;
         }
         if !watched {
             // 留着缓冲区的容量，下一帧接着用
@@ -1229,5 +1292,74 @@ mod tests {
         let f = r_fu[0].frame.as_ref().unwrap();
         assert!(f.key);
         assert!(nal_units(&f.data).iter().any(|n| n.ends_with(&[0x28, 0x01, 0xAF, 0xAA, 0xBB, 0xCC])));
+    }
+
+    /// P2 regression: when the initial IDR's VPS/SPS/PPS aggregation packet arrives after slice 1 (either before
+    /// slice 2 completes the first frame, or right after slice 2 finishes it), late parameter sets must still be
+    /// harvested so the first frame (when harvested in time) and all subsequent slice-only IDRs carry full codec
+    /// configuration (`hevc_codec` is `Some`), and any keyframe completed without parameter sets keeps requesting a
+    /// fresh keyframe.
+    #[test]
+    fn hevc_late_startup_parameter_set_packet_still_yields_decodable_keyframes() {
+        let vps = [0x40u8, 0x01, 0x0C, 0x01, 0xFF];
+        // Real iPhone HEVC SPS (Main profile, level 5.0 => `hvc1.1.6.L150.B0`).
+        let sps = [
+            0x42u8, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xB0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00,
+            0x96, 0xA0, 0x02,
+        ];
+        let pps = [0x44u8, 0x01, 0xC1, 0x72, 0xB4];
+        // RFC 7798 Aggregation Packet (NAL type 48 => [0x60, 0x01]) carrying VPS + SPS + PPS.
+        let mut ap_params = vec![0x60u8, 0x01];
+        for nal in [vps.as_slice(), sps.as_slice(), pps.as_slice()] {
+            ap_params.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+            ap_params.extend_from_slice(nal);
+        }
+        let idr_slice1 = [0x28u8, 0x01, 0xAF, 0x11]; // IDR_N_LP, first_slice = 1
+        let idr_slice2 = [0x28u8, 0x01, 0x20, 0x22]; // IDR_N_LP, first_slice = 0
+        let next_idr = [0x28u8, 0x01, 0xBF, 0x33]; // Follow-up slice-only IDR
+
+        // Case 1 (11, 10, 12): slice 1 arrives before the parameter packet, then params, then slice 2.
+        // Both the very first keyframe and a follow-up slice-only IDR must carry full codec config.
+        let mut p = VideoPipeline::new();
+        assert!(p.push(11, 100, false, &idr_slice1, true).is_empty());
+        assert!(p.push(10, 100, false, &ap_params, true).is_empty());
+        let first = p.push(12, 100, true, &idr_slice2, true);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].ack_ts, Some(100));
+        let f1 = first[0].frame.as_ref().expect("first keyframe");
+        assert!(f1.key);
+        assert_eq!(
+            hevc_codec(&f1.data).as_deref(),
+            Some("hvc1.1.6.L150.B0"),
+            "late parameter packet before marker must complete first keyframe config"
+        );
+        assert!(!p.take_keyframe_wanted(), "decodable keyframe needs no extra keyframe request");
+
+        let second = p.push(13, 200, true, &next_idr, true);
+        assert_eq!(second.len(), 1);
+        let f2 = second[0].frame.as_ref().expect("follow-up IDR");
+        assert!(f2.key);
+        assert_eq!(hevc_codec(&f2.data).as_deref(), Some("hvc1.1.6.L150.B0"));
+
+        // Case 2 (11, 12, 10): both slices finish before the parameter packet arrives.
+        // The pipeline requests a fresh keyframe on frame 1, harvests late params from seq 10, and prepends them to
+        // the follow-up slice-only IDR.
+        let mut p2 = VideoPipeline::new();
+        assert!(p2.push(11, 100, false, &idr_slice1, true).is_empty());
+        let first2 = p2.push(12, 100, true, &idr_slice2, true);
+        assert_eq!(first2.len(), 1);
+        assert!(hevc_codec(&first2[0].frame.as_ref().unwrap().data).is_none());
+        assert!(p2.take_keyframe_wanted(), "keyframe missing VPS/SPS/PPS must request a fresh keyframe");
+
+        assert!(p2.push(10, 100, false, &ap_params, true).is_empty());
+        let second2 = p2.push(13, 200, true, &next_idr, true);
+        assert_eq!(second2.len(), 1);
+        let f2_late = second2[0].frame.as_ref().expect("follow-up IDR after late params");
+        assert!(f2_late.key);
+        assert_eq!(
+            hevc_codec(&f2_late.data).as_deref(),
+            Some("hvc1.1.6.L150.B0"),
+            "follow-up IDR must inherit late-harvested parameter sets"
+        );
     }
 }

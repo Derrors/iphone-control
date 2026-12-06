@@ -1739,3 +1739,180 @@ async fn stalled_signed_in_check_does_not_block_offline_detection() {
 
     drop(rx1);
 }
+
+/// P2 regression: when the daemon switches from device A to device B while device A's `/api/status` probe is still in
+/// flight, the Viewer SSE hub must clear A's cached status, abort A's probe, launch B's probe immediately without
+/// waiting for A's timeout, and never emit or replay A's foreground app after B's `info` (including for newly opened
+/// subscriptions).
+#[tokio::test]
+async fn switching_devices_cancels_stale_status_probe_and_never_publishes_old_device_status() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::sync::Notify;
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+    let switched = Arc::new(AtomicBool::new(false));
+    let a_status_started = Arc::new(Notify::new());
+    let release_a_status = Arc::new(Notify::new());
+
+    let snap_a = serde_json::to_string(&ictl_protocol::DaemonSnapshot {
+        state: ictl_protocol::DeviceState::Ready,
+        endpoint_id: Some("boot:1".into()),
+        device: Some(ictl_protocol::DeviceInfo {
+            udid: "DEVICE-A".into(),
+            name: "Phone A".into(),
+            product_type: "iPhone17,1".into(),
+            product_version: "27.0".into(),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    let snap_b = serde_json::to_string(&ictl_protocol::DaemonSnapshot {
+        state: ictl_protocol::DeviceState::Ready,
+        endpoint_id: Some("boot:2".into()),
+        device: Some(ictl_protocol::DeviceInfo {
+            udid: "DEVICE-B".into(),
+            name: "Phone B".into(),
+            product_type: "iPhone17,2".into(),
+            product_version: "27.0".into(),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let sw_srv = switched.clone();
+    let started_srv = a_status_started.clone();
+    let release_srv = release_a_status.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut peer, _)) = listener.accept().await {
+            let sw = sw_srv.clone();
+            let started = started_srv.clone();
+            let release = release_srv.clone();
+            let sa = snap_a.clone();
+            let sb = snap_b.clone();
+            tokio::spawn(async move {
+                let mut line = String::new();
+                if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap_or_default();
+                let reply = match req["op"].as_str() {
+                    Some("daemon") => {
+                        let body = if sw.load(Ordering::SeqCst) { sb } else { sa };
+                        Response::text(body)
+                    }
+                    Some("task_list") => Response::text("[]"),
+                    Some("status") => {
+                        let expect = req["expect_udid"].as_str();
+                        if expect == Some("DEVICE-A") || (!sw.load(Ordering::SeqCst) && expect.is_none()) {
+                            // Delay device A's status reply until after the daemon has switched to device B.
+                            started.notify_one();
+                            release.notified().await;
+                            Response::Text {
+                                text: "ok".into(),
+                                outcome: None,
+                                data: Some(ictl_protocol::Data::Status(ictl_protocol::StatusData {
+                                    wda_ready: true,
+                                    native: true,
+                                    foreground: Some("com.example.appA".into()),
+                                    ..Default::default()
+                                })),
+                                device: None,
+                            }
+                        } else {
+                            Response::Text {
+                                text: "ok".into(),
+                                outcome: None,
+                                data: Some(ictl_protocol::Data::Status(ictl_protocol::StatusData {
+                                    wda_ready: true,
+                                    native: true,
+                                    foreground: Some("com.example.appB".into()),
+                                    ..Default::default()
+                                })),
+                                device: None,
+                            }
+                        }
+                    }
+                    _ => Response::error("unsupported"),
+                };
+                let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
+            });
+        }
+    });
+
+    let ctx = Arc::new(test_ctx(temp.path(), &socket));
+    // Long status timeout (2s) relative to short polling interval (60ms): if A's in-flight query weren't aborted on
+    // device switch, B's status would be blocked for ~2s or overwritten by A's late reply.
+    ctx.events.set_timing(Duration::from_millis(60), Duration::from_secs(2), Duration::from_secs(4));
+
+    let (_init1, mut rx1) = ctx.events.subscribe(&ctx);
+
+    // Wait for device A's info and for A's slow status request to be in flight.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let ev = rx1.recv().await.unwrap();
+            if ev.event == "info" {
+                let v: Value = serde_json::from_str(&ev.data).unwrap();
+                if v["udid"] == "DEVICE-A" {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("device A info");
+    tokio::time::timeout(Duration::from_secs(2), a_status_started.notified())
+        .await
+        .expect("device A status probe started");
+
+    // Switch daemon to device B, wait until B's `info` is observed, then release A's delayed status reply.
+    switched.store(true, Ordering::SeqCst);
+    let switch_start = Instant::now();
+    let mut saw_b_info = false;
+    let mut saw_b_status = false;
+    tokio::time::timeout(Duration::from_millis(800), async {
+        while !(saw_b_info && saw_b_status) {
+            let ev = rx1.recv().await.unwrap();
+            if ev.event == "info" {
+                let v: Value = serde_json::from_str(&ev.data).unwrap();
+                if v["udid"] == "DEVICE-B" {
+                    saw_b_info = true;
+                    // Release A's delayed reply right after B's info arrives.
+                    release_a_status.notify_waiters();
+                }
+            } else if ev.event == "status" {
+                let v: Value = serde_json::from_str(&ev.data).unwrap();
+                if saw_b_info {
+                    assert_ne!(
+                        v["foreground_id"], "com.example.appA",
+                        "stale device A status leaked after switching to device B"
+                    );
+                }
+                if v["foreground_id"] == "com.example.appB" {
+                    saw_b_status = true;
+                }
+            }
+        }
+    })
+    .await
+    .expect("device B info and status arrived promptly without waiting for A's 2s timeout");
+    assert!(
+        switch_start.elapsed() < Duration::from_millis(800),
+        "device B status should not wait behind A's slow status probe"
+    );
+
+    // A newly opened subscription must replay B's info + B's status, never A's foreground app.
+    let (init2, rx2) = ctx.events.subscribe(&ctx);
+    let init_info = init2.iter().find(|e| e.event == "info").expect("cached info");
+    let init_status = init2.iter().find(|e| e.event == "status").expect("cached status");
+    assert_eq!(serde_json::from_str::<Value>(&init_info.data).unwrap()["udid"], "DEVICE-B");
+    assert_eq!(serde_json::from_str::<Value>(&init_status.data).unwrap()["foreground_id"], "com.example.appB");
+
+    drop(rx1);
+    drop(rx2);
+    server.abort();
+    let _ = server.await;
+}

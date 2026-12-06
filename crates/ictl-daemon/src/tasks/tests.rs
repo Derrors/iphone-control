@@ -1353,6 +1353,132 @@ async fn write_permission_recovery_persists_pending_steps_and_completed_done() {
     }
 }
 
+/// P1 regression: once write permission is restored, an already-completed idle task must automatically flush its
+/// pending events and terminal `done` record on background backoff retry — without requiring any new event, explicit
+/// `flush()`, or clean `shutdown()` — so a subsequent crash/SIGKILL recovery still sees `completed`.
+#[tokio::test]
+async fn write_permission_recovery_flushes_idle_completed_task_without_shutdown() {
+    use std::os::unix::fs::PermissionsExt;
+    if crate::protocol::running_as_root() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ictl-tasks-idle-recovery-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ts = Tasks::load(Some(dir.clone()));
+    let t = open(&ts);
+    let id = t.id.clone();
+    let file = t.file.clone().unwrap();
+    ts.flush();
+    assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 1);
+
+    // Revoke write permission, emit a step, and finish the task while disk is unwritable.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    t.step_done(1, true, 5, "step-while-readonly", None);
+    t.end(End::Completed, "finished while readonly");
+    ts.flush();
+    assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 1, "still only header while readonly");
+
+    // Restore write permission and stay completely idle (no new events, no flush, no shutdown).
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if std::fs::read_to_string(&file).unwrap().lines().count() == 3 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "idle completed task failed to auto-flush after write permission recovered: {}",
+            std::fs::read_to_string(&file).unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Simulate abrupt restart (reload from disk BEFORE shutting down `ts`).
+    let reloaded = Tasks::load(Some(dir.clone()));
+    let rec = reloaded.get(&id).expect("task reloaded");
+    assert_eq!(rec.info().state, "completed", "auto-flushed idle task must recover as completed");
+    let rec_sub = rec.subscribe().await;
+    assert!(rec_sub.ended);
+    let disk_seqs: Vec<u64> = rec_sub.events.iter().map(|(s, _)| *s).collect();
+    assert_eq!(disk_seqs, vec![1, 2, 3]);
+    assert_eq!(rec_sub.events.last().unwrap().1.event, "done");
+    assert_eq!(rec_sub.events.last().unwrap().1.data["outcome"], "completed");
+
+    drop(rec);
+    drop(reloaded);
+    drop(t);
+    ts.shutdown();
+    drop(ts);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// P1 regression: when disk writes fail with > `MAX_COALESCE` (64) queued events, the writer thread must enter capped
+/// exponential backoff instead of busy-spinning CPU or stalling `flush()` until timeout, and still flush all queued
+/// events in strict order once disk writes recover.
+#[tokio::test]
+async fn unwritable_log_with_large_backlog_backs_off_without_spinning_cpu_or_stalling_flush() {
+    use std::os::unix::fs::PermissionsExt;
+    if crate::protocol::running_as_root() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ictl-tasks-backlog-backoff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ts = Tasks::load(Some(dir.clone()));
+    let writer = ts.writer.as_ref().unwrap().clone();
+    let t = open(&ts);
+    let id = t.id.clone();
+    let file = t.file.clone().unwrap();
+    ts.flush();
+
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    for i in 1..=130u64 {
+        t.step_done(i, true, 1, &format!("step-{i}"), None);
+    }
+
+    // Explicit flush must complete promptly (one retry attempt) rather than spinning until its 200ms timeout.
+    let flush_start = Instant::now();
+    writer.flush_async(Duration::from_millis(200)).await;
+    let flush_elapsed = flush_start.elapsed();
+    assert!(
+        flush_elapsed < Duration::from_millis(120),
+        "flush stalled on unwritable >64-event backlog: {flush_elapsed:?}"
+    );
+
+    // Over 350ms of idle time while unwritable, exponential backoff must keep attempts tiny (no CPU spin).
+    let before = writer.write_attempts();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let delta = writer.write_attempts().saturating_sub(before);
+    assert!(delta <= 4, "writer thread spun on unwritable backlog ({delta} attempts in 350ms)");
+
+    // Restoring write permissions automatically flushes header + all 130 steps in exact sequence order.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if std::fs::read_to_string(&file).unwrap().lines().count() == 131 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "backlog did not drain after write permission restored (got {} lines)",
+            std::fs::read_to_string(&file).unwrap().lines().count()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    drop(t);
+    ts.shutdown();
+    drop(ts);
+
+    let reloaded = Tasks::load(Some(dir.clone()));
+    let rec = reloaded.get(&id).expect("task reloaded");
+    let rec_sub = rec.subscribe().await;
+    let seqs: Vec<u64> = rec_sub.events.iter().map(|(s, _)| *s).collect();
+    assert_eq!(seqs, (1..=132).collect::<Vec<u64>>(), "header + 130 steps + restart interrupted done");
+    drop(rec);
+    drop(reloaded);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// P2 regression: `Tasks::shutdown()` and `Tasks` / `TaskWriter` `Drop` share a single bounded shutdown deadline so a
 /// wedged or extremely slow filesystem never stalls daemon exit until systemd SIGKILLs the process.
 #[tokio::test]

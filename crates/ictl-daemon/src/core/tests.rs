@@ -1539,9 +1539,20 @@ const PRE_E1A_STATE_JSON: &str = r#"{
   }
 }"#;
 
+/// Captured verbatim from pre-E1-a `c97ee09` (`serde_json::to_string_pretty(&Persisted::default())`).
+const PRE_E1A_DEFAULT_STATE_JSON: &str = r#"{
+  "team_id": null,
+  "wda_bundle": null,
+  "profile_expires": null,
+  "screen": null,
+  "screen_udid": null,
+  "last_resign": null,
+  "selected_udid": null
+}"#;
+
 /// E1-a: moving `Persisted` out of `ictl-protocol` must preserve the `state.json` disk format byte-for-byte
 /// across both upgrades (new daemon loading a pre-E1-a `state.json`) and downgrades (re-saved file matches
-/// the exact pre-E1-a layout).
+/// the exact pre-E1-a layout, both when fully populated and when empty/default).
 #[test]
 fn state_json_format_is_unchanged_for_upgrade_and_downgrade() {
     let dir = std::env::temp_dir().join(format!("ictl-e1a-state-json-{}", std::process::id()));
@@ -1549,6 +1560,7 @@ fn state_json_format_is_unchanged_for_upgrade_and_downgrade() {
     std::fs::create_dir_all(&dir).unwrap();
     let old_path = dir.join("state-old.json");
     let new_path = dir.join("state-new.json");
+    let empty_path = dir.join("state-empty.json");
     std::fs::write(&old_path, PRE_E1A_STATE_JSON).unwrap();
 
     // Upgrade: load genuine pre-E1-a state.json and check all 16 fields.
@@ -1570,15 +1582,22 @@ fn state_json_format_is_unchanged_for_upgrade_and_downgrade() {
     assert_eq!(loaded.detached_binding("PAD-UDID-2"), Some((4321, "fd00::2".parse().unwrap())));
     assert_eq!(loaded.ways_for(Some("PHONE-UDID-1")), ButtonWays { home_via_xctest: true, lock_via_wda: true });
 
-    // Downgrade: saving back produces byte-for-byte identical JSON to the pre-E1-a file.
+    // Downgrade (populated): saving back produces byte-for-byte identical JSON to the pre-E1-a file.
     loaded.try_save(&new_path).unwrap();
     let resaved = std::fs::read_to_string(&new_path).unwrap();
     assert_eq!(resaved, PRE_E1A_STATE_JSON);
+
+    // Downgrade (empty/default): pins every `skip_serializing_if` attribute against the verbatim c97ee09 default output.
+    Persisted::default().try_save(&empty_path).unwrap();
+    let saved_empty = std::fs::read_to_string(&empty_path).unwrap();
+    assert_eq!(saved_empty, PRE_E1A_DEFAULT_STATE_JSON);
+    let reloaded_empty = Persisted::load(&empty_path);
+    assert!(reloaded_empty.team_id.is_none() && reloaded_empty.wifi_blocked.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// E1-a: both initial (`Daemon::new`) and live (`publish`) snapshots keep the `"persisted"` wire key
-/// populated with externally read fields while omitting all daemon-internal `state.json` bookkeeping.
+/// populated with the exact 8 externally read fields while omitting all daemon-internal `state.json` bookkeeping.
 #[tokio::test]
 async fn daemon_snapshot_omits_internal_persisted_fields_from_wire() {
     let dir = std::env::temp_dir().join(format!("ictl-e1a-snap-wire-{}", std::process::id()));
@@ -1587,32 +1606,23 @@ async fn daemon_snapshot_omits_internal_persisted_fields_from_wire() {
     std::fs::write(dir.join("state.json"), PRE_E1A_STATE_JSON).unwrap();
     let d = Daemon::new(Config::for_test(&dir));
 
+    let expected_wire_persisted = serde_json::json!({
+        "wda_bundle": "com.example.WebDriverAgentRunner.xctrunner",
+        "profile_expires": 1_800_000_000u64,
+        "screen": { "width": 430.0, "height": 932.0 },
+        "screen_udid": "PHONE-UDID-1",
+        "screens": {
+            "PAD-UDID-2": { "width": 768.0, "height": 1024.0 },
+            "PHONE-UDID-1": { "width": 430.0, "height": 932.0 },
+        },
+        "last_resign": "2026-12-06 10:00:00 成功",
+        "resign_result": { "at": 1_796_551_200u64 },
+        "wifi_udids": ["PAD-UDID-2", "PHONE-UDID-1"],
+    });
+
     let check = |snap: &Snapshot, label: &str| {
         let v = serde_json::to_value(snap).unwrap();
-        let persisted = v["persisted"].as_object().expect("wire snapshot keeps `persisted` object");
-        assert_eq!(
-            persisted.get("wda_bundle").and_then(|x| x.as_str()),
-            Some("com.example.WebDriverAgentRunner.xctrunner"),
-            "{label}"
-        );
-        assert_eq!(persisted.get("profile_expires").and_then(|x| x.as_u64()), Some(1_800_000_000), "{label}");
-        assert_eq!(persisted.get("screen_udid").and_then(|x| x.as_str()), Some("PHONE-UDID-1"), "{label}");
-        assert_eq!(persisted["screens"]["PAD-UDID-2"]["width"], 768.0, "{label}");
-        assert_eq!(persisted.get("last_resign").and_then(|x| x.as_str()), Some("2026-12-06 10:00:00 成功"), "{label}");
-        assert_eq!(persisted["resign_result"]["at"], 1_796_551_200, "{label}");
-        assert_eq!(persisted["wifi_udids"], serde_json::json!(["PAD-UDID-2", "PHONE-UDID-1"]), "{label}");
-        for internal in [
-            "team_id",
-            "selected_udid",
-            "wifi_blocked",
-            "detached_wda",
-            "detached_wdas",
-            "loopback_wdas",
-            "tunnel_wdas",
-            "button_ways",
-        ] {
-            assert!(!persisted.contains_key(internal), "{label}: `{internal}` leaked on wire: {v}");
-        }
+        assert_eq!(v["persisted"], expected_wire_persisted, "{label}: full wire snapshot = {v}");
     };
 
     // 1) Initial snapshot constructed in Daemon::new from state.json on disk.

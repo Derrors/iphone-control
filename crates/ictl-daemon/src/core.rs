@@ -47,8 +47,10 @@ mod unlock;
 
 pub(crate) use dispatch::{TaskCheck, checks_endpoint, in_background};
 pub use ictl_protocol::{DaemonSnapshot as Snapshot, DisplayGeometry, Elsewhere, InstanceIdentity};
-pub(crate) use persist::PersistedIo;
-pub use persist::{ButtonWays, DetachedWda, DeviceProfile, Persisted, ResignRecord, wda_profile, wda_profile_expiry};
+pub(crate) use persist::{ButtonWays, Persisted};
+#[cfg(test)]
+pub(crate) use persist::{DetachedWda, ResignRecord};
+pub use persist::{DeviceProfile, wda_profile, wda_profile_expiry};
 
 /// 一次请求的附带条件（来自请求里的 [`ictl_protocol::CANCEL_ON_CLOSE`]、[`ictl_protocol::EXPECT_UDID`]）
 #[derive(Default)]

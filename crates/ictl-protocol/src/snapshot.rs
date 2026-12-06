@@ -242,20 +242,33 @@ pub struct PersistedView {
     pub wifi_udids: BTreeSet<String>,
 }
 
+/// Looks up the recorded screen size for `udid` from per-device `screens` or legacy `screen`/`screen_udid`.
+///
+/// Shared by [`PersistedView::screen_for`] and daemon-side `Persisted::screen_for` so both follow identical
+/// matching rules without flattening structs on disk.
+pub fn screen_for_fields(
+    screens: &BTreeMap<String, ScreenSize>,
+    screen: Option<ScreenSize>,
+    screen_udid: Option<&str>,
+    udid: Option<&str>,
+) -> Option<ScreenSize> {
+    if let Some(u) = udid
+        && let Some(s) = screens.iter().find(|(k, _)| k.eq_ignore_ascii_case(u)).map(|(_, s)| *s)
+    {
+        return Some(s);
+    }
+    let same = match (screen_udid, udid) {
+        (Some(s), Some(u)) => s.eq_ignore_ascii_case(u),
+        (Some(_), None) => false,
+        (None, _) => true,
+    };
+    screen.filter(|_| same)
+}
+
 impl PersistedView {
     /// Recorded screen size for `udid`.
     pub fn screen_for(&self, udid: Option<&str>) -> Option<ScreenSize> {
-        if let Some(u) = udid
-            && let Some(s) = self.screens.iter().find(|(k, _)| k.eq_ignore_ascii_case(u)).map(|(_, s)| *s)
-        {
-            return Some(s);
-        }
-        let same = match (&self.screen_udid, udid) {
-            (Some(s), Some(u)) => s.eq_ignore_ascii_case(u),
-            (Some(_), None) => false,
-            (None, _) => true,
-        };
-        self.screen.filter(|_| same)
+        screen_for_fields(&self.screens, self.screen, self.screen_udid.as_deref(), udid)
     }
 
     /// Case-insensitive check for whether `udid` has Wi-Fi control enabled.
@@ -266,11 +279,6 @@ impl PersistedView {
     /// Latest resign outcome formatted in the active language.
     pub fn last_resign_text(&self) -> Option<String> {
         self.resign_result.as_ref().map(ResignRecord::display_text).or_else(|| self.last_resign.clone())
-    }
-
-    /// Remaining lifetime of the last signed profile, if known.
-    pub fn profile_left(&self) -> Option<Duration> {
-        self.profile_expires.and_then(left_until)
     }
 }
 
@@ -580,12 +588,40 @@ mod tests {
         assert_eq!(snap.persisted.screen, Some(ScreenSize { width: 430.0, height: 932.0 }));
         assert_eq!(snap.persisted.screen_udid.as_deref(), Some("PHONE-UDID-1"));
         assert_eq!(snap.persisted.screen_for(Some("pad-udid-2")), Some(ScreenSize { width: 768.0, height: 1024.0 }));
+        assert_eq!(snap.persisted.screen_for(None), None);
         assert_eq!(snap.persisted.last_resign.as_deref(), Some("2026-12-06 10:00:00 成功"));
         assert_eq!(snap.persisted.resign_result, Some(ResignRecord { at: 1_796_551_200, error: None }));
         assert!(snap.persisted.wifi_enabled("phone-udid-1"));
         assert!(snap.persisted.wifi_enabled("PAD-UDID-2"));
         assert!(!snap.persisted.wifi_enabled("BLOCKED-UDID"));
         assert!(snap.device_profile.left(&snap.persisted).is_some());
+    }
+
+    #[test]
+    fn persisted_view_last_resign_text_prefers_structured_record_over_legacy() {
+        use ictl_l10n::{Lang, with_lang};
+
+        let at = 1_796_551_200;
+        let when = crate::time::format_local(at);
+        let both = PersistedView {
+            last_resign: Some("legacy-stale-string".into()),
+            resign_result: Some(ResignRecord { at, error: None }),
+            ..Default::default()
+        };
+        assert_eq!(with_lang(Lang::En, || both.last_resign_text()), Some(format!("{when} succeeded")));
+        assert_eq!(with_lang(Lang::Zh, || both.last_resign_text()), Some(format!("{when} 成功")));
+
+        let err_both = PersistedView {
+            last_resign: Some("legacy-stale-string".into()),
+            resign_result: Some(ResignRecord { at, error: Some("boom".into()) }),
+            ..Default::default()
+        };
+        assert_eq!(with_lang(Lang::En, || err_both.last_resign_text()), Some(format!("{when} failed: boom")));
+
+        let legacy_only =
+            PersistedView { last_resign: Some("2026-11-07 01:11:54 成功".into()), ..Default::default() };
+        assert_eq!(with_lang(Lang::En, || legacy_only.last_resign_text()).as_deref(), Some("2026-11-07 01:11:54 成功"));
+        assert_eq!(PersistedView::default().last_resign_text(), None);
     }
 
     /// Verifies both directions of mixed-version coexistence during rolling updates:

@@ -35,7 +35,7 @@ pub struct Config {
     /// The instance registry directory
     pub registry: PathBuf,
     pub socket: PathBuf,
-    /// 固定要控制的手机（`IPHONE_UDID`）；None 时可以在运行中选（见 [`crate::core::Persisted::selected_udid`]）。
+    /// 固定要控制的手机（`IPHONE_UDID`）；None 时可以在运行中选（存在 `state.json` 的 `selected_udid`）。
     /// 都没选是自动选：正在控制的那台一直用到断开，没有正在控制的才取 usbmuxd 列出的第一台
     pub udid: Option<String>,
     /// 未签名的 WDA：默认是数据目录里的 `wda_unsigned_cache`，第一次签名前下载

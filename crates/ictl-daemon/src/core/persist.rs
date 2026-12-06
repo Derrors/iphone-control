@@ -2,16 +2,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-use ictl_protocol::ScreenSize;
-pub use ictl_protocol::{DeviceProfile, PersistedView, ResignRecord};
+pub use ictl_protocol::{DeviceProfile, ResignRecord};
+use ictl_protocol::{PersistedView, ScreenSize};
 
 /// Which way the buttons work on a device, learned when one way didn't and the other did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ButtonWays {
+pub(crate) struct ButtonWays {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub home_via_xctest: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -20,7 +20,7 @@ pub struct ButtonWays {
 
 /// A background WDA process recorded in `state.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DetachedWda {
+pub(crate) struct DetachedWda {
     pub udid: String,
     pub pid: u64,
 }
@@ -32,7 +32,7 @@ pub struct DetachedWda {
 /// produced by [`Persisted::to_wire`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Persisted {
+pub(crate) struct Persisted {
     pub team_id: Option<String>,
     pub wda_bundle: Option<String>,
     /// Profile expiry (Unix seconds)
@@ -65,7 +65,7 @@ pub struct Persisted {
 
 impl Persisted {
     /// Projects the externally read subset of persisted state for [`ictl_protocol::DaemonSnapshot::persisted`].
-    pub fn to_wire(&self) -> PersistedView {
+    pub(crate) fn to_wire(&self) -> PersistedView {
         PersistedView {
             wda_bundle: self.wda_bundle.clone(),
             profile_expires: self.profile_expires,
@@ -79,7 +79,7 @@ impl Persisted {
     }
 
     /// Canonical UDID if `query` matches (case-insensitively) a device already known from `state.json`.
-    pub fn known_udid(&self, query: &str) -> Option<String> {
+    pub(crate) fn known_udid(&self, query: &str) -> Option<String> {
         let q = query.trim();
         if q.is_empty() {
             return None;
@@ -96,22 +96,12 @@ impl Persisted {
     }
 
     /// Recorded screen size for `udid`.
-    pub fn screen_for(&self, udid: Option<&str>) -> Option<ScreenSize> {
-        if let Some(u) = udid
-            && let Some(s) = self.screens.iter().find(|(k, _)| k.eq_ignore_ascii_case(u)).map(|(_, s)| *s)
-        {
-            return Some(s);
-        }
-        let same = match (&self.screen_udid, udid) {
-            (Some(s), Some(u)) => s.eq_ignore_ascii_case(u),
-            (Some(_), None) => false,
-            (None, _) => true,
-        };
-        self.screen.filter(|_| same)
+    pub(crate) fn screen_for(&self, udid: Option<&str>) -> Option<ScreenSize> {
+        ictl_protocol::screen_for_fields(&self.screens, self.screen, self.screen_udid.as_deref(), udid)
     }
 
     /// Records `udid`'s screen size; returns whether anything changed.
-    pub fn record_screen(&mut self, udid: &str, size: ScreenSize) -> bool {
+    pub(crate) fn record_screen(&mut self, udid: &str, size: ScreenSize) -> bool {
         let changed = self.screen != Some(size)
             || self.screen_udid.as_deref() != Some(udid)
             || self.screens.get(udid) != Some(&size);
@@ -122,13 +112,13 @@ impl Persisted {
     }
 
     /// How the buttons work on `udid`, as learned so far.
-    pub fn ways_for(&self, udid: Option<&str>) -> ButtonWays {
+    pub(crate) fn ways_for(&self, udid: Option<&str>) -> ButtonWays {
         udid.and_then(|u| self.button_ways.iter().find(|(k, _)| k.eq_ignore_ascii_case(u)).map(|(_, w)| *w))
             .unwrap_or_default()
     }
 
     /// Changes what is known of `udid`'s buttons with `f`; returns whether anything changed.
-    pub fn record_ways(&mut self, udid: &str, f: impl FnOnce(&mut ButtonWays)) -> bool {
+    pub(crate) fn record_ways(&mut self, udid: &str, f: impl FnOnce(&mut ButtonWays)) -> bool {
         let key =
             self.button_ways.keys().find(|k| k.eq_ignore_ascii_case(udid)).cloned().unwrap_or_else(|| udid.to_owned());
         let before = self.button_ways.get(&key).copied().unwrap_or_default();
@@ -142,7 +132,7 @@ impl Persisted {
     }
 
     /// The background WDA PID recorded for `udid`.
-    pub fn detached_for(&self, udid: &str) -> Option<u64> {
+    pub(crate) fn detached_for(&self, udid: &str) -> Option<u64> {
         self.detached_wdas
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(udid))
@@ -151,7 +141,7 @@ impl Persisted {
     }
 
     /// The background WDA on `udid` that may be attached to again, and what address it listens on.
-    pub fn detached_binding(&self, udid: &str) -> Option<(u64, std::net::IpAddr)> {
+    pub(crate) fn detached_binding(&self, udid: &str) -> Option<(u64, std::net::IpAddr)> {
         let pid = self.detached_for(udid)?;
         if let Some((_, &(_, address))) =
             self.tunnel_wdas.iter().find(|(k, (p, _))| k.eq_ignore_ascii_case(udid) && *p == pid)
@@ -165,7 +155,7 @@ impl Persisted {
     }
 
     /// Every recorded background WDA: `(UDID, pid)`.
-    pub fn detached_all(&self) -> Vec<(String, u64)> {
+    pub(crate) fn detached_all(&self) -> Vec<(String, u64)> {
         let mut all: Vec<_> = self.detached_wdas.iter().map(|(u, p)| (u.clone(), *p)).collect();
         if let Some(d) = &self.detached_wda
             && !all.iter().any(|(u, _)| u.eq_ignore_ascii_case(&d.udid))
@@ -176,7 +166,7 @@ impl Persisted {
     }
 
     /// Records the background WDA launched on `udid`; returns whether anything changed.
-    pub fn record_detached(&mut self, udid: &str, pid: u64, address: std::net::IpAddr) -> bool {
+    pub(crate) fn record_detached(&mut self, udid: &str, pid: u64, address: std::net::IpAddr) -> bool {
         if let Some(d) = self.detached_wda.clone()
             && !self.detached_wdas.keys().any(|k| k.eq_ignore_ascii_case(&d.udid))
         {
@@ -203,7 +193,7 @@ impl Persisted {
     }
 
     /// Forgets the background WDA recorded for `udid`; returns whether anything changed.
-    pub fn forget_detached(&mut self, udid: &str, pid: Option<u64>) -> bool {
+    pub(crate) fn forget_detached(&mut self, udid: &str, pid: Option<u64>) -> bool {
         let before = (self.detached_wdas.len(), self.detached_wda.is_some());
         self.detached_wdas.retain(|k, p| !(k.eq_ignore_ascii_case(udid) && pid.is_none_or(|x| x == *p)));
         self.loopback_wdas.retain(|k, p| !(k.eq_ignore_ascii_case(udid) && pid.is_none_or(|x| x == *p)));
@@ -219,16 +209,16 @@ impl Persisted {
     }
 
     /// Case-insensitive check for whether `udid` has Wi-Fi control enabled.
-    pub fn wifi_enabled(&self, udid: &str) -> bool {
+    pub(crate) fn wifi_enabled(&self, udid: &str) -> bool {
         self.wifi_udids.iter().any(|u| u.eq_ignore_ascii_case(udid))
     }
 
     /// Case-insensitive check for whether `udid` is blocked after a Wi-Fi identity mismatch.
-    pub fn wifi_is_blocked(&self, udid: &str) -> bool {
+    pub(crate) fn wifi_is_blocked(&self, udid: &str) -> bool {
         self.wifi_blocked.iter().any(|u| u.eq_ignore_ascii_case(udid))
     }
 
-    pub fn set_wifi(&mut self, udid: &str, on: bool) {
+    pub(crate) fn set_wifi(&mut self, udid: &str, on: bool) {
         self.wifi_udids.retain(|u| !u.eq_ignore_ascii_case(udid));
         if on {
             self.wifi_udids.insert(udid.to_owned());
@@ -236,7 +226,7 @@ impl Persisted {
         self.wifi_blocked.retain(|u| !u.eq_ignore_ascii_case(udid));
     }
 
-    pub fn block_wifi_udid(&mut self, udid: &str) -> bool {
+    pub(crate) fn block_wifi_udid(&mut self, udid: &str) -> bool {
         if self.wifi_is_blocked(udid) {
             return false;
         }
@@ -246,7 +236,7 @@ impl Persisted {
     }
 
     /// Records the latest resign outcome in both structured and legacy formats.
-    pub fn record_resign(&mut self, at: u64, error: Option<String>) {
+    pub(crate) fn record_resign(&mut self, at: u64, error: Option<String>) {
         let when = ictl_protocol::time::format_utc(at);
         self.last_resign = Some(match &error {
             None => format!("{when} 成功"),
@@ -256,35 +246,17 @@ impl Persisted {
     }
 
     /// Latest resign outcome formatted in the active language.
-    pub fn last_resign_text(&self) -> Option<String> {
+    pub(crate) fn last_resign_text(&self) -> Option<String> {
         self.resign_result.as_ref().map(ResignRecord::display_text).or_else(|| self.last_resign.clone())
     }
 
-    /// Remaining lifetime of the last signed profile, if known.
-    pub fn profile_left(&self) -> Option<Duration> {
-        let at = self.profile_expires?;
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-        Some(Duration::from_secs(at.saturating_sub(now)))
-    }
-
     /// Atomically persists `self` as pretty JSON to an existing directory with `0o600` permissions.
-    pub fn try_save(&self, path: &Path) -> std::io::Result<()> {
+    pub(crate) fn try_save(&self, path: &Path) -> std::io::Result<()> {
         let data = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         ictl_fs::write_atomic_path_existing(path, &data, 0o600)
     }
-}
 
-/// Daemon-local persistence and screen-size adapter methods for [`Persisted`].
-pub(crate) trait PersistedIo: Sized {
-    fn load(path: &Path) -> Self;
-    async fn save_async(&self, path: std::path::PathBuf);
-    async fn try_save_async(&self, path: std::path::PathBuf) -> std::io::Result<()>;
-    fn screen_size_for(&self, udid: Option<&str>) -> Option<ictl_device::ScreenSize>;
-    fn record_screen_size(&mut self, udid: &str, size: ictl_device::ScreenSize) -> bool;
-}
-
-impl PersistedIo for Persisted {
-    fn load(path: &Path) -> Self {
+    pub(crate) fn load(path: &Path) -> Self {
         let Ok(bytes) = std::fs::read(path) else { return Self::default() };
         serde_json::from_slice(&bytes).unwrap_or_else(|e| {
             // 损坏时按空状态启动（会显示「WDA 还没签名」），但要留痕
@@ -299,22 +271,22 @@ impl PersistedIo for Persisted {
         })
     }
 
-    async fn save_async(&self, path: std::path::PathBuf) {
+    pub(crate) async fn save_async(&self, path: std::path::PathBuf) {
         if let Err(e) = self.try_save_async(path).await {
             tracing::warn!("{}", ictl_l10n::log_trf!("保存 state.json 失败：{e}", "Saving state.json failed: {e}"));
         }
     }
 
-    async fn try_save_async(&self, path: std::path::PathBuf) -> std::io::Result<()> {
+    pub(crate) async fn try_save_async(&self, path: std::path::PathBuf) -> std::io::Result<()> {
         let snapshot = self.clone();
         tokio::task::spawn_blocking(move || snapshot.try_save(&path)).await.map_err(std::io::Error::other)?
     }
 
-    fn screen_size_for(&self, udid: Option<&str>) -> Option<ictl_device::ScreenSize> {
+    pub(crate) fn screen_size_for(&self, udid: Option<&str>) -> Option<ictl_device::ScreenSize> {
         self.screen_for(udid).map(|s| ictl_device::ScreenSize { width: s.width, height: s.height })
     }
 
-    fn record_screen_size(&mut self, udid: &str, size: ictl_device::ScreenSize) -> bool {
+    pub(crate) fn record_screen_size(&mut self, udid: &str, size: ictl_device::ScreenSize) -> bool {
         self.record_screen(udid, ictl_protocol::ScreenSize { width: size.width, height: size.height })
     }
 }

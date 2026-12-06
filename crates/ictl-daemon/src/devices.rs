@@ -466,7 +466,6 @@ impl Switchable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::PersistedIo;
 
     fn endpoint(udid: &str, device_id: u32, link: Link) -> Endpoint {
         Endpoint { udid: udid.into(), device_id, link, network_address: None }

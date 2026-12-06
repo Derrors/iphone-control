@@ -16,7 +16,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::core::{Daemon, Inner, PersistedIo, device_label};
+use crate::core::{Daemon, Inner, device_label};
 use crate::devices::resolve_device;
 use crate::lease::{Claim, Lease};
 

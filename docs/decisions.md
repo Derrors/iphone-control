@@ -209,3 +209,14 @@
 - **代价**：运动期端到端延迟增加约 1 帧（29～40 ms）—— 帧 N 必须等帧 N+1 到达才被顶出管线，而不是由紧随其后的副本立刻顶出；且「延迟必须大于帧间隔」是避开运动期补帧的必要条件，低延迟与省开销不可兼得。
 - **重新评估**：在 iPad（WDA/MJPEG 路线）真机上对比开启前后的主观跟手延迟与主机 CPU/GPU 占用；若额外一帧延迟对交互操作体感明显、而省下的编码开销收益不大，可把 `KICK_DELAY` 退回立即补帧或只在软件编码（x264）路径启用。
 
+## D22：不单独拆分 `ictl-types` crate，共享协议与值类型继续留在 `ictl-protocol`（2026-12-07）
+
+- **背景**：E1-a（#305）将守护进程内部持久化状态（`Persisted`、`DetachedWda`、`ButtonWays`）移出 `ictl-protocol`、E1-b 将路径解析收口到 `ictl-protocol::PathEnv` 之后，曾评估是否继续按 E1-c 拆出一个只放跨 crate 共享基础值类型（屏幕尺寸、请求/响应数据结构、只读视图等）的 `ictl-types` crate。
+- **决定**：不拆分 `ictl-types`，继续由 `ictl-protocol` 承载跨进程协议与共享视图类型，将此作为显式架构决策记录下来。
+- **理由**：
+  - 经逐 crate 核对依赖关系：`ictl-video` 使用 `ictl-protocol` 的 `open_screen_stream`、`ScreenMsg`、`env` 与 `ffmpeg_paths`，即使拆出纯值类型 crate，`ictl-video` 仍须继续依赖 `ictl-protocol`；整个工作区里仅 `ictl-device` 只用到值类型与机型表（`Link`、`DeviceInfo`、`models`），单独建 crate 只有它一个消费方受益。
+  - 经过 E1-a（#305）清理后，`ictl-protocol` 已不再暴露守护进程私有持久化状态，外部依赖仅剩 `serde`、`serde_json`、`subtle`、`tokio`、`libc`（及内部轻量 crate `ictl-fs`、`ictl-l10n`），无循环依赖。
+  - 为单一内部消费方再增一个 crate，会额外引入一套 `Cargo.toml`、跨 crate re-export 与文档/发布维护面，收益与复杂度不匹配。
+- **代价**：只需要单个值类型的内部 crate 仍要依赖 `ictl-protocol`（连带可见其 `paths`/`env`/`maintenance` 模块）；修改 `ictl-protocol` 中任意辅助模块时，依赖它的上层 crate 仍需增量重编。
+- **重新评估**：当出现不愿引入 Unix socket / 环境变量 / 维护锁辅助的外部独立消费方（例如独立 SDK、WASM/浏览器侧或跨平台轻客户端），或者 `ictl-protocol` 因新增重依赖导致上层 crate 增量编译时间显著劣化时，再将纯数据结构拆出为 `ictl-types`。
+

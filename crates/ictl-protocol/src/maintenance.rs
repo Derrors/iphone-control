@@ -10,17 +10,9 @@ use std::path::{Path, PathBuf};
 /// The host's own directory for what isn't any one installation's: the maintenance lock, the instance registry's
 /// anchor ([`crate::instance`]). Doesn't depend on `XDG_*`
 pub fn host_dir() -> io::Result<PathBuf> {
-    directory()
-}
-
-fn directory() -> io::Result<PathBuf> {
     // Independent of the socket, XDG runtime directory and executable: a second Viewer, even
     // one talking to a different socket, or a direct WDA client must still count as active.
-    if crate::running_as_root() {
-        return Ok(crate::default_data_dir());
-    }
-    Ok(PathBuf::from(std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is not set"))?)
-        .join(".local/share/iphone-control"))
+    crate::PathEnv::process().host_dir()
 }
 
 fn lock(dir: &Path, operation: libc::c_int) -> io::Result<File> {
@@ -49,7 +41,7 @@ fn lock(dir: &Path, operation: libc::c_int) -> io::Result<File> {
 /// Busy is not always a client: the daemon itself holds the shared lease while it works on the phone (every
 /// status tick, starting WDA, re-signing, the Apple ID check), from milliseconds to a couple of minutes
 pub fn exclusive() -> io::Result<File> {
-    lock(&directory()?, libc::LOCK_EX).map_err(|e| {
+    lock(&host_dir()?, libc::LOCK_EX).map_err(|e| {
         if e.kind() == io::ErrorKind::WouldBlock {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -78,7 +70,7 @@ fn pending(dir: &Path) -> io::Result<Option<PathBuf>> {
 /// Called under the exclusive lease, before the durable transaction journal is created.
 /// Removing the journal at commit makes this pointer inert, even if the updater then dies.
 pub fn mark_pending(journal: &Path) -> io::Result<()> {
-    remember(&directory()?, journal)
+    remember(&host_dir()?, journal)
 }
 
 fn remember(dir: &Path, journal: &Path) -> io::Result<()> {
@@ -109,7 +101,7 @@ pub fn shared_in(dir: &Path) -> io::Result<File> {
 }
 
 pub fn shared() -> io::Result<File> {
-    shared_in(&directory()?)
+    shared_in(&host_dir()?)
 }
 
 pub fn active() -> Option<bool> {
@@ -188,5 +180,46 @@ mod tests {
         drop(update);
         once_free(&dir, libc::LOCK_SH);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn host_dir_pins_existing_resolution_and_ignores_all_xdg_vars() {
+        let env = |root: bool, pairs: &'static [(&'static str, &'static str)]| {
+            crate::PathEnv::new(root, move |k: &str| {
+                pairs.iter().rev().find(|(key, _)| *key == k).map(|(_, v)| OsString::from(v))
+            })
+        };
+
+        // Non-root with HOME set
+        assert_eq!(
+            env(false, &[("HOME", "/home/u")]).host_dir().unwrap(),
+            PathBuf::from("/home/u/.local/share/iphone-control")
+        );
+        // Setting ANY XDG_* or ICTL_* variable must never change host_dir
+        let polluted: &[(&str, &str)] = &[
+            ("HOME", "/home/u"),
+            ("XDG_DATA_HOME", "/other/data"),
+            ("XDG_CONFIG_HOME", "/other/config"),
+            ("XDG_CACHE_HOME", "/other/cache"),
+            ("XDG_RUNTIME_DIR", "/other/run"),
+            (crate::env::DATA_DIR, "/other/ictl"),
+            (crate::env::SOCKET, "/other/ctl.sock"),
+        ];
+        assert_eq!(env(false, polluted).host_dir().unwrap(), PathBuf::from("/home/u/.local/share/iphone-control"));
+        assert_eq!(env(true, polluted).host_dir().unwrap(), PathBuf::from(crate::SYSTEM_DATA_DIR));
+
+        // Relative HOME preserved as-is
+        assert_eq!(
+            env(false, &[("HOME", "rel/home")]).host_dir().unwrap(),
+            PathBuf::from("rel/home/.local/share/iphone-control")
+        );
+        // Missing or empty HOME returns error so the host-wide maintenance lock can never land in a cwd-relative path
+        let err = env(false, &[("XDG_DATA_HOME", "/other/data")]).host_dir().unwrap_err();
+        assert!(err.to_string().contains("HOME is not set"), "{err}");
+        let err = env(false, &[("HOME", "")]).host_dir().unwrap_err();
+        assert!(err.to_string().contains("HOME is not set"), "{err}");
+        // Root returns SYSTEM_DATA_DIR even with missing or empty HOME
+        assert_eq!(env(true, &[]).host_dir().unwrap(), PathBuf::from(crate::SYSTEM_DATA_DIR));
+        assert_eq!(env(true, &[("HOME", "")]).host_dir().unwrap(), PathBuf::from(crate::SYSTEM_DATA_DIR));
     }
 }

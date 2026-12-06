@@ -1,6 +1,6 @@
 //! Real-device measurements for docs/dev/wifi.md. This command does not run through the daemon.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use clap::{Args, ValueEnum};
@@ -40,7 +40,12 @@ pub(super) struct WifiProbe {
     mount_ddi: Option<PathBuf>,
 }
 
-pub(super) async fn run(args: WifiProbe, screen: ScreenSize, pinned: Option<&str>) -> anyhow::Result<()> {
+pub(super) async fn run(
+    data_dir: &Path,
+    args: WifiProbe,
+    screen: ScreenSize,
+    pinned: Option<&str>,
+) -> anyhow::Result<()> {
     let link = args.link.map(|l| match l {
         ProbeLink::Usb => Link::Usb,
         ProbeLink::Wifi => Link::Wifi,
@@ -56,7 +61,7 @@ pub(super) async fn run(args: WifiProbe, screen: ScreenSize, pinned: Option<&str
         .iter()
         .find(|e| e.link == link)
         .ok_or_else(|| anyhow::anyhow!("Requested {link} endpoint is absent"))?;
-    let _lease = super::claim_debug_device(&endpoint.udid)?;
+    let _lease = super::claim_debug_device(data_dir, &endpoint.udid)?;
     let device = Device::from_endpoint(endpoint);
     anyhow::ensure!(device.paired().await?, "No pairing record for this device");
     let started = Instant::now();

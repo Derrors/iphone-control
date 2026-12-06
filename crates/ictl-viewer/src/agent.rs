@@ -264,10 +264,13 @@ fn gone(pid: u32) -> bool {
         && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
+fn runtime_base_with(get: &dyn Fn(&str) -> Option<std::ffi::OsString>, fallback: PathBuf) -> PathBuf {
+    get("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or(fallback)
+}
+
 impl Agents {
     pub fn new(socket: &Path) -> anyhow::Result<Arc<Self>> {
-        let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute());
-        let private = private_dir(&base.unwrap_or_else(std::env::temp_dir))?;
+        let private = private_dir(&runtime_base_with(&|k| std::env::var_os(k), std::env::temp_dir()))?;
         // the agent works in `work`; the tasks' tokens are kept beside it, not in what it works on
         let tokens = sub_dir(&private, "tokens")?;
         clear_stale_tokens(&tokens);
@@ -931,5 +934,20 @@ mod tests {
 
         drop((lease1, lease2));
         daemon.abort();
+    }
+
+    #[test]
+    fn agent_runtime_base_requires_absolute_xdg_runtime_dir() {
+        let lookup = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().rev().find(|(key, _)| *key == k).map(|(_, v)| std::ffi::OsString::from(v))
+        };
+        let tmp = PathBuf::from("/tmp/fallback");
+        assert_eq!(
+            runtime_base_with(&lookup(&[("XDG_RUNTIME_DIR", "/run/user/1000")]), tmp.clone()),
+            PathBuf::from("/run/user/1000")
+        );
+        assert_eq!(runtime_base_with(&lookup(&[("XDG_RUNTIME_DIR", "")]), tmp.clone()), tmp);
+        assert_eq!(runtime_base_with(&lookup(&[("XDG_RUNTIME_DIR", "rel/run")]), tmp.clone()), tmp);
+        assert_eq!(runtime_base_with(&lookup(&[]), tmp.clone()), tmp);
     }
 }

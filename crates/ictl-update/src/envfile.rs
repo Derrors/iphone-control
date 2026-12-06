@@ -23,7 +23,7 @@ pub fn config_dir() -> PathBuf {
 }
 
 pub fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+    ictl_protocol::PathEnv::process().home()
 }
 
 pub fn path() -> PathBuf {
@@ -174,5 +174,21 @@ mod tests {
         let hit = ictl_protocol::env::active_removed_with(|k| map.get(k).cloned());
         let names: Vec<&str> = hit.iter().map(|v| v.name).collect();
         assert_eq!(names, vec![first]);
+    }
+
+    #[test]
+    fn home_pins_existing_resolution() {
+        let env = |root: bool, pairs: &'static [(&'static str, &'static str)]| {
+            ictl_protocol::PathEnv::new(root, move |k: &str| {
+                pairs.iter().rev().find(|(key, _)| *key == k).map(|(_, v)| std::ffi::OsString::from(v))
+            })
+        };
+        assert_eq!(env(false, &[("HOME", "/home/u")]).home(), PathBuf::from("/home/u"));
+        assert_eq!(env(false, &[("HOME", "rel/home")]).home(), PathBuf::from("rel/home"));
+        assert_eq!(env(false, &[]).home(), PathBuf::from("/"));
+        // Empty HOME is treated as unset and falls back to `/`
+        assert_eq!(env(false, &[("HOME", "")]).home(), PathBuf::from("/"));
+        assert_eq!(env(true, &[("HOME", "/root")]).home(), PathBuf::from("/root"));
+        assert_eq!(env(true, &[("HOME", "")]).home(), PathBuf::from("/"));
     }
 }

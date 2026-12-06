@@ -185,14 +185,12 @@ pub(crate) fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<(
     write_atomic(path, &serde_json::to_vec(value)?)
 }
 
+fn state_dir_in<F: Fn(&str) -> Option<std::ffi::OsString>>(repo: &str, env: &ictl_protocol::PathEnv<F>) -> PathBuf {
+    env.cache_dir().join("updates").join(repo).join(target().unwrap_or("unsupported"))
+}
+
 fn state_dir(repo: &str) -> PathBuf {
-    std::env::var_os("XDG_CACHE_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| crate::envfile::home().join(".cache"))
-        .join("iphone-control/updates")
-        .join(repo)
-        .join(target().unwrap_or("unsupported"))
+    state_dir_in(repo, &ictl_protocol::PathEnv::process())
 }
 
 fn policy_file(repo: &str, exe: &Path, method: InstallMethod) -> PathBuf {
@@ -918,5 +916,94 @@ mod tests {
         assert_eq!(managed(&release, "0.2.0", true), Availability::Available);
         assert_eq!(managed(&release, "0.2.0", false), Availability::ManualOnly, "no signing keys in this build");
         assert_eq!(managed(&release, "0.2.1-rc.1", true), Availability::ManualOnly, "prerelease install");
+    }
+
+    #[test]
+    fn state_dir_pins_existing_resolution() {
+        let env = |root: bool, pairs: &'static [(&'static str, &'static str)]| {
+            ictl_protocol::PathEnv::new(root, move |k: &str| {
+                pairs.iter().rev().find(|(key, _)| *key == k).map(|(_, v)| std::ffi::OsString::from(v))
+            })
+        };
+        let suffix = PathBuf::from("iphone-control/updates/owner/repo").join(target().unwrap_or("unsupported"));
+        assert_eq!(
+            state_dir_in("owner/repo", &env(false, &[("HOME", "/home/u"), ("XDG_CACHE_HOME", "/var/cache/u")])),
+            PathBuf::from("/var/cache/u").join(&suffix)
+        );
+        assert_eq!(
+            state_dir_in("owner/repo", &env(false, &[("HOME", "/home/u"), ("XDG_CACHE_HOME", "")])),
+            PathBuf::from("/home/u/.cache").join(&suffix)
+        );
+        assert_eq!(
+            state_dir_in("owner/repo", &env(false, &[("HOME", "/home/u"), ("XDG_CACHE_HOME", "rel/cache")])),
+            PathBuf::from("rel/cache").join(&suffix)
+        );
+        assert_eq!(
+            state_dir_in("owner/repo", &env(false, &[("HOME", "rel/home")])),
+            PathBuf::from("rel/home/.cache").join(&suffix)
+        );
+        assert_eq!(state_dir_in("owner/repo", &env(false, &[])), PathBuf::from("/.cache").join(&suffix));
+        // Empty HOME is treated as unset and falls back to `/.cache/...`
+        assert_eq!(state_dir_in("owner/repo", &env(false, &[("HOME", "")])), PathBuf::from("/.cache").join(&suffix));
+        // Root reads XDG_CACHE_HOME / HOME the same as non-root
+        assert_eq!(
+            state_dir_in("owner/repo", &env(true, &[("HOME", "/root")])),
+            PathBuf::from("/root/.cache").join(&suffix)
+        );
+    }
+
+    #[test]
+    fn process_env_home_and_state_dir_wire_to_path_env() {
+        let run_case = |mode: &str, envs: &[(&str, &str)]| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "tests::process_env_home_and_state_dir_wire_to_path_env", "--test-threads=1"])
+                .env("ICTL_TEST_UPDATE_PATH_ENV", mode)
+                .env_remove("HOME")
+                .env_remove("XDG_DATA_HOME")
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("XDG_CACHE_HOME")
+                .env_remove("XDG_RUNTIME_DIR");
+            for &(k, v) in envs {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "mode={mode} failed:\nstdout: {stdout}\nstderr: {stderr}");
+            assert!(
+                stdout.contains("running 1 test") && stdout.contains("1 passed; 0 failed"),
+                "mode={mode} did not run exactly 1 passing test:\nstdout: {stdout}\nstderr: {stderr}"
+            );
+        };
+
+        let Some(mode) = std::env::var_os("ICTL_TEST_UPDATE_PATH_ENV") else {
+            run_case(
+                "distinct",
+                &[
+                    ("HOME", "/t/home"),
+                    ("XDG_DATA_HOME", "/t/data"),
+                    ("XDG_CONFIG_HOME", "/t/config"),
+                    ("XDG_CACHE_HOME", "/t/cache"),
+                    ("XDG_RUNTIME_DIR", "/t/runtime"),
+                ],
+            );
+            run_case("empty_home", &[("HOME", "")]);
+            return;
+        };
+
+        let suffix = PathBuf::from("iphone-control/updates/owner/repo").join(target().unwrap_or("unsupported"));
+        match mode.to_str() {
+            Some("distinct") => {
+                assert_eq!(crate::envfile::home(), PathBuf::from("/t/home"));
+                assert_eq!(crate::envfile::config_dir(), PathBuf::from("/t/config/iphone-control"));
+                assert_eq!(state_dir("owner/repo"), PathBuf::from("/t/cache").join(&suffix));
+            }
+            Some("empty_home") => {
+                assert_eq!(crate::envfile::home(), PathBuf::from("/"));
+                assert_eq!(crate::envfile::config_dir(), PathBuf::from("/.config/iphone-control"));
+                assert_eq!(state_dir("owner/repo"), PathBuf::from("/.cache").join(&suffix));
+            }
+            other => panic!("unexpected ICTL_TEST_UPDATE_PATH_ENV={other:?}"),
+        }
     }
 }

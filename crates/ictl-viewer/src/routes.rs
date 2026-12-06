@@ -72,7 +72,7 @@ pub(super) async fn route(
                 }
                 "updates" => updates(&ctx).await,
                 "daemon" => daemon(&ctx).await,
-                "status" => status(&ctx).await,
+                "status" => status(&ctx, head.device.as_deref()).await,
                 "devices" => devices(&ctx).await,
                 "apps" => apps(&ctx, head.query("system").is_some_and(|v| v == "1")).await,
                 "elements" => elements(&ctx, &head.query("filter").unwrap_or_default(), pass.watches()).await,

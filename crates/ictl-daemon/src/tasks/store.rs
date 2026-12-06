@@ -25,6 +25,8 @@ const MAX_COALESCE: usize = 64;
 const RETRY_BASE: Duration = Duration::from_millis(100);
 /// Maximum capped exponential backoff interval for automatic disk-recovery retries.
 const RETRY_MAX: Duration = Duration::from_secs(2);
+/// Tighter retry backoff cap during clean shutdown so files recovering within [`SHUTDOWN_BUDGET`] still flush in time.
+const SHUTDOWN_RETRY_MAX: Duration = Duration::from_millis(500);
 /// Total time budget shared across flushing and joining the background task-log writer thread on shutdown/drop.
 pub(super) const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 
@@ -105,7 +107,7 @@ struct PendingRetry {
     state: Weak<Mutex<TaskState>>,
     file: PathBuf,
     generation: u64,
-    prev_backoff: Duration,
+    prev_backoff: Option<Duration>,
 }
 
 struct QueueState {
@@ -152,7 +154,7 @@ impl QueueState {
         ready
     }
 
-    fn activate_retries(&mut self, generation: u64) {
+    fn activate_retries(&mut self, generation: u64, reset_backoff: bool) {
         for r in self.retry_tasks.drain(..) {
             if r.state.strong_count() == 0 {
                 continue;
@@ -162,7 +164,7 @@ impl QueueState {
                     state: r.state,
                     file: r.file,
                     generation,
-                    prev_backoff: r.backoff,
+                    prev_backoff: (!reset_backoff).then_some(r.backoff),
                 });
             }
         }
@@ -170,7 +172,8 @@ impl QueueState {
 
     fn record_retry(&mut self, state: Weak<Mutex<TaskState>>, file: PathBuf, prev_backoff: Option<Duration>) {
         self.retry_tasks.retain(|r| r.state.strong_count() > 0 && r.file != file);
-        let backoff = prev_backoff.map_or(RETRY_BASE, |b| b.saturating_mul(2).min(RETRY_MAX));
+        let max_backoff = if self.closed { SHUTDOWN_RETRY_MAX } else { RETRY_MAX };
+        let backoff = prev_backoff.map_or(RETRY_BASE, |b| b.saturating_mul(2)).min(max_backoff);
         self.retry_tasks.push(RetryTask { state, file, next_attempt: Instant::now() + backoff, backoff });
     }
 
@@ -339,7 +342,7 @@ impl TaskWriter {
             if q.closed {
                 return;
             }
-            q.activate_retries(target_generation);
+            q.activate_retries(target_generation, false);
             q.flushes.push_back(FlushWaiter { target_generation, reply: FlushReply::Sync(tx) });
             self.inner.cv.notify_one();
         }
@@ -359,7 +362,7 @@ impl TaskWriter {
             if q.closed {
                 return;
             }
-            q.activate_retries(target_generation);
+            q.activate_retries(target_generation, false);
             q.flushes.push_back(FlushWaiter { target_generation, reply: FlushReply::Async(tx) });
             self.inner.cv.notify_one();
         }
@@ -379,7 +382,7 @@ impl TaskWriter {
         let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
         let deadline = *q.shutdown_deadline.get_or_insert_with(|| Instant::now() + budget);
         if !q.closed {
-            q.activate_retries(target_generation);
+            q.activate_retries(target_generation, true);
             q.closed = true;
         }
         self.inner.cv.notify_all();
@@ -471,9 +474,6 @@ fn writer_loop(inner: Arc<TaskWriterInner>) {
                 let delay = Duration::ZERO;
 
                 if q.dirty.is_empty() && q.removes.is_empty() && q.pending_retries.is_empty() {
-                    if q.closed {
-                        break NextWork::Exit;
-                    }
                     let now = Instant::now();
                     if let Some(r) = q.pop_due_retry(now) {
                         break NextWork::WriteTask {
@@ -485,10 +485,21 @@ fn writer_loop(inner: Arc<TaskWriterInner>) {
                         };
                     }
                     if let Some(due) = q.next_retry_at() {
+                        if q.closed {
+                            let Some(deadline) = q.shutdown_deadline else {
+                                break NextWork::Exit;
+                            };
+                            // Exit cleanly once no further backoff retry can run before the shared shutdown deadline.
+                            if due >= deadline {
+                                break NextWork::Exit;
+                            }
+                        }
                         let wait = due.saturating_duration_since(now);
                         if !wait.is_zero() {
                             q = inner.cv.wait_timeout(q, wait).unwrap_or_else(|p| p.into_inner()).0;
                         }
+                    } else if q.closed {
+                        break NextWork::Exit;
                     } else {
                         q = inner.cv.wait(q).unwrap_or_else(|p| p.into_inner());
                     }
@@ -515,7 +526,7 @@ fn writer_loop(inner: Arc<TaskWriterInner>) {
                             file: r.file,
                             delay,
                             from_retry: true,
-                            prev_backoff: Some(r.prev_backoff),
+                            prev_backoff: r.prev_backoff,
                         };
                     }
                     if let Some(idx) = q.removes.iter().position(|(_, g)| *g <= target) {
@@ -560,7 +571,7 @@ fn writer_loop(inner: Arc<TaskWriterInner>) {
                         file: r.file,
                         delay,
                         from_retry: true,
-                        prev_backoff: Some(r.prev_backoff),
+                        prev_backoff: r.prev_backoff,
                     };
                 } else if let Some((file, _)) = q.removes.pop_front() {
                     q.dirty.retain(|d| d.file != file);

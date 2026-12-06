@@ -244,10 +244,11 @@ impl VideoPipeline {
             Some(n) => n,
             None => {
                 // Before the initial sequence number is established, do not lock `next_seq` on a packet that clearly
-                // starts mid-picture (trailing slice with `first_slice_segment_in_pic_flag == 0`, or an FU continuation
-                // fragment): buffer it so an out-of-order first slice/start fragment can still reassemble the complete
-                // initial keyframe instead of emitting/ACKing a partial picture and dropping the earlier packet.
-                if payload_starts_mid_picture(payload) {
+                // starts mid-picture (trailing slice with `first_slice_segment_in_pic_flag == 0`, an FU continuation
+                // fragment, or SPS/PPS without VPS): buffer it so an out-of-order VPS / first slice / start fragment
+                // can still reassemble the complete initial keyframe instead of emitting/ACKing an undecodable picture
+                // and dropping the earlier packet.
+                if payload_starts_mid_picture(payload) || payload_has_sps_or_pps_without_vps(payload) {
                     if self.reorder.len() >= MAX_REORDER_BUFFER {
                         self.reorder.clear();
                         self.keyframe_wanted = true;
@@ -260,13 +261,20 @@ impl VideoPipeline {
                     return out;
                 }
                 let mut discarded = false;
-                self.reorder.retain(|&k, _| {
+                let mut dropped_payloads = Vec::new();
+                self.reorder.retain(|&k, pkt| {
                     let keep = !seq_less_than(k, seq);
                     if !keep {
                         discarded = true;
+                        dropped_payloads.push(std::mem::take(&mut pkt.payload));
                     }
                     keep
                 });
+                for dropped in dropped_payloads {
+                    if !self.asm.has_all_params() {
+                        self.harvest_param_sets(&dropped);
+                    }
+                }
                 if discarded {
                     self.keyframe_wanted = true;
                 }
@@ -723,6 +731,50 @@ fn payload_starts_mid_picture(payload: &[u8]) -> bool {
         t if t <= 31 => !raw_vcl_is_first_slice(payload),
         _ => false,
     }
+}
+
+/// Returns `true` if an RFC 7798 HEVC RTP payload carries SPS (33) or PPS (34) without VPS (32).
+fn payload_has_sps_or_pps_without_vps(payload: &[u8]) -> bool {
+    if payload.len() < HEVC_NAL_HEADER_LEN {
+        return false;
+    }
+    match (payload[0] >> 1) & 0x3f {
+        33 | 34 => true,
+        NAL_TYPE_AP => {
+            let mut has_vps = false;
+            let mut has_sps_or_pps = false;
+            let mut off = HEVC_NAL_HEADER_LEN;
+            while off + 2 <= payload.len() {
+                let size = u16::from_be_bytes([payload[off], payload[off + 1]]) as usize;
+                off += 2;
+                let Some(nal) = payload.get(off..off + size) else {
+                    break;
+                };
+                if nal.len() >= HEVC_NAL_HEADER_LEN {
+                    match (nal[0] >> 1) & 0x3f {
+                        32 => has_vps = true,
+                        33 | 34 => has_sps_or_pps = true,
+                        _ => {}
+                    }
+                }
+                off += size;
+            }
+            has_sps_or_pps && !has_vps
+        }
+        _ => false,
+    }
+}
+
+/// Returns whether an Annex-B HEVC frame carries all three parameter sets (VPS=32, SPS=33, PPS=34) required for a
+/// new decoder to decode the keyframe cleanly.
+pub fn hevc_has_parameter_sets(frame: &[u8]) -> bool {
+    let mut has = [false; 3];
+    for n in nal_units(frame) {
+        if let Some(t @ 32..=34) = nal_type(n) {
+            has[usize::from(t - 32)] = true;
+        }
+    }
+    has == [true; 3]
 }
 
 /// WebCodecs 的 HEVC 编码串（例如 `hvc1.1.6.L150.B0`），从一帧（关键帧，带 SPS）里的 SPS 算出来
@@ -1361,5 +1413,50 @@ mod tests {
             Some("hvc1.1.6.L150.B0"),
             "follow-up IDR must inherit late-harvested parameter sets"
         );
+    }
+
+    /// P2 regression: when standalone VPS (seq 10) and an AP carrying SPS + PPS + IDR slices (seq 11) arrive swapped
+    /// (`[11, 10]`), the receiver must buffer the VPS-less AP instead of ACKing an undecodable frame and then emit a
+    /// complete first keyframe carrying VPS + SPS + PPS + slices once VPS arrives.
+    #[test]
+    fn hevc_swapped_standalone_vps_and_sps_pps_ap_reassembles_complete_first_keyframe() {
+        let vps = [0x40u8, 0x01, 0x0C, 0x01, 0xFF];
+        let sps = [
+            0x42u8, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xB0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00,
+            0x96, 0xA0, 0x02,
+        ];
+        let pps = [0x44u8, 0x01, 0xC1, 0x72, 0xB4];
+        let idr_slice1 = [0x28u8, 0x01, 0xAF, 0x11]; // first_slice = 1
+        let idr_slice2 = [0x28u8, 0x01, 0x20, 0x22]; // first_slice = 0
+        let mut ap_sps_pps_slices = vec![0x60u8, 0x01];
+        for nal in [sps.as_slice(), pps.as_slice(), idr_slice1.as_slice(), idr_slice2.as_slice()] {
+            ap_sps_pps_slices.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+            ap_sps_pps_slices.extend_from_slice(nal);
+        }
+
+        // Swapped order [11, 10]: AP(SPS+PPS+slices) arrives before standalone VPS.
+        let mut p = VideoPipeline::new();
+        assert!(
+            p.push(11, 100, true, &ap_sps_pps_slices, true).is_empty(),
+            "VPS-less startup AP must be buffered, not emitted or ACKed"
+        );
+        let frames = p.push(10, 100, false, &vps, true);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].ack_ts, Some(100));
+        let f = frames[0].frame.as_ref().expect("complete first keyframe");
+        assert!(f.key);
+        assert!(hevc_has_parameter_sets(&f.data), "first keyframe must carry VPS, SPS, and PPS");
+        assert_eq!(hevc_codec(&f.data).as_deref(), Some("hvc1.1.6.L150.B0"));
+        let types: Vec<Option<u8>> = nal_units(&f.data).into_iter().map(nal_type).collect();
+        assert_eq!(types, vec![Some(32), Some(33), Some(34), Some(20), Some(20)]);
+        assert!(!p.take_keyframe_wanted());
+
+        // If standalone VPS (seq 10) is permanently lost and a delta frame (seq 12) follows, the buffered VPS-less AP
+        // is discarded (not emitted/ACKed as a keyframe) and a fresh keyframe is requested.
+        let mut p_lost = VideoPipeline::new();
+        assert!(p_lost.push(11, 100, true, &ap_sps_pps_slices, true).is_empty());
+        let after_gap = p_lost.push(12, 200, true, &[0x02, 0x01, 0x90], true);
+        assert!(after_gap.iter().all(|c| c.ack_ts != Some(100)), "undecodable VPS-less frame must never be ACKed");
+        assert!(p_lost.take_keyframe_wanted(), "missing VPS must trigger a fresh keyframe request");
     }
 }

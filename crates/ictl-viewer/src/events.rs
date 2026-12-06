@@ -76,6 +76,7 @@ pub(super) struct StateCache {
 
 impl StateCache {
     /// Records `value` for `event` and returns a [`StateEvent`] only if its serialized JSON changed.
+    #[cfg(test)]
     pub(super) fn update(&mut self, event: &'static str, value: &Value) -> Option<StateEvent> {
         self.update_at(event, value, now_ms(), Instant::now())
     }
@@ -342,20 +343,38 @@ impl StateHub {
         }
     }
 
-    fn publish(&self, event: &'static str, value: &Value) {
-        if let Some(changed) = self.cache.lock().unwrap_or_else(|p| p.into_inner()).update(event, value) {
-            let _ = self.tx.send(changed);
+    /// Atomically binds `(status_udid, status_epoch)` and publishes the core `info` and `daemon` snapshot events under
+    /// one cache lock so an intervening `expire_stale()` cannot desync the sampler's status epoch or device binding.
+    ///
+    /// Returns `(status_epoch, reset_status)` where `reset_status` is `true` if device identity changed or the cache
+    /// recovered from an offline/expired/cleared state.
+    fn publish_core_snapshot(&self, udid: &str, force_reset_status: bool, info: &Value, daemon: &Value) -> (u64, bool) {
+        let (status_epoch, reset_status, events) = {
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            let needs_reset =
+                force_reset_status || cache.offline.is_some() || cache.status_udid.as_deref() != Some(udid);
+            let status_epoch = if needs_reset { cache.reset_status(udid) } else { cache.status_epoch };
+            let sample_ms = now_ms();
+            let sample_at = Instant::now();
+            let mut events = Vec::with_capacity(2);
+            if let Some(ev) = cache.update_at("info", info, sample_ms, sample_at) {
+                events.push(ev);
+            }
+            if let Some(ev) = cache.update_at("daemon", daemon, sample_ms, sample_at) {
+                events.push(ev);
+            }
+            (status_epoch, needs_reset, events)
+        };
+        for ev in events {
+            let _ = self.tx.send(ev);
         }
+        (status_epoch, reset_status)
     }
 
     fn publish_aux(&self, event: &'static str, value: &Value) {
         if let Some(changed) = self.cache.lock().unwrap_or_else(|p| p.into_inner()).update_aux(event, value) {
             let _ = self.tx.send(changed);
         }
-    }
-
-    fn reset_status(&self, udid: &str) -> u64 {
-        self.cache.lock().unwrap_or_else(|p| p.into_inner()).reset_status(udid)
     }
 
     fn publish_status(&self, expected_epoch: u64, expected_udid: &str, value: &Value) {
@@ -415,7 +434,6 @@ impl Drop for AuxProbes {
 async fn run_sampler(weak: Weak<Ctx>) {
     let mut round: u32 = 0;
     let mut prev_device_state: Option<(String, String, Option<String>)> = None;
-    let mut cur_status_epoch: u64 = 0;
     let online_epoch = Arc::new(AtomicU64::new(0));
     let cached_signed_in = Arc::new(AtomicBool::new(false));
     let mut aux = AuxProbes::default();
@@ -463,17 +481,14 @@ async fn run_sampler(weak: Weak<Ctx>) {
                 } else {
                     false
                 };
-                if changed_identity {
-                    // Abort any in-flight status probe for the previous device and clear cached status BEFORE
-                    // publishing the new `info`, so neither live nor newly joining subscribers ever see the new device
-                    // paired with the previous device's status, and the new device probes status immediately.
-                    if let Some(h) = aux.status.take() {
-                        h.abort();
-                    }
-                    cur_status_epoch = ctx.events.reset_status(&udid);
+                if changed_identity && let Some(h) = aux.status.take() {
+                    h.abort();
                 }
-                ctx.events.publish("info", &info);
-                ctx.events.publish("daemon", &daemon);
+                let (status_epoch, reset_status) =
+                    ctx.events.publish_core_snapshot(&udid, changed_identity, &info, &daemon);
+                if reset_status && let Some(h) = aux.status.take() {
+                    h.abort();
+                }
 
                 // Refresh signing-account status asynchronously with its own timeout; never stalls daemon health.
                 if aux.signed_in.as_ref().is_none_or(JoinHandle::is_finished) {
@@ -505,12 +520,11 @@ async fn run_sampler(weak: Weak<Ctx>) {
                 }
 
                 // Refresh device status asynchronously with its own timeout; slow phone queries never trigger offline.
-                if (round.is_multiple_of(STATUS_EVERY_ROUNDS) || changed_identity)
+                if (round.is_multiple_of(STATUS_EVERY_ROUNDS) || reset_status)
                     && aux.status.as_ref().is_none_or(JoinHandle::is_finished)
                 {
                     let ctx_bg = ctx.clone();
                     let epoch_bg = online_epoch.clone();
-                    let status_epoch = cur_status_epoch;
                     let status_udid = udid.clone();
                     aux.status = Some(tokio::spawn(async move {
                         if let Ok(Ok(status)) = tokio::time::timeout(

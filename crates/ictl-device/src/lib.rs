@@ -51,7 +51,7 @@ pub use endpoint::{Endpoint, Link, list_devices, list_endpoints, list_endpoints_
 pub use hid::{Button, HidSession};
 pub use ictl_ui::{Rotation, ScreenSize};
 pub use idevice::usbmuxd::UsbmuxdAddr;
-pub use media::{FULL_BITRATE, LOW_BANDWIDTH_BITRATE, ScreenFeed, ScreenFrame, hevc_codec};
+pub use media::{FULL_BITRATE, LOW_BANDWIDTH_BITRATE, ScreenFeed, ScreenFrame, hevc_codec, hevc_has_parameter_sets};
 pub use watch::{MuxEvent, UsbEvent, watch_devices, watch_devices_at, watch_endpoints, watch_endpoints_at};
 
 /// A running log stream from the phone; see [`Device::log_stream`]

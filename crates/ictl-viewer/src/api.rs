@@ -16,12 +16,32 @@ pub(super) async fn polled(socket: &Path, req: Request) -> Result<Option<protoco
 }
 
 fn answer_data(r: std::io::Result<Response>) -> Result<Option<protocol::Data>, String> {
+    answer_data_for(r, "")
+}
+
+fn answer_data_for(r: std::io::Result<Response>, expected_udid: &str) -> Result<Option<protocol::Data>, String> {
     match r {
-        Ok(Response::Text { data, .. }) => Ok(data),
+        Ok(Response::Text { data, device, .. }) => {
+            if !expected_udid.is_empty()
+                && let Some(d) = device.as_deref()
+                && !d.udid.eq_ignore_ascii_case(expected_udid)
+            {
+                return Err(device_changed_error(expected_udid, &d.udid));
+            }
+            Ok(data)
+        }
         Ok(Response::Error { message, .. }) => Err(message),
         Ok(Response::Image { caption, .. }) => Err(caption),
         Err(e) => Err(e.to_string()),
     }
+}
+
+fn device_changed_error(expected: &str, actual: &str) -> String {
+    ictl_l10n::trf!(
+        "正在控制的设备已切换（期望 {expected}，当前 {}）",
+        "The controlled device changed (expected {expected}, now {})",
+        if actual.is_empty() { ictl_l10n::tr!("没有设备", "no device") } else { actual }
+    )
 }
 
 /// Maximum time direct HTTP `/api/daemon` waits for the signing-account check before falling back to `false`.
@@ -170,32 +190,35 @@ fn devices_of(s: &ictl_protocol::DaemonSnapshot) -> Value {
 }
 
 /// `{ wda_ready, locked, foreground, foreground_id, width, height, route }`
-pub(super) async fn status(ctx: &Arc<Ctx>) -> Result<Value, String> {
-    let status = match polled(&ctx.socket, Request::Status).await? {
-        Some(protocol::Data::Status(s)) => s,
-        // the phone was busy with an action: the page keeps what it showed and asks again
-        Some(protocol::Data::Busy) => return Ok(json!({"busy": true})),
-        _ => protocol::StatusData::default(),
-    };
-    // the HID fallback needs iOS 27; an older device without WDA can't be operated at all
-    let snap = crate::daemon_snapshot(&ctx.socket).await.ok();
-    let udid = snap.as_ref().and_then(|s| s.device.as_ref()).map(|d| d.udid.as_str()).unwrap_or_default();
-    let hid = snap.as_ref().and_then(|s| s.device.as_ref()).is_some_and(|d| d.major_version() >= 27);
-    let mut v = status_json(&status, hid);
-    if let Some(id) = v["foreground_id"].as_str().map(str::to_owned) {
-        v["foreground"] = app_name(ctx, udid, &id).into();
+pub(super) async fn status(ctx: &Arc<Ctx>, expected_udid: Option<&str>) -> Result<Value, String> {
+    // Determine target device first so `Request::Status` is bound to the exact same UDID used for `route` and `app_name`.
+    let snap = crate::daemon_snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
+    let dev = snap.device.as_ref();
+    let udid = dev.map(|d| d.udid.as_str()).unwrap_or_default();
+    if let Some(want) = expected_udid.filter(|u| !u.is_empty())
+        && !udid.eq_ignore_ascii_case(want)
+    {
+        return Err(device_changed_error(want, udid));
     }
-    Ok(v)
+    let Some(dev) = dev else {
+        return Ok(status_json(&protocol::StatusData::default(), false));
+    };
+    let hid = dev.major_version() >= 27;
+    sample_status(ctx, &dev.udid, hid, Duration::from_secs(60)).await
 }
 
-/// Bounded background `/api/status` probe for the SSE sampler, reusing the snapshot's `(udid, hid)` without a second
-/// daemon snapshot RPC and scoping the status query to `udid` when a device is active.
+/// Bounded background `/api/status` probe scoped to `(udid, hid)`, verifying both request (`expect_udid`) and response
+/// device identity so a mid-flight device switch never mixes one device's status with another device's route/apps.
 pub(super) async fn sample_status(ctx: &Arc<Ctx>, udid: &str, hid: bool, timeout: Duration) -> Result<Value, String> {
-    let expect = (!udid.is_empty()).then_some(udid);
-    let status = match answer_data(
-        protocol::call_background_expecting(&ctx.socket, &Request::Status, Some(timeout), expect).await,
+    if udid.is_empty() {
+        return Ok(status_json(&protocol::StatusData::default(), false));
+    }
+    let status = match answer_data_for(
+        protocol::call_background_expecting(&ctx.socket, &Request::Status, Some(timeout), Some(udid)).await,
+        udid,
     )? {
         Some(protocol::Data::Status(s)) => s,
+        // the phone was busy with an action: the page keeps what it showed and asks again
         Some(protocol::Data::Busy) => return Ok(json!({"busy": true})),
         _ => protocol::StatusData::default(),
     };
@@ -289,7 +312,8 @@ pub(super) fn app_name(ctx: &Arc<Ctx>, udid: &str, bundle: &str) -> String {
             let mut fetched = Vec::new();
             let mut both = true;
             for system in [false, true] {
-                match list_apps(&ctx, system).await {
+                let expect = (!target_udid.is_empty()).then_some(target_udid.as_str());
+                match list_apps_for(&ctx, system, expect).await {
                     Ok(list) => fetched.extend(list),
                     Err(_) => both = false,
                 }
@@ -319,7 +343,16 @@ pub(super) fn app_name(ctx: &Arc<Ctx>, udid: &str, bundle: &str) -> String {
 }
 
 pub(super) async fn list_apps(ctx: &Ctx, system: bool) -> Result<Vec<(String, String)>, String> {
-    Ok(match data_of(&ctx.socket, Request::ListApps { include_system: system }).await? {
+    list_apps_for(ctx, system, None).await
+}
+
+async fn list_apps_for(ctx: &Ctx, system: bool, expect_udid: Option<&str>) -> Result<Vec<(String, String)>, String> {
+    let req = Request::ListApps { include_system: system };
+    let data = answer_data_for(
+        protocol::call_expecting(&ctx.socket, &req, Some(Duration::from_secs(60)), expect_udid).await,
+        expect_udid.unwrap_or_default(),
+    )?;
+    Ok(match data {
         Some(protocol::Data::Apps { apps }) => apps.into_iter().map(|a| (a.name, a.bundle_id)).collect(),
         _ => Vec::new(),
     })

@@ -651,6 +651,13 @@ async fn frontmost_until<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
                 last_protocol_err = Some(e);
                 tokio::time::sleep(pause).await;
             }
+            Err(ictl_ax::AxError::Timeout(_))
+                if rem < ictl_ax::session::REQUEST_TIMEOUT && last_protocol_err.is_some() =>
+            {
+                // The service already replied timely earlier in this retry loop, and this final attempt was truncated
+                // solely by the overall retry budget expiring before a full `REQUEST_TIMEOUT` could elapse.
+                return Err(ictl_ax::AxError::Protocol(last_protocol_err.expect("checked")).into());
+            }
             Err(e) => return Err(e.into()),
         }
     }
@@ -1117,5 +1124,176 @@ mod wedge_tests {
         assert!(!matches!(err, DeviceError::AxUnanswered(_)));
 
         server.abort();
+    }
+
+    /// P2 regression: when `remoteAXService` immediately replies with an empty/null `APP_OBJECT` (error 0) for a stale
+    /// SpringBoard PID (e.g. PID 99 after a respring), `walk_overlay_with_session` must return `Err(AxError::Protocol)`
+    /// immediately (not wait the full 2 s `OVERLAY_BUDGET` and return `Ok(Timeout)`) so `ax_overlays_report_until`
+    /// invalidates the cached SpringBoard PID and refreshes it.
+    #[tokio::test]
+    async fn overlay_empty_app_object_reply_fails_fast_without_waiting_full_budget() {
+        use tokio::io::AsyncWriteExt;
+
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 100u32;
+            while let Ok(f) = ictl_ax::dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let rep = ictl_ax::dtx::reply(&f, Some(plist::Value::Integer(7u64.into())));
+                        let _ = w.write_all(&rep).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        let Some(ictl_ax::Obj::Data(inner)) = f.first_arg() else { continue };
+                        let Ok(req) = ictl_ax::archive::decode(&inner) else { continue };
+                        if req.field("requestType").and_then(ictl_ax::Obj::as_int)
+                            == Some(ictl_ax::session::request::APP_OBJECT as i128)
+                        {
+                            let body = encode_null_response(ictl_ax::session::request::APP_OBJECT);
+                            let msg = ictl_ax::dtx::invocation(
+                                next_id,
+                                "processDataFromRemoteDevice:",
+                                vec![ictl_ax::archive::encode_data(&body)],
+                                false,
+                            );
+                            next_id += 1;
+                            if w.write_all(&msg).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let session = ictl_ax::Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        let mut root_slot = None;
+        let t0 = Instant::now();
+        let err = walk_overlay_with_session(&session, &mut root_slot, 99, OVERLAY_LIMIT, t0 + OVERLAY_BUDGET)
+            .await
+            .unwrap_err();
+        let elapsed = t0.elapsed();
+        assert!(matches!(err, ictl_ax::AxError::Protocol(_)), "expected Protocol error, got {err:?}");
+        assert!(elapsed < Duration::from_millis(300), "empty APP_OBJECT reply stalled overlay lookup for {elapsed:?}");
+        assert!(root_slot.is_none());
+
+        server.abort();
+    }
+
+    /// P2 regression: (1) when earlier `FRONTMOST_APP` retries received timely empty replies and the final attempt
+    /// times out solely because the remaining total budget is shorter than one round-trip (`rem < REQUEST_TIMEOUT`),
+    /// `frontmost_until` must preserve the last `Protocol` error rather than escalating to `AxUnanswered` (which would
+    /// restart `axauditd`); (2) when the service genuinely stops answering for a full `REQUEST_TIMEOUT` while budget
+    /// remains, it still reports `AxUnanswered`.
+    #[tokio::test]
+    async fn frontmost_final_attempt_truncated_by_total_budget_preserves_last_protocol_reply() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        // 1. Each reply takes 89 ms within a 600 ms total budget: attempts 1 & 2 succeed (~578 ms elapsed including
+        //    two 200 ms sleeps), leaving only ~22 ms for attempt 3 so attempt 3 times out on the total deadline.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 100u32;
+            while let Ok(f) = ictl_ax::dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let rep = ictl_ax::dtx::reply(&f, Some(plist::Value::Integer(7u64.into())));
+                        let _ = w.write_all(&rep).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        let Some(ictl_ax::Obj::Data(inner)) = f.first_arg() else { continue };
+                        let Ok(req) = ictl_ax::archive::decode(&inner) else { continue };
+                        if req.field("requestType").and_then(ictl_ax::Obj::as_int)
+                            == Some(ictl_ax::session::request::FRONTMOST_APP as i128)
+                        {
+                            calls_srv.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(89)).await;
+                            let body = encode_null_response(ictl_ax::session::request::FRONTMOST_APP);
+                            let msg = ictl_ax::dtx::invocation(
+                                next_id,
+                                "processDataFromRemoteDevice:",
+                                vec![ictl_ax::archive::encode_data(&body)],
+                                false,
+                            );
+                            next_id += 1;
+                            if w.write_all(&msg).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let session = ictl_ax::Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        let err = frontmost_until(&session, Instant::now() + Duration::from_millis(600)).await.unwrap_err();
+        assert!(
+            calls.load(Ordering::SeqCst) >= 3,
+            "expected attempt 3 to be truncated by budget, got {}",
+            calls.load(Ordering::SeqCst)
+        );
+        assert!(
+            matches!(&err, DeviceError::Idevice(msg) if msg.contains("no frontmost app")),
+            "budget-truncated final retry must preserve last Protocol error, never AxUnanswered: {err:?}"
+        );
+        assert!(!matches!(err, DeviceError::AxUnanswered(_)));
+        server.abort();
+
+        // 2. Real mid-retry hang: attempt 1 replies empty promptly, then attempt 2 has >= REQUEST_TIMEOUT remaining
+        //    and hangs for the full 2 s REQUEST_TIMEOUT -> MUST still report AxUnanswered.
+        let (ours2, theirs2) = tokio::io::duplex(1 << 20);
+        let server2 = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs2);
+            let mut next_id = 100u32;
+            let mut seen = 0usize;
+            while let Ok(f) = ictl_ax::dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let rep = ictl_ax::dtx::reply(&f, Some(plist::Value::Integer(7u64.into())));
+                        let _ = w.write_all(&rep).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        let Some(ictl_ax::Obj::Data(inner)) = f.first_arg() else { continue };
+                        let Ok(req) = ictl_ax::archive::decode(&inner) else { continue };
+                        if req.field("requestType").and_then(ictl_ax::Obj::as_int)
+                            == Some(ictl_ax::session::request::FRONTMOST_APP as i128)
+                        {
+                            seen += 1;
+                            if seen == 1 {
+                                let body = encode_null_response(ictl_ax::session::request::FRONTMOST_APP);
+                                let msg = ictl_ax::dtx::invocation(
+                                    next_id,
+                                    "processDataFromRemoteDevice:",
+                                    vec![ictl_ax::archive::encode_data(&body)],
+                                    false,
+                                );
+                                next_id += 1;
+                                if w.write_all(&msg).await.is_err() {
+                                    return;
+                                }
+                            }
+                            // Attempt 2 intentionally left unanswered.
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let session2 = ictl_ax::Session::connect(ours2, Duration::from_secs(2)).await.unwrap();
+        let err2 = frontmost_until(&session2, Instant::now() + Duration::from_millis(2600)).await.unwrap_err();
+        assert!(
+            matches!(err2, DeviceError::AxUnanswered(_)),
+            "genuine full-timeout hang must report AxUnanswered: {err2:?}"
+        );
+        server2.abort();
     }
 }

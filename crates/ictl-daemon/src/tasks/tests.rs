@@ -1508,6 +1508,82 @@ async fn writer_shutdown_and_drop_share_single_bounded_deadline_under_wedged_dis
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// P1 regression: during clean `shutdown()`, if task 1's initial shutdown retry fails while task 2 is being flushed
+/// and task 1's file recovers write permissions well before the 5 s shutdown deadline, the writer thread must continue
+/// processing backoff retries within the same shutdown deadline so BOTH completed tasks recover as `completed`.
+#[tokio::test]
+async fn clean_shutdown_continues_backoff_retries_and_flushes_recovered_completed_task() {
+    use std::os::unix::fs::PermissionsExt;
+    if crate::protocol::running_as_root() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ictl-tasks-shutdown-retry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ts = Tasks::load(Some(dir.clone()));
+    let writer = ts.writer.as_ref().unwrap().clone();
+
+    let t1 = open(&ts);
+    let id1 = t1.id.clone();
+    let file1 = t1.file.clone().unwrap();
+    ts.flush();
+    // Revoke write permission on task 1, record a step, and finish it while unwritable so it enters retry.
+    std::fs::set_permissions(&file1, std::fs::Permissions::from_mode(0o444)).unwrap();
+    t1.step_done(1, true, 5, "t1-step", None);
+    t1.end(End::Completed, "t1 completed");
+    ts.flush();
+
+    let t2 = open(&ts);
+    let id2 = t2.id.clone();
+    let file2 = t2.file.clone().unwrap();
+    ts.flush();
+    // Revoke write permission on task 2 as well, then finish it so BOTH completed tasks sit in `retry_tasks`.
+    std::fs::set_permissions(&file2, std::fs::Permissions::from_mode(0o444)).unwrap();
+    t2.step_done(1, true, 5, "t2-step", None);
+    t2.end(End::Completed, "t2 completed");
+    ts.flush();
+    assert_eq!(std::fs::read_to_string(&file1).unwrap().lines().count(), 1);
+    assert_eq!(std::fs::read_to_string(&file2).unwrap().lines().count(), 1);
+
+    // Simulate slow disk writes (~120 ms per attempt), restore task 2 immediately, and restore task 1 at ~280 ms
+    // (guaranteed AFTER both initial shutdown attempts have run and task 1's first shutdown retry has failed back into
+    // `retry_tasks`, well within the 5 s shutdown budget).
+    writer.set_test_delay(Duration::from_millis(120));
+    std::fs::set_permissions(&file2, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let attempts_before = writer.write_attempts();
+    let file1_bg = file1.clone();
+    let restorer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(280));
+        std::fs::set_permissions(&file1_bg, std::fs::Permissions::from_mode(0o644)).unwrap();
+    });
+
+    let start = Instant::now();
+    drop(t1);
+    drop(t2);
+    ts.shutdown();
+    drop(ts);
+    restorer.join().unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        writer.write_attempts() >= attempts_before + 3,
+        "expected task 1 to fail its initial shutdown retry and succeed on a subsequent shutdown backoff retry"
+    );
+    assert!(elapsed < Duration::from_secs(2), "clean shutdown should exit promptly once retries drain: {elapsed:?}");
+
+    let reloaded = Tasks::load(Some(dir.clone()));
+    for (label, id) in [("task1", &id1), ("task2", &id2)] {
+        let rec = reloaded.get(id).unwrap_or_else(|| panic!("{label} reloaded"));
+        assert_eq!(rec.info().state, "completed", "{label} must recover as completed after shutdown retry");
+        let sub = rec.subscribe().await;
+        assert!(sub.ended);
+        let seqs: Vec<u64> = sub.events.iter().map(|(s, _)| *s).collect();
+        assert_eq!(seqs, vec![1, 2, 3], "{label} must keep all events in order");
+        assert_eq!(sub.events.last().unwrap().1.event, "done");
+        assert_eq!(sub.events.last().unwrap().1.data["outcome"], "completed");
+    }
+    drop(reloaded);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A caller gone by the time its step would take the user's messages (the answer would never reach it): they stay
 #[tokio::test]
 async fn a_caller_gone_leaves_the_messages() {

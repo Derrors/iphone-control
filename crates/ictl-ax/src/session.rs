@@ -25,7 +25,7 @@ const HOST_API_VERSION: u64 = 7;
 /// The cached-tree client type Xcode uses
 const CLIENT_TYPE: i64 = 2;
 /// One request's answer takes 5–60 ms over USB
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Request types: the cases of `-[AXPTranslator processTranslatorRequest:]`
 pub mod request {
@@ -600,9 +600,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                 None,
                 &[("pid", Param::Int(pid))],
                 budget.min(REQUEST_TIMEOUT),
-                |r| r.error != 0 || tree::object_ref(&r.result).is_some_and(|o| o.pid == pid),
+                // Sessions with a prior timed-out `APP_OBJECT` are already abandoned by `request_matching_within`, so
+                // an untainted session safely accepts explicit empty/error answers while still skipping stray objects
+                // belonging to another PID.
+                |r| r.error != 0 || tree::object_ref(&r.result).is_none_or(|o| o.pid == pid),
             )
             .await?;
+        if r.error != 0 {
+            return Err(AxError::Protocol(format!("no application element for pid {pid} (error {})", r.error)));
+        }
         match tree::object_ref(&r.result) {
             Some(o) if o.pid == pid => Ok(o),
             Some(o) => Err(AxError::Protocol(format!("application element pid mismatch: wanted {pid}, got {}", o.pid))),
@@ -1473,5 +1479,72 @@ mod tests {
         let got = s2.app_object_within(22, Duration::from_secs(1)).await.unwrap();
         assert_eq!(got, ObjectRef { pid: 22, id: 220, is_app: true });
         server2.abort();
+    }
+
+    /// P2 regression: on a clean (untainted) session, an explicit empty/null `APP_OBJECT` reply with `error == 0`
+    /// must return `AxError::Protocol` immediately instead of stalling for the full 2 s `REQUEST_TIMEOUT`.
+    #[tokio::test]
+    async fn empty_app_object_reply_returns_protocol_error_immediately() {
+        use plist::{Dictionary, Uid};
+        let encode_null_app_object = || {
+            let mut cls_resp = Dictionary::new();
+            cls_resp.insert("$classname".into(), Value::String("AXPTranslatorResponse".into()));
+            cls_resp.insert("$classes".into(), Value::Array(vec![Value::String("AXPTranslatorResponse".into())]));
+            let mut resp = Dictionary::new();
+            resp.insert("$class".into(), Value::Uid(Uid::new(2)));
+            resp.insert("associatedRequestType".into(), Value::Integer(request::APP_OBJECT.into()));
+            resp.insert("notification".into(), Value::Integer(0i64.into()));
+            resp.insert("error".into(), Value::Integer(0i64.into()));
+            resp.insert("resultData".into(), Value::Uid(Uid::new(0)));
+            let mut top = Dictionary::new();
+            top.insert("root".into(), Value::Uid(Uid::new(1)));
+            let mut archive = Dictionary::new();
+            archive.insert("$version".into(), Value::Integer(100_000u64.into()));
+            archive.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+            archive.insert("$top".into(), Value::Dictionary(top));
+            archive.insert(
+                "$objects".into(),
+                Value::Array(vec![Value::String("$null".into()), Value::Dictionary(resp), Value::Dictionary(cls_resp)]),
+            );
+            let mut out = Vec::new();
+            Value::Dictionary(archive).to_writer_binary(&mut out).unwrap();
+            out
+        };
+
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 100u32;
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        let body = encode_null_app_object();
+                        let msg = dtx::invocation(
+                            next_id,
+                            "processDataFromRemoteDevice:",
+                            vec![archive::encode_data(&body)],
+                            false,
+                        );
+                        next_id += 1;
+                        if send(&mut w, &msg).await.is_err() {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let s = Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        let t0 = Instant::now();
+        let err = s.app_object_within(99, Duration::from_secs(2)).await.unwrap_err();
+        let elapsed = t0.elapsed();
+        assert!(matches!(err, AxError::Protocol(ref m) if m.contains("99")), "expected Protocol error, got {err:?}");
+        assert!(elapsed < Duration::from_millis(300), "empty APP_OBJECT reply stalled for {elapsed:?}");
+        assert!(!s.is_closed(), "clean protocol error must keep session open");
+        server.abort();
     }
 }

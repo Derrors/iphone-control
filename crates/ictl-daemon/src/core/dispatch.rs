@@ -694,7 +694,7 @@ impl Daemon {
                 let check =
                     BACKGROUND.scope(true, Box::pin(self.dispatch(g, req, view, ctx.watched, &mut may_continue)));
                 tokio::select! {
-                    r = check => r,
+                    r = check => r.with_device(response_device(g)),
                     () = action => gave_way(),
                 }
             }

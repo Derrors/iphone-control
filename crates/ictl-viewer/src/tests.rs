@@ -1916,3 +1916,291 @@ async fn switching_devices_cancels_stale_status_probe_and_never_publishes_old_de
     server.abort();
     let _ = server.await;
 }
+
+/// P2 regression: when cached online snapshots expire via `expire_if_stale()` (e.g. a subscriber joins after a brief
+/// sampling pause > `stale_after` without the sampler hitting `Err`) and sampling then resumes for the EXACT SAME
+/// device in the same `Ready` state, `StateHub` must rebind `(status_udid, status_epoch)` atomically so subsequent
+/// `status` updates recover and appear in both live SSE streams and new-subscriber snapshots.
+#[tokio::test]
+async fn same_device_status_recovers_after_stale_cache_expiration() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::sync::Notify;
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+    let pause_daemon = Arc::new(AtomicBool::new(false));
+    let daemon_paused_hit = Arc::new(Notify::new());
+    let resume_daemon = Arc::new(Notify::new());
+    let status_seq = Arc::new(AtomicUsize::new(0));
+
+    let snap_b = serde_json::to_string(&ictl_protocol::DaemonSnapshot {
+        state: ictl_protocol::DeviceState::Ready,
+        endpoint_id: Some("boot:2".into()),
+        device: Some(ictl_protocol::DeviceInfo {
+            udid: "DEVICE-B".into(),
+            name: "Phone B".into(),
+            product_type: "iPhone17,2".into(),
+            product_version: "27.0".into(),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let pause_srv = pause_daemon.clone();
+    let hit_srv = daemon_paused_hit.clone();
+    let resume_srv = resume_daemon.clone();
+    let status_srv = status_seq.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut peer, _)) = listener.accept().await {
+            let pause = pause_srv.clone();
+            let hit = hit_srv.clone();
+            let resume = resume_srv.clone();
+            let seq = status_srv.clone();
+            let sb = snap_b.clone();
+            tokio::spawn(async move {
+                let mut line = String::new();
+                if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap_or_default();
+                let reply = match req["op"].as_str() {
+                    Some("daemon") => {
+                        if pause.load(Ordering::SeqCst) {
+                            hit.notify_waiters();
+                            resume.notified().await;
+                        }
+                        Response::text(sb)
+                    }
+                    Some("task_list") => Response::text("[]"),
+                    Some("status") => {
+                        let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        Response::Text {
+                            text: "ok".into(),
+                            outcome: None,
+                            data: Some(ictl_protocol::Data::Status(ictl_protocol::StatusData {
+                                wda_ready: true,
+                                native: true,
+                                foreground: Some(format!("com.example.app{n}")),
+                                ..Default::default()
+                            })),
+                            device: None,
+                        }
+                    }
+                    _ => Response::error("unsupported"),
+                };
+                let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
+            });
+        }
+    });
+
+    let ctx = Arc::new(test_ctx(temp.path(), &socket));
+    // `sample_timeout` (2 s) > `stale_after` (200 ms) so holding one daemon RPC past `stale_after` lets a joining
+    // subscriber trigger `expire_if_stale()` WITHOUT the sampler entering the `Err` branch (keeping `prev_device_state`
+    // identical to DEVICE-B when the held RPC resolves).
+    ctx.events.set_timing(Duration::from_millis(50), Duration::from_secs(2), Duration::from_millis(200));
+
+    let (_init1, mut rx1) = ctx.events.subscribe(&ctx);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let ev = rx1.recv().await.unwrap();
+            if ev.event == "status" {
+                let v: Value = serde_json::from_str(&ev.data).unwrap();
+                if v["foreground_id"] == "com.example.app1" {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("initial DEVICE-B status");
+
+    // Pause daemon snapshot replies long enough for a new subscriber to trigger stale-cache expiration.
+    pause_daemon.store(true, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(1), daemon_paused_hit.notified())
+        .await
+        .expect("sampler entered paused daemon snapshot");
+    tokio::time::sleep(Duration::from_millis(260)).await;
+
+    let (init_expired, rx_expired) = ctx.events.subscribe(&ctx);
+    assert_eq!(init_expired.len(), 1, "expired cache must report offline: {init_expired:?}");
+    assert_eq!(init_expired[0].event, "offline");
+    drop(rx_expired);
+
+    // Resume the SAME DEVICE-B snapshot: status must rebind and recover with fresh foreground apps.
+    pause_daemon.store(false, Ordering::SeqCst);
+    resume_daemon.notify_waiters();
+
+    let recovered_fg = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let ev = rx1.recv().await.unwrap();
+            if ev.event == "status" {
+                let v: Value = serde_json::from_str(&ev.data).unwrap();
+                let fg = v["foreground_id"].as_str().unwrap_or_default().to_owned();
+                if fg != "com.example.app1" && !fg.is_empty() {
+                    return fg;
+                }
+            }
+        }
+    })
+    .await
+    .expect("same-device status must recover after stale cache expiration");
+
+    let snap = ctx.events.snapshot();
+    assert!(snap.iter().any(|e| e.event == "info"), "snapshot missing info: {snap:?}");
+    assert!(snap.iter().any(|e| e.event == "daemon"), "snapshot missing daemon: {snap:?}");
+    let cached_status = snap.iter().find(|e| e.event == "status").expect("snapshot must include recovered status");
+    assert_eq!(serde_json::from_str::<Value>(&cached_status.data).unwrap()["foreground_id"], recovered_fg);
+
+    drop(rx1);
+    server.abort();
+    let _ = server.await;
+}
+
+/// P2 regression: the real `GET /api/status` HTTP route must determine the target device first, scope `Request::Status`
+/// to that exact UDID, compute `route` from that same device's iOS version, and reject switched-device results instead
+/// of mixing iOS 17 device A's `foreground_id` with iOS 27 device B's `route: "hid"`.
+#[tokio::test]
+async fn http_status_route_never_mixes_two_devices_across_switch() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+    // Mode 0: stays on iOS 17 device A during snapshot + status, then switches to iOS 27 device B right after status.
+    // Mode 1: switches to iOS 27 device B right after snapshot (before status arrives) -> daemon enforces expect_udid.
+    // Mode 2: daemon already controls B, client sends `X-Ictl-Device: DEVICE-A` -> viewer rejects before status.
+    let mode = Arc::new(AtomicUsize::new(0));
+    let active_b = Arc::new(AtomicBool::new(false));
+
+    let snap_a = serde_json::to_string(&ictl_protocol::DaemonSnapshot {
+        state: ictl_protocol::DeviceState::WdaStarting { last_error: None },
+        device: Some(ictl_protocol::DeviceInfo {
+            udid: "DEVICE-A".into(),
+            name: "iOS 17 Phone".into(),
+            product_type: "iPhone14,2".into(),
+            product_version: "17.5".into(),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    let snap_b = serde_json::to_string(&ictl_protocol::DaemonSnapshot {
+        state: ictl_protocol::DeviceState::Ready,
+        device: Some(ictl_protocol::DeviceInfo {
+            udid: "DEVICE-B".into(),
+            name: "iOS 27 Phone".into(),
+            product_type: "iPhone17,2".into(),
+            product_version: "27.0".into(),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let mode_srv = mode.clone();
+    let b_srv = active_b.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut peer, _)) = listener.accept().await {
+            let mut line = String::new();
+            if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap_or_default();
+            let m = mode_srv.load(Ordering::SeqCst);
+            let reply = match req["op"].as_str() {
+                Some("daemon") => {
+                    let body = if b_srv.load(Ordering::SeqCst) { snap_b.clone() } else { snap_a.clone() };
+                    if m == 1 {
+                        // Switch to iOS 27 device B right after answering the snapshot, before status arrives.
+                        b_srv.store(true, Ordering::SeqCst);
+                    }
+                    Response::text(body)
+                }
+                Some("status") => {
+                    let cur = if b_srv.load(Ordering::SeqCst) { "DEVICE-B" } else { "DEVICE-A" };
+                    let expect = req["expect_udid"].as_str();
+                    assert!(expect.is_some(), "GET /api/status must scope Request::Status with expect_udid");
+                    if expect.is_some_and(|u| !u.eq_ignore_ascii_case(cur)) {
+                        Response::error(format!(
+                            "The controlled device changed (it was {}, now it is {cur})",
+                            expect.unwrap()
+                        ))
+                    } else if cur == "DEVICE-A" {
+                        // Switch to iOS 27 device B right after replying with iOS 17 device A's status.
+                        b_srv.store(true, Ordering::SeqCst);
+                        Response::Text {
+                            text: "ok".into(),
+                            outcome: None,
+                            data: Some(ictl_protocol::Data::Status(ictl_protocol::StatusData {
+                                wda_ready: false,
+                                native: false,
+                                foreground: Some("com.example.appA".into()),
+                                ..Default::default()
+                            })),
+                            device: Some(Box::new(ictl_protocol::ResponseDevice {
+                                udid: "DEVICE-A".into(),
+                                name: "iOS 17 Phone".into(),
+                            })),
+                        }
+                    } else {
+                        Response::Text {
+                            text: "ok".into(),
+                            outcome: None,
+                            data: Some(ictl_protocol::Data::Status(ictl_protocol::StatusData {
+                                wda_ready: false,
+                                native: false,
+                                foreground: Some("com.example.appB".into()),
+                                ..Default::default()
+                            })),
+                            device: Some(Box::new(ictl_protocol::ResponseDevice {
+                                udid: "DEVICE-B".into(),
+                                name: "iOS 27 Phone".into(),
+                            })),
+                        }
+                    }
+                }
+                _ => Response::error("unsupported"),
+            };
+            let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
+        }
+    });
+
+    let ctx = Arc::new(test_ctx(temp.path(), &socket));
+
+    // Case 1: iOS 17 device A returns foreground_id, then daemon switches to iOS 27 device B right after status.
+    // Route must be computed from A ("none"), NEVER mixed with B's iOS 27 ("hid").
+    let raw = exchange(&ctx, "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:8202\r\n\r\n".into()).await;
+    assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
+    let body: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["foreground_id"], "com.example.appA");
+    assert_eq!(body["route"], "none", "iOS 17 device A without WDA must report route=none, never B's hid: {body}");
+
+    // Case 2: daemon switches from A to B between snapshot and status -> expect_udid mismatch discards the result.
+    active_b.store(false, Ordering::SeqCst);
+    mode.store(1, Ordering::SeqCst);
+    let raw2 = exchange(&ctx, "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:8202\r\n\r\n".into()).await;
+    assert!(raw2.starts_with("HTTP/1.1 502"), "device switch mid-request must discard status: {raw2}");
+
+    // Case 3: caller sends `X-Ictl-Device: DEVICE-A` after daemon already switched to B -> rejected immediately.
+    active_b.store(true, Ordering::SeqCst);
+    mode.store(2, Ordering::SeqCst);
+    let raw3 =
+        exchange(&ctx, "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nX-Ictl-Device: DEVICE-A\r\n\r\n".into())
+            .await;
+    assert!(raw3.starts_with("HTTP/1.1 502"), "stale X-Ictl-Device must be rejected: {raw3}");
+
+    // Case 4: caller sends matching `X-Ictl-Device: DEVICE-B` -> succeeds with B's foreground and iOS 27 route="hid".
+    let raw4 =
+        exchange(&ctx, "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nX-Ictl-Device: DEVICE-B\r\n\r\n".into())
+            .await;
+    assert!(raw4.starts_with("HTTP/1.1 200"), "{raw4}");
+    let body4: Value = serde_json::from_str(raw4.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body4["foreground_id"], "com.example.appB");
+    assert_eq!(body4["route"], "hid");
+
+    server.abort();
+    let _ = server.await;
+}

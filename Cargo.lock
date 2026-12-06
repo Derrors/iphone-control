@@ -2328,7 +2328,7 @@ checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 [[package]]
 name = "idevice"
 version = "0.1.68"
-source = "git+https://github.com/Derrors/idevice?tag=v0.1.68-4#f908ecdacf76da68d69b6068feb017e760270b7c"
+source = "git+https://github.com/Derrors/idevice?tag=v0.1.68-5#6b41abfc3692c66c722146a8ba69c92391248c88"
 dependencies = [
  "async-stream",
  "async_zip",
@@ -2586,7 +2586,7 @@ dependencies = [
 [[package]]
 name = "jktcp"
 version = "0.1.8"
-source = "git+https://github.com/Derrors/jktcp?tag=v0.1.8-1#c910d503b0133f05cc5ada497a23621c8243c5d8"
+source = "git+https://github.com/Derrors/jktcp?tag=v0.1.8-2#61c6b99fc9c0235de9ad763c4d0b0cd5ab3f7c93"
 dependencies = [
  "futures",
  "getrandom 0.3.4",

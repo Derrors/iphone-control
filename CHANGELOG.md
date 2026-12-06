@@ -14,7 +14,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - Remote HTTP MCP sessions (`/mcp` and `mcp --url`) now stay alive for up to 6 hours and reconnect automatically if the viewer restarts or a session expires (#274).
 - Remote HTTP MCP sessions (`/mcp` and `mcp --url`) now preserve device-switch protection across viewer restarts and session rebuilds, preventing blind actions if the daemon switched devices meanwhile (#288).
 - Control-page tabs watching an iOS 27+ device recover faster after network lag without interrupting other tabs or restarting the encoder (#287, #294).
-- Control-page H.264 streaming from WebDriverAgent uses less CPU during motion and no longer freezes on the penultimate frame if a final browser acknowledgement is lost (#287, #294).
+- Control-page H.264 streaming from WebDriverAgent uses less CPU during motion (#287, #294).
 - Wi-Fi device discovery on Linux connects faster on dual-stack networks and recovers more reliably after device sleep or address changes, and LAN control pages stay reachable after host DHCP address changes (#272, #275).
 - Updated underlying dependencies (`mdns-sd` 0.22.1, `rmcp` 3.12.1, and routine minor/patch updates) (#278, #279, #280).
 
@@ -26,8 +26,12 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - Corrupt task event logs are now quarantined into `tasks/corrupt/` instead of being silently dropped; the control page SSE stream emits explicit offline events when the daemon disconnects; HEVC RTP packet reordering handles out-of-order frames reliably; and iOS 27+ accessibility tree reads enforce a single end-to-end deadline while daemon event log writes move off the main loop (#277).
 - Control-page HEVC-to-H.264 video (used on Firefox and most Linux Chrome) no longer holds back the final frame after motion stops (#282).
 - A Wi-Fi device dropping out silently can no longer stall the daemon while tearing down the old connection (#282).
-- A stalled local client on the daemon socket can no longer block other clients indefinitely, and an interrupted background WDA re-sign no longer prevents future re-signs (#290).
-- Control-page login sessions now expire server-side after 30 days, and finished or cancelled AI tasks clean up their HTTP MCP sessions and record stopped steps reliably (#296).
+- A stalled local client on the daemon socket can no longer block other clients indefinitely (#290).
+- An interrupted background WebDriverAgent re-sign no longer prevents future re-signs (#290).
+- Control-page H.264 streaming from WebDriverAgent no longer freezes on the penultimate frame if a final browser acknowledgement is lost (#294).
+- Control-page login sessions now expire server-side after 30 days (#296).
+- Finished or cancelled AI tasks now clean up their HTTP MCP sessions promptly (#296).
+- Cancelling an in-flight AI task step now still records the stopped step on the control page instead of leaving it unfinished (#296).
 - Fixed frequent iOS 27+ accessibility timeouts and tunnel stalls over USB and Wi-Fi when the screen stream is closed or right after unlocking (#304).
 - Commands run with an empty `HOME` environment variable no longer resolve data or maintenance paths relative to the current working directory (#306).
 - On iOS 27+, a stalled accessibility connection now rebuilds the tunnel instead of unnecessarily restarting the accessibility service on the phone (#307).

@@ -325,31 +325,29 @@ async def collect(p: Phone):
         check(c, "finding the tab leaves the original tab selected",
               any(t.label == was.label and t.value == "1" for t in now))
 
+        # Cold-start Settings so collect always starts at the top of the root list instead of a leftover subpage or bottom.
+        await p.ok(c, "iphone_terminate_app", {"app": dev.SETTINGS})
         await p.ok(c, "iphone_launch_app", {"app": dev.SETTINGS})
-        for direction in ("down", "up"):
-            before, _ = await p.result("iphone_list_elements", {"limit": 500})
-            res, text = await p.result("iphone_scroll_collect", {"scroll": direction, "until": MISSING, "max_scrolls": 1})
-            after, _ = await p.result("iphone_list_elements", {"limit": 500})
-            data = res.structured_content or {}
-            if not check(c, f"one scroll {direction} stops at the bound or the list end with no match",
-                         not res.is_error and data.get("stop_reason") in ("max_scrolls", "end")
-                         and data.get("scrolls") == 1 and data.get("matched") is None, text.splitlines()[0] if text else ""):
-                return
-            start = before.structured_content or {}
-            end = after.structured_content or {}
-            if not check(c, "both independent viewport reads are complete",
-                         not before.is_error and not after.is_error and start.get("truncated") is False
-                         and end.get("truncated") is False):
-                return
-            first, last = list_rows(start["elements"]), list_rows(end["elements"])
-            collected = list_rows(data["rows"])
-            old, new = (first - last) & collected, (last - first) & collected
-            if first - last and last - first:
-                check(c, "the collection includes rows unique to each independently observed viewport",
-                      bool(old and new), f"{len(old)} first-screen-only, {len(new)} final-screen-only")
-                return
-            # Settings may reopen at the bottom. Try the opposite direction once.
-        check(c, "one collection includes rows unique to each independently observed viewport", False)
+        before, _ = await p.result("iphone_list_elements", {"limit": 500})
+        res, text = await p.result("iphone_scroll_collect", {"scroll": "down", "until": MISSING, "max_scrolls": 1})
+        after, _ = await p.result("iphone_list_elements", {"limit": 500})
+        data = res.structured_content or {}
+        if not check(c, "one scroll down stops at the bound or the list end with no match",
+                     not res.is_error and data.get("stop_reason") in ("max_scrolls", "end")
+                     and data.get("scrolls") == 1 and data.get("matched") is None, text.splitlines()[0] if text else ""):
+            return
+        start = before.structured_content or {}
+        end = after.structured_content or {}
+        if not check(c, "both independent viewport reads are complete",
+                     not before.is_error and not after.is_error and start.get("truncated") is False
+                     and end.get("truncated") is False):
+            return
+        first, last = list_rows(start["elements"]), list_rows(end["elements"])
+        collected = list_rows(data["rows"])
+        old, new = (first - last) & collected, (last - first) & collected
+        check(c, "the collection includes rows unique to each independently observed viewport",
+              bool(first - last and last - first and old and new),
+              f"{len(old)} first-screen-only, {len(new)} final-screen-only")
     finally:
         await p.home(c)
 

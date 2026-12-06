@@ -544,11 +544,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         build_timeout_detail(self.opened_at, &self.last_frame_nanos, op, phase, started, budget, skipped_replies)
     }
 
-    /// The last tree the phone pushed
-    pub fn latest(&self) -> Option<Arc<PushedAt>> {
-        self.pushes.borrow().clone()
-    }
-
     /// Waits up to `timeout` for a tree pushed after `since`, preferring a complete one: an initial tree is
     /// returned only when no complete one follows within `timeout`
     pub async fn wait_push(&self, since: Instant, timeout: Duration) -> Option<Arc<PushedAt>> {

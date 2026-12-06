@@ -120,7 +120,7 @@
   <rect x="160" y="504" width="606" height="86" rx="14" fill="#0d1117" stroke="#22d3ee" stroke-width="1.5"/>
   <text x="174" y="530" style="font-size:14px;font-weight:700;fill:#22d3ee">ictl-device（设备通信与传输层）</text>
   <text x="174" y="553" style="font-size:12px;fill:#9198a1">usbmuxd（列表 + Listen）· Bonjour Wi-Fi 发现（Happy Eyeballs）· Lockdown 固定公钥 TLS</text>
-  <text x="174" y="571" style="font-size:12px;fill:#9198a1">CoreDeviceProxy（idevice v0.1.68-4 + jktcp v0.1.8-1）· HID · DDI · HEVC</text>
+  <text x="174" y="571" style="font-size:12px;fill:#9198a1">CoreDeviceProxy（idevice v0.1.68-6 + jktcp v0.1.8-2）· HID · DDI · HEVC</text>
 
   <rect x="778" y="504" width="402" height="86" rx="14" fill="#2b2111" stroke="#d4a72c" stroke-width="1.5"/>
   <text x="792" y="530" style="font-size:14px;font-weight:700;fill:#f0c869">vendor/（独立于 workspace）</text>

@@ -74,7 +74,7 @@ D3 的原则不变：**不让没认证的东西出现在局域网上**。Wi-Fi �
 3. **作用于所有连接**：lockdown、CoreDeviceProxy 以及其他所有走 lockdown TLS 的服务都经过同一个 `create_client_config`，没有「先查一次、后面裸连」的空档。USB 也一样校验，免得两条路行为不同。
 4. **失败**：不匹配时这次连接失败，状态显示「手机身份校验失败」，Wi-Fi 下停止尝试这台、推送通知，请用户插线确认配对；不自动重新配对。
 
-Cargo 通过 `[patch.crates-io]` 指向维护者 fork [Derrors/idevice](https://github.com/Derrors/idevice) 的 tag `v0.1.68-4` 及 [Derrors/jktcp](https://github.com/Derrors/jktcp) 的 tag `v0.1.8-1`（`Cargo.lock` 锁提交，见 D1）。依赖和主项目的测试均覆盖错误公钥和无效握手签名。
+Cargo 通过 `[patch.crates-io]` 指向维护者 fork [Derrors/idevice](https://github.com/Derrors/idevice) 的 tag `v0.1.68-6` 及 [Derrors/jktcp](https://github.com/Derrors/jktcp) 的 tag `v0.1.8-2`（`Cargo.lock` 锁提交，见 D1）。依赖和主项目的测试均覆盖错误公钥和无效握手签名。
 
 **没合入这个补丁之前，Wi-Fi 控制不放出**（不做成「有风险但可以打开」的开关）：Wi-Fi 上会输入锁屏密码、粘贴文字，冒充的手机能拿到它们。
 

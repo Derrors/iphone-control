@@ -23,6 +23,7 @@
 - 损坏的任务日志现改为隔离移入 `tasks/corrupt/` 而非静默丢弃；守护进程离线时控制台 SSE 流推送明确 `offline` 事件；修复 HEVC RTP 乱序分包重排；iOS 27+ 读树采用统一总预算时限，事件日志写盘移出主循环（#277）。
 - 修复 iOS 27+ 控制台经 HEVC → H.264 转码（Firefox 及多数 Linux Chrome）时未追加 HEVC AUD 导致画面停止变化后最后一帧卡住不刷新的问题，并收敛共用 `ffmpeg` 子进程封装。
 - 为 CoreDevice 隧道关闭（`Tunnel::close`）的适配器关闭增加 3 秒超时上限，避免 Wi-Fi 设备静默掉线时持锁拆隧道长时间卡死守护进程。
+- 升级 `idevice` 至 `v0.1.68-6`，将 `CoreDeviceProxy` 隧道单次写入限制在 8192 字节以内以避免出站 TLS 记录超过 iOS 单次 8192 字节读取缓冲，修复 iOS 27+ 在 HID 媒体流关闭或刚解锁冷启动时（USB 与 Wi-Fi）高频出现 `remoteAXService: attributes` 超时及隧道 15 秒未确认断连的问题。
 
 ## [0.3.8] - 2026-12-05
 

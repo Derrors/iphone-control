@@ -2332,7 +2332,7 @@ checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 [[package]]
 name = "idevice"
 version = "0.1.68"
-source = "git+https://github.com/Derrors/idevice?tag=v0.1.68-5#6b41abfc3692c66c722146a8ba69c92391248c88"
+source = "git+https://github.com/Derrors/idevice?tag=v0.1.68-6#554e959b4071ee74ca90540a9ab3ef2e6eabda78"
 dependencies = [
  "async-stream",
  "async_zip",

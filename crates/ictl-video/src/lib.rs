@@ -27,8 +27,10 @@
 pub mod device;
 mod ffmpeg;
 mod flv;
+pub mod hevc;
 pub mod hub;
 mod mjpeg;
+pub mod process;
 mod sps;
 pub mod transcode;
 #[cfg(target_os = "macos")]

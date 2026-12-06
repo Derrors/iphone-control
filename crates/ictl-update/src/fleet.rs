@@ -974,7 +974,7 @@ fn brew_locked(dir: &Path) -> Option<bool> {
     for e in entries {
         let f = std::fs::File::open(e.ok()?.path()).ok()?;
         // a shared lock taken and let go of with `f` (read-only, never creating lock files)
-        if let Err(err) = ictl_fs::try_flock_nonblocking(&f, false) {
+        if let Err(err) = ictl_fs::FileLock::try_lock_shared_file(f) {
             return if err.kind() == std::io::ErrorKind::WouldBlock { Some(true) } else { None };
         }
     }

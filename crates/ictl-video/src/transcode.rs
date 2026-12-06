@@ -8,20 +8,19 @@
 //! process through [`HevcHub`] / [`serve_subscriber`], while each subscriber keeps its own congestion control
 //! (`Flow` / `Acks`) and drops to the next keyframe when behind without interrupting sibling tabs.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::future::Future;
-use std::path::PathBuf;
-use std::process::Stdio;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use ictl_protocol::{SCREEN_KEYFRAME, ScreenMsg};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::process::{Child, Command};
 use tokio::sync::{Notify, broadcast, mpsc};
 
-use super::flv::{self, Packet};
+use super::ffmpeg::FlvProcess;
+use super::flv::Packet;
 use super::{AbortOnDrop, Acks, Encoders, Flow, QUEUE, STREAM_IDLE, config_message, message, send_video};
 
 /// The phone's frames waiting for ffmpeg; more and it can't keep up (a slow software encoder): start over from a
@@ -78,81 +77,41 @@ impl Slots {
     }
 }
 
+/// Spawns the stdin writer task for raw Annex-B HEVC frames, appending [`super::hevc::AUD`] after every
+/// frame so `ffmpeg`'s raw HEVC parser flushes the final frame immediately when the screen stops changing.
+fn spawn_hevc_writer<W: AsyncWrite + Unpin + Send + 'static>(
+    mut stdin: W,
+) -> (mpsc::Sender<Vec<u8>>, tokio::task::JoinHandle<()>) {
+    let (input, mut rx) = mpsc::channel::<Vec<u8>>(INPUT_QUEUE);
+    let writer = tokio::spawn(async move {
+        while let Some(f) = rx.recv().await {
+            if super::hevc::write_frame(&mut stdin, &f).await.is_err() {
+                return;
+            }
+        }
+    });
+    (input, writer)
+}
+
 /// One ffmpeg process: HEVC in, H.264 in FLV out
 struct Transcoder {
     input: mpsc::Sender<Vec<u8>>,
-    out: mpsc::Receiver<Result<Packet, String>>,
-    errors: Arc<Mutex<VecDeque<String>>>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
-    _child: Child,
-}
-
-impl Drop for Transcoder {
-    fn drop(&mut self) {
-        for t in &self.tasks {
-            t.abort();
-        }
-    }
+    flv: FlvProcess,
 }
 
 impl Transcoder {
-    fn spawn(ffmpeg: &PathBuf, args: &[String]) -> Result<Self, String> {
-        let mut child = Command::new(ffmpeg)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| ictl_l10n::trf!("启动 ffmpeg 失败:{e}", "Starting ffmpeg failed: {e}"))?;
-        let (Some(mut stdin), Some(mut stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
-            return Err("ffmpeg pipes".into());
-        };
-        let (input, mut rx) = mpsc::channel::<Vec<u8>>(INPUT_QUEUE);
-        let writer = tokio::spawn(async move {
-            while let Some(f) = rx.recv().await {
-                if stdin.write_all(&f).await.is_err() || stdin.flush().await.is_err() {
-                    return;
-                }
-            }
-        });
-        let (tx, out) = mpsc::channel(16);
-        let reader = tokio::spawn(async move {
-            let mut p = flv::Parser::default();
-            let mut buf = vec![0; 256 * 1024];
-            loop {
-                let n = match stdout.read(&mut buf).await {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => n,
-                };
-                p.push(&buf[..n]);
-                loop {
-                    match p.next() {
-                        Ok(Some(pk)) => {
-                            if tx.send(Ok(pk)).await.is_err() {
-                                return;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(e) => {
-                            let _ = tx.send(Err(e)).await;
-                            return;
-                        }
-                    }
-                }
-            }
-        });
-        let errors = Arc::new(Mutex::new(VecDeque::new()));
-        let logger = tokio::spawn(super::ffmpeg::drain_stderr(stderr, "ffmpeg (HEVC)", errors.clone(), 4));
-        Ok(Self { input, out, errors, tasks: vec![writer, reader, logger], _child: child })
+    fn spawn(ffmpeg: &Path, args: &[String]) -> Result<Self, String> {
+        let (flv, input) = FlvProcess::spawn(ffmpeg, args, "ffmpeg (HEVC)", 4, spawn_hevc_writer)?;
+        Ok(Self { input, flv })
+    }
+
+    async fn next(&mut self) -> Option<Result<Packet, String>> {
+        self.flv.next().await
     }
 
     /// Why it ended
     fn error(&self) -> String {
-        let q = self.errors.lock().unwrap_or_else(|p| p.into_inner());
-        if q.is_empty() { "ffmpeg ended".into() } else { q.iter().cloned().collect::<Vec<_>>().join("; ") }
+        self.flv.error("ffmpeg ended")
     }
 }
 
@@ -164,7 +123,7 @@ async fn ask<W: AsyncWrite + Unpin>(w: &mut W, asked: &mut Option<Instant>) -> b
 
 async fn next_packet(t: &mut Option<Transcoder>) -> Option<Result<Packet, String>> {
     match t {
-        Some(t) => t.out.recv().await,
+        Some(t) => t.next().await,
         None => std::future::pending().await,
     }
 }
@@ -912,5 +871,165 @@ mod tests {
         shared.alive.store(false, Ordering::Release);
         let _ = tx.send((seq + 1, HubEvent::Ended));
         tokio::time::timeout(Duration::from_secs(2), serve_task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn hevc_transcoder_writer_appends_aud_without_closing_stdin() {
+        let (mut pipe_r, pipe_w) = tokio::io::duplex(4096);
+        let (tx, writer) = spawn_hevc_writer(pipe_w);
+
+        let frames = [
+            vec![0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0x11],
+            vec![0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0x22, 0x33],
+            vec![0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0x44],
+        ];
+        for f in &frames {
+            tx.send(f.clone()).await.unwrap();
+        }
+
+        // Keep `tx` open (stdin not closed): every frame must be flushed immediately followed by HEVC AUD.
+        let mut expected = Vec::new();
+        for f in &frames {
+            expected.extend_from_slice(f);
+            expected.extend_from_slice(&super::super::hevc::AUD);
+        }
+        let mut got = vec![0u8; expected.len()];
+        tokio::time::timeout(Duration::from_secs(2), pipe_r.read_exact(&mut got))
+            .await
+            .expect("frames + AUD must flush without closing stdin")
+            .unwrap();
+        assert_eq!(got, expected);
+
+        drop(tx);
+        writer.await.unwrap();
+    }
+
+    /// Splits a raw Annex-B HEVC stream (without AUDs) into per-frame access units: parameter sets
+    /// stay attached to the following VCL NAL unit, and each VCL NAL terminates an access unit.
+    fn split_hevc_access_units(stream: &[u8]) -> Vec<Vec<u8>> {
+        let mut starts = Vec::new();
+        let mut i = 0;
+        while i + 3 <= stream.len() {
+            if i + 4 <= stream.len() && stream[i..i + 4] == [0, 0, 0, 1] {
+                starts.push((i, 4usize));
+                i += 4;
+            } else if stream[i..i + 3] == [0, 0, 1] {
+                starts.push((i, 3usize));
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        let mut aus = Vec::new();
+        let mut cur = Vec::new();
+        let mut has_vcl = false;
+        for idx in 0..starts.len() {
+            let (pos, sc_len) = starts[idx];
+            let end = starts.get(idx + 1).map_or(stream.len(), |&(next, _)| next);
+            let Some(&hdr) = stream.get(pos + sc_len) else { continue };
+            let nal_type = (hdr >> 1) & 0x3f;
+            let is_vcl = nal_type < 32;
+            // Suffix SEI (40), EOS (36), EOB (37), and filler (38) stay attached to the preceding picture.
+            let is_trailing = matches!(nal_type, 36..=38 | 40);
+            if has_vcl && !is_trailing {
+                aus.push(std::mem::take(&mut cur));
+                has_vcl = false;
+            }
+            cur.extend_from_slice(&stream[pos..end]);
+            if is_vcl {
+                has_vcl = true;
+            }
+        }
+        if !cur.is_empty() {
+            aus.push(cur);
+        }
+        aus
+    }
+
+    #[tokio::test]
+    async fn hevc_transcoder_flushes_last_frame_without_closing_stdin() {
+        let ffmpeg = Path::new("ffmpeg");
+        let Ok(ver_out) = tokio::process::Command::new(ffmpeg)
+            .arg("-version")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .await
+        else {
+            eprintln!("no ffmpeg here, skipped");
+            return;
+        };
+        if !ver_out.status.success() {
+            eprintln!("ffmpeg unavailable, skipped");
+            return;
+        }
+        let version_line = String::from_utf8_lossy(&ver_out.stdout).lines().next().unwrap_or_default().to_owned();
+        let old = super::super::ffmpeg::is_old(&version_line);
+
+        // Synthesize 3 Annex-B HEVC frames with AUD disabled (`aud=0`) to mirror the phone's raw stream.
+        let hevc_out = tokio::process::Command::new(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=64x64:rate=30",
+                "-frames:v",
+                "3",
+                "-c:v",
+                "libx265",
+                "-x265-params",
+                "keyint=30:bframes=0:aud=0:log-level=none",
+                "-f",
+                "hevc",
+                "pipe:1",
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await;
+        let Ok(hevc_out) = hevc_out else {
+            eprintln!("failed to run ffmpeg for HEVC fixture, skipped");
+            return;
+        };
+        if !hevc_out.status.success() || hevc_out.stdout.is_empty() {
+            eprintln!("ffmpeg libx265 unavailable, skipped");
+            return;
+        }
+        let aus = split_hevc_access_units(&hevc_out.stdout);
+        if aus.len() != 3 {
+            eprintln!("unexpected HEVC access unit count ({}), skipped", aus.len());
+            return;
+        }
+
+        let args = super::super::ffmpeg::hevc_args_with(&super::super::ffmpeg::Kind::X264, None, 26, old, false, false)
+            .expect("x264 supports HEVC transcoding");
+        let mut transcoder = Transcoder::spawn(ffmpeg, &args).unwrap();
+        for au in aus {
+            transcoder.input.send(au).await.unwrap();
+        }
+
+        // Deliberately keep `transcoder.input` open (do NOT close stdin): all 3 frames, including the final
+        // one, must come out of ffmpeg without waiting for a 4th frame or EOF.
+        let mut got_config = false;
+        let mut got_frames = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while got_frames < 3 {
+            match tokio::time::timeout_at(deadline, transcoder.next()).await {
+                Ok(Some(Ok(Packet::Config(_)))) => got_config = true,
+                Ok(Some(Ok(Packet::Frame { .. }))) => got_frames += 1,
+                Ok(other) => {
+                    panic!("transcoder ended early after {got_frames} frames: {other:?} ({})", transcoder.error())
+                }
+                Err(_) => panic!(
+                    "timed out after {got_frames}/3 frames with stdin still open (missing HEVC AUD?): {}",
+                    transcoder.error()
+                ),
+            }
+        }
+        assert!(got_config, "expected decoder config before frames");
+        // Hold `transcoder` alive until assertions complete so stdin stays open throughout.
+        drop(transcoder);
     }
 }

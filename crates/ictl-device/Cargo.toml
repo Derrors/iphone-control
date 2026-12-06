@@ -25,7 +25,6 @@ tracing.workspace = true
 plist.workspace = true
 uuid.workspace = true
 reqwest.workspace = true
-serde.workspace = true
 mdns-sd.workspace = true
 libc.workspace = true
 

@@ -25,10 +25,10 @@ features:
     details: System AX, HID & CoreDevice — no app or Apple ID. iOS 17–26 uses auto-resigning WDA.
   - icon: 📶
     title: USB & Wi-Fi control
-    details: Enable once over USB, then unplug. Linux discovers Wi-Fi phones without usbmuxd.
+    details: Enable once over USB, then unplug. Linux discovers Wi-Fi phones itself, without needing network-capable usbmuxd.
   - icon: 🤖
     title: Built for AI agents
-    details: 18 MCP tools (+ 6 dev) with batching, scroll-collect and post-action screen readback.
+    details: 18 MCP tools (+ 6 dev) with 20-step batching, scroll-collect and post-action screen readback.
   - icon: 📱
     title: Multi-device & parallel
     details: Switch USB/Wi-Fi devices on the fly, or run isolated instances for parallel agents.
@@ -37,11 +37,11 @@ features:
     details: Pause, take over or steer tasks mid-run. Payments, deletes and sends wait for your OK.
   - icon: 🔁
     title: Unattended & resilient
-    details: Recovers from replugs and reboots in the background, with doctor and Bark/Telegram alerts.
+    details: Recovers from replugs, Wi-Fi drops and reboots in the background, with doctor and Bark/Telegram alerts.
   - icon: 🖥️
-    title: Optional 60 fps viewer
-    details: Watch native live video, tap in the browser and expose HTTPS / HTTP MCP with tokens.
+    title: Optional 60 fps viewer & remote
+    details: Watch native live video, tap or run AI tasks in the browser, and expose HTTPS / HTTP MCP with login tokens.
   - icon: 📦
     title: Single Rust binary
-    details: Prebuilt for Linux and macOS via signed script, Homebrew or .deb, with Agent Skill.
+    details: Prebuilt for Linux and macOS via signed script, Homebrew or .deb, with guided setup and Agent Skill.
 ---

@@ -4,7 +4,7 @@ description: "iphone-control 命令行完整参考：setup、daemon、service、
 
 # 命令行
 
-所有命令都是 `iphone-control <命令>`。`--help` 看帮助，`--version` 看版本。
+所有命令都是 `iphone-control <命令>`。`--help` 看帮助，`--version` 看版本。输出文字默认跟随系统语言（`zh*` 为简体中文，其余为英文）；设 `IPHONE_CONTROL_LANG=zh` 或 `en` 可覆盖（首次运行引导也会询问）。
 
 不带命令只运行 `iphone-control`：第一次是[首次运行引导](./getting-started#first-run)，设置好以后显示状态（守护进程没在运行时先启动它）。
 
@@ -50,7 +50,7 @@ Zsh 在 `~/.zshrc` 的 `compinit` 之前添加 `fpath=(~/.zsh/completions $fpath
 
 ## 主机软件更新
 
-运行 `iphone-control update` 检查发布者的最新稳定版。已是最新时，命令会显示结果并退出。有新版时，它先说明要做什么（从哪个版本升到哪个版本、会不会重启后台服务），问你是否继续，再按当前程序的安装方式升级。脚本里或没有终端时加 `--yes`，不询问直接升级。
+运行 `iphone-control update` 检查发布者的最新稳定版。已是最新时，命令会显示结果并退出。有新版时，它先说明要做什么（从哪个版本升到哪个版本、会不会重启后台服务），问你是否继续，再按当前程序的安装方式升级。脚本里或没有终端时加 `-y` / `--yes`，不询问直接升级。
 
 | 安装方式 | 运行 `iphone-control update` 后 |
 | --- | --- |
@@ -93,7 +93,7 @@ Viewer 要用令牌登录（见下面的 `viewer`）。持有令牌的人（只�
 |---|---|
 | `setup` | 把引导完整走一遍：语言、代理、后台服务、配对、开发者模式、Apple ID、签名安装 WDA、自动解锁、通知、注册 MCP。做过的步骤跳过；iOS 27 及以上（原生控制）跳过 Apple ID 和签名安装 WDA。手机部分只作用于正在控制的那台 |
 | `setup --reconfigure` | 重新设置其中一项，从菜单里选：全部重新走一遍、语言、代理、后台服务、Apple ID（重新登录并重签 WDA）、手机（配对、开发者模式、安装 WDA）、自动解锁密码、通知、注册 MCP（Claude Code、Codex） |
-| `login [邮箱]` | 登录 Apple ID（只有用 WDA 的设备需要）。密码和验证码只在这里输入；不给邮箱就交互输入 |
+| `login [邮箱]` | 登录 Apple ID（只有用 WDA 的设备需要）。密码和验证码只在这里输入；不给邮箱就交互输入。另提供不登录的维护选项：`--reprovision-anisette`（丢弃旧的 anisette 状态并按当前配置的地址重新生成）与 `--confirm-anisette-origin`（确知现有状态由当前配置地址生成时补记来源；多实例下见[多实例](./instances)） |
 | `sign` | 立即签名并安装 WDA（只有用 WDA 的设备需要），同 `resign --force`。会把设备注册到 Apple ID |
 | `resign [--force]` | 描述文件剩余不到 `RESIGN_MIN_DAYS` 天才重签；`--force` 立即重签。不带 `--force` 时不会替没装过 WDA 的设备注册 |
 
@@ -122,7 +122,7 @@ Viewer 要用令牌登录（见下面的 `viewer`）。持有令牌的人（只�
 | `wifi on [UDID]` | 首次启用时用 USB 接好已配对、已开开发者模式的设备（iOS 17 及以上）。授权保存在本实例，以后可直接通过 Wi-Fi 连接 |
 | `wifi off [UDID]` | 撤销此设备的无线授权。离线时可用 UDID 指定 |
 | `select <UDID\|设备名\|auto>` | 改为控制另一台，重启后还记得；`auto` 改回自动选（有命名实例时不能用） |
-| `instance add <名字> --device <UDID>` | 添加命名实例，见[多实例](./instances)；`--port`、`--force`、`--yes`、`--resume` |
+| `instance add <名字> --device <UDID>` | 添加命名实例，见[多实例](./instances)；`--port`、`--force`、`-y` / `--yes`、`--resume` |
 | `instance list` | 列出实例 |
 | `instance remove <名字> [--purge]` | 停掉并移除命名实例 |
 
@@ -163,7 +163,7 @@ Linux 上守护进程自己在局域网里找打开了 Wi-Fi 控制的手机并�
 
 ## 使用说明
 
-- **要守护进程在运行的：** `setup` 的手机部分、`status`、`doctor`、`sign`、`resign`、`devices`、`select`、`unlock-reset`、`wda-bridge`、`viewer`、`task`，以及 MCP 工具调用。
+- **要守护进程在运行的：** `setup` 的手机部分、`status`、`doctor`、`sign`、`resign`、`devices`、`wifi`、`select`、`unlock-reset`、`wda-bridge`、`viewer`、`task`，以及 MCP 工具调用。
 - **要在终端里交互运行的：** 不带命令的 `iphone-control`（首次运行时）、`setup`、`login`、`passcode set`。
 - **设置：** 除 `completions` 外，每个命令启动时都会读 `~/.config/iphone-control/env`，环境里已经有的变量优先，见[配置](./configuration#settings-file)。
 
@@ -181,5 +181,5 @@ Linux 上守护进程自己在局域网里找打开了 Wi-Fi 控制的手机并�
 
 - **编码器探测顺序（H.264）：** `viewer` 启动时在后台按序自动探测并在终端打印当前编码器：NVIDIA 用 NVENC；AMD / Intel 用 VAAPI（JPEG 与 HEVC 均优先交显卡解码）；Intel 另支持 QSV；ARM 板支持 V4L2；macOS 直调原生 VideoToolbox（硬件解 JPEG，装了 ffmpeg 时作备用）；均不可用时退回 x264。探测结果按 ffmpeg 版本与显卡驱动缓存到数据目录的 `video-encoder.json`，后续重启秒级复用（`v0.3.8` 之后合入主分支，将在下一发行版提供）；冷启动探测完成前打开页面会先等待或临时展示 MJPEG，就绪后自动升回 H.264。Linux 用显卡硬编须将用户加入 `render` 组，`doctor` 会检查。
 - **链路慢时不滞后：** 页面每 100 毫秒上报已读字节，链路跟不上时自动降帧而非堆积缓冲（例如 200 KB/s 链路在滚动停下约 0.6 秒内追平）。
-- **查看当前编码与说明：** 画面下方实时标注，如 `实时画面 · 原生 · HEVC iPhone 312 KB/s` 或 `实时画面 · WDA · H.264 VAAPI 254 KB/s`。使用手机原生 HEVC 时，看画面期间手机不自动锁屏、灵动岛显示「正在被查看」，关掉页面后默认 120 秒自动恢复（可通过 `IPHONE_CONTROL_HID_IDLE_SECS` 调整）。
+- **查看当前编码与说明：** 画面下方实时标注，如 `实时画面 · 原生 · HEVC iPhone 312 KB/s` 或 `实时画面 · WDA · H.264 VAAPI 254 KB/s`。使用手机原生 HEVC 时，看画面期间手机不自动锁屏、灵动岛显示「正在被查看」，关掉页面后默认 120 秒自动恢复（可通过 `IPHONE_CONTROL_HID_IDLE_SECS` 调整）。屏幕旋转约 1～2 秒内同步更新。
 - **配置项：** `IPHONE_CONTROL_VIEWER_CODEC`（`auto` / `device` / `mjpeg` 或具体编码器）、`IPHONE_CONTROL_VIEWER_QP`、`ICTL_FFMPEG`，见[配置](./configuration)。Linux 推荐安装 ffmpeg：`sudo apt install ffmpeg`（deb 包已推荐）；macOS 无需安装。

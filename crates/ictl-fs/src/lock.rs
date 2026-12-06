@@ -22,13 +22,8 @@ impl FileLock {
     /// Returns [`io::ErrorKind::WouldBlock`] if another open file description holds a conflicting lock.
     pub fn try_lock_exclusive(path: &Path) -> io::Result<Self> {
         let file = open_lock_file(path, 0o600)?;
-        Self::try_lock_exclusive_file(file)
-    }
-
-    /// Opens `path` (`0o600`, `O_NOFOLLOW`, creating it if missing) and blocks until a shared lock is acquired.
-    pub fn lock_shared(path: &Path) -> io::Result<Self> {
-        let file = open_lock_file(path, 0o600)?;
-        Self::lock_shared_file(file)
+        try_flock_nonblocking(&file, true)?;
+        Ok(Self(file))
     }
 
     /// Opens `path` (`0o600`, `O_NOFOLLOW`, creating it if missing) and acquires a shared lock without blocking.
@@ -43,27 +38,10 @@ impl FileLock {
         Ok(Self(file))
     }
 
-    /// Acquires an exclusive lock on an already-opened [`File`] without blocking.
-    pub fn try_lock_exclusive_file(file: File) -> io::Result<Self> {
-        try_flock_nonblocking(&file, true)?;
-        Ok(Self(file))
-    }
-
-    /// Blocks until a shared lock is acquired on an already-opened [`File`].
-    pub fn lock_shared_file(file: File) -> io::Result<Self> {
-        flock_loop(file.as_raw_fd(), libc::LOCK_SH)?;
-        Ok(Self(file))
-    }
-
     /// Acquires a shared lock on an already-opened [`File`] without blocking.
     pub fn try_lock_shared_file(file: File) -> io::Result<Self> {
         try_flock_nonblocking(&file, false)?;
         Ok(Self(file))
-    }
-
-    /// Borrows the underlying [`File`].
-    pub fn file(&self) -> &File {
-        &self.0
     }
 
     /// Unwraps the underlying [`File`] while keeping the kernel lock held for as long as that [`File`] lives.

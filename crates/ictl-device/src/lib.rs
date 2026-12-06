@@ -379,11 +379,6 @@ impl Device {
         self.provider.mux.device_id
     }
 
-    /// 是不是 `dev` 这一次连接：UDID 和 usbmuxd 编号都要相同
-    pub fn is_connection(&self, dev: &UsbDevice) -> bool {
-        self.link == Link::Usb && self.udid.eq_ignore_ascii_case(&dev.udid) && self.device_id() == dev.device_id
-    }
-
     pub fn is_endpoint(&self, dev: &Endpoint) -> bool {
         let network_address = match self.provider.mux.connection_type {
             Connection::Network(address) => Some(address),
@@ -1209,13 +1204,35 @@ impl Tunnel {
         .await
     }
 
-    /// 关掉隧道：先停 HID 的屏幕媒体流
+    /// 关掉隧道：先停 HID 的屏幕媒体流与无障碍会话，再在时限内关闭隧道适配器（超时直接丢弃句柄，
+    /// 避免 Wi-Fi 静默掉线且内核发送缓冲写满时卡死持锁调用方）
     pub async fn close(mut self) -> bool {
         let stopped = self.close_hid().await;
         self.close_ax().await;
-        let _ = self.adapter.close().await;
+        if !close_adapter_bounded(self.adapter.close(), ADAPTER_CLOSE_TIMEOUT).await {
+            tracing::warn!(
+                "tunnel adapter close timed out after {}s; dropping handle",
+                ADAPTER_CLOSE_TIMEOUT.as_secs()
+            );
+        }
         stopped
     }
+}
+
+/// Upper bound on waiting for the userspace TCP/TUN adapter (`jktcp`) to flush and shut down on teardown.
+/// When a wireless device disappears without sending RST and the peer socket send buffer is full, `adapter.close()`
+/// can block indefinitely in `flush_outbox`; capping it prevents callers holding the daemon device lock from wedging.
+/// Note: on timeout, dropping the handle unblocks the caller immediately, but the `jktcp` driver task can remain
+/// parked in `flush_outbox` (`self.peer.write(...).await`) holding its socket fd until the write errors out; the
+/// root fix is bounding `flush_outbox` in `Derrors/jktcp` (tracked in Track F3).
+const ADAPTER_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Awaits `close` for at most `limit`, returning `true` if it finished in time and `false` on timeout.
+async fn close_adapter_bounded<F, T>(close: F, limit: Duration) -> bool
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::time::timeout(limit, close).await.is_ok()
 }
 
 /// [`Tunnel::process_starts`] from `runningProcesses`' reply: an array of dictionaries with `pid` and `startDate`
@@ -1375,14 +1392,20 @@ mod tests {
     #[test]
     fn same_udid_new_mux_id_is_new_connection() {
         let first = UsbDevice { udid: "00008130-0019295E012B803A".into(), device_id: 2 };
+        let ep = |udid: &str, device_id: u32| Endpoint {
+            udid: udid.into(),
+            device_id,
+            link: Link::Usb,
+            network_address: None,
+        };
         let d = Device::from_usb(&first);
         assert_eq!(d.device_id(), 2);
         assert!(d.same_session(&d.clone()));
         assert!(!d.same_session(&Device::from_usb(&first)), "separate sessions may reuse the same mux ID");
-        assert!(d.is_connection(&first));
+        assert!(d.is_endpoint(&ep(&first.udid, first.device_id)));
         // 拔插后 usbmuxd 重新编号：UDID 相同也要当成新连接
-        assert!(!d.is_connection(&UsbDevice { device_id: 3, ..first.clone() }));
-        assert!(!d.is_connection(&UsbDevice { udid: "other".into(), ..first }));
+        assert!(!d.is_endpoint(&ep(&first.udid, 3)));
+        assert!(!d.is_endpoint(&ep("other", first.device_id)));
     }
 
     #[test]
@@ -1478,5 +1501,15 @@ mod tests {
         let unexpected = IdeviceError::UnexpectedResponse("bad".into());
         assert!(!is_app_service_device_error(&unexpected));
         assert!(!is_app_service_transport_error(&unexpected));
+    }
+
+    #[tokio::test]
+    async fn close_adapter_bounded_returns_on_completion_and_timeout() {
+        assert!(close_adapter_bounded(async { Ok::<(), std::io::Error>(()) }, Duration::from_secs(1)).await);
+
+        let started = std::time::Instant::now();
+        let completed = close_adapter_bounded(std::future::pending::<()>(), Duration::from_millis(40)).await;
+        assert!(!completed, "stalled adapter close must time out instead of blocking forever");
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

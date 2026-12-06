@@ -22,11 +22,13 @@ pub mod attr {
     pub const VISIBLE: i128 = 32;
     pub const LABEL: i128 = 33;
     pub const PLACEHOLDER: i128 = 42;
+    /// Reverse-engineered `remoteAXService` protocol index: accessibility role (kept intentionally as protocol documentation)
     pub const ROLE: i128 = 45;
     pub const VALUE: i128 = 53;
     /// XCUIElementType
     pub const AUTOMATION_TYPE: i128 = 61;
     pub const IS_REMOTE: i128 = 66;
+    /// Reverse-engineered `remoteAXService` protocol index: remote host PID (kept intentionally as protocol documentation)
     pub const REMOTE_PID: i128 = 69;
     pub const TRAITS: i128 = 77;
 
@@ -69,6 +71,7 @@ pub mod trait_bit {
     pub const STATIC_TEXT: u64 = 1 << 6;
     pub const SEARCH_FIELD: u64 = 1 << 10;
     pub const ADJUSTABLE: u64 = 1 << 12;
+    /// Reverse-engineered `remoteAXService` protocol index: header trait bit (kept intentionally as protocol documentation)
     pub const HEADER: u64 = 1 << 16;
     pub const TEXT_FIELD: u64 = 1 << 18;
     /// SpringBoard's status bar items

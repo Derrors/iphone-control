@@ -125,7 +125,6 @@ mod tests {
         let d = Device::from_endpoint(&usb);
         assert!(d.is_endpoint(&usb));
         assert!(!d.is_endpoint(&wifi));
-        assert!(d.is_connection(&UsbDevice { udid: "paired".into(), device_id: 4 }));
     }
 
     #[tokio::test]

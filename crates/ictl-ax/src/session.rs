@@ -31,6 +31,7 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 pub mod request {
     /// An application's element by process (parameter `pid`)
     pub const APP_OBJECT: i64 = 1;
+    /// Reverse-engineered `remoteAXService` protocol index: single-attribute request (kept intentionally as protocol documentation)
     pub const ATTRIBUTE: i64 = 2;
     pub const FRONTMOST_APP: i64 = 4;
     /// Several attributes (parameter `attributes`)
@@ -94,8 +95,6 @@ pub struct Session<S> {
     writer: Arc<tokio::sync::Mutex<WriteHalf<S>>>,
     waiter: Waiter,
     pushes: watch::Receiver<Option<Arc<PushedAt>>>,
-    /// When the phone last said the screen is changing (a notification before the next tree)
-    changes: watch::Receiver<Option<Instant>>,
     closed: watch::Receiver<bool>,
     /// A request stopped halfway (cancelled, or its write failed): what is on the stream is no longer known (half a
     /// message written, an answer still to come for nobody), so the session counts as closed and is opened again
@@ -247,14 +246,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         let writer = Arc::new(tokio::sync::Mutex::new(writer));
         let waiter: Waiter = Arc::default();
         let (push_tx, pushes) = watch::channel(None);
-        let (change_tx, changes) = watch::channel(None);
         let (closed_tx, closed) = watch::channel(false);
-        let reader = tokio::spawn(read_loop(reader, writer.clone(), waiter.clone(), push_tx, change_tx, closed_tx));
+        let reader = tokio::spawn(read_loop(reader, writer.clone(), waiter.clone(), push_tx, closed_tx));
         Ok(Self {
             writer,
             waiter,
             pushes,
-            changes,
             closed,
             abandoned: AtomicBool::new(false),
             stale_request_types: Mutex::default(),
@@ -270,7 +267,6 @@ async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
     writer: Arc<tokio::sync::Mutex<WriteHalf<S>>>,
     waiter: Waiter,
     pushes: watch::Sender<Option<Arc<PushedAt>>>,
-    changes: watch::Sender<Option<Instant>>,
     closed: watch::Sender<bool>,
 ) {
     loop {
@@ -312,7 +308,6 @@ async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
             continue;
         }
         if r.notification != 0 || r.request_type == request::TREE_DUMP {
-            changes.send_replace(Some(Instant::now()));
             continue;
         }
         if let Some(w) = waiter.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
@@ -362,11 +357,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
     /// The last tree the phone pushed
     pub fn latest(&self) -> Option<Arc<PushedAt>> {
         self.pushes.borrow().clone()
-    }
-
-    /// When the phone last said the screen is changing
-    pub fn last_change(&self) -> Option<Instant> {
-        *self.changes.borrow()
     }
 
     /// Waits up to `timeout` for a tree pushed after `since`, preferring a complete one: an initial tree is
@@ -490,90 +480,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             return Err(AxError::Protocol(format!("request type {request_type} failed: error {}", r.error)));
         }
         Ok(r)
-    }
-
-    /// The attributes [`attr::WALK`] of several elements, asked for at once: by element, those answered (an element
-    /// that failed, or gone meanwhile, is left out)
-    pub async fn attributes_of(&self, objects: &[ObjectRef]) -> Result<HashMap<ObjectRef, Obj>> {
-        self.attributes_of_attrs(objects, &attr::WALK).await
-    }
-
-    async fn attributes_of_attrs(&self, objects: &[ObjectRef], walk_attrs: &[i64]) -> Result<HashMap<ObjectRef, Obj>> {
-        if self.is_closed() {
-            return Err(AxError::Closed);
-        }
-        let mut out = HashMap::new();
-        if objects.is_empty() {
-            return Ok(out);
-        }
-        let _one = self.requests.lock().await;
-        if self.is_closed() {
-            return Err(AxError::Closed);
-        }
-        if self.stale_request_types.lock().unwrap_or_else(|p| p.into_inner()).contains(&request::ATTRIBUTES) {
-            self.abandon();
-            return Err(AxError::Closed);
-        }
-        let (mut rx, flight) = self.start()?;
-        let mut closed = self.closed.clone();
-        let r = async {
-            let params = [("attributes", Param::Ints(walk_attrs.to_vec()))];
-            let mut pending: PendingMap<()> = PendingMap::new();
-            let mut buf = Vec::with_capacity(objects.len() * 384);
-            for &o in objects {
-                if pending.contains(o) {
-                    continue;
-                }
-                let req = archive::encode_request(request::ATTRIBUTES, 0, Some(o), &params, CLIENT_TYPE);
-                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                buf.extend_from_slice(&dtx::invocation(
-                    id,
-                    "processDataFromHost:",
-                    vec![archive::encode_data(&req)],
-                    false,
-                ));
-                pending.insert(o, ());
-            }
-            let count = pending.len() as u32;
-            let many = WRITE_TIMEOUT + Duration::from_millis(5) * count;
-            match tokio::time::timeout(many, async { send(&mut *self.writer.lock().await, &buf).await }).await {
-                Ok(r) => r?,
-                Err(_) => return Err(write_stalled()),
-            }
-            let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT + Duration::from_millis(20) * count;
-            while !pending.is_empty() {
-                let r = tokio::select! {
-                    r = tokio::time::timeout_at(deadline, rx.recv()) => match r {
-                        Ok(Some(r)) => r,
-                        Ok(None) => return Err(AxError::Closed),
-                        Err(_) => {
-                            self.stale_request_types
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .insert(request::ATTRIBUTES);
-                            return Ok(Err(AxError::Timeout("attributes")));
-                        }
-                    },
-                    _ = closed.wait_for(|c| *c) => return Err(AxError::Closed),
-                };
-                if r.request_type != request::ATTRIBUTES {
-                    continue;
-                }
-                let Some(entry) = pending.take(r.object) else { continue };
-                if r.error == 0 {
-                    out.insert(entry.object, r.result);
-                }
-            }
-            Ok(Ok(()))
-        }
-        .await;
-        match r {
-            Ok(r) => {
-                flight.done();
-                r.map(|()| out)
-            }
-            Err(e) => Err(e),
-        }
     }
 
     /// The frontmost application's element

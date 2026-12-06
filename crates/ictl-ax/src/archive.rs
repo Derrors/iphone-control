@@ -76,14 +76,6 @@ impl Obj {
         }
     }
 
-    /// The value under an integer key of a dictionary (attribute numbers)
-    pub fn int_key(&self, key: i128) -> Option<&Obj> {
-        match self {
-            Self::Dict(entries) => entries.iter().find(|(k, _)| k.as_int() == Some(key)).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-
     pub fn class(&self) -> Option<&str> {
         match self {
             Self::Object { class, .. } => Some(class),

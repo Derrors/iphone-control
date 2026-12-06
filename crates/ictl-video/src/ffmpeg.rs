@@ -25,13 +25,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ictl_protocol::env::get as env;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use super::flv::{self, Packet};
 use super::mjpeg;
+use super::process::{PipedFfmpeg, drain_stderr, format_errors};
 
 /// Default quantizer: about x264's crf 19, which looks the same as the source in normal use (see the docs)
 pub const DEFAULT_QP: u8 = 20;
@@ -49,8 +50,6 @@ const HEVC_DOWNSCALE_MAX: u32 = 1280;
 /// Cache file name inside the shared data directory for probed encoder settings
 const ENCODER_CACHE_FILE: &str = "video-encoder.json";
 const ENCODER_CACHE_SCHEMA: u32 = 1;
-/// Maximum bytes captured per stderr line from ffmpeg; longer lines are drained without growing memory
-const MAX_STDERR_LINE: usize = 4096;
 /// More copies than this would mean the measurement went wrong; the copies cost little, so it is only a cap
 const MAX_KICKS: usize = 4;
 /// Size of the test frame (any size the real frames could have; small enough to be quick)
@@ -200,91 +199,103 @@ fn bitrate(qp: u8) -> String {
     format!("{}k", kbps.round() as u64)
 }
 
-/// The full ffmpeg command line (without the program) for frames of `w`×`h`. `old`: ffmpeg before 5.1
-pub fn args(kind: &Kind, w: u32, h: u32, qp: u8, old: bool) -> Vec<String> {
-    // 4:2:0 needs even sizes (an odd one comes from a phone whose screen has one, or WDA scaling): stretched by at
-    // most one pixel
-    let (w, h) = (w + (w & 1), h + (h & 1));
+/// Common ffmpeg global flags shared by both MJPEG-to-H.264 and HEVC-to-H.264 pipelines.
+fn common_prefix_args() -> Vec<String> {
+    strings(&["-hide_banner", "-loglevel", "error", "-nostats", "-probesize", "32", "-analyzeduration", "0"])
+}
+
+/// Shared H.264 encoder codec flags for `kind`, kept in one place so MJPEG and HEVC pipelines never drift.
+fn encoder_codec_args(kind: &Kind, qp: u8, old: bool) -> Vec<String> {
     let qp_s = qp.to_string();
-    let sw_scale = format!("scale={w}:{h},format=nv12");
-    let (input, filter, codec): (Vec<String>, String, Vec<String>) = match kind {
-        Kind::Nvenc { hw_jpeg } => (
-            if *hw_jpeg { strings(&["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]) } else { Vec::new() },
-            if *hw_jpeg { format!("scale_cuda={w}:{h}:format=nv12") } else { sw_scale },
-            strings(&[
-                "-c:v",
-                "h264_nvenc",
-                "-preset",
-                "p4",
-                "-tune",
-                "ll",
-                "-rc",
-                "constqp",
-                "-qp",
-                &qp_s,
-                "-delay",
-                "0",
-                "-zerolatency",
-                "1",
-            ]),
-        ),
-        Kind::Vaapi { node, hw_jpeg } => {
-            let node = node.to_string_lossy().into_owned();
+    match kind {
+        Kind::Nvenc { .. } => strings(&[
+            "-c:v",
+            "h264_nvenc",
+            "-preset",
+            "p4",
+            "-tune",
+            "ll",
+            "-rc",
+            "constqp",
+            "-qp",
+            &qp_s,
+            "-delay",
+            "0",
+            "-zerolatency",
+            "1",
+        ]),
+        Kind::Vaapi { .. } => {
             let mut codec = strings(&["-c:v", "h264_vaapi", "-rc_mode", "CQP", "-qp", &qp_s]);
             // the default keeps several frames in flight (about 200 ms on an AMD 780M); the option is from ffmpeg 5
             if !old {
                 codec.extend(strings(&["-async_depth", "1"]));
             }
+            codec
+        }
+        Kind::Qsv => strings(&["-c:v", "h264_qsv", "-global_quality", &qp_s, "-look_ahead", "0", "-async_depth", "1"]),
+        Kind::V4l2m2m => strings(&["-c:v", "h264_v4l2m2m", "-b:v", &bitrate(qp)]),
+        // `Native` never runs through ffmpeg; sharing VideoToolbox's flags keeps the match exhaustive
+        Kind::Native | Kind::VideoToolbox => {
+            strings(&["-c:v", "h264_videotoolbox", "-realtime", "1", "-b:v", &bitrate(qp)])
+        }
+        // crf one below the quantizer gives about the same size and quality as the hardware encoders at that qp
+        Kind::X264 => strings(&[
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-tune",
+            "zerolatency",
+            "-crf",
+            &qp.saturating_sub(1).to_string(),
+        ]),
+    }
+}
+
+/// Shared low-latency FLV muxer tail writing to `pipe:1`.
+fn flv_output_args(gop: u32) -> Vec<String> {
+    strings(&[
+        "-bf",
+        "0",
+        "-g",
+        &gop.to_string(),
+        "-f",
+        "flv",
+        "-flvflags",
+        "no_duration_filesize",
+        "-flush_packets",
+        "1",
+        "pipe:1",
+    ])
+}
+
+/// The full ffmpeg command line (without the program) for frames of `w`×`h`. `old`: ffmpeg before 5.1
+pub fn args(kind: &Kind, w: u32, h: u32, qp: u8, old: bool) -> Vec<String> {
+    // 4:2:0 needs even sizes (an odd one comes from a phone whose screen has one, or WDA scaling): stretched by at
+    // most one pixel
+    let (w, h) = (w + (w & 1), h + (h & 1));
+    let sw_scale = format!("scale={w}:{h},format=nv12");
+    let (input, filter): (Vec<String>, String) = match kind {
+        Kind::Nvenc { hw_jpeg } => (
+            if *hw_jpeg { strings(&["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]) } else { Vec::new() },
+            if *hw_jpeg { format!("scale_cuda={w}:{h}:format=nv12") } else { sw_scale },
+        ),
+        Kind::Vaapi { node, hw_jpeg } => {
+            let node = node.to_string_lossy().into_owned();
             if *hw_jpeg {
                 (
                     strings(&["-hwaccel", "vaapi", "-hwaccel_device", &node, "-hwaccel_output_format", "vaapi"]),
                     format!("scale_vaapi=w={w}:h={h}:format=nv12"),
-                    codec,
                 )
             } else {
-                (strings(&["-vaapi_device", &node]), format!("{sw_scale},hwupload"), codec)
+                (strings(&["-vaapi_device", &node]), format!("{sw_scale},hwupload"))
             }
         }
-        Kind::Qsv => (
-            Vec::new(),
-            sw_scale,
-            strings(&["-c:v", "h264_qsv", "-global_quality", &qp_s, "-look_ahead", "0", "-async_depth", "1"]),
-        ),
-        Kind::V4l2m2m => (Vec::new(), sw_scale, strings(&["-c:v", "h264_v4l2m2m", "-b:v", &bitrate(qp)])),
-        // never run through ffmpeg; the same line as ffmpeg's VideoToolbox keeps the match whole
-        Kind::Native | Kind::VideoToolbox => {
-            (Vec::new(), sw_scale, strings(&["-c:v", "h264_videotoolbox", "-realtime", "1", "-b:v", &bitrate(qp)]))
-        }
-        // crf one below the quantizer gives about the same size and quality as the hardware encoders at that qp
-        Kind::X264 => (
-            Vec::new(),
-            format!("scale={w}:{h}"),
-            strings(&[
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-tune",
-                "zerolatency",
-                "-crf",
-                &qp.saturating_sub(1).to_string(),
-                "-pix_fmt",
-                "yuv420p",
-            ]),
-        ),
+        Kind::Qsv | Kind::V4l2m2m | Kind::Native | Kind::VideoToolbox => (Vec::new(), sw_scale),
+        Kind::X264 => (Vec::new(), format!("scale={w}:{h}")),
     };
-    let mut a = strings(&[
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostats",
-        "-probesize",
-        "32",
-        "-analyzeduration",
-        "0",
-        "-fflags",
-        "nobuffer",
-    ]);
+    let mut a = common_prefix_args();
+    a.extend(strings(&["-fflags", "nobuffer"]));
     a.extend(input);
     a.extend(strings(&[
         "-f",
@@ -296,20 +307,11 @@ pub fn args(kind: &Kind, w: u32, h: u32, qp: u8, old: bool) -> Vec<String> {
         "-an",
     ]));
     a.extend(strings(&["-vf", &filter]));
-    a.extend(codec);
-    a.extend(strings(&[
-        "-bf",
-        "0",
-        "-g",
-        &GOP_FRAMES.to_string(),
-        "-f",
-        "flv",
-        "-flvflags",
-        "no_duration_filesize",
-        "-flush_packets",
-        "1",
-    ]));
-    a.push("pipe:1".into());
+    a.extend(encoder_codec_args(kind, qp, old));
+    if matches!(kind, Kind::X264) {
+        a.extend(strings(&["-pix_fmt", "yuv420p"]));
+    }
+    a.extend(flv_output_args(GOP_FRAMES));
     a
 }
 
@@ -333,7 +335,6 @@ pub fn hevc_args_with(
     hw_decode: bool,
     downscale: bool,
 ) -> Option<Vec<String>> {
-    let qp_s = qp.to_string();
     // the padding off, to even sizes (4:2:0); the scale is the padded width over the width in points, rounded
     let crop = points.filter(|(w, h)| *w > 1.0 && *h > 1.0).map(|(w, h)| {
         let (pw, ph) = (w.min(h).round(), w.max(h).round());
@@ -349,33 +350,12 @@ pub fn hevc_args_with(
         String::new()
     };
     let pre = format!("{crop}{scale_fps}");
-    let (input, filter, codec): (Vec<String>, String, Vec<String>) = match kind {
+    let (input, filter): (Vec<String>, String) = match kind {
         Kind::Native => return None,
-        Kind::Nvenc { .. } => (
-            if hw_decode { strings(&["-hwaccel", "cuda"]) } else { Vec::new() },
-            format!("{pre}format=nv12"),
-            strings(&[
-                "-c:v",
-                "h264_nvenc",
-                "-preset",
-                "p4",
-                "-tune",
-                "ll",
-                "-rc",
-                "constqp",
-                "-qp",
-                &qp_s,
-                "-delay",
-                "0",
-                "-zerolatency",
-                "1",
-            ]),
-        ),
+        Kind::Nvenc { .. } => {
+            (if hw_decode { strings(&["-hwaccel", "cuda"]) } else { Vec::new() }, format!("{pre}format=nv12"))
+        }
         Kind::Vaapi { node, .. } => {
-            let mut codec = strings(&["-c:v", "h264_vaapi", "-rc_mode", "CQP", "-qp", &qp_s]);
-            if !old {
-                codec.extend(strings(&["-async_depth", "1"]));
-            }
             let node_s = node.to_string_lossy().into_owned();
             let input = if hw_decode {
                 vec![
@@ -391,67 +371,24 @@ pub fn hevc_args_with(
             } else {
                 strings(&["-vaapi_device", &node_s])
             };
-            (input, format!("{pre}format=nv12,hwupload"), codec)
+            (input, format!("{pre}format=nv12,hwupload"))
         }
-        Kind::Qsv => (
-            if hw_decode { strings(&["-hwaccel", "qsv"]) } else { Vec::new() },
-            format!("{pre}format=nv12"),
-            strings(&["-c:v", "h264_qsv", "-global_quality", &qp_s, "-look_ahead", "0", "-async_depth", "1"]),
-        ),
-        Kind::V4l2m2m => {
-            (Vec::new(), format!("{pre}format=nv12"), strings(&["-c:v", "h264_v4l2m2m", "-b:v", &bitrate(qp)]))
+        Kind::Qsv => (if hw_decode { strings(&["-hwaccel", "qsv"]) } else { Vec::new() }, format!("{pre}format=nv12")),
+        Kind::V4l2m2m => (Vec::new(), format!("{pre}format=nv12")),
+        Kind::VideoToolbox => {
+            (if hw_decode { strings(&["-hwaccel", "videotoolbox"]) } else { Vec::new() }, format!("{pre}format=nv12"))
         }
-        Kind::VideoToolbox => (
-            if hw_decode { strings(&["-hwaccel", "videotoolbox"]) } else { Vec::new() },
-            format!("{pre}format=nv12"),
-            strings(&["-c:v", "h264_videotoolbox", "-realtime", "1", "-b:v", &bitrate(qp)]),
-        ),
-        Kind::X264 => (
-            Vec::new(),
-            format!("{pre}format=yuv420p"),
-            strings(&[
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-tune",
-                "zerolatency",
-                "-crf",
-                &qp.saturating_sub(1).to_string(),
-            ]),
-        ),
+        Kind::X264 => (Vec::new(), format!("{pre}format=yuv420p")),
     };
-    let mut a = strings(&[
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostats",
-        "-probesize",
-        "32",
-        "-analyzeduration",
-        "0",
-        // no `-fflags nobuffer` (as the JPEG input has): with it the HEVC input loses its start, and every frame
-        // after it misses its references
-        "-flags",
-        "low_delay",
-    ]);
+    let mut a = common_prefix_args();
+    // no `-fflags nobuffer` (as the JPEG input has): with it the HEVC input loses its start, and every frame
+    // after it misses its references
+    a.extend(strings(&["-flags", "low_delay"]));
     a.extend(input);
     a.extend(strings(&["-f", "hevc", "-i", "pipe:0", if old { "-vsync" } else { "-fps_mode" }, "passthrough", "-an"]));
     a.extend(strings(&["-vf", filter.trim_end_matches(',')]));
-    a.extend(codec);
-    a.extend(strings(&[
-        "-bf",
-        "0",
-        "-g",
-        &HEVC_GOP_FRAMES.to_string(),
-        "-f",
-        "flv",
-        "-flvflags",
-        "no_duration_filesize",
-        "-flush_packets",
-        "1",
-        "pipe:1",
-    ]));
+    a.extend(encoder_codec_args(kind, qp, old));
+    a.extend(flv_output_args(HEVC_GOP_FRAMES));
     Some(a)
 }
 
@@ -1036,17 +973,19 @@ impl Session {
     }
 }
 
-/// One ffmpeg process encoding frames of one size
-struct Process {
-    input: watch::Sender<Option<Arc<Vec<u8>>>>,
+/// One `ffmpeg` process writing FLV H.264 packets to stdout, parameterized by its stdin writer.
+///
+/// Shared by both the MJPEG-to-H.264 encoder ([`Process`]) and the HEVC-to-H.264 transcoder
+/// (`super::transcode`), so subprocess lifecycle, FLV parsing, stderr draining, and drop cleanup live
+/// in a single place.
+pub(crate) struct FlvProcess {
     out: mpsc::Receiver<Result<Packet, String>>,
-    written: Arc<AtomicUsize>,
     errors: Arc<Mutex<VecDeque<String>>>,
     tasks: Vec<JoinHandle<()>>,
     _child: Child,
 }
 
-impl Drop for Process {
+impl Drop for FlvProcess {
     fn drop(&mut self) {
         for t in &self.tasks {
             t.abort();
@@ -1054,40 +993,16 @@ impl Drop for Process {
     }
 }
 
-impl Process {
-    fn spawn(ffmpeg: &Path, args: &[String], kicks: usize) -> Result<Self, String> {
-        let mut child = Command::new(ffmpeg)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| ictl_l10n::trf!("启动 ffmpeg 失败:{e}", "Starting ffmpeg failed: {e}"))?;
-        let (Some(mut stdin), Some(mut stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
-            return Err("ffmpeg pipes".into());
-        };
-        let (input, mut rx) = watch::channel::<Option<Arc<Vec<u8>>>>(None);
-        let written = Arc::new(AtomicUsize::new(0));
-        let w = written.clone();
-        // the newest frame wins: if ffmpeg falls behind, frames in between are skipped rather than queued
-        let writer = tokio::spawn(async move {
-            while rx.changed().await.is_ok() {
-                let Some(j) = rx.borrow_and_update().clone() else { continue };
-                let part = mjpeg::part(&j);
-                for _ in 0..=kicks {
-                    if stdin.write_all(&part).await.is_err() {
-                        return;
-                    }
-                }
-                if stdin.flush().await.is_err() {
-                    return;
-                }
-                w.fetch_add(1 + kicks, Ordering::Relaxed);
-            }
-        });
+impl FlvProcess {
+    pub(crate) fn spawn<W>(
+        ffmpeg: &Path,
+        args: &[String],
+        log_prefix: &'static str,
+        keep_errors: usize,
+        start_writer: impl FnOnce(ChildStdin) -> (W, JoinHandle<()>),
+    ) -> Result<(Self, W), String> {
+        let PipedFfmpeg { child, stdin, mut stdout, stderr } = PipedFfmpeg::spawn(ffmpeg, args)?;
+        let (writer_handle, writer) = start_writer(stdin);
         let (tx, out) = mpsc::channel(16);
         let reader = tokio::spawn(async move {
             let mut p = flv::Parser::default();
@@ -1115,8 +1030,51 @@ impl Process {
             }
         });
         let errors = Arc::new(Mutex::new(VecDeque::new()));
-        let logger = tokio::spawn(drain_stderr(stderr, "ffmpeg", errors.clone(), 3));
-        Ok(Self { input, out, written, errors, tasks: vec![writer, reader, logger], _child: child })
+        let logger = tokio::spawn(drain_stderr(stderr, log_prefix, errors.clone(), keep_errors));
+        Ok((Self { out, errors, tasks: vec![writer, reader, logger], _child: child }, writer_handle))
+    }
+
+    pub(crate) async fn next(&mut self) -> Option<Result<Packet, String>> {
+        self.out.recv().await
+    }
+
+    pub(crate) fn error(&self, fallback: &str) -> String {
+        format_errors(&self.errors, fallback)
+    }
+}
+
+/// One ffmpeg process encoding MJPEG frames of one size
+struct Process {
+    input: watch::Sender<Option<Arc<Vec<u8>>>>,
+    written: Arc<AtomicUsize>,
+    flv: FlvProcess,
+}
+
+impl Process {
+    fn spawn(ffmpeg: &Path, args: &[String], kicks: usize) -> Result<Self, String> {
+        let (flv, (input, written)) = FlvProcess::spawn(ffmpeg, args, "ffmpeg", 3, |mut stdin| {
+            let (input, mut rx) = watch::channel::<Option<Arc<Vec<u8>>>>(None);
+            let written = Arc::new(AtomicUsize::new(0));
+            let w = written.clone();
+            // the newest frame wins: if ffmpeg falls behind, frames in between are skipped rather than queued
+            let writer = tokio::spawn(async move {
+                while rx.changed().await.is_ok() {
+                    let Some(j) = rx.borrow_and_update().clone() else { continue };
+                    let part = mjpeg::part(&j);
+                    for _ in 0..=kicks {
+                        if stdin.write_all(&part).await.is_err() {
+                            return;
+                        }
+                    }
+                    if stdin.flush().await.is_err() {
+                        return;
+                    }
+                    w.fetch_add(1 + kicks, Ordering::Relaxed);
+                }
+            });
+            ((input, written), writer)
+        })?;
+        Ok(Self { input, written, flv })
     }
 
     fn push(&self, jpeg: Arc<Vec<u8>>) {
@@ -1124,7 +1082,7 @@ impl Process {
     }
 
     async fn next(&mut self) -> Option<Result<Packet, String>> {
-        self.out.recv().await
+        self.flv.next().await
     }
 
     fn written(&self) -> usize {
@@ -1133,71 +1091,8 @@ impl Process {
 
     /// What ffmpeg said before it ended
     fn error(&self) -> String {
-        let e = self.errors.lock().unwrap_or_else(|p| p.into_inner());
-        if e.is_empty() {
-            ictl_l10n::tr!("ffmpeg 退出了", "ffmpeg exited").into()
-        } else {
-            e.iter().cloned().collect::<Vec<_>>().join("; ")
-        }
+        self.flv.error(ictl_l10n::tr!("ffmpeg 退出了", "ffmpeg exited"))
     }
-}
-
-/// Drains an ffmpeg stderr stream to EOF using raw byte reads so invalid UTF-8 never aborts reading (which would
-/// leave the pipe closed and kill ffmpeg with `SIGPIPE`). Captures up to `keep` recent lines, capping each at
-/// [`MAX_STDERR_LINE`] bytes without allocating unboundedly on long lines.
-pub(crate) async fn drain_stderr<R: tokio::io::AsyncRead + Unpin>(
-    stderr: R,
-    prefix: &'static str,
-    errors: Arc<Mutex<VecDeque<String>>>,
-    keep: usize,
-) {
-    let mut reader = BufReader::new(stderr);
-    let mut line = Vec::new();
-    let mut truncated = false;
-    loop {
-        let buf = match reader.fill_buf().await {
-            Ok([]) | Err(_) => break,
-            Ok(b) => b,
-        };
-        if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-            if !truncated {
-                let take = MAX_STDERR_LINE.saturating_sub(line.len()).min(nl);
-                line.extend_from_slice(&buf[..take]);
-            }
-            reader.consume(nl + 1);
-            push_stderr_line(&mut line, prefix, &errors, keep);
-            truncated = false;
-        } else {
-            let n = buf.len();
-            if !truncated {
-                let rem = MAX_STDERR_LINE.saturating_sub(line.len());
-                if n <= rem {
-                    line.extend_from_slice(buf);
-                } else {
-                    line.extend_from_slice(&buf[..rem]);
-                    truncated = true;
-                }
-            }
-            reader.consume(n);
-        }
-    }
-    if !line.is_empty() {
-        push_stderr_line(&mut line, prefix, &errors, keep);
-    }
-}
-
-fn push_stderr_line(line: &mut Vec<u8>, prefix: &'static str, errors: &Mutex<VecDeque<String>>, keep: usize) {
-    while line.last() == Some(&b'\r') {
-        line.pop();
-    }
-    let text = String::from_utf8_lossy(line).into_owned();
-    line.clear();
-    tracing::debug!("{prefix}: {text}");
-    let mut q = errors.lock().unwrap_or_else(|p| p.into_inner());
-    while q.len() >= keep {
-        q.pop_front();
-    }
-    q.push_back(text);
 }
 
 #[cfg(test)]
@@ -1361,23 +1256,6 @@ mod tests {
         assert!(sw.contains("fps=30,format=yuv420p"), "{sw}");
     }
 
-    #[tokio::test]
-    async fn drain_stderr_handles_non_utf8_and_caps_oversized_lines() {
-        let mut input = Vec::new();
-        input.extend_from_slice(b"bad \xff\xfe bytes\r\n");
-        input.extend(std::iter::repeat_n(b'a', MAX_STDERR_LINE * 3));
-        input.push(b'\n');
-        input.extend_from_slice(b"tail line");
-
-        let errors = Arc::new(Mutex::new(VecDeque::new()));
-        drain_stderr(&input[..], "test", errors.clone(), 3).await;
-        let lines: Vec<String> = errors.lock().unwrap().iter().cloned().collect();
-        assert_eq!(lines.len(), 3);
-        assert!(lines[0].contains("bad") && lines[0].contains("bytes"), "{lines:?}");
-        assert_eq!(lines[1].len(), MAX_STDERR_LINE);
-        assert_eq!(lines[2], "tail line");
-    }
-
     #[test]
     fn encoder_cache_roundtrip_and_key_mismatch() {
         let dir = std::env::temp_dir().join(format!("ictl-enc-cache-{}", uuid::Uuid::new_v4()));
@@ -1406,5 +1284,262 @@ mod tests {
         other_dev.devices = vec!["dri:renderD128:0x8086:0x1234".into()];
         assert_eq!(load_encoder_cache(&path, &other_dev), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mjpeg_args_snapshots_cover_all_kinds_and_versions() {
+        let vaapi_node = PathBuf::from("/dev/dri/renderD128");
+        let cases: &[(Kind, bool, &str)] = &[
+            (
+                Kind::Nvenc { hw_jpeg: true },
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -hwaccel cuda -hwaccel_output_format cuda -f mpjpeg -i pipe:0 -fps_mode passthrough -an -vf scale_cuda=968:2098:format=nv12 -c:v h264_nvenc -preset p4 -tune ll -rc constqp -qp 20 -delay 0 -zerolatency 1 -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::Nvenc { hw_jpeg: true },
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -hwaccel cuda -hwaccel_output_format cuda -f mpjpeg -i pipe:0 -vsync passthrough -an -vf scale_cuda=968:2098:format=nv12 -c:v h264_nvenc -preset p4 -tune ll -rc constqp -qp 20 -delay 0 -zerolatency 1 -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::Nvenc { hw_jpeg: false },
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -fps_mode passthrough -an -vf scale=968:2098,format=nv12 -c:v h264_nvenc -preset p4 -tune ll -rc constqp -qp 20 -delay 0 -zerolatency 1 -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::Nvenc { hw_jpeg: false },
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -vsync passthrough -an -vf scale=968:2098,format=nv12 -c:v h264_nvenc -preset p4 -tune ll -rc constqp -qp 20 -delay 0 -zerolatency 1 -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::Vaapi { node: vaapi_node.clone(), hw_jpeg: true },
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -hwaccel vaapi -hwaccel_device /dev/dri/renderD128 -hwaccel_output_format vaapi -f mpjpeg -i pipe:0 -fps_mode passthrough -an -vf scale_vaapi=w=968:h=2098:format=nv12 -c:v h264_vaapi -rc_mode CQP -qp 20 -async_depth 1 -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::Vaapi { node: vaapi_node.clone(), hw_jpeg: true },
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -hwaccel vaapi -hwaccel_device /dev/dri/renderD128 -hwaccel_output_format vaapi -f mpjpeg -i pipe:0 -vsync passthrough -an -vf scale_vaapi=w=968:h=2098:format=nv12 -c:v h264_vaapi -rc_mode CQP -qp 20 -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::Vaapi { node: vaapi_node.clone(), hw_jpeg: false },
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -vaapi_device /dev/dri/renderD128 -f mpjpeg -i pipe:0 -fps_mode passthrough -an -vf scale=968:2098,format=nv12,hwupload -c:v h264_vaapi -rc_mode CQP -qp 20 -async_depth 1 -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::Vaapi { node: vaapi_node, hw_jpeg: false },
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -vaapi_device /dev/dri/renderD128 -f mpjpeg -i pipe:0 -vsync passthrough -an -vf scale=968:2098,format=nv12,hwupload -c:v h264_vaapi -rc_mode CQP -qp 20 -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::Qsv,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -fps_mode passthrough -an -vf scale=968:2098,format=nv12 -c:v h264_qsv -global_quality 20 -look_ahead 0 -async_depth 1 -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::Qsv,
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -vsync passthrough -an -vf scale=968:2098,format=nv12 -c:v h264_qsv -global_quality 20 -look_ahead 0 -async_depth 1 -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::V4l2m2m,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -fps_mode passthrough -an -vf scale=968:2098,format=nv12 -c:v h264_v4l2m2m -b:v 4000k -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::V4l2m2m,
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -vsync passthrough -an -vf scale=968:2098,format=nv12 -c:v h264_v4l2m2m -b:v 4000k -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::Native,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -fps_mode passthrough -an -vf scale=968:2098,format=nv12 -c:v h264_videotoolbox -realtime 1 -b:v 4000k -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::Native,
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -vsync passthrough -an -vf scale=968:2098,format=nv12 -c:v h264_videotoolbox -realtime 1 -b:v 4000k -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::VideoToolbox,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -fps_mode passthrough -an -vf scale=968:2098,format=nv12 -c:v h264_videotoolbox -realtime 1 -b:v 4000k -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::VideoToolbox,
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -vsync passthrough -an -vf scale=968:2098,format=nv12 -c:v h264_videotoolbox -realtime 1 -b:v 4000k -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::X264,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -fps_mode passthrough -an -vf scale=968:2098 -c:v libx264 -preset veryfast -tune zerolatency -crf 19 -pix_fmt yuv420p -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            (
+                Kind::X264,
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -fflags nobuffer -f mpjpeg -i pipe:0 -vsync passthrough -an -vf scale=968:2098 -c:v libx264 -preset veryfast -tune zerolatency -crf 19 -pix_fmt yuv420p -bf 0 -g 600 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+        ];
+        for (kind, old, expected) in cases {
+            let got = args(kind, 968, 2097, 20, *old);
+            let exp: Vec<String> = expected.split_whitespace().map(str::to_owned).collect();
+            assert_eq!(got, exp, "args mismatch for kind={kind:?} old={old}");
+        }
+    }
+
+    #[test]
+    fn hevc_args_snapshots_cover_all_kinds_and_options() {
+        assert!(hevc_args_with(&Kind::Native, None, 20, false, false, false).is_none());
+        assert!(hevc_args_with(&Kind::Native, Some((430.0, 932.0)), 26, true, true, true).is_none());
+
+        struct HevcCase {
+            kind: Kind,
+            points: Option<(f64, f64)>,
+            qp: u8,
+            old: bool,
+            hw_decode: bool,
+            downscale: bool,
+            expected: &'static str,
+        }
+        let case = |kind, points, qp, old, hw_decode, downscale, expected| HevcCase {
+            kind,
+            points,
+            qp,
+            old,
+            hw_decode,
+            downscale,
+            expected,
+        };
+        let va = Kind::Vaapi { node: PathBuf::from("/dev/dri/renderD128"), hw_jpeg: true };
+        let pts = Some((932.0, 430.0));
+        let cases = [
+            case(
+                Kind::Nvenc { hw_jpeg: true },
+                None,
+                20,
+                false,
+                false,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -fps_mode passthrough -an -vf format=nv12 -c:v h264_nvenc -preset p4 -tune ll -rc constqp -qp 20 -delay 0 -zerolatency 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                Kind::Nvenc { hw_jpeg: false },
+                pts,
+                26,
+                true,
+                true,
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -hwaccel cuda -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',fps=30,format=nv12 -c:v h264_nvenc -preset p4 -tune ll -rc constqp -qp 26 -delay 0 -zerolatency 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                va.clone(),
+                None,
+                20,
+                false,
+                false,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -vaapi_device /dev/dri/renderD128 -f hevc -i pipe:0 -fps_mode passthrough -an -vf format=nv12,hwupload -c:v h264_vaapi -rc_mode CQP -qp 20 -async_depth 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                va.clone(),
+                pts,
+                26,
+                false,
+                true,
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va -hwaccel vaapi -hwaccel_device va -f hevc -i pipe:0 -fps_mode passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',fps=30,format=nv12,hwupload -c:v h264_vaapi -rc_mode CQP -qp 26 -async_depth 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                va,
+                None,
+                20,
+                true,
+                false,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -vaapi_device /dev/dri/renderD128 -f hevc -i pipe:0 -vsync passthrough -an -vf format=nv12,hwupload -c:v h264_vaapi -rc_mode CQP -qp 20 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                Kind::Qsv,
+                None,
+                20,
+                false,
+                false,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -fps_mode passthrough -an -vf format=nv12 -c:v h264_qsv -global_quality 20 -look_ahead 0 -async_depth 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                Kind::Qsv,
+                pts,
+                20,
+                true,
+                true,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -hwaccel qsv -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,format=nv12 -c:v h264_qsv -global_quality 20 -look_ahead 0 -async_depth 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                Kind::V4l2m2m,
+                None,
+                20,
+                false,
+                true,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -fps_mode passthrough -an -vf format=nv12 -c:v h264_v4l2m2m -b:v 4000k -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                Kind::V4l2m2m,
+                pts,
+                26,
+                true,
+                false,
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',fps=30,format=nv12 -c:v h264_v4l2m2m -b:v 2000k -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                Kind::VideoToolbox,
+                None,
+                20,
+                false,
+                false,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -fps_mode passthrough -an -vf format=nv12 -c:v h264_videotoolbox -realtime 1 -b:v 4000k -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                Kind::VideoToolbox,
+                pts,
+                26,
+                true,
+                true,
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -hwaccel videotoolbox -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',fps=30,format=nv12 -c:v h264_videotoolbox -realtime 1 -b:v 2000k -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                Kind::X264,
+                None,
+                20,
+                false,
+                false,
+                false,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -fps_mode passthrough -an -vf format=yuv420p -c:v libx264 -preset veryfast -tune zerolatency -crf 19 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+            case(
+                Kind::X264,
+                pts,
+                26,
+                true,
+                true,
+                true,
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',fps=30,format=yuv420p -c:v libx264 -preset veryfast -tune zerolatency -crf 25 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+            ),
+        ];
+        for c in &cases {
+            let got = hevc_args_with(&c.kind, c.points, c.qp, c.old, c.hw_decode, c.downscale).unwrap();
+            let exp: Vec<String> = c.expected.split_whitespace().map(str::to_owned).collect();
+            assert_eq!(
+                got, exp,
+                "hevc_args_with mismatch for kind={:?} points={:?} qp={} old={} hw_decode={} downscale={}",
+                c.kind, c.points, c.qp, c.old, c.hw_decode, c.downscale
+            );
+        }
     }
 }

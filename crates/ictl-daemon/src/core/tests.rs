@@ -341,12 +341,12 @@ async fn touch_move_distinguishes_closed_hid_from_changed_connection() {
     cleanup_test_daemon(&d, dir);
 }
 
-/// Without WDA, the route follows the device and the backend setting: iOS 27 natively by default, the HID fallback
-/// when set to use WDA, nothing below iOS 27; an unknown version is given the HID fallback, as before
+/// Without WDA, both `route` and `after_wda` follow the device and the backend setting: iOS 27 natively by default,
+/// the HID fallback when set to use WDA, nothing below iOS 27; an unknown version is given the HID fallback, as before
 #[tokio::test]
 async fn the_route_without_wda_follows_the_ios_version_and_backend() {
     let kind = |r: Route<'_>| match r {
-        Route::Wda(_) => "wda",
+        Route::Wda { .. } => "wda",
         Route::Native => "native",
         Route::Hid => "hid",
         Route::Unavailable => "unavailable",
@@ -357,12 +357,12 @@ async fn the_route_without_wda_follows_the_ios_version_and_backend() {
         product_type: "iPhone16,2".into(),
         product_version: v.into(),
     };
-    for (backend, version, want) in [
-        (crate::config::IosBackend::Auto, Some("27.2.1"), "native"),
-        (crate::config::IosBackend::Native, Some("27.0"), "native"),
-        (crate::config::IosBackend::Wda, Some("27.2.1"), "hid"),
-        (crate::config::IosBackend::Auto, Some("26.7.3"), "unavailable"),
-        (crate::config::IosBackend::Wda, None, "hid"),
+    for (backend, version, want, want_after) in [
+        (crate::config::IosBackend::Auto, Some("27.2.1"), "native", After::Native),
+        (crate::config::IosBackend::Native, Some("27.0"), "native", After::Native),
+        (crate::config::IosBackend::Wda, Some("27.2.1"), "hid", After::Hid),
+        (crate::config::IosBackend::Auto, Some("26.7.3"), "unavailable", After::None),
+        (crate::config::IosBackend::Wda, None, "hid", After::Hid),
     ] {
         let dir = std::env::temp_dir().join(format!("ictl-core-route-{}-{version:?}-{backend:?}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -371,10 +371,149 @@ async fn the_route_without_wda_follows_the_ios_version_and_backend() {
         let d = Daemon::new(cfg);
         let mut g = d.inner.lock().await;
         g.conn.info = version.map(info);
+        assert_eq!(d.after_wda(&g), want_after, "{backend:?} {version:?}");
+        assert_eq!(want_after.has_hid(), want != "unavailable", "{backend:?} {version:?}");
         assert_eq!(kind(d.route(&mut g)), want, "{backend:?} {version:?}");
         drop(g);
         cleanup_test_daemon(&d, dir);
     }
+}
+
+/// Every fallback-capable action routed through [`Daemon::route`] fails fast with `wda_down` and preserves its
+/// delivery/stage classification when WDA is down without an HID fallback (`Route::Unavailable`), and `replace_text`
+/// refuses `Route::Hid` as well since HID cannot read back fields.
+#[tokio::test]
+async fn fallback_actions_fail_fast_on_unavailable_route() {
+    let dir = std::env::temp_dir().join(format!("ictl-core-route-unavail-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = Config::from_env(&dir);
+    cfg.ios_backend = crate::config::IosBackend::Wda;
+    let d = Daemon::new(cfg);
+    let mut g = d.inner.lock().await;
+    g.conn.state = DeviceState::Ready;
+    g.conn.info = Some(ictl_device::DeviceInfo {
+        udid: "u".into(),
+        name: "n".into(),
+        product_type: "iPhone16,2".into(),
+        product_version: "26.7.3".into(),
+    });
+
+    ictl_l10n::scope(ictl_l10n::Lang::Zh, async {
+        let tap_err = d.tap(&mut g, 10., 20., 1, None).await.unwrap_err();
+        assert!(
+            matches!(
+                &tap_err,
+                crate::error::Error::Action {
+                    delivery: crate::protocol::Delivery::NotSent,
+                    stage: crate::protocol::FailureStage::Preflight,
+                    message,
+                } if message.contains("WDA 不可用")
+            ),
+            "tap on Unavailable: {tap_err:?}"
+        );
+
+        let seq_err = d.tap_sequence(&mut g, &[(10., 20.)]).await.unwrap_err();
+        assert!(seq_err.to_string().contains("WDA 不可用"), "tap_sequence on Unavailable: {seq_err:?}");
+
+        let lp_err = d.long_press(&mut g, 10., 20., 0.5, None).await.unwrap_err();
+        assert!(
+            matches!(
+                &lp_err,
+                crate::error::Error::Action {
+                    delivery: crate::protocol::Delivery::NotSent,
+                    stage: crate::protocol::FailureStage::Preflight,
+                    message,
+                } if message.contains("WDA 不可用")
+            ),
+            "long_press on Unavailable: {lp_err:?}"
+        );
+
+        let swipe_err = d
+            .swipe(
+                &mut g,
+                crate::tools::Stroke { from: (10., 20.), to: (10., 80.), seconds: 0.3, hold: 0.0 },
+                None,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &swipe_err,
+                crate::error::Error::Action {
+                    delivery: crate::protocol::Delivery::NotSent,
+                    stage: crate::protocol::FailureStage::Preflight,
+                    message,
+                } if message.contains("WDA 不可用")
+            ),
+            "swipe on Unavailable: {swipe_err:?}"
+        );
+
+        let touch_err = d.touch(&mut g, crate::protocol::TouchPhase::Down, 10., 20., None).await.unwrap_err();
+        assert!(
+            matches!(
+                &touch_err,
+                Response::Error { retry_as_gesture: true, message, .. } if message.contains("WDA 不可用")
+            ),
+            "touch Down on Unavailable must set retry_as_gesture: {touch_err:?}"
+        );
+
+        let mut verified = None;
+        let type_err = d.type_text(&mut g, "hi", false, &mut verified).await.unwrap_err();
+        assert!(
+            matches!(
+                &type_err,
+                crate::error::Error::Action {
+                    delivery: crate::protocol::Delivery::NotSent,
+                    stage: crate::protocol::FailureStage::Connect,
+                    message,
+                } if message.contains("WDA 不可用")
+            ),
+            "type_text on Unavailable: {type_err:?}"
+        );
+
+        let rep_err = d.replace_text(&mut g, "hi", false).await.unwrap_err();
+        assert!(
+            matches!(
+                &rep_err,
+                crate::error::Error::Action {
+                    delivery: crate::protocol::Delivery::NotSent,
+                    stage: crate::protocol::FailureStage::Preflight,
+                    message,
+                } if message.contains("WDA 不可用")
+            ),
+            "replace_text on Unavailable: {rep_err:?}"
+        );
+
+        let home_err = d.press_button(&mut g, "home", false).await.unwrap_err();
+        assert!(home_err.to_string().contains("WDA 不可用"), "press_button(home) on Unavailable: {home_err:?}");
+
+        let lock_err = d.press_button(&mut g, "lock", false).await.unwrap_err();
+        assert!(lock_err.to_string().contains("WDA 不可用"), "press_button(lock) on Unavailable: {lock_err:?}");
+
+        let shot_err = d.screenshot(&mut g, None, Duration::ZERO).await.unwrap_err();
+        assert!(shot_err.to_string().contains("WDA 不可用"), "screenshot on Unavailable: {shot_err:?}");
+
+        // Switch to iOS 27 WDA-mode (Route::Hid): replace_text still refuses because HID cannot read back fields.
+        g.conn.info.as_mut().unwrap().product_version = "27.2.1".into();
+        assert_eq!(d.after_wda(&g), After::Hid);
+        let rep_hid = d.replace_text(&mut g, "hi", false).await.unwrap_err();
+        assert!(
+            matches!(
+                &rep_hid,
+                crate::error::Error::Action {
+                    delivery: crate::protocol::Delivery::NotSent,
+                    stage: crate::protocol::FailureStage::Preflight,
+                    message,
+                } if message.contains("WDA 不可用")
+            ),
+            "replace_text on Hid: {rep_hid:?}"
+        );
+    })
+    .await;
+
+    drop(g);
+    cleanup_test_daemon(&d, dir);
 }
 
 /// A background check (the page's status and alert polls) gives way: it doesn't wait for the device lock, nor

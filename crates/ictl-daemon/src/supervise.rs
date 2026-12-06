@@ -239,7 +239,7 @@ impl Daemon {
         // an old size is measured again only while nobody acts: on an iPad mini 5 that takes WDA 0.95 s
         let refresh = !gesture_start && !self.acting_now(ACTION_QUIET);
         let wda = match self.route(g) {
-            Route::Wda(w) => w,
+            Route::Wda { client: w, .. } => w,
             // 原生控制：方向问 SpringBoard（lockdown 服务），尺寸是读界面时记下的（竖放）
             Route::Native => {
                 let rotation = self.native_rotation(g).await;

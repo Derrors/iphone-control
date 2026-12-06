@@ -155,15 +155,8 @@ impl Daemon {
             return Ok((ictl_l10n::tr!("已按 home", "Pressed home").into(), false));
         }
         let s = self.screen(g).await?;
-        let rot = self.hid_touch_rotation(g).await?;
         let (from, to) = ((s.width / 2.0, s.height - 2.0), (s.width / 2.0, s.height * 0.55));
-        self.hid_do(g, move |h| {
-            Box::pin(async move {
-                h.rotation = rot;
-                h.drag(from, to, 0.25).await
-            })
-        })
-        .await?;
+        self.hid_do_rotated(g, None, move |h| Box::pin(h.drag(from, to, 0.25))).await?;
         if self.native_reached_home(g).await {
             let text = ictl_l10n::tr!(
                 "已按 home(Home 键没反应,改为从屏幕底部上滑)",
@@ -216,17 +209,7 @@ impl Daemon {
         y: f64,
         rotation: Option<Rotation>,
     ) -> crate::error::Result<()> {
-        let rot = match rotation {
-            Some(r) => r,
-            None => self.hid_touch_rotation(g).await.map_err(Error::preflight)?,
-        };
-        self.hid_do(g, move |h| {
-            Box::pin(async move {
-                h.rotation = rot;
-                h.tap(x, y).await
-            })
-        })
-        .await
+        self.hid_do_rotated(g, rotation, move |h| Box::pin(h.tap(x, y))).await
     }
 
     pub(crate) async fn native_long_press_with_rotation(
@@ -237,17 +220,7 @@ impl Daemon {
         seconds: f64,
         rotation: Option<Rotation>,
     ) -> crate::error::Result<()> {
-        let rot = match rotation {
-            Some(r) => r,
-            None => self.hid_touch_rotation(g).await.map_err(Error::preflight)?,
-        };
-        self.hid_do(g, move |h| {
-            Box::pin(async move {
-                h.rotation = rot;
-                h.long_press(x, y, seconds).await
-            })
-        })
-        .await
+        self.hid_do_rotated(g, rotation, move |h| Box::pin(h.long_press(x, y, seconds))).await
     }
 
     /// Typing, natively: all text is pasted, the paste prompt answered, and the field read back before the

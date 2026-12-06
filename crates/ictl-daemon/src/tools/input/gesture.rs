@@ -77,27 +77,25 @@ impl Daemon {
         let measured = self.prepare_coordinates(g, view, true).await.map_err(Error::preflight)?;
         let pos = format!("({},{})", fmt_g(x), fmt_g(y));
         let times = if count > 1 { ictl_l10n::trf!(",连点 {count} 下", ", {count} times") } else { String::new() };
-        if let Some(w) = self.wda(g) {
-            // 只有连不上才退到 HID；超时说明请求已发出，再用 HID 做一遍可能点两次
-            let r = if count > 1 { w.multi_tap(x, y, count).await } else { w.tap(x, y).await };
-            match r {
-                Ok(()) => return Ok(ictl_l10n::trf!("已点击 {pos}{times}", "Tapped {pos}{times}")),
-                Err(WdaError::Unavailable(_)) if view.is_none() => {}
-                Err(e) => return Err(Error::wda_input(e)),
+        let native = match self.route(g) {
+            Route::Wda { client: w, then } => {
+                // 只有连不上才退到 HID；超时说明请求已发出，再用 HID 做一遍可能点两次
+                let r = if count > 1 { w.multi_tap(x, y, count).await } else { w.tap(x, y).await };
+                match r {
+                    Ok(()) => return Ok(ictl_l10n::trf!("已点击 {pos}{times}", "Tapped {pos}{times}")),
+                    Err(WdaError::Unavailable(_)) if view.is_none() && then.has_hid() => then == After::Native,
+                    Err(e) => return Err(Error::wda_input(e)),
+                }
             }
-        }
-        // natively HID is the way, not a fallback: the page's view was checked above as through WDA
-        let native = self.native(g);
-        if !native && view.is_some() {
-            return Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref())));
-        }
-        let rot = match measured {
-            Some(r) => r,
-            None => self.hid_touch_rotation(g).await.map_err(Error::preflight)?,
+            // natively HID is the way, not a fallback: the page's view was checked above as through WDA
+            Route::Native => true,
+            Route::Hid if view.is_none() => false,
+            Route::Hid | Route::Unavailable => {
+                return Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref())));
+            }
         };
-        self.hid_do(g, move |h| {
+        self.hid_do_rotated(g, measured, move |h| {
             Box::pin(async move {
-                h.rotation = rot;
                 for i in 0..count {
                     if i > 0 {
                         tokio::time::sleep(Duration::from_millis(ictl_wda::MULTI_TAP_GAP_MS)).await;
@@ -129,27 +127,24 @@ impl Daemon {
         let n = points.len();
         let list: Vec<String> = points.iter().map(|(x, y)| format!("({},{})", fmt_g(*x), fmt_g(*y))).collect();
         let list = list.join(" ");
-        if let Some(w) = self.wda(g) {
-            match w.tap_sequence(points).await {
+        let native = match self.route(g) {
+            Route::Wda { client: w, then } => match w.tap_sequence(points).await {
                 Ok(()) => {
                     return Ok(ictl_l10n::trf!(
                         "在一个手势里依次点了 {n} 个点:{list}",
                         "Tapped {n} points in one gesture: {list}"
                     ));
                 }
-                Err(WdaError::Unavailable(_)) => {}
+                Err(WdaError::Unavailable(_)) if then.has_hid() => then == After::Native,
                 Err(e) => return Err(e.into()),
-            }
-        }
-        let native = self.native(g);
-        let rot = match measured {
-            Some(r) => r,
-            None => self.hid_touch_rotation(g).await?,
+            },
+            Route::Native => true,
+            Route::Hid => false,
+            Route::Unavailable => return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into()),
         };
         let pts = points.to_vec();
-        self.hid_do(g, move |h| {
+        self.hid_do_rotated(g, measured, move |h| {
             Box::pin(async move {
-                h.rotation = rot;
                 for (i, (x, y)) in pts.into_iter().enumerate() {
                     if i > 0 {
                         tokio::time::sleep(Duration::from_millis(ictl_wda::SEQUENCE_GAP_MS)).await;
@@ -187,24 +182,29 @@ impl Daemon {
                 rotation
             } else {
                 // Clients without a view id can use the HID fallback.
-                let fresh = match self.wda(g) {
-                    Some(wda) => wda.rotation().await.ok(),
-                    None => None,
+                let wda_or_after = match self.route(g) {
+                    Route::Wda { client: wda, then } => match wda.rotation().await.ok() {
+                        Some(r) => Ok(r),
+                        None => Err(then),
+                    },
+                    Route::Native => Err(After::Native),
+                    Route::Hid => Err(After::Hid),
+                    Route::Unavailable => Err(After::None),
                 };
-                match fresh {
-                    Some(r) => {
+                match wda_or_after {
+                    Ok(r) => {
                         self.observe_rotation(g, r, crate::core::RotationSource::Wda).await;
                         r
                     }
                     // no HID fallback below iOS 27: as `send_touch` says it, so the page sends the whole gesture
-                    None if !hid_supported(g.conn.info.as_ref()) => {
+                    Err(After::None) => {
                         return Err(Response::Error {
                             message: wda_down(&g.conn.state, g.conn.info.as_ref()),
                             retry_as_gesture: true,
                             failure: None,
                         });
                     }
-                    None => self.hid_touch_rotation(g).await.map_err(Response::error)?,
+                    Err(After::Native | After::Hid) => self.hid_touch_rotation(g).await.map_err(Response::error)?,
                 }
             };
             g.session.hid.touch_rotation = Some(rotation);
@@ -284,26 +284,26 @@ impl Daemon {
         view: Option<&str>,
     ) -> crate::error::Result<String> {
         let measured = self.prepare_coordinates(g, view, true).await.map_err(Error::preflight)?;
+        let (px, py, s) = (fmt_g(x), fmt_g(y), fmt_g(seconds));
         // as for a tap: without WDA (or when it can't be reached) by HID where the phone has it, unless the point was
         // measured on the page's view through WDA
-        let by_hid = match self.route(g) {
-            Route::Wda(w) => match w.touch_and_hold(x, y, seconds).await {
-                Ok(()) => false,
-                Err(WdaError::Unavailable(_)) if view.is_none() && hid_supported(g.conn.info.as_ref()) => true,
+        let native = match self.route(g) {
+            Route::Wda { client: w, then } => match w.touch_and_hold(x, y, seconds).await {
+                Ok(()) => {
+                    return Ok(ictl_l10n::trf!("已长按 ({px},{py}) {s} 秒", "Long-pressed ({px},{py}) for {s} s"));
+                }
+                Err(WdaError::Unavailable(_)) if view.is_none() && then.has_hid() => then == After::Native,
                 Err(e) => return Err(Error::wda_input(e)),
             },
             Route::Native => true,
-            Route::Hid if view.is_none() => true,
+            Route::Hid if view.is_none() => false,
             Route::Hid | Route::Unavailable => {
                 return Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref())));
             }
         };
-        if by_hid {
-            Box::pin(self.native_long_press_with_rotation(g, x, y, seconds, measured)).await?;
-        }
-        let (px, py, s) = (fmt_g(x), fmt_g(y), fmt_g(seconds));
+        Box::pin(self.native_long_press_with_rotation(g, x, y, seconds, measured)).await?;
         // said like the other gestures when HID stood in for WDA (natively it is the way, not a fallback)
-        if by_hid && !self.native(g) {
+        if !native {
             return Ok(ictl_l10n::trf!(
                 "已长按 ({px},{py}) {s} 秒(经 HID)",
                 "Long-pressed ({px},{py}) for {s} s (via HID)"
@@ -325,39 +325,37 @@ impl Daemon {
         if hold > 0.0 {
             desc = ictl_l10n::trf!("{desc},先按住 {} 秒", "{desc}, held {} s first", fmt_g(hold));
         }
-        if let Some(w) = self.wda(g) {
-            match w.swipe_into_polling(from, to, (hold * 1000.0) as u64, (seconds * 1000.0) as u64).await {
-                // 滑动请求不等惯性滚动（等的话设置不对能卡十几秒），这里等列表停下再返回：
-                // 列表还在滚时下一次点击只会让它停住，点不到东西
-                // someone watches the screen ([`crate::protocol::WATCHED`]): they see when it stops
-                Ok(()) if watched => {
-                    w.end_polling().await;
-                    g.cache.swiped_tree = None;
-                    g.cache.swiped_snap = None;
-                    return Ok(ictl_l10n::trf!("已滑动 {desc}", "Swiped {desc}"));
+        let native = match self.route(g) {
+            Route::Wda { client: w, then } => {
+                match w.swipe_into_polling(from, to, (hold * 1000.0) as u64, (seconds * 1000.0) as u64).await {
+                    // 滑动请求不等惯性滚动（等的话设置不对能卡十几秒），这里等列表停下再返回：
+                    // 列表还在滚时下一次点击只会让它停住，点不到东西
+                    // someone watches the screen ([`crate::protocol::WATCHED`]): they see when it stops
+                    Ok(()) if watched => {
+                        w.end_polling().await;
+                        g.cache.swiped_tree = None;
+                        g.cache.swiped_snap = None;
+                        return Ok(ictl_l10n::trf!("已滑动 {desc}", "Swiped {desc}"));
+                    }
+                    Ok(()) => {
+                        let vertical = (to.1 - from.1).abs() >= (to.0 - from.0).abs();
+                        let (note, tree) = wait_scrolled(w, vertical).await;
+                        g.cache.swiped_tree = tree.map(|(t, still)| crate::core::Swiped::now(t, still));
+                        g.cache.swiped_snap = None;
+                        return Ok(ictl_l10n::trf!("已滑动 {desc}{note}", "Swiped {desc}{note}"));
+                    }
+                    Err(WdaError::Unavailable(_)) if view.is_none() && then.has_hid() => then == After::Native,
+                    Err(e) => return Err(Error::wda_input(e)),
                 }
-                Ok(()) => {
-                    let vertical = (to.1 - from.1).abs() >= (to.0 - from.0).abs();
-                    let (note, tree) = wait_scrolled(w, vertical).await;
-                    g.cache.swiped_tree = tree.map(|(t, still)| crate::core::Swiped::now(t, still));
-                    g.cache.swiped_snap = None;
-                    return Ok(ictl_l10n::trf!("已滑动 {desc}{note}", "Swiped {desc}{note}"));
-                }
-                Err(WdaError::Unavailable(_)) if view.is_none() => {}
-                Err(e) => return Err(Error::wda_input(e)),
             }
-        }
-        let native = self.native(g);
-        if view.is_some() && !native {
-            return Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref())));
-        }
-        let rot = match measured {
-            Some(r) => r,
-            None => self.hid_touch_rotation(g).await.map_err(Error::preflight)?,
+            Route::Native => true,
+            Route::Hid if view.is_none() => false,
+            Route::Hid | Route::Unavailable => {
+                return Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref())));
+            }
         };
-        self.hid_do(g, move |h| {
+        self.hid_do_rotated(g, measured, move |h| {
             Box::pin(async move {
-                h.rotation = rot;
                 if hold > 0.0 { h.held_drag(from, to, hold, seconds).await } else { h.drag(from, to, seconds).await }
             })
         })

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::core::{Daemon, DeviceProfile, Inner};
+use crate::core::{Daemon, DeviceProfile, Inner, Route};
 use crate::machine::DeviceState;
 
 impl Daemon {
@@ -423,15 +423,14 @@ impl Daemon {
         }
         if !native {
             out.push("== WDA".into());
-        }
-        match self.wda(g) {
-            _ if native => {}
-            Some(w) if w.ready().await.unwrap_or(false) => {
-                out.push(ictl_l10n::tr!("✅ WDA 就绪", "✅ WDA ready").into())
-            }
-            _ => {
-                out.push(ictl_l10n::trf!("❌ WDA 不可用：{}", "❌ WDA unavailable: {}", self.state_describe(g)));
-                fails += 1;
+            match self.route(g) {
+                Route::Wda { client: w, .. } if w.ready().await.unwrap_or(false) => {
+                    out.push(ictl_l10n::tr!("✅ WDA 就绪", "✅ WDA ready").into())
+                }
+                Route::Wda { .. } | Route::Native | Route::Hid | Route::Unavailable => {
+                    out.push(ictl_l10n::trf!("❌ WDA 不可用：{}", "❌ WDA unavailable: {}", self.state_describe(g)));
+                    fails += 1;
+                }
             }
         }
 

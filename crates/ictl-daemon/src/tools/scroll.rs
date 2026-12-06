@@ -53,7 +53,7 @@ impl Daemon {
             {
                 // Intermediate native scroll viewports skipped SpringBoard overlay walks; check overlays once at the
                 // end so alerts and `g.cache.elements` are accurate for follow-up actions without an extra app walk.
-                if scrolls > 0 && self.native(g) {
+                if scrolls > 0 && matches!(self.route(g), Route::Native) {
                     if let (Some(t), Some(app_pid)) = (g.session.tunnel.as_mut(), tree.app_pid) {
                         let (overlays, overlays_cutoff) = t.ax_overlays_report(app_pid).await;
                         let has_overlay = overlays.iter().any(|e| e.traits & ictl_ax::tree::trait_bit::STATUS_BAR == 0);

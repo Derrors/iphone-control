@@ -23,51 +23,58 @@ impl Daemon {
         };
         self.ensure_unlocked(g).await?;
         let xctest_first = ways(g).home_via_xctest;
-        if let Some(w) = self.wda(g) {
-            let mut home_worked = None;
-            let r = if hid_button == Button::Home {
-                match press_home(w, xctest_first, !watched).await {
-                    Ok(Home::Alert { text, pressed }) => {
-                        let text = blocking(&text);
-                        return Ok((
-                            match (pressed, watched) {
-                                (false, _) => ictl_l10n::trf!(
-                                    "{text},按 Home 不会生效,没有按;{TAP_ALERT}",
-                                    "{text}, pressing Home would have no effect, not pressed; {TAP_ALERT_EN}"
-                                ),
-                                // the person at the control page sees the alert, and taps it there
-                                (true, true) => ictl_l10n::trf!(
-                                    "{text},按 Home 没有生效,先点弹窗上的按钮",
-                                    "{text}, pressing Home had no effect; first tap a button on the alert"
-                                ),
-                                (true, false) => ictl_l10n::trf!(
-                                    "{text},按 Home 没有生效,没有再按;{TAP_ALERT}",
-                                    "{text}, pressing Home had no effect, not pressed again; {TAP_ALERT_EN}"
-                                ),
-                            },
-                            true,
-                        ));
+        let fallback = match self.route(g) {
+            Route::Wda { client: w, then } => {
+                let mut home_worked = None;
+                let r = if hid_button == Button::Home {
+                    match press_home(w, xctest_first, !watched).await {
+                        Ok(Home::Alert { text, pressed }) => {
+                            let text = blocking(&text);
+                            return Ok((
+                                match (pressed, watched) {
+                                    (false, _) => ictl_l10n::trf!(
+                                        "{text},按 Home 不会生效,没有按;{TAP_ALERT}",
+                                        "{text}, pressing Home would have no effect, not pressed; {TAP_ALERT_EN}"
+                                    ),
+                                    // the person at the control page sees the alert, and taps it there
+                                    (true, true) => ictl_l10n::trf!(
+                                        "{text},按 Home 没有生效,先点弹窗上的按钮",
+                                        "{text}, pressing Home had no effect; first tap a button on the alert"
+                                    ),
+                                    (true, false) => ictl_l10n::trf!(
+                                        "{text},按 Home 没有生效,没有再按;{TAP_ALERT}",
+                                        "{text}, pressing Home had no effect, not pressed again; {TAP_ALERT_EN}"
+                                    ),
+                                },
+                                true,
+                            ));
+                        }
+                        Ok(Home::Pressed(text, worked)) => {
+                            home_worked = worked;
+                            Ok(text)
+                        }
+                        Err(e) => Err(e),
                     }
-                    Ok(Home::Pressed(text, worked)) => {
-                        home_worked = worked;
-                        Ok(text)
-                    }
-                    Err(e) => Err(e),
+                } else {
+                    w.press_button(wda_name).await.map(|()| ictl_l10n::trf!("已按 {button}", "Pressed {button}"))
+                };
+                if let Some(via_xctest) = home_worked {
+                    self.learn(g, |w| w.home_via_xctest = via_xctest);
                 }
-            } else {
-                w.press_button(wda_name).await.map(|()| ictl_l10n::trf!("已按 {button}", "Pressed {button}"))
-            };
-            if let Some(via_xctest) = home_worked {
-                self.learn(g, |w| w.home_via_xctest = via_xctest);
+                match r {
+                    Ok(text) => return Ok((text, false)),
+                    Err(WdaError::Unavailable(_)) if then.has_hid() => then,
+                    Err(e) => return Err(e.into()),
+                }
             }
-            match r {
-                Ok(text) => return Ok((text, false)),
-                Err(WdaError::Unavailable(_)) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        if hid_button == Button::Home && self.native(g) {
-            return Box::pin(self.native_home(g, watched)).await;
+            Route::Native => After::Native,
+            Route::Hid => After::Hid,
+            Route::Unavailable => After::None,
+        };
+        match fallback {
+            After::Native if hid_button == Button::Home => return Box::pin(self.native_home(g, watched)).await,
+            After::Native | After::Hid => {}
+            After::None => return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into()),
         }
         self.hid_do(g, |h| Box::pin(h.press(hid_button))).await?;
         Ok((ictl_l10n::trf!("已按 {button}", "Pressed {button}"), false))
@@ -75,9 +82,8 @@ impl Daemon {
 
     pub(super) async fn lock_screen(&self, g: &mut Inner) -> crate::error::Result<String> {
         let via_wda = ways(g).lock_via_wda;
-        // Ok(way)：用 way 锁上了；Err：WDA 两种办法没锁上的原因（WDA 不可用时为空），退到 HID
-        let outcome = match self.route(g) {
-            Route::Wda(w) => {
+        let way = match self.route(g) {
+            Route::Wda { client: w, then } => {
                 // 已经锁着就不按：熄屏时再按电源键会把屏幕点亮
                 if matches!(w.locked().await, Ok(true)) {
                     return self.locked_now(g);
@@ -97,24 +103,22 @@ impl Daemon {
                         Err(why) => failed.push(why.to_string()),
                     }
                 }
-                worked.ok_or(failed)
+                match worked {
+                    Some(way) => Some(way),
+                    // WDA 在、只是没锁上：没有 HID 后备时如实说两种办法各自怎么了，不能说成「WDA 不可用」
+                    None if !then.has_hid() => return Err(lock_failed(&failed).into()),
+                    None => None,
+                }
             }
             Route::Native => {
                 // 已经锁着就不按（同上）
                 if self.native_locked(g).await.unwrap_or(false) {
                     return self.locked_now(g);
                 }
-                Err(Vec::new())
+                None
             }
-            Route::Hid | Route::Unavailable => Err(Vec::new()),
-        };
-        let way = match outcome {
-            Ok(way) => Some(way),
-            // WDA 在、只是没锁上：没有 HID 后备时如实说两种办法各自怎么了，不能说成「WDA 不可用」
-            Err(failed) if !failed.is_empty() && !hid_supported(g.conn.info.as_ref()) => {
-                return Err(lock_failed(&failed).into());
-            }
-            Err(_) => None,
+            Route::Hid => None,
+            Route::Unavailable => return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into()),
         };
         if let Some(way) = way {
             let wda = way == LockWay::Wda;

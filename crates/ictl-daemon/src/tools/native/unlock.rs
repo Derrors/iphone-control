@@ -136,17 +136,8 @@ impl Screen for NativeScreen<'_> {
     }
 
     async fn swipe(&mut self, from: (f64, f64), to: (f64, f64), ms: u64) -> ScreenResult<()> {
-        let rot = self.d.hid_touch_rotation(self.g).await.map_err(step)?;
         let seconds = ms as f64 / 1000.0;
-        self.d
-            .hid_do(self.g, move |h| {
-                Box::pin(async move {
-                    h.rotation = rot;
-                    h.drag(from, to, seconds).await
-                })
-            })
-            .await
-            .map_err(step)
+        self.d.hid_do_rotated(self.g, None, move |h| Box::pin(h.drag(from, to, seconds))).await.map_err(step)
     }
 
     async fn tap(&mut self, x: f64, y: f64, _press_ms: u64) -> ScreenResult<()> {

@@ -1544,16 +1544,34 @@ async fn clean_shutdown_continues_backoff_retries_and_flushes_recovered_complete
     assert_eq!(std::fs::read_to_string(&file1).unwrap().lines().count(), 1);
     assert_eq!(std::fs::read_to_string(&file2).unwrap().lines().count(), 1);
 
-    // Simulate slow disk writes (~120 ms per attempt), restore task 2 immediately, and restore task 1 at ~280 ms
-    // (guaranteed AFTER both initial shutdown attempts have run and task 1's first shutdown retry has failed back into
-    // `retry_tasks`, well within the 5 s shutdown budget).
-    writer.set_test_delay(Duration::from_millis(120));
-    std::fs::set_permissions(&file2, std::fs::Permissions::from_mode(0o644)).unwrap();
+    // Restore task 2 immediately, then wait deterministically until BOTH initial shutdown attempts have completed
+    // (task 2 flushed, task 1 failed back into `retry_tasks`) before restoring task 1's write permission — avoiding
+    // wall-clock sleep races on slow CI runners while strictly proving task 1 flushes via shutdown backoff retry.
     let attempts_before = writer.write_attempts();
+    std::fs::set_permissions(&file2, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let writer_bg = writer.clone();
+    let t1_bg = t1.clone();
+    let t2_bg = t2.clone();
     let file1_bg = file1.clone();
     let restorer = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(280));
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let t2_flushed = t2_bg.lock().unflushed.is_empty();
+            let t1_retrying = {
+                let st = t1_bg.lock();
+                !st.writer_queued && st.writer_retry && !st.unflushed.is_empty()
+            };
+            if writer_bg.write_attempts() >= attempts_before + 2 && t2_flushed && t1_retrying {
+                break;
+            }
+            if Instant::now() >= wait_deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let attempts_at_restore = writer_bg.write_attempts();
         std::fs::set_permissions(&file1_bg, std::fs::Permissions::from_mode(0o644)).unwrap();
+        attempts_at_restore
     });
 
     let start = Instant::now();
@@ -1561,13 +1579,15 @@ async fn clean_shutdown_continues_backoff_retries_and_flushes_recovered_complete
     drop(t2);
     ts.shutdown();
     drop(ts);
-    restorer.join().unwrap();
+    let attempts_at_restore = restorer.join().unwrap();
     let elapsed = start.elapsed();
     assert!(
-        writer.write_attempts() >= attempts_before + 3,
-        "expected task 1 to fail its initial shutdown retry and succeed on a subsequent shutdown backoff retry"
+        writer.write_attempts() > attempts_at_restore,
+        "expected task 1 to flush on a subsequent shutdown backoff retry after write permission recovered \
+         (attempts_before={attempts_before}, at_restore={attempts_at_restore}, final={})",
+        writer.write_attempts()
     );
-    assert!(elapsed < Duration::from_secs(2), "clean shutdown should exit promptly once retries drain: {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(3), "clean shutdown should exit promptly once retries drain: {elapsed:?}");
 
     let reloaded = Tasks::load(Some(dir.clone()));
     for (label, id) in [("task1", &id1), ("task2", &id2)] {

@@ -13,14 +13,18 @@ pub fn host_dir() -> io::Result<PathBuf> {
     directory()
 }
 
-fn directory() -> io::Result<PathBuf> {
+fn directory_with(root: bool, get: &dyn Fn(&str) -> Option<OsString>) -> io::Result<PathBuf> {
     // Independent of the socket, XDG runtime directory and executable: a second Viewer, even
     // one talking to a different socket, or a direct WDA client must still count as active.
-    if crate::running_as_root() {
-        return Ok(crate::default_data_dir());
+    if root {
+        return Ok(crate::SYSTEM_DATA_DIR.into());
     }
-    Ok(PathBuf::from(std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is not set"))?)
+    Ok(PathBuf::from(get("HOME").ok_or_else(|| io::Error::other("HOME is not set"))?)
         .join(".local/share/iphone-control"))
+}
+
+fn directory() -> io::Result<PathBuf> {
+    directory_with(crate::running_as_root(), &|k| std::env::var_os(k))
 }
 
 fn lock(dir: &Path, operation: libc::c_int) -> io::Result<File> {
@@ -188,5 +192,46 @@ mod tests {
         drop(update);
         once_free(&dir, libc::LOCK_SH);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn host_dir_pins_existing_resolution_and_ignores_all_xdg_vars() {
+        let lookup = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().rev().find(|(key, _)| *key == k).map(|(_, v)| OsString::from(v))
+        };
+
+        // Non-root with HOME set
+        assert_eq!(
+            directory_with(false, &lookup(&[("HOME", "/home/u")])).unwrap(),
+            PathBuf::from("/home/u/.local/share/iphone-control")
+        );
+        // Setting ANY XDG_* or ICTL_* variable must never change host_dir
+        let polluted = lookup(&[
+            ("HOME", "/home/u"),
+            ("XDG_DATA_HOME", "/other/data"),
+            ("XDG_CONFIG_HOME", "/other/config"),
+            ("XDG_CACHE_HOME", "/other/cache"),
+            ("XDG_RUNTIME_DIR", "/other/run"),
+            (crate::env::DATA_DIR, "/other/ictl"),
+            (crate::env::SOCKET, "/other/ctl.sock"),
+        ]);
+        assert_eq!(directory_with(false, &polluted).unwrap(), PathBuf::from("/home/u/.local/share/iphone-control"));
+        assert_eq!(directory_with(true, &polluted).unwrap(), PathBuf::from(crate::SYSTEM_DATA_DIR));
+
+        // Relative HOME preserved as-is
+        assert_eq!(
+            directory_with(false, &lookup(&[("HOME", "rel/home")])).unwrap(),
+            PathBuf::from("rel/home/.local/share/iphone-control")
+        );
+        // Missing HOME returns error
+        let err = directory_with(false, &lookup(&[("XDG_DATA_HOME", "/other/data")])).unwrap_err();
+        assert!(err.to_string().contains("HOME is not set"), "{err}");
+        // Pre-fix behavior (updated in E1-b implementation commit): empty HOME yields relative `.local/share/iphone-control`
+        assert_eq!(
+            directory_with(false, &lookup(&[("HOME", "")])).unwrap(),
+            PathBuf::from(".local/share/iphone-control")
+        );
+        // Root returns SYSTEM_DATA_DIR even with no HOME
+        assert_eq!(directory_with(true, &lookup(&[])).unwrap(), PathBuf::from(crate::SYSTEM_DATA_DIR));
     }
 }

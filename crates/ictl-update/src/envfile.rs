@@ -22,8 +22,12 @@ pub fn config_dir() -> PathBuf {
     instance::config_dir()
 }
 
+pub(crate) fn home_with(get: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    get("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+}
+
 pub fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+    home_with(&|k| std::env::var_os(k))
 }
 
 pub fn path() -> PathBuf {
@@ -174,5 +178,17 @@ mod tests {
         let hit = ictl_protocol::env::active_removed_with(|k| map.get(k).cloned());
         let names: Vec<&str> = hit.iter().map(|v| v.name).collect();
         assert_eq!(names, vec![first]);
+    }
+
+    #[test]
+    fn home_pins_existing_resolution() {
+        let lookup = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().rev().find(|(key, _)| *key == k).map(|(_, v)| std::ffi::OsString::from(v))
+        };
+        assert_eq!(home_with(&lookup(&[("HOME", "/home/u")])), PathBuf::from("/home/u"));
+        assert_eq!(home_with(&lookup(&[("HOME", "rel/home")])), PathBuf::from("rel/home"));
+        assert_eq!(home_with(&lookup(&[])), PathBuf::from("/"));
+        // Pre-fix behavior (updated in E1-b implementation commit): empty HOME yields ""
+        assert_eq!(home_with(&lookup(&[("HOME", "")])), PathBuf::from(""));
     }
 }

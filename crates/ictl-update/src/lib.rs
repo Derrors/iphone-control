@@ -185,14 +185,18 @@ pub(crate) fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<(
     write_atomic(path, &serde_json::to_vec(value)?)
 }
 
-fn state_dir(repo: &str) -> PathBuf {
-    std::env::var_os("XDG_CACHE_HOME")
+fn state_dir_with(repo: &str, get: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    get("XDG_CACHE_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| crate::envfile::home().join(".cache"))
+        .unwrap_or_else(|| crate::envfile::home_with(get).join(".cache"))
         .join("iphone-control/updates")
         .join(repo)
         .join(target().unwrap_or("unsupported"))
+}
+
+fn state_dir(repo: &str) -> PathBuf {
+    state_dir_with(repo, &|k| std::env::var_os(k))
 }
 
 fn policy_file(repo: &str, exe: &Path, method: InstallMethod) -> PathBuf {
@@ -918,5 +922,32 @@ mod tests {
         assert_eq!(managed(&release, "0.2.0", true), Availability::Available);
         assert_eq!(managed(&release, "0.2.0", false), Availability::ManualOnly, "no signing keys in this build");
         assert_eq!(managed(&release, "0.2.1-rc.1", true), Availability::ManualOnly, "prerelease install");
+    }
+
+    #[test]
+    fn state_dir_pins_existing_resolution() {
+        let lookup = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().rev().find(|(key, _)| *key == k).map(|(_, v)| std::ffi::OsString::from(v))
+        };
+        let suffix = PathBuf::from("iphone-control/updates/owner/repo").join(target().unwrap_or("unsupported"));
+        assert_eq!(
+            state_dir_with("owner/repo", &lookup(&[("HOME", "/home/u"), ("XDG_CACHE_HOME", "/var/cache/u")])),
+            PathBuf::from("/var/cache/u").join(&suffix)
+        );
+        assert_eq!(
+            state_dir_with("owner/repo", &lookup(&[("HOME", "/home/u"), ("XDG_CACHE_HOME", "")])),
+            PathBuf::from("/home/u/.cache").join(&suffix)
+        );
+        assert_eq!(
+            state_dir_with("owner/repo", &lookup(&[("HOME", "/home/u"), ("XDG_CACHE_HOME", "rel/cache")])),
+            PathBuf::from("rel/cache").join(&suffix)
+        );
+        assert_eq!(
+            state_dir_with("owner/repo", &lookup(&[("HOME", "rel/home")])),
+            PathBuf::from("rel/home/.cache").join(&suffix)
+        );
+        assert_eq!(state_dir_with("owner/repo", &lookup(&[])), PathBuf::from("/.cache").join(&suffix));
+        // Pre-fix behavior (updated in E1-b implementation commit): empty HOME yields relative `.cache/...`
+        assert_eq!(state_dir_with("owner/repo", &lookup(&[("HOME", "")])), PathBuf::from(".cache").join(&suffix));
     }
 }

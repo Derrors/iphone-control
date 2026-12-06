@@ -649,15 +649,8 @@ impl VideoPipeline {
         match (payload[0] >> 1) & 0x3f {
             32..=34 => self.asm.record_param_nal_at(payload, timestamp),
             NAL_TYPE_AP => {
-                let mut off = HEVC_NAL_HEADER_LEN;
-                while off + 2 <= payload.len() {
-                    let size = u16::from_be_bytes([payload[off], payload[off + 1]]) as usize;
-                    off += 2;
-                    let Some(nal) = payload.get(off..off + size) else {
-                        break;
-                    };
+                for nal in ap_nals(payload).map_while(std::result::Result::ok) {
                     self.asm.record_param_nal_at(nal, timestamp);
-                    off += size;
                 }
             }
             _ => {}
@@ -674,15 +667,8 @@ impl VideoPipeline {
         match ntype {
             NAL_TYPE_AP => {
                 self.reset_fu();
-                let mut off = HEVC_NAL_HEADER_LEN;
-                while off + 2 <= payload.len() {
-                    let size = u16::from_be_bytes([payload[off], payload[off + 1]]) as usize;
-                    off += 2;
-                    let Some(nal) = payload.get(off..off + size) else {
-                        break;
-                    };
+                for nal in ap_nals(payload).map_while(std::result::Result::ok) {
                     self.asm.push_nal(nal);
-                    off += size;
                 }
             }
             NAL_TYPE_FU => {
@@ -756,6 +742,41 @@ fn record_param_into(params: &mut [Option<Vec<u8>>; 3], raw_nal: &[u8]) -> Optio
     Some(idx)
 }
 
+/// Zero-allocation iterator over length-prefixed NAL units inside an RFC 7798 HEVC Aggregation Packet (AP, type 48).
+/// Yields `Ok(nal)` for each complete NAL unit and a single terminal `Err(())` if a length prefix extends past the end
+/// of `payload`, so strict callers (like [`is_param_only_payload`]) can reject truncated packets while tolerant callers
+/// stop at the last complete NAL.
+struct ApNals<'a> {
+    payload: &'a [u8],
+    off: usize,
+}
+
+impl<'a> Iterator for ApNals<'a> {
+    type Item = std::result::Result<&'a [u8], ()>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.off + 2 > self.payload.len() {
+            return None;
+        }
+        let size = u16::from_be_bytes([self.payload[self.off], self.payload[self.off + 1]]) as usize;
+        self.off += 2;
+        match self.off.checked_add(size).and_then(|end| self.payload.get(self.off..end)) {
+            Some(nal) => {
+                self.off += size;
+                Some(Ok(nal))
+            }
+            None => {
+                self.off = self.payload.len();
+                Some(Err(()))
+            }
+        }
+    }
+}
+
+fn ap_nals(payload: &[u8]) -> ApNals<'_> {
+    ApNals { payload, off: HEVC_NAL_HEADER_LEN }
+}
+
 /// Extracts HEVC parameter-set NAL units (VPS=32, SPS=33, PPS=34) from a single-NAL or aggregation RTP payload into
 /// `params`.
 fn collect_param_sets_into(params: &mut [Option<Vec<u8>>; 3], payload: &[u8]) {
@@ -767,15 +788,8 @@ fn collect_param_sets_into(params: &mut [Option<Vec<u8>>; 3], payload: &[u8]) {
             let _ = record_param_into(params, payload);
         }
         NAL_TYPE_AP => {
-            let mut off = HEVC_NAL_HEADER_LEN;
-            while off + 2 <= payload.len() {
-                let size = u16::from_be_bytes([payload[off], payload[off + 1]]) as usize;
-                off += 2;
-                let Some(nal) = payload.get(off..off + size) else {
-                    break;
-                };
+            for nal in ap_nals(payload).map_while(std::result::Result::ok) {
                 let _ = record_param_into(params, nal);
-                off += size;
             }
         }
         _ => {}
@@ -1187,20 +1201,13 @@ fn payload_starts_mid_picture(payload: &[u8]) -> bool {
             fu_type <= 31 && payload.get(3).is_some_and(|&b| b & 0x80 == 0)
         }
         NAL_TYPE_AP => {
-            let mut off = HEVC_NAL_HEADER_LEN;
-            while off + 2 <= payload.len() {
-                let size = u16::from_be_bytes([payload[off], payload[off + 1]]) as usize;
-                off += 2;
-                let Some(nal) = payload.get(off..off + size) else {
-                    break;
-                };
+            for nal in ap_nals(payload).map_while(std::result::Result::ok) {
                 if nal.len() >= HEVC_NAL_HEADER_LEN {
                     let t = (nal[0] >> 1) & 0x3f;
                     if t <= 31 {
                         return !raw_vcl_is_first_slice(nal);
                     }
                 }
-                off += size;
             }
             false
         }
@@ -1219,13 +1226,7 @@ fn payload_has_sps_or_pps_without_vps(payload: &[u8]) -> bool {
         NAL_TYPE_AP => {
             let mut has_vps = false;
             let mut has_sps_or_pps = false;
-            let mut off = HEVC_NAL_HEADER_LEN;
-            while off + 2 <= payload.len() {
-                let size = u16::from_be_bytes([payload[off], payload[off + 1]]) as usize;
-                off += 2;
-                let Some(nal) = payload.get(off..off + size) else {
-                    break;
-                };
+            for nal in ap_nals(payload).map_while(std::result::Result::ok) {
                 if nal.len() >= HEVC_NAL_HEADER_LEN {
                     match (nal[0] >> 1) & 0x3f {
                         32 => has_vps = true,
@@ -1233,7 +1234,6 @@ fn payload_has_sps_or_pps_without_vps(payload: &[u8]) -> bool {
                         _ => {}
                     }
                 }
-                off += size;
             }
             has_sps_or_pps && !has_vps
         }
@@ -1251,13 +1251,8 @@ fn is_param_only_payload(payload: &[u8]) -> bool {
         32..=34 => true,
         NAL_TYPE_AP => {
             let mut count = 0usize;
-            let mut off = HEVC_NAL_HEADER_LEN;
-            while off + 2 <= payload.len() {
-                let size = u16::from_be_bytes([payload[off], payload[off + 1]]) as usize;
-                off += 2;
-                let Some(nal) = payload.get(off..off + size) else {
-                    return false;
-                };
+            for item in ap_nals(payload) {
+                let Ok(nal) = item else { return false };
                 if nal.len() < HEVC_NAL_HEADER_LEN {
                     return false;
                 }
@@ -1266,7 +1261,6 @@ fn is_param_only_payload(payload: &[u8]) -> bool {
                     return false;
                 }
                 count += 1;
-                off += size;
             }
             count > 0
         }
@@ -2141,5 +2135,29 @@ mod tests {
         let types: Vec<Option<u8>> = nal_units(&f_ok.data).into_iter().map(nal_type).collect();
         assert_eq!(types, vec![Some(32), Some(33), Some(34), Some(20), Some(20)]);
         assert!(!p_ok.take_keyframe_wanted());
+    }
+
+    #[test]
+    fn ap_nals_handles_complete_empty_and_truncated_packets() {
+        // Complete AP yields every NAL unit cleanly.
+        let full = build_ap(&[TEST_VPS, TEST_SPS, TEST_PPS]);
+        let items: Vec<_> = ap_nals(&full).collect();
+        assert_eq!(items, vec![Ok(TEST_VPS), Ok(TEST_SPS), Ok(TEST_PPS)]);
+        assert!(is_param_only_payload(&full));
+
+        // Header-only AP (no entries) yields empty and is not considered param-only.
+        let empty = [NAL_TYPE_AP << 1, 0x01];
+        assert!(ap_nals(&empty).next().is_none());
+        assert!(!is_param_only_payload(&empty));
+
+        // Truncated second NAL yields the first complete NAL followed by a single terminal Err(()).
+        let mut truncated = build_ap(&[TEST_VPS, TEST_SPS]);
+        truncated.pop();
+        let items: Vec<_> = ap_nals(&truncated).collect();
+        assert_eq!(items, vec![Ok(TEST_VPS), Err(())]);
+        // Tolerant callers keep the leading complete NAL; strict is_param_only_payload rejects truncation.
+        let tolerant: Vec<_> = ap_nals(&truncated).map_while(std::result::Result::ok).collect();
+        assert_eq!(tolerant, vec![TEST_VPS]);
+        assert!(!is_param_only_payload(&truncated));
     }
 }

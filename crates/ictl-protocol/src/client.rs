@@ -42,74 +42,8 @@ fn restarting(socket: &std::path::Path) -> bool {
         .is_ok_and(|t| t.elapsed().is_ok_and(|e| e < RESTART_RECENT))
 }
 
-/// Opens a [`Request::MjpegStream`] for `expect_udid` (the device the page shows): `Ok(Ok(stream))` reads WDA's MJPEG
-/// answer from its first byte (buffered past the daemon's line); closing it ends the stream. `Ok(Err(why))` when the
-/// daemon can't, `Err` when it can't be reached
-pub async fn open_mjpeg_stream(
-    socket: &std::path::Path,
-    expect_udid: Option<&str>,
-) -> std::io::Result<Result<tokio::io::BufReader<tokio::net::UnixStream>, String>> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let mut stream = BufReader::new(connect(socket).await?);
-    let mut v = serde_json::to_value(Request::MjpegStream)?;
-    if let Some(o) = v.as_object_mut() {
-        o.insert(LANG.into(), ictl_l10n::lang().code().into());
-        if let Some(u) = expect_udid {
-            o.insert(EXPECT_UDID.into(), u.into());
-        }
-    }
-    let mut line = v.to_string();
-    line.push('\n');
-    stream.get_mut().write_all(line.as_bytes()).await?;
-    let mut first = String::new();
-    tokio::time::timeout(std::time::Duration::from_secs(30), stream.read_line(&mut first))
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "MJPEG stream: no answer"))??;
-    Ok(match serde_json::from_str::<Response>(&first).map_err(std::io::Error::other)? {
-        Response::Error { message, .. } => Err(message),
-        _ => Ok(stream),
-    })
-}
-
-/// Opens a [`Request::WdaForward`] to WDA's port on `udid`, which the daemon must be controlling: `Ok(Ok(..))` with
-/// the connection (bytes both ways from here on; buffered, as the answer line was read off it), `Ok(Err(why))` when the
-/// daemon won't, `Err` when it can't be reached
-pub async fn open_wda_forward(
-    socket: &std::path::Path,
-    udid: &str,
-) -> std::io::Result<Result<tokio::io::BufReader<tokio::net::UnixStream>, String>> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let mut stream = BufReader::new(connect(socket).await?);
-    let mut v = serde_json::to_value(Request::WdaForward { udid: udid.to_owned() })?;
-    if let Some(o) = v.as_object_mut() {
-        o.insert(LANG.into(), ictl_l10n::lang().code().into());
-    }
-    let mut line = v.to_string();
-    line.push('\n');
-    stream.get_mut().write_all(line.as_bytes()).await?;
-    let mut first = String::new();
-    tokio::time::timeout(std::time::Duration::from_secs(30), stream.read_line(&mut first))
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "WDA forward: no answer"))??;
-    Ok(match serde_json::from_str::<Response>(&first).map_err(std::io::Error::other)? {
-        Response::Error { message, .. } => Err(message),
-        _ => Ok(stream),
-    })
-}
-
-/// Opens a [`Request::ScreenStream`]: `Ok(Ok(..))` with the reading half (buffered: it may already hold the first
-/// messages) and the writing half, `Ok(Err(why))` when the daemon can't stream, `Err` when it can't be reached
-pub async fn open_screen_stream(
-    socket: &std::path::Path,
-    expect_udid: Option<&str>,
-    low_bandwidth: bool,
-) -> std::io::Result<
-    Result<(tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>, tokio::net::unix::OwnedWriteHalf), String>,
-> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let stream = connect(socket).await?;
-    let (r, mut w) = stream.into_split();
-    let mut v = serde_json::to_value(Request::ScreenStream)?;
+fn stream_request_line(req: &Request, expect_udid: Option<&str>, low_bandwidth: bool) -> std::io::Result<String> {
+    let mut v = serde_json::to_value(req)?;
     if let Some(o) = v.as_object_mut() {
         o.insert(LANG.into(), ictl_l10n::lang().code().into());
         if let Some(u) = expect_udid {
@@ -121,16 +55,73 @@ pub async fn open_screen_stream(
     }
     let mut line = v.to_string();
     line.push('\n');
-    w.write_all(line.as_bytes()).await?;
-    let mut r = BufReader::with_capacity(256 * 1024, r);
+    Ok(line)
+}
+
+async fn read_stream_reply<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut tokio::io::BufReader<R>,
+    timeout_msg: &'static str,
+) -> std::io::Result<Result<(), String>> {
+    use tokio::io::AsyncBufReadExt;
     let mut first = String::new();
-    tokio::time::timeout(std::time::Duration::from_secs(30), r.read_line(&mut first))
+    tokio::time::timeout(std::time::Duration::from_secs(30), reader.read_line(&mut first))
         .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "screen stream: no answer"))??;
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, timeout_msg))??;
     Ok(match serde_json::from_str::<Response>(&first).map_err(std::io::Error::other)? {
         Response::Error { message, .. } => Err(message),
-        _ => Ok((r, w)),
+        _ => Ok(()),
     })
+}
+
+async fn open_buffered_stream(
+    socket: &std::path::Path,
+    req: &Request,
+    expect_udid: Option<&str>,
+    timeout_msg: &'static str,
+) -> std::io::Result<Result<tokio::io::BufReader<tokio::net::UnixStream>, String>> {
+    use tokio::io::{AsyncWriteExt, BufReader};
+    let mut stream = BufReader::new(connect(socket).await?);
+    let line = stream_request_line(req, expect_udid, false)?;
+    stream.get_mut().write_all(line.as_bytes()).await?;
+    Ok(read_stream_reply(&mut stream, timeout_msg).await?.map(|()| stream))
+}
+
+/// Opens a [`Request::MjpegStream`] for `expect_udid` (the device the page shows): `Ok(Ok(stream))` reads WDA's MJPEG
+/// answer from its first byte (buffered past the daemon's line); closing it ends the stream. `Ok(Err(why))` when the
+/// daemon can't, `Err` when it can't be reached
+pub async fn open_mjpeg_stream(
+    socket: &std::path::Path,
+    expect_udid: Option<&str>,
+) -> std::io::Result<Result<tokio::io::BufReader<tokio::net::UnixStream>, String>> {
+    open_buffered_stream(socket, &Request::MjpegStream, expect_udid, "MJPEG stream: no answer").await
+}
+
+/// Opens a [`Request::WdaForward`] to WDA's port on `udid`, which the daemon must be controlling: `Ok(Ok(..))` with
+/// the connection (bytes both ways from here on; buffered, as the answer line was read off it), `Ok(Err(why))` when the
+/// daemon won't, `Err` when it can't be reached
+pub async fn open_wda_forward(
+    socket: &std::path::Path,
+    udid: &str,
+) -> std::io::Result<Result<tokio::io::BufReader<tokio::net::UnixStream>, String>> {
+    open_buffered_stream(socket, &Request::WdaForward { udid: udid.to_owned() }, None, "WDA forward: no answer").await
+}
+
+/// Opens a [`Request::ScreenStream`]: `Ok(Ok(..))` with the reading half (buffered: it may already hold the first
+/// messages) and the writing half, `Ok(Err(why))` when the daemon can't stream, `Err` when it can't be reached
+pub async fn open_screen_stream(
+    socket: &std::path::Path,
+    expect_udid: Option<&str>,
+    low_bandwidth: bool,
+) -> std::io::Result<
+    Result<(tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>, tokio::net::unix::OwnedWriteHalf), String>,
+> {
+    use tokio::io::{AsyncWriteExt, BufReader};
+    let stream = connect(socket).await?;
+    let (r, mut w) = stream.into_split();
+    let line = stream_request_line(&Request::ScreenStream, expect_udid, low_bandwidth)?;
+    w.write_all(line.as_bytes()).await?;
+    let mut r = BufReader::with_capacity(256 * 1024, r);
+    Ok(read_stream_reply(&mut r, "screen stream: no answer").await?.map(|()| (r, w)))
 }
 
 /// 请求里带上这个键（值为 true）：客户端发完请求不半关闭连接，守护进程据此把「读到 EOF」当成调用方已经走了，
@@ -466,5 +457,78 @@ pub async fn task_list(socket: &std::path::Path) -> Result<Vec<TaskInfo>, String
         Response::Text { text, .. } => serde_json::from_str(&text).map_err(|e| e.to_string()),
         Response::Error { message, .. } => Err(message),
         Response::Image { caption, .. } => Err(caption),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn open_stream_helpers_preserve_buffered_bytes_and_surface_errors() {
+        let dir = ictl_fs::short_temp_dir("ps");
+        let sock = dir.join("s.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+
+        let server = tokio::spawn(async move {
+            // 1. ScreenStream: send streaming reply + immediate frame payload in a single write.
+            let (conn, _) = listener.accept().await.unwrap();
+            let mut conn = BufReader::new(conn);
+            let mut req_line = String::new();
+            conn.read_line(&mut req_line).await.unwrap();
+            let req: serde_json::Value = serde_json::from_str(&req_line).unwrap();
+            assert_eq!(req["op"], "screen_stream");
+            assert_eq!(req[EXPECT_UDID], "PHONE-1");
+            assert_eq!(req[LOW_BANDWIDTH], true);
+            let mut reply = serde_json::to_string(&Response::text("streaming")).unwrap();
+            reply.push('\n');
+            reply.push_str("FRAME1");
+            conn.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            drop(conn);
+
+            // 2. MjpegStream: return daemon error.
+            let (conn, _) = listener.accept().await.unwrap();
+            let mut conn = BufReader::new(conn);
+            req_line.clear();
+            conn.read_line(&mut req_line).await.unwrap();
+            let req: serde_json::Value = serde_json::from_str(&req_line).unwrap();
+            assert_eq!(req["op"], "mjpeg_stream");
+            assert_eq!(req[EXPECT_UDID], "PHONE-2");
+            let mut reply = serde_json::to_string(&Response::error("no mjpeg")).unwrap();
+            reply.push('\n');
+            conn.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            drop(conn);
+
+            // 3. WdaForward: send streaming reply + immediate payload bytes.
+            let (conn, _) = listener.accept().await.unwrap();
+            let mut conn = BufReader::new(conn);
+            req_line.clear();
+            conn.read_line(&mut req_line).await.unwrap();
+            let req: serde_json::Value = serde_json::from_str(&req_line).unwrap();
+            assert_eq!(req["op"], "wda_forward");
+            assert_eq!(req["udid"], "PHONE-3");
+            assert!(req.get(EXPECT_UDID).is_none());
+            let mut reply = serde_json::to_string(&Response::text("ok")).unwrap();
+            reply.push('\n');
+            reply.push_str("HTTP/1.1 200 OK");
+            conn.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        });
+
+        let (mut sr, _sw) = open_screen_stream(&sock, Some("PHONE-1"), true).await.unwrap().unwrap();
+        let mut payload = Vec::new();
+        sr.read_to_end(&mut payload).await.unwrap();
+        assert_eq!(payload, b"FRAME1", "screen stream must preserve bytes buffered past the first reply line");
+
+        let err = open_mjpeg_stream(&sock, Some("PHONE-2")).await.unwrap().unwrap_err();
+        assert_eq!(err, "no mjpeg");
+
+        let mut fwd = open_wda_forward(&sock, "PHONE-3").await.unwrap().unwrap();
+        let mut fwd_bytes = Vec::new();
+        fwd.read_to_end(&mut fwd_bytes).await.unwrap();
+        assert_eq!(fwd_bytes, b"HTTP/1.1 200 OK");
+
+        server.await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -137,11 +137,10 @@ pub(crate) async fn device_setup(cli: &Cli) -> anyhow::Result<String> {
     );
     // 前几步直接问 usbmuxd，重签却由守护进程做：它每 10 秒巡检一次才认到手机。手机刚重启完、usbmuxd 刚重启时
     // 这里会先看到手机，马上请求重签就报「手机未连接」，所以先等守护进程认到同一台
-    let target = device.udid.clone();
     let seen = wait_until(Duration::from_secs(60), Duration::from_secs(2), || async {
-        snapshot(socket).await.is_ok_and(|s| {
-            s.state != ictl_daemon::machine::DeviceState::Absent && s.device.as_ref().is_none_or(|d| d.udid == target)
-        })
+        snapshot(socket)
+            .await
+            .is_ok_and(|s| s.state != ictl_daemon::machine::DeviceState::Absent && snapshot_device_is(&s, &device.udid))
     })
     .await;
     if !seen {
@@ -173,7 +172,7 @@ pub(crate) async fn device_setup(cli: &Cli) -> anyhow::Result<String> {
     }
 
     println!("{}", ictl_l10n::tr!("[6/6] 等待 WDA 启动", "[6/6] Waiting for WDA to start"));
-    let ready_now = snapshot(socket).await.is_ok_and(|s| s.state == ictl_daemon::machine::DeviceState::Ready);
+    let ready_now = snapshot(socket).await.is_ok_and(|s| snapshot_ready_for(&s, &device.udid));
     if !ready_now {
         println!(
             "{}",
@@ -190,10 +189,7 @@ pub(crate) async fn device_setup(cli: &Cli) -> anyhow::Result<String> {
             )
         );
     }
-    let ready = wait_until(Duration::from_secs(600), Duration::from_secs(10), || async {
-        snapshot(socket).await.map(|s| s.state == ictl_daemon::machine::DeviceState::Ready).unwrap_or(false)
-    })
-    .await;
+    let ready = wait_device_ready(socket, &device.udid, Duration::from_secs(600), Duration::from_secs(10)).await;
     println!(
         "  {}",
         if ready {
@@ -206,6 +202,21 @@ pub(crate) async fn device_setup(cli: &Cli) -> anyhow::Result<String> {
         }
     );
     Ok(device.udid)
+}
+
+/// Returns whether snapshot `s` belongs to `udid` (matched case-insensitively, or with no device UDID populated yet).
+fn snapshot_device_is(s: &ictl_daemon::Snapshot, udid: &str) -> bool {
+    s.device.as_ref().is_none_or(|d| d.udid.eq_ignore_ascii_case(udid))
+}
+
+/// Returns whether snapshot `s` reports `Ready` for `udid`.
+fn snapshot_ready_for(s: &ictl_daemon::Snapshot, udid: &str) -> bool {
+    s.state == ictl_daemon::machine::DeviceState::Ready && snapshot_device_is(s, udid)
+}
+
+/// Polls the daemon snapshot until `udid` reaches `DeviceState::Ready` or `timeout` elapses.
+async fn wait_device_ready(socket: &Path, udid: &str, timeout: Duration, every: Duration) -> bool {
+    wait_until(timeout, every, || async { snapshot(socket).await.is_ok_and(|s| snapshot_ready_for(&s, udid)) }).await
 }
 
 /// A step of the phone's setup, done by the instance that holds the phone (docs/dev/multi-instance-plan.md 4.5): the
@@ -262,12 +273,7 @@ async fn native_setup(socket: &Path, udid: &str) -> anyhow::Result<()> {
             "[6/6] Waiting for the phone to get ready (mounting the developer disk image, connecting to the accessibility service; keep the phone unlocked)"
         )
     );
-    let ready = wait_until(Duration::from_secs(300), Duration::from_secs(3), || async {
-        snapshot(socket).await.is_ok_and(|s| {
-            s.state == ictl_daemon::machine::DeviceState::Ready && s.device.as_ref().is_none_or(|d| d.udid == udid)
-        })
-    })
-    .await;
+    let ready = wait_device_ready(socket, udid, Duration::from_secs(300), Duration::from_secs(3)).await;
     println!(
         "  {}",
         if ready {
@@ -280,4 +286,30 @@ async fn native_setup(socket: &Path, udid: &str) -> anyhow::Result<()> {
         }
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot_with(state: ictl_daemon::machine::DeviceState, udid: Option<&str>) -> ictl_daemon::Snapshot {
+        let mut s: ictl_daemon::Snapshot = serde_json::from_value(serde_json::json!({ "state": state })).unwrap();
+        s.device = udid.map(|u| ictl_device::DeviceInfo { udid: u.to_owned(), ..Default::default() });
+        s
+    }
+
+    #[test]
+    fn snapshot_ready_for_matches_target_udid_case_insensitively() {
+        use ictl_daemon::machine::DeviceState;
+        let target = "00008130-00000000000000AA";
+        assert!(snapshot_device_is(&snapshot_with(DeviceState::Absent, Some(target)), target));
+        assert!(snapshot_device_is(&snapshot_with(DeviceState::Absent, Some("00008130-00000000000000aa")), target));
+        assert!(snapshot_device_is(&snapshot_with(DeviceState::Absent, None), target));
+        assert!(!snapshot_device_is(&snapshot_with(DeviceState::Absent, Some("00008130-00000000000000BB")), target));
+        assert!(snapshot_ready_for(&snapshot_with(DeviceState::Ready, Some(target)), target));
+        assert!(snapshot_ready_for(&snapshot_with(DeviceState::Ready, Some("00008130-00000000000000aa")), target));
+        assert!(snapshot_ready_for(&snapshot_with(DeviceState::Ready, None), target));
+        assert!(!snapshot_ready_for(&snapshot_with(DeviceState::Ready, Some("00008130-00000000000000BB")), target));
+        assert!(!snapshot_ready_for(&snapshot_with(DeviceState::Absent, Some(target)), target));
+    }
 }

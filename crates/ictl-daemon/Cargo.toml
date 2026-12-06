@@ -36,4 +36,5 @@ sha2.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+ictl-fs = { workspace = true, features = ["test-hooks"] }
 ictl-wda = { workspace = true, features = ["test-hooks"] }

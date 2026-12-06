@@ -39,6 +39,33 @@ mod hooks {
 #[cfg(any(test, feature = "test-hooks"))]
 pub use hooks::take_synced_dirs;
 
+/// Creates and returns a fresh short `0700` temporary directory under `/tmp` so Unix domain socket paths inside it
+/// (e.g. `dir.join("s.sock")`) stay well below macOS's 104-byte `SUN_LEN` limit even when `std::env::temp_dir()`
+/// resolves to a long `/var/folders/.../T/` path. Keep `tag` short (a few ASCII chars).
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn short_temp_dir(tag: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let salt = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0) & 0xffff;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    for _ in 0..1024 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = Path::new("/tmp").join(format!("ictl-{tag}-{pid:x}-{salt:04x}-{seq:x}"));
+        match builder.create(&dir) {
+            Ok(()) => return dir,
+            // Never adopt an existing directory: a pre-created entry in /tmp could be owned by
+            // another local user and hijack sockets created inside it.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("failed to create short temp dir {}: {e}", dir.display()),
+        }
+    }
+    panic!("failed to allocate unique short temp dir under /tmp for tag {tag:?}");
+}
+
 /// `dir` synced: the entries made, renamed or removed in it are on disk when it returns.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(any(test, feature = "test-hooks"))]
@@ -309,5 +336,26 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().collect();
         assert_eq!(left.len(), 1, "failed write must remove temp file");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn short_temp_dir_is_unique_private_and_under_sun_len() {
+        let d1 = short_temp_dir("ut");
+        let d2 = short_temp_dir("ut");
+        assert_ne!(d1, d2);
+        for d in [&d1, &d2] {
+            assert!(d.starts_with("/tmp"), "must live under /tmp: {}", d.display());
+            let meta = std::fs::metadata(d).unwrap();
+            assert!(meta.is_dir());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+            let sock = d.join("s.sock");
+            assert!(
+                sock.as_os_str().len() < 104,
+                "socket path {} ({} bytes) must fit macOS SUN_LEN (104)",
+                sock.display(),
+                sock.as_os_str().len()
+            );
+            std::fs::remove_dir_all(d).unwrap();
+        }
     }
 }

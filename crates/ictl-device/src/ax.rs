@@ -22,7 +22,10 @@ const OVERLAY_BUDGET: Duration = Duration::from_secs(2);
 impl From<ictl_ax::AxError> for DeviceError {
     fn from(e: ictl_ax::AxError) -> Self {
         match e {
-            ictl_ax::AxError::Timeout(what) => Self::AxUnanswered(format!("remoteAXService: {what}").into()),
+            ictl_ax::AxError::Timeout(detail) => Self::AxUnanswered(format!("remoteAXService: {detail}").into()),
+            ictl_ax::AxError::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut => {
+                Self::Timeout(format!("remoteAXService: {io}").into())
+            }
             other => Self::Idevice(other.to_string()),
         }
     }
@@ -117,14 +120,7 @@ impl Tunnel {
                 DeviceError::AxUnanswered(ictl_l10n::text!("连接无障碍服务", "connect to the accessibility service"))
             })?;
             let hs_wait = rem2.min(CONNECT_WAIT);
-            let s = limit(ictl_l10n::text!("连接无障碍服务", "connect to the accessibility service"), hs_wait, async {
-                Ok(AxSession::connect(stream, hs_wait).await?)
-            })
-            .await
-            .map_err(|e| match e {
-                DeviceError::Timeout(what) => DeviceError::AxUnanswered(what),
-                e => e,
-            })?;
+            let s = AxSession::connect(stream, hs_wait).await?;
             self.ax = Some(s);
         }
         Ok(self.ax.as_ref().expect("just opened"))
@@ -190,14 +186,16 @@ impl Tunnel {
                     (app, elements, app_cutoff) =
                         resolve_retry_result(prev_app, prev_els, new_app, retry_els, retry_cutoff);
                 }
-                Err(e) if is_timeout_err(&e) && !prev_els.is_empty() => {
-                    // Reconnect or frontmost lookup exhausted `walk_deadline`: preserve the first read's root object
-                    // and elements together so identity remains consistent within the budget.
-                    app = prev_app;
-                    elements = prev_els;
-                    app_cutoff = Some(ictl_ax::WalkCutoff::Timeout);
-                }
-                Err(e) => return Err(e),
+                Err(e) => match resolve_retry_err(prev_els.is_empty(), walk_deadline, Instant::now(), e) {
+                    RetryErrAction::KeepPrevious => {
+                        // Reconnect or frontmost lookup exhausted `walk_deadline`: preserve the first read's root
+                        // object and elements together so identity remains consistent within the budget.
+                        app = prev_app;
+                        elements = prev_els;
+                        app_cutoff = Some(ictl_ax::WalkCutoff::Timeout);
+                    }
+                    RetryErrAction::Return(err) => return Err(err),
+                },
             }
         }
         if let Some(reason) = app_cutoff {
@@ -308,23 +306,33 @@ impl Tunnel {
                             });
                         }
                     }
-                    let (retry_els, retry_cutoff) = match self.ax_within(walk_deadline).await {
+                    let walk_res = match self.ax_within(walk_deadline).await {
                         Ok(s) => match remaining_budget(walk_deadline, Instant::now()) {
-                            Some(walk_rem) => s.walk_report(new_app, WALK_LIMIT, walk_rem, prune).await?,
-                            None => (Vec::new(), Some(ictl_ax::WalkCutoff::Timeout)),
+                            Some(walk_rem) => {
+                                s.walk_report(new_app, WALK_LIMIT, walk_rem, prune).await.map_err(DeviceError::from)
+                            }
+                            None => Ok((Vec::new(), Some(ictl_ax::WalkCutoff::Timeout))),
                         },
-                        Err(e) if is_timeout_err(&e) => (Vec::new(), Some(ictl_ax::WalkCutoff::Timeout)),
-                        Err(e) => return Err(e),
+                        Err(e) => Err(e),
+                    };
+                    let (retry_els, retry_cutoff) = match walk_res {
+                        Ok(ok) => ok,
+                        Err(e) => match resolve_retry_err(prev_els.is_empty(), walk_deadline, Instant::now(), e) {
+                            RetryErrAction::KeepPrevious => (Vec::new(), Some(ictl_ax::WalkCutoff::Timeout)),
+                            RetryErrAction::Return(err) => return Err(err),
+                        },
                     };
                     (app, elements, app_cutoff) =
                         resolve_retry_result(prev_app, prev_els, new_app, retry_els, retry_cutoff);
                 }
-                Err(e) if is_timeout_err(&e) && !prev_els.is_empty() => {
-                    app = prev_app;
-                    elements = prev_els;
-                    app_cutoff = Some(ictl_ax::WalkCutoff::Timeout);
-                }
-                Err(e) => return Err(e),
+                Err(e) => match resolve_retry_err(prev_els.is_empty(), walk_deadline, Instant::now(), e) {
+                    RetryErrAction::KeepPrevious => {
+                        app = prev_app;
+                        elements = prev_els;
+                        app_cutoff = Some(ictl_ax::WalkCutoff::Timeout);
+                    }
+                    RetryErrAction::Return(err) => return Err(err),
+                },
             }
         }
         if elements.is_empty() && !(had_initial_elements && app_cutoff == Some(ictl_ax::WalkCutoff::Timeout)) {
@@ -556,6 +564,31 @@ fn is_timeout_err(e: &DeviceError) -> bool {
     matches!(e, DeviceError::Timeout(_) | DeviceError::AxUnanswered(_))
 }
 
+#[derive(Debug)]
+enum RetryErrAction {
+    /// Preserve the first read's non-empty elements with [`ictl_ax::WalkCutoff::Timeout`].
+    KeepPrevious,
+    /// Propagate the resolved error.
+    Return(DeviceError),
+}
+
+/// Resolves an error from a reconnect retry in [`Tunnel::ax_screen`] / [`Tunnel::ax_system_alert`].
+///
+/// - When the first read already returned elements (`!prev_els_empty`) and retry timed out, keeps the first read.
+/// - When the first read was empty (`prev_els_empty`) and retry hit `AxUnanswered` solely because `walk_deadline` ran
+///   out, returns [`nothing_read`] so the restart trigger is unchanged while accurately blaming the empty read rather
+///   than whichever sub-step ran out of leftover budget.
+/// - Tunnel/write timeouts (`DeviceError::Timeout`) and full-budget `AxUnanswered` keep their original error.
+fn resolve_retry_err(prev_els_empty: bool, walk_deadline: Instant, now: Instant, err: DeviceError) -> RetryErrAction {
+    if !prev_els_empty && is_timeout_err(&err) {
+        return RetryErrAction::KeepPrevious;
+    }
+    if prev_els_empty && matches!(err, DeviceError::AxUnanswered(_)) && remaining_budget(walk_deadline, now).is_none() {
+        return RetryErrAction::Return(nothing_read());
+    }
+    RetryErrAction::Return(err)
+}
+
 /// Resolves a reconnect retry's outcome against the first read `(prev_app, prev_els)`.
 ///
 /// Reuses `(prev_app, prev_els)` on a timed-out empty retry ONLY when `new_app.pid == prev_app.pid` (same app
@@ -634,7 +667,9 @@ async fn frontmost_until<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
         let Some(rem) = remaining_budget(deadline, Instant::now()) else {
             return match last_protocol_err {
                 Some(e) => Err(ictl_ax::AxError::Protocol(e).into()),
-                None => Err(DeviceError::AxUnanswered("remoteAXService: frontmost_app".into())),
+                None => Err(DeviceError::AxUnanswered(
+                    "remoteAXService: frontmost_app [phase=budget, waited=0ms/0ms]".into(),
+                )),
             };
         };
         match s.frontmost_app_within(rem).await {
@@ -680,15 +715,37 @@ mod wedge_tests {
         assert!(!is_springboard_front(None, 42));
     }
 
-    /// remoteAXService not answering is an error of its own (the daemon restarts axauditd for it), worded as before
+    /// remoteAXService not answering is an error of its own (the daemon restarts axauditd for it), carrying structured
+    /// diagnostics, while a write-stalled I/O timeout maps to `DeviceError::Timeout` (tunnel rebuild, never axauditd restart).
     #[test]
     fn an_unanswered_accessibility_service_is_told_apart_and_reads_as_a_timeout() {
-        let e = DeviceError::from(ictl_ax::AxError::Timeout("deviceAPIVersion"));
+        let detail = ictl_ax::TimeoutDetail {
+            op: ictl_ax::TimeoutOp::DeviceApiVersion,
+            phase: ictl_ax::TimeoutPhase::Reply,
+            waited: Duration::from_secs(2),
+            budget: Duration::from_secs(2),
+            skipped_replies: 0,
+            session_age: Duration::from_secs(2),
+            since_last_frame: None,
+        };
+        let expected = format!("remoteAXService: {detail}");
+        let e = DeviceError::from(ictl_ax::AxError::Timeout(detail));
+        assert!(matches!(&e, DeviceError::AxUnanswered(w) if w.to_string() == expected), "{e:?}");
+        assert_eq!(e.to_string(), DeviceError::Timeout(expected.into()).to_string());
+
+        let stalled = ictl_ax::AxError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "writing frontmost_app [phase=write, waited=80ms/80ms, session=100ms, last_frame=10ms]",
+        ));
+        let mapped = DeviceError::from(stalled);
         assert!(
-            matches!(&e, DeviceError::AxUnanswered(w) if w.to_string() == "remoteAXService: deviceAPIVersion"),
-            "{e:?}"
+            matches!(&mapped, DeviceError::Timeout(w) if w.to_string().contains("remoteAXService: writing frontmost_app [phase=write,")),
+            "stalled write must map to DeviceError::Timeout (tunnel rebuild), got {mapped:?}"
         );
-        assert_eq!(e.to_string(), DeviceError::Timeout("remoteAXService: deviceAPIVersion".into()).to_string());
+
+        let broken =
+            DeviceError::from(ictl_ax::AxError::Io(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")));
+        assert!(matches!(broken, DeviceError::Idevice(_)), "{broken:?}");
     }
 
     /// An app that reads no elements at all is axauditd stuck too (restarted for), and says what it said before
@@ -1305,5 +1362,59 @@ mod wedge_tests {
             "genuine full-timeout hang must report AxUnanswered: {err2:?}"
         );
         server2.abort();
+    }
+
+    #[test]
+    fn resolve_retry_err_classifies_empty_and_nonempty_retries() {
+        let now = Instant::now();
+        let expired = now;
+        let remaining = now + Duration::from_secs(2);
+        let ax_detail = || {
+            DeviceError::AxUnanswered(
+                "remoteAXService: frontmost_app [phase=reply, waited=2000ms/2000ms, session=3000ms, last_frame=2000ms]"
+                    .into(),
+            )
+        };
+        let write_stall = || {
+            DeviceError::Timeout(
+                "remoteAXService: writing frontmost_app [phase=write, waited=80ms/80ms, session=200ms, last_frame=50ms]"
+                    .into(),
+            )
+        };
+
+        // Non-empty first read: both AxUnanswered and Timeout preserve the first read; non-timeout propagates.
+        assert!(matches!(resolve_retry_err(false, expired, now, ax_detail()), RetryErrAction::KeepPrevious));
+        assert!(matches!(resolve_retry_err(false, expired, now, write_stall()), RetryErrAction::KeepPrevious));
+        assert!(matches!(
+            resolve_retry_err(false, expired, now, DeviceError::Idevice("boom".into())),
+            RetryErrAction::Return(DeviceError::Idevice(ref m)) if m == "boom"
+        ));
+
+        // Empty first read + AxUnanswered + exhausted walk budget: returns nothing_read (keeps restart semantics
+        // without misattributing leftover-budget expiry to the sub-step).
+        match resolve_retry_err(true, expired, now, ax_detail()) {
+            RetryErrAction::Return(err) => {
+                assert!(matches!(err, DeviceError::AxUnanswered(_)), "{err:?}");
+                assert_eq!(err.to_string(), nothing_read().to_string());
+            }
+            RetryErrAction::KeepPrevious => panic!("empty first read must not KeepPrevious"),
+        }
+
+        // Empty first read + AxUnanswered + budget still remaining: preserves the rich diagnostic detail.
+        match resolve_retry_err(true, remaining, now, ax_detail()) {
+            RetryErrAction::Return(DeviceError::AxUnanswered(w)) => {
+                assert!(w.to_string().contains("frontmost_app [phase=reply,"), "{w}");
+            }
+            other => panic!("expected original AxUnanswered detail, got {other:?}"),
+        }
+
+        // Empty first read + DeviceError::Timeout (tunnel/write stall) even when budget expired: MUST remain Timeout
+        // so the daemon rebuilds the tunnel instead of misclassifying as nothing_read / restarting axauditd.
+        match resolve_retry_err(true, expired, now, write_stall()) {
+            RetryErrAction::Return(DeviceError::Timeout(w)) => {
+                assert!(w.to_string().contains("writing frontmost_app [phase=write,"), "{w}");
+            }
+            other => panic!("expected Timeout to be preserved, got {other:?}"),
+        }
     }
 }

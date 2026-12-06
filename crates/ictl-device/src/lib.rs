@@ -772,6 +772,13 @@ pub struct PendingRestore {
     change_count: Option<i64>,
 }
 
+impl PendingRestore {
+    #[doc(hidden)]
+    pub fn for_test(text: &str) -> Self {
+        Self { items: Vec::new(), text: text.to_owned(), change_count: None }
+    }
+}
+
 async fn write_back(
     pasteboard: &mut pasteboard::PasteboardPool,
     adapter: &mut AdapterHandle,

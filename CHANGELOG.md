@@ -24,6 +24,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - Fixed HEVC-to-H.264 control-page transcoding (used on Firefox and most Linux Chrome) holding back the final frame after motion stops by appending an HEVC Access Unit Delimiter after every frame via a shared `ffmpeg` pipeline helper.
 - Bounded CoreDevice tunnel adapter teardown (`Tunnel::close`) to 3 seconds so silently vanished Wi-Fi devices can no longer wedge the daemon device lock until watchdog termination.
 - Fixed frequent `remoteAXService: attributes` timeouts and 15-second tunnel stalls on iOS 27+ (over both USB and Wi-Fi when the HID screen stream is closed or right after unlock) by bumping `idevice` to `v0.1.68-6`, capping `CoreDeviceProxy` socket writes to 8192 bytes so outbound TLS records stay within iOS's 8192-byte per-read buffer.
+- Improved iOS 27+ accessibility timeout recovery and diagnostics: stalled tunnel writes now rebuild the tunnel instead of unnecessarily restarting the accessibility service, paste polling no longer restarts it on non-hang errors, and timeout logs report which step timed out.
 
 ## [0.3.8] - 2026-12-05
 

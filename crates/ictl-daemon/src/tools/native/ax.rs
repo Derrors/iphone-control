@@ -20,14 +20,109 @@ const LOCK_ASK_EVERY: Duration = Duration::from_secs(1);
 const ROTATION_FRESH: Duration = Duration::from_secs(1);
 
 /// Error split for [`Daemon::with_ax_retry`] so callers keep distinct tunnel vs AX error messages
-enum AxRetryErr {
+#[derive(Debug)]
+pub(super) enum AxRetryErr {
     Tunnel(ictl_device::DeviceError),
     Op(ictl_device::DeviceError),
+}
+
+impl AxRetryErr {
+    /// Returns the diagnostic reason when `remoteAXService` itself went unanswered (the only failure that may restart
+    /// `axauditd`), or `None` for tunnel timeouts, tunnel open errors, and protocol/I/O failures.
+    pub(super) fn ax_unanswered(&self) -> Option<String> {
+        match self {
+            Self::Op(ictl_device::DeviceError::AxUnanswered(why)) => Some(why.to_string()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn into_read_error(self) -> crate::error::Error {
+        match self {
+            Self::Tunnel(e) => {
+                ictl_l10n::trf!("读界面失败（建隧道）：{e}", "Reading the screen failed (tunnel): {e}").into()
+            }
+            Self::Op(e) => ictl_l10n::trf!("读界面失败：{e}", "Reading the screen failed: {e}").into(),
+        }
+    }
+}
+
+pub(super) trait AxRetryOps<Out> {
+    fn attempt(
+        &mut self,
+    ) -> impl std::future::Future<Output = std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError>>;
+    fn drop_tunnel(&mut self) -> impl std::future::Future<Output = ()>;
+    fn restart_stuck_ax(&mut self, why: &str) -> impl std::future::Future<Output = bool>;
+}
+
+/// Core retry state machine shared by [`Daemon::with_ax_retry`] and unit tests:
+/// - Tunnel/write timeouts (`tunnel_timed_out`) drop and rebuild the tunnel once without restarting `axauditd`.
+/// - Service-unanswered errors (`DeviceError::AxUnanswered`) restart `axauditd` once when `restart_stuck` is true.
+/// - All other errors return immediately without dropping the tunnel or restarting `axauditd`.
+pub(super) async fn run_ax_retry<Out, Ops: AxRetryOps<Out>>(
+    restart_stuck: bool,
+    mut ops: Ops,
+) -> std::result::Result<Out, AxRetryErr> {
+    let (mut restarted, mut rebuilt) = (false, false);
+    loop {
+        let r = match ops.attempt().await {
+            Ok(r) => r,
+            Err(e) => return Err(AxRetryErr::Tunnel(e)),
+        };
+        if tunnel_timed_out(&r) {
+            ops.drop_tunnel().await;
+            if !std::mem::replace(&mut rebuilt, true) {
+                continue;
+            }
+        }
+        if let Err(ictl_device::DeviceError::AxUnanswered(e)) = &r
+            && restart_stuck
+            && !restarted
+            && ops.restart_stuck_ax(&e.to_string()).await
+        {
+            restarted = true;
+            continue;
+        }
+        return r.map_err(AxRetryErr::Op);
+    }
+}
+
+pub(super) fn ax_restart_log_message(why: &str) -> String {
+    ictl_l10n::log_trf!(
+        "无障碍服务没有应答（{why}），已重启手机上的 axauditd",
+        "The accessibility service didn't answer ({why}), restarted axauditd on the phone"
+    )
 }
 
 trait AxCall {
     type Out;
     fn run<'t>(&mut self, t: &'t mut Tunnel) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't;
+}
+
+struct DaemonAxRetryOps<'a, C> {
+    daemon: &'a Daemon,
+    g: &'a mut Inner,
+    device: ictl_device::Device,
+    call: C,
+}
+
+impl<C: AxCall> AxRetryOps<C::Out> for DaemonAxRetryOps<'_, C> {
+    async fn attempt(&mut self) -> std::result::Result<ictl_device::Result<C::Out>, ictl_device::DeviceError> {
+        let t = self.daemon.ensure_tunnel(self.g, &self.device).await?;
+        let r = self.call.run(t).await;
+        if r.is_err() {
+            t.close_ax().await;
+        }
+        self.g.session.ax_used = Some(Instant::now());
+        Ok(r)
+    }
+
+    async fn drop_tunnel(&mut self) {
+        self.daemon.drop_tunnel(self.g).await;
+    }
+
+    async fn restart_stuck_ax(&mut self, why: &str) -> bool {
+        Box::pin(self.daemon.restart_stuck_ax(self.g, &self.device, why)).await
+    }
 }
 
 struct AxScreenCall {
@@ -68,36 +163,10 @@ impl Daemon {
         &self,
         g: &mut Inner,
         restart_stuck: bool,
-        mut call: C,
+        call: C,
     ) -> crate::error::Result<std::result::Result<C::Out, AxRetryErr>> {
         let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
-        let (mut restarted, mut rebuilt) = (false, false);
-        loop {
-            let t = match self.ensure_tunnel(g, &device).await {
-                Ok(t) => t,
-                Err(e) => return Ok(Err(AxRetryErr::Tunnel(e))),
-            };
-            let r = call.run(t).await;
-            if r.is_err() {
-                t.close_ax().await;
-            }
-            g.session.ax_used = Some(Instant::now());
-            if tunnel_timed_out(&r) {
-                self.drop_tunnel(g).await;
-                if !std::mem::replace(&mut rebuilt, true) {
-                    continue;
-                }
-            }
-            if let Err(ictl_device::DeviceError::AxUnanswered(e)) = &r
-                && restart_stuck
-                && !restarted
-                && Box::pin(self.restart_stuck_ax(g, &device, &e.to_string())).await
-            {
-                restarted = true;
-                continue;
-            }
-            return Ok(r.map_err(AxRetryErr::Op));
-        }
+        Ok(run_ax_retry(restart_stuck, DaemonAxRetryOps { daemon: self, g, device, call }).await)
     }
 
     /// One read of the screen through remoteAXService, as an element tree like WDA's `/source`: the frontmost app's
@@ -133,6 +202,29 @@ impl Daemon {
         self.ax_snapshot_with(g, wait, overlays, true).await
     }
 
+    /// Typed variant of [`Self::ax_snapshot_with`] preserving [`AxRetryErr`] so paste polling can distinguish
+    /// `AxUnanswered` from tunnel timeouts and protocol errors without matching formatted strings.
+    pub(super) async fn ax_snapshot_typed(
+        &self,
+        g: &mut Inner,
+        wait: Duration,
+        overlays: bool,
+        restart_stuck: bool,
+    ) -> crate::error::Result<std::result::Result<ictl_device::ax::AxScreen, AxRetryErr>> {
+        self.with_ax_retry(g, restart_stuck, AxScreenCall { wait, overlays }).await
+    }
+
+    /// Typed frontmost-PID lookup through [`Self::with_ax_retry`] so tunnel timeouts drop/rebuild the tunnel without
+    /// restarting `axauditd` and callers can inspect the exact error variant.
+    pub(super) async fn ax_frontmost_pid_typed(
+        &self,
+        g: &mut Inner,
+        wait: Duration,
+        restart_stuck: bool,
+    ) -> crate::error::Result<std::result::Result<i64, AxRetryErr>> {
+        self.with_ax_retry(g, restart_stuck, AxFrontmostPidCall(wait)).await
+    }
+
     /// [`Self::ax_snapshot`]; `restart_stuck`: an unanswered read may restart axauditd ([`Self::restart_stuck_ax`]).
     /// Not while pasting: an app waiting for the paste prompt's answer doesn't answer either, and a restarted
     /// axauditd gives the elements new references, so the field typed into isn't found again
@@ -143,13 +235,7 @@ impl Daemon {
         overlays: bool,
         restart_stuck: bool,
     ) -> crate::error::Result<ictl_device::ax::AxScreen> {
-        match self.with_ax_retry(g, restart_stuck, AxScreenCall { wait, overlays }).await? {
-            Ok(s) => Ok(s),
-            Err(AxRetryErr::Tunnel(e)) => {
-                Err(ictl_l10n::trf!("读界面失败（建隧道）：{e}", "Reading the screen failed (tunnel): {e}").into())
-            }
-            Err(AxRetryErr::Op(e)) => Err(ictl_l10n::trf!("读界面失败：{e}", "Reading the screen failed: {e}").into()),
-        }
+        self.ax_snapshot_typed(g, wait, overlays, restart_stuck).await?.map_err(AxRetryErr::into_read_error)
     }
 
     /// Lightweight system-alert snapshot ([`ictl_device::Tunnel::ax_system_alert`]) with the same tunnel/axauditd
@@ -159,13 +245,7 @@ impl Daemon {
         g: &mut Inner,
         wait: Duration,
     ) -> crate::error::Result<ictl_device::ax::AxScreen> {
-        match self.with_ax_retry(g, true, AxAlertCall(wait)).await? {
-            Ok(s) => Ok(s),
-            Err(AxRetryErr::Tunnel(e)) => {
-                Err(ictl_l10n::trf!("读界面失败（建隧道）：{e}", "Reading the screen failed (tunnel): {e}").into())
-            }
-            Err(AxRetryErr::Op(e)) => Err(ictl_l10n::trf!("读界面失败：{e}", "Reading the screen failed: {e}").into()),
-        }
+        self.with_ax_retry(g, true, AxAlertCall(wait)).await?.map_err(AxRetryErr::into_read_error)
     }
 
     /// remoteAXService didn't answer: unless that was already tried within [`AX_RESTART_EVERY`], end axauditd on the
@@ -183,10 +263,7 @@ impl Daemon {
         let Ok(t) = self.ensure_tunnel(g, device).await else { return false };
         match t.restart_ax_daemon().await {
             Ok(n) if n > 0 => {
-                self.log.log(&ictl_l10n::log_trf!(
-                    "无障碍服务没有应答（{why}），已重启手机上的 axauditd",
-                    "The accessibility service didn't answer ({why}), restarted axauditd on the phone"
-                ));
+                self.log.log(&ax_restart_log_message(why));
                 true
             }
             Ok(_) => false,

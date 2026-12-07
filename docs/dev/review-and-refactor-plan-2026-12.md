@@ -93,28 +93,40 @@ E1 排在最后，是因为它改 crate 边界和协议快照，横跨 6 个以�
 
 iPhone（iPhone16,2，iOS 27.2.1，USB）在 `f46f48a` 上的结果：`run.py` 170 次、`scenarios.py --lock --url` 77 项全部通过。耗时和 `173306a` 基本持平，输入文字的中位数从 3.44 秒变成 3.69 秒。「点标签后立刻按 Home」40 轮没有卡住，#312 之前 40 轮卡 11 轮；「不点标签直接按 Home」40 轮里有 1 轮花了 8.86 秒（见第六节）。
 
-下面这些项都还没在真机上验过。
+macOS（arm64，Darwin 27.2.0，未装 `ffmpeg`）+ iPhone（iPhone19,7，iOS 27.2.1）在 `d4c484b`（`v0.3.8`）上的全量回归结果（2026-12-07）：
 
-| # | 项目 | 要验什么 |
-|---|---|---|
-| 1 | A2 断网（#282） | Wi-Fi 手机静默消失后，`Tunnel::close` 不再把守护进程拖进 600 秒看门狗重启 |
-| 2 | 横竖屏旋转（#285） | 过期的 `view` 令牌被拒、新的点击落点准确、进行中的拖拽会释放 |
-| 3 | WDA 后台拉起（#286） | `ProcessControlClient::launch_with_options`；需要 iPad mini 5 / iPadOS 26.7.3，或显式指定 WDA 后端 |
-| 4 | C2 画面（#287） | 在 iPad（WDA/MJPEG 路径）上比对改前后的观感延迟和 ffmpeg CPU，对应 D21 的重新评估条件 |
-| 5 | C1 多页面（#287） | 局域网上开两个浏览器标签，把一个短暂切到后台，确认恢复是即时的（本机复现不出慢路径，所以这项存在） |
-| 6 | jktcp `v0.1.8-2` | 抓包 + 两台设备回归 |
-| 7 | idevice `v0.1.68-6` | 两台设备回归（本机只冒烟过 iPhone/iOS 27 原生路径） |
-| 8 | D-c1 性能（#294） | iPad 上比对 MJPEG relay 下沉前后的观感延迟与 ffmpeg CPU |
-| 9 | D-c1 settle（#294） | `-skip_loop_filter all` 改变了解码像素值，而缩略图喂给 `VISUAL_STILL`/`LOCAL_MOTION` 阈值；单测只校验了 argv 顺序，**settle 还能否正常收敛必须真机验** |
-| 10 | D-c1 冻结修复（#294） | 静止画面下丢掉最后一个 ack，画面不应冻结在倒数第二帧 |
+- **离线与宿主端**：`cargo fmt`（16 crates）、`cargo clippy --all-targets --all-features -D warnings`、`cargo doc`（含私有项 `-D warnings`）、`cargo test --workspace --all-features --locked`（1,121 passed / 0 failed）、`tests/viewer/*.test.mjs`（59/59）、`tests/check_regression_cases.py`（330 cases / 670 names / 0 missing）、`tests/device/test_*.py`（22/22）、`tests/terminal.py`（PTY）、`tests/viewer/smoke.mjs`（无头 Chrome 7/7）、`packaging/test_installer.py`（18/18）全部通过。
+- **USB 原生控制（iOS 27）**：`run.py --repeat 3`（51/51，51.9 s）、`scenarios.py --lock --url`（77/77，413.8 s）、`tasks.py` HTTP `/mcp` + Viewer（94/94，47.4 s，含 macOS `libproc` 409 自控拦截）、`tasks.py` stdio + `restart`（75/75，48.4 s，确认 #274 重启标为 `interrupted`）、#312 按 Home 压测（点标签+Home 15 轮中位 1.07 s / 最慢 1.10 s；直接 Home 15 轮中位 1.05 s / 最慢 1.14 s，0 错）、Viewer 认证/v3 Cookie/CSRF/只读令牌/SSE/重复 feed 409、HTTP MCP 跨 `viewer restart` 自动重连、#306 空 `HOME` 路径隔离、#257 英文切换、`kill -9` 异常重启自感知与残留屏幕流清理、开发者工具 `iphone_crash_reports` / `iphone_app_logs` 均通过（`#51 iphone_web_targets` 因手机未开 Safari 网页检查器未测）。
+- **USB WDA 后端（`ICTL_IOS_BACKEND=wda` + `IPHONE_CONTROL_VIEWER_CODEC=videotoolbox`）**：`resign --force`（`rsa 0.10` / `apple-codesign`）签名安装、后台拉起（3.9 s 就绪）与守护进程重启 0.75 s 无损接管、`run.py --repeat 3`（51/51，34.3 s）、`scenarios.py --lock --url`（77/77，445.9 s，5 次 WDA 逐位自动解锁 11.0–11.4 s）、`tasks.py` HTTP `/mcp` + `restart`（98/98，56.2 s）、`/stream` MJPEG、双标签并发 VideoToolbox 硬件 H.264（39 fps、`viewer` CPU 0.7%，无 `ffmpeg`）均通过。
+- **纯 Wi-Fi 原生控制**：`run.py --repeat 3`（51/51，61.4 s）、`scenarios.py --lock --url`（77/77，455.7 s，含 3 次 Wi-Fi 自动解锁 13.2–14.2 s）、`tasks.py` HTTP `/mcp` + Viewer（94/94，56.3 s）、双标签并发 Wi-Fi 原生 HEVC、#282 飞行模式静默断网、#295/#297 日志与清理、#298 离线 `wifi on` 提示、`ICTL_WIFI_DISCOVERY=self` 自研 Bonjour 发现（1.77 s 发现、3.86 s 就绪、`run.py` 17/17，21.5 s）及 Wi-Fi → USB 热切回（0.61 s）均通过。三条路径全程 `daemon.log` / `viewer.log` 零 `WARN`、零 `ERROR`（拔线与断网瞬间的预期 HID 未确认告警除外）。
 
-本机能自测、不用找用户的：弱网模式和画面码率（取令牌后直接数字节速率，两个顺序各跑一次排除首帧关键帧突发）。注意 `src=device`（手机硬件 HEVC 直通）和它背后的码率协商**只有 iOS 27+ 走得到**，iPad 走 WDA。
+真机清单状态如下：
+
+| # | 项目 | 状态 | 要验什么 / 实测结果 |
+|---|---|---|---|
+| 1 | A2 断网（#282） | **已通过** | iPhone19,7 / macOS：Wi-Fi 飞行模式静默断网后立即进 `Phone not connected`、30 s 记 `Phone offline`，`Tunnel::close` 未卡主循环，守护进程 PID 存活且未触发 600 s 看门狗重启（另见第六节 `usbmuxd` 重发现记录） |
+| 2 | 横竖屏旋转（#285） | **部分通过** | 已通过 `/api/swipe` 携带过期 `view` 令牌被拒（`ok: false`）；物理横竖屏旋转后的新点击落点准确度与拖拽中释放待补测 |
+| 3 | WDA 后台拉起（#286） | **已通过** | iPhone19,7 显式 `ICTL_IOS_BACKEND=wda`：3.9 s 后台拉起（无 XCTest 会话），`service restart` 后 0.75 s 无损接管；iPadOS 26.7.3 待补测 |
+| 4 | C2 画面（#287） | 未测 | 在 iPad（WDA/MJPEG 路径）上比对改前后的观感延迟和 ffmpeg CPU，对应 D21 的重新评估条件 |
+| 5 | C1 多页面（#287） | 未测 | 局域网上开两个浏览器标签，把一个短暂切到后台，确认恢复是即时的（本机已验双路并发 HEVC / VideoToolbox 共享广播，局域网真浏览器切后台待测） |
+| 6 | jktcp `v0.1.8-2` | **部分通过** | iPhone19,7 USB 原生 / USB WDA / 纯 Wi-Fi 全量回归通过；抓包 + 两台设备回归待补测 |
+| 7 | idevice `v0.1.68-6` | **部分通过** | iPhone19,7 原生（USB/Wi-Fi）与 WDA 后端全量回归均已通过；iPad 第二台设备待补测 |
+| 8 | D-c1 性能（#294） | **部分通过** | iPhone19,7（WDA + VideoToolbox，无 ffmpeg）双标签 39 fps 滚动时 `viewer` CPU 0.7%，MJPEG relay 下沉工作正常；iPad 上改前后观感延迟与 ffmpeg CPU 比对待补测 |
+| 9 | D-c1 settle（#294） | 未测 | `-skip_loop_filter all` 改变了解码像素值，而缩略图喂给 `VISUAL_STILL`/`LOCAL_MOTION` 阈值；单测只校验了 argv 顺序，**settle 还能否正常收敛必须真机验**（本机未装 `ffmpeg`，走 PNG 轮询回退） |
+| 10 | D-c1 冻结修复（#294） | **已通过** | iPhone19,7（WDA + VideoToolbox）：发 `/api/video/ack` 进入流控后主动丢弃后续 ack 并按 Home 切静屏，距末次 ack 约 3 s（`REPORTS_STALE`）后服务端准时冲刷全部 77 帧至静屏，未冻结在倒数第二帧 |
+
+弱网模式和画面码率（已自测通过，`d4c484b` / iPhone19,7，双向顺序各跑一次排除首帧突发）：
+- USB 原生 HEVC（`src=device`）：正常 → 弱网 `3731 → 709 kbps`；弱网 → 正常 `1447 → 1747 kbps`。
+- Wi-Fi 原生 HEVC（`src=device`）：正常 → 弱网 `3294 → 1055 kbps`；弱网 → 正常 `1726 → 2390 kbps`。
+- WDA + macOS VideoToolbox H.264（`/video`）：正常 → 弱网 `17989 → 11665 kbps`；弱网 → 正常 `12013 → 16646 kbps`。
 
 ## 六、已知遗留项
 
-**按 Home 偶发一次 8.86 秒，原因不明**。2026-12-07 在 `f46f48a` 上「打开时钟、不点标签、直接按 Home」40 轮里出现 1 次，按键最终返回，没有重启 `axauditd`，info 日志里没有记录。随后开着调试日志把同一组重跑 200 轮，没有复现（最慢 1.69 秒）。用户决定先不查，再次出现时打开 `ICTL_LOG` 的 debug 级别取证。
+- **按 Home 偶发一次 8.86 秒，原因不明**。2026-12-07 在 `f46f48a` 上「打开时钟、不点标签、直接按 Home」40 轮里出现 1 次，按键最终返回，没有重启 `axauditd`，info 日志里没有记录。随后开着调试日志把同一组重跑 200 轮，没有复现（最慢 1.69 秒）。在 `d4c484b`（iPhone19,7）上复测 30 轮同样未复现（最慢 1.14 秒）。用户决定先不查，再次出现时打开 `ICTL_LOG` 的 debug 级别取证。
+- **macOS 上 USB → Wi-Fi 拔线首连命中 60 秒退避（实测 68.4 秒恢复）**。2026-12-07 在 `d4c484b`（macOS + iPhone19,7）上拔掉 USB 后 10 ms，`native_online` 立即经 `usbmuxd` 的 Wi-Fi 连接建隧道报 `Developer disk image: idevice: device socket io failed`（此时无线通道尚未就绪），随后命中 `machine.rs` 的通用初始退避 `BACKOFF_START = 60s`，68.4 s 后下一轮巡检一次就绪。可考虑对切换瞬间的短暂 socket I/O 失败做短重试。
+- **macOS 默认 `usbmuxd` 在手机断网恢复 Wi-Fi 后未自动重列 Wi-Fi 端点**。同一实测中，手机开飞行模式约 15 秒再恢复 Wi-Fi 后，局域网 Bonjour（`_apple-mobdev2._tcp`）已正常广播，但 macOS 默认 `ICTL_WIFI_DISCOVERY=auto`（`usbmuxd`）超过 3 分钟未重新列出 Wi-Fi 设备（插回 USB 重启后仍仅见 `USB`）；切到自研 Bonjour 发现 `ICTL_WIFI_DISCOVERY=self` 后 1.77 s 即找回设备、3.86 s 就绪。
 
-除了这一条、上面没做完的批次和真机清单，目前没有别的遗留项。原先记在这里的几条分别由 #303（测试时序、`CheckState` 写盘、`serve` 循环的测试、临时目录清理）和 idevice #11（23 个编译不过的 doctest，CI 现在会跑）解决。
+除了以上三条、上面没做完的批次和真机清单未测项，目前没有别的遗留项。原先记在这里的几条分别由 #303（测试时序、`CheckState` 写盘、`serve` 循环的测试、临时目录清理）和 idevice #11（23 个编译不过的 doctest，CI 现在会跑）解决。
 
 ## 七、环境与流程约束
 

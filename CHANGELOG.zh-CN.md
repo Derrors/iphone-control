@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-08
+
+重大架构、性能与稳定性升级：iOS 27+ 原生控制与共享 GPU 视频转码进一步提速，加固 24×7 长期运行与远程 HTTP MCP 会话续连及跨设备防护，集中修复隧道/无障碍卡死与多种自动解锁场景问题。
+
 ### 改进
 
 - iOS 27+ 原生读屏、截图、画面判稳以及 WDA 连续操作响应进一步提速，USB 与 Wi-Fi 下整体操作耗时更低（#275）。
@@ -615,7 +619,8 @@ Linux 上也能经 Wi-Fi 控制；iOS 17–26 的 iPhone 和 iPad 也能经 Wi-F
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.8...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Derrors/iphone-control/compare/v0.3.8...v0.4.0
 [0.3.8]: https://github.com/Derrors/iphone-control/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/Derrors/iphone-control/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/Derrors/iphone-control/compare/v0.3.5...v0.3.6

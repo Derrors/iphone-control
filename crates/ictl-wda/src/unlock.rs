@@ -341,28 +341,54 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// 回归用例 #4：中间某位被吞（键盘没接住），立即停止，不提交、不算输错
+    /// 回归用例 #4 / #332：中间某位被吞（键盘没接住）：一次被吞时清掉残留并重试一次解开；重试再被吞则停止、不提交、不算输错
     #[tokio::test]
     async fn dropped_middle_digit_stops_without_submitting() {
-        let fake = FakeLockScreen::new("123456");
-        fake.drop_press(3);
-        let (cfg, dir) = cfg(Some("123456"));
-        assert!(matches!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await, Err(UnlockError::Incomplete(3))));
-        assert_eq!(fake.state().failed_attempts, 0);
-        assert!(!cfg.disabled_by_failure());
-        std::fs::remove_dir_all(dir).unwrap();
+        // 单次被吞：清空 2 位残留并重试一次，成功解锁且未输错
+        {
+            let fake = FakeLockScreen::new("123456");
+            fake.drop_press(3);
+            let (cfg, dir) = cfg(Some("123456"));
+            assert_eq!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await.unwrap(), Outcome::Unlocked);
+            assert_eq!(fake.state().failed_attempts, 0);
+            assert!(!cfg.disabled_by_failure());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        // 重试时第 3 位再次被吞（第 3、6 次按键）：停止、不提交、不算输错、不停用
+        {
+            let fake = FakeLockScreen::new("123456");
+            fake.drop_press(3);
+            fake.drop_press(6);
+            let (cfg, dir) = cfg(Some("123456"));
+            assert!(matches!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await, Err(UnlockError::Incomplete(3))));
+            assert_eq!(fake.state().failed_attempts, 0);
+            assert!(!cfg.disabled_by_failure());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
-    /// 最后一位被吞：没提交，不算输错，也不停用
+    /// 最后一位被吞：没提交，不算输错，也不停用（单次被吞会清残留重试一次，两次都被吞停在 Incomplete(6)）
     #[tokio::test]
     async fn dropped_last_digit_is_not_a_wrong_attempt() {
-        let fake = FakeLockScreen::new("123456");
-        fake.drop_press(6);
-        let (cfg, dir) = cfg(Some("123456"));
-        assert!(matches!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await, Err(UnlockError::Incomplete(6))));
-        assert_eq!(fake.state().failed_attempts, 0);
-        assert!(!cfg.disabled_by_failure());
-        std::fs::remove_dir_all(dir).unwrap();
+        {
+            let fake = FakeLockScreen::new("123456");
+            fake.drop_press(6);
+            let (cfg, dir) = cfg(Some("123456"));
+            assert_eq!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await.unwrap(), Outcome::Unlocked);
+            assert_eq!(fake.state().failed_attempts, 0);
+            assert!(!cfg.disabled_by_failure());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        {
+            let fake = FakeLockScreen::new("123456");
+            fake.drop_press(6);
+            fake.drop_press(12);
+            let (cfg, dir) = cfg(Some("123456"));
+            assert!(matches!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await, Err(UnlockError::Incomplete(6))));
+            assert_eq!(fake.state().failed_attempts, 0);
+            assert!(!cfg.disabled_by_failure());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     /// 某一下被记成两下、凑满了整串：iOS 判了一次，必须当作输错停用

@@ -39,6 +39,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - On iOS 27+, reduced occasional ~10+ second accessibility stalls after pressing Home or switching apps (#312).
 - On iOS 27+, automatically recover system overlays and paste prompts immediately after a SpringBoard restart, and stop `iphone_type_text` from falsely reporting success or pressing Return when neither the field nor system overlays could be read in full (#313).
 - On iOS 27+, auto-unlock now opens the passcode keypad on Home-button iPhones (iPhone SE) even when notifications are on the lock screen (#311).
+- On iOS 27+, locking the screen when the HID session is closed now waits briefly for the HID button channel to settle and verifies the phone actually locked before reporting success (returning an error instead of a false success if the press is missed); auto-unlock also clears residual digits and retries once in-call when a passcode digit is confirmed swallowed without being submitted (#317).
 
 ## [0.3.8] - 2026-12-05
 

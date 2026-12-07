@@ -241,6 +241,9 @@ struct MockScreen {
     force_field_len_minus_one_after_break: bool,
     /// When set, tapping digit 1 places a regular file at this path so `DisableStore::disable` fails before digit 2
     block_disable_dir_on_digit_1: Option<PathBuf>,
+    /// When set, on the given 1-indexed digit tap, replaces the disable record file with a non-empty directory so
+    /// `DisableStore::clear` fails portably (even as root).
+    corrupt_disable_record_on_tap: Option<(usize, PathBuf)>,
 }
 
 impl MockScreen {
@@ -290,6 +293,7 @@ impl MockScreen {
             current_round: 0,
             force_field_len_minus_one_after_break: false,
             block_disable_dir_on_digit_1: None,
+            corrupt_disable_record_on_tap: None,
         }
     }
 
@@ -426,6 +430,13 @@ impl Screen for MockScreen {
                         std::fs::create_dir_all(parent).unwrap();
                     }
                     std::fs::write(blocker, "blocker").unwrap();
+                }
+                if let Some((at, rec)) = &self.corrupt_disable_record_on_tap
+                    && idx == *at
+                {
+                    let _ = std::fs::remove_file(rec);
+                    std::fs::create_dir_all(rec).unwrap();
+                    std::fs::write(rec.join("keep"), "x").unwrap();
                 }
                 let fault = self.digit_faults.iter().find(|(i, _)| *i == idx).map(|(_, f)| *f);
                 match fault {
@@ -997,23 +1008,75 @@ async fn key_space_step_error_retries_and_other_error_aborts() {
 }
 
 #[tokio::test]
-async fn mid_entry_swallowed_or_partial_double_register_returns_incomplete_and_clears_disable() {
-    // Digit 3 swallowed (field stays at 2)
+async fn swallowed_digit_retries_once_after_clearing_residual_and_rewrites_disable_before_digit_2() {
+    // Digit 2 swallowed once (field stays at 1): clears DisableStore, deletes 1 residual digit,
+    // retries from digit 1 with DisableStore re-written strictly before retry's digit 2, and unlocks.
     {
         let env = TempCfg::new(Some("123456"));
         let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
-        screen.digit_faults = vec![(3, DigitFault::Swallow)];
+        screen.digit_faults = vec![(2, DigitFault::Swallow)];
+
+        assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert_eq!(screen.home_rounds, vec![0, 0]);
+        let expected_targets = vec![
+            (TapTarget::Digit(1), false),
+            (TapTarget::Digit(2), true),
+            (TapTarget::Delete, false),
+            (TapTarget::Digit(1), false),
+            (TapTarget::Digit(2), true),
+            (TapTarget::Digit(3), true),
+            (TapTarget::Digit(4), true),
+            (TapTarget::Digit(5), true),
+            (TapTarget::Digit(6), true),
+        ];
+        let actual: Vec<_> = screen.taps.iter().map(|t| (t.target.clone(), t.disabled_at_tap)).collect();
+        assert_eq!(actual, expected_targets);
+        assert!(!env.cfg.disabled_by_failure());
+        assert!(!env.device_record().exists());
+        assert_eq!(screen.quick_waits_calls, 1);
+        assert_eq!(screen.restored_waits, vec![42]);
+    }
+
+    // Final digit 6 swallowed once (field stays at 5): deletes all 5 residual digits, retries once, unlocks.
+    {
+        let env = TempCfg::new(Some("123456"));
+        let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
+        screen.digit_faults = vec![(6, DigitFault::Swallow)];
+
+        assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert_eq!(screen.home_rounds, vec![0, 0]);
+        let deletes: Vec<_> = screen.taps.iter().filter(|t| t.target == TapTarget::Delete).collect();
+        assert_eq!(deletes.len(), 5);
+        assert!(deletes.iter().all(|t| !t.disabled_at_tap), "DisableStore must be cleared before deleting residual");
+        assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6]);
+        // Retry's digit 1 is tap index 6 (attempt 0 digits) + 5 (deletes) = 11
+        assert!(!screen.taps[11].disabled_at_tap, "retry digit 1 must run before writing DisableStore");
+        assert!(screen.taps[12..].iter().all(|t| t.disabled_at_tap), "retry digits 2..=6 must observe DisableStore");
+        assert!(!env.cfg.disabled_by_failure());
+        assert_eq!(screen.restored_waits, vec![42]);
+    }
+}
+
+#[tokio::test]
+async fn mid_entry_swallowed_or_partial_double_register_returns_incomplete_and_clears_disable() {
+    // Digit 3 swallowed on both attempt 0 and the single retry -> stops with Incomplete(3), clears DisableStore
+    {
+        let env = TempCfg::new(Some("123456"));
+        let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
+        screen.digit_faults = vec![(3, DigitFault::Swallow), (6, DigitFault::Swallow)];
 
         let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
         assert!(matches!(err, UnlockError::Incomplete(3)), "{err:?}");
-        assert_eq!(screen.digit_taps(), vec![1, 2, 3]);
+        assert_eq!(screen.home_rounds, vec![0, 0]);
+        assert_eq!(screen.digit_taps(), vec![1, 2, 3, 1, 2, 3]);
+        assert_eq!(screen.taps.iter().filter(|t| t.target == TapTarget::Delete).count(), 2);
         assert!(screen.taps[1].disabled_at_tap && screen.taps[2].disabled_at_tap);
         assert!(!env.cfg.disabled_by_failure());
         assert!(!env.device_record().exists());
         assert_eq!(screen.restored_waits, vec![42]);
     }
 
-    // Digit 2 double-registered (field jumps 1 -> 3 < 6): confirmed not submitted, clears DisableStore
+    // Digit 2 double-registered (field jumps 1 -> 3 < 6): NEVER retries; stops immediately and clears DisableStore
     {
         let env = TempCfg::new(Some("123456"));
         let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
@@ -1021,9 +1084,39 @@ async fn mid_entry_swallowed_or_partial_double_register_returns_incomplete_and_c
 
         let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
         assert!(matches!(err, UnlockError::Incomplete(2)), "{err:?}");
+        assert_eq!(screen.home_rounds, vec![0]);
         assert_eq!(screen.digit_taps(), vec![1, 2]);
         assert!(screen.taps[1].disabled_at_tap);
         assert!(!env.cfg.disabled_by_failure());
+        assert_eq!(screen.restored_waits, vec![42]);
+    }
+
+    // Swallowed digit when DisableStore::clear() fails -> MUST NOT retry
+    {
+        let env = TempCfg::new(Some("123456"));
+        let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
+        screen.digit_faults = vec![(2, DigitFault::Swallow)];
+        screen.corrupt_disable_record_on_tap = Some((2, env.device_record()));
+
+        let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
+        assert!(matches!(err, UnlockError::Incomplete(2)), "{err:?}");
+        assert_eq!(screen.home_rounds, vec![0]);
+        assert_eq!(screen.digit_taps(), vec![1, 2]);
+        assert_eq!(screen.restored_waits, vec![42]);
+    }
+
+    // Retry attempt encounters a tap error after digit 2 -> returns Uncertain and keeps DisableStore disabled
+    {
+        let env = TempCfg::new(Some("123456"));
+        let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
+        // Attempt 0: digit 2 swallowed (tap #2); Attempt 1: digit 3 errors (tap #5 = 2 + 3)
+        screen.digit_faults = vec![(2, DigitFault::Swallow), (5, DigitFault::TapStepErr)];
+
+        let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
+        assert!(matches!(err, UnlockError::Uncertain(_)), "{err:?}");
+        assert_eq!(screen.home_rounds, vec![0, 0]);
+        assert!(env.cfg.disabled_by_failure());
+        assert!(env.device_record().exists());
         assert_eq!(screen.restored_waits, vec![42]);
     }
 }
@@ -1117,11 +1210,14 @@ async fn mid_entry_screen_error_returns_uncertain_and_keeps_disable() {
 async fn final_digit_swallowed_returns_incomplete_and_clears_disable() {
     let env = TempCfg::new(Some("123456"));
     let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
-    screen.digit_faults = vec![(6, DigitFault::Swallow)];
+    // Final digit swallowed on both attempt 0 (tap #6) and the single retry (tap #12) -> Incomplete(6)
+    screen.digit_faults = vec![(6, DigitFault::Swallow), (12, DigitFault::Swallow)];
 
     let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
     assert!(matches!(err, UnlockError::Incomplete(6)), "{err:?}");
-    assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(screen.home_rounds, vec![0, 0]);
+    assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(screen.taps.iter().filter(|t| t.target == TapTarget::Delete).count(), 5);
     assert!(screen.taps[5].disabled_at_tap);
     assert!(!env.cfg.disabled_by_failure());
     assert!(!env.device_record().exists());

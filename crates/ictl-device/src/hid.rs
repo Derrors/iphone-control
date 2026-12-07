@@ -143,6 +143,23 @@ const KEY_LEFT_GUI: u64 = 0xE3;
 const KEY_V: u64 = 0x19;
 const KEY_A: u64 = 0x04;
 
+/// How long after `IndigoHidClient::connect_rsd` the first Indigo HID event waits before sending.
+///
+/// `RemoteXpcClient::do_handshake` is one-way (no server reply), and `IndigoHidClient` is connected
+/// last in [`HidSession::open`]. Sending [`Button::Lock`] right after `connect_rsd` is silently dropped
+/// even after waiting 1000 ms post-`media::start` (iPhone16,2, iOS 27.2.1, USB: 0/8 at 0 ms, 0/3 at
+/// 5 ms, 0/6 at 10 ms, 0/3 at 15 ms, 3/6 at 20 ms, 5/5 at 50 ms, 3/3 at 100 ms, 20/20 cold at 200 ms,
+/// both after daemon restart and after HID idle-close; Wi-Fi: 1/3 at 0 ms, 3/3 at 20/50/100 ms, 8/10
+/// cold at 200 ms — occasional Wi-Fi misses remain and are caught as errors by lock verification rather
+/// than reported as locked). Applied lazily before the first Indigo event only, so cold touch taps
+/// (e.g. 6× per auto-unlock) pay zero extra latency.
+const INDIGO_SETTLE: Duration = Duration::from_millis(200);
+
+/// Remaining settle wait before the first Indigo event on a cold session, consuming `ready_at`.
+fn take_indigo_wait(ready_at: &mut Option<tokio::time::Instant>, now: tokio::time::Instant) -> Option<Duration> {
+    ready_at.take()?.checked_duration_since(now).filter(|d| !d.is_zero())
+}
+
 pub struct HidSession {
     /// 设备竖放时的尺寸：HID 触摸坐标按竖放归一化
     pub screen: ScreenSize,
@@ -154,6 +171,8 @@ pub struct HidSession {
     max_bitrate: u32,
     touch: UniversalHidServiceClient<Box<dyn ReadWrite>>,
     indigo: IndigoHidClient<Box<dyn ReadWrite>>,
+    /// Deadline before the first Indigo event on this session (`None` once waited or elapsed).
+    indigo_ready_at: Option<tokio::time::Instant>,
 }
 
 impl HidSession {
@@ -171,11 +190,11 @@ impl HidSession {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 let touch = UniversalHidServiceClient::connect_rsd(adapter, handshake).await?;
                 let indigo = IndigoHidClient::connect_rsd(adapter, handshake).await?;
-                Ok::<_, DeviceError>((touch, indigo))
+                Ok::<_, DeviceError>((touch, indigo, tokio::time::Instant::now() + INDIGO_SETTLE))
             })
             .await;
         match clients {
-            Ok((touch, indigo)) => Ok(Self {
+            Ok((touch, indigo, indigo_ready_at)) => Ok(Self {
                 screen: screen.portrait(),
                 rotation: Rotation::Portrait,
                 contact: None,
@@ -183,12 +202,20 @@ impl HidSession {
                 max_bitrate,
                 touch,
                 indigo,
+                indigo_ready_at: Some(indigo_ready_at),
             }),
             Err(e) => {
                 // 媒体流已经起来了：不停掉的话手机端会一直挂着它
                 stream.stop().await;
                 Err(e)
             }
+        }
+    }
+
+    /// Waits out [`INDIGO_SETTLE`] once before the first Indigo event on a newly opened session.
+    async fn wait_indigo_ready(&mut self) {
+        if let Some(wait) = take_indigo_wait(&mut self.indigo_ready_at, tokio::time::Instant::now()) {
+            tokio::time::sleep(wait).await;
         }
     }
 
@@ -299,6 +326,7 @@ impl HidSession {
     pub async fn press(&mut self, button: Button) -> Result<()> {
         let (page, code, hold) = button.usage();
         limit(ictl_l10n::text!("HID 按键", "HID key press"), Duration::from_secs(10), async {
+            self.wait_indigo_ready().await;
             self.indigo.send_button(page, code, ButtonState::Down).await?;
             tokio::time::sleep(Duration::from_millis(hold)).await;
             Ok(self.indigo.send_button(page, code, ButtonState::Up).await?)
@@ -346,6 +374,7 @@ impl HidSession {
 
     async fn command_shortcut(&mut self, key: u64, name: &str) -> Result<()> {
         limit(name.to_owned(), Duration::from_secs(10), async {
+            self.wait_indigo_ready().await;
             self.indigo.send_keyboard(KEY_LEFT_GUI, ButtonState::Down).await?;
             let r = async {
                 self.indigo.send_keyboard(key, ButtonState::Down).await?;
@@ -361,6 +390,10 @@ impl HidSession {
     }
 
     async fn send_keys(&mut self, keys: Vec<(u64, bool)>) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        self.wait_indigo_ready().await;
         for (usage, shift) in keys {
             if shift {
                 self.indigo.send_keyboard(KEY_LEFT_SHIFT, ButtonState::Down).await?;
@@ -463,5 +496,33 @@ mod tests {
         assert_eq!(Button::parse("volume_up"), Some(Button::VolumeUp));
         assert_eq!(Button::parse("home"), Some(Button::Home));
         assert_eq!(Button::parse("foo"), None);
+    }
+
+    #[test]
+    fn take_indigo_wait_consumes_deadline_and_skips_elapsed() {
+        assert!(INDIGO_SETTLE >= Duration::from_millis(100));
+        let base = tokio::time::Instant::now();
+        // Cold Indigo call right after open: returns remaining INDIGO_SETTLE and consumes the slot.
+        let mut ready = Some(base + INDIGO_SETTLE);
+        assert_eq!(take_indigo_wait(&mut ready, base), Some(INDIGO_SETTLE));
+        assert!(ready.is_none());
+        // Second (warm) call on the same session: no wait.
+        assert_eq!(take_indigo_wait(&mut ready, base), None);
+
+        // Partial elapsed time (e.g. a fast touch tap happened 60 ms earlier): waits only the remainder.
+        let mut ready = Some(base + INDIGO_SETTLE);
+        let at_60ms = base + Duration::from_millis(60);
+        assert_eq!(take_indigo_wait(&mut ready, at_60ms), Some(INDIGO_SETTLE - Duration::from_millis(60)));
+        assert!(ready.is_none());
+
+        // Exact deadline boundary: zero wait and consumes the slot.
+        let mut ready = Some(base + INDIGO_SETTLE);
+        assert_eq!(take_indigo_wait(&mut ready, base + INDIGO_SETTLE), None);
+        assert!(ready.is_none());
+
+        // Past deadline (e.g. session already warmed by earlier touch calls): zero wait and consumes the slot.
+        let mut ready = Some(base + INDIGO_SETTLE);
+        assert_eq!(take_indigo_wait(&mut ready, base + INDIGO_SETTLE + Duration::from_millis(50)), None);
+        assert!(ready.is_none());
     }
 }

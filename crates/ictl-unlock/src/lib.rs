@@ -13,7 +13,8 @@
 //! 5. 解锁期间 waitForIdleTimeout=1、animationCoolOffTimeout=0.2（0 会唤醒失败），结束后恢复
 //! 6. 第一位没生效可以重来（最多 3 轮）。从第 2 位起先写这台设备的停用记录（落盘后才输，`disable.rs`），确认解开
 //!    或确认没凑满才撤掉：整串输完仍锁着、中途出错、进程被杀、断电都保持停用，直到人工清除。只停用出错的那台。
-//!    确认结果时核对出错一律当仍锁着
+//!    确认结果时核对出错一律当仍锁着。仅在明确某位被吞（密码栏停在 n-1 位、确定未提交）且成功撤掉停用记录时，
+//!    清掉残留并从第 1 位重试最多 1 次（重试的第 2 位前仍先落盘停用记录）；多记一下、不确定或输错绝不重试
 //! 7. 只支持纯数字；开机后首次解锁（BFU）永远需要人工
 
 use std::path::PathBuf;
@@ -146,6 +147,10 @@ impl Default for Timing {
 }
 
 pub const FIRST_DIGIT_ROUNDS: u32 = 3;
+/// At most one full retry (clear residual digits and start again from digit 1) when a digit from digit 2
+/// onward is confirmed swallowed (`entered == n - 1`, not submitted). Never used on double-register,
+/// uncertain, or wrong attempts.
+pub const SWALLOWED_RETRIES: u32 = 1;
 
 pub struct UnlockConfig {
     pub passcode_file: PathBuf,
@@ -263,13 +268,43 @@ async fn tap_key<D: Screen>(wda: &mut D, at: (i64, i64), before: i64, t: &Timing
 /// 第 2 位起输入的结果
 enum Verdict {
     Unlocked,
-    /// 确定没有凑满整串（第 n 位被吞，或多记了一下但没满）
+    /// 第 n 位被吞：密码栏明确停在 n - 1 位（确定未凑满、未提交），可撤掉停用记录、清残留后从第 1 位重试一次
+    Swallowed(u32),
+    /// 第 n 位多记了一下但未凑满（n < got < len）：确定未提交，但不重试（再次多记可能凑满算输错）
     NotSubmitted(u32),
     /// 凑满整串后仍锁着
     Wrong,
 }
 
+/// 单次完整输入尝试的结果
+enum Attempt {
+    Unlocked,
+    /// 第 n 位确认被吞且停用记录已撤掉，允许清掉残留后重试一次
+    Swallowed(u32),
+}
+
 async fn unlock<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8]) -> Result<Outcome> {
+    let mut retries_left = SWALLOWED_RETRIES;
+    loop {
+        match unlock_once(wda, cfg, code).await? {
+            Attempt::Unlocked => return Ok(Outcome::Unlocked),
+            Attempt::Swallowed(n) if retries_left > 0 => {
+                retries_left -= 1;
+                tracing::info!(
+                    "{}",
+                    ictl_l10n::log_trf!(
+                        "第 {n} 位没生效（密码栏停在 {} 位，未提交），清空残留后从第 1 位重试一次",
+                        "Digit {n} didn't register (field stayed at {}, not submitted); clearing residual digits and retrying once from digit 1",
+                        n - 1
+                    )
+                );
+            }
+            Attempt::Swallowed(n) => return Err(UnlockError::Incomplete(n)),
+        }
+    }
+}
+
+async fn unlock_once<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8]) -> Result<Attempt> {
     let t = &cfg.timing;
     let digit = |i: usize| (code[i] - b'0') as usize;
     let len = code.len() as u32;
@@ -319,7 +354,7 @@ async fn unlock<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8]) -> Resu
         let check = wda.check_lock(None, false).await?;
         // 按过 Home、上滑之后还是认不出的锁屏样式界面：不算解开，接着找键盘（找不到就重来一轮）
         if !check.locked && !check.uncertain {
-            return Ok(Outcome::Unlocked);
+            return Ok(Attempt::Unlocked);
         }
         tracing::debug!("unlock round {round}: locked, tree read with the check: {}", check.tree.is_some());
         // 核对时已取到元素树就直接用，密码栏也从树里读。那棵树是上滑后马上取的，键盘有时还没进树：
@@ -405,8 +440,9 @@ async fn unlock<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8]) -> Resu
         ),
     )?;
     let verdict = enter_rest(wda, cfg, &pad, code).await;
-    let clear = || {
-        if let Err(e) = cfg.disabled.clear() {
+    let clear = || match cfg.disabled.clear() {
+        Ok(()) => true,
+        Err(e) => {
             tracing::warn!(
                 "{}",
                 ictl_l10n::log_trf!(
@@ -414,12 +450,20 @@ async fn unlock<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8]) -> Resu
                     "Removing the disabled record failed before it was confirmed on disk (this device may be enabled or still disabled; checked again at the next start): {e}"
                 )
             );
+            false
         }
     };
     match verdict {
         Ok(Verdict::Unlocked) => {
             clear();
-            Ok(Outcome::Unlocked)
+            Ok(Attempt::Unlocked)
+        }
+        Ok(Verdict::Swallowed(n)) => {
+            if clear() {
+                Ok(Attempt::Swallowed(n))
+            } else {
+                Err(UnlockError::Incomplete(n))
+            }
         }
         Ok(Verdict::NotSubmitted(n)) => {
             clear();
@@ -458,8 +502,12 @@ async fn enter_rest<D: Screen>(
         if got == n as i64 {
             continue;
         }
-        // 被吞（还是 n-1 位）或多记一下但没满：确定没提交
-        if got == n as i64 - 1 || (got > n as i64 && got < len as i64) {
+        // 被吞（明确停在 n-1 位）：确定没提交，可清残留后重试一次
+        if got == n as i64 - 1 {
+            return Ok(Verdict::Swallowed(n));
+        }
+        // 多记一下但没满：确定没提交，但不重试（再按一次若再多记可能凑满算输错）
+        if got > n as i64 && got < len as i64 {
             return Ok(Verdict::NotSubmitted(n));
         }
         // 归零、密码栏消失等：可能已经凑满提交了，按提交处理去确认
@@ -489,9 +537,9 @@ async fn enter_rest<D: Screen>(
             break;
         }
     }
-    // 仍锁着。最后一位被吞时密码栏停在 len-1 位，说明根本没提交，不算输错
+    // 仍锁着。最后一位被吞时密码栏停在 len-1 位，说明根本没提交，不算输错，可清残留后重试一次
     if last_pressed && matches!(wda.passcode_field().await, Ok(Some((_, e))) if e == len - 1) {
-        return Ok(Verdict::NotSubmitted(len));
+        return Ok(Verdict::Swallowed(len));
     }
     Ok(Verdict::Wrong)
 }

@@ -122,14 +122,14 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 | `ictl-l10n` | 界面与日志双语基础层：`tr!` / `trf!` / `log_tr!` / `log_trf!` 宏，及同时保留中英双语、渲染时按读取方语言选择的 `Text`（`text!` / `textf!`，见 [D12](decisions.md#d12代码内嵌中英双语文字默认跟随系统语言)） | 无 |
 | `ictl-webinspector` | Web Inspector 服务（`com.apple.webinspector`）客户端：列出可调试网页与 WebView、执行 JS（支持 `Target` 域与旧版直发，Promise 走 `Runtime.awaitPromise`） | 无 |
 | `ictl-ui` | 统一界面元素树（`Source` / `Tree`，原生与 WDA 共用）、按文本查找、遮挡检测、系统弹窗与密码栏判定；屏幕尺寸与四向旋转类型 | `ictl-l10n` |
-| `ictl-protocol` | 控制接口 `Request` / `Response` / `Outcome` / `Data` / `ScreenMsg`、类型化快照 DTO（`DaemonSnapshot`、`PersistedView`）、Unix socket 客户端与任务流（`client.rs`）、多实例共享路径与登记类型（`instance.rs`）、维护锁（`maintenance.rs`）、默认路径与可注入解析（`paths.rs` / `PathEnv`）、常量时间比较（`constant_time_eq`）、环境变量总表与文档对账单测（`env.rs`） | `ictl-fs`、`ictl-l10n` |
+| `ictl-protocol` | 控制接口 `Request` / `Response` / `Outcome` / `Data` / `ScreenMsg`、类型化快照 DTO（`DaemonSnapshot`、`PersistedView`）、Unix socket 客户端与任务流（`client.rs`）、多实例共享路径与登记类型（`instance.rs`）、维护锁（`maintenance.rs`）、默认路径与可注入解析（`paths.rs` / `PathEnv`）、设备型号表（`models.rs`）、常量时间比较（`constant_time_eq`）、环境变量总表与文档对账单测（`env.rs`） | `ictl-fs`、`ictl-l10n` |
 | `ictl-ax` | iOS 27+ `remoteAXService` DTX 会话：握手、帧读取、64 并发滑动窗口流水线走树，直接输出 `ictl_ui::Source`（`node.rs`，零 XML） | `ictl-ui` |
 | `ictl-sign` | Apple ID 登录（含 2FA）、会话与账号锁（`account.rs`）、设备注册、App ID 与描述文件、`.app`/`.ipa` 签名（含 `.xctest` 修复）、签后自检、Anisette / 苹果服务瞬断分类与退避重试（基于 `vendor/` 下的 `plume_core`/`plume_store`/`omnisette`/`apple-codesign`） | `ictl-fs`、`ictl-l10n` |
 | `ictl-unlock` | 锁屏密码键盘定位、逐位输入核对、第 2 位前原子落盘这台设备的停用记录（`disable.rs`：按设备、加锁、旧版标记迁移与双写影子），纯 `Screen` trait 抽象（不依赖 `ictl-wda`，由 `ictl-wda` 与 `ictl-daemon` 分别实现） | `ictl-fs`、`ictl-l10n`、`ictl-ui` |
 | `ictl-mcp` | MCP 服务（18 核心 + 6 可选开发者工具 + 任务内 `iphone_confirm`，支持 `then` 回读），同时提供 stdio 与给控制台复用的 Streamable HTTP（`http_service`，6 小时会话保活、LRU 上限与跨重启设备防误点持久化 `PrincipalStore`）；完全不依赖设备与守护进程 crate | `ictl-fs`、`ictl-l10n`、`ictl-protocol` |
 | `ictl-video` | 控制台实时视频管线与共用 ffmpeg 原语：`HevcHub`（按 `(UDID, low)` 共享单路 HEVC → H.264 转码 + GPU 解码 + GOP 回放）、`device.rs`（手机 HEVC 直通）、`MjpegHub`（单路去重）与 `mjpeg.rs`、原生 macOS VideoToolbox（`vt/`）、ffmpeg 探测与 `video-encoder.json` 驱动键缓存（`ffmpeg.rs`）、共用管道子进程壳与限长 stderr 排空（`process.rs`）、裸 HEVC AUD 写帧（`hevc.rs`）、`sps.rs` 零重排改写、`flv.rs`、`Flow` / `Acks` 拥塞流控（`lib.rs`） | `ictl-fs`、`ictl-l10n`、`ictl-protocol` |
 | `ictl-update` | 签名自更新（Ed25519 校验、事务日志替换、60 秒健康回退）、多实例协同升级（`fleet.rs`）、Homebrew / `.deb` 托管渠道分发与服务严格重校验 | `ictl-fs`、`ictl-l10n`、`ictl-protocol` |
-| `ictl-device` | usbmuxd 枚举与 `Listen` 热插拔流（`watch.rs`）、Linux Bonjour Wi-Fi 发现与 Happy Eyeballs 心跳保活（`discovery.rs`）、配对与固定公钥 TLS、lockdown、CoreDeviceProxy 隧道（`Derrors/idevice v0.1.68-6` + `Derrors/jktcp v0.1.8-2`）、DDI、HID 与按键、截图、HEVC 媒体流（`media.rs`）、App 管理、`os_trace_relay` 日志、崩溃报告、型号表 | `ictl-ax`、`ictl-l10n`、`ictl-protocol`、`ictl-ui`、`ictl-webinspector` |
+| `ictl-device` | usbmuxd 枚举与 `Listen` 热插拔流（`watch.rs`）、Linux Bonjour Wi-Fi 发现与 Happy Eyeballs 心跳保活（`discovery.rs`）、配对与固定公钥 TLS、lockdown、CoreDeviceProxy 隧道（`Derrors/idevice v0.1.68-6` + `Derrors/jktcp v0.1.8-2`）、DDI、HID 与按键、截图、HEVC 媒体流（`media.rs`）、App 管理、`os_trace_relay` 日志、崩溃报告 | `ictl-ax`、`ictl-l10n`、`ictl-protocol`、`ictl-ui`、`ictl-webinspector` |
 | `ictl-wda` | 后台 WDA 启动/接管（USB 回环 / Wi-Fi 隧道）与密码框识别、WDA HTTP 客户端（区分写前/写后失败防误重放、`DeferredRestore` 懒恢复）、XML `/source` 解析为 `ictl_ui::Tree`、WDA 侧 `ictl_unlock::Screen` 实现（`unlock.rs`） | `ictl-device`、`ictl-l10n`、`ictl-ui`、`ictl-unlock` |
 | `ictl-viewer` | 控制台服务端与前端（`hyper` HTTP/1.1、`server`/`head`/`io`/`routes`/`api`/`actions`/`stream`/`pipe`/`auth`/`lan`/`tls`/`mcp`/`peer`/`events`/`agent`/`procgroup`、`web/` 由 `build.rs` 构建期拼装）；提供 `/api/events` SSE 推送、动态 LAN IP 刷新、后台编码器预热与多实例设备视图 | `ictl-fs`、`ictl-l10n`、`ictl-mcp`、`ictl-protocol`、`ictl-update`、`ictl-video` |
 | `ictl-daemon` | 常驻守护进程核心：`core.rs`（`Inner` 6 个领域结构体 + `RegistryCache` + 统一路由 `Daemon::route`）与 `core/{dispatch,persist,unlock}`（`Persisted` 仅驻守护进程内部）、`supervise/{native,wda,resign,session}`、`watch`、`watchdog`、`lease`、`claim`、`admission`、`switch`（`SwitchGuard`）、`adopt`、`eventlog`（异步写盘）、`imaging`（流式 PNG + 整数盒滤）、`tools/{observe,feed_settle,input/*,keys,launch,scroll,native/*}`、`tasks/{task,scope,store}`、`screen`、`mjpeg`、`hidmark`、`devtools`、`web`、`devices`、`doctor`、`notify` | `ictl-ax`、`ictl-device`、`ictl-fs`、`ictl-l10n`、`ictl-protocol`、`ictl-sign`、`ictl-ui`、`ictl-unlock`、`ictl-video`、`ictl-wda`、`ictl-webinspector` |
@@ -159,7 +159,7 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 | `viewer-tls/` | 控制台局域网 HTTPS 自签证书、私钥与覆盖主机名记录 | 0700（私钥 0600） | 否 |
 | `mcp-devices.json` | HTTP MCP 令牌指纹最近观察到的设备 UDID（每个实例独立，供控制台重启或会话重建后继续启用跨设备防误点保护） | 0600 | 否 |
 | `video-encoder.json` | H.264 硬件编码器探测缓存（按 ffmpeg 路径/版本与显卡驱动键校验，失效或切换编码器时自动重建） | 默认 | 否 |
-| `tasks/` | 最近 50 个 AI 任务的 JSONL 事件记录（`<id>.jsonl`） | 默认 | 否 |
+| `tasks/` | 最近 50 个 AI 任务的 JSONL 事件记录（`<id>.jsonl`）；损坏的任务日志隔离移入 `tasks/corrupt/` 而非静默丢弃 | 默认 | 否 |
 | `hid-open/<UDID>` | HID 会话开启标记空文件：异常退出遗留时，下次启动自动开关一次 HID 清除「正在被查看」状态 | 默认 | 否 |
 
 配对记录由系统 `usbmuxd` 保管（Linux 在 `/var/lib/lockdown`，macOS 在 `/var/db/lockdown` 与 Finder 共用），不在数据目录内（旧版容器遗留的 `lockdown/` 不再使用）。

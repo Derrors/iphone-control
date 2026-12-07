@@ -1,6 +1,6 @@
 # macOS 真机验证
 
-> **当前验证基线：v0.3.0。** 上一次完整 macOS 真机验证完成于 2026-11-03（早于 0.1.3，见文末[历史验证记录](#历史验证记录)）。v0.3.0 相比当时新增了 iOS 27+ 原生控制（免 Apple ID / WDA）、多设备管理、浏览器控制台（VideoToolbox 硬件 H.264 / 手机原生 HEVC、局域网 HTTPS、`/mcp`）、macOS `libproc` 回环进程识别、launchd 后台服务与自更新、异常重启自感知及 `usbmuxd Listen` 热插拔即时唤醒等能力，待在真实 Mac 上按本清单完整重跑。
+> **当前验证基线：v0.3.8（`d4c484b`，2026-12-07）。** 已在 Apple Silicon Mac（Darwin 27.2.0 / arm64）+ iPhone 18 Pro Max（`iPhone19,7`，iOS 27.2.1）上实测通过 USB 原生控制、USB WDA（`resign --force`、后台拉起与重启无损接管、VideoToolbox H.264 无 ffmpeg）、纯 Wi-Fi 原生控制（含 `ICTL_WIFI_DISCOVERY=self` 与 Wi-Fi → USB 切回）、全量 `run.py` / `scenarios.py --lock --url` / `tasks.py`、macOS `libproc` 回环 `409` 自控拦截、`launchd` 服务及 `kill -9` 异常重启自感知（详见 [review-and-refactor-plan-2026-12.md](review-and-refactor-plan-2026-12.md)）。双设备切换、Finder/Xcode 共存 `soak` 30 分钟长测、受管自更新演练与真实 Intel Mac 仍待按本清单补测（更早的 2026-11-03 完整基线记录见文末[历史验证记录](#历史验证记录)）。
 
 CI 已经确认项目在 macOS（Apple Silicon）上能编译、链接，单元测试全部通过（含 `x86_64-apple-darwin` 交叉编译检查与 `libproc` 回环进程识别单测），但单元测试不连手机。这份文档是在一台插着 iPhone/iPad 的 Mac 上要跑的完整验证清单，换了 macOS、iOS 版本、机型或发大版本时可照着重跑一遍。
 

@@ -210,15 +210,12 @@ async def typing(p: Phone):
         check(c, f"typing {word!r} into Spotlight the {nth} time counts as typed{why} ({dt:.2f}s)", not err, text)
         err, field, dt, _ = await p.call("iphone_list_elements", {"filter": "SearchField"})
         check(c, f"…and the Spotlight search field holds {word!r} ({dt:.2f}s)",
-              not err and spotlight_queries(field) == [word], field)
+              not err and dev.spotlight_queries(field) == [word], field)
         err, text, dt, _ = await p.call("iphone_wait_for", {"text": word, "timeout": 5})
         check(c, f"…and it is on screen ({dt:.2f}s)", not err and says(text, dev.APPEARED), text)
     err, text, dt, _ = await p.call("iphone_wait_for", {"text": MISSING, "timeout": 2})
     check(c, f"waiting for text that never comes gives up after its timeout ({dt:.2f}s)", 1.5 < dt < 6 and not says(text, dev.APPEARED), text)
     await p.home(c)
-
-
-spotlight_queries = dev.spotlight_queries
 
 
 async def editing(p: Phone):
@@ -228,7 +225,7 @@ async def editing(p: Phone):
         await p.ok(c, "iphone_type_text", {"text": "wifi"})
         before = await p.ok(c, "iphone_list_elements", {"filter": "SearchField"})
         if not check("#159", "Spotlight query is wifi before replacement",
-                     spotlight_queries(before) == ["wifi"], before):
+                     dev.spotlight_queries(before) == ["wifi"], before):
             return
         for wanted in ("wi", "蓝牙"):
             res, answer = await p.result("iphone_type_text", {"text": wanted, "replace": True})
@@ -236,7 +233,7 @@ async def editing(p: Phone):
             readback = await p.ok(c, "iphone_list_elements", {"filter": "SearchField"})
             if not check("#159", f"replace the focused Spotlight query with {wanted!r} and verify its field",
                          not res.is_error and data.get("delivery") == "sent" and data.get("readback", {}).get("field") == "verified"
-                         and spotlight_queries(readback) == [wanted], f"delivery={data.get('delivery')} readback={data.get('readback')} {answer}"):
+                         and dev.spotlight_queries(readback) == [wanted], f"delivery={data.get('delivery')} readback={data.get('readback')} {answer}"):
                 return
         # empty text empties it; the empty field reads its placeholder as its value
         err, answer, dt, _ = await p.call("iphone_type_text", {"text": "", "replace": True})

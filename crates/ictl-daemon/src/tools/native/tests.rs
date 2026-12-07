@@ -19,6 +19,11 @@ fn an_unreadable_field_is_done_once_the_prompt_was_answered() {
         "already answered prompt: still done even if later overlays were incomplete"
     );
     assert_eq!(
+        paste_outcome(Pasted::Unreadable, Some(ms(300)), false, true),
+        Some(Pasted::Unreadable),
+        "just answered (< PASTE_SAME_SETTLE) at deadline with incomplete overlays: still Unreadable, not OverlaysUnreadable"
+    );
+    assert_eq!(
         paste_outcome(Pasted::Unreadable, None, true, true),
         Some(Pasted::Unreadable),
         "never asked, overlays complete (game / custom field): unverified ok at deadline"
@@ -1195,6 +1200,7 @@ async fn paste_prompt_tracks_overlay_completeness_and_refreshes_springboard_fron
         front: std::result::Result<i64, AxRetryErr>,
         other_app: Option<std::result::Result<ictl_device::ax::AxScreen, AxRetryErr>>,
         overlays: Option<AxOverlays>,
+        fail_tree: bool,
         used_other_app_with_overlays: bool,
         seen_sb_front: Option<bool>,
     }
@@ -1222,6 +1228,9 @@ async fn paste_prompt_tracks_overlay_completeness_and_refreshes_springboard_fron
 
         async fn snapshot_tree(&mut self, s: &ictl_device::ax::AxScreen) -> Option<Tree> {
             self.seen_sb_front = Some(s.springboard_front);
+            if self.fail_tree {
+                return None;
+            }
             let src = ictl_ax::node::to_node(&s.app, &s.overlays, 430.0, 932.0, &HashSet::new(), s.springboard_front);
             Some(Tree::of(&src, ScreenSize { width: 430.0, height: 932.0 }))
         }
@@ -1237,6 +1246,7 @@ async fn paste_prompt_tracks_overlay_completeness_and_refreshes_springboard_fron
             cutoff: Some(ictl_ax::WalkCutoff::Unreadable),
             springboard_pid: Some(20),
         }),
+        fail_tree: false,
         used_other_app_with_overlays: false,
         seen_sb_front: None,
     };
@@ -1251,6 +1261,7 @@ async fn paste_prompt_tracks_overlay_completeness_and_refreshes_springboard_fron
         front: Ok(20),
         other_app: None,
         overlays: Some(AxOverlays { elements: Vec::new(), cutoff: None, springboard_pid: Some(20) }),
+        fail_tree: false,
         used_other_app_with_overlays: false,
         seen_sb_front: None,
     };
@@ -1267,6 +1278,7 @@ async fn paste_prompt_tracks_overlay_completeness_and_refreshes_springboard_fron
         front: Ok(20),
         other_app: Some(Ok(sb_snap)),
         overlays: None,
+        fail_tree: false,
         used_other_app_with_overlays: false,
         seen_sb_front: None,
     };
@@ -1280,11 +1292,24 @@ async fn paste_prompt_tracks_overlay_completeness_and_refreshes_springboard_fron
         front: Err(AxRetryErr::Op(ictl_device::DeviceError::Idevice("no frontmost app".into()))),
         other_app: None,
         overlays: None,
+        fail_tree: false,
         used_other_app_with_overlays: false,
         seen_sb_front: None,
     };
     let check = run_paste_prompt(&before, &mut ops).await.unwrap();
     assert_eq!(check, PastePromptCheck { allow: None, checked: false, overlays_complete: false });
+
+    // 5. Overlays were read in full, but `snapshot_tree` failed -> `overlays_complete` must be false.
+    let mut ops = FakePromptOps {
+        front: Ok(99),
+        other_app: None,
+        overlays: Some(AxOverlays { elements: Vec::new(), cutoff: None, springboard_pid: Some(20) }),
+        fail_tree: true,
+        used_other_app_with_overlays: false,
+        seen_sb_front: None,
+    };
+    let check = run_paste_prompt(&before, &mut ops).await.unwrap();
+    assert_eq!(check, PastePromptCheck { allow: None, checked: true, overlays_complete: false });
 }
 
 /// Case #329 regression: pins the actual `run_native_type` + `run_native_paste` call site so that:

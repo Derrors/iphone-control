@@ -665,9 +665,7 @@ impl Device {
                 handshake,
                 hid: None,
                 ax: None,
-                ax_empty_pid: None,
-                springboard: None,
-                springboard_app: None,
+                ax_cache: ax::SpringBoardCache::default(),
                 screenshots: None,
                 app_service: None,
                 pasteboard: pasteboard::PasteboardPool::default(),
@@ -836,12 +834,8 @@ pub struct Tunnel {
     hid: Option<HidSession>,
     /// remoteAXService（[`ax`]），用时才开
     ax: Option<ax::AxSession>,
-    /// 本次无障碍会话里已确认树为空（只有应用根节点、非 SpringBoard）的 App 进程号与记录时间，避免游戏等界面每次读树都重连会话
-    ax_empty_pid: Option<(std::time::Instant, i64)>,
-    /// SpringBoard 的进程号和查到的时间（[`ax`] 读盖在 App 上的弹窗用）；SpringBoard 重启过就换了，过一会儿或读不出来时重查
-    springboard: Option<(std::time::Instant, i64)>,
-    /// SpringBoard 的应用元素，每个无障碍会话问一次（每次读界面省一个请求）
-    springboard_app: Option<ictl_ax::ObjectRef>,
+    /// 本隧道上的 SpringBoard 进程号、应用元素及空树抑制缓存（[`ax::SpringBoardCache`]）
+    ax_cache: ax::SpringBoardCache,
     /// 截屏服务的连接，留着复用（[`Tunnel::screenshot_png`]）；每次调用前 `take()` 保证取消安全
     screenshots: Option<kept::Held<ScreenCaptureServiceClient<Box<dyn idevice::ReadWrite>>>>,
     /// AppService 的复用连接（[`Tunnel::processes`]、[`Tunnel::launch_foreground`]、[`Tunnel::signal`]）；
@@ -1226,7 +1220,7 @@ impl Tunnel {
                 .collect::<Vec<_>>())
         })
         .await?;
-        self.observe_springboard_processes(&out);
+        self.ax_cache.observe_processes(&out, std::time::Instant::now());
         Ok(out)
     }
 

@@ -69,6 +69,12 @@ pub trait Screen {
     async fn restore_waits(&mut self, to: Self::Waits) -> ScreenResult<()>;
     /// Home, to wake the screen. `round` counts the attempts: WDA alternates two ways of pressing it
     async fn press_home(&mut self, round: u32) -> ScreenResult<()>;
+    /// Space on a hardware keyboard. On a Home-button iPhone with notifications on the lock screen, the swipe up opens
+    /// Notification Center and the next Home press only closes it (iPhone SE 3, iOS 27.2.1); a keyboard key brings up the
+    /// keypad. No-op where there is no keyboard (WDA)
+    async fn key_space(&mut self) -> ScreenResult<()> {
+        Ok(())
+    }
     async fn view(&mut self) -> ScreenResult<elements::View>;
     async fn swipe(&mut self, from: (f64, f64), to: (f64, f64), ms: u64) -> ScreenResult<()>;
     async fn tap(&mut self, x: f64, y: f64, press_ms: u64) -> ScreenResult<()>;
@@ -321,6 +327,15 @@ async fn unlock<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8]) -> Resu
             && let Some(at) = elements::use_passcode_button(&els)
         {
             press(wda, at, t).await?;
+            tokio::time::sleep(t.swipe_settle).await;
+            els = wda.elements().await?;
+        }
+        // 有 Home 键的 iPhone（iOS 27 原生控制）：锁屏上有通知时，上滑拉出的是通知中心（「按下主屏幕按钮以解锁」），
+        // 下一轮的 Home 只把它收起、上滑又拉出来，轮轮都没有键盘；硬件键盘按一下空格可以调出（iPhone SE 3、iOS 27.2.1
+        // 实测）。锁屏干净时第 2 轮的 Home 本身就调出键盘，所以第 1 轮不按，免得多等（实测每次多约 3.5 秒）。
+        // 不是数字键，不会算输错
+        if round > 0 && elements::keypad(&els).is_none() {
+            wda.key_space().await?;
             tokio::time::sleep(t.swipe_settle).await;
             els = wda.elements().await?;
         }

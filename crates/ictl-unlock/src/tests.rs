@@ -191,6 +191,9 @@ struct MockScreen {
     with_delete: bool,
     with_field_in_elements: bool,
     touch_id_prompt: bool,
+    /// A Home-button iPhone on iOS 27: the swipe opens Notification Center, only a keyboard Space shows the keypad
+    home_button: bool,
+    spaces: usize,
     invalid_layout: bool,
     keypad_visible: bool,
     /// When set, `elements()` hides keypad for the first N calls (for `reads_cheaply` polling)
@@ -247,6 +250,8 @@ impl MockScreen {
             with_delete: true,
             with_field_in_elements: true,
             touch_id_prompt: false,
+            home_button: false,
+            spaces: 0,
             invalid_layout: false,
             keypad_visible: false,
             elements_until_keypad: 0,
@@ -362,7 +367,15 @@ impl Screen for MockScreen {
         if let Some(res) = self.swipe_results.pop_front() {
             return res;
         }
-        if !self.touch_id_prompt {
+        if !self.touch_id_prompt && !self.home_button {
+            self.keypad_visible = true;
+        }
+        Ok(())
+    }
+
+    async fn key_space(&mut self) -> ScreenResult<()> {
+        self.spaces += 1;
+        if self.home_button {
             self.keypad_visible = true;
         }
         Ok(())
@@ -700,6 +713,29 @@ async fn touch_id_use_passcode_button_opens_keypad_and_unlocks() {
     assert!(screen.taps[2..].iter().all(|t| t.disabled_at_tap));
     assert_eq!(screen.digit_taps(), vec![2, 4, 6, 8, 1, 0]);
     assert!(!env.cfg.disabled_by_failure());
+}
+
+#[tokio::test]
+async fn home_button_keyboard_space_opens_keypad_and_unlocks() {
+    let env = TempCfg::new(Some("246810"));
+    let mut screen = MockScreen::new("246810", env.cfg.disabled.clone());
+    screen.home_button = true;
+
+    assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+    // Not in the first round, where a Home press of the next round is enough on a clean lock screen
+    assert_eq!(screen.home_rounds, vec![0, 1]);
+    assert_eq!(screen.spaces, 1);
+    assert_eq!(screen.digit_taps(), vec![2, 4, 6, 8, 1, 0]);
+    assert!(!env.cfg.disabled_by_failure());
+}
+
+#[tokio::test]
+async fn keypad_after_swipe_sends_no_keyboard_space() {
+    let env = TempCfg::new(Some("246810"));
+    let mut screen = MockScreen::new("246810", env.cfg.disabled.clone());
+
+    assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+    assert_eq!(screen.spaces, 0);
 }
 
 #[tokio::test]

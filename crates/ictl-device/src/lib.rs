@@ -100,6 +100,20 @@ impl LogStream {
 /// 连接标签，出现在设备日志里
 pub const LABEL: &str = "iphone-control";
 
+/// Why `remoteAXService` looks stuck and may warrant restarting `axauditd` on the phone.
+///
+/// Distinguished by type so the daemon can apply different cooldown rules without string matching:
+/// - [`Self::Unanswered`]: `remoteAXService` timed out without replying; once a subsequent AX call succeeds, a
+///   fresh timeout may restart `axauditd` again without waiting out the 60 s cooldown.
+/// - [`Self::EmptyTree`]: `remoteAXService` replied with an empty element tree (`nothing_read`); because iOS's
+///   "every app reads empty while SpringBoard/frontmost_app still succeed" failure mode keeps producing successful
+///   reads between empty trees, empty-tree restarts always obey the full 60 s cooldown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AxStuckKind {
+    Unanswered,
+    EmptyTree,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DeviceError {
     #[error("{}", ictl_l10n::tr!("设备未连接", "Device not connected"))]
@@ -133,6 +147,10 @@ pub enum DeviceError {
     /// 手机上的 axauditd 卡住时就是这样，重连、重建隧道都没用，要结束它（[`Tunnel::restart_ax_daemon`]）
     #[error("{}", ictl_l10n::trf!("超时：{0}", "Timed out: {0}", .0))]
     AxUnanswered(ictl_l10n::Text),
+    /// 无障碍服务有应答但始终读不到前台 App 的任何界面元素（空树），对外文案与 [`Self::Timeout`] 保持一致。
+    /// 与 [`Self::AxUnanswered`] 用独立变体区分，避免中间成功的 `frontmost_app` / SpringBoard 读树冲掉空树 60 秒重启冷却
+    #[error("{}", ictl_l10n::trf!("超时：{0}", "Timed out: {0}", .0))]
+    AxEmpty(ictl_l10n::Text),
     /// 调用方给的参数不合法（例如 HID 不能输入的字符）。与连接无关，不需要重建会话
     #[error("{0}")]
     InvalidInput(ictl_l10n::Text),
@@ -143,6 +161,18 @@ pub enum DeviceError {
     /// 手机日志里 amfid 报 `The identity used to sign the executable is no longer valid`
     #[error("{}", ictl_l10n::trf!("手机拒绝启动（{0}）", "The phone refused to launch it ({0})", .0))]
     LaunchRefused(String),
+}
+
+impl DeviceError {
+    /// Returns the typed stuck kind and diagnostic reason when this error indicates `axauditd` is stuck
+    /// ([`Self::AxUnanswered`] or [`Self::AxEmpty`]), or `None` for tunnel timeouts and other errors.
+    pub fn ax_stuck(&self) -> Option<(AxStuckKind, &ictl_l10n::Text)> {
+        match self {
+            Self::AxUnanswered(why) => Some((AxStuckKind::Unanswered, why)),
+            Self::AxEmpty(why) => Some((AxStuckKind::EmptyTree, why)),
+            _ => None,
+        }
+    }
 }
 
 /// usbmuxd、lockdown 这类一问一答的查询的时限。idevice 读应答没有超时，对方接了连接不应答会一直等

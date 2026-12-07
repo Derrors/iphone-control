@@ -410,7 +410,7 @@ fn a_recorded_rotation_is_used_only_while_recent_and_the_same_shape_as_the_scree
 }
 
 #[tokio::test]
-async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_unanswered() {
+async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_stuck() {
     use std::collections::VecDeque;
 
     struct FakeAxOps<Out> {
@@ -418,11 +418,16 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_un
         drops: usize,
         restarts: Vec<(ictl_device::AxStuckKind, String)>,
         restart_ok: bool,
+        successes: usize,
     }
 
     impl<Out> AxRetryOps<Out> for &mut FakeAxOps<Out> {
         async fn attempt(&mut self) -> std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError> {
             self.outcomes.pop_front().expect("unexpected extra attempt")
+        }
+
+        fn record_ax_success(&mut self) {
+            self.successes += 1;
         }
 
         async fn drop_tunnel(&mut self) {
@@ -450,11 +455,13 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_un
         drops: 0,
         restarts: Vec::new(),
         restart_ok: true,
+        successes: 0,
     };
     let out = run_ax_retry(true, &mut ops).await.expect("retry after tunnel rebuild succeeds");
     assert_eq!(out, 42);
     assert_eq!(ops.drops, 1, "write stall must drop and rebuild the tunnel");
     assert!(ops.restarts.is_empty(), "write stall must never restart axauditd: {:?}", ops.restarts);
+    assert_eq!(ops.successes, 1, "successful retry must record exactly one AX success");
 
     // 2. Repeated write stall stops after rebuilding the tunnel once and still never restarts axauditd.
     let mut ops = FakeAxOps {
@@ -465,11 +472,13 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_un
         drops: 0,
         restarts: Vec::new(),
         restart_ok: true,
+        successes: 0,
     };
     let err = run_ax_retry::<u32, _>(true, &mut ops).await.unwrap_err();
     assert!(matches!(err, AxRetryErr::Op(ictl_device::DeviceError::Timeout(_))), "{err:?}");
     assert_eq!(ops.drops, 2, "each timed-out attempt drops the tunnel, stopping after one rebuild retry");
     assert!(ops.restarts.is_empty(), "repeated write stall must never restart axauditd");
+    assert_eq!(ops.successes, 0, "failed call must not record AX success");
 
     // 3. Real unanswered reply from `ictl_ax::Session::connect` -> `DeviceError::AxUnanswered`:
     //    restarts axauditd once with structured diagnostic reason, never drops the tunnel.
@@ -486,11 +495,13 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_un
         drops: 0,
         restarts: Vec::new(),
         restart_ok: true,
+        successes: 0,
     };
     let out = run_ax_retry(true, &mut ops).await.expect("retry after axauditd restart succeeds");
     assert_eq!(out, 99);
     assert_eq!(ops.drops, 0, "AxUnanswered must not drop the tunnel");
     assert_eq!(ops.restarts.len(), 1);
+    assert_eq!(ops.successes, 1, "successful read after axauditd restart must record AX success");
     let (kind, why) = &ops.restarts[0];
     assert_eq!(*kind, ictl_device::AxStuckKind::Unanswered);
     assert!(why.contains("remoteAXService: deviceAPIVersion [phase=reply,"), "{why}");
@@ -517,6 +528,7 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_un
         drops: 0,
         restarts: Vec::new(),
         restart_ok: true,
+        successes: 0,
     };
     let err = run_ax_retry::<u32, _>(false, &mut ops).await.unwrap_err();
     let (kind, why) = err.ax_stuck().expect("must preserve AxUnanswered detail");
@@ -524,6 +536,7 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_un
     assert!(why.contains("remoteAXService: frontmost_app [phase=reply, waited=2000ms/2000ms, skipped=2,"), "{why}");
     assert_eq!(ops.drops, 0);
     assert!(ops.restarts.is_empty());
+    assert_eq!(ops.successes, 0);
 
     // 5. Repeated AxUnanswered with `restart_ok: true` must restart axauditd at most ONCE and then return the error.
     let mut ops = FakeAxOps {
@@ -534,11 +547,13 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_un
         drops: 0,
         restarts: Vec::new(),
         restart_ok: true,
+        successes: 0,
     };
     let err = run_ax_retry::<u32, _>(true, &mut ops).await.unwrap_err();
     assert!(matches!(err, AxRetryErr::Op(ictl_device::DeviceError::AxUnanswered(_))), "{err:?}");
     assert_eq!(ops.restarts.len(), 1, "consecutive AxUnanswered must restart axauditd only once");
     assert_eq!(ops.drops, 0);
+    assert_eq!(ops.successes, 0);
 
     // 6. Empty-tree error (`DeviceError::AxEmpty`) restarts with typed `AxStuckKind::EmptyTree` (not Unanswered).
     let mut ops = FakeAxOps {
@@ -549,13 +564,15 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_un
         drops: 0,
         restarts: Vec::new(),
         restart_ok: true,
+        successes: 0,
     };
     let out = run_ax_retry(true, &mut ops).await.expect("retry after empty-tree restart succeeds");
     assert_eq!(out, 7);
     assert_eq!(ops.restarts, vec![(ictl_device::AxStuckKind::EmptyTree, "no screen elements read".into())]);
     assert_eq!(ops.drops, 0);
+    assert_eq!(ops.successes, 1);
 
-    // 7. Protocol/Idevice errors return immediately without dropping tunnel or restarting axauditd.
+    // 7. Protocol/Idevice errors and tunnel-open failures return immediately without recording success.
     let mut ops = FakeAxOps {
         outcomes: VecDeque::from([Ok(Err(ictl_device::DeviceError::from(ictl_ax::AxError::Protocol(
             "no frontmost app".into(),
@@ -563,11 +580,24 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_un
         drops: 0,
         restarts: Vec::new(),
         restart_ok: true,
+        successes: 0,
     };
     let err = run_ax_retry::<u32, _>(true, &mut ops).await.unwrap_err();
     assert!(err.ax_stuck().is_none());
     assert_eq!(ops.drops, 0);
     assert!(ops.restarts.is_empty());
+    assert_eq!(ops.successes, 0);
+
+    let mut ops = FakeAxOps {
+        outcomes: VecDeque::from([Err(ictl_device::DeviceError::Timeout("open tunnel".into()))]),
+        drops: 0,
+        restarts: Vec::new(),
+        restart_ok: true,
+        successes: 0,
+    };
+    let err = run_ax_retry::<u32, _>(true, &mut ops).await.unwrap_err();
+    assert!(matches!(err, AxRetryErr::Tunnel(_)), "{err:?}");
+    assert_eq!(ops.successes, 0);
 }
 
 #[test]
@@ -633,14 +663,12 @@ fn ax_restart_cooldown_allows_re_restart_after_unanswered_and_success() {
     use ictl_device::AxStuckKind;
     let mut cd = crate::core::AxRestartCooldown::default();
     let t0 = Instant::now();
-    assert!(cd.can_restart(AxStuckKind::Unanswered, t0, AX_RESTART_EVERY));
-    cd.record_restart(t0);
+    assert!(cd.try_restart(AxStuckKind::Unanswered, t0, AX_RESTART_EVERY));
     // An intervening AX read succeeded -> axauditd recovered, so a fresh unanswered timeout within 60 s may restart.
     cd.record_success();
-    assert!(cd.can_restart(AxStuckKind::Unanswered, t0 + Duration::from_secs(10), AX_RESTART_EVERY));
-    // Recording the second restart clears `answered_since_restart` until another read succeeds.
-    cd.record_restart(t0 + Duration::from_secs(10));
-    assert!(!cd.can_restart(AxStuckKind::Unanswered, t0 + Duration::from_secs(15), AX_RESTART_EVERY));
+    assert!(cd.try_restart(AxStuckKind::Unanswered, t0 + Duration::from_secs(10), AX_RESTART_EVERY));
+    // The second restart atomically cleared `answered_since_restart` until another read succeeds.
+    assert!(!cd.try_restart(AxStuckKind::Unanswered, t0 + Duration::from_secs(15), AX_RESTART_EVERY));
 }
 
 #[test]
@@ -648,9 +676,9 @@ fn ax_restart_cooldown_blocks_consecutive_unanswered_without_success() {
     use ictl_device::AxStuckKind;
     let mut cd = crate::core::AxRestartCooldown::default();
     let t0 = Instant::now();
-    cd.record_restart(t0);
-    assert!(!cd.can_restart(AxStuckKind::Unanswered, t0 + Duration::from_secs(1), AX_RESTART_EVERY));
-    assert!(!cd.can_restart(AxStuckKind::Unanswered, t0 + Duration::from_secs(59), AX_RESTART_EVERY));
+    assert!(cd.try_restart(AxStuckKind::Unanswered, t0, AX_RESTART_EVERY));
+    assert!(!cd.try_restart(AxStuckKind::Unanswered, t0 + Duration::from_secs(1), AX_RESTART_EVERY));
+    assert!(!cd.try_restart(AxStuckKind::Unanswered, t0 + Duration::from_secs(59), AX_RESTART_EVERY));
 }
 
 #[test]
@@ -658,13 +686,12 @@ fn ax_restart_cooldown_keeps_60s_limit_for_empty_tree_even_after_success() {
     use ictl_device::AxStuckKind;
     let mut cd = crate::core::AxRestartCooldown::default();
     let t0 = Instant::now();
-    assert!(cd.can_restart(AxStuckKind::EmptyTree, t0, AX_RESTART_EVERY));
-    cd.record_restart(t0);
+    assert!(cd.try_restart(AxStuckKind::EmptyTree, t0, AX_RESTART_EVERY));
     // SpringBoard / frontmost_app reads still succeed between empty-tree reads in iOS's empty-app failure mode:
     // recording success must NOT clear the 60 s cooldown for EmptyTree.
     cd.record_success();
-    assert!(!cd.can_restart(AxStuckKind::EmptyTree, t0 + Duration::from_secs(5), AX_RESTART_EVERY));
-    assert!(!cd.can_restart(AxStuckKind::EmptyTree, t0 + Duration::from_secs(59), AX_RESTART_EVERY));
+    assert!(!cd.try_restart(AxStuckKind::EmptyTree, t0 + Duration::from_secs(5), AX_RESTART_EVERY));
+    assert!(!cd.try_restart(AxStuckKind::EmptyTree, t0 + Duration::from_secs(59), AX_RESTART_EVERY));
 }
 
 #[test]
@@ -672,12 +699,13 @@ fn ax_restart_cooldown_allows_both_kinds_once_60s_elapsed() {
     use ictl_device::AxStuckKind;
     let mut cd = crate::core::AxRestartCooldown::default();
     let t0 = Instant::now();
-    cd.record_restart(t0);
-    // Without intervening success, Unanswered is allowed again once cooldown expires.
-    assert!(cd.can_restart(AxStuckKind::Unanswered, t0 + AX_RESTART_EVERY, AX_RESTART_EVERY));
-    // EmptyTree is also allowed again once cooldown expires (with or without intervening success).
+    assert!(cd.try_restart(AxStuckKind::Unanswered, t0, AX_RESTART_EVERY));
+    // Without intervening success, Unanswered is allowed again once cooldown expires (and records the new timestamp).
+    assert!(cd.try_restart(AxStuckKind::Unanswered, t0 + AX_RESTART_EVERY, AX_RESTART_EVERY));
+    // EmptyTree is also allowed again once the new cooldown expires (with or without intervening success).
     cd.record_success();
-    assert!(cd.can_restart(AxStuckKind::EmptyTree, t0 + AX_RESTART_EVERY, AX_RESTART_EVERY));
+    assert!(!cd.try_restart(AxStuckKind::EmptyTree, t0 + AX_RESTART_EVERY + Duration::from_secs(59), AX_RESTART_EVERY));
+    assert!(cd.try_restart(AxStuckKind::EmptyTree, t0 + AX_RESTART_EVERY * 2, AX_RESTART_EVERY));
 }
 
 #[test]
@@ -686,12 +714,16 @@ fn ax_restart_cooldown_cross_kind_interactions() {
     let mut cd = crate::core::AxRestartCooldown::default();
     let t0 = Instant::now();
     // After an Unanswered restart + success, an EmptyTree within 60 s is still throttled (axauditd was just restarted).
-    cd.record_restart(t0);
+    assert!(cd.try_restart(AxStuckKind::Unanswered, t0, AX_RESTART_EVERY));
     cd.record_success();
-    assert!(!cd.can_restart(AxStuckKind::EmptyTree, t0 + Duration::from_secs(10), AX_RESTART_EVERY));
+    assert!(!cd.try_restart(AxStuckKind::EmptyTree, t0 + Duration::from_secs(10), AX_RESTART_EVERY));
     // After an EmptyTree restart with NO intervening success, Unanswered within 60 s is also blocked.
-    cd.record_restart(t0 + Duration::from_secs(60));
-    assert!(!cd.can_restart(AxStuckKind::Unanswered, t0 + Duration::from_secs(70), AX_RESTART_EVERY));
+    assert!(cd.try_restart(AxStuckKind::EmptyTree, t0 + AX_RESTART_EVERY, AX_RESTART_EVERY));
+    assert!(!cd.try_restart(
+        AxStuckKind::Unanswered,
+        t0 + AX_RESTART_EVERY + Duration::from_secs(10),
+        AX_RESTART_EVERY
+    ));
 }
 
 #[tokio::test]
@@ -711,13 +743,23 @@ async fn native_home_closes_ax_and_waits_home_animation_before_polling() {
     }
 
     struct FakeHomeOps {
-        base: Instant,
         elapsed: Duration,
         alert: Option<String>,
         press_dur: Duration,
         swipe_dur: Duration,
         reached: VecDeque<bool>,
         events: Vec<Ev>,
+    }
+
+    impl super::LeaveOps for &mut FakeHomeOps {
+        async fn close_ax(&mut self) {
+            self.events.push(Ev::CloseAx);
+        }
+
+        async fn sleep(&mut self, dur: Duration) {
+            self.events.push(Ev::Sleep(dur));
+            self.elapsed += dur;
+        }
     }
 
     impl NativeHomeOps for &mut FakeHomeOps {
@@ -731,10 +773,6 @@ async fn native_home_closes_ax_and_waits_home_animation_before_polling() {
             // Opening an idle HID session takes ~600 ms; must happen BEFORE Home press so it does not eat HOME_ANIMATION.
             self.elapsed += Duration::from_millis(600);
             Ok(())
-        }
-
-        async fn close_ax(&mut self) {
-            self.events.push(Ev::CloseAx);
         }
 
         async fn press_home(&mut self) -> crate::error::Result<()> {
@@ -758,20 +796,10 @@ async fn native_home_closes_ax_and_waits_home_animation_before_polling() {
             self.events.push(Ev::Foreground);
             "com.apple.Preferences".into()
         }
-
-        fn now(&self) -> Instant {
-            self.base + self.elapsed
-        }
-
-        async fn sleep(&mut self, dur: Duration) {
-            self.events.push(Ev::Sleep(dur));
-            self.elapsed += dur;
-        }
     }
 
-    // 1. Standard (unwatched) Home: alert -> open_hid -> close_ax -> press_home -> wait remaining HOME_ANIMATION -> reached_home.
+    // 1. Standard (unwatched) Home: alert -> open_hid -> close_ax -> press_home -> wait full HOME_ANIMATION -> reached_home.
     let mut ops = FakeHomeOps {
-        base: Instant::now(),
         elapsed: Duration::ZERO,
         alert: None,
         press_dur: Duration::from_millis(80),
@@ -788,16 +816,14 @@ async fn native_home_closes_ax_and_waits_home_animation_before_polling() {
             Ev::OpenHid,
             Ev::CloseAx,
             Ev::PressHome,
-            Ev::Sleep(HOME_ANIMATION - Duration::from_millis(80)),
-            // ReachedHome starts strictly at t_open_hid (600 ms) + HOME_ANIMATION (600 ms) = 1200 ms,
-            // with full HOME_SETTLE budget starting afterwards.
-            Ev::ReachedHome(Duration::from_millis(600) + HOME_ANIMATION),
+            Ev::Sleep(HOME_ANIMATION),
+            // ReachedHome starts strictly after open_hid (600 ms) + press_home (80 ms) + full HOME_ANIMATION (600 ms).
+            Ev::ReachedHome(Duration::from_millis(680) + HOME_ANIMATION),
         ]
     );
 
-    // 2. Watched Home (control page button): skips pre-press alert, still closes AX and waits HOME_ANIMATION.
+    // 2. Watched Home (control page button): skips pre-press alert, still closes AX and waits full HOME_ANIMATION.
     let mut ops = FakeHomeOps {
-        base: Instant::now(),
         elapsed: Duration::ZERO,
         alert: None,
         press_dur: Duration::from_millis(80),
@@ -813,14 +839,13 @@ async fn native_home_closes_ax_and_waits_home_animation_before_polling() {
             Ev::OpenHid,
             Ev::CloseAx,
             Ev::PressHome,
-            Ev::Sleep(HOME_ANIMATION - Duration::from_millis(80)),
-            Ev::ReachedHome(Duration::from_millis(600) + HOME_ANIMATION),
+            Ev::Sleep(HOME_ANIMATION),
+            Ev::ReachedHome(Duration::from_millis(680) + HOME_ANIMATION),
         ]
     );
 
     // 3. Blocking system alert before press: exits immediately without closing AX or pressing Home.
     let mut ops = FakeHomeOps {
-        base: Instant::now(),
         elapsed: Duration::ZERO,
         alert: Some("Allow Notifications".into()),
         press_dur: Duration::from_millis(80),
@@ -832,10 +857,9 @@ async fn native_home_closes_ax_and_waits_home_animation_before_polling() {
     assert!(alert_reported);
     assert_eq!(ops.events, vec![Ev::Alert]);
 
-    // 4. Swipe-up fallback (first reached_home returns false): closes AX again before swipe_up and waits
-    //    HOME_ANIMATION before the second reached_home poll.
+    // 4. Swipe-up fallback (first reached_home returns false): closes AX again before swipe_up and waits full
+    //    HOME_ANIMATION after swipe_up returns before the second reached_home poll.
     let mut ops = FakeHomeOps {
-        base: Instant::now(),
         elapsed: Duration::ZERO,
         alert: None,
         press_dur: Duration::from_millis(80),
@@ -852,12 +876,12 @@ async fn native_home_closes_ax_and_waits_home_animation_before_polling() {
             Ev::OpenHid,
             Ev::CloseAx,
             Ev::PressHome,
-            Ev::Sleep(HOME_ANIMATION - Duration::from_millis(80)),
-            Ev::ReachedHome(Duration::from_millis(600) + HOME_ANIMATION),
+            Ev::Sleep(HOME_ANIMATION),
+            Ev::ReachedHome(Duration::from_millis(680) + HOME_ANIMATION),
             Ev::CloseAx,
             Ev::SwipeUp,
-            Ev::Sleep(HOME_ANIMATION - Duration::from_millis(250)),
-            Ev::ReachedHome(Duration::from_millis(600) + HOME_ANIMATION * 2),
+            Ev::Sleep(HOME_ANIMATION),
+            Ev::ReachedHome(Duration::from_millis(930) + HOME_ANIMATION * 2),
         ]
     );
 }
@@ -884,11 +908,18 @@ async fn native_launch_closes_ax_and_waits_launch_quiet_before_polling() {
         events: Vec<Ev>,
     }
 
-    impl NativeLaunchOps for &mut FakeLaunchOps {
+    impl super::LeaveOps for &mut FakeLaunchOps {
         async fn close_ax(&mut self) {
             self.events.push(Ev::CloseAx);
         }
 
+        async fn sleep(&mut self, dur: Duration) {
+            self.events.push(Ev::Sleep(dur));
+            self.elapsed += dur;
+        }
+    }
+
+    impl NativeLaunchOps for &mut FakeLaunchOps {
         async fn launch_foreground(&mut self) -> crate::error::Result<()> {
             self.events.push(Ev::LaunchForeground);
             self.elapsed += self.launch_dur;
@@ -908,17 +939,12 @@ async fn native_launch_closes_ax_and_waits_launch_quiet_before_polling() {
         fn now(&self) -> Instant {
             self.base + self.elapsed
         }
-
-        async fn sleep(&mut self, dur: Duration) {
-            self.events.push(Ev::Sleep(dur));
-            self.elapsed += dur;
-        }
     }
 
-    // 1. Target app reaches foreground on first poll after LAUNCH_QUIET (900 ms >= LAUNCH_SETTLE 800 ms, so no
-    //    extra settle sleep is needed): close_ax -> launch_foreground -> sleep remaining of LAUNCH_QUIET -> frontmost -> alert.
+    // 1. Target app reaches foreground on first poll after LAUNCH_QUIET (860 ms waited AFTER launch_foreground
+    //    returns): close_ax -> launch_foreground -> sleep full LAUNCH_QUIET -> frontmost -> alert.
     assert_eq!(HOME_ANIMATION, Duration::from_millis(600));
-    assert_eq!(LAUNCH_QUIET, Duration::from_millis(900));
+    assert_eq!(LAUNCH_QUIET, Duration::from_millis(860));
     let mut ops = FakeLaunchOps {
         base: Instant::now(),
         elapsed: Duration::ZERO,
@@ -934,14 +960,13 @@ async fn native_launch_closes_ax_and_waits_launch_quiet_before_polling() {
         vec![
             Ev::CloseAx,
             Ev::LaunchForeground,
-            Ev::Sleep(LAUNCH_QUIET - Duration::from_millis(45)),
-            Ev::Frontmost(LAUNCH_QUIET),
+            Ev::Sleep(LAUNCH_QUIET),
+            Ev::Frontmost(Duration::from_millis(45) + LAUNCH_QUIET),
             Ev::Alert,
         ]
     );
 
-    // 2. Outgoing app is still frontmost on first poll after LAUNCH_QUIET: sleeps LAUNCH_POLL before retrying,
-    //    then returns immediately without extra LAUNCH_SETTLE wait.
+    // 2. Outgoing app is still frontmost on first poll after LAUNCH_QUIET: sleeps LAUNCH_POLL before retrying.
     let mut ops = FakeLaunchOps {
         base: Instant::now(),
         elapsed: Duration::ZERO,
@@ -957,15 +982,16 @@ async fn native_launch_closes_ax_and_waits_launch_quiet_before_polling() {
         vec![
             Ev::CloseAx,
             Ev::LaunchForeground,
-            Ev::Sleep(LAUNCH_QUIET - Duration::from_millis(50)),
-            Ev::Frontmost(LAUNCH_QUIET),
+            Ev::Sleep(LAUNCH_QUIET),
+            Ev::Frontmost(Duration::from_millis(50) + LAUNCH_QUIET),
             Ev::Sleep(LAUNCH_POLL),
-            Ev::Frontmost(LAUNCH_QUIET + LAUNCH_POLL),
+            Ev::Frontmost(Duration::from_millis(50) + LAUNCH_QUIET + LAUNCH_POLL),
             Ev::Alert,
         ]
     );
 
-    // 3. Slow launch_foreground RPC already exceeds LAUNCH_QUIET: skips quiet sleep and polls immediately.
+    // 3. Slow launch_foreground (e.g. tunnel rebuild + app_service reconnect taking 1000 ms) must STILL wait the full
+    //    LAUNCH_QUIET after returning so the first AX poll never fires while the outgoing app is still frontmost.
     let mut ops = FakeLaunchOps {
         base: Instant::now(),
         elapsed: Duration::ZERO,
@@ -978,6 +1004,12 @@ async fn native_launch_closes_ax_and_waits_launch_quiet_before_polling() {
     assert!(matches!(r, ictl_wda::Launch::Foreground), "{r:?}");
     assert_eq!(
         ops.events,
-        vec![Ev::CloseAx, Ev::LaunchForeground, Ev::Frontmost(Duration::from_millis(1000)), Ev::Alert]
+        vec![
+            Ev::CloseAx,
+            Ev::LaunchForeground,
+            Ev::Sleep(LAUNCH_QUIET),
+            Ev::Frontmost(Duration::from_millis(1000) + LAUNCH_QUIET),
+            Ev::Alert,
+        ]
     );
 }

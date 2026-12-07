@@ -121,6 +121,7 @@ impl Tunnel {
             })?;
             let hs_wait = rem2.min(CONNECT_WAIT);
             let s = AxSession::connect(stream, hs_wait).await?;
+            tracing::debug!("remoteAXService: opened");
             self.ax = Some(s);
         }
         Ok(self.ax.as_ref().expect("just opened"))
@@ -132,6 +133,7 @@ impl Tunnel {
         self.springboard_app = None;
         if let Some(s) = self.ax.take() {
             s.close().await;
+            tracing::debug!("remoteAXService: closed");
         }
     }
 
@@ -141,6 +143,7 @@ impl Tunnel {
         self.springboard_app = None;
         if let Some(s) = self.ax.take() {
             s.close_within(deadline.saturating_duration_since(Instant::now())).await;
+            tracing::debug!("remoteAXService: closed");
         }
     }
 
@@ -746,7 +749,7 @@ mod wedge_tests {
     /// An app that reads no elements at all is axauditd stuck too (restarted for, as `AxEmpty`), and says what it
     /// said before
     #[test]
-    fn an_app_read_with_no_elements_is_an_unanswered_accessibility_service() {
+    fn an_app_read_with_no_elements_is_classified_as_ax_empty() {
         let e = nothing_read();
         assert!(matches!(&e, DeviceError::AxEmpty(_)), "{e:?}");
         assert_eq!(e.ax_stuck().map(|(k, _)| k), Some(crate::AxStuckKind::EmptyTree));

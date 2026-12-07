@@ -296,7 +296,8 @@ impl Daemon {
             Ok(_) => Ok(()),
             // the screen can't be read at all while preparing: axauditd may be one left from an image mounted before
             // (it answers «no frontmost app» for good), also when the mount wasn't seen here (it finished after its
-            // time limit, or something else mounted it). Ended once (not again within `AX_RESTART_EVERY`), read again
+            // time limit, or something else mounted it). Any read error here intentionally uses the conservative
+            // `EmptyTree` kind (unconditional `AX_RESTART_EVERY` 60 s cooldown) so startup checks never loop restarts.
             Err(e) => {
                 let why = e.to_string();
                 if !Box::pin(self.restart_stuck_ax(g, device, ictl_device::AxStuckKind::EmptyTree, &why)).await {

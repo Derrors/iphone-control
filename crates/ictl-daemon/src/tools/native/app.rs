@@ -7,60 +7,36 @@ const LAUNCH_WAIT: Duration = Duration::from_secs(8);
 /// How long a killed app's processes may take to be gone
 const TERMINATE_WAIT: Duration = Duration::from_secs(2);
 
-/// Quiet window counted from just before `launch_foreground` (via [`super::close_ax_and_leave`]) during which
+/// Quiet window waited **after** `launch_foreground` returns (via [`super::close_ax_and_leave`]) during which
 /// `remoteAXService` stays closed before the first frontmost poll:
 /// - Reopening at 250 ms while the outgoing app was still frontmost still reproduced a residual `axauditd` deadlock
 ///   (1/40 across 600–750 ms on iPhone16,2 iOS 27.2.1: 1/10 at 600 ms).
 /// - At 600 ms, slower system apps (e.g. Music, Calendar, Clock cold starts) still kept the outgoing app frontmost
-///   until up to ~841 ms (20/20 Music warm launches still saw the outgoing app at 600 ms), risking the same reopen
-///   race.
-/// - Waiting 900 ms covers those observed leave times (0/20 outgoing app on first poll for Music/Clock) while adding
-///   only +35–72 ms median over 600 ms because [`LAUNCH_SETTLE`] is already 800 ms.
+///   until up to ~841 ms from request start (with `launch_foreground` RPC itself taking at least ~34 ms, ~807 ms
+///   after return; 20/20 Music warm launches still saw the outgoing app at 600 ms).
+/// - Waiting 860 ms after `launch_foreground` returns covers those observed leave times (~900 ms total on fast USB)
+///   even if tunnel or `app_service` reconnects make `launch_foreground` itself slow, and also subsumes the app's
+///   ~0.5 s zoom-in animation during which a tap is lost (previously a separate 800 ms settle floor, same as WDA's
+///   `LAUNCH_MIN`).
 ///
 /// Kept separate from [`super::hid::HOME_ANIMATION`] (600 ms, governed by the Home animation). Slower third-party
-/// apps that take longer than 900 ms to take the foreground fall back to [`crate::core::AxRestartCooldown`].
-pub(super) const LAUNCH_QUIET: Duration = Duration::from_millis(900);
+/// apps that take longer than 860 ms after launch returns to take the foreground fall back to
+/// [`crate::core::AxRestartCooldown`].
+pub(super) const LAUNCH_QUIET: Duration = Duration::from_millis(860);
 /// Poll interval after [`LAUNCH_QUIET`] while waiting for the launched app to reach the foreground
 pub(super) const LAUNCH_POLL: Duration = Duration::from_millis(250);
-/// The app's zoom-in takes about half a second; a tap during it is lost (the same as WDA's `LAUNCH_MIN`)
-pub(super) const LAUNCH_SETTLE: Duration = Duration::from_millis(800);
 
 /// Injectable operations for [`run_native_launch`] so unit tests pin `close_ax` before `launch_foreground` and
-/// [`LAUNCH_QUIET`] before the first AX frontmost poll.
-pub(super) trait NativeLaunchOps {
-    fn close_ax(&mut self) -> impl std::future::Future<Output = ()>;
+/// [`LAUNCH_QUIET`] after `launch_foreground` returns before the first AX frontmost poll.
+pub(super) trait NativeLaunchOps: super::LeaveOps {
     fn launch_foreground(&mut self) -> impl std::future::Future<Output = crate::error::Result<()>>;
     fn frontmost_bundle(&mut self) -> impl std::future::Future<Output = crate::error::Result<Option<String>>>;
     fn alert(&mut self) -> impl std::future::Future<Output = Option<String>>;
     fn now(&self) -> Instant;
-    fn sleep(&mut self, dur: Duration) -> impl std::future::Future<Output = ()>;
-}
-
-struct LaunchLeave<'a, Ops>(&'a mut Ops);
-
-impl<Ops: NativeLaunchOps> super::LeaveOps for LaunchLeave<'_, Ops> {
-    type Out = ();
-    type Err = crate::error::Error;
-
-    fn close_ax(&mut self) -> impl std::future::Future<Output = ()> {
-        self.0.close_ax()
-    }
-
-    fn leave(&mut self) -> impl std::future::Future<Output = crate::error::Result<()>> {
-        self.0.launch_foreground()
-    }
-
-    fn now(&self) -> Instant {
-        self.0.now()
-    }
-
-    fn sleep(&mut self, dur: Duration) -> impl std::future::Future<Output = ()> {
-        self.0.sleep(dur)
-    }
 }
 
 /// Core state machine for [`Daemon::native_launch`] (covers both `launch_app` and `open_url`):
-/// closes `remoteAXService`, starts the foreground launch, and waits out [`LAUNCH_QUIET`] via
+/// closes `remoteAXService`, starts the foreground launch, and waits out [`LAUNCH_QUIET`] after launch returns via
 /// [`super::close_ax_and_leave`] before sending any AX poll so `axauditd` cannot deadlock on the suspending outgoing
 /// app.
 pub(super) async fn run_native_launch<Ops: NativeLaunchOps>(
@@ -68,15 +44,12 @@ pub(super) async fn run_native_launch<Ops: NativeLaunchOps>(
     mut ops: Ops,
 ) -> crate::error::Result<ictl_wda::Launch> {
     let t0 = ops.now();
-    super::close_ax_and_leave(LAUNCH_QUIET, LaunchLeave(&mut ops)).await?;
+    super::close_ax_and_leave(LAUNCH_QUIET, &mut ops, async |o| o.launch_foreground().await).await?;
     loop {
         // Poll foreground PID with a single-RTT FRONTMOST_APP request instead of a full 400+ element tree walk.
         let front = ops.frontmost_bundle().await?;
         let elapsed = ops.now().saturating_duration_since(t0);
         if front.as_deref() == Some(bundle_id) {
-            if let Some(left) = LAUNCH_SETTLE.checked_sub(elapsed).filter(|d| !d.is_zero()) {
-                ops.sleep(left).await;
-            }
             if let Some(alert) = ops.alert().await {
                 return Ok(ictl_wda::Launch::Blocked(alert));
             }
@@ -114,11 +87,17 @@ struct DaemonNativeLaunchOps<'a> {
     url: Option<&'a str>,
 }
 
-impl NativeLaunchOps for DaemonNativeLaunchOps<'_> {
+impl super::LeaveOps for DaemonNativeLaunchOps<'_> {
     async fn close_ax(&mut self) {
         self.daemon.close_ax(self.g).await;
     }
 
+    async fn sleep(&mut self, dur: Duration) {
+        tokio::time::sleep(dur).await;
+    }
+}
+
+impl NativeLaunchOps for DaemonNativeLaunchOps<'_> {
     async fn launch_foreground(&mut self) -> crate::error::Result<()> {
         self.daemon.ensure_tunnel(self.g, &self.device).await?.launch_foreground(self.bundle_id, self.url).await?;
         Ok(())
@@ -135,10 +114,6 @@ impl NativeLaunchOps for DaemonNativeLaunchOps<'_> {
 
     fn now(&self) -> Instant {
         Instant::now()
-    }
-
-    async fn sleep(&mut self, dur: Duration) {
-        tokio::time::sleep(dur).await;
     }
 }
 

@@ -26,29 +26,32 @@ fn native_for(backend: IosBackend, info: Option<&DeviceInfo>) -> bool {
     backend.drives_natively(info)
 }
 
-/// Operations for [`close_ax_and_leave`]: close the open `remoteAXService` session before running a leave action
-/// (`Home`, bottom-edge swipe-up, `launch_app`, `open_url`), then wait out any `quiet` window before AX may reopen.
+/// Shared leave operations for [`close_ax_and_leave`]: close the open `remoteAXService` session before a leave action
+/// (`Home`, bottom-edge swipe-up, `launch_app`, `open_url`) and wait out the post-leave quiet window before AX may
+/// reopen.
 pub(super) trait LeaveOps {
-    type Out;
-    type Err;
     fn close_ax(&mut self) -> impl std::future::Future<Output = ()>;
-    fn leave(&mut self) -> impl std::future::Future<Output = std::result::Result<Self::Out, Self::Err>>;
-    fn now(&self) -> Instant;
     fn sleep(&mut self, dur: Duration) -> impl std::future::Future<Output = ()>;
 }
 
 /// Closes `remoteAXService` right before a leave action so `axauditd` cannot start or continue an automatic
-/// `treeDump` while the outgoing app is suspending, performs `leave`, and waits until `quiet` has elapsed from the
-/// leave action before returning so the caller does not reopen AX prematurely.
-pub(super) async fn close_ax_and_leave<Ops: LeaveOps>(
+/// `treeDump` while the outgoing app is suspending, performs `leave`, and waits out the full `quiet` window **after**
+/// `leave` returns before AX may reopen. Counting `quiet` from after `leave` guarantees slow tunnel or service
+/// reconnects inside `leave` (after a tunnel drop, idle expiry, or slow Wi-Fi) cannot eat the quiet window and trigger
+/// a premature AX poll while the outgoing app is still frontmost.
+pub(super) async fn close_ax_and_leave<Ops, Out, Err, F>(
     quiet: Duration,
-    mut ops: Ops,
-) -> std::result::Result<Ops::Out, Ops::Err> {
+    ops: &mut Ops,
+    leave: F,
+) -> std::result::Result<Out, Err>
+where
+    Ops: LeaveOps,
+    F: AsyncFnOnce(&mut Ops) -> std::result::Result<Out, Err>,
+{
     ops.close_ax().await;
-    let started = ops.now();
-    let out = ops.leave().await?;
-    if let Some(left) = quiet.checked_sub(ops.now().saturating_duration_since(started)).filter(|d| !d.is_zero()) {
-        ops.sleep(left).await;
+    let out = leave(ops).await?;
+    if !quiet.is_zero() {
+        ops.sleep(quiet).await;
     }
     Ok(out)
 }

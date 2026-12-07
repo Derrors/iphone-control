@@ -128,51 +128,15 @@ pub(super) fn paste_allow(tree: &Tree) -> Option<(f64, f64)> {
 }
 
 /// Injectable operations for [`run_native_home`] so tests pin every ordering invariant (`close_ax` before Home and
-/// before the swipe-up fallback, waiting `HOME_ANIMATION` before any AX poll, and leaving `HOME_SETTLE` intact).
-pub(super) trait NativeHomeOps {
+/// before the swipe-up fallback, waiting [`HOME_ANIMATION`] after the leave action returns before any AX poll, and
+/// leaving `HOME_SETTLE` intact).
+pub(super) trait NativeHomeOps: super::LeaveOps {
     fn alert(&mut self) -> impl std::future::Future<Output = crate::error::Result<Option<String>>>;
     fn open_hid(&mut self) -> impl std::future::Future<Output = crate::error::Result<()>>;
-    fn close_ax(&mut self) -> impl std::future::Future<Output = ()>;
     fn press_home(&mut self) -> impl std::future::Future<Output = crate::error::Result<()>>;
     fn swipe_up(&mut self) -> impl std::future::Future<Output = crate::error::Result<()>>;
     fn reached_home(&mut self) -> impl std::future::Future<Output = bool>;
     fn foreground(&mut self) -> impl std::future::Future<Output = String>;
-    fn now(&self) -> Instant;
-    fn sleep(&mut self, dur: Duration) -> impl std::future::Future<Output = ()>;
-}
-
-enum HomeLeaveStep {
-    Press,
-    Swipe,
-}
-
-struct HomeLeave<'a, Ops> {
-    ops: &'a mut Ops,
-    step: HomeLeaveStep,
-}
-
-impl<Ops: NativeHomeOps> super::LeaveOps for HomeLeave<'_, Ops> {
-    type Out = ();
-    type Err = crate::error::Error;
-
-    fn close_ax(&mut self) -> impl std::future::Future<Output = ()> {
-        self.ops.close_ax()
-    }
-
-    async fn leave(&mut self) -> crate::error::Result<()> {
-        match self.step {
-            HomeLeaveStep::Press => self.ops.press_home().await,
-            HomeLeaveStep::Swipe => self.ops.swipe_up().await,
-        }
-    }
-
-    fn now(&self) -> Instant {
-        self.ops.now()
-    }
-
-    fn sleep(&mut self, dur: Duration) -> impl std::future::Future<Output = ()> {
-        self.ops.sleep(dur)
-    }
 }
 
 /// Core state machine for [`Daemon::native_home`]:
@@ -180,8 +144,8 @@ impl<Ops: NativeHomeOps> super::LeaveOps for HomeLeave<'_, Ops> {
 /// 2. Open the HID session first (case #157: opening an idle HID session takes ~0.6 s and must not consume
 ///    `HOME_ANIMATION`).
 /// 3. Via [`super::close_ax_and_leave`], close `remoteAXService`, press Home, and wait out [`HOME_ANIMATION`]
-///    (600 ms from press) without sending any AX request — cancelling any in-flight tap-triggered `treeDump` and
-///    avoiding a fresh outgoing-app dump while iOS suspends the app, while also leaving `HOME_SETTLE` untouched.
+///    (600 ms after Home returns) without sending any AX request — cancelling any in-flight tap-triggered `treeDump`
+///    and avoiding a fresh outgoing-app dump while iOS suspends the app, while also leaving `HOME_SETTLE` untouched.
 /// 4. If Home didn't reach SpringBoard, repeat the same `close_ax_and_leave(HOME_ANIMATION)` sequence for the
 ///    bottom-edge swipe-up fallback.
 pub(super) async fn run_native_home<Ops: NativeHomeOps>(
@@ -198,15 +162,15 @@ pub(super) async fn run_native_home<Ops: NativeHomeOps>(
             true,
         ));
     }
-    // the HID session opened first, the wait below counted from the press: opening it (the screen stream, about
+    // the HID session opened first, the wait below counted after the press: opening it (the screen stream, about
     // 0.6 s after the daemon left it idle) used up the whole wait, and an app launched right after a Home on the
     // home screen was sent back there (7 times in 8; 0 in 8 with the session already open)
     ops.open_hid().await?;
-    super::close_ax_and_leave(HOME_ANIMATION, HomeLeave { ops: &mut ops, step: HomeLeaveStep::Press }).await?;
+    super::close_ax_and_leave(HOME_ANIMATION, &mut ops, async |o| o.press_home().await).await?;
     if ops.reached_home().await {
         return Ok((ictl_l10n::tr!("已按 home", "Pressed home").into(), false));
     }
-    super::close_ax_and_leave(HOME_ANIMATION, HomeLeave { ops: &mut ops, step: HomeLeaveStep::Swipe }).await?;
+    super::close_ax_and_leave(HOME_ANIMATION, &mut ops, async |o| o.swipe_up().await).await?;
     if ops.reached_home().await {
         let text = ictl_l10n::tr!(
             "已按 home(Home 键没反应,改为从屏幕底部上滑)",
@@ -237,6 +201,16 @@ struct DaemonNativeHomeOps<'a> {
     g: &'a mut Inner,
 }
 
+impl super::LeaveOps for DaemonNativeHomeOps<'_> {
+    async fn close_ax(&mut self) {
+        self.daemon.close_ax(self.g).await;
+    }
+
+    async fn sleep(&mut self, dur: Duration) {
+        tokio::time::sleep(dur).await;
+    }
+}
+
 impl NativeHomeOps for DaemonNativeHomeOps<'_> {
     async fn alert(&mut self) -> crate::error::Result<Option<String>> {
         Ok(self.daemon.native_alert(self.g).await?.1)
@@ -245,10 +219,6 @@ impl NativeHomeOps for DaemonNativeHomeOps<'_> {
     async fn open_hid(&mut self) -> crate::error::Result<()> {
         self.daemon.hid(self.g).await?;
         Ok(())
-    }
-
-    async fn close_ax(&mut self) {
-        self.daemon.close_ax(self.g).await;
     }
 
     async fn press_home(&mut self) -> crate::error::Result<()> {
@@ -267,14 +237,6 @@ impl NativeHomeOps for DaemonNativeHomeOps<'_> {
 
     async fn foreground(&mut self) -> String {
         self.daemon.native_foreground(self.g).await.unwrap_or_default()
-    }
-
-    fn now(&self) -> Instant {
-        Instant::now()
-    }
-
-    async fn sleep(&mut self, dur: Duration) {
-        tokio::time::sleep(dur).await;
     }
 }
 

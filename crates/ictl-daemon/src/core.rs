@@ -177,20 +177,22 @@ pub struct AxRestartCooldown {
 }
 
 impl AxRestartCooldown {
-    pub(crate) fn can_restart(&self, kind: ictl_device::AxStuckKind, now: Instant, cooldown: Duration) -> bool {
-        match self.last_restart {
+    /// Checks whether restarting `axauditd` is allowed under `cooldown` and, if so, atomically records the restart
+    /// timestamp and clears `answered_since_restart` so callers cannot check without recording.
+    pub(crate) fn try_restart(&mut self, kind: ictl_device::AxStuckKind, now: Instant, cooldown: Duration) -> bool {
+        let allowed = match self.last_restart {
             None => true,
             Some(t) if now.saturating_duration_since(t) >= cooldown => true,
             Some(_) => match kind {
                 ictl_device::AxStuckKind::Unanswered => self.answered_since_restart,
                 ictl_device::AxStuckKind::EmptyTree => false,
             },
+        };
+        if allowed {
+            self.last_restart = Some(now);
+            self.answered_since_restart = false;
         }
-    }
-
-    pub(crate) fn record_restart(&mut self, now: Instant) {
-        self.last_restart = Some(now);
-        self.answered_since_restart = false;
+        allowed
     }
 
     pub(crate) fn record_success(&mut self) {

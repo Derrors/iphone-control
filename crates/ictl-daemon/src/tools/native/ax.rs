@@ -53,6 +53,7 @@ pub(super) trait AxRetryOps<Out> {
     fn attempt(
         &mut self,
     ) -> impl std::future::Future<Output = std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError>>;
+    fn record_ax_success(&mut self);
     fn drop_tunnel(&mut self) -> impl std::future::Future<Output = ()>;
     fn restart_stuck_ax(
         &mut self,
@@ -62,6 +63,8 @@ pub(super) trait AxRetryOps<Out> {
 }
 
 /// Core retry state machine shared by [`Daemon::with_ax_retry`] and unit tests:
+/// - Successful calls invoke [`AxRetryOps::record_ax_success`] so [`crate::core::AxRestartCooldown`] knows `axauditd`
+///   answered since the previous restart.
 /// - Tunnel/write timeouts (`tunnel_timed_out`) drop and rebuild the tunnel once without restarting `axauditd`.
 /// - Stuck service errors (`DeviceError::AxUnanswered` / `DeviceError::AxEmpty`) restart `axauditd` once when
 ///   `restart_stuck` is true, passing the typed [`ictl_device::AxStuckKind`] for cooldown policy.
@@ -91,7 +94,13 @@ pub(super) async fn run_ax_retry<Out, Ops: AxRetryOps<Out>>(
             restarted = true;
             continue;
         }
-        return r.map_err(AxRetryErr::Op);
+        return match r {
+            Ok(out) => {
+                ops.record_ax_success();
+                Ok(out)
+            }
+            Err(e) => Err(AxRetryErr::Op(e)),
+        };
     }
 }
 
@@ -118,13 +127,15 @@ impl<C: AxCall> AxRetryOps<C::Out> for DaemonAxRetryOps<'_, C> {
     async fn attempt(&mut self) -> std::result::Result<ictl_device::Result<C::Out>, ictl_device::DeviceError> {
         let t = self.daemon.ensure_tunnel(self.g, &self.device).await?;
         let r = self.call.run(t).await;
-        if r.is_ok() {
-            self.g.dev.ax_restart.record_success();
-        } else {
+        if r.is_err() {
             t.close_ax().await;
         }
         self.g.session.ax_used = Some(Instant::now());
         Ok(r)
+    }
+
+    fn record_ax_success(&mut self) {
+        self.g.dev.ax_restart.record_success();
     }
 
     async fn drop_tunnel(&mut self) {
@@ -276,11 +287,9 @@ impl Daemon {
         if crate::core::in_background() {
             return false;
         }
-        let now = Instant::now();
-        if !g.dev.ax_restart.can_restart(kind, now, AX_RESTART_EVERY) {
+        if !g.dev.ax_restart.try_restart(kind, Instant::now(), AX_RESTART_EVERY) {
             return false;
         }
-        g.dev.ax_restart.record_restart(now);
         let Ok(t) = self.ensure_tunnel(g, device).await else { return false };
         match t.restart_ax_daemon().await {
             Ok(n) if n > 0 => {

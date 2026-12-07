@@ -131,8 +131,9 @@ impl Screen for NativeScreen<'_> {
         self.d.hid_do(self.g, |h| Box::pin(h.press(Button::Home))).await.map_err(step)
     }
 
-    async fn key_space(&mut self) -> ScreenResult<()> {
-        self.d.hid_do(self.g, |h| Box::pin(h.type_ascii(" "))).await.map_err(step)
+    async fn key_space(&mut self) -> ScreenResult<bool> {
+        self.d.hid_do(self.g, |h| Box::pin(h.type_ascii(" "))).await.map_err(step)?;
+        Ok(true)
     }
 
     async fn view(&mut self) -> ScreenResult<View> {

@@ -4,6 +4,7 @@
 //! 1. 先读 `/wda/locked`，没锁直接返回；WDA 不可用也直接返回（交给后面的调用去报错）
 //! 2. 每轮固定：按 Home → 等 1.0s → 底部上滑 → 等 1.5s。不以「树里有键盘」判断：键盘收起时按键元素也常驻树中。
 //!    有 Touch ID 的机型上滑后是「触控 ID」提示，先点「使用密码」再等 1.5s 调出键盘。
+//!    有 Home 键的 iPhone（iOS 27 原生控制）锁屏有通知时上滑会拉出通知中心，第 2 轮起仍无键盘时经 HID 键盘按空格再等 1.5s 调出。
 //!    数字键的位置排不成电话键盘（坐标换算错了）就当没有键盘，一位都不按
 //! 3. 读密码栏「共N位数，已输入M位」：总位数和配置不符一位都不输；有残留输入先用右下角删除键逐位删到 0
 //!    （iOS 27 上 Home 不会清空残留），删不掉就下一轮
@@ -71,9 +72,10 @@ pub trait Screen {
     async fn press_home(&mut self, round: u32) -> ScreenResult<()>;
     /// Space on a hardware keyboard. On a Home-button iPhone with notifications on the lock screen, the swipe up opens
     /// Notification Center and the next Home press only closes it (iPhone SE 3, iOS 27.2.1); a keyboard key brings up the
-    /// keypad. No-op where there is no keyboard (WDA)
-    async fn key_space(&mut self) -> ScreenResult<()> {
-        Ok(())
+    /// keypad. Returns `true` when Space was sent, or `false` where there is no keyboard (WDA default) so the caller
+    /// skips the settle wait and follow-up element read
+    async fn key_space(&mut self) -> ScreenResult<bool> {
+        Ok(false)
     }
     async fn view(&mut self) -> ScreenResult<elements::View>;
     async fn swipe(&mut self, from: (f64, f64), to: (f64, f64), ms: u64) -> ScreenResult<()>;
@@ -335,9 +337,25 @@ async fn unlock<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8]) -> Resu
         // 实测）。锁屏干净时第 2 轮的 Home 本身就调出键盘，所以第 1 轮不按，免得多等（实测每次多约 3.5 秒）。
         // 不是数字键，不会算输错
         if round > 0 && elements::keypad(&els).is_none() {
-            wda.key_space().await?;
-            tokio::time::sleep(t.swipe_settle).await;
-            els = wda.elements().await?;
+            match wda.key_space().await {
+                Ok(true) => {
+                    tracing::debug!("unlock round {round}: no keypad, pressed keyboard Space");
+                    tokio::time::sleep(t.swipe_settle).await;
+                    els = wda.elements().await?;
+                }
+                Ok(false) => {}
+                Err(e @ ScreenError::Step(_)) => {
+                    tracing::info!(
+                        "{}",
+                        ictl_l10n::log_trf!(
+                            "按空格调出锁屏密码键盘失败，重来一轮：{e}",
+                            "Pressing Space to open the passcode keypad failed, trying another round: {e}"
+                        )
+                    );
+                    continue;
+                }
+                Err(other) => return Err(other.into()),
+            }
         }
         let field = match elements::passcode_field(&els) {
             Some(f) => Some(f),

@@ -20,7 +20,6 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ### Fixes
 
-- Auto-unlock now works on iPhones with a Home button (iPhone SE, iPhone 8) on iOS 27 (#311).
 - AI tasks started from the control page now follow the page's chosen language even when `~/.claude/settings.json` sets another `language` or the phone's own UI is in another language (#269).
 - Stopping the daemon cleanly during restarts or upgrades no longer mislabels active AI tasks as abandoned, and `iphone-control update` now reports failed service restarts instead of exiting successfully (#274).
 - Improved tunnel stability and resolved security advisories in the underlying RSA and compression dependencies used for signing and device connections (#272).
@@ -39,6 +38,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - Updates and `instance remove` no longer spuriously report busy when a short-lived child process briefly inherits a lock descriptor (#309).
 - On iOS 27+, reduced occasional ~10+ second accessibility stalls after pressing Home or switching apps (#312).
 - On iOS 27+, automatically recover system overlays and paste prompts immediately after a SpringBoard restart, and stop `iphone_type_text` from falsely reporting success or pressing Return when neither the field nor system overlays could be read in full (#313).
+- On iOS 27+, auto-unlock now opens the passcode keypad on Home-button iPhones (iPhone SE) even when notifications are on the lock screen (#311).
 
 ## [0.3.8] - 2026-12-05
 

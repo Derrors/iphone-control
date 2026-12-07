@@ -193,7 +193,11 @@ struct MockScreen {
     touch_id_prompt: bool,
     /// A Home-button iPhone on iOS 27: the swipe opens Notification Center, only a keyboard Space shows the keypad
     home_button: bool,
+    /// Minimum round on which `swipe()` brings up the keypad (for testing round >= 1 where keypad is already visible)
+    keypad_from_round: u32,
     spaces: usize,
+    /// Queue of explicit `key_space` responses before falling back to live state
+    space_results: VecDeque<ScreenResult<bool>>,
     invalid_layout: bool,
     keypad_visible: bool,
     /// When set, `elements()` hides keypad for the first N calls (for `reads_cheaply` polling)
@@ -251,7 +255,9 @@ impl MockScreen {
             with_field_in_elements: true,
             touch_id_prompt: false,
             home_button: false,
+            keypad_from_round: 0,
             spaces: 0,
+            space_results: VecDeque::new(),
             invalid_layout: false,
             keypad_visible: false,
             elements_until_keypad: 0,
@@ -367,18 +373,21 @@ impl Screen for MockScreen {
         if let Some(res) = self.swipe_results.pop_front() {
             return res;
         }
-        if !self.touch_id_prompt && !self.home_button {
+        if !self.touch_id_prompt && !self.home_button && self.current_round >= self.keypad_from_round {
             self.keypad_visible = true;
         }
         Ok(())
     }
 
-    async fn key_space(&mut self) -> ScreenResult<()> {
+    async fn key_space(&mut self) -> ScreenResult<bool> {
         self.spaces += 1;
+        if let Some(res) = self.space_results.pop_front() {
+            return res;
+        }
         if self.home_button {
             self.keypad_visible = true;
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn tap(&mut self, x: f64, y: f64, press_ms: u64) -> ScreenResult<()> {
@@ -725,17 +734,152 @@ async fn home_button_keyboard_space_opens_keypad_and_unlocks() {
     // Not in the first round, where a Home press of the next round is enough on a clean lock screen
     assert_eq!(screen.home_rounds, vec![0, 1]);
     assert_eq!(screen.spaces, 1);
+    assert!(!screen.taps[0].disabled_at_tap);
+    assert!(screen.taps[1..].iter().all(|t| t.disabled_at_tap));
     assert_eq!(screen.digit_taps(), vec![2, 4, 6, 8, 1, 0]);
     assert!(!env.cfg.disabled_by_failure());
 }
 
 #[tokio::test]
 async fn keypad_after_swipe_sends_no_keyboard_space() {
-    let env = TempCfg::new(Some("246810"));
-    let mut screen = MockScreen::new("246810", env.cfg.disabled.clone());
+    // Round 0 swipe opens the keypad (Face ID iPhone) -> no Space
+    {
+        let env = TempCfg::new(Some("246810"));
+        let mut screen = MockScreen::new("246810", env.cfg.disabled.clone());
 
-    assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
-    assert_eq!(screen.spaces, 0);
+        assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert_eq!(screen.home_rounds, vec![0]);
+        assert_eq!(screen.spaces, 0);
+    }
+
+    // Round 0 finds no keypad, round 1 opens it without Space (clean Home-button lock screen) -> no Space
+    {
+        let env = TempCfg::new(Some("246810"));
+        let mut screen = MockScreen::new("246810", env.cfg.disabled.clone());
+        screen.keypad_from_round = 1;
+
+        assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert_eq!(screen.home_rounds, vec![0, 1]);
+        assert_eq!(screen.spaces, 0);
+        assert_eq!(screen.digit_taps(), vec![2, 4, 6, 8, 1, 0]);
+    }
+
+    // Round 1 shows Touch ID "Use Passcode" prompt -> tapping it opens the keypad before key_space runs -> no Space
+    {
+        let env = TempCfg::new(Some("246810"));
+        let mut screen = MockScreen::new("246810", env.cfg.disabled.clone());
+        screen.touch_id_prompt = true;
+        screen.swipe_results.push_back(Err(step_err("wake retry")));
+
+        assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert_eq!(screen.home_rounds, vec![0, 1]);
+        assert_eq!(screen.taps[0].target, TapTarget::UsePasscode);
+        assert_eq!(screen.spaces, 0);
+        assert_eq!(screen.digit_taps(), vec![2, 4, 6, 8, 1, 0]);
+    }
+}
+
+#[tokio::test]
+async fn noop_key_space_skips_extra_wait_and_element_read() {
+    /// Delegates every [`Screen`] method except `key_space`, exercising the trait's default `Ok(false)` (WDA path)
+    struct DefaultKeySpace<'a>(&'a mut MockScreen);
+    impl Screen for DefaultKeySpace<'_> {
+        type Waits = u32;
+        async fn reports_locked(&mut self) -> ScreenResult<bool> {
+            self.0.reports_locked().await
+        }
+        fn lock_state_trusted(&self) -> bool {
+            self.0.lock_state_trusted()
+        }
+        async fn check_lock(&mut self, reported: Option<bool>, strict: bool) -> ScreenResult<LockCheck> {
+            self.0.check_lock(reported, strict).await
+        }
+        async fn quick_waits(&mut self) -> ScreenResult<Option<u32>> {
+            self.0.quick_waits().await
+        }
+        async fn restore_waits(&mut self, to: u32) -> ScreenResult<()> {
+            self.0.restore_waits(to).await
+        }
+        async fn press_home(&mut self, round: u32) -> ScreenResult<()> {
+            self.0.press_home(round).await
+        }
+        async fn view(&mut self) -> ScreenResult<elements::View> {
+            self.0.view().await
+        }
+        async fn swipe(&mut self, from: (f64, f64), to: (f64, f64), ms: u64) -> ScreenResult<()> {
+            self.0.swipe(from, to, ms).await
+        }
+        async fn tap(&mut self, x: f64, y: f64, press_ms: u64) -> ScreenResult<()> {
+            self.0.tap(x, y, press_ms).await
+        }
+        async fn elements(&mut self) -> ScreenResult<Vec<elements::Element>> {
+            self.0.elements().await
+        }
+        async fn passcode_field(&mut self) -> ScreenResult<Option<(u32, u32)>> {
+            self.0.passcode_field().await
+        }
+    }
+
+    // Trait default `Ok(false)`: 3 rounds -> exactly 3 `elements()` reads (none after `key_space`)
+    {
+        let env = TempCfg::new(Some("246810"));
+        let mut screen = MockScreen::new("246810", env.cfg.disabled.clone());
+        screen.home_button = true;
+
+        let err = ensure_unlocked(&mut DefaultKeySpace(&mut screen), &env.cfg).await.unwrap_err();
+        assert!(matches!(err, UnlockError::NoKeypad), "{err:?}");
+        assert_eq!(screen.home_rounds, vec![0, 1, 2]);
+        assert_eq!(screen.elements_calls, 3);
+        assert!(!env.cfg.disabled_by_failure());
+    }
+
+    // Contrast: `key_space` returning `Ok(true)` (without revealing a keypad) re-reads `elements()` on rounds 1 and 2
+    {
+        let env = TempCfg::new(Some("246810"));
+        let mut screen = MockScreen::new("246810", env.cfg.disabled.clone());
+        screen.home_button = true;
+        screen.space_results = VecDeque::from([Ok(true), Ok(true)]);
+
+        let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
+        assert!(matches!(err, UnlockError::NoKeypad), "{err:?}");
+        assert_eq!(screen.home_rounds, vec![0, 1, 2]);
+        assert_eq!(screen.spaces, 2);
+        assert_eq!(screen.elements_calls, 5);
+        assert!(!env.cfg.disabled_by_failure());
+    }
+}
+
+#[tokio::test]
+async fn key_space_step_error_retries_and_other_error_aborts() {
+    // Transient Step error on round 1 key_space -> retries round 2 and unlocks
+    {
+        let env = TempCfg::new(Some("246810"));
+        let mut screen = MockScreen::new("246810", env.cfg.disabled.clone());
+        screen.home_button = true;
+        screen.space_results.push_back(Err(step_err("hid reopen failed")));
+
+        assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert_eq!(screen.home_rounds, vec![0, 1, 2]);
+        assert_eq!(screen.spaces, 2);
+        assert_eq!(screen.digit_taps(), vec![2, 4, 6, 8, 1, 0]);
+        assert!(!env.cfg.disabled_by_failure());
+    }
+
+    // Non-Step error on round 1 key_space -> aborts immediately, restores waits, leaves DisableStore clean
+    {
+        let env = TempCfg::new(Some("246810"));
+        let mut screen = MockScreen::new("246810", env.cfg.disabled.clone());
+        screen.home_button = true;
+        screen.space_results.push_back(Err(other_err("fatal hid error")));
+
+        let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
+        assert!(matches!(err, UnlockError::Screen(ScreenError::Other(_))), "{err:?}");
+        assert_eq!(screen.home_rounds, vec![0, 1]);
+        assert_eq!(screen.spaces, 1);
+        assert!(screen.taps.is_empty());
+        assert!(!env.cfg.disabled_by_failure());
+        assert_eq!(screen.restored_waits, vec![42]);
+    }
 }
 
 #[tokio::test]

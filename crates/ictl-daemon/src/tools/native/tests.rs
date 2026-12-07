@@ -5,19 +5,44 @@ use super::unlock::*;
 use super::*;
 
 /// A field that can't be read (a password, a web page's) is done with once the paste prompt was answered and
-/// had a moment, not looked at until the time is up; before the answer the paste hasn't gone in yet
+/// had a moment, not looked at until the time is up; before the answer the paste hasn't gone in yet. When never asked
+/// and overlays were NOT read in full, an unreadable field reports `OverlaysUnreadable` instead of success.
 #[test]
 fn an_unreadable_field_is_done_once_the_prompt_was_answered() {
     let ms = Duration::from_millis;
-    assert_eq!(paste_outcome(Pasted::Unreadable, None, false), None, "not asked yet");
-    assert_eq!(paste_outcome(Pasted::Unreadable, Some(ms(300)), false), None, "just answered");
-    assert_eq!(paste_outcome(Pasted::Unreadable, Some(PASTE_SAME_SETTLE), false), Some(Pasted::Unreadable));
-    assert_eq!(paste_outcome(Pasted::Unreadable, None, true), Some(Pasted::Unreadable), "never asked: at the end");
-    assert_eq!(paste_outcome(Pasted::Unchanged, None, true), Some(Pasted::Missing));
-    assert_eq!(paste_outcome(Pasted::Unchanged, Some(PASTE_SAME_SETTLE), false), Some(Pasted::Unchanged));
-    assert_eq!(paste_outcome(Pasted::Typed, None, false), Some(Pasted::Typed));
-    assert_eq!(paste_outcome(Pasted::Missing, Some(PASTE_SAME_SETTLE), false), None, "keeps looking");
-    assert_eq!(paste_outcome(Pasted::Missing, Some(PASTE_SAME_SETTLE), true), Some(Pasted::Missing));
+    assert_eq!(paste_outcome(Pasted::Unreadable, None, true, false), None, "not asked yet");
+    assert_eq!(paste_outcome(Pasted::Unreadable, Some(ms(300)), true, false), None, "just answered");
+    assert_eq!(paste_outcome(Pasted::Unreadable, Some(PASTE_SAME_SETTLE), true, false), Some(Pasted::Unreadable));
+    assert_eq!(
+        paste_outcome(Pasted::Unreadable, Some(PASTE_SAME_SETTLE), false, false),
+        Some(Pasted::Unreadable),
+        "already answered prompt: still done even if later overlays were incomplete"
+    );
+    assert_eq!(
+        paste_outcome(Pasted::Unreadable, Some(ms(300)), false, true),
+        Some(Pasted::Unreadable),
+        "just answered (< PASTE_SAME_SETTLE) at deadline with incomplete overlays: still Unreadable, not OverlaysUnreadable"
+    );
+    assert_eq!(
+        paste_outcome(Pasted::Unreadable, None, true, true),
+        Some(Pasted::Unreadable),
+        "never asked, overlays complete (game / custom field): unverified ok at deadline"
+    );
+    assert_eq!(
+        paste_outcome(Pasted::Unreadable, None, false, false),
+        None,
+        "never asked, overlays incomplete, before deadline: keep polling"
+    );
+    assert_eq!(
+        paste_outcome(Pasted::Unreadable, None, false, true),
+        Some(Pasted::OverlaysUnreadable),
+        "never asked, overlays incomplete at deadline: must not report typed"
+    );
+    assert_eq!(paste_outcome(Pasted::Unchanged, None, true, true), Some(Pasted::Missing));
+    assert_eq!(paste_outcome(Pasted::Unchanged, Some(PASTE_SAME_SETTLE), true, false), Some(Pasted::Unchanged));
+    assert_eq!(paste_outcome(Pasted::Typed, None, false, false), Some(Pasted::Typed));
+    assert_eq!(paste_outcome(Pasted::Missing, Some(PASTE_SAME_SETTLE), true, false), None, "keeps looking");
+    assert_eq!(paste_outcome(Pasted::Missing, Some(PASTE_SAME_SETTLE), true, true), Some(Pasted::Missing));
 }
 
 /// Only a time-out in the tunnel itself drops it; the accessibility daemon's is restarted instead
@@ -1012,4 +1037,614 @@ async fn native_launch_closes_ax_and_waits_launch_quiet_before_polling() {
             Ev::Alert,
         ]
     );
+}
+
+/// Case #329 regression: `with_overlays_or` (`native_settle` and `scroll_collect`'s overlay exit path) and
+/// `AxScreen::apply_overlays` must update `springboard_front` from the refreshed SpringBoard PID, clear `sparse_pid`
+/// when SpringBoard becomes frontmost, and re-render instead of reusing `prev` whenever `springboard_front` flipped.
+#[tokio::test]
+async fn with_overlays_or_rerenders_and_clears_sparse_when_springboard_becomes_front() {
+    use ictl_device::ax::AxOverlays;
+
+    let make_screen = |app_pid, springboard_front| ictl_device::ax::AxScreen {
+        app: Vec::new(),
+        app_complete: true,
+        app_cutoff: None,
+        overlays: Vec::new(),
+        overlays_complete: true,
+        overlays_cutoff: None,
+        app_pid,
+        springboard_front,
+        at: Instant::now(),
+    };
+
+    struct FakeOverlaysOr {
+        fetched: Option<AxOverlays>,
+        sparse_cleared: usize,
+        rendered_with_sb: Vec<bool>,
+    }
+
+    impl OverlaysOrOps for &mut FakeOverlaysOr {
+        async fn fetch_overlays(&mut self, _app_pid: i64) -> Option<AxOverlays> {
+            self.fetched.take()
+        }
+
+        fn clear_sparse_pid(&mut self) {
+            self.sparse_cleared += 1;
+        }
+
+        async fn render_tree(&mut self, s: &ictl_device::ax::AxScreen) -> crate::error::Result<Tree> {
+            self.rendered_with_sb.push(s.springboard_front);
+            let mut t = Tree::default();
+            t.app_pid = Some(s.app_pid);
+            apply_ax_completeness(&mut t, s);
+            Ok(t)
+        }
+    }
+
+    // 1. Stale SpringBoard PID caused `overlays = false` read to set `springboard_front = false`; `ax_overlays_report`
+    //    refreshed SpringBoard PID to 20 == app_pid and returned empty overlays -> MUST re-render with `springboard_front = true`
+    //    and clear `sparse_pid`.
+    let mut ops = FakeOverlaysOr {
+        fetched: Some(AxOverlays { elements: Vec::new(), cutoff: None, springboard_pid: Some(20) }),
+        sparse_cleared: 0,
+        rendered_with_sb: Vec::new(),
+    };
+    let out = run_with_overlays_or(make_screen(20, false), Tree::default(), &mut ops).await.unwrap();
+    assert_eq!(ops.sparse_cleared, 1, "must clear sparse_pid when SpringBoard is discovered frontmost");
+    assert_eq!(ops.rendered_with_sb, vec![true], "must re-render instead of returning stale prev");
+    assert!(!out.incomplete);
+
+    // 2. Same non-SpringBoard app, status-bar-only overlays, no flip -> reuses `prev` without re-rendering.
+    let status = ictl_ax::Element { traits: ictl_ax::tree::trait_bit::STATUS_BAR, ..Default::default() };
+    let mut ops = FakeOverlaysOr {
+        fetched: Some(AxOverlays { elements: vec![status], cutoff: None, springboard_pid: Some(20) }),
+        sparse_cleared: 0,
+        rendered_with_sb: Vec::new(),
+    };
+    let out = run_with_overlays_or(make_screen(99, false), Tree::default(), &mut ops).await.unwrap();
+    assert_eq!(ops.sparse_cleared, 0);
+    assert!(ops.rendered_with_sb.is_empty(), "must reuse prev when neither overlays nor springboard_front changed");
+    assert!(!out.incomplete);
+
+    // 3. Same non-SpringBoard app, unreadable overlay cutoff, no flip -> reuses `prev` and marks OverlaysIncomplete.
+    let mut ops = FakeOverlaysOr {
+        fetched: Some(AxOverlays {
+            elements: Vec::new(),
+            cutoff: Some(ictl_ax::WalkCutoff::Unreadable),
+            springboard_pid: Some(20),
+        }),
+        sparse_cleared: 0,
+        rendered_with_sb: Vec::new(),
+    };
+    let out = run_with_overlays_or(make_screen(99, false), Tree::default(), &mut ops).await.unwrap();
+    assert!(ops.rendered_with_sb.is_empty());
+    assert!(out.incomplete);
+    assert_eq!(out.incomplete_reason, Some(elements::IncompleteReason::OverlaysIncomplete));
+
+    // 4. Non-status-bar overlay present -> re-renders even without a `springboard_front` flip.
+    let alert = ictl_ax::Element { label: "Alert".into(), ..Default::default() };
+    let mut ops = FakeOverlaysOr {
+        fetched: Some(AxOverlays { elements: vec![alert], cutoff: None, springboard_pid: Some(20) }),
+        sparse_cleared: 0,
+        rendered_with_sb: Vec::new(),
+    };
+    run_with_overlays_or(make_screen(99, false), Tree::default(), &mut ops).await.unwrap();
+    assert_eq!(ops.rendered_with_sb, vec![false], "non-status-bar overlay must trigger re-render");
+    assert_eq!(ops.sparse_cleared, 0);
+}
+
+/// Case #329 regression: `run_paste_prompt` propagates `overlays_complete` and refreshes `springboard_front` on the
+/// same-PID overlay path while reading overlays on the different-PID path (e.g. Safari -> SpringBoard paste alert).
+#[tokio::test]
+async fn paste_prompt_tracks_overlay_completeness_and_refreshes_springboard_front() {
+    use ictl_device::ax::AxOverlays;
+    use std::collections::HashSet;
+
+    let make_screen = |app_pid, springboard_front, app_complete, overlays_complete| ictl_device::ax::AxScreen {
+        app: Vec::new(),
+        app_complete,
+        app_cutoff: (!app_complete).then_some(ictl_ax::WalkCutoff::Unreadable),
+        overlays: Vec::new(),
+        overlays_complete,
+        overlays_cutoff: (!overlays_complete).then_some(ictl_ax::WalkCutoff::Unreadable),
+        app_pid,
+        springboard_front,
+        at: Instant::now(),
+    };
+
+    // Synthetic SpringBoard "Allow Paste" dialog elements (only wrapped as `Alert` when `springboard_front == true`).
+    let dialog_els = vec![
+        ictl_ax::Element {
+            object: Some(ictl_ax::ObjectRef { pid: 20, id: 1, is_app: true }),
+            label: " ".into(),
+            xc_type: 2,
+            frame: Some((0.0, 0.0, 430.0, 932.0)),
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        },
+        ictl_ax::Element {
+            object: Some(ictl_ax::ObjectRef { pid: 20, id: 2, is_app: false }),
+            parent: Some(0),
+            label: "“Safari”想从“dtpasteboardd”粘贴".into(),
+            xc_type: 48, // StaticText
+            frame: Some((60.0, 380.0, 310.0, 40.0)),
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        },
+        ictl_ax::Element {
+            object: Some(ictl_ax::ObjectRef { pid: 20, id: 3, is_app: false }),
+            parent: Some(0),
+            label: "允许粘贴".into(),
+            xc_type: 9, // Button
+            frame: Some((60.0, 450.0, 140.0, 44.0)),
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        },
+        ictl_ax::Element {
+            object: Some(ictl_ax::ObjectRef { pid: 20, id: 4, is_app: false }),
+            parent: Some(0),
+            label: "不允许粘贴".into(),
+            xc_type: 9, // Button
+            frame: Some((230.0, 450.0, 140.0, 44.0)),
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        },
+    ];
+
+    struct FakePromptOps {
+        front: std::result::Result<i64, AxRetryErr>,
+        other_app: Option<std::result::Result<ictl_device::ax::AxScreen, AxRetryErr>>,
+        overlays: Option<AxOverlays>,
+        fail_tree: bool,
+        used_other_app_with_overlays: bool,
+        seen_sb_front: Option<bool>,
+    }
+
+    impl PastePromptOps for &mut FakePromptOps {
+        async fn frontmost_pid(&mut self) -> std::result::Result<i64, AxRetryErr> {
+            match &self.front {
+                Ok(p) => Ok(*p),
+                Err(AxRetryErr::NotConnected) => Err(AxRetryErr::NotConnected),
+                Err(AxRetryErr::Op(ictl_device::DeviceError::Idevice(m))) => {
+                    Err(AxRetryErr::Op(ictl_device::DeviceError::Idevice(m.clone())))
+                }
+                Err(_) => unreachable!(),
+            }
+        }
+
+        async fn snapshot_app_with_overlays(&mut self) -> std::result::Result<ictl_device::ax::AxScreen, AxRetryErr> {
+            self.used_other_app_with_overlays = true;
+            self.other_app.take().expect("snapshot_app_with_overlays")
+        }
+
+        async fn fetch_overlays(&mut self, _app_pid: i64) -> Option<AxOverlays> {
+            self.overlays.take()
+        }
+
+        async fn snapshot_tree(&mut self, s: &ictl_device::ax::AxScreen) -> Option<Tree> {
+            self.seen_sb_front = Some(s.springboard_front);
+            if self.fail_tree {
+                return None;
+            }
+            let src = ictl_ax::node::to_node(&s.app, &s.overlays, 430.0, 932.0, &HashSet::new(), s.springboard_front);
+            Some(Tree::of(&src, ScreenSize { width: 430.0, height: 932.0 }))
+        }
+    }
+
+    // 1. Same PID, overlays unreadable -> checked=true, overlays_complete=false, allow=None.
+    let before = make_screen(99, false, true, true);
+    let mut ops = FakePromptOps {
+        front: Ok(99),
+        other_app: None,
+        overlays: Some(AxOverlays {
+            elements: Vec::new(),
+            cutoff: Some(ictl_ax::WalkCutoff::Unreadable),
+            springboard_pid: Some(20),
+        }),
+        fail_tree: false,
+        used_other_app_with_overlays: false,
+        seen_sb_front: None,
+    };
+    let check = run_paste_prompt(&before, &mut ops).await.unwrap();
+    assert_eq!(check, PastePromptCheck { allow: None, checked: true, overlays_complete: false });
+
+    // 2. Same PID == restarted SpringBoard (20), before had stale `springboard_front = false`, `fetch_overlays`
+    //    refreshes `sb` to `Some(20)` -> `s.springboard_front` flips to `true`, dialog wraps as `Alert`, allow found!
+    let mut before_sb = make_screen(20, false, true, true);
+    before_sb.app = dialog_els.clone();
+    let mut ops = FakePromptOps {
+        front: Ok(20),
+        other_app: None,
+        overlays: Some(AxOverlays { elements: Vec::new(), cutoff: None, springboard_pid: Some(20) }),
+        fail_tree: false,
+        used_other_app_with_overlays: false,
+        seen_sb_front: None,
+    };
+    let check = run_paste_prompt(&before_sb, &mut ops).await.unwrap();
+    assert_eq!(ops.seen_sb_front, Some(true), "must update springboard_front from refreshed SpringBoard PID");
+    assert!(check.allow.is_some(), "must detect Allow Paste once springboard_front is corrected: {check:?}");
+    assert!(check.checked && check.overlays_complete);
+
+    // 3. Different PID (Safari 99 -> SpringBoard 20): takes `snapshot_app_with_overlays` (which passes overlays=true),
+    //    detects Allow Paste and reports overlays_complete=true.
+    let mut sb_snap = make_screen(20, true, true, true);
+    sb_snap.app = dialog_els;
+    let mut ops = FakePromptOps {
+        front: Ok(20),
+        other_app: Some(Ok(sb_snap)),
+        overlays: None,
+        fail_tree: false,
+        used_other_app_with_overlays: false,
+        seen_sb_front: None,
+    };
+    let check = run_paste_prompt(&before, &mut ops).await.unwrap();
+    assert!(ops.used_other_app_with_overlays);
+    assert!(check.allow.is_some());
+    assert!(check.checked && check.overlays_complete);
+
+    // 4. Transient "no frontmost app" protocol error -> checked=false, overlays_complete=false (caller can re-check).
+    let mut ops = FakePromptOps {
+        front: Err(AxRetryErr::Op(ictl_device::DeviceError::Idevice("no frontmost app".into()))),
+        other_app: None,
+        overlays: None,
+        fail_tree: false,
+        used_other_app_with_overlays: false,
+        seen_sb_front: None,
+    };
+    let check = run_paste_prompt(&before, &mut ops).await.unwrap();
+    assert_eq!(check, PastePromptCheck { allow: None, checked: false, overlays_complete: false });
+
+    // 5. Overlays were read in full, but `snapshot_tree` failed -> `overlays_complete` must be false.
+    let mut ops = FakePromptOps {
+        front: Ok(99),
+        other_app: None,
+        overlays: Some(AxOverlays { elements: Vec::new(), cutoff: None, springboard_pid: Some(20) }),
+        fail_tree: true,
+        used_other_app_with_overlays: false,
+        seen_sb_front: None,
+    };
+    let check = run_paste_prompt(&before, &mut ops).await.unwrap();
+    assert_eq!(check, PastePromptCheck { allow: None, checked: true, overlays_complete: false });
+}
+
+/// Case #329 regression: pins the actual `run_native_type` + `run_native_paste` call site so that:
+/// 1. Unanswered prompt + unreadable field + incomplete overlays returns `Error::readback` and NEVER presses Return
+///    (both when no field was readable before pasting AND when focus was lost after pasting).
+/// 2. Unanswered prompt + unreadable field + complete overlays (games / custom-drawn fields) still returns `Ok` with
+///    the unverified note and DOES press Return.
+/// 3. Answered paste prompt + unreadable field still returns `Ok` and presses Return even if later overlays fail.
+/// 4. Verified field (`Pasted::Typed`) succeeds and sets `field_verified = Some(true)` even if overlays were incomplete.
+/// 5. Overlay completeness is judged from the latest check (complete -> incomplete fails; incomplete -> complete passes).
+/// 6. When `paste_prompt` returns `checked: false`, `snapshot_screen` is invoked with `overlays: true`.
+#[tokio::test]
+async fn native_type_errors_without_return_when_field_and_overlays_are_unreadable() {
+    let kb_tree = || {
+        let src = elements::Source::from_xml(
+            r#"<App><XCUIElementTypeKeyboard label="Keyboard" x="0" y="600" width="430" height="300"/></App>"#,
+        );
+        let t = Tree::of(&src, ScreenSize { width: 430.0, height: 932.0 });
+        assert!(t.elements.iter().any(|e| e.kind == "Keyboard"), "fixture must keep Keyboard");
+        t
+    };
+    fn empty_screen(overlays_complete: bool) -> ictl_device::ax::AxScreen {
+        ictl_device::ax::AxScreen {
+            app: Vec::new(),
+            app_complete: true,
+            app_cutoff: None,
+            overlays: Vec::new(),
+            overlays_complete,
+            overlays_cutoff: (!overlays_complete).then_some(ictl_ax::WalkCutoff::Unreadable),
+            app_pid: 99,
+            springboard_front: false,
+            at: Instant::now(),
+        }
+    }
+    fn field_screen(value: &str, focused: bool, overlays_complete: bool) -> ictl_device::ax::AxScreen {
+        let mut s = empty_screen(overlays_complete);
+        s.app.push(ictl_ax::Element {
+            object: Some(ictl_ax::ObjectRef { pid: 99, id: 7, is_app: false }),
+            xc_type: 45, // SearchField
+            value: value.into(),
+            focused,
+            enabled: true,
+            visible: true,
+            ..Default::default()
+        });
+        s
+    }
+
+    struct FakeTypeOps {
+        base: Instant,
+        elapsed: Duration,
+        before: ictl_device::ax::AxScreen,
+        before_tree: Tree,
+        prompt_fn: Box<dyn FnMut(Duration) -> PastePromptCheck>,
+        snap_fn: Box<dyn FnMut(Duration, bool) -> (ictl_device::ax::AxScreen, Tree)>,
+        snapshot_overlay_args: Vec<bool>,
+        prompt_taps: usize,
+        return_pressed: usize,
+        restores: usize,
+    }
+
+    impl NativePasteOps for &mut FakeTypeOps {
+        async fn restore_pasteboard(&mut self) {
+            self.restores += 1;
+        }
+
+        async fn send_paste(&mut self, _text: &str) -> crate::error::Result<()> {
+            Ok(())
+        }
+
+        async fn paste_prompt(
+            &mut self,
+            _before: &ictl_device::ax::AxScreen,
+        ) -> std::result::Result<PastePromptCheck, AxRetryErr> {
+            Ok((self.prompt_fn)(self.elapsed))
+        }
+
+        async fn snapshot_screen(
+            &mut self,
+            overlays: bool,
+        ) -> crate::error::Result<std::result::Result<(ictl_device::ax::AxScreen, Tree), AxRetryErr>> {
+            self.snapshot_overlay_args.push(overlays);
+            Ok(Ok((self.snap_fn)(self.elapsed, overlays)))
+        }
+
+        async fn unstick_ax(&mut self, _renewed: &mut bool, _err: &AxRetryErr) -> bool {
+            false
+        }
+
+        async fn tap_prompt(&mut self, _x: f64, _y: f64) -> crate::error::Result<()> {
+            self.prompt_taps += 1;
+            Ok(())
+        }
+
+        fn now(&self) -> Instant {
+            self.base + self.elapsed
+        }
+
+        async fn sleep(&mut self, dur: Duration) {
+            self.elapsed += dur;
+        }
+    }
+
+    impl NativeTypeOps for &mut FakeTypeOps {
+        async fn preflight_screen(&mut self) -> crate::error::Result<(ictl_device::ax::AxScreen, Tree)> {
+            Ok((self.before.clone(), self.before_tree.clone()))
+        }
+
+        async fn press_return(&mut self) -> crate::error::Result<()> {
+            self.return_pressed += 1;
+            Ok(())
+        }
+    }
+
+    // 1a. No readable field before paste (`Append(None)`), never answered, overlays incomplete, submit=true:
+    //     MUST error at FailureStage::Readback with Delivery::Sent, mention no Return, and NOT press Return.
+    let mut ops = FakeTypeOps {
+        base: Instant::now(),
+        elapsed: Duration::ZERO,
+        before: empty_screen(false),
+        before_tree: kb_tree(),
+        prompt_fn: Box::new(|_| PastePromptCheck { allow: None, checked: true, overlays_complete: false }),
+        snap_fn: Box::new(move |_, _| (empty_screen(false), Tree::default())),
+        snapshot_overlay_args: Vec::new(),
+        prompt_taps: 0,
+        return_pressed: 0,
+        restores: 0,
+    };
+    let mut verified = None;
+    let err = run_native_type("设置", true, &mut verified, &mut ops).await.unwrap_err();
+    let msg = err.to_string();
+    let resp = err.response();
+    assert_eq!(resp.failure_stage(), Some(FailureStage::Readback));
+    assert_eq!(
+        resp.delivery(&crate::protocol::Request::TypeText { text: "设置".into(), submit: true }),
+        Delivery::Sent
+    );
+    assert_eq!(ops.return_pressed, 0, "must NEVER press Return when overlays and field are both unreadable");
+    assert_eq!(ops.restores, 2, "must restore pasteboard on pre-paste and exit");
+    assert_eq!(verified, None);
+    assert!(msg.contains("Return not pressed") || msg.contains("没有按回车"), "must state Return not pressed: {msg}");
+
+    // 1b. Readable field before paste, then focus lost (`focused = false`, e.g. unseen modal alert), overlays incomplete:
+    //     `append_seen` yields `Pasted::Unreadable` -> MUST ALSO error at Readback without pressing Return.
+    let mut ops = FakeTypeOps {
+        base: Instant::now(),
+        elapsed: Duration::ZERO,
+        before: field_screen("", true, true),
+        before_tree: kb_tree(),
+        prompt_fn: Box::new(|_| PastePromptCheck { allow: None, checked: true, overlays_complete: false }),
+        snap_fn: Box::new(move |_, _| (field_screen("", false, false), Tree::default())),
+        snapshot_overlay_args: Vec::new(),
+        prompt_taps: 0,
+        return_pressed: 0,
+        restores: 0,
+    };
+    let mut verified = None;
+    let err = run_native_type("设置", true, &mut verified, &mut ops).await.unwrap_err();
+    assert_eq!(err.response().failure_stage(), Some(FailureStage::Readback));
+    assert_eq!(ops.return_pressed, 0);
+
+    // 2. Game / custom-drawn field: unreadable field, never answered, overlays COMPLETE, submit=true:
+    //    MUST preserve existing behavior (Ok with unverified note, Return pressed).
+    let mut ops = FakeTypeOps {
+        base: Instant::now(),
+        elapsed: Duration::ZERO,
+        before: empty_screen(true),
+        before_tree: kb_tree(),
+        prompt_fn: Box::new(|_| PastePromptCheck { allow: None, checked: true, overlays_complete: true }),
+        snap_fn: Box::new(move |_, _| (empty_screen(true), Tree::default())),
+        snapshot_overlay_args: Vec::new(),
+        prompt_taps: 0,
+        return_pressed: 0,
+        restores: 0,
+    };
+    let mut verified = None;
+    let ok = run_native_type("设置", true, &mut verified, &mut ops).await.unwrap();
+    assert!(ok.contains("could not be verified") || ok.contains("无法核对"), "{ok}");
+    assert_eq!(ops.return_pressed, 1, "complete overlays with unreadable field must still press Return");
+    assert_eq!(verified, None);
+
+    // 3. Prompt WAS answered, field stays unreadable, later overlays become incomplete -> still Ok & presses Return.
+    let mut ops = FakeTypeOps {
+        base: Instant::now(),
+        elapsed: Duration::ZERO,
+        before: empty_screen(true),
+        before_tree: kb_tree(),
+        prompt_fn: Box::new(|t| {
+            if t < Duration::from_secs(1) {
+                PastePromptCheck { allow: Some((130.0, 472.0)), checked: true, overlays_complete: true }
+            } else {
+                PastePromptCheck { allow: None, checked: true, overlays_complete: false }
+            }
+        }),
+        snap_fn: Box::new(move |_, _| (empty_screen(false), Tree::default())),
+        snapshot_overlay_args: Vec::new(),
+        prompt_taps: 0,
+        return_pressed: 0,
+        restores: 0,
+    };
+    let mut verified = None;
+    let ok = run_native_type("设置", true, &mut verified, &mut ops).await.unwrap();
+    assert_eq!(ops.prompt_taps, 1);
+    assert_eq!(ops.return_pressed, 1);
+    assert!(ok.contains("Allow Paste") || ok.contains("允许粘贴"), "{ok}");
+
+    // 4. Readable field shows typed text (`Pasted::Typed`) even while overlays are incomplete -> Ok, verified=true.
+    let mut ops = FakeTypeOps {
+        base: Instant::now(),
+        elapsed: Duration::ZERO,
+        before: field_screen("", true, true),
+        before_tree: kb_tree(),
+        prompt_fn: Box::new(|_| PastePromptCheck { allow: None, checked: true, overlays_complete: false }),
+        snap_fn: Box::new(move |_, _| (field_screen("设置", true, false), Tree::default())),
+        snapshot_overlay_args: Vec::new(),
+        prompt_taps: 0,
+        return_pressed: 0,
+        restores: 0,
+    };
+    let mut verified = None;
+    let ok = run_native_type("设置", true, &mut verified, &mut ops).await.unwrap();
+    assert_eq!(verified, Some(true));
+    assert_eq!(ops.return_pressed, 1);
+    assert!(ok.contains("2"), "{ok}");
+
+    // 5a. Overlays were complete early (during PROMPT_GRACE) then broke before deadline -> MUST fail (latest governs).
+    let mut ops = FakeTypeOps {
+        base: Instant::now(),
+        elapsed: Duration::ZERO,
+        before: empty_screen(true),
+        before_tree: kb_tree(),
+        prompt_fn: Box::new(|t| PastePromptCheck {
+            allow: None,
+            checked: true,
+            overlays_complete: t < Duration::from_secs(2),
+        }),
+        snap_fn: Box::new(move |_, _| (empty_screen(false), Tree::default())),
+        snapshot_overlay_args: Vec::new(),
+        prompt_taps: 0,
+        return_pressed: 0,
+        restores: 0,
+    };
+    let mut verified = None;
+    let err = run_native_type("设置", true, &mut verified, &mut ops).await.unwrap_err();
+    assert_eq!(err.response().failure_stage(), Some(FailureStage::Readback));
+    assert_eq!(ops.return_pressed, 0);
+
+    // 5b. Overlays were incomplete early then recovered before deadline -> succeeds and presses Return.
+    let mut ops = FakeTypeOps {
+        base: Instant::now(),
+        elapsed: Duration::ZERO,
+        before: empty_screen(false),
+        before_tree: kb_tree(),
+        prompt_fn: Box::new(|t| PastePromptCheck {
+            allow: None,
+            checked: true,
+            overlays_complete: t >= Duration::from_secs(4),
+        }),
+        snap_fn: Box::new(move |_, _| (empty_screen(true), Tree::default())),
+        snapshot_overlay_args: Vec::new(),
+        prompt_taps: 0,
+        return_pressed: 0,
+        restores: 0,
+    };
+    let mut verified = None;
+    run_native_type("设置", true, &mut verified, &mut ops).await.unwrap();
+    assert_eq!(ops.return_pressed, 1);
+
+    // 6. When `paste_prompt` could not check overlays (`checked: false`), `snapshot_screen` receives `overlays = true`
+    //    and its own `overlays_complete` governs the readback outcome.
+    let mut ops = FakeTypeOps {
+        base: Instant::now(),
+        elapsed: Duration::ZERO,
+        before: empty_screen(true),
+        before_tree: kb_tree(),
+        prompt_fn: Box::new(|_| PastePromptCheck { allow: None, checked: false, overlays_complete: false }),
+        snap_fn: Box::new(move |_, overlays| (empty_screen(overlays), Tree::default())),
+        snapshot_overlay_args: Vec::new(),
+        prompt_taps: 0,
+        return_pressed: 0,
+        restores: 0,
+    };
+    let mut verified = None;
+    run_native_type("设置", true, &mut verified, &mut ops).await.unwrap();
+    assert!(!ops.snapshot_overlay_args.is_empty());
+    assert!(
+        ops.snapshot_overlay_args.iter().all(|&o| o),
+        "unchecked prompt must ask snapshot_screen for overlays=true"
+    );
+    assert_eq!(ops.return_pressed, 1);
+
+    // 7. SpringBoard itself is frontmost (`springboard_front == true`): the fresh snapshot's `app_complete` governs
+    //    completeness (recovering from stale `before.app_complete == false`, and failing if fresh `app_complete == false`).
+    let mut ops = FakeTypeOps {
+        base: Instant::now(),
+        elapsed: Duration::ZERO,
+        before: empty_screen(false),
+        before_tree: kb_tree(),
+        prompt_fn: Box::new(|_| PastePromptCheck { allow: None, checked: true, overlays_complete: false }),
+        snap_fn: Box::new(|_, _| {
+            let mut s = empty_screen(true);
+            s.springboard_front = true;
+            s.app_complete = true;
+            (s, Tree::default())
+        }),
+        snapshot_overlay_args: Vec::new(),
+        prompt_taps: 0,
+        return_pressed: 0,
+        restores: 0,
+    };
+    let mut verified = None;
+    run_native_type("设置", true, &mut verified, &mut ops).await.unwrap();
+    assert_eq!(ops.return_pressed, 1);
+
+    let mut ops = FakeTypeOps {
+        base: Instant::now(),
+        elapsed: Duration::ZERO,
+        before: empty_screen(true),
+        before_tree: kb_tree(),
+        prompt_fn: Box::new(|_| PastePromptCheck { allow: None, checked: true, overlays_complete: true }),
+        snap_fn: Box::new(|_, _| {
+            let mut s = empty_screen(true);
+            s.springboard_front = true;
+            s.app_complete = false;
+            (s, Tree::default())
+        }),
+        snapshot_overlay_args: Vec::new(),
+        prompt_taps: 0,
+        return_pressed: 0,
+        restores: 0,
+    };
+    let mut verified = None;
+    let err = run_native_type("设置", false, &mut verified, &mut ops).await.unwrap_err();
+    let msg = err.to_string();
+    assert_eq!(err.response().failure_stage(), Some(FailureStage::Readback));
+    assert!(!msg.contains("Return not pressed") && !msg.contains("没有按回车"));
+    assert_eq!(ops.return_pressed, 0);
 }

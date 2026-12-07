@@ -217,7 +217,7 @@ impl Daemon {
     }
 
     /// One read of the screen as the phone gives it ([`Self::ax_read_with`] before it becomes a tree)
-    pub(super) async fn ax_snapshot(
+    pub(in crate::tools) async fn ax_snapshot(
         &self,
         g: &mut Inner,
         wait: Duration,
@@ -651,39 +651,25 @@ impl Daemon {
         mut s: ictl_device::ax::AxScreen,
     ) -> crate::error::Result<Tree> {
         if let Some(t) = g.session.tunnel.as_mut() {
-            let (overlays, overlays_cutoff) = t.ax_overlays_report(s.app_pid).await;
-            s.overlays = overlays;
-            s.overlays_complete = overlays_cutoff.is_none();
-            s.overlays_cutoff = overlays_cutoff;
+            let overlays = t.ax_overlays_report(s.app_pid).await;
+            s.apply_overlays(overlays);
+            if s.springboard_front {
+                g.cache.sparse_pid = None;
+            }
         }
         self.snapshot_tree(g, &s).await
     }
 
-    /// Like [`Self::with_overlays`], reusing the already-rendered `prev` tree when SpringBoard has no overlays and
-    /// wasn't cut off (avoids a duplicate `ax_render` + `Tree::of` pass on the common overlay-free settle).
-    async fn with_overlays_or(
+    /// Like [`Self::with_overlays`], reusing the already-rendered `prev` tree when SpringBoard has no overlays,
+    /// `springboard_front` did not change (e.g. after a respring refreshed SpringBoard's PID), and overlays weren't
+    /// cut off (avoids a duplicate `ax_render` + `Tree::of` pass on the common overlay-free settle).
+    pub(in crate::tools) async fn with_overlays_or(
         &self,
         g: &mut Inner,
-        mut s: ictl_device::ax::AxScreen,
-        mut prev: Tree,
+        s: ictl_device::ax::AxScreen,
+        prev: Tree,
     ) -> crate::error::Result<Tree> {
-        if let Some(t) = g.session.tunnel.as_mut() {
-            let (overlays, overlays_cutoff) = t.ax_overlays_report(s.app_pid).await;
-            let has_overlay = overlays.iter().any(|e| e.traits & ictl_ax::tree::trait_bit::STATUS_BAR == 0);
-            if !has_overlay {
-                if overlays_cutoff.is_some() {
-                    s.overlays_complete = false;
-                    s.overlays_cutoff = overlays_cutoff;
-                    apply_ax_completeness(&mut prev, &s);
-                }
-                return Ok(prev);
-            }
-            s.overlays = overlays;
-            s.overlays_complete = overlays_cutoff.is_none();
-            s.overlays_cutoff = overlays_cutoff;
-            return self.snapshot_tree(g, &s).await;
-        }
-        Ok(prev)
+        run_with_overlays_or(s, prev, DaemonOverlaysOrOps { daemon: self, g }).await
     }
 
     /// The frontmost app's elements alone, as a read and as a tree
@@ -810,6 +796,59 @@ impl Daemon {
             None => (String::new(), None),
         })
     }
+}
+
+pub(super) trait OverlaysOrOps {
+    fn fetch_overlays(
+        &mut self,
+        app_pid: i64,
+    ) -> impl std::future::Future<Output = Option<ictl_device::ax::AxOverlays>>;
+    fn clear_sparse_pid(&mut self);
+    fn render_tree(
+        &mut self,
+        s: &ictl_device::ax::AxScreen,
+    ) -> impl std::future::Future<Output = crate::error::Result<Tree>>;
+}
+
+struct DaemonOverlaysOrOps<'a> {
+    daemon: &'a Daemon,
+    g: &'a mut Inner,
+}
+
+impl OverlaysOrOps for DaemonOverlaysOrOps<'_> {
+    async fn fetch_overlays(&mut self, app_pid: i64) -> Option<ictl_device::ax::AxOverlays> {
+        Some(self.g.session.tunnel.as_mut()?.ax_overlays_report(app_pid).await)
+    }
+
+    fn clear_sparse_pid(&mut self) {
+        self.g.cache.sparse_pid = None;
+    }
+
+    async fn render_tree(&mut self, s: &ictl_device::ax::AxScreen) -> crate::error::Result<Tree> {
+        self.daemon.snapshot_tree(self.g, s).await
+    }
+}
+
+pub(super) async fn run_with_overlays_or<Ops: OverlaysOrOps>(
+    mut s: ictl_device::ax::AxScreen,
+    mut prev: Tree,
+    mut ops: Ops,
+) -> crate::error::Result<Tree> {
+    let Some(overlays) = ops.fetch_overlays(s.app_pid).await else {
+        return Ok(prev);
+    };
+    let has_overlay = overlays.has_overlay();
+    let sb_changed = s.apply_overlays(overlays);
+    if s.springboard_front {
+        ops.clear_sparse_pid();
+    }
+    if !has_overlay && !sb_changed {
+        if !s.overlays_complete {
+            apply_ax_completeness(&mut prev, &s);
+        }
+        return Ok(prev);
+    }
+    ops.render_tree(&s).await
 }
 
 /// How long [`Daemon::native_settle`] should sleep before its first AX read.

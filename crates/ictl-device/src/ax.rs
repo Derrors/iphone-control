@@ -35,9 +35,12 @@ impl From<ictl_ax::AxError> for DeviceError {
 const AX_DAEMON_RESTART: Duration = Duration::from_secs(1);
 
 /// SpringBoard's process number is looked up again this long after it was found: a respring gives it a new one, and
-/// the frontmost app would then not be known as SpringBoard (a tunnel can last for days). Matched to the daemon's
-/// 10-minute PID cache TTL; if reading SpringBoard's elements ever fails it is re-queried immediately anyway.
-const SPRINGBOARD_RECHECK: Duration = Duration::from_secs(600);
+/// the frontmost app would then not be known as SpringBoard (a tunnel can last for days). Unlike `PidCache` (which maps
+/// `pid -> bundle`, so a restarted process misses immediately), this caches `SpringBoard -> pid`, so reads without
+/// overlays (`overlays = false`) cannot see a respring until either an overlay walk fails, a `processes()` call runs,
+/// or this timer expires. Kept at 60 s (one `list_processes` RPC on the kept `AppServiceClient` connection at most once
+/// per minute of active control); overlay reads detect a dead SpringBoard root and re-query immediately anyway.
+const SPRINGBOARD_RECHECK: Duration = Duration::from_secs(60);
 
 /// A process number found at `found` is still the one to go by at `now`
 fn still_fresh(found: Instant, now: Instant) -> bool {
@@ -52,6 +55,75 @@ fn is_springboard_front(springboard: Option<i64>, app_pid: i64) -> bool {
 /// The phone's process behind remoteAXService
 pub fn is_ax_daemon(exe: &str) -> bool {
     exe.ends_with("/AccessibilityAudit.framework/Support/axauditd")
+}
+
+/// Cached SpringBoard identity, application element handle, and empty-app suppression PID for one tunnel.
+#[derive(Debug, Default)]
+pub(crate) struct SpringBoardCache {
+    /// SpringBoard's PID and the instant it was observed.
+    springboard: Option<(Instant, i64)>,
+    /// SpringBoard's application element for the current `remoteAXService` session.
+    springboard_app: Option<ObjectRef>,
+    /// Non-SpringBoard app PID confirmed to have an empty AX tree in the current `remoteAXService` session.
+    ax_empty_pid: Option<(Instant, i64)>,
+}
+
+impl SpringBoardCache {
+    /// Currently cached SpringBoard PID regardless of TTL (no RPC).
+    pub(crate) fn pid(&self) -> Option<i64> {
+        self.springboard.map(|(_, p)| p)
+    }
+
+    /// Currently cached SpringBoard PID if still within [`SPRINGBOARD_RECHECK`] at `now`.
+    pub(crate) fn fresh_pid(&self, now: Instant) -> Option<i64> {
+        self.springboard.filter(|(found, _)| still_fresh(*found, now)).map(|(_, p)| p)
+    }
+
+    /// Updates cached SpringBoard PID from a process list at `now`, clearing `springboard_app` whenever the PID
+    /// changed and clearing `ax_empty_pid` if it mistakenly remembered the new SpringBoard PID.
+    pub(crate) fn observe_processes(&mut self, procs: &[(u64, String)], now: Instant) -> Option<i64> {
+        let found =
+            procs.iter().find(|(_, exe)| exe.ends_with("/SpringBoard.app/SpringBoard")).map(|(pid, _)| *pid as i64);
+        if found != self.pid() {
+            self.springboard_app = None;
+        }
+        if let Some(pid) = found
+            && self.ax_empty_pid.is_some_and(|(_, p)| p == pid)
+        {
+            self.ax_empty_pid = None;
+        }
+        self.springboard = found.map(|p| (now, p));
+        found
+    }
+
+    /// Clears cached SpringBoard PID and its application element handle (called when resolving or walking
+    /// SpringBoard's root element fails).
+    pub(crate) fn clear_springboard(&mut self) {
+        self.springboard = None;
+        self.springboard_app = None;
+    }
+
+    /// Clears per-AX-session handles (`springboard_app` and `ax_empty_pid`) when `remoteAXService` closes or reopens.
+    pub(crate) fn on_ax_session_reset(&mut self) {
+        self.ax_empty_pid = None;
+        self.springboard_app = None;
+    }
+}
+
+/// What SpringBoard draws over an app (alerts, banners, its status bar), together with any early cutoff and
+/// SpringBoard's current cached PID (which may have been refreshed or cleared while reading overlays).
+#[derive(Debug, Clone, Default)]
+pub struct AxOverlays {
+    pub elements: Vec<Element>,
+    pub cutoff: Option<ictl_ax::WalkCutoff>,
+    pub springboard_pid: Option<i64>,
+}
+
+impl AxOverlays {
+    /// Whether SpringBoard drew any non-status-bar element (alert, banner, etc.).
+    pub fn has_overlay(&self) -> bool {
+        self.elements.iter().any(|e| e.traits & ictl_ax::tree::trait_bit::STATUS_BAR == 0)
+    }
 }
 
 /// One read of the screen
@@ -75,6 +147,22 @@ pub struct AxScreen {
     pub at: Instant,
 }
 
+impl AxScreen {
+    /// Applies freshly read [`AxOverlays`] onto this screen snapshot, updating `overlays`, `overlays_complete`,
+    /// `overlays_cutoff`, and `springboard_front` (recomputed from `overlays.springboard_pid`).
+    ///
+    /// Returns `true` if `springboard_front` changed (for example, a respring gave SpringBoard a new PID matching
+    /// `self.app_pid`, or cleared a dead PID that had matched `self.app_pid`).
+    pub fn apply_overlays(&mut self, overlays: AxOverlays) -> bool {
+        let was_sb = self.springboard_front;
+        self.springboard_front = is_springboard_front(overlays.springboard_pid, self.app_pid);
+        self.overlays = overlays.elements;
+        self.overlays_complete = overlays.cutoff.is_none();
+        self.overlays_cutoff = overlays.cutoff;
+        self.springboard_front != was_sb
+    }
+}
+
 impl Tunnel {
     /// Whether the phone offers remoteAXService (iOS 27 with the developer disk image)
     pub fn ax_supported(&self) -> bool {
@@ -94,8 +182,7 @@ impl Tunnel {
     async fn ax_within(&mut self, deadline: Instant) -> Result<&AxSession> {
         if !self.ax_open() {
             self.ax = None;
-            self.ax_empty_pid = None;
-            self.springboard_app = None;
+            self.ax_cache.on_ax_session_reset();
             let port = self
                 .handshake
                 .services
@@ -129,8 +216,7 @@ impl Tunnel {
 
     /// Closes the session (the phone turns its accessibility runtime off for us)
     pub async fn close_ax(&mut self) {
-        self.ax_empty_pid = None;
-        self.springboard_app = None;
+        self.ax_cache.on_ax_session_reset();
         if let Some(s) = self.ax.take() {
             s.close().await;
             tracing::debug!("remoteAXService: closed");
@@ -139,8 +225,7 @@ impl Tunnel {
 
     /// Like [`Self::close_ax`], clamping teardown to the remaining time before `deadline`.
     async fn close_ax_within(&mut self, deadline: Instant) {
-        self.ax_empty_pid = None;
-        self.springboard_app = None;
+        self.ax_cache.on_ax_session_reset();
         if let Some(s) = self.ax.take() {
             s.close_within(deadline.saturating_duration_since(Instant::now())).await;
             tracing::debug!("remoteAXService: closed");
@@ -151,7 +236,7 @@ impl Tunnel {
     /// SpringBoard's elements over the app. `wait` bounds a session's opening and the first request (an app that just came up builds its
     /// accessibility tree first)
     pub async fn ax_screen(&mut self, wait: Duration, overlays: bool) -> Result<AxScreen> {
-        let sb = self.springboard_pid().await;
+        let _ = self.springboard_pid().await;
         let reused = self.ax_open();
         let (mut app, walk_deadline, (mut elements, mut app_cutoff)) = {
             let s = self.ax().await?;
@@ -166,7 +251,7 @@ impl Tunnel {
         // brand-new session for len == 1, or for a non-SpringBoard app (e.g. a game) recently confirmed empty on this
         // session; 0 elements (without timeout) retries once on a fresh session using only the remaining budget.
         let now = Instant::now();
-        if should_reconnect_ax(elements.len(), app_cutoff, reused, self.ax_empty_pid, app.pid, now)
+        if should_reconnect_ax(elements.len(), app_cutoff, reused, self.ax_cache.ax_empty_pid, app.pid, now)
             && let Some(rem) = remaining_budget(walk_deadline, now)
         {
             tracing::debug!("remoteAXService: app {} reads empty, reconnecting ({rem:?} budget left)", app.pid);
@@ -208,25 +293,33 @@ impl Tunnel {
             tracing::debug!("remoteAXService: app {} reads no elements on a new session either", app.pid);
             return Err(nothing_read());
         }
-        let (overlays, overlays_cutoff) =
-            if overlays { self.ax_overlays_report(app.pid).await } else { (Vec::new(), None) };
-        // reading the overlays may have found SpringBoard's number anew (it had restarted)
-        let sb = self.springboard.map(|(_, p)| p).or(sb);
-        let springboard_front = sb == Some(app.pid);
+        let ov = if overlays {
+            self.ax_overlays_report(app.pid).await
+        } else {
+            AxOverlays { elements: Vec::new(), cutoff: None, springboard_pid: self.ax_cache.pid() }
+        };
         let now = Instant::now();
-        self.ax_empty_pid =
-            next_empty_pid(self.ax_empty_pid, elements.len(), app_cutoff, springboard_front, app.pid, now);
-        Ok(AxScreen {
+        let mut screen = AxScreen {
             app: elements,
             app_complete: app_cutoff.is_none(),
             app_cutoff,
-            overlays,
-            overlays_complete: overlays_cutoff.is_none(),
-            overlays_cutoff,
+            overlays: Vec::new(),
+            overlays_complete: true,
+            overlays_cutoff: None,
             app_pid: app.pid,
-            springboard_front,
+            springboard_front: false,
             at: now,
-        })
+        };
+        screen.apply_overlays(ov);
+        self.ax_cache.ax_empty_pid = next_empty_pid(
+            self.ax_cache.ax_empty_pid,
+            screen.app.len(),
+            app_cutoff,
+            screen.springboard_front,
+            app.pid,
+            now,
+        );
+        Ok(screen)
     }
 
     /// Lightweight system-alert read: checks the frontmost PID first.
@@ -246,20 +339,22 @@ impl Tunnel {
             frontmost(s, wait).await?
         };
         if sb != Some(app.pid) {
-            let (overlays, overlays_cutoff) = self.ax_overlays_report(app.pid).await;
-            sb = self.springboard.map(|(_, p)| p).or(sb);
-            if sb != Some(app.pid) {
-                return Ok(AxScreen {
+            let ov = self.ax_overlays_report(app.pid).await;
+            sb = ov.springboard_pid;
+            if !is_springboard_front(sb, app.pid) {
+                let mut screen = AxScreen {
                     app: Vec::new(),
                     app_complete: true,
                     app_cutoff: None,
-                    overlays,
-                    overlays_complete: overlays_cutoff.is_none(),
-                    overlays_cutoff,
+                    overlays: Vec::new(),
+                    overlays_complete: true,
+                    overlays_cutoff: None,
                     app_pid: app.pid,
                     springboard_front: false,
                     at: Instant::now(),
-                });
+                };
+                screen.apply_overlays(ov);
+                return Ok(screen);
             }
         }
         let prune = ictl_ax::tree::trait_bit::STATUS_BAR;
@@ -292,21 +387,22 @@ impl Tunnel {
                     // a new PID; re-check against SpringBoard before walking or claiming `springboard_front: true`.
                     if !is_springboard_front(sb, new_app.pid) {
                         let overlay_deadline = walk_deadline.min(Instant::now() + OVERLAY_BUDGET);
-                        let (overlays, overlays_cutoff) =
-                            self.ax_overlays_report_until(new_app.pid, overlay_deadline).await;
-                        sb = self.springboard.map(|(_, p)| p).or(sb);
+                        let ov = self.ax_overlays_report_until(new_app.pid, overlay_deadline).await;
+                        sb = ov.springboard_pid;
                         if !is_springboard_front(sb, new_app.pid) {
-                            return Ok(AxScreen {
+                            let mut screen = AxScreen {
                                 app: Vec::new(),
                                 app_complete: true,
                                 app_cutoff: None,
-                                overlays,
-                                overlays_complete: overlays_cutoff.is_none(),
-                                overlays_cutoff,
+                                overlays: Vec::new(),
+                                overlays_complete: true,
+                                overlays_cutoff: None,
                                 app_pid: new_app.pid,
                                 springboard_front: false,
                                 at: Instant::now(),
-                            });
+                            };
+                            screen.apply_overlays(ov);
+                            return Ok(screen);
                         }
                     }
                     let walk_res = match self.ax_within(walk_deadline).await {
@@ -356,53 +452,14 @@ impl Tunnel {
     }
 
     /// What SpringBoard shows over the app of process `app_pid` (alerts, banners, its status bar); empty when
-    /// SpringBoard is that app, or can't be read. Returns the specific [`ictl_ax::WalkCutoff`] when the walk stopped
-    /// early
-    pub async fn ax_overlays_report(&mut self, app_pid: i64) -> (Vec<Element>, Option<ictl_ax::WalkCutoff>) {
+    /// SpringBoard is that app, or can't be read. Carries the specific [`ictl_ax::WalkCutoff`] when the walk stopped
+    /// early and SpringBoard's current cached PID after the read.
+    pub async fn ax_overlays_report(&mut self, app_pid: i64) -> AxOverlays {
         self.ax_overlays_report_until(app_pid, Instant::now() + OVERLAY_BUDGET).await
     }
 
-    async fn ax_overlays_report_until(
-        &mut self,
-        app_pid: i64,
-        deadline: Instant,
-    ) -> (Vec<Element>, Option<ictl_ax::WalkCutoff>) {
-        let mut tried = None;
-        loop {
-            let Some(rem) = remaining_budget(deadline, Instant::now()) else {
-                return (Vec::new(), Some(ictl_ax::WalkCutoff::Timeout));
-            };
-            let sb = match tokio::time::timeout(rem, self.springboard_pid()).await {
-                Ok(Some(sb)) => sb,
-                Ok(None) => return (Vec::new(), Some(ictl_ax::WalkCutoff::Unreadable)),
-                Err(_) => return (Vec::new(), Some(ictl_ax::WalkCutoff::Timeout)),
-            };
-            if sb == app_pid {
-                return (Vec::new(), None);
-            }
-            // found again under the same number: it didn't restart, and reading it again would only fail again
-            if tried == Some(sb) {
-                return (Vec::new(), Some(ictl_ax::WalkCutoff::Unreadable));
-            }
-            if remaining_budget(deadline, Instant::now()).is_none() {
-                return (Vec::new(), Some(ictl_ax::WalkCutoff::Timeout));
-            }
-            match self.springboard_elements_until(sb, deadline).await {
-                Ok(r) => return r,
-                Err(e) => {
-                    if is_timeout_err(&e) && remaining_budget(deadline, Instant::now()).is_none() {
-                        return (Vec::new(), Some(ictl_ax::WalkCutoff::Timeout));
-                    }
-                    tracing::debug!("SpringBoard's elements: {e}");
-                    self.springboard_app = None;
-                    // it may have restarted under another number: found again, and read once more if so
-                    self.springboard = None;
-                    if tried.replace(sb).is_some() {
-                        return (Vec::new(), Some(ictl_ax::WalkCutoff::Unreadable));
-                    }
-                }
-            }
-        }
+    async fn ax_overlays_report_until(&mut self, app_pid: i64, deadline: Instant) -> AxOverlays {
+        run_overlays_report_until(app_pid, deadline, TunnelOverlayOps(self)).await
     }
 
     /// The elements SpringBoard (process `sb`) shows: alerts, banners, the status bar, with session open, root lookup,
@@ -417,10 +474,10 @@ impl Tunnel {
             let reused = self.ax.as_ref().is_some_and(|s| !s.is_closed());
             // Ensure the session is open first: reopening clears any stale `springboard_app` from a closed/abandoned one.
             let _ = self.ax_within(deadline).await?;
-            let mut root_slot = self.springboard_app;
+            let mut root_slot = self.ax_cache.springboard_app;
             let s = self.ax.as_ref().expect("just opened");
             let res = walk_overlay_with_session(s, &mut root_slot, sb, OVERLAY_LIMIT, deadline).await;
-            self.springboard_app = root_slot;
+            self.ax_cache.springboard_app = root_slot;
             if reused
                 && !retried_closed
                 && matches!(&res, Err(ictl_ax::AxError::Closed))
@@ -429,7 +486,7 @@ impl Tunnel {
                 // A reused session isolated itself due to a prior timed-out request (or closed while idle): reopen once
                 // cleanly within the same deadline instead of reporting Unreadable.
                 retried_closed = true;
-                self.springboard_app = None;
+                self.ax_cache.springboard_app = None;
                 continue;
             }
             return Ok(res?);
@@ -462,25 +519,105 @@ impl Tunnel {
     /// SpringBoard's process, looked up again [`SPRINGBOARD_RECHECK`] after it was found
     async fn springboard_pid(&mut self) -> Option<i64> {
         let now = Instant::now();
-        if let Some((found, pid)) = self.springboard
-            && still_fresh(found, now)
-        {
+        if let Some(pid) = self.ax_cache.fresh_pid(now) {
             return Some(pid);
         }
-        let found = self
-            .processes()
-            .await
-            .ok()?
-            .into_iter()
-            .find(|(_, exe)| exe.ends_with("/SpringBoard.app/SpringBoard"))
-            .map(|(pid, _)| pid as i64);
-        // another SpringBoard (it restarted): its application element is another one too
-        if found != self.springboard.map(|(_, p)| p) {
-            self.springboard_app = None;
-        }
-        self.springboard = found.map(|p| (now, p));
-        found
+        let procs = self.processes().await.ok()?;
+        self.ax_cache.observe_processes(&procs, Instant::now())
     }
+}
+
+trait OverlayFetchOps {
+    fn cache(&self) -> &SpringBoardCache;
+    fn cache_mut(&mut self) -> &mut SpringBoardCache;
+    fn fetch_processes(
+        &mut self,
+        rem: Duration,
+    ) -> impl std::future::Future<Output = std::result::Result<Option<Vec<(u64, String)>>, ()>>;
+    fn walk_overlays(
+        &mut self,
+        sb: i64,
+        deadline: Instant,
+    ) -> impl std::future::Future<Output = Result<(Vec<Element>, Option<ictl_ax::WalkCutoff>)>>;
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+struct TunnelOverlayOps<'a>(&'a mut Tunnel);
+
+impl OverlayFetchOps for TunnelOverlayOps<'_> {
+    fn cache(&self) -> &SpringBoardCache {
+        &self.0.ax_cache
+    }
+
+    fn cache_mut(&mut self) -> &mut SpringBoardCache {
+        &mut self.0.ax_cache
+    }
+
+    async fn fetch_processes(&mut self, rem: Duration) -> std::result::Result<Option<Vec<(u64, String)>>, ()> {
+        tokio::time::timeout(rem, self.0.processes()).await.map(Result::ok).map_err(|_| ())
+    }
+
+    async fn walk_overlays(
+        &mut self,
+        sb: i64,
+        deadline: Instant,
+    ) -> Result<(Vec<Element>, Option<ictl_ax::WalkCutoff>)> {
+        self.0.springboard_elements_until(sb, deadline).await
+    }
+}
+
+/// Core retry loop for [`Tunnel::ax_overlays_report_until`]: when resolving SpringBoard's application object or reading
+/// its root element fails (`Err`), clears [`SpringBoardCache`], re-queries SpringBoard's PID within the same
+/// `deadline`, and retries once if (and only if) the PID changed; live roots with unreadable children return `Ok`
+/// directly without re-querying.
+async fn run_overlays_report_until<Ops: OverlayFetchOps>(app_pid: i64, deadline: Instant, mut ops: Ops) -> AxOverlays {
+    let mut tried = None;
+    let (elements, cutoff) = loop {
+        let Some(rem) = remaining_budget(deadline, Instant::now()) else {
+            break (Vec::new(), Some(ictl_ax::WalkCutoff::Timeout));
+        };
+        let now = ops.now();
+        let sb = match ops.cache().fresh_pid(now) {
+            Some(pid) => pid,
+            None => match ops.fetch_processes(rem).await {
+                Ok(Some(procs)) => {
+                    let observed_at = ops.now();
+                    match ops.cache_mut().observe_processes(&procs, observed_at) {
+                        Some(sb) => sb,
+                        None => break (Vec::new(), Some(ictl_ax::WalkCutoff::Unreadable)),
+                    }
+                }
+                Ok(None) => break (Vec::new(), Some(ictl_ax::WalkCutoff::Unreadable)),
+                Err(()) => break (Vec::new(), Some(ictl_ax::WalkCutoff::Timeout)),
+            },
+        };
+        if sb == app_pid {
+            break (Vec::new(), None);
+        }
+        // found again under the same number: it didn't restart, and reading it again would only fail again
+        if tried == Some(sb) {
+            break (Vec::new(), Some(ictl_ax::WalkCutoff::Unreadable));
+        }
+        if remaining_budget(deadline, Instant::now()).is_none() {
+            break (Vec::new(), Some(ictl_ax::WalkCutoff::Timeout));
+        }
+        match ops.walk_overlays(sb, deadline).await {
+            Ok(r) => break r,
+            Err(e) => {
+                if is_timeout_err(&e) && remaining_budget(deadline, Instant::now()).is_none() {
+                    break (Vec::new(), Some(ictl_ax::WalkCutoff::Timeout));
+                }
+                tracing::debug!("SpringBoard's elements: {e}");
+                ops.cache_mut().clear_springboard();
+                if tried.replace(sb).is_some() {
+                    break (Vec::new(), Some(ictl_ax::WalkCutoff::Unreadable));
+                }
+            }
+        }
+    };
+    AxOverlays { elements, cutoff, springboard_pid: ops.cache().pid() }
 }
 
 // SpringBoard's application element answers whichever app is in front: its children are the status bar's items
@@ -700,12 +837,12 @@ async fn frontmost_until<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
 mod wedge_tests {
     use super::*;
 
-    /// SpringBoard's number is gone by for 10 minutes, then looked up again (it gets a new one when it restarts)
+    /// SpringBoard's number is gone by for 1 minute, then looked up again (it gets a new one when it restarts)
     #[test]
     fn springboard_s_number_is_looked_up_again() {
         let t0 = Instant::now();
-        assert_eq!(SPRINGBOARD_RECHECK, Duration::from_secs(600));
-        assert!(still_fresh(t0, t0 + Duration::from_secs(300)));
+        assert_eq!(SPRINGBOARD_RECHECK, Duration::from_secs(60));
+        assert!(still_fresh(t0, t0 + Duration::from_secs(30)));
         assert!(!still_fresh(t0, t0 + SPRINGBOARD_RECHECK));
         assert!(still_fresh(t0 + Duration::from_secs(5), t0), "a clock read before it: still fresh");
         assert!(is_springboard_front(Some(42), 42));
@@ -1362,6 +1499,520 @@ mod wedge_tests {
             "genuine full-timeout hang must report AxUnanswered: {err2:?}"
         );
         server2.abort();
+    }
+
+    /// Encodes a synthetic `AXPTranslatorResponse` for `request::ATTRIBUTES` (`error != 0` or label + children).
+    fn encode_attr_response(object: ObjectRef, error: i64, label: Option<&str>, children: &[ObjectRef]) -> Vec<u8> {
+        use plist::{Dictionary, Uid, Value};
+
+        let mut objects: Vec<Value> = vec![Value::String("$null".into())];
+        fn add(objects: &mut Vec<Value>, v: Value) -> Uid {
+            let uid = Uid::new(objects.len() as u64);
+            objects.push(v);
+            uid
+        }
+        fn class(objects: &mut Vec<Value>, name: &str) -> Uid {
+            let mut d = Dictionary::new();
+            d.insert("$classname".into(), Value::String(name.into()));
+            d.insert("$classes".into(), Value::Array(vec![Value::String(name.into())]));
+            add(objects, Value::Dictionary(d))
+        }
+        let obj_cls = class(&mut objects, "AXPTranslationObject");
+        let arr_cls = class(&mut objects, "NSArray");
+        let dict_cls = class(&mut objects, "NSDictionary");
+        let resp_cls = class(&mut objects, "AXPTranslatorResponse");
+
+        let encode_obj = |objects: &mut Vec<Value>, o: ObjectRef| -> Uid {
+            let id_uid = add(objects, Value::Integer(o.id.into()));
+            let mut d = Dictionary::new();
+            d.insert("$class".into(), Value::Uid(obj_cls));
+            d.insert("isApplicationElement".into(), Value::Boolean(o.is_app));
+            d.insert("objectID".into(), Value::Uid(id_uid));
+            d.insert("pid".into(), Value::Integer(o.pid.into()));
+            add(objects, Value::Dictionary(d))
+        };
+
+        let assoc = encode_obj(&mut objects, object);
+        let result_uid = if error != 0 {
+            Uid::new(0)
+        } else {
+            let mut keys = Vec::new();
+            let mut vals = Vec::new();
+            if let Some(l) = label {
+                keys.push(Value::Uid(add(&mut objects, Value::Integer((ictl_ax::tree::attr::LABEL as i64).into()))));
+                vals.push(Value::Uid(add(&mut objects, Value::String(l.into()))));
+            }
+            if !children.is_empty() {
+                let kids: Vec<Value> = children.iter().map(|c| Value::Uid(encode_obj(&mut objects, *c))).collect();
+                let mut arr = Dictionary::new();
+                arr.insert("NS.objects".into(), Value::Array(kids));
+                arr.insert("$class".into(), Value::Uid(arr_cls));
+                let arr_uid = add(&mut objects, Value::Dictionary(arr));
+                keys.push(Value::Uid(add(&mut objects, Value::Integer((ictl_ax::tree::attr::CHILDREN as i64).into()))));
+                vals.push(Value::Uid(arr_uid));
+            }
+            let mut dict = Dictionary::new();
+            dict.insert("NS.keys".into(), Value::Array(keys));
+            dict.insert("NS.objects".into(), Value::Array(vals));
+            dict.insert("$class".into(), Value::Uid(dict_cls));
+            add(&mut objects, Value::Dictionary(dict))
+        };
+
+        let mut resp = Dictionary::new();
+        resp.insert("associatedRequestType".into(), Value::Integer(ictl_ax::session::request::ATTRIBUTES.into()));
+        resp.insert("notification".into(), Value::Integer(0i64.into()));
+        resp.insert("error".into(), Value::Integer(error.into()));
+        resp.insert("associatedTranslationObject".into(), Value::Uid(assoc));
+        resp.insert("resultData".into(), Value::Uid(result_uid));
+        resp.insert("$class".into(), Value::Uid(resp_cls));
+        let root_uid = add(&mut objects, Value::Dictionary(resp));
+
+        let mut top = Dictionary::new();
+        top.insert("root".into(), Value::Uid(root_uid));
+        let mut archive = Dictionary::new();
+        archive.insert("$version".into(), Value::Integer(100_000u64.into()));
+        archive.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+        archive.insert("$top".into(), Value::Dictionary(top));
+        archive.insert("$objects".into(), Value::Array(objects));
+        let mut out = Vec::new();
+        Value::Dictionary(archive).to_writer_binary(&mut out).unwrap();
+        out
+    }
+
+    /// Case #329 regression: when SpringBoard restarts under a new PID, `run_overlays_report_until` must clear the
+    /// stale SpringBoard PID/root and re-query whether `APP_OBJECT` returns a synthetic handle (with root `ATTRIBUTES`
+    /// returning an error, as observed on iOS 27) OR returns `$null`/protocol error; must NOT re-walk when the PID did
+    /// not change (case #232); must NOT clear/re-query when a live root has unreadable child(ren); and must bound both
+    /// attempts to a single shared `deadline`.
+    #[tokio::test]
+    async fn overlays_refresh_springboard_pid_on_unreadable_root_but_not_on_unreadable_children() {
+        use std::collections::VecDeque;
+        use tokio::io::AsyncWriteExt;
+
+        #[derive(Clone, Copy)]
+        enum DeadAppObjMode {
+            /// iOS 27 real behavior: `APP_OBJECT` synthesizes an `ObjectRef` for a dead PID; `ATTRIBUTES` fails on root.
+            SyntheticThenUnreadableRoot,
+            /// Alternative behavior: `APP_OBJECT` itself replies `$null` for a dead PID.
+            NullAppObject,
+        }
+
+        #[derive(Clone, Copy)]
+        enum LiveWalkMode {
+            Healthy,
+            PartialUnreadableChild,
+            OnlyChildUnreadable,
+            SlowSecondWalk,
+        }
+
+        async fn spawn_phone(
+            dead_pid: i64,
+            live_pid: i64,
+            dead_mode: DeadAppObjMode,
+            live_mode: LiveWalkMode,
+        ) -> (ictl_ax::Session<tokio::io::DuplexStream>, tokio::task::JoinHandle<()>) {
+            let (ours, theirs) = tokio::io::duplex(1 << 20);
+            let server = tokio::spawn(async move {
+                let (mut r, mut w) = tokio::io::split(theirs);
+                let mut next_id = 100u32;
+                while let Ok(f) = ictl_ax::dtx::read_frame(&mut r).await {
+                    match f.selector().as_deref() {
+                        Some("deviceAPIVersion") => {
+                            let rep = ictl_ax::dtx::reply(&f, Some(plist::Value::Integer(7u64.into())));
+                            let _ = w.write_all(&rep).await;
+                        }
+                        Some("processDataFromHost:") => {
+                            let Some(ictl_ax::Obj::Data(inner)) = f.first_arg() else { continue };
+                            let Ok(req) = ictl_ax::archive::decode(&inner) else { continue };
+                            let req_type = req.field("requestType").and_then(ictl_ax::Obj::as_int);
+                            let body = if req_type == Some(ictl_ax::session::request::APP_OBJECT as i128) {
+                                let pid = req
+                                    .field("parameters")
+                                    .and_then(|p| p.field("pid"))
+                                    .and_then(ictl_ax::Obj::as_int)
+                                    .unwrap_or(0) as i64;
+                                if pid == dead_pid && matches!(dead_mode, DeadAppObjMode::NullAppObject) {
+                                    encode_null_response(ictl_ax::session::request::APP_OBJECT)
+                                } else {
+                                    encode_object_response(
+                                        ictl_ax::session::request::APP_OBJECT,
+                                        ObjectRef { pid, id: 1, is_app: true },
+                                    )
+                                }
+                            } else if req_type == Some(ictl_ax::session::request::ATTRIBUTES as i128) {
+                                let Some(obj) = req.field("translation").and_then(|t| {
+                                    Some(ObjectRef {
+                                        pid: t.field("pid")?.as_int()? as i64,
+                                        id: t.field("objectID")?.as_int()? as u64,
+                                        is_app: t
+                                            .field("isApplicationElement")
+                                            .and_then(ictl_ax::Obj::as_bool)
+                                            .unwrap_or(false),
+                                    })
+                                }) else {
+                                    continue;
+                                };
+                                if obj.pid == dead_pid {
+                                    encode_attr_response(obj, -25202, None, &[])
+                                } else if obj.pid == live_pid {
+                                    match live_mode {
+                                        LiveWalkMode::Healthy => match obj.id {
+                                            1 => encode_attr_response(
+                                                obj,
+                                                0,
+                                                Some(" "),
+                                                &[ObjectRef { pid: live_pid, id: 2, is_app: false }],
+                                            ),
+                                            2 => encode_attr_response(obj, 0, Some("Allow Paste"), &[]),
+                                            _ => encode_attr_response(obj, -25212, None, &[]),
+                                        },
+                                        LiveWalkMode::PartialUnreadableChild => match obj.id {
+                                            1 => encode_attr_response(
+                                                obj,
+                                                0,
+                                                Some(" "),
+                                                &[
+                                                    ObjectRef { pid: live_pid, id: 2, is_app: false },
+                                                    ObjectRef { pid: live_pid, id: 3, is_app: false },
+                                                ],
+                                            ),
+                                            2 => encode_attr_response(obj, 0, Some("Status"), &[]),
+                                            _ => encode_attr_response(obj, -25212, None, &[]),
+                                        },
+                                        LiveWalkMode::OnlyChildUnreadable => match obj.id {
+                                            1 => encode_attr_response(
+                                                obj,
+                                                0,
+                                                Some(" "),
+                                                &[ObjectRef { pid: live_pid, id: 3, is_app: false }],
+                                            ),
+                                            _ => encode_attr_response(obj, -25212, None, &[]),
+                                        },
+                                        LiveWalkMode::SlowSecondWalk => {
+                                            tokio::time::sleep(Duration::from_millis(400)).await;
+                                            encode_attr_response(obj, 0, Some(" "), &[])
+                                        }
+                                    }
+                                } else {
+                                    encode_attr_response(obj, -25202, None, &[])
+                                }
+                            } else {
+                                continue;
+                            };
+                            let msg = ictl_ax::dtx::invocation(
+                                next_id,
+                                "processDataFromRemoteDevice:",
+                                vec![ictl_ax::archive::encode_data(&body)],
+                                false,
+                            );
+                            next_id += 1;
+                            if w.write_all(&msg).await.is_err() {
+                                return;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let session = ictl_ax::Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+            (session, server)
+        }
+
+        let sb_procs = |pid: i64| vec![(pid as u64, "/System/Library/CoreServices/SpringBoard.app/SpringBoard".into())];
+        let seed_cache = |pid: i64, now: Instant, root: Option<ObjectRef>| SpringBoardCache {
+            springboard: Some((now, pid)),
+            springboard_app: root,
+            ax_empty_pid: None,
+        };
+
+        struct FakeOverlayOps<'a> {
+            session: &'a ictl_ax::Session<tokio::io::DuplexStream>,
+            cache: SpringBoardCache,
+            now: Instant,
+            proc_replies: VecDeque<(Duration, Vec<(u64, String)>)>,
+            pid_lookups: usize,
+            walk_calls: usize,
+        }
+
+        impl OverlayFetchOps for &mut FakeOverlayOps<'_> {
+            fn cache(&self) -> &SpringBoardCache {
+                &self.cache
+            }
+
+            fn cache_mut(&mut self) -> &mut SpringBoardCache {
+                &mut self.cache
+            }
+
+            fn now(&self) -> Instant {
+                self.now
+            }
+
+            async fn fetch_processes(&mut self, rem: Duration) -> std::result::Result<Option<Vec<(u64, String)>>, ()> {
+                self.pid_lookups += 1;
+                let (delay, procs) = self.proc_replies.pop_front().expect("unexpected extra process lookup");
+                if !delay.is_zero() {
+                    if delay >= rem {
+                        tokio::time::sleep(rem).await;
+                        return Err(());
+                    }
+                    tokio::time::sleep(delay).await;
+                }
+                Ok(Some(procs))
+            }
+
+            async fn walk_overlays(
+                &mut self,
+                sb: i64,
+                deadline: Instant,
+            ) -> Result<(Vec<Element>, Option<ictl_ax::WalkCutoff>)> {
+                self.walk_calls += 1;
+                walk_overlay_with_session(self.session, &mut self.cache.springboard_app, sb, OVERLAY_LIMIT, deadline)
+                    .await
+                    .map_err(DeviceError::from)
+            }
+        }
+
+        let t_now = Instant::now();
+
+        // 1a & 1b. Both dead-PID modes (synthetic APP_OBJECT + unreadable root, AND null APP_OBJECT), tested both
+        //          with uncached root_slot and pre-cached stale root_slot: production `SpringBoardCache::clear_springboard`
+        //          clears stale 10, `observe_processes` refreshes to 20, and overlays read cleanly.
+        for dead_mode in [DeadAppObjMode::SyntheticThenUnreadableRoot, DeadAppObjMode::NullAppObject] {
+            for pre_cached_root in [None, Some(ObjectRef { pid: 10, id: 1, is_app: true })] {
+                let (session, srv) = spawn_phone(10, 20, dead_mode, LiveWalkMode::Healthy).await;
+                let mut ops = FakeOverlayOps {
+                    session: &session,
+                    cache: seed_cache(10, t_now, pre_cached_root),
+                    now: t_now,
+                    proc_replies: VecDeque::from([(Duration::ZERO, sb_procs(20))]),
+                    pid_lookups: 0,
+                    walk_calls: 0,
+                };
+                let ov = run_overlays_report_until(999, Instant::now() + OVERLAY_BUDGET, &mut ops).await;
+                assert_eq!(ov.cutoff, None);
+                assert_eq!(ov.elements.len(), 1);
+                assert_eq!(ov.elements[0].label, "Allow Paste");
+                assert_eq!(ov.springboard_pid, Some(20));
+                assert!(ov.has_overlay());
+                assert_eq!(ops.cache.pid(), Some(20));
+                assert_eq!(ops.cache.springboard_app, Some(ObjectRef { pid: 20, id: 1, is_app: true }));
+                assert_eq!(ops.pid_lookups, 1);
+                assert_eq!(ops.walk_calls, 2);
+                srv.abort();
+            }
+        }
+
+        // 2. Restarted SpringBoard (pid 20) IS the frontmost app (`app_pid == 20`): clears stale 10, refreshes to 20,
+        //    returns `(vec![], None)` without walking pid 20 as an overlay; `apply_overlays` flips `springboard_front`.
+        {
+            let (session, srv) =
+                spawn_phone(10, 20, DeadAppObjMode::SyntheticThenUnreadableRoot, LiveWalkMode::Healthy).await;
+            let mut ops = FakeOverlayOps {
+                session: &session,
+                cache: seed_cache(10, t_now, None),
+                now: t_now,
+                proc_replies: VecDeque::from([(Duration::ZERO, sb_procs(20))]),
+                pid_lookups: 0,
+                walk_calls: 0,
+            };
+            let ov = run_overlays_report_until(20, Instant::now() + OVERLAY_BUDGET, &mut ops).await;
+            assert_eq!(ov.cutoff, None);
+            assert!(ov.elements.is_empty());
+            assert_eq!(ov.springboard_pid, Some(20));
+            assert!(!ov.has_overlay());
+            let mut screen = AxScreen {
+                app: Vec::new(),
+                app_complete: true,
+                app_cutoff: None,
+                overlays: Vec::new(),
+                overlays_complete: true,
+                overlays_cutoff: None,
+                app_pid: 20,
+                springboard_front: false,
+                at: Instant::now(),
+            };
+            assert!(screen.apply_overlays(ov), "refreshing SpringBoard PID to app_pid must flip springboard_front");
+            assert!(screen.springboard_front);
+            assert!(screen.overlays_complete);
+            assert_eq!(ops.cache.pid(), Some(20));
+            assert_eq!(ops.pid_lookups, 1);
+            assert_eq!(ops.walk_calls, 1, "once new SpringBoard == app_pid, must not walk overlays again");
+            srv.abort();
+        }
+
+        // 3. Unchanged PID (case #232): root unreadable on pid 10, re-query still says pid 10 -> returns Unreadable
+        //    without walking pid 10 a second time (tested for both dead modes).
+        for dead_mode in [DeadAppObjMode::SyntheticThenUnreadableRoot, DeadAppObjMode::NullAppObject] {
+            let (session, srv) = spawn_phone(10, 20, dead_mode, LiveWalkMode::Healthy).await;
+            let mut ops = FakeOverlayOps {
+                session: &session,
+                cache: seed_cache(10, t_now, None),
+                now: t_now,
+                proc_replies: VecDeque::from([(Duration::ZERO, sb_procs(10))]),
+                pid_lookups: 0,
+                walk_calls: 0,
+            };
+            let ov = run_overlays_report_until(999, Instant::now() + OVERLAY_BUDGET, &mut ops).await;
+            assert!(ov.elements.is_empty());
+            assert_eq!(ov.cutoff, Some(ictl_ax::WalkCutoff::Unreadable));
+            assert_eq!(ov.springboard_pid, Some(10));
+            assert_eq!(ops.pid_lookups, 1);
+            assert_eq!(ops.walk_calls, 1, "same PID must not be walked twice (case #232)");
+            srv.abort();
+        }
+
+        // 4. Live SpringBoard root with partial unreadable child -> returns partial result directly, NO clear/re-query.
+        {
+            let (session, srv) =
+                spawn_phone(10, 20, DeadAppObjMode::SyntheticThenUnreadableRoot, LiveWalkMode::PartialUnreadableChild)
+                    .await;
+            let mut ops = FakeOverlayOps {
+                session: &session,
+                cache: seed_cache(20, t_now, None),
+                now: t_now,
+                proc_replies: VecDeque::new(),
+                pid_lookups: 0,
+                walk_calls: 0,
+            };
+            let ov = run_overlays_report_until(999, Instant::now() + OVERLAY_BUDGET, &mut ops).await;
+            assert_eq!(ov.cutoff, Some(ictl_ax::WalkCutoff::Unreadable));
+            assert_eq!(ov.elements.len(), 1);
+            assert_eq!(ov.elements[0].label, "Status");
+            assert_eq!(ov.springboard_pid, Some(20));
+            assert_eq!(ops.pid_lookups, 0, "partial child failure must not invalidate SpringBoard cache");
+            assert_eq!(ops.walk_calls, 1);
+            srv.abort();
+        }
+
+        // 5. Live SpringBoard root whose ONLY child is unreadable -> returns ([], Unreadable) directly, NO clear/re-query.
+        {
+            let (session, srv) =
+                spawn_phone(10, 20, DeadAppObjMode::SyntheticThenUnreadableRoot, LiveWalkMode::OnlyChildUnreadable)
+                    .await;
+            let mut ops = FakeOverlayOps {
+                session: &session,
+                cache: seed_cache(20, t_now, None),
+                now: t_now,
+                proc_replies: VecDeque::new(),
+                pid_lookups: 0,
+                walk_calls: 0,
+            };
+            let ov = run_overlays_report_until(999, Instant::now() + OVERLAY_BUDGET, &mut ops).await;
+            assert!(ov.elements.is_empty());
+            assert_eq!(ov.cutoff, Some(ictl_ax::WalkCutoff::Unreadable));
+            assert_eq!(ov.springboard_pid, Some(20));
+            assert_eq!(ops.pid_lookups, 0, "live root with unreadable child must not invalidate SpringBoard cache");
+            assert_eq!(ops.walk_calls, 1);
+            srv.abort();
+        }
+
+        // 6. Retry shares the same absolute deadline: slow refresh + slow second walk cut off at the single deadline.
+        {
+            let (session, srv) =
+                spawn_phone(10, 20, DeadAppObjMode::SyntheticThenUnreadableRoot, LiveWalkMode::SlowSecondWalk).await;
+            let mut ops = FakeOverlayOps {
+                session: &session,
+                cache: seed_cache(10, t_now, None),
+                now: t_now,
+                proc_replies: VecDeque::from([(Duration::from_millis(120), sb_procs(20))]),
+                pid_lookups: 0,
+                walk_calls: 0,
+            };
+            let t0 = Instant::now();
+            let ov = run_overlays_report_until(999, t0 + Duration::from_millis(250), &mut ops).await;
+            let elapsed = t0.elapsed();
+            assert!(ov.elements.is_empty());
+            assert_eq!(ov.cutoff, Some(ictl_ax::WalkCutoff::Timeout));
+            assert!(elapsed < Duration::from_millis(420), "retry overran shared 250ms deadline: {elapsed:?}");
+            assert_eq!(ops.pid_lookups, 1);
+            assert_eq!(ops.walk_calls, 2);
+            srv.abort();
+        }
+
+        // 7. TTL expiry (`SPRINGBOARD_RECHECK` elapsed): re-queries processes proactively, clears stale `springboard_app`
+        //    and any `ax_empty_pid` matching the new SpringBoard PID, and walks PID 20 directly without touching PID 10.
+        {
+            let (session, srv) =
+                spawn_phone(10, 20, DeadAppObjMode::SyntheticThenUnreadableRoot, LiveWalkMode::Healthy).await;
+            let mut cache = seed_cache(10, t_now, Some(ObjectRef { pid: 10, id: 1, is_app: true }));
+            cache.ax_empty_pid = Some((t_now, 20));
+            let mut ops = FakeOverlayOps {
+                session: &session,
+                cache,
+                now: t_now + SPRINGBOARD_RECHECK,
+                proc_replies: VecDeque::from([(Duration::ZERO, sb_procs(20))]),
+                pid_lookups: 0,
+                walk_calls: 0,
+            };
+            let ov = run_overlays_report_until(999, Instant::now() + OVERLAY_BUDGET, &mut ops).await;
+            assert_eq!(ov.cutoff, None);
+            assert_eq!(ov.elements.len(), 1);
+            assert_eq!(ov.elements[0].label, "Allow Paste");
+            assert_eq!(ov.springboard_pid, Some(20));
+            assert_eq!(ops.cache.ax_empty_pid, None, "must clear ax_empty_pid matching new SpringBoard PID");
+            assert_eq!(ops.cache.springboard_app, Some(ObjectRef { pid: 20, id: 1, is_app: true }));
+            assert_eq!(ops.pid_lookups, 1);
+            assert_eq!(ops.walk_calls, 1, "expired cache refreshes PID before walking");
+            srv.abort();
+        }
+    }
+
+    #[test]
+    fn springboard_cache_tracks_ttl_app_handle_and_empty_pid() {
+        let t0 = Instant::now();
+        let sb_procs = |pid: i64| vec![(pid as u64, "/System/Library/CoreServices/SpringBoard.app/SpringBoard".into())];
+        let app10 = ObjectRef { pid: 10, id: 1, is_app: true };
+
+        let mut cache = SpringBoardCache::default();
+        assert_eq!(cache.pid(), None);
+        assert_eq!(cache.fresh_pid(t0), None);
+
+        // Observing PID 10 stores it; stays fresh until SPRINGBOARD_RECHECK, expires at SPRINGBOARD_RECHECK.
+        assert_eq!(cache.observe_processes(&sb_procs(10), t0), Some(10));
+        assert_eq!(cache.pid(), Some(10));
+        assert_eq!(cache.fresh_pid(t0 + SPRINGBOARD_RECHECK - Duration::from_secs(1)), Some(10));
+        assert_eq!(cache.fresh_pid(t0 + SPRINGBOARD_RECHECK), None);
+
+        // Same PID keeps cached `springboard_app` and preserves unrelated `ax_empty_pid`.
+        cache.springboard_app = Some(app10);
+        cache.ax_empty_pid = Some((t0, 99));
+        let t1 = t0 + Duration::from_secs(30);
+        assert_eq!(cache.observe_processes(&sb_procs(10), t1), Some(10));
+        assert_eq!(cache.springboard_app, Some(app10), "unchanged PID must keep springboard_app");
+        assert_eq!(cache.ax_empty_pid, Some((t0, 99)), "unrelated ax_empty_pid must stay");
+        assert_eq!(cache.fresh_pid(t1 + SPRINGBOARD_RECHECK - Duration::from_secs(1)), Some(10));
+
+        // PID change (10 -> 20) clears stale `springboard_app` AND clears `ax_empty_pid` if it matches 20.
+        cache.ax_empty_pid = Some((t1, 20));
+        let t2 = t1 + Duration::from_secs(10);
+        assert_eq!(cache.observe_processes(&sb_procs(20), t2), Some(20));
+        assert_eq!(cache.pid(), Some(20));
+        assert_eq!(cache.springboard_app, None, "changed SpringBoard PID must clear springboard_app");
+        assert_eq!(cache.ax_empty_pid, None, "new SpringBoard PID must clear matching ax_empty_pid");
+
+        // `on_ax_session_reset` clears session-scoped handles (`springboard_app`, `ax_empty_pid`) but keeps PID.
+        cache.springboard_app = Some(ObjectRef { pid: 20, id: 2, is_app: true });
+        cache.ax_empty_pid = Some((t2, 99));
+        cache.on_ax_session_reset();
+        assert_eq!(cache.pid(), Some(20));
+        assert_eq!(cache.springboard_app, None);
+        assert_eq!(cache.ax_empty_pid, None);
+
+        // `clear_springboard` clears both `springboard` PID and `springboard_app`, leaving `ax_empty_pid` untouched.
+        cache.springboard_app = Some(ObjectRef { pid: 20, id: 3, is_app: true });
+        cache.ax_empty_pid = Some((t2, 99));
+        cache.clear_springboard();
+        assert_eq!(cache.pid(), None);
+        assert_eq!(cache.fresh_pid(t2), None);
+        assert_eq!(cache.springboard_app, None);
+        assert_eq!(cache.ax_empty_pid, Some((t2, 99)));
+
+        // Observing a process list without SpringBoard clears both PID and `springboard_app`.
+        assert_eq!(cache.observe_processes(&sb_procs(30), t2), Some(30));
+        cache.springboard_app = Some(ObjectRef { pid: 30, id: 4, is_app: true });
+        assert_eq!(cache.observe_processes(&[], t2), None);
+        assert_eq!(cache.pid(), None);
+        assert_eq!(cache.springboard_app, None);
     }
 
     #[test]

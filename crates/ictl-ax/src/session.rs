@@ -1061,7 +1061,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
 
     /// The elements under `root` as [`Self::walk_report`] reads them, without the root (the `parent` indexes point
     /// into the returned list, `None` for the root's children), returning the specific [`WalkCutoff`] reason when the
-    /// walk stopped early
+    /// walk stopped early.
+    ///
+    /// Returns [`AxError::Protocol`] when `root` itself could not be read (`els.is_empty()` with
+    /// [`WalkCutoff::Unreadable`], e.g. a stale `ObjectRef` for a restarted process), distinguishing an unreadable
+    /// root from a live root whose child(ren) failed to read (where `els` still contains the root before it is
+    /// stripped).
     pub async fn walk_children_report(
         &self,
         root: ObjectRef,
@@ -1070,6 +1075,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         prune: u64,
     ) -> Result<(Vec<Element>, Option<WalkCutoff>)> {
         let (mut els, cutoff) = self.walk_report_attrs(root, limit + 1, budget, prune, &attr::OVERLAY).await?;
+        if els.is_empty() && cutoff == Some(WalkCutoff::Unreadable) {
+            return Err(AxError::Protocol(format!("unreadable root element for pid {}", root.pid)));
+        }
         if !els.is_empty() {
             els.remove(0);
         }
@@ -1318,6 +1326,47 @@ mod tests {
         .await;
         let (_, cutoff) = unreadable.walk_report(obj(1), 100, Duration::from_secs(2), 0).await.unwrap();
         assert_eq!(cutoff, Some(WalkCutoff::Unreadable));
+    }
+
+    #[tokio::test]
+    async fn walk_children_report_distinguishes_unreadable_root_from_unreadable_children() {
+        let obj = |id| ObjectRef { pid: 77, id, is_app: id == 1 };
+
+        // 1. Root itself returns an AX error (e.g. stale PID after SpringBoard restarted) -> Err(AxError::Protocol)
+        let dead_root = tree_phone(move |o, _| vec![archive::encode_attr_response(o, -25202, None, &[])]).await;
+        let err = dead_root.walk_children_report(obj(1), 80, Duration::from_secs(2), 0).await.unwrap_err();
+        assert!(matches!(err, AxError::Protocol(ref msg) if msg.contains("77")), "expected Protocol error: {err:?}");
+
+        // 2. Live root with one readable child and one unreadable child -> Ok(([alive], Some(WalkCutoff::Unreadable)))
+        let partial = tree_phone(move |o, _| match o.id {
+            1 => vec![archive::encode_attr_response(o, 0, Some("root"), &[obj(2), obj(3)])],
+            2 => vec![archive::encode_attr_response(o, 0, Some("alive"), &[])],
+            _ => vec![archive::encode_attr_response(o, -25212, None, &[])],
+        })
+        .await;
+        let (els, cutoff) = partial.walk_children_report(obj(1), 80, Duration::from_secs(2), 0).await.unwrap();
+        assert_eq!(cutoff, Some(WalkCutoff::Unreadable));
+        assert_eq!(els.len(), 1);
+        assert_eq!(els[0].label, "alive");
+
+        // 3. Live root whose ONLY child is unreadable -> root was still read before stripping, so Ok(([], Unreadable))
+        let only_child_bad = tree_phone(move |o, _| match o.id {
+            1 => vec![archive::encode_attr_response(o, 0, Some("root"), &[obj(2)])],
+            _ => vec![archive::encode_attr_response(o, -25212, None, &[])],
+        })
+        .await;
+        let (els, cutoff) = only_child_bad.walk_children_report(obj(1), 80, Duration::from_secs(2), 0).await.unwrap();
+        assert_eq!(cutoff, Some(WalkCutoff::Unreadable));
+        assert!(els.is_empty(), "live root with unreadable child must stay Ok(([], Unreadable)), not Err");
+
+        // 4. Root times out before answering -> Ok(([], Some(WalkCutoff::Timeout))) (not misclassified as dead root)
+        let slow_root = slow_tree_phone(move |o| {
+            (Duration::from_millis(300), archive::encode_attr_response(o, 0, Some("root"), &[]))
+        })
+        .await;
+        let (els, cutoff) = slow_root.walk_children_report(obj(1), 80, Duration::from_millis(80), 0).await.unwrap();
+        assert_eq!(cutoff, Some(WalkCutoff::Timeout));
+        assert!(els.is_empty());
     }
 
     /// A mock phone that delays each reply asynchronously (simulating a slow device whose replies trickle in after

@@ -1422,7 +1422,7 @@ mod tests {
 
     #[test]
     fn same_udid_new_mux_id_is_new_connection() {
-        let first = UsbDevice { udid: "00008130-0019295E012B803A".into(), device_id: 2 };
+        let first = UsbDevice { udid: "00008130-00AA00AA00AA00AA".into(), device_id: 2 };
         let ep = |udid: &str, device_id: u32| Endpoint {
             udid: udid.into(),
             device_id,

@@ -13,11 +13,11 @@ class DeviceTests(unittest.TestCase):
     def test_a_run_stops_on_another_device_than_expected(self):
         import os
         d = dev.Device()
-        d.udid = "00008020-000925043499002E"
+        d.udid = "00008020-00BB00BB00BB00BB"
         saved = os.environ.pop("EXPECT_UDID", None)
         try:
             self.assertTrue(dev.is_expected(d), "nothing expected")
-            os.environ["EXPECT_UDID"] = "00008020-000925043499002e"
+            os.environ["EXPECT_UDID"] = "00008020-00bb00bb00bb00bb"
             self.assertTrue(dev.is_expected(d), "the same in either case")
             os.environ["EXPECT_UDID"] = "00008130-AAAA"
             self.assertFalse(dev.is_expected(d))

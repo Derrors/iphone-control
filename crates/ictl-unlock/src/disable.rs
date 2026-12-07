@@ -336,8 +336,8 @@ mod tests {
         (DisableStore::new(root.join("secrets/unlock-disabled"), root.join("logs/UNLOCK-DISABLED")), root)
     }
 
-    const A: &str = "00008130-0019295E012B803A";
-    const B: &str = "00008020-000925043499002E";
+    const A: &str = "00008130-00AA00AA00AA00AA";
+    const B: &str = "00008020-00BB00BB00BB00BB";
 
     /// A failure on one device disables that one only; the shadow stays until the last record goes
     #[test]

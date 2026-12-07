@@ -1419,12 +1419,12 @@ fn at(s: &str) -> SystemTime {
 /// 真机情况：iPhone 上装的是 11-03 签的（11-10 到期），之后给 iPad 签的那份（11-13）只装到了 iPad 上
 #[test]
 fn wda_profile_is_the_one_on_this_phone() {
-    let iphone = "00008130-0019295E012B803A";
+    let iphone = "00008130-00AA00AA00AA00AA";
     let ps = vec![
         profile(&format!("TEAM1.{WDA}"), &[iphone], "2026-11-10T15:35:00Z"),
         profile("TEAM1.com.example.other", &[iphone], "2027-01-01T00:00:00Z"),
         profile(&format!("TEAM2.{WDA}"), &[iphone], "2027-01-01T00:00:00Z"),
-        profile(&format!("TEAM1.{WDA}"), &["00008020-000925043499002E"], "2026-11-13T12:26:31Z"),
+        profile(&format!("TEAM1.{WDA}"), &["00008020-00BB00BB00BB00BB"], "2026-11-13T12:26:31Z"),
         b"not a profile".to_vec(),
     ];
     assert_eq!(wda_profile(&ps, Some("TEAM1"), WDA, iphone).map(|p| p.expires), Some(at("2026-11-10T15:35:00Z")));
@@ -1695,8 +1695,8 @@ fn an_unlock_first_is_said_on_the_answers_first_line() {
 #[tokio::test]
 async fn unlock_reset_re_enables_only_its_device() {
     use ictl_l10n::{Lang, with_lang};
-    const A: &str = "00008130-0019295E012B803A";
-    const B: &str = "00008020-000925043499002E";
+    const A: &str = "00008130-00AA00AA00AA00AA";
+    const B: &str = "00008020-00BB00BB00BB00BB";
     let dir = std::env::temp_dir().join(format!("ictl-core-unlock-reset-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("logs")).unwrap();
@@ -1984,7 +1984,7 @@ fn connect(g: &mut Inner, udid: &str, name: &str) {
 #[tokio::test]
 async fn unlock_reset_is_refused_while_busy_and_to_tasks() {
     use ictl_l10n::Lang;
-    const A: &str = "00008130-0019295E012B803A";
+    const A: &str = "00008130-00AA00AA00AA00AA";
     let (d, dir) = test_daemon("unlock-reset-busy");
     connect(&mut *d.inner.lock().await, A, "phone");
     let req = || Request::UnlockResetDevice { udid: Some(A.into()) };
@@ -2010,8 +2010,8 @@ async fn unlock_reset_is_refused_while_busy_and_to_tasks() {
 /// re-enabled
 #[tokio::test]
 async fn unlock_reset_takes_a_connected_udid_only() {
-    const A: &str = "00008130-0019295E012B803A";
-    const B: &str = "00008020-000925043499002E";
+    const A: &str = "00008130-00AA00AA00AA00AA";
+    const B: &str = "00008020-00BB00BB00BB00BB";
     let (d, dir) = test_daemon("unlock-reset-udid");
     // an older version's flag: every device disabled until reset one by one
     std::fs::create_dir_all(d.cfg.logs()).unwrap();

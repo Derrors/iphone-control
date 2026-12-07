@@ -317,11 +317,11 @@ mod tests {
     #[test]
     fn a_lease_has_one_holder_whatever_the_case() {
         let d = dir();
-        let Claim::Got(mut a) = try_claim(&d, "00008020-000925043499002e", Holder::instance("ipad")).unwrap() else {
+        let Claim::Got(mut a) = try_claim(&d, "00008020-00bb00bb00bb00bb", Holder::instance("ipad")).unwrap() else {
             panic!("free")
         };
-        assert!(a.is_for("00008020-000925043499002E"));
-        match try_claim(&d, "00008020-000925043499002E", Holder::instance("default")).unwrap() {
+        assert!(a.is_for("00008020-00BB00BB00BB00BB"));
+        match try_claim(&d, "00008020-00BB00BB00BB00BB", Holder::instance("default")).unwrap() {
             Claim::Held(Some(h)) => assert_eq!(h.instance_name(), Some("ipad")),
             other => panic!("{other:?}"),
         }
@@ -332,12 +332,12 @@ mod tests {
             product_version: "26.1".into(),
         };
         a.describe(Holder::instance("ipad").with_device(Some(&info))).unwrap();
-        let h = holder(&d, "00008020-000925043499002E").unwrap();
+        let h = holder(&d, "00008020-00BB00BB00BB00BB").unwrap();
         assert_eq!((h.name.as_str(), h.ios.as_str(), h.pid), ("iPad", "26.1", std::process::id()));
         drop(a);
-        assert!(holder(&d, "00008020-000925043499002E").is_none(), "no one holds it");
+        assert!(holder(&d, "00008020-00BB00BB00BB00BB").is_none(), "no one holds it");
         // work going on under it keeps it held after the lease itself went
-        let Claim::Got(again) = try_claim(&d, "00008020-000925043499002E", Holder::instance("ipad")).unwrap() else {
+        let Claim::Got(again) = try_claim(&d, "00008020-00BB00BB00BB00BB", Holder::instance("ipad")).unwrap() else {
             panic!("free")
         };
         // Simulate a forked child still holding a duplicated descriptor on the same open file description across
@@ -347,9 +347,9 @@ mod tests {
         let dup_fd = unsafe { OwnedFd::from_raw_fd(dup_raw) };
         let hold = again.hold();
         drop(again);
-        assert!(matches!(try_claim(&d, "00008020-000925043499002E", Holder::probe("x")).unwrap(), Claim::Held(_)));
+        assert!(matches!(try_claim(&d, "00008020-00BB00BB00BB00BB", Holder::probe("x")).unwrap(), Claim::Held(_)));
         drop(hold);
-        let Claim::Got(_reclaimed) = try_claim(&d, "00008020-000925043499002E", Holder::probe("default")).unwrap()
+        let Claim::Got(_reclaimed) = try_claim(&d, "00008020-00BB00BB00BB00BB", Holder::probe("default")).unwrap()
         else {
             panic!("free after hold dropped even with duplicated fd still open")
         };

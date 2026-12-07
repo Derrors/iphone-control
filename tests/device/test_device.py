@@ -131,6 +131,27 @@ class DeviceTests(unittest.TestCase):
         self.assertFalse(dev.ready("WDA unavailable\nScreen: 1024x768 points"))
         self.assertFalse(dev.ready("WDA 不可用\n屏幕: 1024x768 点"))
 
+    def test_spotlight_queries_reads_search_field_and_ignores_siri_suggestions(self):
+        # Typed query present in SearchField value (or label when value equals label and describe() omits value="...")
+        typed = (
+            'Cell "设置" id="Identifier:ResultCell,Section:0,Row:1" @(168,160) 72x95\n'
+            'SearchField "Spotlight" id="SpotlightSearchField" value="设置" @(215,82) 374x28'
+        )
+        self.assertEqual(dev.spotlight_queries(typed), ["设置"])
+        same_label_and_value = 'SearchField "时钟" @(215,82) 374x28'
+        self.assertEqual(dev.spotlight_queries(same_label_and_value), ["时钟"])
+        # Empty Spotlight with Siri Suggestions icon matching target word must NOT match ["设置"]
+        empty_with_siri = (
+            'Cell "设置" id="Identifier:ResultCell,Section:0,Row:1" @(168,160) 72x95\n'
+            'Icon "时钟" @(90,160) 60x60\n'
+            'SearchField "Spotlight" id="SpotlightSearchField" value="搜索" @(215,82) 374x28'
+        )
+        self.assertEqual(dev.spotlight_queries(empty_with_siri), ["搜索"])
+        self.assertNotEqual(dev.spotlight_queries(empty_with_siri), ["设置"])
+        # Unreadable overlays / missing SearchField must return [] (fails equality check)
+        missing = "No elements with text found\nNote: system overlays (alerts/banners) could not be read in full"
+        self.assertEqual(dev.spotlight_queries(missing), [])
+
 
 if __name__ == "__main__":
     unittest.main()

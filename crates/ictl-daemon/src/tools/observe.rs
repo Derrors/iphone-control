@@ -35,15 +35,22 @@ impl Daemon {
     /// Fresh screen tree omitting SpringBoard overlays under native control (used on intermediate `scroll_collect`
     /// viewports where overlays are checked at start and end only). Does not overwrite `g.cache.elements` with an
     /// overlay-free native tree.
-    pub(super) async fn tree_without_overlays(&self, g: &mut Inner) -> crate::error::Result<Tree> {
-        let (tree, cacheable) = match self.route(g) {
-            Route::Wda { client: w, .. } => (w.tree().await?, true),
-            Route::Native => (Box::pin(self.ax_tree_with(g, super::native::AX_WAIT, false)).await?, false),
+    pub(super) async fn tree_without_overlays(
+        &self,
+        g: &mut Inner,
+    ) -> crate::error::Result<(Tree, Option<ictl_device::ax::AxScreen>)> {
+        let (tree, screen, cacheable) = match self.route(g) {
+            Route::Wda { client: w, .. } => (w.tree().await?, None, true),
+            Route::Native => {
+                let s = Box::pin(self.ax_snapshot(g, super::native::AX_WAIT, false)).await?;
+                let tree = self.snapshot_tree(g, &s).await?;
+                (tree, Some(s), false)
+            }
             Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
         };
         g.cache.elements = cacheable.then(|| (Instant::now(), tree.clone()));
         g.cache.seen.saw_tree(&tree);
-        Ok(tree)
+        Ok((tree, screen))
     }
 
     pub(crate) async fn list_elements(

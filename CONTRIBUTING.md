@@ -95,6 +95,7 @@ Notes:
 - Wait until `iphone-control status` says 就绪 (ready) before calling tools after a restart. Restarting the daemon several times in quick succession can make the phone ask for the passcode to enable UI automation again.
 - Never run two daemons, or the hidden `iphone-control debug …` diagnostics, against the same phone at once: only one usbmuxd and one XCTest session can own it. `debug` is not compiled by default; build it with `cargo build -p iphone-control --features debug-cmds` or `cargo install --path apps/iphone-control --locked --features debug-cmds`.
 - Don't automate anything that sends messages, pays, deletes data or changes account or privacy settings in tests.
+- On a test phone left running continuously for a long time without rebooting, summoning the keyboard thousands of times across repeated test runs can eventually trigger an iOS SpringBoard crash (respring, `UITrackingElementWindowController`); rebooting the phone occasionally clears it.
 
 ### Adding an element-tree fixture
 

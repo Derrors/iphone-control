@@ -1199,9 +1199,10 @@ impl Tunnel {
         .await
     }
 
-    /// 手机上正在运行的进程：（进程号，可执行文件路径）。复用 `AppServiceClient` 长连接（断线自动重连一次）
+    /// 手机上正在运行的进程：（进程号，可执行文件路径）。复用 `AppServiceClient` 长连接（断线自动重连一次），
+    /// 顺带刷新缓存的 SpringBoard 进程号
     pub async fn processes(&mut self) -> Result<Vec<(u64, String)>> {
-        limit(ictl_l10n::text!("列出进程", "list processes"), Duration::from_secs(20), async {
+        let out = limit(ictl_l10n::text!("列出进程", "list processes"), Duration::from_secs(20), async {
             if let Some(mut h) = self.app_service.take().filter(kept::Held::fresh) {
                 match h.client.list_processes().await {
                     Ok(procs) => {
@@ -1209,7 +1210,7 @@ impl Tunnel {
                         return Ok(procs
                             .into_iter()
                             .map(|p| (u64::from(p.pid), p.executable_url.map(|u| u.relative).unwrap_or_default()))
-                            .collect());
+                            .collect::<Vec<_>>());
                     }
                     Err(e) => {
                         tracing::debug!("appservice list_processes on kept connection failed, reconnecting: {e}");
@@ -1222,9 +1223,11 @@ impl Tunnel {
             Ok(procs
                 .into_iter()
                 .map(|p| (u64::from(p.pid), p.executable_url.map(|u| u.relative).unwrap_or_default()))
-                .collect())
+                .collect::<Vec<_>>())
         })
-        .await
+        .await?;
+        self.observe_springboard_processes(&out);
+        Ok(out)
     }
 
     /// 关掉隧道：先停 HID 的屏幕媒体流与无障碍会话，再在时限内关闭隧道适配器（超时直接丢弃句柄，

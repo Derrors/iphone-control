@@ -26,6 +26,7 @@ impl Daemon {
         let until = scan.until.to_lowercase();
         let limit = scan.limit;
         let mut tree = self.tree(g, Duration::ZERO).await?;
+        let mut last_screen = None;
         let mut previous = None;
         let mut rows = Vec::new();
         let mut lines = Vec::new();
@@ -51,23 +52,13 @@ impl Daemon {
             if let Some(reason) = stop_reason(matched_found, rows.len() == limit, end, scrolls == scan.max_scrolls)
                 .or_else(|| (!may_continue()).then_some(ScrollStop::Interrupted))
             {
-                // Intermediate native scroll viewports skipped SpringBoard overlay walks; check overlays once at the
-                // end so alerts and `g.cache.elements` are accurate for follow-up actions without an extra app walk.
+                // Intermediate native scroll viewports skipped SpringBoard overlay walks; attach overlays once at the
+                // end via `with_overlays_or` so alerts, `springboard_front`, and `g.cache.elements` stay accurate
+                // without an extra app walk.
                 if scrolls > 0 && matches!(self.route(g), Route::Native) {
-                    if let (Some(t), Some(app_pid)) = (g.session.tunnel.as_mut(), tree.app_pid) {
-                        let (overlays, overlays_cutoff) = t.ax_overlays_report(app_pid).await;
-                        let has_overlay = overlays.iter().any(|e| e.traits & ictl_ax::tree::trait_bit::STATUS_BAR == 0);
-                        if has_overlay {
-                            if let Ok(full) = self.tree(g, Duration::ZERO).await {
-                                tree = full;
-                            }
-                        } else {
-                            if overlays_cutoff.is_some() {
-                                tree.incomplete = true;
-                                if tree.incomplete_reason.is_none() {
-                                    tree.incomplete_reason = Some(elements::IncompleteReason::OverlaysIncomplete);
-                                }
-                            }
+                    if let Some(screen) = last_screen.take() {
+                        if let Ok(updated) = Box::pin(self.with_overlays_or(g, screen, tree.clone())).await {
+                            tree = updated;
                             g.cache.elements = Some((Instant::now(), tree.clone()));
                         }
                     } else if let Ok(full) = self.tree(g, Duration::ZERO).await {
@@ -109,7 +100,7 @@ impl Daemon {
                 return Ok((text, Data::ScrollCollection { stop_reason: reason, scrolls, rows, matched }));
             }
             previous = Some(tree);
-            tree = Box::pin(self.search_scroll_with(g, scan.down, scan.x, false)).await?;
+            (tree, last_screen) = Box::pin(self.search_scroll_with(g, scan.down, scan.x, false)).await?;
             scrolls += 1;
         }
     }

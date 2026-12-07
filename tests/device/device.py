@@ -80,6 +80,16 @@ def elements(text: str) -> list[Element]:
     return out
 
 
+def spotlight_queries(text: str) -> list[str]:
+    """Values of visible SearchField/TextField elements in an iphone_list_elements answer.
+
+    Used instead of matching text anywhere on screen (which falsely hits Siri Suggestions icons).
+    """
+    # describe() prints a field value only once when it equals the label.
+    return [e.value if e.value is not None else e.label for e in elements(text)
+            if e.kind in ("SearchField", "TextField")]
+
+
 def tabs(text: str) -> list[Element]:
     """找水平相邻的一组标签按钮，不按文字或顶部/底部位置判断。
 

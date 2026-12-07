@@ -208,6 +208,9 @@ async def typing(p: Phone):
         err, text, dt, _ = await p.call("iphone_type_text", {"text": word})
         why = "" if nth == "first" else " (#143: Spotlight still holds it, selected)"
         check(c, f"typing {word!r} into Spotlight the {nth} time counts as typed{why} ({dt:.2f}s)", not err, text)
+        err, field, dt, _ = await p.call("iphone_list_elements", {"filter": "SearchField"})
+        check(c, f"…and the Spotlight search field holds {word!r} ({dt:.2f}s)",
+              not err and spotlight_queries(field) == [word], field)
         err, text, dt, _ = await p.call("iphone_wait_for", {"text": word, "timeout": 5})
         check(c, f"…and it is on screen ({dt:.2f}s)", not err and says(text, dev.APPEARED), text)
     err, text, dt, _ = await p.call("iphone_wait_for", {"text": MISSING, "timeout": 2})
@@ -215,10 +218,7 @@ async def typing(p: Phone):
     await p.home(c)
 
 
-def spotlight_queries(text: str) -> list[str]:
-    # describe() prints a field value only once when it equals the label.
-    return [e.value if e.value is not None else e.label for e in dev.elements(text)
-            if e.kind in ("SearchField", "TextField")]
+spotlight_queries = dev.spotlight_queries
 
 
 async def editing(p: Phone):

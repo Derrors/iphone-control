@@ -175,11 +175,11 @@ Linux 上守护进程自己在局域网里找打开了 Wi-Fi 控制的手机并�
 | 画面方案 | 适用条件 | 帧率与带宽 | 本机 CPU | 弱网模式 |
 |---|---|---|---|---|
 | **HEVC iPhone**（手机硬件直出） | iOS 27+ 且浏览器支持 WebCodecs HEVC（macOS Chrome / Safari） | ~60 fps 原生分辨率；滚动约 150–600 KB/s，静止约 15–250 KB/s | 几乎为零 | 手机码率上限 6 → 2 Mbit/s（同机所有页面共享，切换时短暂断流约 0.5 秒） |
-| **HEVC → H.264 转码** | iOS 27+ 但浏览器不支持 HEVC（Firefox / 多数 Linux Chrome）且装了 ffmpeg | 流畅低延迟；按设备和画质档位共享单个 GPU 加速转码进程，新标签页回放最近 GOP 秒开画面（`v0.3.8` 之后合入主分支，将在下一发行版提供；`v0.3.8` 及更早版本为每页独立转码） | 优先 GPU 解码与编码；软编 x264 限缩 1280px / 30fps | 同设备弱网档位共享（QP 提高至 26，限缩 1280px / 30fps） |
+| **HEVC → H.264 转码** | iOS 27+ 但浏览器不支持 HEVC（Firefox / 多数 Linux Chrome）且装了 ffmpeg | 流畅低延迟；按设备和画质档位共享单个 GPU 加速转码进程，新标签页回放最近 GOP 秒开画面（`v0.4.0` 起；`v0.3.8` 及更早版本为每页独立转码） | 优先 GPU 解码与编码；软编 x264 限缩 1280px / 30fps | 同设备弱网档位共享（QP 提高至 26，限缩 1280px / 30fps） |
 | **本机编码 H.264** | iOS 17–26（WDA），或手动指定编码器；macOS 直调 VideoToolbox（免 ffmpeg），Linux 需 ffmpeg | 约为 MJPEG 的 1/15（静止近零，滚动约 300–450 KB/s）；延迟与 MJPEG 相差不到一帧 | 显卡编码极低；x264 较高 | 仅影响当前页（QP 20 → 26） |
 | **MJPEG 兜底**（`/stream`） | Linux 未装 ffmpeg、无可用编码器或旧浏览器不支持 WebCodecs | 滚动约 4–10 MB/s；静止不重复发图，慢链只发最新一帧 | 极低 | 不适用 |
 
-- **编码器探测顺序（H.264）：** `viewer` 启动时在后台按序自动探测并在终端打印当前编码器：NVIDIA 用 NVENC；AMD / Intel 用 VAAPI（JPEG 与 HEVC 均优先交显卡解码）；Intel 另支持 QSV；ARM 板支持 V4L2；macOS 直调原生 VideoToolbox（硬件解 JPEG，装了 ffmpeg 时作备用）；均不可用时退回 x264。探测结果按 ffmpeg 版本与显卡驱动缓存到数据目录的 `video-encoder.json`，后续重启秒级复用（`v0.3.8` 之后合入主分支，将在下一发行版提供）；冷启动探测完成前打开页面会先等待或临时展示 MJPEG，就绪后自动升回 H.264。Linux 用显卡硬编须将用户加入 `render` 组，`doctor` 会检查。
+- **编码器探测顺序（H.264）：** `viewer` 启动时在后台按序自动探测并在终端打印当前编码器：NVIDIA 用 NVENC；AMD / Intel 用 VAAPI（JPEG 与 HEVC 均优先交显卡解码）；Intel 另支持 QSV；ARM 板支持 V4L2；macOS 直调原生 VideoToolbox（硬件解 JPEG，装了 ffmpeg 时作备用）；均不可用时退回 x264。探测结果按 ffmpeg 版本与显卡驱动缓存到数据目录的 `video-encoder.json`，后续重启秒级复用（`v0.4.0` 起）；冷启动探测完成前打开页面会先等待或临时展示 MJPEG，就绪后自动升回 H.264。Linux 用显卡硬编须将用户加入 `render` 组，`doctor` 会检查。
 - **链路慢时不滞后：** 页面每 100 毫秒上报已读字节，链路跟不上时自动降帧而非堆积缓冲（例如 200 KB/s 链路在滚动停下约 0.6 秒内追平）。
 - **查看当前编码与说明：** 画面下方实时标注，如 `实时画面 · 原生 · HEVC iPhone 312 KB/s` 或 `实时画面 · WDA · H.264 VAAPI 254 KB/s`。使用手机原生 HEVC 时，看画面期间手机不自动锁屏、灵动岛显示「正在被查看」，关掉页面后默认 120 秒自动恢复（可通过 `IPHONE_CONTROL_HID_IDLE_SECS` 调整）。屏幕旋转约 1～2 秒内同步更新。
 - **配置项：** `IPHONE_CONTROL_VIEWER_CODEC`（`auto` / `device` / `mjpeg` 或具体编码器）、`IPHONE_CONTROL_VIEWER_QP`、`ICTL_FFMPEG`，见[配置](./configuration)。Linux 推荐安装 ffmpeg：`sudo apt install ffmpeg`（deb 包已推荐）；macOS 无需安装。

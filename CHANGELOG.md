@@ -6,6 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-08
+
+Major architecture, performance, and stability release: faster iOS 27+ native control and shared GPU video transcoding, hardened 24x7 operation and remote HTTP MCP session continuity, tunnel and accessibility stall fixes, and improved auto-unlock reliability.
+
 ### Improvements
 
 - Screen reads, screenshots, visual settling on iOS 27+, and consecutive actions on WDA devices are noticeably faster over both USB and Wi-Fi (#275).
@@ -615,7 +619,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.8...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Derrors/iphone-control/compare/v0.3.8...v0.4.0
 [0.3.8]: https://github.com/Derrors/iphone-control/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/Derrors/iphone-control/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/Derrors/iphone-control/compare/v0.3.5...v0.3.6

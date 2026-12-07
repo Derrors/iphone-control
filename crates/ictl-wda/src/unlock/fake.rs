@@ -71,7 +71,7 @@ pub struct State {
     swipes_to_ignore: u32,
     swipe_errors: u32,
     press_count: u32,
-    drop_press: Option<u32>,
+    drop_presses: Vec<u32>,
     double_press: Option<u32>,
     /// WDA 在锁屏时启动：`/wda/locked` 一直报 false
     stale_wda_lock: bool,
@@ -150,9 +150,9 @@ impl FakeLockScreen {
         self.st.lock().unwrap().swipe_errors = n;
     }
 
-    /// 第 n 次有效按键（从 1 数）被键盘吞掉
+    /// 第 n 次有效按键（从 1 数）被键盘吞掉（可多次调用）
     pub fn drop_press(&self, n: u32) {
-        self.st.lock().unwrap().drop_press = Some(n);
+        self.st.lock().unwrap().drop_presses.push(n);
     }
 
     /// 第 n 次有效按键被记成两下
@@ -266,7 +266,7 @@ impl FakeLockScreen {
                     if pad_shown {
                         s.press_count += 1;
                         let times = match s.press_count {
-                            n if s.drop_press == Some(n) => 0,
+                            n if s.drop_presses.contains(&n) => 0,
                             n if s.double_press == Some(n) => 2,
                             _ => 1,
                         };

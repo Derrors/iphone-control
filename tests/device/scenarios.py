@@ -28,8 +28,9 @@ Scenarios (the numbers are regression cases):
            afterwards stays in front (#157); takes about 2 minutes (it waits for the session to close)
   url      a link opened right after its app was terminated opens (#131; in Safari natively, in the default browser
            through WDA); text on the web page can be waited for (#133)
-  lock     the lock button locks within seconds, again and again (#59, #102, #105); the next action unlocks first
-           and says so (#144); a tap right after unlocking isn't swallowed (#127)
+  lock     the lock button locks within seconds, again and again (#59, #102, #105), including when the native HID
+           session is closed (#331); the next action unlocks first and says so (#144); a tap right after unlocking
+           isn't swallowed (#127)
 
 `lock` types the saved passcode into the phone. If the passcode saved for this device is not this device's
 (`iphone-control devices` says whether one is saved; `iphone-control passcode set` saves it), the phone counts a
@@ -524,6 +525,21 @@ async def lock(p: Phone):
             return
     check(c, f"#102 #105 locking takes seconds each time ({', '.join(f'{t:.1f}' for t in times)} s)", max(times[1:]) < 5, "")
     await p.home(c)
+    if p.d.native:
+        # Let the daemon close the idle HID session (HID_IDLE + one 10 s supervisor tick + margin),
+        # then press lock directly without touching HID beforehand (#331). While HID is open the screen
+        # stream keeps iOS awake, so the ~12 s after idle-close stays well under iOS's 30 s min auto-lock.
+        await asyncio.sleep(HID_IDLE + 12)
+        before = await p.front()
+        if check(c, "#331 phone stays unlocked while waiting for idle HID close before cold lock", not dev.is_locked(before), before):
+            err, text, dt, _ = await p.call("iphone_press_button", {"button": "lock"})
+            status = await p.front()
+            locked = dev.is_locked(status)
+            if check(c, f"#331 locking with a closed HID session locks immediately ({dt:.2f}s)", not err and locked and dt < 5, f"{text} / {status}"):
+                await asyncio.sleep(4)
+                err, text, dt, _ = await p.call("iphone_press_button", {"button": "home"}, timeout=120)
+                took = dev.unlock_seconds(text)
+                check(c, f"#331 phone unlocks cleanly after cold-HID lock ({took:.1f}s of {dt:.1f}s)", not err and 0 < took < 30, text.splitlines()[0])
 
 
 SCENARIOS = {

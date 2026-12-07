@@ -547,11 +547,13 @@ fn next_empty_pid(
 
 /// The frontmost app reads no elements at all, not even its own application element, on a new session too. axauditd
 /// gets stuck this way as well (iPhone19,7, iOS 27.2.1): every app read empty, SpringBoard read as usual, with no
-/// timeout, and neither a new session nor restarting the daemon helped; ending axauditd did. So it is told as the
-/// service not answering ([`DeviceError::AxUnanswered`], read the same as before), which the daemon restarts it for.
-/// Not to be confused with the lock screen under the HID screen stream (#126), which reads one element, the app's
+/// timeout, and neither a new session nor restarting the daemon helped; ending axauditd did. Returned as
+/// [`DeviceError::AxEmpty`] (distinct from [`DeviceError::AxUnanswered`] by type so the daemon keeps the 60 s restart
+/// cooldown even when SpringBoard/`frontmost_app` reads succeed in between, while displaying the same message as
+/// before). Not to be confused with the lock screen under the HID screen stream (#126), which reads one element, the
+/// app's
 fn nothing_read() -> DeviceError {
-    DeviceError::AxUnanswered(ictl_l10n::text!("没有读到界面元素", "no screen elements read"))
+    DeviceError::AxEmpty(ictl_l10n::text!("没有读到界面元素", "no screen elements read"))
 }
 
 /// Returns whether `e` represents a timeout during AX session open or request handling.
@@ -741,11 +743,13 @@ mod wedge_tests {
         assert!(matches!(broken, DeviceError::Idevice(_)), "{broken:?}");
     }
 
-    /// An app that reads no elements at all is axauditd stuck too (restarted for), and says what it said before
+    /// An app that reads no elements at all is axauditd stuck too (restarted for, as `AxEmpty`), and says what it
+    /// said before
     #[test]
     fn an_app_read_with_no_elements_is_an_unanswered_accessibility_service() {
         let e = nothing_read();
-        assert!(matches!(&e, DeviceError::AxUnanswered(_)), "{e:?}");
+        assert!(matches!(&e, DeviceError::AxEmpty(_)), "{e:?}");
+        assert_eq!(e.ax_stuck().map(|(k, _)| k), Some(crate::AxStuckKind::EmptyTree));
         let before = DeviceError::Timeout(ictl_l10n::text!("没有读到界面元素", "no screen elements read"));
         assert_eq!(e.to_string(), before.to_string());
     }
@@ -1383,11 +1387,12 @@ mod wedge_tests {
             RetryErrAction::Return(DeviceError::Idevice(ref m)) if m == "boom"
         ));
 
-        // Empty first read + AxUnanswered + exhausted walk budget: returns nothing_read (keeps restart semantics
-        // without misattributing leftover-budget expiry to the sub-step).
+        // Empty first read + AxUnanswered + exhausted walk budget: returns nothing_read (`AxEmpty`, keeps restart
+        // semantics under the empty-tree cooldown without misattributing leftover-budget expiry to the sub-step).
         match resolve_retry_err(true, expired, now, ax_detail()) {
             RetryErrAction::Return(err) => {
-                assert!(matches!(err, DeviceError::AxUnanswered(_)), "{err:?}");
+                assert!(matches!(err, DeviceError::AxEmpty(_)), "{err:?}");
+                assert_eq!(err.ax_stuck().map(|(k, _)| k), Some(crate::AxStuckKind::EmptyTree));
                 assert_eq!(err.to_string(), nothing_read().to_string());
             }
             RetryErrAction::KeepPrevious => panic!("empty first read must not KeepPrevious"),

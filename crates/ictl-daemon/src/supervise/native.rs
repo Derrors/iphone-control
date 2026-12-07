@@ -299,7 +299,7 @@ impl Daemon {
             // time limit, or something else mounted it). Ended once (not again within `AX_RESTART_EVERY`), read again
             Err(e) => {
                 let why = e.to_string();
-                if !Box::pin(self.restart_stuck_ax(g, device, &why)).await {
+                if !Box::pin(self.restart_stuck_ax(g, device, ictl_device::AxStuckKind::EmptyTree, &why)).await {
                     return Err(why);
                 }
                 Box::pin(self.ax_read(g, crate::tools::AX_WAIT)).await.map(|_| ()).map_err(|e| e.to_string())

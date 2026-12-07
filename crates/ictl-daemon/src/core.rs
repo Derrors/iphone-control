@@ -139,8 +139,8 @@ pub(crate) struct PerDevice {
     pub log_capture: Option<crate::devtools::Capture>,
     /// HID 粘贴前存下的剪贴板和粘贴的时间，等着写回（[`Daemon::restore_pasteboard`]）
     pub pending_paste: Option<(Instant, ictl_device::PendingRestore)>,
-    /// 原生控制：上次因为无障碍服务不应答而重启手机上 axauditd 的时间（`tools::native::AX_RESTART_EVERY` 内只重启一次）
-    pub ax_restarted: Option<Instant>,
+    /// 原生控制：`axauditd` 重启冷却状态（区分超时不应答与空树，见 [`AxRestartCooldown`]）
+    pub ax_restart: AxRestartCooldown,
     /// Whether taking over the WDA another instance left on this device was tried ([`Daemon::take_over_wda`]): once
     /// per device connection
     pub wda_takeover_tried: bool,
@@ -161,6 +161,40 @@ impl PerDevice {
 
     fn set_last_rotation(&mut self, rotation: Rotation) {
         self.last_rotation = Some((Instant::now(), rotation));
+    }
+}
+
+/// Cooldown state for restarting `axauditd` on the phone (`AX_RESTART_EVERY`):
+/// - For [`ictl_device::AxStuckKind::Unanswered`] (timeout/no reply): if at least one AX call succeeded since the
+///   previous restart, `axauditd` clearly recovered and a new timeout is a fresh deadlock, so restarting again is
+///   allowed immediately; consecutive unanswered failures without an intervening success still wait out `cooldown`.
+/// - For [`ictl_device::AxStuckKind::EmptyTree`] (`nothing_read`): always enforces `cooldown` even if SpringBoard or
+///   `frontmost_app` reads succeeded in between, preventing restart loops in iOS's "all apps read empty" failure mode.
+#[derive(Debug, Default)]
+pub struct AxRestartCooldown {
+    last_restart: Option<Instant>,
+    answered_since_restart: bool,
+}
+
+impl AxRestartCooldown {
+    pub(crate) fn can_restart(&self, kind: ictl_device::AxStuckKind, now: Instant, cooldown: Duration) -> bool {
+        match self.last_restart {
+            None => true,
+            Some(t) if now.saturating_duration_since(t) >= cooldown => true,
+            Some(_) => match kind {
+                ictl_device::AxStuckKind::Unanswered => self.answered_since_restart,
+                ictl_device::AxStuckKind::EmptyTree => false,
+            },
+        }
+    }
+
+    pub(crate) fn record_restart(&mut self, now: Instant) {
+        self.last_restart = Some(now);
+        self.answered_since_restart = false;
+    }
+
+    pub(crate) fn record_success(&mut self) {
+        self.answered_since_restart = true;
     }
 }
 

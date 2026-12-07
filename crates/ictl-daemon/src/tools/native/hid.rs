@@ -29,8 +29,10 @@ const PROMPT_SHOWN: Duration = Duration::from_millis(800);
 /// Backoff between failed AX reads while waiting for a paste prompt or field update (avoids 100% CPU spin)
 const PASTE_POLL: Duration = Duration::from_millis(150);
 
-/// Home is answered no sooner than this after it was pressed: what it closes on the home screen animates meanwhile
-const HOME_ANIMATION: Duration = Duration::from_millis(600);
+/// Home is answered no sooner than this after it was pressed, and no AX request is sent during this window:
+/// what Home closes on the home screen animates meanwhile, and reopening `remoteAXService` while an outgoing app is
+/// still frontmost lets `axauditd` start a fresh `treeDump` right as the app suspends (deadlocking `axauditd`).
+pub(super) const HOME_ANIMATION: Duration = Duration::from_millis(600);
 
 enum PasteTarget<'a> {
     Append(Option<(ictl_ax::ObjectRef, &'a str)>),
@@ -125,61 +127,163 @@ pub(super) fn paste_allow(tree: &Tree) -> Option<(f64, f64)> {
     named.copied().or_else(first).map(|e| (e.center.0 as f64, e.center.1 as f64))
 }
 
+/// Injectable operations for [`run_native_home`] so tests pin every ordering invariant (`close_ax` before Home and
+/// before the swipe-up fallback, waiting `HOME_ANIMATION` before any AX poll, and leaving `HOME_SETTLE` intact).
+pub(super) trait NativeHomeOps {
+    fn alert(&mut self) -> impl std::future::Future<Output = crate::error::Result<Option<String>>>;
+    fn open_hid(&mut self) -> impl std::future::Future<Output = crate::error::Result<()>>;
+    fn close_ax(&mut self) -> impl std::future::Future<Output = ()>;
+    fn press_home(&mut self) -> impl std::future::Future<Output = crate::error::Result<()>>;
+    fn swipe_up(&mut self) -> impl std::future::Future<Output = crate::error::Result<()>>;
+    fn reached_home(&mut self) -> impl std::future::Future<Output = bool>;
+    fn foreground(&mut self) -> impl std::future::Future<Output = String>;
+    fn now(&self) -> Instant;
+    fn sleep(&mut self, dur: Duration) -> impl std::future::Future<Output = ()>;
+}
+
+enum HomeLeaveStep {
+    Press,
+    Swipe,
+}
+
+struct HomeLeave<'a, Ops> {
+    ops: &'a mut Ops,
+    step: HomeLeaveStep,
+}
+
+impl<Ops: NativeHomeOps> super::LeaveOps for HomeLeave<'_, Ops> {
+    type Out = ();
+    type Err = crate::error::Error;
+
+    fn close_ax(&mut self) -> impl std::future::Future<Output = ()> {
+        self.ops.close_ax()
+    }
+
+    async fn leave(&mut self) -> crate::error::Result<()> {
+        match self.step {
+            HomeLeaveStep::Press => self.ops.press_home().await,
+            HomeLeaveStep::Swipe => self.ops.swipe_up().await,
+        }
+    }
+
+    fn now(&self) -> Instant {
+        self.ops.now()
+    }
+
+    fn sleep(&mut self, dur: Duration) -> impl std::future::Future<Output = ()> {
+        self.ops.sleep(dur)
+    }
+}
+
+/// Core state machine for [`Daemon::native_home`]:
+/// 1. Check blocking system alerts first when `!watched` (so Home isn't pressed under an alert).
+/// 2. Open the HID session first (case #157: opening an idle HID session takes ~0.6 s and must not consume
+///    `HOME_ANIMATION`).
+/// 3. Via [`super::close_ax_and_leave`], close `remoteAXService`, press Home, and wait out [`HOME_ANIMATION`]
+///    (600 ms from press) without sending any AX request — cancelling any in-flight tap-triggered `treeDump` and
+///    avoiding a fresh outgoing-app dump while iOS suspends the app, while also leaving `HOME_SETTLE` untouched.
+/// 4. If Home didn't reach SpringBoard, repeat the same `close_ax_and_leave(HOME_ANIMATION)` sequence for the
+///    bottom-edge swipe-up fallback.
+pub(super) async fn run_native_home<Ops: NativeHomeOps>(
+    watched: bool,
+    mut ops: Ops,
+) -> crate::error::Result<(String, bool)> {
+    if !watched && let Some(text) = ops.alert().await? {
+        return Ok((
+            ictl_l10n::trf!(
+                "{},按 Home 不会生效,没有按;{TAP_ALERT}",
+                "{}, pressing Home would have no effect, not pressed; {TAP_ALERT_EN}",
+                blocking(&text)
+            ),
+            true,
+        ));
+    }
+    // the HID session opened first, the wait below counted from the press: opening it (the screen stream, about
+    // 0.6 s after the daemon left it idle) used up the whole wait, and an app launched right after a Home on the
+    // home screen was sent back there (7 times in 8; 0 in 8 with the session already open)
+    ops.open_hid().await?;
+    super::close_ax_and_leave(HOME_ANIMATION, HomeLeave { ops: &mut ops, step: HomeLeaveStep::Press }).await?;
+    if ops.reached_home().await {
+        return Ok((ictl_l10n::tr!("已按 home", "Pressed home").into(), false));
+    }
+    super::close_ax_and_leave(HOME_ANIMATION, HomeLeave { ops: &mut ops, step: HomeLeaveStep::Swipe }).await?;
+    if ops.reached_home().await {
+        let text = ictl_l10n::tr!(
+            "已按 home(Home 键没反应,改为从屏幕底部上滑)",
+            "Pressed home (the key did nothing, swiped up from the bottom edge instead)"
+        );
+        return Ok((text.into(), false));
+    }
+    if let Some(text) = ops.alert().await? {
+        return Ok((
+            ictl_l10n::trf!(
+                "{},按 Home 没有生效,先点弹窗上的按钮",
+                "{}, pressing Home had no effect; first tap a button on the alert",
+                blocking(&text)
+            ),
+            true,
+        ));
+    }
+    let app = ops.foreground().await;
+    let text = ictl_l10n::trf!(
+        "已按 home,但前台还是 {app},先截图看看",
+        "Pressed home, but the foreground is still {app}; take a screenshot"
+    );
+    Ok((text, false))
+}
+
+struct DaemonNativeHomeOps<'a> {
+    daemon: &'a Daemon,
+    g: &'a mut Inner,
+}
+
+impl NativeHomeOps for DaemonNativeHomeOps<'_> {
+    async fn alert(&mut self) -> crate::error::Result<Option<String>> {
+        Ok(self.daemon.native_alert(self.g).await?.1)
+    }
+
+    async fn open_hid(&mut self) -> crate::error::Result<()> {
+        self.daemon.hid(self.g).await?;
+        Ok(())
+    }
+
+    async fn close_ax(&mut self) {
+        self.daemon.close_ax(self.g).await;
+    }
+
+    async fn press_home(&mut self) -> crate::error::Result<()> {
+        self.daemon.hid_do(self.g, |h| Box::pin(h.press(Button::Home))).await
+    }
+
+    async fn swipe_up(&mut self) -> crate::error::Result<()> {
+        let s = self.daemon.screen(self.g).await?;
+        let (from, to) = ((s.width / 2.0, s.height - 2.0), (s.width / 2.0, s.height * 0.55));
+        self.daemon.hid_do_rotated(self.g, None, move |h| Box::pin(h.drag(from, to, 0.25))).await
+    }
+
+    async fn reached_home(&mut self) -> bool {
+        self.daemon.native_reached_home(self.g).await
+    }
+
+    async fn foreground(&mut self) -> String {
+        self.daemon.native_foreground(self.g).await.unwrap_or_default()
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    async fn sleep(&mut self, dur: Duration) {
+        tokio::time::sleep(dur).await;
+    }
+}
+
 impl Daemon {
     /// Home, natively: not pressed under a system alert (it would do nothing), and confirmed by the home screen
     /// coming to the front; when the key does nothing, a swipe up from the bottom edge does it. The bool: the text
     /// reports a system alert ([`crate::protocol::Outcome::alert_reported`])
     pub(crate) async fn native_home(&self, g: &mut Inner, watched: bool) -> crate::error::Result<(String, bool)> {
-        if !watched && let (_, Some(text)) = self.native_alert(g).await? {
-            return Ok((
-                ictl_l10n::trf!(
-                    "{},按 Home 不会生效,没有按;{TAP_ALERT}",
-                    "{}, pressing Home would have no effect, not pressed; {TAP_ALERT_EN}",
-                    blocking(&text)
-                ),
-                true,
-            ));
-        }
-        // the HID session opened first, the wait below counted from the press: opening it (the screen stream, about
-        // 0.6 s after the daemon left it idle) used up the whole wait, and an app launched right after a Home on the
-        // home screen was sent back there (7 times in 8; 0 in 8 with the session already open)
-        self.hid(g).await?;
-        let pressed = Instant::now();
-        self.hid_do(g, |h| Box::pin(h.press(Button::Home))).await?;
-        if self.native_reached_home(g).await {
-            // already on the home screen (Home closed a menu, a folder): what it closes is still animating, and an
-            // app launched meanwhile was sent back to the home screen once it ended (3 times in 3)
-            if let Some(left) = HOME_ANIMATION.checked_sub(pressed.elapsed()) {
-                tokio::time::sleep(left).await;
-            }
-            return Ok((ictl_l10n::tr!("已按 home", "Pressed home").into(), false));
-        }
-        let s = self.screen(g).await?;
-        let (from, to) = ((s.width / 2.0, s.height - 2.0), (s.width / 2.0, s.height * 0.55));
-        self.hid_do_rotated(g, None, move |h| Box::pin(h.drag(from, to, 0.25))).await?;
-        if self.native_reached_home(g).await {
-            let text = ictl_l10n::tr!(
-                "已按 home(Home 键没反应,改为从屏幕底部上滑)",
-                "Pressed home (the key did nothing, swiped up from the bottom edge instead)"
-            );
-            return Ok((text.into(), false));
-        }
-        if let (_, Some(text)) = self.native_alert(g).await? {
-            return Ok((
-                ictl_l10n::trf!(
-                    "{},按 Home 没有生效,先点弹窗上的按钮",
-                    "{}, pressing Home had no effect; first tap a button on the alert",
-                    blocking(&text)
-                ),
-                true,
-            ));
-        }
-        let app = self.native_foreground(g).await.unwrap_or_default();
-        let text = ictl_l10n::trf!(
-            "已按 home,但前台还是 {app},先截图看看",
-            "Pressed home, but the foreground is still {app}; take a screenshot"
-        );
-        Ok((text, false))
+        run_native_home(watched, DaemonNativeHomeOps { daemon: self, g }).await
     }
 
     /// Whether the home screen comes to the front within [`HOME_SETTLE`]
@@ -443,7 +547,7 @@ impl Daemon {
                             prompt = paste_allow(&tree);
                             screen = Some(s);
                         }
-                        // `unstick_ax_while_pasting` restarts `axauditd` only for `DeviceError::AxUnanswered`;
+                        // `unstick_ax_while_pasting` restarts `axauditd` only for `AxUnanswered`/`AxEmpty`;
                         // protocol errors, disconnect, and tunnel timeouts keep polling until `deadline`.
                         Err(err) => {
                             let restarted = self.unstick_ax_while_pasting(g, &mut renewed, &err).await;
@@ -540,15 +644,15 @@ impl Daemon {
     /// remoteAXService stopped answering after a paste (Safari, iOS 27.2.1, the first paste after the phone sat idle
     /// for minutes: from Cmd-V on, not even the app in front is answered, so the prompt can't be found and the paste
     /// never goes in). axauditd is restarted once ([`Self::restart_stuck_ax`]) and only when `err` is
-    /// `DeviceError::AxUnanswered`, after which the prompt reads at once; its elements get new references, so the field
-    /// is then known as the focused one (`renewed`). Whether it was restarted now
+    /// `DeviceError::AxUnanswered` or `DeviceError::AxEmpty`, after which the prompt reads at once; its elements get
+    /// new references, so the field is then known as the focused one (`renewed`). Whether it was restarted now
     pub(super) async fn unstick_ax_while_pasting(
         &self,
         g: &mut Inner,
         renewed: &mut bool,
         err: &super::ax::AxRetryErr,
     ) -> bool {
-        let Some(why) = err.ax_unanswered() else {
+        let Some((kind, why)) = err.ax_stuck() else {
             return false;
         };
         tracing::debug!("reading the screen after pasting: {why}");
@@ -556,17 +660,17 @@ impl Daemon {
             return false;
         }
         let Some(device) = g.conn.device.clone() else { return false };
-        *renewed = Box::pin(self.restart_stuck_ax(g, &device, &why)).await;
+        *renewed = Box::pin(self.restart_stuck_ax(g, &device, kind, &why)).await;
         *renewed
     }
 }
 
-/// Filters frontmost-app lookup errors during [`Daemon::paste_prompt`]: surfaces `AxUnanswered`, tunnel/write
-/// timeouts, and tunnel-open failures to the paste loop, while ignoring protocol errors (e.g. "no frontmost app") and
-/// disconnects so polling continues as `Ok(None)`.
+/// Filters frontmost-app lookup errors during [`Daemon::paste_prompt`]: surfaces `AxUnanswered`/`AxEmpty`,
+/// tunnel/write timeouts, and tunnel-open failures to the paste loop, while ignoring protocol errors (e.g. "no
+/// frontmost app") and disconnects so polling continues as `Ok(None)`.
 pub(super) fn frontmost_retry_to_paste_err(err: super::ax::AxRetryErr) -> Option<super::ax::AxRetryErr> {
     match err {
-        super::ax::AxRetryErr::Op(DeviceError::AxUnanswered(_) | DeviceError::Timeout(_))
+        super::ax::AxRetryErr::Op(DeviceError::AxUnanswered(_) | DeviceError::AxEmpty(_) | DeviceError::Timeout(_))
         | super::ax::AxRetryErr::Tunnel(_) => Some(err),
         super::ax::AxRetryErr::NotConnected => {
             tracing::debug!("paste prompt: the app in front: phone not connected");

@@ -543,7 +543,7 @@ mod tests {
             managed: Managed {
                 socket: "/run/user/1000/iphone-control/instances/ipad/ctl.sock".into(),
                 data_dir: "/home/u/.local/share/iphone-control/instances/ipad".into(),
-                udid: "00008020-000925043499002E".into(),
+                udid: "00008020-00BB00BB00BB00BB".into(),
                 port: 8203,
                 id: "3f2a".into(),
             },
@@ -551,7 +551,7 @@ mod tests {
         };
         let text = render(&r).unwrap();
         assert_eq!(parse_registered("ipad", &text).unwrap(), r);
-        let without = text.replace("IPHONE_UDID=00008020-000925043499002E\n", "");
+        let without = text.replace("IPHONE_UDID=00008020-00BB00BB00BB00BB\n", "");
         assert!(parse_registered("ipad", &without).is_err());
         let relative = text.replace("ICTL_DATA_DIR=/home/u", "ICTL_DATA_DIR=home/u");
         assert!(parse_registered("ipad", &relative).is_err());
@@ -583,7 +583,7 @@ mod tests {
             managed: Managed {
                 socket: "/run/u/iphone-control/instances/ipad/ctl.sock".into(),
                 data_dir: "/home/u/.local/share/iphone-control/instances/ipad".into(),
-                udid: "00008020-000925043499002E".into(),
+                udid: "00008020-00BB00BB00BB00BB".into(),
                 port: 8203,
                 id: "3f2a".into(),
             },
@@ -660,7 +660,7 @@ mod tests {
         let sock = r.managed.socket.to_str().unwrap();
         assert!(run(&ipad, &[(env::UDID, "00008130-AAAA")], &[], &dir).unwrap_err().contains(env::UDID));
         run(&ipad, &[(env::UDID, "")], &[], &dir).unwrap();
-        run(&ipad, &[], &[(env::UDID, "00008020-000925043499002e")], &dir).unwrap();
+        run(&ipad, &[], &[(env::UDID, "00008020-00bb00bb00bb00bb")], &dir).unwrap();
         assert!(run(&ipad, &[], &[(env::SOCKET, "/tmp/other.sock")], &dir).unwrap_err().contains(env::SOCKET));
         run(&ipad, &[], &[(env::SOCKET, sock)], &dir).unwrap();
         let other = Invocation { socket: Some("/tmp/other.sock".into()), ..ipad.clone() };

@@ -67,20 +67,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ictl-hidmark-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(left_over(&dir).is_empty(), "no directory yet");
-        let p = mark(&dir, "00008130-0019295e012b803a").unwrap();
+        let p = mark(&dir, "00008130-00aa00aa00aa00aa").unwrap();
         assert!(p.is_file());
-        assert_eq!(p.file_name().and_then(|n| n.to_str()), Some("00008130-0019295E012B803A"));
+        assert_eq!(p.file_name().and_then(|n| n.to_str()), Some("00008130-00AA00AA00AA00AA"));
         assert!(mark(&dir, "../escape").is_none(), "not a UDID");
-        assert!(is_left(&dir, "00008130-0019295e012b803a"));
-        assert!(is_left(&dir, "00008130-0019295E012B803A"));
+        assert!(is_left(&dir, "00008130-00aa00aa00aa00aa"));
+        assert!(is_left(&dir, "00008130-00AA00AA00AA00AA"));
         // the next daemon finds it normalized to uppercase
-        assert_eq!(left_over(&dir), HashMap::from([("00008130-0019295E012B803A".to_owned(), 0)]));
-        clear(&dir, "00008130-0019295e012b803a");
+        assert_eq!(left_over(&dir), HashMap::from([("00008130-00AA00AA00AA00AA".to_owned(), 0)]));
+        clear(&dir, "00008130-00aa00aa00aa00aa");
         assert!(left_over(&dir).is_empty());
         // legacy lowercase marker left by an older daemon is still recognized and normalized
-        std::fs::write(dir.join("00008130-0019295e012b803a"), b"").unwrap();
-        assert!(is_left(&dir, "00008130-0019295e012b803a"));
-        assert_eq!(left_over(&dir), HashMap::from([("00008130-0019295E012B803A".to_owned(), 0)]));
+        std::fs::write(dir.join("00008130-00aa00aa00aa00aa"), b"").unwrap();
+        assert!(is_left(&dir, "00008130-00aa00aa00aa00aa"));
+        assert_eq!(left_over(&dir), HashMap::from([("00008130-00AA00AA00AA00AA".to_owned(), 0)]));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

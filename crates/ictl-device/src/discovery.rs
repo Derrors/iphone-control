@@ -1118,7 +1118,7 @@ mod tests {
         std::fs::write(dir.join("00008130-BBBB.plist"), vec![b' '; PAIRING_MAX as usize + 1]).unwrap();
         assert!(read_lockdown_file(&dir, "00008130-bbbb").unwrap_err().contains("bytes"));
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(valid_udid("00008130-0019295E012B803A") && valid_udid("0123456789abcdef0123456789abcdef01234567"));
+        assert!(valid_udid("00008130-00AA00AA00AA00AA") && valid_udid("0123456789abcdef0123456789abcdef01234567"));
     }
 
     #[test]

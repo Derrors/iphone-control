@@ -131,6 +131,9 @@ mod tests {
             async fn press_home(&mut self, round: u32) -> ScreenResult<()> {
                 Screen::press_home(self.0, round).await
             }
+            async fn key_space(&mut self) -> ScreenResult<bool> {
+                Screen::key_space(self.0).await
+            }
             async fn view(&mut self) -> ScreenResult<elements::View> {
                 Screen::view(self.0).await
             }

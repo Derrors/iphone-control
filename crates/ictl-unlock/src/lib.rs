@@ -4,6 +4,7 @@
 //! 1. 先读 `/wda/locked`，没锁直接返回；WDA 不可用也直接返回（交给后面的调用去报错）
 //! 2. 每轮固定：按 Home → 等 1.0s → 底部上滑 → 等 1.5s。不以「树里有键盘」判断：键盘收起时按键元素也常驻树中。
 //!    有 Touch ID 的机型上滑后是「触控 ID」提示，先点「使用密码」再等 1.5s 调出键盘。
+//!    有 Home 键的 iPhone（iOS 27 原生控制）锁屏有通知时上滑会拉出通知中心，第 2 轮起仍无键盘和密码栏时经 HID 键盘按空格再等 1.5s 调出。
 //!    数字键的位置排不成电话键盘（坐标换算错了）就当没有键盘，一位都不按
 //! 3. 读密码栏「共N位数，已输入M位」：总位数和配置不符一位都不输；有残留输入先用右下角删除键逐位删到 0
 //!    （iOS 27 上 Home 不会清空残留），删不掉就下一轮
@@ -69,6 +70,13 @@ pub trait Screen {
     async fn restore_waits(&mut self, to: Self::Waits) -> ScreenResult<()>;
     /// Home, to wake the screen. `round` counts the attempts: WDA alternates two ways of pressing it
     async fn press_home(&mut self, round: u32) -> ScreenResult<()>;
+    /// Space on a hardware keyboard. On a Home-button iPhone with notifications on the lock screen, the swipe up opens
+    /// Notification Center and the next Home press only closes it (iPhone SE 3, iOS 27.2.1); a keyboard key brings up the
+    /// keypad. Returns `true` when Space was sent, or `false` where there is no keyboard (WDA default) so the caller
+    /// skips the settle wait and follow-up element read
+    async fn key_space(&mut self) -> ScreenResult<bool> {
+        Ok(false)
+    }
     async fn view(&mut self) -> ScreenResult<elements::View>;
     async fn swipe(&mut self, from: (f64, f64), to: (f64, f64), ms: u64) -> ScreenResult<()>;
     async fn tap(&mut self, x: f64, y: f64, press_ms: u64) -> ScreenResult<()>;
@@ -219,6 +227,13 @@ async fn press<D: Screen>(wda: &mut D, at: (i64, i64), t: &Timing) -> Result<()>
     Ok(wda.tap(at.0 as f64, at.1 as f64, t.key_press_ms).await?)
 }
 
+async fn read_passcode_field<D: Screen>(wda: &mut D, els: &[elements::Element]) -> ScreenResult<Option<(u32, u32)>> {
+    match elements::passcode_field(els) {
+        Some(f) => Ok(Some(f)),
+        None => wda.passcode_field().await,
+    }
+}
+
 /// 用删除键把 `entered` 位残留删到 0；找不到删除键或某次没删掉返回 false（这轮作废，一位没输）
 async fn clear_residual<D: Screen>(wda: &mut D, delete: Option<(i64, i64)>, entered: u32, t: &Timing) -> Result<bool> {
     let Some(del) = delete else { return Ok(false) };
@@ -324,10 +339,33 @@ async fn unlock<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8]) -> Resu
             tokio::time::sleep(t.swipe_settle).await;
             els = wda.elements().await?;
         }
-        let field = match elements::passcode_field(&els) {
-            Some(f) => Some(f),
-            None => wda.passcode_field().await?,
-        };
+        // 有 Home 键的 iPhone（iOS 27 原生控制）：锁屏上有通知时，上滑拉出的是通知中心（「按下主屏幕按钮以解锁」），
+        // 下一轮的 Home 只把它收起、上滑又拉出来，轮轮都没有键盘和密码栏；硬件键盘按一下空格可以调出（iPhone SE 3、
+        // iOS 27.2.1 实测）。锁屏干净时第 2 轮的 Home 本身就调出键盘，所以第 1 轮不按，免得多等（实测每次多约 3.5 秒）。
+        // 密码栏已经在屏幕上时也不按（避免向已有密码栏送入按键），只在既没键盘也没密码栏时按空格
+        let mut field = read_passcode_field(wda, &els).await?;
+        if round > 0 && elements::keypad(&els).is_none() && field.is_none() {
+            match wda.key_space().await {
+                Ok(true) => {
+                    tracing::debug!("unlock round {round}: no keypad or passcode field, pressed keyboard Space");
+                    tokio::time::sleep(t.swipe_settle).await;
+                    els = wda.elements().await?;
+                    field = read_passcode_field(wda, &els).await?;
+                }
+                Ok(false) => {}
+                Err(e @ ScreenError::Step(_)) => {
+                    tracing::info!(
+                        "{}",
+                        ictl_l10n::log_trf!(
+                            "按空格调出锁屏密码键盘失败，重来一轮：{e}",
+                            "Pressing Space to open the passcode keypad failed, trying another round: {e}"
+                        )
+                    );
+                    continue;
+                }
+                Err(other) => return Err(other.into()),
+            }
+        }
         let (Some(pad), Some((total, entered))) = (elements::keypad(&els), field) else {
             tracing::debug!(
                 "unlock round {round}: keypad {}, passcode field {field:?} among {} elements",

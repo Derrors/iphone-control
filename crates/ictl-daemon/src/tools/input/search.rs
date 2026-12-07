@@ -93,18 +93,20 @@ impl Daemon {
         down: bool,
         x: Option<f64>,
     ) -> crate::error::Result<Tree> {
-        self.search_scroll_with(g, down, x, true).await
+        Ok(self.search_scroll_with(g, down, x, true).await?.0)
     }
 
     /// Like [`Self::search_scroll`], optionally skipping SpringBoard overlay walks on intermediate viewports when
-    /// `overlays` is false. Under native control, an overlay-free tree is not stored in `g.cache.elements`.
+    /// `overlays` is false. Under native control, an overlay-free tree is not stored in `g.cache.elements`, and its
+    /// underlying [`ictl_device::ax::AxScreen`] is returned so the caller can attach overlays via `with_overlays_or`
+    /// once scrolling ends.
     pub(in crate::tools) async fn search_scroll_with(
         &self,
         g: &mut Inner,
         down: bool,
         x: Option<f64>,
         overlays: bool,
-    ) -> crate::error::Result<Tree> {
+    ) -> crate::error::Result<(Tree, Option<ictl_device::ax::AxScreen>)> {
         let screen = self.screen(g).await.map_err(Error::preflight)?;
         let (mut from, mut to) = search_stroke(screen.width, screen.height, down);
         if let Some(x) = x {
@@ -112,31 +114,32 @@ impl Daemon {
         }
         Box::pin(self.swipe(g, Stroke { from, to, seconds: SEARCH_SWIPE_SECONDS, hold: 0.0 }, None, false)).await?;
         // the read that saw the list stop is the screen now: not read again (about 0.3 s a swipe, 8 to 15 a search)
-        if let Some(tree) = self.swiped_with(g, overlays).await {
+        if let Some((tree, snap)) = self.swiped_with(g, overlays).await {
             if overlays || !matches!(self.route(g), Route::Native) {
                 g.cache.elements = Some((Instant::now(), tree.clone()));
             } else {
                 g.cache.elements = None;
             }
             g.cache.seen.saw_tree(&tree);
-            return Ok(tree);
+            return Ok((tree, snap));
         }
-        if overlays { self.tree(g, Duration::ZERO).await } else { self.tree_without_overlays(g).await }
+        if overlays { Ok((self.tree(g, Duration::ZERO).await?, None)) } else { self.tree_without_overlays(g).await }
     }
 
     /// The tree read as the last swipe's list stopped, if still fresh ([`SWIPED_TREE_FRESH`]) and confirmed still by
     /// two reads (a screen with few elements isn't); taken. Under native control that read was of the app alone: what
-    /// SpringBoard shows over it (an alert) is read now when `overlays` is true.
-    async fn swiped_with(&self, g: &mut Inner, overlays: bool) -> Option<Tree> {
+    /// SpringBoard shows over it (an alert) is read now when `overlays` is true, or the raw `AxScreen` is returned
+    /// alongside the tree when `overlays` is false.
+    async fn swiped_with(&self, g: &mut Inner, overlays: bool) -> Option<(Tree, Option<ictl_device::ax::AxScreen>)> {
         let usable = |at: &Instant, still: bool| still && at.elapsed() < SWIPED_TREE_FRESH;
         if let Some(s) = g.cache.swiped_tree.take().filter(|s| usable(&s.at, s.still)) {
-            return Some(s.read);
+            return Some((s.read, None));
         }
         let s = g.cache.swiped_snap.take().filter(|s| usable(&s.at, s.still))?;
         if overlays {
-            Box::pin(self.with_overlays(g, s.read)).await.ok()
+            Box::pin(self.with_overlays(g, s.read)).await.ok().map(|t| (t, None))
         } else {
-            Box::pin(self.snapshot_tree(g, &s.read)).await.ok()
+            Box::pin(self.snapshot_tree(g, &s.read)).await.ok().map(|t| (t, Some(s.read)))
         }
     }
 

@@ -1,6 +1,6 @@
 # 项目整体 Review 与优化改造方案（2026-12）
 
-> **现状（2026-12-06）**：**进行中**。这一轮由两个 Claude 会话分工做，计划原先只存在于会话上下文里，上下文一压缩就会丢，所以落到这里。
+> **现状（2026-12-07）**：**进行中**。这一轮由两个 Claude 会话分工做，计划原先只存在于会话上下文里，上下文一压缩就会丢，所以落到这里。
 >
 > 架构以 [architecture.md](../architecture.md) 为准，具体问题和修法以 [regression-cases.md](regression-cases.md) 为准，这份文件只管「这一轮要做什么、做到哪了、还剩什么」。上一轮见 [review-and-refactor-plan-2026-11.md](review-and-refactor-plan-2026-11.md)。
 
@@ -50,15 +50,23 @@ review 会话在独立 worktree 里工作，不碰开发会话的工作树和两
 | **C3** | HTTP 会话重建后保住设备切换守卫（principal 指纹 + 会话守卫头） | #288 | 已合 |
 | **D-a2a** | 并发、附着身份（`Gate::generation`）、退避、持久化加固 | #290 | 已合 |
 | **D-a2b** | 跨 crate 去重：流 opener、PNG 头校验、setup 就绪判定、HEVC AP 遍历 | #292 | 已合 |
-| **D-a3** | 任务令牌、cookie（v3 带时间戳）、CSRF、HTTP MCP 会话上限、取消记账 | #296 | review 中 |
-| **D-c1** | 性能：MJPEG relay 下沉、跳过 HEVC 环内滤波、passthrough 退避、stale-ack 冲刷 | #294 | review 中（3 项已改好，还差一处测试） |
-| **E1** | *待补* | — | 未开始 |
-| **E2** | *待补*；**要先和用户对齐威胁模型才能开工** | — | 未开始 |
+| **D-a3** | 任务令牌、cookie（v3 带时间戳）、CSRF、HTTP MCP 会话上限、取消记账 | #296 | 已合 |
+| **D-c1** | 性能：MJPEG relay 下沉、跳过 HEVC 环内滤波、passthrough 退避、stale-ack 冲刷 | #294 | 已合 |
+| **D-b1** | 测试隔离与时序：`Config::for_test`、TLS 重载改可注入时钟、临时目录自动清理、`CheckState` 异步写盘且锁跟着写 | #303 | 已合 |
+| — | idevice → v0.1.68-6，修 CoreDeviceProxy 隧道卡死（回归用例 324） | #304 | 已合 |
+| **E1-a** | `Persisted` 退出线协议：快照只带外部真正读取的字段，`state.json` 格式不变 | #305 | 已合 |
+| **E1-b** | 数据、设置、运行目录的解析收敛成可注入环境的纯函数，现有位置不变，只有空的 `HOME` 改按未设置处理 | #306 | 已合 |
+| — | 无障碍超时的结构化诊断；写卡住时重建隧道，不再误重启手机上的无障碍服务（回归用例 326） | #307 | 已合 |
+| — | E1 之后的清理：没人用的包装函数、收紧可见性、文档与 CHANGELOG 补齐 | #308 | 已合 |
+| — | `FileLock` 释放时显式解锁，所有文件锁统一由它持有，删掉各处等锁的重试（回归用例 327） | #309 | 已合 |
+| — | 按 Home、启动 App 后无障碍服务卡死（回归用例 328） | #312 | 已合 |
+| — | SpringBoard 重启后读不到系统弹窗，输入误报成功（回归用例 329） | #313 | 已合 |
+| **E2** | 范围要先和用户对齐才能开工 | — | 等用户确认 |
 | — | CI 稳定性：smoke teardown 不再在 PASS 之后崩、ax wedge 去时序依赖 | #295 | 已合 |
 
-> E1/E2 两格留空是有意的：这两项的准确范围在开发会话的上下文里，本文件作者没有可靠记录，不凭印象填。补的时候连动机和「为什么排最后」一起写。
+E1 排在最后，是因为它改 crate 边界和协议快照，横跨 6 个以上的 crate，放在前面会和 A–D 批大面积冲突。原计划里还有 E1-c：从 `ictl-protocol` 拆出一个只放值类型的 crate。2026-12-07 评审后决定不做，理由见 [decisions.md](../decisions.md) 的 D22。
 
-另外两个自维护仓库这一轮各合了两个 PR 并打了 tag：jktcp `v0.1.8-2`、idevice `v0.1.68-5`。两个仓库都补了 CI，并且用「故意制造 fmt / clippy / 测试各一处违例，确认新 CI 真的会红」的方式验收过——一个永远绿的 workflow 等于没加。
+另外两个自维护仓库这一轮各合了两个 PR 并打了 tag：jktcp `v0.1.8-2`、idevice `v0.1.68-5`；之后 idevice 又合了 #10（打了 `v0.1.68-6`）和 #11（只动文档示例和 CI，没打 tag）。两个仓库都补了 CI，并且用「故意制造 fmt / clippy / 测试各一处违例，确认新 CI 真的会红」的方式验收过——一个永远绿的 workflow 等于没加。
 
 ## 四、评审方法：变异测试
 
@@ -81,7 +89,11 @@ review 会话在独立 worktree 里工作，不碰开发会话的工作树和两
 
 ## 五、真机回归清单（要用户配合）
 
-主机上接着 iPhone（iOS 27，原生控制）和 iPad（iPadOS 26.7.3，WDA/MJPEG），但这一轮 review 会话**只在 iPhone 上冒烟过**，没有切到 iPad：iPad 上启动 WDA 可能要用户手输密码。下面这些项都还没在真机上验过。
+主机上接着 iPhone（iOS 27，原生控制）和 iPad（iPadOS 26.7.3，WDA/MJPEG），但这一轮 review 会话**只测了 iPhone**，没有切到 iPad：iPad 上启动 WDA 可能要用户手输密码。
+
+iPhone（iPhone16,2，iOS 27.2.1，USB）在 `f46f48a` 上的结果：`run.py` 170 次、`scenarios.py --lock --url` 77 项全部通过。耗时和 `173306a` 基本持平，输入文字的中位数从 3.44 秒变成 3.69 秒。「点标签后立刻按 Home」40 轮没有卡住，#312 之前 40 轮卡 11 轮；「不点标签直接按 Home」40 轮里有 1 轮花了 8.86 秒（见第六节）。
+
+下面这些项都还没在真机上验过。
 
 | # | 项目 | 要验什么 |
 |---|---|---|
@@ -91,24 +103,18 @@ review 会话在独立 worktree 里工作，不碰开发会话的工作树和两
 | 4 | C2 画面（#287） | 在 iPad（WDA/MJPEG 路径）上比对改前后的观感延迟和 ffmpeg CPU，对应 D21 的重新评估条件 |
 | 5 | C1 多页面（#287） | 局域网上开两个浏览器标签，把一个短暂切到后台，确认恢复是即时的（本机复现不出慢路径，所以这项存在） |
 | 6 | jktcp `v0.1.8-2` | 抓包 + 两台设备回归 |
-| 7 | idevice `v0.1.68-5` | 两台设备回归（本机只冒烟过 iPhone/iOS 27 原生路径） |
-| 8 | D-c1 性能（#294，合并后） | iPad 上比对 MJPEG relay 下沉前后的观感延迟与 ffmpeg CPU |
-| 9 | D-c1 settle（#294，合并后） | `-skip_loop_filter all` 改变了解码像素值，而缩略图喂给 `VISUAL_STILL`/`LOCAL_MOTION` 阈值；单测只校验了 argv 顺序，**settle 还能否正常收敛必须真机验** |
-| 10 | D-c1 冻结修复（#294，合并后） | 静止画面下丢掉最后一个 ack，画面不应冻结在倒数第二帧 |
-
-第 8–10 项以 #294 合并为前提。
+| 7 | idevice `v0.1.68-6` | 两台设备回归（本机只冒烟过 iPhone/iOS 27 原生路径） |
+| 8 | D-c1 性能（#294） | iPad 上比对 MJPEG relay 下沉前后的观感延迟与 ffmpeg CPU |
+| 9 | D-c1 settle（#294） | `-skip_loop_filter all` 改变了解码像素值，而缩略图喂给 `VISUAL_STILL`/`LOCAL_MOTION` 阈值；单测只校验了 argv 顺序，**settle 还能否正常收敛必须真机验** |
+| 10 | D-c1 冻结修复（#294） | 静止画面下丢掉最后一个 ack，画面不应冻结在倒数第二帧 |
 
 本机能自测、不用找用户的：弱网模式和画面码率（取令牌后直接数字节速率，两个顺序各跑一次排除首帧关键帧突发）。注意 `src=device`（手机硬件 HEVC 直通）和它背后的码率协商**只有 iOS 27+ 走得到**，iPad 走 WDA。
 
 ## 六、已知遗留项
 
-| 项 | 说明 |
-|---|---|
-| `tls::tests::a_certificate_another_viewer_made_is_taken_without_a_restart` | CI 三个已知 flake 里**唯一还没修的**。依赖 `sleep(RELOAD_EVERY + 100ms)` 和「not tried again within a second」，空载单跑 3/3 过，全量并行下偶发 |
-| `supervise/session.rs` 的 `CheckState::save` | 仍是同步写盘（`settle` 里两处 + 一个同步的 `try_lead`）。24 小时一次，影响小；可以加 `CheckState::save_async` |
-| idevice 上游的 23 个 doctest | 编译不过，未处理 |
-| `ictl-video` 的 `serve` 循环零测试覆盖 | `Encoders` 依赖真 ffmpeg，那个 150 行的 select 循环整体没有单测。D-c1 的冻结修复正落在里面，所以这条是真技术债，不只是「测试少」 |
-| `watch.rs` 的 `short_temp_dir` 调用点不清理 | 每跑一轮测试在 `/tmp` 漏一个目录。改动前就漏，不是回归；彻底的做法是让它返回 `Drop` 时删除的 guard |
+**按 Home 偶发一次 8.86 秒，原因不明**。2026-12-07 在 `f46f48a` 上「打开时钟、不点标签、直接按 Home」40 轮里出现 1 次，按键最终返回，没有重启 `axauditd`，info 日志里没有记录。随后开着调试日志把同一组重跑 200 轮，没有复现（最慢 1.69 秒）。用户决定先不查，再次出现时打开 `ICTL_LOG` 的 debug 级别取证。
+
+除了这一条、上面没做完的批次和真机清单，目前没有别的遗留项。原先记在这里的几条分别由 #303（测试时序、`CheckState` 写盘、`serve` 循环的测试、临时目录清理）和 idevice #11（23 个编译不过的 doctest，CI 现在会跑）解决。
 
 ## 七、环境与流程约束
 
@@ -120,4 +126,4 @@ review 会话在独立 worktree 里工作，不碰开发会话的工作树和两
 - 看日志**别对整行 `grep error`**：URL 和设备名里都有 owner 名 `derrors`。判 CI 任务用 `gh pr checks N --json name,bucket`。
 - `git fetch origin pull/N/head:refs/pr/N` **不加 `+` 时，非快进更新会被静默拒绝**。对端 force-push 后必须用 `+refs/pull/N/head:refs/pr/N`，并和 `gh pr view N --json headRefOid` 对一遍，否则会评审到旧 head。
 - 两个 fork 的 PR 要带 `-R Derrors/idevice` / `-R Derrors/jktcp`，否则 `gh` 会去上游仓库解析编号。
-- 本机不装发布版，用 `ictl-deploy.sh` 部署 `origin/main`，每次合并后都跑。手机锁着时重启守护进程建不起隧道：先预编译、再经 MCP 按 Home 解锁、再部署。部署后 axauditd 可能一时不应答：2026-12-06 见过一次，重启守护进程 3 分 20 秒后才自己恢复，原因没查明。部署脚本只等 180 秒，报失败时过几分钟用 `iphone-control status` 复查。
+- 本机不装发布版，用 `ictl-deploy.sh` 部署 `origin/main`，每次合并后都跑。手机锁着时重启守护进程建不起隧道：先预编译、再经 MCP 按 Home 解锁、再部署。

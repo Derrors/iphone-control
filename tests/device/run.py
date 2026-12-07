@@ -165,6 +165,9 @@ async def default_steps(r: Runner, d: dev.Device):
     await r.step("iphone_swipe", {"from_x": cx, "from_y": round(d.h * 0.43), "to_x": cx, "to_y": round(d.h * 0.75)})
     word = d.name(dev.SETTINGS) if dev.SETTINGS in d.apps else "设置"
     await r.step("iphone_type_text", {"text": word}, lacks=[dev.NO_KEYBOARD])
+    field = await r.step("iphone_list_elements", {"filter": "SearchField"})
+    if dev.spotlight_queries(field) != [word]:
+        r.fail("iphone_list_elements", f"Spotlight search field doesn't hold {word!r}: {dev.spotlight_queries(field)!r}")
     await r.step("iphone_wait_for", {"text": word, "timeout": 5}, has=[dev.APPEARED])
     await r.step("iphone_screenshot", image=[d.w, d.h])
     await r.step("iphone_press_button", {"button": "home"})

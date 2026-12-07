@@ -100,6 +100,20 @@ impl LogStream {
 /// 连接标签，出现在设备日志里
 pub const LABEL: &str = "iphone-control";
 
+/// Why `remoteAXService` looks stuck and may warrant restarting `axauditd` on the phone.
+///
+/// Distinguished by type so the daemon can apply different cooldown rules without string matching:
+/// - [`Self::Unanswered`]: `remoteAXService` timed out without replying; once a subsequent AX call succeeds, a
+///   fresh timeout may restart `axauditd` again without waiting out the 60 s cooldown.
+/// - [`Self::EmptyTree`]: `remoteAXService` replied with an empty element tree (`nothing_read`); because iOS's
+///   "every app reads empty while SpringBoard/frontmost_app still succeed" failure mode keeps producing successful
+///   reads between empty trees, empty-tree restarts always obey the full 60 s cooldown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AxStuckKind {
+    Unanswered,
+    EmptyTree,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DeviceError {
     #[error("{}", ictl_l10n::tr!("设备未连接", "Device not connected"))]
@@ -133,6 +147,10 @@ pub enum DeviceError {
     /// 手机上的 axauditd 卡住时就是这样，重连、重建隧道都没用，要结束它（[`Tunnel::restart_ax_daemon`]）
     #[error("{}", ictl_l10n::trf!("超时：{0}", "Timed out: {0}", .0))]
     AxUnanswered(ictl_l10n::Text),
+    /// 无障碍服务有应答但始终读不到前台 App 的任何界面元素（空树），对外文案与 [`Self::Timeout`] 保持一致。
+    /// 与 [`Self::AxUnanswered`] 用独立变体区分，避免中间成功的 `frontmost_app` / SpringBoard 读树冲掉空树 60 秒重启冷却
+    #[error("{}", ictl_l10n::trf!("超时：{0}", "Timed out: {0}", .0))]
+    AxEmpty(ictl_l10n::Text),
     /// 调用方给的参数不合法（例如 HID 不能输入的字符）。与连接无关，不需要重建会话
     #[error("{0}")]
     InvalidInput(ictl_l10n::Text),
@@ -143,6 +161,18 @@ pub enum DeviceError {
     /// 手机日志里 amfid 报 `The identity used to sign the executable is no longer valid`
     #[error("{}", ictl_l10n::trf!("手机拒绝启动（{0}）", "The phone refused to launch it ({0})", .0))]
     LaunchRefused(String),
+}
+
+impl DeviceError {
+    /// Returns the typed stuck kind and diagnostic reason when this error indicates `axauditd` is stuck
+    /// ([`Self::AxUnanswered`] or [`Self::AxEmpty`]), or `None` for tunnel timeouts and other errors.
+    pub fn ax_stuck(&self) -> Option<(AxStuckKind, &ictl_l10n::Text)> {
+        match self {
+            Self::AxUnanswered(why) => Some((AxStuckKind::Unanswered, why)),
+            Self::AxEmpty(why) => Some((AxStuckKind::EmptyTree, why)),
+            _ => None,
+        }
+    }
 }
 
 /// usbmuxd、lockdown 这类一问一答的查询的时限。idevice 读应答没有超时，对方接了连接不应答会一直等
@@ -635,9 +665,7 @@ impl Device {
                 handshake,
                 hid: None,
                 ax: None,
-                ax_empty_pid: None,
-                springboard: None,
-                springboard_app: None,
+                ax_cache: ax::SpringBoardCache::default(),
                 screenshots: None,
                 app_service: None,
                 pasteboard: pasteboard::PasteboardPool::default(),
@@ -806,12 +834,8 @@ pub struct Tunnel {
     hid: Option<HidSession>,
     /// remoteAXService（[`ax`]），用时才开
     ax: Option<ax::AxSession>,
-    /// 本次无障碍会话里已确认树为空（只有应用根节点、非 SpringBoard）的 App 进程号与记录时间，避免游戏等界面每次读树都重连会话
-    ax_empty_pid: Option<(std::time::Instant, i64)>,
-    /// SpringBoard 的进程号和查到的时间（[`ax`] 读盖在 App 上的弹窗用）；SpringBoard 重启过就换了，过一会儿或读不出来时重查
-    springboard: Option<(std::time::Instant, i64)>,
-    /// SpringBoard 的应用元素，每个无障碍会话问一次（每次读界面省一个请求）
-    springboard_app: Option<ictl_ax::ObjectRef>,
+    /// 本隧道上的 SpringBoard 进程号、应用元素及空树抑制缓存（[`ax::SpringBoardCache`]）
+    ax_cache: ax::SpringBoardCache,
     /// 截屏服务的连接，留着复用（[`Tunnel::screenshot_png`]）；每次调用前 `take()` 保证取消安全
     screenshots: Option<kept::Held<ScreenCaptureServiceClient<Box<dyn idevice::ReadWrite>>>>,
     /// AppService 的复用连接（[`Tunnel::processes`]、[`Tunnel::launch_foreground`]、[`Tunnel::signal`]）；
@@ -1169,9 +1193,10 @@ impl Tunnel {
         .await
     }
 
-    /// 手机上正在运行的进程：（进程号，可执行文件路径）。复用 `AppServiceClient` 长连接（断线自动重连一次）
+    /// 手机上正在运行的进程：（进程号，可执行文件路径）。复用 `AppServiceClient` 长连接（断线自动重连一次），
+    /// 顺带刷新缓存的 SpringBoard 进程号
     pub async fn processes(&mut self) -> Result<Vec<(u64, String)>> {
-        limit(ictl_l10n::text!("列出进程", "list processes"), Duration::from_secs(20), async {
+        let out = limit(ictl_l10n::text!("列出进程", "list processes"), Duration::from_secs(20), async {
             if let Some(mut h) = self.app_service.take().filter(kept::Held::fresh) {
                 match h.client.list_processes().await {
                     Ok(procs) => {
@@ -1179,7 +1204,7 @@ impl Tunnel {
                         return Ok(procs
                             .into_iter()
                             .map(|p| (u64::from(p.pid), p.executable_url.map(|u| u.relative).unwrap_or_default()))
-                            .collect());
+                            .collect::<Vec<_>>());
                     }
                     Err(e) => {
                         tracing::debug!("appservice list_processes on kept connection failed, reconnecting: {e}");
@@ -1192,9 +1217,11 @@ impl Tunnel {
             Ok(procs
                 .into_iter()
                 .map(|p| (u64::from(p.pid), p.executable_url.map(|u| u.relative).unwrap_or_default()))
-                .collect())
+                .collect::<Vec<_>>())
         })
-        .await
+        .await?;
+        self.ax_cache.observe_processes(&out, std::time::Instant::now());
+        Ok(out)
     }
 
     /// 关掉隧道：先停 HID 的屏幕媒体流与无障碍会话，再在时限内关闭隧道适配器（超时直接丢弃句柄，

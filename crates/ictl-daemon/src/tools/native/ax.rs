@@ -28,11 +28,12 @@ pub(super) enum AxRetryErr {
 }
 
 impl AxRetryErr {
-    /// Returns the diagnostic reason when `remoteAXService` itself went unanswered (the only failure that may restart
-    /// `axauditd`), or `None` for tunnel timeouts, tunnel open errors, disconnect, and protocol/I/O failures.
-    pub(super) fn ax_unanswered(&self) -> Option<String> {
+    /// Returns the typed stuck kind and diagnostic reason when `remoteAXService` itself appears stuck (the only
+    /// failures that may restart `axauditd`), or `None` for tunnel timeouts, tunnel open errors, disconnect, and
+    /// protocol/I/O failures.
+    pub(super) fn ax_stuck(&self) -> Option<(ictl_device::AxStuckKind, String)> {
         match self {
-            Self::Op(ictl_device::DeviceError::AxUnanswered(why)) => Some(why.to_string()),
+            Self::Op(e) => e.ax_stuck().map(|(kind, why)| (kind, why.to_string())),
             _ => None,
         }
     }
@@ -52,13 +53,21 @@ pub(super) trait AxRetryOps<Out> {
     fn attempt(
         &mut self,
     ) -> impl std::future::Future<Output = std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError>>;
+    fn record_ax_success(&mut self);
     fn drop_tunnel(&mut self) -> impl std::future::Future<Output = ()>;
-    fn restart_stuck_ax(&mut self, why: &str) -> impl std::future::Future<Output = bool>;
+    fn restart_stuck_ax(
+        &mut self,
+        kind: ictl_device::AxStuckKind,
+        why: &str,
+    ) -> impl std::future::Future<Output = bool>;
 }
 
 /// Core retry state machine shared by [`Daemon::with_ax_retry`] and unit tests:
+/// - Successful calls invoke [`AxRetryOps::record_ax_success`] so [`crate::core::AxRestartCooldown`] knows `axauditd`
+///   answered since the previous restart.
 /// - Tunnel/write timeouts (`tunnel_timed_out`) drop and rebuild the tunnel once without restarting `axauditd`.
-/// - Service-unanswered errors (`DeviceError::AxUnanswered`) restart `axauditd` once when `restart_stuck` is true.
+/// - Stuck service errors (`DeviceError::AxUnanswered` / `DeviceError::AxEmpty`) restart `axauditd` once when
+///   `restart_stuck` is true, passing the typed [`ictl_device::AxStuckKind`] for cooldown policy.
 /// - All other errors return immediately without dropping the tunnel or restarting `axauditd`.
 pub(super) async fn run_ax_retry<Out, Ops: AxRetryOps<Out>>(
     restart_stuck: bool,
@@ -76,15 +85,22 @@ pub(super) async fn run_ax_retry<Out, Ops: AxRetryOps<Out>>(
                 continue;
             }
         }
-        if let Err(ictl_device::DeviceError::AxUnanswered(e)) = &r
+        if let Err(e) = &r
+            && let Some((kind, why)) = e.ax_stuck()
             && restart_stuck
             && !restarted
-            && ops.restart_stuck_ax(&e.to_string()).await
+            && ops.restart_stuck_ax(kind, &why.to_string()).await
         {
             restarted = true;
             continue;
         }
-        return r.map_err(AxRetryErr::Op);
+        return match r {
+            Ok(out) => {
+                ops.record_ax_success();
+                Ok(out)
+            }
+            Err(e) => Err(AxRetryErr::Op(e)),
+        };
     }
 }
 
@@ -118,12 +134,16 @@ impl<C: AxCall> AxRetryOps<C::Out> for DaemonAxRetryOps<'_, C> {
         Ok(r)
     }
 
+    fn record_ax_success(&mut self) {
+        self.g.dev.ax_restart.record_success();
+    }
+
     async fn drop_tunnel(&mut self) {
         self.daemon.drop_tunnel(self.g).await;
     }
 
-    async fn restart_stuck_ax(&mut self, why: &str) -> bool {
-        Box::pin(self.daemon.restart_stuck_ax(self.g, &self.device, why)).await
+    async fn restart_stuck_ax(&mut self, kind: ictl_device::AxStuckKind, why: &str) -> bool {
+        Box::pin(self.daemon.restart_stuck_ax(self.g, &self.device, kind, why)).await
     }
 }
 
@@ -160,7 +180,7 @@ impl AxCall for AxFrontmostPidCall {
 impl Daemon {
     /// Runs one remoteAXService call on the device tunnel with unified recovery: closes the AX session on any
     /// error, drops and rebuilds the tunnel once on a tunnel-level timeout, and restarts `axauditd` once (when
-    /// `restart_stuck` is true) on [`ictl_device::DeviceError::AxUnanswered`].
+    /// `restart_stuck` is true) on [`ictl_device::DeviceError::AxUnanswered`] or [`ictl_device::DeviceError::AxEmpty`].
     async fn with_ax_retry<C: AxCall>(
         &self,
         g: &mut Inner,
@@ -197,7 +217,7 @@ impl Daemon {
     }
 
     /// One read of the screen as the phone gives it ([`Self::ax_read_with`] before it becomes a tree)
-    pub(super) async fn ax_snapshot(
+    pub(in crate::tools) async fn ax_snapshot(
         &self,
         g: &mut Inner,
         wait: Duration,
@@ -252,18 +272,24 @@ impl Daemon {
         self.with_ax_retry(g, true, AxAlertCall(wait)).await.map_err(AxRetryErr::into_read_error)
     }
 
-    /// remoteAXService didn't answer: unless that was already tried within [`AX_RESTART_EVERY`], end axauditd on the
-    /// phone ([`ictl_device::Tunnel::restart_ax_daemon`]). Whether it was ended, so the read is worth repeating
-    pub(crate) async fn restart_stuck_ax(&self, g: &mut Inner, device: &ictl_device::Device, why: &str) -> bool {
+    /// remoteAXService didn't answer or returned an empty tree: unless blocked by [`crate::core::AxRestartCooldown`]
+    /// (`AX_RESTART_EVERY`), end axauditd on the phone ([`ictl_device::Tunnel::restart_ax_daemon`]). Whether it was
+    /// ended, so the read is worth repeating
+    pub(crate) async fn restart_stuck_ax(
+        &self,
+        g: &mut Inner,
+        device: &ictl_device::Device,
+        kind: ictl_device::AxStuckKind,
+        why: &str,
+    ) -> bool {
         // a background check (the page's alert and status polls) doesn't restart it: it may be dropped halfway for an
         // action, and the next action finds out for itself
         if crate::core::in_background() {
             return false;
         }
-        if g.dev.ax_restarted.is_some_and(|t| t.elapsed() < AX_RESTART_EVERY) {
+        if !g.dev.ax_restart.try_restart(kind, Instant::now(), AX_RESTART_EVERY) {
             return false;
         }
-        g.dev.ax_restarted = Some(Instant::now());
         let Ok(t) = self.ensure_tunnel(g, device).await else { return false };
         match t.restart_ax_daemon().await {
             Ok(n) if n > 0 => {
@@ -625,39 +651,25 @@ impl Daemon {
         mut s: ictl_device::ax::AxScreen,
     ) -> crate::error::Result<Tree> {
         if let Some(t) = g.session.tunnel.as_mut() {
-            let (overlays, overlays_cutoff) = t.ax_overlays_report(s.app_pid).await;
-            s.overlays = overlays;
-            s.overlays_complete = overlays_cutoff.is_none();
-            s.overlays_cutoff = overlays_cutoff;
+            let overlays = t.ax_overlays_report(s.app_pid).await;
+            s.apply_overlays(overlays);
+            if s.springboard_front {
+                g.cache.sparse_pid = None;
+            }
         }
         self.snapshot_tree(g, &s).await
     }
 
-    /// Like [`Self::with_overlays`], reusing the already-rendered `prev` tree when SpringBoard has no overlays and
-    /// wasn't cut off (avoids a duplicate `ax_render` + `Tree::of` pass on the common overlay-free settle).
-    async fn with_overlays_or(
+    /// Like [`Self::with_overlays`], reusing the already-rendered `prev` tree when SpringBoard has no overlays,
+    /// `springboard_front` did not change (e.g. after a respring refreshed SpringBoard's PID), and overlays weren't
+    /// cut off (avoids a duplicate `ax_render` + `Tree::of` pass on the common overlay-free settle).
+    pub(in crate::tools) async fn with_overlays_or(
         &self,
         g: &mut Inner,
-        mut s: ictl_device::ax::AxScreen,
-        mut prev: Tree,
+        s: ictl_device::ax::AxScreen,
+        prev: Tree,
     ) -> crate::error::Result<Tree> {
-        if let Some(t) = g.session.tunnel.as_mut() {
-            let (overlays, overlays_cutoff) = t.ax_overlays_report(s.app_pid).await;
-            let has_overlay = overlays.iter().any(|e| e.traits & ictl_ax::tree::trait_bit::STATUS_BAR == 0);
-            if !has_overlay {
-                if overlays_cutoff.is_some() {
-                    s.overlays_complete = false;
-                    s.overlays_cutoff = overlays_cutoff;
-                    apply_ax_completeness(&mut prev, &s);
-                }
-                return Ok(prev);
-            }
-            s.overlays = overlays;
-            s.overlays_complete = overlays_cutoff.is_none();
-            s.overlays_cutoff = overlays_cutoff;
-            return self.snapshot_tree(g, &s).await;
-        }
-        Ok(prev)
+        run_with_overlays_or(s, prev, DaemonOverlaysOrOps { daemon: self, g }).await
     }
 
     /// The frontmost app's elements alone, as a read and as a tree
@@ -786,6 +798,59 @@ impl Daemon {
     }
 }
 
+pub(super) trait OverlaysOrOps {
+    fn fetch_overlays(
+        &mut self,
+        app_pid: i64,
+    ) -> impl std::future::Future<Output = Option<ictl_device::ax::AxOverlays>>;
+    fn clear_sparse_pid(&mut self);
+    fn render_tree(
+        &mut self,
+        s: &ictl_device::ax::AxScreen,
+    ) -> impl std::future::Future<Output = crate::error::Result<Tree>>;
+}
+
+struct DaemonOverlaysOrOps<'a> {
+    daemon: &'a Daemon,
+    g: &'a mut Inner,
+}
+
+impl OverlaysOrOps for DaemonOverlaysOrOps<'_> {
+    async fn fetch_overlays(&mut self, app_pid: i64) -> Option<ictl_device::ax::AxOverlays> {
+        Some(self.g.session.tunnel.as_mut()?.ax_overlays_report(app_pid).await)
+    }
+
+    fn clear_sparse_pid(&mut self) {
+        self.g.cache.sparse_pid = None;
+    }
+
+    async fn render_tree(&mut self, s: &ictl_device::ax::AxScreen) -> crate::error::Result<Tree> {
+        self.daemon.snapshot_tree(self.g, s).await
+    }
+}
+
+pub(super) async fn run_with_overlays_or<Ops: OverlaysOrOps>(
+    mut s: ictl_device::ax::AxScreen,
+    mut prev: Tree,
+    mut ops: Ops,
+) -> crate::error::Result<Tree> {
+    let Some(overlays) = ops.fetch_overlays(s.app_pid).await else {
+        return Ok(prev);
+    };
+    let has_overlay = overlays.has_overlay();
+    let sb_changed = s.apply_overlays(overlays);
+    if s.springboard_front {
+        ops.clear_sparse_pid();
+    }
+    if !has_overlay && !sb_changed {
+        if !s.overlays_complete {
+            apply_ax_completeness(&mut prev, &s);
+        }
+        return Ok(prev);
+    }
+    ops.render_tree(&s).await
+}
+
 /// How long [`Daemon::native_settle`] should sleep before its first AX read.
 /// Normal apps wait out [`REACT`] (300 ms); a known-sparse game/map after a swipe (`has_seed`) already waited out
 /// the drag + scroll read and skips straight to visual settle, while a tap waits [`SPARSE_REACT`] (100 ms).
@@ -901,7 +966,8 @@ pub(super) fn next_sparse_pid(
 
 /// A read that timed out in the tunnel itself (connecting to the service's port, a query through it): the tunnel
 /// is stuck, and keeping it would time out every read after it. It is dropped (and the read tried once more on a new
-/// one). Not [`ictl_device::DeviceError::AxUnanswered`]: that is the accessibility daemon, restarted instead
+/// one). Not [`ictl_device::DeviceError::AxUnanswered`] or [`ictl_device::DeviceError::AxEmpty`]: that is the
+/// accessibility daemon, restarted instead
 pub(super) fn tunnel_timed_out<T>(r: &ictl_device::Result<T>) -> bool {
     matches!(r, Err(ictl_device::DeviceError::Timeout(_)))
 }

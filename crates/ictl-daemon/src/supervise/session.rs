@@ -14,7 +14,6 @@
 //! it again; a crash between the two may miss one, which the next day's check sends. A round the maintenance lease
 //! isn't to be had for (an update) isn't run, and stays due.
 
-use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -101,8 +100,8 @@ impl CheckState {
 }
 
 /// The leader's lock, if no one else holds it
-fn try_lead(path: &Path) -> Option<File> {
-    ictl_fs::FileLock::try_lock_exclusive(path).ok().map(ictl_fs::FileLock::into_file)
+fn try_lead(path: &Path) -> Option<ictl_fs::FileLock> {
+    ictl_fs::FileLock::try_lock_exclusive(path).ok()
 }
 
 impl Daemon {
@@ -140,7 +139,7 @@ impl Daemon {
     }
 
     /// One round: the lock held from before (or taken now), returned when this instance still leads
-    async fn session_round(self: &Arc<Self>, lead: Option<File>) -> Option<File> {
+    async fn session_round(self: &Arc<Self>, lead: Option<ictl_fs::FileLock>) -> Option<ictl_fs::FileLock> {
         if !self.may_lead().await {
             return None;
         }
@@ -336,17 +335,7 @@ mod tests {
         let a = try_lead(&p).expect("free");
         assert!(try_lead(&p).is_none(), "held");
         drop(a);
-        // Another test in the same binary may fork/exec a child that transiently inherits the flock fd until exec.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let reclaimed = loop {
-            if let Some(f) = try_lead(&p) {
-                break Some(f);
-            }
-            if Instant::now() >= deadline {
-                break None;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
+        let reclaimed = try_lead(&p);
         assert!(reclaimed.is_some(), "leader lock should be free once holder drops");
         drop(reclaimed);
         std::fs::remove_file(p).unwrap();

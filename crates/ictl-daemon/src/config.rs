@@ -306,7 +306,7 @@ impl Config {
     }
 
     /// Acquires a shared maintenance lease (isolated to `maintenance_dir` under `Config::for_test`).
-    pub(crate) fn maintenance_shared(&self) -> std::io::Result<std::fs::File> {
+    pub(crate) fn maintenance_shared(&self) -> std::io::Result<ictl_fs::FileLock> {
         #[cfg(test)]
         if let Some(dir) = &self.maintenance_dir {
             return crate::maintenance::shared_in(dir);
@@ -610,10 +610,10 @@ impl Config {
         ictl_fs::remove(&dir, &mine)?;
         Ok(given)
     }
-    fn passcodes_lock(&self) -> std::io::Result<std::fs::File> {
+    fn passcodes_lock(&self) -> std::io::Result<ictl_fs::FileLock> {
         let secrets = self.root.join("secrets");
         ictl_fs::create_dir_all_from(&self.root, &secrets)?;
-        Ok(ictl_fs::FileLock::lock_exclusive(&secrets.join("passcodes.lock"))?.into_file())
+        ictl_fs::FileLock::lock_exclusive(&secrets.join("passcodes.lock"))
     }
     /// The single flag 0.3.2 and earlier kept for all devices; still written, as the shadow of
     /// [`Self::unlock_disabled`], so a downgraded daemon keeps every device disabled

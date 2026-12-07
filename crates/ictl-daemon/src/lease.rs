@@ -79,21 +79,21 @@ fn cap(s: &str) -> String {
 /// A held lease; let go of when dropped, and every [`Hold`] of it with it
 #[derive(Debug)]
 pub struct Lease {
-    file: std::sync::Arc<File>,
+    lock: std::sync::Arc<ictl_fs::FileLock>,
     udid: String,
     described: Holder,
 }
 
 /// What keeps a lease held for work still going on after the instance let go of it (docs/dev/multi-instance-plan.md
-/// 10.5): the kernel lets go of the lock once the last descriptor of it closes, so a re-signing's thread still
-/// installing on the device keeps it from another instance until it ends
+/// 10.5): the lock is held behind `Arc<ictl_fs::FileLock>` so a re-signing thread still installing on the device keeps
+/// it from another instance until the last handle drops (which calls `LOCK_UN` before closing the descriptor)
 #[derive(Debug, Clone)]
-pub struct Hold(#[allow(dead_code)] std::sync::Arc<File>);
+pub struct Hold(#[allow(dead_code)] std::sync::Arc<ictl_fs::FileLock>);
 
 impl Lease {
     /// Keeps the lease held for as long as the `Hold` is
     pub fn hold(&self) -> Hold {
-        Hold(self.file.clone())
+        Hold(self.lock.clone())
     }
 
     /// The device, as it was named when the lease was taken
@@ -111,7 +111,7 @@ impl Lease {
         if holder == self.described {
             return Ok(());
         }
-        write_hint(&self.file, &holder)?;
+        write_hint(self.lock.file(), &holder)?;
         self.described = holder;
         Ok(())
     }
@@ -152,49 +152,62 @@ fn open_lease_file(dir: &Path, udid: &str) -> io::Result<File> {
     ictl_fs::open_lock_file(&p, 0o600)
 }
 
-/// One non-blocking claim attempt: `Ok(None)` = lock acquired, `Ok(Some(hint))` = still held on final try,
-/// `Err(WouldBlock)` = retry after [`CLAIM_RETRY_GAP`], `Err(other)` = I/O error.
-fn try_lock_once(file: &File, last_try: bool) -> io::Result<Option<Option<Holder>>> {
-    match ictl_fs::try_flock_nonblocking(file, true) {
-        Ok(()) => Ok(None),
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock && last_try => Ok(Some(live_hint(file))),
-        Err(e) => Err(e),
+enum Attempt {
+    Got(ictl_fs::FileLock),
+    Busy(File),
+}
+
+/// One non-blocking claim attempt: `Got` = lock acquired, `Busy(file)` = still held (returning the unlocked `file`
+/// for retry or hint reading), `Err` = I/O error.
+fn attempt(file: File) -> io::Result<Attempt> {
+    match ictl_fs::FileLock::try_lock_exclusive_file(file) {
+        Ok(lock) => Ok(Attempt::Got(lock)),
+        Err((f, e)) if e.kind() == io::ErrorKind::WouldBlock => Ok(Attempt::Busy(f)),
+        Err((_, e)) => Err(e),
     }
 }
 
-fn finish_claim(file: File, udid: &str, holder: Holder) -> io::Result<Claim> {
-    write_hint(&file, &holder)?;
-    Ok(Claim::Got(Lease { file: std::sync::Arc::new(file), udid: udid.to_owned(), described: holder }))
+fn finish_claim(lock: ictl_fs::FileLock, udid: &str, holder: Holder) -> io::Result<Claim> {
+    write_hint(lock.file(), &holder)?;
+    Ok(Claim::Got(Lease { lock: std::sync::Arc::new(lock), udid: udid.to_owned(), described: holder }))
 }
 
 /// Takes the lease of `udid` if no one holds it, describing the holder as `holder`. Never waits
 pub fn try_claim(dir: &Path, udid: &str, holder: Holder) -> io::Result<Claim> {
-    let file = open_lease_file(dir, udid)?;
+    let mut file = open_lease_file(dir, udid)?;
     // a few tries a few milliseconds apart: [`holder`] takes a shared lock for an instant on a lease no one holds
-    for tries_left in (0..CLAIM_ATTEMPTS).rev() {
-        match try_lock_once(&file, tries_left == 0) {
-            Ok(None) => return finish_claim(file, udid, holder),
-            Ok(Some(hint)) => return Ok(Claim::Held(hint)),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(CLAIM_RETRY_GAP),
-            Err(e) => return Err(e),
+    for _ in 1..CLAIM_ATTEMPTS {
+        match attempt(file)? {
+            Attempt::Got(lock) => return finish_claim(lock, udid, holder),
+            Attempt::Busy(f) => {
+                file = f;
+                std::thread::sleep(CLAIM_RETRY_GAP);
+            }
         }
     }
-    Ok(Claim::Held(None))
+    match attempt(file)? {
+        Attempt::Got(lock) => finish_claim(lock, udid, holder),
+        Attempt::Busy(f) => Ok(Claim::Held(live_hint(&f))),
+    }
 }
 
 /// Async variant of [`try_claim`] for Tokio / `LocalSet` callers: retries with `tokio::time::sleep` instead of
 /// blocking the executor thread via `std::thread::sleep`.
 pub async fn try_claim_async(dir: &Path, udid: &str, holder: Holder) -> io::Result<Claim> {
-    let file = open_lease_file(dir, udid)?;
-    for tries_left in (0..CLAIM_ATTEMPTS).rev() {
-        match try_lock_once(&file, tries_left == 0) {
-            Ok(None) => return finish_claim(file, udid, holder),
-            Ok(Some(hint)) => return Ok(Claim::Held(hint)),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => tokio::time::sleep(CLAIM_RETRY_GAP).await,
-            Err(e) => return Err(e),
+    let mut file = open_lease_file(dir, udid)?;
+    for _ in 1..CLAIM_ATTEMPTS {
+        match attempt(file)? {
+            Attempt::Got(lock) => return finish_claim(lock, udid, holder),
+            Attempt::Busy(f) => {
+                file = f;
+                tokio::time::sleep(CLAIM_RETRY_GAP).await;
+            }
         }
     }
-    Ok(Claim::Held(None))
+    match attempt(file)? {
+        Attempt::Got(lock) => finish_claim(lock, udid, holder),
+        Attempt::Busy(f) => Ok(Claim::Held(live_hint(&f))),
+    }
 }
 
 /// Best-effort liveness probe via `kill(pid, 0)`: returns `true` when the PID exists (including `EPERM` when owned by
@@ -291,27 +304,16 @@ fn read_hint(file: &File) -> Option<Holder> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
     use super::*;
 
     fn dir() -> PathBuf {
         std::env::temp_dir().join(format!("ictl-lease-{}", uuid::Uuid::new_v4()))
     }
 
-    /// Polls until `pred` returns `Some`, tolerating a brief window where a parallel test in the same
-    /// binary forks a child process that inherits the flock fd until `exec` closes `O_CLOEXEC` descriptors.
-    fn wait_released<T>(mut pred: impl FnMut() -> Option<T>, msg: &str) -> T {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            if let Some(v) = pred() {
-                return v;
-            }
-            assert!(std::time::Instant::now() < deadline, "{msg}");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    }
-
     /// One holder at a time, across separate opens (as in two processes), whatever the case of the UDID; the others
-    /// see who holds it; dropped, it is free again
+    /// see who holds it; dropped, it is free again (even when a duplicated fd simulates an un-exec'd child)
     #[test]
     fn a_lease_has_one_holder_whatever_the_case() {
         let d = dir();
@@ -333,26 +335,25 @@ mod tests {
         let h = holder(&d, "00008020-000925043499002E").unwrap();
         assert_eq!((h.name.as_str(), h.ios.as_str(), h.pid), ("iPad", "26.1", std::process::id()));
         drop(a);
-        wait_released(|| holder(&d, "00008020-000925043499002E").is_none().then_some(()), "no one holds it");
+        assert!(holder(&d, "00008020-000925043499002E").is_none(), "no one holds it");
         // work going on under it keeps it held after the lease itself went
-        let again = wait_released(
-            || match try_claim(&d, "00008020-000925043499002E", Holder::instance("ipad")).unwrap() {
-                Claim::Got(l) => Some(l),
-                Claim::Held(_) => None,
-            },
-            "free",
-        );
+        let Claim::Got(again) = try_claim(&d, "00008020-000925043499002E", Holder::instance("ipad")).unwrap() else {
+            panic!("free")
+        };
+        // Simulate a forked child still holding a duplicated descriptor on the same open file description across
+        // dropping both the Lease and its last Hold: explicit LOCK_UN on drop must still release immediately.
+        let dup_raw = unsafe { libc::dup(again.lock.as_raw_fd()) };
+        assert!(dup_raw >= 0, "dup failed: {}", io::Error::last_os_error());
+        let dup_fd = unsafe { OwnedFd::from_raw_fd(dup_raw) };
         let hold = again.hold();
         drop(again);
         assert!(matches!(try_claim(&d, "00008020-000925043499002E", Holder::probe("x")).unwrap(), Claim::Held(_)));
         drop(hold);
-        let _reclaimed = wait_released(
-            || match try_claim(&d, "00008020-000925043499002E", Holder::probe("default")).unwrap() {
-                Claim::Got(l) => Some(l),
-                Claim::Held(_) => None,
-            },
-            "free after hold dropped",
-        );
+        let Claim::Got(_reclaimed) = try_claim(&d, "00008020-000925043499002E", Holder::probe("default")).unwrap()
+        else {
+            panic!("free after hold dropped even with duplicated fd still open")
+        };
+        drop(dup_fd);
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "one file per device");
         std::fs::remove_dir_all(d).unwrap();
     }
@@ -367,13 +368,9 @@ mod tests {
         l.describe(Holder::instance("phone").with_device(Some(&long))).unwrap();
         assert_eq!(holder(&d, "AAAA").unwrap().name.len(), 96);
         drop(l);
-        let _p = wait_released(
-            || match try_claim(&d, "aaaa", Holder::probe("phone")).unwrap() {
-                Claim::Got(l) => Some(l),
-                Claim::Held(_) => None,
-            },
-            "free after lease dropped",
-        );
+        let Claim::Got(_p) = try_claim(&d, "aaaa", Holder::probe("phone")).unwrap() else {
+            panic!("free after lease dropped")
+        };
         assert!(holder(&d, "AAAA").unwrap().is_probe());
         for bad in ["", "../x", "a/b", "a b"] {
             assert!(try_claim(&d, bad, Holder::probe("x")).is_err(), "{bad:?}");

@@ -166,7 +166,7 @@ async fn exclusive_package<T>(
 
 /// The maintenance lock's exclusive lease, tried for a while: the package manager replaces the program only while
 /// no client and no daemon works with a phone (docs/dev/multi-instance-plan.md 5.3)
-async fn exclusive_within(wait: Duration) -> Result<File> {
+async fn exclusive_within(wait: Duration) -> Result<ictl_fs::FileLock> {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         match ictl_protocol::maintenance::exclusive() {

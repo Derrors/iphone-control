@@ -1,6 +1,6 @@
 //! Cache public release metadata across CLI, Viewer and scheduled checks. Hold the
 //! per-publisher/platform flock through the response and atomic cache replacement.
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -131,9 +131,9 @@ pub(super) fn write_json(path: &Path, data: &impl Serialize) -> Result<()> {
     super::write_json_atomic(path, data)
 }
 
-fn lock(dir: &Path) -> Result<File> {
+fn lock(dir: &Path) -> Result<ictl_fs::FileLock> {
     fs::create_dir_all(dir)?;
-    Ok(ictl_fs::FileLock::lock_exclusive(&dir.join("check.lock"))?.into_file())
+    Ok(ictl_fs::FileLock::lock_exclusive(&dir.join("check.lock"))?)
 }
 
 fn now() -> u64 {

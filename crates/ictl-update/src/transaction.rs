@@ -72,7 +72,7 @@ struct Store {
     binary: PathBuf,
     dir: PathBuf,
     receipt: PathBuf,
-    _lock: File,
+    _lock: ictl_fs::FileLock,
 }
 
 impl Store {
@@ -99,7 +99,8 @@ impl Store {
             "{}",
             ictl_l10n::tr!("更新器的锁文件不安全", "unsafe updater lock")
         );
-        ictl_fs::try_flock_nonblocking(&lock, true)
+        let lock = ictl_fs::FileLock::try_lock_exclusive_file(lock)
+            .map_err(|(_, e)| e)
             .context(ictl_l10n::tr!("另一个安装正在进行", "another installation transaction is running"))?;
         let dir = state_dir(binary)?;
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
@@ -178,7 +179,7 @@ trait Services {
     fn mark_pending(&self, _journal: &Path) -> Result<()> {
         Ok(())
     }
-    fn exclusive(&self) -> Result<File>;
+    fn exclusive(&self) -> Result<ictl_fs::FileLock>;
     async fn idle(&self, current: &Receipt) -> Result<bool>;
     async fn stop(&self) -> Result<()>;
     async fn start_healthy(&self, version: &str) -> Result<()>;
@@ -338,7 +339,7 @@ impl Services for Host<'_> {
     fn mark_pending(&self, journal: &Path) -> Result<()> {
         Ok(ictl_protocol::maintenance::mark_pending(journal)?)
     }
-    fn exclusive(&self) -> Result<File> {
+    fn exclusive(&self) -> Result<ictl_fs::FileLock> {
         ictl_protocol::maintenance::exclusive().context(ictl_l10n::tr!(
             "正忙，一分钟后再试（自动更新下个小时会再试）",
             "busy; retry in a minute (the automatic job tries again next hour)"

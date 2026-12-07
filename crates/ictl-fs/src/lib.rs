@@ -14,7 +14,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub use lock::{FileLock, open_lock_file, try_flock_nonblocking};
+pub use lock::{FileLock, open_lock_file};
 
 #[cfg(any(test, feature = "test-hooks"))]
 mod hooks {

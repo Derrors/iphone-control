@@ -17,7 +17,6 @@
 //! - The record stays until every viewer it lists is running again: one that doesn't start is left for `update
 //!   recover` to start, while the intent is gone already (tasks can be opened again).
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -159,7 +158,7 @@ pub(crate) async fn viewer_answers(port: u16, name: &str) -> bool {
 pub(crate) trait Machine {
     /// The data root (the record, the intent, the updater's lock)
     fn root(&self) -> PathBuf;
-    fn lock_registry(&self) -> Result<File>;
+    fn lock_registry(&self) -> Result<ictl_fs::FileLock>;
     /// The registered instances this update goes through, and what of theirs runs now
     fn inventory(&self) -> Result<Vec<Member>>;
     /// The default instance's daemon and viewer services, if set up: `Ok(None)` only when not set up for sure,
@@ -194,7 +193,7 @@ impl Machine for Real {
         ictl_protocol::instance::resolve_layout(&ictl_protocol::default_data_dir()).root
     }
 
-    fn lock_registry(&self) -> Result<File> {
+    fn lock_registry(&self) -> Result<ictl_fs::FileLock> {
         ictl_protocol::instance::lock_registry(&ictl_protocol::instance::registry_dir()?, Duration::from_secs(10))
             .context(ictl_l10n::tr!(
                 "拿不到实例登记的锁（另一个 instance 命令在运行？）",
@@ -339,8 +338,8 @@ pub(crate) struct Fleet<M: Machine = Real> {
     m: M,
     root: PathBuf,
     pub record: Record,
-    _lock: File,
-    _registry: File,
+    _lock: ictl_fs::FileLock,
+    _registry: ictl_fs::FileLock,
 }
 
 /// The named instances an interrupted update recorded, for `update recover` to stop and start with the program
@@ -349,20 +348,13 @@ pub(crate) fn recorded_members() -> Vec<Member> {
 }
 
 /// The updater's lock; `None` when another updater holds it
-fn take_lock(root: &Path) -> Result<Option<File>> {
+fn take_lock(root: &Path) -> Result<Option<ictl_fs::FileLock>> {
     std::fs::create_dir_all(root)?;
-    let f = ictl_fs::open_lock_file(&root.join(LOCK), 0o600)?;
-    // tests: another test spawning a process holds a copy of a lock just let go of until that child execs (as in
-    // `transaction::tests::open_once_free`): tried again for a moment there; once otherwise
-    for _ in 0..if cfg!(test) { 100 } else { 1 } {
-        if ictl_fs::try_flock_nonblocking(&f, true).is_ok() {
-            return Ok(Some(f));
-        }
-        if cfg!(test) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+    match ictl_fs::FileLock::try_lock_exclusive(&root.join(LOCK)) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(e.into()),
     }
-    Ok(None)
 }
 
 fn read_record(root: &Path) -> Result<Option<Record>> {
@@ -1048,8 +1040,9 @@ mod tests {
         fn root(&self) -> PathBuf {
             self.root.clone()
         }
-        fn lock_registry(&self) -> Result<File> {
-            Ok(File::open("/dev/null")?)
+        fn lock_registry(&self) -> Result<ictl_fs::FileLock> {
+            std::fs::create_dir_all(&self.root)?;
+            Ok(ictl_fs::FileLock::try_lock_shared(&self.root.join("fake-registry.lock"))?)
         }
         fn inventory(&self) -> Result<Vec<Member>> {
             Ok(self.members.clone())
@@ -1500,5 +1493,22 @@ mod tests {
         assert_eq!(super::viewer_identity(viewer).await, Some(("ipad".into(), "3f2a".into())));
         let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
         assert!(!super::viewer_answers(free, "ipad").await, "nothing listening");
+    }
+
+    #[tokio::test]
+    async fn take_lock_returns_none_while_held_and_blocks_recover() {
+        let (m, tmp) = two();
+        let record = tmp.path().join(RECORD);
+        std::fs::write(&record, b"untouched").unwrap();
+        let held = take_lock(&m.root()).unwrap().expect("free");
+        assert!(take_lock(&m.root()).unwrap().is_none(), "second take_lock maps WouldBlock to None");
+        let err = recover_with(&m, "1.1.0").await.unwrap_err().to_string();
+        assert!(
+            err.contains("还在运行") || err.contains("still running"),
+            "recover_with must report running updater: {err}"
+        );
+        assert_eq!(std::fs::read(&record).unwrap(), b"untouched");
+        drop(held);
+        assert!(take_lock(&m.root()).unwrap().is_some(), "lock must be free immediately after drop");
     }
 }

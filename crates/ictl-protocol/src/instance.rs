@@ -77,18 +77,19 @@ pub fn write_anchor(a: &Anchor) -> io::Result<()> {
 
 /// `registry.lock` in the registry directory, waited for up to `wait` (an error of kind `WouldBlock` then). Taken by
 /// every command that changes the registry or the services, and by an update for its whole run; never by a daemon
-pub fn lock_registry(dir: &Path, wait: std::time::Duration) -> io::Result<std::fs::File> {
+pub fn lock_registry(dir: &Path, wait: std::time::Duration) -> io::Result<ictl_fs::FileLock> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    let f = ictl_fs::open_lock_file(&dir.join("registry.lock"), 0o600)?;
+    let mut f = ictl_fs::open_lock_file(&dir.join("registry.lock"), 0o600)?;
     let deadline = std::time::Instant::now() + wait;
     loop {
-        match ictl_fs::try_flock_nonblocking(&f, true) {
-            Ok(()) => return Ok(f),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
+        match ictl_fs::FileLock::try_lock_exclusive_file(f) {
+            Ok(lock) => return Ok(lock),
+            Err((file, e)) if e.kind() == io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
+                f = file;
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            Err(e) => return Err(e),
+            Err((_, e)) => return Err(e),
         }
     }
 }
@@ -102,7 +103,7 @@ pub fn lock_path(root: &Path, name: &str) -> PathBuf {
 
 /// The instance `name`'s lifecycle lock, if no one holds it: held by its daemon for as long as it runs, and by
 /// `instance remove` while it removes the instance. Never waits
-pub fn try_lock(root: &Path, name: &str) -> io::Result<Option<std::fs::File>> {
+pub fn try_lock(root: &Path, name: &str) -> io::Result<Option<ictl_fs::FileLock>> {
     use std::os::unix::fs::DirBuilderExt;
     if !valid_name(name) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("not an instance name: {name:?}")));
@@ -112,7 +113,7 @@ pub fn try_lock(root: &Path, name: &str) -> io::Result<Option<std::fs::File>> {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     }
     match ictl_fs::FileLock::try_lock_exclusive(&p) {
-        Ok(lock) => Ok(Some(lock.into_file())),
+        Ok(lock) => Ok(Some(lock)),
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
         Err(e) => Err(e),
     }

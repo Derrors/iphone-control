@@ -141,7 +141,10 @@ impl Daemon {
     /// The Apple ID session checked (and, while it is good, whether this machine's certificate is still in the
     /// team). `lead`, the leader's lock ([`super::session`]), goes into the blocking thread and comes back: a daemon
     /// stopping meanwhile ends without letting go of it before the check is done
-    pub(super) async fn check_session_with(&self, lead: std::fs::File) -> (SessionCheckOutcome, Option<std::fs::File>) {
+    pub(super) async fn check_session_with(
+        &self,
+        lead: ictl_fs::FileLock,
+    ) -> (SessionCheckOutcome, Option<ictl_fs::FileLock>) {
         let account = self.account();
         // plume_core 的 future 不是 Send，放到阻塞线程里 block_on（同重签）；也不持锁
         // 会话好的话顺便查本机的签名证书还在不在团队里（同一次登录）

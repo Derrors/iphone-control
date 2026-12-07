@@ -17,6 +17,7 @@ pub mod time;
 mod tests;
 
 pub use client::*;
+pub use ictl_fs::FileLock;
 pub use paths::*;
 pub use request::*;
 pub use response::*;

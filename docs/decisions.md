@@ -94,7 +94,7 @@
 - **决定**：日志、崩溃报告、安装、卸载和 Web Inspector 的 6 个工具由 `IPHONE_CONTROL_DEV_TOOLS` 控制，默认关闭。开关只在 MCP 层决定提不提供，守护进程始终接受这些请求。日志只要默认、Error、Fault 级别，不开 Debug、Info。Web Inspector 保留一条连接复用，只有连接层的错误才重开。卸载只接受 Bundle ID 或完整显示名（不分大小写），不像启动、结束 App 那样模糊匹配，并拒绝卸载 WDA。
 - **理由**：
   - 默认关闭：不改变默认的工具列表（D10），用不到的 agent 不必多读工具说明。能连上控制接口（权限 0600）的人本来就能操控手机，在守护进程再加一道开关隔离不了什么。
-  - 日志：idevice 默认的 `StreamFlags` 带 Debug，手机上每个进程都开始产生 Debug 消息。真机上约 650 行/秒，不开时约 80 行/秒；开着时手势变慢、失败（现由 `crates/ictl-device/src/logs.rs` 经 `Derrors/idevice` 的 `os_trace_relay` 与 `stream_flags::LIVE` 仅订阅 Default/Error/Fault）。
+  - 日志：idevice 默认的 `StreamFlags` 带 Debug，手机上每个进程都开始产生 Debug 消息。真机上约 650 行/秒，不开时约 80 行/秒；开着时手势变慢、失败（现由 `crates/ictl-device/src/lib.rs` 经 `Derrors/idevice` 的 `os_trace_relay` 与 `stream_flags::LIVE` 仅订阅 Default/Error/Fault）。
   - Web Inspector：刚关闭后新开一条连接约 8 秒，几轮连接、断开后手机不再向新连接报告 Safari，要重启 Safari；保留的连接上列表和执行只要几毫秒（iPhone 15 Pro Max，iOS 27.0.1，`crates/ictl-daemon/src/web.rs`）。
   - 卸载连同数据一起删掉，猜错名字的代价比启动错 App 大得多。
 - **代价**：开关挡不住能连上控制接口的本机进程，真正的边界是 socket 权限；开关要对 MCP 进程生效：写在设置文件里，或注册 MCP 时用 `-e` 设（首次运行引导和 `mcp-config` 会带上）；看不到 Debug、Info 级别的日志；保留的连接要 5 分钟没有请求才关。

@@ -7,7 +7,7 @@ description: "在 macOS（Apple Silicon 与 Intel）上部署和运行 iphone-co
 iphone-control 也能直接跑在 Mac 上：用 macOS 自带的 usbmuxd，不需要 Xcode，也不需要付费开发者账号。和 Linux 上基本一样，区别见文末的[已知差异](#已知差异)。
 
 ::: info 验证情况
-已在 MacBook Pro（Apple M3 Pro）/ macOS 26.6.2 + iPhone 15 Pro Max / iOS 27.0.1 上验证：安装向导、当时的全部 MCP 工具、开着 Finder 连续操作、同一条隧道连续 30 分钟、拔插和手机重启后自动恢复。这次验证早于 0.1.3，多设备工具（`iphone_list_devices`、`iphone_select_device`）没有在 macOS 上验证过。Intel Mac 的包从 0.2.14 起提供，是在 Apple Silicon 上交叉编译的，只在 Rosetta 下跑过测试，还没在真正的 Intel Mac 上用过。验证步骤和结果见 [macOS 真机验证](https://github.com/Derrors/iphone-control/blob/main/docs/dev/macos-verification.md)。
+已在 Apple Silicon Mac 上验证：2026-12-07 在 macOS（Darwin 27.2.0 / arm64）+ iPhone 18 Pro Max（iOS 27.2.1）上完成 v0.3.8 回归，覆盖 iOS 27 原生控制、WDA 签名与后台拉起、VideoToolbox 硬件 H.264（免 ffmpeg）、USB/Wi-Fi 无线控制与热切回、`libproc` 回环自控拦截、launchd 服务与 `kill -9` 异常重启自感知（更早于 2026-11-03 在 M3 Pro / macOS 26.6.2 + iPhone 15 Pro Max / iOS 27.0.1 验证过开着 Finder 连续操作与 30 分钟隧道长测）。多台设备同时接入时的切换回归，以及真实 Intel Mac（0.2.14 起提供 Apple Silicon 交叉编译包，目前仅在 Rosetta 下跑过测试）尚未实测。验证步骤和结果见 [macOS 真机验证](https://github.com/Derrors/iphone-control/blob/main/docs/dev/macos-verification.md)。
 :::
 
 ## 需要

@@ -36,6 +36,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - Commands run with an empty `HOME` environment variable no longer resolve data or maintenance paths relative to the current working directory (#306).
 - On iOS 27+, a stalled accessibility connection now rebuilds the tunnel instead of unnecessarily restarting the accessibility service on the phone (#307).
 - Updates and `instance remove` no longer spuriously report busy when a short-lived child process briefly inherits a lock descriptor (#309).
+- On iOS 27+, reduced occasional ~10+ second accessibility stalls after pressing Home or switching apps (#312).
 
 ## [0.3.8] - 2026-12-05
 

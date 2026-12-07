@@ -50,9 +50,7 @@ where
 {
     ops.close_ax().await;
     let out = leave(ops).await?;
-    if !quiet.is_zero() {
-        ops.sleep(quiet).await;
-    }
+    ops.sleep(quiet).await;
     Ok(out)
 }
 

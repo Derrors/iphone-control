@@ -6,6 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-08
+
+Security and reliability fixes: control page tasks given to Codex are limited to the phone tools, and control over Wi-Fi recovers faster after unplugging and loses fewer keys and touches.
+
 ### Fixes
 
 - Tasks the control page gives to Codex now get only the phone tools: Codex's shell, file, web, browser, app, plugin, hook and sub-agent features are off, and your own Codex configuration isn't read (#321).
@@ -630,7 +634,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/Derrors/iphone-control/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Derrors/iphone-control/compare/v0.3.8...v0.4.0
 [0.3.8]: https://github.com/Derrors/iphone-control/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/Derrors/iphone-control/compare/v0.3.6...v0.3.7

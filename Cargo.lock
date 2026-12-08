@@ -1974,7 +1974,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-ax"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "ictl-ui",
  "idevice",
@@ -1986,7 +1986,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-daemon"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2016,7 +2016,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-device"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.23.1",
  "ictl-ax",
@@ -2042,7 +2042,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-fs"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "libc",
  "uuid",
@@ -2050,14 +2050,14 @@ dependencies = [
 
 [[package]]
 name = "ictl-l10n"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "ictl-mcp"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "futures-core",
@@ -2072,7 +2072,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-protocol"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "ictl-fs",
  "ictl-l10n",
@@ -2086,7 +2086,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-sign"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "getrandom 0.4.3",
  "ictl-fs",
@@ -2110,7 +2110,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-ui"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "ictl-l10n",
  "quick-xml",
@@ -2121,7 +2121,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-unlock"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "ictl-fs",
  "ictl-l10n",
@@ -2134,7 +2134,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-update"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2161,7 +2161,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-video"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "ictl-fs",
@@ -2177,7 +2177,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-viewer"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2211,7 +2211,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-wda"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.23.1",
  "ictl-device",
@@ -2229,7 +2229,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-webinspector"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "idevice",
  "plist",
@@ -2452,7 +2452,7 @@ dependencies = [
 
 [[package]]
 name = "iphone-control"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "chrono",

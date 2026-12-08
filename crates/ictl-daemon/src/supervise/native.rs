@@ -118,8 +118,9 @@ impl Daemon {
                     self.set_state(g, DeviceState::NeedsUnlock);
                 }
                 Err((e, mount_failed)) => {
-                    self.ddi_failed(g, mount_failed);
-                    g.session.backoff.failed(Instant::now());
+                    if self.prepare_failed(g, &e, mount_failed) {
+                        return;
+                    }
                     let e = ictl_l10n::trf!("开发者镜像：{e}", "Developer disk image: {e}");
                     self.log.log(&ictl_l10n::log_trf!("准备手机失败：{e}", "Preparing the phone failed: {e}"));
                     self.set_state(g, DeviceState::Preparing { last_error: Some(e) });

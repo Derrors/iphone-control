@@ -4,11 +4,14 @@ use std::time::{Duration, Instant};
 
 pub use ictl_protocol::DeviceState;
 
-/// WDA 启动失败退避：60s 起翻倍，上限 300s；等自动化密码时固定 [`PIN_RETRY`]；手机重新连上时重置
+/// 准备手机、启动 WDA 失败后的退避：60s 起翻倍，上限 300s；等自动化密码时固定 [`PIN_RETRY`]；手机重新连上时重置，
+/// 刚连上那一阵连不通先按 [`LINK_RETRY`] 重试
 #[derive(Debug, Clone)]
 pub struct Backoff {
     next_at: Option<Instant>,
     delay: Duration,
+    /// What is left of [`LINK_RETRY`] for this connection
+    link: &'static [Duration],
 }
 
 pub const BACKOFF_START: Duration = Duration::from_secs(60);
@@ -17,10 +20,19 @@ pub const BACKOFF_MAX: Duration = Duration::from_secs(300);
 pub const PIN_RETRY: Duration = Duration::from_secs(5);
 /// 手机锁着、建不了隧道时多久再试（不用等 60 秒那么久：用户解锁后很快就能起来）
 pub const UNLOCK_RETRY: Duration = Duration::from_secs(20);
+/// The waits between tries while a connection just made can't be used yet: right after the cable is pulled, the
+/// phone's Wi-Fi side may not answer for a few seconds (macOS, iPhone19,7), and [`BACKOFF_START`] made that 68 s
+pub const LINK_RETRY: &[Duration] = &[
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(15),
+];
 
 impl Default for Backoff {
     fn default() -> Self {
-        Self { next_at: None, delay: BACKOFF_START }
+        Self { next_at: None, delay: BACKOFF_START, link: &[] }
     }
 }
 
@@ -32,6 +44,28 @@ impl Backoff {
     pub fn failed(&mut self, now: Instant) {
         self.next_at = Some(now + self.delay);
         self.delay = (self.delay * 2).min(BACKOFF_MAX);
+        self.link = &[];
+    }
+
+    /// The phone was just connected, or changed links: tried at once, with [`LINK_RETRY`] to settle
+    pub fn connected(&mut self) {
+        *self = Self { link: LINK_RETRY, ..Self::default() };
+    }
+
+    /// The connection couldn't be used. While it is new, how soon it is tried again; `None` once those tries are
+    /// used up or it has worked before, and then it is a failure like any other ([`Self::failed`])
+    pub fn link_failed(&mut self, now: Instant) -> Option<Duration> {
+        let Some((&wait, rest)) = self.link.split_first() else {
+            self.failed(now);
+            return None;
+        };
+        self.link = rest;
+        if rest.is_empty() {
+            // these tries took half of it: a link that takes longer still isn't noticed later than without them
+            self.delay = BACKOFF_START / 2;
+        }
+        self.next_at = Some(now + wait);
+        Some(wait)
     }
 
     pub fn waiting_for_pin(&mut self, now: Instant) {
@@ -101,6 +135,41 @@ mod tests {
         assert!(!b.ready(t + Duration::from_secs(10)));
         b.reset();
         assert!(b.ready(t));
+    }
+
+    /// Regression case 334: a connection just made is tried again within seconds, a limited number of times, and only
+    /// until it has worked or failed for another reason
+    #[test]
+    fn a_new_connection_is_retried_soon_before_backing_off() {
+        let t = Instant::now();
+        let mut b = Backoff::default();
+        assert_eq!(b.link_failed(t), None, "nothing was just connected");
+        assert!(!b.ready(t + BACKOFF_START - Duration::from_secs(1)));
+
+        b.connected();
+        assert!(b.ready(t), "a new connection is tried at once");
+        let mut at = t;
+        for &wait in LINK_RETRY {
+            assert_eq!(b.link_failed(at), Some(wait));
+            assert!(!b.ready(at + wait - Duration::from_millis(1)) && b.ready(at + wait));
+            at += wait;
+        }
+        assert!(LINK_RETRY[0] <= Duration::from_secs(1) && at - t <= BACKOFF_START / 2);
+        assert_eq!(b.link_failed(at), None, "used up");
+        assert!(!b.ready(at + Duration::from_secs(29)), "backing off now");
+        assert!(b.ready(t + BACKOFF_START), "never later than a first failure without these tries");
+        assert_eq!(b.link_failed(at), None);
+        assert!(!b.ready(at + BACKOFF_START - Duration::from_secs(1)) && b.ready(at + BACKOFF_START), "and as usual");
+
+        for end in [Backoff::reset as fn(&mut Backoff), |b| b.failed(Instant::now())] {
+            b.connected();
+            end(&mut b);
+            assert_eq!(b.link_failed(t), None, "worked, or failed for another reason: no longer new");
+        }
+        // waiting for the user to unlock isn't about the connection
+        b.connected();
+        b.retry_after(t, UNLOCK_RETRY);
+        assert_eq!(b.link_failed(t), Some(LINK_RETRY[0]));
     }
 
     /// 手机锁着、建不了隧道：固定间隔再试，不翻倍（用户解锁后很快就能起来）

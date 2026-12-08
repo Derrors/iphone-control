@@ -366,8 +366,10 @@ impl Daemon {
                 .map(|i| format!(" {} iOS {}", i.product_type, i.product_version))
                 .unwrap_or_default();
             self.log.log(&ictl_l10n::log_trf!("手机在线{model}", "Phone online{model}"));
+            // tries are spaced by `backoff` and the rounds
+            d.redial_soon();
             g.conn.device = Some(d);
-            g.session.backoff.reset();
+            g.session.backoff.connected();
             g.upkeep.next_resign = g.upkeep.next_resign.min(Instant::now() + RESIGN_CHECK_AFTER_CONNECT);
             if let Some(since) = g.conn.offline_since.take()
                 && g.upkeep.dedup.was_sent("offline")
@@ -494,6 +496,26 @@ impl Daemon {
             return;
         }
         self.spawn_start(g, device, bundle);
+    }
+
+    /// Preparing the phone failed before or at the developer disk image: when it is tried again. True while a
+    /// connection just made is given time to settle ([`crate::machine::LINK_RETRY`]): the state stays as it is, so a
+    /// switch between links goes on (what waits for it keeps waiting) instead of ending with an error
+    fn prepare_failed(&self, g: &mut Inner, e: &DeviceError, mount_failed: bool) -> bool {
+        self.ddi_failed(g, mount_failed);
+        if mount_failed || !e.is_connection() {
+            g.session.backoff.failed(Instant::now());
+            return false;
+        }
+        let Some(wait) = g.session.backoff.link_failed(Instant::now()) else { return false };
+        self.log.log(&ictl_l10n::log_trf!(
+            "刚接上，还连不通（{e}），{} 秒后再试",
+            "Just connected and not reachable yet ({e}), trying again in {} s",
+            wait.as_secs()
+        ));
+        // the next round may be 10 s away
+        tokio::spawn(then_wake(self.wake.clone(), tokio::time::sleep(wait)));
+        true
     }
 
     /// A mount that failed may be a broken cache: after a few in a row it is downloaded again (`ICTL_DDI_DIR` is the
@@ -691,6 +713,68 @@ mod connection_tests {
         }
         drop(g);
         crate::core::tests::cleanup_test_daemon(&d, dir);
+    }
+
+    /// Regression case 334: the cable is pulled and the phone's Wi-Fi side isn't reachable yet. The switch goes on
+    /// and a round follows within seconds, natively and with WDA; once the tries are used up, or for an error that
+    /// isn't the connection's, the error is shown and the usual backoff applies
+    #[tokio::test]
+    async fn a_link_not_reachable_yet_is_tried_again_soon_and_the_handoff_goes_on() {
+        let unreachable = || DeviceError::Idevice("device socket io failed".into());
+        for native in [true, false] {
+            let (d, dir) = test_daemon("handoff-link-retry");
+            let usb = Endpoint { udid: "A".into(), device_id: 1, link: Link::Usb, network_address: None };
+            let wifi = Endpoint { device_id: 2, link: Link::Wifi, ..usb.clone() };
+            let starting = |last_error| match native {
+                true => DeviceState::Preparing { last_error },
+                false => DeviceState::WdaStarting { last_error },
+            };
+            let mut g = d.inner.lock().await;
+            d.attach(&mut g, &usb).await;
+            g.session.backoff.reset();
+            d.set_state(&mut g, DeviceState::Ready);
+            d.attach(&mut g, &wifi).await;
+            assert_eq!(g.conn.handoff, Some(Link::Wifi));
+            d.set_state(&mut g, starting(None));
+
+            async fn fail(d: &Arc<Daemon>, g: &mut Inner, native: bool, e: DeviceError) {
+                if native {
+                    g.session.preparing = Some(tokio::spawn(async { Err((e, false)) }));
+                } else {
+                    g.session.starting =
+                        Some(tokio::spawn(async { StartOutcome::Ddi { error: e, mount_failed: false } }));
+                }
+                tokio::task::yield_now().await;
+                if native {
+                    let device = g.conn.device.clone().unwrap();
+                    d.native_online(g, device).await;
+                } else {
+                    d.poll_start(g).await;
+                }
+            }
+            for (n, &wait) in crate::machine::LINK_RETRY.iter().enumerate() {
+                fail(&d, &mut g, native, unreachable()).await;
+                assert_eq!(g.conn.state, starting(None), "no error shown yet");
+                assert_eq!(g.conn.handoff, Some(Link::Wifi), "what waits for the switch keeps waiting");
+                // the first wait for real; how the others grow is `machine`'s test
+                if n == 0 {
+                    let asked = Instant::now();
+                    tokio::time::timeout(Duration::from_secs(8), d.wake.notified()).await.expect("a round of its own");
+                    assert!(asked.elapsed() + Duration::from_millis(50) >= wait, "not before the wait is over");
+                    assert!(g.session.backoff.ready(Instant::now()), "and that round tries again");
+                }
+            }
+            fail(&d, &mut g, native, unreachable()).await;
+            assert!(g.conn.handoff.is_none() && g.conn.state != starting(None), "given up: the error is shown");
+
+            d.attach(&mut g, &usb).await;
+            d.set_state(&mut g, starting(None));
+            fail(&d, &mut g, native, DeviceError::Download("404".into())).await;
+            assert!(g.conn.handoff.is_none() && g.conn.state != starting(None), "not the connection: shown at once");
+            assert!(!g.session.backoff.ready(Instant::now() + Duration::from_secs(50)));
+            drop(g);
+            crate::core::tests::cleanup_test_daemon(&d, dir);
+        }
     }
 
     #[tokio::test]

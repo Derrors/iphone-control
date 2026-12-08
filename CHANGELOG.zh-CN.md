@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-08
+
+安全与可靠性修复：控制台交给 Codex 的任务只能使用手机工具；拔线后 Wi-Fi 控制恢复更快，按键和点击也更少丢失。
+
 ### 修复
 
 - 控制台交给 Codex 的任务现在只有手机工具：Codex 的命令、文件、网页、浏览器、App、插件、hooks 和子代理都关掉，也不读你自己的 Codex 配置（#321）。
@@ -630,7 +634,8 @@ Linux 上也能经 Wi-Fi 控制；iOS 17–26 的 iPhone 和 iPad 也能经 Wi-F
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/Derrors/iphone-control/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Derrors/iphone-control/compare/v0.3.8...v0.4.0
 [0.3.8]: https://github.com/Derrors/iphone-control/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/Derrors/iphone-control/compare/v0.3.6...v0.3.7

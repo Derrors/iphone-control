@@ -1,7 +1,7 @@
 {
   "name": "iphone-control",
   "displayName": "iPhone Control",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Guided Agent Skill for driving a real iPhone or iPad over USB or Wi-Fi through the iphone-control MCP server",
   "author": {
     "name": "Derrors",

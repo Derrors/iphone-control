@@ -164,6 +164,12 @@ pub enum DeviceError {
 }
 
 impl DeviceError {
+    /// The phone couldn't be reached or the connection broke, so the same thing may work once the link has settled;
+    /// not an answer from the phone, a failed download or something the user has to do
+    pub fn is_connection(&self) -> bool {
+        matches!(self, Self::NotConnected | Self::Io(_) | Self::Idevice(_) | Self::Timeout(_))
+    }
+
     /// Returns the typed stuck kind and diagnostic reason when this error indicates `axauditd` is stuck
     /// ([`Self::AxUnanswered`] or [`Self::AxEmpty`]), or `None` for tunnel timeouts and other errors.
     pub fn ax_stuck(&self) -> Option<(AxStuckKind, &ictl_l10n::Text)> {
@@ -174,6 +180,9 @@ impl DeviceError {
         }
     }
 }
+
+/// [`Device::redial_soon`]: how long idevice then refuses to dial a Wi-Fi phone that dropped a connection before TLS
+const WIFI_REDIAL: Duration = Duration::from_millis(500);
 
 /// usbmuxd、lockdown 这类一问一答的查询的时限。idevice 读应答没有超时，对方接了连接不应答会一直等
 const QUERY: Duration = Duration::from_secs(15);
@@ -431,6 +440,13 @@ impl Device {
 
     pub fn identity_failed(&self) -> bool {
         self.provider.mux.network_session.identity_failed()
+    }
+
+    /// For a caller that spaces its tries itself (the daemon, for the phone it controls). After a Wi-Fi phone drops a
+    /// connection before TLS, idevice doesn't dial it again for 30 s as long as no connection was authenticated: every
+    /// try within that time fails without reaching the phone, which may have become reachable long before
+    pub fn redial_soon(&self) {
+        self.provider.mux.network_session.set_retry_backoff(WIFI_REDIAL);
     }
 
     /// Close the sockets held by this Wi-Fi attachment and reject work from all existing clones.
@@ -1336,6 +1352,46 @@ mod tests {
     use super::*;
 
     /// A process's start in any of the forms an NSDate is decoded to; one without a start is left out
+    /// Regression case 334: a phone that drops a connection before TLS isn't dialled again for 30 s, so tries within
+    /// seconds of a switch to Wi-Fi never reached it
+    #[tokio::test]
+    async fn a_wifi_phone_is_dialled_again_soon_when_asked() {
+        use idevice::lockdown::LockdownClient;
+        let phone = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = phone.local_addr().unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::default().self_signed(&key).unwrap().der().clone();
+        let record = idevice::pairing_file::PairingFile {
+            device_certificate: cert.clone(),
+            host_private_key: key.serialize_pem().into_bytes(),
+            host_certificate: cert.clone(),
+            root_private_key: vec![],
+            root_certificate: cert,
+            system_buid: "test".into(),
+            host_id: "test".into(),
+            escrow_bag: None,
+            wifi_mac_address: String::new(),
+            udid: None,
+        };
+        for soon in [true, false] {
+            let ep = Endpoint { udid: "TEST".into(), device_id: 1, link: Link::Wifi, network_address: Some(addr) };
+            let d = Device::from_endpoint(&ep);
+            if soon {
+                d.redial_soon();
+            }
+            let (socket, peer) = tokio::join!(d.provider.connect(addr.port()), phone.accept());
+            drop(peer);
+            assert!(LockdownClient::new(socket.unwrap()).start_session(&record).await.is_err());
+            assert!(d.provider.connect(addr.port()).await.is_err(), "held up at first either way");
+            tokio::time::sleep(WIFI_REDIAL + Duration::from_millis(100)).await;
+            let again = d.provider.connect(addr.port()).await;
+            assert_eq!(again.is_ok(), soon, "{:?}", again.err());
+            if soon {
+                phone.accept().await.unwrap();
+            }
+        }
+    }
+
     #[test]
     fn process_starts_are_read_in_every_form() {
         use plist::{Dictionary, Value};

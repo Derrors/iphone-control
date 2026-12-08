@@ -58,7 +58,7 @@ pub(crate) enum StartOutcome {
     /// 开发者镜像没准备好。`mount_failed`：是挂载这一步失败（才可能是缓存坏了）；
     /// 建隧道、查询、下载失败都是 false
     Ddi {
-        error: String,
+        error: DeviceError,
         mount_failed: bool,
     },
     Wda(WdaError),
@@ -306,7 +306,7 @@ impl Daemon {
             let (mounted, mut tunnel, transport) = match ddi {
                 Ok(v) => v,
                 Err((DeviceError::PasswordProtected, _)) => return StartOutcome::NeedsUnlock,
-                Err((e, mount_failed)) => return StartOutcome::Ddi { error: e.to_string(), mount_failed },
+                Err((e, mount_failed)) => return StartOutcome::Ddi { error: e, mount_failed },
             };
             let log = open_log(&device).await;
             let (prepared, proof) = match prepare_detached(&mut tunnel, known, transport.bind_address(), &bundle).await
@@ -434,8 +434,9 @@ impl Daemon {
             }
             StartOutcome::Ddi { error: e, mount_failed } => {
                 // 只有挂载失败才可能是缓存坏了；ICTL_DDI_DIR 是用户自己的文件，从不删
-                self.ddi_failed(g, mount_failed);
-                g.session.backoff.failed(Instant::now());
+                if self.prepare_failed(g, &e, mount_failed) {
+                    return;
+                }
                 self.set_state(
                     g,
                     DeviceState::WdaStarting {

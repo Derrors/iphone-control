@@ -45,6 +45,8 @@ iphone-control service restart
 | `IPHONE_CONTROL_VIEWER_MCP` | `on` | 控制台同一个端口上的 MCP over HTTP（`/mcp`），同 `--mcp`；`off` 关掉 |
 | `IPHONE_CONTROL_VIEWER_CODEC` | `auto` | 控制台画面的编码：`auto` 在 iOS 27 及以上用手机自己的视频（HEVC），其余用 H.264（macOS 上直接用 VideoToolbox；Linux 上要装 ffmpeg），先试显卡编码；`device` 只用手机自己的视频，用不了时是 MJPEG；`mjpeg` 只用 MJPEG；也可以指定 `nvenc`、`vaapi`、`qsv`、`v4l2m2m`、`videotoolbox`、`x264`。`iphone-control viewer` 启动时会显示用的是哪个，见[命令行](./cli#viewer-picture) |
 | `IPHONE_CONTROL_VIEWER_QP` | `20` | H.264 的画质，1～51，越小越清晰、流量越大。`20` 正常使用看不出和原画的差别；`24` 约省三分之一流量，快速滚动时小字略糊 |
+| `IPHONE_CONTROL_CODEX_MODEL`、`IPHONE_CONTROL_CODEX_EFFORT` | 空 | 控制台交给 Codex 的任务用哪个模型、推理强度（如 `high`）；不设就用 Codex 自己的默认值。这些任务不读 `~/.codex/config.toml`，所以在这里单独设 |
+| `IPHONE_CONTROL_CODEX_BASE_URL`、`IPHONE_CONTROL_CODEX_API_KEY` | 空 | 这些任务改用自己的模型服务：地址（兼容 OpenAI Responses API，如 `http://127.0.0.1:8317/v1`）和它的密钥。设了地址就不用 Codex 的登录；密钥只和地址一起用 |
 | `IPHONE_CONTROL_VIEWER_TOKEN` | 空 | 只在另一台机器上用：`mcp --url` 和 `task … --url`（`run`、`list`、`pause` 等所有子命令）登录那台机器的控制台用的令牌（那台机器上 `iphone-control viewer token` 显示的）。不会传给 `task run` 启动的命令 |
 | `IPHONE_CONTROL_URL` | 空 | 同 `--url`：另一台机器的控制台地址（`mcp`、`task`）。`task run --url` 给它启动的命令设好这一项；指向另一台机器时只接受 `https://` |
 | `IPHONE_CONTROL_CA` | 空 | 同 `--ca`：信任这张证书（另一台机器 `viewer-tls/cert.pem` 的自签证书） |

@@ -12,6 +12,10 @@ pub type AxSession = ictl_ax::Session<Box<dyn ReadWrite>>;
 
 /// The handshake answers in tens of milliseconds over USB
 const CONNECT_WAIT: Duration = Duration::from_secs(8);
+/// Connecting to the service's port takes one round trip in the tunnel. No answer by now (the request is sent again
+/// after 0.25, 0.75 and 1.75 s) and the tunnel is rebuilt, about a second; waiting the whole [`CONNECT_WAIT`] first
+/// made the action take 9 s
+const PORT_WAIT: Duration = Duration::from_secs(3);
 /// A walk of the app reads at most this many elements, within this long
 const WALK_LIMIT: usize = 400;
 const WALK_BUDGET: Duration = Duration::from_secs(4);
@@ -198,7 +202,7 @@ impl Tunnel {
             let stream: Box<dyn ReadWrite> = Box::new(
                 limit(
                     ictl_l10n::text!("连接无障碍服务的端口", "connect to the accessibility service's port"),
-                    rem1.min(CONNECT_WAIT),
+                    rem1.min(PORT_WAIT),
                     async { Ok(adapter.connect(port).await?) },
                 )
                 .await?,
@@ -2096,5 +2100,43 @@ mod wedge_tests {
             other => panic!("expected AxUnanswered with session budget detail, got {other:?}"),
         }
         server.abort();
+    }
+
+    /// #336: a tunnel that doesn't answer the connect to the service's port is given up (a timeout, so it is rebuilt)
+    /// after [`PORT_WAIT`], not after the handshake's whole [`CONNECT_WAIT`]
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_port_gives_the_tunnel_up_early() {
+        let (ours, mut theirs) = tokio::io::duplex(1 << 20);
+        // takes every packet, answers none
+        let silent = tokio::spawn(async move { tokio::io::copy(&mut theirs, &mut tokio::io::sink()).await });
+        let ip = |n: u16| std::net::IpAddr::V6(std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, n));
+        let service = idevice::rsd::RsdService {
+            entitlement: String::new(),
+            port: 50000,
+            uses_remote_xpc: false,
+            features: None,
+            service_version: None,
+        };
+        let mut tunnel = Tunnel {
+            adapter: idevice::tcp::adapter::Adapter::new(Box::new(ours), ip(1), ip(2)).to_async_handle(),
+            handshake: idevice::rsd::RsdHandshake {
+                services: [(ictl_ax::SERVICE.to_owned(), service)].into(),
+                protocol_version: 0,
+                properties: Default::default(),
+                uuid: String::new(),
+            },
+            hid: None,
+            ax: None,
+            ax_cache: SpringBoardCache::default(),
+            screenshots: None,
+            app_service: None,
+            pasteboard: Default::default(),
+        };
+        let t0 = tokio::time::Instant::now();
+        let e = tunnel.ax().await.err().expect("nothing answered");
+        assert!(matches!(e, DeviceError::Timeout(_)), "{e:?}");
+        let took = t0.elapsed();
+        assert!(took >= PORT_WAIT && took < PORT_WAIT + Duration::from_secs(1), "{took:?}");
+        silent.abort();
     }
 }

@@ -187,6 +187,135 @@ const HIDDEN_FROM_AGENT: [&str; 8] = [
     ictl_protocol::env::MCP_URL,
 ];
 
+/// The oldest Codex a task is given to: the first one checked to take every option of [`CODEX_ISOLATION`] and
+/// [`CODEX_OFF`] and to offer the model nothing but the phone tools with them
+const CODEX_MIN: (u32, u32, u32) = (0, 160, 0);
+/// How long `codex --version` may take (the npm package starts through Node)
+const CODEX_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Leaves Codex only the phone tools, like `--tools ""` does for Claude Code. The read-only sandbox alone doesn't: its
+/// shell reads every file the user can, and a ChatGPT login brings the account's apps. What stays is harmless:
+/// `apply_patch` (refused by the sandbox), a clock, and the resources of our own MCP server, which has none
+const CODEX_ISOLATION: &[&str] = &[
+    // the user's MCP servers, hooks, plugins and approvals stay out; the login is still the user's
+    "--ignore-user-config",
+    "--ignore-rules",
+    // a key this Codex doesn't know is an error, not a limit silently missing
+    "--strict-config",
+    "--sandbox",
+    "read-only",
+    "-c",
+    "approval_policy=\"never\"",
+    "-c",
+    "web_search=\"disabled\"",
+    "-c",
+    "agents.enabled=false",
+    "-c",
+    "skills.include_instructions=false",
+    "-c",
+    "skills.bundled.enabled=false",
+    "-c",
+    "project_doc_max_bytes=0",
+];
+
+/// Codex features switched off for a task (`--disable`; a name Codex doesn't know stops it at once)
+const CODEX_OFF: &[&str] = &[
+    // commands and files
+    "shell_tool",
+    "unified_exec",
+    "shell_snapshot",
+    "view_image",
+    "workspace_dependencies",
+    // the account's apps, plugins, and commands run on Codex's own events
+    "apps",
+    "plugins",
+    "remote_plugin",
+    "tool_suggest",
+    "skill_mcp_dependency_install",
+    "hooks",
+    // this machine's browser and screen
+    "browser_use",
+    "browser_use_external",
+    "browser_use_full_cdp_access",
+    "in_app_browser",
+    "computer_use",
+    // the rest that isn't the phone
+    "multi_agent",
+    "image_generation",
+    "goals",
+    "sleep_tool",
+];
+
+/// The version in `codex --version`'s output (`codex-cli 0.174.0`, `codex-cli 0.175.0-alpha.2`)
+fn codex_version(out: &str) -> Option<(u32, u32, u32)> {
+    let v = out.lines().find_map(|l| l.trim().strip_prefix("codex-cli "))?;
+    let mut n = v.split(['-', '+', ' ']).next()?.split('.').map(|p| p.parse::<u32>().ok());
+    let version = (n.next()??, n.next()??, n.next()??);
+    n.next().is_none().then_some(version)
+}
+
+/// Refuses a Codex older than [`CODEX_MIN`], or one that doesn't say its version: it couldn't be kept to the phone
+/// tools. `Err` is a message for the page
+async fn check_codex(program: &Path) -> Result<(), String> {
+    let mut cmd = agent_command(Backend::Codex, program);
+    cmd.arg("--version").stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let found = match tokio::time::timeout(CODEX_VERSION_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => codex_version(&String::from_utf8_lossy(&out.stdout)),
+        _ => None,
+    };
+    let (a, b, c) = CODEX_MIN;
+    match found {
+        Some(v) if v >= CODEX_MIN => Ok(()),
+        Some((x, y, z)) => Err(ictl_l10n::trf!(
+            "这台机器上的 Codex 是 {x}.{y}.{z}，太旧，没法限制它只用手机工具，任务没有开始。请升级到 {a}.{b}.{c} 或更新的版本（npm install -g @openai/codex）",
+            "Codex on this machine is {x}.{y}.{z}, too old to be limited to the phone tools, so the task wasn't started. Update it to {a}.{b}.{c} or later (npm install -g @openai/codex)"
+        )),
+        None => Err(ictl_l10n::trf!(
+            "查不到这台机器上 Codex 的版本（{} --version），没法确认能限制它只用手机工具，任务没有开始。需要 {a}.{b}.{c} 或更新的版本",
+            "Couldn't tell the version of Codex on this machine ({} --version), so it can't be sure to be limited to the phone tools and the task wasn't started. It needs {a}.{b}.{c} or later",
+            program.display()
+        )),
+    }
+}
+
+/// The model settings of a Codex task: the user's own configuration isn't read, so they have settings here. With an
+/// address, requests go there instead of to the login's service, with [`env::CODEX_API_KEY`] if it is set (named, not
+/// given: the command line is no place for it) and never with the login
+///
+/// [`env::CODEX_API_KEY`]: ictl_protocol::env::CODEX_API_KEY
+fn codex_model_args(get: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    use ictl_protocol::env;
+    let q = |v: &str| Value::from(v).to_string();
+    let mut set = Vec::new();
+    if let Some(model) = get(env::CODEX_MODEL) {
+        set.push(format!("model={}", q(&model)));
+    }
+    if let Some(effort) = get(env::CODEX_EFFORT) {
+        set.push(format!("model_reasoning_effort={}", q(&effort)));
+    }
+    if let Some(url) = get(env::CODEX_BASE_URL) {
+        let key = get(env::CODEX_API_KEY).map(|_| format!(",env_key={}", q(env::CODEX_API_KEY))).unwrap_or_default();
+        set.push("model_provider=\"iphone-control\"".into());
+        set.push(format!(
+            "model_providers.iphone-control={{name=\"iphone-control\",base_url={},wire_api=\"responses\"{key}}}",
+            q(&url)
+        ));
+    }
+    set.into_iter().flat_map(|v| ["-c".to_owned(), v]).collect()
+}
+
+/// The agent's program, without the variables it has no use for
+fn agent_command(backend: Backend, program: &Path) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(program);
+    for k in HIDDEN_FROM_AGENT {
+        cmd.env_remove(k);
+    }
+    if backend != Backend::Codex {
+        cmd.env_remove(ictl_protocol::env::CODEX_API_KEY);
+    }
+    cmd
+}
+
 /// The agent's working directory under `base`: this user's own (0700, not a link). The agent reads what is there
 /// (`CLAUDE.md`, `AGENTS.md`, `.claude/`), so in a shared directory such as `/tmp` a name made by someone else first
 /// isn't used: then one made just now, which nobody else can have
@@ -318,6 +447,9 @@ impl Agents {
                 backend.id()
             ));
         };
+        if backend == Backend::Codex {
+            check_codex(&program).await?;
+        }
         // the daemon resolves names and refuses an app the phone doesn't have
         let (opened, lease) = protocol::open_task(&self.socket, prompt, backend.id(), &apps).await?;
         let id = opened.id.clone();
@@ -397,11 +529,8 @@ impl Agents {
         apps: &[String],
     ) -> anyhow::Result<()> {
         let token_file = TokenFile::new(&self.tokens, token)?;
-        let mut cmd = tokio::process::Command::new(program);
+        let mut cmd = agent_command(backend, program);
         cmd.args(self.agent_args(backend, &token_file.0, prompt, apps));
-        for k in HIDDEN_FROM_AGENT {
-            cmd.env_remove(k);
-        }
         cmd.current_dir(&self.workdir)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -552,14 +681,11 @@ impl Agents {
                 // TOML values; a JSON string is a valid TOML basic string
                 let q = |v: &str| Value::from(v).to_string();
                 let env_toml = env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
-                vec![
-                    s("exec"),
-                    s("--json"),
-                    s("--skip-git-repo-check"),
-                    s("--ephemeral"),
-                    // the agent's own shell can read but not change anything; it is told to use only the phone tools
-                    s("--sandbox"),
-                    s("read-only"),
+                let mut args = vec![s("exec"), s("--json"), s("--skip-git-repo-check"), s("--ephemeral")];
+                args.extend(CODEX_ISOLATION.iter().map(|a| s(a)));
+                args.extend(CODEX_OFF.iter().flat_map(|f| [s("--disable"), s(f)]));
+                args.extend(codex_model_args(&ictl_protocol::env::get));
+                args.extend([
                     s("-C"),
                     self.workdir.to_string_lossy().into_owned(),
                     s("-c"),
@@ -586,7 +712,8 @@ impl Agents {
                     s("suppress_unstable_features_warning=true"),
                     s("--"),
                     format!("{guide}\n\n{}{prompt}", ictl_l10n::tr!("任务：", "Task: ")),
-                ]
+                ]);
+                args
             }
         }
     }
@@ -847,6 +974,97 @@ mod tests {
                 );
             });
         }
+    }
+
+    /// Codex gets nothing but the phone tools. Which options that takes was measured against what it offers the model
+    /// (docs/decisions.md D23): dropping one here gives a task the user's files or account back
+    #[test]
+    fn codex_is_left_only_the_phone_tools() {
+        let agents = Agents::new(Path::new("/nonexistent/ctl.sock")).unwrap();
+        let args = agents.agent_args(Backend::Codex, Path::new("/x/t.token"), "Open Maps", &[]);
+        let options = &args[..args.iter().position(|a| a == "--").unwrap()];
+        for flag in ["--ignore-user-config", "--ignore-rules", "--strict-config", "--ephemeral"] {
+            assert!(options.iter().any(|a| a == flag), "{flag}");
+        }
+        let has = |k: &str, v: &str| options.windows(2).any(|w| w[0] == k && w[1] == v);
+        assert!(has("--sandbox", "read-only"));
+        for off in
+            ["shell_tool", "unified_exec", "view_image", "apps", "plugins", "hooks", "browser_use", "computer_use"]
+        {
+            assert!(has("--disable", off), "{off}");
+        }
+        for set in [
+            "approval_policy=\"never\"",
+            "web_search=\"disabled\"",
+            "agents.enabled=false",
+            "skills.include_instructions=false",
+            "skills.bundled.enabled=false",
+        ] {
+            assert!(has("-c", set), "{set}");
+        }
+        assert!(!options.iter().any(|a| a == "--enable" || a.contains("bypass")));
+    }
+
+    #[test]
+    fn codex_s_model_settings_come_from_here_and_the_key_stays_off_the_command_line() {
+        use ictl_protocol::env;
+        fn with(vars: &[(&str, &str)]) -> Vec<String> {
+            codex_model_args(&|k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()))
+        }
+        assert!(with(&[]).is_empty(), "Codex's own defaults");
+        assert_eq!(
+            with(&[(env::CODEX_MODEL, "a\"b"), (env::CODEX_EFFORT, "high")]),
+            ["-c", "model=\"a\\\"b\"", "-c", "model_reasoning_effort=\"high\""]
+        );
+        let url = (env::CODEX_BASE_URL, "http://127.0.0.1:9/v1");
+        let open = with(&[url]).join(" ");
+        assert!(
+            open.contains("model_provider=\"iphone-control\"") && open.contains("base_url=\"http://127.0.0.1:9/v1\"")
+        );
+        assert!(!open.contains("env_key"), "no key set, none asked for: {open}");
+        let keyed = with(&[url, (env::CODEX_API_KEY, "sk-secret")]).join(" ");
+        assert!(keyed.contains(&format!("env_key=\"{}\"", env::CODEX_API_KEY)), "{keyed}");
+        assert!(!keyed.contains("sk-secret"), "{keyed}");
+        assert!(with(&[(env::CODEX_API_KEY, "sk-secret")]).is_empty(), "a key is only for an address of one's own");
+        // Claude Code has no use for it
+        let hidden = |b| {
+            let cmd = agent_command(b, Path::new("x"));
+            cmd.as_std().get_envs().any(|(k, v)| k == env::CODEX_API_KEY && v.is_none())
+        };
+        assert!(hidden(Backend::Claude) && !hidden(Backend::Codex));
+    }
+
+    #[test]
+    fn codex_versions() {
+        assert_eq!(codex_version("codex-cli 0.174.0\n"), Some((0, 174, 0)));
+        assert_eq!(codex_version("WARNING: x\ncodex-cli 0.175.0-alpha.2\n"), Some((0, 175, 0)));
+        for bad in ["", "codex 1", "codex-cli", "codex-cli 0.174", "codex-cli 0.x.1", "codex-cli 1.2.3.4"] {
+            assert_eq!(codex_version(bad), None, "{bad:?}");
+        }
+    }
+
+    /// Too old, silent or broken: no task, and the page is told what to do
+    #[tokio::test]
+    async fn a_codex_that_can_t_be_limited_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+            p
+        };
+        let (a, b, c) = CODEX_MIN;
+        let ok = fake("ok", &format!("echo codex-cli {a}.{b}.{c}"));
+        assert_eq!(check_codex(&ok).await, Ok(()));
+        let old = fake("old", &format!("echo codex-cli {a}.{}.9", b - 1));
+        let e = check_codex(&old).await.unwrap_err();
+        assert!(e.contains(&format!("{a}.{}.9", b - 1)) && e.contains(&format!("{a}.{b}.{c}")), "{e}");
+        for (name, body) in [("silent", "true"), ("broken", "echo codex-cli 9.0.0; exit 1")] {
+            let e = check_codex(&fake(name, body)).await.unwrap_err();
+            assert!(e.contains("--version"), "{name}: {e}");
+        }
+        assert!(check_codex(&dir.path().join("missing")).await.is_err());
     }
 
     #[test]

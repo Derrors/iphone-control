@@ -6,6 +6,14 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+### Fixes
+
+- Tasks the control page gives to Codex now get only the phone tools: Codex's shell, file, web, browser, app, plugin, hook and sub-agent features are off, and your own Codex configuration isn't read (#321).
+
+### Upgrade notes
+
+- Control page tasks with Codex need Codex 0.160.0 or later; an older one is refused with a message. They no longer use the model and reasoning effort in `~/.codex/config.toml`: set `IPHONE_CONTROL_CODEX_MODEL` and `IPHONE_CONTROL_CODEX_EFFORT` in the settings file instead, and `IPHONE_CONTROL_CODEX_BASE_URL` with `IPHONE_CONTROL_CODEX_API_KEY` for a model service of your own (#321).
+
 ## [0.4.0] - 2026-12-08
 
 Major architecture, performance, and stability release: faster iOS 27+ native control and shared GPU video transcoding, hardened 24x7 operation and remote HTTP MCP session continuity, tunnel and accessibility stall fixes, and improved auto-unlock reliability.

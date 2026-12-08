@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+### 修复
+
+- 控制台交给 Codex 的任务现在只有手机工具：Codex 的命令、文件、网页、浏览器、App、插件、hooks 和子代理都关掉，也不读你自己的 Codex 配置（#321）。
+
+### 升级注意事项
+
+- 控制台用 Codex 执行任务需要 Codex 0.160.0 或更新的版本，太旧会拒绝并提示升级。这些任务不再用 `~/.codex/config.toml` 里的模型和推理强度：改在设置文件里设 `IPHONE_CONTROL_CODEX_MODEL`、`IPHONE_CONTROL_CODEX_EFFORT`；要用自己的模型服务，设 `IPHONE_CONTROL_CODEX_BASE_URL` 和 `IPHONE_CONTROL_CODEX_API_KEY`（#321）。
+
 ## [0.4.0] - 2026-12-08
 
 重大架构、性能与稳定性升级：iOS 27+ 原生控制与共享 GPU 视频转码进一步提速，加固 24×7 长期运行与远程 HTTP MCP 会话续连及跨设备防护，集中修复隧道/无障碍卡死与多种自动解锁场景问题。

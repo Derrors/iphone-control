@@ -75,6 +75,11 @@ pub const VIEWER_TLS_CERT: &str = "IPHONE_CONTROL_VIEWER_TLS_CERT";
 pub const VIEWER_TLS_KEY: &str = "IPHONE_CONTROL_VIEWER_TLS_KEY";
 pub const VIEWER_CODEC: &str = "IPHONE_CONTROL_VIEWER_CODEC";
 pub const VIEWER_QP: &str = "IPHONE_CONTROL_VIEWER_QP";
+// its Codex tasks, which don't read the user's own Codex configuration
+pub const CODEX_MODEL: &str = "IPHONE_CONTROL_CODEX_MODEL";
+pub const CODEX_EFFORT: &str = "IPHONE_CONTROL_CODEX_EFFORT";
+pub const CODEX_BASE_URL: &str = "IPHONE_CONTROL_CODEX_BASE_URL";
+pub const CODEX_API_KEY: &str = "IPHONE_CONTROL_CODEX_API_KEY";
 
 // instances (docs/dev/multi-instance-plan.md): which one a command, service or MCP server is for, and the id
 // `instance add` gives it (in its registry file, `instances/<name>.env`)
@@ -134,6 +139,10 @@ pub const ALL: &[Var] = &[
     var(VIEWER_TLS_KEY, Kind::Setting, true),
     var(VIEWER_CODEC, Kind::Setting, true),
     var(VIEWER_QP, Kind::Setting, true),
+    var(CODEX_MODEL, Kind::Setting, true),
+    var(CODEX_EFFORT, Kind::Setting, true),
+    var(CODEX_BASE_URL, Kind::Setting, true),
+    var(CODEX_API_KEY, Kind::Setting, true),
     var(INSTANCE, Kind::Setting, false),
     var(INSTANCE_ID, Kind::Given, false),
     var(URL, Kind::Setting, false),

@@ -10,6 +10,8 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 - Tasks the control page gives to Codex now get only the phone tools: Codex's shell, file, web, browser, app, plugin, hook and sub-agent features are off, and your own Codex configuration isn't read (#321).
 - After the cable is unplugged, control over Wi-Fi comes back within seconds when the phone's Wi-Fi side isn't reachable right away, instead of after about a minute; actions waiting for the switch keep waiting (#322).
+- On iOS 27+, keys and touches are lost far less often over Wi-Fi: locking the phone after it was idle no longer fails when the link stalls, and auto-unlock rarely has to enter the passcode again (#323).
+- On iOS 27+, an action no longer waits 8 seconds when the phone doesn't answer the connection to its accessibility service: the connection is rebuilt after 3, and the log says so (#323).
 
 ### Upgrade notes
 

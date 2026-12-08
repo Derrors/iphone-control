@@ -143,21 +143,53 @@ const KEY_LEFT_GUI: u64 = 0xE3;
 const KEY_V: u64 = 0x19;
 const KEY_A: u64 = 0x04;
 
-/// How long after `IndigoHidClient::connect_rsd` the first Indigo HID event waits before sending.
+/// How long after the phone has the Indigo client's handshake ([`keys_ready_at`]) the first Indigo HID event waits
+/// before sending.
 ///
 /// `RemoteXpcClient::do_handshake` is one-way (no server reply), and `IndigoHidClient` is connected
 /// last in [`HidSession::open`]. Sending [`Button::Lock`] right after `connect_rsd` is silently dropped
 /// even after waiting 1000 ms post-`media::start` (iPhone16,2, iOS 27.2.1, USB: 0/8 at 0 ms, 0/3 at
 /// 5 ms, 0/6 at 10 ms, 0/3 at 15 ms, 3/6 at 20 ms, 5/5 at 50 ms, 3/3 at 100 ms, 20/20 cold at 200 ms,
-/// both after daemon restart and after HID idle-close; Wi-Fi: 1/3 at 0 ms, 3/3 at 20/50/100 ms, 8/10
-/// cold at 200 ms — occasional Wi-Fi misses remain and are caught as errors by lock verification rather
-/// than reported as locked). Applied lazily before the first Indigo event only, so cold touch taps
-/// (e.g. 6× per auto-unlock) pay zero extra latency.
+/// both after daemon restart and after HID idle-close). Applied lazily before the first Indigo event only,
+/// so cold touch taps (e.g. 6× per auto-unlock) don't wait for it.
+///
+/// Counted from when the handshake was *sent*, a link that stalled for longer delivered it together with the
+/// key, which was lost: with everything sent to the phone held back from the handshake on (USB), locking
+/// worked 9 of 9 times at up to 190 ms and 0 of 3 at 300 ms. Wi-Fi stalls like that now and then (8/10 cold).
 const INDIGO_SETTLE: Duration = Duration::from_millis(200);
 
 /// Remaining settle wait before the first Indigo event on a cold session, consuming `ready_at`.
 fn take_indigo_wait(ready_at: &mut Option<tokio::time::Instant>, now: tokio::time::Instant) -> Option<Duration> {
     ready_at.take()?.checked_duration_since(now).filter(|d| !d.is_zero())
+}
+
+/// How long the phone may take to answer [`reached_phone`]; past it the wait is counted from then on, as it would be
+/// without an answer
+const REACH_WAIT: Duration = Duration::from_secs(2);
+
+/// Waits until the phone has received everything sent to it so far. HID events and the clients' handshakes get no
+/// reply, so when they were sent says nothing about when they arrived; this asks for the list of HID services, which
+/// does. All connections of a tunnel share one ordered stream, so the answer covers the Indigo client's too.
+/// False when no answer came in [`REACH_WAIT`]
+async fn reached_phone<R: ReadWrite>(touch: &mut UniversalHidServiceClient<R>) -> bool {
+    match tokio::time::timeout(REACH_WAIT, touch.list_connected_services()).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(e)) => {
+            tracing::debug!("HID services not listed: {e}");
+            false
+        }
+        Err(_) => {
+            tracing::debug!("HID services not listed within {REACH_WAIT:?}");
+            false
+        }
+    }
+}
+
+/// When the first Indigo event may be sent: [`INDIGO_SETTLE`] after the phone has the handshakes sent just now. Also
+/// whether the phone answered
+async fn keys_ready_at<R: ReadWrite>(touch: &mut UniversalHidServiceClient<R>) -> (tokio::time::Instant, bool) {
+    let answered = reached_phone(touch).await;
+    (tokio::time::Instant::now() + INDIGO_SETTLE, answered)
 }
 
 pub struct HidSession {
@@ -173,6 +205,9 @@ pub struct HidSession {
     indigo: IndigoHidClient<Box<dyn ReadWrite>>,
     /// Deadline before the first Indigo event on this session (`None` once waited or elapsed).
     indigo_ready_at: Option<tokio::time::Instant>,
+    /// The phone answers [`reached_phone`]. Not asked again once it didn't: a late answer would be taken for the next
+    /// one's
+    answers: bool,
 }
 
 impl HidSession {
@@ -188,13 +223,14 @@ impl HidSession {
             limit(ictl_l10n::text!("连接 HID 服务", "connect to the HID service"), Duration::from_secs(20), async {
                 // backboardd 要一点时间把 HID 设备和刚授权的媒体流对上
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                let touch = UniversalHidServiceClient::connect_rsd(adapter, handshake).await?;
+                let mut touch = UniversalHidServiceClient::connect_rsd(adapter, handshake).await?;
                 let indigo = IndigoHidClient::connect_rsd(adapter, handshake).await?;
-                Ok::<_, DeviceError>((touch, indigo, tokio::time::Instant::now() + INDIGO_SETTLE))
+                let ready = keys_ready_at(&mut touch).await;
+                Ok::<_, DeviceError>((touch, indigo, ready))
             })
             .await;
         match clients {
-            Ok((touch, indigo, indigo_ready_at)) => Ok(Self {
+            Ok((touch, indigo, (indigo_ready_at, answers))) => Ok(Self {
                 screen: screen.portrait(),
                 rotation: Rotation::Portrait,
                 contact: None,
@@ -203,6 +239,7 @@ impl HidSession {
                 touch,
                 indigo,
                 indigo_ready_at: Some(indigo_ready_at),
+                answers,
             }),
             Err(e) => {
                 // 媒体流已经起来了：不停掉的话手机端会一直挂着它
@@ -216,6 +253,15 @@ impl HidSession {
     async fn wait_indigo_ready(&mut self) {
         if let Some(wait) = take_indigo_wait(&mut self.indigo_ready_at, tokio::time::Instant::now()) {
             tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// Waits until the phone has received the events sent so far, for a limited time
+    pub async fn wait_arrived(&mut self) {
+        if self.answers {
+            // cancelled halfway, the answer is still to come: not asked again either
+            self.answers = false;
+            self.answers = reached_phone(&mut self.touch).await;
         }
     }
 
@@ -328,6 +374,9 @@ impl HidSession {
         limit(ictl_l10n::text!("HID 按键", "HID key press"), Duration::from_secs(10), async {
             self.wait_indigo_ready().await;
             self.indigo.send_button(page, code, ButtonState::Down).await?;
+            // held from when the phone has it: released in the same instant, as a stalled link delivers the two, the
+            // press does nothing (power key held back 400 ms over USB: 0 of 4)
+            self.wait_arrived().await;
             tokio::time::sleep(Duration::from_millis(hold)).await;
             Ok(self.indigo.send_button(page, code, ButtonState::Up).await?)
         })
@@ -496,6 +545,63 @@ mod tests {
         assert_eq!(Button::parse("volume_up"), Some(Button::VolumeUp));
         assert_eq!(Button::parse("home"), Some(Button::Home));
         assert_eq!(Button::parse("foo"), None);
+    }
+
+    /// A touch client and a phone that answers its request for the HID services `after` it arrived, or never
+    async fn touch_client(after: Option<Duration>) -> UniversalHidServiceClient<Box<dyn ReadWrite>> {
+        use idevice::xpc::{Dictionary, XPCMessage, XPCObject};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (ours, mut theirs) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move {
+            let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+            loop {
+                let n = theirs.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                got.extend_from_slice(&buf[..n]);
+                if let Some(after) = after
+                    && got.windows(17).any(|w| w.eq_ignore_ascii_case(b"connectedServices"))
+                {
+                    got.clear();
+                    tokio::time::sleep(after).await;
+                    let mut d = Dictionary::new();
+                    d.insert("connectedServices".into(), XPCObject::Array(Vec::new()));
+                    let body = XPCMessage::new(None, Some(XPCObject::Dictionary(d)), None).encode(1).unwrap();
+                    // an HTTP/2 DATA frame on the reply channel (stream 3)
+                    let mut frame = (body.len() as u32).to_be_bytes()[1..].to_vec();
+                    frame.extend([0, 0, 0, 0, 0, 3]);
+                    frame.extend(body);
+                    theirs.write_all(&frame).await.unwrap();
+                }
+            }
+        });
+        UniversalHidServiceClient::from_stream(Box::new(ours)).await.unwrap()
+    }
+
+    /// #335: the wait before the first key was counted from when the handshake was sent. A link that held it back for
+    /// longer delivered both at once, and the phone dropped the key
+    #[tokio::test(start_paused = true)]
+    async fn the_first_key_waits_from_when_the_phone_has_the_handshake() {
+        for stall in [Duration::ZERO, Duration::from_millis(300), Duration::from_millis(1500)] {
+            let mut touch = touch_client(Some(stall)).await;
+            let sent = tokio::time::Instant::now();
+            let (ready, answered) = keys_ready_at(&mut touch).await;
+            assert!(answered, "{stall:?}");
+            assert!(ready - sent >= stall + INDIGO_SETTLE, "{stall:?}: {:?}", ready - sent);
+            assert!(reached_phone(&mut touch).await, "asked again on the same connection");
+        }
+    }
+
+    /// A phone that doesn't answer costs [`REACH_WAIT`], not the session
+    #[tokio::test(start_paused = true)]
+    async fn a_phone_that_does_not_answer_is_waited_for_only_so_long() {
+        let mut touch = touch_client(None).await;
+        let sent = tokio::time::Instant::now();
+        let (ready, answered) = keys_ready_at(&mut touch).await;
+        assert!(!answered);
+        let waited = ready - sent;
+        assert!(waited >= REACH_WAIT + INDIGO_SETTLE && waited < REACH_WAIT * 2, "{waited:?}");
     }
 
     #[test]

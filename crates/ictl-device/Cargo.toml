@@ -29,6 +29,7 @@ mdns-sd.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 ictl-fs = { workspace = true, features = ["test-hooks"] }
 base64.workspace = true
 serde_json.workspace = true

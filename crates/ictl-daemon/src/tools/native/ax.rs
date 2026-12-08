@@ -82,6 +82,16 @@ pub(super) async fn run_ax_retry<Out, Ops: AxRetryOps<Out>>(
         if tunnel_timed_out(&r) {
             ops.drop_tunnel().await;
             if !std::mem::replace(&mut rebuilt, true) {
+                // the action goes on and succeeds, only later: without this line nothing says why it took long
+                if let Err(e) = &r {
+                    tracing::info!(
+                        "{}",
+                        ictl_l10n::log_trf!(
+                            "隧道没有应答，重建后再试一次：{e}",
+                            "The tunnel didn't answer, rebuilding it and trying once more: {e}"
+                        )
+                    );
+                }
                 continue;
             }
         }

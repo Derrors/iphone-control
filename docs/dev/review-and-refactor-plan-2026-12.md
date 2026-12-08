@@ -122,7 +122,7 @@ macOS（arm64，Darwin 27.2.0，未装 `ffmpeg`）+ iPhone（iPhone19,7，iOS 27
 
 ## 六、已知遗留项
 
-- **按 Home 偶发一次 8.86 秒，原因不明**。2026-12-07 在 `f46f48a` 上「打开时钟、不点标签、直接按 Home」40 轮里出现 1 次，按键最终返回，没有重启 `axauditd`，info 日志里没有记录。随后开着调试日志把同一组重跑 200 轮，没有复现（最慢 1.69 秒）。在 `d4c484b`（iPhone19,7）上复测 30 轮同样未复现（最慢 1.14 秒）。用户决定先不查，再次出现时打开 `ICTL_LOG` 的 debug 级别取证。
+- **按 Home 偶发一次 8.86 秒**。2026-12-07 在 `f46f48a` 上「打开时钟、不点标签、直接按 Home」40 轮里出现 1 次，按键最终返回，没有重启 `axauditd`，info 日志里没有记录。随后开着调试日志把同一组重跑 200 轮，没有复现（最慢 1.69 秒）。在 `d4c484b`（iPhone19,7）上复测 30 轮同样未复现（最慢 1.14 秒）。2026-12-08 查到慢在哪一步：重连无障碍服务时端口连接没有应答，等满 8 秒才重建隧道；在真机上让它无应答一次，耗时同样是 8.86 秒。已把这一步的时限缩短到 3 秒（实测 3.87 秒），并在重建时记日志（#323，回归用例 336）。手机为什么没有应答仍不明。
 - **macOS 上 USB → Wi-Fi 拔线首连命中 60 秒退避（实测 68.4 秒恢复）**。2026-12-07 在 `d4c484b`（macOS + iPhone19,7）上拔掉 USB 后 10 ms，`native_online` 立即经 `usbmuxd` 的 Wi-Fi 连接建隧道报 `Developer disk image: idevice: device socket io failed`（此时无线通道尚未就绪），随后命中 `machine.rs` 的通用初始退避 `BACKOFF_START = 60s`，68.4 s 后下一轮巡检一次就绪。已修（#322，回归用例 334）：刚换链路时先短间隔重试；macOS 真机待复测。
 - **macOS 默认 `usbmuxd` 在手机断网恢复 Wi-Fi 后未自动重列 Wi-Fi 端点**。同一实测中，手机开飞行模式约 15 秒再恢复 Wi-Fi 后，局域网 Bonjour（`_apple-mobdev2._tcp`）已正常广播，但 macOS 默认 `ICTL_WIFI_DISCOVERY=auto`（`usbmuxd`）超过 3 分钟未重新列出 Wi-Fi 设备（插回 USB 重启后仍仅见 `USB`）；切到自研 Bonjour 发现 `ICTL_WIFI_DISCOVERY=self` 后 1.77 s 即找回设备、3.86 s 就绪。
 

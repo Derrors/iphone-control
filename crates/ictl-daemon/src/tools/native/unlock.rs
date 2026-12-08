@@ -80,9 +80,22 @@ async fn read_lock_screen(d: &Daemon, g: &mut Inner) -> crate::error::Result<(el
 /// every key. Unlocks while it lost them, by how long the session stayed open after the touch (iPhone19,7,
 /// iOS 27.2.1, one daemon, the waits taken in turn): 0 ms 0 of 9, 50 ms 0 of 3, 100 ms 0 of 3, 150 ms 1 of 3,
 /// 200 ms 3 of 4, 250 ms 5 of 5, 350 ms 3 of 3. An unlock takes about 1.5 s longer for it (8.3 s without)
+///
+/// Counted from when the phone has the touch ([`touch_arrived`]), not from when it was sent. With that and the answer
+/// waited for when the session opens, unlocks over Wi-Fi lost a key once in 46, without 7 times in 44 (iPhone16,2,
+/// iOS 27.2.1, the same evening). Why the phone drops them isn't known: the lost touches were sent and closed at the
+/// same times as the others, and holding touch and close back to arrive together lost none of 36 over USB
 pub(super) const TOUCH_LANDS: Duration = Duration::from_millis(350);
 
-/// How much longer the HID session has to stay open for the last touch sent over it to count, `since` it was sent
+/// Waits until the phone has the touch just sent, and counts [`TOUCH_LANDS`] from then
+async fn touch_arrived(g: &mut Inner) {
+    if let Some(h) = g.session.tunnel.as_mut().and_then(ictl_device::Tunnel::open_hid) {
+        h.wait_arrived().await;
+        g.session.hid.used = Some(Instant::now());
+    }
+}
+
+/// How much longer the HID session has to stay open for the last touch sent over it to count, `since` it arrived
 pub(super) fn touch_lands_in(since: Option<Duration>) -> Option<Duration> {
     TOUCH_LANDS.checked_sub(since?).filter(|d| !d.is_zero())
 }
@@ -142,11 +155,15 @@ impl Screen for NativeScreen<'_> {
 
     async fn swipe(&mut self, from: (f64, f64), to: (f64, f64), ms: u64) -> ScreenResult<()> {
         let seconds = ms as f64 / 1000.0;
-        self.d.hid_do_rotated(self.g, None, move |h| Box::pin(h.drag(from, to, seconds))).await.map_err(step)
+        self.d.hid_do_rotated(self.g, None, move |h| Box::pin(h.drag(from, to, seconds))).await.map_err(step)?;
+        touch_arrived(self.g).await;
+        Ok(())
     }
 
     async fn tap(&mut self, x: f64, y: f64, _press_ms: u64) -> ScreenResult<()> {
-        self.d.native_tap(self.g, x, y).await.map_err(step)
+        self.d.native_tap(self.g, x, y).await.map_err(step)?;
+        touch_arrived(self.g).await;
+        Ok(())
     }
 
     async fn elements(&mut self) -> ScreenResult<Vec<elements::Element>> {

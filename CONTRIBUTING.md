@@ -32,7 +32,7 @@ node --test tests/viewer/*.test.mjs
 # headless Chrome / Chromium CDP smoke test (Node 22, no packages; isolated temp dir & mock daemon, no device touched)
 node tests/viewer/smoke.mjs --binary target/debug/iphone-control
 # vendor/ is upstream code and isn't formatted; check only this repository's packages:
-for p in ictl-types ictl-ax ictl-fs ictl-ui ictl-l10n ictl-webinspector ictl-device ictl-wda ictl-sign ictl-unlock ictl-daemon ictl-mcp ictl-protocol ictl-video ictl-update ictl-viewer iphone-control; do cargo fmt -p $p -- --check; done
+for p in ictl-types ictl-imaging ictl-ax ictl-fs ictl-ui ictl-l10n ictl-webinspector ictl-device ictl-wda ictl-sign ictl-unlock ictl-daemon ictl-mcp ictl-protocol ictl-video ictl-update ictl-viewer iphone-control; do cargo fmt -p $p -- --check; done
 ```
 
 Or, without Rust installed:

@@ -12,6 +12,7 @@ description = "守护进程：状态机、usbmuxd 看护、重签、通知、控
 [dependencies]
 libc.workspace = true
 ictl-fs.workspace = true
+ictl-imaging.workspace = true
 ictl-l10n.workspace = true
 ictl-webinspector.workspace = true
 ictl-ax.workspace = true
@@ -29,12 +30,11 @@ serde_json.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
-image.workspace = true
-png.workspace = true
 base64.workspace = true
 sha2.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 ictl-fs = { workspace = true, features = ["test-hooks"] }
+ictl-imaging = { workspace = true, features = ["test-hooks"] }
 ictl-wda = { workspace = true, features = ["test-hooks"] }

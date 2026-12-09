@@ -1,0 +1,23 @@
+[package]
+name = "ictl-imaging"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "截图流式解码、点坐标缩放、局部放大、JPEG 编码与画面变化缩略图"
+
+[features]
+# Exposes test-only synthetic image constructors so callers (e.g. ictl-daemon tests) need no direct `image` dep.
+test-hooks = []
+
+[dependencies]
+ictl-l10n.workspace = true
+ictl-types.workspace = true
+image.workspace = true
+png.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true

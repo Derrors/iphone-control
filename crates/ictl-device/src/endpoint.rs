@@ -1,7 +1,7 @@
 //! usbmuxd discovery. Listings and notifications do not contact the phones.
 use idevice::usbmuxd::{Connection, UsbmuxdDevice};
 
-pub use ictl_protocol::Link;
+pub use ictl_types::Link;
 
 use crate::{QUERY, Result, UsbDevice, limit, usbmuxd_addr};
 

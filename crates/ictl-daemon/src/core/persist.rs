@@ -317,14 +317,6 @@ impl Persisted {
         let snapshot = self.clone();
         tokio::task::spawn_blocking(move || snapshot.try_save(&path)).await.map_err(std::io::Error::other)?
     }
-
-    pub(crate) fn screen_size_for(&self, udid: Option<&str>) -> Option<ictl_device::ScreenSize> {
-        self.screen_for(udid).map(|s| ictl_device::ScreenSize { width: s.width, height: s.height })
-    }
-
-    pub(crate) fn record_screen_size(&mut self, udid: &str, size: ictl_device::ScreenSize) -> bool {
-        self.record_screen(udid, ictl_protocol::ScreenSize { width: size.width, height: size.height })
-    }
 }
 
 /// Atomically moves a corrupt JSON file beside itself as `<name>.corrupt` (or `<name>.corrupt.<unix_secs>[.<n>]`

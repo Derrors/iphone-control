@@ -25,6 +25,7 @@ mod query;
 #[cfg(test)]
 mod tests;
 
+pub use ictl_types::ScreenSize;
 pub use lock::{
     CoverSheet, cover_sheet, delete_key, keypad, parse_passcode_value, passcode_field, use_passcode_button,
 };
@@ -76,13 +77,6 @@ pub struct Rect {
     pub y: f64,
     pub w: f64,
     pub h: f64,
-}
-
-/// 屏幕逻辑尺寸（点）
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct ScreenSize {
-    pub width: f64,
-    pub height: f64,
 }
 
 /// 界面相对设备竖放转了多少（WDA `GET /rotation` 的 z；`/orientation`、SpringBoard 报的方向也换成它）。HID 触摸始终按设备竖放的坐标解释，

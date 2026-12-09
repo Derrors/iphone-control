@@ -341,7 +341,7 @@ impl Daemon {
         let size = match root.filter(|r| r.width > 1.0 && r.height > 1.0) {
             Some(r) => {
                 if let Some(udid) = g.conn.device.as_ref().map(|d| d.udid.clone())
-                    && g.persisted.record_screen_size(&udid, r.portrait())
+                    && g.persisted.record_screen(&udid, r.portrait())
                 {
                     g.persisted.save_async(self.cfg.state_file()).await;
                 }

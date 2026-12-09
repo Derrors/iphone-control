@@ -191,7 +191,7 @@ impl Daemon {
             Route::Native => true,
             Route::Hid | Route::Unavailable => false,
         };
-        let saved = g.persisted.screen_size_for(g.conn.device.as_ref().map(|d| d.udid.as_str()));
+        let saved = g.persisted.screen_for(g.conn.device.as_ref().map(|d| d.udid.as_str()));
         // 原生控制每次读界面都记下尺寸（[`Self::ax_read`]）：按现在的方向给
         if native && let Some(s) = saved {
             let landscape = g.dev.last_rotation().is_some_and(|(_, r)| r.is_landscape());

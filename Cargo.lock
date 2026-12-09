@@ -2022,7 +2022,7 @@ dependencies = [
  "ictl-ax",
  "ictl-fs",
  "ictl-l10n",
- "ictl-protocol",
+ "ictl-types",
  "ictl-ui",
  "ictl-webinspector",
  "idevice",
@@ -2076,6 +2076,7 @@ version = "0.4.1"
 dependencies = [
  "ictl-fs",
  "ictl-l10n",
+ "ictl-types",
  "libc",
  "serde",
  "serde_json",
@@ -2109,13 +2110,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ictl-types"
+version = "0.4.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ictl-ui"
 version = "0.4.1"
 dependencies = [
  "ictl-l10n",
+ "ictl-types",
  "quick-xml",
  "regex",
- "serde",
  "tracing",
 ]
 

@@ -40,7 +40,9 @@ pub const MAX_WAIT_MS: u64 = 30_000;
 pub const MAX_WEB_EVAL_MS: u64 = 60_000;
 
 mod dispatch;
+pub(crate) use dispatch::admit as dispatch_admit;
 mod persist;
+pub(crate) use persist::backup_corrupt_file;
 #[cfg(test)]
 pub(crate) mod tests;
 mod unlock;
@@ -429,8 +431,8 @@ impl SessionCaches {
 /// Background signing health, automatic re-signing cadence, and notification deduplication.
 pub(crate) struct UpkeepState {
     pub dedup: Dedup,
-    /// 各设备最近一次因为证书自动重签的时间（按 UDID，换设备、重插也记着）：[`crate::supervise::resign::CERT_HEAL_EVERY`] 内
-    /// 不再自动重签同一台，免得重签也治不好时反复签
+    /// 各设备证书自愈冷却截止时刻（按大写 UDID，换设备、重插也记着）：拿到确定结论（证书健康或决定重签）后冷却
+    /// [`crate::supervise::resign::CERT_HEAL_EVERY`]，联网查不到时短冷却 [`crate::supervise::resign::CERT_HEAL_RETRY_AFTER_UNKNOWN`]
     pub cert_heals: HashMap<String, Instant>,
     /// 本机的签名证书还在不在团队里，和查的时间（会话检查、自动重签前联网查；doctor 显示它，不在持锁时联网）
     pub own_cert: Option<(Instant, bool)>,
@@ -496,6 +498,9 @@ pub struct Daemon {
     /// A re-signing/install thread is currently running (cleared via RAII [`crate::supervise::resign::ResignGuard`],
     /// even if the requesting future is cancelled or the blocking task panics).
     pub(crate) resigning: Arc<std::sync::atomic::AtomicBool>,
+    /// Devices with an in-flight `heal_certificate` check/run (normalized uppercase UDID); deduplicates concurrent
+    /// heal tasks without burning the 6-hour `cert_heals` cooldown before a re-sign is actually initiated.
+    pub(crate) cert_healing: std::sync::Mutex<HashSet<String>>,
     /// Held while the selected device changes, and while a task is opened (docs/dev/multi-instance-plan.md 4.1):
     /// waited for before taking the device lock. Supervision checks this latch before taking `inner`.
     pub(crate) select_latch: tokio::sync::Mutex<()>,
@@ -527,7 +532,24 @@ pub struct Daemon {
     /// Test-only mock device sink capturing `install:<path>` / `uninstall:<bid>` calls right at device submission.
     #[cfg(test)]
     pub(crate) test_device_ops: std::sync::Mutex<Option<Arc<std::sync::Mutex<Vec<String>>>>>,
+    /// Test-only interceptor for `Daemon::web_eval` so unit tests can exercise `Lane::Web` through `Daemon::handle`
+    /// without a real Web Inspector device.
+    #[cfg(test)]
+    pub(crate) test_web_eval: std::sync::Mutex<Option<TestWebEvalHook>>,
+    /// Test-only interceptor for `Daemon::check_own_certificate` so cert-heal cooldown tests run without network calls.
+    #[cfg(test)]
+    pub(crate) test_check_own_cert: std::sync::Mutex<Option<TestCheckOwnCertHook>>,
+    /// Test-only notifier fired right before `select_admitted` awaits `select_latch`.
+    #[cfg(test)]
+    pub(crate) test_select_entering_latch: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
+
+#[cfg(test)]
+pub(crate) type TestWebEvalHook =
+    Arc<dyn Fn(&str, &str, Option<&str>) -> Result<String, crate::web::EvalError> + Send + Sync>;
+
+#[cfg(test)]
+pub(crate) type TestCheckOwnCertHook = Arc<dyn Fn() -> Option<bool> + Send + Sync>;
 
 #[cfg(test)]
 pub(crate) struct UninstallResolveHook {
@@ -860,10 +882,22 @@ pub(crate) fn hid_supported(info: Option<&DeviceInfo>) -> bool {
 }
 
 impl Daemon {
+    /// Creates a daemon, failing startup if an existing `state.json` cannot be read (non-`NotFound` I/O error) or
+    /// if a corrupt `state.json` cannot be backed up safely, so the daemon never silently overwrites user state.
+    pub fn try_new(cfg: Config) -> std::io::Result<Arc<Self>> {
+        let persisted = Persisted::load_checked(&cfg.state_file())?;
+        Ok(Self::with_persisted(cfg, persisted))
+    }
+
+    #[cfg(test)]
     pub fn new(cfg: Config) -> Arc<Self> {
+        let persisted = Persisted::load(&cfg.state_file());
+        Self::with_persisted(cfg, persisted)
+    }
+
+    fn with_persisted(cfg: Config, persisted: Persisted) -> Arc<Self> {
         let log = EventLog::new(&cfg.logs());
         unlock::migrate_unlock_disabled(&cfg, &log);
-        let persisted = Persisted::load(&cfg.state_file());
         let now = Instant::now();
         let inner = Inner {
             persisted,
@@ -969,6 +1003,7 @@ impl Daemon {
             boot_id: uuid::Uuid::new_v4().to_string(),
             gate: Arc::default(),
             resigning: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cert_healing: std::sync::Mutex::new(HashSet::new()),
             select_latch: tokio::sync::Mutex::new(()),
             claimed: std::sync::Mutex::new(None),
             claim_for: std::sync::Mutex::new(None),
@@ -985,6 +1020,12 @@ impl Daemon {
             test_uninstall_resolve: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_device_ops: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_web_eval: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_check_own_cert: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_select_entering_latch: std::sync::Mutex::new(None),
         })
     }
 

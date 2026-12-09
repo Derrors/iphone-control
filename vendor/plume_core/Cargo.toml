@@ -4,6 +4,10 @@
 #     会变成 `<mac os x;…>`，苹果 GSA 从 2026-11 起一直返回 403（#171、#172）
 #   - src/utils/certificate.rs：私钥用 write_private() 落盘——0600 权限、写全、fsync、rename。
 #     上游就地写、用默认 umask（0644），且可能留下写了一半的私钥（#232）；另外跟进了 rcgen 0.14 与 rsa 0.10（修 RUSTSEC-2023-0071）的 API 变化
+#   - src/lib.rs、src/auth/anisette_data.rs、src/developer/session.rs、src/auth/account/{mod,login,token,two_factor_auth}.rs：
+#     拆分 AnisetteExpired（瞬态）与 AnisetteHeaderInvalid（非瞬态），消除 anisette 刷新、时钟回拨、过期校验、
+#     请求头构造、V1ErrorResponse 空数组索引，以及 auth/account/ 下全部 GSA/2FA/token 服务端响应解析与加解密处的
+#     unwrap()/expect()/panic!，统一返回 Result<_, Error>（B1-19）
 [package]
 name = "plume_core"
 description = "Core library for Impactor tools."

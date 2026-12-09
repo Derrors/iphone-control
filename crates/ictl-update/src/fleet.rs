@@ -700,21 +700,24 @@ async fn start_daemons_with(m: &impl Machine, members: &[Member], version: &str)
     Ok(())
 }
 
+fn member_viewer_timeout_msg(secs: u64, port: u16) -> String {
+    ictl_l10n::trf!("{secs} 秒内没在端口 {port} 上应答", "it didn't answer on the port {port} within {secs} s")
+}
+
+fn default_viewer_timeout_msg(secs: u64, port: u16) -> String {
+    ictl_l10n::trf!(
+        "默认实例的控制台 {secs} 秒内没在端口 {port} 上应答（update recover 可以再试）",
+        "The default instance's viewer didn't answer on the port {port} within {secs} s (update recover tries again)"
+    )
+}
+
 async fn start_viewers(m: &impl Machine, record: &Record) -> bool {
     let mut up = true;
     for member in record.members.iter().filter(|x| x.viewer_running) {
         let v = m.services(&member.name).1;
         let started = match m.start(&v) {
             Ok(()) if viewer_up(m, &v, member.port, &member.name, &member.id).await => Ok(()),
-            Ok(()) => Err(anyhow::anyhow!(
-                "{}",
-                ictl_l10n::trf!(
-                    "{} 秒内没在端口 {} 上应答",
-                    "it didn't answer on the port {} within {} s",
-                    VIEWER_WAIT.as_secs(),
-                    member.port
-                )
-            )),
+            Ok(()) => Err(anyhow::anyhow!("{}", member_viewer_timeout_msg(VIEWER_WAIT.as_secs(), member.port))),
             Err(e) => Err(e),
         };
         if let Err(e) = started {
@@ -754,15 +757,7 @@ async fn start_viewers(m: &impl Machine, record: &Record) -> bool {
             Ok(()) if viewer_up(m, &v, record.default_port, default.0, default.1).await => {}
             Ok(()) => {
                 up = false;
-                eprintln!(
-                    "{}",
-                    ictl_l10n::trf!(
-                        "默认实例的控制台 {} 秒内没在端口 {} 上应答（update recover 可以再试）",
-                        "The default instance's viewer didn't answer on the port {} within {} s (update recover tries again)",
-                        VIEWER_WAIT.as_secs(),
-                        record.default_port
-                    )
-                );
+                eprintln!("{}", default_viewer_timeout_msg(VIEWER_WAIT.as_secs(), record.default_port));
             }
             Err(e) => {
                 up = false;
@@ -1510,5 +1505,25 @@ mod tests {
         assert_eq!(std::fs::read(&record).unwrap(), b"untouched");
         drop(held);
         assert!(take_lock(&m.root()).unwrap().is_some(), "lock must be free immediately after drop");
+    }
+
+    /// B1-13(1): English and Chinese viewer timeout messages place `port` and `secs` in their matching slots.
+    #[test]
+    fn viewer_timeout_messages_keep_port_and_seconds_in_order_for_en_and_zh() {
+        use ictl_l10n::{Lang, with_lang};
+
+        let en_member = with_lang(Lang::En, || member_viewer_timeout_msg(20, 8201));
+        assert!(en_member.contains("port 8201 within 20 s"), "en member: {en_member}");
+        assert!(!en_member.contains("port 20"), "en member swapped placeholders: {en_member}");
+
+        let en_default = with_lang(Lang::En, || default_viewer_timeout_msg(20, 8200));
+        assert!(en_default.contains("port 8200 within 20 s"), "en default: {en_default}");
+        assert!(!en_default.contains("port 20"), "en default swapped placeholders: {en_default}");
+
+        let zh_member = with_lang(Lang::Zh, || member_viewer_timeout_msg(20, 8201));
+        assert!(zh_member.contains("20 秒内没在端口 8201"), "zh member: {zh_member}");
+
+        let zh_default = with_lang(Lang::Zh, || default_viewer_timeout_msg(20, 8200));
+        assert!(zh_default.contains("20 秒内没在端口 8200"), "zh default: {zh_default}");
     }
 }

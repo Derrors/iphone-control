@@ -28,11 +28,9 @@ impl DeveloperSession {
         let adsid = account
             .spd
             .as_ref()
-            .unwrap()
-            .get("adsid")
-            .unwrap()
-            .as_string()
-            .unwrap();
+            .and_then(|s| s.get("adsid"))
+            .and_then(|v| v.as_string())
+            .ok_or(Error::DeveloperSessionRequestFailed)?;
         let xcode_gs_token = account
             .get_app_token("com.apple.gs.xcode.auth")
             .await?
@@ -94,8 +92,8 @@ impl DeveloperSession {
         let mut headers = HeaderMap::new();
         headers.insert("Content-Type", HeaderValue::from_static("text/x-xml-plist"));
         headers.insert("Accept", HeaderValue::from_static("text/x-xml-plist"));
-        self.insert_identity_headers(&mut headers).await;
-        self.insert_anisette_headers(&mut headers).await;
+        self.insert_identity_headers(&mut headers).await?;
+        self.insert_anisette_headers(&mut headers).await?;
 
         let mut body = body.unwrap_or_default();
         body.insert(
@@ -145,11 +143,11 @@ impl DeveloperSession {
             "X-Requested-With",
             HeaderValue::from_static("XMLHttpRequest"),
         );
-        self.insert_identity_headers(&mut headers).await;
+        self.insert_identity_headers(&mut headers).await?;
         if let Some(RequestType::Get) = request_type {
             headers.insert("X-HTTP-Method-Override", HeaderValue::from_static("GET"));
         }
-        self.insert_anisette_headers(&mut headers).await;
+        self.insert_anisette_headers(&mut headers).await?;
 
         let mut request_builder = match request_type {
             Some(RequestType::Patch) => self.client.patch(url).headers(headers.clone()),
@@ -173,46 +171,57 @@ impl DeveloperSession {
         let response_json: serde_json::Value = serde_json::from_str(&response_text)?;
 
         if let Ok(errors) = serde_json::from_value::<V1ErrorResponse>(response_json.clone()) {
-            return Err(errors.errors[0].to_error(url.to_string()));
+            if let Some(first) = errors.errors.first() {
+                return Err(first.to_error(url.to_string()));
+            }
         }
 
         Ok(response_json)
     }
 
     // TODO: this can be deduplicated as well, for reuse in `fn build_2fa_headers`
-    async fn insert_identity_headers(&self, headers: &mut HeaderMap) {
+    async fn insert_identity_headers(&self, headers: &mut HeaderMap) -> Result<(), Error> {
         headers.insert("Accept-Language", HeaderValue::from_static("en-us"));
         headers.insert("User-Agent", HeaderValue::from_static("Xcode"));
         headers.insert(
             "X-Apple-I-Identity-Id",
-            HeaderValue::from_str(&self.adsid).unwrap(),
+            HeaderValue::from_str(&self.adsid).map_err(|_| Error::DeveloperSessionRequestFailed)?,
         );
         headers.insert(
             "X-Apple-GS-Token",
-            HeaderValue::from_str(&self.xcode_gs_token).unwrap(),
+            HeaderValue::from_str(&self.xcode_gs_token)
+                .map_err(|_| Error::DeveloperSessionRequestFailed)?,
         );
+        Ok(())
     }
 
-    async fn insert_anisette_headers(&self, headers: &mut HeaderMap) {
-        let valid_anisette = self.get_anisette().await;
-        for (k, v) in valid_anisette.generate_headers(false, true, true) {
+    async fn insert_anisette_headers(&self, headers: &mut HeaderMap) -> Result<(), Error> {
+        let valid_anisette = self.get_anisette().await?;
+        for (k, v) in valid_anisette.generate_headers(false, true, true)? {
             headers.insert(
-                HeaderName::from_bytes(k.as_bytes()).unwrap(),
-                HeaderValue::from_str(&v).unwrap(),
+                HeaderName::from_bytes(k.as_bytes())
+                    .map_err(|e| Error::AnisetteHeaderInvalid(e.to_string()))?,
+                HeaderValue::from_str(&v)
+                    .map_err(|e| Error::AnisetteHeaderInvalid(e.to_string()))?,
             );
         }
         if let Ok(locale) = valid_anisette.get_header("x-apple-locale") {
-            headers.insert("X-Apple-Locale", HeaderValue::from_str(&locale).unwrap());
+            headers.insert(
+                "X-Apple-Locale",
+                HeaderValue::from_str(&locale)
+                    .map_err(|e| Error::AnisetteHeaderInvalid(e.to_string()))?,
+            );
         }
+        Ok(())
     }
 
     // TODO: deduplicate?
-    pub async fn get_anisette(&self) -> AnisetteData {
+    pub async fn get_anisette(&self) -> Result<AnisetteData, Error> {
         let mut locked = self.anisette.lock().await;
         if locked.needs_refresh() {
-            *locked = locked.refresh().await.unwrap();
+            *locked = locked.refresh().await?;
         }
-        locked.clone()
+        Ok(locked.clone())
     }
 }
 

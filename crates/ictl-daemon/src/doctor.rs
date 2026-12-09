@@ -98,7 +98,7 @@ impl Daemon {
                     );
                 }
                 if let Some(ep) = network.or_else(|| eps.iter().find(|e| e.udid.eq_ignore_ascii_case(&udid))) {
-                    let Ok(_hold) = self.wifi_lease(g, &udid) else { continue };
+                    let Ok(_hold) = self.wifi_lease(g, &udid).await else { continue };
                     let active =
                         g.conn.device.as_ref().filter(|d| d.udid.eq_ignore_ascii_case(&udid) && d.link() == ep.link);
                     let d = match active {

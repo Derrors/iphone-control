@@ -188,6 +188,8 @@ const RETRY_ROUND_MAX: std::time::Duration = std::time::Duration::from_secs(1);
 const CONN_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Write timeout flushing a single JSON response line on a control connection
 const CONN_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Write timeout flushing a single JSON line on a streaming task connection (`TaskOpen`/`TaskEvents`)
+const TASK_STREAM_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Clients served at once on the control socket; more wait in its queue
 const MAX_CONNECTIONS: usize = 256;
 /// Bounded grace window for in-flight control connections to finish writing their reply on SIGTERM/SIGINT
@@ -200,7 +202,17 @@ fn retry_round_delay(misses: u32) -> std::time::Duration {
 
 async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Result<()> {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let daemon = Daemon::new(cfg);
+    let state_path = cfg.state_file();
+    let daemon = Daemon::try_new(cfg).map_err(|e| {
+        anyhow::anyhow!(
+            "{}",
+            ictl_l10n::trf!(
+                "读取状态文件 {} 失败，拒绝启动以免覆盖已有状态：{e}",
+                "Failed to read state file {}, refusing to start to avoid overwriting existing state: {e}",
+                state_path.display()
+            )
+        )
+    })?;
     daemon.log.log(ictl_l10n::log_tr!("守护进程启动", "Daemon started"));
     log_removed_env_notices(&daemon.log, &protocol::env::active_removed());
     let run_state = Arc::new(watchdog::RunState::new(daemon.cfg.run_state_file()));
@@ -527,21 +539,55 @@ impl Drop for Opening<'_> {
     }
 }
 
+enum StreamSend {
+    Sent,
+    Disconnected,
+    Shutdown,
+}
+
+async fn send_task_line<T: serde::Serialize>(
+    w: &mut tokio::net::unix::OwnedWriteHalf,
+    v: &T,
+    timeout: std::time::Duration,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+) -> StreamSend {
+    if *shutdown.borrow() {
+        return StreamSend::Shutdown;
+    }
+    let mut line = serde_json::to_string(v).unwrap_or_default();
+    line.push('\n');
+    tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|&s| s) => StreamSend::Shutdown,
+        r = tokio::time::timeout(timeout, w.write_all(line.as_bytes())) => match r {
+            Ok(Ok(())) => StreamSend::Sent,
+            Ok(Err(_)) | Err(_) => StreamSend::Disconnected,
+        },
+    }
+}
+
 /// Serves [`protocol::Request::TaskOpen`] (the connection is the task's lease) or [`protocol::Request::TaskEvents`]:
 /// one answer line, then the task's events, one JSON line each, until it ends or the client goes away
 async fn task_stream(
+    daemon: &Arc<Daemon>,
+    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    w: tokio::net::unix::OwnedWriteHalf,
+    req: protocol::Request,
+    peer: Option<u32>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    task_stream_with_timeout(daemon, reader, w, req, peer, shutdown, TASK_STREAM_WRITE_TIMEOUT).await;
+}
+
+async fn task_stream_with_timeout(
     daemon: &Arc<Daemon>,
     mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
     mut w: tokio::net::unix::OwnedWriteHalf,
     req: protocol::Request,
     peer: Option<u32>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
+    write_timeout: std::time::Duration,
 ) {
-    async fn send<T: serde::Serialize>(w: &mut tokio::net::unix::OwnedWriteHalf, v: &T) -> bool {
-        let mut line = serde_json::to_string(v).unwrap_or_default();
-        line.push('\n');
-        w.write_all(line.as_bytes()).await.is_ok()
-    }
     // a task is opened with the selection latch held, from the check to the registration: a switch can't come in
     // between and leave it bound to the device of before (docs/dev/multi-instance-plan.md 4.1)
     let latch = matches!(req, protocol::Request::TaskOpen { .. }).then(|| daemon.select_latch.lock());
@@ -591,7 +637,7 @@ async fn task_stream(
     let (task, opened) = match found {
         Ok(f) => f,
         Err(m) => {
-            send(&mut w, &protocol::Response::error(m)).await;
+            let _ = send_task_line(&mut w, &protocol::Response::error(m), write_timeout, &mut shutdown).await;
             return;
         }
     };
@@ -601,14 +647,28 @@ async fn task_stream(
         None => "streaming".into(),
     };
     let sub = task.subscribe().await;
-    let mut ok = send(&mut w, &protocol::Response::text(first)).await;
-    for (_, e) in &sub.events {
-        ok = ok && send(&mut w, e).await;
+    let mut ok = match send_task_line(&mut w, &protocol::Response::text(first), write_timeout, &mut shutdown).await {
+        StreamSend::Sent => true,
+        StreamSend::Disconnected => false,
+        StreamSend::Shutdown => return,
+    };
+    if ok {
+        for (_, e) in &sub.events {
+            match send_task_line(&mut w, e, write_timeout, &mut shutdown).await {
+                StreamSend::Sent => {}
+                StreamSend::Disconnected => {
+                    ok = false;
+                    break;
+                }
+                StreamSend::Shutdown => return,
+            }
+        }
     }
     // Highest sequence number already covered by the initial snapshot (or sent live): deduplicates any overlap with
     // `rx` and lets a lagged reader catch up by sequence number even after the task log hit its cap.
     let mut last_seq = sub.snap_seq;
     let mut rx = sub.rx;
+    let mut send_shutdown = shutdown.clone();
     if ok && !sub.ended {
         loop {
             tokio::select! {
@@ -623,8 +683,10 @@ async fn task_stream(
                         }
                         last_seq = seq;
                         let done = e.event == "done";
-                        if !send(&mut w, &e).await {
-                            break;
+                        match send_task_line(&mut w, &e, write_timeout, &mut send_shutdown).await {
+                            StreamSend::Sent => {}
+                            StreamSend::Disconnected => break,
+                            StreamSend::Shutdown => return,
                         }
                         if done {
                             return;
@@ -639,9 +701,13 @@ async fn task_stream(
                                 continue;
                             }
                             last_seq = *seq;
-                            if !send(&mut w, e).await {
-                                ok = false;
-                                break;
+                            match send_task_line(&mut w, e, write_timeout, &mut send_shutdown).await {
+                                StreamSend::Sent => {}
+                                StreamSend::Disconnected => {
+                                    ok = false;
+                                    break;
+                                }
+                                StreamSend::Shutdown => return,
                             }
                         }
                         last_seq = last_seq.max(again.snap_seq);
@@ -1158,6 +1224,202 @@ mod tests {
                     .await
                     .expect("stalled control connection must close after write_timeout")
                     .unwrap();
+                core::tests::cleanup_test_daemon(&d, dir);
+            })
+            .await;
+    }
+
+    /// B1-6: when a task stream client stops reading and blocks the Unix socket send buffer, daemon shutdown exits
+    /// the stream promptly without falsely marking the lease task abandoned.
+    #[tokio::test]
+    async fn task_stream_exits_on_shutdown_without_abandoning_when_write_is_blocked() {
+        use std::os::fd::AsRawFd;
+        use std::time::{Duration, Instant};
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (d, dir) = core::tests::test_daemon("task-stream-shutdown");
+                {
+                    let mut g = d.inner.lock().await;
+                    let ep = ictl_device::Endpoint {
+                        udid: "00008130-00STRM000000001".into(),
+                        device_id: 1,
+                        link: ictl_device::Link::Usb,
+                        network_address: None,
+                    };
+                    g.conn.device = Some(ictl_device::Device::from_endpoint(&ep));
+                    g.conn.connected = vec![ep];
+                    d.publish(&g);
+                }
+                let (server, stalled_peer) = tokio::net::UnixStream::pair().unwrap();
+                let buf: libc::c_int = 4096;
+                unsafe {
+                    let _ = libc::setsockopt(
+                        server.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_SNDBUF,
+                        (&raw const buf).cast(),
+                        std::mem::size_of_val(&buf) as libc::socklen_t,
+                    );
+                    let _ = libc::setsockopt(
+                        stalled_peer.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_RCVBUF,
+                        (&raw const buf).cast(),
+                        std::mem::size_of_val(&buf) as libc::socklen_t,
+                    );
+                }
+                let (r, w) = server.into_split();
+                let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+                let d2 = d.clone();
+                let stream_task = tokio::task::spawn_local(async move {
+                    let req =
+                        protocol::Request::TaskOpen { title: "blocked".into(), owner: "test".into(), apps: vec![] };
+                    task_stream_with_timeout(
+                        &d2,
+                        BufReader::new(r),
+                        w,
+                        req,
+                        None,
+                        shutdown_rx,
+                        Duration::from_secs(10),
+                    )
+                    .await;
+                });
+
+                // Wait until the task is opened, then flood emitted step events until `w.write_all` blocks.
+                let open_deadline = Instant::now() + Duration::from_secs(2);
+                let task = loop {
+                    if let Some(t) = d.tasks.active() {
+                        break t;
+                    }
+                    assert!(Instant::now() < open_deadline, "TaskOpen never registered active task");
+                    tokio::task::yield_now().await;
+                };
+                let token = tasks::Tasks::token_of(&task).to_owned();
+                let big = "x".repeat(4000);
+                for _ in 0..200 {
+                    let _resp = d
+                        .tasks
+                        .handle(
+                            &protocol::Request::TaskStep {
+                                tool: "iphone_tap".into(),
+                                args: serde_json::json!({ "pad": big }),
+                                steer: false,
+                            },
+                            Some(&token),
+                            None,
+                            &mut None,
+                        )
+                        .await;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert!(!stream_task.is_finished(), "writer should be blocked on unread peer buffer");
+
+                let _ = shutdown_tx.send(true);
+                tokio::time::timeout(Duration::from_millis(500), stream_task)
+                    .await
+                    .expect("blocked task_stream must exit promptly on shutdown")
+                    .unwrap();
+                assert!(task.is_active(), "shutdown must not mark the task abandoned");
+                drop(stalled_peer);
+                core::tests::cleanup_test_daemon(&d, dir);
+            })
+            .await;
+    }
+
+    /// B1-6: when a task stream peer stops reading without daemon shutdown, the write timeout closes the stream and
+    /// abandons the lease task.
+    #[tokio::test]
+    async fn task_stream_times_out_and_abandons_when_peer_stops_reading() {
+        use std::os::fd::AsRawFd;
+        use std::time::{Duration, Instant};
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (d, dir) = core::tests::test_daemon("task-stream-timeout");
+                {
+                    let mut g = d.inner.lock().await;
+                    let ep = ictl_device::Endpoint {
+                        udid: "00008130-00STRM000000002".into(),
+                        device_id: 2,
+                        link: ictl_device::Link::Usb,
+                        network_address: None,
+                    };
+                    g.conn.device = Some(ictl_device::Device::from_endpoint(&ep));
+                    g.conn.connected = vec![ep];
+                    d.publish(&g);
+                }
+                let (server, stalled_peer) = tokio::net::UnixStream::pair().unwrap();
+                let buf: libc::c_int = 4096;
+                unsafe {
+                    let _ = libc::setsockopt(
+                        server.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_SNDBUF,
+                        (&raw const buf).cast(),
+                        std::mem::size_of_val(&buf) as libc::socklen_t,
+                    );
+                    let _ = libc::setsockopt(
+                        stalled_peer.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_RCVBUF,
+                        (&raw const buf).cast(),
+                        std::mem::size_of_val(&buf) as libc::socklen_t,
+                    );
+                }
+                let (r, w) = server.into_split();
+                let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+                let d2 = d.clone();
+                let stream_task = tokio::task::spawn_local(async move {
+                    let req =
+                        protocol::Request::TaskOpen { title: "stalled".into(), owner: "test".into(), apps: vec![] };
+                    task_stream_with_timeout(
+                        &d2,
+                        BufReader::new(r),
+                        w,
+                        req,
+                        None,
+                        shutdown_rx,
+                        Duration::from_millis(60),
+                    )
+                    .await;
+                });
+
+                let open_deadline = Instant::now() + Duration::from_secs(2);
+                let task = loop {
+                    if let Some(t) = d.tasks.active() {
+                        break t;
+                    }
+                    assert!(Instant::now() < open_deadline, "TaskOpen never registered active task");
+                    tokio::task::yield_now().await;
+                };
+                let token = tasks::Tasks::token_of(&task).to_owned();
+                let big = "y".repeat(4000);
+                for _ in 0..200 {
+                    let _resp = d
+                        .tasks
+                        .handle(
+                            &protocol::Request::TaskStep {
+                                tool: "iphone_tap".into(),
+                                args: serde_json::json!({ "pad": big }),
+                                steer: false,
+                            },
+                            Some(&token),
+                            None,
+                            &mut None,
+                        )
+                        .await;
+                }
+
+                tokio::time::timeout(Duration::from_secs(2), stream_task)
+                    .await
+                    .expect("blocked task_stream must close after write_timeout")
+                    .unwrap();
+                assert!(!task.is_active(), "stalled opener disconnect must abandon the lease task");
+                drop(stalled_peer);
                 core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;

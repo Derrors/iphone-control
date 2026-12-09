@@ -73,8 +73,45 @@ impl Daemon {
         self.select_from(query, None, None, gone).await
     }
 
+    /// `select <device>` or `select auto` via request dispatch: performs `admit` (such as `expect_udid`) while holding
+    /// `select_latch -> inner` so a concurrent device switch cannot slip in between the preflight check and the switch.
+    pub(crate) async fn select_admitted(
+        &self,
+        query: &str,
+        source: Option<&str>,
+        req: &crate::protocol::Request,
+        queued_at: Instant,
+        ctx: &mut crate::core::CallCtx,
+    ) -> crate::protocol::Response {
+        use crate::protocol::{Delivery, FailureStage, Outcome, Response};
+        #[cfg(test)]
+        if let Some(n) = self.test_select_entering_latch.lock().unwrap().clone() {
+            n.notify_one();
+        }
+        let latch = match lock_or_gone(&self.select_latch, &mut ctx.gone).await {
+            Ok(l) => l,
+            Err(e) => return Response::error(e),
+        };
+        if let Some(why) = self.tasks.switch_refused() {
+            return Response::error(why);
+        }
+        let g = match lock_or_gone(&self.inner, &mut ctx.gone).await {
+            Ok(g) => g,
+            Err(e) => return Response::error(e),
+        };
+        let controlled = g.conn.device.as_ref().map(|d| d.udid.as_str());
+        if let Err(r) = crate::core::dispatch_admit(req, queued_at, ctx, controlled) {
+            return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
+        }
+        self.select_from_locked(latch, g, query, source, ctx.peer, &mut ctx.gone)
+            .await
+            .map(|t| Response::text_with(t, Outcome::default()))
+            .unwrap_or_else(Response::error)
+    }
+
     /// `select <device>` or `select auto`, with optional caller `source` (`cli` / `mcp` / `viewer`) and peer PID for
     /// event logging. Supports selecting a known/paired offline device by UDID so the daemon takes over once online.
+    #[cfg(test)]
     pub(crate) async fn select_from(
         &self,
         query: &str,
@@ -82,12 +119,24 @@ impl Daemon {
         peer: Option<u32>,
         gone: &mut Gone,
     ) -> Result<String> {
-        let _latch = lock_or_gone(&self.select_latch, gone).await?;
+        let latch = lock_or_gone(&self.select_latch, gone).await?;
         // checked again under the latch: the task check before it was made without
         if let Some(why) = self.tasks.switch_refused() {
             return Err(why.into());
         }
-        let mut g = lock_or_gone(&self.inner, gone).await?;
+        let g = lock_or_gone(&self.inner, gone).await?;
+        self.select_from_locked(latch, g, query, source, peer, gone).await
+    }
+
+    async fn select_from_locked<'a>(
+        &'a self,
+        _latch: tokio::sync::MutexGuard<'a, ()>,
+        mut g: tokio::sync::MutexGuard<'a, Inner>,
+        query: &str,
+        source: Option<&str>,
+        peer: Option<u32>,
+        gone: &mut Gone,
+    ) -> Result<String> {
         // unit tests set the devices themselves: a host's usbmuxd (macOS has one) would list none
         #[cfg(not(test))]
         if let Ok(d) = self.list_endpoints().await {
@@ -1467,5 +1516,57 @@ mod tests {
         assert!(g.conn.handoff_backoff.is_none());
         drop(g);
         crate::core::tests::cleanup_test_daemon(&d, dir);
+    }
+
+    /// B1-4: `Lane::Select` checks `expect_udid` inside `select_latch -> inner` rather than peeking `inner` before
+    /// the latch, so a concurrent switch from A to B causes an `expect_udid = A` select-to-C request to fail at
+    /// preflight instead of switching away from B.
+    #[tokio::test]
+    async fn lane_select_rechecks_expect_udid_inside_select_latch_and_inner() {
+        local(async {
+            const C: &str = "00008020-00CC00CC00CC00CC";
+            let (d, dir) = controlling_a("select-latch-admit").await;
+            {
+                let mut g = d.inner.lock().await;
+                g.conn.connected.push(usb(C, 3));
+            }
+            // Hold `select_latch` to simulate an in-flight switch moving the controlled device from A to B.
+            let latch = d.select_latch.lock().await;
+            let entering = std::sync::Arc::new(tokio::sync::Notify::new());
+            *d.test_select_entering_latch.lock().unwrap() = Some(entering.clone());
+            let d_req = d.clone();
+            let select_task = tokio::task::spawn_local(async move {
+                let req = crate::protocol::Request::SelectDevice { device: C.into(), source: None };
+                let ctx = crate::core::CallCtx { expect_udid: Some(A.into()), ..Default::default() };
+                d_req.handle(req, std::time::Instant::now(), ctx).await
+            });
+            // Deterministically wait until `select_task` has entered `select_admitted` and is about to block on
+            // `select_latch` (while controlled device is still A).
+            tokio::time::timeout(std::time::Duration::from_secs(2), entering.notified())
+                .await
+                .expect("select_task must reach select_admitted");
+            tokio::task::yield_now().await;
+            assert!(d.select_latch.try_lock().is_err(), "select_latch must still be held by the simulated switch");
+            assert!(!select_task.is_finished(), "select_task must be parked waiting on select_latch");
+            // Complete the simulated switch to B under the held latch, then release the latch.
+            {
+                let mut g = d.inner.lock().await;
+                let ep_b = g.conn.connected.iter().find(|e| e.udid == B).cloned().unwrap();
+                g.conn.device = Some(Device::from_endpoint(&ep_b));
+            }
+            drop(latch);
+
+            let resp = select_task.await.unwrap();
+            match resp {
+                crate::protocol::Response::Error { failure, .. } => {
+                    assert_eq!(failure.as_ref().map(|f| f.stage), Some(crate::protocol::FailureStage::Preflight));
+                }
+                other => panic!("expected Preflight rejection after device changed A -> B, got {other:?}"),
+            }
+            let controlled = d.inner.lock().await.conn.device.as_ref().map(|dev| dev.udid.clone());
+            assert_eq!(controlled.as_deref(), Some(B), "device must remain B");
+            crate::core::tests::cleanup_test_daemon(&d, dir);
+        })
+        .await;
     }
 }

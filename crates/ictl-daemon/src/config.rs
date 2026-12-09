@@ -152,9 +152,10 @@ fn wda_unsigned_cache(data_dir: &Path) -> PathBuf {
 /// The legacy passcode moved aside for `name` (a passcode file's name): bound to that device, never another
 const LEGACY_STAGED: &str = ".legacy-for-";
 
-/// A UDID as a passcode file's name: letters, digits and dashes, anything else replaced (never a path)
+/// A UDID as a passcode file's name: letters, digits and dashes only, normalized to upper case (matching
+/// `ictl-unlock` and `lease.rs` so mixed-case user input on Linux maps to the same file); anything else replaced
 fn passcode_name(udid: &str) -> String {
-    udid.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect()
+    udid.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c.to_ascii_uppercase() } else { '_' }).collect()
 }
 
 const MIN_HID_IDLE_SECS: u64 = 10;
@@ -467,9 +468,51 @@ impl Config {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         Ok(dir)
     }
-    /// 这台设备的锁屏密码。UDID 来自 usbmuxd，只有字母、数字和 `-`；别的字符换掉，不让它变成路径
-    pub fn passcode_file_for(&self, udid: &str) -> PathBuf {
+    /// Canonical uppercase passcode file path for `udid`.
+    fn canonical_passcode_file(&self, udid: &str) -> PathBuf {
         self.passcodes_dir().join(passcode_name(udid))
+    }
+
+    /// Legacy passcode filenames written before `passcode_name` normalized case (same sanitized UDID, differing case).
+    fn legacy_passcode_case_matches(&self, canonical: &str) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(self.passcodes_dir()) else {
+            return Vec::new();
+        };
+        let mut out: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| !name.starts_with('.') && name != canonical && name.eq_ignore_ascii_case(canonical))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Removes pre-normalization mixed/lowercase passcode files for `canonical_name` unless the directory entry
+    /// resolves to the exact same `(dev, ino)` as `canonical_name` (protecting case-insensitive filesystems such as
+    /// macOS APFS where an atomic rename may preserve the previous spelling for the newly written inode).
+    fn cleanup_legacy_passcode_variants(&self, dir: &Path, canonical_name: &str) -> std::io::Result<()> {
+        let canonical_path = dir.join(canonical_name);
+        for legacy in self.legacy_passcode_case_matches(canonical_name) {
+            ictl_fs::remove_temps(dir, &legacy)?;
+            if same_file(&dir.join(&legacy), &canonical_path) {
+                continue;
+            }
+            ictl_fs::remove(dir, &legacy)?;
+        }
+        Ok(())
+    }
+
+    /// 这台设备的锁屏密码。UDID 来自 usbmuxd，规范化为大写字母、数字和 `-`；兼容读取旧版本以小写/混合大小写保存的文件
+    pub fn passcode_file_for(&self, udid: &str) -> PathBuf {
+        let canonical = self.canonical_passcode_file(udid);
+        if canonical.exists() {
+            return canonical;
+        }
+        let name = passcode_name(udid);
+        if let Some(legacy) = self.legacy_passcode_case_matches(&name).into_iter().next() {
+            return self.passcodes_dir().join(legacy);
+        }
+        canonical
     }
     /// Saves `udid`'s passcode in place of the one it had: a crash leaves the old one or the new one whole, never a
     /// truncated file (which would read as no passcode, or as a shorter one)
@@ -478,7 +521,9 @@ impl Config {
         let dir = self.ensure_passcodes_dir()?;
         let name = passcode_name(udid);
         ictl_fs::remove_temps(&dir, &name)?;
-        ictl_fs::write_atomic(&dir, &name, code.as_bytes(), 0o600)
+        ictl_fs::write_atomic(&dir, &name, code.as_bytes(), 0o600)?;
+        self.cleanup_legacy_passcode_variants(&dir, &name)?;
+        Ok(())
     }
     /// `passcode clear --device`: `udid`'s passcode gone, with any copy of it a crash left while it was being written
     /// The old passcode set aside for it by an adoption cut short goes first: removed after the passcode, a crash in
@@ -487,9 +532,21 @@ impl Config {
         let _lock = self.passcodes_lock()?;
         let dir = self.passcodes_dir();
         let name = passcode_name(udid);
-        ictl_fs::remove(&dir, &format!("{LEGACY_STAGED}{name}"))?;
+        let staged = format!("{LEGACY_STAGED}{name}");
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                if let Ok(existing) = e.file_name().into_string()
+                    && existing.starts_with(LEGACY_STAGED)
+                    && existing.eq_ignore_ascii_case(&staged)
+                {
+                    ictl_fs::remove(&dir, &existing)?;
+                }
+            }
+        }
+        ictl_fs::remove(&dir, &staged)?;
         ictl_fs::remove_temps(&dir, &name)?;
         ictl_fs::remove(&dir, &name)?;
+        self.cleanup_legacy_passcode_variants(&dir, &name)?;
         // the device that held up an older version's flag may have been this one. Not retiring it is the safe way
         // to fail: the passcode is cleared all the same
         let _ = self.retire_legacy_locked();
@@ -547,7 +604,13 @@ impl Config {
     /// Whether the passcode an older version saved was set aside for `udid` by an adoption cut short: only `udid`
     /// may finish it
     pub fn legacy_passcode_staged_for(&self, udid: &str) -> bool {
-        self.passcodes_dir().join(format!("{LEGACY_STAGED}{}", passcode_name(udid))).exists()
+        let want = format!("{LEGACY_STAGED}{}", passcode_name(udid));
+        if self.passcodes_dir().join(&want).exists() {
+            return true;
+        }
+        std::fs::read_dir(self.passcodes_dir()).ok().into_iter().flatten().flatten().any(|e| {
+            e.file_name().into_string().is_ok_and(|n| n.starts_with(LEGACY_STAGED) && n.eq_ignore_ascii_case(&want))
+        })
     }
     /// The single passcode an older version saved, given to `udid` (the only device connected) unless it has one of
     /// its own. Two steps, each on disk before the next, under a lock shared with [`Self::clear_all_passcodes`]:
@@ -566,22 +629,23 @@ impl Config {
     pub(crate) fn migrate_legacy_passcode(&self, udid: &str, allow_unbound: bool) -> std::io::Result<bool> {
         let _lock = self.passcodes_lock()?;
         let dir = self.ensure_passcodes_dir()?;
-        let mine = format!("{LEGACY_STAGED}{}", passcode_name(udid));
+        let mut mine = format!("{LEGACY_STAGED}{}", passcode_name(udid));
         let mut set_aside = false;
         for e in std::fs::read_dir(&dir)? {
             let name = e?.file_name();
             let name = name.to_string_lossy();
             if name.starts_with(LEGACY_STAGED) {
-                if name != mine {
+                if !name.eq_ignore_ascii_case(&mine) {
                     // bound to another device by an adoption cut short: never this one's
                     return Ok(false);
                 }
+                mine = name.into_owned();
                 set_aside = true;
             }
         }
-        let target = self.passcode_file_for(udid);
+        let target = self.canonical_passcode_file(udid);
         if !set_aside {
-            if !allow_unbound || target.exists() {
+            if !allow_unbound || self.passcode_file_for(udid).exists() {
                 return Ok(false);
             }
             let legacy = self.legacy_passcode_file();
@@ -660,6 +724,15 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// True when `a` and `b` refer to the exact same directory entry inode (`(dev, ino)`).
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) else {
+        return false;
+    };
+    ma.dev() == mb.dev() && ma.ino() == mb.ino()
 }
 
 #[cfg(test)]
@@ -917,6 +990,78 @@ mod tests {
         assert!(!cfg.own_wifi_discovery);
         assert_eq!(cfg.ios_backend, IosBackend::Auto);
         let _lease = cfg.maintenance_shared().expect("isolated maintenance lock needs no writable HOME");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// B1-8(2): `passcode_name` normalizes UDIDs to uppercase, reads legacy lowercase passcode files written before
+    /// normalization, and cleans up legacy case variants on write and clear.
+    #[test]
+    fn passcode_name_normalizes_case_and_reads_legacy_lowercase_file() {
+        const LOWER: &str = "00008020-00aa00bb00cc00dd";
+        const UPPER: &str = "00008020-00AA00BB00CC00DD";
+        let dir = std::env::temp_dir().join(format!("ictl-config-passcode-case-{}", uuid::Uuid::new_v4()));
+        let cfg = Config::for_test(&dir);
+        let pdir = cfg.ensure_passcodes_dir().unwrap();
+
+        // Pre-existing legacy lowercase file must still be found when queried with uppercase UDID.
+        let legacy_path = pdir.join(LOWER);
+        std::fs::write(&legacy_path, "123456").unwrap();
+        let resolved = cfg.passcode_file_for(UPPER);
+        assert_eq!(resolved, legacy_path);
+        assert_eq!(std::fs::read_to_string(&resolved).unwrap(), "123456");
+
+        // Writing with lowercase UDID writes canonical uppercase and removes the stale lowercase copy.
+        cfg.write_passcode(LOWER, "654321").unwrap();
+        let canonical_path = pdir.join(UPPER);
+        assert!(canonical_path.is_file());
+        assert!(!legacy_path.exists(), "legacy lowercase file must be removed once canonical uppercase is written");
+        assert_eq!(cfg.passcode_file_for(LOWER), canonical_path);
+        assert_eq!(std::fs::read_to_string(&canonical_path).unwrap(), "654321");
+
+        // Clearing with uppercase UDID also removes a pre-existing legacy lowercase file.
+        std::fs::write(&legacy_path, "000000").unwrap();
+        cfg.clear_passcode(UPPER).unwrap();
+        assert!(!canonical_path.exists());
+        assert!(!legacy_path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// B1-8(2): on case-insensitive filesystems (e.g. macOS APFS), a legacy lowercase directory entry can resolve to
+    /// the exact same `(dev, ino)` as the newly written canonical uppercase file. Simulated on Linux with a hard link:
+    /// legacy cleanup must skip same-inode entries while still deleting distinct-inode mixed-case leftovers.
+    #[test]
+    fn write_passcode_keeps_canonical_file_when_legacy_case_name_is_same_inode() {
+        const UPPER: &str = "00008020-00AA00BB00CC00DD";
+        const LOWER: &str = "00008020-00aa00bb00cc00dd";
+        const MIXED: &str = "00008020-00Aa00bb00CC00dd";
+        let dir = std::env::temp_dir().join(format!("ictl-config-passcode-ino-{}", uuid::Uuid::new_v4()));
+        let cfg = Config::for_test(&dir);
+        let pdir = cfg.ensure_passcodes_dir().unwrap();
+
+        cfg.write_passcode(UPPER, "654321").unwrap();
+        let canonical_path = pdir.join(UPPER);
+        let same_inode_alias = pdir.join(LOWER);
+        let distinct_legacy = pdir.join(MIXED);
+
+        // Hard-link `LOWER` to `UPPER` so both names share `(dev, ino)` (simulating APFS preserving lowercase spelling).
+        std::fs::hard_link(&canonical_path, &same_inode_alias).unwrap();
+        // Distinct-inode mixed-case file simulates a real leftover duplicate on case-sensitive Linux.
+        std::fs::write(&distinct_legacy, "111111").unwrap();
+
+        cfg.cleanup_legacy_passcode_variants(&pdir, UPPER).unwrap();
+
+        assert!(canonical_path.is_file(), "canonical passcode file must remain intact");
+        assert_eq!(std::fs::read_to_string(&canonical_path).unwrap(), "654321");
+        assert!(
+            same_inode_alias.exists(),
+            "same-inode legacy alias must not be unlinked (would delete canonical on case-insensitive APFS)"
+        );
+        assert!(!distinct_legacy.exists(), "distinct-inode legacy case variant must still be removed");
+
+        // `clear_passcode` removes canonical first, then cleans up any remaining alias too.
+        cfg.clear_passcode(UPPER).unwrap();
+        assert!(!canonical_path.exists());
+        assert!(!same_inode_alias.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

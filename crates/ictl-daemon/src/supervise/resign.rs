@@ -14,8 +14,10 @@ const SESSION_CHECK_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 /// 会话检查遇到 Anisette / 网络瞬断或超时时的缩短复查间隔：不误发会话失效通知，较快重试确认
 pub(crate) const SESSION_CHECK_TRANSIENT_RETRY: Duration = Duration::from_secs(60 * 60);
 
-/// 因为证书自动重签同一台设备的最短间隔：重签也治不好时（例如其实是没信任开发者）不反复签
+/// 拿到确定证书结论（证书健康无需重签，或已决定自动重签）后同一台设备的冷却时长：避免没信任开发者时反复联网查苹果接口或反复重签
 pub(crate) const CERT_HEAL_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// 联网查证书失败（返回 `None`，例如断网/Anisette 故障）时的缩短冷却：免得退避重试风暴反复打苹果接口，同时网络恢复后较快复查
+pub(crate) const CERT_HEAL_RETRY_AFTER_UNKNOWN: Duration = Duration::from_secs(30 * 60);
 
 /// RAII guard holding [`Daemon::resigning`] true while a background re-signing/install thread runs.
 /// Moved into the blocking thread alongside the maintenance lease and admission pass so cancellation
@@ -36,28 +38,45 @@ impl Drop for ResignGuard {
     }
 }
 
+/// RAII guard removing a device UDID from [`Daemon::cert_healing`] on every exit path (early return, cancel, or panic).
+struct CertHealGuard {
+    daemon: Arc<Daemon>,
+    key: String,
+}
+
+impl Drop for CertHealGuard {
+    fn drop(&mut self) {
+        self.daemon.cert_healing.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.key);
+    }
+}
+
 impl Daemon {
     /// 设备拒绝启动 WDA（只报 unexpected response）时，看是不是证书的问题，是就自动重签这台（见 `ictl_sign` 的模块说明）：
     /// 设备上的 WDA 不是本机的证书签的（别的机器、旧的数据目录签的，签它的证书多半被吊销了），或本机的证书已不在团队里
     /// （别处新建证书时把它吊销了）。都不是就多半是还没信任开发者，留给用户（状态里有提示）。
-    /// 同一台 [`CERT_HEAL_EVERY`] 内只自动重签一次
+    /// 同一台拿到确定结论（证书健康或决定重签）后 [`CERT_HEAL_EVERY`] 内不再复查/重签；查不到时短冷却 [`CERT_HEAL_RETRY_AFTER_UNKNOWN`]
     pub(super) fn maybe_heal_certificate(self: &Arc<Self>, g: &mut Inner) {
         let Some(udid) = g.conn.device.as_ref().map(|d| d.udid.clone()) else { return };
         if self.is_resigning() || g.persisted.wda_bundle.is_none() {
             return;
         }
-        if g.upkeep.cert_heals.get(&udid).is_some_and(|t| t.elapsed() < CERT_HEAL_EVERY) {
+        let key = udid.to_ascii_uppercase();
+        if g.upkeep.cert_heals.get(&key).is_some_and(|&until| Instant::now() < until) {
             return;
         }
-        g.upkeep.cert_heals.insert(udid.clone(), Instant::now());
-        tokio::task::spawn_local(self.clone().heal_certificate(udid, g.dev.foreign_wda));
+        if !self.cert_healing.lock().unwrap_or_else(|p| p.into_inner()).insert(key.clone()) {
+            return;
+        }
+        let guard = CertHealGuard { daemon: self.clone(), key };
+        tokio::task::spawn_local(self.clone().heal_certificate(udid, g.dev.foreign_wda, guard));
     }
 
-    async fn heal_certificate(self: Arc<Self>, udid: String, foreign: Option<bool>) {
+    async fn heal_certificate(self: Arc<Self>, udid: String, foreign: Option<bool>, _guard: CertHealGuard) {
         let Ok(_lease) = self.cfg.maintenance_shared() else { return };
         if self.account().selected_email().await.is_err() {
             return;
         }
+        let key = udid.to_ascii_uppercase();
         let why = if foreign == Some(true) {
             ictl_l10n::tr!(
                 "这台设备上的 WDA 不是本机的签名证书签的（别的机器或旧的数据目录签的，签它的证书多半已被吊销）",
@@ -69,8 +88,23 @@ impl Daemon {
                     "本机的签名证书已不在 Apple ID 的团队里（别处新建证书时把它吊销了）",
                     "this machine's signing certificate is no longer in the Apple ID's team (it was revoked when a certificate was created elsewhere)"
                 ),
-                // 证书没问题（或查不了）：多半是还没信任开发者
-                _ => return,
+                // Conclusive result: our signing certificate is still healthy (most likely developer trust is pending).
+                // Record the full cooldown so repeated WDA startup retries do not hammer Apple's login/cert APIs.
+                Some(true) => {
+                    self.inner.lock().await.upkeep.cert_heals.insert(key, Instant::now() + CERT_HEAL_EVERY);
+                    return;
+                }
+                // Check couldn't complete (offline / Anisette outage / no local key): record a shorter cooldown so
+                // backoff retries don't storm Apple while still re-checking soon once connectivity returns.
+                None => {
+                    self.inner
+                        .lock()
+                        .await
+                        .upkeep
+                        .cert_heals
+                        .insert(key, Instant::now() + CERT_HEAL_RETRY_AFTER_UNKNOWN);
+                    return;
+                }
             }
         };
         let endpoint = {
@@ -82,6 +116,8 @@ impl Daemon {
             {
                 return;
             }
+            // Conclusive decision to re-sign: record the full 6-hour cooldown.
+            g.upkeep.cert_heals.insert(key, Instant::now() + CERT_HEAL_EVERY);
             self.log.log(&ictl_l10n::log_trf!(
                 "WDA 起不来：{why}，自动重签这台设备",
                 "WDA won't start: {why}; re-signing this device automatically"
@@ -106,6 +142,17 @@ impl Daemon {
 
     /// 联网查本机的签名证书还在不在团队里，记进 `own_cert`（doctor 显示）。登录不了、查不了返回 None
     async fn check_own_certificate(&self) -> Option<bool> {
+        #[cfg(test)]
+        {
+            let hook = self.test_check_own_cert.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if let Some(hook) = hook {
+                let listed = hook();
+                if let Some(v) = listed {
+                    self.inner.lock().await.upkeep.own_cert = Some((Instant::now(), v));
+                }
+                return listed;
+            }
+        }
         let account = self.account();
         // plume_core 的 future 不是 Send，放到阻塞线程里 block_on（同重签）；也不持锁
         let r = tokio::task::spawn_blocking(move || {
@@ -686,5 +733,242 @@ mod tests {
         let notify_lines = log_text.lines().filter(|l| l.contains("通知：") || l.contains("Notification:")).count();
         assert_eq!(notify_lines, 1, "only confirmed expiration should dispatch a notification:\n{log_text}");
         crate::core::tests::cleanup_test_daemon(&d, dir);
+    }
+
+    /// B1-19: invalid HTTP headers returned by the anisette service classify as `Misconfigured`, never as `Expired`,
+    /// so the daemon does not send a false `SessionExpired` alert to the user.
+    #[tokio::test]
+    async fn session_check_classifies_anisette_header_invalid_as_misconfigured() {
+        let (d, dir) = crate::core::tests::test_daemon("session-check-anisette-header");
+        let err = ictl_sign::SignError::AnisetteHeaderInvalid("invalid HTTP header name".into());
+        assert!(!err.is_transient());
+        assert!(err.is_configuration());
+
+        let outcome = classify_session_check_result(Ok(Err(err)));
+        assert!(
+            matches!(outcome, SessionCheckOutcome::Misconfigured(ref s) if s.contains("invalid HTTP header name")),
+            "AnisetteHeaderInvalid must classify as Misconfigured, not Expired: {outcome:?}"
+        );
+
+        let now = Instant::now();
+        let every = d.cfg.session_check;
+        {
+            let mut g = d.inner.lock().await;
+            assert_eq!(d.apply_session_check(&mut g, outcome, now, true), (every, false));
+            assert!(
+                !g.upkeep.dedup.was_sent("session"),
+                "AnisetteHeaderInvalid must never trigger a SessionExpired notification"
+            );
+        }
+        crate::core::tests::cleanup_test_daemon(&d, dir);
+    }
+
+    fn seed_test_account(d: &Daemon) {
+        let dir = d.cfg.account_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let json = r#"{
+            "selected_account": "tester@example.com",
+            "accounts": {
+                "tester@example.com": {
+                    "email": "tester@example.com",
+                    "first_name": "Tester",
+                    "adsid": "000000-TEST",
+                    "xcode_gs_token": "test-gs-token",
+                    "team_id": "TEAM123456"
+                }
+            }
+        }"#;
+        std::fs::write(dir.join("accounts.json"), json).unwrap();
+    }
+
+    async fn wait_cert_healing_done(d: &Daemon, udid: &str) {
+        let key = udid.to_ascii_uppercase();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while d.cert_healing.lock().unwrap().contains(&key) {
+            assert!(Instant::now() < deadline, "CertHealGuard was not released");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// B1-7(3): `maybe_heal_certificate` deduplicates concurrent heal tasks via `cert_healing` without recording
+    /// `cert_heals` cooldown when the check could not start (not signed in, or maintenance lock busy).
+    #[tokio::test]
+    async fn maybe_heal_certificate_does_not_burn_cooldown_when_not_resigning() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                const UDID: &str = "00008130-00HEAL0000000001";
+                let (d, dir) = crate::core::tests::test_daemon("cert-heal-cooldown");
+                {
+                    let mut g = d.inner.lock().await;
+                    let ep = ictl_device::Endpoint {
+                        udid: UDID.into(),
+                        device_id: 1,
+                        link: ictl_device::Link::Usb,
+                        network_address: None,
+                    };
+                    g.conn.device = Some(ictl_device::Device::from_endpoint(&ep));
+                    g.persisted.wda_bundle = Some("com.example.wda".into());
+                    g.dev.foreign_wda = Some(true);
+                    // Case 1: No Apple ID signed in -> `heal_certificate` returns early on `selected_email().await.is_err()`.
+                    d.maybe_heal_certificate(&mut g);
+                    assert!(
+                        d.cert_healing.lock().unwrap().contains(UDID),
+                        "in-flight guard must be active immediately after spawning heal_certificate"
+                    );
+                    assert!(
+                        g.upkeep.cert_heals.is_empty(),
+                        "cooldown must not be recorded before a check result is known"
+                    );
+                    // Calling again while already in-flight must not burn cooldown either.
+                    d.maybe_heal_certificate(&mut g);
+                    assert!(g.upkeep.cert_heals.is_empty());
+                }
+                wait_cert_healing_done(&d, UDID).await;
+                assert!(
+                    d.inner.lock().await.upkeep.cert_heals.is_empty(),
+                    "early exit without signed-in account must leave cert_heals cooldown empty"
+                );
+
+                // Case 2: Signed in, but maintenance exclusive lock is held -> check never runs and burns no cooldown.
+                seed_test_account(&d);
+                drop(d.cfg.maintenance_shared().unwrap());
+                let maint_dir = d.cfg.maintenance_dir.clone().unwrap();
+                let excl = ictl_fs::FileLock::try_lock_exclusive(&maint_dir.join("maintenance.lock")).unwrap();
+                let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let calls_hook = calls.clone();
+                *d.test_check_own_cert.lock().unwrap() = Some(Arc::new(move || {
+                    calls_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Some(true)
+                }));
+                {
+                    let mut g = d.inner.lock().await;
+                    g.dev.foreign_wda = Some(false);
+                    d.maybe_heal_certificate(&mut g);
+                }
+                wait_cert_healing_done(&d, UDID).await;
+                assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+                assert!(
+                    d.inner.lock().await.upkeep.cert_heals.is_empty(),
+                    "blocked maintenance lock must leave cert_heals cooldown empty"
+                );
+                drop(excl);
+                crate::core::tests::cleanup_test_daemon(&d, dir);
+            })
+            .await;
+    }
+
+    /// B1-7(3): when `check_own_certificate` confirms our signing certificate is healthy (`Some(true)` — e.g. user
+    /// simply hasn't trusted the developer yet), `heal_certificate` records the full 6-hour cooldown so subsequent WDA
+    /// startup retries do not repeatedly hit Apple's APIs.
+    #[tokio::test]
+    async fn maybe_heal_certificate_records_cooldown_when_cert_is_healthy_and_skips_second_check() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                const UDID: &str = "00008130-00HEAL0000000002";
+                let (d, dir) = crate::core::tests::test_daemon("cert-heal-healthy");
+                seed_test_account(&d);
+                let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let calls_hook = calls.clone();
+                *d.test_check_own_cert.lock().unwrap() = Some(Arc::new(move || {
+                    calls_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Some(true)
+                }));
+
+                let before = Instant::now();
+                {
+                    let mut g = d.inner.lock().await;
+                    let ep = ictl_device::Endpoint {
+                        udid: UDID.into(),
+                        device_id: 1,
+                        link: ictl_device::Link::Usb,
+                        network_address: None,
+                    };
+                    g.conn.device = Some(ictl_device::Device::from_endpoint(&ep));
+                    g.persisted.wda_bundle = Some("com.example.wda".into());
+                    g.dev.foreign_wda = Some(false);
+                    d.maybe_heal_certificate(&mut g);
+                }
+                wait_cert_healing_done(&d, UDID).await;
+
+                assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+                {
+                    let mut g = d.inner.lock().await;
+                    let until = *g.upkeep.cert_heals.get(UDID).expect("healthy cert check must record 6h cooldown");
+                    let remaining = until.saturating_duration_since(before);
+                    assert!(
+                        remaining >= CERT_HEAL_EVERY - Duration::from_secs(60),
+                        "expected ~6h cooldown, got {remaining:?}"
+                    );
+                    assert!(matches!(g.upkeep.own_cert, Some((_, true))));
+
+                    // Second WDA refusal must be suppressed immediately without spawning or calling Apple again.
+                    d.maybe_heal_certificate(&mut g);
+                    assert!(!d.cert_healing.lock().unwrap().contains(UDID));
+                }
+                tokio::task::yield_now().await;
+                assert_eq!(
+                    calls.load(std::sync::atomic::Ordering::SeqCst),
+                    1,
+                    "second rejection within cooldown must not re-check Apple certificate"
+                );
+                crate::core::tests::cleanup_test_daemon(&d, dir);
+            })
+            .await;
+    }
+
+    /// B1-7(3): when `check_own_certificate` cannot reach Apple (`None`), `heal_certificate` records a shorter
+    /// 30-minute cooldown so offline retry loops do not storm Apple while recovering sooner than the 6-hour cooldown.
+    #[tokio::test]
+    async fn maybe_heal_certificate_records_short_cooldown_when_cert_check_returns_none() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                const UDID: &str = "00008130-00HEAL0000000003";
+                let (d, dir) = crate::core::tests::test_daemon("cert-heal-unknown");
+                seed_test_account(&d);
+                let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let calls_hook = calls.clone();
+                *d.test_check_own_cert.lock().unwrap() = Some(Arc::new(move || {
+                    calls_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    None
+                }));
+
+                let before = Instant::now();
+                {
+                    let mut g = d.inner.lock().await;
+                    let ep = ictl_device::Endpoint {
+                        udid: UDID.into(),
+                        device_id: 1,
+                        link: ictl_device::Link::Usb,
+                        network_address: None,
+                    };
+                    g.conn.device = Some(ictl_device::Device::from_endpoint(&ep));
+                    g.persisted.wda_bundle = Some("com.example.wda".into());
+                    g.dev.foreign_wda = Some(false);
+                    d.maybe_heal_certificate(&mut g);
+                }
+                wait_cert_healing_done(&d, UDID).await;
+
+                assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+                {
+                    let mut g = d.inner.lock().await;
+                    let until = *g.upkeep.cert_heals.get(UDID).expect("unknown cert check must record short cooldown");
+                    let remaining = until.saturating_duration_since(before);
+                    assert!(
+                        remaining >= CERT_HEAL_RETRY_AFTER_UNKNOWN - Duration::from_secs(60)
+                            && remaining < CERT_HEAL_EVERY,
+                        "expected ~30m short cooldown (< 6h), got {remaining:?}"
+                    );
+
+                    d.maybe_heal_certificate(&mut g);
+                    assert!(!d.cert_healing.lock().unwrap().contains(UDID));
+                }
+                tokio::task::yield_now().await;
+                assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+                crate::core::tests::cleanup_test_daemon(&d, dir);
+            })
+            .await;
     }
 }

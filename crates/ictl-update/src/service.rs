@@ -339,6 +339,26 @@ fn write_service_file(path: &Path, content: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Writes `path` only when its content differs (or doesn't exist yet); if an existing regular file already has the
+/// exact content, skips rewriting it (still tightening permissions if group/other-writable) so installing a second
+/// named instance does not unnecessarily churn shared systemd templates. Returns `true` if the file was written or
+/// its permissions were tightened.
+fn write_service_file_if_changed(path: &Path, content: &str) -> anyhow::Result<bool> {
+    if let Ok(meta) = path.symlink_metadata()
+        && meta.is_file()
+        && meta.uid() == uid()
+        && std::fs::read_to_string(path).is_ok_and(|existing| existing == content)
+    {
+        if meta.mode() & 0o022 != 0 {
+            tighten_service_file(path)?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    write_service_file(path, content)?;
+    Ok(true)
+}
+
 /// Takes group and other write access off our service file at `path`, if it is a regular file of this user's: one
 /// written before [`write_service_file`] under `umask 0002` is 0664, which [`managed`] doesn't trust. Anything else is
 /// left as it is
@@ -902,11 +922,14 @@ pub fn instance_install(name: &str) -> anyhow::Result<(Service, Service)> {
             )
         );
         let dir = our_unit().parent().unwrap_or(Path::new("/")).to_owned();
-        write_service_file(&dir.join(format!("{INSTANCE_UNIT}.service")), &instance_unit_text(&exe))?;
-        write_service_file(
+        let _ =
+            write_service_file_if_changed(&dir.join(format!("{INSTANCE_UNIT}.service")), &instance_unit_text(&exe))?;
+        let _ = write_service_file_if_changed(
             &dir.join(format!("{INSTANCE_VIEWER_UNIT}.service")),
             &instance_viewer_unit_text(&exe, &path)?,
         )?;
+        // Always reload even when the unit files on disk are unchanged so a prior failed or interrupted reload
+        // self-heals on the next `instance add`.
         systemctl(&["daemon-reload"]);
     }
     start(&daemon)?;
@@ -1167,5 +1190,33 @@ mod tests {
             PathBuf::from("/home/linuxbrew/.linuxbrew/opt/iphone-control/bin/iphone-control")
         );
         assert_eq!(stable_path(Path::new("/usr/bin/iphone-control")), PathBuf::from("/usr/bin/iphone-control"));
+    }
+
+    /// B1-13(3): `write_service_file_if_changed` skips rewriting an identical `0644` file (preserving inode),
+    /// tightens a group-writable identical file back to `0644`, and atomically replaces changed content.
+    #[test]
+    fn write_service_file_if_changed_skips_unchanged_tightens_loose_and_updates_changed() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("iphone-control@.service");
+
+        assert!(write_service_file_if_changed(&path, "[Unit]\nDescription=v1\n").unwrap());
+        let first_meta = path.symlink_metadata().unwrap();
+        assert_eq!(first_meta.mode() & 0o777, 0o644);
+        let first_ino = first_meta.ino();
+
+        // Identical content + safe 0644 permissions: skipped without replacing the file.
+        assert!(!write_service_file_if_changed(&path, "[Unit]\nDescription=v1\n").unwrap());
+        assert_eq!(path.symlink_metadata().unwrap().ino(), first_ino);
+
+        // Identical content but overly permissive 0664: tightened in place and reported changed.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(write_service_file_if_changed(&path, "[Unit]\nDescription=v1\n").unwrap());
+        assert_eq!(path.symlink_metadata().unwrap().mode() & 0o777, 0o644);
+
+        // Changed content: atomically replaced with 0644.
+        assert!(write_service_file_if_changed(&path, "[Unit]\nDescription=v2\n").unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[Unit]\nDescription=v2\n");
+        assert_eq!(path.symlink_metadata().unwrap().mode() & 0o777, 0o644);
     }
 }

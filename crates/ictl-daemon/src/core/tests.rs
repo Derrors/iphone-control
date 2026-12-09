@@ -1659,10 +1659,14 @@ fn gesture_seconds_are_bounded() {
 
 #[test]
 fn corrupt_state_file_loads_as_default() {
-    let p = std::env::temp_dir().join(format!("ictl-state-{}.json", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("ictl-state-corrupt-default-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("state.json");
     std::fs::write(&p, b"{not json").unwrap();
     assert!(Persisted::load(&p).wda_bundle.is_none());
-    std::fs::remove_file(&p).unwrap();
+    assert!(!p.exists(), "corrupt file should have been moved aside to .corrupt");
+    assert_eq!(std::fs::read(dir.join("state.json.corrupt")).unwrap(), b"{not json");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -2181,4 +2185,189 @@ fn registry_scan_caches_steady_state_and_detects_rapid_mutations() {
     std::fs::remove_file(&pending_path).unwrap();
     assert!(!d.registry_scan().unwrap().any());
     cleanup_test_daemon(&d, dir);
+}
+
+/// B1-1: while a scoped `WebEval` waits for interactive user scope approval, the admission pass must already be
+/// dropped so device switching/handoff drains cleanly; once approved and evaluated, the response carries `device`.
+#[tokio::test]
+async fn web_eval_releases_admission_pass_while_waiting_for_scope_approval_and_tags_device() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            const UDID: &str = "00008130-00WEB00000000001";
+            let (d, dir) = test_daemon("web-eval-pass-release");
+            {
+                let mut g = d.inner.lock().await;
+                let ep = Endpoint { udid: UDID.into(), device_id: 1, link: Link::Usb, network_address: None };
+                g.conn.device = Some(Device::from_endpoint(&ep));
+                g.conn.connected = vec![ep];
+                g.conn.info = Some(DeviceInfo { udid: UDID.into(), name: "TestPhone".into(), ..Default::default() });
+                g.conn.state = DeviceState::Ready;
+            }
+            let task =
+                d.tasks.open("web scope check", "test", Some(UDID), vec!["com.example.allowed".into()], None).unwrap();
+            let token = crate::tasks::Tasks::token_of(&task).to_owned();
+            let task_id = task.id.clone();
+            let mut sub = task.subscribe().await;
+
+            // First call asks for out-of-scope app approval; second call (after approval) succeeds.
+            *d.test_web_eval.lock().unwrap() = Some(Arc::new(|_target, _expr, approved| match approved {
+                None => Err(crate::web::EvalError::Ask("com.apple.mobilesafari".into())),
+                Some("com.apple.mobilesafari") => Ok("42".into()),
+                Some(other) => Err(crate::web::EvalError::Failed(format!("unexpected approved app: {other}").into())),
+            }));
+
+            let d_eval = d.clone();
+            let eval_task = tokio::task::spawn_local(async move {
+                let req = Request::WebEval { target: "1".into(), expression: "21 * 2".into(), timeout_ms: 5000 };
+                let ctx = CallCtx { task: Some(token), ..Default::default() };
+                d_eval.handle(req, Instant::now(), ctx).await
+            });
+
+            // Wait until the task actually enters `confirm` waiting on user approval.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match tokio::time::timeout(Duration::from_millis(200), sub.rx.recv()).await {
+                    Ok(Ok((_, ev))) if ev.event == "confirm" => break,
+                    Ok(Ok(_)) => {}
+                    _ => assert!(Instant::now() < deadline, "WebEval never entered scope confirmation"),
+                }
+            }
+
+            // Gate must drain immediately with zero in-flight passes while waiting for the user to approve.
+            let guard = d.gate.close_guard().expect("no long work should be active");
+            let drained = d.gate.drain(Duration::from_millis(100)).await;
+            assert!(drained.is_ok(), "admission pass was leaked across interactive scope confirmation: {drained:?}");
+            drop(guard);
+
+            // Approve the out-of-scope page app through normal control dispatch.
+            let approve_resp = d
+                .handle(
+                    Request::TaskControl {
+                        id: task_id,
+                        action: "confirm".into(),
+                        step: None,
+                        approve: true,
+                        by: Some("tester".into()),
+                        for_pid: None,
+                        text: None,
+                    },
+                    Instant::now(),
+                    CallCtx::default(),
+                )
+                .await;
+            assert!(matches!(approve_resp, Response::Text { .. }), "{approve_resp:?}");
+
+            let resp = tokio::time::timeout(Duration::from_secs(2), eval_task).await.unwrap().unwrap();
+            match resp {
+                Response::Text { text, device, .. } => {
+                    assert_eq!(text, "42");
+                    let dev = device.expect("WebEval response must carry device metadata");
+                    assert_eq!(dev.udid, UDID);
+                }
+                other => panic!("expected WebEval text response with device, got {other:?}"),
+            }
+
+            cleanup_test_daemon(&d, dir);
+        })
+        .await;
+}
+
+/// B1-8(1): `Daemon::try_new` refuses startup when `state.json` fails with a non-`NotFound` I/O error, and
+/// `Daemon::new` marks persisted state read-only (`save_blocked`) so subsequent saves can never overwrite the file.
+#[tokio::test]
+async fn daemon_try_new_refuses_unreadable_state_and_daemon_new_blocks_overwrite() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Case 1: directory at `state.json` guarantees a non-NotFound I/O error (EISDIR) even under root.
+    let dir_eisdir = std::env::temp_dir().join(format!("ictl-state-eisdir-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir_eisdir).unwrap();
+    let cfg_dir = Config::for_test(&dir_eisdir);
+    std::fs::create_dir_all(cfg_dir.state_file()).unwrap();
+    let err = Daemon::try_new(cfg_dir.clone()).err().expect("try_new must fail on EISDIR");
+    assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
+
+    let d_blocked = Daemon::new(cfg_dir);
+    {
+        let mut g = d_blocked.inner.lock().await;
+        assert!(g.persisted.save_blocked);
+        g.persisted.wda_bundle = Some("com.example.wda".into());
+        assert!(g.persisted.try_save(&d_blocked.cfg.state_file()).is_err(), "save_blocked must reject writes");
+    }
+    cleanup_test_daemon(&d_blocked, &dir_eisdir);
+
+    // Case 2: chmod 000 regular file (when not running as root) proves the existing file is never clobbered.
+    if unsafe { libc::geteuid() } != 0 {
+        let dir_perm = std::env::temp_dir().join(format!("ictl-state-perm-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir_perm).unwrap();
+        let cfg = Config::for_test(&dir_perm);
+        let state_path = cfg.state_file();
+        let original = br#"{"wda_bundle":"com.example.keepme"}"#;
+        std::fs::write(&state_path, original).unwrap();
+        std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        assert!(Daemon::try_new(cfg.clone()).is_err(), "try_new must refuse unreadable state.json");
+        let d = Daemon::new(cfg);
+        {
+            let mut g = d.inner.lock().await;
+            g.persisted.wda_bundle = Some("com.example.overwrite".into());
+            assert!(g.persisted.try_save(&state_path).is_err());
+        }
+        std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&state_path).unwrap(), original, "unreadable state.json must remain untouched");
+        cleanup_test_daemon(&d, &dir_perm);
+    }
+}
+
+/// B1-8(1): corrupt `state.json` is atomically backed up to `state.json.corrupt` during `Daemon::try_new` startup
+/// before empty-state writes can proceed.
+#[tokio::test]
+async fn daemon_try_new_backs_up_corrupt_state_json_before_saving_empty_state() {
+    let dir = std::env::temp_dir().join(format!("ictl-state-corrupt-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = Config::for_test(&dir);
+    let state_path = cfg.state_file();
+    let corrupt_bytes = b"{not valid json at all";
+    std::fs::write(&state_path, corrupt_bytes).unwrap();
+
+    let d = Daemon::try_new(cfg).expect("corrupt state.json backs up and starts with empty state");
+    let backup = dir.join("state.json.corrupt");
+    assert_eq!(std::fs::read(&backup).unwrap(), corrupt_bytes);
+
+    {
+        let mut g = d.inner.lock().await;
+        assert!(!g.persisted.save_blocked);
+        g.persisted.selected_udid = Some("00008130-00NEW00000000001".into());
+        g.persisted.try_save(&state_path).unwrap();
+    }
+    assert_eq!(Persisted::load(&state_path).selected_udid.as_deref(), Some("00008130-00NEW00000000001"));
+    assert_eq!(std::fs::read(&backup).unwrap(), corrupt_bytes, "backup remains intact after new save");
+    cleanup_test_daemon(&d, &dir);
+}
+
+/// B1-8(1): repeated corruptions never overwrite an earlier `.corrupt` backup; each corruption gets a distinct
+/// backup filename beside `state.json`.
+#[test]
+fn backup_corrupt_file_preserves_previous_backups_on_repeated_corruption() {
+    let dir = std::env::temp_dir().join(format!("ictl-state-corrupt-multi-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join("state.json");
+
+    let mut backups = Vec::new();
+    for (i, payload) in [b"{corrupt-first".as_slice(), b"{corrupt-second".as_slice(), b"{corrupt-third".as_slice()]
+        .into_iter()
+        .enumerate()
+    {
+        std::fs::write(&state_path, payload).unwrap();
+        let b = crate::core::backup_corrupt_file(&state_path).unwrap();
+        assert!(!state_path.exists(), "corruption #{i} must move original path away");
+        assert!(!backups.contains(&b), "corruption #{i} reused existing backup path {b:?}");
+        backups.push(b);
+    }
+
+    assert_eq!(backups[0], dir.join("state.json.corrupt"));
+    assert_eq!(std::fs::read(&backups[0]).unwrap(), b"{corrupt-first");
+    assert_eq!(std::fs::read(&backups[1]).unwrap(), b"{corrupt-second");
+    assert_eq!(std::fs::read(&backups[2]).unwrap(), b"{corrupt-third");
+    std::fs::remove_dir_all(dir).unwrap();
 }

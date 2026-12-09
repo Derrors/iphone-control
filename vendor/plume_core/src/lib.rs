@@ -61,6 +61,10 @@ pub enum Error {
     Reqwest(#[from] reqwest::Error),
     #[error("Anisette error: {0}")]
     Anisette(#[from] omnisette::AnisetteError),
+    #[error("Anisette data expired: {0}")]
+    AnisetteExpired(String),
+    #[error("Invalid anisette HTTP header: {0}")]
+    AnisetteHeaderInvalid(String),
     #[error("Serde JSON error: {0}")]
     SerdeJson(#[from] serde_json::Error),
     #[error("RSA error: {0}")]

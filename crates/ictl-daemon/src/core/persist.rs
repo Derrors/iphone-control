@@ -60,6 +60,10 @@ pub(crate) struct Persisted {
     pub tunnel_wdas: BTreeMap<String, (u64, std::net::IpAddr)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub button_ways: BTreeMap<String, ButtonWays>,
+    /// Set when an existing `state.json` failed to load (non-`NotFound` I/O error or backup failure): prevents
+    /// subsequent saves from silently overwriting the unreadable file with an empty state.
+    #[serde(skip)]
+    pub(crate) save_blocked: bool,
 }
 
 impl Persisted {
@@ -251,23 +255,56 @@ impl Persisted {
 
     /// Atomically persists `self` as pretty JSON to an existing directory with `0o600` permissions.
     pub(crate) fn try_save(&self, path: &Path) -> std::io::Result<()> {
+        if self.save_blocked {
+            return Err(std::io::Error::other("refusing to overwrite state.json after an earlier load failure"));
+        }
         let data = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         ictl_fs::write_atomic_path_existing(path, &data, 0o600)
     }
 
+    /// Loads `state.json` safely:
+    /// - `NotFound` starts with an empty state;
+    /// - non-`NotFound` I/O errors are returned so callers can refuse startup rather than overwriting user state;
+    /// - JSON parse errors atomically rename the corrupt file to `state.json.corrupt` (syncing its directory) before
+    ///   returning an empty state; if the backup itself fails, returns `Err` instead of risking silent clobbering.
+    pub(crate) fn load_checked(path: &Path) -> std::io::Result<Self> {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(p) => Ok(p),
+            Err(e) => {
+                let backup = backup_corrupt_file(path)?;
+                tracing::warn!(
+                    "{}",
+                    ictl_l10n::log_trf!(
+                        "state.json 解析失败（已备份到 {}），按空状态启动：{e}",
+                        "Parsing state.json failed (backed up to {}), starting with an empty state: {e}",
+                        backup.display()
+                    )
+                );
+                Ok(Self::default())
+            }
+        }
+    }
+
     pub(crate) fn load(path: &Path) -> Self {
-        let Ok(bytes) = std::fs::read(path) else { return Self::default() };
-        serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            // 损坏时按空状态启动（会显示「WDA 还没签名」），但要留痕
-            tracing::warn!(
-                "{}",
-                ictl_l10n::log_trf!(
-                    "state.json 解析失败，按空状态启动：{e}",
-                    "Parsing state.json failed, starting with an empty state: {e}"
-                )
-            );
-            Self::default()
-        })
+        match Self::load_checked(path) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!(
+                    "{}",
+                    ictl_l10n::log_trf!(
+                        "读取 state.json 失败（{}），禁止回写以免覆盖原状态：{e}",
+                        "Reading state.json failed ({}), disabling writes to avoid overwriting existing state: {e}",
+                        path.display()
+                    )
+                );
+                Self { save_blocked: true, ..Self::default() }
+            }
+        }
     }
 
     pub(crate) async fn save_async(&self, path: std::path::PathBuf) {
@@ -288,6 +325,64 @@ impl Persisted {
     pub(crate) fn record_screen_size(&mut self, udid: &str, size: ictl_device::ScreenSize) -> bool {
         self.record_screen(udid, ictl_protocol::ScreenSize { width: size.width, height: size.height })
     }
+}
+
+/// Atomically moves a corrupt JSON file beside itself as `<name>.corrupt` (or `<name>.corrupt.<unix_secs>[.<n>]`
+/// when a previous backup already exists so earlier corruptions are never overwritten) and fsyncs its parent directory.
+pub(crate) fn backup_corrupt_file(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    let base = path.file_name().ok_or_else(|| std::io::Error::other("path has no file name"))?.to_os_string();
+    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+
+    let try_move_no_clobber = |candidate: &Path| -> std::io::Result<bool> {
+        match std::fs::hard_link(path, candidate) {
+            Ok(()) => {
+                std::fs::remove_file(path)?;
+                if let Some(d) = dir {
+                    ictl_fs::sync_dir(d)?;
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | libc::EXDEV)) => {
+                if candidate.try_exists()? {
+                    return Ok(false);
+                }
+                std::fs::rename(path, candidate)?;
+                if let Some(d) = dir {
+                    ictl_fs::sync_dir(d)?;
+                }
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
+    };
+
+    let make_candidate = |suffix: &str| {
+        let mut name = base.clone();
+        name.push(suffix);
+        path.with_file_name(name)
+    };
+
+    let first = make_candidate(".corrupt");
+    if try_move_no_clobber(&first)? {
+        return Ok(first);
+    }
+    let stamped = make_candidate(&format!(".corrupt.{ts}"));
+    if try_move_no_clobber(&stamped)? {
+        return Ok(stamped);
+    }
+    for n in 1u32..=1000 {
+        let candidate = make_candidate(&format!(".corrupt.{ts}.{n}"));
+        if try_move_no_clobber(&candidate)? {
+            return Ok(candidate);
+        }
+    }
+    let fallback = make_candidate(&format!(".corrupt.{ts}.{}", uuid::Uuid::new_v4()));
+    if try_move_no_clobber(&fallback)? {
+        return Ok(fallback);
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not allocate unique .corrupt backup name"))
 }
 
 /// 从手机上的描述文件（原始内容）里挑 WDA 的：app-id 是「团队 ID.WDA Bundle ID」（不知道团队 ID 时只看 Bundle ID）、

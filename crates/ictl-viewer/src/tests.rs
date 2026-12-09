@@ -768,6 +768,105 @@ async fn cancelled_picture_unregisters_its_feed() {
     let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
 }
 
+/// After response headers and an initial frame have been sent on a still video stream (no further frames arriving),
+/// a client closing the socket with FIN must release `FeedGuard` within 1 second instead of leaking in `CLOSE_WAIT`.
+#[tokio::test]
+async fn still_video_stream_releases_feed_guard_within_1s_after_client_fin() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
+    let ctx = Arc::new(test_ctx(temp.path(), &socket));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (tab, accepted) =
+        tokio::join!(tokio::net::TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
+    let mut tab = tab.unwrap();
+    tab.write_all(b"GET /video?src=device&udid=TEST&feed=still-fin HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+    let server = tokio::spawn(server::serve_conn(Conn::Plain(accepted.unwrap().0), ctx.clone(), None, None));
+
+    // Complete the daemon ScreenStream handshake, send a Config frame so hyper flushes HTTP 200 headers + first chunk,
+    // then hold the daemon side completely silent (static screen).
+    let (mut peer, _) = tokio::time::timeout(Duration::from_secs(5), daemon.accept()).await.unwrap().unwrap();
+    let mut req_line = String::new();
+    let mut peer_reader = tokio::io::BufReader::new(&mut peer);
+    tokio::io::AsyncBufReadExt::read_line(&mut peer_reader, &mut req_line).await.unwrap();
+    let ok_reply = format!("{}\n", serde_json::to_string(&Response::text("ok")).unwrap());
+    peer.write_all(ok_reply.as_bytes()).await.unwrap();
+    let cfg = br#"{"codec":"hev1"}"#;
+    let mut frame = Vec::with_capacity(5 + cfg.len());
+    frame.push(ictl_protocol::ScreenMsg::Config as u8);
+    frame.extend_from_slice(&(cfg.len() as u32).to_be_bytes());
+    frame.extend_from_slice(cfg);
+    peer.write_all(&frame).await.unwrap();
+    peer.flush().await.unwrap();
+
+    // Client reads HTTP 200 headers and at least the first streamed chunk, confirming we are post-headers and live.
+    let mut received = Vec::new();
+    let mut chunk = [0u8; 1024];
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let n = tab.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "unexpected early EOF before headers");
+            received.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = received.windows(4).position(|w| w == b"\r\n\r\n")
+                && received.len() > pos + 4
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("client must receive HTTP 200 headers and initial stream payload");
+    assert!(std::str::from_utf8(&received).unwrap_or_default().starts_with("HTTP/1.1 200"));
+    assert!(ctx.feeds.lock().unwrap().contains("still-fin"), "feed must be active while stream is open");
+
+    // Client sends a clean TCP FIN (half-close, no RST from unread kernel buffer) while the screen is completely still.
+    tab.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while ctx.feeds.lock().unwrap().contains("still-fin") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("FeedGuard must be released within 1 s after client FIN on a still stream");
+
+    drop(tab);
+    drop(peer);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+}
+
+#[tokio::test]
+async fn enable_tcp_keepalive_sets_expected_socket_options() {
+    use std::os::fd::AsRawFd;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (_client, accepted) =
+        tokio::join!(tokio::net::TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
+    let (stream, _) = accepted.unwrap();
+    enable_tcp_keepalive(&stream);
+
+    let get_opt = |level: libc::c_int, name: libc::c_int| -> libc::c_int {
+        let mut val: libc::c_int = -1;
+        let mut len = std::mem::size_of_val(&val) as libc::socklen_t;
+        // SAFETY: valid TCP socket fd and properly sized `c_int` output buffer.
+        let rc = unsafe { libc::getsockopt(stream.as_raw_fd(), level, name, (&raw mut val).cast(), &raw mut len) };
+        assert_eq!(rc, 0, "getsockopt({level}, {name}) failed: {}", std::io::Error::last_os_error());
+        val
+    };
+
+    assert_ne!(get_opt(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 0, "SO_KEEPALIVE must be enabled");
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(get_opt(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE), KEEPALIVE_IDLE_SECS);
+        assert_eq!(get_opt(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL), KEEPALIVE_INTVL_SECS);
+        assert_eq!(get_opt(libc::IPPROTO_TCP, libc::TCP_KEEPCNT), KEEPALIVE_CNT);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(get_opt(libc::IPPROTO_TCP, libc::TCP_KEEPALIVE), KEEPALIVE_IDLE_SECS);
+        assert_eq!(get_opt(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL), KEEPALIVE_INTVL_SECS);
+        assert_eq!(get_opt(libc::IPPROTO_TCP, libc::TCP_KEEPCNT), KEEPALIVE_CNT);
+    }
+}
+
 /// No ffmpeg to turn the phone's HEVC into H.264 (a Mac encodes WDA's JPEG without it, not HEVC): `/video` is
 /// refused with 404 before the phone's video is opened, so the page gives the route up. It used to open the
 /// phone's video and answer 200 with nothing in it, and the page kept retrying
@@ -781,6 +880,48 @@ async fn no_h264_of_the_phone_s_video_without_ffmpeg_is_refused() {
     let r = exchange(&ctx, "GET /video?udid=TEST HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".into()).await;
     assert!(r.starts_with("HTTP/1.1 404"), "{r}");
     assert!(r.contains("ffmpeg"), "{r}");
+}
+
+/// When falling back from MJPEG to HEVC transcode, the display-size snapshot query must time out in 2 s
+/// rather than hanging on the 180 s default `daemon_snapshot` timeout if the daemon accepts without replying.
+#[tokio::test]
+async fn hevc_fallback_display_snapshot_is_bounded_to_2s() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
+    let mut ctx = test_ctx(temp.path(), &socket);
+    ctx.video = tokio::sync::watch::channel(VideoState::Ready(ictl_video::Encoders::native_only())).1;
+    let ctx = Arc::new(ctx);
+
+    let fake_daemon = tokio::spawn(async move {
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let Ok((mut peer, _)) = daemon.accept().await else { break };
+            let mut line = String::new();
+            let mut reader = tokio::io::BufReader::new(&mut peer);
+            if tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            if line.contains("\"mjpeg_stream\"") {
+                let err = format!("{}\n", serde_json::to_string(&Response::error("no wda")).unwrap());
+                let _ = peer.write_all(err.as_bytes()).await;
+            } else {
+                // Request::Daemon snapshot: hold open silently so only the 2 s timeout can unblock stream.rs:81.
+                held.push(peer);
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        held
+    });
+
+    let r = tokio::time::timeout(
+        Duration::from_secs(4),
+        exchange(&ctx, "GET /video?udid=TEST HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".into()),
+    )
+    .await
+    .expect("HEVC fallback snapshot query must not hang past its 2 s timeout");
+    assert!(r.starts_with("HTTP/1.1 404"), "{r}");
+    fake_daemon.abort();
 }
 
 #[tokio::test]

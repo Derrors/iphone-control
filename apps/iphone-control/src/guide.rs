@@ -664,11 +664,15 @@ fn register_mcp(cli: &Cli, force: bool) -> anyhow::Result<()> {
             ictl_l10n::trf!(
                 "  这台机器上没找到 Claude Code 或 Codex。装好后运行 iphone-control setup --reconfigure 选「注册 MCP」；其他 MCP 客户端用这条命令注册：\n  {}",
                 "  Neither Claude Code nor Codex was found. Once one is installed, run iphone-control setup --reconfigure and pick MCP registration; for other MCP clients the server command is:\n  {}",
-                server.join(" ")
+                format_manual_mcp_command(&server)
             )
         );
     }
     Ok(())
+}
+
+fn format_manual_mcp_command(server: &[&str]) -> String {
+    server.iter().map(|s| crate::shell_quote(s)).collect::<Vec<_>>().join(" ")
 }
 
 /// Whether the client already has an `iphone` server: read from its config file, since asking the CLI also
@@ -724,5 +728,17 @@ mod tests {
         let socket = tmp.path().join("absent.sock");
         let cli = Cli::parse_from(["iphone-control", "--socket", socket.to_str().unwrap(), "setup"]);
         offer_wifi(&cli, "test-phone".to_owned()).await.unwrap();
+    }
+
+    #[test]
+    fn manual_mcp_command_shell_quotes_paths_with_spaces_and_quotes() {
+        let cmd = format_manual_mcp_command(&[
+            "/Users/My Name/bin/iphone-control",
+            "--socket",
+            "/tmp/a'b/daemon.sock",
+            "mcp",
+            "--local",
+        ]);
+        assert_eq!(cmd, "'/Users/My Name/bin/iphone-control' --socket '/tmp/a'\\''b/daemon.sock' mcp --local");
     }
 }

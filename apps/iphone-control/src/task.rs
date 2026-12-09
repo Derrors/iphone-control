@@ -196,7 +196,7 @@ async fn run_remote(url: &str, ca: Option<&Path>, action: TaskAction) -> anyhow:
         TaskAction::List { json } => return print_list(r.list().await?, json),
         TaskAction::Events { id } => {
             let mut events = r.events(&id).await?;
-            while let Some(e) = events.next().await {
+            while let Some(e) = events.next().await? {
                 println!("{}", serde_json::to_string(&e)?);
             }
             return Ok(());
@@ -232,7 +232,13 @@ impl Lease {
     async fn next(&mut self) -> Option<protocol::TaskEvent> {
         match self {
             Self::Local(s) => s.next().await,
-            Self::Remote(e) => e.next().await,
+            Self::Remote(e) => match e.next().await {
+                Ok(ev) => ev,
+                Err(err) => {
+                    tracing::warn!("remote task event stream error: {err}");
+                    None
+                }
+            },
         }
     }
 }

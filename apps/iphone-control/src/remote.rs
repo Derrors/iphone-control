@@ -143,7 +143,7 @@ impl Remote {
             bail!("{}", failure(resp).await);
         }
         let mut events = Events::new(resp);
-        match events.next().await {
+        match events.next().await? {
             Some(e) if e.event == "opened" => Ok((serde_json::from_value(e.data)?, events)),
             _ => bail!(ictl_l10n::tr!("控制台没有开出任务", "The viewer didn't open the task")),
         }
@@ -209,48 +209,127 @@ pub async fn failure(r: reqwest::Response) -> String {
     }
 }
 
+/// Explicit error returned by [`Events`] when an SSE event violates framing/size limits instead of silently returning `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventError {
+    TooLarge { limit: usize },
+}
+
+impl std::fmt::Display for EventError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge { limit } => write!(
+                f,
+                "{}",
+                ictl_l10n::trf!(
+                    "远端 SSE 事件超过大小上限（{limit} 字节）",
+                    "Remote SSE event exceeded the {limit}-byte limit"
+                )
+            ),
+        }
+    }
+}
+
+impl std::error::Error for EventError {}
+
+/// Incremental O(n) SSE frame parser with a configurable per-event byte cap.
+struct EventBuffer {
+    buf: Vec<u8>,
+    /// Byte offset where the next delimiter scan resumes (`buf.len().saturating_sub(3)` after a miss,
+    /// since `\r\n\r\n` is 4 bytes long), avoiding O(n²) rescanning on large chunked events.
+    scanned: usize,
+    max_event: usize,
+    #[cfg(test)]
+    scanned_bytes: usize,
+}
+
+impl EventBuffer {
+    fn new(max_event: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            scanned: 0,
+            max_event,
+            #[cfg(test)]
+            scanned_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        self.buf.extend_from_slice(chunk);
+    }
+
+    fn next_block(&mut self) -> Result<Option<(Option<String>, String)>, EventError> {
+        loop {
+            let tail = &self.buf[self.scanned..];
+            #[cfg(test)]
+            {
+                self.scanned_bytes += tail.len();
+            }
+            // events end with a blank line (CRLF too). Found in the bytes: a chunk may end inside a character
+            if let Some((rel_end, rel_next)) = event_end(tail) {
+                let end = self.scanned + rel_end;
+                let next = self.scanned + rel_next;
+                if end > self.max_event {
+                    self.buf.clear();
+                    self.scanned = 0;
+                    return Err(EventError::TooLarge { limit: self.max_event });
+                }
+                let block = String::from_utf8_lossy(&self.buf[..end]).replace("\r\n", "\n");
+                self.buf.drain(..next);
+                self.scanned = 0;
+                if let Some(e) = parse_block(&block) {
+                    return Ok(Some(e));
+                }
+                continue;
+            }
+            if self.buf.len() > self.max_event {
+                self.buf.clear();
+                self.scanned = 0;
+                return Err(EventError::TooLarge { limit: self.max_event });
+            }
+            self.scanned = self.buf.len().saturating_sub(3);
+            return Ok(None);
+        }
+    }
+}
+
 /// A task's events as server-sent events
 pub struct Events {
     resp: reqwest::Response,
-    buf: Vec<u8>,
+    parser: EventBuffer,
 }
 
 impl Events {
     pub fn new(resp: reqwest::Response) -> Self {
-        Self { resp, buf: Vec::new() }
+        Self::with_max_event(resp, MAX_EVENT)
     }
 
-    /// The next event; `None` when the response ended (the task ended, or the viewer went away)
-    pub async fn next(&mut self) -> Option<TaskEvent> {
+    pub fn with_max_event(resp: reqwest::Response, max_event: usize) -> Self {
+        Self { resp, parser: EventBuffer::new(max_event) }
+    }
+
+    /// The next event; `Ok(None)` when the response ended (the task ended, or the viewer went away),
+    /// `Err` if a single event exceeded the configured byte cap.
+    pub async fn next(&mut self) -> Result<Option<TaskEvent>, EventError> {
         loop {
-            let (event, data) = self.next_raw().await?;
+            let Some((event, data)) = self.next_raw().await? else { return Ok(None) };
             if let Some(e) = event.and_then(|event| Some(TaskEvent { event, data: serde_json::from_str(&data).ok()? }))
             {
-                return Some(e);
+                return Ok(Some(e));
             }
         }
     }
 
     /// The next event with data, as it came: its name if it had one, and its data
-    pub async fn next_raw(&mut self) -> Option<(Option<String>, String)> {
+    pub async fn next_raw(&mut self) -> Result<Option<(Option<String>, String)>, EventError> {
         loop {
-            // events end with a blank line (CRLF too). Found in the bytes: a chunk may end inside a character
-            if let Some((end, next)) = event_end(&self.buf) {
-                let block = String::from_utf8_lossy(&self.buf[..end]).replace("\r\n", "\n");
-                self.buf.drain(..next);
-                if let Some(e) = parse_block(&block) {
-                    return Some(e);
-                }
-                continue;
+            if let Some(ev) = self.parser.next_block()? {
+                return Ok(Some(ev));
             }
-            // nothing at all for this long, not even the viewer's ping every 15 s: it is gone; an event that never ends
-            // (no blank line in a megabyte) isn't one
-            if self.buf.len() > MAX_EVENT {
-                return None;
-            }
+            // nothing at all for this long, not even the viewer's ping every 15 s: it is gone
             match tokio::time::timeout(EVENT_SILENCE, self.resp.chunk()).await {
-                Ok(Ok(Some(c))) => self.buf.extend_from_slice(&c),
-                _ => return None,
+                Ok(Ok(Some(c))) => self.parser.push(&c),
+                _ => return Ok(None),
             }
         }
     }
@@ -258,7 +337,7 @@ impl Events {
 
 /// How long a task's event stream may stay silent: the viewer sends a ping every 15 s
 const EVENT_SILENCE: Duration = Duration::from_secs(60);
-/// The longest event taken: the viewer's are a few kilobytes at most
+/// Default longest event taken for task event streams: the viewer's are a few kilobytes at most
 const MAX_EVENT: usize = 1024 * 1024;
 
 /// Where the first event in `buf` ends, and where the next one starts
@@ -340,9 +419,50 @@ mod tests {
         let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
         let mut events = Events::new(resp);
         let next = tokio::time::timeout(Duration::from_secs(10), events.next_raw()).await.expect("not waited for");
-        assert_eq!(next, None);
-        assert!(events.buf.len() <= MAX_EVENT + 64 * 1024, "{}", events.buf.len());
+        assert_eq!(next, Err(EventError::TooLarge { limit: MAX_EVENT }));
+        assert_eq!(events.parser.buf.len(), 0, "oversized buffer must be cleared on error");
         server.abort();
+    }
+
+    #[test]
+    fn event_buffer_scans_linearly_handles_split_delimiters_and_rejects_oversized_events() {
+        // 1. O(n) incremental scanning across 200 × 1 KiB chunks (200 KiB payload).
+        let mut p = EventBuffer::new(512 * 1024);
+        p.push(b"data: ");
+        let chunk = vec![b'a'; 1024];
+        for _ in 0..200 {
+            p.push(&chunk);
+            assert_eq!(p.next_block().unwrap(), None);
+        }
+        p.push(b"\n\n");
+        let (ev, data) = p.next_block().unwrap().expect("complete event");
+        assert_eq!(ev, None);
+        assert_eq!(data.len(), 200 * 1024);
+        // Linear scan inspects at most ~total_len + 3 bytes per chunk; quadratic would exceed 20 MiB.
+        assert!(
+            p.scanned_bytes < 400_000,
+            "expected O(n) scan bytes (<400k), got {} (quadratic rescan regression)",
+            p.scanned_bytes
+        );
+
+        // 2. Every possible split of `\n\n` and `\r\n\r\n` across chunk boundaries must be detected.
+        for (a, b) in [
+            (&b"data: one\n"[..], &b"\n"[..]),
+            (&b"data: one\r"[..], &b"\n\r\n"[..]),
+            (&b"data: one\r\n"[..], &b"\r\n"[..]),
+            (&b"data: one\r\n\r"[..], &b"\n"[..]),
+        ] {
+            let mut sp = EventBuffer::new(1024);
+            sp.push(a);
+            assert_eq!(sp.next_block().unwrap(), None);
+            sp.push(b);
+            assert_eq!(sp.next_block().unwrap(), Some((None, "one".into())));
+        }
+
+        // 3. Even a single complete chunk exceeding `max_event` returns explicit `EventError::TooLarge`.
+        let mut tiny = EventBuffer::new(32);
+        tiny.push(b"data: 0123456789012345678901234567890123456789\n\n");
+        assert_eq!(tiny.next_block(), Err(EventError::TooLarge { limit: 32 }));
     }
 
     #[test]

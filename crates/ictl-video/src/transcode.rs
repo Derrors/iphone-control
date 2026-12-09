@@ -31,6 +31,12 @@ const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 /// ffmpeg failing this many times in a row on one connection: fall back from GPU decode to CPU decode, then to the
 /// next encoder, before ending the stream (the page falls back to MJPEG)
 const TRIES: usize = 3;
+/// A transcoder session that has emitted at least one frame and stayed alive this long (e.g. a still home screen
+/// before a rotation/resolution change) is treated as healthy rather than a startup/short-lived crash.
+const MIN_HEALTHY_AGE: Duration = Duration::from_secs(5);
+/// A transcoder session that has emitted at least this many H.264 frames is treated as healthy even if the screen
+/// rotates quickly before [`MIN_HEALTHY_AGE`].
+const MIN_HEALTHY_FRAMES: u64 = 30;
 /// Asking for a keyframe again while none came to start ffmpeg at
 const ASK_EVERY: Duration = Duration::from_millis(500);
 /// Broadcast buffer for subscribers sharing one transcoder ([`HevcHub`])
@@ -130,17 +136,83 @@ async fn next_packet(t: &mut Option<Transcoder>) -> Option<Result<Packet, String
     }
 }
 
-/// The transcoder failed [`TRIES`] times in a row without a frame: first drop GPU HEVC decode to CPU HEVC decode
-/// (keeping the hardware H.264 encoder), and only if that also fails give up the encoder ([`Encoders::give_up`]) for
-/// the next one. False when none is left, or when ffmpeg stood in for the native JPEG-only encoder.
-async fn next_encoder(enc: &Encoders, cmd: &mut super::ffmpeg::HevcCommand, failures: &mut usize) -> bool {
+/// Tracks whether a transcoder session survived long enough or produced enough frames to be considered healthy,
+/// so rapid crash loops (even after emitting 1–N frames) trigger decoder/encoder fallback while rotation or
+/// resolution-change restarts of a healthy session do not falsely degrade a hardware encoder.
+#[derive(Default)]
+struct CrashTracker {
+    started: Option<Instant>,
+    frames: u64,
+    failures: usize,
+}
+
+impl CrashTracker {
+    fn on_spawn(&mut self, now: Instant) {
+        self.started = Some(now);
+        self.frames = 0;
+    }
+
+    fn is_healthy(&self, now: Instant) -> bool {
+        self.frames >= MIN_HEALTHY_FRAMES
+            || (self.frames > 0 && self.started.is_some_and(|t| now.saturating_duration_since(t) >= MIN_HEALTHY_AGE))
+    }
+
+    fn on_frame(&mut self, now: Instant) {
+        self.frames = self.frames.saturating_add(1);
+        if self.is_healthy(now) {
+            self.failures = 0;
+        }
+    }
+
+    /// Records an unexpected transcoder exit and returns `true` once [`TRIES`] consecutive short-lived crashes
+    /// have occurred and caller should fall back via [`next_encoder`].
+    fn on_exit(&mut self, now: Instant) -> bool {
+        let healthy = self.is_healthy(now);
+        self.started = None;
+        self.frames = 0;
+        if healthy {
+            self.failures = 0;
+            false
+        } else {
+            self.failures += 1;
+            self.failures >= TRIES
+        }
+    }
+
+    fn reset_failures(&mut self) {
+        self.failures = 0;
+    }
+}
+
+/// The transcoder failed [`TRIES`] times in a row in short-lived sessions: first drop GPU HEVC decode to CPU HEVC
+/// decode (keeping the hardware H.264 encoder); next, if ffmpeg `VideoToolbox` was standing in for
+/// [`super::ffmpeg::Kind::Native`], degrade HEVC transcoding to `x264` across connections without disturbing
+/// `Kind::Native` for WDA MJPEG; otherwise give up the indexed encoder ([`Encoders::give_up`]) for the next one.
+/// False when none is left.
+async fn next_encoder(enc: &Encoders, cmd: &mut super::ffmpeg::HevcCommand) -> bool {
     if cmd.hw_decode {
         tracing::debug!("HEVC GPU decode failed on {}, falling back to CPU HEVC decode", cmd.label);
         if let Ok(c) = enc.hevc_command_for(cmd.points, cmd.qp, cmd.low, false) {
             *cmd = c;
-            *failures = 0;
             return true;
         }
+    }
+    if cmd.stand_in {
+        // Degrade the VideoToolbox stand-in to x264 across connections (also returns `true` when another hub already
+        // degraded it within cooldown). If `give_up_stand_in()` returns `false` because WDA MJPEG already moved
+        // `current` off `Kind::Native` to an indexed encoder, re-query `hevc_command_for` and adopt it only when the
+        // returned command is no longer a stand-in (preventing infinite retry loops).
+        let degraded = enc.give_up_stand_in();
+        if !degraded && enc.is_native_current() {
+            return false;
+        }
+        return match enc.hevc_command_for(cmd.points, cmd.qp, cmd.low, true) {
+            Ok(c) if !c.stand_in => {
+                *cmd = c;
+                true
+            }
+            _ => false,
+        };
     }
     let Some(index) = cmd.encoder else { return false };
     if !enc.give_up(index).await {
@@ -149,7 +221,6 @@ async fn next_encoder(enc: &Encoders, cmd: &mut super::ffmpeg::HevcCommand, fail
     match enc.hevc_command_for(cmd.points, cmd.qp, cmd.low, true) {
         Ok(c) => {
             *cmd = c;
-            *failures = 0;
             true
         }
         Err(_) => false,
@@ -385,8 +456,7 @@ async fn run_shared_transcoder<R, W>(
     }));
 
     let mut session: Option<Transcoder> = None;
-    let mut produced = false;
-    let mut failures: usize = 0;
+    let mut tracker = CrashTracker::default();
     let mut asked: Option<Instant> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     loop {
@@ -405,7 +475,7 @@ async fn run_shared_transcoder<R, W>(
                     match Transcoder::spawn(&cmd.ffmpeg, &cmd.args) {
                         Ok(t) => {
                             session = Some(t);
-                            produced = false;
+                            tracker.on_spawn(Instant::now());
                         }
                         Err(e) => {
                             tracing::debug!("{e}");
@@ -425,9 +495,11 @@ async fn run_shared_transcoder<R, W>(
                     Err(mpsc::error::TrySendError::Closed(_)) => {
                         let why = session.take().as_ref().map(Transcoder::error).unwrap_or_default();
                         tracing::debug!("HEVC to H.264 ended: {why}");
-                        failures += 1;
-                        if !produced && failures >= TRIES && !next_encoder(&enc, &mut cmd, &mut failures).await {
-                            return;
+                        if tracker.on_exit(Instant::now()) {
+                            if !next_encoder(&enc, &mut cmd).await {
+                                return;
+                            }
+                            tracker.reset_failures();
                         }
                         if !ask(&mut daemon_w, &mut asked).await {
                             return;
@@ -442,8 +514,7 @@ async fn run_shared_transcoder<R, W>(
                     let _ = tx.send((seq, HubEvent::Config(cfg)));
                 }
                 Some(Ok(Packet::Frame { key, data })) => {
-                    produced = true;
-                    failures = 0;
+                    tracker.on_frame(Instant::now());
                     let (seq, data) = gop.lock().unwrap_or_else(|p| p.into_inner()).record_frame(key, data);
                     let _ = tx.send((seq, HubEvent::Frame { key, data }));
                 }
@@ -454,9 +525,11 @@ async fn run_shared_transcoder<R, W>(
                     };
                     tracing::debug!("HEVC to H.264 ended: {why}");
                     session = None;
-                    failures += 1;
-                    if !produced && failures >= TRIES && !next_encoder(&enc, &mut cmd, &mut failures).await {
-                        return;
+                    if tracker.on_exit(Instant::now()) {
+                        if !next_encoder(&enc, &mut cmd).await {
+                            return;
+                        }
+                        tracker.reset_failures();
                     }
                     if !ask(&mut daemon_w, &mut asked).await {
                         return;
@@ -971,6 +1044,123 @@ mod tests {
         shared.alive.store(false, Ordering::Release);
         let _ = tx.send((seq + 1, HubEvent::Ended));
         tokio::time::timeout(Duration::from_secs(2), serve_task).await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn crash_tracker_classifies_short_lived_and_healthy_sessions_on_both_sides_of_thresholds() {
+        let t0 = Instant::now();
+        let mut tracker = CrashTracker::default();
+
+        // 1. Short-lived crashes AFTER producing frames (< MIN_HEALTHY_FRAMES and < MIN_HEALTHY_AGE) must NOT
+        // reset `failures` on frame 1; 3 consecutive short-lived crashes trigger fallback.
+        for attempt in 0..TRIES {
+            let start = t0 + Duration::from_secs(attempt as u64 * 10);
+            tracker.on_spawn(start);
+            for f in 1..MIN_HEALTHY_FRAMES {
+                tracker.on_frame(start + Duration::from_millis(f * 10));
+            }
+            let just_under_age = start + MIN_HEALTHY_AGE - Duration::from_millis(1);
+            let should_fallback = tracker.on_exit(just_under_age);
+            assert_eq!(should_fallback, attempt + 1 == TRIES, "attempt {attempt} (29 frames, <5s)");
+        }
+        tracker.reset_failures();
+
+        // 2. Reaching MIN_HEALTHY_FRAMES even quickly (< MIN_HEALTHY_AGE) counts as healthy (rotation won't degrade).
+        tracker.on_spawn(t0);
+        for f in 1..=MIN_HEALTHY_FRAMES {
+            tracker.on_frame(t0 + Duration::from_millis(f));
+        }
+        assert!(!tracker.on_exit(t0 + Duration::from_millis(200)), "30 frames in 200ms is healthy");
+        assert_eq!(tracker.failures, 0);
+
+        // 3. Emitting >= 1 frame and surviving >= MIN_HEALTHY_AGE (still screen before rotation) counts as healthy.
+        let s3 = t0 + Duration::from_secs(100);
+        tracker.on_spawn(s3);
+        tracker.on_frame(s3 + Duration::from_millis(50));
+        assert!(!tracker.on_exit(s3 + MIN_HEALTHY_AGE), "1 frame after MIN_HEALTHY_AGE is healthy");
+        assert_eq!(tracker.failures, 0);
+
+        // 4. Zero frames even past MIN_HEALTHY_AGE is still a failure (hung encoder never emitted a frame).
+        let s4 = t0 + Duration::from_secs(200);
+        for attempt in 0..TRIES {
+            let start = s4 + Duration::from_secs(attempt as u64 * 20);
+            tracker.on_spawn(start);
+            let should_fallback = tracker.on_exit(start + MIN_HEALTHY_AGE + Duration::from_secs(5));
+            assert_eq!(should_fallback, attempt + 1 == TRIES, "0-frame exit after age must still count as failure");
+        }
+    }
+
+    #[tokio::test]
+    async fn next_encoder_degrades_macos_stand_in_through_cpu_decode_to_x264_and_shares_across_connections() {
+        let enc = Encoders::dummy_macos_for_test(true, 0);
+        let mut cmd = enc.hevc_command_for(Some((430.0, 932.0)), 20, false, true).unwrap();
+        assert_eq!(cmd.label, "VideoToolbox");
+        assert!(cmd.stand_in && cmd.hw_decode);
+
+        // Step 1: drop GPU HEVC decode to CPU HEVC decode while keeping VideoToolbox encode.
+        assert!(next_encoder(&enc, &mut cmd).await);
+        assert_eq!(cmd.label, "VideoToolbox");
+        assert!(cmd.stand_in && !cmd.hw_decode);
+
+        // Step 2: stand-in still fails -> degrade to x264, shared across subsequent connections.
+        assert!(next_encoder(&enc, &mut cmd).await);
+        assert_eq!(cmd.label, "x264");
+        assert!(!cmd.stand_in && !cmd.hw_decode && cmd.encoder.is_none());
+
+        // Another connection immediately picks x264 instead of retrying broken VideoToolbox stand-in.
+        let second_conn = enc.hevc_command_for(Some((430.0, 932.0)), 20, false, true).unwrap();
+        assert_eq!(second_conn.label, "x264");
+        assert!(!second_conn.stand_in);
+
+        // Step 3: if x264 also fails, next_encoder returns false without disabling Kind::Native for WDA MJPEG.
+        assert!(!next_encoder(&enc, &mut cmd).await);
+        assert_eq!(enc.label(), Some("VideoToolbox"));
+    }
+
+    #[tokio::test]
+    async fn next_encoder_concurrent_stand_in_hubs_both_fall_back_to_x264() {
+        let enc = Encoders::dummy_macos_for_test(true, 0);
+        // Two concurrent hubs (e.g. high- and low-bandwidth, or two devices) both started on the VideoToolbox stand-in
+        // and already dropped GPU HEVC decode to CPU decode.
+        let mut hub_a = enc.hevc_command_for(Some((430.0, 932.0)), 20, false, false).unwrap();
+        let mut hub_b = enc.hevc_command_for(Some((430.0, 932.0)), 28, true, false).unwrap();
+        assert!(hub_a.stand_in && !hub_a.hw_decode);
+        assert!(hub_b.stand_in && !hub_b.hw_decode);
+
+        // Hub A fails first and triggers stand-in degradation to x264.
+        assert!(next_encoder(&enc, &mut hub_a).await);
+        assert_eq!(hub_a.label, "x264");
+        assert!(!hub_a.stand_in);
+
+        // Hub B fails shortly after within cooldown: must ALSO switch to x264 instead of returning false and dropping!
+        assert!(next_encoder(&enc, &mut hub_b).await, "second concurrent stand-in hub must fall back to x264");
+        assert_eq!(hub_b.label, "x264");
+        assert!(!hub_b.stand_in);
+        assert_eq!(enc.label(), Some("VideoToolbox"), "Kind::Native for WDA MJPEG must remain untouched");
+    }
+
+    #[tokio::test]
+    async fn next_encoder_stale_stand_in_adopts_non_stand_in_after_mjpeg_moves_off_native() {
+        // Hub obtained a stand-in command while `current` was `Kind::Native` (and already dropped hw_decode).
+        let enc_native = Encoders::dummy_macos_for_test(true, 0);
+        let mut stale_cmd = enc_native.hevc_command_for(Some((430.0, 932.0)), 20, false, false).unwrap();
+        assert!(stale_cmd.stand_in && stale_cmd.encoder.is_none());
+
+        // Meanwhile WDA MJPEG gave up `Kind::Native` (index 0) and moved `current` to indexed `Kind::VideoToolbox` (1).
+        let enc_moved = Encoders::dummy_macos_for_test(true, 1);
+        assert!(
+            next_encoder(&enc_moved, &mut stale_cmd).await,
+            "stale stand-in command must adopt indexed VideoToolbox after MJPEG moved off Native"
+        );
+        assert_eq!(stale_cmd.label, "VideoToolbox");
+        assert!(!stale_cmd.stand_in);
+        assert_eq!(stale_cmd.encoder, Some(1));
+
+        // Guard against infinite loop: when `current` is still Native without X264, `next_encoder` must return false.
+        let enc_no_x264 = Encoders::dummy_macos_for_test(false, 0);
+        let mut no_fallback = enc_no_x264.hevc_command_for(Some((430.0, 932.0)), 20, false, false).unwrap();
+        assert!(!next_encoder(&enc_no_x264, &mut no_fallback).await);
+        assert!(no_fallback.stand_in);
     }
 
     #[tokio::test]

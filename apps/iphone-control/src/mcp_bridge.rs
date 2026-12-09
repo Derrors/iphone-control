@@ -58,8 +58,25 @@ struct Session {
     needs_reobserve_after_rebuild: bool,
 }
 
+/// Per-event SSE size cap for `/mcp` responses (screenshots / large element trees can exceed 1 MiB).
+const MCP_MAX_EVENT: usize = 32 * 1024 * 1024;
+
 /// One MCP client's messages from `input` to the viewer, and its answers to `output`, until `input` ends
 pub async fn bridge<R, W>(remote: Remote, task: Option<String>, input: R, output: W) -> anyhow::Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    bridge_with_max_event(remote, task, input, output, MCP_MAX_EVENT).await
+}
+
+async fn bridge_with_max_event<R, W>(
+    remote: Remote,
+    task: Option<String>,
+    input: R,
+    output: W,
+    max_event: usize,
+) -> anyhow::Result<()>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -75,7 +92,14 @@ where
         }
         anyhow::Ok(())
     });
-    let link = Arc::new(Link { remote, task, session: Mutex::default(), reinit_lock: tokio::sync::Mutex::new(()), tx });
+    let link = Arc::new(Link {
+        remote,
+        task,
+        session: Mutex::default(),
+        reinit_lock: tokio::sync::Mutex::new(()),
+        tx,
+        max_event,
+    });
     let mut requests = tokio::task::JoinSet::new();
     let mut lines = input.lines();
     while let Some(line) = lines.next_line().await? {
@@ -162,6 +186,7 @@ struct Link {
     /// Serializes transparent session re-handshakes so concurrent 404s only trigger one `initialize`.
     reinit_lock: tokio::sync::Mutex<()>,
     tx: UnboundedSender<String>,
+    max_event: usize,
 }
 
 impl Link {
@@ -399,13 +424,19 @@ impl Link {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|c| c.starts_with("text/event-stream"));
         if sse {
-            let mut events = remote::Events::new(resp);
-            while let Some((_, data)) = events.next_raw().await {
-                // the answer to this request ends it; what came before (progress, the server's requests) went too
-                if let Ok(v) = serde_json::from_str::<Value>(&data)
-                    && pass(v)
-                {
-                    return Ok(SendOutcome { sid: resp_sid, version: resp_version, server_session_guard });
+            let mut events = remote::Events::with_max_event(resp, self.max_event);
+            loop {
+                match events.next_raw().await {
+                    Ok(Some((_, data))) => {
+                        // the answer to this request ends it; what came before (progress, the server's requests) went too
+                        if let Ok(v) = serde_json::from_str::<Value>(&data)
+                            && pass(v)
+                        {
+                            return Ok(SendOutcome { sid: resp_sid, version: resp_version, server_session_guard });
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => return Err(ForwardError::from(e.to_string())),
                 }
             }
             return missing_reply(id).map(|()| SendOutcome {
@@ -508,6 +539,7 @@ mod tests {
                 session: Mutex::default(),
                 reinit_lock: tokio::sync::Mutex::new(()),
                 tx,
+                max_event: MCP_MAX_EVENT,
             };
             link.forward(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"iphone_tap"}})).await;
             let reply: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
@@ -535,6 +567,7 @@ mod tests {
             session: Mutex::default(),
             reinit_lock: tokio::sync::Mutex::new(()),
             tx,
+            max_event: MCP_MAX_EVENT,
         };
         link.forward(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"iphone_tap"}})).await;
         let reply: Value = serde_json::from_str(&rx.try_recv().expect("client must receive a terminal reply")).unwrap();
@@ -1165,5 +1198,86 @@ mod tests {
         bridge_task.await.unwrap().unwrap();
         proxy.abort();
         daemon.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_mcp_response_larger_than_1mib_succeeds_and_oversize_returns_explicit_rpc_error() {
+        use tokio::io::BufReader;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let big_payload = "A".repeat(1_500_000); // 1.5 MiB > old 1 MiB limit
+        let big_for_srv = big_payload.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let big = big_for_srv.clone();
+                tokio::spawn(async move {
+                    let (headers, body) = read_http_post(&mut socket).await;
+                    if headers.starts_with("DELETE ") {
+                        write_http_response(&mut socket, "200 OK", "", "").await;
+                        return;
+                    }
+                    let id = body["id"].clone();
+                    let method = body["method"].as_str().unwrap_or("");
+                    if method == "tools/call" {
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {"content": [{"type": "text", "text": big}]}
+                        });
+                        let sse = format!("data: {reply}\n\n");
+                        write_http_response(&mut socket, "200 OK", "Content-Type: text/event-stream\r\n", &sse).await;
+                    } else {
+                        let reply = json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}}).to_string();
+                        write_http_response(&mut socket, "200 OK", "Content-Type: application/json\r\n", &reply).await;
+                    }
+                });
+            }
+        });
+
+        // 1. Default bridge (32 MiB cap) delivers a 1.5 MiB SSE MCP tool reply intact.
+        let remote1 = Remote::new(&url, None, None).unwrap();
+        let (mut to_b1, from_c1) = tokio::io::duplex(4 * 1024 * 1024);
+        let (to_c1, from_b1) = tokio::io::duplex(4 * 1024 * 1024);
+        let task1 = tokio::spawn(bridge(remote1, None, BufReader::new(from_c1), to_c1));
+        let mut answers1 = BufReader::new(from_b1).lines();
+        to_b1
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"iphone_screenshot\",\"arguments\":{}}}\n")
+            .await
+            .unwrap();
+        let r1: Value = serde_json::from_str(&answers1.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r1["id"], 1);
+        assert_eq!(r1["result"]["content"][0]["text"].as_str(), Some(big_payload.as_str()));
+        drop(to_b1);
+        task1.await.unwrap().unwrap();
+
+        // 2. When an SSE event exceeds the configured cap, bridge returns an explicit JSON-RPC -32603 error
+        // (never silently hanging or disconnecting) and continues serving subsequent requests on the same bridge.
+        let remote2 = Remote::new(&url, None, None).unwrap();
+        let (mut to_b2, from_c2) = tokio::io::duplex(64 * 1024);
+        let (to_c2, from_b2) = tokio::io::duplex(64 * 1024);
+        let task2 = tokio::spawn(bridge_with_max_event(remote2, None, BufReader::new(from_c2), to_c2, 1024));
+        let mut answers2 = BufReader::new(from_b2).lines();
+        to_b2
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"iphone_screenshot\",\"arguments\":{}}}\n")
+            .await
+            .unwrap();
+        let r2: Value = serde_json::from_str(&answers2.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r2["id"], 2);
+        assert_eq!(r2["error"]["code"], -32603, "oversize must return explicit JSON-RPC error: {r2}");
+        let msg = r2["error"]["message"].as_str().unwrap_or_default();
+        assert!(msg.contains("1024"), "error message should report the byte limit: {msg}");
+
+        // Follow-up request on the same bridge still succeeds.
+        to_b2.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n").await.unwrap();
+        let r3: Value = serde_json::from_str(&answers2.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r3["id"], 3);
+        assert_eq!(r3["result"]["ok"], true, "bridge must stay alive after SSE oversize error: {r3}");
+
+        drop(to_b2);
+        task2.await.unwrap().unwrap();
+        server.abort();
     }
 }

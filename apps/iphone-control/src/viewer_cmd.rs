@@ -18,6 +18,14 @@ pub(crate) struct ViewerAt<'a> {
     pub(crate) lan_hosts: &'a [String],
     pub(crate) tls: &'a viewer::tls::Setting,
     pub(crate) mcp: bool,
+    pub(crate) named: Option<&'a str>,
+}
+
+fn mcp_http_command(named: Option<&str>, port: u16, token: &str) -> String {
+    let server = named.map(|n| format!("iphone-{n}")).unwrap_or_else(|| "iphone".into());
+    format!(
+        "claude mcp add --transport http {server} http://127.0.0.1:{port}/mcp --header \"Authorization: Bearer {token}\""
+    )
 }
 
 /// `viewer token …`: the viewer's login tokens. The viewer reads the file again when it changes
@@ -92,9 +100,7 @@ pub(crate) fn viewer_token(
         }
     }
     if at.mcp && entry.role == auth::Role::Operate {
-        println!(
-            "MCP     claude mcp add --transport http iphone http://127.0.0.1:{port}/mcp --header \"Authorization: Bearer {token}\""
-        );
+        println!("MCP     {}", mcp_http_command(at.named, port, token));
     }
     println!(
         "{}",
@@ -122,5 +128,17 @@ mod tests {
         assert_eq!(super::pad("owner", 8), "owner   ");
         assert_eq!(super::pad("客厅电视", 10), "客厅电视  ", "four wide characters are eight columns");
         assert_eq!(super::pad("toolongname", 4), "toolongname");
+    }
+
+    #[test]
+    fn mcp_http_command_uses_instance_name_for_named_instances() {
+        assert_eq!(
+            super::mcp_http_command(None, 8200, "tok"),
+            "claude mcp add --transport http iphone http://127.0.0.1:8200/mcp --header \"Authorization: Bearer tok\""
+        );
+        assert_eq!(
+            super::mcp_http_command(Some("work"), 8201, "tok"),
+            "claude mcp add --transport http iphone-work http://127.0.0.1:8201/mcp --header \"Authorization: Bearer tok\""
+        );
     }
 }

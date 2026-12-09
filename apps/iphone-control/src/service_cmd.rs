@@ -1,18 +1,60 @@
 //! `iphone-control service …` subcommand handlers (daemon and viewer background services).
 
 use std::path::Path;
+use std::time::Duration;
 
 use ictl_daemon::config::env as env_nonempty;
 
 use crate::client::snapshot;
 use crate::{ServiceAction, ViewerServiceAction, agent, service, viewer};
 
+/// Upper bound to wait for a stopping service daemon (notably macOS `launchctl bootout`, which returns before the
+/// daemon finishes `shutdown()` and removes its socket) before checking whether background WDA should be ended.
+const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const STOP_WAIT_POLL: Duration = Duration::from_millis(100);
+
+/// Decides whether `end_recorded` should run after `service stop` / `uninstall`:
+/// - When the daemon socket is already closed, returns `true` immediately.
+/// - When the service was NOT running prior to `stop`/`uninstall`, a still-listening socket belongs to a manually
+///   started daemon: returns `false` immediately without waiting so its WDA is left undisturbed.
+/// - When the service WAS running, polls up to `timeout` (every `poll`) for the stopping daemon to close its socket;
+///   returns `true` as soon as it closes, or `false` if a daemon still listens past the deadline.
+async fn should_end_background_wda<F, Fut>(
+    was_running: bool,
+    timeout: Duration,
+    poll: Duration,
+    mut is_listening: F,
+) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    if !is_listening().await {
+        return true;
+    }
+    if !was_running {
+        return false;
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(poll).await;
+        if !is_listening().await {
+            return true;
+        }
+    }
+    !is_listening().await
+}
+
 /// After `service stop` / `uninstall`: the WDA launched in the background doesn't end with the
 /// daemon, so restarts and updates don't interrupt it; stopping the service on purpose ends it too. Not while a
 /// daemon still answers (one run by hand): it keeps using its WDA
-async fn end_background_wda(socket: &Path, data_dir: &Path) {
+async fn end_background_wda(socket: &Path, data_dir: &Path, was_running: bool) {
     use ictl_daemon::detached::StoppedWda;
-    if tokio::net::UnixStream::connect(socket).await.is_ok() {
+    if !should_end_background_wda(was_running, STOP_WAIT_TIMEOUT, STOP_WAIT_POLL, || async {
+        tokio::net::UnixStream::connect(socket).await.is_ok()
+    })
+    .await
+    {
         return;
     }
     let cfg = ictl_daemon::Config::from_env(data_dir);
@@ -53,13 +95,16 @@ pub(crate) async fn service_cmd(socket: &Path, data_dir: &Path, action: ServiceA
             println!("{}", ictl_l10n::trf!("已安装并启动：{}", "Installed and started: {}", s.describe()));
         }
         ServiceAction::Uninstall => {
+            let was_running = service::find().as_ref().is_some_and(service::running);
             service::uninstall()?;
-            end_background_wda(socket, data_dir).await;
+            end_background_wda(socket, data_dir, was_running).await;
         }
         ServiceAction::Start => service::start(&service::find().ok_or_else(none)?)?,
         ServiceAction::Stop => {
-            service::stop(&service::find().ok_or_else(none)?)?;
-            end_background_wda(socket, data_dir).await;
+            let s = service::find().ok_or_else(none)?;
+            let was_running = service::running(&s);
+            service::stop(&s)?;
+            end_background_wda(socket, data_dir, was_running).await;
         }
         ServiceAction::Restart => service::restart(&service::find().ok_or_else(none)?)?,
         ServiceAction::Viewer { action } => viewer_service_cmd(action)?,
@@ -166,4 +211,49 @@ fn viewer_service_cmd(action: ViewerServiceAction) -> anyhow::Result<()> {
         ViewerServiceAction::Restart => service::restart(&service::viewer_find().ok_or_else(none)?)?,
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn should_end_background_wda_waits_for_stopping_service_but_skips_manual_daemon() {
+        // 1. Service was running (e.g. macOS launchctl bootout returned early) and socket closes on 3rd check -> true.
+        let checks = Arc::new(AtomicUsize::new(0));
+        let c = checks.clone();
+        let end = should_end_background_wda(true, Duration::from_millis(500), Duration::from_millis(10), move || {
+            let n = c.fetch_add(1, Ordering::SeqCst);
+            async move { n < 2 }
+        })
+        .await;
+        assert!(end, "stopping service whose socket closes within window must run end_recorded");
+        assert_eq!(checks.load(Ordering::SeqCst), 3);
+
+        // 2. Service was running, but socket stays open past timeout -> false (don't kill WDA of active daemon).
+        let end =
+            should_end_background_wda(true, Duration::from_millis(40), Duration::from_millis(10), || async { true })
+                .await;
+        assert!(!end, "still-listening daemon past deadline must skip end_recorded");
+
+        // 3. Service was NOT running, socket is open (manual daemon) -> false immediately after a single probe.
+        let checks = Arc::new(AtomicUsize::new(0));
+        let c = checks.clone();
+        let end = should_end_background_wda(false, Duration::from_secs(5), Duration::from_millis(10), move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            async { true }
+        })
+        .await;
+        assert!(!end, "manual daemon must keep its WDA");
+        assert_eq!(checks.load(Ordering::SeqCst), 1, "must not sleep when service was not running");
+
+        // 4. Socket already closed -> true immediately regardless of was_running.
+        assert!(
+            should_end_background_wda(false, Duration::from_secs(5), Duration::from_millis(10), || async { false })
+                .await
+        );
+    }
 }

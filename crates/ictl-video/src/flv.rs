@@ -64,20 +64,26 @@ impl Parser {
                 return Ok(None);
             }
             let kind = self.buf[0] & 0x1F;
-            let tag: Vec<u8> = self.buf[11..11 + size].to_vec();
-            self.buf.drain(..end);
+            let tag = &self.buf[11..11 + size];
             // 18 is the metadata, 8 audio (there is none)
             if kind != 9 || tag.len() < 5 {
+                self.buf.drain(..end);
                 continue;
             }
-            if tag[0] & 0x0F != 7 {
-                return Err(format!("FLV video codec {} isn't H.264", tag[0] & 0x0F));
+            let codec = tag[0] & 0x0F;
+            if codec != 7 {
+                self.buf.drain(..end);
+                return Err(format!("FLV video codec {codec} isn't H.264"));
             }
             // byte 1: 0 sequence header, 1 frame, 2 end of sequence; then a 3-byte composition time
-            match tag[1] {
-                0 => return Ok(Some(Packet::Config(tag[5..].to_vec()))),
-                1 => return Ok(Some(Packet::Frame { key: tag[0] >> 4 == 1, data: tag[5..].to_vec() })),
-                _ => {}
+            let packet = match tag[1] {
+                0 => Some(Packet::Config(tag[5..].to_vec())),
+                1 => Some(Packet::Frame { key: tag[0] >> 4 == 1, data: tag[5..].to_vec() }),
+                _ => None,
+            };
+            self.buf.drain(..end);
+            if let Some(p) = packet {
+                return Ok(Some(p));
             }
         }
     }

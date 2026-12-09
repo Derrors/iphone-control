@@ -64,6 +64,10 @@ const KICK_DELAY: Duration = Duration::from_millis(50);
 const SAMPLE: (u32, u32) = (480, 1040);
 /// How long picking one encoder may take, start-up of the GPU included
 const CALIBRATE_FOR: Duration = Duration::from_secs(8);
+/// Cooldown before newly created HEVC transcoding hubs retry the macOS ffmpeg `VideoToolbox` stand-in after repeated
+/// failures forced fallback to `x264`, so a transient GPU/sleep hiccup does not pin future sessions to software x264
+/// forever (already-degraded running hubs stay on `x264` until all their tabs close and a new hub is created).
+pub(crate) const STAND_IN_COOLDOWN: Duration = Duration::from_secs(300);
 
 /// What `IPHONE_CONTROL_VIEWER_CODEC` accepts besides `auto` and `mjpeg`
 pub const IDS: [&str; 6] = ["nvenc", "vaapi", "qsv", "v4l2m2m", "videotoolbox", "x264"];
@@ -498,6 +502,10 @@ pub struct Encoders {
     /// Optional disk cache (`<shared>/video-encoder.json`) and its fingerprint key, invalidated/updated on `give_up`
     cache: Option<(PathBuf, CacheKey)>,
     current: Mutex<Option<Current>>,
+    /// Timestamp when the macOS ffmpeg `VideoToolbox` stand-in for HEVC transcoding last failed; shared across
+    /// connections so new tabs use `x264` until [`STAND_IN_COOLDOWN`] elapses without disturbing `Kind::Native`
+    /// for WDA MJPEG encoding.
+    stand_in_failed_at: Mutex<Option<Instant>>,
     /// Only one picks at a time (picking starts processes and takes a second or two)
     picking: tokio::sync::Mutex<()>,
 }
@@ -509,6 +517,9 @@ pub struct HevcCommand {
     pub label: &'static str,
     /// The encoder in use, when it is the one ffmpeg runs here (its index, for [`Encoders::give_up`])
     pub encoder: Option<usize>,
+    /// True when ffmpeg `VideoToolbox` is standing in for [`Kind::Native`] on HEVC input
+    /// (failures degrade via [`Encoders::give_up_stand_in`] instead of giving up `Kind::Native`).
+    pub stand_in: bool,
     /// What it was made for, to make the next encoder's ([`Encoders::hevc_command_for`]): the screen in points, the
     /// quantizer, low-bandwidth flag, and whether GPU HEVC decode is currently enabled
     pub points: Option<(f64, f64)>,
@@ -609,6 +620,7 @@ impl Encoders {
             sample: tokio::sync::OnceCell::new(),
             cache,
             current: Mutex::new(cached_current),
+            stand_in_failed_at: Mutex::new(None),
             picking: tokio::sync::Mutex::new(()),
         });
         if cached_current.is_none() {
@@ -628,6 +640,7 @@ impl Encoders {
             sample: tokio::sync::OnceCell::new(),
             cache: None,
             current: Mutex::new(Some(Current { index: 0, kicks: 0, software: false })),
+            stand_in_failed_at: Mutex::new(None),
             picking: tokio::sync::Mutex::new(()),
         })
     }
@@ -643,6 +656,31 @@ impl Encoders {
             sample: tokio::sync::OnceCell::new(),
             cache: None,
             current: Mutex::new(Some(Current { index: 0, kicks: 0, software: true })),
+            stand_in_failed_at: Mutex::new(None),
+            picking: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    /// Test-only macOS-style encoder list (`Native`, `VideoToolbox`, optional `X264`) with a placeholder ffmpeg path
+    /// and selectable active `current_index` so HEVC stand-in degradation, concurrent hub fallback, cooldown recovery,
+    /// and MJPEG-driven encoder shifts are verified deterministically on all platforms.
+    #[cfg(test)]
+    pub(crate) fn dummy_macos_for_test(allow_x264: bool, current_index: usize) -> Arc<Self> {
+        let mut list = vec![Kind::Native, Kind::VideoToolbox];
+        if allow_x264 {
+            list.push(Kind::X264);
+        }
+        assert!(current_index < list.len());
+        let software = matches!(list[current_index], Kind::X264);
+        Arc::new(Self {
+            ffmpeg: Some(PathBuf::from("ffmpeg")),
+            qp: 20,
+            old: false,
+            list,
+            sample: tokio::sync::OnceCell::new(),
+            cache: None,
+            current: Mutex::new(Some(Current { index: current_index, kicks: 0, software })),
+            stand_in_failed_at: Mutex::new(None),
             picking: tokio::sync::Mutex::new(()),
         })
     }
@@ -693,7 +731,8 @@ impl Encoders {
     /// ffmpeg and its command line for transcoding the phone's own HEVC video with the encoder in use
     /// (`hevc_args_with`), with explicit `low` bandwidth mode (enables downscale + 30 fps) and `hw_decode` preference
     /// (automatically cleared for backends without GPU HEVC decode); the native encoder (JPEG only) is replaced by
-    /// VideoToolbox through ffmpeg. `Err` without ffmpeg or a working encoder.
+    /// VideoToolbox through ffmpeg, or `x264` while the VideoToolbox stand-in is in cooldown after failures.
+    /// `Err` without ffmpeg or a working encoder.
     pub fn hevc_command_for(
         &self,
         points: Option<(f64, f64)>,
@@ -701,31 +740,81 @@ impl Encoders {
         low: bool,
         hw_decode: bool,
     ) -> Result<HevcCommand, String> {
+        self.hevc_command_for_at(points, qp, low, hw_decode, Instant::now())
+    }
+
+    fn stand_in_degraded_at(&self, now: Instant) -> bool {
+        let mut slot = self.stand_in_failed_at.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(failed_at) = *slot else { return false };
+        if now.saturating_duration_since(failed_at) >= STAND_IN_COOLDOWN {
+            *slot = None;
+            return false;
+        }
+        true
+    }
+
+    /// Whether the active encoder is currently [`Kind::Native`] (where HEVC uses ffmpeg `VideoToolbox` as a stand-in).
+    pub(crate) fn is_native_current(&self) -> bool {
+        self.current().is_some_and(|c| matches!(self.list[c.index], Kind::Native))
+    }
+
+    /// Records that the macOS ffmpeg `VideoToolbox` stand-in failed on HEVC input, degrading newly created HEVC hubs
+    /// (and any concurrent stand-in hub that also fails) to `x264` for [`STAND_IN_COOLDOWN`] without disturbing
+    /// `Kind::Native` for WDA MJPEG encoding. Returns `true` when `x264` fallback is active (including when another
+    /// hub already triggered degradation within the cooldown window, without re-warning or refreshing the timestamp).
+    pub(crate) fn give_up_stand_in(&self) -> bool {
+        self.give_up_stand_in_at(Instant::now())
+    }
+
+    fn give_up_stand_in_at(&self, now: Instant) -> bool {
+        let Some(c) = self.current() else { return false };
+        if !matches!(self.list[c.index], Kind::Native) || !self.list.contains(&Kind::X264) {
+            return false;
+        }
+        let mut slot = self.stand_in_failed_at.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.is_some_and(|at| now.saturating_duration_since(at) < STAND_IN_COOLDOWN) {
+            // Another hub/connection already degraded the stand-in within cooldown: report success so this caller
+            // moves to x264 too, without spamming warnings or extending the cooldown window.
+            return true;
+        }
+        *slot = Some(now);
+        tracing::warn!(
+            "{}",
+            ictl_l10n::log_tr!(
+                "HEVC 转码的 ffmpeg VideoToolbox 编码失败，暂时降级到 x264 软件编码",
+                "HEVC transcoding via ffmpeg VideoToolbox failed; temporarily falling back to x264 software encoding"
+            )
+        );
+        true
+    }
+
+    fn hevc_command_for_at(
+        &self,
+        points: Option<(f64, f64)>,
+        qp: u8,
+        low: bool,
+        hw_decode: bool,
+        now: Instant,
+    ) -> Result<HevcCommand, String> {
         let c = self.current().ok_or_else(|| ictl_l10n::tr!("没有可用的编码器", "no working encoder").to_owned())?;
         let ffmpeg = self.ffmpeg.clone().ok_or_else(|| {
             ictl_l10n::tr!("没有 ffmpeg,转不了手机的 HEVC 画面", "no ffmpeg to transcode the phone's HEVC picture")
                 .to_owned()
         })?;
-        let (kind, stand_in) = match &self.list[c.index] {
-            Kind::Native => (&Kind::VideoToolbox, true),
-            k => (k, false),
+        let (kind, stand_in, encoder) = match &self.list[c.index] {
+            Kind::Native if self.stand_in_degraded_at(now) && self.list.contains(&Kind::X264) => {
+                (&Kind::X264, false, None)
+            }
+            Kind::Native => (&Kind::VideoToolbox, true, None),
+            k => (k, false, Some(c.index)),
         };
         let hw_decode = hw_decode && kind.supports_hw_hevc_decode();
         let downscale = low || matches!(kind, Kind::X264);
         let args =
             hevc_args_with(kind, points, qp, self.old, hw_decode, downscale).ok_or("no encoder for HEVC input")?;
-        // the encoder in use, unless ffmpeg stands in for it (the built-in one takes JPEG only): only then is a failure
-        // here that encoder's, to give up ([`Self::give_up`])
-        Ok(HevcCommand {
-            ffmpeg,
-            args,
-            label: kind.label(),
-            encoder: (!stand_in).then_some(c.index),
-            points,
-            qp,
-            low,
-            hw_decode,
-        })
+        // the encoder in use, unless ffmpeg stands in for `Kind::Native` (which takes JPEG only): stand-in failures
+        // degrade HEVC transcoding via [`Self::give_up_stand_in`] without disabling `Kind::Native` for WDA MJPEG
+        Ok(HevcCommand { ffmpeg, args, label: kind.label(), encoder, stand_in, points, qp, low, hw_decode })
     }
 
     /// The quantizer set for the picture (`IPHONE_CONTROL_VIEWER_QP`)
@@ -1335,6 +1424,51 @@ mod tests {
         other_dev.devices = vec!["dri:renderD128:0x8086:0x1234".into()];
         assert_eq!(load_encoder_cache(&path, &other_dev), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stand_in_failure_degrades_to_x264_across_connections_and_recovers_after_cooldown() {
+        let enc = Encoders::dummy_macos_for_test(true, 0);
+        let t0 = Instant::now();
+
+        let cmd0 = enc.hevc_command_for_at(Some((430.0, 932.0)), 20, false, true, t0).unwrap();
+        assert_eq!(cmd0.label, "VideoToolbox");
+        assert!(cmd0.stand_in);
+        assert!(cmd0.hw_decode);
+        assert_eq!(cmd0.encoder, None);
+
+        // First stand-in give-up degrades to x264 and shares that state with subsequent connections,
+        // while keeping `Kind::Native` active for WDA MJPEG encoding.
+        assert!(enc.give_up_stand_in_at(t0));
+        // A concurrent hub calling give_up_stand_in during cooldown must also get `true` (switch to x264 instead of
+        // terminating its stream), WITHOUT refreshing the cooldown timestamp.
+        assert!(
+            enc.give_up_stand_in_at(t0 + Duration::from_secs(10)),
+            "concurrent hub within cooldown must still succeed to switch to x264"
+        );
+        assert_eq!(enc.label(), Some("VideoToolbox"), "Kind::Native for WDA MJPEG must stay untouched");
+
+        let cmd_during = enc
+            .hevc_command_for_at(Some((430.0, 932.0)), 20, false, true, t0 + STAND_IN_COOLDOWN - Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(cmd_during.label, "x264");
+        assert!(!cmd_during.stand_in);
+        assert!(!cmd_during.hw_decode);
+        assert_eq!(cmd_during.encoder, None);
+
+        // Once STAND_IN_COOLDOWN elapses from the ORIGINAL `t0` (not refreshed by the t0+10s call), a newly created
+        // hub retries the VideoToolbox stand-in.
+        let cmd_after = enc.hevc_command_for_at(Some((430.0, 932.0)), 20, false, true, t0 + STAND_IN_COOLDOWN).unwrap();
+        assert_eq!(cmd_after.label, "VideoToolbox");
+        assert!(cmd_after.stand_in);
+        assert!(cmd_after.hw_decode);
+
+        // Explicit codec lists that exclude x264 must not silently fall back to x264.
+        let vt_only = Encoders::dummy_macos_for_test(false, 0);
+        assert!(!vt_only.give_up_stand_in_at(t0));
+        let cmd_vt = vt_only.hevc_command_for_at(None, 20, false, true, t0).unwrap();
+        assert_eq!(cmd_vt.label, "VideoToolbox");
+        assert!(cmd_vt.stand_in);
     }
 
     #[test]

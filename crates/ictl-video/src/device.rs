@@ -31,6 +31,11 @@ const ASK_MIN: Duration = Duration::from_millis(500);
 const ASK_MAX: Duration = Duration::from_secs(4);
 /// How long frames wait for a page that is behind before they are dropped until a keyframe
 const HOLD: Duration = Duration::from_millis(400);
+/// Maximum time allowed to flush a caught-up [`Hold`] batch through the `QUEUE`-bounded writer channel.
+/// Matches [`HOLD`] so a healthy caught-up page drains all buffered frames (up to ~24 frames at 60 fps) smoothly
+/// across `QUEUE = 8` without spurious drops, while a client that suddenly stalls mid-flush is bounded to [`HOLD`]
+/// before dropping to a keyframe instead of hanging `serve` until `STREAM_IDLE`.
+const FLUSH_TIMEOUT: Duration = HOLD;
 /// … and how much of them
 const HOLD_BYTES: usize = 1024 * 1024;
 /// Largest message accepted from the daemon (a keyframe is well under 1 MB)
@@ -190,23 +195,19 @@ pub async fn serve(
                 flow.ack(bytes, now);
                 // caught up while frames waited: they go now, in order
                 if !held.is_empty() && !flow.behind(now) {
-                    for (m, key) in held.take() {
-                        match send(&out_tx, &mut flow, m, now) {
-                            Sent::Yes => {
-                                if key {
-                                    need_key = false;
-                                    pacer.on_keyframe_delivered();
-                                }
+                    match flush_held(&out_tx, &mut flow, held.take(), FLUSH_TIMEOUT).await {
+                        FlushOutcome::Flushed { delivered_key } => {
+                            if delivered_key {
+                                need_key = false;
+                                pacer.on_keyframe_delivered();
                             }
-                            Sent::Full => {
-                                need_key = true;
-                                break;
-                            }
-                            Sent::Closed => return,
                         }
+                        FlushOutcome::TimedOut => need_key = true,
+                        FlushOutcome::Closed => return,
                     }
                 }
                 // caught up after dropping frames: a keyframe now rather than waiting for escalated lag backoff
+                let now = Instant::now();
                 if need_key
                     && !flow.behind(now)
                     && pacer.try_request(now, true)
@@ -231,6 +232,37 @@ enum Sent {
     Yes,
     Full,
     Closed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FlushOutcome {
+    Flushed { delivered_key: bool },
+    TimedOut,
+    Closed,
+}
+
+async fn flush_held(
+    out: &mpsc::Sender<Vec<u8>>,
+    flow: &mut Flow,
+    frames: Vec<(Vec<u8>, bool)>,
+    timeout: Duration,
+) -> FlushOutcome {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut delivered_key = false;
+    for (m, key) in frames {
+        let len = m.len();
+        match tokio::time::timeout_at(deadline, out.send(m)).await {
+            Ok(Ok(())) => {
+                flow.sent(len, Instant::now());
+                if key {
+                    delivered_key = true;
+                }
+            }
+            Ok(Err(_)) => return FlushOutcome::Closed,
+            Err(_) => return FlushOutcome::TimedOut,
+        }
+    }
+    FlushOutcome::Flushed { delivered_key }
 }
 
 fn send(out: &mpsc::Sender<Vec<u8>>, flow: &mut Flow, m: Vec<u8>, now: Instant) -> Sent {
@@ -342,5 +374,58 @@ mod tests {
         assert_eq!(p.interval(), ASK_MIN);
         assert!(p.try_request(ms(12500), false));
         assert_eq!(p.interval(), ASK_MIN);
+    }
+
+    #[tokio::test]
+    async fn flush_held_delivers_more_than_queue_frames_in_order_without_dropping() {
+        let (out_tx, mut out_rx) = mpsc::channel(QUEUE);
+        let mut flow = Flow::default();
+        let count = QUEUE * 2 + 4; // 20 frames > QUEUE (8)
+        let frames: Vec<(Vec<u8>, bool)> = (0..count).map(|i| (vec![i as u8; 16], i == 0)).collect();
+        let reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            while let Some(m) = out_rx.recv().await {
+                got.push(m);
+            }
+            got
+        });
+        let outcome = flush_held(&out_tx, &mut flow, frames, FLUSH_TIMEOUT).await;
+        assert_eq!(outcome, FlushOutcome::Flushed { delivered_key: true });
+        drop(out_tx);
+        let got = reader.await.unwrap();
+        assert_eq!(got.len(), count);
+        for (i, m) in got.iter().enumerate() {
+            assert_eq!(m, &vec![i as u8; 16], "frame {i} arrived in order");
+        }
+    }
+
+    #[tokio::test]
+    async fn flush_held_returns_closed_immediately_when_receiver_drops() {
+        let (out_tx, out_rx) = mpsc::channel(QUEUE);
+        drop(out_rx);
+        let mut flow = Flow::default();
+        let frames = vec![(vec![1u8; 8], true)];
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(200),
+            flush_held(&out_tx, &mut flow, frames, Duration::from_secs(10)),
+        )
+        .await
+        .expect("closed receiver must return immediately without waiting for timeout");
+        assert_eq!(outcome, FlushOutcome::Closed);
+    }
+
+    #[tokio::test]
+    async fn flush_held_times_out_when_consumer_stalls_so_caller_sets_need_key() {
+        let (out_tx, _out_rx) = mpsc::channel(QUEUE);
+        let mut flow = Flow::default();
+        // More frames than QUEUE with a consumer that never reads: flush must hit timeout instead of hanging.
+        let frames: Vec<(Vec<u8>, bool)> = (0..=QUEUE).map(|i| (vec![i as u8; 8], i == 0)).collect();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(1),
+            flush_held(&out_tx, &mut flow, frames, Duration::from_millis(50)),
+        )
+        .await
+        .expect("stalled flush must terminate at timeout");
+        assert_eq!(outcome, FlushOutcome::TimedOut);
     }
 }

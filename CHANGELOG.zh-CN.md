@@ -8,7 +8,7 @@
 
 ### 修复
 
-- 在默认 `umask 0002` 的 Linux 上，由 `iphone-control service install`（以及控制台和命名实例的服务安装）创建的后台服务不再被 `iphone-control update` 或 `install.sh` 判为不可信。
+- 在默认 `umask 0002` 的 Linux 上，由 `iphone-control service install`（以及控制台和命名实例的服务安装）创建的后台服务不再被 `iphone-control update` 或 `install.sh` 判为不可信（#325）。
 
 ## [0.4.1] - 2026-12-08
 

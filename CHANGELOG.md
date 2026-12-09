@@ -8,7 +8,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ### Fixes
 
-- On Linux with `umask 0002`, `iphone-control update` and `install.sh` no longer reject user services created by `service install`, viewer, or named-instance setup as untrusted.
+- On Linux with `umask 0002`, `iphone-control update` and `install.sh` no longer reject user services created by `service install`, viewer, or named-instance setup as untrusted (#325).
 
 ## [0.4.1] - 2026-12-08
 

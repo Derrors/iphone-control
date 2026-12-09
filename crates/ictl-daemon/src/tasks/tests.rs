@@ -737,6 +737,19 @@ async fn unscoped_task_always_asks_for_always_target_with_clean_rejection_wordin
     assert!(!message.contains("（）") && !message.contains("()"), "empty scope parens leaked: {message}");
     assert!(message.contains("卸载 App"), "{message}");
     assert_eq!(t.info().state, "running");
+
+    // Rejecting Always or AlwaysWhenScoped inside a scoped task ALSO uses action-refusal wording (not "outside scope").
+    t.finish(true, "done");
+    let scoped = ts.open("范围清理测试", "test", Some(PHONE), scope(&["com.example.demo"]), None).unwrap();
+    for target in [&uninstall, &install] {
+        answer_soon(&scoped, false).await;
+        let err = scoped.check_scope(target, None, &mut None).await.unwrap_err();
+        let Response::Error { message, .. } = err else { panic!("expected error, got {err:?}") };
+        assert!(
+            !message.contains("超出任务范围") && !message.contains("outside the task's scope"),
+            "always-confirm action refusal should not say out-of-scope: {message}"
+        );
+    }
 }
 
 #[tokio::test]

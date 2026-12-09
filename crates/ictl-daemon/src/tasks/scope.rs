@@ -216,7 +216,9 @@ impl Task {
                 if let Some(s) = step {
                     self.lock().declined.push(s);
                 }
-                let msg = if scope.is_empty() {
+                let msg = if scope.is_empty()
+                    || matches!(target, Target::Always { .. } | Target::AlwaysWhenScoped { .. })
+                {
                     ictl_l10n::trf!(
                         "用户不同意执行（{action}），这一步没有执行。不要再尝试这一步，改用其他办法继续，或结束任务并说明原因",
                         "The user didn't allow this action ({action}); this step wasn't done. Don't retry it — continue another way, or finish the task and say why"

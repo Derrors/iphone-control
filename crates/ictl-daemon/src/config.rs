@@ -487,6 +487,21 @@ impl Config {
         out
     }
 
+    /// Removes pre-normalization mixed/lowercase passcode files for `canonical_name` unless the directory entry
+    /// resolves to the exact same `(dev, ino)` as `canonical_name` (protecting case-insensitive filesystems such as
+    /// macOS APFS where an atomic rename may preserve the previous spelling for the newly written inode).
+    fn cleanup_legacy_passcode_variants(&self, dir: &Path, canonical_name: &str) -> std::io::Result<()> {
+        let canonical_path = dir.join(canonical_name);
+        for legacy in self.legacy_passcode_case_matches(canonical_name) {
+            ictl_fs::remove_temps(dir, &legacy)?;
+            if same_file(&dir.join(&legacy), &canonical_path) {
+                continue;
+            }
+            ictl_fs::remove(dir, &legacy)?;
+        }
+        Ok(())
+    }
+
     /// 这台设备的锁屏密码。UDID 来自 usbmuxd，规范化为大写字母、数字和 `-`；兼容读取旧版本以小写/混合大小写保存的文件
     pub fn passcode_file_for(&self, udid: &str) -> PathBuf {
         let canonical = self.canonical_passcode_file(udid);
@@ -507,11 +522,7 @@ impl Config {
         let name = passcode_name(udid);
         ictl_fs::remove_temps(&dir, &name)?;
         ictl_fs::write_atomic(&dir, &name, code.as_bytes(), 0o600)?;
-        // Clean up any pre-normalization mixed/lowercase passcode file for the same device so only canonical remains.
-        for legacy in self.legacy_passcode_case_matches(&name) {
-            ictl_fs::remove_temps(&dir, &legacy)?;
-            ictl_fs::remove(&dir, &legacy)?;
-        }
+        self.cleanup_legacy_passcode_variants(&dir, &name)?;
         Ok(())
     }
     /// `passcode clear --device`: `udid`'s passcode gone, with any copy of it a crash left while it was being written
@@ -535,10 +546,7 @@ impl Config {
         ictl_fs::remove(&dir, &staged)?;
         ictl_fs::remove_temps(&dir, &name)?;
         ictl_fs::remove(&dir, &name)?;
-        for legacy in self.legacy_passcode_case_matches(&name) {
-            ictl_fs::remove_temps(&dir, &legacy)?;
-            ictl_fs::remove(&dir, &legacy)?;
-        }
+        self.cleanup_legacy_passcode_variants(&dir, &name)?;
         // the device that held up an older version's flag may have been this one. Not retiring it is the safe way
         // to fail: the passcode is cleared all the same
         let _ = self.retire_legacy_locked();
@@ -716,6 +724,15 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// True when `a` and `b` refer to the exact same directory entry inode (`(dev, ino)`).
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) else {
+        return false;
+    };
+    ma.dev() == mb.dev() && ma.ino() == mb.ino()
 }
 
 #[cfg(test)]
@@ -1006,6 +1023,45 @@ mod tests {
         cfg.clear_passcode(UPPER).unwrap();
         assert!(!canonical_path.exists());
         assert!(!legacy_path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// B1-8(2): on case-insensitive filesystems (e.g. macOS APFS), a legacy lowercase directory entry can resolve to
+    /// the exact same `(dev, ino)` as the newly written canonical uppercase file. Simulated on Linux with a hard link:
+    /// legacy cleanup must skip same-inode entries while still deleting distinct-inode mixed-case leftovers.
+    #[test]
+    fn write_passcode_keeps_canonical_file_when_legacy_case_name_is_same_inode() {
+        const UPPER: &str = "00008020-00AA00BB00CC00DD";
+        const LOWER: &str = "00008020-00aa00bb00cc00dd";
+        const MIXED: &str = "00008020-00Aa00bb00CC00dd";
+        let dir = std::env::temp_dir().join(format!("ictl-config-passcode-ino-{}", uuid::Uuid::new_v4()));
+        let cfg = Config::for_test(&dir);
+        let pdir = cfg.ensure_passcodes_dir().unwrap();
+
+        cfg.write_passcode(UPPER, "654321").unwrap();
+        let canonical_path = pdir.join(UPPER);
+        let same_inode_alias = pdir.join(LOWER);
+        let distinct_legacy = pdir.join(MIXED);
+
+        // Hard-link `LOWER` to `UPPER` so both names share `(dev, ino)` (simulating APFS preserving lowercase spelling).
+        std::fs::hard_link(&canonical_path, &same_inode_alias).unwrap();
+        // Distinct-inode mixed-case file simulates a real leftover duplicate on case-sensitive Linux.
+        std::fs::write(&distinct_legacy, "111111").unwrap();
+
+        cfg.cleanup_legacy_passcode_variants(&pdir, UPPER).unwrap();
+
+        assert!(canonical_path.is_file(), "canonical passcode file must remain intact");
+        assert_eq!(std::fs::read_to_string(&canonical_path).unwrap(), "654321");
+        assert!(
+            same_inode_alias.exists(),
+            "same-inode legacy alias must not be unlinked (would delete canonical on case-insensitive APFS)"
+        );
+        assert!(!distinct_legacy.exists(), "distinct-inode legacy case variant must still be removed");
+
+        // `clear_passcode` removes canonical first, then cleans up any remaining alias too.
+        cfg.clear_passcode(UPPER).unwrap();
+        assert!(!canonical_path.exists());
+        assert!(!same_inode_alias.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

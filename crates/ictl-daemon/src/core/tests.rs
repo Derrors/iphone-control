@@ -2344,3 +2344,30 @@ async fn daemon_try_new_backs_up_corrupt_state_json_before_saving_empty_state() 
     assert_eq!(std::fs::read(&backup).unwrap(), corrupt_bytes, "backup remains intact after new save");
     cleanup_test_daemon(&d, &dir);
 }
+
+/// B1-8(1): repeated corruptions never overwrite an earlier `.corrupt` backup; each corruption gets a distinct
+/// backup filename beside `state.json`.
+#[test]
+fn backup_corrupt_file_preserves_previous_backups_on_repeated_corruption() {
+    let dir = std::env::temp_dir().join(format!("ictl-state-corrupt-multi-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join("state.json");
+
+    let mut backups = Vec::new();
+    for (i, payload) in [b"{corrupt-first".as_slice(), b"{corrupt-second".as_slice(), b"{corrupt-third".as_slice()]
+        .into_iter()
+        .enumerate()
+    {
+        std::fs::write(&state_path, payload).unwrap();
+        let b = crate::core::backup_corrupt_file(&state_path).unwrap();
+        assert!(!state_path.exists(), "corruption #{i} must move original path away");
+        assert!(!backups.contains(&b), "corruption #{i} reused existing backup path {b:?}");
+        backups.push(b);
+    }
+
+    assert_eq!(backups[0], dir.join("state.json.corrupt"));
+    assert_eq!(std::fs::read(&backups[0]).unwrap(), b"{corrupt-first");
+    assert_eq!(std::fs::read(&backups[1]).unwrap(), b"{corrupt-second");
+    assert_eq!(std::fs::read(&backups[2]).unwrap(), b"{corrupt-third");
+    std::fs::remove_dir_all(dir).unwrap();
+}

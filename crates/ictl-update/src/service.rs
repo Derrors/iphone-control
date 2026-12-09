@@ -922,15 +922,15 @@ pub fn instance_install(name: &str) -> anyhow::Result<(Service, Service)> {
             )
         );
         let dir = our_unit().parent().unwrap_or(Path::new("/")).to_owned();
-        let changed_daemon =
+        let _ =
             write_service_file_if_changed(&dir.join(format!("{INSTANCE_UNIT}.service")), &instance_unit_text(&exe))?;
-        let changed_viewer = write_service_file_if_changed(
+        let _ = write_service_file_if_changed(
             &dir.join(format!("{INSTANCE_VIEWER_UNIT}.service")),
             &instance_viewer_unit_text(&exe, &path)?,
         )?;
-        if changed_daemon || changed_viewer {
-            systemctl(&["daemon-reload"]);
-        }
+        // Always reload even when the unit files on disk are unchanged so a prior failed or interrupted reload
+        // self-heals on the next `instance add`.
+        systemctl(&["daemon-reload"]);
     }
     start(&daemon)?;
     start(&viewer)?;

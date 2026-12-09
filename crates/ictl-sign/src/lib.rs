@@ -96,7 +96,7 @@ impl SignError {
 /// failure instead of a real Apple ID session expiration or credential rejection.
 fn is_transient_plume_error(e: &plume_core::Error) -> bool {
     match e {
-        plume_core::Error::Anisette(_) | plume_core::Error::AnisetteInvalid(_) => true,
+        plume_core::Error::Anisette(_) | plume_core::Error::AnisetteExpired(_) => true,
         plume_core::Error::Reqwest(re) => !matches!(re.status().map(|s| s.as_u16()), Some(401 | 403)),
         plume_core::Error::GeneralHttpError { status, .. } => matches!(status, 408 | 429 | 500..=599),
         plume_core::Error::DeveloperApi { http_code: Some(code), .. } => matches!(code, 408 | 429 | 500..=599),
@@ -1118,7 +1118,7 @@ mod tests {
     }
 
     /// B1-19: backward system clock jumps (`generated_at` in the future) and expired `generate_headers` return
-    /// `plume_core::Error::AnisetteInvalid`, which `ictl-sign` classifies as `SignError::Transient` without panicking;
+    /// `plume_core::Error::AnisetteExpired`, which `ictl-sign` classifies as `SignError::Transient` without panicking;
     /// malformed `X-Mme-Client-Info` also never panics.
     #[test]
     fn clock_rollback_and_expired_generate_headers_return_transient_without_panic() {
@@ -1133,7 +1133,7 @@ mod tests {
         assert!(rolled_back.needs_refresh(), "backward clock jump must trigger refresh instead of panicking");
         assert!(!rolled_back.is_valid(), "backward clock jump must mark data invalid instead of panicking");
         let err = rolled_back.generate_headers(false, true, true).unwrap_err();
-        assert!(matches!(err, plume_core::Error::AnisetteInvalid(_)), "{err:?}");
+        assert!(matches!(err, plume_core::Error::AnisetteExpired(_)), "{err:?}");
         assert!(matches!(classify_session_error(err), SignError::Transient(_)));
 
         let err2 = rolled_back.to_plist(true, false, false).unwrap_err();
@@ -1149,5 +1149,104 @@ mod tests {
         };
         let out = fresh_malformed.generate_headers(false, true, true).unwrap();
         assert_eq!(out.get("X-Mme-Client-Info").map(String::as_str), Some("plain-without-angle-brackets"));
+    }
+
+    /// B1-19: invalid HTTP header names/values returned by an anisette server surface as
+    /// `plume_core::Error::AnisetteHeaderInvalid` and are NOT misclassified as transient failures.
+    #[tokio::test]
+    async fn anisette_header_invalid_is_classified_as_non_transient() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::time::SystemTime;
+        use tokio::sync::Mutex;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let mut bad_headers = HashMap::new();
+        bad_headers.insert("X-Bad\r\nHeader".into(), "value".into());
+        let fresh_bad = plume_core::auth::anisette_data::AnisetteData {
+            base_headers: bad_headers,
+            generated_at: SystemTime::now(),
+            config: AnisetteConfiguration::default(),
+        };
+
+        let dev_err = DeveloperSession::new_with_anisette(
+            "adsid-test".into(),
+            "token-test".into(),
+            Arc::new(Mutex::new(fresh_bad)),
+        )
+        .await
+        .err()
+        .expect("invalid anisette header name must fail before network send");
+        assert!(matches!(dev_err, plume_core::Error::AnisetteHeaderInvalid(_)), "{dev_err:?}");
+        let classified = classify_session_error(dev_err);
+        assert!(matches!(classified, SignError::SessionInvalid(_)), "must not be Transient: {classified:?}");
+        assert!(!classified.is_transient());
+
+        let from_err = SignError::from(plume_core::Error::AnisetteHeaderInvalid("bad header value".into()));
+        assert!(matches!(from_err, SignError::Developer(_)), "must not be Transient: {from_err:?}");
+        assert!(!from_err.is_transient());
+    }
+
+    /// B1-19: malformed GSA/2FA/token server responses and incomplete SPD dictionaries return `Err(Error::Parse)` or
+    /// empty/None results instead of panicking inside `plume_core::auth::account`.
+    #[tokio::test]
+    async fn plume_core_account_response_parsing_returns_error_instead_of_panicking() {
+        use std::collections::HashMap;
+        use std::time::SystemTime;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        // 1. `parse_response` with a valid plist missing `"Response"` returns `Error::Parse`.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Other</key><string>x</string></dict></plist>"#;
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let resp =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let http_res = plume_core::client().unwrap().get(format!("http://{addr}/")).send().await;
+        let parse_err = plume_core::auth::account::parse_response(http_res).await.unwrap_err();
+        assert!(matches!(parse_err, plume_core::Error::Parse), "{parse_err:?}");
+        server.await.unwrap();
+
+        // 2. `check_error` with missing `ec`, non-integer `ec`, or missing `em` never panics.
+        let empty = plist::Dictionary::new();
+        assert!(matches!(plume_core::auth::account::check_error(&empty), Err(plume_core::Error::Parse)));
+
+        let mut no_em = plist::Dictionary::new();
+        no_em.insert("ec".into(), plist::Value::Integer((-20101i64).into()));
+        let srp_err = plume_core::auth::account::check_error(&no_em).unwrap_err();
+        assert!(matches!(srp_err, plume_core::Error::AuthSrpWithMessage(-20101, ref m) if m.is_empty()), "{srp_err:?}");
+
+        let mut bad_status = plist::Dictionary::new();
+        let mut status = plist::Dictionary::new();
+        status.insert("ec".into(), plist::Value::String("not-an-int".into()));
+        bad_status.insert("Status".into(), plist::Value::Dictionary(status));
+        assert!(matches!(plume_core::auth::account::check_error(&bad_status), Err(plume_core::Error::Parse)));
+
+        // 3. `get_pet`, `get_name`, and `get_app_token` handle missing/incomplete `spd` without panicking.
+        let fresh = plume_core::auth::anisette_data::AnisetteData {
+            base_headers: HashMap::new(),
+            generated_at: SystemTime::now(),
+            config: AnisetteConfiguration::default(),
+        };
+        let mut acct = PlumeAccount::new_with_anisette(fresh).unwrap();
+        assert_eq!(acct.get_pet(), None);
+        assert_eq!(acct.get_name(), (String::new(), String::new()));
+        assert!(matches!(acct.get_app_token("com.apple.gs.xcode.auth").await, Err(plume_core::Error::Parse)));
+
+        let mut partial_spd = plist::Dictionary::new();
+        partial_spd.insert("t".into(), plist::Value::Dictionary(plist::Dictionary::new()));
+        partial_spd.insert("fn".into(), plist::Value::String("Ada".into()));
+        acct.spd = Some(partial_spd);
+        assert_eq!(acct.get_pet(), None);
+        assert_eq!(acct.get_name(), ("Ada".into(), String::new()));
+        assert!(matches!(acct.get_app_token("com.apple.gs.xcode.auth").await, Err(plume_core::Error::Parse)));
     }
 }

@@ -431,8 +431,8 @@ impl SessionCaches {
 /// Background signing health, automatic re-signing cadence, and notification deduplication.
 pub(crate) struct UpkeepState {
     pub dedup: Dedup,
-    /// 各设备最近一次因为证书自动重签的时间（按 UDID，换设备、重插也记着）：[`crate::supervise::resign::CERT_HEAL_EVERY`] 内
-    /// 不再自动重签同一台，免得重签也治不好时反复签
+    /// 各设备证书自愈冷却截止时刻（按大写 UDID，换设备、重插也记着）：拿到确定结论（证书健康或决定重签）后冷却
+    /// [`crate::supervise::resign::CERT_HEAL_EVERY`]，联网查不到时短冷却 [`crate::supervise::resign::CERT_HEAL_RETRY_AFTER_UNKNOWN`]
     pub cert_heals: HashMap<String, Instant>,
     /// 本机的签名证书还在不在团队里，和查的时间（会话检查、自动重签前联网查；doctor 显示它，不在持锁时联网）
     pub own_cert: Option<(Instant, bool)>,
@@ -536,11 +536,20 @@ pub struct Daemon {
     /// without a real Web Inspector device.
     #[cfg(test)]
     pub(crate) test_web_eval: std::sync::Mutex<Option<TestWebEvalHook>>,
+    /// Test-only interceptor for `Daemon::check_own_certificate` so cert-heal cooldown tests run without network calls.
+    #[cfg(test)]
+    pub(crate) test_check_own_cert: std::sync::Mutex<Option<TestCheckOwnCertHook>>,
+    /// Test-only notifier fired right before `select_admitted` awaits `select_latch`.
+    #[cfg(test)]
+    pub(crate) test_select_entering_latch: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 #[cfg(test)]
 pub(crate) type TestWebEvalHook =
     Arc<dyn Fn(&str, &str, Option<&str>) -> Result<String, crate::web::EvalError> + Send + Sync>;
+
+#[cfg(test)]
+pub(crate) type TestCheckOwnCertHook = Arc<dyn Fn() -> Option<bool> + Send + Sync>;
 
 #[cfg(test)]
 pub(crate) struct UninstallResolveHook {
@@ -880,6 +889,7 @@ impl Daemon {
         Ok(Self::with_persisted(cfg, persisted))
     }
 
+    #[cfg(test)]
     pub fn new(cfg: Config) -> Arc<Self> {
         let persisted = Persisted::load(&cfg.state_file());
         Self::with_persisted(cfg, persisted)
@@ -1012,6 +1022,10 @@ impl Daemon {
             test_device_ops: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_web_eval: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_check_own_cert: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_select_entering_latch: std::sync::Mutex::new(None),
         })
     }
 

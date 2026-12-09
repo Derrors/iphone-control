@@ -16,16 +16,22 @@ use crate::auth::{
 
 impl Account {
     pub async fn get_app_token(&self, app_name: &str) -> Result<AppToken, Error> {
-        let spd = self.spd.as_ref().unwrap();
-        let dsid = spd.get("adsid").unwrap().as_string().unwrap();
-        let auth_token = spd.get("GsIdmsToken").unwrap().as_string().unwrap();
+        let spd = self.spd.as_ref().ok_or(Error::Parse)?;
+        let dsid = spd
+            .get("adsid")
+            .and_then(|v| v.as_string())
+            .ok_or(Error::Parse)?;
+        let auth_token = spd
+            .get("GsIdmsToken")
+            .and_then(|v| v.as_string())
+            .ok_or(Error::Parse)?;
 
         let valid_anisette = self.get_anisette().await?;
 
-        let sk = spd.get("sk").unwrap().as_data().unwrap();
-        let c = spd.get("c").unwrap().as_data().unwrap();
+        let sk = spd.get("sk").and_then(|v| v.as_data()).ok_or(Error::Parse)?;
+        let c = spd.get("c").and_then(|v| v.as_data()).ok_or(Error::Parse)?;
 
-        let checksum = Self::create_checksum(&sk.to_vec(), dsid, app_name);
+        let checksum = Self::create_checksum(sk, dsid, app_name)?;
 
         let mut gsa_headers = HeaderMap::new();
         gsa_headers.insert(
@@ -40,7 +46,7 @@ impl Account {
         gsa_headers.insert(
             "X-MMe-Client-Info",
             HeaderValue::from_str(&valid_anisette.get_header("x-mme-client-info")?)
-                .map_err(|e| Error::AnisetteInvalid(e.to_string()))?,
+                .map_err(|e| Error::AnisetteHeaderInvalid(e.to_string()))?,
         );
 
         let header = RequestHeader {
@@ -63,7 +69,7 @@ impl Account {
 
         let mut buffer = Vec::new();
         plist::to_writer_xml(&mut buffer, &packet)?;
-        let buffer = String::from_utf8(buffer).unwrap();
+        let buffer = String::from_utf8(buffer).map_err(|_| Error::Parse)?;
 
         let res = self
             .client
@@ -73,10 +79,7 @@ impl Account {
             .send()
             .await;
         let res = parse_response(res).await?;
-        let err_check = check_error(&res);
-        if err_check.is_err() {
-            return Err(err_check.err().unwrap());
-        }
+        check_error(&res)?;
 
         let encrypted_token = res
             .get("et")
@@ -131,14 +134,14 @@ impl Account {
         })
     }
 
-    fn create_checksum(session_key: &Vec<u8>, dsid: &str, app_name: &str) -> Vec<u8> {
-        Hmac::<Sha256>::new_from_slice(&session_key)
-            .unwrap()
+    fn create_checksum(session_key: &[u8], dsid: &str, app_name: &str) -> Result<Vec<u8>, Error> {
+        Ok(Hmac::<Sha256>::new_from_slice(session_key)
+            .map_err(|_| Error::Parse)?
             .chain_update("apptokens".as_bytes())
             .chain_update(dsid.as_bytes())
             .chain_update(app_name.as_bytes())
             .finalize()
             .into_bytes()
-            .to_vec()
+            .to_vec())
     }
 }

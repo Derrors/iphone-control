@@ -84,6 +84,10 @@ impl Daemon {
         ctx: &mut crate::core::CallCtx,
     ) -> crate::protocol::Response {
         use crate::protocol::{Delivery, FailureStage, Outcome, Response};
+        #[cfg(test)]
+        if let Some(n) = self.test_select_entering_latch.lock().unwrap().clone() {
+            n.notify_one();
+        }
         let latch = match lock_or_gone(&self.select_latch, &mut ctx.gone).await {
             Ok(l) => l,
             Err(e) => return Response::error(e),
@@ -1528,16 +1532,22 @@ mod tests {
             }
             // Hold `select_latch` to simulate an in-flight switch moving the controlled device from A to B.
             let latch = d.select_latch.lock().await;
+            let entering = std::sync::Arc::new(tokio::sync::Notify::new());
+            *d.test_select_entering_latch.lock().unwrap() = Some(entering.clone());
             let d_req = d.clone();
             let select_task = tokio::task::spawn_local(async move {
                 let req = crate::protocol::Request::SelectDevice { device: C.into(), source: None };
                 let ctx = crate::core::CallCtx { expect_udid: Some(A.into()), ..Default::default() };
                 d_req.handle(req, std::time::Instant::now(), ctx).await
             });
-            // Yield so `select_task` reaches `select_latch.lock()` while device is still A.
-            for _ in 0..4 {
-                tokio::task::yield_now().await;
-            }
+            // Deterministically wait until `select_task` has entered `select_admitted` and is about to block on
+            // `select_latch` (while controlled device is still A).
+            tokio::time::timeout(std::time::Duration::from_secs(2), entering.notified())
+                .await
+                .expect("select_task must reach select_admitted");
+            tokio::task::yield_now().await;
+            assert!(d.select_latch.try_lock().is_err(), "select_latch must still be held by the simulated switch");
+            assert!(!select_task.is_finished(), "select_task must be parked waiting on select_latch");
             // Complete the simulated switch to B under the held latch, then release the latch.
             {
                 let mut g = d.inner.lock().await;

@@ -14,35 +14,6 @@ use crate::auth::{
     TwoFactorRequest,
 };
 
-#[macro_export]
-macro_rules! plist_get_string {
-    ($base:expr, $( $path:literal )+, $final_key:literal) => {{
-        let mut current_val = $base;
-        $(
-            current_val = current_val
-                .get($path)
-                .expect(concat!("Missing dictionary key: ", $path))
-                .as_dictionary()
-                .expect(concat!("Key value is not a dictionary: ", $path));
-        )+
-        current_val
-            .get($final_key)
-            .expect(concat!("Missing string key: ", $final_key))
-            .as_string()
-            .expect(concat!("Value is not a string: ", $final_key))
-            .to_string()
-    }};
-
-    ($base:expr, $key:literal) => {{
-        $base
-            .get($key)
-            .expect(concat!("Missing key: ", $key))
-            .as_string()
-            .expect(concat!("Value is not a string: ", $key))
-            .to_string()
-    }};
-}
-
 impl Account {
     pub async fn login(
         appleid_closure: impl Fn() -> Result<(String, String), String>,
@@ -167,7 +138,7 @@ impl Account {
         gsa_headers.insert(
             "X-MMe-Client-Info",
             HeaderValue::from_str(&anisette.get_header("x-mme-client-info")?)
-                .map_err(|e| Error::AnisetteInvalid(e.to_string()))?,
+                .map_err(|e| Error::AnisetteHeaderInvalid(e.to_string()))?,
         );
 
         let header = RequestHeader {
@@ -200,10 +171,15 @@ impl Account {
         let res = parse_response(res).await?;
         check_error(&res)?;
 
-        let salt = res.get("s").unwrap().as_data().unwrap();
-        let b_pub = res.get("B").unwrap().as_data().unwrap();
-        let iters = res.get("i").unwrap().as_signed_integer().unwrap();
-        let c = res.get("c").unwrap().as_string().unwrap();
+        let salt = res.get("s").and_then(|v| v.as_data()).ok_or(Error::Parse)?;
+        let b_pub = res.get("B").and_then(|v| v.as_data()).ok_or(Error::Parse)?;
+        let iters = res
+            .get("i")
+            .and_then(|v| v.as_signed_integer())
+            .and_then(|i| u32::try_from(i).ok())
+            .filter(|&i| i > 0)
+            .ok_or(Error::Parse)?;
+        let c = res.get("c").and_then(|v| v.as_string()).ok_or(Error::Parse)?;
 
         let hashed_password = Sha256::digest(password.as_bytes());
 
@@ -211,13 +187,13 @@ impl Account {
         pbkdf2::pbkdf2::<hmac::Hmac<Sha256>>(
             &hashed_password,
             salt,
-            iters as u32,
+            iters,
             &mut password_buf,
         )?;
 
         let verifier = srp_client
             .process_reply(&a, username_for_spd.as_bytes(), &password_buf, salt, b_pub)
-            .unwrap();
+            .map_err(|_| Error::Parse)?;
 
         let challenge_body = ChallengeRequestBody {
             m: plist::Value::Data(verifier.proof().to_vec()),
@@ -248,12 +224,12 @@ impl Account {
         let res = parse_response(res).await?;
         check_error(&res)?;
 
-        let m2 = res.get("M2").unwrap().as_data().unwrap();
-        verifier.verify_server(m2).unwrap();
+        let m2 = res.get("M2").and_then(|v| v.as_data()).ok_or(Error::Parse)?;
+        verifier.verify_server(m2).map_err(|_| Error::Parse)?;
 
-        let spd_encrypted = res.get("spd").unwrap().as_data().unwrap();
-        let spd_decrypted = super::decrypt_cbc(&verifier, spd_encrypted);
-        let mut spd: Dictionary = plist::from_bytes(&spd_decrypted).unwrap();
+        let spd_encrypted = res.get("spd").and_then(|v| v.as_data()).ok_or(Error::Parse)?;
+        let spd_decrypted = super::decrypt_cbc(&verifier, spd_encrypted)?;
+        let mut spd: Dictionary = plist::from_bytes(&spd_decrypted).map_err(|_| Error::Parse)?;
 
         if !spd.contains_key("appleId") {
             spd.insert(
@@ -264,7 +240,10 @@ impl Account {
 
         self.spd = Some(spd);
 
-        let status = res.get("Status").unwrap().as_dictionary().unwrap();
+        let status = res
+            .get("Status")
+            .and_then(|v| v.as_dictionary())
+            .ok_or(Error::Parse)?;
         if let Some(Value::String(auth_type)) = status.get("au") {
             return match auth_type.as_str() {
                 "trustedDeviceSecondaryAuth" => Ok(LoginState::NeedsDevice2FA),
@@ -281,15 +260,31 @@ impl Account {
     }
 
     pub fn get_pet(&self) -> Option<String> {
-        let base = self.spd.as_ref().unwrap();
+        let base = self.spd.as_ref()?;
         let token = base.get("t")?.as_dictionary()?;
-
-        Some(plist_get_string!(token, "com.apple.gs.idms.pet", "token"))
+        token
+            .get("com.apple.gs.idms.pet")?
+            .as_dictionary()?
+            .get("token")?
+            .as_string()
+            .map(str::to_owned)
     }
 
     pub fn get_name(&self) -> (String, String) {
-        let base = self.spd.as_ref().unwrap();
-        (plist_get_string!(base, "fn"), plist_get_string!(base, "ln"))
+        let Some(base) = self.spd.as_ref() else {
+            return (String::new(), String::new());
+        };
+        let first = base
+            .get("fn")
+            .and_then(|v| v.as_string())
+            .unwrap_or_default()
+            .to_owned();
+        let last = base
+            .get("ln")
+            .and_then(|v| v.as_string())
+            .unwrap_or_default()
+            .to_owned();
+        (first, last)
     }
 
     pub async fn get_anisette(&self) -> Result<AnisetteData, Error> {

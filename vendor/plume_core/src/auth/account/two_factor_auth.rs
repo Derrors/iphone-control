@@ -142,8 +142,9 @@ impl Account {
         for (k, v) in valid_anisette.generate_headers(false, true, true)? {
             headers.insert(
                 HeaderName::from_bytes(k.as_bytes())
-                    .map_err(|e| Error::AnisetteInvalid(e.to_string()))?,
-                HeaderValue::from_str(&v).map_err(|e| Error::AnisetteInvalid(e.to_string()))?,
+                    .map_err(|e| Error::AnisetteHeaderInvalid(e.to_string()))?,
+                HeaderValue::from_str(&v)
+                    .map_err(|e| Error::AnisetteHeaderInvalid(e.to_string()))?,
             );
         }
         if !sms {
@@ -165,7 +166,7 @@ impl Account {
             headers.insert(
                 "Loc",
                 HeaderValue::from_str(&locale)
-                    .map_err(|e| Error::AnisetteInvalid(e.to_string()))?,
+                    .map_err(|e| Error::AnisetteHeaderInvalid(e.to_string()))?,
             );
         }
 

@@ -16,30 +16,54 @@ async fn is_official_wda(path: PathBuf) -> bool {
     tokio::task::spawn_blocking(move || ictl_sign::ipa::official_wda(&path).unwrap_or(false)).await.unwrap_or(false)
 }
 
-/// Converts verified zip `bytes` into an unsigned IPA at `dest` using unique per-call temp files and atomic rename,
-/// offloaded to a blocking thread so the daemon's `LocalSet` is never stalled by zip I/O.
-async fn convert_and_install(dir: PathBuf, dest: PathBuf, bytes: Vec<u8>) -> Result<(), ictl_l10n::Text> {
-    tokio::task::spawn_blocking(move || {
-        let tag = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4());
-        let zip = dir.join(format!(".WDA-download-{tag}.zip.part"));
-        let ipa = dir.join(format!(".WDA-unsigned-{tag}.ipa.part"));
-        let r = std::fs::write(&zip, &bytes)
-            .and_then(|()| ictl_sign::ipa::from_app_zip(&zip, &ipa))
-            .and_then(|()| std::fs::rename(&ipa, &dest))
-            .and_then(|()| ictl_fs::sync_dir(&dir));
-        let _ = std::fs::remove_file(&zip);
-        if let Err(e) = r {
-            let _ = std::fs::remove_file(&ipa);
-            return Err(ictl_l10n::textf!("转换 WDA 包失败：{e}", "Converting the WDA package failed: {e}"));
+/// Removes leftover `.WDA-*.part` temp files (both legacy fixed names and unique per-attempt names) while holding
+/// `.WDA-download.lock`. Never removes the lock file or unrelated files.
+fn clean_stale_parts(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if s.starts_with(".WDA-") && s.ends_with(".part") {
+            let _ = std::fs::remove_file(entry.path());
         }
-        Ok(())
+    }
+}
+
+/// Converts verified zip `bytes` into an unsigned IPA at `dest` using unique per-call temp files and atomic rename,
+/// offloaded to a blocking thread so the daemon's `LocalSet` is never stalled by zip I/O. Takes ownership of `lock`
+/// so cancellation of the outer future cannot release the exclusive lock before the blocking conversion completes.
+async fn convert_and_install(
+    dir: PathBuf,
+    dest: PathBuf,
+    bytes: Vec<u8>,
+    lock: ictl_fs::FileLock,
+) -> Result<(), ictl_l10n::Text> {
+    tokio::task::spawn_blocking(move || {
+        let res = {
+            let tag = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4());
+            let zip = dir.join(format!(".WDA-download-{tag}.zip.part"));
+            let ipa = dir.join(format!(".WDA-unsigned-{tag}.ipa.part"));
+            let r = std::fs::write(&zip, &bytes)
+                .and_then(|()| ictl_sign::ipa::from_app_zip(&zip, &ipa))
+                .and_then(|()| std::fs::rename(&ipa, &dest))
+                .and_then(|()| ictl_fs::sync_dir(&dir));
+            let _ = std::fs::remove_file(&zip);
+            if let Err(e) = r {
+                let _ = std::fs::remove_file(&ipa);
+                Err(ictl_l10n::textf!("转换 WDA 包失败：{e}", "Converting the WDA package failed: {e}"))
+            } else {
+                Ok(())
+            }
+        };
+        drop(lock);
+        res
     })
     .await
     .map_err(|e| ictl_l10n::textf!("转换 WDA 包失败：{e}", "Converting the WDA package failed: {e}"))?
 }
 
-/// Acquires a per-directory lock, re-checks whether `dest` is already a valid official WDA package, and if not runs
-/// `fetch` + checksum verification + unique-temp atomic conversion.
+/// Acquires a per-directory lock, sweeps any stale `.WDA-*.part` leftovers from prior crashes, re-checks whether
+/// `dest` is already a valid official WDA package, and if not runs `fetch` + checksum verification + atomic conversion.
 async fn ensure_with<F, Fut>(dest: &Path, expected_sha256: &str, fetch: F) -> Result<(), ictl_l10n::Text>
 where
     F: FnOnce() -> Fut,
@@ -53,9 +77,11 @@ where
         .ok_or_else(|| ictl_l10n::text!("WDA 包路径没有上级目录", "the WDA package path has no parent directory"))?
         .to_path_buf();
     let lock_dir = dir.clone();
-    let _lock = tokio::task::spawn_blocking(move || -> std::io::Result<ictl_fs::FileLock> {
+    let lock = tokio::task::spawn_blocking(move || -> std::io::Result<ictl_fs::FileLock> {
         std::fs::create_dir_all(&lock_dir)?;
-        ictl_fs::FileLock::lock_exclusive(&lock_dir.join(".WDA-download.lock"))
+        let lock = ictl_fs::FileLock::lock_exclusive(&lock_dir.join(".WDA-download.lock"))?;
+        clean_stale_parts(&lock_dir);
+        Ok(lock)
     })
     .await
     .map_err(|e| ictl_l10n::Text::from(e.to_string()))?
@@ -73,7 +99,7 @@ where
             "The downloaded WDA has the wrong checksum ({got}, expected {expected_sha256})"
         ));
     }
-    convert_and_install(dir, dest.to_path_buf(), bytes).await
+    convert_and_install(dir, dest.to_path_buf(), bytes, lock).await
 }
 
 /// `dest` 不存在就下载并转换。先写唯一临时文件再改名，中途失败不会留下半个包
@@ -152,6 +178,37 @@ mod tests {
             run(active.clone(), max_concurrent.clone(), dest.clone(), bad_sha.clone()),
         );
         assert_eq!(max_concurrent.load(Ordering::SeqCst), 1, "concurrent downloads must serialize under lock");
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// B1-8(3): acquiring `.WDA-download.lock` sweeps leftover `.WDA-*.part` temp files (both legacy fixed names and
+    /// unique per-attempt names) without deleting the lock file or unrelated files.
+    #[tokio::test]
+    async fn wda_pkg_ensure_with_cleans_stale_part_files_under_lock() {
+        let dir = std::env::temp_dir().join(format!("ictl-wda-pkg-stale-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("WDA-unsigned.ipa");
+
+        let legacy_part = dir.join(".WDA-download.zip.part");
+        let unique_zip_part = dir.join(".WDA-download-99999-deadbeef.zip.part");
+        let unique_ipa_part = dir.join(".WDA-unsigned-99999-deadbeef.ipa.part");
+        let unrelated = dir.join("keep-other.txt");
+        std::fs::write(&legacy_part, b"stale-legacy").unwrap();
+        std::fs::write(&unique_zip_part, b"stale-zip").unwrap();
+        std::fs::write(&unique_ipa_part, b"stale-ipa").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
+
+        let _ = ensure_with(&dest, "0".repeat(64).as_str(), || async {
+            Err(ictl_l10n::Text::from("stop after lock-side cleanup"))
+        })
+        .await;
+
+        assert!(!legacy_part.exists(), "legacy .WDA-download.zip.part must be swept");
+        assert!(!unique_zip_part.exists(), "stale unique .zip.part must be swept");
+        assert!(!unique_ipa_part.exists(), "stale unique .ipa.part must be swept");
+        assert!(dir.join(".WDA-download.lock").exists(), "lock file itself must never be removed");
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep", "unrelated files must stay untouched");
 
         std::fs::remove_dir_all(dir).unwrap();
     }

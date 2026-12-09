@@ -50,7 +50,7 @@ impl AnisetteData {
         app_info: bool,
     ) -> Result<HashMap<String, String>, Error> {
         if !self.is_valid() {
-            return Err(Error::AnisetteInvalid("anisette data expired".into()));
+            return Err(Error::AnisetteExpired("anisette data expired".into()));
         }
 
         let mut headers = self.base_headers.clone();

@@ -171,7 +171,9 @@ impl DeveloperSession {
         let response_json: serde_json::Value = serde_json::from_str(&response_text)?;
 
         if let Ok(errors) = serde_json::from_value::<V1ErrorResponse>(response_json.clone()) {
-            return Err(errors.errors[0].to_error(url.to_string()));
+            if let Some(first) = errors.errors.first() {
+                return Err(first.to_error(url.to_string()));
+            }
         }
 
         Ok(response_json)
@@ -198,15 +200,16 @@ impl DeveloperSession {
         for (k, v) in valid_anisette.generate_headers(false, true, true)? {
             headers.insert(
                 HeaderName::from_bytes(k.as_bytes())
-                    .map_err(|e| Error::AnisetteInvalid(e.to_string()))?,
-                HeaderValue::from_str(&v).map_err(|e| Error::AnisetteInvalid(e.to_string()))?,
+                    .map_err(|e| Error::AnisetteHeaderInvalid(e.to_string()))?,
+                HeaderValue::from_str(&v)
+                    .map_err(|e| Error::AnisetteHeaderInvalid(e.to_string()))?,
             );
         }
         if let Ok(locale) = valid_anisette.get_header("x-apple-locale") {
             headers.insert(
                 "X-Apple-Locale",
                 HeaderValue::from_str(&locale)
-                    .map_err(|e| Error::AnisetteInvalid(e.to_string()))?,
+                    .map_err(|e| Error::AnisetteHeaderInvalid(e.to_string()))?,
             );
         }
         Ok(())

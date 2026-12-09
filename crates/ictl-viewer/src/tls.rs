@@ -54,7 +54,8 @@ const LOCK: &str = "viewer-tls.lock";
 const RELOAD_EVERY: Duration = Duration::from_secs(1);
 
 /// `--tls`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum Mode {
     /// HTTPS with `--lan` or with a certificate of the user's
     Auto,

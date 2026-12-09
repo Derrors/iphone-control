@@ -17,8 +17,8 @@ ictl-device.workspace = true
 ictl-ax = { workspace = true, optional = true }
 ictl-mcp.workspace = true
 ictl-sign.workspace = true
-ictl-update.workspace = true
-ictl-viewer.workspace = true
+ictl-update = { workspace = true, features = ["cli"] }
+ictl-viewer = { workspace = true, features = ["cli"] }
 ictl-wda = { workspace = true, optional = true }
 clap = { workspace = true, features = ["string"] }
 clap_complete.workspace = true

@@ -19,7 +19,7 @@ ictl-video.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
 chrono.workspace = true
-clap.workspace = true
+clap = { workspace = true, optional = true }
 flate2.workspace = true
 http.workspace = true
 http-body.workspace = true
@@ -39,6 +39,8 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [features]
+# Derives `clap::ValueEnum` on `tls::Mode` for the CLI binary without making library users pull in `clap`.
+cli = ["dep:clap"]
 test-hooks = []
 
 [dev-dependencies]

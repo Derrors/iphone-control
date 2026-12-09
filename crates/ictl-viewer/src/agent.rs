@@ -26,8 +26,63 @@ pub const MAX_SCOPE_APPS: usize = 30;
 const MAX_APP_LEN: usize = 200;
 /// Hard per-line memory cap when reading agent stdout/stderr; oversized lines are drained to `\n` without allocating.
 const MAX_AGENT_LINE: usize = 1024 * 1024;
+/// Maximum time to drain buffered stdout lines after the agent leader exits (a grandchild may keep stdout open).
+const STDOUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Maximum time to wait for stderr EOF after the agent leader exits (a grandchild may keep the pipe open).
 const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Cancel-safe `\n`-delimited line reader capped at `limit` bytes (raw bytes, never failing on non-UTF-8).
+/// Holding the partial-line buffer in the struct guarantees that cancelling [`Self::next_line`] inside
+/// `tokio::select!` (e.g. when `child.wait()` completes mid-line) never drops already-consumed bytes.
+struct CappedLineReader<R> {
+    reader: R,
+    buf: Vec<u8>,
+    saw_any: bool,
+    truncated: bool,
+    limit: usize,
+}
+
+impl<R: tokio::io::AsyncBufRead + Unpin> CappedLineReader<R> {
+    fn new(reader: R, limit: usize) -> Self {
+        Self { reader, buf: Vec::new(), saw_any: false, truncated: false, limit }
+    }
+
+    async fn next_line(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        loop {
+            let chunk = self.reader.fill_buf().await?;
+            if chunk.is_empty() {
+                if self.saw_any {
+                    self.saw_any = false;
+                    self.truncated = false;
+                    return Ok(Some(std::mem::take(&mut self.buf)));
+                }
+                return Ok(None);
+            }
+            self.saw_any = true;
+            if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
+                if !self.truncated {
+                    let take = self.limit.saturating_sub(self.buf.len()).min(nl);
+                    self.buf.extend_from_slice(&chunk[..take]);
+                }
+                self.reader.consume(nl + 1);
+                self.saw_any = false;
+                self.truncated = false;
+                return Ok(Some(std::mem::take(&mut self.buf)));
+            }
+            let n = chunk.len();
+            if !self.truncated {
+                let rem = self.limit.saturating_sub(self.buf.len());
+                if n <= rem {
+                    self.buf.extend_from_slice(chunk);
+                } else {
+                    self.buf.extend_from_slice(&chunk[..rem]);
+                    self.truncated = true;
+                }
+            }
+            self.reader.consume(n);
+        }
+    }
+}
 
 /// Reads a single `\n`-delimited line (raw bytes, never failing on non-UTF-8) capped at `limit` bytes.
 /// Bytes beyond `limit` up to the next `\n` (or EOF) are drained without growing memory. Returns `Ok(None)` at EOF.
@@ -35,35 +90,7 @@ async fn read_line_capped<R: tokio::io::AsyncBufRead + Unpin>(
     r: &mut R,
     limit: usize,
 ) -> std::io::Result<Option<Vec<u8>>> {
-    let mut out = Vec::new();
-    let mut saw_any = false;
-    let mut truncated = false;
-    loop {
-        let buf = r.fill_buf().await?;
-        if buf.is_empty() {
-            return Ok(saw_any.then_some(out));
-        }
-        saw_any = true;
-        if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-            if !truncated {
-                let take = limit.saturating_sub(out.len()).min(nl);
-                out.extend_from_slice(&buf[..take]);
-            }
-            r.consume(nl + 1);
-            return Ok(Some(out));
-        }
-        let n = buf.len();
-        if !truncated {
-            let rem = limit.saturating_sub(out.len());
-            if n <= rem {
-                out.extend_from_slice(buf);
-            } else {
-                out.extend_from_slice(&buf[..rem]);
-                truncated = true;
-            }
-        }
-        r.consume(n);
-    }
+    CappedLineReader::new(r, limit).next_line().await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -544,76 +571,51 @@ impl Agents {
         self.as_task_checked(token, Request::TaskAgent)
             .await
             .map_err(|e| anyhow::anyhow!("task agent registration failed: {e}"))?;
-        let mut child = cmd.spawn()?;
+        let child = cmd.spawn()?;
         let pid = child.id();
         if let Some(pid) = pid {
             self.running.lock().unwrap_or_else(|p| p.into_inner()).insert(pid);
         }
         let mut running = Running { agents: self, pid, waited: false };
-        let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("no stdout"))?;
-        let stderr = child.stderr.take().ok_or_else(|| anyhow::anyhow!("no stderr"))?;
-        let mut errs = tokio::spawn(async move {
-            let mut tail: Vec<String> = Vec::new();
-            // by bytes like stdout: stopping at a line that isn't UTF-8 would leave the pipe full and the agent stuck
-            let mut reader = BufReader::new(stderr);
-            while let Ok(Some(l)) = read_line_capped(&mut reader, MAX_AGENT_LINE).await {
-                tail.push(String::from_utf8_lossy(&l).trim_end_matches('\r').to_owned());
-                if tail.len() > 20 {
-                    tail.remove(0);
-                }
-            }
-            tail
-        });
         let (mut summary, mut failure, mut last_text) = (None, None, None);
-        let mut ended = false;
-        // by bytes: a line that isn't UTF-8 (an agent printing raw output) is skipped, not the end of reading
-        let mut reader = BufReader::new(stdout);
-        loop {
-            tokio::select! {
-                line = read_line_capped(&mut reader, MAX_AGENT_LINE) => {
-                    let Some(line) = line? else { break };
-                    let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
-                    match parse_line(backend, &v) {
-                        Some(Out::Thought(t)) => {
-                            last_text = Some(t.clone());
-                            self.as_task(token, Request::TaskNote { text: t }).await;
-                        }
-                        Some(Out::Summary(t)) => summary = Some(t),
-                        Some(Out::Failure(t)) => failure = Some(t),
-                        None => {}
+        let lease_done = std::pin::pin!(wait_lease_done(lease));
+        let outcome = drive_agent_child(
+            child,
+            pid,
+            &mut running.waited,
+            STDOUT_DRAIN_TIMEOUT,
+            STDERR_DRAIN_TIMEOUT,
+            lease_done,
+            |line| {
+                let parsed = serde_json::from_slice::<Value>(&line).ok().and_then(|v| parse_line(backend, &v));
+                let note = match parsed {
+                    Some(Out::Thought(t)) => {
+                        last_text = Some(t.clone());
+                        Some(t)
+                    }
+                    Some(Out::Summary(t)) => {
+                        summary = Some(t);
+                        None
+                    }
+                    Some(Out::Failure(t)) => {
+                        failure = Some(t);
+                        None
+                    }
+                    None => None,
+                };
+                async move {
+                    if let Some(text) = note {
+                        self.as_task(token, Request::TaskNote { text }).await;
                     }
                 }
-                // the task ended elsewhere (stopped, interrupted) or the daemon went away: stop the agent group too
-                e = lease.next(), if !ended => {
-                    if e.is_none_or(|e| e.event == "done") {
-                        ended = true;
-                        if let Some(pid) = pid {
-                            crate::procgroup::stop(pid);
-                        }
-                    }
-                }
-            }
-        }
-        let status = child.wait().await?;
-        running.waited = true;
-        // Bound stderr drain so a grandchild holding stderr open can never hang the runner; clean up the whole group.
-        let tail = match tokio::time::timeout(STDERR_DRAIN_TIMEOUT, &mut errs).await {
-            Ok(Ok(tail)) => tail,
-            Ok(Err(_)) => Vec::new(),
-            Err(_) => {
-                errs.abort();
-                if let Some(pid) = pid {
-                    crate::procgroup::stop_and_wait(&[pid]).await;
-                }
-                Vec::new()
-            }
-        };
-        if ended {
-            if let Some(pid) = pid {
-                crate::procgroup::stop_and_wait(&[pid]).await;
-            }
+            },
+        )
+        .await?;
+        if outcome.ended {
             return Ok(());
         }
+        let status = outcome.status;
+        let tail = outcome.stderr_tail;
         let ok = status.success() && failure.is_none();
         let summary = summary.or(last_text);
         let summary = match (ok, summary, failure) {
@@ -717,6 +719,138 @@ impl Agents {
             }
         }
     }
+}
+
+#[derive(Debug)]
+struct ChildRun {
+    status: std::process::ExitStatus,
+    stderr_tail: Vec<String>,
+    ended: bool,
+}
+
+async fn wait_lease_done(lease: &mut protocol::TaskStream) {
+    while let Some(e) = lease.next().await {
+        if e.event == "done" {
+            return;
+        }
+    }
+}
+
+/// Drives a spawned agent child process in its own process group:
+/// - reads capped stdout lines concurrently with `child.wait()` and external `lease_done` notifications, so a
+///   grandchild inheriting stdout can never hang the runner once the leader exits;
+/// - drains buffered stdout and stderr lines after leader exit within bounded timeouts (unless externally stopped);
+/// - unconditionally tears down any surviving process-group members (`any_left` -> `stop_and_wait`) on all exit paths.
+async fn drive_agent_child<F, Fut, L>(
+    mut child: tokio::process::Child,
+    pid: Option<u32>,
+    waited: &mut bool,
+    stdout_drain_timeout: Duration,
+    stderr_drain_timeout: Duration,
+    mut lease_done: L,
+    mut on_stdout_line: F,
+) -> anyhow::Result<ChildRun>
+where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+    L: std::future::Future<Output = ()> + Unpin,
+{
+    let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("no stdout"))?;
+    let stderr = child.stderr.take().ok_or_else(|| anyhow::anyhow!("no stderr"))?;
+    let mut errs = tokio::spawn(async move {
+        let mut tail: Vec<String> = Vec::new();
+        // by bytes like stdout: stopping at a line that isn't UTF-8 would leave the pipe full and the agent stuck
+        let mut reader = BufReader::new(stderr);
+        while let Ok(Some(l)) = read_line_capped(&mut reader, MAX_AGENT_LINE).await {
+            tail.push(String::from_utf8_lossy(&l).trim_end_matches('\r').to_owned());
+            if tail.len() > 20 {
+                tail.remove(0);
+            }
+        }
+        tail
+    });
+
+    let mut reader = CappedLineReader::new(BufReader::new(stdout), MAX_AGENT_LINE);
+    let mut status: Option<std::process::ExitStatus> = None;
+    let mut stdout_eof = false;
+    let mut ended = false;
+
+    loop {
+        tokio::select! {
+            line = reader.next_line() => {
+                let Some(line) = line? else {
+                    stdout_eof = true;
+                    break;
+                };
+                on_stdout_line(line).await;
+            }
+            // Watch leader exit alongside stdout so a grandchild holding stdout open cannot hang the loop.
+            s = child.wait() => {
+                status = Some(s?);
+                *waited = true;
+                break;
+            }
+            // The task ended elsewhere (stopped, interrupted) or the daemon went away: stop the agent group too.
+            () = &mut lease_done, if !ended => {
+                ended = true;
+                if let Some(pid) = pid {
+                    crate::procgroup::stop(pid);
+                }
+            }
+        }
+    }
+
+    let status = match status {
+        Some(s) => s,
+        None => {
+            let s = child.wait().await?;
+            *waited = true;
+            s
+        }
+    };
+
+    // If the leader exited before stdout hit EOF (buffered trailing JSON lines, or a grandchild inheriting stdout),
+    // drain remaining stdout within a bounded deadline unless the task was already stopped externally.
+    let mut stdout_timed_out = false;
+    if !stdout_eof && !ended {
+        let deadline = tokio::time::Instant::now() + stdout_drain_timeout;
+        loop {
+            match tokio::time::timeout_at(deadline, reader.next_line()).await {
+                Ok(Ok(Some(line))) => on_stdout_line(line).await,
+                Ok(Ok(None)) | Ok(Err(_)) => break,
+                Err(_) => {
+                    stdout_timed_out = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut stderr_timed_out = false;
+    let stderr_tail = if ended {
+        errs.abort();
+        Vec::new()
+    } else {
+        // Bound stderr drain so a grandchild holding stderr open can never hang the runner.
+        match tokio::time::timeout(stderr_drain_timeout, &mut errs).await {
+            Ok(Ok(tail)) => tail,
+            Ok(Err(_)) => Vec::new(),
+            Err(_) => {
+                errs.abort();
+                stderr_timed_out = true;
+                Vec::new()
+            }
+        }
+    };
+
+    // Clean up any surviving grandchildren in the agent's process group on every exit path (normal, error, or stopped).
+    if let Some(pid) = pid
+        && (ended || stdout_timed_out || stderr_timed_out || crate::procgroup::any_left(pid))
+    {
+        crate::procgroup::stop_and_wait(&[pid]).await;
+    }
+
+    Ok(ChildRun { status, stderr_tail, ended })
 }
 
 #[derive(Debug, PartialEq)]
@@ -1167,5 +1301,133 @@ mod tests {
         assert_eq!(runtime_base_with(&lookup(&[("XDG_RUNTIME_DIR", "")]), tmp.clone()), tmp);
         assert_eq!(runtime_base_with(&lookup(&[("XDG_RUNTIME_DIR", "rel/run")]), tmp.clone()), tmp);
         assert_eq!(runtime_base_with(&lookup(&[]), tmp.clone()), tmp);
+    }
+
+    /// True if `pid` is still running (non-zombie on Linux; `kill(pid, 0) == 0` elsewhere).
+    fn pid_running(pid: libc::pid_t) -> bool {
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            let rest = stat.rsplit_once(')').map_or("", |(_, r)| r);
+            return rest.split_whitespace().next() != Some("Z");
+        }
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    async fn read_grandchild_pid(path: &Path) -> libc::pid_t {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(s) = std::fs::read_to_string(path)
+                && let Ok(p) = s.trim().parse::<libc::pid_t>()
+            {
+                return p;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "grandchild pid file not written");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_child_with_grandchild_holding_stdout_finishes_within_drain_timeout_and_cleans_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("gc.pid");
+        let mut cmd = tokio::process::Command::new("sh");
+        // Grandchild inherits stdout/stderr and sleeps 30 s; leader writes final JSON line and exits 0 immediately.
+        cmd.args([
+            "-c",
+            &format!(
+                "sleep 30 & echo $! > '{}'; printf '{{\"type\":\"result\",\"is_error\":false,\"result\":\"done\"}}\\n'",
+                pid_file.display()
+            ),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true);
+        let child = cmd.spawn().unwrap();
+        let pid = child.id();
+        let mut waited = false;
+        let mut lines = Vec::new();
+        let run = tokio::time::timeout(
+            Duration::from_secs(5),
+            drive_agent_child(
+                child,
+                pid,
+                &mut waited,
+                Duration::from_millis(150),
+                Duration::from_millis(150),
+                std::pin::pin!(std::future::pending()),
+                |line| {
+                    lines.push(String::from_utf8_lossy(&line).into_owned());
+                    async {}
+                },
+            ),
+        )
+        .await
+        .expect("must not hang waiting for grandchild holding stdout")
+        .unwrap();
+        assert!(waited);
+        assert!(run.status.success());
+        assert!(!run.ended);
+        assert!(
+            lines.iter().any(|l| l.contains("\"result\":\"done\"")),
+            "trailing stdout JSON line must be preserved: {lines:?}"
+        );
+        let gc = read_grandchild_pid(&pid_file).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while pid_running(gc) {
+            assert!(tokio::time::Instant::now() < deadline, "grandchild {gc} survived cleanup");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_child_normal_exit_cleans_detached_grandchild_in_process_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("gc.pid");
+        let mut cmd = tokio::process::Command::new("sh");
+        // Grandchild closes stdout/stderr so pipes hit EOF cleanly; leader exits 0 while grandchild stays alive in pgid.
+        cmd.args([
+            "-c",
+            &format!(
+                "sleep 30 </dev/null >/dev/null 2>&1 & echo $! > '{}'; printf '{{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\"}}\\n'",
+                pid_file.display()
+            ),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true);
+        let child = cmd.spawn().unwrap();
+        let pid = child.id();
+        let mut waited = false;
+        let mut lines = Vec::new();
+        let run = tokio::time::timeout(
+            Duration::from_secs(5),
+            drive_agent_child(
+                child,
+                pid,
+                &mut waited,
+                Duration::from_millis(150),
+                Duration::from_millis(150),
+                std::pin::pin!(std::future::pending()),
+                |line| {
+                    lines.push(String::from_utf8_lossy(&line).into_owned());
+                    async {}
+                },
+            ),
+        )
+        .await
+        .expect("normal exit must finish promptly")
+        .unwrap();
+        assert!(waited);
+        assert!(run.status.success());
+        assert!(lines.iter().any(|l| l.contains("\"result\":\"ok\"")), "{lines:?}");
+        let gc = read_grandchild_pid(&pid_file).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while pid_running(gc) {
+            assert!(tokio::time::Instant::now() < deadline, "detached grandchild {gc} survived normal exit cleanup");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }

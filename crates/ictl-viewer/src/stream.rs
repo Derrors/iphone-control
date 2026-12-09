@@ -33,8 +33,8 @@ pub(super) async fn picture(ctx: Arc<Ctx>, head: &Head, feed: Option<FeedGuard>)
         return match ictl_video::device::open(&ctx.socket, &udid, low).await {
             Err(e) => {
                 // 404 disables this codec on the page. Only a known older OS on this same phone is permanent.
-                let snapshot = tokio::time::timeout(Duration::from_secs(2), crate::daemon_snapshot(&ctx.socket)).await;
-                let unsupported = matches!(snapshot, Ok(Ok(s)) if s.device.as_ref().is_some_and(|d|
+                let snapshot = crate::daemon_snapshot_timeout(&ctx.socket, Duration::from_secs(2)).await;
+                let unsupported = matches!(snapshot, Ok(s) if s.device.as_ref().is_some_and(|d|
                     d.udid.eq_ignore_ascii_case(&udid) && (1..27).contains(&d.major_version())));
                 reply(if unsupported { 404 } else { 503 }, "text/plain; charset=utf-8", e)
             }
@@ -77,8 +77,11 @@ pub(super) async fn picture(ctx: Arc<Ctx>, head: &Head, feed: Option<FeedGuard>)
         _ if ctx.device_video_allowed && video.is_some() => {
             let Some(enc) = video else { unreachable!("checked") };
             // the screen in points, to cut the video's padding off by
-            let points =
-                crate::daemon_snapshot(&ctx.socket).await.ok().and_then(|s| s.display).map(|d| (d.width, d.height));
+            let points = crate::daemon_snapshot_timeout(&ctx.socket, Duration::from_secs(2))
+                .await
+                .ok()
+                .and_then(|s| s.display)
+                .map(|d| (d.width, d.height));
             let qp = if low { enc.qp().max(ictl_video::LOW_BANDWIDTH_QP) } else { enc.qp() };
             let socket = ctx.socket.clone();
             let target_udid = udid.clone();

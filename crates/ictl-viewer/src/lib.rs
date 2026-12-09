@@ -250,12 +250,20 @@ impl Ctx {
     }
 }
 
+/// TCP keepalive parameters matching ~60 s dead-peer detection on both Linux and macOS (30 s idle + 3 × 10 s probes).
+const KEEPALIVE_IDLE_SECS: libc::c_int = 30;
+const KEEPALIVE_INTVL_SECS: libc::c_int = 10;
+const KEEPALIVE_CNT: libc::c_int = 3;
+
 /// Enables OS-level TCP keepalive on accepted viewer sockets so silent NAT/Wi-Fi drops reap half-open connections
 /// (SSE streams, video pipes, keep-alive API sockets) without leaking [`MAX_CONNECTIONS`] permits indefinitely.
 fn enable_tcp_keepalive(stream: &tokio::net::TcpStream) {
     use std::os::fd::AsRawFd;
     let fd = stream.as_raw_fd();
     let one: libc::c_int = 1;
+    let idle: libc::c_int = KEEPALIVE_IDLE_SECS;
+    let intvl: libc::c_int = KEEPALIVE_INTVL_SECS;
+    let cnt: libc::c_int = KEEPALIVE_CNT;
     // SAFETY: `fd` is a valid TCP socket descriptor owned by `stream`; all option values are valid `c_int` pointers.
     unsafe {
         let _ = libc::setsockopt(
@@ -267,9 +275,6 @@ fn enable_tcp_keepalive(stream: &tokio::net::TcpStream) {
         );
         #[cfg(target_os = "linux")]
         {
-            let idle: libc::c_int = 30;
-            let intvl: libc::c_int = 10;
-            let cnt: libc::c_int = 3;
             let _ = libc::setsockopt(
                 fd,
                 libc::IPPROTO_TCP,
@@ -294,13 +299,26 @@ fn enable_tcp_keepalive(stream: &tokio::net::TcpStream) {
         }
         #[cfg(target_os = "macos")]
         {
-            let idle: libc::c_int = 30;
             let _ = libc::setsockopt(
                 fd,
                 libc::IPPROTO_TCP,
                 libc::TCP_KEEPALIVE,
                 (&raw const idle).cast(),
                 std::mem::size_of_val(&idle) as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPINTVL,
+                (&raw const intvl).cast(),
+                std::mem::size_of_val(&intvl) as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPCNT,
+                (&raw const cnt).cast(),
+                std::mem::size_of_val(&cnt) as libc::socklen_t,
             );
         }
     }

@@ -573,7 +573,7 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
             let tls = viewer::tls::Setting { mode: tls, cert: tls_cert, key: tls_key };
             match action {
                 Some(ViewerAction::Token { action, new }) => {
-                    let at = ViewerAt { port, lan, lan_hosts: &lan_hosts, tls: &tls, mcp };
+                    let at = ViewerAt { port, lan, lan_hosts: &lan_hosts, tls: &tls, mcp, named: named.as_deref() };
                     // the tokens are every instance's
                     viewer_token(&ictl_daemon::Config::from_env(&cli.data_dir).root, &at, action, new)
                 }

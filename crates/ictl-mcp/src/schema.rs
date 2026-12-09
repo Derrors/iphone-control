@@ -169,7 +169,7 @@ pub(crate) fn dev_tools() -> Vec<Tool> {
                 json!({
                     "process": {"type": "string", "default": "", "description": ictl_l10n::tr!("App 的显示名或 Bundle ID,或进程名(如 SpringBoard);空为全部", "app display name or bundle ID, or a process name (e.g. SpringBoard); empty for all")},
                     "grep": {"type": "string", "default": "", "description": ictl_l10n::tr!("只要内容或子系统包含这段文字的行(不分大小写)", "only lines whose message or subsystem contains this text (case-insensitive)")},
-                    "since": {"type": "number", "default": 60, "description": ictl_l10n::tr!("只看最近多少秒,最多 3600", "only the last this many seconds, at most 3600")},
+                    "since": {"type": "integer", "default": 60, "description": ictl_l10n::tr!("只看最近多少秒,最多 3600", "only the last this many seconds, at most 3600")},
                     "limit": {"type": "integer", "default": 100, "description": ictl_l10n::tr!("最多返回多少行(最新的),1 到 1000", "at most this many lines (the newest), 1 to 1000")},
                     "errors_only": {"type": "boolean", "default": false, "description": ictl_l10n::tr!("只看 Error 和 Fault 级别", "only Error and Fault levels")}
                 }),
@@ -578,4 +578,17 @@ then 在全部做完(或停下)后返回一次界面。", "Run several steps in 
             acting(ictl_l10n::tr!("批量操作", "Batch"), true, false),
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iphone_app_logs_since_schema_is_integer() {
+        let tool = dev_tools().into_iter().find(|t| t.name == "iphone_app_logs").expect("iphone_app_logs tool");
+        let props = tool.input_schema.get("properties").and_then(Value::as_object).expect("properties");
+        assert_eq!(props["since"]["type"], "integer");
+        assert_eq!(props["limit"]["type"], "integer");
+    }
 }

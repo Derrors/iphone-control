@@ -500,6 +500,9 @@ async fn write_mjpeg(
 }
 
 // A still picture may never need another write. Watch the request socket for EOF as well.
+// Under hyper (`ictl-viewer`'s `Pipe`), `AsyncRead::poll_read` unconditionally returns `Poll::Pending`,
+// so still-stream disconnect detection relies on hyper observing client FIN and dropping the response body
+// (with OS TCP keepalive reaping silent half-open drops).
 async fn client_disconnected(mut reader: impl AsyncRead + Unpin) {
     let mut buf = [0; 256];
     while matches!(reader.read(&mut buf).await, Ok(n) if n > 0) {}

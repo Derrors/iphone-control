@@ -47,7 +47,32 @@ pub(crate) fn read_line(prompt: &str) -> anyhow::Result<String> {
     Ok(String::from_utf8(bytes)?.trim().to_owned())
 }
 
-/// 不回显地读一行（用 stty 关回显，不引入额外依赖）
+/// RAII guard restoring terminal echo even if reading fails or panics.
+struct EchoGuard<F: FnMut()>(Option<F>);
+
+impl<F: FnMut()> Drop for EchoGuard<F> {
+    fn drop(&mut self) {
+        if let Some(mut restore) = self.0.take() {
+            restore();
+        }
+    }
+}
+
+fn read_secret_with<S, R>(mut set_echo: S, read: R) -> anyhow::Result<String>
+where
+    S: FnMut(&str) -> bool,
+    R: FnOnce() -> anyhow::Result<String>,
+{
+    let echo_off = set_echo("-echo");
+    let _guard = echo_off.then(|| {
+        EchoGuard(Some(move || {
+            let _ = set_echo("echo");
+        }))
+    });
+    read()
+}
+
+/// 不回显地读一行（用 stty 关回显，不引入额外依赖；RAII 守卫确保异常/panic 时也能恢复终端回显）
 pub(crate) fn read_secret(prompt: &str) -> anyhow::Result<String> {
     let stty = |arg: &str| {
         std::process::Command::new("stty")
@@ -56,14 +81,18 @@ pub(crate) fn read_secret(prompt: &str) -> anyhow::Result<String> {
                 std::fs::File::open("/dev/tty").map(std::process::Stdio::from).unwrap_or(std::process::Stdio::null()),
             )
             .status()
+            .is_ok_and(|s| s.success())
     };
-    let echo_off = stty("-echo").map(|s| s.success()).unwrap_or(false);
-    let r = read_line(prompt);
-    if echo_off {
-        let _ = stty("echo");
-        println!();
-    }
-    r
+    read_secret_with(
+        |arg| {
+            let ok = stty(arg);
+            if arg == "echo" {
+                println!();
+            }
+            ok
+        },
+        || read_line(prompt),
+    )
 }
 
 /// `login --reprovision-anisette`
@@ -229,4 +258,67 @@ pub(crate) async fn passcode(data_dir: &Path, socket: &Path, action: PasscodeAct
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn read_secret_restores_echo_on_ok_err_and_panic_and_skips_when_disable_failed() {
+        // 1. Normal return restores echo.
+        let ops = RefCell::new(Vec::new());
+        let got = read_secret_with(
+            |arg| {
+                ops.borrow_mut().push(arg.to_owned());
+                true
+            },
+            || Ok("secret".into()),
+        )
+        .unwrap();
+        assert_eq!(got, "secret");
+        assert_eq!(*ops.borrow(), ["-echo", "echo"]);
+
+        // 2. Error return restores echo.
+        let ops = RefCell::new(Vec::new());
+        assert!(
+            read_secret_with(
+                |arg| {
+                    ops.borrow_mut().push(arg.to_owned());
+                    true
+                },
+                || anyhow::bail!("eof"),
+            )
+            .is_err()
+        );
+        assert_eq!(*ops.borrow(), ["-echo", "echo"]);
+
+        // 3. Panic inside read still restores echo via RAII Drop.
+        let ops = RefCell::new(Vec::new());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = read_secret_with(
+                |arg| {
+                    ops.borrow_mut().push(arg.to_owned());
+                    true
+                },
+                || -> anyhow::Result<String> { panic!("boom") },
+            );
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(*ops.borrow(), ["-echo", "echo"]);
+
+        // 4. If disabling echo failed (no tty), guard does not run `stty echo`.
+        let ops = RefCell::new(Vec::new());
+        let got = read_secret_with(
+            |arg| {
+                ops.borrow_mut().push(arg.to_owned());
+                false
+            },
+            || Ok("plain".into()),
+        )
+        .unwrap();
+        assert_eq!(got, "plain");
+        assert_eq!(*ops.borrow(), ["-echo"]);
+    }
 }

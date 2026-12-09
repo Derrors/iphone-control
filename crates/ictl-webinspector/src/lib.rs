@@ -863,4 +863,79 @@ mod tests {
         assert!(timed.is_err(), "write should block on full 8-byte buffer and get cancelled");
         assert!(w.is_broken(), "cancelled mid-write must mark connection broken");
     }
+
+    async fn write_framed_msg(peer: &mut tokio::io::DuplexStream, selector: &str, arg: Dictionary) {
+        let mut msg = Dictionary::new();
+        msg.insert("__selector".into(), selector.into());
+        msg.insert("__argument".into(), Value::Dictionary(arg));
+        let mut body = Vec::new();
+        plist::to_writer_binary(&mut body, &Value::Dictionary(msg)).unwrap();
+        let mut framed = (body.len() as u32).to_be_bytes().to_vec();
+        framed.extend_from_slice(&body);
+        peer.write_all(&framed).await.unwrap();
+    }
+
+    /// B1-20: a normal `evaluate` round-trip disarms `EvalGuard`, sends `_rpc_forwardDidClose:`, and leaves
+    /// `dirty_sessions`, `open_sessions`, `data` empty with `!is_broken()`.
+    #[tokio::test]
+    async fn normal_evaluate_clears_session_without_marking_dirty_or_broken() {
+        let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+        let mut w = WebInspector::with_socket(Box::new(ours));
+        let page = Page {
+            app_id: "PID:1".into(),
+            id: 7,
+            kind: "WebPage".into(),
+            title: String::new(),
+            url: String::new(),
+            in_use: false,
+        };
+
+        let peer = tokio::spawn(async move {
+            let setup = read_framed_msg(&mut theirs).await;
+            assert_eq!(setup.get("__selector").and_then(Value::as_string), Some("_rpc_forwardSocketSetup:"));
+            let sender = setup
+                .get("__argument")
+                .and_then(Value::as_dictionary)
+                .and_then(|d| d.get("WIRSenderKey"))
+                .and_then(Value::as_string)
+                .unwrap()
+                .to_owned();
+
+            // Announce page target so the 1500 ms target-probe loop completes immediately.
+            let target_created = json!({
+                "method": "Target.targetCreated",
+                "params": { "targetInfo": { "targetId": "page-1", "type": "page" } }
+            });
+            let mut arg = Dictionary::new();
+            arg.insert("WIRDestinationKey".into(), sender.clone().into());
+            arg.insert("WIRMessageDataKey".into(), Value::Data(target_created.to_string().into_bytes()));
+            write_framed_msg(&mut theirs, "_rpc_applicationSentData:", arg).await;
+
+            let cmd = read_framed_msg(&mut theirs).await;
+            assert_eq!(cmd.get("__selector").and_then(Value::as_string), Some("_rpc_forwardSocketData:"));
+
+            let reply = json!({
+                "method": "Target.dispatchMessageFromTarget",
+                "params": {
+                    "targetId": "page-1",
+                    "message": json!({"id": 1, "result": {"result": {"type": "number", "value": 42}}}).to_string()
+                }
+            });
+            let mut arg = Dictionary::new();
+            arg.insert("WIRDestinationKey".into(), sender.clone().into());
+            arg.insert("WIRMessageDataKey".into(), Value::Data(reply.to_string().into_bytes()));
+            write_framed_msg(&mut theirs, "_rpc_applicationSentData:", arg).await;
+
+            let close = read_framed_msg(&mut theirs).await;
+            assert_eq!(close.get("__selector").and_then(Value::as_string), Some("_rpc_forwardDidClose:"));
+        });
+
+        let eval = w.evaluate(&page, "40 + 2", Duration::from_secs(5)).await.unwrap();
+        peer.await.unwrap();
+        assert_eq!(eval, Eval::Value(Some(json!(42))));
+        assert!(w.dirty_sessions.is_empty(), "normal evaluate must disarm EvalGuard");
+        assert!(w.open_sessions.is_empty());
+        assert!(w.data.is_empty());
+        assert!(!w.is_broken());
+    }
 }

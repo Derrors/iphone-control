@@ -4,13 +4,14 @@ use super::*;
 
 impl Daemon {
     pub(crate) async fn list_apps(&self, g: &mut Inner, include_system: bool) -> crate::error::Result<Vec<AppInfo>> {
-        if let Some(a) = g.dev.apps.get(&include_system) {
-            return Ok(a.clone());
-        }
-        let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
-        let a = device.list_apps(include_system).await?;
-        g.dev.apps.insert(include_system, a.clone());
-        Ok(a)
+        let device = g.conn.device.clone();
+        Ok(g.dev
+            .ensure_apps(include_system, async |sys| {
+                let device = device.ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+                Ok(device.list_apps(sys).await?)
+            })
+            .await?
+            .to_vec())
     }
 
     pub(crate) async fn resolve_app(&self, g: &mut Inner, app: &str) -> crate::error::Result<String> {
@@ -31,7 +32,7 @@ impl Daemon {
         })
     }
 
-    pub(super) async fn resolve_cached(&self, g: &mut Inner, app: &str) -> crate::error::Result<Option<String>> {
+    pub(crate) async fn resolve_cached(&self, g: &mut Inner, app: &str) -> crate::error::Result<Option<String>> {
         // 先只查用户 App；列系统 App 要好几秒，只在找不到时才去取
         let user = self.list_apps(g, false).await?;
         if let Some(b) = user.iter().find(|a| !a.hidden && a.name == app) {

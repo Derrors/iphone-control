@@ -198,6 +198,9 @@ pub struct HidSession {
     /// 界面现在转了多少；点击、拖动的坐标是界面上的，发出去前按它换算回竖放（调用方每次操作前设）
     pub rotation: Rotation,
     contact: Option<(u16, u16)>,
+    /// Modifier key (`KEY_LEFT_SHIFT` or `KEY_LEFT_GUI`) currently held down or potentially left down by a cancelled
+    /// or failed keyboard call; released automatically before the next keyboard call and on [`Self::close`].
+    held_modifier: Option<u64>,
     stream: Option<ScreenMediaStream>,
     /// The screen video's bitrate cap, set when it started ([`crate::media::FULL_BITRATE`])
     max_bitrate: u32,
@@ -234,6 +237,7 @@ impl HidSession {
                 screen: screen.portrait(),
                 rotation: Rotation::Portrait,
                 contact: None,
+                held_modifier: None,
                 stream: Some(stream),
                 max_bitrate,
                 touch,
@@ -427,26 +431,17 @@ impl HidSession {
     async fn command_shortcut(&mut self, key: u64, name: &str) -> Result<()> {
         limit(name.to_owned(), Duration::from_secs(10), async {
             self.wait_indigo_ready().await;
-            self.indigo.send_keyboard(KEY_LEFT_GUI, ButtonState::Down).await?;
-            let r = async {
-                self.indigo.send_keyboard(key, ButtonState::Down).await?;
-                self.indigo.send_keyboard(key, ButtonState::Up).await
-            }
-            .await;
-            // Release Cmd even when the key event failed.
-            let up = self.indigo.send_keyboard(KEY_LEFT_GUI, ButtonState::Up).await;
-            r?;
-            Ok(up?)
+            send_command_shortcut_with(&mut self.held_modifier, key, &mut self.indigo).await
         })
         .await
     }
 
     async fn send_keys(&mut self, keys: Vec<(u64, bool)>) -> Result<()> {
-        if keys.is_empty() {
+        if keys.is_empty() && self.held_modifier.is_none() {
             return Ok(());
         }
         self.wait_indigo_ready().await;
-        send_keys_with(keys, Duration::from_millis(12), &mut self.indigo).await
+        send_keys_with(&mut self.held_modifier, keys, Duration::from_millis(12), &mut self.indigo).await
     }
 
     /// 屏幕媒体流的画面（控制台用）；流已经停了时为 None
@@ -461,6 +456,10 @@ impl HidSession {
 
     /// 停止屏幕媒体流。必须调用：直接丢掉的话手机端一直挂着这个会话（见 [`crate::Tunnel`]）
     pub async fn close(mut self) -> bool {
+        if let Some(usage) = self.held_modifier.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(500), self.indigo.send_keyboard(usage, ButtonState::Up))
+                .await;
+        }
         if let Some((x, y)) = self.contact.take() {
             let _ = tokio::time::timeout(
                 Duration::from_millis(500),
@@ -496,8 +495,10 @@ impl<R: ReadWrite> KeySender for IndigoHidClient<R> {
 }
 
 /// Sends `steps` linearly interpolated touchscreen contact samples from `(x1, y1)` to `(x2, y2)`, a final contact at
-/// `(x2, y2)`, and a release, updating `contact` after every delivered sample so a mid-drag error, timeout, or
-/// cancellation still knows the exact last touched coordinate for finger-lift recovery.
+/// `(x2, y2)`, and a release, updating `contact` at every sample so a mid-drag error, timeout, or cancellation still
+/// knows the exact last touched coordinate for finger-lift recovery. On `i == 0` when no finger is down yet (`drag`),
+/// `contact` is pre-recorded before awaiting so cancelling mid-write still lets `close()` lift a finger that may have
+/// reached the phone, and cleared back to `None` if sample 0 returns an error.
 async fn send_drag_samples<S: TouchSender>(
     contact: &mut Option<(u16, u16)>,
     (x1, y1): (u16, u16),
@@ -511,8 +512,16 @@ async fn send_drag_samples<S: TouchSender>(
         let t = f64::from(i) / f64::from(steps);
         let x = (f64::from(x1) + (f64::from(x2) - f64::from(x1)) * t).round() as u16;
         let y = (f64::from(y1) + (f64::from(y2) - f64::from(y1)) * t).round() as u16;
-        sender.send_touch(TOUCHSCREEN_STATE_CONTACT, x, y).await?;
-        *contact = Some((x, y));
+        if i == 0 && contact.is_none() {
+            *contact = Some((x, y));
+            if let Err(e) = sender.send_touch(TOUCHSCREEN_STATE_CONTACT, x, y).await {
+                *contact = None;
+                return Err(e);
+            }
+        } else {
+            sender.send_touch(TOUCHSCREEN_STATE_CONTACT, x, y).await?;
+            *contact = Some((x, y));
+        }
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
@@ -524,11 +533,52 @@ async fn send_drag_samples<S: TouchSender>(
     Ok(())
 }
 
-/// Sends keyboard keystrokes, always attempting a compensating `KEY_LEFT_SHIFT` Up if a shifted key's Down or Up
-/// event fails so Shift is never left stuck down on the device.
-async fn send_keys_with<S: KeySender>(keys: Vec<(u64, bool)>, delay: Duration, sender: &mut S) -> Result<()> {
+/// Releases any modifier key (`KEY_LEFT_SHIFT` or `KEY_LEFT_GUI`) left recorded in `held_modifier` after an earlier
+/// cancelled or failed keyboard call on the same HID session.
+async fn release_held_modifier<S: KeySender>(held_modifier: &mut Option<u64>, sender: &mut S) -> Result<()> {
+    if let Some(usage) = *held_modifier {
+        sender.send_key(usage, ButtonState::Up).await?;
+        *held_modifier = None;
+    }
+    Ok(())
+}
+
+/// Sends a Command (`KEY_LEFT_GUI`) shortcut, releasing any previously held modifier first and recording
+/// `KEY_LEFT_GUI` in `held_modifier` across the Down..Up span so both mid-sequence errors and future cancellation
+/// are compensated on the next keyboard call or [`HidSession::close`].
+async fn send_command_shortcut_with<S: KeySender>(
+    held_modifier: &mut Option<u64>,
+    key: u64,
+    sender: &mut S,
+) -> Result<()> {
+    release_held_modifier(held_modifier, sender).await?;
+    *held_modifier = Some(KEY_LEFT_GUI);
+    sender.send_key(KEY_LEFT_GUI, ButtonState::Down).await?;
+    let r = async {
+        sender.send_key(key, ButtonState::Down).await?;
+        sender.send_key(key, ButtonState::Up).await
+    }
+    .await;
+    let up = sender.send_key(KEY_LEFT_GUI, ButtonState::Up).await;
+    if up.is_ok() {
+        *held_modifier = None;
+    }
+    r?;
+    up
+}
+
+/// Sends keyboard keystrokes, releasing any previously held modifier first and tracking `KEY_LEFT_SHIFT` in
+/// `held_modifier` so both mid-sequence errors and future cancellation never leave Shift stuck down on the device.
+async fn send_keys_with<S: KeySender>(
+    held_modifier: &mut Option<u64>,
+    keys: Vec<(u64, bool)>,
+    delay: Duration,
+    sender: &mut S,
+) -> Result<()> {
+    release_held_modifier(held_modifier, sender).await?;
     for (usage, shift) in keys {
         if shift {
+            *held_modifier = Some(KEY_LEFT_SHIFT);
             sender.send_key(KEY_LEFT_SHIFT, ButtonState::Down).await?;
             let r = async {
                 sender.send_key(usage, ButtonState::Down).await?;
@@ -536,6 +586,9 @@ async fn send_keys_with<S: KeySender>(keys: Vec<(u64, bool)>, delay: Duration, s
             }
             .await;
             let up = sender.send_key(KEY_LEFT_SHIFT, ButtonState::Up).await;
+            if up.is_ok() {
+                *held_modifier = None;
+            }
             r?;
             up?;
         } else {
@@ -774,14 +827,42 @@ mod tests {
             assert_eq!(sent, 1);
         }
         assert_eq!(contact, Some((100, 200)), "cancelled drag must preserve down finger for close() recovery");
+
+        // 5. Cancellation while sample 0 itself is mid-await still preserves the start contact for `close()`,
+        //    whereas an immediate error on sample 0 leaves `contact` as `None`.
+        struct PendingTouch;
+        impl TouchSender for PendingTouch {
+            async fn send_touch(&mut self, _state: u8, _x: u16, _y: u16) -> Result<()> {
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+        }
+        let mut contact = None;
+        {
+            let mut sender = PendingTouch;
+            let fut = send_drag_samples(&mut contact, (100, 200), (500, 600), 4, Duration::ZERO, &mut sender);
+            assert!(tokio::time::timeout(Duration::from_millis(20), fut).await.is_err());
+        }
+        assert_eq!(contact, Some((100, 200)), "mid-write cancellation on sample 0 must record start contact");
+
+        let mut contact = None;
+        let mut err_sender = FnTouch(|_s, _x, _y| Err(DeviceError::Idevice("sample 0 failed".into())));
+        assert!(
+            send_drag_samples(&mut contact, (100, 200), (500, 600), 4, Duration::ZERO, &mut err_sender).await.is_err()
+        );
+        assert_eq!(contact, None, "synchronous error on sample 0 must clear pre-recorded contact");
     }
 
-    /// B1-18: `send_keys_with` sends a compensating `KEY_LEFT_SHIFT` Up whenever a shifted key fails on Down or Up.
+    /// B1-18: `send_keys_with` and `send_command_shortcut_with` send a compensating modifier Up whenever a shifted or
+    /// Command-modified key fails on Down/Up, AND recover via `held_modifier` when a future is dropped/cancelled
+    /// between modifier Down and modifier Up.
     #[tokio::test]
     async fn send_keys_releases_shift_when_shifted_key_fails_mid_sequence() {
         const KEY_A: u64 = 0x04;
+        const KEY_B: u64 = 0x05;
 
-        // Case 1: failure on shifted key Down -> must still send KEY_LEFT_SHIFT Up and return the key error.
+        // Case 1: failure on shifted key Down -> must still send KEY_LEFT_SHIFT Up and clear held_modifier.
+        let mut held = None;
         let mut events = Vec::new();
         let mut sender = FnKey(|usage, state| {
             events.push((usage, state));
@@ -790,8 +871,9 @@ mod tests {
             }
             Ok(())
         });
-        let err = send_keys_with(vec![(KEY_A, true)], Duration::ZERO, &mut sender).await.unwrap_err();
+        let err = send_keys_with(&mut held, vec![(KEY_A, true)], Duration::ZERO, &mut sender).await.unwrap_err();
         assert!(err.to_string().contains("key down failed"));
+        assert_eq!(held, None, "successful compensating Shift Up clears held_modifier");
         assert!(
             matches!(
                 events.as_slice(),
@@ -800,7 +882,8 @@ mod tests {
             "unexpected event sequence: {events:?}"
         );
 
-        // Case 2: failure on shifted key Up -> must still send KEY_LEFT_SHIFT Up and return the key error.
+        // Case 2: failure on shifted key Up -> must still send KEY_LEFT_SHIFT Up and clear held_modifier.
+        let mut held = None;
         let mut events = Vec::new();
         let mut sender = FnKey(|usage, state| {
             events.push((usage, state));
@@ -809,8 +892,9 @@ mod tests {
             }
             Ok(())
         });
-        let err = send_keys_with(vec![(KEY_A, true)], Duration::ZERO, &mut sender).await.unwrap_err();
+        let err = send_keys_with(&mut held, vec![(KEY_A, true)], Duration::ZERO, &mut sender).await.unwrap_err();
         assert!(err.to_string().contains("key up failed"));
+        assert_eq!(held, None);
         assert!(
             matches!(
                 events.as_slice(),
@@ -822,6 +906,69 @@ mod tests {
                 ]
             ),
             "unexpected event sequence: {events:?}"
+        );
+
+        // Case 3: future cancelled while awaiting `KEY_A Down` after `KEY_LEFT_SHIFT Down` -> `held_modifier` stays
+        // `Some(KEY_LEFT_SHIFT)` and the next `send_keys_with` emits `KEY_LEFT_SHIFT Up` BEFORE typing `KEY_B`.
+        struct PendOn {
+            target_usage: u64,
+            events: Vec<(u64, ButtonState)>,
+        }
+        impl KeySender for PendOn {
+            async fn send_key(&mut self, usage: u64, state: ButtonState) -> Result<()> {
+                self.events.push((usage, state));
+                if usage == self.target_usage && matches!(state, ButtonState::Down) {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        }
+        let mut held = None;
+        let mut pend = PendOn { target_usage: KEY_A, events: Vec::new() };
+        {
+            let fut = send_keys_with(&mut held, vec![(KEY_A, true)], Duration::ZERO, &mut pend);
+            assert!(tokio::time::timeout(Duration::from_millis(20), fut).await.is_err());
+        }
+        assert_eq!(held, Some(KEY_LEFT_SHIFT), "cancelled shifted key must leave KEY_LEFT_SHIFT in held_modifier");
+        assert!(matches!(pend.events.as_slice(), [(KEY_LEFT_SHIFT, ButtonState::Down), (KEY_A, ButtonState::Down)]));
+
+        let mut follow = Vec::new();
+        let mut next_sender = FnKey(|usage, state| {
+            follow.push((usage, state));
+            Ok(())
+        });
+        send_keys_with(&mut held, vec![(KEY_B, false)], Duration::ZERO, &mut next_sender).await.unwrap();
+        assert_eq!(held, None);
+        assert!(
+            matches!(
+                follow.as_slice(),
+                [(KEY_LEFT_SHIFT, ButtonState::Up), (KEY_B, ButtonState::Down), (KEY_B, ButtonState::Up)]
+            ),
+            "next send_keys must release leftover Shift first: {follow:?}"
+        );
+
+        // Case 4: future cancelled during `command_shortcut` after `KEY_LEFT_GUI Down` -> next call releases Cmd first.
+        let mut held = None;
+        let mut pend_cmd = PendOn { target_usage: KEY_V, events: Vec::new() };
+        {
+            let fut = send_command_shortcut_with(&mut held, KEY_V, &mut pend_cmd);
+            assert!(tokio::time::timeout(Duration::from_millis(20), fut).await.is_err());
+        }
+        assert_eq!(held, Some(KEY_LEFT_GUI), "cancelled command shortcut must leave KEY_LEFT_GUI in held_modifier");
+
+        let mut follow_cmd = Vec::new();
+        let mut next_sender = FnKey(|usage, state| {
+            follow_cmd.push((usage, state));
+            Ok(())
+        });
+        send_keys_with(&mut held, vec![(KEY_B, false)], Duration::ZERO, &mut next_sender).await.unwrap();
+        assert_eq!(held, None);
+        assert!(
+            matches!(
+                follow_cmd.as_slice(),
+                [(KEY_LEFT_GUI, ButtonState::Up), (KEY_B, ButtonState::Down), (KEY_B, ButtonState::Up)]
+            ),
+            "next send_keys must release leftover Cmd first: {follow_cmd:?}"
         );
     }
 }

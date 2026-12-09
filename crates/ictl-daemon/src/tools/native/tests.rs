@@ -50,28 +50,29 @@ fn an_unreadable_field_is_done_once_the_prompt_was_answered() {
 #[test]
 fn a_stuck_tunnel_is_dropped_not_the_accessibility_daemon() {
     use ictl_device::DeviceError;
-    assert!(tunnel_timed_out::<()>(&Err(DeviceError::Timeout("connect".into()))));
-    assert!(tunnel_timed_out::<()>(&Err(DeviceError::TunnelClosed("adapter closed".into()))));
-    assert!(tunnel_timed_out::<()>(&Err(DeviceError::Io(std::io::Error::new(
-        std::io::ErrorKind::NetworkUnreachable,
-        "adapter closed",
-    )))));
-    assert!(tunnel_timed_out::<()>(&Err(DeviceError::Io(std::io::Error::new(
-        std::io::ErrorKind::BrokenPipe,
-        "channel closed",
-    )))));
-    assert!(!tunnel_timed_out::<()>(&Err(DeviceError::Io(std::io::Error::new(
-        std::io::ErrorKind::ConnectionReset,
-        "peer reset",
-    )))));
-    assert!(!tunnel_timed_out::<()>(&Err(DeviceError::Io(std::io::Error::new(
-        std::io::ErrorKind::BrokenPipe,
-        "stream closed",
-    )))));
-    assert!(!tunnel_timed_out::<()>(&Err(DeviceError::AxUnanswered("request".into()))));
-    assert!(!tunnel_timed_out::<()>(&Err(DeviceError::AxEmpty("no screen elements read".into()))));
-    assert!(!tunnel_timed_out::<()>(&Err(DeviceError::InvalidInput("x".into()))));
-    assert!(!tunnel_timed_out(&Ok(())));
+    assert!(tunnel_needs_rebuild::<()>(&Err(DeviceError::Timeout("connect".into())), true));
+    assert!(!tunnel_needs_rebuild::<()>(&Err(DeviceError::Timeout("connect".into())), false));
+    assert!(tunnel_needs_rebuild::<()>(&Err(DeviceError::TunnelClosed("adapter closed".into())), false));
+    assert!(tunnel_needs_rebuild::<()>(
+        &Err(DeviceError::Io(std::io::Error::new(std::io::ErrorKind::NetworkUnreachable, "adapter closed"))),
+        true
+    ));
+    assert!(tunnel_needs_rebuild::<()>(
+        &Err(DeviceError::Io(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "channel closed"))),
+        true
+    ));
+    assert!(!tunnel_needs_rebuild::<()>(
+        &Err(DeviceError::Io(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "peer reset"))),
+        true
+    ));
+    assert!(!tunnel_needs_rebuild::<()>(
+        &Err(DeviceError::Io(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stream closed"))),
+        true
+    ));
+    assert!(!tunnel_needs_rebuild::<()>(&Err(DeviceError::AxUnanswered("request".into())), true));
+    assert!(!tunnel_needs_rebuild::<()>(&Err(DeviceError::AxEmpty("no screen elements read".into())), true));
+    assert!(!tunnel_needs_rebuild::<()>(&Err(DeviceError::InvalidInput("x".into())), true));
+    assert!(!tunnel_needs_rebuild(&Ok(()), true));
 }
 
 #[test]
@@ -1848,11 +1849,12 @@ async fn run_tunnel_retry_rebuilds_once_on_tunnel_closed_and_gates_timeout_retry
 }
 
 /// B1-16: `resolve_bundle_for_exe` matches hidden system services (`com.apple.PDUIApp`) on the first hit without
-/// clearing caches, negative-caches unlisted processes (`CoreAuthUI`) while rate-limiting `dev.apps.clear()`, and
-/// still picks up newly installed apps both immediately after `dev.invalidate_apps()` and once the 30 s TTL/cooldown
-/// expires without invalidation.
+/// clearing caches, throttles cache refreshes for unlisted processes (`CoreAuthUI`) via `AppsRefreshCooldown`, and
+/// picks up newly installed apps immediately after `dev.invalidate_apps()` or within at most
+/// `AppsRefreshCooldown::REFRESH_COOLDOWN` (30 s) without invalidation.
 #[tokio::test]
 async fn resolve_bundle_for_exe_matches_hidden_pduiapp_and_throttles_unlisted_coreauthui() {
+    use crate::core::AppsRefreshCooldown;
     use ictl_device::AppInfo;
 
     let app = |name: &str, bid: &str, exe: &str, path: &str, hidden: bool| AppInfo {
@@ -1872,8 +1874,8 @@ async fn resolve_bundle_for_exe_matches_hidden_pduiapp_and_throttles_unlisted_co
     ];
 
     let mut dev = crate::core::PerDevice::default();
-    dev.apps.insert(false, user_server.clone());
-    dev.apps.insert(true, system_server.clone());
+    dev.insert_apps(false, user_server.clone());
+    dev.insert_apps(true, system_server.clone());
 
     let t0 = Instant::now();
     let mut fetches = 0usize;
@@ -1890,7 +1892,7 @@ async fn resolve_bundle_for_exe_matches_hidden_pduiapp_and_throttles_unlisted_co
     assert_eq!(dev.bundles.get(101).map(String::as_str), Some("com.apple.PDUIApp"));
 
     // 2. Unlisted system UI process (CoreAuthUI) refreshes the populated cache at most ONCE (User + System = 2 fetches),
-    //    then negative-caches (pid, exe) so repeated polls make 0 fetches and leave `dev.apps` intact.
+    //    then `REFRESH_COOLDOWN` blocks further fetches across repeated polls while keeping cached apps intact.
     let core_auth = "/System/Library/Frameworks/LocalAuthentication.framework/Support/coreauthd.app/CoreAuthUI";
     assert!(
         resolve_bundle_for_exe(&mut dev, 202, core_auth, t0, async |sys| {
@@ -1901,7 +1903,7 @@ async fn resolve_bundle_for_exe_matches_hidden_pduiapp_and_throttles_unlisted_co
         .is_err()
     );
     assert_eq!(fetches, 2, "first miss against cached lists refreshes User + System once");
-    assert_eq!(dev.apps.len(), 2, "refreshed app cache must stay populated");
+    assert_eq!(dev.cached_app_buckets(), 2, "refreshed app cache must stay populated");
 
     for dt in [1, 5, 29] {
         assert!(
@@ -1913,9 +1915,9 @@ async fn resolve_bundle_for_exe_matches_hidden_pduiapp_and_throttles_unlisted_co
             .is_err()
         );
     }
-    assert_eq!(fetches, 2, "negative cache must absorb repeated polls for the same unlisted process");
+    assert_eq!(fetches, 2, "refresh cooldown must block repeated fetches during REFRESH_COOLDOWN");
 
-    // 3. A DIFFERENT unlisted process within the 30 s cooldown must NOT clear `dev.apps` or hit installation_proxy.
+    // 3. A DIFFERENT unlisted process within `REFRESH_COOLDOWN` must NOT clear cached apps or hit installation_proxy.
     assert!(
         resolve_bundle_for_exe(
             &mut dev,
@@ -1930,8 +1932,8 @@ async fn resolve_bundle_for_exe_matches_hidden_pduiapp_and_throttles_unlisted_co
         .await
         .is_err()
     );
-    assert_eq!(fetches, 2, "refresh cooldown must block repeated apps.clear() storms across processes");
-    assert_eq!(dev.apps.len(), 2);
+    assert_eq!(fetches, 2, "refresh cooldown must block repeated refresh storms across processes");
+    assert_eq!(dev.cached_app_buckets(), 2);
 
     // 4. App installed via `iphone_install_app` calls `dev.invalidate_apps()` -> recognized immediately, ignoring cooldown.
     user_server.push(app(
@@ -1957,8 +1959,8 @@ async fn resolve_bundle_for_exe_matches_hidden_pduiapp_and_throttles_unlisted_co
     assert_eq!(fresh, "com.example.fresh");
     assert_eq!(fetches, 4, "invalidate_apps triggers one cold fetch (User + System)");
 
-    // 5. App installed externally (without `invalidate_apps`) while refresh cooldown is active is still picked up
-    //    once the 30 s TTL and cooldown expire.
+    // 5. App installed externally (without `invalidate_apps`) while refresh cooldown is active is picked up
+    //    within at most `REFRESH_COOLDOWN` (30 s, never compounded by a second negative-cache TTL).
     let t1 = t0 + Duration::from_secs(10);
     // Trip the refresh cooldown at t1 via CoreAuthUI while cache is populated.
     assert!(
@@ -1971,7 +1973,7 @@ async fn resolve_bundle_for_exe_matches_hidden_pduiapp_and_throttles_unlisted_co
     );
     assert_eq!(fetches, 6);
 
-    // External install happens at t1 + 5 s (not in cached `dev.apps` yet; cooldown blocks immediate clear).
+    // External install happens at t1 + 5 s (not in cached apps yet; cooldown blocks immediate refresh).
     user_server.push(app(
         "External",
         "com.example.external",
@@ -1988,20 +1990,20 @@ async fn resolve_bundle_for_exe_matches_hidden_pduiapp_and_throttles_unlisted_co
         .await
         .is_err()
     );
-    assert_eq!(fetches, 6, "cooldown blocks clearing before 30 s");
+    assert_eq!(fetches, 6, "cooldown blocks clearing before REFRESH_COOLDOWN");
 
-    // After 30 s past the negative entry (t1 + 35 s >= t1 + REFRESH_COOLDOWN and >= t1+5s + NEGATIVE_TTL),
-    // both negative cache and refresh cooldown have expired -> refreshes once and resolves the external app.
-    let ext = resolve_bundle_for_exe(&mut dev, 400, ext_exe, t1 + Duration::from_secs(35), async |sys| {
+    // At exactly `t1 + REFRESH_COOLDOWN` (30 s after cooldown started, only 25 s after the miss at t1 + 5 s),
+    // the cooldown has expired and the external app MUST resolve immediately on this poll.
+    let ext = resolve_bundle_for_exe(&mut dev, 400, ext_exe, t1 + AppsRefreshCooldown::REFRESH_COOLDOWN, async |sys| {
         fetches += 1;
         Ok(if sys { system_server.clone() } else { user_server.clone() })
     })
     .await
-    .expect("externally installed app must resolve once TTL and refresh cooldown expire");
+    .expect("externally installed app must resolve within at most REFRESH_COOLDOWN");
     assert_eq!(ext, "com.example.external");
-    assert_eq!(fetches, 8, "expired TTL + cooldown refreshes User + System once and finds external app");
+    assert_eq!(fetches, 8, "expired cooldown refreshes User + System once and finds external app");
 
-    // 6. Cold-start miss (empty `dev.apps`) must NOT double-fetch User + System in the same call.
+    // 6. Cold-start miss (empty app cache) must NOT double-fetch User + System in the same call.
     let mut cold = crate::core::PerDevice::default();
     let mut cold_fetches = 0usize;
     assert!(

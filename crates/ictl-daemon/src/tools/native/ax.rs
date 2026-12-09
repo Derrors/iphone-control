@@ -971,9 +971,10 @@ pub(super) fn next_sparse_pid(
     current.filter(|(at, p)| *p == app_pid && now.saturating_duration_since(*at) < crate::core::PidCache::<()>::FOR)
 }
 
-/// Matches foreground process `(pid, exe)` against `dev`'s cached installed-app lists (including hidden system
-/// services such as `PDUIApp`), with a short-TTL negative cache and bounded `dev.apps.clear()` cooldown for processes
-/// absent from `installation_proxy` (such as `CoreAuthUI`).
+/// Matches foreground process `(pid, exe)` against `dev`'s cached installed-app lists (borrowing in-place without
+/// cloning, and including hidden system services such as `PDUIApp`), with a bounded refresh cooldown
+/// ([`crate::core::AppsRefreshCooldown::REFRESH_COOLDOWN`]) for processes absent from `installation_proxy`
+/// (such as `CoreAuthUI`).
 pub(super) async fn resolve_bundle_for_exe<F>(
     dev: &mut crate::core::PerDevice,
     pid: i64,
@@ -984,59 +985,31 @@ pub(super) async fn resolve_bundle_for_exe<F>(
 where
     F: AsyncFnMut(bool) -> crate::error::Result<Vec<ictl_device::AppInfo>>,
 {
-    let unknown = || {
-        crate::error::Error::from(ictl_l10n::trf!(
-            "看不出进程 {pid}（{exe}）是哪个 App",
-            "Can't tell which app process {pid} ({exe}) is"
-        ))
-    };
-    if dev.unknown_bundles.is_negative(pid, exe, now) {
-        return Err(unknown());
-    }
     let mut refreshed = false;
     loop {
-        let had_cached = dev.apps.contains_key(&false) || dev.apps.contains_key(&true);
+        let had_cached = dev.has_cached_apps();
         // the user's apps first: a system app never shares their paths, but this keeps the order of resolve
-        let mut apps = match dev.apps.get(&false) {
-            Some(a) => a.clone(),
-            None => {
-                let a = fetch_apps(false).await?;
-                dev.apps.insert(false, a.clone());
-                a
-            }
-        };
-        let system = match dev.apps.get(&true) {
-            Some(a) => a.clone(),
-            None => {
-                let a = fetch_apps(true).await?;
-                dev.apps.insert(true, a.clone());
-                a
-            }
-        };
-        apps.extend(system);
-        if let Some(b) = apps::bundle_of_process(exe, &apps) {
+        dev.ensure_apps(false, &mut fetch_apps).await?;
+        dev.ensure_apps(true, &mut fetch_apps).await?;
+        let user = dev.cached_apps(false).unwrap_or(&[]);
+        let system = dev.cached_apps(true).unwrap_or(&[]);
+        if let Some(b) = apps::bundle_of_process(exe, user.iter().chain(system.iter())) {
             dev.bundles.insert(pid, b.clone());
             return Ok(b);
         }
         // Installed since the cached list was read: clear at most once per `REFRESH_COOLDOWN` when at least one
-        // cached list was used, so unlisted system UI helpers (e.g. CoreAuthUI) cannot cause repeated full fetches.
-        if had_cached && !refreshed && dev.unknown_bundles.try_start_refresh(now) {
+        // cached list was used, so unlisted system UI helpers (e.g. CoreAuthUI) cannot cause repeated full fetches
+        // while externally installed apps are picked up within at most `REFRESH_COOLDOWN`.
+        if had_cached && !refreshed && dev.try_refresh_apps(now) {
             refreshed = true;
-            dev.apps.clear();
             continue;
         }
-        dev.unknown_bundles.record_negative(pid, exe.to_owned(), now);
-        return Err(unknown());
+        return Err(ictl_l10n::trf!(
+            "看不出进程 {pid}（{exe}）是哪个 App",
+            "Can't tell which app process {pid} ({exe}) is"
+        )
+        .into());
     }
-}
-
-/// A read that timed out or hit a closed userspace tunnel: the tunnel is stuck or dead, and keeping it would fail
-/// every read after it. It is dropped (and the read tried once more on a new one). Not
-/// [`ictl_device::DeviceError::AxUnanswered`] or [`ictl_device::DeviceError::AxEmpty`]: that is the accessibility
-/// daemon, restarted instead.
-#[cfg(test)]
-pub(super) fn tunnel_timed_out<T>(r: &ictl_device::Result<T>) -> bool {
-    super::tunnel_needs_rebuild(r, true)
 }
 
 /// A rotation recorded `age` ago, if it can still be used: it is recent, and it agrees with the live app frame

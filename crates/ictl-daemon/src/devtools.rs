@@ -154,10 +154,9 @@ impl Daemon {
     async fn process_name(&self, g: &mut Inner, process: &str) -> String {
         for system in [false, true] {
             if let Ok(apps) = self.list_apps(g, system).await
-                && let Some(a) = apps.iter().find(|a| a.bundle_id == process || (!a.hidden && a.name == process))
-                && !a.executable.is_empty()
+                && let Some(exe) = executable_for_process(process, &apps)
             {
-                return a.executable.clone();
+                return exe;
             }
         }
         process.to_owned()
@@ -355,6 +354,16 @@ fn uninstall_target(app: &str, apps: &[AppInfo]) -> Result<String, String> {
     }
 }
 
+/// Resolves a log-filter `process` (bundle ID or visible display name) to its executable name.
+/// Hidden system services (`SBAppTags: ["hidden"]`, e.g. `com.apple.CarPlaySettings` sorted ahead of
+/// `com.apple.Preferences`) are skipped on display-name matching while still reachable by explicit bundle ID.
+fn executable_for_process(process: &str, apps: &[AppInfo]) -> Option<String> {
+    apps.iter()
+        .find(|a| a.bundle_id == process || (!a.hidden && a.name == process))
+        .filter(|a| !a.executable.is_empty())
+        .map(|a| a.executable.clone())
+}
+
 /// The WDA runner this daemon signed, or any other WebDriverAgent build
 fn is_wda_runner(bid: &str, signed: Option<&str>) -> bool {
     signed.is_some_and(|s| s.eq_ignore_ascii_case(bid)) || bid.to_ascii_lowercase().contains("webdriveragentrunner")
@@ -496,6 +505,33 @@ mod tests {
             !hidden_err.contains("com.apple.PDUIApp"),
             "hidden system app must not match display name: {hidden_err}"
         );
+    }
+
+    #[test]
+    fn process_name_skips_hidden_system_service_sharing_display_name() {
+        // System apps are sorted by `(name, bundle_id)`, so hidden `com.apple.CarPlaySettings` precedes
+        // visible `com.apple.Preferences` when both share the display name "设置" / "Settings".
+        let apps = [
+            AppInfo {
+                name: "设置".into(),
+                bundle_id: "com.apple.CarPlaySettings".into(),
+                executable: "CarPlaySettings".into(),
+                path: "/Applications/CarPlaySettings.app".into(),
+                schemes: Vec::new(),
+                hidden: true,
+            },
+            AppInfo {
+                name: "设置".into(),
+                bundle_id: "com.apple.Preferences".into(),
+                executable: "Preferences".into(),
+                path: "/Applications/Preferences.app".into(),
+                schemes: Vec::new(),
+                hidden: false,
+            },
+        ];
+        assert_eq!(executable_for_process("设置", &apps).as_deref(), Some("Preferences"));
+        assert_eq!(executable_for_process("com.apple.CarPlaySettings", &apps).as_deref(), Some("CarPlaySettings"));
+        assert_eq!(executable_for_process("com.apple.Preferences", &apps).as_deref(), Some("Preferences"));
     }
 
     #[test]

@@ -342,11 +342,13 @@ struct Target {
     trying: Option<SocketAddr>,
     /// Where it was last held: tried after the advertised addresses
     reached: Option<SocketAddr>,
+    /// When the current/last probe round started (used to enforce a [`RETRY_MIN`] floor on advert-driven retries)
+    last_round_start: Option<Instant>,
     retry_at: Option<Instant>,
     /// Rounds failed in a row (reset once a real Marco/Polo exchange succeeds)
     failures: u32,
     /// A fresh matching mDNS advertisement arrived while a probe round was in flight; when that round finishes
-    /// failing, skip backoff and retry immediately with the new candidate addresses.
+    /// failing, retry without adding another backoff step (subject to a [`RETRY_MIN`] floor from `last_round_start`).
     fresh_advert_pending: bool,
     last_reason: Option<LostReason>,
 }
@@ -363,6 +365,7 @@ impl Target {
             task: None,
             trying: None,
             reached: None,
+            last_round_start: None,
             retry_at: None,
             failures: 0,
             fresh_advert_pending: false,
@@ -710,6 +713,7 @@ fn try_attach(shared: &Arc<Shared>, k: &str) {
     let udid = t.udid.clone();
     t.last_id = Some(round_id);
     t.trying = Some(primary);
+    t.last_round_start = Some(Instant::now());
     t.fresh_advert_pending = false;
     let task = tokio::spawn(keep_alive_race(shared.clone(), udid, round_id, cands, pairing));
     t.task = Some(task.abort_handle());
@@ -884,9 +888,8 @@ async fn keep_alive_race(
 impl Shared {
     /// Reacts to a new or changed mDNS advertisement: idle matching targets wake immediately without waiting out
     /// backoff; targets currently running a probe round are NOT aborted, but record `fresh_advert_pending` so
-    /// [`Self::failed_round`] clears `retry_at` and retries immediately once the in-flight round finishes.
-    /// Backoff's `failures` counter is intentionally preserved until a real Marco/Polo exchange succeeds ([`Self::attached`])
-    /// so flapping adverts from an unreachable phone cannot prevent backoff from growing on subsequent failures.
+    /// [`Self::failed_round`] retries without adding a backoff step (keeping `failures` unchanged until a real
+    /// Marco/Polo exchange succeeds in [`Self::attached`], and clamping to a [`RETRY_MIN`] floor from round start).
     fn note_new_advert(&self, advert: &Advert) {
         let mut woken = false;
         for t in self.lock_targets().values_mut() {
@@ -959,7 +962,10 @@ impl Shared {
             }
             t.last_reason = best;
             if std::mem::take(&mut t.fresh_advert_pending) {
-                t.retry_at = None;
+                // Keep `failures` unchanged (do not add a backoff step), while enforcing a `RETRY_MIN` floor from
+                // the previous round's start so forged or rapidly flapping broadcasts cannot spin tight retries.
+                let now = Instant::now();
+                t.retry_at = t.last_round_start.map(|s| s + RETRY_MIN).filter(|&at| at > now);
             } else {
                 t.back_off();
             }
@@ -1342,7 +1348,8 @@ mod tests {
     }
 
     /// B1-17: a matching mDNS broadcast arriving while a probe round is in flight does not abort the running probe,
-    /// but causes `failed_round` to clear backoff (`retry_at = None`, `failures = 0`) for an immediate re-probe.
+    /// and causes `failed_round` to preserve `failures` without adding a backoff step — retrying immediately when the
+    /// round has already run for at least `RETRY_MIN`, or clamping to `last_round_start + RETRY_MIN` for fast failures.
     #[tokio::test]
     async fn failed_round_retries_immediately_without_backoff_when_new_advert_arrived_mid_probe() {
         const UDID: &str = "00008130-BBBB";
@@ -1355,6 +1362,7 @@ mod tests {
             let t = targets.get_mut(UDID).unwrap();
             t.pairing = Some(test_pairing("HOST-A", "aa:bb:cc:dd:ee:ff"));
             t.last_id = Some(FIRST_ID);
+            t.last_round_start = Instant::now().checked_sub(RETRY_MIN + Duration::from_millis(100));
             t.failures = 3;
             t.task = Some(probe_handle);
         }
@@ -1370,8 +1378,7 @@ mod tests {
         }
         assert!(!probe.is_finished(), "running probe task stays alive until it completes");
 
-        // When the in-flight probe fails, retry_at is cleared so the manager retries immediately with the new advert,
-        // without adding a backoff penalty or losing prior failure history before Marco/Polo succeeds.
+        // When the in-flight probe fails after >= RETRY_MIN, retry_at is None (immediate retry) and failures stays 3.
         shared.failed_round(
             UDID,
             FIRST_ID,
@@ -1380,9 +1387,38 @@ mod tests {
         {
             let targets = shared.lock_targets();
             let t = targets.get(UDID).unwrap();
-            assert_eq!(t.failures, 3, "fresh advert must not add backoff failure or reset before real attach");
-            assert!(t.retry_at.is_none(), "fresh advert must schedule immediate retry (retry_at = None)");
+            assert_eq!(t.failures, 3, "fresh advert preserves failures without adding a backoff step");
+            assert!(t.retry_at.is_none(), "round past RETRY_MIN must retry immediately (retry_at = None)");
             assert!(!t.fresh_advert_pending, "pending flag must be consumed");
+        }
+
+        // Fast-failing round (< RETRY_MIN since last_round_start) with a fresh advert still respects the RETRY_MIN floor
+        // (never spins tight, and still avoids incrementing failures or jumping to full exponential backoff).
+        let probe_fast = tokio::spawn(std::future::pending::<()>());
+        let fast_start = Instant::now();
+        {
+            let mut targets = shared.lock_targets();
+            let t = targets.get_mut(UDID).unwrap();
+            t.last_id = Some(FIRST_ID + 1);
+            t.last_round_start = Some(fast_start);
+            t.task = Some(probe_fast.abort_handle());
+        }
+        shared.note_new_advert(&matching);
+        shared.failed_round(
+            UDID,
+            FIRST_ID + 1,
+            vec![("192.168.10.31:0".parse().unwrap(), LostReason::AttachFailed("fast fail".into()))],
+        );
+        {
+            let targets = shared.lock_targets();
+            let t = targets.get(UDID).unwrap();
+            assert_eq!(t.failures, 3, "advert-driven retry preserves failures without incrementing");
+            assert_eq!(
+                t.retry_at,
+                Some(fast_start + RETRY_MIN),
+                "fast failure with fresh advert must clamp to last_round_start + RETRY_MIN"
+            );
+            assert!(!t.fresh_advert_pending);
         }
 
         // Subsequent failure WITHOUT a new broadcast falls back to normal exponential backoff.
@@ -1390,12 +1426,12 @@ mod tests {
         {
             let mut targets = shared.lock_targets();
             let t = targets.get_mut(UDID).unwrap();
-            t.last_id = Some(FIRST_ID + 1);
+            t.last_id = Some(FIRST_ID + 2);
             t.task = Some(probe2.abort_handle());
         }
         shared.failed_round(
             UDID,
-            FIRST_ID + 1,
+            FIRST_ID + 2,
             vec![("192.168.10.32:0".parse().unwrap(), LostReason::AttachFailed("offline".into()))],
         );
         {
@@ -1405,6 +1441,7 @@ mod tests {
             assert!(t.retry_at.is_some(), "normal failure without fresh advert must back off");
         }
         probe.abort();
+        probe_fast.abort();
         probe2.abort();
     }
 }

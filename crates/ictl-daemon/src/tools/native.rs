@@ -212,6 +212,11 @@ impl Daemon {
 
     /// Launches an app in front via CoreDevice AppService, rebuilding the tunnel once if the userspace tunnel had died
     /// (and dropping a timed-out tunnel without blindly replaying the launch).
+    ///
+    /// Trade-off when `url` is `Some`: `TunnelClosed` retries once even for URL opens. In practice a dead `jktcp`
+    /// adapter fails on write/connect before any bytes leave the host (e.g. first launch after Wi-Fi sleep); a
+    /// mid-RPC tunnel tear-down could theoretically deliver the URL twice, which is acceptable compared to failing the
+    /// wake-up launch, while `Timeout` drops the tunnel without retrying.
     pub(super) async fn tunnel_launch_foreground(
         &self,
         g: &mut Inner,

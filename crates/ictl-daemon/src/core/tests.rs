@@ -582,7 +582,7 @@ async fn background_list_apps_yields_immediately_to_foreground_query() {
         ));
         g.conn.state = DeviceState::Ready;
         // Pre-populate the system-apps cache so a foreground cached query completes instantly once it gets the lock.
-        g.dev.apps.insert(
+        g.dev.insert_apps(
             true,
             vec![ictl_device::AppInfo {
                 name: "Settings".into(),
@@ -680,7 +680,7 @@ async fn background_list_elements_yields_immediately_to_foreground_query() {
             product_version: "27.0".into(),
         });
         g.conn.state = DeviceState::Ready;
-        g.dev.apps.insert(
+        g.dev.insert_apps(
             true,
             vec![ictl_device::AppInfo {
                 name: "Settings".into(),
@@ -2115,7 +2115,7 @@ async fn brief_wifi_dropout_preserves_same_lease_for_app_cache_invalidation_whil
     };
     d.took(&mut g, lease);
     g.conn.device = Some(Device::from_endpoint(&wifi));
-    g.dev.apps.insert(
+    g.dev.insert_apps(
         false,
         vec![AppInfo {
             bundle_id: "com.example.old".into(),
@@ -2126,8 +2126,20 @@ async fn brief_wifi_dropout_preserves_same_lease_for_app_cache_invalidation_whil
             hidden: false,
         }],
     );
-    let neg_now = Instant::now();
-    g.dev.unknown_bundles.record_negative(77, "/System/Library/CoreAuthUI".into(), neg_now);
+    let cd_now = Instant::now();
+    assert!(g.dev.try_refresh_apps(cd_now), "first refresh starts cooldown");
+    assert!(!g.dev.try_refresh_apps(cd_now + Duration::from_secs(1)), "cooldown blocks immediate repeat");
+    g.dev.insert_apps(
+        false,
+        vec![AppInfo {
+            bundle_id: "com.example.old".into(),
+            name: "Old".into(),
+            executable: String::new(),
+            path: String::new(),
+            schemes: Vec::new(),
+            hidden: false,
+        }],
+    );
 
     let old_endpoint = d.endpoint_id();
     let pass = d.gate.admit(Some(crate::admission::Long::Install)).unwrap();
@@ -2140,14 +2152,14 @@ async fn brief_wifi_dropout_preserves_same_lease_for_app_cache_invalidation_whil
     assert!(!pass.current(), "attachment generation moved on");
     assert!(pass.same_lease(), "lease stayed the same across brief Wi-Fi dropout");
 
-    // In-flight install/uninstall completion still clears g.dev.apps and unknown_bundles for the same device.
+    // In-flight install/uninstall completion still clears cached apps and refresh cooldown for the same device.
     if pass.same_lease() && g.conn.device.as_ref().is_some_and(|dev| dev.udid.eq_ignore_ascii_case("A")) {
         g.dev.invalidate_apps();
     }
-    assert!(g.dev.apps.is_empty(), "app cache must be invalidated when install finishes during brief Wi-Fi dropout");
+    assert!(!g.dev.has_cached_apps(), "app cache must be invalidated when install finishes during brief Wi-Fi dropout");
     assert!(
-        !g.dev.unknown_bundles.is_negative(77, "/System/Library/CoreAuthUI", neg_now),
-        "unknown bundle negative cache must be invalidated alongside app cache"
+        g.dev.try_refresh_apps(cd_now + Duration::from_secs(2)),
+        "refresh cooldown must be cleared alongside cached apps by invalidate_apps"
     );
 
     // Releasing the lease ends same_lease as well.
@@ -2389,7 +2401,28 @@ async fn list_apps_request_filters_hidden_system_services_from_text_and_data() {
         let ep = Endpoint { udid: "PHONE-A".into(), device_id: 1, link: Link::Usb, network_address: None };
         g.conn.device = Some(Device::from_endpoint(&ep));
         g.conn.state = DeviceState::Ready;
-        g.dev.apps.insert(
+        g.dev.insert_apps(
+            false,
+            vec![
+                AppInfo {
+                    name: "Dup".into(),
+                    bundle_id: "com.example.hidden_dup".into(),
+                    executable: "HiddenDup".into(),
+                    path: "/var/containers/Bundle/Application/0/HiddenDup.app".into(),
+                    schemes: Vec::new(),
+                    hidden: true,
+                },
+                AppInfo {
+                    name: "Dup".into(),
+                    bundle_id: "com.example.visible_dup".into(),
+                    executable: "VisibleDup".into(),
+                    path: "/var/containers/Bundle/Application/1/VisibleDup.app".into(),
+                    schemes: Vec::new(),
+                    hidden: false,
+                },
+            ],
+        );
+        g.dev.insert_apps(
             true,
             vec![
                 AppInfo {
@@ -2429,14 +2462,21 @@ async fn list_apps_request_filters_hidden_system_services_from_text_and_data() {
         other => panic!("unexpected ListApps response: {other:?}"),
     }
 
-    // Internal cache retains the hidden service so process-to-bundle lookup still resolves it.
+    // Internal cache retains the hidden service so process-to-bundle lookup still resolves it,
+    // while `resolve_cached` skips hidden entries even in the user-apps fast path.
     {
-        let g = d.inner.lock().await;
-        let cached = g.dev.apps.get(&true).unwrap();
+        let mut g = d.inner.lock().await;
+        let cached = g.dev.cached_apps(true).unwrap();
         assert_eq!(
             ictl_device::apps::bundle_of_process("/Applications/PDUIApp.app/PDUIApp", cached).as_deref(),
             Some("com.apple.PDUIApp")
         );
+        assert_eq!(
+            d.resolve_cached(&mut g, "Dup").await.unwrap().as_deref(),
+            Some("com.example.visible_dup"),
+            "resolve_cached must skip hidden entries on the user-apps fast path"
+        );
+        assert_eq!(d.resolve_cached(&mut g, "PDUIApp").await.unwrap(), None);
     }
     cleanup_test_daemon(&d, dir);
 }

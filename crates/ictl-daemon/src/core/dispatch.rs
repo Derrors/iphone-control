@@ -606,7 +606,7 @@ impl Daemon {
                     if pass.same_lease()
                         && g.conn.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&device.udid))
                     {
-                        g.dev.apps.clear();
+                        g.dev.invalidate_apps();
                         g.cache.reset();
                     }
                     drop(g);

@@ -39,6 +39,12 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+/// Evaluates `f` once under Chinese and once under English language scopes to build bilingual SSE payloads from a
+/// single daemon/device sample.
+pub(super) fn both_langs<T>(f: impl Fn() -> T) -> (T, T) {
+    (ictl_l10n::with_lang(ictl_l10n::Lang::Zh, &f), ictl_l10n::with_lang(ictl_l10n::Lang::En, &f))
+}
+
 /// One SSE message emitted by [`StateHub`].
 /// Language-independent channels (`info`, `tasks`) store `data_en: None`; localized channels (`daemon`, `status`,
 /// `offline`) render both Chinese (`data`) and English (`data_en`) from a single daemon sample so concurrent Chinese
@@ -71,12 +77,6 @@ impl StateEvent {
     pub(super) fn sse_frame_for(&self, lang: ictl_l10n::Lang) -> String {
         format!("event: {}\ndata: {}\n\n", self.event, self.data_for(lang))
     }
-
-    /// Formats as one SSE frame using the current task/thread language.
-    #[cfg(test)]
-    pub(super) fn sse_frame(&self) -> String {
-        self.sse_frame_for(ictl_l10n::lang())
-    }
 }
 
 /// Last emitted canonical JSON per channel, so unchanged polls broadcast nothing.
@@ -103,47 +103,16 @@ pub(super) struct StateCache {
 }
 
 impl StateCache {
-    /// Records `value` for `event` and returns a [`StateEvent`] only if its serialized JSON changed.
-    #[cfg(test)]
-    pub(super) fn update(&mut self, event: &'static str, value: &Value) -> Option<StateEvent> {
-        match event {
-            "daemon" => self.update_daemon_at(value, value, now_ms(), Instant::now()),
-            "status" => {
-                let s = value.to_string();
-                self.offline = None;
-                self.last_ok_ms = Some(now_ms());
-                self.last_ok_at = Some(Instant::now());
-                if self.status.as_ref().is_some_and(|(oz, oe)| oz == &s && oe == &s) {
-                    return None;
-                }
-                self.status = Some((s.clone(), s.clone()));
-                Some(StateEvent::localized("status", s.clone(), s))
-            }
-            _ => self.update_at(event, value, now_ms(), Instant::now()),
-        }
-    }
-
-    fn update_at(
-        &mut self,
-        event: &'static str,
-        value: &Value,
-        sample_ms: u64,
-        sample_at: Instant,
-    ) -> Option<StateEvent> {
+    fn update_info_at(&mut self, value: &Value, sample_ms: u64, sample_at: Instant) -> Option<StateEvent> {
         let data = value.to_string();
-        let slot = match event {
-            "info" => &mut self.info,
-            "tasks" => &mut self.tasks,
-            _ => return None,
-        };
         self.offline = None;
         self.last_ok_ms = Some(sample_ms);
         self.last_ok_at = Some(sample_at);
-        if slot.as_deref() == Some(data.as_str()) {
+        if self.info.as_deref() == Some(data.as_str()) {
             return None;
         }
-        *slot = Some(data.clone());
-        Some(StateEvent::plain(event, data))
+        self.info = Some(data.clone());
+        Some(StateEvent::plain("info", data))
     }
 
     fn update_daemon_at(
@@ -240,11 +209,6 @@ impl StateCache {
 
     /// Marks the daemon unreachable, clears stale online snapshots so recovery emits a fresh full snapshot and new
     /// subscribers never receive stale `Ready` data, and returns an `offline` event if the offline payload changed.
-    #[cfg(test)]
-    pub(super) fn mark_offline(&mut self, error: &str) -> Option<StateEvent> {
-        self.mark_offline_localized(error, error)
-    }
-
     pub(super) fn mark_offline_localized(&mut self, error_zh: &str, error_en: &str) -> Option<StateEvent> {
         self.info = None;
         self.daemon = None;
@@ -284,7 +248,8 @@ impl StateCache {
             return None;
         }
         if self.last_ok_at.is_some_and(|t| now.saturating_duration_since(t) >= stale_after) {
-            return self.mark_offline_localized("守护进程未响应", "Daemon not responding");
+            let (zh, en) = both_langs(|| ictl_l10n::tr!("守护进程未响应", "Daemon not responding"));
+            return self.mark_offline_localized(zh, en);
         }
         None
     }
@@ -451,7 +416,7 @@ impl StateHub {
             let sample_ms = now_ms();
             let sample_at = Instant::now();
             let mut events = Vec::with_capacity(2);
-            if let Some(ev) = cache.update_at("info", info, sample_ms, sample_at) {
+            if let Some(ev) = cache.update_info_at(info, sample_ms, sample_at) {
                 events.push(ev);
             }
             if let Some(ev) = cache.update_daemon_at(daemon_zh, daemon_en, sample_ms, sample_at) {
@@ -491,13 +456,7 @@ impl StateHub {
     fn publish_offline_err(&self, err: &anyhow::Error, timeout: Duration) {
         let (zh, en) = if err.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
         {
-            let secs = timeout.as_secs();
-            (
-                format!("守护进程 {secs} 秒内没有应答（可能正忙，例如正在启动 WDA 或重签）"),
-                format!(
-                    "The daemon didn't answer within {secs} seconds (it may be busy, for example starting WDA or re-signing)"
-                ),
-            )
+            both_langs(|| protocol::no_answer_text(timeout))
         } else {
             let s = err.to_string();
             (s.clone(), s)
@@ -578,10 +537,7 @@ async fn run_sampler(weak: Weak<Ctx>) {
                 let cur_epoch = online_epoch.load(Ordering::SeqCst);
                 let signed_in = cached_signed_in.load(Ordering::SeqCst);
                 let info = api::info_from_snapshot(&ctx, &snap);
-                let daemon_zh =
-                    ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || api::daemon_from_snapshot_sync(&snap, signed_in));
-                let daemon_en =
-                    ictl_l10n::with_lang(ictl_l10n::Lang::En, || api::daemon_from_snapshot_sync(&snap, signed_in));
+                let (daemon_zh, daemon_en) = both_langs(|| api::daemon_from_snapshot_sync(&snap, signed_in));
                 let udid = info["udid"].as_str().unwrap_or_default().to_owned();
                 let hid = snap.device.as_ref().is_some_and(|d| d.major_version() >= 27);
                 let key = (
@@ -693,22 +649,38 @@ mod tests {
     #[test]
     fn state_cache_deduplicates_identical_updates_and_preserves_order() {
         let mut c = StateCache::default();
+        let t0 = Instant::now();
         assert!(c.snapshot().is_empty());
-        let first = c.update("info", &json!({"b": 2, "a": 1}));
+        let first = c.update_info_at(&json!({"b": 2, "a": 1}), 1_700_000_000_000, t0);
         assert!(first.is_some());
         // Same keys in a different order serialize identically in serde_json's BTreeMap and emit nothing.
-        assert!(c.update("info", &json!({"a": 1, "b": 2})).is_none());
-        assert!(c.update("daemon", &json!({"state": "Ready"})).is_some());
-        assert!(c.update("status", &json!({"locked": false})).is_some());
-        assert!(c.update("tasks", &json!([])).is_some());
+        assert!(c.update_info_at(&json!({"a": 1, "b": 2}), 1_700_000_000_000, t0).is_none());
+        assert!(
+            c.update_daemon_at(&json!({"state": "Ready"}), &json!({"state": "Ready"}), 1_700_000_000_000, t0).is_some()
+        );
+        let epoch = c.reset_status("u1");
+        assert!(c.update_status(epoch, "u1", &json!({"locked": false}), &json!({"locked": false})).is_some());
+        // Stale epoch or mismatched UDID is ignored by production `update_status`.
+        assert!(c.update_status(epoch + 1, "u1", &json!({"locked": true}), &json!({"locked": true})).is_none());
+        assert!(c.update_status(epoch, "u2", &json!({"locked": true}), &json!({"locked": true})).is_none());
+        assert!(c.update_aux("tasks", &json!([])).is_some());
         let snap = c.snapshot();
         let names: Vec<&str> = snap.iter().map(|e| e.event).collect();
         assert_eq!(names, ["info", "daemon", "status", "tasks"]);
-        // A changed value emits again.
-        let changed = c.update("status", &json!({"locked": true})).unwrap();
+        // A changed value emits again with bilingual status payloads.
+        let changed = c
+            .update_status(
+                epoch,
+                "u1",
+                &json!({"locked": true, "foreground": "主屏幕"}),
+                &json!({"locked": true, "foreground": "Home Screen"}),
+            )
+            .unwrap();
         assert_eq!(changed.event, "status");
-        assert!(changed.sse_frame().starts_with("event: status\ndata: "));
-        assert!(changed.sse_frame().ends_with("\n\n"));
+        let zh_frame = changed.sse_frame_for(ictl_l10n::Lang::Zh);
+        let en_frame = changed.sse_frame_for(ictl_l10n::Lang::En);
+        assert!(zh_frame.starts_with("event: status\ndata: ") && zh_frame.ends_with("\n\n"));
+        assert!(zh_frame.contains("主屏幕") && en_frame.contains("Home Screen"));
     }
 
     #[test]
@@ -717,21 +689,23 @@ mod tests {
         let t0 = Instant::now();
         let info = json!({"udid": "u1", "state": "Ready"});
         let daemon = json!({"state": "Ready"});
-        assert!(c.update_at("info", &info, 1_700_000_000_000, t0).is_some());
+        assert!(c.update_info_at(&info, 1_700_000_000_000, t0).is_some());
         assert!(c.update_daemon_at(&daemon, &daemon, 1_700_000_000_000, t0).is_some());
+        let epoch = c.reset_status("u1");
 
         // Still fresh before `STALE_AFTER`: does not expire.
         assert!(c.expire_if_stale(t0 + Duration::from_secs(3), STALE_AFTER).is_none());
 
         // Daemon goes away: emits explicit offline event with last_ok_ms and clears stale Ready snapshot.
-        let off = c.mark_offline("connection refused").expect("first offline emits");
+        let off = c.mark_offline_localized("connection refused", "connection refused").expect("first offline emits");
         assert_eq!(off.event, "offline");
-        let parsed: Value = serde_json::from_str(&off.data).unwrap();
+        let parsed: Value = serde_json::from_str(off.data_for(ictl_l10n::Lang::En)).unwrap();
         assert_eq!(parsed["offline"], true);
         assert_eq!(parsed["error"], "connection refused");
         assert_eq!(parsed["last_ok_ms"], 1_700_000_000_000u64);
-        // Repeated identical error is deduplicated.
-        assert!(c.mark_offline("connection refused").is_none());
+        // Repeated identical error is deduplicated, and auxiliary status updates are refused while offline.
+        assert!(c.mark_offline_localized("connection refused", "connection refused").is_none());
+        assert!(c.update_status(epoch, "u1", &json!({"locked": false}), &json!({"locked": false})).is_none());
         // New subscribers see only the offline event, never stale Ready.
         let snap = c.snapshot();
         assert_eq!(snap.len(), 1);
@@ -739,7 +713,7 @@ mod tests {
 
         // Daemon recovers with the exact same JSON payload as before: must re-emit full snapshot!
         let t1 = t0 + Duration::from_secs(10);
-        assert!(c.update_at("info", &info, 1_700_000_010_000, t1).is_some());
+        assert!(c.update_info_at(&info, 1_700_000_010_000, t1).is_some());
         assert!(c.update_daemon_at(&daemon, &daemon, 1_700_000_010_000, t1).is_some());
         let recovered = c.snapshot();
         let names: Vec<&str> = recovered.iter().map(|e| e.event).collect();
@@ -758,6 +732,23 @@ mod tests {
         let after_stale = c.snapshot();
         assert_eq!(after_stale.len(), 1);
         assert_eq!(after_stale[0].event, "offline");
+    }
+
+    #[test]
+    fn publish_offline_err_localizes_timeout_via_protocol_no_answer_text() {
+        let hub = StateHub::default();
+        let timeout = Duration::from_secs(3);
+        let err: anyhow::Error = std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out").into();
+        hub.publish_offline_err(&err, timeout);
+        let snap = hub.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].event, "offline");
+        let zh: Value = serde_json::from_str(snap[0].data_for(ictl_l10n::Lang::Zh)).unwrap();
+        let en: Value = serde_json::from_str(snap[0].data_for(ictl_l10n::Lang::En)).unwrap();
+        let (expected_zh, expected_en) = both_langs(|| protocol::no_answer_text(timeout));
+        assert_eq!(zh["error"], expected_zh);
+        assert_eq!(en["error"], expected_en);
+        assert_ne!(expected_zh, expected_en);
     }
 
     #[test]

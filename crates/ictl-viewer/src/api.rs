@@ -228,20 +228,14 @@ pub(super) async fn status(ctx: &Arc<Ctx>, expected_udid: Option<&str>) -> Resul
 /// Bounded background `/api/status` probe scoped to `(udid, hid)`, verifying both request (`expect_udid`) and response
 /// device identity so a mid-flight device switch never mixes one device's status with another device's route/apps.
 pub(super) async fn sample_status(ctx: &Arc<Ctx>, udid: &str, hid: bool, timeout: Duration) -> Result<Value, String> {
-    if udid.is_empty() {
-        return Ok(status_json(&protocol::StatusData::default(), false));
-    }
-    let status = match polled_for(&ctx.socket, Request::Status, timeout, Some(udid)).await? {
-        Some(protocol::Data::Status(s)) => s,
+    let Some((zh, en)) = sample_status_localized(ctx, udid, hid, timeout).await? else {
         // the phone was busy with an action: the page keeps what it showed and asks again
-        Some(protocol::Data::Busy) => return Ok(json!({"busy": true})),
-        _ => protocol::StatusData::default(),
+        return Ok(json!({"busy": true}));
     };
-    let mut v = status_json(&status, hid);
-    if let Some(id) = v["foreground_id"].as_str().map(str::to_owned) {
-        v["foreground"] = app_name(ctx, udid, &id).into();
-    }
-    Ok(v)
+    Ok(match ictl_l10n::lang() {
+        ictl_l10n::Lang::Zh => zh,
+        ictl_l10n::Lang::En => en,
+    })
 }
 
 /// Fetches `Request::Status` once on the background lane and renders both Chinese and English payloads (which differ
@@ -266,8 +260,9 @@ pub(super) async fn sample_status_localized(
     let mut en = zh.clone();
     if let Some(id) = zh["foreground_id"].as_str().map(str::to_owned) {
         if id == SPRINGBOARD {
-            zh["foreground"] = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || app_name(ctx, udid, &id)).into();
-            en["foreground"] = ictl_l10n::with_lang(ictl_l10n::Lang::En, || app_name(ctx, udid, &id)).into();
+            let (name_zh, name_en) = events::both_langs(|| app_name(ctx, udid, &id));
+            zh["foreground"] = name_zh.into();
+            en["foreground"] = name_en.into();
         } else {
             let name = app_name(ctx, udid, &id);
             zh["foreground"] = name.clone().into();

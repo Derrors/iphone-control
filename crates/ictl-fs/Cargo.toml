@@ -7,12 +7,16 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "原子落盘、目录同步与文件锁原语"
+description = "原子落盘、目录同步、文件锁与 POSIX 进程组回收原语"
 
 [dependencies]
 libc.workspace = true
+# only `spawn` and `time` for `procgroup`: the workspace's tokio enables every feature, which a low-level crate
+# needn't pull in on its own. Same version as the workspace's
+tokio = { version = "=1.54.1", default-features = false, features = ["rt", "time"] }
 
 [dev-dependencies]
+tokio = { version = "=1.54.1", default-features = false, features = ["rt", "time", "macros"] }
 uuid.workspace = true
 
 [features]

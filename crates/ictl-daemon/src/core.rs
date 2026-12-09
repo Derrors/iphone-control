@@ -597,8 +597,8 @@ pub struct Daemon {
     pub(crate) selection_generation: std::sync::atomic::AtomicU64,
     /// Owned Wi-Fi Bonjour discovery and heartbeat supervisor (started lazily when any Wi-Fi device is enrolled).
     pub(crate) discovery: std::sync::Mutex<Option<ictl_device::discovery::Discovery>>,
-    /// Stat-validated cache of `instance::scan(&cfg.registry_dir())` for hot read paths (`Request::Daemon`, `tick`).
-    pub(crate) registry_cache: std::sync::Mutex<RegistryCache>,
+    /// Multi-instance registry scanner separating fresh disk reads (`fresh_scan`) from stat-cached hot reads (`cached_scan`).
+    pub(crate) registry: crate::registry::Registry,
     /// Unit-test stand-in for host lockdown pairing records (see `switch::has_pairing_record`)
     #[cfg(test)]
     pub(crate) test_paired_udids: std::sync::Mutex<Vec<String>>,
@@ -641,89 +641,7 @@ pub(crate) struct UninstallResolveHook {
     pub(crate) bundle_id: String,
 }
 
-/// Stat-validated cache for the multi-instance registry directory.
-/// Uses a Git-style racy-mtime guard (`RACY_WINDOW`) so rapid file creation/edits within the same coarse OS
-/// filesystem timestamp tick never return stale results, while steady-state hot polls (`Request::Daemon`, `tick`)
-/// collapse to a single `stat()` syscall.
-#[derive(Default)]
-pub(crate) struct RegistryCache {
-    dir: std::path::PathBuf,
-    stamp: Option<DirStamp>,
-    observed_wall: Option<std::time::SystemTime>,
-    observed_at: Option<Instant>,
-    scan: crate::instance::Scan,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DirStamp {
-    dev: u64,
-    ino: u64,
-    mtime_sec: i64,
-    mtime_nsec: i64,
-    ctime_sec: i64,
-    ctime_nsec: i64,
-}
-
-impl DirStamp {
-    fn from_meta(m: &std::fs::Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt;
-        Self {
-            dev: m.dev(),
-            ino: m.ino(),
-            mtime_sec: m.mtime(),
-            mtime_nsec: m.mtime_nsec(),
-            ctime_sec: m.ctime(),
-            ctime_nsec: m.ctime_nsec(),
-        }
-    }
-}
-
 impl Daemon {
-    /// Cached scan of `self.cfg.registry_dir()`, validated against directory `(dev, ino, mtime, ctime)` with a
-    /// racy-mtime guard (`RACY_WINDOW`) and a bounded fallback TTL (`MAX_CACHE_AGE`) so in-place `.env` overwrites
-    /// cannot stay stale indefinitely.
-    pub(crate) fn registry_scan(&self) -> std::io::Result<crate::instance::Scan> {
-        const RACY_WINDOW: Duration = Duration::from_millis(50);
-        const MAX_CACHE_AGE: Duration = Duration::from_secs(30);
-        let dir = self.cfg.registry_dir();
-        let meta = match std::fs::metadata(&dir) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Single-instance fast path: 1 stat syscall, no read_dir.
-                let mut cache = self.registry_cache.lock().unwrap_or_else(|p| p.into_inner());
-                cache.stamp = None;
-                cache.observed_at = None;
-                return Ok(crate::instance::Scan::default());
-            }
-            Err(e) => return Err(e),
-        };
-        if !meta.is_dir() {
-            // Preserve exact ENOTDIR behavior of `instance::scan`.
-            return crate::instance::scan(&dir);
-        }
-        let stamp = DirStamp::from_meta(&meta);
-        let mtime = meta.modified().ok();
-        {
-            let cache = self.registry_cache.lock().unwrap_or_else(|p| p.into_inner());
-            let settled = match (cache.observed_wall, mtime) {
-                (Some(obs), Some(mt)) => obs.duration_since(mt).is_ok_and(|age| age >= RACY_WINDOW),
-                _ => false,
-            };
-            let fresh = cache.observed_at.is_some_and(|at| at.elapsed() < MAX_CACHE_AGE);
-            if cache.dir == dir && cache.stamp == Some(stamp) && settled && fresh {
-                return Ok(cache.scan.clone());
-            }
-        }
-        let scan = crate::instance::scan(&dir)?;
-        let mut cache = self.registry_cache.lock().unwrap_or_else(|p| p.into_inner());
-        cache.dir = dir;
-        cache.stamp = Some(stamp);
-        cache.observed_wall = Some(std::time::SystemTime::now());
-        cache.observed_at = Some(Instant::now());
-        cache.scan = scan.clone();
-        Ok(scan)
-    }
-
     /// Returns a cloned handle to this daemon's owned Wi-Fi discovery supervisor, if running.
     pub(crate) fn discovery(&self) -> Option<ictl_device::discovery::Discovery> {
         self.discovery.lock().unwrap_or_else(|p| p.into_inner()).clone()
@@ -1096,7 +1014,7 @@ impl Daemon {
             task_opening: std::sync::atomic::AtomicUsize::new(0),
             selection_generation: std::sync::atomic::AtomicU64::new(0),
             discovery: std::sync::Mutex::new(None),
-            registry_cache: std::sync::Mutex::new(RegistryCache::default()),
+            registry: crate::registry::Registry::default(),
             #[cfg(test)]
             test_paired_udids: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]

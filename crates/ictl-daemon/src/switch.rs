@@ -437,7 +437,7 @@ impl Daemon {
             return Ok(());
         }
         let registry = self.cfg.registry_dir();
-        let scan = crate::instance::scan(&registry).map_err(|e| {
+        let scan: crate::registry::FreshScan = self.registry.fresh_scan(&registry).map_err(|e| {
             ictl_l10n::trf!(
                 "读不了实例登记（{}）：{e}；没有切换",
                 "The instance registry can't be read ({}): {e}; not switched",

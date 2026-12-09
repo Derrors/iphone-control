@@ -24,6 +24,7 @@ pub mod machine;
 mod mjpeg;
 pub mod notify;
 pub mod procs;
+mod registry;
 mod screen;
 mod setup;
 mod supervise;

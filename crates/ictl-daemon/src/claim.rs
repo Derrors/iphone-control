@@ -592,8 +592,9 @@ mod tests {
         .await;
     }
 
-    /// If a claim is cancelled right as its probe returns `Claim::Got(lease)`, the generation check rejects the stale
-    /// completion, drops the lease immediately (freeing the flock), and never triggers `wake`.
+    /// If a claim is cancelled right as its probe returns `Claim::Got(lease)` — both when `target` becomes `None` and
+    /// in an ABA sequence where the same target `A` is restarted with a newer generation — the generation check rejects
+    /// the stale completion, drops the lease immediately (freeing the flock), and never triggers `wake`.
     #[tokio::test]
     async fn claimer_stale_completion_after_cancel_drops_lease_and_never_wakes() {
         local(async {
@@ -605,6 +606,7 @@ mod tests {
             notified.as_mut().enable();
             let finished = Arc::new(tokio::sync::Notify::new());
 
+            // Subcase 1: cancelled for another target (`target` becomes `None`).
             {
                 let c = claimer.clone();
                 let d = dir.clone();
@@ -616,7 +618,7 @@ mod tests {
                     async move {
                         let res = try_claim(&d, &u, Holder::instance("default"));
                         // Cancel for another target right before returning `Claim::Got(lease)` (no await in between)
-                        // so `store_if_current` observes the generation mismatch deterministically.
+                        // so `store_if_current` observes the mismatch deterministically.
                         c.cancel_unless(Some(B));
                         done.notify_one();
                         res
@@ -637,6 +639,165 @@ mod tests {
                 matches!(try_claim(&dir, A, Holder::instance("probe")), Ok(Claim::Got(_))),
                 "stale lease flock must be dropped immediately"
             );
+
+            // Subcase 2 (ABA): cancelled and immediately restarted for the SAME target `A` with a newer generation;
+            // `target` still matches `A`, so only the `generation` check prevents storing the stale lease or waking.
+            let wake_aba = Arc::new(tokio::sync::Notify::new());
+            let aba_notified = wake_aba.notified();
+            tokio::pin!(aba_notified);
+            aba_notified.as_mut().enable();
+            let aba_done = Arc::new(tokio::sync::Notify::new());
+            {
+                let c = claimer.clone();
+                let d = dir.clone();
+                let done = aba_done.clone();
+                let wake_new = Arc::new(tokio::sync::Notify::new());
+                claimer.start_with(A.into(), Duration::from_secs(5), Duration::ZERO, wake_aba.clone(), move |u| {
+                    let c = c.clone();
+                    let d = d.clone();
+                    let done = done.clone();
+                    let wake_new = wake_new.clone();
+                    async move {
+                        let res = try_claim(&d, &u, Holder::instance("default"));
+                        c.cancel_unless(None);
+                        c.start_with(A.into(), Duration::from_secs(5), Duration::ZERO, wake_new, |_| async {
+                            std::future::pending::<std::io::Result<Claim>>().await
+                        });
+                        done.notify_one();
+                        res
+                    }
+                });
+            }
+            tokio::time::timeout(Duration::from_secs(1), aba_done.notified()).await.expect("ABA probe ran");
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            tokio::select! {
+                biased;
+                () = &mut aba_notified => panic!("stale ABA completion for same target must not wake supervisor"),
+                () = tokio::task::yield_now() => {}
+            }
+            assert!(claimer.take_for(A).is_none(), "stale ABA lease must not be stored");
+            assert!(
+                matches!(try_claim(&dir, A, Holder::instance("probe")), Ok(Claim::Got(_))),
+                "stale ABA lease flock must be dropped immediately"
+            );
+            claimer.cancel_unless(None);
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+        .await;
+    }
+
+    /// `TaskCleanup::drop` clears only its own generation (never wiping out a newer target's task), same-target dedup
+    /// is case-insensitive, and `cancel_unless` immediately aborts parked retry tasks and drops mismatched leases.
+    #[tokio::test]
+    async fn claimer_cleanup_preserves_newer_task_and_cancel_aborts_immediately() {
+        local(async {
+            let dir = temp_devices_dir("cleanup-cancel");
+            let claimer = Arc::new(Claimer::default());
+            let a_entered = Arc::new(tokio::sync::Notify::new());
+            let a_dropped = Arc::new(AtomicBool::new(false));
+            let b_entered = Arc::new(tokio::sync::Notify::new());
+            let b_dropped = Arc::new(AtomicBool::new(false));
+
+            struct DropFlag(Arc<AtomicBool>);
+            impl Drop for DropFlag {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+
+            {
+                let entered = a_entered.clone();
+                let dropped = a_dropped.clone();
+                claimer.start_with(
+                    A.into(),
+                    Duration::from_secs(5),
+                    Duration::ZERO,
+                    Arc::new(tokio::sync::Notify::new()),
+                    move |_| {
+                        let entered = entered.clone();
+                        let dropped = dropped.clone();
+                        async move {
+                            let _flag = DropFlag(dropped);
+                            entered.notify_one();
+                            std::future::pending::<std::io::Result<Claim>>().await
+                        }
+                    },
+                );
+            }
+            tokio::time::timeout(Duration::from_secs(1), a_entered.notified()).await.expect("task A started");
+
+            // Switch to B while A is parked: A's `TaskCleanup::drop` runs after B's handle is installed and must not
+            // clear B's slot.
+            {
+                let entered = b_entered.clone();
+                let dropped = b_dropped.clone();
+                claimer.start_with(
+                    B.into(),
+                    Duration::from_secs(5),
+                    Duration::ZERO,
+                    Arc::new(tokio::sync::Notify::new()),
+                    move |_| {
+                        let entered = entered.clone();
+                        let dropped = dropped.clone();
+                        async move {
+                            let _flag = DropFlag(dropped);
+                            entered.notify_one();
+                            std::future::pending::<std::io::Result<Claim>>().await
+                        }
+                    },
+                );
+            }
+            tokio::time::timeout(Duration::from_secs(1), b_entered.notified()).await.expect("task B started");
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert!(a_dropped.load(Ordering::SeqCst), "task A must have unwound and run TaskCleanup");
+            assert!(claimer.has_task(), "task A's TaskCleanup must not clear newer target B's task slot");
+
+            // Same-target deduplication is case-insensitive: lowercase B must not abort B or spawn a duplicate.
+            let dup_ran = Arc::new(AtomicBool::new(false));
+            {
+                let dup = dup_ran.clone();
+                claimer.start_with(
+                    B.to_ascii_lowercase(),
+                    Duration::from_secs(5),
+                    Duration::ZERO,
+                    Arc::new(tokio::sync::Notify::new()),
+                    move |_| {
+                        let dup = dup.clone();
+                        async move {
+                            dup.store(true, Ordering::SeqCst);
+                            Ok(Claim::Held(None))
+                        }
+                    },
+                );
+            }
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!dup_ran.load(Ordering::SeqCst), "case-insensitive dedup must not spawn duplicate task for B");
+            assert!(!b_dropped.load(Ordering::SeqCst), "case-insensitive dedup must not abort active task B");
+
+            // `cancel_unless(None)` must abort parked task B immediately.
+            claimer.cancel_unless(None);
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert!(b_dropped.load(Ordering::SeqCst), "cancel_unless must abort parked task B immediately");
+            assert!(!claimer.has_task(), "cancel_unless clears task slot");
+
+            // `cancel_unless(Some(B))` drops a mismatched stored lease for A immediately (freeing flock).
+            let Claim::Got(lease_a) = try_claim(&dir, A, Holder::instance("default")).unwrap() else { panic!() };
+            claimer.seed_for_test(A, lease_a);
+            assert!(matches!(try_claim(&dir, A, Holder::instance("probe")), Ok(Claim::Held(_))));
+            claimer.cancel_unless(Some(B));
+            assert!(
+                matches!(try_claim(&dir, A, Holder::instance("probe")), Ok(Claim::Got(_))),
+                "cancel_unless must immediately drop mismatched stored lease"
+            );
+
             let _ = std::fs::remove_dir_all(&dir);
         })
         .await;

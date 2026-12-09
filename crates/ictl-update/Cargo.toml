@@ -15,7 +15,7 @@ ictl-l10n.workspace = true
 ictl-protocol.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
-clap.workspace = true
+clap = { workspace = true, optional = true }
 flate2.workspace = true
 libc.workspace = true
 plist.workspace = true
@@ -30,6 +30,10 @@ tempfile.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[features]
+# Derives `clap::ValueEnum` on `Policy` for the CLI binary without making library users pull in `clap`.
+cli = ["dep:clap"]
 
 [dev-dependencies]
 rustls.workspace = true

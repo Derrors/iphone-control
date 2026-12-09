@@ -621,6 +621,10 @@ fn what_each_request_checks_against_the_scope() {
     assert_eq!(scope_check(&Request::LaunchApp { app: "设置".into() }), Some(Check::Launch("设置".into())));
     assert_eq!(scope_check(&Request::OpenUrl { url: "tel:10086".into() }), Some(Check::Url("tel:10086".into())));
     assert!(matches!(scope_check(&Request::UninstallApp { app: "x".into() }), Some(Check::Always { .. })));
+    assert!(matches!(
+        scope_check(&Request::InstallApp { path: "/tmp/a.ipa".into() }),
+        Some(Check::AlwaysWhenScoped { .. })
+    ));
     let eval = Request::WebEval { target: "1".into(), expression: "1".into(), timeout_ms: 1000 };
     assert_eq!(scope_check(&eval), Some(Check::Page), "the page's app, not the one in front");
     // the ways back after a refusal, and looking, are never held
@@ -651,6 +655,10 @@ fn what_is_outside_the_scope() {
     assert_eq!(out_of_scope(&scope(&[SAFARI]), &tel).unwrap().2, None);
     let always = Target::Always { action: "卸载".into(), detail: "x".into() };
     assert!(out_of_scope(&prefs, &always).is_some());
+    assert!(out_of_scope(&[], &always).is_some(), "Target::Always (UninstallApp) must ask even without scope");
+    let scoped_always = Target::AlwaysWhenScoped { action: "安装".into(), detail: "/tmp/a.ipa".into() };
+    assert!(out_of_scope(&prefs, &scoped_always).is_some(), "InstallApp still asks inside a scoped task");
+    assert_eq!(out_of_scope(&[], &scoped_always), None, "InstallApp stays unprompted in an unscoped task");
 }
 
 async fn answer_soon(t: &Arc<Task>, approve: bool) {
@@ -701,6 +709,34 @@ async fn a_rejected_app_refuses_that_step_but_the_task_can_go_back() {
     assert_eq!(t.info().apps, scope(&["com.apple.Preferences"]));
     t.finish(true, "改好了");
     assert_eq!(t.info().state, "completed", "a scope refusal isn't a rejected task");
+}
+
+#[tokio::test]
+async fn unscoped_task_always_asks_for_always_target_with_clean_rejection_wording() {
+    let ts = tasks();
+    let t = ts.open("清理测试", "test", Some(PHONE), Vec::new(), None).unwrap();
+    assert!(!t.scoped());
+
+    // AlwaysWhenScoped (InstallApp) does NOT ask on an unscoped task.
+    let install = Target::AlwaysWhenScoped { action: "安装 App".into(), detail: "/tmp/a.ipa".into() };
+    assert!(t.within_scope(&install));
+    assert_eq!(t.check_scope(&install, None, &mut None).await.ok(), Some(false));
+
+    // Always (UninstallApp) ALWAYS asks even on an unscoped task; approving leaves scope empty.
+    let uninstall =
+        Target::Always { action: "卸载 App（连同它的数据）".into(), detail: "com.example.demo".into() };
+    assert!(!t.within_scope(&uninstall));
+    answer_soon(&t, true).await;
+    assert_eq!(t.check_scope(&uninstall, None, &mut None).await.ok(), Some(true));
+    assert!(t.info().apps.is_empty(), "approving UninstallApp must not mutate empty scope");
+
+    // Rejecting Always on an unscoped task refuses that step cleanly without mentioning an empty scope "（）".
+    answer_soon(&t, false).await;
+    let err = t.check_scope(&uninstall, Some(4), &mut None).await.unwrap_err();
+    let Response::Error { message, .. } = err else { panic!("expected error, got {err:?}") };
+    assert!(!message.contains("（）") && !message.contains("()"), "empty scope parens leaked: {message}");
+    assert!(message.contains("卸载 App"), "{message}");
+    assert_eq!(t.info().state, "running");
 }
 
 #[tokio::test]

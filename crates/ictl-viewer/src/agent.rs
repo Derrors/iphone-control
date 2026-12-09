@@ -651,10 +651,15 @@ impl Agents {
             Backend::Claude => {
                 let args = ["--socket", &socket, "mcp", "--local", "--task-token-file", &token_file];
                 let mcp = json!({"mcpServers": {"iphone": {"command": exe, "args": args, "env": env}}});
-                // Override `language` from the user's `~/.claude/settings.json` so the task follows the control
-                // page's language instead of their global Claude Code setting, while still inheriting model,
-                // provider and credentials from user settings
-                let settings = json!({"language": claude_language(lang)});
+                // Merge task-scoped overrides on top of the user's `~/.claude/settings.json` so the task keeps their
+                // OAuth/API credentials, model, and custom provider (`env`/`apiKeyHelper`), while blocking user and
+                // installed-plugin hooks, auto-memory, and Claude-in-Chrome defaults (docs/decisions.md D27).
+                let settings = json!({
+                    "language": claude_language(lang),
+                    "disableAllHooks": true,
+                    "autoMemoryEnabled": false,
+                    "claudeInChromeDefaultEnabled": false,
+                });
                 vec![
                     s("-p"),
                     s("--output-format"),
@@ -670,6 +675,7 @@ impl Agents {
                     s(""),
                     s("--allowedTools"),
                     s("mcp__iphone"),
+                    s("--disable-slash-commands"),
                     s("--permission-mode"),
                     s("dontAsk"),
                     s("--no-session-persistence"),
@@ -1137,6 +1143,35 @@ mod tests {
             assert!(has("-c", set), "{set}");
         }
         assert!(!options.iter().any(|a| a == "--enable" || a.contains("bypass")));
+    }
+
+    /// Claude Code tasks disable user/plugin hooks, auto-memory, Claude-in-Chrome defaults, and slash commands/skills
+    /// while preserving `~/.claude/settings.json` inheritance (OAuth, model, custom provider) — see docs/decisions.md D27.
+    #[test]
+    fn claude_disables_hooks_slash_commands_and_keeps_phone_tools_only() {
+        let agents = Agents::new(Path::new("/nonexistent/ctl.sock")).unwrap();
+        let args = agents.agent_args(Backend::Claude, Path::new("/x/t.token"), "Open Maps", &[]);
+        let dashes = args.iter().position(|a| a == "--").unwrap();
+        let options = &args[..dashes];
+        for flag in ["--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"] {
+            assert!(options.iter().any(|a| a == flag), "missing {flag}: {options:?}");
+        }
+        let has = |k: &str, v: &str| options.windows(2).any(|w| w[0] == k && w[1] == v);
+        assert!(has("--tools", ""));
+        assert!(has("--allowedTools", "mcp__iphone"));
+        assert!(has("--permission-mode", "dontAsk"));
+
+        let settings_idx = options.iter().position(|a| a == "--settings").unwrap();
+        let settings: Value = serde_json::from_str(&options[settings_idx + 1]).unwrap();
+        assert_eq!(settings["disableAllHooks"], true);
+        assert_eq!(settings["autoMemoryEnabled"], false);
+        assert_eq!(settings["claudeInChromeDefaultEnabled"], false);
+
+        // Must NOT pass flags that drop OAuth (`--bare`), drop user `~/.claude/settings.json` providers/models
+        // (`--restricted`, `--setting-sources`), or disable `--mcp-config` (`--safe-mode`).
+        for forbidden in ["--bare", "--restricted", "--safe-mode", "--setting-sources"] {
+            assert!(!options.iter().any(|a| a == forbidden), "must not pass {forbidden}: {options:?}");
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! App-scope checks for a task: what each request touches, whether it stays in scope, and user confirmation when
-//! it leaves.
+//! Task action confirmation and app-scope checks: what each request touches, whether it stays in scope (or always
+//! requires human confirmation in a task, like `UninstallApp`), and user confirmation before execution.
 
 use tokio::sync::oneshot;
 
@@ -12,37 +12,46 @@ pub(super) const SPRINGBOARD: &str = "com.apple.springboard";
 /// Where http(s) links open
 pub(super) const SAFARI: &str = "com.apple.mobilesafari";
 
-/// What a request of a scoped task needs looked up before it may run ([`scope_check`])
+/// What a request of a task needs checked before it may run ([`scope_check`])
 #[derive(Debug, PartialEq)]
 pub enum Check {
-    /// Launches this app (a name or a bundle ID, to resolve)
+    /// Launches this app (a name or a bundle ID, to resolve; scoped tasks only)
     Launch(String),
-    /// Opens this URL
+    /// Opens this URL (scoped tasks only)
     Url(String),
-    /// Acts on whatever app is in front
+    /// Acts on whatever app is in front (scoped tasks only)
     Foreground,
     /// Runs script in a web page: checked against the app that shows the page, which needn't be the one in front, once
-    /// the page is known (`Daemon::web_eval`)
+    /// the page is known (`Daemon::web_eval`; scoped tasks only)
     Page,
-    /// Always asks, whatever the scope
+    /// Always asks in a scoped task, regardless of which apps are whitelisted (`InstallApp`); unscoped tasks are not
+    /// blocked here
+    AlwaysWhenScoped { action: String, detail: String },
+    /// Always asks in any task — scoped or unscoped — because the action is destructive and irreversible
+    /// (`UninstallApp`)
     Always { action: String, detail: String },
 }
 
-/// What a scoped task's action touches, once looked up
+/// What a task's action touches, once looked up
 #[derive(Debug, PartialEq)]
 pub enum Target {
     Launch(String),
     Url(String),
     /// The foreground app's bundle ID; empty when WDA didn't say
     Foreground(String),
+    AlwaysWhenScoped {
+        action: String,
+        detail: String,
+    },
     Always {
         action: String,
         detail: String,
     },
 }
 
-/// What a request does to the app scope. Pressing buttons and quitting apps aren't checked: they are how an agent
-/// gets back after the user said no. Every variant is listed (no `_`), so a new request type has to be decided here
+/// What a request does to task confirmation and app scope. Pressing buttons and quitting apps aren't checked: they are
+/// how an agent gets back after the user said no. Every variant is listed (no `_`), so a new request type has to be
+/// decided here
 pub fn scope_check(req: &Request) -> Option<Check> {
     match req {
         Request::LaunchApp { app } => Some(Check::Launch(app.clone())),
@@ -57,9 +66,10 @@ pub fn scope_check(req: &Request) -> Option<Check> {
         | Request::ReplaceText { .. }
         | Request::Touch { phase: TouchPhase::Down | TouchPhase::Move, .. } => Some(Check::Foreground),
         Request::WebEval { .. } => Some(Check::Page),
-        Request::InstallApp { path } => {
-            Some(Check::Always { action: ictl_l10n::tr!("安装 App", "Install an app").into(), detail: path.clone() })
-        }
+        Request::InstallApp { path } => Some(Check::AlwaysWhenScoped {
+            action: ictl_l10n::tr!("安装 App", "Install an app").into(),
+            detail: path.clone(),
+        }),
         Request::UninstallApp { app } => Some(Check::Always {
             action: ictl_l10n::tr!("卸载 App（连同它的数据）", "Uninstall an app (with its data)").into(),
             detail: app.clone(),
@@ -110,9 +120,12 @@ fn in_scope(scope: &[String], bundle: &str) -> bool {
     bundle.eq_ignore_ascii_case(SPRINGBOARD) || scope.iter().any(|s| s.eq_ignore_ascii_case(bundle))
 }
 
-/// `None` when `target` is within `scope` (empty: no limit); otherwise what to ask the user (action, detail) and
-/// the app that approving lets the task into for the rest of it
+/// `None` when `target` needs no confirmation under `scope` (`Target::Always` asks even when `scope` is empty);
+/// otherwise what to ask the user `(action, detail)` and the app that approving lets the task into for the rest of it
 pub(super) fn out_of_scope(scope: &[String], target: &Target) -> Option<(String, String, Option<String>)> {
+    if let Target::Always { action, detail } = target {
+        return Some((action.clone(), detail.clone(), None));
+    }
     if scope.is_empty() {
         return None;
     }
@@ -156,7 +169,8 @@ pub(super) fn out_of_scope(scope: &[String], target: &Target) -> Option<(String,
                 )),
             }
         }
-        Target::Always { action, detail } => Some((action.clone(), detail.clone(), None)),
+        Target::AlwaysWhenScoped { action, detail } => Some((action.clone(), detail.clone(), None)),
+        Target::Always { .. } => unreachable!("handled above"),
         Target::Launch(_) | Target::Foreground(_) => None,
     }
 }
@@ -172,10 +186,11 @@ impl Task {
         out_of_scope(&self.lock().scope, target).is_none()
     }
 
-    /// Before an action of a scoped task: within its scope it goes on; outside it waits for the user. Approving lets
-    /// the task into that app for the rest of it; rejecting refuses this action only, so the agent can go back
-    /// (unlike a rejected `Self::confirm`, the task doesn't end as rejected). `step`: the tool call the action
-    /// belongs to, shown as rejected when the user says no. Returns whether it waited
+    /// Before an action of a task: allowed actions go on; out-of-scope actions (for scoped tasks) and always-confirm
+    /// destructive actions (`Target::Always`, even for unscoped tasks) wait for the user. Approving an out-of-scope app
+    /// lets the task into that app for the rest of it; rejecting refuses this action only, so the agent can continue
+    /// another way (unlike a rejected `Self::confirm`, the task doesn't end as rejected). `step`: the tool call the
+    /// action belongs to, shown as rejected when the user says no. Returns whether it waited
     pub async fn check_scope(
         &self,
         target: &Target,
@@ -201,10 +216,18 @@ impl Task {
                 if let Some(s) = step {
                     self.lock().declined.push(s);
                 }
-                refuse(&ictl_l10n::trf!(
-                    "用户不同意超出任务范围（{action}），这一步没有执行。回到任务范围内的 App（{scope}）再继续，做不到就结束任务并说明原因",
-                    "The user didn't allow going outside the task's scope ({action}); this step wasn't done. Go back to an app within the scope ({scope}) and carry on there, or if you can't, finish and say why"
-                ))
+                let msg = if scope.is_empty() {
+                    ictl_l10n::trf!(
+                        "用户不同意执行（{action}），这一步没有执行。不要再尝试这一步，改用其他办法继续，或结束任务并说明原因",
+                        "The user didn't allow this action ({action}); this step wasn't done. Don't retry it — continue another way, or finish the task and say why"
+                    )
+                } else {
+                    ictl_l10n::trf!(
+                        "用户不同意超出任务范围（{action}），这一步没有执行。回到任务范围内的 App（{scope}）再继续，做不到就结束任务并说明原因",
+                        "The user didn't allow going outside the task's scope ({action}); this step wasn't done. Go back to an app within the scope ({scope}) and carry on there, or if you can't, finish and say why"
+                    )
+                };
+                refuse(&msg)
             }),
             Asked::Ended => Err(refuse(ended_message())),
             Asked::Gone => Err(cancelled()),

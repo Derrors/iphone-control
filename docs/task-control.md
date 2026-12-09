@@ -122,20 +122,21 @@
 
 `iphone-control task run --title … [--app …] -- <命令>` 创建任务、持有连接租约，并在独立进程组中带着 `IPHONE_CONTROL_TASK_TOKEN` 与 `IPHONE_CONTROL_TASK_ID` 启动命令。命令内拉起的 `iphone-control mcp` 自动加入该任务；命令退出则任务结束（结果取退出码），或由命令内部调用 `task finish [--failed] <总结>` 主动收尾（之后给 5 秒宽限退出）；若任务在别处被停止，则直接终止整个进程组。
 
-### 5.5 任务范围
+### 5.5 任务范围与高危操作确认
 
-开任务时可传 `apps`（App 名称或 Bundle ID，`--app` 可重复，控制台通过 Agent 旁的 App 选择器传入），创建时即解析为 Bundle ID，名称无效直接报错拒绝。有范围限制的任务在动作前均经过 `tasks::scope_check`：
+开任务时可传 `apps`（App 名称或 Bundle ID，`--app` 可重复，控制台通过 Agent 旁的 App 选择器传入），创建时即解析为 Bundle ID，名称无效直接报错拒绝。任务内（`Admission::Actor`）的动作在执行前均经过 `tasks::scope_check`：有范围限制的任务按白名单检查越界；不可逆的卸载操作（`UninstallApp`）无论任务是否限定范围，一律先询问人工确认：
 
 | 操作类别 | 检查目标 |
 |---|---|
-| 启动 App | 目标 App 的 Bundle ID |
-| 打开链接 | `http(s)` 视作 Safari；其余自定义 scheme（`tel:`、`sms:` 等）一律询问，同意仅放行本次 |
-| 点击、按名点、长按、滑动、输入、触控、网页 JS | 当前前台 App（iOS 27+ 经 `remoteAXService`，iOS 17–26 经 WDA `activeAppInfo`） |
-| 安装、卸载 App | 不受白名单豁免，一律先询问 |
+| 启动 App | 有范围限制时检查目标 App 的 Bundle ID |
+| 打开链接 | 有范围限制时：`http(s)` 视作 Safari；其余自定义 scheme（`tel:`、`sms:` 等）一律询问，同意仅放行本次 |
+| 点击、按名点、长按、滑动、输入、触控、网页 JS | 有范围限制时检查当前前台 App（iOS 27+ 经 `remoteAXService`，iOS 17–26 经 WDA `activeAppInfo`） |
+| 卸载 App | **任务内无论有无范围限制，一律先询问人工确认**（不可逆删除 App 数据；非任务调用照旧由客户端确认） |
+| 安装 App | 有范围限制的任务内不受白名单豁免，一律先询问（无范围任务保持不额外拦截） |
 | 按键、结束 App、看屏幕 | 不检查（允许被拒后退回允许范围内的 App） |
 
 - 主屏幕（`com.apple.springboard`，含锁屏与通知中心）始终在允许范围内。
-- 越界时进入 `Waiting`：同意后该 App 加入本任务白名单；拒绝仅拒该步而不终止任务，让 Agent 退回范围内继续。查不到前台 App 时拒绝盲点。等待确认期间不持设备锁，允许人随时接管。
+- 越界或触发卸载确认时进入 `Waiting`：越界同意后该 App 加入本任务白名单（卸载与安装确认不修改白名单）；拒绝仅拒该步而不终止任务，让 Agent 退回范围内或改用其他办法继续。查不到前台 App 时拒绝盲点。等待确认期间不持设备锁，允许人随时接管。
 
 ### 5.6 执行方不能控制自己的任务（2.5 的落地版）
 

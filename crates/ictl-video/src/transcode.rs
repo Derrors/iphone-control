@@ -198,15 +198,20 @@ async fn next_encoder(enc: &Encoders, cmd: &mut super::ffmpeg::HevcCommand) -> b
         }
     }
     if cmd.stand_in {
-        if !enc.give_up_stand_in() {
+        // Degrade the VideoToolbox stand-in to x264 across connections (also returns `true` when another hub already
+        // degraded it within cooldown). If `give_up_stand_in()` returns `false` because WDA MJPEG already moved
+        // `current` off `Kind::Native` to an indexed encoder, re-query `hevc_command_for` and adopt it only when the
+        // returned command is no longer a stand-in (preventing infinite retry loops).
+        let degraded = enc.give_up_stand_in();
+        if !degraded && enc.is_native_current() {
             return false;
         }
         return match enc.hevc_command_for(cmd.points, cmd.qp, cmd.low, true) {
-            Ok(c) => {
+            Ok(c) if !c.stand_in => {
                 *cmd = c;
                 true
             }
-            Err(_) => false,
+            _ => false,
         };
     }
     let Some(index) = cmd.encoder else { return false };
@@ -1087,7 +1092,7 @@ mod tests {
 
     #[tokio::test]
     async fn next_encoder_degrades_macos_stand_in_through_cpu_decode_to_x264_and_shares_across_connections() {
-        let enc = Encoders::dummy_native_with_ffmpeg_for_test(true);
+        let enc = Encoders::dummy_macos_for_test(true, 0);
         let mut cmd = enc.hevc_command_for(Some((430.0, 932.0)), 20, false, true).unwrap();
         assert_eq!(cmd.label, "VideoToolbox");
         assert!(cmd.stand_in && cmd.hw_decode);
@@ -1110,6 +1115,52 @@ mod tests {
         // Step 3: if x264 also fails, next_encoder returns false without disabling Kind::Native for WDA MJPEG.
         assert!(!next_encoder(&enc, &mut cmd).await);
         assert_eq!(enc.label(), Some("VideoToolbox"));
+    }
+
+    #[tokio::test]
+    async fn next_encoder_concurrent_stand_in_hubs_both_fall_back_to_x264() {
+        let enc = Encoders::dummy_macos_for_test(true, 0);
+        // Two concurrent hubs (e.g. high- and low-bandwidth, or two devices) both started on the VideoToolbox stand-in
+        // and already dropped GPU HEVC decode to CPU decode.
+        let mut hub_a = enc.hevc_command_for(Some((430.0, 932.0)), 20, false, false).unwrap();
+        let mut hub_b = enc.hevc_command_for(Some((430.0, 932.0)), 28, true, false).unwrap();
+        assert!(hub_a.stand_in && !hub_a.hw_decode);
+        assert!(hub_b.stand_in && !hub_b.hw_decode);
+
+        // Hub A fails first and triggers stand-in degradation to x264.
+        assert!(next_encoder(&enc, &mut hub_a).await);
+        assert_eq!(hub_a.label, "x264");
+        assert!(!hub_a.stand_in);
+
+        // Hub B fails shortly after within cooldown: must ALSO switch to x264 instead of returning false and dropping!
+        assert!(next_encoder(&enc, &mut hub_b).await, "second concurrent stand-in hub must fall back to x264");
+        assert_eq!(hub_b.label, "x264");
+        assert!(!hub_b.stand_in);
+        assert_eq!(enc.label(), Some("VideoToolbox"), "Kind::Native for WDA MJPEG must remain untouched");
+    }
+
+    #[tokio::test]
+    async fn next_encoder_stale_stand_in_adopts_non_stand_in_after_mjpeg_moves_off_native() {
+        // Hub obtained a stand-in command while `current` was `Kind::Native` (and already dropped hw_decode).
+        let enc_native = Encoders::dummy_macos_for_test(true, 0);
+        let mut stale_cmd = enc_native.hevc_command_for(Some((430.0, 932.0)), 20, false, false).unwrap();
+        assert!(stale_cmd.stand_in && stale_cmd.encoder.is_none());
+
+        // Meanwhile WDA MJPEG gave up `Kind::Native` (index 0) and moved `current` to indexed `Kind::VideoToolbox` (1).
+        let enc_moved = Encoders::dummy_macos_for_test(true, 1);
+        assert!(
+            next_encoder(&enc_moved, &mut stale_cmd).await,
+            "stale stand-in command must adopt indexed VideoToolbox after MJPEG moved off Native"
+        );
+        assert_eq!(stale_cmd.label, "VideoToolbox");
+        assert!(!stale_cmd.stand_in);
+        assert_eq!(stale_cmd.encoder, Some(1));
+
+        // Guard against infinite loop: when `current` is still Native without X264, `next_encoder` must return false.
+        let enc_no_x264 = Encoders::dummy_macos_for_test(false, 0);
+        let mut no_fallback = enc_no_x264.hevc_command_for(Some((430.0, 932.0)), 20, false, false).unwrap();
+        assert!(!next_encoder(&enc_no_x264, &mut no_fallback).await);
+        assert!(no_fallback.stand_in);
     }
 
     #[tokio::test]

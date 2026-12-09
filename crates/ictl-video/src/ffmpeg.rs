@@ -64,8 +64,9 @@ const KICK_DELAY: Duration = Duration::from_millis(50);
 const SAMPLE: (u32, u32) = (480, 1040);
 /// How long picking one encoder may take, start-up of the GPU included
 const CALIBRATE_FOR: Duration = Duration::from_secs(8);
-/// Cooldown before retrying the macOS ffmpeg `VideoToolbox` stand-in for HEVC transcoding after repeated failures
-/// forced fallback to `x264`, so a transient GPU/sleep hiccup does not pin the viewer to software x264 forever.
+/// Cooldown before newly created HEVC transcoding hubs retry the macOS ffmpeg `VideoToolbox` stand-in after repeated
+/// failures forced fallback to `x264`, so a transient GPU/sleep hiccup does not pin future sessions to software x264
+/// forever (already-degraded running hubs stay on `x264` until all their tabs close and a new hub is created).
 pub(crate) const STAND_IN_COOLDOWN: Duration = Duration::from_secs(300);
 
 /// What `IPHONE_CONTROL_VIEWER_CODEC` accepts besides `auto` and `mjpeg`
@@ -660,14 +661,17 @@ impl Encoders {
         })
     }
 
-    /// Test-only macOS-style encoder list (`Native`, `VideoToolbox`, `X264`) with a placeholder ffmpeg path so
-    /// HEVC stand-in degradation and cooldown recovery are verified deterministically on all platforms.
+    /// Test-only macOS-style encoder list (`Native`, `VideoToolbox`, optional `X264`) with a placeholder ffmpeg path
+    /// and selectable active `current_index` so HEVC stand-in degradation, concurrent hub fallback, cooldown recovery,
+    /// and MJPEG-driven encoder shifts are verified deterministically on all platforms.
     #[cfg(test)]
-    pub(crate) fn dummy_native_with_ffmpeg_for_test(allow_x264: bool) -> Arc<Self> {
+    pub(crate) fn dummy_macos_for_test(allow_x264: bool, current_index: usize) -> Arc<Self> {
         let mut list = vec![Kind::Native, Kind::VideoToolbox];
         if allow_x264 {
             list.push(Kind::X264);
         }
+        assert!(current_index < list.len());
+        let software = matches!(list[current_index], Kind::X264);
         Arc::new(Self {
             ffmpeg: Some(PathBuf::from("ffmpeg")),
             qp: 20,
@@ -675,7 +679,7 @@ impl Encoders {
             list,
             sample: tokio::sync::OnceCell::new(),
             cache: None,
-            current: Mutex::new(Some(Current { index: 0, kicks: 0, software: false })),
+            current: Mutex::new(Some(Current { index: current_index, kicks: 0, software })),
             stand_in_failed_at: Mutex::new(None),
             picking: tokio::sync::Mutex::new(()),
         })
@@ -749,9 +753,15 @@ impl Encoders {
         true
     }
 
-    /// Records that the macOS ffmpeg `VideoToolbox` stand-in failed on HEVC input, degrading subsequent HEVC
-    /// transcodes across connections to `x264` for [`STAND_IN_COOLDOWN`] without disturbing `Kind::Native` for
-    /// WDA MJPEG encoding. Returns `true` if `x264` fallback is available and not already active.
+    /// Whether the active encoder is currently [`Kind::Native`] (where HEVC uses ffmpeg `VideoToolbox` as a stand-in).
+    pub(crate) fn is_native_current(&self) -> bool {
+        self.current().is_some_and(|c| matches!(self.list[c.index], Kind::Native))
+    }
+
+    /// Records that the macOS ffmpeg `VideoToolbox` stand-in failed on HEVC input, degrading newly created HEVC hubs
+    /// (and any concurrent stand-in hub that also fails) to `x264` for [`STAND_IN_COOLDOWN`] without disturbing
+    /// `Kind::Native` for WDA MJPEG encoding. Returns `true` when `x264` fallback is active (including when another
+    /// hub already triggered degradation within the cooldown window, without re-warning or refreshing the timestamp).
     pub(crate) fn give_up_stand_in(&self) -> bool {
         self.give_up_stand_in_at(Instant::now())
     }
@@ -763,7 +773,9 @@ impl Encoders {
         }
         let mut slot = self.stand_in_failed_at.lock().unwrap_or_else(|p| p.into_inner());
         if slot.is_some_and(|at| now.saturating_duration_since(at) < STAND_IN_COOLDOWN) {
-            return false;
+            // Another hub/connection already degraded the stand-in within cooldown: report success so this caller
+            // moves to x264 too, without spamming warnings or extending the cooldown window.
+            return true;
         }
         *slot = Some(now);
         tracing::warn!(
@@ -1416,7 +1428,7 @@ mod tests {
 
     #[test]
     fn stand_in_failure_degrades_to_x264_across_connections_and_recovers_after_cooldown() {
-        let enc = Encoders::dummy_native_with_ffmpeg_for_test(true);
+        let enc = Encoders::dummy_macos_for_test(true, 0);
         let t0 = Instant::now();
 
         let cmd0 = enc.hevc_command_for_at(Some((430.0, 932.0)), 20, false, true, t0).unwrap();
@@ -1428,7 +1440,12 @@ mod tests {
         // First stand-in give-up degrades to x264 and shares that state with subsequent connections,
         // while keeping `Kind::Native` active for WDA MJPEG encoding.
         assert!(enc.give_up_stand_in_at(t0));
-        assert!(!enc.give_up_stand_in_at(t0 + Duration::from_secs(1)), "already degraded within cooldown");
+        // A concurrent hub calling give_up_stand_in during cooldown must also get `true` (switch to x264 instead of
+        // terminating its stream), WITHOUT refreshing the cooldown timestamp.
+        assert!(
+            enc.give_up_stand_in_at(t0 + Duration::from_secs(10)),
+            "concurrent hub within cooldown must still succeed to switch to x264"
+        );
         assert_eq!(enc.label(), Some("VideoToolbox"), "Kind::Native for WDA MJPEG must stay untouched");
 
         let cmd_during = enc
@@ -1439,14 +1456,15 @@ mod tests {
         assert!(!cmd_during.hw_decode);
         assert_eq!(cmd_during.encoder, None);
 
-        // Once STAND_IN_COOLDOWN elapses, a new session retries the VideoToolbox stand-in.
+        // Once STAND_IN_COOLDOWN elapses from the ORIGINAL `t0` (not refreshed by the t0+10s call), a newly created
+        // hub retries the VideoToolbox stand-in.
         let cmd_after = enc.hevc_command_for_at(Some((430.0, 932.0)), 20, false, true, t0 + STAND_IN_COOLDOWN).unwrap();
         assert_eq!(cmd_after.label, "VideoToolbox");
         assert!(cmd_after.stand_in);
         assert!(cmd_after.hw_decode);
 
         // Explicit codec lists that exclude x264 must not silently fall back to x264.
-        let vt_only = Encoders::dummy_native_with_ffmpeg_for_test(false);
+        let vt_only = Encoders::dummy_macos_for_test(false, 0);
         assert!(!vt_only.give_up_stand_in_at(t0));
         let cmd_vt = vt_only.hevc_command_for_at(None, 20, false, true, t0).unwrap();
         assert_eq!(cmd_vt.label, "VideoToolbox");

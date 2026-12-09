@@ -17,6 +17,7 @@ use base64::Engine;
 use ictl_device::{
     AppInfo, Button, ClipboardRestore, DeviceError, HidSession, Rotation, ScreenSize, Tunnel, apps, hid::ascii_to_usage,
 };
+use ictl_imaging::{self as imaging, fmt_g};
 use ictl_ui::{self as elements, TapPoint, Tree};
 use ictl_unlock::UnlockError;
 use ictl_wda::client::SPRINGBOARD;
@@ -25,7 +26,6 @@ use ictl_wda::{Launch, WdaClient, WdaError};
 
 use crate::core::{After, Daemon, Inner, Route, wda_down, wda_unavailable};
 use crate::error::Error;
-use crate::imaging::{self, fmt_g};
 use crate::notify::Event;
 use crate::protocol::{Delivery, FailureStage};
 use crate::protocol::{ElementData, StatusData};
@@ -658,7 +658,7 @@ async fn thumbnail(png: Arc<Vec<u8>>) -> crate::error::Result<Vec<u8>> {
 
 /// Decodes a settled screenshot PNG once on a blocking thread, returning both the decoded image (cached for a
 /// following `then=screenshot`) and its motion-comparison thumbnail.
-async fn decode_with_thumb(png: Vec<u8>) -> crate::error::Result<(image::DynamicImage, Vec<u8>)> {
+async fn decode_with_thumb(png: Vec<u8>) -> crate::error::Result<(ictl_imaging::DecodedImage, Vec<u8>)> {
     let lang = ictl_l10n::lang();
     tokio::task::spawn_blocking(move || ictl_l10n::with_lang(lang, || imaging::decode_with_thumb(&png)))
         .await
@@ -949,11 +949,7 @@ mod tests {
     #[test]
     fn cached_settled_screenshot_reused_only_when_fresh_and_allowed() {
         let t0 = Instant::now();
-        let img = Arc::new(image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
-            4,
-            4,
-            image::Rgba([10, 20, 30, 255]),
-        )));
+        let img = Arc::new(ictl_imaging::solid_decoded_for_test(4, 4, [10, 20, 30, 255]));
         let shot = Some(crate::core::CachedShot { at: t0, img, thumb: vec![1, 2, 3], png_len: 123, via: "CoreDevice" });
         let max = Duration::from_millis(1500);
         // fresh and allowed
@@ -975,11 +971,7 @@ mod tests {
     #[tokio::test]
     async fn screenshot_reuses_cached_png_and_clears_it_on_drop_session() {
         let (d, dir) = crate::core::tests::test_daemon("shot-cache");
-        let mut png = Vec::new();
-        let img = image::RgbaImage::from_pixel(40, 80, image::Rgba([30, 120, 210, 255]));
-        image::DynamicImage::ImageRgba8(img)
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
+        let png = ictl_imaging::solid_png_for_test(40, 80, [30, 120, 210, 255]);
         let png_len = png.len();
         let (decoded, thumb) = imaging::decode_with_thumb(&png).unwrap();
         let mut g = d.inner.lock().await;

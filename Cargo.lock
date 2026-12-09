@@ -1993,6 +1993,7 @@ dependencies = [
  "ictl-ax",
  "ictl-device",
  "ictl-fs",
+ "ictl-imaging",
  "ictl-l10n",
  "ictl-protocol",
  "ictl-sign",
@@ -2001,9 +2002,7 @@ dependencies = [
  "ictl-video",
  "ictl-wda",
  "ictl-webinspector",
- "image",
  "libc",
- "png",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
@@ -2047,6 +2046,17 @@ dependencies = [
  "libc",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "ictl-imaging"
+version = "0.4.1"
+dependencies = [
+ "ictl-l10n",
+ "ictl-types",
+ "image",
+ "png",
+ "sha2 0.11.3",
 ]
 
 [[package]]

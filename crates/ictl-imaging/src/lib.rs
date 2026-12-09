@@ -2,12 +2,31 @@
 
 use std::io::Cursor;
 
-use ictl_device::ScreenSize;
-use ictl_protocol::{ImageGeometry, ImageRegion};
+use ictl_types::{ImageGeometry, ImageRegion, ScreenSize};
 use image::{DynamicImage, codecs::jpeg::JpegEncoder, imageops::FilterType};
 
-pub const ZOOM_MIN_LONG_SIDE: f64 = 600.0;
-pub const ZOOM_MAX_LONG_SIDE: f64 = 1200.0;
+/// Opaque decoded screenshot returned by [`decode_with_thumb`] and consumed by [`answer_decoded`],
+/// keeping `image::DynamicImage` private to `ictl-imaging`.
+pub struct DecodedImage(DynamicImage);
+
+/// Builds a solid-color RGBA8 decoded image for downstream unit tests without exposing `image`.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn solid_decoded_for_test(w: u32, h: u32, rgba: [u8; 4]) -> DecodedImage {
+    DecodedImage(DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(w, h, image::Rgba(rgba))))
+}
+
+/// Encodes a solid-color RGBA8 PNG for downstream unit tests without exposing `image`.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn solid_png_for_test(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let mut png = Vec::new();
+    DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(w, h, image::Rgba(rgba)))
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("encoding synthetic RGBA8 PNG");
+    png
+}
+
+const ZOOM_MIN_LONG_SIDE: f64 = 600.0;
+const ZOOM_MAX_LONG_SIDE: f64 = 1200.0;
 
 /// Python 的 `{:g}`：整数不带小数点，其余用最短表示
 pub fn fmt_g(v: f64) -> String {
@@ -15,7 +34,7 @@ pub fn fmt_g(v: f64) -> String {
 }
 
 /// Python 的 `{:.3g}`：3 位有效数字、去掉末尾的 0
-pub fn fmt_3g(v: f64) -> String {
+fn fmt_3g(v: f64) -> String {
     if v == 0.0 {
         return "0".into();
     }
@@ -25,7 +44,7 @@ pub fn fmt_3g(v: f64) -> String {
 }
 
 /// 截图和屏幕尺寸横竖不一致（HID 截图、取尺寸和截图之间刚好转了屏）就把宽高互换，按截图的方向来
-pub fn oriented(img_w: u32, img_h: u32, screen: ScreenSize) -> (u32, u32) {
+fn oriented(img_w: u32, img_h: u32, screen: ScreenSize) -> (u32, u32) {
     let (w, h) = (screen.width.round() as u32, screen.height.round() as u32);
     if img_w != img_h && w != h && (img_w > img_h) != (w > h) { (h, w) } else { (w, h) }
 }
@@ -346,14 +365,14 @@ pub fn thumbnail(png: &[u8]) -> Result<Vec<u8>, String> {
 
 /// Decodes a screenshot PNG once to 8-bit RGB and computes its motion-comparison thumbnail in a single streaming pass,
 /// returning both so a following `then=screenshot` can reuse the decoded RGB8 image without re-decoding PNG.
-pub fn decode_with_thumb(png: &[u8]) -> Result<(DynamicImage, Vec<u8>), String> {
+pub fn decode_with_thumb(png: &[u8]) -> Result<(DecodedImage, Vec<u8>), String> {
     if let Some(res) = decode_png_streaming(png, true) {
         let (img, thumb) = res?;
-        return Ok((img, thumb.expect("requested thumbnail")));
+        return Ok((DecodedImage(img), thumb.expect("requested thumbnail")));
     }
     let img = decode(png)?;
     let thumb = thumb_of(&img);
-    Ok((img, thumb))
+    Ok((DecodedImage(img), thumb))
 }
 
 fn thumb_of(img: &DynamicImage) -> Vec<u8> {
@@ -361,7 +380,7 @@ fn thumb_of(img: &DynamicImage) -> Vec<u8> {
     img.resize_exact(THUMB_W, THUMB_H, FilterType::Nearest).into_luma8().into_raw()
 }
 
-/// 截图工具的回答（整屏或区域放大，见 [`full_screen`]、[`region`]）、结构化几何信息和整屏指纹，只解码一次。
+/// 截图工具的回答（整屏缩放到点尺寸或区域放大）、结构化几何信息和整屏指纹，只解码一次。
 /// 指纹记下来，下一个操作做完后比较画面变没变
 pub fn answer(
     png: &[u8],
@@ -377,11 +396,12 @@ pub fn answer(
 /// Formats an already-decoded screenshot image (cached from [`decode_with_thumb`]) into a JPEG answer
 /// without decoding PNG or recomputing the motion thumbnail a second time.
 pub fn answer_decoded(
-    img: &DynamicImage,
+    img: &DecodedImage,
     screen: ScreenSize,
     rect: Option<(f64, f64, f64, f64)>,
     via: &str,
 ) -> Result<(Vec<u8>, String, ImageGeometry), String> {
+    let img = &img.0;
     match rect {
         None => {
             if matches!(img, DynamicImage::ImageRgb8(_)) {
@@ -396,7 +416,7 @@ pub fn answer_decoded(
 }
 
 /// 两个指纹的平均逐像素差（0～255）。尺寸不同算完全不同
-pub fn thumb_diff(a: &[u8], b: &[u8]) -> f64 {
+fn thumb_diff(a: &[u8], b: &[u8]) -> f64 {
     if a.len() != b.len() || a.is_empty() {
         return 255.0;
     }
@@ -451,7 +471,8 @@ pub fn thumb_motion(a: &[u8], b: &[u8]) -> Motion {
 }
 
 /// 整屏缩放到点尺寸：图像像素即点坐标。返回 (jpeg, 说明文字)
-pub fn full_screen(png: &[u8], screen: ScreenSize, via: &str) -> Result<(Vec<u8>, String), String> {
+#[cfg(test)]
+fn full_screen(png: &[u8], screen: ScreenSize, via: &str) -> Result<(Vec<u8>, String), String> {
     let (jpeg, caption, _) = full_screen_of(&decode(png)?, screen, via)?;
     Ok((jpeg, caption))
 }
@@ -483,14 +504,14 @@ fn full_screen_of(
 
 /// 区域放大的几何计算（纯函数）：裁剪框（原图像素）、输出尺寸、放大倍数、裁剪后的点区域
 #[derive(Debug, Clone, PartialEq)]
-pub struct ZoomPlan {
-    pub crop: (u32, u32, u32, u32),
-    pub out: (u32, u32),
-    pub zoom: f64,
-    pub region: (f64, f64, f64, f64),
+struct ZoomPlan {
+    crop: (u32, u32, u32, u32),
+    out: (u32, u32),
+    zoom: f64,
+    region: (f64, f64, f64, f64),
 }
 
-pub fn plan_zoom(
+fn plan_zoom(
     img_w: u32,
     img_h: u32,
     screen: ScreenSize,
@@ -537,12 +558,8 @@ pub fn plan_zoom(
 }
 
 /// 从原始高清截图裁出一块并放大。返回 (jpeg, 说明文字，含坐标换算式)
-pub fn region(
-    png: &[u8],
-    screen: ScreenSize,
-    rect: (f64, f64, f64, f64),
-    via: &str,
-) -> Result<(Vec<u8>, String), String> {
+#[cfg(test)]
+fn region(png: &[u8], screen: ScreenSize, rect: (f64, f64, f64, f64), via: &str) -> Result<(Vec<u8>, String), String> {
     let (jpeg, caption, _) = region_of(&decode(png)?, screen, rect, via)?;
     Ok((jpeg, caption))
 }
@@ -862,5 +879,95 @@ mod tests {
         assert!(open_streaming_png(&interlaced).is_none());
         assert!(decode_png_streaming(&interlaced, true).is_none());
         assert!(thumbnail_png_streaming(&interlaced).is_none());
+    }
+
+    /// Pins byte-for-byte SHA-256 hashes captured verbatim from pre-migration `ictl-daemon::imaging` (`2fa6df4`)
+    /// across streaming RGBA16 decode, full-screen JPEG, zoomed-region JPEG, fast 3x integer box-filter resize,
+    /// `answer_decoded`, and motion thumbnails.
+    #[test]
+    fn output_bytes_match_pre_migration_sha256_snapshot() {
+        use sha2::{Digest, Sha256};
+
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+
+        let rgba16 = image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_fn(129, 279, |x, y| {
+            image::Rgba([(x as u16) * 400, (y as u16) * 200, 32000, u16::MAX])
+        });
+        let mut png16 = Vec::new();
+        DynamicImage::ImageRgba16(rgba16).write_to(&mut Cursor::new(&mut png16), image::ImageFormat::Png).unwrap();
+        assert_eq!(hex(&Sha256::digest(&png16)), "48555a31654082b94c4e4f0ba22dab68e5d993218e7d9dabe9c10491a0bdef67");
+
+        let screen = ScreenSize { width: 43.0, height: 93.0 };
+        let (full_jpeg, full_cap, full_geo, full_thumb) =
+            ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || answer(&png16, screen, None, "CoreDevice").unwrap());
+        assert_eq!(
+            hex(&Sha256::digest(&full_jpeg)),
+            "95aaeb5649db40160aee03684c99c09320db9a73aea47ac9388e402d09c4972a"
+        );
+        assert_eq!(full_cap, "43x93 点,图像像素即点坐标(经 CoreDevice)");
+        assert_eq!(
+            full_geo,
+            ImageGeometry {
+                width: 43,
+                height: 93,
+                point_width: 43.0,
+                point_height: 93.0,
+                region: ImageRegion { x: 0.0, y: 0.0, width: 43.0, height: 93.0 },
+                coordinate_scale: 1.0,
+            }
+        );
+        assert_eq!(
+            hex(&Sha256::digest(&full_thumb)),
+            "74fc6c6c2952a8adc1ee80652cc68fe360aaf6ecad3fcb4d8dc5804cccf88b26"
+        );
+
+        let (reg_jpeg, reg_cap, reg_geo, reg_thumb) = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+            answer(&png16, screen, Some((5.0, 10.0, 20.0, 30.0)), "CoreDevice").unwrap()
+        });
+        assert_eq!(hex(&Sha256::digest(&reg_jpeg)), "b1ce61925cc4254cd236f3a6f271b6fe0330406592ef2696729b67d8fe56bb49");
+        assert_eq!(
+            reg_cap,
+            "区域 (5,10) 起 20x30 点,放大 20 倍;图中像素 (u,v) 对应屏幕点 (5+u/20, 10+v/20)(经 CoreDevice)"
+        );
+        assert_eq!(
+            reg_geo,
+            ImageGeometry {
+                width: 400,
+                height: 600,
+                point_width: 43.0,
+                point_height: 93.0,
+                region: ImageRegion { x: 5.0, y: 10.0, width: 20.0, height: 30.0 },
+                coordinate_scale: 20.0,
+            }
+        );
+        assert_eq!(
+            hex(&Sha256::digest(&reg_thumb)),
+            "74fc6c6c2952a8adc1ee80652cc68fe360aaf6ecad3fcb4d8dc5804cccf88b26"
+        );
+        assert_eq!(
+            hex(&Sha256::digest(thumbnail(&png16).unwrap())),
+            "74fc6c6c2952a8adc1ee80652cc68fe360aaf6ecad3fcb4d8dc5804cccf88b26"
+        );
+
+        let (decoded, decoded_thumb) = decode_with_thumb(&png16).unwrap();
+        assert_eq!(decoded_thumb, full_thumb);
+        let (dec_full_jpeg, _, _) = answer_decoded(&decoded, screen, None, "CoreDevice").unwrap();
+        let (dec_reg_jpeg, _, _) =
+            answer_decoded(&decoded, screen, Some((5.0, 10.0, 20.0, 30.0)), "CoreDevice").unwrap();
+        assert_eq!(dec_full_jpeg, full_jpeg);
+        assert_eq!(dec_reg_jpeg, reg_jpeg);
+
+        // 1290x2796 -> 430x932 exercises the 3x integer box-filter resize path.
+        let rgb8 = image::RgbImage::from_fn(1290, 2796, |x, y| {
+            image::Rgb([((x * 3) % 256) as u8, ((y * 5) % 256) as u8, ((x + y) % 256) as u8])
+        });
+        let mut png8 = Vec::new();
+        DynamicImage::ImageRgb8(rgb8).write_to(&mut Cursor::new(&mut png8), image::ImageFormat::Png).unwrap();
+        let (box_jpeg, _, _, box_thumb) = answer(&png8, SCREEN, None, "WDA").unwrap();
+        assert_eq!(hex(&Sha256::digest(&box_jpeg)), "1482286e5cf639e8d57502de8ab09985a291e04a9fa1396a34a18d1559c0ac45");
+        assert_eq!(
+            hex(&Sha256::digest(&box_thumb)),
+            "b716b7f8879158968fd913934fdbc86f146acc932ada39d60722cf7271c37f92"
+        );
     }
 }

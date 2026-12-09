@@ -1274,7 +1274,7 @@ async fn session_caches_and_hid_state_reset_cleanly_while_preserving_recovery_le
     g.cache.elements = Some((now, ictl_ui::Tree::default()));
     g.cache.screenshot = Some(CachedShot {
         at: now,
-        img: Arc::new(image::DynamicImage::new_rgba8(1, 1)),
+        img: Arc::new(ictl_imaging::solid_decoded_for_test(1, 1, [0, 0, 0, 0])),
         thumb: vec![1, 2, 3],
         png_len: 10,
         via: "CoreDevice",

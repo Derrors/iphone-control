@@ -18,8 +18,8 @@ use ictl_video::process::{PipedFfmpeg, drain_stderr, format_errors_clipped};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Notify, broadcast::error::RecvError, watch};
 
-use crate::imaging;
 use crate::tools::{LOCAL_MOTION, VISUAL_STILL};
+use ictl_imaging as imaging;
 
 /// Minimum capture-time separation between two HEVC frames compared for stillness.
 /// Slightly wider than the PNG loop's 150 ms sleep (whose actual capture gap includes ~250–300 ms

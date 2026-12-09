@@ -19,7 +19,6 @@ pub mod error;
 pub mod eventlog;
 mod forward;
 mod hidmark;
-pub mod imaging;
 pub mod lease;
 pub mod machine;
 mod mjpeg;

@@ -340,7 +340,7 @@ pub(crate) type Prepared = std::result::Result<
 #[derive(Clone)]
 pub(crate) struct CachedShot {
     pub at: Instant,
-    pub img: Arc<image::DynamicImage>,
+    pub img: Arc<ictl_imaging::DecodedImage>,
     pub thumb: Vec<u8>,
     pub png_len: usize,
     pub via: &'static str,

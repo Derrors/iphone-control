@@ -1,5 +1,5 @@
 //! A command run in a process group of its own (`Command::process_group(0)`): an AI task's agent from the control
-//! page ([`crate::agent`]) or the command of `task run`. Stopping the task stops the whole group,
+//! page (`ictl_viewer::agent`) or the command of `task run`. Stopping the task stops the whole group,
 //! so the agent's MCP server and anything else it started go too.
 
 use std::time::Duration;

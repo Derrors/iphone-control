@@ -1,5 +1,5 @@
-//! Durable file-system primitives shared across the workspace: power-cut-safe directory creation,
-//! atomic file replacement, and advisory `flock` file locks.
+//! Durable file-system and POSIX host primitives shared across the workspace: power-cut-safe directory creation,
+//! atomic file replacement, advisory `flock` file locks, and POSIX process-group cleanup ([`procgroup`]).
 //!
 //! Syncing a file keeps its data, not its name: the name is an entry in its directory, kept only once
 //! the directory is synced too. The same goes for a directory made just now, whose name is an entry in
@@ -7,6 +7,7 @@
 //! and every directory made by [`create_dir_all`] by a sync of its parent.
 
 pub mod lock;
+pub mod procgroup;
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};

@@ -164,7 +164,7 @@ impl Drop for Running<'_> {
     fn drop(&mut self) {
         if let Some(pid) = self.pid {
             if !self.waited {
-                crate::procgroup::stop(pid);
+                ictl_fs::procgroup::stop(pid);
             }
             self.agents.running.lock().unwrap_or_else(|p| p.into_inner()).remove(&pid);
         }
@@ -440,12 +440,12 @@ impl Agents {
     }
 
     /// Stops every running agent's process group and waits for them to go (the viewer is stopping): SIGTERM, and
-    /// SIGKILL to whatever is left after [`crate::procgroup::GRACE`]
+    /// SIGKILL to whatever is left after [`ictl_fs::procgroup::GRACE`]
     pub async fn stop_all(&self) {
         let groups: Vec<u32> = self.running.lock().unwrap_or_else(|p| p.into_inner()).iter().copied().collect();
         if !groups.is_empty() {
             tracing::info!("viewer: stopping {} AI agent(s)", groups.len());
-            crate::procgroup::stop_and_wait(&groups).await;
+            ictl_fs::procgroup::stop_and_wait(&groups).await;
         }
     }
 
@@ -794,7 +794,7 @@ where
             () = &mut lease_done, if !ended => {
                 ended = true;
                 if let Some(pid) = pid {
-                    crate::procgroup::stop(pid);
+                    ictl_fs::procgroup::stop(pid);
                 }
             }
         }
@@ -845,9 +845,9 @@ where
 
     // Clean up any surviving grandchildren in the agent's process group on every exit path (normal, error, or stopped).
     if let Some(pid) = pid
-        && (ended || stdout_timed_out || stderr_timed_out || crate::procgroup::any_left(pid))
+        && (ended || stdout_timed_out || stderr_timed_out || ictl_fs::procgroup::any_left(pid))
     {
-        crate::procgroup::stop_and_wait(&[pid]).await;
+        ictl_fs::procgroup::stop_and_wait(&[pid]).await;
     }
 
     Ok(ChildRun { status, stderr_tail, ended })

@@ -36,7 +36,6 @@ mod lan;
 mod mcp;
 mod peer;
 mod pipe;
-pub mod procgroup;
 mod routes;
 mod server;
 mod stream;

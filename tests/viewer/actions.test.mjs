@@ -117,11 +117,10 @@ test('a named element can be tapped without a rendered frame and targets its dev
   const row = { label: 'Settings', type: 'Button', x: 5, y: 10, width: 20, height: 20 };
   const S = { mode: 'live', udid: 'phone', display: null, elements: [row, row], elState: 'ok' };
   const list = {}, count = {};
-  const requests = [], marks = [];
+  const requests = [];
   let geometry = null;
   const { tapElement, renderElements } = handlers(['renderElements', 'tapElement', 'api', 'act'], {
     ...common, S, LANG: 'en', dims: () => geometry, guarded: () => false, highlight: noop, esc: String,
-    drawMark: (kind, who, point) => marks.push([kind, who, point.x, point.y]), round1: n => n,
     $: id => ({ '#el-q': { value: '' }, '#elements': list, '#el-count': count })[id],
     fetch: async (url, opts) => {
       requests.push([url, opts.headers['X-Ictl-Device'], JSON.parse(opts.body)]);
@@ -133,10 +132,9 @@ test('a named element can be tapped without a rendered frame and targets its dev
   assert.doesNotMatch(list.innerHTML, / disabled/);
   await tapElement(1);
   assert.deepEqual(requests, [['/api/tap_element', 'phone', { text: 'Settings', index: 1 }]]);
-  assert.deepEqual(marks, []);
   geometry = { W: 390, H: 844 };
   await tapElement(0);
-  assert.deepEqual(marks, [['tap', 'user', 15, 20]]);
+  assert.deepEqual(requests[1], ['/api/tap_element', 'phone', { text: 'Settings', index: 0 }]);
   S.handoff = 'wifi'; S.elState = 'ok'; renderElements();
   assert.match(list.innerHTML, / disabled/);
   const previous = requests.length;

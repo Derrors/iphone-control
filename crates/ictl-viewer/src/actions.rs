@@ -25,6 +25,24 @@ pub(super) async fn updates(ctx: &Ctx) -> Result<Value, String> {
     Ok(v)
 }
 
+/// Spawns one background update-check task at a time, preserving the caller's `X-Ictl-Lang` task-local scope
+/// across `tokio::spawn` so `check_error` is localized to the requesting page's language.
+pub(super) fn spawn_update_check<F, Fut>(ctx: &Ctx, run: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
+{
+    if let Ok(guard) = ctx.checking.clone().try_lock_owned() {
+        let error = ctx.check_error.clone();
+        let lang = ictl_l10n::lang();
+        tokio::spawn(ictl_l10n::scope(lang, async move {
+            let result = run().await;
+            *error.lock().unwrap_or_else(|p| p.into_inner()) = result.err();
+            drop(guard);
+        }));
+    }
+}
+
 pub(super) async fn post(
     ctx: &Ctx,
     name: &str,
@@ -37,14 +55,7 @@ pub(super) async fn post(
         if !b.as_object().is_some_and(serde_json::Map::is_empty) {
             return (400, json!({"message": "Expected {}"}));
         }
-        if let Ok(guard) = ctx.checking.clone().try_lock_owned() {
-            let error = ctx.check_error.clone();
-            tokio::spawn(async move {
-                let result = ictl_update::check(false).await;
-                *error.lock().unwrap_or_else(|p| p.into_inner()) = result.err().map(|e| e.to_string());
-                drop(guard);
-            });
-        }
+        spawn_update_check(ctx, || async { ictl_update::check(false).await.map(|_| ()).map_err(|e| e.to_string()) });
         return (202, json!({"checking": true}));
     }
     // how much of an H.264 stream the page has read (see `ictl_video`)

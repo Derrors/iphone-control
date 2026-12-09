@@ -70,6 +70,98 @@ test('state SSE stream applies info/daemon/status/tasks and pauses polling while
   assert.equal(made[0].closed, true);
 });
 
+test('SSE sends ?lang=, resets EventSource.CLOSED so loadInfo reconnects, and keeps MJPEG feed_open stall check active', async () => {
+  const made = [];
+  class FakeES {
+    static CLOSED = 2;
+    constructor(url) { this.url = url; this.on = {}; this.closed = false; this.readyState = 1; made.push(this); }
+    addEventListener(name, f) { this.on[name] = f; }
+    close() { this.closed = true; this.readyState = FakeES.CLOSED; }
+  }
+  let fetches = 0;
+  let feedErrors = 0;
+  const vars = [
+    html.match(/^let tasksAskedAt = 0;$/m)[0],
+    html.match(/^let stateEvents = null, stateEventsOpen = false;$/m)[0],
+  ];
+  const names = ['loadInfo', 'checkMjpegFeed', 'stopStateEvents', 'startStateEvents', 'pollInfo'];
+  const fns = names.map(name => {
+    const match = html.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^}`, 'm'));
+    assert.ok(match, name);
+    return match[0];
+  });
+  let applyInfoCalls = 0;
+  const urls = [];
+  const context = {
+    S: { mode: 'live', stream: 'ok', daemonOffline: { error: 'offline' } },
+    V: { on: false },
+    LANG: 'en',
+    feedId: 'feed-1',
+    feedEpoch: 1,
+    infoSequence: 0,
+    document: { hidden: false },
+    EventSource: FakeES,
+    AbortSignal: { timeout: () => undefined },
+    Date,
+    encodeURIComponent,
+    wantsTasks: () => true,
+    loggedOut: () => false,
+    applyInfo: () => { applyInfoCalls++; context.S.daemonOffline = null; },
+    adoptTask: () => {},
+    feedError: () => { feedErrors++; },
+    fetch: async url => {
+      fetches++;
+      urls.push(url);
+      assert.ok(url.includes('feed=feed-1'), url);
+      return { ok: true, json: async () => ({ feed_open: fetches >= 2 ? false : true }) };
+    },
+    setTimeout: () => 0,
+  };
+  const { startStateEvents, pollInfo, loadInfo } = runInNewContext(
+    vars.join('\n') + '\n' + fns.join('\n') + '\n({ startStateEvents, pollInfo, loadInfo })',
+    context,
+  );
+
+  // 1. startStateEvents appends ?lang=en.
+  startStateEvents();
+  assert.equal(made.length, 1);
+  assert.equal(made[0].url, '/api/events?lang=en');
+  made[0].on.open();
+
+  // 2. While SSE is open in WebCodecs video mode (V.on === true), pollInfo stays paused.
+  context.V.on = true;
+  await pollInfo();
+  assert.equal(fetches, 0, 'video stream relies on fetch EOF, no /api/info polling while SSE is open');
+
+  // 3. While SSE is open in MJPEG mode (V.on === false, S.stream === 'ok'), pollInfo runs lightweight feed_only check
+  //    without calling applyInfo() (so SSE-owned daemonOffline state is never clobbered).
+  context.V.on = false;
+  await pollInfo();
+  assert.equal(fetches, 1, 'MJPEG mode must still check feed_open while SSE is open');
+  assert.ok(urls[0].includes('feed_only=1'), `expected feed_only=1, got ${urls[0]}`);
+  assert.equal(applyInfoCalls, 0, 'feed_only check must not clobber SSE state via applyInfo');
+  assert.ok(context.S.daemonOffline, 'feed_only check must preserve S.daemonOffline');
+  assert.equal(feedErrors, 0);
+  await pollInfo();
+  assert.equal(fetches, 2);
+  assert.equal(feedErrors, 1, 'feed_open: false during open SSE must trigger feedError()');
+
+  // 4. Transient SSE error (readyState !== CLOSED) keeps the browser-managed EventSource instance.
+  made[0].readyState = 0; // CONNECTING
+  made[0].on.error();
+  startStateEvents();
+  assert.equal(made.length, 1, 'transient error must not create duplicate EventSource');
+
+  // 5. Terminal EventSource.CLOSED resets stateEvents so a successful loadInfo() reconnects SSE.
+  made[0].readyState = FakeES.CLOSED;
+  made[0].on.error();
+  assert.equal(made[0].closed, true);
+  await loadInfo();
+  assert.equal(applyInfoCalls, 1);
+  assert.equal(made.length, 2, 'loadInfo success after EventSource.CLOSED must reconnect /api/events');
+  assert.equal(made[1].url, '/api/events?lang=en');
+});
+
 test('multi-instance device switcher labels/disables elsewhere devices, hides auto on no_auto, and locks on no_switch', () => {
   const names = ['renderDevices', 'stageNote'];
   const fns = names.map(name => {

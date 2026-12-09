@@ -309,7 +309,6 @@ async function tapElement(i) {
   const e = S.elements[i]; if (!e) return;
   const same = S.elements.slice(0, i).filter(x => x.label === e.label).length;
   highlight(null);
-  if (dims()) drawMark('tap', 'user', { x: round1(e.x + e.width / 2), y: round1(e.y + e.height / 2) });
   if (S.mode === 'live') await act('/api/tap_element', { text: e.label, index: same });
   else {
     const el = $$('[data-label]', demoEl).filter(x => x.dataset.label === e.label)[same];

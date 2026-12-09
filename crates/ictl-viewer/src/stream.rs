@@ -144,17 +144,20 @@ where
 }
 
 /// `GET /api/events`: on-demand, diff-deduplicated device/daemon/status/tasks SSE stream shared across pages.
+/// Accepts either `X-Ictl-Lang` or `?lang=zh|en` (browsers cannot send custom headers on `EventSource`) and renders
+/// localized channels (`daemon`, `offline`) per subscriber without duplicating daemon sampling.
 pub(super) fn state_events(ctx: Arc<Ctx>, head: &Head, pass: &Pass) -> Reply {
-    let lang = head.lang;
+    let lang = head.lang.or_else(|| head.query("lang").as_deref().and_then(ictl_l10n::parse));
     let login = pass.who.as_ref().map(|w| (w.name.clone(), w.role.name().to_owned()));
     stream(
         "text/event-stream",
         streamed(move |mut pipe| {
             in_lang(lang, async move {
+                let effective_lang = ictl_l10n::lang();
                 let (initial, mut rx) = ctx.events.subscribe(&ctx);
                 let login_ref = login.as_ref().map(|(n, r)| (n.as_str(), r.as_str()));
                 for ev in initial {
-                    let frame = personalize_event(&ev, login_ref).sse_frame();
+                    let frame = personalize_event(&ev, effective_lang, login_ref);
                     if pipe.write_all(frame.as_bytes()).await.is_err() {
                         return;
                     }
@@ -163,14 +166,14 @@ pub(super) fn state_events(ctx: Arc<Ctx>, head: &Head, pass: &Pass) -> Reply {
                     tokio::select! {
                         msg = rx.recv() => match msg {
                             Ok(ev) => {
-                                let frame = personalize_event(&ev, login_ref).sse_frame();
+                                let frame = personalize_event(&ev, effective_lang, login_ref);
                                 if pipe.write_all(frame.as_bytes()).await.is_err() {
                                     return;
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                 for ev in ctx.events.snapshot() {
-                                    let frame = personalize_event(&ev, login_ref).sse_frame();
+                                    let frame = personalize_event(&ev, effective_lang, login_ref);
                                     if pipe.write_all(frame.as_bytes()).await.is_err() {
                                         return;
                                     }

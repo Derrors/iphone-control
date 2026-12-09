@@ -258,13 +258,14 @@ async function loadInfo() {
   const seq = ++infoSequence, epoch = feedEpoch;
   try {
     // at most every 3 s as when it had a poll of its own (the list is about 10 KB with 50 tasks)
-    const tasks = wantsTasks() && Date.now() - tasksAskedAt >= 3000;
+    const tasks = !stateEventsOpen && wantsTasks() && Date.now() - tasksAskedAt >= 3000;
     if (tasks) tasksAskedAt = Date.now();
     const r = await fetch('/api/info?feed=' + encodeURIComponent(feedId) + (tasks ? '&tasks=1' : ''), { headers: { 'X-Ictl-Lang': LANG }, signal: AbortSignal.timeout(4800) });
     if (loggedOut(r) || !r.ok) throw new Error('offline');
     const v = await r.json();
     if (seq === infoSequence && epoch === feedEpoch) applyInfo(v);
     if (tasks && Array.isArray(v.tasks)) adoptTask(v.tasks);
+    if (!document.hidden && !stateEvents && S.mode === 'live') startStateEvents();
   } catch {
     if (seq === infoSequence && epoch === feedEpoch) feedError();
   }
@@ -277,11 +278,19 @@ function stopStateEvents() {
 }
 function startStateEvents() {
   if (S.mode !== 'live' || document.hidden || typeof EventSource !== 'function' || stateEvents) return;
-  const es = new EventSource('/api/events');
+  const langQuery = typeof LANG === 'string' && LANG ? '?lang=' + encodeURIComponent(LANG) : '';
+  const es = new EventSource('/api/events' + langQuery);
   stateEvents = es;
   const parse = e => { try { return JSON.parse(e.data); } catch { return null; } };
   es.addEventListener('open', () => { if (stateEvents === es) stateEventsOpen = true; });
-  es.addEventListener('error', () => { if (stateEvents === es) stateEventsOpen = false; });
+  es.addEventListener('error', () => {
+    if (stateEvents !== es) return;
+    stateEventsOpen = false;
+    if (es.readyState === (EventSource.CLOSED ?? 2)) {
+      try { es.close(); } catch {}
+      stateEvents = null;
+    }
+  });
   es.addEventListener('info', e => {
     if (stateEvents !== es) return;
     stateEventsOpen = true;
@@ -304,8 +313,20 @@ function startStateEvents() {
     const v = parse(e); if (v) applyDaemonOffline(v);
   });
 }
-/* 标签页在后台时不问（看不见的页面不用跟）；SSE 正常连通时由服务端推送，不再重复轮询 */
+async function checkMjpegFeed() {
+  const epoch = feedEpoch;
+  try {
+    const r = await fetch('/api/info?feed=' + encodeURIComponent(feedId) + '&feed_only=1', { headers: { 'X-Ictl-Lang': LANG }, signal: AbortSignal.timeout(4800) });
+    if (loggedOut(r) || !r.ok) return;
+    const v = await r.json();
+    if (epoch === feedEpoch && v.feed_open === false && S.stream === 'ok') feedError();
+  } catch { /* SSE owns daemon/network liveness */ }
+}
+/* 标签页在后台时不问（看不见的页面不用跟）；SSE 正常连通时由服务端推送，仅在 MJPEG 模式下保留 feed_open 僵死检测 */
 async function pollInfo() {
-  if (!document.hidden && !stateEventsOpen) await loadInfo();
+  if (!document.hidden) {
+    if (!stateEventsOpen) await loadInfo();
+    else if (S.mode === 'live' && S.stream === 'ok' && !(typeof V !== 'undefined' && V.on) && typeof feedId === 'string' && feedId) await checkMjpegFeed();
+  }
   setTimeout(pollInfo, 2000);
 }

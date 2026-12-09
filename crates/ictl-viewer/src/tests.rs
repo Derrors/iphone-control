@@ -1522,6 +1522,222 @@ async fn state_events_report_daemon_offline_and_recover_with_full_snapshot() {
     let _ = mock_daemon2.await;
 }
 
+/// Concurrent Chinese and English `/api/events` subscribers must each receive localized `daemon` (`state_text`,
+/// `elsewhere.label`) and `status` (`foreground` for SpringBoard) events while sharing ONE sampler so daemon and device
+/// query counts stay identical to a single-language subscriber (never 2×).
+#[tokio::test]
+async fn state_events_renders_each_subscribers_language_with_single_daemon_sampler() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let daemon_queries = Arc::new(AtomicUsize::new(0));
+    let status_queries = Arc::new(AtomicUsize::new(0));
+    let dq_srv = daemon_queries.clone();
+    let sq_srv = status_queries.clone();
+
+    let mut elsewhere = std::collections::BTreeMap::new();
+    elsewhere.insert("OTHER-UDID".to_owned(), ictl_protocol::Elsewhere::Controlled("work".into()));
+    let snap_json = serde_json::to_string(&ictl_protocol::DaemonSnapshot {
+        state: ictl_protocol::DeviceState::Ready,
+        device: Some(ictl_protocol::DeviceInfo {
+            udid: "MAIN-UDID".into(),
+            name: "Main iPhone".into(),
+            product_type: "iPhone17,1".into(),
+            product_version: "27.0".into(),
+        }),
+        devices: vec![
+            ictl_protocol::DeviceInfo {
+                udid: "MAIN-UDID".into(),
+                name: "Main iPhone".into(),
+                product_type: "iPhone17,1".into(),
+                product_version: "27.0".into(),
+            },
+            ictl_protocol::DeviceInfo {
+                udid: "OTHER-UDID".into(),
+                name: "Work iPad".into(),
+                product_type: "iPad14,1".into(),
+                product_version: "27.0".into(),
+            },
+        ],
+        elsewhere,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let mock_daemon = tokio::spawn(async move {
+        while let Ok((mut peer, _)) = listener.accept().await {
+            let mut line = String::new();
+            if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap_or_default();
+            let reply = match req["op"].as_str() {
+                Some("daemon") => {
+                    dq_srv.fetch_add(1, Ordering::SeqCst);
+                    Response::text(snap_json.clone())
+                }
+                Some("status") => {
+                    sq_srv.fetch_add(1, Ordering::SeqCst);
+                    Response::text_data(
+                        "ok",
+                        Default::default(),
+                        Some(ictl_protocol::Data::Status(ictl_protocol::StatusData {
+                            wda_ready: true,
+                            foreground: Some("com.apple.springboard".into()),
+                            ..Default::default()
+                        })),
+                    )
+                }
+                Some("task_list") => Response::text("[]"),
+                _ => Response::text("ok"),
+            };
+            let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
+        }
+    });
+
+    let ctx = Arc::new(test_ctx(temp.path(), &socket));
+    // Long interval so only the initial sample tick runs during this test, making the query counts exact.
+    ctx.events.set_interval(Duration::from_secs(60));
+
+    let open_sse = |ctx: Arc<Ctx>, req: &'static str| async move {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let (client, accepted) =
+            tokio::join!(tokio::net::TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
+        let mut client = client.unwrap();
+        let server = tokio::spawn(server::serve_conn(Conn::Plain(accepted.unwrap().0), ctx, None, None));
+        client.write_all(req.as_bytes()).await.unwrap();
+        (client, server)
+    };
+
+    let read_events = |mut stream: tokio::net::TcpStream| async move {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let extract = |text: &str, name: &str| -> Option<Value> {
+            let needle = format!("event: {name}\ndata: ");
+            let pos = text.find(&needle)?;
+            let after = &text[pos + needle.len()..];
+            let end = after.find("\n\n")?;
+            Some(serde_json::from_str::<Value>(&after[..end]).unwrap())
+        };
+        let (daemon, status) = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "SSE closed before daemon + status events");
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf);
+                if let (Some(d), Some(s)) = (extract(&text, "daemon"), extract(&text, "status")) {
+                    return (d, s);
+                }
+            }
+        })
+        .await
+        .expect("received daemon + status SSE events");
+        (daemon, status, stream)
+    };
+
+    // Connect one Chinese client (?lang=zh) and one English client (?lang=en) concurrently.
+    let (zh_stream, zh_srv) =
+        open_sse(ctx.clone(), "GET /api/events?lang=zh HTTP/1.1\r\nHost: 127.0.0.1:8202\r\n\r\n").await;
+    let (en_stream, en_srv) =
+        open_sse(ctx.clone(), "GET /api/events?lang=en HTTP/1.1\r\nHost: 127.0.0.1:8202\r\n\r\n").await;
+
+    let ((zh_daemon, zh_status, zh_stream), (en_daemon, en_status, en_stream)) =
+        tokio::join!(read_events(zh_stream), read_events(en_stream));
+
+    assert_eq!(zh_daemon["state_text"], "就绪", "zh SSE must receive Chinese state_text: {zh_daemon}");
+    assert_eq!(en_daemon["state_text"], "Ready", "en SSE must receive English state_text: {en_daemon}");
+    let zh_other = zh_daemon["devices"].as_array().unwrap().iter().find(|d| d["udid"] == "OTHER-UDID").unwrap();
+    let en_other = en_daemon["devices"].as_array().unwrap().iter().find(|d| d["udid"] == "OTHER-UDID").unwrap();
+    assert_eq!(zh_other["elsewhere"]["label"], "由实例 work 控制");
+    assert_eq!(en_other["elsewhere"]["label"], "controlled by the instance work");
+    assert_eq!(zh_status["foreground"], "主屏幕", "zh SSE must localize SpringBoard status: {zh_status}");
+    assert_eq!(en_status["foreground"], "Home Screen", "en SSE must localize SpringBoard status: {en_status}");
+
+    // Both Zh and En subscribers must have been served by a single daemon + status query, never 2×.
+    assert_eq!(
+        daemon_queries.load(Ordering::SeqCst),
+        1,
+        "concurrent Zh + En SSE subscribers must share one daemon query per tick"
+    );
+    assert_eq!(
+        status_queries.load(Ordering::SeqCst),
+        1,
+        "concurrent Zh + En SSE subscribers must share one device status query per tick"
+    );
+
+    drop((zh_stream, en_stream));
+    let _ = tokio::time::timeout(Duration::from_secs(2), zh_srv).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), en_srv).await;
+    mock_daemon.abort();
+    let _ = mock_daemon.await;
+}
+
+/// `POST /api/updates/check` spawns an async task that must inherit the request's `X-Ictl-Lang` scope rather than
+/// falling back to the viewer process's default language.
+#[tokio::test]
+async fn updates_check_spawned_task_inherits_request_lang_scope() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let ctx = Arc::new(test_ctx(temp.path(), &temp.path().join("none.sock")));
+    let other = match ictl_l10n::own_lang() {
+        ictl_l10n::Lang::Zh => ictl_l10n::Lang::En,
+        ictl_l10n::Lang::En => ictl_l10n::Lang::Zh,
+    };
+    let expected = match other {
+        ictl_l10n::Lang::Zh => "中文更新错误",
+        ictl_l10n::Lang::En => "English update error",
+    };
+
+    ictl_l10n::scope(other, async {
+        actions::spawn_update_check(&ctx, || async {
+            Err(ictl_l10n::tr!("中文更新错误", "English update error").to_owned())
+        });
+    })
+    .await;
+
+    // Wait for the spawned check task to release `ctx.checking`.
+    let _guard = tokio::time::timeout(Duration::from_secs(2), ctx.checking.lock()).await.unwrap();
+    let recorded = ctx.check_error.lock().unwrap().clone();
+    assert_eq!(recorded.as_deref(), Some(expected), "spawned update check must inherit caller's X-Ictl-Lang");
+}
+
+/// `GET /api/info?feed=<id>&feed_only=1` must answer `feed_open` purely from `ctx.feeds` without calling the daemon,
+/// so MJPEG stall probes during open SSE add zero daemon RPCs and succeed even if the daemon is offline or slow.
+#[tokio::test]
+async fn api_info_feed_only_checks_open_feeds_without_calling_daemon() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = calls.clone();
+    let mock_daemon = tokio::spawn(async move {
+        while let Ok((_peer, _)) = listener.accept().await {
+            calls_srv.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let ctx = Arc::new(test_ctx(temp.path(), &socket));
+    ctx.feeds.lock().unwrap().insert("f-live".into());
+
+    let raw_open =
+        exchange(&ctx, "GET /api/info?feed=f-live&feed_only=1 HTTP/1.1\r\nHost: 127.0.0.1:8202\r\n\r\n".into()).await;
+    let body_open: Value = serde_json::from_str(raw_open.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body_open, json!({"feed_open": true}));
+
+    let raw_closed =
+        exchange(&ctx, "GET /api/info?feed=f-gone&feed_only=1 HTTP/1.1\r\nHost: 127.0.0.1:8202\r\n\r\n".into()).await;
+    let body_closed: Value = serde_json::from_str(raw_closed.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body_closed, json!({"feed_open": false}));
+
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "feed_only=1 must not connect to the daemon");
+    mock_daemon.abort();
+    let _ = mock_daemon.await;
+}
+
 /// P2 regression: when the daemon keeps its Unix socket open and accepts connections but stops replying, the health
 /// sampler must time out on its short independent deadline (NOT the 180 s snapshot bound) and newly arriving
 /// subscribers must never receive a stale cached `Ready` snapshot.

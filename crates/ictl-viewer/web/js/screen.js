@@ -37,22 +37,20 @@ new ResizeObserver(() => { demoEl.style.setProperty('--k', String(stage.clientWi
 
 const SVGNS = 'http://www.w3.org/2000/svg';
 function svgEl(tag, attrs) { const el = document.createElementNS(SVGNS, tag); for (const k in attrs) el.setAttribute(k, attrs[k]); return el; }
-function shape(who, p, r) {
-  return who === 'ai'
-    ? svgEl('rect', { x: p.x - r, y: p.y - r, width: r * 2, height: r * 2, transform: `rotate(45 ${p.x} ${p.y})`, class: 'mk-shape' })
-    : svgEl('circle', { cx: p.x, cy: p.y, r, class: 'mk-shape' });
+function shape(p, r) {
+  return svgEl('rect', { x: p.x - r, y: p.y - r, width: r * 2, height: r * 2, transform: `rotate(45 ${p.x} ${p.y})`, class: 'mk-shape' });
 }
 function drawMark(kind, who, p, p2) {
   // 只标 AI 的操作；自己的操作看画面就够了
   if (!p || who !== 'ai') return;
-  const g = svgEl('g', { class: `mk mk-${who}` });
+  const g = svgEl('g', { class: 'mk mk-ai' });
   if (kind === 'swipe' && p2) {
-    g.append(svgEl('line', { x1: p.x, y1: p.y, x2: p2.x, y2: p2.y, class: 'mk-line' }), svgEl('circle', { cx: p.x, cy: p.y, r: 7, class: 'mk-dot' }), shape(who, p2, 12));
+    g.append(svgEl('line', { x1: p.x, y1: p.y, x2: p2.x, y2: p2.y, class: 'mk-line' }), svgEl('circle', { cx: p.x, cy: p.y, r: 7, class: 'mk-dot' }), shape(p2, 12));
   } else {
-    g.append(shape(who, p, kind === 'long_press' ? 24 : 16));
+    g.append(shape(p, kind === 'long_press' ? 24 : 16));
     if (kind === 'long_press') g.append(svgEl('circle', { cx: p.x, cy: p.y, r: 36, class: 'mk-ring' }));
   }
-  if (who === 'ai') { const t = svgEl('text', { x: p.x + 26, y: p.y - 22, class: 'mk-tag' }); t.textContent = 'AI'; g.append(t); }
+  const t = svgEl('text', { x: p.x + 26, y: p.y - 22, class: 'mk-tag' }); t.textContent = 'AI'; g.append(t);
   marks.append(g);
   setTimeout(() => g.classList.add('out'), 1000);
   setTimeout(() => g.remove(), 1250);

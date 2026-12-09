@@ -228,20 +228,48 @@ pub(super) async fn status(ctx: &Arc<Ctx>, expected_udid: Option<&str>) -> Resul
 /// Bounded background `/api/status` probe scoped to `(udid, hid)`, verifying both request (`expect_udid`) and response
 /// device identity so a mid-flight device switch never mixes one device's status with another device's route/apps.
 pub(super) async fn sample_status(ctx: &Arc<Ctx>, udid: &str, hid: bool, timeout: Duration) -> Result<Value, String> {
+    let Some((zh, en)) = sample_status_localized(ctx, udid, hid, timeout).await? else {
+        // the phone was busy with an action: the page keeps what it showed and asks again
+        return Ok(json!({"busy": true}));
+    };
+    Ok(match ictl_l10n::lang() {
+        ictl_l10n::Lang::Zh => zh,
+        ictl_l10n::Lang::En => en,
+    })
+}
+
+/// Fetches `Request::Status` once on the background lane and renders both Chinese and English payloads (which differ
+/// only when `foreground_id` is SpringBoard, i.e. "主屏幕" vs "Home Screen"). Returns `Ok(None)` when the phone was
+/// busy with another action.
+pub(super) async fn sample_status_localized(
+    ctx: &Arc<Ctx>,
+    udid: &str,
+    hid: bool,
+    timeout: Duration,
+) -> Result<Option<(Value, Value)>, String> {
     if udid.is_empty() {
-        return Ok(status_json(&protocol::StatusData::default(), false));
+        let v = status_json(&protocol::StatusData::default(), false);
+        return Ok(Some((v.clone(), v)));
     }
     let status = match polled_for(&ctx.socket, Request::Status, timeout, Some(udid)).await? {
         Some(protocol::Data::Status(s)) => s,
-        // the phone was busy with an action: the page keeps what it showed and asks again
-        Some(protocol::Data::Busy) => return Ok(json!({"busy": true})),
+        Some(protocol::Data::Busy) => return Ok(None),
         _ => protocol::StatusData::default(),
     };
-    let mut v = status_json(&status, hid);
-    if let Some(id) = v["foreground_id"].as_str().map(str::to_owned) {
-        v["foreground"] = app_name(ctx, udid, &id).into();
+    let mut zh = status_json(&status, hid);
+    let mut en = zh.clone();
+    if let Some(id) = zh["foreground_id"].as_str().map(str::to_owned) {
+        if id == SPRINGBOARD {
+            let (name_zh, name_en) = events::both_langs(|| app_name(ctx, udid, &id));
+            zh["foreground"] = name_zh.into();
+            en["foreground"] = name_en.into();
+        } else {
+            let name = app_name(ctx, udid, &id);
+            zh["foreground"] = name.clone().into();
+            en["foreground"] = name.into();
+        }
     }
-    Ok(v)
+    Ok(Some((zh, en)))
 }
 
 pub(super) fn status_json(s: &protocol::StatusData, hid: bool) -> Value {

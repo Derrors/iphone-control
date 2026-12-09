@@ -320,12 +320,9 @@ pub async fn exchange_on_endpoint(
     };
     let result = match timeout {
         None => exchange.await,
-        Some(t) => tokio::time::timeout(t, exchange).await.unwrap_or_else(|_| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                ictl_l10n::trf!("守护进程 {} 秒内没有应答（可能正忙，例如正在启动 WDA 或重签）", "The daemon didn't answer within {} seconds (it may be busy, for example starting WDA or re-signing)", t.as_secs()),
-            ))
-        }),
+        Some(t) => tokio::time::timeout(t, exchange)
+            .await
+            .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, no_answer_text(t)))),
     };
     result.map_err(|source| {
         let delivery = match stage {
@@ -334,6 +331,15 @@ pub async fn exchange_on_endpoint(
         };
         ExchangeError { source, failure: ActionFailure { delivery, stage } }
     })
+}
+
+/// Localized message when the daemon fails to answer a control request within `timeout`.
+pub fn no_answer_text(timeout: std::time::Duration) -> String {
+    ictl_l10n::trf!(
+        "守护进程 {} 秒内没有应答（可能正忙，例如正在启动 WDA 或重签）",
+        "The daemon didn't answer within {} seconds (it may be busy, for example starting WDA or re-signing)",
+        timeout.as_secs()
+    )
 }
 
 fn add_task_keys(o: &mut serde_json::Map<String, serde_json::Value>) {

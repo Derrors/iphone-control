@@ -1285,7 +1285,7 @@ impl Daemon {
         gesture_start: bool,
     ) -> (Option<Rotation>, bool) {
         let udid = g.conn.device.as_ref().map(|d| d.udid.as_str());
-        let size = g.persisted.screen_size_for(udid);
+        let size = g.persisted.screen_for(udid);
         let changed = self.record_display_sample(g, size, rotation, gesture_start, RotationSource::SpringBoard).await;
         (rotation, changed)
     }
@@ -1303,7 +1303,7 @@ impl Daemon {
         // Other clients use the last known size for HID even on WDA versions without /rotation.
         if let (Some(size), Some(device)) = (size, &g.conn.device) {
             let udid = device.udid.clone();
-            if g.persisted.record_screen_size(&udid, size) {
+            if g.persisted.record_screen(&udid, size) {
                 g.persisted.save_async(self.cfg.state_file()).await;
             }
         }

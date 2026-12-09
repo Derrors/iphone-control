@@ -6,7 +6,6 @@ pub mod env;
 pub mod envfmt;
 pub mod instance;
 pub mod maintenance;
-pub mod models;
 mod paths;
 mod request;
 mod response;

@@ -49,7 +49,8 @@ use idevice::{
 pub use apps::AppInfo;
 pub use endpoint::{Endpoint, Link, list_devices, list_endpoints, list_endpoints_with, usbmuxd_running};
 pub use hid::{Button, HidSession};
-pub use ictl_ui::{Rotation, ScreenSize};
+pub use ictl_types::{DeviceInfo, ScreenSize};
+pub use ictl_ui::Rotation;
 pub use idevice::usbmuxd::UsbmuxdAddr;
 pub use media::{FULL_BITRATE, LOW_BANDWIDTH_BITRATE, ScreenFeed, ScreenFrame, hevc_codec, hevc_has_parameter_sets};
 pub use watch::{MuxEvent, watch_endpoints, watch_endpoints_at};
@@ -259,8 +260,6 @@ pub struct UsbDevice {
     pub udid: String,
     pub device_id: u32,
 }
-
-pub use ictl_protocol::{DeviceInfo, models};
 
 /// usbmuxd 地址：环境变量 `USBMUXD_SOCKET_ADDRESS` 优先，否则默认 `/var/run/usbmuxd`
 pub fn usbmuxd_addr() -> UsbmuxdAddr {

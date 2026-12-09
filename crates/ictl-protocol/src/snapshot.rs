@@ -4,59 +4,11 @@
 //! daemon snapshots without depending on `ictl-daemon` or the iOS device stack.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub use ictl_types::{DeviceInfo, DisplayGeometry, Link, ScreenSize};
 use serde::{Deserialize, Deserializer, Serialize};
-
-/// Device link type reported by usbmuxd or Wi-Fi discovery.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Link {
-    Usb,
-    Wifi,
-}
-
-impl fmt::Display for Link {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Usb => "USB",
-            Self::Wifi => "Wi-Fi",
-        })
-    }
-}
-
-/// Screen dimensions in logical points.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct ScreenSize {
-    pub width: f64,
-    pub height: f64,
-}
-
-impl ScreenSize {
-    /// Returns the portrait orientation `(min, max)`.
-    pub fn portrait(self) -> Self {
-        if self.width <= self.height { self } else { Self { width: self.height, height: self.width } }
-    }
-}
-
-/// Basic device metadata read from lockdown.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DeviceInfo {
-    pub udid: String,
-    pub name: String,
-    pub product_type: String,
-    pub product_version: String,
-}
-
-impl DeviceInfo {
-    /// iOS major version, or `0` if unparseable.
-    pub fn major_version(&self) -> u32 {
-        self.product_version.split('.').next().and_then(|s| s.parse().ok()).unwrap_or(0)
-    }
-}
 
 /// Device state machine state (`docs/architecture.md §3`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,15 +97,6 @@ impl DeviceState {
             Self::Unknown => ictl_l10n::tr!("未知状态（请升级客户端）", "Unknown state (upgrade client)").into(),
         }
     }
-}
-
-/// Logical points measured on this connection. A different id invalidates queued coordinates.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DisplayGeometry {
-    pub id: String,
-    pub width: f64,
-    pub height: f64,
-    pub rotation: u16,
 }
 
 /// Why this instance can't switch to a device: who owns it.

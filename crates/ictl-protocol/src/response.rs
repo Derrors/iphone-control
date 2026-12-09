@@ -1,5 +1,6 @@
 //! Control protocol response, outcome, structured data, task metadata, and screen stream frame types.
 
+pub use ictl_types::{ImageGeometry, ImageRegion};
 use serde::{Deserialize, Serialize};
 
 #[cfg(doc)]
@@ -86,27 +87,6 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         failure: Option<ActionFailure>,
     },
-}
-
-/// A rectangular region in screen points
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct ImageRegion {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-}
-
-/// Structured coordinate geometry for [`Response::Image`].
-/// An image pixel `(u, v)` corresponds to screen point `(region.x + u / coordinate_scale, region.y + v / coordinate_scale)`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ImageGeometry {
-    pub width: u32,
-    pub height: u32,
-    pub point_width: f64,
-    pub point_height: f64,
-    pub region: ImageRegion,
-    pub coordinate_scale: f64,
 }
 
 /// Delivery of the requested input. Acknowledging the input does not verify its effect on screen.

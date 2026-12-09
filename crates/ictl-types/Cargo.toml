@@ -1,0 +1,16 @@
+[package]
+name = "ictl-types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "跨 crate 共享的纯值类型（零 I/O，仅依赖 serde）：设备信息与机型表、连接类型、屏幕与图像几何"
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -16,13 +16,6 @@ impl Rect {
     }
 }
 
-impl ScreenSize {
-    /// 设备竖放时的尺寸（短边是宽）
-    pub fn portrait(self) -> Self {
-        Self { width: self.width.min(self.height), height: self.width.max(self.height) }
-    }
-}
-
 impl Rotation {
     pub fn from_degrees(z: f64) -> Option<Self> {
         if !z.is_finite() || z.fract() != 0.0 {

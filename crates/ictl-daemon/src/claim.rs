@@ -11,19 +11,213 @@
 //!
 //! The registry is read every round (one `readdir`): an instance being added is seen at once.
 
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use ictl_device::{Endpoint, Link};
 
 use crate::core::{Daemon, Inner};
-use crate::lease::{Claim, Holder};
+use crate::lease::{Claim, Holder, Lease};
 use crate::machine::DeviceState;
 
 /// How long a lease a probe holds is waited for in the background, and how often it is tried
 const PROBE_WAIT: Duration = Duration::from_secs(2);
 const PROBE_RETRY: Duration = Duration::from_millis(200);
+
+/// Single-lock coordinator for background probe-lease retries.
+///
+/// Replaces the former three separate fields (`claimed`, `claim_for`, `claiming: AtomicBool`):
+/// - Switching targets or calling [`Self::cancel_unless`] aborts the superseded task immediately and advances
+///   `generation`, preventing an old retry task from starving a new target or storing a stale lease/wakeup.
+/// - Task exit, abort, or panic clears only its own generation slot via [`TaskCleanup`], so a panic can never wedge
+///   background claiming permanently.
+/// - UDID comparisons are case-insensitive throughout (`eq_ignore_ascii_case`).
+#[derive(Default)]
+pub(crate) struct Claimer {
+    inner: Mutex<ClaimerState>,
+}
+
+#[derive(Default)]
+struct ClaimerState {
+    generation: u64,
+    target: Option<String>,
+    lease: Option<Lease>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+struct TaskCleanup {
+    claimer: Weak<Claimer>,
+    generation: u64,
+}
+
+impl Drop for TaskCleanup {
+    fn drop(&mut self) {
+        if let Some(claimer) = self.claimer.upgrade() {
+            let mut st = claimer.lock();
+            if st.generation == self.generation {
+                st.task = None;
+            }
+        }
+    }
+}
+
+impl Drop for Claimer {
+    fn drop(&mut self) {
+        let task = self.lock().task.take();
+        if let Some(h) = task {
+            h.abort();
+        }
+    }
+}
+
+impl Claimer {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ClaimerState> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Takes any lease acquired in the background if it belongs to `udid`, dropping any mismatched stale lease outside
+    /// the lock.
+    pub(crate) fn take_for(&self, udid: &str) -> Option<Lease> {
+        let taken = { self.lock().lease.take() };
+        taken.filter(|l| l.is_for(udid))
+    }
+
+    /// Cancels any background claim (and drops any acquired lease) that is not for `keep_udid`.
+    pub(crate) fn cancel_unless(&self, keep_udid: Option<&str>) {
+        let (aborted_task, dropped_lease) = {
+            let mut st = self.lock();
+            let task = if st.target.as_deref().is_some_and(|t| keep_udid.is_none_or(|u| !t.eq_ignore_ascii_case(u))) {
+                st.generation += 1;
+                st.target = None;
+                st.task.take()
+            } else {
+                None
+            };
+            let lease = if st.lease.as_ref().is_some_and(|l| keep_udid.is_none_or(|u| !l.is_for(u))) {
+                st.lease.take()
+            } else {
+                None
+            };
+            (task, lease)
+        };
+        if let Some(h) = aborted_task {
+            h.abort();
+        }
+        drop(dropped_lease);
+    }
+
+    /// Starts retrying `udid`'s lease in the background after a probe held it.
+    ///
+    /// Deduplicates when the same `udid` already has an active retry task or acquired lease; otherwise aborts any
+    /// superseded task immediately and starts retrying the new target.
+    pub(crate) fn start(
+        self: &Arc<Self>,
+        devices_dir: PathBuf,
+        udid: String,
+        holder: Holder,
+        wake: Arc<tokio::sync::Notify>,
+    ) {
+        self.start_with(udid, PROBE_WAIT, PROBE_RETRY, wake, move |u| {
+            let dir = devices_dir.clone();
+            let h = holder.clone();
+            async move { crate::lease::try_claim_async(&dir, &u, h).await }
+        });
+    }
+
+    fn start_with<F, Fut>(
+        self: &Arc<Self>,
+        udid: String,
+        wait: Duration,
+        retry: Duration,
+        wake: Arc<tokio::sync::Notify>,
+        mut probe: F,
+    ) where
+        F: FnMut(String) -> Fut + 'static,
+        Fut: std::future::Future<Output = std::io::Result<Claim>> + 'static,
+    {
+        let (old_task, old_lease) = {
+            let mut st = self.lock();
+            if st.target.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(&udid))
+                && (st.task.is_some() || st.lease.as_ref().is_some_and(|l| l.is_for(&udid)))
+            {
+                return;
+            }
+            let old_task = st.task.take();
+            let old_lease = st.lease.as_ref().is_some_and(|l| !l.is_for(&udid)).then(|| st.lease.take()).flatten();
+            st.generation += 1;
+            let my_gen = st.generation;
+            st.target = Some(udid.clone());
+            let weak = Arc::downgrade(self);
+            let handle = tokio::task::spawn_local(async move {
+                let _cleanup = TaskCleanup { claimer: weak.clone(), generation: my_gen };
+                let deadline = tokio::time::Instant::now() + wait;
+                while tokio::time::Instant::now() < deadline {
+                    if !retry.is_zero() {
+                        tokio::time::sleep(retry).await;
+                    }
+                    let Some(claimer) = weak.upgrade() else { return };
+                    if !claimer.still_active(my_gen, &udid) {
+                        return;
+                    }
+                    match probe(udid.clone()).await {
+                        Ok(Claim::Got(l)) => {
+                            if claimer.store_if_current(my_gen, &udid, l) {
+                                wake.notify_one();
+                            }
+                            return;
+                        }
+                        Ok(Claim::Held(Some(h))) if !h.is_probe() => return,
+                        Ok(Claim::Held(_)) => {}
+                        Err(_) => return,
+                    }
+                }
+            });
+            st.task = Some(handle);
+            (old_task, old_lease)
+        };
+        if let Some(h) = old_task {
+            h.abort();
+        }
+        drop(old_lease);
+    }
+
+    fn still_active(&self, expected_gen: u64, udid: &str) -> bool {
+        let st = self.lock();
+        st.generation == expected_gen && st.target.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(udid))
+    }
+
+    fn store_if_current(&self, expected_gen: u64, udid: &str, lease: Lease) -> bool {
+        let (stored, to_drop) = {
+            let mut st = self.lock();
+            if st.generation == expected_gen && st.target.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(udid)) {
+                (true, st.lease.replace(lease))
+            } else {
+                (false, Some(lease))
+            }
+        };
+        drop(to_drop);
+        stored
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_for_test(&self, udid: &str, lease: Lease) {
+        let mut st = self.lock();
+        st.generation += 1;
+        st.target = Some(udid.to_owned());
+        st.lease = Some(lease);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn target(&self) -> Option<String> {
+        self.lock().target.clone()
+    }
+
+    #[cfg(test)]
+    fn has_task(&self) -> bool {
+        self.lock().task.is_some()
+    }
+}
 
 /// What this round controls ([`Daemon::round_target`])
 pub(crate) enum Round {
@@ -88,15 +282,7 @@ impl Daemon {
     /// A background claim (and what it got) that isn't for `udid` is cancelled: the lease let go of, so a device
     /// waited for once isn't held idle while another one is controlled
     fn cancel_claim_unless(&self, udid: Option<&str>) {
-        let mut target = self.claim_for.lock().unwrap_or_else(|p| p.into_inner());
-        if target.as_deref().is_some_and(|t| udid.is_none_or(|u| !t.eq_ignore_ascii_case(u))) {
-            *target = None;
-        }
-        drop(target);
-        let mut got = self.claimed.lock().unwrap_or_else(|p| p.into_inner());
-        if got.as_ref().is_some_and(|l| udid.is_none_or(|u| !l.is_for(u))) {
-            *got = None;
-        }
+        self.claimer.cancel_unless(udid);
     }
 
     /// The device this round controls, with its lease taken
@@ -248,10 +434,9 @@ impl Daemon {
         if self.gate.in_progress() > 0 {
             return Leased::NotNow;
         }
-        let waited = self.claimed.lock().unwrap_or_else(|p| p.into_inner()).take();
-        let claim = match waited {
-            Some(l) if l.is_for(udid) => Ok(Claim::Got(l)),
-            _ => crate::lease::try_claim_async(&self.cfg.devices_dir(), udid, self.holder(g)).await,
+        let claim = match self.claimer.take_for(udid) {
+            Some(l) => Ok(Claim::Got(l)),
+            None => crate::lease::try_claim_async(&self.cfg.devices_dir(), udid, self.holder(g)).await,
         };
         match claim {
             Ok(Claim::Got(lease)) => {
@@ -293,37 +478,7 @@ impl Daemon {
     /// A probe (another instance reading the device's details for a moment) holds the lease: it is tried again in the
     /// background for a short while, without holding up the round or the requests behind it; the next round takes it
     fn claim_later(self: &Arc<Self>, udid: String, holder: Holder) {
-        if self.claiming.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        *self.claim_for.lock().unwrap_or_else(|p| p.into_inner()) = Some(udid.clone());
-        let d = self.clone();
-        tokio::task::spawn_local(async move {
-            let deadline = tokio::time::Instant::now() + PROBE_WAIT;
-            while tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(PROBE_RETRY).await;
-                // cancelled: another device was chosen meanwhile
-                if d.claim_for.lock().unwrap_or_else(|p| p.into_inner()).as_deref() != Some(udid.as_str()) {
-                    break;
-                }
-                match crate::lease::try_claim_async(&d.cfg.devices_dir(), &udid, holder.clone()).await {
-                    Ok(Claim::Got(l)) => {
-                        // kept only while it is still the one wanted (checked with the target's lock held, as a
-                        // cancellation takes it before it drops what was got)
-                        let target = d.claim_for.lock().unwrap_or_else(|p| p.into_inner());
-                        if target.as_deref() == Some(udid.as_str()) {
-                            *d.claimed.lock().unwrap_or_else(|p| p.into_inner()) = Some(l);
-                            d.wake.notify_one();
-                        }
-                        break;
-                    }
-                    Ok(Claim::Held(Some(h))) if !h.is_probe() => break,
-                    Ok(Claim::Held(_)) => {}
-                    Err(_) => break,
-                }
-            }
-            d.claiming.store(false, Ordering::SeqCst);
-        });
+        self.claimer.start(self.cfg.devices_dir(), udid, holder, self.wake.clone());
     }
 
     /// No device and no lease any more: the session goes, the streams end, work let in under the lease is no longer
@@ -357,5 +512,187 @@ impl Daemon {
         {
             tracing::debug!("describing the lease of {} failed: {e}", l.udid());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+    use crate::lease::try_claim;
+
+    const A: &str = "00008130-00000000000000AA";
+    const B: &str = "00008130-00000000000000BB";
+
+    async fn local<F: std::future::Future>(f: F) -> F::Output {
+        tokio::task::LocalSet::new().run_until(f).await
+    }
+
+    fn temp_devices_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ictl-claimer-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Switching from target A to target B while A's retry task is active aborts A immediately instead of starving B
+    /// behind an occupied `claiming` flag, and acquires B's lease and wakes the supervisor.
+    #[tokio::test]
+    async fn claimer_target_switch_aborts_previous_task_immediately_without_starving_new_target() {
+        local(async {
+            let dir = temp_devices_dir("switch");
+            let claimer = Arc::new(Claimer::default());
+            let a_entered = Arc::new(tokio::sync::Notify::new());
+            let a_dropped = Arc::new(AtomicBool::new(false));
+            let wake_a = Arc::new(tokio::sync::Notify::new());
+
+            struct DropFlag(Arc<AtomicBool>);
+            impl Drop for DropFlag {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+
+            {
+                let entered = a_entered.clone();
+                let dropped = a_dropped.clone();
+                claimer.start_with(A.into(), Duration::from_secs(5), Duration::ZERO, wake_a, move |_| {
+                    let entered = entered.clone();
+                    let dropped = dropped.clone();
+                    async move {
+                        let _flag = DropFlag(dropped);
+                        entered.notify_one();
+                        std::future::pending::<std::io::Result<Claim>>().await
+                    }
+                });
+            }
+            tokio::time::timeout(Duration::from_secs(1), a_entered.notified()).await.expect("task A started");
+
+            // Immediately switch to B while task A is parked.
+            let wake_b = Arc::new(tokio::sync::Notify::new());
+            let b_notified = wake_b.notified();
+            tokio::pin!(b_notified);
+            b_notified.as_mut().enable();
+            {
+                let d = dir.clone();
+                claimer.start_with(B.into(), Duration::from_secs(5), Duration::ZERO, wake_b.clone(), move |u| {
+                    let d = d.clone();
+                    async move { try_claim(&d, &u, Holder::instance("default")) }
+                });
+            }
+            tokio::time::timeout(Duration::from_secs(1), b_notified)
+                .await
+                .expect("target switch must not starve new target B");
+            assert!(a_dropped.load(Ordering::SeqCst), "superseded task A must be aborted immediately");
+            let lease_b = claimer.take_for(B).expect("lease for B must be stored");
+            assert!(lease_b.is_for(B));
+            drop(lease_b);
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+        .await;
+    }
+
+    /// If a claim is cancelled right as its probe returns `Claim::Got(lease)`, the generation check rejects the stale
+    /// completion, drops the lease immediately (freeing the flock), and never triggers `wake`.
+    #[tokio::test]
+    async fn claimer_stale_completion_after_cancel_drops_lease_and_never_wakes() {
+        local(async {
+            let dir = temp_devices_dir("stale");
+            let claimer = Arc::new(Claimer::default());
+            let wake = Arc::new(tokio::sync::Notify::new());
+            let notified = wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let finished = Arc::new(tokio::sync::Notify::new());
+
+            {
+                let c = claimer.clone();
+                let d = dir.clone();
+                let done = finished.clone();
+                claimer.start_with(A.into(), Duration::from_secs(5), Duration::ZERO, wake.clone(), move |u| {
+                    let c = c.clone();
+                    let d = d.clone();
+                    let done = done.clone();
+                    async move {
+                        let res = try_claim(&d, &u, Holder::instance("default"));
+                        // Cancel for another target right before returning `Claim::Got(lease)` (no await in between)
+                        // so `store_if_current` observes the generation mismatch deterministically.
+                        c.cancel_unless(Some(B));
+                        done.notify_one();
+                        res
+                    }
+                });
+            }
+            tokio::time::timeout(Duration::from_secs(1), finished.notified()).await.expect("probe ran");
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            tokio::select! {
+                biased;
+                () = &mut notified => panic!("stale completion after cancel must not wake supervisor"),
+                () = tokio::task::yield_now() => {}
+            }
+            assert!(claimer.take_for(A).is_none(), "stale lease must not be stored");
+            assert!(
+                matches!(try_claim(&dir, A, Holder::instance("probe")), Ok(Claim::Got(_))),
+                "stale lease flock must be dropped immediately"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+        .await;
+    }
+
+    /// A panic inside a background probe clears the task slot via RAII so subsequent retries (including mixed-case
+    /// UDIDs) can restart cleanly instead of remaining permanently wedged.
+    #[tokio::test]
+    async fn claimer_task_panic_clears_slot_via_raii_allowing_restart() {
+        local(async {
+            let dir = temp_devices_dir("panic");
+            let claimer = Arc::new(Claimer::default());
+            let wake = Arc::new(tokio::sync::Notify::new());
+            let panicked = Arc::new(tokio::sync::Notify::new());
+
+            {
+                let p = panicked.clone();
+                claimer.start_with(A.into(), Duration::from_secs(5), Duration::ZERO, wake.clone(), move |_| {
+                    let p = p.clone();
+                    async move {
+                        p.notify_one();
+                        panic!("simulated probe panic");
+                    }
+                });
+            }
+            tokio::time::timeout(Duration::from_secs(1), panicked.notified()).await.expect("panicking probe ran");
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!claimer.has_task(), "RAII TaskCleanup must clear task slot after panic");
+
+            // Restart with lowercase UDID: case-insensitive match must succeed and wake.
+            let notified = wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let d = dir.clone();
+                claimer.start_with(
+                    A.to_ascii_lowercase(),
+                    Duration::from_secs(5),
+                    Duration::ZERO,
+                    wake.clone(),
+                    move |u| {
+                        let d = d.clone();
+                        async move { try_claim(&d, &u, Holder::instance("default")) }
+                    },
+                );
+            }
+            tokio::time::timeout(Duration::from_secs(1), notified)
+                .await
+                .expect("restarted claimer after panic must acquire lease and wake");
+            let lease_a = claimer.take_for(A).expect("case-insensitive take_for must return lease");
+            assert!(lease_a.is_for(A));
+            drop(lease_a);
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+        .await;
     }
 }

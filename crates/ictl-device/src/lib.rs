@@ -719,12 +719,18 @@ impl Device {
     }
 
     /// 已安装的 App。`include_system` 为 false 只列用户 App，为 true 只列系统 App（含 `SBAppTags: ["hidden"]`
-    /// 系统服务供进程反查，展示层再过滤）。走 `Browse` + `ReturnAttributes` 仅拉取必需字段，比全量 `Lookup` 快 3–4 倍。
+    /// 系统服务供进程反查，展示层再过滤）。走 `Browse` + `ReturnAttributes` 仅拉取必需字段，比全量 `Lookup` 快 3–4 倍；
+    /// 直接通过 `proxy.idevice` 读分块响应，避免 `idevice::InstallationProxyClient::browse` 在末尾 `Status=Complete`
+    /// 刷误报 WARN 并在中途 `Error` 时静默返回截断列表。
     pub async fn list_apps(&self, include_system: bool) -> Result<Vec<AppInfo>> {
         limit(ictl_l10n::text!("列出 App", "list apps"), Duration::from_secs(30), async {
             let mut proxy = InstallationProxyClient::connect(&*self.provider).await?;
-            let opts = browse_apps_options(include_system);
-            Ok(apps::parse_apps_list(proxy.browse(Some(opts)).await?))
+            let mut cmd = plist::Dictionary::new();
+            cmd.insert("Command".into(), plist::Value::String("Browse".into()));
+            cmd.insert("ClientOptions".into(), browse_apps_options(include_system));
+            send_idevice_plist(&mut proxy.idevice, &plist::Value::Dictionary(cmd)).await?;
+            let raw = collect_browse_apps(&mut proxy.idevice).await?;
+            Ok(apps::parse_apps_list(raw))
         })
         .await
     }
@@ -1330,6 +1336,91 @@ fn process_starts_of(data: Option<&plist::Value>) -> std::collections::HashMap<u
         .unwrap_or_default()
 }
 
+/// Maximum single plist payload accepted from `installation_proxy` `Browse` (matches `idevice::Idevice::read_plist`).
+const MAX_BROWSE_PLIST_LEN: usize = 64 * 1024 * 1024;
+
+/// Sends a length-prefixed XML plist over an established [`idevice::Idevice`] service connection.
+async fn send_idevice_plist(idevice: &mut idevice::Idevice, msg: &plist::Value) -> Result<()> {
+    let mut body = Vec::new();
+    msg.to_writer_xml(&mut body).map_err(|e| DeviceError::Idevice(e.to_string()))?;
+    let len = u32::try_from(body.len()).map_err(|_| DeviceError::Idevice("browse request too large".into()))?;
+    let mut framed = Vec::with_capacity(4 + body.len());
+    framed.extend_from_slice(&len.to_be_bytes());
+    framed.extend_from_slice(&body);
+    idevice.send_raw(&framed).await?;
+    Ok(())
+}
+
+/// Reads one length-prefixed XML/binary plist dictionary over an established [`idevice::Idevice`] service connection.
+async fn read_idevice_plist(idevice: &mut idevice::Idevice) -> Result<plist::Dictionary> {
+    let hdr = idevice.read_raw(4).await?;
+    let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    if len > MAX_BROWSE_PLIST_LEN {
+        return Err(DeviceError::Idevice(format!("oversized plist response ({len} bytes)")));
+    }
+    let body = idevice.read_raw(len).await?;
+    let val: plist::Value =
+        plist::from_bytes(&body).map_err(|e| DeviceError::Idevice(format!("invalid plist response: {e}")))?;
+    val.into_dictionary().ok_or_else(|| DeviceError::Idevice("unexpected non-dictionary plist response".into()))
+}
+
+trait BrowseReader: Send {
+    fn read_response(&mut self) -> impl std::future::Future<Output = Result<plist::Dictionary>> + Send;
+}
+
+impl BrowseReader for idevice::Idevice {
+    async fn read_response(&mut self) -> Result<plist::Dictionary> {
+        read_idevice_plist(self).await
+    }
+}
+
+/// Reads chunked `installation_proxy` `Browse` responses until `Status == "Complete"`.
+///
+/// Unlike `idevice::InstallationProxyClient::browse` (which warns and breaks on any chunk lacking `CurrentList`,
+/// emitting a spurious `WARN` on the final `{"Status": "Complete"}` frame and silently returning truncated lists on
+/// `{"Error": ...}`), this checks `Error` first, appends any `CurrentList` entries, finishes cleanly on
+/// `Status == "Complete"` (including when the final frame also carries `CurrentList`), and rejects unexpected frames.
+async fn collect_browse_apps<R: BrowseReader>(reader: &mut R) -> Result<Vec<plist::Value>> {
+    let mut values = Vec::new();
+    loop {
+        let mut res = reader.read_response().await?;
+        if let Some(err) = res.get("Error") {
+            let code = match err {
+                plist::Value::String(s) => s.clone(),
+                plist::Value::Integer(n) => res
+                    .get("ErrorString")
+                    .and_then(plist::Value::as_string)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| n.to_string()),
+                other => format!("{other:?}"),
+            };
+            if matches!(code.as_str(), "PasswordProtected" | "DeviceLocked") {
+                return Err(DeviceError::PasswordProtected);
+            }
+            let msg = match res.get("ErrorDescription").and_then(plist::Value::as_string) {
+                Some(desc) if !desc.is_empty() => format!("{code} ({desc})"),
+                _ => code,
+            };
+            return Err(DeviceError::Idevice(format!("installation_proxy Browse failed: {msg}")));
+        }
+        let has_list = if let Some(list) = res.remove("CurrentList").and_then(plist::Value::into_array) {
+            values.extend(list);
+            true
+        } else {
+            false
+        };
+        if res.get("Status").and_then(plist::Value::as_string) == Some("Complete") {
+            return Ok(values);
+        }
+        if !has_list {
+            return Err(DeviceError::Idevice(format!(
+                "UnexpectedResponse: installation_proxy Browse frame lacked CurrentList and Status=Complete (keys: {:?})",
+                res.keys().collect::<Vec<_>>()
+            )));
+        }
+    }
+}
+
 /// `ClientOptions` passed to `installation_proxy`'s `Browse` command so the phone only serializes the 7 fields
 /// `ictl-device` actually uses instead of 40+ full Info.plist keys per app.
 fn browse_apps_options(include_system: bool) -> plist::Value {
@@ -1756,5 +1847,110 @@ mod tests {
                 assert!(attrs.contains(&req), "missing attribute {req} in {attrs:?}");
             }
         }
+    }
+
+    /// B2-7: `collect_browse_apps` handles chunked `CurrentList` + `Status=Complete` (with or without a final
+    /// `CurrentList`), empty `Complete`-only responses, mid-stream `Error` (failing instead of returning partial
+    /// results), `PasswordProtected`, unexpected frames, and framed plist round-trip over `idevice::Idevice`.
+    #[tokio::test]
+    async fn browse_apps_collects_chunks_and_fails_on_error_or_unexpected_frame() {
+        use std::collections::VecDeque;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct VecReader(VecDeque<plist::Dictionary>);
+        impl BrowseReader for VecReader {
+            async fn read_response(&mut self) -> Result<plist::Dictionary> {
+                self.0.pop_front().ok_or_else(|| DeviceError::Idevice("unexpected EOF in test reader".into()))
+            }
+        }
+
+        let app_val = |bid: &str| {
+            let mut d = plist::Dictionary::new();
+            d.insert("CFBundleIdentifier".into(), plist::Value::String(bid.into()));
+            d.insert("CFBundleDisplayName".into(), plist::Value::String(bid.into()));
+            plist::Value::Dictionary(d)
+        };
+        let chunk = |apps: Vec<plist::Value>, status: &str| {
+            let mut d = plist::Dictionary::new();
+            d.insert("CurrentList".into(), plist::Value::Array(apps));
+            d.insert("Status".into(), plist::Value::String(status.into()));
+            d
+        };
+        let status_only = |status: &str| {
+            let mut d = plist::Dictionary::new();
+            d.insert("Status".into(), plist::Value::String(status.into()));
+            d
+        };
+
+        // 1. Normal multi-chunk response ending with `{"Status": "Complete"}` (no CurrentList on final frame).
+        let mut r = VecReader(VecDeque::from([
+            chunk(vec![app_val("com.a"), app_val("com.b")], "Browsing"),
+            chunk(vec![app_val("com.c")], "Browsing"),
+            status_only("Complete"),
+        ]));
+        let got = collect_browse_apps(&mut r).await.unwrap();
+        let bids: Vec<_> = apps::parse_apps_list(got).into_iter().map(|a| a.bundle_id).collect();
+        assert_eq!(bids, vec!["com.a", "com.b", "com.c"]);
+
+        // 2. Final `Status=Complete` frame also carrying a `CurrentList` appends it before completing.
+        let mut r = VecReader(VecDeque::from([chunk(vec![app_val("com.only")], "Complete")]));
+        let got = collect_browse_apps(&mut r).await.unwrap();
+        let bids: Vec<_> = apps::parse_apps_list(got).into_iter().map(|a| a.bundle_id).collect();
+        assert_eq!(bids, vec!["com.only"]);
+
+        // 3. Empty list: single `{"Status": "Complete"}` frame returns Ok(empty).
+        let mut r = VecReader(VecDeque::from([status_only("Complete")]));
+        assert!(collect_browse_apps(&mut r).await.unwrap().is_empty());
+
+        // 4. Mid-stream Error frame MUST return Err carrying Error + ErrorDescription, NEVER truncated Ok(partial).
+        let mut err_frame = plist::Dictionary::new();
+        err_frame.insert("Error".into(), plist::Value::String("APIInternalError".into()));
+        err_frame.insert("ErrorDescription".into(), plist::Value::String("browse aborted mid-stream".into()));
+        let mut r = VecReader(VecDeque::from([chunk(vec![app_val("com.partial")], "Browsing"), err_frame]));
+        let err = collect_browse_apps(&mut r).await.unwrap_err().to_string();
+        assert!(err.contains("APIInternalError") && err.contains("browse aborted mid-stream"), "{err}");
+
+        // 4b. Device-locked Error maps to DeviceError::PasswordProtected.
+        let mut locked = plist::Dictionary::new();
+        locked.insert("Error".into(), plist::Value::String("PasswordProtected".into()));
+        let mut r = VecReader(VecDeque::from([locked]));
+        assert!(matches!(collect_browse_apps(&mut r).await, Err(DeviceError::PasswordProtected)));
+
+        // 5. Unexpected frame (neither CurrentList nor Complete nor Error) fails with UnexpectedResponse.
+        let mut r = VecReader(VecDeque::from([status_only("Browsing")]));
+        let err = collect_browse_apps(&mut r).await.unwrap_err().to_string();
+        assert!(err.contains("UnexpectedResponse"), "{err}");
+
+        // 6. Wire round-trip over real `idevice::Idevice` framing (`send_idevice_plist` + `collect_browse_apps`).
+        let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+        let mut dev = idevice::Idevice::new(Box::new(ours), "test-browse");
+        let server = tokio::spawn(async move {
+            let mut len_buf = [0u8; 4];
+            theirs.read_exact(&mut len_buf).await.unwrap();
+            let req_len = u32::from_be_bytes(len_buf) as usize;
+            let mut req_bytes = vec![0u8; req_len];
+            theirs.read_exact(&mut req_bytes).await.unwrap();
+            let req: plist::Value = plist::from_bytes(&req_bytes).unwrap();
+            assert_eq!(
+                req.as_dictionary().and_then(|d| d.get("Command")).and_then(plist::Value::as_string),
+                Some("Browse")
+            );
+
+            for frame in [chunk(vec![app_val("com.wire")], "Browsing"), status_only("Complete")] {
+                let mut body = Vec::new();
+                plist::Value::Dictionary(frame).to_writer_binary(&mut body).unwrap();
+                theirs.write_all(&(body.len() as u32).to_be_bytes()).await.unwrap();
+                theirs.write_all(&body).await.unwrap();
+            }
+            theirs.flush().await.unwrap();
+        });
+        let mut cmd = plist::Dictionary::new();
+        cmd.insert("Command".into(), plist::Value::String("Browse".into()));
+        cmd.insert("ClientOptions".into(), browse_apps_options(true));
+        send_idevice_plist(&mut dev, &plist::Value::Dictionary(cmd)).await.unwrap();
+        let raw = collect_browse_apps(&mut dev).await.unwrap();
+        server.await.unwrap();
+        let bids: Vec<_> = apps::parse_apps_list(raw).into_iter().map(|a| a.bundle_id).collect();
+        assert_eq!(bids, vec!["com.wire"]);
     }
 }

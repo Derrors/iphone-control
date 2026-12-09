@@ -73,7 +73,7 @@ class InstallerTest(unittest.TestCase):
                    b'echo "$*" >> "$INSTALL_LOG"\n'
                    b'job="$XDG_CONFIG_HOME/iphone-control/update-job.sh"\n'
                    b'case "$*" in "update schedule"|"update policy notify")\n'
-                   b'  printf "#!/bin/sh\\n# iphone-control update job\\nexe=\'%s\'\\n" "$0" > "$job";;\n'
+                   b'  printf "#!/bin/sh\\n# iphone-control update job\\nexe=\'%s\'\\n" "$0" > "$job" && chmod 600 "$job";;\n'
                    b'  "update policy manual") rm -f "$job";;\nesac\n'
                    b'if [ "$*" = "update check --json" ]; then\n'
                    b'  if [ -n "$FIXTURE_CHECK_ERROR" ]; then\n'
@@ -233,6 +233,7 @@ class InstallerTest(unittest.TestCase):
         self.install("--no-service")
         contents = "#!/bin/sh\n# iphone-control update job\nexe=/other/iphone-control\n"
         job.write_text(contents)
+        job.chmod(0o600)
         self.log.write_text("")
         self.install("--uninstall")
         self.assertEqual(job.read_text(), contents)
@@ -275,12 +276,16 @@ class InstallerTest(unittest.TestCase):
         path = self.root / "daemon-service"
         script = f'set -a; f="$HOME/.config/iphone-control/env"; [ -f "$f" ] && . "$f"; set +a; exec "{binary}" daemon'
         path.write_bytes(plistlib.dumps(dict(Label=installer.LABEL, ProgramArguments=["/bin/sh", "-c", script])))
+        path.chmod(0o644)
         self.assertTrue(installer.owns_service(path, binary, "launchd"))
         self.assertFalse(installer.owns_service(path, self.binary, "launchd"))
         path.write_text(f"# Written by iphone-control. Settings: ~/.config/iphone-control/env\n"
                         f"[Service]\nExecStart={binary} daemon\n")
+        path.chmod(0o644)
         self.assertTrue(installer.owns_service(path, binary, "systemd"))
         self.assertFalse(installer.owns_service(path, self.binary, "systemd"))
+        path.chmod(0o664)
+        self.assertFalse(installer.owns_service(path, binary, "systemd"))
 
     def test_uninstall_removes_verified_update_files(self):
         self.install()

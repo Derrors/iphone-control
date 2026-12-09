@@ -359,6 +359,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let bin = dir.path().canonicalize().unwrap().join("iphone-control");
         fs::write(&bin, b"original").unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();

@@ -171,6 +171,7 @@ fn spawn_fixture(spawn: impl Fn() -> io::Result<Child>) -> io::Result<Child> {
 impl Fixture {
     fn new(reported: &str) -> Self {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let base = dir.path().canonicalize().unwrap();
         let bin = base.join("iphone-control");
         let candidate = base.join("patch");

@@ -36,8 +36,8 @@
 | **Q1** | **Workspace Crate 拆分与 `Daemon` 内部重构** | **彻底做，严守不碎片化边界（已记 D24）** | - **建 `ictl-types`（D24 取代 D22）**：实际服务 `ictl-device`、`ictl-ui`、`ictl-protocol` 三方并合并双份 `ScreenSize`。准入铁律：仅依赖 `serde`、无 I/O、至少 2 个 crate 使用。<br>- **拆 `ictl-tasks`（~4.6k LOC）与 `ictl-imaging`（~0.9k LOC）**：前者零设备依赖且是安全核心状态机（独立 error 类型）；后者隔离重编译依赖 `image`。<br>- **`procgroup` 下沉 + 有条件建 `ictl-host`**：拆 `ictl-host` 的硬判据是**至少让 1 个 crate 彻底去掉对 `ictl-protocol` 的依赖**（做不到就不建 `ictl-host`，直接把 `procgroup` 下沉进 `ictl-fs` / 可重命名 `ictl-sys`，避免三个并列宿主 crate）。<br>- **不建 `ictl-ffmpeg`**：`ictl-video` 仅依赖 `ictl-fs`/`l10n`/`protocol` 等轻依赖、无 `hyper` 且不反向依赖 `daemon`，不存在倒挂；为 200 行拆 crate 属过度碎片化。<br>- **`clap` 改可选 `cli` feature**，不在 `apps/iphone-control` 维护镜像枚举。<br>- **`Daemon` 内部**：计数闸门 → `Claimer`/`Registry`/`RotationWatcher` → 逐项定性 `JoinSet` → 仅耦合字段收紧为状态转移方法 + `latch -> inner` 组合入口 → `B1-7(2)`。保留 `plume` 的 `spawn_blocking + block_on`（Tokio 推荐的 `!Send` 做法，非 hack）。 |
 | **Q2** | **`tasks/scope.rs` `Check::Always` 对无范围任务的行为** | **仅对任务内（Actor）`UninstallApp` 无论有无范围均强制确认（P2）** | 开启 `IPHONE_CONTROL_DEV_TOOLS=1` 时，控制台 `dontAsk` 模式下无范围任务卸载并删数据会零确认且不可逆；`InstallApp` 需主机已有 `.ipa` 路径而 agent 无文件工具，维持仅范围任务询问；非任务调用照旧由客户端确认。同步修正 `scope.rs` 注释与 `docs/task-control.md` §5.5。 |
 | **Q3** | **控制台 Claude Code 隔离对齐 D23** | **仅用本机假模型验证，严禁登录用户真实 AI 账号（落地写 ADR D27）** | **红线：用户明确不允许登录用户的真实 AI 账号**。针对本机 Claude Code `2.1.340` 仅通过本机假模型（`ANTHROPIC_BASE_URL`）+ hook/插件探针验证隔离效果：对确定不影响订阅/OAuth 登录且经假模型证实有效的隔离参数（如 `--settings '{"disableAllHooks":true,...}'`、`--disable-slash-commands` 等）直接落地；对可能影响真实 OAuth 认证链路的激进开关（如 `--restricted`），因禁止实测用户账号，**绝不盲目开启**，将调研结论与用户自测方法写入 ADR D27。 |
-| **Q4** | **`vendor/apple-codesign` 裁剪** | **彻底裁剪，不向上游提 PR（已记 D25）** | 1. 优先用纯增量 `#[cfg(feature = "remote-signing")]` 门控并由 `plume_core` 关闭（如需改大面积代码也可像 `idevice`/`jktcp` 一样转为自维护 fork 服务本项目，不向上游提 PR）；<br>2. 对比 `Cargo.lock` 必须真正移出 `spake2`/`curve25519-dalek` 并删掉 `.cargo/audit.toml` 豁免；<br>3. macOS CI 必须编译通过；<br>4. 所有改动登记在 `THIRD_PARTY.md`。 |
-| **Q5** | **0.3.x 兼容双写与无过期 `v1`/`v2` cookie** | **本轮直接彻底删除，不留过渡期 `compat` 模块（已记 D26）** | 1. 先拆分 `auth.rs` 中 Bearer 内部会话标识（`Who::session` / `knows()`）与浏览器 cookie，随后**彻底删除无过期静态 `v1`/`v2` cookie**（仅签发并接受服务端 30 天过期的 `v3` cookie；旧会话重新登录一次即可）；<br>2. **彻底删除** `state.json` 的 0.3.x 降级兼容双写字段（`screen`/`screen_udid`、`last_resign` 及旧格式重叠 WDA 字段）与 `ictl-unlock` 的 `UNLOCK-DISABLED` 兼容影子逻辑；<br>3. 在下版 `CHANGELOG` 与文档写明不再支持降级回 0.3.x。 |
+| **Q4** | **`vendor/apple-codesign` 裁剪** | **彻底裁剪，不向上游提 PR（已记 D25）** | 1. 优先以纯增量 `#[cfg(feature = "remote-signing")]` 门控并由 `plume_core` 关闭（默认开启以保原语义）；**若实作中发现须改语义（不止加 `cfg`）则先停下，向用户报告「维持现状」与「新建自维护 `apple-codesign` fork」两个选项由用户决定（新建 GitHub 仓库为对外操作，须用户批准）**；<br>2. 对比 `Cargo.lock` 必须真正移出 `spake2`/`curve25519-dalek` 并删掉 `.cargo/audit.toml` 豁免；<br>3. macOS CI 必须编译通过；<br>4. 所有改动登记在 `THIRD_PARTY.md`。 |
+| **Q5** | **0.3.x 降级双写与无过期 `v1`/`v2` cookie** | **本轮删净降级写入与 `v1`/`v2` cookie，保留升级单向安全迁移（已记 D26）** | 1. 先拆分 `auth.rs` 中 Bearer 内部会话标识（`Who::session` / `knows()`）与浏览器 cookie，随后**彻底删除无过期静态 `v1`/`v2` cookie**（仅签发并接受服务端 30 天过期的 `v3` cookie；旧会话重新登录一次即可）；<br>2. **`ictl-unlock` 只删降级写入**：不再写/维护 `logs/UNLOCK-DISABLED` 影子文件，**保留升级读入为一次性迁移**（无 `ictl-shadow v2` 标记的旧影子转成 `LEGACY` 后删除，迁移失败照旧按全部停用处理守住 #25 不变量；本版写过的 `v2` 影子确认记录齐全后删除，并重写 `settled()` 避免残留旧 `v2` 影子致永久停用）；<br>3. **`state.json` 只删旧字段写入**：不再双写 `screen`/`screen_udid`、`last_resign`、`detached_wda`/`detached_wdas` 等旧格式；**读取保留加载期单向迁移**并入新字段（确保旧版后台 WDA 接管与状态不丢）；<br>4. 下版 `CHANGELOG` 写明「不再支持降级回 0.3.x，从旧版本直接升级仍然安全」。 |
 | **Q6** | **自维护 `Derrors/idevice` / `Derrors/jktcp` 协同** | **分两批推进：基础加固批 + 对比报告驱动的协议整合批（已记 D25）** | fork 服务本项目、不向上游提 PR，但仍以工程洁净度控制分叉复杂度并登记 `THIRD_PARTY.md`：先集中发一次低风险加固 tag（`jktcp v0.1.8-3` + `idevice v0.1.68-7`）并两台真机全回归；随后对 HEVC RTP（`media.rs` vs `idevice/display_stream/hevc.rs`）和 DTX（`ictl-ax/dtx.rs` vs `idevice/dvt/message.rs`）先出逐项对比报告再定整合方向，`LockdownClient::start_service_stream`（`lockdown.rs:388` 已有）直接在 `iphone-control` 接线，Wi-Fi MTU 纯凭真机压测数据决策。 |
 
 ---
@@ -48,7 +48,7 @@
 
 | 阶段 | 核心目标 | 包含 PR / 任务 | 验收门槛 |
 |---|---|---|---|
-| **阶段 0** | 架构决策与方案落盘（PR-0） | 写 D24（取代 D22）、D25（fork 与 `apple-codesign`）、D26（彻底删除 0.3.x 兼容）并提交定稿方案 | 纯文档 PR，无代码变化 |
+| **阶段 0** | 架构决策与方案落盘（PR-0） | 写 D24（取代 D22）、D25（fork 与 `apple-codesign`）、D26（删 0.3.x 降级写入并保留安全升级迁移）并提交定稿方案 | 纯文档 PR，无代码变化 |
 | **阶段 1** | 缺陷止血与安全收口（先修行为） | PR-1（守护进程 + `plume_core`）→ PR-2（原生设备层 + `Route::Hid`）→ PR-3（viewer/视频/远端/前端）→ PR-4（安全 Q2+Q3） | 变异测试钉住；PR-2 需 iOS 27 真机；PR-4 仅假模型实测（严禁登用户账号） |
 | **阶段 2** | Workspace Crate 彻底分层（纯搬代码） | 2A `ictl-types` → 2B `procgroup` 下沉 / 有条件 `ictl-host` → 2C `ictl-imaging` → 2D `ictl-tasks` → 2E `clap` 改 feature | **每步独立 PR**；`cargo tree` 前后对比、测试数不变、零行为变化 |
 | **阶段 3** | `Daemon` 内部架构重构 | 3A 计数/令牌闸门 → 3B `Claimer`/`Registry`/`RotationWatcher` → 3C 逐项定性 `JoinSet` → 3D 耦合字段状态转移 + `latch->inner` 组合入口 → 3E `B1-7(2)` | 并发与取消不变量单测全绿 |
@@ -105,7 +105,7 @@
 
 - **PR-2A：新建 `ictl-types`（取代 D22）**
   - 严格准入：仅依赖 `serde`、零 I/O、至少被 2 个 crate 使用；迁入 `Link`、`DeviceInfo`、`models`、**唯一一份 `ScreenSize`**、`ImageRegion`/`ImageGeometry`/`DisplayGeometry`（以及核实后的 `Rotation`）；
-  - `ictl-device`、`ictl-ui`、`ictl-protocol` 统一依赖 `ictl-types`，**彻底消除 `ictl-device -> ictl-protocol` 依赖与双份 `ScreenSize`**。
+  - `ictl-device`、`ictl-ui`、`ictl-protocol` 统一依赖 `ictl-types`，**去掉 `ictl-device` 对 `ictl-protocol` 的不必要依赖并消除双份 `ScreenSize`**。
 - **PR-2B：`procgroup` 下沉 + 有条件建 `ictl-host`**
   - 先核查 `ictl-update` 等 crate 剥离 `paths`/`env`/`envfmt`/`instance`/`maintenance`/`time`/`constant_time_eq` 后的真实依赖图：
     - **若至少有 1 个 crate 彻底去掉对 `ictl-protocol` 的依赖**：新建 `ictl-host` 承接上述模块 + 从 `ictl-viewer` 下沉的 `procgroup`；
@@ -139,11 +139,13 @@
 
 - **PR-4A：IPC 强类型扁平信封**
   - 目的：**类型安全与元数据单一事实源**（消除客户端与服务端各自维护 9 个字符串键 `insert`/`remove` 的不一致风险；非性能优化）。硬约束：**线上 JSON 格式逐字节兼容**（不带 `lang` 的旧客户端按中文处理），配新旧双向 golden 测试。
-- **PR-4B：彻底删除 0.3.x 降级兼容代码与无过期 `v1`/`v2` cookie（按 D26）**
+- **PR-4B：彻底删除 0.3.x 降级写入与无过期 `v1`/`v2` cookie，保留升级单向安全迁移（按 D26）**
   - 拆分 `ictl-viewer/src/auth.rs` 中 Bearer 内部会话标识（`Who::session` / `knows()`）与浏览器 cookie，随后**彻底删除无过期静态 `v1`/`v2` cookie 代码**，仅保留带 30 天服务端过期的 `v3` cookie；
-  - **彻底删除** `crates/ictl-daemon/src/core/persist.rs`（及关联读写处）的 0.3.x 降级兼容双写字段（`screen`/`screen_udid`、`last_resign` 及冗余旧 WDA 字段）与 `crates/ictl-unlock` 的 `UNLOCK-DISABLED` 兼容影子逻辑（守住每设备断电安全停用的核心不变量，更新相关单测与 `CHANGELOG` 升级提示）。
+  - `crates/ictl-unlock`：**只删降级写入**（不再写/维护 `logs/UNLOCK-DISABLED` 影子文件）；**保留升级读入为一次性迁移**（无 `ictl-shadow v2` 标记的旧影子转成 `LEGACY` 后删掉，迁移失败仍按全部设备停用处理守住 #25 不变量；本版写过的 `v2` 影子确认记录齐全后直接删除，并重写 `settled()` 防止残留旧 `v2` 影子导致永久停用）；
+  - `crates/ictl-daemon/src/core/persist.rs`：**只删旧字段写入**（不再双写 `screen`/`screen_udid`、`last_resign`、`detached_wda`/`detached_wdas` 等旧格式）；**读取保留加载期单向迁移**（serde 读入后立即转为新字段，确保后台 WDA 接管与既有状态不丢）；
+  - **专项验收**：使用 0.3.x 及更早版本真实格式的 `state.json`、`UNLOCK-DISABLED` 做 fixture 编写单测，证明升级后停用状态与后台 WDA 接管均不丢失；再做变异测试：删掉迁移这一步，必须有具名测试变红；`CHANGELOG` 写明「不再支持降级回 0.3.x，从旧版本直接升级仍然安全」。
 - **PR-4C：Q4 `vendor/apple-codesign` 彻底裁剪（按 D25）**
-  - 优先用纯增量 `#[cfg(feature = "remote-signing")]` 门控并由 `plume_core` 关闭（如需更大幅裁剪可转为自维护 fork，不向上游提 PR）；确认 `Cargo.lock` 真正移除 `spake2`/`curve25519-dalek` 并删除 `.cargo/audit.toml` 豁免；macOS CI 通过；更新 `THIRD_PARTY.md`。
+  - 优先用纯增量 `#[cfg(feature = "remote-signing")]` 门控并由 `plume_core` 关闭（默认开启保原语义）；**若实作中遇到须改语义则先停下，向用户报告「维持现状」与「新建自维护 `apple-codesign` fork」两个选项由用户拍板（新建 GitHub 仓库为对外操作，须用户批准）**；确认 `Cargo.lock` 真正移除 `spake2`/`curve25519-dalek` 并删除 `.cargo/audit.toml` 豁免；macOS CI 通过；更新 `THIRD_PARTY.md`。
 - **PR-4D：其余性能与清洁项**
   - `ictl-ax/src/session.rs:482-488`：`pushes.receiver_count() > 0` 跳过生产路径无用的多 MB `treeDump` 转换，并 `LazyLock` 预编码 `"processDataFromHost:"`；
   - `ictl-video`：核实后修 `transcode.rs:440` 上报真实 SPS 编码像素尺寸与 `ffmpeg` `fps=30` 扣帧问题；
@@ -217,12 +219,13 @@
 ### 4.3 用户已拍板决议与执行期审批红线（2026-12-09）
 **已拍板（阶段 0 写入 ADR D24–D26）**：
 1. 批准新建纯值类型叶 crate `ictl-types` 并取代 D22（[D24](../decisions.md#d24新建纯值类型叶-crate-ictl-types从-ictl-daemon-拆出-ictl-tasks-与-ictl-imaging取代-d222026-12-09)）；
-2. **本次改造直接彻底删除** 0.3.x 降级兼容代码（`state.json` 旧双写字段、`UNLOCK-DISABLED` 影子、无过期 `v1`/`v2` cookie），不留过渡期 `compat` 模块（[D26](../decisions.md#d26彻底删除-03x-降级兼容代码与无过期-v1v2-控制台-cookie2026-12-09)）；
+2. **本次改造直接彻底删除** 0.3.x 降级写入兼容代码与无过期 `v1`/`v2` cookie，不留过渡期 `compat` 模块，同时保留加载期/一次性安全升级迁移（[D26](../decisions.md#d26彻底删除-03x-降级写入兼容代码与无过期-v1v2-控制台-cookie同时保留升级单向安全迁移2026-12-09)）；
 3. 自维护 fork（`Derrors/idevice`、`Derrors/jktcp`，必要时含 `apple-codesign`）直接为本项目服务，**不向上游提 PR**（[D25](../decisions.md#d25自维护-forkidevicejktcp-及按需-apple-codesign服务本项目不向上游提-pr并裁剪-vendorapple-codesign2026-12-09)）；
 4. **Q3 红线：不允许登录用户的真实 AI 账号**（仅允许本机假模型 + 探针验证）；
 5. 批准按阶段 0 → 阶段 6 启动实施。
 
 **执行期仍须先报用户批准的操作**：
+- 新建任何 GitHub 自维护 fork 仓库（如 PR-4C 若遇须改语义时是否新建 `apple-codesign` fork）；
 - 给 `Derrors/jktcp` / `Derrors/idevice`（及可能的新 fork）创建不可逆的 `v*` tag；
 - 任何新版本号决定与正式发版操作；
 - 涉及用户真机解锁密码、iPad 重签手输密码或手动旋转/断网的真机验收项。
@@ -231,7 +234,7 @@
 
 ## 五、双 Agent 交叉评审演进记录（2026-12-09）
 
-> 本方案历经本会话与 `iphone-control-93` 共三轮只读源码核验与架构辩论，所有分歧均已对照实际源码达成一致：
+> 本方案历经开发会话与评审会话共三轮只读源码核验与架构辩论，所有分歧均已对照实际源码达成一致：
 
 - **第一轮（真伪核验与缺陷收敛）**：推翻原 4 项 P0（`Pipe::poll_read`、`select_from` 跳 `drain_old` 撤回；`Lane::Web` 与死隧道降 P1）；精确核实 macOS keepalive 为 ~10.5 分钟（已设 `TCP_KEEPALIVE = 30`，缺 `KEEPINTVL`/`KEEPCNT`）；补充发现 `state.json` 需禁回写/备份 `.corrupt`、`event_end` 平方扫描、`plume_core` 三处新 panic、Bearer `Who::session` 复用 `v2` 隐藏坑、回归清单实为第 178/216 行两个已删测试名。
 - **第二轮（按“不计成本、彻底清债、不做有害设计”全面升级架构）**：

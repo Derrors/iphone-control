@@ -241,7 +241,7 @@
 
 - **背景**：D22 当时以「仅 `ictl-device` 一方受益、维护面与收益不匹配」为由暂不拆 `ictl-types`。2026-12-09 第二轮全量评审发现两个新事实：（1）`ScreenSize` 在 `ictl-ui/src/lib.rs:83` 与 `ictl-protocol/src/snapshot.rs:32` 各定义了一份完全相同的结构，由于 `ictl-ui` 只依赖 `ictl-l10n`，没有公共叶 crate 就无法合并，因此 `ictl-types` 实际服务 `ictl-device`、`ictl-ui`、`ictl-protocol` 三个消费方；（2）`ictl-daemon` 已膨胀至约 35.4k LOC，其中 `tasks/` + `procs.rs`（约 4.6k LOC，零设备依赖的安全核心状态机）与 `imaging.rs`（约 0.9k LOC，引入重编译依赖 `image`/`png`）与设备状态机完全正交。用户明确要求本轮架构优化彻底清债、不留技术债（见 [review-and-refactor-plan-2026-12-v2.md](dev/review-and-refactor-plan-2026-12-v2.md)）。
 - **决定**（用户 2026-12-09 批准）：
-  - 新建纯值类型叶 crate `ictl-types` 取代 D22。准入铁律：仅依赖 `serde`、零 I/O、至少被 2 个 crate 使用（承载 `Link`、`DeviceInfo`、`models`、唯一一份 `ScreenSize`、`DisplayGeometry`、`ImageRegion`/`ImageGeometry` 等），斩断 `ictl-device -> ictl-protocol` 反向依赖。
+  - 新建纯值类型叶 crate `ictl-types` 取代 D22。准入铁律：仅依赖 `serde`、零 I/O、至少被 2 个 crate 使用（承载 `Link`、`DeviceInfo`、`models`、唯一一份 `ScreenSize`、`DisplayGeometry`、`ImageRegion`/`ImageGeometry` 等），去掉 `ictl-device` 对 `ictl-protocol` 的不必要依赖。
   - 从 `ictl-daemon` 拆出正交的 `ictl-imaging`（编译隔离 `image`/`png`）与 `ictl-tasks`（独立错误类型，以公开 API 作为任务治理安全边界）。
   - 下沉 `ictl-viewer` 中的 `procgroup`；是否单独新建 `ictl-host` 按客观判据定（拆完至少让 1 个 crate 彻底不再依赖 `ictl-protocol` 才建，否则直接下沉进 `ictl-fs` / 可重命名 `ictl-sys`）。
   - 不为 200 行 `PipedFfmpeg` 建 `ictl-ffmpeg`（`ictl-video` 无 `hyper`、不反向依赖 `daemon`，避免过度碎片化），也不硬拆 `ictl-daemon` 内部强耦合的单设备状态机模块；库 crate 的 `clap` 改为可选 `cli` feature。
@@ -251,25 +251,25 @@
 
 ## D25：自维护 fork（`idevice`、`jktcp` 及按需 `apple-codesign`）服务本项目、不向上游提 PR，并裁剪 `vendor/apple-codesign`（2026-12-09）
 
-- **背景**：项目已将 `idevice` 与 `jktcp` 迁至自维护仓库（`Derrors/idevice`、`Derrors/jktcp`，见 D1），同时 `vendor/apple-codesign`（0.29.0）拉进了约 50 个重复大版本依赖，并因未使用的 `remote_signing` 模块引入 `spake2` / `curve25519-dalek` 而需在 `.cargo/audit.toml` 维护 `RUSTSEC-2026-0620` 豁免。
+- **背景**：项目已将 `idevice` 与 `jktcp` 迁至自维护仓库（`Derrors/idevice`、`Derrors/jktcp`，见 #239、#272），同时 `vendor/apple-codesign`（0.29.0）拉进了约 50 个重复大版本依赖，并因未使用的 `remote_signing` 模块引入 `spake2` / `curve25519-dalek` 而需在 `.cargo/audit.toml` 维护 `RUSTSEC-2026-0620` 豁免。
 - **决定**（用户 2026-12-09 定）：
   - 自维护 fork（`Derrors/idevice`、`Derrors/jktcp`，以及如有必要将 `apple-codesign` 同样 fork 为自维护仓库）以服务本项目为目标，**不向上游提 PR**。
-  - 在 `vendor/apple-codesign`（或自维护 fork）中按项目需要裁剪未使用的 `remote_signing` 路径，以纯增量 `#[cfg(feature = "remote-signing")]` 门控并由 `plume_core` 关闭（默认开启以保原语义，需改语义即停），目标是从 `Cargo.lock` 真正移出 `spake2`/`curve25519-dalek`、删除 `.cargo/audit.toml` 豁免并通过 macOS CI。
+  - 在 `vendor/apple-codesign` 中优先以纯增量 `#[cfg(feature = "remote-signing")]` 门控未使用的 `remote_signing` 路径并由 `plume_core` 关闭（默认开启以保原语义），目标是从 `Cargo.lock` 真正移出 `spake2`/`curve25519-dalek`、删除 `.cargo/audit.toml` 豁免并通过 macOS CI；**若实作中发现必须修改语义（而不只是加 `cfg`）则先停下，向用户报告「维持现状」与「新建自维护 `apple-codesign` fork」两个选项由用户决定（新建 GitHub 仓库是对外操作，须用户批准）**。
   - 虽不向上游提 PR，仍坚持“控制不必要的分叉复杂度”的工程纪律：所有改动清晰登记在 `THIRD_PARTY.md`，方便后续按需从上游 cherry-pick 安全补丁；给自维护 fork 打 `v*` tag 前均须用户批准（`v*` tag 受 ruleset 保护，不可挪动或删除）。
 - **理由**：减少等待上游合入与适配上游偏好的摩擦，让底层传输栈、协议与签名依赖直接服务本项目的稳定性、安全审计与性能目标，同时避免把无关私有逻辑无序堆进 fork。
 - **代价**：上游发布新版本或安全修复时需自行对比合入；每次更新 `Derrors/idevice` / `Derrors/jktcp` tag 后需执行两台真机全量回归。
 - **重新评估**：当上游发布完全覆盖我们全部需求且无回归的新大版本时，再评估是否切回上游或减少分叉。
 
-## D26：彻底删除 0.3.x 降级兼容代码与无过期 `v1`/`v2` 控制台 cookie（2026-12-09）
+## D26：彻底删除 0.3.x 降级写入兼容代码与无过期 `v1`/`v2` 控制台 cookie，同时保留升级单向安全迁移（2026-12-09）
 
-- **背景**：为支持升级后无缝降级回 0.3.x，代码中长期保留了三处兼容双写/旧格式路径：（1）`ictl-viewer/src/auth.rs` 中将 Bearer 认证的内部会话标识（`Who::session` / `knows()`）与无过期静态 `v2` cookie 混用，同时继续接受静态 `v1`/`v2` cookie；（2）`ictl-daemon/src/core/persist.rs` 在 `state.json` 中同时维护旧版 `screen`/`screen_udid`、`last_resign` 以及 4 套重叠的 WDA 记录字段（`detached_wda`/`detached_wdas`/`loopback_wdas`/`tunnel_wdas`）；（3）`ictl-unlock` 维护供旧版本读取的 `logs/UNLOCK-DISABLED` 兼容影子文件。
+- **背景**：为支持升级后无缝降级回 0.3.x，代码中长期保留了三处兼容双写/旧格式路径：（1）`ictl-viewer/src/auth.rs` 中将 Bearer 认证的内部会话标识（`Who::session` / `knows()`）与无过期静态 `v2` cookie 混用，同时继续接受静态 `v1`/`v2` cookie；（2）`ictl-daemon/src/core/persist.rs` 在 `state.json` 中同时双写旧版 `screen`/`screen_udid`、`last_resign` 以及 4 套重叠的 WDA 记录字段（`detached_wda`/`detached_wdas`/`loopback_wdas`/`tunnel_wdas`）；（3）`ictl-unlock` 维护供旧版本读取的 `logs/UNLOCK-DISABLED` 影子文件。注意 `logs/UNLOCK-DISABLED` 与 `state.json` 旧字段同时承担**降级写入**与**从旧版本直接升级时的单向读入迁移**两项职责——若连升级读入一并删掉，带着停用标记从旧版本直接升级的设备会悄悄恢复自动解锁并再次输入错误密码（违背 #25 安全不变量），旧版后台 WDA 进程也会变成孤儿。
 - **决定**（用户 2026-12-09 定）：
-  - 在本轮优化改造中**直接彻底删除**上述 0.3.x 降级兼容代码，不再保留过渡期 `compat` 模块，也不延后至后续大版本：
-    - `auth.rs` 先将 Bearer 内部会话标识与浏览器 cookie 解耦，随后彻底删除无过期 `v1`/`v2` cookie 支持（仅签发并接受带服务端 30 天过期校验的 `v3` cookie）；
-    - `persist.rs` 删除 0.3.x 降级双写旧字段，收敛单一事实源 schema；
-    - `ictl-unlock` 删除供旧版本降级用的 `UNLOCK-DISABLED` 影子逻辑（保留每设备停用记录的断电安全与不可逆核心不变量）。
-  - 随下一版本发版说明（`CHANGELOG` / 官网）明确提示：老浏览器 cookie 需重新输入一次令牌登录，且新版本不再承诺降级回 0.3.x 时保留旧格式状态。
-- **理由**：彻底清除长期背负的双写复杂性与无过期静态会话凭据风险，落实本轮“彻底改造、不留技术债”的目标。
-- **代价**：升级后仍持 `v1`/`v2` cookie 的旧浏览器会话会退回登录页重登一次；升级后再降级到 0.3.x 时旧版本无法读取精简后的持久化格式。
-- **重新评估**：未来若引入新的磁盘/会话格式迁移，应显式设定淘汰期限，避免兼容代码无限期驻留。
+  - 在本轮优化改造中**直接彻底删除所有 0.3.x 降级写入兼容与无过期 cookie**，不再保留过渡期 `compat` 模块，也不延后至后续大版本；**同时将旧格式读入保留为显式的一次性/加载期单向迁移**：
+    - `auth.rs`：先将 Bearer 内部会话标识与浏览器 cookie 解耦，随后彻底删除无过期静态 `v1`/`v2` cookie 支持（仅签发并接受带服务端 30 天过期校验的 `v3` cookie）；
+    - `ictl-unlock`：**只删降级写入**（不再写、不再维护 `logs/UNLOCK-DISABLED` 影子文件）。**保留升级读入为一次性迁移**：发现不带 `ictl-shadow v2` 标记的旧版影子文件时，转成 `LEGACY` 后再删掉（迁移失败仍按全部设备停用处理，守住 #25 不变量）；发现本程序写过的 `v2` 影子文件时，确认每设备停用记录齐全后直接删除，并重写 `settled()` 中“存在影子但无记录即判不可信”的逻辑，避免磁盘上残留的旧 `v2` 影子导致所有设备永久停用；
+    - `persist.rs`：**只删旧字段的写入**（不再双写 `screen`/`screen_udid`、`last_resign`、`detached_wda`/`detached_wdas` 等旧格式，收敛单一事实源写入 schema）；**读取保留加载期单向迁移**（serde 读入旧字段后立即并入新字段，确保升级后后台 WDA 接管与既有状态不丢失）。
+  - 随下一版本发版说明（`CHANGELOG` / 官网）明确说明：**不再支持降级回 0.3.x，从旧版本直接升级仍然安全**；老浏览器 cookie 需重新输入一次令牌登录。
+- **理由**：在不损害任何旧版本用户安全升级路径的前提下，彻底清除长期背负的降级双写复杂性与无过期静态会话凭据风险，落实本轮“彻底改造、不留技术债”的目标。
+- **代价**：升级后仍持 `v1`/`v2` cookie 的旧浏览器会话会退回登录页重登一次；升级后再降级到 0.3.x 时旧版本无法读取精简后的持久化格式；加载期仍保留极薄的单向反序列化迁移分支。
+- **重新评估**：未来若引入新的磁盘/会话格式迁移，应显式区分「升级单向迁移」与「降级双写」，并为降级双写设定明确淘汰期限。
 

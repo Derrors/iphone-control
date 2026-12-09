@@ -559,13 +559,8 @@ pub struct Daemon {
     /// Details of devices other than the controlled one, read in the background (a lockdown query can take up to
     /// 15 s, which the device lock shouldn't wait for); taken into [`ConnectionState::infos`] at the next round
     pub(crate) probed: crate::devices::Probed,
-    /// The interface rotation (degrees) for the pages watching the screen video, sampled once for all of them
-    /// while any watches (see [`crate::screen`])
-    pub(crate) rotation: watch::Sender<Option<u32>>,
-    /// The rotation sampler is running
-    pub(crate) rotation_sampling: std::sync::atomic::AtomicBool,
-    /// Wakes the idle-backed-off rotation sampler immediately when an action finishes
-    pub(crate) rotation_wake: tokio::sync::Notify,
+    /// Shared interface-rotation sampler for screen video viewers ([`crate::screen::RotationWatcher`])
+    pub(crate) rotation: Arc<crate::screen::RotationWatcher>,
     /// Last time a non-WouldBlock maintenance lock error was recorded in the event log (rate-limited to avoid spam)
     pub(crate) maintenance_err_logged: std::sync::Mutex<Option<Instant>>,
     /// New at every start ([`InstanceIdentity::boot_id`])
@@ -665,7 +660,7 @@ impl Daemon {
     /// Records that a device action just completed and wakes any idle-backed-off rotation sampler.
     pub(crate) fn record_action(&self) {
         *self.last_action.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
-        self.rotation_wake.notify_one();
+        self.rotation.wake();
     }
 
     /// Rate-limits persistent maintenance lock error logging in `daemon.log` to at most once every 5 minutes.
@@ -993,9 +988,7 @@ impl Daemon {
             give_way: tokio::sync::Notify::new(),
             last_action: std::sync::Mutex::new(None),
             probed: Default::default(),
-            rotation: watch::channel(None).0,
-            rotation_sampling: std::sync::atomic::AtomicBool::new(false),
-            rotation_wake: tokio::sync::Notify::new(),
+            rotation: Arc::default(),
             maintenance_err_logged: std::sync::Mutex::new(None),
             boot_id: uuid::Uuid::new_v4().to_string(),
             gate: Arc::default(),
@@ -1181,7 +1174,7 @@ impl Daemon {
             );
             let changed = self.update_display(g, None).await;
             if changed {
-                self.rotation_wake.notify_one();
+                self.rotation.wake();
             }
             return changed;
         }

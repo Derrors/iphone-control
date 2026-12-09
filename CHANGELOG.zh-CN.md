@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 修复
+
+- 在默认 `umask 0002` 的 Linux 上，由 `iphone-control service install`（以及控制台和命名实例的服务安装）创建的后台服务不再被 `iphone-control update` 或 `install.sh` 判为不可信；之前已经装好的，再运行一次 `iphone-control service install` 即可（#325）。
+
 ## [0.4.1] - 2026-12-08
 
 安全与可靠性修复：控制台交给 Codex 的任务只能使用手机工具；拔线后 Wi-Fi 控制恢复更快，按键和点击也更少丢失。

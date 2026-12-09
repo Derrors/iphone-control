@@ -133,6 +133,10 @@ pub fn managed(exe: &Path, method: &str) -> anyhow::Result<Service> {
         "systemd" if cfg!(target_os = "linux") => (our_unit(), Service::Systemd { unit: UNIT.into(), ours: true }),
         _ => bail!("{}", ictl_l10n::tr!("需要由安装脚本管理的用户服务", "a script-managed user service is required")),
     };
+    managed_at(&file, service, exe)
+}
+
+fn managed_at(file: &Path, service: Service, exe: &Path) -> anyhow::Result<Service> {
     let meta = file.symlink_metadata()?;
     ensure!(
         meta.is_file() && meta.uid() == uid() && meta.mode() & 0o022 == 0,
@@ -142,7 +146,7 @@ pub fn managed(exe: &Path, method: &str) -> anyhow::Result<Service> {
     let exe = exe.to_str().context(ictl_l10n::tr!("程序路径不对", "invalid executable path"))?;
     match &service {
         Service::Launchd { label, .. } => {
-            let plist = plist::Value::from_file(&file)?;
+            let plist = plist::Value::from_file(file)?;
             let dict =
                 plist.as_dictionary().context(ictl_l10n::tr!("后台服务的 plist 不对", "invalid service plist"))?;
             let args = dict
@@ -165,7 +169,7 @@ pub fn managed(exe: &Path, method: &str) -> anyhow::Result<Service> {
             );
         }
         Service::Systemd { .. } => {
-            let unit = std::fs::read_to_string(&file)?;
+            let unit = std::fs::read_to_string(file)?;
             let mut commands = unit.lines().filter_map(|line| line.trim().strip_prefix("ExecStart="));
             let command = commands.next().context(ictl_l10n::tr!("缺少 ExecStart", "missing ExecStart"))?;
             ensure!(
@@ -328,9 +332,33 @@ pub fn restart(s: &Service) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Writes a user service file atomically with mode `0644` so a permissive `umask` (such as `0002`) cannot leave it
+/// group-writable and rejected by [`managed`] or `installer.py`.
+fn write_service_file(path: &Path, content: &str) -> anyhow::Result<()> {
+    ictl_fs::write_atomic_path(path, content.as_bytes(), 0o644)?;
+    Ok(())
+}
+
+/// Takes group and other write access off our service file at `path`, if it is a regular file of this user's: one
+/// written before [`write_service_file`] under `umask 0002` is 0664, which [`managed`] doesn't trust. Anything else is
+/// left as it is
+fn tighten_service_file(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = path.symlink_metadata()?;
+    if meta.is_file() && meta.uid() == uid() && meta.mode() & 0o022 != 0 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(meta.mode() & 0o777 & !0o022))?;
+    }
+    Ok(())
+}
+
 /// Sets up our own service for this program, unless one already exists, and starts it
 pub fn install() -> anyhow::Result<Service> {
     if let Some(s) = find() {
+        match &s {
+            Service::Launchd { plist, ours: true, .. } => tighten_service_file(plist)?,
+            Service::Systemd { ours: true, .. } => tighten_service_file(&our_unit())?,
+            _ => {}
+        }
         start(&s)?;
         return Ok(s);
     }
@@ -340,7 +368,6 @@ pub fn install() -> anyhow::Result<Service> {
     if cfg!(target_os = "macos") {
         let logs = home().join("Library/Logs/iphone-control");
         std::fs::create_dir_all(&logs)?;
-        std::fs::create_dir_all(launch_agents())?;
         let log = logs.join("daemon.log");
         let plist = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -365,7 +392,7 @@ pub fn install() -> anyhow::Result<Service> {
 "#,
             log = log.display()
         );
-        std::fs::write(our_plist(), plist)?;
+        write_service_file(&our_plist(), &plist)?;
         let s = Service::Launchd { label: LABEL.into(), plist: our_plist(), ours: true };
         start(&s)?;
         return Ok(s);
@@ -380,17 +407,14 @@ pub fn install() -> anyhow::Result<Service> {
         );
     }
     let unit = our_unit();
-    std::fs::create_dir_all(unit.parent().unwrap_or(Path::new("/")))?;
-    std::fs::write(
-        &unit,
-        format!(
-            "# Written by iphone-control. Settings: ~/.config/iphone-control/env\n[Unit]\n\
-             Description=iphone-control daemon (iPhone over USB, MCP)\nAfter=network-online.target\n\n[Service]\n\
-             ExecStart={} daemon\nEnvironmentFile=-%h/.config/iphone-control/env\nEnvironment=MALLOC_ARENA_MAX=2\n\
-             Restart=on-failure\nRestartSec=10\nTimeoutStopSec=30\n\n[Install]\nWantedBy=default.target\n",
-            exec_path(&exe)
-        ),
-    )?;
+    let unit_text = format!(
+        "# Written by iphone-control. Settings: ~/.config/iphone-control/env\n[Unit]\n\
+         Description=iphone-control daemon (iPhone over USB, MCP)\nAfter=network-online.target\n\n[Service]\n\
+         ExecStart={} daemon\nEnvironmentFile=-%h/.config/iphone-control/env\nEnvironment=MALLOC_ARENA_MAX=2\n\
+         Restart=on-failure\nRestartSec=10\nTimeoutStopSec=30\n\n[Install]\nWantedBy=default.target\n",
+        exec_path(&exe)
+    );
+    write_service_file(&unit, &unit_text)?;
     systemctl(&["daemon-reload"]);
     let s = Service::Systemd { unit: UNIT.into(), ours: true };
     start(&s)?;
@@ -700,8 +724,7 @@ pub fn viewer_install() -> anyhow::Result<Service> {
     if cfg!(target_os = "macos") {
         let logs = home().join("Library/Logs/iphone-control");
         std::fs::create_dir_all(&logs)?;
-        std::fs::create_dir_all(launch_agents())?;
-        std::fs::write(viewer_plist(), viewer_plist_text(&exe, &path, &logs.join("viewer.log"))?)?;
+        write_service_file(&viewer_plist(), &viewer_plist_text(&exe, &path, &logs.join("viewer.log"))?)?;
         let s = Service::Launchd { label: VIEWER_LABEL.into(), plist: viewer_plist(), ours: true };
         start(&s)?;
         return Ok(s);
@@ -716,8 +739,7 @@ pub fn viewer_install() -> anyhow::Result<Service> {
         );
     }
     let unit = viewer_unit_file();
-    std::fs::create_dir_all(unit.parent().unwrap_or(Path::new("/")))?;
-    std::fs::write(&unit, viewer_unit_text(&exe, &path)?)?;
+    write_service_file(&unit, &viewer_unit_text(&exe, &path)?)?;
     systemctl(&["daemon-reload"]);
     let s = Service::Systemd { unit: VIEWER_UNIT.into(), ours: true };
     start(&s)?;
@@ -865,11 +887,10 @@ pub fn instance_install(name: &str) -> anyhow::Result<(Service, Service)> {
     if cfg!(target_os = "macos") {
         let logs = home().join("Library/Logs/iphone-control");
         std::fs::create_dir_all(&logs)?;
-        std::fs::create_dir_all(launch_agents())?;
         for (s, what, p) in [(&daemon, "daemon", None), (&viewer, "viewer", Some(path.as_str()))] {
             let Service::Launchd { plist, .. } = s else { unreachable!("launchd") };
             let log = logs.join(format!("{name}-{what}.log"));
-            std::fs::write(plist, instance_plist_text(&exe, name, what, p, &log)?)?;
+            write_service_file(plist, &instance_plist_text(&exe, name, what, p, &log)?)?;
         }
     } else {
         ensure!(
@@ -881,9 +902,11 @@ pub fn instance_install(name: &str) -> anyhow::Result<(Service, Service)> {
             )
         );
         let dir = our_unit().parent().unwrap_or(Path::new("/")).to_owned();
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(dir.join(format!("{INSTANCE_UNIT}.service")), instance_unit_text(&exe))?;
-        std::fs::write(dir.join(format!("{INSTANCE_VIEWER_UNIT}.service")), instance_viewer_unit_text(&exe, &path)?)?;
+        write_service_file(&dir.join(format!("{INSTANCE_UNIT}.service")), &instance_unit_text(&exe))?;
+        write_service_file(
+            &dir.join(format!("{INSTANCE_VIEWER_UNIT}.service")),
+            &instance_viewer_unit_text(&exe, &path)?,
+        )?;
         systemctl(&["daemon-reload"]);
     }
     start(&daemon)?;
@@ -1075,6 +1098,62 @@ mod tests {
         assert!(runs_in(&unit, "/usr/bin/iphone-control") && !runs_in(&unit, "/opt/other/iphone-control"));
         assert!(runs_in(&viewer, "/opt/i c/iphone-control"));
         assert!(runs_in(&plist, "/b/iphone-control") && !runs_in(&plist, "/b/iphone"));
+    }
+
+    #[test]
+    fn service_file_write_sets_explicit_0644_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Fresh file in a nested directory gets exact mode 0644 regardless of process umask and passes managed().
+        let exe = Path::new("/usr/local/bin/iphone-control");
+        let unit_text = format!("[Unit]\nDescription=test\n\n[Service]\nExecStart={} daemon\n", exe.display());
+        let nested = dir.path().join("systemd/user/iphone-control.service");
+        write_service_file(&nested, &unit_text).unwrap();
+        let mode = std::fs::symlink_metadata(&nested).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o644, "fresh service file must be 0644, got {mode:04o}");
+        assert_eq!(mode & 0o022, 0);
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), unit_text);
+        let svc = Service::Systemd { unit: UNIT.into(), ours: true };
+        assert!(managed_at(&nested, svc.clone(), exe).is_ok());
+
+        // Group-writable files are still rejected; replacing one with write_service_file tightens it back to 0644.
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(managed_at(&nested, svc.clone(), exe).is_err());
+        let updated = format!("[Unit]\nDescription=updated\n\n[Service]\nExecStart={} daemon\n", exe.display());
+        write_service_file(&nested, &updated).unwrap();
+        let mode = std::fs::symlink_metadata(&nested).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o644, "replaced service file must be 0644, got {mode:04o}");
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), updated);
+        assert!(managed_at(&nested, svc, exe).is_ok());
+    }
+
+    /// #325: `service install` finds a service already there and keeps it; one written under `umask 0002` loses its
+    /// group write access then, so `update` trusts it again. A symlink isn't followed
+    #[test]
+    fn an_existing_group_writable_service_file_is_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| std::fs::symlink_metadata(p).unwrap().mode() & 0o777;
+        let exe = Path::new("/usr/local/bin/iphone-control");
+        let unit = dir.path().join("iphone-control.service");
+        std::fs::write(&unit, format!("[Service]\nExecStart={} daemon\n", exe.display())).unwrap();
+        let svc = Service::Systemd { unit: UNIT.into(), ours: true };
+        for (before, after) in [(0o664, 0o644), (0o666, 0o644), (0o600, 0o600), (0o644, 0o644)] {
+            std::fs::set_permissions(&unit, std::fs::Permissions::from_mode(before)).unwrap();
+            tighten_service_file(&unit).unwrap();
+            assert_eq!(mode(&unit), after, "{before:04o}");
+            assert!(managed_at(&unit, svc.clone(), exe).is_ok(), "{before:04o}");
+        }
+        let target = dir.path().join("elsewhere");
+        std::fs::write(&target, b"").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let link = dir.path().join("link.service");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        tighten_service_file(&link).unwrap();
+        assert_eq!(mode(&target), 0o666, "a symlink's target is not changed");
     }
 
     #[test]

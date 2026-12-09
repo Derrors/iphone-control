@@ -6,6 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+### Fixes
+
+- On Linux with `umask 0002`, `iphone-control update` and `install.sh` no longer reject user services created by `service install`, viewer, or named-instance setup as untrusted; for a service created before, run `iphone-control service install` again (#325).
+
 ## [0.4.1] - 2026-12-08
 
 Security and reliability fixes: control page tasks given to Codex are limited to the phone tools, and control over Wi-Fi recovers faster after unplugging and loses fewer keys and touches.

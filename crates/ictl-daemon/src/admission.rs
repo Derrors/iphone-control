@@ -121,7 +121,9 @@ impl Drop for CloseToken<'_> {
             let mut s = self.gate.lock();
             let before = s.closers.len();
             s.closers.retain(|(i, _)| *i != self.id);
-            debug_assert_eq!(s.closers.len() + 1, before, "CloseToken released twice or missing");
+            if !std::thread::panicking() {
+                debug_assert_eq!(s.closers.len() + 1, before, "CloseToken released twice or missing");
+            }
             s.take_handoff_wake_if_ready()
         };
         if let Some(wake) = wake {

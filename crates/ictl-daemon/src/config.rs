@@ -993,6 +993,29 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Probes whether `dir` is on a case-sensitive filesystem by creating a lowercase file and checking whether its
+    /// uppercase spelling resolves to the same entry. Uses runtime probing rather than `cfg(target_os)` because macOS
+    /// volumes can be formatted case-sensitive and Linux ext4 directories can enable casefolding.
+    fn dir_is_case_sensitive(dir: &Path) -> bool {
+        let lower = dir.join(".case-probe-a");
+        let upper = dir.join(".case-probe-A");
+        let _ = std::fs::remove_file(&lower);
+        let _ = std::fs::remove_file(&upper);
+        std::fs::write(&lower, b"").unwrap();
+        let sensitive = !upper.exists();
+        let _ = std::fs::remove_file(&lower);
+        sensitive
+    }
+
+    fn matching_passcode_entries(pdir: &Path, udid: &str) -> Vec<String> {
+        std::fs::read_dir(pdir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.eq_ignore_ascii_case(udid))
+            .collect()
+    }
+
     /// B1-8(2): `passcode_name` normalizes UDIDs to uppercase, reads legacy lowercase passcode files written before
     /// normalization, and cleans up legacy case variants on write and clear.
     #[test]
@@ -1002,33 +1025,71 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ictl-config-passcode-case-{}", uuid::Uuid::new_v4()));
         let cfg = Config::for_test(&dir);
         let pdir = cfg.ensure_passcodes_dir().unwrap();
+        let case_sensitive = dir_is_case_sensitive(&pdir);
+        let mode = if case_sensitive { "case-sensitive" } else { "case-insensitive" };
+        eprintln!("[passcode_name_normalizes_case_and_reads_legacy_lowercase_file] fs probe: {mode}");
 
         // Pre-existing legacy lowercase file must still be found when queried with uppercase UDID.
         let legacy_path = pdir.join(LOWER);
         std::fs::write(&legacy_path, "123456").unwrap();
         let resolved = cfg.passcode_file_for(UPPER);
-        assert_eq!(resolved, legacy_path);
-        assert_eq!(std::fs::read_to_string(&resolved).unwrap(), "123456");
+        assert_eq!(
+            std::fs::read_to_string(&resolved).unwrap(),
+            "123456",
+            "[{mode}] legacy lowercase passcode file must be readable via uppercase UDID"
+        );
+        if case_sensitive {
+            assert_eq!(resolved, legacy_path, "[{mode}] must fall back to legacy lowercase path");
+        } else {
+            assert!(
+                resolved.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(UPPER)),
+                "[{mode}] resolved path must match UDID case-insensitively: {resolved:?}"
+            );
+        }
 
-        // Writing with lowercase UDID writes canonical uppercase and removes the stale lowercase copy.
+        // Writing with lowercase UDID writes canonical uppercase and leaves exactly one entry readable by either case.
         cfg.write_passcode(LOWER, "654321").unwrap();
         let canonical_path = pdir.join(UPPER);
-        assert!(canonical_path.is_file());
-        assert!(!legacy_path.exists(), "legacy lowercase file must be removed once canonical uppercase is written");
-        assert_eq!(cfg.passcode_file_for(LOWER), canonical_path);
-        assert_eq!(std::fs::read_to_string(&canonical_path).unwrap(), "654321");
+        assert!(canonical_path.is_file(), "[{mode}] canonical passcode file must exist after write");
+        assert_eq!(
+            std::fs::read_to_string(cfg.passcode_file_for(UPPER)).unwrap(),
+            "654321",
+            "[{mode}] newly written passcode must be readable via uppercase UDID"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cfg.passcode_file_for(LOWER)).unwrap(),
+            "654321",
+            "[{mode}] newly written passcode must be readable via lowercase UDID"
+        );
+        assert_eq!(
+            matching_passcode_entries(&pdir, UPPER).len(),
+            1,
+            "[{mode}] exactly one case-insensitive matching passcode entry must remain after write"
+        );
+        if case_sensitive {
+            assert!(
+                !legacy_path.exists(),
+                "[{mode}] legacy lowercase file must be removed once canonical uppercase is written"
+            );
+            assert_eq!(cfg.passcode_file_for(LOWER), canonical_path, "[{mode}] must resolve to canonical uppercase");
+        }
 
-        // Clearing with uppercase UDID also removes a pre-existing legacy lowercase file.
+        // Clearing with uppercase UDID removes both canonical and any pre-existing legacy lowercase file.
         std::fs::write(&legacy_path, "000000").unwrap();
         cfg.clear_passcode(UPPER).unwrap();
-        assert!(!canonical_path.exists());
-        assert!(!legacy_path.exists());
+        assert!(!canonical_path.exists(), "[{mode}] canonical file must be gone after clear");
+        assert!(!legacy_path.exists(), "[{mode}] legacy lowercase file must be gone after clear");
+        assert!(
+            matching_passcode_entries(&pdir, UPPER).is_empty(),
+            "[{mode}] no case-insensitive matching passcode entries may remain after clear"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// B1-8(2): on case-insensitive filesystems (e.g. macOS APFS), a legacy lowercase directory entry can resolve to
-    /// the exact same `(dev, ino)` as the newly written canonical uppercase file. Simulated on Linux with a hard link:
-    /// legacy cleanup must skip same-inode entries while still deleting distinct-inode mixed-case leftovers.
+    /// the exact same `(dev, ino)` as the newly written canonical uppercase file. On case-sensitive filesystems we
+    /// simulate that aliasing with a hard link and also verify distinct-inode mixed-case leftovers are deleted; on
+    /// case-insensitive filesystems we directly exercise legacy-lowercase -> canonical write/cleanup/clear invariants.
     #[test]
     fn write_passcode_keeps_canonical_file_when_legacy_case_name_is_same_inode() {
         const UPPER: &str = "00008020-00AA00BB00CC00DD";
@@ -1037,31 +1098,97 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ictl-config-passcode-ino-{}", uuid::Uuid::new_v4()));
         let cfg = Config::for_test(&dir);
         let pdir = cfg.ensure_passcodes_dir().unwrap();
+        let case_sensitive = dir_is_case_sensitive(&pdir);
+        let mode = if case_sensitive { "case-sensitive" } else { "case-insensitive" };
+        eprintln!("[write_passcode_keeps_canonical_file_when_legacy_case_name_is_same_inode] fs probe: {mode}");
 
-        cfg.write_passcode(UPPER, "654321").unwrap();
         let canonical_path = pdir.join(UPPER);
         let same_inode_alias = pdir.join(LOWER);
-        let distinct_legacy = pdir.join(MIXED);
 
-        // Hard-link `LOWER` to `UPPER` so both names share `(dev, ino)` (simulating APFS preserving lowercase spelling).
-        std::fs::hard_link(&canonical_path, &same_inode_alias).unwrap();
-        // Distinct-inode mixed-case file simulates a real leftover duplicate on case-sensitive Linux.
-        std::fs::write(&distinct_legacy, "111111").unwrap();
+        if case_sensitive {
+            cfg.write_passcode(UPPER, "654321").unwrap();
+            let distinct_legacy = pdir.join(MIXED);
 
-        cfg.cleanup_legacy_passcode_variants(&pdir, UPPER).unwrap();
+            // Hard-link `LOWER` to `UPPER` so both names share `(dev, ino)` (simulating APFS preserving lowercase spelling).
+            std::fs::hard_link(&canonical_path, &same_inode_alias).unwrap();
+            // Distinct-inode mixed-case file simulates a real leftover duplicate on case-sensitive Linux.
+            std::fs::write(&distinct_legacy, "111111").unwrap();
 
-        assert!(canonical_path.is_file(), "canonical passcode file must remain intact");
-        assert_eq!(std::fs::read_to_string(&canonical_path).unwrap(), "654321");
-        assert!(
-            same_inode_alias.exists(),
-            "same-inode legacy alias must not be unlinked (would delete canonical on case-insensitive APFS)"
-        );
-        assert!(!distinct_legacy.exists(), "distinct-inode legacy case variant must still be removed");
+            cfg.cleanup_legacy_passcode_variants(&pdir, UPPER).unwrap();
 
-        // `clear_passcode` removes canonical first, then cleans up any remaining alias too.
-        cfg.clear_passcode(UPPER).unwrap();
-        assert!(!canonical_path.exists());
-        assert!(!same_inode_alias.exists());
+            assert!(canonical_path.is_file(), "[{mode}] canonical passcode file must remain intact");
+            assert_eq!(
+                std::fs::read_to_string(&canonical_path).unwrap(),
+                "654321",
+                "[{mode}] canonical passcode contents must be preserved"
+            );
+            assert!(
+                same_inode_alias.exists(),
+                "[{mode}] same-inode legacy alias must not be unlinked (would delete canonical on case-insensitive APFS)"
+            );
+            assert!(!distinct_legacy.exists(), "[{mode}] distinct-inode legacy case variant must still be removed");
+
+            // `clear_passcode` removes canonical first, then cleans up any remaining alias too.
+            cfg.clear_passcode(UPPER).unwrap();
+            assert!(!canonical_path.exists(), "[{mode}] canonical file must be removed by clear");
+            assert!(!same_inode_alias.exists(), "[{mode}] remaining alias must be removed by clear");
+        } else {
+            // Hard-linking `UPPER` -> `LOWER` returns EEXIST on case-insensitive volumes (e.g. default macOS APFS);
+            // the real filesystem itself already exercises the same-inode preservation path when a legacy lowercase
+            // file is overwritten by `write_passcode` and scanned by `cleanup_legacy_passcode_variants`.
+            eprintln!(
+                "[write_passcode_keeps_canonical_file_when_legacy_case_name_is_same_inode] skipping hard_link simulation on {mode} filesystem (covered directly below)"
+            );
+            std::fs::write(&same_inode_alias, "111111").unwrap();
+
+            cfg.write_passcode(UPPER, "654321").unwrap();
+            assert!(
+                canonical_path.is_file(),
+                "[{mode}] newly written passcode must never be deleted by legacy cleanup"
+            );
+            assert_eq!(
+                std::fs::read_to_string(cfg.passcode_file_for(UPPER)).unwrap(),
+                "654321",
+                "[{mode}] uppercase lookup must read the newly written passcode"
+            );
+            assert_eq!(
+                std::fs::read_to_string(cfg.passcode_file_for(LOWER)).unwrap(),
+                "654321",
+                "[{mode}] lowercase lookup must read the newly written passcode"
+            );
+            assert_eq!(
+                matching_passcode_entries(&pdir, UPPER).len(),
+                1,
+                "[{mode}] directory must contain exactly one case-insensitive matching passcode entry"
+            );
+
+            // Re-running legacy cleanup directly and rewriting via lowercase UDID must also preserve the passcode.
+            cfg.cleanup_legacy_passcode_variants(&pdir, UPPER).unwrap();
+            cfg.write_passcode(LOWER, "789012").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(cfg.passcode_file_for(UPPER)).unwrap(),
+                "789012",
+                "[{mode}] uppercase lookup must read passcode rewritten via lowercase UDID"
+            );
+            assert_eq!(
+                std::fs::read_to_string(cfg.passcode_file_for(LOWER)).unwrap(),
+                "789012",
+                "[{mode}] lowercase lookup must read passcode rewritten via lowercase UDID"
+            );
+            assert_eq!(
+                matching_passcode_entries(&pdir, UPPER).len(),
+                1,
+                "[{mode}] directory must still contain exactly one matching entry after lowercase rewrite"
+            );
+
+            cfg.clear_passcode(UPPER).unwrap();
+            assert!(
+                matching_passcode_entries(&pdir, UPPER).is_empty(),
+                "[{mode}] clear_passcode must leave zero matching entries"
+            );
+            assert!(!canonical_path.exists(), "[{mode}] canonical path must not exist after clear");
+            assert!(!same_inode_alias.exists(), "[{mode}] lowercase path must not exist after clear");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

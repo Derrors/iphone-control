@@ -244,6 +244,39 @@ pub(super) async fn sample_status(ctx: &Arc<Ctx>, udid: &str, hid: bool, timeout
     Ok(v)
 }
 
+/// Fetches `Request::Status` once on the background lane and renders both Chinese and English payloads (which differ
+/// only when `foreground_id` is SpringBoard, i.e. "主屏幕" vs "Home Screen"). Returns `Ok(None)` when the phone was
+/// busy with another action.
+pub(super) async fn sample_status_localized(
+    ctx: &Arc<Ctx>,
+    udid: &str,
+    hid: bool,
+    timeout: Duration,
+) -> Result<Option<(Value, Value)>, String> {
+    if udid.is_empty() {
+        let v = status_json(&protocol::StatusData::default(), false);
+        return Ok(Some((v.clone(), v)));
+    }
+    let status = match polled_for(&ctx.socket, Request::Status, timeout, Some(udid)).await? {
+        Some(protocol::Data::Status(s)) => s,
+        Some(protocol::Data::Busy) => return Ok(None),
+        _ => protocol::StatusData::default(),
+    };
+    let mut zh = status_json(&status, hid);
+    let mut en = zh.clone();
+    if let Some(id) = zh["foreground_id"].as_str().map(str::to_owned) {
+        if id == SPRINGBOARD {
+            zh["foreground"] = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || app_name(ctx, udid, &id)).into();
+            en["foreground"] = ictl_l10n::with_lang(ictl_l10n::Lang::En, || app_name(ctx, udid, &id)).into();
+        } else {
+            let name = app_name(ctx, udid, &id);
+            zh["foreground"] = name.clone().into();
+            en["foreground"] = name.into();
+        }
+    }
+    Ok(Some((zh, en)))
+}
+
 pub(super) fn status_json(s: &protocol::StatusData, hid: bool) -> Value {
     json!({
         "wda_ready": s.wda_ready,

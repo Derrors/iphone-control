@@ -289,3 +289,38 @@ test('a lost task leaves no message waiting, and a message needs no phone', () =
   syncSend();
   assert.equal(send.disabled, true, 'no task and no device: nothing to start');
 });
+
+test('malformed JSON on task SSE events is ignored safely without throwing or breaking subsequent events', () => {
+  const { made, FakeES } = streams();
+  const task = { id: 't1', status: 'running', steps: [] };
+  let finished = null;
+  const context = {
+    ACTIVE,
+    EventSource: FakeES,
+    tr: String,
+    show: noop,
+    renderAll: noop,
+    renderTurns: noop,
+    scrollConvo: noop,
+    refreshStatusSoon: noop,
+    drawMark: noop,
+    streamClosed: noop,
+    finish: (t, status, summary) => { finished = { status, summary }; t.status = status; },
+  };
+  const h = handlers(['upsertStep', 'upsertNote', 'follow'], context);
+  h.follow(task, 'abc');
+  const es = made[0];
+  for (const evName of ['step', 'note', 'confirm', 'state', 'done']) {
+    assert.doesNotThrow(() => {
+      es.on[evName]({ data: '{bad-json' });
+    }, `${evName} must ignore malformed JSON without throwing`);
+  }
+  assert.equal(task.steps.length, 0);
+  assert.equal(task.status, 'running');
+  assert.equal(finished, null);
+  // Valid events after malformed frames still work normally.
+  es.emit('step', { id: 1, tool: 'iphone_status', status: 'ok' });
+  es.emit('done', { ok: true, summary: 'all good' });
+  assert.equal(task.steps.length, 1);
+  assert.deepEqual(finished, { status: 'success', summary: 'all good' });
+});

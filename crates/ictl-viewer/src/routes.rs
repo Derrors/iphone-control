@@ -52,23 +52,29 @@ pub(super) async fn route(
             let v = match &p[5..] {
                 // always an answer: the page falls back to its offline demo when this one fails
                 "info" => {
-                    let mut v =
-                        info(&ctx).await.unwrap_or_else(|m| json!({"width": null, "height": null, "warning": m}));
-                    if let Some(id) = head.query("feed") {
-                        v["feed_open"] = json!(ctx.feeds.lock().unwrap_or_else(|p| p.into_inner()).contains(&id));
-                    }
-                    // the task list, for a page that wants to pick up a task under way: with this poll instead of
-                    // one of its own (absent when it couldn't be read: the page asks again next time)
-                    if head.query("tasks").as_deref() == Some("1")
-                        && let Ok(t) = protocol::task_list(&ctx.socket).await
+                    if head.query("feed_only").as_deref() == Some("1")
+                        && let Some(id) = head.query("feed")
                     {
-                        v["tasks"] = json!(t);
+                        Ok(json!({ "feed_open": ctx.feeds.lock().unwrap_or_else(|p| p.into_inner()).contains(&id) }))
+                    } else {
+                        let mut v =
+                            info(&ctx).await.unwrap_or_else(|m| json!({"width": null, "height": null, "warning": m}));
+                        if let Some(id) = head.query("feed") {
+                            v["feed_open"] = json!(ctx.feeds.lock().unwrap_or_else(|p| p.into_inner()).contains(&id));
+                        }
+                        // the task list, for a page that wants to pick up a task under way: with this poll instead of
+                        // one of its own (absent when it couldn't be read: the page asks again next time)
+                        if head.query("tasks").as_deref() == Some("1")
+                            && let Ok(t) = protocol::task_list(&ctx.socket).await
+                        {
+                            v["tasks"] = json!(t);
+                        }
+                        // who the page is logged in as: a read-only token hides what it can't do
+                        if let Some(w) = &pass.who {
+                            v["login"] = json!({"name": w.name, "role": w.role.name()});
+                        }
+                        Ok(v)
                     }
-                    // who the page is logged in as: a read-only token hides what it can't do
-                    if let Some(w) = &pass.who {
-                        v["login"] = json!({"name": w.name, "role": w.role.name()});
-                    }
-                    Ok(v)
                 }
                 "updates" => updates(&ctx).await,
                 "daemon" => daemon(&ctx).await,

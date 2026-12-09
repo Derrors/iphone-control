@@ -40,16 +40,42 @@ fn now_ms() -> u64 {
 }
 
 /// One SSE message emitted by [`StateHub`].
+/// Language-independent channels (`info`, `tasks`) store `data_en: None`; localized channels (`daemon`, `status`,
+/// `offline`) render both Chinese (`data`) and English (`data_en`) from a single daemon sample so concurrent Chinese
+/// and English pages share one sampler without duplicating daemon/device queries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct StateEvent {
     pub(super) event: &'static str,
     pub(super) data: String,
+    pub(super) data_en: Option<String>,
 }
 
 impl StateEvent {
-    /// Formats as one SSE frame (`event: …\ndata: …\n\n`).
+    fn plain(event: &'static str, data: String) -> Self {
+        Self { event, data, data_en: None }
+    }
+
+    fn localized(event: &'static str, zh: String, en: String) -> Self {
+        let data_en = (en != zh).then_some(en);
+        Self { event, data: zh, data_en }
+    }
+
+    pub(super) fn data_for(&self, lang: ictl_l10n::Lang) -> &str {
+        match lang {
+            ictl_l10n::Lang::En => self.data_en.as_deref().unwrap_or(&self.data),
+            ictl_l10n::Lang::Zh => &self.data,
+        }
+    }
+
+    /// Formats as one SSE frame (`event: …\ndata: …\n\n`) in `lang`.
+    pub(super) fn sse_frame_for(&self, lang: ictl_l10n::Lang) -> String {
+        format!("event: {}\ndata: {}\n\n", self.event, self.data_for(lang))
+    }
+
+    /// Formats as one SSE frame using the current task/thread language.
+    #[cfg(test)]
     pub(super) fn sse_frame(&self) -> String {
-        format!("event: {}\ndata: {}\n\n", self.event, self.data)
+        self.sse_frame_for(ictl_l10n::lang())
     }
 }
 
@@ -57,12 +83,14 @@ impl StateEvent {
 #[derive(Default)]
 pub(super) struct StateCache {
     info: Option<String>,
-    daemon: Option<String>,
-    status: Option<String>,
+    /// Localized `(zh, en)` canonical JSON for `"daemon"`.
+    daemon: Option<(String, String)>,
+    /// Localized `(zh, en)` canonical JSON for `"status"` (differs when SpringBoard is in front).
+    status: Option<(String, String)>,
     tasks: Option<String>,
     /// Set whenever daemon sampling fails or expires; cleared on the next successful sample. While set, stale online
     /// channels are cleared so newly connected subscribers immediately see the offline status instead of stale `Ready`.
-    offline: Option<String>,
+    offline: Option<(String, String)>,
     /// Unix timestamp in milliseconds of the last successful daemon sample (included in `offline` events).
     last_ok_ms: Option<u64>,
     /// Monotonic instant of the last successful daemon sample, used to detect stale cached snapshots on subscriber join.
@@ -78,7 +106,21 @@ impl StateCache {
     /// Records `value` for `event` and returns a [`StateEvent`] only if its serialized JSON changed.
     #[cfg(test)]
     pub(super) fn update(&mut self, event: &'static str, value: &Value) -> Option<StateEvent> {
-        self.update_at(event, value, now_ms(), Instant::now())
+        match event {
+            "daemon" => self.update_daemon_at(value, value, now_ms(), Instant::now()),
+            "status" => {
+                let s = value.to_string();
+                self.offline = None;
+                self.last_ok_ms = Some(now_ms());
+                self.last_ok_at = Some(Instant::now());
+                if self.status.as_ref().is_some_and(|(oz, oe)| oz == &s && oe == &s) {
+                    return None;
+                }
+                self.status = Some((s.clone(), s.clone()));
+                Some(StateEvent::localized("status", s.clone(), s))
+            }
+            _ => self.update_at(event, value, now_ms(), Instant::now()),
+        }
     }
 
     fn update_at(
@@ -91,8 +133,6 @@ impl StateCache {
         let data = value.to_string();
         let slot = match event {
             "info" => &mut self.info,
-            "daemon" => &mut self.daemon,
-            "status" => &mut self.status,
             "tasks" => &mut self.tasks,
             _ => return None,
         };
@@ -103,7 +143,26 @@ impl StateCache {
             return None;
         }
         *slot = Some(data.clone());
-        Some(StateEvent { event, data })
+        Some(StateEvent::plain(event, data))
+    }
+
+    fn update_daemon_at(
+        &mut self,
+        zh_value: &Value,
+        en_value: &Value,
+        sample_ms: u64,
+        sample_at: Instant,
+    ) -> Option<StateEvent> {
+        let zh = zh_value.to_string();
+        let en = en_value.to_string();
+        self.offline = None;
+        self.last_ok_ms = Some(sample_ms);
+        self.last_ok_at = Some(sample_at);
+        if self.daemon.as_ref().is_some_and(|(oz, oe)| oz == &zh && oe == &en) {
+            return None;
+        }
+        self.daemon = Some((zh.clone(), en.clone()));
+        Some(StateEvent::localized("daemon", zh, en))
     }
 
     /// Clears any cached status from the previous device/state and advances the status epoch so late replies from an
@@ -115,13 +174,14 @@ impl StateCache {
         self.status_epoch
     }
 
-    /// Updates `"status"` only while the daemon is online and the active `(status_epoch, status_udid)` still matches
-    /// the device for which this status query was launched.
+    /// Updates `"status"` (both Zh and En variants) only while the daemon is online and the active
+    /// `(status_epoch, status_udid)` still matches the device for which this status query was launched.
     pub(super) fn update_status(
         &mut self,
         expected_epoch: u64,
         expected_udid: &str,
-        value: &Value,
+        zh_value: &Value,
+        en_value: &Value,
     ) -> Option<StateEvent> {
         if self.offline.is_some()
             || self.status_epoch != expected_epoch
@@ -129,17 +189,22 @@ impl StateCache {
         {
             return None;
         }
-        self.update_aux("status", value)
+        let zh = zh_value.to_string();
+        let en = en_value.to_string();
+        if self.status.as_ref().is_some_and(|(oz, oe)| oz == &zh && oe == &en) {
+            return None;
+        }
+        self.status = Some((zh.clone(), en.clone()));
+        Some(StateEvent::localized("status", zh, en))
     }
 
-    /// Updates an optional auxiliary channel (`tasks` or `status`) only while the daemon is currently online, without
+    /// Updates an optional auxiliary channel (`tasks`) only while the daemon is currently online, without
     /// clearing `offline` or extending `last_ok_at` (daemon liveness is owned solely by the core snapshot cadence).
     pub(super) fn update_aux(&mut self, event: &'static str, value: &Value) -> Option<StateEvent> {
         if self.offline.is_some() {
             return None;
         }
         let slot = match event {
-            "status" => &mut self.status,
             "tasks" => &mut self.tasks,
             _ => return None,
         };
@@ -148,28 +213,39 @@ impl StateCache {
             return None;
         }
         *slot = Some(data.clone());
-        Some(StateEvent { event, data })
+        Some(StateEvent::plain(event, data))
     }
 
-    /// Updates `signed_in` inside the cached `daemon` event without touching `last_ok_at` or clearing `offline`.
+    /// Updates `signed_in` inside the cached `daemon` event (both Zh and En variants) without touching `last_ok_at`
+    /// or clearing `offline`.
     pub(super) fn update_signed_in(&mut self, signed_in: bool) -> Option<StateEvent> {
         if self.offline.is_some() {
             return None;
         }
-        let raw = self.daemon.as_deref()?;
-        let mut v: Value = serde_json::from_str(raw).ok()?;
-        if v.get("signed_in").and_then(Value::as_bool) == Some(signed_in) {
+        let (raw_zh, raw_en) = self.daemon.as_ref()?;
+        let mut vz: Value = serde_json::from_str(raw_zh).ok()?;
+        let mut ve: Value = serde_json::from_str(raw_en).ok()?;
+        if vz.get("signed_in").and_then(Value::as_bool) == Some(signed_in)
+            && ve.get("signed_in").and_then(Value::as_bool) == Some(signed_in)
+        {
             return None;
         }
-        v["signed_in"] = json!(signed_in);
-        let data = v.to_string();
-        self.daemon = Some(data.clone());
-        Some(StateEvent { event: "daemon", data })
+        vz["signed_in"] = json!(signed_in);
+        ve["signed_in"] = json!(signed_in);
+        let zh = vz.to_string();
+        let en = ve.to_string();
+        self.daemon = Some((zh.clone(), en.clone()));
+        Some(StateEvent::localized("daemon", zh, en))
     }
 
     /// Marks the daemon unreachable, clears stale online snapshots so recovery emits a fresh full snapshot and new
     /// subscribers never receive stale `Ready` data, and returns an `offline` event if the offline payload changed.
+    #[cfg(test)]
     pub(super) fn mark_offline(&mut self, error: &str) -> Option<StateEvent> {
+        self.mark_offline_localized(error, error)
+    }
+
+    pub(super) fn mark_offline_localized(&mut self, error_zh: &str, error_en: &str) -> Option<StateEvent> {
         self.info = None;
         self.daemon = None;
         self.status = None;
@@ -177,17 +253,23 @@ impl StateCache {
         self.last_ok_at = None;
         self.status_udid = None;
         self.status_epoch = self.status_epoch.wrapping_add(1);
-        let data = json!({
+        let zh = json!({
             "offline": true,
-            "error": error,
+            "error": error_zh,
             "last_ok_ms": self.last_ok_ms,
         })
         .to_string();
-        if self.offline.as_deref() == Some(data.as_str()) {
+        let en = json!({
+            "offline": true,
+            "error": error_en,
+            "last_ok_ms": self.last_ok_ms,
+        })
+        .to_string();
+        if self.offline.as_ref().is_some_and(|(oz, oe)| oz == &zh && oe == &en) {
             return None;
         }
-        self.offline = Some(data.clone());
-        Some(StateEvent { event: "offline", data })
+        self.offline = Some((zh.clone(), en.clone()));
+        Some(StateEvent::localized("offline", zh, en))
     }
 
     /// If cached online snapshots have aged past `stale_after` without a fresh successful sample, clears them and
@@ -202,23 +284,28 @@ impl StateCache {
             return None;
         }
         if self.last_ok_at.is_some_and(|t| now.saturating_duration_since(t) >= stale_after) {
-            return self.mark_offline(ictl_l10n::tr!("守护进程未响应", "Daemon not responding"));
+            return self.mark_offline_localized("守护进程未响应", "Daemon not responding");
         }
         None
     }
 
     /// Current cached events in display order, sent immediately to newly connected subscribers.
     pub(super) fn snapshot(&self) -> Vec<StateEvent> {
-        if let Some(data) = &self.offline {
-            return vec![StateEvent { event: "offline", data: data.clone() }];
+        if let Some((zh, en)) = &self.offline {
+            return vec![StateEvent::localized("offline", zh.clone(), en.clone())];
         }
         let mut out = Vec::with_capacity(4);
-        for (event, slot) in
-            [("info", &self.info), ("daemon", &self.daemon), ("status", &self.status), ("tasks", &self.tasks)]
-        {
-            if let Some(data) = slot {
-                out.push(StateEvent { event, data: data.clone() });
-            }
+        if let Some(data) = &self.info {
+            out.push(StateEvent::plain("info", data.clone()));
+        }
+        if let Some((zh, en)) = &self.daemon {
+            out.push(StateEvent::localized("daemon", zh.clone(), en.clone()));
+        }
+        if let Some((zh, en)) = &self.status {
+            out.push(StateEvent::localized("status", zh.clone(), en.clone()));
+        }
+        if let Some(data) = &self.tasks {
+            out.push(StateEvent::plain("tasks", data.clone()));
         }
         out
     }
@@ -348,7 +435,14 @@ impl StateHub {
     ///
     /// Returns `(status_epoch, reset_status)` where `reset_status` is `true` if device identity changed or the cache
     /// recovered from an offline/expired/cleared state.
-    fn publish_core_snapshot(&self, udid: &str, force_reset_status: bool, info: &Value, daemon: &Value) -> (u64, bool) {
+    fn publish_core_snapshot(
+        &self,
+        udid: &str,
+        force_reset_status: bool,
+        info: &Value,
+        daemon_zh: &Value,
+        daemon_en: &Value,
+    ) -> (u64, bool) {
         let (status_epoch, reset_status, events) = {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             let needs_reset =
@@ -360,7 +454,7 @@ impl StateHub {
             if let Some(ev) = cache.update_at("info", info, sample_ms, sample_at) {
                 events.push(ev);
             }
-            if let Some(ev) = cache.update_at("daemon", daemon, sample_ms, sample_at) {
+            if let Some(ev) = cache.update_daemon_at(daemon_zh, daemon_en, sample_ms, sample_at) {
                 events.push(ev);
             }
             (status_epoch, needs_reset, events)
@@ -377,10 +471,13 @@ impl StateHub {
         }
     }
 
-    fn publish_status(&self, expected_epoch: u64, expected_udid: &str, value: &Value) {
-        if let Some(changed) =
-            self.cache.lock().unwrap_or_else(|p| p.into_inner()).update_status(expected_epoch, expected_udid, value)
-        {
+    fn publish_status(&self, expected_epoch: u64, expected_udid: &str, zh_value: &Value, en_value: &Value) {
+        if let Some(changed) = self.cache.lock().unwrap_or_else(|p| p.into_inner()).update_status(
+            expected_epoch,
+            expected_udid,
+            zh_value,
+            en_value,
+        ) {
             let _ = self.tx.send(changed);
         }
     }
@@ -391,8 +488,21 @@ impl StateHub {
         }
     }
 
-    fn publish_offline(&self, error: &str) {
-        if let Some(ev) = self.cache.lock().unwrap_or_else(|p| p.into_inner()).mark_offline(error) {
+    fn publish_offline_err(&self, err: &anyhow::Error, timeout: Duration) {
+        let (zh, en) = if err.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+        {
+            let secs = timeout.as_secs();
+            (
+                format!("守护进程 {secs} 秒内没有应答（可能正忙，例如正在启动 WDA 或重签）"),
+                format!(
+                    "The daemon didn't answer within {secs} seconds (it may be busy, for example starting WDA or re-signing)"
+                ),
+            )
+        } else {
+            let s = err.to_string();
+            (s.clone(), s)
+        };
+        if let Some(ev) = self.cache.lock().unwrap_or_else(|p| p.into_inner()).mark_offline_localized(&zh, &en) {
             let _ = self.tx.send(ev);
         }
     }
@@ -466,8 +576,12 @@ async fn run_sampler(weak: Weak<Ctx>) {
         let sleep_for = match crate::daemon_snapshot_timeout(&ctx.socket, sample_timeout).await {
             Ok(snap) => {
                 let cur_epoch = online_epoch.load(Ordering::SeqCst);
+                let signed_in = cached_signed_in.load(Ordering::SeqCst);
                 let info = api::info_from_snapshot(&ctx, &snap);
-                let daemon = api::daemon_from_snapshot_sync(&snap, cached_signed_in.load(Ordering::SeqCst));
+                let daemon_zh =
+                    ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || api::daemon_from_snapshot_sync(&snap, signed_in));
+                let daemon_en =
+                    ictl_l10n::with_lang(ictl_l10n::Lang::En, || api::daemon_from_snapshot_sync(&snap, signed_in));
                 let udid = info["udid"].as_str().unwrap_or_default().to_owned();
                 let hid = snap.device.as_ref().is_some_and(|d| d.major_version() >= 27);
                 let key = (
@@ -485,7 +599,7 @@ async fn run_sampler(weak: Weak<Ctx>) {
                     h.abort();
                 }
                 let (status_epoch, reset_status) =
-                    ctx.events.publish_core_snapshot(&udid, changed_identity, &info, &daemon);
+                    ctx.events.publish_core_snapshot(&udid, changed_identity, &info, &daemon_zh, &daemon_en);
                 if reset_status && let Some(h) = aux.status.take() {
                     h.abort();
                 }
@@ -527,15 +641,14 @@ async fn run_sampler(weak: Weak<Ctx>) {
                     let epoch_bg = online_epoch.clone();
                     let status_udid = udid.clone();
                     aux.status = Some(tokio::spawn(async move {
-                        if let Ok(Ok(status)) = tokio::time::timeout(
+                        if let Ok(Ok(Some((status_zh, status_en)))) = tokio::time::timeout(
                             status_timeout,
-                            api::sample_status(&ctx_bg, &status_udid, hid, status_timeout),
+                            api::sample_status_localized(&ctx_bg, &status_udid, hid, status_timeout),
                         )
                         .await
-                            && status.get("busy").and_then(Value::as_bool) != Some(true)
                             && epoch_bg.load(Ordering::SeqCst) == cur_epoch
                         {
-                            ctx_bg.events.publish_status(status_epoch, &status_udid, &status);
+                            ctx_bg.events.publish_status(status_epoch, &status_udid, &status_zh, &status_en);
                         }
                     }));
                 }
@@ -547,7 +660,7 @@ async fn run_sampler(weak: Weak<Ctx>) {
                 online_epoch.fetch_add(1, Ordering::SeqCst);
                 aux.abort_all();
                 prev_device_state = None;
-                ctx.events.publish_offline(&err.to_string());
+                ctx.events.publish_offline_err(&err, sample_timeout);
                 interval
             }
         };
@@ -557,19 +670,20 @@ async fn run_sampler(weak: Weak<Ctx>) {
     }
 }
 
-/// Injects per-connection login identity into an `"info"` SSE event without polluting the shared cache.
-pub(super) fn personalize_event(ev: &StateEvent, login: Option<(&str, &str)>) -> StateEvent {
+/// Renders `ev` as an SSE frame in `lang` and injects per-connection login identity into `"info"` events without
+/// polluting the shared cache.
+pub(super) fn personalize_event(ev: &StateEvent, lang: ictl_l10n::Lang, login: Option<(&str, &str)>) -> String {
     if ev.event != "info" {
-        return ev.clone();
+        return ev.sse_frame_for(lang);
     }
     let Some((name, role)) = login else {
-        return ev.clone();
+        return ev.sse_frame_for(lang);
     };
-    let Ok(mut v) = serde_json::from_str::<Value>(&ev.data) else {
-        return ev.clone();
+    let Ok(mut v) = serde_json::from_str::<Value>(ev.data_for(lang)) else {
+        return ev.sse_frame_for(lang);
     };
     v["login"] = json!({"name": name, "role": role});
-    StateEvent { event: ev.event, data: v.to_string() }
+    format!("event: {}\ndata: {}\n\n", ev.event, v)
 }
 
 #[cfg(test)]
@@ -604,7 +718,7 @@ mod tests {
         let info = json!({"udid": "u1", "state": "Ready"});
         let daemon = json!({"state": "Ready"});
         assert!(c.update_at("info", &info, 1_700_000_000_000, t0).is_some());
-        assert!(c.update_at("daemon", &daemon, 1_700_000_000_000, t0).is_some());
+        assert!(c.update_daemon_at(&daemon, &daemon, 1_700_000_000_000, t0).is_some());
 
         // Still fresh before `STALE_AFTER`: does not expire.
         assert!(c.expire_if_stale(t0 + Duration::from_secs(3), STALE_AFTER).is_none());
@@ -626,17 +740,21 @@ mod tests {
         // Daemon recovers with the exact same JSON payload as before: must re-emit full snapshot!
         let t1 = t0 + Duration::from_secs(10);
         assert!(c.update_at("info", &info, 1_700_000_010_000, t1).is_some());
-        assert!(c.update_at("daemon", &daemon, 1_700_000_010_000, t1).is_some());
+        assert!(c.update_daemon_at(&daemon, &daemon, 1_700_000_010_000, t1).is_some());
         let recovered = c.snapshot();
         let names: Vec<&str> = recovered.iter().map(|e| e.event).collect();
         assert_eq!(names, ["info", "daemon"]);
 
-        // Aging past `STALE_AFTER` without a fresh sample expires cached Ready to offline with `last_ok_ms`.
+        // Aging past `STALE_AFTER` without a fresh sample expires cached Ready to offline with `last_ok_ms`,
+        // localized for both Zh and En subscribers.
         let stale = c.expire_if_stale(t1 + STALE_AFTER, STALE_AFTER).expect("stale cache expires");
         assert_eq!(stale.event, "offline");
-        let stale_val: Value = serde_json::from_str(&stale.data).unwrap();
-        assert_eq!(stale_val["offline"], true);
-        assert_eq!(stale_val["last_ok_ms"], 1_700_000_010_000u64);
+        let stale_zh: Value = serde_json::from_str(stale.data_for(ictl_l10n::Lang::Zh)).unwrap();
+        let stale_en: Value = serde_json::from_str(stale.data_for(ictl_l10n::Lang::En)).unwrap();
+        assert_eq!(stale_zh["offline"], true);
+        assert_eq!(stale_zh["error"], "守护进程未响应");
+        assert_eq!(stale_en["error"], "Daemon not responding");
+        assert_eq!(stale_zh["last_ok_ms"], 1_700_000_010_000u64);
         let after_stale = c.snapshot();
         assert_eq!(after_stale.len(), 1);
         assert_eq!(after_stale[0].event, "offline");
@@ -644,13 +762,17 @@ mod tests {
 
     #[test]
     fn personalize_event_adds_login_only_to_info() {
-        let info = StateEvent { event: "info", data: json!({"udid": "u1"}).to_string() };
-        let with_login = personalize_event(&info, Some(("alice", "view")));
-        let parsed: Value = serde_json::from_str(&with_login.data).unwrap();
+        let info = StateEvent::plain("info", json!({"udid": "u1"}).to_string());
+        let frame = personalize_event(&info, ictl_l10n::Lang::En, Some(("alice", "view")));
+        let data = frame.strip_prefix("event: info\ndata: ").unwrap().strip_suffix("\n\n").unwrap();
+        let parsed: Value = serde_json::from_str(data).unwrap();
         assert_eq!(parsed["udid"], "u1");
         assert_eq!(parsed["login"], json!({"name": "alice", "role": "view"}));
 
-        let status = StateEvent { event: "status", data: json!({"locked": false}).to_string() };
-        assert_eq!(personalize_event(&status, Some(("alice", "view"))), status);
+        let status = StateEvent::plain("status", json!({"locked": false}).to_string());
+        assert_eq!(
+            personalize_event(&status, ictl_l10n::Lang::En, Some(("alice", "view"))),
+            status.sse_frame_for(ictl_l10n::Lang::En)
+        );
     }
 }

@@ -1,10 +1,4 @@
 const STOP = Symbol('stop');
-function snapshot() {
-  const c = demoEl.cloneNode(true);
-  c.removeAttribute('id'); c.removeAttribute('hidden'); c.setAttribute('aria-hidden', 'true');
-  c.style.setProperty('--k', String(64 / DW()));
-  return c.outerHTML;
-}
 function elPoint(sel) {
   const el = demoEl.querySelector(sel); if (!el) return { el: null, p: null };
   const R = demoEl.getBoundingClientRect(); if (!R.width) return { el, p: null };
@@ -155,16 +149,18 @@ function follow(task, id) {
     task.es = es;
     // a step's mark is drawn once: the stream replays the whole task on each (re)connection
     const marked = new Set(task.steps.filter(s => s.gesture && s.id != null).map(s => s.id));
+    const parse = e => { try { return JSON.parse(e.data); } catch { return null; } };
     es.addEventListener('step', e => {
-      const d = JSON.parse(e.data); upsertStep(task, d);
+      const d = parse(e); if (!d) return;
+      upsertStep(task, d);
       if (d.gesture && !marked.has(d.id)) { marked.add(d.id); const g = d.gesture; drawMark(g.kind, 'ai', { x: g.x, y: g.y }, g.x2 != null ? { x: g.x2, y: g.y2 } : null); }
       renderTurns(true);
     });
-    es.addEventListener('note', e => { upsertNote(task, JSON.parse(e.data)); renderTurns(true); });
-    es.addEventListener('confirm', e => { const d = JSON.parse(e.data); upsertStep(task, { id: d.step, status: 'waiting', confirm: d }); task.status = 'waiting'; renderAll(); scrollConvo(); });
+    es.addEventListener('note', e => { const d = parse(e); if (!d) return; upsertNote(task, d); renderTurns(true); });
+    es.addEventListener('confirm', e => { const d = parse(e); if (!d) return; upsertStep(task, { id: d.step, status: 'waiting', confirm: d }); task.status = 'waiting'; renderAll(); scrollConvo(); });
     // a state this page doesn't know (a newer daemon's) is left alone: the task keeps the last one it knows
-    es.addEventListener('state', e => { const d = JSON.parse(e.data); if (ACTIVE.includes(task.status) && ACTIVE.includes(d.state)) { task.status = d.state; renderAll(); } });
-    es.addEventListener('done', e => { const d = JSON.parse(e.data); finish(task, d.ok ? 'success' : d.stopped ? 'stopped' : 'failed', d.summary || ''); refreshStatusSoon(); });
+    es.addEventListener('state', e => { const d = parse(e); if (d && ACTIVE.includes(task.status) && ACTIVE.includes(d.state)) { task.status = d.state; renderAll(); } });
+    es.addEventListener('done', e => { const d = parse(e); if (!d) return; finish(task, d.ok ? 'success' : d.stopped ? 'stopped' : 'failed', d.summary || ''); refreshStatusSoon(); });
     es.onerror = () => {
       if (!ACTIVE.includes(task.status) || task.es !== es) return;
       show(tr('AI 任务的事件流断开了，正在重连…'), 'warn');

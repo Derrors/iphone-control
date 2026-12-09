@@ -64,6 +64,10 @@ pub enum SignError {
     /// The anisette state was provisioned with another address than the one configured: never sent to this one
     #[error("{}", ictl_l10n::trf!("Anisette 状态是用 {recorded} 生成的，现在配置的是 {configured}：不会发给另一个地址。改回原来的地址，或运行 iphone-control login --reprovision-anisette 用现在的地址重新生成", "The anisette state was made with {recorded}, but {configured} is configured now: it isn't sent to another address. Set the old address again, or run iphone-control login --reprovision-anisette to make a new one with the current address"))]
     AnisetteOriginMismatch { recorded: String, configured: String },
+    /// The configured anisette service returned headers that cannot be formatted as valid HTTP headers: a service or
+    /// configuration problem, never an expired Apple ID session
+    #[error("{}", ictl_l10n::trf!("Anisette 服务返回了无效的请求头（请检查 Anisette 服务配置）：{0}", "The anisette service returned invalid HTTP headers (check your anisette service configuration): {0}", .0))]
+    AnisetteHeaderInvalid(String),
     /// While this login waited (for a verification code), the same Apple ID was signed in again elsewhere, or the
     /// anisette state changed: its result isn't written over the newer one
     #[error("{}", ictl_l10n::tr!("等待验证码期间，同一个 Apple ID 在别处（另一个命令或实例）重新登录过，或者 Anisette 状态变了：这次登录的结果没有写入，以免覆盖更新的凭据；需要的话重新登录", "While this login waited for the verification code, the same Apple ID was signed in again elsewhere (another command or instance), or the anisette state changed: this login's result wasn't written, so the newer credentials aren't overwritten; sign in again if needed"))]
@@ -85,10 +89,13 @@ impl SignError {
         matches!(self, Self::Transient(_) | Self::AccountBusy)
     }
 
-    /// The configuration doesn't let the session be used (the anisette origin): nothing is wrong with the session
+    /// The configuration or anisette service doesn't let the session be used: nothing is wrong with the session
     /// itself, so it isn't reported as expired
     pub fn is_configuration(&self) -> bool {
-        matches!(self, Self::AnisetteOriginUnknown | Self::AnisetteOriginMismatch { .. })
+        matches!(
+            self,
+            Self::AnisetteOriginUnknown | Self::AnisetteOriginMismatch { .. } | Self::AnisetteHeaderInvalid(_)
+        )
     }
 }
 
@@ -100,10 +107,13 @@ fn is_transient_plume_error(e: &plume_core::Error) -> bool {
         plume_core::Error::Reqwest(re) => !matches!(re.status().map(|s| s.as_u16()), Some(401 | 403)),
         plume_core::Error::GeneralHttpError { status, .. } => matches!(status, 408 | 429 | 500..=599),
         plume_core::Error::DeveloperApi { http_code: Some(code), .. } => matches!(code, 408 | 429 | 500..=599),
-        // `qh_send_request` / `v1_send_request` parse the raw response body without checking HTTP status first, so a
-        // proxy/gateway 502/503 HTML page surfaces as Plist/SerdeJson rather than Reqwest; real Apple session
-        // rejections arrive as valid plists/JSON (`DeveloperApi`).
-        plume_core::Error::Io(_) | plume_core::Error::Plist(_) | plume_core::Error::SerdeJson(_) => true,
+        // `qh_send_request` / `v1_send_request` / GSA auth helpers parse raw response bodies, so a proxy/gateway
+        // 502/503 HTML page or unexpected/truncated upstream payload surfaces as Plist/SerdeJson/Parse rather than
+        // Reqwest; real Apple session rejections arrive as valid plists/JSON (`DeveloperApi` / `AuthSrpWithMessage`).
+        plume_core::Error::Io(_)
+        | plume_core::Error::Plist(_)
+        | plume_core::Error::SerdeJson(_)
+        | plume_core::Error::Parse => true,
         _ => false,
     }
 }
@@ -111,6 +121,9 @@ fn is_transient_plume_error(e: &plume_core::Error) -> bool {
 fn classify_session_error(e: plume_core::Error) -> SignError {
     if let Some(o) = origin_error(&e) {
         return o;
+    }
+    if let plume_core::Error::AnisetteHeaderInvalid(msg) = e {
+        return SignError::AnisetteHeaderInvalid(msg);
     }
     if is_transient_plume_error(&e) {
         SignError::Transient(e.to_string())
@@ -758,6 +771,7 @@ mod tests {
                 plist::from_bytes::<plist::Dictionary>(b"<html>502 Bad Gateway</html>").unwrap_err(),
             ),
             plume_core::Error::SerdeJson(serde_json::from_str::<serde_json::Value>("<html>503</html>").unwrap_err()),
+            plume_core::Error::Parse,
         ];
         for err in transient_cases {
             assert!(is_transient_plume_error(&err), "expected transient: {err}");
@@ -1152,7 +1166,9 @@ mod tests {
     }
 
     /// B1-19: invalid HTTP header names/values returned by an anisette server surface as
-    /// `plume_core::Error::AnisetteHeaderInvalid` and are NOT misclassified as transient failures.
+    /// `plume_core::Error::AnisetteHeaderInvalid`, which session checks classify as a configuration error
+    /// (`SignError::AnisetteHeaderInvalid`, `is_configuration() == true`, NOT transient and NOT `SessionInvalid`),
+    /// while general `From<plume_core::Error>` continues to map it to `SignError::Developer`.
     #[tokio::test]
     async fn anisette_header_invalid_is_classified_as_non_transient() {
         use std::collections::HashMap;
@@ -1180,12 +1196,31 @@ mod tests {
         .expect("invalid anisette header name must fail before network send");
         assert!(matches!(dev_err, plume_core::Error::AnisetteHeaderInvalid(_)), "{dev_err:?}");
         let classified = classify_session_error(dev_err);
-        assert!(matches!(classified, SignError::SessionInvalid(_)), "must not be Transient: {classified:?}");
+        assert!(
+            matches!(classified, SignError::AnisetteHeaderInvalid(_)),
+            "must classify as AnisetteHeaderInvalid configuration error, got {classified:?}"
+        );
         assert!(!classified.is_transient());
+        assert!(classified.is_configuration());
 
         let from_err = SignError::from(plume_core::Error::AnisetteHeaderInvalid("bad header value".into()));
-        assert!(matches!(from_err, SignError::Developer(_)), "must not be Transient: {from_err:?}");
+        assert!(matches!(from_err, SignError::Developer(_)), "must remain Developer: {from_err:?}");
         assert!(!from_err.is_transient());
+        assert!(!from_err.is_configuration());
+    }
+
+    /// B1-19: `plume_core::Error::Parse` from malformed upstream responses is classified as transient so session
+    /// checks do not falsely alert the user that their Apple ID session expired.
+    #[test]
+    fn parse_error_is_classified_as_transient() {
+        assert!(is_transient_plume_error(&plume_core::Error::Parse));
+        let classified = classify_session_error(plume_core::Error::Parse);
+        assert!(matches!(classified, SignError::Transient(_)), "expected Transient, got {classified:?}");
+        assert!(classified.is_transient());
+        assert!(!classified.is_configuration());
+
+        let from_err = SignError::from(plume_core::Error::Parse);
+        assert!(matches!(from_err, SignError::Transient(_)), "expected Transient, got {from_err:?}");
     }
 
     /// B1-19: malformed GSA/2FA/token server responses and incomplete SPD dictionaries return `Err(Error::Parse)` or

@@ -735,6 +735,34 @@ mod tests {
         crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
+    /// B1-19: invalid HTTP headers returned by the anisette service classify as `Misconfigured`, never as `Expired`,
+    /// so the daemon does not send a false `SessionExpired` alert to the user.
+    #[tokio::test]
+    async fn session_check_classifies_anisette_header_invalid_as_misconfigured() {
+        let (d, dir) = crate::core::tests::test_daemon("session-check-anisette-header");
+        let err = ictl_sign::SignError::AnisetteHeaderInvalid("invalid HTTP header name".into());
+        assert!(!err.is_transient());
+        assert!(err.is_configuration());
+
+        let outcome = classify_session_check_result(Ok(Err(err)));
+        assert!(
+            matches!(outcome, SessionCheckOutcome::Misconfigured(ref s) if s.contains("invalid HTTP header name")),
+            "AnisetteHeaderInvalid must classify as Misconfigured, not Expired: {outcome:?}"
+        );
+
+        let now = Instant::now();
+        let every = d.cfg.session_check;
+        {
+            let mut g = d.inner.lock().await;
+            assert_eq!(d.apply_session_check(&mut g, outcome, now, true), (every, false));
+            assert!(
+                !g.upkeep.dedup.was_sent("session"),
+                "AnisetteHeaderInvalid must never trigger a SessionExpired notification"
+            );
+        }
+        crate::core::tests::cleanup_test_daemon(&d, dir);
+    }
+
     fn seed_test_account(d: &Daemon) {
         let dir = d.cfg.account_dir();
         std::fs::create_dir_all(&dir).unwrap();

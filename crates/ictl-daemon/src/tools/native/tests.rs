@@ -45,11 +45,29 @@ fn an_unreadable_field_is_done_once_the_prompt_was_answered() {
     assert_eq!(paste_outcome(Pasted::Missing, Some(PASTE_SAME_SETTLE), true, true), Some(Pasted::Missing));
 }
 
-/// Only a time-out in the tunnel itself drops it; the accessibility daemon's is restarted instead
+/// Only a timeout or closed userspace tunnel drops it; the accessibility daemon's is restarted instead, and
+/// single-stream peer resets leave the tunnel intact.
 #[test]
 fn a_stuck_tunnel_is_dropped_not_the_accessibility_daemon() {
     use ictl_device::DeviceError;
     assert!(tunnel_timed_out::<()>(&Err(DeviceError::Timeout("connect".into()))));
+    assert!(tunnel_timed_out::<()>(&Err(DeviceError::TunnelClosed("adapter closed".into()))));
+    assert!(tunnel_timed_out::<()>(&Err(DeviceError::Io(std::io::Error::new(
+        std::io::ErrorKind::NetworkUnreachable,
+        "adapter closed",
+    )))));
+    assert!(tunnel_timed_out::<()>(&Err(DeviceError::Io(std::io::Error::new(
+        std::io::ErrorKind::BrokenPipe,
+        "channel closed",
+    )))));
+    assert!(!tunnel_timed_out::<()>(&Err(DeviceError::Io(std::io::Error::new(
+        std::io::ErrorKind::ConnectionReset,
+        "peer reset",
+    )))));
+    assert!(!tunnel_timed_out::<()>(&Err(DeviceError::Io(std::io::Error::new(
+        std::io::ErrorKind::BrokenPipe,
+        "stream closed",
+    )))));
     assert!(!tunnel_timed_out::<()>(&Err(DeviceError::AxUnanswered("request".into()))));
     assert!(!tunnel_timed_out::<()>(&Err(DeviceError::AxEmpty("no screen elements read".into()))));
     assert!(!tunnel_timed_out::<()>(&Err(DeviceError::InvalidInput("x".into()))));
@@ -1647,4 +1665,352 @@ async fn native_type_errors_without_return_when_field_and_overlays_are_unreadabl
     assert_eq!(err.response().failure_stage(), Some(FailureStage::Readback));
     assert!(!msg.contains("Return not pressed") && !msg.contains("没有按回车"));
     assert_eq!(ops.return_pressed, 0);
+}
+
+/// B1-15: `run_ax_retry` drops and rebuilds a dead userspace tunnel (`DeviceError::TunnelClosed`, `NetworkUnreachable`,
+/// `BrokenPipe("channel closed")`) at most once without restarting `axauditd`, while leaving single-stream peer resets
+/// untouched (no tunnel teardown, no `axauditd` restart).
+#[tokio::test]
+async fn run_ax_retry_rebuilds_tunnel_once_on_tunnel_closed_and_ignores_single_stream_reset() {
+    use std::collections::VecDeque;
+
+    struct FakeAxOps<Out> {
+        outcomes: VecDeque<std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError>>,
+        drops: usize,
+        restarts: Vec<(ictl_device::AxStuckKind, String)>,
+        successes: usize,
+    }
+
+    impl<Out> AxRetryOps<Out> for &mut FakeAxOps<Out> {
+        async fn attempt(&mut self) -> std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError> {
+            self.outcomes.pop_front().expect("unexpected extra attempt")
+        }
+
+        fn record_ax_success(&mut self) {
+            self.successes += 1;
+        }
+
+        async fn drop_tunnel(&mut self) {
+            self.drops += 1;
+        }
+
+        async fn restart_stuck_ax(&mut self, kind: ictl_device::AxStuckKind, why: &str) -> bool {
+            self.restarts.push((kind, why.to_owned()));
+            true
+        }
+    }
+
+    // 1. Dead userspace adapter (`NetworkUnreachable` from `jktcp` via `AxError::Io`) rebuilds tunnel once and succeeds.
+    let dead_ax = ictl_device::DeviceError::from(ictl_ax::AxError::Io(std::io::Error::new(
+        std::io::ErrorKind::NetworkUnreachable,
+        "adapter closed",
+    )));
+    assert!(dead_ax.is_tunnel_closed(), "{dead_ax:?}");
+    let mut ops = FakeAxOps {
+        outcomes: VecDeque::from([Ok(Err(dead_ax)), Ok(Ok(77u32))]),
+        drops: 0,
+        restarts: Vec::new(),
+        successes: 0,
+    };
+    assert_eq!(run_ax_retry(true, &mut ops).await.unwrap(), 77);
+    assert_eq!(ops.drops, 1, "dead tunnel must be dropped and rebuilt once");
+    assert!(ops.restarts.is_empty(), "dead tunnel must never restart axauditd");
+    assert_eq!(ops.successes, 1);
+
+    // 2. Repeated dead tunnel stops after one rebuild retry.
+    let mut ops = FakeAxOps {
+        outcomes: VecDeque::from([
+            Ok(Err(ictl_device::DeviceError::TunnelClosed("adapter closed".into()))),
+            Ok(Err(ictl_device::DeviceError::TunnelClosed("adapter closed".into()))),
+        ]),
+        drops: 0,
+        restarts: Vec::new(),
+        successes: 0,
+    };
+    let err = run_ax_retry::<u32, _>(true, &mut ops).await.unwrap_err();
+    assert!(matches!(err, AxRetryErr::Op(ictl_device::DeviceError::TunnelClosed(_))), "{err:?}");
+    assert_eq!(ops.drops, 2);
+    assert!(ops.restarts.is_empty());
+    assert_eq!(ops.successes, 0);
+
+    // 3. Single-stream peer reset (e.g. axauditd closed one TCP stream) must NOT drop the tunnel or restart axauditd.
+    let peer_rst = ictl_device::DeviceError::from(ictl_ax::AxError::Io(std::io::Error::new(
+        std::io::ErrorKind::ConnectionReset,
+        "connection reset by peer",
+    )));
+    assert!(!peer_rst.is_tunnel_closed());
+    let mut ops =
+        FakeAxOps { outcomes: VecDeque::from([Ok(Err(peer_rst))]), drops: 0, restarts: Vec::new(), successes: 0 };
+    let err = run_ax_retry::<u32, _>(true, &mut ops).await.unwrap_err();
+    assert!(matches!(err, AxRetryErr::Op(ictl_device::DeviceError::Idevice(_))), "{err:?}");
+    assert_eq!(ops.drops, 0, "single-stream RST must not tear down the CoreDevice tunnel");
+    assert!(ops.restarts.is_empty());
+    assert_eq!(ops.successes, 0);
+}
+
+/// B1-15: `run_tunnel_retry` (used by `processes`, `launch_foreground`, `signal`) rebuilds once on a dead userspace
+/// tunnel for both read and write calls, drops stalled timeouts always, and only retries timeouts when `retry_timeout`
+/// is true (read-only queries).
+#[tokio::test]
+async fn run_tunnel_retry_rebuilds_once_on_tunnel_closed_and_gates_timeout_retry() {
+    use std::collections::VecDeque;
+
+    struct FakeTunnelOps<Out> {
+        outcomes: VecDeque<std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError>>,
+        drops: usize,
+        attempts: usize,
+    }
+
+    impl<Out> TunnelRetryOps<Out> for &mut FakeTunnelOps<Out> {
+        async fn attempt(&mut self) -> std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError> {
+            self.attempts += 1;
+            self.outcomes.pop_front().expect("unexpected extra attempt")
+        }
+
+        async fn drop_tunnel(&mut self) {
+            self.drops += 1;
+        }
+    }
+
+    // 1. Read-only (`retry_timeout = true`): dead tunnel rebuilds once and succeeds.
+    let mut ops = FakeTunnelOps {
+        outcomes: VecDeque::from([
+            Ok(Err(ictl_device::DeviceError::TunnelClosed("adapter closed".into()))),
+            Ok(Ok(vec![(10u64, "/Applications/Preferences.app/Preferences".to_owned())])),
+        ]),
+        drops: 0,
+        attempts: 0,
+    };
+    let procs = run_tunnel_retry(true, &mut ops).await.unwrap();
+    assert_eq!(procs.len(), 1);
+    assert_eq!(ops.attempts, 2);
+    assert_eq!(ops.drops, 1);
+
+    // 2. Read-only (`retry_timeout = true`): timeout drops and retries once.
+    let mut ops = FakeTunnelOps {
+        outcomes: VecDeque::from([Ok(Err(ictl_device::DeviceError::Timeout("list processes".into()))), Ok(Ok(123u32))]),
+        drops: 0,
+        attempts: 0,
+    };
+    assert_eq!(run_tunnel_retry(true, &mut ops).await.unwrap(), 123);
+    assert_eq!(ops.attempts, 2);
+    assert_eq!(ops.drops, 1);
+
+    // 3. Mutating (`retry_timeout = false`, e.g. launch_foreground/signal): dead tunnel rebuilds once and succeeds.
+    let mut ops = FakeTunnelOps {
+        outcomes: VecDeque::from([
+            Ok(Err(ictl_device::DeviceError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "channel closed",
+            )))),
+            Ok(Ok(456u64)),
+        ]),
+        drops: 0,
+        attempts: 0,
+    };
+    assert_eq!(run_tunnel_retry(false, &mut ops).await.unwrap(), 456);
+    assert_eq!(ops.attempts, 2);
+    assert_eq!(ops.drops, 1);
+
+    // 4. Mutating (`retry_timeout = false`): timeout drops the stalled tunnel so later calls start fresh,
+    //    but NEVER replays the mutating request.
+    let mut ops = FakeTunnelOps {
+        outcomes: VecDeque::from([Ok(Err(ictl_device::DeviceError::Timeout("launch".into())))]),
+        drops: 0,
+        attempts: 0,
+    };
+    let err = run_tunnel_retry::<u64, _>(false, &mut ops).await.unwrap_err();
+    assert!(matches!(err, ictl_device::DeviceError::Timeout(_)), "{err:?}");
+    assert_eq!(ops.attempts, 1, "mutating call must not replay on timeout");
+    assert_eq!(ops.drops, 1, "timed-out tunnel must still be dropped");
+
+    // 5. Device refusal or single-stream reset never drops the tunnel.
+    let mut ops = FakeTunnelOps {
+        outcomes: VecDeque::from([Ok(Err(ictl_device::DeviceError::LaunchRefused("locked".into())))]),
+        drops: 0,
+        attempts: 0,
+    };
+    let err = run_tunnel_retry::<u64, _>(false, &mut ops).await.unwrap_err();
+    assert!(matches!(err, ictl_device::DeviceError::LaunchRefused(_)), "{err:?}");
+    assert_eq!(ops.attempts, 1);
+    assert_eq!(ops.drops, 0);
+
+    // 6. Tunnel-open failure (`Err(e)` from `ensure_tunnel`) returns directly without dropping or retrying.
+    let mut ops = FakeTunnelOps {
+        outcomes: VecDeque::from([Err(ictl_device::DeviceError::Timeout("open tunnel".into()))]),
+        drops: 0,
+        attempts: 0,
+    };
+    let err = run_tunnel_retry::<u64, _>(true, &mut ops).await.unwrap_err();
+    assert!(matches!(err, ictl_device::DeviceError::Timeout(_)), "{err:?}");
+    assert_eq!(ops.attempts, 1);
+    assert_eq!(ops.drops, 0);
+}
+
+/// B1-16: `resolve_bundle_for_exe` matches hidden system services (`com.apple.PDUIApp`) on the first hit without
+/// clearing caches, negative-caches unlisted processes (`CoreAuthUI`) while rate-limiting `dev.apps.clear()`, and
+/// still picks up newly installed apps both immediately after `dev.invalidate_apps()` and once the 30 s TTL/cooldown
+/// expires without invalidation.
+#[tokio::test]
+async fn resolve_bundle_for_exe_matches_hidden_pduiapp_and_throttles_unlisted_coreauthui() {
+    use ictl_device::AppInfo;
+
+    let app = |name: &str, bid: &str, exe: &str, path: &str, hidden: bool| AppInfo {
+        name: name.into(),
+        bundle_id: bid.into(),
+        executable: exe.into(),
+        path: path.into(),
+        schemes: Vec::new(),
+        hidden,
+    };
+
+    let mut user_server =
+        vec![app("Demo", "com.example.demo", "Demo", "/var/containers/Bundle/Application/1111/Demo.app", false)];
+    let system_server = vec![
+        app("Settings", "com.apple.Preferences", "Preferences", "/Applications/Preferences.app", false),
+        app("PDUIApp", "com.apple.PDUIApp", "PDUIApp", "/Applications/PDUIApp.app", true),
+    ];
+
+    let mut dev = crate::core::PerDevice::default();
+    dev.apps.insert(false, user_server.clone());
+    dev.apps.insert(true, system_server.clone());
+
+    let t0 = Instant::now();
+    let mut fetches = 0usize;
+
+    // 1. Hidden system service PDUIApp resolves immediately from cached lists with 0 installation_proxy fetches.
+    let b = resolve_bundle_for_exe(&mut dev, 101, "/Applications/PDUIApp.app/PDUIApp", t0, async |sys| {
+        fetches += 1;
+        Ok(if sys { system_server.clone() } else { user_server.clone() })
+    })
+    .await
+    .expect("hidden system service PDUIApp must resolve to its bundle ID");
+    assert_eq!(b, "com.apple.PDUIApp");
+    assert_eq!(fetches, 0, "cached hidden system service must not trigger installation_proxy");
+    assert_eq!(dev.bundles.get(101).map(String::as_str), Some("com.apple.PDUIApp"));
+
+    // 2. Unlisted system UI process (CoreAuthUI) refreshes the populated cache at most ONCE (User + System = 2 fetches),
+    //    then negative-caches (pid, exe) so repeated polls make 0 fetches and leave `dev.apps` intact.
+    let core_auth = "/System/Library/Frameworks/LocalAuthentication.framework/Support/coreauthd.app/CoreAuthUI";
+    assert!(
+        resolve_bundle_for_exe(&mut dev, 202, core_auth, t0, async |sys| {
+            fetches += 1;
+            Ok(if sys { system_server.clone() } else { user_server.clone() })
+        })
+        .await
+        .is_err()
+    );
+    assert_eq!(fetches, 2, "first miss against cached lists refreshes User + System once");
+    assert_eq!(dev.apps.len(), 2, "refreshed app cache must stay populated");
+
+    for dt in [1, 5, 29] {
+        assert!(
+            resolve_bundle_for_exe(&mut dev, 202, core_auth, t0 + Duration::from_secs(dt), async |sys| {
+                fetches += 1;
+                Ok(if sys { system_server.clone() } else { user_server.clone() })
+            })
+            .await
+            .is_err()
+        );
+    }
+    assert_eq!(fetches, 2, "negative cache must absorb repeated polls for the same unlisted process");
+
+    // 3. A DIFFERENT unlisted process within the 30 s cooldown must NOT clear `dev.apps` or hit installation_proxy.
+    assert!(
+        resolve_bundle_for_exe(
+            &mut dev,
+            203,
+            "/System/Library/CoreServices/OtherUI.app/OtherUI",
+            t0 + Duration::from_secs(2),
+            async |sys| {
+                fetches += 1;
+                Ok(if sys { system_server.clone() } else { user_server.clone() })
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(fetches, 2, "refresh cooldown must block repeated apps.clear() storms across processes");
+    assert_eq!(dev.apps.len(), 2);
+
+    // 4. App installed via `iphone_install_app` calls `dev.invalidate_apps()` -> recognized immediately, ignoring cooldown.
+    user_server.push(app(
+        "Fresh",
+        "com.example.fresh",
+        "Fresh",
+        "/var/containers/Bundle/Application/2222/Fresh.app",
+        false,
+    ));
+    dev.invalidate_apps();
+    let fresh = resolve_bundle_for_exe(
+        &mut dev,
+        300,
+        "/var/containers/Bundle/Application/2222/Fresh.app/Fresh",
+        t0 + Duration::from_secs(3),
+        async |sys| {
+            fetches += 1;
+            Ok(if sys { system_server.clone() } else { user_server.clone() })
+        },
+    )
+    .await
+    .expect("invalidate_apps must allow newly installed app to resolve immediately");
+    assert_eq!(fresh, "com.example.fresh");
+    assert_eq!(fetches, 4, "invalidate_apps triggers one cold fetch (User + System)");
+
+    // 5. App installed externally (without `invalidate_apps`) while refresh cooldown is active is still picked up
+    //    once the 30 s TTL and cooldown expire.
+    let t1 = t0 + Duration::from_secs(10);
+    // Trip the refresh cooldown at t1 via CoreAuthUI while cache is populated.
+    assert!(
+        resolve_bundle_for_exe(&mut dev, 202, core_auth, t1, async |sys| {
+            fetches += 1;
+            Ok(if sys { system_server.clone() } else { user_server.clone() })
+        })
+        .await
+        .is_err()
+    );
+    assert_eq!(fetches, 6);
+
+    // External install happens at t1 + 5 s (not in cached `dev.apps` yet; cooldown blocks immediate clear).
+    user_server.push(app(
+        "External",
+        "com.example.external",
+        "External",
+        "/var/containers/Bundle/Application/3333/External.app",
+        false,
+    ));
+    let ext_exe = "/var/containers/Bundle/Application/3333/External.app/External";
+    assert!(
+        resolve_bundle_for_exe(&mut dev, 400, ext_exe, t1 + Duration::from_secs(5), async |sys| {
+            fetches += 1;
+            Ok(if sys { system_server.clone() } else { user_server.clone() })
+        })
+        .await
+        .is_err()
+    );
+    assert_eq!(fetches, 6, "cooldown blocks clearing before 30 s");
+
+    // After 30 s past the negative entry (t1 + 35 s >= t1 + REFRESH_COOLDOWN and >= t1+5s + NEGATIVE_TTL),
+    // both negative cache and refresh cooldown have expired -> refreshes once and resolves the external app.
+    let ext = resolve_bundle_for_exe(&mut dev, 400, ext_exe, t1 + Duration::from_secs(35), async |sys| {
+        fetches += 1;
+        Ok(if sys { system_server.clone() } else { user_server.clone() })
+    })
+    .await
+    .expect("externally installed app must resolve once TTL and refresh cooldown expire");
+    assert_eq!(ext, "com.example.external");
+    assert_eq!(fetches, 8, "expired TTL + cooldown refreshes User + System once and finds external app");
+
+    // 6. Cold-start miss (empty `dev.apps`) must NOT double-fetch User + System in the same call.
+    let mut cold = crate::core::PerDevice::default();
+    let mut cold_fetches = 0usize;
+    assert!(
+        resolve_bundle_for_exe(&mut cold, 500, core_auth, t1, async |sys| {
+            cold_fetches += 1;
+            Ok(if sys { system_server.clone() } else { user_server.clone() })
+        })
+        .await
+        .is_err()
+    );
+    assert_eq!(cold_fetches, 2, "cold cache fetch must not immediately clear and re-fetch in the same call");
 }

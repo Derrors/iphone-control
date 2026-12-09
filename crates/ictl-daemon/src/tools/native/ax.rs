@@ -65,10 +65,12 @@ pub(super) trait AxRetryOps<Out> {
 /// Core retry state machine shared by [`Daemon::with_ax_retry`] and unit tests:
 /// - Successful calls invoke [`AxRetryOps::record_ax_success`] so [`crate::core::AxRestartCooldown`] knows `axauditd`
 ///   answered since the previous restart.
-/// - Tunnel/write timeouts (`tunnel_timed_out`) drop and rebuild the tunnel once without restarting `axauditd`.
+/// - Dead tunnels (`DeviceError::is_tunnel_closed`) and tunnel/write timeouts (`super::tunnel_needs_rebuild`) drop and
+///   rebuild the tunnel once without restarting `axauditd`.
 /// - Stuck service errors (`DeviceError::AxUnanswered` / `DeviceError::AxEmpty`) restart `axauditd` once when
 ///   `restart_stuck` is true, passing the typed [`ictl_device::AxStuckKind`] for cooldown policy.
-/// - All other errors return immediately without dropping the tunnel or restarting `axauditd`.
+/// - All other errors (including single-stream peer resets) return immediately without dropping the tunnel or
+///   restarting `axauditd`.
 pub(super) async fn run_ax_retry<Out, Ops: AxRetryOps<Out>>(
     restart_stuck: bool,
     mut ops: Ops,
@@ -79,7 +81,7 @@ pub(super) async fn run_ax_retry<Out, Ops: AxRetryOps<Out>>(
             Ok(r) => r,
             Err(e) => return Err(AxRetryErr::Tunnel(e)),
         };
-        if tunnel_timed_out(&r) {
+        if super::tunnel_needs_rebuild(&r, true) {
             ops.drop_tunnel().await;
             if !std::mem::replace(&mut rebuilt, true) {
                 // the action goes on and succeeds, only later: without this line nothing says why it took long
@@ -87,8 +89,8 @@ pub(super) async fn run_ax_retry<Out, Ops: AxRetryOps<Out>>(
                     tracing::info!(
                         "{}",
                         ictl_l10n::log_trf!(
-                            "隧道没有应答，重建后再试一次：{e}",
-                            "The tunnel didn't answer, rebuilding it and trying once more: {e}"
+                            "隧道已断开或没有应答，重建后再试一次：{e}",
+                            "The tunnel closed or didn't answer, rebuilding it and trying once more: {e}"
                         )
                     );
                 }
@@ -384,8 +386,7 @@ impl Daemon {
         pids.dedup();
         if pids.iter().any(|p| g.dev.web_pids.get(*p).is_none())
             && let Some(device) = g.conn.device.clone()
-            && let Ok(t) = self.ensure_tunnel(g, &device).await
-            && let Ok(procs) = t.processes().await
+            && let Ok(procs) = self.tunnel_processes(g, &device).await
         {
             for p in &pids {
                 let exe = procs.iter().find(|(q, _)| *q as i64 == *p).map(|(_, e)| e.as_str()).unwrap_or("");
@@ -449,27 +450,16 @@ impl Daemon {
             return Ok(b.clone());
         }
         let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
-        let procs = self.ensure_tunnel(g, &device).await?.processes().await?;
+        let procs = self.tunnel_processes(g, &device).await?;
         let exe = procs
             .into_iter()
             .find(|(p, _)| *p as i64 == pid)
             .map(|(_, e)| e)
             .ok_or_else(|| ictl_l10n::trf!("前台进程 {pid} 已经不在了", "The foreground process {pid} is gone"))?;
-        for attempt in 0..2 {
-            // the user's apps first: a system app never shares their paths, but this keeps the order of resolve
-            let mut apps = self.list_apps(g, false).await?;
-            apps.extend(self.list_apps(g, true).await?);
-            if let Some(b) = apps::bundle_of_process(&exe, &apps) {
-                g.dev.bundles.insert(pid, b.clone());
-                return Ok(b);
-            }
-            // installed since the list was read
-            if attempt == 0 {
-                g.dev.apps.clear();
-            }
-        }
-        Err(ictl_l10n::trf!("看不出进程 {pid}（{exe}）是哪个 App", "Can't tell which app process {pid} ({exe}) is")
-            .into())
+        resolve_bundle_for_exe(&mut g.dev, pid, &exe, Instant::now(), async |include_system| {
+            Ok(device.list_apps(include_system).await?)
+        })
+        .await
     }
 
     /// [`Self::status`] for a phone driven natively
@@ -515,6 +505,13 @@ impl Daemon {
 
     /// The interface's rotation, from SpringBoard (a lockdown service: no tunnel, no screenshot)
     pub(crate) async fn native_rotation(&self, g: &Inner) -> Option<Rotation> {
+        #[cfg(test)]
+        {
+            let hook = self.test_interface_rotation.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if let Some(hook) = hook {
+                return hook();
+            }
+        }
         Box::pin(g.conn.device.as_ref()?.interface_rotation()).await.ok().flatten()
     }
 
@@ -974,12 +971,72 @@ pub(super) fn next_sparse_pid(
     current.filter(|(at, p)| *p == app_pid && now.saturating_duration_since(*at) < crate::core::PidCache::<()>::FOR)
 }
 
-/// A read that timed out in the tunnel itself (connecting to the service's port, a query through it): the tunnel
-/// is stuck, and keeping it would time out every read after it. It is dropped (and the read tried once more on a new
-/// one). Not [`ictl_device::DeviceError::AxUnanswered`] or [`ictl_device::DeviceError::AxEmpty`]: that is the
-/// accessibility daemon, restarted instead
+/// Matches foreground process `(pid, exe)` against `dev`'s cached installed-app lists (including hidden system
+/// services such as `PDUIApp`), with a short-TTL negative cache and bounded `dev.apps.clear()` cooldown for processes
+/// absent from `installation_proxy` (such as `CoreAuthUI`).
+pub(super) async fn resolve_bundle_for_exe<F>(
+    dev: &mut crate::core::PerDevice,
+    pid: i64,
+    exe: &str,
+    now: Instant,
+    mut fetch_apps: F,
+) -> crate::error::Result<String>
+where
+    F: AsyncFnMut(bool) -> crate::error::Result<Vec<ictl_device::AppInfo>>,
+{
+    let unknown = || {
+        crate::error::Error::from(ictl_l10n::trf!(
+            "看不出进程 {pid}（{exe}）是哪个 App",
+            "Can't tell which app process {pid} ({exe}) is"
+        ))
+    };
+    if dev.unknown_bundles.is_negative(pid, exe, now) {
+        return Err(unknown());
+    }
+    let mut refreshed = false;
+    loop {
+        let had_cached = dev.apps.contains_key(&false) || dev.apps.contains_key(&true);
+        // the user's apps first: a system app never shares their paths, but this keeps the order of resolve
+        let mut apps = match dev.apps.get(&false) {
+            Some(a) => a.clone(),
+            None => {
+                let a = fetch_apps(false).await?;
+                dev.apps.insert(false, a.clone());
+                a
+            }
+        };
+        let system = match dev.apps.get(&true) {
+            Some(a) => a.clone(),
+            None => {
+                let a = fetch_apps(true).await?;
+                dev.apps.insert(true, a.clone());
+                a
+            }
+        };
+        apps.extend(system);
+        if let Some(b) = apps::bundle_of_process(exe, &apps) {
+            dev.bundles.insert(pid, b.clone());
+            return Ok(b);
+        }
+        // Installed since the cached list was read: clear at most once per `REFRESH_COOLDOWN` when at least one
+        // cached list was used, so unlisted system UI helpers (e.g. CoreAuthUI) cannot cause repeated full fetches.
+        if had_cached && !refreshed && dev.unknown_bundles.try_start_refresh(now) {
+            refreshed = true;
+            dev.apps.clear();
+            continue;
+        }
+        dev.unknown_bundles.record_negative(pid, exe.to_owned(), now);
+        return Err(unknown());
+    }
+}
+
+/// A read that timed out or hit a closed userspace tunnel: the tunnel is stuck or dead, and keeping it would fail
+/// every read after it. It is dropped (and the read tried once more on a new one). Not
+/// [`ictl_device::DeviceError::AxUnanswered`] or [`ictl_device::DeviceError::AxEmpty`]: that is the accessibility
+/// daemon, restarted instead.
+#[cfg(test)]
 pub(super) fn tunnel_timed_out<T>(r: &ictl_device::Result<T>) -> bool {
-    matches!(r, Err(ictl_device::DeviceError::Timeout(_)))
+    super::tunnel_needs_rebuild(r, true)
 }
 
 /// A rotation recorded `age` ago, if it can still be used: it is recent, and it agrees with the live app frame

@@ -93,6 +93,9 @@ pub struct WebInspector {
     data: HashMap<String, Vec<serde_json::Value>>,
     /// Senders of the sessions open right now; data for any other sender (a late answer after a timeout) is dropped
     open_sessions: HashSet<String>,
+    /// Evaluation sessions whose future was cancelled before `_rpc_forwardDidClose:` could be sent; closed before
+    /// reusing the connection so WebKit on the phone releases the session cleanly.
+    dirty_sessions: Vec<(Page, String)>,
     /// Bytes read but not yet a whole message: reading appends here, so a read cancelled by a timeout loses nothing
     rbuf: Vec<u8>,
     /// Reusable heap read buffer so `read_message`'s future doesn't hold a 64 KiB array on the stack across `.await`
@@ -100,7 +103,7 @@ pub struct WebInspector {
     /// Pieces of a message the phone split up (`WIRPartialMessageKey`)
     partial: Vec<u8>,
     reported: bool,
-    /// A write stopped half-way (timed out or failed): the stream is out of step, nothing more is sent on it
+    /// A write stopped half-way (timed out, failed, or cancelled): the stream is out of step, nothing more is sent on it
     broken: bool,
 }
 
@@ -113,6 +116,7 @@ impl WebInspector {
             listings: HashMap::new(),
             data: HashMap::new(),
             open_sessions: HashSet::new(),
+            dirty_sessions: Vec::new(),
             rbuf: Vec::new(),
             scratch: Vec::new(),
             partial: Vec::new(),
@@ -148,6 +152,7 @@ impl WebInspector {
     /// Every inspectable page of every application. Waits up to `wait` for the applications to answer; pages of
     /// applications that don't answer in time are left out
     pub async fn pages(&mut self, wait: Duration) -> Result<(Vec<App>, Vec<Page>)> {
+        self.close_dirty_sessions().await;
         let deadline = Instant::now() + wait;
         // asked again every time: on a kept connection, applications may have come and gone since
         self.reported = false;
@@ -186,19 +191,38 @@ impl WebInspector {
         self.broken
     }
 
+    /// Sends `_rpc_forwardDidClose:` for any prior `evaluate` sessions whose future was dropped mid-flight.
+    async fn close_dirty_sessions(&mut self) {
+        let dirty = std::mem::take(&mut self.dirty_sessions);
+        for (page, sender) in dirty {
+            self.open_sessions.remove(&sender);
+            self.data.remove(&sender);
+            if !self.broken {
+                let mut close = self.page_args(&page);
+                close.insert("WIRSenderKey".into(), sender.into());
+                let _ = self.send("_rpc_forwardDidClose:", close).await;
+            }
+        }
+    }
+
     /// Evaluates `expression` in a page and returns its value. A promise is awaited
     pub async fn evaluate(&mut self, page: &Page, expression: &str, timeout: Duration) -> Result<Eval> {
+        self.close_dirty_sessions().await;
         let deadline = Instant::now() + timeout;
         let sender = uuid::Uuid::new_v4().to_string().to_uppercase();
         self.open_sessions.insert(sender.clone());
-        let result = self.evaluate_in(page, &sender, expression, deadline).await;
+        let mut guard = EvalGuard { inspector: self, page: page.clone(), sender: Some(sender.clone()) };
+        let result = guard.inspector.evaluate_in(page, &sender, expression, deadline).await;
+        // Normal completion: disarm the cancellation guard, remove local session state first, and close on the phone.
+        guard.sender = None;
+        drop(guard);
+        self.data.remove(&sender);
+        self.open_sessions.remove(&sender);
         // closed and forgotten whichever way it went (a setup that failed left both behind, the session's messages
         // kept piling up); a close that can't be written marks the connection broken ([`Self::is_broken`])
         let mut close = self.page_args(page);
-        close.insert("WIRSenderKey".into(), sender.clone().into());
+        close.insert("WIRSenderKey".into(), sender.into());
         let _ = self.send("_rpc_forwardDidClose:", close).await;
-        self.data.remove(&sender);
-        self.open_sessions.remove(&sender);
         result
     }
 
@@ -312,18 +336,19 @@ impl WebInspector {
         plist::to_writer_binary(&mut body, &Value::Dictionary(msg))?;
         let mut framed = (body.len() as u32).to_be_bytes().to_vec();
         framed.extend_from_slice(&body);
+        // Guard the write so timeout, I/O error, OR future cancellation mid-write always marks the connection broken.
+        let mut wg = WriteGuard { broken: &mut self.broken, done: false };
         let write = async {
             self.socket.write_all(&framed).await?;
             self.socket.flush().await
         };
-        // a write cut off half-way leaves the stream out of step: report it as a broken connection (Io), and send
-        // nothing more on it
         let r = tokio::time::timeout(SEND_TIMEOUT, write).await.map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::TimedOut, "the phone stopped reading Web Inspector messages")
         });
-        if !matches!(r, Ok(Ok(()))) {
-            self.broken = true;
+        if matches!(r, Ok(Ok(()))) {
+            wg.done = true;
         }
+        drop(wg);
         r??;
         Ok(())
     }
@@ -447,6 +472,35 @@ fn unchunk_into(partial: &mut Vec<u8>, msg: Dictionary) -> Result<Option<Diction
         return Ok(Some(plist::from_bytes(&whole)?));
     }
     Ok(Some(msg))
+}
+
+struct EvalGuard<'a> {
+    inspector: &'a mut WebInspector,
+    page: Page,
+    sender: Option<String>,
+}
+
+impl Drop for EvalGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(sender) = self.sender.take() {
+            self.inspector.open_sessions.remove(&sender);
+            self.inspector.data.remove(&sender);
+            self.inspector.dirty_sessions.push((self.page.clone(), sender));
+        }
+    }
+}
+
+struct WriteGuard<'a> {
+    broken: &'a mut bool,
+    done: bool,
+}
+
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            *self.broken = true;
+        }
+    }
 }
 
 struct Session {
@@ -712,5 +766,101 @@ mod tests {
         assert!(unchunk_into(&mut partial, wrap("WIRPartialMessageKey", a)).unwrap().is_none());
         assert_eq!(unchunk_into(&mut partial, wrap("WIRFinalMessageKey", b)).unwrap(), Some(msg));
         assert!(partial.is_empty());
+    }
+
+    async fn read_framed_msg(peer: &mut tokio::io::DuplexStream) -> Dictionary {
+        let mut len = [0u8; 4];
+        peer.read_exact(&mut len).await.unwrap();
+        let n = u32::from_be_bytes(len) as usize;
+        let mut body = vec![0u8; n];
+        peer.read_exact(&mut body).await.unwrap();
+        plist::from_bytes(&body).unwrap()
+    }
+
+    /// B1-20: cancelling `evaluate` mid-flight immediately removes the sender from `open_sessions` (preventing
+    /// unbounded late-data buildup) and records it in `dirty_sessions` so the next call sends `_rpc_forwardDidClose:`
+    /// before reusing the connection.
+    #[tokio::test]
+    async fn cancelled_evaluate_records_dirty_sender_and_closes_before_reuse() {
+        let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+        let mut w = WebInspector::with_socket(Box::new(ours));
+        let page = Page {
+            app_id: "PID:1".into(),
+            id: 7,
+            kind: "WebPage".into(),
+            title: String::new(),
+            url: String::new(),
+            in_use: false,
+        };
+
+        // Start evaluate and cancel it right after `_rpc_forwardSocketSetup:` arrives at the peer.
+        let cancelled_sender = {
+            let eval_fut = w.evaluate(&page, "1 + 1", Duration::from_secs(5));
+            tokio::pin!(eval_fut);
+            let setup_msg = tokio::select! {
+                _ = &mut eval_fut => panic!("evaluate should stay pending while peer does not reply"),
+                msg = read_framed_msg(&mut theirs) => msg,
+            };
+            assert_eq!(setup_msg.get("__selector").and_then(Value::as_string), Some("_rpc_forwardSocketSetup:"));
+            setup_msg
+                .get("__argument")
+                .and_then(Value::as_dictionary)
+                .and_then(|d| d.get("WIRSenderKey"))
+                .and_then(Value::as_string)
+                .unwrap()
+                .to_owned()
+        };
+
+        // Immediately after drop: open_sessions cleared, dirty_sessions holds the cancelled sender, connection healthy.
+        assert!(!w.is_broken());
+        assert!(w.open_sessions.is_empty(), "cancelled sender must be removed from open_sessions immediately");
+        assert_eq!(w.dirty_sessions.len(), 1);
+        assert_eq!(w.dirty_sessions[0].1, cancelled_sender);
+
+        // Late `_rpc_applicationSentData:` for the cancelled sender must be ignored rather than buffered forever.
+        let mut late_arg = Dictionary::new();
+        late_arg.insert("WIRDestinationKey".into(), cancelled_sender.clone().into());
+        late_arg.insert("WIRMessageDataKey".into(), Value::Data(br#"{"id":1}"#.to_vec()));
+        let mut late_msg = Dictionary::new();
+        late_msg.insert("__selector".into(), "_rpc_applicationSentData:".into());
+        late_msg.insert("__argument".into(), Value::Dictionary(late_arg));
+        w.handle(late_msg);
+        assert!(w.data.is_empty(), "late data for cancelled sender must not accumulate");
+
+        // Next call (`pages`) sends `_rpc_forwardDidClose:` for the cancelled sender BEFORE `_rpc_getConnectedApplications:`.
+        {
+            let pages_fut = w.pages(Duration::from_secs(5));
+            tokio::pin!(pages_fut);
+            let first_msg = tokio::select! {
+                _ = &mut pages_fut => panic!("pages should stay pending without reply"),
+                msg = read_framed_msg(&mut theirs) => msg,
+            };
+            assert_eq!(first_msg.get("__selector").and_then(Value::as_string), Some("_rpc_forwardDidClose:"));
+            let closed_sender = first_msg
+                .get("__argument")
+                .and_then(Value::as_dictionary)
+                .and_then(|d| d.get("WIRSenderKey"))
+                .and_then(Value::as_string);
+            assert_eq!(closed_sender, Some(cancelled_sender.as_str()));
+
+            let second_msg = tokio::select! {
+                _ = &mut pages_fut => panic!("pages should stay pending without reply"),
+                msg = read_framed_msg(&mut theirs) => msg,
+            };
+            assert_eq!(second_msg.get("__selector").and_then(Value::as_string), Some("_rpc_getConnectedApplications:"));
+        }
+        assert!(w.dirty_sessions.is_empty());
+    }
+
+    /// B1-20: cancelling `send` while a frame is partially blocked on a full socket marks the connection broken.
+    #[tokio::test]
+    async fn cancelled_mid_write_marks_connection_broken() {
+        // Tiny 8-byte duplex buffer guarantees a framed binary plist blocks inside `write_all`.
+        let (ours, _theirs) = tokio::io::duplex(8);
+        let mut w = WebInspector::with_socket(Box::new(ours));
+        let send_fut = w.send("_rpc_getConnectedApplications:", Dictionary::new());
+        let timed = tokio::time::timeout(Duration::from_millis(20), send_fut).await;
+        assert!(timed.is_err(), "write should block on full 8-byte buffer and get cancelled");
+        assert!(w.is_broken(), "cancelled mid-write must mark connection broken");
     }
 }

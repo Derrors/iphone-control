@@ -21,7 +21,7 @@ impl Daemon {
             return Ok(b);
         }
         // 守护进程启动后新装的 App 不在缓存里：刷新一次再找
-        g.dev.apps.clear();
+        g.dev.invalidate_apps();
         self.resolve_cached(g, app).await?.ok_or_else(|| {
             ictl_l10n::trf!(
                 "找不到名为 \"{app}\" 的 App,用 iphone_list_apps 查看",
@@ -34,7 +34,7 @@ impl Daemon {
     pub(super) async fn resolve_cached(&self, g: &mut Inner, app: &str) -> crate::error::Result<Option<String>> {
         // 先只查用户 App；列系统 App 要好几秒，只在找不到时才去取
         let user = self.list_apps(g, false).await?;
-        if let Some(b) = user.iter().find(|a| a.name == app) {
+        if let Some(b) = user.iter().find(|a| !a.hidden && a.name == app) {
             return Ok(Some(b.bundle_id.clone()));
         }
         let system = self.list_apps(g, true).await?;

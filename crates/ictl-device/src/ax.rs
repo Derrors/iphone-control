@@ -30,6 +30,9 @@ impl From<ictl_ax::AxError> for DeviceError {
             ictl_ax::AxError::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut => {
                 Self::Timeout(format!("remoteAXService: {io}").into())
             }
+            ictl_ax::AxError::Io(ref io) if crate::is_tunnel_closed_io(io) => {
+                Self::TunnelClosed(format!("remoteAXService: {io}"))
+            }
             other => Self::Idevice(other.to_string()),
         }
     }
@@ -203,7 +206,15 @@ impl Tunnel {
                 limit(
                     ictl_l10n::text!("连接无障碍服务的端口", "connect to the accessibility service's port"),
                     rem1.min(PORT_WAIT),
-                    async { Ok(adapter.connect(port).await?) },
+                    async {
+                        adapter.connect(port).await.map_err(|io| {
+                            if crate::is_tunnel_closed_io(&io) {
+                                DeviceError::TunnelClosed(format!("remoteAXService: {io}"))
+                            } else {
+                                DeviceError::Io(io)
+                            }
+                        })
+                    },
                 )
                 .await?,
             );
@@ -885,6 +896,21 @@ mod wedge_tests {
         let broken =
             DeviceError::from(ictl_ax::AxError::Io(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")));
         assert!(matches!(broken, DeviceError::Idevice(_)), "{broken:?}");
+        assert!(!broken.is_tunnel_closed(), "single-stream peer RST must not be classified as dead tunnel");
+
+        let adapter_dead = DeviceError::from(ictl_ax::AxError::Io(std::io::Error::new(
+            std::io::ErrorKind::NetworkUnreachable,
+            "adapter closed",
+        )));
+        assert!(matches!(adapter_dead, DeviceError::TunnelClosed(_)), "{adapter_dead:?}");
+        assert!(adapter_dead.is_tunnel_closed());
+
+        let chan_closed = DeviceError::from(ictl_ax::AxError::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "channel closed",
+        )));
+        assert!(matches!(chan_closed, DeviceError::TunnelClosed(_)), "{chan_closed:?}");
+        assert!(chan_closed.is_tunnel_closed());
     }
 
     /// An app that reads no elements at all is axauditd stuck too (restarted for, as `AxEmpty`), and says what it

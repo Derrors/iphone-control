@@ -590,6 +590,7 @@ async fn background_list_apps_yields_immediately_to_foreground_query() {
                 executable: "Preferences".into(),
                 path: "/Applications/Preferences.app".into(),
                 schemes: Vec::new(),
+                hidden: false,
             }],
         );
     }
@@ -687,6 +688,7 @@ async fn background_list_elements_yields_immediately_to_foreground_query() {
                 executable: "Preferences".into(),
                 path: "/Applications/Preferences.app".into(),
                 schemes: Vec::new(),
+                hidden: false,
             }],
         );
     }
@@ -2121,8 +2123,11 @@ async fn brief_wifi_dropout_preserves_same_lease_for_app_cache_invalidation_whil
             executable: String::new(),
             path: String::new(),
             schemes: Vec::new(),
+            hidden: false,
         }],
     );
+    let neg_now = Instant::now();
+    g.dev.unknown_bundles.record_negative(77, "/System/Library/CoreAuthUI".into(), neg_now);
 
     let old_endpoint = d.endpoint_id();
     let pass = d.gate.admit(Some(crate::admission::Long::Install)).unwrap();
@@ -2135,11 +2140,15 @@ async fn brief_wifi_dropout_preserves_same_lease_for_app_cache_invalidation_whil
     assert!(!pass.current(), "attachment generation moved on");
     assert!(pass.same_lease(), "lease stayed the same across brief Wi-Fi dropout");
 
-    // In-flight install/uninstall completion still clears g.dev.apps for the same device.
+    // In-flight install/uninstall completion still clears g.dev.apps and unknown_bundles for the same device.
     if pass.same_lease() && g.conn.device.as_ref().is_some_and(|dev| dev.udid.eq_ignore_ascii_case("A")) {
-        g.dev.apps.clear();
+        g.dev.invalidate_apps();
     }
     assert!(g.dev.apps.is_empty(), "app cache must be invalidated when install finishes during brief Wi-Fi dropout");
+    assert!(
+        !g.dev.unknown_bundles.is_negative(77, "/System/Library/CoreAuthUI", neg_now),
+        "unknown bundle negative cache must be invalidated alongside app cache"
+    );
 
     // Releasing the lease ends same_lease as well.
     drop(pass);
@@ -2370,4 +2379,130 @@ fn backup_corrupt_file_preserves_previous_backups_on_repeated_corruption() {
     assert_eq!(std::fs::read(&backups[1]).unwrap(), b"{corrupt-second");
     assert_eq!(std::fs::read(&backups[2]).unwrap(), b"{corrupt-third");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn list_apps_request_filters_hidden_system_services_from_text_and_data() {
+    let (d, dir) = test_daemon("list-apps-hidden-filter");
+    {
+        let mut g = d.inner.lock().await;
+        let ep = Endpoint { udid: "PHONE-A".into(), device_id: 1, link: Link::Usb, network_address: None };
+        g.conn.device = Some(Device::from_endpoint(&ep));
+        g.conn.state = DeviceState::Ready;
+        g.dev.apps.insert(
+            true,
+            vec![
+                AppInfo {
+                    name: "Settings".into(),
+                    bundle_id: "com.apple.Preferences".into(),
+                    executable: "Preferences".into(),
+                    path: "/Applications/Preferences.app".into(),
+                    schemes: Vec::new(),
+                    hidden: false,
+                },
+                AppInfo {
+                    name: "PDUIApp".into(),
+                    bundle_id: "com.apple.PDUIApp".into(),
+                    executable: "PDUIApp".into(),
+                    path: "/Applications/PDUIApp.app".into(),
+                    schemes: Vec::new(),
+                    hidden: true,
+                },
+            ],
+        );
+    }
+
+    let resp = d
+        .handle(
+            Request::ListApps { include_system: true },
+            Instant::now(),
+            CallCtx { expect_udid: Some("PHONE-A".into()), ..Default::default() },
+        )
+        .await;
+    match resp {
+        Response::Text { text, data: Some(crate::protocol::Data::Apps { apps }), .. } => {
+            assert!(text.contains("com.apple.Preferences"), "visible system app must appear in text: {text}");
+            assert!(!text.contains("com.apple.PDUIApp"), "hidden system service must be omitted from text: {text}");
+            assert_eq!(apps.len(), 1, "only visible apps should be returned in Data::Apps: {apps:?}");
+            assert_eq!(apps[0].bundle_id, "com.apple.Preferences");
+        }
+        other => panic!("unexpected ListApps response: {other:?}"),
+    }
+
+    // Internal cache retains the hidden service so process-to-bundle lookup still resolves it.
+    {
+        let g = d.inner.lock().await;
+        let cached = g.dev.apps.get(&true).unwrap();
+        assert_eq!(
+            ictl_device::apps::bundle_of_process("/Applications/PDUIApp.app/PDUIApp", cached).as_deref(),
+            Some("com.apple.PDUIApp")
+        );
+    }
+    cleanup_test_daemon(&d, dir);
+}
+
+#[tokio::test]
+async fn hid_touch_rotation_prefers_springboard_for_hid_fallback_and_falls_back_to_screenshot() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = std::env::temp_dir().join(format!("ictl-hid-rot-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = Config::for_test(&dir);
+    cfg.ios_backend = crate::config::IosBackend::Wda;
+    let d = Daemon::new(cfg);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let current = Arc::new(std::sync::Mutex::new(Some(Rotation::TopToLeft)));
+    {
+        let calls_c = calls.clone();
+        let current_c = current.clone();
+        *d.test_interface_rotation.lock().unwrap() = Some(Arc::new(move || {
+            calls_c.fetch_add(1, Ordering::SeqCst);
+            *current_c.lock().unwrap()
+        }));
+    }
+
+    {
+        let mut g = d.inner.lock().await;
+        // iOS 27 configured for WDA, with WDA currently down -> Route::Hid (HID fallback).
+        g.conn.info = Some(DeviceInfo {
+            udid: "PHONE-A".into(),
+            name: "iPhone".into(),
+            product_type: "iPhone16,2".into(),
+            product_version: "27.2.1".into(),
+        });
+        g.conn.state = DeviceState::WdaStarting { last_error: None };
+        assert!(matches!(d.route(&mut g), Route::Hid), "expected Route::Hid");
+        assert!(g.dev.last_rotation().is_none(), "cold start after daemon restart has no cached rotation");
+
+        // 1. Left-landscape query on Route::Hid uses SpringBoard directly and records last_rotation.
+        let r1 = d.hid_touch_rotation(&mut g).await.expect("SpringBoard gives TopToLeft without screenshot");
+        assert_eq!(r1, Rotation::TopToLeft);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(g.dev.last_rotation().map(|(_, r)| r), Some(Rotation::TopToLeft));
+
+        // 2. Right-landscape query distinguishes TopToRight accurately without needing WDA.
+        *current.lock().unwrap() = Some(Rotation::TopToRight);
+        let r2 = d.hid_touch_rotation(&mut g).await.expect("SpringBoard gives TopToRight without screenshot");
+        assert_eq!(r2, Rotation::TopToRight);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(g.dev.last_rotation().map(|(_, r)| r), Some(Rotation::TopToRight));
+
+        // 3. When SpringBoard returns None (unavailable/Unknown), falls back to the screenshot path.
+        *current.lock().unwrap() = None;
+        let err = d.hid_touch_rotation(&mut g).await.unwrap_err().to_string();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(
+            err.contains("核对 HID 方向失败") || err.contains("Checking the HID orientation failed"),
+            "expected screenshot fallback error when SpringBoard returns None, got: {err}"
+        );
+
+        // 4. Below iOS 27 (Route::Unavailable) still rejects immediately without querying SpringBoard.
+        g.conn.info.as_mut().unwrap().product_version = "26.7.3".into();
+        assert!(matches!(d.route(&mut g), Route::Unavailable));
+        let err_old = d.hid_touch_rotation(&mut g).await.unwrap_err().to_string();
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "Route::Unavailable must not call SpringBoard");
+        assert!(err_old.contains("WDA"), "expected wda_down error, got: {err_old}");
+    }
+    cleanup_test_daemon(&d, dir);
 }

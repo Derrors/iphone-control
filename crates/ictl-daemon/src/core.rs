@@ -151,6 +151,9 @@ pub(crate) struct PerDevice {
     pub unlocked: Option<Duration>,
     /// 原生控制：进程号 → Bundle ID（前台 App 由无障碍服务给进程号）
     pub bundles: PidCache<String>,
+    /// 原生控制：查不到所属 App 的未知 `(pid, exe)` 短 TTL 负缓存与 `apps.clear()` 冷却，
+    /// 防止不在 `installation_proxy` 清单里的系统界面进程（如 `CoreAuthUI`）反复清空并全量重拉 App 列表
+    pub unknown_bundles: UnknownBundleCache,
     /// 原生控制：进程号 → 是不是网页内容进程（WebKit WebContent，网页的元素来自它）
     pub web_pids: PidCache<bool>,
 }
@@ -163,6 +166,59 @@ impl PerDevice {
 
     fn set_last_rotation(&mut self, rotation: Rotation) {
         self.last_rotation = Some((Instant::now(), rotation));
+    }
+
+    /// Clears both the cached installed-app lists and any unknown-process negative cache / refresh cooldown
+    /// (called after install, uninstall, or an explicit app-resolution miss so newly installed apps resolve immediately).
+    pub(crate) fn invalidate_apps(&mut self) {
+        self.apps.clear();
+        self.unknown_bundles.clear();
+    }
+}
+
+/// Short-TTL negative cache for `(pid, executable)` pairs not matched by any installed app, paired with a bounded
+/// cooldown on `g.dev.apps.clear()` so non-listed system UI helpers (e.g. `CoreAuthUI`) cannot trigger repeated
+/// `installation_proxy` storms while newly installed apps are still picked up once the TTL/cooldown expires (or
+/// immediately after [`PerDevice::invalidate_apps`]).
+#[derive(Debug, Default)]
+pub(crate) struct UnknownBundleCache {
+    negatives: HashMap<(i64, String), Instant>,
+    last_apps_clear: Option<Instant>,
+}
+
+impl UnknownBundleCache {
+    pub(crate) const NEGATIVE_TTL: Duration = Duration::from_secs(30);
+    pub(crate) const REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+    const MAX_ENTRIES: usize = 64;
+
+    pub(crate) fn is_negative(&self, pid: i64, exe: &str, now: Instant) -> bool {
+        self.negatives
+            .get(&(pid, exe.to_owned()))
+            .is_some_and(|&at| now.saturating_duration_since(at) < Self::NEGATIVE_TTL)
+    }
+
+    pub(crate) fn record_negative(&mut self, pid: i64, exe: String, now: Instant) {
+        self.negatives.retain(|_, &mut at| now.saturating_duration_since(at) < Self::NEGATIVE_TTL);
+        if self.negatives.len() >= Self::MAX_ENTRIES
+            && let Some(oldest) = self.negatives.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone())
+        {
+            self.negatives.remove(&oldest);
+        }
+        self.negatives.insert((pid, exe), now);
+    }
+
+    /// Returns `true` and records `now` if clearing `g.dev.apps` is permitted outside [`Self::REFRESH_COOLDOWN`].
+    pub(crate) fn try_start_refresh(&mut self, now: Instant) -> bool {
+        if self.last_apps_clear.is_some_and(|t| now.saturating_duration_since(t) < Self::REFRESH_COOLDOWN) {
+            return false;
+        }
+        self.last_apps_clear = Some(now);
+        true
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.negatives.clear();
+        self.last_apps_clear = None;
     }
 }
 
@@ -542,6 +598,9 @@ pub struct Daemon {
     /// Test-only notifier fired right before `select_admitted` awaits `select_latch`.
     #[cfg(test)]
     pub(crate) test_select_entering_latch: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// Test-only hook for [`Daemon::native_rotation`] (SpringBoardServices `interface_rotation`).
+    #[cfg(test)]
+    pub(crate) test_interface_rotation: std::sync::Mutex<Option<TestInterfaceRotationHook>>,
 }
 
 #[cfg(test)]
@@ -550,6 +609,9 @@ pub(crate) type TestWebEvalHook =
 
 #[cfg(test)]
 pub(crate) type TestCheckOwnCertHook = Arc<dyn Fn() -> Option<bool> + Send + Sync>;
+
+#[cfg(test)]
+pub(crate) type TestInterfaceRotationHook = Arc<dyn Fn() -> Option<Rotation> + Send + Sync>;
 
 #[cfg(test)]
 pub(crate) struct UninstallResolveHook {
@@ -1026,6 +1088,8 @@ impl Daemon {
             test_check_own_cert: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_select_entering_latch: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_interface_rotation: std::sync::Mutex::new(None),
         })
     }
 

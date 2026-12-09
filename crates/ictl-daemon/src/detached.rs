@@ -360,6 +360,7 @@ mod tests {
             executable: "WebDriverAgentRunner-Runner".into(),
             name: "Runner".into(),
             schemes: vec![],
+            hidden: false,
         };
         let custom_name = ictl_device::apps::AppInfo {
             path: "/private/B/Custom.app".into(),

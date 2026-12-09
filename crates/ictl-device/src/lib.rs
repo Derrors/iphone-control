@@ -143,6 +143,9 @@ pub enum DeviceError {
     /// 手机上的服务没在限定时间内应答。调用方应丢掉隧道重建
     #[error("{}", ictl_l10n::trf!("超时：{0}", "Timed out: {0}", .0))]
     Timeout(ictl_l10n::Text),
+    /// CoreDevice 用户态 TCP 隧道适配器已退出（例如 Wi-Fi 息屏断连），调用方应丢掉旧隧道并重建一次
+    #[error("{}", ictl_l10n::trf!("隧道已断开：{0}", "Tunnel closed: {0}", .0))]
+    TunnelClosed(String),
     /// 无障碍服务（remoteAXService）没在限定时间内应答：连接、握手或请求超时。读出来和 [`Self::Timeout`] 一样。
     /// 手机上的 axauditd 卡住时就是这样，重连、重建隧道都没用，要结束它（[`Tunnel::restart_ax_daemon`]）
     #[error("{}", ictl_l10n::trf!("超时：{0}", "Timed out: {0}", .0))]
@@ -167,7 +170,17 @@ impl DeviceError {
     /// The phone couldn't be reached or the connection broke, so the same thing may work once the link has settled;
     /// not an answer from the phone, a failed download or something the user has to do
     pub fn is_connection(&self) -> bool {
-        matches!(self, Self::NotConnected | Self::Io(_) | Self::Idevice(_) | Self::Timeout(_))
+        matches!(self, Self::NotConnected | Self::Io(_) | Self::Idevice(_) | Self::Timeout(_) | Self::TunnelClosed(_))
+    }
+
+    /// Whether the userspace tunnel adapter itself has exited and must be dropped and rebuilt once (never true for
+    /// single-stream peer resets such as `axauditd` closing one TCP connection).
+    pub fn is_tunnel_closed(&self) -> bool {
+        match self {
+            Self::TunnelClosed(_) => true,
+            Self::Io(io) => is_tunnel_closed_io(io),
+            _ => false,
+        }
     }
 
     /// Returns the typed stuck kind and diagnostic reason when this error indicates `axauditd` is stuck
@@ -178,6 +191,20 @@ impl DeviceError {
             Self::AxEmpty(why) => Some((AxStuckKind::EmptyTree, why)),
             _ => None,
         }
+    }
+}
+
+/// True when `io` is `jktcp`'s adapter/driver exit signal (`NetworkUnreachable`, or `BrokenPipe` with
+/// `"adapter closed"` / `"channel closed"`), distinguishing a dead tunnel from a single-stream peer RST.
+pub(crate) fn is_tunnel_closed_io(io: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    match io.kind() {
+        ErrorKind::NetworkUnreachable => true,
+        ErrorKind::BrokenPipe => {
+            let msg = io.to_string();
+            msg.contains("adapter closed") || msg.contains("channel closed")
+        }
+        _ => false,
     }
 }
 
@@ -207,6 +234,7 @@ impl From<IdeviceError> for DeviceError {
             IdeviceError::PairingDialogResponsePending => Self::PairingPending,
             IdeviceError::UserDeniedPairing => Self::PairingDenied,
             IdeviceError::DeveloperModeNotEnabled => Self::DeveloperModeOff,
+            IdeviceError::Socket(io) if is_tunnel_closed_io(&io) => Self::TunnelClosed(io.to_string()),
             other => Self::Idevice(other.to_string()),
         }
     }
@@ -690,12 +718,13 @@ impl Device {
         .await
     }
 
-    /// 已安装的 App。`include_system` 为 false 只列用户 App，为 true 只列系统 App（与 toolkit 一致）。
+    /// 已安装的 App。`include_system` 为 false 只列用户 App，为 true 只列系统 App（含 `SBAppTags: ["hidden"]`
+    /// 系统服务供进程反查，展示层再过滤）。走 `Browse` + `ReturnAttributes` 仅拉取必需字段，比全量 `Lookup` 快 3–4 倍。
     pub async fn list_apps(&self, include_system: bool) -> Result<Vec<AppInfo>> {
         limit(ictl_l10n::text!("列出 App", "list apps"), Duration::from_secs(30), async {
             let mut proxy = InstallationProxyClient::connect(&*self.provider).await?;
-            let kind = if include_system { "System" } else { "User" };
-            Ok(apps::parse_apps(proxy.get_apps(Some(kind), None).await?))
+            let opts = browse_apps_options(include_system);
+            Ok(apps::parse_apps_list(proxy.browse(Some(opts)).await?))
         })
         .await
     }
@@ -1301,6 +1330,31 @@ fn process_starts_of(data: Option<&plist::Value>) -> std::collections::HashMap<u
         .unwrap_or_default()
 }
 
+/// `ClientOptions` passed to `installation_proxy`'s `Browse` command so the phone only serializes the 7 fields
+/// `ictl-device` actually uses instead of 40+ full Info.plist keys per app.
+fn browse_apps_options(include_system: bool) -> plist::Value {
+    let mut opts = plist::Dictionary::new();
+    opts.insert("ApplicationType".into(), plist::Value::String(if include_system { "System" } else { "User" }.into()));
+    opts.insert(
+        "ReturnAttributes".into(),
+        plist::Value::Array(
+            [
+                "CFBundleIdentifier",
+                "CFBundleDisplayName",
+                "CFBundleName",
+                "CFBundleExecutable",
+                "Path",
+                "SBAppTags",
+                "CFBundleURLTypes",
+            ]
+            .into_iter()
+            .map(|k| plist::Value::String(k.into()))
+            .collect(),
+        ),
+    );
+    plist::Value::Dictionary(opts)
+}
+
 /// Extracts [`DeviceInfo`] from a single root lockdown dictionary (`get_value(None, None)`).
 fn device_info_from_dict(udid: &str, dict: &plist::Dictionary) -> DeviceInfo {
     let get = |k: &str| dict.get(k).and_then(plist::Value::as_string).map(str::to_owned).unwrap_or_default();
@@ -1634,5 +1688,73 @@ mod tests {
         let err = DeviceError::LaunchRefused(format_launch_error(&with_desc));
         let zh = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || err.to_string());
         assert_eq!(zh, "手机拒绝启动（NSError code 1: The request to open failed.）");
+    }
+
+    /// B1-15: `jktcp` driver-exit I/O errors map to `DeviceError::TunnelClosed` (`is_tunnel_closed() == true`),
+    /// whereas single-stream peer resets (`ConnectionReset`, `"stream closed"`) do not.
+    #[test]
+    fn tunnel_closed_distinguishes_dead_adapter_from_single_stream_reset() {
+        let net_unreach = DeviceError::from(IdeviceError::Socket(std::io::Error::new(
+            std::io::ErrorKind::NetworkUnreachable,
+            "adapter closed",
+        )));
+        assert!(matches!(net_unreach, DeviceError::TunnelClosed(_)), "{net_unreach:?}");
+        assert!(net_unreach.is_tunnel_closed());
+        assert!(net_unreach.is_connection());
+
+        let broken_adapter = DeviceError::from(IdeviceError::Socket(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "adapter closed",
+        )));
+        assert!(matches!(broken_adapter, DeviceError::TunnelClosed(_)));
+        assert!(broken_adapter.is_tunnel_closed());
+
+        let broken_channel = DeviceError::from(IdeviceError::Socket(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "channel closed",
+        )));
+        assert!(matches!(broken_channel, DeviceError::TunnelClosed(_)));
+        assert!(broken_channel.is_tunnel_closed());
+
+        // Single-stream errors must NOT trigger tunnel teardown.
+        let peer_rst = DeviceError::from(IdeviceError::Socket(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "socket error",
+        )));
+        assert!(!peer_rst.is_tunnel_closed());
+        let stream_closed = DeviceError::from(IdeviceError::Socket(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "stream closed",
+        )));
+        assert!(!stream_closed.is_tunnel_closed());
+        let eof = DeviceError::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"));
+        assert!(!eof.is_tunnel_closed());
+    }
+
+    #[test]
+    fn browse_apps_options_sets_type_and_return_attributes() {
+        for (system, want_ty) in [(false, "User"), (true, "System")] {
+            let v = browse_apps_options(system);
+            let d = v.as_dictionary().unwrap();
+            assert_eq!(d.get("ApplicationType").and_then(plist::Value::as_string), Some(want_ty));
+            let attrs: Vec<&str> = d
+                .get("ReturnAttributes")
+                .and_then(plist::Value::as_array)
+                .unwrap()
+                .iter()
+                .filter_map(plist::Value::as_string)
+                .collect();
+            for req in [
+                "CFBundleIdentifier",
+                "CFBundleDisplayName",
+                "CFBundleName",
+                "CFBundleExecutable",
+                "Path",
+                "SBAppTags",
+                "CFBundleURLTypes",
+            ] {
+                assert!(attrs.contains(&req), "missing attribute {req} in {attrs:?}");
+            }
+        }
     }
 }

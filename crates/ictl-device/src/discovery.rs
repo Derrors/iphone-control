@@ -281,6 +281,7 @@ impl Shared {
             t.reread_pairing = true;
             t.retry_at = None;
             t.failures = 0;
+            t.fresh_advert_pending = false;
             // If a probe round is currently in flight (not yet attached), abort it AND clear `last_id` so the
             // cancelled probe cannot race into `attached()` with its stale `round_id` and leave a permanent ghost.
             if t.attached.is_none()
@@ -344,6 +345,9 @@ struct Target {
     retry_at: Option<Instant>,
     /// Rounds failed in a row (reset once a real Marco/Polo exchange succeeds)
     failures: u32,
+    /// A fresh matching mDNS advertisement arrived while a probe round was in flight; when that round finishes
+    /// failing, skip backoff and retry immediately with the new candidate addresses.
+    fresh_advert_pending: bool,
     last_reason: Option<LostReason>,
 }
 
@@ -361,6 +365,7 @@ impl Target {
             reached: None,
             retry_at: None,
             failures: 0,
+            fresh_advert_pending: false,
             last_reason: None,
         }
     }
@@ -563,16 +568,7 @@ fn browse(weak: Weak<Shared>, events: &mdns_sd::Receiver<mdns_sd::ServiceEvent>)
                 if !news {
                     continue;
                 }
-                let mut woken = false;
-                for t in shared.lock_targets().values_mut().filter(|t| t.task.is_none()) {
-                    if t.pairing.as_ref().is_some_and(|p| advert.matches(p)) {
-                        t.retry_at = None;
-                        woken = true;
-                    }
-                }
-                if woken {
-                    shared.kick.notify_one();
-                }
+                shared.note_new_advert(&advert);
             }
             mdns_sd::ServiceEvent::ServiceRemoved(_, name) => {
                 shared.lock_adverts().remove(&name);
@@ -714,6 +710,7 @@ fn try_attach(shared: &Arc<Shared>, k: &str) {
     let udid = t.udid.clone();
     t.last_id = Some(round_id);
     t.trying = Some(primary);
+    t.fresh_advert_pending = false;
     let task = tokio::spawn(keep_alive_race(shared.clone(), udid, round_id, cands, pairing));
     t.task = Some(task.abort_handle());
 }
@@ -885,6 +882,29 @@ async fn keep_alive_race(
 }
 
 impl Shared {
+    /// Reacts to a new or changed mDNS advertisement: idle matching targets wake immediately without waiting out
+    /// backoff; targets currently running a probe round are NOT aborted, but record `fresh_advert_pending` so
+    /// [`Self::failed_round`] clears `retry_at` and retries immediately once the in-flight round finishes.
+    /// Backoff's `failures` counter is intentionally preserved until a real Marco/Polo exchange succeeds ([`Self::attached`])
+    /// so flapping adverts from an unreachable phone cannot prevent backoff from growing on subsequent failures.
+    fn note_new_advert(&self, advert: &Advert) {
+        let mut woken = false;
+        for t in self.lock_targets().values_mut() {
+            if t.pairing.as_ref().is_some_and(|p| advert.matches(p)) {
+                if t.task.is_none() {
+                    t.retry_at = None;
+                    t.fresh_advert_pending = false;
+                    woken = true;
+                } else if t.attached.is_none() {
+                    t.fresh_advert_pending = true;
+                }
+            }
+        }
+        if woken {
+            self.kick.notify_one();
+        }
+    }
+
     /// Emits `attached` after the first Marco/Polo exchange succeeded: the phone is genuinely awake and authenticated,
     /// so backoff counters reset cleanly here.
     fn attached(&self, ep: &Endpoint) {
@@ -895,6 +915,7 @@ impl Shared {
             t.reached = ep.network_address;
             t.trying = None;
             t.failures = 0;
+            t.fresh_advert_pending = false;
             t.last_reason = None;
         }
         tracing::info!(
@@ -937,7 +958,11 @@ impl Shared {
                 );
             }
             t.last_reason = best;
-            t.back_off();
+            if std::mem::take(&mut t.fresh_advert_pending) {
+                t.retry_at = None;
+            } else {
+                t.back_off();
+            }
         }
         self.kick.notify_one();
     }
@@ -1299,5 +1324,87 @@ mod tests {
         shared.attached(&ep);
         assert!(shared.endpoints().is_empty());
         assert_eq!(changes.load(Ordering::SeqCst), 0);
+    }
+
+    fn test_pairing(host_id: &str, mac: &str) -> PairingFile {
+        PairingFile {
+            device_certificate: rustls::pki_types::CertificateDer::from(Vec::new()),
+            host_private_key: Vec::new(),
+            host_certificate: rustls::pki_types::CertificateDer::from(Vec::new()),
+            root_private_key: Vec::new(),
+            root_certificate: rustls::pki_types::CertificateDer::from(Vec::new()),
+            system_buid: "BUID".into(),
+            host_id: host_id.into(),
+            escrow_bag: None,
+            wifi_mac_address: mac.into(),
+            udid: None,
+        }
+    }
+
+    /// B1-17: a matching mDNS broadcast arriving while a probe round is in flight does not abort the running probe,
+    /// but causes `failed_round` to clear backoff (`retry_at = None`, `failures = 0`) for an immediate re-probe.
+    #[tokio::test]
+    async fn failed_round_retries_immediately_without_backoff_when_new_advert_arrived_mid_probe() {
+        const UDID: &str = "00008130-BBBB";
+        let shared = Shared::new(|| {});
+        shared.set_targets([UDID]);
+        let probe = tokio::spawn(std::future::pending::<()>());
+        let probe_handle = probe.abort_handle();
+        {
+            let mut targets = shared.lock_targets();
+            let t = targets.get_mut(UDID).unwrap();
+            t.pairing = Some(test_pairing("HOST-A", "aa:bb:cc:dd:ee:ff"));
+            t.last_id = Some(FIRST_ID);
+            t.failures = 3;
+            t.task = Some(probe_handle);
+        }
+
+        // Fresh matching broadcast arrives while the probe is still running.
+        let matching = advert(b"ident-new", vec![tag("HOST-A", b"ident-new")], None);
+        shared.note_new_advert(&matching);
+        {
+            let targets = shared.lock_targets();
+            let t = targets.get(UDID).unwrap();
+            assert!(t.task.is_some(), "in-flight probe must NOT be aborted");
+            assert!(t.fresh_advert_pending, "fresh_advert_pending must be recorded");
+        }
+        assert!(!probe.is_finished(), "running probe task stays alive until it completes");
+
+        // When the in-flight probe fails, retry_at is cleared so the manager retries immediately with the new advert,
+        // without adding a backoff penalty or losing prior failure history before Marco/Polo succeeds.
+        shared.failed_round(
+            UDID,
+            FIRST_ID,
+            vec![("192.168.10.31:0".parse().unwrap(), LostReason::AttachFailed("old ip".into()))],
+        );
+        {
+            let targets = shared.lock_targets();
+            let t = targets.get(UDID).unwrap();
+            assert_eq!(t.failures, 3, "fresh advert must not add backoff failure or reset before real attach");
+            assert!(t.retry_at.is_none(), "fresh advert must schedule immediate retry (retry_at = None)");
+            assert!(!t.fresh_advert_pending, "pending flag must be consumed");
+        }
+
+        // Subsequent failure WITHOUT a new broadcast falls back to normal exponential backoff.
+        let probe2 = tokio::spawn(std::future::pending::<()>());
+        {
+            let mut targets = shared.lock_targets();
+            let t = targets.get_mut(UDID).unwrap();
+            t.last_id = Some(FIRST_ID + 1);
+            t.task = Some(probe2.abort_handle());
+        }
+        shared.failed_round(
+            UDID,
+            FIRST_ID + 1,
+            vec![("192.168.10.32:0".parse().unwrap(), LostReason::AttachFailed("offline".into()))],
+        );
+        {
+            let targets = shared.lock_targets();
+            let t = targets.get(UDID).unwrap();
+            assert_eq!(t.failures, 4);
+            assert!(t.retry_at.is_some(), "normal failure without fresh advert must back off");
+        }
+        probe.abort();
+        probe2.abort();
     }
 }

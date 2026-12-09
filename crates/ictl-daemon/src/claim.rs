@@ -66,11 +66,11 @@ enum Leased {
 impl Daemon {
     /// Registry scan when this is the default instance and named instances exist (or the registry cannot be read).
     /// Returns `None` when unrestricted. Reused by [`Self::round_target_at`] so it only scans once per round.
-    fn restricted_scan(&self) -> Option<std::io::Result<crate::instance::Scan>> {
+    fn restricted_scan(&self) -> Option<std::io::Result<crate::registry::CachedScan>> {
         if self.cfg.instance.is_some() {
             return None;
         }
-        let scan = self.registry_scan();
+        let scan = self.registry.cached_scan(&self.cfg.registry_dir());
         scan.as_ref().map_or(true, |s| s.any()).then_some(scan)
     }
 

@@ -332,7 +332,7 @@ impl Daemon {
     /// counted as registered (whose it is isn't known), but the default instance switches to none (`select` refuses
     /// every one, saying why), nor goes back to automatic
     pub(crate) fn switchable<'a>(&self, current: Option<&str>, udids: impl IntoIterator<Item = &'a str>) -> Switchable {
-        let scan = self.cfg.instance.is_none().then(|| self.registry_scan().ok());
+        let scan = self.cfg.instance.is_none().then(|| self.registry.cached_scan(&self.cfg.registry_dir()).ok());
         let no_auto = match &scan {
             Some(Some(s)) => s.any(),
             // a named instance is pinned; a registry that can't be read counts as having some

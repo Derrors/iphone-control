@@ -311,7 +311,7 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
         t.abort();
         let _ = t.await;
     }
-    daemon.gate.close();
+    daemon.gate.close_for_shutdown();
     daemon.gate.revoke_streams();
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(SHUTDOWN_CONN_DRAIN, async { while conns.join_next().await.is_some() {} }).await;

@@ -570,13 +570,16 @@ impl Daemon {
         mut g: tokio::sync::MutexGuard<'a, Inner>,
     ) -> Result<(tokio::sync::MutexGuard<'a, Inner>, crate::admission::SwitchGuard<'a>)> {
         // 2 & 3. closed under the device lock; long work isn't waited for (v1 doesn't queue a switch behind it)
-        let switch_guard = self.gate.close_guard().map_err(|long| {
-            let what: Vec<&str> = long.iter().map(|l| l.describe()).collect();
-            ictl_l10n::trf!(
-                "当前设备上{}，没有切换；做完后再切换",
-                "{} on the current device; not switched. Switch once it is done",
-                what.join(ictl_l10n::tr!("、", ", "))
-            )
+        let switch_guard = self.gate.close_guard().map_err(|err| match err {
+            crate::admission::CloseError::LongWork(long) => {
+                let what: Vec<&str> = long.iter().map(|l| l.describe()).collect();
+                ictl_l10n::trf!(
+                    "当前设备上{}，没有切换；做完后再切换",
+                    "{} on the current device; not switched. Switch once it is done",
+                    what.join(ictl_l10n::tr!("、", ", "))
+                )
+            }
+            crate::admission::CloseError::ShuttingDown => crate::admission::switching(),
         })?;
         let starting = g.session.starting.take();
         let preparing = g.session.preparing.take();
@@ -1564,6 +1567,73 @@ mod tests {
             }
             let controlled = d.inner.lock().await.conn.device.as_ref().map(|dev| dev.udid.clone());
             assert_eq!(controlled.as_deref(), Some(B), "device must remain B");
+            crate::core::tests::cleanup_test_daemon(&d, dir);
+        })
+        .await;
+    }
+
+    /// Reproduces the `lib.rs` shutdown drain window: once `close_for_shutdown` runs, aborting an in-flight `select`
+    /// parked inside `drain_old` drops its `SwitchGuard` without reopening the gate, and any subsequent `SelectDevice`
+    /// that reaches `drain_old` is rejected by `CloseError::ShuttingDown` without mutating persisted selection.
+    ///
+    /// Note: `Request::SelectDevice` (`Lane::Select` -> `select_admitted` -> `select_from_locked`) does not call
+    /// `gate.check_open()` or `gate.admit()` prior to `drain_old`, so `close_guard()` returning
+    /// `CloseError::ShuttingDown` is the primary gate blocking in-flight switches during shutdown drain (not just a
+    /// redundant fallback).
+    #[tokio::test]
+    async fn shutdown_while_select_is_draining_keeps_gate_permanently_closed() {
+        local(async {
+            let (d, dir) = crate::core::tests::test_daemon("shutdown-select-drain");
+            {
+                let mut g = d.inner.lock().await;
+                g.conn.connected = vec![usb(A, 1), usb(B, 2)];
+                let Claim::Got(l) = try_claim(&d.cfg.devices_dir(), A, d.holder(&g)).unwrap() else { panic!("free") };
+                d.took(&mut g, l);
+                g.conn.device = Some(Device::from_endpoint(&usb(A, 1)));
+            }
+            // Hold a short pass so `drain_old` acquires `SwitchGuard` and parks in `gate.drain(DRAIN)`.
+            let in_flight = d.gate.admit(None).unwrap();
+            let d2 = d.clone();
+            let task = tokio::task::spawn_local(async move { d2.select(B, &mut None).await });
+            for _ in 0..50 {
+                if d.gate.check_open().is_err() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(d.gate.check_open().is_err(), "drain_old must close the gate while waiting");
+
+            // Simulate `lib.rs`: close for shutdown, then abort in-flight connection tasks during SHUTDOWN_CONN_DRAIN.
+            d.gate.close_for_shutdown();
+            task.abort();
+            let _ = task.await;
+            assert!(
+                d.gate.check_open().is_err() && d.gate.admit(None).is_err(),
+                "aborting an in-flight select during shutdown must never reopen the gate"
+            );
+            drop(in_flight);
+
+            // A `SelectDevice` request dispatched during the shutdown drain window reaches `drain_old` (no earlier
+            // `check_open`/`admit` on `Lane::Select`) and must be rejected with `switching()` without changing state.
+            let resp = d
+                .handle(
+                    crate::protocol::Request::SelectDevice { device: B.into(), source: Some("cli".into()) },
+                    std::time::Instant::now(),
+                    crate::core::CallCtx::default(),
+                )
+                .await;
+            match resp {
+                crate::protocol::Response::Error { message, .. } => {
+                    assert_eq!(message, crate::admission::switching());
+                }
+                other => panic!("expected switching() error during shutdown, got {other:?}"),
+            }
+            assert!(d.gate.check_open().is_err(), "gate stays closed after rejected post-shutdown select");
+            {
+                let g = d.inner.lock().await;
+                assert_eq!(g.persisted.selected_udid, None, "rejected shutdown select must not persist selection");
+                assert_eq!(g.conn.device.as_ref().map(|dev| dev.udid.as_str()), Some(A));
+            }
             crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;

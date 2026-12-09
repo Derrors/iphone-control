@@ -6,8 +6,13 @@
 //! ([`Pass::revoked`]: their clients connect again), then waits a bounded time for the passes to go
 //! ([`Gate::drain`]), without holding the device lock: a pass's work may need it to finish. Long work (a re-signing
 //! takes up to 15 minutes, an install minutes) isn't waited for: the switch is refused at once, saying what is under
-//! way ([`Gate::close`]). An automatic handoff leaves the gate and streams open during long work. Releasing its
-//! last pass wakes the supervisor to reconsider the handoff ([`Gate::try_pause_for_handoff`]).
+//! way ([`Gate::close_guard`]). An automatic handoff leaves the gate and streams open during long work or an active
+//! closer. Releasing the last blocking pass or closer wakes the supervisor to reconsider the handoff
+//! ([`Gate::try_pause_for_handoff`]).
+//!
+//! Temporary closers ([`Handoff`] and [`SwitchGuard`]) hold unique tokens so overlapping closers keep the gate closed
+//! until the last token drops. Shutdown sets a separate irreversible latch ([`Gate::close_for_shutdown`]) that no
+//! guard drop can reopen.
 //!
 //! Requests that hold the device lock throughout need no pass: the switch closes the gate under that lock, and a
 //! request that gets the lock afterwards finds it closed ([`Gate::check_open`]).
@@ -31,6 +36,21 @@ impl Long {
     }
 }
 
+/// Why [`Gate::close_guard`] refused to close the gate
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CloseError {
+    /// Long work (re-signing, installing) is under way; a switch does not wait for it
+    LongWork(Vec<Long>),
+    /// The daemon has entered shutdown and permanently closed the gate
+    ShuttingDown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseKind {
+    Handoff,
+    Switch,
+}
+
 #[derive(Debug, Default)]
 struct State {
     /// Advances only when the controlled device's lease is taken or released (switching or going offline).
@@ -39,11 +59,35 @@ struct State {
     generation: u64,
     /// The lease of this generation, held by every pass taken under it ([`crate::lease::Hold`])
     hold: Option<crate::lease::Hold>,
-    closed: bool,
+    /// Permanent latch set by [`Gate::close_for_shutdown`]; once set, dropping any guard never reopens the gate.
+    shutting_down: bool,
+    /// Active temporary closers (`Handoff` / `SwitchGuard`). The gate stays closed until this is empty.
+    closers: Vec<(u64, CloseKind)>,
     short: usize,
     long: Vec<(u64, Long)>,
     handoff_wake: Option<Arc<tokio::sync::Notify>>,
     next: u64,
+}
+
+impl State {
+    fn is_closed(&self) -> bool {
+        self.shutting_down || !self.closers.is_empty()
+    }
+
+    fn push_closer(&mut self, kind: CloseKind) -> u64 {
+        self.next += 1;
+        let id = self.next;
+        self.closers.push((id, kind));
+        id
+    }
+
+    fn take_handoff_wake_if_ready(&mut self) -> Option<Arc<tokio::sync::Notify>> {
+        if !self.shutting_down && self.closers.is_empty() && self.long.is_empty() {
+            self.handoff_wake.take()
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -64,23 +108,39 @@ impl Default for Gate {
     }
 }
 
-/// Keeps admission closed through cleanup and disconnect, including while Inner is released.
-pub(crate) struct Handoff<'a>(&'a Gate);
+/// Private RAII token for one temporary gate closure; removes only its own `id` on drop.
+#[derive(Debug)]
+struct CloseToken<'a> {
+    gate: &'a Gate,
+    id: u64,
+}
 
-impl Drop for Handoff<'_> {
+impl Drop for CloseToken<'_> {
     fn drop(&mut self) {
-        self.0.reopen();
+        let wake = {
+            let mut s = self.gate.lock();
+            let before = s.closers.len();
+            s.closers.retain(|(i, _)| *i != self.id);
+            debug_assert_eq!(s.closers.len() + 1, before, "CloseToken released twice or missing");
+            s.take_handoff_wake_if_ready()
+        };
+        if let Some(wake) = wake {
+            wake.notify_one();
+        }
     }
 }
 
-/// Keeps admission closed across a device switch (`drain_old` through `select_from`), reopening the gate on any
-/// early return, cancellation, or panic.
-pub(crate) struct SwitchGuard<'a>(&'a Gate);
+/// Keeps admission closed through cleanup and disconnect, including while Inner is released.
+#[derive(Debug)]
+pub(crate) struct Handoff<'a> {
+    _token: CloseToken<'a>,
+}
 
-impl Drop for SwitchGuard<'_> {
-    fn drop(&mut self) {
-        self.0.reopen();
-    }
+/// Keeps admission closed across a device switch (`drain_old` through `select_from`), releasing its closer token on
+/// any early return, cancellation, or panic.
+#[derive(Debug)]
+pub(crate) struct SwitchGuard<'a> {
+    _token: CloseToken<'a>,
 }
 
 /// Held by work on the device that goes on without the device lock
@@ -138,13 +198,13 @@ impl Gate {
 
     /// `Err`: a switch is under way. For requests that hold the device lock throughout
     pub fn check_open(&self) -> Result<(), String> {
-        if self.lock().closed { Err(switching()) } else { Ok(()) }
+        if self.lock().is_closed() { Err(switching()) } else { Ok(()) }
     }
 
     /// Lets work in, unless a switch is under way. Taken with the device lock held, after the device was looked up
     pub fn admit(self: &Arc<Self>, long: Option<Long>) -> Result<Pass, String> {
         let mut s = self.lock();
-        if s.closed {
+        if s.is_closed() {
             return Err(switching());
         }
         let id = long.map(|what| {
@@ -167,38 +227,50 @@ impl Gate {
         })
     }
 
+    /// Closes the gate for an automatic handoff and revokes streams, returning a [`Handoff`] token.
+    ///
+    /// Returns `None` immediately without closing or revoking if shutdown has begun. If long work or another closer
+    /// (such as an active [`SwitchGuard`]) is already holding the gate, records `wake` and returns `None` so the
+    /// supervisor retries as soon as the last blocker drops.
     pub fn try_pause_for_handoff(&self, wake: &Arc<tokio::sync::Notify>) -> Option<Handoff<'_>> {
         let mut s = self.lock();
-        if !s.long.is_empty() {
+        if s.shutting_down {
+            return None;
+        }
+        if !s.long.is_empty() || !s.closers.is_empty() {
             s.handoff_wake = Some(wake.clone());
             return None;
         }
-        s.closed = true;
+        let id = s.push_closer(CloseKind::Handoff);
         self.revoke_streams();
-        Some(Handoff(self))
+        Some(Handoff { _token: CloseToken { gate: self, id } })
     }
 
-    /// Closes the gate for a switch. Returns the long work under way: a switch doesn't wait for it
-    pub fn close(&self) -> Vec<Long> {
+    /// Permanently closes the gate for daemon shutdown and clears any deferred handoff wakeup.
+    ///
+    /// Irreversible: dropping any in-flight [`SwitchGuard`] or [`Handoff`] afterwards never reopens the gate.
+    /// Callers remain responsible for revoking active streams via [`Self::revoke_streams`].
+    pub(crate) fn close_for_shutdown(&self) {
         let mut s = self.lock();
-        s.closed = true;
-        s.long.iter().map(|(_, w)| *w).collect()
+        s.shutting_down = true;
+        s.handoff_wake = None;
     }
 
-    /// Closes the gate for a switch and returns a [`SwitchGuard`] that reopens it on drop.
-    /// If long work (re-signing, installing) is under way, leaves the gate open and returns it.
-    pub(crate) fn close_guard(&self) -> Result<SwitchGuard<'_>, Vec<Long>> {
+    /// Closes the gate for a switch and returns a [`SwitchGuard`] that releases its closer token on drop.
+    ///
+    /// If shutdown has begun, returns [`CloseError::ShuttingDown`]. If long work (re-signing, installing) is under
+    /// way, leaves the gate unchanged and returns [`CloseError::LongWork`]. If a [`Handoff`] already holds a closer
+    /// token, stacks a second token so the gate stays closed until both drop.
+    pub(crate) fn close_guard(&self) -> Result<SwitchGuard<'_>, CloseError> {
         let mut s = self.lock();
-        if !s.long.is_empty() {
-            return Err(s.long.iter().map(|(_, w)| *w).collect());
+        if s.shutting_down {
+            return Err(CloseError::ShuttingDown);
         }
-        s.closed = true;
-        Ok(SwitchGuard(self))
-    }
-
-    /// Opens it again (the switch went back, or is done)
-    pub fn reopen(&self) {
-        self.lock().closed = false;
+        if !s.long.is_empty() {
+            return Err(CloseError::LongWork(s.long.iter().map(|(_, w)| *w).collect()));
+        }
+        let id = s.push_closer(CloseKind::Switch);
+        Ok(SwitchGuard { _token: CloseToken { gate: self, id } })
     }
 
     /// Ends the streams of the passes held now
@@ -218,7 +290,7 @@ impl Gate {
     }
 
     /// Waits up to `within` for the short work's passes to go. Long work isn't waited for: a switch is refused while
-    /// there is any ([`Self::close`]), a daemon stopping doesn't wait for it. `Err`: how many are still held
+    /// there is any ([`Self::close_guard`]), a daemon stopping doesn't wait for it. `Err`: how many are still held
     pub async fn drain(&self, within: Duration) -> Result<(), usize> {
         let deadline = tokio::time::Instant::now() + within;
         loop {
@@ -264,19 +336,22 @@ impl Pass {
 
 impl Drop for Pass {
     fn drop(&mut self) {
-        let mut s = self.gate.lock();
-        match self.long {
-            Some(id) => {
-                s.long.retain(|(i, _)| *i != id);
-                if s.long.is_empty()
-                    && let Some(wake) = s.handoff_wake.take()
-                {
-                    wake.notify_one();
+        let wake = {
+            let mut s = self.gate.lock();
+            match self.long {
+                Some(id) => {
+                    s.long.retain(|(i, _)| *i != id);
+                    s.take_handoff_wake_if_ready()
+                }
+                None => {
+                    s.short = s.short.saturating_sub(1);
+                    None
                 }
             }
-            None => s.short = s.short.saturating_sub(1),
+        };
+        if let Some(wake) = wake {
+            wake.notify_one();
         }
-        drop(s);
         self.gate.released.notify_waiters();
     }
 }
@@ -292,14 +367,15 @@ mod tests {
         let gate = Arc::new(Gate::default());
         let short = gate.admit(None).unwrap();
         let resign = gate.admit(Some(Long::Resign)).unwrap();
-        assert_eq!(gate.close(), [Long::Resign]);
+        assert_eq!(gate.close_guard().unwrap_err(), CloseError::LongWork(vec![Long::Resign]));
+        gate.check_open().unwrap();
+        drop(resign);
+        let guard = gate.close_guard().expect("gone once dropped");
         assert!(gate.admit(None).is_err() && gate.check_open().is_err());
         let p = gate.clone();
         let t = tokio::spawn(async move { p.drain(Duration::from_secs(5)).await });
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!t.is_finished(), "waits for the short one, not for the long one");
-        drop(resign);
-        assert_eq!(gate.close(), [], "gone once dropped");
+        assert!(!t.is_finished(), "waits for the short one");
         t.abort();
         assert_eq!(gate.drain(Duration::from_millis(100)).await, Err(1), "the short one is still held");
         let g = gate.clone();
@@ -307,8 +383,20 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         drop(short);
         assert_eq!(t.await.unwrap(), Ok(()));
-        gate.reopen();
+        drop(guard);
         gate.check_open().unwrap();
+
+        // Shutdown draining waits for short work, not long work.
+        let short2 = gate.admit(None).unwrap();
+        let resign2 = gate.admit(Some(Long::Resign)).unwrap();
+        gate.close_for_shutdown();
+        let g = gate.clone();
+        let t = tokio::spawn(async move { g.drain(Duration::from_secs(5)).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!t.is_finished(), "waits for the short one, not for the long one");
+        drop(short2);
+        assert_eq!(t.await.unwrap(), Ok(()), "drains once short work ends even while long work stays held");
+        drop(resign2);
     }
 
     /// A pass knows when its lease is no longer the one held, and when its stream is to end
@@ -336,7 +424,7 @@ mod tests {
     fn switch_guard_reopens_gate_on_drop_and_leaves_open_when_long_work_runs() {
         let gate = Arc::new(Gate::default());
         let install = gate.admit(Some(Long::Install)).unwrap();
-        assert_eq!(gate.close_guard().err(), Some(vec![Long::Install]));
+        assert_eq!(gate.close_guard().err(), Some(CloseError::LongWork(vec![Long::Install])));
         gate.check_open().expect("gate stays open when long work rejects a switch");
         drop(install);
 
@@ -353,5 +441,224 @@ mod tests {
         }));
         assert!(res.is_err());
         gate.check_open().expect("unwinding through SwitchGuard reopens the gate");
+    }
+
+    /// Overlapping `Handoff` and `SwitchGuard` keep the gate closed regardless of drop order, and a handoff blocked by
+    /// an active `SwitchGuard` does not revoke streams and is woken once that switch guard drops.
+    #[tokio::test]
+    async fn overlapping_handoff_and_switch_guard_keep_gate_closed_until_last_drops() {
+        let gate = Arc::new(Gate::default());
+        let wake = Arc::new(tokio::sync::Notify::new());
+
+        // Drop order 1: Handoff drops before SwitchGuard.
+        let handoff = gate.try_pause_for_handoff(&wake).expect("open gate admits handoff");
+        assert!(gate.check_open().is_err() && gate.admit(None).is_err());
+        let switch = gate.close_guard().expect("switch guard stacks on top of active handoff");
+        drop(handoff);
+        assert!(
+            gate.check_open().is_err() && gate.admit(None).is_err(),
+            "dropping Handoff must not reopen the gate while SwitchGuard is still held"
+        );
+        drop(switch);
+        gate.check_open().expect("gate reopens once last closer drops");
+
+        // Drop order 2: SwitchGuard drops before Handoff.
+        let handoff = gate.try_pause_for_handoff(&wake).expect("open gate admits handoff");
+        let switch = gate.close_guard().expect("switch guard stacks on top of active handoff");
+        drop(switch);
+        assert!(
+            gate.check_open().is_err() && gate.admit(None).is_err(),
+            "dropping SwitchGuard must not reopen the gate while Handoff is still held"
+        );
+        drop(handoff);
+        gate.check_open().expect("gate reopens once Handoff drops");
+
+        // Reverse acquisition order: SwitchGuard active -> try_pause_for_handoff returns None without revoking streams,
+        // registers `wake`, and notifies `wake` once the SwitchGuard drops.
+        let stream = gate.admit(None).unwrap();
+        let switch = gate.close_guard().expect("open gate admits switch guard");
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        assert!(gate.try_pause_for_handoff(&wake).is_none(), "handoff must not stack onto an active SwitchGuard");
+        assert!(!stream.is_revoked(), "refused handoff must not revoke streams");
+        tokio::select! {
+            biased;
+            () = &mut notified => panic!("handoff_wake must not fire while SwitchGuard is still held"),
+            () = tokio::task::yield_now() => {}
+        }
+        drop(switch);
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("dropping the last closer must wake a deferred handoff");
+        gate.check_open().expect("gate is open after SwitchGuard drops");
+        let handoff = gate.try_pause_for_handoff(&wake).expect("handoff succeeds after SwitchGuard drops");
+        assert!(stream.is_revoked(), "accepted handoff revokes streams");
+        drop(handoff);
+        drop(stream);
+        gate.check_open().unwrap();
+    }
+
+    /// Shutdown closure is irreversible across normal drops, task cancellation, and panic unwinds, clears deferred
+    /// handoff wakes, and rejects subsequent `close_guard` / `try_pause_for_handoff` calls.
+    #[tokio::test]
+    async fn shutdown_close_is_irreversible_across_guard_drops_cancels_and_panics() {
+        // (a) Normal drop of both Handoff and SwitchGuard after shutdown.
+        let gate = Arc::new(Gate::default());
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let handoff = gate.try_pause_for_handoff(&wake).expect("handoff");
+        let switch = gate.close_guard().expect("switch");
+        gate.close_for_shutdown();
+        drop(handoff);
+        assert!(gate.check_open().is_err() && gate.admit(None).is_err());
+        drop(switch);
+        assert!(
+            gate.check_open().is_err() && gate.admit(None).is_err() && gate.admit(Some(Long::Install)).is_err(),
+            "dropping all guards after shutdown must never reopen the gate"
+        );
+        assert_eq!(gate.close_guard().unwrap_err(), CloseError::ShuttingDown);
+        assert!(gate.try_pause_for_handoff(&wake).is_none());
+
+        // (b) Aborting a spawned task holding SwitchGuard after shutdown.
+        let gate = Arc::new(Gate::default());
+        let acquired = Arc::new(tokio::sync::Notify::new());
+        let g = gate.clone();
+        let acq = acquired.clone();
+        let task = tokio::spawn(async move {
+            let _guard = g.close_guard().expect("switch guard");
+            acq.notify_one();
+            std::future::pending::<()>().await;
+        });
+        tokio::time::timeout(Duration::from_secs(1), acquired.notified()).await.unwrap();
+        gate.close_for_shutdown();
+        task.abort();
+        let _ = task.await;
+        assert!(gate.check_open().is_err() && gate.admit(None).is_err(), "aborted guard must not reopen shutdown gate");
+
+        // (c) Panic unwind dropping SwitchGuard after shutdown.
+        let gate = Arc::new(Gate::default());
+        let g = gate.clone();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = g.close_guard().expect("switch guard");
+            g.close_for_shutdown();
+            panic!("simulated panic during shutdown");
+        }));
+        assert!(res.is_err());
+        assert!(gate.check_open().is_err() && gate.admit(None).is_err(), "unwound guard must not reopen shutdown gate");
+
+        // (d) Shutdown clears deferred handoff_wake from both Long work and SwitchGuard without notifying.
+        let gate = Arc::new(Gate::default());
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let resign = gate.admit(Some(Long::Resign)).unwrap();
+        assert!(gate.try_pause_for_handoff(&wake).is_none());
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        gate.close_for_shutdown();
+        drop(resign);
+        tokio::select! {
+            biased;
+            () = &mut notified => panic!("shutdown must suppress deferred long-work handoff wakeup"),
+            () = tokio::task::yield_now() => {}
+        }
+
+        let gate = Arc::new(Gate::default());
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let switch = gate.close_guard().expect("switch guard");
+        assert!(gate.try_pause_for_handoff(&wake).is_none());
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        gate.close_for_shutdown();
+        drop(switch);
+        tokio::select! {
+            biased;
+            () = &mut notified => panic!("shutdown must suppress deferred closer handoff wakeup"),
+            () = tokio::task::yield_now() => {}
+        }
+        assert!(gate.check_open().is_err());
+    }
+
+    /// Concurrent drainers (Handoff + SwitchGuard): cancelling one drainer preserves the other's closed gate, and
+    /// dropping the last short pass wakes every waiting drainer via `notify_waiters`.
+    #[tokio::test]
+    async fn concurrent_drainers_and_cancellation_preserve_other_closers() {
+        // Scenario 1: cancel SwitchGuard mid-drain while Handoff is still draining.
+        let gate = Arc::new(Gate::default());
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let p1 = gate.admit(None).unwrap();
+        let p2 = gate.admit(None).unwrap();
+
+        let handoff_ready = Arc::new(tokio::sync::Notify::new());
+        let handoff_drained = Arc::new(tokio::sync::Notify::new());
+        let release_handoff = Arc::new(tokio::sync::Notify::new());
+        let t1 = {
+            let g = gate.clone();
+            let w = wake.clone();
+            let ready = handoff_ready.clone();
+            let drained = handoff_drained.clone();
+            let release = release_handoff.clone();
+            tokio::spawn(async move {
+                let _handoff = g.try_pause_for_handoff(&w).expect("handoff");
+                ready.notify_one();
+                assert_eq!(g.drain(Duration::from_secs(5)).await, Ok(()));
+                drained.notify_one();
+                release.notified().await;
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(1), handoff_ready.notified()).await.unwrap();
+        assert!(p1.is_revoked() && p2.is_revoked(), "handoff must revoke in-flight streams");
+
+        let switch_ready = Arc::new(tokio::sync::Notify::new());
+        let t2 = {
+            let g = gate.clone();
+            let ready = switch_ready.clone();
+            tokio::spawn(async move {
+                let _switch = g.close_guard().expect("switch guard stacks on handoff");
+                ready.notify_one();
+                let _ = g.drain(Duration::from_secs(5)).await;
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(1), switch_ready.notified()).await.unwrap();
+
+        // Abort the switch drainer mid-drain: Handoff must keep the gate closed.
+        t2.abort();
+        let _ = t2.await;
+        assert!(
+            gate.check_open().is_err() && gate.admit(None).is_err(),
+            "aborting SwitchGuard mid-drain must not reopen Handoff's gate"
+        );
+
+        drop(p1);
+        drop(p2);
+        tokio::time::timeout(Duration::from_secs(1), handoff_drained.notified())
+            .await
+            .expect("Handoff drainer must complete once short passes drop");
+        assert!(gate.check_open().is_err(), "gate stays closed while Handoff is still held after drain");
+        release_handoff.notify_one();
+        t1.await.unwrap();
+        gate.check_open().expect("gate reopens once Handoff drops");
+
+        // Scenario 2: two concurrent drainers both wake when the last short pass drops (`notify_waiters`).
+        let p = gate.admit(None).unwrap();
+        let _handoff = gate.try_pause_for_handoff(&wake).expect("handoff");
+        let _switch = gate.close_guard().expect("switch");
+        let g1 = gate.clone();
+        let g2 = gate.clone();
+        let d1 = tokio::spawn(async move { g1.drain(Duration::from_secs(5)).await });
+        let d2 = tokio::spawn(async move { g2.drain(Duration::from_secs(5)).await });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!d1.is_finished() && !d2.is_finished(), "both drainers must be parked on released");
+        drop(p);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(500), d1).await.expect("first drainer wakes").unwrap(),
+            Ok(())
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(500), d2).await.expect("second drainer wakes").unwrap(),
+            Ok(())
+        );
     }
 }

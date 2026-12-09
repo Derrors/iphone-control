@@ -86,16 +86,18 @@ impl Daemon {
 
     /// Held across both the permission write and the phone-side change. A background probe
     /// or another daemon can win the lease after an enumeration.
-    pub(crate) fn wifi_lease(&self, g: &Inner, udid: &str) -> crate::error::Result<Option<crate::lease::Lease>> {
+    pub(crate) async fn wifi_lease(&self, g: &Inner, udid: &str) -> crate::error::Result<Option<crate::lease::Lease>> {
         self.wifi_scope(udid)?;
         if g.conn.lease.as_ref().is_some_and(|l| l.is_for(udid)) {
             return Ok(None);
         }
-        match crate::lease::try_claim(
+        match crate::lease::try_claim_async(
             &self.cfg.devices_dir(),
             udid,
             crate::lease::Holder::instance(self.cfg.instance_name()),
-        )? {
+        )
+        .await?
+        {
             crate::lease::Claim::Got(lease) => Ok(Some(lease)),
             crate::lease::Claim::Held(holder) => {
                 let by = holder.map(|h| h.by).unwrap_or_default();
@@ -235,7 +237,7 @@ impl Daemon {
             self.note_connected(g, self.list_endpoints().await?).await;
         }
         let udid = self.wifi_target(g, query, on)?;
-        let _lease = self.wifi_lease(g, &udid)?;
+        let _lease = self.wifi_lease(g, &udid).await?;
         let usb = g
             .conn
             .connected
@@ -485,7 +487,7 @@ mod tests {
         let mut g = daemon.inner.lock().await;
         g.persisted.set_wifi("TABLET", true);
         g.persisted.try_save(&daemon.cfg.state_file()).unwrap();
-        assert!(daemon.wifi_lease(&g, "tablet").is_err());
+        assert!(daemon.wifi_lease(&g, "tablet").await.is_err());
         assert!(daemon.configure_wifi(&mut g, Some("tablet"), false).await.is_err());
         assert!(Persisted::load(&daemon.cfg.state_file()).wifi_enabled("tablet"));
         assert!(!daemon.wifi_list(&g).contains("TABLET"));

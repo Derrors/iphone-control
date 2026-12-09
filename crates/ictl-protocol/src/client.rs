@@ -372,7 +372,18 @@ impl TaskStream {
     }
 }
 
+/// Bound waiting for the daemon's initial handshake reply line when opening a streaming task connection.
+const OPEN_STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 async fn open_stream(socket: &std::path::Path, req: &Request) -> std::io::Result<(Response, TaskStream)> {
+    open_stream_with_timeout(socket, req, OPEN_STREAM_TIMEOUT).await
+}
+
+pub(crate) async fn open_stream_with_timeout(
+    socket: &std::path::Path,
+    req: &Request,
+    timeout: std::time::Duration,
+) -> std::io::Result<(Response, TaskStream)> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let stream = connect(socket).await?;
     let (r, mut w) = stream.into_split();
@@ -383,9 +394,14 @@ async fn open_stream(socket: &std::path::Path, req: &Request) -> std::io::Result
     }
     let mut line = v.to_string();
     line.push('\n');
-    w.write_all(line.as_bytes()).await?;
     let mut lines = BufReader::new(r).lines();
-    let first = lines.next_line().await?.ok_or_else(|| std::io::Error::other("the daemon closed the connection"))?;
+    let first = tokio::time::timeout(timeout, async {
+        w.write_all(line.as_bytes()).await?;
+        lines.next_line().await
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out waiting for daemon stream reply"))??
+    .ok_or_else(|| std::io::Error::other("the daemon closed the connection"))?;
     let resp = serde_json::from_str(&first).map_err(std::io::Error::other)?;
     Ok((resp, TaskStream { lines, _w: w }))
 }

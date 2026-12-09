@@ -88,6 +88,13 @@ impl Daemon {
         timeout: Duration,
         scope: Option<Scope<'_>>,
     ) -> Result<String, EvalError> {
+        #[cfg(test)]
+        {
+            let hook = self.test_web_eval.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if let Some(hook) = hook {
+                return hook(target, expression, scope.as_ref().and_then(|s| s.approved));
+            }
+        }
         let (apps, pages) = web_pages(slot, device).await?;
         let page = pick(&pages, target).map_err(|e| match e {
             Pick::None => ictl_l10n::trf!(

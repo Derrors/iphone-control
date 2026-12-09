@@ -36,6 +36,18 @@ impl Drop for ResignGuard {
     }
 }
 
+/// RAII guard removing a device UDID from [`Daemon::cert_healing`] on every exit path (early return, cancel, or panic).
+struct CertHealGuard {
+    daemon: Arc<Daemon>,
+    key: String,
+}
+
+impl Drop for CertHealGuard {
+    fn drop(&mut self) {
+        self.daemon.cert_healing.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.key);
+    }
+}
+
 impl Daemon {
     /// 设备拒绝启动 WDA（只报 unexpected response）时，看是不是证书的问题，是就自动重签这台（见 `ictl_sign` 的模块说明）：
     /// 设备上的 WDA 不是本机的证书签的（别的机器、旧的数据目录签的，签它的证书多半被吊销了），或本机的证书已不在团队里
@@ -46,14 +58,18 @@ impl Daemon {
         if self.is_resigning() || g.persisted.wda_bundle.is_none() {
             return;
         }
-        if g.upkeep.cert_heals.get(&udid).is_some_and(|t| t.elapsed() < CERT_HEAL_EVERY) {
+        let key = udid.to_ascii_uppercase();
+        if g.upkeep.cert_heals.get(&key).is_some_and(|t| t.elapsed() < CERT_HEAL_EVERY) {
             return;
         }
-        g.upkeep.cert_heals.insert(udid.clone(), Instant::now());
-        tokio::task::spawn_local(self.clone().heal_certificate(udid, g.dev.foreign_wda));
+        if !self.cert_healing.lock().unwrap_or_else(|p| p.into_inner()).insert(key.clone()) {
+            return;
+        }
+        let guard = CertHealGuard { daemon: self.clone(), key };
+        tokio::task::spawn_local(self.clone().heal_certificate(udid, g.dev.foreign_wda, guard));
     }
 
-    async fn heal_certificate(self: Arc<Self>, udid: String, foreign: Option<bool>) {
+    async fn heal_certificate(self: Arc<Self>, udid: String, foreign: Option<bool>, _guard: CertHealGuard) {
         let Ok(_lease) = self.cfg.maintenance_shared() else { return };
         if self.account().selected_email().await.is_err() {
             return;
@@ -82,6 +98,8 @@ impl Daemon {
             {
                 return;
             }
+            // Only record the 6-hour cooldown once a re-sign is actually committed to run.
+            g.upkeep.cert_heals.insert(udid.to_ascii_uppercase(), Instant::now());
             self.log.log(&ictl_l10n::log_trf!(
                 "WDA 起不来：{why}，自动重签这台设备",
                 "WDA won't start: {why}; re-signing this device automatically"
@@ -686,5 +704,56 @@ mod tests {
         let notify_lines = log_text.lines().filter(|l| l.contains("通知：") || l.contains("Notification:")).count();
         assert_eq!(notify_lines, 1, "only confirmed expiration should dispatch a notification:\n{log_text}");
         crate::core::tests::cleanup_test_daemon(&d, dir);
+    }
+
+    /// B1-7(3): `maybe_heal_certificate` deduplicates concurrent heal tasks via `cert_healing` without recording the
+    /// 6-hour `cert_heals` cooldown when `heal_certificate` bails out before committing to a re-sign.
+    #[tokio::test]
+    async fn maybe_heal_certificate_does_not_burn_cooldown_when_not_resigning() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                const UDID: &str = "00008130-00HEAL0000000001";
+                let (d, dir) = crate::core::tests::test_daemon("cert-heal-cooldown");
+                {
+                    let mut g = d.inner.lock().await;
+                    let ep = ictl_device::Endpoint {
+                        udid: UDID.into(),
+                        device_id: 1,
+                        link: ictl_device::Link::Usb,
+                        network_address: None,
+                    };
+                    g.conn.device = Some(ictl_device::Device::from_endpoint(&ep));
+                    g.persisted.wda_bundle = Some("com.example.wda".into());
+                    g.dev.foreign_wda = Some(true);
+                    // No Apple ID signed in -> `heal_certificate` returns early on `selected_email().await.is_err()`.
+                    d.maybe_heal_certificate(&mut g);
+                    assert!(
+                        d.cert_healing.lock().unwrap().contains(UDID),
+                        "in-flight guard must be active immediately after spawning heal_certificate"
+                    );
+                    assert!(
+                        g.upkeep.cert_heals.is_empty(),
+                        "6-hour cooldown must not be recorded before re-signing is committed"
+                    );
+                    // Calling again while already in-flight must not burn cooldown either.
+                    d.maybe_heal_certificate(&mut g);
+                    assert!(g.upkeep.cert_heals.is_empty());
+                }
+                // Wait for the spawned `heal_certificate` task to bail out and drop `CertHealGuard`.
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while d.cert_healing.lock().unwrap().contains(UDID) {
+                    assert!(Instant::now() < deadline, "CertHealGuard was not released on early exit");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let g = d.inner.lock().await;
+                assert!(
+                    g.upkeep.cert_heals.is_empty(),
+                    "early exit without re-signing must leave cert_heals cooldown empty"
+                );
+                drop(g);
+                crate::core::tests::cleanup_test_daemon(&d, dir);
+            })
+            .await;
     }
 }

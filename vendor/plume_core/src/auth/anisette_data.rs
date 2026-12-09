@@ -25,13 +25,18 @@ impl AnisetteData {
     }
 
     pub fn needs_refresh(&self) -> bool {
-        let elapsed = self.generated_at.elapsed().unwrap();
-        elapsed.as_secs() > 60
+        // Treat backward clock jumps (NTP/VM resume) as stale so callers refresh instead of panicking.
+        match self.generated_at.elapsed() {
+            Ok(elapsed) => elapsed.as_secs() > 60,
+            Err(_) => true,
+        }
     }
 
     pub fn is_valid(&self) -> bool {
-        let elapsed = self.generated_at.elapsed().unwrap();
-        elapsed.as_secs() < 90
+        match self.generated_at.elapsed() {
+            Ok(elapsed) => elapsed.as_secs() < 90,
+            Err(_) => false,
+        }
     }
 
     pub async fn refresh(&self) -> Result<Self, crate::Error> {
@@ -43,9 +48,9 @@ impl AnisetteData {
         cpd: bool,
         client_info: bool,
         app_info: bool,
-    ) -> HashMap<String, String> {
+    ) -> Result<HashMap<String, String>, Error> {
         if !self.is_valid() {
-            panic!("Invalid data!")
+            return Err(Error::AnisetteInvalid("anisette data expired".into()));
         }
 
         let mut headers = self.base_headers.clone();
@@ -55,17 +60,16 @@ impl AnisetteData {
             let client_info = match old_client_info {
                 Some(v) => {
                     let temp = v.as_str();
-
-                    temp.replace(
-                        temp.split('<').nth(3).unwrap().split('>').nth(0).unwrap(),
-                        "com.apple.AuthKit/1 (com.apple.akd/1.0)",
-                    )
+                    match temp.split('<').nth(3).and_then(|s| s.split('>').next()) {
+                        Some(part) => temp.replace(part, "com.apple.AuthKit/1 (com.apple.akd/1.0)"),
+                        None => v,
+                    }
                 }
                 None => {
-                    return headers;
+                    return Ok(headers);
                 }
             };
-            headers.insert("X-Mme-Client-Info".to_owned(), client_info.to_owned());
+            headers.insert("X-Mme-Client-Info".to_owned(), client_info);
         }
 
         if app_info {
@@ -85,21 +89,26 @@ impl AnisetteData {
             headers.insert("svct".to_owned(), "iCloud".to_owned());
         }
 
-        headers
+        Ok(headers)
     }
 
-    pub fn to_plist(&self, cpd: bool, client_info: bool, app_info: bool) -> plist::Dictionary {
+    pub fn to_plist(
+        &self,
+        cpd: bool,
+        client_info: bool,
+        app_info: bool,
+    ) -> Result<plist::Dictionary, Error> {
         let mut plist = plist::Dictionary::new();
-        for (key, value) in self.generate_headers(cpd, client_info, app_info).iter() {
+        for (key, value) in self.generate_headers(cpd, client_info, app_info)?.iter() {
             plist.insert(key.to_owned(), plist::Value::String(value.to_owned()));
         }
 
-        plist
+        Ok(plist)
     }
 
     pub fn get_header(&self, header: &str) -> Result<String, Error> {
         let headers = self
-            .generate_headers(true, true, true)
+            .generate_headers(true, true, true)?
             .iter()
             // iphone-control: only the name is case-insensitive. Upstream lowercased the value too, so
             // X-MMe-Client-Info went out as `<mac os x;…>` and Apple's GSA has answered 403 since 2026-11 (#171)

@@ -384,11 +384,7 @@ impl Daemon {
             }
             Lane::Select => {
                 let Request::SelectDevice { device, source } = &req else { unreachable!("lane") };
-                let controlled = self.inner.lock().await.conn.device.as_ref().map(|d| d.udid.clone());
-                if let Err(r) = admit(&req, queued_at, &ctx, controlled.as_deref()) {
-                    return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
-                }
-                return text(self.select_from(device, source.as_deref(), ctx.peer, &mut ctx.gone).await);
+                return self.select_admitted(device, source.as_deref(), &req, queued_at, &mut ctx).await;
             }
             // 重签自己分段持锁：签名、安装要几十秒，期间不挡住别的请求
             Lane::Resign => {
@@ -422,7 +418,7 @@ impl Daemon {
                         Ok(s) => s,
                         Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
                     };
-                    let (device, resp_dev, _pass) = {
+                    let (device, resp_dev, pass) = {
                         let g = match acquire(&self.inner, &mut ctx.gone).await {
                             Ok(g) => g,
                             Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
@@ -456,6 +452,7 @@ impl Daemon {
                             let r = self.web_targets(&mut slot, &device).await;
                             drop(slot);
                             self.check_wifi_identity(&device).await;
+                            drop(pass);
                             return text(r).with_device(resp_dev);
                         }
                         Request::WebEval { target, expression, timeout_ms } => (target, expression, *timeout_ms),
@@ -466,9 +463,11 @@ impl Daemon {
                     let result = self.web_eval(&mut slot, &device, target, expression, timeout, scope).await;
                     drop(slot);
                     self.check_wifi_identity(&device).await;
+                    // Release the admission pass before potentially waiting on interactive user scope confirmation.
+                    drop(pass);
                     match result {
-                        Ok(v) => return text(Ok(v)),
-                        Err(crate::web::EvalError::Failed(e)) => return text(Err(e)),
+                        Ok(v) => return text(Ok(v)).with_device(resp_dev),
+                        Err(crate::web::EvalError::Failed(e)) => return text(Err(e)).with_device(resp_dev),
                         Err(crate::web::EvalError::Refused(r)) => {
                             return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
                         }
@@ -1174,7 +1173,7 @@ impl Drop for Waiting<'_> {
 
 /// Checks done once a request got its lock: the caller's expected device ([`CallCtx::expect_udid`]) and, for actions,
 /// how long it queued ([`STALE`])
-pub(super) fn admit(
+pub(crate) fn admit(
     req: &Request,
     queued_at: Instant,
     ctx: &CallCtx,

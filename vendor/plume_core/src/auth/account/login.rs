@@ -152,21 +152,22 @@ impl Account {
         let a: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
         let a_pub = srp_client.compute_public_ephemeral(&a);
 
-        let anisette = self.get_anisette().await;
+        let anisette = self.get_anisette().await?;
 
         let mut gsa_headers = HeaderMap::new();
         gsa_headers.insert(
             "Content-Type",
-            HeaderValue::from_str("text/x-xml-plist").unwrap(),
+            HeaderValue::from_static("text/x-xml-plist"),
         );
-        gsa_headers.insert("Accept", HeaderValue::from_str("*/*").unwrap());
+        gsa_headers.insert("Accept", HeaderValue::from_static("*/*"));
         gsa_headers.insert(
             "User-Agent",
-            HeaderValue::from_str("akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0").unwrap(),
+            HeaderValue::from_static("akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0"),
         );
         gsa_headers.insert(
             "X-MMe-Client-Info",
-            HeaderValue::from_str(&anisette.get_header("x-mme-client-info")?).unwrap(),
+            HeaderValue::from_str(&anisette.get_header("x-mme-client-info")?)
+                .map_err(|e| Error::AnisetteInvalid(e.to_string()))?,
         );
 
         let header = RequestHeader {
@@ -174,7 +175,7 @@ impl Account {
         };
         let init_body = InitRequestBody {
             a_pub: plist::Value::Data(a_pub),
-            cpd: anisette.to_plist(true, false, false),
+            cpd: anisette.to_plist(true, false, false)?,
             operation: "init".to_string(),
             ps: vec!["s2k".to_string(), "s2k_fo".to_string()],
             username: username_for_spd.clone(),
@@ -221,7 +222,7 @@ impl Account {
         let challenge_body = ChallengeRequestBody {
             m: plist::Value::Data(verifier.proof().to_vec()),
             c: c.to_string(),
-            cpd: anisette.to_plist(true, false, false),
+            cpd: anisette.to_plist(true, false, false)?,
             operation: "complete".to_string(),
             username: username_for_spd.clone(),
         };
@@ -291,11 +292,11 @@ impl Account {
         (plist_get_string!(base, "fn"), plist_get_string!(base, "ln"))
     }
 
-    pub async fn get_anisette(&self) -> AnisetteData {
+    pub async fn get_anisette(&self) -> Result<AnisetteData, Error> {
         let mut locked = self.anisette.lock().await;
         if locked.needs_refresh() {
-            *locked = locked.refresh().await.unwrap();
+            *locked = locked.refresh().await?;
         }
-        locked.clone()
+        Ok(locked.clone())
     }
 }

@@ -96,7 +96,7 @@ impl SignError {
 /// failure instead of a real Apple ID session expiration or credential rejection.
 fn is_transient_plume_error(e: &plume_core::Error) -> bool {
     match e {
-        plume_core::Error::Anisette(_) => true,
+        plume_core::Error::Anisette(_) | plume_core::Error::AnisetteInvalid(_) => true,
         plume_core::Error::Reqwest(re) => !matches!(re.status().map(|s| s.as_u16()), Some(401 | 403)),
         plume_core::Error::GeneralHttpError { status, .. } => matches!(status, 408 | 429 | 500..=599),
         plume_core::Error::DeveloperApi { http_code: Some(code), .. } => matches!(code, 408 | 429 | 500..=599),
@@ -1063,5 +1063,91 @@ mod tests {
         assert_eq!(&*slept.borrow(), &SESSION_RETRY_DELAYS);
         server.abort();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// B1-19: expired `AnisetteData` failing refresh inside `DeveloperSession::new_with_anisette` and
+    /// `PlumeAccount::login_with_anisette` returns an error classified by `ictl-sign` as `SignError::Transient`
+    /// instead of panicking in `plume_core`.
+    #[tokio::test]
+    async fn expired_anisette_refresh_failure_surfaces_as_sign_error_transient_without_panic() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::time::SystemTime;
+        use tokio::sync::Mutex;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        // Grab an unused local port and drop the listener so connection attempts fail immediately without internet.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let dir = std::env::temp_dir().join(format!("ictl-sign-b1-19-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = AnisetteConfiguration::default()
+            .set_configuration_path(dir.clone())
+            .set_anisette_url_v3(format!("http://{closed_addr}"));
+        let stale = plume_core::auth::anisette_data::AnisetteData {
+            base_headers: HashMap::new(),
+            generated_at: SystemTime::now() - Duration::from_secs(120),
+            config: cfg,
+        };
+
+        let dev_err = DeveloperSession::new_with_anisette(
+            "adsid-test".into(),
+            "token-test".into(),
+            Arc::new(Mutex::new(stale.clone())),
+        )
+        .await
+        .err()
+        .expect("expired anisette refresh against closed port must error, not panic");
+        let mapped_dev = classify_session_error(dev_err);
+        assert!(matches!(mapped_dev, SignError::Transient(_)), "expected Transient, got {mapped_dev:?}");
+
+        let login_err = PlumeAccount::login_with_anisette(
+            || Ok(("user@example.com".into(), "pass".into())),
+            |_| Err("unexpected 2fa".into()),
+            stale,
+        )
+        .await
+        .expect_err("login with expired anisette failing refresh must error, not panic");
+        let mapped_login = SignError::from(login_err);
+        assert!(matches!(mapped_login, SignError::Transient(_)), "expected Transient, got {mapped_login:?}");
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// B1-19: backward system clock jumps (`generated_at` in the future) and expired `generate_headers` return
+    /// `plume_core::Error::AnisetteInvalid`, which `ictl-sign` classifies as `SignError::Transient` without panicking;
+    /// malformed `X-Mme-Client-Info` also never panics.
+    #[test]
+    fn clock_rollback_and_expired_generate_headers_return_transient_without_panic() {
+        use std::collections::HashMap;
+        use std::time::SystemTime;
+
+        let rolled_back = plume_core::auth::anisette_data::AnisetteData {
+            base_headers: HashMap::new(),
+            generated_at: SystemTime::now() + Duration::from_secs(300),
+            config: AnisetteConfiguration::default(),
+        };
+        assert!(rolled_back.needs_refresh(), "backward clock jump must trigger refresh instead of panicking");
+        assert!(!rolled_back.is_valid(), "backward clock jump must mark data invalid instead of panicking");
+        let err = rolled_back.generate_headers(false, true, true).unwrap_err();
+        assert!(matches!(err, plume_core::Error::AnisetteInvalid(_)), "{err:?}");
+        assert!(matches!(classify_session_error(err), SignError::Transient(_)));
+
+        let err2 = rolled_back.to_plist(true, false, false).unwrap_err();
+        assert!(matches!(SignError::from(err2), SignError::Transient(_)));
+
+        // Malformed X-Mme-Client-Info without expected `<...>` segments never panics.
+        let mut malformed_headers = HashMap::new();
+        malformed_headers.insert("X-Mme-Client-Info".into(), "plain-without-angle-brackets".into());
+        let fresh_malformed = plume_core::auth::anisette_data::AnisetteData {
+            base_headers: malformed_headers,
+            generated_at: SystemTime::now(),
+            config: AnisetteConfiguration::default(),
+        };
+        let out = fresh_malformed.generate_headers(false, true, true).unwrap();
+        assert_eq!(out.get("X-Mme-Client-Info").map(String::as_str), Some("plain-without-angle-brackets"));
     }
 }

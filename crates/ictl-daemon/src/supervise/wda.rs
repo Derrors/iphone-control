@@ -274,9 +274,11 @@ impl Daemon {
         let (cache, url, user_dir) =
             (self.cfg.ddi_cache_for(legacy), self.cfg.ddi_url.clone(), self.cfg.ddi_dir.clone());
         let Ok(lease) = self.cfg.maintenance_shared() else { return };
+        let device_hold = g.conn.lease.as_ref().map(crate::lease::Lease::hold);
         let wake = self.wake.clone();
         g.session.starting = Some(tokio::task::spawn_local(then_wake(wake, async move {
             let _lease = lease;
+            let _device_hold = device_hold;
             if let Some((fast_transport, pid, proof)) = existing_adopt
                 && let Ok((runner, client, _)) = WdaRunner::attach(fast_transport, ADOPT_TIMEOUT, None).await
             {

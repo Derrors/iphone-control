@@ -144,7 +144,7 @@ impl RunState {
 
     pub(crate) fn on_startup_at(&self, now: u64, pid: u32, notify_configured: bool) -> Option<AbnormalRestart> {
         let _guard = self.io.lock().unwrap_or_else(|p| p.into_inner());
-        let mut state = load_state(&self.path);
+        let (mut state, save_blocked) = load_state(&self.path);
 
         let previous = if let Some(w) = state.watchdog.take() {
             Some((RestartReason::Watchdog { silent_secs: w.silent_secs }, w.pid))
@@ -193,7 +193,9 @@ impl RunState {
 
         state.running = Some(RunningInstance { pid, started_at: now });
         state.watchdog = None;
-        save_state(&self.path, &state);
+        if !save_blocked {
+            save_state(&self.path, &state);
+        }
         report
     }
 
@@ -202,10 +204,12 @@ impl RunState {
     pub(crate) fn mark_clean_shutdown(&self) {
         let _guard = self.io.lock().unwrap_or_else(|p| p.into_inner());
         self.clean_shutdown.store(true, Ordering::SeqCst);
-        let mut state = load_state(&self.path);
+        let (mut state, save_blocked) = load_state(&self.path);
         state.running = None;
         state.watchdog = None;
-        save_state(&self.path, &state);
+        if !save_blocked {
+            save_state(&self.path, &state);
+        }
     }
 
     /// Persists a watchdog exit marker right before `std::process::exit(1)`. Returns `false` if a clean shutdown has
@@ -219,9 +223,11 @@ impl RunState {
         if self.clean_shutdown.load(Ordering::SeqCst) {
             return false;
         }
-        let mut state = load_state(&self.path);
+        let (mut state, save_blocked) = load_state(&self.path);
         state.watchdog = Some(WatchdogExit { pid, silent_secs, at: now });
-        save_state(&self.path, &state);
+        if !save_blocked {
+            save_state(&self.path, &state);
+        }
         true
     }
 }
@@ -243,18 +249,53 @@ fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
-fn load_state(path: &Path) -> PersistedRunState {
-    let Ok(bytes) = std::fs::read(path) else { return PersistedRunState::default() };
-    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-        tracing::warn!(
-            "{}",
-            ictl_l10n::log_trf!(
-                "run-state.json 解析失败，按空运行状态继续：{e}",
-                "Parsing run-state.json failed, continuing with an empty run state: {e}"
-            )
-        );
-        PersistedRunState::default()
-    })
+/// Loads `run-state.json`, returning `(state, save_blocked)`.
+/// - `NotFound` returns `(default, false)`.
+/// - Non-`NotFound` I/O errors log a warning and block write-back so unreadable files are never clobbered.
+/// - Parse errors back up the corrupt file to `run-state.json.corrupt` before continuing with an empty state (blocking
+///   write-back if the backup itself fails).
+fn load_state(path: &Path) -> (PersistedRunState, bool) {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (PersistedRunState::default(), false),
+        Err(e) => {
+            tracing::warn!(
+                "{}",
+                ictl_l10n::log_trf!(
+                    "读取 run-state.json 失败（{}），跳过写回以免覆盖原文件：{e}",
+                    "Reading run-state.json failed ({}), skipping write-back to avoid overwriting: {e}",
+                    path.display()
+                )
+            );
+            return (PersistedRunState::default(), true);
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(s) => (s, false),
+        Err(e) => match crate::core::backup_corrupt_file(path) {
+            Ok(backup) => {
+                tracing::warn!(
+                    "{}",
+                    ictl_l10n::log_trf!(
+                        "run-state.json 解析失败（已备份到 {}），按空运行状态继续：{e}",
+                        "Parsing run-state.json failed (backed up to {}), continuing with an empty run state: {e}",
+                        backup.display()
+                    )
+                );
+                (PersistedRunState::default(), false)
+            }
+            Err(be) => {
+                tracing::warn!(
+                    "{}",
+                    ictl_l10n::log_trf!(
+                        "run-state.json 解析失败且备份失败（{be}），跳过写回以免覆盖原文件：{e}",
+                        "Parsing run-state.json failed and backing it up failed ({be}), skipping write-back: {e}"
+                    )
+                );
+                (PersistedRunState::default(), true)
+            }
+        },
+    }
 }
 
 fn save_state(path: &Path, state: &PersistedRunState) {
@@ -471,9 +512,37 @@ mod tests {
         assert!(!rs.mark_watchdog_exit_at(7001, 600, 500_600), "clean shutdown blocks late watchdog mark");
         assert!(RunState::new(file.clone()).on_startup_at(500_610, 7002, true).is_none());
 
-        // Corrupt JSON on disk never crashes or falsely alerts on startup.
+        // Corrupt JSON on disk never crashes or falsely alerts on startup, and is preserved in `.corrupt`.
         std::fs::write(&file, b"{corrupt json").unwrap();
-        assert!(RunState::new(file).on_startup_at(500_620, 7003, true).is_none());
+        assert!(RunState::new(file.clone()).on_startup_at(500_620, 7003, true).is_none());
+        let backup = dir.join("run-state.json.corrupt");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"{corrupt json");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// B1-8(1): unreadable `run-state.json` skips write-back instead of silently overwriting the file.
+    #[test]
+    fn run_state_skips_overwrite_when_file_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, file) = temp_path("unreadable-run-state");
+        std::fs::create_dir_all(&file).unwrap();
+        // Directory triggers EISDIR even under root; neither startup nor clean shutdown may replace it.
+        let rs = RunState::new(file.clone());
+        assert!(rs.on_startup_at(600_000, 8001, true).is_none());
+        rs.mark_clean_shutdown();
+        assert!(file.is_dir(), "unreadable run-state path must not be overwritten");
+        std::fs::remove_dir_all(&file).unwrap();
+
+        if unsafe { libc::geteuid() } != 0 {
+            let original = br#"{"running":{"pid":999,"started_at":123}}"#;
+            std::fs::write(&file, original).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let rs = RunState::new(file.clone());
+            assert!(rs.on_startup_at(600_010, 8002, true).is_none());
+            rs.mark_clean_shutdown();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), original, "unreadable run-state.json must stay intact");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

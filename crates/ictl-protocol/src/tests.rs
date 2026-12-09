@@ -655,3 +655,28 @@ fn constant_time_eq_handles_equal_empty_and_mismatched_inputs() {
     assert!(!constant_time_eq("abc123", "abc12"));
     assert!(!constant_time_eq("", "a"));
 }
+
+/// B1-6: `open_stream` must time out instead of hanging forever if a daemon accepts the socket but never replies.
+#[tokio::test]
+async fn open_stream_times_out_when_daemon_never_sends_first_line() {
+    let dir = std::env::temp_dir().join(format!("ictl-proto-open-stream-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("silent.sock");
+    let _ = std::fs::remove_file(&sock);
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let server = tokio::spawn(async move {
+        let (_conn, _) = listener.accept().await.unwrap();
+        // Hold the accepted connection open silently without sending any reply line.
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    });
+
+    let req = Request::TaskEvents { id: "missing".into() };
+    let err = crate::client::open_stream_with_timeout(&sock, &req, std::time::Duration::from_millis(60))
+        .await
+        .err()
+        .expect("silent daemon must trigger timeout");
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err:?}");
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

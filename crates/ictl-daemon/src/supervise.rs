@@ -942,4 +942,112 @@ mod upkeep_tests {
 
         crate::core::tests::cleanup_test_daemon(&d, dir);
     }
+
+    /// B1-5(1): background WDA `starting` task holds a `lease::Hold` so dropping the main device lease does not let
+    /// another instance claim the device before the background task actually drops.
+    #[tokio::test]
+    async fn wda_spawn_start_holds_device_lease_until_task_drops() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                const UDID: &str = "00008130-00HOLD0000000001";
+                let (d, dir) = crate::core::tests::test_daemon("wda-start-hold");
+                let ep = ictl_device::Endpoint {
+                    udid: UDID.into(),
+                    device_id: 1,
+                    link: ictl_device::Link::Usb,
+                    network_address: None,
+                };
+                let device = ictl_device::Device::from_endpoint(&ep);
+                let crate::lease::Claim::Got(lease) =
+                    crate::lease::try_claim(&d.cfg.devices_dir(), UDID, crate::lease::Holder::instance("default"))
+                        .unwrap()
+                else {
+                    panic!("expected initial lease");
+                };
+                {
+                    let mut g = d.inner.lock().await;
+                    g.conn.device = Some(device.clone());
+                    g.conn.lease = Some(lease);
+                    d.spawn_start(&mut g, device, "com.example.wda".into());
+                    assert!(g.session.starting.is_some());
+                    // Drop the main lease while the spawned `starting` task has not dropped yet.
+                    g.conn.lease = None;
+                }
+                assert!(
+                    matches!(
+                        crate::lease::try_claim(&d.cfg.devices_dir(), UDID, crate::lease::Holder::instance("other"),)
+                            .unwrap(),
+                        crate::lease::Claim::Held(_)
+                    ),
+                    "starting task must keep the device lease held until it finishes or drops"
+                );
+                let handle = d.inner.lock().await.session.starting.take().unwrap();
+                handle.abort();
+                let _ = handle.await;
+                assert!(
+                    matches!(
+                        crate::lease::try_claim(&d.cfg.devices_dir(), UDID, crate::lease::Holder::instance("other"),)
+                            .unwrap(),
+                        crate::lease::Claim::Got(_)
+                    ),
+                    "lease must be released once starting task drops"
+                );
+                crate::core::tests::cleanup_test_daemon(&d, dir);
+            })
+            .await;
+    }
+
+    /// B1-5(1): background native `preparing` task holds a `lease::Hold` until the task drops.
+    #[tokio::test]
+    async fn native_preparing_holds_device_lease_until_task_drops() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                const UDID: &str = "00008130-00HOLD0000000002";
+                let (d, dir) = crate::core::tests::test_daemon("native-prep-hold");
+                let ep = ictl_device::Endpoint {
+                    udid: UDID.into(),
+                    device_id: 2,
+                    link: ictl_device::Link::Usb,
+                    network_address: None,
+                };
+                let device = ictl_device::Device::from_endpoint(&ep);
+                let crate::lease::Claim::Got(lease) =
+                    crate::lease::try_claim(&d.cfg.devices_dir(), UDID, crate::lease::Holder::instance("default"))
+                        .unwrap()
+                else {
+                    panic!("expected initial lease");
+                };
+                {
+                    let mut g = d.inner.lock().await;
+                    g.conn.device = Some(device.clone());
+                    g.conn.lease = Some(lease);
+                    d.native_online(&mut g, device).await;
+                    assert!(g.session.preparing.is_some());
+                    g.conn.lease = None;
+                }
+                assert!(
+                    matches!(
+                        crate::lease::try_claim(&d.cfg.devices_dir(), UDID, crate::lease::Holder::instance("other"),)
+                            .unwrap(),
+                        crate::lease::Claim::Held(_)
+                    ),
+                    "preparing task must keep the device lease held until it finishes or drops"
+                );
+                let handle = d.inner.lock().await.session.preparing.take().unwrap();
+                handle.abort();
+                let _ = handle.await;
+                assert!(
+                    matches!(
+                        crate::lease::try_claim(&d.cfg.devices_dir(), UDID, crate::lease::Holder::instance("other"),)
+                            .unwrap(),
+                        crate::lease::Claim::Got(_)
+                    ),
+                    "lease must be released once preparing task drops"
+                );
+                crate::core::tests::cleanup_test_daemon(&d, dir);
+            })
+            .await;
+    }
 }

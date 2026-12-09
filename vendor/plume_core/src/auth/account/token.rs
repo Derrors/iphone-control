@@ -20,7 +20,7 @@ impl Account {
         let dsid = spd.get("adsid").unwrap().as_string().unwrap();
         let auth_token = spd.get("GsIdmsToken").unwrap().as_string().unwrap();
 
-        let valid_anisette = self.get_anisette().await;
+        let valid_anisette = self.get_anisette().await?;
 
         let sk = spd.get("sk").unwrap().as_data().unwrap();
         let c = spd.get("c").unwrap().as_data().unwrap();
@@ -30,23 +30,24 @@ impl Account {
         let mut gsa_headers = HeaderMap::new();
         gsa_headers.insert(
             "Content-Type",
-            HeaderValue::from_str("text/x-xml-plist").unwrap(),
+            HeaderValue::from_static("text/x-xml-plist"),
         );
-        gsa_headers.insert("Accept", HeaderValue::from_str("*/*").unwrap());
+        gsa_headers.insert("Accept", HeaderValue::from_static("*/*"));
         gsa_headers.insert(
             "User-Agent",
-            HeaderValue::from_str("akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0").unwrap(),
+            HeaderValue::from_static("akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0"),
         );
         gsa_headers.insert(
             "X-MMe-Client-Info",
-            HeaderValue::from_str(&valid_anisette.get_header("x-mme-client-info")?).unwrap(),
+            HeaderValue::from_str(&valid_anisette.get_header("x-mme-client-info")?)
+                .map_err(|e| Error::AnisetteInvalid(e.to_string()))?,
         );
 
         let header = RequestHeader {
             version: "1.0.1".to_string(),
         };
         let body = AuthTokenRequestBody {
-            cpd: valid_anisette.to_plist(true, false, false),
+            cpd: valid_anisette.to_plist(true, false, false)?,
             app: vec![app_name.to_string()],
             c: plist::Value::Data(c.to_vec()),
             operation: "apptokens".to_owned(),

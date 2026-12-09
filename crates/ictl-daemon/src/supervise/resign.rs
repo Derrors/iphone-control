@@ -313,7 +313,7 @@ impl Daemon {
         expect: Option<&str>,
         endpoint: Option<&str>,
         req: &crate::protocol::Request,
-        admission: &crate::tasks::Admission,
+        admission: &ictl_tasks::Admission,
         queued_at: &mut Instant,
         gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> crate::protocol::Response {
@@ -331,7 +331,7 @@ impl Daemon {
         endpoint: Option<&str>,
         mut gate: Option<(
             &crate::protocol::Request,
-            &crate::tasks::Admission,
+            &ictl_tasks::Admission,
             &mut Instant,
             &mut Option<tokio::sync::oneshot::Receiver<()>>,
         )>,

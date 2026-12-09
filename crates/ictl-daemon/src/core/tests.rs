@@ -56,8 +56,8 @@ fn raw_scroll_collect_validates_scope_and_bounds() {
     };
     let req = Request::ScrollCollect(scan.clone());
     assert!(check_request(&req).is_ok());
-    assert_eq!(crate::tasks::scope_check(&req), Some(crate::tasks::Check::Foreground));
-    assert!(!crate::tasks::observes(&req), "this cannot clear a takeover's observation requirement");
+    assert_eq!(ictl_tasks::scope_check(&req), Some(ictl_tasks::Check::Foreground));
+    assert!(!ictl_tasks::observes(&req), "this cannot clear a takeover's observation requirement");
     let mut wire = serde_json::to_value(&req).unwrap();
     assert_eq!(serde_json::from_value::<Request>(wire.clone()).unwrap(), req);
     // a key this daemon doesn't know (a newer client's) is ignored, as for every other request
@@ -776,9 +776,9 @@ async fn background_list_elements_yields_immediately_to_foreground_query() {
 async fn waiting_for_a_paused_task_doesnt_hold_off_the_checks() {
     use std::sync::atomic::Ordering::SeqCst;
     let (d, dir) = test_daemon("waiting-paused");
-    let t = d.tasks.open("x", "test", Some("phone"), Vec::new(), None).unwrap();
+    let (t, _) = d.tasks.open("x", "test", Some("phone"), Vec::new(), None).unwrap();
     let tap = Request::Tap { x: 1.0, y: 1.0, count: 1 };
-    let admission = crate::tasks::Admission::Actor(t.clone());
+    let admission = ictl_tasks::Admission::Actor(t.clone());
     let (mut queued, mut gone) = (Instant::now(), None);
     {
         let held = d.inner.lock().await;
@@ -810,10 +810,10 @@ async fn waiting_for_a_paused_task_doesnt_hold_off_the_checks() {
 #[tokio::test]
 async fn a_scoped_action_is_checked_again_with_the_lock_held() {
     let (d, dir) = test_daemon("scope-recheck");
-    let scoped = d.tasks.open("x", "test", Some("phone"), vec!["com.apple.Preferences".into()], None).unwrap();
+    let (scoped, _) = d.tasks.open("x", "test", Some("phone"), vec!["com.apple.Preferences".into()], None).unwrap();
     let tap = Request::Tap { x: 1.0, y: 1.0, count: 1 };
     let mut g = d.inner.lock().await;
-    let actor = crate::tasks::Admission::Actor(scoped.clone());
+    let actor = ictl_tasks::Admission::Actor(scoped.clone());
     let r = d.scope_recheck(&mut g, &tap, &actor, false).await;
     assert!(
         matches!(&r, Err(Response::Error { message, .. }) if message.contains("看不出前台") || message.contains("Can't tell")),
@@ -823,10 +823,10 @@ async fn a_scoped_action_is_checked_again_with_the_lock_held() {
     assert!(d.scope_recheck(&mut g, &home, &actor, false).await.is_ok(), "the way back is never held");
     let eval = Request::WebEval { target: String::new(), expression: "1".into(), timeout_ms: 1000 };
     assert!(d.scope_recheck(&mut g, &eval, &actor, false).await.is_ok(), "the page's app is checked in the Web lane");
-    assert!(d.scope_recheck(&mut g, &tap, &crate::tasks::Admission::Free, false).await.is_ok());
-    scoped.end(crate::tasks::End::Cancelled, "");
-    let open = d.tasks.open("y", "test", Some("phone"), Vec::new(), None).unwrap();
-    let r = d.scope_recheck(&mut g, &tap, &crate::tasks::Admission::Actor(open), false).await;
+    assert!(d.scope_recheck(&mut g, &tap, &ictl_tasks::Admission::Free, false).await.is_ok());
+    scoped.end(ictl_tasks::End::Cancelled, "");
+    let (open, _) = d.tasks.open("y", "test", Some("phone"), Vec::new(), None).unwrap();
+    let r = d.scope_recheck(&mut g, &tap, &ictl_tasks::Admission::Actor(open), false).await;
     assert!(r.is_ok(), "no scope: nothing to look up");
     drop(g);
     cleanup_test_daemon(&d, dir);
@@ -836,8 +836,8 @@ async fn a_scoped_action_is_checked_again_with_the_lock_held() {
 /// named; an unknown one only when the user just allowed acting on an unknown screen (it never joins the scope)
 #[test]
 fn the_app_in_front_is_judged_again_without_asking() {
-    let ts = crate::tasks::Tasks::load(None);
-    let t = ts.open("x", "test", Some("phone"), vec!["com.apple.Preferences".into()], None).unwrap();
+    let ts = ictl_tasks::Tasks::load(None);
+    let (t, _) = ts.open("x", "test", Some("phone"), vec!["com.apple.Preferences".into()], None).unwrap();
     let refused = |r: Result<(), Response>| match r {
         Err(Response::Error { message, .. }) => message,
         other => panic!("{other:?}"),
@@ -1794,8 +1794,8 @@ async fn queued_install_and_uninstall_respect_task_pause_takeover_and_stop() {
                         *d.test_uninstall_resolve.lock().unwrap() =
                             Some(UninstallResolveHook { entered, release, bundle_id: "com.example.demo".into() });
                     }
-                    let task = d.tasks.open("安装卸载测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
-                    let token = crate::tasks::Tasks::token_of(&task).to_owned();
+                    let (task, token) =
+                        d.tasks.open("安装卸载测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
                     // Hold the device lock so the incoming install/uninstall queues right behind it.
                     let held = d.inner.lock().await;
                     let req = if kind == "install" {
@@ -1810,7 +1810,7 @@ async fn queued_install_and_uninstall_respect_task_pause_takeover_and_stop() {
                     });
                     // In-task `UninstallApp` always asks for human confirmation before proceeding to the device lock.
                     if kind == "uninstall" {
-                        answer_pending_confirm(&d, &task.id, true).await;
+                        answer_pending_confirm(&d, task.id(), true).await;
                     }
                     // Let the request pass initial `tasks.admit` and block on `self.inner`.
                     tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1879,8 +1879,8 @@ async fn uninstall_rechecks_task_state_after_async_app_resolution() {
                     release: release.clone(),
                     bundle_id: "com.example.demo".into(),
                 });
-                let task = d.tasks.open("卸载解析竞态测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
-                let token = crate::tasks::Tasks::token_of(&task).to_owned();
+                let (task, token) =
+                    d.tasks.open("卸载解析竞态测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
                 let d2 = d.clone();
                 let req_task = tokio::task::spawn_local(async move {
                     let ctx = CallCtx { task: Some(token), ..Default::default() };
@@ -1888,7 +1888,7 @@ async fn uninstall_rechecks_task_state_after_async_app_resolution() {
                 });
 
                 // Approve the mandatory in-task uninstall confirmation so execution proceeds into async app resolution.
-                answer_pending_confirm(&d, &task.id, true).await;
+                answer_pending_confirm(&d, task.id(), true).await;
                 // Wait until `uninstall_target_of` has started its async resolution.
                 tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.expect("entered resolve hook");
                 if action != "allow" {
@@ -1959,8 +1959,8 @@ async fn client_cancel_during_uninstall_resolution_returns_not_sent_without_subm
                     bundle_id: "com.example.demo".into(),
                 });
                 let (task_opt, token) = if with_task {
-                    let task = d.tasks.open("取消卸载测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
-                    let tok = crate::tasks::Tasks::token_of(&task).to_owned();
+                    let (task, tok) =
+                        d.tasks.open("取消卸载测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
                     (Some(task), Some(tok))
                 } else {
                     (None, None)
@@ -1973,7 +1973,7 @@ async fn client_cancel_during_uninstall_resolution_returns_not_sent_without_subm
                 });
 
                 if let Some(task) = &task_opt {
-                    answer_pending_confirm(&d, &task.id, true).await;
+                    answer_pending_confirm(&d, task.id(), true).await;
                 }
                 tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.expect("entered resolve hook");
                 // Caller cancels while the task remains running and admitted.
@@ -1995,8 +1995,8 @@ async fn client_cancel_during_uninstall_resolution_returns_not_sent_without_subm
 
             // Shared preflight check used by UninstallApp, Web, and Resign returns Refused(NotSent) on first read.
             let (d, dir, _ops, _ipa) = simulated_phone_daemon("p1-preflight-cancel");
-            let task = d.tasks.open("通用取消测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
-            let admission = crate::tasks::Admission::Actor(task);
+            let (task, _) = d.tasks.open("通用取消测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
+            let admission = ictl_tasks::Admission::Actor(task);
             let req = Request::WebTargets;
             let (gone_tx, gone_rx) = tokio::sync::oneshot::channel();
             gone_tx.send(()).unwrap();
@@ -2166,8 +2166,8 @@ async fn uninstall_app_requires_confirmation_in_any_task_while_non_task_and_unsc
             {
                 let (d, dir, ops, _ipa) = simulated_phone_daemon("q2-unscoped-uninstall");
                 install_hook(&d);
-                let task = d.tasks.open("无范围卸载测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
-                let token = crate::tasks::Tasks::token_of(&task).to_owned();
+                let (task, token) =
+                    d.tasks.open("无范围卸载测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
 
                 // 1a. Rejected by human -> NotSent / Preflight, device untouched.
                 let d2 = d.clone();
@@ -2176,14 +2176,14 @@ async fn uninstall_app_requires_confirmation_in_any_task_while_non_task_and_unsc
                     let ctx = CallCtx { task: Some(tok2), ..Default::default() };
                     d2.handle(Request::UninstallApp { app: "Demo".into() }, Instant::now(), ctx).await
                 });
-                answer_pending_confirm(&d, &task.id, false).await;
+                answer_pending_confirm(&d, task.id(), false).await;
                 let resp = tokio::time::timeout(Duration::from_secs(2), req_task).await.unwrap().unwrap();
                 let probe_req = Request::UninstallApp { app: "Demo".into() };
                 assert!(matches!(resp, Response::Error { .. }), "rejected uninstall must error: {resp:?}");
                 assert_eq!(resp.delivery(&probe_req), Delivery::NotSent);
                 assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight));
                 assert!(ops.lock().unwrap().is_empty(), "rejected uninstall must not touch device");
-                assert_eq!(task_state_of(&d, &task.id), "running");
+                assert_eq!(task_state_of(&d, task.id()), "running");
 
                 // 1b. Approved by human -> proceeds to uninstall.
                 let d2 = d.clone();
@@ -2191,7 +2191,7 @@ async fn uninstall_app_requires_confirmation_in_any_task_while_non_task_and_unsc
                     let ctx = CallCtx { task: Some(token), ..Default::default() };
                     d2.handle(Request::UninstallApp { app: "Demo".into() }, Instant::now(), ctx).await
                 });
-                answer_pending_confirm(&d, &task.id, true).await;
+                answer_pending_confirm(&d, task.id(), true).await;
                 let resp = tokio::time::timeout(Duration::from_secs(2), req_task).await.unwrap().unwrap();
                 assert!(matches!(resp, Response::Text { .. }), "approved uninstall must succeed: {resp:?}");
                 assert_eq!(*ops.lock().unwrap(), vec!["uninstall:com.example.demo"]);
@@ -2202,17 +2202,16 @@ async fn uninstall_app_requires_confirmation_in_any_task_while_non_task_and_unsc
             {
                 let (d, dir, ops, _ipa) = simulated_phone_daemon("q2-scoped-uninstall");
                 install_hook(&d);
-                let task = d
+                let (task, token) = d
                     .tasks
                     .open("范围任务卸载测试", "test", Some("SIM-PHONE"), vec!["com.example.demo".into()], None)
                     .unwrap();
-                let token = crate::tasks::Tasks::token_of(&task).to_owned();
                 let d2 = d.clone();
                 let req_task = tokio::task::spawn_local(async move {
                     let ctx = CallCtx { task: Some(token), ..Default::default() };
                     d2.handle(Request::UninstallApp { app: "com.example.demo".into() }, Instant::now(), ctx).await
                 });
-                answer_pending_confirm(&d, &task.id, true).await;
+                answer_pending_confirm(&d, task.id(), true).await;
                 let resp = tokio::time::timeout(Duration::from_secs(2), req_task).await.unwrap().unwrap();
                 assert!(matches!(resp, Response::Text { .. }), "scoped approved uninstall must succeed: {resp:?}");
                 assert_eq!(*ops.lock().unwrap(), vec!["uninstall:com.example.demo"]);
@@ -2237,8 +2236,9 @@ async fn uninstall_app_requires_confirmation_in_any_task_while_non_task_and_unsc
             // 4. Negative (InstallApp): unscoped task does NOT prompt; scoped task STILL prompts.
             {
                 let (d, dir, ops, ipa) = simulated_phone_daemon("q2-unscoped-install");
-                let task = d.tasks.open("无范围安装测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
-                let token = crate::tasks::Tasks::token_of(&task).to_owned();
+                let (task, token) =
+                    d.tasks.open("无范围安装测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
+                let _ = task;
                 let resp = tokio::time::timeout(
                     Duration::from_secs(2),
                     d.handle(
@@ -2254,17 +2254,16 @@ async fn uninstall_app_requires_confirmation_in_any_task_while_non_task_and_unsc
                 cleanup_test_daemon(&d, dir);
 
                 let (d, dir, ops, ipa) = simulated_phone_daemon("q2-scoped-install");
-                let task = d
+                let (task, token) = d
                     .tasks
                     .open("范围安装测试", "test", Some("SIM-PHONE"), vec!["com.apple.Preferences".into()], None)
                     .unwrap();
-                let token = crate::tasks::Tasks::token_of(&task).to_owned();
                 let d2 = d.clone();
                 let req_task = tokio::task::spawn_local(async move {
                     let ctx = CallCtx { task: Some(token), ..Default::default() };
                     d2.handle(Request::InstallApp { path: ipa }, Instant::now(), ctx).await
                 });
-                answer_pending_confirm(&d, &task.id, false).await;
+                answer_pending_confirm(&d, task.id(), false).await;
                 let resp = tokio::time::timeout(Duration::from_secs(2), req_task).await.unwrap().unwrap();
                 assert!(matches!(resp, Response::Error { .. }), "rejected scoped install must error: {resp:?}");
                 assert!(ops.lock().unwrap().is_empty(), "rejected scoped install must not touch device");
@@ -2395,10 +2394,9 @@ async fn web_eval_releases_admission_pass_while_waiting_for_scope_approval_and_t
                 g.conn.info = Some(DeviceInfo { udid: UDID.into(), name: "TestPhone".into(), ..Default::default() });
                 g.conn.state = DeviceState::Ready;
             }
-            let task =
+            let (task, token) =
                 d.tasks.open("web scope check", "test", Some(UDID), vec!["com.example.allowed".into()], None).unwrap();
-            let token = crate::tasks::Tasks::token_of(&task).to_owned();
-            let task_id = task.id.clone();
+            let task_id = task.id().to_owned();
             let mut sub = task.subscribe().await;
 
             // First call asks for out-of-scope app approval; second call (after approval) succeeds.

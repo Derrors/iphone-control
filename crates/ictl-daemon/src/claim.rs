@@ -319,7 +319,7 @@ impl Daemon {
                 }
             }
         } else if let Some(task) = self.tasks.active() {
-            Ownership::Fixed(task.udid.clone())
+            Ownership::Fixed(task.udid().to_owned())
         } else {
             Ownership::Automatic
         };

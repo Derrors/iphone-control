@@ -6,7 +6,7 @@
 //! `iphone-control task approve`, or calls the page's API, from its own shell.
 
 /// The process that started `pid`; `None` when it is gone or can't be read
-pub fn parent(pid: u32) -> Option<u32> {
+pub(crate) fn parent(pid: u32) -> Option<u32> {
     parent_of(pid).filter(|&p| p != pid)
 }
 
@@ -32,7 +32,7 @@ fn parent_of(_pid: u32) -> Option<u32> {
 }
 
 /// Whether `pid` is `ancestor` or was started by it, directly or further down
-pub fn descends_from(pid: u32, ancestor: u32) -> bool {
+pub(crate) fn descends_from(pid: u32, ancestor: u32) -> bool {
     if ancestor <= 1 {
         return false;
     }

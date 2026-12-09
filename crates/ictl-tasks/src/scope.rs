@@ -3,7 +3,7 @@
 
 use tokio::sync::oneshot;
 
-use crate::protocol::{Request, Response, TouchPhase};
+use ictl_protocol::{Request, Response, TouchPhase};
 
 use super::{Asked, Task, cancelled, ended_message, refuse};
 

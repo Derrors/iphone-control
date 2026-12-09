@@ -4,7 +4,7 @@
 //! - usbmuxd 用系统的（macOS 自带，Linux 是 usbmuxd 包，插上手机时由 udev 拉起）
 //! - 控制接口：Unix socket，每行一个 JSON（[`protocol`]），MCP 和 CLI 都通过它访问设备
 //! - 并发模型见 [`core`]
-//! - AI 任务（谁能在任务进行中操作手机）见 [`tasks`]
+//! - AI 任务（谁能在任务进行中操作手机）见 [`ictl_tasks`]
 
 mod admission;
 mod adopt;
@@ -23,13 +23,11 @@ pub mod lease;
 pub mod machine;
 mod mjpeg;
 pub mod notify;
-pub mod procs;
 mod registry;
 mod screen;
 mod setup;
 mod supervise;
 mod switch;
-pub mod tasks;
 mod tools;
 mod watch;
 mod watchdog;
@@ -360,7 +358,7 @@ async fn serve_conn_with_timeouts(
     idle_timeout: std::time::Duration,
     write_timeout: std::time::Duration,
 ) {
-    // the process on the other end: a task's agent may not control its task (`tasks::Tasks::handle`)
+    // the process on the other end: a task's agent may not control its task (`ictl_tasks::Tasks::handle`)
     let peer = stream.peer_cred().ok().and_then(|c| c.pid()).and_then(|p| u32::try_from(p).ok());
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
@@ -614,15 +612,19 @@ async fn task_stream_with_timeout(
         .into()),
         protocol::Request::TaskOpen { title, owner, apps } => match daemon.resolve_scope(&apps).await {
             Err(m) => Err(m),
-            Ok(apps) => daemon.tasks.open(&title, &owner, daemon.controlled_udid().as_deref(), apps, peer).map(|t| {
-                daemon.log.log(&ictl_l10n::log_trf!(
-                    "开始任务 {}（{owner}）：{title}",
-                    "Task {} started ({owner}): {title}",
-                    t.id
-                ));
-                let opened = protocol::TaskOpened { id: t.id.clone(), token: tasks::Tasks::token_of(&t).to_owned() };
-                (t, Some(opened))
-            }),
+            Ok(apps) => daemon
+                .tasks
+                .open(&title, &owner, daemon.controlled_udid().as_deref(), apps, peer)
+                .map(|(t, token)| {
+                    daemon.log.log(&ictl_l10n::log_trf!(
+                        "开始任务 {}（{owner}）：{title}",
+                        "Task {} started ({owner}): {title}",
+                        t.id()
+                    ));
+                    let opened = protocol::TaskOpened { id: t.id().to_owned(), token };
+                    (t, Some(opened))
+                })
+                .map_err(crate::error::Error::from),
         },
         protocol::Request::TaskEvents { id } => daemon
             .tasks
@@ -731,7 +733,7 @@ async fn task_stream_with_timeout(
         daemon.log.log(&ictl_l10n::log_trf!(
             "任务 {} 的发起方断开，任务中断",
             "The opener of task {} went away; the task was interrupted",
-            task.id
+            task.id()
         ));
     }
 }
@@ -907,10 +909,10 @@ mod tests {
         local
             .run_until(async {
                 let (d, dir) = core::tests::test_daemon("lagged");
-                let t = d.tasks.open("x", "test", Some("phone"), Vec::new(), None).unwrap();
+                let (t, _) = d.tasks.open("x", "test", Some("phone"), Vec::new(), None).unwrap();
                 let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
                 let (r, w) = ours.into_split();
-                let (daemon, id) = (d.clone(), t.id.clone());
+                let (daemon, id) = (d.clone(), t.id().to_owned());
                 let follow = tokio::task::spawn_local(async move {
                     let (_tx, rx) = tokio::sync::watch::channel(false);
                     task_stream(&daemon, BufReader::new(r), w, protocol::Request::TaskEvents { id }, None, rx).await
@@ -921,7 +923,7 @@ mod tests {
                     t.control_as_user("pause").unwrap();
                     t.control_as_user("resume").unwrap();
                 }
-                t.end(tasks::End::Cancelled, "stopped");
+                t.end(ictl_tasks::End::Cancelled, "stopped");
                 let mut lines = tokio::io::BufReader::new(theirs).lines();
                 let mut got = Vec::new();
                 while let Ok(Ok(Some(l))) =
@@ -950,11 +952,11 @@ mod tests {
         local
             .run_until(async {
                 let (d, dir) = core::tests::test_daemon("lagged-capped");
-                let t = d.tasks.open("x", "test", Some("phone"), Vec::new(), None).unwrap();
+                let (t, _) = d.tasks.open("x", "test", Some("phone"), Vec::new(), None).unwrap();
                 t.set_log_limits(20, 16 * 1024 * 1024);
                 let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
                 let (r, w) = ours.into_split();
-                let (daemon, id) = (d.clone(), t.id.clone());
+                let (daemon, id) = (d.clone(), t.id().to_owned());
                 let follow = tokio::task::spawn_local(async move {
                     let (_tx, rx) = tokio::sync::watch::channel(false);
                     task_stream(&daemon, BufReader::new(r), w, protocol::Request::TaskEvents { id }, None, rx).await
@@ -982,7 +984,7 @@ mod tests {
                     t.control_as_user("pause").unwrap();
                     t.control_as_user("resume").unwrap();
                 }
-                t.end(tasks::End::Cancelled, "stopped");
+                t.end(ictl_tasks::End::Cancelled, "stopped");
                 while let Ok(Ok(Some(l))) =
                     tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line()).await
                 {
@@ -1001,8 +1003,8 @@ mod tests {
                 assert_eq!(sub.events.len(), 21, "20 events up to cap + mandatory done");
                 assert_eq!(sub.events.last().unwrap().1.event, "done");
                 // Restart recovery reads the capped file and sees `cancelled`, not `interrupted`.
-                let reloaded = tasks::Tasks::load(Some(dir.join("tasks")));
-                let info = reloaded.infos().into_iter().find(|i| i.id == t.id).unwrap();
+                let reloaded = ictl_tasks::Tasks::load(Some(dir.join("tasks")));
+                let info = reloaded.infos().into_iter().find(|i| i.id == t.id()).unwrap();
                 assert_eq!(info.state, "cancelled");
                 reloaded.shutdown();
                 drop(reloaded);
@@ -1297,7 +1299,7 @@ mod tests {
                     assert!(Instant::now() < open_deadline, "TaskOpen never registered active task");
                     tokio::task::yield_now().await;
                 };
-                let token = tasks::Tasks::token_of(&task).to_owned();
+                let token = ictl_tasks::Tasks::token_of(&task).to_owned();
                 let big = "x".repeat(4000);
                 for _ in 0..200 {
                     let _resp = d
@@ -1396,7 +1398,7 @@ mod tests {
                     assert!(Instant::now() < open_deadline, "TaskOpen never registered active task");
                     tokio::task::yield_now().await;
                 };
-                let token = tasks::Tasks::token_of(&task).to_owned();
+                let token = ictl_tasks::Tasks::token_of(&task).to_owned();
                 let big = "y".repeat(4000);
                 for _ in 0..200 {
                     let _resp = d

@@ -42,7 +42,7 @@ impl Daemon {
             .with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
         if ctx.task.is_some()
-            && (req.is_device_action() || crate::tasks::observes(&req) || matches!(req, Request::Resign { .. }))
+            && (req.is_device_action() || ictl_tasks::observes(&req) || matches!(req, Request::Resign { .. }))
             && ctx.expect_endpoint.is_none()
         {
             ctx.expect_endpoint = Some(self.endpoint_id());
@@ -50,7 +50,7 @@ impl Daemon {
         if let Some(r) = self.tasks.handle(&req, ctx.task.as_deref(), ctx.peer, &mut ctx.gone).await {
             return r;
         }
-        // while a task runs, only it acts on the phone (or the user, after taking over): see `crate::tasks`
+        // while a task runs, only it acts on the phone (or the user, after taking over): see `ictl_tasks`
         let (admission, waited) =
             match self.tasks.admit(&req, ctx.task.as_deref(), &mut ctx.expect_udid, &mut ctx.gone).await {
                 Ok(a) => a,
@@ -63,7 +63,7 @@ impl Daemon {
         // (`Check::Always`, e.g. `UninstallApp`) always ask for human confirmation even in unscoped tasks
         // (docs/task-control.md §5.5)
         let mut gated = Gated::default();
-        if let crate::tasks::Admission::Actor(t) = &admission {
+        if let ictl_tasks::Admission::Actor(t) = &admission {
             match self.scope_gate(t, &req, ctx.task_step, ctx.expect_endpoint.as_deref(), &mut ctx.gone).await {
                 Ok(g) => gated = g,
                 Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
@@ -73,7 +73,7 @@ impl Daemon {
         let queued_at = if waited || gated.asked { Instant::now() } else { queued_at };
         // an action of the task that no announced step covers is a step of its own
         let auto = match &admission {
-            crate::tasks::Admission::Actor(t) if ctx.task_step.is_none() && req.is_device_action() => {
+            ictl_tasks::Admission::Actor(t) if ctx.task_step.is_none() && req.is_device_action() => {
                 Some((t.clone(), self.tasks.auto_step(t, &req)))
             }
             _ => None,
@@ -109,7 +109,7 @@ impl Daemon {
     pub(crate) fn preflight_task_check(
         &self,
         req: &Request,
-        admission: &crate::tasks::Admission,
+        admission: &ictl_tasks::Admission,
         gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> TaskCheck {
         if gone.as_mut().is_some_and(|rx| rx.try_recv().is_ok()) {
@@ -117,20 +117,20 @@ impl Daemon {
             return TaskCheck::Refused(cancelled().with_failure(Delivery::NotSent, FailureStage::Preflight));
         }
         match self.tasks.still(admission, req) {
-            crate::tasks::Still::Admitted => TaskCheck::Admitted,
-            crate::tasks::Still::Refused(r) => {
+            ictl_tasks::Still::Admitted => TaskCheck::Admitted,
+            ictl_tasks::Still::Refused(r) => {
                 TaskCheck::Refused(r.with_failure(Delivery::NotSent, FailureStage::Preflight))
             }
             // answered to the client: the user's messages are taken now (else re-check on next iteration)
-            crate::tasks::Still::Said(t) => match t.said_refusal(gone) {
+            ictl_tasks::Still::Said(t) => match t.said_refusal(gone) {
                 Some(r) => TaskCheck::Refused(r.with_failure(Delivery::NotSent, FailureStage::Preflight)),
                 None => TaskCheck::Retry,
             },
-            crate::tasks::Still::Wait(t) => TaskCheck::Wait(t),
+            ictl_tasks::Still::Wait(t) => TaskCheck::Wait(t),
         }
     }
 
-    /// A request's lock, once the tasks still let it through ([`crate::tasks::Tasks::still`]): it may have queued
+    /// A request's lock, once the tasks still let it through ([`ictl_tasks::Tasks::still`]): it may have queued
     /// behind other requests while the user paused, took over or handed back. A task's request waits for the task to
     /// run again, without the lock
     /// `counted`: while it waits for the lock it counts in [`Daemon::waiting`] (background checks give way to it); not
@@ -139,7 +139,7 @@ impl Daemon {
         &self,
         lock: &'a Mutex<T>,
         req: &Request,
-        admission: &crate::tasks::Admission,
+        admission: &ictl_tasks::Admission,
         queued_at: &mut Instant,
         gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
         counted: bool,
@@ -161,20 +161,20 @@ impl Daemon {
         }
     }
 
-    /// What an action of a task touches, then [`crate::tasks::Task::check_scope`]. Destructive
-    /// [`crate::tasks::Check::Always`] requests (such as `UninstallApp`) always ask even in unscoped tasks; all other
+    /// What an action of a task touches, then [`ictl_tasks::Task::check_scope`]. Destructive
+    /// [`ictl_tasks::Check::Always`] requests (such as `UninstallApp`) always ask even in unscoped tasks; all other
     /// checks return immediately for unscoped tasks without acquiring the device lock. The device lock is only held to
     /// look up the app, never while the user decides (the user may take over meanwhile).
     async fn scope_gate(
         &self,
-        task: &crate::tasks::Task,
+        task: &ictl_tasks::Task,
         req: &Request,
         step: Option<u64>,
         endpoint: Option<&str>,
         gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Result<Gated, Response> {
-        use crate::tasks::{Check, Target};
-        let Some(check) = crate::tasks::scope_check(req) else { return Ok(Gated::default()) };
+        use ictl_tasks::{Check, Target};
+        let Some(check) = ictl_tasks::scope_check(req) else { return Ok(Gated::default()) };
         let target = match check {
             Check::Always { action, detail } => Target::Always { action, detail },
             _ if !task.scoped() => return Ok(Gated::default()),
@@ -237,11 +237,11 @@ impl Daemon {
         &self,
         g: &mut Inner,
         req: &Request,
-        admission: &crate::tasks::Admission,
+        admission: &ictl_tasks::Admission,
         unknown_approved: bool,
     ) -> Result<(), Response> {
-        let crate::tasks::Admission::Actor(t) = admission else { return Ok(()) };
-        if !t.scoped() || !matches!(crate::tasks::scope_check(req), Some(crate::tasks::Check::Foreground)) {
+        let ictl_tasks::Admission::Actor(t) = admission else { return Ok(()) };
+        if !t.scoped() || !matches!(ictl_tasks::scope_check(req), Some(ictl_tasks::Check::Foreground)) {
             return Ok(());
         }
         let app = self.front_app(g).await?;
@@ -250,21 +250,21 @@ impl Daemon {
 }
 
 /// [`Daemon::scope_recheck`]'s verdict on the app now in front (`""`: WDA didn't name it)
-pub(super) fn recheck_front(t: &crate::tasks::Task, app: &str, unknown_approved: bool) -> Result<(), Response> {
+pub(super) fn recheck_front(t: &ictl_tasks::Task, app: &str, unknown_approved: bool) -> Result<(), Response> {
     if app.is_empty() {
         return if unknown_approved {
             Ok(())
         } else {
-            Err(crate::tasks::refuse(ictl_l10n::tr!(
+            Err(Response::error(ictl_l10n::tr!(
                 "看不出前台是哪个 App；这个任务限定了 App 范围，所以这一步没有执行。先截图看看再继续",
                 "Can't tell which app is in front; this task is limited to some apps, so this step wasn't done. Take a screenshot before going on"
             )))
         };
     }
-    if t.within_scope(&crate::tasks::Target::Foreground(app.into())) {
+    if t.within_scope(&ictl_tasks::Target::Foreground(app.into())) {
         return Ok(());
     }
-    Err(crate::tasks::refuse(&ictl_l10n::trf!(
+    Err(Response::error(&ictl_l10n::trf!(
         "前台 App 刚变成了任务范围以外的 {app}，这一步没有执行。先截图看看再继续",
         "The app in front just became {app}, outside the task's scope; this step wasn't done. Take a screenshot before going on"
     )))
@@ -308,7 +308,7 @@ impl Daemon {
         queued_at: &mut Instant,
         received_gen: u64,
         ctx: &mut CallCtx,
-        admission: &crate::tasks::Admission,
+        admission: &ictl_tasks::Admission,
         long: Option<crate::admission::Long>,
         work: F,
     ) -> Response
@@ -356,7 +356,7 @@ impl Daemon {
         mut queued_at: Instant,
         received_gen: u64,
         mut ctx: CallCtx,
-        admission: &crate::tasks::Admission,
+        admission: &ictl_tasks::Admission,
         unknown_approved: bool,
     ) -> Response {
         let text = |r: crate::error::Result<String>| {
@@ -409,7 +409,7 @@ impl Daemon {
             Lane::Web => {
                 // a scoped task: the app that shows the page must be in its scope, whatever is in front
                 let scoped = match admission {
-                    crate::tasks::Admission::Actor(t) if t.scoped() => Some(t.clone()),
+                    ictl_tasks::Admission::Actor(t) if t.scoped() => Some(t.clone()),
                     _ => None,
                 };
                 // the page's app the user allowed (asked without the lock held), for the next round
@@ -479,7 +479,7 @@ impl Daemon {
                         // task may have been paused or taken over, the page may have gone or changed
                         Err(crate::web::EvalError::Ask(app)) => {
                             let t = scoped.as_ref().expect("asked only for a scoped task");
-                            let target = crate::tasks::Target::Foreground(app.clone());
+                            let target = ictl_tasks::Target::Foreground(app.clone());
                             if let Err(r) = t.check_scope(&target, ctx.task_step, &mut ctx.gone).await {
                                 return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
                             }
@@ -660,7 +660,7 @@ impl Daemon {
         if let Err(r) = self.check_attachment(&req, g, received_gen, ctx.expect_endpoint.as_deref()) {
             return r;
         }
-        let observation = crate::tasks::observes(&req).then(|| self.gate.generation());
+        let observation = ictl_tasks::observes(&req).then(|| self.gate.generation());
         // a switch let go of the device lock to wait: nothing reaches the old device meanwhile (listing doesn't)
         if !matches!(req, Request::ListDevices { .. } | Request::WifiList | Request::Wifi { on: false, .. })
             && let Err(e) = self.gate.check_open()
@@ -689,7 +689,7 @@ impl Daemon {
                 ctx.gone = None;
                 return false;
             }
-            matches!(self.tasks.still(admission, req), crate::tasks::Still::Admitted)
+            matches!(self.tasks.still(admission, req), ictl_tasks::Still::Admitted)
         };
         let response = if background {
             // an action that comes meanwhile gets the phone at once: the check is read-only, dropping it is safe
@@ -751,7 +751,7 @@ impl Daemon {
             && g.conn.device.is_some()
             && !self.usb_route_invalidated(g)
             && !matches!(response, Response::Error { .. })
-            && let crate::tasks::Admission::Actor(t) = admission
+            && let ictl_tasks::Admission::Actor(t) = admission
         {
             t.observed();
         }
@@ -1136,8 +1136,8 @@ pub(crate) enum TaskCheck {
     Refused(Response),
     /// A pending steering note was consumed elsewhere; release locks and loop to re-check.
     Retry,
-    /// Task is paused/takeover/waiting; release locks/passes, await [`crate::tasks::Task::wait_running`], then loop.
-    Wait(Arc<crate::tasks::Task>),
+    /// Task is paused/takeover/waiting; release locks/passes, await [`ictl_tasks::Task::wait_running`], then loop.
+    Wait(Arc<ictl_tasks::Task>),
 }
 
 /// What [`Daemon::scope_gate`] found: whether the user was asked, and whether what they allowed was an action on a

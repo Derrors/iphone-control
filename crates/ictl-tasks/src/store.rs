@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast, oneshot};
 
-use crate::protocol::TaskEvent;
+use ictl_protocol::TaskEvent;
 
 use super::{End, KEEP, Status, Task, TaskState, now_ms};
 
@@ -1086,7 +1086,7 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
         changed: Notify::new(),
     };
     if done.is_none() {
-        task.end(
+        task.end_inner(
             End::Interrupted,
             ictl_l10n::log_tr!(
                 "守护进程重启了，任务中断。已经做完的操作不会撤销。",

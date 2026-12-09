@@ -1,6 +1,6 @@
 //! Which local process is on the other end of a connection to the page. A task's agent could call the page's API
 //! (`curl`, a browser it drives) to answer its own confirmations; the daemon refuses that when it knows the process
-//! (`ictl_daemon::procs`). Linux (`/proc`) and macOS (`libproc`); elsewhere `None`, and only the daemon's own checks
+//! (`ictl_tasks`). Linux (`/proc`) and macOS (`libproc`); elsewhere `None`, and only the daemon's own checks
 //! apply.
 
 use std::net::SocketAddr;

@@ -892,3 +892,22 @@ fn screen_rect_turns_every_direction_and_tree_rect_leaves_upside_down_alone() {
     assert_eq!(Rotation::UpsideDown.tree_rect(r, portrait), r, "WDA trees stay as they are upside down");
     assert_ne!(Rotation::UpsideDown.screen_rect(r, portrait), r);
 }
+
+/// B1-20: Unicode characters whose lowercase form expands in UTF-8 byte length (e.g. `'İ'` 2 bytes -> `"i\u{0307}"`
+/// 3 bytes) must not be rejected by an ASCII byte-length shortcut in `find_shown_matching`.
+#[test]
+fn find_shown_matching_handles_unicode_case_expansion() {
+    let xml = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="390" height="844">
+<XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="İ" x="10" y="20" width="100" height="30"/>
+</XCUIElementTypeApplication>"#;
+    let els = parse(xml, View { screen: ScreenSize { width: 390.0, height: 844.0 }, rotation: None });
+    assert_eq!(els.len(), 1);
+    assert_eq!(els[0].label.len(), 2);
+    assert_eq!("İ".to_lowercase().len(), 3);
+    // Contains mode exercises `shown_contains` -> `contains_lowercased("İ", "i\u{0307}")`.
+    let sel = Selector { text: "İ", kind: None, id: None, mode: MatchMode::Contains };
+    assert_eq!(find_shown_matching(&els, sel).len(), 1);
+    // Also matches when searching with the already-lowercased 3-byte form `"i\u{0307}"`.
+    let sel_lower = Selector { text: "i\u{0307}", kind: None, id: None, mode: MatchMode::Contains };
+    assert_eq!(find_shown_matching(&els, sel_lower).len(), 1);
+}

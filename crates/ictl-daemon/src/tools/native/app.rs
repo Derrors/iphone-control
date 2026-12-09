@@ -99,7 +99,7 @@ impl super::LeaveOps for DaemonNativeLaunchOps<'_> {
 
 impl NativeLaunchOps for DaemonNativeLaunchOps<'_> {
     async fn launch_foreground(&mut self) -> crate::error::Result<()> {
-        self.daemon.ensure_tunnel(self.g, &self.device).await?.launch_foreground(self.bundle_id, self.url).await?;
+        self.daemon.tunnel_launch_foreground(self.g, &self.device, self.bundle_id, self.url).await?;
         Ok(())
     }
 
@@ -132,7 +132,7 @@ impl Daemon {
     /// Ends `bundle_id`'s process (SIGKILL through CoreDevice); Ok(false) when it wasn't running
     pub(crate) async fn native_terminate(&self, g: &mut Inner, bundle_id: &str) -> crate::error::Result<bool> {
         let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
-        let procs = self.ensure_tunnel(g, &device).await?.processes().await?;
+        let procs = self.tunnel_processes(g, &device).await?;
         let mut apps = self.list_apps(g, false).await?;
         apps.extend(self.list_apps(g, true).await?);
         let pids: Vec<u64> = procs
@@ -141,7 +141,7 @@ impl Daemon {
             .map(|(p, _)| *p)
             .collect();
         for pid in &pids {
-            self.ensure_tunnel(g, &device).await?.signal(*pid, 9).await?;
+            self.tunnel_signal(g, &device, *pid, 9).await?;
             // the frontmost-app cache must not name a pid that may be reused
             g.dev.bundles.remove(*pid as i64);
         }
@@ -149,7 +149,7 @@ impl Daemon {
         // launched application could not be determined. It may have already terminated.»
         let deadline = Instant::now() + TERMINATE_WAIT;
         while !pids.is_empty() && Instant::now() < deadline {
-            let procs = self.ensure_tunnel(g, &device).await?.processes().await?;
+            let procs = self.tunnel_processes(g, &device).await?;
             if !procs.iter().any(|(p, _)| pids.contains(p)) {
                 break;
             }

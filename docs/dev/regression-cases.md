@@ -47,7 +47,7 @@
 | 41 | 已接着一台时再插一台，没有 udev 的 usbmuxd 认不到第二台 | 不再适用：同 #7，守护进程不再自管 usbmuxd | — |
 | 42 | 自动选设备时 `iphone_batch` 执行到一半换了设备（拔线后换到另一台），剩下的步骤落到另一台上 | 控制的设备变了就停下报错 | 真机（batch 里放 `wait`，中途拔线） |
 | 43 | Apple 键盘等配件被当成手机：`doctor` 误报 USB 上有设备（以前自管 usbmuxd 时还会被反复重启） | 只算 iPhone/iPad/iPod（厂商号 05ac 且产品名匹配） | 单测 + 真机 |
-| 44 | 横屏时 WDA 掉线，HID 触摸按竖屏坐标换算，点错位置 | 每次 HID 触摸前重新截图核对横竖；横屏要有 30 秒内且匹配的 WDA 旋转角才发送，否则拒绝，不猜方向；截图和按键不受影响 | 单测（`hid_rotation_requires_fresh_matching_landscape`）+ 真机（iOS 27 横屏下让 WDA 掉线，点击落点正确；守护进程重启后横屏触摸被拒绝） |
+| 44 | 横屏时 WDA 掉线，HID 触摸按竖屏坐标换算，点错位置 | 每次 HID 触摸前优先经 lockdown 热连接问 SpringBoard 方向（约 7 ms，精准区分竖屏/左横/右横/倒置，守护进程重启后横屏也能直接识别）；仅在 SpringBoard 问不到时回退截图核对横竖，横屏仍要求 30 秒内且匹配的实测旋转角，否则拒绝不猜方向；截图和按键不受影响 | 单测（`hid_touch_rotation_prefers_springboard_for_hid_fallback_and_falls_back_to_screenshot`、`hid_rotation_requires_fresh_matching_landscape`）+ 真机（iOS 27 WDA 掉线时左、右横屏及守护进程重启后横屏点击均落点准确；SpringBoard 不可用时回退截图并拒绝猜测方向） |
 | 45 | WDA 在横屏时就绪，记下的是横屏尺寸，之后 HID 换算错 | state.json 只存竖放尺寸和对应的 UDID，换算时再按当前方向转 | 真机（iOS 27，横屏下启动 WDA，再让它掉线后点击） |
 | 46 | 浏览器里的其他网页向 `viewer` 发请求，借它操作手机 | 操作要求 `Origin` 是页面本身、内容类型是 JSON；`Host` 必须是回环地址 | 单测（`actions_need_own_origin_and_json`） |
 | 47 | `viewer` 开着时 `select` 到别的设备，点击落到用户没在看的手机上 | 每个操作带启动时的 UDID，守护进程控制的不是这台就拒绝 | 单测（`request_for_another_device_is_refused`）+ 真机（`viewer` 开着时 `select` 另一台，再点击） |
@@ -77,7 +77,7 @@
 | 71 | AI 任务执行中，用户在页面上点击和 agent 同时操作 | 没有接管时 viewer 拒绝手动操作（409 并说明），页面也锁住 | 真机（任务中 `/api/tap` 被拒，接管后按 Home 生效） |
 | 72 | 设计稿在 1024×768 下横向溢出 26px：中间栏各行按内容最小宽度把栏撑出窗口 | 中间栏各行 `min-width: 0`；两栏区间「设备面板」只留图标；状态标签先让出空间 | Playwright：360×800 到 1920×1080 共 11 个视口横向溢出都是 0 |
 | 73 | viewer 的手动操作走 WDA：点击约 530 毫秒，滑动要等列表停下（1.8～3 秒），松开鼠标后才滑，画面不跟手 | iOS 27 起经 HID 实时发按下、移动、松开（`Request::Touch`），移动只发最新位置；滚轮换成手指拖动 | 单测（`page_actions_map_to_daemon_requests`）+ 真机（iPhone 18 Pro Max / iOS 27.2.1：移动约 2 毫秒，点击约 20 毫秒；拖动、滚轮滚动设置列表，点击进入「通用」，按住 1 秒出主屏菜单） |
-| 74 | 每次 HID 触摸前截图核对方向（几百毫秒），实时移动跟不上 | 只在 `down` 时核对一次（有 WDA 时读它的旋转角），移动、抬起直接用已开的会话 | 真机计时 |
+| 74 | 每次 HID 触摸前截图核对方向（几百毫秒），实时移动跟不上 | 只在 `down` 时核对一次（有 WDA 时读它的旋转角；WDA 不可用或原生路线时优先经 lockdown 热连接问 SpringBoard 约 7 ms，问不到才回退截图），移动、抬起直接用已开的会话 | 单测（`hid_touch_rotation_prefers_springboard_for_hid_fallback_and_falls_back_to_screenshot`）+ 真机计时 |
 | 75 | WDA 的 MJPEG 默认每秒 10 帧，画面比操作慢 | 每秒 60 帧、75% 尺寸（`fast_stream`）；只在有客户端时采集 | 真机：约 48 fps、34 KB/帧，读元素树不变慢 |
 | 76 | viewer 页面只有中文 | 页面文字中英两套（`tr()`），默认跟着 `IPHONE_CONTROL_LANG`，可切换；请求带 `X-Ictl-Lang`，守护进程的提示和 AI 任务用同一种语言 | 单测（`the_page_says_its_default_language`）+ Playwright（英文页面除切换按钮和手机上的数据外没有中文；360×800 到 1920×1080 中英文都没有横向溢出）+ 真机（英文 AI 任务） |
 | 77 | 控制台画面每秒 4～10 MB，经隧道在外网看会卡 | 装了 ffmpeg 时改用 H.264（`/video`），显卡编码优先，约为 MJPEG 的 1/15 | 真机：设置里来回滚动，`/video` 约 250～430 KB/s，静止时为零 |

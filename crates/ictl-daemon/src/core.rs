@@ -136,7 +136,8 @@ pub(crate) struct PerDevice {
     pub alive_misses: u32,
     /// 最近一次经本进程锁屏的时间（自动解锁要等锁屏过渡走完，见 [`crate::tools::LOCK_SETTLE`]）
     pub last_lock: Option<Instant>,
-    pub apps: HashMap<bool, Vec<AppInfo>>,
+    /// 已缓存的已安装 App 列表（`false` 用户 / `true` 系统），所有读写与清空收口到 [`PerDevice`] 方法，避免绕过刷新冷却
+    apps: HashMap<bool, Vec<AppInfo>>,
     /// Log capture for `AppLogs` (developer tools), started by the first request
     pub log_capture: Option<crate::devtools::Capture>,
     /// HID 粘贴前存下的剪贴板和粘贴的时间，等着写回（[`Daemon::restore_pasteboard`]）
@@ -151,6 +152,9 @@ pub(crate) struct PerDevice {
     pub unlocked: Option<Duration>,
     /// 原生控制：进程号 → Bundle ID（前台 App 由无障碍服务给进程号）
     pub bundles: PidCache<String>,
+    /// 原生控制：未知前台进程触发 App 列表全量刷新的冷却状态，防止不在 `installation_proxy` 清单里的系统界面进程
+    /// （如 `CoreAuthUI`）反复清空并重拉 App 列表
+    apps_refresh_cooldown: AppsRefreshCooldown,
     /// 原生控制：进程号 → 是不是网页内容进程（WebKit WebContent，网页的元素来自它）
     pub web_pids: PidCache<bool>,
 }
@@ -163,6 +167,79 @@ impl PerDevice {
 
     fn set_last_rotation(&mut self, rotation: Rotation) {
         self.last_rotation = Some((Instant::now(), rotation));
+    }
+
+    pub(crate) fn cached_apps(&self, include_system: bool) -> Option<&[AppInfo]> {
+        self.apps.get(&include_system).map(Vec::as_slice)
+    }
+
+    pub(crate) fn has_cached_apps(&self) -> bool {
+        !self.apps.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_apps(&mut self, include_system: bool, apps: Vec<AppInfo>) {
+        self.apps.insert(include_system, apps);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_app_buckets(&self) -> usize {
+        self.apps.len()
+    }
+
+    /// Returns cached apps for `include_system`, or calls `fetch` once and caches the result.
+    pub(crate) async fn ensure_apps<F>(&mut self, include_system: bool, fetch: F) -> crate::error::Result<&[AppInfo]>
+    where
+        F: AsyncFnOnce(bool) -> crate::error::Result<Vec<AppInfo>>,
+    {
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.apps.entry(include_system) {
+            let fetched = fetch(include_system).await?;
+            entry.insert(fetched);
+        }
+        Ok(self.apps.get(&include_system).map(Vec::as_slice).unwrap_or(&[]))
+    }
+
+    /// Clears both the cached installed-app lists and the miss-refresh cooldown
+    /// (called after install, uninstall, or an explicit app-resolution miss so newly installed apps resolve immediately).
+    pub(crate) fn invalidate_apps(&mut self) {
+        self.apps.clear();
+        self.apps_refresh_cooldown.clear();
+    }
+
+    /// Clears cached app lists for a single miss-triggered refresh if [`AppsRefreshCooldown::REFRESH_COOLDOWN`] has
+    /// elapsed, preserving the newly recorded cooldown timestamp so repeated misses stay throttled.
+    pub(crate) fn try_refresh_apps(&mut self, now: Instant) -> bool {
+        if self.apps_refresh_cooldown.try_start_refresh(now) {
+            self.apps.clear();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Bounded cooldown on miss-triggered app-list refreshes so non-listed system UI helpers (e.g. `CoreAuthUI`) cannot
+/// trigger repeated `installation_proxy` storms while newly installed apps are picked up within at most
+/// [`Self::REFRESH_COOLDOWN`] (or immediately after [`PerDevice::invalidate_apps`]).
+#[derive(Debug, Default)]
+pub(crate) struct AppsRefreshCooldown {
+    last_apps_clear: Option<Instant>,
+}
+
+impl AppsRefreshCooldown {
+    pub(crate) const REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+
+    /// Returns `true` and records `now` if refreshing the app cache is permitted outside [`Self::REFRESH_COOLDOWN`].
+    pub(crate) fn try_start_refresh(&mut self, now: Instant) -> bool {
+        if self.last_apps_clear.is_some_and(|t| now.saturating_duration_since(t) < Self::REFRESH_COOLDOWN) {
+            return false;
+        }
+        self.last_apps_clear = Some(now);
+        true
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.last_apps_clear = None;
     }
 }
 
@@ -542,6 +619,9 @@ pub struct Daemon {
     /// Test-only notifier fired right before `select_admitted` awaits `select_latch`.
     #[cfg(test)]
     pub(crate) test_select_entering_latch: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// Test-only hook for [`Daemon::native_rotation`] (SpringBoardServices `interface_rotation`).
+    #[cfg(test)]
+    pub(crate) test_interface_rotation: std::sync::Mutex<Option<TestInterfaceRotationHook>>,
 }
 
 #[cfg(test)]
@@ -550,6 +630,9 @@ pub(crate) type TestWebEvalHook =
 
 #[cfg(test)]
 pub(crate) type TestCheckOwnCertHook = Arc<dyn Fn() -> Option<bool> + Send + Sync>;
+
+#[cfg(test)]
+pub(crate) type TestInterfaceRotationHook = Arc<dyn Fn() -> Option<Rotation> + Send + Sync>;
 
 #[cfg(test)]
 pub(crate) struct UninstallResolveHook {
@@ -1026,6 +1109,8 @@ impl Daemon {
             test_check_own_cert: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_select_entering_latch: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_interface_rotation: std::sync::Mutex::new(None),
         })
     }
 

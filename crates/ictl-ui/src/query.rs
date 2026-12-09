@@ -238,10 +238,10 @@ fn contains_lowercased(hay: &str, needle_lower: &str) -> bool {
     if needle_lower.is_empty() {
         return true;
     }
-    if hay.len() < needle_lower.len() {
-        return false;
-    }
     if hay.is_ascii() && needle_lower.is_ascii() {
+        if hay.len() < needle_lower.len() {
+            return false;
+        }
         return hay.as_bytes().windows(needle_lower.len()).any(|w| w.eq_ignore_ascii_case(needle_lower.as_bytes()));
     }
     hay.to_lowercase().contains(needle_lower)

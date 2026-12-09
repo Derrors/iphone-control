@@ -203,22 +203,22 @@ impl Daemon {
             .ok_or_else(|| ictl_l10n::tr!("WDA 不可用,也不知道屏幕尺寸;等 WDA 起来一次,或在 ~/.config/iphone-control/env 里设 SCREEN_W/SCREEN_H", "WDA is unavailable and the screen size is unknown; wait for WDA to start once, or set SCREEN_W/SCREEN_H in ~/.config/iphone-control/env").into())
     }
 
-    /// 每次 HID 触摸前重新截图核对横竖，不依赖上次截图（转屏、回主屏、解锁都可能改变方向）。
-    /// 截图只给宽高，不能分辨横屏左右；短暂掉线时借用近期实测方向，过期或不匹配就不触摸。
+    /// 每次 HID 触摸前核对方向：原生路线与 WDA 掉线时的 HID 后备路线（iOS 27+）均优先问 SpringBoard
+    /// （lockdown 热连接约 7 ms，可精准区分四个方向、免截图）；问不到时再回退到截图核对横竖（截图只给宽高，
+    /// 不能分辨横屏左右，短暂掉线时借用 30 秒内且匹配的实测方向，过期或不匹配就不触摸）。
     ///
     /// Backstop: callers already gate HID fallback on [`After::has_hid`] before entering this helper; rejecting
     /// `After::None` / `Route::Unavailable` here ensures a future caller without that guard still fails fast with
     /// [`wda_down`] rather than taking a pointless screenshot.
-    async fn hid_touch_rotation(&self, g: &mut Inner) -> crate::error::Result<Rotation> {
-        let native = match self.route(g) {
-            Route::Wda { then: After::Native, .. } | Route::Native => true,
-            Route::Wda { then: After::Hid, .. } | Route::Hid => false,
+    pub(crate) async fn hid_touch_rotation(&self, g: &mut Inner) -> crate::error::Result<Rotation> {
+        match self.route(g) {
+            Route::Wda { then: After::Native | After::Hid, .. } | Route::Native | Route::Hid => {}
             Route::Wda { then: After::None, .. } | Route::Unavailable => {
                 return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into());
             }
-        };
-        // 原生控制：SpringBoard 直接给出四个方向（lockdown 服务，不用截图，走 120 秒热连接约 7 ms）
-        if native && let Some(r) = self.native_rotation(g).await {
+        }
+        // SpringBoard 直接给出四个方向（lockdown 服务，不用截图，走 120 秒热连接约 7 ms）
+        if let Some(r) = self.native_rotation(g).await {
             self.observe_rotation(g, r, crate::core::RotationSource::SpringBoard).await;
             return Ok(r);
         }

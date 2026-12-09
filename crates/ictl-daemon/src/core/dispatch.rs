@@ -606,7 +606,7 @@ impl Daemon {
                     if pass.same_lease()
                         && g.conn.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&device.udid))
                     {
-                        g.dev.apps.clear();
+                        g.dev.invalidate_apps();
                         g.cache.reset();
                     }
                     drop(g);
@@ -842,12 +842,13 @@ impl Daemon {
                     .unwrap_or_else(|e| e);
             }
             Request::ListApps { include_system } => self.list_apps(g, include_system).await.map(|a| {
-                let apps = a
+                let visible: Vec<&ictl_device::AppInfo> = ictl_device::apps::visible_apps(&a).collect();
+                let apps = visible
                     .iter()
                     .map(|a| crate::protocol::AppData { name: a.name.clone(), bundle_id: a.bundle_id.clone() })
                     .collect();
                 data = Some(crate::protocol::Data::Apps { apps });
-                a.iter().map(|a| format!("{}\t{}", a.name, a.bundle_id)).collect::<Vec<_>>().join("\n")
+                visible.iter().map(|a| format!("{}\t{}", a.name, a.bundle_id)).collect::<Vec<_>>().join("\n")
             }),
             Request::LaunchApp { app } => self.launch_app(g, &app).await.map(|(t, alert)| {
                 outcome.alert_reported = alert;

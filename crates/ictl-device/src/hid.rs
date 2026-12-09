@@ -192,12 +192,58 @@ async fn keys_ready_at<R: ReadWrite>(touch: &mut UniversalHidServiceClient<R>) -
     (tokio::time::Instant::now() + INDIGO_SETTLE, answered)
 }
 
+/// Tracks confirmed vs. tentative finger contact and any held modifier key on an active [`HidSession`].
+///
+/// - `contact`: last coordinate whose `CONTACT` packet definitely completed (used BOTH for `close()`'s RELEASE and
+///   exposed via [`HidSession::contact`] -> `lost_contact` -> `finish_at` CONTACT+RELEASE on the next session).
+/// - `tentative_contact`: start coordinate recorded right before awaiting sample 0 of a `drag` when no finger is down
+///   yet; ONLY used by `close()` to send a harmless RELEASE if sample 0 was cancelled mid-write, and NEVER exposed via
+///   [`HidSession::contact`] so a stalled/timed-out tunnel cannot trigger a phantom tap (`finish_at`) at the drag
+///   start on the next session.
+/// - `held_modifier`: `KEY_LEFT_SHIFT` or `KEY_LEFT_GUI` currently held down or potentially left down by a cancelled
+///   or failed keyboard call; released before the next keyboard call and on [`HidSession::close`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct InputRecovery {
+    contact: Option<(u16, u16)>,
+    tentative_contact: Option<(u16, u16)>,
+    held_modifier: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseAction {
+    ReleaseModifier(u64),
+    LiftFinger(u16, u16),
+}
+
+impl InputRecovery {
+    /// Confirmed finger-down coordinate exposed to `Tunnel::hid_contact()` -> `lost_contact` -> `finish_at`.
+    /// Intentionally excludes `tentative_contact` so an unconfirmed sample-0 cancellation cannot cause a phantom tap.
+    fn confirmed_contact(&self) -> Option<(u16, u16)> {
+        self.contact
+    }
+
+    /// Consumes tracked recovery state into the ordered compensating events [`HidSession::close`] sends before stopping
+    /// the media stream: modifier Up first, then a harmless finger RELEASE for either a confirmed or tentative contact.
+    fn take_close_actions(&mut self) -> Vec<CloseAction> {
+        let mut actions = Vec::new();
+        if let Some(usage) = self.held_modifier.take() {
+            actions.push(CloseAction::ReleaseModifier(usage));
+        }
+        let lift = self.contact.take().or(self.tentative_contact.take());
+        self.tentative_contact = None;
+        if let Some((x, y)) = lift {
+            actions.push(CloseAction::LiftFinger(x, y));
+        }
+        actions
+    }
+}
+
 pub struct HidSession {
     /// 设备竖放时的尺寸：HID 触摸坐标按竖放归一化
     pub screen: ScreenSize,
     /// 界面现在转了多少；点击、拖动的坐标是界面上的，发出去前按它换算回竖放（调用方每次操作前设）
     pub rotation: Rotation,
-    contact: Option<(u16, u16)>,
+    recovery: InputRecovery,
     stream: Option<ScreenMediaStream>,
     /// The screen video's bitrate cap, set when it started ([`crate::media::FULL_BITRATE`])
     max_bitrate: u32,
@@ -233,7 +279,7 @@ impl HidSession {
             Ok((touch, indigo, (indigo_ready_at, answers))) => Ok(Self {
                 screen: screen.portrait(),
                 rotation: Rotation::Portrait,
-                contact: None,
+                recovery: InputRecovery::default(),
                 stream: Some(stream),
                 max_bitrate,
                 touch,
@@ -278,21 +324,24 @@ impl HidSession {
         .await
     }
 
-    /// 拖动：按时长换算采样数（每 20ms 一个点，至少 10 个），太快会被识别成点击
+    /// 拖动：按时长换算采样数（每 20ms 一个点，至少 10 个），太快会被识别成点击。
+    /// 在本层循环发采样点并实时记录最后落点 `self.recovery`，中途报错、超时或取消时 `close()` / 恢复逻辑能按真实位置抬指
     pub async fn drag(&mut self, from: (f64, f64), to: (f64, f64), seconds: f64) -> Result<()> {
         let (x1, y1) = self.hid_point(from)?;
         let (x2, y2) = self.hid_point(to)?;
         let moving = gesture_time(seconds)?;
         let steps = ((moving.as_secs_f64() * 1000.0 / 20.0).round() as u32).max(10);
         let d = moving + Duration::from_secs(10);
+        let touch = &mut self.touch;
+        let recovery = &mut self.recovery;
         limit(ictl_l10n::text!("HID 拖动", "HID drag"), d, async {
-            Ok(self.touch.drag(x1, y1, x2, y2, steps, 20).await?)
+            send_drag_samples(recovery, (x1, y1), (x2, y2), steps, Duration::from_millis(20), touch).await
         })
         .await
     }
 
     /// 按住再拖：按下后在起点按住 `hold` 秒（和 [`Self::long_press`] 一样每 100 毫秒重报一次位置），不抬起，接着
-    /// 像 [`Self::drag`] 一样移到终点抬起。拖动主屏幕图标、列表排序这类要先长按才能拖的
+    /// 像 [`Self::drag`] 一样移到终点抬起并全程追踪 `self.recovery`。拖动主屏幕图标、列表排序这类要先长按才能拖的
     pub async fn held_drag(&mut self, from: (f64, f64), to: (f64, f64), hold: f64, seconds: f64) -> Result<()> {
         let (x1, y1) = self.hid_point(from)?;
         let (x2, y2) = self.hid_point(to)?;
@@ -300,19 +349,20 @@ impl HidSession {
         let moving = gesture_time(seconds)?;
         let steps = ((moving.as_secs_f64() * 1000.0 / 20.0).round() as u32).max(10);
         let d = held + moving + Duration::from_secs(10);
+        let touch = &mut self.touch;
+        let recovery = &mut self.recovery;
         limit(ictl_l10n::text!("HID 按住拖动", "HID held drag"), d, async {
             let end = tokio::time::Instant::now() + held;
-            self.touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x1, y1, None).await?;
+            touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x1, y1, None).await?;
             // the finger is down: if this fails or times out from here on, closing the session lifts it
-            self.contact = Some((x1, y1));
+            recovery.tentative_contact = None;
+            recovery.contact = Some((x1, y1));
             while tokio::time::Instant::now() < end {
                 tokio::time::sleep(Duration::from_millis(100).min(end - tokio::time::Instant::now())).await;
-                self.touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x1, y1, None).await?;
+                touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x1, y1, None).await?;
             }
-            // drag() starts with a contact at (x1, y1): the finger stays down from the hold into the move
-            self.touch.drag(x1, y1, x2, y2, steps, 20).await?;
-            self.contact = None;
-            Ok(())
+            // Start dragging from (x1, y1) with the finger still down, advancing `contact` at every sample.
+            send_drag_samples(recovery, (x1, y1), (x2, y2), steps, Duration::from_millis(20), touch).await
         })
         .await
     }
@@ -325,15 +375,16 @@ impl HidSession {
         let state = if contact { TOUCHSCREEN_STATE_CONTACT } else { TOUCHSCREEN_STATE_RELEASE };
         limit(ictl_l10n::text!("HID 触摸", "HID touch"), Duration::from_secs(5), async {
             self.touch.send_touchscreen(state, hx, hy, None).await?;
-            self.contact = contact.then_some((hx, hy));
+            self.recovery.tentative_contact = None;
+            self.recovery.contact = contact.then_some((hx, hy));
             Ok(())
         })
         .await
     }
 
-    /// Where a finger is down (HID coordinates), if one is
+    /// Where a finger is confirmed down (HID coordinates), if one is (excludes tentative sample-0 contact)
     pub fn contact(&self) -> Option<(u16, u16)> {
-        self.contact
+        self.recovery.confirmed_contact()
     }
 
     /// Ends the gesture a session lost with its connection left with a finger down at `(x, y)` (HID coordinates): a
@@ -357,13 +408,14 @@ impl HidSession {
         limit(ictl_l10n::text!("HID 长按", "HID long press"), held + Duration::from_secs(10), async {
             let end = tokio::time::Instant::now() + held;
             self.touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, hx, hy, None).await?;
-            self.contact = Some((hx, hy));
+            self.recovery.tentative_contact = None;
+            self.recovery.contact = Some((hx, hy));
             while tokio::time::Instant::now() < end {
                 tokio::time::sleep(Duration::from_millis(100).min(end - tokio::time::Instant::now())).await;
                 self.touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, hx, hy, None).await?;
             }
             self.touch.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, hx, hy, None).await?;
-            self.contact = None;
+            self.recovery.contact = None;
             Ok(())
         })
         .await
@@ -424,37 +476,17 @@ impl HidSession {
     async fn command_shortcut(&mut self, key: u64, name: &str) -> Result<()> {
         limit(name.to_owned(), Duration::from_secs(10), async {
             self.wait_indigo_ready().await;
-            self.indigo.send_keyboard(KEY_LEFT_GUI, ButtonState::Down).await?;
-            let r = async {
-                self.indigo.send_keyboard(key, ButtonState::Down).await?;
-                self.indigo.send_keyboard(key, ButtonState::Up).await
-            }
-            .await;
-            // Release Cmd even when the key event failed.
-            let up = self.indigo.send_keyboard(KEY_LEFT_GUI, ButtonState::Up).await;
-            r?;
-            Ok(up?)
+            send_command_shortcut_with(&mut self.recovery.held_modifier, key, &mut self.indigo).await
         })
         .await
     }
 
     async fn send_keys(&mut self, keys: Vec<(u64, bool)>) -> Result<()> {
-        if keys.is_empty() {
+        if keys.is_empty() && self.recovery.held_modifier.is_none() {
             return Ok(());
         }
         self.wait_indigo_ready().await;
-        for (usage, shift) in keys {
-            if shift {
-                self.indigo.send_keyboard(KEY_LEFT_SHIFT, ButtonState::Down).await?;
-            }
-            self.indigo.send_keyboard(usage, ButtonState::Down).await?;
-            self.indigo.send_keyboard(usage, ButtonState::Up).await?;
-            if shift {
-                self.indigo.send_keyboard(KEY_LEFT_SHIFT, ButtonState::Up).await?;
-            }
-            tokio::time::sleep(Duration::from_millis(12)).await;
-        }
-        Ok(())
+        send_keys_with(&mut self.recovery.held_modifier, keys, Duration::from_millis(12), &mut self.indigo).await
     }
 
     /// 屏幕媒体流的画面（控制台用）；流已经停了时为 None
@@ -469,18 +501,162 @@ impl HidSession {
 
     /// 停止屏幕媒体流。必须调用：直接丢掉的话手机端一直挂着这个会话（见 [`crate::Tunnel`]）
     pub async fn close(mut self) -> bool {
-        if let Some((x, y)) = self.contact.take() {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(500),
-                self.touch.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y, None),
-            )
-            .await;
+        for action in self.recovery.take_close_actions() {
+            match action {
+                CloseAction::ReleaseModifier(usage) => {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        self.indigo.send_keyboard(usage, ButtonState::Up),
+                    )
+                    .await;
+                }
+                CloseAction::LiftFinger(x, y) => {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        self.touch.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y, None),
+                    )
+                    .await;
+                }
+            }
         }
         if let Some(s) = self.stream.take() {
             return s.stop().await;
         }
         false
     }
+}
+
+trait TouchSender: Send {
+    fn send_touch(&mut self, state: u8, x: u16, y: u16) -> impl std::future::Future<Output = Result<()>> + Send;
+}
+
+impl<R: ReadWrite> TouchSender for UniversalHidServiceClient<R> {
+    async fn send_touch(&mut self, state: u8, x: u16, y: u16) -> Result<()> {
+        Ok(self.send_touchscreen(state, x, y, None).await?)
+    }
+}
+
+trait KeySender: Send {
+    fn send_key(&mut self, usage: u64, state: ButtonState) -> impl std::future::Future<Output = Result<()>> + Send;
+}
+
+impl<R: ReadWrite> KeySender for IndigoHidClient<R> {
+    async fn send_key(&mut self, usage: u64, state: ButtonState) -> Result<()> {
+        Ok(self.send_keyboard(usage, state).await?)
+    }
+}
+
+/// Sends `steps` linearly interpolated touchscreen contact samples from `(x1, y1)` to `(x2, y2)`, a final contact at
+/// `(x2, y2)`, and a release, updating `recovery.contact` after every completed sample so a mid-drag error, timeout, or
+/// cancellation still knows the exact last touched coordinate for finger-lift recovery.
+///
+/// On `i == 0` when no finger is down yet (`drag`), the start coordinate is staged in `recovery.tentative_contact`
+/// before awaiting so cancelling mid-write lets `close()` send a harmless `RELEASE` without promoting it to confirmed
+/// `recovery.contact` (preventing a stalled tunnel from triggering a phantom tap via `lost_contact` / `finish_at` on
+/// the next session).
+async fn send_drag_samples<S: TouchSender>(
+    recovery: &mut InputRecovery,
+    (x1, y1): (u16, u16),
+    (x2, y2): (u16, u16),
+    steps: u32,
+    delay: Duration,
+    sender: &mut S,
+) -> Result<()> {
+    let steps = steps.max(1);
+    for i in 0..steps {
+        let t = f64::from(i) / f64::from(steps);
+        let x = (f64::from(x1) + (f64::from(x2) - f64::from(x1)) * t).round() as u16;
+        let y = (f64::from(y1) + (f64::from(y2) - f64::from(y1)) * t).round() as u16;
+        if i == 0 && recovery.contact.is_none() {
+            recovery.tentative_contact = Some((x, y));
+            let res = sender.send_touch(TOUCHSCREEN_STATE_CONTACT, x, y).await;
+            recovery.tentative_contact = None;
+            res?;
+            recovery.contact = Some((x, y));
+        } else {
+            sender.send_touch(TOUCHSCREEN_STATE_CONTACT, x, y).await?;
+            recovery.tentative_contact = None;
+            recovery.contact = Some((x, y));
+        }
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    }
+    sender.send_touch(TOUCHSCREEN_STATE_CONTACT, x2, y2).await?;
+    recovery.contact = Some((x2, y2));
+    sender.send_touch(TOUCHSCREEN_STATE_RELEASE, x2, y2).await?;
+    recovery.contact = None;
+    recovery.tentative_contact = None;
+    Ok(())
+}
+
+/// Releases any modifier key (`KEY_LEFT_SHIFT` or `KEY_LEFT_GUI`) left recorded in `held_modifier` after an earlier
+/// cancelled or failed keyboard call on the same HID session.
+async fn release_held_modifier<S: KeySender>(held_modifier: &mut Option<u64>, sender: &mut S) -> Result<()> {
+    if let Some(usage) = *held_modifier {
+        sender.send_key(usage, ButtonState::Up).await?;
+        *held_modifier = None;
+    }
+    Ok(())
+}
+
+/// Sends a Command (`KEY_LEFT_GUI`) shortcut, releasing any previously held modifier first and recording
+/// `KEY_LEFT_GUI` in `held_modifier` across the Down..Up span so both mid-sequence errors and future cancellation
+/// are compensated on the next keyboard call or [`HidSession::close`].
+async fn send_command_shortcut_with<S: KeySender>(
+    held_modifier: &mut Option<u64>,
+    key: u64,
+    sender: &mut S,
+) -> Result<()> {
+    release_held_modifier(held_modifier, sender).await?;
+    *held_modifier = Some(KEY_LEFT_GUI);
+    sender.send_key(KEY_LEFT_GUI, ButtonState::Down).await?;
+    let r = async {
+        sender.send_key(key, ButtonState::Down).await?;
+        sender.send_key(key, ButtonState::Up).await
+    }
+    .await;
+    let up = sender.send_key(KEY_LEFT_GUI, ButtonState::Up).await;
+    if up.is_ok() {
+        *held_modifier = None;
+    }
+    r?;
+    up
+}
+
+/// Sends keyboard keystrokes, releasing any previously held modifier first and tracking `KEY_LEFT_SHIFT` in
+/// `held_modifier` so both mid-sequence errors and future cancellation never leave Shift stuck down on the device.
+async fn send_keys_with<S: KeySender>(
+    held_modifier: &mut Option<u64>,
+    keys: Vec<(u64, bool)>,
+    delay: Duration,
+    sender: &mut S,
+) -> Result<()> {
+    release_held_modifier(held_modifier, sender).await?;
+    for (usage, shift) in keys {
+        if shift {
+            *held_modifier = Some(KEY_LEFT_SHIFT);
+            sender.send_key(KEY_LEFT_SHIFT, ButtonState::Down).await?;
+            let r = async {
+                sender.send_key(usage, ButtonState::Down).await?;
+                sender.send_key(usage, ButtonState::Up).await
+            }
+            .await;
+            let up = sender.send_key(KEY_LEFT_SHIFT, ButtonState::Up).await;
+            if up.is_ok() {
+                *held_modifier = None;
+            }
+            r?;
+            up?;
+        } else {
+            sender.send_key(usage, ButtonState::Down).await?;
+            sender.send_key(usage, ButtonState::Up).await?;
+        }
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    }
+    Ok(())
 }
 
 impl Drop for HidSession {
@@ -630,5 +806,271 @@ mod tests {
         let mut ready = Some(base + INDIGO_SETTLE);
         assert_eq!(take_indigo_wait(&mut ready, base + INDIGO_SETTLE + Duration::from_millis(50)), None);
         assert!(ready.is_none());
+    }
+
+    struct FnTouch<F>(F);
+    impl<F: FnMut(u8, u16, u16) -> Result<()> + Send> TouchSender for FnTouch<F> {
+        fn send_touch(&mut self, state: u8, x: u16, y: u16) -> impl std::future::Future<Output = Result<()>> + Send {
+            let res = (self.0)(state, x, y);
+            async move { res }
+        }
+    }
+
+    struct FnKey<F>(F);
+    impl<F: FnMut(u64, ButtonState) -> Result<()> + Send> KeySender for FnKey<F> {
+        fn send_key(&mut self, usage: u64, state: ButtonState) -> impl std::future::Future<Output = Result<()>> + Send {
+            let res = (self.0)(usage, state);
+            async move { res }
+        }
+    }
+
+    /// B1-18: `send_drag_samples` updates `recovery.contact` at every completed sample, clears it after release,
+    /// leaves the exact last delivered coordinate when an error or cancellation aborts mid-gesture, and stages sample 0
+    /// in `tentative_contact` (used ONLY by `close()` RELEASE, never `confirmed_contact()` / `lost_contact`).
+    #[tokio::test]
+    async fn drag_tracks_real_last_contact_on_failure_and_cancellation() {
+        // 1. Happy path: sends `steps` samples + final contact + release and ends with both contact fields None.
+        let mut rec = InputRecovery::default();
+        let mut log = Vec::new();
+        let mut sender = FnTouch(|state, x, y| {
+            log.push((state, x, y));
+            Ok(())
+        });
+        send_drag_samples(&mut rec, (100, 200), (500, 600), 4, Duration::ZERO, &mut sender).await.unwrap();
+        assert_eq!(rec.confirmed_contact(), None);
+        assert_eq!(rec.tentative_contact, None);
+        assert_eq!(log.len(), 6);
+        assert_eq!(log[0], (TOUCHSCREEN_STATE_CONTACT, 100, 200));
+        assert_eq!(log[4], (TOUCHSCREEN_STATE_CONTACT, 500, 600));
+        assert_eq!(log[5], (TOUCHSCREEN_STATE_RELEASE, 500, 600));
+
+        // 2. Failure on sample #3 (after sample #2 succeeded at (300, 400)): confirmed `contact` retains (300, 400).
+        let mut rec = InputRecovery::default();
+        let mut count = 0usize;
+        let mut sender = FnTouch(|_s, _x, _y| {
+            count += 1;
+            if count == 4 {
+                return Err(DeviceError::Idevice("link dropped mid-drag".into()));
+            }
+            Ok(())
+        });
+        let err =
+            send_drag_samples(&mut rec, (100, 200), (500, 600), 4, Duration::ZERO, &mut sender).await.unwrap_err();
+        assert!(err.to_string().contains("link dropped mid-drag"));
+        assert_eq!(
+            rec.confirmed_contact(),
+            Some((300, 400)),
+            "must record exact last delivered point, not None or start"
+        );
+        assert_eq!(rec.tentative_contact, None);
+
+        // 3. Failure on the final RELEASE after final CONTACT at (500, 600): confirmed `contact` retains (500, 600).
+        let mut rec = InputRecovery::default();
+        let mut sender = FnTouch(|state, _x, _y| {
+            if state == TOUCHSCREEN_STATE_RELEASE {
+                return Err(DeviceError::Idevice("release failed".into()));
+            }
+            Ok(())
+        });
+        let err =
+            send_drag_samples(&mut rec, (100, 200), (500, 600), 4, Duration::ZERO, &mut sender).await.unwrap_err();
+        assert!(err.to_string().contains("release failed"));
+        assert_eq!(rec.confirmed_contact(), Some((500, 600)));
+
+        // 4. Mid-drag future cancellation during sleep between samples leaves the exact last delivered coordinate.
+        let mut rec = InputRecovery::default();
+        {
+            let mut sent = 0usize;
+            let mut sender = FnTouch(|_s, _x, _y| {
+                sent += 1;
+                Ok(())
+            });
+            let fut = send_drag_samples(&mut rec, (100, 200), (500, 600), 4, Duration::from_secs(10), &mut sender);
+            let res = tokio::time::timeout(Duration::from_millis(20), fut).await;
+            assert!(res.is_err(), "drag should be cancelled during inter-sample sleep");
+            assert_eq!(sent, 1);
+        }
+        assert_eq!(rec.confirmed_contact(), Some((100, 200)), "confirmed sample 0 stays in contact for recovery");
+        assert_eq!(rec.tentative_contact, None);
+
+        // 5. Cancellation while sample 0 itself is mid-await: `contact` / `confirmed_contact()` MUST remain `None`
+        //    (so a stalled tunnel never causes a phantom `finish_at` tap on the next session), while `tentative_contact`
+        //    holds the start point so `close()` still sends a harmless RELEASE.
+        struct PendingTouch;
+        impl TouchSender for PendingTouch {
+            async fn send_touch(&mut self, _state: u8, _x: u16, _y: u16) -> Result<()> {
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+        }
+        let mut rec = InputRecovery::default();
+        {
+            let mut sender = PendingTouch;
+            let fut = send_drag_samples(&mut rec, (100, 200), (500, 600), 4, Duration::ZERO, &mut sender);
+            assert!(tokio::time::timeout(Duration::from_millis(20), fut).await.is_err());
+        }
+        assert_eq!(rec.contact, None, "unconfirmed sample 0 must NOT promote into confirmed contact");
+        assert_eq!(rec.confirmed_contact(), None, "hid_contact() / lost_contact must NOT return tentative sample 0");
+        assert_eq!(rec.tentative_contact, Some((100, 200)), "sample 0 cancellation stages start in tentative_contact");
+        assert_eq!(
+            rec.take_close_actions(),
+            vec![CloseAction::LiftFinger(100, 200)],
+            "close() must still lift tentative contact with a harmless RELEASE"
+        );
+        assert!(rec.take_close_actions().is_empty());
+
+        // 6. Immediate error on sample 0 leaves both `contact` and `tentative_contact` as `None`.
+        let mut rec = InputRecovery::default();
+        let mut err_sender = FnTouch(|_s, _x, _y| Err(DeviceError::Idevice("sample 0 failed".into())));
+        assert!(send_drag_samples(&mut rec, (100, 200), (500, 600), 4, Duration::ZERO, &mut err_sender).await.is_err());
+        assert_eq!(rec.confirmed_contact(), None);
+        assert_eq!(rec.tentative_contact, None);
+        assert!(rec.take_close_actions().is_empty());
+    }
+
+    /// B1-18: `InputRecovery::take_close_actions` releases any held modifier before lifting a finger, uses
+    /// `contact.or(tentative_contact)` for `close()`, and keeps `confirmed_contact()` strictly separate from
+    /// `tentative_contact` so `lost_contact` / `finish_at` cannot phantom-tap an unconfirmed drag start.
+    #[test]
+    fn close_cleanup_releases_held_modifier_and_distinguishes_confirmed_vs_tentative_contact() {
+        let mut tentative_only =
+            InputRecovery { contact: None, tentative_contact: Some((120, 340)), held_modifier: Some(KEY_LEFT_SHIFT) };
+        assert_eq!(tentative_only.confirmed_contact(), None, "lost_contact must ignore tentative_contact");
+        assert_eq!(
+            tentative_only.take_close_actions(),
+            vec![CloseAction::ReleaseModifier(KEY_LEFT_SHIFT), CloseAction::LiftFinger(120, 340)]
+        );
+        assert_eq!(tentative_only, InputRecovery::default());
+
+        let mut both = InputRecovery {
+            contact: Some((500, 600)),
+            tentative_contact: Some((120, 340)),
+            held_modifier: Some(KEY_LEFT_GUI),
+        };
+        assert_eq!(both.confirmed_contact(), Some((500, 600)));
+        assert_eq!(
+            both.take_close_actions(),
+            vec![CloseAction::ReleaseModifier(KEY_LEFT_GUI), CloseAction::LiftFinger(500, 600)]
+        );
+        assert_eq!(both, InputRecovery::default());
+    }
+
+    /// B1-18: `send_keys_with` and `send_command_shortcut_with` send a compensating modifier Up whenever a shifted or
+    /// Command-modified key fails on Down/Up, AND recover via `held_modifier` when a future is dropped/cancelled
+    /// between modifier Down and modifier Up.
+    #[tokio::test]
+    async fn send_keys_releases_shift_when_shifted_key_fails_mid_sequence() {
+        const KEY_A: u64 = 0x04;
+        const KEY_B: u64 = 0x05;
+
+        // Case 1: failure on shifted key Down -> must still send KEY_LEFT_SHIFT Up and clear held_modifier.
+        let mut held = None;
+        let mut events = Vec::new();
+        let mut sender = FnKey(|usage, state| {
+            events.push((usage, state));
+            if usage == KEY_A && matches!(state, ButtonState::Down) {
+                return Err(DeviceError::Idevice("key down failed".into()));
+            }
+            Ok(())
+        });
+        let err = send_keys_with(&mut held, vec![(KEY_A, true)], Duration::ZERO, &mut sender).await.unwrap_err();
+        assert!(err.to_string().contains("key down failed"));
+        assert_eq!(held, None, "successful compensating Shift Up clears held_modifier");
+        assert!(
+            matches!(
+                events.as_slice(),
+                [(KEY_LEFT_SHIFT, ButtonState::Down), (KEY_A, ButtonState::Down), (KEY_LEFT_SHIFT, ButtonState::Up)]
+            ),
+            "unexpected event sequence: {events:?}"
+        );
+
+        // Case 2: failure on shifted key Up -> must still send KEY_LEFT_SHIFT Up and clear held_modifier.
+        let mut held = None;
+        let mut events = Vec::new();
+        let mut sender = FnKey(|usage, state| {
+            events.push((usage, state));
+            if usage == KEY_A && matches!(state, ButtonState::Up) {
+                return Err(DeviceError::Idevice("key up failed".into()));
+            }
+            Ok(())
+        });
+        let err = send_keys_with(&mut held, vec![(KEY_A, true)], Duration::ZERO, &mut sender).await.unwrap_err();
+        assert!(err.to_string().contains("key up failed"));
+        assert_eq!(held, None);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    (KEY_LEFT_SHIFT, ButtonState::Down),
+                    (KEY_A, ButtonState::Down),
+                    (KEY_A, ButtonState::Up),
+                    (KEY_LEFT_SHIFT, ButtonState::Up)
+                ]
+            ),
+            "unexpected event sequence: {events:?}"
+        );
+
+        // Case 3: future cancelled while awaiting `KEY_A Down` after `KEY_LEFT_SHIFT Down` -> `held_modifier` stays
+        // `Some(KEY_LEFT_SHIFT)` and the next `send_keys_with` emits `KEY_LEFT_SHIFT Up` BEFORE typing `KEY_B`.
+        struct PendOn {
+            target_usage: u64,
+            events: Vec<(u64, ButtonState)>,
+        }
+        impl KeySender for PendOn {
+            async fn send_key(&mut self, usage: u64, state: ButtonState) -> Result<()> {
+                self.events.push((usage, state));
+                if usage == self.target_usage && matches!(state, ButtonState::Down) {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        }
+        let mut held = None;
+        let mut pend = PendOn { target_usage: KEY_A, events: Vec::new() };
+        {
+            let fut = send_keys_with(&mut held, vec![(KEY_A, true)], Duration::ZERO, &mut pend);
+            assert!(tokio::time::timeout(Duration::from_millis(20), fut).await.is_err());
+        }
+        assert_eq!(held, Some(KEY_LEFT_SHIFT), "cancelled shifted key must leave KEY_LEFT_SHIFT in held_modifier");
+        assert!(matches!(pend.events.as_slice(), [(KEY_LEFT_SHIFT, ButtonState::Down), (KEY_A, ButtonState::Down)]));
+
+        let mut follow = Vec::new();
+        let mut next_sender = FnKey(|usage, state| {
+            follow.push((usage, state));
+            Ok(())
+        });
+        send_keys_with(&mut held, vec![(KEY_B, false)], Duration::ZERO, &mut next_sender).await.unwrap();
+        assert_eq!(held, None);
+        assert!(
+            matches!(
+                follow.as_slice(),
+                [(KEY_LEFT_SHIFT, ButtonState::Up), (KEY_B, ButtonState::Down), (KEY_B, ButtonState::Up)]
+            ),
+            "next send_keys must release leftover Shift first: {follow:?}"
+        );
+
+        // Case 4: future cancelled during `command_shortcut` after `KEY_LEFT_GUI Down` -> next call releases Cmd first.
+        let mut held = None;
+        let mut pend_cmd = PendOn { target_usage: KEY_V, events: Vec::new() };
+        {
+            let fut = send_command_shortcut_with(&mut held, KEY_V, &mut pend_cmd);
+            assert!(tokio::time::timeout(Duration::from_millis(20), fut).await.is_err());
+        }
+        assert_eq!(held, Some(KEY_LEFT_GUI), "cancelled command shortcut must leave KEY_LEFT_GUI in held_modifier");
+
+        let mut follow_cmd = Vec::new();
+        let mut next_sender = FnKey(|usage, state| {
+            follow_cmd.push((usage, state));
+            Ok(())
+        });
+        send_keys_with(&mut held, vec![(KEY_B, false)], Duration::ZERO, &mut next_sender).await.unwrap();
+        assert_eq!(held, None);
+        assert!(
+            matches!(
+                follow_cmd.as_slice(),
+                [(KEY_LEFT_GUI, ButtonState::Up), (KEY_B, ButtonState::Down), (KEY_B, ButtonState::Up)]
+            ),
+            "next send_keys must release leftover Cmd first: {follow_cmd:?}"
+        );
     }
 }

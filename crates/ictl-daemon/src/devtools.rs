@@ -154,10 +154,9 @@ impl Daemon {
     async fn process_name(&self, g: &mut Inner, process: &str) -> String {
         for system in [false, true] {
             if let Ok(apps) = self.list_apps(g, system).await
-                && let Some(a) = apps.iter().find(|a| a.bundle_id == process || a.name == process)
-                && !a.executable.is_empty()
+                && let Some(exe) = executable_for_process(process, &apps)
             {
-                return a.executable.clone();
+                return exe;
             }
         }
         process.to_owned()
@@ -233,7 +232,7 @@ impl Daemon {
         // Wi-Fi disappearance that advanced the attachment generation without dropping `g.dev`).
         let mut g = self.inner.lock().await;
         if pass.same_lease() && g.conn.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&device.udid)) {
-            g.dev.apps.clear();
+            g.dev.invalidate_apps();
         }
         Ok(ictl_l10n::trf!("已安装 {path}", "Installed {path}"))
     }
@@ -251,7 +250,7 @@ impl Daemon {
             release.notified().await;
             return Ok(bid);
         }
-        g.dev.apps.clear();
+        g.dev.invalidate_apps();
         let mut all = self.list_apps(g, false).await?;
         all.extend(self.list_apps(g, true).await?);
         let bid = uninstall_target(app, &all)?;
@@ -321,14 +320,18 @@ fn uninstall_target(app: &str, apps: &[AppInfo]) -> Result<String, String> {
     if let Some(a) = apps.iter().find(|a| a.bundle_id.eq_ignore_ascii_case(app)) {
         return Ok(a.bundle_id.clone());
     }
-    let exact: Vec<&AppInfo> = apps.iter().filter(|a| a.name.eq_ignore_ascii_case(app)).collect();
+    let exact: Vec<&AppInfo> = apps.iter().filter(|a| !a.hidden && a.name.eq_ignore_ascii_case(app)).collect();
     let line = |a: &&AppInfo| format!("{}\t{}", a.name, a.bundle_id);
     match exact.as_slice() {
         [one] => Ok(one.bundle_id.clone()),
         [] => {
             let needle = app.to_lowercase();
-            let similar: Vec<String> =
-                apps.iter().filter(|a| a.name.to_lowercase().contains(&needle)).take(5).map(|a| line(&a)).collect();
+            let similar: Vec<String> = apps
+                .iter()
+                .filter(|a| !a.hidden && a.name.to_lowercase().contains(&needle))
+                .take(5)
+                .map(|a| line(&a))
+                .collect();
             Err(if similar.is_empty() {
                 ictl_l10n::trf!(
                     "没有装 \"{app}\"(卸载要用 Bundle ID 或完整的 App 名字),用 iphone_list_apps 查看",
@@ -349,6 +352,16 @@ fn uninstall_target(app: &str, apps: &[AppInfo]) -> Result<String, String> {
             many.iter().map(line).collect::<Vec<_>>().join("\n")
         )),
     }
+}
+
+/// Resolves a log-filter `process` (bundle ID or visible display name) to its executable name.
+/// Hidden system services (`SBAppTags: ["hidden"]`, e.g. `com.apple.CarPlaySettings` sorted ahead of
+/// `com.apple.Preferences`) are skipped on display-name matching while still reachable by explicit bundle ID.
+fn executable_for_process(process: &str, apps: &[AppInfo]) -> Option<String> {
+    apps.iter()
+        .find(|a| a.bundle_id == process || (!a.hidden && a.name == process))
+        .filter(|a| !a.executable.is_empty())
+        .map(|a| a.executable.clone())
 }
 
 /// The WDA runner this daemon signed, or any other WebDriverAgent build
@@ -463,12 +476,21 @@ mod tests {
             executable: String::new(),
             path: String::new(),
             schemes: Vec::new(),
+            hidden: false,
         };
         let apps = [
             app("Test Flight", "com.apple.TestFlight"),
             app("MyTest", "com.example.mytest"),
             app("Notes", "com.apple.mobilenotes"),
             app("Notes", "com.other.notes"),
+            AppInfo {
+                name: "PDUIApp".into(),
+                bundle_id: "com.apple.PDUIApp".into(),
+                executable: "PDUIApp".into(),
+                path: "/Applications/PDUIApp.app".into(),
+                schemes: Vec::new(),
+                hidden: true,
+            },
         ];
         assert!(uninstall_target("", &apps).is_err(), "empty must not match the first app");
         assert!(uninstall_target("  ", &apps).is_err());
@@ -478,6 +500,38 @@ mod tests {
         assert!(e.contains("com.apple.TestFlight") && e.contains("com.example.mytest"), "{e}");
         assert!(uninstall_target("Notes", &apps).unwrap_err().contains("com.other.notes"), "ambiguous");
         assert!(uninstall_target("com.not.installed", &apps).is_err());
+        let hidden_err = uninstall_target("PDUIApp", &apps).unwrap_err();
+        assert!(
+            !hidden_err.contains("com.apple.PDUIApp"),
+            "hidden system app must not match display name: {hidden_err}"
+        );
+    }
+
+    #[test]
+    fn process_name_skips_hidden_system_service_sharing_display_name() {
+        // System apps are sorted by `(name, bundle_id)`, so hidden `com.apple.CarPlaySettings` precedes
+        // visible `com.apple.Preferences` when both share the display name "设置" / "Settings".
+        let apps = [
+            AppInfo {
+                name: "设置".into(),
+                bundle_id: "com.apple.CarPlaySettings".into(),
+                executable: "CarPlaySettings".into(),
+                path: "/Applications/CarPlaySettings.app".into(),
+                schemes: Vec::new(),
+                hidden: true,
+            },
+            AppInfo {
+                name: "设置".into(),
+                bundle_id: "com.apple.Preferences".into(),
+                executable: "Preferences".into(),
+                path: "/Applications/Preferences.app".into(),
+                schemes: Vec::new(),
+                hidden: false,
+            },
+        ];
+        assert_eq!(executable_for_process("设置", &apps).as_deref(), Some("Preferences"));
+        assert_eq!(executable_for_process("com.apple.CarPlaySettings", &apps).as_deref(), Some("CarPlaySettings"));
+        assert_eq!(executable_for_process("com.apple.Preferences", &apps).as_deref(), Some("Preferences"));
     }
 
     #[test]

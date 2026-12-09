@@ -945,14 +945,13 @@ mod tests {
             let Claim::Got(l) = try_claim(&d.cfg.devices_dir(), A, Holder::instance("default")).unwrap() else {
                 panic!()
             };
-            *d.claim_for.lock().unwrap() = Some(A.into());
-            *d.claimed.lock().unwrap() = Some(l);
+            d.claimer.seed_for_test(A, l);
             let mut g = d.inner.lock().await;
             g.conn.connected = vec![usb(B, 2)];
             assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Device(u) if u.udid == B));
             drop(g);
             assert!(free(&d, A), "let go of");
-            assert!(d.claim_for.lock().unwrap().is_none());
+            assert!(d.claimer.target().is_none());
             crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;

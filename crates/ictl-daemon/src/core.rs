@@ -581,12 +581,8 @@ pub struct Daemon {
     /// Held while the selected device changes, and while a task is opened (docs/dev/multi-instance-plan.md 4.1):
     /// waited for before taking the device lock. Supervision checks this latch before taking `inner`.
     pub(crate) select_latch: tokio::sync::Mutex<()>,
-    /// A lease taken in the background after a probe let go of it, for the next round ([`crate::lease`])
-    pub(crate) claimed: std::sync::Mutex<Option<crate::lease::Lease>>,
-    /// The device that background claim is for; another chosen meanwhile cancels it (what it gets is let go of)
-    pub(crate) claim_for: std::sync::Mutex<Option<String>>,
-    /// That background claim is under way
-    pub(crate) claiming: std::sync::atomic::AtomicBool,
+    /// Background probe-lease retry coordinator ([`crate::claim::Claimer`]).
+    pub(crate) claimer: Arc<crate::claim::Claimer>,
     /// At most this many other devices' details are read at once
     pub(crate) probes: Arc<tokio::sync::Semaphore>,
     /// The `wda-bridge` connections open ([`crate::forward`])
@@ -1006,9 +1002,7 @@ impl Daemon {
             resigning: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cert_healing: std::sync::Mutex::new(HashSet::new()),
             select_latch: tokio::sync::Mutex::new(()),
-            claimed: std::sync::Mutex::new(None),
-            claim_for: std::sync::Mutex::new(None),
-            claiming: std::sync::atomic::AtomicBool::new(false),
+            claimer: Arc::default(),
             probes: Arc::new(tokio::sync::Semaphore::new(crate::devices::PROBES_AT_ONCE)),
             forwards: Arc::default(),
             task_opening: std::sync::atomic::AtomicUsize::new(0),

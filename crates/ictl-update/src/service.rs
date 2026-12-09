@@ -339,9 +339,26 @@ fn write_service_file(path: &Path, content: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Takes group and other write access off our service file at `path`, if it is a regular file of this user's: one
+/// written before [`write_service_file`] under `umask 0002` is 0664, which [`managed`] doesn't trust. Anything else is
+/// left as it is
+fn tighten_service_file(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = path.symlink_metadata()?;
+    if meta.is_file() && meta.uid() == uid() && meta.mode() & 0o022 != 0 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(meta.mode() & 0o777 & !0o022))?;
+    }
+    Ok(())
+}
+
 /// Sets up our own service for this program, unless one already exists, and starts it
 pub fn install() -> anyhow::Result<Service> {
     if let Some(s) = find() {
+        match &s {
+            Service::Launchd { plist, ours: true, .. } => tighten_service_file(plist)?,
+            Service::Systemd { ours: true, .. } => tighten_service_file(&our_unit())?,
+            _ => {}
+        }
         start(&s)?;
         return Ok(s);
     }
@@ -1111,6 +1128,32 @@ mod tests {
         assert_eq!(mode, 0o644, "replaced service file must be 0644, got {mode:04o}");
         assert_eq!(std::fs::read_to_string(&nested).unwrap(), updated);
         assert!(managed_at(&nested, svc, exe).is_ok());
+    }
+
+    /// #325: `service install` finds a service already there and keeps it; one written under `umask 0002` loses its
+    /// group write access then, so `update` trusts it again. A symlink isn't followed
+    #[test]
+    fn an_existing_group_writable_service_file_is_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| std::fs::symlink_metadata(p).unwrap().mode() & 0o777;
+        let exe = Path::new("/usr/local/bin/iphone-control");
+        let unit = dir.path().join("iphone-control.service");
+        std::fs::write(&unit, format!("[Service]\nExecStart={} daemon\n", exe.display())).unwrap();
+        let svc = Service::Systemd { unit: UNIT.into(), ours: true };
+        for (before, after) in [(0o664, 0o644), (0o666, 0o644), (0o600, 0o600), (0o644, 0o644)] {
+            std::fs::set_permissions(&unit, std::fs::Permissions::from_mode(before)).unwrap();
+            tighten_service_file(&unit).unwrap();
+            assert_eq!(mode(&unit), after, "{before:04o}");
+            assert!(managed_at(&unit, svc.clone(), exe).is_ok(), "{before:04o}");
+        }
+        let target = dir.path().join("elsewhere");
+        std::fs::write(&target, b"").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let link = dir.path().join("link.service");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        tighten_service_file(&link).unwrap();
+        assert_eq!(mode(&target), 0o666, "a symlink's target is not changed");
     }
 
     #[test]

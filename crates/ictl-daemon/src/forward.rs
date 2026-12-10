@@ -120,25 +120,28 @@ impl Daemon {
         &self,
         udid: &str,
     ) -> Result<(impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin, crate::admission::Pass, Open), String> {
-        let _latch = self.select_latch.lock().await;
-        if self.tasks.active().is_some() {
-            return Err(ictl_l10n::tr!(
-                "有任务进行中，不开 WDA 桥接（任务的范围、暂停和接管管不到桥接上的操作）；任务结束后再试",
-                "A task is active, so no WDA bridge is opened (the task's scope, pause and takeover can't reach what goes through a bridge); try again once it ends"
-            )
-            .into());
-        }
+        let lock = self
+            .lock_select_inner_if(|| -> Result<(), String> {
+                if self.tasks.active().is_some() {
+                    return Err(ictl_l10n::tr!(
+                        "有任务进行中，不开 WDA 桥接（任务的范围、暂停和接管管不到桥接上的操作）；任务结束后再试",
+                        "A task is active, so no WDA bridge is opened (the task's scope, pause and takeover can't reach what goes through a bridge); try again once it ends"
+                    )
+                    .into());
+                }
+                Ok(())
+            })
+            .await?;
         let (device, pass) = {
-            let g = self.inner.lock().await;
-            let device = g
+            let device = lock
                 .conn
                 .device()
                 .cloned()
-                .filter(|d| d.udid.eq_ignore_ascii_case(udid) && g.conn.lease().is_some_and(|l| l.is_for(udid)))
+                .filter(|d| d.udid.eq_ignore_ascii_case(udid) && lock.conn.lease().is_some_and(|l| l.is_for(udid)))
                 .ok_or_else(|| {
                     ictl_l10n::trf!("这个实例没有在控制 {udid}", "This instance isn't controlling {udid}")
                 })?;
-            if g.waiting() || device.link() != ictl_device::Link::Usb || self.usb_route_invalidated(&g) {
+            if lock.waiting() || device.link() != ictl_device::Link::Usb || self.usb_route_invalidated(&lock) {
                 return Err(ictl_l10n::tr!(
                     "WDA 桥接仅支持 USB，请用数据线连接并等待 USB 就绪",
                     "The WDA bridge requires USB. Connect the cable and wait for USB to be ready"
@@ -147,10 +150,11 @@ impl Daemon {
             }
             (device, self.gate.admit(None)?)
         };
+        let latch = lock.release_inner();
         let open = self.forwards.open();
         // Release the selection latch before network/usbmuxd I/O so supervision, switches, and task opens aren't
         // stalled by a slow connect_port; `open` is already counted, so `TaskOpen::end_all` cancels us via `ended()`.
-        drop(_latch);
+        drop(latch);
         let phone = tokio::select! {
             biased;
             () = pass.revoked() => return Err(crate::admission::switching()),

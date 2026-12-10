@@ -604,7 +604,7 @@ async fn task_stream_with_timeout(
 ) {
     // a task is opened with the selection latch held, from the check to the registration: a switch can't come in
     // between and leave it bound to the device of before (docs/dev/multi-instance-plan.md 4.1)
-    let latch = matches!(req, protocol::Request::TaskOpen { .. }).then(|| daemon.select_latch.lock());
+    let latch = matches!(req, protocol::Request::TaskOpen { .. }).then(|| daemon.lock_select_latch());
     // counted before the update intent is looked at, until the task is listed (or refused): an update that wrote
     // the intent waits for none being counted, then finds every task there is
     let opening = matches!(req, protocol::Request::TaskOpen { .. }).then(|| Opening::new(&daemon.task_opening));
@@ -626,22 +626,25 @@ async fn task_stream_with_timeout(
             "An update is being prepared, so no new task is opened now; try again after it"
         )
         .into()),
-        protocol::Request::TaskOpen { title, owner, apps } => match daemon.resolve_scope(&apps).await {
-            Err(m) => Err(m),
-            Ok(apps) => daemon
-                .tasks
-                .open(&title, &owner, daemon.controlled_udid().as_deref(), apps, peer)
-                .map(|(t, token)| {
-                    daemon.log.log(&ictl_l10n::log_trf!(
-                        "开始任务 {}（{owner}）：{title}",
-                        "Task {} started ({owner}): {title}",
-                        t.id()
-                    ));
-                    let opened = protocol::TaskOpened { id: t.id().to_owned(), token };
-                    (t, Some(opened))
-                })
-                .map_err(crate::error::Error::from),
-        },
+        protocol::Request::TaskOpen { title, owner, apps } => {
+            let latch = held.as_ref().expect("TaskOpen holds select_latch");
+            match daemon.resolve_scope(latch, &apps).await {
+                Err(m) => Err(m),
+                Ok(apps) => daemon
+                    .tasks
+                    .open(&title, &owner, daemon.controlled_udid().as_deref(), apps, peer)
+                    .map(|(t, token)| {
+                        daemon.log.log(&ictl_l10n::log_trf!(
+                            "开始任务 {}（{owner}）：{title}",
+                            "Task {} started ({owner}): {title}",
+                            t.id()
+                        ));
+                        let opened = protocol::TaskOpened { id: t.id().to_owned(), token };
+                        (t, Some(opened))
+                    })
+                    .map_err(crate::error::Error::from),
+            }
+        }
         protocol::Request::TaskEvents { id } => daemon
             .tasks
             .get(&id)
@@ -1423,6 +1426,72 @@ mod tests {
                     .unwrap();
                 assert!(!task.is_active(), "stalled opener disconnect must abandon the lease task");
                 drop(stalled_peer);
+                core::tests::cleanup_test_daemon(&d, dir);
+            })
+            .await;
+    }
+
+    /// Kills M7: opening an unscoped task (`apps = []`) over `task_stream` acquires `select_latch` without locking
+    /// `inner` (so an in-flight device operation holding `inner` never delays unscoped `TaskOpen`), while opening a
+    /// scoped task (`apps` non-empty) waits for `inner` under `select_latch` to resolve the scope.
+    #[tokio::test]
+    async fn unscoped_task_open_skips_inner_while_scoped_task_open_waits_for_inner() {
+        use std::time::Duration;
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (d, dir) = core::tests::test_daemon("task-open-inner");
+                d.fake_controlled("00008130-00000000000000AA");
+                let listener = tokio::net::UnixListener::bind(&d.cfg.socket).unwrap();
+                let socket = d.cfg.socket.clone();
+                let daemon = d.clone();
+                tokio::task::spawn_local(async move {
+                    let shutdown = daemon.bg.token();
+                    while let Ok((s, _)) = listener.accept().await {
+                        tokio::task::spawn_local(serve_conn(daemon.clone(), s, shutdown.clone()));
+                    }
+                });
+
+                // 1. Unscoped TaskOpen must succeed promptly even while `inner` is held by another operation.
+                let held_inner = d.inner.lock().await;
+                let (opened, events) = tokio::time::timeout(
+                    Duration::from_millis(300),
+                    protocol::open_task(&socket, "unscoped", "test", &[]),
+                )
+                .await
+                .expect("unscoped TaskOpen must not block on held inner")
+                .unwrap();
+                assert!(!opened.id.is_empty());
+                assert!(!d.is_select_latch_held(), "select_latch must be released after TaskOpen");
+                drop(events);
+                // Wait until the opener disconnect cleans up the active task.
+                for _ in 0..20 {
+                    if d.tasks.active().is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert!(d.tasks.active().is_none());
+
+                // 2. Scoped TaskOpen MUST wait for `inner` under `select_latch`, then complete once `inner` drops.
+                let sock2 = socket.clone();
+                let scoped = tokio::task::spawn_local(async move {
+                    let apps = vec!["com.apple.Preferences".to_owned()];
+                    protocol::open_task(&sock2, "scoped", "test", &apps).await
+                });
+                // Give the server task a moment to acquire `select_latch` and block on `inner`.
+                let deadline = Instant::now() + Duration::from_secs(1);
+                while !d.is_select_latch_held() {
+                    assert!(Instant::now() < deadline, "scoped TaskOpen should acquire select_latch");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert!(!scoped.is_finished(), "scoped TaskOpen must wait on held inner to resolve scope");
+                drop(held_inner);
+                let (opened2, events2) =
+                    tokio::time::timeout(Duration::from_secs(1), scoped).await.unwrap().unwrap().unwrap();
+                assert!(!opened2.id.is_empty());
+                drop(events2);
+
                 core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;

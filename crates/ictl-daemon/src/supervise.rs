@@ -80,11 +80,10 @@ impl Daemon {
             }
         };
         // Acquire in the same `select_latch -> inner` order as `select_from` and `task_stream` so a
-        // held selection latch skips the round immediately without polling usbmuxd or fighting `inner`.
+        // held selection latch skips the round immediately without polling usbmuxd or touching `inner`.
         // Do not beat the watchdog here: a legitimate switch/task-open finishes well within STUCK_AFTER (600 s),
         // whereas a wedged latch must not silence the watchdog forever.
-        let Ok(latch) = self.select_latch.try_lock() else { return false };
-        let Ok(mut guard) = self.inner.try_lock() else { return false };
+        let Some(mut guard) = self.try_lock_select_inner() else { return false };
         let g = &mut *guard;
         self.maybe_block_identity(g).await;
 
@@ -149,22 +148,21 @@ impl Daemon {
         };
         self.maybe_block_identity(g).await;
         self.note_connected(g, devices).await;
-        self.tick_connected_locked(guard, latch).await
+        self.tick_connected_locked(guard).await
     }
 
     #[cfg(test)]
-    async fn tick_connected<'a>(self: &'a Arc<Self>, guard: tokio::sync::MutexGuard<'a, Inner>) -> bool {
-        let Ok(latch) = self.select_latch.try_lock() else {
+    async fn tick_connected(self: &Arc<Self>) -> bool {
+        let Some(guard) = self.try_lock_select_inner() else {
             return false;
         };
-        self.tick_connected_locked(guard, latch).await
+        self.tick_connected_locked(guard).await
     }
 
     /// TaskOpen reads the published device under the same latch. Keep selection and publication atomic with it.
     async fn tick_connected_locked<'a>(
         self: &'a Arc<Self>,
-        mut guard: tokio::sync::MutexGuard<'a, Inner>,
-        _latch: tokio::sync::MutexGuard<'a, ()>,
+        mut guard: crate::core::locks::SelectInnerGuard<'a>,
     ) -> bool {
         let g = &mut *guard;
         if self.gate.check_open().is_ok() {
@@ -645,23 +643,25 @@ mod connection_tests {
         g.persisted.set_wifi("A", true);
         g.conn.connected = vec![usb];
         d.publish(&g);
+        drop(g);
         let stream = d.gate.admit(None).unwrap();
-        let opening = d.select_latch.lock().await;
-        assert!(!tokio::time::timeout(Duration::ZERO, d.tick_connected(g)).await.expect("yield Inner to TaskOpen"));
-        let g = d.inner.try_lock().expect("TaskOpen can resolve its scope under Inner");
+        let opening = d.lock_select_latch().await;
+        assert!(!tokio::time::timeout(Duration::ZERO, d.tick_connected()).await.expect("yield Inner to TaskOpen"));
+        let g = opening.lock_inner_ref().await;
         let (task, _) = d.tasks.open("screen", "test", d.controlled_udid().as_deref(), vec![], None).unwrap();
+        drop(g);
         drop(opening);
 
-        let (ran, ()) = tokio::join!(d.tick_connected(g), async {
+        let (ran, ()) = tokio::join!(d.tick_connected(), async {
             tokio::time::timeout(Duration::from_secs(2), stream.revoked()).await.expect("the handoff began draining");
-            assert!(d.select_latch.try_lock().is_err(), "TaskOpen must wait until the new selection is published");
+            assert!(d.is_select_latch_held(), "TaskOpen must wait until the new selection is published");
             let mut g = d.inner.try_lock().expect("a forced revoke can retire Wi-Fi during the drain");
             d.block_wifi(&mut g, "A").await;
             drop(stream);
         });
         assert!(ran && task.is_active());
         assert!(d.controlled_udid().is_none());
-        assert!(d.select_latch.try_lock().is_ok());
+        assert!(!d.is_select_latch_held());
         crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
@@ -772,7 +772,7 @@ mod connection_tests {
     #[tokio::test]
     async fn tick_skips_immediately_when_select_latch_is_held() {
         let (d, dir) = test_daemon("supervision-latch-first");
-        let _latch = d.select_latch.lock().await;
+        let _latch = d.lock_select_latch().await;
         // Even while inner is unlocked, tick() must check select_latch first and return false without taking inner
         // or calling list_endpoints().
         let ran = tokio::time::timeout(Duration::from_millis(200), d.clone().tick())

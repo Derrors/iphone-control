@@ -9,17 +9,20 @@ use crate::protocol::SetupStepKind;
 
 impl Daemon {
     pub(crate) async fn setup_step(&self, udid: &str, step: SetupStepKind) -> crate::error::Result<String> {
-        let _latch = self.select_latch.lock().await;
-        if let Some(t) = self.tasks.active() {
-            drop(t);
-            return Err(ictl_l10n::tr!(
-                "有任务进行中，不做设置步骤；先停止任务",
-                "A task is active, so the setup step wasn't done; stop the task first"
-            )
-            .into());
-        }
-        self.gate.check_open()?;
-        let g = self.inner.lock().await;
+        let g = self
+            .lock_select_inner_if(|| -> crate::error::Result<()> {
+                if let Some(t) = self.tasks.active() {
+                    drop(t);
+                    return Err(ictl_l10n::tr!(
+                        "有任务进行中，不做设置步骤；先停止任务",
+                        "A task is active, so the setup step wasn't done; stop the task first"
+                    )
+                    .into());
+                }
+                self.gate.check_open()?;
+                Ok(())
+            })
+            .await?;
         if !g.conn.lease().is_some_and(|l| l.is_for(udid)) {
             return Err(ictl_l10n::trf!(
                 "这个实例没有在控制 {udid}，不能替它做设置",

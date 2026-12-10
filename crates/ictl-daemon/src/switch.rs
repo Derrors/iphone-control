@@ -16,6 +16,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::core::locks::{Gone, SelectInnerGuard, cancelled};
 use crate::core::{Daemon, Inner, device_label};
 use crate::devices::resolve_device;
 use crate::lease::{Claim, Lease};
@@ -38,31 +39,9 @@ fn handoff_backoff_delay(timeouts: u32) -> Duration {
 
 type Result<T> = crate::error::Result<T>;
 
-/// The caller's going away ([`crate::core::CallCtx::gone`])
-type Gone = Option<tokio::sync::oneshot::Receiver<()>>;
-
 /// The caller went away (`select` aborted at Ctrl-C): nothing more is done, and nothing written
 fn left(gone: &mut Gone) -> bool {
     gone.as_mut().is_some_and(|g| g.try_recv().is_ok())
-}
-
-fn cancelled() -> crate::error::Error {
-    ictl_l10n::tr!("调用方已取消，没有切换", "The caller cancelled; not switched").into()
-}
-
-/// `lock`, unless the caller goes away first
-async fn lock_or_gone<'a, T>(
-    lock: &'a tokio::sync::Mutex<T>,
-    gone: &mut Gone,
-) -> Result<tokio::sync::MutexGuard<'a, T>> {
-    match gone {
-        Some(g) => tokio::select! {
-            biased;
-            l = lock.lock() => Ok(l),
-            Ok(()) = &mut *g => Err(cancelled()),
-        },
-        None => Ok(lock.lock().await),
-    }
 }
 
 impl Daemon {
@@ -88,14 +67,10 @@ impl Daemon {
         if let Some(n) = self.test_select_entering_latch.lock().unwrap().clone() {
             n.notify_one();
         }
-        let latch = match lock_or_gone(&self.select_latch, &mut ctx.gone).await {
-            Ok(l) => l,
-            Err(e) => return Response::error(e),
-        };
-        if let Some(why) = self.tasks.switch_refused() {
-            return Response::error(why);
-        }
-        let g = match lock_or_gone(&self.inner, &mut ctx.gone).await {
+        let g = match self
+            .lock_select_inner_or_gone(&mut ctx.gone, || self.tasks.switch_refused().map_or(Ok(()), |w| Err(w.into())))
+            .await
+        {
             Ok(g) => g,
             Err(e) => return Response::error(e),
         };
@@ -103,7 +78,7 @@ impl Daemon {
         if let Err(r) = crate::core::dispatch_admit(req, queued_at, ctx, controlled) {
             return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
-        self.select_from_locked(latch, g, query, source, ctx.peer, &mut ctx.gone)
+        self.select_from_locked(g, query, source, ctx.peer, &mut ctx.gone)
             .await
             .map(|t| Response::text_with(t, Outcome::default()))
             .unwrap_or_else(Response::error)
@@ -119,19 +94,16 @@ impl Daemon {
         peer: Option<u32>,
         gone: &mut Gone,
     ) -> Result<String> {
-        let latch = lock_or_gone(&self.select_latch, gone).await?;
         // checked again under the latch: the task check before it was made without
-        if let Some(why) = self.tasks.switch_refused() {
-            return Err(why.into());
-        }
-        let g = lock_or_gone(&self.inner, gone).await?;
-        self.select_from_locked(latch, g, query, source, peer, gone).await
+        let g = self
+            .lock_select_inner_or_gone(gone, || self.tasks.switch_refused().map_or(Ok(()), |w| Err(w.into())))
+            .await?;
+        self.select_from_locked(g, query, source, peer, gone).await
     }
 
     async fn select_from_locked<'a>(
         &'a self,
-        _latch: tokio::sync::MutexGuard<'a, ()>,
-        mut g: tokio::sync::MutexGuard<'a, Inner>,
+        mut g: SelectInnerGuard<'a>,
         query: &str,
         source: Option<&str>,
         peer: Option<u32>,
@@ -159,9 +131,9 @@ impl Daemon {
                     (info, false)
                 } else {
                     let paired = if looks_like_udid(q) {
-                        drop(g);
+                        let latch = g.release_inner();
                         let ok = self.has_pairing_record(q).await;
-                        g = lock_or_gone(&self.inner, gone).await?;
+                        g = latch.lock_inner_or_gone(gone).await?;
                         if left(gone) {
                             return Err(cancelled());
                         }
@@ -243,9 +215,9 @@ impl Daemon {
         }
         // 1. the new lease, without the device lock (a probe may hold it for a moment)
         let holder = self.holder(&g).with_device(Some(&target));
-        drop(g);
+        let latch = g.release_inner();
         let lease = self.claim_for_switch(&target.udid, holder, &label).await?;
-        let g = lock_or_gone(&self.inner, gone).await?;
+        let g = latch.lock_inner_or_gone(gone).await?;
         if was_online && !g.conn.connected.iter().any(|d| d.udid.eq_ignore_ascii_case(&target.udid)) {
             return Err(ictl_l10n::tr!("设备刚刚断开了", "the device just disconnected").into());
         }
@@ -336,9 +308,7 @@ impl Daemon {
         if self.cfg.instance.is_some() {
             return Err(ictl_l10n::tr!("只有默认实例要固定设备", "Only the default instance pins its device").into());
         }
-        let _latch = self.select_latch.lock().await;
-        self.gate.check_open()?;
-        let mut g = self.inner.lock().await;
+        let mut g = self.lock_select_inner_if(|| self.gate.check_open().map_err(crate::error::Error::from)).await?;
         if self.selection_token() != token {
             return Err(ictl_l10n::tr!(
                 "默认实例的设备选择在确认之后变了（或者它重启过），没有固定；重新运行 instance add",
@@ -508,18 +478,18 @@ impl Daemon {
     /// admitted operations need it to publish their results, and revocation must remain immediate.
     pub(crate) async fn drain_for_handoff<'a>(
         &'a self,
-        guard: tokio::sync::MutexGuard<'a, Inner>,
+        guard: SelectInnerGuard<'a>,
         target: &ictl_device::Endpoint,
-    ) -> Option<(tokio::sync::MutexGuard<'a, Inner>, crate::admission::Handoff<'a>)> {
+    ) -> Option<(SelectInnerGuard<'a>, crate::admission::Handoff<'a>)> {
         self.drain_for_handoff_with_timeout(guard, target, DRAIN).await
     }
 
     async fn drain_for_handoff_with_timeout<'a>(
         &'a self,
-        guard: tokio::sync::MutexGuard<'a, Inner>,
+        guard: SelectInnerGuard<'a>,
         target: &ictl_device::Endpoint,
         drain_timeout: Duration,
-    ) -> Option<(tokio::sync::MutexGuard<'a, Inner>, crate::admission::Handoff<'a>)> {
+    ) -> Option<(SelectInnerGuard<'a>, crate::admission::Handoff<'a>)> {
         // USB is visible but Wi-Fi is still serving. Deferred rounds publish here, including their watchdog beat.
         self.publish(&guard);
         if let Some((until, _)) = guard.conn.handoff_backoff
@@ -531,9 +501,9 @@ impl Daemon {
         let paused = self.gate.try_pause_for_handoff(&self.wake)?;
         // Long work (Install/Resign) returns `None` immediately without closing the gate or revoking streams,
         // and wakes us when it finishes, so it does not trigger timeout backoff.
-        drop(guard);
+        let latch = guard.release_inner();
         let drained = self.gate.drain(drain_timeout).await;
-        let mut g = self.inner.lock().await;
+        let mut g = latch.lock_inner().await;
         if self.maybe_block_identity(&mut g).await || self.gate.generation() != generation {
             // wifi off or identity failure retired the old endpoint while its work drained.
             self.wake.notify_one();
@@ -567,8 +537,8 @@ impl Daemon {
     /// caller publishes the new state and drops it.
     async fn drain_old<'a>(
         &'a self,
-        mut g: tokio::sync::MutexGuard<'a, Inner>,
-    ) -> Result<(tokio::sync::MutexGuard<'a, Inner>, crate::admission::SwitchGuard<'a>)> {
+        mut g: SelectInnerGuard<'a>,
+    ) -> Result<(SelectInnerGuard<'a>, crate::admission::SwitchGuard<'a>)> {
         // 2 & 3. closed under the device lock; long work isn't waited for (v1 doesn't queue a switch behind it)
         let switch_guard = self.gate.close_guard().map_err(|err| match err {
             crate::admission::CloseError::LongWork(long) => {
@@ -583,7 +553,7 @@ impl Daemon {
         })?;
         let starting = g.session.starting.take();
         let preparing = g.session.preparing.take();
-        drop(g);
+        let latch = g.release_inner();
         // 4. without the device lock: work let in may need it to finish
         self.gate.revoke_streams();
         // aborted, they end at their next await: waited for, and any completed tunnel is closed cleanly
@@ -603,7 +573,7 @@ impl Daemon {
             .into());
         }
         // 6. the old device's session closes
-        let mut g = self.inner.lock().await;
+        let mut g = latch.lock_inner().await;
         if let Some(old_udid) = g.conn.device().map(|d| d.udid.clone()) {
             let boundary = self.connection_changed(&mut g, &old_udid);
             self.forget_device(&mut g).await;
@@ -736,7 +706,7 @@ mod tests {
         for revoke in [false, true] {
             let (d, dir) = controlling_a(if revoke { "handoff-revoke" } else { "handoff-drain" }).await;
             let target = usb(A, 3);
-            let mut g = d.inner.lock().await;
+            let mut g = d.lock_select_inner().await;
             g.conn.set_device_for_test(Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) })));
             g.persisted.set_wifi(A, true);
             g.conn.connected = vec![target.clone()];
@@ -772,7 +742,7 @@ mod tests {
 
         let (d, dir) = controlling_a("handoff-long-work").await;
         let target = usb(A, 3);
-        let mut g = d.inner.lock().await;
+        let mut g = d.lock_select_inner().await;
         g.conn.set_device_for_test(Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) })));
         g.conn.connected = vec![target.clone()];
         let install = d.gate.admit(Some(Long::Install)).unwrap();
@@ -788,7 +758,7 @@ mod tests {
             assert!(d.gate.admit(None).is_ok());
             assert!(timeout(Duration::ZERO, stream.revoked()).await.is_err());
             assert_eq!(d.endpoint_id(), endpoint);
-            g = d.inner.lock().await;
+            g = d.lock_select_inner().await;
             assert_eq!(g.conn.device().unwrap().link(), Link::Wifi);
         }
         drop(install);
@@ -814,13 +784,13 @@ mod tests {
     async fn a_long_install_defers_usb_handoff_and_select_auto_retires_a_missing_session() {
         let (d, dir) = controlling_a("handoff-deferred").await;
         let target = usb(A, 3);
-        let mut g = d.inner.lock().await;
+        let mut g = d.lock_select_inner().await;
         g.conn.set_device_for_test(Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) })));
         g.conn.connected = vec![target.clone()];
         let install = d.gate.admit(Some(crate::admission::Long::Install)).unwrap();
         assert!(d.drain_for_handoff(g, &target).await.is_none());
         assert!(install.current());
-        g = d.inner.lock().await;
+        g = d.lock_select_inner().await;
         assert_eq!(g.conn.device().unwrap().link(), Link::Wifi);
         drop(install);
         g.conn.missing = Some(crate::devices::Missing {
@@ -839,7 +809,7 @@ mod tests {
         for block_identity in [true, false] {
             let (d, dir) = controlling_a("handoff-long-revoke").await;
             let target = usb(A, 3);
-            let mut g = d.inner.lock().await;
+            let mut g = d.lock_select_inner().await;
             g.conn.set_device_for_test(Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) })));
             g.persisted.set_wifi(A, true);
             g.conn.connected = vec![target.clone()];
@@ -1475,14 +1445,14 @@ mod tests {
 
         let (d, dir) = controlling_a("handoff-timeout-backoff").await;
         let target = usb(A, 3);
-        let mut g = d.inner.lock().await;
+        let mut g = d.lock_select_inner().await;
         g.conn.set_device_for_test(Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) })));
         g.conn.connected = vec![target.clone()];
         let stuck = d.gate.admit(None).unwrap();
 
         // First timeout records a 10 s backoff (timeout #1).
         assert!(d.drain_for_handoff_with_timeout(g, &target, Duration::from_millis(10)).await.is_none());
-        g = d.inner.lock().await;
+        g = d.lock_select_inner().await;
         assert_eq!(g.conn.handoff_backoff.map(|(_, n)| n), Some(1));
 
         // While inside the backoff window, another stream admitted on Wi-Fi is NOT revoked and drain returns at once.
@@ -1497,13 +1467,13 @@ mod tests {
             timeout(Duration::ZERO, bystander.revoked()).await.is_err(),
             "backed-off handoff must not revoke active streams or close the gate"
         );
-        g = d.inner.lock().await;
+        g = d.lock_select_inner().await;
         assert_eq!(g.conn.handoff_backoff.map(|(_, n)| n), Some(1));
 
         // Simulate backoff expiry: a second timeout advances the counter to #2.
         g.conn.handoff_backoff = Some((Instant::now() - Duration::from_secs(1), 1));
         assert!(d.drain_for_handoff_with_timeout(g, &target, Duration::from_millis(10)).await.is_none());
-        g = d.inner.lock().await;
+        g = d.lock_select_inner().await;
         assert_eq!(g.conn.handoff_backoff.map(|(_, n)| n), Some(2));
 
         // Once the stuck operation finishes and backoff expires, handoff succeeds and clears handoff_backoff.
@@ -1532,7 +1502,7 @@ mod tests {
                 g.conn.connected.push(usb(C, 3));
             }
             // Hold `select_latch` to simulate an in-flight switch moving the controlled device from A to B.
-            let latch = d.select_latch.lock().await;
+            let latch = d.lock_select_latch().await;
             let entering = std::sync::Arc::new(tokio::sync::Notify::new());
             *d.test_select_entering_latch.lock().unwrap() = Some(entering.clone());
             let d_req = d.clone();
@@ -1547,11 +1517,11 @@ mod tests {
                 .await
                 .expect("select_task must reach select_admitted");
             tokio::task::yield_now().await;
-            assert!(d.select_latch.try_lock().is_err(), "select_latch must still be held by the simulated switch");
+            assert!(d.is_select_latch_held(), "select_latch must still be held by the simulated switch");
             assert!(!select_task.is_finished(), "select_task must be parked waiting on select_latch");
             // Complete the simulated switch to B under the held latch, then release the latch.
             {
-                let mut g = d.inner.lock().await;
+                let mut g = latch.lock_inner_ref().await;
                 let ep_b = g.conn.connected.iter().find(|e| e.udid == B).cloned().unwrap();
                 g.conn.set_device_for_test(Some(Device::from_endpoint(&ep_b)));
             }

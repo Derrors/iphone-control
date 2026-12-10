@@ -145,6 +145,14 @@ pub(crate) struct SwitchGuard<'a> {
     _token: CloseToken<'a>,
 }
 
+/// Non-cloneable compile-time proof that [`Gate::close_for_shutdown`] has irreversibly closed the gate.
+///
+/// Consumed by [`crate::core::ConnectionState::take_lease_for_shutdown`] so the shutdown path can extract the
+/// active lease for `std::mem::forget` without any runtime `assert!` / panic risk that could drop the `flock`
+/// while a detached re-signing thread is still writing to the device.
+#[derive(Debug)]
+pub(crate) struct ShutdownWitness(());
+
 /// Held by work on the device that goes on without the device lock
 #[derive(Debug)]
 pub struct Pass {
@@ -182,7 +190,10 @@ impl Gate {
     }
 
     /// A new device lease was taken, or the lease was released (`None`). Advances both lease and attachment generations.
-    pub fn advance(&self, hold: Option<crate::lease::Hold>) -> u64 {
+    ///
+    /// Requires a [`crate::core::conn::GateAdvanceToken`] (constructible only inside `core::conn`) so lease
+    /// ownership in [`crate::core::ConnectionState`] and gate generations/holds can never diverge.
+    pub(crate) fn advance(&self, hold: Option<crate::lease::Hold>, _token: crate::core::conn::GateAdvanceToken) -> u64 {
         let mut s = self.lock();
         s.lease_generation += 1;
         s.generation += 1;
@@ -192,7 +203,25 @@ impl Gate {
 
     /// The attachment or route of the same leased device changed (handoff, reconnect, or brief Wi-Fi sleep).
     /// Invalidates attachment-bound observations and streams without revoking lease ownership of in-flight work.
-    pub fn advance_attachment(&self) -> u64 {
+    ///
+    /// Requires a [`crate::core::conn::GateAdvanceToken`] (constructible only inside `core::conn`).
+    pub(crate) fn advance_attachment(&self, _token: crate::core::conn::GateAdvanceToken) -> u64 {
+        let mut s = self.lock();
+        s.generation += 1;
+        s.generation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_for_test(&self, hold: Option<crate::lease::Hold>) -> u64 {
+        let mut s = self.lock();
+        s.lease_generation += 1;
+        s.generation += 1;
+        s.hold = hold;
+        s.generation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_attachment_for_test(&self) -> u64 {
         let mut s = self.lock();
         s.generation += 1;
         s.generation
@@ -251,11 +280,13 @@ impl Gate {
     /// Permanently closes the gate for daemon shutdown and clears any deferred handoff wakeup.
     ///
     /// Irreversible: dropping any in-flight [`SwitchGuard`] or [`Handoff`] afterwards never reopens the gate.
+    /// Returns a [`ShutdownWitness`] authorizing [`crate::core::ConnectionState::take_lease_for_shutdown`].
     /// Callers remain responsible for revoking active streams via [`Self::revoke_streams`].
-    pub(crate) fn close_for_shutdown(&self) {
+    pub(crate) fn close_for_shutdown(&self) -> ShutdownWitness {
         let mut s = self.lock();
         s.shutting_down = true;
         s.handoff_wake = None;
+        ShutdownWitness(())
     }
 
     /// Closes the gate for a switch and returns a [`SwitchGuard`] that releases its closer token on drop.
@@ -411,9 +442,9 @@ mod tests {
         assert!(ended.is_err(), "not revoked yet");
         gate.revoke_streams();
         tokio::time::timeout(Duration::from_secs(1), p.revoked()).await.unwrap();
-        gate.advance_attachment();
+        gate.advance_attachment_for_test();
         assert!(!p.current() && p.same_lease(), "attachment change invalidates observations/streams but keeps lease");
-        gate.advance(None);
+        gate.advance_for_test(None);
         assert!(!p.current() && !p.same_lease());
         let later = gate.admit(None).unwrap();
         assert!(later.current() && later.same_lease());

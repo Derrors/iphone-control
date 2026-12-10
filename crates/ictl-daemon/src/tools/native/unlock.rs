@@ -13,7 +13,7 @@ const UNLOCK_SETTLE: Duration = Duration::from_millis(700);
 impl Daemon {
     /// Whether the phone is locked (lockdown's `PasswordProtected`)
     pub(crate) async fn native_locked(&self, g: &mut Inner) -> crate::error::Result<bool> {
-        let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g.conn.device().cloned().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         Ok(device.passcode_locked().await?)
     }
 

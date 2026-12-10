@@ -283,10 +283,10 @@ impl Daemon {
         long: Option<crate::admission::Long>,
     ) -> Result<(Device, Option<crate::protocol::ResponseDevice>, crate::admission::Pass), Response> {
         self.check_attachment(req, g, received_gen, ctx.expect_endpoint.as_deref())?;
-        if let Err(r) = admit(req, queued_at, ctx, g.conn.device.as_ref().map(|d| d.udid.as_str())) {
+        if let Err(r) = admit(req, queued_at, ctx, g.conn.device().map(|d| d.udid.as_str())) {
             return Err(r.with_failure(Delivery::NotSent, FailureStage::Preflight));
         }
-        let Some(device) = g.conn.device.clone() else {
+        let Some(device) = g.conn.device().cloned() else {
             return Err(Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected")));
         };
         let resp_dev = response_device(g);
@@ -525,7 +525,7 @@ impl Daemon {
                 if let Err(r) = self.check_attachment(&req, g, received_gen, ctx.expect_endpoint.as_deref()) {
                     return r;
                 }
-                if let Err(r) = admit(&req, queued_at, &ctx, g.conn.device.as_ref().map(|d| d.udid.as_str())) {
+                if let Err(r) = admit(&req, queued_at, &ctx, g.conn.device().map(|d| d.udid.as_str())) {
                     return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
                 }
                 if let Err(e) = self.gate.check_open() {
@@ -607,9 +607,7 @@ impl Daemon {
                     self.check_wifi_identity(&device).await;
                     // an action on the phone: what was read of the screen and the apps is out of date
                     let mut g = self.inner.lock().await;
-                    if pass.same_lease()
-                        && g.conn.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&device.udid))
-                    {
+                    if pass.same_lease() && g.conn.device().is_some_and(|d| d.udid.eq_ignore_ascii_case(&device.udid)) {
                         g.dev.invalidate_apps();
                         g.cache.reset();
                     }
@@ -654,7 +652,7 @@ impl Daemon {
         };
         let g = &mut *g;
         self.maybe_block_identity(g).await;
-        if let Err(r) = admit(&req, queued_at, &ctx, g.conn.device.as_ref().map(|d| d.udid.as_str())) {
+        if let Err(r) = admit(&req, queued_at, &ctx, g.conn.device().map(|d| d.udid.as_str())) {
             return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
         if let Err(r) = self.check_attachment(&req, g, received_gen, ctx.expect_endpoint.as_deref()) {
@@ -748,7 +746,7 @@ impl Daemon {
             g.cache.elements = None;
         }
         if observation.is_some_and(|generation| generation == self.gate.generation())
-            && g.conn.device.is_some()
+            && g.conn.device().is_some()
             && !self.usb_route_invalidated(g)
             && !matches!(response, Response::Error { .. })
             && let ictl_tasks::Admission::Actor(t) = admission
@@ -1025,7 +1023,7 @@ impl Daemon {
         if matches!(req, Request::Wifi { .. } | Request::SelectDevice { .. }) {
             return Ok(());
         }
-        if g.conn.device.as_ref().is_some_and(Device::identity_failed) {
+        if g.conn.device().is_some_and(Device::identity_failed) {
             return Err(Response::error(crate::wifi::identity_message())
                 .with_failure(Delivery::NotSent, FailureStage::Preflight));
         }
@@ -1079,7 +1077,7 @@ pub(super) fn with_unlock_note(r: Response, unlocked: Option<Duration>) -> Respo
 }
 
 fn response_device(g: &Inner) -> Option<crate::protocol::ResponseDevice> {
-    let dev = g.conn.device.as_ref()?;
+    let dev = g.conn.device()?;
     let name = g.conn.info.as_ref().map(|i| i.name.clone()).unwrap_or_default();
     Some(crate::protocol::ResponseDevice { udid: dev.udid.clone(), name })
 }

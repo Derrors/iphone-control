@@ -207,7 +207,7 @@ impl Daemon {
             return;
         }
         let Some((_, p)) = g.dev.pending_paste.take() else { return };
-        let Some(device) = g.conn.device.clone() else { return };
+        let Some(device) = g.conn.device().cloned() else { return };
         let r = match self.ensure_tunnel(g, &device).await {
             Ok(t) => Box::pin(t.restore_pasteboard(p)).await,
             Err(e) => ClipboardRestore::Failed(e.to_string()),

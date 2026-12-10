@@ -293,12 +293,12 @@ async fn a_touch_cannot_continue_on_a_different_connection() {
     let (d, dir) = test_daemon("wifi-touch");
     let mut g = d.inner.lock().await;
     let endpoint = Endpoint { udid: "test".into(), device_id: 6, link: Link::Wifi, network_address: None };
-    g.conn.device = Some(Device::from_endpoint(&endpoint));
+    g.conn.set_device_for_test(Some(Device::from_endpoint(&endpoint)));
     g.session.hid.touch_device_id = Some(5);
     g.session.hid.touch_rotation = Some(Rotation::Portrait);
     let req = Request::Touch { phase: crate::protocol::TouchPhase::Move, x: 1., y: 2. };
     let old_gen = d.gate.generation();
-    d.gate.advance_attachment();
+    d.gate.advance_attachment_for_test();
     assert!(d.check_attachment(&req, &g, old_gen, None).is_err());
     assert!(d.touch(&mut g, crate::protocol::TouchPhase::Move, 1., 2., None).await.is_err());
     assert!(g.session.hid.touch_rotation.is_none());
@@ -311,7 +311,7 @@ async fn touch_move_distinguishes_closed_hid_from_changed_connection() {
     let (d, dir) = test_daemon("touch-move-error-order");
     let mut g = d.inner.lock().await;
     let endpoint = Endpoint { udid: "test".into(), device_id: 6, link: Link::Wifi, network_address: None };
-    g.conn.device = Some(Device::from_endpoint(&endpoint));
+    g.conn.set_device_for_test(Some(Device::from_endpoint(&endpoint)));
 
     // After close_hid clears both touch fields, Move must report "no finger is down" rather than "connection changed".
     g.session.hid.touch_rotation = Some(Rotation::Portrait);
@@ -576,10 +576,10 @@ async fn background_list_apps_yields_immediately_to_foreground_query() {
     {
         let mut g = d.inner.lock().await;
         let ep = Endpoint { udid: "PHONE-A".into(), device_id: 7, link: Link::Usb, network_address: None };
-        g.conn.device = Some(Device::from_endpoint_at(
+        g.conn.set_device_for_test(Some(Device::from_endpoint_at(
             &ep,
             ictl_device::UsbmuxdAddr::UnixSocket(mux_sock.to_string_lossy().into_owned()),
-        ));
+        )));
         g.conn.state = DeviceState::Ready;
         // Pre-populate the system-apps cache so a foreground cached query completes instantly once it gets the lock.
         g.dev.insert_apps(
@@ -669,10 +669,10 @@ async fn background_list_elements_yields_immediately_to_foreground_query() {
     {
         let mut g = d.inner.lock().await;
         let ep = Endpoint { udid: "PHONE-A".into(), device_id: 8, link: Link::Usb, network_address: None };
-        g.conn.device = Some(Device::from_endpoint_at(
+        g.conn.set_device_for_test(Some(Device::from_endpoint_at(
             &ep,
             ictl_device::UsbmuxdAddr::UnixSocket(mux_sock.to_string_lossy().into_owned()),
-        ));
+        )));
         g.conn.info = Some(ictl_device::DeviceInfo {
             udid: "PHONE-A".into(),
             name: "Native Phone".into(),
@@ -752,7 +752,7 @@ async fn background_list_elements_yields_immediately_to_foreground_query() {
     );
 
     // Dropping the device so `keep_locked: false` fails fast without blocking, confirming it did NOT yield as Busy.
-    d.inner.lock().await.conn.device = None;
+    d.inner.lock().await.conn.set_device_for_test(None);
     let rw_resp = d
         .handle(
             Request::ListElements { filter: String::new(), limit: 10, max_age_ms: 0, keep_locked: false },
@@ -987,7 +987,7 @@ async fn non_handoff_ready_transition_preserves_attachment_generation_and_allows
     let (d, dir) = test_daemon("non-handoff-ready-gen");
     let mut g = d.inner.lock().await;
     let ep = Endpoint { udid: "SIM-PHONE".into(), device_id: 7, link: Link::Usb, network_address: None };
-    g.conn.device = Some(Device::from_endpoint(&ep));
+    g.conn.set_device_for_test(Some(Device::from_endpoint(&ep)));
     g.conn.connected = vec![ep];
     g.conn.state = DeviceState::Preparing { last_error: None };
 
@@ -1010,7 +1010,7 @@ async fn sleeping_wifi_blocks_actions_and_streams_without_claiming_handoff() {
     let (d, dir) = test_daemon("wifi-sleep-guard");
     let mut g = d.inner.lock().await;
     let ep = Endpoint { udid: "phone".into(), device_id: 9, link: Link::Wifi, network_address: None };
-    g.conn.device = Some(Device::from_endpoint(&ep));
+    g.conn.set_device_for_test(Some(Device::from_endpoint(&ep)));
     g.conn.missing = Some(crate::devices::Missing {
         udid: "phone".into(),
         link: Link::Wifi,
@@ -1030,7 +1030,7 @@ async fn sleeping_wifi_blocks_actions_and_streams_without_claiming_handoff() {
     assert!(status.ends_with(&d.connection_issue(&g).unwrap()), "{status}");
 
     // Once offline, devices_line explains why another USB phone was not auto-selected.
-    g.conn.device = None;
+    g.conn.set_device_for_test(None);
     let other = Endpoint { udid: "other".into(), device_id: 2, link: Link::Usb, network_address: None };
     g.conn.connected = vec![other];
     let line = d.devices_line(&g).expect("should explain why other USB device is idle");
@@ -1046,7 +1046,7 @@ async fn dropping_a_tunnel_keeps_usb_wda_and_mjpeg_route() {
     let usb_dev = Device::from_endpoint(&usb);
     let transport = DeviceTransport::new(usb_dev.usb_provider().unwrap(), ictl_wda::runner::WDA_PORT);
 
-    g.conn.device = Some(usb_dev);
+    g.conn.set_device_for_test(Some(usb_dev));
     g.session.wda = Some(WdaClient::new(transport.clone()));
     d.mjpeg_route.send_replace(Some(crate::mjpeg::PublishedRoute {
         udid: "phone".into(),
@@ -1075,7 +1075,7 @@ async fn dropping_the_tunnel_drops_wifi_wda_and_its_mjpeg_route() {
     };
     // A tunnel transport (Wi-Fi WDA): drop_tunnel checks `transport.rides_tunnel()`, not `device.link()`.
     let transport = DeviceTransport::for_test_tunnel("fd00::1".parse().unwrap(), ictl_wda::runner::WDA_PORT);
-    g.conn.device = Some(Device::from_endpoint(&wifi));
+    g.conn.set_device_for_test(Some(Device::from_endpoint(&wifi)));
     g.session.wda = Some(WdaClient::new(transport.clone()));
     g.conn.state = DeviceState::Ready;
     d.mjpeg_route.send_replace(Some(crate::mjpeg::PublishedRoute {
@@ -1107,7 +1107,7 @@ async fn drop_tunnel_checks_transport_rides_tunnel() {
     let non_tunnel =
         DeviceTransport::new(Device::from_endpoint(&usb).usb_provider().unwrap(), ictl_wda::runner::WDA_PORT);
     assert!(!non_tunnel.rides_tunnel());
-    g.conn.device = Some(Device::from_endpoint(&wifi));
+    g.conn.set_device_for_test(Some(Device::from_endpoint(&wifi)));
     g.session.wda = Some(WdaClient::new(non_tunnel.clone()));
     g.conn.state = DeviceState::Ready;
     d.mjpeg_route.send_replace(Some(crate::mjpeg::PublishedRoute {
@@ -1122,7 +1122,7 @@ async fn drop_tunnel_checks_transport_rides_tunnel() {
     // Conversely, a tunnel transport tears down WDA even if g.conn.device is absent or USB.
     let tunnel = DeviceTransport::for_test_tunnel("fd00::2".parse().unwrap(), ictl_wda::runner::WDA_PORT);
     assert!(tunnel.rides_tunnel());
-    g.conn.device = Some(Device::from_endpoint(&usb));
+    g.conn.set_device_for_test(Some(Device::from_endpoint(&usb)));
     g.session.wda = Some(WdaClient::new(tunnel.clone()));
     g.conn.state = DeviceState::Ready;
     d.mjpeg_route.send_replace(Some(crate::mjpeg::PublishedRoute {
@@ -1740,7 +1740,7 @@ fn simulated_phone_daemon(tag: &str) -> (Arc<Daemon>, std::path::PathBuf, Arc<st
     let ep = Endpoint { udid: "SIM-PHONE".into(), device_id: 7, link: Link::Usb, network_address: None };
     {
         let mut g = d.inner.try_lock().expect("inner unlocked");
-        g.conn.device = Some(Device::from_endpoint(&ep));
+        g.conn.set_device_for_test(Some(Device::from_endpoint(&ep)));
         g.conn.connected = vec![ep];
         g.conn.state = DeviceState::Ready;
         g.conn.missing = None;
@@ -2100,7 +2100,7 @@ async fn pure_usb_status_and_empty_device_list_keep_usb_text() {
 
         // Pure USB status omits the redundant ` · USB` link suffix.
         let usb = Endpoint { udid: "A".into(), device_id: 1, link: Link::Usb, network_address: None };
-        g.conn.device = Some(Device::from_endpoint(&usb));
+        g.conn.set_device_for_test(Some(Device::from_endpoint(&usb)));
         g.conn.connected = vec![usb];
         g.conn.links.insert("A".into(), vec![Link::Usb]);
         g.conn.info = Some(DeviceInfo { udid: "A".into(), product_version: "27.0".into(), ..Default::default() });
@@ -2121,7 +2121,7 @@ async fn invalidated_usb_route_rejects_requests_without_expect_endpoint_and_hide
     let (d, dir) = test_daemon("invalid-usb-route");
     let mut g = d.inner.lock().await;
     let usb = Endpoint { udid: "A".into(), device_id: 1, link: Link::Usb, network_address: None };
-    g.conn.device = Some(Device::from_endpoint(&usb));
+    g.conn.set_device_for_test(Some(Device::from_endpoint(&usb)));
     g.conn.usb_mux_generation = 1;
     d.mux_session.send_replace(1);
     d.publish(&g);
@@ -2283,7 +2283,7 @@ async fn brief_wifi_dropout_preserves_same_lease_for_app_cache_invalidation_whil
         panic!("expected lease");
     };
     d.took(&mut g, lease);
-    g.conn.device = Some(Device::from_endpoint(&wifi));
+    g.conn.set_device_for_test(Some(Device::from_endpoint(&wifi)));
     g.dev.insert_apps(
         false,
         vec![AppInfo {
@@ -2322,7 +2322,7 @@ async fn brief_wifi_dropout_preserves_same_lease_for_app_cache_invalidation_whil
     assert!(pass.same_lease(), "lease stayed the same across brief Wi-Fi dropout");
 
     // In-flight install/uninstall completion still clears cached apps and refresh cooldown for the same device.
-    if pass.same_lease() && g.conn.device.as_ref().is_some_and(|dev| dev.udid.eq_ignore_ascii_case("A")) {
+    if pass.same_lease() && g.conn.device().is_some_and(|dev| dev.udid.eq_ignore_ascii_case("A")) {
         g.dev.invalidate_apps();
     }
     assert!(!g.dev.has_cached_apps(), "app cache must be invalidated when install finishes during brief Wi-Fi dropout");
@@ -2389,7 +2389,7 @@ async fn web_eval_releases_admission_pass_while_waiting_for_scope_approval_and_t
             {
                 let mut g = d.inner.lock().await;
                 let ep = Endpoint { udid: UDID.into(), device_id: 1, link: Link::Usb, network_address: None };
-                g.conn.device = Some(Device::from_endpoint(&ep));
+                g.conn.set_device_for_test(Some(Device::from_endpoint(&ep)));
                 g.conn.connected = vec![ep];
                 g.conn.info = Some(DeviceInfo { udid: UDID.into(), name: "TestPhone".into(), ..Default::default() });
                 g.conn.state = DeviceState::Ready;
@@ -2567,7 +2567,7 @@ async fn list_apps_request_filters_hidden_system_services_from_text_and_data() {
     {
         let mut g = d.inner.lock().await;
         let ep = Endpoint { udid: "PHONE-A".into(), device_id: 1, link: Link::Usb, network_address: None };
-        g.conn.device = Some(Device::from_endpoint(&ep));
+        g.conn.set_device_for_test(Some(Device::from_endpoint(&ep)));
         g.conn.state = DeviceState::Ready;
         g.dev.insert_apps(
             false,

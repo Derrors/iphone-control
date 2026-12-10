@@ -56,7 +56,7 @@ impl Daemon {
     /// （别处新建证书时把它吊销了）。都不是就多半是还没信任开发者，留给用户（状态里有提示）。
     /// 同一台拿到确定结论（证书健康或决定重签）后 [`CERT_HEAL_EVERY`] 内不再复查/重签；查不到时短冷却 [`CERT_HEAL_RETRY_AFTER_UNKNOWN`]
     pub(super) fn maybe_heal_certificate(self: &Arc<Self>, g: &mut Inner) {
-        let Some(udid) = g.conn.device.as_ref().map(|d| d.udid.clone()) else { return };
+        let Some(udid) = g.conn.device().map(|d| d.udid.clone()) else { return };
         if self.is_resigning() || g.persisted.wda_bundle.is_none() {
             return;
         }
@@ -113,7 +113,7 @@ impl Daemon {
             let mut g = self.inner.lock().await;
             // 查证书期间切到了别的设备，或用户已经在重签了
             if !self.can_auto_resign(&g)
-                || g.conn.device.as_ref().map(|d| d.udid.as_str()) != Some(udid.as_str())
+                || g.conn.device().map(|d| d.udid.as_str()) != Some(udid.as_str())
                 || self.is_resigning()
             {
                 return;
@@ -362,7 +362,7 @@ impl Daemon {
             self.gate.check_open().map_err(|e| ResignFailure::Error(e.into()))?;
             self.route_valid(&g).map_err(|e| ResignFailure::Error(e.into()))?;
             self.check_endpoint(&g, endpoint).map_err(|e| ResignFailure::Error(e.into()))?;
-            if g.conn.missing.is_some() || g.conn.device.as_ref().is_some_and(ictl_device::Device::identity_failed) {
+            if g.conn.missing.is_some() || g.conn.device().is_some_and(ictl_device::Device::identity_failed) {
                 return Err(ResignFailure::Error(
                     ictl_l10n::tr!("设备连接尚未就绪", "The device connection is not ready").into(),
                 ));
@@ -416,8 +416,8 @@ impl Daemon {
             }
             let device = g
                 .conn
-                .device
-                .clone()
+                .device()
+                .cloned()
                 .ok_or_else(|| ResignFailure::Error(ictl_l10n::tr!("手机未连接", "Phone not connected").into()))?;
             if let Some(want) = expect
                 && !want.eq_ignore_ascii_case(&device.udid)
@@ -540,7 +540,7 @@ impl Daemon {
                 g.persisted.record_resign(now_secs(), None);
                 // what was signed describes that device: written only while it is still the one held (the lease of
                 // then); otherwise the device controlled now keeps its own, and the next check looks at it again
-                let here = current && g.conn.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&signed_udid));
+                let here = current && g.conn.device().is_some_and(|d| d.udid.eq_ignore_ascii_case(&signed_udid));
                 if here {
                     g.persisted.team_id = Some(s.team_id);
                     g.persisted.wda_bundle = Some(s.bundle_id);
@@ -813,7 +813,7 @@ mod tests {
                         link: ictl_device::Link::Usb,
                         network_address: None,
                     };
-                    g.conn.device = Some(ictl_device::Device::from_endpoint(&ep));
+                    g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
                     g.persisted.wda_bundle = Some("com.example.wda".into());
                     g.dev.foreign_wda = Some(true);
                     // Case 1: No Apple ID signed in -> `heal_certificate` returns early on `selected_email().await.is_err()`.
@@ -891,7 +891,7 @@ mod tests {
                         link: ictl_device::Link::Usb,
                         network_address: None,
                     };
-                    g.conn.device = Some(ictl_device::Device::from_endpoint(&ep));
+                    g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
                     g.persisted.wda_bundle = Some("com.example.wda".into());
                     g.dev.foreign_wda = Some(false);
                     d.maybe_heal_certificate(&mut g);
@@ -950,7 +950,7 @@ mod tests {
                         link: ictl_device::Link::Usb,
                         network_address: None,
                     };
-                    g.conn.device = Some(ictl_device::Device::from_endpoint(&ep));
+                    g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
                     g.persisted.wda_bundle = Some("com.example.wda".into());
                     g.dev.foreign_wda = Some(false);
                     d.maybe_heal_certificate(&mut g);

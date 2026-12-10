@@ -88,7 +88,7 @@ impl Daemon {
     /// or another daemon can win the lease after an enumeration.
     pub(crate) async fn wifi_lease(&self, g: &Inner, udid: &str) -> crate::error::Result<Option<crate::lease::Lease>> {
         self.wifi_scope(udid)?;
-        if g.conn.lease.as_ref().is_some_and(|l| l.is_for(udid)) {
+        if g.conn.lease().is_some_and(|l| l.is_for(udid)) {
             return Ok(None);
         }
         match crate::lease::try_claim_async(
@@ -119,7 +119,7 @@ impl Daemon {
 
     pub(crate) fn connection_issue(&self, g: &Inner) -> Option<String> {
         let blocked: Vec<_> = g.persisted.wifi_blocked.iter().filter(|u| self.wifi_scope(u).is_ok()).cloned().collect();
-        if g.conn.device.is_none() && !blocked.is_empty() {
+        if g.conn.device().is_none() && !blocked.is_empty() {
             return Some(format!("{}: {}", blocked.join(", "), identity_message()));
         }
         g.conn.offline_wifi.then(|| {
@@ -153,7 +153,7 @@ impl Daemon {
         if !g.persisted.wifi_enabled(udid) {
             return;
         }
-        if g.conn.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(udid) && d.link() == Link::Wifi) {
+        if g.conn.device().is_some_and(|d| d.udid.eq_ignore_ascii_case(udid) && d.link() == Link::Wifi) {
             self.offline(g).await;
             g.conn.missing = None;
         }
@@ -181,7 +181,7 @@ impl Daemon {
     fn wifi_target(&self, g: &Inner, query: Option<&str>, on: bool) -> crate::error::Result<String> {
         let devices = &g.conn.connected;
         let enabled = &g.persisted.wifi_udids;
-        let current = g.conn.device.as_ref().map(|d| &d.udid).or_else(|| g.conn.missing.as_ref().map(|m| &m.udid));
+        let current = g.conn.device().map(|d| &d.udid).or_else(|| g.conn.missing.as_ref().map(|m| &m.udid));
         let query = query.map(str::trim);
         let named_grant = query.and_then(|q| enabled.iter().find(|u| u.eq_ignore_ascii_case(q)));
         let udid = match (query, named_grant) {
@@ -275,7 +275,7 @@ impl Daemon {
         }
         self.wake.notify_one();
         if !on {
-            if g.conn.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&udid) && d.link() == Link::Wifi)
+            if g.conn.device().is_some_and(|d| d.udid.eq_ignore_ascii_case(&udid) && d.link() == Link::Wifi)
                 || g.conn.missing.as_ref().is_some_and(|m| m.udid.eq_ignore_ascii_case(&udid))
             {
                 self.offline(g).await;
@@ -437,7 +437,7 @@ mod tests {
         assert_eq!(named.discovery_targets(&ng), ["TABLET"]);
         assert_eq!(default.discovery_targets(&dg), ["PHONE"]);
 
-        ng.conn.device = Some(Device::from_endpoint(&tablet));
+        ng.conn.set_device_for_test(Some(Device::from_endpoint(&tablet)));
         ng.conn.info = Some(DeviceInfo { udid: tablet.udid.clone(), ..Default::default() });
         named.note_connected(&mut ng, vec![phone.clone()]).await;
         let now = std::time::Instant::now();
@@ -448,7 +448,7 @@ mod tests {
         ));
         named.offline(&mut ng).await;
         named.offline_lease(&mut ng);
-        assert!(ng.conn.lease.as_ref().unwrap().is_for("TABLET"));
+        assert!(ng.conn.lease().unwrap().is_for("TABLET"));
         assert!(matches!(
             lease::try_claim(&default.cfg.devices_dir(), "tablet", Holder::probe("test")).unwrap(),
             Claim::Held(_)
@@ -468,7 +468,7 @@ mod tests {
         let stored = Persisted::load(&named.cfg.state_file());
         assert!(!stored.wifi_enabled("TABLET") && !stored.wifi_is_blocked("tablet"));
         assert!(Persisted::load(&default.cfg.state_file()).wifi_enabled("TABLET"));
-        assert!(dg.conn.lease.as_ref().unwrap().is_for("PHONE"));
+        assert!(dg.conn.lease().unwrap().is_for("PHONE"));
         named.tasks.shutdown();
         named.log.shutdown();
         crate::core::tests::cleanup_test_daemon(&default, root);

@@ -4,7 +4,7 @@ use super::*;
 
 impl Daemon {
     pub(crate) async fn list_apps(&self, g: &mut Inner, include_system: bool) -> crate::error::Result<Vec<AppInfo>> {
-        let device = g.conn.device.clone();
+        let device = g.conn.device().cloned();
         Ok(g.dev
             .ensure_apps(include_system, async |sys| {
                 let device = device.ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;

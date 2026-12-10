@@ -208,7 +208,7 @@ impl Daemon {
                 }
             };
             g.session.hid.touch_rotation = Some(rotation);
-            g.session.hid.touch_device_id = g.conn.device.as_ref().map(ictl_device::Device::device_id);
+            g.session.hid.touch_device_id = g.conn.device().map(ictl_device::Device::device_id);
         }
         self.send_touch(g, phase, x, y).await
     }
@@ -226,7 +226,7 @@ impl Daemon {
                 "No finger is down; send down first"
             )));
         };
-        if g.session.hid.touch_device_id != g.conn.device.as_ref().map(ictl_device::Device::device_id) {
+        if g.session.hid.touch_device_id != g.conn.device().map(ictl_device::Device::device_id) {
             g.session.hid.touch_rotation = None;
             g.session.hid.touch_device_id = None;
             return Err(Response::error(ictl_l10n::tr!(

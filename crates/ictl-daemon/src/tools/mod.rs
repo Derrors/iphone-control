@@ -101,7 +101,7 @@ impl Daemon {
         if unlock_cache_fresh(g.cache.unlocked_at, g.dev.last_lock, Instant::now()) {
             return Ok(());
         }
-        let cfg = self.unlock_cfg(g.conn.device.as_ref().map(|d| d.udid.as_str()));
+        let cfg = self.unlock_cfg(g.conn.device().map(|d| d.udid.as_str()));
         let t0 = Instant::now();
         if let Some(left) = g.dev.last_lock.and_then(|t| LOCK_SETTLE.checked_sub(t.elapsed())) {
             tokio::time::sleep(left).await;
@@ -164,7 +164,7 @@ impl Daemon {
             return Ok(rot);
         }
         let settling_lock = g.dev.last_lock.is_some_and(|t| now.saturating_duration_since(t) < LOCK_SETTLE);
-        if !settling_lock && let Some(device) = g.conn.device.clone() {
+        if !settling_lock && let Some(device) = g.conn.device().cloned() {
             let (locked_res, rot_res) = tokio::join!(device.passcode_locked(), Box::pin(device.interface_rotation()));
             if matches!(locked_res, Ok(false)) {
                 g.cache.unlocked_at = Some(Instant::now());
@@ -191,7 +191,7 @@ impl Daemon {
             Route::Native => true,
             Route::Hid | Route::Unavailable => false,
         };
-        let saved = g.persisted.screen_for(g.conn.device.as_ref().map(|d| d.udid.as_str()));
+        let saved = g.persisted.screen_for(g.conn.device().map(|d| d.udid.as_str()));
         // 原生控制每次读界面都记下尺寸（[`Self::ax_read`]）：按现在的方向给
         if native && let Some(s) = saved {
             let landscape = g.dev.last_rotation().is_some_and(|(_, r)| r.is_landscape());
@@ -262,7 +262,7 @@ impl Daemon {
 
     /// 经隧道截图（WDA 不可用时）。失败就丢掉隧道，下次重建
     async fn hid_screenshot(&self, g: &mut Inner) -> crate::error::Result<Vec<u8>> {
-        let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g.conn.device().cloned().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         let t = self.ensure_tunnel(g, &device).await?;
         // boxed: the screenshot service's future is large (tens of KB), and every tool that may take one carries it
         match Box::pin(t.screenshot_png()).await {
@@ -291,7 +291,7 @@ impl Daemon {
             return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into());
         }
         let screen = self.screen(g).await?;
-        let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g.conn.device().cloned().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         // HID 触摸按设备竖放的坐标归一化
         let screen = screen.portrait();
         let was_open = self
@@ -374,7 +374,7 @@ impl Daemon {
     /// 接着多台、或选定的那台没接时，说明在控制哪台、怎么切换；只接着一台时为空（输出和原来一样）
     pub(crate) fn devices_line(&self, g: &Inner) -> Option<String> {
         let pinned = self.pinned(g);
-        let current = g.conn.device.as_ref().map(|d| d.udid.as_str());
+        let current = g.conn.device().map(|d| d.udid.as_str());
         // one select refuses (another instance has it, or it is registered to one) is said so, as `devices` does
         let infos: Vec<_> = self.connected_infos(g).into_iter().filter(|i| Some(i.udid.as_str()) != current).collect();
         let sw = self.switchable(current, infos.iter().map(|i| i.udid.as_str()));
@@ -455,7 +455,7 @@ impl Daemon {
         if g.waiting() || self.usb_route_invalidated(g) {
             return (daemon_line, StatusData::default());
         }
-        if let Some(d) = &g.conn.device {
+        if let Some(d) = g.conn.device() {
             let links = g.conn.links.get(&d.udid).map(Vec::as_slice).unwrap_or_default();
             if d.link() == ictl_device::Link::Wifi || links.contains(&ictl_device::Link::Wifi) {
                 daemon_line.push_str(" · ");
@@ -465,7 +465,7 @@ impl Daemon {
         if let Some(l) = self.devices_line(g) {
             daemon_line = format!("{l}\n{daemon_line}");
         }
-        let unlock = self.unlock_cfg(g.conn.device.as_ref().map(|d| d.udid.as_str()));
+        let unlock = self.unlock_cfg(g.conn.device().map(|d| d.udid.as_str()));
         let w = match self.route(g) {
             Route::Wda { client: w, .. } => w,
             Route::Native => {

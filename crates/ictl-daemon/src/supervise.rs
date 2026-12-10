@@ -89,7 +89,7 @@ impl Daemon {
         self.maybe_block_identity(g).await;
 
         // the lockdown connections kept for the lock and orientation queries, when not used for a while
-        if let Some(d) = &g.conn.device {
+        if let Some(d) = g.conn.device() {
             d.close_idle_queries();
         }
         if let Some(t) = &mut g.session.tunnel {
@@ -179,7 +179,7 @@ impl Daemon {
                     };
                     if enter {
                         let udid = m.udid.clone();
-                        self.connection_changed(g, &udid);
+                        let _ = self.connection_changed(g, &udid);
                         g.conn.handoff = (!sleeping).then_some(Link::Wifi);
                         g.conn.offline_wifi = sleeping;
                         self.set_state(g, DeviceState::Absent);
@@ -206,15 +206,15 @@ impl Daemon {
                 Round::Held => {}
                 Round::Device(d) => {
                     // Keep the verified wireless connection alive until admitted work has finished.
-                    let paused =
-                        if g.conn.device.as_ref().is_some_and(|old| old.link() == Link::Wifi && !old.is_endpoint(&d)) {
-                            let Some((drained, pause)) = self.drain_for_handoff(guard, &d).await else { return true };
-                            guard = drained;
-                            Some(pause)
-                        } else {
-                            g.conn.handoff_backoff = None;
-                            None
-                        };
+                    let paused = if g.conn.device().is_some_and(|old| old.link() == Link::Wifi && !old.is_endpoint(&d))
+                    {
+                        let Some((drained, pause)) = self.drain_for_handoff(guard, &d).await else { return true };
+                        guard = drained;
+                        Some(pause)
+                    } else {
+                        g.conn.handoff_backoff = None;
+                        None
+                    };
                     let g = &mut *guard;
                     self.online(g, &d, paused).await;
                     self.maybe_block_identity(g).await;
@@ -241,7 +241,7 @@ impl Daemon {
                 }
             });
         }
-        self.web_housekeeping(g.conn.device.as_ref());
+        self.web_housekeeping(g.conn.device());
         Self::log_housekeeping(g);
         self.publish(g);
         true
@@ -250,7 +250,7 @@ impl Daemon {
     /// Returns the rotation actually observed in this sample and whether the published view changed.
     pub(crate) async fn sample_display(&self, g: &mut Inner, gesture_start: bool) -> (Option<Rotation>, bool) {
         let previous = g.dev.display.as_ref().map(|v| v.rotation);
-        let device = g.conn.device.clone();
+        let device = g.conn.device().cloned();
         // an old size is measured again only while nobody acts: on an iPad mini 5 that takes WDA 0.95 s
         let refresh = !gesture_start && !self.acting_now(ACTION_QUIET);
         let wda = match self.route(g) {
@@ -283,9 +283,7 @@ impl Daemon {
         if !keep_missing {
             g.conn.missing = None;
         }
-        if let Some(d) = g.conn.device.take() {
-            d.disconnect_wifi();
-            self.connection_changed(g, &d.udid);
+        if let Some(d) = g.conn.detach_device(&self.gate, &self.tasks) {
             g.conn.offline_wifi = d.link() == Link::Wifi;
             self.log.log(ictl_l10n::log_tr!("手机离线", "Phone offline"));
             g.conn.offline_target = Some(ictl_l10n::in_own_lang(|| crate::notify::Target::of(g.conn.info.as_ref())));
@@ -315,18 +313,18 @@ impl Daemon {
         let returning = missing.is_some();
         let resume_native = missing.is_some_and(|m| m.was_ready && m.link == Link::Wifi)
             && seen.link == Link::Wifi
-            && g.conn.device.as_ref().is_some_and(|d| d.is_endpoint(seen))
+            && g.conn.device().is_some_and(|d| d.is_endpoint(seen))
             && g.session.tunnel.is_some();
         if returning {
             g.conn.offline_wifi = false;
         }
-        if !g.conn.device.as_ref().is_some_and(|d| d.is_endpoint(seen))
+        if !g.conn.device().is_some_and(|d| d.is_endpoint(seen))
             || self.usb_route_invalidated(g)
             || (returning && seen.link == Link::Usb)
         {
-            self.connection_changed(g, &seen.udid);
+            let boundary = self.connection_changed(g, &seen.udid);
             g.conn.offline_wifi = false;
-            let same_phone = g.conn.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&seen.udid));
+            let same_phone = g.conn.device().is_some_and(|d| d.udid.eq_ignore_ascii_case(&seen.udid));
             g.conn.handoff = if same_phone {
                 self.log.log(&crate::devices::switched_log(seen.link));
                 Some(seen.link)
@@ -340,10 +338,11 @@ impl Daemon {
             }
             // Cleanup needs the old device and its authenticated sockets.
             self.forget_device(g).await;
-            if let Some(old) = &g.conn.device {
-                old.disconnect_wifi();
-            }
-            match g.conn.device.take() {
+            g.conn.usb_mux_generation = self.mux_generation();
+            let d = self.device_from_endpoint(seen);
+            // tries are spaced by `backoff` and the rounds
+            d.redial_soon();
+            match g.conn.replace_device(d, boundary) {
                 Some(old) if old.udid.eq_ignore_ascii_case(&seen.udid) => self.log.log(&ictl_l10n::log_trf!(
                     // the id is usbmuxd's, or one `ictl_device::discovery` gave a phone it found on Wi-Fi itself
                     "手机重新接入（连接编号 {} → {}），重建连接",
@@ -359,8 +358,6 @@ impl Daemon {
                 )),
                 None => {}
             }
-            g.conn.usb_mux_generation = self.mux_generation();
-            let d = self.device_from_endpoint(seen);
             let model = g
                 .conn
                 .info
@@ -368,9 +365,6 @@ impl Daemon {
                 .map(|i| format!(" {} iOS {}", i.product_type, i.product_version))
                 .unwrap_or_default();
             self.log.log(&ictl_l10n::log_trf!("手机在线{model}", "Phone online{model}"));
-            // tries are spaced by `backoff` and the rounds
-            d.redial_soon();
-            g.conn.device = Some(d);
             g.session.backoff.connected();
             g.upkeep.next_resign = g.upkeep.next_resign.min(Instant::now() + RESIGN_CHECK_AFTER_CONNECT);
             if let Some(since) = g.conn.offline_since.take()
@@ -387,7 +381,7 @@ impl Daemon {
         let resume_native = self.attach(g, seen).await;
         // The old device and its sockets have been retired. Preparation works on the new generation.
         drop(paused);
-        let device = g.conn.device.clone().expect("刚设置过");
+        let device = g.conn.device().cloned().expect("刚设置过");
 
         match device.paired().await {
             Ok(true) => {}
@@ -539,7 +533,7 @@ impl Daemon {
     /// ([`crate::hidmark`]): once it is ready, a session opened and closed clears that. A session open now clears it
     /// when it closes; after [`crate::hidmark::TRIES`] failed tries it is left alone
     async fn clear_left_viewed(&self, g: &mut Inner) {
-        let Some(device) = &g.conn.device else { return };
+        let Some(device) = g.conn.device() else { return };
         let Some((udid, &tries)) = g.session.hid_orphans.iter().find(|(u, _)| u.eq_ignore_ascii_case(&device.udid))
         else {
             return;
@@ -589,7 +583,7 @@ impl Daemon {
     /// over lockdown's installation_proxy, with a longer timeout there, see `resign`)
     fn can_auto_resign(&self, g: &Inner) -> bool {
         g.conn.missing.is_none()
-            && g.conn.device.is_some()
+            && g.conn.device().is_some()
             && g.persisted.wda_bundle.is_some()
             && self.cfg.ios_backend.resolved(g.conn.info.as_ref()) == Some(IosBackend::Wda)
     }
@@ -644,7 +638,7 @@ mod connection_tests {
             panic!("fresh lease")
         };
         d.took(&mut g, lease);
-        g.conn.device = Some(Device::from_endpoint(&wifi));
+        g.conn.set_device_for_test(Some(Device::from_endpoint(&wifi)));
         g.conn.info =
             Some(ictl_device::DeviceInfo { udid: "A".into(), product_version: "27".into(), ..Default::default() });
         g.conn.infos.entry("A".into()).or_default().value = g.conn.info.clone();
@@ -744,7 +738,7 @@ mod connection_tests {
                 }
                 tokio::task::yield_now().await;
                 if native {
-                    let device = g.conn.device.clone().unwrap();
+                    let device = g.conn.device().cloned().unwrap();
                     d.native_online(g, device).await;
                 } else {
                     d.poll_start(g).await;
@@ -867,7 +861,7 @@ mod upkeep_tests {
         let (daemon, root) = crate::core::tests::test_daemon("auto-resign-link");
         let ep = Endpoint { udid: "A".into(), device_id: 1, link: Link::Usb, network_address: None };
         let mut g = daemon.inner.lock().await;
-        g.conn.device = Some(Device::from_endpoint(&ep));
+        g.conn.set_device_for_test(Some(Device::from_endpoint(&ep)));
         g.conn.info = Some(ictl_device::DeviceInfo { product_version: "26.4".into(), ..Default::default() });
         assert!(!daemon.can_auto_resign(&g));
         g.persisted.wda_bundle = Some("runner".into());
@@ -878,7 +872,7 @@ mod upkeep_tests {
         assert!(!daemon.can_auto_resign(&g));
         g.conn.info = Some(ictl_device::DeviceInfo { product_version: "26.4".into(), ..Default::default() });
         // kept on Wi-Fi, a WDA phone is re-signed too: its profile runs out in 7 days either way
-        g.conn.device = Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..ep.clone() }));
+        g.conn.set_device_for_test(Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..ep.clone() })));
         assert!(daemon.can_auto_resign(&g));
         // not while it is missing (switching over, or asleep)
         g.conn.missing = Some(crate::devices::Missing {
@@ -913,7 +907,10 @@ mod upkeep_tests {
         let d = crate::Daemon::new(cfg);
         {
             let mut g = d.inner.lock().await;
-            g.conn.device = Some(Device::from_usb(&ictl_device::UsbDevice { udid: "TEST-UDID".into(), device_id: 1 }));
+            g.conn.set_device_for_test(Some(Device::from_usb(&ictl_device::UsbDevice {
+                udid: "TEST-UDID".into(),
+                device_id: 1,
+            })));
         }
 
         let own = ictl_l10n::own_lang();
@@ -965,12 +962,12 @@ mod upkeep_tests {
                 };
                 {
                     let mut g = d.inner.lock().await;
-                    g.conn.device = Some(device.clone());
-                    g.conn.lease = Some(lease);
+                    g.conn.set_device_for_test(Some(device.clone()));
+                    g.conn.set_lease_for_test(Some(lease));
                     d.spawn_start(&mut g, device, "com.example.wda".into());
                     assert!(g.session.starting.is_some());
                     // Drop the main lease while the spawned `starting` task has not dropped yet.
-                    g.conn.lease = None;
+                    g.conn.set_lease_for_test(None);
                 }
                 assert!(
                     matches!(
@@ -1019,11 +1016,11 @@ mod upkeep_tests {
                 };
                 {
                     let mut g = d.inner.lock().await;
-                    g.conn.device = Some(device.clone());
-                    g.conn.lease = Some(lease);
+                    g.conn.set_device_for_test(Some(device.clone()));
+                    g.conn.set_lease_for_test(Some(lease));
                     d.native_online(&mut g, device).await;
                     assert!(g.session.preparing.is_some());
-                    g.conn.lease = None;
+                    g.conn.set_lease_for_test(None);
                 }
                 assert!(
                     matches!(

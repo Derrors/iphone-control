@@ -464,7 +464,7 @@ impl Daemon {
         if *renewed {
             return false;
         }
-        let Some(device) = g.conn.device.clone() else { return false };
+        let Some(device) = g.conn.device().cloned() else { return false };
         *renewed = Box::pin(self.restart_stuck_ax(g, &device, kind, &why)).await;
         *renewed
     }

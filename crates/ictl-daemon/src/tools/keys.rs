@@ -137,7 +137,7 @@ impl Daemon {
 
     /// Records how a button works on the current device, in `state.json` ([`crate::core::Persisted::button_ways`])
     async fn learn(&self, g: &mut Inner, f: impl FnOnce(&mut crate::core::ButtonWays)) {
-        let Some(udid) = g.conn.device.as_ref().map(|d| d.udid.clone()) else { return };
+        let Some(udid) = g.conn.device().map(|d| d.udid.clone()) else { return };
         if g.persisted.record_ways(&udid, f) {
             g.persisted.save_async(self.cfg.state_file()).await;
         }
@@ -152,7 +152,7 @@ impl Daemon {
 
 /// What is known of the current device's buttons ([`crate::core::Persisted::ways_for`])
 fn ways(g: &Inner) -> crate::core::ButtonWays {
-    g.persisted.ways_for(g.conn.device.as_ref().map(|d| d.udid.as_str()))
+    g.persisted.ways_for(g.conn.device().map(|d| d.udid.as_str()))
 }
 
 /// What [`press_home`] got to

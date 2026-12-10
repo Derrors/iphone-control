@@ -1227,12 +1227,12 @@ impl Process {
     }
 }
 
-/// Logs `reason` and skips a real-ffmpeg integration test by default, or panics when `ICTL_REQUIRE_FFMPEG=1`
+/// Logs `reason` and skips a real-ffmpeg integration test by default, or panics when `ICTL_TEST_REQUIRE_FFMPEG=1`
 /// (set in Linux CI so real-ffmpeg tests cannot silently skip).
 #[cfg(test)]
 pub(crate) fn skip_or_fail_ffmpeg(reason: impl std::fmt::Display) {
-    if std::env::var_os("ICTL_REQUIRE_FFMPEG").is_some_and(|v| v == "1") {
-        panic!("ICTL_REQUIRE_FFMPEG=1: {reason}");
+    if std::env::var_os("ICTL_TEST_REQUIRE_FFMPEG").is_some_and(|v| v == "1") {
+        panic!("ICTL_TEST_REQUIRE_FFMPEG=1: {reason}");
     }
     eprintln!("{reason}, skipped");
 }

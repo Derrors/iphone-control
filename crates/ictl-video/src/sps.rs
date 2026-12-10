@@ -299,11 +299,103 @@ impl Writer {
 }
 
 #[cfg(test)]
+pub(crate) mod fixtures {
+    pub(crate) struct AvccFixture {
+        pub(crate) name: &'static str,
+        pub(crate) avcc_hex: &'static str,
+        pub(crate) size: (u32, u32),
+        pub(crate) codec: &'static str,
+    }
+
+    pub(crate) fn decode_hex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// Frozen `avcC` decoder configurations produced by `ffmpeg` (`libx264`) and verified against `ffprobe`
+    /// (`width`/`height`), covering real iPhone HEVC transcodes (cropped, downscaled, uncropped), iPad aspect ratios,
+    /// Constrained Baseline (non-High profile), High 4:2:2, High 4:4:4 (odd dimensions), and interlaced streams
+    /// (`frame_mbs_only_flag = 0`).
+    pub(crate) const CODED_SIZE_FIXTURES: &[AvccFixture] = &[
+        AvccFixture {
+            name: "iphone_cropped_1290x2796",
+            avcc_hex: "01640032ffe1001a67640032acb402880aff25cd9000000300100000030328f1832a01000468ef1f2cfdf8f800",
+            size: (1290, 2796),
+            codec: "avc1.640032",
+        },
+        AvccFixture {
+            name: "iphone_downscaled_590x1280",
+            avcc_hex: "0164001fffe100196764001facb404a050f5cd9000000300100000030328f1832a01000468ef1f2cfdf8f800",
+            size: (590, 1280),
+            codec: "avc1.64001f",
+        },
+        AvccFixture {
+            name: "iphone_uncropped_1296x2816",
+            avcc_hex: "01640032ffe1001867640032acb402880b0d3640000003004000000ca3c60ca801000468ef1f2cfdf8f800",
+            size: (1296, 2816),
+            codec: "avc1.640032",
+        },
+        AvccFixture {
+            name: "ipad_cropped_1488x2266",
+            avcc_hex: "01640032ffe1001a67640032acb402e808efc98088000003000800000301e478c19501000468ef1f2cfdf8f800",
+            size: (1488, 2266),
+            codec: "avc1.640032",
+        },
+        AvccFixture {
+            name: "ipad_downscaled_840x1280",
+            avcc_hex: "01640020ffe1001d67640020acb406a050f2fff83198319080000003008000001e478c195001000468ef1f2cfdf8f800",
+            size: (840, 1280),
+            codec: "avc1.640020",
+        },
+        AvccFixture {
+            name: "baseline_320x240",
+            avcc_hex: "0142c00dffe100166742c00dda0507ec0440000003004000000f23c50aa801000468ce1f20",
+            size: (320, 240),
+            codec: "avc1.42c00d",
+        },
+        AvccFixture {
+            name: "high422_330x250",
+            avcc_hex: "017a000dffe1001a677a000dbcb40a843c93e022000003000200000300791e28554001000468ef1f2cfef8f800",
+            size: (330, 250),
+            codec: "avc1.7a000d",
+        },
+        AvccFixture {
+            name: "high444_331x251",
+            avcc_hex: "01f4000dffe1001967f4000d91968150879a6c0440000003004000000f23c50aa801000668ef1c648640fff8f800",
+            size: (331, 251),
+            codec: "avc1.f4000d",
+        },
+        AvccFixture {
+            name: "interlaced_320x240",
+            avcc_hex: "01640015ffe1001867640015ace81410fcb80880000003008000001e4f8a155001000468fe1f2cfdf8f800",
+            size: (320, 240),
+            codec: "avc1.640015",
+        },
+        AvccFixture {
+            name: "interlaced_330x252",
+            avcc_hex: "01640015ffe1001867640015ace81510f2560220000003002000000793e2855401000468fe1f2cfdf8f800",
+            size: (330, 252),
+            codec: "avc1.640015",
+        },
+    ];
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     fn hex(s: &str) -> Vec<u8> {
-        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+        fixtures::decode_hex(s)
+    }
+
+    #[test]
+    fn frozen_avcc_fixtures_preserve_low_delay_and_codec_string() {
+        for f in fixtures::CODED_SIZE_FIXTURES {
+            assert!(f.size.0 > 0 && f.size.1 > 0, "{}: non-zero expected dimensions", f.name);
+            let avcc = fixtures::decode_hex(f.avcc_hex);
+            assert_eq!(crate::flv::codec_string(&avcc).as_deref(), Some(f.codec), "{}: codec_string", f.name);
+            let fixed = low_delay(&avcc).unwrap_or_else(|| panic!("{}: low_delay returned None", f.name));
+            assert_eq!(low_delay(&fixed).as_deref(), Some(fixed.as_slice()), "{}: low_delay idempotent", f.name);
+        }
     }
 
     /// The `avcC` VideoToolbox gave for the phone's 990×2151 picture (iPhone 18 Pro Max, macOS 27): High profile,

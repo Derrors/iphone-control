@@ -1002,4 +1002,102 @@ mod tests {
         assert_eq!(k1, task_token_key("secret-task-token-123"));
         assert_ne!(k1, task_token_key("secret-task-token-456"));
     }
+
+    #[derive(Deserialize)]
+    struct AuthFixtureFile {
+        tokens: Vec<Entry>,
+        cookies: Vec<CookieFixture>,
+        legacy_single_token_file: LegacySingleTokenFixture,
+    }
+
+    #[derive(Deserialize)]
+    struct ScopeFixture {
+        instance: String,
+        id: String,
+        port: u16,
+    }
+
+    #[derive(Deserialize)]
+    struct CookieFixture {
+        name: String,
+        version: String,
+        token_name: String,
+        role: Role,
+        secure: bool,
+        issued_at: Option<u64>,
+        scope: ScopeFixture,
+        set_cookie: String,
+        cookie_pair: String,
+    }
+
+    #[derive(Deserialize)]
+    struct LegacySingleTokenFixture {
+        relative_path: String,
+        raw_contents_exact: String,
+        raw_contents_with_newline: String,
+        expected_migrated_owner_token: String,
+    }
+
+    fn load_auth_fixtures() -> AuthFixtureFile {
+        serde_json::from_str(include_str!("../testdata/auth_legacy_fixtures.json")).expect("valid auth fixtures JSON")
+    }
+
+    fn auth_for_fixture_scope(tokens: &[Entry], s: &ScopeFixture) -> Auth {
+        let scope = Scope { instance: s.instance.clone(), id: s.id.clone(), port: s.port };
+        let known = tokens.iter().cloned().map(|e| Known::of(e, &scope)).collect();
+        Auth::with(None, Tokens { known, modified: None, generation: 1 }, scope)
+    }
+
+    /// Commit 1 baseline: proves every captured fixture in `testdata/auth_legacy_fixtures.json`
+    /// (v1 from v0.3.2, v2 from v0.3.8, v3 from main, and `viewer-token` from 8a6ee57) is valid
+    /// against untouched `main` before D26 removes v1/v2 cookie support.
+    #[test]
+    fn legacy_auth_fixtures_match_pre_d26_main_behavior() {
+        let fixtures = load_auth_fixtures();
+        assert_eq!(fixtures.cookies.len(), 8);
+
+        for c in &fixtures.cookies {
+            let auth = auth_for_fixture_scope(&fixtures.tokens, &c.scope);
+            let now = c.issued_at.unwrap_or(1_750_000_000);
+            let req = head(&[&format!("Cookie: {}", c.cookie_pair)]);
+            let Verdict::Ok(w) = auth.check_at(&req, now) else {
+                panic!("pre-D26 main should accept fixture {}", c.name);
+            };
+            assert_eq!(w.name, c.token_name, "{}", c.name);
+            assert_eq!(w.role, c.role, "{}", c.name);
+            assert!(!w.bearer, "{}", c.name);
+            assert!(auth.knows_at(&w, now), "{}", c.name);
+
+            if c.version == "v3" {
+                let issued = c.issued_at.expect("v3 fixture has issued_at");
+                assert_eq!(auth.set_cookie_at(&c.token_name, c.secure, issued), c.set_cookie, "{}", c.name);
+                assert!(auth.knows_at(&w, issued + SESSION_SECS), "{}", c.name);
+                assert_eq!(auth.check_at(&req, issued + SESSION_SECS + 1), Verdict::Missing, "{}", c.name);
+                assert!(!auth.knows_at(&w, issued + SESSION_SECS + 1), "{}", c.name);
+            }
+        }
+    }
+
+    /// One-way upgrade migration from pre-multi-token `viewer-token` (8a6ee57) to `viewer-tokens.json`.
+    #[test]
+    fn legacy_single_token_file_fixture_migrates_to_owner_entry() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixtures = load_auth_fixtures();
+        let f = &fixtures.legacy_single_token_file;
+        assert_eq!(f.relative_path, OLD_TOKEN_FILE);
+
+        for (label, raw) in [("exact", &f.raw_contents_exact), ("with_newline", &f.raw_contents_with_newline)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let old_path = tmp.path().join(&f.relative_path);
+            std::fs::write(&old_path, raw).unwrap();
+            let loaded = load(tmp.path()).unwrap();
+            assert_eq!(loaded.len(), 1, "{label}");
+            assert_eq!(loaded[0].name, OWNER, "{label}");
+            assert_eq!(loaded[0].role, Role::Operate, "{label}");
+            assert_eq!(loaded[0].token, f.expected_migrated_owner_token, "{label}");
+            assert!(!old_path.exists(), "{label}: old viewer-token must be deleted after migration");
+            let mode = std::fs::metadata(tokens_file(tmp.path())).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{label}");
+        }
+    }
 }

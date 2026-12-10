@@ -249,8 +249,6 @@ impl<'a> Bplist<'a> {
         let marker = *data.get(pos)?;
         let body = pos.checked_add(1)?;
         match marker {
-            0x08 => Some(0),
-            0x09 => Some(1),
             0x10 => Some(i128::from(*data.get(body)?)),
             0x11 => {
                 let s = data.get(body..body.checked_add(2)?)?;
@@ -993,6 +991,19 @@ mod tests {
         let real_bytes = archive(vec![Value::Dictionary(real_resp), class("AXPTranslatorResponse")]);
         assert_eq!(probe_response_header(&real_bytes), None, "Real field must fall back to full decode");
         assert_eq!(decode(&real_bytes).unwrap().field("associatedRequestType").and_then(Obj::as_int), Some(4));
+
+        for flag in [true, false] {
+            let mut bool_notif = Dictionary::new();
+            bool_notif.insert("$class".into(), Value::Uid(Uid::new(2)));
+            bool_notif.insert("associatedRequestType".into(), Value::Integer(0i64.into()));
+            bool_notif.insert("notification".into(), Value::Boolean(flag));
+            let bool_bytes = archive(vec![Value::Dictionary(bool_notif), class("AXPTranslatorResponse")]);
+            assert_eq!(
+                probe_response_header(&bool_bytes),
+                None,
+                "Boolean notification ({flag}) must fall back to full decode"
+            );
+        }
 
         let mut wrong_cls = Dictionary::new();
         wrong_cls.insert("$class".into(), Value::Uid(Uid::new(2)));

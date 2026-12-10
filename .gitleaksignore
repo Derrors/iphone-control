@@ -3,7 +3,3 @@
 #   tests/cmd/generate-self-signed-cert.trycmd — 测试期望输出,私钥内容是 [..] 占位
 a8aa2852db51ec2867da8ebde8307610c0038634:vendor/apple-codesign/docs/apple_codesign_github_actions.rst:private-key:33
 a8aa2852db51ec2867da8ebde8307610c0038634:vendor/apple-codesign/tests/cmd/generate-self-signed-cert.trycmd:private-key:102
-
-# 仅因本 PR 历史提交 886bc5c 曾短暂包含 vendor/idevice，保留供 PR 历史扫描；squash 合并进 main 时应移除。
-# idevice 89702099：recreate_signing_keys 把 OsRng 生成的密钥赋给字段，命中的是变量名。
-886bc5c3737a89b14eecdba5d186e4013e20cc41:vendor/idevice/src/remote_pairing/rp_pairing_file.rs:generic-api-key:64

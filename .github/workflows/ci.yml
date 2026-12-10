@@ -61,8 +61,10 @@ jobs:
       # vendor/ 是上游代码，不格式化；只检查本仓库的包
       - name: fmt
         run: for p in ictl-types ictl-imaging ictl-ax ictl-fs ictl-ui ictl-l10n ictl-webinspector ictl-device ictl-wda ictl-sign ictl-unlock ictl-daemon ictl-mcp ictl-protocol ictl-tasks ictl-video ictl-update ictl-viewer iphone-control; do cargo fmt -p $p -- --check; done
-      # --all-features：默认不编的 debug-cmds（调试子命令）也要能编译
+      # --all-features：默认不编的 debug-cmds（调试子命令）也要能编译；同时检查默认特性（含 --lib --bins，防 dev-dependencies 里的 test-hooks 掩盖门控遗漏）
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy --workspace --lib --bins --locked -- -D warnings
       # rustdoc 断链与公开项引用私有项检查：两条互补（默认查 private_intra_doc_links，--document-private-items 补查私有注释里的断链）
       - name: rustdoc
         env:
@@ -102,8 +104,9 @@ jobs:
           components: clippy
           targets: x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-      # --all-features：默认不编的 debug-cmds（调试子命令）也要能编译
+      # --all-features：默认不编的 debug-cmds（调试子命令）也要能编译；同时检查本机默认特性（x86_64 交叉检查保持单次 check 控制排队时长）
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --all-features --locked
       - run: cargo clippy --workspace --all-targets --all-features --locked --target x86_64-apple-darwin -- -D warnings
 

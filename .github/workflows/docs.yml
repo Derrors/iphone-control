@@ -12,6 +12,7 @@ on:
   pull_request:
     paths:
       - "website/**"
+      - "Cargo.toml"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
 

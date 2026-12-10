@@ -289,68 +289,8 @@ fn response_device_is_omitted_when_none_and_roundtrips() {
     assert_eq!(decoded.device(), Some(&dev));
 }
 
-/// Golden test pinning every `Request` variant's wire `op` name and round-trip serialization.
-/// The exhaustive match intentionally has no wildcard arm so adding a variant forces adding a golden fixture.
-#[test]
-fn all_request_variants_keep_stable_wire_op_names() {
-    fn expected_op(r: &Request) -> &'static str {
-        match r {
-            Request::Status => "status",
-            Request::ScreenStream => "screen_stream",
-            Request::MjpegStream => "mjpeg_stream",
-            Request::Screenshot { .. } => "screenshot",
-            Request::ListElements { .. } => "list_elements",
-            Request::ScrollCollect(_) => "scroll_collect",
-            Request::Tap { .. } => "tap",
-            Request::TapSequence { .. } => "tap_sequence",
-            Request::TapElement { .. } => "tap_element",
-            Request::LongPress { .. } => "long_press",
-            Request::Swipe { .. } => "swipe",
-            Request::TypeText { .. } => "type_text",
-            Request::ReplaceText { .. } => "replace_text",
-            Request::PressButton { .. } => "press_button",
-            Request::Touch { .. } => "touch",
-            Request::ListApps { .. } => "list_apps",
-            Request::LaunchApp { .. } => "launch_app",
-            Request::TerminateApp { .. } => "terminate_app",
-            Request::OpenUrl { .. } => "open_url",
-            Request::Settle { .. } => "settle",
-            Request::AlertCheck => "alert_check",
-            Request::WaitFor { .. } => "wait_for",
-            Request::WaitForDisappearance { .. } => "wait_for_disappearance",
-            Request::Daemon => "daemon",
-            Request::Doctor => "doctor",
-            Request::Resign { .. } => "resign",
-            Request::UnlockReset => "unlock_reset",
-            Request::UnlockResetDevice { .. } => "unlock_reset_device",
-            Request::SetupStep { .. } => "setup_step",
-            Request::PinCurrent { .. } => "pin_current",
-            Request::WdaForward { .. } => "wda_forward",
-            Request::ListDevices { .. } => "list_devices",
-            Request::Wifi { .. } => "wifi",
-            Request::WifiList => "wifi_list",
-            Request::SelectDevice { .. } => "select_device",
-            Request::AppLogs { .. } => "app_logs",
-            Request::CrashReports { .. } => "crash_reports",
-            Request::InstallApp { .. } => "install_app",
-            Request::UninstallApp { .. } => "uninstall_app",
-            Request::WebTargets => "web_targets",
-            Request::WebEval { .. } => "web_eval",
-            Request::TaskOpen { .. } => "task_open",
-            Request::TaskEvents { .. } => "task_events",
-            Request::TaskList => "task_list",
-            Request::TaskControl { .. } => "task_control",
-            Request::TaskAgent => "task_agent",
-            Request::TaskCheck => "task_check",
-            Request::TaskStep { .. } => "task_step",
-            Request::TaskStepDone { .. } => "task_step_done",
-            Request::TaskConfirm { .. } => "task_confirm",
-            Request::TaskNote { .. } => "task_note",
-            Request::TaskFinish { .. } => "task_finish",
-        }
-    }
-
-    let cases: Vec<Request> = vec![
+fn all_request_variant_samples() -> Vec<Request> {
+    vec![
         Request::Status,
         Request::ScreenStream,
         Request::MjpegStream,
@@ -428,7 +368,71 @@ fn all_request_variants_keep_stable_wire_op_names() {
         Request::TaskConfirm { action: "pay".into(), detail: "confirm".into() },
         Request::TaskNote { text: "checking".into() },
         Request::TaskFinish { ok: true, summary: "all good".into() },
-    ];
+    ]
+}
+
+/// Golden test pinning every `Request` variant's wire `op` name and round-trip serialization.
+/// The exhaustive match intentionally has no wildcard arm so adding a variant forces adding a golden fixture.
+#[test]
+fn all_request_variants_keep_stable_wire_op_names() {
+    fn expected_op(r: &Request) -> &'static str {
+        match r {
+            Request::Status => "status",
+            Request::ScreenStream => "screen_stream",
+            Request::MjpegStream => "mjpeg_stream",
+            Request::Screenshot { .. } => "screenshot",
+            Request::ListElements { .. } => "list_elements",
+            Request::ScrollCollect(_) => "scroll_collect",
+            Request::Tap { .. } => "tap",
+            Request::TapSequence { .. } => "tap_sequence",
+            Request::TapElement { .. } => "tap_element",
+            Request::LongPress { .. } => "long_press",
+            Request::Swipe { .. } => "swipe",
+            Request::TypeText { .. } => "type_text",
+            Request::ReplaceText { .. } => "replace_text",
+            Request::PressButton { .. } => "press_button",
+            Request::Touch { .. } => "touch",
+            Request::ListApps { .. } => "list_apps",
+            Request::LaunchApp { .. } => "launch_app",
+            Request::TerminateApp { .. } => "terminate_app",
+            Request::OpenUrl { .. } => "open_url",
+            Request::Settle { .. } => "settle",
+            Request::AlertCheck => "alert_check",
+            Request::WaitFor { .. } => "wait_for",
+            Request::WaitForDisappearance { .. } => "wait_for_disappearance",
+            Request::Daemon => "daemon",
+            Request::Doctor => "doctor",
+            Request::Resign { .. } => "resign",
+            Request::UnlockReset => "unlock_reset",
+            Request::UnlockResetDevice { .. } => "unlock_reset_device",
+            Request::SetupStep { .. } => "setup_step",
+            Request::PinCurrent { .. } => "pin_current",
+            Request::WdaForward { .. } => "wda_forward",
+            Request::ListDevices { .. } => "list_devices",
+            Request::Wifi { .. } => "wifi",
+            Request::WifiList => "wifi_list",
+            Request::SelectDevice { .. } => "select_device",
+            Request::AppLogs { .. } => "app_logs",
+            Request::CrashReports { .. } => "crash_reports",
+            Request::InstallApp { .. } => "install_app",
+            Request::UninstallApp { .. } => "uninstall_app",
+            Request::WebTargets => "web_targets",
+            Request::WebEval { .. } => "web_eval",
+            Request::TaskOpen { .. } => "task_open",
+            Request::TaskEvents { .. } => "task_events",
+            Request::TaskList => "task_list",
+            Request::TaskControl { .. } => "task_control",
+            Request::TaskAgent => "task_agent",
+            Request::TaskCheck => "task_check",
+            Request::TaskStep { .. } => "task_step",
+            Request::TaskStepDone { .. } => "task_step_done",
+            Request::TaskConfirm { .. } => "task_confirm",
+            Request::TaskNote { .. } => "task_note",
+            Request::TaskFinish { .. } => "task_finish",
+        }
+    }
+
+    let cases = all_request_variant_samples();
 
     let mut ops = std::collections::HashSet::new();
     for req in &cases {
@@ -850,7 +854,7 @@ async fn capture_client_wire_cases() -> Vec<GoldenWireCase> {
                 t,
                 Some(FAKE_UDID),
                 Some("v:1"),
-                Some(WATCHED),
+                Some(RequestFlag::Watched),
                 Some("boot:5"),
             ),
         ),
@@ -906,6 +910,58 @@ async fn capture_client_wire_cases() -> Vec<GoldenWireCase> {
     out
 }
 
+/// Frozen copy of the legacy daemon parser copied verbatim from `main` commit `d2e654e`,
+/// `crates/ictl-daemon/src/lib.rs:491-538` (excluding the daemon-side `core::checks_endpoint` check).
+/// Used to prove that wire lines emitted by the new strongly-typed `RequestEnvelope` client remain 100% readable
+/// by older daemons during rolling upgrades.
+fn legacy_main_parse_request(
+    line: &[u8],
+) -> serde_json::Result<(Request, Option<String>, RequestMeta, ictl_l10n::Lang)> {
+    let mut v: serde_json::Value = serde_json::from_slice(line)?;
+    let (cancel, udid, view, lang, task, task_step, background, watched, low_bandwidth) = match v.as_object_mut() {
+        Some(o) => (
+            o.remove(CANCEL_ON_CLOSE).is_some_and(|c| c == true),
+            o.remove(EXPECT_UDID).and_then(|u| u.as_str().map(str::to_owned)),
+            o.remove(EXPECT_VIEW).and_then(|v| v.as_str().map(str::to_owned)),
+            o.remove(LANG).and_then(|l| l.as_str().and_then(ictl_l10n::parse)),
+            o.remove(TASK).and_then(|t| t.as_str().map(str::to_owned)),
+            o.remove(TASK_STEP).and_then(|s| s.as_u64()),
+            o.remove(BACKGROUND).is_some_and(|b| b == true),
+            o.remove(WATCHED).is_some_and(|b| b == true),
+            o.remove(LOW_BANDWIDTH).is_some_and(|b| b == true),
+        ),
+        None => (false, None, None, None, None, None, false, false, false),
+    };
+    let (req, expect_endpoint) = if v["op"] == ON_ENDPOINT {
+        #[derive(Deserialize)]
+        struct Guarded {
+            endpoint: String,
+            request: Request,
+        }
+        let guarded: Guarded = serde_json::from_value(v)?;
+        (guarded.request, Some(guarded.endpoint))
+    } else {
+        (serde_json::from_value(v)?, None)
+    };
+    let resolved = lang.unwrap_or(ictl_l10n::Lang::Zh);
+    Ok((
+        req,
+        expect_endpoint,
+        RequestMeta {
+            cancel_on_close: cancel,
+            expect_udid: udid,
+            expect_view: view,
+            lang,
+            task,
+            task_step,
+            background,
+            watched,
+            low_bandwidth,
+        },
+        resolved,
+    ))
+}
+
 #[tokio::test]
 async fn client_wire_matches_golden_fixtures_byte_for_byte() {
     let actual = capture_client_wire_cases().await;
@@ -913,12 +969,121 @@ async fn client_wire_matches_golden_fixtures_byte_for_byte() {
         serde_json::from_str(include_str!("../testdata/ipc_envelope_golden.json")).unwrap();
     assert_eq!(expected.source_commit, "d2e654e");
     assert_eq!(actual.len(), expected.client_wire.len(), "golden client_wire case count changed");
+
+    // Direction 1 (New client -> Old wire & Old daemon): byte-for-byte match against untouched `main` fixtures,
+    // plus decode verification through the frozen `main` parser and raw `Request` deserialization.
     for (got, want) in actual.iter().zip(expected.client_wire.iter()) {
         assert_eq!(got.name, want.name);
         assert_eq!(got.wire, want.wire, "wire byte mismatch for golden case `{}`", want.name);
+
+        // New decoder vs frozen `main` (`d2e654e`) decoder must agree on every single field.
+        let env = RequestEnvelope::from_slice(got.wire.as_bytes())
+            .unwrap_or_else(|e| panic!("new decoder failed on `{}`: {e}", got.name));
+        let (old_req, old_ep, old_meta, old_lang) = legacy_main_parse_request(got.wire.as_bytes())
+            .unwrap_or_else(|e| panic!("frozen legacy parser failed on `{}`: {e}", got.name));
+        assert_eq!(env.request, old_req, "request mismatch on `{}`", got.name);
+        assert_eq!(env.endpoint, old_ep, "endpoint mismatch on `{}`", got.name);
+        assert_eq!(env.meta, old_meta, "meta mismatch on `{}`", got.name);
+        assert_eq!(env.meta.resolved_lang(), old_lang, "lang mismatch on `{}`", got.name);
+
+        // Even calling `serde_json::to_string(&env)` directly must match the trimmed golden wire byte-for-byte
+        // (kills A1 canonical BTreeMap ordering and A2 skip_serializing_if mutations).
+        let reencoded = serde_json::to_string(&env).unwrap();
+        assert_eq!(reencoded, want.wire.trim_end_matches('\n'), "Serialize impl byte mismatch on `{}`", got.name);
+
+        // Non-`on_endpoint` lines must still parse directly as `Request` for pre-envelope daemons.
+        if env.endpoint.is_none() {
+            let direct: Request = serde_json::from_str(&got.wire)
+                .unwrap_or_else(|e| panic!("direct Request decode failed on `{}`: {e}", got.name));
+            assert_eq!(direct, env.request, "direct Request mismatch on `{}`", got.name);
+        }
     }
+
+    // Direction 2 (Old / legacy / `tests/device/tasks.py` wire -> New decoder): every fixture decodes identically
+    // to frozen `main` (`d2e654e`), with missing / unknown / null `lang` resolving to Chinese (`Lang::Zh`).
     assert_eq!(expected.legacy_and_external_wire.len(), 10);
     for case in &expected.legacy_and_external_wire {
         assert!(!case.name.is_empty() && !case.source.is_empty() && case.wire.ends_with('\n'));
+        let env = RequestEnvelope::from_slice(case.wire.as_bytes())
+            .unwrap_or_else(|e| panic!("new decoder failed on legacy `{}`: {e}", case.name));
+        let (old_req, old_ep, old_meta, old_lang) = legacy_main_parse_request(case.wire.as_bytes())
+            .unwrap_or_else(|e| panic!("frozen legacy parser failed on legacy `{}`: {e}", case.name));
+        assert_eq!(env.request, old_req, "legacy request mismatch on `{}`", case.name);
+        assert_eq!(env.endpoint, old_ep, "legacy endpoint mismatch on `{}`", case.name);
+        assert_eq!(env.meta, old_meta, "legacy meta mismatch on `{}`", case.name);
+        assert_eq!(env.meta.resolved_lang(), old_lang, "legacy lang mismatch on `{}`", case.name);
+        assert_eq!(env.meta.lang, None, "legacy `{}` has no recognized wire lang", case.name);
+        assert_eq!(env.meta.resolved_lang(), ictl_l10n::Lang::Zh, "legacy `{}` must default to Zh", case.name);
+    }
+}
+
+#[test]
+fn ipc_envelope_rejects_wrong_type_metadata_and_malformed_on_endpoint() {
+    use ictl_l10n::Lang;
+
+    // Wrong JSON types for metadata fields must be rejected instead of silently dropped (kills silent task escape).
+    for bad in [
+        r#"{"op":"status","task":123}"#,
+        r#"{"op":"status","task_step":"abc"}"#,
+        r#"{"op":"status","cancel_on_close":"yes"}"#,
+        r#"{"op":"status","expect_udid":42}"#,
+        r#"{"op":"status","expect_view":true}"#,
+        r#"{"op":"status","background":1}"#,
+        r#"{"op":"status","watched":"true"}"#,
+        r#"{"op":"status","low_bandwidth":0}"#,
+        r#"{"op":"status","lang":123}"#,
+        // Malformed `on_endpoint`: missing `endpoint` or wrong `op` tag.
+        r#"{"op":"on_endpoint","request":{"op":"tap","x":1,"y":1}}"#,
+        r#"{"op":"bogus","endpoint":"boot:5","request":{"op":"tap","x":1,"y":1}}"#,
+        // Non-object JSON or truncated JSON.
+        r#"[1,2,3]"#,
+        r#"{"#,
+    ] {
+        assert!(bad.parse::<RequestEnvelope>().is_err(), "expected error for `{bad}`");
+    }
+
+    // Unrecognized language strings and explicit null still fall back to Chinese (kills A6).
+    for fallback_zh in [r#"{"op":"status"}"#, r#"{"op":"status","lang":"klingon"}"#, r#"{"op":"status","lang":null}"#] {
+        let env: RequestEnvelope = fallback_zh.parse().unwrap_or_else(|e| panic!("{fallback_zh}: {e}"));
+        assert_eq!(env.meta.lang, None, "{fallback_zh}");
+        assert_eq!(env.meta.resolved_lang(), Lang::Zh, "{fallback_zh}");
+    }
+
+    // Explicit `zh` / `en` (and locale aliases accepted by `ictl_l10n::parse`) decode cleanly.
+    let en: RequestEnvelope = r#"{"op":"status","lang":"en_US"}"#.parse().unwrap();
+    assert_eq!(en.meta.lang, Some(Lang::En));
+    assert_eq!(en.meta.resolved_lang(), Lang::En);
+}
+
+/// Verifies none of the 52 `Request` variants has a field name colliding with any of the 9 flat `RequestMeta` keys,
+/// and that every variant round-trips cleanly through `RequestEnvelope` with all metadata fields populated.
+#[test]
+fn all_request_variants_round_trip_through_envelope_with_all_meta_fields() {
+    use ictl_l10n::Lang;
+
+    let full_meta = RequestMeta {
+        cancel_on_close: true,
+        expect_udid: Some("00008130-00000000000000AA".into()),
+        expect_view: Some("v:430x932:0".into()),
+        lang: Some(Lang::En),
+        task: Some("tok-all".into()),
+        task_step: Some(99),
+        background: true,
+        watched: true,
+        low_bandwidth: true,
+    };
+
+    let cases = all_request_variant_samples();
+    assert_eq!(cases.len(), 52);
+
+    for req in cases {
+        let env = RequestEnvelope::new(req.clone(), full_meta.clone());
+        let line = env.to_json_line().unwrap();
+        let decoded = RequestEnvelope::from_slice(line.as_bytes()).unwrap();
+        assert_eq!(decoded, env, "envelope round-trip mismatch for {req:?}: {line}");
+        let (old_req, old_ep, old_meta, _) = legacy_main_parse_request(line.as_bytes()).unwrap();
+        assert_eq!(old_req, req, "legacy parse mismatch for {req:?}: {line}");
+        assert_eq!(old_ep, None);
+        assert_eq!(old_meta, full_meta);
     }
 }

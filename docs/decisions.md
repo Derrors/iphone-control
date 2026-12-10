@@ -276,7 +276,7 @@
 ## D27：控制台交给 Claude Code 的任务禁用用户/插件 hooks、技能命令与自动记忆，同时保留用户的登录与服务商配置（2026-12-10）
 
 - **背景**：与 D23（Codex 隔离）同样面临「提示词注入风险」——控制台任务里的 Claude Code 会读取手机屏幕上的第三方文本。此前 `agent.rs` 已通过 `--tools ""`、`--strict-mcp-config`、`--allowedTools mcp__iphone`、`--permission-mode dontAsk` 与 `--no-session-persistence` 去掉了内建工具和用户 MCP 服务，但未关闭用户/插件的 shell hooks、slash commands / skills 和自动记忆，本机假模型探针证实这些扩展仍会在每次手机任务与工具调用时触发。同时，Claude Code 的更强隔离参数（`--bare`、`--safe-mode`、`--restricted`、`--setting-sources ""`）会切断 OAuth 登录、屏蔽自定义服务商配置或连带禁用 `--mcp-config`，因此需要划清哪些参数可默认启用、哪些必须回避。
-- **结论**（待用户确认后随 PR-4 合入）：
+- **结论**（用户 2026-12-10 确认，随 PR-4 合入）：
   - **默认启用（安全且不破坏登录/自定义服务商）**：
     - 在已有的 `--settings` 合并 JSON 中新增 `"disableAllHooks": true`、`"autoMemoryEnabled": false`、`"claudeInChromeDefaultEnabled": false`；
     - 命令行追加 `--disable-slash-commands`，与已有的 `--strict-mcp-config`、`--tools ""`、`--allowedTools mcp__iphone`、`--permission-mode dontAsk`、`--no-session-persistence` 共同生效。

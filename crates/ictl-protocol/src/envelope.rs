@@ -1,0 +1,255 @@
+//! Strongly-typed flat IPC request envelope shared by client encoders (`client`) and daemon parsing (`ictl-daemon`).
+//!
+//! Wire format invariants (byte-for-byte compatible with legacy clients/daemons):
+//! - All 9 call-level metadata keys sit flat at the top-level JSON object alongside `"op"` (and either the `Request`
+//!   fields or the `on_endpoint` wrapper's `"endpoint"` + `"request"`).
+//! - Default metadata values (`false` booleans and `None` options) are omitted from the wire.
+//! - Keys at every JSON object level are emitted in `serde_json::Map` (`BTreeMap`) lexicographical order via
+//!   [`serde_json::to_value`], matching the historical `to_value` + `insert` encoder byte-for-byte.
+//! - Older clients that omit `"lang"` (or send an unrecognized language tag such as `"klingon"`) decode `lang` as
+//!   `None` and resolve to [`ictl_l10n::Lang::Zh`] via [`RequestMeta::resolved_lang`].
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::{ON_ENDPOINT, Request};
+
+/// Mutually exclusive scheduling hint carried on single-shot control calls (`"background"` or `"watched"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestFlag {
+    /// A repeatable poll that gives way to user/agent actions (`"background": true`).
+    Background,
+    /// Someone is watching the live screen, so pre-action visual checks can be skipped (`"watched": true`).
+    Watched,
+}
+
+mod wire_lang {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(lang: &Option<ictl_l10n::Lang>, serializer: S) -> Result<S::Ok, S::Error> {
+        match lang {
+            Some(l) => serializer.serialize_str(l.code()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<ictl_l10n::Lang>, D::Error> {
+        let raw = Option::<String>::deserialize(deserializer)?;
+        // Unknown language strings (e.g. from future clients or `"klingon"`) fall back to `None` -> `Lang::Zh`.
+        Ok(raw.as_deref().and_then(ictl_l10n::parse))
+    }
+}
+
+/// Flat call-level metadata carried alongside a [`Request`] on the daemon control socket.
+///
+/// Field names are the exact wire keys (`cancel_on_close`, `expect_udid`, `expect_view`, `lang`, `task`, `task_step`,
+/// `background`, `watched`, `low_bandwidth`) and serve as the single source of truth for both client encoding and
+/// daemon decoding.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestMeta {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancel_on_close: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_udid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_view: Option<String>,
+    /// Wire language (`"zh"` / `"en"`). Kept as `Option<Lang>` so clients always write `Some(ictl_l10n::lang())`
+    /// while older clients omitting `"lang"` (or sending an unrecognized language string) decode to `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "wire_lang")]
+    pub lang: Option<ictl_l10n::Lang>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_step: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watched: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub low_bandwidth: bool,
+}
+
+impl RequestMeta {
+    /// Effective response language for this request: older clients omitting `"lang"` (or sending an unrecognized tag)
+    /// expect Chinese.
+    pub fn resolved_lang(&self) -> ictl_l10n::Lang {
+        self.lang.unwrap_or(ictl_l10n::Lang::Zh)
+    }
+
+    /// Applies an optional scheduling hint (`background` / `watched`).
+    pub fn with_flag(mut self, flag: Option<RequestFlag>) -> Self {
+        match flag {
+            Some(RequestFlag::Background) => self.background = true,
+            Some(RequestFlag::Watched) => self.watched = true,
+            None => {}
+        }
+        self
+    }
+}
+
+/// Strongly-typed flat IPC request envelope: either a direct [`Request`] or an `on_endpoint`-guarded [`Request`],
+/// flattened together with [`RequestMeta`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequestEnvelope {
+    pub request: Request,
+    pub endpoint: Option<String>,
+    pub meta: RequestMeta,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum WireGuardedRef<'a> {
+    OnEndpoint { endpoint: &'a str, request: &'a Request },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum WireGuardedOwned {
+    OnEndpoint { endpoint: String, request: Request },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum WireBodyRef<'a> {
+    OnEndpoint(WireGuardedRef<'a>),
+    Direct(&'a Request),
+}
+
+#[derive(Serialize)]
+struct RawWireRef<'a> {
+    #[serde(flatten)]
+    body: WireBodyRef<'a>,
+    #[serde(flatten)]
+    meta: &'a RequestMeta,
+}
+
+/// Deserialization split: `meta` MUST be declared before `body`.
+///
+/// In serde's `FlatMapDeserializer`, `deserialize_struct` (`RequestMeta`) removes matched keys via `iter_mut()`,
+/// whereas `deserialize_map` (`serde_json::Map`) reads remaining entries via immutable `iter()`. Declaring `meta`
+/// first guarantees all 9 metadata keys are stripped before `body` is built (matching the historical `o.remove(...)`
+/// separation); swapping the two fields leaks all 9 metadata keys into `body`.
+#[derive(Deserialize)]
+struct RawEnvelope {
+    #[serde(flatten)]
+    meta: RequestMeta,
+    #[serde(flatten)]
+    body: serde_json::Map<String, serde_json::Value>,
+}
+
+impl RequestEnvelope {
+    /// Creates an envelope for a direct (non-`on_endpoint`) [`Request`].
+    pub fn new(request: Request, meta: RequestMeta) -> Self {
+        Self { request, endpoint: None, meta }
+    }
+
+    /// Creates an envelope for a [`Request`] optionally guarded by an attachment `endpoint`.
+    pub fn on_endpoint(request: Request, endpoint: Option<String>, meta: RequestMeta) -> Self {
+        Self { request, endpoint, meta }
+    }
+
+    /// Encodes a borrowed request, optional endpoint guard, and metadata into a canonical `BTreeMap`-ordered
+    /// [`serde_json::Value`], preserving exact wire key order compatibility with legacy encoders.
+    pub fn encode_value(
+        request: &Request,
+        endpoint: Option<&str>,
+        meta: &RequestMeta,
+    ) -> serde_json::Result<serde_json::Value> {
+        let body = match endpoint {
+            Some(ep) => WireBodyRef::OnEndpoint(WireGuardedRef::OnEndpoint { endpoint: ep, request }),
+            None => WireBodyRef::Direct(request),
+        };
+        serde_json::to_value(RawWireRef { body, meta })
+    }
+
+    /// Encodes a borrowed request, optional endpoint guard, and metadata into a newline-terminated JSON wire line.
+    pub fn encode_line(request: &Request, endpoint: Option<&str>, meta: &RequestMeta) -> serde_json::Result<String> {
+        let mut line = Self::encode_value(request, endpoint, meta)?.to_string();
+        line.push('\n');
+        Ok(line)
+    }
+
+    /// Canonical `BTreeMap`-ordered [`serde_json::Value`] representation of this envelope.
+    pub fn to_json_value(&self) -> serde_json::Result<serde_json::Value> {
+        Self::encode_value(&self.request, self.endpoint.as_deref(), &self.meta)
+    }
+
+    /// Canonical JSON string representation (without trailing newline).
+    pub fn to_json_string(&self) -> serde_json::Result<String> {
+        Ok(self.to_json_value()?.to_string())
+    }
+
+    /// Canonical newline-terminated JSON wire line.
+    pub fn to_json_line(&self) -> serde_json::Result<String> {
+        Self::encode_line(&self.request, self.endpoint.as_deref(), &self.meta)
+    }
+
+    /// Decodes a flat IPC request line (bytes) into a strongly-typed [`RequestEnvelope`].
+    pub fn from_slice(line: &[u8]) -> serde_json::Result<Self> {
+        serde_json::from_slice(line)
+    }
+}
+
+impl std::str::FromStr for RequestEnvelope {
+    type Err = serde_json::Error;
+
+    fn from_str(line: &str) -> Result<Self, Self::Err> {
+        serde_json::from_str(line)
+    }
+}
+
+impl Serialize for RequestEnvelope {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Canonicalize through `serde_json::Value` (`BTreeMap`) so key order stays byte-for-byte identical to the
+        // historical `to_value` + `insert` wire format regardless of struct field declaration order.
+        let value = self.to_json_value().map_err(serde::ser::Error::custom)?;
+        value.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RequestEnvelope {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawEnvelope::deserialize(deserializer)?;
+        let is_guarded = raw.body.get("op").and_then(serde_json::Value::as_str) == Some(ON_ENDPOINT);
+        let value = serde_json::Value::Object(raw.body);
+        if is_guarded {
+            let WireGuardedOwned::OnEndpoint { endpoint, request } =
+                serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+            Ok(Self { request, endpoint: Some(endpoint), meta: raw.meta })
+        } else {
+            let request: Request = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+            Ok(Self { request, endpoint: None, meta: raw.meta })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BACKGROUND, CANCEL_ON_CLOSE, EXPECT_UDID, EXPECT_VIEW, LANG, LOW_BANDWIDTH, TASK, TASK_STEP, WATCHED};
+
+    /// Kills A7: `RawEnvelope` must declare `meta` before `body` so serde's `FlatMapDeserializer` strips all 9
+    /// metadata keys before collecting the remaining request body keys (preventing metadata from leaking into `body`).
+    #[test]
+    fn raw_envelope_strips_all_meta_keys_before_body() {
+        let wire = r#"{"op":"tap","x":1.0,"y":2.0,"cancel_on_close":true,"expect_udid":"U1","expect_view":"V1","lang":"en","task":"T1","task_step":7,"background":true,"watched":true,"low_bandwidth":true,"future_key":1}"#;
+        let raw: RawEnvelope = serde_json::from_str(wire).unwrap();
+        assert!(raw.meta.cancel_on_close);
+        assert_eq!(raw.meta.expect_udid.as_deref(), Some("U1"));
+        assert_eq!(raw.meta.expect_view.as_deref(), Some("V1"));
+        assert_eq!(raw.meta.lang, Some(ictl_l10n::Lang::En));
+        assert_eq!(raw.meta.task.as_deref(), Some("T1"));
+        assert_eq!(raw.meta.task_step, Some(7));
+        assert!(raw.meta.background && raw.meta.watched && raw.meta.low_bandwidth);
+
+        for meta_key in
+            [CANCEL_ON_CLOSE, EXPECT_UDID, EXPECT_VIEW, LANG, TASK, TASK_STEP, BACKGROUND, WATCHED, LOW_BANDWIDTH]
+        {
+            assert!(
+                !raw.body.contains_key(meta_key),
+                "metadata key `{meta_key}` leaked into RawEnvelope::body (flatten order swapped?)"
+            );
+        }
+        assert_eq!(raw.body.get("op").and_then(serde_json::Value::as_str), Some("tap"));
+        assert_eq!(raw.body.get("future_key").and_then(serde_json::Value::as_u64), Some(1));
+    }
+}

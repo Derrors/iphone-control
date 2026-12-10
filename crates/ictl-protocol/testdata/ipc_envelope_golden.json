@@ -1,0 +1,145 @@
+{
+  "source_commit": "d2e654e",
+  "client_wire": [
+    {
+      "name": "call_status_zh",
+      "wire": "{\"cancel_on_close\":true,\"lang\":\"zh\",\"op\":\"status\"}\n"
+    },
+    {
+      "name": "call_status_en",
+      "wire": "{\"cancel_on_close\":true,\"lang\":\"en\",\"op\":\"status\"}\n"
+    },
+    {
+      "name": "call_tap_default_count_zh",
+      "wire": "{\"cancel_on_close\":true,\"lang\":\"zh\",\"op\":\"tap\",\"x\":1.0,\"y\":2.0}\n"
+    },
+    {
+      "name": "call_swipe_default_hold_en",
+      "wire": "{\"cancel_on_close\":true,\"from\":[1.0,2.0],\"lang\":\"en\",\"op\":\"swipe\",\"seconds\":0.3,\"to\":[3.0,4.0]}\n"
+    },
+    {
+      "name": "call_screenshot_zero_max_age_zh",
+      "wire": "{\"cancel_on_close\":true,\"lang\":\"zh\",\"op\":\"screenshot\",\"region\":null}\n"
+    },
+    {
+      "name": "call_tap_element_default_selector_zh",
+      "wire": "{\"cancel_on_close\":true,\"index\":0,\"lang\":\"zh\",\"max_age_ms\":0,\"op\":\"tap_element\",\"text\":\"OK\"}\n"
+    },
+    {
+      "name": "call_scroll_collect_en",
+      "wire": "{\"cancel_on_close\":true,\"down\":true,\"filter\":\"\",\"lang\":\"en\",\"limit\":20,\"max_scrolls\":5,\"op\":\"scroll_collect\",\"until\":\"Done\",\"x\":120.0}\n"
+    },
+    {
+      "name": "call_task_step_args_zh",
+      "wire": "{\"args\":{\"a\":2,\"z\":1},\"cancel_on_close\":true,\"lang\":\"zh\",\"op\":\"task_step\",\"steer\":true,\"task\":\"tok-1\",\"tool\":\"iphone_tap\"}\n"
+    },
+    {
+      "name": "call_expecting_udid_en",
+      "wire": "{\"cancel_on_close\":true,\"expect_udid\":\"00008130-00000000000000AA\",\"lang\":\"en\",\"op\":\"status\"}\n"
+    },
+    {
+      "name": "call_background_expecting_zh",
+      "wire": "{\"background\":true,\"cancel_on_close\":true,\"expect_udid\":\"00008130-00000000000000AA\",\"lang\":\"zh\",\"op\":\"alert_check\"}\n"
+    },
+    {
+      "name": "call_watched_zh",
+      "wire": "{\"button\":\"home\",\"cancel_on_close\":true,\"expect_udid\":\"00008130-00000000000000AA\",\"lang\":\"zh\",\"op\":\"press_button\",\"watched\":true}\n"
+    },
+    {
+      "name": "call_in_view_en",
+      "wire": "{\"cancel_on_close\":true,\"expect_udid\":\"00008130-00000000000000AA\",\"expect_view\":\"v:430x932:0\",\"lang\":\"en\",\"op\":\"tap\",\"watched\":true,\"x\":42.5,\"y\":88.0}\n"
+    },
+    {
+      "name": "exchange_as_task_with_step_zh",
+      "wire": "{\"cancel_on_close\":true,\"count\":2,\"expect_udid\":\"00008130-00000000000000AA\",\"lang\":\"zh\",\"op\":\"tap\",\"task\":\"tok-2\",\"task_step\":7,\"x\":10.0,\"y\":20.0}\n"
+    },
+    {
+      "name": "exchange_on_endpoint_tap_full_zh",
+      "wire": "{\"cancel_on_close\":true,\"endpoint\":\"boot:5\",\"expect_udid\":\"00008130-00000000000000AA\",\"expect_view\":\"v:1\",\"lang\":\"zh\",\"op\":\"on_endpoint\",\"request\":{\"op\":\"tap\",\"x\":1.0,\"y\":2.0},\"task\":\"tok-3\",\"task_step\":42,\"watched\":true}\n"
+    },
+    {
+      "name": "exchange_on_endpoint_swipe_en",
+      "wire": "{\"cancel_on_close\":true,\"endpoint\":\"boot:9\",\"expect_udid\":\"00008130-00000000000000AA\",\"lang\":\"en\",\"op\":\"on_endpoint\",\"request\":{\"from\":[1.0,2.0],\"hold\":0.5,\"op\":\"swipe\",\"seconds\":0.3,\"to\":[3.0,4.0]}}\n"
+    },
+    {
+      "name": "open_screen_stream_normal_zh",
+      "wire": "{\"expect_udid\":\"00008130-00000000000000AA\",\"lang\":\"zh\",\"op\":\"screen_stream\"}\n"
+    },
+    {
+      "name": "open_screen_stream_low_bandwidth_en",
+      "wire": "{\"expect_udid\":\"00008130-00000000000000AA\",\"lang\":\"en\",\"low_bandwidth\":true,\"op\":\"screen_stream\"}\n"
+    },
+    {
+      "name": "open_mjpeg_stream_zh",
+      "wire": "{\"expect_udid\":\"00008130-00000000000000AA\",\"lang\":\"zh\",\"op\":\"mjpeg_stream\"}\n"
+    },
+    {
+      "name": "open_wda_forward_zh",
+      "wire": "{\"lang\":\"zh\",\"op\":\"wda_forward\",\"udid\":\"00008130-00000000000000AA\"}\n"
+    },
+    {
+      "name": "open_task_plain_zh",
+      "wire": "{\"apps\":[\"com.apple.Preferences\"],\"lang\":\"zh\",\"op\":\"task_open\",\"owner\":\"claude\",\"title\":\"看设置\"}\n"
+    },
+    {
+      "name": "open_task_with_task_ctx_en",
+      "wire": "{\"lang\":\"en\",\"op\":\"task_open\",\"owner\":\"codex\",\"task\":\"tok-parent\",\"task_step\":9,\"title\":\"sub\"}\n"
+    },
+    {
+      "name": "task_events_zh",
+      "wire": "{\"id\":\"t-99\",\"lang\":\"zh\",\"op\":\"task_events\"}\n"
+    }
+  ],
+  "legacy_and_external_wire": [
+    {
+      "name": "legacy_status_no_lang",
+      "source": "older client without lang or cancel_on_close",
+      "wire": "{\"op\":\"status\"}\n"
+    },
+    {
+      "name": "legacy_tap_int_coords_no_lang",
+      "source": "older client with integer coords and no lang",
+      "wire": "{\"op\":\"tap\",\"x\":1,\"y\":2}\n"
+    },
+    {
+      "name": "legacy_unknown_lang_klingon",
+      "source": "unrecognized lang string falls back to Zh (daemon lib.rs)",
+      "wire": "{\"op\":\"status\",\"lang\":\"klingon\"}\n"
+    },
+    {
+      "name": "legacy_null_and_false_meta",
+      "source": "explicit null/false metadata fields",
+      "wire": "{\"op\":\"status\",\"lang\":null,\"expect_udid\":null,\"expect_view\":null,\"task\":null,\"task_step\":null,\"cancel_on_close\":false,\"background\":false,\"watched\":false,\"low_bandwidth\":false}\n"
+    },
+    {
+      "name": "forward_compat_unknown_top_level_key",
+      "source": "newer client sending unknown top-level metadata keys",
+      "wire": "{\"op\":\"status\",\"future_flag\":true,\"future_obj\":{\"a\":1}}\n"
+    },
+    {
+      "name": "tasks_py_task_events",
+      "source": "tests/device/tasks.py:95",
+      "wire": "{\"op\": \"task_events\", \"id\": \"t-1\"}\n"
+    },
+    {
+      "name": "tasks_py_task_list",
+      "source": "tests/device/tasks.py:107",
+      "wire": "{\"op\": \"task_list\"}\n"
+    },
+    {
+      "name": "tasks_py_task_open",
+      "source": "tests/device/tasks.py:148-149",
+      "wire": "{\"op\": \"task_open\", \"title\": \"演示\", \"owner\": \"device-test\", \"apps\": [\"com.apple.Preferences\"]}\n"
+    },
+    {
+      "name": "tasks_py_task_finish_with_task",
+      "source": "tests/device/tasks.py:174",
+      "wire": "{\"op\": \"task_finish\", \"ok\": true, \"summary\": \"device test\", \"task\": \"tok-py\"}\n"
+    },
+    {
+      "name": "tasks_py_task_control_stop",
+      "source": "tests/device/tasks.py:787",
+      "wire": "{\"op\": \"task_control\", \"id\": \"t-1\", \"action\": \"stop\"}\n"
+    }
+  ]
+}

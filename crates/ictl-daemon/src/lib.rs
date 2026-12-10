@@ -486,54 +486,30 @@ async fn serve_conn_with_timeouts(
     }
 }
 
-/// 解析一行请求，并取出 [`protocol::CANCEL_ON_CLOSE`]、[`protocol::EXPECT_UDID`]、[`protocol::LANG`]。
+/// 解析一行请求，经 [`protocol::RequestEnvelope`] 统一解出请求体与扁平元数据。
 /// No language (an older client) means Chinese, which is what those clients expect and parse
 fn parse_request(line: &[u8]) -> serde_json::Result<(protocol::Request, bool, core::CallCtx, ictl_l10n::Lang)> {
-    let mut v: serde_json::Value = serde_json::from_slice(line)?;
-    let (cancel, udid, view, lang, task, task_step, background, watched, low_bandwidth) = match v.as_object_mut() {
-        Some(o) => (
-            o.remove(protocol::CANCEL_ON_CLOSE).is_some_and(|c| c == true),
-            o.remove(protocol::EXPECT_UDID).and_then(|u| u.as_str().map(str::to_owned)),
-            o.remove(protocol::EXPECT_VIEW).and_then(|v| v.as_str().map(str::to_owned)),
-            o.remove(protocol::LANG).and_then(|l| l.as_str().and_then(ictl_l10n::parse)),
-            o.remove(protocol::TASK).and_then(|t| t.as_str().map(str::to_owned)),
-            o.remove(protocol::TASK_STEP).and_then(|s| s.as_u64()),
-            o.remove(protocol::BACKGROUND).is_some_and(|b| b == true),
-            o.remove(protocol::WATCHED).is_some_and(|b| b == true),
-            o.remove(protocol::LOW_BANDWIDTH).is_some_and(|b| b == true),
-        ),
-        None => (false, None, None, None, None, None, false, false, false),
-    };
-    let (req, expect_endpoint) = if v["op"] == protocol::ON_ENDPOINT {
-        #[derive(serde::Deserialize)]
-        struct Guarded {
-            endpoint: String,
-            request: protocol::Request,
-        }
-        let guarded: Guarded = serde_json::from_value(v)?;
-        if !core::checks_endpoint(&guarded.request) {
-            return Err(<serde_json::Error as serde::de::Error>::custom("this request does not support on_endpoint"));
-        }
-        (guarded.request, Some(guarded.endpoint))
-    } else {
-        (serde_json::from_value(v)?, None)
-    };
+    let env = protocol::RequestEnvelope::from_slice(line)?;
+    if env.endpoint.is_some() && !core::checks_endpoint(&env.request) {
+        return Err(<serde_json::Error as serde::de::Error>::custom("this request does not support on_endpoint"));
+    }
+    let lang = env.meta.resolved_lang();
     Ok((
-        req,
-        cancel,
+        env.request,
+        env.meta.cancel_on_close,
         core::CallCtx {
             gone: None,
-            expect_udid: udid,
-            expect_endpoint,
-            expect_view: view,
-            task,
-            task_step,
+            expect_udid: env.meta.expect_udid,
+            expect_endpoint: env.endpoint,
+            expect_view: env.meta.expect_view,
+            task: env.meta.task,
+            task_step: env.meta.task_step,
             peer: None,
-            background,
-            watched,
-            low_bandwidth,
+            background: env.meta.background,
+            watched: env.meta.watched,
+            low_bandwidth: env.meta.low_bandwidth,
         },
-        lang.unwrap_or(ictl_l10n::Lang::Zh),
+        lang,
     ))
 }
 
@@ -1111,7 +1087,79 @@ mod tests {
         assert_eq!(lang, Lang::Zh);
         let (_, _, _, lang) = parse_request(br#"{"op":"status","lang":"klingon"}"#).unwrap();
         assert_eq!(lang, Lang::Zh);
+        let (_, _, _, lang) = parse_request(br#"{"op":"status","lang":null}"#).unwrap();
+        assert_eq!(lang, Lang::Zh);
         assert!(parse_request(b"{").is_err());
+        // Wrong-type metadata must be rejected rather than silently dropped (e.g. escaping task scope).
+        assert!(parse_request(br#"{"op":"status","task":123}"#).is_err());
+        assert!(parse_request(br#"{"op":"status","task_step":"abc"}"#).is_err());
+        assert!(parse_request(br#"{"op":"bogus","endpoint":"boot:5","request":{"op":"tap","x":1,"y":1}}"#).is_err());
+    }
+
+    #[test]
+    fn parse_request_decodes_all_ipc_golden_fixtures() {
+        use ictl_l10n::Lang;
+        #[derive(serde::Deserialize)]
+        struct GoldenFile {
+            client_wire: Vec<GoldenCase>,
+            legacy_and_external_wire: Vec<GoldenCase>,
+        }
+        #[derive(serde::Deserialize)]
+        struct GoldenCase {
+            name: String,
+            wire: String,
+        }
+        let golden: GoldenFile =
+            serde_json::from_str(include_str!("../../ictl-protocol/testdata/ipc_envelope_golden.json")).unwrap();
+        assert_eq!(golden.client_wire.len(), 22);
+        assert_eq!(golden.legacy_and_external_wire.len(), 10);
+
+        let mut by_name = std::collections::HashMap::new();
+        for c in golden.client_wire.iter().chain(golden.legacy_and_external_wire.iter()) {
+            let parsed = parse_request(c.wire.as_bytes())
+                .unwrap_or_else(|e| panic!("golden `{}` failed to parse: {e}\nwire={}", c.name, c.wire));
+            by_name.insert(c.name.as_str(), parsed);
+        }
+
+        // Spot-check key invariants across client_wire, legacy, and verbatim `tests/device/tasks.py` fixtures.
+        let (req, cancel, ctx, lang) = &by_name["exchange_on_endpoint_tap_full_zh"];
+        assert_eq!(*req, protocol::Request::Tap { x: 1.0, y: 2.0, count: 1 });
+        assert!(*cancel);
+        assert_eq!(ctx.expect_endpoint.as_deref(), Some("boot:5"));
+        assert_eq!(ctx.expect_udid.as_deref(), Some("00008130-00000000000000AA"));
+        assert_eq!(ctx.expect_view.as_deref(), Some("v:1"));
+        assert_eq!(ctx.task.as_deref(), Some("tok-3"));
+        assert_eq!(ctx.task_step, Some(42));
+        assert!(ctx.watched && !ctx.background && !ctx.low_bandwidth);
+        assert_eq!(*lang, Lang::Zh);
+
+        let (req, cancel, ctx, lang) = &by_name["open_screen_stream_low_bandwidth_en"];
+        assert_eq!(*req, protocol::Request::ScreenStream);
+        assert!(!*cancel && ctx.low_bandwidth && !ctx.watched && !ctx.background);
+        assert_eq!(ctx.expect_udid.as_deref(), Some("00008130-00000000000000AA"));
+        assert_eq!(*lang, Lang::En);
+
+        let (req, cancel, ctx, lang) = &by_name["legacy_status_no_lang"];
+        assert_eq!(*req, protocol::Request::Status);
+        assert!(!*cancel && ctx.expect_udid.is_none() && ctx.task.is_none());
+        assert_eq!(*lang, Lang::Zh);
+
+        let (req, cancel, ctx, lang) = &by_name["tasks_py_task_finish_with_task"];
+        assert_eq!(*req, protocol::Request::TaskFinish { ok: true, summary: "device test".into() });
+        assert!(!*cancel);
+        assert_eq!(ctx.task.as_deref(), Some("tok-py"));
+        assert_eq!(*lang, Lang::Zh);
+
+        let (req, cancel, ctx, lang) = &by_name["tasks_py_task_open"];
+        assert_eq!(
+            *req,
+            protocol::Request::TaskOpen {
+                title: "演示".into(),
+                owner: "device-test".into(),
+                apps: vec!["com.apple.Preferences".into()],
+            }
+        );
+        assert!(!*cancel && ctx.task.is_none() && *lang == Lang::Zh);
     }
 
     /// End-to-end abnormal restart reporting: detects unexpected exit and watchdog exit across daemon restarts,

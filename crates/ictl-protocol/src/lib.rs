@@ -3,6 +3,7 @@
 
 mod client;
 pub mod env;
+mod envelope;
 pub mod envfmt;
 pub mod instance;
 pub mod maintenance;
@@ -16,6 +17,7 @@ pub mod time;
 mod tests;
 
 pub use client::*;
+pub use envelope::*;
 pub use ictl_fs::FileLock;
 pub use paths::*;
 pub use request::*;

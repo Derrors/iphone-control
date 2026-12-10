@@ -4,7 +4,10 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(doc)]
 use crate::Data;
-use crate::{ActionFailure, Delivery, FailureStage, Request, Response, TaskEvent, TaskInfo, env};
+use crate::{
+    ActionFailure, Delivery, FailureStage, Request, RequestEnvelope, RequestFlag, RequestMeta, Response, TaskEvent,
+    TaskInfo, env,
+};
 
 /// Next to the control socket while the daemon is stopping, and left there when it has stopped (the next one removes
 /// it when it is up): a client that can't connect just then waits for the daemon to be back ([`connect`])
@@ -43,19 +46,13 @@ fn restarting(socket: &std::path::Path) -> bool {
 }
 
 fn stream_request_line(req: &Request, expect_udid: Option<&str>, low_bandwidth: bool) -> std::io::Result<String> {
-    let mut v = serde_json::to_value(req)?;
-    if let Some(o) = v.as_object_mut() {
-        o.insert(LANG.into(), ictl_l10n::lang().code().into());
-        if let Some(u) = expect_udid {
-            o.insert(EXPECT_UDID.into(), u.into());
-        }
-        if low_bandwidth {
-            o.insert(LOW_BANDWIDTH.into(), true.into());
-        }
-    }
-    let mut line = v.to_string();
-    line.push('\n');
-    Ok(line)
+    let meta = RequestMeta {
+        expect_udid: expect_udid.map(str::to_owned),
+        lang: Some(ictl_l10n::lang()),
+        low_bandwidth,
+        ..Default::default()
+    };
+    Ok(RequestEnvelope::encode_line(req, None, &meta)?)
 }
 
 async fn read_stream_reply<R: tokio::io::AsyncRead + Unpin>(
@@ -219,7 +216,7 @@ pub async fn call_background_expecting(
     timeout: Option<std::time::Duration>,
     expect_udid: Option<&str>,
 ) -> std::io::Result<Response> {
-    exchange_on(socket, req, timeout, expect_udid, None, Some(BACKGROUND)).await.map_err(|e| e.source)
+    exchange_on(socket, req, timeout, expect_udid, None, Some(RequestFlag::Background)).await.map_err(|e| e.source)
 }
 
 /// 同 [`call`]；`expect_udid` 见 [`EXPECT_UDID`]
@@ -239,7 +236,7 @@ pub async fn call_watched(
     timeout: Option<std::time::Duration>,
     expect_udid: Option<&str>,
 ) -> std::io::Result<Response> {
-    exchange_on(socket, req, timeout, expect_udid, None, Some(WATCHED)).await.map_err(|e| e.source)
+    exchange_on(socket, req, timeout, expect_udid, None, Some(RequestFlag::Watched)).await.map_err(|e| e.source)
 }
 
 /// Send a coordinate action only if this device and its measured geometry still match. Only the control page sends
@@ -251,7 +248,7 @@ pub async fn call_in_view(
     udid: &str,
     view: &str,
 ) -> std::io::Result<Response> {
-    exchange_on(socket, req, timeout, Some(udid), Some(view), Some(WATCHED)).await.map_err(|e| e.source)
+    exchange_on(socket, req, timeout, Some(udid), Some(view), Some(RequestFlag::Watched)).await.map_err(|e| e.source)
 }
 
 /// Transport failure with the phase of this single exchange. Once writing begins, a missing
@@ -269,7 +266,7 @@ pub async fn exchange_on(
     timeout: Option<std::time::Duration>,
     expect_udid: Option<&str>,
     expect_view: Option<&str>,
-    flag: Option<&str>,
+    flag: Option<RequestFlag>,
 ) -> Result<Response, ExchangeError> {
     exchange_on_endpoint(socket, req, timeout, expect_udid, expect_view, flag, None).await
 }
@@ -281,7 +278,7 @@ pub async fn exchange_on_endpoint(
     timeout: Option<std::time::Duration>,
     expect_udid: Option<&str>,
     expect_view: Option<&str>,
-    flag: Option<&str>,
+    flag: Option<RequestFlag>,
     endpoint: Option<&str>,
 ) -> Result<Response, ExchangeError> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -290,27 +287,18 @@ pub async fn exchange_on_endpoint(
         let stream = connect(socket).await?;
         let (r, mut w) = stream.into_split();
         stage = FailureStage::Preflight;
-        let mut v = match endpoint {
-            Some(id) => serde_json::json!({"op": ON_ENDPOINT, "endpoint": id, "request": req}),
-            None => serde_json::to_value(req)?,
-        };
-        if let Some(o) = v.as_object_mut() {
-            o.insert(CANCEL_ON_CLOSE.into(), true.into());
-            o.insert(LANG.into(), ictl_l10n::lang().code().into());
-            if let Some(view) = expect_view {
-                o.insert(EXPECT_VIEW.into(), view.into());
-            }
-            if let Some(u) = expect_udid {
-                o.insert(EXPECT_UDID.into(), u.into());
-            }
-            // [`BACKGROUND`] or [`WATCHED`]
-            if let Some(f) = flag {
-                o.insert(f.into(), true.into());
-            }
-            add_task_keys(o);
+        let (task, task_step) = current_task();
+        let meta = RequestMeta {
+            cancel_on_close: true,
+            expect_udid: expect_udid.map(str::to_owned),
+            expect_view: expect_view.map(str::to_owned),
+            lang: Some(ictl_l10n::lang()),
+            task,
+            task_step,
+            ..Default::default()
         }
-        let mut line = v.to_string();
-        line.push('\n');
+        .with_flag(flag);
+        let line = RequestEnvelope::encode_line(req, endpoint, &meta)?;
         stage = FailureStage::Send;
         w.write_all(line.as_bytes()).await?;
         stage = FailureStage::Reply;
@@ -340,16 +328,6 @@ pub fn no_answer_text(timeout: std::time::Duration) -> String {
         "The daemon didn't answer within {} seconds (it may be busy, for example starting WDA or re-signing)",
         timeout.as_secs()
     )
-}
-
-fn add_task_keys(o: &mut serde_json::Map<String, serde_json::Value>) {
-    let (token, step) = current_task();
-    if let Some(t) = token {
-        o.insert(TASK.into(), t.into());
-    }
-    if let Some(s) = step {
-        o.insert(TASK_STEP.into(), s.into());
-    }
 }
 
 /// What [`open_task`] got back
@@ -393,13 +371,9 @@ pub(crate) async fn open_stream_with_timeout(
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let stream = connect(socket).await?;
     let (r, mut w) = stream.into_split();
-    let mut v = serde_json::to_value(req)?;
-    if let Some(o) = v.as_object_mut() {
-        o.insert(LANG.into(), ictl_l10n::lang().code().into());
-        add_task_keys(o);
-    }
-    let mut line = v.to_string();
-    line.push('\n');
+    let (task, task_step) = current_task();
+    let meta = RequestMeta { lang: Some(ictl_l10n::lang()), task, task_step, ..Default::default() };
+    let line = RequestEnvelope::encode_line(req, None, &meta)?;
     let mut lines = BufReader::new(r).lines();
     let first = tokio::time::timeout(timeout, async {
         w.write_all(line.as_bytes()).await?;

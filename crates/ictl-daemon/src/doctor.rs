@@ -58,7 +58,7 @@ impl Daemon {
         // 判断不了（不是 Linux/macOS）就不报，免得误报「没有设备」
         match host.usb {
             Some(true) => out.push(ictl_l10n::tr!("✅ USB 上有 iPhone/iPad", "✅ An iPhone/iPad is on USB").into()),
-            Some(false) if g.conn.device.as_ref().is_some_and(|d| d.link() == ictl_device::Link::Wifi) => {
+            Some(false) if g.conn.device().is_some_and(|d| d.link() == ictl_device::Link::Wifi) => {
                 out.push(ictl_l10n::tr!("当前通过 Wi-Fi 连接", "Connected over Wi-Fi").into());
             }
             Some(false) => {
@@ -99,8 +99,7 @@ impl Daemon {
                 }
                 if let Some(ep) = network.or_else(|| eps.iter().find(|e| e.udid.eq_ignore_ascii_case(&udid))) {
                     let Ok(_hold) = self.wifi_lease(g, &udid).await else { continue };
-                    let active =
-                        g.conn.device.as_ref().filter(|d| d.udid.eq_ignore_ascii_case(&udid) && d.link() == ep.link);
+                    let active = g.conn.device().filter(|d| d.udid.eq_ignore_ascii_case(&udid) && d.link() == ep.link);
                     let d = match active {
                         Some(d) if current_probe(g, ep, host.listed_gen, self.gate.generation()) => d.clone(),
                         Some(_) => {
@@ -134,7 +133,7 @@ impl Daemon {
                     }
                     if network.is_some() {
                         let active =
-                            g.conn.device.as_ref().is_some_and(|d| {
+                            g.conn.device().is_some_and(|d| {
                                 d.udid.eq_ignore_ascii_case(&udid) && d.link() == ictl_device::Link::Wifi
                             }) && g.conn.state == DeviceState::Ready
                                 && g.conn.connected_at.elapsed() > Duration::from_secs(10);
@@ -169,7 +168,7 @@ impl Daemon {
             out.push(ictl_l10n::tr!("正在等待手机重新连接", "Waiting for the phone to reconnect").into());
             return out.join("\n");
         }
-        match (&g.conn.device, &g.conn.info) {
+        match (g.conn.device(), &g.conn.info) {
             (Some(d), info) => {
                 let i = info.clone().unwrap_or_default();
                 out.push(ictl_l10n::trf!(
@@ -298,7 +297,7 @@ impl Daemon {
             Some(b) => {
                 out.push(ictl_l10n::trf!("✅ WDA 已签名 {b}", "✅ WDA signed {b}"));
                 // 接着手机时看手机上装的那份：最近一次签名可能是给别的手机签的
-                if g.conn.device.is_some() {
+                if g.conn.device().is_some() {
                     self.refresh_device_profile(g).await;
                 }
                 let whose = match &g.dev.device_profile {
@@ -348,7 +347,7 @@ impl Daemon {
                 }
                 // 描述文件有效不代表能启动：签 WDA 的证书一被吊销（同一个 Apple ID 在别处新建证书、满了吊销旧的），
                 // 每台设备上用它签的 WDA 都起不来
-                match (g.conn.device.is_some(), g.dev.foreign_wda) {
+                match (g.conn.device().is_some(), g.dev.foreign_wda) {
                     (true, Some(true)) if g.conn.state == DeviceState::Ready => out.push(ictl_l10n::tr!(
                         "⚠️  这台设备上的 WDA 不是本机的签名证书签的(别的机器或旧的数据目录签的)  现在能用;签它的证书一被吊销就起不来,那时守护进程会自动重签",
                         "⚠️  The WDA on this device wasn't signed with this machine's certificate (another machine or an old data directory signed it)  works now; once that certificate is revoked it won't start, and the daemon re-signs it then"
@@ -445,7 +444,7 @@ impl Daemon {
         } else {
             out.push(ictl_l10n::tr!("⚠️  没有配置通知  重签失败、手机离线、需要输密码时不会提醒你", "⚠️  No notifications configured  you won't be alerted when re-signing fails, the phone goes offline or a passcode is needed").into());
         }
-        let unlock = self.unlock_cfg(g.conn.device.as_ref().map(|d| d.udid.as_str()));
+        let unlock = self.unlock_cfg(g.conn.device().map(|d| d.udid.as_str()));
         if self.cfg.legacy_passcode_file().is_file() {
             out.push(
                 ictl_l10n::tr!("⚠️  旧版锁屏密码还没有绑定设备。请确认目标设备的 UDID，再运行 iphone-control passcode set --device <UDID>", "⚠️  The legacy passcode is still unassigned. Confirm the intended device's UDID and run iphone-control passcode set --device <UDID>.")
@@ -459,7 +458,7 @@ impl Daemon {
             fails += 1;
         } else if unlock.enabled() {
             out.push(ictl_l10n::tr!("✅ 自动解锁已启用(这台设备)", "✅ Auto-unlock enabled (this device)").into());
-        } else if g.conn.device.is_some() {
+        } else if g.conn.device().is_some() {
             out.push(ictl_l10n::tr!("⚠️  这台设备没设自动解锁密码  锁屏时需要人工解锁(可选:iphone-control passcode set)", "⚠️  No auto-unlock passcode for this device  unlock it by hand when locked (optional: iphone-control passcode set)").into());
         } else {
             out.push(
@@ -598,7 +597,7 @@ impl Daemon {
 }
 
 fn current_probe(g: &Inner, listed: &ictl_device::Endpoint, listed_gen: u64, current_gen: u64) -> bool {
-    !g.waiting() && current_gen == listed_gen && g.conn.device.as_ref().is_some_and(|d| d.is_endpoint(listed))
+    !g.waiting() && current_gen == listed_gen && g.conn.device().is_some_and(|d| d.is_endpoint(listed))
 }
 
 /// What the daemon's own discovery says of a Wi-Fi phone it doesn't reach now
@@ -756,12 +755,12 @@ mod tests {
             link: Link::Wifi,
             network_address: Some("[::1]:0".parse().unwrap()),
         };
-        g.conn.device = Some(Device::from_endpoint(&ep));
+        g.conn.set_device_for_test(Some(Device::from_endpoint(&ep)));
         let listed_gen = daemon.gate.generation();
         assert!(current_probe(&g, &ep, listed_gen, daemon.gate.generation()));
         let old = Endpoint { network_address: Some("[::2]:0".parse().unwrap()), ..ep.clone() };
         assert!(!current_probe(&g, &old, listed_gen, daemon.gate.generation()));
-        daemon.gate.advance_attachment(); // A new session happens to reuse the same address and mux ID.
+        daemon.gate.advance_attachment_for_test(); // A new session happens to reuse the same address and mux ID.
         assert!(!current_probe(&g, &ep, listed_gen, daemon.gate.generation()));
         crate::core::tests::cleanup_test_daemon(&daemon, root);
     }

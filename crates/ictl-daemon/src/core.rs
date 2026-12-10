@@ -39,6 +39,8 @@ pub const MAX_WAIT_MS: u64 = 30_000;
 /// Longest a JavaScript evaluation in a page may take (`WebEval`)
 pub const MAX_WEB_EVAL_MS: u64 = 60_000;
 
+pub(crate) mod conn;
+pub(crate) use conn::ConnectionState;
 mod dispatch;
 pub(crate) use dispatch::admit as dispatch_admit;
 mod persist;
@@ -361,37 +363,6 @@ impl<T> Swiped<T> {
     }
 }
 
-/// Controlled device attachment, link inventory, lease, handoff, and offline grace tracking.
-pub(crate) struct ConnectionState {
-    pub state: DeviceState,
-    pub state_reason: Option<&'static str>,
-    pub device: Option<Device>,
-    pub info: Option<DeviceInfo>,
-    /// 最近一轮巡检时 USB 上接着的全部设备
-    pub connected: Vec<Endpoint>,
-    /// usbmuxd Listen generation under which the current USB attachment was selected.
-    pub usb_mux_generation: u64,
-    pub links: HashMap<String, Vec<Link>>,
-    /// The previous attachment while waiting for this phone to reappear.
-    pub missing: Option<crate::devices::Missing>,
-    pub handoff: Option<Link>,
-    /// Next retry deadline and consecutive timeout count after [`Daemon::drain_for_handoff`] timed out waiting on
-    /// in-flight short work, preventing back-to-back 5 s gate closures and stream revocations.
-    pub handoff_backoff: Option<(Instant, u32)>,
-    pub offline_wifi: bool,
-    /// Wall-clock timestamp when the current attachment became ready (used for doctor's sustained Wi-Fi duration check).
-    pub connected_at: Instant,
-    /// The lease of the device this instance controls or is to control (docs/dev/multi-instance-plan.md 4.1)
-    pub lease: Option<crate::lease::Lease>,
-    /// 每次 USB 接入的设备信息；字段不齐时限制重试频率
-    pub infos: HashMap<String, crate::devices::CachedInfo>,
-    /// 连续列不出设备的次数（usbmuxd 抖一下不立刻当成离线）
-    pub list_errors: u32,
-    pub offline_since: Option<Instant>,
-    /// The device that went offline, for the notification once it has been gone long enough (its details are gone)
-    pub offline_target: Option<crate::notify::Target>,
-}
-
 /// Ephemeral state bound to the active CoreDevice tunnel's HID media stream and in-progress touch gestures.
 ///
 /// Cross-session recovery ledgers ([`SessionState::hid_orphans`], [`SessionState::hid_lost_here`],
@@ -528,7 +499,7 @@ pub(crate) struct Inner {
 impl Inner {
     /// True while switching links or holding a briefly missing wireless phone in its grace window.
     pub(crate) fn waiting(&self) -> bool {
-        self.conn.handoff.is_some() || (self.conn.device.is_some() && self.conn.missing.is_some())
+        self.conn.handoff.is_some() || (self.conn.device().is_some() && self.conn.missing.is_some())
     }
 }
 
@@ -896,25 +867,7 @@ impl Daemon {
         let inner = Inner {
             persisted,
             dev: PerDevice::default(),
-            conn: ConnectionState {
-                state: DeviceState::Absent,
-                state_reason: None,
-                device: None,
-                info: None,
-                connected: Vec::new(),
-                usb_mux_generation: 0,
-                links: HashMap::new(),
-                missing: None,
-                handoff: None,
-                handoff_backoff: None,
-                offline_wifi: false,
-                connected_at: now,
-                lease: None,
-                infos: HashMap::new(),
-                list_errors: 0,
-                offline_since: Some(now),
-                offline_target: None,
-            },
+            conn: ConnectionState::new(now),
             session: SessionState {
                 tunnel: None,
                 runner: None,
@@ -1032,12 +985,8 @@ impl Daemon {
     }
 
     /// No request, task observation or detached work on the old attachment may cross this boundary.
-    pub(crate) fn connection_changed(&self, g: &mut Inner, udid: &str) {
-        g.conn.connected_at = Instant::now();
-        g.conn.handoff_backoff = None;
-        self.gate.advance_attachment();
-        self.gate.revoke_streams();
-        self.tasks.connection_changed(udid);
+    pub(crate) fn connection_changed(&self, g: &mut Inner, udid: &str) -> conn::AttachmentBoundary {
+        g.conn.mark_boundary(udid, &self.gate, &self.tasks)
     }
 
     /// Which daemon this is, as `Request::Daemon` reports it
@@ -1103,12 +1052,7 @@ impl Daemon {
                 | DeviceState::Preparing { last_error: None }
                 | DeviceState::WdaStarting { last_error: None }
         ) {
-            let ended_handoff = g.conn.handoff.take().is_some();
-            if ended_handoff {
-                // Handoff hid `endpoint_id` (`g.waiting() == true`); advance the attachment generation when
-                // clearing it so actions queued during the handoff cannot run on the newly ready link.
-                self.gate.advance_attachment();
-            }
+            let ended_handoff = g.conn.finish_handoff(&self.gate);
             // A non-handoff transition to `Ready` (e.g. `Preparing` / `WdaStarting` -> `Ready`) happens on the
             // same attachment: `endpoint_id()` intentionally stays unchanged so queued actions remain valid, while
             // `connected_at` still refreshes for `doctor`'s 10 s sustained-connectivity check.
@@ -1129,7 +1073,7 @@ impl Daemon {
 
     /// 重读这台手机上的 WDA 描述文件（misagent，一次约几十毫秒）
     pub(crate) async fn refresh_device_profile(&self, g: &mut Inner) {
-        let Some(d) = g.conn.device.clone() else {
+        let Some(d) = g.conn.device().cloned() else {
             g.dev.device_profile = DeviceProfile::NotChecked;
             return;
         };
@@ -1193,7 +1137,7 @@ impl Daemon {
         rotation: Option<Rotation>,
         gesture_start: bool,
     ) -> (Option<Rotation>, bool) {
-        let udid = g.conn.device.as_ref().map(|d| d.udid.as_str());
+        let udid = g.conn.device().map(|d| d.udid.as_str());
         let size = g.persisted.screen_for(udid);
         let changed = self.record_display_sample(g, size, rotation, gesture_start, RotationSource::SpringBoard).await;
         (rotation, changed)
@@ -1210,7 +1154,7 @@ impl Daemon {
         source: RotationSource,
     ) -> bool {
         // Other clients use the last known size for HID even on WDA versions without /rotation.
-        if let (Some(size), Some(device)) = (size, &g.conn.device) {
+        if let (Some(size), Some(device)) = (size, g.conn.device()) {
             let udid = device.udid.clone();
             if g.persisted.record_screen(&udid, size) {
                 g.persisted.save_async(self.cfg.state_file()).await;
@@ -1297,7 +1241,7 @@ impl Daemon {
     /// Blocks Wi-Fi immediately if the active wireless attachment failed TLS identity verification.
     pub(crate) async fn maybe_block_identity(&self, g: &mut Inner) -> bool {
         if let Some(udid) =
-            g.conn.device.as_ref().filter(|d| d.link() == Link::Wifi && d.identity_failed()).map(|d| d.udid.clone())
+            g.conn.device().filter(|d| d.link() == Link::Wifi && d.identity_failed()).map(|d| d.udid.clone())
         {
             self.block_wifi(g, &udid).await;
             return true;
@@ -1391,12 +1335,12 @@ impl Daemon {
     /// 发布快照给不拿锁的读者（`status`）。日志尾巴在读的时候再取
     pub(crate) fn publish(&self, g: &Inner) {
         self.heartbeat.beat();
-        self.tasks.device_is(g.conn.device.as_ref().map(|d| d.udid.as_str()));
-        let unlock = self.unlock_cfg(g.conn.device.as_ref().map(|d| d.udid.as_str()));
+        self.tasks.device_is(g.conn.device().map(|d| d.udid.as_str()));
+        let unlock = self.unlock_cfg(g.conn.device().map(|d| d.udid.as_str()));
         let pinned = self.pinned(g);
         let devices = self.connected_infos(g);
         // USB identity is available even when lockdown refuses the metadata connection.
-        let device = g.conn.device.as_ref().map(|selected| {
+        let device = g.conn.device().map(|selected| {
             g.conn
                 .info
                 .as_ref()
@@ -1414,11 +1358,10 @@ impl Daemon {
             devices,
             endpoint_id: g
                 .conn
-                .device
-                .as_ref()
+                .device()
                 .filter(|_| !g.waiting() && !self.usb_route_invalidated(g))
                 .map(|_| self.endpoint_id()),
-            link: g.conn.device.as_ref().filter(|_| g.conn.missing.is_none()).map(Device::link),
+            link: g.conn.device().filter(|_| g.conn.missing.is_none()).map(Device::link),
             links: g.conn.links.clone(),
             handoff: g.conn.handoff,
             connection_issue: self.connection_issue(g),
@@ -1444,7 +1387,7 @@ impl Daemon {
     pub async fn shutdown(&self) {
         // ① Refuse new device work irreversibly and cancel abort-group background tasks (drain-group notifications
         //    stay open until ⑥).
-        self.gate.close_for_shutdown();
+        let shutdown = self.gate.close_for_shutdown();
         self.bg.cancel();
         // ② End active screen/MJPEG streams immediately.
         self.gate.revoke_streams();
@@ -1464,7 +1407,7 @@ impl Daemon {
             self.log.log(ictl_l10n::log_tr!("收到停止信号,退出", "Received stop signal, exiting"));
             g.dev.log_capture = None;
             self.drop_session(&mut g).await;
-            g.conn.lease.take()
+            g.conn.take_lease_for_shutdown(shutdown)
         };
         // ⑥ Give in-flight and shutdown-time notifications a bounded window to flush before aborting.
         self.bg.shutdown_drain(crate::bg::NOTIFY_DRAIN).await;

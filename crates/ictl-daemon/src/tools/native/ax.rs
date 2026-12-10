@@ -199,7 +199,7 @@ impl Daemon {
         restart_stuck: bool,
         call: C,
     ) -> std::result::Result<C::Out, AxRetryErr> {
-        let Some(device) = g.conn.device.clone() else {
+        let Some(device) = g.conn.device().cloned() else {
             return Err(AxRetryErr::NotConnected);
         };
         run_ax_retry(restart_stuck, DaemonAxRetryOps { daemon: self, g, device, call }).await
@@ -340,7 +340,7 @@ impl Daemon {
         };
         let size = match root.filter(|r| r.width > 1.0 && r.height > 1.0) {
             Some(r) => {
-                if let Some(udid) = g.conn.device.as_ref().map(|d| d.udid.clone())
+                if let Some(udid) = g.conn.device().map(|d| d.udid.clone())
                     && g.persisted.record_screen(&udid, r.portrait())
                 {
                     g.persisted.save_async(self.cfg.state_file()).await;
@@ -385,7 +385,7 @@ impl Daemon {
         pids.sort_unstable();
         pids.dedup();
         if pids.iter().any(|p| g.dev.web_pids.get(*p).is_none())
-            && let Some(device) = g.conn.device.clone()
+            && let Some(device) = g.conn.device().cloned()
             && let Ok(procs) = self.tunnel_processes(g, &device).await
         {
             for p in &pids {
@@ -449,7 +449,7 @@ impl Daemon {
         if let Some(b) = g.dev.bundles.get(pid) {
             return Ok(b.clone());
         }
-        let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g.conn.device().cloned().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         let procs = self.tunnel_processes(g, &device).await?;
         let exe = procs
             .into_iter()
@@ -474,7 +474,7 @@ impl Daemon {
             "Control: native (no WDA from iOS 27: the screen through the accessibility service, touches and keys through HID)"
         )
         .to_owned()];
-        let device = g.conn.device.clone();
+        let device = g.conn.device().cloned();
         // Run lockdown lock-state check in parallel with the tunnel AX foreground query.
         let lock_fut = async {
             let d =
@@ -512,7 +512,7 @@ impl Daemon {
                 return hook();
             }
         }
-        Box::pin(g.conn.device.as_ref()?.interface_rotation()).await.ok().flatten()
+        Box::pin(g.conn.device()?.interface_rotation()).await.ok().flatten()
     }
 
     /// The rotation to turn SpringBoard's frames by: the one recorded in the last second if the app element's frame

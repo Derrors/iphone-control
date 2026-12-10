@@ -125,13 +125,13 @@ impl Daemon {
         bundle_id: &str,
         url: Option<&str>,
     ) -> crate::error::Result<ictl_wda::Launch> {
-        let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g.conn.device().cloned().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         run_native_launch(bundle_id, DaemonNativeLaunchOps { daemon: self, g, device, bundle_id, url }).await
     }
 
     /// Ends `bundle_id`'s process (SIGKILL through CoreDevice); Ok(false) when it wasn't running
     pub(crate) async fn native_terminate(&self, g: &mut Inner, bundle_id: &str) -> crate::error::Result<bool> {
-        let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g.conn.device().cloned().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         let procs = self.tunnel_processes(g, &device).await?;
         let mut apps = self.list_apps(g, false).await?;
         apps.extend(self.list_apps(g, true).await?);

@@ -199,13 +199,13 @@ impl Daemon {
             })
             .collect();
         let (devices, links) = merge_endpoints(endpoints, &g.persisted.wifi_udids, &g.persisted.wifi_blocked);
-        let wireless = g.conn.device.as_ref().filter(|d| d.link() == Link::Wifi);
-        g.conn
-            .infos
-            .retain(|udid, _| wireless.is_some_and(|d| d.udid == *udid) || devices.iter().any(|d| d.udid == *udid));
+        let wireless = g.conn.device().filter(|d| d.link() == Link::Wifi).cloned();
+        g.conn.infos.retain(|udid, _| {
+            wireless.as_ref().is_some_and(|d| d.udid == *udid) || devices.iter().any(|d| d.udid == *udid)
+        });
         let probed = std::mem::take(&mut *self.probed.lock().unwrap_or_else(|p| p.into_inner()));
         let now = Instant::now();
-        let mine = g.conn.lease.as_ref().map(|l| l.udid().to_owned());
+        let mine = g.conn.lease().map(|l| l.udid().to_owned());
         let mut here = Vec::new();
         for d in &devices {
             // Unplugged while Wi-Fi was listed too: the same phone, still up, so its details stay. Reading them again
@@ -214,7 +214,10 @@ impl Daemon {
             // unplug instead of ~5 s (iPhone19,7, iOS 27.2.1)
             let usb_to_wifi = d.link == Link::Wifi
                 && g.conn.connected.iter().any(|c| c.link == Link::Usb && c.udid.eq_ignore_ascii_case(&d.udid));
-            if !g.conn.connected.contains(d) && !wireless.is_some_and(|active| active.is_endpoint(d)) && !usb_to_wifi {
+            if !g.conn.connected.contains(d)
+                && !wireless.as_ref().is_some_and(|active| active.is_endpoint(d))
+                && !usb_to_wifi
+            {
                 g.conn.infos.remove(&d.udid);
             }
             let cached = g.conn.infos.entry(d.udid.clone()).or_default();
@@ -274,8 +277,7 @@ impl Daemon {
         }
         let device = g
             .conn
-            .device
-            .as_ref()
+            .device()
             .filter(|active| active.is_endpoint(d))
             .cloned()
             .unwrap_or_else(|| self.device_from_endpoint(d));
@@ -324,7 +326,7 @@ impl Daemon {
 
     /// The instance controlling `udid`, when it isn't this one (its lease's hint)
     pub(crate) fn controlled_elsewhere(&self, g: &Inner, udid: &str) -> Option<String> {
-        if g.conn.lease.as_ref().is_some_and(|l| l.is_for(udid)) {
+        if g.conn.lease().is_some_and(|l| l.is_for(udid)) {
             return None;
         }
         crate::lease::holder(&self.cfg.devices_dir(), udid).and_then(|h| h.instance_name().map(str::to_owned))
@@ -378,7 +380,7 @@ impl Daemon {
                 None => ictl_l10n::tr!("没有接着设备", "No device connected").into(),
             };
         }
-        let current = g.conn.device.as_ref().map(|d| d.udid.as_str());
+        let current = g.conn.device().map(|d| d.udid.as_str());
         let sw = self.switchable(current, infos.iter().map(|i| i.udid.as_str()));
         let mode = match (&self.cfg.udid, self.pinned(g)) {
             (Some(u), _) => ictl_l10n::trf!("IPHONE_UDID 固定为 {u}", "IPHONE_UDID pins {u}"),
@@ -481,7 +483,7 @@ mod tests {
         let (d, dir) = crate::core::tests::test_daemon("usb-list-format");
         let mut g = d.inner.lock().await;
         let usb = endpoint("A", 1, Link::Usb);
-        g.conn.device = Some(Device::from_endpoint(&usb));
+        g.conn.set_device_for_test(Some(Device::from_endpoint(&usb)));
         g.conn.connected = vec![usb];
         g.conn.infos.entry("A".into()).or_default().take(dev("A", "Test Phone"));
         ictl_l10n::with_lang(ictl_l10n::Lang::En, || {
@@ -524,7 +526,7 @@ mod tests {
         let usb = endpoint("A", 1, Link::Usb);
         let wifi = endpoint("A", 9, Link::Wifi);
         let other = endpoint("B", 2, Link::Usb);
-        g.conn.device = Some(Device::from_endpoint(&usb));
+        g.conn.set_device_for_test(Some(Device::from_endpoint(&usb)));
         g.persisted.wifi_udids.insert("A".into());
         g.conn.connected = vec![other.clone()];
         assert!(matches!(d.round_target_at(&mut g, now).await, crate::claim::Round::Waiting));
@@ -534,10 +536,10 @@ mod tests {
         assert!(
             matches!(d.round_target_at(&mut g, now + d.cfg.wifi_handoff).await, crate::claim::Round::Device(ep) if ep == other)
         );
-        g.conn.device = Some(Device::from_endpoint(&usb));
+        g.conn.set_device_for_test(Some(Device::from_endpoint(&usb)));
         g.conn.connected.push(wifi.clone());
         assert!(matches!(d.round_target_at(&mut g, now).await, crate::claim::Round::Device(ep) if ep == wifi));
-        g.conn.device = Some(Device::from_endpoint(&wifi));
+        g.conn.set_device_for_test(Some(Device::from_endpoint(&wifi)));
         g.conn.missing = None;
         g.conn.connected = vec![other.clone(), usb.clone()];
         assert!(matches!(d.round_target_at(&mut g, now).await, crate::claim::Round::Device(ep) if ep == usb));
@@ -555,7 +557,7 @@ mod tests {
         let mut g = d.inner.lock().await;
         let ep = Endpoint { network_address: Some("[::1]:0".parse().unwrap()), ..endpoint("A", 9, Link::Wifi) };
         g.persisted.wifi_udids.insert(ep.udid.clone());
-        g.conn.device = Some(Device::from_endpoint(&ep));
+        g.conn.set_device_for_test(Some(Device::from_endpoint(&ep)));
         g.conn.connected = vec![ep.clone()];
         let info = DeviceInfo {
             udid: ep.udid.clone(),
@@ -587,7 +589,7 @@ mod tests {
         let usb = endpoint("A", 5, Link::Usb);
         let wifi = Endpoint { network_address: Some("[::1]:0".parse().unwrap()), ..endpoint("A", 6, Link::Wifi) };
         g.persisted.wifi_udids.insert("A".into());
-        g.conn.device = Some(Device::from_endpoint(&usb));
+        g.conn.set_device_for_test(Some(Device::from_endpoint(&usb)));
         g.conn.connected = vec![usb.clone()];
         let complete = |udid: &str| DeviceInfo {
             udid: udid.into(),
@@ -602,7 +604,7 @@ mod tests {
         assert!(g.conn.infos["A"].retry_at.is_none(), "no lockdown read over the new wireless connection");
 
         // Not a handoff: back on Wi-Fi over another connection (the phone may have restarted) is read afresh
-        g.conn.device = None;
+        g.conn.set_device_for_test(None);
         g.conn.connected = vec![wifi.clone()];
         g.conn.infos.insert("A".into(), CachedInfo { value: Some(complete("A")), retry_at: None });
         d.note_connected(&mut g, vec![Endpoint { device_id: 8, ..wifi }]).await;

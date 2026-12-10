@@ -20,7 +20,7 @@ impl Daemon {
         }
         self.gate.check_open()?;
         let g = self.inner.lock().await;
-        if !g.conn.lease.as_ref().is_some_and(|l| l.is_for(udid)) {
+        if !g.conn.lease().is_some_and(|l| l.is_for(udid)) {
             return Err(ictl_l10n::trf!(
                 "这个实例没有在控制 {udid}，不能替它做设置",
                 "This instance doesn't control {udid}, so it can't do its setup"
@@ -29,8 +29,8 @@ impl Daemon {
         }
         let device = g
             .conn
-            .device
-            .clone()
+            .device()
+            .cloned()
             .filter(|d| d.udid.eq_ignore_ascii_case(udid))
             .ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         // the device lock held throughout: each step takes a moment

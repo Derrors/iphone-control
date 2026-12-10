@@ -482,12 +482,8 @@ impl Daemon {
         if g.waiting() {
             return Err(ictl_l10n::tr!("正在切换连接", "Switching connections").into());
         }
-        let udid = g
-            .conn
-            .device
-            .as_ref()
-            .map(|d| d.udid.clone())
-            .ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let udid =
+            g.conn.device().map(|d| d.udid.clone()).ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         if expect_udid.is_some_and(|u| !u.eq_ignore_ascii_case(&udid)) {
             return Err(ictl_l10n::tr!("正在控制的设备变了", "The controlled device changed").into());
         }

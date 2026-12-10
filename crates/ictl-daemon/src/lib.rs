@@ -318,7 +318,7 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
         t.abort();
         let _ = t.await;
     }
-    daemon.gate.close_for_shutdown();
+    let _ = daemon.gate.close_for_shutdown();
     daemon.bg.cancel();
     daemon.gate.revoke_streams();
     let _ = tokio::time::timeout(SHUTDOWN_CONN_DRAIN, async {
@@ -1065,7 +1065,7 @@ mod tests {
     async fn a_resign_for_another_device_is_refused_before_signing() {
         let (d, dir) = core::tests::test_daemon("resign-expect");
         let usb = ictl_device::UsbDevice { udid: "00008130-00000000000000AA".into(), device_id: 1 };
-        d.inner.lock().await.conn.device = Some(ictl_device::Device::from_usb(&usb));
+        d.inner.lock().await.conn.set_device_for_test(Some(ictl_device::Device::from_usb(&usb)));
         let (req, _, ctx, _) =
             parse_request(br#"{"op":"resign","force":true,"expect_udid":"00008020-00000000000000BB"}"#).unwrap();
         assert_eq!(req, protocol::Request::Resign { force: true });
@@ -1266,7 +1266,7 @@ mod tests {
                         link: ictl_device::Link::Usb,
                         network_address: None,
                     };
-                    g.conn.device = Some(ictl_device::Device::from_endpoint(&ep));
+                    g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
                     g.conn.connected = vec![ep];
                     d.publish(&g);
                 }
@@ -1358,7 +1358,7 @@ mod tests {
                         link: ictl_device::Link::Usb,
                         network_address: None,
                     };
-                    g.conn.device = Some(ictl_device::Device::from_endpoint(&ep));
+                    g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
                     g.conn.connected = vec![ep];
                     d.publish(&g);
                 }

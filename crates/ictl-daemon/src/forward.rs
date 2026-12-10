@@ -132,9 +132,9 @@ impl Daemon {
             let g = self.inner.lock().await;
             let device = g
                 .conn
-                .device
-                .clone()
-                .filter(|d| d.udid.eq_ignore_ascii_case(udid) && g.conn.lease.as_ref().is_some_and(|l| l.is_for(udid)))
+                .device()
+                .cloned()
+                .filter(|d| d.udid.eq_ignore_ascii_case(udid) && g.conn.lease().is_some_and(|l| l.is_for(udid)))
                 .ok_or_else(|| {
                     ictl_l10n::trf!("这个实例没有在控制 {udid}", "This instance isn't controlling {udid}")
                 })?;
@@ -179,12 +179,12 @@ mod tests {
             panic!("the test device should be free");
         };
         d.took(&mut g, lease);
-        g.conn.device = Some(Device::from_endpoint(&Endpoint {
+        g.conn.set_device_for_test(Some(Device::from_endpoint(&Endpoint {
             udid: udid.into(),
             device_id: 2,
             link: Link::Wifi,
             network_address: None,
-        }));
+        })));
         drop(g);
 
         let error = d.open_forward(udid).await.err().expect("Wi-Fi bridge refused");

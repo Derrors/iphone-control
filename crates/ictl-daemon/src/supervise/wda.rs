@@ -101,7 +101,7 @@ impl Daemon {
         self.forget_detached_here(g).await;
         self.update_display(g, None).await;
         self.drop_session(g).await;
-        let (Some(device), Some(bundle)) = (g.conn.device.clone(), g.persisted.wda_bundle.clone()) else { return };
+        let (Some(device), Some(bundle)) = (g.conn.device().cloned(), g.persisted.wda_bundle.clone()) else { return };
         if g.session.starting.is_none() && g.session.backoff.ready(Instant::now()) {
             self.spawn_start(g, device, bundle);
         }
@@ -110,7 +110,7 @@ impl Daemon {
     /// Forgets the background WDA recorded for the device in use (it didn't answer): the next background launch
     /// replaces it
     pub(super) async fn forget_detached_here(&self, g: &mut Inner) {
-        let Some(udid) = g.conn.device.as_ref().map(|d| d.udid.clone()) else { return };
+        let Some(udid) = g.conn.device().map(|d| d.udid.clone()) else { return };
         self.forget_detached_for(g, &udid).await;
     }
 
@@ -274,7 +274,7 @@ impl Daemon {
         let (cache, url, user_dir) =
             (self.cfg.ddi_cache_for(legacy), self.cfg.ddi_url.clone(), self.cfg.ddi_dir.clone());
         let Ok(lease) = self.cfg.maintenance_shared() else { return };
-        let device_hold = g.conn.lease.as_ref().map(crate::lease::Lease::hold);
+        let device_hold = g.conn.lease().map(crate::lease::Lease::hold);
         let wake = self.wake.clone();
         g.session.starting = Some(tokio::task::spawn_local(then_wake(wake, async move {
             let _lease = lease;
@@ -395,7 +395,7 @@ impl Daemon {
                 if let Some(tunnel) = tunnel {
                     close_tunnel_only(g).await;
                     g.session.tunnel = Some(*tunnel);
-                } else if g.conn.device.as_ref().is_some_and(|d| d.link() == ictl_device::Link::Wifi)
+                } else if g.conn.device().is_some_and(|d| d.link() == ictl_device::Link::Wifi)
                     && !g
                         .session
                         .tunnel
@@ -408,7 +408,7 @@ impl Daemon {
                     self.wake.notify_one();
                     return;
                 }
-                if let Some(key) = g.conn.device.as_ref().map(|d| d.udid.clone()) {
+                if let Some(key) = g.conn.device().map(|d| d.udid.clone()) {
                     let transport = client.transport().clone();
                     self.record_adopt(g, &key, detached.pid(), transport.bind_address(), *proof).await;
                     self.mjpeg_route.send_replace(Some(crate::mjpeg::PublishedRoute {
@@ -416,8 +416,7 @@ impl Daemon {
                         transport,
                         usb_mux_generation: g
                             .conn
-                            .device
-                            .as_ref()
+                            .device()
                             .filter(|d| d.link() == ictl_device::Link::Usb)
                             .map(|_| g.conn.usb_mux_generation),
                     }));

@@ -305,8 +305,7 @@ impl Daemon {
             // chosen, and none a named instance has or is getting
             let keep = g
                 .conn
-                .device
-                .as_ref()
+                .device()
                 .map(|d| d.udid.clone())
                 .filter(|u| scan.as_ref().is_ok_and(|s| s.reserved_by(u).is_none()));
             match keep {
@@ -323,15 +322,15 @@ impl Daemon {
         } else {
             Ownership::Automatic
         };
-        if let Some(d) = &g.conn.device
-            && g.persisted.wifi_enabled(&d.udid)
-            && !g.persisted.wifi_is_blocked(&d.udid)
-            && ownership.fixed().is_none_or(|u| u.eq_ignore_ascii_case(&d.udid))
-            && !g.conn.connected.iter().any(|e| e.udid.eq_ignore_ascii_case(&d.udid))
+        if let Some((udid, link)) = g.conn.device().map(|d| (d.udid.clone(), d.link()))
+            && g.persisted.wifi_enabled(&udid)
+            && !g.persisted.wifi_is_blocked(&udid)
+            && ownership.fixed().is_none_or(|u| u.eq_ignore_ascii_case(&udid))
+            && !g.conn.connected.iter().any(|e| e.udid.eq_ignore_ascii_case(&udid))
         {
             let missing = g.conn.missing.get_or_insert_with(|| crate::devices::Missing {
-                udid: d.udid.clone(),
-                link: d.link(),
+                udid,
+                link,
                 since: now,
                 was_ready: g.conn.state == crate::machine::DeviceState::Ready,
             });
@@ -359,7 +358,7 @@ impl Daemon {
         let udids: Vec<&str> = g.conn.connected.iter().map(|d| d.udid.as_str()).collect();
         // just started, nothing controlled yet: in automatic mode go on with the last device that was ready (kept in
         // state.json), not whichever usbmuxd happens to list first
-        let current = g.conn.device.as_ref().map(|d| d.udid.as_str()).or(g.persisted.screen_udid.as_deref());
+        let current = g.conn.device().map(|d| d.udid.as_str()).or(g.persisted.screen_udid.as_deref());
         let preferred = ownership.fixed().or(sleep_hold.as_deref());
         let first = crate::machine::pick_device(&udids, preferred, current);
         // automatic: the others in turn, when the first is someone else's
@@ -413,22 +412,20 @@ impl Daemon {
         if self.pinned(g).is_none()
             && g.conn.missing.is_none()
             && self.tasks.active().is_none()
-            && let Some(l) = g.conn.lease.take()
+            && let Some(l) = g.conn.release_lease(&self.gate)
         {
             tracing::info!("let go of the lease of {}", l.udid());
-            self.gate.revoke_streams();
-            self.gate.advance(None);
         }
     }
 
     /// This instance's lease of `udid`, taken now if no one holds it
     async fn lease_for(self: &Arc<Self>, g: &mut Inner, udid: &str) -> Leased {
-        if g.conn.lease.as_ref().is_some_and(|l| l.is_for(udid)) {
+        if g.conn.lease().is_some_and(|l| l.is_for(udid)) {
             return Leased::Yes;
         }
         // automatic, the device of before gone: its session and lease go first, and another device is taken only
         // once the work let in on that one has ended (a switch's steps 2 to 6, docs/dev/multi-instance-plan.md 4.1)
-        if g.conn.lease.is_some() {
+        if g.conn.lease().is_some() {
             self.let_go(g).await;
         }
         if self.gate.in_progress() > 0 {
@@ -463,12 +460,10 @@ impl Daemon {
     /// instance left on the phone is looked for again (docs/dev/multi-instance-plan.md 4.6)
     pub(crate) fn took(&self, g: &mut Inner, lease: crate::lease::Lease) {
         let udid = lease.udid().to_owned();
-        let hold = lease.hold();
-        if let Some(old) = g.conn.lease.replace(lease) {
+        let (old, generation) = g.conn.take_lease(lease, &self.gate);
+        if let Some(old) = old {
             tracing::info!("let go of the lease of {}", old.udid());
-            self.gate.revoke_streams();
         }
-        let generation = self.gate.advance(Some(hold));
         tracing::info!("took the lease of {udid} (generation {generation})");
         if crate::hidmark::is_left(&self.cfg.hid_marker_dir(), &udid) {
             g.session.hid_orphans.entry(udid.to_ascii_uppercase()).or_insert(0);
@@ -488,30 +483,20 @@ impl Daemon {
         g.conn.missing = None;
         g.conn.handoff = None;
         g.conn.offline_wifi = false;
-        if let Some(d) = &g.conn.device {
-            d.disconnect_wifi();
-            let udid = d.udid.clone();
-            self.connection_changed(g, &udid);
+        if g.conn.detach_device(&self.gate, &self.tasks).is_some() {
             g.conn.offline_target = Some(ictl_l10n::in_own_lang(|| crate::notify::Target::of(g.conn.info.as_ref())));
-            g.conn.device = None;
             g.conn.info = None;
             self.forget_device(g).await;
         }
-        if let Some(l) = g.conn.lease.take() {
+        if let Some(l) = g.conn.release_lease(&self.gate) {
             tracing::info!("let go of the lease of {}", l.udid());
-            self.gate.revoke_streams();
-            self.gate.advance(None);
         }
     }
 
     /// The lease's hint follows what is known of the device
     pub(crate) fn describe_lease(&self, g: &mut Inner) {
         let holder = self.holder(g);
-        if let Some(l) = g.conn.lease.as_mut()
-            && let Err(e) = l.describe(holder)
-        {
-            tracing::debug!("describing the lease of {} failed: {e}", l.udid());
-        }
+        g.conn.describe_lease(holder);
     }
 }
 

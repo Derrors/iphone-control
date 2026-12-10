@@ -68,7 +68,7 @@ impl Daemon {
         limit: usize,
         errors_only: bool,
     ) -> crate::error::Result<String> {
-        let device = g.conn.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g.conn.device().cloned().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         let running = g.dev.log_capture.as_ref().is_some_and(|c| c.udid == device.udid && !c.task.is_finished());
         if !running {
             let mut stream = device.log_stream().await?;
@@ -239,7 +239,7 @@ impl Daemon {
         // Clear the cached app list whenever this device is still under the same lease (including across a brief
         // Wi-Fi disappearance that advanced the attachment generation without dropping `g.dev`).
         let mut g = self.inner.lock().await;
-        if pass.same_lease() && g.conn.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&device.udid)) {
+        if pass.same_lease() && g.conn.device().is_some_and(|d| d.udid.eq_ignore_ascii_case(&device.udid)) {
             g.dev.invalidate_apps();
         }
         Ok(ictl_l10n::trf!("已安装 {path}", "Installed {path}"))

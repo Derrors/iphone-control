@@ -42,6 +42,53 @@ pub fn format_utc(secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
+/// Parses a UTC timestamp formatted by [`format_utc`] (`YYYY-MM-DD HH:MM:SS`) back into Unix seconds.
+///
+/// Validates calendar bounds (including leap years) and rejects dates before 1970-01-01 or malformed strings.
+pub fn parse_utc(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() != 19 || b[4] != b'-' || b[7] != b'-' || b[10] != b' ' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let digit = |i: usize| -> Option<u32> { b[i].is_ascii_digit().then(|| u32::from(b[i] - b'0')) };
+    let num2 = |i: usize| -> Option<u32> { Some(digit(i)? * 10 + digit(i + 1)?) };
+    let year = i64::from(num2(0)? * 100 + num2(2)?);
+    let month = num2(5)?;
+    let day = num2(8)?;
+    let hour = num2(11)?;
+    let min = num2(14)?;
+    let sec = num2(17)?;
+    if year < 1970 || !(1..=12).contains(&month) || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if day < 1 || day > max_day {
+        return None;
+    }
+    // days_from_civil (Howard Hinnant), exact inverse of `format_utc`.
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let mp = u64::from(if month > 2 { month - 3 } else { month + 9 });
+    let doy = (153 * mp + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + (doe as i64) - 719468;
+    let days = u64::try_from(days).ok()?;
+    Some(days * 86400 + u64::from(hour) * 3600 + u64::from(min) * 60 + u64::from(sec))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,5 +121,30 @@ mod tests {
         assert_eq!(format_utc(0), "1970-01-01 00:00:00");
         assert_eq!(format_utc(1_793_448_000), "2026-10-31 12:00:00");
         assert_eq!(format_utc(951_782_400), "2000-02-29 00:00:00");
+    }
+
+    #[test]
+    fn utc_parsing_round_trips_and_rejects_invalid_dates() {
+        for ts in [0u64, 86_399, 951_782_400, 1_793_448_000, 1_796_551_200, 1_800_000_000, 4_102_444_800] {
+            let formatted = format_utc(ts);
+            assert_eq!(parse_utc(&formatted), Some(ts), "round-trip failed for {ts} ({formatted})");
+        }
+        for bad in [
+            "",
+            "2026-12-06",
+            "2026-12-06T10:00:00",
+            "1969-12-31 23:59:59",
+            "2026-00-01 00:00:00",
+            "2026-13-01 00:00:00",
+            "2026-02-29 00:00:00",
+            "2100-02-29 00:00:00",
+            "2026-04-31 00:00:00",
+            "2026-12-06 24:00:00",
+            "2026-12-06 10:60:00",
+            "2026-12-06 10:00:60",
+            "2026-12-06 10:00:00 extra",
+        ] {
+            assert_eq!(parse_utc(bad), None, "should reject {bad:?}");
+        }
     }
 }

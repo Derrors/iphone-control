@@ -75,7 +75,7 @@ impl Daemon {
                 Ok((mounted, stopped, prepared_tunnel)) => {
                     g.dev.ddi_failures = 0;
                     if let Some((udid, s)) = stopped {
-                        self.detached_stopped(g, &udid, s).await;
+                        self.detached_stopped(&udid, s);
                     }
                     if let Some(v) = mounted {
                         if let Some(t) = prepared_tunnel {
@@ -147,13 +147,11 @@ impl Daemon {
         let (cache, url, user_dir) =
             (self.cfg.ddi_cache_for(legacy), self.cfg.ddi_url.clone(), self.cfg.ddi_dir.clone());
         // a WDA launched in the background before (WDA control earlier): not wanted now, ended once the image is up
-        // (AppService needs it)
-        // the shared record, with the process's creation identity; an older version's pid only for a device without
-        // one (a record that can't be read is none of these: left alone)
+        // (AppService needs it). Legacy `state.json` records were eagerly migrated into `wda-adopt/` at startup
+        // (`legacy_pid_only = true`); an unreadable record is left alone.
         let known = match crate::adopt::read(&self.cfg.adopt_dir(), &device.udid) {
-            Ok(Some(r)) => Some((r.pid, Some((r.executable, r.started)))),
-            Ok(None) => g.persisted.detached_for(&device.udid).map(|pid| (pid, None)),
-            Err(_) => None,
+            Ok(Some(r)) => Some(r),
+            Ok(None) | Err(_) => None,
         };
         let Ok(lease) = self.cfg.maintenance_shared() else { return };
         let device_hold = g.conn.lease().map(crate::lease::Lease::hold);
@@ -163,15 +161,10 @@ impl Daemon {
             let _device_hold = device_hold;
             let mut t = device.open_tunnel().await.map_err(|e| (e, false))?;
             let r = ensure_ddi(&device, &mut t, legacy, &cache, &url, user_dir.as_deref()).await;
-            let stopped = match (&r, known) {
-                (Ok(_), Some((pid, proof))) => {
-                    let expect = match &proof {
-                        Some((exe, started)) => {
-                            detached::Expect::Created { executable: exe.as_deref(), started: started.as_deref() }
-                        }
-                        None => detached::Expect::Legacy,
-                    };
-                    Some((device.udid.clone(), detached::stop(&device, &mut t, pid, expect).await))
+            let stopped = match (&r, known.as_ref()) {
+                (Ok(_), Some(rec)) => {
+                    let expect = detached::expect_for(rec);
+                    Some((device.udid.clone(), detached::stop(&device, &mut t, rec.pid, expect).await))
                 }
                 _ => None,
             };
@@ -195,7 +188,7 @@ impl Daemon {
 
     /// What became of the WDA launched in the background earlier on `udid`, a phone driven natively: forgotten once
     /// it is gone; one that may still run stays recorded (tried again the next time the phone is prepared)
-    async fn detached_stopped(&self, g: &mut Inner, udid: &str, s: StoppedWda) {
+    fn detached_stopped(&self, udid: &str, s: StoppedWda) {
         let pid = match s {
             StoppedWda::Ended(pid) => {
                 self.log.log(&ictl_l10n::log_trf!(
@@ -218,9 +211,6 @@ impl Daemon {
             && let Err(e) = crate::adopt::remove(&self.cfg.adopt_dir(), udid)
         {
             tracing::warn!("removing the background WDA record of {udid} failed: {e}");
-        }
-        if g.persisted.forget_detached(udid, Some(pid)) {
-            g.persisted.save_async(self.cfg.state_file()).await;
         }
     }
 

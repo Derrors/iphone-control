@@ -188,6 +188,74 @@ pub fn write_atomic(dir: &Path, name: &str, data: &[u8], mode: u32) -> io::Resul
     write_atomic_with(dir, name, mode, |mut f| f.write_all(data))
 }
 
+/// Atomically creates `name` in `dir` with `data` and permissions `mode` only if `name` does not already exist.
+///
+/// Returns `Ok(true)` when the file was newly created and durably synced (both file data and directory entry), or
+/// `Ok(false)` when `name` already existed (left completely untouched).
+///
+/// Writes and fsyncs a unique temporary file first, then publishes it via `hard_link` (which atomically fails with
+/// `AlreadyExists` instead of clobbering an existing entry) and removes the temporary name before syncing `dir`.
+/// `hard_link` is required to close the TOCTOU race where another process creates `name` after the `try_exists`
+/// pre-check and before publication — it must NOT be replaced with `rename`, which would silently overwrite that file.
+/// On filesystems that do not support hard links (`EPERM`/`EOPNOTSUPP`/`ENOSYS`/`EXDEV`), falls back to
+/// `OpenOptions::create_new(true)` followed by `write_all`, `sync_all`, and `sync_dir`.
+pub fn write_atomic_create_new(dir: &Path, name: &str, data: &[u8], mode: u32) -> io::Result<bool> {
+    create_dir_all(dir)?;
+    let dst = dir.join(name);
+    if dst.try_exists()? {
+        return Ok(false);
+    }
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{}{}-{n}", temp_prefix(name), std::process::id()));
+    let write_tmp = (|| -> io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        f.write_all(data)?;
+        f.sync_all()
+    })();
+    if let Err(e) = write_tmp {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    match std::fs::hard_link(&tmp, &dst) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp);
+            sync_dir(dir)?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(false)
+        }
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | libc::EXDEV)) => {
+            let _ = std::fs::remove_file(&tmp);
+            let mut f = match OpenOptions::new().write(true).create_new(true).mode(mode).open(&dst) {
+                Ok(f) => f,
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+                Err(err) => return Err(err),
+            };
+            let res = (|| -> io::Result<()> {
+                f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                f.write_all(data)?;
+                f.sync_all()?;
+                sync_dir(dir)
+            })();
+            if let Err(err) = res {
+                let _ = std::fs::remove_file(&dst);
+                return Err(err);
+            }
+            Ok(true)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
 /// Like [`write_atomic`], requiring `dir` to already exist (useful when callers create and verify the directory
 /// with strict ownership and permissions before writing).
 pub fn write_atomic_in_existing(dir: &Path, name: &str, data: &[u8], mode: u32) -> io::Result<()> {
@@ -399,5 +467,27 @@ mod tests {
         drop(d2);
         assert!(!p1.exists(), "ShortTempDir must remove directory on drop");
         assert!(!p2.exists(), "ShortTempDir must remove directory on drop");
+    }
+
+    #[test]
+    fn write_atomic_create_new_creates_durably_and_never_clobbers_existing() {
+        let root = std::env::temp_dir().join(format!("ictl-create-new-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = root.join("wda-adopt");
+
+        take_synced_dirs();
+        assert!(write_atomic_create_new(&dir, "AA.json", b"first", 0o600).unwrap());
+        let synced = take_synced_dirs();
+        assert!(synced.contains(&dir), "must sync target directory after creation: {synced:?}");
+        assert_eq!(std::fs::read(dir.join("AA.json")).unwrap(), b"first");
+        let mode = std::fs::metadata(dir.join("AA.json")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        // Second call must skip without clobbering existing contents or leaving temp files.
+        assert!(!write_atomic_create_new(&dir, "AA.json", b"second", 0o600).unwrap());
+        assert_eq!(std::fs::read(dir.join("AA.json")).unwrap(), b"first");
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1, "no temporary file left behind");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

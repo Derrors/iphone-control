@@ -358,7 +358,7 @@ impl Daemon {
         let udids: Vec<&str> = g.conn.connected.iter().map(|d| d.udid.as_str()).collect();
         // just started, nothing controlled yet: in automatic mode go on with the last device that was ready (kept in
         // state.json), not whichever usbmuxd happens to list first
-        let current = g.conn.device().map(|d| d.udid.as_str()).or(g.persisted.screen_udid.as_deref());
+        let current = g.conn.device().map(|d| d.udid.as_str()).or(g.persisted.last_udid.as_deref());
         let preferred = ownership.fixed().or(sleep_hold.as_deref());
         let first = crate::machine::pick_device(&udids, preferred, current);
         // automatic: the others in turn, when the first is someone else's

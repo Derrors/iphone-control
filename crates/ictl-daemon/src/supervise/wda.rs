@@ -98,7 +98,7 @@ impl Daemon {
             "WDA is considered stuck: {why}; restarting WDA"
         ));
         // 后台启动的那个不能再接上：忘掉它，重新后台启动时会先结束它
-        self.forget_detached_here(g).await;
+        self.forget_detached_here(g);
         self.update_display(g, None).await;
         self.drop_session(g).await;
         let (Some(device), Some(bundle)) = (g.conn.device().cloned(), g.persisted.wda_bundle.clone()) else { return };
@@ -109,50 +109,29 @@ impl Daemon {
 
     /// Forgets the background WDA recorded for the device in use (it didn't answer): the next background launch
     /// replaces it
-    pub(super) async fn forget_detached_here(&self, g: &mut Inner) {
+    pub(super) fn forget_detached_here(&self, g: &Inner) {
         let Some(udid) = g.conn.device().map(|d| d.udid.clone()) else { return };
-        self.forget_detached_for(g, &udid).await;
+        self.forget_detached_for(&udid);
     }
 
     /// Called only with the device lease, including the pass held by a re-sign installation.
-    pub(super) async fn forget_detached_for(&self, g: &mut Inner, udid: &str) {
+    pub(super) fn forget_detached_for(&self, udid: &str) {
         if let Err(e) = crate::adopt::remove(&self.cfg.adopt_dir(), udid) {
             tracing::warn!("removing the background WDA record of {udid} failed: {e}");
-        }
-        if g.persisted.forget_detached(udid, None) {
-            g.persisted.save_async(self.cfg.state_file()).await;
         }
     }
 
     /// The background WDA on `udid` that may be attached to (docs/dev/multi-instance-plan.md 4.6): the shared record's
     /// process, launched as this version does, of the bundle this instance uses, not to be ended (an explicit stop
-    /// that failed, or an intent of another instance that still matches). An older version's record in state.json is
-    /// moved over first, when the device has no newer one. `None`: launched anew, which ends whatever runs
-    fn adoptable(&self, g: &mut Inner, udid: &str, bundle: &str) -> Option<crate::adopt::Record> {
-        use crate::adopt::{self, Record};
+    /// that failed, or an intent of another instance that still matches). Legacy `state.json` records are eagerly
+    /// migrated into `wda-adopt/` at daemon startup. `None`: launched anew, which ends whatever runs.
+    fn adoptable(&self, udid: &str, bundle: &str) -> Option<crate::adopt::Record> {
+        use crate::adopt;
         let dir = self.cfg.adopt_dir();
-        let mut record = adopt::read(&dir, udid).unwrap_or_else(|e| {
+        let record = adopt::read(&dir, udid).unwrap_or_else(|e| {
             tracing::warn!("reading the background WDA record of {udid} failed: {e}");
             None
         });
-        if self.cfg.instance.is_none()
-            && record.is_none()
-            && let Some((pid, address)) = g.persisted.detached_binding(udid)
-        {
-            let old = Record {
-                pid,
-                bundle: bundle.to_owned(),
-                team: g.persisted.team_id.clone(),
-                executable: None,
-                started: None,
-                loopback: address.is_loopback(),
-                tunnel_address: (!address.is_loopback()).then_some(address),
-                owner_id: self.cfg.instance_id.clone(),
-                generation: 0,
-                cleanup_pending: false,
-            };
-            record = adopt::write(&dir, udid, old).ok();
-        }
         let record = adopt::consume_intents(&dir, udid, record).unwrap_or_else(|e| {
             tracing::warn!("consuming the cleanup intents of {udid} failed: {e}");
             None
@@ -206,10 +185,9 @@ impl Daemon {
         Some(r.bundle)
     }
 
-    /// The background WDA launched on or attached to on `udid`, recorded for whoever controls the device next. The
-    /// default instance also writes it where 0.3.2 looks (state.json), so a downgrade still ends it — only when the
-    /// primary adopt record succeeds, keeping the two records consistent.
-    async fn record_adopt(&self, g: &mut Inner, udid: &str, pid: u64, address: std::net::IpAddr, proof: Proof) {
+    /// Records the background WDA launched on or attached to on `udid` in `<data root>/wda-adopt/<UDID>.json`
+    /// for whoever controls the device next (`state.json` is no longer dual-written).
+    fn record_adopt(&self, g: &Inner, udid: &str, pid: u64, address: std::net::IpAddr, proof: Proof) {
         let Some(bundle) = g.persisted.wda_bundle.clone() else { return };
         let r = crate::adopt::Record {
             pid,
@@ -222,13 +200,10 @@ impl Daemon {
             owner_id: self.cfg.instance_id.clone(),
             generation: 0,
             cleanup_pending: false,
+            legacy_pid_only: false,
         };
         if let Err(e) = crate::adopt::write(&self.cfg.adopt_dir(), udid, r) {
             tracing::warn!("writing the background WDA record of {udid} failed: {e}");
-            return;
-        }
-        if self.cfg.instance.is_none() && g.persisted.record_detached(udid, pid, address) {
-            g.persisted.save_async(self.cfg.state_file()).await;
         }
     }
 
@@ -258,7 +233,7 @@ impl Daemon {
                 "Starting WDA (launched in the background, no XCTest session)"
             ));
         }
-        let known = self.adoptable(g, &device.udid, &bundle);
+        let known = self.adoptable(&device.udid, &bundle);
         // Over Wi-Fi, if a tunnel is already open (e.g. carrying HID/screen stream) and the adoptable WDA listens on
         // that exact tunnel address, try attaching directly over the existing tunnel first so we neither open a
         // redundant tunnel nor disrupt live streams.
@@ -410,7 +385,7 @@ impl Daemon {
                 }
                 if let Some(key) = g.conn.device().map(|d| d.udid.clone()) {
                     let transport = client.transport().clone();
-                    self.record_adopt(g, &key, detached.pid(), transport.bind_address(), *proof).await;
+                    self.record_adopt(g, &key, detached.pid(), transport.bind_address(), *proof);
                     self.mjpeg_route.send_replace(Some(crate::mjpeg::PublishedRoute {
                         udid: key,
                         transport,
@@ -459,7 +434,7 @@ impl Daemon {
                 };
                 g.session.backoff.failed(Instant::now());
                 // 接上的后台 WDA 没应答：忘掉它，下一次重新后台启动（会先结束它）
-                self.forget_detached_here(g).await;
+                self.forget_detached_here(g);
                 // StartFailed 自己就以「WDA 启动失败：」开头，日志和状态里再加一遍就重复了
                 let e = match e {
                     WdaError::StartFailed(m) | WdaError::NotReadyInTime(m) => m.to_string(),
@@ -552,6 +527,7 @@ mod tests {
             owner_id: "default".into(),
             generation: 1,
             cleanup_pending: false,
+            legacy_pid_only: false,
         }
     }
 
@@ -572,23 +548,32 @@ mod tests {
         assert!(!listens_on(&record(false, None), lo));
     }
 
-    /// The default instance moves an older state.json record over with what it listens on, so a WDA launched over
-    /// Wi-Fi is attached to again through a tunnel with its address
+    /// The default instance eagerly moves an older state.json record over at startup with what it listens on,
+    /// marking it `legacy_pid_only = true` (not adoptable without creation identity) and cleaning state.json.
     #[tokio::test]
     async fn a_wireless_record_in_state_json_keeps_its_address_when_moved_over() {
-        let (daemon, dir) = crate::core::tests::test_daemon("wda-wireless-record");
-        let mut inner = daemon.inner.lock().await;
-        inner.persisted = serde_json::from_value(serde_json::json!({
-            "wda_bundle": "example.wda",
-            "detached_wdas": { "TEST": 42 },
-            "tunnel_wdas": { "TEST": [42, "fd35:a1::1"] }
-        }))
+        let dir = std::env::temp_dir().join(format!("ictl-wda-wireless-record-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "wda_bundle": "example.wda",
+                "detached_wdas": { "TEST": 42 },
+                "tunnel_wdas": { "TEST": [42, "fd35:a1::1"] }
+            }))
+            .unwrap(),
+        )
         .unwrap();
+        let daemon = Daemon::new(crate::Config::for_test(&dir));
         // moved over without its creation identity: known, but not attached to (launched anew)
-        assert_eq!(daemon.adoptable(&mut inner, "TEST", "example.wda"), None);
+        assert_eq!(daemon.adoptable("TEST", "example.wda"), None);
         let moved = crate::adopt::read(&daemon.cfg.adopt_dir(), "TEST").unwrap().unwrap();
         assert_eq!(moved.address(), Some("fd35:a1::1".parse().unwrap()));
         assert!(!moved.loopback);
+        assert!(moved.legacy_pid_only);
+        assert!(moved.executable.is_none() && moved.started.is_none());
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+        assert!(saved.get("detached_wdas").is_none() && saved.get("tunnel_wdas").is_none(), "{saved}");
         crate::core::tests::cleanup_test_daemon(&daemon, dir);
     }
 
@@ -599,19 +584,19 @@ mod tests {
         inner.persisted.wda_bundle = Some("example.wda".into());
         // Place a plain file where `adopt_dir()` expects a directory so `adopt::write` fails.
         std::fs::write(daemon.cfg.adopt_dir(), b"not a directory").unwrap();
-        daemon
-            .record_adopt(
-                &mut inner,
-                "TEST-UDID",
-                777,
-                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                Proof::default(),
-            )
-            .await;
-        assert!(
-            inner.persisted.detached_binding("TEST-UDID").is_none(),
-            "legacy state.json must not record a detached WDA when primary adopt::write failed"
+        daemon.record_adopt(
+            &inner,
+            "TEST-UDID",
+            777,
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            Proof::default(),
         );
+        let encoded = serde_json::to_value(&inner.persisted).unwrap();
+        for key in ["detached_wda", "detached_wdas", "loopback_wdas", "tunnel_wdas"] {
+            assert!(encoded.get(key).is_none(), "state.json must not carry `{key}` after record_adopt: {encoded}");
+        }
+        assert!(!daemon.cfg.state_file().exists(), "record_adopt must never write state.json");
+        drop(inner);
         crate::core::tests::cleanup_test_daemon(&daemon, dir);
     }
 }

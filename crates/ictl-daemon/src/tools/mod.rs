@@ -975,7 +975,7 @@ mod tests {
         let png_len = png.len();
         let (decoded, thumb) = imaging::decode_with_thumb(&png).unwrap();
         let mut g = d.inner.lock().await;
-        g.persisted.screen = Some(ictl_protocol::ScreenSize { width: 40.0, height: 80.0 });
+        g.persisted = serde_json::from_str(r#"{"screen":{"width":40.0,"height":80.0}}"#).unwrap();
         g.cache.screenshot = Some(crate::core::CachedShot {
             at: Instant::now(),
             img: Arc::new(decoded),

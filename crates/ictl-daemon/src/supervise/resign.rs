@@ -536,7 +536,7 @@ impl Daemon {
                 // 刚用它签成功，本机的证书肯定在团队里
                 g.upkeep.own_cert = Some((Instant::now(), true));
                 let exp = s.profile.expires.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-                self.forget_detached_for(g, &signed_udid).await;
+                self.forget_detached_for(&signed_udid);
                 g.persisted.record_resign(now_secs(), None);
                 // what was signed describes that device: written only while it is still the one held (the lease of
                 // then); otherwise the device controlled now keeps its own, and the next check looks at it again

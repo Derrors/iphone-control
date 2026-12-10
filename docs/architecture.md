@@ -104,7 +104,7 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 - **用户态隧道（无 root）**：基于 CoreDeviceProxy + `Derrors/jktcp`（`v0.1.8-2`，滑动窗口 + RFC 7323 Window Scale + 动态 RTT/RTO + NewReno 快速恢复 + 公平轮询批量排空 + 有界 UDP 队列）用户态 TCP 栈，不创建 TUN 网卡。重启后首次解锁（BFU）前建隧道报 `PasswordProtected` → `NeedsUnlock`（每 20 秒重试）。WDA 掉线或 usbmuxd 重启时一并丢弃旧隧道，避免复用失效句柄白白退避。
 - **HID 会话与残留清理**：HID 会话归 `Tunnel` 所有，默认空闲 120 秒关闭（可通过 `IPHONE_CONTROL_HID_IDLE_SECS` 调整），重开约 0.5 秒。关闭时必须先停媒体流再断隧道，否则手机灵动岛常驻「正在被查看」且不自动锁屏。若上次守护进程异常退出遗留 `hid-open/<UDID>` 标记，新进程就绪后自动开关一次 HID 清理手机状态（`hidmark.rs`）。
 - **开发者镜像（DDI）**：每次就绪前先 `installed_ddi()`（已挂载约 1 秒），未挂载再执行个性化 + TSS 挂载；iOS 17–18 经 lockdown `mobile_image_mounter` 挂经典个性化镜像（`ddi/personalized/`）。默认缓存连续 3 次**挂载**失败才清缓存重下（隧道失败不计入）；设了 `ICTL_DDI_DIR` 则不下载也不删除用户目录。
-- **后台 WDA 接管、懒恢复与卡死恢复（[D18](decisions.md#d18守护进程总在后台启动-wda去掉-ictl_wda_detached2026-11-15)）**：守护进程总在后台启动 WDA（DVT processcontrol，USB 设 `USE_IP=127.0.0.1`，Wi-Fi 设隧道内地址），不持有 XCTest 会话，并在 `wda-adopt/<UDID>.json` 与 `state.json` 记录各设备的后台 WDA PID 与监听地址。守护进程重启或切换设备切回时优先 15 秒内接管原进程（秒级恢复）；`service stop` / `uninstall` 时主动结束它。连续轮询与动作间对 WDA 空闲等待设置采用 `DeferredRestore` 懒恢复（下一次需要默认语义或短暂空闲时才补发还原，遇瞬时失败保留脏标可重试），省去重复 `/appium/settings` 往返；运行时除检查 `/status`（连续 3 次失败算掉线）外，还会通过 `xctest_stalled` 探测 XCTest 卡死并自动重启。
+- **后台 WDA 接管、懒恢复与卡死恢复（[D18](decisions.md#d18守护进程总在后台启动-wda去掉-ictl_wda_detached2026-11-15)）**：守护进程总在后台启动 WDA（DVT processcontrol，USB 设 `USE_IP=127.0.0.1`，Wi-Fi 设隧道内地址），不持有 XCTest 会话，并在 `wda-adopt/<UDID>.json` 记录各设备的后台 WDA PID 与监听地址（不再双写 `state.json`；升级时启动急切迁移旧 `state.json` 中的 `detached_*` 记录至 `wda-adopt/`）。守护进程重启或切换设备切回时优先 15 秒内接管原进程（秒级恢复）；`service stop` / `uninstall` 时主动结束它。连续轮询与动作间对 WDA 空闲等待设置采用 `DeferredRestore` 懒恢复（下一次需要默认语义或短暂空闲时才补发还原，遇瞬时失败保留脏标可重试），省去重复 `/appium/settings` 往返；运行时除检查 `/status`（连续 3 次失败算掉线）外，还会通过 `xctest_stalled` 探测 XCTest 卡死并自动重启。
 - **UI 自动化密码框识别**：重启后首次启用 UI 自动化若弹出「为 XCTest 输入 iPhone 密码」，通过手机系统日志流（`idevice::os_trace_relay`）识别 `testmanagerd` 关键字进入 `NeedsAutomationPin` 并推送一次通知；之后每 5 秒重试一次（每次等 25 秒），恢复后推送 `WdaRecovered`。
 
 ## 4. 模块划分
@@ -156,7 +156,7 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 | `secrets/passcodes/<UDID>` | 各设备独立存放的锁屏密码（仅开启自动解锁时，原子写入；旧版单文件 `secrets/passcode` 在仅连一台设备时认领：先改名为只属于这台的 `.legacy-for-<UDID>`，再硬链接发布，中断后只由这台做完；`secrets/passcodes.lock` 让认领和 `passcode clear --all` 串行） | 0600 | 否 |
 | `logs/` | 事件日志 `daemon.log`（超 5 MB 轮转 `.1`）；不再写入旧版 `UNLOCK-DISABLED` 影子文件（仅在从旧版本升级时做一次性迁移并删除） | 默认 | 否 |
 | `secrets/unlock-disabled/` | 按设备的自动解锁停用记录 `<UDID>`；`LEGACY` 是旧版本留下、不知道是哪台的停用（每台都停用，`<UDID>.legacy-released` 表示这台已解除；存了锁屏密码的设备都解除、也没有归属不明的旧密码时自动撤掉） | 0700（在 `secrets/` 里） | 否 |
-| `state.json` | 最近签名信息（Team ID / Bundle ID / 到期时间）、选定设备、每台设备竖放屏幕尺寸、上次重签结果（`resign_result` / `last_resign`）、Wi-Fi 设备记忆与禁用列表（`wifi_udids` / `wifi_blocked`）、后台 WDA 进程记录（`detached_wdas` / `loopback_wdas` / `tunnel_wdas`）、按键策略缓存（`button_ways`） | 默认 | 否 |
+| `state.json` | 最近签名信息（Team ID / Bundle ID / 到期时间）、选定设备、最近就绪设备（`last_udid`）、每台设备竖放屏幕尺寸（`screens`）、上次重签结果（`resign_result`）、Wi-Fi 设备记忆与禁用列表（`wifi_udids` / `wifi_blocked`）、按键策略缓存（`button_ways`）；不再写入旧版 `screen` / `screen_udid` / `last_resign` / `detached_*` 键（升级时加载期单向迁移；后台 WDA 统一存 `wda-adopt/<UDID>.json`） | 0600 | 否 |
 | `run-state.json` | 守护进程运行标记（正常退出时清除）、看门狗退出记录及异常重启告警持久化冷却状态（`watchdog.rs`），独立于 `state.json` 与设备锁 | 默认 | 否 |
 | `viewer-tokens.json` | 控制台命名登录令牌（名称、权限 `operate`/`view`、令牌） | 0600 | 否 |
 | `viewer-tls/` | 控制台局域网 HTTPS 自签证书、私钥与覆盖主机名记录 | 0700（私钥 0600） | 否 |

@@ -48,6 +48,10 @@ pub struct Record {
     pub generation: u64,
     #[serde(default)]
     pub cleanup_pending: bool,
+    /// Migrated from a pre-0.4.2 `state.json` entry that carried only a PID (no process executable/start proof):
+    /// never attached to, and stopped via `Expect::Legacy` rather than `Expect::Created`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_pid_only: bool,
 }
 
 impl Record {
@@ -59,7 +63,11 @@ impl Record {
     /// May be attached to: launched as this version does, with its creation identity known, and not to be ended.
     /// Whether it listens where it is reached now is for the caller to check ([`Self::address`])
     pub fn adoptable(&self) -> bool {
-        self.address().is_some() && !self.cleanup_pending && self.executable.is_some() && self.started.is_some()
+        self.address().is_some()
+            && !self.cleanup_pending
+            && !self.legacy_pid_only
+            && self.executable.is_some()
+            && self.started.is_some()
     }
 
     /// Whether the process `pid`, with `executable` and its `started`, is the one recorded (creation identity)
@@ -121,6 +129,20 @@ pub fn write(dir: &Path, udid: &str, mut r: Record) -> io::Result<Record> {
     Ok(r)
 }
 
+/// Atomically creates `udid`'s record only when no record file exists on disk yet (never clobbering a record
+/// written by another instance or an earlier start).
+///
+/// Returns `Ok(Some(record))` when the file was newly created and durably synced, or `Ok(None)` when a file for
+/// `udid` already existed and was left untouched.
+pub fn write_if_absent(dir: &Path, udid: &str, mut r: Record) -> io::Result<Option<Record>> {
+    let name = format!("{}.json", valid(udid)?);
+    crate::lease::ensure_dir(dir)?;
+    let floor = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
+    r.generation = floor.max(1);
+    let data = serde_json::to_vec_pretty(&r).map_err(io::Error::other)?;
+    if ictl_fs::write_atomic_create_new(dir, &name, &data, 0o600)? { Ok(Some(r)) } else { Ok(None) }
+}
+
 /// Removes `udid`'s record. Only with the device's lease held
 pub fn remove(dir: &Path, udid: &str) -> io::Result<()> {
     match std::fs::remove_file(record_path(dir, udid)?) {
@@ -144,18 +166,6 @@ pub fn all(dir: &Path) -> Vec<(String, Record)> {
         .collect();
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
-}
-
-/// The devices that have a record file, readable or not (upper case)
-pub fn devices_recorded(dir: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
-    entries
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_str()?.strip_suffix(".json")?.to_owned();
-            valid(&name).ok().filter(|u| *u == name)
-        })
-        .collect()
 }
 
 /// Adds an intent to end `udid`'s process, for whoever holds the lease next
@@ -225,6 +235,7 @@ mod tests {
             owner_id: "default".into(),
             generation: 0,
             cleanup_pending: false,
+            legacy_pid_only: false,
         }
     }
 
@@ -297,6 +308,101 @@ mod tests {
         assert!(!r.proves(10, exe.as_deref(), Some("786999999.000000")), "restarted: another process");
         assert!(!r.proves(10, exe.as_deref(), None), "start not known");
         assert!(!Record { started: None, ..r.clone() }.adoptable(), "moved over: no proof");
-        assert!(!Record { executable: None, ..r }.adoptable());
+        assert!(!Record { executable: None, ..r.clone() }.adoptable());
+        assert!(!Record { legacy_pid_only: true, ..r }.adoptable());
+    }
+
+    #[test]
+    fn write_if_absent_is_idempotent_and_never_overwrites_existing_record() {
+        let dir = std::env::temp_dir().join(format!("ictl-adopt-absent-{}", uuid::Uuid::new_v4()));
+        let newer = write(&dir, "AA", rec(99)).unwrap();
+
+        let legacy = Record {
+            pid: 42,
+            bundle: "com.old.wda".into(),
+            team: None,
+            executable: None,
+            started: None,
+            loopback: true,
+            tunnel_address: None,
+            owner_id: "default".into(),
+            generation: 0,
+            cleanup_pending: false,
+            legacy_pid_only: true,
+        };
+        assert_eq!(write_if_absent(&dir, "aa", legacy.clone()).unwrap(), None, "existing record must not be clobbered");
+        assert_eq!(read(&dir, "AA").unwrap(), Some(newer));
+
+        let created = write_if_absent(&dir, "bb", legacy.clone()).unwrap().expect("absent device must be created");
+        assert!(created.legacy_pid_only);
+        assert!(created.generation > 0);
+        assert_eq!(write_if_absent(&dir, "BB", legacy).unwrap(), None, "second call is a no-op");
+        assert_eq!(read(&dir, "BB").unwrap(), Some(created));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Downgrade compatibility with `v0.4.1` (`58f63fa`): `v0.4.1`'s `adopt::Record` has no `deny_unknown_fields`, so
+    /// it ignores `legacy_pid_only: true`, decodes `executable: None` / `started: None`, refuses to adopt it, and
+    /// leaves the process alone on stop (`detached.rs:37`).
+    #[test]
+    fn migrated_legacy_record_decodes_safely_with_v0_4_1_schema() {
+        /// Exact `adopt::Record` definition shipped in `v0.4.1` (`58f63fa`, `crates/ictl-daemon/src/adopt.rs:28`).
+        #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+        struct V041Record {
+            pid: u64,
+            bundle: String,
+            #[serde(default)]
+            team: Option<String>,
+            #[serde(default)]
+            executable: Option<String>,
+            #[serde(default)]
+            started: Option<String>,
+            #[serde(default)]
+            loopback: bool,
+            #[serde(default)]
+            tunnel_address: Option<IpAddr>,
+            owner_id: String,
+            generation: u64,
+            #[serde(default)]
+            cleanup_pending: bool,
+        }
+
+        let dir = std::env::temp_dir().join(format!("ictl-adopt-v041-{}", uuid::Uuid::new_v4()));
+        let migrated = Record {
+            pid: 3002,
+            bundle: "com.example.WebDriverAgentRunner.xctrunner".into(),
+            team: Some("TEAM0000AA".into()),
+            executable: None,
+            started: None,
+            loopback: false,
+            tunnel_address: Some("fd35:a1::1".parse().unwrap()),
+            owner_id: "default".into(),
+            generation: 0,
+            cleanup_pending: false,
+            legacy_pid_only: true,
+        };
+        let written = write_if_absent(&dir, "00008020-00000000000000BB", migrated).unwrap().unwrap();
+        let raw = std::fs::read_to_string(dir.join("00008020-00000000000000BB.json")).unwrap();
+        assert!(raw.contains("\"legacy_pid_only\": true"), "migrated record must persist legacy_pid_only: {raw}");
+
+        let old: V041Record = serde_json::from_str(&raw).expect("v0.4.1 Record must decode migrated JSON");
+        assert_eq!(old.pid, 3002);
+        assert_eq!(old.bundle, "com.example.WebDriverAgentRunner.xctrunner");
+        assert_eq!(old.team.as_deref(), Some("TEAM0000AA"));
+        assert_eq!(old.executable, None);
+        assert_eq!(old.started, None);
+        assert!(!old.loopback);
+        assert_eq!(old.tunnel_address, Some("fd35:a1::1".parse().unwrap()));
+        assert_eq!(old.owner_id, "default");
+        assert_eq!(old.generation, written.generation);
+        assert!(!old.cleanup_pending);
+
+        // Normal (non-legacy) records omit `legacy_pid_only` on disk.
+        let normal = write(&dir, "00008130-00000000000000AA", rec(55)).unwrap();
+        let normal_raw = std::fs::read_to_string(dir.join("00008130-00000000000000AA.json")).unwrap();
+        assert!(!normal_raw.contains("legacy_pid_only"), "normal record must omit legacy_pid_only: {normal_raw}");
+        assert!(!normal.legacy_pid_only);
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

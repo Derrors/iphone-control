@@ -14,6 +14,7 @@ libc.workspace = true
 # only `spawn` and `time` for `procgroup`: the workspace's tokio enables every feature, which a low-level crate
 # needn't pull in on its own. Same version as the workspace's
 tokio = { version = "=1.54.1", default-features = false, features = ["rt", "time"] }
+tracing.workspace = true
 
 [dev-dependencies]
 tokio = { version = "=1.54.1", default-features = false, features = ["rt", "time", "macros"] }

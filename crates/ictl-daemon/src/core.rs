@@ -701,7 +701,7 @@ pub(crate) fn hid_closed(g: &mut Inner, confirmed: bool, contact: Option<(u16, u
             g.session.hid_orphans.remove(&key);
             g.session.hid_lost_here.remove(&key);
         }
-        let _ = std::fs::remove_file(p);
+        crate::hidmark::remove_path(&p);
     }
 }
 

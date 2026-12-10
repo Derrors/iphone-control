@@ -10,9 +10,9 @@ pub mod lock;
 pub mod procgroup;
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use lock::{FileLock, open_lock_file};
@@ -81,7 +81,6 @@ impl Drop for ShortTempDir {
 /// `std::env::temp_dir()` resolves to a long `/var/folders/.../T/` path. Keep `tag` short (a few ASCII chars).
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn short_temp_dir(tag: &str) -> ShortTempDir {
-    use std::os::unix::fs::DirBuilderExt;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -178,6 +177,108 @@ pub fn create_tree(base: &Path, subdirs: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
+/// Ensures `dir` exists as a real, private (`0o700`) directory owned by the current effective UID.
+///
+/// - Missing directories: recursively creates missing parents via [`create_dir_all`], creates `dir` with mode
+///   `0o700`, and syncs its parent directory via [`sync_dir`].
+/// - Existing real directory owned by `geteuid()`: if group or other permissions are set (`mode & 0o077 != 0`, e.g.
+///   `0o775` left by an older version or permissive umask), opens the directory with `O_DIRECTORY | O_NOFOLLOW`,
+///   re-checks ownership on the open descriptor, tightens permissions via `fchmod` to `0o700`, syncs the parent
+///   directory, and logs an `info` message. Already-private directories (`mode & 0o077 == 0`, including read-only
+///   `0o500`) are accepted without loosening permissions or performing redundant parent syncs.
+/// - Symlinks (including paths with trailing `/` or `/.`), non-directories, or directories owned by another UID are
+///   refused without altering the target's permissions.
+pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    // SAFETY: `geteuid()` has no preconditions and never fails.
+    let euid = unsafe { libc::geteuid() };
+    ensure_private_dir_for_uid(dir, euid)
+}
+
+fn ensure_private_dir_for_uid(dir: &Path, expected_uid: u32) -> io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty private directory path"));
+    }
+    // Strip trailing `/` and `/.` so `lstat` (`symlink_metadata`) inspects the final entry itself rather than
+    // following a trailing symlink per POSIX path resolution rules.
+    let target: PathBuf = dir.components().collect();
+    let meta = match std::fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(p) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+                create_dir_all(p)?;
+            }
+            match std::fs::DirBuilder::new().mode(0o700).create(&target) {
+                Ok(()) => sync_dir(parent(&target))?,
+                // Another process created the entry concurrently; fall through to verify ownership/type/mode.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+            std::fs::symlink_metadata(&target)?
+        }
+        Err(e) => return Err(e),
+    };
+
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing symlink private directory: {}", target.display()),
+        ));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} is not a directory", target.display())));
+    }
+    if meta.uid() != expected_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "unsafe private directory {}: owned by uid {}, expected {}",
+                target.display(),
+                meta.uid(),
+                expected_uid
+            ),
+        ));
+    }
+    let mode = meta.mode() & 0o7777;
+    if mode & 0o077 != 0 {
+        tighten_dir_mode_no_follow(&target, expected_uid)?;
+        sync_dir(parent(&target))?;
+        tracing::info!("tightened private directory {} permissions from {:04o} to 0700", target.display(), mode);
+    }
+    Ok(())
+}
+
+fn tighten_dir_mode_no_follow(dir: &Path, expected_uid: u32) -> io::Result<()> {
+    let f = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(dir)?;
+    let meta = f.metadata()?;
+    if meta.uid() != expected_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "unsafe private directory {}: owned by uid {}, expected {}",
+                dir.display(),
+                meta.uid(),
+                expected_uid
+            ),
+        ));
+    }
+    f.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    let _ = f.sync_all();
+    Ok(())
+}
+
+/// Opens `path` read-only with `O_NOFOLLOW`, refusing symlinks rather than following them.
+pub fn open_read_no_follow(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)
+}
+
+/// Reads the entire contents of `path` without following a trailing symlink (`O_NOFOLLOW`).
+pub fn read_no_follow(path: &Path) -> io::Result<Vec<u8>> {
+    let mut f = open_read_no_follow(path)?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
 /// `name` in `dir` replaced whole by `data` with permissions `mode`, on disk (data and name) when it returns.
 ///
 /// The temporary file is created with `O_CREAT | O_EXCL` (`create_new`), set to exactly `mode` on its descriptor
@@ -195,15 +296,23 @@ pub fn write_atomic(dir: &Path, name: &str, data: &[u8], mode: u32) -> io::Resul
 ///
 /// Writes and fsyncs a unique temporary file first, then publishes it via `hard_link` (which atomically fails with
 /// `AlreadyExists` instead of clobbering an existing entry) and removes the temporary name before syncing `dir`.
-/// `hard_link` is required to close the TOCTOU race where another process creates `name` after the `try_exists`
+/// `hard_link` is required to close the TOCTOU race where another process creates `name` after the `symlink_metadata`
 /// pre-check and before publication — it must NOT be replaced with `rename`, which would silently overwrite that file.
 /// On filesystems that do not support hard links (`EPERM`/`EOPNOTSUPP`/`ENOSYS`/`EXDEV`), falls back to
 /// `OpenOptions::create_new(true)` followed by `write_all`, `sync_all`, and `sync_dir`.
 pub fn write_atomic_create_new(dir: &Path, name: &str, data: &[u8], mode: u32) -> io::Result<bool> {
     create_dir_all(dir)?;
+    write_atomic_create_new_in_existing(dir, name, data, mode)
+}
+
+/// Like [`write_atomic_create_new`], requiring `dir` to already exist (useful when callers create and verify the
+/// directory via [`ensure_private_dir`] before writing).
+pub fn write_atomic_create_new_in_existing(dir: &Path, name: &str, data: &[u8], mode: u32) -> io::Result<bool> {
     let dst = dir.join(name);
-    if dst.try_exists()? {
-        return Ok(false);
+    match std::fs::symlink_metadata(&dst) {
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -488,6 +597,163 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("AA.json")).unwrap(), b"first");
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
         assert_eq!(left.len(), 1, "no temporary file left behind");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Lightweight `tracing::Subscriber` counting `INFO`-level events without pulling `tracing-subscriber` into `ictl-fs`.
+    struct CountInfo(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl tracing::Subscriber for CountInfo {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::INFO
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::INFO {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn ensure_private_dir_creates_tightens_permissive_and_rejects_symlink_or_wrong_owner() {
+        use std::os::unix::fs::symlink;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let root = std::env::temp_dir().join(format!("ictl-private-dir-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Missing nested directory is created 0o700 and its parent is synced (no spurious info log).
+        let nested = root.join("sub/private");
+        let info_count = Arc::new(AtomicUsize::new(0));
+        take_synced_dirs();
+        tracing::subscriber::with_default(CountInfo(info_count.clone()), || {
+            ensure_private_dir(&nested).unwrap();
+        });
+        assert_eq!(std::fs::symlink_metadata(&nested).unwrap().mode() & 0o777, 0o700);
+        let synced = take_synced_dirs();
+        assert!(synced.contains(&root.join("sub")), "new private dir parent must be synced: {synced:?}");
+        assert_eq!(info_count.load(Ordering::SeqCst), 0, "creating a fresh 0o700 dir must not log tightening info");
+
+        // 2. Already-private 0o700 directory hot path: no redundant parent sync, no info log, mode preserved.
+        take_synced_dirs();
+        tracing::subscriber::with_default(CountInfo(info_count.clone()), || {
+            ensure_private_dir(&nested).unwrap();
+        });
+        assert!(take_synced_dirs().is_empty(), "already-0o700 dir must not redundantly fsync parent");
+        assert_eq!(info_count.load(Ordering::SeqCst), 0);
+
+        // 3. Existing owned directories with any group/other bits (0o775, 0o755, 0o750) are tightened to 0o700,
+        //    parent synced, and one info log emitted each (covering both 0o022 write bits and 0o055 read/exec bits).
+        for (idx, (name, wide_mode)) in
+            [("wide-775", 0o775), ("wide-755", 0o755), ("wide-750", 0o750)].into_iter().enumerate()
+        {
+            let wide = root.join(name);
+            std::fs::create_dir(&wide).unwrap();
+            std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(wide_mode)).unwrap();
+            assert_eq!(std::fs::symlink_metadata(&wide).unwrap().mode() & 0o777, wide_mode);
+
+            take_synced_dirs();
+            tracing::subscriber::with_default(CountInfo(info_count.clone()), || {
+                ensure_private_dir(&wide).unwrap();
+            });
+            assert_eq!(
+                std::fs::symlink_metadata(&wide).unwrap().mode() & 0o777,
+                0o700,
+                "{name} ({wide_mode:04o}) must be tightened to 0o700"
+            );
+            let synced = take_synced_dirs();
+            assert!(synced.contains(&root), "tightening {name} must sync parent: {synced:?}");
+            assert_eq!(
+                info_count.load(Ordering::SeqCst),
+                idx + 1,
+                "tightening {name} ({wide_mode:04o}) -> 0o700 must emit one info log"
+            );
+        }
+
+        // 4. Existing owned read-only 0o500 directory has no group/other bits: accepted as-is without loosening.
+        let ro = root.join("readonly-500");
+        std::fs::create_dir(&ro).unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o500)).unwrap();
+        ensure_private_dir(&ro).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&ro).unwrap().mode() & 0o777, 0o500);
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 5. Symlink to a real directory (including trailing `/` and `/.`) and dangling symlink are refused
+        //    without altering the target directory's permissions.
+        let target = root.join("real-target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let link = root.join("link-to-dir");
+        symlink(&target, &link).unwrap();
+        for variant in [link.clone(), PathBuf::from(format!("{}/", link.display())), link.join(".")] {
+            let err = ensure_private_dir(&variant).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "symlink {variant:?} must be refused");
+        }
+        assert_eq!(
+            std::fs::symlink_metadata(&target).unwrap().mode() & 0o777,
+            0o775,
+            "refusing symlink must never chmod its target"
+        );
+
+        let dangling = root.join("dangling-link");
+        symlink(root.join("does-not-exist"), &dangling).unwrap();
+        assert_eq!(ensure_private_dir(&dangling).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+
+        // 6. Wrong owner (injected expected_uid != actual uid) is refused without modifying permissive mode.
+        let other_owned = root.join("other-owner");
+        std::fs::create_dir(&other_owned).unwrap();
+        std::fs::set_permissions(&other_owned, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let wrong_uid = std::fs::symlink_metadata(&other_owned).unwrap().uid().wrapping_add(1);
+        let err = ensure_private_dir_for_uid(&other_owned, wrong_uid).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            std::fs::symlink_metadata(&other_owned).unwrap().mode() & 0o777,
+            0o775,
+            "wrong-owner directory must not be chmodded"
+        );
+
+        // 7. Regular file at path is refused with AlreadyExists.
+        let file = root.join("plain-file");
+        std::fs::write(&file, b"not a dir").unwrap();
+        assert_eq!(ensure_private_dir(&file).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn no_follow_read_and_create_new_in_existing_refuse_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("ictl-nofollow-{}", uuid::Uuid::new_v4()));
+        ensure_private_dir(&root).unwrap();
+
+        let real = root.join("real.txt");
+        std::fs::write(&real, b"secret").unwrap();
+        assert_eq!(read_no_follow(&real).unwrap(), b"secret");
+
+        let link = root.join("link.txt");
+        symlink(&real, &link).unwrap();
+        assert!(read_no_follow(&link).is_err(), "read_no_follow must refuse symlinks");
+        assert!(open_read_no_follow(&link).is_err(), "open_read_no_follow must refuse symlinks");
+
+        // Dangling symlink at destination must be treated as already present and never clobbered or followed.
+        let dangling_target = root.join("outside.txt");
+        let dangling = root.join("dangling.json");
+        symlink(&dangling_target, &dangling).unwrap();
+        assert!(
+            !write_atomic_create_new_in_existing(&root, "dangling.json", b"payload", 0o600).unwrap(),
+            "dangling symlink must not be clobbered or followed"
+        );
+        assert!(!dangling_target.exists(), "dangling symlink target must not be created");
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

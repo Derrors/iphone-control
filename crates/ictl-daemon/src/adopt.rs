@@ -108,7 +108,20 @@ fn record_path(dir: &Path, udid: &str) -> io::Result<PathBuf> {
 
 /// `udid`'s record; `None` when there is none. One that can't be read counts as none to attach to, but is said so
 pub fn read(dir: &Path, udid: &str) -> io::Result<Option<Record>> {
-    match std::fs::read(record_path(dir, udid)?) {
+    let target: PathBuf = dir.components().collect();
+    let p = record_path(&target, udid)?;
+    match std::fs::symlink_metadata(&target) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing symlink adopt directory: {}", target.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    match ictl_fs::read_no_follow(&p) {
         Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -118,14 +131,14 @@ pub fn read(dir: &Path, udid: &str) -> io::Result<Option<Record>> {
 /// Writes `udid`'s record whole, with the generation after the one on disk. Only with the device's lease held
 pub fn write(dir: &Path, udid: &str, mut r: Record) -> io::Result<Record> {
     let name = format!("{}.json", valid(udid)?);
-    crate::lease::ensure_dir(dir)?;
+    ictl_fs::ensure_private_dir(dir)?;
     // moves on from the one before, and never back below a time-based floor: a record removed and written anew
     // doesn't reuse a generation an earlier intent may name
     let floor = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
     let before = read(dir, udid).ok().flatten().map_or(0, |o| o.generation);
     r.generation = (before + 1).max(floor);
     let data = serde_json::to_vec_pretty(&r).map_err(io::Error::other)?;
-    ictl_fs::write_atomic(dir, &name, &data, 0o600)?;
+    ictl_fs::write_atomic_in_existing(dir, &name, &data, 0o600)?;
     Ok(r)
 }
 
@@ -136,17 +149,23 @@ pub fn write(dir: &Path, udid: &str, mut r: Record) -> io::Result<Record> {
 /// `udid` already existed and was left untouched.
 pub fn write_if_absent(dir: &Path, udid: &str, mut r: Record) -> io::Result<Option<Record>> {
     let name = format!("{}.json", valid(udid)?);
-    crate::lease::ensure_dir(dir)?;
+    ictl_fs::ensure_private_dir(dir)?;
     let floor = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
     r.generation = floor.max(1);
     let data = serde_json::to_vec_pretty(&r).map_err(io::Error::other)?;
-    if ictl_fs::write_atomic_create_new(dir, &name, &data, 0o600)? { Ok(Some(r)) } else { Ok(None) }
+    if ictl_fs::write_atomic_create_new_in_existing(dir, &name, &data, 0o600)? { Ok(Some(r)) } else { Ok(None) }
 }
 
 /// Removes `udid`'s record. Only with the device's lease held
 pub fn remove(dir: &Path, udid: &str) -> io::Result<()> {
-    match std::fs::remove_file(record_path(dir, udid)?) {
-        Ok(()) => std::fs::File::open(dir)?.sync_all(),
+    let name = format!("{}.json", valid(udid)?);
+    let target: PathBuf = dir.components().collect();
+    match std::fs::symlink_metadata(&target) {
+        Ok(m) if m.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing symlink adopt directory: {}", target.display()),
+        )),
+        Ok(_) => ictl_fs::remove(&target, &name),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
@@ -154,13 +173,18 @@ pub fn remove(dir: &Path, udid: &str) -> io::Result<()> {
 
 /// Every record in `dir`, by UDID (upper case); ones that can't be read are left out
 pub fn all(dir: &Path) -> Vec<(String, Record)> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let target: PathBuf = dir.components().collect();
+    if !std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_dir()) {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(&target) else { return Vec::new() };
     let mut out: Vec<(String, Record)> = entries
         .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
         .filter_map(|e| {
             let name = e.file_name().to_str()?.strip_suffix(".json")?.to_owned();
             valid(&name).ok().filter(|u| *u == name)?;
-            let r = serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()?;
+            let r = serde_json::from_slice(&ictl_fs::read_no_follow(&e.path()).ok()?).ok()?;
             Some((name, r))
         })
         .collect();
@@ -171,11 +195,11 @@ pub fn all(dir: &Path) -> Vec<(String, Record)> {
 /// Adds an intent to end `udid`'s process, for whoever holds the lease next
 pub fn add_intent(dir: &Path, udid: &str, i: &Intent) -> io::Result<()> {
     let u = valid(udid)?;
-    crate::lease::ensure_dir(dir)?;
+    ictl_fs::ensure_private_dir(dir)?;
     let id: String = i.owner_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(40).collect();
     let name = format!("{u}.intent-{id}-{}.json", uuid::Uuid::new_v4().simple());
     let data = serde_json::to_vec_pretty(i).map_err(io::Error::other)?;
-    ictl_fs::write_atomic(dir, &name, &data, 0o600)
+    ictl_fs::write_atomic_in_existing(dir, &name, &data, 0o600)
 }
 
 /// The intents for `udid` consumed against `record`: one that still matches it (its generation and process) means
@@ -185,8 +209,21 @@ pub fn add_intent(dir: &Path, udid: &str, i: &Intent) -> io::Result<()> {
 /// it is now. Only with the device's lease held
 pub fn consume_intents(dir: &Path, udid: &str, record: Option<Record>) -> io::Result<Option<Record>> {
     let Ok(u) = valid(udid) else { return Ok(record) };
+    let target: PathBuf = dir.components().collect();
+    match std::fs::symlink_metadata(&target) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing symlink adopt directory: {}", target.display()),
+            ));
+        }
+        Ok(m) if !m.file_type().is_dir() => return Ok(record),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(record),
+        Err(e) => return Err(e),
+    }
     let prefix = format!("{u}.intent-");
-    let entries = match std::fs::read_dir(dir) {
+    let entries = match std::fs::read_dir(&target) {
         Ok(e) => e,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(record),
         Err(e) => return Err(e),
@@ -199,7 +236,11 @@ pub fn consume_intents(dir: &Path, udid: &str, record: Option<Record>) -> io::Re
         if !name.starts_with(&prefix) || !name.ends_with(".json") {
             continue;
         }
-        let intent: Option<Intent> = std::fs::read(e.path()).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        if !e.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let intent: Option<Intent> =
+            ictl_fs::read_no_follow(&e.path()).ok().and_then(|b| serde_json::from_slice(&b).ok());
         if let (Some(i), Some(r)) = (intent, &record) {
             end |= i.generation == r.generation
                 && i.pid == r.pid
@@ -210,11 +251,17 @@ pub fn consume_intents(dir: &Path, udid: &str, record: Option<Record>) -> io::Re
         found.push(e.path());
     }
     let record = match record {
-        Some(r) if end && !r.cleanup_pending => Some(write(dir, udid, Record { cleanup_pending: true, ..r })?),
+        Some(r) if end && !r.cleanup_pending => Some(write(&target, udid, Record { cleanup_pending: true, ..r })?),
         r => r,
     };
+    let mut removed = false;
     for p in found {
-        let _ = std::fs::remove_file(p);
+        if std::fs::remove_file(p).is_ok() {
+            removed = true;
+        }
+    }
+    if removed {
+        let _ = ictl_fs::sync_dir(&target);
     }
     Ok(record)
 }
@@ -404,5 +451,93 @@ mod tests {
         assert!(!normal.legacy_pid_only);
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn adopt_tightens_permissive_dir_syncs_removals_and_rejects_symlinks() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let root = std::env::temp_dir().join(format!("ictl-adopt-sec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Owned 0o775 directory is tightened to 0o700 and parent synced on write.
+        let wide = root.join("wda-adopt");
+        std::fs::create_dir(&wide).unwrap();
+        std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o775)).unwrap();
+        ictl_fs::take_synced_dirs();
+        let saved = write(&wide, "AA", rec(10)).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&wide).unwrap().mode() & 0o777, 0o700);
+        let synced = ictl_fs::take_synced_dirs();
+        assert!(synced.contains(&root), "tightening must sync parent: {synced:?}");
+        assert!(synced.contains(&wide), "atomic write must sync adopt dir: {synced:?}");
+
+        // 2. remove() and consume_intents() sync the adopt directory via ictl-fs.
+        let intent = Intent {
+            owner_id: "default".into(),
+            generation: saved.generation,
+            pid: saved.pid,
+            bundle: saved.bundle.clone(),
+            record_owner: saved.owner_id.clone(),
+            started: saved.started.clone(),
+        };
+        add_intent(&wide, "AA", &intent).unwrap();
+        ictl_fs::take_synced_dirs();
+        let after = consume_intents(&wide, "AA", Some(saved)).unwrap().unwrap();
+        assert!(after.cleanup_pending);
+        let synced = ictl_fs::take_synced_dirs();
+        assert_eq!(
+            synced.iter().filter(|d| **d == wide).count(),
+            2,
+            "consume_intents must sync adopt dir both after marking cleanup_pending and after removing intents: {synced:?}"
+        );
+
+        // Removing an intent without rewriting the record must still sync the adopt directory.
+        add_intent(&wide, "AA", &intent).unwrap();
+        ictl_fs::take_synced_dirs();
+        assert_eq!(consume_intents(&wide, "AA", None).unwrap(), None);
+        let synced = ictl_fs::take_synced_dirs();
+        assert!(synced.contains(&wide), "consume_intents must sync adopt dir after deleting intent: {synced:?}");
+        // Follow-up with no intents left performs no redundant sync.
+        assert_eq!(consume_intents(&wide, "AA", None).unwrap(), None);
+        assert!(ictl_fs::take_synced_dirs().is_empty());
+
+        ictl_fs::take_synced_dirs();
+        remove(&wide, "AA").unwrap();
+        assert!(ictl_fs::take_synced_dirs().contains(&wide), "remove must sync adopt dir");
+
+        // 3. Symlink directory is refused on all operations; all() returns empty.
+        let link_dir = root.join("adopt-link");
+        symlink(&wide, &link_dir).unwrap();
+        assert_eq!(write(&link_dir, "BB", rec(20)).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(write_if_absent(&link_dir, "BB", rec(20)).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(add_intent(&link_dir, "BB", &intent).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(read(&link_dir, "BB").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(remove(&link_dir, "BB").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(consume_intents(&link_dir, "BB", None).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(all(&link_dir).is_empty());
+
+        // 4. Symlink record and symlink intent inside a valid directory are not followed.
+        let outside = root.join("outside.json");
+        let rec_cc = write(&wide, "CC", rec(30)).unwrap();
+        std::fs::copy(wide.join("CC.json"), &outside).unwrap();
+        symlink(&outside, wide.join("DD.json")).unwrap();
+        assert!(read(&wide, "DD").is_err(), "read() must not follow symlink record");
+        assert_eq!(all(&wide), vec![("CC".into(), rec_cc.clone())], "all() must ignore symlink record");
+
+        let outside_intent = root.join("outside-intent.json");
+        let cc_intent = Intent {
+            owner_id: "default".into(),
+            generation: rec_cc.generation,
+            pid: rec_cc.pid,
+            bundle: rec_cc.bundle.clone(),
+            record_owner: rec_cc.owner_id.clone(),
+            started: rec_cc.started.clone(),
+        };
+        std::fs::write(&outside_intent, serde_json::to_vec(&cc_intent).unwrap()).unwrap();
+        symlink(&outside_intent, wide.join("CC.intent-evil-1.json")).unwrap();
+        let unchanged = consume_intents(&wide, "CC", Some(rec_cc.clone())).unwrap().unwrap();
+        assert!(!unchanged.cleanup_pending, "symlink intent must not be followed");
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

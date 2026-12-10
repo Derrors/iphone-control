@@ -484,7 +484,22 @@ mod tests {
         ictl_fs::take_synced_dirs();
         let after = consume_intents(&wide, "AA", Some(saved)).unwrap().unwrap();
         assert!(after.cleanup_pending);
-        assert!(ictl_fs::take_synced_dirs().contains(&wide), "consume_intents must sync adopt dir");
+        let synced = ictl_fs::take_synced_dirs();
+        assert_eq!(
+            synced.iter().filter(|d| **d == wide).count(),
+            2,
+            "consume_intents must sync adopt dir both after marking cleanup_pending and after removing intents: {synced:?}"
+        );
+
+        // Removing an intent without rewriting the record must still sync the adopt directory.
+        add_intent(&wide, "AA", &intent).unwrap();
+        ictl_fs::take_synced_dirs();
+        assert_eq!(consume_intents(&wide, "AA", None).unwrap(), None);
+        let synced = ictl_fs::take_synced_dirs();
+        assert!(synced.contains(&wide), "consume_intents must sync adopt dir after deleting intent: {synced:?}");
+        // Follow-up with no intents left performs no redundant sync.
+        assert_eq!(consume_intents(&wide, "AA", None).unwrap(), None);
+        assert!(ictl_fs::take_synced_dirs().is_empty());
 
         ictl_fs::take_synced_dirs();
         remove(&wide, "AA").unwrap();

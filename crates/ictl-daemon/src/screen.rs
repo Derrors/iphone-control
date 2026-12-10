@@ -330,19 +330,20 @@ impl<R: AsyncRead + Unpin> FeedHandle<R> for DaemonFeed {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_screen_stream<R, W, S>(
+async fn run_screen_stream<R, W, S, Rot>(
     mut reader: R,
     mut w: W,
     mut source: S,
-    mut frames: tokio::sync::broadcast::Receiver<ictl_device::ScreenFrame>,
+    frames: Option<tokio::sync::broadcast::Receiver<ictl_device::ScreenFrame>>,
     viewer: Viewer,
     pass: crate::admission::Pass,
-    mut rotations: tokio::sync::watch::Receiver<Option<u32>>,
+    watch_rotation: Rot,
     write_timeout: Duration,
 ) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
     S: FeedHandle<R>,
+    Rot: FnOnce() -> tokio::sync::watch::Receiver<Option<u32>>,
 {
     let _viewer = viewer;
     let revoked = pass.revoked();
@@ -352,7 +353,13 @@ async fn run_screen_stream<R, W, S>(
     if !write_with_progress(&mut w, line.as_bytes(), write_timeout, revoked.as_mut()).await {
         return;
     }
+    // stopped already (the HID session closed meanwhile): close with clean EOF after the "streaming" handshake line
+    // so `ictl_protocol::read_stream_reply` succeeds and the viewer treats it as an ended stream and reconnects.
+    let Some(mut frames) = frames else {
+        return;
+    };
     source.request_keyframe();
+    let mut rotations = watch_rotation();
     // media streams that closed one after the other without a frame in between
     let mut reopened = 0;
     // nothing decodes before a keyframe (and the config message it brings)
@@ -469,11 +476,11 @@ impl Daemon {
                 return;
             }
         };
-        // stopped already (the HID session closed meanwhile): the viewer reconnects
-        let Some(frames) = feed.subscribe() else { return };
-        let rotations = self.watch_rotation();
+        // Always pass `feed.subscribe()` into `run_screen_stream` so the `"streaming"` handshake line is written before
+        // returning EOF when the feed already closed; closing with zero bytes would fail `read_stream_reply` JSON parsing.
+        let frames = feed.subscribe();
         let source = DaemonFeed { daemon: self.clone(), feed, expect_udid, low_bandwidth };
-        run_screen_stream(reader, w, source, frames, viewer, pass, rotations, write_timeout).await;
+        run_screen_stream(reader, w, source, frames, viewer, pass, || self.watch_rotation(), write_timeout).await;
     }
 
     /// Subscribes to shared interface rotation updates and ensures the single rotation sampler is running.
@@ -1230,10 +1237,10 @@ mod tests {
                     server_r,
                     server_w,
                     DummyFeed,
-                    frame_rx,
+                    Some(frame_rx),
                     viewer,
                     pass,
-                    rot_rx,
+                    move || rot_rx,
                     Duration::from_millis(40),
                 ));
 
@@ -1299,10 +1306,10 @@ mod tests {
                     server_r,
                     server_w,
                     DummyFeed,
-                    frame_rx,
+                    Some(frame_rx),
                     viewer,
                     pass,
-                    rot_rx,
+                    move || rot_rx,
                     write_timeout,
                 ));
 
@@ -1413,10 +1420,10 @@ mod tests {
                     server_r,
                     server_w,
                     DummyFeed,
-                    frame_rx,
+                    Some(frame_rx),
                     viewer,
                     pass,
-                    rot_rx,
+                    move || rot_rx,
                     Duration::from_secs(10),
                 ));
 
@@ -1429,6 +1436,74 @@ mod tests {
                     .await
                     .expect("revoking streams must interrupt blocked write immediately without waiting for timeout")
                     .unwrap();
+
+                crate::core::tests::cleanup_test_daemon(&d, dir);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn screen_stream_closed_feed_writes_streaming_line_then_eof() {
+        use tokio::io::AsyncBufReadExt;
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (d, dir) = test_daemon("screen-closed-feed");
+                {
+                    let mut g = d.inner.lock().await;
+                    g.session.screen_viewers = 1;
+                }
+                let pass = d.gate.admit(None).unwrap();
+                let viewer = Viewer(d.clone(), false);
+                let (server_io, peer_io) = tokio::io::duplex(256);
+                let (server_r, server_w) = tokio::io::split(server_io);
+
+                let task = tokio::task::spawn_local(run_screen_stream(
+                    server_r,
+                    server_w,
+                    DummyFeed,
+                    None,
+                    viewer,
+                    pass,
+                    || -> tokio::sync::watch::Receiver<Option<u32>> {
+                        panic!("must not start rotation watcher when feed is already closed")
+                    },
+                    Duration::from_secs(1),
+                ));
+
+                let mut peer = tokio::io::BufReader::new(peer_io);
+                let mut first = String::new();
+                let n = tokio::time::timeout(Duration::from_secs(1), peer.read_line(&mut first))
+                    .await
+                    .expect("handshake line timed out")
+                    .unwrap();
+                assert!(n > 0, "closed feed must still write the streaming handshake line before EOF");
+                let reply: Response =
+                    serde_json::from_str(&first).expect("handshake line must parse as a protocol Response");
+                assert!(
+                    matches!(reply, Response::Text { ref text, .. } if text == "streaming"),
+                    "expected streaming text reply, got {reply:?}"
+                );
+
+                let mut rest = Vec::new();
+                tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut rest))
+                    .await
+                    .expect("clean EOF timed out")
+                    .unwrap();
+                assert!(rest.is_empty(), "expected immediate EOF after streaming line, got {} bytes", rest.len());
+
+                tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    loop {
+                        if d.inner.lock().await.session.screen_viewers == 0 {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("Viewer::drop must release screen_viewers");
+                assert_eq!(d.gate.in_progress(), 0, "admission pass must be released");
 
                 crate::core::tests::cleanup_test_daemon(&d, dir);
             })

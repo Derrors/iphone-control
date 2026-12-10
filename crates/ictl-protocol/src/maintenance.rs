@@ -13,9 +13,24 @@ pub fn host_dir() -> io::Result<PathBuf> {
     crate::PathEnv::process().host_dir()
 }
 
+/// Resolves `dir` for [`lock`]: if the final component itself is a symlink (e.g. a user moving
+/// `$HOME/.local/share/iphone-control` onto another volume), follow it via [`std::fs::canonicalize`] so ownership
+/// verification and permission tightening in [`ictl_fs::ensure_private_dir`] apply to the real directory. A dangling
+/// symlink still fails (`NotFound`), while a missing path is returned as-is for creation.
+fn resolve_lock_dir(dir: &Path) -> io::Result<PathBuf> {
+    let target: PathBuf = dir.components().collect();
+    match std::fs::symlink_metadata(&target) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(&target),
+        Ok(_) => Ok(target),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(target),
+        Err(e) => Err(e),
+    }
+}
+
 fn lock(dir: &Path, operation: libc::c_int) -> io::Result<ictl_fs::FileLock> {
-    ictl_fs::ensure_private_dir(dir)?;
-    let path = dir.join("maintenance.lock");
+    let resolved = resolve_lock_dir(dir)?;
+    ictl_fs::ensure_private_dir(&resolved)?;
+    let path = resolved.join("maintenance.lock");
     // Separate open file descriptions, including within the same process, conflict.
     let res = if operation == libc::LOCK_EX {
         ictl_fs::FileLock::try_lock_exclusive(&path)
@@ -194,11 +209,12 @@ mod tests {
     }
 
     #[test]
-    fn maintenance_lock_tightens_permissive_dir_and_rejects_symlinks() {
+    fn maintenance_lock_tightens_permissive_dir_and_handles_symlinks() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
         let root = std::env::temp_dir().join(format!("ictl-maint-sec-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
+        let canon_root = std::fs::canonicalize(&root).unwrap();
 
         // 1. Owned directory with 0o775 permissions is tightened to 0o700, parent synced, and lock succeeds.
         let wide = root.join("wide");
@@ -210,24 +226,59 @@ mod tests {
         assert_eq!(std::fs::symlink_metadata(&wide).unwrap().mode() & 0o777, 0o700);
         assert!(ictl_fs::take_synced_dirs().contains(&root));
 
-        // 2. Symlink maintenance directory (pointing to a real dir or dangling) is refused with PermissionDenied.
-        let real = root.join("real");
-        std::fs::create_dir(&real).unwrap();
-        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let link = root.join("link");
-        symlink(&real, &link).unwrap();
-        assert_eq!(shared_in(&link).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(lock(&link, libc::LOCK_EX).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        // 2a. Symlink maintenance directory pointing to an owned 0o700 directory succeeds and places the lock file
+        //     inside the real target directory (supporting relocated `$HOME/.local/share/iphone-control`).
+        let target_700 = root.join("real-700");
+        std::fs::create_dir(&target_700).unwrap();
+        std::fs::set_permissions(&target_700, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link_700 = root.join("link-700");
+        symlink(&target_700, &link_700).unwrap();
+        let lease = shared_in(&link_700).unwrap();
+        assert!(target_700.join("maintenance.lock").is_file(), "lock file must land in the symlink target directory");
+        assert_eq!(
+            lock(&target_700, libc::LOCK_EX).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "lock via symlink must contend with direct lock on target directory"
+        );
+        drop(lease);
+        // Trailing slash variant resolves to the same target and acquires exclusive lock cleanly.
+        let slash_link = PathBuf::from(format!("{}/", link_700.display()));
+        let excl = lock(&slash_link, libc::LOCK_EX).unwrap();
+        assert_eq!(shared_in(&target_700).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(excl);
 
+        // 2b. Symlink maintenance directory pointing to an owned 0o775 directory tightens the real target to 0o700
+        //     and syncs its parent before taking the lock.
+        let target_775 = root.join("real-775");
+        std::fs::create_dir(&target_775).unwrap();
+        std::fs::set_permissions(&target_775, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let link_775 = root.join("link-775");
+        symlink(&target_775, &link_775).unwrap();
+        ictl_fs::take_synced_dirs();
+        let lease = shared_in(&link_775).unwrap();
+        drop(lease);
+        assert_eq!(
+            std::fs::symlink_metadata(&target_775).unwrap().mode() & 0o777,
+            0o700,
+            "symlink target directory must be tightened to 0o700"
+        );
+        assert!(std::fs::symlink_metadata(&link_775).unwrap().file_type().is_symlink());
+        assert!(target_775.join("maintenance.lock").is_file());
+        assert!(ictl_fs::take_synced_dirs().contains(&canon_root));
+
+        // 2c. Dangling symlink maintenance directory still fails with NotFound.
         let dangling = root.join("dangling");
         symlink(root.join("missing"), &dangling).unwrap();
-        assert_eq!(shared_in(&dangling).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(shared_in(&dangling).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(lock(&dangling, libc::LOCK_EX).unwrap_err().kind(), io::ErrorKind::NotFound);
 
-        // 3. Symlink `maintenance.pending` inside a valid directory is refused rather than followed.
+        // 3. Symlink `maintenance.pending` inside a valid (or symlinked) directory is still refused.
         let fake_journal = root.join("outside-journal");
         std::fs::write(&fake_journal, b"/tmp/some-journal").unwrap();
         symlink(&fake_journal, wide.join("maintenance.pending")).unwrap();
         assert!(shared_in(&wide).is_err(), "symlink maintenance.pending must be refused");
+        symlink(&fake_journal, target_700.join("maintenance.pending")).unwrap();
+        assert!(shared_in(&link_700).is_err(), "symlink maintenance.pending inside symlinked host dir must be refused");
 
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -650,20 +650,33 @@ mod tests {
         assert!(take_synced_dirs().is_empty(), "already-0o700 dir must not redundantly fsync parent");
         assert_eq!(info_count.load(Ordering::SeqCst), 0);
 
-        // 3. Existing owned directory with permissive 0o775 mode: tightened to 0o700, parent synced, info logged.
-        let wide = root.join("wide-775");
-        std::fs::create_dir(&wide).unwrap();
-        std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o775)).unwrap();
-        assert_eq!(std::fs::symlink_metadata(&wide).unwrap().mode() & 0o777, 0o775);
+        // 3. Existing owned directories with any group/other bits (0o775, 0o755, 0o750) are tightened to 0o700,
+        //    parent synced, and one info log emitted each (covering both 0o022 write bits and 0o055 read/exec bits).
+        for (idx, (name, wide_mode)) in
+            [("wide-775", 0o775), ("wide-755", 0o755), ("wide-750", 0o750)].into_iter().enumerate()
+        {
+            let wide = root.join(name);
+            std::fs::create_dir(&wide).unwrap();
+            std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(wide_mode)).unwrap();
+            assert_eq!(std::fs::symlink_metadata(&wide).unwrap().mode() & 0o777, wide_mode);
 
-        take_synced_dirs();
-        tracing::subscriber::with_default(CountInfo(info_count.clone()), || {
-            ensure_private_dir(&wide).unwrap();
-        });
-        assert_eq!(std::fs::symlink_metadata(&wide).unwrap().mode() & 0o777, 0o700);
-        let synced = take_synced_dirs();
-        assert!(synced.contains(&root), "tightening permissive dir must sync parent: {synced:?}");
-        assert_eq!(info_count.load(Ordering::SeqCst), 1, "tightening 0o775 -> 0o700 must emit one info log");
+            take_synced_dirs();
+            tracing::subscriber::with_default(CountInfo(info_count.clone()), || {
+                ensure_private_dir(&wide).unwrap();
+            });
+            assert_eq!(
+                std::fs::symlink_metadata(&wide).unwrap().mode() & 0o777,
+                0o700,
+                "{name} ({wide_mode:04o}) must be tightened to 0o700"
+            );
+            let synced = take_synced_dirs();
+            assert!(synced.contains(&root), "tightening {name} must sync parent: {synced:?}");
+            assert_eq!(
+                info_count.load(Ordering::SeqCst),
+                idx + 1,
+                "tightening {name} ({wide_mode:04o}) -> 0o700 must emit one info log"
+            );
+        }
 
         // 4. Existing owned read-only 0o500 directory has no group/other bits: accepted as-is without loosening.
         let ro = root.join("readonly-500");

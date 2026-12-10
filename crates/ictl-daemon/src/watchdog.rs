@@ -329,6 +329,8 @@ pub(crate) fn spawn(heartbeat: Heartbeat, log: EventLog, run_state: Arc<RunState
             }
         }
     };
+    // Shutdown policy: intentionally detached OS thread. The watchdog exists specifically to detect a wedged
+    // Tokio event loop, so it must never be owned or cancelled by the event loop or `BackgroundTasks`.
     if let Err(e) = std::thread::Builder::new().name("watchdog".into()).spawn(watch) {
         tracing::warn!("{}", ictl_l10n::log_trf!("启动卡死检测失败：{e}", "Starting the watchdog failed: {e}"));
     }

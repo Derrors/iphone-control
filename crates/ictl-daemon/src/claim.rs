@@ -125,7 +125,7 @@ impl Claimer {
         });
     }
 
-    fn start_with<F, Fut>(
+    pub(crate) fn start_with<F, Fut>(
         self: &Arc<Self>,
         udid: String,
         wait: Duration,
@@ -214,7 +214,7 @@ impl Claimer {
     }
 
     #[cfg(test)]
-    fn has_task(&self) -> bool {
+    pub(crate) fn has_task(&self) -> bool {
         self.lock().task.is_some()
     }
 }

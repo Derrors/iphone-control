@@ -232,7 +232,9 @@ impl Daemon {
             g.upkeep.next_resign =
                 now.checked_add(self.cfg.resign_check).unwrap_or_else(|| now + Duration::from_secs(365 * 86400));
             let d = self.clone();
-            tokio::task::spawn_local(async move {
+            // Outer wrapper is aborted on shutdown; once `resign_now` enters its `spawn_blocking` thread,
+            // that thread stays intentionally detached with `(maintenance, pass, resign_guard)`.
+            self.bg.spawn_local_abort(async move {
                 if let Err(e) = d.resign_now(false, None, None).await {
                     let mut g = d.inner.lock().await;
                     d.notify(&mut g, Event::ResignFailed(e.to_string()));
@@ -513,8 +515,8 @@ impl Daemon {
             "Just connected and not reachable yet ({e}), trying again in {} s",
             wait.as_secs()
         ));
-        // the next round may be 10 s away
-        tokio::spawn(then_wake(self.wake.clone(), tokio::time::sleep(wait)));
+        // the next round may be 10 s away; managed in `bg` so shutdown aborts pending wake timers cleanly
+        self.bg.spawn_abort(then_wake(self.wake.clone(), tokio::time::sleep(wait)));
         true
     }
 

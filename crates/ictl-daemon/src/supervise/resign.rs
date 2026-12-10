@@ -25,7 +25,7 @@ pub(crate) const CERT_HEAL_RETRY_AFTER_UNKNOWN: Duration = Duration::from_secs(3
 pub(crate) struct ResignGuard(Arc<std::sync::atomic::AtomicBool>);
 
 impl ResignGuard {
-    fn acquire(flag: &Arc<std::sync::atomic::AtomicBool>) -> Option<Self> {
+    pub(crate) fn acquire(flag: &Arc<std::sync::atomic::AtomicBool>) -> Option<Self> {
         flag.compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
             .ok()
             .map(|_| Self(flag.clone()))
@@ -68,7 +68,9 @@ impl Daemon {
             return;
         }
         let guard = CertHealGuard { daemon: self.clone(), key };
-        tokio::task::spawn_local(self.clone().heal_certificate(udid, g.dev.foreign_wda, guard));
+        // Managed in `bg` so shutdown aborts the outer check/wrapper cleanly (dropping `guard` outside the lock if
+        // already cancelled); any inner `spawn_blocking` thread stays intentionally detached.
+        self.bg.spawn_local_abort(self.clone().heal_certificate(udid, g.dev.foreign_wda, guard));
     }
 
     async fn heal_certificate(self: Arc<Self>, udid: String, foreign: Option<bool>, _guard: CertHealGuard) {
@@ -155,6 +157,8 @@ impl Daemon {
         }
         let account = self.account();
         // plume_core 的 future 不是 Send，放到阻塞线程里 block_on（同重签）；也不持锁
+        // Shutdown policy: intentionally detached blocking thread (bounded by `SESSION_CHECK_TIMEOUT`; outer
+        // `heal_certificate` wrapper aborts on shutdown without waiting on Apple API I/O).
         let r = tokio::task::spawn_blocking(move || {
             tokio::runtime::Handle::current().block_on(async move {
                 tokio::time::timeout(SESSION_CHECK_TIMEOUT, async {
@@ -195,6 +199,7 @@ impl Daemon {
         let account = self.account();
         // plume_core 的 future 不是 Send，放到阻塞线程里 block_on（同重签）；也不持锁
         // 会话好的话顺便查本机的签名证书还在不在团队里（同一次登录）
+        // Shutdown policy: intentionally detached blocking thread (keeps the leader `FileLock` until finished).
         let r = tokio::task::spawn_blocking(move || {
             let held = lead;
             let outcome = tokio::runtime::Handle::current().block_on(async move {
@@ -462,9 +467,10 @@ impl Daemon {
         }
         // plume_core 的签名 future 不是 Send（持有 &mut dyn FnMut 和非 Send 的私钥），放到阻塞线程里 block_on；
         // 错误用 Text 保留双语：日志和落盘按守护进程自己的语言，返回给调用方再按请求语言，不会互相串味
-        // the maintenance lease, the pass (with the device's lease it holds), and the RAII resign guard go into the
-        // blocking thread and come back with its result: should this future be dropped (the caller gone, the daemon
-        // stopping) or the thread panic, they are released only once the thread is done with the device, and never stuck
+        // Shutdown policy: intentionally detached blocking thread. The maintenance lease, the pass (with the device's
+        // lease it holds), and the RAII resign guard move into the blocking thread and come back with its result:
+        // should this future be dropped (the caller gone, the daemon stopping) or the thread panic, they are released
+        // only once the thread is done with the device (paired with `std::mem::forget(lease)` in `Daemon::shutdown`).
         let joined = tokio::task::spawn_blocking(move || {
             let held = (maintenance, pass, resign_guard);
             let r = tokio::runtime::Handle::current()

@@ -127,6 +127,7 @@
   - 从 `Daemon` 34 个扁平字段抽出 `Claimer`（单锁统一管理 `claimed`/`claim_for` + 可 abort 的 `JoinHandle`，彻底消灭 `claiming: AtomicBool` 竞态）、`Registry`（用类型方法显式区分 `fresh_scan()` 与 `cached_scan()`，将“何时必须实时扫盘”的注释不变量写进类型系统）、`RotationWatcher`（收拢 `rotation`/`rotation_sampling`/`rotation_wake`）。
 - **PR-3C：逐个 `spawn` 定性并接入 `CancellationToken` + `JoinSet`**
   - 列出 `ictl-daemon` 中全部 `spawn_local`/`tokio::spawn` 清单并逐一标注退出策略：（1）退出时 `abort`、（2）有界等待、（3）有意分离（写明注释；**特别注意阻塞重签线程继续跑与 `forget(lease)` 的语义不可被 `JoinSet` 改变**）。
+  - **单独待办（不混入 PR-3C）**：当同时打开一个弱网（`low_bandwidth`）与一个普通控制台页面，随后同步/批量断开（例如浏览器关窗口或停机撤销流未取消前）且弱网页面比普通页面早 1 ms 触发 `Viewer::drop` 时，`low_bandwidth_viewers` 归零而 `screen_viewers` 暂仍 > 0，会误触发一次 `close_hid` 并打印「控制台上没有弱网模式的页面了：屏幕媒体流按原码率重新开始」。单独评估是否做防抖或按页面退出模式处理。
 - **PR-3D：收紧有耦合不变量的 `Inner` 字段与锁序守卫**
   - 仅针对必须同步联动的字段（`conn.device`、`conn.lease`、`gate.generation`、`revoke`）封装为显式状态转移方法（对应 `attach`/`took`/`let_go`/`offline`），不为 35k 行全量铺设无意义 getter/setter；
   - 新增 `select_latch -> inner` 组合锁入口，限制 `select_latch` 只能通过组合入口获取。

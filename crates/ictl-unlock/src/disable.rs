@@ -568,4 +568,64 @@ mod tests {
         assert!(shadow < record, "the shadow before the record");
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    const FIXTURE_A: &str = "00008130-00000000000000AA";
+    const FIXTURE_B: &str = "00008020-00000000000000BB";
+    const FIXTURE_V0_3_2: &str = include_str!("../testdata/unlock_disabled_v0_3_2.txt");
+    const FIXTURE_V2_DEVICE: &str = include_str!("../testdata/unlock_disabled_shadow_v2_device.txt");
+    const FIXTURE_V2_LEGACY: &str = include_str!("../testdata/unlock_disabled_shadow_v2_legacy.txt");
+
+    /// Commit 1 baseline: proves untouched pre-D26 `main` reads and migrates all three captured
+    /// historical `UNLOCK-DISABLED` fixtures (`v0.3.2` global flag, `v0.3.8` device shadow, and
+    /// `v0.3.8` legacy shadow).
+    #[test]
+    fn legacy_unlock_disabled_fixtures_match_pre_d26_main_behavior() {
+        // 1. v0.3.2 single global flag (no `ictl-shadow v2` header) -> LEGACY
+        let (s, root) = store();
+        std::fs::write(&s.shadow, FIXTURE_V0_3_2).unwrap();
+        assert!(!s.settled(), "unmigrated v0.3.2 flag must be unsettled");
+        assert!(s.device(FIXTURE_A).is_disabled() && s.device(FIXTURE_B).is_disabled());
+        assert_eq!(s.migrate().unwrap(), Migration::Legacy);
+        assert!(s.legacy() && s.settled());
+        assert!(s.device(FIXTURE_A).is_disabled() && s.device(FIXTURE_B).is_disabled());
+        assert_eq!(s.migrate().unwrap(), Migration::None);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // 2a. v0.3.8 device shadow without any record -> Orphan(Some(FIXTURE_A))
+        let (s, root) = store();
+        std::fs::write(&s.shadow, FIXTURE_V2_DEVICE).unwrap();
+        assert!(!s.settled(), "orphaned v2 device shadow must be unsettled");
+        assert!(s.device(FIXTURE_A).is_disabled() && s.device(FIXTURE_B).is_disabled());
+        assert_eq!(s.migrate().unwrap(), Migration::Orphan(Some(file_name(FIXTURE_A))));
+        assert!(s.settled() && s.device(FIXTURE_A).is_disabled() && !s.device(FIXTURE_B).is_disabled());
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // 2b. v0.3.8 device shadow with device A already recorded -> settled & Migration::None
+        let (s, root) = store();
+        s.device(FIXTURE_A).disable("already recorded").unwrap();
+        std::fs::write(&s.shadow, FIXTURE_V2_DEVICE).unwrap();
+        assert!(s.settled());
+        assert_eq!(s.migrate().unwrap(), Migration::None);
+        assert!(s.device(FIXTURE_A).is_disabled() && !s.device(FIXTURE_B).is_disabled());
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // 3a. v0.3.8 no-device shadow without LEGACY or records -> Orphan(None)
+        let (s, root) = store();
+        std::fs::write(&s.shadow, FIXTURE_V2_LEGACY).unwrap();
+        assert!(!s.settled(), "orphaned v2 legacy shadow must be unsettled");
+        assert!(s.device(FIXTURE_A).is_disabled() && s.device(FIXTURE_B).is_disabled());
+        assert_eq!(s.migrate().unwrap(), Migration::Orphan(None));
+        assert!(s.settled() && s.legacy());
+        assert!(s.device(FIXTURE_A).is_disabled() && s.device(FIXTURE_B).is_disabled());
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // 3b. v0.3.8 no-device shadow with LEGACY present -> settled & Migration::None
+        let (s, root) = store();
+        write(&s.dir, LEGACY, "1700000000 existing legacy\n").unwrap();
+        std::fs::write(&s.shadow, FIXTURE_V2_LEGACY).unwrap();
+        assert!(s.settled());
+        assert_eq!(s.migrate().unwrap(), Migration::None);
+        assert!(s.legacy() && s.device(FIXTURE_A).is_disabled() && s.device(FIXTURE_B).is_disabled());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

@@ -1227,6 +1227,16 @@ impl Process {
     }
 }
 
+/// Logs `reason` and skips a real-ffmpeg integration test by default, or panics when `ICTL_REQUIRE_FFMPEG=1`
+/// (set in Linux CI so real-ffmpeg tests cannot silently skip).
+#[cfg(test)]
+pub(crate) fn skip_or_fail_ffmpeg(reason: impl std::fmt::Display) {
+    if std::env::var_os("ICTL_REQUIRE_FFMPEG").is_some_and(|v| v == "1") {
+        panic!("ICTL_REQUIRE_FFMPEG=1: {reason}");
+    }
+    eprintln!("{reason}, skipped");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1352,13 +1362,13 @@ mod tests {
     #[tokio::test]
     async fn encodes_with_the_local_ffmpeg() {
         if version_line(Path::new("ffmpeg")).await.is_none() && !cfg!(target_os = "macos") {
-            eprintln!("no ffmpeg here, skipped");
+            skip_or_fail_ffmpeg("no ffmpeg here");
             return;
         }
         let e = match Encoders::detect().await {
             Ok(e) => e,
             Err(m) => {
-                eprintln!("no H.264 encoder here ({m}), skipped");
+                skip_or_fail_ffmpeg(format!("no H.264 encoder here ({m})"));
                 return;
             }
         };

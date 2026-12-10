@@ -1698,8 +1698,7 @@ mod tests {
         aus
     }
 
-    #[tokio::test]
-    async fn hevc_transcoder_flushes_last_frame_without_closing_stdin() {
+    async fn probe_ffmpeg_hevc_fixture(size: &str, frames: usize) -> Option<(bool, Vec<Vec<u8>>)> {
         let ffmpeg = Path::new("ffmpeg");
         let Ok(ver_out) = tokio::process::Command::new(ffmpeg)
             .arg("-version")
@@ -1708,17 +1707,18 @@ mod tests {
             .output()
             .await
         else {
-            eprintln!("no ffmpeg here, skipped");
-            return;
+            super::super::ffmpeg::skip_or_fail_ffmpeg("no ffmpeg here");
+            return None;
         };
         if !ver_out.status.success() {
-            eprintln!("ffmpeg unavailable, skipped");
-            return;
+            super::super::ffmpeg::skip_or_fail_ffmpeg("ffmpeg unavailable");
+            return None;
         }
         let version_line = String::from_utf8_lossy(&ver_out.stdout).lines().next().unwrap_or_default().to_owned();
         let old = super::super::ffmpeg::is_old(&version_line);
 
-        // Synthesize 3 Annex-B HEVC frames with AUD disabled (`aud=0`) to mirror the phone's raw stream.
+        let frames_s = frames.to_string();
+        let input = format!("testsrc=size={size}:rate=30");
         let hevc_out = tokio::process::Command::new(ffmpeg)
             .args([
                 "-hide_banner",
@@ -1727,9 +1727,9 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc=size=64x64:rate=30",
+                &input,
                 "-frames:v",
-                "3",
+                &frames_s,
                 "-c:v",
                 "libx265",
                 "-x265-params",
@@ -1742,18 +1742,28 @@ mod tests {
             .output()
             .await;
         let Ok(hevc_out) = hevc_out else {
-            eprintln!("failed to run ffmpeg for HEVC fixture, skipped");
-            return;
+            super::super::ffmpeg::skip_or_fail_ffmpeg("failed to run ffmpeg for HEVC fixture");
+            return None;
         };
         if !hevc_out.status.success() || hevc_out.stdout.is_empty() {
-            eprintln!("ffmpeg libx265 unavailable, skipped");
-            return;
+            super::super::ffmpeg::skip_or_fail_ffmpeg("ffmpeg libx265 unavailable");
+            return None;
         }
         let aus = split_hevc_access_units(&hevc_out.stdout);
-        if aus.len() != 3 {
-            eprintln!("unexpected HEVC access unit count ({}), skipped", aus.len());
-            return;
+        if aus.len() != frames {
+            super::super::ffmpeg::skip_or_fail_ffmpeg(format!("unexpected HEVC access unit count ({})", aus.len()));
+            return None;
         }
+        Some((old, aus))
+    }
+
+    #[tokio::test]
+    async fn hevc_transcoder_flushes_last_frame_without_closing_stdin() {
+        let ffmpeg = Path::new("ffmpeg");
+        // Synthesize 3 Annex-B HEVC frames with AUD disabled (`aud=0`) to mirror the phone's raw stream.
+        let Some((old, aus)) = probe_ffmpeg_hevc_fixture("64x64", 3).await else {
+            return;
+        };
 
         let args = super::super::ffmpeg::hevc_args_with(&super::super::ffmpeg::Kind::X264, None, 26, old, false, false)
             .expect("x264 supports HEVC transcoding");
@@ -1849,60 +1859,11 @@ mod tests {
     #[tokio::test]
     async fn hevc_transcoder_downscale_flushes_single_frame_and_reports_sps_coded_size() {
         let ffmpeg = Path::new("ffmpeg");
-        let Ok(ver_out) = tokio::process::Command::new(ffmpeg)
-            .arg("-version")
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .await
-        else {
-            eprintln!("no ffmpeg here, skipped");
-            return;
-        };
-        if !ver_out.status.success() {
-            eprintln!("ffmpeg unavailable, skipped");
-            return;
-        }
-        let version_line = String::from_utf8_lossy(&ver_out.stdout).lines().next().unwrap_or_default().to_owned();
-        let old = super::super::ffmpeg::is_old(&version_line);
-
         // 64x1360 exceeds HEVC_DOWNSCALE_MAX (1280) with minimal pixel area so libx265 runs fast while exercising
         // both portrait crop and long-edge downscale.
-        let hevc_out = tokio::process::Command::new(ffmpeg)
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc=size=64x1360:rate=30",
-                "-frames:v",
-                "2",
-                "-c:v",
-                "libx265",
-                "-x265-params",
-                "keyint=30:bframes=0:aud=0:log-level=none",
-                "-f",
-                "hevc",
-                "pipe:1",
-            ])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .await;
-        let Ok(hevc_out) = hevc_out else {
-            eprintln!("failed to run ffmpeg for HEVC fixture, skipped");
+        let Some((old, aus)) = probe_ffmpeg_hevc_fixture("64x1360", 2).await else {
             return;
         };
-        if !hevc_out.status.success() || hevc_out.stdout.is_empty() {
-            eprintln!("ffmpeg libx265 unavailable, skipped");
-            return;
-        }
-        let aus = split_hevc_access_units(&hevc_out.stdout);
-        if aus.len() != 2 {
-            eprintln!("unexpected HEVC access unit count ({}), skipped", aus.len());
-            return;
-        }
 
         // Case 1: points=Some((60, 1340)) + downscale=true -> crop 60x1340 -> scale to 58x1280 (NOT points 60x1340).
         // Case 2: points=None + downscale=true -> uncropped 64x1360 -> scale to 60x1280 (NOT (0, 0)).

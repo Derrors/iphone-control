@@ -1,7 +1,7 @@
 //! Tasks: who may act on the phone while an AI task runs, enforced where the actions are carried out
 //! (docs/task-control.md, D17).
 //!
-//! A task is opened on a connection that stays open ([`crate::protocol::Request::TaskOpen`]); that connection is its
+//! A task is opened on a connection that stays open ([`ictl_protocol::Request::TaskOpen`]); that connection is its
 //! lease, and when it closes before the task ended the task is abandoned. The opener gets a token and hands it to
 //! the agent (`IPHONE_CONTROL_TASK_TOKEN` for `iphone-control mcp`); every request with the token belongs to the task.
 //!
@@ -15,13 +15,14 @@
 //!
 //! Controlling a task (pause, resume, take over, hand back, answer a confirmation) is the user's
 //! ([`Tasks::handle`]): refused with a task's token, and from the processes the opener starts as its agent
-//! ([`crate::procs`]). Stopping is always allowed: an agent may give up. Who controlled it goes into the log.
+//! (`procs`). Stopping is always allowed: an agent may give up. Who controlled it goes into the log.
 //!
 //! Steps: a tool call announces itself (`Task::step`); the requests it makes carry the step number. An action
 //! with the token but no step (a client that doesn't announce) becomes a step of its own, so nothing the task does
 //! is missing from it. Every event goes to `tasks/<id>.jsonl` too; tasks that hadn't ended when the daemon stopped
 //! are marked interrupted when it starts again.
 
+mod procs;
 mod scope;
 mod store;
 mod task;
@@ -36,7 +37,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::json;
 use tokio::sync::{Notify, broadcast, oneshot};
 
-use crate::protocol::{Request, Response, TaskEvent, TaskInfo, TouchPhase};
+use ictl_protocol::{Request, Response, TaskEvent, TaskInfo, TouchPhase};
 
 pub use scope::{Check, Target, scope_check};
 use store::{
@@ -45,17 +46,47 @@ use store::{
 };
 use task::request_gesture;
 
+/// Why opening a new task was refused ([`Tasks::open`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TaskError {
+    #[error("{}", ictl_l10n::tr!("任务要有标题", "A task needs a title"))]
+    EmptyTitle,
+    #[error(
+        "{}",
+        ictl_l10n::tr!(
+            "现在没有在控制的设备，开不了任务",
+            "No device is being controlled, so a task can't be opened"
+        )
+    )]
+    NoControlledDevice,
+    #[error(
+        "{}",
+        ictl_l10n::trf!(
+            "已经有一个任务在执行（{id}，{title}）：等它结束或先停止它",
+            "A task is already running ({id}, {title}): wait for it to end or stop it first"
+        )
+    )]
+    AlreadyRunning { id: String, title: String },
+}
+
 /// Task logs kept on disk, and the tasks listed (their events are read from the logs, see `TaskState::on_disk`)
 const KEEP: usize = 50;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum End {
-    Completed,
-    Failed,
-    Cancelled,
-    Rejected,
-    Abandoned,
-    Interrupted,
+#[cfg(any(test, feature = "test-hooks"))]
+pub use end_kind::End;
+#[cfg(not(any(test, feature = "test-hooks")))]
+use end_kind::End;
+
+mod end_kind {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum End {
+        Completed,
+        Failed,
+        Cancelled,
+        Rejected,
+        Abandoned,
+        Interrupted,
+    }
 }
 
 impl End {
@@ -173,11 +204,11 @@ pub struct Subscription {
 }
 
 pub struct Task {
-    pub id: String,
+    id: String,
     token: String,
     title: String,
     owner: String,
-    pub(crate) udid: String,
+    udid: String,
     started: u64,
     /// The process that opened it (holds the lease); only it may name the agent
     opener: Option<u32>,
@@ -246,8 +277,8 @@ fn ended_message() -> &'static str {
     )
 }
 
-/// Requests that show the agent the screen: after one, it may act again ([`TaskState::recheck`])
-pub(crate) fn observes(req: &Request) -> bool {
+/// Requests that show the agent the screen: after one, it may act again (`TaskState::recheck`)
+pub fn observes(req: &Request) -> bool {
     matches!(
         req,
         Request::Screenshot { .. }
@@ -373,7 +404,8 @@ impl Tasks {
     }
 
     /// Waits (up to 5 s) for all queued background task-log writes and deletions to finish without closing the writer.
-    pub fn flush(&self) {
+    #[cfg(test)]
+    pub(crate) fn flush(&self) {
         if let Some(w) = &self.writer {
             w.flush(Duration::from_secs(5));
         }
@@ -413,11 +445,16 @@ impl Tasks {
         })
     }
 
-    pub fn infos(&self) -> Vec<TaskInfo> {
+    fn infos_inner(&self) -> Vec<TaskInfo> {
         self.list().iter().map(|t| t.info()).collect()
     }
 
-    /// Opens a task on `udid` (the controlled device). `Err` is a message
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn infos(&self) -> Vec<TaskInfo> {
+        self.infos_inner()
+    }
+
+    /// Opens a task on `udid` (the controlled device), returning the task handle and its bearer token.
     /// `apps`: bundle IDs it may act in, empty for no limit (see [`Task::check_scope`])
     /// `opener`: the process opening it, which may then name its agent ([`Request::TaskAgent`])
     pub fn open(
@@ -427,35 +464,26 @@ impl Tasks {
         udid: Option<&str>,
         apps: Vec<String>,
         opener: Option<u32>,
-    ) -> crate::error::Result<Arc<Task>> {
+    ) -> Result<(Arc<Task>, String), TaskError> {
         let title = title.trim();
         if title.is_empty() {
-            return Err(ictl_l10n::tr!("任务要有标题", "A task needs a title").into());
+            return Err(TaskError::EmptyTitle);
         }
         let Some(udid) = udid.filter(|u| !u.is_empty()) else {
-            return Err(ictl_l10n::tr!(
-                "现在没有在控制的设备，开不了任务",
-                "No device is being controlled, so a task can't be opened"
-            )
-            .into());
+            return Err(TaskError::NoControlledDevice);
         };
         let mut list = self.list();
         if let Some(t) = list.iter().find(|t| t.is_active()) {
-            return Err(ictl_l10n::trf!(
-                "已经有一个任务在执行（{}，{}）：等它结束或先停止它",
-                "A task is already running ({}, {}): wait for it to end or stop it first",
-                t.id,
-                t.title
-            )
-            .into());
+            return Err(TaskError::AlreadyRunning { id: t.id.clone(), title: t.title.clone() });
         }
         let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
+        let token = uuid::Uuid::new_v4().simple().to_string();
         let file = self.dir.as_ref().map(|d| d.join(format!("{id}.jsonl")));
         let task = Arc::new(Task {
             file,
             writer: self.writer.clone(),
             id,
-            token: uuid::Uuid::new_v4().simple().to_string(),
+            token: token.clone(),
             title: title.chars().take(4000).collect(),
             owner: owner.trim().chars().take(80).collect(),
             udid: udid.to_owned(),
@@ -513,9 +541,10 @@ impl Tasks {
             }
         }
         list.push(task.clone());
-        Ok(task)
+        Ok((task, token))
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn token_of(task: &Task) -> &str {
         &task.token
     }
@@ -671,7 +700,7 @@ impl Tasks {
         gone: &mut Option<oneshot::Receiver<()>>,
     ) -> Option<Response> {
         Some(match req {
-            Request::TaskList => Response::text(serde_json::to_string(&self.infos()).unwrap_or_default()),
+            Request::TaskList => Response::text(serde_json::to_string(&self.infos_inner()).unwrap_or_default()),
             Request::TaskControl { id, action, step, approve, by, for_pid, text } => match self.get(id) {
                 Some(t) => {
                     if action != "stop" && from_agent(&t, token, [peer, *for_pid]) {
@@ -714,7 +743,7 @@ impl Tasks {
                     if said.is_empty() {
                         Response::text("ok")
                     } else {
-                        Response::text(crate::protocol::TaskStepGo { step: *step, said }.text())
+                        Response::text(ictl_protocol::TaskStepGo { step: *step, said }.text())
                     }
                 }
                 Err(r) => r,
@@ -742,7 +771,7 @@ impl Tasks {
     }
 
     /// On the same phone, the agent needs a fresh observation after changing connections.
-    pub(crate) fn connection_changed(&self, udid: &str) {
+    pub fn connection_changed(&self, udid: &str) {
         if let Some(task) = self.active().filter(|t| t.udid.eq_ignore_ascii_case(udid)) {
             task.lock().recheck = true;
         }
@@ -753,7 +782,7 @@ impl Tasks {
         if let (Some(t), Some(u)) = (self.active(), udid)
             && !t.udid.eq_ignore_ascii_case(u)
         {
-            t.end(
+            t.end_inner(
                 End::Interrupted,
                 &ictl_l10n::log_trf!(
                     "正在控制的设备变成了 {u}，任务中断（它是在 {} 上开的）",
@@ -773,5 +802,5 @@ fn from_agent(task: &Task, token: Option<&str>, pids: [Option<u32>; 2]) -> bool 
         return true;
     }
     let Some(opener) = task.opener.filter(|_| task.lock().agent_below_opener) else { return false };
-    pids.into_iter().flatten().any(|p| p != opener && crate::procs::descends_from(p, opener))
+    pids.into_iter().flatten().any(|p| p != opener && procs::descends_from(p, opener))
 }

@@ -653,7 +653,7 @@ mod connection_tests {
         let opening = d.select_latch.lock().await;
         assert!(!tokio::time::timeout(Duration::ZERO, d.tick_connected(g)).await.expect("yield Inner to TaskOpen"));
         let g = d.inner.try_lock().expect("TaskOpen can resolve its scope under Inner");
-        let task = d.tasks.open("screen", "test", d.controlled_udid().as_deref(), vec![], None).unwrap();
+        let (task, _) = d.tasks.open("screen", "test", d.controlled_udid().as_deref(), vec![], None).unwrap();
         drop(opening);
 
         let (ran, ()) = tokio::join!(d.tick_connected(g), async {
@@ -680,13 +680,11 @@ mod connection_tests {
         };
         let mut g = d.inner.lock().await;
         d.attach(&mut g, &ep).await;
-        let task = d.tasks.open("screen", "test", Some("abcd"), vec![], None).unwrap();
+        let (task, token) = d.tasks.open("screen", "test", Some("abcd"), vec![], None).unwrap();
         let tap = Request::Tap { x: 1., y: 2., count: 1 };
         for address_changed in [true, false] {
             task.observed();
-            assert!(
-                d.tasks.admit(&tap, Some(crate::tasks::Tasks::token_of(&task)), &mut None, &mut None).await.is_ok()
-            );
+            assert!(d.tasks.admit(&tap, Some(&token), &mut None, &mut None).await.is_ok());
             let previous = d.endpoint_id();
             ep.udid = "ABCD".into();
             d.attach(&mut g, &ep).await;
@@ -698,9 +696,7 @@ mod connection_tests {
             }
             d.attach(&mut g, &ep).await;
             assert_ne!(previous, d.endpoint_id());
-            assert!(
-                d.tasks.admit(&tap, Some(crate::tasks::Tasks::token_of(&task)), &mut None, &mut None).await.is_err()
-            );
+            assert!(d.tasks.admit(&tap, Some(&token), &mut None, &mut None).await.is_err());
             d.set_state(&mut g, DeviceState::Ready);
             drop(g);
             let stale =

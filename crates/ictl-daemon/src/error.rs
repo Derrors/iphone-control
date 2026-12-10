@@ -4,6 +4,7 @@
 
 use crate::protocol::{Delivery, FailureStage, Response};
 use ictl_device::DeviceError;
+use ictl_tasks::TaskError;
 use ictl_unlock::UnlockError;
 use ictl_wda::WdaError;
 
@@ -15,6 +16,8 @@ pub enum Error {
     Device(#[from] DeviceError),
     #[error(transparent)]
     Unlock(#[from] UnlockError),
+    #[error(transparent)]
+    Task(#[from] TaskError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     /// The daemon's own message, already worded for the caller

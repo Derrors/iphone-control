@@ -132,6 +132,8 @@
   - 新增 `select_latch -> inner` 组合锁入口，限制 `select_latch` 只能通过组合入口获取。
 - **PR-3E：落地 B1-7(2)**
   - 基于 3A 计数闸门与 3D 组合入口，在 `drain_for_handoff` 排空期间释放 `select_latch`（不再阻断 `SelectDevice`/`TaskOpen` 15 s），排空后严格按 `latch -> inner` 重新加锁并复核 attachment generation，同时显式处理 `list_endpoints()` 失败退避。
+- **阶段 3 候选项（单独评估）：`ictl-tasks` `Admission::Actor` 类型级确认门禁（Witness 模式）**
+  - PR-2D 为守住阶段 2「纯搬代码、零行为变化」保留了原有 `scope_check` / `check_scope` 签名（由 `dispatch.rs::scope_gate` 编排与 4 个变异测试兜底）。后续可在阶段 3（独立 PR）评估将 `Tasks::admit` 返回值收紧为 `PendingAdmission` → `GateStep`（`Ready` / `Confirm` / `ResolveLaunch` / `ResolveForeground`），让 `Admission` 仅能由 `ictl-tasks` 在确认门禁通过后构造，从而在编译期杜绝 `UninstallApp`（`Check::Always`）等请求被 `!task.scoped()` 或漏调 `scope_gate` 绕开。
 
 ---
 

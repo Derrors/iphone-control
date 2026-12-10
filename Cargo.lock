@@ -1997,6 +1997,7 @@ dependencies = [
  "ictl-l10n",
  "ictl-protocol",
  "ictl-sign",
+ "ictl-tasks",
  "ictl-ui",
  "ictl-unlock",
  "ictl-video",
@@ -2118,6 +2119,21 @@ dependencies = [
  "uuid",
  "x509-certificate",
  "zip",
+]
+
+[[package]]
+name = "ictl-tasks"
+version = "0.4.1"
+dependencies = [
+ "ictl-l10n",
+ "ictl-protocol",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

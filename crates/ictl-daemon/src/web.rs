@@ -23,7 +23,7 @@ const WEB_IDLE: Duration = Duration::from_secs(5 * 60);
 /// A scoped task's `WebEval`: the app that shows the page must be in its scope. `approved`: the app the user just
 /// allowed (an unknown app, `""`, never joins the scope)
 pub(crate) struct Scope<'a> {
-    pub task: &'a crate::tasks::Task,
+    pub task: &'a ictl_tasks::Task,
     pub approved: Option<&'a str>,
 }
 
@@ -216,14 +216,14 @@ fn shown_app<'a>(p: &Page, apps: &'a [App]) -> Option<&'a App> {
 /// Whether a scoped task may run script in a page shown by `app`: within the scope, or the app the user just
 /// allowed; otherwise the user is to be asked, or, asked already about another one, it is refused
 fn page_in_scope(s: &Scope<'_>, app: String) -> Result<(), EvalError> {
-    if s.task.within_scope(&crate::tasks::Target::Foreground(app.clone())) || s.approved == Some(app.as_str()) {
+    if s.task.within_scope(&ictl_tasks::Target::Foreground(app.clone())) || s.approved == Some(app.as_str()) {
         return Ok(());
     }
     Err(match s.approved {
         None => EvalError::Ask(app),
         Some(_) => {
             let shown = if app.is_empty() { ictl_l10n::tr!("不明 App", "an unknown app") } else { &app };
-            EvalError::Refused(crate::tasks::refuse(&ictl_l10n::trf!(
+            EvalError::Refused(crate::protocol::Response::error(&ictl_l10n::trf!(
                 "页面所在的 App 刚变成了任务范围以外的「{shown}」，脚本没有执行。先用 iphone_web_targets 看看再继续",
                 "The page's app just became “{shown}”, outside the task's scope; the script wasn't run. Look with iphone_web_targets before going on"
             )))
@@ -325,8 +325,8 @@ mod tests {
     /// Asked once, without the Web Inspector held; the round after the user said yes runs only on that same app
     #[test]
     fn a_page_outside_the_scope_is_asked_about_once() {
-        let ts = crate::tasks::Tasks::load(None);
-        let task = ts.open("x", "test", Some("phone"), vec!["com.apple.Preferences".into()], None).unwrap();
+        let ts = ictl_tasks::Tasks::load(None);
+        let (task, _) = ts.open("x", "test", Some("phone"), vec!["com.apple.Preferences".into()], None).unwrap();
         let first = Scope { task: &task, approved: None };
         assert!(page_in_scope(&first, "com.apple.Preferences".into()).is_ok());
         assert!(

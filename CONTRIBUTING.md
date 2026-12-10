@@ -32,7 +32,7 @@ node --test tests/viewer/*.test.mjs
 # headless Chrome / Chromium CDP smoke test (Node 22, no packages; isolated temp dir & mock daemon, no device touched)
 node tests/viewer/smoke.mjs --binary target/debug/iphone-control
 # vendor/ is upstream code and isn't formatted; check only this repository's packages:
-for p in ictl-types ictl-imaging ictl-ax ictl-fs ictl-ui ictl-l10n ictl-webinspector ictl-device ictl-wda ictl-sign ictl-unlock ictl-daemon ictl-mcp ictl-protocol ictl-video ictl-update ictl-viewer iphone-control; do cargo fmt -p $p -- --check; done
+for p in ictl-types ictl-imaging ictl-ax ictl-fs ictl-ui ictl-l10n ictl-webinspector ictl-device ictl-wda ictl-sign ictl-unlock ictl-daemon ictl-mcp ictl-protocol ictl-tasks ictl-video ictl-update ictl-viewer iphone-control; do cargo fmt -p $p -- --check; done
 ```
 
 Or, without Rust installed:
@@ -78,7 +78,7 @@ To compare times with `main`, let `run.py` write them down and `compare.py` judg
 python3 tests/device/compare.py main.json branch.json                 # marks steps that became SLOWER
 ```
 
-AI tasks (anything in `crates/ictl-daemon/src/tasks.rs`, `task`, the viewer's task API, the MCP server's task handling) have their own scenarios in `tests/device/tasks.py`, each check a PASS / FAIL line:
+AI tasks (anything in `crates/ictl-tasks`, `task`, the viewer's task API, the MCP server's task handling) have their own scenarios in `tests/device/tasks.py`, each check a PASS / FAIL line:
 
 ```bash
 export ICTL_BIN="$PWD/target/release/iphone-control"         # your build (the daemon too)

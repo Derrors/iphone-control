@@ -19,7 +19,7 @@ fn tasks() -> Tasks {
 }
 
 fn open(ts: &Tasks) -> Arc<Task> {
-    ts.open("看看设置", "test", Some(PHONE), Vec::new(), None).unwrap()
+    ts.open("看看设置", "test", Some(PHONE), Vec::new(), None).unwrap().0
 }
 
 fn tap() -> Request {
@@ -49,10 +49,13 @@ async fn without_a_task_everything_goes_as_before() {
 #[tokio::test]
 async fn only_one_task_and_only_on_a_device() {
     let ts = tasks();
-    assert!(ts.open("x", "", None, Vec::new(), None).is_err());
-    assert!(ts.open(" ", "", Some(PHONE), Vec::new(), None).is_err());
-    let t = open(&ts);
-    assert!(ts.open("another", "", Some(PHONE), Vec::new(), None).err().unwrap().to_string().contains(&t.id));
+    assert_eq!(ts.open("x", "", None, Vec::new(), None).err(), Some(TaskError::NoControlledDevice));
+    assert_eq!(ts.open(" ", "", Some(PHONE), Vec::new(), None).err(), Some(TaskError::EmptyTitle));
+    let (t, token) = ts.open("看看设置", "test", Some(PHONE), Vec::new(), None).unwrap();
+    assert_eq!(token, Tasks::token_of(&t));
+    let err = ts.open("another", "", Some(PHONE), Vec::new(), None).err().unwrap();
+    assert_eq!(err, TaskError::AlreadyRunning { id: t.id.clone(), title: t.title.clone() });
+    assert!(err.to_string().contains(&t.id));
     t.end(End::Completed, "");
     assert!(ts.open("another", "", Some(PHONE), Vec::new(), None).is_ok());
 }
@@ -189,7 +192,7 @@ async fn the_agent_cant_control_its_own_task() {
     let me = std::process::id();
     // this test process stands in for the agent: its parent opened the task
     let opener = crate::procs::parent(me).expect("the test has a parent");
-    let t = ts.open("看看设置", "test", Some(PHONE), Vec::new(), Some(opener)).unwrap();
+    let t = ts.open("看看设置", "test", Some(PHONE), Vec::new(), Some(opener)).unwrap().0;
     let control = |action: &str, for_pid: Option<u32>| Request::TaskControl {
         id: t.id.clone(),
         action: action.into(),
@@ -347,7 +350,7 @@ async fn nothing_follows_done() {
 #[tokio::test]
 async fn every_step_under_way_is_stopped_before_done() {
     let ts = Arc::new(tasks());
-    let t = ts.open("改设置", "test", Some(PHONE), scope(&["com.apple.Preferences"]), None).unwrap();
+    let t = ts.open("改设置", "test", Some(PHONE), scope(&["com.apple.Preferences"]), None).unwrap().0;
     let req = |tool: &str| Request::TaskStep { tool: tool.into(), args: json!({}), steer: false };
     let r = ts.handle(&req("iphone_screenshot"), Some(&t.token), None, &mut None).await;
     assert_eq!(r, Some(Response::text("1")));
@@ -499,7 +502,7 @@ async fn another_device_interrupts_the_task() {
 async fn a_task_s_events_are_kept_on_disk_not_in_memory() {
     use std::os::unix::fs::PermissionsExt;
     // root writes a read-only file all the same
-    if crate::protocol::running_as_root() {
+    if ictl_protocol::running_as_root() {
         return;
     }
     let dir = std::env::temp_dir().join(format!("ictl-tasks-disk-{}", std::process::id()));
@@ -674,7 +677,7 @@ async fn answer_soon(t: &Arc<Task>, approve: bool) {
 #[tokio::test]
 async fn an_approved_app_joins_the_scope_for_the_rest_of_the_task() {
     let ts = tasks();
-    let t = ts.open("改设置", "test", Some(PHONE), scope(&["com.apple.Preferences"]), None).unwrap();
+    let t = ts.open("改设置", "test", Some(PHONE), scope(&["com.apple.Preferences"]), None).unwrap().0;
     assert!(t.scoped());
     let wechat = Target::Foreground("com.tencent.xin".into());
     assert!(!t.within_scope(&wechat), "outside, and nobody is asked");
@@ -690,7 +693,7 @@ async fn an_approved_app_joins_the_scope_for_the_rest_of_the_task() {
 #[tokio::test]
 async fn a_rejected_app_refuses_that_step_but_the_task_can_go_back() {
     let ts = tasks();
-    let t = ts.open("改设置", "test", Some(PHONE), scope(&["com.apple.Preferences"]), None).unwrap();
+    let t = ts.open("改设置", "test", Some(PHONE), scope(&["com.apple.Preferences"]), None).unwrap().0;
     answer_soon(&t, false).await;
     // the tool call that tried it (step 7) shows as rejected, not failed; another failing call stays an error
     let r = t.check_scope(&Target::Launch("com.apple.MobileSMS".into()), Some(7), &mut None).await;
@@ -714,7 +717,7 @@ async fn a_rejected_app_refuses_that_step_but_the_task_can_go_back() {
 #[tokio::test]
 async fn unscoped_task_always_asks_for_always_target_with_clean_rejection_wording() {
     let ts = tasks();
-    let t = ts.open("清理测试", "test", Some(PHONE), Vec::new(), None).unwrap();
+    let t = ts.open("清理测试", "test", Some(PHONE), Vec::new(), None).unwrap().0;
     assert!(!t.scoped());
 
     // AlwaysWhenScoped (InstallApp) does NOT ask on an unscoped task.
@@ -740,7 +743,7 @@ async fn unscoped_task_always_asks_for_always_target_with_clean_rejection_wordin
 
     // Rejecting Always or AlwaysWhenScoped inside a scoped task ALSO uses action-refusal wording (not "outside scope").
     t.finish(true, "done");
-    let scoped = ts.open("范围清理测试", "test", Some(PHONE), scope(&["com.example.demo"]), None).unwrap();
+    let scoped = ts.open("范围清理测试", "test", Some(PHONE), scope(&["com.example.demo"]), None).unwrap().0;
     for target in [&uninstall, &install] {
         answer_soon(&scoped, false).await;
         let err = scoped.check_scope(target, None, &mut None).await.unwrap_err();
@@ -755,7 +758,7 @@ async fn unscoped_task_always_asks_for_always_target_with_clean_rejection_wordin
 #[tokio::test]
 async fn a_question_nobody_waits_for_leaves_the_page() {
     let ts = tasks();
-    let t = ts.open("改设置", "test", Some(PHONE), scope(&["com.apple.Preferences"]), None).unwrap();
+    let t = ts.open("改设置", "test", Some(PHONE), scope(&["com.apple.Preferences"]), None).unwrap().0;
     let (tx, rx) = oneshot::channel();
     let t2 = t.clone();
     let asking = tokio::spawn(ictl_l10n::scope(ictl_l10n::Lang::Zh, async move {
@@ -775,7 +778,7 @@ fn the_scope_survives_a_restart() {
     let dir = std::env::temp_dir().join(format!("ictl-tasks-scope-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let ts = Tasks::load(Some(dir.clone()));
-    let t = ts.open("改设置", "test", Some(PHONE), scope(&["com.apple.Preferences"]), None).unwrap();
+    let t = ts.open("改设置", "test", Some(PHONE), scope(&["com.apple.Preferences"]), None).unwrap().0;
     t.end(End::Completed, "");
     drop(ts);
     let ts = Tasks::load(Some(dir.clone()));
@@ -1011,7 +1014,7 @@ async fn a_message_goes_with_a_look_and_refuses_an_action() {
     else {
         panic!()
     };
-    let go = crate::protocol::TaskStepGo::parse(&text);
+    let go = ictl_protocol::TaskStepGo::parse(&text);
     assert_eq!(go.step, 2);
     assert_eq!(go.said, ["不用这个账号，用第二个", "跳过领券页"]);
     let r = ts.handle(&step_req("iphone_tap", true), Some(&t.token), None, &mut None).await;
@@ -1081,7 +1084,7 @@ async fn a_message_waits_through_a_pause_and_one_never_given_is_logged_undeliver
     assert!(!held.is_finished());
     t.control("resume", None, false, None, None).unwrap();
     let Some(Response::Text { text, .. }) = held.await.unwrap() else { panic!() };
-    assert_eq!(crate::protocol::TaskStepGo::parse(&text).said, ["用第二个账号"]);
+    assert_eq!(ictl_protocol::TaskStepGo::parse(&text).said, ["用第二个账号"]);
     say(&t, "这条没人收").unwrap();
     t.end(End::Cancelled, "");
     let (log, _) = log_of(&t).await;
@@ -1114,7 +1117,7 @@ async fn a_message_waits_through_a_pause_and_one_never_given_is_logged_undeliver
 /// own task one
 #[tokio::test]
 async fn messages_are_bounded_and_only_the_users() {
-    use crate::protocol::{MAX_SAY_CHARS, MAX_SAY_PENDING};
+    use ictl_protocol::{MAX_SAY_CHARS, MAX_SAY_PENDING};
     let ts = tasks();
     let t = open(&ts);
     assert!(say(&t, " \n ").is_err());
@@ -1169,7 +1172,7 @@ async fn a_question_after_a_message_is_not_asked() {
 #[tokio::test]
 async fn io_error_preserves_intact_task_log_until_permissions_are_restored() {
     use std::os::unix::fs::PermissionsExt;
-    if crate::protocol::running_as_root() {
+    if ictl_protocol::running_as_root() {
         return;
     }
     let dir = std::env::temp_dir().join(format!("ictl-tasks-eperm-{}", std::process::id()));
@@ -1341,7 +1344,7 @@ async fn subscribing_old_task_never_reorders_or_quarantines_new_task_burst() {
 #[tokio::test]
 async fn write_permission_recovery_persists_pending_steps_and_completed_done() {
     use std::os::unix::fs::PermissionsExt;
-    if crate::protocol::running_as_root() {
+    if ictl_protocol::running_as_root() {
         return;
     }
     for restore_before_end in [true, false] {
@@ -1408,7 +1411,7 @@ async fn write_permission_recovery_persists_pending_steps_and_completed_done() {
 #[tokio::test]
 async fn write_permission_recovery_flushes_idle_completed_task_without_shutdown() {
     use std::os::unix::fs::PermissionsExt;
-    if crate::protocol::running_as_root() {
+    if ictl_protocol::running_as_root() {
         return;
     }
     let dir = std::env::temp_dir().join(format!("ictl-tasks-idle-recovery-{}", std::process::id()));
@@ -1467,7 +1470,7 @@ async fn write_permission_recovery_flushes_idle_completed_task_without_shutdown(
 #[tokio::test]
 async fn unwritable_log_with_large_backlog_backs_off_without_spinning_cpu_or_stalling_flush() {
     use std::os::unix::fs::PermissionsExt;
-    if crate::protocol::running_as_root() {
+    if ictl_protocol::running_as_root() {
         return;
     }
     let dir = std::env::temp_dir().join(format!("ictl-tasks-backlog-backoff-{}", std::process::id()));
@@ -1587,7 +1590,7 @@ async fn writer_shutdown_and_drop_share_single_bounded_deadline_under_wedged_dis
 #[tokio::test]
 async fn clean_shutdown_continues_backoff_retries_and_flushes_recovered_completed_task() {
     use std::os::unix::fs::PermissionsExt;
-    if crate::protocol::running_as_root() {
+    if ictl_protocol::running_as_root() {
         return;
     }
     let dir = std::env::temp_dir().join(format!("ictl-tasks-shutdown-retry-{}", std::process::id()));
@@ -1685,7 +1688,7 @@ async fn clean_shutdown_continues_backoff_retries_and_flushes_recovered_complete
 #[tokio::test]
 async fn readonly_startup_with_trailing_partial_line_truncates_before_appending_recovery_events() {
     use std::os::unix::fs::PermissionsExt;
-    if crate::protocol::running_as_root() {
+    if ictl_protocol::running_as_root() {
         return;
     }
     let dir = std::env::temp_dir().join(format!("ictl-tasks-ro-partial-{}", std::process::id()));
@@ -1782,7 +1785,7 @@ async fn a_caller_gone_leaves_the_messages() {
     else {
         panic!()
     };
-    assert_eq!(crate::protocol::TaskStepGo::parse(&text).said, ["用第二个账号"]);
+    assert_eq!(ictl_protocol::TaskStepGo::parse(&text).said, ["用第二个账号"]);
 }
 
 /// What the user says while a tool runs goes back with its result (`steer` on task_step_done), a round sooner than
@@ -1801,9 +1804,39 @@ async fn a_message_said_while_a_tool_runs_goes_back_with_its_result() {
     assert_eq!(ts.handle(&done(2, true), tok, None, &mut None).await, Some(Response::text("ok")), "paused: waits");
     t.control("resume", None, false, None, None).unwrap();
     let Some(Response::Text { text, .. }) = ts.handle(&done(2, true), tok, None, &mut None).await else { panic!() };
-    let go = crate::protocol::TaskStepGo::parse(&text);
+    let go = ictl_protocol::TaskStepGo::parse(&text);
     assert_eq!((go.step, go.said), (2, vec!["接下来打开设置".to_owned()]));
     assert_eq!(ts.handle(&done(2, true), tok, None, &mut None).await, Some(Response::text("ok")), "taken once");
     let n = notes(&log_of(&t).await.0);
     assert_eq!(n.last().unwrap(), &json!({"id": 1, "status": "delivered", "how": "attached", "step": 2}));
+}
+
+/// Every `TaskError` variant formats its exact localized Chinese and English messages and is returned by `Tasks::open`.
+#[test]
+fn task_error_messages_are_localized_in_zh_and_en() {
+    let ts = tasks();
+    let empty = ts.open("   ", "test", Some(PHONE), Vec::new(), None).err().expect("empty title must fail");
+    assert_eq!(empty, TaskError::EmptyTitle);
+
+    let no_dev = ts.open("do work", "test", None, Vec::new(), None).err().expect("missing device must fail");
+    assert_eq!(no_dev, TaskError::NoControlledDevice);
+
+    let active = open(&ts);
+    let busy = ts.open("second task", "test", Some(PHONE), Vec::new(), None).err().expect("concurrent open must fail");
+    assert_eq!(busy, TaskError::AlreadyRunning { id: active.id.clone(), title: "看看设置".into() });
+
+    let zh_expected_busy = format!("已经有一个任务在执行（{}，看看设置）：等它结束或先停止它", active.id);
+    let en_expected_busy =
+        format!("A task is already running ({}, 看看设置): wait for it to end or stop it first", active.id);
+
+    ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+        assert_eq!(empty.to_string(), "任务要有标题");
+        assert_eq!(no_dev.to_string(), "现在没有在控制的设备，开不了任务");
+        assert_eq!(busy.to_string(), zh_expected_busy);
+    });
+    ictl_l10n::with_lang(ictl_l10n::Lang::En, || {
+        assert_eq!(empty.to_string(), "A task needs a title");
+        assert_eq!(no_dev.to_string(), "No device is being controlled, so a task can't be opened");
+        assert_eq!(busy.to_string(), en_expected_busy);
+    });
 }

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::protocol::{Request, Response, TaskEvent, TaskInfo};
+use ictl_protocol::{Request, Response, TaskEvent, TaskInfo};
 
 use super::store::{PendingLine, encode_line, read_events_prefix};
 use super::{Asked, End, Status, Subscription, Task, TaskState, cancelled, ended_message, now_ms, refuse};
@@ -18,6 +18,14 @@ const LATE_THOUGHT: Duration = Duration::from_secs(2);
 const RESULT_LINES: usize = 6;
 
 impl Task {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn udid(&self) -> &str {
+        &self.udid
+    }
+
     pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, TaskState> {
         self.st.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -165,15 +173,20 @@ impl Task {
         Subscription { events, snap_seq, rx, ended }
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_log_limits(&self, max_events: usize, max_bytes: u64) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_log_limits(&self, max_events: usize, max_bytes: u64) {
         let mut st = self.lock();
         st.max_events = max_events;
         st.max_bytes = max_bytes;
     }
 
     /// Ends the task unless it already ended. Returns whether it did
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn end(&self, end: End, summary: &str) -> bool {
+        self.end_inner(end, summary)
+    }
+
+    pub(crate) fn end_inner(&self, end: End, summary: &str) -> bool {
         let mut st = self.lock();
         if !st.status.active() {
             return false;
@@ -201,7 +214,7 @@ impl Task {
 
     /// The opener's lease went away
     pub fn abandon(&self) {
-        self.end(
+        self.end_inner(
             End::Abandoned,
             ictl_l10n::tr!(
                 "开这个任务的程序断开了，任务中断。已经做完的操作不会撤销。",
@@ -216,7 +229,7 @@ impl Task {
     }
 
     /// Holds until the task runs; `Err` when it ended or the caller went away
-    pub(crate) async fn wait_running(&self, gone: &mut Option<oneshot::Receiver<()>>) -> Result<bool, Response> {
+    pub async fn wait_running(&self, gone: &mut Option<oneshot::Receiver<()>>) -> Result<bool, Response> {
         let mut waited = false;
         loop {
             let notified = self.changed.notified();
@@ -313,7 +326,7 @@ impl Task {
             st.taps_by_text.push(id);
         }
         let said = if looks && steer { self.take_said(&mut st, Some(id), "attached") } else { Vec::new() };
-        Response::text(crate::protocol::TaskStepGo { step: id, said }.text())
+        Response::text(ictl_protocol::TaskStepGo { step: id, said }.text())
     }
 
     /// [`super::Still::Said`]: the refusal with the user's messages, taken now for the answer the caller returns.
@@ -330,7 +343,7 @@ impl Task {
         self.refuse_with_said(&mut st)
     }
 
-    /// [`crate::protocol::Request::TaskStepDone`] with `steer`: the user's messages that came while step `step`'s tool
+    /// [`ictl_protocol::Request::TaskStepDone`] with `steer`: the user's messages that came while step `step`'s tool
     /// ran, taken to go back with its result (logged as attached to it). Only while the task runs (paused or taken
     /// over meanwhile, they wait for the next step) and for a caller still there
     pub(super) fn said_with_result(&self, step: u64, gone: &mut Option<oneshot::Receiver<()>>) -> Vec<String> {
@@ -468,7 +481,7 @@ impl Task {
         asked
     }
 
-    /// The agent asks before a sensitive action ([`crate::protocol::Request::TaskConfirm`])
+    /// The agent asks before a sensitive action ([`ictl_protocol::Request::TaskConfirm`])
     pub(super) async fn confirm(
         &self,
         action: &str,
@@ -517,12 +530,12 @@ impl Task {
             }
             _ => ictl_l10n::tr!("任务没有完成。", "The task didn't finish."),
         };
-        self.end(end, if summary.is_empty() { fallback } else { summary });
+        self.end_inner(end, if summary.is_empty() { fallback } else { summary });
     }
 
     /// The user's pause, resume and the like, for the daemon's own tests
-    #[cfg(test)]
-    pub(crate) fn control_as_user(&self, action: &str) -> Result<(), String> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn control_as_user(&self, action: &str) -> Result<(), String> {
         self.control(action, None, false, None, None)
     }
 
@@ -579,7 +592,7 @@ impl Task {
                 let n = st.next_step - 1;
                 self.emit(&mut st, "control", what);
                 drop(st);
-                self.end(
+                self.end_inner(
                     End::Cancelled,
                     &ictl_l10n::trf!(
                         "在第 {n} 步停下了。已经做完的操作不会撤销。",
@@ -602,11 +615,11 @@ impl Task {
         if text.is_empty() {
             return Err(ictl_l10n::tr!("要说的话是空的", "The message is empty").into());
         }
-        let max = crate::protocol::MAX_SAY_CHARS;
+        let max = ictl_protocol::MAX_SAY_CHARS;
         if text.chars().count() > max {
             return Err(ictl_l10n::trf!("一条最多 {max} 个字", "A message is at most {max} characters"));
         }
-        if st.said.len() >= crate::protocol::MAX_SAY_PENDING {
+        if st.said.len() >= ictl_protocol::MAX_SAY_PENDING {
             return Err(ictl_l10n::trf!(
                 "已经有 {} 条还没送到 AI：等它下一步拿走再发",
                 "{} messages are already waiting for the AI: send more once it has taken them",
@@ -625,13 +638,13 @@ impl Task {
     }
 }
 
-/// The caller of a request went away ([`crate::core::CallCtx::gone`])
+/// The caller of a request went away (`CallCtx::gone`)
 pub(super) fn left(gone: &mut Option<oneshot::Receiver<()>>) -> bool {
     gone.as_mut().is_some_and(|g| g.try_recv().is_ok())
 }
 
 /// The user's messages, one numbered line each (a message's own line breaks kept, indented)
-pub(crate) fn numbered(said: &[String]) -> String {
+fn numbered(said: &[String]) -> String {
     said.iter()
         .enumerate()
         .map(|(i, s)| format!("{}. {}", i + 1, s.replace('\n', "\n   ")))

@@ -544,8 +544,8 @@ pub struct Daemon {
     /// taps and screenshots; see [`crate::web`]
     pub(crate) web: Mutex<Option<crate::web::WebConn>>,
     pub(crate) heartbeat: crate::watchdog::Heartbeat,
-    /// AI tasks: who may act on the phone while one runs (see [`crate::tasks`])
-    pub(crate) tasks: crate::tasks::Tasks,
+    /// AI tasks: who may act on the phone while one runs (see [`ictl_tasks`])
+    pub(crate) tasks: ictl_tasks::Tasks,
     /// A supervision round is due now, not at the next [`TICK`]: starting WDA finished, so its outcome is taken
     /// (ready seconds sooner after a restart or a hang)
     pub(crate) wake: Arc<tokio::sync::Notify>,
@@ -972,7 +972,7 @@ impl Daemon {
             legacy_without_handoff: false,
         };
         let (snap, _) = watch::channel(first);
-        let tasks = crate::tasks::Tasks::load(Some(cfg.data_dir.join("tasks")));
+        let tasks = ictl_tasks::Tasks::load(Some(cfg.data_dir.join("tasks")));
         Arc::new(Self {
             cfg,
             log,

@@ -22,6 +22,7 @@ ictl-wda.workspace = true
 ictl-sign.workspace = true
 ictl-unlock.workspace = true
 ictl-protocol.workspace = true
+ictl-tasks.workspace = true
 ictl-video.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
@@ -37,4 +38,5 @@ uuid.workspace = true
 [dev-dependencies]
 ictl-fs = { workspace = true, features = ["test-hooks"] }
 ictl-imaging = { workspace = true, features = ["test-hooks"] }
+ictl-tasks = { workspace = true, features = ["test-hooks"] }
 ictl-wda = { workspace = true, features = ["test-hooks"] }

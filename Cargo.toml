@@ -9,6 +9,7 @@ members = [
     "crates/ictl-device",
     "crates/ictl-wda",
     "crates/ictl-protocol",
+    "crates/ictl-tasks",
     "crates/ictl-l10n",
     "crates/ictl-webinspector",
     "crates/ictl-sign",
@@ -129,6 +130,7 @@ ictl-ui = { path = "crates/ictl-ui" }
 ictl-device = { path = "crates/ictl-device" }
 ictl-wda = { path = "crates/ictl-wda" }
 ictl-protocol = { path = "crates/ictl-protocol" }
+ictl-tasks = { path = "crates/ictl-tasks" }
 ictl-l10n = { path = "crates/ictl-l10n" }
 ictl-webinspector = { path = "crates/ictl-webinspector" }
 ictl-sign = { path = "crates/ictl-sign" }

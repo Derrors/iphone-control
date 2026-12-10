@@ -115,6 +115,7 @@ mod bundle_signing;
 pub use bundle_signing::*;
 mod certificate;
 pub use certificate::*;
+#[cfg(feature = "cli")]
 pub mod cli;
 mod code_directory;
 pub use code_directory::*;
@@ -123,6 +124,7 @@ pub use code_requirement::*;
 mod code_resources;
 pub use code_resources::*;
 pub mod cryptography;
+#[cfg(feature = "dmg")]
 pub mod dmg;
 pub mod embedded_signature;
 pub use embedded_signature::*;
@@ -135,10 +137,10 @@ pub use error::*;
 mod macho;
 pub use macho::*;
 pub mod macho_builder;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "os-keychain"))]
 #[allow(non_upper_case_globals)]
 mod macos;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "os-keychain"))]
 pub use macos::*;
 mod macho_signing;
 pub use macho_signing::*;
@@ -153,17 +155,22 @@ mod policy;
 pub use policy::*;
 mod reader;
 pub use reader::*;
+#[cfg(feature = "remote-signing")]
 pub mod remote_signing;
 mod signing_settings;
 pub use signing_settings::*;
 mod signing;
 pub use signing::*;
 pub mod specification;
+#[cfg(feature = "stapling")]
 pub mod stapling;
+#[cfg(feature = "stapling")]
 pub mod ticket_lookup;
+#[cfg(feature = "verify")]
 mod verify;
+#[cfg(feature = "verify")]
 pub use verify::*;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "os-keychain"))]
 pub mod windows;
 #[cfg(feature = "yubikey")]
 pub mod yubikey;

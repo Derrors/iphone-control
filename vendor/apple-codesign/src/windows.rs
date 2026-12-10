@@ -4,12 +4,13 @@
 
 //! Functionality that only works on Windows.
 
+#[cfg(feature = "remote-signing")]
+use crate::remote_signing::{session_negotiation::PublicKeyPeerDecrypt, RemoteSignError};
 use {
     crate::{
         certificate::AppleCertificate,
         cryptography::PrivateKey,
         error::AppleCodesignError,
-        remote_signing::{session_negotiation::PublicKeyPeerDecrypt, RemoteSignError},
     },
     bytes::Bytes,
     log::{error, info, warn},
@@ -421,6 +422,7 @@ impl Sign for StoreCertificate {
 
 impl KeyInfoSigner for StoreCertificate {}
 
+#[cfg(feature = "remote-signing")]
 impl PublicKeyPeerDecrypt for StoreCertificate {
     fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>, RemoteSignError> {
         // First, we need to check if the signer has a private key.
@@ -494,6 +496,7 @@ impl PrivateKey for StoreCertificate {
         self
     }
 
+    #[cfg(feature = "remote-signing")]
     fn to_public_key_peer_decrypt(
         &self,
     ) -> Result<Box<dyn PublicKeyPeerDecrypt>, AppleCodesignError> {

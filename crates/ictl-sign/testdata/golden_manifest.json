@@ -1,0 +1,62 @@
+{
+  "app_cms.der": {
+    "len": 1836,
+    "sha256": "15f101d31c9f90bfa13ff8051ef83c389171bd5c8d60bb5981dbcb1c9bb8950c"
+  },
+  "app_code_directory.bin": {
+    "len": 526,
+    "sha256": "bdd4e2a705cec8b12c51ae159dc908dd1c8d0a1370837ba38606ba70cb0ad2e2"
+  },
+  "app_code_resources.xml": {
+    "len": 4161,
+    "sha256": "834526feb0d818a7736314e44a7ebb1d997066f58df08505c0153a1271d96377"
+  },
+  "app_entitlements.der": {
+    "len": 161,
+    "sha256": "9b24a83621315200b3af88a9620d908c66c57ee4e3fe56a38f90131829c1314a"
+  },
+  "app_entitlements.xml": {
+    "len": 424,
+    "sha256": "ea88e4fffffc82a7448cf6099fb208e61809b9d907bc4541a1c27ca22e2333a7"
+  },
+  "app_requirements.bin": {
+    "len": 120,
+    "sha256": "ecd41115360127fef43991df27a896b5f69333efcdea2e6b46f41b650422ecc3"
+  },
+  "app_signed_macho": {
+    "len": 22784,
+    "sha256": "cf40cc32f6f047084580442140152c7fbe134721e10129d4a0cc3bc417d43e74"
+  },
+  "fat_universal_macho": {
+    "len": 53504,
+    "sha256": "593628276c005d1970c89223ebb029fcfdb0503af10d1e9694d9f7d0060d7625"
+  },
+  "framework_code_directory.bin": {
+    "len": 385,
+    "sha256": "a856f45ed046ebd53f85894556fc434a2a4efeb74f09884b7dbeef61ddc0b0a5"
+  },
+  "framework_code_resources.xml": {
+    "len": 1798,
+    "sha256": "1dc11a41447364ed568bdb2fdd62d29f073662f6b315cab3f6c130a118d54899"
+  },
+  "framework_signed_macho": {
+    "len": 22784,
+    "sha256": "26a08baa588774987ee9306428ada7ba1be2e0f0e372e9983410c2351d81393b"
+  },
+  "standalone_signed_macho": {
+    "len": 22784,
+    "sha256": "e58b117b9b3afb85db3916db28f109ccbc5b744063edaf57b0271388b2bcc35b"
+  },
+  "xctest_code_directory.bin": {
+    "len": 388,
+    "sha256": "a9bbfe2448e599760ec3a7a09ff2c4ecaf7a266e730a2989b0abef8411318496"
+  },
+  "xctest_code_resources.xml": {
+    "len": 2708,
+    "sha256": "0e4db926e7b2f14590df60b373bf91db4ccf5fffc076e2d5ac1c39eb86a782ec"
+  },
+  "xctest_signed_macho": {
+    "len": 22784,
+    "sha256": "529cb91717485dc743a400838d9e73ccd3058fe4ec55d2c2e0210e98919a9d75"
+  }
+}

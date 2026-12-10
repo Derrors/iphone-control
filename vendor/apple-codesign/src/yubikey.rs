@@ -4,12 +4,13 @@
 
 //! Yubikey interaction.
 
+#[cfg(feature = "remote-signing")]
+use crate::{
+    cryptography::rsa_oaep_post_decrypt_decode,
+    remote_signing::{session_negotiation::PublicKeyPeerDecrypt, RemoteSignError},
+};
 use {
-    crate::{
-        cryptography::{rsa_oaep_post_decrypt_decode, PrivateKey},
-        remote_signing::{session_negotiation::PublicKeyPeerDecrypt, RemoteSignError},
-        AppleCodesignError,
-    },
+    crate::{cryptography::PrivateKey, AppleCodesignError},
     bcder::encode::Values,
     bytes::Bytes,
     der::Encode,
@@ -632,6 +633,7 @@ impl Sign for CertificateSigner {
 
 impl KeyInfoSigner for CertificateSigner {}
 
+#[cfg(feature = "remote-signing")]
 impl PublicKeyPeerDecrypt for CertificateSigner {
     fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>, RemoteSignError> {
         let mut guard = self
@@ -694,6 +696,7 @@ impl PrivateKey for CertificateSigner {
         self
     }
 
+    #[cfg(feature = "remote-signing")]
     fn to_public_key_peer_decrypt(
         &self,
     ) -> Result<Box<dyn PublicKeyPeerDecrypt>, AppleCodesignError> {

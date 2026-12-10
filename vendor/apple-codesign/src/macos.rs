@@ -4,16 +4,20 @@
 
 //! Functionality that only works on macOS.
 
+#[cfg(feature = "remote-signing")]
+use {
+    crate::remote_signing::{session_negotiation::PublicKeyPeerDecrypt, RemoteSignError},
+    log::error,
+};
 use {
     crate::{
         certificate::{AppleCertificate, OID_USER_ID},
         cryptography::PrivateKey,
         error::AppleCodesignError,
-        remote_signing::{session_negotiation::PublicKeyPeerDecrypt, RemoteSignError},
     },
     bcder::Oid,
     bytes::Bytes,
-    log::{error, warn},
+    log::warn,
     security_framework::{
         certificate::SecCertificate,
         item::{ItemClass, ItemSearchOptions, Reference, SearchResult},
@@ -163,6 +167,7 @@ impl Sign for KeychainCertificate {
 
 impl KeyInfoSigner for KeychainCertificate {}
 
+#[cfg(feature = "remote-signing")]
 impl PublicKeyPeerDecrypt for KeychainCertificate {
     fn decrypt(&self, _ciphertext: &[u8]) -> Result<Vec<u8>, RemoteSignError> {
         // It doesn't look like the Rust bindings expose the APIs we need to
@@ -180,6 +185,7 @@ impl PrivateKey for KeychainCertificate {
         self
     }
 
+    #[cfg(feature = "remote-signing")]
     fn to_public_key_peer_decrypt(
         &self,
     ) -> Result<Box<dyn PublicKeyPeerDecrypt>, AppleCodesignError> {

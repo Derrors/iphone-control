@@ -4,19 +4,26 @@
 
 //! High level signing primitives.
 
+#[cfg(feature = "dmg")]
+use crate::dmg::DmgSigner;
+#[cfg(feature = "xar")]
+use {
+    apple_xar::{reader::XarReader, signing::XarSigner},
+    std::fs::File,
+};
 use {
     crate::{
         bundle_signing::BundleSigner,
-        dmg::DmgSigner,
         error::AppleCodesignError,
         macho_signing::{write_macho_file, MachOSigner},
         reader::PathType,
         signing_settings::{SettingsScope, SigningSettings},
     },
-    apple_xar::{reader::XarReader, signing::XarSigner},
-    log::{info, warn},
-    std::{fs::File, path::Path},
+    log::warn,
+    std::path::Path,
 };
+#[cfg(feature = "dmg")]
+use log::info;
 
 /// An entity for performing signing that is able to handle all supported target types.
 pub struct UnifiedSigner<'key> {
@@ -39,10 +46,12 @@ impl<'key> UnifiedSigner<'key> {
 
         match PathType::from_path(input_path)? {
             PathType::Bundle => self.sign_bundle(input_path, output_path),
+            #[cfg(feature = "dmg")]
             PathType::Dmg => self.sign_dmg(input_path, output_path),
             PathType::MachO => self.sign_macho(input_path, output_path),
+            #[cfg(feature = "xar")]
             PathType::Xar => self.sign_xar(input_path, output_path),
-            PathType::Zip | PathType::Other => Err(AppleCodesignError::UnrecognizedPathType),
+            _ => Err(AppleCodesignError::UnrecognizedPathType),
         }
     }
 
@@ -100,6 +109,7 @@ impl<'key> UnifiedSigner<'key> {
     }
 
     /// Sign a `.dmg` file.
+    #[cfg(feature = "dmg")]
     pub fn sign_dmg(
         &self,
         input_path: impl AsRef<Path>,
@@ -172,6 +182,7 @@ impl<'key> UnifiedSigner<'key> {
         Ok(())
     }
 
+    #[cfg(feature = "xar")]
     pub fn sign_xar(
         &self,
         input_path: impl AsRef<Path>,

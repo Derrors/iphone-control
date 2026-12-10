@@ -2,8 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+#[cfg(feature = "remote-signing")]
+use crate::remote_signing::RemoteSignError;
 use {
-    crate::{macho_universal::UniversalMachOError, remote_signing::RemoteSignError},
+    crate::macho_universal::UniversalMachOError,
     cryptographic_message_syntax::CmsError,
     std::path::PathBuf,
     thiserror::Error,
@@ -25,6 +27,7 @@ pub enum AppleCodesignError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[cfg(feature = "cli")]
     #[error("CLI error: {0}")]
     CliDialoguer(#[from] dialoguer::Error),
 
@@ -49,9 +52,16 @@ pub enum AppleCodesignError {
     #[error("CMS error: {0}")]
     Cms(#[from] CmsError),
 
+    #[cfg(any(
+        feature = "cli",
+        feature = "notarize",
+        feature = "remote-signing",
+        feature = "stapling"
+    ))]
     #[error("JSON serialization error: {0}")]
     SerdeJson(#[from] serde_json::Error),
 
+    #[cfg(any(feature = "cli", feature = "reader-inspect"))]
     #[error("YAML serialization error: {0}")]
     SerdeYaml(#[from] serde_yaml::Error),
 
@@ -67,6 +77,7 @@ pub enum AppleCodesignError {
     #[error("certificate decode error: {0}")]
     CertificateDecode(bcder::decode::DecodeError<std::convert::Infallible>),
 
+    #[cfg(any(feature = "cli", feature = "remote-signing"))]
     #[error("PEM error: {0}")]
     CertificatePem(pem::PemError),
 
@@ -88,9 +99,11 @@ pub enum AppleCodesignError {
     #[error("error parsing version string: {0}")]
     VersionParse(#[from] semver::Error),
 
+    #[cfg(feature = "xar")]
     #[error("XAR error: {0}")]
     Xar(#[from] apple_xar::Error),
 
+    #[cfg(feature = "xar")]
     #[error("Apple flat package error: {0}")]
     FlatPackage(#[from] apple_flat_package::Error),
 
@@ -228,7 +241,7 @@ pub enum AppleCodesignError {
     #[error("error parsing PFX data: {0}")]
     PfxParseError(String),
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "os-keychain"))]
     #[error("SecurityFramework error: {0}")]
     SecurityFramework(#[from] security_framework::base::Error),
 
@@ -268,12 +281,15 @@ pub enum AppleCodesignError {
     #[error("walkdir error: {0}")]
     WalkDir(#[from] walkdir::Error),
 
+    #[cfg(feature = "notarize")]
     #[error("zip error: {0}")]
     ZipError(#[from] zip::result::ZipError),
 
+    #[cfg(feature = "reader-inspect")]
     #[error("error writing app metadata XML: {0}")]
     AppMetadataXml(xml::writer::Error),
 
+    #[cfg(feature = "reader-inspect")]
     #[error("error writing XML: {0}")]
     XmlWrite(xml::writer::Error),
 
@@ -365,9 +381,11 @@ pub enum AppleCodesignError {
     #[error("internal API / logic error: {0}")]
     LogicError(String),
 
+    #[cfg(feature = "notarize")]
     #[error("zip structs error: {0}")]
     ZipStructs(#[from] zip_structs::zip_error::ZipReadError),
 
+    #[cfg(feature = "remote-signing")]
     #[error("remote signing error: {0}")]
     RemoteSign(#[from] RemoteSignError),
 
@@ -392,6 +410,7 @@ pub enum AppleCodesignError {
     #[error("plist: {0}")]
     Plist(#[from] plist::Error),
 
+    #[cfg(feature = "cli")]
     #[error("config error: {0:?}")]
     Figment(#[from] figment::Error),
 

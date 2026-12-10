@@ -129,7 +129,8 @@ static POLICY_NOTARIZED_INSTALLER: Lazy<CodeRequirementExpression<'static>> = La
 /// * `developer-id-notarized-executable`
 /// * `developer-id-notarized-installer`
 #[allow(clippy::enum_variant_names)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum ExecutionPolicy {
     /// Code is signed by a certificate authorized for signing Mac applications or
     /// installers and that certificate was issued by
@@ -391,6 +392,7 @@ mod test {
     const DEVELOPER_ID_TEXT: &str = "(anchor apple generic) and ((certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */) and ((certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */) and (certificate leaf[subject.OU] = \"MK22MZP987\")))";
     const WWDR_TEXT: &str = "(anchor apple generic) and ((certificate leaf[subject.CN] = \"Apple Development: Gregory Szorc (DD5YMVP48D)\") and (certificate 1[field.1.2.840.113635.100.6.2.1] /* exists */))";
 
+    #[cfg(any(feature = "cli", feature = "remote-signing"))]
     fn load_unified_pem(pem_data: &[u8]) -> CapturedX509Certificate {
         pem::parse_many(pem_data)
             .unwrap()
@@ -432,6 +434,7 @@ mod test {
         );
     }
 
+    #[cfg(any(feature = "cli", feature = "remote-signing"))]
     #[test]
     fn non_apple_signed() {
         let self_signed = load_unified_pem(include_bytes!(
@@ -522,6 +525,7 @@ mod test {
         );
     }
 
+    #[cfg(any(feature = "cli", feature = "remote-signing"))]
     #[test]
     fn self_signed_auto_derive() {
         let apple_development = load_unified_pem(include_bytes!(

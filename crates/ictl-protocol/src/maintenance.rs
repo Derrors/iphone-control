@@ -3,7 +3,6 @@
 use std::ffi::OsString;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 /// The host's own directory for what isn't any one installation's: the maintenance lock, the instance registry's
@@ -15,11 +14,7 @@ pub fn host_dir() -> io::Result<PathBuf> {
 }
 
 fn lock(dir: &Path, operation: libc::c_int) -> io::Result<ictl_fs::FileLock> {
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    let owner = dir.metadata()?;
-    if owner.uid() != unsafe { libc::geteuid() } || owner.mode() & 0o022 != 0 {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "unsafe host maintenance directory"));
-    }
+    ictl_fs::ensure_private_dir(dir)?;
     let path = dir.join("maintenance.lock");
     // Separate open file descriptions, including within the same process, conflict.
     let res = if operation == libc::LOCK_EX {
@@ -54,7 +49,7 @@ pub fn exclusive() -> io::Result<ictl_fs::FileLock> {
 }
 
 fn pending(dir: &Path) -> io::Result<Option<PathBuf>> {
-    let data = match std::fs::read(dir.join("maintenance.pending")) {
+    let data = match ictl_fs::read_no_follow(&dir.join("maintenance.pending")) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -63,7 +58,11 @@ fn pending(dir: &Path) -> io::Result<Option<PathBuf>> {
     if !path.is_absolute() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid maintenance journal path"));
     }
-    Ok(path.try_exists()?.then_some(path))
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => Ok(Some(path)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Called under the exclusive lease, before the durable transaction journal is created.
@@ -192,5 +191,44 @@ mod tests {
         // Root returns SYSTEM_DATA_DIR even with missing or empty HOME
         assert_eq!(env(true, &[]).host_dir().unwrap(), PathBuf::from(crate::SYSTEM_DATA_DIR));
         assert_eq!(env(true, &[("HOME", "")]).host_dir().unwrap(), PathBuf::from(crate::SYSTEM_DATA_DIR));
+    }
+
+    #[test]
+    fn maintenance_lock_tightens_permissive_dir_and_rejects_symlinks() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let root = std::env::temp_dir().join(format!("ictl-maint-sec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Owned directory with 0o775 permissions is tightened to 0o700, parent synced, and lock succeeds.
+        let wide = root.join("wide");
+        std::fs::create_dir(&wide).unwrap();
+        std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o775)).unwrap();
+        ictl_fs::take_synced_dirs();
+        let lease = shared_in(&wide).unwrap();
+        drop(lease);
+        assert_eq!(std::fs::symlink_metadata(&wide).unwrap().mode() & 0o777, 0o700);
+        assert!(ictl_fs::take_synced_dirs().contains(&root));
+
+        // 2. Symlink maintenance directory (pointing to a real dir or dangling) is refused with PermissionDenied.
+        let real = root.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = root.join("link");
+        symlink(&real, &link).unwrap();
+        assert_eq!(shared_in(&link).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(lock(&link, libc::LOCK_EX).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+
+        let dangling = root.join("dangling");
+        symlink(root.join("missing"), &dangling).unwrap();
+        assert_eq!(shared_in(&dangling).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+
+        // 3. Symlink `maintenance.pending` inside a valid directory is refused rather than followed.
+        let fake_journal = root.join("outside-journal");
+        std::fs::write(&fake_journal, b"/tmp/some-journal").unwrap();
+        symlink(&fake_journal, wide.join("maintenance.pending")).unwrap();
+        assert!(shared_in(&wide).is_err(), "symlink maintenance.pending must be refused");
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

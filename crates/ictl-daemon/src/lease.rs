@@ -11,7 +11,7 @@
 
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileExt};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -137,17 +137,12 @@ fn path(dir: &Path, udid: &str) -> io::Result<PathBuf> {
     Ok(dir.join(format!("{}.lock", udid.to_ascii_uppercase())))
 }
 
-/// A shared directory of the data root, made this user's alone when it is made
-pub(crate) fn ensure_dir(dir: &Path) -> io::Result<()> {
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
-}
-
 const CLAIM_ATTEMPTS: usize = 3;
 const CLAIM_RETRY_GAP: std::time::Duration = std::time::Duration::from_millis(5);
 
 fn open_lease_file(dir: &Path, udid: &str) -> io::Result<File> {
     let p = path(dir, udid)?;
-    ensure_dir(dir)?;
+    ictl_fs::ensure_private_dir(dir)?;
     // std opens with O_CLOEXEC: a child the daemon starts doesn't keep the lease after it ends
     ictl_fs::open_lock_file(&p, 0o600)
 }
@@ -233,7 +228,11 @@ fn live_hint(file: &File) -> Option<Holder> {
 /// What the holder of `udid`'s lease says of itself, without taking it; `None` when no one holds it, the hint can't
 /// be read, or the recorded PID has already exited
 pub fn holder(dir: &Path, udid: &str) -> Option<Holder> {
-    let file = File::open(path(dir, udid).ok()?).ok()?;
+    let target: PathBuf = dir.components().collect();
+    if !std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_dir()) {
+        return None;
+    }
+    let file = ictl_fs::open_read_no_follow(&path(&target, udid).ok()?).ok()?;
     let probe = file.try_clone().ok()?;
     // held: a shared lock fails with WouldBlock while an exclusive lock is held; any other error is treated as unknown.
     match ictl_fs::FileLock::try_lock_shared_file(probe) {
@@ -427,5 +426,51 @@ mod tests {
         );
         drop(lease);
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn lease_tightens_permissive_dir_and_rejects_symlinks() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let root = dir();
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Owned directory with 0o775 mode is tightened to 0o700, parent synced, and claim succeeds.
+        let wide = root.join("devices");
+        std::fs::create_dir(&wide).unwrap();
+        std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o775)).unwrap();
+        ictl_fs::take_synced_dirs();
+        let Claim::Got(lease) = try_claim(&wide, "AAAA", Holder::instance("default")).unwrap() else {
+            panic!("claim must succeed after tightening 0o775 dir");
+        };
+        assert_eq!(std::fs::symlink_metadata(&wide).unwrap().mode() & 0o777, 0o700);
+        assert!(ictl_fs::take_synced_dirs().contains(&root));
+        drop(lease);
+
+        // 2. Symlink directory is refused by try_claim, try_claim_async, and ignored by holder().
+        let link_dir = root.join("devices-link");
+        symlink(&wide, &link_dir).unwrap();
+        assert_eq!(
+            try_claim(&link_dir, "AAAA", Holder::instance("default")).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            try_claim_async(&link_dir, "AAAA", Holder::instance("default")).await.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let Claim::Got(held) = try_claim(&wide, "AAAA", Holder::instance("default")).unwrap() else { panic!() };
+        assert_eq!(holder(&link_dir, "AAAA"), None, "holder() must refuse symlink directory");
+        drop(held);
+
+        // 3. Symlink lock file is refused by try_claim and ignored by holder().
+        let outside = root.join("outside.lock");
+        let outside_lock = ictl_fs::FileLock::try_lock_exclusive(&outside).unwrap();
+        write_hint(outside_lock.file(), &Holder::instance("victim")).unwrap();
+        symlink(&outside, wide.join("BBBB.lock")).unwrap();
+        assert!(try_claim(&wide, "BBBB", Holder::instance("default")).is_err());
+        assert_eq!(holder(&wide, "BBBB"), None, "holder() must not follow symlink lock file");
+        drop(outside_lock);
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use ictl_device::Tunnel;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::broadcast::error::RecvError;
 
@@ -202,6 +202,10 @@ const REOPEN_AFTER: Duration = Duration::from_millis(200);
 /// … this many times in a row without a frame in between; then the page reconnects. Unlocking holds the device until
 /// it is done, so a page waits for it once however often the session closes meanwhile
 const REOPEN_TRIES: u32 = 10;
+/// Maximum time a blocked write on [`Daemon::screen_stream`] may make zero forward progress (peer reads 0 bytes with a
+/// full socket buffer) before closing the stream and releasing its viewer count and admission pass. Slow links that
+/// keep draining bytes reset the timer on every write step, and still screens with no outgoing frames never start it.
+const SCREEN_STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One watching page: counted while it lives, so the HID session isn't closed under it. The flag: in low-bandwidth
 /// mode (`Inner::low_bandwidth_viewers`)
@@ -248,19 +252,208 @@ pub(crate) fn drop_test_viewer(daemon: Arc<Daemon>, low_bandwidth: bool) {
 
 /// Returns once the page's side of the connection closes. What it sends meanwhile (keyframe requests) is dropped: a
 /// reopened stream asks for a keyframe anyway
-async fn page_gone(reader: &mut tokio::io::BufReader<OwnedReadHalf>) {
+async fn page_gone<R: AsyncRead + Unpin>(reader: &mut R) {
     let mut b = [0u8; 64];
     while matches!(reader.read(&mut b).await, Ok(n) if n > 0) {}
+}
+
+/// Writes all of `data` to `w`, requiring at least one byte of forward progress within `idle` per write step (and
+/// flush) while racing `revoked` so device switches and daemon shutdown cancel blocked writes immediately.
+async fn write_with_progress<W, F>(w: &mut W, mut data: &[u8], idle: Duration, mut revoked: Pin<&mut F>) -> bool
+where
+    W: AsyncWrite + Unpin,
+    F: Future<Output = ()>,
+{
+    while !data.is_empty() {
+        let step = tokio::select! {
+            biased;
+            () = revoked.as_mut() => return false,
+            r = tokio::time::timeout(idle, w.write(data)) => r,
+        };
+        match step {
+            Ok(Ok(n)) if n > 0 => data = &data[n..],
+            Ok(Ok(_)) | Ok(Err(_)) => return false,
+            Err(_) => {
+                tracing::debug!("screen stream write timed out after {idle:?} with no progress");
+                return false;
+            }
+        }
+    }
+    let flushed = tokio::select! {
+        biased;
+        () = revoked.as_mut() => return false,
+        r = tokio::time::timeout(idle, w.flush()) => r,
+    };
+    match flushed {
+        Ok(Ok(())) => true,
+        Ok(Err(_)) => false,
+        Err(_) => {
+            tracing::debug!("screen stream flush timed out after {idle:?} with no progress");
+            false
+        }
+    }
+}
+
+trait FeedHandle<R: AsyncRead + Unpin> {
+    fn request_keyframe(&self);
+    async fn reopen<F: Future<Output = ()>>(
+        &mut self,
+        reader: &mut R,
+        pass: &crate::admission::Pass,
+        revoked: Pin<&mut F>,
+    ) -> Option<tokio::sync::broadcast::Receiver<ictl_device::ScreenFrame>>;
+}
+
+struct DaemonFeed {
+    daemon: Arc<Daemon>,
+    feed: ictl_device::ScreenFeed,
+    expect_udid: Option<String>,
+    low_bandwidth: bool,
+}
+
+impl<R: AsyncRead + Unpin> FeedHandle<R> for DaemonFeed {
+    fn request_keyframe(&self) {
+        self.feed.request_keyframe();
+    }
+
+    async fn reopen<F: Future<Output = ()>>(
+        &mut self,
+        reader: &mut R,
+        pass: &crate::admission::Pass,
+        revoked: Pin<&mut F>,
+    ) -> Option<tokio::sync::broadcast::Receiver<ictl_device::ScreenFrame>> {
+        let (f, sub) =
+            self.daemon.reopen_feed(reader, self.expect_udid.as_deref(), self.low_bandwidth, pass, revoked).await?;
+        self.feed = f;
+        Some(sub)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_screen_stream<R, W, S>(
+    mut reader: R,
+    mut w: W,
+    mut source: S,
+    mut frames: tokio::sync::broadcast::Receiver<ictl_device::ScreenFrame>,
+    viewer: Viewer,
+    pass: crate::admission::Pass,
+    mut rotations: tokio::sync::watch::Receiver<Option<u32>>,
+    write_timeout: Duration,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+    S: FeedHandle<R>,
+{
+    let _viewer = viewer;
+    let revoked = pass.revoked();
+    tokio::pin!(revoked);
+    let mut line = serde_json::to_string(&Response::text("streaming")).unwrap_or_default();
+    line.push('\n');
+    if !write_with_progress(&mut w, line.as_bytes(), write_timeout, revoked.as_mut()).await {
+        return;
+    }
+    source.request_keyframe();
+    // media streams that closed one after the other without a frame in between
+    let mut reopened = 0;
+    // nothing decodes before a keyframe (and the config message it brings)
+    let mut need_key = true;
+    let mut codec: Option<String> = None;
+    let mut rotation: Option<u32> = None;
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut buf = [0u8; 64];
+    loop {
+        let out = tokio::select! {
+            r = frames.recv() => match r {
+                Ok(f) => {
+                    reopened = 0;
+                    let (out, ask_keyframe) = encode_screen_frame(&f, &mut need_key, &mut codec);
+                    if ask_keyframe {
+                        source.request_keyframe();
+                    }
+                    let Some(out) = out else {
+                        continue;
+                    };
+                    out
+                }
+                // this connection fell more than the feed's buffer behind: go on from the next keyframe
+                Err(RecvError::Lagged(_)) => {
+                    need_key = true;
+                    source.request_keyframe();
+                    continue;
+                }
+                // the HID session (and its media stream) closed: wait for the next one on this connection. Not
+                // forever: a stream that closes again and again without a frame is given up (the viewer reconnects)
+                Err(RecvError::Closed) => {
+                    reopened += 1;
+                    if reopened > REOPEN_TRIES {
+                        return;
+                    }
+                    let Some(sub) = source.reopen(&mut reader, &pass, revoked.as_mut()).await else {
+                        return;
+                    };
+                    frames = sub;
+                    need_key = true;
+                    source.request_keyframe();
+                    continue;
+                }
+            },
+            // switching devices: the page connects again, to the new one
+            () = &mut revoked => return,
+            r = reader.read(&mut buf) => match r {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    if buf[..n].contains(&SCREEN_KEYFRAME) {
+                        source.request_keyframe();
+                    }
+                    continue;
+                }
+            },
+            _ = tick.tick() => {
+                // still waiting for a keyframe: ask again. One asked for right as the stream starts can be
+                // ignored by the phone, and the stream's own first keyframe may have passed before subscribing
+                if need_key {
+                    source.request_keyframe();
+                }
+                continue;
+            }
+            r = rotations.changed() => {
+                if r.is_err() {
+                    return;
+                }
+                let Some(r) = *rotations.borrow_and_update() else { continue };
+                if rotation == Some(r) {
+                    continue;
+                }
+                rotation = Some(r);
+                ScreenMsg::Info.frame(serde_json::json!({ "rotation": r }).to_string().as_bytes())
+            }
+        };
+        // A page that stopped reading must release its device lease/viewer count even when the socket buffer stays full.
+        if !write_with_progress(&mut w, &out, write_timeout, revoked.as_mut()).await {
+            return;
+        }
+    }
 }
 
 impl Daemon {
     /// Serves one [`crate::protocol::Request::ScreenStream`] connection until either side closes it
     pub(crate) async fn screen_stream(
         self: &Arc<Self>,
-        mut reader: tokio::io::BufReader<OwnedReadHalf>,
+        reader: tokio::io::BufReader<OwnedReadHalf>,
+        w: OwnedWriteHalf,
+        expect_udid: Option<String>,
+        low_bandwidth: bool,
+    ) {
+        self.screen_stream_with_timeout(reader, w, expect_udid, low_bandwidth, SCREEN_STREAM_WRITE_TIMEOUT).await;
+    }
+
+    async fn screen_stream_with_timeout(
+        self: &Arc<Self>,
+        reader: tokio::io::BufReader<OwnedReadHalf>,
         mut w: OwnedWriteHalf,
         expect_udid: Option<String>,
         low_bandwidth: bool,
+        write_timeout: Duration,
     ) {
         // held while the stream runs; a switch to another device ends it ([`crate::admission`])
         let opened = match self.gate.admit(None) {
@@ -272,114 +465,15 @@ impl Daemon {
             Err(e) => {
                 let mut line = serde_json::to_string(&Response::error(e)).unwrap_or_default();
                 line.push('\n');
-                let _ = w.write_all(line.as_bytes()).await;
+                let _ = tokio::time::timeout(write_timeout, w.write_all(line.as_bytes())).await;
                 return;
             }
         };
-        let mut line = serde_json::to_string(&Response::text("streaming")).unwrap_or_default();
-        line.push('\n');
-        if w.write_all(line.as_bytes()).await.is_err() {
-            return;
-        }
-        let _viewer = viewer;
-        let mut feed = feed;
         // stopped already (the HID session closed meanwhile): the viewer reconnects
-        let Some(mut frames) = feed.subscribe() else { return };
-        feed.request_keyframe();
-        // media streams that closed one after the other without a frame in between
-        let mut reopened = 0;
-        // nothing decodes before a keyframe (and the config message it brings)
-        let mut need_key = true;
-        let mut codec: Option<String> = None;
-        let mut rotation: Option<u32> = None;
-        let mut rotations = self.watch_rotation();
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
-        let mut buf = [0u8; 64];
-        let revoked = pass.revoked();
-        tokio::pin!(revoked);
-        loop {
-            let out = tokio::select! {
-                r = frames.recv() => match r {
-                    Ok(f) => {
-                        reopened = 0;
-                        let (out, ask_keyframe) = encode_screen_frame(&f, &mut need_key, &mut codec);
-                        if ask_keyframe {
-                            feed.request_keyframe();
-                        }
-                        let Some(out) = out else {
-                            continue;
-                        };
-                        out
-                    }
-                    // this connection fell more than the feed's buffer behind: go on from the next keyframe
-                    Err(RecvError::Lagged(_)) => {
-                        need_key = true;
-                        feed.request_keyframe();
-                        continue;
-                    }
-                    // the HID session (and its media stream) closed: wait for the next one on this connection. Not
-                    // forever: a stream that closes again and again without a frame is given up (the viewer reconnects)
-                    Err(RecvError::Closed) => {
-                        reopened += 1;
-                        if reopened > REOPEN_TRIES {
-                            return;
-                        }
-                        let Some((f, sub)) = self
-                            .reopen_feed(
-                                &mut reader,
-                                expect_udid.as_deref(),
-                                low_bandwidth,
-                                &pass,
-                                revoked.as_mut(),
-                            )
-                            .await
-                        else {
-                            return;
-                        };
-                        (feed, frames) = (f, sub);
-                        need_key = true;
-                        feed.request_keyframe();
-                        continue;
-                    }
-                },
-                // switching devices: the page connects again, to the new one
-                () = &mut revoked => return,
-                r = reader.read(&mut buf) => match r {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => {
-                        if buf[..n].contains(&SCREEN_KEYFRAME) {
-                            feed.request_keyframe();
-                        }
-                        continue;
-                    }
-                },
-                _ = tick.tick() => {
-                    // still waiting for a keyframe: ask again. One asked for right as the stream starts can be
-                    // ignored by the phone, and the stream's own first keyframe may have passed before subscribing
-                    if need_key {
-                        feed.request_keyframe();
-                    }
-                    continue;
-                }
-                r = rotations.changed() => {
-                    if r.is_err() {
-                        return;
-                    }
-                    let Some(r) = *rotations.borrow_and_update() else { continue };
-                    if rotation == Some(r) {
-                        continue;
-                    }
-                    rotation = Some(r);
-                    ScreenMsg::Info.frame(serde_json::json!({ "rotation": r }).to_string().as_bytes())
-                }
-            };
-            // A page that stopped reading must release its device lease even with a full socket.
-            tokio::select! {
-                biased;
-                () = &mut revoked => return,
-                written = w.write_all(&out) => if written.is_err() { return },
-            }
-        }
+        let Some(frames) = feed.subscribe() else { return };
+        let rotations = self.watch_rotation();
+        let source = DaemonFeed { daemon: self.clone(), feed, expect_udid, low_bandwidth };
+        run_screen_stream(reader, w, source, frames, viewer, pass, rotations, write_timeout).await;
     }
 
     /// Subscribes to shared interface rotation updates and ensures the single rotation sampler is running.
@@ -421,9 +515,9 @@ impl Daemon {
     /// Only the wait races `revoked` and the page going away (`reader` at its end): a page that closes during an unlock
     /// doesn't get the stream opened again for nobody. Once the device lock is taken nothing is cancelled: opening the
     /// HID session must not stop halfway (a media stream started and never stopped, see `Tunnel::hid`)
-    async fn reopen_feed<F: Future<Output = ()>>(
+    async fn reopen_feed<R: AsyncRead + Unpin, F: Future<Output = ()>>(
         self: &Arc<Self>,
-        reader: &mut tokio::io::BufReader<OwnedReadHalf>,
+        reader: &mut R,
         expect_udid: Option<&str>,
         low_bandwidth: bool,
         pass: &crate::admission::Pass,
@@ -1079,5 +1173,265 @@ mod tests {
         let (out, ask) = encode_screen_frame(&delta, &mut need_key, &mut codec);
         assert!(out.is_some());
         assert!(!ask);
+    }
+
+    struct DummyFeed;
+
+    impl<R: AsyncRead + Unpin> FeedHandle<R> for DummyFeed {
+        fn request_keyframe(&self) {}
+
+        async fn reopen<F: Future<Output = ()>>(
+            &mut self,
+            _reader: &mut R,
+            _pass: &crate::admission::Pass,
+            _revoked: Pin<&mut F>,
+        ) -> Option<tokio::sync::broadcast::Receiver<ictl_device::ScreenFrame>> {
+            None
+        }
+    }
+
+    fn decodable_keyframe(extra_bytes: usize) -> ictl_device::ScreenFrame {
+        let vps = [0u8, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01, 0xFF];
+        let sps = [
+            0u8, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xB0, 0x00, 0x00, 0x03, 0x00, 0x00,
+            0x03, 0x00, 0x96, 0xA0, 0x02,
+        ];
+        let pps = [0u8, 0, 0, 1, 0x44, 0x01, 0xC1, 0x72, 0xB4];
+        let idr = [0u8, 0, 0, 1, 0x28, 0x01, 0xAF];
+        let mut data = Vec::with_capacity(vps.len() + sps.len() + pps.len() + idr.len() + extra_bytes);
+        data.extend_from_slice(&vps);
+        data.extend_from_slice(&sps);
+        data.extend_from_slice(&pps);
+        data.extend_from_slice(&idr);
+        data.resize(data.len() + extra_bytes, 0xAA);
+        ictl_device::ScreenFrame { key: true, data: Arc::new(data) }
+    }
+
+    #[tokio::test]
+    async fn screen_stream_write_timeout_disconnects_stalled_peer_and_releases_viewer_and_pass() {
+        assert_eq!(SCREEN_STREAM_WRITE_TIMEOUT, Duration::from_secs(30));
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (d, dir) = test_daemon("screen-write-timeout");
+                {
+                    let mut g = d.inner.lock().await;
+                    g.session.screen_viewers = 1;
+                    g.session.low_bandwidth_viewers = 1;
+                }
+                let pass = d.gate.admit(None).unwrap();
+                let viewer = Viewer(d.clone(), true);
+                let (frame_tx, frame_rx) = tokio::sync::broadcast::channel(8);
+                let (_rot_tx, rot_rx) = tokio::sync::watch::channel(None);
+                let (server_io, mut peer_io) = tokio::io::duplex(64);
+                let (server_r, server_w) = tokio::io::split(server_io);
+
+                let task = tokio::task::spawn_local(run_screen_stream(
+                    server_r,
+                    server_w,
+                    DummyFeed,
+                    frame_rx,
+                    viewer,
+                    pass,
+                    rot_rx,
+                    Duration::from_millis(40),
+                ));
+
+                // Push a keyframe larger than the 64-byte duplex buffer while the peer never reads (socket kept open).
+                frame_tx.send(decodable_keyframe(256)).unwrap();
+
+                tokio::time::timeout(Duration::from_secs(2), task)
+                    .await
+                    .expect("stalled screen_stream peer must be disconnected after write_timeout")
+                    .unwrap();
+
+                // Wait for the Viewer::drop task to run on the LocalSet and decrement both viewer counters.
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        let (sv, lw) = {
+                            let g = d.inner.lock().await;
+                            (g.session.screen_viewers, g.session.low_bandwidth_viewers)
+                        };
+                        if sv == 0 && lw == 0 {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("Viewer::drop must release screen_viewers and low_bandwidth_viewers");
+
+                // Admission pass was released, so in_progress is 0 and drain returns immediately.
+                assert_eq!(d.gate.in_progress(), 0, "admission pass must be released on write timeout");
+                d.gate.drain(Duration::from_secs(1)).await.expect("pass released");
+
+                // Peer drains buffered bytes and observes clean EOF from server closing its write half.
+                let mut rest = Vec::new();
+                tokio::time::timeout(Duration::from_secs(1), peer_io.read_to_end(&mut rest))
+                    .await
+                    .expect("peer must observe EOF after timeout disconnect")
+                    .unwrap();
+
+                crate::core::tests::cleanup_test_daemon(&d, dir);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn screen_stream_slow_reader_making_progress_and_still_screen_are_not_disconnected() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (d, dir) = test_daemon("screen-slow-progress");
+                {
+                    let mut g = d.inner.lock().await;
+                    g.session.screen_viewers = 1;
+                }
+                let pass = d.gate.admit(None).unwrap();
+                let viewer = Viewer(d.clone(), false);
+                let (frame_tx, frame_rx) = tokio::sync::broadcast::channel(8);
+                let (rot_tx, rot_rx) = tokio::sync::watch::channel(None);
+                // 16-byte buffer forces dozens of partial writes across a ~400-byte keyframe.
+                let (server_io, mut peer_io) = tokio::io::duplex(16);
+                let (server_r, server_w) = tokio::io::split(server_io);
+
+                let write_timeout = Duration::from_millis(80);
+                let task = tokio::task::spawn_local(run_screen_stream(
+                    server_r,
+                    server_w,
+                    DummyFeed,
+                    frame_rx,
+                    viewer,
+                    pass,
+                    rot_rx,
+                    write_timeout,
+                ));
+
+                // 1. Send a ~400-byte keyframe while the peer reads only 16 bytes every 15 ms (~400 ms total,
+                //    well over write_timeout = 80 ms). Forward progress resets the idle timer on every write step.
+                let kf = decodable_keyframe(360);
+                let expected_key_len = kf.data.len();
+                frame_tx.send(kf).unwrap();
+
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 16];
+                // Read until newline ("streaming\n") + Config frame + Key frame are all received.
+                let mut got_streaming = false;
+                let mut got_config = false;
+                let mut got_key_len = None;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                while got_key_len.is_none() {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    let n = tokio::time::timeout_at(deadline, peer_io.read(&mut chunk))
+                        .await
+                        .expect("slow progress read timed out")
+                        .unwrap();
+                    assert!(n > 0, "stream disconnected prematurely during steady slow reads");
+                    buf.extend_from_slice(&chunk[..n]);
+                    if !got_streaming && let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                        let line = std::str::from_utf8(&buf[..pos]).unwrap();
+                        assert!(line.contains("streaming"), "unexpected header line: {line}");
+                        buf.drain(..=pos);
+                        got_streaming = true;
+                    }
+                    while got_streaming && buf.len() >= 5 {
+                        let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+                        if buf.len() < 5 + len {
+                            break;
+                        }
+                        let kind = buf[0];
+                        buf.drain(..5 + len);
+                        if kind == ScreenMsg::Config as u8 {
+                            got_config = true;
+                        } else if kind == ScreenMsg::Key as u8 {
+                            got_key_len = Some(len);
+                        }
+                    }
+                }
+                assert!(got_config, "expected Config before Key");
+                assert_eq!(got_key_len, Some(expected_key_len));
+
+                // 2. Still screen: wait > 2.5 * write_timeout with zero frames; stream must remain alive and deliver
+                //    a subsequent rotation update and delta frame.
+                tokio::time::sleep(Duration::from_millis(220)).await;
+                assert!(!task.is_finished(), "still screen must not trigger write timeout");
+
+                rot_tx.send(Some(90)).unwrap();
+                let delta_bytes = vec![0u8, 0, 0, 1, 0x02, 0x01, 0x90];
+                frame_tx.send(ictl_device::ScreenFrame { key: false, data: Arc::new(delta_bytes.clone()) }).unwrap();
+
+                let mut got_info = false;
+                let mut got_delta = false;
+                let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+                while !(got_info && got_delta) {
+                    let n = tokio::time::timeout_at(deadline2, peer_io.read(&mut chunk))
+                        .await
+                        .expect("post-idle read timed out")
+                        .unwrap();
+                    assert!(n > 0, "stream closed during still screen");
+                    buf.extend_from_slice(&chunk[..n]);
+                    while buf.len() >= 5 {
+                        let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+                        if buf.len() < 5 + len {
+                            break;
+                        }
+                        let kind = buf[0];
+                        let body: Vec<u8> = buf.drain(..5 + len).skip(5).collect();
+                        if kind == ScreenMsg::Info as u8 {
+                            assert!(std::str::from_utf8(&body).unwrap().contains("90"));
+                            got_info = true;
+                        } else if kind == ScreenMsg::Delta as u8 {
+                            assert_eq!(body, delta_bytes);
+                            got_delta = true;
+                        }
+                    }
+                }
+
+                drop(peer_io);
+                tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+                crate::core::tests::cleanup_test_daemon(&d, dir);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn screen_stream_revoked_exits_blocked_write_immediately() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (d, dir) = test_daemon("screen-revoke-blocked");
+                {
+                    let mut g = d.inner.lock().await;
+                    g.session.screen_viewers = 1;
+                }
+                let pass = d.gate.admit(None).unwrap();
+                let viewer = Viewer(d.clone(), false);
+                let (frame_tx, frame_rx) = tokio::sync::broadcast::channel(8);
+                let (_rot_tx, rot_rx) = tokio::sync::watch::channel(None);
+                let (server_io, _stalled_peer) = tokio::io::duplex(32);
+                let (server_r, server_w) = tokio::io::split(server_io);
+
+                let task = tokio::task::spawn_local(run_screen_stream(
+                    server_r,
+                    server_w,
+                    DummyFeed,
+                    frame_rx,
+                    viewer,
+                    pass,
+                    rot_rx,
+                    Duration::from_secs(10),
+                ));
+
+                frame_tx.send(decodable_keyframe(256)).unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert!(!task.is_finished(), "stream should be blocked on write, not exited yet");
+
+                d.gate.revoke_streams();
+                tokio::time::timeout(Duration::from_millis(500), task)
+                    .await
+                    .expect("revoking streams must interrupt blocked write immediately without waiting for timeout")
+                    .unwrap();
+
+                crate::core::tests::cleanup_test_daemon(&d, dir);
+            })
+            .await;
     }
 }

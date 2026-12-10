@@ -1725,6 +1725,7 @@ version = "0.4.1"
 dependencies = [
  "libc",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

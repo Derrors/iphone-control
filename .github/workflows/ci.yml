@@ -47,6 +47,9 @@ jobs:
       # 回归清单里点名的测试都还在（改名、删掉后清单会指向不存在的测试）
       - name: Regression cases name existing tests
         run: python3 tests/check_regression_cases.py
+      # 防止 apple-codesign 裁剪掉的未用/漏洞依赖（spake2、crypto-bigint 0.5.5 等）回流进 Cargo.lock
+      - name: Cargo.lock excludes pruned vulnerable dependencies
+        run: python3 tests/check_cargo_lock.py
       # 真机脚本的解析和断言也需离线验证，无需连接设备或安装 MCP SDK。
       - name: Device test helper unit tests
         run: python3 -m unittest discover -s tests/device -p 'test_*.py'

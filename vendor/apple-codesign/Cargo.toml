@@ -39,6 +39,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "rcodesign"
 path = "src/main.rs"
+required-features = ["cli"]
 
 [dependencies.anyhow]
 version = "1.0.93"
@@ -52,9 +53,11 @@ version = "0.21.0"
 
 [dependencies.apple-flat-package]
 version = "0.20.0"
+optional = true
 
 [dependencies.apple-xar]
 version = "0.20.0"
+optional = true
 
 [dependencies.aws-config]
 version = "1.5.10"
@@ -90,6 +93,7 @@ version = "0.4.38"
 [dependencies.clap]
 version = "4.5.21"
 features = ["derive"]
+optional = true
 
 [dependencies.cryptographic-message-syntax]
 version = "0.27.0"
@@ -100,15 +104,19 @@ features = ["alloc"]
 
 [dependencies.dialoguer]
 version = "0.12.0"
+optional = true
 
 [dependencies.difference]
 version = "2.0.0"
+optional = true
 
 [dependencies.digest]
 version = "0.10.7"
+optional = true
 
 [dependencies.dirs]
 version = "5.0.1"
+optional = true
 
 [dependencies.elliptic-curve]
 version = "0.13.8"
@@ -116,9 +124,11 @@ features = [
     "arithmetic",
     "pkcs8",
 ]
+optional = true
 
 [dependencies.env_logger]
 version = "0.11.5"
+optional = true
 
 [dependencies.figment]
 version = "0.10.19"
@@ -126,6 +136,7 @@ features = [
     "env",
     "toml",
 ]
+optional = true
 
 [dependencies.filetime]
 version = "0.2.25"
@@ -142,15 +153,13 @@ version = "0.4.3"
 [dependencies.log]
 version = "0.4.22"
 
-[dependencies.md-5]
-version = "0.10.6"
-
 [dependencies.minicbor]
 version = "0.25.1"
 features = [
     "derive",
     "std",
 ]
+optional = true
 
 [dependencies.num-traits]
 version = "0.2.19"
@@ -170,6 +179,7 @@ version = "1.20.2"
 
 [dependencies.p12]
 version = "0.6.3"
+optional = true
 
 [dependencies.p256]
 version = "0.13.2"
@@ -179,9 +189,11 @@ features = [
     "std",
 ]
 default-features = false
+optional = true
 
 [dependencies.pem]
 version = "3.0.4"
+optional = true
 
 [dependencies.pkcs1]
 version = "0.7.5"
@@ -203,6 +215,7 @@ version = "1.7.0"
 
 [dependencies.rand]
 version = "0.8.5"
+optional = true
 
 [dependencies.rasn]
 version = "0.20.2"
@@ -242,15 +255,19 @@ version = "1.0.23"
 [dependencies.serde]
 version = "1.0.215"
 features = ["derive"]
+optional = true
 
 [dependencies.serde_json]
 version = "1.0.133"
+optional = true
 
 [dependencies.serde_yaml]
 version = "0.9.34"
+optional = true
 
 [dependencies.sha2]
 version = "0.10.8"
+optional = true
 
 [dependencies.signature]
 version = "2.2.0"
@@ -261,6 +278,7 @@ version = "0.11.0"
 
 [dependencies.spake2]
 version = "0.4.0"
+optional = true
 
 [dependencies.spki]
 version = "0.7.3"
@@ -268,9 +286,7 @@ features = ["pem"]
 
 [dependencies.subtle]
 version = "2.6.1"
-
-[dependencies.tempfile]
-version = "3.14.0"
+optional = true
 
 [dependencies.thiserror]
 version = "2.0.3"
@@ -278,29 +294,31 @@ version = "2.0.3"
 [dependencies.tokio]
 version = "1.41.1"
 features = ["rt"]
+optional = true
 
 [dependencies.tungstenite]
 version = "0.24.0"
 features = ["rustls-tls-native-roots"]
+optional = true
 
 [dependencies.uuid]
 version = "1.11.0"
 features = ["v4"]
+optional = true
 
 [dependencies.walkdir]
 version = "2.5.0"
-
-[dependencies.x509]
-version = "0.2.0"
 
 [dependencies.x509-certificate]
 version = "0.24.0"
 
 [dependencies.xml-rs]
 version = "0.8.23"
+optional = true
 
 [dependencies.yasna]
 version = "0.5.2"
+optional = true
 
 [dependencies.yubikey]
 version = "0.8.0"
@@ -315,9 +333,11 @@ features = ["zeroize_derive"]
 version = "9.5.1"
 features = ["deflate"]
 default-features = false
+optional = true
 
 [dependencies.zip_structs]
 version = "0.2.1"
+optional = true
 
 [dev-dependencies.flate2]
 version = "1.0.35"
@@ -331,6 +351,9 @@ version = "0.11.0"
 [dev-dependencies.tar]
 version = "0.4.43"
 
+[dev-dependencies.tempfile]
+version = "3.14.0"
+
 [dev-dependencies.trycmd-indygreg-fork]
 version = "0.14.20"
 
@@ -338,27 +361,160 @@ version = "0.14.20"
 version = "9.5.1"
 default-features = false
 
+# iphone-control (D25): 纯增量 feature 门控，不删上游 .rs 文件；default 保持与上游等价。
+# plume_core 以 `default-features = false` 仅编 Mach-O / Bundle 签名核心。
+# 顺手清理零引用的上游死依赖 `md-5` / `x509`，并把仅测试用的 `tempfile` 移到 dev-dependencies。
 [features]
-default = ["notarize"]
+default = [
+    "cli",
+    "dmg",
+    "ecdsa",
+    "notarize",
+    "os-keychain",
+    "pfx",
+    "reader-inspect",
+    "remote-signing",
+    "stapling",
+    "verify",
+    "xar",
+]
+# rcodesign 命令行入口与配置加载：
+#   模块/目标：[[bin]] rcodesign、src/cli/*、DigestType/ExecutionPolicy 的 clap::ValueEnum、
+#              AppleCodesignError::{CliDialoguer, Figment, SerdeYaml}
+#   依赖：clap, dialoguer, difference, dirs, env_logger, figment, pem, serde, serde_json, serde_yaml
+#         （以及它调用的 dmg/os-keychain/pfx/reader-inspect/remote-signing/stapling/verify/xar）
+cli = [
+    "dmg",
+    "os-keychain",
+    "pfx",
+    "reader-inspect",
+    "remote-signing",
+    "stapling",
+    "verify",
+    "xar",
+    "dep:clap",
+    "dep:dialoguer",
+    "dep:difference",
+    "dep:dirs",
+    "dep:env_logger",
+    "dep:figment",
+    "dep:pem",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:serde_yaml",
+]
+# DMG 签名与识别：
+#   模块：src/dmg.rs、signing::UnifiedSigner::sign_dmg、reader::PathType::from_path 的 DMG 分支
+#   依赖：无额外外部 crate
+dmg = []
+# 内存 ECDSA P-256 私钥解析与签名（关掉后 InMemoryPrivateKey::from_pkcs8_der 对 EC 密钥返回明确 Err，不 panic）：
+#   模块：src/cryptography.rs（InMemoryEcdsaKey、InMemoryPrivateKey::EcdsaP256）
+#   依赖：elliptic-curve, p256（去除 crypto-bigint 0.5.5 / RUSTSEC-2026-0387 链）
+ecdsa = [
+    "dep:elliptic-curve",
+    "dep:p256",
+]
+# Apple 公证上传（上游原有 feature，补全它独占的依赖）：
+#   模块：src/notarization.rs、AppleCodesignError::{AwsByteStream, AwsS3PutObject, ZipError, ZipStructs}
+#   依赖：app-store-connect, aws-config, aws-sdk-s3, aws-smithy-http, aws-smithy-types,
+#         serde_json, sha2, tokio, zip, zip_structs
 notarize = [
-    "app-store-connect",
-    "aws-config",
-    "aws-sdk-s3",
-    "aws-smithy-http",
-    "aws-smithy-types",
+    "dep:app-store-connect",
+    "dep:aws-config",
+    "dep:aws-sdk-s3",
+    "dep:aws-smithy-http",
+    "dep:aws-smithy-types",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:tokio",
+    "dep:zip",
+    "dep:zip_structs",
+]
+# macOS Keychain / Windows 证书库访问：
+#   模块：src/macos.rs（macOS）、src/windows.rs（Windows）、AppleCodesignError::SecurityFramework
+#   依赖：security-framework, security-framework-sys（macOS）；widestring, windows-sys（Windows）
+os-keychain = [
+    "dep:security-framework",
+    "dep:security-framework-sys",
+    "dep:widestring",
+    "dep:windows-sys",
+]
+# PKCS#12 / PFX 证书导入：
+#   模块：src/cryptography.rs（parse_pfx_data）
+#   依赖：p12, yasna
+pfx = [
+    "dep:p12",
+    "dep:yasna",
+]
+# YAML/XML 签名详情读取（PathType 等核心路径识别保留在无 feature 核心中）：
+#   模块：src/reader.rs（SignatureReader、FileEntity、CodeSignature 等）、AppleCodesignError::{AppMetadataXml, XmlWrite, SerdeYaml}
+#   依赖：serde, serde_yaml, xml-rs（以及 dmg、xar）
+reader-inspect = [
+    "dmg",
+    "xar",
+    "dep:serde",
+    "dep:serde_yaml",
+    "dep:xml-rs",
+]
+# 远程协同签名协议（WebSocket + SPAKE2 + CBOR）：
+#   模块：src/remote_signing/*、PrivateKey::to_public_key_peer_decrypt、PublicKeyPeerDecrypt 实现、
+#         AppleCodesignError::RemoteSign
+#   依赖：minicbor, pem, rand, serde, serde_json, spake2, tungstenite, uuid（去除 spake2 -> curve25519-dalek 4.1.3 / RUSTSEC-2026-0620 链）
+remote-signing = [
+    "dep:minicbor",
+    "dep:pem",
+    "dep:rand",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:spake2",
+    "dep:tungstenite",
+    "dep:uuid",
+]
+# 公证票据查询与装订（stapling）：
+#   模块：src/stapling.rs、src/ticket_lookup.rs
+#   依赖：serde, serde_json（以及 dmg、xar）
+stapling = [
+    "dmg",
+    "xar",
+    "dep:serde",
+    "dep:serde_json",
+]
+# Mach-O 签名离线校验：
+#   模块：src/verify.rs
+#   依赖：无额外外部 crate
+verify = []
+# XAR / .pkg 安装包签名与校验和映射：
+#   模块：signing::UnifiedSigner::sign_xar、DigestType::try_from(XarChecksumType)、
+#         AppleCodesignError::{Xar, FlatPackage}
+#   依赖：apple-flat-package, apple-xar
+xar = [
+    "dep:apple-flat-package",
+    "dep:apple-xar",
+]
+# YubiKey / 智能卡签名（上游原有 feature）：
+#   模块：src/yubikey.rs、cryptography::rsa_oaep_post_decrypt_decode、AppleCodesignError::YubiKey
+#   依赖：yubikey, subtle, digest, sha2
+yubikey = [
+    "dep:yubikey",
+    "dep:subtle",
+    "dep:digest",
+    "dep:sha2",
 ]
 smartcard = ["yubikey"]
 
 [target.'cfg(target_os = "macos")'.dependencies.security-framework]
 version = "2.11.1"
 features = ["OSX_10_12"]
+optional = true
 
 [target.'cfg(target_os = "macos")'.dependencies.security-framework-sys]
 version = "2.12.1"
 features = ["OSX_10_12"]
+optional = true
 
 [target.'cfg(target_os = "windows")'.dependencies.widestring]
 version = "1.1.0"
+optional = true
 
 [target.'cfg(target_os = "windows")'.dependencies.windows-sys]
 version = "0.59.0"
@@ -366,3 +522,4 @@ features = [
     "Win32_Foundation",
     "Win32_Security_Cryptography",
 ]
+optional = true

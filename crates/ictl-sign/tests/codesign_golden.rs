@@ -615,3 +615,104 @@ fn codesign_apple_certificate_chain_and_team_id_extraction_work() {
     assert!(local_settings.chain_apple_certificates().is_none());
     assert!(local_settings.set_team_id_from_signing_certificate().is_none());
 }
+
+/// Regression guard (PR-4C / D25): ensures `apple-codesign` stays trimmed (`default-features = false`)
+/// so pruned vulnerable and unused transitive crates (`spake2`/`curve25519-dalek`, `crypto-bigint 0.5.5`
+/// via `p256`/`elliptic-curve`, `apple-xar`, `unsafe-libyaml`, etc.) cannot silently creep back into
+/// the workspace `Cargo.lock`.
+#[test]
+fn codesign_cargo_lock_excludes_pruned_vulnerable_dependencies() {
+    let lock_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+    let raw =
+        std::fs::read_to_string(&lock_path).unwrap_or_else(|e| panic!("failed to read {}: {e}", lock_path.display()));
+
+    let mut packages: Vec<(String, String)> = Vec::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_version: Option<String> = None;
+    let flush = |pkgs: &mut Vec<(String, String)>, name: &mut Option<String>, ver: &mut Option<String>| {
+        if let (Some(n), Some(v)) = (name.take(), ver.take()) {
+            pkgs.push((n, v));
+        }
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[[package]]" {
+            flush(&mut packages, &mut cur_name, &mut cur_version);
+        } else if let Some(rest) = trimmed.strip_prefix("name = ") {
+            cur_name = Some(rest.trim_matches('"').to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("version = ") {
+            cur_version = Some(rest.trim_matches('"').to_string());
+        }
+    }
+    flush(&mut packages, &mut cur_name, &mut cur_version);
+
+    assert!(packages.len() > 100, "unexpectedly small Cargo.lock ({} packages)", packages.len());
+
+    const FORBIDDEN_CRATES: &[&str] = &[
+        "spake2",
+        "curve25519-dalek",
+        "p256",
+        "elliptic-curve",
+        "apple-xar",
+        "apple-flat-package",
+        "serde_yaml",
+        "unsafe-libyaml",
+        "p12",
+        "dialoguer",
+        "figment",
+        "xml-rs",
+        "bzip2-sys",
+        "lzma-sys",
+    ];
+    for forbidden in FORBIDDEN_CRATES {
+        let found: Vec<&str> = packages.iter().filter(|(n, _)| n == forbidden).map(|(_, v)| v.as_str()).collect();
+        assert!(
+            found.is_empty(),
+            "pruned crate `{forbidden}` re-entered Cargo.lock with version(s) {found:?}; \
+             check `apple-codesign` features in vendor/plume_core/Cargo.toml and vendor/apple-codesign/Cargo.toml"
+        );
+    }
+
+    let legacy_crypto_bigint: Vec<&str> = packages
+        .iter()
+        .filter(|(n, v)| n == "crypto-bigint" && (v.starts_with("0.5.") || v.starts_with("0.6.")))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert!(
+        legacy_crypto_bigint.is_empty(),
+        "vulnerable legacy `crypto-bigint` version(s) {legacy_crypto_bigint:?} re-entered Cargo.lock"
+    );
+}
+
+/// Regression guard (PR-4C / D25): when the `ecdsa` feature of `apple-codesign` is disabled,
+/// `InMemoryPrivateKey::from_pkcs8_der` must reject a valid P-256 PKCS#8 private key with an
+/// explicit `Err` rather than panicking or silently misparsing.
+#[test]
+fn codesign_disabled_ecdsa_rejects_p256_pkcs8_with_error_without_panicking() {
+    // Build a syntactically valid RFC 5958 / RFC 5915 P-256 PKCS#8 PrivateKeyInfo DER
+    // with trivial scalar d = 1 (programmatic, no secret material).
+    let mut der = Vec::with_capacity(67);
+    der.extend_from_slice(&[
+        0x30, 0x41, // SEQUENCE (65 bytes)
+        0x02, 0x01, 0x00, // INTEGER 0 (v1)
+        0x30, 0x13, // SEQUENCE AlgorithmIdentifier (19 bytes)
+        0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, // OID 1.2.840.10045.2.1 (id-ecPublicKey)
+        0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, // OID 1.2.840.10045.3.1.7 (prime256v1)
+        0x04, 0x27, // OCTET STRING (39 bytes)
+        0x30, 0x25, // SEQUENCE ECPrivateKey (37 bytes)
+        0x02, 0x01, 0x01, // INTEGER 1 (ecPrivkeyVer1)
+        0x04, 0x20, // OCTET STRING privateKey (32 bytes)
+    ]);
+    der.resize(der.len() + 31, 0x00);
+    der.push(0x01);
+    assert_eq!(der.len(), 67);
+
+    let err = InMemoryPrivateKey::from_pkcs8_der(&der)
+        .expect_err("P-256 PKCS#8 key must be rejected cleanly when apple-codesign `ecdsa` feature is off");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("ECDSA") && msg.contains("ecdsa"),
+        "expected explicit disabled-ecdsa error message, got: {msg}"
+    );
+}

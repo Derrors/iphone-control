@@ -4,35 +4,12 @@
 
 //! Functionality for reading signature data from files.
 
+#[cfg(feature = "dmg")]
+use crate::dmg::path_is_dmg;
 use {
-    crate::{
-        certificate::AppleCertificate,
-        code_directory::CodeDirectoryBlob,
-        cryptography::DigestType,
-        dmg::{path_is_dmg, DmgReader},
-        embedded_signature::{BlobEntry, EmbeddedSignature},
-        embedded_signature_builder::{CD_DIGESTS_OID, CD_DIGESTS_PLIST_OID},
-        error::{AppleCodesignError, Result},
-        macho::{MachFile, MachOBinary},
-    },
-    apple_bundles::{DirectoryBundle, DirectoryBundleFile},
-    apple_xar::{
-        reader::XarReader,
-        table_of_contents::{
-            ChecksumType as XarChecksumType, File as XarTocFile, Signature as XarTocSignature,
-        },
-    },
-    cryptographic_message_syntax::{SignedData, SignerInfo},
+    crate::error::AppleCodesignError,
     goblin::mach::{fat::FAT_MAGIC, parse_magic_and_ctx},
-    serde::Serialize,
-    std::{
-        fmt::Debug,
-        fs::File,
-        io::{BufWriter, Cursor, Read, Seek},
-        ops::Deref,
-        path::{Path, PathBuf},
-    },
-    x509_certificate::{CapturedX509Certificate, DigestAlgorithm},
+    std::{fs::File, io::Read, path::Path},
 };
 
 enum MachOType {
@@ -115,9 +92,11 @@ impl PathType {
         let path = path.as_ref();
 
         if path.is_file() {
+            #[cfg(feature = "dmg")]
             if path_is_dmg(path)? {
-                Ok(Self::Dmg)
-            } else if path_is_xar(path)? {
+                return Ok(Self::Dmg);
+            }
+            if path_is_xar(path)? {
                 Ok(Self::Xar)
             } else if path_is_zip(path)? {
                 Ok(Self::Zip)
@@ -133,6 +112,42 @@ impl PathType {
         }
     }
 }
+
+#[cfg(feature = "reader-inspect")]
+pub use inspect::*;
+
+#[cfg(feature = "reader-inspect")]
+mod inspect {
+    use {
+        super::PathType,
+        crate::{
+            certificate::AppleCertificate,
+            code_directory::CodeDirectoryBlob,
+            cryptography::DigestType,
+            dmg::DmgReader,
+            embedded_signature::{BlobEntry, EmbeddedSignature},
+            embedded_signature_builder::{CD_DIGESTS_OID, CD_DIGESTS_PLIST_OID},
+            error::{AppleCodesignError, Result},
+            macho::{MachFile, MachOBinary},
+        },
+        apple_bundles::{DirectoryBundle, DirectoryBundleFile},
+        apple_xar::{
+            reader::XarReader,
+            table_of_contents::{
+                ChecksumType as XarChecksumType, File as XarTocFile, Signature as XarTocSignature,
+            },
+        },
+        cryptographic_message_syntax::{SignedData, SignerInfo},
+        serde::Serialize,
+        std::{
+            fmt::Debug,
+            fs::File,
+            io::{BufWriter, Cursor, Read, Seek},
+            ops::Deref,
+            path::{Path, PathBuf},
+        },
+        x509_certificate::{CapturedX509Certificate, DigestAlgorithm},
+    };
 
 fn format_integer<T: std::fmt::Display + std::fmt::LowerHex>(v: T) -> String {
     format!("{} / 0x{:x}", v, v)
@@ -1103,4 +1118,5 @@ impl SignatureReader {
 
         Ok(entities)
     }
+}
 }

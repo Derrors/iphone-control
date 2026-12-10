@@ -6,6 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+### Improvements
+
+- Trimmed unused modules (`cli`, `remote-signing`, `pfx`, `dmg`, `xar`, `stapling`, `verify`, `reader-inspect`, `os-keychain`, `ecdsa`) behind Cargo features in vendored `apple-codesign`, cutting 77 unused transitive crates from `Cargo.lock` and removing all remaining `cargo-audit` vulnerability exemptions (`RUSTSEC-2026-0620`, `RUSTSEC-2026-0387`); transparent to users.
+
 ### Fixes
 
 - On Linux with `umask 0002`, `iphone-control update` and `install.sh` no longer reject user services created by `service install`, viewer, or named-instance setup as untrusted; for a service created before, run `iphone-control service install` again (#325).

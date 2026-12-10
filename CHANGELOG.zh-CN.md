@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 改进
+
+- 为内置 `apple-codesign` 裁剪未用模块（`cli`、`remote-signing`、`pfx`、`dmg`、`xar`、`stapling`、`verify`、`reader-inspect`、`os-keychain`、`ecdsa` 均改为 Cargo feature 门控），从 `Cargo.lock` 减少 77 个未用传递依赖并清空全部 `cargo-audit` 漏洞豁免（`RUSTSEC-2026-0620`、`RUSTSEC-2026-0387`）；对用户无感知。
+
 ### 修复
 
 - 在默认 `umask 0002` 的 Linux 上，由 `iphone-control service install`（以及控制台和命名实例的服务安装）创建的后台服务不再被 `iphone-control update` 或 `install.sh` 判为不可信；之前已经装好的，再运行一次 `iphone-control service install` 即可（#325）。

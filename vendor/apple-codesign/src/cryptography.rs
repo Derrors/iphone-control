@@ -4,28 +4,41 @@
 
 //! Common cryptography primitives.
 
+#[cfg(feature = "xar")]
+use apple_xar::table_of_contents::ChecksumType as XarChecksumType;
+#[cfg(feature = "cli")]
+use clap::ValueEnum;
+#[cfg(feature = "remote-signing")]
 use {
-    crate::{
-        remote_signing::{session_negotiation::PublicKeyPeerDecrypt, RemoteSignError},
-        AppleCodesignError,
-    },
-    apple_xar::table_of_contents::ChecksumType as XarChecksumType,
-    bytes::Bytes,
-    clap::ValueEnum,
-    der::{asn1, Decode, Document, Encode, SecretDocument},
-    digest::DynDigest,
+    crate::remote_signing::{session_negotiation::PublicKeyPeerDecrypt, RemoteSignError},
+    rsa::Oaep,
+};
+#[cfg(feature = "ecdsa")]
+use {
     elliptic_curve::{
         sec1::{FromEncodedPoint, ModulusSize, ToEncodedPoint},
         AffinePoint, Curve, CurveArithmetic, FieldBytesSize, SecretKey as ECSecretKey,
     },
-    oid_registry::{
-        OID_EC_P256, OID_KEY_TYPE_EC_PUBLIC_KEY, OID_PKCS1_RSAENCRYPTION, OID_SIG_ED25519,
-    },
+    oid_registry::OID_EC_P256,
     p256::NistP256,
+    x509_certificate::EcdsaCurve,
+};
+#[cfg(feature = "pfx")]
+use x509_certificate::CapturedX509Certificate;
+#[cfg(feature = "yubikey")]
+use {
+    digest::DynDigest,
+    subtle::{Choice, ConditionallySelectable, ConstantTimeEq, CtOption},
+};
+use {
+    crate::AppleCodesignError,
+    bytes::Bytes,
+    der::{asn1, Decode, Document, Encode, SecretDocument},
+    oid_registry::{OID_KEY_TYPE_EC_PUBLIC_KEY, OID_PKCS1_RSAENCRYPTION, OID_SIG_ED25519},
     pkcs1::RsaPrivateKey,
     pkcs8::{EncodePrivateKey, ObjectIdentifier, PrivateKeyInfo},
     ring::signature::{Ed25519KeyPair, KeyPair},
-    rsa::{pkcs1::DecodeRsaPrivateKey, Oaep, PrivateKey as RsaConstructedKey},
+    rsa::{pkcs1::DecodeRsaPrivateKey, PrivateKey as RsaConstructedKey},
     signature::Signer,
     spki::AlgorithmIdentifier,
     std::{
@@ -34,10 +47,9 @@ use {
         fmt::{Display, Formatter},
         path::Path,
     },
-    subtle::{Choice, ConditionallySelectable, ConstantTimeEq, CtOption},
     x509_certificate::{
-        CapturedX509Certificate, DigestAlgorithm, EcdsaCurve, InMemorySigningKeyPair, KeyAlgorithm,
-        KeyInfoSigner, Sign, Signature, SignatureAlgorithm, X509CertificateError,
+        DigestAlgorithm, InMemorySigningKeyPair, KeyAlgorithm, KeyInfoSigner, Sign, Signature,
+        SignatureAlgorithm, X509CertificateError,
     },
     zeroize::Zeroizing,
 };
@@ -46,6 +58,7 @@ use {
 pub trait PrivateKey: KeyInfoSigner {
     fn as_key_info_signer(&self) -> &dyn KeyInfoSigner;
 
+    #[cfg(feature = "remote-signing")]
     fn to_public_key_peer_decrypt(
         &self,
     ) -> Result<Box<dyn PublicKeyPeerDecrypt>, AppleCodesignError>;
@@ -113,6 +126,7 @@ impl EncodePrivateKey for InMemoryRsaKey {
     }
 }
 
+#[cfg(feature = "remote-signing")]
 impl PublicKeyPeerDecrypt for InMemoryRsaKey {
     fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>, RemoteSignError> {
         let key = RsaConstructedKey::from_pkcs1_der(self.private_key.as_bytes())
@@ -128,6 +142,7 @@ impl PublicKeyPeerDecrypt for InMemoryRsaKey {
     }
 }
 
+#[cfg(feature = "ecdsa")]
 #[derive(Clone, Debug)]
 pub struct InMemoryEcdsaKey<C>
 where
@@ -139,6 +154,7 @@ where
     secret_key: ECSecretKey<C>,
 }
 
+#[cfg(feature = "ecdsa")]
 impl<C> InMemoryEcdsaKey<C>
 where
     C: Curve + CurveArithmetic,
@@ -156,6 +172,7 @@ where
     }
 }
 
+#[cfg(feature = "ecdsa")]
 impl<C> TryFrom<InMemoryEcdsaKey<C>> for InMemorySigningKeyPair
 where
     C: Curve + CurveArithmetic,
@@ -178,6 +195,7 @@ where
     }
 }
 
+#[cfg(feature = "ecdsa")]
 impl<C> EncodePrivateKey for InMemoryEcdsaKey<C>
 where
     C: Curve + CurveArithmetic,
@@ -200,6 +218,7 @@ where
     }
 }
 
+#[cfg(all(feature = "ecdsa", feature = "remote-signing"))]
 impl<C> PublicKeyPeerDecrypt for InMemoryEcdsaKey<C>
 where
     C: Curve + CurveArithmetic,
@@ -260,6 +279,7 @@ impl EncodePrivateKey for InMemoryEd25519Key {
     }
 }
 
+#[cfg(feature = "remote-signing")]
 impl PublicKeyPeerDecrypt for InMemoryEd25519Key {
     fn decrypt(&self, _ciphertext: &[u8]) -> Result<Vec<u8>, RemoteSignError> {
         Err(RemoteSignError::Crypto(
@@ -272,6 +292,7 @@ impl PublicKeyPeerDecrypt for InMemoryEd25519Key {
 #[derive(Clone, Debug)]
 pub enum InMemoryPrivateKey {
     /// ECDSA private key using Nist P256 curve.
+    #[cfg(feature = "ecdsa")]
     EcdsaP256(InMemoryEcdsaKey<NistP256>),
     /// ED25519 private key.
     Ed25519(InMemoryEd25519Key),
@@ -287,6 +308,7 @@ impl<'a> TryFrom<PrivateKeyInfo<'a>> for InMemoryPrivateKey {
             x if x.as_bytes() == OID_PKCS1_RSAENCRYPTION.as_bytes() => {
                 Ok(Self::Rsa(InMemoryRsaKey::from_der(value.private_key)?))
             }
+            #[cfg(feature = "ecdsa")]
             x if x.as_bytes() == OID_KEY_TYPE_EC_PUBLIC_KEY.as_bytes() => {
                 let curve_oid = value.algorithm.parameters_oid()?;
 
@@ -319,6 +341,7 @@ impl TryFrom<InMemoryPrivateKey> for InMemorySigningKeyPair {
     fn try_from(key: InMemoryPrivateKey) -> Result<Self, Self::Error> {
         match key {
             InMemoryPrivateKey::Rsa(key) => key.try_into(),
+            #[cfg(feature = "ecdsa")]
             InMemoryPrivateKey::EcdsaP256(key) => key.try_into(),
             InMemoryPrivateKey::Ed25519(key) => key.try_into(),
         }
@@ -328,6 +351,7 @@ impl TryFrom<InMemoryPrivateKey> for InMemorySigningKeyPair {
 impl EncodePrivateKey for InMemoryPrivateKey {
     fn to_pkcs8_der(&self) -> pkcs8::Result<SecretDocument> {
         match self {
+            #[cfg(feature = "ecdsa")]
             Self::EcdsaP256(key) => key.to_pkcs8_der(),
             Self::Ed25519(key) => key.to_pkcs8_der(),
             Self::Rsa(key) => key.to_pkcs8_der(),
@@ -353,6 +377,7 @@ impl Sign for InMemoryPrivateKey {
 
     fn key_algorithm(&self) -> Option<KeyAlgorithm> {
         Some(match self {
+            #[cfg(feature = "ecdsa")]
             Self::EcdsaP256(_) => KeyAlgorithm::Ecdsa(EcdsaCurve::Secp256r1),
             Self::Ed25519(_) => KeyAlgorithm::Ed25519,
             Self::Rsa(_) => KeyAlgorithm::Rsa,
@@ -361,6 +386,7 @@ impl Sign for InMemoryPrivateKey {
 
     fn public_key_data(&self) -> Bytes {
         match self {
+            #[cfg(feature = "ecdsa")]
             Self::EcdsaP256(key) => Bytes::copy_from_slice(
                 key.secret_key
                     .public_key()
@@ -389,6 +415,7 @@ impl Sign for InMemoryPrivateKey {
 
     fn signature_algorithm(&self) -> Result<SignatureAlgorithm, X509CertificateError> {
         Ok(match self {
+            #[cfg(feature = "ecdsa")]
             Self::EcdsaP256(_) => SignatureAlgorithm::EcdsaSha256,
             Self::Ed25519(_) => SignatureAlgorithm::Ed25519,
             Self::Rsa(_) => SignatureAlgorithm::RsaSha256,
@@ -397,6 +424,7 @@ impl Sign for InMemoryPrivateKey {
 
     fn private_key_data(&self) -> Option<Zeroizing<Vec<u8>>> {
         match self {
+            #[cfg(feature = "ecdsa")]
             Self::EcdsaP256(key) => Some(Zeroizing::new(key.secret_key.to_bytes().to_vec())),
             Self::Ed25519(key) => Some(Zeroizing::new((*key.private_key).clone())),
             Self::Rsa(key) => Some(Zeroizing::new(key.private_key.as_bytes().to_vec())),
@@ -421,10 +449,12 @@ impl Sign for InMemoryPrivateKey {
 
 impl KeyInfoSigner for InMemoryPrivateKey {}
 
+#[cfg(feature = "remote-signing")]
 impl PublicKeyPeerDecrypt for InMemoryPrivateKey {
     fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>, RemoteSignError> {
         match self {
             Self::Rsa(key) => key.decrypt(ciphertext),
+            #[cfg(feature = "ecdsa")]
             Self::EcdsaP256(key) => key.decrypt(ciphertext),
             Self::Ed25519(key) => key.decrypt(ciphertext),
         }
@@ -436,6 +466,7 @@ impl PrivateKey for InMemoryPrivateKey {
         self
     }
 
+    #[cfg(feature = "remote-signing")]
     fn to_public_key_peer_decrypt(
         &self,
     ) -> Result<Box<dyn PublicKeyPeerDecrypt>, AppleCodesignError> {
@@ -463,6 +494,13 @@ impl InMemoryPrivateKey {
             AppleCodesignError::CertificateGeneric(format!("when parsing PKCS#8 data: {e}"))
         })?;
 
+        #[cfg(not(feature = "ecdsa"))]
+        if pki.algorithm.oid.as_bytes() == OID_KEY_TYPE_EC_PUBLIC_KEY.as_bytes() {
+            return Err(AppleCodesignError::CertificateGeneric(
+                "ECDSA private keys require the `ecdsa` feature".into(),
+            ));
+        }
+
         pki.try_into().map_err(|e| {
             AppleCodesignError::CertificateGeneric(format!(
                 "when converting parsed PKCS#8 to a private key: {e}"
@@ -472,7 +510,8 @@ impl InMemoryPrivateKey {
 }
 
 /// Represents a digest type encountered in code signature data structures.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
 pub enum DigestType {
     None,
     Sha1,
@@ -480,7 +519,7 @@ pub enum DigestType {
     Sha256Truncated,
     Sha384,
     Sha512,
-    #[value(skip)]
+    #[cfg_attr(feature = "cli", value(skip))]
     Unknown(u8),
 }
 
@@ -548,6 +587,7 @@ impl TryFrom<&str> for DigestType {
     }
 }
 
+#[cfg(feature = "xar")]
 impl TryFrom<XarChecksumType> for DigestType {
     type Error = AppleCodesignError;
 
@@ -678,6 +718,7 @@ impl MultiDigest {
     }
 }
 
+#[cfg(feature = "pfx")]
 fn bmp_string(s: &str) -> Vec<u8> {
     let utf16: Vec<u16> = s.encode_utf16().collect();
 
@@ -700,6 +741,7 @@ fn bmp_string(s: &str) -> Vec<u8> {
 /// The contents of the PFX file require a password to decrypt. However, if
 /// no password was provided to create the PFX data, this password may be the
 /// empty string.
+#[cfg(feature = "pfx")]
 pub fn parse_pfx_data(
     data: &[u8],
     password: &str,
@@ -813,6 +855,7 @@ pub fn parse_pfx_data(
 /// exists here because we need it to support RSA decryption using YubiKeys.
 /// https://github.com/RustCrypto/RSA/issues/159 is fixed to hopefully get this
 /// exposed as an API on the rsa crate.
+#[cfg(feature = "yubikey")]
 #[allow(unused)]
 pub(crate) fn rsa_oaep_post_decrypt_decode(
     modulus_length_bytes: usize,
@@ -879,6 +922,7 @@ pub(crate) fn rsa_oaep_post_decrypt_decode(
     Ok(out[index as usize..].to_vec())
 }
 
+#[cfg(feature = "yubikey")]
 fn inc_counter(counter: &mut [u8; 4]) {
     for i in (0..4).rev() {
         counter[i] = counter[i].wrapping_add(1);
@@ -889,6 +933,7 @@ fn inc_counter(counter: &mut [u8; 4]) {
     }
 }
 
+#[cfg(feature = "yubikey")]
 fn mgf1_xor(out: &mut [u8], digest: &mut dyn DynDigest, seed: &[u8]) {
     let mut counter = [0u8; 4];
     let mut i = 0;
@@ -919,16 +964,20 @@ fn mgf1_xor(out: &mut [u8], digest: &mut dyn DynDigest, seed: &[u8]) {
 
 #[cfg(test)]
 mod test {
+    #[cfg(feature = "ecdsa")]
+    use ring::signature::EcdsaKeyPair;
     use {
         super::*,
-        ring::signature::{EcdsaKeyPair, KeyPair, RsaKeyPair},
+        ring::signature::{KeyPair, RsaKeyPair},
         x509_certificate::Sign,
     };
 
     const RSA_2048_PKCS8_DER: &[u8] = include_bytes!("testdata/rsa-2048.pk8");
     const ED25519_PKCS8_DER: &[u8] = include_bytes!("testdata/ed25519.pk8");
+    #[cfg(feature = "ecdsa")]
     const SECP256_PKCS8_DER: &[u8] = include_bytes!("testdata/secp256r1.pk8");
 
+    #[cfg(feature = "pfx")]
     #[test]
     fn parse_keychain_p12_export() {
         let data = include_bytes!("apple-codesign-testuser.p12");
@@ -990,6 +1039,7 @@ mod test {
         Ok(())
     }
 
+    #[cfg(feature = "ecdsa")]
     #[test]
     fn ecdsa_key_operations_secp256() -> Result<(), AppleCodesignError> {
         let ring_key = EcdsaKeyPair::from_pkcs8(

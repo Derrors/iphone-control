@@ -1,0 +1,15 @@
+# Gitleaks configuration for iphone-control.
+# Extends the default gitleaks ruleset and allowlists only the two exact
+# synthetic 64-hex test tokens used by D26 historical test fixtures (never
+# real credentials). No path-based or broad regex exemptions are used.
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Synthetic 64-hex test tokens for D26 legacy fixtures (not real secrets)"
+regexTarget = "secret"
+regexes = [
+  '''^0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef$''',
+  '''^fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210$''',
+]

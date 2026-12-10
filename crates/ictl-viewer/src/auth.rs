@@ -11,9 +11,10 @@
 //! `iphone-control viewer token …` shows, adds, replaces and removes them; the viewer reads the file again when it
 //! changes, so that takes effect at once. Who did what goes into a task's log by the token's name.
 //!
-//! A browser logs in once (the login page, or the link with `?token=`) and gets a session cookie: `HttpOnly`,
-//! `SameSite=Lax`, `Secure` over HTTPS, 30 days. Its value is an HMAC of the token, so it shows nothing of the token
-//! and ends when the token is replaced or removed. Programs send `Authorization: Bearer <token>`.
+//! A browser logs in once (the login page, or the link with `?token=`) and gets a timestamped `v3` session cookie:
+//! `HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS, enforced server-side for 30 days. Its value is
+//! `<issued_unix_secs>.<HMAC-SHA256>` under the token and viewer scope, so it shows nothing of the token and ends
+//! when the token is replaced, removed, or expires. Programs send `Authorization: Bearer <token>`.
 //!
 //! Wrong tokens are counted for the whole page, not per address (behind a proxy every address is `127.0.0.1`): after
 //! `MAX_FAILURES` in a minute, a wrong one is answered with 429 until the minute is over. A right token always gets
@@ -261,6 +262,16 @@ pub fn task_token_key(token: &str) -> String {
     format!("tok:{hex}")
 }
 
+/// How a request authenticated, used by [`Auth::knows`] to re-verify open streams without conflating
+/// browser session cookies (which carry a 30-day server-side TTL) with program Bearer tokens.
+#[derive(Debug, Clone)]
+enum AuthProof {
+    /// Timestamped `v3` browser session cookie (`<issued_unix_secs>.<hmac_hex>`).
+    CookieV3(String),
+    /// `Authorization: Bearer <token>`, re-checked via [`Who::principal`].
+    Bearer,
+}
+
 /// Who a request is logged in as
 #[derive(Debug, Clone)]
 pub struct Who {
@@ -271,8 +282,8 @@ pub struct Who {
     pub bearer: bool,
     /// Stable, opaque per-token fingerprint ([`principal_id`]) for cross-session HTTP `/mcp` device tracking
     pub principal: String,
-    /// The token's session value: tells whether this very token is still there ([`Auth::knows`])
-    session: String,
+    /// Proof presented at login, checked by [`Auth::knows`] while a stream stays open
+    proof: AuthProof,
 }
 
 impl PartialEq for Who {
@@ -311,10 +322,6 @@ impl Scope {
     pub fn default_instance(port: u16) -> Self {
         Self { instance: ictl_protocol::instance::DEFAULT.into(), id: ictl_protocol::instance::DEFAULT_ID.into(), port }
     }
-
-    fn is_default(&self) -> bool {
-        self.instance == ictl_protocol::instance::DEFAULT
-    }
 }
 
 /// A token as the viewer checks it
@@ -327,24 +334,15 @@ struct Known {
     hmac_key: ring::hmac::Key,
     /// Domain prefix for timestamped `v3` session cookies: `iphone-control viewer session v3 instance=… id=… port=…`.
     v3_prefix: String,
-    /// Legacy `v2` static session cookie (still accepted for pre-upgrade browsers and used as Bearer `Who::session`).
-    session: String,
-    /// Legacy `v1` static session cookie (still taken by the default instance's viewer for pre-v2 browsers).
-    v1: Option<String>,
 }
 
 impl Known {
     fn of(e: Entry, scope: &Scope) -> Self {
         let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, e.token.as_bytes());
-        let hex = |text: &[u8]| ring::hmac::sign(&hmac_key, text).as_ref().iter().map(|x| format!("{x:02x}")).collect();
         let v3_prefix =
             format!("iphone-control viewer session v3 instance={} id={} port={}", scope.instance, scope.id, scope.port);
-        let v2 =
-            format!("iphone-control viewer session v2 instance={} id={} port={}", scope.instance, scope.id, scope.port);
-        let session = hex(v2.as_bytes());
-        let v1 = scope.is_default().then(|| hex(b"iphone-control viewer session v1"));
         let principal = principal_id(&e.token);
-        Self { name: e.name, role: e.role, token: e.token, principal, hmac_key, v3_prefix, session, v1 }
+        Self { name: e.name, role: e.role, token: e.token, principal, hmac_key, v3_prefix }
     }
 
     /// Mints a timestamped `v3` session cookie value `<issued_unix_secs>.<hmac_hex>` bound to this token and viewer.
@@ -355,36 +353,29 @@ impl Known {
         format!("{issued_at}.{mac}")
     }
 
-    /// Whether `session` is valid for this token and viewer at Unix timestamp `now` (enforcing server-side 30-day
-    /// expiry on `v3` cookies while preserving compatibility with legacy `v1`/`v2` cookies and Bearer `Who::session`).
-    fn has_at(&self, session: &str, now: u64) -> bool {
-        if let Some((ts_str, mac)) = session.split_once('.') {
-            if ts_str.is_empty() || !ts_str.bytes().all(|b| b.is_ascii_digit()) {
-                return false;
-            }
-            let Ok(issued) = ts_str.parse::<u64>() else {
-                return false;
-            };
-            if issued > now.saturating_add(MAX_CLOCK_SKEW_SECS) || now.saturating_sub(issued) > SESSION_SECS {
-                return false;
-            }
-            let msg = format!("{} iat={issued}", self.v3_prefix);
-            let expected: String =
-                ring::hmac::sign(&self.hmac_key, msg.as_bytes()).as_ref().iter().map(|x| format!("{x:02x}")).collect();
-            return ictl_protocol::constant_time_eq(mac, &expected);
+    /// Whether `cookie` is a valid, unexpired `v3` session cookie for this token and viewer at Unix timestamp `now`.
+    fn has_v3_at(&self, cookie: &str, now: u64) -> bool {
+        let Some((ts_str, mac)) = cookie.split_once('.') else {
+            return false;
+        };
+        if ts_str.is_empty() || !ts_str.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
         }
-        ictl_protocol::constant_time_eq(session, &self.session)
-            || self.v1.as_deref().is_some_and(|v| ictl_protocol::constant_time_eq(session, v))
+        let Ok(issued) = ts_str.parse::<u64>() else {
+            return false;
+        };
+        if issued > now.saturating_add(MAX_CLOCK_SKEW_SECS) || now.saturating_sub(issued) > SESSION_SECS {
+            return false;
+        }
+        let msg = format!("{} iat={issued}", self.v3_prefix);
+        let expected: String =
+            ring::hmac::sign(&self.hmac_key, msg.as_bytes()).as_ref().iter().map(|x| format!("{x:02x}")).collect();
+        ictl_protocol::constant_time_eq(mac, &expected)
     }
 
-    fn who(&self, bearer: bool) -> Who {
-        Who {
-            name: self.name.clone(),
-            role: self.role,
-            bearer,
-            principal: self.principal.clone(),
-            session: self.session.clone(),
-        }
+    fn who(&self, proof: AuthProof) -> Who {
+        let bearer = matches!(proof, AuthProof::Bearer);
+        Who { name: self.name.clone(), role: self.role, bearer, principal: self.principal.clone(), proof }
     }
 }
 
@@ -499,7 +490,14 @@ impl Auth {
     }
 
     fn knows_at(&self, who: &Who, now: u64) -> bool {
-        self.tokens().known.iter().any(|k| k.has_at(&who.session, now))
+        let tokens = self.tokens();
+        match &who.proof {
+            AuthProof::CookieV3(cookie) => tokens.known.iter().any(|k| k.role == who.role && k.has_v3_at(cookie, now)),
+            AuthProof::Bearer => tokens
+                .known
+                .iter()
+                .any(|k| k.role == who.role && ictl_protocol::constant_time_eq(&k.principal, &who.principal)),
+        }
     }
 
     /// The request's session cookie or `Authorization: Bearer` token
@@ -515,11 +513,11 @@ impl Auth {
             let k = k.trim();
             if k.eq_ignore_ascii_case("cookie") {
                 let ours = v.split(';').filter_map(|c| c.trim().split_once('=')).find(|(n, _)| *n == self.cookie);
-                if let Some((_, v)) = ours
-                    && let Some(k) = self.tokens().known.iter().find(|k| k.has_at(v.trim(), now))
-                {
-                    // the value it came with: an earlier login's (v1/v2) or timestamped v3 is checked by `knows` too
-                    return Verdict::Ok(Who { session: v.trim().to_owned(), ..k.who(false) });
+                if let Some((_, v)) = ours {
+                    let cookie = v.trim();
+                    if let Some(k) = self.tokens().known.iter().find(|k| k.has_v3_at(cookie, now)) {
+                        return Verdict::Ok(k.who(AuthProof::CookieV3(cookie.to_owned())));
+                    }
                 }
             } else if k.eq_ignore_ascii_case("authorization") {
                 let v = v.trim();
@@ -542,7 +540,7 @@ impl Auth {
             if ictl_protocol::constant_time_eq(presented.trim(), &k.token) { Some(k) } else { found }
         });
         match found {
-            Some(k) => Verdict::Ok(k.who(true)),
+            Some(k) => Verdict::Ok(k.who(AuthProof::Bearer)),
             None => self.failed(),
         }
     }
@@ -706,7 +704,8 @@ mod tests {
     }
 
     fn who(name: &str, role: Role, bearer: bool) -> Verdict {
-        Verdict::Ok(Who { name: name.into(), role, bearer, principal: String::new(), session: String::new() })
+        let proof = if bearer { AuthProof::Bearer } else { AuthProof::CookieV3(String::new()) };
+        Verdict::Ok(Who { name: name.into(), role, bearer, principal: String::new(), proof })
     }
 
     #[test]
@@ -817,8 +816,7 @@ mod tests {
     }
 
     /// A session belongs to the viewer it was made by: its instance (by id) and port. Another instance's viewer, or a
-    /// new instance given the port of one removed, doesn't take it; the value of before (v1) is still taken by the
-    /// default instance's viewer only
+    /// new instance given the port of one removed, doesn't take it; legacy static `v1` cookies are rejected everywhere.
     #[test]
     fn a_session_is_the_instance_s_it_was_made_for() {
         let tokens = || vec![entry(OWNER, Role::Operate, 'a')];
@@ -842,10 +840,8 @@ mod tests {
             .iter()
             .map(|x| format!("{x:02x}"))
             .collect();
-        assert!(ok(&default, &format!("ictl_viewer_8200={v1}")), "logged in before: still in");
+        assert!(!ok(&default, &format!("ictl_viewer_8200={v1}")), "legacy static v1 cookie must be rejected");
         assert!(!ok(&ipad, &format!("ictl_viewer_8203={v1}")));
-        let Verdict::Ok(w) = default.check(&head(&[&format!("Cookie: ictl_viewer_8200={v1}")])) else { panic!() };
-        assert!(default.knows(&w));
     }
 
     /// `viewer token …` while the viewer runs takes effect without a restart
@@ -863,7 +859,13 @@ mod tests {
         let Verdict::Ok(watching) = auth.try_token(&tv.token) else { panic!("tv's token") };
         assert_eq!(
             watching,
-            Who { name: "tv".into(), role: Role::View, bearer: true, principal: String::new(), session: String::new() }
+            Who {
+                name: "tv".into(),
+                role: Role::View,
+                bearer: true,
+                principal: String::new(),
+                proof: AuthProof::Bearer
+            }
         );
         std::thread::sleep(Duration::from_millis(1100));
         let renewed = renew(tmp.path(), OWNER).unwrap();
@@ -1001,5 +1003,212 @@ mod tests {
         assert!(!k1.contains("secret"));
         assert_eq!(k1, task_token_key("secret-task-token-123"));
         assert_ne!(k1, task_token_key("secret-task-token-456"));
+    }
+
+    #[derive(Deserialize)]
+    struct AuthFixtureFile {
+        tokens: Vec<Entry>,
+        cookies: Vec<CookieFixture>,
+        legacy_single_token_file: LegacySingleTokenFixture,
+    }
+
+    #[derive(Deserialize)]
+    struct ScopeFixture {
+        instance: String,
+        id: String,
+        port: u16,
+    }
+
+    #[derive(Deserialize)]
+    struct CookieFixture {
+        name: String,
+        version: String,
+        token_name: String,
+        role: Role,
+        secure: bool,
+        issued_at: Option<u64>,
+        scope: ScopeFixture,
+        set_cookie: String,
+        cookie_pair: String,
+        cookie_value: String,
+    }
+
+    #[derive(Deserialize)]
+    struct LegacySingleTokenFixture {
+        relative_path: String,
+        raw_contents_exact: String,
+        raw_contents_with_newline: String,
+        expected_migrated_owner_token: String,
+    }
+
+    fn load_auth_fixtures() -> AuthFixtureFile {
+        serde_json::from_str(include_str!("../testdata/auth_legacy_fixtures.json")).expect("valid auth fixtures JSON")
+    }
+
+    fn auth_for_fixture_scope(tokens: &[Entry], s: &ScopeFixture) -> Auth {
+        let scope = Scope { instance: s.instance.clone(), id: s.id.clone(), port: s.port };
+        let known = tokens.iter().cloned().map(|e| Known::of(e, &scope)).collect();
+        Auth::with(None, Tokens { known, modified: None, generation: 1 }, scope)
+    }
+
+    /// D26: real historical static `v1` (v0.3.2) and `v2` (v0.3.8) cookies from `testdata/auth_legacy_fixtures.json`
+    /// must be rejected by both `check_at` and `knows_at`, while `v3` cookies stay accepted within 30 days and are
+    /// rejected immediately after expiry.
+    #[test]
+    fn legacy_v1_and_v2_cookies_from_fixtures_are_rejected_while_v3_is_accepted() {
+        let fixtures = load_auth_fixtures();
+        assert_eq!(fixtures.cookies.len(), 8);
+        let mut rejected_legacy = 0usize;
+        let mut accepted_v3 = 0usize;
+
+        for c in &fixtures.cookies {
+            let auth = auth_for_fixture_scope(&fixtures.tokens, &c.scope);
+            let now = c.issued_at.unwrap_or(1_750_000_000);
+            let req = head(&[&format!("Cookie: {}", c.cookie_pair)]);
+
+            match c.version.as_str() {
+                "v1" | "v2" => {
+                    assert_eq!(auth.check_at(&req, now), Verdict::Missing, "{} must be rejected", c.name);
+                    let forged = Who {
+                        name: c.token_name.clone(),
+                        role: c.role,
+                        bearer: false,
+                        principal: String::new(),
+                        proof: AuthProof::CookieV3(c.cookie_value.clone()),
+                    };
+                    assert!(!auth.knows_at(&forged, now), "{} must fail knows_at too", c.name);
+                    rejected_legacy += 1;
+                }
+                "v3" => {
+                    let issued = c.issued_at.expect("v3 fixture has issued_at");
+                    assert_eq!(auth.set_cookie_at(&c.token_name, c.secure, issued), c.set_cookie, "{}", c.name);
+                    let Verdict::Ok(w) = auth.check_at(&req, issued) else {
+                        panic!("valid v3 fixture {} must be accepted", c.name);
+                    };
+                    assert_eq!(w.name, c.token_name, "{}", c.name);
+                    assert_eq!(w.role, c.role, "{}", c.name);
+                    assert!(!w.bearer, "{}", c.name);
+                    assert!(auth.knows_at(&w, issued), "{}", c.name);
+                    assert!(auth.knows_at(&w, issued + SESSION_SECS), "{}", c.name);
+                    assert_eq!(auth.check_at(&req, issued + SESSION_SECS + 1), Verdict::Missing, "{}", c.name);
+                    assert!(!auth.knows_at(&w, issued + SESSION_SECS + 1), "{}", c.name);
+                    accepted_v3 += 1;
+                }
+                other => panic!("unexpected fixture version {other}"),
+            }
+        }
+        assert_eq!(rejected_legacy, 5, "expected 2 v1 + 3 v2 fixtures");
+        assert_eq!(accepted_v3, 3, "expected 3 v3 fixtures");
+    }
+
+    /// `set_cookie` must only ever mint timestamped `v3` cookies (`<unix_secs>.<64-hex>`), never static `v1`/`v2`.
+    #[test]
+    fn set_cookie_only_issues_v3_format() {
+        let fixtures = load_auth_fixtures();
+        let legacy_values: std::collections::HashSet<&str> = fixtures
+            .cookies
+            .iter()
+            .filter(|c| c.version == "v1" || c.version == "v2")
+            .map(|c| c.cookie_value.as_str())
+            .collect();
+
+        for (scope, name, secure) in [
+            (Scope::default_instance(8202), OWNER, false),
+            (Scope::default_instance(8202), "tv", true),
+            (Scope { instance: "ipad".into(), id: "3f2a".into(), port: 8203 }, OWNER, false),
+        ] {
+            let known = fixtures.tokens.iter().cloned().map(|e| Known::of(e, &scope)).collect();
+            let auth = Auth::with(None, Tokens { known, modified: None, generation: 1 }, scope.clone());
+            let before = unix_now();
+            let header = auth.set_cookie(name, secure);
+            let after = unix_now();
+            let pair = header.split(';').next().unwrap();
+            let (cookie_name, value) = pair.split_once('=').unwrap();
+            assert_eq!(cookie_name, format!("ictl_viewer_{}", scope.port));
+            assert!(!legacy_values.contains(value), "set_cookie must never emit legacy v1/v2 value");
+            let (ts_str, mac) = value.split_once('.').expect("v3 cookie must have <iat>.<hmac> format");
+            let issued: u64 = ts_str.parse().expect("v3 prefix must be unix seconds");
+            assert!((before..=after).contains(&issued), "issued timestamp {issued} out of [{before}, {after}]");
+            assert!(
+                mac.len() == 64 && mac.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "v3 HMAC must be 64 lowercase hex chars: {mac}"
+            );
+            assert!(matches!(auth.check(&head(&[&format!("Cookie: {pair}")])), Verdict::Ok(_)));
+        }
+    }
+
+    /// Bearer `AuthProof::Bearer` is decoupled from `v3` browser cookie TTL and revokes immediately when the token
+    /// is renewed (`--new`), removed, or has its role changed.
+    #[test]
+    fn bearer_proof_is_decoupled_from_v3_ttl_and_revokes_immediately_on_renew_or_remove() {
+        let tmp = tempfile::tempdir().unwrap();
+        let auth = Auth::load(tmp.path(), 8202).unwrap();
+        let owner = get(tmp.path(), OWNER).unwrap();
+        let tv = add(tmp.path(), "tv", Role::View).unwrap();
+
+        let t0 = 1_750_000_000u64;
+        let owner_cookie_pair = auth.set_cookie_at(OWNER, false, t0).split(';').next().unwrap().to_owned();
+        let tv_cookie_pair = auth.set_cookie_at("tv", false, t0).split(';').next().unwrap().to_owned();
+
+        let Verdict::Ok(owner_bearer) = auth.try_token(&owner.token) else { panic!("owner bearer") };
+        let Verdict::Ok(owner_cookie) = auth.check_at(&head(&[&format!("Cookie: {owner_cookie_pair}")]), t0) else {
+            panic!("owner cookie")
+        };
+        let Verdict::Ok(tv_bearer) = auth.try_token(&tv.token) else { panic!("tv bearer") };
+        let Verdict::Ok(tv_cookie) = auth.check_at(&head(&[&format!("Cookie: {tv_cookie_pair}")]), t0) else {
+            panic!("tv cookie")
+        };
+
+        // Bearer proof stays valid past the 30-day browser cookie TTL while the cookie expires.
+        let far_future = t0 + SESSION_SECS + 86_400 * 365;
+        assert!(auth.knows_at(&owner_bearer, far_future), "Bearer must not expire on browser cookie TTL");
+        assert!(!auth.knows_at(&owner_cookie, t0 + SESSION_SECS + 1), "v3 cookie must expire after 30 days");
+
+        // Renewing `owner` keeps the name `"owner"` but rotates its secret/principal: both old Bearer and old Cookie fail.
+        let renewed = renew(tmp.path(), OWNER).unwrap();
+        assert!(!auth.knows_at(&owner_bearer, t0), "renewed token must revoke old Bearer proof immediately");
+        assert!(!auth.knows_at(&owner_cookie, t0), "renewed token must revoke old v3 cookie immediately");
+        let Verdict::Ok(new_owner_bearer) = auth.try_token(&renewed.token) else { panic!("renewed owner bearer") };
+        assert!(auth.knows_at(&new_owner_bearer, t0));
+        assert!(auth.knows_at(&tv_bearer, t0) && auth.knows_at(&tv_cookie, t0), "unrelated token stays valid");
+
+        // Removing `tv` revokes both its Bearer proof and its v3 cookie immediately.
+        remove(tmp.path(), "tv").unwrap();
+        assert!(!auth.knows_at(&tv_bearer, t0), "removed token must revoke Bearer proof immediately");
+        assert!(!auth.knows_at(&tv_cookie, t0), "removed token must revoke v3 cookie immediately");
+
+        // Downgrading a token's role in viewer-tokens.json revokes existing sessions carrying the old role.
+        let mut entries = load(tmp.path()).unwrap();
+        let renewed_cookie_pair = auth.set_cookie_at(OWNER, false, t0).split(';').next().unwrap().to_owned();
+        let Verdict::Ok(renewed_cookie) = auth.check_at(&head(&[&format!("Cookie: {renewed_cookie_pair}")]), t0) else {
+            panic!("renewed owner cookie")
+        };
+        entries[0].role = Role::View;
+        save(tmp.path(), &entries).unwrap();
+        assert!(!auth.knows_at(&new_owner_bearer, t0), "role change must revoke Bearer proof");
+        assert!(!auth.knows_at(&renewed_cookie, t0), "role change must revoke v3 cookie");
+    }
+
+    /// One-way upgrade migration from pre-multi-token `viewer-token` (8a6ee57) to `viewer-tokens.json`.
+    #[test]
+    fn legacy_single_token_file_fixture_migrates_to_owner_entry() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixtures = load_auth_fixtures();
+        let f = &fixtures.legacy_single_token_file;
+        assert_eq!(f.relative_path, OLD_TOKEN_FILE);
+
+        for (label, raw) in [("exact", &f.raw_contents_exact), ("with_newline", &f.raw_contents_with_newline)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let old_path = tmp.path().join(&f.relative_path);
+            std::fs::write(&old_path, raw).unwrap();
+            let loaded = load(tmp.path()).unwrap();
+            assert_eq!(loaded.len(), 1, "{label}");
+            assert_eq!(loaded[0].name, OWNER, "{label}");
+            assert_eq!(loaded[0].role, Role::Operate, "{label}");
+            assert_eq!(loaded[0].token, f.expected_migrated_owner_token, "{label}");
+            assert!(!old_path.exists(), "{label}: old viewer-token must be deleted after migration");
+            let mode = std::fs::metadata(tokens_file(tmp.path())).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{label}");
+        }
     }
 }

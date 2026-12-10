@@ -1441,7 +1441,7 @@ impl Daemon {
         // what was let in on the device ends first, within the exit's budget (systemd allows 30 s): new work is
         // refused, the streams end, the rest is waited for. Long work (a re-signing) isn't: the process ends, and the
         // kernel lets go of the lease with it, after the work's own threads
-        self.gate.close();
+        self.gate.close_for_shutdown();
         self.gate.revoke_streams();
         if let Err(left) = self.gate.drain(crate::switch::EXIT_DRAIN).await {
             tracing::warn!("exiting with {left} operations on the device still under way");

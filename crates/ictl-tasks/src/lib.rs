@@ -219,6 +219,43 @@ pub struct Task {
     tx: broadcast::Sender<(u64, TaskEvent)>,
     /// Wakes requests held for the task when its status changes
     changed: Notify,
+    #[cfg(test)]
+    test_sync: TestSync,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestSync {
+    parked: std::sync::atomic::AtomicUsize,
+    park_seq: std::sync::atomic::AtomicU64,
+    notify: Notify,
+}
+
+#[cfg(test)]
+pub(crate) struct ParkGuard<'a>(&'a TestSync);
+
+#[cfg(test)]
+impl Drop for ParkGuard<'_> {
+    fn drop(&mut self) {
+        self.0.parked.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.notify.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+impl TestSync {
+    pub(crate) fn enter_park(&self) -> ParkGuard<'_> {
+        self.parked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.park_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_waiters();
+        ParkGuard(self)
+    }
+
+    pub(crate) fn parked_since(&self, min_waiters: usize, after_seq: u64) -> Option<u64> {
+        let parked = self.parked.load(std::sync::atomic::Ordering::SeqCst);
+        let seq = self.park_seq.load(std::sync::atomic::Ordering::SeqCst);
+        (parked >= min_waiters && seq > after_seq).then_some(seq)
+    }
 }
 
 /// [`Tasks::still`]: whether an admitted request may go on once it holds its lock
@@ -523,6 +560,8 @@ impl Tasks {
             })),
             tx: broadcast::channel(4096).0,
             changed: Notify::new(),
+            #[cfg(test)]
+            test_sync: TestSync::default(),
         });
         {
             let mut st = task.lock();

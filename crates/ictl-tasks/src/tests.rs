@@ -112,7 +112,7 @@ async fn a_paused_task_holds_its_requests_until_resumed() {
     t.control("pause", None, false, None, None).unwrap();
     let (ts2, token) = (ts.clone(), t.token.clone());
     let held = tokio::spawn(async move { admit(&ts2, &tap(), Some(&token)).await.map(|(_, w)| w) });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    t.wait_parked(1, 0).await;
     assert!(!held.is_finished());
     t.control("resume", None, false, None, None).unwrap();
     assert!(matches!(held.await.unwrap(), Ok(true)), "let through, and it says it waited");
@@ -259,7 +259,7 @@ async fn an_ended_or_unknown_token_is_refused_for_everything() {
     t.control("pause", None, false, None, None).unwrap();
     let (ts2, token) = (ts.clone(), t.token.clone());
     let held = tokio::spawn(async move { admit(&ts2, &Request::Status, Some(&token)).await.map(|_| ()) });
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    t.wait_parked(1, 0).await;
     t.control("stop", None, false, None, None).unwrap();
     assert!(held.await.unwrap().is_err(), "a held request is released with a refusal");
     assert!(
@@ -287,7 +287,7 @@ async fn a_rejected_confirmation_ends_the_task_as_rejected() {
         let req = Request::TaskConfirm { action: "发送消息".into(), detail: "给妈妈".into() };
         ts2.handle(&req, Some(&token), None, &mut None).await.unwrap()
     }));
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    t.wait_waiting(0).await;
     assert_eq!(t.info().state, "waiting");
     assert!(t.control("confirm", Some(99), false, None, None).is_err(), "another step");
     t.control("confirm", Some(1), false, None, None).unwrap();
@@ -312,14 +312,14 @@ async fn a_question_waits_while_the_user_paused_or_took_over() {
     let t = open(&ts);
     t.control("pause", None, false, None, None).unwrap();
     let asked = ask(&ts, &t);
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    let seq = t.wait_parked(1, 0).await;
     assert_eq!(t.info().state, "paused");
     t.control("takeover", None, false, None, None).unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    t.wait_parked(1, seq).await;
     assert_eq!(t.info().state, "takeover");
     assert!(admit(&ts, &tap(), None).await.is_ok(), "the user still acts while taken over");
     t.control("handback", None, false, None, None).unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    t.wait_waiting(0).await;
     assert_eq!(t.info().state, "waiting");
     t.control("confirm", None, true, None, None).unwrap();
     assert!(matches!(asked.await.unwrap(), Response::Text { .. }));
@@ -332,7 +332,7 @@ async fn nothing_follows_done() {
     let ts = Arc::new(tasks());
     let t = open(&ts);
     let asked = ask(&ts, &t);
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    t.wait_waiting(0).await;
     t.end(End::Cancelled, "stopped");
     let _ = asked.await.unwrap();
     t.observed();
@@ -362,9 +362,7 @@ async fn every_step_under_way_is_stopped_before_done() {
             async move { t.check_scope(&Target::Launch("com.apple.MobileSMS".into()), Some(2), &mut None).await },
         )
     };
-    while t.info().state != "waiting" {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    t.wait_waiting(0).await;
     t.end(End::Cancelled, "stopped");
     assert!(asking.await.unwrap().is_err());
     t.step_done(2, false, 5, "refused", None);
@@ -385,7 +383,7 @@ async fn the_user_can_take_over_while_a_step_waits_for_them() {
     let ts = Arc::new(tasks());
     let t = open(&ts);
     let asked = ask(&ts, &t);
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    let step1 = t.wait_waiting(0).await;
     assert_eq!(t.info().state, "waiting");
     t.control("takeover", None, false, None, None).unwrap();
     assert_eq!(t.info().state, "takeover");
@@ -398,7 +396,7 @@ async fn the_user_can_take_over_while_a_step_waits_for_them() {
 
     // handed back before answering: the question is still there
     let asked = ask(&ts, &t);
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    t.wait_waiting(step1).await;
     t.control("takeover", None, false, None, None).unwrap();
     t.control("handback", None, false, None, None).unwrap();
     assert_eq!(t.info().state, "waiting");
@@ -412,10 +410,11 @@ async fn two_questions_at_once_are_asked_in_turn() {
     let ts = Arc::new(tasks());
     let t = open(&ts);
     let (a, b) = (ask(&ts, &t), ask(&ts, &t));
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    let step1 = t.wait_waiting(0).await;
+    t.wait_parked(1, 0).await;
     assert_eq!(t.info().state, "waiting");
     t.control("confirm", None, true, None, None).unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    t.wait_waiting(step1).await;
     assert_eq!(t.info().state, "waiting", "the second question, now");
     t.control("confirm", None, true, None, None).unwrap();
     assert!(matches!(a.await.unwrap(), Response::Text { .. }));
@@ -666,10 +665,9 @@ fn what_is_outside_the_scope() {
 
 async fn answer_soon(t: &Arc<Task>, approve: bool) {
     let t = t.clone();
+    let after = t.info().steps;
     tokio::spawn(async move {
-        while t.info().state != "waiting" {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        t.wait_waiting(after).await;
         t.control("confirm", None, approve, None, None).unwrap();
     });
 }
@@ -764,9 +762,7 @@ async fn a_question_nobody_waits_for_leaves_the_page() {
     let asking = tokio::spawn(ictl_l10n::scope(ictl_l10n::Lang::Zh, async move {
         t2.check_scope(&Target::Foreground("com.tencent.xin".into()), None, &mut Some(rx)).await
     }));
-    while t.info().state != "waiting" {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    t.wait_waiting(0).await;
     tx.send(()).unwrap();
     assert!(matches!(asking.await.unwrap(), Err(Response::Error { message, .. }) if message.contains("取消")));
     assert_eq!(t.info().state, "running");
@@ -1080,7 +1076,7 @@ async fn a_message_waits_through_a_pause_and_one_never_given_is_logged_undeliver
         tokio::spawn(
             async move { ts2.handle(&step_req("iphone_screenshot", true), Some(&token), None, &mut None).await },
         );
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    t.wait_parked(1, 0).await;
     assert!(!held.is_finished());
     t.control("resume", None, false, None, None).unwrap();
     let Some(Response::Text { text, .. }) = held.await.unwrap() else { panic!() };
@@ -1156,7 +1152,7 @@ async fn a_question_after_a_message_is_not_asked() {
     assert_eq!(t.info().state, "running");
 
     let asked = ask(&ts, &t);
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    t.wait_waiting(0).await;
     assert_eq!(t.info().state, "waiting");
     say(&t, "数量改成 2").unwrap();
     t.control("confirm", None, true, None, None).unwrap();

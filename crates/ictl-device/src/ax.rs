@@ -276,7 +276,7 @@ impl Tunnel {
             let retry_res = async {
                 let s = self.ax_within(walk_deadline).await?;
                 let frontmost_deadline = (Instant::now() + wait).min(walk_deadline);
-                let new_app = frontmost_until(s, frontmost_deadline).await?;
+                let new_app = frontmost_until(s, tokio::time::Instant::from_std(frontmost_deadline)).await?;
                 let (retry_els, retry_cutoff) = match remaining_budget(walk_deadline, Instant::now()) {
                     Some(walk_rem) => s.walk_report(new_app, WALK_LIMIT, walk_rem, 0).await?,
                     None => (Vec::new(), Some(ictl_ax::WalkCutoff::Timeout)),
@@ -393,7 +393,7 @@ impl Tunnel {
             let new_app_res = async {
                 let s = self.ax_within(walk_deadline).await?;
                 let frontmost_deadline = (Instant::now() + wait).min(walk_deadline);
-                frontmost_until(s, frontmost_deadline).await
+                frontmost_until(s, tokio::time::Instant::from_std(frontmost_deadline)).await
             }
             .await;
             match new_app_res {
@@ -491,7 +491,14 @@ impl Tunnel {
             let _ = self.ax_within(deadline).await?;
             let mut root_slot = self.ax_cache.springboard_app;
             let s = self.ax.as_ref().expect("just opened");
-            let res = walk_overlay_with_session(s, &mut root_slot, sb, OVERLAY_LIMIT, deadline).await;
+            let res = walk_overlay_with_session(
+                s,
+                &mut root_slot,
+                sb,
+                OVERLAY_LIMIT,
+                tokio::time::Instant::from_std(deadline),
+            )
+            .await;
             self.ax_cache.springboard_app = root_slot;
             if reused
                 && !retried_closed
@@ -647,6 +654,12 @@ fn remaining_budget(deadline: Instant, now: Instant) -> Option<Duration> {
     (!rem.is_zero()).then_some(rem)
 }
 
+/// Same as [`remaining_budget`] for a Tokio clock deadline.
+fn remaining_budget_tokio(deadline: tokio::time::Instant, now: tokio::time::Instant) -> Option<Duration> {
+    let rem = deadline.saturating_duration_since(now);
+    (!rem.is_zero()).then_some(rem)
+}
+
 /// Whether a read of `len` elements should close and reopen the accessibility session and try once more.
 ///
 /// - A walk that already stopped due to [`ictl_ax::WalkCutoff::Timeout`] never triggers a reconnect, preserving any
@@ -769,13 +782,13 @@ async fn walk_overlay_with_session<S: tokio::io::AsyncRead + tokio::io::AsyncWri
     root_slot: &mut Option<ObjectRef>,
     sb: i64,
     limit: usize,
-    deadline: Instant,
+    deadline: tokio::time::Instant,
 ) -> ictl_ax::Result<(Vec<Element>, Option<ictl_ax::WalkCutoff>)> {
     let root = match *root_slot {
         Some(o) if o.pid == sb => o,
         _ => {
             *root_slot = None;
-            let Some(rem) = remaining_budget(deadline, Instant::now()) else {
+            let Some(rem) = remaining_budget_tokio(deadline, tokio::time::Instant::now()) else {
                 return Ok((Vec::new(), Some(ictl_ax::WalkCutoff::Timeout)));
             };
             let o = match s.app_object_within(sb, rem).await {
@@ -795,7 +808,7 @@ async fn walk_overlay_with_session<S: tokio::io::AsyncRead + tokio::io::AsyncWri
             o
         }
     };
-    let Some(walk_rem) = remaining_budget(deadline, Instant::now()) else {
+    let Some(walk_rem) = remaining_budget_tokio(deadline, tokio::time::Instant::now()) else {
         return Ok((Vec::new(), Some(ictl_ax::WalkCutoff::Timeout)));
     };
     s.walk_children_report(root, limit, walk_rem, ictl_ax::tree::trait_bit::STATUS_BAR).await
@@ -803,7 +816,7 @@ async fn walk_overlay_with_session<S: tokio::io::AsyncRead + tokio::io::AsyncWri
 
 /// The frontmost app's element, asked again for up to `wait` while the phone has none (between two apps)
 async fn frontmost(s: &AxSession, wait: Duration) -> Result<ObjectRef> {
-    frontmost_until(s, Instant::now() + wait).await
+    frontmost_until(s, tokio::time::Instant::now() + wait).await
 }
 
 /// Like [`frontmost`], bounding every `frontmost_app` RPC and retry sleep to the absolute `deadline`.
@@ -812,11 +825,11 @@ async fn frontmost(s: &AxSession, wait: Duration) -> Result<ObjectRef> {
 /// expires between attempts, returning [`DeviceError::AxUnanswered`] only when the service genuinely failed to reply.
 async fn frontmost_until<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
     s: &ictl_ax::Session<S>,
-    deadline: Instant,
+    deadline: tokio::time::Instant,
 ) -> Result<ObjectRef> {
     let mut last_protocol_err: Option<String> = None;
     loop {
-        let Some(rem) = remaining_budget(deadline, Instant::now()) else {
+        let Some(rem) = remaining_budget_tokio(deadline, tokio::time::Instant::now()) else {
             return match last_protocol_err {
                 Some(e) => Err(ictl_ax::AxError::Protocol(e).into()),
                 None => s.frontmost_app_within(Duration::ZERO).await.map_err(DeviceError::from),
@@ -825,7 +838,7 @@ async fn frontmost_until<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
         match s.frontmost_app_within(rem).await {
             Ok(app) => return Ok(app),
             Err(ictl_ax::AxError::Protocol(e)) => {
-                let Some(left) = remaining_budget(deadline, Instant::now()) else {
+                let Some(left) = remaining_budget_tokio(deadline, tokio::time::Instant::now()) else {
                     return Err(ictl_ax::AxError::Protocol(e).into());
                 };
                 tracing::debug!("remoteAXService: no frontmost app yet: {e}");
@@ -1082,7 +1095,7 @@ mod wedge_tests {
 
     /// P2 regression: overlay root-object lookup (`app_object`) and child walk must share one absolute deadline so a
     /// slow `app_object` lookup does not leave a full fresh `OVERLAY_BUDGET` for the walk afterward.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn overlay_root_lookup_and_walk_share_single_absolute_deadline() {
         use tokio::io::AsyncWriteExt;
 
@@ -1126,7 +1139,7 @@ mod wedge_tests {
 
         let session = ictl_ax::Session::connect(ours, Duration::from_secs(2)).await.unwrap();
         let mut root_slot = None;
-        let t0 = Instant::now();
+        let t0 = tokio::time::Instant::now();
         let budget = Duration::from_millis(500);
         let (els, cutoff) =
             walk_overlay_with_session(&session, &mut root_slot, sb_obj.pid, OVERLAY_LIMIT, t0 + budget).await.unwrap();
@@ -1134,18 +1147,15 @@ mod wedge_tests {
         assert_eq!(root_slot, Some(sb_obj), "root object resolved and cached");
         assert!(els.is_empty());
         assert_eq!(cutoff, Some(ictl_ax::WalkCutoff::Timeout));
-        // Must stay bounded to ~500 ms total (NOT 250 ms + 500 ms = 750 ms).
-        assert!(
-            elapsed < Duration::from_millis(650),
-            "overlay root lookup + walk overran shared 500ms budget: {elapsed:?}"
-        );
+        // Must stay bounded to exact shared 500 ms budget (NOT 250 ms + 500 ms = 750 ms).
+        assert_eq!(elapsed, budget, "overlay root lookup + walk overran shared 500ms budget: {elapsed:?}");
 
         server.abort();
     }
 
     /// P2 regression: a slow reconnect handshake or `frontmost_app` lookup during retry must be cut off at the shared
     /// `walk_deadline` instead of waiting full `CONNECT_WAIT` / `REQUEST_TIMEOUT`.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn slow_frontmost_during_retry_cuts_off_at_shared_deadline() {
         use tokio::io::AsyncWriteExt;
 
@@ -1162,11 +1172,12 @@ mod wedge_tests {
         });
 
         let session = ictl_ax::Session::connect(ours, Duration::from_secs(2)).await.unwrap();
-        let t0 = Instant::now();
-        let err = frontmost_until(&session, t0 + Duration::from_millis(200)).await.unwrap_err();
+        let t0 = tokio::time::Instant::now();
+        let budget = Duration::from_millis(200);
+        let err = frontmost_until(&session, t0 + budget).await.unwrap_err();
         let elapsed = t0.elapsed();
         assert!(is_timeout_err(&err), "{err:?}");
-        assert!(elapsed < Duration::from_millis(450), "frontmost_until overran 200ms deadline: {elapsed:?}");
+        assert_eq!(elapsed, budget, "frontmost_until overran 200ms deadline: {elapsed:?}");
 
         server.abort();
     }
@@ -1264,7 +1275,7 @@ mod wedge_tests {
             &mut root_slot,
             11,
             OVERLAY_LIMIT,
-            Instant::now() + Duration::from_millis(60),
+            tokio::time::Instant::now() + Duration::from_millis(60),
         )
         .await
         .unwrap();
@@ -1277,7 +1288,7 @@ mod wedge_tests {
             &mut root_slot,
             22,
             OVERLAY_LIMIT,
-            Instant::now() + Duration::from_millis(500),
+            tokio::time::Instant::now() + Duration::from_millis(500),
         )
         .await
         .unwrap_err();
@@ -1291,7 +1302,7 @@ mod wedge_tests {
     /// P2 regression: when `remoteAXService` timely answers every `FRONTMOST_APP` query with an empty/null result until
     /// the retry budget (550 ms) runs out, `frontmost_until` must return the protocol error (`no frontmost app`) and
     /// NOT `DeviceError::AxUnanswered` (which would cause the daemon to kill and restart `axauditd`).
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn frontmost_protocol_empty_replies_do_not_escalate_to_ax_unanswered() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1335,12 +1346,15 @@ mod wedge_tests {
         });
 
         let session = ictl_ax::Session::connect(ours, Duration::from_secs(2)).await.unwrap();
-        // Two 200 ms retry pauses fit comfortably inside 550 ms (~150 ms jitter margin) and stop cleanly at attempt 3.
-        let err = frontmost_until(&session, Instant::now() + Duration::from_millis(550)).await.unwrap_err();
-        assert!(
-            calls.load(Ordering::SeqCst) >= 3,
-            "expected 3 timely replies within 550ms, got {}",
-            calls.load(Ordering::SeqCst)
+        // With paused clock: attempts at t=0, 200ms, 400ms; at t=400ms left=150ms <= 200ms pause, stopping cleanly.
+        let t0 = tokio::time::Instant::now();
+        let err = frontmost_until(&session, t0 + Duration::from_millis(550)).await.unwrap_err();
+        let elapsed = t0.elapsed();
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "expected exactly 3 timely replies within 550ms");
+        assert_eq!(
+            elapsed,
+            Duration::from_millis(400),
+            "expected two 200ms pauses before stopping at 150ms remaining: {elapsed:?}"
         );
         assert!(
             matches!(&err, DeviceError::Idevice(msg) if msg.contains("no frontmost app")),
@@ -1395,7 +1409,7 @@ mod wedge_tests {
 
         let session = ictl_ax::Session::connect(ours, Duration::from_secs(2)).await.unwrap();
         let mut root_slot = None;
-        let t0 = Instant::now();
+        let t0 = tokio::time::Instant::now();
         let err = walk_overlay_with_session(&session, &mut root_slot, 99, OVERLAY_LIMIT, t0 + OVERLAY_BUDGET)
             .await
             .unwrap_err();
@@ -1412,7 +1426,7 @@ mod wedge_tests {
     /// `frontmost_until` must preserve the last `Protocol` error rather than escalating to `AxUnanswered` (which would
     /// restart `axauditd`); (2) when the service genuinely stops answering for a full `REQUEST_TIMEOUT` while budget
     /// remains, it still reports `AxUnanswered`.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn frontmost_final_attempt_truncated_by_total_budget_preserves_last_protocol_reply() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1462,7 +1476,13 @@ mod wedge_tests {
         });
 
         let session = ictl_ax::Session::connect(ours, Duration::from_secs(2)).await.unwrap();
-        let err = frontmost_until(&session, Instant::now() + Duration::from_millis(700)).await.unwrap_err();
+        let t0 = tokio::time::Instant::now();
+        let err = frontmost_until(&session, t0 + Duration::from_millis(700)).await.unwrap_err();
+        assert_eq!(
+            t0.elapsed(),
+            Duration::from_millis(700),
+            "truncated final attempt must end at exact 700ms deadline"
+        );
         assert_eq!(
             calls.load(Ordering::SeqCst),
             2,
@@ -1519,10 +1539,15 @@ mod wedge_tests {
         });
 
         let session2 = ictl_ax::Session::connect(ours2, Duration::from_secs(2)).await.unwrap();
-        let err2 =
-            frontmost_until(&session2, Instant::now() + ictl_ax::session::REQUEST_TIMEOUT + Duration::from_secs(1))
-                .await
-                .unwrap_err();
+        let t1 = tokio::time::Instant::now();
+        let err2 = frontmost_until(&session2, t1 + ictl_ax::session::REQUEST_TIMEOUT + Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            t1.elapsed(),
+            Duration::from_millis(200) + ictl_ax::session::REQUEST_TIMEOUT,
+            "genuine hang must time out after 200ms pause + full REQUEST_TIMEOUT"
+        );
         assert_eq!(calls2.load(Ordering::SeqCst), 2, "expected attempt 1 to reply empty and attempt 2 to hang");
         assert!(
             matches!(err2, DeviceError::AxUnanswered(_)),
@@ -1796,9 +1821,15 @@ mod wedge_tests {
                 deadline: Instant,
             ) -> Result<(Vec<Element>, Option<ictl_ax::WalkCutoff>)> {
                 self.walk_calls += 1;
-                walk_overlay_with_session(self.session, &mut self.cache.springboard_app, sb, OVERLAY_LIMIT, deadline)
-                    .await
-                    .map_err(DeviceError::from)
+                walk_overlay_with_session(
+                    self.session,
+                    &mut self.cache.springboard_app,
+                    sb,
+                    OVERLAY_LIMIT,
+                    tokio::time::Instant::from_std(deadline),
+                )
+                .await
+                .map_err(DeviceError::from)
             }
         }
 
@@ -2115,7 +2146,7 @@ mod wedge_tests {
             }
         });
         let session = ictl_ax::Session::connect(ours, Duration::from_secs(2)).await.unwrap();
-        let err = frontmost_until(&session, Instant::now()).await.unwrap_err();
+        let err = frontmost_until(&session, tokio::time::Instant::now()).await.unwrap_err();
         match err {
             DeviceError::AxUnanswered(w) => {
                 let s = w.to_string();

@@ -847,14 +847,13 @@ mod tests {
     /// `viewer token …` while the viewer runs takes effect without a restart
     #[test]
     fn the_viewer_follows_changes_to_the_file() {
+        use std::os::unix::fs::MetadataExt;
         let tmp = tempfile::tempdir().unwrap();
         let auth = Auth::load(tmp.path(), 8202).unwrap();
         let owner = get(tmp.path(), OWNER).unwrap();
         let session = auth.set_cookie(OWNER, false).split(';').next().unwrap().to_owned();
         let Verdict::Ok(was) = auth.try_token(&owner.token) else { panic!("the owner's token") };
         assert!(auth.knows(&was));
-        // a file's time is often only accurate to the second
-        std::thread::sleep(Duration::from_millis(1100));
         let tv = add(tmp.path(), "tv", Role::View).unwrap();
         let Verdict::Ok(watching) = auth.try_token(&tv.token) else { panic!("tv's token") };
         assert_eq!(
@@ -867,14 +866,26 @@ mod tests {
                 proof: AuthProof::Bearer
             }
         );
-        std::thread::sleep(Duration::from_millis(1100));
+        // Pin mtime identical across a same-length `renew` so reload detection must rely solely on the inode change.
+        let file = tokens_file(tmp.path());
+        let before = std::fs::metadata(&file).unwrap();
+        let before_mtime = before.modified().unwrap();
         let renewed = renew(tmp.path(), OWNER).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(before_mtime))
+            .unwrap();
+        let after = std::fs::metadata(&file).unwrap();
+        assert_eq!(after.modified().unwrap(), before_mtime, "mtime pinned identical");
+        assert_eq!(after.len(), before.len(), "renew replaces a 64-hex token with equal length");
+        assert_ne!(after.ino(), before.ino(), "atomic rename must allocate a fresh inode");
         assert_eq!(auth.try_token(&owner.token), Verdict::Wrong, "the old token");
         assert_eq!(auth.check(&head(&[&format!("Cookie: {session}")])), Verdict::Missing, "and its sessions");
         assert!(!auth.knows(&was), "what it opened ends: the token was replaced");
         let Verdict::Ok(now) = auth.try_token(&renewed.token) else { panic!("the new token") };
         assert!(auth.knows(&now) && auth.knows(&watching));
-        std::thread::sleep(Duration::from_millis(1100));
         remove(tmp.path(), "tv").unwrap();
         assert!(!auth.knows(&watching), "and when it was removed");
     }
@@ -944,7 +955,6 @@ mod tests {
         assert!(auth.active_principals_with_generation().1.contains(&fp1));
 
         // Rotating the same-named `owner` token produces a fresh principal fingerprint and bumps reload generation.
-        std::thread::sleep(Duration::from_millis(1100));
         let owner2 = renew(tmp.path(), OWNER).unwrap();
         let fp2 = principal_id(&owner2.token);
         assert_ne!(fp1, fp2, "renewed token with the same name must get a distinct principal id");

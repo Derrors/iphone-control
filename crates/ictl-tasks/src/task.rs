@@ -123,6 +123,8 @@ impl Task {
                 self.emit(st, "state", json!({"state": s.name()}));
             }
             self.changed.notify_waiters();
+            #[cfg(test)]
+            self.test_sync.notify.notify_waiters();
         }
     }
 
@@ -241,6 +243,8 @@ impl Task {
                 _ => {}
             }
             waited = true;
+            #[cfg(test)]
+            let _parked = self.test_sync.enter_park();
             match gone {
                 Some(g) => tokio::select! {
                     () = &mut notified => {}
@@ -249,6 +253,46 @@ impl Task {
                 None => notified.await,
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_parked(&self, min_waiters: usize, after_seq: u64) -> u64 {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = self.test_sync.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(seq) = self.test_sync.parked_since(min_waiters, after_seq) {
+                    return seq;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("timed out waiting for task waiter to park")
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_waiting(&self, after_step: u64) -> u64 {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = self.test_sync.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                {
+                    let st = self.lock();
+                    if st.status == Status::Waiting
+                        && let Some((step, _)) = st.confirm
+                        && step > after_step
+                    {
+                        return step;
+                    }
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("timed out waiting for task confirmation step")
     }
 
     pub(super) fn thought(&self, text: &str) {

@@ -1319,9 +1319,8 @@ mod principal_tests {
 
     #[test]
     fn principal_store_enforces_entry_cap_and_prunes_orphans() {
-        let dir = std::env::temp_dir().join(format!("ictl-mcp-cap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let state_path = dir.join("mcp-devices.json");
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("mcp-devices.json");
         let devices = PrincipalDevices::load(Some(state_path.clone()));
         for i in 0..300usize {
             devices.set(
@@ -1354,6 +1353,5 @@ mod principal_tests {
         assert_eq!(reloaded.persist_count.load(Ordering::SeqCst), 1, "no-op retain must skip persisting to disk");
         let disk: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
         assert!(disk.get("fp-299").is_some() && disk.get("fp-298").is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

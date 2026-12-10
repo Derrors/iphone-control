@@ -478,8 +478,8 @@ mod tests {
     /// down, before the subdirectories in it.
     #[test]
     fn a_new_tree_is_kept_from_the_first_missing_directory_down() {
-        let root = std::env::temp_dir().join(format!("ictl-durable-tree-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
         let data = root.join("new/share/iphone-control");
         take_synced_dirs();
         create_tree(&data, &["secrets", "logs"]).unwrap();
@@ -492,13 +492,13 @@ mod tests {
             assert!(at(&w[0]) < at(&w[1]), "{} before {}: {got:?}", w[0].display(), w[1].display());
         }
         assert!(data.join("secrets").is_dir() && data.join("logs").is_dir());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Directories made earlier without syncing (a plain `create_dir_all`) are kept too, from the base down.
     #[test]
     fn directories_made_earlier_are_kept_from_the_base_down() {
-        let root = std::env::temp_dir().join(format!("ictl-durable-from-{}", uuid::Uuid::new_v4()));
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
         std::fs::create_dir_all(root.join("data/secrets")).unwrap();
         take_synced_dirs();
         create_dir_all_from(&root.join("data"), &root.join("data/secrets/passcodes")).unwrap();
@@ -509,14 +509,13 @@ mod tests {
         assert!(at(&root) < at(&root.join("data")), "data/ in its parent, then secrets/ in data/");
         assert!(at(&root.join("data")) < at(&root.join("data/secrets")), "then passcodes/ in secrets/");
         assert!(create_dir_all_from(&root.join("data"), &root.join("elsewhere")).is_err());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Every directory made is followed by a sync of its parent, top down, before anything is written inside it.
     #[test]
     fn a_new_directory_is_kept_by_syncing_its_parent() {
-        let root = std::env::temp_dir().join(format!("ictl-durable-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
         take_synced_dirs();
         write_atomic(&root.join("secrets/unlock-disabled"), "A", b"x", 0o600).unwrap();
         assert_eq!(
@@ -531,25 +530,23 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         let left: Vec<_> = std::fs::read_dir(root.join("secrets/unlock-disabled")).unwrap().flatten().collect();
         assert_eq!(left.len(), 2, "no temporary file left");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn write_atomic_with_cleans_up_temp_on_closure_error() {
-        let root = std::env::temp_dir().join(format!("ictl-atomic-err-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        write_atomic(&root, "target.bin", b"old", 0o600).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_atomic(root, "target.bin", b"old", 0o600).unwrap();
 
-        let err = write_atomic_with(&root, "target.bin", 0o600, |mut f| {
+        let err = write_atomic_with(root, "target.bin", 0o600, |mut f| {
             f.write_all(b"partial")?;
             Err(io::Error::other("boom"))
         })
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Other);
         assert_eq!(std::fs::read(root.join("target.bin")).unwrap(), b"old");
-        let left: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().collect();
+        let left: Vec<_> = std::fs::read_dir(root).unwrap().flatten().collect();
         assert_eq!(left.len(), 1, "failed write must remove temp file");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -580,8 +577,8 @@ mod tests {
 
     #[test]
     fn write_atomic_create_new_creates_durably_and_never_clobbers_existing() {
-        let root = std::env::temp_dir().join(format!("ictl-create-new-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
         let dir = root.join("wda-adopt");
 
         take_synced_dirs();
@@ -597,7 +594,6 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("AA.json")).unwrap(), b"first");
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
         assert_eq!(left.len(), 1, "no temporary file left behind");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Lightweight `tracing::Subscriber` counting `INFO`-level events without pulling `tracing-subscriber` into `ictl-fs`.
@@ -627,8 +623,8 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::AtomicUsize;
 
-        let root = std::env::temp_dir().join(format!("ictl-private-dir-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
 
         // 1. Missing nested directory is created 0o700 and its parent is synced (no spurious info log).
         let nested = root.join("sub/private");
@@ -724,15 +720,14 @@ mod tests {
         let file = root.join("plain-file");
         std::fs::write(&file, b"not a dir").unwrap();
         assert_eq!(ensure_private_dir(&file).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
-
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn no_follow_read_and_create_new_in_existing_refuse_symlinks() {
         use std::os::unix::fs::symlink;
 
-        let root = std::env::temp_dir().join(format!("ictl-nofollow-{}", uuid::Uuid::new_v4()));
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("nofollow");
         ensure_private_dir(&root).unwrap();
 
         let real = root.join("real.txt");
@@ -753,7 +748,5 @@ mod tests {
             "dangling symlink must not be clobbered or followed"
         );
         assert!(!dangling_target.exists(), "dangling symlink target must not be created");
-
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

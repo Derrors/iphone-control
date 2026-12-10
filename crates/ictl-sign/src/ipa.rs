@@ -144,29 +144,29 @@ mod tests {
     /// A package that fails halfway leaves the old one as it was and nothing beside it
     #[test]
     fn a_failed_pack_leaves_the_old_package() {
-        let root = std::env::temp_dir().join(format!("ictl-ipa-fail-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
         let out = root.join("out.ipa");
         std::fs::write(&out, b"old").unwrap();
-        assert!(pack(&root, &out).is_err(), "no Payload/ to pack");
+        assert!(pack(root, &out).is_err(), "no Payload/ to pack");
         assert_eq!(std::fs::read(&out).unwrap(), b"old");
-        let left: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name()).collect();
+        let left: Vec<_> = std::fs::read_dir(root).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(left, vec![std::ffi::OsString::from("out.ipa")], "no temporary file left");
         assert!(from_app_zip(&root.join("missing.zip"), &out).is_err());
         assert_eq!(std::fs::read(&out).unwrap(), b"old");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn pack_then_unpack_keeps_exec_bit() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("ictl-ipa-{}", uuid::Uuid::new_v4()));
-        let app = crate::bundle::tests::fake_wda(&root);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let app = crate::bundle::tests::fake_wda(root);
         let exe = app.join("WebDriverAgentRunner-Runner");
         std::fs::write(&exe, b"\xcf\xfa\xed\xfe").unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let ipa = root.join("out.ipa");
-        pack(&root, &ipa).unwrap();
+        pack(root, &ipa).unwrap();
 
         let dest = root.join("unpacked");
         let app2 = unpack(&ipa, &dest).unwrap();
@@ -174,14 +174,13 @@ mod tests {
         let mode = std::fs::metadata(app2.join("WebDriverAgentRunner-Runner")).unwrap().permissions().mode();
         assert_eq!(mode & 0o111, 0o111);
         assert!(app2.join("PlugIns/WebDriverAgentRunner.xctest/Info.plist").is_file());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn app_zip_becomes_ipa() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("ictl-appzip-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
         // 和 Appium 的 WebDriverAgentRunner-Runner.zip 一样：根目录就是 .app
         let src = root.join("wda.zip");
         let mut w = ZipWriter::new(File::create(&src).unwrap());
@@ -211,6 +210,5 @@ mod tests {
         w.start_file("README", SimpleFileOptions::default()).unwrap();
         w.finish().unwrap();
         assert!(from_app_zip(&bad, &root.join("bad.ipa")).is_err());
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

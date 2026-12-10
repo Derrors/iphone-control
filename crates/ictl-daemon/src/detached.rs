@@ -395,8 +395,8 @@ mod tests {
     async fn end_recorded_eagerly_migrates_legacy_state_json_for_default_instance() {
         const UDID_A: &str = "00008130-00000000000000AA";
         const UDID_B: &str = "00008020-00000000000000BB";
-        let dir = std::env::temp_dir().join(format!("ictl-end-recorded-migrate-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let _tmp = tempfile::tempdir().unwrap();
+        let dir = _tmp.path().to_path_buf();
         let raw_v038 = include_str!("../testdata/legacy_state_v0_3_8.json");
         std::fs::write(dir.join("state.json"), raw_v038).unwrap();
 
@@ -429,8 +429,8 @@ mod tests {
         assert_eq!(crate::adopt::read(&cfg.adopt_dir(), UDID_B).unwrap().unwrap().generation, rec_b.generation);
 
         // Named instance must NOT migrate legacy state.json entries.
-        let named_dir = std::env::temp_dir().join(format!("ictl-end-recorded-named-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&named_dir).unwrap();
+        let _named_tmp = tempfile::tempdir().unwrap();
+        let named_dir = _named_tmp.path().to_path_buf();
         std::fs::write(named_dir.join("state.json"), raw_v038).unwrap();
         let mut named_cfg = Config::for_test(&named_dir);
         named_cfg.instance = Some("second".into());
@@ -438,8 +438,5 @@ mod tests {
         let named_results = end_recorded(&named_cfg).await;
         assert!(named_results.is_empty(), "named instance must not migrate legacy state.json: {named_results:?}");
         assert!(crate::adopt::all(&named_cfg.adopt_dir()).is_empty());
-
-        std::fs::remove_dir_all(&dir).unwrap();
-        std::fs::remove_dir_all(&named_dir).unwrap();
     }
 }

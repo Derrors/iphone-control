@@ -690,7 +690,7 @@ fn paste_frontmost_retry_filter_and_ax_retry_err_classify_correctly() {
 
 #[tokio::test]
 async fn drop_tunnel_preserves_pending_paste_for_restore() {
-    let (daemon, dir) = crate::core::tests::test_daemon("drop-tunnel-paste");
+    let daemon = crate::core::tests::test_daemon("drop-tunnel-paste");
     {
         let mut g = daemon.inner.lock().await;
         g.dev.pending_paste = Some((Instant::now(), ictl_device::PendingRestore::for_test("saved clipboard")));
@@ -699,7 +699,6 @@ async fn drop_tunnel_preserves_pending_paste_for_restore() {
         daemon.restore_pasteboard(&mut g, false).await;
         assert!(g.dev.pending_paste.is_none(), "restore_pasteboard must still take pending_paste after drop_tunnel");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

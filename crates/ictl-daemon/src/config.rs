@@ -740,7 +740,8 @@ mod tests {
     /// or added again under the same name (another id), it doesn't
     #[test]
     fn a_daemon_starts_only_from_its_registration_as_it_is() {
-        let root = std::env::temp_dir().join(format!("ictl-still-{}", uuid::Uuid::new_v4()));
+        let _tmp = tempfile::tempdir().unwrap();
+        let root = _tmp.path().to_path_buf();
         let data = root.join("instances/ipad");
         std::fs::create_dir_all(&data).unwrap();
         let mut cfg = Config::for_test(&data);
@@ -764,7 +765,6 @@ mod tests {
         cfg.check_still_registered().unwrap();
         std::fs::write(&file, crate::instance::render(&reg("77aa")).unwrap()).unwrap();
         assert!(cfg.check_still_registered().is_err(), "added again: another id");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     use super::*;
@@ -773,8 +773,8 @@ mod tests {
     /// passcode can be written (the order of the syncs is tested in `ictl_fs`)
     #[test]
     fn a_first_start_makes_the_data_directory_and_above() {
-        let root = std::env::temp_dir().join(format!("ictl-config-cold-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let _tmp = tempfile::tempdir().unwrap();
+        let root = _tmp.path().to_path_buf();
         let data = root.join("new/share/iphone-control");
         let cfg = Config::for_test(&data);
         cfg.prepare_dirs().unwrap();
@@ -782,7 +782,6 @@ mod tests {
             assert!(data.join(d).is_dir(), "{d}");
         }
         cfg.write_passcode("A", "123456").unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -825,8 +824,8 @@ mod tests {
     #[test]
     fn passcodes_are_written_whole_and_an_old_one_never_replaces_a_new_one() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("ictl-config-passcode-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _tmp = tempfile::tempdir().unwrap();
+        let dir = _tmp.path().to_path_buf();
         let cfg = Config::for_test(&dir);
         cfg.write_passcode("A", "123456").unwrap();
         cfg.write_passcode("A", "2468").unwrap();
@@ -850,15 +849,14 @@ mod tests {
         cfg.clear_passcode("A").unwrap();
         assert!(!stray.exists() && !cfg.passcode_file_for("A").exists());
         assert!(cfg.passcode_file_for("B").exists(), "B's stays");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// An older version's flag goes once every device with a saved passcode is released from it, not while a
     /// passcode whose device isn't known is there; clearing the passcode of the one left also retires it
     #[test]
     fn an_older_versions_flag_goes_once_every_device_with_a_passcode_is_released() {
-        let dir = std::env::temp_dir().join(format!("ictl-config-retire-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _tmp = tempfile::tempdir().unwrap();
+        let dir = _tmp.path().to_path_buf();
         let cfg = Config::for_test(&dir);
         cfg.prepare_dirs().unwrap();
         cfg.write_passcode("A", "1111").unwrap();
@@ -884,15 +882,14 @@ mod tests {
         store.reset("A").unwrap();
         cfg.clear_passcode("B").unwrap();
         assert!(!store.legacy() && !cfg.unlock_disabled_flag().exists());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// An adoption cut short binds the old passcode to the device it was for: whether it stopped before or after the
     /// link, another device connected alone later never gets it, and the first one finishes
     #[test]
     fn an_old_passcode_cut_short_goes_to_its_device_only() {
-        let dir = std::env::temp_dir().join(format!("ictl-config-adopt-cut-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _tmp = tempfile::tempdir().unwrap();
+        let dir = _tmp.path().join("adopt-cut");
         let cfg = Config::for_test(&dir);
         let staged = |u: &str| cfg.passcodes_dir().join(format!("{LEGACY_STAGED}{u}"));
         // cut after the link, before the name set aside was removed
@@ -948,7 +945,6 @@ mod tests {
         cfg.clear_all_passcodes().unwrap();
         assert!(!cfg.adopt_legacy_passcode("A").unwrap() && !cfg.adopt_legacy_passcode("B").unwrap());
         assert!(!cfg.passcode_file_for("A").exists() && !cfg.passcode_file_for("B").exists());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -977,7 +973,8 @@ mod tests {
 
     #[test]
     fn for_test_isolates_paths_and_defaults_from_host_environment() {
-        let dir = std::env::temp_dir().join(format!("ictl-config-fortest-{}", uuid::Uuid::new_v4()));
+        let _tmp = tempfile::tempdir().unwrap();
+        let dir = _tmp.path().to_path_buf();
         let cfg = Config::for_test(&dir);
         assert_eq!(cfg.data_dir, dir);
         assert_eq!(cfg.root, dir);
@@ -989,7 +986,6 @@ mod tests {
         assert!(!cfg.own_wifi_discovery);
         assert_eq!(cfg.ios_backend, IosBackend::Auto);
         let _lease = cfg.maintenance_shared().expect("isolated maintenance lock needs no writable HOME");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Probes whether `dir` is on a case-sensitive filesystem by creating a lowercase file and checking whether its
@@ -1021,7 +1017,8 @@ mod tests {
     fn passcode_name_normalizes_case_and_reads_legacy_lowercase_file() {
         const LOWER: &str = "00008020-00aa00bb00cc00dd";
         const UPPER: &str = "00008020-00AA00BB00CC00DD";
-        let dir = std::env::temp_dir().join(format!("ictl-config-passcode-case-{}", uuid::Uuid::new_v4()));
+        let _tmp = tempfile::tempdir().unwrap();
+        let dir = _tmp.path().to_path_buf();
         let cfg = Config::for_test(&dir);
         let pdir = cfg.ensure_passcodes_dir().unwrap();
         let case_sensitive = dir_is_case_sensitive(&pdir);
@@ -1082,7 +1079,6 @@ mod tests {
             matching_passcode_entries(&pdir, UPPER).is_empty(),
             "[{mode}] no case-insensitive matching passcode entries may remain after clear"
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// B1-8(2): on case-insensitive filesystems (e.g. macOS APFS), a legacy lowercase directory entry can resolve to
@@ -1094,7 +1090,8 @@ mod tests {
         const UPPER: &str = "00008020-00AA00BB00CC00DD";
         const LOWER: &str = "00008020-00aa00bb00cc00dd";
         const MIXED: &str = "00008020-00Aa00bb00CC00dd";
-        let dir = std::env::temp_dir().join(format!("ictl-config-passcode-ino-{}", uuid::Uuid::new_v4()));
+        let _tmp = tempfile::tempdir().unwrap();
+        let dir = _tmp.path().to_path_buf();
         let cfg = Config::for_test(&dir);
         let pdir = cfg.ensure_passcodes_dir().unwrap();
         let case_sensitive = dir_is_case_sensitive(&pdir);
@@ -1188,6 +1185,5 @@ mod tests {
             assert!(!canonical_path.exists(), "[{mode}] canonical path must not exist after clear");
             assert!(!same_inode_alias.exists(), "[{mode}] lowercase path must not exist after clear");
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

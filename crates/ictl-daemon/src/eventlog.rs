@@ -191,6 +191,12 @@ impl EventLog {
         self.inner.shutdown();
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_shutdown(&self) -> bool {
+        let st = self.inner.writer.0.lock().unwrap_or_else(|p| p.into_inner());
+        st.closed && st.exited
+    }
+
     fn ensure_writer(&self) -> WriterLookup {
         let mut thread_slot = self.inner.thread.lock().unwrap_or_else(|p| p.into_inner());
         let mut st = self.inner.writer.0.lock().unwrap_or_else(|p| p.into_inner());
@@ -288,10 +294,9 @@ mod tests {
 
     #[test]
     fn rotates_when_too_big_and_tails() {
-        let dir = std::env::temp_dir().join(format!("ictl-log-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let log = EventLog::with_max(&dir, 64);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let log = EventLog::with_max(dir, 64);
         for i in 0..10 {
             log.log(&format!("第 {i} 行"));
         }
@@ -307,10 +312,9 @@ mod tests {
         assert!(disk_tail.last().unwrap().ends_with("第 9 行"));
         assert!(std::fs::metadata(log.path()).unwrap().len() < 64 + 40);
         // Reopening seeds the ring from disk.
-        let reopened = EventLog::with_max(&dir, 64);
+        let reopened = EventLog::with_max(dir, 64);
         assert_eq!(reopened.tail(5), disk_tail);
         log.shutdown();
         reopened.shutdown();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

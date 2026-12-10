@@ -91,8 +91,8 @@ mod tests {
 
     #[test]
     fn markers_outlive_the_process_until_cleared() {
-        let dir = std::env::temp_dir().join(format!("ictl-hidmark-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _tmp = tempfile::tempdir().unwrap();
+        let dir = _tmp.path().join("hidmark");
         assert!(left_over(&dir).is_empty(), "no directory yet");
         let p = mark(&dir, "00008130-00aa00aa00aa00aa").unwrap();
         assert!(p.is_file());
@@ -108,15 +108,14 @@ mod tests {
         std::fs::write(dir.join("00008130-00aa00aa00aa00aa"), b"").unwrap();
         assert!(is_left(&dir, "00008130-00aa00aa00aa00aa"));
         assert_eq!(left_over(&dir), HashMap::from([("00008130-00AA00AA00AA00AA".to_owned(), 0)]));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn hidmark_tightens_permissive_dir_uses_atomic_0600_and_rejects_symlinks() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
-        let root = std::env::temp_dir().join(format!("ictl-hidmark-sec-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
+        let _tmp = tempfile::tempdir().unwrap();
+        let root = _tmp.path().to_path_buf();
 
         // 1. Owned 0o775 directory is tightened to 0o700, parent and dir are synced, marker file is 0o600.
         let wide = root.join("hid-open");
@@ -156,7 +155,5 @@ mod tests {
         assert!(!is_left(&wide, "PHONE-SYM"));
         assert!(!is_left(&wide, "PHONE-SUBDIR"));
         assert_eq!(left_over(&wide), HashMap::from([("PHONE-A".to_owned(), 0)]));
-
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

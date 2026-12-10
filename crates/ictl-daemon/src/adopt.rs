@@ -290,7 +290,8 @@ mod tests {
     /// attached to
     #[test]
     fn a_record_moves_on_and_says_whether_to_attach() {
-        let dir = std::env::temp_dir().join(format!("ictl-adopt-{}", uuid::Uuid::new_v4()));
+        let _tmp = tempfile::tempdir().unwrap();
+        let dir = _tmp.path().join("adopt");
         assert_eq!(read(&dir, "aa").unwrap(), None);
         let a = write(&dir, "aa", rec(10)).unwrap();
         assert!(a.generation > 0);
@@ -313,7 +314,6 @@ mod tests {
         remove(&dir, "aa").unwrap();
         assert_eq!(read(&dir, "aa").unwrap(), None);
         assert!(read(&dir, "../x").is_err());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// An intent is acted on only while the record is the one it saw: the record is marked to be cleaned up before
@@ -321,7 +321,8 @@ mod tests {
     /// without ending anything; either way it is gone afterwards
     #[test]
     fn an_intent_marks_the_record_before_it_goes_and_an_overtaken_one_is_dropped() {
-        let dir = std::env::temp_dir().join(format!("ictl-adopt-{}", uuid::Uuid::new_v4()));
+        let _tmp = tempfile::tempdir().unwrap();
+        let dir = _tmp.path().join("adopt");
         let seen = write(&dir, "aa", rec(10)).unwrap();
         let intent = Intent {
             owner_id: "default".into(),
@@ -341,7 +342,6 @@ mod tests {
         let kept = consume_intents(&dir, "aa", Some(newer.clone())).unwrap().unwrap();
         assert!(!kept.cleanup_pending, "another instance took over meanwhile");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "only the record is left");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The creation identity: the same pid and executable but another start (the phone restarted) isn't the process
@@ -361,7 +361,8 @@ mod tests {
 
     #[test]
     fn write_if_absent_is_idempotent_and_never_overwrites_existing_record() {
-        let dir = std::env::temp_dir().join(format!("ictl-adopt-absent-{}", uuid::Uuid::new_v4()));
+        let _tmp = tempfile::tempdir().unwrap();
+        let dir = _tmp.path().join("adopt");
         let newer = write(&dir, "AA", rec(99)).unwrap();
 
         let legacy = Record {
@@ -385,7 +386,6 @@ mod tests {
         assert!(created.generation > 0);
         assert_eq!(write_if_absent(&dir, "BB", legacy).unwrap(), None, "second call is a no-op");
         assert_eq!(read(&dir, "BB").unwrap(), Some(created));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Downgrade compatibility with `v0.4.1` (`58f63fa`): `v0.4.1`'s `adopt::Record` has no `deny_unknown_fields`, so
@@ -414,7 +414,8 @@ mod tests {
             cleanup_pending: bool,
         }
 
-        let dir = std::env::temp_dir().join(format!("ictl-adopt-v041-{}", uuid::Uuid::new_v4()));
+        let _tmp = tempfile::tempdir().unwrap();
+        let dir = _tmp.path().join("adopt");
         let migrated = Record {
             pid: 3002,
             bundle: "com.example.WebDriverAgentRunner.xctrunner".into(),
@@ -449,16 +450,14 @@ mod tests {
         let normal_raw = std::fs::read_to_string(dir.join("00008130-00000000000000AA.json")).unwrap();
         assert!(!normal_raw.contains("legacy_pid_only"), "normal record must omit legacy_pid_only: {normal_raw}");
         assert!(!normal.legacy_pid_only);
-
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn adopt_tightens_permissive_dir_syncs_removals_and_rejects_symlinks() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
-        let root = std::env::temp_dir().join(format!("ictl-adopt-sec-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
+        let _tmp = tempfile::tempdir().unwrap();
+        let root = _tmp.path().to_path_buf();
 
         // 1. Owned 0o775 directory is tightened to 0o700 and parent synced on write.
         let wide = root.join("wda-adopt");
@@ -537,7 +536,5 @@ mod tests {
         symlink(&outside_intent, wide.join("CC.intent-evil-1.json")).unwrap();
         let unchanged = consume_intents(&wide, "CC", Some(rec_cc.clone())).unwrap().unwrap();
         assert!(!unchanged.cleanup_pending, "symlink intent must not be followed");
-
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

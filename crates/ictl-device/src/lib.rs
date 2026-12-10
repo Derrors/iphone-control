@@ -1604,7 +1604,8 @@ mod tests {
 
     #[test]
     fn ios_usb_count_counts_iphones_and_ipads_only() {
-        let root = std::env::temp_dir().join(format!("ictl-sysfs-{}", std::process::id()));
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
         let dev = |name: &str, vendor: &str, product: &str| {
             let d = root.join(name);
             std::fs::create_dir_all(&d).unwrap();
@@ -1618,7 +1619,7 @@ mod tests {
         // 接口目录没有 idVendor
         std::fs::create_dir_all(root.join("5-1:1.0")).unwrap();
         assert_eq!(ios_usb_count(&root), 2);
-        std::fs::remove_dir_all(&root).unwrap();
+        drop(tmp);
         assert_eq!(ios_usb_count(&root), 0);
     }
 

@@ -26,3 +26,6 @@ libc.workspace = true
 [features]
 test-hooks = []
 
+[dev-dependencies]
+tempfile.workspace = true
+

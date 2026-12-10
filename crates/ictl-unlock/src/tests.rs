@@ -33,21 +33,20 @@ fn unavailable_err(msg: &'static str) -> ScreenError {
 }
 
 struct TempCfg {
-    dir: PathBuf,
+    dir: tempfile::TempDir,
     shadow: PathBuf,
     cfg: UnlockConfig,
 }
 
 impl TempCfg {
     fn new(passcode: Option<&str>) -> Self {
-        let dir = std::env::temp_dir().join(format!("ictl-unlock-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let passcode_file = dir.join("passcode");
+        let dir = tempfile::tempdir().unwrap();
+        let passcode_file = dir.path().join("passcode");
         if let Some(code) = passcode {
             std::fs::write(&passcode_file, code).unwrap();
         }
-        let shadow = dir.join("logs/UNLOCK-DISABLED");
-        let store = DisableStore::new(dir.join("secrets/unlock-disabled"), &shadow);
+        let shadow = dir.path().join("logs/UNLOCK-DISABLED");
+        let store = DisableStore::new(dir.path().join("secrets/unlock-disabled"), &shadow);
         let cfg = UnlockConfig {
             passcode_file,
             disabled: store.device("TEST-DEV"),
@@ -64,13 +63,7 @@ impl TempCfg {
     }
 
     fn device_record(&self) -> PathBuf {
-        self.dir.join("secrets/unlock-disabled/TEST-DEV")
-    }
-}
-
-impl Drop for TempCfg {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        self.dir.path().join("secrets/unlock-disabled/TEST-DEV")
     }
 }
 
@@ -521,8 +514,8 @@ impl Screen for MockScreen {
 // Required by docs/dev/regression-cases.md (#316) — keep exact name and assertions intact.
 #[tokio::test]
 async fn pure_screen_mock_short_circuits_when_unlocked_or_disabled() {
-    let dir = std::env::temp_dir().join(format!("ictl-unlock-pure-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     let store = DisableStore::new(dir.join("secrets/unlock-disabled"), dir.join("logs/UNLOCK-DISABLED"));
     let cfg = UnlockConfig {
         passcode_file: dir.join("passcode"),
@@ -546,7 +539,6 @@ async fn pure_screen_mock_short_circuits_when_unlocked_or_disabled() {
     let mut locked = MockScreen::new("123456", cfg.disabled.clone());
     assert!(matches!(ensure_unlocked(&mut locked, &cfg).await, Err(UnlockError::Disabled)));
     assert_eq!(locked.swipes, 0);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
@@ -587,8 +579,8 @@ async fn disable_store_write_failure_aborts_before_digit_2() {
     // 1. Pre-existing unreadable/corrupt DisableStore path fails closed before touching the screen.
     {
         let env = TempCfg::new(Some("123456"));
-        std::fs::create_dir_all(env.dir.join("secrets")).unwrap();
-        std::fs::write(env.dir.join("secrets/unlock-disabled"), "blocker").unwrap();
+        std::fs::create_dir_all(env.dir.path().join("secrets")).unwrap();
+        std::fs::write(env.dir.path().join("secrets/unlock-disabled"), "blocker").unwrap();
 
         let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
         let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
@@ -600,7 +592,7 @@ async fn disable_store_write_failure_aborts_before_digit_2() {
     {
         let env = TempCfg::new(Some("123456"));
         let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
-        screen.block_disable_dir_on_digit_1 = Some(env.dir.join("secrets/unlock-disabled"));
+        screen.block_disable_dir_on_digit_1 = Some(env.dir.path().join("secrets/unlock-disabled"));
 
         let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
         assert!(matches!(err, UnlockError::Io(_)), "expected UnlockError::Io, got {err:?}");

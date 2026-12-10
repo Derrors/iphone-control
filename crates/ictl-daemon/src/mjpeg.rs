@@ -286,7 +286,7 @@ mod tests {
     /// The daemon switching to another device ends the relay (the page asks again, for the new one)
     #[tokio::test]
     async fn a_switch_to_another_device_ends_the_stream() {
-        let (d, dir) = crate::core::tests::test_daemon("mjpeg-switch");
+        let d = crate::core::tests::test_daemon("mjpeg-switch");
         d.fake_controlled("phone");
         let (_phone, phone_end) = tokio::io::duplex(1024);
         let (client, _page) = tokio::io::duplex(1024);
@@ -296,12 +296,11 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(50), &mut relayed).await.is_err(), "same device: goes on");
         d.fake_controlled("tablet");
         tokio::time::timeout(Duration::from_secs(1), relayed).await.expect("ended by the switch");
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[tokio::test]
     async fn a_mux_restart_rejects_the_previous_usb_route_despite_the_same_udid_and_number() {
-        let (d, dir) = crate::core::tests::test_daemon("mjpeg-mux-restart");
+        let d = crate::core::tests::test_daemon("mjpeg-mux-restart");
         let usb = ictl_device::Device::from_usb(&ictl_device::UsbDevice { udid: "phone".into(), device_id: 4 });
         d.fake_controlled("phone");
         let route = PublishedRoute {
@@ -314,19 +313,17 @@ mod tests {
         assert!(selected(&d, Some("PHONE"), &mut routes).is_ok());
         d.mux_session.send_modify(|generation| *generation += 1);
         assert!(selected(&d, Some("PHONE"), &mut routes).is_err());
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     /// Asked for a device the daemon doesn't control (the page hasn't noticed a switch): refused, nothing opened
     #[tokio::test]
     async fn another_device_than_the_controlled_one_is_refused() {
-        let (d, dir) = crate::core::tests::test_daemon("mjpeg-other");
+        let d = crate::core::tests::test_daemon("mjpeg-other");
         let mut routes = d.mjpeg_route.subscribe();
         let e = selected(&d, Some("phone"), &mut routes).err().unwrap();
         assert!(e.contains("not connected") || e.contains("未连接"), "{e}");
         d.fake_controlled("phone");
         let e = selected(&d, Some("tablet"), &mut routes).err().unwrap();
         assert!(e.contains("changed") || e.contains("变了"), "{e}");
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 }

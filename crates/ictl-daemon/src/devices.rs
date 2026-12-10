@@ -480,7 +480,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_device_listing_preserves_the_usb_line() {
-        let (d, dir) = crate::core::tests::test_daemon("usb-list-format");
+        let d = crate::core::tests::test_daemon("usb-list-format");
         let mut g = d.inner.lock().await;
         let usb = endpoint("A", 1, Link::Usb);
         g.conn.set_device_for_test(Some(Device::from_endpoint(&usb)));
@@ -492,7 +492,6 @@ mod tests {
             let extended = old.replace(" auto-unlock", " · USB auto-unlock");
             assert!(d.list_devices_text(&g, true).lines().any(|line| line == extended));
         });
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[test]
@@ -520,7 +519,7 @@ mod tests {
 
     #[tokio::test]
     async fn handoff_waits_for_the_same_phone_and_prefers_usb_on_return() {
-        let (d, dir) = crate::core::tests::test_daemon("wifi-handoff");
+        let d = crate::core::tests::test_daemon("wifi-handoff");
         let mut g = d.inner.lock().await;
         let now = Instant::now();
         let usb = endpoint("A", 1, Link::Usb);
@@ -548,12 +547,11 @@ mod tests {
         assert!(matches!(d.round_target_at(&mut g, now + crate::core::TICK * 3).await, crate::claim::Round::Offline));
         d.offline(&mut g).await;
         assert!(matches!(d.round_target_at(&mut g, now + crate::core::TICK * 4).await, crate::claim::Round::Offline));
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[tokio::test]
     async fn a_brief_wireless_dropout_preserves_metadata_for_the_same_endpoint() {
-        let (d, dir) = crate::core::tests::test_daemon("wifi-sleep-cache");
+        let d = crate::core::tests::test_daemon("wifi-sleep-cache");
         let mut g = d.inner.lock().await;
         let ep = Endpoint { network_address: Some("[::1]:0".parse().unwrap()), ..endpoint("A", 9, Link::Wifi) };
         g.persisted.wifi_udids.insert(ep.udid.clone());
@@ -571,7 +569,6 @@ mod tests {
         d.note_connected(&mut g, vec![ep]).await;
         assert_eq!(g.conn.infos["A"].value.as_ref().unwrap().name, "Work phone");
         assert!(g.conn.infos["A"].retry_at.is_none(), "the cached identity required no lockdown probe");
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[test]
@@ -584,7 +581,7 @@ mod tests {
 
     #[tokio::test]
     async fn unplugging_keeps_the_details_for_the_same_phone_on_wifi() {
-        let (d, dir) = crate::core::tests::test_daemon("wifi-unplug-cache");
+        let d = crate::core::tests::test_daemon("wifi-unplug-cache");
         let mut g = d.inner.lock().await;
         let usb = endpoint("A", 5, Link::Usb);
         let wifi = Endpoint { network_address: Some("[::1]:0".parse().unwrap()), ..endpoint("A", 6, Link::Wifi) };
@@ -609,19 +606,17 @@ mod tests {
         g.conn.infos.insert("A".into(), CachedInfo { value: Some(complete("A")), retry_at: None });
         d.note_connected(&mut g, vec![Endpoint { device_id: 8, ..wifi }]).await;
         assert!(g.conn.infos["A"].value.as_ref().is_none_or(|i| i.product_version.is_empty()));
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[tokio::test]
     async fn old_state_grants_no_network_access_and_an_offline_grant_can_be_revoked() {
-        let (d, dir) = crate::core::tests::test_daemon("wifi-revoke");
+        let d = crate::core::tests::test_daemon("wifi-revoke");
         let old: crate::core::Persisted = serde_json::from_str("{}").unwrap();
         assert!(old.wifi_udids.is_empty() && old.wifi_blocked.is_empty());
         let mut g = d.inner.lock().await;
         g.persisted.wifi_udids.insert("offline".into());
         d.configure_wifi(&mut g, Some("OFFLINE"), false).await.unwrap();
         assert!(!crate::core::Persisted::load(&d.cfg.state_file()).wifi_udids.contains("offline"));
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     fn dev(udid: &str, name: &str) -> DeviceInfo {

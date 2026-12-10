@@ -176,7 +176,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lease_for_the_wireless_phone_does_not_allow_a_wda_bridge() {
-        let (d, dir) = crate::core::tests::test_daemon("forward-wifi");
+        let d = crate::core::tests::test_daemon("forward-wifi");
         let udid = "00008130-00000000000000AB";
         let mut g = d.inner.lock().await;
         let Claim::Got(lease) = lease::try_claim(&d.cfg.devices_dir(), udid, d.holder(&g)).unwrap() else {
@@ -194,6 +194,5 @@ mod tests {
         let error = d.open_forward(udid).await.err().expect("Wi-Fi bridge refused");
         assert!(error.contains("USB"), "{error}");
         assert_eq!(d.gate.in_progress(), 0);
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 }

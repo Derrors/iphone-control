@@ -376,6 +376,12 @@ impl TaskWriter {
         self.shutdown_within(self.default_shutdown_budget());
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(super) fn is_shutdown(&self) -> bool {
+        let q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+        q.closed && q.exited
+    }
+
     pub(super) fn shutdown_within(&self, budget: Duration) {
         let has_thread = self.thread.lock().unwrap_or_else(|p| p.into_inner()).is_some();
         let target_generation = self.inner.generation.fetch_add(1, Ordering::SeqCst);

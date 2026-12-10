@@ -76,7 +76,6 @@ mod fake;
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::time::Duration;
 
     use ictl_ui as elements;
@@ -87,11 +86,10 @@ mod tests {
     use super::*;
     use fake::FakeLockScreen;
 
-    fn cfg(passcode: Option<&str>) -> (UnlockConfig, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("ictl-unlock-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn cfg(passcode: Option<&str>) -> (UnlockConfig, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
         if let Some(p) = passcode {
-            std::fs::write(dir.join("passcode"), p).unwrap();
+            std::fs::write(dir.path().join("passcode"), p).unwrap();
         }
         let timing = Timing {
             wake_settle: Duration::ZERO,
@@ -103,8 +101,12 @@ mod tests {
         };
         // the daemon's layout: the records and the shadow in different directories. Side by side they would be one
         // name on a case-insensitive file system (macOS)
-        let store = DisableStore::new(dir.join("secrets/unlock-disabled"), dir.join("logs/UNLOCK-DISABLED"));
-        (UnlockConfig { passcode_file: dir.join("passcode"), disabled: store.device("TEST-DEVICE"), timing }, dir)
+        let store =
+            DisableStore::new(dir.path().join("secrets/unlock-disabled"), dir.path().join("logs/UNLOCK-DISABLED"));
+        (
+            UnlockConfig { passcode_file: dir.path().join("passcode"), disabled: store.device("TEST-DEVICE"), timing },
+            dir,
+        )
     }
 
     #[tokio::test]
@@ -154,18 +156,17 @@ mod tests {
             }
         }
         let fake = FakeLockScreen::new("123456");
-        let (cfg, dir) = cfg(Some("123456\n"));
+        let (cfg, _dir) = cfg(Some("123456\n"));
         let mut wda = WdaClient::new(&fake);
         assert_eq!(ensure_unlocked(&mut Cheap(&mut wda), &cfg).await.unwrap(), Outcome::Unlocked);
         assert!(!fake.state().locked);
         assert!(!cfg.disabled_by_failure());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn correct_passcode_unlocks_and_restores_idle_settings() {
         let fake = FakeLockScreen::new("123456");
-        let (cfg, dir) = cfg(Some("123456\n"));
+        let (cfg, _dir) = cfg(Some("123456\n"));
         let mut wda = WdaClient::new(&fake);
         assert_eq!(ensure_unlocked(&mut wda, &cfg).await.unwrap(), Outcome::Unlocked);
         let s = fake.state();
@@ -174,23 +175,21 @@ mod tests {
         assert!(s.idle_during_unlock.iter().all(|i| *i == (1.0, 0.2)));
         assert_eq!(s.presses_per_action_max, 1, "每位一个独立手势");
         assert!(!cfg.disabled_by_failure());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn not_locked_does_nothing() {
         let fake = FakeLockScreen::new("123456");
         fake.unlock_now();
-        let (cfg, dir) = cfg(None);
+        let (cfg, _dir) = cfg(None);
         assert_eq!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await.unwrap(), Outcome::NotLocked);
         assert_eq!(fake.state().requests_to_actions, 0);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn wrong_passcode_counts_once_and_disables() {
         let fake = FakeLockScreen::new("123456");
-        let (cfg, dir) = cfg(Some("654321"));
+        let (cfg, _dir) = cfg(Some("654321"));
         let mut wda = WdaClient::new(&fake);
         assert!(matches!(ensure_unlocked(&mut wda, &cfg).await, Err(UnlockError::WrongPasscode)));
         assert_eq!(fake.state().failed_attempts, 1);
@@ -198,17 +197,15 @@ mod tests {
         // 停用后不再尝试
         assert!(matches!(ensure_unlocked(&mut wda, &cfg).await, Err(UnlockError::Disabled)));
         assert_eq!(fake.state().failed_attempts, 1);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn length_mismatch_types_nothing() {
         let fake = FakeLockScreen::new("123456");
-        let (cfg, dir) = cfg(Some("1234"));
+        let (cfg, _dir) = cfg(Some("1234"));
         let r = ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await;
         assert!(matches!(r, Err(UnlockError::LengthMismatch { expected: 6, configured: 4 })), "{r:?}");
         assert_eq!(fake.state().digits_typed, 0);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// 回归用例 #1：键盘收起时按键仍在树里。第一次上滑没调出键盘（按键落空），不算输错，下一轮重来
@@ -216,10 +213,9 @@ mod tests {
     async fn keypad_in_tree_but_not_shown_retries_without_counting() {
         let fake = FakeLockScreen::new("123456");
         fake.swipes_ignored(1);
-        let (cfg, dir) = cfg(Some("123456"));
+        let (cfg, _dir) = cfg(Some("123456"));
         assert_eq!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await.unwrap(), Outcome::Unlocked);
         assert_eq!(fake.state().failed_attempts, 0);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// 键盘上留着别人按的半截（可能是错的）：先删干净再输，不能接在后面凑成一次输错
@@ -227,21 +223,19 @@ mod tests {
     async fn residual_input_is_deleted_before_typing() {
         let fake = FakeLockScreen::new("123456");
         fake.leave_residual(&[9, 9]);
-        let (cfg, dir) = cfg(Some("123456"));
+        let (cfg, _dir) = cfg(Some("123456"));
         assert_eq!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await.unwrap(), Outcome::Unlocked);
         assert_eq!(fake.state().failed_attempts, 0);
         assert!(!cfg.disabled_by_failure());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn swipe_error_right_after_wake_retries_round() {
         let fake = FakeLockScreen::new("123456");
         fake.swipe_errors(1);
-        let (cfg, dir) = cfg(Some("123456"));
+        let (cfg, _dir) = cfg(Some("123456"));
         assert_eq!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await.unwrap(), Outcome::Unlocked);
         assert_eq!(fake.state().failed_attempts, 0);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// iPhone 12 mini（iOS 26.4.1）：熄屏锁屏时 XCTest 的 home 点不亮屏幕，第二轮改用 IOHID 的 Home
@@ -249,11 +243,10 @@ mod tests {
     async fn dark_screen_is_woken_by_hid_home_when_xctest_home_is_dead() {
         let fake = FakeLockScreen::new("123456");
         fake.asleep(true);
-        let (cfg, dir) = cfg(Some("123456"));
+        let (cfg, _dir) = cfg(Some("123456"));
         assert_eq!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await.unwrap(), Outcome::Unlocked);
         let s = fake.state();
         assert_eq!((s.failed_attempts, s.hid_events), (0, 1));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// XCTest 的 home 能点亮屏幕时（iOS 27）第一轮就解开，不发 IOHID
@@ -261,22 +254,20 @@ mod tests {
     async fn dark_screen_woken_by_xctest_home_needs_no_hid() {
         let fake = FakeLockScreen::new("123456");
         fake.asleep(false);
-        let (cfg, dir) = cfg(Some("123456"));
+        let (cfg, _dir) = cfg(Some("123456"));
         assert_eq!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await.unwrap(), Outcome::Unlocked);
         assert_eq!(fake.state().hid_events, 0);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// iPad mini 5（iPadOS 26.6.1）横屏：上滑后是「触控 ID」提示，点「使用密码」调出键盘；树是竖屏坐标，换算后按对键
     #[tokio::test]
     async fn ipad_touch_id_landscape_taps_use_passcode_then_unlocks() {
         let fake = FakeLockScreen::ipad_touch_id("123456", "LANDSCAPE");
-        let (cfg, dir) = cfg(Some("123456"));
+        let (cfg, _dir) = cfg(Some("123456"));
         assert_eq!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await.unwrap(), Outcome::Unlocked);
         let s = fake.state();
         assert_eq!((s.failed_attempts, s.digits_typed, s.stray_taps), (0, 6, 0));
         assert!(!cfg.disabled_by_failure());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// iPad mini 5 真机：WDA 在锁屏时启动（一直报没锁），熄屏、有通知的锁屏上又没有锁的标记，认不出是锁屏。
@@ -285,14 +276,13 @@ mod tests {
     async fn unmarked_ipad_lock_screen_with_stale_wda_is_unlocked() {
         let fake = FakeLockScreen::ipad_lock_screen_without_hint("123456", "LANDSCAPE");
         fake.stale_wda_lock();
-        let (cfg, dir) = cfg(Some("123456"));
+        let (cfg, _dir) = cfg(Some("123456"));
         let mut wda = WdaClient::new(&fake);
         assert_eq!(ensure_unlocked(&mut wda, &cfg).await.unwrap(), Outcome::Unlocked);
         let s = fake.state();
         assert_eq!((s.locked, s.failed_attempts, s.digits_typed), (false, 0, 6));
         // 解开后在主屏上确认过，之后 WDA 说没锁就直接信
         assert!(wda.lock_state_trusted());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// 同上但没配密码：拿不准时按没锁处理，不报「需要人工解锁」（可能只是通知中心），也不认定 WDA 可信
@@ -300,45 +290,41 @@ mod tests {
     async fn unmarked_lock_screen_without_passcode_is_not_reported_locked() {
         let fake = FakeLockScreen::ipad_lock_screen_without_hint("123456", "LANDSCAPE");
         fake.stale_wda_lock();
-        let (cfg, dir) = cfg(None);
+        let (cfg, _dir) = cfg(None);
         let mut wda = WdaClient::new(&fake);
         assert_eq!(ensure_unlocked(&mut wda, &cfg).await.unwrap(), Outcome::NotLocked);
         assert!(!wda.lock_state_trusted());
         assert_eq!(fake.state().digits_typed, 0);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// 另一个横屏方向（Home 键在左）：WDA 照样报 `LANDSCAPE`，按状态栏的位置换算，按对键
     #[tokio::test]
     async fn ipad_touch_id_landscape_home_left_unlocks() {
         let fake = FakeLockScreen::ipad_touch_id_home_left("123456", "LANDSCAPE");
-        let (cfg, dir) = cfg(Some("123456"));
+        let (cfg, _dir) = cfg(Some("123456"));
         assert_eq!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await.unwrap(), Outcome::Unlocked);
         let s = fake.state();
         assert_eq!((s.failed_attempts, s.digits_typed, s.stray_taps), (0, 6, 0));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// 方向报错（树是竖屏坐标却当成不用转）：键位排不成电话键盘，一位数字都不按
     #[tokio::test]
     async fn ipad_landscape_with_wrong_orientation_types_nothing() {
         let fake = FakeLockScreen::ipad_touch_id("123456", "PORTRAIT");
-        let (cfg, dir) = cfg(Some("123456"));
+        let (cfg, _dir) = cfg(Some("123456"));
         assert!(matches!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await, Err(UnlockError::NoKeypad)));
         let s = fake.state();
         assert_eq!((s.failed_attempts, s.digits_typed), (0, 0));
         assert!(!cfg.disabled_by_failure());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn keypad_never_shows_is_no_keypad_not_wrong() {
         let fake = FakeLockScreen::new("123456");
         fake.swipes_ignored(99);
-        let (cfg, dir) = cfg(Some("123456"));
+        let (cfg, _dir) = cfg(Some("123456"));
         assert!(matches!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await, Err(UnlockError::NoKeypad)));
         assert!(!cfg.disabled_by_failure());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// 回归用例 #4 / #332：中间某位被吞（键盘没接住）：一次被吞时清掉残留并重试一次解开；重试再被吞则停止、不提交、不算输错
@@ -348,22 +334,20 @@ mod tests {
         {
             let fake = FakeLockScreen::new("123456");
             fake.drop_press(3);
-            let (cfg, dir) = cfg(Some("123456"));
+            let (cfg, _dir) = cfg(Some("123456"));
             assert_eq!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await.unwrap(), Outcome::Unlocked);
             assert_eq!(fake.state().failed_attempts, 0);
             assert!(!cfg.disabled_by_failure());
-            std::fs::remove_dir_all(dir).unwrap();
         }
         // 重试时第 3 位再次被吞（第 3、6 次按键）：停止、不提交、不算输错、不停用
         {
             let fake = FakeLockScreen::new("123456");
             fake.drop_press(3);
             fake.drop_press(6);
-            let (cfg, dir) = cfg(Some("123456"));
+            let (cfg, _dir) = cfg(Some("123456"));
             assert!(matches!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await, Err(UnlockError::Incomplete(3))));
             assert_eq!(fake.state().failed_attempts, 0);
             assert!(!cfg.disabled_by_failure());
-            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 
@@ -373,21 +357,19 @@ mod tests {
         {
             let fake = FakeLockScreen::new("123456");
             fake.drop_press(6);
-            let (cfg, dir) = cfg(Some("123456"));
+            let (cfg, _dir) = cfg(Some("123456"));
             assert_eq!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await.unwrap(), Outcome::Unlocked);
             assert_eq!(fake.state().failed_attempts, 0);
             assert!(!cfg.disabled_by_failure());
-            std::fs::remove_dir_all(dir).unwrap();
         }
         {
             let fake = FakeLockScreen::new("123456");
             fake.drop_press(6);
             fake.drop_press(12);
-            let (cfg, dir) = cfg(Some("123456"));
+            let (cfg, _dir) = cfg(Some("123456"));
             assert!(matches!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg).await, Err(UnlockError::Incomplete(6))));
             assert_eq!(fake.state().failed_attempts, 0);
             assert!(!cfg.disabled_by_failure());
-            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 
@@ -396,13 +378,12 @@ mod tests {
     async fn double_press_that_fills_the_entry_disables() {
         let fake = FakeLockScreen::new("123456");
         fake.double_press(5);
-        let (cfg, dir) = cfg(Some("123456"));
+        let (cfg, _dir) = cfg(Some("123456"));
         let mut wda = WdaClient::new(&fake);
         assert!(matches!(ensure_unlocked(&mut wda, &cfg).await, Err(UnlockError::WrongPasscode)));
         assert_eq!(fake.state().failed_attempts, 1);
         assert!(matches!(ensure_unlocked(&mut wda, &cfg).await, Err(UnlockError::Disabled)));
         assert_eq!(fake.state().failed_attempts, 1);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// 第 2 位之后出错：不知道是否提交了，停用标记必须留着，下一次不能再输
@@ -410,13 +391,12 @@ mod tests {
     async fn error_after_second_digit_keeps_auto_unlock_disabled() {
         let fake = FakeLockScreen::new("123456");
         fake.broken_after_press(3);
-        let (cfg, dir) = cfg(Some("123456"));
+        let (cfg, _dir) = cfg(Some("123456"));
         let mut wda = WdaClient::new(&fake);
         assert!(matches!(ensure_unlocked(&mut wda, &cfg).await, Err(UnlockError::Uncertain(_))));
         assert!(cfg.disabled_by_failure());
         assert!(matches!(ensure_unlocked(&mut wda, &cfg).await, Err(UnlockError::Disabled)));
         assert_eq!(fake.state().failed_attempts, 0);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// WDA 在锁屏时启动（/wda/locked 一直报 false），输错后取元素树又失败：
@@ -426,12 +406,11 @@ mod tests {
         let fake = FakeLockScreen::new("123456");
         fake.stale_wda_lock();
         fake.broken_after_press(6);
-        let (cfg, dir) = cfg(Some("654321"));
+        let (cfg, _dir) = cfg(Some("654321"));
         let mut wda = WdaClient::new(&fake);
         assert!(matches!(ensure_unlocked(&mut wda, &cfg).await, Err(UnlockError::WrongPasscode)));
         assert_eq!(fake.state().failed_attempts, 1);
         assert!(cfg.disabled_by_failure());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// 上次异常退出没恢复等待设置：恢复成 WDA 默认值，而不是把解锁用的值当成原值
@@ -440,26 +419,22 @@ mod tests {
         // 解锁用的值，或轮询、滑动用的值（之前漏判了这个）
         for stuck in [IdleSettings::QUICK, IdleSettings::NO_COOL_OFF] {
             let fake = FakeLockScreen::new("123456");
-            let (cfg, dir) = cfg(Some("123456"));
+            let (cfg, _dir) = cfg(Some("123456"));
             let mut wda = WdaClient::new(&fake);
             wda.set_idle_settings(stuck).await.unwrap();
             assert_eq!(ensure_unlocked(&mut wda, &cfg).await.unwrap(), Outcome::Unlocked);
             assert_eq!(fake.state().idle, (10.0, 2.0), "{stuck:?}");
-            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 
     #[tokio::test]
     async fn missing_or_non_digit_passcode() {
         let fake = FakeLockScreen::new("123456");
-        let (cfg_none, d1) = cfg(None);
+        let (cfg_none, _d1) = cfg(None);
         assert!(matches!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg_none).await, Err(UnlockError::NoPasscode)));
-        let (cfg_alpha, d2) = cfg(Some("abc123"));
+        let (cfg_alpha, _d2) = cfg(Some("abc123"));
         assert!(matches!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg_alpha).await, Err(UnlockError::NotDigits)));
-        let (cfg_short, d3) = cfg(Some("123"));
+        let (cfg_short, _d3) = cfg(Some("123"));
         assert!(matches!(ensure_unlocked(&mut WdaClient::new(&fake), &cfg_short).await, Err(UnlockError::NotDigits)));
-        std::fs::remove_dir_all(d1).unwrap();
-        std::fs::remove_dir_all(d2).unwrap();
-        std::fs::remove_dir_all(d3).unwrap();
     }
 }

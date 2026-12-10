@@ -226,13 +226,15 @@ fn hex(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
-    fn acct(require_known_origin: bool) -> (AccountDir, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("ictl-account-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn acct(require_known_origin: bool) -> (AccountDir, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
         (
-            AccountDir { dir: dir.clone(), anisette_url: Some("https://ani.example.com".into()), require_known_origin },
+            AccountDir {
+                dir: dir.path().to_path_buf(),
+                anisette_url: Some("https://ani.example.com".into()),
+                require_known_origin,
+            },
             dir,
         )
     }
@@ -241,7 +243,8 @@ mod tests {
     /// the two writes); unchanged credentials keep it
     #[tokio::test]
     async fn the_generation_follows_the_credentials() {
-        let (a, dir) = acct(false);
+        let (a, tmp) = acct(false);
+        let dir = tmp.path();
         let g0 = a.credentials_generation().await.unwrap();
         assert_eq!(a.credentials_generation().await.unwrap(), g0, "nothing changed");
         std::fs::write(dir.join("accounts.json"), b"{\"a\":1}").unwrap();
@@ -255,13 +258,12 @@ mod tests {
         assert!(g2 > g1);
         drop(_l);
         assert_eq!(a.credentials_generation().await.unwrap(), g2);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The lock is one holder at a time, across separate opens (as in two processes); waiting has a deadline
     #[tokio::test]
     async fn the_account_lock_has_one_holder_and_a_deadline() {
-        let (a, dir) = acct(false);
+        let (a, _dir) = acct(false);
         let held = a.lock().await.unwrap();
         let t = std::time::Instant::now();
         assert!(matches!(a.lock_within(Duration::from_millis(300)).await, Err(SignError::AccountBusy)));
@@ -269,7 +271,6 @@ mod tests {
         assert!(SignError::AccountBusy.is_transient(), "never read as an expired session");
         drop(held);
         a.lock_within(Duration::from_millis(300)).await.unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The anisette state's origin: none yet or provisioned with the configured address is used; one from another
@@ -284,7 +285,8 @@ mod tests {
                  <key>adi_pb</key><data>AQID</data>{by}</dict></plist>"
             )
         };
-        let (lone, dir) = acct(false);
+        let (lone, tmp) = acct(false);
+        let dir = tmp.path();
         assert_eq!(lone.anisette_origin().unwrap(), OriginCheck::Fresh);
         lone.check_origin().unwrap();
         std::fs::write(dir.join("state.plist"), state(None)).unwrap();
@@ -300,7 +302,6 @@ mod tests {
         assert!(!SignError::AnisetteOriginUnknown.is_transient());
         std::fs::write(dir.join("state.plist"), state(Some("https://ani.example.com/"))).unwrap();
         assert_eq!(lone.anisette_origin().unwrap(), OriginCheck::Known, "a trailing slash is the same address");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The provider itself checks the state it is about to send (docs/dev/multi-instance-plan.md 10.5): a state of
@@ -317,7 +318,8 @@ mod tests {
                  <key>adi_pb</key><data>AQID</data>{by}</dict></plist>"
             )
         };
-        let (a, dir) = acct(true);
+        let (a, tmp) = acct(true);
+        let dir = tmp.path().to_path_buf();
         // what the earlier check saw: none yet. Then another process wrote one of another address
         a.check_origin().unwrap();
         std::fs::write(dir.join("state.plist"), state(Some("https://other.example.com"))).unwrap();
@@ -332,7 +334,6 @@ mod tests {
         assert!(matches!(e, omnisette::AnisetteError::OriginUnknown), "{e}");
         let mapped = SignError::from(plume_core::Error::Anisette(e));
         assert!(matches!(mapped, SignError::AnisetteOriginUnknown) && mapped.is_configuration());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A login that waited (for its verification code) while the same Apple ID was signed in again elsewhere doesn't
@@ -340,7 +341,8 @@ mod tests {
     #[tokio::test]
     async fn an_older_login_doesn_t_overwrite_a_newer_one() {
         use plume_store::{AccountStore, GsaAccount};
-        let (a, dir) = acct(false);
+        let (a, tmp) = acct(false);
+        let dir = tmp.path();
         let path = dir.join("accounts.json");
         let gsa =
             |email: &str, token: &str| GsaAccount::new(email.into(), "A".into(), "id".into(), token.into(), "T".into());
@@ -393,14 +395,14 @@ mod tests {
         assert!(matches!(a.commit_login(gsa("x@y.z", "t3"), &now, &used).await, Err(SignError::LoginSuperseded)));
         std::fs::write(dir.join("state.plist"), state("AQID")).unwrap();
         a.commit_login(gsa("x@y.z", "t3"), &now, &used).await.unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The state recorded for a login is the one its request used: one provisioned in between (the same address) makes
     /// it read again, and what is recorded is the state that was there all through
     #[tokio::test]
     async fn the_state_recorded_is_the_one_used() {
-        let (a, dir) = acct(false);
+        let (a, tmp) = acct(false);
+        let dir = tmp.path();
         let state = |pb: &str| {
             format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
@@ -426,13 +428,13 @@ mod tests {
         assert_eq!(uses, 2, "used again");
         assert_ne!(used, s1, "S2's, not S1's");
         assert_eq!(used, a.anisette_identity().unwrap());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Provisioning an empty directory during `f` transitions Fresh -> Known and succeeds on the first call
     #[tokio::test]
     async fn fresh_provisioning_does_not_rerun_closure() {
-        let (a, dir) = acct(false);
+        let (a, tmp) = acct(false);
+        let dir = tmp.path();
         let state = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
              <key>keychain_identifier</key><data>AAAAAAAAAAAAAAAAAAAAAA==</data>\
              <key>adi_pb</key><data>AQID</data>\
@@ -451,14 +453,14 @@ mod tests {
         assert_eq!(uses, 1, "must not run f twice on initial provisioning");
         assert_eq!(used.origin, OriginCheck::Known);
         assert_eq!(used, a.anisette_identity().unwrap());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The vendored account store writes `accounts.json` whole and private (vendor tests aren't run, so here)
     #[test]
     fn the_account_store_replaces_its_file_whole_and_private() {
         use std::os::unix::fs::PermissionsExt;
-        let (_, dir) = acct(false);
+        let (_, tmp) = acct(false);
+        let dir = tmp.path();
         let path = dir.join("accounts.json");
         std::fs::write(&path, br#"{"selected_account":null,"accounts":{}}"#).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -474,28 +476,28 @@ mod tests {
             .unwrap();
         assert!(std::fs::read_to_string(&path).unwrap().contains("a@b.c"));
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        let left: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(left.len(), 1, "no temporary file left: {left:?}");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Discarding the anisette state leaves nothing to send: the next use provisions with the configured address
     #[tokio::test]
     async fn a_discarded_state_is_provisioned_fresh() {
-        let (a, dir) = acct(true);
+        let (a, tmp) = acct(true);
+        let dir = tmp.path();
         std::fs::write(dir.join("state.plist"), b"not a plist").unwrap();
         assert!(a.anisette_origin().is_err(), "unreadable is not missing");
-        omnisette::state_file::discard(&dir).await.unwrap();
+        omnisette::state_file::discard(dir).await.unwrap();
         assert_eq!(a.anisette_origin().unwrap(), OriginCheck::Fresh);
         a.check_origin().unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The vendored omnisette state writer replaces `state.plist` whole and private (vendor tests aren't run, so here)
     #[tokio::test]
     async fn the_anisette_state_is_replaced_whole_and_private() {
         use std::os::unix::fs::PermissionsExt;
-        let (a, dir) = acct(true);
+        let (a, tmp) = acct(true);
+        let dir = tmp.path();
         let path = dir.join("state.plist");
         std::fs::write(
             &path,
@@ -507,13 +509,12 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(a.confirm_anisette_origin().await.unwrap());
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        let left: Vec<_> = std::fs::read_dir(&dir)
+        let left: Vec<_> = std::fs::read_dir(dir)
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n != "state.plist" && n != "state.lock")
             .collect();
         assert!(left.is_empty(), "no temporary file left: {left:?}");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

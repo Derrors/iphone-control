@@ -627,7 +627,7 @@ mod connection_tests {
 
     #[tokio::test]
     async fn task_open_serializes_with_supervision_while_wifi_revocation_remains_immediate() {
-        let (d, dir) = test_daemon("supervision-task-latch");
+        let d = test_daemon("supervision-task-latch");
         let usb = Endpoint { udid: "A".into(), device_id: 2, link: Link::Usb, network_address: None };
         let wifi = Endpoint { device_id: 1, link: Link::Wifi, ..usb.clone() };
         let mut g = d.inner.lock().await;
@@ -666,12 +666,11 @@ mod connection_tests {
         assert!(ran && task.is_active());
         assert!(d.controlled_udid().is_none());
         assert!(!d.is_select_latch_held());
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[tokio::test]
     async fn replacing_a_wifi_address_or_mux_id_invalidates_the_observation_and_batch() {
-        let (d, dir) = test_daemon("endpoint-generation");
+        let d = test_daemon("endpoint-generation");
         let mut ep = Endpoint {
             udid: "AbCd".into(),
             device_id: 4,
@@ -708,7 +707,6 @@ mod connection_tests {
             g = d.inner.lock().await;
         }
         drop(g);
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     /// Regression case 334: the cable is pulled and the phone's Wi-Fi side isn't reachable yet. The switch goes on
@@ -718,7 +716,7 @@ mod connection_tests {
     async fn a_link_not_reachable_yet_is_tried_again_soon_and_the_handoff_goes_on() {
         let unreachable = || DeviceError::Idevice("device socket io failed".into());
         for native in [true, false] {
-            let (d, dir) = test_daemon("handoff-link-retry");
+            let d = test_daemon("handoff-link-retry");
             let usb = Endpoint { udid: "A".into(), device_id: 1, link: Link::Usb, network_address: None };
             let wifi = Endpoint { device_id: 2, link: Link::Wifi, ..usb.clone() };
             let starting = |last_error| match native {
@@ -769,13 +767,12 @@ mod connection_tests {
             assert!(g.conn.handoff.is_none() && g.conn.state != starting(None), "not the connection: shown at once");
             assert!(!g.session.backoff.ready(Instant::now() + Duration::from_secs(50)));
             drop(g);
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         }
     }
 
     #[tokio::test]
     async fn tick_skips_immediately_when_select_latch_is_held() {
-        let (d, dir) = test_daemon("supervision-latch-first");
+        let d = test_daemon("supervision-latch-first");
         let _latch = d.lock_select_latch().await;
         // Even while inner is unlocked, tick() must check select_latch first and return false without taking inner
         // or calling list_endpoints().
@@ -783,7 +780,6 @@ mod connection_tests {
             .await
             .expect("tick must return immediately when select_latch is held");
         assert!(!ran);
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 }
 
@@ -798,7 +794,7 @@ mod display_tests {
 
     #[tokio::test]
     async fn passive_display_sample_absence_only_holds_the_last_verified_view_temporarily() {
-        let (d, dir) = test_daemon("display-grace");
+        let d = test_daemon("display-grace");
         let mut g = d.inner.lock().await;
         d.record_display_sample(&mut g, Some(SIZE), Some(Rotation::Portrait), false, RotationSource::Wda).await;
         let id = g.dev.display.as_ref().unwrap().id.clone();
@@ -818,12 +814,11 @@ mod display_tests {
         assert!(g.dev.display.is_none());
         assert!(g.session.hid.touch_rotation.is_none());
         drop(g);
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[tokio::test]
     async fn changed_or_strict_display_sample_invalidates_immediately() {
-        let (d, dir) = test_daemon("display-incomplete");
+        let d = test_daemon("display-incomplete");
         let mut g = d.inner.lock().await;
         let resized = ScreenSize { width: 360., height: 780. };
         for (size, rotation, start) in
@@ -836,7 +831,6 @@ mod display_tests {
             assert!(g.session.hid.touch_rotation.is_none());
         }
         drop(g);
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 }
 
@@ -862,7 +856,7 @@ mod upkeep_tests {
 
     #[tokio::test]
     async fn wda_upkeep_is_for_devices_that_use_wda_on_either_link() {
-        let (daemon, root) = crate::core::tests::test_daemon("auto-resign-link");
+        let daemon = crate::core::tests::test_daemon("auto-resign-link");
         let ep = Endpoint { udid: "A".into(), device_id: 1, link: Link::Usb, network_address: None };
         let mut g = daemon.inner.lock().await;
         g.conn.set_device_for_test(Some(Device::from_endpoint(&ep)));
@@ -887,7 +881,6 @@ mod upkeep_tests {
         });
         assert!(!daemon.can_auto_resign(&g));
         drop(g);
-        crate::core::tests::cleanup_test_daemon(&daemon, root);
     }
 
     #[test]
@@ -902,13 +895,14 @@ mod upkeep_tests {
     /// event log and `state.json` in the daemon's own language (never mixing or leaking the caller's language)
     #[tokio::test]
     async fn resign_error_follows_caller_language_without_polluting_daemon_log() {
-        let dir = std::env::temp_dir().join(format!("ictl-resign-lang-{}", uuid::Uuid::new_v4()));
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
         std::fs::create_dir_all(dir.join("logs")).unwrap();
         let mut cfg = crate::Config::for_test(&dir);
         let unsigned = dir.join("unsigned.ipa");
         std::fs::write(&unsigned, b"stub").unwrap();
         cfg.wda_unsigned = Some(unsigned);
-        let d = crate::Daemon::new(cfg);
+        let d = crate::core::tests::TestDaemon::from_parts(crate::Daemon::new(cfg), tmp);
         {
             let mut g = d.inner.lock().await;
             g.conn.set_device_for_test(Some(Device::from_usb(&ictl_device::UsbDevice {
@@ -938,8 +932,6 @@ mod upkeep_tests {
         let recorded = state.error.unwrap();
         assert!(recorded.contains(want_own), "state.json got: {recorded}");
         assert!(!recorded.contains(want_other), "state.json polluted by caller language: {recorded}");
-
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     /// B1-5(1): background WDA `starting` task holds a `lease::Hold` so dropping the main device lease does not let
@@ -950,7 +942,7 @@ mod upkeep_tests {
         local
             .run_until(async {
                 const UDID: &str = "00008130-00HOLD0000000001";
-                let (d, dir) = crate::core::tests::test_daemon("wda-start-hold");
+                let d = crate::core::tests::test_daemon("wda-start-hold");
                 let ep = ictl_device::Endpoint {
                     udid: UDID.into(),
                     device_id: 1,
@@ -992,7 +984,6 @@ mod upkeep_tests {
                     ),
                     "lease must be released once starting task drops"
                 );
-                crate::core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }
@@ -1004,7 +995,7 @@ mod upkeep_tests {
         local
             .run_until(async {
                 const UDID: &str = "00008130-00HOLD0000000002";
-                let (d, dir) = crate::core::tests::test_daemon("native-prep-hold");
+                let d = crate::core::tests::test_daemon("native-prep-hold");
                 let ep = ictl_device::Endpoint {
                     udid: UDID.into(),
                     device_id: 2,
@@ -1045,7 +1036,6 @@ mod upkeep_tests {
                     ),
                     "lease must be released once preparing task drops"
                 );
-                crate::core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }

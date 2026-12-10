@@ -675,10 +675,11 @@ mod tests {
 
     #[tokio::test]
     async fn session_check_transient_failure_logs_and_retries_sooner_without_alerting() {
-        let dir = std::env::temp_dir().join(format!("ictl-session-check-{}", uuid::Uuid::new_v4()));
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
         std::fs::create_dir_all(dir.join("logs")).unwrap();
         let cfg = crate::config::Config::for_test(&dir);
-        let d = Daemon::new(cfg);
+        let d = crate::core::tests::TestDaemon::from_parts(Daemon::new(cfg), tmp);
 
         // Verify classification separates transient / timeout from real session invalidation.
         let transient = classify_session_check_result(Ok(Err(ictl_sign::SignError::Transient("anisette down".into()))));
@@ -738,14 +739,13 @@ mod tests {
         assert!(log_text.contains("anisette down"), "{log_text}");
         let notify_lines = log_text.lines().filter(|l| l.contains("通知：") || l.contains("Notification:")).count();
         assert_eq!(notify_lines, 1, "only confirmed expiration should dispatch a notification:\n{log_text}");
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     /// B1-19: invalid HTTP headers returned by the anisette service classify as `Misconfigured`, never as `Expired`,
     /// so the daemon does not send a false `SessionExpired` alert to the user.
     #[tokio::test]
     async fn session_check_classifies_anisette_header_invalid_as_misconfigured() {
-        let (d, dir) = crate::core::tests::test_daemon("session-check-anisette-header");
+        let d = crate::core::tests::test_daemon("session-check-anisette-header");
         let err = ictl_sign::SignError::AnisetteHeaderInvalid("invalid HTTP header name".into());
         assert!(!err.is_transient());
         assert!(err.is_configuration());
@@ -766,7 +766,6 @@ mod tests {
                 "AnisetteHeaderInvalid must never trigger a SessionExpired notification"
             );
         }
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     fn seed_test_account(d: &Daemon) {
@@ -804,7 +803,7 @@ mod tests {
         local
             .run_until(async {
                 const UDID: &str = "00008130-00HEAL0000000001";
-                let (d, dir) = crate::core::tests::test_daemon("cert-heal-cooldown");
+                let d = crate::core::tests::test_daemon("cert-heal-cooldown");
                 {
                     let mut g = d.inner.lock().await;
                     let ep = ictl_device::Endpoint {
@@ -859,7 +858,6 @@ mod tests {
                     "blocked maintenance lock must leave cert_heals cooldown empty"
                 );
                 drop(excl);
-                crate::core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }
@@ -873,7 +871,7 @@ mod tests {
         local
             .run_until(async {
                 const UDID: &str = "00008130-00HEAL0000000002";
-                let (d, dir) = crate::core::tests::test_daemon("cert-heal-healthy");
+                let d = crate::core::tests::test_daemon("cert-heal-healthy");
                 seed_test_account(&d);
                 let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let calls_hook = calls.clone();
@@ -919,7 +917,6 @@ mod tests {
                     1,
                     "second rejection within cooldown must not re-check Apple certificate"
                 );
-                crate::core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }
@@ -932,7 +929,7 @@ mod tests {
         local
             .run_until(async {
                 const UDID: &str = "00008130-00HEAL0000000003";
-                let (d, dir) = crate::core::tests::test_daemon("cert-heal-unknown");
+                let d = crate::core::tests::test_daemon("cert-heal-unknown");
                 seed_test_account(&d);
                 let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let calls_hook = calls.clone();
@@ -973,7 +970,6 @@ mod tests {
                 }
                 tokio::task::yield_now().await;
                 assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-                crate::core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }

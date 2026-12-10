@@ -552,8 +552,8 @@ mod tests {
     /// marking it `legacy_pid_only = true` (not adoptable without creation identity) and cleaning state.json.
     #[tokio::test]
     async fn a_wireless_record_in_state_json_keeps_its_address_when_moved_over() {
-        let dir = std::env::temp_dir().join(format!("ictl-wda-wireless-record-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
         std::fs::write(
             dir.join("state.json"),
             serde_json::to_vec_pretty(&serde_json::json!({
@@ -564,7 +564,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let daemon = Daemon::new(crate::Config::for_test(&dir));
+        let daemon = crate::core::tests::TestDaemon::from_parts(Daemon::new(crate::Config::for_test(&dir)), tmp);
         // moved over without its creation identity: known, but not attached to (launched anew)
         assert_eq!(daemon.adoptable("TEST", "example.wda"), None);
         let moved = crate::adopt::read(&daemon.cfg.adopt_dir(), "TEST").unwrap().unwrap();
@@ -574,12 +574,11 @@ mod tests {
         assert!(moved.executable.is_none() && moved.started.is_none());
         let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
         assert!(saved.get("detached_wdas").is_none() && saved.get("tunnel_wdas").is_none(), "{saved}");
-        crate::core::tests::cleanup_test_daemon(&daemon, dir);
     }
 
     #[tokio::test]
     async fn record_adopt_skips_legacy_state_when_primary_write_fails() {
-        let (daemon, dir) = crate::core::tests::test_daemon("wda-adopt-write-fail");
+        let daemon = crate::core::tests::test_daemon("wda-adopt-write-fail");
         let mut inner = daemon.inner.lock().await;
         inner.persisted.wda_bundle = Some("example.wda".into());
         // Place a plain file where `adopt_dir()` expects a directory so `adopt::write` fails.
@@ -597,6 +596,5 @@ mod tests {
         }
         assert!(!daemon.cfg.state_file().exists(), "record_adopt must never write state.json");
         drop(inner);
-        crate::core::tests::cleanup_test_daemon(&daemon, dir);
     }
 }

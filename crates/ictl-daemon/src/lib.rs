@@ -767,8 +767,8 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                let (d, dir) = core::tests::test_daemon("pin-socket");
-                let socket = dir.join("ctl.sock");
+                let d = core::tests::test_daemon("pin-socket");
+                let socket = d.path().join("ctl.sock");
                 let listener = tokio::net::UnixListener::bind(&socket).unwrap();
                 let daemon = d.clone();
                 tokio::task::spawn_local(async move {
@@ -789,7 +789,6 @@ mod tests {
                     matches!(&r, protocol::Response::Error { message, .. } if message.contains("00008150-000C") && !message.contains("missing field")),
                     "{r:?}"
                 );
-                core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }
@@ -801,9 +800,9 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                let (d, dir) = core::tests::test_daemon("update-intent");
+                let d = core::tests::test_daemon("update-intent");
                 d.fake_controlled("00008150-000B");
-                let socket = dir.join("ctl.sock");
+                let socket = d.path().join("ctl.sock");
                 let listener = tokio::net::UnixListener::bind(&socket).unwrap();
                 let daemon = d.clone();
                 tokio::task::spawn_local(async move {
@@ -820,7 +819,6 @@ mod tests {
                 let (_opened, _events) = protocol::open_task(&socket, "看看设置", "test", &[]).await.unwrap();
                 assert_eq!(d.task_opening.load(std::sync::atomic::Ordering::SeqCst), 0, "listed: no longer counted");
                 drop(_events);
-                core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }
@@ -831,9 +829,9 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                let (d, dir) = core::tests::test_daemon("lease");
+                let d = core::tests::test_daemon("lease");
                 d.fake_controlled("00008150-000A");
-                let socket = dir.join("ctl.sock");
+                let socket = d.path().join("ctl.sock");
                 let listener = tokio::net::UnixListener::bind(&socket).unwrap();
                 let daemon = d.clone();
                 tokio::task::spawn_local(async move {
@@ -889,7 +887,6 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 let named = vec!["没有这个 App".to_owned()];
                 assert!(protocol::open_task(&socket, "改设置", "test", &named).await.is_err());
-                core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }
@@ -902,7 +899,7 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                let (d, dir) = core::tests::test_daemon("lagged");
+                let d = core::tests::test_daemon("lagged");
                 let (t, _) = d.tasks.open("x", "test", Some("phone"), Vec::new(), None).unwrap();
                 let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
                 let (r, w) = ours.into_split();
@@ -933,7 +930,6 @@ mod tests {
                 let sub = t.subscribe().await;
                 assert_eq!(got.len(), 1 + sub.events.len(), "the answer line, then every event once");
                 assert!(got.last().unwrap().contains("\"done\""), "{}", got.last().unwrap());
-                core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }
@@ -946,7 +942,7 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                let (d, dir) = core::tests::test_daemon("lagged-capped");
+                let d = core::tests::test_daemon("lagged-capped");
                 let (t, _) = d.tasks.open("x", "test", Some("phone"), Vec::new(), None).unwrap();
                 t.set_log_limits(20, 16 * 1024 * 1024);
                 let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
@@ -999,12 +995,11 @@ mod tests {
                 assert_eq!(sub.events.len(), 21, "20 events up to cap + mandatory done");
                 assert_eq!(sub.events.last().unwrap().1.event, "done");
                 // Restart recovery reads the capped file and sees `cancelled`, not `interrupted`.
-                let reloaded = ictl_tasks::Tasks::load(Some(dir.join("tasks")));
+                let reloaded = ictl_tasks::Tasks::load(Some(d.path().join("tasks")));
                 let info = reloaded.infos().into_iter().find(|i| i.id == t.id()).unwrap();
                 assert_eq!(info.state, "cancelled");
                 reloaded.shutdown();
                 drop(reloaded);
-                core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }
@@ -1012,15 +1007,13 @@ mod tests {
     /// One daemon per socket: a second is refused while the first holds the lock, and gets it once that one is gone
     #[tokio::test]
     async fn only_one_daemon_holds_a_socket() {
-        let dir = std::env::temp_dir().join(format!("ictl-instance-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let socket = dir.join("ctl.sock");
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = tmp.path().join("ctl.sock");
         let first = single_instance(&socket, std::time::Duration::ZERO).await.unwrap();
         let e = single_instance(&socket, std::time::Duration::from_millis(300)).await.unwrap_err();
         assert!(e.to_string().contains("running") || e.to_string().contains("运行"), "{e}");
         drop(first);
         assert!(single_instance(&socket, std::time::Duration::ZERO).await.is_ok(), "free again");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1042,7 +1035,7 @@ mod tests {
     /// is registered or signed (docs/dev/multi-instance-plan.md 4.5)
     #[tokio::test]
     async fn a_resign_for_another_device_is_refused_before_signing() {
-        let (d, dir) = core::tests::test_daemon("resign-expect");
+        let d = core::tests::test_daemon("resign-expect");
         let usb = ictl_device::UsbDevice { udid: "00008130-00000000000000AA".into(), device_id: 1 };
         d.inner.lock().await.conn.set_device_for_test(Some(ictl_device::Device::from_usb(&usb)));
         let (req, _, ctx, _) =
@@ -1055,9 +1048,8 @@ mod tests {
         );
         assert!(!d.is_resigning(), "never started");
         d.log.flush();
-        let log = std::fs::read_to_string(dir.join("logs/daemon.log")).unwrap_or_default();
+        let log = std::fs::read_to_string(d.path().join("logs/daemon.log")).unwrap_or_default();
         assert!(!log.contains("开始重签") && !log.contains("Re-signing started"), "{log}");
-        core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[test]
@@ -1166,9 +1158,10 @@ mod tests {
     /// writes every incident to `daemon.log`, dispatches a notification once per cooldown, and suppresses storm repeats.
     #[tokio::test]
     async fn abnormal_restart_reports_to_log_and_throttles_notifications_across_restarts() {
-        let dir = std::env::temp_dir().join(format!("ictl-abnormal-restart-{}", uuid::Uuid::new_v4()));
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
         std::fs::create_dir_all(dir.join("logs")).unwrap();
-        let make_daemon = || Daemon::new(Config::for_test(&dir));
+        let make_daemon = || crate::core::tests::ShutdownGuard::new(Daemon::new(Config::for_test(&dir)));
         let d1 = make_daemon();
         let state_file = d1.cfg.run_state_file();
         let base = 1_000_000u64;
@@ -1218,19 +1211,14 @@ mod tests {
         assert!(log_text.contains("抑制 1") || log_text.contains("1 suppressed"), "{log_text}");
         let notify_lines = log_text.lines().filter(|l| l.contains("通知：") || l.contains("Notification:")).count();
         assert_eq!(notify_lines, 2, "only the first crash and the post-cooldown watchdog summary notify:\n{log_text}");
-        d1.tasks.shutdown();
-        d1.log.shutdown();
-        d2.tasks.shutdown();
-        d2.log.shutdown();
-        crate::core::tests::cleanup_test_daemon(&d3, dir);
     }
 
     #[test]
     fn daemon_startup_logs_removed_env_notices_without_failing() {
-        let dir = std::env::temp_dir().join(format!("ictl-removed-env-log-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let log_path = dir.join("daemon.log");
-        let log = eventlog::EventLog::new(&dir);
+        let log = eventlog::EventLog::new(dir);
         log_removed_env_notices(&log, &[]);
         assert!(!log_path.exists());
         let first = &protocol::env::REMOVED[0];
@@ -1240,7 +1228,6 @@ mod tests {
         assert!(content.contains(first.name), "{content}");
         assert!(content.contains(first.reason_zh) || content.contains(first.reason_en), "{content}");
         log.shutdown();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1258,7 +1245,7 @@ mod tests {
         use std::time::Duration;
         tokio::task::LocalSet::new()
             .run_until(async {
-                let (d, dir) = core::tests::test_daemon("conn-timeouts");
+                let d = core::tests::test_daemon("conn-timeouts");
                 let shutdown = d.bg.token();
 
                 // 1. An idle peer that never sends a request is closed once idle_timeout expires.
@@ -1294,7 +1281,6 @@ mod tests {
                     .await
                     .expect("stalled control connection must close after write_timeout")
                     .unwrap();
-                core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }
@@ -1308,7 +1294,7 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                let (d, dir) = core::tests::test_daemon("task-stream-shutdown");
+                let d = core::tests::test_daemon("task-stream-shutdown");
                 {
                     let mut g = d.inner.lock().await;
                     let ep = ictl_device::Endpoint {
@@ -1386,7 +1372,6 @@ mod tests {
                     .unwrap();
                 assert!(task.is_active(), "shutdown must not mark the task abandoned");
                 drop(stalled_peer);
-                core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }
@@ -1400,7 +1385,7 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                let (d, dir) = core::tests::test_daemon("task-stream-timeout");
+                let d = core::tests::test_daemon("task-stream-timeout");
                 {
                     let mut g = d.inner.lock().await;
                     let ep = ictl_device::Endpoint {
@@ -1474,7 +1459,6 @@ mod tests {
                     .unwrap();
                 assert!(!task.is_active(), "stalled opener disconnect must abandon the lease task");
                 drop(stalled_peer);
-                core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }
@@ -1488,7 +1472,7 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                let (d, dir) = core::tests::test_daemon("task-open-inner");
+                let d = core::tests::test_daemon("task-open-inner");
                 d.fake_controlled("00008130-00000000000000AA");
                 let listener = tokio::net::UnixListener::bind(&d.cfg.socket).unwrap();
                 let socket = d.cfg.socket.clone();
@@ -1539,8 +1523,6 @@ mod tests {
                     tokio::time::timeout(Duration::from_secs(1), scoped).await.unwrap().unwrap().unwrap();
                 assert!(!opened2.id.is_empty());
                 drop(events2);
-
-                core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }
@@ -1556,7 +1538,7 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                let (d, dir) = core::tests::test_daemon("task-open-handoff-drain");
+                let d = core::tests::test_daemon("task-open-handoff-drain");
                 const UDID: &str = "00008130-00000000000000AA";
                 let usb = Endpoint { udid: UDID.into(), device_id: 2, link: Link::Usb, network_address: None };
                 let wifi = Endpoint {
@@ -1622,8 +1604,6 @@ mod tests {
                 let ok = tokio::time::timeout(Duration::from_secs(2), handoff).await.unwrap().unwrap();
                 assert!(ok, "handoff finishes cleanly once in_flight completes");
                 assert!(d.gate.check_open().is_ok());
-
-                core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }

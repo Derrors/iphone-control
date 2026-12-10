@@ -840,7 +840,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_hid_session_allows_retry_for_down_only() {
-        let (d, dir) = crate::core::tests::test_daemon("touch-no-hid");
+        let d = crate::core::tests::test_daemon("touch-no-hid");
         let mut g = d.inner.lock().await;
         // Older devices cannot open a HID session. Only a Down that already passed
         // coordinate preparation can opt in to the whole-gesture fallback.
@@ -853,14 +853,13 @@ mod tests {
             );
             assert!(g.session.hid.touch_rotation.is_none());
         }
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     /// Without WDA, a device below iOS 27 gets the usual "no HID fallback" for taps, swipes and a finger, at once:
     /// not an orientation error after a screenshot (iPad mini 5, iPadOS 26: "turn it to portrait")
     #[tokio::test]
     async fn no_hid_fallback_is_said_before_any_orientation_check() {
-        let (d, dir) = crate::core::tests::test_daemon("no-hid-touch");
+        let d = crate::core::tests::test_daemon("no-hid-touch");
         let mut g = d.inner.lock().await;
         g.conn.info = Some(ictl_device::DeviceInfo { product_version: "26.7.3".into(), ..Default::default() });
         g.conn.state = crate::machine::DeviceState::WdaStarting { last_error: None };
@@ -879,7 +878,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(g.session.hid.touch_rotation.is_none());
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[test]
@@ -970,7 +968,7 @@ mod tests {
 
     #[tokio::test]
     async fn screenshot_reuses_cached_png_and_clears_it_on_drop_session() {
-        let (d, dir) = crate::core::tests::test_daemon("shot-cache");
+        let d = crate::core::tests::test_daemon("shot-cache");
         let png = ictl_imaging::solid_png_for_test(40, 80, [30, 120, 210, 255]);
         let png_len = png.len();
         let (decoded, thumb) = imaging::decode_with_thumb(&png).unwrap();
@@ -1006,6 +1004,5 @@ mod tests {
         d.drop_session(&mut g).await;
         assert!(g.cache.screenshot.is_none());
         assert!(g.cache.seen.thumb.is_none());
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 }

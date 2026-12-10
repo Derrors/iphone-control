@@ -456,6 +456,12 @@ impl Tasks {
         }
     }
 
+    /// Whether the background task-log writer has closed and exited, for daemon tests verifying RAII teardown.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn is_shutdown(&self) -> bool {
+        self.writer.as_ref().is_none_or(|w| w.is_shutdown())
+    }
+
     fn list(&self) -> std::sync::MutexGuard<'_, Vec<Arc<Task>>> {
         self.list.lock().unwrap_or_else(|p| p.into_inner())
     }

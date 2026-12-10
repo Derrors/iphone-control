@@ -643,7 +643,8 @@ mod tests {
     /// The scratch directory goes with the guard, also when the signing future is dropped (a caller's timeout)
     #[test]
     fn the_scratch_directory_is_removed_when_dropped() {
-        let dir = std::env::temp_dir().join(format!("ictl-sign-test-{}", uuid::Uuid::new_v4()));
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("work");
         std::fs::create_dir_all(dir.join("Payload/X.app")).unwrap();
         drop(WorkDir(dir.clone()));
         assert!(!dir.exists());
@@ -652,15 +653,15 @@ mod tests {
     #[test]
     fn account_tree_is_locked_down() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("ictl-acct-{}", uuid::Uuid::new_v4()));
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
         std::fs::create_dir_all(root.join("keys/TEAM")).unwrap();
         std::fs::write(root.join("keys/TEAM/key.pem"), b"k").unwrap();
         std::fs::set_permissions(root.join("keys/TEAM/key.pem"), std::fs::Permissions::from_mode(0o644)).unwrap();
-        restrict_tree(&root).unwrap();
+        restrict_tree(root).unwrap();
         let mode = |p: &str| std::fs::metadata(root.join(p)).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode("keys/TEAM/key.pem"), 0o600);
         assert_eq!(mode("keys"), 0o700);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn signed_fake(root: &Path, sign_xctest: bool, devices: &[&str]) -> PathBuf {
@@ -681,17 +682,16 @@ mod tests {
 
     #[test]
     fn verify_catches_unsigned_xctest() {
-        let root = std::env::temp_dir().join(format!("ictl-verify-{}", uuid::Uuid::new_v4()));
-        let app = signed_fake(&root, false, &["UDID-1"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let app = signed_fake(tmp.path(), false, &["UDID-1"]);
         let err = verify_signed(&app, "UDID-1", None).unwrap_err().to_string();
         assert!(err.contains(".xctest"), "{err}");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn verify_passes_and_checks_device() {
-        let root = std::env::temp_dir().join(format!("ictl-verify-{}", uuid::Uuid::new_v4()));
-        let app = signed_fake(&root, true, &["UDID-1"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let app = signed_fake(tmp.path(), true, &["UDID-1"]);
         assert!(verify_signed(&app, "UDID-1", Some(b"CERT-A")).is_ok());
         assert!(
             ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || verify_signed(&app, "UDID-2", None).unwrap_err().to_string())
@@ -703,7 +703,6 @@ mod tests {
         assert!(ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || cert_err.to_string()).contains("签名用的证书"));
         let en = ictl_l10n::with_lang(ictl_l10n::Lang::En, || cert_err.to_string());
         assert!(en.contains("The signed result failed verification:") && en.contains("signing certificate"), "{en}");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// 现场生成一把 RSA 私钥（PKCS#8 PEM）和用它自签的证书（DER）。dev 构建里大数运算开了优化（工作区 Cargo.toml），
@@ -724,7 +723,8 @@ mod tests {
     fn tells_whether_a_profile_has_this_machines_certificate() {
         let (pem, mine) = key_and_cert();
         let (_, other) = key_and_cert();
-        let root = std::env::temp_dir().join(format!("ictl-keys-{}", uuid::Uuid::new_v4()));
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
         std::fs::create_dir_all(root.join("keys/TEAM1")).unwrap();
         std::fs::write(root.join("keys/TEAM1/key.pem"), pem).unwrap();
         let acct = AccountDir { dir: root.clone(), anisette_url: None, require_known_origin: false };
@@ -744,7 +744,6 @@ mod tests {
         assert!(!profile(vec![b"not a certificate".to_vec()]).signed_with_any(&keys));
         let none = AccountDir { dir: root.join("nothing"), anisette_url: None, require_known_origin: false };
         assert!(none.local_public_keys().is_empty(), "never signed here");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -952,7 +951,8 @@ mod tests {
     #[tokio::test]
     async fn anisette_v3_transient_client_info_glitch_recovers_via_retry() {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let dir = std::env::temp_dir().join(format!("ictl-ani-recover-{}", uuid::Uuid::new_v4()));
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
         write_provisioned_anisette_state(&dir);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -994,7 +994,6 @@ mod tests {
         assert_eq!(&*slept.borrow(), &[SESSION_RETRY_DELAYS[0]]);
 
         server.await.unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -1012,7 +1011,8 @@ mod tests {
                 "anisette backend busy",
             ),
         ] {
-            let dir = std::env::temp_dir().join(format!("ictl-ani-err-{}", uuid::Uuid::new_v4()));
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().to_path_buf();
             write_provisioned_anisette_state(&dir);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -1046,11 +1046,11 @@ mod tests {
             assert!(matches!(err, SignError::Transient(ref msg) if msg.contains(expected_substr)), "{err:?}");
             assert_eq!(&*slept.borrow(), &SESSION_RETRY_DELAYS);
             server.await.unwrap();
-            std::fs::remove_dir_all(dir).unwrap();
         }
 
         // Scenario C: stalled server never replies; per-attempt timeout cuts it off and retries cleanly.
-        let dir = std::env::temp_dir().join(format!("ictl-ani-hang-{}", uuid::Uuid::new_v4()));
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
         write_provisioned_anisette_state(&dir);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1076,7 +1076,6 @@ mod tests {
         assert!(matches!(err, SignError::Transient(ref msg) if msg.contains("timed out")), "{err:?}");
         assert_eq!(&*slept.borrow(), &SESSION_RETRY_DELAYS);
         server.abort();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// B1-19: expired `AnisetteData` failing refresh inside `DeveloperSession::new_with_anisette` and
@@ -1096,8 +1095,8 @@ mod tests {
         let closed_addr = listener.local_addr().unwrap();
         drop(listener);
 
-        let dir = std::env::temp_dir().join(format!("ictl-sign-b1-19-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
         let cfg = AnisetteConfiguration::default()
             .set_configuration_path(dir.clone())
             .set_anisette_url_v3(format!("http://{closed_addr}"));
@@ -1127,8 +1126,6 @@ mod tests {
         .expect_err("login with expired anisette failing refresh must error, not panic");
         let mapped_login = SignError::from(login_err);
         assert!(matches!(mapped_login, SignError::Transient(_)), "expected Transient, got {mapped_login:?}");
-
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// B1-19: backward system clock jumps (`generated_at` in the future) and expired `generate_headers` return

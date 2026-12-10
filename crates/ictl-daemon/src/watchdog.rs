@@ -340,10 +340,9 @@ pub(crate) fn spawn(heartbeat: Heartbeat, log: EventLog, run_state: Arc<RunState
 mod tests {
     use super::*;
 
-    fn temp_path(tag: &str) -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("ictl-runstate-{tag}-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("run-state.json");
+    fn temp_path(_tag: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("run-state.json");
         (dir, file)
     }
 
@@ -358,7 +357,7 @@ mod tests {
 
     #[test]
     fn first_start_and_clean_restart_never_alert() {
-        let (dir, file) = temp_path("clean");
+        let (_dir, file) = temp_path("clean");
         let rs = RunState::new(file.clone());
         assert!(rs.on_startup_at(10_000, 101, true).is_none(), "first start is clean");
         rs.mark_clean_shutdown();
@@ -366,12 +365,11 @@ mod tests {
         let rs2 = RunState::new(file);
         assert!(rs2.on_startup_at(10_005, 102, true).is_none(), "clean shutdown produces no alert");
         rs2.mark_clean_shutdown();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn unexpected_exit_is_detected_and_reported_once_per_cooldown() {
-        let (dir, file) = temp_path("unexpected");
+        let (_dir, file) = temp_path("unexpected");
         let base = 100_000u64;
         // Start daemon 1, then vanish without clean shutdown (simulated SIGKILL / crash).
         let rs1 = RunState::new(file.clone());
@@ -419,12 +417,11 @@ mod tests {
         let r = rs_again.on_startup_at(after_cd + 65, 2002, true).expect("crash after clean restart");
         assert_eq!(r.notify, None);
         assert_eq!(r.suppressed_by_cooldown, Some(1));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn watchdog_exit_is_distinguished_from_unexpected_exit_and_cleared_after_consumption() {
-        let (dir, file) = temp_path("watchdog");
+        let (_dir, file) = temp_path("watchdog");
         let base = 200_000u64;
         let rs1 = RunState::new(file.clone());
         assert!(rs1.on_startup_at(base, 3001, true).is_none());
@@ -447,12 +444,11 @@ mod tests {
         rs2.mark_clean_shutdown();
         let rs3 = RunState::new(file);
         assert!(rs3.on_startup_at(base + 625, 3003, true).is_none());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn stale_suppressed_count_resets_after_long_stable_period() {
-        let (dir, file) = temp_path("stale-wave");
+        let (_dir, file) = temp_path("stale-wave");
         let base = 300_000u64;
         let rs = RunState::new(file.clone());
         rs.on_startup_at(base, 4001, true);
@@ -474,12 +470,11 @@ mod tests {
             r.notify,
             Some(Event::DaemonRestarted { reason: RestartReason::Unexpected, recent: 1, suppressed: 0 })
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn unconfigured_notify_still_reports_for_logs_without_consuming_cooldown() {
-        let (dir, file) = temp_path("no-notify");
+        let (_dir, file) = temp_path("no-notify");
         let base = 400_000u64;
         RunState::new(file.clone()).on_startup_at(base, 6001, false);
         let r1 = RunState::new(file.clone()).on_startup_at(base + 10, 6002, false).unwrap();
@@ -493,7 +488,6 @@ mod tests {
             r2.notify,
             Some(Event::DaemonRestarted { reason: RestartReason::Unexpected, recent: 2, suppressed: 0 })
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -517,16 +511,15 @@ mod tests {
         // Corrupt JSON on disk never crashes or falsely alerts on startup, and is preserved in `.corrupt`.
         std::fs::write(&file, b"{corrupt json").unwrap();
         assert!(RunState::new(file.clone()).on_startup_at(500_620, 7003, true).is_none());
-        let backup = dir.join("run-state.json.corrupt");
+        let backup = dir.path().join("run-state.json.corrupt");
         assert_eq!(std::fs::read(&backup).unwrap(), b"{corrupt json");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// B1-8(1): unreadable `run-state.json` skips write-back instead of silently overwriting the file.
     #[test]
     fn run_state_skips_overwrite_when_file_is_unreadable() {
         use std::os::unix::fs::PermissionsExt;
-        let (dir, file) = temp_path("unreadable-run-state");
+        let (_dir, file) = temp_path("unreadable-run-state");
         std::fs::create_dir_all(&file).unwrap();
         // Directory triggers EISDIR even under root; neither startup nor clean shutdown may replace it.
         let rs = RunState::new(file.clone());
@@ -545,6 +538,5 @@ mod tests {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
             assert_eq!(std::fs::read(&file).unwrap(), original, "unreadable run-state.json must stay intact");
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

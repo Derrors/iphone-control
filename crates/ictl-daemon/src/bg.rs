@@ -485,7 +485,7 @@ mod tests {
     async fn daemon_shutdown_aborts_managed_tasks_clears_log_capture_and_detaches_blocking_resign() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                let (d, dir) = crate::core::tests::test_daemon("shutdown-lifecycle");
+                let d = crate::core::tests::test_daemon("shutdown-lifecycle");
 
                 // 1. Managed bg abort_group tasks (Send + !Send).
                 let bg_send_entered = Arc::new(tokio::sync::Notify::new());
@@ -673,8 +673,6 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(2), blocking_done_rx).await.unwrap().unwrap();
                 assert!(!d.is_resigning(), "ResignGuard clears once detached blocking thread finishes");
                 assert_eq!(d.gate.in_progress(), 0, "Pass(Long::Resign) clears once detached blocking thread finishes");
-
-                std::fs::remove_dir_all(dir).unwrap();
             })
             .await;
     }
@@ -683,15 +681,14 @@ mod tests {
     /// notifications emitted before and during shutdown are tracked and bounded-drained on exit.
     #[tokio::test]
     async fn daemon_notify_routes_outbound_delivery_through_bg_drain_group() {
-        let dir = std::env::temp_dir().join(format!("ictl-bg-notify-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
         // Bind and immediately release an ephemeral loopback port so the target is a closed 127.0.0.1 endpoint.
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let mut cfg = crate::config::Config::for_test(&dir);
+        let mut cfg = crate::config::Config::for_test(tmp.path());
         cfg.notify.bark_server = format!("http://127.0.0.1:{port}");
         cfg.notify.bark_key = Some("test-bark-key".into());
         assert!(cfg.notify.any());
-        let d = crate::core::Daemon::new(cfg);
+        let d = crate::core::tests::TestDaemon::from_parts(crate::core::Daemon::new(cfg), tmp);
 
         {
             let mut g = d.inner.lock().await;
@@ -709,6 +706,5 @@ mod tests {
 
         d.bg.shutdown_drain(Duration::from_millis(200)).await;
         assert_eq!(d.bg.drain_len(), 0);
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 }

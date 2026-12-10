@@ -155,8 +155,8 @@ mod tests {
         const B: &str = "00008130-00000000000000BB";
         const C: &str = "00008130-00000000000000CC";
 
-        let dir = std::env::temp_dir().join(format!("ictl-reg-fresh-vs-cached-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let _tmp = tempfile::tempdir().unwrap();
+        let dir = _tmp.path().to_path_buf();
         let reg = Registry::default();
         let pending = dir.join("ipad.pending");
 
@@ -186,8 +186,6 @@ mod tests {
             Some("ipad"),
             "fresh_scan must always bypass cache and see live disk state"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Switching the dynamic registry path invalidates cached results (even across a symlink sharing the exact same
@@ -197,7 +195,8 @@ mod tests {
         const A: &str = "00008130-00000000000000AA";
         const B: &str = "00008130-00000000000000BB";
 
-        let root = std::env::temp_dir().join(format!("ictl-reg-anchor-switch-{}", uuid::Uuid::new_v4()));
+        let _tmp = tempfile::tempdir().unwrap();
+        let root = _tmp.path().to_path_buf();
         let dir1 = root.join("instances-1");
         let dir2 = root.join("instances-2");
         let link_to_dir1 = root.join("instances-link");
@@ -230,7 +229,5 @@ mod tests {
         // Non-directory path preserves ENOTDIR error on both cached_scan and fresh_scan.
         assert!(reg.cached_scan(&not_a_dir).is_err(), "cached_scan must fail on non-directory path");
         assert!(reg.fresh_scan(&not_a_dir).is_err(), "fresh_scan must fail on non-directory path");
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

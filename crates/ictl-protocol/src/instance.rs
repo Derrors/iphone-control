@@ -561,7 +561,8 @@ mod tests {
     /// an error rather than nothing
     #[test]
     fn a_scan_counts_reservations_and_refuses_what_it_cant_read() {
-        let dir = std::env::temp_dir().join(format!("ictl-instances-{}", uuid::Uuid::new_v4()));
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("reg");
         assert!(!scan(&dir).unwrap().any(), "no directory: nothing");
         std::fs::create_dir_all(&dir).unwrap();
         let p = Pending { name: "ipad".into(), udid: "aa".into(), port: 8203, started: 1 };
@@ -572,12 +573,10 @@ mod tests {
         assert_eq!(s.reserved_by("AA"), Some("ipad"));
         std::fs::write(dir.join("ipad.pending"), b"half").unwrap();
         assert!(scan(&dir).is_err());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
-    fn registry_with(name: &str, settings: &[(&str, &str)]) -> (PathBuf, Registered) {
-        let dir = std::env::temp_dir().join(format!("ictl-resolve-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn registry_with(name: &str, settings: &[(&str, &str)]) -> (tempfile::TempDir, Registered) {
+        let dir = tempfile::tempdir().unwrap();
         let r = Registered {
             name: name.into(),
             managed: Managed {
@@ -589,7 +588,7 @@ mod tests {
             },
             settings: settings.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
         };
-        std::fs::write(dir.join(format!("{name}.env")), render(&r).unwrap()).unwrap();
+        std::fs::write(dir.path().join(format!("{name}.env")), render(&r).unwrap()).unwrap();
         (dir, r)
     }
 
@@ -631,7 +630,7 @@ mod tests {
         let shared =
             [(env::BARK_KEY, "shared"), (env::TG_CHAT_ID, "1"), ("HTTP_PROXY", "p"), (env::VIEWER_PORT, "8200")];
         let by_env =
-            run(&Invocation::default(), &shared, &[(env::INSTANCE, "ipad"), ("HTTP_PROXY", "q")], &dir).unwrap();
+            run(&Invocation::default(), &shared, &[(env::INSTANCE, "ipad"), ("HTTP_PROXY", "q")], dir.path()).unwrap();
         assert_eq!(by_env.name.as_deref(), Some("ipad"));
         assert_eq!(get(&by_env, env::BARK_KEY), Some("ipad-key"));
         assert_eq!(get(&by_env, env::TG_CHAT_ID), None, "cleared by the instance");
@@ -641,14 +640,15 @@ mod tests {
         assert_eq!(get(&by_env, env::DATA_DIR), r.managed.data_dir.to_str());
         assert_eq!(get(&by_env, env::INSTANCE_ID), Some("3f2a"));
         assert_eq!(get(&by_env, env::INSTANCE), Some("ipad"));
-        let by_file = run(&Invocation::default(), &[(env::INSTANCE, "ipad")], &[], &dir).unwrap();
+        let by_file = run(&Invocation::default(), &[(env::INSTANCE, "ipad")], &[], dir.path()).unwrap();
         assert_eq!(by_file.name.as_deref(), Some("ipad"));
-        assert!(run(&Invocation::default(), &[(env::INSTANCE, "phone")], &[], &dir).is_err(), "not registered");
-        std::fs::write(dir.join("phone.pending"), b"{}").unwrap();
-        let pending = run(&Invocation::default(), &[(env::INSTANCE, "phone")], &[], &dir).unwrap_err();
+        assert!(run(&Invocation::default(), &[(env::INSTANCE, "phone")], &[], dir.path()).is_err(), "not registered");
+        std::fs::write(dir.path().join("phone.pending"), b"{}").unwrap();
+        let pending = run(&Invocation::default(), &[(env::INSTANCE, "phone")], &[], dir.path()).unwrap_err();
         assert!(pending.contains("phone.pending"), "{pending}");
-        assert!(run(&Invocation { instance: Some("iPad".into()), ..Default::default() }, &[], &[], &dir).is_err());
-        std::fs::remove_dir_all(dir).unwrap();
+        assert!(
+            run(&Invocation { instance: Some("iPad".into()), ..Default::default() }, &[], &[], dir.path()).is_err()
+        );
     }
 
     /// A managed key from anywhere else must agree: the command line, the environment, the shared file. A UDID is
@@ -658,33 +658,32 @@ mod tests {
         let (dir, r) = registry_with("ipad", &[]);
         let ipad = Invocation { instance: Some("ipad".into()), ..Default::default() };
         let sock = r.managed.socket.to_str().unwrap();
-        assert!(run(&ipad, &[(env::UDID, "00008130-AAAA")], &[], &dir).unwrap_err().contains(env::UDID));
-        run(&ipad, &[(env::UDID, "")], &[], &dir).unwrap();
-        run(&ipad, &[], &[(env::UDID, "00008020-00bb00bb00bb00bb")], &dir).unwrap();
-        assert!(run(&ipad, &[], &[(env::SOCKET, "/tmp/other.sock")], &dir).unwrap_err().contains(env::SOCKET));
-        run(&ipad, &[], &[(env::SOCKET, sock)], &dir).unwrap();
+        assert!(run(&ipad, &[(env::UDID, "00008130-AAAA")], &[], dir.path()).unwrap_err().contains(env::UDID));
+        run(&ipad, &[(env::UDID, "")], &[], dir.path()).unwrap();
+        run(&ipad, &[], &[(env::UDID, "00008020-00bb00bb00bb00bb")], dir.path()).unwrap();
+        assert!(run(&ipad, &[], &[(env::SOCKET, "/tmp/other.sock")], dir.path()).unwrap_err().contains(env::SOCKET));
+        run(&ipad, &[], &[(env::SOCKET, sock)], dir.path()).unwrap();
         let other = Invocation { socket: Some("/tmp/other.sock".into()), ..ipad.clone() };
-        assert!(run(&other, &[], &[], &dir).unwrap_err().contains("--socket"));
+        assert!(run(&other, &[], &[], dir.path()).unwrap_err().contains("--socket"));
         let same = Invocation { socket: Some(sock.into()), ..ipad.clone() };
-        assert_eq!(run(&same, &[], &[], &dir).unwrap().name.as_deref(), Some("ipad"));
+        assert_eq!(run(&same, &[], &[], dir.path()).unwrap().name.as_deref(), Some("ipad"));
         let dd = Invocation { data_dir: Some("/elsewhere".into()), ..ipad.clone() };
-        assert!(run(&dd, &[], &[], &dir).unwrap_err().contains("--data-dir"));
-        std::fs::remove_dir_all(dir).unwrap();
+        assert!(run(&dd, &[], &[], dir.path()).unwrap_err().contains("--data-dir"));
     }
 
     /// One holder of an instance's lifecycle lock at a time, across separate opens; it isn't in the instance's own
     /// directory (what --purge deletes)
     #[test]
     fn an_instance_s_lifecycle_lock_is_outside_its_directory() {
-        let root = std::env::temp_dir().join(format!("ictl-ilock-{}", uuid::Uuid::new_v4()));
-        let held = try_lock(&root, "ipad").unwrap().expect("free");
-        assert!(try_lock(&root, "ipad").unwrap().is_none(), "held");
-        assert!(try_lock(&root, "phone").unwrap().is_some(), "another instance's");
-        assert!(!lock_path(&root, "ipad").starts_with(paths_for(&root, "ipad").0));
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let held = try_lock(root, "ipad").unwrap().expect("free");
+        assert!(try_lock(root, "ipad").unwrap().is_none(), "held");
+        assert!(try_lock(root, "phone").unwrap().is_some(), "another instance's");
+        assert!(!lock_path(root, "ipad").starts_with(paths_for(root, "ipad").0));
         drop(held);
-        assert!(try_lock(&root, "ipad").unwrap().is_some());
-        assert!(try_lock(&root, "../x").is_err());
-        std::fs::remove_dir_all(root).unwrap();
+        assert!(try_lock(root, "ipad").unwrap().is_some());
+        assert!(try_lock(root, "../x").is_err());
     }
 
     /// A service's `daemon` or `viewer` is a named instance only by `--instance`: the default instance's unit reads
@@ -693,12 +692,11 @@ mod tests {
     fn a_service_is_an_instance_by_its_command_line_only() {
         let (dir, _) = registry_with("ipad", &[]);
         let service = Invocation { service: true, ..Default::default() };
-        let r = run(&service, &[(env::INSTANCE, "ipad")], &[(env::INSTANCE, "ipad")], &dir).unwrap();
+        let r = run(&service, &[(env::INSTANCE, "ipad")], &[(env::INSTANCE, "ipad")], dir.path()).unwrap();
         assert_eq!(r.name, None);
         assert!(r.unset.contains(&env::INSTANCE.to_string()));
         let named = Invocation { instance: Some("ipad".into()), ..service };
-        assert_eq!(run(&named, &[], &[], &dir).unwrap().name.as_deref(), Some("ipad"));
-        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(run(&named, &[], &[], dir.path()).unwrap().name.as_deref(), Some("ipad"));
     }
 
     /// An explicit `--socket` wins over an instance named in the environment or the settings file; `--local` ignores
@@ -707,22 +705,21 @@ mod tests {
     fn an_explicit_socket_and_local_mcp_keep_to_their_socket() {
         let (dir, _) = registry_with("ipad", &[]);
         let sock = Invocation { socket: Some("/run/u/iphone-control/ctl.sock".into()), ..Default::default() };
-        let r = run(&sock, &[(env::INSTANCE, "ipad")], &[(env::INSTANCE, "ipad")], &dir).unwrap();
+        let r = run(&sock, &[(env::INSTANCE, "ipad")], &[(env::INSTANCE, "ipad")], dir.path()).unwrap();
         assert_eq!(r.name, None);
         assert!(r.unset.contains(&env::INSTANCE.to_string()));
         let local = Invocation { local: true, ..sock.clone() };
         let shared = [(env::URL, "https://h:8200"), (env::CA, "/ca.pem"), (env::BARK_KEY, "k")];
-        let r = run(&local, &shared, &[(env::URL, "https://x:1"), (env::INSTANCE, "ipad")], &dir).unwrap();
+        let r = run(&local, &shared, &[(env::URL, "https://x:1"), (env::INSTANCE, "ipad")], dir.path()).unwrap();
         assert_eq!(r.name, None);
         assert_eq!(r.set, [(env::BARK_KEY.to_string(), "k".to_string())]);
         for k in NOT_LOCAL {
             assert!(r.unset.contains(&k.to_string()), "{k}");
         }
         let local_named = Invocation { instance: Some("ipad".into()), local: true, ..Default::default() };
-        let r = run(&local_named, &shared, &[(env::URL, "https://x:1")], &dir).unwrap();
+        let r = run(&local_named, &shared, &[(env::URL, "https://x:1")], dir.path()).unwrap();
         assert_eq!(get(&r, env::URL), None);
         assert!(r.unset.contains(&env::URL.to_string()));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

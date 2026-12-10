@@ -145,8 +145,8 @@ mod tests {
     #[tokio::test]
     async fn a_step_answer_carries_the_users_messages() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let socket = std::path::PathBuf::from(format!("/tmp/ictl-task-steer-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&socket);
+        let _dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = _dir.path().join("s.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let daemon = tokio::spawn(async move {
             let (mut peer, _) = listener.accept().await.unwrap();
@@ -165,7 +165,6 @@ mod tests {
         let text = ictl_l10n::with_lang(ictl_l10n::Lang::En, || said_text(&said));
         assert!(text.starts_with("[The user added while the task was running]"), "{text}");
         assert!(text.ends_with("1. 用第二个账号\n2. 跳过\n   领券页"), "{text}");
-        std::fs::remove_file(socket).unwrap();
     }
 
     /// The result's report asks for what the user said while the tool ran (`steer`) and gives it back; an older daemon's
@@ -173,8 +172,8 @@ mod tests {
     #[tokio::test]
     async fn a_result_report_brings_back_what_was_said_meanwhile() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let socket = std::path::PathBuf::from(format!("/tmp/ictl-task-done-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&socket);
+        let _dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = _dir.path().join("s.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let daemon = tokio::spawn(async move {
             for reply in [protocol::TaskStepGo { step: 3, said: vec!["换成爸爸".into()] }.text(), "ok".into()] {
@@ -191,7 +190,6 @@ mod tests {
         assert_eq!(after(&socket, 3, &result, 10).await, ["换成爸爸"]);
         assert!(after(&socket, 3, &result, 10).await.is_empty());
         daemon.await.unwrap();
-        std::fs::remove_file(socket).unwrap();
     }
 
     /// No daemon: refused, never run unsupervised

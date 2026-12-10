@@ -130,20 +130,20 @@ mod tests {
     use super::*;
     #[test]
     fn pending_journal_blocks_other_installs_after_lock_owner_dies() {
-        let dir = std::env::temp_dir().join(format!("ictl-pending-{}", std::process::id()));
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let install = dir.join("prefix").join("journal.json");
         let other = dir.join("another-prefix").join("journal.json");
-        let lease = lock(&dir, libc::LOCK_EX).unwrap();
-        remember(&dir, &install).unwrap();
+        let lease = lock(dir, libc::LOCK_EX).unwrap();
+        remember(dir, &install).unwrap();
         std::fs::create_dir_all(install.parent().unwrap()).unwrap();
         std::fs::write(&install, "prepared").unwrap();
         drop(lease);
         // refused for the journal left behind, not because the lock is still held
-        assert!(is_pending(&shared_in(&dir).unwrap_err()));
-        assert_eq!(remember(&dir, &other).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(is_pending(&shared_in(dir).unwrap_err()));
+        assert_eq!(remember(dir, &other).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         std::fs::remove_file(install).unwrap();
-        shared_in(&dir).unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
+        shared_in(dir).unwrap();
     }
 
     /// The refusal for a pending transaction ([`shared_in`]), not for a lock held by someone
@@ -153,18 +153,18 @@ mod tests {
 
     #[test]
     fn readers_exclude_maintenance_and_resume_after_it() {
-        let dir = std::env::temp_dir().join(format!("ictl-lease-{}", std::process::id()));
-        let client = lock(&dir, libc::LOCK_SH).unwrap();
-        let signing = lock(&dir, libc::LOCK_SH).unwrap();
-        assert_eq!(lock(&dir, libc::LOCK_EX).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let client = lock(dir, libc::LOCK_SH).unwrap();
+        let signing = lock(dir, libc::LOCK_SH).unwrap();
+        assert_eq!(lock(dir, libc::LOCK_EX).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         drop(client);
-        assert!(lock(&dir, libc::LOCK_EX).is_err());
+        assert!(lock(dir, libc::LOCK_EX).is_err());
         drop(signing);
-        let update = lock(&dir, libc::LOCK_EX).unwrap();
-        assert!(lock(&dir, libc::LOCK_SH).is_err());
+        let update = lock(dir, libc::LOCK_EX).unwrap();
+        assert!(lock(dir, libc::LOCK_SH).is_err());
         drop(update);
-        lock(&dir, libc::LOCK_SH).unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
+        lock(dir, libc::LOCK_SH).unwrap();
     }
 
     #[test]
@@ -212,8 +212,8 @@ mod tests {
     fn maintenance_lock_tightens_permissive_dir_and_handles_symlinks() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
-        let root = std::env::temp_dir().join(format!("ictl-maint-sec-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
         let canon_root = std::fs::canonicalize(&root).unwrap();
 
         // 1. Owned directory with 0o775 permissions is tightened to 0o700, parent synced, and lock succeeds.
@@ -279,7 +279,5 @@ mod tests {
         assert!(shared_in(&wide).is_err(), "symlink maintenance.pending must be refused");
         symlink(&fake_journal, target_700.join("maintenance.pending")).unwrap();
         assert!(shared_in(&link_700).is_err(), "symlink maintenance.pending inside symlinked host dir must be refused");
-
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

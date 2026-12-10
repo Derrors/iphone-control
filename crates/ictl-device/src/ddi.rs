@@ -215,34 +215,33 @@ mod tests {
 
     #[test]
     fn cache_complete_needs_all_five_files() {
-        let dir = std::env::temp_dir().join(format!("ictl-ddi-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         for f in &FILES[..4] {
             std::fs::write(dir.join(f), b"x").unwrap();
         }
-        assert!(!cache_complete(&dir, &FILES));
+        assert!(!cache_complete(dir, &FILES));
         std::fs::write(dir.join(FILES[4]), b"x").unwrap();
-        assert!(cache_complete(&dir, &FILES));
-        assert!(require_complete(&dir, &FILES).is_ok());
-        invalidate(&dir, &FILES);
-        assert!(!cache_complete(&dir, &FILES));
-        let e = require_complete(&dir, &FILES).unwrap_err().to_string();
+        assert!(cache_complete(dir, &FILES));
+        assert!(require_complete(dir, &FILES).is_ok());
+        invalidate(dir, &FILES);
+        assert!(!cache_complete(dir, &FILES));
+        let e = require_complete(dir, &FILES).unwrap_err().to_string();
         assert!(e.contains("BuildManifest.plist") && e.contains("Image.dmg.root_hash"), "{e}");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn only_ios_17_and_18_take_the_personalized_image_with_its_three_files_next_to_the_cryptex_one() {
-        let dir = std::env::temp_dir().join(format!("ictl-ddi-personalized-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         for f in &PERSONALIZED_FILES[..2] {
             std::fs::write(dir.join(f), b"x").unwrap();
         }
-        let e = require_complete(&dir, &PERSONALIZED_FILES).unwrap_err().to_string();
+        let e = require_complete(dir, &PERSONALIZED_FILES).unwrap_err().to_string();
         assert!(e.contains("Image.dmg.trustcache") && !e.contains("cryptex_info"), "{e}");
         std::fs::write(dir.join(PERSONALIZED_FILES[2]), b"x").unwrap();
-        assert!(cache_complete(&dir, &PERSONALIZED_FILES) && !cache_complete(&dir, &FILES));
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(cache_complete(dir, &PERSONALIZED_FILES) && !cache_complete(dir, &FILES));
+        drop(tmp);
         assert_eq!(
             personalized_url(DEFAULT_BASE_URL),
             "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Personalized"
@@ -260,43 +259,39 @@ mod tests {
 
     #[test]
     fn unique_part_paths_and_atomic_source_stamp_prevent_concurrent_corruption() {
-        let dir = std::env::temp_dir().join(format!("ictl-ddi-atomic-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
 
-        let p1 = unique_part_path(&dir, "Image.dmg");
-        let p2 = unique_part_path(&dir, "Image.dmg");
+        let p1 = unique_part_path(dir, "Image.dmg");
+        let p2 = unique_part_path(dir, "Image.dmg");
         assert_ne!(p1, p2);
         assert!(p1.file_name().unwrap().to_str().unwrap().starts_with(".Image.dmg."));
         assert!(p1.file_name().unwrap().to_str().unwrap().ends_with(".part"));
 
-        write_source_stamp_sync(&dir, "https://example.com/a").unwrap();
+        write_source_stamp_sync(dir, "https://example.com/a").unwrap();
         assert_eq!(std::fs::read_to_string(dir.join(SOURCE_STAMP)).unwrap(), "https://example.com/a");
-        write_source_stamp_sync(&dir, "https://example.com/b").unwrap();
+        write_source_stamp_sync(dir, "https://example.com/b").unwrap();
         assert_eq!(std::fs::read_to_string(dir.join(SOURCE_STAMP)).unwrap(), "https://example.com/b");
         // No stale temp .part files left behind after rename
-        let leftover: Vec<_> = std::fs::read_dir(&dir)
+        let leftover: Vec<_> = std::fs::read_dir(dir)
             .unwrap()
             .flatten()
             .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".part")))
             .collect();
         assert!(leftover.is_empty(), "{leftover:?}");
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn empty_files_and_corrupt_manifests_are_rejected_as_incomplete_cache() {
-        let dir = std::env::temp_dir().join(format!("ictl-ddi-corrupt-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
 
         // Zero-byte files must not pass cache_complete or require_complete
         for f in &FILES {
             std::fs::write(dir.join(f), b"").unwrap();
         }
-        assert!(!cache_complete(&dir, &FILES));
-        assert!(require_complete(&dir, &FILES).is_err());
+        assert!(!cache_complete(dir, &FILES));
+        assert!(require_complete(dir, &FILES).is_err());
 
         // Corrupt HTML/text BuildManifest.plist fails valid_manifest; real plist dict passes
         std::fs::write(dir.join(BUILD_MANIFEST), b"<html>502 Bad Gateway</html>").unwrap();
@@ -306,7 +301,5 @@ mod tests {
         dict.insert("ProductBuildVersion".into(), "22A1".into());
         plist::Value::Dictionary(dict).to_file_xml(dir.join(BUILD_MANIFEST)).unwrap();
         assert!(valid_manifest(&dir.join(BUILD_MANIFEST)));
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

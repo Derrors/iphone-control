@@ -514,10 +514,8 @@ mod tests {
         tokio::task::LocalSet::new().run_until(f).await
     }
 
-    fn temp_devices_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ictl-claimer-{tag}-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_devices_dir(_tag: &str) -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
     }
 
     /// Switching from target A to target B while A's retry task is active aborts A immediately instead of starving B
@@ -525,7 +523,8 @@ mod tests {
     #[tokio::test]
     async fn claimer_target_switch_aborts_previous_task_immediately_without_starving_new_target() {
         local(async {
-            let dir = temp_devices_dir("switch");
+            let _dir = temp_devices_dir("switch");
+            let dir = _dir.path().to_path_buf();
             let claimer = Arc::new(Claimer::default());
             let a_entered = Arc::new(tokio::sync::Notify::new());
             let a_dropped = Arc::new(AtomicBool::new(false));
@@ -572,7 +571,6 @@ mod tests {
             let lease_b = claimer.take_for(B).expect("lease for B must be stored");
             assert!(lease_b.is_for(B));
             drop(lease_b);
-            let _ = std::fs::remove_dir_all(&dir);
         })
         .await;
     }
@@ -583,7 +581,8 @@ mod tests {
     #[tokio::test]
     async fn claimer_stale_completion_after_cancel_drops_lease_and_never_wakes() {
         local(async {
-            let dir = temp_devices_dir("stale");
+            let _dir = temp_devices_dir("stale");
+            let dir = _dir.path().to_path_buf();
             let claimer = Arc::new(Claimer::default());
             let wake = Arc::new(tokio::sync::Notify::new());
             let notified = wake.notified();
@@ -668,7 +667,6 @@ mod tests {
                 "stale ABA lease flock must be dropped immediately"
             );
             claimer.cancel_unless(None);
-            let _ = std::fs::remove_dir_all(&dir);
         })
         .await;
     }
@@ -678,7 +676,8 @@ mod tests {
     #[tokio::test]
     async fn claimer_cleanup_preserves_newer_task_and_cancel_aborts_immediately() {
         local(async {
-            let dir = temp_devices_dir("cleanup-cancel");
+            let _dir = temp_devices_dir("cleanup-cancel");
+            let dir = _dir.path().to_path_buf();
             let claimer = Arc::new(Claimer::default());
             let a_entered = Arc::new(tokio::sync::Notify::new());
             let a_dropped = Arc::new(AtomicBool::new(false));
@@ -782,8 +781,6 @@ mod tests {
                 matches!(try_claim(&dir, A, Holder::instance("probe")), Ok(Claim::Got(_))),
                 "cancel_unless must immediately drop mismatched stored lease"
             );
-
-            let _ = std::fs::remove_dir_all(&dir);
         })
         .await;
     }
@@ -793,7 +790,8 @@ mod tests {
     #[tokio::test]
     async fn claimer_task_panic_clears_slot_via_raii_allowing_restart() {
         local(async {
-            let dir = temp_devices_dir("panic");
+            let _dir = temp_devices_dir("panic");
+            let dir = _dir.path().to_path_buf();
             let claimer = Arc::new(Claimer::default());
             let wake = Arc::new(tokio::sync::Notify::new());
             let panicked = Arc::new(tokio::sync::Notify::new());
@@ -837,7 +835,6 @@ mod tests {
             let lease_a = claimer.take_for(A).expect("case-insensitive take_for must return lease");
             assert!(lease_a.is_for(A));
             drop(lease_a);
-            let _ = std::fs::remove_dir_all(&dir);
         })
         .await;
     }

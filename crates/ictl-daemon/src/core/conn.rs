@@ -230,8 +230,8 @@ mod tests {
     /// - `release_lease` revokes streams, advances both generations, clears `Hold`, and is a no-op when already `None`.
     #[tokio::test]
     async fn connection_take_and_release_lease_stay_in_sync_with_gate() {
-        let dir = std::env::temp_dir().join(format!("ictl-conn-lease-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let _tmp = tempfile::tempdir().unwrap();
+        let dir = _tmp.path().to_path_buf();
         let gate = Arc::new(Gate::default());
         let mut conn = ConnectionState::new(Instant::now());
 
@@ -300,8 +300,6 @@ mod tests {
         assert!(conn.release_lease(&gate).is_none());
         assert_eq!(gate.lease_generation(), 3);
         assert_eq!(gate.generation(), 3);
-
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Verifies coupled device-attachment <-> Gate <-> Tasks transitions:
@@ -311,8 +309,8 @@ mod tests {
     /// - `finish_handoff` advances attachment generation iff `handoff` was `Some`.
     #[tokio::test]
     async fn connection_device_transitions_always_record_boundary_and_advance_gate() {
-        let dir = std::env::temp_dir().join(format!("ictl-conn-device-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let _tmp = tempfile::tempdir().unwrap();
+        let dir = _tmp.path().to_path_buf();
         let gate = Arc::new(Gate::default());
         let tasks = ictl_tasks::Tasks::load(Some(dir.join("tasks")));
         let past = Instant::now() - Duration::from_secs(60);
@@ -386,15 +384,14 @@ mod tests {
         assert_eq!(gate.lease_generation(), 0);
 
         tasks.shutdown();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Verifies `take_lease_for_shutdown` consumes a `ShutdownWitness` from `Gate::close_for_shutdown`
     /// and extracts the lease intact (without advancing/dropping it early) while keeping the gate closed.
     #[test]
     fn take_lease_for_shutdown_consumes_shutdown_witness() {
-        let dir = std::env::temp_dir().join(format!("ictl-conn-shutdown-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let _tmp = tempfile::tempdir().unwrap();
+        let dir = _tmp.path().to_path_buf();
         let gate = Arc::new(Gate::default());
         let mut conn = ConnectionState::new(Instant::now());
         const UDID_C: &str = "00008130-00000000000000CC";
@@ -411,7 +408,5 @@ mod tests {
         assert!(gate.check_open().is_err(), "gate remains irreversibly closed for shutdown");
         assert_eq!(gate.generation(), gen_before);
         drop(extracted);
-
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

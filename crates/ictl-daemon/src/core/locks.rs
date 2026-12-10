@@ -119,8 +119,10 @@ impl<'a> SelectLatchGuard<'a> {
     }
 
     /// Temporarily locks `inner` while keeping `select_latch` held (e.g. `TaskOpen` resolving a non-empty app scope).
-    /// Dropping the returned `MutexGuard<Inner>` releases `inner` while `self` retains `select_latch`.
-    pub(crate) async fn lock_inner_ref(&self) -> MutexGuard<'a, Inner> {
+    ///
+    /// The returned `MutexGuard<'_, Inner>` borrows `&self` rather than `'a`, so the caller cannot drop
+    /// `SelectLatchGuard` while still holding the `inner` guard.
+    pub(crate) async fn lock_inner_ref(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().await
     }
 }
@@ -290,9 +292,9 @@ mod tests {
                     );
                 }
 
-                // 2. Fast-fail precheck (kills M6): while `inner` is held, `lock_select_inner_if` must run `precheck`
-                //    after acquiring `select_latch` and BEFORE waiting on `inner`, returning Err immediately and
-                //    releasing `select_latch`.
+                // 2. Fast-fail precheck (kills M6 and Y1): while `inner` is held, both `lock_select_inner_if` and
+                //    `lock_select_inner_or_gone` must run `precheck` after acquiring `select_latch` and BEFORE waiting
+                //    on `inner`, returning Err immediately and releasing `select_latch`.
                 {
                     let _held_inner = d.inner.lock().await;
                     let res = tokio::time::timeout(
@@ -300,9 +302,25 @@ mod tests {
                         d.lock_select_inner_if(|| Err::<(), _>("fast-fail")),
                     )
                     .await
-                    .expect("precheck must fail fast without waiting on held inner");
+                    .expect("lock_select_inner_if precheck must fail fast without waiting on held inner");
                     assert_eq!(res.err(), Some("fast-fail"));
                     assert!(!d.is_select_latch_held(), "select_latch must be released when precheck fails");
+
+                    let mut gone = None;
+                    let res_gone = tokio::time::timeout(
+                        Duration::from_millis(200),
+                        d.lock_select_inner_or_gone(&mut gone, || Err("active-task".into())),
+                    )
+                    .await
+                    .expect("lock_select_inner_or_gone precheck must fail fast without waiting on held inner");
+                    assert!(
+                        res_gone.err().is_some_and(|e| e.to_string().contains("active-task")),
+                        "lock_select_inner_or_gone must surface precheck error"
+                    );
+                    assert!(
+                        !d.is_select_latch_held(),
+                        "select_latch must be released when lock_select_inner_or_gone precheck fails"
+                    );
                 }
 
                 // 3. `release_inner` releases `inner` while keeping `select_latch` held, and `lock_inner` upgrades back.

@@ -75,7 +75,20 @@ hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio
 http-body = "=1.1.0"
 tokio-util = { version = "=0.7.20", default-features = false }
 bytes = "=1.12.2"
-tokio = { version = "=1.54.1", features = ["full"] }
+# Explicit feature set (the former `"full"` without `"parking_lot"`, which nothing in the workspace uses).
+tokio = { version = "=1.54.1", default-features = false, features = [
+    "fs",
+    "io-std",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
 # rustls-no-provider：不编进 aws-lc-rs（C 代码，编译慢、体积大）；idevice/plume_core 用 ring，入口处显式装 ring 为默认 provider
 reqwest = { version = "=0.13.5", default-features = false, features = ["form", "rustls-no-provider"] }
 rustls = { version = "=0.23.47", default-features = false, features = ["ring"] }

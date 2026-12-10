@@ -30,7 +30,7 @@ pub use lock::{
     CoverSheet, cover_sheet, delete_key, keypad, parse_passcode_value, passcode_field, use_passcode_button,
 };
 pub use parse::{parse, parse_tree};
-pub use query::{MatchMode, Selector, field_values, filter, find, find_matching, find_shown, find_shown_matching};
+pub use query::{MatchMode, Selector, filter, find, find_matching, find_shown, find_shown_matching};
 
 use std::sync::LazyLock;
 

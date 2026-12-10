@@ -1,5 +1,6 @@
 # vendored from Impactor v2.7.2 (b13d995)。本仓库的改动（见 THIRD_PARTY.md）：workspace 继承改成显式版本；
-# reqwest 用 rustls-no-provider；本地 anisette（加载苹果 Android 库，依赖没有许可证的 android-loader）改成可选 feature local-anisette
+# reqwest 用 rustls-no-provider；本地 anisette（加载苹果 Android 库，依赖没有许可证的 android-loader）改成可选 feature local-anisette；
+# 移除未在源码中引用的 macOS 依赖（dlopen2、objc、objc-foundation）
 [package]
 name = "omnisette"
 edition = "2024"
@@ -50,11 +51,6 @@ chrono = { version = "0.4", default-features = false, features = ["std", "serde"
 anyhow = "1.0"
 # iphone-control: polling the state lock without blocking the caller's thread (src/state_file.rs)
 tokio = { version = "1", default-features = false, features = ["time"], optional = true }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-dlopen2 = "0.4"
-objc = "0.2"
-objc-foundation = "0.1"
 
 [dev-dependencies]
 tokio = { version = "1.43", features = ["rt-multi-thread"] }

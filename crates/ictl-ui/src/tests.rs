@@ -426,13 +426,6 @@ fn find_shown_ignores_text_typed_into_fields() {
 }
 
 #[test]
-fn field_values_skip_password_forms() {
-    let field = |kind: &str, v: &str| Element { kind: kind.into(), value: v.into(), ..Default::default() };
-    assert_eq!(field_values(&[field("SearchField", "故宫博")]), Some(vec!["故宫博".to_owned()]));
-    assert_eq!(field_values(&[field("TextField", "me"), field("SecureTextField", "••")]), None);
-}
-
-#[test]
 fn loading_indicator_and_alert_are_reported() {
     let xml = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="430" height="932">
         <XCUIElementTypeActivityIndicator type="XCUIElementTypeActivityIndicator" x="200" y="450" width="30" height="30"/>

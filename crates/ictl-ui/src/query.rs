@@ -280,11 +280,3 @@ pub fn find_shown_matching<'a>(elements: &'a [Element], sel: Selector<'_>) -> Ve
     let t = sel.text.to_lowercase();
     pool.into_iter().filter(|e| shown_contains(e, &t)).collect()
 }
-
-/// 屏幕上输入框里的内容，用来核对输入有没有丢字。有密码框时返回 None（值是圆点，核对不了）
-pub fn field_values(elements: &[Element]) -> Option<Vec<String>> {
-    if elements.iter().any(|e| e.kind == "SecureTextField") {
-        return None;
-    }
-    Some(elements.iter().filter(|e| EDITABLE.contains(&e.kind.as_str())).map(|e| e.value.clone()).collect())
-}

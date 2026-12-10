@@ -405,6 +405,7 @@ impl Device {
     }
 
     /// Creates a handle for `dev` using an explicit usbmuxd socket address (for isolated testing or custom mux sockets).
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn from_endpoint_at(dev: &Endpoint, addr: UsbmuxdAddr) -> Self {
         Self::build_at(dev, None, addr)
     }
@@ -851,6 +852,7 @@ pub struct PendingRestore {
 }
 
 impl PendingRestore {
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn for_test(text: &str) -> Self {
         Self { items: Vec::new(), text: text.to_owned(), change_count: None }

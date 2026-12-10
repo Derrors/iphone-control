@@ -45,3 +45,7 @@ features:
     title: Single Rust binary
     details: Prebuilt for Linux and macOS via signed script, Homebrew or .deb, with guided setup and Agent Skill.
 ---
+
+<p align="center">
+  <a href="https://serverdex.io/server/io-github-derrors-iphone-control?utm_source=badge"><img src="https://serverdex.io/brand/badge.svg" alt="iphone-control — listed on Serverdex" height="20"></a>
+</p>

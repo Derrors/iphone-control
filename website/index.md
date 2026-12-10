@@ -45,3 +45,7 @@ features:
     title: 单 Rust 二进制
     details: 支持 Linux 与 macOS，提供签名脚本、Homebrew 与 .deb，附引导和 Agent Skill。
 ---
+
+<p align="center">
+  <a href="https://serverdex.io/server/io-github-derrors-iphone-control?utm_source=badge"><img src="https://serverdex.io/brand/badge.svg" alt="iphone-control — listed on Serverdex" height="20"></a>
+</p>

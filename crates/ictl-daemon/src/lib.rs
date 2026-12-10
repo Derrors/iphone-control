@@ -1114,6 +1114,72 @@ mod tests {
         assert!(parse_request(b"{").is_err());
     }
 
+    #[test]
+    fn parse_request_decodes_all_ipc_golden_fixtures() {
+        use ictl_l10n::Lang;
+        #[derive(serde::Deserialize)]
+        struct GoldenFile {
+            client_wire: Vec<GoldenCase>,
+            legacy_and_external_wire: Vec<GoldenCase>,
+        }
+        #[derive(serde::Deserialize)]
+        struct GoldenCase {
+            name: String,
+            wire: String,
+        }
+        let golden: GoldenFile =
+            serde_json::from_str(include_str!("../../ictl-protocol/testdata/ipc_envelope_golden.json")).unwrap();
+        assert_eq!(golden.client_wire.len(), 22);
+        assert_eq!(golden.legacy_and_external_wire.len(), 10);
+
+        let mut by_name = std::collections::HashMap::new();
+        for c in golden.client_wire.iter().chain(golden.legacy_and_external_wire.iter()) {
+            let parsed = parse_request(c.wire.as_bytes())
+                .unwrap_or_else(|e| panic!("golden `{}` failed to parse: {e}\nwire={}", c.name, c.wire));
+            by_name.insert(c.name.as_str(), parsed);
+        }
+
+        // Spot-check key invariants across client_wire, legacy, and verbatim `tests/device/tasks.py` fixtures.
+        let (req, cancel, ctx, lang) = &by_name["exchange_on_endpoint_tap_full_zh"];
+        assert_eq!(*req, protocol::Request::Tap { x: 1.0, y: 2.0, count: 1 });
+        assert!(*cancel);
+        assert_eq!(ctx.expect_endpoint.as_deref(), Some("boot:5"));
+        assert_eq!(ctx.expect_udid.as_deref(), Some("00008130-00000000000000AA"));
+        assert_eq!(ctx.expect_view.as_deref(), Some("v:1"));
+        assert_eq!(ctx.task.as_deref(), Some("tok-3"));
+        assert_eq!(ctx.task_step, Some(42));
+        assert!(ctx.watched && !ctx.background && !ctx.low_bandwidth);
+        assert_eq!(*lang, Lang::Zh);
+
+        let (req, cancel, ctx, lang) = &by_name["open_screen_stream_low_bandwidth_en"];
+        assert_eq!(*req, protocol::Request::ScreenStream);
+        assert!(!*cancel && ctx.low_bandwidth && !ctx.watched && !ctx.background);
+        assert_eq!(ctx.expect_udid.as_deref(), Some("00008130-00000000000000AA"));
+        assert_eq!(*lang, Lang::En);
+
+        let (req, cancel, ctx, lang) = &by_name["legacy_status_no_lang"];
+        assert_eq!(*req, protocol::Request::Status);
+        assert!(!*cancel && ctx.expect_udid.is_none() && ctx.task.is_none());
+        assert_eq!(*lang, Lang::Zh);
+
+        let (req, cancel, ctx, lang) = &by_name["tasks_py_task_finish_with_task"];
+        assert_eq!(*req, protocol::Request::TaskFinish { ok: true, summary: "device test".into() });
+        assert!(!*cancel);
+        assert_eq!(ctx.task.as_deref(), Some("tok-py"));
+        assert_eq!(*lang, Lang::Zh);
+
+        let (req, cancel, ctx, lang) = &by_name["tasks_py_task_open"];
+        assert_eq!(
+            *req,
+            protocol::Request::TaskOpen {
+                title: "演示".into(),
+                owner: "device-test".into(),
+                apps: vec!["com.apple.Preferences".into()],
+            }
+        );
+        assert!(!*cancel && ctx.task.is_none() && *lang == Lang::Zh);
+    }
+
     /// End-to-end abnormal restart reporting: detects unexpected exit and watchdog exit across daemon restarts,
     /// writes every incident to `daemon.log`, dispatches a notification once per cooldown, and suppresses storm repeats.
     #[tokio::test]

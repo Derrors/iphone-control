@@ -680,3 +680,245 @@ async fn open_stream_times_out_when_daemon_never_sends_first_line() {
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[derive(Debug, Deserialize)]
+struct GoldenFixtureFile {
+    source_commit: String,
+    client_wire: Vec<GoldenWireCase>,
+    legacy_and_external_wire: Vec<LegacyWireCase>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoldenWireCase {
+    name: String,
+    wire: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyWireCase {
+    name: String,
+    source: String,
+    wire: String,
+}
+
+/// Captures exact raw wire lines emitted over a real Unix socket by every production client encoding path in
+/// `client.rs`. Used to verify byte-for-byte wire compatibility against `testdata/ipc_envelope_golden.json`
+/// (generated directly from untouched `main` `d2e654e`).
+async fn capture_client_wire_cases() -> Vec<GoldenWireCase> {
+    use ictl_l10n::{Lang, scope};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    const FAKE_UDID: &str = "00008130-00000000000000AA";
+    let dir = ictl_fs::short_temp_dir("pg");
+    let sock = dir.join("g.sock");
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let server = tokio::spawn(async move {
+        let reply = format!("{}\n", serde_json::to_string(&Response::text(r#"{"id":"t1","token":"tok"}"#)).unwrap());
+        while let Ok((conn, _)) = listener.accept().await {
+            let mut conn = BufReader::new(conn);
+            let mut line = String::new();
+            conn.read_line(&mut line).await.unwrap();
+            let _ = tx.send(line);
+            let _ = conn.get_mut().write_all(reply.as_bytes()).await;
+        }
+    });
+
+    let mut out = Vec::new();
+    let mut record = |name: &str, rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>| {
+        let wire = rx.try_recv().unwrap_or_else(|e| panic!("missing captured wire line for {name}: {e}"));
+        out.push(GoldenWireCase { name: name.to_owned(), wire });
+    };
+
+    let t = Some(std::time::Duration::from_secs(5));
+
+    // 1–8: `call` across representative `Request` shapes and both languages.
+    let _ = scope(Lang::Zh, call(&sock, &Request::Status, t)).await.unwrap();
+    record("call_status_zh", &mut rx);
+
+    let _ = scope(Lang::En, call(&sock, &Request::Status, t)).await.unwrap();
+    record("call_status_en", &mut rx);
+
+    let _ = scope(Lang::Zh, call(&sock, &Request::Tap { x: 1.0, y: 2.0, count: 1 }, t)).await.unwrap();
+    record("call_tap_default_count_zh", &mut rx);
+
+    let _ =
+        scope(Lang::En, call(&sock, &Request::Swipe { from: (1.0, 2.0), to: (3.0, 4.0), seconds: 0.3, hold: 0.0 }, t))
+            .await
+            .unwrap();
+    record("call_swipe_default_hold_en", &mut rx);
+
+    let _ = scope(Lang::Zh, call(&sock, &Request::Screenshot { region: None, max_age_ms: 0 }, t)).await.unwrap();
+    record("call_screenshot_zero_max_age_zh", &mut rx);
+
+    let _ = scope(
+        Lang::Zh,
+        call(
+            &sock,
+            &Request::TapElement {
+                text: "OK".into(),
+                index: 0,
+                max_age_ms: 0,
+                scroll: None,
+                selector: ElementSelector::default(),
+            },
+            t,
+        ),
+    )
+    .await
+    .unwrap();
+    record("call_tap_element_default_selector_zh", &mut rx);
+
+    let _ = scope(
+        Lang::En,
+        call(
+            &sock,
+            &Request::ScrollCollect(ScrollCollect {
+                down: true,
+                max_scrolls: 5,
+                filter: String::new(),
+                until: "Done".into(),
+                limit: 20,
+                x: Some(120.0),
+            }),
+            t,
+        ),
+    )
+    .await
+    .unwrap();
+    record("call_scroll_collect_en", &mut rx);
+
+    let _ = scope(
+        Lang::Zh,
+        as_task(
+            Some("tok-1".into()),
+            None,
+            call(
+                &sock,
+                &Request::TaskStep {
+                    tool: "iphone_tap".into(),
+                    args: serde_json::json!({"z": 1, "a": 2}),
+                    steer: true,
+                },
+                t,
+            ),
+        ),
+    )
+    .await
+    .unwrap();
+    record("call_task_step_args_zh", &mut rx);
+
+    // 9–15: scoped / flagged / task-stepped / on_endpoint exchanges.
+    let _ = scope(Lang::En, call_expecting(&sock, &Request::Status, t, Some(FAKE_UDID))).await.unwrap();
+    record("call_expecting_udid_en", &mut rx);
+
+    let _ = scope(Lang::Zh, call_background_expecting(&sock, &Request::AlertCheck, t, Some(FAKE_UDID))).await.unwrap();
+    record("call_background_expecting_zh", &mut rx);
+
+    let _ = scope(Lang::Zh, call_watched(&sock, &Request::PressButton { button: "home".into() }, t, Some(FAKE_UDID)))
+        .await
+        .unwrap();
+    record("call_watched_zh", &mut rx);
+
+    let _ =
+        scope(Lang::En, call_in_view(&sock, &Request::Tap { x: 42.5, y: 88.0, count: 1 }, t, FAKE_UDID, "v:430x932:0"))
+            .await
+            .unwrap();
+    record("call_in_view_en", &mut rx);
+
+    let _ = scope(
+        Lang::Zh,
+        as_task(
+            Some("tok-2".into()),
+            Some(7),
+            call_expecting(&sock, &Request::Tap { x: 10.0, y: 20.0, count: 2 }, t, Some(FAKE_UDID)),
+        ),
+    )
+    .await
+    .unwrap();
+    record("exchange_as_task_with_step_zh", &mut rx);
+
+    let _ = scope(
+        Lang::Zh,
+        as_task(
+            Some("tok-3".into()),
+            Some(42),
+            exchange_on_endpoint(
+                &sock,
+                &Request::Tap { x: 1.0, y: 2.0, count: 1 },
+                t,
+                Some(FAKE_UDID),
+                Some("v:1"),
+                Some(WATCHED),
+                Some("boot:5"),
+            ),
+        ),
+    )
+    .await
+    .unwrap();
+    record("exchange_on_endpoint_tap_full_zh", &mut rx);
+
+    let _ = scope(
+        Lang::En,
+        exchange_on_endpoint(
+            &sock,
+            &Request::Swipe { from: (1.0, 2.0), to: (3.0, 4.0), seconds: 0.3, hold: 0.5 },
+            t,
+            Some(FAKE_UDID),
+            None,
+            None,
+            Some("boot:9"),
+        ),
+    )
+    .await
+    .unwrap();
+    record("exchange_on_endpoint_swipe_en", &mut rx);
+
+    // 16–19: `stream_request_line` callers (`ScreenStream`, `MjpegStream`, `WdaForward`).
+    let _ = scope(Lang::Zh, open_screen_stream(&sock, Some(FAKE_UDID), false)).await.unwrap().unwrap();
+    record("open_screen_stream_normal_zh", &mut rx);
+
+    let _ = scope(Lang::En, open_screen_stream(&sock, Some(FAKE_UDID), true)).await.unwrap().unwrap();
+    record("open_screen_stream_low_bandwidth_en", &mut rx);
+
+    let _ = scope(Lang::Zh, open_mjpeg_stream(&sock, Some(FAKE_UDID))).await.unwrap().unwrap();
+    record("open_mjpeg_stream_zh", &mut rx);
+
+    let _ = scope(Lang::Zh, open_wda_forward(&sock, FAKE_UDID)).await.unwrap().unwrap();
+    record("open_wda_forward_zh", &mut rx);
+
+    // 20–22: `open_stream_with_timeout` callers (`TaskOpen`, `TaskEvents`).
+    let apps = vec!["com.apple.Preferences".to_owned()];
+    let _ = scope(Lang::Zh, open_task(&sock, "看设置", "claude", &apps)).await.unwrap();
+    record("open_task_plain_zh", &mut rx);
+
+    let _ = scope(Lang::En, as_task(Some("tok-parent".into()), Some(9), open_task(&sock, "sub", "codex", &[])))
+        .await
+        .unwrap();
+    record("open_task_with_task_ctx_en", &mut rx);
+
+    let _ = scope(Lang::Zh, task_events(&sock, "t-99")).await.unwrap();
+    record("task_events_zh", &mut rx);
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+    out
+}
+
+#[tokio::test]
+async fn client_wire_matches_golden_fixtures_byte_for_byte() {
+    let actual = capture_client_wire_cases().await;
+    let expected: GoldenFixtureFile =
+        serde_json::from_str(include_str!("../testdata/ipc_envelope_golden.json")).unwrap();
+    assert_eq!(expected.source_commit, "d2e654e");
+    assert_eq!(actual.len(), expected.client_wire.len(), "golden client_wire case count changed");
+    for (got, want) in actual.iter().zip(expected.client_wire.iter()) {
+        assert_eq!(got.name, want.name);
+        assert_eq!(got.wire, want.wire, "wire byte mismatch for golden case `{}`", want.name);
+    }
+    assert_eq!(expected.legacy_and_external_wire.len(), 10);
+    for case in &expected.legacy_and_external_wire {
+        assert!(!case.name.is_empty() && !case.source.is_empty() && case.wire.ends_with('\n'));
+    }
+}

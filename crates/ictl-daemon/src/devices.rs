@@ -234,7 +234,7 @@ impl Daemon {
                     dir: self.cfg.devices_dir(),
                     me: self.cfg.instance_name().to_owned(),
                 };
-                tokio::task::spawn_local(aside.read(d.clone()));
+                self.bg.spawn_local_abort(aside.read(d.clone()));
             }
         }
         // the ones read here, at once rather than one after another
@@ -243,10 +243,15 @@ impl Daemon {
             reads.spawn_local(async move { (d.udid.clone(), Device::from_endpoint(&d).info().await.ok()) });
         }
         while let Some(done) = reads.join_next().await {
-            if let Ok((udid, Some(info))) = done
-                && let Some(cached) = g.conn.infos.get_mut(&udid)
-            {
-                cached.take(info);
+            match done {
+                Ok((udid, Some(info))) => {
+                    if let Some(cached) = g.conn.infos.get_mut(&udid) {
+                        cached.take(info);
+                    }
+                }
+                Ok((_, None)) => {}
+                Err(e) if e.is_panic() => tracing::warn!("device metadata probe panicked: {e}"),
+                Err(_) => {}
             }
         }
         g.conn.connected = devices;

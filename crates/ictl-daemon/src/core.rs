@@ -590,6 +590,8 @@ pub struct Daemon {
     pub(crate) discovery: std::sync::Mutex<Option<ictl_device::discovery::Discovery>>,
     /// Multi-instance registry scanner separating fresh disk reads (`fresh_scan`) from stat-cached hot reads (`cached_scan`).
     pub(crate) registry: crate::registry::Registry,
+    /// Unified shutdown cancellation token and managed background task groups ([`crate::bg::BackgroundTasks`]).
+    pub(crate) bg: crate::bg::BackgroundTasks,
     /// Unit-test stand-in for host lockdown pairing records (see `switch::has_pairing_record`)
     #[cfg(test)]
     pub(crate) test_paired_udids: std::sync::Mutex<Vec<String>>,
@@ -1002,6 +1004,7 @@ impl Daemon {
             selection_generation: std::sync::atomic::AtomicU64::new(0),
             discovery: std::sync::Mutex::new(None),
             registry: crate::registry::Registry::default(),
+            bg: crate::bg::BackgroundTasks::default(),
             #[cfg(test)]
             test_paired_udids: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -1085,7 +1088,8 @@ impl Daemon {
         self.log.log(&ictl_l10n::log_trf!("通知：{title}", "Notification: {title}"));
         let cfg = self.cfg.notify.clone();
         if cfg.any() {
-            tokio::spawn(async move {
+            // Bounded-drain group: notifications emitted before or during shutdown get up to `NOTIFY_DRAIN` (2 s).
+            self.bg.spawn_drain(async move {
                 notify::send(&cfg, &title, &body).await;
             });
         }
@@ -1438,24 +1442,38 @@ impl Daemon {
     }
 
     pub async fn shutdown(&self) {
-        // what was let in on the device ends first, within the exit's budget (systemd allows 30 s): new work is
-        // refused, the streams end, the rest is waited for. Long work (a re-signing) isn't: the process ends, and the
-        // kernel lets go of the lease with it, after the work's own threads
+        // ① Refuse new device work irreversibly and cancel abort-group background tasks (drain-group notifications
+        //    stay open until ⑥).
         self.gate.close_for_shutdown();
+        self.bg.cancel();
+        // ② End active screen/MJPEG streams immediately.
         self.gate.revoke_streams();
+        // ③ Abort background controllers and abort-group tasks; intentionally detached `spawn_blocking` threads
+        //    (e.g. in-flight re-signing) continue running and keep their moved `Pass` / `ResignGuard` / maintenance lock.
+        self.claimer.cancel_unless(None);
+        self.rotation.stop();
+        self.bg.shutdown_abort().await;
+        // ④ Wait for admitted short operations within the exit budget (systemd/launchd allow 30 s). Long work
+        //    (re-signing) is not waited for: the process exits and the kernel releases the lease with it.
         if let Err(left) = self.gate.drain(crate::switch::EXIT_DRAIN).await {
             tracing::warn!("exiting with {left} operations on the device still under way");
         }
-        let mut g = self.inner.lock().await;
-        self.log.log(ictl_l10n::log_tr!("收到停止信号,退出", "Received stop signal, exiting"));
-        // 停 HID 媒体流、runner（经系统的 usbmuxd）
-        self.drop_session(&mut g).await;
-        // Flush and close queued task/event logs within their bounded shutdown budgets before exiting.
+        // ⑤ Tear down active device log capture and session (HID media, runner, tunnel) under `inner`.
+        let lease = {
+            let mut g = self.inner.lock().await;
+            self.log.log(ictl_l10n::log_tr!("收到停止信号,退出", "Received stop signal, exiting"));
+            g.dev.log_capture = None;
+            self.drop_session(&mut g).await;
+            g.conn.lease.take()
+        };
+        // ⑥ Give in-flight and shutdown-time notifications a bounded window to flush before aborting.
+        self.bg.shutdown_drain(crate::bg::NOTIFY_DRAIN).await;
+        // ⑦ Flush and close queued task/event logs within their bounded shutdown budgets before exiting.
         self.tasks.shutdown();
         self.log.shutdown();
-        // the lease stays held until the process ends, and the kernel lets go of it: a re-signing's thread may still be
-        // installing on the device after this returns (docs/dev/multi-instance-plan.md 10.5)
-        if let Some(l) = g.conn.lease.take() {
+        // The lease stays held until the process ends, and the kernel lets go of it: a re-signing's thread may still be
+        // installing on the device after this returns (docs/dev/multi-instance-plan.md 10.5).
+        if let Some(l) = lease {
             std::mem::forget(l);
         }
     }

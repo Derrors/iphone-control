@@ -25,6 +25,7 @@ ictl-protocol.workspace = true
 ictl-tasks.workspace = true
 ictl-video.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

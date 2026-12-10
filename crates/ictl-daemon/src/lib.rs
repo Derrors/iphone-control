@@ -8,6 +8,7 @@
 
 mod admission;
 mod adopt;
+mod bg;
 mod claim;
 pub mod config;
 pub mod core;
@@ -46,6 +47,7 @@ use std::time::Instant;
 use anyhow::bail;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
 
 pub use config::Config;
 pub use core::{Daemon, Snapshot};
@@ -224,7 +226,7 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
 
     let mut tick = tokio::time::interval(core::TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let shutdown = daemon.bg.token();
     // 每个连接一个任务；请求在任务里等设备锁，主循环本身从不阻塞，停止信号随时能处理
     let mut conns = JoinSet::new();
     // the round running, and whether it was asked for (`Daemon::wake`)
@@ -249,6 +251,11 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
             // the round that runs ended: an asked-for one that couldn't take the device is asked for again
             r = async { (&mut ticking.as_mut().expect("guarded").0).await }, if ticking.is_some() => {
                 let asked = ticking.take().is_some_and(|(_, asked)| asked);
+                if let Err(ref e) = r
+                    && e.is_panic()
+                {
+                    tracing::warn!("supervision tick panicked: {e}");
+                }
                 match r.unwrap_or(true) {
                     // a round that ran did what the one waiting to be retried would have
                     true => {
@@ -278,11 +285,13 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
                 retry = None;
                 woken = true;
             }
-            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+            Some(res) = conns.join_next(), if !conns.is_empty() => {
+                bg::log_join_error("control connection", res);
+            }
             // at most MAX_CONNECTIONS clients at once: more wait in the socket's queue
             r = listener.accept(), if conns.len() < MAX_CONNECTIONS => match r {
                 Ok((stream, _)) => {
-                    conns.spawn_local(serve_conn(daemon.clone(), stream, shutdown_rx.clone()));
+                    conns.spawn_local(serve_conn(daemon.clone(), stream, shutdown.clone()));
                 }
                 Err(e) => {
                     tracing::warn!("{}", ictl_l10n::log_trf!("控制接口 accept 失败：{e}", "Accepting on the control socket failed: {e}"));
@@ -297,7 +306,7 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
     let _ = std::fs::write(protocol::stopping_marker(&daemon.cfg.socket), b"");
     drop(listener);
     let _ = std::fs::remove_file(&daemon.cfg.socket);
-    // 先取消事件监听、周期检查和巡检，再关闭准入/撤销流并给正在执行中的控制连接留一个短暂排空窗口，
+    // 先取消事件监听、周期检查和巡检，再关闭准入/取消后台任务/撤销流并给正在执行中的控制连接留一个短暂排空窗口，
     // 让已经收到请求的短连接尽量把 JSON 响应写完，再兜底中止剩余连接并停 HID 媒体流、runner、usbmuxd。
     // 自动解锁被打断时停用标记会留着（ictl-unlock），不会因此输错第二次
     watcher.abort();
@@ -310,11 +319,18 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
         let _ = t.await;
     }
     daemon.gate.close_for_shutdown();
+    daemon.bg.cancel();
     daemon.gate.revoke_streams();
-    let _ = shutdown_tx.send(true);
-    let _ = tokio::time::timeout(SHUTDOWN_CONN_DRAIN, async { while conns.join_next().await.is_some() {} }).await;
+    let _ = tokio::time::timeout(SHUTDOWN_CONN_DRAIN, async {
+        while let Some(res) = conns.join_next().await {
+            bg::log_join_error("control connection", res);
+        }
+    })
+    .await;
     conns.abort_all();
-    while conns.join_next().await.is_some() {}
+    while let Some(res) = conns.join_next().await {
+        bg::log_join_error("control connection", res);
+    }
     daemon.shutdown().await;
     run_state.mark_clean_shutdown();
     Ok(())
@@ -347,14 +363,14 @@ async fn report_abnormal_restart(daemon: &Daemon, incident: watchdog::AbnormalRe
     }
 }
 
-async fn serve_conn(daemon: Arc<Daemon>, stream: tokio::net::UnixStream, shutdown: tokio::sync::watch::Receiver<bool>) {
+async fn serve_conn(daemon: Arc<Daemon>, stream: tokio::net::UnixStream, shutdown: CancellationToken) {
     serve_conn_with_timeouts(daemon, stream, shutdown, CONN_IDLE_TIMEOUT, CONN_WRITE_TIMEOUT).await;
 }
 
 async fn serve_conn_with_timeouts(
     daemon: Arc<Daemon>,
     stream: tokio::net::UnixStream,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: CancellationToken,
     idle_timeout: std::time::Duration,
     write_timeout: std::time::Duration,
 ) {
@@ -368,7 +384,7 @@ async fn serve_conn_with_timeouts(
             let mut limited = (&mut reader).take(MAX_REQUEST_LINE + 1);
             tokio::select! {
                 biased;
-                _ = shutdown.wait_for(|&s| s) => break,
+                () = shutdown.cancelled() => break,
                 r = tokio::time::timeout(idle_timeout, limited.read_until(b'\n', &mut line)) => match r {
                     Ok(r) => r,
                     Err(_) => break,
@@ -547,16 +563,16 @@ async fn send_task_line<T: serde::Serialize>(
     w: &mut tokio::net::unix::OwnedWriteHalf,
     v: &T,
     timeout: std::time::Duration,
-    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    shutdown: &CancellationToken,
 ) -> StreamSend {
-    if *shutdown.borrow() {
+    if shutdown.is_cancelled() {
         return StreamSend::Shutdown;
     }
     let mut line = serde_json::to_string(v).unwrap_or_default();
     line.push('\n');
     tokio::select! {
         biased;
-        _ = shutdown.wait_for(|&s| s) => StreamSend::Shutdown,
+        () = shutdown.cancelled() => StreamSend::Shutdown,
         r = tokio::time::timeout(timeout, w.write_all(line.as_bytes())) => match r {
             Ok(Ok(())) => StreamSend::Sent,
             Ok(Err(_)) | Err(_) => StreamSend::Disconnected,
@@ -572,7 +588,7 @@ async fn task_stream(
     w: tokio::net::unix::OwnedWriteHalf,
     req: protocol::Request,
     peer: Option<u32>,
-    shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: CancellationToken,
 ) {
     task_stream_with_timeout(daemon, reader, w, req, peer, shutdown, TASK_STREAM_WRITE_TIMEOUT).await;
 }
@@ -583,7 +599,7 @@ async fn task_stream_with_timeout(
     mut w: tokio::net::unix::OwnedWriteHalf,
     req: protocol::Request,
     peer: Option<u32>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: CancellationToken,
     write_timeout: std::time::Duration,
 ) {
     // a task is opened with the selection latch held, from the check to the registration: a switch can't come in
@@ -639,7 +655,7 @@ async fn task_stream_with_timeout(
     let (task, opened) = match found {
         Ok(f) => f,
         Err(m) => {
-            let _ = send_task_line(&mut w, &protocol::Response::error(m), write_timeout, &mut shutdown).await;
+            let _ = send_task_line(&mut w, &protocol::Response::error(m), write_timeout, &shutdown).await;
             return;
         }
     };
@@ -649,14 +665,14 @@ async fn task_stream_with_timeout(
         None => "streaming".into(),
     };
     let sub = task.subscribe().await;
-    let mut ok = match send_task_line(&mut w, &protocol::Response::text(first), write_timeout, &mut shutdown).await {
+    let mut ok = match send_task_line(&mut w, &protocol::Response::text(first), write_timeout, &shutdown).await {
         StreamSend::Sent => true,
         StreamSend::Disconnected => false,
         StreamSend::Shutdown => return,
     };
     if ok {
         for (_, e) in &sub.events {
-            match send_task_line(&mut w, e, write_timeout, &mut shutdown).await {
+            match send_task_line(&mut w, e, write_timeout, &shutdown).await {
                 StreamSend::Sent => {}
                 StreamSend::Disconnected => {
                     ok = false;
@@ -670,14 +686,13 @@ async fn task_stream_with_timeout(
     // `rx` and lets a lagged reader catch up by sequence number even after the task log hit its cap.
     let mut last_seq = sub.snap_seq;
     let mut rx = sub.rx;
-    let mut send_shutdown = shutdown.clone();
     if ok && !sub.ended {
         loop {
             tokio::select! {
                 biased;
                 // Daemon is stopping: exit cleanly without marking the task abandoned, so restart recovery records
                 // it as `interrupted` by daemon restart rather than opener disconnect.
-                _ = shutdown.wait_for(|&s| s) => return,
+                () = shutdown.cancelled() => return,
                 e = rx.recv() => match e {
                     Ok((seq, e)) => {
                         if seq <= last_seq {
@@ -685,7 +700,7 @@ async fn task_stream_with_timeout(
                         }
                         last_seq = seq;
                         let done = e.event == "done";
-                        match send_task_line(&mut w, &e, write_timeout, &mut send_shutdown).await {
+                        match send_task_line(&mut w, &e, write_timeout, &shutdown).await {
                             StreamSend::Sent => {}
                             StreamSend::Disconnected => break,
                             StreamSend::Shutdown => return,
@@ -703,7 +718,7 @@ async fn task_stream_with_timeout(
                                 continue;
                             }
                             last_seq = *seq;
-                            match send_task_line(&mut w, e, write_timeout, &mut send_shutdown).await {
+                            match send_task_line(&mut w, e, write_timeout, &shutdown).await {
                                 StreamSend::Sent => {}
                                 StreamSend::Disconnected => {
                                     ok = false;
@@ -728,7 +743,7 @@ async fn task_stream_with_timeout(
         }
     }
     // the opener went away before the task ended (never abandon if the daemon itself is shutting down)
-    if lease && task.is_active() && !*shutdown.borrow() {
+    if lease && task.is_active() && !shutdown.is_cancelled() {
         task.abandon();
         daemon.log.log(&ictl_l10n::log_trf!(
             "任务 {} 的发起方断开，任务中断",
@@ -778,9 +793,9 @@ mod tests {
                 let listener = tokio::net::UnixListener::bind(&socket).unwrap();
                 let daemon = d.clone();
                 tokio::task::spawn_local(async move {
-                    let (_tx, rx) = tokio::sync::watch::channel(false);
+                    let shutdown = daemon.bg.token();
                     while let Ok((s, _)) = listener.accept().await {
-                        tokio::task::spawn_local(serve_conn(daemon.clone(), s, rx.clone()));
+                        tokio::task::spawn_local(serve_conn(daemon.clone(), s, shutdown.clone()));
                     }
                 });
                 let req = protocol::Request::PinCurrent {
@@ -813,9 +828,9 @@ mod tests {
                 let listener = tokio::net::UnixListener::bind(&socket).unwrap();
                 let daemon = d.clone();
                 tokio::task::spawn_local(async move {
-                    let (_tx, rx) = tokio::sync::watch::channel(false);
+                    let shutdown = daemon.bg.token();
                     while let Ok((s, _)) = listener.accept().await {
-                        tokio::task::spawn_local(serve_conn(daemon.clone(), s, rx.clone()));
+                        tokio::task::spawn_local(serve_conn(daemon.clone(), s, shutdown.clone()));
                     }
                 });
                 std::fs::write(d.cfg.update_intent(), b"9.9.9").unwrap();
@@ -843,9 +858,9 @@ mod tests {
                 let listener = tokio::net::UnixListener::bind(&socket).unwrap();
                 let daemon = d.clone();
                 tokio::task::spawn_local(async move {
-                    let (_tx, rx) = tokio::sync::watch::channel(false);
+                    let shutdown = daemon.bg.token();
                     while let Ok((s, _)) = listener.accept().await {
-                        tokio::task::spawn_local(serve_conn(daemon.clone(), s, rx.clone()));
+                        tokio::task::spawn_local(serve_conn(daemon.clone(), s, shutdown.clone()));
                     }
                 });
                 let (opened, mut events) = protocol::open_task(&socket, "看看设置", "test", &[]).await.unwrap();
@@ -914,8 +929,9 @@ mod tests {
                 let (r, w) = ours.into_split();
                 let (daemon, id) = (d.clone(), t.id().to_owned());
                 let follow = tokio::task::spawn_local(async move {
-                    let (_tx, rx) = tokio::sync::watch::channel(false);
-                    task_stream(&daemon, BufReader::new(r), w, protocol::Request::TaskEvents { id }, None, rx).await
+                    let shutdown = daemon.bg.token();
+                    task_stream(&daemon, BufReader::new(r), w, protocol::Request::TaskEvents { id }, None, shutdown)
+                        .await
                 });
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 // more than the channel holds, while nobody reads the socket
@@ -958,8 +974,9 @@ mod tests {
                 let (r, w) = ours.into_split();
                 let (daemon, id) = (d.clone(), t.id().to_owned());
                 let follow = tokio::task::spawn_local(async move {
-                    let (_tx, rx) = tokio::sync::watch::channel(false);
-                    task_stream(&daemon, BufReader::new(r), w, protocol::Request::TaskEvents { id }, None, rx).await
+                    let shutdown = daemon.bg.token();
+                    task_stream(&daemon, BufReader::new(r), w, protocol::Request::TaskEvents { id }, None, shutdown)
+                        .await
                 });
                 let mut lines = tokio::io::BufReader::new(theirs).lines();
                 // Read the initial answer + `task` event + enough live events to move `last_seq` well past the cap.
@@ -1191,7 +1208,7 @@ mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let (d, dir) = core::tests::test_daemon("conn-timeouts");
-                let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+                let shutdown = d.bg.token();
 
                 // 1. An idle peer that never sends a request is closed once idle_timeout expires.
                 let (server, _idle_peer) = tokio::net::UnixStream::pair().unwrap();
@@ -1200,7 +1217,7 @@ mod tests {
                     serve_conn_with_timeouts(
                         d.clone(),
                         server,
-                        shutdown_rx.clone(),
+                        shutdown.clone(),
                         Duration::from_millis(40),
                         Duration::from_secs(1),
                     ),
@@ -1214,7 +1231,7 @@ mod tests {
                 let serve_task = tokio::task::spawn_local(serve_conn_with_timeouts(
                     d2,
                     server,
-                    shutdown_rx,
+                    shutdown,
                     Duration::from_secs(2),
                     Duration::from_millis(40),
                 ));
@@ -1272,22 +1289,14 @@ mod tests {
                     );
                 }
                 let (r, w) = server.into_split();
-                let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+                let shutdown = d.bg.token();
 
                 let d2 = d.clone();
                 let stream_task = tokio::task::spawn_local(async move {
                     let req =
                         protocol::Request::TaskOpen { title: "blocked".into(), owner: "test".into(), apps: vec![] };
-                    task_stream_with_timeout(
-                        &d2,
-                        BufReader::new(r),
-                        w,
-                        req,
-                        None,
-                        shutdown_rx,
-                        Duration::from_secs(10),
-                    )
-                    .await;
+                    task_stream_with_timeout(&d2, BufReader::new(r), w, req, None, shutdown, Duration::from_secs(10))
+                        .await;
                 });
 
                 // Wait until the task is opened, then flood emitted step events until `w.write_all` blocks.
@@ -1319,7 +1328,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 assert!(!stream_task.is_finished(), "writer should be blocked on unread peer buffer");
 
-                let _ = shutdown_tx.send(true);
+                d.bg.cancel();
                 tokio::time::timeout(Duration::from_millis(500), stream_task)
                     .await
                     .expect("blocked task_stream must exit promptly on shutdown")
@@ -1372,22 +1381,14 @@ mod tests {
                     );
                 }
                 let (r, w) = server.into_split();
-                let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+                let shutdown = d.bg.token();
 
                 let d2 = d.clone();
                 let stream_task = tokio::task::spawn_local(async move {
                     let req =
                         protocol::Request::TaskOpen { title: "stalled".into(), owner: "test".into(), apps: vec![] };
-                    task_stream_with_timeout(
-                        &d2,
-                        BufReader::new(r),
-                        w,
-                        req,
-                        None,
-                        shutdown_rx,
-                        Duration::from_millis(60),
-                    )
-                    .await;
+                    task_stream_with_timeout(&d2, BufReader::new(r), w, req, None, shutdown, Duration::from_millis(60))
+                        .await;
                 });
 
                 let open_deadline = Instant::now() + Duration::from_secs(2);

@@ -50,6 +50,14 @@ impl Drop for Capture {
     }
 }
 
+#[cfg(test)]
+impl Capture {
+    pub(crate) fn for_test(udid: impl Into<String>, task: JoinHandle<()>) -> Self {
+        let now = Instant::now();
+        Self { udid: udid.into(), started: now, buf: Arc::new(Mutex::new(Buffer::default())), last_query: now, task }
+    }
+}
+
 impl Daemon {
     pub(crate) async fn app_logs(
         &self,

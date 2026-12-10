@@ -129,6 +129,8 @@ async fn relay(
     until: impl Future<Output = ()>,
 ) {
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    // Cancellation invariant: if the outer `relay` future is cancelled (e.g. `conns.abort_all()` during shutdown),
+    // dropping `stop_tx` resolves `stop_rx` in the worker's `biased; select!` so the worker exits immediately.
     let mut worker = tokio::spawn(async move {
         let (from_phone, _to_phone) = tokio::io::split(phone);
         let mut buffered = BufReader::with_capacity(RELAY_BUF_BYTES, from_phone);

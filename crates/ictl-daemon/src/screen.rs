@@ -177,8 +177,9 @@ impl RotationWatcher {
         false
     }
 
-    #[cfg(test)]
-    fn stop(&self) {
+    /// Explicitly stops the active sampler task (if any) and advances `generation` so the aborted task's
+    /// `RunningGuard::drop` cannot clear a future generation.
+    pub(crate) fn stop(&self) {
         let task = {
             let mut st = self.lock();
             st.generation += 1;
@@ -191,7 +192,7 @@ impl RotationWatcher {
     }
 
     #[cfg(test)]
-    fn is_running(&self) -> bool {
+    pub(crate) fn is_running(&self) -> bool {
         self.lock().running
     }
 }
@@ -209,10 +210,10 @@ struct Viewer(Arc<Daemon>, bool);
 impl Drop for Viewer {
     fn drop(&mut self) {
         let (d, low) = (self.0.clone(), self.1);
-        // on the daemon's LocalSet like the connection it ends (`screen_stream`, the only place a Viewer is made): a task
-        // of the runtime's own outlived the LocalSet when the daemon stopped, and could close the HID session again
-        // after `Daemon::shutdown`
-        tokio::task::spawn_local(async move {
+        // Managed under `bg` on the daemon's `LocalSet`: once shutdown cancels `bg`, new `Viewer::drop` tasks are
+        // skipped cleanly (step ⑤ `drop_session` tears down HID directly), and any in-flight ones are aborted at
+        // step ③ rather than outliving the `LocalSet`.
+        self.0.bg.spawn_local_abort(async move {
             let mut g = d.inner.lock().await;
             g.session.screen_viewers = g.session.screen_viewers.saturating_sub(1);
             if low {
@@ -238,6 +239,11 @@ impl Drop for Viewer {
             g.session.hid.used = Some(Instant::now());
         });
     }
+}
+
+#[cfg(test)]
+pub(crate) fn drop_test_viewer(daemon: Arc<Daemon>, low_bandwidth: bool) {
+    drop(Viewer(daemon, low_bandwidth));
 }
 
 /// Returns once the page's side of the connection closes. What it sends meanwhile (keyframe requests) is dropped: a

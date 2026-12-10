@@ -204,7 +204,8 @@ impl Daemon {
         latch.lock_inner_or_gone(gone).await
     }
 
-    #[cfg(test)]
+    /// Acquires `select_latch` first and `inner` second in strict lock order (e.g. re-acquiring both locks after
+    /// releasing them during [`crate::core::Daemon::drain_for_handoff`]).
     pub(crate) async fn lock_select_inner(&self) -> SelectInnerGuard<'_> {
         self.lock_select_latch().await.lock_inner().await
     }
@@ -374,6 +375,33 @@ mod tests {
                     tx.send(()).unwrap();
                     assert!(tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap().is_err());
                     assert!(!d.is_select_latch_held(), "cancelling while waiting on inner must release select_latch");
+                }
+
+                // 5. `lock_select_inner` acquires `select_latch` BEFORE `inner` (kills E5): while `select_latch` is
+                //    held and `inner` is free, a parked `lock_select_inner()` must never grab `inner`.
+                {
+                    let held_latch = d.lock_select_latch().await;
+                    let d2 = d.clone();
+                    let entered = Arc::new(tokio::sync::Notify::new());
+                    let entered2 = entered.clone();
+                    let task = tokio::task::spawn_local(async move {
+                        entered2.notify_one();
+                        let _g = d2.lock_select_inner().await;
+                    });
+                    entered.notified().await;
+                    for _ in 0..4 {
+                        tokio::task::yield_now().await;
+                    }
+                    assert!(!task.is_finished(), "lock_select_inner must park while select_latch is held");
+                    assert!(
+                        d.inner.try_lock().is_ok(),
+                        "lock_select_inner parked on select_latch must never hold inner (kills E5)"
+                    );
+                    drop(held_latch);
+                    tokio::time::timeout(Duration::from_secs(1), task)
+                        .await
+                        .expect("lock_select_inner finishes once latch drops")
+                        .unwrap();
                 }
 
                 cleanup_test_daemon(&d, dir);

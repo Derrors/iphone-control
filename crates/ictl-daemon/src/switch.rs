@@ -474,8 +474,17 @@ impl Daemon {
         }
     }
 
-    /// A preferred endpoint appeared for the same wireless phone. Release Inner while draining:
-    /// admitted operations need it to publish their results, and revocation must remain immediate.
+    /// A preferred endpoint appeared for the same wireless phone. Release both `inner` and `select_latch` while
+    /// draining (`B1-7(2)`): admitted operations need `inner` to publish their results, and `SelectDevice` /
+    /// `TaskOpen` must not be stalled on `select_latch` for up to 15 s (the [`crate::admission::Handoff`] closer in
+    /// `Gate` rejects `TaskOpen` immediately with `switching()`, while `SelectDevice` stacks its own `SwitchGuard`
+    /// closer and supersedes us by advancing the attachment generation).
+    ///
+    /// Re-entrancy invariant: dropping `select_latch` cannot re-enter `drain_for_handoff` because production only
+    /// spawns `Daemon::tick()` from `serve()`'s single `ticking: Option<(JoinHandle<bool>, bool)>` slot in `lib.rs`
+    /// (guarded by `if ticking.is_none()`), and `tick_connected_locked()` is private to `supervise.rs` and called
+    /// only by `tick()` (plus `#[cfg(test)] tick_connected()`). As defense in depth, `Gate::try_pause_for_handoff`
+    /// also refuses a second handoff whenever `!closers.is_empty()`.
     pub(crate) async fn drain_for_handoff<'a>(
         &'a self,
         guard: SelectInnerGuard<'a>,
@@ -484,12 +493,36 @@ impl Daemon {
         self.drain_for_handoff_with_timeout(guard, target, DRAIN).await
     }
 
-    async fn drain_for_handoff_with_timeout<'a>(
+    pub(crate) async fn drain_for_handoff_with_timeout<'a>(
         &'a self,
         guard: SelectInnerGuard<'a>,
         target: &ictl_device::Endpoint,
         drain_timeout: Duration,
     ) -> Option<(SelectInnerGuard<'a>, crate::admission::Handoff<'a>)> {
+        self.drain_for_handoff_with(guard, target, drain_timeout, || async {
+            #[cfg(not(test))]
+            {
+                Some(self.list_endpoints().await)
+            }
+            #[cfg(test)]
+            {
+                None
+            }
+        })
+        .await
+    }
+
+    async fn drain_for_handoff_with<'a, F, Fut>(
+        &'a self,
+        guard: SelectInnerGuard<'a>,
+        target: &ictl_device::Endpoint,
+        drain_timeout: Duration,
+        refresh: F,
+    ) -> Option<(SelectInnerGuard<'a>, crate::admission::Handoff<'a>)>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Option<ictl_device::Result<Vec<ictl_device::Endpoint>>>>,
+    {
         // USB is visible but Wi-Fi is still serving. Deferred rounds publish here, including their watchdog beat.
         self.publish(&guard);
         if let Some((until, _)) = guard.conn.handoff_backoff
@@ -497,19 +530,37 @@ impl Daemon {
         {
             return None;
         }
-        let generation = self.gate.generation();
+        // Long work (Install/Resign) or an active closer returns `None` immediately without closing the gate or
+        // revoking streams, and wakes us when it finishes, so it does not trigger timeout backoff.
         let paused = self.gate.try_pause_for_handoff(&self.wake)?;
-        // Long work (Install/Resign) returns `None` immediately without closing the gate or revoking streams,
-        // and wakes us when it finishes, so it does not trigger timeout backoff.
-        let latch = guard.release_inner();
-        let drained = self.gate.drain(drain_timeout).await;
-        let mut g = latch.lock_inner().await;
-        if self.maybe_block_identity(&mut g).await || self.gate.generation() != generation {
-            // wifi off or identity failure retired the old endpoint while its work drained.
+        // Snapshot `generation` after `try_pause_for_handoff` succeeds and before dropping `guard`:
+        // `try_pause_for_handoff` calls `revoke_streams()` (which only bumps `revoked`, never `generation`), and
+        // `guard` still holds `select_latch -> inner` so no attachment or lease transition can race here.
+        let generation = self.gate.generation();
+        // Release `inner` first, then `select_latch` (guaranteed by `SelectInnerGuard` field drop order) so
+        // `SelectDevice` / `TaskOpen` are never blocked on `select_latch` for up to 15 s.
+        drop(guard);
+        let outcome = self.gate.drain_while_generation(drain_timeout, generation).await;
+        if matches!(outcome, crate::admission::DrainOutcome::Superseded) || self.bg.token().is_cancelled() {
+            // Shutdown, `SelectDevice`, `block_wifi`, or `wifi off` already retired or replaced the old attachment
+            // while draining. Return immediately (dropping `paused`) without blocking on `select_latch`/`inner`.
             self.wake.notify_one();
             return None;
         }
-        if let Err(left) = drained {
+        // Re-acquire strictly in `select_latch -> inner` order before inspecting or mutating daemon state.
+        let mut g = self.lock_select_inner().await;
+        if self.bg.token().is_cancelled() || self.gate.generation() != generation {
+            // Shutdown, `SelectDevice`, `block_wifi`, or `wifi off` retired or replaced the old attachment between
+            // `drain_while_generation` returning and `lock_select_inner` completing. Check this BEFORE
+            // `maybe_block_identity` so a stale handoff never inspects a new device.
+            self.wake.notify_one();
+            return None;
+        }
+        if self.maybe_block_identity(&mut g).await {
+            self.wake.notify_one();
+            return None;
+        }
+        if let crate::admission::DrainOutcome::TimedOut(left) = outcome {
             let timeouts = g.conn.handoff_backoff.map_or(0, |(_, n)| n).saturating_add(1);
             let delay = handoff_backoff_delay(timeouts);
             g.conn.handoff_backoff = Some((Instant::now() + delay, timeouts));
@@ -519,9 +570,27 @@ impl Daemon {
             );
             return None;
         }
-        // Physical detach/replug can occur while the round waits without Inner.
-        #[cfg(not(test))]
-        self.note_connected(&mut g, self.list_endpoints().await.ok()?).await;
+        // Physical detach/replug can occur while the round waits without `select_latch`/`inner`.
+        // On a transient `list_endpoints()` error, back off exponentially (10s..60s) and stay on Wi-Fi instead of
+        // silently returning `None` and revoking streams back-to-back on every round. Leave `list_errors` untouched
+        // so it remains dedicated to full supervision ticks' `LIST_ERRORS_OFFLINE` accounting.
+        match refresh().await {
+            Some(Ok(eps)) => {
+                g.conn.list_errors = 0;
+                self.note_connected(&mut g, eps).await;
+            }
+            Some(Err(e)) => {
+                let attempts = g.conn.handoff_backoff.map_or(0, |(_, n)| n).saturating_add(1);
+                let delay = handoff_backoff_delay(attempts);
+                g.conn.handoff_backoff = Some((Instant::now() + delay, attempts));
+                tracing::warn!(
+                    "deferring handoff for {}s after listing endpoints failed ({e}) (attempt #{attempts})",
+                    delay.as_secs()
+                );
+                return None;
+            }
+            None => {}
+        }
         if !g.conn.connected.contains(target) {
             g.conn.handoff_backoff = None;
             self.wake.notify_one();
@@ -1603,6 +1672,243 @@ mod tests {
                 assert_eq!(g.persisted.selected_udid, None, "rejected shutdown select must not persist selection");
                 assert_eq!(g.conn.device().map(|dev| dev.udid.as_str()), Some(A));
             }
+            crate::core::tests::cleanup_test_daemon(&d, dir);
+        })
+        .await;
+    }
+
+    /// B1-7(2) (kills E1, E2, E6): during a 15 s `drain_for_handoff`, `select_latch` is released so a concurrent
+    /// `SelectDevice(B)` enters immediately without waiting 15 s, stacks its `SwitchGuard` closer, and switches to B.
+    /// Once the in-flight op ends, `drain_for_handoff` re-acquires `select_latch -> inner`, observes the advanced
+    /// attachment generation BEFORE running `maybe_block_identity` (never inspecting B), returns `None`, and drops its
+    /// `Handoff` closer so B's gate is open.
+    #[tokio::test]
+    async fn select_device_supersedes_draining_handoff_without_waiting_15s() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        local(async {
+            let (d, dir) = controlling_a("handoff-select-supersedes").await;
+            let usb_a = usb(A, 3);
+            let wifi_a = Endpoint { link: Link::Wifi, ..usb(A, 2) };
+            let mut lock = d.lock_select_inner().await;
+            lock.conn.set_device_for_test(Some(Device::from_endpoint(&wifi_a)));
+            lock.persisted.set_wifi(A, true);
+            lock.conn.connected = vec![usb_a.clone(), usb(B, 4)];
+            d.publish(&lock);
+            let in_flight = d.gate.admit(None).unwrap();
+            let stream = d.gate.admit(None).unwrap();
+            drop(lock);
+            d.test_identity_checks.lock().unwrap().clear();
+
+            let d_handoff = d.clone();
+            let usb_a_task = usb_a.clone();
+            let handoff_task = tokio::task::spawn_local(async move {
+                let lock = d_handoff.lock_select_inner().await;
+                d_handoff.drain_for_handoff_with_timeout(lock, &usb_a_task, Duration::from_secs(15)).await.is_some()
+            });
+
+            // Wait until handoff has closed the gate, revoked streams, and released `select_latch`.
+            timeout(Duration::from_secs(2), stream.revoked()).await.expect("handoff began draining");
+            drop(stream);
+            assert!(!d.is_select_latch_held(), "drain_for_handoff must release select_latch while draining");
+            assert!(d.gate.check_open().is_err(), "Handoff closer keeps gate closed while draining");
+
+            // Concurrent SelectDevice(B) must acquire `select_latch` within 300 ms (NOT wait 15 s).
+            let d_select = d.clone();
+            let select_task = tokio::task::spawn_local(async move {
+                d_select
+                    .handle(
+                        crate::protocol::Request::SelectDevice { device: B.into(), source: Some("cli".into()) },
+                        std::time::Instant::now(),
+                        crate::core::CallCtx::default(),
+                    )
+                    .await
+            });
+            timeout(Duration::from_millis(300), async {
+                while !d.is_select_latch_held() {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("SelectDevice must acquire select_latch immediately without waiting 15 s");
+
+            // Hold `inner` briefly while releasing `in_flight` so `drain_while_generation` deterministically finishes
+            // with `DrainOutcome::Drained` (before `select_task` can advance `generation` under `inner`) and parks on
+            // `lock_select_inner()`. This guarantees the post-relock `self.gate.generation() != generation` guard
+            // (and its ordering ahead of `maybe_block_identity`) is exercised on every run (kills E2 and E6).
+            let hold_inner = timeout(Duration::from_secs(1), d.inner.lock())
+                .await
+                .expect("SelectDevice releases inner while claiming/draining");
+            drop(in_flight);
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            drop(hold_inner);
+
+            let (select_resp, handoff_succeeded) = timeout(Duration::from_secs(2), async {
+                let s = select_task.await.unwrap();
+                let h = handoff_task.await.unwrap();
+                (s, h)
+            })
+            .await
+            .expect("SelectDevice and superseded handoff must both complete promptly");
+
+            assert!(
+                matches!(select_resp, crate::protocol::Response::Text { .. }),
+                "SelectDevice(B) must succeed, got {select_resp:?}"
+            );
+            assert!(!handoff_succeeded, "superseded drain_for_handoff must return None after generation changed");
+            assert!(d.gate.check_open().is_ok(), "both SwitchGuard and Handoff closers must be released");
+            {
+                let g = d.inner.lock().await;
+                assert_eq!(g.conn.device().map(|dev| dev.udid.as_str()), Some(B));
+                assert!(g.conn.lease().is_some_and(|l| l.is_for(B)));
+            }
+            // Kills E6: SelectDevice(B) calls `maybe_block_identity` once for B; superseded handoff must NOT call it.
+            assert_eq!(
+                *d.test_identity_checks.lock().unwrap(),
+                vec![B.to_owned()],
+                "superseded drain_for_handoff must check generation before maybe_block_identity"
+            );
+
+            crate::core::tests::cleanup_test_daemon(&d, dir);
+        })
+        .await;
+    }
+
+    /// B1-7(2) (kills E4 and E7): while a 15 s `drain_for_handoff` is parked on a still-running short op,
+    /// both a forced Wi-Fi revocation (`advance_attachment`) and daemon shutdown (`close_for_shutdown`) wake
+    /// `drain_while_generation` immediately (within 300 ms, NOT 15 s) so the stale `Handoff` closer drops right away.
+    #[tokio::test]
+    async fn forced_wifi_revocation_and_shutdown_wake_draining_handoff_early_before_15s_timeout() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        for trigger_shutdown in [false, true] {
+            local(async move {
+                let tag = if trigger_shutdown { "handoff-early-shutdown" } else { "handoff-early-revoke" };
+                let (d, dir) = controlling_a(tag).await;
+                let usb_a = usb(A, 3);
+                let wifi_a = Endpoint { link: Link::Wifi, ..usb(A, 2) };
+                let mut lock = d.lock_select_inner().await;
+                lock.conn.set_device_for_test(Some(Device::from_endpoint(&wifi_a)));
+                lock.persisted.set_wifi(A, true);
+                lock.conn.connected = vec![usb_a.clone()];
+                let in_flight = d.gate.admit(None).unwrap();
+                let stream = d.gate.admit(None).unwrap();
+                drop(lock);
+
+                let d_handoff = d.clone();
+                let usb_a_task = usb_a.clone();
+                let handoff_task = tokio::task::spawn_local(async move {
+                    let lock = d_handoff.lock_select_inner().await;
+                    d_handoff.drain_for_handoff_with_timeout(lock, &usb_a_task, Duration::from_secs(15)).await.is_some()
+                });
+
+                timeout(Duration::from_secs(2), stream.revoked()).await.expect("handoff began draining");
+                drop(stream);
+                assert!(!d.is_select_latch_held());
+
+                // Keep `in_flight` HELD: drain must still wake immediately via `drain_while_generation`.
+                if trigger_shutdown {
+                    let _ = d.gate.close_for_shutdown();
+                } else {
+                    let mut g = d.inner.lock().await;
+                    d.block_wifi(&mut g, A).await;
+                }
+
+                let handoff_succeeded = timeout(Duration::from_millis(300), handoff_task)
+                    .await
+                    .expect("drain_for_handoff must wake early instead of waiting 15 s on in_flight")
+                    .unwrap();
+                assert!(!handoff_succeeded);
+                if trigger_shutdown {
+                    assert!(d.gate.check_open().is_err(), "shutdown gate stays irreversibly closed");
+                } else {
+                    assert!(
+                        d.gate.check_open().is_ok(),
+                        "dropping superseded Handoff closer must reopen gate immediately even while old pass runs"
+                    );
+                }
+
+                drop(in_flight);
+                crate::core::tests::cleanup_test_daemon(&d, dir);
+            })
+            .await;
+        }
+    }
+
+    /// B1-7(2) (kills E3): when `list_endpoints()` fails after handoff drain, `drain_for_handoff` enters
+    /// exponential `handoff_backoff` (10 s -> 20 s -> ... -> 60 s) instead of silently returning `None` and revoking
+    /// active streams back-to-back on the next round; once endpoints list cleanly, handoff succeeds and clears backoff.
+    #[tokio::test]
+    async fn drain_for_handoff_backs_off_when_list_endpoints_fails() {
+        use std::time::{Duration, Instant};
+        use tokio::time::timeout;
+
+        local(async {
+            let (d, dir) = controlling_a("handoff-list-err-backoff").await;
+            let target = usb(A, 3);
+            let mut lock = d.lock_select_inner().await;
+            lock.conn.set_device_for_test(Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) })));
+            lock.conn.connected = vec![target.clone()];
+
+            // 1st failure: records backoff attempt #1 (10 s) and reopens gate without advancing `list_errors`.
+            let res1 = d
+                .drain_for_handoff_with(lock, &target, Duration::from_millis(50), || async {
+                    Some(Err(ictl_device::DeviceError::Idevice("usbmuxd hiccup".into())))
+                })
+                .await;
+            assert!(res1.is_none());
+            assert!(d.gate.check_open().is_ok(), "Handoff closer must drop after list_endpoints error");
+            lock = d.lock_select_inner().await;
+            assert_eq!(lock.conn.handoff_backoff.map(|(_, n)| n), Some(1));
+            assert_eq!(lock.conn.list_errors, 0, "handoff refresh failure must not inflate supervision list_errors");
+
+            // Inside backoff window: returns None immediately WITHOUT revoking a bystander stream on Wi-Fi.
+            let bystander = d.gate.admit(None).unwrap();
+            let res2 = timeout(
+                Duration::from_millis(50),
+                d.drain_for_handoff_with(lock, &target, Duration::from_millis(50), || async {
+                    panic!("refresh must not be called while inside handoff backoff window");
+                }),
+            )
+            .await
+            .expect("backed-off handoff returns immediately");
+            assert!(res2.is_none());
+            assert!(
+                timeout(Duration::ZERO, bystander.revoked()).await.is_err(),
+                "backed-off handoff must not revoke active Wi-Fi streams"
+            );
+            lock = d.lock_select_inner().await;
+            assert_eq!(lock.conn.handoff_backoff.map(|(_, n)| n), Some(1));
+            drop(bystander);
+
+            // Expire backoff and fail again: counter advances to #2 (20 s).
+            lock.conn.handoff_backoff = Some((Instant::now() - Duration::from_secs(1), 1));
+            let res3 = d
+                .drain_for_handoff_with(lock, &target, Duration::from_millis(50), || async {
+                    Some(Err(ictl_device::DeviceError::Idevice("usbmuxd still down".into())))
+                })
+                .await;
+            assert!(res3.is_none());
+            lock = d.lock_select_inner().await;
+            assert_eq!(lock.conn.handoff_backoff.map(|(_, n)| n), Some(2));
+
+            // Expire backoff and succeed: handoff proceeds and clears `handoff_backoff`.
+            lock.conn.handoff_backoff = Some((Instant::now() - Duration::from_secs(1), 2));
+            let target_ok = target.clone();
+            let (lock, _paused) = d
+                .drain_for_handoff_with(lock, &target, Duration::from_millis(50), move || async move {
+                    Some(Ok(vec![target_ok]))
+                })
+                .await
+                .expect("handoff succeeds once list_endpoints recovers");
+            assert!(lock.conn.handoff_backoff.is_none());
+            assert_eq!(lock.conn.list_errors, 0);
+            drop(lock);
+
             crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;

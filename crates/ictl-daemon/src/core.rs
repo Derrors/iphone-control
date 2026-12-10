@@ -587,6 +587,9 @@ pub struct Daemon {
     /// Test-only hook for [`Daemon::native_rotation`] (SpringBoardServices `interface_rotation`).
     #[cfg(test)]
     pub(crate) test_interface_rotation: std::sync::Mutex<Option<TestInterfaceRotationHook>>,
+    /// Test-only log of device UDIDs evaluated by [`Daemon::maybe_block_identity`].
+    #[cfg(test)]
+    pub(crate) test_identity_checks: std::sync::Mutex<Vec<String>>,
 }
 
 #[cfg(test)]
@@ -973,6 +976,8 @@ impl Daemon {
             test_select_entering_latch: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_interface_rotation: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_identity_checks: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -1241,6 +1246,10 @@ impl Daemon {
 
     /// Blocks Wi-Fi immediately if the active wireless attachment failed TLS identity verification.
     pub(crate) async fn maybe_block_identity(&self, g: &mut Inner) -> bool {
+        #[cfg(test)]
+        if let Some(udid) = g.conn.device().map(|d| d.udid.clone()) {
+            self.test_identity_checks.lock().unwrap_or_else(|p| p.into_inner()).push(udid);
+        }
         if let Some(udid) =
             g.conn.device().filter(|d| d.link() == Link::Wifi && d.identity_failed()).map(|d| d.udid.clone())
         {

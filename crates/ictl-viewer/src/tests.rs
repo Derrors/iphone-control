@@ -3457,3 +3457,147 @@ async fn task_finish_and_stop_immediately_close_bound_http_mcp_sessions() {
 
     server.abort();
 }
+
+/// Long-lived `/api/events` SSE streams authenticated by either a `v3` browser cookie or a Bearer token must close
+/// promptly when their token is renewed (`--new`) or removed, and subsequent requests with the old credentials fail.
+#[tokio::test]
+async fn open_streams_close_immediately_when_cookie_or_bearer_token_is_renewed_or_removed() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
+    ctx.auth = Some(auth::Auth::load(temp.path(), 8202).unwrap());
+    let ctx = Arc::new(ctx);
+
+    let owner = auth::get(temp.path(), auth::OWNER).unwrap();
+    let tv = auth::add(temp.path(), "tv", auth::Role::View).unwrap();
+
+    // Helper: log in via GET /?token=... and extract the minted v3 cookie pair.
+    async fn login_cookie(ctx: &Arc<Ctx>, token: &str) -> String {
+        let req = format!("GET /?token={token} HTTP/1.1\r\nHost: 127.0.0.1:8202\r\n\r\n");
+        let resp = exchange(ctx, req).await;
+        assert!(resp.starts_with("HTTP/1.1 303"), "login redirect expected: {resp}");
+        let sc = resp.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).expect("Set-Cookie header");
+        let pair = sc.split(';').next().unwrap().to_owned();
+        let (_, val) = pair.split_once('=').unwrap();
+        assert!(val.contains('.'), "login must mint a v3 timestamped cookie: {pair}");
+        pair
+    }
+
+    // Helper: open a long-lived GET /api/events SSE stream over TCP and wait until HTTP 200 headers arrive.
+    async fn open_sse(ctx: &Arc<Ctx>, auth_header: String) -> (tokio::net::TcpStream, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let _ = serve(Conn::Plain(tcp), &ctx, None, None).await;
+            }
+        });
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:8202\r\n{auth_header}\r\nAccept: text/event-stream\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = s.read(&mut buf).await.unwrap();
+            assert!(n > 0, "stream closed before headers: {}", String::from_utf8_lossy(&got));
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert!(got.starts_with(b"HTTP/1.1 200"), "expected 200 SSE response: {}", String::from_utf8_lossy(&got));
+        (s, server)
+    }
+
+    // Helper: verify a stream stays open for `hold` (draining any initial SSE events without hitting EOF).
+    async fn assert_stays_open(s: &mut tokio::net::TcpStream, hold: Duration, label: &str) {
+        let mut buf = [0u8; 1024];
+        let deadline = tokio::time::Instant::now() + hold;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            match tokio::time::timeout(left, s.read(&mut buf)).await {
+                Err(_) => return,
+                Ok(Ok(0)) | Ok(Err(_)) => panic!("{label}: stream closed prematurely"),
+                Ok(Ok(_)) => {}
+            }
+        }
+    }
+
+    // Helper: wait up to 3 s for the server to cut off a revoked stream.
+    async fn assert_closes(s: &mut tokio::net::TcpStream, label: &str) {
+        let mut buf = [0u8; 1024];
+        let ended = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match s.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "{label}: stream outlived its revoked token");
+    }
+
+    // 1. Renewing (`--new`) `owner` closes both its Cookie and Bearer SSE streams while `tv`'s streams stay open.
+    let owner_cookie = login_cookie(&ctx, &owner.token).await;
+    let tv_cookie = login_cookie(&ctx, &tv.token).await;
+
+    let (mut owner_cookie_s, owner_cookie_srv) = open_sse(&ctx, format!("Cookie: {owner_cookie}")).await;
+    let (mut owner_bearer_s, owner_bearer_srv) = open_sse(&ctx, format!("Authorization: Bearer {}", owner.token)).await;
+    let (mut tv_cookie_s, tv_cookie_srv) = open_sse(&ctx, format!("Cookie: {tv_cookie}")).await;
+    let (mut tv_bearer_s, tv_bearer_srv) = open_sse(&ctx, format!("Authorization: Bearer {}", tv.token)).await;
+
+    assert_stays_open(&mut owner_cookie_s, Duration::from_millis(350), "owner cookie before renew").await;
+    assert_stays_open(&mut owner_bearer_s, Duration::from_millis(350), "owner bearer before renew").await;
+
+    auth::renew(temp.path(), auth::OWNER).unwrap();
+    assert_closes(&mut owner_cookie_s, "owner cookie after renew").await;
+    assert_closes(&mut owner_bearer_s, "owner bearer after renew").await;
+    owner_cookie_srv.await.unwrap();
+    owner_bearer_srv.await.unwrap();
+
+    let old_cookie_resp = exchange(
+        &ctx,
+        format!("GET /api/agent/backends HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nCookie: {owner_cookie}\r\n\r\n"),
+    )
+    .await;
+    assert!(old_cookie_resp.starts_with("HTTP/1.1 401"), "old owner cookie must be 401: {old_cookie_resp}");
+    let old_bearer_resp = exchange(
+        &ctx,
+        format!(
+            "GET /api/agent/backends HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nAuthorization: Bearer {}\r\n\r\n",
+            owner.token
+        ),
+    )
+    .await;
+    assert!(old_bearer_resp.starts_with("HTTP/1.1 401"), "old owner bearer must be 401: {old_bearer_resp}");
+
+    // 2. Unrelated `tv` streams survived `owner`'s renewal, and both close promptly once `tv` is removed.
+    assert_stays_open(&mut tv_cookie_s, Duration::from_millis(350), "tv cookie before remove").await;
+    assert_stays_open(&mut tv_bearer_s, Duration::from_millis(350), "tv bearer before remove").await;
+
+    auth::remove(temp.path(), "tv").unwrap();
+    assert_closes(&mut tv_cookie_s, "tv cookie after remove").await;
+    assert_closes(&mut tv_bearer_s, "tv bearer after remove").await;
+    tv_cookie_srv.await.unwrap();
+    tv_bearer_srv.await.unwrap();
+
+    let removed_cookie_resp = exchange(
+        &ctx,
+        format!("GET /api/agent/backends HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nCookie: {tv_cookie}\r\n\r\n"),
+    )
+    .await;
+    assert!(removed_cookie_resp.starts_with("HTTP/1.1 401"), "removed tv cookie must be 401: {removed_cookie_resp}");
+    let removed_bearer_resp = exchange(
+        &ctx,
+        format!(
+            "GET /api/agent/backends HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nAuthorization: Bearer {}\r\n\r\n",
+            tv.token
+        ),
+    )
+    .await;
+    assert!(removed_bearer_resp.starts_with("HTTP/1.1 401"), "removed tv bearer must be 401: {removed_bearer_resp}");
+}

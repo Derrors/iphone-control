@@ -10,6 +10,11 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 - On Linux with `umask 0002`, `iphone-control update` and `install.sh` no longer reject user services created by `service install`, viewer, or named-instance setup as untrusted; for a service created before, run `iphone-control service install` again (#325).
 
+### Upgrade notes
+
+- Downgrading back to 0.3.x is no longer supported; upgrading directly from older versions remains safe.
+- The control page no longer accepts legacy non-expiring `v1`/`v2` browser session cookies: browsers logged in before upgrading need to enter their login token once to receive a server-enforced 30-day `v3` session cookie.
+
 ## [0.4.1] - 2026-12-08
 
 Security and reliability fixes: control page tasks given to Codex are limited to the phone tools, and control over Wi-Fi recovers faster after unplugging and loses fewer keys and touches.

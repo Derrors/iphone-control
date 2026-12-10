@@ -654,7 +654,11 @@ mod connection_tests {
 
         let (ran, ()) = tokio::join!(d.tick_connected(), async {
             tokio::time::timeout(Duration::from_secs(2), stream.revoked()).await.expect("the handoff began draining");
-            assert!(d.is_select_latch_held(), "TaskOpen must wait until the new selection is published");
+            assert!(
+                !d.is_select_latch_held(),
+                "drain_for_handoff releases select_latch while draining; Gate's Handoff closer rejects TaskOpen"
+            );
+            assert!(d.gate.check_open().is_err(), "Gate's Handoff closer keeps admission closed while draining");
             let mut g = d.inner.try_lock().expect("a forced revoke can retire Wi-Fi during the drain");
             d.block_wifi(&mut g, "A").await;
             drop(stream);

@@ -1496,4 +1496,87 @@ mod tests {
             })
             .await;
     }
+
+    /// B1-7(2) (kills E1): while `drain_for_handoff` is parked in a 15 s drain, `select_latch` is released so a
+    /// real `TaskOpen` over the control socket returns immediately (within 300 ms, NOT blocked 15 s) with the exact
+    /// `admission::switching()` message.
+    #[tokio::test]
+    async fn task_open_is_not_blocked_while_handoff_drains() {
+        use ictl_device::{Device, Endpoint, Link};
+        use std::time::Duration;
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (d, dir) = core::tests::test_daemon("task-open-handoff-drain");
+                const UDID: &str = "00008130-00000000000000AA";
+                let usb = Endpoint { udid: UDID.into(), device_id: 2, link: Link::Usb, network_address: None };
+                let wifi = Endpoint {
+                    udid: UDID.into(),
+                    device_id: 1,
+                    link: Link::Wifi,
+                    network_address: Some("127.0.0.1:62078".parse().unwrap()),
+                };
+                let mut lock = d.lock_select_inner().await;
+                let lease::Claim::Got(l) = lease::try_claim(&d.cfg.devices_dir(), UDID, d.holder(&lock)).unwrap()
+                else {
+                    panic!("expected fresh lease");
+                };
+                d.took(&mut lock, l);
+                lock.conn.set_device_for_test(Some(Device::from_endpoint(&wifi)));
+                lock.persisted.set_wifi(UDID, true);
+                lock.conn.connected = vec![usb.clone()];
+                d.publish(&lock);
+                let in_flight = d.gate.admit(None).unwrap();
+                let stream = d.gate.admit(None).unwrap();
+                drop(lock);
+
+                let listener = tokio::net::UnixListener::bind(&d.cfg.socket).unwrap();
+                let socket = d.cfg.socket.clone();
+                let d_srv = d.clone();
+                tokio::task::spawn_local(async move {
+                    let shutdown = d_srv.bg.token();
+                    while let Ok((s, _)) = listener.accept().await {
+                        tokio::task::spawn_local(serve_conn(d_srv.clone(), s, shutdown.clone()));
+                    }
+                });
+
+                let d_handoff = d.clone();
+                let usb_task = usb.clone();
+                let handoff = tokio::task::spawn_local(async move {
+                    let lock = d_handoff.lock_select_inner().await;
+                    d_handoff.drain_for_handoff_with_timeout(lock, &usb_task, Duration::from_secs(15)).await.is_some()
+                });
+
+                tokio::time::timeout(Duration::from_secs(2), stream.revoked()).await.expect("handoff began draining");
+                drop(stream);
+                assert!(!d.is_select_latch_held(), "select_latch must be free during 15 s handoff drain");
+
+                let open_res = tokio::time::timeout(
+                    Duration::from_millis(300),
+                    ictl_l10n::scope(ictl_l10n::Lang::Zh, protocol::open_task(&socket, "during handoff", "test", &[])),
+                )
+                .await
+                .expect("TaskOpen must not block 15 s during handoff drain");
+                let err = match open_res {
+                    Err(e) => e,
+                    Ok(_) => panic!("TaskOpen must be rejected while handoff drain holds Gate closed"),
+                };
+                assert_eq!(
+                    err, "正在切换设备，这个操作没有执行；切换完成后再试",
+                    "TaskOpen must return the exact switching() message"
+                );
+                assert_eq!(err, ictl_l10n::with_lang(ictl_l10n::Lang::Zh, admission::switching));
+                assert!(!d.is_select_latch_held(), "rejected TaskOpen must release select_latch");
+                assert_eq!(d.task_opening.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+                drop(in_flight);
+                let ok = tokio::time::timeout(Duration::from_secs(2), handoff).await.unwrap().unwrap();
+                assert!(ok, "handoff finishes cleanly once in_flight completes");
+                assert!(d.gate.check_open().is_ok());
+
+                core::tests::cleanup_test_daemon(&d, dir);
+            })
+            .await;
+    }
 }

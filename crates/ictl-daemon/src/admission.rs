@@ -145,6 +145,17 @@ pub(crate) struct SwitchGuard<'a> {
     _token: CloseToken<'a>,
 }
 
+/// Outcome of [`Gate::drain_while_generation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DrainOutcome {
+    /// All in-flight short work finished while the expected attachment generation remained current.
+    Drained,
+    /// Either the attachment/lease generation advanced past `expected_gen` or daemon shutdown began.
+    Superseded,
+    /// The drain budget elapsed with `usize` short operations still in progress.
+    TimedOut(usize),
+}
+
 /// Non-cloneable compile-time proof that [`Gate::close_for_shutdown`] has irreversibly closed the gate.
 ///
 /// Consumed by [`crate::core::ConnectionState::take_lease_for_shutdown`] so the shutdown path can extract the
@@ -194,11 +205,16 @@ impl Gate {
     /// Requires a [`crate::core::conn::GateAdvanceToken`] (constructible only inside `core::conn`) so lease
     /// ownership in [`crate::core::ConnectionState`] and gate generations/holds can never diverge.
     pub(crate) fn advance(&self, hold: Option<crate::lease::Hold>, _token: crate::core::conn::GateAdvanceToken) -> u64 {
-        let mut s = self.lock();
-        s.lease_generation += 1;
-        s.generation += 1;
-        s.hold = hold;
-        s.generation
+        let generation = {
+            let mut s = self.lock();
+            s.lease_generation += 1;
+            s.generation += 1;
+            s.hold = hold;
+            s.generation
+        };
+        // Notify after updating state and dropping the lock so `drain_while_generation` never misses the wakeup.
+        self.released.notify_waiters();
+        generation
     }
 
     /// The attachment or route of the same leased device changed (handoff, reconnect, or brief Wi-Fi sleep).
@@ -206,25 +222,37 @@ impl Gate {
     ///
     /// Requires a [`crate::core::conn::GateAdvanceToken`] (constructible only inside `core::conn`).
     pub(crate) fn advance_attachment(&self, _token: crate::core::conn::GateAdvanceToken) -> u64 {
-        let mut s = self.lock();
-        s.generation += 1;
-        s.generation
+        let generation = {
+            let mut s = self.lock();
+            s.generation += 1;
+            s.generation
+        };
+        self.released.notify_waiters();
+        generation
     }
 
     #[cfg(test)]
     pub(crate) fn advance_for_test(&self, hold: Option<crate::lease::Hold>) -> u64 {
-        let mut s = self.lock();
-        s.lease_generation += 1;
-        s.generation += 1;
-        s.hold = hold;
-        s.generation
+        let generation = {
+            let mut s = self.lock();
+            s.lease_generation += 1;
+            s.generation += 1;
+            s.hold = hold;
+            s.generation
+        };
+        self.released.notify_waiters();
+        generation
     }
 
     #[cfg(test)]
     pub(crate) fn advance_attachment_for_test(&self) -> u64 {
-        let mut s = self.lock();
-        s.generation += 1;
-        s.generation
+        let generation = {
+            let mut s = self.lock();
+            s.generation += 1;
+            s.generation
+        };
+        self.released.notify_waiters();
+        generation
     }
 
     /// `Err`: a switch is under way. For requests that hold the device lock throughout
@@ -283,9 +311,13 @@ impl Gate {
     /// Returns a [`ShutdownWitness`] authorizing [`crate::core::ConnectionState::take_lease_for_shutdown`].
     /// Callers remain responsible for revoking active streams via [`Self::revoke_streams`].
     pub(crate) fn close_for_shutdown(&self) -> ShutdownWitness {
-        let mut s = self.lock();
-        s.shutting_down = true;
-        s.handoff_wake = None;
+        {
+            let mut s = self.lock();
+            s.shutting_down = true;
+            s.handoff_wake = None;
+        }
+        // Wake any `drain_while_generation` waiter after updating `shutting_down` so it drops its closer immediately.
+        self.released.notify_waiters();
         ShutdownWitness(())
     }
 
@@ -337,6 +369,37 @@ impl Gate {
                 return match self.short() {
                     0 => Ok(()),
                     left => Err(left),
+                };
+            }
+        }
+    }
+
+    /// Like [`Self::drain`], but returns [`DrainOutcome::Superseded`] immediately if `generation` advances past
+    /// `expected_gen` or daemon shutdown begins while waiting, so an automatic handoff drops its [`Handoff`] closer
+    /// right away instead of keeping a newly selected device's gate closed for up to `within`.
+    pub(crate) async fn drain_while_generation(&self, within: Duration, expected_gen: u64) -> DrainOutcome {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            let released = self.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            {
+                let s = self.lock();
+                if s.shutting_down || s.generation != expected_gen {
+                    return DrainOutcome::Superseded;
+                }
+                if s.short == 0 {
+                    return DrainOutcome::Drained;
+                }
+            }
+            if tokio::time::timeout_at(deadline, released).await.is_err() {
+                let s = self.lock();
+                return if s.shutting_down || s.generation != expected_gen {
+                    DrainOutcome::Superseded
+                } else if s.short == 0 {
+                    DrainOutcome::Drained
+                } else {
+                    DrainOutcome::TimedOut(s.short)
                 };
             }
         }

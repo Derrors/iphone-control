@@ -331,8 +331,10 @@ pub fn args(kind: &Kind, w: u32, h: u32, qp: u8, old: bool) -> Vec<String> {
 /// portrait framebuffer padded to multiples of 16) into H.264 in FLV with `kind`, for a page that can't decode HEVC
 /// while WDA's MJPEG isn't there ([`super::transcode`]). `points`: the screen in points, portrait; the padding is cut
 /// off by it (1328×2896 → 1290×2796 for 430×932 at ×3). Supports explicit GPU HEVC decoding (`hw_decode`) and optional
-/// resolution/fps downscaling (`downscale`: max long edge 1280 px, even dimensions, 30 fps) for low-bandwidth or
-/// software x264 transcoding. `None` for the native encoder, which takes JPEG only.
+/// resolution downscaling (`downscale`: max long edge 1280 px, even dimensions) for low-bandwidth or software x264
+/// transcoding; frame rate is passed through without `fps=30`, because `vf_fps` buffers at least one frame waiting for
+/// the next timestamp and upsamples raw HEVC input lacking VUI timing from ffmpeg's default 25 fps to 30 fps. `None`
+/// for the native encoder, which takes JPEG only.
 pub fn hevc_args_with(
     kind: &Kind,
     points: Option<(f64, f64)>,
@@ -347,15 +349,15 @@ pub fn hevc_args_with(
         format!("crop=w='2*floor(min(iw,{pw}*round(iw/{pw}))/2)':h='2*floor(min(ih,{ph}*round(iw/{pw}))/2)':x=0:y=0,")
     });
     let crop = crop.unwrap_or_default();
-    let scale_fps = if downscale {
+    let scale = if downscale {
         format!(
-            "scale=w='if(gt(max(iw,ih),{m}),max(2,2*round(iw*{m}/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),{m}),max(2,2*round(ih*{m}/max(iw,ih)/2)),ih)',fps=30,",
+            "scale=w='if(gt(max(iw,ih),{m}),max(2,2*round(iw*{m}/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),{m}),max(2,2*round(ih*{m}/max(iw,ih)/2)),ih)',",
             m = HEVC_DOWNSCALE_MAX
         )
     } else {
         String::new()
     };
-    let pre = format!("{crop}{scale_fps}");
+    let pre = format!("{crop}{scale}");
     let (input, filter): (Vec<String>, String) = match kind {
         Kind::Native => return None,
         Kind::Nvenc { .. } => {
@@ -729,7 +731,7 @@ impl Encoders {
     }
 
     /// ffmpeg and its command line for transcoding the phone's own HEVC video with the encoder in use
-    /// (`hevc_args_with`), with explicit `low` bandwidth mode (enables downscale + 30 fps) and `hw_decode` preference
+    /// (`hevc_args_with`), with explicit `low` bandwidth mode (enables resolution downscale) and `hw_decode` preference
     /// (automatically cleared for backends without GPU HEVC decode); the native encoder (JPEG only) is replaced by
     /// VideoToolbox through ffmpeg, or `x264` while the VideoToolbox stand-in is in cooldown after failures.
     /// `Err` without ffmpeg or a working encoder.
@@ -1225,6 +1227,16 @@ impl Process {
     }
 }
 
+/// Logs `reason` and skips a real-ffmpeg integration test by default, or panics when `ICTL_TEST_REQUIRE_FFMPEG=1`
+/// (set in Linux CI so real-ffmpeg tests cannot silently skip).
+#[cfg(test)]
+pub(crate) fn skip_or_fail_ffmpeg(reason: impl std::fmt::Display) {
+    if std::env::var_os("ICTL_TEST_REQUIRE_FFMPEG").is_some_and(|v| v == "1") {
+        panic!("ICTL_TEST_REQUIRE_FFMPEG=1: {reason}");
+    }
+    eprintln!("{reason}, skipped");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1350,13 +1362,13 @@ mod tests {
     #[tokio::test]
     async fn encodes_with_the_local_ffmpeg() {
         if version_line(Path::new("ffmpeg")).await.is_none() && !cfg!(target_os = "macos") {
-            eprintln!("no ffmpeg here, skipped");
+            skip_or_fail_ffmpeg("no ffmpeg here");
             return;
         }
         let e = match Encoders::detect().await {
             Ok(e) => e,
             Err(m) => {
-                eprintln!("no H.264 encoder here ({m}), skipped");
+                skip_or_fail_ffmpeg(format!("no H.264 encoder here ({m})"));
                 return;
             }
         };
@@ -1383,17 +1395,20 @@ mod tests {
         let hw = hevc_args_with(&va, Some((430.0, 932.0)), 26, false, true, true).unwrap().join(" ");
         assert!(hw.contains("-init_hw_device vaapi=va:/dev/dri/renderD128"), "{hw}");
         assert!(hw.contains("-hwaccel vaapi -hwaccel_device va"), "{hw}");
-        assert!(hw.contains("fps=30,format=nv12,hwupload"), "{hw}");
+        assert!(hw.contains("scale=w="), "{hw}");
+        assert!(hw.contains(",format=nv12,hwupload"), "{hw}");
+        assert!(!hw.contains("fps="), "{hw}");
         assert!(hw.contains("-g 120"), "{hw}");
 
         let nv = hevc_args_with(&Kind::Nvenc { hw_jpeg: true }, None, 20, false, true, false).unwrap().join(" ");
         assert!(nv.contains("-hwaccel cuda"), "{nv}");
-        assert!(!nv.contains("fps=30"), "{nv}");
+        assert!(!nv.contains("fps="), "{nv}");
 
         let sw = hevc_args_with(&Kind::X264, Some((430.0, 932.0)), 20, false, true, true).unwrap().join(" ");
         assert!(!sw.contains("-hwaccel"), "{sw}");
         assert!(sw.contains("scale=w="), "{sw}");
-        assert!(sw.contains("fps=30,format=yuv420p"), "{sw}");
+        assert!(sw.contains(",format=yuv420p"), "{sw}");
+        assert!(!sw.contains("fps="), "{sw}");
     }
 
     #[test]
@@ -1615,7 +1630,7 @@ mod tests {
                 true,
                 true,
                 true,
-                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -hwaccel cuda -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',fps=30,format=nv12 -c:v h264_nvenc -preset p4 -tune ll -rc constqp -qp 26 -delay 0 -zerolatency 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -hwaccel cuda -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=nv12 -c:v h264_nvenc -preset p4 -tune ll -rc constqp -qp 26 -delay 0 -zerolatency 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
             ),
             case(
                 va.clone(),
@@ -1633,7 +1648,7 @@ mod tests {
                 false,
                 true,
                 true,
-                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va -hwaccel vaapi -hwaccel_device va -f hevc -i pipe:0 -fps_mode passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',fps=30,format=nv12,hwupload -c:v h264_vaapi -rc_mode CQP -qp 26 -async_depth 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va -hwaccel vaapi -hwaccel_device va -f hevc -i pipe:0 -fps_mode passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=nv12,hwupload -c:v h264_vaapi -rc_mode CQP -qp 26 -async_depth 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
             ),
             case(
                 va,
@@ -1678,7 +1693,7 @@ mod tests {
                 true,
                 false,
                 true,
-                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',fps=30,format=nv12 -c:v h264_v4l2m2m -b:v 2000k -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=nv12 -c:v h264_v4l2m2m -b:v 2000k -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
             ),
             case(
                 Kind::VideoToolbox,
@@ -1696,7 +1711,7 @@ mod tests {
                 true,
                 true,
                 true,
-                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -hwaccel videotoolbox -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',fps=30,format=nv12 -c:v h264_videotoolbox -realtime 1 -b:v 2000k -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -hwaccel videotoolbox -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=nv12 -c:v h264_videotoolbox -realtime 1 -b:v 2000k -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
             ),
             case(
                 Kind::X264,
@@ -1714,7 +1729,7 @@ mod tests {
                 true,
                 true,
                 true,
-                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',fps=30,format=yuv420p -c:v libx264 -preset veryfast -tune zerolatency -crf 25 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=yuv420p -c:v libx264 -preset veryfast -tune zerolatency -crf 25 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
             ),
         ];
         for c in &cases {

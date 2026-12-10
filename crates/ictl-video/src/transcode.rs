@@ -422,6 +422,12 @@ impl Drop for AliveGuard {
     }
 }
 
+/// Encoded H.264 pixel dimensions reported in `config_message`: parsed from the `avcC`'s SPS (reflecting any crop
+/// and downscale applied by ffmpeg), falling back to logical `points` or `(0, 0)` only when the SPS cannot be read.
+fn config_size(avcc: &[u8], points: Option<(f64, f64)>) -> (u32, u32) {
+    super::sps::coded_size(avcc).unwrap_or_else(|| points.map_or((0, 0), |(w, h)| (w.min(h) as u32, w.max(h) as u32)))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_shared_transcoder<R, W>(
     enc: Arc<Encoders>,
@@ -509,7 +515,7 @@ async fn run_shared_transcoder<R, W>(
             }
             p = next_packet(&mut session) => match p {
                 Some(Ok(Packet::Config(avcc))) => {
-                    let size = cmd.points.map_or((0, 0), |(w, h)| (w.min(h) as u32, w.max(h) as u32));
+                    let size = config_size(&avcc, cmd.points);
                     let (seq, cfg) = gop.lock().unwrap_or_else(|p| p.into_inner()).record_config(avcc, size, cmd.label);
                     let _ = tx.send((seq, HubEvent::Config(cfg)));
                 }
@@ -1692,8 +1698,7 @@ mod tests {
         aus
     }
 
-    #[tokio::test]
-    async fn hevc_transcoder_flushes_last_frame_without_closing_stdin() {
+    async fn probe_ffmpeg_hevc_fixture(size: &str, frames: usize) -> Option<(bool, Vec<Vec<u8>>)> {
         let ffmpeg = Path::new("ffmpeg");
         let Ok(ver_out) = tokio::process::Command::new(ffmpeg)
             .arg("-version")
@@ -1702,17 +1707,18 @@ mod tests {
             .output()
             .await
         else {
-            eprintln!("no ffmpeg here, skipped");
-            return;
+            super::super::ffmpeg::skip_or_fail_ffmpeg("no ffmpeg here");
+            return None;
         };
         if !ver_out.status.success() {
-            eprintln!("ffmpeg unavailable, skipped");
-            return;
+            super::super::ffmpeg::skip_or_fail_ffmpeg("ffmpeg unavailable");
+            return None;
         }
         let version_line = String::from_utf8_lossy(&ver_out.stdout).lines().next().unwrap_or_default().to_owned();
         let old = super::super::ffmpeg::is_old(&version_line);
 
-        // Synthesize 3 Annex-B HEVC frames with AUD disabled (`aud=0`) to mirror the phone's raw stream.
+        let frames_s = frames.to_string();
+        let input = format!("testsrc=size={size}:rate=30");
         let hevc_out = tokio::process::Command::new(ffmpeg)
             .args([
                 "-hide_banner",
@@ -1721,9 +1727,9 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc=size=64x64:rate=30",
+                &input,
                 "-frames:v",
-                "3",
+                &frames_s,
                 "-c:v",
                 "libx265",
                 "-x265-params",
@@ -1736,18 +1742,28 @@ mod tests {
             .output()
             .await;
         let Ok(hevc_out) = hevc_out else {
-            eprintln!("failed to run ffmpeg for HEVC fixture, skipped");
-            return;
+            super::super::ffmpeg::skip_or_fail_ffmpeg("failed to run ffmpeg for HEVC fixture");
+            return None;
         };
         if !hevc_out.status.success() || hevc_out.stdout.is_empty() {
-            eprintln!("ffmpeg libx265 unavailable, skipped");
-            return;
+            super::super::ffmpeg::skip_or_fail_ffmpeg("ffmpeg libx265 unavailable");
+            return None;
         }
         let aus = split_hevc_access_units(&hevc_out.stdout);
-        if aus.len() != 3 {
-            eprintln!("unexpected HEVC access unit count ({}), skipped", aus.len());
-            return;
+        if aus.len() != frames {
+            super::super::ffmpeg::skip_or_fail_ffmpeg(format!("unexpected HEVC access unit count ({})", aus.len()));
+            return None;
         }
+        Some((old, aus))
+    }
+
+    #[tokio::test]
+    async fn hevc_transcoder_flushes_last_frame_without_closing_stdin() {
+        let ffmpeg = Path::new("ffmpeg");
+        // Synthesize 3 Annex-B HEVC frames with AUD disabled (`aud=0`) to mirror the phone's raw stream.
+        let Some((old, aus)) = probe_ffmpeg_hevc_fixture("64x64", 3).await else {
+            return;
+        };
 
         let args = super::super::ffmpeg::hevc_args_with(&super::super::ffmpeg::Kind::X264, None, 26, old, false, false)
             .expect("x264 supports HEVC transcoding");
@@ -1777,5 +1793,147 @@ mod tests {
         assert!(got_config, "expected decoder config before frames");
         // Hold `transcoder` alive until assertions complete so stdin stays open throughout.
         drop(transcoder);
+    }
+
+    #[tokio::test]
+    async fn transcode_config_size_reports_sps_coded_pixels_with_points_fallback() {
+        use super::super::sps::fixtures::{CODED_SIZE_FIXTURES, decode_hex};
+
+        let fixture = |name: &str| {
+            CODED_SIZE_FIXTURES
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("missing frozen fixture {name}"))
+        };
+
+        let cropped = fixture("iphone_cropped_1290x2796");
+        assert_eq!(config_size(&decode_hex(cropped.avcc_hex), Some((430.0, 932.0))), (1290, 2796));
+
+        let downscaled = fixture("iphone_downscaled_590x1280");
+        let downscaled_avcc = decode_hex(downscaled.avcc_hex);
+        assert_eq!(config_size(&downscaled_avcc, Some((430.0, 932.0))), (590, 1280));
+
+        let uncropped = fixture("iphone_uncropped_1296x2816");
+        assert_eq!(config_size(&decode_hex(uncropped.avcc_hex), None), (1296, 2816));
+
+        // Synthetic header-only avcC without an SPS falls back safely to logical points (or (0, 0) when absent).
+        let header_only = [1u8, 0x64, 0x00, 0x28];
+        assert_eq!(config_size(&header_only, Some((932.0, 430.0))), (430, 932));
+        assert_eq!(config_size(&header_only, None), (0, 0));
+
+        // Verify the config JSON delivered to subscribers carries the SPS pixel size rather than logical points.
+        let (shared, tx) = make_test_shared();
+        {
+            let mut g = shared.gop.lock().unwrap();
+            let size = config_size(&downscaled_avcc, Some((430.0, 932.0)));
+            g.record_config(downscaled_avcc, size, "x264");
+            g.record_frame(true, vec![0xaa, 0xbb]);
+        }
+        let rx = tx.subscribe();
+        let snap = shared.gop.lock().unwrap().snapshot();
+        let sub = HevcSubscription { shared: shared.clone(), rx, snap };
+        let acks = Arc::new(Acks::default());
+        let (mut client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let serve_task = tokio::spawn(serve_subscriber(sub, acks, server_side));
+
+        let (kind, cfg_payload) =
+            tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
+        assert_eq!(kind, 0);
+        let cfg_json: serde_json::Value = serde_json::from_slice(&cfg_payload).unwrap();
+        assert_eq!((cfg_json["width"].as_u64(), cfg_json["height"].as_u64()), (Some(590), Some(1280)));
+
+        shared.alive.store(false, Ordering::Release);
+        let _ = tx.send((u64::MAX, HubEvent::Ended));
+        tokio::time::timeout(Duration::from_secs(2), serve_task).await.unwrap().unwrap();
+    }
+
+    async fn write_screen_msg(w: &mut (impl AsyncWrite + Unpin), kind: ScreenMsg, body: &[u8]) {
+        let mut head = [0u8; 5];
+        head[0] = kind as u8;
+        head[1..5].copy_from_slice(&(body.len() as u32).to_be_bytes());
+        w.write_all(&head).await.unwrap();
+        w.write_all(body).await.unwrap();
+        w.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hevc_transcoder_downscale_flushes_single_frame_and_reports_sps_coded_size() {
+        let ffmpeg = Path::new("ffmpeg");
+        // 64x1360 exceeds HEVC_DOWNSCALE_MAX (1280) with minimal pixel area so libx265 runs fast while exercising
+        // both portrait crop and long-edge downscale.
+        let Some((old, aus)) = probe_ffmpeg_hevc_fixture("64x1360", 2).await else {
+            return;
+        };
+
+        // Case 1: points=Some((60, 1340)) + downscale=true -> crop 60x1340 -> scale to 58x1280 (NOT points 60x1340).
+        // Case 2: points=None + downscale=true -> uncropped 64x1360 -> scale to 60x1280 (NOT (0, 0)).
+        for (points, expected) in [(Some((60.0, 1340.0)), (58u64, 1280u64)), (None, (60u64, 1280u64))] {
+            let args =
+                super::super::ffmpeg::hevc_args_with(&super::super::ffmpeg::Kind::X264, points, 26, old, false, true)
+                    .expect("x264 supports HEVC transcoding");
+            let cmd = super::super::ffmpeg::HevcCommand {
+                ffmpeg: ffmpeg.to_path_buf(),
+                args,
+                label: "x264",
+                encoder: Some(0),
+                stand_in: false,
+                points,
+                qp: 26,
+                low: true,
+                hw_decode: false,
+            };
+            let (mut daemon_feed, hub_src) = tokio::io::duplex(256 * 1024);
+            let (hub_daemon_w, _daemon_ctrl_r) = tokio::io::duplex(1024);
+            let (shared, tx) = make_test_shared();
+            let rx = tx.subscribe();
+            let snap = shared.gop.lock().unwrap().snapshot();
+            let hub_task = tokio::spawn(run_shared_transcoder(
+                Encoders::dummy_x264_for_test(),
+                cmd,
+                hub_src,
+                hub_daemon_w,
+                tx,
+                shared.gop.clone(),
+                shared.alive.clone(),
+                shared.wake_key.clone(),
+            ));
+            let acks = Arc::new(Acks::default());
+            let (mut client_side, server_side) = tokio::io::duplex(256 * 1024);
+            let serve_task = tokio::spawn(serve_subscriber(HevcSubscription { shared, rx, snap }, acks, server_side));
+
+            // Feed ONLY the first keyframe and keep the stream open (no EOF, no 2nd frame yet):
+            // without `fps=30`, both config and keyframe must arrive immediately.
+            write_screen_msg(&mut daemon_feed, ScreenMsg::Key, &aus[0]).await;
+            let (kind0, cfg_payload) = tokio::time::timeout(Duration::from_secs(5), read_msg(&mut client_side))
+                .await
+                .expect("config must arrive on single frame without EOF (fps=30 holds frame 1)")
+                .unwrap();
+            assert_eq!(kind0, 0);
+            let cfg_json: serde_json::Value = serde_json::from_slice(&cfg_payload).unwrap();
+            assert_eq!(
+                (cfg_json["width"].as_u64(), cfg_json["height"].as_u64()),
+                (Some(expected.0), Some(expected.1)),
+                "config width/height must match SPS coded pixels for points={points:?}"
+            );
+            let (kind1, key_data) = tokio::time::timeout(Duration::from_secs(5), read_msg(&mut client_side))
+                .await
+                .expect("keyframe 1 must flush immediately with stdin open (fps=30 holds frame 1)")
+                .unwrap();
+            assert_eq!(kind1, 1);
+            assert!(!key_data.is_empty());
+
+            // Feed frame 2 (delta) while keeping the stream open: must also flush without waiting for frame 3 or EOF.
+            write_screen_msg(&mut daemon_feed, ScreenMsg::Delta, &aus[1]).await;
+            let (kind2, delta_data) = tokio::time::timeout(Duration::from_secs(5), read_msg(&mut client_side))
+                .await
+                .expect("delta frame 2 must flush immediately with stdin open")
+                .unwrap();
+            assert_eq!(kind2, 2);
+            assert!(!delta_data.is_empty());
+
+            drop(daemon_feed);
+            tokio::time::timeout(Duration::from_secs(5), hub_task).await.unwrap().unwrap();
+            tokio::time::timeout(Duration::from_secs(5), serve_task).await.unwrap().unwrap();
+        }
     }
 }

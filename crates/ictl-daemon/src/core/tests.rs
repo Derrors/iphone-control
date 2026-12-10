@@ -2017,6 +2017,71 @@ async fn client_cancel_during_uninstall_resolution_returns_not_sent_without_subm
         .await;
 }
 
+/// Read-only baseline test pinning all four historical `state.json` fixtures captured from untouched
+/// `v0.1.3` (`6812bee`), `v0.2.4` (`c0259b2`), `v0.3.2` (`e993319`), and `v0.3.8` (`044ca91`) encoders.
+#[test]
+fn legacy_state_fixtures_load_baseline() {
+    const UDID_A: &str = "00008130-00000000000000AA";
+    const UDID_B: &str = "00008020-00000000000000BB";
+    const SCREEN_A: ictl_protocol::ScreenSize = ictl_protocol::ScreenSize { width: 430.0, height: 932.0 };
+    const SCREEN_B: ictl_protocol::ScreenSize = ictl_protocol::ScreenSize { width: 768.0, height: 1024.0 };
+    const FIXTURES: [(&str, &str); 4] = [
+        ("v0_1_3", include_str!("../../testdata/legacy_state_v0_1_3.json")),
+        ("v0_2_4", include_str!("../../testdata/legacy_state_v0_2_4.json")),
+        ("v0_3_2", include_str!("../../testdata/legacy_state_v0_3_2.json")),
+        ("v0_3_8", include_str!("../../testdata/legacy_state_v0_3_8.json")),
+    ];
+
+    let dir = std::env::temp_dir().join(format!("ictl-pr4b3-baseline-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    for (tag, raw) in FIXTURES {
+        let path = dir.join(format!("{tag}.json"));
+        std::fs::write(&path, raw).unwrap();
+        let p = Persisted::load_checked(&path).unwrap_or_else(|e| panic!("{tag}: load failed: {e}"));
+        assert_eq!(p.team_id.as_deref(), Some("TEAM0000AA"), "{tag}");
+        assert_eq!(p.wda_bundle.as_deref(), Some("com.example.WebDriverAgentRunner.xctrunner"), "{tag}");
+        assert_eq!(p.profile_expires, Some(1_800_000_000), "{tag}");
+        assert_eq!(p.screen_for(Some(UDID_A)), Some(SCREEN_A), "{tag}: screen A");
+        assert!(p.last_resign_text().is_some(), "{tag}: resign text");
+
+        match tag {
+            "v0_1_3" => {
+                assert_eq!(p.selected_udid, None);
+                assert_eq!(p.screen_for(Some(UDID_B)), None);
+                assert_eq!(p.detached_all(), vec![]);
+            }
+            "v0_2_4" => {
+                assert_eq!(p.selected_udid.as_deref(), Some(UDID_A));
+                assert_eq!(
+                    p.resign_result,
+                    Some(ResignRecord { at: 1_796_551_200, error: Some("signing timeout".into()) })
+                );
+                assert_eq!(p.detached_for(UDID_A), Some(1024));
+                assert_eq!(p.detached_binding(UDID_A), None);
+            }
+            "v0_3_2" => {
+                assert_eq!(p.screen_for(Some(UDID_B)), Some(SCREEN_B));
+                assert_eq!(p.resign_result, Some(ResignRecord { at: 1_796_551_200, error: None }));
+                assert_eq!(p.detached_binding(UDID_A), Some((2001, LO)));
+                assert_eq!(p.detached_binding(UDID_B), Some((2002, LO)));
+            }
+            "v0_3_8" => {
+                assert_eq!(p.screen_for(Some(UDID_B)), Some(SCREEN_B));
+                assert_eq!(p.resign_result, Some(ResignRecord { at: 1_796_551_200, error: None }));
+                assert!(p.wifi_enabled(UDID_A) && p.wifi_enabled(UDID_B));
+                assert!(!p.wifi_is_blocked(UDID_A) && p.wifi_is_blocked(UDID_B));
+                assert_eq!(p.detached_binding(UDID_A), Some((3001, LO)));
+                assert_eq!(p.detached_binding(UDID_B), Some((3002, "fd35:a1::1".parse().unwrap())));
+                assert_eq!(p.ways_for(Some(UDID_A)), ButtonWays { home_via_xctest: true, lock_via_wda: false });
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 fn connect(g: &mut Inner, udid: &str, name: &str) {
     g.conn.connected.push(Endpoint {
         udid: udid.into(),

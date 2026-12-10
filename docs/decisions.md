@@ -273,3 +273,37 @@
 - **代价**：升级后仍持 `v1`/`v2` cookie 的旧浏览器会话会退回登录页重登一次；升级后再降级到 0.3.x 时旧版本无法读取精简后的持久化格式；加载期仍保留极薄的单向反序列化迁移分支。
 - **重新评估**：未来若引入新的磁盘/会话格式迁移，应显式区分「升级单向迁移」与「降级双写」，并为降级双写设定明确淘汰期限。
 
+## D27：控制台交给 Claude Code 的任务禁用用户/插件 hooks、技能命令与自动记忆，同时保留用户的登录与服务商配置（2026-12-10）
+
+- **背景**：与 D23（Codex 隔离）同样面临「提示词注入风险」——控制台任务里的 Claude Code 会读取手机屏幕上的第三方文本。此前 `agent.rs` 已通过 `--tools ""`、`--strict-mcp-config`、`--allowedTools mcp__iphone`、`--permission-mode dontAsk` 与 `--no-session-persistence` 去掉了内建工具和用户 MCP 服务，但未关闭用户/插件的 shell hooks、slash commands / skills 和自动记忆，本机假模型探针证实这些扩展仍会在每次手机任务与工具调用时触发。同时，Claude Code 的更强隔离参数（`--bare`、`--safe-mode`、`--restricted`、`--setting-sources ""`）会切断 OAuth 登录、屏蔽自定义服务商配置或连带禁用 `--mcp-config`，因此需要划清哪些参数可默认启用、哪些必须回避。
+- **结论**（用户 2026-12-10 确认，随 PR-4 合入）：
+  - **默认启用（安全且不破坏登录/自定义服务商）**：
+    - 在已有的 `--settings` 合并 JSON 中新增 `"disableAllHooks": true`、`"autoMemoryEnabled": false`、`"claudeInChromeDefaultEnabled": false`；
+    - 命令行追加 `--disable-slash-commands`，与已有的 `--strict-mcp-config`、`--tools ""`、`--allowedTools mcp__iphone`、`--permission-mode dontAsk`、`--no-session-persistence` 共同生效。
+  - **明确不启用**：
+    - 不启用 `--bare`（官方文档明确说明跳过 OAuth 与 keychain，会直接破坏订阅账号登录）；
+    - 不启用 `--safe-mode`（实测会连带清空 `--mcp-config`，导致手机 MCP 工具完全不可用）；
+    - 不启用 `--restricted` 与 `--setting-sources ""`（实测会忽略 `~/.claude/settings.json`，导致在其中配置自定义 `env` / `ANTHROPIC_BASE_URL` / `apiKeyHelper` / `model` 的用户直接报 `no_credential` 失败，且在不登录真实账号的约束下无法实证其对全部 OAuth 认证链路的影响）。
+- **依据**（在 Claude Code `2.1.340` 上使用独立临时 `HOME` + 本机假模型 `ANTHROPIC_BASE_URL` + 合成 hook/插件/命令探针实测，全程未触碰真实账号与 `~/.claude` 凭据）：
+  - **基线（改动前参数）**：`--tools ""` 与 `--strict-mcp-config` 已拦截全部内建工具、用户 `~/.claude.json` MCP 服务与插件 `.mcp.json` MCP 服务（模型可见工具仅剩 `mcp__iphone__*`）；**但** `~/.claude/settings.json` 中的 5 类用户 hooks（`SessionStart`/`UserPromptSubmit`/`PreToolUse`/`PostToolUse`/`Stop`）与合成插件的 hooks **全部实际触发执行**，同时加载了 47 个 slash commands、17 个 skills 与 `auto memory` 提示词。
+  - **启用本决策参数后（`--settings` 合并 + `--disable-slash-commands`）**：
+    - 用户 hooks 与插件 hooks 触发数降为 **0**；
+    - `slash_commands` 与 `skills` 数量均降为 **0**；
+    - 系统提示词不再注入 `auto memory`；
+    - 模型可见工具保持仅有 `mcp__iphone__*`；
+    - 写在合成 `~/.claude/settings.json` 里的 `model` 与 `env`（`ANTHROPIC_BASE_URL` / `ANTHROPIC_API_KEY`）**完整继承并正常完成请求**；
+    - 向 `--settings` 传入未知字段时 Claude Code 正常启动且其余已知字段照常生效，向前/向后版本兼容安全。
+  - **对照排除项实测**：
+    - `--safe-mode`：`init` 事件返回 `mcp_servers: []`、`api_tools: []`，手机工具完全消失；
+    - `--restricted` 与 `--setting-sources ""`：将自定义服务商与密钥放在 `~/.claude/settings.json` 的 `env` 中且不设进程环境变量时，两者均退出码 `1` 并报 `api_error: "no_credential"`（`Not logged in · Please run /login`），且丢弃了用户设置的 `model`。
+- **对用户的影响**：
+  - **无感保留**：用户的 Claude 订阅（OAuth）/ API 密钥、自定义代理或第三方服务商（`~/.claude/settings.json` 中的 `env`/`apiKeyHelper`/`model`）继续直接生效，无需像 Codex（D23）那样另配环境变量。
+  - **被屏蔽的扩展**：控制台发起的手机任务不再触发用户在 `~/.claude/settings.json` 或已装插件里配置的 hooks（如通知、日志、格式化脚本），也不再展开 `/skill` 或自定义斜杠命令、不再读写自动记忆。若你依赖某个个人 hook 来记录控制台手机任务，它不会再触发。
+  - **已知残余边界**：用户的全局 `~/.claude/CLAUDE.md` 与 `~/.claude/rules/*.md` 纯文本说明仍会随默认设置读入提示词（与 D23 保留 `~/.codex/AGENTS.md` 一致，不含工具也不执行命令）；若用户使用早于引入 `--disable-slash-commands` 的极老版本 Claude Code（低于 2.0.60），启动会报不认识该参数，升级 Claude Code 即可。
+- **自测方法（用户在真机/真实账号下验证）**：
+  1. **常规兼容性验证（OAuth / 自定义服务商）**：更新并重启控制台后，在控制台用 Claude Code 发一个简单只读任务（例如「看看现在前台是什么 App」），确认正常登录、模型符合个人设置、能调用 `iphone_*` 工具并正常结束；若你本地配了 Claude Code hooks，确认该次任务未触发 hook。
+  2. **若未来想自行评估 `--restricted` 是否兼容你的真实 OAuth 登录**：可在空目录手动试跑（不修改本程序）：
+     `claude -p --restricted --strict-mcp-config --mcp-config '{"mcpServers":{}}' --tools "" --disable-slash-commands --no-session-persistence -- "reply ok"`
+     观察你的 OAuth 登录、自定义 `model` 或第三方服务商配置是否仍能正常返回。
+- **重新评估**：若 Claude Code 未来提供「只读认证与模型设置、跳过 `CLAUDE.md`/`rules` 且保留 `--mcp-config`」的专用非交互隔离模式，或用户确认需要放弃 `~/.claude/settings.json` 继承以换取彻底屏蔽全局 `CLAUDE.md` 时，再评估进一步收紧。
+

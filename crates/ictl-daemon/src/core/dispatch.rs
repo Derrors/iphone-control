@@ -59,11 +59,11 @@ impl Daemon {
         if reset {
             return self.unlock_reset_now(&req, ctx.expect_udid.as_deref()).await;
         }
-        // a task limited to some apps: outside them, the action waits for the user (docs/task-control.md §2.6)
+        // Task action confirmation: scoped tasks check actions against their app scope, and destructive actions
+        // (`Check::Always`, e.g. `UninstallApp`) always ask for human confirmation even in unscoped tasks
+        // (docs/task-control.md §5.5)
         let mut gated = Gated::default();
-        if let crate::tasks::Admission::Actor(t) = &admission
-            && t.scoped()
-        {
+        if let crate::tasks::Admission::Actor(t) = &admission {
             match self.scope_gate(t, &req, ctx.task_step, ctx.expect_endpoint.as_deref(), &mut ctx.gone).await {
                 Ok(g) => gated = g,
                 Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
@@ -161,8 +161,10 @@ impl Daemon {
         }
     }
 
-    /// What an action of a scoped task touches, then [`crate::tasks::Task::check_scope`]. The device lock is only held
-    /// to look it up, not while the user decides (the user may take over meanwhile)
+    /// What an action of a task touches, then [`crate::tasks::Task::check_scope`]. Destructive
+    /// [`crate::tasks::Check::Always`] requests (such as `UninstallApp`) always ask even in unscoped tasks; all other
+    /// checks return immediately for unscoped tasks without acquiring the device lock. The device lock is only held to
+    /// look up the app, never while the user decides (the user may take over meanwhile).
     async fn scope_gate(
         &self,
         task: &crate::tasks::Task,
@@ -174,10 +176,12 @@ impl Daemon {
         use crate::tasks::{Check, Target};
         let Some(check) = crate::tasks::scope_check(req) else { return Ok(Gated::default()) };
         let target = match check {
+            Check::Always { action, detail } => Target::Always { action, detail },
+            _ if !task.scoped() => return Ok(Gated::default()),
+            Check::AlwaysWhenScoped { action, detail } => Target::AlwaysWhenScoped { action, detail },
             Check::Url(u) => Target::Url(u),
             // the page's app is checked once the page is picked, in the Web lane
             Check::Page => return Ok(Gated::default()),
-            Check::Always { action, detail } => Target::Always { action, detail },
             Check::Launch(app) => {
                 let mut g = self.lock_counted(gone, endpoint).await?;
                 Target::Launch(self.resolve_app(&mut g, &app).await.map_err(Response::error)?)

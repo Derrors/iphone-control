@@ -152,7 +152,10 @@
 - **PR-4D：其余性能与清洁项**
   - `ictl-ax/src/session.rs:482-488`：`pushes.receiver_count() > 0` 跳过生产路径无用的多 MB `treeDump` 转换，并 `LazyLock` 预编码 `"processDataFromHost:"`；
   - `ictl-video`：核实后修 `transcode.rs:440` 上报真实 SPS 编码像素尺寸与 `ffmpeg` `fps=30` 扣帧问题；
-  - `ictl-viewer`：`/api/events` 预渲染 `operate`/`view` 两份 JSON、`video.js` 改游标 + `subarray()`、实机模式关 `demo.js` 20 Hz 定时器；**先实测 `Auth::tokens()` 开销**再决定是否改 `spawn_blocking`；
+  - `ictl-viewer`（PR-4D-4）：
+    - 落地：`video.js` 抽出纯函数零拷贝游标分帧模块 `web/js/video-framer.js`（64 KiB 初始缓冲、`copyWithin` 原地紧缩、倍增扩容、`> 512 KiB` 排空后回缩、`subarray()` 零拷贝与 16 MiB 超长帧头即时拦截，网页端与 Node 测试共用同一份源码）；`demo.js` 删除顶层无条件 20 Hz `setInterval`，改为 `syncDemoSwTimer()` 仅在演示模式秒表计时可见时按需启停（实机模式 0 次空转唤醒）；
+    - **放弃 3a（`/api/events` 预渲染 `operate`/`view` 两份 JSON）**：核查 `events.rs:631-643`（`personalize_event`）与 `stream.rs:154` 注入的是 `{"name": token_name, "role": role}`，且前端 `web/js/info.js:7` 实际渲染 `S.login.name`（支持任意多命名令牌），全局无法只预渲染 `operate`/`view` 两份；且 `info` 仅 `406 B`、经去重仅在变更时发送，Release 实测当前 `from_str + to_string` 仅 **`1.73 µs / 订阅者`**（10 订阅者 `17.30 µs`，47 次分配），收益微乎其微、零必要增加维护面，双 Agent 复审决定放弃；
+    - **放弃 3d（`Auth::tokens()` 改 `spawn_blocking`）**：Release + 4-worker Tokio 实测为全面负优化——稳态单线程 `tokens()`（`Mutex + stat`，50k 次）均值仅 **`1.80 µs`**（p50 `1.79 µs` / p99 `1.87 µs`），完整 `check(cookie)` **`3.06 µs`**，仅令牌文件变化时的热重载（1 / 5 / 20 个令牌）为 `6.10 / 9.24 / 23.30 µs`；而 `spawn_blocking(noop)` 仅调度开销（10k 次）即均值 **`4.90 µs`**（p99 `8.40 µs`，为内联 `stat` 的 2.7 倍），`spawn_blocking(tokens())` 达 **`7.60 µs`**（慢 4.2 倍）；16 并发任务（16k 次）内联 **`52.0 ms`**（mean `49.90 µs` / p50 `30.25 µs`）亦快于 `spawn_blocking` **`56.2 ms`**（mean `54.93 µs` / p50 `54.12 µs`），且改异步会传染整条鉴权调用链，双 Agent 复审决定维持现状；
   - `ictl-daemon`：`screen_stream` 加 30 s 无进展写超时（清洁项）；`adopt`/`hidmark`/`lease`/`maintenance` 统一使用 `ictl-fs` 原子原语与 `symlink_metadata`。
 - **PR-4E：CI 与测试彻底化 + 卫生清理**
   - `.github/workflows/ci.yml` 增加默认特性 `cargo clippy`；Linux CI 安装 `ffmpeg` 并用环境变量开关禁止视频单测静默跳过（macOS runner 保持原逻辑）；`docs.yml` `pull_request.paths` 补 `Cargo.toml`；
@@ -210,7 +213,8 @@
 - 把 `plume_core` 的 `spawn_blocking + block_on` 改独立 `LocalSet` 线程（Tokio 推荐模式，换线程无新不变量收益）；
 - `jktcp` `SendUdp` 批量 flush（无实测收益、有乱序风险）；
 - `idevice` `Http2Client` `recv_buf` `drain`（16 KB `tmp` 下为线性非 O(N²)）与把 `default_timestamp` 改成从 0 起步的纯 `Instant`（重启必回跳）；
-- `ictl-daemon` 内部状态机模块（`core`/`supervise`/`switch`/`tools`）强拆多 crate 或给 35k 行滥加 getter/setter。
+- `ictl-daemon` 内部状态机模块（`core`/`supervise`/`switch`/`tools`）强拆多 crate 或给 35k 行滥加 getter/setter；
+- `ictl-viewer` 4D-3a（`/api/events` 全局预渲染 `operate`/`view` 两份 JSON：`personalize_event` 含任意多命名令牌的 `login.name`，且 `info` 变更频次低、Release 实测仅 `1.73 µs / 订阅者`）与 4D-3d（`Auth::tokens()` 改 `spawn_blocking`：Release 实测内联 `stat` 均值 `1.80 µs`、`spawn_blocking` 达 `7.60 µs` 且 16 并发 `52.0 ms` vs `56.2 ms` 为负优化）。
 
 ### 4.2 验收与治理约束
 - **双 Agent 分工**：一方开发、补测并提 PR，另一方独立评审与合并。

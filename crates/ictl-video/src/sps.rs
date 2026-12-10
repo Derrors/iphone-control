@@ -28,10 +28,66 @@ pub fn low_delay(avcc: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Encoded picture dimensions `(width, height)` in pixels from the first SPS in `avcC` (with frame cropping
+/// applied); `None` when `avcC` is malformed or has no readable SPS.
+pub fn coded_size(avcc: &[u8]) -> Option<(u32, u32)> {
+    if *avcc.first()? != 1 {
+        return None;
+    }
+    let n_sps = usize::from(*avcc.get(5)? & 0x1f);
+    if n_sps == 0 {
+        return None;
+    }
+    let len = usize::from(u16::from_be_bytes([*avcc.get(6)?, *avcc.get(7)?]));
+    let sps = avcc.get(8..8 + len)?;
+    sps_coded_size(sps)
+}
+
+fn sps_coded_size(nal: &[u8]) -> Option<(u32, u32)> {
+    let (&header, ebsp) = nal.split_first()?;
+    if header & 0x1f != 7 {
+        return None;
+    }
+    let rbsp = unescape(ebsp);
+    read(&rbsp)?.size
+}
+
+/// Computes cropped H.264 picture dimensions per ITU-T H.264 §7.4.2.1.1 / Table 6-1.
+fn calc_coded_size(
+    chroma_format_idc: u32,
+    separate_colour_plane: bool,
+    pic_width_in_mbs_minus1: u32,
+    pic_height_in_map_units_minus1: u32,
+    frame_mbs_only: bool,
+    crop: (u32, u32, u32, u32),
+) -> Option<(u32, u32)> {
+    let field_factor = if frame_mbs_only { 1u32 } else { 2u32 };
+    let chroma_array_type = if separate_colour_plane { 0 } else { chroma_format_idc };
+    let (crop_unit_x, crop_unit_y) = match chroma_array_type {
+        0 => (1u32, field_factor),
+        1 => (2, 2 * field_factor),
+        2 => (2, field_factor),
+        3 => (1, field_factor),
+        _ => return None,
+    };
+    let coded_w = pic_width_in_mbs_minus1.checked_add(1)?.checked_mul(16)?;
+    let coded_h = pic_height_in_map_units_minus1.checked_add(1)?.checked_mul(16)?.checked_mul(field_factor)?;
+    let trim_x = crop.0.checked_add(crop.1)?.checked_mul(crop_unit_x)?;
+    let trim_y = crop.2.checked_add(crop.3)?.checked_mul(crop_unit_y)?;
+    let width = coded_w.checked_sub(trim_x)?;
+    let height = coded_h.checked_sub(trim_y)?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
+
 /// What [`read`] found in an SPS
 #[derive(Debug, PartialEq)]
 struct Sps {
     max_num_ref_frames: u32,
+    /// Cropped picture dimensions `(width, height)` in pixels, when valid per H.264 §7.4.2.1.1
+    size: Option<(u32, u32)>,
     /// Bit position (in the RBSP) of the field to rewrite from: `bitstream_restriction_flag`, or
     /// `vui_parameters_present_flag` when there is no VUI
     cut: usize,
@@ -84,16 +140,18 @@ fn read(rbsp: &[u8]) -> Option<Sps> {
     r.u(8)?;
     r.u(8)?;
     r.ue()?;
+    let mut chroma_format_idc = 1u32;
+    let mut separate_colour_plane = false;
     if matches!(profile, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135) {
-        let chroma = r.ue()?;
-        if chroma == 3 {
-            r.u(1)?;
+        chroma_format_idc = r.ue()?;
+        if chroma_format_idc == 3 {
+            separate_colour_plane = r.u(1)? == 1;
         }
         r.ue()?;
         r.ue()?;
         r.u(1)?;
         if r.u(1)? == 1 {
-            for list in 0..if chroma == 3 { 12 } else { 8 } {
+            for list in 0..if chroma_format_idc == 3 { 12 } else { 8 } {
                 if r.u(1)? == 1 {
                     let (mut last, mut next) = (8i64, 8i64);
                     for _ in 0..if list < 6 { 16 } else { 64 } {
@@ -125,20 +183,25 @@ fn read(rbsp: &[u8]) -> Option<Sps> {
     }
     let max_num_ref_frames = r.ue()?;
     r.u(1)?;
-    r.ue()?;
-    r.ue()?;
-    if r.u(1)? == 0 {
+    let pic_width_in_mbs_minus1 = r.ue()?;
+    let pic_height_in_map_units_minus1 = r.ue()?;
+    let frame_mbs_only = r.u(1)? == 1;
+    if !frame_mbs_only {
         r.u(1)?;
     }
     r.u(1)?;
-    if r.u(1)? == 1 {
-        for _ in 0..4 {
-            r.ue()?;
-        }
-    }
+    let crop = if r.u(1)? == 1 { (r.ue()?, r.ue()?, r.ue()?, r.ue()?) } else { (0, 0, 0, 0) };
+    let size = calc_coded_size(
+        chroma_format_idc,
+        separate_colour_plane,
+        pic_width_in_mbs_minus1,
+        pic_height_in_map_units_minus1,
+        frame_mbs_only,
+        crop,
+    );
     let at_vui = r.pos;
     if r.u(1)? == 0 {
-        return Some(Sps { max_num_ref_frames, cut: at_vui, vui: false, reorder: None });
+        return Some(Sps { max_num_ref_frames, size, cut: at_vui, vui: false, reorder: None });
     }
     if r.u(1)? == 1 && r.u(8)? == 255 {
         r.u(32)?;
@@ -194,7 +257,7 @@ fn read(rbsp: &[u8]) -> Option<Sps> {
     } else {
         None
     };
-    Some(Sps { max_num_ref_frames, cut, vui: true, reorder })
+    Some(Sps { max_num_ref_frames, size, cut, vui: true, reorder })
 }
 
 /// Emulation prevention removed (`00 00 03` → `00 00`)
@@ -406,9 +469,14 @@ mod tests {
         let avcc = hex("0164002affe1000c2764002aac5680f8043fa95001000428ee3cb0fdf8f800");
         let sps = &avcc[8..20];
         let before = read(&unescape(&sps[1..])).unwrap();
-        assert_eq!(before, Sps { max_num_ref_frames: 1, cut: before.cut, vui: false, reorder: None });
+        assert_eq!(
+            before,
+            Sps { max_num_ref_frames: 1, size: Some((990, 2152)), cut: before.cut, vui: false, reorder: None }
+        );
+        assert_eq!(coded_size(&avcc), Some((990, 2152)));
 
         let fixed = low_delay(&avcc).unwrap();
+        assert_eq!(coded_size(&fixed), Some((990, 2152)));
         assert_eq!(&fixed[..6], &avcc[..6], "profile and level as they were");
         let len = usize::from(u16::from_be_bytes([fixed[6], fixed[7]]));
         let new_sps = &fixed[8..8 + len];
@@ -484,5 +552,104 @@ mod tests {
     fn unreadable_input_is_none() {
         assert_eq!(low_delay(&[1, 2]), None);
         assert_eq!(low_delay(&hex("0164002affe10002ff00")), None, "not an SPS");
+        assert_eq!(coded_size(&[]), None);
+        assert_eq!(coded_size(&[1, 2]), None);
+        assert_eq!(coded_size(&hex("0164002affe10002ff00")), None, "not an SPS");
+        assert_eq!(
+            coded_size(&hex("0264002affe1000c2764002aac5680f8043fa95001000428ee3cb0fdf8f800")),
+            None,
+            "bad version"
+        );
+        assert_eq!(coded_size(&hex("0164002affe00000")), None, "zero SPS");
+    }
+
+    #[test]
+    fn coded_size_matches_all_frozen_ffmpeg_fixtures() {
+        for f in fixtures::CODED_SIZE_FIXTURES {
+            let avcc = fixtures::decode_hex(f.avcc_hex);
+            assert_eq!(coded_size(&avcc), Some(f.size), "{}: raw avcC coded_size", f.name);
+            let fixed = low_delay(&avcc).unwrap_or_else(|| panic!("{}: low_delay failed", f.name));
+            assert_eq!(coded_size(&fixed), Some(f.size), "{}: low_delay avcC coded_size", f.name);
+        }
+    }
+
+    fn build_sps_avcc(
+        profile: u8,
+        chroma: u32,
+        separate_colour_plane: bool,
+        mb_w: u32,
+        mb_h: u32,
+        frame_mbs_only: bool,
+        crop: (u32, u32, u32, u32),
+    ) -> Vec<u8> {
+        let mut w = Writer::default();
+        for b in [profile, 0u8, 31u8] {
+            for i in (0..8).rev() {
+                w.bit(u32::from((b >> i) & 1));
+            }
+        }
+        w.ue(0); // seq_parameter_set_id
+        if matches!(profile, 100 | 110 | 122 | 244) {
+            w.ue(chroma);
+            if chroma == 3 {
+                w.bit(u32::from(separate_colour_plane));
+            }
+            w.ue(0); // bit_depth_luma_minus8
+            w.ue(0); // bit_depth_chroma_minus8
+            w.bit(0); // qpprime_y_zero_transform_bypass_flag
+            w.bit(0); // seq_scaling_matrix_present_flag
+        }
+        w.ue(0); // log2_max_frame_num_minus4
+        w.ue(2); // pic_order_cnt_type
+        w.ue(1); // max_num_ref_frames
+        w.bit(0); // gaps_in_frame_num_value_allowed_flag
+        w.ue(mb_w - 1);
+        w.ue(mb_h - 1);
+        w.bit(u32::from(frame_mbs_only));
+        if !frame_mbs_only {
+            w.bit(0); // mb_adaptive_frame_field_flag
+        }
+        w.bit(1); // direct_8x8_inference_flag
+        if crop != (0, 0, 0, 0) {
+            w.bit(1);
+            w.ue(crop.0);
+            w.ue(crop.1);
+            w.ue(crop.2);
+            w.ue(crop.3);
+        } else {
+            w.bit(0);
+        }
+        w.bit(0); // vui_parameters_present_flag
+        w.bit(1); // rbsp_stop_one_bit
+        let mut nal = vec![0x67];
+        nal.extend(escape(&w.finish()));
+        let len = u16::try_from(nal.len()).unwrap().to_be_bytes();
+        let mut avcc = vec![1, profile, 0, 31, 0xff, 0xe1, len[0], len[1]];
+        avcc.extend_from_slice(&nal);
+        avcc.push(0); // numOfPictureParameterSets
+        avcc
+    }
+
+    #[test]
+    fn coded_size_handles_monochrome_separate_colour_plane_and_rejects_malformed() {
+        // Monochrome (chroma_format_idc = 0): CropUnitX = 1, CropUnitY = 2 - frame_mbs_only_flag
+        let mono_prog = build_sps_avcc(100, 0, false, 2, 2, true, (1, 2, 3, 4));
+        assert_eq!(coded_size(&mono_prog), Some((29, 25)));
+        let mono_interlaced = build_sps_avcc(100, 0, false, 2, 2, false, (1, 2, 1, 2));
+        assert_eq!(coded_size(&mono_interlaced), Some((29, 58)));
+
+        // High 4:4:4 with separate_colour_plane_flag = 1 -> ChromaArrayType = 0: CropUnitX = 1, CropUnitY = 2 - fmo
+        let sep_interlaced = build_sps_avcc(244, 3, true, 2, 2, false, (1, 0, 1, 1));
+        assert_eq!(coded_size(&sep_interlaced), Some((31, 60)));
+
+        // Invalid chroma_format_idc (> 3) must return None
+        let bad_chroma = build_sps_avcc(100, 4, false, 2, 2, true, (0, 0, 0, 0));
+        assert_eq!(coded_size(&bad_chroma), None);
+
+        // Crop trimming entire width or overflowing height must return None instead of zero/underflow
+        let zero_w = build_sps_avcc(100, 1, false, 1, 1, true, (4, 4, 0, 0));
+        assert_eq!(coded_size(&zero_w), None);
+        let underflow_h = build_sps_avcc(100, 1, false, 1, 1, true, (0, 0, 5, 5));
+        assert_eq!(coded_size(&underflow_h), None);
     }
 }

@@ -20,9 +20,6 @@ pub(super) fn migrate_unlock_disabled(cfg: &Config, log: &EventLog) {
             "Changing the disabled record was cut short last time: auto-unlock stays disabled for {} to be safe",
             udid.as_deref().unwrap_or(ictl_l10n::tr!("所有设备", "every device"))
         )),
-        Ok(ictl_unlock::Migration::Shadow) => {
-            tracing::info!("auto-unlock disabled records had no shadow flag; written again")
-        }
         // nothing is trusted until it works: every device counts as disabled (`DisableStore::settled`), no record is
         // changed, and the next change (or start) tries again
         Err(e) => log.log(&ictl_l10n::log_trf!(

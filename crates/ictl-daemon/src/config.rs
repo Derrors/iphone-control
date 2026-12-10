@@ -679,9 +679,8 @@ impl Config {
         ictl_fs::create_dir_all_from(&self.root, &secrets)?;
         ictl_fs::FileLock::lock_exclusive(&secrets.join("passcodes.lock"))
     }
-    /// The single flag 0.3.2 and earlier kept for all devices; still written, as the shadow of
-    /// [`Self::unlock_disabled`], so a downgraded daemon keeps every device disabled
-    /// In the data root's `logs/` (the default instance's, where 0.3.2 looks), shared by every instance
+    /// Legacy single flag path (`logs/UNLOCK-DISABLED`) from 0.3.x / 0.4.1. No longer written or maintained; kept
+    /// solely so [`Self::unlock_disabled`] can perform one-time upgrade migration and remove it.
     pub fn unlock_disabled_flag(&self) -> PathBuf {
         self.root.join("logs/UNLOCK-DISABLED")
     }
@@ -706,8 +705,8 @@ impl Config {
     pub fn prepare_dirs(&self) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         // first, before any plain create_dir_all: the data directory and every directory above it made now, then
-        // secrets/ and logs/, each kept in its parent. Auto-unlock writes durably inside those (passcodes, disabled
-        // records, their shadow); a directory above them made by a plain call could be lost with a power cut,
+        // secrets/ and logs/, each kept in its parent. Auto-unlock writes durably inside secrets/ (passcodes,
+        // disabled records); a directory above them made by a plain call could be lost with a power cut,
         // taking them along ([`ictl_fs`])
         if self.root != self.data_dir {
             ictl_fs::create_tree(&self.root, &["secrets", "logs"])?;

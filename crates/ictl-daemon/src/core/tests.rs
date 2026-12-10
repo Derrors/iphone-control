@@ -1709,6 +1709,10 @@ async fn unlock_reset_re_enables_only_its_device() {
     std::fs::write(dir.join("logs/UNLOCK-DISABLED"), "1700000000 still locked after entering the whole passcode\n")
         .unwrap();
     let d = Daemon::new(Config::for_test(&dir));
+    assert!(
+        !dir.join("logs/UNLOCK-DISABLED").exists(),
+        "start-up migration removes the legacy flag after writing LEGACY"
+    );
     d.cfg.write_passcode(A, "1111").unwrap();
     d.cfg.write_passcode(B, "2222").unwrap();
     assert!(d.unlock_cfg(Some(A)).disabled_by_failure() && d.unlock_cfg(Some(B)).disabled_by_failure());
@@ -1719,7 +1723,7 @@ async fn unlock_reset_re_enables_only_its_device() {
     assert!(text.contains("re-enabled") && text.contains("older version"), "{text}");
     assert!(!d.unlock_cfg(Some(A)).disabled_by_failure());
     assert!(d.unlock_cfg(Some(B)).disabled_by_failure(), "B wasn't reset");
-    assert!(dir.join("logs/UNLOCK-DISABLED").is_file(), "a downgraded daemon still sees B disabled");
+    assert!(!dir.join("logs/UNLOCK-DISABLED").exists(), "shadow file is no longer written for downgrades");
     // B, the last device with a passcode: the older version's flag goes, a device connected later isn't disabled
     connect(&mut g, B, "iPad");
     let text = with_lang(Lang::En, || d.unlock_reset(&g, Some(B), None)).unwrap();

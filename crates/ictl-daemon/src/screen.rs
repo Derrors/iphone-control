@@ -23,7 +23,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use ictl_device::Tunnel;
@@ -36,9 +36,165 @@ use crate::protocol::{Response, SCREEN_KEYFRAME, ScreenMsg};
 use crate::tools::video_bitrate;
 
 /// Fastest rotation sampling interval (when active or after a rotation change) and idle cap (when unchanged and quiet).
-/// Once for all the pages watching ([`Daemon::sample_rotation`]), not once per page.
+/// Once for all the pages watching ([`RotationWatcher`]), not once per page.
 const ROTATION_MIN: Duration = Duration::from_secs(1);
 const ROTATION_MAX: Duration = Duration::from_secs(5);
+
+/// Single-lock coordinator for the shared interface-rotation sampler.
+///
+/// Replaces `Daemon::{rotation, rotation_sampling, rotation_wake}`:
+/// - Subscribing and starting the sampler happen under the same mutex as the zero-receiver stop check, eliminating
+///   lock-free double-check races.
+/// - Task exit, abort, or panic clears only its own `generation` via [`RunningGuard`], preventing permanent wedging
+///   or clearing a newly started generation.
+pub(crate) struct RotationWatcher {
+    tx: tokio::sync::watch::Sender<Option<u32>>,
+    wake: tokio::sync::Notify,
+    state: Mutex<WatcherState>,
+}
+
+impl Default for RotationWatcher {
+    fn default() -> Self {
+        Self { tx: tokio::sync::watch::channel(None).0, wake: tokio::sync::Notify::new(), state: Mutex::default() }
+    }
+}
+
+#[derive(Default)]
+struct WatcherState {
+    running: bool,
+    generation: u64,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+struct RunningGuard {
+    watcher: Weak<RotationWatcher>,
+    generation: u64,
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        if let Some(watcher) = self.watcher.upgrade() {
+            let mut st = watcher.lock();
+            if st.generation == self.generation {
+                st.running = false;
+                st.task = None;
+            }
+        }
+    }
+}
+
+impl Drop for RotationWatcher {
+    fn drop(&mut self) {
+        let task = self.lock().task.take();
+        if let Some(h) = task {
+            h.abort();
+        }
+    }
+}
+
+impl RotationWatcher {
+    fn lock(&self) -> std::sync::MutexGuard<'_, WatcherState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Wakes an idle-backed-off sampler immediately so the next poll runs at `min` interval.
+    pub(crate) fn wake(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Subscribes a viewer page to rotation updates and starts the single sampler task if it is not already running.
+    pub(crate) fn watch<F, Fut, A>(
+        self: &Arc<Self>,
+        min: Duration,
+        step: Duration,
+        max: Duration,
+        poll: F,
+        acting: A,
+    ) -> tokio::sync::watch::Receiver<Option<u32>>
+    where
+        F: Fn() -> Fut + 'static,
+        Fut: Future<Output = Option<u32>> + 'static,
+        A: Fn(Duration) -> bool + 'static,
+    {
+        let mut st = self.lock();
+        let mut rx = self.tx.subscribe();
+        // The rotation already known goes out first when joining an active sampler.
+        rx.mark_changed();
+        if !st.running {
+            st.running = true;
+            st.generation += 1;
+            let my_gen = st.generation;
+            // What an earlier sampler saw may be out of date by now.
+            self.tx.send_replace(None);
+            let weak = Arc::downgrade(self);
+            let handle = tokio::task::spawn_local(async move {
+                let _guard = RunningGuard { watcher: weak.clone(), generation: my_gen };
+                let mut interval = min;
+                let mut last: Option<u32> = None;
+                loop {
+                    let Some(watcher) = weak.upgrade() else { return };
+                    if watcher.stop_if_no_receivers(my_gen) {
+                        return;
+                    }
+                    match poll().await {
+                        Some(r) => {
+                            let changed = last != Some(r);
+                            last = Some(r);
+                            watcher.tx.send_if_modified(|v| v.replace(r) != Some(r));
+                            if changed || acting(max) {
+                                interval = min;
+                            } else {
+                                interval = (interval + step).min(max);
+                            }
+                        }
+                        None => {
+                            // Lock was busy or switching: stay responsive.
+                            interval = min;
+                        }
+                    }
+                    tokio::select! {
+                        () = tokio::time::sleep(interval) => {}
+                        () = watcher.wake.notified() => {
+                            interval = min;
+                        }
+                    }
+                }
+            });
+            st.task = Some(handle);
+        }
+        rx
+    }
+
+    fn stop_if_no_receivers(&self, expected_gen: u64) -> bool {
+        let mut st = self.lock();
+        if self.tx.receiver_count() == 0 {
+            if st.generation == expected_gen {
+                st.running = false;
+                st.task = None;
+            }
+            return true;
+        }
+        false
+    }
+
+    #[cfg(test)]
+    fn stop(&self) {
+        let task = {
+            let mut st = self.lock();
+            st.generation += 1;
+            st.running = false;
+            st.task.take()
+        };
+        if let Some(h) = task {
+            h.abort();
+        }
+    }
+
+    #[cfg(test)]
+    fn is_running(&self) -> bool {
+        self.lock().running
+    }
+}
 
 /// A media stream that closed under a page is waited for again after this long ([`Daemon::reopen_feed`])
 const REOPEN_AFTER: Duration = Duration::from_millis(200);
@@ -130,10 +286,7 @@ impl Daemon {
         let mut need_key = true;
         let mut codec: Option<String> = None;
         let mut rotation: Option<u32> = None;
-        let mut rotations = self.rotation.subscribe();
-        // the rotation already known goes out first
-        rotations.mark_changed();
-        self.sample_rotation();
+        let mut rotations = self.watch_rotation();
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         let mut buf = [0u8; 64];
         let revoked = pass.revoked();
@@ -223,52 +376,20 @@ impl Daemon {
         }
     }
 
-    /// Starts the one rotation sampler for all the watching pages unless it runs: it samples at [`ROTATION_MIN`]
-    /// while active or changing, backs off up to [`ROTATION_MAX`] while idle and unchanged, and wakes immediately on
-    /// [`Daemon::rotation_wake`] after actions. Publishes to [`Daemon::rotation`] while anyone subscribes, then stops.
-    fn sample_rotation(self: &Arc<Self>) {
-        use std::sync::atomic::Ordering::SeqCst;
-        if self.rotation_sampling.swap(true, SeqCst) {
-            return;
-        }
-        // what an earlier sampler saw may be out of date by now
-        self.rotation.send_replace(None);
-        let d = self.clone();
-        tokio::task::spawn_local(async move {
-            let mut interval = ROTATION_MIN;
-            let mut last: Option<u32> = None;
-            loop {
-                if d.rotation.receiver_count() == 0 {
-                    d.rotation_sampling.store(false, SeqCst);
-                    // a page that came just now saw the sampler still running: carry on for it
-                    if d.rotation.receiver_count() == 0 || d.rotation_sampling.swap(true, SeqCst) {
-                        return;
-                    }
-                }
-                match d.current_rotation().await {
-                    Some(r) => {
-                        let changed = last != Some(r);
-                        last = Some(r);
-                        d.rotation.send_if_modified(|v| v.replace(r) != Some(r));
-                        if changed || d.acting_now(ROTATION_MAX) {
-                            interval = ROTATION_MIN;
-                        } else {
-                            interval = (interval + Duration::from_secs(1)).min(ROTATION_MAX);
-                        }
-                    }
-                    None => {
-                        // Lock was busy or switching: stay responsive.
-                        interval = ROTATION_MIN;
-                    }
-                }
-                tokio::select! {
-                    () = tokio::time::sleep(interval) => {}
-                    () = d.rotation_wake.notified() => {
-                        interval = ROTATION_MIN;
-                    }
-                }
-            }
-        });
+    /// Subscribes to shared interface rotation updates and ensures the single rotation sampler is running.
+    fn watch_rotation(self: &Arc<Self>) -> tokio::sync::watch::Receiver<Option<u32>> {
+        let d_poll = self.clone();
+        let d_act = self.clone();
+        self.rotation.watch(
+            ROTATION_MIN,
+            Duration::from_secs(1),
+            ROTATION_MAX,
+            move || {
+                let d = d_poll.clone();
+                async move { d.current_rotation().await }
+            },
+            move |within| d_act.acting_now(within),
+        )
     }
 
     /// The fresh interface rotation, if this poll could measure it.
@@ -440,29 +561,389 @@ mod tests {
     /// One sampler however many pages watch; it stops once none does, and the next page starts it again
     #[tokio::test]
     async fn one_rotation_sampler_while_pages_watch() {
-        use std::sync::atomic::Ordering::SeqCst;
         let (d, dir) = test_daemon("stream-rotation-sampler");
         tokio::task::LocalSet::new()
             .run_until(async {
-                let pages: Vec<_> = (0..3).map(|_| d.rotation.subscribe()).collect();
-                for _ in &pages {
-                    d.sample_rotation();
-                }
-                assert!(d.rotation_sampling.load(SeqCst));
+                let pages: Vec<_> = (0..3).map(|_| d.watch_rotation()).collect();
+                assert!(d.rotation.is_running());
                 drop(pages);
                 tokio::time::timeout(ROTATION_MIN * 3, async {
-                    while d.rotation_sampling.load(SeqCst) {
+                    while d.rotation.is_running() {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                 })
                 .await
                 .expect("stops with the last page");
-                let _page = d.rotation.subscribe();
-                d.sample_rotation();
-                assert!(d.rotation_sampling.load(SeqCst));
+                let _page = d.watch_rotation();
+                assert!(d.rotation.is_running());
             })
             .await;
         crate::core::tests::cleanup_test_daemon(&d, dir);
+    }
+
+    /// A panic in `poll` or an explicit `stop()` resets the watcher cleanly via RAII without wedging future viewers,
+    /// and an aborted earlier generation's `RunningGuard` never wipes out a newly started generation.
+    #[tokio::test]
+    async fn rotation_watcher_recovers_after_sampler_panic_or_stop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                // (a) Panic inside `poll` resets `running = false` so the next subscriber restarts sampling.
+                let watcher = Arc::new(RotationWatcher::default());
+                let panicked = Arc::new(tokio::sync::Notify::new());
+                let rx1 = {
+                    let p = panicked.clone();
+                    watcher.watch(
+                        Duration::from_millis(5),
+                        Duration::from_millis(5),
+                        Duration::from_millis(50),
+                        move || {
+                            let p = p.clone();
+                            async move {
+                                p.notify_one();
+                                panic!("simulated rotation poll panic");
+                            }
+                        },
+                        |_| false,
+                    )
+                };
+                tokio::time::timeout(Duration::from_secs(1), panicked.notified()).await.expect("panic poll ran");
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(!watcher.is_running(), "RAII RunningGuard must clear running after poll panic");
+                drop(rx1);
+
+                let mut rx2 = watcher.watch(
+                    Duration::from_millis(5),
+                    Duration::from_millis(5),
+                    Duration::from_millis(50),
+                    || async { Some(90) },
+                    |_| false,
+                );
+                let seen = tokio::time::timeout(Duration::from_secs(1), async {
+                    loop {
+                        rx2.changed().await.unwrap();
+                        if let Some(r) = *rx2.borrow() {
+                            return r;
+                        }
+                    }
+                })
+                .await
+                .expect("restarted sampler after panic must deliver rotation");
+                assert_eq!(seen, 90);
+                drop(rx2);
+                watcher.stop();
+
+                // (b) `stop()` + new `watch()` while the earlier generation is mid-poll (so `abort()` cannot drop the
+                //     earlier generation synchronously before the new generation starts): when the earlier generation
+                //     unwinds on its next poll, its `RunningGuard::drop` must not clear the new generation's `running`.
+                let watcher = Arc::new(RotationWatcher::default());
+                let old_dropped = Arc::new(tokio::sync::Notify::new());
+                let rx_new_slot = Arc::new(Mutex::new(None));
+                let new_polls = Arc::new(AtomicUsize::new(0));
+                struct NotifyOnDrop(Arc<tokio::sync::Notify>);
+                impl Drop for NotifyOnDrop {
+                    fn drop(&mut self) {
+                        self.0.notify_one();
+                    }
+                }
+                let _rx_old = {
+                    let w = watcher.clone();
+                    let dropped = old_dropped.clone();
+                    let slot = rx_new_slot.clone();
+                    let c = new_polls.clone();
+                    watcher.watch(
+                        Duration::from_millis(5),
+                        Duration::from_millis(5),
+                        Duration::from_millis(50),
+                        move || {
+                            let w = w.clone();
+                            let dropped = dropped.clone();
+                            let slot = slot.clone();
+                            let c = c.clone();
+                            async move {
+                                let _on_drop = NotifyOnDrop(dropped);
+                                w.stop();
+                                let rx_new = w.watch(
+                                    Duration::from_secs(5),
+                                    Duration::from_secs(5),
+                                    Duration::from_secs(5),
+                                    move || {
+                                        let c = c.clone();
+                                        async move {
+                                            c.fetch_add(1, Ordering::SeqCst);
+                                            Some(180)
+                                        }
+                                    },
+                                    |_| false,
+                                );
+                                *slot.lock().unwrap() = Some(rx_new);
+                                // Reschedule this aborted task immediately so Tokio drops it (and its `RunningGuard`)
+                                // deterministically while the new generation is active.
+                                tokio::task::yield_now().await;
+                                unreachable!("aborted old generation must unwind before resuming")
+                            }
+                        },
+                        |_| false,
+                    )
+                };
+                tokio::time::timeout(Duration::from_secs(1), old_dropped.notified())
+                    .await
+                    .expect("aborted old sampler must unwind");
+                // One extra yield ensures `RunningGuard::drop` (outer frame of the aborted task) has completed.
+                tokio::task::yield_now().await;
+                assert!(
+                    watcher.is_running(),
+                    "aborted earlier generation's RunningGuard must not clear a newer generation"
+                );
+                // Joining as another subscriber must reuse the running generation instead of spawning a duplicate.
+                let dup_polls = Arc::new(AtomicUsize::new(0));
+                let _rx_join = {
+                    let c = dup_polls.clone();
+                    watcher.watch(
+                        Duration::from_secs(5),
+                        Duration::from_secs(5),
+                        Duration::from_secs(5),
+                        move || {
+                            let c = c.clone();
+                            async move {
+                                c.fetch_add(1, Ordering::SeqCst);
+                                Some(270)
+                            }
+                        },
+                        |_| false,
+                    )
+                };
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(dup_polls.load(Ordering::SeqCst), 0, "must not spawn duplicate sampler");
+                drop(rx_new_slot);
+            })
+            .await;
+    }
+
+    /// Multiple concurrent subscribers share one sampler, `wake()` breaks idle backoff immediately, and dropping all
+    /// subscribers stops the sampler cleanly so a subsequent subscriber can restart it.
+    #[tokio::test]
+    async fn rotation_watcher_deduplicates_subscribers_and_wakes_backed_off_sampler() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let watcher = Arc::new(RotationWatcher::default());
+                let polls = Arc::new(AtomicUsize::new(0));
+                let poll_done = Arc::new(tokio::sync::Notify::new());
+
+                // Three subscribers join concurrently: only the first spawns a sampler (deduplicated under the mutex).
+                let mut rx1 = {
+                    let polls = polls.clone();
+                    let done = poll_done.clone();
+                    watcher.watch(
+                        Duration::from_millis(5),
+                        Duration::from_secs(2),
+                        Duration::from_secs(5),
+                        move || {
+                            let polls = polls.clone();
+                            let done = done.clone();
+                            async move {
+                                let n = polls.fetch_add(1, Ordering::SeqCst) + 1;
+                                done.notify_one();
+                                // Polls 1-2 return 0 (triggering idle backoff to >2s); poll 3 returns 90 so the
+                                // post-wake change resets the interval to `min` (5ms) for fast shutdown below.
+                                Some(if n >= 3 { 90 } else { 0 })
+                            }
+                        },
+                        |_| false,
+                    )
+                };
+                let dup_polls = Arc::new(AtomicUsize::new(0));
+                let mut rx2 = {
+                    let c = dup_polls.clone();
+                    watcher.watch(
+                        Duration::from_millis(5),
+                        Duration::from_secs(2),
+                        Duration::from_secs(5),
+                        move || {
+                            let c = c.clone();
+                            async move {
+                                c.fetch_add(1, Ordering::SeqCst);
+                                Some(0)
+                            }
+                        },
+                        |_| false,
+                    )
+                };
+                let mut rx3 = {
+                    let c = dup_polls.clone();
+                    watcher.watch(
+                        Duration::from_millis(5),
+                        Duration::from_secs(2),
+                        Duration::from_secs(5),
+                        move || {
+                            let c = c.clone();
+                            async move {
+                                c.fetch_add(1, Ordering::SeqCst);
+                                Some(0)
+                            }
+                        },
+                        |_| false,
+                    )
+                };
+
+                // Wait for poll #1 (changed: None -> Some(0), interval=5ms) and poll #2 (unchanged -> backs off to 2.005s).
+                tokio::time::timeout(Duration::from_secs(1), poll_done.notified()).await.expect("poll #1");
+                tokio::time::timeout(Duration::from_secs(1), poll_done.notified()).await.expect("poll #2");
+                assert_eq!(dup_polls.load(Ordering::SeqCst), 0, "subscribers 2 and 3 must share the single sampler");
+                for rx in [&mut rx1, &mut rx2, &mut rx3] {
+                    assert_eq!(*rx.borrow_and_update(), Some(0));
+                }
+
+                // Yield so the sampler enters `select!` sleeping for >2s, then wake() must trigger poll #3 promptly.
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+                let before_wake = polls.load(Ordering::SeqCst);
+                let next_poll = poll_done.notified();
+                tokio::pin!(next_poll);
+                next_poll.as_mut().enable();
+                watcher.wake();
+                tokio::time::timeout(Duration::from_millis(300), next_poll)
+                    .await
+                    .expect("wake() must break idle backoff well before the 2s interval");
+                assert!(polls.load(Ordering::SeqCst) > before_wake);
+                for rx in [&mut rx1, &mut rx2, &mut rx3] {
+                    tokio::time::timeout(Duration::from_millis(300), rx.changed()).await.unwrap().unwrap();
+                    assert_eq!(*rx.borrow(), Some(90));
+                }
+
+                // Drop all subscribers: sampler stops cleanly after its 5ms post-change interval, and a new subscriber
+                // restarts it.
+                drop((rx1, rx2, rx3));
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while watcher.is_running() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("sampler stops once all subscribers drop");
+
+                let rx_again = watcher.watch(
+                    Duration::from_millis(5),
+                    Duration::from_millis(5),
+                    Duration::from_millis(50),
+                    || async { Some(90) },
+                    |_| false,
+                );
+                assert_eq!(
+                    *rx_again.borrow(),
+                    None,
+                    "restarting a stopped sampler must clear any stale cached rotation"
+                );
+                assert!(watcher.is_running(), "subsequent subscriber restarts the sampler");
+            })
+            .await;
+    }
+
+    /// A subscriber joining an already-running sampler immediately observes `has_changed() == true` with the known
+    /// rotation; `acting(max)` holds the interval at `min`; and `wake()` resets a backed-off interval back to `min`.
+    #[tokio::test]
+    async fn rotation_watcher_delivers_known_rotation_to_late_subscriber_and_tracks_backoff() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let watcher = Arc::new(RotationWatcher::default());
+                let poll_done = Arc::new(tokio::sync::Notify::new());
+                let acting = Arc::new(AtomicBool::new(true));
+
+                let mut rx1 = {
+                    let done = poll_done.clone();
+                    let act = acting.clone();
+                    watcher.watch(
+                        Duration::from_millis(5),
+                        Duration::from_millis(120),
+                        Duration::from_millis(500),
+                        move || {
+                            let done = done.clone();
+                            async move {
+                                done.notify_one();
+                                Some(90)
+                            }
+                        },
+                        move |_| act.load(Ordering::SeqCst),
+                    )
+                };
+
+                // Poll #1 publishes Some(90).
+                tokio::time::timeout(Duration::from_secs(1), poll_done.notified()).await.expect("poll #1");
+                assert_eq!(*rx1.borrow_and_update(), Some(90));
+
+                // M3: a late-joining subscriber immediately sees the already-known rotation as changed.
+                let dup_polls = Arc::new(AtomicUsize::new(0));
+                let mut rx_late = {
+                    let c = dup_polls.clone();
+                    watcher.watch(
+                        Duration::from_millis(5),
+                        Duration::from_millis(120),
+                        Duration::from_millis(500),
+                        move || {
+                            let c = c.clone();
+                            async move {
+                                c.fetch_add(1, Ordering::SeqCst);
+                                Some(270)
+                            }
+                        },
+                        |_| false,
+                    )
+                };
+                assert!(
+                    rx_late.has_changed().unwrap(),
+                    "late subscriber must see already-known rotation as changed via mark_changed()"
+                );
+                assert_eq!(*rx_late.borrow_and_update(), Some(90));
+                assert_eq!(dup_polls.load(Ordering::SeqCst), 0);
+
+                // M4: while `acting` is true, unchanged poll #2 keeps interval at `min` (5ms), so poll #3 arrives
+                // well within 60ms (vs 125ms if `acting` were ignored).
+                tokio::time::timeout(Duration::from_secs(1), poll_done.notified()).await.expect("poll #2");
+                let p3 = poll_done.notified();
+                tokio::pin!(p3);
+                p3.as_mut().enable();
+                tokio::time::timeout(Duration::from_millis(60), p3)
+                    .await
+                    .expect("acting(max) must keep unchanged polling at min interval");
+
+                // M5: stop acting and let unchanged polls back off to 485ms (5 -> 125 -> 245 -> 365 -> 485).
+                acting.store(false, Ordering::SeqCst);
+                for step in 0..4 {
+                    tokio::time::timeout(Duration::from_secs(1), poll_done.notified())
+                        .await
+                        .unwrap_or_else(|_| panic!("backoff poll #{step}"));
+                }
+                // Yield so the sampler enters `select!` sleeping for 485ms, then wake() triggers an immediate poll
+                // AND resets `interval` to `min` (5ms), so the NEXT unchanged poll runs in 125ms (well under 300ms)
+                // instead of staying capped at 500ms.
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+                let post_wake = poll_done.notified();
+                tokio::pin!(post_wake);
+                post_wake.as_mut().enable();
+                watcher.wake();
+                tokio::time::timeout(Duration::from_millis(150), post_wake)
+                    .await
+                    .expect("wake() must trigger immediate poll");
+
+                let after_reset = poll_done.notified();
+                tokio::pin!(after_reset);
+                after_reset.as_mut().enable();
+                tokio::time::timeout(Duration::from_millis(300), after_reset)
+                    .await
+                    .expect("wake() must reset backed-off interval back to min");
+
+                drop((rx1, rx_late));
+            })
+            .await;
     }
 
     /// While the device is held (an unlock), a page that goes away ends the wait for the next media stream at once,

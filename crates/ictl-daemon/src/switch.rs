@@ -1809,6 +1809,12 @@ mod tests {
                 timeout(Duration::from_secs(2), stream.revoked()).await.expect("handoff began draining");
                 drop(stream);
                 assert!(!d.is_select_latch_held());
+                // Let `drain_while_generation` consume the `released` wakeup triggered by `drop(stream)` and re-park
+                // on `in_flight`, so the wakeup below must come from `advance_attachment` / `close_for_shutdown`.
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(!handoff_task.is_finished(), "handoff must remain parked while in_flight is held");
 
                 // Keep `in_flight` HELD: drain must still wake immediately via `drain_while_generation`.
                 if trigger_shutdown {

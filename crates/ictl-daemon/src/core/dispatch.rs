@@ -333,12 +333,16 @@ impl Daemon {
     }
 
     /// A task's scope from names or bundle IDs: the bundle IDs, each once. `Err` names the app that isn't there
-    pub(crate) async fn resolve_scope(&self, apps: &[String]) -> crate::error::Result<Vec<String>> {
+    pub(crate) async fn resolve_scope(
+        &self,
+        latch: &crate::core::locks::SelectLatchGuard<'_>,
+        apps: &[String],
+    ) -> crate::error::Result<Vec<String>> {
         let apps: Vec<&str> = apps.iter().map(|a| a.trim()).filter(|a| !a.is_empty()).collect();
         if apps.is_empty() {
             return Ok(Vec::new());
         }
-        let mut g = self.inner.lock().await;
+        let mut g = latch.lock_inner_ref().await;
         let mut out: Vec<String> = Vec::new();
         for a in apps {
             let b = self.resolve_app(&mut g, a).await?;

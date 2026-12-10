@@ -43,6 +43,7 @@ pub(crate) mod conn;
 pub(crate) use conn::ConnectionState;
 mod dispatch;
 pub(crate) use dispatch::admit as dispatch_admit;
+pub(crate) mod locks;
 mod persist;
 pub(crate) use persist::backup_corrupt_file;
 #[cfg(test)]
@@ -506,7 +507,7 @@ impl Inner {
 pub struct Daemon {
     pub cfg: Config,
     pub log: EventLog,
-    pub(crate) inner: Mutex<Inner>,
+    pub(crate) inner: locks::InnerLock,
     snap: watch::Sender<Snapshot>,
     /// Replacing the published WDA route also ends the viewer streams using the old session.
     pub(crate) mjpeg_route: watch::Sender<Option<crate::mjpeg::PublishedRoute>>,
@@ -545,8 +546,8 @@ pub struct Daemon {
     /// heal tasks without burning the 6-hour `cert_heals` cooldown before a re-sign is actually initiated.
     pub(crate) cert_healing: std::sync::Mutex<HashSet<String>>,
     /// Held while the selected device changes, and while a task is opened (docs/dev/multi-instance-plan.md 4.1):
-    /// waited for before taking the device lock. Supervision checks this latch before taking `inner`.
-    pub(crate) select_latch: tokio::sync::Mutex<()>,
+    /// private to [`locks`] so callers only acquire it through the `select_latch -> inner` entry points.
+    pub(super) select_lock: locks::SelectLock,
     /// Background probe-lease retry coordinator ([`crate::claim::Claimer`]).
     pub(crate) claimer: Arc<crate::claim::Claimer>,
     /// At most this many other devices' details are read at once
@@ -931,7 +932,7 @@ impl Daemon {
         Arc::new(Self {
             cfg,
             log,
-            inner: Mutex::new(inner),
+            inner: locks::InnerLock::new(inner),
             snap,
             mjpeg_route: watch::channel(None).0,
             mux_session: watch::channel(0).0,
@@ -949,7 +950,7 @@ impl Daemon {
             gate: Arc::default(),
             resigning: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cert_healing: std::sync::Mutex::new(HashSet::new()),
-            select_latch: tokio::sync::Mutex::new(()),
+            select_lock: locks::SelectLock::default(),
             claimer: Arc::default(),
             probes: Arc::new(tokio::sync::Semaphore::new(crate::devices::PROBES_AT_ONCE)),
             forwards: Arc::default(),

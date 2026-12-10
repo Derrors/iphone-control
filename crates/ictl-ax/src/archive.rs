@@ -118,6 +118,314 @@ pub(crate) fn decode_root_string(bytes: &[u8]) -> Option<String> {
     }
 }
 
+/// Zero-copy top-level random-access view of an Apple `bplist00` binary plist.
+///
+/// Reads only the trailer, offset table entries, and specifically queried top-level objects so callers can inspect a
+/// few header fields of a multi-megabyte `NSKeyedArchiver` payload without parsing its `$objects` table or cloning
+/// embedded `NSData`. Every malformed, oversized, non-ASCII, or unsupported structure returns `None` so callers can
+/// safely fall back to full [`decode`].
+struct Bplist<'a> {
+    bytes: &'a [u8],
+    offset_size: u8,
+    ref_size: u8,
+    num_objects: u64,
+    top_object: u64,
+    offset_table_offset: usize,
+}
+
+impl<'a> Bplist<'a> {
+    fn parse(bytes: &'a [u8]) -> Option<Self> {
+        if bytes.len() < 40 || &bytes[..8] != b"bplist00" {
+            return None;
+        }
+        let trailer_start = bytes.len() - 32;
+        let trailer = &bytes[trailer_start..];
+        let offset_size = trailer[6];
+        let ref_size = trailer[7];
+        if !matches!(offset_size, 1 | 2 | 3 | 4 | 8) || !matches!(ref_size, 1 | 2 | 3 | 4 | 8) {
+            return None;
+        }
+        let num_objects = u64::from_be_bytes(trailer[8..16].try_into().ok()?);
+        let top_object = u64::from_be_bytes(trailer[16..24].try_into().ok()?);
+        let offset_table_offset = usize::try_from(u64::from_be_bytes(trailer[24..32].try_into().ok()?)).ok()?;
+        if offset_table_offset < 8 || offset_table_offset > trailer_start || top_object >= num_objects {
+            return None;
+        }
+        let offset_table_bytes = usize::try_from(num_objects.checked_mul(u64::from(offset_size))?).ok()?;
+        if offset_table_offset.checked_add(offset_table_bytes)? > trailer_start {
+            return None;
+        }
+        Some(Self { bytes, offset_size, ref_size, num_objects, top_object, offset_table_offset })
+    }
+
+    fn data_area(&self) -> &'a [u8] {
+        &self.bytes[..self.offset_table_offset]
+    }
+
+    fn read_uint(&self, buf: &[u8], pos: usize, size: u8) -> Option<u64> {
+        let n = usize::from(size);
+        let end = pos.checked_add(n)?;
+        let slice = buf.get(pos..end)?;
+        let mut raw = [0u8; 8];
+        raw[8 - n..].copy_from_slice(slice);
+        Some(u64::from_be_bytes(raw))
+    }
+
+    fn object_offset(&self, index: u64) -> Option<usize> {
+        if index >= self.num_objects {
+            return None;
+        }
+        let entry_off = usize::try_from(index.checked_mul(u64::from(self.offset_size))?).ok()?;
+        let pos = self.offset_table_offset.checked_add(entry_off)?;
+        let off = usize::try_from(self.read_uint(self.bytes, pos, self.offset_size)?).ok()?;
+        (8..self.offset_table_offset).contains(&off).then_some(off)
+    }
+
+    fn read_len(&self, marker_pos: usize, size_nibble: u8) -> Option<(usize, usize)> {
+        if size_nibble < 0x0f {
+            return Some((usize::from(size_nibble), marker_pos.checked_add(1)?));
+        }
+        let data = self.data_area();
+        let int_marker = *data.get(marker_pos.checked_add(1)?)?;
+        if int_marker & 0xf0 != 0x10 {
+            return None;
+        }
+        let exp = int_marker & 0x0f;
+        if exp > 3 {
+            return None;
+        }
+        let byte_len = 1u8 << exp;
+        let len_pos = marker_pos.checked_add(2)?;
+        let len = usize::try_from(self.read_uint(data, len_pos, byte_len)?).ok()?;
+        Some((len, len_pos.checked_add(usize::from(byte_len))?))
+    }
+
+    fn as_ascii_str(&self, index: u64) -> Option<&'a str> {
+        let data = self.data_area();
+        let pos = self.object_offset(index)?;
+        let marker = *data.get(pos)?;
+        if marker & 0xf0 != 0x50 {
+            return None;
+        }
+        let (len, body) = self.read_len(pos, marker & 0x0f)?;
+        let end = body.checked_add(len)?;
+        std::str::from_utf8(data.get(body..end)?).ok()
+    }
+
+    fn as_data(&self, index: u64) -> Option<&'a [u8]> {
+        let data = self.data_area();
+        let pos = self.object_offset(index)?;
+        let marker = *data.get(pos)?;
+        if marker & 0xf0 != 0x40 {
+            return None;
+        }
+        let (len, body) = self.read_len(pos, marker & 0x0f)?;
+        let end = body.checked_add(len)?;
+        data.get(body..end)
+    }
+
+    fn as_uid(&self, index: u64) -> Option<u64> {
+        let data = self.data_area();
+        let pos = self.object_offset(index)?;
+        let marker = *data.get(pos)?;
+        if marker & 0xf0 != 0x80 {
+            return None;
+        }
+        let n = marker & 0x0f;
+        if n >= 8 {
+            return None;
+        }
+        let byte_len = usize::from(n) + 1;
+        let start = pos.checked_add(1)?;
+        let end = start.checked_add(byte_len)?;
+        let mut raw = [0u8; 8];
+        raw[8 - byte_len..].copy_from_slice(data.get(start..end)?);
+        Some(u64::from_be_bytes(raw))
+    }
+
+    fn as_int(&self, index: u64) -> Option<i128> {
+        let data = self.data_area();
+        let pos = self.object_offset(index)?;
+        let marker = *data.get(pos)?;
+        let body = pos.checked_add(1)?;
+        match marker {
+            0x10 => Some(i128::from(*data.get(body)?)),
+            0x11 => {
+                let s = data.get(body..body.checked_add(2)?)?;
+                Some(i128::from(u16::from_be_bytes([s[0], s[1]])))
+            }
+            0x12 => {
+                let s = data.get(body..body.checked_add(4)?)?;
+                Some(i128::from(u32::from_be_bytes([s[0], s[1], s[2], s[3]])))
+            }
+            0x13 => {
+                let s = data.get(body..body.checked_add(8)?)?;
+                Some(i128::from(i64::from_be_bytes(s.try_into().ok()?)))
+            }
+            0x14 => {
+                let s = data.get(body..body.checked_add(16)?)?;
+                let val = i128::from_be_bytes(s.try_into().ok()?);
+                u64::try_from(val).ok().map(i128::from)
+            }
+            _ => None,
+        }
+    }
+
+    fn array_get(&self, arr_idx: u64, elem_idx: u64) -> Option<u64> {
+        let data = self.data_area();
+        let pos = self.object_offset(arr_idx)?;
+        let marker = *data.get(pos)?;
+        if marker & 0xf0 != 0xa0 {
+            return None;
+        }
+        let (len, body) = self.read_len(pos, marker & 0x0f)?;
+        let elem = usize::try_from(elem_idx).ok()?;
+        if elem >= len {
+            return None;
+        }
+        let ref_size = usize::from(self.ref_size);
+        let total_bytes = len.checked_mul(ref_size)?;
+        if body.checked_add(total_bytes)? > data.len() {
+            return None;
+        }
+        let ref_pos = body.checked_add(elem.checked_mul(ref_size)?)?;
+        let target = self.read_uint(data, ref_pos, self.ref_size)?;
+        (target < self.num_objects).then_some(target)
+    }
+
+    /// Looks up `key` in a small ASCII-keyed dictionary.
+    ///
+    /// Returns `None` if `dict_idx` is not a valid small ASCII-keyed dictionary (signaling fallback to full decode),
+    /// `Some(None)` if the dictionary is valid and omits `key`, or `Some(Some(val_idx))` if found.
+    fn dict_lookup(&self, dict_idx: u64, key: &str) -> Option<Option<u64>> {
+        const MAX_PROBE_DICT_ENTRIES: usize = 256;
+        let data = self.data_area();
+        let pos = self.object_offset(dict_idx)?;
+        let marker = *data.get(pos)?;
+        if marker & 0xf0 != 0xd0 {
+            return None;
+        }
+        let (len, body) = self.read_len(pos, marker & 0x0f)?;
+        if len > MAX_PROBE_DICT_ENTRIES {
+            return None;
+        }
+        let ref_size = usize::from(self.ref_size);
+        let keys_bytes = len.checked_mul(ref_size)?;
+        let vals_start = body.checked_add(keys_bytes)?;
+        let vals_end = vals_start.checked_add(keys_bytes)?;
+        if vals_end > data.len() {
+            return None;
+        }
+        let mut found = None;
+        for i in 0..len {
+            let k_ref = self.read_uint(data, body + i * ref_size, self.ref_size)?;
+            let v_ref = self.read_uint(data, vals_start + i * ref_size, self.ref_size)?;
+            if k_ref >= self.num_objects || v_ref >= self.num_objects {
+                return None;
+            }
+            let k = self.as_ascii_str(k_ref)?;
+            if k == key {
+                found = Some(v_ref);
+            }
+        }
+        Some(found)
+    }
+
+    fn dict_single_value(&self, dict_idx: u64) -> Option<u64> {
+        let data = self.data_area();
+        let pos = self.object_offset(dict_idx)?;
+        let marker = *data.get(pos)?;
+        if marker & 0xf0 != 0xd0 {
+            return None;
+        }
+        let (len, body) = self.read_len(pos, marker & 0x0f)?;
+        if len != 1 {
+            return None;
+        }
+        let ref_size = usize::from(self.ref_size);
+        let val_pos = body.checked_add(ref_size)?;
+        let val_ref = self.read_uint(data, val_pos, self.ref_size)?;
+        (val_ref < self.num_objects).then_some(val_ref)
+    }
+
+    fn resolve_uid(&self, objects_idx: u64, mut idx: u64) -> Option<u64> {
+        const MAX_UID_HOPS: usize = 4;
+        for _ in 0..MAX_UID_HOPS {
+            let Some(u) = self.as_uid(idx) else {
+                return Some(idx);
+            };
+            idx = self.array_get(objects_idx, u)?;
+        }
+        self.as_uid(idx).is_none().then_some(idx)
+    }
+
+    fn archive_root(&self) -> Option<(u64, u64)> {
+        let objects_idx = self.dict_lookup(self.top_object, "$objects")??;
+        let top_dict = self.dict_lookup(self.top_object, "$top")??;
+        let raw_root = match self.dict_lookup(top_dict, "root")? {
+            Some(v) => v,
+            None => self.dict_single_value(top_dict)?,
+        };
+        let root_idx = self.resolve_uid(objects_idx, raw_root)?;
+        Some((objects_idx, root_idx))
+    }
+
+    fn class_name(&self, objects_idx: u64, dict_idx: u64) -> Option<&'a str> {
+        let class_val = self.dict_lookup(dict_idx, "$class")??;
+        let class_uid = self.as_uid(class_val)?;
+        let class_dict = self.array_get(objects_idx, class_uid)?;
+        let name_val = self.dict_lookup(class_dict, "$classname")??;
+        self.as_ascii_str(name_val)
+    }
+
+    fn opt_int_field(&self, objects_idx: u64, dict_idx: u64, key: &str) -> Option<i64> {
+        match self.dict_lookup(dict_idx, key)? {
+            None => Some(0),
+            Some(raw_val) => {
+                let resolved = self.resolve_uid(objects_idx, raw_val)?;
+                if self.as_ascii_str(resolved) == Some("$null") {
+                    return Some(0);
+                }
+                self.as_int(resolved).map(|v| v as i64)
+            }
+        }
+    }
+}
+
+/// Borrows the raw inner byte slice from a `bplist00` `NSKeyedArchiver` wrapper whose root is `NSData` / `NSMutableData`
+/// without parsing the whole plist or cloning the embedded data. Returns `None` on non-`bplist00` or unexpected inputs
+/// so the caller falls back to full [`decode`].
+pub(crate) fn probe_root_data(bytes: &[u8]) -> Option<&[u8]> {
+    let bp = Bplist::parse(bytes)?;
+    let (objects_idx, root_idx) = bp.archive_root()?;
+    if let Some(data) = bp.as_data(root_idx) {
+        return Some(data);
+    }
+    let class = bp.class_name(objects_idx, root_idx)?;
+    if !matches!(class, "NSData" | "NSMutableData") {
+        return None;
+    }
+    let raw_data = bp.dict_lookup(root_idx, "NS.data")??;
+    let resolved = bp.resolve_uid(objects_idx, raw_data)?;
+    bp.as_data(resolved)
+}
+
+/// Probes only the top-level `(associatedRequestType, notification)` integers of a `bplist00`-archived
+/// `AXPTranslatorResponse` without walking `resultData` or parsing `$objects`.
+///
+/// Returns `None` if the input is not a `bplist00` `AXPTranslatorResponse` or any queried field has an unexpected
+/// representation, signaling the caller to fall back to full [`decode`].
+pub(crate) fn probe_response_header(inner_bytes: &[u8]) -> Option<(i64, i64)> {
+    let bp = Bplist::parse(inner_bytes)?;
+    let (objects_idx, root_idx) = bp.archive_root()?;
+    if bp.class_name(objects_idx, root_idx)? != "AXPTranslatorResponse" {
+        return None;
+    }
+    let request_type = bp.opt_int_field(objects_idx, root_idx, "associatedRequestType")?;
+    let notification = bp.opt_int_field(objects_idx, root_idx, "notification")?;
+    Some((request_type, notification))
+}
+
 /// Decodes one archive
 pub fn decode(bytes: &[u8]) -> Result<Obj> {
     decode_within(bytes, bytes.len().saturating_mul(BUDGET_PER_BYTE).saturating_add(BUDGET_FLOOR)).map(|(o, _)| o)
@@ -580,5 +888,138 @@ mod tests {
     fn ns_values_become_rects_and_points() {
         assert_eq!(numbers("{{20, 116.66666666666667}, {64.5, 40}}"), vec![20.0, 116.666_666_666_666_67, 64.5, 40.0]);
         assert_eq!(numbers("{215, -3e2}"), vec![215.0, -300.0]);
+    }
+
+    #[test]
+    fn bplist_top_level_probe_reads_response_header_and_falls_back_on_unexpected_inputs() {
+        // 1. Direct NSData + NSMutableData dict wrappers both borrow the exact inner slice.
+        let inner_attr = encode_attr_response(ObjectRef { pid: 10, id: 1, is_app: true }, 0, Some("hi"), &[]);
+        let wrapped_direct = encode_data(&inner_attr);
+        assert_eq!(probe_root_data(&wrapped_direct), Some(inner_attr.as_slice()));
+        assert_eq!(probe_response_header(&inner_attr), Some((crate::session::request::ATTRIBUTES, 0)));
+
+        let mut nsdata_dict = Dictionary::new();
+        nsdata_dict.insert("$class".into(), Value::Uid(Uid::new(2)));
+        nsdata_dict.insert("NS.data".into(), Value::Uid(Uid::new(3)));
+        let wrapped_mutable =
+            archive(vec![Value::Dictionary(nsdata_dict), class("NSMutableData"), Value::Data(inner_attr.clone())]);
+        assert_eq!(probe_root_data(&wrapped_mutable), Some(inner_attr.as_slice()));
+
+        // 2. TREE_DUMP (11) with a 2^60 DAG-explosion bomb in `resultData`: full `decode` rejects it,
+        //    while `probe_response_header` reads only top-level fields and identifies `(11, 0)` immediately.
+        const LEVELS: u64 = 60;
+        let resp_class_uid = 2 + LEVELS + 2;
+        let arr_class_uid = 2 + LEVELS + 1;
+        let mut resp = Dictionary::new();
+        resp.insert("$class".into(), Value::Uid(Uid::new(resp_class_uid)));
+        resp.insert("associatedRequestType".into(), Value::Integer(crate::session::request::TREE_DUMP.into()));
+        // Omit `notification` to verify absent field defaults to 0 (matching Response::from_obj).
+        resp.insert("resultData".into(), Value::Uid(Uid::new(2)));
+        let mut objects = vec![Value::Dictionary(resp)];
+        for i in 0..LEVELS {
+            let next = 2 + i + 1;
+            objects.push(ns_array(&[next, next], arr_class_uid));
+        }
+        objects.push(Value::String("leaf".into()));
+        objects.push(class("NSArray"));
+        objects.push(class("AXPTranslatorResponse"));
+        let bomb_tree_dump = archive(objects);
+        assert!(matches!(decode(&bomb_tree_dump), Err(AxError::Archive(_))));
+        assert_eq!(probe_response_header(&bomb_tree_dump), Some((crate::session::request::TREE_DUMP, 0)));
+
+        // 3. Notification with UID-indirect integer and `$null` `associatedRequestType`, plus negative 8-byte int.
+        let mut notif_resp = Dictionary::new();
+        notif_resp.insert("$class".into(), Value::Uid(Uid::new(2)));
+        notif_resp.insert("associatedRequestType".into(), Value::Uid(Uid::new(0))); // $null -> 0
+        notif_resp.insert("notification".into(), Value::Uid(Uid::new(3)));
+        let notif_bytes =
+            archive(vec![Value::Dictionary(notif_resp), class("AXPTranslatorResponse"), Value::Integer(42i64.into())]);
+        assert_eq!(probe_response_header(&notif_bytes), Some((0, 42)));
+
+        // Large payload (> 64 KiB, > 256 objects) exercises 4-byte offset_size, 2-byte ref_size, 4-byte data length,
+        // and 8-byte signed negative integer encoding as seen on real multi-MB iOS treeDumps.
+        let mut big_objects: Vec<Value> = Vec::with_capacity(310);
+        let big_resp_class_uid = 305u64;
+        let mut big_resp = Dictionary::new();
+        big_resp.insert("$class".into(), Value::Uid(Uid::new(big_resp_class_uid)));
+        big_resp.insert("associatedRequestType".into(), Value::Integer(crate::session::request::TREE_DUMP.into()));
+        big_resp.insert("notification".into(), Value::Integer((-1i64).into()));
+        big_resp.insert("resultData".into(), Value::Uid(Uid::new(2)));
+        big_objects.push(Value::Dictionary(big_resp));
+        big_objects.push(Value::Data(vec![0x5Au8; 70_000]));
+        for i in 0..302u32 {
+            big_objects.push(Value::String(format!("filler-element-{i}")));
+        }
+        big_objects.push(class("AXPTranslatorResponse"));
+        let big_inner = archive(big_objects);
+        let big_bp = Bplist::parse(&big_inner).unwrap();
+        assert!(big_bp.offset_size >= 4, "expected 4-byte offsets for >64KiB bplist, got {}", big_bp.offset_size);
+        assert!(big_bp.ref_size >= 2, "expected 2-byte refs for >256 objects, got {}", big_bp.ref_size);
+        let big_outer = encode_data(&big_inner);
+        assert_eq!(probe_root_data(&big_outer), Some(big_inner.as_slice()));
+        assert_eq!(probe_response_header(&big_inner), Some((crate::session::request::TREE_DUMP, -1)));
+
+        // 4. Fallback cases: XML plist, UTF-16 dict key, Real-encoded field, wrong class, cyclic UID, and
+        //    malformed/truncated bytes must all return `None` without panicking so callers fall back to full `decode`.
+        let xml_outer = {
+            let mut top = Dictionary::new();
+            top.insert("root".into(), Value::Data(inner_attr.clone()));
+            let mut d = Dictionary::new();
+            d.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+            d.insert("$objects".into(), Value::Array(vec![Value::String("$null".into())]));
+            d.insert("$top".into(), Value::Dictionary(top));
+            let mut out = Vec::new();
+            Value::Dictionary(d).to_writer_xml(&mut out).unwrap();
+            out
+        };
+        assert_eq!(probe_root_data(&xml_outer), None, "XML plist must trigger fallback");
+        assert_eq!(decode(&xml_outer).unwrap(), Obj::Data(inner_attr));
+
+        let mut utf16_key_resp = Dictionary::new();
+        utf16_key_resp.insert("$class".into(), Value::Uid(Uid::new(2)));
+        utf16_key_resp.insert("associatedRequestType".into(), Value::Integer(5i64.into()));
+        utf16_key_resp.insert("notification".into(), Value::Integer(0i64.into()));
+        utf16_key_resp.insert("备注".into(), Value::String("ok".into()));
+        let utf16_bytes = archive(vec![Value::Dictionary(utf16_key_resp), class("AXPTranslatorResponse")]);
+        assert_eq!(probe_response_header(&utf16_bytes), None, "UTF-16 dict key must fall back to full decode");
+        assert_eq!(decode(&utf16_bytes).unwrap().field("associatedRequestType").and_then(Obj::as_int), Some(5));
+
+        let mut real_resp = Dictionary::new();
+        real_resp.insert("$class".into(), Value::Uid(Uid::new(2)));
+        real_resp.insert("associatedRequestType".into(), Value::Real(4.0));
+        real_resp.insert("notification".into(), Value::Integer(0i64.into()));
+        let real_bytes = archive(vec![Value::Dictionary(real_resp), class("AXPTranslatorResponse")]);
+        assert_eq!(probe_response_header(&real_bytes), None, "Real field must fall back to full decode");
+        assert_eq!(decode(&real_bytes).unwrap().field("associatedRequestType").and_then(Obj::as_int), Some(4));
+
+        for flag in [true, false] {
+            let mut bool_notif = Dictionary::new();
+            bool_notif.insert("$class".into(), Value::Uid(Uid::new(2)));
+            bool_notif.insert("associatedRequestType".into(), Value::Integer(0i64.into()));
+            bool_notif.insert("notification".into(), Value::Boolean(flag));
+            let bool_bytes = archive(vec![Value::Dictionary(bool_notif), class("AXPTranslatorResponse")]);
+            assert_eq!(
+                probe_response_header(&bool_bytes),
+                None,
+                "Boolean notification ({flag}) must fall back to full decode"
+            );
+        }
+
+        let mut wrong_cls = Dictionary::new();
+        wrong_cls.insert("$class".into(), Value::Uid(Uid::new(2)));
+        wrong_cls.insert("associatedRequestType".into(), Value::Integer(11i64.into()));
+        let wrong_cls_bytes = archive(vec![Value::Dictionary(wrong_cls), class("SomeOtherClass")]);
+        assert_eq!(probe_response_header(&wrong_cls_bytes), None);
+
+        let cyclic_uid = archive(vec![Value::Uid(Uid::new(1))]);
+        assert_eq!(probe_root_data(&cyclic_uid), None);
+        assert_eq!(probe_response_header(&cyclic_uid), None);
+
+        for bad in
+            [&b""[..], &b"bplist00"[..], &[0u8; 64][..], &b"bplist00xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"[..]]
+        {
+            assert_eq!(probe_root_data(bad), None);
+            assert_eq!(probe_response_header(bad), None);
+        }
     }
 }

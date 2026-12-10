@@ -28,5 +28,7 @@ uuid.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
+apple-codesign = { version = "0.29.0", default-features = false }
+chrono.workspace = true
 getrandom = { version = "0.4", features = ["sys_rng"] }
 rustls.workspace = true

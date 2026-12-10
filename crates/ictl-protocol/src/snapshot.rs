@@ -172,12 +172,18 @@ pub struct PersistedView {
     pub wda_bundle: Option<String>,
     /// Profile expiry (Unix seconds)
     pub profile_expires: Option<u64>,
-    /// Portrait screen size of the last device (kept for backwards compatibility with older viewers)
+    /// Legacy portrait screen size (retained to decode snapshots from older daemons and fallback-only states;
+    /// omitted on the wire when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen: Option<ScreenSize>,
+    /// Legacy screen UDID (retained to decode snapshots from older daemons; no longer populated by current daemons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen_udid: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub screens: BTreeMap<String, ScreenSize>,
-    /// Legacy formatted resign string kept for downgrade compatibility
+    /// Legacy formatted resign string (retained to decode snapshots from older daemons or unparseable legacy strings;
+    /// omitted on the wire when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_resign: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resign_result: Option<ResignRecord>,
@@ -664,5 +670,49 @@ mod tests {
         assert!(legacy_read.persisted.loopback_wdas.is_empty());
         assert!(legacy_read.persisted.tunnel_wdas.is_empty());
         assert!(legacy_read.persisted.button_ways.is_empty());
+    }
+
+    #[test]
+    fn persisted_view_omits_unset_legacy_keys_and_decodes_in_v0_4_1_shape() {
+        /// Exact `PersistedView` definition shipped in `v0.4.1` (`58f63fa`, `crates/ictl-protocol/src/snapshot.rs:228`).
+        #[derive(Debug, Default, PartialEq, Deserialize)]
+        #[serde(default)]
+        struct V041PersistedView {
+            wda_bundle: Option<String>,
+            profile_expires: Option<u64>,
+            screen: Option<ScreenSize>,
+            screen_udid: Option<String>,
+            screens: BTreeMap<String, ScreenSize>,
+            last_resign: Option<String>,
+            resign_result: Option<ResignRecord>,
+            wifi_udids: BTreeSet<String>,
+        }
+
+        let view = PersistedView {
+            wda_bundle: Some("com.example.WebDriverAgentRunner.xctrunner".into()),
+            profile_expires: Some(1_800_000_000),
+            screen: None,
+            screen_udid: None,
+            screens: BTreeMap::from([("00008130-00000000000000AA".into(), ScreenSize { width: 430.0, height: 932.0 })]),
+            last_resign: None,
+            resign_result: Some(ResignRecord { at: 1_796_551_200, error: None }),
+            wifi_udids: BTreeSet::from(["00008130-00000000000000AA".into()]),
+        };
+        let encoded = serde_json::to_string(&view).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        let obj = val.as_object().unwrap();
+        for omitted in ["screen", "screen_udid", "last_resign"] {
+            assert!(!obj.contains_key(omitted), "legacy wire key `{omitted}` should be omitted when None: {val}");
+        }
+
+        let decoded: V041PersistedView = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.wda_bundle, view.wda_bundle);
+        assert_eq!(decoded.profile_expires, view.profile_expires);
+        assert_eq!(decoded.screen, None);
+        assert_eq!(decoded.screen_udid, None);
+        assert_eq!(decoded.screens, view.screens);
+        assert_eq!(decoded.last_resign, None);
+        assert_eq!(decoded.resign_result, view.resign_result);
+        assert_eq!(decoded.wifi_udids, view.wifi_udids);
     }
 }

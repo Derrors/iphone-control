@@ -15,6 +15,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - Downgrading back to 0.3.x is no longer supported; upgrading directly from older versions remains safe.
 - The control page no longer accepts legacy non-expiring `v1`/`v2` browser session cookies: browsers logged in before upgrading need to enter their login token once to receive a server-enforced 30-day `v3` session cookie.
 - After upgrading, the legacy `logs/UNLOCK-DISABLED` shadow file is removed once migration finishes; auto-unlock disable state is kept solely in per-device records under `secrets/unlock-disabled/` with unchanged safety semantics.
+- `state.json` no longer writes legacy compatibility keys (`screen`, `screen_udid`, `last_resign`, `detached_wda`, `detached_wdas`, `loopback_wdas`, `tunnel_wdas`): existing fields migrate one-way on startup (moving background WDA records into `wda-adopt/<UDID>.json`), and automatic-mode resume now reads `last_udid`. If you downgrade back to 0.4.x, automatic mode will not resume the last device.
 
 ## [0.4.1] - 2026-12-08
 

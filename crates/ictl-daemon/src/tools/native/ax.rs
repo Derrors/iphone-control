@@ -1086,7 +1086,7 @@ mod sparse_tests {
     async fn sparse_fast_path_preserves_app_and_springboard_alerts() {
         let (d, dir) = crate::core::tests::test_daemon("sparse-alerts");
         let mut g = d.inner.lock().await;
-        g.persisted.screen = Some(ictl_protocol::ScreenSize { width: 430.0, height: 932.0 });
+        g.persisted = serde_json::from_str(r#"{"screen":{"width":430.0,"height":932.0}}"#).unwrap();
         let make_alert = |label: &str| ictl_ax::Element {
             xc_type: 7, // Alert
             label: label.into(),

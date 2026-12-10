@@ -1,0 +1,37 @@
+{
+  "team_id": "TEAM0000AA",
+  "wda_bundle": "com.example.WebDriverAgentRunner.xctrunner",
+  "profile_expires": 1800000000,
+  "screen": {
+    "width": 768.0,
+    "height": 1024.0
+  },
+  "screen_udid": "00008020-00000000000000BB",
+  "screens": {
+    "00008020-00000000000000BB": {
+      "width": 768.0,
+      "height": 1024.0
+    },
+    "00008130-00000000000000AA": {
+      "width": 430.0,
+      "height": 932.0
+    }
+  },
+  "last_resign": "2026-12-06 10:00:00 成功",
+  "resign_result": {
+    "at": 1796551200
+  },
+  "selected_udid": "00008130-00000000000000AA",
+  "detached_wda": {
+    "udid": "00008020-00000000000000BB",
+    "pid": 2002
+  },
+  "detached_wdas": {
+    "00008020-00000000000000BB": 2002,
+    "00008130-00000000000000AA": 2001
+  },
+  "loopback_wdas": {
+    "00008020-00000000000000BB": 2002,
+    "00008130-00000000000000AA": 2001
+  }
+}

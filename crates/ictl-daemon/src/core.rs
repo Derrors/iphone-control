@@ -54,9 +54,9 @@ pub(crate) use dispatch::{TaskCheck, checks_endpoint, in_background};
 pub use ictl_protocol::DaemonSnapshot as Snapshot;
 pub(crate) use ictl_protocol::{DisplayGeometry, Elsewhere, InstanceIdentity};
 pub use persist::DeviceProfile;
-pub(crate) use persist::{ButtonWays, Persisted, wda_profile};
 #[cfg(test)]
-pub(crate) use persist::{DetachedWda, ResignRecord};
+pub(crate) use persist::ResignRecord;
+pub(crate) use persist::{ButtonWays, Persisted, wda_profile};
 
 /// 一次请求的附带条件（来自请求里的 [`ictl_protocol::CANCEL_ON_CLOSE`]、[`ictl_protocol::EXPECT_UDID`]）
 #[derive(Default)]
@@ -864,9 +864,27 @@ impl Daemon {
         Self::with_persisted(cfg, persisted)
     }
 
-    fn with_persisted(cfg: Config, persisted: Persisted) -> Arc<Self> {
+    fn with_persisted(cfg: Config, mut persisted: Persisted) -> Arc<Self> {
         let log = EventLog::new(&cfg.logs());
         unlock::migrate_unlock_disabled(&cfg, &log);
+        // Eagerly migrate legacy `detached_*` entries from `state.json` into `<data root>/wda-adopt/`
+        // (atomic create_new + fsync) before cleaning `state.json` under the daemon's lifecycle lock.
+        // Only save when at least one entry was drained (migrated or skipped as already present) so
+        // stopped legacy PIDs cannot resurrect on the next restart; if every entry failed, leave the
+        // file on disk untouched.
+        let migration =
+            persisted.migrate_legacy_detached_wdas(&cfg.adopt_dir(), &cfg.instance_id, cfg.instance.is_none());
+        if migration.drained_any()
+            && let Err(e) = persisted.try_save(&cfg.state_file())
+        {
+            tracing::warn!(
+                "{}",
+                ictl_l10n::log_trf!(
+                    "迁移旧后台 WDA 记录后清理 state.json 失败：{e}",
+                    "Cleaning up state.json after migrating legacy background WDA records failed: {e}"
+                )
+            );
+        }
         let now = Instant::now();
         let inner = Inner {
             persisted,

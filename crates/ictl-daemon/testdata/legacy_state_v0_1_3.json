@@ -1,0 +1,12 @@
+{
+  "team_id": "TEAM0000AA",
+  "wda_bundle": "com.example.WebDriverAgentRunner.xctrunner",
+  "profile_expires": 1800000000,
+  "screen": {
+    "width": 430.0,
+    "height": 932.0
+  },
+  "screen_udid": "00008130-00000000000000AA",
+  "last_resign": "2026-12-06 10:00:00 成功",
+  "selected_udid": null
+}

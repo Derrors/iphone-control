@@ -2,8 +2,8 @@
 //! with the daemon (that is the point: a restart or an update attaches to it again), so it is ended where it is no
 //! longer wanted: preparing a phone for native control, and `iphone-control service stop` / `uninstall`
 //! ([`end_recorded`], with the daemon stopped). Each phone keeps its own record, shared by every instance
-//! (`crate::adopt`; the default instance also keeps it in `Persisted::detached_wdas`, where 0.3.2 looks): switching
-//! to another device and back, or another instance taking the device over, attaches to it again.
+//! (`crate::adopt`): switching to another device and back, or another instance taking the device over, attaches to it
+//! again.
 
 use std::time::{Duration, Instant};
 
@@ -31,14 +31,24 @@ impl StoppedWda {
 }
 
 /// What a stop must find to end process `pid` ([`stop`])
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Expect<'a> {
     /// A shared record's process (`crate::adopt`): its creation identity, the executable and the start the phone
     /// reports, must be the one recorded. A record without them proves nothing: the process is left alone (the next
     /// launch ends it)
     Created { executable: Option<&'a str>, started: Option<&'a str> },
-    /// Only in an older version's `state.json`, for a device without any shared record: a WDA with that pid
+    /// A record migrated from a pre-0.4.2 `state.json` entry (`legacy_pid_only = true`): identify by WDA runner path
     Legacy,
+}
+
+/// Maps a shared `crate::adopt::Record` to the stop verification strategy (`Expect::Legacy` for PID-only records
+/// migrated from pre-0.4.2 `state.json`, `Expect::Created` for everything else).
+pub(crate) fn expect_for(record: &crate::adopt::Record) -> Expect<'_> {
+    if record.legacy_pid_only {
+        Expect::Legacy
+    } else {
+        Expect::Created { executable: record.executable.as_deref(), started: record.started.as_deref() }
+    }
 }
 
 /// The executable process `pid` runs, as the phone lists it
@@ -165,19 +175,9 @@ pub(crate) async fn stop(device: &ictl_device::Device, t: &mut Tunnel, pid: u64,
     }
 }
 
-/// A background WDA [`end_recorded`] is to end
-struct Recorded {
-    udid: String,
-    pid: u64,
-    exe: Option<String>,
-    started: Option<String>,
-    /// The shared record's generation and bundle; `None`: only in state.json, by an older version
-    shared: Option<(u64, String)>,
-}
-
 /// For `service stop` and `uninstall`, with the daemon stopped: ends the background WDAs this instance recorded
-/// (docs/dev/multi-instance-plan.md 4.5, 4.6): its own shared records (by its id, never by a name another instance
-/// may have had) and the default instance's older ones in state.json. Only on the devices whose lease it can take:
+/// (docs/dev/multi-instance-plan.md 4.5, 4.6) from `wda-adopt/` (after eagerly migrating any legacy `state.json`
+/// `detached_*` entries for the default instance via atomic `create_new`). Only on the devices whose lease it can take:
 /// - stopped or gone: the record goes;
 /// - still running: the record says `cleanup_pending`, for whoever controls the device next;
 /// - another instance holds the device: its record isn't touched, an intent asks that instance to end it.
@@ -188,28 +188,18 @@ pub async fn end_recorded(cfg: &Config) -> Vec<(String, StoppedWda)> {
     use crate::lease::{Claim, Holder};
     let path = cfg.state_file();
     let dir = cfg.adopt_dir();
-    let mut recorded: Vec<Recorded> = adopt::all(&dir)
-        .into_iter()
-        .filter(|(_, r)| r.owner_id == cfg.instance_id)
-        .map(|(udid, r)| Recorded {
-            udid,
-            pid: r.pid,
-            exe: r.executable,
-            started: r.started,
-            shared: Some((r.generation, r.bundle)),
-        })
-        .collect();
-    // an older version's record (state.json) only for a device with no shared record at all, readable or not: one
-    // there, of any instance, says what runs on the device now (another instance may have taken its WDA over)
-    let any = adopt::devices_recorded(&dir);
-    let state = Persisted::load(&path);
-    if cfg.instance.is_none() {
-        for (udid, pid) in state.detached_all() {
-            if !any.iter().any(|u| u.eq_ignore_ascii_case(&udid)) {
-                recorded.push(Recorded { udid, pid, exe: None, started: None, shared: None });
-            }
-        }
-    }
+    let mut state = Persisted::load(&path);
+    // Eagerly migrate pre-0.4.2 `detached_*` entries for the default instance into `wda-adopt/` via atomic
+    // `create_new` before reading `adopt::all`. Do NOT rewrite `state.json` here: `service stop` / `uninstall`
+    // only wait for the control socket to close without holding `ctl.lock`, while the daemon removes its socket
+    // before `SHUTDOWN_CONN_DRAIN` / `Daemon::shutdown` finish saving `state.json`. Leaving `state.json` cleanup
+    // to the next daemon start (`Daemon::with_persisted`, under `ctl.lock`) prevents racing a stopping daemon; if
+    // a stopped legacy PID is migrated once more before that cleanup, `Expect::Legacy` only signals a live WDA
+    // runner and safely treats a gone PID as `NotRunning`.
+    state.migrate_legacy_detached_wdas(&dir, &cfg.instance_id, cfg.instance.is_none());
+
+    let recorded: Vec<(String, adopt::Record)> =
+        adopt::all(&dir).into_iter().filter(|(_, r)| r.owner_id == cfg.instance_id).collect();
     if recorded.is_empty() {
         return Vec::new();
     }
@@ -224,11 +214,12 @@ pub async fn end_recorded(cfg: &Config) -> Vec<(String, StoppedWda)> {
         Err(e) => {
             let why =
                 ictl_l10n::trf!("别的维护操作正占着手机：{e}", "another maintenance operation holds the phones: {e}");
-            return recorded.into_iter().map(|r| (r.udid, StoppedWda::Failed(r.pid, why.clone()))).collect();
+            return recorded.into_iter().map(|(udid, r)| (udid, StoppedWda::Failed(r.pid, why.clone()))).collect();
         }
     };
     let mut out = Vec::new();
-    for Recorded { udid, pid, exe, started, shared } in recorded {
+    for (udid, rec) in recorded {
+        let pid = rec.pid;
         let Some(endpoint) = connected.iter().find(|d| d.udid.eq_ignore_ascii_case(&udid)) else {
             out.push((udid, StoppedWda::Failed(pid, ictl_l10n::tr!("没接着", "not connected").to_string())));
             continue;
@@ -237,18 +228,16 @@ pub async fn end_recorded(cfg: &Config) -> Vec<(String, StoppedWda)> {
             Ok(Claim::Got(l)) => l,
             Ok(Claim::Held(h)) => {
                 let by = h.and_then(|h| h.instance_name().map(str::to_owned)).unwrap_or_else(|| "?".into());
-                if let Some((generation, bundle)) = &shared {
-                    let i = Intent {
-                        owner_id: cfg.instance_id.clone(),
-                        generation: *generation,
-                        pid,
-                        bundle: bundle.clone(),
-                        record_owner: cfg.instance_id.clone(),
-                        started: started.clone(),
-                    };
-                    if let Err(e) = adopt::add_intent(&dir, &udid, &i) {
-                        tracing::warn!("asking for the background WDA of {udid} to be ended failed: {e}");
-                    }
+                let i = Intent {
+                    owner_id: cfg.instance_id.clone(),
+                    generation: rec.generation,
+                    pid,
+                    bundle: rec.bundle.clone(),
+                    record_owner: cfg.instance_id.clone(),
+                    started: rec.started.clone(),
+                };
+                if let Err(e) = adopt::add_intent(&dir, &udid, &i) {
+                    tracing::warn!("asking for the background WDA of {udid} to be ended failed: {e}");
                 }
                 let why = ictl_l10n::trf!(
                     "设备由实例 {by} 控制：交给它结束",
@@ -266,13 +255,15 @@ pub async fn end_recorded(cfg: &Config) -> Vec<(String, StoppedWda)> {
         // it was listed (no other instance took it over, wrote it again, or recorded one at all)
         // one that can't be read is left alone: not taken for none (which would let the older pid end something)
         let now = adopt::read(&dir, &udid);
-        let still_ours = match (&shared, &now) {
-            (Some((generation, _)), Ok(Some(r))) => {
-                r.owner_id == cfg.instance_id && r.generation == *generation && r.pid == pid && r.started == started
-            }
-            (None, Ok(None)) => !adopt::devices_recorded(&dir).iter().any(|u| u.eq_ignore_ascii_case(&udid)),
-            _ => false,
-        };
+        let still_ours = matches!(
+            now,
+            Ok(Some(r))
+                if r.owner_id == cfg.instance_id
+                    && r.generation == rec.generation
+                    && r.pid == pid
+                    && r.started == rec.started
+                    && r.legacy_pid_only == rec.legacy_pid_only
+        );
         if !still_ours {
             let why = ictl_l10n::tr!(
                 "这台设备上的后台 WDA 记录已经换了（别的实例接手了）：不动它",
@@ -284,10 +275,7 @@ pub async fn end_recorded(cfg: &Config) -> Vec<(String, StoppedWda)> {
         let device = ictl_device::Device::from_endpoint(endpoint);
         let s = match device.open_tunnel().await {
             Ok(mut t) => {
-                let expect = match &shared {
-                    Some(_) => Expect::Created { executable: exe.as_deref(), started: started.as_deref() },
-                    None => Expect::Legacy,
-                };
+                let expect = expect_for(&rec);
                 let s = stop(&device, &mut t, pid, expect).await;
                 t.close().await;
                 s
@@ -303,32 +291,19 @@ pub async fn end_recorded(cfg: &Config) -> Vec<(String, StoppedWda)> {
             Err(e) => StoppedWda::Failed(pid, e.to_string()),
         };
         // the lease is held: the record is this process's to change
-        if shared.is_some() {
-            let r = match &s {
-                StoppedWda::Ended(_) | StoppedWda::NotRunning(_) => adopt::remove(&dir, &udid),
-                StoppedWda::Failed(..) => match adopt::read(&dir, &udid) {
-                    Ok(Some(r)) if r.pid == pid => {
-                        adopt::write(&dir, &udid, adopt::Record { cleanup_pending: true, ..r }).map(drop)
-                    }
-                    other => other.map(drop),
-                },
-            };
-            if let Err(e) = r {
-                tracing::warn!("updating the background WDA record of {udid} failed: {e}");
-            }
+        let r = match &s {
+            StoppedWda::Ended(_) | StoppedWda::NotRunning(_) => adopt::remove(&dir, &udid),
+            StoppedWda::Failed(..) => match adopt::read(&dir, &udid) {
+                Ok(Some(r)) if r.pid == pid => {
+                    adopt::write(&dir, &udid, adopt::Record { cleanup_pending: true, ..r }).map(drop)
+                }
+                other => other.map(drop),
+            },
+        };
+        if let Err(e) = r {
+            tracing::warn!("updating the background WDA record of {udid} failed: {e}");
         }
         out.push((udid, s));
-    }
-    // read again: only what was dealt with here changes
-    let mut p = Persisted::load(&path);
-    let mut changed = false;
-    for (udid, s) in &out {
-        if let StoppedWda::Ended(pid) | StoppedWda::NotRunning(pid) = s {
-            changed |= p.forget_detached(udid, Some(*pid));
-        }
-    }
-    if changed {
-        p.save_async(path).await;
     }
     out
 }
@@ -379,5 +354,92 @@ mod tests {
         let procs = vec![(17, path.into())];
         assert_eq!(same_process(executable_of(&procs, 17).as_deref(), Some("1"), path, "1"), Same::Yes);
         assert_eq!(same_process(executable_of(&procs, 17).as_deref(), Some("2"), path, "1"), Same::Other);
+    }
+
+    #[test]
+    fn expect_for_routes_legacy_pid_only_to_legacy_and_normal_to_created() {
+        let migrated = crate::adopt::Record {
+            pid: 3001,
+            bundle: "com.example.WebDriverAgentRunner.xctrunner".into(),
+            team: Some("TEAM0000AA".into()),
+            executable: None,
+            started: None,
+            loopback: true,
+            tunnel_address: None,
+            owner_id: "default".into(),
+            generation: 1,
+            cleanup_pending: false,
+            legacy_pid_only: true,
+        };
+        assert_eq!(expect_for(&migrated), Expect::Legacy);
+
+        let normal = crate::adopt::Record {
+            executable: Some("/app/WebDriverAgentRunner-Runner".into()),
+            started: Some("786000000.5".into()),
+            legacy_pid_only: false,
+            ..migrated.clone()
+        };
+        assert_eq!(
+            expect_for(&normal),
+            Expect::Created { executable: Some("/app/WebDriverAgentRunner-Runner"), started: Some("786000000.5") }
+        );
+
+        let incomplete_non_legacy = crate::adopt::Record { legacy_pid_only: false, ..migrated };
+        assert_eq!(expect_for(&incomplete_non_legacy), Expect::Created { executable: None, started: None });
+    }
+
+    /// Entry-point 2 (`detached::end_recorded`, e.g. `service stop` before the new daemon ever starts):
+    /// eagerly migrates pre-0.4.2 `state.json` `detached_*` entries into `wda-adopt/<UDID>.json` via `create_new`
+    /// (without overwriting existing records and without rewriting `state.json`), and includes them in its output.
+    #[tokio::test]
+    async fn end_recorded_eagerly_migrates_legacy_state_json_for_default_instance() {
+        const UDID_A: &str = "00008130-00000000000000AA";
+        const UDID_B: &str = "00008020-00000000000000BB";
+        let dir = std::env::temp_dir().join(format!("ictl-end-recorded-migrate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw_v038 = include_str!("../testdata/legacy_state_v0_3_8.json");
+        std::fs::write(dir.join("state.json"), raw_v038).unwrap();
+
+        let cfg = Config::for_test(&dir);
+        let results = end_recorded(&cfg).await;
+        // Both synthetic devices were migrated and reported (not connected on host).
+        assert_eq!(results.len(), 2, "expected both migrated legacy devices: {results:?}");
+        assert!(results.iter().any(|(u, s)| u == UDID_A && matches!(s, StoppedWda::Failed(3001, _))));
+        assert!(results.iter().any(|(u, s)| u == UDID_B && matches!(s, StoppedWda::Failed(3002, _))));
+
+        let rec_a = crate::adopt::read(&cfg.adopt_dir(), UDID_A).unwrap().expect("A migrated");
+        assert_eq!(rec_a.pid, 3001);
+        assert!(rec_a.loopback && rec_a.tunnel_address.is_none() && rec_a.legacy_pid_only);
+        assert!(rec_a.executable.is_none() && rec_a.started.is_none());
+        assert_eq!(expect_for(&rec_a), Expect::Legacy);
+
+        let rec_b = crate::adopt::read(&cfg.adopt_dir(), UDID_B).unwrap().expect("B migrated");
+        assert_eq!(rec_b.pid, 3002);
+        assert!(
+            !rec_b.loopback && rec_b.tunnel_address == Some("fd35:a1::1".parse().unwrap()) && rec_b.legacy_pid_only
+        );
+        assert_eq!(expect_for(&rec_b), Expect::Legacy);
+
+        // `end_recorded` does not hold `ctl.lock`, so it must leave `state.json` untouched on disk.
+        assert_eq!(std::fs::read_to_string(dir.join("state.json")).unwrap(), raw_v038);
+
+        // Idempotent second call: generations stay unchanged (not overwritten).
+        let _ = end_recorded(&cfg).await;
+        assert_eq!(crate::adopt::read(&cfg.adopt_dir(), UDID_A).unwrap().unwrap().generation, rec_a.generation);
+        assert_eq!(crate::adopt::read(&cfg.adopt_dir(), UDID_B).unwrap().unwrap().generation, rec_b.generation);
+
+        // Named instance must NOT migrate legacy state.json entries.
+        let named_dir = std::env::temp_dir().join(format!("ictl-end-recorded-named-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&named_dir).unwrap();
+        std::fs::write(named_dir.join("state.json"), raw_v038).unwrap();
+        let mut named_cfg = Config::for_test(&named_dir);
+        named_cfg.instance = Some("second".into());
+        named_cfg.instance_id = "inst-second".into();
+        let named_results = end_recorded(&named_cfg).await;
+        assert!(named_results.is_empty(), "named instance must not migrate legacy state.json: {named_results:?}");
+        assert!(crate::adopt::all(&named_cfg.adopt_dir()).is_empty());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&named_dir).unwrap();
     }
 }

@@ -1,9 +1,10 @@
 //! 存到 `state.json` 的状态（不含秘密），以及 WDA 签名描述文件还剩多久
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 pub use ictl_protocol::{DeviceProfile, ResignRecord};
 use ictl_protocol::{PersistedView, ScreenSize};
@@ -17,53 +18,294 @@ pub(crate) struct ButtonWays {
     pub lock_via_wda: bool,
 }
 
-/// A background WDA process recorded in `state.json`.
+/// Legacy singular background WDA record read from pre-0.4.2 `state.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct DetachedWda {
-    pub udid: String,
-    pub pid: u64,
+struct DetachedWda {
+    udid: String,
+    pid: u64,
+}
+
+/// Which legacy `state.json` key a pending background WDA record came from, so a failed migration can be written
+/// back under that single original key with its exact legacy shape (no new format, never duplicated across keys).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LegacyWdaOrigin {
+    DetachedWda,
+    DetachedWdas,
+    LoopbackWdas,
+    TunnelWdas(IpAddr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingLegacyWda {
+    udid: String,
+    pid: u64,
+    origin: LegacyWdaOrigin,
+}
+
+impl PendingLegacyWda {
+    fn to_adopt_record(&self, persisted: &Persisted, owner_id: &str) -> crate::adopt::Record {
+        let (loopback, tunnel_address) = match self.origin {
+            LegacyWdaOrigin::TunnelWdas(addr) if addr.is_loopback() => (true, None),
+            LegacyWdaOrigin::TunnelWdas(addr) => (false, Some(addr)),
+            LegacyWdaOrigin::LoopbackWdas => (true, None),
+            LegacyWdaOrigin::DetachedWda | LegacyWdaOrigin::DetachedWdas => (false, None),
+        };
+        crate::adopt::Record {
+            pid: self.pid,
+            bundle: persisted.wda_bundle.clone().unwrap_or_default(),
+            team: persisted.team_id.clone(),
+            executable: None,
+            started: None,
+            loopback,
+            tunnel_address,
+            owner_id: owner_id.to_owned(),
+            generation: 0,
+            cleanup_pending: false,
+            legacy_pid_only: true,
+        }
+    }
+}
+
+/// Outcome of eagerly migrating legacy `detached_*` entries from `state.json` into `<data root>/wda-adopt/`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LegacyWdaMigration {
+    /// Records newly created under `wda-adopt/<UDID>.json` via atomic `create_new`.
+    pub migrated: usize,
+    /// Records skipped because `wda-adopt/<UDID>.json` already existed (never overwritten).
+    pub skipped_existing: usize,
+    /// Records whose migration failed and remain in memory to be written back under their original legacy key on save.
+    pub failed: usize,
+}
+
+impl LegacyWdaMigration {
+    /// Whether at least one legacy entry was drained (migrated or skipped because already present on disk),
+    /// meaning `state.json` on disk can now be rewritten cleanly without those drained entries.
+    pub(crate) fn drained_any(&self) -> bool {
+        self.migrated > 0 || self.skipped_existing > 0
+    }
+}
+
+/// Private disk representation used to decode both current and pre-0.4.2 `state.json` schemas and to encode the
+/// clean current schema (writing legacy `detached_*` keys solely when a migration attempt failed).
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct RawPersisted {
+    team_id: Option<String>,
+    wda_bundle: Option<String>,
+    profile_expires: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    screen: Option<ScreenSize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    screen_udid: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    screens: BTreeMap<String, ScreenSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_udid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_resign: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resign_result: Option<ResignRecord>,
+    selected_udid: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    wifi_udids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    wifi_blocked: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detached_wda: Option<DetachedWda>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    detached_wdas: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    loopback_wdas: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tunnel_wdas: BTreeMap<String, (u64, IpAddr)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    button_ways: BTreeMap<String, ButtonWays>,
+}
+
+/// Parses a legacy `last_resign` string written by pre-0.4.2 daemons (`"YYYY-MM-DD HH:MM:SS 成功"` or
+/// `"YYYY-MM-DD HH:MM:SS 失败：<reason>"`, UTC) into a structured [`ResignRecord`].
+fn parse_legacy_last_resign(s: &str) -> Option<ResignRecord> {
+    let ts_str = s.get(..19)?;
+    let rest = s.get(19..)?;
+    let at = ictl_protocol::time::parse_utc(ts_str)?;
+    if rest == " 成功" {
+        Some(ResignRecord { at, error: None })
+    } else {
+        rest.strip_prefix(" 失败：").map(|err| ResignRecord { at, error: Some(err.to_owned()) })
+    }
+}
+
+fn collect_pending_legacy_wdas(raw: &RawPersisted) -> Vec<PendingLegacyWda> {
+    let mut out: Vec<PendingLegacyWda> = Vec::new();
+    let mut push_if_new = |udid: String, pid: u64, origin: LegacyWdaOrigin| {
+        if !out.iter().any(|e| e.udid.eq_ignore_ascii_case(&udid)) {
+            out.push(PendingLegacyWda { udid, pid, origin });
+        }
+    };
+    let binding_origin = |udid: &str, pid: u64, fallback: LegacyWdaOrigin| -> LegacyWdaOrigin {
+        // Priority: tunnel_wdas > loopback_wdas > fallback (no binding / every interface).
+        if let Some((_, &(_, addr))) =
+            raw.tunnel_wdas.iter().find(|(k, (p, _))| k.eq_ignore_ascii_case(udid) && *p == pid)
+        {
+            LegacyWdaOrigin::TunnelWdas(addr)
+        } else if raw.loopback_wdas.iter().any(|(k, p)| k.eq_ignore_ascii_case(udid) && *p == pid) {
+            LegacyWdaOrigin::LoopbackWdas
+        } else {
+            fallback
+        }
+    };
+
+    for (udid, &pid) in &raw.detached_wdas {
+        let origin = binding_origin(udid, pid, LegacyWdaOrigin::DetachedWdas);
+        push_if_new(udid.clone(), pid, origin);
+    }
+    if let Some(d) = &raw.detached_wda {
+        let origin = binding_origin(&d.udid, d.pid, LegacyWdaOrigin::DetachedWda);
+        push_if_new(d.udid.clone(), d.pid, origin);
+    }
+    // Standalone binding entries written back after a previous failed migration attempt.
+    for (udid, &(pid, addr)) in &raw.tunnel_wdas {
+        push_if_new(udid.clone(), pid, LegacyWdaOrigin::TunnelWdas(addr));
+    }
+    for (udid, &pid) in &raw.loopback_wdas {
+        push_if_new(udid.clone(), pid, LegacyWdaOrigin::LoopbackWdas);
+    }
+    out
 }
 
 /// Non-secret daemon state persisted to `state.json`.
 ///
-/// The disk schema is kept backwards- and forwards-compatible across upgrades and downgrades.
-/// External control-socket snapshots expose only the narrow read-only projection [`PersistedView`]
+/// Deserializes legacy pre-0.4.2 keys via [`RawPersisted`] with one-way in-memory migration, and serializes only
+/// the clean current schema (writing back legacy `detached_*` keys solely when eager migration to `wda-adopt/`
+/// failed). External control-socket snapshots expose only the narrow read-only projection [`PersistedView`]
 /// produced by [`Persisted::to_wire`].
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(from = "RawPersisted")]
 pub(crate) struct Persisted {
     pub team_id: Option<String>,
     pub wda_bundle: Option<String>,
     /// Profile expiry (Unix seconds)
     pub profile_expires: Option<u64>,
-    /// Portrait screen size of the last device (kept for backwards compatibility)
-    pub screen: Option<ScreenSize>,
-    pub screen_udid: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub screens: BTreeMap<String, ScreenSize>,
-    /// Legacy formatted resign string kept for downgrade compatibility
-    pub last_resign: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Last device that became ready / recorded a screen size (used to resume in automatic mode).
+    pub last_udid: Option<String>,
     pub resign_result: Option<ResignRecord>,
     pub selected_udid: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub wifi_udids: BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub wifi_blocked: BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detached_wda: Option<DetachedWda>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub detached_wdas: BTreeMap<String, u64>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub loopback_wdas: BTreeMap<String, u64>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub tunnel_wdas: BTreeMap<String, (u64, std::net::IpAddr)>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub button_ways: BTreeMap<String, ButtonWays>,
+    /// In-memory-only fallback for a very old `state.json` that stored `screen` without `screen_udid`. Never written back.
+    legacy_screen: Option<ScreenSize>,
+    /// In-memory-only fallback for a legacy `last_resign` string that could not be parsed into `resign_result`. Never written back.
+    legacy_last_resign: Option<String>,
+    /// Legacy `detached_*` WDA entries loaded from `state.json` awaiting eager migration into `wda-adopt/<UDID>.json`
+    /// (or retained after a failed migration so `save` writes only those failed entries back to their original key).
+    pending_legacy_wdas: Vec<PendingLegacyWda>,
     /// Set when an existing `state.json` failed to load (non-`NotFound` I/O error or backup failure): prevents
     /// subsequent saves from silently overwriting the unreadable file with an empty state.
-    #[serde(skip)]
     pub(crate) save_blocked: bool,
+}
+
+impl From<RawPersisted> for Persisted {
+    fn from(raw: RawPersisted) -> Self {
+        let pending_legacy_wdas = collect_pending_legacy_wdas(&raw);
+
+        let mut screens = raw.screens;
+        let mut last_udid = raw.last_udid;
+        let mut legacy_screen = None;
+        match (raw.screen, raw.screen_udid) {
+            (Some(size), Some(udid)) => {
+                if !screens.keys().any(|k| k.eq_ignore_ascii_case(&udid)) {
+                    screens.insert(udid.clone(), size);
+                }
+                if last_udid.is_none() {
+                    last_udid = Some(udid);
+                }
+            }
+            (None, Some(udid)) => {
+                if last_udid.is_none() {
+                    last_udid = Some(udid);
+                }
+            }
+            (Some(size), None) => {
+                legacy_screen = Some(size);
+            }
+            (None, None) => {}
+        }
+
+        let mut resign_result = raw.resign_result;
+        let mut legacy_last_resign = None;
+        if resign_result.is_none()
+            && let Some(raw_resign) = raw.last_resign
+        {
+            match parse_legacy_last_resign(&raw_resign) {
+                Some(rec) => resign_result = Some(rec),
+                None => legacy_last_resign = Some(raw_resign),
+            }
+        }
+
+        Self {
+            team_id: raw.team_id,
+            wda_bundle: raw.wda_bundle,
+            profile_expires: raw.profile_expires,
+            screens,
+            last_udid,
+            resign_result,
+            selected_udid: raw.selected_udid,
+            wifi_udids: raw.wifi_udids,
+            wifi_blocked: raw.wifi_blocked,
+            button_ways: raw.button_ways,
+            legacy_screen,
+            legacy_last_resign,
+            pending_legacy_wdas,
+            save_blocked: false,
+        }
+    }
+}
+
+impl Serialize for Persisted {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut raw = RawPersisted {
+            team_id: self.team_id.clone(),
+            wda_bundle: self.wda_bundle.clone(),
+            profile_expires: self.profile_expires,
+            screen: None,
+            screen_udid: None,
+            screens: self.screens.clone(),
+            last_udid: self.last_udid.clone(),
+            last_resign: None,
+            resign_result: self.resign_result.clone(),
+            selected_udid: self.selected_udid.clone(),
+            wifi_udids: self.wifi_udids.clone(),
+            wifi_blocked: self.wifi_blocked.clone(),
+            detached_wda: None,
+            detached_wdas: BTreeMap::new(),
+            loopback_wdas: BTreeMap::new(),
+            tunnel_wdas: BTreeMap::new(),
+            button_ways: self.button_ways.clone(),
+        };
+        for entry in &self.pending_legacy_wdas {
+            match entry.origin {
+                LegacyWdaOrigin::DetachedWda => {
+                    if raw.detached_wda.is_none() {
+                        raw.detached_wda = Some(DetachedWda { udid: entry.udid.clone(), pid: entry.pid });
+                    } else {
+                        raw.detached_wdas.insert(entry.udid.clone(), entry.pid);
+                    }
+                }
+                LegacyWdaOrigin::DetachedWdas => {
+                    raw.detached_wdas.insert(entry.udid.clone(), entry.pid);
+                }
+                LegacyWdaOrigin::LoopbackWdas => {
+                    raw.loopback_wdas.insert(entry.udid.clone(), entry.pid);
+                }
+                LegacyWdaOrigin::TunnelWdas(addr) => {
+                    raw.tunnel_wdas.insert(entry.udid.clone(), (entry.pid, addr));
+                }
+            }
+        }
+        raw.serialize(serializer)
+    }
 }
 
 impl Persisted {
@@ -72,10 +314,10 @@ impl Persisted {
         PersistedView {
             wda_bundle: self.wda_bundle.clone(),
             profile_expires: self.profile_expires,
-            screen: self.screen,
-            screen_udid: self.screen_udid.clone(),
+            screen: self.legacy_screen,
+            screen_udid: None,
             screens: self.screens.clone(),
-            last_resign: self.last_resign.clone(),
+            last_resign: if self.resign_result.is_none() { self.legacy_last_resign.clone() } else { None },
             resign_result: self.resign_result.clone(),
             wifi_udids: self.wifi_udids.clone(),
         }
@@ -91,8 +333,7 @@ impl Persisted {
             .iter()
             .chain(self.screens.keys())
             .chain(self.button_ways.keys())
-            .chain(self.detached_wdas.keys())
-            .chain(self.screen_udid.iter())
+            .chain(self.last_udid.iter())
             .chain(self.selected_udid.iter())
             .find(|u| u.eq_ignore_ascii_case(q))
             .cloned()
@@ -100,17 +341,17 @@ impl Persisted {
 
     /// Recorded screen size for `udid`.
     pub(crate) fn screen_for(&self, udid: Option<&str>) -> Option<ScreenSize> {
-        ictl_protocol::screen_for_fields(&self.screens, self.screen, self.screen_udid.as_deref(), udid)
+        ictl_protocol::screen_for_fields(&self.screens, self.legacy_screen, None, udid)
     }
 
-    /// Records `udid`'s screen size; returns whether anything changed.
+    /// Records `udid`'s screen size and marks `udid` as the last ready device; returns whether anything changed.
     pub(crate) fn record_screen(&mut self, udid: &str, size: ScreenSize) -> bool {
-        let changed = self.screen != Some(size)
-            || self.screen_udid.as_deref() != Some(udid)
-            || self.screens.get(udid) != Some(&size);
-        self.screen = Some(size);
-        self.screen_udid = Some(udid.to_owned());
-        self.screens.insert(udid.to_owned(), size);
+        let key =
+            self.screens.keys().find(|k| k.eq_ignore_ascii_case(udid)).cloned().unwrap_or_else(|| udid.to_owned());
+        let changed = self.screens.get(&key) != Some(&size) || self.last_udid.as_deref() != Some(udid);
+        self.screens.insert(key, size);
+        self.last_udid = Some(udid.to_owned());
+        self.legacy_screen = None;
         changed
     }
 
@@ -134,81 +375,46 @@ impl Persisted {
         true
     }
 
-    /// The background WDA PID recorded for `udid`.
-    pub(crate) fn detached_for(&self, udid: &str) -> Option<u64> {
-        self.detached_wdas
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(udid))
-            .map(|(_, p)| *p)
-            .or_else(|| self.detached_wda.as_ref().filter(|d| d.udid.eq_ignore_ascii_case(udid)).map(|d| d.pid))
-    }
-
-    /// The background WDA on `udid` that may be attached to again, and what address it listens on.
-    pub(crate) fn detached_binding(&self, udid: &str) -> Option<(u64, std::net::IpAddr)> {
-        let pid = self.detached_for(udid)?;
-        if let Some((_, &(_, address))) =
-            self.tunnel_wdas.iter().find(|(k, (p, _))| k.eq_ignore_ascii_case(udid) && *p == pid)
-        {
-            return Some((pid, address));
+    /// Eagerly migrates legacy `detached_*` entries from `state.json` into `<adopt_dir>/<UDID>.json` via atomic
+    /// `create_new` (skipping existing files without overwriting).
+    ///
+    /// Only runs for the default instance (`is_default_instance == true`); named instances drop any accidental
+    /// legacy entries in memory without touching `adopt_dir`. Failed entries remain in memory so a subsequent
+    /// `save` writes only those failed entries back into their original legacy key for retry on the next start.
+    pub(crate) fn migrate_legacy_detached_wdas(
+        &mut self,
+        adopt_dir: &Path,
+        owner_id: &str,
+        is_default_instance: bool,
+    ) -> LegacyWdaMigration {
+        if self.pending_legacy_wdas.is_empty() {
+            return LegacyWdaMigration::default();
         }
-        self.loopback_wdas
-            .iter()
-            .any(|(k, p)| k.eq_ignore_ascii_case(udid) && *p == pid)
-            .then_some((pid, std::net::Ipv4Addr::LOCALHOST.into()))
-    }
-
-    /// Every recorded background WDA: `(UDID, pid)`.
-    pub(crate) fn detached_all(&self) -> Vec<(String, u64)> {
-        let mut all: Vec<_> = self.detached_wdas.iter().map(|(u, p)| (u.clone(), *p)).collect();
-        if let Some(d) = &self.detached_wda
-            && !all.iter().any(|(u, _)| u.eq_ignore_ascii_case(&d.udid))
-        {
-            all.push((d.udid.clone(), d.pid));
+        if !is_default_instance {
+            self.pending_legacy_wdas.clear();
+            return LegacyWdaMigration::default();
         }
-        all
-    }
-
-    /// Records the background WDA launched on `udid`; returns whether anything changed.
-    pub(crate) fn record_detached(&mut self, udid: &str, pid: u64, address: std::net::IpAddr) -> bool {
-        if let Some(d) = self.detached_wda.clone()
-            && !self.detached_wdas.keys().any(|k| k.eq_ignore_ascii_case(&d.udid))
-        {
-            self.detached_wdas.insert(d.udid, d.pid);
+        let entries = std::mem::take(&mut self.pending_legacy_wdas);
+        let mut summary = LegacyWdaMigration::default();
+        let mut remaining = Vec::new();
+        for entry in entries {
+            let rec = entry.to_adopt_record(self, owner_id);
+            match crate::adopt::write_if_absent(adopt_dir, &entry.udid, rec) {
+                Ok(Some(_)) => summary.migrated += 1,
+                Ok(None) => summary.skipped_existing += 1,
+                Err(e) => {
+                    tracing::warn!(
+                        "migrating legacy background WDA record of {} to {} failed (will retry on next start): {e}",
+                        entry.udid,
+                        adopt_dir.display()
+                    );
+                    summary.failed += 1;
+                    remaining.push(entry);
+                }
+            }
         }
-        let key = self
-            .detached_wdas
-            .keys()
-            .find(|k| k.eq_ignore_ascii_case(udid))
-            .cloned()
-            .unwrap_or_else(|| udid.to_owned());
-        let last = Some(DetachedWda { udid: key.clone(), pid });
-        let changed = self.detached_binding(udid) != Some((pid, address)) || self.detached_wda != last;
-        self.loopback_wdas.retain(|k, _| !k.eq_ignore_ascii_case(udid));
-        self.tunnel_wdas.retain(|k, _| !k.eq_ignore_ascii_case(udid));
-        if address.is_loopback() {
-            self.loopback_wdas.insert(key.clone(), pid);
-        } else {
-            self.tunnel_wdas.insert(key.clone(), (pid, address));
-        }
-        self.detached_wdas.insert(key, pid);
-        self.detached_wda = last;
-        changed
-    }
-
-    /// Forgets the background WDA recorded for `udid`; returns whether anything changed.
-    pub(crate) fn forget_detached(&mut self, udid: &str, pid: Option<u64>) -> bool {
-        let before = (self.detached_wdas.len(), self.detached_wda.is_some());
-        self.detached_wdas.retain(|k, p| !(k.eq_ignore_ascii_case(udid) && pid.is_none_or(|x| x == *p)));
-        self.loopback_wdas.retain(|k, p| !(k.eq_ignore_ascii_case(udid) && pid.is_none_or(|x| x == *p)));
-        self.tunnel_wdas.retain(|k, (p, _)| !(k.eq_ignore_ascii_case(udid) && pid.is_none_or(|x| x == *p)));
-        if self
-            .detached_wda
-            .as_ref()
-            .is_some_and(|d| d.udid.eq_ignore_ascii_case(udid) && pid.is_none_or(|x| x == d.pid))
-        {
-            self.detached_wda = None;
-        }
-        before != (self.detached_wdas.len(), self.detached_wda.is_some())
+        self.pending_legacy_wdas = remaining;
+        summary
     }
 
     /// Case-insensitive check for whether `udid` has Wi-Fi control enabled.
@@ -238,19 +444,15 @@ impl Persisted {
         self.wifi_blocked.insert(key)
     }
 
-    /// Records the latest resign outcome in both structured and legacy formats.
+    /// Records the latest resign outcome in structured format (legacy `last_resign` is no longer written).
     pub(crate) fn record_resign(&mut self, at: u64, error: Option<String>) {
-        let when = ictl_protocol::time::format_utc(at);
-        self.last_resign = Some(match &error {
-            None => format!("{when} 成功"),
-            Some(e) => format!("{when} 失败：{e}"),
-        });
         self.resign_result = Some(ResignRecord { at, error });
+        self.legacy_last_resign = None;
     }
 
     /// Latest resign outcome formatted in the active language.
     pub(crate) fn last_resign_text(&self) -> Option<String> {
-        self.resign_result.as_ref().map(ResignRecord::display_text).or_else(|| self.last_resign.clone())
+        self.resign_result.as_ref().map(ResignRecord::display_text).or_else(|| self.legacy_last_resign.clone())
     }
 
     /// Atomically persists `self` as pretty JSON to an existing directory with `0o600` permissions.

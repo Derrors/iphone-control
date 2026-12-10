@@ -15,6 +15,7 @@
 - 不再支持降级回 0.3.x，从旧版本直接升级仍然安全。
 - 控制台不再接受旧版无过期的 `v1`/`v2` 浏览器会话 cookie：升级前已经登录的老浏览器需要重新输入一次令牌登录，以签发服务端强制 30 天过期的 `v3` 会话 cookie。
 - 升级后，旧版 `logs/UNLOCK-DISABLED` 影子文件在迁移完成后会被删除，自动解锁停用状态改由 `secrets/unlock-disabled/` 下各设备各自的记录保存，安全语义不变。
+- `state.json` 不再写入旧版兼容字段（`screen`、`screen_udid`、`last_resign`、`detached_wda`、`detached_wdas`、`loopback_wdas`、`tunnel_wdas`）：升级启动时自动单向迁移（后台 WDA 记录迁入 `wda-adopt/<UDID>.json`），自动模式续用改读新字段 `last_udid`。降级到 0.4.x 后，自动模式不会续用上次的设备。
 
 ## [0.4.1] - 2026-12-08
 

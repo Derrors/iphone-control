@@ -191,6 +191,12 @@ impl EventLog {
         self.inner.shutdown();
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_shutdown(&self) -> bool {
+        let st = self.inner.writer.0.lock().unwrap_or_else(|p| p.into_inner());
+        st.closed && st.exited
+    }
+
     fn ensure_writer(&self) -> WriterLookup {
         let mut thread_slot = self.inner.thread.lock().unwrap_or_else(|p| p.into_inner());
         let mut st = self.inner.writer.0.lock().unwrap_or_else(|p| p.into_inner());

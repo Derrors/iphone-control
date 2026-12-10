@@ -310,21 +310,25 @@ pub(crate) fn test_daemon(_tag: &str) -> TestDaemon {
 
 #[test]
 fn test_daemon_guard_cleans_up_temp_dir_on_panic() {
-    let recorded = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
+    let recorded = Arc::new(std::sync::Mutex::new(None::<(std::path::PathBuf, Arc<Daemon>)>));
     let slot = Arc::clone(&recorded);
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let d = test_daemon("panic-cleanup");
         let p = d.path().to_path_buf();
-        *slot.lock().unwrap() = Some(p.clone());
+        // Hold an extra Arc<Daemon> outside the guard (as spawn_local tasks do) so Daemon's own Drop
+        // does not fire on unwind; only TestDaemon::drop can shut down the background writer threads.
+        *slot.lock().unwrap() = Some((p.clone(), d.clone()));
         assert!(p.is_dir(), "temp dir must exist while guard is alive");
         assert!(
             d.cfg.socket.as_os_str().len() <= 104,
             "socket path {} exceeds macOS 104-byte SUN_LEN limit",
             d.cfg.socket.display()
         );
-        // Exercise both background writer threads so Drop must shut them down before TempDir removes `p`.
+        // Spawn both background writer threads so TestDaemon::drop must explicitly close and join them.
         d.log.log("before panic");
         let _ = d.tasks.open("panic cleanup", "test", Some("00008130-00000000000000AA"), vec![], None).unwrap();
+        assert!(!d.log.is_shutdown(), "eventlog writer must be running before unwind");
+        assert!(!d.tasks.is_shutdown(), "tasklog writer must be running before unwind");
         panic!("simulated test failure");
     }));
     let panic_payload = res.expect_err("closure must have panicked");
@@ -333,8 +337,17 @@ fn test_daemon_guard_cleans_up_temp_dir_on_panic() {
         Some("simulated test failure"),
         "closure must have reached the simulated panic rather than failing an earlier assertion"
     );
-    let p = recorded.lock().unwrap().clone().expect("guard recorded path before panic");
+    let (p, surviving) = recorded.lock().unwrap().take().expect("guard recorded path and daemon before panic");
+    assert!(
+        surviving.tasks.is_shutdown(),
+        "TestDaemon::drop must shut down tasks writer even when another Arc<Daemon> clone survives"
+    );
+    assert!(
+        surviving.log.is_shutdown(),
+        "TestDaemon::drop must shut down eventlog writer even when another Arc<Daemon> clone survives"
+    );
     assert!(!p.exists(), "TestDaemon guard must remove {} on panic unwind", p.display());
+    drop(surviving);
 }
 
 #[tokio::test]

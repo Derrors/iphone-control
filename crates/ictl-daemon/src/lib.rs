@@ -788,7 +788,8 @@ mod tests {
                 assert!(
                     matches!(&r, protocol::Response::Error { message, .. } if message.contains("00008150-000C") && !message.contains("missing field")),
                     "{r:?}"
-                );            })
+                );
+            })
             .await;
     }
 

@@ -7,8 +7,10 @@
 //! `deviceAPIVersion` before `clientNeedsAccessibility:` keeps it answering without WDA (round 3).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use plist::Value;
@@ -202,10 +204,22 @@ type Waiter = Arc<Mutex<Option<mpsc::UnboundedSender<Response>>>>;
 /// one (a walk of 57 elements took 2.5 s one at a time over USB)
 const BATCH: usize = 64;
 
+#[cfg(test)]
+#[derive(Default)]
+struct ReadLoopStats {
+    idle_skips: AtomicUsize,
+    probe_skips: AtomicUsize,
+    probe_fallbacks: AtomicUsize,
+    full_decodes: AtomicUsize,
+    tree_dumps_built: AtomicUsize,
+}
+
 pub struct Session<S> {
     writer: Arc<tokio::sync::Mutex<WriteHalf<S>>>,
     waiter: Waiter,
-    pushes: watch::Receiver<Option<Arc<PushedAt>>>,
+    /// Weak handle to `read_loop`'s watch sender so `receiver_count()` stays `0` unless a caller is actively in
+    /// [`Session::wait_push`], and dropping `read_loop`'s sole `Arc` wakes any waiting subscriber on close.
+    pushes: Weak<watch::Sender<Option<Arc<PushedAt>>>>,
     closed: watch::Receiver<bool>,
     /// Monotonic timestamp when [`Session::connect`] started (used for [`TimeoutDetail::session_age`]).
     opened_at: Instant,
@@ -221,6 +235,8 @@ pub struct Session<S> {
     requests: tokio::sync::Mutex<()>,
     next_id: AtomicU32,
     reader: tokio::task::JoinHandle<()>,
+    #[cfg(test)]
+    test_stats: Arc<ReadLoopStats>,
 }
 
 impl<S> Drop for Session<S> {
@@ -411,8 +427,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
 
         let writer = Arc::new(tokio::sync::Mutex::new(writer));
         let waiter: Waiter = Arc::default();
-        let (push_tx, pushes) = watch::channel(None);
+        let push_tx = Arc::new(watch::Sender::new(None));
+        let pushes = Arc::downgrade(&push_tx);
         let (closed_tx, closed) = watch::channel(false);
+        #[cfg(test)]
+        let test_stats = Arc::new(ReadLoopStats::default());
         let reader = tokio::spawn(read_loop(
             reader,
             writer.clone(),
@@ -421,6 +440,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             closed_tx,
             opened_at,
             last_frame_nanos.clone(),
+            #[cfg(test)]
+            test_stats.clone(),
         ));
         Ok(Self {
             writer,
@@ -434,18 +455,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             requests: tokio::sync::Mutex::new(()),
             next_id: AtomicU32::new(4),
             reader,
+            #[cfg(test)]
+            test_stats,
         })
     }
 }
 
+#[cfg_attr(test, allow(clippy::too_many_arguments))]
 async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
     mut reader: BufReader<ReadHalf<S>>,
     writer: Arc<tokio::sync::Mutex<WriteHalf<S>>>,
     waiter: Waiter,
-    pushes: watch::Sender<Option<Arc<PushedAt>>>,
+    pushes: Arc<watch::Sender<Option<Arc<PushedAt>>>>,
     closed: watch::Sender<bool>,
     opened_at: Instant,
     last_frame_nanos: Arc<AtomicU64>,
+    #[cfg(test)] stats: Arc<ReadLoopStats>,
 ) {
     loop {
         let f = match dtx::read_frame(&mut reader).await {
@@ -457,7 +482,9 @@ async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
         };
         record_frame(opened_at, &last_frame_nanos);
         let sel = f.selector();
-        // a reply that can't be written in time: the link stopped, the session is done
+        // a reply that can't be written in time: the link stopped, the session is done.
+        // Always acknowledge before skipping unconsumed frames: the phone requires a DTX ACK for every message with
+        // `expects_reply` even when its payload is discarded.
         if let Some(b) = answer(&f, sel.as_deref())
             && !matches!(
                 tokio::time::timeout(WRITE_TIMEOUT, async { send(&mut *writer.lock().await, &b).await }).await,
@@ -469,9 +496,51 @@ async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
         if sel.as_deref() != Some("processDataFromRemoteDevice:") {
             continue;
         }
+        let want_push = pushes.receiver_count() > 0;
+        let has_waiter = waiter.lock().unwrap_or_else(|p| p.into_inner()).is_some();
+        if !want_push && !has_waiter {
+            #[cfg(test)]
+            stats.idle_skips.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        let Some(arg0) = f.aux.first() else { continue };
+        let borrowed_inner = archive::probe_root_data(arg0);
+        if !want_push {
+            // A waiter is active: only fast-drop frames whose top-level bplist fields prove they are unsolicited pushes
+            // (`associatedRequestType == TREE_DUMP` or `notification != 0`). Any probe failure falls back to full decode.
+            match borrowed_inner.and_then(archive::probe_response_header) {
+                Some((request_type, notification)) if request_type == request::TREE_DUMP || notification != 0 => {
+                    #[cfg(test)]
+                    stats.probe_skips.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(
+                        "remoteAXService: skipped unsolicited push (request type {}, notification {})",
+                        request_type,
+                        notification
+                    );
+                    continue;
+                }
+                Some(_) => {}
+                None => {
+                    #[cfg(test)]
+                    stats.probe_fallbacks.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
         // an NSData holding the archived response
-        let Some(Obj::Data(inner)) = f.first_arg() else { continue };
-        let Some(r) = archive::decode(&inner).ok().as_ref().and_then(Response::from_obj) else { continue };
+        let owned_inner;
+        let inner: &[u8] = match borrowed_inner {
+            Some(slice) => slice,
+            None => match f.first_arg() {
+                Some(Obj::Data(b)) => {
+                    owned_inner = b;
+                    &owned_inner
+                }
+                _ => continue,
+            },
+        };
+        #[cfg(test)]
+        stats.full_decodes.fetch_add(1, Ordering::Relaxed);
+        let Some(r) = archive::decode(inner).ok().as_ref().and_then(Response::from_obj) else { continue };
         tracing::debug!(
             "remoteAXService: response to request type {}, notification {}, error {}, result {}",
             r.request_type,
@@ -480,9 +549,13 @@ async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
             describe(&r.result)
         );
         if let Some(dump) = r.result.field("treeDump").and_then(Obj::as_array) {
-            let kind = r.result.field("treeDumpType").and_then(Obj::as_str).unwrap_or("");
-            if let Some(tree) = tree::from_dump(dump, kind) {
-                pushes.send_replace(Some(Arc::new(PushedAt { tree, at: Instant::now() })));
+            if pushes.receiver_count() > 0 {
+                let kind = r.result.field("treeDumpType").and_then(Obj::as_str).unwrap_or("");
+                #[cfg(test)]
+                stats.tree_dumps_built.fetch_add(1, Ordering::Relaxed);
+                if let Some(tree) = tree::from_dump(dump, kind) {
+                    pushes.send_replace(Some(Arc::new(PushedAt { tree, at: Instant::now() })));
+                }
             }
             continue;
         }
@@ -547,7 +620,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
     /// Waits up to `timeout` for a tree pushed after `since`, preferring a complete one: an initial tree is
     /// returned only when no complete one follows within `timeout`
     pub async fn wait_push(&self, since: Instant, timeout: Duration) -> Option<Arc<PushedAt>> {
-        let mut rx = self.pushes.clone();
+        if self.is_closed() {
+            return None;
+        }
+        let mut rx = {
+            let tx = self.pushes.upgrade()?;
+            tx.subscribe()
+        };
+        let mut closed = self.closed.clone();
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let cur = rx.borrow_and_update().clone();
@@ -557,7 +637,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             {
                 return cur;
             }
-            match tokio::time::timeout_at(deadline, rx.changed()).await {
+            if self.is_closed() {
+                return cur.filter(|p| p.at > since);
+            }
+            let changed = tokio::select! {
+                r = tokio::time::timeout_at(deadline, rx.changed()) => r,
+                _ = closed.wait_for(|c| *c) => return cur.filter(|p| p.at > since),
+            };
+            match changed {
                 Ok(Ok(())) => continue,
                 _ => return cur.filter(|p| p.at > since),
             }
@@ -625,7 +712,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         let r = async {
             let body = archive::encode_data(&archive::encode_request(request_type, 0, object, params, CLIENT_TYPE));
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let msg = dtx::invocation(id, "processDataFromHost:", vec![body], false);
+            let mut msg = Vec::new();
+            dtx::push_host_data_invocation(&mut msg, id, &body);
             let per_write = tokio::time::Instant::now() + WRITE_TIMEOUT;
             let write_deadline = per_write.min(deadline);
             let write_budget = write_deadline.saturating_duration_since(started_tokio);
@@ -803,12 +891,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                                 let req =
                                     archive::encode_request(request::ATTRIBUTES, 0, Some(o), &params, CLIENT_TYPE);
                                 let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                                write_buf.extend_from_slice(&dtx::invocation(
-                                    id,
-                                    "processDataFromHost:",
-                                    vec![archive::encode_data(&req)],
-                                    false,
-                                ));
+                                dtx::push_host_data_invocation(&mut write_buf, id, &archive::encode_data(&req));
                                 pending.insert(o, (depth, parent));
                             }
                             let write_started = Instant::now();
@@ -940,12 +1023,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                         }
                         let req = archive::encode_request(request::ATTRIBUTES, 0, Some(parent), &params, CLIENT_TYPE);
                         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                        write_buf.extend_from_slice(&dtx::invocation(
-                            id,
-                            "processDataFromHost:",
-                            vec![archive::encode_data(&req)],
-                            false,
-                        ));
+                        dtx::push_host_data_invocation(&mut write_buf, id, &archive::encode_data(&req));
                         recheck_pending.insert(parent, ());
                     }
                     let count = recheck_pending.len() as u32;
@@ -2130,5 +2208,578 @@ mod tests {
         }
         assert!(s3.is_closed(), "batch attributes reply timeout must abandon the session");
         server3.abort();
+    }
+
+    /// Encodes a test binary (`bplist00`) `NSKeyedArchiver` plist.
+    fn encode_test_archive(objects: Vec<Value>) -> Vec<u8> {
+        use plist::{Dictionary, Uid};
+        let mut all = vec![Value::String("$null".into())];
+        all.extend(objects);
+        let mut top = Dictionary::new();
+        top.insert("root".into(), Value::Uid(Uid::new(1)));
+        let mut d = Dictionary::new();
+        d.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+        d.insert("$version".into(), Value::Integer(100_000u64.into()));
+        d.insert("$top".into(), Value::Dictionary(top));
+        d.insert("$objects".into(), Value::Array(all));
+        let mut out = Vec::new();
+        Value::Dictionary(d).to_writer_binary(&mut out).unwrap();
+        out
+    }
+
+    /// Encodes an XML plist archive whose `$top.root` holds `inner` directly (accepted by `archive::decode`,
+    /// rejected by the `bplist00`-only top-level probe to exercise the outer fallback path).
+    fn encode_xml_data_wrapper(inner: &[u8]) -> Vec<u8> {
+        use plist::Dictionary;
+        let mut top = Dictionary::new();
+        top.insert("root".into(), Value::Data(inner.to_vec()));
+        let mut d = Dictionary::new();
+        d.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+        d.insert("$version".into(), Value::Integer(100_000u64.into()));
+        d.insert("$top".into(), Value::Dictionary(top));
+        d.insert("$objects".into(), Value::Array(vec![Value::String("$null".into())]));
+        let mut out = Vec::new();
+        Value::Dictionary(d).to_writer_xml(&mut out).unwrap();
+        out
+    }
+
+    fn test_class(name: &str) -> Value {
+        let mut d = plist::Dictionary::new();
+        d.insert("$classname".into(), Value::String(name.into()));
+        Value::Dictionary(d)
+    }
+
+    /// Encodes a `FRONTMOST_APP` / `APP_OBJECT` `AXPTranslatorResponse` (with optional extra key to exercise fallback).
+    fn encode_object_reply(request_type: Value, obj: ObjectRef, extra_key: Option<&str>) -> Vec<u8> {
+        use plist::{Dictionary, Uid};
+        let mut resp = Dictionary::new();
+        resp.insert("$class".into(), Value::Uid(Uid::new(2)));
+        resp.insert("associatedRequestType".into(), request_type);
+        resp.insert("notification".into(), Value::Integer(0i64.into()));
+        resp.insert("error".into(), Value::Integer(0i64.into()));
+        resp.insert("resultData".into(), Value::Uid(Uid::new(3)));
+        if let Some(k) = extra_key {
+            resp.insert(k.into(), Value::String("x".into()));
+        }
+
+        let mut app = Dictionary::new();
+        app.insert("$class".into(), Value::Uid(Uid::new(4)));
+        app.insert("pid".into(), Value::Integer(obj.pid.into()));
+        app.insert("objectID".into(), Value::Integer(obj.id.into()));
+        app.insert("isApplicationElement".into(), Value::Boolean(obj.is_app));
+
+        encode_test_archive(vec![
+            Value::Dictionary(resp),
+            test_class("AXPTranslatorResponse"),
+            Value::Dictionary(app),
+            test_class("AXPTranslationObject"),
+        ])
+    }
+
+    /// Encodes a valid `TREE_DUMP` (`associatedRequestType == 11`) push with a real `treeDump` payload.
+    fn encode_tree_dump_push(app: ObjectRef, label: &str, dump_type: &str, extra_key: Option<&str>) -> Vec<u8> {
+        use plist::{Dictionary, Uid};
+        // Object UIDs (1-based after $null at 0):
+        // 1: outer AXPTranslatorResponse (type 11)
+        // 2: class AXPTranslatorResponse
+        // 3: resultData NSDictionary { "treeDump": 6, "treeDumpType": 7 }
+        // 4: class NSDictionary
+        // 5: "treeDump"
+        // 6: NSArray [8, 9]
+        // 7: dump_type string
+        // 8: inner response (type 4, resultData = 11)
+        // 9: inner response (type 5, associatedTranslationObject = 11, resultData = 14)
+        // 10: class NSArray
+        // 11: app AXPTranslationObject
+        // 12: class AXPTranslationObject
+        // 13: "treeDumpType"
+        // 14: attrs NSDictionary { LABEL: label }
+        // 15: LABEL int
+        // 16: label string
+        let mut outer = Dictionary::new();
+        outer.insert("$class".into(), Value::Uid(Uid::new(2)));
+        outer.insert("associatedRequestType".into(), Value::Integer(request::TREE_DUMP.into()));
+        outer.insert("notification".into(), Value::Integer(0i64.into()));
+        outer.insert("error".into(), Value::Integer(0i64.into()));
+        outer.insert("resultData".into(), Value::Uid(Uid::new(3)));
+        if let Some(k) = extra_key {
+            outer.insert(k.into(), Value::String("x".into()));
+        }
+
+        let mut result_dict = Dictionary::new();
+        result_dict.insert("$class".into(), Value::Uid(Uid::new(4)));
+        result_dict.insert("NS.keys".into(), Value::Array(vec![Value::Uid(Uid::new(5)), Value::Uid(Uid::new(13))]));
+        result_dict.insert("NS.objects".into(), Value::Array(vec![Value::Uid(Uid::new(6)), Value::Uid(Uid::new(7))]));
+
+        let mut dump_arr = Dictionary::new();
+        dump_arr.insert("$class".into(), Value::Uid(Uid::new(10)));
+        dump_arr.insert("NS.objects".into(), Value::Array(vec![Value::Uid(Uid::new(8)), Value::Uid(Uid::new(9))]));
+
+        let mut inner4 = Dictionary::new();
+        inner4.insert("$class".into(), Value::Uid(Uid::new(2)));
+        inner4.insert("associatedRequestType".into(), Value::Integer(request::FRONTMOST_APP.into()));
+        inner4.insert("resultData".into(), Value::Uid(Uid::new(11)));
+
+        let mut inner5 = Dictionary::new();
+        inner5.insert("$class".into(), Value::Uid(Uid::new(2)));
+        inner5.insert("associatedRequestType".into(), Value::Integer(request::ATTRIBUTES.into()));
+        inner5.insert("associatedTranslationObject".into(), Value::Uid(Uid::new(11)));
+        inner5.insert("resultData".into(), Value::Uid(Uid::new(14)));
+
+        let mut app_obj = Dictionary::new();
+        app_obj.insert("$class".into(), Value::Uid(Uid::new(12)));
+        app_obj.insert("pid".into(), Value::Integer(app.pid.into()));
+        app_obj.insert("objectID".into(), Value::Integer(app.id.into()));
+        app_obj.insert("isApplicationElement".into(), Value::Boolean(app.is_app));
+
+        let mut attrs_dict = Dictionary::new();
+        attrs_dict.insert("$class".into(), Value::Uid(Uid::new(4)));
+        attrs_dict.insert("NS.keys".into(), Value::Array(vec![Value::Uid(Uid::new(15))]));
+        attrs_dict.insert("NS.objects".into(), Value::Array(vec![Value::Uid(Uid::new(16))]));
+
+        encode_test_archive(vec![
+            Value::Dictionary(outer),
+            test_class("AXPTranslatorResponse"),
+            Value::Dictionary(result_dict),
+            test_class("NSDictionary"),
+            Value::String("treeDump".into()),
+            Value::Dictionary(dump_arr),
+            Value::String(dump_type.into()),
+            Value::Dictionary(inner4),
+            Value::Dictionary(inner5),
+            test_class("NSArray"),
+            Value::Dictionary(app_obj),
+            test_class("AXPTranslationObject"),
+            Value::String("treeDumpType".into()),
+            Value::Dictionary(attrs_dict),
+            Value::Integer((attr::LABEL as i64).into()),
+            Value::String(label.into()),
+        ])
+    }
+
+    /// Encodes a `TREE_DUMP` (`associatedRequestType == 11`) or notification push whose `resultData` is a 2^60 DAG
+    /// explosion bomb (refused by `archive::decode`, untouched by `archive::probe_response_header`).
+    fn encode_bomb_push(request_type: i64, notification: i64) -> Vec<u8> {
+        use plist::{Dictionary, Uid};
+        const LEVELS: u64 = 60;
+        let arr_class_uid = 2 + LEVELS + 1;
+        let resp_class_uid = 2 + LEVELS + 2;
+        let mut resp = Dictionary::new();
+        resp.insert("$class".into(), Value::Uid(Uid::new(resp_class_uid)));
+        resp.insert("associatedRequestType".into(), Value::Integer(request_type.into()));
+        resp.insert("notification".into(), Value::Integer(notification.into()));
+        resp.insert("error".into(), Value::Integer(0i64.into()));
+        resp.insert("resultData".into(), Value::Uid(Uid::new(2)));
+
+        let mut objects = vec![Value::Dictionary(resp)];
+        for i in 0..LEVELS {
+            let next = 2 + i + 1;
+            let mut arr = Dictionary::new();
+            arr.insert("$class".into(), Value::Uid(Uid::new(arr_class_uid)));
+            arr.insert("NS.objects".into(), Value::Array(vec![Value::Uid(Uid::new(next)), Value::Uid(Uid::new(next))]));
+            objects.push(Value::Dictionary(arr));
+        }
+        objects.push(Value::String("leaf".into()));
+        objects.push(test_class("NSArray"));
+        objects.push(test_class("AXPTranslatorResponse"));
+        encode_test_archive(objects)
+    }
+
+    #[tokio::test]
+    async fn idle_tree_dump_is_acknowledged_and_skipped_without_decoding() {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel::<dtx::Frame>();
+        let target_app = ObjectRef { pid: 51, id: 101, is_app: true };
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut ack_tx = Some(ack_tx);
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                if f.msg_type == dtx::MSG_ACK && f.identifier == 700 {
+                    if let Some(tx) = ack_tx.take() {
+                        let _ = tx.send(f);
+                    }
+                    continue;
+                }
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("clientNeedsAccessibility:") => {
+                        // Immediately push a TREE_DUMP with `expects_reply = true` while the host is idle.
+                        let dump = encode_tree_dump_push(target_app, "Settings", "AXPTreeDumpTypeAdditionalData", None);
+                        let push = dtx::invocation(
+                            700,
+                            "processDataFromRemoteDevice:",
+                            vec![archive::encode_data(&dump)],
+                            true,
+                        );
+                        if send(&mut w, &push).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some("processDataFromHost:") => {
+                        let reply_body =
+                            encode_object_reply(Value::Integer(request::FRONTMOST_APP.into()), target_app, None);
+                        let msg = dtx::invocation(
+                            701,
+                            "processDataFromRemoteDevice:",
+                            vec![archive::encode_data(&reply_body)],
+                            false,
+                        );
+                        if send(&mut w, &msg).await.is_err() {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let s = Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        let ack = tokio::time::timeout(Duration::from_secs(2), ack_rx)
+            .await
+            .expect("idle treeDump with expects_reply=true must still receive DTX ACK")
+            .unwrap();
+        assert_eq!((ack.identifier, ack.conversation, ack.channel, ack.msg_type), (700, 1, 0, dtx::MSG_ACK));
+
+        // Wait briefly for `read_loop` to record the idle skip after sending the ACK.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while s.test_stats.idle_skips.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("idle treeDump must be skipped");
+        assert_eq!(s.test_stats.full_decodes.load(Ordering::Relaxed), 0, "idle push must not trigger archive::decode");
+        assert_eq!(s.test_stats.tree_dumps_built.load(Ordering::Relaxed), 0, "idle push must not run tree::from_dump");
+
+        // Session stays completely healthy for real requests.
+        assert_eq!(s.frontmost_app_within(Duration::from_secs(2)).await.unwrap(), target_app);
+        assert_eq!(s.test_stats.full_decodes.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn waiter_active_probe_skips_tree_dump_and_notification_pushes_without_full_decode() {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let target_app = ObjectRef { pid: 61, id: 201, is_app: true };
+        let (acks_tx, acks_rx) = tokio::sync::oneshot::channel::<Vec<u32>>();
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut acks_tx = Some(acks_tx);
+            let mut got_acks = Vec::new();
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                if f.msg_type == dtx::MSG_ACK {
+                    got_acks.push(f.identifier);
+                    if got_acks.len() == 2 {
+                        // Only send the real FRONTMOST_APP reply after BOTH unsolicited pushes were ACKed!
+                        let reply_body =
+                            encode_object_reply(Value::Integer(request::FRONTMOST_APP.into()), target_app, None);
+                        let msg = dtx::invocation(
+                            803,
+                            "processDataFromRemoteDevice:",
+                            vec![archive::encode_data(&reply_body)],
+                            false,
+                        );
+                        let _ = send(&mut w, &msg).await;
+                        if let Some(tx) = acks_tx.take() {
+                            let _ = tx.send(std::mem::take(&mut got_acks));
+                        }
+                    }
+                    continue;
+                }
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        // Host has waiter=Some now. Send a TREE_DUMP (type 11) bomb AND a notification (notif=9) bomb,
+                        // both requiring DTX ACKs, before answering the actual request.
+                        let tree_bomb = encode_bomb_push(request::TREE_DUMP, 0);
+                        assert!(archive::decode(&tree_bomb).is_err(), "fixture must blow up full decode");
+                        let m1 = dtx::invocation(
+                            801,
+                            "processDataFromRemoteDevice:",
+                            vec![archive::encode_data(&tree_bomb)],
+                            true,
+                        );
+                        let notif_bomb = encode_bomb_push(0, 9);
+                        assert!(archive::decode(&notif_bomb).is_err(), "fixture must blow up full decode");
+                        let m2 = dtx::invocation(
+                            802,
+                            "processDataFromRemoteDevice:",
+                            vec![archive::encode_data(&notif_bomb)],
+                            true,
+                        );
+                        if send(&mut w, &m1).await.is_err() || send(&mut w, &m2).await.is_err() {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let s = Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        let got = s.frontmost_app_within(Duration::from_secs(2)).await.unwrap();
+        assert_eq!(got, target_app);
+
+        let acks = tokio::time::timeout(Duration::from_secs(2), acks_rx)
+            .await
+            .expect("both probed pushes with expects_reply=true must receive DTX ACKs")
+            .unwrap();
+        assert_eq!(acks, vec![801, 802]);
+        assert_eq!(s.test_stats.probe_skips.load(Ordering::Relaxed), 2);
+        assert_eq!(s.test_stats.probe_fallbacks.load(Ordering::Relaxed), 0);
+        assert_eq!(s.test_stats.full_decodes.load(Ordering::Relaxed), 1, "only the real reply may be fully decoded");
+        assert_eq!(s.test_stats.tree_dumps_built.load(Ordering::Relaxed), 0);
+        server.abort();
+    }
+
+    /// Verifies that any top-level probe failure while `waiter = Some` (XML outer plist, UTF-16 dict key in inner
+    /// `bplist00`, `Real`-encoded `associatedRequestType`, or non-probeable `treeDump` push) cleanly falls back to
+    /// full `archive::decode`, keeps DTX ACKs intact, skips `tree::from_dump` when unsubscribed, and delivers real
+    /// replies to the waiter.
+    #[tokio::test]
+    async fn probe_failure_falls_back_to_full_decode_for_waiter() {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let app_a = ObjectRef { pid: 77, id: 1, is_app: true };
+        let app_b = ObjectRef { pid: 88, id: 2, is_app: true };
+        let app_c = ObjectRef { pid: 99, id: 3, is_app: true };
+        let app_d = ObjectRef { pid: 111, id: 4, is_app: true };
+        let (dump_ack_tx, dump_ack_rx) = tokio::sync::oneshot::channel::<u32>();
+
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut req_no = 0u32;
+            let mut dump_ack_tx = Some(dump_ack_tx);
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                if f.msg_type == dtx::MSG_ACK && f.identifier == 904 {
+                    // Send real FRONTMOST_APP reply after the fallback treeDump push was ACKed.
+                    let real_reply = encode_object_reply(Value::Integer(request::FRONTMOST_APP.into()), app_d, None);
+                    let msg = dtx::invocation(
+                        905,
+                        "processDataFromRemoteDevice:",
+                        vec![archive::encode_data(&real_reply)],
+                        false,
+                    );
+                    let _ = send(&mut w, &msg).await;
+                    if let Some(tx) = dump_ack_tx.take() {
+                        let _ = tx.send(f.identifier);
+                    }
+                    continue;
+                }
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        req_no += 1;
+                        let msg = match req_no {
+                            // 1. XML outer NSData wrapper -> probe_root_data returns None -> falls back to full decode.
+                            1 => {
+                                let inner =
+                                    encode_object_reply(Value::Integer(request::FRONTMOST_APP.into()), app_a, None);
+                                let outer_xml = encode_xml_data_wrapper(&inner);
+                                assert_eq!(archive::probe_root_data(&outer_xml), None);
+                                dtx::invocation(901, "processDataFromRemoteDevice:", vec![outer_xml], false)
+                            }
+                            // 2. bplist00 outer + inner with UTF-16 dict key -> probe_response_header returns None.
+                            2 => {
+                                let inner_utf16 = encode_object_reply(
+                                    Value::Integer(request::APP_OBJECT.into()),
+                                    app_b,
+                                    Some("备注"),
+                                );
+                                assert_eq!(archive::probe_response_header(&inner_utf16), None);
+                                dtx::invocation(
+                                    902,
+                                    "processDataFromRemoteDevice:",
+                                    vec![archive::encode_data(&inner_utf16)],
+                                    false,
+                                )
+                            }
+                            // 3. bplist00 outer + bplist00 inner with Real(4.0) associatedRequestType -> probe returns None.
+                            3 => {
+                                let inner_real =
+                                    encode_object_reply(Value::Real(request::FRONTMOST_APP as f64), app_c, None);
+                                assert_eq!(archive::probe_response_header(&inner_real), None);
+                                dtx::invocation(
+                                    903,
+                                    "processDataFromRemoteDevice:",
+                                    vec![archive::encode_data(&inner_real)],
+                                    false,
+                                )
+                            }
+                            // 4. bplist00 outer + non-probeable treeDump push (UTF-16 key, expects_reply=true) before real reply.
+                            4 => {
+                                let dump_fallback = encode_tree_dump_push(
+                                    app_d,
+                                    "SpringBoard",
+                                    "AXPTreeDumpTypeAdditionalData",
+                                    Some("备注"),
+                                );
+                                assert_eq!(archive::probe_response_header(&dump_fallback), None);
+                                dtx::invocation(
+                                    904,
+                                    "processDataFromRemoteDevice:",
+                                    vec![archive::encode_data(&dump_fallback)],
+                                    true,
+                                )
+                            }
+                            _ => continue,
+                        };
+                        if send(&mut w, &msg).await.is_err() {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let s = Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(s.frontmost_app_within(Duration::from_secs(2)).await.unwrap(), app_a);
+        assert_eq!(s.app_object_within(88, Duration::from_secs(2)).await.unwrap(), app_b);
+        assert_eq!(s.frontmost_app_within(Duration::from_secs(2)).await.unwrap(), app_c);
+        assert_eq!(s.frontmost_app_within(Duration::from_secs(2)).await.unwrap(), app_d);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), dump_ack_rx).await.unwrap().unwrap(), 904);
+
+        assert_eq!(s.test_stats.probe_fallbacks.load(Ordering::Relaxed), 4);
+        assert_eq!(s.test_stats.probe_skips.load(Ordering::Relaxed), 0);
+        assert_eq!(s.test_stats.full_decodes.load(Ordering::Relaxed), 5);
+        assert_eq!(
+            s.test_stats.tree_dumps_built.load(Ordering::Relaxed),
+            0,
+            "fallback treeDump without push subscribers must still skip tree::from_dump"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn wait_push_decodes_tree_dump_only_while_subscribed_and_exits_on_close() {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let app = ObjectRef { pid: 120, id: 1, is_app: true };
+        let (stage_tx, mut stage_rx) = mpsc::unbounded_channel::<u8>();
+        let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<u32>();
+
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            // Complete handshake first.
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("clientNeedsAccessibility:") => break,
+                    _ => {}
+                }
+            }
+            let read_ack = tokio::spawn(async move {
+                while let Ok(f) = dtx::read_frame(&mut r).await {
+                    if f.msg_type == dtx::MSG_ACK {
+                        let _ = ack_tx.send(f.identifier);
+                    }
+                }
+            });
+            while let Some(stage) = stage_rx.recv().await {
+                match stage {
+                    1 => {
+                        // Send initial dump followed by complete additional dump while wait_push is active.
+                        let d1 = encode_tree_dump_push(app, "Initial", "AXPTreeDumpTypeInitialDump", None);
+                        let m1 = dtx::invocation(
+                            1001,
+                            "processDataFromRemoteDevice:",
+                            vec![archive::encode_data(&d1)],
+                            true,
+                        );
+                        let _ = send(&mut w, &m1).await;
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        let d2 = encode_tree_dump_push(app, "Ready", "AXPTreeDumpTypeAdditionalData", None);
+                        let m2 = dtx::invocation(
+                            1002,
+                            "processDataFromRemoteDevice:",
+                            vec![archive::encode_data(&d2)],
+                            true,
+                        );
+                        let _ = send(&mut w, &m2).await;
+                    }
+                    2 => {
+                        // Send another dump after wait_push dropped its subscriber.
+                        let d3 = encode_tree_dump_push(app, "Ignored", "AXPTreeDumpTypeAdditionalData", None);
+                        let m3 = dtx::invocation(
+                            1003,
+                            "processDataFromRemoteDevice:",
+                            vec![archive::encode_data(&d3)],
+                            true,
+                        );
+                        let _ = send(&mut w, &m3).await;
+                    }
+                    3 => {
+                        // Close the stream while a second wait_push is awaiting.
+                        read_ack.abort();
+                        drop(w);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            read_ack.abort();
+        });
+
+        let s = Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        let since = Instant::now();
+        let wait_fut = s.wait_push(since, Duration::from_secs(2));
+        let trigger = async {
+            // Wait until wait_push has subscribed on `s.pushes`.
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while s.pushes.upgrade().is_none_or(|tx| tx.receiver_count() == 0) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("wait_push must subscribe to pushes");
+            stage_tx.send(1).unwrap();
+        };
+        let (pushed, ()) = tokio::join!(wait_fut, trigger);
+        let pushed = pushed.expect("subscribed wait_push must receive decoded treeDump");
+        assert!(!pushed.tree.initial, "wait_push should prefer complete additional dump over initial dump");
+        assert_eq!(pushed.tree.elements[0].label, "Ready");
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), ack_rx.recv()).await.unwrap(), Some(1001));
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), ack_rx.recv()).await.unwrap(), Some(1002));
+        assert_eq!(s.test_stats.tree_dumps_built.load(Ordering::Relaxed), 2);
+        assert_eq!(s.test_stats.full_decodes.load(Ordering::Relaxed), 2);
+
+        // Once wait_push returned, receiver_count must drop back to 0 so further pushes are skipped cleanly.
+        assert_eq!(s.pushes.upgrade().unwrap().receiver_count(), 0);
+        stage_tx.send(2).unwrap();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), ack_rx.recv()).await.unwrap(), Some(1003));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while s.test_stats.idle_skips.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("unsubscribed push must hit idle_skips");
+        assert_eq!(s.test_stats.tree_dumps_built.load(Ordering::Relaxed), 2);
+        assert_eq!(s.test_stats.full_decodes.load(Ordering::Relaxed), 2);
+
+        // Closing the stream while wait_push is awaiting must wake it immediately (not wait out the 5s timeout).
+        let t0 = Instant::now();
+        let wait_close = s.wait_push(Instant::now(), Duration::from_secs(5));
+        let trigger_close = async {
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while s.pushes.upgrade().is_none_or(|tx| tx.receiver_count() == 0) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            stage_tx.send(3).unwrap();
+        };
+        let (closed_res, ()) = tokio::join!(wait_close, trigger_close);
+        assert!(closed_res.is_none());
+        assert!(t0.elapsed() < Duration::from_secs(2), "wait_push hung on close: {:?}", t0.elapsed());
+        server.abort();
     }
 }

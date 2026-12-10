@@ -6,6 +6,8 @@
 //! `wire_channel` via `wire_channel.wrapping_neg()` on even `conversation_index`) or redundant
 //! `ns_keyed_archive` decoding. Invocations and replies reuse idevice's message types.
 
+use std::sync::LazyLock;
+
 use idevice::dvt::message::{Aux, AuxValue, Message, MessageHeader, PayloadHeader};
 use plist::Value;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -123,6 +125,21 @@ fn parse(identifier: u32, conversation: u32, channel: i32, expects_reply: bool, 
     f
 }
 
+/// Pre-encoded NSKeyedArchive payload for the hot-path selector `"processDataFromHost:"`, derived once from
+/// `idevice`'s `Message::serialize` so every walk/request invocation avoids re-archiving the same selector string.
+static PROCESS_DATA_FROM_HOST_SELECTOR: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let raw = Message::new(
+        MessageHeader::new(0, 1, 0, 0, 0, false),
+        PayloadHeader::method_invocation(),
+        None,
+        Some(Value::String("processDataFromHost:".into())),
+    )
+    .serialize();
+    // 32-byte MessageHeader + 16-byte PayloadHeader; aux is empty so the trailing bytes are the archived selector.
+    debug_assert!(raw.len() >= 48);
+    raw[48..].to_vec()
+});
+
 /// A method invocation on the global channel; `args` are archives
 pub fn invocation(identifier: u32, selector: &str, args: Vec<Vec<u8>>, expects_reply: bool) -> Vec<u8> {
     let aux = (!args.is_empty()).then(|| Aux::from_values(args.into_iter().map(AuxValue::Array).collect()));
@@ -133,6 +150,54 @@ pub fn invocation(identifier: u32, selector: &str, args: Vec<Vec<u8>>, expects_r
         Some(Value::String(selector.into())),
     )
     .serialize()
+}
+
+/// Appends a fire-and-forget `processDataFromHost:` invocation carrying one archived `NSData` argument directly into
+/// `out`, reusing [`PROCESS_DATA_FROM_HOST_SELECTOR`] to avoid per-request selector archiving and temporary frame
+/// allocations during pipelined tree walks. Wire output is byte-for-byte identical to
+/// `invocation(identifier, "processDataFromHost:", vec![arg.to_vec()], false)`.
+pub(crate) fn push_host_data_invocation(out: &mut Vec<u8>, identifier: u32, arg: &[u8]) {
+    let selector = PROCESS_DATA_FROM_HOST_SELECTOR.as_slice();
+    // Single AuxValue::Array entry: 4B PNULL marker (0x0a) + 4B Array type (0x02) + 4B len + arg bytes.
+    let values_len = 12usize.checked_add(arg.len()).expect("DTX aux values length overflow");
+    // AuxHeader (16 bytes): buffer_size (496) + 0 + values_len + 0.
+    let aux_len = 16usize.checked_add(values_len).expect("DTX aux length overflow");
+    let total_len = aux_len.checked_add(selector.len()).expect("DTX payload length overflow");
+    let msg_len = 16usize.checked_add(total_len).expect("DTX message length overflow");
+
+    let values_len_u32 = u32::try_from(values_len).expect("DTX aux values length exceeds u32");
+    let aux_len_u32 = u32::try_from(aux_len).expect("DTX aux length exceeds u32");
+    let total_len_u32 = u32::try_from(total_len).expect("DTX payload length exceeds u32");
+    let msg_len_u32 = u32::try_from(msg_len).expect("DTX message length exceeds u32");
+    let arg_len_u32 = u32::try_from(arg.len()).expect("DTX aux arg length exceeds u32");
+
+    out.reserve(32 + msg_len);
+    // MessageHeader (32 bytes)
+    out.extend_from_slice(&0x1F3D_5B79_u32.to_le_bytes());
+    out.extend_from_slice(&32_u32.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes()); // fragment_id
+    out.extend_from_slice(&1_u16.to_le_bytes()); // fragment_count
+    out.extend_from_slice(&msg_len_u32.to_le_bytes());
+    out.extend_from_slice(&identifier.to_le_bytes());
+    out.extend_from_slice(&0_u32.to_le_bytes()); // conversation_index
+    out.extend_from_slice(&0_i32.to_le_bytes()); // channel
+    out.extend_from_slice(&0_u32.to_le_bytes()); // expects_reply = false
+    // PayloadHeader (16 bytes)
+    out.extend_from_slice(&[MSG_INVOCATION, 0, 0, 0]);
+    out.extend_from_slice(&aux_len_u32.to_le_bytes());
+    out.extend_from_slice(&total_len_u32.to_le_bytes());
+    out.extend_from_slice(&0_u32.to_le_bytes()); // flags
+    // AuxHeader (16 bytes) + single AuxValue::Array
+    out.extend_from_slice(&496_u32.to_le_bytes());
+    out.extend_from_slice(&0_u32.to_le_bytes());
+    out.extend_from_slice(&values_len_u32.to_le_bytes());
+    out.extend_from_slice(&0_u32.to_le_bytes());
+    out.extend_from_slice(&0x0a_u32.to_le_bytes());
+    out.extend_from_slice(&0x02_u32.to_le_bytes());
+    out.extend_from_slice(&arg_len_u32.to_le_bytes());
+    out.extend_from_slice(arg);
+    // Archived selector payload
+    out.extend_from_slice(selector);
 }
 
 /// The reply to a message that wants one: an empty acknowledgement, or a return value
@@ -229,5 +294,35 @@ mod tests {
         let answer = read_frame(&mut &reply(&asked, Some(Value::Integer(7u64.into())))[..]).await.unwrap();
         assert_eq!(answer.msg_type, MSG_RETURN_VALUE);
         assert_eq!(archive::decode(&answer.data).unwrap(), Obj::Int(7));
+    }
+
+    #[tokio::test]
+    async fn preencoded_process_data_from_host_matches_generic_invocation_byte_for_byte() {
+        let cases: &[(u32, Vec<u8>)] = &[
+            (0, Vec::new()),
+            (1, archive::encode_data(b"hello")),
+            (42, archive::encode_data(&vec![0xAB; 4096])),
+            (u32::MAX, archive::encode_data(b"max-id")),
+        ];
+        let mut batched = Vec::new();
+        for (id, arg) in cases {
+            let expected = invocation(*id, "processDataFromHost:", vec![arg.clone()], false);
+            let mut fast = Vec::new();
+            push_host_data_invocation(&mut fast, *id, arg);
+            assert_eq!(fast, expected, "pre-encoded frame must match generic invocation byte-for-byte for id={id}");
+            push_host_data_invocation(&mut batched, *id, arg);
+        }
+        // Multiple invocations appended directly into one batch buffer decode back in order.
+        let mut cursor = &batched[..];
+        for (id, arg) in cases {
+            let frame = read_frame(&mut cursor).await.unwrap();
+            assert_eq!(
+                (frame.identifier, frame.conversation, frame.expects_reply, frame.msg_type),
+                (*id, 0, false, MSG_INVOCATION)
+            );
+            assert_eq!(frame.selector().as_deref(), Some("processDataFromHost:"));
+            assert_eq!(frame.aux, vec![arg.clone()]);
+        }
+        assert!(cursor.is_empty());
     }
 }

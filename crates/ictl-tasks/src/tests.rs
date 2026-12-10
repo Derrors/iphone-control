@@ -1810,3 +1810,33 @@ async fn a_message_said_while_a_tool_runs_goes_back_with_its_result() {
     let n = notes(&log_of(&t).await.0);
     assert_eq!(n.last().unwrap(), &json!({"id": 1, "status": "delivered", "how": "attached", "step": 2}));
 }
+
+/// Every `TaskError` variant formats its exact localized Chinese and English messages and is returned by `Tasks::open`.
+#[test]
+fn task_error_messages_are_localized_in_zh_and_en() {
+    let ts = tasks();
+    let empty = ts.open("   ", "test", Some(PHONE), Vec::new(), None).err().expect("empty title must fail");
+    assert_eq!(empty, TaskError::EmptyTitle);
+
+    let no_dev = ts.open("do work", "test", None, Vec::new(), None).err().expect("missing device must fail");
+    assert_eq!(no_dev, TaskError::NoControlledDevice);
+
+    let active = open(&ts);
+    let busy = ts.open("second task", "test", Some(PHONE), Vec::new(), None).err().expect("concurrent open must fail");
+    assert_eq!(busy, TaskError::AlreadyRunning { id: active.id.clone(), title: "看看设置".into() });
+
+    let zh_expected_busy = format!("已经有一个任务在执行（{}，看看设置）：等它结束或先停止它", active.id);
+    let en_expected_busy =
+        format!("A task is already running ({}, 看看设置): wait for it to end or stop it first", active.id);
+
+    ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+        assert_eq!(empty.to_string(), "任务要有标题");
+        assert_eq!(no_dev.to_string(), "现在没有在控制的设备，开不了任务");
+        assert_eq!(busy.to_string(), zh_expected_busy);
+    });
+    ictl_l10n::with_lang(ictl_l10n::Lang::En, || {
+        assert_eq!(empty.to_string(), "A task needs a title");
+        assert_eq!(no_dev.to_string(), "No device is being controlled, so a task can't be opened");
+        assert_eq!(busy.to_string(), en_expected_busy);
+    });
+}

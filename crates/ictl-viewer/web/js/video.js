@@ -160,20 +160,18 @@ async function startVideo(q, dev) {
     if (loggedOut(r)) return;
     if (!r.ok || !r.body) return ended(r.status === 404);
     const rd = r.body.getReader();
-    let buf = new Uint8Array(0);
+    const framer = createVideoFramer();
+    const td = new TextDecoder();
     for (;;) {
       const { value, done } = await rd.read();
       if (V.ctrl !== ctrl) return;
       if (done) return ended();
       V.bytes += value.length; V.recv += value.length;
-      const n = new Uint8Array(buf.length + value.length); n.set(buf); n.set(value, buf.length); buf = n;
-      while (buf.length >= 5) {
-        const len = ((buf[1] << 24) | (buf[2] << 16) | (buf[3] << 8) | buf[4]) >>> 0;
-        if (buf.length < 5 + len) break;
-        const kind = buf[0], body = buf.slice(5, 5 + len);
-        buf = buf.slice(5 + len);
+      framer.push(value);
+      for (let msg; (msg = framer.next()); ) {
+        const { kind, body } = msg;
         if (kind === 0) {
-          const c = JSON.parse(new TextDecoder().decode(body));
+          const c = JSON.parse(td.decode(body));
           // 手机的 HEVC 是 Annex-B（参数集在关键帧里），不带 description
           const config = c.annexb ? { codec: c.codec, optimizeForLatency: true }
             : { codec: c.codec, description: Uint8Array.from(c.description.match(/../g) || [], h => parseInt(h, 16)), optimizeForLatency: true };
@@ -186,7 +184,7 @@ async function startVideo(q, dev) {
           V.dec.configure(config); V.label = c.encoder || ''; V.stream = c.stream || '';
         } else if (kind === 3) {
           // 手机的视频：界面转了多少度（竖放的顶边顺时针转过去的角度），下一帧按它转正
-          try { const i = JSON.parse(new TextDecoder().decode(body)); if (typeof i.rotation === 'number') V.rot = i.rotation; } catch { /* 忽略 */ }
+          try { const i = JSON.parse(td.decode(body)); if (typeof i.rotation === 'number') V.rot = i.rotation; } catch { /* 忽略 */ }
         } else if (V.dec && V.dec.state === 'configured') {
           V.dec.decode(new EncodedVideoChunk({ type: kind === 1 ? 'key' : 'delta', timestamp: V.ts += 40000, data: body }));
         }

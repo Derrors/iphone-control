@@ -118,6 +118,7 @@ function renderDemo() {
   if (S.mode === 'demo') {
     if (S.dstatus) { S.dstatus.foreground = foreground(); S.dstatus.locked = D.screen === 'lock'; }
     S.elements = []; S.elState = 'stale'; renderChips(); if (S.devTab === 'status') renderStatusPanel(); if (S.devTab === 'elements') renderElements(); }
+  syncDemoSwTimer();
 }
 function demoOpen(screen) { D.screen = screen; if (screen !== 'chat') D.focused = false; renderDemo(); }
 function demoLaunch(a) {
@@ -165,11 +166,27 @@ function demoKey(key) {
   if (key === 'lock') { demoOpen('lock'); return tr('已锁屏'); }
   return key === 'volume_up' ? tr('音量加（演示画面没有变化）') : tr('音量减（演示画面没有变化）');
 }
-setInterval(() => {
-  if (S.mode === 'demo' && D.screen === 'clock' && D.clockTab === 'stopwatch' && D.sw.running) {
-    const el = $('.sw-time', demoEl); if (el) el.textContent = fmtSw(swElapsed());
+let swTimer = 0;
+function stopDemoSwTimer() {
+  if (!swTimer) return;
+  clearInterval(swTimer);
+  swTimer = 0;
+}
+function tickDemoSw() {
+  if (!(S.mode === 'demo' && D.screen === 'clock' && D.clockTab === 'stopwatch' && D.sw.running)) {
+    stopDemoSwTimer();
+    return;
   }
-}, 50);
+  const el = $('.sw-time', demoEl);
+  if (el) el.textContent = fmtSw(swElapsed());
+}
+function syncDemoSwTimer() {
+  if (S.mode === 'demo' && D.screen === 'clock' && D.clockTab === 'stopwatch' && D.sw.running) {
+    if (!swTimer) swTimer = setInterval(tickDemoSw, 50);
+  } else {
+    stopDemoSwTimer();
+  }
+}
 function demoElements() {
   const R = demoEl.getBoundingClientRect(), k = R.width / DW() || 0;
   return $$('[data-label]', demoEl).map(e => {

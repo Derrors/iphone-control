@@ -307,15 +307,16 @@ mod tests {
 
     use super::*;
 
-    fn dir() -> PathBuf {
-        std::env::temp_dir().join(format!("ictl-lease-{}", uuid::Uuid::new_v4()))
+    fn dir() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
     }
 
     /// One holder at a time, across separate opens (as in two processes), whatever the case of the UDID; the others
     /// see who holds it; dropped, it is free again (even when a duplicated fd simulates an un-exec'd child)
     #[test]
     fn a_lease_has_one_holder_whatever_the_case() {
-        let d = dir();
+        let _tmp = dir();
+        let d = _tmp.path().join("lease");
         let Claim::Got(mut a) = try_claim(&d, "00008020-00bb00bb00bb00bb", Holder::instance("ipad")).unwrap() else {
             panic!("free")
         };
@@ -354,14 +355,14 @@ mod tests {
         };
         drop(dup_fd);
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "one file per device");
-        std::fs::remove_dir_all(d).unwrap();
     }
 
     /// A probe says so; a long hint is cut to fit and still leaves nothing of an earlier one; a UDID that isn't one
     /// names no file
     #[test]
     fn hints_and_udids() {
-        let d = dir();
+        let _tmp = dir();
+        let d = _tmp.path().join("lease");
         let Claim::Got(mut l) = try_claim(&d, "AAAA", Holder::instance("phone")).unwrap() else { panic!() };
         let long = ictl_device::DeviceInfo { name: "n".repeat(400), ..Default::default() };
         l.describe(Holder::instance("phone").with_device(Some(&long))).unwrap();
@@ -374,12 +375,12 @@ mod tests {
         for bad in ["", "../x", "a/b", "a b"] {
             assert!(try_claim(&d, bad, Holder::probe("x")).is_err(), "{bad:?}");
         }
-        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[tokio::test]
     async fn cjk_and_escaped_long_hints_always_roundtrip_as_valid_json() {
-        let d = dir();
+        let _tmp = dir();
+        let d = _tmp.path().join("lease");
         let Claim::Got(mut l) = try_claim_async(&d, "BBBB", Holder::instance("phone-cjk")).await.unwrap() else {
             panic!("free")
         };
@@ -400,12 +401,12 @@ mod tests {
             other => panic!("expected Held(Some), got {other:?}"),
         }
         drop(l);
-        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
     fn holder_and_try_claim_ignore_dead_pid_hints() {
-        let d = dir();
+        let _tmp = dir();
+        let d = _tmp.path().join("lease");
         let Claim::Got(mut lease) = try_claim(&d, "DEAD", Holder::instance("live")).unwrap() else { panic!("free") };
         assert_eq!(holder(&d, "DEAD").and_then(|h| h.instance_name().map(str::to_owned)).as_deref(), Some("live"));
 
@@ -425,15 +426,14 @@ mod tests {
             "try_claim() must still report Held but drop stale dead-PID hint"
         );
         drop(lease);
-        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[tokio::test]
     async fn lease_tightens_permissive_dir_and_rejects_symlinks() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
-        let root = dir();
-        std::fs::create_dir_all(&root).unwrap();
+        let _tmp = dir();
+        let root = _tmp.path().to_path_buf();
 
         // 1. Owned directory with 0o775 mode is tightened to 0o700, parent synced, and claim succeeds.
         let wide = root.join("devices");
@@ -470,7 +470,5 @@ mod tests {
         assert!(try_claim(&wide, "BBBB", Holder::instance("default")).is_err());
         assert_eq!(holder(&wide, "BBBB"), None, "holder() must not follow symlink lock file");
         drop(outside_lock);
-
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

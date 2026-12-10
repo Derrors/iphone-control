@@ -115,9 +115,8 @@ mod tests {
 
     #[test]
     fn file_lock_exclusive_blocks_second_opener_and_releases_on_drop() {
-        let dir = std::env::temp_dir().join(format!("ictl-flock-ex-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("test.lock");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.lock");
 
         let guard = FileLock::try_lock_exclusive(&path).unwrap();
         let err = FileLock::try_lock_exclusive(&path).unwrap_err();
@@ -128,14 +127,12 @@ mod tests {
         drop(guard);
         let second = FileLock::try_lock_exclusive(&path).unwrap();
         drop(second);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn file_lock_shared_allows_concurrent_readers_and_blocks_writer() {
-        let dir = std::env::temp_dir().join(format!("ictl-flock-sh-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("test.lock");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.lock");
 
         let r1 = FileLock::try_lock_shared(&path).unwrap();
         let r2 = FileLock::try_lock_shared(&path).unwrap();
@@ -146,7 +143,6 @@ mod tests {
         assert_eq!(FileLock::try_lock_exclusive(&path).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         drop(r2);
         let _w = FileLock::try_lock_exclusive(&path).unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Simulates another thread's `fork()..execve()` transiently holding a duplicated fd to the same open file
@@ -156,9 +152,8 @@ mod tests {
     fn file_lock_drop_unlocks_immediately_even_with_duplicated_fd() {
         use std::os::fd::{FromRawFd, OwnedFd};
 
-        let dir = std::env::temp_dir().join(format!("ictl-flock-dup-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("test.lock");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.lock");
 
         // Exclusive lock with a live dup() fd
         let guard = FileLock::try_lock_exclusive(&path).unwrap();
@@ -183,8 +178,6 @@ mod tests {
         let exclusive = FileLock::try_lock_exclusive(&path).expect("LOCK_UN on shared lock must release immediately");
         drop(exclusive);
         drop(_dup_shared);
-
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Sharing a `FileLock` through `Arc<FileLock>` (as device lease `Hold` handles do) must keep the lock held
@@ -194,9 +187,8 @@ mod tests {
         use std::os::fd::{FromRawFd, OwnedFd};
         use std::sync::Arc;
 
-        let dir = std::env::temp_dir().join(format!("ictl-flock-arc-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("test.lock");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.lock");
 
         let owner = Arc::new(FileLock::try_lock_exclusive(&path).unwrap());
         let hold = Arc::clone(&owner);
@@ -215,7 +207,5 @@ mod tests {
         let next = FileLock::try_lock_exclusive(&path).expect("dropping last Arc<FileLock> must unlock immediately");
         drop(next);
         drop(_dup);
-
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

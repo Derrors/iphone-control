@@ -1084,7 +1084,7 @@ mod sparse_tests {
 
     #[tokio::test]
     async fn sparse_fast_path_preserves_app_and_springboard_alerts() {
-        let (d, dir) = crate::core::tests::test_daemon("sparse-alerts");
+        let d = crate::core::tests::test_daemon("sparse-alerts");
         let mut g = d.inner.lock().await;
         g.persisted = serde_json::from_str(r#"{"screen":{"width":430.0,"height":932.0}}"#).unwrap();
         let make_alert = |label: &str| ictl_ax::Element {
@@ -1132,12 +1132,11 @@ mod sparse_tests {
         };
         let tree = d.snapshot_tree(&mut g, &sb_alert_snap).await.unwrap();
         assert_eq!(tree.alert().map(|a| a.label.as_str()), Some("允许通知"));
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[tokio::test]
     async fn landscape_ipad_rotates_springboard_overlays_without_rotating_app() {
-        let (d, dir) = crate::core::tests::test_daemon("ipad-overlay-turn");
+        let d = crate::core::tests::test_daemon("ipad-overlay-turn");
         let mut g = d.inner.lock().await;
         g.conn.info = Some(ictl_device::DeviceInfo {
             udid: "IPAD-TEST".into(),
@@ -1194,6 +1193,5 @@ mod sparse_tests {
         let expected_center =
             ((expected.x + expected.w / 2.0).round() as i64, (expected.y + expected.h / 2.0).round() as i64);
         assert_eq!(overlay_el.center, expected_center);
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 }

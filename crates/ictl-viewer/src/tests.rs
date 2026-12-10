@@ -18,7 +18,7 @@ async fn serve(
 fn test_ctx(dir: &Path, socket: &Path) -> Ctx {
     Ctx {
         access: lan::Access::local(),
-        agents: Agents::new(socket).unwrap(),
+        agents: Agents::new_in(socket, dir).unwrap(),
         socket: socket.to_owned(),
         data_dir: dir.into(),
         port: 0,

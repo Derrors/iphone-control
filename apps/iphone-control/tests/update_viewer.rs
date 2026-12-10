@@ -18,6 +18,7 @@ async fn viewer_and_cli_share_the_unbound_report() -> Result<()> {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_iphone-control"));
         cmd.env_clear()
             .env("HOME", dir)
+            .env("XDG_RUNTIME_DIR", dir)
             .env("PATH", "/usr/bin:/bin")
             .env("ICTL_SOCKET", dir.join("daemon.sock"))
             .env("USBMUXD_SOCKET_ADDRESS", dir.join("absent-usbmuxd.sock"))

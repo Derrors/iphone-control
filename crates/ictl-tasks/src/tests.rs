@@ -504,8 +504,8 @@ async fn a_task_s_events_are_kept_on_disk_not_in_memory() {
     if ictl_protocol::running_as_root() {
         return;
     }
-    let dir = std::env::temp_dir().join(format!("ictl-tasks-disk-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
     let ts = Tasks::load(Some(dir.clone()));
     let t = open(&ts);
     let mut rx = t.subscribe().await.rx;
@@ -533,15 +533,14 @@ async fn a_task_s_events_are_kept_on_disk_not_in_memory() {
     ts.shutdown();
     drop(ts);
     let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A log cut short in the middle of its last line (a power cut) loses that half line when it is loaded: the task,
 /// interrupted then, ends with its `done`, read back like every other event, instead of glued to the half line
 #[tokio::test]
 async fn a_log_cut_short_still_ends_with_its_end() {
-    let dir = std::env::temp_dir().join(format!("ictl-tasks-cut-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
     let ts = Tasks::load(Some(dir.clone()));
     let t = open(&ts);
     t.step_done(1, true, 5, "ok", None);
@@ -559,13 +558,12 @@ async fn a_log_cut_short_still_ends_with_its_end() {
     assert!(std::fs::read_to_string(&file).unwrap().ends_with('\n'));
     ts.shutdown();
     drop(ts);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
 async fn logs_survive_a_restart_and_unfinished_tasks_are_interrupted() {
-    let dir = std::env::temp_dir().join(format!("ictl-tasks-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
     let ts = Tasks::load(Some(dir.clone()));
     let done = open(&ts);
     done.thought("看一下");
@@ -589,14 +587,13 @@ async fn logs_survive_a_restart_and_unfinished_tasks_are_interrupted() {
     assert_eq!(log.iter().filter(|e| e.event == "done").count(), 1);
     ts.shutdown();
     drop(ts);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Tasks opened within the same millisecond (a fast machine, a test) still come back in the order they were opened
 #[test]
 fn tasks_keep_their_order_across_a_restart_even_within_a_millisecond() {
-    let dir = std::env::temp_dir().join(format!("ictl-tasks-order-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
     let ts = Tasks::load(Some(dir.clone()));
     let ids: Vec<String> = (0..8)
         .map(|_| {
@@ -610,7 +607,6 @@ fn tasks_keep_their_order_across_a_restart_even_within_a_millisecond() {
     drop(ts);
     let again: Vec<String> = Tasks::load(Some(dir.clone())).infos().into_iter().map(|t| t.id).collect();
     assert_eq!(again, ids);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn scope(apps: &[&str]) -> Vec<String> {
@@ -771,8 +767,8 @@ async fn a_question_nobody_waits_for_leaves_the_page() {
 
 #[test]
 fn the_scope_survives_a_restart() {
-    let dir = std::env::temp_dir().join(format!("ictl-tasks-scope-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
     let ts = Tasks::load(Some(dir.clone()));
     let t = ts.open("改设置", "test", Some(PHONE), scope(&["com.apple.Preferences"]), None).unwrap().0;
     t.end(End::Completed, "");
@@ -782,13 +778,12 @@ fn the_scope_survives_a_restart() {
     drop(t);
     ts.shutdown();
     drop(ts);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn only_the_newest_logs_are_kept() {
-    let dir = std::env::temp_dir().join(format!("ictl-tasks-keep-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
     let ts = Tasks::load(Some(dir.clone()));
     for _ in 0..KEEP + 3 {
         open(&ts).end(End::Completed, "");
@@ -798,16 +793,14 @@ fn only_the_newest_logs_are_kept() {
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), KEEP);
     ts.shutdown();
     drop(ts);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Confirmed corrupt logs (empty or truncated first line) are quarantined out of the active directory instead of lying
 /// there forever, while non-log files are untouched.
 #[test]
 fn unreadable_logs_are_removed() {
-    let dir = std::env::temp_dir().join(format!("ictl-tasks-bad-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
     std::fs::write(dir.join("cut.jsonl"), "{\"t\": 1, \"event\": \"ta").unwrap();
     std::fs::write(dir.join("empty.jsonl"), "").unwrap();
     std::fs::write(dir.join("notes.txt"), "not a log").unwrap();
@@ -828,15 +821,14 @@ fn unreadable_logs_are_removed() {
     assert!(dir.join("corrupt/empty.jsonl").is_file(), "empty log quarantined");
     ts.shutdown();
     drop(ts);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Ordinary events stop being persisted once the per-task event count limit is reached, while `task` and terminal
 /// `done` are always written so restart recovery sees the real outcome instead of `interrupted`.
 #[tokio::test]
 async fn task_log_caps_ordinary_events_but_keeps_task_and_done_by_count() {
-    let dir = std::env::temp_dir().join(format!("ictl-tasks-cap-count-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
     let ts = Tasks::load(Some(dir.clone()));
     let t = open(&ts);
     t.set_log_limits(5, 16 * 1024 * 1024);
@@ -867,14 +859,13 @@ async fn task_log_caps_ordinary_events_but_keeps_task_and_done_by_count() {
     drop(t);
     reloaded.shutdown();
     drop(reloaded);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Ordinary events stop being persisted once the byte limit would be exceeded, while terminal `done` is still written.
 #[tokio::test]
 async fn task_log_caps_ordinary_events_by_bytes_and_still_writes_done() {
-    let dir = std::env::temp_dir().join(format!("ictl-tasks-cap-bytes-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
     let ts = Tasks::load(Some(dir.clone()));
     let t = open(&ts);
     let initial_bytes = t.lock().stored_bytes;
@@ -911,15 +902,14 @@ async fn task_log_caps_ordinary_events_by_bytes_and_still_writes_done() {
     drop(t);
     reloaded.shutdown();
     drop(reloaded);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Reading the exact file prefix captured under the lock ignores events appended concurrently after the lock is
 /// released; those newer events arrive through the broadcast receiver with strictly higher sequence numbers.
 #[tokio::test]
 async fn async_subscribe_reads_exact_prefix_without_duplicates_under_concurrent_writes() {
-    let dir = std::env::temp_dir().join(format!("ictl-tasks-prefix-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
     let ts = Tasks::load(Some(dir.clone()));
     let t = open(&ts);
     t.step_done(1, true, 1, "first", None);
@@ -949,15 +939,13 @@ async fn async_subscribe_reads_exact_prefix_without_duplicates_under_concurrent_
     drop(t);
     ts.shutdown();
     drop(ts);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Pre-existing `.jsonl` task logs written without `"seq"` fields still restore and replay with monotonic numbers.
 #[tokio::test]
 async fn legacy_log_without_seq_fields_replays_and_restores() {
-    let dir = std::env::temp_dir().join(format!("ictl-tasks-legacy-seq-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
     let file = dir.join("legacy123456.jsonl");
     let raw = concat!(
         r#"{"t":1000,"event":"task","data":{"id":"legacy123456","title":"old","owner":"test","udid":"u1","started":1000,"apps":[]}}"#,
@@ -979,7 +967,6 @@ async fn legacy_log_without_seq_fields_replays_and_restores() {
     drop(t);
     ts.shutdown();
     drop(ts);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn step_req(tool: &str, steer: bool) -> Request {
@@ -1089,8 +1076,8 @@ async fn a_message_waits_through_a_pause_and_one_never_given_is_logged_undeliver
     assert!(say(&t, "太晚了").is_err(), "the task has ended");
 
     // the daemon stopped with a message waiting: interrupted, and the message logged as not delivered
-    let dir = std::env::temp_dir().join(format!("ictl-tasks-said-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
     let ts = Tasks::load(Some(dir.clone()));
     let t = open(&ts);
     say(&t, "第一条").unwrap();
@@ -1106,7 +1093,6 @@ async fn a_message_waits_through_a_pause_and_one_never_given_is_logged_undeliver
     drop(t);
     ts.shutdown();
     drop(ts);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Messages are bounded (not blank, a length, how many wait at once), and only the user's: the agent can't send its
@@ -1171,8 +1157,8 @@ async fn io_error_preserves_intact_task_log_until_permissions_are_restored() {
     if ictl_protocol::running_as_root() {
         return;
     }
-    let dir = std::env::temp_dir().join(format!("ictl-tasks-eperm-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
     let ts = Tasks::load(Some(dir.clone()));
     let t = open(&ts);
     t.thought("核对历史");
@@ -1209,7 +1195,6 @@ async fn io_error_preserves_intact_task_log_until_permissions_are_restored() {
     drop(rec);
     recovered.shutdown();
     drop(recovered);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Burst writes under slow-disk backpressure must keep foreground emits non-blocking, preserve every single event
@@ -1217,8 +1202,8 @@ async fn io_error_preserves_intact_task_log_until_permissions_are_restored() {
 /// and recover the exact same sequence numbers across a restart.
 #[tokio::test]
 async fn async_writer_preserves_full_history_across_transient_saturation_and_post_drain_steps() {
-    let dir = std::env::temp_dir().join(format!("ictl-tasks-slowdisk-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
     let ts = Tasks::load(Some(dir.clone()));
     ts.writer.as_ref().unwrap().set_test_delay(Duration::from_millis(20));
 
@@ -1262,7 +1247,6 @@ async fn async_writer_preserves_full_history_across_transient_saturation_and_pos
     assert_eq!(rec_sub.events.last().unwrap().1.data["outcome"], "completed");
     drop(rec);
     drop(reloaded);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// P1 regression: subscribing to an older task's history (which submits a flush barrier) while a new task bursts >1024
@@ -1270,8 +1254,8 @@ async fn async_writer_preserves_full_history_across_transient_saturation_and_pos
 /// header, nor trigger quarantine on restart.
 #[tokio::test]
 async fn subscribing_old_task_never_reorders_or_quarantines_new_task_burst() {
-    let dir = std::env::temp_dir().join(format!("ictl-tasks-flush-order-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
     let ts = Tasks::load(Some(dir.clone()));
     ts.writer.as_ref().unwrap().set_test_delay(Duration::from_millis(25));
 
@@ -1331,7 +1315,6 @@ async fn subscribing_old_task_never_reorders_or_quarantines_new_task_burst() {
     assert_eq!(rec_sub.events.last().unwrap().1.event, "done");
     drop(rec);
     drop(reloaded);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// P1 regression: a transient write permission error (`PermissionDenied`) mid-task must keep unwritten events in order
@@ -1344,9 +1327,8 @@ async fn write_permission_recovery_persists_pending_steps_and_completed_done() {
         return;
     }
     for restore_before_end in [true, false] {
-        let dir =
-            std::env::temp_dir().join(format!("ictl-tasks-write-eperm-{restore_before_end}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _tmp = tempfile::tempdir().unwrap();
+        let dir = _tmp.path().to_path_buf();
         let ts = Tasks::load(Some(dir.clone()));
         let t = open(&ts);
         let id = t.id.clone();
@@ -1397,7 +1379,6 @@ async fn write_permission_recovery_persists_pending_steps_and_completed_done() {
         assert_eq!(rec_sub.events.last().unwrap().1.data["outcome"], "completed");
         drop(rec);
         drop(reloaded);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -1410,8 +1391,8 @@ async fn write_permission_recovery_flushes_idle_completed_task_without_shutdown(
     if ictl_protocol::running_as_root() {
         return;
     }
-    let dir = std::env::temp_dir().join(format!("ictl-tasks-idle-recovery-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
     let ts = Tasks::load(Some(dir.clone()));
     let t = open(&ts);
     let id = t.id.clone();
@@ -1457,7 +1438,6 @@ async fn write_permission_recovery_flushes_idle_completed_task_without_shutdown(
     drop(t);
     ts.shutdown();
     drop(ts);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// P1 regression: when disk writes fail with > `MAX_COALESCE` (64) queued events, the writer thread must enter capped
@@ -1469,8 +1449,8 @@ async fn unwritable_log_with_large_backlog_backs_off_without_spinning_cpu_or_sta
     if ictl_protocol::running_as_root() {
         return;
     }
-    let dir = std::env::temp_dir().join(format!("ictl-tasks-backlog-backoff-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
     let ts = Tasks::load(Some(dir.clone()));
     let writer = ts.writer.as_ref().unwrap().clone();
     let t = open(&ts);
@@ -1524,7 +1504,6 @@ async fn unwritable_log_with_large_backlog_backs_off_without_spinning_cpu_or_sta
     assert_eq!(seqs, (1..=132).collect::<Vec<u64>>(), "header + 130 steps + restart interrupted done");
     drop(rec);
     drop(reloaded);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1555,8 +1534,8 @@ fn by_token_uses_constant_time_full_scan_and_rejects_mismatches() {
 /// wedged or extremely slow filesystem never stalls daemon exit until systemd SIGKILLs the process.
 #[tokio::test]
 async fn writer_shutdown_and_drop_share_single_bounded_deadline_under_wedged_disk() {
-    let dir = std::env::temp_dir().join(format!("ictl-tasks-wedged-drop-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
     let ts = Tasks::load(Some(dir.clone()));
     // Single-batch disk write stalls for 2.0 s, far exceeding the 250 ms shutdown budget.
     ts.writer.as_ref().unwrap().set_test_delay(Duration::from_secs(2));
@@ -1577,7 +1556,6 @@ async fn writer_shutdown_and_drop_share_single_bounded_deadline_under_wedged_dis
         elapsed < Duration::from_millis(700),
         "shutdown + drop stalled for {elapsed:?} instead of respecting shared 250ms budget"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// P1 regression: during clean `shutdown()`, if task 1's initial shutdown retry fails while task 2 is being flushed
@@ -1589,8 +1567,8 @@ async fn clean_shutdown_continues_backoff_retries_and_flushes_recovered_complete
     if ictl_protocol::running_as_root() {
         return;
     }
-    let dir = std::env::temp_dir().join(format!("ictl-tasks-shutdown-retry-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
     let ts = Tasks::load(Some(dir.clone()));
     let writer = ts.writer.as_ref().unwrap().clone();
 
@@ -1673,7 +1651,6 @@ async fn clean_shutdown_continues_backoff_retries_and_flushes_recovered_complete
         assert_eq!(sub.events.last().unwrap().1.data["outcome"], "completed");
     }
     drop(reloaded);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// P2 regression: when startup recovery opens a read-only task log containing an undelivered user note (`pending`) and
@@ -1687,8 +1664,8 @@ async fn readonly_startup_with_trailing_partial_line_truncates_before_appending_
     if ictl_protocol::running_as_root() {
         return;
     }
-    let dir = std::env::temp_dir().join(format!("ictl-tasks-ro-partial-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
     let ts = Tasks::load(Some(dir.clone()));
     let t = open(&ts);
     let id = t.id.clone();
@@ -1750,7 +1727,6 @@ async fn readonly_startup_with_trailing_partial_line_truncates_before_appending_
     drop(rec);
     reloaded.shutdown();
     drop(reloaded);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A caller gone by the time its step would take the user's messages (the answer would never reach it): they stay

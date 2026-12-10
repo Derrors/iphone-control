@@ -221,7 +221,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use crate::core::tests::{cleanup_test_daemon, test_daemon};
+    use crate::core::tests::test_daemon;
 
     /// Verifies `SelectInnerGuard` drop order (kills M9), `lock_select_inner_if` fast-fail precheck (kills M6),
     /// `release_inner` / `lock_inner` transitions, `lock_select_inner` acquisition order, and `lock_select_inner_or_gone`
@@ -231,7 +231,7 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                let (d, dir) = test_daemon("select-lock-order");
+                let d = test_daemon("select-lock-order");
 
                 // 1. Drop order (kills M9): dropping SelectInnerGuard must release `inner` BEFORE `select_latch`,
                 //    regardless of which waiter was spawned first on the FIFO LocalSet.
@@ -403,8 +403,6 @@ mod tests {
                         .expect("lock_select_inner finishes once latch drops")
                         .unwrap();
                 }
-
-                cleanup_test_daemon(&d, dir);
             })
             .await;
     }
@@ -413,7 +411,7 @@ mod tests {
     /// `Daemon::tick()` must fail immediately on `select_latch` without ever calling `inner.try_lock()`.
     #[tokio::test]
     async fn try_lock_select_inner_never_touches_inner_when_latch_is_held() {
-        let (d, dir) = test_daemon("try-lock-latch-first");
+        let d = test_daemon("try-lock-latch-first");
         let _latch = d.lock_select_latch().await;
         let before = d.inner.try_lock_attempts();
 
@@ -440,7 +438,5 @@ mod tests {
         assert!(d.try_lock_select_inner().is_none());
         assert!(!d.is_select_latch_held(), "select_latch must be released when inner.try_lock() fails");
         drop(_held_inner);
-
-        cleanup_test_daemon(&d, dir);
     }
 }

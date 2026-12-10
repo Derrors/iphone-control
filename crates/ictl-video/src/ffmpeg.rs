@@ -1413,9 +1413,8 @@ mod tests {
 
     #[test]
     fn encoder_cache_roundtrip_and_key_mismatch() {
-        let dir = std::env::temp_dir().join(format!("ictl-enc-cache-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(ENCODER_CACHE_FILE);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(ENCODER_CACHE_FILE);
         let key = CacheKey {
             schema: ENCODER_CACHE_SCHEMA,
             codec_env: "auto".into(),
@@ -1438,7 +1437,6 @@ mod tests {
         let mut other_dev = key;
         other_dev.devices = vec!["dri:renderD128:0x8086:0x1234".into()];
         assert_eq!(load_encoder_cache(&path, &other_dev), None);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

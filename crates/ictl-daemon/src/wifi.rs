@@ -362,7 +362,7 @@ mod tests {
 
     #[tokio::test]
     async fn turning_wifi_on_for_a_phone_not_plugged_in_asks_for_usb() {
-        let (daemon, root) = crate::core::tests::test_daemon("wifi-on-unplugged");
+        let daemon = crate::core::tests::test_daemon("wifi-on-unplugged");
         let g = daemon.inner.lock().await;
         ictl_l10n::with_lang(ictl_l10n::Lang::En, || {
             let on = daemon.wifi_target(&g, Some("DEVICE-A"), true).unwrap_err().to_string();
@@ -370,12 +370,11 @@ mod tests {
             let off = daemon.wifi_target(&g, Some("DEVICE-A"), false).unwrap_err().to_string();
             assert!(off.contains("not found"), "{off}");
         });
-        crate::core::tests::cleanup_test_daemon(&daemon, root);
     }
 
     #[tokio::test]
     async fn explicit_wifi_changes_require_a_udid_even_when_a_cached_name_matches() {
-        let (daemon, root) = crate::core::tests::test_daemon("wifi-udid");
+        let daemon = crate::core::tests::test_daemon("wifi-udid");
         let mut g = daemon.inner.lock().await;
         let ep = Endpoint { udid: "DEVICE-A".into(), device_id: 1, link: Link::Usb, network_address: None };
         g.conn.infos.entry(ep.udid.clone()).or_default().value =
@@ -387,20 +386,19 @@ mod tests {
             assert!(daemon.wifi_target(&g, Some("phone"), on).is_err());
             assert_eq!(daemon.wifi_target(&g, Some("device-a"), on).unwrap(), "DEVICE-A");
         }
-        crate::core::tests::cleanup_test_daemon(&daemon, root);
     }
 
     #[tokio::test]
     async fn a_named_instances_sleep_handoff_block_and_revocation_are_device_scoped() {
-        let (default, root) = crate::core::tests::test_daemon("wifi-instance-isolation");
-        let named_dir = root.join("instances/tablet");
+        let default = crate::core::tests::test_daemon("wifi-instance-isolation");
+        let named_dir = default.path().join("instances/tablet");
         std::fs::create_dir_all(&named_dir).unwrap();
         let mut cfg = default.cfg.clone();
         cfg.data_dir = named_dir;
         cfg.instance = Some("tablet".into());
         cfg.instance_id = "test-tablet".into();
         cfg.udid = Some("TABLET".into());
-        let named = Daemon::new(cfg);
+        let named = crate::core::tests::ShutdownGuard::new(Daemon::new(cfg));
         let tablet = Endpoint { udid: "TABLET".into(), device_id: 11, link: Link::Wifi, network_address: None };
         let phone = Endpoint { udid: "PHONE".into(), device_id: 12, link: Link::Wifi, network_address: None };
 
@@ -425,7 +423,7 @@ mod tests {
             panic!("fresh")
         };
         named.took(&mut ng, held);
-        for (daemon, g, own, other) in [(&named, &mut *ng, &tablet, &phone), (&default, &mut *dg, &phone, &tablet)] {
+        for (daemon, g, own, other) in [(&*named, &mut *ng, &tablet, &phone), (&*default, &mut *dg, &phone, &tablet)] {
             daemon.note_connected(g, vec![other.clone(), own.clone()]).await;
             assert_eq!(g.conn.connected.as_slice(), std::slice::from_ref(own));
             assert!(daemon.wifi_list(g).contains(&own.udid));
@@ -469,21 +467,18 @@ mod tests {
         assert!(!stored.wifi_enabled("TABLET") && !stored.wifi_is_blocked("tablet"));
         assert!(Persisted::load(&default.cfg.state_file()).wifi_enabled("TABLET"));
         assert!(dg.conn.lease().unwrap().is_for("PHONE"));
-        named.tasks.shutdown();
-        named.log.shutdown();
-        crate::core::tests::cleanup_test_daemon(&default, root);
     }
 
     #[tokio::test]
     async fn stopped_and_pending_registrations_cannot_be_reconfigured_by_default() {
-        let (initial, root) = crate::core::tests::test_daemon("wifi-registration");
+        let initial = crate::core::tests::test_daemon("wifi-registration");
         let mut cfg = initial.cfg.clone();
-        cfg.registry = root.join("registry");
+        cfg.registry = initial.path().join("registry");
         std::fs::create_dir_all(&cfg.registry).unwrap();
         let reserved =
             crate::instance::Pending { name: "tablet".into(), udid: "TABLET".into(), port: 8203, started: 1 };
         std::fs::write(cfg.registry.join("tablet.pending"), serde_json::to_vec(&reserved).unwrap()).unwrap();
-        let daemon = Daemon::new(cfg);
+        let daemon = crate::core::tests::ShutdownGuard::new(Daemon::new(cfg));
         let mut g = daemon.inner.lock().await;
         g.persisted.set_wifi("TABLET", true);
         g.persisted.try_save(&daemon.cfg.state_file()).unwrap();
@@ -491,8 +486,5 @@ mod tests {
         assert!(daemon.configure_wifi(&mut g, Some("tablet"), false).await.is_err());
         assert!(Persisted::load(&daemon.cfg.state_file()).wifi_enabled("tablet"));
         assert!(!daemon.wifi_list(&g).contains("TABLET"));
-        initial.tasks.shutdown();
-        initial.log.shutdown();
-        crate::core::tests::cleanup_test_daemon(&daemon, root);
     }
 }

@@ -24,10 +24,8 @@ fn a_tap_without_count_is_one_tap_on_the_wire() {
 /// at once
 #[tokio::test]
 async fn clients_wait_for_a_restarting_daemon_only() {
-    let dir = std::env::temp_dir().join(format!("ictl-connect-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let socket = dir.join("ctl.sock");
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("ctl.sock");
     let t = std::time::Instant::now();
     assert_eq!(connect(&socket).await.unwrap_err().kind(), std::io::ErrorKind::NotFound);
     assert!(t.elapsed() < std::time::Duration::from_millis(100), "not running: at once");
@@ -46,7 +44,6 @@ async fn clients_wait_for_a_restarting_daemon_only() {
     connect(&socket).await.expect("connects once it is back");
     assert!(t.elapsed() >= std::time::Duration::from_millis(600));
     up.await.unwrap();
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -663,10 +660,8 @@ fn constant_time_eq_handles_equal_empty_and_mismatched_inputs() {
 /// B1-6: `open_stream` must time out instead of hanging forever if a daemon accepts the socket but never replies.
 #[tokio::test]
 async fn open_stream_times_out_when_daemon_never_sends_first_line() {
-    let dir = std::env::temp_dir().join(format!("ictl-proto-open-stream-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let sock = dir.join("silent.sock");
-    let _ = std::fs::remove_file(&sock);
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let sock = dir.path().join("silent.sock");
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
     let server = tokio::spawn(async move {
         let (_conn, _) = listener.accept().await.unwrap();
@@ -682,7 +677,6 @@ async fn open_stream_times_out_when_daemon_never_sends_first_line() {
     assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err:?}");
 
     server.abort();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[derive(Debug, Deserialize)]

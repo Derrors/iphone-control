@@ -747,7 +747,7 @@ mod tests {
     #[tokio::test]
     async fn only_the_current_generation_can_use_the_active_identity_session() {
         use ictl_device::{Device, Endpoint, Link};
-        let (daemon, root) = crate::core::tests::test_daemon("doctor-probe-generation");
+        let daemon = crate::core::tests::test_daemon("doctor-probe-generation");
         let mut g = daemon.inner.lock().await;
         let ep = Endpoint {
             udid: "PHONE".into(),
@@ -762,7 +762,6 @@ mod tests {
         assert!(!current_probe(&g, &old, listed_gen, daemon.gate.generation()));
         daemon.gate.advance_attachment_for_test(); // A new session happens to reuse the same address and mux ID.
         assert!(!current_probe(&g, &ep, listed_gen, daemon.gate.generation()));
-        crate::core::tests::cleanup_test_daemon(&daemon, root);
     }
 
     #[test]

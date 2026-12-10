@@ -138,8 +138,8 @@ mod tests {
 
     #[test]
     fn set_replaces_in_place_and_keeps_comments() {
-        let dir = std::env::temp_dir().join(format!("ictl-env-{}", std::process::id()));
-        let p = dir.join("env");
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("env");
         let mut f = EnvFile { path: p.clone(), text: "# proxy\nHTTP_PROXY=\nBARK_KEY=old\nBARK_KEY=older\n".into() };
         assert_eq!(f.get(ictl_protocol::env::BARK_KEY).as_deref(), Some("older"), "the last one wins");
         assert!(f.set(ictl_protocol::env::BARK_KEY, Some("new")).unwrap());
@@ -154,7 +154,6 @@ mod tests {
         f.save().unwrap();
         let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

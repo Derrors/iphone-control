@@ -259,17 +259,17 @@ where
 mod tests {
     use super::*;
 
-    fn account() -> (ictl_sign::AccountDir, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("ictl-session-settle-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        (ictl_sign::AccountDir { dir: dir.clone(), anisette_url: None, require_known_origin: false }, dir)
+    fn account() -> (ictl_sign::AccountDir, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        (ictl_sign::AccountDir { dir: dir.path().to_path_buf(), anisette_url: None, require_known_origin: false }, dir)
     }
 
     /// A result of the credentials of before (signed in again after the check began, before its result is
     /// recorded) is dropped and checked again; one of the credentials of now is recorded with its claim, once
     #[tokio::test]
     async fn a_result_is_recorded_only_for_the_credentials_it_checked() {
-        let (a, dir) = account();
+        let (a, _tmp) = account();
+        let dir = _tmp.path().to_path_buf();
         let every = Duration::from_secs(24 * 3600);
         let expired = SessionCheckOutcome::Expired("code 1100".into());
         let g0 = a.credentials_generation().await.unwrap();
@@ -294,15 +294,14 @@ mod tests {
         assert!(!t.is_finished(), "waits for the account lock");
         drop(held);
         assert_eq!(t.await.unwrap(), Settled::Done { notify: false, keep: true });
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A notification is claimed once per generation and round, across leaders (the state is read again), and only a
     /// bounded number are kept
     #[tokio::test]
     async fn a_notification_is_claimed_once() {
-        let dir = std::env::temp_dir().join(format!("ictl-session-state-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let _tmp = tempfile::tempdir().unwrap();
+        let dir = _tmp.path().to_path_buf();
         let mut st = CheckState::load(&dir);
         assert_eq!(st, CheckState::default());
         assert!(st.claim(3, 7));
@@ -316,7 +315,6 @@ mod tests {
             next_leader.claim(5, r);
         }
         assert_eq!(next_leader.notified.len(), CLAIMS_KEPT);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A lone instance checks only as before: with WDA, not for a phone driven natively (no Apple ID needed there)
@@ -331,14 +329,14 @@ mod tests {
     /// One leader at a time; it is free again once the holder lets go
     #[test]
     fn one_instance_leads() {
-        let p = std::env::temp_dir().join(format!("ictl-lead-{}", uuid::Uuid::new_v4()));
+        let _tmp = tempfile::tempdir().unwrap();
+        let p = _tmp.path().join("lead");
         let a = try_lead(&p).expect("free");
         assert!(try_lead(&p).is_none(), "held");
         drop(a);
         let reclaimed = try_lead(&p);
         assert!(reclaimed.is_some(), "leader lock should be free once holder drops");
         drop(reclaimed);
-        std::fs::remove_file(p).unwrap();
     }
 
     /// Aborting an in-flight async save must not release the account lock or leader lock until
@@ -361,7 +359,8 @@ mod tests {
 
         // 1) `settle` Done branch holds the account lock across future cancellation
         {
-            let (a, dir) = account();
+            let (a, _tmp) = account();
+            let dir = _tmp.path().to_path_buf();
             let g0 = a.credentials_generation().await.unwrap();
             let lock_path = dir.join(".lock");
             let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
@@ -396,12 +395,12 @@ mod tests {
             let _after = wait_for_unlock(|| ictl_fs::FileLock::try_lock_exclusive(&lock_path).ok()).await;
             let st = CheckState::load(&dir);
             assert_eq!(st.notified, vec![(g0, 4)], "in-flight Done write still committed cleanly");
-            std::fs::remove_dir_all(dir).unwrap();
         }
 
         // 2) `settle` Stale branch holds the account lock across future cancellation
         {
-            let (a, dir) = account();
+            let (a, _tmp) = account();
+            let dir = _tmp.path().to_path_buf();
             let g0 = a.credentials_generation().await.unwrap();
             std::fs::write(dir.join("accounts.json"), b"{\"a\":99}").unwrap();
             let lock_path = dir.join(".lock");
@@ -436,13 +435,12 @@ mod tests {
             release_tx.send(()).unwrap();
             let _after = wait_for_unlock(|| ictl_fs::FileLock::try_lock_exclusive(&lock_path).ok()).await;
             assert!(dir.join(STATE_FILE).exists(), "in-flight Stale write still landed cleanly");
-            std::fs::remove_dir_all(dir).unwrap();
         }
 
         // 3) `CheckState::save_async_with` (session_round) holds the leader lock across cancellation
         {
-            let dir = std::env::temp_dir().join(format!("ictl-session-cancel-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&dir).unwrap();
+            let _tmp = tempfile::tempdir().unwrap();
+            let dir = _tmp.path().to_path_buf();
             let lead_path = dir.join("account-check.lock");
             let lead = try_lead(&lead_path).expect("free");
             let st = CheckState { round: 9, generation: 2, ..Default::default() };
@@ -466,7 +464,6 @@ mod tests {
             release_tx.send(()).unwrap();
             let _after = wait_for_unlock(|| try_lead(&lead_path)).await;
             assert_eq!(CheckState::load(&dir).round, 9);
-            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 }

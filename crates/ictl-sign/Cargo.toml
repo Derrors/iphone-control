@@ -33,3 +33,4 @@ chrono.workspace = true
 # 测试用 rsa::PrivateKey::new(&mut getrandom::SysRng, 2048) 生成临时开发私钥（rsa 0.10 依赖 rand_core 0.10 / getrandom 0.4）；按 D9 精确锁版本
 getrandom = { version = "=0.4.3", features = ["sys_rng"] }
 rustls.workspace = true
+tempfile.workspace = true

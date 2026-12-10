@@ -98,11 +98,10 @@ fn assert_no_legacy_state_keys(v: &serde_json::Value, ctx: &str) {
 async fn each_device_keeps_its_background_wda() {
     const UDID_A: &str = "00008130-00000000000000AA";
     const UDID_B: &str = "00008020-00000000000000BB";
-    let dir = std::env::temp_dir().join(format!("ictl-multi-detached-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("state.json"), include_str!("../../testdata/legacy_state_v0_3_2.json")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("state.json"), include_str!("../../testdata/legacy_state_v0_3_2.json")).unwrap();
 
-    let d = Daemon::new(Config::for_test(&dir));
+    let d = TestDaemon::from_parts(Daemon::new(Config::for_test(dir.path())), dir);
     // Trigger an unrelated save for device A (as happens when A connects and reports its screen size).
     {
         let mut g = d.inner.lock().await;
@@ -121,7 +120,6 @@ async fn each_device_keeps_its_background_wda() {
 
     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(d.cfg.state_file()).unwrap()).unwrap();
     assert_no_legacy_state_keys(&saved, "after saving device A");
-    cleanup_test_daemon(&d, dir);
 }
 
 /// A background WDA migrated from a pre-loopback `state.json` (no matching `loopback_wdas` / `tunnel_wdas` entry)
@@ -129,35 +127,33 @@ async fn each_device_keeps_its_background_wda() {
 /// `loopback_wdas` entry preserves `loopback: true`, while a mismatched older PID in `loopback_wdas` is ignored.
 #[test]
 fn only_a_loopback_only_background_wda_is_attached_to_again() {
-    let dir = std::env::temp_dir().join(format!("ictl-loopback-migrate-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
 
     // Pre-loopback entry (no loopback_wdas) -> address() == None, legacy_pid_only == true.
     let mut p: Persisted =
         serde_json::from_str(r#"{"detached_wdas":{"IPHONE":7},"detached_wda":{"udid":"IPHONE","pid":7}}"#).unwrap();
-    let m = p.migrate_legacy_detached_wdas(&dir, "default", true);
+    let m = p.migrate_legacy_detached_wdas(dir, "default", true);
     assert_eq!(m.migrated, 1);
-    let rec = crate::adopt::read(&dir, "IPHONE").unwrap().unwrap();
+    let rec = crate::adopt::read(dir, "IPHONE").unwrap().unwrap();
     assert_eq!((rec.pid, rec.address(), rec.adoptable(), rec.legacy_pid_only), (7, None, false, true));
 
     // Mismatched stale PID in loopback_wdas (9 vs detached_wdas 12) must NOT be treated as loopback.
-    crate::adopt::remove(&dir, "IPHONE").unwrap();
+    crate::adopt::remove(dir, "IPHONE").unwrap();
     let mut p2: Persisted =
         serde_json::from_str(r#"{"detached_wdas":{"IPHONE":12},"loopback_wdas":{"IPHONE":9}}"#).unwrap();
-    assert_eq!(p2.migrate_legacy_detached_wdas(&dir, "default", true).migrated, 1);
-    let rec2 = crate::adopt::read(&dir, "IPHONE").unwrap().unwrap();
+    assert_eq!(p2.migrate_legacy_detached_wdas(dir, "default", true).migrated, 1);
+    let rec2 = crate::adopt::read(dir, "IPHONE").unwrap().unwrap();
     assert_eq!((rec2.pid, rec2.address(), rec2.legacy_pid_only), (12, None, true));
 
     // Matching loopback_wdas entry preserves loopback = true (still legacy_pid_only -> not adoptable).
-    crate::adopt::remove(&dir, "IPHONE").unwrap();
+    crate::adopt::remove(dir, "IPHONE").unwrap();
     let mut p3: Persisted =
         serde_json::from_str(r#"{"detached_wdas":{"IPHONE":9},"loopback_wdas":{"IPHONE":9}}"#).unwrap();
-    assert_eq!(p3.migrate_legacy_detached_wdas(&dir, "default", true).migrated, 1);
-    let rec3 = crate::adopt::read(&dir, "IPHONE").unwrap().unwrap();
+    assert_eq!(p3.migrate_legacy_detached_wdas(dir, "default", true).migrated, 1);
+    let rec3 = crate::adopt::read(dir, "IPHONE").unwrap().unwrap();
     assert_eq!((rec3.pid, rec3.address(), rec3.adoptable(), rec3.legacy_pid_only), (9, Some(LO), false, true));
     assert_no_legacy_state_keys(&serde_json::to_value(&p3).unwrap(), "clean after migration");
-
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A background WDA migrated from `tunnel_wdas` preserves its tunnel address (taking precedence over `loopback_wdas`),
@@ -165,38 +161,36 @@ fn only_a_loopback_only_background_wda_is_attached_to_again() {
 #[test]
 fn a_background_wda_launched_over_wifi_keeps_its_tunnel_address() {
     let tunnel: std::net::IpAddr = "fd35:a1::1".parse().unwrap();
-    let dir = std::env::temp_dir().join(format!("ictl-tunnel-migrate-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     let mut p: Persisted = serde_json::from_value(serde_json::json!({
         "detached_wdas": { "IPAD": 30 },
         "loopback_wdas": { "IPAD": 30 },
         "tunnel_wdas": { "IPAD": [30, "fd35:a1::1"] }
     }))
     .unwrap();
-    assert_eq!(p.migrate_legacy_detached_wdas(&dir, "default", true).migrated, 1);
-    let rec = crate::adopt::read(&dir, "IPAD").unwrap().unwrap();
+    assert_eq!(p.migrate_legacy_detached_wdas(dir, "default", true).migrated, 1);
+    let rec = crate::adopt::read(dir, "IPAD").unwrap().unwrap();
     assert_eq!(rec.pid, 30);
     assert!(!rec.loopback);
     assert_eq!(rec.tunnel_address, Some(tunnel));
     assert_eq!(rec.address(), Some(tunnel));
     assert!(rec.legacy_pid_only);
     assert_no_legacy_state_keys(&serde_json::to_value(&p).unwrap(), "after tunnel migration");
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A `state.json` from v0.2.4 with only singular `detached_wda` migrates cleanly into `wda-adopt/` as
 /// `legacy_pid_only = true` (`Expect::Legacy`), and `state.json` no longer emits `detached_wda`.
 #[test]
 fn an_older_versions_background_wda_is_still_known() {
-    let dir = std::env::temp_dir().join(format!("ictl-singular-detached-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     let mut p: Persisted = serde_json::from_str(r#"{"detached_wda":{"udid":"IPHONE","pid":7}}"#).unwrap();
-    assert_eq!(p.migrate_legacy_detached_wdas(&dir, "default", true).migrated, 1);
-    let rec = crate::adopt::read(&dir, "IPHONE").unwrap().unwrap();
+    assert_eq!(p.migrate_legacy_detached_wdas(dir, "default", true).migrated, 1);
+    let rec = crate::adopt::read(dir, "IPHONE").unwrap().unwrap();
     assert_eq!((rec.pid, rec.address(), rec.legacy_pid_only), (7, None, true));
     assert_eq!(crate::detached::expect_for(&rec), crate::detached::Expect::Legacy);
     assert_no_legacy_state_keys(&serde_json::to_value(&p).unwrap(), "after singular detached_wda migration");
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Resign results are persisted solely as structured `resign_result` (no legacy `last_resign` written);
@@ -245,23 +239,107 @@ fn resign_result_is_shown_in_the_reader_language() {
     assert_no_legacy_state_keys(&serde_json::to_value(&unparseable).unwrap(), "unparseable legacy last_resign");
 }
 
-pub(crate) fn test_daemon(tag: &str) -> (Arc<Daemon>, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!("ictl-core-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    (Daemon::new(Config::for_test(&dir)), dir)
+/// RAII guard for a test [`Daemon`] and its short private `/tmp` directory.
+///
+/// Uses `tempfile::Builder::new().prefix("ic-").tempdir_in("/tmp")` so Unix sockets inside it
+/// (e.g. `daemon.cfg.socket` = `/tmp/ic-XXXXXX/daemon.sock`, ~26 bytes) stay well under macOS's
+/// 104-byte `SUN_LEN` limit. On drop — including panic unwind — shuts down the background task-log
+/// and event-log writer threads before `TempDir` removes the directory, preventing `DirectoryNotEmpty`
+/// races (especially on macOS APFS) and `/tmp` leaks.
+pub(crate) struct TestDaemon {
+    daemon: Arc<Daemon>,
+    dir: tempfile::TempDir,
 }
 
-/// Shuts down the daemon's background task-log and event-log writer threads before removing `dir`, preventing
-/// `DirectoryNotEmpty` races with `remove_dir_all` (especially on macOS APFS).
-pub(crate) fn cleanup_test_daemon(d: &Daemon, dir: impl AsRef<std::path::Path>) {
-    d.tasks.shutdown();
-    d.log.shutdown();
-    std::fs::remove_dir_all(dir).unwrap();
+impl TestDaemon {
+    /// Wraps a custom-configured test `daemon` together with its owning `TempDir`.
+    pub(crate) fn from_parts(daemon: Arc<Daemon>, dir: tempfile::TempDir) -> Self {
+        Self { daemon, dir }
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+}
+
+impl std::ops::Deref for TestDaemon {
+    type Target = Arc<Daemon>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.daemon
+    }
+}
+
+impl Drop for TestDaemon {
+    fn drop(&mut self) {
+        self.daemon.tasks.shutdown();
+        self.daemon.log.shutdown();
+    }
+}
+
+/// Shuts down a test [`Daemon`]'s background task-log and event-log writer threads on drop.
+/// Useful when multiple daemons sequentially share a single `tempfile::TempDir` (e.g. restart tests).
+pub(crate) struct ShutdownGuard(Arc<Daemon>);
+
+impl ShutdownGuard {
+    pub(crate) fn new(daemon: Arc<Daemon>) -> Self {
+        Self(daemon)
+    }
+}
+
+impl std::ops::Deref for ShutdownGuard {
+    type Target = Arc<Daemon>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        self.0.tasks.shutdown();
+        self.0.log.shutdown();
+    }
+}
+
+pub(crate) fn test_daemon(_tag: &str) -> TestDaemon {
+    let dir = tempfile::Builder::new().prefix("ic-").tempdir_in("/tmp").unwrap();
+    let daemon = Daemon::new(Config::for_test(dir.path()));
+    TestDaemon { daemon, dir }
+}
+
+#[test]
+fn test_daemon_guard_cleans_up_temp_dir_on_panic() {
+    let recorded = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
+    let slot = Arc::clone(&recorded);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let d = test_daemon("panic-cleanup");
+        let p = d.path().to_path_buf();
+        *slot.lock().unwrap() = Some(p.clone());
+        assert!(p.is_dir(), "temp dir must exist while guard is alive");
+        assert!(
+            d.cfg.socket.as_os_str().len() <= 104,
+            "socket path {} exceeds macOS 104-byte SUN_LEN limit",
+            d.cfg.socket.display()
+        );
+        // Exercise both background writer threads so Drop must shut them down before TempDir removes `p`.
+        d.log.log("before panic");
+        let _ = d.tasks.open("panic cleanup", "test", Some("00008130-00000000000000AA"), vec![], None).unwrap();
+        panic!("simulated test failure");
+    }));
+    let panic_payload = res.expect_err("closure must have panicked");
+    assert_eq!(
+        panic_payload.downcast_ref::<&str>().copied(),
+        Some("simulated test failure"),
+        "closure must have reached the simulated panic rather than failing an earlier assertion"
+    );
+    let p = recorded.lock().unwrap().clone().expect("guard recorded path before panic");
+    assert!(!p.exists(), "TestDaemon guard must remove {} on panic unwind", p.display());
 }
 
 #[tokio::test]
 async fn dropping_an_unconfirmed_hid_session_keeps_its_recovery_marker() {
-    let (d, dir) = test_daemon("hid-close-ack");
+    let d = test_daemon("hid-close-ack");
     let mut g = d.inner.lock().await;
     let marker = crate::hidmark::mark(&d.cfg.hid_marker_dir(), "PHONE").unwrap();
     g.session.hid.marker = Some(marker.clone());
@@ -273,7 +351,6 @@ async fn dropping_an_unconfirmed_hid_session_keeps_its_recovery_marker() {
     g.session.hid.marker = Some(marker.clone());
     hid_closed(&mut g, true, None);
     assert!(!marker.exists() && !g.session.hid_orphans.contains_key("PHONE"));
-    cleanup_test_daemon(&d, dir);
 }
 
 #[test]
@@ -288,7 +365,7 @@ fn a_hid_session_is_reopened_only_a_gap_after_the_last_closed() {
 
 #[tokio::test]
 async fn dropping_the_session_forgets_when_hid_last_closed() {
-    let (d, dir) = test_daemon("hid-reopen-gap");
+    let d = test_daemon("hid-reopen-gap");
     let mut g = d.inner.lock().await;
     // nothing was open: nothing to wait for
     close_hid(&mut g).await;
@@ -296,12 +373,11 @@ async fn dropping_the_session_forgets_when_hid_last_closed() {
     g.session.hid.closed_at = Some(Instant::now());
     d.drop_session(&mut g).await;
     assert_eq!(g.session.hid.closed_at, None);
-    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
 async fn a_gesture_a_lost_session_left_down_is_finished_on_that_phone_only() {
-    let (d, dir) = test_daemon("hid-lost-contact");
+    let d = test_daemon("hid-lost-contact");
     let mut g = d.inner.lock().await;
     let dir_m = d.cfg.hid_marker_dir();
     // lost with its connection, a finger down: kept for that phone's next session, and this daemon's leftover
@@ -320,25 +396,21 @@ async fn a_gesture_a_lost_session_left_down_is_finished_on_that_phone_only() {
     g.session.hid.marker = crate::hidmark::mark(&dir_m, "PHONE");
     hid_closed(&mut g, false, None);
     assert!(g.session.lost_contact.is_none());
-    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
 async fn a_marker_an_earlier_daemon_left_is_not_this_daemons() {
-    let dir = std::env::temp_dir().join(format!("ictl-core-hid-earlier-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let cfg = Config::for_test(&dir);
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::for_test(dir.path());
     crate::hidmark::mark(&cfg.hid_marker_dir(), "PHONE").unwrap();
-    let d = Daemon::new(cfg);
+    let d = TestDaemon::from_parts(Daemon::new(cfg), dir);
     let g = d.inner.lock().await;
     assert!(g.session.hid_orphans.contains_key("PHONE") && !g.session.hid_lost_here.contains("PHONE"));
-    drop(g);
-    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
 async fn a_touch_cannot_continue_on_a_different_connection() {
-    let (d, dir) = test_daemon("wifi-touch");
+    let d = test_daemon("wifi-touch");
     let mut g = d.inner.lock().await;
     let endpoint = Endpoint { udid: "test".into(), device_id: 6, link: Link::Wifi, network_address: None };
     g.conn.set_device_for_test(Some(Device::from_endpoint(&endpoint)));
@@ -351,12 +423,11 @@ async fn a_touch_cannot_continue_on_a_different_connection() {
     assert!(d.touch(&mut g, crate::protocol::TouchPhase::Move, 1., 2., None).await.is_err());
     assert!(g.session.hid.touch_rotation.is_none());
     assert!(g.session.hid.touch_device_id.is_none());
-    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
 async fn touch_move_distinguishes_closed_hid_from_changed_connection() {
-    let (d, dir) = test_daemon("touch-move-error-order");
+    let d = test_daemon("touch-move-error-order");
     let mut g = d.inner.lock().await;
     let endpoint = Endpoint { udid: "test".into(), device_id: 6, link: Link::Wifi, network_address: None };
     g.conn.set_device_for_test(Some(Device::from_endpoint(&endpoint)));
@@ -388,7 +459,6 @@ async fn touch_move_distinguishes_closed_hid_from_changed_connection() {
     );
     assert!(g.session.hid.touch_rotation.is_none());
     assert!(g.session.hid.touch_device_id.is_none());
-    cleanup_test_daemon(&d, dir);
 }
 
 /// Without WDA, both `route` and `after_wda` follow the device and the backend setting: iOS 27 natively by default,
@@ -414,18 +484,15 @@ async fn the_route_without_wda_follows_the_ios_version_and_backend() {
         (crate::config::IosBackend::Auto, Some("26.7.3"), "unavailable", After::None),
         (crate::config::IosBackend::Wda, None, "hid", After::Hid),
     ] {
-        let dir = std::env::temp_dir().join(format!("ictl-core-route-{}-{version:?}-{backend:?}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut cfg = Config::for_test(&dir);
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_test(dir.path());
         cfg.ios_backend = backend;
-        let d = Daemon::new(cfg);
+        let d = TestDaemon::from_parts(Daemon::new(cfg), dir);
         let mut g = d.inner.lock().await;
         g.conn.info = version.map(info);
         assert_eq!(d.after_wda(&g), want_after, "{backend:?} {version:?}");
         assert_eq!(want_after.has_hid(), want != "unavailable", "{backend:?} {version:?}");
         assert_eq!(kind(d.route(&mut g)), want, "{backend:?} {version:?}");
-        drop(g);
-        cleanup_test_daemon(&d, dir);
     }
 }
 
@@ -434,11 +501,10 @@ async fn the_route_without_wda_follows_the_ios_version_and_backend() {
 /// refuses `Route::Hid` as well since HID cannot read back fields.
 #[tokio::test]
 async fn fallback_actions_fail_fast_on_unavailable_route() {
-    let dir = std::env::temp_dir().join(format!("ictl-core-route-unavail-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut cfg = Config::for_test(&dir);
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::for_test(dir.path());
     cfg.ios_backend = crate::config::IosBackend::Wda;
-    let d = Daemon::new(cfg);
+    let d = TestDaemon::from_parts(Daemon::new(cfg), dir);
     let mut g = d.inner.lock().await;
     g.conn.state = DeviceState::Ready;
     g.conn.info = Some(ictl_device::DeviceInfo {
@@ -563,14 +629,13 @@ async fn fallback_actions_fail_fast_on_unavailable_route() {
     .await;
 
     drop(g);
-    cleanup_test_daemon(&d, dir);
 }
 
 /// A background check (the page's status and alert polls) gives way: it doesn't wait for the device lock, nor
 /// start while an action waits for it; without the flag the same request waits as before
 #[tokio::test]
 async fn a_background_check_gives_way_to_actions() {
-    let (d, dir) = test_daemon("background");
+    let d = test_daemon("background");
     let busy = |r: &Response| matches!(r, Response::Text { data: Some(crate::protocol::Data::Busy), .. });
     let bg = || CallCtx { background: true, ..Default::default() };
     // the lock taken (an action runs): at once, busy
@@ -599,7 +664,6 @@ async fn a_background_check_gives_way_to_actions() {
     assert!(!busy(&d.handle(Request::Status, Instant::now(), bg()).await), "status: 1 s after");
     assert!(busy(&d.handle(Request::AlertCheck, Instant::now(), bg()).await), "the alert check: 4 s after");
     assert!(!busy(&d.handle(Request::AlertCheck, Instant::now(), CallCtx::default()).await), "unless asked outright");
-    cleanup_test_daemon(&d, dir);
 }
 
 /// P2 regression: a background `ListApps` request (used by Viewer to hydrate foreground app display names) holding the
@@ -607,8 +671,8 @@ async fn a_background_check_gives_way_to_actions() {
 /// user query arrives instead of blocking it for the duration of the device RPC.
 #[tokio::test]
 async fn background_list_apps_yields_immediately_to_foreground_query() {
-    let (d, dir) = test_daemon("bg-list-apps-yield");
-    let mux_sock = dir.join("usbmuxd.sock");
+    let d = test_daemon("bg-list-apps-yield");
+    let mux_sock = d.path().join("usbmuxd.sock");
     let listener = tokio::net::UnixListener::bind(&mux_sock).unwrap();
     let accepted = Arc::new(tokio::sync::Notify::new());
     let accepted_srv = accepted.clone();
@@ -691,7 +755,6 @@ async fn background_list_apps_yields_immediately_to_foreground_query() {
 
     mux_server.abort();
     let _ = mux_server.await;
-    cleanup_test_daemon(&d, dir);
 }
 
 /// P2 regression: automatic background alert button hydration uses read-only `ListElements { keep_locked: true }` on
@@ -700,8 +763,8 @@ async fn background_list_apps_yields_immediately_to_foreground_query() {
 /// must NEVER enter the preemptible background lane.
 #[tokio::test]
 async fn background_list_elements_yields_immediately_to_foreground_query() {
-    let (d, dir) = test_daemon("bg-list-elements-yield");
-    let mux_sock = dir.join("usbmuxd.sock");
+    let d = test_daemon("bg-list-elements-yield");
+    let mux_sock = d.path().join("usbmuxd.sock");
     let listener = tokio::net::UnixListener::bind(&mux_sock).unwrap();
     let accepted = Arc::new(tokio::sync::Notify::new());
     let accepted_srv = accepted.clone();
@@ -815,7 +878,6 @@ async fn background_list_elements_yields_immediately_to_foreground_query() {
 
     mux_server.abort();
     let _ = mux_server.await;
-    cleanup_test_daemon(&d, dir);
 }
 
 /// An action counts as waiting for the phone (background checks give way) only while it waits for the lock, not
@@ -823,7 +885,7 @@ async fn background_list_elements_yields_immediately_to_foreground_query() {
 #[tokio::test]
 async fn waiting_for_a_paused_task_doesnt_hold_off_the_checks() {
     use std::sync::atomic::Ordering::SeqCst;
-    let (d, dir) = test_daemon("waiting-paused");
+    let d = test_daemon("waiting-paused");
     let (t, _) = d.tasks.open("x", "test", Some("phone"), Vec::new(), None).unwrap();
     let tap = Request::Tap { x: 1.0, y: 1.0, count: 1 };
     let admission = ictl_tasks::Admission::Actor(t.clone());
@@ -850,14 +912,13 @@ async fn waiting_for_a_paused_task_doesnt_hold_off_the_checks() {
     assert_eq!(d.waiting.load(SeqCst), 0);
     drop(held);
     assert!(web.await.is_ok());
-    cleanup_test_daemon(&d, dir);
 }
 
 /// A scoped task's action on the app in front is checked again with the lock held; it can't act blind. Unscoped
 /// tasks, requests that don't act on the front app and scripts in pages (checked by the page's app) aren't
 #[tokio::test]
 async fn a_scoped_action_is_checked_again_with_the_lock_held() {
-    let (d, dir) = test_daemon("scope-recheck");
+    let d = test_daemon("scope-recheck");
     let (scoped, _) = d.tasks.open("x", "test", Some("phone"), vec!["com.apple.Preferences".into()], None).unwrap();
     let tap = Request::Tap { x: 1.0, y: 1.0, count: 1 };
     let mut g = d.inner.lock().await;
@@ -877,7 +938,6 @@ async fn a_scoped_action_is_checked_again_with_the_lock_held() {
     let r = d.scope_recheck(&mut g, &tap, &ictl_tasks::Admission::Actor(open), false).await;
     assert!(r.is_ok(), "no scope: nothing to look up");
     drop(g);
-    cleanup_test_daemon(&d, dir);
 }
 
 /// The app in front, read again with the lock held: within the scope it goes on; another one is refused and
@@ -956,7 +1016,7 @@ fn a_tap_by_text_scrolls_within_bounds() {
 /// 调用方已经断开：还在排队等设备锁的请求不执行
 #[tokio::test]
 async fn queued_request_is_dropped_when_caller_is_gone() {
-    let (d, dir) = test_daemon("gone");
+    let d = test_daemon("gone");
     let busy = d.inner.lock().await;
     let (tx, rx) = tokio::sync::oneshot::channel();
     tx.send(()).unwrap();
@@ -967,7 +1027,6 @@ async fn queued_request_is_dropped_when_caller_is_gone() {
     .await;
     drop(busy);
     assert!(matches!(&r, Response::Error { message, .. } if message.contains("已取消")), "{r:?}");
-    cleanup_test_daemon(&d, dir);
 }
 
 #[test]
@@ -1007,7 +1066,7 @@ fn wireless_revocation_survives_a_busy_queue_with_or_without_udid() {
 
 #[tokio::test]
 async fn a_handoff_exposes_errors_and_signing_prompt_while_staying_active_during_initial_start() {
-    let (d, dir) = test_daemon("handoff-needs-signing");
+    let d = test_daemon("handoff-needs-signing");
     let mut g = d.inner.lock().await;
     g.conn.handoff = Some(Link::Wifi);
     d.set_state(&mut g, DeviceState::Preparing { last_error: None });
@@ -1027,12 +1086,11 @@ async fn a_handoff_exposes_errors_and_signing_prompt_while_staying_active_during
     g.conn.handoff = Some(Link::Wifi);
     d.set_state(&mut g, DeviceState::NeedsSigning);
     assert!(g.conn.handoff.is_none());
-    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
 async fn non_handoff_ready_transition_preserves_attachment_generation_and_allows_queued_actions() {
-    let (d, dir) = test_daemon("non-handoff-ready-gen");
+    let d = test_daemon("non-handoff-ready-gen");
     let mut g = d.inner.lock().await;
     let ep = Endpoint { udid: "SIM-PHONE".into(), device_id: 7, link: Link::Usb, network_address: None };
     g.conn.set_device_for_test(Some(Device::from_endpoint(&ep)));
@@ -1050,12 +1108,11 @@ async fn non_handoff_ready_transition_preserves_attachment_generation_and_allows
             .is_ok(),
         "actions queued on the same attachment before Preparing->Ready must stay admitted"
     );
-    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
 async fn sleeping_wifi_blocks_actions_and_streams_without_claiming_handoff() {
-    let (d, dir) = test_daemon("wifi-sleep-guard");
+    let d = test_daemon("wifi-sleep-guard");
     let mut g = d.inner.lock().await;
     let ep = Endpoint { udid: "phone".into(), device_id: 9, link: Link::Wifi, network_address: None };
     g.conn.set_device_for_test(Some(Device::from_endpoint(&ep)));
@@ -1083,12 +1140,11 @@ async fn sleeping_wifi_blocks_actions_and_streams_without_claiming_handoff() {
     g.conn.connected = vec![other];
     let line = d.devices_line(&g).expect("should explain why other USB device is idle");
     assert!(line.contains("phone") && line.contains("other"), "{line}");
-    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
 async fn dropping_a_tunnel_keeps_usb_wda_and_mjpeg_route() {
-    let (d, dir) = test_daemon("usb-drop-tunnel");
+    let d = test_daemon("usb-drop-tunnel");
     let mut g = d.inner.lock().await;
     let usb = Endpoint { udid: "phone".into(), device_id: 4, link: Link::Usb, network_address: None };
     let usb_dev = Device::from_endpoint(&usb);
@@ -1104,7 +1160,6 @@ async fn dropping_a_tunnel_keeps_usb_wda_and_mjpeg_route() {
     d.drop_tunnel(&mut g).await;
     assert!(g.session.wda.is_some(), "USB WDA does not depend on the CoreDevice tunnel");
     assert!(d.mjpeg_route.borrow().is_some());
-    cleanup_test_daemon(&d, dir);
 }
 
 /// Over Wi-Fi WDA is reached through the tunnel (D20): dropping the tunnel (a failed HID fallback, the control
@@ -1112,7 +1167,7 @@ async fn dropping_a_tunnel_keeps_usb_wda_and_mjpeg_route() {
 /// looking ready on a dead connection
 #[tokio::test]
 async fn dropping_the_tunnel_drops_wifi_wda_and_its_mjpeg_route() {
-    let (d, dir) = test_daemon("wifi-drop-tunnel");
+    let d = test_daemon("wifi-drop-tunnel");
     let mut g = d.inner.lock().await;
     let usb = Endpoint { udid: "phone".into(), device_id: 4, link: Link::Usb, network_address: None };
     let wifi = Endpoint {
@@ -1137,12 +1192,11 @@ async fn dropping_the_tunnel_drops_wifi_wda_and_its_mjpeg_route() {
     assert!(d.mjpeg_route.borrow().is_none());
     assert_eq!(g.conn.state, DeviceState::WdaStarting { last_error: None }, "not ready on a dead connection");
     tokio::time::timeout(std::time::Duration::from_secs(1), woken).await.expect("a round is asked for at once");
-    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
 async fn drop_tunnel_checks_transport_rides_tunnel() {
-    let (d, dir) = test_daemon("drop-tunnel-transport");
+    let d = test_daemon("drop-tunnel-transport");
     let mut g = d.inner.lock().await;
     let usb = Endpoint { udid: "phone".into(), device_id: 4, link: Link::Usb, network_address: None };
     let wifi = Endpoint {
@@ -1182,7 +1236,6 @@ async fn drop_tunnel_checks_transport_rides_tunnel() {
     assert!(g.session.wda.is_none(), "tunnel transport must be dropped by drop_tunnel");
     assert!(d.mjpeg_route.borrow().is_none());
     assert_eq!(g.conn.state, DeviceState::WdaStarting { last_error: None });
-    cleanup_test_daemon(&d, dir);
 }
 
 #[test]
@@ -1201,18 +1254,17 @@ fn persisted_wifi_helpers_are_case_insensitive() {
 
 #[tokio::test]
 async fn coordinate_from_a_previous_view_is_rejected_before_dispatch() {
-    let (d, dir) = test_daemon("previous-view");
+    let d = test_daemon("previous-view");
     let ctx = CallCtx { expect_view: Some("old-view".into()), ..Default::default() };
     let r =
         ictl_l10n::scope(ictl_l10n::Lang::Zh, d.handle(Request::Tap { x: 3.0, y: 4.0, count: 1 }, Instant::now(), ctx))
             .await;
     assert!(matches!(r, Response::Error { message, retry_as_gesture: false, .. } if message.contains("画面")));
-    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
 async fn transient_status_miss_keeps_the_view_and_finger_until_loss_is_confirmed() {
-    let (d, dir) = test_daemon("status-miss-display");
+    let d = test_daemon("status-miss-display");
     let mut g = d.inner.lock().await;
     let size = ScreenSize { width: 393., height: 852. };
     crate::core::update_display_geometry(&mut g.dev.display, Some((size, Rotation::Portrait)));
@@ -1226,12 +1278,11 @@ async fn transient_status_miss_keeps_the_view_and_finger_until_loss_is_confirmed
     assert!(d.confirm_wda_loss(&mut g, true).await);
     assert!(g.dev.display.is_none());
     assert!(g.session.hid.touch_rotation.is_none());
-    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
 async fn drag_continuations_only_validate_the_existing_view() {
-    let (d, dir) = test_daemon("display-move-up");
+    let d = test_daemon("display-move-up");
     let mut g = d.inner.lock().await;
     crate::core::update_display_geometry(
         &mut g.dev.display,
@@ -1248,12 +1299,11 @@ async fn drag_continuations_only_validate_the_existing_view() {
             matches!(stale, Response::Error { message, retry_as_gesture: false, .. } if message.contains("画面") || message.contains("display changed"))
         );
     }
-    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
 async fn a_known_view_losing_its_measurement_cannot_start_a_finger() {
-    let (d, dir) = test_daemon("lost-display");
+    let d = test_daemon("lost-display");
     let mut g = d.inner.lock().await;
     let size = ScreenSize { width: 393.0, height: 852.0 };
     crate::core::update_display_geometry(&mut g.dev.display, Some((size, Rotation::Portrait)));
@@ -1265,12 +1315,11 @@ async fn a_known_view_losing_its_measurement_cannot_start_a_finger() {
     let g = d.inner.lock().await;
     assert!(g.dev.display.is_none());
     assert!(g.session.hid.touch_rotation.is_none());
-    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
 async fn observe_rotation_without_display_sample_invalidates_stale_view_and_touch() {
-    let (d, dir) = test_daemon("observe-rotation-invalidation");
+    let d = test_daemon("observe-rotation-invalidation");
     let mut g = d.inner.lock().await;
     let size = ScreenSize { width: 393.0, height: 852.0 };
     assert!(
@@ -1308,13 +1357,11 @@ async fn observe_rotation_without_display_sample_invalidates_stale_view_and_touc
     );
     let err_start = ictl_l10n::scope(ictl_l10n::Lang::Zh, d.tap(&mut g, 20., 50., 1, Some(&old_id))).await.unwrap_err();
     assert!(err_start.to_string().contains("画面"), "stale view id must be rejected on start: {err_start}");
-
-    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
 async fn session_caches_and_hid_state_reset_cleanly_while_preserving_recovery_ledger() {
-    let (d, dir) = test_daemon("session-caches-hid-reset");
+    let d = test_daemon("session-caches-hid-reset");
     let mut g = d.inner.lock().await;
     let now = Instant::now();
 
@@ -1404,18 +1451,15 @@ async fn session_caches_and_hid_state_reset_cleanly_while_preserving_recovery_le
     assert!(g.dev.last_rotation().is_none());
     assert!(g.session.hid_orphans.contains_key("PHONE-A") && g.session.hid_lost_here.contains("PHONE-A"));
     assert_eq!(g.session.lost_contact, Some(("PHONE-A".into(), (12, 34))));
-
-    cleanup_test_daemon(&d, dir);
 }
 
 /// 批量执行要求的设备不是正在控制的那台（例如拔线后改控了另一台）：不执行
 #[tokio::test]
 async fn request_for_another_device_is_refused() {
-    let (d, dir) = test_daemon("expect");
+    let d = test_daemon("expect");
     let ctx = CallCtx { gone: None, expect_udid: Some("00008130-AAAA".into()), ..Default::default() };
     let r = ictl_l10n::scope(ictl_l10n::Lang::Zh, d.handle(Request::Status, Instant::now(), ctx)).await;
     assert!(matches!(&r, Response::Error { message, .. } if message.contains("设备变了")), "{r:?}");
-    cleanup_test_daemon(&d, dir);
 }
 
 /// 手机上的描述文件：CMS 外壳里包着 XML plist（同 ictl-sign 的解析方式）
@@ -1626,8 +1670,8 @@ const CLEAN_DEFAULT_STATE_JSON: &str = r#"{
 /// via eager migration, and saving afterwards emits zero legacy keys (both populated and default).
 #[test]
 fn state_json_format_is_unchanged_for_upgrade_and_downgrade() {
-    let dir = std::env::temp_dir().join(format!("ictl-e1a-state-json-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     let old_path = dir.join("state-old.json");
     let new_path = dir.join("state-new.json");
     let empty_path = dir.join("state-empty.json");
@@ -1669,17 +1713,15 @@ fn state_json_format_is_unchanged_for_upgrade_and_downgrade() {
     assert_eq!(saved_empty, CLEAN_DEFAULT_STATE_JSON);
     let reloaded_empty = Persisted::load(&empty_path);
     assert!(reloaded_empty.team_id.is_none() && reloaded_empty.wifi_blocked.is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// E1-a + D26: both initial (`Daemon::new`) and live (`publish`) snapshots keep the `"persisted"` wire key
 /// populated with only the active externally read fields, omitting internal bookkeeping and unset legacy keys.
 #[tokio::test]
 async fn daemon_snapshot_omits_internal_persisted_fields_from_wire() {
-    let dir = std::env::temp_dir().join(format!("ictl-e1a-snap-wire-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("state.json"), PRE_E1A_STATE_JSON).unwrap();
-    let d = Daemon::new(Config::for_test(&dir));
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("state.json"), PRE_E1A_STATE_JSON).unwrap();
+    let d = TestDaemon::from_parts(Daemon::new(Config::for_test(dir.path())), dir);
 
     let expected_wire_persisted = serde_json::json!({
         "wda_bundle": "com.example.WebDriverAgentRunner.xctrunner",
@@ -1705,7 +1747,6 @@ async fn daemon_snapshot_omits_internal_persisted_fields_from_wire() {
         d.publish(&g);
     }
     check(&d.snap.borrow(), "published snapshot");
-    cleanup_test_daemon(&d, dir);
 }
 
 #[test]
@@ -1731,14 +1772,13 @@ fn gesture_seconds_are_bounded() {
 
 #[test]
 fn corrupt_state_file_loads_as_default() {
-    let dir = std::env::temp_dir().join(format!("ictl-state-corrupt-default-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     let p = dir.join("state.json");
     std::fs::write(&p, b"{not json").unwrap();
     assert!(Persisted::load(&p).wda_bundle.is_none());
     assert!(!p.exists(), "corrupt file should have been moved aside to .corrupt");
     assert_eq!(std::fs::read(dir.join("state.json.corrupt")).unwrap(), b"{not json");
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -1773,14 +1813,16 @@ async fn unlock_reset_re_enables_only_its_device() {
     use ictl_l10n::{Lang, with_lang};
     const A: &str = "00008130-00AA00AA00AA00AA";
     const B: &str = "00008020-00BB00BB00BB00BB";
-    let dir = std::env::temp_dir().join(format!("ictl-core-unlock-reset-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("logs")).unwrap();
-    std::fs::write(dir.join("logs/UNLOCK-DISABLED"), "1700000000 still locked after entering the whole passcode\n")
-        .unwrap();
-    let d = Daemon::new(Config::for_test(&dir));
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("logs")).unwrap();
+    std::fs::write(
+        dir.path().join("logs/UNLOCK-DISABLED"),
+        "1700000000 still locked after entering the whole passcode\n",
+    )
+    .unwrap();
+    let d = TestDaemon::from_parts(Daemon::new(Config::for_test(dir.path())), dir);
     assert!(
-        !dir.join("logs/UNLOCK-DISABLED").exists(),
+        !d.path().join("logs/UNLOCK-DISABLED").exists(),
         "start-up migration removes the legacy flag after writing LEGACY"
     );
     d.cfg.write_passcode(A, "1111").unwrap();
@@ -1793,23 +1835,21 @@ async fn unlock_reset_re_enables_only_its_device() {
     assert!(text.contains("re-enabled") && text.contains("older version"), "{text}");
     assert!(!d.unlock_cfg(Some(A)).disabled_by_failure());
     assert!(d.unlock_cfg(Some(B)).disabled_by_failure(), "B wasn't reset");
-    assert!(!dir.join("logs/UNLOCK-DISABLED").exists(), "shadow file is no longer written for downgrades");
+    assert!(!d.path().join("logs/UNLOCK-DISABLED").exists(), "shadow file is no longer written for downgrades");
     // B, the last device with a passcode: the older version's flag goes, a device connected later isn't disabled
     connect(&mut g, B, "iPad");
     let text = with_lang(Lang::En, || d.unlock_reset(&g, Some(B), None)).unwrap();
     assert!(text.contains("is removed"), "{text}");
-    assert!(!dir.join("logs/UNLOCK-DISABLED").exists() && !d.unlock_cfg(Some("NEW-DEVICE")).disabled_by_failure());
-    drop(g);
-    cleanup_test_daemon(&d, dir);
+    assert!(!d.path().join("logs/UNLOCK-DISABLED").exists() && !d.unlock_cfg(Some("NEW-DEVICE")).disabled_by_failure());
 }
 
-/// Sets up a daemon connected to a simulated USB phone with an action recorder, returning the daemon, temp dir,
+/// Sets up a daemon connected to a simulated USB phone with an action recorder, returning the guarded daemon,
 /// recorded device operations, and a dummy `.ipa` path.
-fn simulated_phone_daemon(tag: &str) -> (Arc<Daemon>, std::path::PathBuf, Arc<std::sync::Mutex<Vec<String>>>, String) {
-    let (d, dir) = test_daemon(tag);
+fn simulated_phone_daemon(tag: &str) -> (TestDaemon, Arc<std::sync::Mutex<Vec<String>>>, String) {
+    let d = test_daemon(tag);
     let ops = Arc::new(std::sync::Mutex::new(Vec::new()));
     *d.test_device_ops.lock().unwrap() = Some(ops.clone());
-    let ipa = dir.join("demo.ipa");
+    let ipa = d.path().join("demo.ipa");
     std::fs::write(&ipa, b"dummy").unwrap();
     let ep = Endpoint { udid: "SIM-PHONE".into(), device_id: 7, link: Link::Usb, network_address: None };
     {
@@ -1819,7 +1859,7 @@ fn simulated_phone_daemon(tag: &str) -> (Arc<Daemon>, std::path::PathBuf, Arc<st
         g.conn.state = DeviceState::Ready;
         g.conn.missing = None;
     }
-    (d, dir, ops, ipa.to_string_lossy().into_owned())
+    (d, ops, ipa.to_string_lossy().into_owned())
 }
 
 fn task_state_of(d: &Arc<Daemon>, id: &str) -> String {
@@ -1860,7 +1900,7 @@ async fn queued_install_and_uninstall_respect_task_pause_takeover_and_stop() {
         .run_until(async {
             for kind in ["install", "uninstall"] {
                 for action in ["pause", "takeover", "stop"] {
-                    let (d, dir, ops, ipa) = simulated_phone_daemon(&format!("p1-{kind}-{action}"));
+                    let (d, ops, ipa) = simulated_phone_daemon(&format!("p1-{kind}-{action}"));
                     if kind == "uninstall" {
                         let entered = Arc::new(tokio::sync::Notify::new());
                         let release = Arc::new(tokio::sync::Notify::new());
@@ -1930,7 +1970,6 @@ async fn queued_install_and_uninstall_respect_task_pause_takeover_and_stop() {
                         }
                         _ => unreachable!(),
                     }
-                    cleanup_test_daemon(&d, dir);
                 }
             }
         })
@@ -1945,7 +1984,7 @@ async fn uninstall_rechecks_task_state_after_async_app_resolution() {
     local
         .run_until(async {
             for action in ["pause", "takeover", "stop", "allow"] {
-                let (d, dir, ops, _ipa) = simulated_phone_daemon(&format!("p1-uninstall-resolve-{action}"));
+                let (d, ops, _ipa) = simulated_phone_daemon(&format!("p1-uninstall-resolve-{action}"));
                 let entered = Arc::new(tokio::sync::Notify::new());
                 let release = Arc::new(tokio::sync::Notify::new());
                 *d.test_uninstall_resolve.lock().unwrap() = Some(UninstallResolveHook {
@@ -2007,7 +2046,6 @@ async fn uninstall_rechecks_task_state_after_async_app_resolution() {
                     }
                     _ => unreachable!(),
                 }
-                cleanup_test_daemon(&d, dir);
             }
         })
         .await;
@@ -2024,7 +2062,7 @@ async fn client_cancel_during_uninstall_resolution_returns_not_sent_without_subm
     local
         .run_until(async {
             for with_task in [true, false] {
-                let (d, dir, ops, _ipa) = simulated_phone_daemon(&format!("p1-uninstall-cancel-{with_task}"));
+                let (d, ops, _ipa) = simulated_phone_daemon(&format!("p1-uninstall-cancel-{with_task}"));
                 let entered = Arc::new(tokio::sync::Notify::new());
                 let release = Arc::new(tokio::sync::Notify::new());
                 *d.test_uninstall_resolve.lock().unwrap() = Some(UninstallResolveHook {
@@ -2064,11 +2102,10 @@ async fn client_cancel_during_uninstall_resolution_returns_not_sent_without_subm
                 assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight), "with_task={with_task}: {resp:?}");
                 assert!(ops.lock().unwrap().is_empty(), "with_task={with_task}: cancelled uninstall reached device!");
                 assert!(d.gate.check_open().is_ok(), "admission pass leaked after cancellation");
-                cleanup_test_daemon(&d, dir);
             }
 
             // Shared preflight check used by UninstallApp, Web, and Resign returns Refused(NotSent) on first read.
-            let (d, dir, _ops, _ipa) = simulated_phone_daemon("p1-preflight-cancel");
+            let (d, _ops, _ipa) = simulated_phone_daemon("p1-preflight-cancel");
             let (task, _) = d.tasks.open("通用取消测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
             let admission = ictl_tasks::Admission::Actor(task);
             let req = Request::WebTargets;
@@ -2082,7 +2119,6 @@ async fn client_cancel_during_uninstall_resolution_returns_not_sent_without_subm
                 }
                 _ => panic!("expected Refused on cancelled oneshot"),
             }
-            cleanup_test_daemon(&d, dir);
         })
         .await;
 }
@@ -2105,11 +2141,10 @@ async fn legacy_state_fixtures_upgrade_migrate_and_save_clean() {
     ];
 
     for (tag, raw) in FIXTURES {
-        let dir = std::env::temp_dir().join(format!("ictl-pr4b3-upgrade-{tag}-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("state.json"), raw).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("state.json"), raw).unwrap();
 
-        let d = Daemon::new(Config::for_test(&dir));
+        let d = TestDaemon::from_parts(Daemon::new(Config::for_test(dir.path())), dir);
         let adopt_dir = d.cfg.adopt_dir();
         {
             let g = d.inner.lock().await;
@@ -2177,7 +2212,6 @@ async fn legacy_state_fixtures_upgrade_migrate_and_save_clean() {
             let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(d.cfg.state_file()).unwrap()).unwrap();
             assert_no_legacy_state_keys(&saved, &format!("{tag} resaved state.json"));
         }
-        cleanup_test_daemon(&d, dir);
     }
 }
 
@@ -2187,11 +2221,10 @@ async fn legacy_state_fixtures_upgrade_migrate_and_save_clean() {
 async fn legacy_screen_udid_migrates_to_last_udid_and_resumes_automatic_claim() {
     const UDID_A: &str = "00008130-00000000000000AA";
     const UDID_B: &str = "00008020-00000000000000BB";
-    let dir = std::env::temp_dir().join(format!("ictl-pr4b3-claim-resume-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("state.json"), include_str!("../../testdata/legacy_state_v0_1_3.json")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("state.json"), include_str!("../../testdata/legacy_state_v0_1_3.json")).unwrap();
 
-    let d = Daemon::new(Config::for_test(&dir));
+    let d = TestDaemon::from_parts(Daemon::new(Config::for_test(dir.path())), dir);
     let mut g = d.inner.lock().await;
     assert_eq!(g.persisted.selected_udid, None);
     assert_eq!(g.persisted.last_udid.as_deref(), Some(UDID_A));
@@ -2229,7 +2262,6 @@ async fn legacy_screen_udid_migrates_to_last_udid_and_resumes_automatic_claim() 
         crate::claim::Round::Offline => panic!("expected Round::Device({UDID_A}), got Round::Offline"),
     }
     drop(g);
-    cleanup_test_daemon(&d, dir);
 }
 
 /// Full failure-retention chain:
@@ -2247,14 +2279,14 @@ async fn eager_migration_failure_retains_original_legacy_key_across_save_and_ret
 
     // Case 1: v0.3.8 total failure -> save writes A only to loopback_wdas and B only to tunnel_wdas -> restart succeeds.
     {
-        let dir = std::env::temp_dir().join(format!("ictl-pr4b3-fail-v038-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let raw = include_str!("../../testdata/legacy_state_v0_3_8.json");
         std::fs::write(dir.join("state.json"), raw).unwrap();
         // Block `wda-adopt` with a plain file so every migration write fails.
         std::fs::write(dir.join("wda-adopt"), b"not a directory").unwrap();
 
-        let d1 = Daemon::new(Config::for_test(&dir));
+        let d1 = ShutdownGuard::new(Daemon::new(Config::for_test(dir)));
         // All entries failed -> startup must NOT have touched state.json on disk.
         assert_eq!(std::fs::read_to_string(dir.join("state.json")).unwrap(), raw);
 
@@ -2271,12 +2303,11 @@ async fn eager_migration_failure_retains_original_legacy_key_across_save_and_ret
         }
         assert_eq!(mid["loopback_wdas"], serde_json::json!({ UDID_A: 3001 }));
         assert_eq!(mid["tunnel_wdas"], serde_json::json!({ UDID_B: [3002, "fd35:a1::1"] }));
-        d1.tasks.shutdown();
-        d1.log.shutdown();
+        drop(d1);
 
         // Remove blocker and restart -> migration retries, succeeds, and cleans state.json immediately.
         std::fs::remove_file(dir.join("wda-adopt")).unwrap();
-        let d2 = Daemon::new(Config::for_test(&dir));
+        let d2 = ShutdownGuard::new(Daemon::new(Config::for_test(dir)));
         let rec_a = crate::adopt::read(&d2.cfg.adopt_dir(), UDID_A).unwrap().expect("A retried");
         let rec_b = crate::adopt::read(&d2.cfg.adopt_dir(), UDID_B).unwrap().expect("B retried");
         assert_eq!((rec_a.pid, rec_a.address(), rec_a.legacy_pid_only), (3001, Some(LO), true));
@@ -2292,40 +2323,37 @@ async fn eager_migration_failure_retains_original_legacy_key_across_save_and_ret
         let after_save: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
         assert_no_legacy_state_keys(&after_save, "subsequent save after retry");
-        cleanup_test_daemon(&d2, dir);
     }
 
     // Case 2: v0.2.4 singular detached_wda failure -> save keeps only `detached_wda` -> restart succeeds.
     {
-        let dir = std::env::temp_dir().join(format!("ictl-pr4b3-fail-v024-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         std::fs::write(dir.join("state.json"), include_str!("../../testdata/legacy_state_v0_2_4.json")).unwrap();
         std::fs::write(dir.join("wda-adopt"), b"not a directory").unwrap();
 
-        let d1 = Daemon::new(Config::for_test(&dir));
+        let d1 = ShutdownGuard::new(Daemon::new(Config::for_test(dir)));
         d1.inner.lock().await.persisted.try_save(&d1.cfg.state_file()).unwrap();
         let mid: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
         assert_eq!(mid["detached_wda"], serde_json::json!({ "udid": UDID_A, "pid": 1024 }));
         for absent in ["detached_wdas", "loopback_wdas", "tunnel_wdas", "screen", "screen_udid", "last_resign"] {
             assert!(mid.get(absent).is_none(), "singular detached_wda failure must not emit `{absent}`: {mid}");
         }
-        d1.tasks.shutdown();
-        d1.log.shutdown();
+        drop(d1);
 
         std::fs::remove_file(dir.join("wda-adopt")).unwrap();
-        let d2 = Daemon::new(Config::for_test(&dir));
+        let d2 = ShutdownGuard::new(Daemon::new(Config::for_test(dir)));
         let rec_a = crate::adopt::read(&d2.cfg.adopt_dir(), UDID_A).unwrap().expect("v0.2.4 retried");
         assert_eq!((rec_a.pid, rec_a.address(), rec_a.legacy_pid_only), (1024, None, true));
         let after: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
         assert_no_legacy_state_keys(&after, "v0.2.4 clean after retry");
-        cleanup_test_daemon(&d2, dir);
     }
 
     // Case 3: partial drain (A already exists in wda-adopt/ so it is skipped; read-only wda-adopt/ makes B fail)
     // -> immediate save drops A's legacy key and retains only B's `tunnel_wdas` entry -> chmod back & restart clears B.
     {
-        let dir = std::env::temp_dir().join(format!("ictl-pr4b3-fail-partial-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         std::fs::write(dir.join("state.json"), include_str!("../../testdata/legacy_state_v0_3_8.json")).unwrap();
         let adopt_dir = dir.join("wda-adopt");
         crate::adopt::write(
@@ -2348,15 +2376,14 @@ async fn eager_migration_failure_retains_original_legacy_key_across_save_and_ret
         .unwrap();
         std::fs::set_permissions(&adopt_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
 
-        let d1 = Daemon::new(Config::for_test(&dir));
+        let d1 = ShutdownGuard::new(Daemon::new(Config::for_test(dir)));
         let mid: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
         assert!(mid.get("loopback_wdas").is_none(), "drained device A must be cleared: {mid}");
         assert_eq!(mid["tunnel_wdas"], serde_json::json!({ UDID_B: [3002, "fd35:a1::1"] }));
-        d1.tasks.shutdown();
-        d1.log.shutdown();
+        drop(d1);
 
         std::fs::set_permissions(&adopt_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let d2 = Daemon::new(Config::for_test(&dir));
+        let _d2 = ShutdownGuard::new(Daemon::new(Config::for_test(dir)));
         assert_eq!(crate::adopt::read(&adopt_dir, UDID_A).unwrap().unwrap().pid, 9001);
         let rec_b = crate::adopt::read(&adopt_dir, UDID_B).unwrap().expect("B migrated after chmod");
         assert_eq!(
@@ -2366,7 +2393,6 @@ async fn eager_migration_failure_retains_original_legacy_key_across_save_and_ret
         let final_state: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
         assert_no_legacy_state_keys(&final_state, "partial drain clean after retry");
-        cleanup_test_daemon(&d2, dir);
     }
 }
 
@@ -2376,11 +2402,10 @@ async fn eager_migration_failure_retains_original_legacy_key_across_save_and_ret
 async fn eager_migration_does_not_overwrite_newer_wda_adopt_record() {
     const UDID_A: &str = "00008130-00000000000000AA";
     const UDID_B: &str = "00008020-00000000000000BB";
-    let dir = std::env::temp_dir().join(format!("ictl-pr4b3-no-clobber-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("state.json"), include_str!("../../testdata/legacy_state_v0_3_8.json")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("state.json"), include_str!("../../testdata/legacy_state_v0_3_8.json")).unwrap();
 
-    let adopt_dir = dir.join("wda-adopt");
+    let adopt_dir = dir.path().join("wda-adopt");
     let newer_a = crate::adopt::write(
         &adopt_dir,
         UDID_A,
@@ -2400,7 +2425,7 @@ async fn eager_migration_does_not_overwrite_newer_wda_adopt_record() {
     )
     .unwrap();
 
-    let d = Daemon::new(Config::for_test(&dir));
+    let d = TestDaemon::from_parts(Daemon::new(Config::for_test(dir.path())), dir);
     // Device A's newer record is untouched (exact equality including generation and legacy_pid_only = false).
     assert_eq!(crate::adopt::read(&adopt_dir, UDID_A).unwrap(), Some(newer_a));
     // Device B (absent before) was migrated cleanly.
@@ -2411,9 +2436,9 @@ async fn eager_migration_does_not_overwrite_newer_wda_adopt_record() {
     );
 
     // state.json was cleaned immediately because both entries drained.
-    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(d.path().join("state.json")).unwrap()).unwrap();
     assert_no_legacy_state_keys(&saved, "after no-clobber migration");
-    cleanup_test_daemon(&d, dir);
 }
 
 /// Immediate post-migration cleanup (B16): once startup migrates legacy WDA records and cleans `state.json`,
@@ -2423,22 +2448,21 @@ async fn eager_migration_does_not_overwrite_newer_wda_adopt_record() {
 async fn migrated_legacy_wda_stopped_and_removed_does_not_resurrect_on_restart() {
     const UDID_A: &str = "00008130-00000000000000AA";
     const UDID_B: &str = "00008020-00000000000000BB";
-    let dir = std::env::temp_dir().join(format!("ictl-pr4b3-no-resurrect-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     std::fs::write(dir.join("state.json"), include_str!("../../testdata/legacy_state_v0_3_2.json")).unwrap();
 
     // 1. First start migrates A and B and immediately saves clean state.json.
-    let d1 = Daemon::new(Config::for_test(&dir));
+    let d1 = ShutdownGuard::new(Daemon::new(Config::for_test(dir)));
     assert!(crate::adopt::read(&d1.cfg.adopt_dir(), UDID_A).unwrap().is_some());
     assert!(crate::adopt::read(&d1.cfg.adopt_dir(), UDID_B).unwrap().is_some());
     // 2. Simulate stopping A (e.g. native_online -> detached_stopped) and removing wda-adopt/A.json without saving state.json.
     crate::adopt::remove(&d1.cfg.adopt_dir(), UDID_A).unwrap();
     assert!(crate::adopt::read(&d1.cfg.adopt_dir(), UDID_A).unwrap().is_none());
-    d1.tasks.shutdown();
-    d1.log.shutdown();
+    drop(d1);
 
     // 3. Restart daemon -> A must stay gone (not re-migrated from stale state.json), while B stays in wda-adopt/.
-    let d2 = Daemon::new(Config::for_test(&dir));
+    let d2 = ShutdownGuard::new(Daemon::new(Config::for_test(dir)));
     assert_eq!(
         crate::adopt::read(&d2.cfg.adopt_dir(), UDID_A).unwrap(),
         None,
@@ -2446,7 +2470,6 @@ async fn migrated_legacy_wda_stopped_and_removed_does_not_resurrect_on_restart()
     );
     let rec_b = crate::adopt::read(&d2.cfg.adopt_dir(), UDID_B).unwrap().expect("B stays recorded");
     assert_eq!((rec_b.pid, rec_b.legacy_pid_only), (2002, true));
-    cleanup_test_daemon(&d2, dir);
 }
 
 /// Case-insensitive dedup on load (M6): if `state.json` already has device A under a lowercase key in `screens`
@@ -2459,8 +2482,8 @@ fn legacy_screen_migration_preserves_existing_case_insensitive_screens_entry() {
     const SIZE_X: ictl_protocol::ScreenSize = ictl_protocol::ScreenSize { width: 430.0, height: 932.0 };
     const SIZE_Y: ictl_protocol::ScreenSize = ictl_protocol::ScreenSize { width: 100.0, height: 200.0 };
 
-    let dir = std::env::temp_dir().join(format!("ictl-pr4b3-m6-screen-case-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     let state_path = dir.join("state.json");
     std::fs::write(
         &state_path,
@@ -2489,8 +2512,6 @@ fn legacy_screen_migration_preserves_existing_case_insensitive_screens_entry() {
     assert_eq!(screens.len(), 1, "saved state.json must contain only one key for device A: {saved}");
     assert_eq!(screens.get(LOWER_A), Some(&serde_json::json!({ "width": SIZE_X.width, "height": SIZE_X.height })));
     assert!(!screens.contains_key(UPPER_A));
-
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Named instances (M7): loading a `state.json` that happens to contain legacy `detached_wdas` and running
@@ -2499,8 +2520,8 @@ fn legacy_screen_migration_preserves_existing_case_insensitive_screens_entry() {
 #[test]
 fn named_instance_drops_legacy_detached_wdas_without_touching_adopt_dir_or_saving_legacy_keys() {
     const UDID_A: &str = "00008130-00000000000000AA";
-    let dir = std::env::temp_dir().join(format!("ictl-pr4b3-m7-named-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     let state_path = dir.join("state.json");
     let adopt_dir = dir.join("wda-adopt");
     std::fs::write(
@@ -2523,8 +2544,6 @@ fn named_instance_drops_legacy_detached_wdas_without_touching_adopt_dir_or_savin
     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
     assert_no_legacy_state_keys(&saved, "named instance save after dropping legacy detached_wdas");
     assert_eq!(saved["team_id"], "TEAM0000AA");
-
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn connect(g: &mut Inner, udid: &str, name: &str) {
@@ -2544,7 +2563,7 @@ fn connect(g: &mut Inner, udid: &str, name: &str) {
 async fn unlock_reset_is_refused_while_busy_and_to_tasks() {
     use ictl_l10n::Lang;
     const A: &str = "00008130-00AA00AA00AA00AA";
-    let (d, dir) = test_daemon("unlock-reset-busy");
+    let d = test_daemon("unlock-reset-busy");
     connect(&mut *d.inner.lock().await, A, "phone");
     let req = || Request::UnlockResetDevice { udid: Some(A.into()) };
     let refused = |r: &Response| matches!(r, Response::Error { .. });
@@ -2561,7 +2580,6 @@ async fn unlock_reset_is_refused_while_busy_and_to_tasks() {
     assert!(matches!(&old, Response::Error { message, .. } if message.contains("--device")), "{old:?}");
     let task = CallCtx { task: Some("some-task-token".into()), ..Default::default() };
     assert!(refused(&d.handle(req(), Instant::now(), task).await));
-    cleanup_test_daemon(&d, dir);
 }
 
 /// unlock-reset --device takes the UDID of a device connected now, in either case: never a name (which may be
@@ -2571,7 +2589,7 @@ async fn unlock_reset_is_refused_while_busy_and_to_tasks() {
 async fn unlock_reset_takes_a_connected_udid_only() {
     const A: &str = "00008130-00AA00AA00AA00AA";
     const B: &str = "00008020-00BB00BB00BB00BB";
-    let (d, dir) = test_daemon("unlock-reset-udid");
+    let d = test_daemon("unlock-reset-udid");
     // an older version's flag: every device disabled until reset one by one
     std::fs::create_dir_all(d.cfg.logs()).unwrap();
     std::fs::write(d.cfg.unlock_disabled_flag(), "1700000000 x\n").unwrap();
@@ -2595,14 +2613,13 @@ async fn unlock_reset_takes_a_connected_udid_only() {
     let r = d.handle(Request::UnlockResetDevice { udid: Some(A.into()) }, Instant::now(), right).await;
     assert!(!matches!(r, Response::Error { .. }), "{r:?}");
     assert!(!d.unlock_cfg(Some(A)).disabled_by_failure());
-    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
 async fn pure_usb_status_and_empty_device_list_keep_usb_text() {
     use ictl_l10n::{Lang, scope, with_lang};
     scope(Lang::Zh, async {
-        let (d, dir) = test_daemon("pure-usb-d10");
+        let d = test_daemon("pure-usb-d10");
         let mut g = d.inner.lock().await;
 
         // Empty device list without Wi-Fi grants keeps the original USB wording.
@@ -2625,14 +2642,13 @@ async fn pure_usb_status_and_empty_device_list_keep_usb_text() {
         g.conn.links.insert("A".into(), vec![Link::Usb, Link::Wifi]);
         let (dual, _) = d.status(&mut g).await;
         assert!(dual.contains(" · USB（Wi-Fi 也可用）"), "{dual}");
-        cleanup_test_daemon(&d, dir);
     })
     .await;
 }
 
 #[tokio::test]
 async fn invalidated_usb_route_rejects_requests_without_expect_endpoint_and_hides_endpoint_id() {
-    let (d, dir) = test_daemon("invalid-usb-route");
+    let d = test_daemon("invalid-usb-route");
     let mut g = d.inner.lock().await;
     let usb = Endpoint { udid: "A".into(), device_id: 1, link: Link::Usb, network_address: None };
     g.conn.set_device_for_test(Some(Device::from_endpoint(&usb)));
@@ -2654,7 +2670,6 @@ async fn invalidated_usb_route_rejects_requests_without_expect_endpoint_and_hide
     assert!(d.check_attachment(&Request::WebTargets, &g, current_gen, None).is_err());
     // Metadata-only requests still work without dialing the invalidated USB handle.
     assert!(d.check_attachment(&Request::ListDevices { links: false }, &g, current_gen, None).is_ok());
-    cleanup_test_daemon(&d, dir);
 }
 
 /// Q2 (PR-4): inside any task (`Admission::Actor`), `UninstallApp` ALWAYS asks for human confirmation whether or not
@@ -2678,7 +2693,7 @@ async fn uninstall_app_requires_confirmation_in_any_task_while_non_task_and_unsc
             // 1. Positive (unscoped task): UninstallApp enters `waiting`, refusal blocks device with NotSent,
             //    and approval submits the uninstall to the device.
             {
-                let (d, dir, ops, _ipa) = simulated_phone_daemon("q2-unscoped-uninstall");
+                let (d, ops, _ipa) = simulated_phone_daemon("q2-unscoped-uninstall");
                 install_hook(&d);
                 let (task, token) =
                     d.tasks.open("无范围卸载测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
@@ -2709,12 +2724,11 @@ async fn uninstall_app_requires_confirmation_in_any_task_while_non_task_and_unsc
                 let resp = tokio::time::timeout(Duration::from_secs(2), req_task).await.unwrap().unwrap();
                 assert!(matches!(resp, Response::Text { .. }), "approved uninstall must succeed: {resp:?}");
                 assert_eq!(*ops.lock().unwrap(), vec!["uninstall:com.example.demo"]);
-                cleanup_test_daemon(&d, dir);
             }
 
             // 2. Positive (scoped task): UninstallApp still asks even when the target app IS in `--app` scope.
             {
-                let (d, dir, ops, _ipa) = simulated_phone_daemon("q2-scoped-uninstall");
+                let (d, ops, _ipa) = simulated_phone_daemon("q2-scoped-uninstall");
                 install_hook(&d);
                 let (task, token) = d
                     .tasks
@@ -2729,12 +2743,11 @@ async fn uninstall_app_requires_confirmation_in_any_task_while_non_task_and_unsc
                 let resp = tokio::time::timeout(Duration::from_secs(2), req_task).await.unwrap().unwrap();
                 assert!(matches!(resp, Response::Text { .. }), "scoped approved uninstall must succeed: {resp:?}");
                 assert_eq!(*ops.lock().unwrap(), vec!["uninstall:com.example.demo"]);
-                cleanup_test_daemon(&d, dir);
             }
 
             // 3. Negative (non-task call): UninstallApp runs directly without any task confirmation gate.
             {
-                let (d, dir, ops, _ipa) = simulated_phone_daemon("q2-non-task-uninstall");
+                let (d, ops, _ipa) = simulated_phone_daemon("q2-non-task-uninstall");
                 install_hook(&d);
                 let resp = tokio::time::timeout(
                     Duration::from_secs(2),
@@ -2744,12 +2757,11 @@ async fn uninstall_app_requires_confirmation_in_any_task_while_non_task_and_unsc
                 .expect("non-task uninstall must not block waiting for confirmation");
                 assert!(matches!(resp, Response::Text { .. }), "non-task uninstall failed: {resp:?}");
                 assert_eq!(*ops.lock().unwrap(), vec!["uninstall:com.example.demo"]);
-                cleanup_test_daemon(&d, dir);
             }
 
             // 4. Negative (InstallApp): unscoped task does NOT prompt; scoped task STILL prompts.
             {
-                let (d, dir, ops, ipa) = simulated_phone_daemon("q2-unscoped-install");
+                let (d, ops, ipa) = simulated_phone_daemon("q2-unscoped-install");
                 let (task, token) =
                     d.tasks.open("无范围安装测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
                 let _ = task;
@@ -2765,9 +2777,8 @@ async fn uninstall_app_requires_confirmation_in_any_task_while_non_task_and_unsc
                 .expect("unscoped task InstallApp must not block waiting for confirmation");
                 assert!(matches!(resp, Response::Text { .. }), "unscoped install failed: {resp:?}");
                 assert_eq!(ops.lock().unwrap().len(), 1);
-                cleanup_test_daemon(&d, dir);
 
-                let (d, dir, ops, ipa) = simulated_phone_daemon("q2-scoped-install");
+                let (d, ops, ipa) = simulated_phone_daemon("q2-scoped-install");
                 let (task, token) = d
                     .tasks
                     .open("范围安装测试", "test", Some("SIM-PHONE"), vec!["com.apple.Preferences".into()], None)
@@ -2781,7 +2792,6 @@ async fn uninstall_app_requires_confirmation_in_any_task_while_non_task_and_unsc
                 let resp = tokio::time::timeout(Duration::from_secs(2), req_task).await.unwrap().unwrap();
                 assert!(matches!(resp, Response::Error { .. }), "rejected scoped install must error: {resp:?}");
                 assert!(ops.lock().unwrap().is_empty(), "rejected scoped install must not touch device");
-                cleanup_test_daemon(&d, dir);
             }
         })
         .await;
@@ -2789,7 +2799,7 @@ async fn uninstall_app_requires_confirmation_in_any_task_while_non_task_and_unsc
 
 #[tokio::test]
 async fn brief_wifi_dropout_preserves_same_lease_for_app_cache_invalidation_while_rejecting_stale_actions() {
-    let (d, dir) = test_daemon("wifi-dropout-app-cache");
+    let d = test_daemon("wifi-dropout-app-cache");
     let mut g = d.inner.lock().await;
     let wifi = Endpoint { udid: "A".into(), device_id: 9, link: Link::Wifi, network_address: None };
     let crate::lease::Claim::Got(lease) = crate::lease::try_claim(&d.cfg.devices_dir(), "A", d.holder(&g)).unwrap()
@@ -2850,16 +2860,14 @@ async fn brief_wifi_dropout_preserves_same_lease_for_app_cache_invalidation_whil
     let pass2 = d.gate.admit(Some(crate::admission::Long::Install)).unwrap();
     d.let_go(&mut g).await;
     assert!(!pass2.same_lease(), "letting go of the lease invalidates same_lease");
-    cleanup_test_daemon(&d, dir);
 }
 
 #[test]
 fn registry_scan_caches_steady_state_and_detects_rapid_mutations() {
-    let dir = std::env::temp_dir().join(format!("ictl-regcache-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut cfg = Config::for_test(&dir);
-    cfg.registry = dir.join("instances");
-    let d = Daemon::new(cfg);
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::for_test(dir.path());
+    cfg.registry = dir.path().join("instances");
+    let d = TestDaemon::from_parts(Daemon::new(cfg), dir);
 
     // Missing registry directory returns empty scan cleanly.
     assert!(!d.registry.cached_scan(&d.cfg.registry_dir()).unwrap().any());
@@ -2888,7 +2896,6 @@ fn registry_scan_caches_steady_state_and_detects_rapid_mutations() {
     // Removing the file updates dir mtime/ctime and invalidates the cache immediately.
     std::fs::remove_file(&pending_path).unwrap();
     assert!(!d.registry.cached_scan(&d.cfg.registry_dir()).unwrap().any());
-    cleanup_test_daemon(&d, dir);
 }
 
 /// B1-1: while a scoped `WebEval` waits for interactive user scope approval, the admission pass must already be
@@ -2899,7 +2906,7 @@ async fn web_eval_releases_admission_pass_while_waiting_for_scope_approval_and_t
     local
         .run_until(async {
             const UDID: &str = "00008130-00WEB00000000001";
-            let (d, dir) = test_daemon("web-eval-pass-release");
+            let d = test_daemon("web-eval-pass-release");
             {
                 let mut g = d.inner.lock().await;
                 let ep = Endpoint { udid: UDID.into(), device_id: 1, link: Link::Usb, network_address: None };
@@ -2970,8 +2977,6 @@ async fn web_eval_releases_admission_pass_while_waiting_for_scope_approval_and_t
                 }
                 other => panic!("expected WebEval text response with device, got {other:?}"),
             }
-
-            cleanup_test_daemon(&d, dir);
         })
         .await;
 }
@@ -2983,34 +2988,31 @@ async fn daemon_try_new_refuses_unreadable_state_and_daemon_new_blocks_overwrite
     use std::os::unix::fs::PermissionsExt;
 
     // Case 1: directory at `state.json` guarantees a non-NotFound I/O error (EISDIR) even under root.
-    let dir_eisdir = std::env::temp_dir().join(format!("ictl-state-eisdir-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir_eisdir).unwrap();
-    let cfg_dir = Config::for_test(&dir_eisdir);
+    let dir_eisdir = tempfile::tempdir().unwrap();
+    let cfg_dir = Config::for_test(dir_eisdir.path());
     std::fs::create_dir_all(cfg_dir.state_file()).unwrap();
     let err = Daemon::try_new(cfg_dir.clone()).err().expect("try_new must fail on EISDIR");
     assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
 
-    let d_blocked = Daemon::new(cfg_dir);
+    let d_blocked = TestDaemon::from_parts(Daemon::new(cfg_dir), dir_eisdir);
     {
         let mut g = d_blocked.inner.lock().await;
         assert!(g.persisted.save_blocked);
         g.persisted.wda_bundle = Some("com.example.wda".into());
         assert!(g.persisted.try_save(&d_blocked.cfg.state_file()).is_err(), "save_blocked must reject writes");
     }
-    cleanup_test_daemon(&d_blocked, &dir_eisdir);
 
     // Case 2: chmod 000 regular file (when not running as root) proves the existing file is never clobbered.
     if unsafe { libc::geteuid() } != 0 {
-        let dir_perm = std::env::temp_dir().join(format!("ictl-state-perm-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir_perm).unwrap();
-        let cfg = Config::for_test(&dir_perm);
+        let dir_perm = tempfile::tempdir().unwrap();
+        let cfg = Config::for_test(dir_perm.path());
         let state_path = cfg.state_file();
         let original = br#"{"wda_bundle":"com.example.keepme"}"#;
         std::fs::write(&state_path, original).unwrap();
         std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o000)).unwrap();
 
         assert!(Daemon::try_new(cfg.clone()).is_err(), "try_new must refuse unreadable state.json");
-        let d = Daemon::new(cfg);
+        let d = TestDaemon::from_parts(Daemon::new(cfg), dir_perm);
         {
             let mut g = d.inner.lock().await;
             g.persisted.wda_bundle = Some("com.example.overwrite".into());
@@ -3018,7 +3020,6 @@ async fn daemon_try_new_refuses_unreadable_state_and_daemon_new_blocks_overwrite
         }
         std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(std::fs::read(&state_path).unwrap(), original, "unreadable state.json must remain untouched");
-        cleanup_test_daemon(&d, &dir_perm);
     }
 }
 
@@ -3026,15 +3027,17 @@ async fn daemon_try_new_refuses_unreadable_state_and_daemon_new_blocks_overwrite
 /// before empty-state writes can proceed.
 #[tokio::test]
 async fn daemon_try_new_backs_up_corrupt_state_json_before_saving_empty_state() {
-    let dir = std::env::temp_dir().join(format!("ictl-state-corrupt-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let cfg = Config::for_test(&dir);
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::for_test(dir.path());
     let state_path = cfg.state_file();
     let corrupt_bytes = b"{not valid json at all";
     std::fs::write(&state_path, corrupt_bytes).unwrap();
 
-    let d = Daemon::try_new(cfg).expect("corrupt state.json backs up and starts with empty state");
-    let backup = dir.join("state.json.corrupt");
+    let d = TestDaemon::from_parts(
+        Daemon::try_new(cfg).expect("corrupt state.json backs up and starts with empty state"),
+        dir,
+    );
+    let backup = d.path().join("state.json.corrupt");
     assert_eq!(std::fs::read(&backup).unwrap(), corrupt_bytes);
 
     {
@@ -3045,15 +3048,14 @@ async fn daemon_try_new_backs_up_corrupt_state_json_before_saving_empty_state() 
     }
     assert_eq!(Persisted::load(&state_path).selected_udid.as_deref(), Some("00008130-00NEW00000000001"));
     assert_eq!(std::fs::read(&backup).unwrap(), corrupt_bytes, "backup remains intact after new save");
-    cleanup_test_daemon(&d, &dir);
 }
 
 /// B1-8(1): repeated corruptions never overwrite an earlier `.corrupt` backup; each corruption gets a distinct
 /// backup filename beside `state.json`.
 #[test]
 fn backup_corrupt_file_preserves_previous_backups_on_repeated_corruption() {
-    let dir = std::env::temp_dir().join(format!("ictl-state-corrupt-multi-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     let state_path = dir.join("state.json");
 
     let mut backups = Vec::new();
@@ -3072,12 +3074,11 @@ fn backup_corrupt_file_preserves_previous_backups_on_repeated_corruption() {
     assert_eq!(std::fs::read(&backups[0]).unwrap(), b"{corrupt-first");
     assert_eq!(std::fs::read(&backups[1]).unwrap(), b"{corrupt-second");
     assert_eq!(std::fs::read(&backups[2]).unwrap(), b"{corrupt-third");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
 async fn list_apps_request_filters_hidden_system_services_from_text_and_data() {
-    let (d, dir) = test_daemon("list-apps-hidden-filter");
+    let d = test_daemon("list-apps-hidden-filter");
     {
         let mut g = d.inner.lock().await;
         let ep = Endpoint { udid: "PHONE-A".into(), device_id: 1, link: Link::Usb, network_address: None };
@@ -3160,18 +3161,16 @@ async fn list_apps_request_filters_hidden_system_services_from_text_and_data() {
         );
         assert_eq!(d.resolve_cached(&mut g, "PDUIApp").await.unwrap(), None);
     }
-    cleanup_test_daemon(&d, dir);
 }
 
 #[tokio::test]
 async fn hid_touch_rotation_prefers_springboard_for_hid_fallback_and_falls_back_to_screenshot() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let dir = std::env::temp_dir().join(format!("ictl-hid-rot-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut cfg = Config::for_test(&dir);
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::for_test(dir.path());
     cfg.ios_backend = crate::config::IosBackend::Wda;
-    let d = Daemon::new(cfg);
+    let d = TestDaemon::from_parts(Daemon::new(cfg), dir);
 
     let calls = Arc::new(AtomicUsize::new(0));
     let current = Arc::new(std::sync::Mutex::new(Some(Rotation::TopToLeft)));
@@ -3226,5 +3225,4 @@ async fn hid_touch_rotation_prefers_springboard_for_hid_fallback_and_falls_back_
         assert_eq!(calls.load(Ordering::SeqCst), 3, "Route::Unavailable must not call SpringBoard");
         assert!(err_old.contains("WDA"), "expected wda_down error, got: {err_old}");
     }
-    cleanup_test_daemon(&d, dir);
 }

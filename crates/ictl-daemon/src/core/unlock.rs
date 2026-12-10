@@ -263,10 +263,10 @@ mod tests {
 
     #[tokio::test]
     async fn an_unbound_passcode_waits_on_a_shared_host_but_staged_adoption_finishes() {
-        let (initial, dir) = super::super::tests::test_daemon("unbound-passcode");
+        let initial = super::super::tests::test_daemon("unbound-passcode");
         let mut cfg = initial.cfg.clone();
-        cfg.registry = dir.join("registry");
-        let daemon = Daemon::new(cfg);
+        cfg.registry = initial.path().join("registry");
+        let daemon = super::super::tests::ShutdownGuard::new(Daemon::new(cfg));
         let mut g = daemon.inner.lock().await;
         let usb = Endpoint { udid: "USB-PHONE".into(), device_id: 1, link: Link::Usb, network_address: None };
         let wifi = Endpoint { udid: "WIFI-PHONE".into(), device_id: 2, link: Link::Wifi, network_address: None };
@@ -309,8 +309,5 @@ mod tests {
         daemon.adopt_legacy_passcode(&g);
         assert_eq!(std::fs::read(daemon.cfg.passcode_file_for(&usb.udid)).unwrap(), b"single-device-test");
         drop(g);
-        initial.tasks.shutdown();
-        initial.log.shutdown();
-        crate::core::tests::cleanup_test_daemon(&daemon, dir);
     }
 }

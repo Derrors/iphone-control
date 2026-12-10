@@ -341,10 +341,10 @@ fn write(dir: &Path, name: &str, text: &str) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    fn store() -> (DisableStore, PathBuf) {
-        let root = std::env::temp_dir().join(format!("ictl-disable-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(root.join("logs")).unwrap();
-        (DisableStore::new(root.join("secrets/unlock-disabled"), root.join("logs/UNLOCK-DISABLED")), root)
+    fn store() -> (DisableStore, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("logs")).unwrap();
+        (DisableStore::new(root.path().join("secrets/unlock-disabled"), root.path().join("logs/UNLOCK-DISABLED")), root)
     }
 
     const A: &str = "00008130-00AA00AA00AA00AA";
@@ -362,7 +362,7 @@ mod tests {
     /// A failure on one device disables that one only; no legacy shadow file is written
     #[test]
     fn one_device_failing_leaves_the_others_alone() {
-        let (s, root) = store();
+        let (s, _root) = store();
         let (a, b) = (s.device(A), s.device(B));
         a.disable("wrong").unwrap();
         assert!(a.is_disabled() && !b.is_disabled());
@@ -374,27 +374,25 @@ mod tests {
         b.clear().unwrap();
         assert!(!s.shadow.exists() && !b.is_disabled());
         assert_eq!(s.reset(A).unwrap(), Reset::WasEnabled);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// The same device in either case is one record
     #[test]
     fn a_udid_is_one_record_in_any_case() {
-        let (s, root) = store();
+        let (s, _root) = store();
         s.device(&A.to_lowercase()).disable("wrong").unwrap();
         assert!(s.device(A).is_disabled());
         s.reset(A).unwrap();
         assert!(!s.device(&A.to_lowercase()).is_disabled());
         assert_eq!(file_name("../LEGACY"), "___LEGACY", "never a path or the legacy record");
         assert_eq!(file_name("LEGACY"), "_LEGACY");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// An older version's single flag is migrated into `LEGACY` and removed; every device stays disabled until reset
     /// one by one, and a newly appearing pre-v2 flag clears prior releases and disables all devices again
     #[test]
     fn an_older_versions_flag_disables_every_device_until_reset_one_by_one() {
-        let (s, root) = store();
+        let (s, _root) = store();
         std::fs::write(&s.shadow, "1700000000 still locked after entering the whole passcode\n").unwrap();
         assert_eq!(s.migrate().unwrap(), Migration::Legacy);
         assert!(s.legacy() && !s.shadow.exists());
@@ -408,40 +406,35 @@ mod tests {
         assert_eq!(s.migrate().unwrap(), Migration::Legacy);
         assert!(!s.shadow.exists());
         assert!(s.device(A).is_disabled(), "the earlier release doesn't count any more");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A `v2` shadow left without matching durable state keeps the device it names (or all devices) disabled and
     /// removes the shadow once materialized
     #[test]
     fn a_shadow_left_alone_keeps_its_device_disabled() {
-        let (s, root) = store();
+        let (s, _root) = store();
         seed_v2_shadow(&s, Some(&file_name(A)), "entering");
         assert_eq!(s.migrate().unwrap(), Migration::Orphan(Some(file_name(A))));
         assert!(!s.shadow.exists());
         assert!(s.device(A).is_disabled() && !s.device(B).is_disabled());
         assert_eq!(s.migrate().unwrap(), Migration::None);
-        std::fs::remove_dir_all(&root).unwrap();
-
-        let (s, root) = store();
+        let (s, _root) = store();
         seed_v2_shadow(&s, None, "?");
         assert_eq!(s.migrate().unwrap(), Migration::Orphan(None));
         assert!(!s.shadow.exists());
         assert!(s.device(A).is_disabled() && s.device(B).is_disabled(), "no device named: all of them");
         assert_eq!(s.migrate().unwrap(), Migration::None);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Records without a shadow file are the normal steady state: `migrate` does not recreate `logs/UNLOCK-DISABLED`
     #[test]
     fn records_without_shadow_stay_settled_and_do_not_recreate_shadow() {
-        let (s, root) = store();
+        let (s, _root) = store();
         s.device(A).disable("wrong").unwrap();
         assert!(!s.shadow.exists());
         assert!(s.settled());
         assert_eq!(s.migrate().unwrap(), Migration::None);
         assert!(!s.shadow.exists() && s.device(A).is_disabled() && !s.device(B).is_disabled());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Every state an older version's interrupted change can leave behind disables at least what was disabled before
@@ -449,37 +442,32 @@ mod tests {
     #[test]
     fn a_change_cut_short_anywhere_disables_more_never_fewer() {
         // Older 0.3.8 disable(A): shadow written, crashed before writing A's record -> next start keeps A disabled
-        let (s, root) = store();
+        let (s, _root) = store();
         seed_v2_shadow(&s, Some(&file_name(A)), "entering");
         assert_eq!(s.migrate().unwrap(), Migration::Orphan(Some(file_name(A))));
         assert!(s.device(A).is_disabled() && !s.shadow.exists());
-        std::fs::remove_dir_all(&root).unwrap();
-
         // Older 0.3.8 clear(A) with B disabled too (shadow named B): A's record gone, B's record still covers shadow
-        let (s, root) = store();
+        let (s, _root) = store();
         s.device(A).disable("x").unwrap();
         s.device(B).disable("x").unwrap();
         seed_v2_shadow(&s, Some(&file_name(B)), "x");
         remove(&s.dir, &file_name(A)).unwrap();
         assert_eq!(s.migrate().unwrap(), Migration::None);
         assert!(!s.device(A).is_disabled() && s.device(B).is_disabled() && !s.shadow.exists());
-        std::fs::remove_dir_all(&root).unwrap();
-
         // Older 0.3.8 last record removed, shadow not yet removed: orphan keeps A disabled (more, not fewer)
-        let (s, root) = store();
+        let (s, _root) = store();
         s.device(A).disable("x").unwrap();
         seed_v2_shadow(&s, Some(&file_name(A)), "x");
         remove(&s.dir, &file_name(A)).unwrap();
         assert!(matches!(s.migrate().unwrap(), Migration::Orphan(Some(_))));
         assert!(s.device(A).is_disabled() && !s.shadow.exists());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Records that can't be read disable
     #[test]
     fn unreadable_records_disable() {
         use std::os::unix::fs::PermissionsExt;
-        let (s, root) = store();
+        let (s, _root) = store();
         s.device(B).disable("x").unwrap();
         std::fs::set_permissions(&s.dir, std::fs::Permissions::from_mode(0o000)).unwrap();
         // root can read anything: the check only means something for a regular user
@@ -489,14 +477,13 @@ mod tests {
         if unreadable {
             assert!(disabled);
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// LEGACY goes once every device given is released: then a device connected later isn't disabled, while a device's
     /// own record remains intact
     #[test]
     fn legacy_is_retired_once_every_device_with_a_passcode_is_released() {
-        let (s, root) = store();
+        let (s, _root) = store();
         std::fs::write(&s.shadow, "1700000000 x\n").unwrap();
         s.migrate().unwrap();
         assert!(!s.shadow.exists());
@@ -512,24 +499,21 @@ mod tests {
         assert!(!s.retire_legacy(&both).unwrap(), "nothing left to retire");
         let left: Vec<_> = std::fs::read_dir(&s.dir).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(left.len(), 1, "only the lock: {left:?}");
-        std::fs::remove_dir_all(&root).unwrap();
-
         // a device's own record stays, with no shadow file written
-        let (s, root) = store();
+        let (s, _root) = store();
         std::fs::write(&s.shadow, "1700000000 x\n").unwrap();
         s.migrate().unwrap();
         s.reset(A).unwrap();
         s.device(B).disable("wrong").unwrap();
         assert!(s.retire_legacy(&[A.to_owned()]).unwrap());
         assert!(!s.device(A).is_disabled() && s.device(B).is_disabled() && !s.shadow.exists());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// An older version's flag that can't be kept as LEGACY (here: something in the way of its name) stays as it
     /// is, every device stays disabled, and no change gets through until the migration does
     #[test]
     fn a_migration_that_cannot_finish_keeps_every_device_disabled() {
-        let (s, root) = store();
+        let (s, _root) = store();
         let old = "1700000000 still locked after entering the whole passcode\n";
         std::fs::write(&s.shadow, old).unwrap();
         std::fs::create_dir_all(s.dir.join("LEGACY/in-the-way")).unwrap();
@@ -543,14 +527,13 @@ mod tests {
         assert_eq!(s.migrate().unwrap(), Migration::Legacy);
         assert!(!s.shadow.exists() && s.settled());
         assert!(s.device(A).is_disabled() && s.device(B).is_disabled());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// The same when the releases from an earlier LEGACY can't be cleared: the old flag stays, and the release doesn't
     /// let the device through
     #[test]
     fn releases_that_cannot_be_cleared_keep_the_old_flag() {
-        let (s, root) = store();
+        let (s, _root) = store();
         std::fs::write(&s.shadow, "1700000000 x\n").unwrap();
         s.migrate().unwrap();
         s.reset(A).unwrap();
@@ -569,38 +552,35 @@ mod tests {
         assert_eq!(s.migrate().unwrap(), Migration::Legacy);
         assert!(!s.shadow.exists());
         assert!(s.device(A).is_disabled());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Before a start-up migration has run, an uncovered `v2` shadow disables every device
     #[test]
     fn a_shadow_left_alone_disables_every_device_until_migrated() {
-        let (s, root) = store();
+        let (s, _root) = store();
         seed_v2_shadow(&s, Some(&file_name(A)), "entering");
         assert!(!s.settled());
         assert!(s.device(A).is_disabled() && s.device(B).is_disabled());
         s.migrate().unwrap();
         assert!(!s.shadow.exists() && s.settled());
         assert!(s.device(A).is_disabled() && !s.device(B).is_disabled());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Made from nothing, the records' directory and the directory above it are kept by syncing their parents before
     /// the first record is written; no shadow file is created in `logs/`
     #[test]
     fn the_first_record_keeps_the_directories_it_made() {
-        let (s, root) = store();
+        let (s, _root) = store();
         ictl_fs::take_synced_dirs();
         s.device(A).disable("wrong").unwrap();
         let synced = ictl_fs::take_synced_dirs();
         let at = |p: &Path| {
             synced.iter().position(|q| q == p).unwrap_or_else(|| panic!("{} not synced: {synced:?}", p.display()))
         };
-        assert!(at(&root) < at(&root.join("secrets")), "secrets/ named in the root first");
-        assert!(at(&root.join("secrets")) < at(&s.dir), "then unlock-disabled/ in secrets/");
-        assert!(!synced.contains(&root.join("logs")), "logs/ must not be written or synced during disable");
+        assert!(at(_root.path()) < at(&_root.path().join("secrets")), "secrets/ named in the root first");
+        assert!(at(&_root.path().join("secrets")) < at(&s.dir), "then unlock-disabled/ in secrets/");
+        assert!(!synced.contains(&_root.path().join("logs")), "logs/ must not be written or synced during disable");
         assert!(!s.shadow.exists(), "disable must never create logs/UNLOCK-DISABLED");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     const FIXTURE_A: &str = "00008130-00000000000000AA";
@@ -614,7 +594,7 @@ mod tests {
     /// `disable` / `clear` / `reset` never create `logs/UNLOCK-DISABLED`.
     #[test]
     fn steady_state_without_shadow_is_settled_and_never_creates_shadow() {
-        let (s, root) = store();
+        let (s, _root) = store();
         assert!(!s.shadow.exists());
         assert!(s.settled(), "missing shadow is normal steady state");
         assert!(!s.device(FIXTURE_A).is_disabled() && !s.device(FIXTURE_B).is_disabled());
@@ -631,14 +611,13 @@ mod tests {
         s.device(FIXTURE_A).disable("wrong").unwrap();
         assert_eq!(s.reset(FIXTURE_A).unwrap(), Reset::Cleared);
         assert!(!s.shadow.exists() && s.settled() && !s.device(FIXTURE_A).is_disabled());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Upgrading from `v0.3.2` (`unlock_disabled_v0_3_2.txt`): writes `LEGACY` durably before deleting the old flag,
     /// clears prior `.legacy-released` files, leaves every device disabled until `reset`, and is idempotent on rerun.
     #[test]
     fn v0_3_2_fixture_migrates_to_legacy_before_deleting_flag_idempotently() {
-        let (s, root) = store();
+        let (s, _root) = store();
         // Seed an earlier release to verify pre-v2 migration clears it.
         write(&s.dir, &format!("{}{RELEASED}", file_name(FIXTURE_A)), "1700000000\n").unwrap();
         std::fs::write(&s.shadow, FIXTURE_V0_3_2).unwrap();
@@ -655,7 +634,7 @@ mod tests {
             .unwrap_or_else(|| panic!("{} not synced: {synced:?}", s.dir.display()));
         let shadow_sync = synced
             .iter()
-            .rposition(|p| p == &root.join("logs"))
+            .rposition(|p| p == &_root.path().join("logs"))
             .unwrap_or_else(|| panic!("logs/ not synced: {synced:?}"));
         assert!(record_sync < shadow_sync, "LEGACY must be synced to disk before deleting logs/UNLOCK-DISABLED");
 
@@ -674,7 +653,6 @@ mod tests {
         assert_eq!(s.reset(FIXTURE_A).unwrap(), Reset::Cleared);
         assert!(!s.device(FIXTURE_A).is_disabled() && s.device(FIXTURE_B).is_disabled());
         assert!(!s.shadow.exists());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Failed `v0.3.2` migration (blocked `LEGACY` write, read-only `logs/`, or unreadable shadow directory) preserves
@@ -684,7 +662,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         // 1. Writing LEGACY fails: old flag must NOT be deleted first.
-        let (s, root) = store();
+        let (s, _root) = store();
         std::fs::write(&s.shadow, FIXTURE_V0_3_2).unwrap();
         std::fs::create_dir_all(s.dir.join("LEGACY/in-the-way")).unwrap();
         assert!(s.migrate().is_err());
@@ -694,12 +672,10 @@ mod tests {
         std::fs::remove_dir_all(s.dir.join("LEGACY")).unwrap();
         assert_eq!(s.migrate().unwrap(), Migration::Legacy);
         assert!(!s.shadow.exists() && s.settled() && s.legacy());
-        std::fs::remove_dir_all(&root).unwrap();
-
         // 2. logs/ is read-only (non-root): LEGACY is written, removing old flag fails, settled() stays false until fixed.
-        let (s, root) = store();
+        let (s, _root) = store();
         std::fs::write(&s.shadow, FIXTURE_V0_3_2).unwrap();
-        let logs = root.join("logs");
+        let logs = _root.path().join("logs");
         std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o500)).unwrap();
         let ro_enforced = std::fs::remove_file(&s.shadow).is_err();
         if !ro_enforced {
@@ -717,11 +693,9 @@ mod tests {
             assert_eq!(s.migrate().unwrap(), Migration::None);
         }
         std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::remove_dir_all(&root).unwrap();
-
         // 3. Portable (even as root): UNLOCK-DISABLED is an unreadable directory -> settled() false, migrate writes
         // LEGACY then fails removing directory while staying fail-closed.
-        let (s, root) = store();
+        let (s, _root) = store();
         std::fs::create_dir_all(&s.shadow).unwrap();
         assert!(!s.settled());
         assert!(s.device(FIXTURE_A).is_disabled() && s.device(FIXTURE_B).is_disabled());
@@ -729,7 +703,6 @@ mod tests {
         assert!(s.legacy(), "LEGACY must be persisted even when removing shadow directory fails");
         assert!(!s.settled());
         assert!(s.device(FIXTURE_A).is_disabled() && s.device(FIXTURE_B).is_disabled());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// `v0.3.8` device shadow fixture (`unlock_disabled_shadow_v2_device.txt`) on both uncovered and covered paths,
@@ -739,7 +712,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         // 1. Uncovered (no record, no LEGACY): settled() false -> writes A before deleting shadow -> Orphan(Some(A))
-        let (s, root) = store();
+        let (s, _root) = store();
         std::fs::write(&s.shadow, FIXTURE_V2_DEVICE).unwrap();
         assert!(!s.settled(), "uncovered v2 device shadow must be unsettled");
         assert!(s.device(FIXTURE_A).is_disabled() && s.device(FIXTURE_B).is_disabled());
@@ -747,15 +720,13 @@ mod tests {
         assert_eq!(s.migrate().unwrap(), Migration::Orphan(Some(file_name(FIXTURE_A))));
         let synced = ictl_fs::take_synced_dirs();
         let rec_pos = synced.iter().position(|p| p == &s.dir).unwrap();
-        let log_pos = synced.iter().rposition(|p| p == &root.join("logs")).unwrap();
+        let log_pos = synced.iter().rposition(|p| p == &_root.path().join("logs")).unwrap();
         assert!(rec_pos < log_pos, "device record must be synced before removing v2 shadow");
         assert!(!s.shadow.exists() && s.settled());
         assert!(s.device(FIXTURE_A).is_disabled() && !s.device(FIXTURE_B).is_disabled());
         assert_eq!(s.migrate().unwrap(), Migration::None, "idempotent");
-        std::fs::remove_dir_all(&root).unwrap();
-
         // 2. Covered by A's own record: settled() true -> migrate deletes shadow & returns None; reset(A) unlocks cleanly
-        let (s, root) = store();
+        let (s, _root) = store();
         s.device(FIXTURE_A).disable("existing").unwrap();
         std::fs::write(&s.shadow, FIXTURE_V2_DEVICE).unwrap();
         assert!(s.settled(), "covered v2 device shadow must be settled");
@@ -765,23 +736,19 @@ mod tests {
         assert_eq!(s.migrate().unwrap(), Migration::None, "idempotent");
         assert_eq!(s.reset(FIXTURE_A).unwrap(), Reset::Cleared);
         assert!(!s.device(FIXTURE_A).is_disabled() && !s.shadow.exists() && s.settled());
-        std::fs::remove_dir_all(&root).unwrap();
-
         // 3. Covered by active LEGACY (A not released): settled() true -> migrate deletes shadow & returns None
-        let (s, root) = store();
+        let (s, _root) = store();
         write(&s.dir, LEGACY, "1700000000 existing legacy\n").unwrap();
         std::fs::write(&s.shadow, FIXTURE_V2_DEVICE).unwrap();
         assert!(s.settled());
         assert_eq!(s.migrate().unwrap(), Migration::None);
         assert!(!s.shadow.exists() && s.legacy());
         assert!(s.device(FIXTURE_A).is_disabled() && s.device(FIXTURE_B).is_disabled());
-        std::fs::remove_dir_all(&root).unwrap();
-
         // 4. Uncovered with read-only logs/: writes A record first, then fails shadow removal -> A is now covered,
         // so settled() turns true (B is not permanently blocked); fixing logs/ lets migrate clean up shadow.
-        let (s, root) = store();
+        let (s, _root) = store();
         std::fs::write(&s.shadow, FIXTURE_V2_DEVICE).unwrap();
-        let logs = root.join("logs");
+        let logs = _root.path().join("logs");
         std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o500)).unwrap();
         let ro_enforced = std::fs::OpenOptions::new().write(true).create_new(true).open(logs.join("probe")).is_err();
         let _ = std::fs::remove_file(logs.join("probe"));
@@ -795,7 +762,6 @@ mod tests {
             assert!(!s.shadow.exists() && s.device(FIXTURE_A).is_disabled() && !s.device(FIXTURE_B).is_disabled());
         }
         std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// `v0.3.8` no-device shadow fixture (`unlock_disabled_shadow_v2_legacy.txt`) on uncovered (`Orphan(None)`) and
@@ -803,7 +769,7 @@ mod tests {
     #[test]
     fn v2_legacy_shadow_fixture_covers_both_uncovered_and_covered_paths() {
         // 1. Uncovered (no LEGACY, no records): settled() false -> writes LEGACY before deleting shadow -> Orphan(None)
-        let (s, root) = store();
+        let (s, _root) = store();
         std::fs::write(&s.shadow, FIXTURE_V2_LEGACY).unwrap();
         assert!(!s.settled(), "uncovered no-device v2 shadow must be unsettled");
         assert!(s.device(FIXTURE_A).is_disabled() && s.device(FIXTURE_B).is_disabled());
@@ -811,26 +777,22 @@ mod tests {
         assert_eq!(s.migrate().unwrap(), Migration::Orphan(None));
         let synced = ictl_fs::take_synced_dirs();
         let rec_pos = synced.iter().position(|p| p == &s.dir).unwrap();
-        let log_pos = synced.iter().rposition(|p| p == &root.join("logs")).unwrap();
+        let log_pos = synced.iter().rposition(|p| p == &_root.path().join("logs")).unwrap();
         assert!(rec_pos < log_pos, "LEGACY must be synced before removing no-device v2 shadow");
         assert!(!s.shadow.exists() && s.legacy() && s.settled());
         assert!(s.device(FIXTURE_A).is_disabled() && s.device(FIXTURE_B).is_disabled());
         assert_eq!(s.migrate().unwrap(), Migration::None, "idempotent");
-        std::fs::remove_dir_all(&root).unwrap();
-
         // 2. Covered by LEGACY: settled() true -> deletes shadow, returns None
-        let (s, root) = store();
+        let (s, _root) = store();
         write(&s.dir, LEGACY, "1700000000 existing legacy\n").unwrap();
         std::fs::write(&s.shadow, FIXTURE_V2_LEGACY).unwrap();
         assert!(s.settled());
         assert_eq!(s.migrate().unwrap(), Migration::None);
         assert!(!s.shadow.exists() && s.legacy());
         assert_eq!(s.migrate().unwrap(), Migration::None);
-        std::fs::remove_dir_all(&root).unwrap();
-
         // 3. Covered by remaining device record B after LEGACY was retired: settled() true -> deletes shadow without
         // recreating LEGACY (so A stays enabled while B stays disabled).
-        let (s, root) = store();
+        let (s, _root) = store();
         s.device(FIXTURE_B).disable("wrong").unwrap();
         std::fs::write(&s.shadow, FIXTURE_V2_LEGACY).unwrap();
         assert!(s.settled());
@@ -838,7 +800,6 @@ mod tests {
         assert_eq!(s.migrate().unwrap(), Migration::None);
         assert!(!s.shadow.exists() && !s.legacy(), "must not recreate LEGACY when another record covers v2 shadow");
         assert!(!s.device(FIXTURE_A).is_disabled() && s.device(FIXTURE_B).is_disabled());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Regression case #343 (Scenario 1): device B already has a disable record while device A crashed after writing
@@ -846,7 +807,7 @@ mod tests {
     /// must materialize A's record before deleting the shadow so both A and B stay disabled.
     #[test]
     fn orphan_v2_device_shadow_with_other_device_record_still_disables_named_device() {
-        let (s, root) = store();
+        let (s, _root) = store();
         s.device(FIXTURE_B).disable("existing failure on B").unwrap();
         std::fs::write(&s.shadow, FIXTURE_V2_DEVICE).unwrap();
 
@@ -860,7 +821,6 @@ mod tests {
         assert!(s.device(FIXTURE_B).is_disabled(), "B's disabled state must remain unchanged");
         assert!(!s.device(FIXTURE_C).is_disabled(), "unrelated device C must remain enabled");
         assert_eq!(s.migrate().unwrap(), Migration::None, "idempotent");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Regression case #343 (Scenario 2): `LEGACY` exists and A was already released (`A.legacy-released`), while A
@@ -869,7 +829,7 @@ mod tests {
     /// deleting the shadow so A stays disabled while B (unreleased) and C (released) preserve their states.
     #[test]
     fn orphan_v2_device_shadow_with_legacy_and_released_still_disables_named_device() {
-        let (s, root) = store();
+        let (s, _root) = store();
         std::fs::write(&s.shadow, FIXTURE_V0_3_2).unwrap();
         assert_eq!(s.migrate().unwrap(), Migration::Legacy);
         assert_eq!(s.reset(FIXTURE_A).unwrap(), Reset::Cleared);
@@ -893,33 +853,30 @@ mod tests {
         assert!(s.device(FIXTURE_B).is_disabled(), "B must remain disabled via LEGACY");
         assert!(!s.device(FIXTURE_C).is_disabled(), "C remains released from LEGACY");
         assert_eq!(s.migrate().unwrap(), Migration::None, "idempotent");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Direct `reset(A)` after upgrading with a covered `v2` shadow deletes the shadow and clears A without leaving
     /// any stale shadow that would permanently disable devices.
     #[test]
     fn reset_after_v2_shadow_upgrade_never_permanently_disables_device() {
-        let (s, root) = store();
+        let (s, _root) = store();
         s.device(FIXTURE_A).disable("wrong").unwrap();
         std::fs::write(&s.shadow, FIXTURE_V2_DEVICE).unwrap();
         assert_eq!(s.reset(FIXTURE_A).unwrap(), Reset::Cleared);
         assert!(!s.shadow.exists());
         assert!(s.settled());
         assert!(!s.device(FIXTURE_A).is_disabled() && !s.device(FIXTURE_B).is_disabled());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Malformed `v2` header prefixes (e.g. `ictl-shadow v2-corrupt`) do not match `SHADOW_MARK` and are treated
     /// conservatively as pre-v2 legacy flags.
     #[test]
     fn malformed_v2_shadow_prefix_is_treated_as_unmigrated_legacy_flag() {
-        let (s, root) = store();
+        let (s, _root) = store();
         std::fs::write(&s.shadow, "ictl-shadow v2-corrupt\n1700000000 x\n").unwrap();
         assert!(!s.settled());
         assert!(s.device(FIXTURE_A).is_disabled() && s.device(FIXTURE_B).is_disabled());
         assert_eq!(s.migrate().unwrap(), Migration::Legacy);
         assert!(s.legacy() && !s.shadow.exists() && s.settled());
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

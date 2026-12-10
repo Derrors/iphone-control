@@ -426,7 +426,11 @@ fn runtime_base_with(get: &dyn Fn(&str) -> Option<std::ffi::OsString>, fallback:
 
 impl Agents {
     pub fn new(socket: &Path) -> anyhow::Result<Arc<Self>> {
-        let private = private_dir(&runtime_base_with(&|k| std::env::var_os(k), std::env::temp_dir()))?;
+        Self::new_in(socket, &runtime_base_with(&|k| std::env::var_os(k), std::env::temp_dir()))
+    }
+
+    pub(crate) fn new_in(socket: &Path, base: &Path) -> anyhow::Result<Arc<Self>> {
+        let private = private_dir(base)?;
         // the agent works in `work`; the tasks' tokens are kept beside it, not in what it works on
         let tokens = sub_dir(&private, "tokens")?;
         clear_stale_tokens(&tokens);
@@ -986,7 +990,8 @@ mod tests {
         assert!(scope_apps(&["x".repeat(MAX_APP_LEN + 1)]).is_err());
         assert!(scope_apps(&(0..=MAX_SCOPE_APPS).map(|i| format!("app{i}")).collect::<Vec<_>>()).is_err());
 
-        let agents = Agents::new(Path::new("/nonexistent/ctl.sock")).unwrap();
+        let _agents_dir = tempfile::tempdir().unwrap();
+        let agents = Agents::new_in(Path::new("/nonexistent/ctl.sock"), _agents_dir.path()).unwrap();
         let scoped = v(&["com.apple.Preferences", "com.apple.mobiletimer"]);
         for backend in Backend::ALL {
             ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
@@ -1002,7 +1007,8 @@ mod tests {
     /// command line (every user on the machine can read it), only the file it is in
     #[test]
     fn a_prompt_is_never_an_option_and_the_token_never_on_the_command_line() {
-        let agents = Agents::new(Path::new("/nonexistent/ctl.sock")).unwrap();
+        let _agents_dir = tempfile::tempdir().unwrap();
+        let agents = Agents::new_in(Path::new("/nonexistent/ctl.sock"), _agents_dir.path()).unwrap();
         let hostile = "--permission-mode=bypassPermissions";
         for backend in Backend::ALL {
             let args = agents.agent_args(backend, Path::new("/x/t.token"), hostile, &[]);
@@ -1014,9 +1020,9 @@ mod tests {
             assert!(all.contains("--task-token-file") && all.contains("/x/t.token"), "{backend:?}");
             assert!(!all.contains(protocol::TASK_TOKEN_ENV), "{backend:?}: no token variable on the command line");
         }
-        let dir = std::env::temp_dir().join(format!("ictl-agent-token-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let f = TokenFile::new(&dir, "secret").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let f = TokenFile::new(dir, "secret").unwrap();
         let path = f.0.clone();
         use std::os::unix::fs::MetadataExt;
         assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
@@ -1024,10 +1030,9 @@ mod tests {
         drop(f);
         assert!(!path.exists(), "removed with the run");
         // two at once never share a name
-        let (a, b) = (TokenFile::new(&dir, "a").unwrap(), TokenFile::new(&dir, "b").unwrap());
+        let (a, b) = (TokenFile::new(dir, "a").unwrap(), TokenFile::new(dir, "b").unwrap());
         assert_ne!(a.0, b.0);
         drop((a, b));
-        std::fs::remove_dir_all(dir).unwrap();
         // kept beside the agent's working directory, not in what it works on; both its own
         assert!(!agents.tokens.starts_with(&agents.workdir) && !agents.workdir.starts_with(&agents.tokens));
         for d in [&agents.tokens, &agents.workdir] {
@@ -1056,24 +1061,22 @@ mod tests {
     #[test]
     fn the_agent_works_in_a_directory_of_its_own() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let base = std::env::temp_dir().join(format!("ictl-agent-dir-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-        let mine = private_dir(&base).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let mine = private_dir(base).unwrap();
         assert_eq!(std::fs::metadata(&mine).unwrap().mode() & 0o777, 0o700);
         // an earlier version's, with the default permissions
         std::fs::set_permissions(&mine, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(private_dir(&base).unwrap(), mine);
+        assert_eq!(private_dir(base).unwrap(), mine);
         assert_eq!(std::fs::metadata(&mine).unwrap().mode() & 0o777, 0o700);
         // the name taken by something that isn't a directory of ours (here: a link to one)
         std::fs::remove_dir(&mine).unwrap();
         let elsewhere = base.join("elsewhere");
         std::fs::create_dir(&elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &mine).unwrap();
-        let fresh = private_dir(&base).unwrap();
-        assert!(fresh != mine && fresh.starts_with(&base) && !fresh.starts_with(&elsewhere));
+        let fresh = private_dir(base).unwrap();
+        assert!(fresh != mine && fresh.starts_with(base) && !fresh.starts_with(&elsewhere));
         assert!(std::fs::symlink_metadata(&fresh).unwrap().is_dir());
-        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -1090,7 +1093,8 @@ mod tests {
 
     #[test]
     fn agent_args_sets_language_for_claude_and_instructions() {
-        let agents = Agents::new(Path::new("/nonexistent/ctl.sock")).unwrap();
+        let _agents_dir = tempfile::tempdir().unwrap();
+        let agents = Agents::new_in(Path::new("/nonexistent/ctl.sock"), _agents_dir.path()).unwrap();
         for (lang, expected_setting, expected_guide, expected_env) in [
             (ictl_l10n::Lang::En, "English", "in English", "\"IPHONE_CONTROL_LANG\":\"en\""),
             (ictl_l10n::Lang::Zh, "Simplified Chinese", "中文", "\"IPHONE_CONTROL_LANG\":\"zh\""),
@@ -1120,7 +1124,8 @@ mod tests {
     /// (docs/decisions.md D23): dropping one here gives a task the user's files or account back
     #[test]
     fn codex_is_left_only_the_phone_tools() {
-        let agents = Agents::new(Path::new("/nonexistent/ctl.sock")).unwrap();
+        let _agents_dir = tempfile::tempdir().unwrap();
+        let agents = Agents::new_in(Path::new("/nonexistent/ctl.sock"), _agents_dir.path()).unwrap();
         let args = agents.agent_args(Backend::Codex, Path::new("/x/t.token"), "Open Maps", &[]);
         let options = &args[..args.iter().position(|a| a == "--").unwrap()];
         for flag in ["--ignore-user-config", "--ignore-rules", "--strict-config", "--ephemeral"] {
@@ -1149,7 +1154,8 @@ mod tests {
     /// while preserving `~/.claude/settings.json` inheritance (OAuth, model, custom provider) — see docs/decisions.md D27.
     #[test]
     fn claude_disables_hooks_slash_commands_and_keeps_phone_tools_only() {
-        let agents = Agents::new(Path::new("/nonexistent/ctl.sock")).unwrap();
+        let _agents_dir = tempfile::tempdir().unwrap();
+        let agents = Agents::new_in(Path::new("/nonexistent/ctl.sock"), _agents_dir.path()).unwrap();
         let args = agents.agent_args(Backend::Claude, Path::new("/x/t.token"), "Open Maps", &[]);
         let dashes = args.iter().position(|a| a == "--").unwrap();
         let options = &args[..dashes];
@@ -1306,7 +1312,7 @@ mod tests {
             leases
         });
 
-        let agents = Agents::new(&socket).unwrap();
+        let agents = Agents::new_in(&socket, temp.path()).unwrap();
         // Case 1: daemon returns Response::Error for TaskAgent -> run() fails and never spawns the binary.
         let (opened1, mut lease1) = protocol::open_task(&socket, "test 1", "claude", &[]).await.unwrap();
         let err1 = agents.run(&opened1.token, &mut lease1, Backend::Claude, &script, "test 1", &[]).await.unwrap_err();

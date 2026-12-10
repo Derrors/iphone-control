@@ -135,7 +135,8 @@ mod tests {
     /// conversion failure while serializing concurrent callers with a directory lock.
     #[tokio::test]
     async fn wda_pkg_ensure_with_serializes_concurrent_callers_and_cleans_unique_temps() {
-        let dir = std::env::temp_dir().join(format!("ictl-wda-pkg-{}", uuid::Uuid::new_v4()));
+        let _tmp = tempfile::tempdir().unwrap();
+        let dir = _tmp.path().join("pkg");
         let dest = dir.join("WDA-unsigned.ipa");
 
         // 1. Checksum mismatch fails cleanly and leaves no temp artifacts.
@@ -178,16 +179,14 @@ mod tests {
             run(active.clone(), max_concurrent.clone(), dest.clone(), bad_sha.clone()),
         );
         assert_eq!(max_concurrent.load(Ordering::SeqCst), 1, "concurrent downloads must serialize under lock");
-
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// B1-8(3): acquiring `.WDA-download.lock` sweeps leftover `.WDA-*.part` temp files (both legacy fixed names and
     /// unique per-attempt names) without deleting the lock file or unrelated files.
     #[tokio::test]
     async fn wda_pkg_ensure_with_cleans_stale_part_files_under_lock() {
-        let dir = std::env::temp_dir().join(format!("ictl-wda-pkg-stale-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let _tmp = tempfile::tempdir().unwrap();
+        let dir = _tmp.path().to_path_buf();
         let dest = dir.join("WDA-unsigned.ipa");
 
         let legacy_part = dir.join(".WDA-download.zip.part");
@@ -209,7 +208,5 @@ mod tests {
         assert!(!unique_ipa_part.exists(), "stale unique .ipa.part must be swept");
         assert!(dir.join(".WDA-download.lock").exists(), "lock file itself must never be removed");
         assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep", "unrelated files must stay untouched");
-
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

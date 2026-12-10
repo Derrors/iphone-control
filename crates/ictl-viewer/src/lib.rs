@@ -790,7 +790,7 @@ pub async fn serve_test_mcp(data_dir: &Path, socket: &Path, login_token: &str) -
     mcp_store.retain(&active);
     let ctx = Arc::new(Ctx {
         access: lan::Access::local(),
-        agents: Agents::new(socket)?,
+        agents: Agents::new_in(socket, data_dir)?,
         socket: socket.to_owned(),
         data_dir: data_dir.to_owned(),
         port: 0,

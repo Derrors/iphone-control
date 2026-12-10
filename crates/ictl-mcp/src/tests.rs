@@ -14,7 +14,8 @@ fn list_devices_keeps_old_output_unless_links_are_requested() {
 #[tokio::test]
 async fn a_batch_pins_actions_and_readbacks_across_a_wait() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let socket = PathBuf::from(format!("/tmp/ictl-batch-generation-{}.sock", std::process::id()));
+    let _dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = _dir.path().join("s.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let server = McpServer::new(socket.clone(), false, None);
     let run = || {
@@ -55,13 +56,13 @@ async fn a_batch_pins_actions_and_readbacks_across_a_wait() {
         }
     };
     tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
-    std::fs::remove_file(socket).unwrap();
 }
 
 #[tokio::test]
 async fn a_single_task_or_standalone_action_keeps_its_attachment_through_readback() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let socket = PathBuf::from(format!("/tmp/ictl-action-attachment-{}.sock", std::process::id()));
+    let _dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = _dir.path().join("s.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let server = McpServer::new(socket.clone(), false, None);
     let call = |name, arguments: Value| {
@@ -135,13 +136,13 @@ async fn a_single_task_or_standalone_action_keeps_its_attachment_through_readbac
         }
     };
     tokio::time::timeout(Duration::from_secs(4), async { tokio::join!(daemon, actions) }).await.unwrap();
-    std::fs::remove_file(socket).unwrap();
 }
 
 #[tokio::test]
 async fn input_delivery_is_independent_of_field_and_screen_readback() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let socket = PathBuf::from(format!("/tmp/ictl-single-input-{}.sock", std::process::id()));
+    let _dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = _dir.path().join("s.sock");
     let server = McpServer::new(socket.clone(), false, None);
     let call = |name, args: Value| {
         let req = CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone());
@@ -260,7 +261,6 @@ async fn input_delivery_is_independent_of_field_and_screen_readback() {
         assert_eq!(missed.structured_content.unwrap()["delivery"], "not_sent");
     };
     tokio::time::timeout(Duration::from_secs(4), async { tokio::join!(daemon, actions) }).await.unwrap();
-    std::fs::remove_file(socket).unwrap();
 }
 
 fn has_cjk(s: &str) -> bool {
@@ -844,8 +844,8 @@ fn errors_become_tool_errors_with_text() {
 #[tokio::test]
 async fn then_screenshot_reuses_settled_frame_only_when_settle_succeeded() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let socket = PathBuf::from(format!("/tmp/ictl-then-shot-cache-{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&socket);
+    let _dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = _dir.path().join("s.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let server = McpServer::new(socket.clone(), false, None);
     let call = |arguments: Value| {
@@ -898,14 +898,13 @@ async fn then_screenshot_reuses_settled_frame_only_when_settle_succeeded() {
         assert_ne!(after_fail.is_error, Some(true));
     };
     tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
-    std::fs::remove_file(socket).unwrap();
 }
 
 #[tokio::test]
 async fn silent_device_switch_blocks_actions_until_observed_or_selected() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let socket = PathBuf::from(format!("/tmp/ictl-device-switch-guard-{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&socket);
+    let _dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = _dir.path().join("s.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let server = McpServer::new(socket.clone(), false, None);
     let call = |name: &'static str, arguments: Value| {
@@ -1012,7 +1011,6 @@ async fn silent_device_switch_blocks_actions_until_observed_or_selected() {
         assert_ne!(tap_b2.is_error, Some(true));
     };
     tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
-    std::fs::remove_file(socket).unwrap();
 }
 
 #[test]
@@ -1064,8 +1062,8 @@ async fn bounded_session_manager_evicts_lru_at_cap_and_closes_task_sessions() {
 async fn call_tool_in_task_cancellation_emits_step_done_and_preserves_said() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    let temp = std::path::PathBuf::from(format!("/tmp/ictl-mcp-cancel-{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&temp);
+    let _dir = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = _dir.path().join("s.sock");
     let listener = tokio::net::UnixListener::bind(&temp).unwrap();
 
     let (tool_started_tx, tool_started_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1148,7 +1146,6 @@ async fn call_tool_in_task_cancellation_emits_step_done_and_preserves_said() {
     assert_eq!(done_req["task"], "tok-cancel");
 
     daemon.abort();
-    let _ = std::fs::remove_file(&temp);
 }
 
 #[test]

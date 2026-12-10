@@ -736,8 +736,6 @@ fn current_device_label(g: &Inner) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use ictl_device::{Device, Endpoint, Link};
 
     use crate::core::{Daemon, Elsewhere};
@@ -751,15 +749,15 @@ mod tests {
     }
 
     /// A daemon controlling A, with B connected too
-    async fn controlling_a(tag: &str) -> (Arc<Daemon>, std::path::PathBuf) {
-        let (d, dir) = crate::core::tests::test_daemon(tag);
+    async fn controlling_a(tag: &str) -> crate::core::tests::TestDaemon {
+        let d = crate::core::tests::test_daemon(tag);
         let mut g = d.inner.lock().await;
         g.conn.connected = vec![usb(A, 1), usb(B, 2)];
         let Claim::Got(l) = try_claim(&d.cfg.devices_dir(), A, d.holder(&g)).unwrap() else { panic!("free") };
         d.took(&mut g, l);
         g.conn.set_device_for_test(Some(Device::from_endpoint(&usb(A, 1))));
         drop(g);
-        (d, dir)
+        d
     }
 
     fn free(d: &Daemon, udid: &str) -> bool {
@@ -773,7 +771,7 @@ mod tests {
     #[tokio::test]
     async fn a_usb_handoff_drains_off_lock_and_a_forced_revocation_supersedes_it() {
         for revoke in [false, true] {
-            let (d, dir) = controlling_a(if revoke { "handoff-revoke" } else { "handoff-drain" }).await;
+            let d = controlling_a(if revoke { "handoff-revoke" } else { "handoff-drain" }).await;
             let target = usb(A, 3);
             let mut g = d.lock_select_inner().await;
             g.conn.set_device_for_test(Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) })));
@@ -799,7 +797,6 @@ mod tests {
             assert_eq!(d.gate.admit(None).is_ok(), revoke, "no stream may open between draining and retirement");
             drop(drained);
             assert!(d.gate.check_open().is_ok());
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         }
     }
 
@@ -809,7 +806,7 @@ mod tests {
         use std::time::Duration;
         use tokio::time::timeout;
 
-        let (d, dir) = controlling_a("handoff-long-work").await;
+        let d = controlling_a("handoff-long-work").await;
         let target = usb(A, 3);
         let mut g = d.lock_select_inner().await;
         g.conn.set_device_for_test(Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) })));
@@ -846,12 +843,11 @@ mod tests {
         assert_eq!(g.conn.device().unwrap().link(), Link::Usb);
         assert_ne!(d.endpoint_id(), endpoint);
         assert!(d.gate.check_open().is_ok());
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[tokio::test]
     async fn a_long_install_defers_usb_handoff_and_select_auto_retires_a_missing_session() {
-        let (d, dir) = controlling_a("handoff-deferred").await;
+        let d = controlling_a("handoff-deferred").await;
         let target = usb(A, 3);
         let mut g = d.lock_select_inner().await;
         g.conn.set_device_for_test(Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) })));
@@ -870,13 +866,12 @@ mod tests {
         });
         d.select_auto(&mut g, "test").await.unwrap();
         assert!(g.conn.missing.is_none() && g.conn.device().is_none() && d.controlled_udid().is_none());
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[tokio::test]
     async fn forced_wifi_revocation_proceeds_while_a_long_install_defers_usb() {
         for block_identity in [true, false] {
-            let (d, dir) = controlling_a("handoff-long-revoke").await;
+            let d = controlling_a("handoff-long-revoke").await;
             let target = usb(A, 3);
             let mut g = d.lock_select_inner().await;
             g.conn.set_device_for_test(Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) })));
@@ -894,14 +889,13 @@ mod tests {
             }
             assert!(g.conn.device().is_none() && !install.current());
             tokio::time::timeout(std::time::Duration::ZERO, stream.revoked()).await.expect("revoked immediately");
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         }
     }
 
     #[tokio::test]
     async fn selection_uses_the_endpoint_left_after_the_old_device_drains() {
         local(async {
-            let (d, dir) = controlling_a("switch-wifi-revoked").await;
+            let d = controlling_a("switch-wifi-revoked").await;
             let phone_usb = usb(B, 3);
             let wireless = Endpoint { link: Link::Wifi, ..usb(B, 2) };
             {
@@ -929,7 +923,6 @@ mod tests {
             drop(pass);
             select.await.unwrap().unwrap();
             assert!(d.inner.lock().await.conn.device().unwrap().is_endpoint(&phone_usb));
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -939,7 +932,7 @@ mod tests {
     #[tokio::test]
     async fn a_switch_moves_the_lease_and_the_selection() {
         local(async {
-            let (d, dir) = controlling_a("switch-ok").await;
+            let d = controlling_a("switch-ok").await;
             // `select auto` cancelled: the selection kept
             d.inner.lock().await.persisted.selected_udid = Some(A.into());
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -972,7 +965,6 @@ mod tests {
             assert!(!free(&d, B));
             assert_eq!(d.identity().selection_generation, 2);
             d.gate.check_open().unwrap();
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -982,7 +974,7 @@ mod tests {
     #[tokio::test]
     async fn a_claim_overtaken_by_another_device_lets_go() {
         local(async {
-            let (d, dir) = crate::core::tests::test_daemon("claim-overtaken");
+            let d = crate::core::tests::test_daemon("claim-overtaken");
             let Claim::Got(l) = try_claim(&d.cfg.devices_dir(), A, Holder::instance("default")).unwrap() else {
                 panic!()
             };
@@ -993,7 +985,6 @@ mod tests {
             drop(g);
             assert!(free(&d, A), "let go of");
             assert!(d.claimer.target().is_none());
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1003,7 +994,7 @@ mod tests {
     #[tokio::test]
     async fn work_on_a_device_let_go_of_keeps_its_lease_until_it_ends() {
         local(async {
-            let (d, dir) = controlling_a("hold-after-let-go").await;
+            let d = controlling_a("hold-after-let-go").await;
             let resign = d.gate.admit(Some(crate::admission::Long::Resign)).unwrap();
             let mut g = d.inner.lock().await;
             d.let_go(&mut g).await;
@@ -1015,7 +1006,6 @@ mod tests {
             assert!(free(&d, A));
             assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Device(u) if u.udid == B));
             drop(g);
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1025,7 +1015,7 @@ mod tests {
     #[tokio::test]
     async fn a_switch_goes_back_when_work_on_the_old_device_goes_on() {
         local(async {
-            let (d, dir) = controlling_a("switch-busy").await;
+            let d = controlling_a("switch-busy").await;
             let resign = d.gate.admit(Some(crate::admission::Long::Resign)).unwrap();
             let e = d.select(B, &mut None).await.unwrap_err().to_string();
             assert!(e.contains(crate::admission::Long::Resign.describe()), "{e}");
@@ -1042,7 +1032,6 @@ mod tests {
             drop(g);
             assert!(free(&d, B), "the new lease was let go");
             d.gate.check_open().unwrap();
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1052,7 +1041,7 @@ mod tests {
     #[tokio::test]
     async fn a_switch_to_another_instances_device_or_unsaved_goes_back() {
         local(async {
-            let (d, dir) = controlling_a("switch-refused").await;
+            let d = controlling_a("switch-refused").await;
             let Claim::Got(theirs) = try_claim(&d.cfg.devices_dir(), B, Holder::instance("ipad")).unwrap() else {
                 panic!()
             };
@@ -1069,7 +1058,6 @@ mod tests {
             drop(g);
             assert!(free(&d, B));
             assert_eq!(d.identity().selection_generation, 0);
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1079,11 +1067,10 @@ mod tests {
     #[tokio::test]
     async fn the_default_instance_beside_named_ones_takes_only_its_own() {
         local(async {
-            let dir = std::env::temp_dir().join(format!("ictl-core-restricted-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let mut cfg = crate::Config::for_test(&dir);
-            cfg.registry = dir.join("instances");
-            let d = Daemon::new(cfg);
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cfg = crate::Config::for_test(tmp.path());
+            cfg.registry = tmp.path().join("instances");
+            let d = crate::core::tests::TestDaemon::from_parts(Daemon::new(cfg), tmp);
             d.inner.lock().await.conn.connected = vec![usb(A, 1), usb(B, 2)];
             // not registered yet: automatic, the first one
             let mut g = d.inner.lock().await;
@@ -1113,7 +1100,6 @@ mod tests {
             assert!(g.conn.lease().is_none(), "let go of");
             drop(g);
             assert!(free(&d, A));
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1123,7 +1109,7 @@ mod tests {
     #[tokio::test]
     async fn a_selected_device_held_elsewhere_is_waited_for() {
         local(async {
-            let (d, dir) = crate::core::tests::test_daemon("claimed-elsewhere");
+            let d = crate::core::tests::test_daemon("claimed-elsewhere");
             let mut g = d.inner.lock().await;
             g.conn.connected = vec![usb(A, 1)];
             g.persisted.selected_udid = Some(A.to_ascii_lowercase());
@@ -1136,7 +1122,6 @@ mod tests {
             assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Device(_)));
             assert!(g.conn.lease().is_some_and(|l| l.is_for(A)));
             drop(g);
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1147,7 +1132,7 @@ mod tests {
     async fn a_device_held_elsewhere_is_named_and_not_offered() {
         use ictl_l10n::{Lang, with_lang};
         local(async {
-            let (d, dir) = controlling_a("held-elsewhere-named").await;
+            let d = controlling_a("held-elsewhere-named").await;
             let Claim::Got(theirs) = try_claim(&d.cfg.devices_dir(), B, Holder::instance("ipad")).unwrap() else {
                 panic!("free")
             };
@@ -1177,7 +1162,6 @@ mod tests {
             let line = with_lang(Lang::En, || d.devices_line(&g)).unwrap();
             assert!(line.contains("select") && !line.contains("controlled by"), "{line}");
             drop(g);
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1189,11 +1173,10 @@ mod tests {
         use ictl_l10n::{Lang, with_lang};
         const C: &str = "00008101-00000000000000CC";
         local(async {
-            let dir = std::env::temp_dir().join(format!("ictl-core-registered-elsewhere-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let mut cfg = crate::Config::for_test(&dir);
-            cfg.registry = dir.join("instances");
-            let d = Daemon::new(cfg);
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cfg = crate::Config::for_test(tmp.path());
+            cfg.registry = tmp.path().join("instances");
+            let d = crate::core::tests::TestDaemon::from_parts(Daemon::new(cfg), tmp);
             let mut g = d.inner.lock().await;
             g.conn.connected = vec![usb(A, 1), usb(B, 2), usb(C, 3)];
             let Claim::Got(l) = try_claim(&d.cfg.devices_dir(), A, d.holder(&g)).unwrap() else { panic!("free") };
@@ -1239,7 +1222,6 @@ mod tests {
             };
             assert_eq!(snap().await.elsewhere.get(B), Some(&Elsewhere::Controlled("ipad".into())));
             drop(theirs);
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1249,7 +1231,7 @@ mod tests {
     #[tokio::test]
     async fn drain_old_resets_state_and_commit_rollback_wakes_supervision() {
         local(async {
-            let (d, dir) = controlling_a("drain-rollback-wake").await;
+            let d = controlling_a("drain-rollback-wake").await;
             {
                 let mut g = d.inner.lock().await;
                 g.conn.state = crate::machine::DeviceState::Ready;
@@ -1269,7 +1251,6 @@ mod tests {
                 .await
                 .expect("commit rollback must notify daemon.wake");
             assert!(d.gate.check_open().is_ok(), "SwitchGuard must reopen gate on rollback");
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1280,12 +1261,11 @@ mod tests {
     async fn an_unreadable_registry_offers_no_switch() {
         use ictl_l10n::{Lang, with_lang};
         local(async {
-            let dir = std::env::temp_dir().join(format!("ictl-core-unreadable-registry-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let mut cfg = crate::Config::for_test(&dir);
-            cfg.registry = dir.join("instances");
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = crate::Config::for_test(dir.path());
+            cfg.registry = dir.path().join("instances");
             std::fs::write(&cfg.registry, "not a directory").unwrap();
-            let d = Daemon::new(cfg);
+            let d = crate::core::tests::TestDaemon::from_parts(Daemon::new(cfg), dir);
             let mut g = d.inner.lock().await;
             g.conn.connected = vec![usb(A, 1), usb(B, 2)];
             let Claim::Got(l) = try_claim(&d.cfg.devices_dir(), A, d.holder(&g)).unwrap() else { panic!("free") };
@@ -1310,7 +1290,6 @@ mod tests {
             assert!(s.no_switch && s.no_auto);
             let e = d.select(B, &mut None).await.unwrap_err().to_string();
             assert!(e.contains(&d.cfg.registry.display().to_string()), "refused, saying why: {e}");
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1318,7 +1297,7 @@ mod tests {
     #[tokio::test]
     async fn offline_select_pins_known_device_and_logs_caller_source() {
         local(async {
-            let (d, dir) = controlling_a("offline-select-known").await;
+            let d = controlling_a("offline-select-known").await;
             std::fs::create_dir_all(d.cfg.logs()).unwrap();
             {
                 let mut g = d.inner.lock().await;
@@ -1358,7 +1337,6 @@ mod tests {
             assert!(!auto_msg.is_empty());
             let events = d.log.tail(20).join("\n");
             assert!(events.contains("viewer pid 6161"), "{events}");
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1366,11 +1344,10 @@ mod tests {
     #[tokio::test]
     async fn offline_select_still_respects_named_instance_reservation_and_remote_lease() {
         local(async {
-            let dir = std::env::temp_dir().join(format!("ictl-offline-select-guards-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let mut cfg = crate::Config::for_test(&dir);
-            cfg.registry = dir.join("instances");
-            let d = Daemon::new(cfg);
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = crate::Config::for_test(dir.path());
+            cfg.registry = dir.path().join("instances");
+            let d = crate::core::tests::TestDaemon::from_parts(Daemon::new(cfg), dir);
             {
                 let mut g = d.inner.lock().await;
                 // Only A is currently connected; B is offline but known via Wi-Fi enrollment
@@ -1392,8 +1369,8 @@ mod tests {
             let reg = crate::instance::Registered {
                 name: "ipad".into(),
                 managed: crate::instance::Managed {
-                    socket: dir.join("ipad.sock"),
-                    data_dir: dir.join("instances/ipad"),
+                    socket: d.path().join("ipad.sock"),
+                    data_dir: d.path().join("instances/ipad"),
                     udid: B.into(),
                     port: 8203,
                     id: "1111".into(),
@@ -1404,7 +1381,6 @@ mod tests {
             let err = d.select_from(B, Some("cli"), Some(99), &mut None).await.unwrap_err().to_string();
             assert!(err.contains("ipad"), "{err}");
             assert_eq!(d.inner.lock().await.conn.device().unwrap().udid, A);
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1413,11 +1389,10 @@ mod tests {
     #[tokio::test]
     async fn a_cancelled_switch_reopens_the_admission_gate() {
         local(async {
-            let dir = std::env::temp_dir().join(format!("ictl-switch-cancel-gate-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let mut cfg = crate::Config::for_test(&dir);
-            cfg.registry = dir.join("instances");
-            let d = Daemon::new(cfg);
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = crate::Config::for_test(dir.path());
+            cfg.registry = dir.path().join("instances");
+            let d = crate::core::tests::TestDaemon::from_parts(Daemon::new(cfg), dir);
             {
                 let mut g = d.inner.lock().await;
                 g.conn.connected = vec![usb(A, 1), usb(B, 2)];
@@ -1444,7 +1419,6 @@ mod tests {
             // Subsequent switch still succeeds cleanly.
             d.select(B, &mut None).await.expect("subsequent switch succeeds after cancelled switch");
             assert_eq!(d.inner.lock().await.conn.device().unwrap().udid, B);
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1452,7 +1426,7 @@ mod tests {
     #[tokio::test]
     async fn same_offline_does_not_bypass_remote_lease_when_unclaimed() {
         local(async {
-            let (d, dir) = crate::core::tests::test_daemon("offline-same-unclaimed");
+            let d = crate::core::tests::test_daemon("offline-same-unclaimed");
             {
                 let mut g = d.inner.lock().await;
                 // Simulate daemon restart: persisted selected_udid is B, B is offline, we don't hold B's lease yet
@@ -1468,7 +1442,6 @@ mod tests {
             let ok = d.select_from(B, Some("cli"), Some(124), &mut None).await.unwrap();
             assert!(ok.contains(B), "{ok}");
             assert!(d.inner.lock().await.conn.lease().is_some_and(|l| l.is_for(B)));
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1476,7 +1449,7 @@ mod tests {
     #[tokio::test]
     async fn offline_select_accepts_paired_unknown_udid_and_rejects_unpaired() {
         local(async {
-            let (d, dir) = controlling_a("offline-select-paired").await;
+            let d = controlling_a("offline-select-paired").await;
             let paired_only = "00008130-11112222333344CC";
             let unpaired = "00008130-11112222333344DD";
             d.inner.lock().await.conn.connected = vec![usb(A, 1)];
@@ -1496,7 +1469,6 @@ mod tests {
                 assert_eq!(g.persisted.selected_udid.as_deref(), Some(paired_only));
                 assert!(g.conn.lease().is_some_and(|l| l.is_for(paired_only)));
             }
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1512,7 +1484,7 @@ mod tests {
         assert_eq!(super::handoff_backoff_delay(4), Duration::from_secs(60));
         assert_eq!(super::handoff_backoff_delay(10), Duration::from_secs(60));
 
-        let (d, dir) = controlling_a("handoff-timeout-backoff").await;
+        let d = controlling_a("handoff-timeout-backoff").await;
         let target = usb(A, 3);
         let mut g = d.lock_select_inner().await;
         g.conn.set_device_for_test(Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) })));
@@ -1555,7 +1527,6 @@ mod tests {
             .expect("handoff drains once short work finishes");
         assert!(g.conn.handoff_backoff.is_none());
         drop(g);
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     /// B1-4: `Lane::Select` checks `expect_udid` inside `select_latch -> inner` rather than peeking `inner` before
@@ -1565,7 +1536,7 @@ mod tests {
     async fn lane_select_rechecks_expect_udid_inside_select_latch_and_inner() {
         local(async {
             const C: &str = "00008020-00CC00CC00CC00CC";
-            let (d, dir) = controlling_a("select-latch-admit").await;
+            let d = controlling_a("select-latch-admit").await;
             {
                 let mut g = d.inner.lock().await;
                 g.conn.connected.push(usb(C, 3));
@@ -1605,7 +1576,6 @@ mod tests {
             }
             let controlled = d.inner.lock().await.conn.device().map(|dev| dev.udid.clone());
             assert_eq!(controlled.as_deref(), Some(B), "device must remain B");
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1621,7 +1591,7 @@ mod tests {
     #[tokio::test]
     async fn shutdown_while_select_is_draining_keeps_gate_permanently_closed() {
         local(async {
-            let (d, dir) = crate::core::tests::test_daemon("shutdown-select-drain");
+            let d = crate::core::tests::test_daemon("shutdown-select-drain");
             {
                 let mut g = d.inner.lock().await;
                 g.conn.connected = vec![usb(A, 1), usb(B, 2)];
@@ -1672,7 +1642,6 @@ mod tests {
                 assert_eq!(g.persisted.selected_udid, None, "rejected shutdown select must not persist selection");
                 assert_eq!(g.conn.device().map(|dev| dev.udid.as_str()), Some(A));
             }
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1688,7 +1657,7 @@ mod tests {
         use tokio::time::timeout;
 
         local(async {
-            let (d, dir) = controlling_a("handoff-select-supersedes").await;
+            let d = controlling_a("handoff-select-supersedes").await;
             let usb_a = usb(A, 3);
             let wifi_a = Endpoint { link: Link::Wifi, ..usb(A, 2) };
             let mut lock = d.lock_select_inner().await;
@@ -1771,8 +1740,6 @@ mod tests {
                 vec![B.to_owned()],
                 "superseded drain_for_handoff must check generation before maybe_block_identity"
             );
-
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }
@@ -1788,7 +1755,7 @@ mod tests {
         for trigger_shutdown in [false, true] {
             local(async move {
                 let tag = if trigger_shutdown { "handoff-early-shutdown" } else { "handoff-early-revoke" };
-                let (d, dir) = controlling_a(tag).await;
+                let d = controlling_a(tag).await;
                 let usb_a = usb(A, 3);
                 let wifi_a = Endpoint { link: Link::Wifi, ..usb(A, 2) };
                 let mut lock = d.lock_select_inner().await;
@@ -1839,7 +1806,6 @@ mod tests {
                 }
 
                 drop(in_flight);
-                crate::core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
         }
@@ -1854,7 +1820,7 @@ mod tests {
         use tokio::time::timeout;
 
         local(async {
-            let (d, dir) = controlling_a("handoff-list-err-backoff").await;
+            let d = controlling_a("handoff-list-err-backoff").await;
             let target = usb(A, 3);
             let mut lock = d.lock_select_inner().await;
             lock.conn.set_device_for_test(Some(Device::from_endpoint(&Endpoint { link: Link::Wifi, ..usb(A, 2) })));
@@ -1914,8 +1880,6 @@ mod tests {
             assert!(lock.conn.handoff_backoff.is_none());
             assert_eq!(lock.conn.list_errors, 0);
             drop(lock);
-
-            crate::core::tests::cleanup_test_daemon(&d, dir);
         })
         .await;
     }

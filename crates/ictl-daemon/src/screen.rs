@@ -664,7 +664,7 @@ mod tests {
     /// One sampler however many pages watch; it stops once none does, and the next page starts it again
     #[tokio::test]
     async fn one_rotation_sampler_while_pages_watch() {
-        let (d, dir) = test_daemon("stream-rotation-sampler");
+        let d = test_daemon("stream-rotation-sampler");
         tokio::task::LocalSet::new()
             .run_until(async {
                 let pages: Vec<_> = (0..3).map(|_| d.watch_rotation()).collect();
@@ -681,7 +681,6 @@ mod tests {
                 assert!(d.rotation.is_running());
             })
             .await;
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     /// A panic in `poll` or an explicit `stop()` resets the watcher cleanly via RAII without wedging future viewers,
@@ -1053,7 +1052,7 @@ mod tests {
     /// without taking the lock: nothing is opened for it, and the holder isn't waited for
     #[tokio::test]
     async fn a_page_that_goes_away_stops_waiting_for_the_next_stream() {
-        let (d, dir) = test_daemon("stream-reopen-gone");
+        let d = test_daemon("stream-reopen-gone");
         let pass = d.gate.admit(None).unwrap();
         let revoked = pass.revoked();
         tokio::pin!(revoked);
@@ -1069,14 +1068,13 @@ mod tests {
         .await;
         assert!(matches!(reopened, Ok(None)), "ended without the lock");
         drop(held);
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     /// Revoking the stream pass ends `reopen_feed` before taking `inner`, and also stops it after locking if the pass
     /// became revoked right as the lock was acquired.
     #[tokio::test]
     async fn revoking_the_pass_stops_reopen_feed_without_taking_the_lock() {
-        let (d, dir) = test_daemon("stream-reopen-revoked");
+        let d = test_daemon("stream-reopen-revoked");
         let pass = d.gate.admit(None).unwrap();
         let revoked = pass.revoked();
         tokio::pin!(revoked);
@@ -1093,12 +1091,11 @@ mod tests {
         assert!(matches!(reopened, Ok(None)), "revoked stream exited before taking inner");
         assert!(pass.is_revoked());
         drop(held);
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     #[tokio::test]
     async fn native_video_does_not_announce_a_cached_rotation_after_wda_is_gone() {
-        let (d, dir) = test_daemon("stream-stale-rotation");
+        let d = test_daemon("stream-stale-rotation");
         let mut g = d.inner.lock().await;
         let rotation = Rotation::UpsideDown;
         d.record_display_sample(
@@ -1116,7 +1113,6 @@ mod tests {
         let g = d.inner.lock().await;
         assert!(g.dev.display.is_none());
         assert!(g.session.hid.touch_rotation.is_none());
-        crate::core::tests::cleanup_test_daemon(&d, dir);
     }
 
     /// P2 regression: a keyframe that lacks full HEVC parameter sets (VPS, SPS, and PPS) must NOT clear `need_key`,
@@ -1220,7 +1216,7 @@ mod tests {
 
         tokio::task::LocalSet::new()
             .run_until(async {
-                let (d, dir) = test_daemon("screen-write-timeout");
+                let d = test_daemon("screen-write-timeout");
                 {
                     let mut g = d.inner.lock().await;
                     g.session.screen_viewers = 1;
@@ -1278,8 +1274,6 @@ mod tests {
                     .await
                     .expect("peer must observe EOF after timeout disconnect")
                     .unwrap();
-
-                crate::core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }
@@ -1288,7 +1282,7 @@ mod tests {
     async fn screen_stream_slow_reader_making_progress_and_still_screen_are_not_disconnected() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                let (d, dir) = test_daemon("screen-slow-progress");
+                let d = test_daemon("screen-slow-progress");
                 {
                     let mut g = d.inner.lock().await;
                     g.session.screen_viewers = 1;
@@ -1395,7 +1389,6 @@ mod tests {
 
                 drop(peer_io);
                 tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
-                crate::core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }
@@ -1404,7 +1397,7 @@ mod tests {
     async fn screen_stream_revoked_exits_blocked_write_immediately() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                let (d, dir) = test_daemon("screen-revoke-blocked");
+                let d = test_daemon("screen-revoke-blocked");
                 {
                     let mut g = d.inner.lock().await;
                     g.session.screen_viewers = 1;
@@ -1436,8 +1429,6 @@ mod tests {
                     .await
                     .expect("revoking streams must interrupt blocked write immediately without waiting for timeout")
                     .unwrap();
-
-                crate::core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }
@@ -1448,7 +1439,7 @@ mod tests {
 
         tokio::task::LocalSet::new()
             .run_until(async {
-                let (d, dir) = test_daemon("screen-closed-feed");
+                let d = test_daemon("screen-closed-feed");
                 {
                     let mut g = d.inner.lock().await;
                     g.session.screen_viewers = 1;
@@ -1504,8 +1495,6 @@ mod tests {
                 .await
                 .expect("Viewer::drop must release screen_viewers");
                 assert_eq!(d.gate.in_progress(), 0, "admission pass must be released");
-
-                crate::core::tests::cleanup_test_daemon(&d, dir);
             })
             .await;
     }

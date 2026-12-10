@@ -675,15 +675,14 @@ mod tests {
     /// Given a token file, the server works for that task or doesn't start: an empty one isn't "no task"
     #[test]
     fn an_empty_task_token_file_is_refused() {
-        let dir = std::env::temp_dir().join(format!("ictl-token-file-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let f = dir.join("t.token");
         for (content, ok) in [("", false), (" \n\t", false), ("abc\n", true)] {
             std::fs::write(&f, content).unwrap();
             assert_eq!(super::read_task_token(&f).ok().as_deref(), ok.then_some("abc"), "{content:?}");
         }
         assert!(super::read_task_token(&dir.join("missing")).is_err());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn run_isolated_cli_env_case(test_name: &str, envs: &[(&str, &str)]) {
@@ -958,10 +957,8 @@ mod tests {
         use std::path::PathBuf;
 
         if std::env::var_os("ICTL_TEST_CLI_ENV_CASE").is_none() {
-            let tmp = std::env::temp_dir().join(format!("ictl-client-devices-dir-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&tmp);
-            std::fs::create_dir_all(&tmp).unwrap();
-            let home = tmp.to_str().unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().to_str().unwrap();
 
             // 1) Default instance: explicit --data-dir can vary freely within one process (no OnceLock)
             run_isolated_cli_env_case(
@@ -980,7 +977,6 @@ mod tests {
                     &[("HOME", home), (ictl_daemon::protocol::env::INSTANCE, "ipad"), ("ICTL_TEST_WRITE_ANCHOR", "1")],
                 );
             }
-            let _ = std::fs::remove_dir_all(&tmp);
             return;
         }
 

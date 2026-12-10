@@ -1135,20 +1135,19 @@ mod tests {
 
     #[test]
     fn a_pairing_record_is_read_from_the_directory_only_for_a_udid_and_not_through_a_link() {
-        let dir = std::env::temp_dir().join(format!("ictl-lockdown-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let long = "A".repeat(65);
         for bad in ["", "../etc/passwd", "a/b", "x.plist", long.as_str()] {
-            assert!(read_lockdown_file(&dir, bad).unwrap_err().contains("UDID"), "{bad}");
+            assert!(read_lockdown_file(dir, bad).unwrap_err().contains("UDID"), "{bad}");
         }
         // a link isn't followed
         std::os::unix::fs::symlink("/etc/hostname", dir.join("00008130-AAAA.plist")).unwrap();
-        assert!(!read_lockdown_file(&dir, "00008130-AAAA").unwrap_err().contains("UDID"));
+        assert!(!read_lockdown_file(dir, "00008130-AAAA").unwrap_err().contains("UDID"));
         // too big to be one
         std::fs::write(dir.join("00008130-BBBB.plist"), vec![b' '; PAIRING_MAX as usize + 1]).unwrap();
-        assert!(read_lockdown_file(&dir, "00008130-bbbb").unwrap_err().contains("bytes"));
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(read_lockdown_file(dir, "00008130-bbbb").unwrap_err().contains("bytes"));
+        drop(tmp);
         assert!(valid_udid("00008130-00AA00AA00AA00AA") && valid_udid("0123456789abcdef0123456789abcdef01234567"));
     }
 

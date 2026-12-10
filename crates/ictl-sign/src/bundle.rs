@@ -151,31 +151,23 @@ pub(crate) mod tests {
         app
     }
 
-    fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("ictl-sign-{name}-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
-
     #[test]
     fn xctest_is_collected_and_signed_without_entitlements() {
-        let root = tmp("bundle");
-        let app = fake_wda(&root);
+        let root = tempfile::tempdir().unwrap();
+        let app = fake_wda(root.path());
         let bundles = collect_sorted(&app).unwrap();
         let kinds: Vec<_> = bundles.iter().map(|b| b.kind).collect();
         assert_eq!(kinds, [BundleType::Framework, BundleType::XCTest, BundleType::App]);
         assert!(BundleType::XCTest.should_be_signed());
         assert!(!BundleType::XCTest.has_entitlements());
         assert!(BundleType::App.has_entitlements());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn directories_without_info_plist_are_not_bundles() {
-        let root = tmp("lproj");
-        let app = fake_wda(&root);
+        let root = tempfile::tempdir().unwrap();
+        let app = fake_wda(root.path());
         assert!(collect_sorted(&app).unwrap().iter().all(|b| !b.dir.ends_with("en.lproj")));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

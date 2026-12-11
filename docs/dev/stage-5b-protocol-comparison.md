@@ -258,3 +258,13 @@ if conversation_index.is_multiple_of(2) {
 > **与阶段 5B 其余两项的衔接说明**：
 > - 若用户在 HEVC RTP 或 DTX 中任选 **H1 / D1**（涉及修改 `Derrors/idevice` 并新打 `v0.1.68-8`），两项可合并在同一 fork tag 中一次发布并做一次双机全量回归；
 > - 若用户均选择 **H3 / D3**（不动 fork），则阶段 5B 无需为协议整合发任何新 fork tag，后续只需推进 `LockdownClient::start_service_stream` 热连接复用接线（直接复用 `v0.1.68-6` 已有接口）与 Wi-Fi MTU 真机实验。
+
+---
+
+## 四、用户决定（2026-12-11）
+
+两项协议整合均**不动 fork、不打新 tag**：
+
+- **HEVC RTP**：采用 **H3（维持现状）**——`ictl-device/src/media.rs` 的单层帧级 `VideoPipeline` 已覆盖 RFC 7798、首帧保护与 RTCP 闭环且经多轮真机验证，无需为项目专属视频语义扩大 `Derrors/idevice` 分叉面，仅在本地补齐 1.3.6 节列出的 4 个边界单测（不改生产代码）。
+- **DTX**：采用 **D3（维持现状 + 本地补严格帧校验）**——`ictl-ax/src/dtx.rs` 已复用 `idevice` 核心类型且自留代码仅约 140 行，仅在本地补齐 `< 16 B` 负载头、`total_length < aux_length`、`total_length` 越界、`fragment_count == 0`、`fragment_id >= fragment_count` 的严格校验与单测，并修正 `fragment(u16::MAX, u16::MAX, &[])` 非法测试夹具。
+- **阶段 5B 其余两项**：`LockdownClient::start_service_stream` 热连接复用待本 PR 合并后推进；Wi-Fi MTU 实验归入用户待测清单。

@@ -53,6 +53,9 @@ jobs:
       # 真机脚本的解析和断言也需离线验证，无需连接设备或安装 MCP SDK。
       - name: Device test helper unit tests
         run: python3 -m unittest discover -s tests/device -p 'test_*.py'
+      # 发布签名与清单脚本的离线单测（仅临时 Ed25519 密钥，不联网、不调真实 gh）
+      - name: Release helper unit tests
+        run: python3 packaging/test_release.py
       # 锁定工具链（与发布一致）：新版 clippy 的 lint 不会在代码没变时把 CI 弄挂
       - uses: dtolnay/rust-toolchain@1.99.1
         with:

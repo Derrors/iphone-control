@@ -378,6 +378,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn accepts_trailing_bytes_past_total_length_and_slices_data_at_boundary() {
+        // 1. Raw payload with trailing padding past `16 + total_length` succeeds and drops trailing bytes.
+        let mut raw_body = payload_header(MSG_RETURN_VALUE, 0, 4).to_vec();
+        raw_body.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        raw_body.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let wire = fragment(0, 1, &raw_body);
+        let frame = read_frame(&mut &wire[..]).await.expect("frame with trailing bytes must succeed");
+        assert_eq!(frame.msg_type, MSG_RETURN_VALUE);
+        assert!(frame.aux.is_empty());
+        assert_eq!(frame.data, vec![0x11, 0x22, 0x33, 0x44]);
+
+        // 2. Empty payload (`total_length == 0`) with trailing bytes yields empty `data`.
+        let mut padded_ack = payload_header(MSG_ACK, 0, 0).to_vec();
+        padded_ack.extend_from_slice(&[0xFF; 8]);
+        let wire = fragment(0, 1, &padded_ack);
+        let ack = read_frame(&mut &wire[..]).await.expect("padded ACK must succeed");
+        assert_eq!(ack.msg_type, MSG_ACK);
+        assert!(ack.aux.is_empty());
+        assert!(ack.data.is_empty());
+
+        // 3. Full invocation carrying both `aux` and archived selector `data` plus trailing frame padding:
+        //    `data` must slice cleanly at `[16 + aux_length .. 16 + total_length]`.
+        let arg = archive::encode_scalar(Value::Boolean(true));
+        let base_wire = invocation(12, "clientNeedsAccessibility:", vec![arg.clone()], true);
+        let base_frame = read_frame(&mut &base_wire[..]).await.unwrap();
+        let mut padded_wire = base_wire.clone();
+        let trailing = [0xAA, 0xBB, 0xCC, 0xDD];
+        padded_wire.extend_from_slice(&trailing);
+        let old_msg_len = u32::from_le_bytes(padded_wire[12..16].try_into().unwrap());
+        padded_wire[12..16].copy_from_slice(&(old_msg_len + trailing.len() as u32).to_le_bytes());
+
+        let padded_frame = read_frame(&mut &padded_wire[..]).await.expect("padded invocation must succeed");
+        assert_eq!(padded_frame.aux, vec![arg]);
+        assert_eq!(padded_frame.data, base_frame.data);
+        assert_eq!(padded_frame.selector().as_deref(), Some("clientNeedsAccessibility:"));
+    }
+
+    #[tokio::test]
     async fn rejects_zero_fragment_count() {
         let hdr = payload_header(MSG_ACK, 0, 0);
         for wire in [fragment(0, 0, &hdr), fragment(3, 0, &hdr), [fragment(0, 3, &[]), fragment(1, 0, &hdr)].concat()] {

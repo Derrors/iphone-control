@@ -36,62 +36,7 @@ impl Daemon {
                 };
                 match typed {
                     Ok(()) => {
-                        // 有的 App 边输入边刷新输入框，会吞掉一部分字（高德搜索框「故宫博物院」只剩「故宫博」），WDA 照样报成功：
-                        // 输完读回输入框核对，少了结尾几个字就补上；对不上就不按回车
-                        let field = verify_typed(w, before.as_ref(), text).await;
-                        if !text.is_empty() {
-                            *field_verified = Some(matches!(field, Typed::Ok | Typed::Fixed(_)));
-                        }
-                        let note = match field {
-                            Typed::Ok => String::new(),
-                            Typed::Unknown if text.chars().any(|c| !c.is_control()) => ictl_l10n::tr!(
-                                "(无法读回输入框，请查看屏幕确认)",
-                                " (field contents could not be verified; inspect the screen)"
-                            )
-                            .into(),
-                            Typed::Unknown => String::new(),
-                            Typed::Fixed(k) => ictl_l10n::trf!(
-                                "(第一次有 {k} 个字没输进去,已补上)",
-                                " ({k} characters were dropped the first time and typed again)"
-                            ),
-                            Typed::FocusChanged => {
-                                return Err(Error::readback(ictl_l10n::tr!(
-                                    "输入后焦点已改变，请查看屏幕确认；未再输入或按回车",
-                                    "Focus changed after typing. Inspect the screen; no further keys or Return were sent."
-                                )));
-                            }
-                            Typed::Mismatch(now) => {
-                                return Err(Error::readback(ictl_l10n::trf!(
-                                    "输入了 {n} 个字符,但输入框里现在是「{now}」,和要输入的「{text}」对不上(App 可能吞掉了部分字符){};截图确认后再处理",
-                                    "Typed {n} characters, but the field now contains “{now}”, which doesn't match “{text}” (the app may have swallowed some characters){}; check with a screenshot before going on",
-                                    if submit {
-                                        ictl_l10n::tr!(",没有按回车", ", Return not pressed")
-                                    } else {
-                                        ""
-                                    }
-                                )));
-                            }
-                        };
-                        if submit {
-                            w.keys("\n").await.map_err(|e| {
-                                if text.is_empty() {
-                                    return Error::wda_input(e);
-                                }
-                                Error::action(
-                                    Delivery::Sent,
-                                    FailureStage::Send,
-                                    ictl_l10n::trf!(
-                                        "文字已输入{note},按回车失败:{e}",
-                                        "Text typed{note}, pressing Return failed: {e}"
-                                    ),
-                                )
-                            })?;
-                        }
-                        return Ok(ictl_l10n::trf!(
-                            "已输入 {n} 个字符{note}{}",
-                            "Typed {n} characters{note}{}",
-                            if submit { ictl_l10n::tr!(",并按了回车", " and pressed Return") } else { "" }
-                        ));
+                        return finish_wda_type(w, before.as_ref(), text, submit, field_verified).await;
                     }
                     Err(WdaError::Unavailable(_)) if then.has_hid() => then,
                     Err(e) => return Err(Error::wda_input(e)),
@@ -409,6 +354,81 @@ pub(in crate::tools) fn replaced(text: &str, submit: bool, note: &str) -> String
             "Replaced the field with {n} characters{note} and pressed Return"
         ),
         (_, false) => ictl_l10n::trf!("已替换为 {n} 个字符{note}", "Replaced the field with {n} characters{note}"),
+    }
+}
+
+/// Verifies what WDA just typed against `before`, repairs dropped trailing characters, optionally presses Return,
+/// and formats the response or readback error.
+pub(super) async fn finish_wda_type<T: ictl_wda::http::Transport>(
+    w: &mut WdaClient<T>,
+    before: Option<&Focus>,
+    text: &str,
+    submit: bool,
+    field_verified: &mut Option<bool>,
+) -> crate::error::Result<String> {
+    let n = text.chars().count();
+    // 有的 App 边输入边刷新输入框，会吞掉一部分字（高德搜索框「故宫博物院」只剩「故宫博」），WDA 照样报成功：
+    // 输完读回输入框核对，少了结尾几个字就补上；对不上就不按回车
+    let field = verify_typed(w, before, text).await;
+    if !text.is_empty() {
+        *field_verified = Some(matches!(field, Typed::Ok | Typed::Fixed(_)));
+    }
+    let note = match field {
+        Typed::Ok => String::new(),
+        Typed::Unknown if text.chars().any(|c| !c.is_control()) => ictl_l10n::tr!(
+            "(无法读回输入框，请查看屏幕确认)",
+            " (field contents could not be verified; inspect the screen)"
+        )
+        .into(),
+        Typed::Unknown => String::new(),
+        Typed::Fixed(k) => ictl_l10n::trf!(
+            "(第一次有 {k} 个字没输进去,已补上)",
+            " ({k} characters were dropped the first time and typed again)"
+        ),
+        Typed::FocusChanged => {
+            return Err(Error::readback(ictl_l10n::tr!(
+                "输入后焦点已改变，请查看屏幕确认；未再输入或按回车",
+                "Focus changed after typing. Inspect the screen; no further keys or Return were sent."
+            )));
+        }
+        Typed::Mismatch(now) => {
+            return Err(Error::readback(mismatch_message(before.map(|f| f.value.as_str()), &now, text, submit)));
+        }
+    };
+    if submit {
+        w.keys("\n").await.map_err(|e| {
+            if text.is_empty() {
+                return Error::wda_input(e);
+            }
+            Error::action(
+                Delivery::Sent,
+                FailureStage::Send,
+                ictl_l10n::trf!("文字已输入{note},按回车失败:{e}", "Text typed{note}, pressing Return failed: {e}"),
+            )
+        })?;
+    }
+    Ok(ictl_l10n::trf!(
+        "已输入 {n} 个字符{note}{}",
+        "Typed {n} characters{note}{}",
+        if submit { ictl_l10n::tr!(",并按了回车", " and pressed Return") } else { "" }
+    ))
+}
+
+/// Explains a [`Typed::Mismatch`] error without claiming `now` fails to match `text` when the field was non-empty
+/// beforehand (e.g., typing `"wifi"` over selected `"wi"` leaves `"wifi"`, where append verification expected `"wi"` +
+/// `"wifi"`).
+pub(super) fn mismatch_message(before: Option<&str>, now: &str, text: &str, submit: bool) -> String {
+    let n = text.chars().count();
+    let not_submitted = if submit { ictl_l10n::tr!(",没有按回车", ", Return not pressed") } else { "" };
+    match before.filter(|b| !b.is_empty()) {
+        Some(old) => ictl_l10n::trf!(
+            "输入了 {n} 个字符,但输入框从「{old}」变成了「{now}」,不是在原内容里追加「{text}」(可能是替换了选中内容,或 App 吞掉了部分字符){not_submitted};截图确认后再处理",
+            "Typed {n} characters, but the field changed from “{old}” to “{now}” instead of adding “{text}” (a selection may have been replaced, or the app may have swallowed some characters){not_submitted}; check with a screenshot before going on"
+        ),
+        None => ictl_l10n::trf!(
+            "输入了 {n} 个字符,但输入框里现在是「{now}」,和要输入的「{text}」对不上(App 可能吞掉了部分字符){not_submitted};截图确认后再处理",
+            "Typed {n} characters, but the field now contains “{now}”, which doesn't match “{text}” (the app may have swallowed some characters){not_submitted}; check with a screenshot before going on"
+        ),
     }
 }
 

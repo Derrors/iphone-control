@@ -779,7 +779,8 @@ impl Device {
     /// Opens the Web Inspector service (inspectable pages and WebViews)
     pub async fn web_inspector(&self) -> Result<ictl_webinspector::WebInspector> {
         limit(ictl_l10n::text!("打开 Web Inspector", "open the Web Inspector"), QUERY, async {
-            let stream = self.start_service_stream(ictl_webinspector::WebInspector::service_name().as_ref()).await?;
+            let stream =
+                self.start_service_stream_with_tls_io(ictl_webinspector::WebInspector::service_name().as_ref()).await?;
             ictl_webinspector::WebInspector::open_stream(stream).await.map_err(|e| match e {
                 ictl_webinspector::Error::Device(e) => e.into(),
                 // kept as I/O so the caller can tell the phone closed the connection (Web Inspector off)

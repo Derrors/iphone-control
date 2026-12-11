@@ -106,13 +106,13 @@ macOS（arm64，Darwin 27.2.0，未装 `ffmpeg`）+ iPhone（iPhone19,7，iOS 27
 |---|---|---|---|
 | 1 | A2 断网（#282） | **已通过** | iPhone19,7 / macOS：Wi-Fi 飞行模式静默断网后立即进 `Phone not connected`、30 s 记 `Phone offline`，`Tunnel::close` 未卡主循环，守护进程 PID 存活且未触发 600 s 看门狗重启（另见第六节 `usbmuxd` 重发现记录） |
 | 2 | 横竖屏旋转（#285） | **部分通过** | 已通过 `/api/swipe` 携带过期 `view` 令牌被拒（`ok: false`）；物理横竖屏旋转后的新点击落点准确度与拖拽中释放待补测 |
-| 3 | WDA 后台拉起（#286） | **已通过** | iPhone19,7 显式 `ICTL_IOS_BACKEND=wda`：3.9 s 后台拉起（无 XCTest 会话），`service restart` 后 0.75 s 无损接管；iPadOS 26.7.3 待补测 |
-| 4 | C2 画面（#287） | 未测 | 在 iPad（WDA/MJPEG 路径）上比对改前后的观感延迟和 ffmpeg CPU，对应 D21 的重新评估条件 |
+| 3 | WDA 后台拉起（#286） | **已通过** | iPhone19,7 显式 `ICTL_IOS_BACKEND=wda`：3.9 s 后台拉起（无 XCTest 会话），`service restart` 后 0.75 s 无损接管；2026-12-12 iPad11,1（iPadOS 26.7.3）USB 后台拉起（无 XCTest 会话）与守护进程重启 3.3–4.1 s 无损接管、拔线切纯 Wi-Fi 7.5 s 后台拉起均通过 |
+| 4 | C2 画面（#287） | **已通过** | 2026-12-12 iPad11,1（WDA/MJPEG → Linux 宿主机 VAAPI H.264）：满码率 `/video` 1097 kbps（`ffmpeg` CPU 均 0.9% / 峰 2.0%）、弱网 653 kbps（均 0.7% / 峰 1.6%），20 KB/s 慢链路秒表 25 s 停止后 0.46 s 收尾，延迟与 CPU 均表现良好 |
 | 5 | C1 多页面（#287） | 未测 | 局域网上开两个浏览器标签，把一个短暂切到后台，确认恢复是即时的（本机已验双路并发 HEVC / VideoToolbox 共享广播，局域网真浏览器切后台待测） |
-| 6 | jktcp `v0.1.8-2` | **部分通过** | iPhone19,7 USB 原生 / USB WDA / 纯 Wi-Fi 全量回归通过；抓包 + 两台设备回归待补测 |
-| 7 | idevice `v0.1.68-6` | **部分通过** | iPhone19,7 原生（USB/Wi-Fi）与 WDA 后端全量回归均已通过；iPad 第二台设备待补测 |
-| 8 | D-c1 性能（#294） | **部分通过** | iPhone19,7（WDA + VideoToolbox，无 ffmpeg）双标签 39 fps 滚动时 `viewer` CPU 0.7%，MJPEG relay 下沉工作正常；iPad 上改前后观感延迟与 ffmpeg CPU 比对待补测 |
-| 9 | D-c1 settle（#294） | 未测 | `-skip_loop_filter all` 改变了解码像素值，而缩略图喂给 `VISUAL_STILL`/`LOCAL_MOTION` 阈值；单测只校验了 argv 顺序，**settle 还能否正常收敛必须真机验**（本机未装 `ffmpeg`，走 PNG 轮询回退） |
+| 6 | jktcp `v0.1.8-2` / `v0.1.8-3` | **部分通过** | iPhone（USB/Wi-Fi 原生与 WDA）与 iPad11,1（USB/纯 Wi-Fi WDA 含 `v0.1.8-3` 半关闭，2026-12-12）两台真机全量回归均已通过，0 WARN/ERROR；手工抓包核对仍未做 |
+| 7 | idevice `v0.1.68-6` / `v0.1.68-7` | **已通过** | iPhone（USB/Wi-Fi 原生与 WDA）及 iPad11,1（USB/纯 Wi-Fi WDA，2026-12-12）两台真机全量回归均已通过 |
+| 8 | D-c1 性能（#294） | **已通过** | iPhone19,7（WDA + VideoToolbox，无 ffmpeg）双标签 39 fps 滚动时 `viewer` CPU 0.7%；2026-12-12 iPad11,1（WDA MJPEG relay → VAAPI H.264）滚动满码率 `ffmpeg` CPU 均 0.9%、弱网 0.7%、20 KB/s 慢链路 0.3%，均无卡顿或积压 |
+| 9 | D-c1 settle（#294） | **已通过** | `-skip_loop_filter all` 仅作用于 iOS 27 原生 HEVC 缩略图解码（`feed_settle.rs`）；2026-12-11 在装有 `ffmpeg 8.1.1` 的 Linux 宿主机上对 iPhone16,2（USB + 纯 Wi-Fi）完成全套 `run.py`（300+ 次）与 `scenarios.py --lock --url`（81/81），视觉 `settle` 全部正常收敛 |
 | 10 | D-c1 冻结修复（#294） | **已通过** | iPhone19,7（WDA + VideoToolbox）：发 `/api/video/ack` 进入流控后主动丢弃后续 ack 并按 Home 切静屏，距末次 ack 约 3 s（`REPORTS_STALE`）后服务端准时冲刷全部 77 帧至静屏，未冻结在倒数第二帧 |
 
 弱网模式和画面码率（已自测通过，`d4c484b` / iPhone19,7，双向顺序各跑一次排除首帧突发）：

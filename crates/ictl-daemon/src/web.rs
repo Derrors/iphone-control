@@ -148,27 +148,50 @@ impl Daemon {
     }
 }
 
-/// The pages, on the kept connection (opened if there is none, or it belongs to another device). A connection that
-/// turns out to be broken is replaced once: listing pages changes nothing on the phone
+/// The pages, on the kept connection (opened if there is none, or it belongs to another device). A kept connection
+/// that turns out to be broken is replaced once; a freshly opened connection that breaks right away is returned
+/// immediately instead of reopening into `webinspectord`'s reconnect cooldown.
 async fn web_pages(slot: &mut Option<WebConn>, device: &Device) -> crate::error::Result<(Vec<App>, Vec<Page>)> {
     if slot.as_ref().is_some_and(|c| !device.same_session(&c.device)) {
         *slot = None;
     }
-    for attempt in 0..2 {
-        if slot.is_none() {
+    web_pages_with(
+        slot,
+        || async {
             let w = device.web_inspector().await.map_err(|e| match e {
                 ictl_device::DeviceError::Io(e) => closed_by_phone(&e),
                 e => e.to_string(),
             })?;
-            *slot = Some(WebConn { device: device.clone(), w, used: Instant::now() });
+            Ok(WebConn { device: device.clone(), w, used: Instant::now() })
+        },
+        async |conn| {
+            conn.used = Instant::now();
+            conn.w.pages(LISTING_WAIT).await
+        },
+    )
+    .await
+}
+
+async fn web_pages_with<C, OpenFut>(
+    slot: &mut Option<C>,
+    mut open: impl FnMut() -> OpenFut,
+    mut list: impl AsyncFnMut(&mut C) -> ictl_webinspector::Result<(Vec<App>, Vec<Page>)>,
+) -> crate::error::Result<(Vec<App>, Vec<Page>)>
+where
+    OpenFut: std::future::Future<Output = crate::error::Result<C>>,
+{
+    let mut reused = slot.is_some();
+    loop {
+        if slot.is_none() {
+            *slot = Some(open().await?);
+            reused = false;
         }
-        let conn = slot.as_mut().ok_or("Web Inspector")?;
-        conn.used = Instant::now();
-        match conn.w.pages(LISTING_WAIT).await {
+        let conn = slot.as_mut().expect("opened above");
+        match list(conn).await {
             Ok(r) => return Ok(r),
             Err(e) if breaks_connection(&e) => {
                 *slot = None;
-                if attempt == 1 {
+                if !reused {
                     return Err(page_error(&e).into());
                 }
                 tracing::debug!("Web Inspector connection broken, opening a new one: {e}");
@@ -176,7 +199,6 @@ async fn web_pages(slot: &mut Option<WebConn>, device: &Device) -> crate::error:
             Err(e) => return Err(page_error(&e).into()),
         }
     }
-    unreachable!("the second attempt returns")
 }
 
 /// The Web Inspector's own errors are in English; the one an agent or user meets in normal use follows the language
@@ -396,5 +418,103 @@ mod tests {
         ];
         let line = target_line(&page("PID:812", 1, "capacitor://localhost", "Home"), &apps);
         assert_eq!(line, "PID:812/1  WebPage  Taulit (com.example.taulit)  Home — capacitor://localhost");
+    }
+
+    #[tokio::test]
+    async fn web_pages_reopens_only_when_a_reused_connection_breaks() {
+        use ictl_webinspector::Error;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let eof = || Error::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "peer closed"));
+        let sample = || (Vec::new(), vec![page("PID:1", 1, "https://example.com", "Example")]);
+
+        // 1) Reused connection breaks -> dropped and reopened once; fresh connection succeeds.
+        let opens = AtomicUsize::new(0);
+        let lists = AtomicUsize::new(0);
+        let mut slot: Option<usize> = Some(0);
+        let (_, pages) = web_pages_with(
+            &mut slot,
+            || {
+                let id = opens.fetch_add(1, Ordering::SeqCst) + 1;
+                assert!(id <= 4, "unexpected reopen loop");
+                async move { Ok(id) }
+            },
+            async |id| {
+                assert!(lists.fetch_add(1, Ordering::SeqCst) < 4, "unexpected list loop");
+                if *id == 0 { Err(eof()) } else { Ok(sample()) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert_eq!(slot, Some(1));
+        assert_eq!(pages.len(), 1);
+
+        // 2) Reused connection breaks AND the replacement also breaks -> stops after 1 reopen and clears slot.
+        let opens = AtomicUsize::new(0);
+        let lists = AtomicUsize::new(0);
+        let mut slot: Option<usize> = Some(0);
+        let err = ictl_l10n::scope(
+            ictl_l10n::Lang::Zh,
+            web_pages_with(
+                &mut slot,
+                || {
+                    let id = opens.fetch_add(1, Ordering::SeqCst) + 1;
+                    assert!(id <= 4, "unexpected reopen loop");
+                    async move { Ok(id) }
+                },
+                async |_| {
+                    assert!(lists.fetch_add(1, Ordering::SeqCst) < 4, "unexpected list loop");
+                    Err(eof())
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert_eq!(slot, None);
+        assert!(err.to_string().contains("网页检查器"), "{err}");
+
+        // 3) Freshly opened connection (slot starts None) breaks immediately -> does NOT reopen a 2nd time.
+        let opens = AtomicUsize::new(0);
+        let lists = AtomicUsize::new(0);
+        let mut slot: Option<usize> = None;
+        let err = ictl_l10n::scope(
+            ictl_l10n::Lang::Zh,
+            web_pages_with(
+                &mut slot,
+                || {
+                    let id = opens.fetch_add(1, Ordering::SeqCst) + 1;
+                    assert!(id <= 4, "unexpected reopen loop");
+                    async move { Ok(id) }
+                },
+                async |_| {
+                    assert!(lists.fetch_add(1, Ordering::SeqCst) < 4, "unexpected list loop");
+                    Err(eof())
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(opens.load(Ordering::SeqCst), 1, "fresh connection must not reopen on immediate break");
+        assert_eq!(slot, None);
+        assert!(err.to_string().contains("网页检查器"), "{err}");
+
+        // 4) Non-breaking timeout on a reused connection keeps the slot without reopening.
+        let opens = AtomicUsize::new(0);
+        let mut slot: Option<usize> = Some(7);
+        let err = web_pages_with(
+            &mut slot,
+            || {
+                opens.fetch_add(1, Ordering::SeqCst);
+                async { Ok(99) }
+            },
+            async |_| Err(Error::Timeout("the page to answer")),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+        assert_eq!(slot, Some(7));
+        assert!(!err.to_string().is_empty());
     }
 }

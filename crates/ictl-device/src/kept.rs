@@ -8,7 +8,8 @@
 //!   finish in a single round trip; and
 //! - lockdown-started services (`springboardservices`, `amfi`, `misagent`, `CoreDeviceProxy`, `installation_proxy`,
 //!   `crashreportmover`, `crashreportcopymobile`, `webinspector`, `os_trace_relay`) skip the lockdown connect and
-//!   TLS handshake via [`LockdownClient::start_service_stream`].
+//!   TLS handshake via [`LockdownClient::start_service`] before opening the service socket and TLS session outside
+//!   the lockdown timeout.
 //!
 //! [`Device::interface_rotation`] additionally keeps its [`SpringBoardServicesClient`] connection warm directly
 //! so repeated orientation checks before every touch take one round trip without touching lockdown at all.
@@ -38,17 +39,17 @@ pub(crate) const KEEP_FOR: Duration = Duration::from_secs(120);
 /// insurance against a silently dropped Wi-Fi socket stalling for 1.5 s (real unplugged iOS 27.2.1 battery doze
 /// tests up to 105 s still kept the lockdown connection alive).
 pub(crate) const KEPT_TRY: Duration = Duration::from_millis(400);
-/// What a kept [`LockdownClient`] gets to complete [`LockdownClient::start_service_stream`] before we treat the
-/// idle lockdown socket as stalled and fall back to a fresh lockdown session.
+/// What a kept [`LockdownClient`] gets to answer a single `StartService` RPC before we treat the idle lockdown socket
+/// as stalled and fall back to a fresh lockdown session.
 ///
-/// Unlike single-RPC queries ([`KEPT_TRY`]), `start_service_stream` does one warm `StartService` RPC plus a new
-/// service TCP connect and (over Wi-Fi or SSL services) a service TLS handshake (~200–600 ms over healthy Wi-Fi).
-/// 1 s avoids false timeouts on healthy Wi-Fi while leaving >= 1 s inside the tightest caller budget
-/// (`interface_rotation`'s 2 s) for a fresh lockdown fallback.
+/// The subsequent TCP connect and service TLS handshake run *after* returning the healthy lockdown session to
+/// [`Kept::lockdown`], so a slow service TLS handshake (e.g. `com.apple.webinspector`) never evicts a healthy lockdown
+/// session or triggers a duplicate `StartService` RPC. 1 s avoids false timeouts on healthy Wi-Fi while leaving >= 1 s
+/// inside the tightest caller budget (`interface_rotation`'s 2 s) for a fresh lockdown fallback.
 const KEPT_SERVICE_TRY: Duration = Duration::from_secs(1);
 
 /// An authenticated lockdown session (`LockdownClient::connect` + `start_session`) kept warm for subsequent
-/// read-only queries and [`LockdownClient::start_service_stream`] calls.
+/// read-only queries and [`LockdownClient::start_service`] calls.
 pub(crate) struct KeptLockdown {
     pub(crate) client: LockdownClient,
     pub(crate) legacy: bool,
@@ -246,22 +247,64 @@ pub(crate) async fn open_paired_lockdown_on(
     Ok(KeptLockdown { client, legacy })
 }
 
-/// Starts `service_name` through `kept`'s warm [`LockdownClient`] (or opens a fresh authenticated lockdown
-/// session on `provider` and keeps it warm) via [`LockdownClient::start_service_stream`].
+/// Maps an error from a lockdown-started service's TLS handshake (`Idevice::start_session`). When `preserve_tls_io` is
+/// `true`, peer-closed / transport [`IdeviceError::Socket`] errors (other than tunnel/network-unreachable closures) are
+/// preserved as [`DeviceError::Io`] so callers such as [`Device::web_inspector`] can distinguish a service closing its
+/// own TLS connection (e.g. Web Inspector disabled on iPadOS 26) from lockdown/usbmuxd errors.
+fn map_service_tls_error(err: IdeviceError, preserve_tls_io: bool) -> DeviceError {
+    match err {
+        IdeviceError::Socket(io) if preserve_tls_io && !crate::is_tunnel_closed_io(&io) => DeviceError::Io(io),
+        other => other.into(),
+    }
+}
+
+/// Starts `service_name` on `kept`'s warm [`LockdownClient`] (or opens a fresh authenticated lockdown session on
+/// `provider` and keeps it warm), then connects to the returned service port and upgrades it to TLS when required.
+///
+/// Only the lockdown `StartService` RPC runs under [`KEPT_SERVICE_TRY`] and retry classification; once lockdown
+/// returns `(port, ssl)`, the healthy [`KeptLockdown`] is put back in `kept` immediately before connecting to `port`
+/// and running the service TLS handshake, so a slow or peer-closed service TLS handshake never evicts the warm
+/// lockdown session or triggers a duplicate `StartService` RPC.
+async fn start_service_stream_inner(
+    provider: &dyn IdeviceProvider,
+    kept: &Mutex<Kept>,
+    service_name: &str,
+    preserve_tls_io: bool,
+) -> Result<Idevice> {
+    let pairing = provider.get_pairing_file().await?;
+    let (port, ssl, legacy) = start_service_kept(
+        || kept.lock().unwrap_or_else(|p| p.into_inner()).lockdown.take(),
+        |h| kept.lock().unwrap_or_else(|p| p.into_inner()).lockdown = Some(h),
+        Instant::now,
+        async |k| k.client.start_service(service_name).await.map(|(port, ssl)| (port, ssl, k.legacy)),
+        || open_paired_lockdown_on(provider, &pairing),
+    )
+    .await?;
+
+    let mut idevice = match provider.connect(port).await {
+        Ok(stream) => stream,
+        Err(e) => {
+            if matches!(classify_kept_service_error(&e), KeptServiceErrorAction::DropAndFail) {
+                kept.lock().unwrap_or_else(|p| p.into_inner()).clear_lockdown();
+            }
+            return Err(e.into());
+        }
+    };
+    if ssl && let Err(e) = idevice.start_session(&pairing, legacy).await {
+        if matches!(classify_kept_service_error(&e), KeptServiceErrorAction::DropAndFail) {
+            kept.lock().unwrap_or_else(|p| p.into_inner()).clear_lockdown();
+        }
+        return Err(map_service_tls_error(e, preserve_tls_io));
+    }
+    Ok(idevice)
+}
+
 async fn start_service_stream_on(
     provider: &dyn IdeviceProvider,
     kept: &Mutex<Kept>,
     service_name: &str,
 ) -> Result<Idevice> {
-    let pairing = provider.get_pairing_file().await?;
-    start_service_kept(
-        || kept.lock().unwrap_or_else(|p| p.into_inner()).lockdown.take(),
-        |h| kept.lock().unwrap_or_else(|p| p.into_inner()).lockdown = Some(h),
-        Instant::now,
-        async |k| k.client.start_service_stream(provider, &pairing, k.legacy, service_name).await,
-        || open_paired_lockdown_on(provider, &pairing),
-    )
-    .await
+    start_service_stream_inner(provider, kept, service_name, false).await
 }
 
 impl Device {
@@ -308,6 +351,13 @@ impl Device {
     /// resulting authenticated lockdown session warm for subsequent queries and services.
     pub(crate) async fn start_service_stream(&self, service_name: &str) -> Result<Idevice> {
         start_service_stream_on(&*self.provider, &self.provider.kept, service_name).await
+    }
+
+    /// Like [`Self::start_service_stream`], but preserves a post-connect service TLS [`IdeviceError::Socket`] as
+    /// [`DeviceError::Io`] so callers such as [`Self::web_inspector`] can report when the service itself closed the
+    /// connection during TLS handshake.
+    pub(crate) async fn start_service_stream_with_tls_io(&self, service_name: &str) -> Result<Idevice> {
+        start_service_stream_inner(&*self.provider, &self.provider.kept, service_name, true).await
     }
 
     /// Connects lockdown service `S` via [`Self::start_service_stream`] and wraps the stream with `S::from_stream`.
@@ -1031,6 +1081,7 @@ mod tests {
         const PORT_CRASH_MOVER: u16 = 50006;
         const PORT_OS_TRACE: u16 = 50007;
         const PORT_CRASH_COPY: u16 = 50008;
+        const PORT_DROP_BEFORE_TLS: u16 = 50009;
         const PORT_GENERIC_SSL: u16 = 50010;
 
         fn make_cert(key: &KeyPair, serial: u64) -> CertificateDer<'static> {
@@ -1120,6 +1171,7 @@ mod tests {
             Drop,
             Error(&'static str),
             Unencrypted,
+            SslOn(u16),
             PartialRoot,
         }
 
@@ -1165,6 +1217,14 @@ mod tests {
                             let _ = write_framed_plist(
                                 stream,
                                 &[("Port", u64::from(port).into()), ("EnableServiceSSL", false.into())],
+                            )
+                            .await;
+                            continue;
+                        }
+                        LockScript::SslOn(port) => {
+                            let _ = write_framed_plist(
+                                stream,
+                                &[("Port", u64::from(port).into()), ("EnableServiceSSL", true.into())],
                             )
                             .await;
                             continue;
@@ -1407,6 +1467,8 @@ mod tests {
                                     write_mux_packet(&mut conn, tag, &ok).await;
                                     if port == PORT_LOCKDOWN {
                                         serve_lockdown_conn(conn, acceptor, state).await;
+                                    } else if port == PORT_DROP_BEFORE_TLS {
+                                        drop(conn);
                                     } else if let Ok(tls) = acceptor.accept(conn).await {
                                         serve_usb_service(port, tls, state).await;
                                     }
@@ -1481,6 +1543,19 @@ mod tests {
             ] {
                 assert!(started.iter().any(|s| s == expected), "missing StartService for {expected}: {started:?}");
             }
+
+            // Device::web_inspector call site: when webinspectord accepts TCP then immediately drops during TLS
+            // handshake (iPadOS 26 with Web Inspector off), web_inspector() must surface DeviceError::Io (for
+            // web.rs's closed_by_phone hint) without evicting or reopening the warm lockdown session.
+            state.next_action.lock().unwrap().push_back(LockScript::SslOn(PORT_DROP_BEFORE_TLS));
+            let Err(wi_tls_err) = device.web_inspector().await else {
+                panic!("web_inspector should fail when service drops during TLS handshake");
+            };
+            assert!(
+                matches!(wi_tls_err, DeviceError::Io(_)),
+                "Device::web_inspector TLS EOF must surface as DeviceError::Io, got {wi_tls_err:?}"
+            );
+            assert_eq!(state.start_sessions.load(Ordering::SeqCst), 1, "service TLS EOF must not reopen lockdown");
 
             // 4) Device-state rejection (PasswordProtected on open_tunnel) must NOT retry and keeps session #1 warm.
             let Err(tunnel_err) = device.open_tunnel().await else {
@@ -2081,6 +2156,254 @@ mod tests {
                 accepts_cold_0 + 1,
                 "repeated info_wifi_on after identity failure must not redial lockdown"
             );
+        }
+
+        #[tokio::test]
+        async fn slow_service_tls_handshake_keeps_lockdown_and_avoids_duplicate_start_service() {
+            let device_key = KeyPair::generate().unwrap();
+            let pairing = make_pairing(make_cert(&device_key, 1));
+            let good_acceptor = make_acceptor(make_cert(&device_key, 2), &device_key);
+
+            let lockdown_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let lockdown_addr = lockdown_listener.local_addr().unwrap();
+            let service_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let service_addr = service_listener.local_addr().unwrap();
+
+            let state = Arc::new(FakeLockdownState::new(true));
+            *state.service_port_override.lock().unwrap() = Some(service_addr.port());
+
+            let lock_task = {
+                let state = state.clone();
+                let acceptor = good_acceptor.clone();
+                tokio::spawn(async move {
+                    while let Ok((stream, _)) = lockdown_listener.accept().await {
+                        let state = state.clone();
+                        let acceptor = acceptor.clone();
+                        tokio::spawn(async move {
+                            serve_lockdown_conn(stream, acceptor, state).await;
+                        });
+                    }
+                })
+            };
+
+            let tls_delay = KEPT_SERVICE_TRY + Duration::from_millis(200);
+            let svc_entered = Arc::new(tokio::sync::Notify::new());
+            let svc_task = {
+                let acceptor = good_acceptor;
+                let svc_entered = svc_entered.clone();
+                tokio::spawn(async move {
+                    while let Ok((stream, _)) = service_listener.accept().await {
+                        let acceptor = acceptor.clone();
+                        let svc_entered = svc_entered.clone();
+                        tokio::spawn(async move {
+                            svc_entered.notify_one();
+                            tokio::time::sleep(tls_delay).await;
+                            if let Ok(mut tls) = acceptor.accept(stream).await {
+                                let _ = tls.write_all(b"OK").await;
+                                let _ = tls.flush().await;
+                            }
+                        });
+                    }
+                })
+            };
+
+            let session = NetworkSession::default();
+            let provider =
+                WifiMockProvider { lockdown_addr, service_addr, pairing: pairing.clone(), session: session.clone() };
+            let kept = Mutex::new(Kept::default());
+
+            // Warm Kept::lockdown first (1 StartSession).
+            let _ = crate::info_wifi_on("TEST-WIFI-UDID", &provider, &kept).await.unwrap();
+            assert_eq!(state.start_sessions.load(Ordering::SeqCst), 1);
+
+            // Start a service whose TLS handshake takes > KEPT_SERVICE_TRY (1.2 s).
+            let svc_fut = start_service_stream_inner(&provider, &kept, "com.apple.webinspector", true);
+            tokio::pin!(svc_fut);
+
+            // Once TCP hits the service port (before TLS finishes), Kept::lockdown must ALREADY be back in the slot.
+            let slot_returned_mid_tls = tokio::select! {
+                _ = svc_entered.notified() => kept.lock().unwrap().lockdown.is_some(),
+                res = &mut svc_fut => panic!("service finished before TCP accept: {:?}", res.err()),
+            };
+            assert!(
+                slot_returned_mid_tls,
+                "healthy lockdown session must be returned to Kept before awaiting slow service TLS handshake"
+            );
+
+            let mut stream = svc_fut.await.unwrap();
+            assert_eq!(stream.read_raw(2).await.unwrap(), b"OK");
+            assert_eq!(
+                state.start_sessions.load(Ordering::SeqCst),
+                1,
+                "slow service TLS (> KEPT_SERVICE_TRY) must not evict/reopen lockdown"
+            );
+            assert_eq!(
+                state.start_services.lock().unwrap().as_slice(),
+                &["com.apple.webinspector"],
+                "slow service TLS must not trigger a duplicate StartService RPC"
+            );
+            assert!(kept.lock().unwrap().lockdown.is_some());
+
+            lock_task.abort();
+            svc_task.abort();
+        }
+
+        #[tokio::test]
+        async fn service_tls_eof_preserves_io_only_when_requested_and_keeps_warm_lockdown() {
+            // 1) Pure mapping unit checks covering every branch of `map_service_tls_error`.
+            let eof = || std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "peer closed");
+            assert!(matches!(map_service_tls_error(IdeviceError::Socket(eof()), true), DeviceError::Io(_)));
+            assert!(matches!(map_service_tls_error(IdeviceError::Socket(eof()), false), DeviceError::Idevice(_)));
+            let unreachable = || std::io::Error::new(std::io::ErrorKind::NetworkUnreachable, "no route");
+            assert!(matches!(
+                map_service_tls_error(IdeviceError::Socket(unreachable()), true),
+                DeviceError::TunnelClosed(_)
+            ));
+            assert!(matches!(
+                map_service_tls_error(IdeviceError::DeviceIdentityVerification, true),
+                DeviceError::IdentityVerification
+            ));
+
+            // 2) Live TLS loopback: service accepts TCP then immediately closes before completing TLS handshake
+            //    (matching iPadOS 26.7.3 webinspectord when Web Inspector is off).
+            let device_key = KeyPair::generate().unwrap();
+            let pairing = make_pairing(make_cert(&device_key, 1));
+            let good_acceptor = make_acceptor(make_cert(&device_key, 2), &device_key);
+
+            let lockdown_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let lockdown_addr = lockdown_listener.local_addr().unwrap();
+            let service_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let service_addr = service_listener.local_addr().unwrap();
+
+            let state = Arc::new(FakeLockdownState::new(true));
+            *state.service_port_override.lock().unwrap() = Some(service_addr.port());
+            let drop_service_tls = Arc::new(AtomicBool::new(true));
+
+            let lock_task = {
+                let state = state.clone();
+                let acceptor = good_acceptor.clone();
+                tokio::spawn(async move {
+                    while let Ok((stream, _)) = lockdown_listener.accept().await {
+                        let state = state.clone();
+                        let acceptor = acceptor.clone();
+                        tokio::spawn(async move {
+                            serve_lockdown_conn(stream, acceptor, state).await;
+                        });
+                    }
+                })
+            };
+            let svc_task = {
+                let acceptor = good_acceptor;
+                let drop_tls = drop_service_tls.clone();
+                tokio::spawn(async move {
+                    while let Ok((stream, _)) = service_listener.accept().await {
+                        if drop_tls.load(Ordering::SeqCst) {
+                            drop(stream);
+                            continue;
+                        }
+                        let acceptor = acceptor.clone();
+                        tokio::spawn(async move {
+                            if let Ok(mut tls) = acceptor.accept(stream).await {
+                                let _ = tls.write_all(b"OK").await;
+                                let _ = tls.flush().await;
+                            }
+                        });
+                    }
+                })
+            };
+
+            let session = NetworkSession::default();
+            let provider =
+                WifiMockProvider { lockdown_addr, service_addr, pairing: pairing.clone(), session: session.clone() };
+            let kept = Mutex::new(Kept::default());
+
+            // Warm session #1 via Wi-Fi info.
+            let _ = crate::info_wifi_on("TEST-WIFI-UDID", &provider, &kept).await.unwrap();
+            assert_eq!(state.start_sessions.load(Ordering::SeqCst), 1);
+
+            // preserve_tls_io = true -> surfaces DeviceError::Io, does NOT retry StartService, keeps lockdown warm.
+            let err_io =
+                start_service_stream_inner(&provider, &kept, "com.apple.webinspector", true).await.unwrap_err();
+            assert!(matches!(err_io, DeviceError::Io(_)), "expected DeviceError::Io, got {err_io:?}");
+            assert_eq!(state.start_sessions.load(Ordering::SeqCst), 1);
+            assert_eq!(state.start_services.lock().unwrap().as_slice(), &["com.apple.webinspector"]);
+            assert!(kept.lock().unwrap().lockdown.is_some());
+
+            // Wait out NetworkSession's pre-TLS defer_retry cooldown? No: session is already marked authenticated
+            // from lockdown TLS, so the follow-up call dials right away without defer_retry blocking it.
+            // preserve_tls_io = false -> keeps standard DeviceError::Idevice mapping and still keeps lockdown warm.
+            let err_plain = start_service_stream_on(&provider, &kept, "com.apple.amfi.lockdown").await.unwrap_err();
+            assert!(matches!(err_plain, DeviceError::Idevice(_)), "expected DeviceError::Idevice, got {err_plain:?}");
+            assert_eq!(state.start_sessions.load(Ordering::SeqCst), 1);
+            assert!(kept.lock().unwrap().lockdown.is_some());
+
+            // Once the service completes TLS normally, the SAME warm session #1 still serves it with 0 reconnects.
+            drop_service_tls.store(false, Ordering::SeqCst);
+            let mut ok_stream = start_service_stream_on(&provider, &kept, "com.apple.amfi.lockdown").await.unwrap();
+            assert_eq!(ok_stream.read_raw(2).await.unwrap(), b"OK");
+            assert_eq!(state.start_sessions.load(Ordering::SeqCst), 1);
+
+            // 3) Stage-2 provider.connect(port): a non-DropAndFail error (e.g. ConnectionRefused on the service port)
+            //    must keep the warm lockdown session, while DropAndFail (DeviceNotFound) must evict it and return
+            //    DeviceError::NotConnected (never DeviceError::Io even with preserve_tls_io=true).
+            #[derive(Debug)]
+            struct FailServiceConnectProvider {
+                inner: WifiMockProvider,
+                drop_and_fail: AtomicBool,
+            }
+            impl IdeviceProvider for FailServiceConnectProvider {
+                fn connect(
+                    &self,
+                    port: u16,
+                ) -> Pin<Box<dyn Future<Output = std::result::Result<Idevice, IdeviceError>> + Send>> {
+                    if port == PORT_LOCKDOWN {
+                        self.inner.connect(port)
+                    } else if self.drop_and_fail.load(Ordering::SeqCst) {
+                        Box::pin(async { Err(IdeviceError::DeviceNotFound) })
+                    } else {
+                        Box::pin(async {
+                            Err(IdeviceError::Socket(std::io::Error::new(
+                                std::io::ErrorKind::ConnectionRefused,
+                                "service port refused",
+                            )))
+                        })
+                    }
+                }
+                fn label(&self) -> &str {
+                    self.inner.label()
+                }
+                fn get_pairing_file(
+                    &self,
+                ) -> Pin<Box<dyn Future<Output = std::result::Result<PairingFile, IdeviceError>> + Send>>
+                {
+                    self.inner.get_pairing_file()
+                }
+                fn requires_network_tls(&self) -> bool {
+                    self.inner.requires_network_tls()
+                }
+            }
+            let fail_provider = FailServiceConnectProvider { inner: provider, drop_and_fail: AtomicBool::new(false) };
+            let err_refused =
+                start_service_stream_inner(&fail_provider, &kept, "com.apple.webinspector", true).await.unwrap_err();
+            assert!(matches!(err_refused, DeviceError::Idevice(_)), "{err_refused:?}");
+            assert!(
+                kept.lock().unwrap().lockdown.is_some(),
+                "non-DropAndFail error on stage-2 provider.connect must keep warm lockdown"
+            );
+            assert_eq!(state.start_sessions.load(Ordering::SeqCst), 1);
+
+            fail_provider.drop_and_fail.store(true, Ordering::SeqCst);
+            let err_gone =
+                start_service_stream_inner(&fail_provider, &kept, "com.apple.webinspector", true).await.unwrap_err();
+            assert!(matches!(err_gone, DeviceError::NotConnected), "{err_gone:?}");
+            assert!(
+                kept.lock().unwrap().lockdown.is_none(),
+                "DropAndFail on stage-2 provider.connect must evict kept lockdown"
+            );
+            assert_eq!(state.start_sessions.load(Ordering::SeqCst), 1);
+
+            lock_task.abort();
+            svc_task.abort();
         }
     }
 }

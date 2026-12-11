@@ -73,6 +73,9 @@ const MAX_JITTER: Duration = Duration::from_millis(700);
 const BASE_WINDOW: Duration = Duration::from_secs(10);
 /// The link's speed is the fastest delivery seen over this long
 const RATE_WINDOW: Duration = Duration::from_secs(5);
+/// Minimum span across which delivery rate is measured once enough reports exist, smoothing single-ACK arrival jitter
+/// and partial-chunk boundaries without delaying startup or new-burst measurement
+const RATE_SPAN: Duration = Duration::from_millis(400);
 /// No report for this long (one got lost, the page is gone or its timers are throttled): stop waiting for them
 const REPORTS_STALE: Duration = Duration::from_secs(3);
 /// Hard cap on unacknowledged message timestamps kept in [`Flow::in_flight`], bounding memory on non-acking clients
@@ -112,20 +115,32 @@ impl Drop for AckGuard {
     }
 }
 
+/// One unconfirmed message tracked by [`Flow`].
+struct InFlight {
+    start: u64,
+    end: u64,
+    at: Instant,
+    /// True once this message (or an earlier one ahead of it in the queue) was observed partially confirmed across
+    /// multiple ACK intervals, meaning its completion time reflects bandwidth serialization / queueing rather than
+    /// pure link round-trip jitter.
+    serialized: bool,
+}
+
 /// What was sent to the page and what it confirmed
 #[derive(Default)]
 struct Flow {
     sent: u64,
-    /// End offset and time of each message not confirmed yet
-    in_flight: VecDeque<(u64, Instant)>,
-    /// Bytes confirmed so far, and when the last report with more of them came
+    /// Messages sent to the page and not yet confirmed in full
+    in_flight: VecDeque<InFlight>,
+    /// Bytes confirmed so far
     acked: u64,
-    last_report: Option<Instant>,
+    /// Recent `(time, cumulative_bytes)` checkpoints over [`RATE_WINDOW`] for multi-report delivery rate estimation
+    ack_points: VecDeque<(Instant, u64)>,
     /// When the last report of any kind came
     heard: Option<Instant>,
-    /// Round trips measured over [`BASE_WINDOW`]
+    /// Un-serialized round trips measured over [`BASE_WINDOW`]
     trips: VecDeque<(Instant, Duration)>,
-    /// Delivery rates (bytes per second between two reports) over [`RATE_WINDOW`]
+    /// Delivery rates (bytes per second) over [`RATE_WINDOW`]
     rates: VecDeque<(Instant, f64)>,
     /// The page reports at all
     reports: bool,
@@ -133,14 +148,20 @@ struct Flow {
 
 impl Flow {
     fn sent(&mut self, len: usize, now: Instant) {
+        let start = self.sent;
         self.sent += len as u64;
         if self.heard.is_some_and(|t| now.saturating_duration_since(t) > REPORTS_STALE) {
             self.in_flight.clear();
         }
+        if self.in_flight.is_empty() && self.heard.is_some_and(|t| now.saturating_duration_since(t) > RATE_SPAN) {
+            // Resuming after an idle period: start a fresh delivery-rate anchor so silence does not dilute the burst.
+            self.ack_points.clear();
+        }
         while self.in_flight.len() >= MAX_IN_FLIGHT {
             self.in_flight.pop_front();
         }
-        self.in_flight.push_back((self.sent, now));
+        let serialized = self.in_flight.front().is_some_and(|f| f.serialized);
+        self.in_flight.push_back(InFlight { start, end: self.sent, at: now, serialized });
     }
 
     fn ack(&mut self, bytes: u64, now: Instant) {
@@ -148,25 +169,47 @@ impl Flow {
         let bytes = bytes.min(self.sent);
         self.reports = true;
         self.heard = Some(now);
-        if bytes > self.acked {
-            if let Some(t) = self.last_report {
-                let dt = now.saturating_duration_since(t).as_secs_f64();
-                if dt > 0.01 {
-                    self.rates.push_back((now, (bytes - self.acked) as f64 / dt));
-                }
-            }
-            self.acked = bytes;
-            self.last_report = Some(now);
+        while self.ack_points.front().is_some_and(|(t, _)| now.saturating_duration_since(*t) > RATE_WINDOW) {
+            self.ack_points.pop_front();
         }
         while self.rates.front().is_some_and(|(t, _)| now.saturating_duration_since(*t) > RATE_WINDOW) {
             self.rates.pop_front();
         }
+        if bytes > self.acked {
+            // Prefer a checkpoint at least `RATE_SPAN` earlier so single-ACK arrival jitter or partial-chunk
+            // boundaries cannot spike the estimated rate; fall back to the earliest checkpoint during startup or a
+            // fresh burst so rate estimates stay responsive before `RATE_SPAN` has elapsed.
+            let anchor = self
+                .ack_points
+                .iter()
+                .rev()
+                .find(|&&(t, _)| now.saturating_duration_since(t) >= RATE_SPAN)
+                .or_else(|| self.ack_points.front());
+            if let Some(&(t, b)) = anchor {
+                let dt = now.saturating_duration_since(t).as_secs_f64();
+                if dt > 0.01 && bytes > b {
+                    self.rates.push_back((now, (bytes - b) as f64 / dt));
+                }
+            }
+            self.acked = bytes;
+            while self.ack_points.len() >= MAX_IN_FLIGHT {
+                self.ack_points.pop_front();
+            }
+            self.ack_points.push_back((now, bytes));
+        }
         let mut last = None;
-        while let Some(&(end, at)) = self.in_flight.front()
-            && end <= bytes
+        while let Some(front) = self.in_flight.front()
+            && front.end <= bytes
         {
-            last = Some(at);
-            self.in_flight.pop_front();
+            let entry = self.in_flight.pop_front().expect("checked front");
+            if !entry.serialized {
+                last = Some(entry.at);
+            }
+        }
+        if self.in_flight.front().is_some_and(|f| f.start < bytes) {
+            for f in &mut self.in_flight {
+                f.serialized = true;
+            }
         }
         if let Some(at) = last {
             self.trips.push_back((now, now.saturating_duration_since(at)));
@@ -192,12 +235,12 @@ impl Flow {
     /// what was sent; with the round trip in the allowance the normal amount on the way (rate × round trip) stays
     /// under it, so the limit doesn't feed on itself. Nothing on the way is never behind: one frame always goes
     fn behind(&self, now: Instant) -> bool {
-        let Some((_, oldest)) = self.in_flight.front() else { return false };
+        let Some(oldest) = self.in_flight.front() else { return false };
         if !self.reports || self.heard.is_some_and(|t| now.saturating_duration_since(t) > REPORTS_STALE) {
             return false;
         }
         let allowed = self.allowance();
-        if now.saturating_duration_since(*oldest) > allowed {
+        if now.saturating_duration_since(oldest.at) > allowed {
             return true;
         }
         let rate = self.rates.iter().map(|(_, r)| *r).fold(0.0, f64::max);
@@ -233,6 +276,9 @@ trait EncoderSession: Send {
     fn size(&self) -> (u32, u32);
     fn index(&self) -> usize;
     fn push(&self, jpeg: Arc<Vec<u8>>);
+    fn push_flush(&self, jpeg: Arc<Vec<u8>>) {
+        self.push(jpeg);
+    }
     fn next(&mut self) -> impl std::future::Future<Output = Option<Result<Packet, String>>> + Send;
     fn error(&self) -> String;
 }
@@ -248,6 +294,10 @@ impl EncoderSession for ffmpeg::Session {
 
     fn push(&self, jpeg: Arc<Vec<u8>>) {
         ffmpeg::Session::push(self, jpeg);
+    }
+
+    fn push_flush(&self, jpeg: Arc<Vec<u8>>) {
+        ffmpeg::Session::push_flush(self, jpeg);
     }
 
     fn next(&mut self) -> impl std::future::Future<Output = Option<Result<Packet, String>>> + Send {
@@ -322,6 +372,9 @@ async fn serve_with<B: EncoderFactory>(
     let mut need_key = false;
     // the page is behind: the newest picture (`last`) waits instead of going to the encoder
     let mut waiting = false;
+    // a catch-up frame was pushed into the encoder; hold newer frames in `waiting` until its encoded output
+    // updates `flow.sent` so `Ev::Frame` cannot shove a second frame into the encoder behind `Flow`'s back
+    let mut awaiting_encoded = false;
     let mut restarted = clock();
     let mut tick = tokio::time::interval(tick_every);
 
@@ -349,9 +402,11 @@ async fn serve_with<B: EncoderFactory>(
                     let Some(s) = start(&enc, size, qp) else { return };
                     session = Some(s);
                     produced = false;
+                    awaiting_encoded = false;
                 }
                 last = Some(j);
-                if flow.behind(clock()) {
+                let now = clock();
+                if awaiting_encoded || flow.behind(now) {
                     waiting = true;
                 } else if let (Some(s), Some(j)) = (&session, &last) {
                     s.push(j.clone());
@@ -368,6 +423,7 @@ async fn serve_with<B: EncoderFactory>(
             }
             Ev::Packet(Some(Ok(Packet::Frame { key, data }))) => {
                 produced = true;
+                awaiting_encoded = false;
                 if need_key && !key {
                     continue;
                 }
@@ -383,6 +439,7 @@ async fn serve_with<B: EncoderFactory>(
             // ffmpeg ended or sent something unreadable
             Ev::Packet(end) => {
                 let Some(s) = session.take() else { continue };
+                awaiting_encoded = false;
                 let why = match end {
                     Some(Err(e)) => e,
                     _ => s.error(),
@@ -407,16 +464,22 @@ async fn serve_with<B: EncoderFactory>(
                 let now = clock();
                 flow.ack(bytes, now);
                 // caught up: the newest picture, encoded against the last one sent
-                if let (Some(s), Some(j)) = (&session, take_waiting_if_ready(&mut waiting, &flow, now, &last)) {
-                    s.push(j);
+                if !awaiting_encoded
+                    && let (Some(s), Some(j)) = (&session, take_waiting_if_ready(&mut waiting, &flow, now, &last))
+                {
+                    s.push_flush(j);
+                    awaiting_encoded = true;
                 }
             }
             Ev::Tick => {
                 let now = clock();
                 // If the browser's final ack was lost on a still screen, `flow.behind` clears after its stale
                 // window; flush the held newest frame here so the picture never freezes on the penultimate frame.
-                if let (Some(s), Some(j)) = (&session, take_waiting_if_ready(&mut waiting, &flow, now, &last)) {
-                    s.push(j);
+                if !awaiting_encoded
+                    && let (Some(s), Some(j)) = (&session, take_waiting_if_ready(&mut waiting, &flow, now, &last))
+                {
+                    s.push_flush(j);
+                    awaiting_encoded = true;
                 }
                 // the queue was full: once it has drained, a new session gives a keyframe now instead of at the next
                 // scheduled one
@@ -427,6 +490,7 @@ async fn serve_with<B: EncoderFactory>(
                     s.push(j.clone());
                     session = Some(s);
                     produced = false;
+                    awaiting_encoded = false;
                     restarted = now;
                 }
             }
@@ -850,7 +914,7 @@ mod tests {
             f.sent(100, t0 + Duration::from_millis(i as u64));
         }
         assert_eq!(f.in_flight.len(), MAX_IN_FLIGHT);
-        assert_eq!(f.in_flight.back().unwrap().0, (MAX_IN_FLIGHT * 3 * 100) as u64);
+        assert_eq!(f.in_flight.back().unwrap().end, (MAX_IN_FLIGHT * 3 * 100) as u64);
         // Once a report arrives and later goes stale past REPORTS_STALE, subsequent sends drop stale entries.
         let t1 = t0 + Duration::from_secs(10);
         f.ack(100, t1);
@@ -1172,5 +1236,482 @@ mod tests {
             .expect("restarted encoder emits an immediate keyframe");
         assert_eq!(kind, 1);
         assert_eq!(enc.sessions.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn flow_serialized_frames_do_not_inflate_jitter_and_span_smooths_rate_spikes() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut f = Flow::default();
+
+        // 1. Small config message completes in one ACK interval: baseline RTT = 50 ms, allowance = 350 ms.
+        f.sent(200, ms(0));
+        f.ack(200, ms(50));
+        assert_eq!(f.allowance(), Duration::from_millis(50) + SLACK);
+
+        // 2. Large 22 KB frames over a steady 20 KB/s link take 1100 ms each and are observed partially confirmed
+        //    across multiple 100 ms ACK intervals; their serialization times must not inflate `allowance()` into
+        //    `MAX_JITTER`. A frame queued behind a partially-confirmed frame also inherits `serialized = true`.
+        let mut now_ms = 100u64;
+        let mut acked = 200u64;
+        for _ in 0..4 {
+            f.sent(22_000, ms(now_ms));
+            for _ in 0..11 {
+                now_ms += 100;
+                acked += 2_000;
+                f.ack(acked, ms(now_ms));
+            }
+        }
+        // Queue a second frame both AFTER and BEFORE a partial ACK: both must be marked `serialized` so neither's
+        // queueing delay pollutes `trips` when a later ACK completes multiple frames at once.
+        f.sent(22_000, ms(now_ms));
+        now_ms += 100;
+        acked += 2_000;
+        f.ack(acked, ms(now_ms));
+        f.sent(4_000, ms(now_ms + 50));
+        now_ms += 1_200;
+        acked += 24_000;
+        f.ack(acked, ms(now_ms));
+
+        f.sent(22_000, ms(now_ms));
+        f.sent(4_000, ms(now_ms + 10));
+        now_ms += 100;
+        acked += 2_000;
+        f.ack(acked, ms(now_ms));
+        now_ms += 1_200;
+        acked += 24_000;
+        f.ack(acked, ms(now_ms));
+        assert_eq!(
+            f.allowance(),
+            Duration::from_millis(50) + SLACK,
+            "bandwidth-serialized frames must not inflate RTT jitter allowance"
+        );
+
+        // 3. Steady 20 KB/s ACKs with one jittery chunk-boundary report (4096 B over 133 ms = 30.8 KB/s): measuring
+        //    rate across `RATE_SPAN` prevents a single-ACK spike from letting `behind()` false-negative on 10 KB.
+        now_ms += 100;
+        f.sent(16_096, ms(now_ms));
+        for _ in 0..6 {
+            now_ms += 100;
+            acked += 2_000;
+            f.ack(acked, ms(now_ms));
+        }
+        now_ms += 133;
+        acked += 4_096;
+        f.ack(acked, ms(now_ms));
+        assert_eq!(acked, f.sent);
+        let max_rate = f.rates.iter().map(|(_, r)| *r).fold(0.0, f64::max);
+        assert!(
+            max_rate < 25_000.0,
+            "single jittery ACK must not spike estimated rate above ~24 KB/s (got {max_rate:.0} B/s)"
+        );
+        now_ms += 10;
+        f.sent(10_000, ms(now_ms));
+        assert!(f.behind(ms(now_ms)), "10 KB in flight must trigger pacing on a 20 KB/s link");
+
+        // 4. Drain and sit idle past `RATE_SPAN` (but well inside `RATE_WINDOW`): `Flow::sent` clears `ack_points`
+        //    when resuming from empty `in_flight` so the idle silence does not dilute the next 100 KB/s burst.
+        now_ms += 500;
+        acked = f.sent;
+        f.ack(acked, ms(now_ms));
+        now_ms += RATE_SPAN.as_millis() as u64 + 1_000;
+        f.sent(40_000, ms(now_ms));
+        f.ack(acked + 10_000, ms(now_ms + 100));
+        f.ack(acked + 20_000, ms(now_ms + 200));
+        let resumed_rate = f.rates.iter().map(|(_, r)| *r).fold(0.0, f64::max);
+        assert!(
+            resumed_rate > 90_000.0,
+            "resuming after idle > RATE_SPAN must not dilute rate with silence (got {resumed_rate:.0} B/s)"
+        );
+        // While `in_flight` is non-empty, a gap > RATE_SPAN before sending another frame must NOT clear `ack_points`.
+        let points_before = f.ack_points.len();
+        f.sent(2_000, ms(now_ms + 200 + RATE_SPAN.as_millis() as u64 + 100));
+        assert_eq!(f.ack_points.len(), points_before, "non-empty in_flight must preserve ack_points");
+
+        // 5. Genuine un-serialized Wi-Fi RTT jitter still expands `allowance()`, including when two frames are in
+        //    flight and the first is confirmed exactly at `next.start == bytes` (must NOT mark the second serialized).
+        let mut wifi = Flow::default();
+        let mut wacked = 0u64;
+        for i in 0..8u64 {
+            let wt = i * 500;
+            wifi.sent(5_000, ms(wt));
+            wacked += 5_000;
+            wifi.ack(wacked, ms(wt + 20));
+        }
+        let wt = 8 * 500;
+        wifi.sent(5_000, ms(wt));
+        wifi.sent(5_000, ms(wt + 10));
+        wacked += 5_000;
+        wifi.ack(wacked, ms(wt + 20)); // lands exactly on second frame's `start`
+        wacked += 5_000;
+        wifi.ack(wacked, ms(wt + 410)); // 400 ms RTT on second frame
+        assert_eq!(wifi.allowance(), Duration::from_millis(400) + SLACK);
+    }
+
+    struct GatedSession {
+        size: (u32, u32),
+        rx: mpsc::UnboundedReceiver<Result<Packet, String>>,
+        pushed: Arc<std::sync::Mutex<Vec<(u8, bool)>>>,
+        push_notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl EncoderSession for GatedSession {
+        fn size(&self) -> (u32, u32) {
+            self.size
+        }
+
+        fn index(&self) -> usize {
+            0
+        }
+
+        fn push(&self, jpeg: Arc<Vec<u8>>) {
+            let tag = *jpeg.last().unwrap_or(&0);
+            self.pushed.lock().unwrap().push((tag, false));
+            self.push_notify.notify_one();
+        }
+
+        fn push_flush(&self, jpeg: Arc<Vec<u8>>) {
+            let tag = *jpeg.last().unwrap_or(&0);
+            self.pushed.lock().unwrap().push((tag, true));
+            self.push_notify.notify_one();
+        }
+
+        async fn next(&mut self) -> Option<Result<Packet, String>> {
+            self.rx.recv().await
+        }
+
+        fn error(&self) -> String {
+            "gated encoder ended".into()
+        }
+    }
+
+    struct GatedSessionControl {
+        size: (u32, u32),
+        tx: mpsc::UnboundedSender<Result<Packet, String>>,
+        pushed: Arc<std::sync::Mutex<Vec<(u8, bool)>>>,
+        push_notify: Arc<tokio::sync::Notify>,
+    }
+
+    #[derive(Clone, Default)]
+    struct GatedEncoders {
+        sessions: Arc<std::sync::Mutex<Vec<GatedSessionControl>>>,
+        started_notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl EncoderFactory for GatedEncoders {
+        type Session = GatedSession;
+
+        fn start(&self, width: u32, height: u32, _qp: u8) -> Result<Self::Session, String> {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let pushed = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let push_notify = Arc::new(tokio::sync::Notify::new());
+            self.sessions.lock().unwrap().push(GatedSessionControl {
+                size: (width, height),
+                tx,
+                pushed: pushed.clone(),
+                push_notify: push_notify.clone(),
+            });
+            self.started_notify.notify_one();
+            Ok(GatedSession { size: (width, height), rx, pushed, push_notify })
+        }
+
+        fn label(&self) -> Option<&str> {
+            Some("Gated")
+        }
+
+        async fn give_up(&self, _index: usize) -> bool {
+            false
+        }
+    }
+
+    async fn wait_for_pushes(
+        pushed: &Arc<std::sync::Mutex<Vec<(u8, bool)>>>,
+        notify: &Arc<tokio::sync::Notify>,
+        want: usize,
+    ) -> Vec<(u8, bool)> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = notify.notified();
+                {
+                    let log = pushed.lock().unwrap();
+                    if log.len() >= want {
+                        return log.clone();
+                    }
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("timed out waiting for encoder push")
+    }
+
+    #[tokio::test]
+    async fn serve_catchup_flushes_immediately_and_holds_new_frames_until_encoded() {
+        let clock = Arc::new(std::sync::Mutex::new(Instant::now()));
+        let tick_clock = clock.clone();
+        let (mut phone, src) = tokio::io::duplex(64 * 1024);
+        let (client, mut browser) = tokio::io::duplex(64 * 1024);
+        let hub = hub::MjpegHub::default();
+        let sub = hub.subscribe("A", || async { Ok(src) }).await.unwrap();
+        let acks = Arc::new(Acks::default());
+        let enc = GatedEncoders::default();
+        let _server = AbortOnDrop(tokio::spawn(serve_with(
+            enc.clone(),
+            28,
+            acks.clone(),
+            sub,
+            client,
+            Duration::from_millis(10),
+            move || *tick_clock.lock().unwrap(),
+        )));
+
+        // 1. First frame goes through normal `push` (`flushed == false`).
+        phone.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        phone.write_all(&mjpeg::part(&fake_jpeg(64, 128, 1))).await.unwrap();
+        let (tx0, pushed0, notify0) = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = enc.started_notify.notified();
+                if let Some(s) = enc.sessions.lock().unwrap().first() {
+                    return (s.tx.clone(), s.pushed.clone(), s.push_notify.clone());
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("first session started");
+        assert_eq!(wait_for_pushes(&pushed0, &notify0, 1).await, vec![(1, false)]);
+
+        tx0.send(Ok(Packet::Config(vec![1, 0x64, 0, 0x28, 0xFF]))).unwrap();
+        tx0.send(Ok(Packet::Frame { key: true, data: vec![1] })).unwrap();
+        let (kind, cfg_body, n0) = read_video_msg(&mut browser).await;
+        assert_eq!(kind, 0);
+        let stream_id =
+            serde_json::from_slice::<serde_json::Value>(&cfg_body).unwrap()["stream"].as_str().unwrap().to_owned();
+        let (kind, body, n1) = read_video_msg(&mut browser).await;
+        assert_eq!((kind, body.as_slice()), (1, &[1][..]));
+
+        *clock.lock().unwrap() += Duration::from_millis(50);
+        let mut total = (n0 + n1) as u64;
+        assert!(acks.report(&stream_id, total));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // 2. Frame 2 goes through normal `push`; leave it un-acked past `allowance()` so the stream falls behind.
+        *clock.lock().unwrap() += Duration::from_millis(50);
+        phone.write_all(&mjpeg::part(&fake_jpeg(64, 128, 2))).await.unwrap();
+        assert_eq!(wait_for_pushes(&pushed0, &notify0, 2).await, vec![(1, false), (2, false)]);
+        tx0.send(Ok(Packet::Frame { key: false, data: vec![2] })).unwrap();
+        let (kind, body, n2) = read_video_msg(&mut browser).await;
+        assert_eq!((kind, body.as_slice()), (2, &[2][..]));
+        total += n2 as u64;
+
+        // 3. Frame 3 arrives while behind -> held in `waiting`, not pushed yet.
+        *clock.lock().unwrap() += Duration::from_millis(500);
+        phone.write_all(&mjpeg::part(&fake_jpeg(64, 128, 3))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(*pushed0.lock().unwrap(), vec![(1, false), (2, false)]);
+
+        // 4. Ack catches up -> `Ev::Acked` pushes Frame 3 via `push_flush` (`flushed == true`).
+        *clock.lock().unwrap() += Duration::from_millis(20);
+        assert!(acks.report(&stream_id, total));
+        assert_eq!(wait_for_pushes(&pushed0, &notify0, 3).await, vec![(1, false), (2, false), (3, true)]);
+
+        // 5. Before Frame 3's encoded packet arrives (`awaiting_encoded == true`), Frame 4 must stay in `waiting`
+        //    instead of being double-pushed into the encoder while `flow.in_flight` is still empty — even if another
+        //    ACK (`Ev::Acked`) or timer tick (`Ev::Tick`) arrives during the awaiting window.
+        phone.write_all(&mjpeg::part(&fake_jpeg(64, 128, 4))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            *pushed0.lock().unwrap(),
+            vec![(1, false), (2, false), (3, true)],
+            "new frame must wait while catch-up frame is still awaiting encoded output"
+        );
+        *clock.lock().unwrap() += Duration::from_millis(20);
+        assert!(acks.report(&stream_id, total));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            *pushed0.lock().unwrap(),
+            vec![(1, false), (2, false), (3, true)],
+            "Ev::Acked must not double-push a waiting frame while awaiting_encoded is still true"
+        );
+
+        // 6. Release Frame 3 -> `awaiting_encoded` clears; once acked, Frame 4 flushes via `push_flush`.
+        tx0.send(Ok(Packet::Frame { key: false, data: vec![3; 64] })).unwrap();
+        let (kind, body, n3) = read_video_msg(&mut browser).await;
+        assert_eq!((kind, body.as_slice()), (2, &[3; 64][..]));
+        total += n3 as u64;
+        *clock.lock().unwrap() += Duration::from_millis(20);
+        assert!(acks.report(&stream_id, total));
+        assert_eq!(wait_for_pushes(&pushed0, &notify0, 4).await, vec![(1, false), (2, false), (3, true), (4, true)]);
+
+        // 7. While Frame 4 is still awaiting encoded output (`awaiting_encoded == true`), a rotation starts a fresh
+        //    session and resets `awaiting_encoded` so Frame 5 is pushed immediately instead of wedging.
+        phone.write_all(&mjpeg::part(&fake_jpeg(128, 64, 5))).await.unwrap();
+        let (tx1, size1, pushed1, notify1) = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = enc.started_notify.notified();
+                {
+                    let sessions = enc.sessions.lock().unwrap();
+                    if sessions.len() >= 2 {
+                        let s = &sessions[1];
+                        return (s.tx.clone(), s.size, s.pushed.clone(), s.push_notify.clone());
+                    }
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("rotated session started");
+        assert_eq!(size1, (128, 64));
+        assert_eq!(wait_for_pushes(&pushed1, &notify1, 1).await, vec![(5, false)]);
+        tx1.send(Ok(Packet::Config(vec![1, 0x64, 0, 0x28, 0xFF]))).unwrap();
+        tx1.send(Ok(Packet::Frame { key: true, data: vec![5] })).unwrap();
+        let (kind, _, _) = tokio::time::timeout(Duration::from_secs(2), read_video_msg(&mut browser))
+            .await
+            .expect("rotated config delivered");
+        assert_eq!(kind, 0);
+        let (kind, body, _) = tokio::time::timeout(Duration::from_secs(2), read_video_msg(&mut browser))
+            .await
+            .expect("rotated keyframe delivered");
+        assert_eq!((kind, body.as_slice()), (1, &[5][..]));
+
+        // 8. `Ev::Tick` stale-ack recovery also flushes via `push_flush` and sets `awaiting_encoded = true`,
+        //    preventing both `Ev::Frame` and subsequent ticks from double-pushing before Frame 6 is encoded.
+        *clock.lock().unwrap() += Duration::from_millis(500);
+        phone.write_all(&mjpeg::part(&fake_jpeg(128, 64, 6))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(*pushed1.lock().unwrap(), vec![(5, false)]);
+        *clock.lock().unwrap() += REPORTS_STALE + Duration::from_millis(100);
+        assert_eq!(wait_for_pushes(&pushed1, &notify1, 2).await, vec![(5, false), (6, true)]);
+        phone.write_all(&mjpeg::part(&fake_jpeg(128, 64, 7))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            *pushed1.lock().unwrap(),
+            vec![(5, false), (6, true)],
+            "Ev::Tick catch-up must hold newer frames until encoded output arrives"
+        );
+
+        // 9. Encoder termination while `awaiting_encoded == true` resets the flag on restart so subsequent frames
+        //    are pushed immediately instead of staying stuck in `waiting`.
+        tx1.send(Err("encoder hiccup".into())).unwrap();
+        let (pushed2, notify2) = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = enc.started_notify.notified();
+                {
+                    let sessions = enc.sessions.lock().unwrap();
+                    if sessions.len() >= 3 {
+                        let s = &sessions[2];
+                        return (s.pushed.clone(), s.push_notify.clone());
+                    }
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("restarted session started");
+        assert_eq!(wait_for_pushes(&pushed2, &notify2, 1).await, vec![(7, false)]);
+        phone.write_all(&mjpeg::part(&fake_jpeg(128, 64, 8))).await.unwrap();
+        assert_eq!(wait_for_pushes(&pushed2, &notify2, 2).await, vec![(7, false), (8, false)]);
+    }
+
+    #[tokio::test]
+    async fn serve_tick_full_queue_restart_resets_awaiting_encoded() {
+        let clock = Arc::new(std::sync::Mutex::new(Instant::now()));
+        let tick_clock = clock.clone();
+        let (mut phone, src) = tokio::io::duplex(64 * 1024);
+        // Tiny browser pipe so pausing reads stalls `send_video` and fills `out_tx` (capacity QUEUE).
+        let (client, mut browser) = tokio::io::duplex(8);
+        let hub = hub::MjpegHub::default();
+        let sub = hub.subscribe("A", || async { Ok(src) }).await.unwrap();
+        let acks = Arc::new(Acks::default());
+        let enc = GatedEncoders::default();
+        let _server = AbortOnDrop(tokio::spawn(serve_with(
+            enc.clone(),
+            28,
+            acks.clone(),
+            sub,
+            client,
+            Duration::from_millis(5),
+            move || *tick_clock.lock().unwrap(),
+        )));
+
+        // 1. Deliver initial config + keyframe and ACK them so `Flow` starts pacing (`allowance = 350 ms`).
+        phone.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        phone.write_all(&mjpeg::part(&fake_jpeg(64, 128, 1))).await.unwrap();
+        let (tx0, pushed0, notify0) = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = enc.started_notify.notified();
+                if let Some(s) = enc.sessions.lock().unwrap().first() {
+                    return (s.tx.clone(), s.pushed.clone(), s.push_notify.clone());
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("first session started");
+        assert_eq!(wait_for_pushes(&pushed0, &notify0, 1).await, vec![(1, false)]);
+        tx0.send(Ok(Packet::Config(vec![1, 0x64, 0, 0x28, 0xFF]))).unwrap();
+        tx0.send(Ok(Packet::Frame { key: true, data: vec![1] })).unwrap();
+        let (kind, cfg_body, n0) = read_video_msg(&mut browser).await;
+        assert_eq!(kind, 0);
+        let stream_id =
+            serde_json::from_slice::<serde_json::Value>(&cfg_body).unwrap()["stream"].as_str().unwrap().to_owned();
+        let (kind, body, n1) = read_video_msg(&mut browser).await;
+        assert_eq!((kind, body.as_slice()), (1, &[1][..]));
+        *clock.lock().unwrap() += Duration::from_millis(50);
+        let mut total = (n0 + n1) as u64;
+        assert!(acks.report(&stream_id, total));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // 2. Pause browser reads and emit > QUEUE + 1 delta frames to overflow `out_tx` and set `need_key = true`.
+        for i in 0..(QUEUE + 4) {
+            tx0.send(Ok(Packet::Frame { key: false, data: vec![i as u8; 64] })).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 3. Drain all buffered messages from `browser` so `out_tx.capacity() == QUEUE`, while elapsed time since
+        //    start stays under `RESTART_EVERY` (1 s) so the keyframe restart has not fired yet.
+        while let Ok((kind, _, n)) = tokio::time::timeout(Duration::from_millis(40), read_video_msg(&mut browser)).await
+        {
+            assert_eq!(kind, 2);
+            total += n as u64;
+        }
+        assert_eq!(enc.sessions.lock().unwrap().len(), 1);
+
+        // 4. Advance past `allowance` (but still < `RESTART_EVERY`), hold Frame 2 in `waiting`, then ACK all drained
+        //    bytes so `Ev::Acked` pushes Frame 2 via `push_flush` and sets `awaiting_encoded = true` (do not emit
+        //    Frame 2's packet on `tx0`).
+        *clock.lock().unwrap() += Duration::from_millis(500);
+        phone.write_all(&mjpeg::part(&fake_jpeg(64, 128, 2))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(*pushed0.lock().unwrap(), vec![(1, false)]);
+        assert!(acks.report(&stream_id, total));
+        assert_eq!(wait_for_pushes(&pushed0, &notify0, 2).await, vec![(1, false), (2, true)]);
+
+        // 5. Advance past `RESTART_EVERY`: `Ev::Tick` restarts the encoder for a keyframe, pushes `last` (Frame 2),
+        //    and MUST clear `awaiting_encoded = false` so Frame 3 is pushed right away before session 1 emits packets.
+        *clock.lock().unwrap() += RESTART_EVERY;
+        let (pushed1, notify1) = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = enc.started_notify.notified();
+                {
+                    let sessions = enc.sessions.lock().unwrap();
+                    if sessions.len() >= 2 {
+                        let s = &sessions[1];
+                        return (s.pushed.clone(), s.push_notify.clone());
+                    }
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("Ev::Tick restarted session for keyframe");
+        assert_eq!(wait_for_pushes(&pushed1, &notify1, 1).await, vec![(2, false)]);
+
+        phone.write_all(&mjpeg::part(&fake_jpeg(64, 128, 3))).await.unwrap();
+        assert_eq!(
+            wait_for_pushes(&pushed1, &notify1, 2).await,
+            vec![(2, false), (3, false)],
+            "full-queue restart must clear awaiting_encoded so subsequent frames are not held back"
+        );
     }
 }

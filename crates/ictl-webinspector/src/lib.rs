@@ -149,6 +149,14 @@ impl WebInspector {
         Ok(w)
     }
 
+    /// Wraps an already-started `com.apple.webinspector` stream (e.g. from
+    /// [`idevice::lockdown::LockdownClient::start_service_stream`]) and announces this client.
+    pub async fn open_stream(idevice: Idevice) -> Result<Self> {
+        let mut w = Self::from_stream(idevice).await?;
+        w.send("_rpc_reportIdentifier:", Dictionary::new()).await?;
+        Ok(w)
+    }
+
     /// Every inspectable page of every application. Waits up to `wait` for the applications to answer; pages of
     /// applications that don't answer in time are left out
     pub async fn pages(&mut self, wait: Duration) -> Result<(Vec<App>, Vec<Page>)> {
@@ -937,5 +945,25 @@ mod tests {
         assert!(w.open_sessions.is_empty());
         assert!(w.data.is_empty());
         assert!(!w.is_broken());
+    }
+
+    #[tokio::test]
+    async fn open_stream_wraps_started_idevice_and_sends_report_identifier() {
+        let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+        let idevice = Idevice::new(Box::new(ours), "test");
+        let (opened, msg) = tokio::join!(
+            WebInspector::open_stream(idevice),
+            tokio::time::timeout(Duration::from_secs(2), read_framed_msg(&mut theirs)),
+        );
+        let w = opened.expect("open_stream must succeed on a live Idevice stream");
+        let msg = msg.expect("open_stream must send _rpc_reportIdentifier: promptly");
+        assert!(!w.is_broken());
+        assert_eq!(msg.get("__selector").and_then(Value::as_string), Some("_rpc_reportIdentifier:"));
+        let conn_id = msg
+            .get("__argument")
+            .and_then(Value::as_dictionary)
+            .and_then(|d| d.get("WIRConnectionIdentifierKey"))
+            .and_then(Value::as_string);
+        assert_eq!(conn_id, Some(w.connection.as_str()));
     }
 }

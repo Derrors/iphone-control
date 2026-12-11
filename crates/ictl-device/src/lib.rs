@@ -315,7 +315,8 @@ fn ioreg_has_ios_device(out: &str) -> bool {
 struct Transport {
     mux: UsbmuxdProvider,
     pairing: Option<idevice::pairing_file::PairingFile>,
-    /// Lockdown connections kept for the queries made before every touch ([`kept`]); shared by clones
+    /// Warm lockdown session (reused by read-only queries and [`LockdownClient::start_service_stream`]) and
+    /// SpringBoardServices connection ([`kept`]); shared by clones
     kept: Arc<std::sync::Mutex<kept::Kept>>,
 }
 
@@ -360,7 +361,7 @@ impl IdeviceProvider for Transport {
     }
 }
 
-/// 一台设备的句柄。只持有 usbmuxd provider，每次调用按需新建连接；隧道见 [`Device::open_tunnel`]。
+/// 一台设备的句柄。持有 usbmuxd provider 与可复用的热 lockdown / SpringBoard 连接（空闲回收见 [`Device::close_idle_queries`]），其余服务按需建连；隧道见 [`Device::open_tunnel`]。
 #[derive(Debug, Clone)]
 pub struct Device {
     pub udid: String,
@@ -481,6 +482,7 @@ impl Device {
     pub fn disconnect_wifi(&self) {
         if self.link == Link::Wifi {
             self.provider.mux.network_session.disconnect();
+            self.clear_kept();
         }
     }
 
@@ -550,8 +552,10 @@ impl Device {
             tokio::fs::read(dir.join("BuildManifest.plist")).await?,
         );
         limit(ictl_l10n::text!("挂载开发者镜像", "mount the developer disk image"), Duration::from_secs(180), async {
-            // the chip id from a lockdown session closed before the mounter connects: idevice's ImageMounter note
-            // wants any lockdown session opened after the mounter (mount_personalized opens its own)
+            // Drop any idle kept lockdown session first, and close the ECID session before the mounter connects:
+            // idevice's ImageMounter note wants no active lockdown session held across opening the mounter
+            // (mount_personalized opens its own after).
+            self.clear_kept_lockdown();
             let ecid = {
                 let mut lockdown = LockdownClient::connect(&*self.provider).await?;
                 // asked without a session, lockdown may answer GetProhibited
@@ -570,27 +574,30 @@ impl Device {
         .await
     }
 
-    /// 名称、型号、iOS 版本（不需要配对）
+    /// 名称、型号、iOS 版本（USB 不需要配对；Wi-Fi 需配对并复用热 lockdown 会话）
     pub async fn info(&self) -> Result<DeviceInfo> {
         limit(ictl_l10n::text!("读设备信息", "read device info"), QUERY, self.info_inner()).await
     }
 
-    async fn paired_lockdown(&self) -> Result<LockdownClient> {
-        let pairing = self.provider.get_pairing_file().await?;
-        let mut lockdown = LockdownClient::connect(&*self.provider).await?;
-        lockdown.start_session(&pairing).await?;
-        Ok(lockdown)
-    }
-
     pub async fn wifi_connections(&self) -> Result<bool> {
-        limit("EnableWifiConnections", QUERY, async { read_wifi_connections(&mut self.paired_lockdown().await?).await })
-            .await
+        self.query_kept_lockdown(
+            async |client| read_wifi_connections(client).await.ok(),
+            || {
+                limit("EnableWifiConnections", QUERY, async {
+                    let mut kept = self.open_paired_lockdown().await?;
+                    let enabled = read_wifi_connections(&mut kept.client).await?;
+                    Ok((kept, enabled))
+                })
+            },
+        )
+        .await
     }
 
     pub async fn set_wifi_connections(&self, enabled: bool) -> Result<()> {
         self.usb_provider()?;
         limit("EnableWifiConnections", QUERY, async {
-            let mut lockdown = self.paired_lockdown().await?;
+            // Mutating RPC: always run once on a fresh lockdown session rather than retrying on kept.
+            let mut lockdown = self.open_paired_lockdown().await?.client;
             lockdown.set_value("EnableWifiConnections", enabled.into(), Some(WIRELESS_LOCKDOWN)).await?;
             if read_wifi_connections(&mut lockdown).await? != enabled {
                 return Err(DeviceError::Idevice("EnableWifiConnections readback did not match".into()));
@@ -601,68 +608,29 @@ impl Device {
     }
 
     async fn info_inner(&self) -> Result<DeviceInfo> {
-        let mut lockdown = match self.link {
-            Link::Wifi => self.paired_lockdown().await?,
-            Link::Usb => LockdownClient::connect(&*self.provider).await?,
-        };
-        // Read the entire root lockdown dictionary in one RPC instead of three sequential keyed queries.
-        let mut info = DeviceInfo { udid: self.udid.clone(), ..Default::default() };
-        match lockdown.get_value(None, None).await {
-            Ok(plist::Value::Dictionary(dict)) => {
-                info = device_info_from_dict(&self.udid, &dict);
-                if !info.name.is_empty() && !info.product_type.is_empty() && !info.product_version.is_empty() {
-                    return Ok(info);
-                }
-                tracing::debug!("lockdown root get_value omitted some identity keys, querying missing fields");
+        match self.link {
+            Link::Usb => {
+                // Must work on unpaired USB devices without StartSession; never store in Kept::lockdown.
+                let mut lockdown = LockdownClient::connect(&*self.provider).await?;
+                let (info, _healthy) = read_device_info(&self.udid, &mut lockdown).await?;
+                Ok(info)
             }
-            Ok(other) => {
-                tracing::debug!(
-                    "lockdown root get_value returned non-dictionary ({other:?}), falling back to keyed queries"
-                );
-            }
-            Err(e) if matches!(e, IdeviceError::Socket(_) | IdeviceError::DeviceIdentityVerification) => {
-                return Err(e.into());
-            }
-            Err(e) => {
-                tracing::debug!("lockdown root get_value failed ({e}), falling back to keyed queries");
-            }
+            Link::Wifi => info_wifi_on(&self.udid, &*self.provider, &self.provider.kept).await,
         }
-        let mut get = async |key: &str| -> String {
-            match lockdown.get_value(Some(key), None).await {
-                Ok(v) => v.as_string().map(str::to_owned).unwrap_or_default(),
-                Err(e) => {
-                    tracing::warn!(
-                        "{}",
-                        ictl_l10n::log_trf!("读设备信息 {key} 失败：{e}", "Reading device info {key} failed: {e}")
-                    );
-                    String::new()
-                }
-            }
-        };
-        if info.name.is_empty() {
-            info.name = get("DeviceName").await;
-        }
-        if info.product_type.is_empty() {
-            info.product_type = get("ProductType").await;
-        }
-        if info.product_version.is_empty() {
-            info.product_version = get("ProductVersion").await;
-        }
-        Ok(info)
     }
 
     /// 手机上装着的全部描述文件（.mobileprovision 原始内容，经 misagent 读）。装 App 时随包带的描述文件会留在这里，
     /// 用它判断「这台手机上的 WDA 还能用多久」：同一个 Apple ID 给几台手机先后签过，每台装的是各自那一次签的
     pub async fn installed_profiles(&self) -> Result<Vec<Vec<u8>>> {
         limit(ictl_l10n::text!("读描述文件", "read provisioning profiles"), QUERY, async {
-            Ok(MisagentClient::connect(&*self.provider).await?.copy_all().await?)
+            Ok(self.connect_service::<MisagentClient>().await?.copy_all().await?)
         })
         .await
     }
 
     pub async fn developer_mode_enabled(&self) -> Result<bool> {
         limit(ictl_l10n::text!("查开发者模式", "check Developer Mode"), QUERY, async {
-            Ok(AmfiClient::connect(&*self.provider).await?.get_developer_mode_status().await?)
+            Ok(self.connect_service::<AmfiClient>().await?.get_developer_mode_status().await?)
         })
         .await
     }
@@ -671,29 +639,28 @@ impl Device {
     pub async fn reveal_developer_mode(&self) -> Result<()> {
         self.usb_provider()?;
         limit(ictl_l10n::text!("显示开发者模式开关", "reveal the Developer Mode switch"), QUERY, async {
-            Ok(AmfiClient::connect(&*self.provider).await?.reveal_developer_mode_option_in_ui().await?)
+            Ok(self.connect_service::<AmfiClient>().await?.reveal_developer_mode_option_in_ui().await?)
         })
         .await
     }
 
     /// 建立 CoreDeviceProxy 用户态隧道并完成 RSD 握手。锁屏时报 [`DeviceError::PasswordProtected`]。
     pub async fn open_tunnel(&self) -> Result<Tunnel> {
-        self.finish_tunnel(CoreDeviceProxy::connect(&*self.provider)).await
+        self.finish_tunnel(self.connect_service::<CoreDeviceProxy>()).await
     }
 
     /// Compare the default CDTunnel MTU against the production Wi-Fi cap on a test device.
     #[cfg(feature = "debug-cmds")]
     pub async fn open_tunnel_for_mtu_probe(&self, use_device_mtu: bool) -> Result<Tunnel> {
         if use_device_mtu {
-            return self.finish_tunnel(CoreDeviceProxy::connect_with_device_mtu(&*self.provider)).await;
+            return self
+                .finish_tunnel(async { Ok(CoreDeviceProxy::connect_with_device_mtu(&*self.provider).await?) })
+                .await;
         }
         self.open_tunnel().await
     }
 
-    async fn finish_tunnel(
-        &self,
-        connection: impl Future<Output = std::result::Result<CoreDeviceProxy, IdeviceError>>,
-    ) -> Result<Tunnel> {
+    async fn finish_tunnel(&self, connection: impl Future<Output = Result<CoreDeviceProxy>>) -> Result<Tunnel> {
         limit(ictl_l10n::text!("建隧道", "open the tunnel"), Duration::from_secs(30), async {
             let proxy = connection.await?;
             let rsd_port = proxy.tunnel_info().server_rsd_port;
@@ -724,7 +691,7 @@ impl Device {
     /// 刷误报 WARN 并在中途 `Error` 时静默返回截断列表。
     pub async fn list_apps(&self, include_system: bool) -> Result<Vec<AppInfo>> {
         limit(ictl_l10n::text!("列出 App", "list apps"), Duration::from_secs(30), async {
-            let mut proxy = InstallationProxyClient::connect(&*self.provider).await?;
+            let mut proxy = self.connect_service::<InstallationProxyClient>().await?;
             let mut cmd = plist::Dictionary::new();
             cmd.insert("Command".into(), plist::Value::String("Browse".into()));
             cmd.insert("ClientOptions".into(), browse_apps_options(include_system));
@@ -771,19 +738,30 @@ impl Device {
     /// Removes an app by bundle ID (installation_proxy)
     pub async fn uninstall(&self, bundle_id: &str) -> Result<()> {
         limit(ictl_l10n::text!("卸载", "uninstall"), Duration::from_secs(120), async {
-            let mut proxy = InstallationProxyClient::connect(&*self.provider).await?;
+            let mut proxy = self.connect_service::<InstallationProxyClient>().await?;
             proxy.uninstall(bundle_id, None).await?;
             Ok(())
         })
         .await
     }
 
+    /// Triggers `com.apple.crashreportmover` on the kept lockdown session so recent crash logs are
+    /// moved into the AFC-accessible directory before listing.
+    async fn flush_crash_reports(&self) -> Result<()> {
+        let mut idevice = self.start_service_stream("com.apple.crashreportmover").await?;
+        let _ = idevice.read_raw(4).await?;
+        if let Some(mut socket) = idevice.get_socket() {
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut socket).await;
+        }
+        Ok(())
+    }
+
     /// Names of the crash reports in the top directory, after asking the phone to move new ones there
     pub async fn crash_reports(&self) -> Result<Vec<String>> {
         limit(ictl_l10n::text!("列出崩溃报告", "list crash reports"), Duration::from_secs(30), async {
             // without the flush, reports from the last minutes may not be visible yet; it is only a hint
-            let _ = idevice::crashreportcopymobile::flush_reports(&*self.provider).await;
-            let mut c = CrashReportCopyMobileClient::connect(&*self.provider).await?;
+            let _ = self.flush_crash_reports().await;
+            let mut c = self.connect_service::<CrashReportCopyMobileClient>().await?;
             Ok(c.ls(None).await?)
         })
         .await
@@ -792,7 +770,7 @@ impl Device {
     /// One crash report's content
     pub async fn crash_report(&self, name: &str) -> Result<Vec<u8>> {
         limit(ictl_l10n::text!("读取崩溃报告", "read crash report"), Duration::from_secs(30), async {
-            let mut c = CrashReportCopyMobileClient::connect(&*self.provider).await?;
+            let mut c = self.connect_service::<CrashReportCopyMobileClient>().await?;
             Ok(c.pull(name).await?)
         })
         .await
@@ -801,7 +779,8 @@ impl Device {
     /// Opens the Web Inspector service (inspectable pages and WebViews)
     pub async fn web_inspector(&self) -> Result<ictl_webinspector::WebInspector> {
         limit(ictl_l10n::text!("打开 Web Inspector", "open the Web Inspector"), QUERY, async {
-            ictl_webinspector::WebInspector::open(&*self.provider).await.map_err(|e| match e {
+            let stream = self.start_service_stream(ictl_webinspector::WebInspector::service_name().as_ref()).await?;
+            ictl_webinspector::WebInspector::open_stream(stream).await.map_err(|e| match e {
                 ictl_webinspector::Error::Device(e) => e.into(),
                 // kept as I/O so the caller can tell the phone closed the connection (Web Inspector off)
                 ictl_webinspector::Error::Io(e) => DeviceError::Io(e),
@@ -817,7 +796,7 @@ impl Device {
     /// as if they just happened.
     pub async fn log_stream(&self) -> Result<LogStream> {
         let inner = limit(ictl_l10n::text!("打开日志流", "open the log stream"), QUERY, async {
-            let client = OsTraceRelayClient::connect(&*self.provider).await?;
+            let client = self.connect_service::<OsTraceRelayClient>().await?;
             Ok(client.start_trace_with_flags(None, 65_535, stream_flags::LIVE).await?)
         })
         .await?;
@@ -830,6 +809,101 @@ const WIRELESS_LOCKDOWN: &str = "com.apple.mobile.wireless_lockdown";
 async fn read_wifi_connections(lockdown: &mut LockdownClient) -> Result<bool> {
     let value = lockdown.get_value(Some("EnableWifiConnections"), Some(WIRELESS_LOCKDOWN)).await?;
     value.as_boolean().ok_or_else(|| DeviceError::Idevice("EnableWifiConnections is not a boolean".into()))
+}
+
+/// Wi-Fi [`Device::info`]: reuses `kept`'s warm paired lockdown session when fresh, or opens a fresh paired
+/// lockdown session and keeps it warm when the read completes cleanly without fallback transport errors.
+pub(crate) async fn info_wifi_on(
+    udid: &str,
+    provider: &dyn IdeviceProvider,
+    kept: &std::sync::Mutex<kept::Kept>,
+) -> Result<DeviceInfo> {
+    // Bind `held` in its own statement so the MutexGuard drops BEFORE awaiting (never hold across `.await`).
+    let held = kept.lock().unwrap_or_else(|p| p.into_inner()).take_lockdown(std::time::Instant::now());
+    if let Some(mut held) = held {
+        match tokio::time::timeout(kept::KEPT_TRY, read_info_kept(udid, &mut held.client)).await {
+            Ok(Ok(Some(info))) => {
+                kept.lock().unwrap_or_else(|p| p.into_inner()).put_lockdown(held, std::time::Instant::now());
+                return Ok(info);
+            }
+            Ok(Err(e @ DeviceError::IdentityVerification)) => return Err(e),
+            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
+                drop(held);
+            }
+        }
+    }
+    let pairing = provider.get_pairing_file().await?;
+    let mut fresh = kept::open_paired_lockdown_on(provider, &pairing).await?;
+    let (info, healthy) = read_device_info(udid, &mut fresh.client).await?;
+    if healthy {
+        kept.lock().unwrap_or_else(|p| p.into_inner()).put_lockdown(fresh, std::time::Instant::now());
+    }
+    Ok(info)
+}
+
+/// Fast-path Wi-Fi info probe on a kept lockdown session: returns `Ok(Some(info))` only when the root
+/// dictionary arrives cleanly with all identity fields; propagates identity failure immediately without retry.
+async fn read_info_kept(udid: &str, lockdown: &mut LockdownClient) -> Result<Option<DeviceInfo>> {
+    match lockdown.get_value(None, None).await {
+        Ok(plist::Value::Dictionary(dict)) => {
+            let info = device_info_from_dict(udid, &dict);
+            Ok((!info.name.is_empty() && !info.product_type.is_empty() && !info.product_version.is_empty())
+                .then_some(info))
+        }
+        Ok(_) => Ok(None),
+        Err(e @ IdeviceError::DeviceIdentityVerification) => Err(e.into()),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Reads the root lockdown dictionary in one RPC, falling back to keyed queries if any field is omitted.
+/// Returns `(info, healthy)` where `healthy` is `true` iff no fallback RPC errored on the connection.
+async fn read_device_info(udid: &str, lockdown: &mut LockdownClient) -> Result<(DeviceInfo, bool)> {
+    let mut info = DeviceInfo { udid: udid.to_owned(), ..Default::default() };
+    match lockdown.get_value(None, None).await {
+        Ok(plist::Value::Dictionary(dict)) => {
+            info = device_info_from_dict(udid, &dict);
+            if !info.name.is_empty() && !info.product_type.is_empty() && !info.product_version.is_empty() {
+                return Ok((info, true));
+            }
+            tracing::debug!("lockdown root get_value omitted some identity keys, querying missing fields");
+        }
+        Ok(other) => {
+            tracing::debug!(
+                "lockdown root get_value returned non-dictionary ({other:?}), falling back to keyed queries"
+            );
+        }
+        Err(e) if matches!(e, IdeviceError::Socket(_) | IdeviceError::DeviceIdentityVerification) => {
+            return Err(e.into());
+        }
+        Err(e) => {
+            tracing::debug!("lockdown root get_value failed ({e}), falling back to keyed queries");
+        }
+    }
+    let mut healthy = true;
+    let mut get = async |key: &str| -> String {
+        match lockdown.get_value(Some(key), None).await {
+            Ok(v) => v.as_string().map(str::to_owned).unwrap_or_default(),
+            Err(e) => {
+                healthy = false;
+                tracing::warn!(
+                    "{}",
+                    ictl_l10n::log_trf!("读设备信息 {key} 失败：{e}", "Reading device info {key} failed: {e}")
+                );
+                String::new()
+            }
+        }
+    };
+    if info.name.is_empty() {
+        info.name = get("DeviceName").await;
+    }
+    if info.product_type.is_empty() {
+        info.product_type = get("ProductType").await;
+    }
+    if info.product_version.is_empty() {
+        info.product_version = get("ProductVersion").await;
+    }
+    Ok((info, healthy))
 }
 
 /// [`Tunnel::restore_pasteboard`] 的结果

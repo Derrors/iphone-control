@@ -159,8 +159,8 @@ ictl-viewer = { path = "crates/ictl-viewer" }
 [patch.crates-io]
 apple-codesign = { path = "vendor/apple-codesign" }
 # idevice / jktcp 用我们维护的 fork（Derrors/idevice、Derrors/jktcp），按 v<上游版本>-<N> 打 tag 发版。
-idevice = { git = "https://github.com/Derrors/idevice", tag = "v0.1.68-6" }
-jktcp = { git = "https://github.com/Derrors/jktcp", tag = "v0.1.8-2" }
+idevice = { git = "https://github.com/Derrors/idevice", tag = "v0.1.68-7" }
+jktcp = { git = "https://github.com/Derrors/jktcp", tag = "v0.1.8-3" }
 
 # 测试里现场生成 RSA 密钥（ictl-sign）：不开优化的话大数运算要十几秒（rsa 0.10 用 crypto-bigint + crypto-primes）
 [profile.dev.package.crypto-bigint]

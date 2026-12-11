@@ -237,6 +237,21 @@ mod tests {
         write_mux_xml(stream, tag, XML).await;
     }
 
+    fn assert_requires_usb_guard(error: &str) {
+        assert!(
+            error == "WDA 桥接仅支持 USB，请用数据线连接并等待 USB 就绪"
+                || error == "The WDA bridge requires USB. Connect the cable and wait for USB to be ready",
+            "expected open_forward's USB guard message, got: {error}"
+        );
+    }
+
+    fn assert_not_controlling_guard(error: &str, udid: &str) {
+        assert!(
+            error == format!("这个实例没有在控制 {udid}") || error == format!("This instance isn't controlling {udid}"),
+            "expected open_forward's not-controlling guard message for {udid}, got: {error}"
+        );
+    }
+
     #[tokio::test]
     async fn a_lease_for_the_wireless_phone_does_not_allow_a_wda_bridge() {
         let d = crate::core::tests::test_daemon("forward-wifi");
@@ -255,7 +270,39 @@ mod tests {
         drop(g);
 
         let error = d.open_forward(udid).await.err().expect("Wi-Fi bridge refused");
-        assert!(error.contains("USB"), "{error}");
+        assert_requires_usb_guard(&error);
+        assert_eq!(d.gate.in_progress(), 0);
+    }
+
+    #[tokio::test]
+    async fn open_forward_refuses_when_device_matches_but_lease_is_missing_or_for_other_udid() {
+        let d = crate::core::tests::test_daemon("forward-lease-guard");
+        let udid_a = "00008130-00000000000000AA";
+        let udid_b = "00008130-00000000000000BB";
+        let absent_mux = d.path().join("absent-usbmuxd.sock");
+        let ep_a = Endpoint { udid: udid_a.into(), device_id: 7, link: Link::Usb, network_address: None };
+        let dev_a = Device::from_endpoint_at(&ep_a, UsbmuxdAddr::UnixSocket(absent_mux.to_string_lossy().into_owned()));
+
+        // 1) Connected USB device matches `udid_a`, but no lease is held.
+        {
+            let mut g = d.inner.lock().await;
+            g.conn.set_device_for_test(Some(dev_a));
+            g.conn.connected = vec![ep_a];
+        }
+        let err = d.open_forward(udid_a).await.err().expect("missing lease must refuse bridge");
+        assert_not_controlling_guard(&err, udid_a);
+        assert_eq!(d.gate.in_progress(), 0);
+
+        // 2) Connected USB device matches `udid_a`, but the held lease belongs to `udid_b`.
+        {
+            let mut g = d.inner.lock().await;
+            let Claim::Got(lease_b) = lease::try_claim(&d.cfg.devices_dir(), udid_b, d.holder(&g)).unwrap() else {
+                panic!("other test device should be free");
+            };
+            d.took(&mut g, lease_b);
+        }
+        let err = d.open_forward(udid_a).await.err().expect("lease for another UDID must refuse bridge");
+        assert_not_controlling_guard(&err, udid_a);
         assert_eq!(d.gate.in_progress(), 0);
     }
 
@@ -295,7 +342,8 @@ mod tests {
     async fn open_forward_refuses_when_task_active_wrong_device_waiting_or_invalidated_usb() {
         let d = crate::core::tests::test_daemon("forward-guards");
         let udid = "00008130-00000000000000AA";
-        claim_usb(&d, udid, None).await;
+        let absent_mux = d.path().join("absent-usbmuxd.sock");
+        claim_usb(&d, udid, Some(&absent_mux)).await;
 
         // 1) Active task blocks opening a WDA bridge.
         let (task, _token) = d.tasks.open("running task", "test", Some(udid), vec![], None).unwrap();
@@ -305,8 +353,9 @@ mod tests {
         task.end(ictl_tasks::End::Completed, "done");
 
         // 2) Wrong UDID is refused.
-        let err = d.open_forward("00008130-00000000000000BB").await.err().expect("wrong UDID refused");
-        assert!(err.contains("00008130-00000000000000BB"), "{err}");
+        let other = "00008130-00000000000000BB";
+        let err = d.open_forward(other).await.err().expect("wrong UDID refused");
+        assert_not_controlling_guard(&err, other);
         assert_eq!(d.gate.in_progress(), 0);
 
         // 3) Waiting/missing connection is refused.
@@ -317,14 +366,14 @@ mod tests {
             was_ready: true,
         });
         let err = d.open_forward(udid).await.err().expect("waiting device refused");
-        assert!(err.contains("USB"), "{err}");
+        assert_requires_usb_guard(&err);
         assert_eq!(d.gate.in_progress(), 0);
         d.inner.lock().await.conn.missing = None;
 
         // 4) Invalidated USB route (usbmuxd watch saw disconnect) is refused.
         d.mux_session.send_modify(|g| *g += 1);
         let err = d.open_forward(udid).await.err().expect("invalidated USB route refused");
-        assert!(err.contains("USB"), "{err}");
+        assert_requires_usb_guard(&err);
         assert_eq!(d.gate.in_progress(), 0);
     }
 

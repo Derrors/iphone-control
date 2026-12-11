@@ -262,6 +262,49 @@ async fn typing_over_a_selection_is_judged_after_one_reread() {
 }
 
 #[tokio::test]
+async fn mismatch_message_explains_non_empty_field_without_contradicting_itself() {
+    ictl_l10n::with_lang(ictl_l10n::Lang::En, || {
+        let non_empty = mismatch_message(Some("wi"), "wifi", "wifi", false);
+        assert!(non_empty.contains("from “wi” to “wifi” instead of adding “wifi”"), "{non_empty}");
+        assert!(!non_empty.contains("doesn't match “wifi”"), "{non_empty}");
+        assert!(!non_empty.contains("Return not pressed"), "{non_empty}");
+
+        let with_submit = mismatch_message(Some("wi"), "wifi", "wifi", true);
+        assert!(with_submit.contains("Return not pressed"), "{with_submit}");
+
+        let empty_before = mismatch_message(Some(""), "wif", "wifi", false);
+        assert!(empty_before.contains("now contains “wif”, which doesn't match “wifi”"), "{empty_before}");
+        let none_before = mismatch_message(None, "wif", "wifi", true);
+        assert!(none_before.contains("now contains “wif”, which doesn't match “wifi”"), "{none_before}");
+        assert!(none_before.contains("Return not pressed"), "{none_before}");
+    });
+    ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+        let non_empty = mismatch_message(Some("wi"), "wifi", "wifi", false);
+        assert!(non_empty.contains("从「wi」变成了「wifi」,不是在原内容里追加「wifi」"), "{non_empty}");
+        let empty_before = mismatch_message(Some(""), "wif", "wifi", true);
+        assert!(empty_before.contains("现在是「wif」,和要输入的「wifi」对不上"), "{empty_before}");
+        assert!(empty_before.contains("没有按回车"), "{empty_before}");
+    });
+
+    // End-to-end call site check through `finish_wda_type`: selected "wi" replaced by "wifi" hits `Typed::Mismatch`
+    // and passes `before = Some("wi")` into `mismatch_message` instead of blaming "wifi" for not matching "wifi".
+    let f = Fake::new("SearchField", "wi");
+    f.0.lock().unwrap().selected = true;
+    let mut w = WdaClient::new(&f);
+    let before = readable_focus(&mut w).await.unwrap();
+    w.keys("wifi").await.unwrap();
+    let mut verified = Some(false);
+    let err =
+        ictl_l10n::scope(ictl_l10n::Lang::En, finish_wda_type(&mut w, Some(&before), "wifi", false, &mut verified))
+            .await
+            .unwrap_err();
+    assert_eq!(verified, Some(false));
+    let msg = err.to_string();
+    assert!(msg.contains("from “wi” to “wifi” instead of adding “wifi”"), "{msg}");
+    assert!(!msg.contains("doesn't match “wifi”"), "{msg}");
+}
+
+#[tokio::test]
 async fn replaces_the_focused_field_then_presses_return() {
     let f = Fake::new("SearchField", "wifi");
     let r = ictl_l10n::scope(ictl_l10n::Lang::Zh, replace(&f, "蓝牙", true)).await.unwrap();

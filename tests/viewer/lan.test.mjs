@@ -1,37 +1,191 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { runInNewContext } from 'node:vm';
-import { viewerPage } from './page.mjs';
+import { bootViewer } from './page.mjs';
 
-const html = viewerPage();
-const code = html.slice(html.indexOf('<script>'), html.lastIndexOf('</script>'));
+function framePacket(kind, payloadBytes) {
+  const out = new Uint8Array(5 + payloadBytes.length);
+  out[0] = kind;
+  new DataView(out.buffer).setUint32(1, payloadBytes.length, false);
+  out.set(payloadBytes, 5);
+  return out;
+}
 
 // Opened at a network address (`viewer --lan`, plain HTTP) the page isn't a secure context: browsers leave out
-// crypto.randomUUID, WebCodecs, the clipboard API. The page must connect without them
-test('the picture connects without APIs that need a secure context', () => {
-  assert.doesNotMatch(code.replace(/\/\*[^]*?\*\//g, ''), /crypto\.randomUUID\(/, 'crypto.randomUUID is missing on http://<address>');
-  const fn = html.match(/^function newFeedId\([^]*?^}/m)[0];
-  const { newFeedId } = runInNewContext(fn + '\n({ newFeedId })', { crypto: { getRandomValues: a => { for (let i = 0; i < a.length; i++) a[i] = i * 17; return a; } } });
-  assert.match(newFeedId(), /^[0-9a-f]{32}$/);
-  assert.ok(newFeedId().length <= 80, 'the viewer accepts feed ids up to 80 characters');
+// crypto.randomUUID, WebCodecs (VideoDecoder), and navigator.clipboard. The page must connect and fall back cleanly.
+test('HTTP LAN context without crypto.randomUUID or VideoDecoder connects via MJPEG with a valid feed id', () => {
+  const page = bootViewer({
+    secureContext: false,
+    getRandomValues: arr => {
+      for (let i = 0; i < arr.length; i++) arr[i] = i * 17;
+      return arr;
+    },
+  });
+  page.fetchCalls.length = 0;
+  page.S.mode = 'live';
+  page.applyInfo({
+    udid: 'PHONE-LAN',
+    state: 'Ready',
+    link: 'usb',
+    video: 'h264',
+    device_video: true,
+    width: 390,
+    height: 844,
+    display: { id: 'd1', width: 390, height: 844 },
+  });
+  page.connect();
+
+  const feedId = page.getFeedId();
+  assert.match(feedId, /^[0-9a-f]{32}$/, 'feedId uses 16 random bytes as lowercase hex');
+  assert.ok(feedId.length <= 80, 'viewer accepts feed ids up to 80 characters');
+  assert.equal(page.V.on, false, 'WebCodecs stays off when VideoDecoder is absent from window');
+  assert.equal(page.getLive().src, `/stream?udid=PHONE-LAN&feed=${feedId}`);
+  assert.equal(page.fetchCalls.filter(c => c.url.startsWith('/video?')).length, 0, 'no /video fetch without VideoDecoder');
 });
 
-test('WebCodecs and the clipboard are only used where they may be missing', () => {
-  for (const m of code.matchAll(/new VideoDecoder\(|VideoDecoder\.isConfigSupported/g)) {
-    const before = code.slice(Math.max(0, m.index - 6000), m.index);
-    assert.match(before, /'VideoDecoder' in window/, 'checked before use');
+test('when VideoDecoder exists but rejects the codec config, startVideo falls back to MJPEG without throwing', async () => {
+  const cfg = new TextEncoder().encode(JSON.stringify({ codec: 'avc1.640028', description: '01640028', encoder: 'x264', stream: 's1' }));
+  const packet = framePacket(0, cfg);
+  let videoFetches = 0;
+  let constructed = 0;
+  class UnsupportedDecoder {
+    static async isConfigSupported() { return { supported: false }; }
+    constructor() { constructed++; }
   }
-  const clip = code.indexOf('navigator.clipboard.writeText');
-  assert.match(code.slice(clip - 40, clip), /try \{/, 'a failure falls back to selecting the text');
+  const page = bootViewer({
+    secureContext: true,
+    VideoDecoder: UnsupportedDecoder,
+    fetch: async url => {
+      if (url.startsWith('/video?')) {
+        videoFetches++;
+        let sent = false;
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            getReader: () => ({
+              async read() {
+                if (sent) return { done: true, value: undefined };
+                sent = true;
+                return { done: false, value: packet };
+              },
+            }),
+          },
+        };
+      }
+      return new Promise(() => {});
+    },
+  });
+  page.S.mode = 'live';
+  page.S.udid = 'PHONE-LAN';
+  page.S.video = 'h264';
+  page.S.deviceVideo = false;
+  page.connect();
+
+  // Flush the async fetch + reader + isConfigSupported microtask queue.
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(videoFetches, 1, 'tried /video once when VideoDecoder is present');
+  assert.equal(constructed, 0, 'must not construct VideoDecoder when codec is unsupported');
+  assert.equal(page.V.off, true, 'unsupported codec permanently gives up H.264');
+  assert.equal(page.V.on, false, 'reconnected to MJPEG');
+  assert.match(page.getLive().src, /^\/stream\?udid=PHONE-LAN&feed=[0-9a-f]{32}$/);
 });
 
-// A read-only token (`viewer token add … --read-only`): the page says so and keeps its own hands off; the viewer
-// refuses the actions anyway
-test('a read-only login hides what it may not do', () => {
-  assert.match(html, /\[data-readonly\] #composer[^{]*#dock[^{]*\{ display: none !important; \}/);
-  const act = code.match(/^async function act\([^]*?^}/m)[0];
-  assert.match(act.split('\n')[1], /S\.readOnly/, 'act stops before sending anything');
-  const start = code.match(/^function startTask\([^]*?^}/m)[0];
-  assert.match(start, /S\.readOnly/);
-  assert.match(code, /S\.readOnly = S\.login\?\.role === 'view'/);
+test('copying the upgrade command falls back to text selection + execCommand when clipboard is missing or rejects', async () => {
+  // 1. Insecure HTTP context: navigator.clipboard is undefined, execCommand('copy') succeeds.
+  const insecureOk = bootViewer({ secureContext: false, execCommand: true });
+  insecureOk.el('update-details').hidden = true;
+  insecureOk.el('update-command').textContent = 'iphone-control update apply';
+  insecureOk.el('update-copy').dispatchEvent({ type: 'click' });
+  for (let i = 0; i < 4; i++) await Promise.resolve();
+  assert.equal(insecureOk.el('update-details').hidden, false, 'opens details so user can see selected command');
+  assert.equal(insecureOk.selection.ranges.length, 1);
+  assert.equal(insecureOk.selection.ranges[0].selected, insecureOk.el('update-command'));
+  assert.deepEqual(insecureOk.execCommands, ['copy']);
+  assert.equal(insecureOk.el('update-copy-status').textContent, '已复制');
+
+  // 2. navigator.clipboard.writeText rejects and execCommand fails -> instructs manual copy.
+  const insecureManual = bootViewer({
+    secureContext: true,
+    navigator: { clipboard: { writeText: async () => { throw new Error('NotAllowedError'); } } },
+    execCommand: () => { throw new Error('blocked'); },
+  });
+  insecureManual.el('update-command').textContent = 'iphone-control update apply';
+  insecureManual.el('update-copy').dispatchEvent({ type: 'click' });
+  for (let i = 0; i < 4; i++) await Promise.resolve();
+  assert.equal(insecureManual.selection.ranges[0].selected, insecureManual.el('update-command'));
+  assert.equal(insecureManual.el('update-copy-status').textContent, '请选中命令并手动复制。');
+
+  // 3. Secure context: navigator.clipboard.writeText succeeds directly without execCommand fallback.
+  const written = [];
+  const secureOk = bootViewer({
+    secureContext: true,
+    navigator: { clipboard: { writeText: async text => { written.push(text); } } },
+  });
+  secureOk.el('update-command').textContent = 'iphone-control update apply';
+  secureOk.el('update-copy').dispatchEvent({ type: 'click' });
+  for (let i = 0; i < 4; i++) await Promise.resolve();
+  assert.deepEqual(written, ['iphone-control update apply']);
+  assert.deepEqual(secureOk.execCommands, []);
+  assert.equal(secureOk.el('update-copy-status').textContent, '已复制');
+});
+
+// A read-only token (`viewer token add … --read-only`): the page marks data-readonly, explains it, and
+// stops every mutating action, task start, follow-up say, and wheel swipe before sending any request.
+test('a read-only login sets data-readonly and blocks actions, tasks, say, and wheel swipes', async () => {
+  const page = bootViewer({
+    secureContext: false,
+    fetch: url => {
+      if (url === '/api/updates' || url.startsWith('/api/info')) return new Promise(() => {});
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true, id: 'unexpected' }) });
+    },
+  });
+  page.S.mode = 'live';
+  page.applyInfo({
+    udid: 'PHONE-RO',
+    state: 'Ready',
+    link: 'usb',
+    live_touch: true,
+    width: 390,
+    height: 844,
+    display: { id: 'd1', width: 390, height: 844 },
+    login: { name: 'tv', role: 'view' },
+  });
+  assert.equal(page.S.readOnly, true);
+  assert.equal(page.doc.documentElement.hasAttribute('data-readonly'), true);
+  assert.match(page.el('readonly-note').textContent, /只读登录（tv）/);
+  assert.match(page.html, /\[data-readonly\] #composer[^{]*#dock[^{]*\{ display: none !important; \}/);
+
+  page.fetchCalls.length = 0;
+
+  const tapRes = await page.act('/api/tap', { x: 100, y: 200 });
+  assert.deepEqual(JSON.parse(JSON.stringify(tapRes)), { ok: false });
+  assert.equal(page.el('status').textContent, '只读登录：只能看，不能操作');
+  assert.equal(page.fetchCalls.length, 0, 'act must not send any request in read-only mode');
+
+  assert.equal(page.startTask('打开设置'), false);
+  assert.equal(page.S.tasks.length, 0, 'startTask must not queue a task in read-only mode');
+  assert.equal(page.fetchCalls.length, 0);
+
+  page.el('prompt').value = '点一下确定';
+  await page.sendSay({ remoteId: 'task-1' });
+  assert.equal(page.fetchCalls.length, 0, 'sendSay must not post in read-only mode');
+
+  const wheelEv = page.el('stage').dispatchEvent({ type: 'wheel', deltaX: 0, deltaY: 120, clientX: 100, clientY: 200 });
+  assert.equal(wheelEv.defaultPrevented, false, 'read-only wheel lets the page scroll instead of swiping the phone');
+  assert.equal(page.W.on, false);
+  assert.equal(page.fetchCalls.length, 0);
+
+  // Switching to an operate login clears read-only state and attribute.
+  page.applyInfo({
+    udid: 'PHONE-RO',
+    state: 'Ready',
+    link: 'usb',
+    width: 390,
+    height: 844,
+    display: { id: 'd1', width: 390, height: 844 },
+    login: { name: 'owner', role: 'operate' },
+  });
+  assert.equal(page.S.readOnly, false);
+  assert.equal(page.doc.documentElement.hasAttribute('data-readonly'), false);
 });

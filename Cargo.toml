@@ -70,7 +70,7 @@ futures-core = "=0.3.34"
 http = "=1.6.0"
 http-body-util = "=0.1.5"
 # the viewer's HTTP/1.1 server (already in the tree through reqwest and rmcp)
-hyper = { version = "=1.13.0", default-features = false, features = ["server", "http1"] }
+hyper = { version = "=1.13.1", default-features = false, features = ["server", "http1"] }
 hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio"] }
 http-body = "=1.1.0"
 tokio-util = { version = "=0.7.20", default-features = false }
@@ -96,14 +96,14 @@ rustls = { version = "=0.23.47", default-features = false, features = ["ring"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
 # Bonjour browsing for Wi-Fi phones where usbmuxd lists none (Linux); pure Rust, no mDNS daemon needed
 mdns-sd = { version = "=0.22.1", default-features = false }
-rcgen = { version = "=0.14.10", default-features = false, features = ["ring", "pem"] }
+rcgen = { version = "=0.14.12", default-features = false, features = ["ring", "pem"] }
 quick-xml = "=0.42.0"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
 # Already in the dependency tree via `image`; used directly for streaming STRIP_16 PNG decode
 png = "=0.18.1"
 clap = { version = "=4.6.10", features = ["derive", "env"] }
 clap_complete = "=4.6.12"
-console = "=0.16.6"
+console = "=0.16.8"
 termion = "=4.0.6"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.157"

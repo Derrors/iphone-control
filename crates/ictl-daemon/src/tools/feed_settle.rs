@@ -383,7 +383,12 @@ pub(super) async fn settle_from_feed(
     t0: Instant,
     max: Duration,
 ) -> Option<(String, Vec<u8>)> {
-    let decoder = acquire_decoder(slot, feed)?;
+    acquire_decoder(slot, feed)?;
+    run_settle_on_slot(slot, t0, max).await
+}
+
+async fn run_settle_on_slot(slot: &mut Option<FeedDecoder>, t0: Instant, max: Duration) -> Option<(String, Vec<u8>)> {
+    let decoder = slot.as_mut()?;
     let (epoch, mut last_seq, mut last_lag, _guard) = decoder.begin_use();
     let deadline = t0 + max;
     let first_deadline = (Instant::now() + FIRST_FRAME_TIMEOUT).min(deadline);
@@ -485,7 +490,12 @@ pub(super) async fn settle_from_feed(
 /// Returns `Some(true)` if moving on a mostly blank screen, `Some(false)` if still or busy, and `None` when the
 /// feed/decoder is unavailable so the caller can fall back to CoreDevice PNG capture.
 pub(super) async fn motion_from_feed(slot: &mut Option<FeedDecoder>, feed: ScreenFeed) -> Option<bool> {
-    let decoder = acquire_decoder(slot, feed)?;
+    acquire_decoder(slot, feed)?;
+    run_motion_on_slot(slot).await
+}
+
+async fn run_motion_on_slot(slot: &mut Option<FeedDecoder>) -> Option<bool> {
+    let decoder = slot.as_mut()?;
     let (epoch, mut last_seq, mut last_lag, _guard) = decoder.begin_use();
     let mut deadline = Instant::now() + FIRST_FRAME_TIMEOUT + MOTION_SAMPLE_GAP;
     let first_deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
@@ -641,5 +651,297 @@ mod tests {
         tracker.reset();
         assert_eq!(tracker.push(t0 + ms(250), &with_spinner), Verdict::Moving);
         assert_eq!(tracker.push(t0 + ms(500), &with_spinner), Verdict::Still { local_motion: false });
+    }
+
+    fn test_decoder() -> (Option<FeedDecoder>, watch::Sender<Option<DecodedFrame>>, Arc<SharedControl>) {
+        let ctrl = Arc::new(SharedControl {
+            active: AtomicBool::new(false),
+            epoch: AtomicUsize::new(0),
+            written_epoch: AtomicUsize::new(0),
+            lag_epoch: AtomicUsize::new(0),
+            rx_frames: AtomicUsize::new(0),
+            written_frames: AtomicUsize::new(0),
+            stderr_tail: Arc::new(Mutex::new(VecDeque::with_capacity(2))),
+            wake: Notify::new(),
+        });
+        let (tx, frames) = watch::channel(None);
+        let decoder = FeedDecoder {
+            ctrl: Arc::clone(&ctrl),
+            frames,
+            writer: AbortOnDrop(tokio::spawn(std::future::pending::<()>())),
+            reader: AbortOnDrop(tokio::spawn(std::future::pending::<()>())),
+            _stderr: AbortOnDrop(tokio::spawn(std::future::pending::<()>())),
+        };
+        (Some(decoder), tx, ctrl)
+    }
+
+    async fn poll_once<F: std::future::Future>(fut: &mut std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
+        std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx))).await
+    }
+
+    fn spinner_thumb(base: &[u8], x0: usize, y0: usize) -> Vec<u8> {
+        let mut out = base.to_vec();
+        for dy in 0..3 {
+            for dx in 0..2 {
+                out[(y0 + dy) * imaging::THUMB_W as usize + (x0 + dx)] = 40;
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn settle_on_slot_filters_stale_epochs_resets_on_lag_and_reuses_warm_slot_when_still() {
+        let (mut slot, tx, ctrl) = test_decoder();
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let frame_a = vec![120u8; THUMB_BYTES];
+
+        // Epoch 1: stale epoch 0 ignored, lag_epoch bump resets tracker so it waits another full window,
+        // and once settled the warm slot is kept and `ctrl.active` is deactivated.
+        {
+            let fut = ictl_l10n::scope(ictl_l10n::Lang::En, run_settle_on_slot(&mut slot, t0, Duration::from_secs(3)));
+            tokio::pin!(fut);
+            assert!(poll_once(&mut fut).await.is_pending());
+            assert!(ctrl.active.load(Ordering::Acquire), "decoder must be active while settling");
+            assert_eq!(ctrl.epoch.load(Ordering::Acquire), 1);
+
+            tx.send(Some(DecodedFrame { seq: 1, epoch: 0, lag_epoch: 0, at: t0, thumb: frame_a.clone() })).unwrap();
+            assert!(poll_once(&mut fut).await.is_pending(), "stale epoch frame must be ignored");
+
+            tx.send(Some(DecodedFrame { seq: 2, epoch: 1, lag_epoch: 0, at: t0, thumb: frame_a.clone() })).unwrap();
+            assert!(poll_once(&mut fut).await.is_pending(), "first frame only starts the window");
+
+            // Jump 300 ms (> 250 ms) with a new lag_epoch: tracker must reset rather than settling immediately.
+            tx.send(Some(DecodedFrame { seq: 3, epoch: 1, lag_epoch: 1, at: t0 + ms(300), thumb: frame_a.clone() }))
+                .unwrap();
+            assert!(poll_once(&mut fut).await.is_pending(), "lag_epoch bump must reset tracker history");
+
+            tx.send(Some(DecodedFrame { seq: 4, epoch: 1, lag_epoch: 1, at: t0 + ms(550), thumb: frame_a.clone() }))
+                .unwrap();
+            let std::task::Poll::Ready(Some((msg, thumb))) = poll_once(&mut fut).await else {
+                panic!("expected settle after 250 ms post-lag window");
+            };
+            assert!(msg.contains("Picture still"), "unexpected message: {msg}");
+            assert!(!msg.contains("small area is still moving"), "must not flag spinner on still frame: {msg}");
+            assert_eq!(thumb, frame_a);
+        }
+        assert!(!ctrl.active.load(Ordering::Acquire), "DeactivateGuard must pause writer on completion");
+        assert!(slot.is_some(), "warm decoder slot must be retained after normal settle");
+
+        // Epoch 2 reuses the same warm decoder, ignores leftover epoch 1 frames, and deactivates on cancellation.
+        ctrl.lag_epoch.store(1, Ordering::Release);
+        {
+            let fut = run_settle_on_slot(&mut slot, t0, Duration::from_secs(3));
+            tokio::pin!(fut);
+            assert!(poll_once(&mut fut).await.is_pending());
+            assert_eq!(ctrl.epoch.load(Ordering::Acquire), 2);
+            assert!(ctrl.active.load(Ordering::Acquire));
+
+            tx.send(Some(DecodedFrame { seq: 5, epoch: 1, lag_epoch: 1, at: t0 + ms(600), thumb: frame_a.clone() }))
+                .unwrap();
+            assert!(poll_once(&mut fut).await.is_pending(), "previous epoch frame must be ignored on reuse");
+        }
+        assert!(!ctrl.active.load(Ordering::Acquire), "dropping settle future mid-wait must deactivate writer");
+        assert!(slot.is_some());
+    }
+
+    #[tokio::test]
+    async fn settle_on_slot_rechecks_local_motion_once_clearing_fade_but_flagging_persistent_spinner() {
+        let (mut slot, tx, _ctrl) = test_decoder();
+        let ms = Duration::from_millis;
+        let blank = vec![240u8; THUMB_BYTES];
+        let spinner_a = spinner_thumb(&blank, 24, 50);
+        let spinner_b = spinner_thumb(&blank, 26, 50);
+
+        // Case 1: one-shot fade trips `local_motion` on the first 250 ms window, triggers one recheck window,
+        // and clears the warning when the second 250 ms window is completely still.
+        let t0 = Instant::now();
+        {
+            let fut = ictl_l10n::scope(ictl_l10n::Lang::En, run_settle_on_slot(&mut slot, t0, Duration::from_secs(3)));
+            tokio::pin!(fut);
+            assert!(poll_once(&mut fut).await.is_pending());
+
+            tx.send(Some(DecodedFrame { seq: 1, epoch: 1, lag_epoch: 0, at: t0, thumb: blank.clone() })).unwrap();
+            assert!(poll_once(&mut fut).await.is_pending());
+
+            tx.send(Some(DecodedFrame { seq: 2, epoch: 1, lag_epoch: 0, at: t0 + ms(250), thumb: spinner_a.clone() }))
+                .unwrap();
+            assert!(
+                poll_once(&mut fut).await.is_pending(),
+                "first local_motion with enough budget must recheck across one extra window"
+            );
+
+            tx.send(Some(DecodedFrame { seq: 3, epoch: 1, lag_epoch: 0, at: t0 + ms(500), thumb: spinner_a.clone() }))
+                .unwrap();
+            let std::task::Poll::Ready(Some((msg, thumb))) = poll_once(&mut fut).await else {
+                panic!("settled fade should finish after one recheck window");
+            };
+            assert!(msg.contains("Picture still"), "unexpected msg: {msg}");
+            assert!(!msg.contains("small area is still moving"), "rechecked fade must clear local_motion: {msg}");
+            assert_eq!(thumb, spinner_a);
+        }
+
+        // Case 2: persistent spinner still changes during the recheck window -> flagged and does not loop again.
+        let t1 = Instant::now();
+        {
+            let fut = ictl_l10n::scope(ictl_l10n::Lang::En, run_settle_on_slot(&mut slot, t1, Duration::from_secs(3)));
+            tokio::pin!(fut);
+            assert!(poll_once(&mut fut).await.is_pending());
+
+            tx.send(Some(DecodedFrame { seq: 4, epoch: 2, lag_epoch: 0, at: t1, thumb: blank.clone() })).unwrap();
+            assert!(poll_once(&mut fut).await.is_pending());
+
+            tx.send(Some(DecodedFrame { seq: 5, epoch: 2, lag_epoch: 0, at: t1 + ms(250), thumb: spinner_a.clone() }))
+                .unwrap();
+            assert!(poll_once(&mut fut).await.is_pending(), "initial local_motion triggers one recheck");
+
+            tx.send(Some(DecodedFrame { seq: 6, epoch: 2, lag_epoch: 0, at: t1 + ms(500), thumb: spinner_b.clone() }))
+                .unwrap();
+            let std::task::Poll::Ready(Some((msg, thumb))) = poll_once(&mut fut).await else {
+                panic!("persistent spinner must finish after the single recheck without looping again");
+            };
+            assert!(msg.contains("small area is still moving"), "persistent spinner must keep warning: {msg}");
+            assert_eq!(thumb, spinner_b);
+        }
+    }
+
+    #[tokio::test]
+    async fn settle_on_slot_evicts_slot_on_ended_or_first_frame_timeout_but_keeps_on_moving_timeout() {
+        // 1) Decoder channel ended -> returns None and clears the broken slot.
+        let (mut slot, tx, ctrl) = test_decoder();
+        {
+            let fut = run_settle_on_slot(&mut slot, Instant::now(), Duration::from_secs(3));
+            tokio::pin!(fut);
+            assert!(poll_once(&mut fut).await.is_pending());
+            drop(tx);
+            assert_eq!(poll_once(&mut fut).await, std::task::Poll::Ready(None));
+        }
+        assert!(slot.is_none(), "Ended decoder must be evicted from slot");
+        assert!(!ctrl.active.load(Ordering::Acquire));
+
+        // 2) Timeout with zero decoded frames -> returns None and evicts broken slot.
+        let (mut slot, _tx, ctrl) = test_decoder();
+        let out = run_settle_on_slot(&mut slot, Instant::now(), Duration::from_millis(35)).await;
+        assert!(out.is_none(), "zero-frame timeout must fall back to PNG polling");
+        assert!(slot.is_none(), "zero-frame timeout must evict decoder slot");
+        assert!(!ctrl.active.load(Ordering::Acquire));
+
+        // 3) Timeout after at least one decoded frame -> returns moving message + last thumb and KEEPS warm slot.
+        let (mut slot, tx, ctrl) = test_decoder();
+        let frame = vec![77u8; THUMB_BYTES];
+        let t0 = Instant::now();
+        let max = Duration::from_millis(40);
+        let (msg, thumb) = {
+            let fut = ictl_l10n::scope(ictl_l10n::Lang::En, run_settle_on_slot(&mut slot, t0, max));
+            tokio::pin!(fut);
+            assert!(poll_once(&mut fut).await.is_pending());
+            tx.send(Some(DecodedFrame { seq: 1, epoch: 1, lag_epoch: 0, at: t0, thumb: frame.clone() })).unwrap();
+            assert!(poll_once(&mut fut).await.is_pending());
+            fut.await.expect("moving timeout after decoded frame must return last thumb")
+        };
+        assert!(msg.contains("kept moving"), "unexpected moving timeout msg: {msg}");
+        assert_eq!(thumb, frame);
+        assert!(slot.is_some(), "healthy decoder that only hit max budget must stay warm in slot");
+        assert!(!ctrl.active.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn motion_on_slot_detects_blank_motion_ignores_busy_screen_resets_on_lag_and_evicts_on_end() {
+        let (mut slot, tx, ctrl) = test_decoder();
+        let ms = Duration::from_millis;
+        let blank = vec![240u8; THUMB_BYTES];
+        let spinner_a = spinner_thumb(&blank, 24, 50);
+
+        // 1) Localized motion on a mostly blank screen -> Some(true), warm slot kept.
+        let t0 = Instant::now();
+        {
+            let fut = run_motion_on_slot(&mut slot);
+            tokio::pin!(fut);
+            assert!(poll_once(&mut fut).await.is_pending());
+            tx.send(Some(DecodedFrame { seq: 1, epoch: 1, lag_epoch: 0, at: t0, thumb: blank.clone() })).unwrap();
+            assert!(poll_once(&mut fut).await.is_pending());
+            // Below MOTION_SAMPLE_GAP (150 ms) is not compared yet.
+            tx.send(Some(DecodedFrame { seq: 2, epoch: 1, lag_epoch: 0, at: t0 + ms(80), thumb: spinner_a.clone() }))
+                .unwrap();
+            assert!(poll_once(&mut fut).await.is_pending());
+            tx.send(Some(DecodedFrame { seq: 3, epoch: 1, lag_epoch: 0, at: t0 + ms(160), thumb: spinner_a.clone() }))
+                .unwrap();
+            assert_eq!(poll_once(&mut fut).await, std::task::Poll::Ready(Some(true)));
+        }
+        assert!(slot.is_some());
+        assert!(!ctrl.active.load(Ordering::Acquire));
+
+        // 2) Motion on a busy (non-blank) screen -> Some(false) because `mostly_blank` gates the check.
+        let busy_a: Vec<u8> = (0..THUMB_BYTES).map(|i| ((i * 17) % 256) as u8).collect();
+        let busy_b: Vec<u8> = (0..THUMB_BYTES).map(|i| ((i * 17 + 60) % 256) as u8).collect();
+        assert!(!imaging::mostly_blank(&busy_b), "fixture must represent a non-blank screen");
+        let t1 = Instant::now();
+        {
+            let fut = run_motion_on_slot(&mut slot);
+            tokio::pin!(fut);
+            assert!(poll_once(&mut fut).await.is_pending());
+            tx.send(Some(DecodedFrame { seq: 4, epoch: 2, lag_epoch: 0, at: t1, thumb: busy_a })).unwrap();
+            assert!(poll_once(&mut fut).await.is_pending());
+            tx.send(Some(DecodedFrame { seq: 5, epoch: 2, lag_epoch: 0, at: t1 + ms(160), thumb: busy_b })).unwrap();
+            assert_eq!(poll_once(&mut fut).await, std::task::Poll::Ready(Some(false)));
+        }
+        assert!(slot.is_some());
+
+        // 3) lag_epoch bump resets `first`, preventing comparison against the pre-lag frame.
+        let t2 = Instant::now();
+        {
+            let fut = run_motion_on_slot(&mut slot);
+            tokio::pin!(fut);
+            assert!(poll_once(&mut fut).await.is_pending());
+            tx.send(Some(DecodedFrame { seq: 6, epoch: 3, lag_epoch: 0, at: t2, thumb: blank.clone() })).unwrap();
+            assert!(poll_once(&mut fut).await.is_pending());
+            tx.send(Some(DecodedFrame { seq: 7, epoch: 3, lag_epoch: 1, at: t2 + ms(200), thumb: spinner_a.clone() }))
+                .unwrap();
+            assert!(poll_once(&mut fut).await.is_pending(), "lag_epoch bump must reset baseline frame");
+            tx.send(Some(DecodedFrame { seq: 8, epoch: 3, lag_epoch: 1, at: t2 + ms(360), thumb: spinner_a.clone() }))
+                .unwrap();
+            assert_eq!(
+                poll_once(&mut fut).await,
+                std::task::Poll::Ready(Some(false)),
+                "identical post-lag frames must report still"
+            );
+        }
+        assert!(slot.is_some());
+
+        // 4) Decoder ended -> returns None and evicts the slot.
+        ctrl.lag_epoch.store(1, Ordering::Release);
+        {
+            let fut = run_motion_on_slot(&mut slot);
+            tokio::pin!(fut);
+            assert!(poll_once(&mut fut).await.is_pending());
+            drop(tx);
+            assert_eq!(poll_once(&mut fut).await, std::task::Poll::Ready(None));
+        }
+        assert!(slot.is_none());
+        assert!(!ctrl.active.load(Ordering::Acquire));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_ffmpeg_skips_directories_and_non_executables_and_picks_first_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-ffmpeg");
+        let as_dir = dir.path().join("as-dir");
+        let no_exec = dir.path().join("no-exec");
+        let first_exec = dir.path().join("first-exec");
+        let second_exec = dir.path().join("second-exec");
+
+        std::fs::create_dir(&as_dir).unwrap();
+        std::fs::write(&no_exec, b"not executable").unwrap();
+        std::fs::set_permissions(&no_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(&first_exec, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&first_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&second_exec, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&second_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(find_ffmpeg(&[missing.clone(), as_dir.clone(), no_exec.clone()]), None);
+        assert_eq!(find_ffmpeg(&[missing, as_dir, no_exec, first_exec.clone(), second_exec]), Some(first_exec));
     }
 }

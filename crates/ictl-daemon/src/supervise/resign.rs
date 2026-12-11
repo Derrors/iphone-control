@@ -517,6 +517,16 @@ impl Daemon {
         if resign_device.identity_failed() {
             self.maybe_block_identity(g).await;
         }
+        self.apply_resign_outcome(g, &signed_udid, current, r).await
+    }
+
+    async fn apply_resign_outcome(
+        &self,
+        g: &mut Inner,
+        signed_udid: &str,
+        current: bool,
+        r: Result<ictl_sign::Signed, ictl_l10n::Text>,
+    ) -> Result<String, ResignFailure> {
         let r = match r {
             Ok(s) => {
                 if s.new_certificate {
@@ -536,11 +546,11 @@ impl Daemon {
                 // 刚用它签成功，本机的证书肯定在团队里
                 g.upkeep.own_cert = Some((Instant::now(), true));
                 let exp = s.profile.expires.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-                self.forget_detached_for(&signed_udid);
+                self.forget_detached_for(signed_udid);
                 g.persisted.record_resign(now_secs(), None);
                 // what was signed describes that device: written only while it is still the one held (the lease of
                 // then); otherwise the device controlled now keeps its own, and the next check looks at it again
-                let here = current && g.conn.device().is_some_and(|d| d.udid.eq_ignore_ascii_case(&signed_udid));
+                let here = current && g.conn.device().is_some_and(|d| d.udid.eq_ignore_ascii_case(signed_udid));
                 if here {
                     g.persisted.team_id = Some(s.team_id);
                     g.persisted.wda_bundle = Some(s.bundle_id);
@@ -972,5 +982,327 @@ mod tests {
                 assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
             })
             .await;
+    }
+
+    fn fake_device(d: &crate::core::tests::TestDaemon, udid: &str) -> ictl_device::Device {
+        let ep = ictl_device::Endpoint {
+            udid: udid.into(),
+            device_id: 1,
+            link: ictl_device::Link::Usb,
+            network_address: None,
+        };
+        let absent_mux = d.path().join("absent-usbmuxd.sock");
+        ictl_device::Device::from_endpoint_at(
+            &ep,
+            ictl_device::UsbmuxdAddr::UnixSocket(absent_mux.to_string_lossy().into_owned()),
+        )
+    }
+
+    fn fake_signed(
+        team_id: &str,
+        bundle_id: &str,
+        exp_secs: u64,
+        new_certificate: bool,
+        revoked_certificate: bool,
+    ) -> ictl_sign::Signed {
+        ictl_sign::Signed {
+            team_id: team_id.into(),
+            bundle_id: bundle_id.into(),
+            profile: ictl_sign::Profile {
+                expires: UNIX_EPOCH + Duration::from_secs(exp_secs),
+                devices: Vec::new(),
+                get_task_allow: true,
+                application_identifier: format!("{team_id}.{bundle_id}"),
+                certificates: Vec::new(),
+            },
+            new_certificate,
+            revoked_certificate,
+        }
+    }
+
+    fn seed_adopt(d: &crate::core::tests::TestDaemon, udid: &str) {
+        crate::adopt::write(
+            &d.cfg.adopt_dir(),
+            udid,
+            crate::adopt::Record {
+                pid: 4242,
+                bundle: "com.example.wda.old".into(),
+                team: Some("OLDTEAM".into()),
+                executable: Some("/private/var/containers/Bundle/Application/WDA".into()),
+                started: Some("2026-01-01T00:00:00Z".into()),
+                loopback: true,
+                tunnel_address: None,
+                owner_id: "test-owner".into(),
+                generation: 1,
+                cleanup_pending: false,
+                legacy_pid_only: false,
+            },
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_resign_outcome_records_persisted_state_clears_dedup_resets_backoff_and_forgets_detached_when_current()
+     {
+        const UDID: &str = "00008130-00RESIGN00000001";
+        let d = crate::core::tests::test_daemon("resign-outcome-ok");
+        seed_adopt(&d, UDID);
+        assert!(crate::adopt::read(&d.cfg.adopt_dir(), UDID).unwrap().is_some());
+
+        let exp = 1_900_000_000u64;
+        let signed = fake_signed("TEAMNEW123", "com.example.wda.new", exp, true, true);
+        let req_lang =
+            if ictl_l10n::own_lang() == ictl_l10n::Lang::En { ictl_l10n::Lang::Zh } else { ictl_l10n::Lang::En };
+
+        let msg = {
+            let mut g = d.inner.lock().await;
+            g.conn.set_device_for_test(Some(fake_device(&d, UDID)));
+            g.session.backoff.failed(Instant::now());
+            assert!(!g.session.backoff.ready(Instant::now()), "backoff must be active before resign completes");
+            assert!(
+                g.upkeep.dedup.should_send(&Event::ResignFailed("previous".into()), Instant::now()),
+                "seed resign dedup key"
+            );
+            assert!(g.upkeep.dedup.was_sent("resign"));
+
+            match ictl_l10n::scope(req_lang, d.apply_resign_outcome(&mut g, UDID, true, Ok(signed))).await {
+                Ok(m) => m,
+                Err(_) => panic!("apply_resign_outcome must succeed"),
+            }
+        };
+
+        // Returned message follows caller's request language; daemon event log stays in daemon's own language.
+        let exp_text = crate::eventlog::format_local(exp);
+        assert!(msg.contains(&exp_text), "returned message must contain formatted expiry: {msg}");
+        match req_lang {
+            ictl_l10n::Lang::En => assert!(msg.contains("Re-signing done"), "caller asked for English: {msg}"),
+            ictl_l10n::Lang::Zh => assert!(msg.contains("重签完成"), "caller asked for Chinese: {msg}"),
+        }
+        let log_lines = d.log.tail(10);
+        let log_joined = log_lines.join("\n");
+        match ictl_l10n::own_lang() {
+            ictl_l10n::Lang::En => {
+                assert!(log_joined.contains("Re-signing done"), "event log must stay in own_lang: {log_joined}");
+                assert!(log_joined.contains("revoked an old one"), "revocation must be logged: {log_joined}");
+            }
+            ictl_l10n::Lang::Zh => {
+                assert!(log_joined.contains("重签完成"), "event log must stay in own_lang: {log_joined}");
+                assert!(log_joined.contains("吊销了一张旧的"), "revocation must be logged: {log_joined}");
+            }
+        }
+
+        // In-memory state, persisted state.json, published snapshot, dedup, backoff, and adopt record all updated.
+        {
+            let g = d.inner.lock().await;
+            assert_eq!(g.persisted.team_id.as_deref(), Some("TEAMNEW123"));
+            assert_eq!(g.persisted.wda_bundle.as_deref(), Some("com.example.wda.new"));
+            assert_eq!(g.persisted.profile_expires, Some(exp));
+            assert!(matches!(g.upkeep.own_cert, Some((_, true))));
+            assert!(!g.upkeep.dedup.was_sent("resign"), "resign dedup must be cleared on success");
+            assert!(g.upkeep.dedup.was_sent("cert"), "new_certificate must emit CertificateChanged alert");
+            assert!(g.session.backoff.ready(Instant::now()), "backoff must reset when current device was resigned");
+        }
+        let persisted = crate::core::Persisted::load(&d.cfg.state_file());
+        assert_eq!(persisted.team_id.as_deref(), Some("TEAMNEW123"));
+        assert_eq!(persisted.wda_bundle.as_deref(), Some("com.example.wda.new"));
+        assert_eq!(persisted.profile_expires, Some(exp));
+        let rec = persisted.resign_result.as_ref().expect("resign_result must be recorded");
+        assert!(rec.error.is_none());
+
+        let snap_resp =
+            d.handle(crate::protocol::Request::Daemon, Instant::now(), crate::core::CallCtx::default()).await;
+        let crate::protocol::Response::Text { text: snap_json, .. } = snap_resp else {
+            panic!("expected Text snapshot response, got {snap_resp:?}");
+        };
+        let snap_val: serde_json::Value = serde_json::from_str(&snap_json).unwrap();
+        assert_eq!(snap_val["persisted"]["wda_bundle"], "com.example.wda.new");
+        assert_eq!(snap_val["persisted"]["profile_expires"], exp);
+        assert!(snap_val["persisted"]["resign_result"]["at"].is_u64());
+        assert!(snap_val["persisted"]["resign_result"]["error"].is_null());
+
+        assert!(
+            crate::adopt::read(&d.cfg.adopt_dir(), UDID).unwrap().is_none(),
+            "detached WDA record for the resigned device must be forgotten"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_resign_outcome_does_not_clobber_other_device_when_switched_mid_resign() {
+        const UDID_A: &str = "00008130-00RESIGN0000000A";
+        const UDID_B: &str = "00008130-00RESIGN0000000B";
+        let d = crate::core::tests::test_daemon("resign-outcome-switched");
+        seed_adopt(&d, UDID_A);
+        seed_adopt(&d, UDID_B);
+
+        // Case 1: `current == true` but controlled device switched from UDID_A to UDID_B.
+        {
+            let mut g = d.inner.lock().await;
+            g.conn.set_device_for_test(Some(fake_device(&d, UDID_B)));
+            g.persisted.team_id = Some("TEAM_B".into());
+            g.persisted.wda_bundle = Some("com.example.wda.b".into());
+            g.persisted.profile_expires = Some(1_800_000_000);
+            g.session.backoff.failed(Instant::now());
+            assert!(g.upkeep.dedup.should_send(&Event::ResignFailed("previous".into()), Instant::now()));
+
+            let signed = fake_signed("TEAM_A_NEW", "com.example.wda.a", 1_950_000_000, false, false);
+            assert!(d.apply_resign_outcome(&mut g, UDID_A, true, Ok(signed)).await.is_ok());
+
+            assert_eq!(g.persisted.team_id.as_deref(), Some("TEAM_B"), "must not overwrite switched device's team_id");
+            assert_eq!(
+                g.persisted.wda_bundle.as_deref(),
+                Some("com.example.wda.b"),
+                "must not overwrite switched device's bundle"
+            );
+            assert_eq!(g.persisted.profile_expires, Some(1_800_000_000), "must not overwrite switched device's expiry");
+            assert!(!g.session.backoff.ready(Instant::now()), "must not reset switched device's backoff");
+            assert!(!g.upkeep.dedup.was_sent("resign"));
+            assert!(!g.upkeep.dedup.was_sent("cert"), "new_certificate=false must not send cert alert");
+        }
+        assert!(crate::adopt::read(&d.cfg.adopt_dir(), UDID_A).unwrap().is_none(), "signed device's adopt forgotten");
+        assert!(
+            crate::adopt::read(&d.cfg.adopt_dir(), UDID_B).unwrap().is_some(),
+            "unrelated controlled device's adopt stays intact"
+        );
+
+        // Case 2: same UDID_B is connected, but `current == false` (lease changed mid-resign).
+        {
+            let mut g = d.inner.lock().await;
+            let signed = fake_signed("TEAM_B_STALE", "com.example.wda.stale", 1_990_000_000, false, false);
+            assert!(d.apply_resign_outcome(&mut g, UDID_B, false, Ok(signed)).await.is_ok());
+
+            assert_eq!(g.persisted.team_id.as_deref(), Some("TEAM_B"), "stale lease must not overwrite team_id");
+            assert_eq!(g.persisted.wda_bundle.as_deref(), Some("com.example.wda.b"));
+            assert_eq!(g.persisted.profile_expires, Some(1_800_000_000));
+            assert!(!g.session.backoff.ready(Instant::now()), "stale lease must not reset backoff");
+        }
+        let log_joined = d.log.tail(10).join("\n");
+        assert!(
+            log_joined.contains(UDID_A) && log_joined.contains(UDID_B),
+            "device switch must be logged: {log_joined}"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_resign_outcome_records_bilingual_failure_without_overwriting_profile_or_clearing_dedup() {
+        const UDID: &str = "00008130-00RESIGN0000000E";
+        let d = crate::core::tests::test_daemon("resign-outcome-err");
+        seed_adopt(&d, UDID);
+
+        let req_lang =
+            if ictl_l10n::own_lang() == ictl_l10n::Lang::En { ictl_l10n::Lang::Zh } else { ictl_l10n::Lang::En };
+        let err_text = ictl_l10n::text!("模拟签名失败", "simulated signing failure");
+
+        let res = {
+            let mut g = d.inner.lock().await;
+            g.conn.set_device_for_test(Some(fake_device(&d, UDID)));
+            g.persisted.team_id = Some("TEAM_KEEP".into());
+            g.persisted.wda_bundle = Some("com.example.wda.keep".into());
+            g.persisted.profile_expires = Some(1_850_000_000);
+            assert!(g.upkeep.dedup.should_send(&Event::ResignFailed("previous".into()), Instant::now()));
+
+            ictl_l10n::scope(req_lang, d.apply_resign_outcome(&mut g, UDID, true, Err(err_text))).await
+        };
+
+        let ResignFailure::Error(err) = res.expect_err("must return ResignFailure::Error") else {
+            panic!("expected ResignFailure::Error, not Refused");
+        };
+        let err_str = err.to_string();
+        match req_lang {
+            ictl_l10n::Lang::En => assert_eq!(err_str, "simulated signing failure"),
+            ictl_l10n::Lang::Zh => assert_eq!(err_str, "模拟签名失败"),
+        }
+
+        // Persisted state keeps previous profile fields and stores the error in the daemon's own language.
+        let persisted = crate::core::Persisted::load(&d.cfg.state_file());
+        assert_eq!(persisted.team_id.as_deref(), Some("TEAM_KEEP"));
+        assert_eq!(persisted.wda_bundle.as_deref(), Some("com.example.wda.keep"));
+        assert_eq!(persisted.profile_expires, Some(1_850_000_000));
+        let recorded =
+            persisted.resign_result.as_ref().and_then(|r| r.error.as_deref()).expect("error must be persisted");
+        match ictl_l10n::own_lang() {
+            ictl_l10n::Lang::En => assert_eq!(recorded, "simulated signing failure"),
+            ictl_l10n::Lang::Zh => assert_eq!(recorded, "模拟签名失败"),
+        }
+
+        // Failure must not clear resign dedup or remove the existing detached WDA record.
+        {
+            let g = d.inner.lock().await;
+            assert!(g.upkeep.dedup.was_sent("resign"), "failure must not clear resign dedup");
+        }
+        assert!(crate::adopt::read(&d.cfg.adopt_dir(), UDID).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn resign_now_preflight_short_circuits_without_touching_signing_or_network() {
+        const UDID: &str = "00008130-00RESIGN0000000P";
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        let mut cfg = crate::config::Config::for_test(&dir);
+        // Pin an offline path so `use_cache` is false and `wda_pkg::ensure` can never hit the network.
+        cfg.wda_unsigned = Some(dir.join("offline-unsigned.ipa"));
+        let d = crate::core::tests::TestDaemon::from_parts(Daemon::new(cfg), tmp);
+
+        // 1) Auto-resign (`force=false`) with no eligible WDA device short-circuits cleanly.
+        let auto_msg = ictl_l10n::scope(ictl_l10n::Lang::En, d.resign_now(false, None, None))
+            .await
+            .expect("ineligible auto-resign returns Ok");
+        assert!(auto_msg.contains("No automatic re-sign needed"), "{auto_msg}");
+
+        // 2) Force resign with no device connected fails in preflight.
+        let no_dev = ictl_l10n::scope(ictl_l10n::Lang::En, d.resign_now(true, None, None))
+            .await
+            .expect_err("force resign without device must error");
+        assert!(no_dev.to_string().contains("Phone not connected"), "{no_dev}");
+
+        // Connect a fake offline device.
+        {
+            let mut g = d.inner.lock().await;
+            g.conn.set_device_for_test(Some(fake_device(&d, UDID)));
+        }
+
+        // 3) `g.conn.missing.is_some()` refuses before signing.
+        {
+            let mut g = d.inner.lock().await;
+            g.conn.missing = Some(crate::devices::Missing {
+                udid: UDID.into(),
+                link: ictl_device::Link::Usb,
+                since: Instant::now(),
+                was_ready: true,
+            });
+        }
+        let not_ready = ictl_l10n::scope(ictl_l10n::Lang::En, d.resign_now(true, None, None))
+            .await
+            .expect_err("missing device must fail preflight");
+        assert!(not_ready.to_string().contains("not ready"), "{not_ready}");
+        {
+            let mut g = d.inner.lock().await;
+            g.conn.missing = None;
+        }
+
+        // 4) `expect` mismatch refuses before acquiring a pass or starting signing.
+        let wrong_udid = ictl_l10n::scope(ictl_l10n::Lang::En, d.resign_now(true, Some("00008130-OTHER"), None))
+            .await
+            .expect_err("expect_udid mismatch must error");
+        assert!(wrong_udid.to_string().contains("nothing was signed"), "{wrong_udid}");
+
+        // 5) Active ResignGuard short-circuits with "Re-signing" before expect/pass checks.
+        let guard = ResignGuard::acquire(&d.resigning).expect("acquire resign guard");
+        let busy = ictl_l10n::scope(ictl_l10n::Lang::En, d.resign_now(true, Some(UDID), None))
+            .await
+            .expect("already-resigning must return Ok status message");
+        assert!(busy.contains("Re-signing"), "{busy}");
+        let busy_other = ictl_l10n::scope(ictl_l10n::Lang::En, d.resign_now(true, Some("00008130-OTHER"), None))
+            .await
+            .expect("already-resigning check precedes expect_udid check");
+        assert!(busy_other.contains("Re-signing"), "{busy_other}");
+        drop(guard);
+
+        // 6) Closed admission gate refuses preflight cleanly.
+        let _shutdown = d.gate.close_for_shutdown();
+        let closed = ictl_l10n::scope(ictl_l10n::Lang::En, d.resign_now(true, Some(UDID), None))
+            .await
+            .expect_err("closed gate must fail preflight");
+        assert!(!closed.to_string().is_empty());
     }
 }

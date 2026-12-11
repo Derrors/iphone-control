@@ -171,8 +171,71 @@ impl Daemon {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::lease::{self, Claim};
-    use ictl_device::{Device, Endpoint, Link};
+    use ictl_device::{Device, Endpoint, Link, UsbmuxdAddr};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+    async fn claim_usb(d: &crate::core::tests::TestDaemon, udid: &str, mux: Option<&std::path::Path>) {
+        let mut g = d.inner.lock().await;
+        let Claim::Got(lease) = lease::try_claim(&d.cfg.devices_dir(), udid, d.holder(&g)).unwrap() else {
+            panic!("the test device should be free");
+        };
+        d.took(&mut g, lease);
+        let ep = Endpoint { udid: udid.into(), device_id: 7, link: Link::Usb, network_address: None };
+        let dev = match mux {
+            Some(p) => Device::from_endpoint_at(&ep, UsbmuxdAddr::UnixSocket(p.to_string_lossy().into_owned())),
+            None => Device::from_endpoint(&ep),
+        };
+        g.conn.set_device_for_test(Some(dev));
+        g.conn.connected = vec![ep];
+    }
+
+    /// Reads one usbmuxd plist packet (16-byte LE header + payload) and returns its tag.
+    async fn read_mux_tag(stream: &mut tokio::net::UnixStream) -> u32 {
+        let mut hdr = [0u8; 16];
+        stream.read_exact(&mut hdr).await.unwrap();
+        let len = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+        let tag = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+        let mut payload = vec![0u8; len.saturating_sub(16)];
+        stream.read_exact(&mut payload).await.unwrap();
+        tag
+    }
+
+    async fn write_mux_xml(stream: &mut tokio::net::UnixStream, tag: u32, xml: &[u8]) {
+        let total = (16 + xml.len()) as u32;
+        let mut buf = Vec::with_capacity(total as usize);
+        buf.extend_from_slice(&total.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes()); // version = 1 (plist)
+        buf.extend_from_slice(&8u32.to_le_bytes()); // message = Plist
+        buf.extend_from_slice(&tag.to_le_bytes());
+        buf.extend_from_slice(xml);
+        stream.write_all(&buf).await.unwrap();
+    }
+
+    /// Replies to `ListDevices` with one USB device matching `device_id` and `udid`.
+    async fn write_mux_devices(stream: &mut tokio::net::UnixStream, tag: u32, device_id: u32, udid: &str) {
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <plist version=\"1.0\"><dict><key>DeviceList</key><array><dict>\
+             <key>DeviceID</key><integer>{device_id}</integer>\
+             <key>MessageType</key><string>Attached</string>\
+             <key>Properties</key><dict>\
+             <key>ConnectionType</key><string>USB</string>\
+             <key>DeviceID</key><integer>{device_id}</integer>\
+             <key>SerialNumber</key><string>{udid}</string>\
+             </dict></dict></array></dict></plist>"
+        );
+        write_mux_xml(stream, tag, xml.as_bytes()).await;
+    }
+
+    /// Replies with a usbmuxd `Result` packet (`Number = 0`), turning the Unix socket into the bridged TCP stream.
+    async fn write_mux_ok(stream: &mut tokio::net::UnixStream, tag: u32) {
+        const XML: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+            <plist version=\"1.0\"><dict><key>MessageType</key><string>Result</string>\
+            <key>Number</key><integer>0</integer></dict></plist>";
+        write_mux_xml(stream, tag, XML).await;
+    }
 
     #[tokio::test]
     async fn a_lease_for_the_wireless_phone_does_not_allow_a_wda_bridge() {
@@ -194,5 +257,211 @@ mod tests {
         let error = d.open_forward(udid).await.err().expect("Wi-Fi bridge refused");
         assert!(error.contains("USB"), "{error}");
         assert_eq!(d.gate.in_progress(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forwards_end_all_wakes_and_waits_for_open_handles_or_returns_false_on_timeout() {
+        let forwards = Arc::new(Forwards::default());
+        assert!(forwards.end_all().await, "no open forwards returns true immediately");
+
+        // Two open handles close promptly once `ended` fires -> end_all returns true.
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            let f = forwards.clone();
+            let h = f.open();
+            tasks.push(tokio::spawn(async move {
+                f.ended(h.1).await;
+                drop(h);
+            }));
+        }
+        assert_eq!(forwards.open.load(Ordering::SeqCst), 2);
+        assert!(forwards.end_all().await, "closing handles must unblock end_all");
+        assert_eq!(forwards.open.load(Ordering::SeqCst), 0);
+        for t in tasks {
+            t.await.unwrap();
+        }
+
+        // A handle that refuses to drop causes end_all to time out after END_WAIT and return false.
+        let stuck = forwards.open();
+        let start = tokio::time::Instant::now();
+        assert!(!forwards.end_all().await, "stuck forward must make end_all return false");
+        assert!(start.elapsed() >= END_WAIT, "must wait END_WAIT before giving up: {:?}", start.elapsed());
+        assert_eq!(forwards.open.load(Ordering::SeqCst), 1);
+        drop(stuck);
+        assert!(forwards.end_all().await, "once dropped, end_all succeeds again");
+    }
+
+    #[tokio::test]
+    async fn open_forward_refuses_when_task_active_wrong_device_waiting_or_invalidated_usb() {
+        let d = crate::core::tests::test_daemon("forward-guards");
+        let udid = "00008130-00000000000000AA";
+        claim_usb(&d, udid, None).await;
+
+        // 1) Active task blocks opening a WDA bridge.
+        let (task, _token) = d.tasks.open("running task", "test", Some(udid), vec![], None).unwrap();
+        let err = d.open_forward(udid).await.err().expect("active task must refuse bridge");
+        assert!(err.contains("任务") || err.contains("task"), "{err}");
+        assert_eq!(d.gate.in_progress(), 0);
+        task.end(ictl_tasks::End::Completed, "done");
+
+        // 2) Wrong UDID is refused.
+        let err = d.open_forward("00008130-00000000000000BB").await.err().expect("wrong UDID refused");
+        assert!(err.contains("00008130-00000000000000BB"), "{err}");
+        assert_eq!(d.gate.in_progress(), 0);
+
+        // 3) Waiting/missing connection is refused.
+        d.inner.lock().await.conn.missing = Some(crate::devices::Missing {
+            udid: udid.into(),
+            link: Link::Usb,
+            since: std::time::Instant::now(),
+            was_ready: true,
+        });
+        let err = d.open_forward(udid).await.err().expect("waiting device refused");
+        assert!(err.contains("USB"), "{err}");
+        assert_eq!(d.gate.in_progress(), 0);
+        d.inner.lock().await.conn.missing = None;
+
+        // 4) Invalidated USB route (usbmuxd watch saw disconnect) is refused.
+        d.mux_session.send_modify(|g| *g += 1);
+        let err = d.open_forward(udid).await.err().expect("invalidated USB route refused");
+        assert!(err.contains("USB"), "{err}");
+        assert_eq!(d.gate.in_progress(), 0);
+    }
+
+    #[tokio::test]
+    async fn open_forward_releases_selection_latch_during_connect_and_cancels_on_end_all_or_revocation() {
+        let d = crate::core::tests::test_daemon("forward-cancel");
+        let udid = "00008130-00000000000000AA";
+        let mux_sock = d.path().join("usbmuxd.sock");
+        let listener = tokio::net::UnixListener::bind(&mux_sock).unwrap();
+        let accepted = Arc::new(tokio::sync::Notify::new());
+        let accepted_srv = accepted.clone();
+        let mux_server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((conn, _)) = listener.accept().await {
+                accepted_srv.notify_one();
+                held.push(conn);
+            }
+        });
+        claim_usb(&d, udid, Some(&mux_sock)).await;
+
+        // 1) Stalled connect_port does not hold the selection latch and cancels cleanly on forwards.end_all().
+        let d_arc = d.clone();
+        let handle = tokio::spawn(async move { d_arc.open_forward(udid).await.map(|_| ()) });
+        tokio::time::timeout(Duration::from_secs(2), accepted.notified()).await.expect("connect_port dialed usbmuxd");
+
+        // Selection latch must be free while connect_port is in flight.
+        let lock = tokio::time::timeout(Duration::from_millis(200), d.lock_select_inner())
+            .await
+            .expect("selection latch must be released before connect_port I/O");
+        drop(lock);
+
+        assert!(d.forwards.end_all().await, "end_all cancels stalled open_forward and waits for Open drop");
+        let err = handle.await.unwrap().expect_err("open_forward must fail when task opens");
+        assert!(err.contains("任务打开") || err.contains("task opened"), "{err}");
+        assert_eq!(d.gate.in_progress(), 0);
+
+        // 2) Revoking streams cancels an in-flight connect_port with switching().
+        let d_arc = d.clone();
+        let handle2 = tokio::spawn(async move { d_arc.open_forward(udid).await.map(|_| ()) });
+        tokio::time::timeout(Duration::from_secs(2), accepted.notified()).await.expect("second connect_port dialed");
+
+        d.gate.revoke_streams();
+        let err2 = tokio::time::timeout(Duration::from_secs(2), handle2)
+            .await
+            .expect("revocation must cancel open_forward promptly")
+            .unwrap()
+            .expect_err("stream revocation must cancel open_forward");
+        assert_eq!(err2, crate::admission::switching());
+        assert_eq!(d.gate.in_progress(), 0);
+        assert_eq!(d.forwards.open.load(Ordering::SeqCst), 0);
+
+        mux_server.abort();
+        let _ = mux_server.await;
+    }
+
+    #[tokio::test]
+    async fn wda_forward_relays_bytes_bidirectionally_and_closes_on_end_all_route_change_and_error() {
+        let d = crate::core::tests::test_daemon("forward-relay");
+        let udid = "00008130-00000000000000AA";
+        let mux_sock = d.path().join("usbmuxd.sock");
+        let listener = tokio::net::UnixListener::bind(&mux_sock).unwrap();
+
+        // Mock usbmuxd that handles ListDevices + Connect and turns the socket into a raw WDA echo server.
+        let mux_server = tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let list_tag = read_mux_tag(&mut conn).await;
+                    write_mux_devices(&mut conn, list_tag, 7, udid).await;
+                    let connect_tag = read_mux_tag(&mut conn).await;
+                    write_mux_ok(&mut conn, connect_tag).await;
+                    let mut buf = [0u8; 256];
+                    if let Ok(n) = conn.read(&mut buf).await
+                        && n > 0
+                    {
+                        let mut reply = b"ECHO:".to_vec();
+                        reply.extend_from_slice(&buf[..n]);
+                        let _ = conn.write_all(&reply).await;
+                    }
+                    // Keep the phone side open until the daemon closes the forward.
+                    let _ = conn.read(&mut buf).await;
+                });
+            }
+        });
+        claim_usb(&d, udid, Some(&mux_sock)).await;
+
+        // 1) Happy path: relays bytes in both directions and tears down cleanly on forwards.end_all().
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let (srv_r, srv_w) = server.into_split();
+        let d_arc = d.clone();
+        let fwd = tokio::spawn(async move { d_arc.wda_forward(BufReader::new(srv_r), srv_w, udid).await });
+
+        let (cli_r, mut cli_w) = client.into_split();
+        let mut cli_r = BufReader::new(cli_r);
+        let mut header = String::new();
+        cli_r.read_line(&mut header).await.unwrap();
+        let resp: Response = serde_json::from_str(&header).unwrap();
+        assert!(matches!(resp, Response::Text { ref text, .. } if text == "streaming"), "{resp:?}");
+
+        cli_w.write_all(b"ping-wda").await.unwrap();
+        let mut got = [0u8; 13];
+        cli_r.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ECHO:ping-wda");
+
+        assert!(d.forwards.end_all().await, "end_all closes active wda_forward");
+        tokio::time::timeout(Duration::from_secs(2), fwd).await.expect("wda_forward exited").unwrap();
+        assert_eq!(d.gate.in_progress(), 0);
+        assert_eq!(d.forwards.open.load(Ordering::SeqCst), 0);
+
+        // 2) Route change (mjpeg_route.send_replace) closes an active forward promptly.
+        let (client2, server2) = tokio::net::UnixStream::pair().unwrap();
+        let (srv_r2, srv_w2) = server2.into_split();
+        let d_arc = d.clone();
+        let fwd2 = tokio::spawn(async move { d_arc.wda_forward(BufReader::new(srv_r2), srv_w2, udid).await });
+        let mut cli_r2 = BufReader::new(client2);
+        let mut header2 = String::new();
+        cli_r2.read_line(&mut header2).await.unwrap();
+        assert!(header2.contains("streaming"), "{header2}");
+
+        d.mjpeg_route.send_replace(None);
+        tokio::time::timeout(Duration::from_secs(2), fwd2).await.expect("route change closes forward").unwrap();
+        assert_eq!(d.gate.in_progress(), 0);
+        assert_eq!(d.forwards.open.load(Ordering::SeqCst), 0);
+
+        // 3) Refused open_forward writes a single Response::Error JSON line and returns.
+        let (client3, server3) = tokio::net::UnixStream::pair().unwrap();
+        let (srv_r3, srv_w3) = server3.into_split();
+        d.wda_forward(BufReader::new(srv_r3), srv_w3, "00008130-WRONG-UDID").await;
+        let mut cli_r3 = BufReader::new(client3);
+        let mut err_line = String::new();
+        cli_r3.read_line(&mut err_line).await.unwrap();
+        let err_resp: Response = serde_json::from_str(&err_line).unwrap();
+        assert!(
+            matches!(err_resp, Response::Error { ref message, .. } if message.contains("00008130-WRONG-UDID")),
+            "{err_resp:?}"
+        );
+
+        mux_server.abort();
+        let _ = mux_server.await;
     }
 }

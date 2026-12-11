@@ -517,6 +517,16 @@ impl Daemon {
         if resign_device.identity_failed() {
             self.maybe_block_identity(g).await;
         }
+        self.apply_resign_outcome(g, &signed_udid, current, r).await
+    }
+
+    async fn apply_resign_outcome(
+        &self,
+        g: &mut Inner,
+        signed_udid: &str,
+        current: bool,
+        r: Result<ictl_sign::Signed, ictl_l10n::Text>,
+    ) -> Result<String, ResignFailure> {
         let r = match r {
             Ok(s) => {
                 if s.new_certificate {
@@ -536,11 +546,11 @@ impl Daemon {
                 // 刚用它签成功，本机的证书肯定在团队里
                 g.upkeep.own_cert = Some((Instant::now(), true));
                 let exp = s.profile.expires.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-                self.forget_detached_for(&signed_udid);
+                self.forget_detached_for(signed_udid);
                 g.persisted.record_resign(now_secs(), None);
                 // what was signed describes that device: written only while it is still the one held (the lease of
                 // then); otherwise the device controlled now keeps its own, and the next check looks at it again
-                let here = current && g.conn.device().is_some_and(|d| d.udid.eq_ignore_ascii_case(&signed_udid));
+                let here = current && g.conn.device().is_some_and(|d| d.udid.eq_ignore_ascii_case(signed_udid));
                 if here {
                     g.persisted.team_id = Some(s.team_id);
                     g.persisted.wda_bundle = Some(s.bundle_id);

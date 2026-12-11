@@ -63,6 +63,31 @@ impl Kept {
     }
 }
 
+/// Runs a read-only query against a kept connection if a fresh one is held (bounded by [`KEPT_TRY`]), falling back to
+/// `fresh` on cold/expired/failed/timed-out attempts and keeping the resulting connection on success.
+async fn query_kept<C, T, FF>(
+    mut take: impl FnMut() -> Option<Held<C>>,
+    mut put: impl FnMut(Held<C>),
+    now: impl Fn() -> Instant,
+    try_kept: impl AsyncFnOnce(&mut C) -> Option<T>,
+    fresh: impl FnOnce() -> FF,
+) -> Result<T>
+where
+    FF: std::future::Future<Output = Result<(C, T)>>,
+{
+    let held = take().filter(|h| h.fresh_at(now()));
+    if let Some(mut h) = held
+        && let Ok(Some(val)) = tokio::time::timeout(KEPT_TRY, try_kept(&mut h.client)).await
+    {
+        h.used = now();
+        put(h);
+        return Ok(val);
+    }
+    let (client, val) = fresh().await?;
+    put(Held { client, used: now() });
+    Ok(val)
+}
+
 impl Device {
     /// The kept connections, locked only to take one out or put one back (never across a query)
     fn kept(&self) -> std::sync::MutexGuard<'_, Kept> {
@@ -73,49 +98,44 @@ impl Device {
     /// developer disk image doesn't implement CoreDevice's lock state). A phone without a passcode never reads as
     /// locked. The session is kept for the next time
     pub async fn passcode_locked(&self) -> Result<bool> {
-        let held = self.kept().lockdown.take().filter(Held::fresh);
-        if let Some(mut h) = held
-            && let Ok(Ok(v)) = tokio::time::timeout(KEPT_TRY, h.client.get_value(Some("PasswordProtected"), None)).await
-            && let Some(locked) = v.as_boolean()
-        {
-            h.used = Instant::now();
-            self.kept().lockdown = Some(h);
-            return Ok(locked);
-        }
-        let (client, locked) =
-            limit(ictl_l10n::text!("查锁屏状态", "check the lock state"), Duration::from_secs(5), async {
-                let mut lockdown = LockdownClient::connect(&*self.provider).await?;
-                // asked without a session, lockdown answers "this request was prohibited"
-                let pairing = idevice::provider::IdeviceProvider::get_pairing_file(&*self.provider).await?;
-                lockdown.start_session(&pairing).await?;
-                let v = lockdown.get_value(Some("PasswordProtected"), None).await?;
-                let locked = v.as_boolean().ok_or_else(|| DeviceError::Idevice(format!("PasswordProtected: {v:?}")))?;
-                Ok((lockdown, locked))
-            })
-            .await?;
-        self.kept().lockdown = Some(Held { client, used: Instant::now() });
-        Ok(locked)
+        query_kept(
+            || self.kept().lockdown.take(),
+            |h| self.kept().lockdown = Some(h),
+            Instant::now,
+            async |client| client.get_value(Some("PasswordProtected"), None).await.ok()?.as_boolean(),
+            || {
+                limit(ictl_l10n::text!("查锁屏状态", "check the lock state"), Duration::from_secs(5), async {
+                    let mut lockdown = LockdownClient::connect(&*self.provider).await?;
+                    // asked without a session, lockdown answers "this request was prohibited"
+                    let pairing = idevice::provider::IdeviceProvider::get_pairing_file(&*self.provider).await?;
+                    lockdown.start_session(&pairing).await?;
+                    let v = lockdown.get_value(Some("PasswordProtected"), None).await?;
+                    let locked =
+                        v.as_boolean().ok_or_else(|| DeviceError::Idevice(format!("PasswordProtected: {v:?}")))?;
+                    Ok((lockdown, locked))
+                })
+            },
+        )
+        .await
     }
 
     /// SpringBoard reports the four interface orientations separately, even when WDA lacks /rotation. The connection is
     /// kept for the next time
     pub async fn interface_rotation(&self) -> Result<Option<Rotation>> {
-        let held = self.kept().springboard.take().filter(Held::fresh);
-        if let Some(mut h) = held
-            && let Ok(Ok(o)) = tokio::time::timeout(KEPT_TRY, h.client.get_interface_orientation()).await
-        {
-            h.used = Instant::now();
-            self.kept().springboard = Some(h);
-            return Ok(rotation_from_interface(o));
-        }
-        let (client, o): (SpringBoardServicesClient, InterfaceOrientation) =
-            limit(ictl_l10n::text!("读界面方向", "read interface orientation"), Duration::from_secs(2), async {
-                let mut springboard = SpringBoardServicesClient::connect(&*self.provider).await?;
-                let o = springboard.get_interface_orientation().await?;
-                Ok((springboard, o))
-            })
-            .await?;
-        self.kept().springboard = Some(Held { client, used: Instant::now() });
+        let o: InterfaceOrientation = query_kept(
+            || self.kept().springboard.take(),
+            |h| self.kept().springboard = Some(h),
+            Instant::now,
+            async |client| client.get_interface_orientation().await.ok(),
+            || {
+                limit(ictl_l10n::text!("读界面方向", "read interface orientation"), Duration::from_secs(2), async {
+                    let mut springboard = SpringBoardServicesClient::connect(&*self.provider).await?;
+                    let o = springboard.get_interface_orientation().await?;
+                    Ok((springboard, o))
+                })
+            },
+        )
+        .await?;
         Ok(rotation_from_interface(o))
     }
 

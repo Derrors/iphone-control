@@ -383,7 +383,12 @@ pub(super) async fn settle_from_feed(
     t0: Instant,
     max: Duration,
 ) -> Option<(String, Vec<u8>)> {
-    let decoder = acquire_decoder(slot, feed)?;
+    acquire_decoder(slot, feed)?;
+    run_settle_on_slot(slot, t0, max).await
+}
+
+async fn run_settle_on_slot(slot: &mut Option<FeedDecoder>, t0: Instant, max: Duration) -> Option<(String, Vec<u8>)> {
+    let decoder = slot.as_mut()?;
     let (epoch, mut last_seq, mut last_lag, _guard) = decoder.begin_use();
     let deadline = t0 + max;
     let first_deadline = (Instant::now() + FIRST_FRAME_TIMEOUT).min(deadline);
@@ -485,7 +490,12 @@ pub(super) async fn settle_from_feed(
 /// Returns `Some(true)` if moving on a mostly blank screen, `Some(false)` if still or busy, and `None` when the
 /// feed/decoder is unavailable so the caller can fall back to CoreDevice PNG capture.
 pub(super) async fn motion_from_feed(slot: &mut Option<FeedDecoder>, feed: ScreenFeed) -> Option<bool> {
-    let decoder = acquire_decoder(slot, feed)?;
+    acquire_decoder(slot, feed)?;
+    run_motion_on_slot(slot).await
+}
+
+async fn run_motion_on_slot(slot: &mut Option<FeedDecoder>) -> Option<bool> {
+    let decoder = slot.as_mut()?;
     let (epoch, mut last_seq, mut last_lag, _guard) = decoder.begin_use();
     let mut deadline = Instant::now() + FIRST_FRAME_TIMEOUT + MOTION_SAMPLE_GAP;
     let first_deadline = Instant::now() + FIRST_FRAME_TIMEOUT;

@@ -2160,4 +2160,119 @@ mod tests {
         assert_eq!(tolerant, vec![TEST_VPS]);
         assert!(!is_param_only_payload(&truncated));
     }
+
+    #[test]
+    fn hevc_fu_single_packet_start_and_end_reassembles_and_clears_active() {
+        let mut p = VideoPipeline::new();
+        let init = build_ap(&[TEST_VPS, TEST_SPS, TEST_PPS, &[0x28, 0x01, 0x91]]);
+        assert_eq!(p.push(1, 100, true, &init, true).len(), 1);
+        assert!(!p.take_keyframe_wanted());
+
+        // Single-packet FU with both S=1 and E=1 (FU header = 0x80 | 0x40 | FuType=1 = 0xC1),
+        // carrying non-zero LayerId/TID bits ([0x63, 0x15]) to verify RFC 7798 header reconstruction.
+        let fu_se = [0x63u8, 0x15, 0xC1, 0x90, 0xAA, 0xBB];
+        let out = p.push(2, 200, true, &fu_se, true);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].ack_ts, Some(200));
+        let frame = out[0].frame.as_ref().expect("single-packet S+E FU must emit a frame");
+        assert!(!frame.key);
+        assert_eq!(
+            nal_units(&frame.data),
+            vec![[0, 0, 0, 1, 0x03, 0x15, 0x90, 0xAA, 0xBB].as_slice()],
+            "reconstructed NAL must preserve F/LayerId/TID and replace type with FuType"
+        );
+        assert!(!p.fu_active, "S+E FU must clear fu_active immediately");
+        assert!(p.fu_buffer.is_empty(), "S+E FU must clear fu_buffer immediately");
+        assert!(!p.take_keyframe_wanted());
+    }
+
+    #[test]
+    fn hevc_fu_overflow_drops_frame_without_ack_and_recovers_on_next_frame() {
+        let mut p = VideoPipeline::new();
+        let init = build_ap(&[TEST_VPS, TEST_SPS, TEST_PPS, &[0x28, 0x01, 0x91]]);
+        assert_eq!(p.push(1, 100, true, &init, true).len(), 1);
+        assert!(!p.take_keyframe_wanted());
+
+        // FU start carries half of MAX_FRAME_BYTES (first_slice = 1); continuation pushes total past MAX_FRAME_BYTES.
+        let mut fu_start = vec![0x62u8, 0x01, 0x81, 0x90];
+        fu_start.resize(3 + MAX_FRAME_BYTES / 2, 0x11);
+        assert!(p.push(2, 200, false, &fu_start, true).is_empty());
+        assert!(p.fu_active);
+
+        let mut fu_cont = vec![0x62u8, 0x01, 0x01];
+        fu_cont.resize(3 + MAX_FRAME_BYTES / 2 + 16, 0x22);
+        assert!(p.push(3, 200, false, &fu_cont, true).is_empty());
+        assert!(!p.fu_active, "FU overflow must reset fu_active");
+        assert!(p.fu_buffer.is_empty(), "FU overflow must clear fu_buffer");
+        assert!(p.take_keyframe_wanted(), "FU overflow must request a fresh keyframe");
+
+        // Closing the overflowed timestamp with marker=true must emit nothing and must not ACK ts 200.
+        let trailing_on_overflow = p.push(4, 200, true, &[0x02, 0x01, 0x90, 0x33], true);
+        assert!(trailing_on_overflow.is_empty(), "overflowed frame must neither emit nor ACK");
+
+        // The next clean frame recovers and ACKs normally.
+        let next = p.push(5, 300, true, &[0x02, 0x01, 0x95, 0x44], true);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].ack_ts, Some(300));
+        let f = next[0].frame.as_ref().expect("next frame after FU overflow");
+        assert_eq!(nal_units(&f.data), vec![[0, 0, 0, 1, 0x02, 0x01, 0x95, 0x44].as_slice()]);
+        assert!(!p.take_keyframe_wanted());
+    }
+
+    #[test]
+    fn hevc_marker_during_active_fu_drops_partial_frame_without_ack_and_requests_keyframe() {
+        let mut p = VideoPipeline::new();
+        let init = build_ap(&[TEST_VPS, TEST_SPS, TEST_PPS, &[0x28, 0x01, 0x91]]);
+        assert_eq!(p.push(1, 100, true, &init, true).len(), 1);
+        assert!(!p.take_keyframe_wanted());
+
+        // Frame 2 starts with a complete leading slice, followed by an FU whose end fragment never arrives
+        // before RTP marker=true closes the frame.
+        let slice1 = [0x02u8, 0x01, 0x90, 0x11];
+        let fu_start_no_end = [0x62u8, 0x01, 0x81, 0x20, 0x22];
+        assert!(p.push(2, 200, false, &slice1, true).is_empty());
+        let closed = p.push(3, 200, true, &fu_start_no_end, true);
+        assert!(closed.is_empty(), "marker while FU is still active must drop the partial frame without ACK");
+        assert!(!p.fu_active, "marker during active FU must reset fu_active");
+        assert!(p.fu_buffer.is_empty(), "marker during active FU must clear fu_buffer");
+        assert!(p.take_keyframe_wanted(), "marker during active FU must request a fresh keyframe");
+
+        // Follow-up clean frame emits only its own slice without leaking slice1 from aborted ts 200.
+        let next = p.push(4, 300, true, &[0x02, 0x01, 0x95, 0x33], true);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].ack_ts, Some(300));
+        let f = next[0].frame.as_ref().expect("clean frame after marker-aborted FU");
+        assert_eq!(nal_units(&f.data), vec![[0, 0, 0, 1, 0x02, 0x01, 0x95, 0x33].as_slice()]);
+        assert!(!p.take_keyframe_wanted());
+    }
+
+    #[test]
+    fn hevc_midstream_orphan_fu_continuation_aborts_frame_skips_timestamp_and_recovers() {
+        let mut p = VideoPipeline::new();
+        let init = build_ap(&[TEST_VPS, TEST_SPS, TEST_PPS, &[0x28, 0x01, 0x91]]);
+        assert_eq!(p.push(1, 100, true, &init, true).len(), 1);
+        assert!(!p.take_keyframe_wanted());
+
+        // Frame 2 delivers slice 1, then an orphan FU continuation (S=0, E=0 while !fu_active).
+        assert!(p.push(2, 200, false, &[0x02, 0x01, 0x90, 0x11], true).is_empty());
+        let orphan = [0x62u8, 0x01, 0x01, 0xAA, 0xBB];
+        assert!(p.push(3, 200, false, &orphan, true).is_empty());
+        assert_eq!(p.skip_corrupt_ts, Some(200), "orphan FU must mark the entire timestamp corrupt");
+        assert!(p.take_keyframe_wanted(), "orphan FU must request a fresh keyframe");
+
+        // Any remaining packet carrying the same corrupt timestamp (even a valid single NAL with marker=true)
+        // must be skipped without emitting or ACKing ts 200.
+        let late_same_ts = p.push(4, 200, true, &[0x02, 0x01, 0xA0, 0xCC], true);
+        assert!(late_same_ts.is_empty(), "remaining packets of corrupt timestamp must not emit or ACK");
+        assert_eq!(p.skip_corrupt_ts, Some(200));
+
+        // Contiguous transition to a new timestamp clears skip_corrupt_ts and emits cleanly.
+        let next = p.push(5, 300, true, &[0x02, 0x01, 0x95, 0xDD], true);
+        assert_eq!(p.skip_corrupt_ts, None);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].ack_ts, Some(300));
+        let f = next[0].frame.as_ref().expect("clean frame after orphan FU timestamp");
+        assert_eq!(nal_units(&f.data), vec![[0, 0, 0, 1, 0x02, 0x01, 0x95, 0xDD].as_slice()]);
+        assert!(!p.take_keyframe_wanted());
+    }
 }

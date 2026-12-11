@@ -41,6 +41,14 @@ iphone-control doctor    # 逐层检查，每项失败都给出修复办法
 - **充电时大约每分钟断开一次：** 手机开着「设置 → 电池 → 充电 → 80% 上限」时，在 80% 附近反复开始、停止充电，每次 USB-C 重新协商供电都会让 USB 断开 3～5 秒。用来做自动化的手机把上限改成 100%。
 - **Mac 上：** usbmuxd 是系统自带的，`doctor` 报连不上时运行 `sudo launchctl kickstart -k system/com.apple.usbmuxd`。见 [macOS](../deploy/macos)。
 
+## Wi-Fi 无线控制排障 {#wifi}
+
+- **拔线后设备消失或搜不到：** 手机与主机必须在同一局域网子网内，且路由器未开启客户端 / AP 隔离；Linux 上在容器里运行时需用 `--network host`。Linux 默认由守护进程自行发现无线设备，macOS 默认经系统 usbmuxd 发现（由 `ICTL_WIFI_DISCOVERY` 控制，见[配置](../guide/configuration)）。macOS 上拔线后消失时，请先用 USB 接回，在 Finder 打开该 iPhone 的「通用」，勾选「接入 Wi-Fi 时显示此 iPhone」并点击「应用」。
+- **收到「Wi-Fi 离线」通知（`offline`）：** iPhone/iPad 锁屏休眠后可能关闭或暂停 Wi-Fi 监听（Wi-Fi 离线与 USB 离线共用 `offline` 通知，仅文案不同）。点亮/唤醒手机屏幕或插回数据线即可自动恢复。
+- **收到「Wi-Fi 连接已停用」安全告警（`wifi-identity`）：** 无线 TLS 握手时对端证书公钥与 `wifi on` 时记录的设备公钥不匹配（可能遇到中间人攻击、IP 被别台设备复用或手机重配）。守护进程会立刻阻断该设备的无线连接；请先用 USB 接回核对，确认无误后重新配对并运行 `iphone-control wifi on`。
+- **iOS 17–26 在 USB 与 Wi-Fi 间切换时短暂失败：** 换线后 WDA 需重新启动（约 10–60 秒），期间操作会失败；WDA 只绑定在认证隧道内，局域网其他主机无法直连。
+- **进一步诊断：** 运行 `iphone-control wifi` 查看已授权的无线设备，运行 `iphone-control doctor` 逐层检查网络发现、配对记录与连接状态。
+
 ## 原生控制准备不好 {#native-control}
 
 iOS 27 及以上默认原生控制，只要配对、开发者模式、开发者镜像和无障碍服务。`status` 一直是「准备手机失败」时：
@@ -75,10 +83,11 @@ iOS 27 及以上默认原生控制，只要配对、开发者模式、开发者�
 - **操作报错说 WDA 连接中途断开：** 请求已经发出，动作可能已经做了，为免点两次、输两遍不会重做。先截图确认。
 - **点了没反应：** 可能有系统弹窗挡着，工具结果里会提示「屏幕上有系统弹窗…」，先点掉它。
 - **输入的字不全：** `iphone_type_text` 会读回核对并补上；仍提示对不上时，说明 App 在输入过程中改写了输入框，分几段输入。
+- **控制台里用 Codex / Claude Code 跑任务报错或不读 `~/.codex/config.toml`：** 控制台启动的内置 Agent 均运行在隔离模式下（仅允许手机 MCP 工具，不开放本机文件/shell）。Codex 需升级到 `>= 0.160.0`，且控制台会忽略 `~/.codex/config.toml`、仅通过 `IPHONE_CONTROL_CODEX_*` 环境变量配置模型/提供商（见[配置](../guide/configuration)）；Claude Code 屏蔽内置工具、hooks、自动记忆和 Chrome 扩展，但沿用本机登录态与提供商配置。
 
 ## 打开控制台要登录、提示「令牌不对」
 
-所有经 HTTP 的访问都要登录，本机也一样。在接着手机的机器上运行 `iphone-control viewer token`，点开它打印的链接（或者在登录页粘贴令牌）。之前登录过、现在又回到登录页，是令牌被换掉或删掉了（`viewer token show <名字> --new`、`remove`）。一分钟里输错 20 次后，这一分钟内错的令牌一律被拒（提示稍后再试），正确的令牌照样能登录，别人乱试挡不住你。只读令牌能看不能操作，页面上会显示「只读」。见[控制台与远程使用](../guide/remote)。
+所有经 HTTP 的访问都要登录，本机也一样。在接着手机的机器上运行 `iphone-control viewer token`，点开它打印的链接（或者在登录页粘贴令牌）。之前登录过、现在又回到登录页，可能是令牌被换掉或删掉了（`viewer token show <名字> --new`、`remove`），或是升级后旧版 `v1`/`v2` cookie 已停用（重新登录一次获取 30 天 `v3` cookie 即可）。一分钟里输错 20 次后，这一分钟内错的令牌一律被拒（提示稍后再试），正确的令牌照样能登录，别人乱试挡不住你。只读令牌能看不能操作，页面上会显示「只读」。见[控制台与远程使用](../guide/remote)。
 
 ## 局域网打开控制台时提示证书不受信任
 

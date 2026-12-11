@@ -12,8 +12,8 @@ MCP 服务提供 18 个工具，开启[开发者工具](#开发者工具-显式�
 |---|---|
 | `iphone_status` | 是否就绪、控制方式（原生或 WDA）、是否锁屏、前台 App、屏幕尺寸 |
 | `iphone_screenshot` | 截图；给出 `x`、`y`、`width`、`height` 时只返回这块区域的放大图，看清小字和小图标 |
-| `iphone_list_elements` | 列出屏幕上带文字的元素：类型、文字、中心点、尺寸；`filter` 可按文字或类型筛选。结构化输出含 `matched_count`（本次读到且匹配的元素数）和 `truncated`（是否受 `limit` 截断）；操作和批量的 `then: "elements"` 也返回这两个字段 |
-| `iphone_wait_for` | 默认等文字出现。`state: "disappeared"` 等当前界面不再匹配。输入框里正在编辑的字不计入匹配。`timeout` 默认 5 秒，最多 30 秒 |
+| `iphone_list_elements` | 列出屏幕上带文字的元素：类型、文字、中心点、尺寸；`filter` 可按文字或类型筛选。结构化输出含 `matched_count`（本次读到且匹配的元素数）和 `truncated`（是否受 `limit` 截断）；原生读树提前截断时还会返回 `incomplete: true` 与 `incomplete_reason`（`element_limit` / `timeout` / `depth_limit` / `unreadable` / `overlays_incomplete`）。操作和批量的 `then: "elements"` 也返回这些字段 |
+| `iphone_wait_for` | 默认等文字出现，支持 `kind`（元素类型）、`id`（精确 accessibility identifier）与 `match`（`auto` / `exact` / `contains`）；传入 `kind` 或 `id` 时 `text` 可为空字符串。`state: "disappeared"` 等当前界面不再匹配。输入框里正在编辑的字不计入匹配。`timeout` 默认 5 秒，最多 30 秒 |
 | `iphone_list_apps` | 已安装的 App；只读，没有 `then` |
 
 开启[自动解锁](./auto-unlock)时，手机锁着的话，`iphone_screenshot`、`iphone_list_elements`、`iphone_wait_for` 也会先解锁。这些工具标为「只读」，指的是不改界面内容。`iphone_status`、`iphone_list_apps` 不会解锁。
@@ -24,9 +24,9 @@ MCP 服务提供 18 个工具，开启[开发者工具](#开发者工具-显式�
 |---|---|
 | `iphone_tap` | 按坐标点击；`count` 在同一点连点（双击、要短时间内连点几下的入口） |
 | `iphone_scroll_collect` | 逐屏滚动收集列表行，支持按文字过滤和看到目标就停止。默认在屏幕正中滑动；iPad 分栏界面（设置、邮件）用 `x` 指定滚动哪一栏，比如左栏。操作被暂停或接管时，仍连接的客户端会收到已读到的行和停止原因 `interrupted`。手机停留在最后一屏。 |
-| `iphone_tap_element` | 按文字点击；中心被悬浮栏、键盘挡住时改点露出来的部分，整个被挡住就不点。带 `scroll`（`down` / `up`）时，屏幕上没有就慢慢边滑边找，找到就点，滑到底或滑满 `max_scrolls`（默认 8）次为止 |
+| `iphone_tap_element` | 按文字点击，支持 `kind`（元素类型）、`id`（精确 accessibility identifier）与 `match`（`auto` / `exact` / `contains`；传入 `kind` 或 `id` 时 `text` 可为空字符串）；中心被悬浮栏、键盘挡住时改点露出来的部分，整个被挡住就不点。带 `scroll`（`down` / `up`）时，屏幕上没有就慢慢边滑边找，找到就点，滑到底或滑满 `max_scrolls`（默认 8）次为止 |
 | `iphone_long_press` | 长按；`seconds` 默认 1，最多 10 |
-| `iphone_swipe` | 滑动；列表停稳后才返回。`seconds` 默认 0.3，最多 10。`hold` 先在起点按住几秒再移动，用来拖动要先长按才拿得起来的东西（主屏幕图标、可排序的列表项），0.6 左右即可 |
+| `iphone_swipe` | 滑动；列表停稳后才返回。`seconds` 默认 0.3，最多 10。`hold` 先在起点按住几秒再移动，用来拖动要先长按才拿得起来的东西（主屏幕图标、可排序的列表项），0.6 左右即可；`seconds + hold` 总计不超过 10 秒 |
 | `iphone_type_text` | 在当前输入框输入文字（支持中文），输完读回核对，丢字会补上；`submit` 时按回车。`replace: true` 替换当前普通输入框的全文（`text` 为空时清空），核对全文后才会按回车；原生控制下先选中原文再粘贴覆盖，失败时原文还在，经 WDA 时先清空输入框，清空后失败原文就没了 |
 | `iphone_press_button` | `home`、`volume_up`、`volume_down`、`lock` |
 | `iphone_launch_app` / `iphone_terminate_app` | 启动 / 结束 App，可以用名字（如「设置」）或 Bundle ID |
@@ -101,6 +101,6 @@ iOS 27 及以上默认原生控制，工具和返回格式保持一致，agent �
 
 ## AI 任务里：`iphone_confirm`
 
-agent 在 [AI 任务](./remote#给-agent-平台用-ai-任务)里时（控制台交给它的任务，或 `task run` 启动的），工具列表里多一个 `iphone_confirm`：付款、删除、发消息、改账号或隐私设置之前，它用这个工具请你确认，等你在控制台上或用 `iphone-control task approve`/`reject` 回答；拒绝时它停下，不做这一步。任务限定了 App 时，到了别的 App 也会停下来问你。任务进行中，别的客户端只能看，操作手机会被拒绝。
+agent 在 [AI 任务](./remote#给-agent-平台用-ai-任务)里时（控制台交给它的任务，或 `task run` 启动的），工具列表里多一个 `iphone_confirm`：付款、删除、发消息、改账号或隐私设置之前，它用这个工具请你确认，等你在控制台上或用 `iphone-control task approve`/`reject` 回答；拒绝时它停下，不做这一步。任务限定了 App 时，到了别的 App 也会停下来问你；卸载 App（`iphone_uninstall_app`）在任务内无论是否限定范围，守护进程一律先暂停等待人工确认。任务进行中，别的客户端只能看，操作手机会被拒绝。
 
 完整参数见仓库里的 [docs/tools.md](https://github.com/Derrors/iphone-control/blob/main/docs/tools.md)（英文）。

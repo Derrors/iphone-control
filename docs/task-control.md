@@ -39,7 +39,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="images/task-state-machine-dark.svg">
-    <img src="images/task-state-machine-light.svg" alt="AI 任务状态机与终态流转：Running、Paused、TakenOver、Waiting 四态与 completed、failed、cancelled、rejected、abandoned、interrupted 六个终态" width="100%">
+    <img src="images/task-state-machine-light.svg" alt="AI 任务状态机与终态流转：Running、Paused、Takeover、Waiting 四态与 completed、failed、cancelled、rejected、abandoned、interrupted 六个终态" width="100%">
   </picture>
 </p>
 
@@ -72,7 +72,7 @@
 
 ## 3. 演进背景（2026-11-12 重构前 vs 现在）
 
-在 `v0.2.2` 之前，AI 任务逻辑全部放在 `viewer` 进程内，通过临时 gate socket 询问是否放行，导致普通 MCP / CLI 可绕过监管、任务不落盘、无租约模型且外部平台无法接入。将任务状态机、连接租约、App 范围校验、JSONL 持久化下沉到 `ictl-daemon` 后，上述 11 项结构性差距已全部在阶段一至阶段四中解决。
+在 `v0.2.2` 之前，AI 任务逻辑全部放在 `viewer` 进程内，通过临时 gate socket 询问是否放行，导致普通 MCP / CLI 可绕过监管、任务不落盘、无租约模型且外部平台无法接入。将任务状态机、连接租约、App 范围校验、JSONL 持久化下沉到守护进程并进一步独立为零设备依赖的 `ictl-tasks` crate（[D24](decisions.md#d24新建纯值类型叶-crate-ictl-types从-ictl-daemon-拆出-ictl-tasks-与-ictl-imaging取代-d222026-12-09)）后，上述 11 项结构性差距已全部在阶段一至阶段四中解决。
 
 ## 4. 落地进度
 
@@ -110,11 +110,11 @@
 
 1. **排队前（`Tasks::admit`）**：
    - 带当前任务口令：非 `Running` 则挂起等待（调用方断连立即取消，等完重算排队时间）；固定路由到任务绑定的 UDID，禁止切设备；若标记了「需重新观察」则拒绝非观察类动作。
-   - 不带口令：查看类（截图、读元素、状态、列 App）放行；动作类仅在 `TakenOver` 下放行，并置上「需重新观察」（抬起手指始终放行）；切换设备与手动重签一律拒绝。
+   - 不带口令：查看类（截图、读元素、状态、列 App）放行；动作类仅在 `Takeover` 下放行，并置上「需重新观察」（抬起手指始终放行）；切换设备与手动重签一律拒绝。
    - 带已结束或不存在任务的口令：一律拒绝并提示「任务已结束，停下来」。
 2. **拿锁后二次核验（`Tasks::still`）**：排队期间人可能刚暂停或交还控制，拿到设备锁后再检查一次；遇暂停/接管/等确认则释放设备锁继续等，用户在交还后的动作则直接拒绝。「需重新观察」仅在一次观察成功完成后清除。
 
-### 5.3 审计落盘与异步回放（`tasks/store.rs`）
+### 5.3 审计落盘与异步回放（`ictl-tasks/src/store.rs`）
 
 每个任务写入 `tasks/<id>.jsonl`，最多保留最近 50 个任务。单任务设事件上限（**16,384 条或 16 MiB**，含首条 `task`）：满额后停写普通事件，但始终放行首条 `task` 与终态 `done`，防止重启误判已完成任务为 `interrupted` 或慢消费者漏收 `done`。事件回放采用「持锁拍下序号与文件字节长度 → 放锁经 `spawn_blocking` 读取精确前缀」，绝不阻塞守护进程主循环。
 
@@ -166,7 +166,8 @@
 | 维度 | 当前实现 | 取舍说明 |
 |---|---|---|
 | 本机口令隔离 | 通过口令 + 进程树（`SO_PEERCRED` / `/proc` / `libproc`）拦住常见自控；跨主机已用登录令牌与任务口令彻底分离 | 同 uid 下并非内核安全边界；需强隔离请分 uid / 沙箱或跨主机运行 |
-| 细粒度动作策略 | 强制拦截 App 越界；范围内敏感操作依赖 `iphone_confirm` | 避免误拦正常交互，同时由 App 范围守住外围 |
+| 内建 Runner 工具隔离 | Codex（≥ 0.160.0，[D23](decisions.md#d23控制台交给-codex-的任务只留手机工具不读用户的-codex-配置2026-12-08)）不读 `~/.codex/config.toml` 并关闭命令/文件/网页/浏览器/账号 App/插件/hooks/技能/子代理，模型由 `IPHONE_CONTROL_CODEX_*` 配置；Claude Code（[D27](decisions.md#d27控制台交给-claude-code-的任务禁用用户插件-hooks技能命令与自动记忆同时保留用户的登录与服务商配置2026-12-10)）禁用内建工具、用户 MCP、用户与插件 hooks、技能/斜杠命令与自动记忆，同时保留登录与自定义服务商配置 | `~/.claude/CLAUDE.md` 与 `~/.codex/AGENTS.md` 仍可能被读取；未启用会切断 OAuth / 自定义服务商或清空 `--mcp-config` 的 `--bare` / `--safe-mode` / `--restricted` |
+| 细粒度动作策略 | 强制拦截 App 越界与任务内无条件确认 `UninstallApp`（无论有无 `--app`）；其余范围内敏感操作依赖 `iphone_confirm` | 避免误拦正常交互，同时由 App 范围与破坏性操作闸门守住外围 |
 | 观察版本 | 简化为 `recheck` 标志（人工接管或外部动过手机后置位，成功读屏清零） | 覆盖了最关键的人机交替冲突，无需给每次工具调用增加版本参数 |
 | 事件断点续传 | 重连时从精确前缀重放完整文本事件 | 任务事件均为短 JSON 文本，全量重放代价极低 |
 | 断线行为 | 拔线时不中断任务（动作因找不到目标设备失败，插回同机可继续）；切到另一台才 `interrupted` | 容忍数据线短暂抖动 |
@@ -203,7 +204,7 @@
 
 - **全量强制认证（含本机）**：所有 HTTP 访问（页面、API、画面、SSE、`/mcp`）都必须认证，本机回环也不例外——因为本机运行 frp / nginx / cloudflared 时，公网访客对控制台而言同样来自 `127.0.0.1`。
 - **认证形式**：
-  - 浏览器：点击 `viewer token` 生成的一次性跳转链接（`/?token=…` → 303 重定向清除地址栏）或登录页 `POST /login`，签发 `HttpOnly; SameSite=Lax`（HTTPS 加 `Secure`）30 天 Cookie `ictl_viewer_<端口>`，格式为 `<签发时间戳>.<HMAC-SHA256>`（v3），服务端强制校验 30 天有效期，不泄露原令牌且轮换后立即失效。
+  - 浏览器：点击 `viewer token` 生成的一次性跳转链接（`/?token=…` → 303 重定向清除地址栏）或登录页 `POST /login`，签发 `HttpOnly; SameSite=Lax`（HTTPS 加 `Secure`）30 天 Cookie `ictl_viewer_<端口>`，格式为 `<签发时间戳>.<HMAC-SHA256>`（v3），服务端强制校验 30 天有效期，不泄露原令牌且轮换后立即失效（历史无过期的 v1/v2 Cookie 已按 [D26](decisions.md#d26彻底删除-03x-降级写入兼容代码与无过期-v1v2-控制台-cookie同时保留升级单向安全迁移2026-12-09) 移除，旧会话重新登录一次即可）。
   - 程序 / API：`Authorization: Bearer <令牌>`（`/mcp` 的 401 附带 `WWW-Authenticate: Bearer`）。
   - 所有令牌与 Cookie 均采用常量时间比较。
 - **抗暴力破解且防 DoS**：全局错误限速为每分钟 20 次；超限后仅对**错误令牌**返回 `429`，**正确令牌与已登录会话始终放行**，防止恶意刷错锁死正常用户。

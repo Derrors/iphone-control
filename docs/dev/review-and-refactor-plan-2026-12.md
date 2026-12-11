@@ -1,8 +1,8 @@
 # 项目整体 Review 与优化改造方案（2026-12）
 
-> **现状（2026-12-07）**：**进行中**。这一轮由两个 Claude 会话分工做，计划原先只存在于会话上下文里，上下文一压缩就会丢，所以落到这里。
+> **现状（2026-12-09 已完结）**：本轮全部批次均已合并并随 `v0.4.0` / `v0.4.1` 发布。新一轮全面改造方案见 [review-and-refactor-plan-2026-12-v2.md](review-and-refactor-plan-2026-12-v2.md)。
 >
-> 架构以 [architecture.md](../architecture.md) 为准，具体问题和修法以 [regression-cases.md](regression-cases.md) 为准，这份文件只管「这一轮要做什么、做到哪了、还剩什么」。上一轮见 [review-and-refactor-plan-2026-11.md](review-and-refactor-plan-2026-11.md)。
+> 架构以 [architecture.md](../architecture.md) 为准，具体问题和修法以 [regression-cases.md](regression-cases.md) 为准。上一轮记录已归档至 [archive/review-and-refactor-plan-2026-11.md](archive/review-and-refactor-plan-2026-11.md)。
 
 ## 一、起因
 

@@ -72,7 +72,7 @@ If its services don't stop, the registration stays and it says so. The default i
 
 `iphone-control update` takes every instance through it: it refuses while any instance has a task under way, opens no new task meanwhile, stops every instance's viewer and daemon, and starts what ran before once the program is replaced. If it is interrupted, run `iphone-control update recover`.
 
-With named instances **don't downgrade to 0.3.2**: `instance remove` every named instance first.
+Downgrading back to 0.3.x is no longer supported from this release onward (legacy compatibility fallbacks were removed; upgrading directly from 0.3.x and earlier remains supported). With named instances, never downgrade to 0.3.2 either — `instance remove` every named instance first.
 
 ## Limits
 

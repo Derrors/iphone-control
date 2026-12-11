@@ -55,10 +55,10 @@
   <line x1="246" y1="248" x2="278" y2="248" stroke="#0891b2" stroke-width="2" marker-end="url(#arrow)"/>
   <rect x="280" y="174" width="242" height="148" rx="14" fill="#ffffff" stroke="#a5f3fc" stroke-width="1.5"/>
   <text x="294" y="202" style="font-size:14px;font-weight:700;fill:#1f2328">media.rs + screen.rs</text>
-  <text x="294" y="226" style="font-size:12px;fill:#59636e">HevcDepacketizer 还原 Annex-B</text>
+  <text x="294" y="226" style="font-size:12px;fill:#59636e">VideoPipeline + Assembler 还原 Annex-B</text>
   <text x="294" y="244" style="font-size:12px;fill:#59636e">缓存并补发 VPS/SPS/PPS</text>
   <text x="294" y="262" style="font-size:12px;fill:#59636e">回传 RTCP 确认与 RCTL 心跳</text>
-  <text x="294" y="280" style="font-size:12px;fill:#59636e">ScreenStream 多页共享广播</text>
+  <text x="294" y="280" style="font-size:12px;fill:#59636e">ScreenStream 多页共享（30s 写超时）</text>
   <text x="294" y="298" style="font-size:12px;fill:#59636e">每秒共享采样界面方向</text>
   <line x1="522" y1="216" x2="554" y2="216" stroke="#0891b2" stroke-width="2" marker-end="url(#arrow)"/>
   <line x1="522" y1="282" x2="554" y2="282" stroke="#0891b2" stroke-width="2" marker-end="url(#arrow)"/>
@@ -69,11 +69,11 @@
   <text x="570" y="224" style="font-size:12px;fill:#59636e">零编码开销；落后时丢非关键帧并请求新关键帧</text>
   <rect x="556" y="254" width="332" height="68" rx="12" fill="#ffffff" stroke="#a5f3fc" stroke-width="1.5"/>
   <text x="570" y="279" style="font-size:14px;font-weight:700;fill:#1f2328">共享转码 H.264（HevcHub · transcode.rs）</text>
-  <text x="570" y="302" style="font-size:11px;fill:#59636e">按 (UDID, 弱网) 共享 1 路 GPU 解码/转码 + GOP 回放</text>
+  <text x="570" y="302" style="font-size:11px;fill:#59636e">按 (UDID, 弱网) 共享 GPU 转码 · SPS 尺寸 · 无 30fps 锁帧</text>
   <line x1="888" y1="209" x2="920" y2="209" stroke="#16a34a" stroke-width="2" marker-end="url(#arrow-green)"/>
   <line x1="888" y1="288" x2="920" y2="288" stroke="#0891b2" stroke-width="2" marker-end="url(#arrow-brand)"/>
   <rect x="922" y="174" width="242" height="148" rx="14" fill="#ffffff" stroke="#a5f3fc" stroke-width="1.5"/>
-  <text x="936" y="202" style="font-size:14px;font-weight:700;fill:#1f2328">WebCodecs 解码渲染</text>
+  <text x="936" y="202" style="font-size:14px;font-weight:700;fill:#1f2328">WebCodecs（video-framer.js）</text>
   <text x="936" y="226" style="font-size:12px;fill:#59636e">• HEVC（macOS Chrome/Safari）</text>
   <text x="936" y="244" style="font-size:12px;fill:#59636e">  Annex-B 解码 + 裁齐 16px 边</text>
   <text x="936" y="262" style="font-size:12px;fill:#59636e">• 或 H.264 转码流（Firefox/Linux）</text>
@@ -102,7 +102,7 @@
   <text x="570" y="454" style="font-size:11px;fill:#59636e">• 每台手机只拉 1 路 MJPEG，丢弃完全相同的静止帧</text>
   <text x="570" y="472" style="font-size:11px;fill:#59636e">• macOS：直调 VideoToolbox（vt.rs，免 ffmpeg）</text>
   <text x="570" y="490" style="font-size:11px;fill:#59636e">• Linux：NVENC/VAAPI/QSV/V4L2/x264（缓存至 json）</text>
-  <text x="570" y="508" style="font-size:11px;fill:#59636e">• FLV 封装即时出帧 + K 帧补刷 + sps.rs 改写零重排</text>
+  <text x="570" y="508" style="font-size:11px;fill:#59636e">• FLV 即时出帧 + 50 ms 静止补帧 + sps.rs 零重排</text>
   <text x="570" y="526" style="font-size:11px;fill:#59636e">• 启动后台探测（503 稍候）· 就绪后经 SSE 自动升级</text>
   <line x1="888" y1="478" x2="920" y2="478" stroke="#59636e" stroke-width="2" marker-end="url(#arrow)"/>
   <rect x="922" y="404" width="242" height="148" rx="14" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5"/>

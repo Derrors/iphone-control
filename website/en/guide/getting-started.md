@@ -82,8 +82,8 @@ Then run the [signed installer](#install). If your old installation used `--pref
 
 ## 2. Plug in the phone and run iphone-control {#first-run}
 
-![First-time setup paths: install the binary, pair and enable Developer Mode, branch automatically to iOS 27+ native control or iOS 17–26 WebDriverAgent, then register MCP with your AI client](/diagrams/setup-flow-en-light.svg){.light-only}
-![First-time setup paths: install the binary, pair and enable Developer Mode, branch automatically to iOS 27+ native control or iOS 17–26 WebDriverAgent, then register MCP with your AI client](/diagrams/setup-flow-en-dark.svg){.dark-only}
+![First-time setup paths: install the binary, pair and enable Developer Mode, branch automatically to iOS 27+ native control or iOS 17–26 WebDriverAgent, register MCP with your AI client, and optionally enable Wi-Fi control](/diagrams/setup-flow-en-light.svg){.light-only}
+![First-time setup paths: install the binary, pair and enable Developer Mode, branch automatically to iOS 27+ native control or iOS 17–26 WebDriverAgent, register MCP with your AI client, and optionally enable Wi-Fi control](/diagrams/setup-flow-en-dark.svg){.dark-only}
 
 Plug in the phone with a cable, unlock it, then run in a terminal:
 
@@ -110,6 +110,7 @@ A phone on iOS 27 or later is controlled natively, so the guide skips the Apple 
 | Auto-unlock (optional) | Enter the passcode if you want it; see [Auto-unlock](./auto-unlock) |
 | Notifications (optional) | Pick Bark or Telegram and enter the key or token; a test message is sent. See [Notifications](./notifications) |
 | MCP registration | If Claude Code or Codex is found, press Enter to register with it |
+| Wi-Fi control (optional) | Once paired and ready over USB, the guide asks whether to enable Wi-Fi control; you can also run `iphone-control wifi on` anytime later |
 
 You're finished when it says *All set*. Settings are saved in `~/.config/iphone-control/env`; see [Configuration](./configuration#settings-file).
 
@@ -118,6 +119,16 @@ The Apple ID password and code are only typed here and never written to disk; on
 :::
 
 From then on, `iphone-control` just shows the status, and starts the daemon first if it isn't running. To change a setting, run `iphone-control setup --reconfigure` and pick the part to set up again; see [CLI](./cli#setup).
+
+### Enable Wi-Fi control (optional) {#wifi}
+
+To keep controlling the device without a cable (iOS 17+, phone and host on the same LAN subnet), run while plugged in over USB:
+
+```bash
+iphone-control wifi on    # saves wireless authorization and pins the device's public key
+```
+
+Once enabled, unplug the cable and run `iphone-control status` to verify it is ready. Run `iphone-control wifi off [UDID]` anytime to revoke wireless access. See [CLI: Several devices & Wi-Fi](./cli#several-devices).
 
 ## 3. Try it
 

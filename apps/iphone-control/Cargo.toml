@@ -51,9 +51,9 @@ maintainer = "Derrors <33656531+Derrors@users.noreply.github.com>"
 copyright = "Derrors"
 license-file = ["../../LICENSE", "0"]
 extended-description = """\
-Lets an AI agent operate a real iPhone or iPad over USB: a long-running daemon owns the phone (tunnel, \
-WebDriverAgent, HID) and exposes it to Claude Code or any MCP client, plus a control page in the browser that \
-hands tasks to a local Claude Code or Codex. Runs as a systemd user service; see /usr/share/doc/iphone-control."""
+Lets an AI agent operate a real iPhone or iPad over USB or Wi-Fi: a long-running daemon owns the phone (tunnel, \
+native iOS 27+ control or WebDriverAgent, HID) and exposes it to Claude Code or any MCP client, plus a control page in \
+the browser that hands tasks to a local Claude Code or Codex. Runs as a systemd user service; see /usr/share/doc/iphone-control."""
 section = "utils"
 priority = "optional"
 depends = "$auto, usbmuxd"

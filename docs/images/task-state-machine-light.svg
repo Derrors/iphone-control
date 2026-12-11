@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 520" width="1200" height="520" role="img" aria-label="AI 任务在 Running、Paused、TakenOver、Waiting 之间流转，以及 completed、failed、cancelled、rejected、abandoned、interrupted 六个终态">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 520" width="1200" height="520" role="img" aria-label="AI 任务在 Running、Paused、Takeover、Waiting 之间流转，以及 completed、failed、cancelled、rejected、abandoned、interrupted 六个终态">
   <title>AI 任务状态机与租约终态</title>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
@@ -50,7 +50,7 @@
   <path d="M520 156 C 455 156, 415 170, 390 190" fill="none" stroke="#16a34a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-green)"/>
   <text x="468" y="178" class="label" text-anchor="middle" style="font-size:12px;fill:#15803d">resume</text>
   <rect x="520" y="214" width="220" height="92" rx="14" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
-  <text x="630" y="248" text-anchor="middle" style="font-size:18px;font-weight:700;fill:#1d4ed8">TakenOver</text>
+  <text x="630" y="248" text-anchor="middle" style="font-size:18px;font-weight:700;fill:#1d4ed8">Takeover</text>
   <text x="630" y="270" text-anchor="middle" style="font-size:12px;fill:#59636e">人工接管，直接操作手机</text>
   <text x="630" y="288" text-anchor="middle" style="font-size:11px;fill:#1d4ed8">标记「交还后须先重新观察」</text>
   <line x1="420" y1="232" x2="518" y2="232" stroke="#2563eb" stroke-width="2" marker-end="url(#arrow)"/>
@@ -62,7 +62,7 @@
   <rect x="520" y="356" width="220" height="96" rx="14" fill="#f5f3ff" stroke="#7c3aed" stroke-width="2"/>
   <text x="630" y="390" text-anchor="middle" style="font-size:17px;font-weight:700;fill:#6d28d9">Waiting（等待确认）</text>
   <text x="630" y="414" text-anchor="middle" style="font-size:12px;fill:#59636e">iphone_confirm 敏感步骤</text>
-  <text x="630" y="434" text-anchor="middle" style="font-size:12px;fill:#59636e">或超出 --app 白名单范围</text>
+  <text x="630" y="434" text-anchor="middle" style="font-size:12px;fill:#59636e">超 --app 范围或卸载 App</text>
   <path d="M310 290 C 310 385, 420 404, 518 404" fill="none" stroke="#7c3aed" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-purple)"/>
   <text x="362" y="424" text-anchor="middle" style="font-size:12px;font-weight:600;fill:#6d28d9">请求确认 / 越界</text>
   <path d="M520 374 C 445 368, 390 340, 360 292" fill="none" stroke="#16a34a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-green)"/>

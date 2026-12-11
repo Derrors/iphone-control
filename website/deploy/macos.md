@@ -73,7 +73,7 @@ iphone-control setup         # 另开一个终端，重走引导，做过的步�
 iphone-control mcp-config    # 打印注册 MCP 的命令，复制运行即可
 ```
 
-`mcp-config` 打印的命令形如 `claude mcp add iphone -s user -- /Users/you/.local/bin/iphone-control --socket /Users/you/.local/share/iphone-control/ctl.sock mcp`。Homebrew 装的，程序路径是 `/opt/homebrew/opt/iphone-control/bin/iphone-control`，升级后不变。其他客户端见[接入 AI 客户端](../guide/mcp-clients)。
+`mcp-config` 打印的命令形如 `claude mcp add iphone -s user -e IPHONE_CONTROL_LANG=zh -- /Users/you/.local/bin/iphone-control --socket /Users/you/.local/share/iphone-control/ctl.sock mcp --local`（含当前 `IPHONE_CONTROL_LANG` 与 `--local`，确保只连本机 socket）。Homebrew 装的，程序路径是 `/opt/homebrew/opt/iphone-control/bin/iphone-control`，升级后不变。其他客户端见[接入 AI 客户端](../guide/mcp-clients)。
 
 ### 配置
 
@@ -144,6 +144,7 @@ rm -rf ~/.local/share/iphone-control ~/.config/iphone-control   # 会删掉 Appl
 | 安装 | 一行命令、Homebrew、deb 或从源码编译 | 一行命令、Homebrew 或从源码编译（Apple Silicon 和 Intel 的包） |
 | 常驻 | systemd 用户服务 | launchd 用户服务 |
 | usbmuxd | 系统包，插上手机时由 udev 拉起 | macOS 自带，一直在运行 |
+| Wi-Fi 发现与保活（`ICTL_WIFI_DISCOVERY`） | 默认 `self`（守护进程自行经 Bonjour 发现并保活，无需 usbmuxd 支持网络设备） | 默认 `usbmuxd`（复用系统 usbmuxd 列出的网络设备与保活，避免双保活冲突） |
 | 数据目录 | `~/.local/share/iphone-control` | 同左（不是 Mac 习惯的 `~/Library/Application Support`） |
 | 控制接口 | `$XDG_RUNTIME_DIR/iphone-control/ctl.sock` | `~/.local/share/iphone-control/ctl.sock` |
 | 配对记录 | `/var/lib/lockdown` | `/var/db/lockdown`（和 Finder 共用） |

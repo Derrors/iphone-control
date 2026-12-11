@@ -144,7 +144,7 @@ sudo apt install ./iphone-control_<version>_amd64.deb && systemctl --user enable
 iphone-control
 ```
 
-The first time, it walks you through setup in the terminal, one step at a time: language, proxy, the background service, pairing, Developer Mode (and on iOS 26 and earlier, Apple ID and signing and installing WebDriverAgent), the optional auto-unlock and notifications, and registering with Claude Code and Codex. Do what it asks on the phone. Steps already done are skipped; afterwards, `iphone-control` just shows the status.
+The first time, it walks you through setup in the terminal, one step at a time: language, proxy, the background service, pairing, Developer Mode (and on iOS 26 and earlier, Apple ID and signing and installing WebDriverAgent), the optional auto-unlock and notifications, registering with Claude Code and Codex, and optionally enabling Wi-Fi wireless control (`wifi on`). Do what it asks on the phone. Steps already done are skipped; afterwards, `iphone-control` just shows the status.
 
 **3. Try asking Claude Code or Codex:**
 
@@ -198,7 +198,7 @@ Tool texts, results, CLI output and logs follow your system locale (`zh*` for Si
 | `setup [--reconfigure]` | Run the setup guide again; `--reconfigure` redoes one part (language, proxy, service, Apple ID, phone, auto-unlock, notifications, MCP registration) |
 | `service install\|uninstall\|start\|stop\|restart\|status` | The background service (launchd on macOS, systemd user unit on Linux) |
 | `daemon` | The long-running daemon; the service runs it, or start it by hand |
-| `mcp [--url <viewer>]` | The MCP server; your AI client starts it. With `--url` it bridges to another machine's viewer |
+| `mcp [--local] [--url <viewer>]` | The MCP server; your AI client starts it (`--local` pins it to the local `--socket`). With `--url` it bridges to another machine's viewer |
 | `status` | Daemon state, time left on the signing profile, recent log |
 | `doctor` | Layer-by-layer health check with a fix for each failure |
 | `login` | Sign in to the Apple ID again when the session expires (WebDriverAgent devices only) |

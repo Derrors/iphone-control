@@ -82,8 +82,8 @@ curl -fsSLo iphone-control-v0.2.0-install.sh https://raw.githubusercontent.com/D
 
 ## 2. 接上手机，运行 iphone-control {#first-run}
 
-![首次设置流程：安装程序、接手机配对与开发者模式，按 iOS 版本分流至 iOS 27+ 原生控制或 iOS 17–26 WebDriverAgent，最后注册 MCP 到 AI 客户端](/diagrams/setup-flow-zh-light.svg){.light-only}
-![首次设置流程：安装程序、接手机配对与开发者模式，按 iOS 版本分流至 iOS 27+ 原生控制或 iOS 17–26 WebDriverAgent，最后注册 MCP 到 AI 客户端](/diagrams/setup-flow-zh-dark.svg){.dark-only}
+![首次设置流程：安装程序、接手机配对与开发者模式，按 iOS 版本分流至 iOS 27+ 原生控制或 iOS 17–26 WebDriverAgent，最后注册 MCP 到 AI 客户端并可选启用 Wi-Fi 控制](/diagrams/setup-flow-zh-light.svg){.light-only}
+![首次设置流程：安装程序、接手机配对与开发者模式，按 iOS 版本分流至 iOS 27+ 原生控制或 iOS 17–26 WebDriverAgent，最后注册 MCP 到 AI 客户端并可选启用 Wi-Fi 控制](/diagrams/setup-flow-zh-dark.svg){.dark-only}
 
 用数据线接上手机并解锁，然后在终端里运行：
 
@@ -110,6 +110,7 @@ iOS 27 及以上的手机走原生控制，引导会跳过登录 Apple ID 和签
 | 自动解锁（可选） | 要的话输入锁屏密码，见[自动解锁](./auto-unlock) |
 | 通知（可选） | 选 Bark 或 Telegram，填 key 或 token，会发一条测试通知，见[通知](./notifications) |
 | 注册 MCP | 找到 Claude Code 或 Codex 时，回车注册到它 |
+| Wi-Fi 无线控制（可选） | 手机经 USB 配对就绪后，引导会询问是否同时启用 Wi-Fi 无线控制；跳过后也可随时用 `iphone-control wifi on` 开启 |
 
 看到「完成」就好了。设置保存在 `~/.config/iphone-control/env`，见[配置](./configuration#settings-file)。
 
@@ -118,6 +119,16 @@ Apple ID 密码和验证码只在这个终端里输入，不会保存到磁盘�
 :::
 
 以后再运行 `iphone-control` 只显示状态；守护进程没在运行时会先启动它。要改设置，运行 `iphone-control setup --reconfigure`，选要重新设置的那一项，见[命令行](./cli#setup)。
+
+### 启用 Wi-Fi 无线控制（可选） {#wifi}
+
+如果想拔掉数据线继续操作（iOS 17 及以上，手机与主机在同一局域网子网内），在手机仍经 USB 连接时运行：
+
+```bash
+iphone-control wifi on    # 写入本实例的无线授权与设备公钥固定记录
+```
+
+完成后即可拔掉数据线，运行 `iphone-control status` 确认状态为就绪。不用时运行 `iphone-control wifi off [UDID]` 撤销授权。详见[命令行：多台设备与 Wi-Fi](./cli#多台设备)。
 
 ## 3. 试一下
 

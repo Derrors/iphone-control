@@ -46,7 +46,7 @@ The device picker at the top of the `iphone-control viewer` page switches the co
 | 2 | Selected with `select` or `iphone_select_device` | Saved in `state.json`, so it survives a restart |
 | 3 | Automatic (nothing selected, or `select auto`) | The controlled device is kept until it disconnects, then another connected one takes over |
 
-**When the selected device isn't connected**, the state is 手机未连接 (phone not connected). It does not switch to another device, so actions and auto-unlock can't land on the wrong one. After `OFFLINE_ALERT_MIN` minutes you also get an offline notification. The `选设备` line of `status` shows which device is selected, and `select auto` goes back to automatic choice.
+**When the selected device isn't connected**, the state is *Phone not connected*. It does not switch to another device, so actions and auto-unlock can't land on the wrong one. After `OFFLINE_ALERT_MIN` minutes you also get an offline notification. The `Device` line of `status` shows which device is selected, and `select auto` goes back to automatic choice.
 
 **With automatic choice**, if the controlled device changes during an `iphone_batch` (for example it was unplugged and another took over), the batch stops with an error.
 

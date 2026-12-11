@@ -1251,6 +1251,89 @@ async fn drop_tunnel_checks_transport_rides_tunnel() {
     assert_eq!(g.conn.state, DeviceState::WdaStarting { last_error: None });
 }
 
+#[tokio::test]
+async fn ensure_tunnel_reuses_live_tunnel_and_drops_closed_tunnel() {
+    let d = test_daemon("ensure-tunnel-closed");
+    let absent_mux = d.path().join("absent-usbmuxd.sock");
+    let ep = Endpoint { udid: "phone".into(), device_id: 9, link: Link::Usb, network_address: None };
+    let device =
+        Device::from_endpoint_at(&ep, ictl_device::UsbmuxdAddr::UnixSocket(absent_mux.to_string_lossy().into_owned()));
+
+    // 1. Live tunnel is reused directly without calling `device.open_tunnel()` or disturbing WDA.
+    let (live_tunnel, peer) = Tunnel::for_test_duplex();
+    let expected_addr = live_tunnel.server_address();
+    let tunnel_wda = DeviceTransport::for_test_tunnel(expected_addr, ictl_wda::runner::WDA_PORT);
+    let mut g = d.inner.lock().await;
+    g.conn.set_device_for_test(Some(device.clone()));
+    g.conn.state = DeviceState::Ready;
+    g.session.tunnel = Some(live_tunnel);
+    g.session.wda = Some(WdaClient::new(tunnel_wda.clone()));
+    d.mjpeg_route.send_replace(Some(crate::mjpeg::PublishedRoute {
+        udid: "phone".into(),
+        transport: tunnel_wda.clone(),
+        usb_mux_generation: None,
+    }));
+
+    let reused = tokio::time::timeout(Duration::from_secs(2), d.ensure_tunnel(&mut g, &device))
+        .await
+        .expect("ensure_tunnel must return promptly for a live tunnel")
+        .expect("live tunnel must be reused without dialing usbmuxd");
+    assert_eq!(reused.server_address(), expected_addr);
+    assert!(g.session.wda.is_some());
+    assert!(d.mjpeg_route.borrow().is_some());
+    assert_eq!(g.conn.state, DeviceState::Ready);
+
+    // 2. Once the peer drops and the jktcp driver exits, `ensure_tunnel` must drop the dead tunnel
+    //    (tearing down tunnel-riding WDA + waking supervision) and attempt to open a replacement.
+    let connector = g.session.tunnel.as_ref().unwrap().connector();
+    drop(peer);
+    let _ = tokio::time::timeout(Duration::from_secs(2), connector.connect(1))
+        .await
+        .expect("driver exit must fail connect promptly")
+        .unwrap_err();
+
+    let woken = d.wake.notified();
+    let reopen = tokio::time::timeout(Duration::from_secs(3), d.ensure_tunnel(&mut g, &device))
+        .await
+        .expect("ensure_tunnel must not hang when dropping a closed tunnel");
+    assert!(reopen.is_err(), "closed tunnel must be evicted and reopened (failing against absent usbmuxd)");
+    assert!(g.session.tunnel.is_none(), "dead tunnel must not remain cached after reopen fails");
+    assert!(g.session.wda.is_none(), "tunnel-riding WDA must be cleared when closed tunnel is dropped");
+    assert!(d.mjpeg_route.borrow().is_none(), "mjpeg route riding closed tunnel must be cleared");
+    assert_eq!(g.conn.state, DeviceState::WdaStarting { last_error: None });
+    tokio::time::timeout(Duration::from_secs(1), woken)
+        .await
+        .expect("supervision must be woken after dropping tunnel-riding WDA");
+
+    // 3. When WDA is NOT riding the tunnel (USB), dropping a closed tunnel preserves WDA and Ready state.
+    let (dead_tunnel2, peer2) = Tunnel::for_test_duplex();
+    let connector2 = dead_tunnel2.connector();
+    drop(peer2);
+    let _ = tokio::time::timeout(Duration::from_secs(2), connector2.connect(1))
+        .await
+        .expect("driver exit must fail connect promptly")
+        .unwrap_err();
+    let usb_wda = DeviceTransport::new(device.usb_provider().unwrap(), ictl_wda::runner::WDA_PORT);
+    assert!(!usb_wda.rides_tunnel());
+    g.session.tunnel = Some(dead_tunnel2);
+    g.session.wda = Some(WdaClient::new(usb_wda.clone()));
+    g.conn.state = DeviceState::Ready;
+    d.mjpeg_route.send_replace(Some(crate::mjpeg::PublishedRoute {
+        udid: "phone".into(),
+        transport: usb_wda,
+        usb_mux_generation: None,
+    }));
+
+    let reopen2 = tokio::time::timeout(Duration::from_secs(3), d.ensure_tunnel(&mut g, &device))
+        .await
+        .expect("ensure_tunnel must finish promptly for USB WDA case");
+    assert!(reopen2.is_err(), "closed tunnel must still be dropped and reopened");
+    assert!(g.session.tunnel.is_none());
+    assert!(g.session.wda.is_some(), "USB WDA does not ride the tunnel and must survive");
+    assert!(d.mjpeg_route.borrow().is_some());
+    assert_eq!(g.conn.state, DeviceState::Ready);
+}
+
 #[test]
 fn persisted_wifi_helpers_are_case_insensitive() {
     let mut p = Persisted::default();

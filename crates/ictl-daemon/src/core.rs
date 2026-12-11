@@ -1282,6 +1282,10 @@ impl Daemon {
         g: &'a mut Inner,
         device: &Device,
     ) -> Result<&'a mut Tunnel, DeviceError> {
+        if g.session.tunnel.as_ref().is_some_and(Tunnel::is_closed) {
+            tracing::info!("cached CoreDevice tunnel adapter is closed; dropping and reopening");
+            self.drop_tunnel(g).await;
+        }
         if g.session.tunnel.is_none() {
             // boxed: the tunnel's handshake is a large future (about 35 KB), and nearly every tool may open one
             g.session.tunnel = Some(Box::pin(device.open_tunnel()).await?);

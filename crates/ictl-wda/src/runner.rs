@@ -47,10 +47,10 @@ const PLAN_START_FALLBACK: Duration = Duration::from_secs(30);
 /// testmanagerd 开始启用 automation mode 后这么久还没完成，才在日志里说 runner 在等密码（已授权时同一秒就完成）
 const AUTOMATION_PROMPT_AFTER: Duration = Duration::from_secs(3);
 
-/// runner 调试日志里和「Enable UI Automation」相关的信号。
+/// runner 调试日志与 `testmanagerd` 系统日志里和「Enable UI Automation」相关的信号。
 /// 手机重启后 runner 一启动就进入 `enabling automation mode` 等待（手机上弹密码框），60 秒没输密码报
-/// `Timed out while enabling automation mode.`。这个报错经 `_XCT_initializationForUITestingDidFailWithError:`
-/// 发回，idevice 解码失败（只给出 unexpected response，不调回调），所以从调试日志里认
+/// `Timed out while enabling automation mode.`。用来感知等待密码的状态，并作为 `initialization_for_ui_testing_did_fail`
+/// 之外的日志兜底
 #[derive(Debug, PartialEq)]
 enum AutomationSignal {
     /// 开始等 automation mode（已授权时会马上结束）

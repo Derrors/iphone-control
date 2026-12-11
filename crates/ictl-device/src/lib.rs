@@ -922,6 +922,36 @@ impl Tunnel {
         TunnelConnector(self.adapter.clone())
     }
 
+    /// Whether the underlying userspace TCP/TUN adapter driver task has already exited.
+    pub fn is_closed(&self) -> bool {
+        self.adapter.is_closed()
+    }
+
+    /// Test-only tunnel backed by an in-memory duplex transport; dropping the returned peer ends the
+    /// underlying `jktcp` adapter driver so [`Self::is_closed`] flips to `true`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn for_test_duplex() -> (Self, tokio::io::DuplexStream) {
+        let (ours, theirs) = tokio::io::duplex(4096);
+        let ip = |n: u16| std::net::IpAddr::V6(std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, n));
+        let tunnel = Self {
+            adapter: idevice::tcp::adapter::Adapter::new(Box::new(ours), ip(1), ip(2)).to_async_handle(),
+            handshake: RsdHandshake {
+                services: Default::default(),
+                protocol_version: 0,
+                properties: Default::default(),
+                uuid: String::new(),
+            },
+            hid: None,
+            ax: None,
+            ax_cache: ax::SpringBoardCache::default(),
+            screenshots: None,
+            app_service: None,
+            pasteboard: pasteboard::PasteboardPool::default(),
+        };
+        (tunnel, theirs)
+    }
+
     /// RSD 里是否提供某个服务（例如 iOS 27 的 `com.apple.coredevice.hid.universalhidservice`）
     pub fn has_service(&self, name: &str) -> bool {
         self.handshake.services.contains_key(name)
@@ -1954,5 +1984,32 @@ mod tests {
         server.await.unwrap();
         let bids: Vec<_> = apps::parse_apps_list(raw).into_iter().map(|a| a.bundle_id).collect();
         assert_eq!(bids, vec!["com.wire"]);
+    }
+
+    #[tokio::test]
+    async fn tunnel_is_closed_tracks_adapter_driver_exit() {
+        let (tunnel, peer) = Tunnel::for_test_duplex();
+        assert!(!tunnel.is_closed(), "live tunnel must report is_closed() == false");
+
+        // Closing the peer ends the jktcp driver; awaiting a connect attempt guarantees the driver
+        // has closed its command channel and exited before we inspect `is_closed()`.
+        drop(peer);
+        let first_err = tokio::time::timeout(Duration::from_secs(2), tunnel.connector().connect(1))
+            .await
+            .expect("connect must fail promptly once peer transport hits EOF")
+            .unwrap_err();
+        assert!(first_err.is_connection(), "expected connection error after peer EOF, got {first_err:?}");
+        assert!(tunnel.is_closed(), "closed tunnel adapter must report is_closed() == true");
+
+        // Any subsequent connect on the dead adapter reports `TunnelClosed` immediately.
+        let second_err = tokio::time::timeout(Duration::from_secs(2), tunnel.connector().connect(1))
+            .await
+            .expect("connect on closed adapter must fail immediately")
+            .unwrap_err();
+        assert!(second_err.is_tunnel_closed(), "expected TunnelClosed on dead adapter, got {second_err:?}");
+
+        tokio::time::timeout(Duration::from_secs(2), tunnel.close())
+            .await
+            .expect("closing an already-closed tunnel must finish promptly");
     }
 }

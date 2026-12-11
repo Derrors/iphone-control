@@ -2782,4 +2782,78 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(2), "wait_push hung on close: {:?}", t0.elapsed());
         server.abort();
     }
+
+    #[tokio::test]
+    async fn malformed_dtx_frames_close_read_loop_promptly_without_panicking_or_hanging() {
+        let make_raw = |frag_id: u16, frag_count: u16, body: &[u8]| {
+            let mut buf = Vec::with_capacity(32 + body.len());
+            buf.extend_from_slice(&0x1F3D_5B79u32.to_le_bytes());
+            buf.extend_from_slice(&32u32.to_le_bytes());
+            buf.extend_from_slice(&frag_id.to_le_bytes());
+            buf.extend_from_slice(&frag_count.to_le_bytes());
+            buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&99u32.to_le_bytes()); // identifier
+            buf.extend_from_slice(&0u32.to_le_bytes()); // conversation
+            buf.extend_from_slice(&0i32.to_le_bytes()); // channel
+            buf.extend_from_slice(&0u32.to_le_bytes()); // expects_reply
+            buf.extend_from_slice(body);
+            buf
+        };
+        let make_ph = |aux_len: u32, total_len: u32| {
+            let mut h = [0u8; 16];
+            h[0] = dtx::MSG_INVOCATION;
+            h[4..8].copy_from_slice(&aux_len.to_le_bytes());
+            h[8..12].copy_from_slice(&total_len.to_le_bytes());
+            h
+        };
+        let valid_ph = make_ph(0, 0);
+        let mut total_lt_aux = make_ph(8, 4).to_vec();
+        total_lt_aux.resize(24, 0);
+        let total_exceeds = make_ph(0, 64).to_vec();
+
+        let cases: &[(&str, Vec<u8>)] = &[
+            ("short_payload_header", make_raw(0, 1, &[0u8; 4])),
+            ("total_length_lt_aux_length", make_raw(0, 1, &total_lt_aux)),
+            ("total_length_exceeds_body", make_raw(0, 1, &total_exceeds)),
+            ("fragment_count_zero", make_raw(0, 0, &valid_ph)),
+            ("fragment_id_eq_count", make_raw(1, 1, &valid_ph)),
+            ("fragment_id_gt_count", make_raw(2, 1, &valid_ph)),
+        ];
+
+        for (label, malformed) in cases {
+            let malformed = malformed.clone();
+            let (ours, theirs) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(async move {
+                let (mut r, mut w) = tokio::io::split(theirs);
+                while let Ok(f) = dtx::read_frame(&mut r).await {
+                    match f.selector().as_deref() {
+                        Some("deviceAPIVersion") => {
+                            let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                        }
+                        Some("clientNeedsAccessibility:") => break,
+                        _ => {}
+                    }
+                }
+                // Wait for the client's first request, then answer with the malformed DTX frame
+                // while keeping the socket open so the read loop can only exit by rejecting the frame.
+                let _ = dtx::read_frame(&mut r).await;
+                let _ = send(&mut w, &malformed).await;
+                std::future::pending::<()>().await;
+            });
+
+            let s = tokio::time::timeout(Duration::from_secs(2), Session::connect(ours, Duration::from_secs(2)))
+                .await
+                .expect("handshake timed out")
+                .expect("handshake failed");
+            let res = tokio::time::timeout(Duration::from_secs(2), s.frontmost_app_within(Duration::from_secs(5)))
+                .await
+                .unwrap_or_else(|_| panic!("{label}: read_loop hung instead of closing on malformed frame"));
+            assert!(
+                matches!(res, Err(AxError::Closed)),
+                "{label}: expected AxError::Closed when read_loop rejects malformed frame, got {res:?}"
+            );
+            assert!(s.is_closed(), "{label}: session must report is_closed() after rejecting malformed frame");
+            server.abort();
+        }
+    }
 }

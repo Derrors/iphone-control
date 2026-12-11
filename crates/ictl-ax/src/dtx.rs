@@ -78,6 +78,15 @@ async fn read_frame_within<R: AsyncRead + Unpin>(reader: &mut R, limit: usize) -
         }
         let fragment = u16::from_le_bytes([h[8], h[9]]);
         let fragments = u16::from_le_bytes([h[10], h[11]]);
+        if fragments == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid DTX frame: fragment_count is 0"));
+        }
+        if fragment >= fragments {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid DTX frame: fragment_id ({fragment}) >= fragment_count ({fragments})"),
+            ));
+        }
         // With several fragments the first one is the header alone
         if fragments > 1 && fragment == 0 {
             continue;
@@ -92,27 +101,41 @@ async fn read_frame_within<R: AsyncRead + Unpin>(reader: &mut R, limit: usize) -
         if read < len {
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "DTX message cut short"));
         }
-        // in u32: the last fragment of 65535 would overflow a u16
-        if u32::from(fragment) + 1 >= u32::from(fragments) {
-            return Ok(parse(word(16), word(20), word(24) as i32, word(28) == 1, &payload));
+        // `fragments > 0` and `fragment < fragments` are checked above, so `fragments - 1` cannot underflow.
+        if fragment == fragments - 1 {
+            return parse(word(16), word(20), word(24) as i32, word(28) == 1, &payload);
         }
     }
 }
 
-fn parse(identifier: u32, conversation: u32, channel: i32, expects_reply: bool, p: &[u8]) -> Frame {
-    let mut f =
-        Frame { identifier, conversation, channel, expects_reply, msg_type: 0, aux: Vec::new(), data: Vec::new() };
+fn parse(identifier: u32, conversation: u32, channel: i32, expects_reply: bool, p: &[u8]) -> std::io::Result<Frame> {
     if p.len() < 16 {
-        return f;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("DTX payload header shorter than 16 bytes ({} bytes)", p.len()),
+        ));
     }
-    f.msg_type = p[0];
+    let msg_type = p[0];
     let aux_len = u32::from_le_bytes([p[4], p[5], p[6], p[7]]) as usize;
-    let total = (u32::from_le_bytes([p[8], p[9], p[10], p[11]]) as usize).min(p.len() - 16);
-    let aux_len = aux_len.min(total);
+    let total = u32::from_le_bytes([p[8], p[9], p[10], p[11]]) as usize;
+    if total < aux_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid DTX payload header: total_length ({total}) < aux_length ({aux_len})"),
+        ));
+    }
+    let payload_end = 16usize.checked_add(total).filter(|&end| end <= p.len()).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("DTX payload total_length ({total}) exceeds frame body ({} bytes)", p.len() - 16),
+        )
+    })?;
+    let aux_end = 16 + aux_len;
+    let mut aux_out = Vec::new();
     if aux_len > 0
-        && let Ok(aux) = Aux::from_bytes(p[16..16 + aux_len].to_vec())
+        && let Ok(aux) = Aux::from_bytes(p[16..aux_end].to_vec())
     {
-        f.aux = aux
+        aux_out = aux
             .values
             .into_iter()
             .filter_map(|v| match v {
@@ -121,8 +144,15 @@ fn parse(identifier: u32, conversation: u32, channel: i32, expects_reply: bool, 
             })
             .collect();
     }
-    f.data = p[16 + aux_len..16 + total].to_vec();
-    f
+    Ok(Frame {
+        identifier,
+        conversation,
+        channel,
+        expects_reply,
+        msg_type,
+        aux: aux_out,
+        data: p[aux_end..payload_end].to_vec(),
+    })
 }
 
 /// Pre-encoded NSKeyedArchive payload for the hot-path selector `"processDataFromHost:"`, derived once from
@@ -256,11 +286,25 @@ mod tests {
         h
     }
 
+    /// A 16-byte DTX payload header with explicit `(msg_type, aux_len, total_len)` fields.
+    fn payload_header(msg_type: u8, aux_len: u32, total_len: u32) -> [u8; 16] {
+        let mut h = [0u8; 16];
+        h[0] = msg_type;
+        h[4..8].copy_from_slice(&aux_len.to_le_bytes());
+        h[8..12].copy_from_slice(&total_len.to_le_bytes());
+        h
+    }
+
     #[tokio::test]
     async fn the_whole_message_is_limited_not_each_fragment() {
         // the first of several fragments is the header alone
-        let parts = |n: usize| [fragment(0, 3, &[]), fragment(1, 3, &vec![1; n]), fragment(2, 3, &vec![2; n])].concat();
-        assert!(read_frame_within(&mut &parts(40)[..], 100).await.is_ok());
+        let parts = |n: usize| {
+            let mut frag1 = payload_header(MSG_RETURN_VALUE, 0, (2 * n - 16) as u32).to_vec();
+            frag1.resize(n, 1);
+            [fragment(0, 3, &[]), fragment(1, 3, &frag1), fragment(2, 3, &vec![2; n])].concat()
+        };
+        let ok = read_frame_within(&mut &parts(40)[..], 100).await.unwrap();
+        assert_eq!(ok.data.len(), 64);
         let e = read_frame_within(&mut &parts(60)[..], 100).await.unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
         // a header claiming more than arrives is an error, not a huge allocation
@@ -270,20 +314,92 @@ mod tests {
         assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
-    /// Fragments that carry nothing, without end, are refused instead of read for ever; the last of 65535 fragments
-    /// ends its message (its index plus one overflowed a u16); a conversation at u32::MAX is answered
+    /// Fragments that carry nothing, without end, are refused instead of read for ever; the last valid fragment
+    /// (`u16::MAX - 1` of `u16::MAX`) ends its message without overflowing; a conversation at `u32::MAX` wraps
     #[tokio::test]
     async fn odd_fragment_counts_end_and_counters_dont_overflow() {
         let empty: Vec<u8> =
             (0..MAX_FRAGMENTS + 1).flat_map(|i| fragment((i % 100) as u16 + 1, u16::MAX, &[])).collect();
         let e = read_frame_within(&mut &empty[..], 1 << 20).await.unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
-        let last = fragment(u16::MAX, u16::MAX, &[]);
-        assert!(read_frame_within(&mut &last[..], 100).await.is_ok(), "the last one ends it");
+        assert!(e.to_string().contains("too many fragments"), "{e}");
+        let last = fragment(u16::MAX - 1, u16::MAX, &payload_header(MSG_ACK, 0, 0));
+        let frame = read_frame_within(&mut &last[..], 100).await.expect("the last valid fragment of u16::MAX ends it");
+        assert_eq!(frame.msg_type, MSG_ACK);
         let mut asked = read_frame(&mut &invocation(4, "x", vec![], true)[..]).await.unwrap();
         asked.conversation = u32::MAX;
         let ack = read_frame(&mut &reply(&asked, None)[..]).await.unwrap();
         assert_eq!(ack.conversation, 0, "wraps");
+    }
+
+    #[tokio::test]
+    async fn rejects_payload_shorter_than_16_byte_header() {
+        for len in [0usize, 4, 15] {
+            let wire = fragment(0, 1, &vec![0u8; len]);
+            let err = read_frame(&mut &wire[..]).await.expect_err("payload < 16 bytes must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "len={len}: {err}");
+            assert!(err.to_string().contains("shorter than 16"), "len={len}: {err}");
+        }
+        // Exact 16-byte empty PayloadHeader (standard DTX ACK) is accepted.
+        let exact = fragment(0, 1, &payload_header(MSG_ACK, 0, 0));
+        let frame = read_frame(&mut &exact[..]).await.expect("16-byte payload header must succeed");
+        assert_eq!(frame.msg_type, MSG_ACK);
+        assert!(frame.aux.is_empty() && frame.data.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejects_total_length_smaller_than_aux_length() {
+        for (aux_len, total_len, body_bytes) in [(8u32, 4u32, 8usize), (1, 0, 4)] {
+            let mut body = payload_header(MSG_INVOCATION, aux_len, total_len).to_vec();
+            body.resize(16 + body_bytes, 0);
+            let wire = fragment(0, 1, &body);
+            let err = read_frame(&mut &wire[..]).await.expect_err("total_length < aux_length must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+            assert!(err.to_string().contains("total_length"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_total_length_exceeding_frame_body() {
+        for (total_len, body_bytes) in [(1u32, 0usize), (64, 8), (u32::MAX, 0)] {
+            let mut body = payload_header(MSG_RETURN_VALUE, 0, total_len).to_vec();
+            body.resize(16 + body_bytes, 0);
+            let wire = fragment(0, 1, &body);
+            let err = read_frame(&mut &wire[..]).await.expect_err("total_length exceeding frame body must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "total_len={total_len}: {err}");
+            assert!(err.to_string().contains("exceeds frame body"), "total_len={total_len}: {err}");
+        }
+        // Exact match (`16 + total_length == payload.len()`) succeeds.
+        let mut exact = payload_header(MSG_RETURN_VALUE, 0, 4).to_vec();
+        exact.extend_from_slice(&[1, 2, 3, 4]);
+        let wire = fragment(0, 1, &exact);
+        let frame = read_frame(&mut &wire[..]).await.expect("exact total_length must succeed");
+        assert_eq!(frame.data, vec![1, 2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn rejects_zero_fragment_count() {
+        let hdr = payload_header(MSG_ACK, 0, 0);
+        for wire in [fragment(0, 0, &hdr), fragment(3, 0, &hdr), [fragment(0, 3, &[]), fragment(1, 0, &hdr)].concat()] {
+            let err = read_frame(&mut &wire[..]).await.expect_err("fragment_count == 0 must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+            assert!(err.to_string().contains("fragment_count is 0"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_fragment_id_at_or_above_fragment_count() {
+        let hdr = payload_header(MSG_ACK, 0, 0);
+        for wire in [
+            fragment(1, 1, &hdr),
+            fragment(u16::MAX, u16::MAX, &hdr),
+            fragment(2, 1, &hdr),
+            [fragment(0, 2, &[]), fragment(2, 2, &hdr)].concat(),
+        ] {
+            let err = read_frame(&mut &wire[..]).await.expect_err("fragment_id >= fragment_count must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+            assert!(err.to_string().contains("fragment_id"), "{err}");
+        }
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 710" width="1200" height="710" role="img" aria-label="iphone-control 16 个 workspace crate 与 vendor 层的单向分层依赖关系：入口层 apps/ictl-viewer/ictl-mcp，核心与服务层 ictl-daemon/ictl-video/ictl-update，协议与界面层 ictl-protocol/ictl-ui，设备能力引擎层 ictl-ax/ictl-wda/ictl-unlock/ictl-sign/ictl-webinspector，传输与第三方层 ictl-device/vendor，以及零内部依赖基础层 ictl-fs/ictl-l10n">
-  <title>Workspace 16 个 Crate 分层依赖架构</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 710" width="1200" height="710" role="img" aria-label="iphone-control 19 个 workspace crate 与 vendor 层的单向分层依赖关系：入口层 apps/ictl-viewer/ictl-mcp，核心与服务层 ictl-daemon/ictl-video/ictl-update，协议任务与界面层 ictl-protocol/ictl-tasks/ictl-ui/ictl-imaging，设备能力引擎层 ictl-ax/ictl-wda/ictl-unlock/ictl-sign/ictl-webinspector，传输与第三方层 ictl-device/vendor，以及零内部依赖基础层 ictl-types/ictl-fs/ictl-l10n">
+  <title>Workspace 19 个 Crate 分层依赖架构</title>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
       <path d="M0 0 L10 5 L0 10 Z" fill="#9198a1"/>
@@ -23,8 +23,8 @@
       .label { font-size: 12px; fill: #9198a1; font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace; }
     </style>
   </defs>
-  <text x="28" y="38" class="h1">Workspace 16 个 Crate 分层与依赖关系</text>
-  <text x="28" y="62" class="sub">清晰的单向依赖边界：ictl-mcp 与 ictl-viewer 不依赖设备与守护进程层；ictl-unlock 纯 Trait 解耦 WDA；vendor/ 独立于 workspace</text>
+  <text x="28" y="38" class="h1">Workspace 19 个 Crate 分层与依赖关系</text>
+  <text x="28" y="62" class="sub">清晰的单向依赖边界：ictl-mcp / ictl-viewer 不依赖设备与守护进程层；ictl-device 不依赖 ictl-protocol；vendor/ 独立于 workspace</text>
 
   <!-- 左侧分层标签 -->
   <rect x="20" y="84" width="120" height="84" rx="10" fill="#151b23" stroke="#3d444d" stroke-width="1.2"/>
@@ -34,7 +34,7 @@
   <text x="80" y="239" text-anchor="middle" style="font-size:13px;font-weight:700;fill:#9198a1">核心与服务引擎</text>
 
   <rect x="20" y="300" width="120" height="82" rx="10" fill="#151b23" stroke="#3d444d" stroke-width="1.2"/>
-  <text x="80" y="346" text-anchor="middle" style="font-size:13px;font-weight:700;fill:#9198a1">协议与界面域</text>
+  <text x="80" y="346" text-anchor="middle" style="font-size:13px;font-weight:700;fill:#9198a1">协议任务与界面</text>
 
   <rect x="20" y="400" width="120" height="86" rx="10" fill="#151b23" stroke="#3d444d" stroke-width="1.2"/>
   <text x="80" y="448" text-anchor="middle" style="font-size:13px;font-weight:700;fill:#9198a1">设备能力引擎</text>
@@ -52,9 +52,9 @@
   <text x="176" y="152" style="font-size:12px;fill:#9198a1">聚合 daemon / viewer / update / mcp（debug-cmds 启用 ax / wda）</text>
 
   <rect x="698" y="84" width="254" height="84" rx="14" fill="#1d1533" stroke="#a78bfa" stroke-width="1.5"/>
-  <text x="714" y="110" style="font-size:15px;font-weight:700;fill:#c4b5fd">ictl-viewer（控制台）</text>
-  <text x="714" y="133" style="font-size:12px;fill:#9198a1">hyper · TLS · 令牌 · SSE 推送</text>
-  <text x="714" y="152" style="font-size:12px;fill:#9198a1">web/ 构建期拼装 · 内建 Agent 编排</text>
+  <text x="714" y="110" style="font-size:15px;font-weight:700;fill:#c4b5fd">ictl-viewer（控制台 · cli）</text>
+  <text x="714" y="133" style="font-size:12px;fill:#9198a1">hyper · TLS · v3 令牌 · SSE 推送</text>
+  <text x="714" y="152" style="font-size:12px;fill:#9198a1">web/ (video-framer) · D23/D27 隔离</text>
 
   <rect x="970" y="84" width="210" height="84" rx="14" fill="#1d1533" stroke="#a78bfa" stroke-width="1.5"/>
   <text x="986" y="110" style="font-size:15px;font-weight:700;fill:#c4b5fd">ictl-mcp（MCP 服务）</text>
@@ -66,77 +66,92 @@
   <text x="176" y="213" style="font-size:15px;font-weight:700;fill:#22d3ee">ictl-daemon（常驻守护进程核心）</text>
   <rect x="592" y="195" width="74" height="24" rx="12" fill="#0e7490"/>
   <text x="629" y="211.32" text-anchor="middle" style="font-size:12px;font-weight:600;fill:#ffffff">独占设备</text>
-  <text x="176" y="238" style="font-size:12px;fill:#9198a1">core/{persist,dispatch,unlock} · supervise/* · watch · watchdog</text>
-  <text x="176" y="258" style="font-size:12px;fill:#9198a1">tools/{observe,feed_settle,native/*} · imaging · eventlog · tasks</text>
+  <text x="176" y="238" style="font-size:12px;fill:#9198a1">registry / claim / bg / admission / locks / conn 状态机</text>
+  <text x="176" y="258" style="font-size:12px;fill:#9198a1">core/{persist,dispatch,unlock} · supervise/* · tools/* · watchdog</text>
 
   <rect x="698" y="186" width="254" height="96" rx="14" fill="#151b23" stroke="#22d3ee" stroke-width="1.5"/>
   <text x="714" y="213" style="font-size:15px;font-weight:700;fill:#22d3ee">ictl-video（视频管线）</text>
   <text x="714" y="238" style="font-size:12px;fill:#9198a1">HevcHub 共享转码 · MjpegHub · vt/</text>
-  <text x="714" y="258" style="font-size:12px;fill:#9198a1">hevc/process 共用壳 · ffmpeg 缓存</text>
+  <text x="714" y="258" style="font-size:12px;fill:#9198a1">SPS 真实尺寸 · 无 30fps 锁帧</text>
 
   <rect x="970" y="186" width="210" height="96" rx="14" fill="#151b23" stroke="#22d3ee" stroke-width="1.5"/>
-  <text x="986" y="213" style="font-size:15px;font-weight:700;fill:#22d3ee">ictl-update（自更新）</text>
+  <text x="986" y="213" style="font-size:15px;font-weight:700;fill:#22d3ee">ictl-update（自更新 · cli）</text>
   <text x="986" y="238" style="font-size:12px;fill:#9198a1">Ed25519 校验 · 事务替换</text>
   <text x="986" y="258" style="font-size:12px;fill:#9198a1">fleet 多实例协同 · 60s 回退</text>
 
-  <!-- 第 3 层：ictl-protocol / ictl-ui -->
-  <rect x="160" y="300" width="520" height="82" rx="14" fill="#111e33" stroke="#60a5fa" stroke-width="1.5"/>
-  <text x="176" y="326" style="font-size:14px;font-weight:700;fill:#93c5fd">ictl-protocol（控制协议与共享契约）</text>
-  <text x="176" y="348" style="font-size:12px;fill:#9198a1">Request / Response / DaemonSnapshot / PersistedView · instance</text>
-  <text x="176" y="366" style="font-size:12px;fill:#9198a1">paths (PathEnv) · maintenance · constant_time_eq · env 对账</text>
+  <!-- 第 3 层：ictl-protocol / ictl-tasks / ictl-ui / ictl-imaging -->
+  <rect x="160" y="300" width="320" height="82" rx="14" fill="#111e33" stroke="#60a5fa" stroke-width="1.5"/>
+  <text x="174" y="325" style="font-size:14px;font-weight:700;fill:#93c5fd">ictl-protocol（协议与契约）</text>
+  <text x="174" y="347" style="font-size:11.5px;fill:#9198a1">扁平信封 · Request/Response/Snapshot</text>
+  <text x="174" y="365" style="font-size:11.5px;fill:#9198a1">paths · instance · maintenance · env</text>
 
-  <rect x="698" y="300" width="482" height="82" rx="14" fill="#111e33" stroke="#60a5fa" stroke-width="1.5"/>
-  <text x="714" y="326" style="font-size:14px;font-weight:700;fill:#93c5fd">ictl-ui（统一界面模型）</text>
-  <text x="714" y="348" style="font-size:12px;fill:#9198a1">统一元素树（Source / Tree）· 文本查找 · 几何遮挡 · 系统弹窗与密码栏判定</text>
-  <text x="714" y="366" style="font-size:12px;fill:#9198a1">逻辑点尺寸与四向旋转（iOS 27+ 原生与 WDA 共用）</text>
+  <rect x="492" y="300" width="224" height="82" rx="14" fill="#111e33" stroke="#60a5fa" stroke-width="1.5"/>
+  <text x="506" y="325" style="font-size:14px;font-weight:700;fill:#93c5fd">ictl-tasks（AI 任务引擎）</text>
+  <text x="506" y="347" style="font-size:11.5px;fill:#9198a1">状态机 · 范围与卸载无条件确认</text>
+  <text x="506" y="365" style="font-size:11.5px;fill:#9198a1">JSONL 审计 · say 纠偏 · 租约</text>
+
+  <rect x="728" y="300" width="244" height="82" rx="14" fill="#111e33" stroke="#60a5fa" stroke-width="1.5"/>
+  <text x="742" y="325" style="font-size:14px;font-weight:700;fill:#93c5fd">ictl-ui（统一界面模型）</text>
+  <text x="742" y="347" style="font-size:11.5px;fill:#9198a1">Source / Tree · 文本与遮挡判定</text>
+  <text x="742" y="365" style="font-size:11.5px;fill:#9198a1">系统弹窗 · 密码栏 · 四向旋转</text>
+
+  <rect x="984" y="300" width="196" height="82" rx="14" fill="#111e33" stroke="#60a5fa" stroke-width="1.5"/>
+  <text x="998" y="325" style="font-size:14px;font-weight:700;fill:#93c5fd">ictl-imaging（图像）</text>
+  <text x="998" y="347" style="font-size:11.5px;fill:#9198a1">PNG 缩放裁剪 · 方向旋转</text>
+  <text x="998" y="365" style="font-size:11.5px;fill:#9198a1">帧差判稳（自 daemon 抽离）</text>
 
   <!-- 第 4 层：5 个设备能力引擎 -->
   <rect x="160" y="400" width="194" height="86" rx="14" fill="#151b23" stroke="#3d444d" stroke-width="1.5"/>
   <text x="174" y="426" style="font-size:14px;font-weight:700;fill:#e6edf3">ictl-ax</text>
-  <text x="174" y="449" style="font-size:12px;fill:#9198a1">iOS 27 remoteAX</text>
-  <text x="174" y="467" style="font-size:12px;fill:#9198a1">64 并发流水线 → Source</text>
+  <text x="174" y="449" style="font-size:11.5px;fill:#9198a1">iOS 27 remoteAX · 64 并发</text>
+  <text x="174" y="467" style="font-size:11.5px;fill:#9198a1">DTX 严格校验 · 推送快跳过</text>
 
   <rect x="366" y="400" width="194" height="86" rx="14" fill="#151b23" stroke="#3d444d" stroke-width="1.5"/>
   <text x="380" y="426" style="font-size:14px;font-weight:700;fill:#e6edf3">ictl-wda</text>
-  <text x="380" y="449" style="font-size:12px;fill:#9198a1">后台 WDA · DeferredRestore</text>
-  <text x="380" y="467" style="font-size:12px;fill:#9198a1">HTTP 客户端 · WDA 解锁实现</text>
+  <text x="380" y="449" style="font-size:11.5px;fill:#9198a1">后台 WDA · DeferredRestore</text>
+  <text x="380" y="467" style="font-size:11.5px;fill:#9198a1">HTTP 客户端 · WDA 解锁实现</text>
 
   <rect x="572" y="400" width="194" height="86" rx="14" fill="#151b23" stroke="#3d444d" stroke-width="1.5"/>
   <text x="586" y="426" style="font-size:14px;font-weight:700;fill:#e6edf3">ictl-unlock</text>
-  <text x="586" y="449" style="font-size:12px;fill:#9198a1">逐位自动解锁护栏</text>
-  <text x="586" y="467" style="font-size:12px;fill:#9198a1">纯 Screen Trait（解耦 WDA）</text>
+  <text x="586" y="449" style="font-size:11.5px;fill:#9198a1">逐位自动解锁护栏（单点禁用）</text>
+  <text x="586" y="467" style="font-size:11.5px;fill:#9198a1">纯 Screen Trait（解耦 WDA）</text>
 
   <rect x="778" y="400" width="194" height="86" rx="14" fill="#151b23" stroke="#3d444d" stroke-width="1.5"/>
   <text x="792" y="426" style="font-size:14px;font-weight:700;fill:#e6edf3">ictl-sign</text>
-  <text x="792" y="449" style="font-size:12px;fill:#9198a1">Apple ID / 账号锁 / 签名</text>
-  <text x="792" y="467" style="font-size:12px;fill:#9198a1">Anisette 瞬断重试</text>
+  <text x="792" y="449" style="font-size:11.5px;fill:#9198a1">Apple ID / 账号锁 / 签名</text>
+  <text x="792" y="467" style="font-size:11.5px;fill:#9198a1">Anisette 瞬断重试</text>
 
   <rect x="984" y="400" width="196" height="86" rx="14" fill="#151b23" stroke="#3d444d" stroke-width="1.5"/>
   <text x="998" y="426" style="font-size:14px;font-weight:700;fill:#e6edf3">ictl-webinspector</text>
-  <text x="998" y="449" style="font-size:12px;fill:#9198a1">Web Inspector 协议</text>
-  <text x="998" y="467" style="font-size:12px;fill:#9198a1">Safari / WebView JS 执行</text>
+  <text x="998" y="449" style="font-size:11.5px;fill:#9198a1">Web Inspector 协议</text>
+  <text x="998" y="467" style="font-size:11.5px;fill:#9198a1">Safari / WebView JS 执行</text>
 
   <!-- 第 5 层：ictl-device / vendor -->
   <rect x="160" y="504" width="606" height="86" rx="14" fill="#0d1117" stroke="#22d3ee" stroke-width="1.5"/>
-  <text x="174" y="530" style="font-size:14px;font-weight:700;fill:#22d3ee">ictl-device（设备通信与传输层）</text>
-  <text x="174" y="553" style="font-size:12px;fill:#9198a1">usbmuxd（列表 + Listen）· Bonjour Wi-Fi 发现（Happy Eyeballs）· Lockdown 固定公钥 TLS</text>
-  <text x="174" y="571" style="font-size:12px;fill:#9198a1">CoreDeviceProxy（idevice v0.1.68-6 + jktcp v0.1.8-2）· HID · DDI · HEVC</text>
+  <text x="174" y="530" style="font-size:14px;font-weight:700;fill:#22d3ee">ictl-device（设备通信与传输层，不依赖 protocol）</text>
+  <text x="174" y="553" style="font-size:11.5px;fill:#9198a1">usbmuxd / Bonjour Wi-Fi · Lockdown 120s 复用与三类错误处理 · 固定公钥 TLS</text>
+  <text x="174" y="571" style="font-size:11.5px;fill:#9198a1">idevice v0.1.68-7 + jktcp v0.1.8-3 · Tunnel::is_closed() · VideoPipeline</text>
 
   <rect x="778" y="504" width="402" height="86" rx="14" fill="#2b2111" stroke="#d4a72c" stroke-width="1.5"/>
   <text x="792" y="530" style="font-size:14px;font-weight:700;fill:#f0c869">vendor/（独立于 workspace）</text>
-  <text x="792" y="553" style="font-size:12px;fill:#9198a1">plume_core / plume_store · omnisette（超时 / 原子状态锁）</text>
-  <text x="792" y="571" style="font-size:12px;fill:#9198a1">apple-codesign（0o755 / rsa 0.10）· MPL-2.0 / MIT</text>
+  <text x="792" y="553" style="font-size:11.5px;fill:#9198a1">plume_core（无 panic）/ plume_store · omnisette</text>
+  <text x="792" y="571" style="font-size:11.5px;fill:#9198a1">apple-codesign（精简 77 依赖 · 零审计豁免 · rsa 0.10）</text>
 
-  <!-- 第 6 层：零依赖基础层 ictl-fs / ictl-l10n -->
-  <rect x="160" y="608" width="502" height="82" rx="14" fill="#0d261a" stroke="#22c55e" stroke-width="1.5"/>
-  <text x="176" y="634" style="font-size:14px;font-weight:700;fill:#4ade80">ictl-fs（零内部依赖 · 持久化原语）</text>
-  <text x="176" y="656" style="font-size:12px;fill:#9198a1">原子写（临时文件 + fsync + 改名 + 目录 fsync）· 0600/0700 权限 · flock 锁</text>
-  <text x="176" y="674" style="font-size:12px;fill:#9198a1">供 protocol / mcp / sign / unlock / video / update / viewer / daemon 共用</text>
+  <!-- 第 6 层：零依赖基础层 ictl-types / ictl-fs / ictl-l10n -->
+  <rect x="160" y="608" width="328" height="82" rx="14" fill="#0d261a" stroke="#22c55e" stroke-width="1.5"/>
+  <text x="174" y="634" style="font-size:14px;font-weight:700;fill:#4ade80">ictl-types（零内部依赖）</text>
+  <text x="174" y="656" style="font-size:11.5px;fill:#9198a1">Link / Orientation / ScreenSize 等共享值类型</text>
+  <text x="174" y="674" style="font-size:11.5px;fill:#9198a1">供 device / ui / imaging / protocol 共用</text>
 
-  <rect x="678" y="608" width="502" height="82" rx="14" fill="#0d261a" stroke="#22c55e" stroke-width="1.5"/>
-  <text x="694" y="634" style="font-size:14px;font-weight:700;fill:#4ade80">ictl-l10n（零内部依赖 · 双语基础层）</text>
-  <text x="694" y="656" style="font-size:12px;fill:#9198a1">中英双语宏 tr!/trf!/log_tr! 与延迟渲染 Text（跟随系统 locale 或 LANG）</text>
-  <text x="694" y="674" style="font-size:12px;fill:#9198a1">除 ictl-fs / ictl-ax / ictl-webinspector 外全员共享</text>
+  <rect x="500" y="608" width="336" height="82" rx="14" fill="#0d261a" stroke="#22c55e" stroke-width="1.5"/>
+  <text x="514" y="634" style="font-size:14px;font-weight:700;fill:#4ade80">ictl-fs（零内部依赖 · 持久化与进程组）</text>
+  <text x="514" y="656" style="font-size:11.5px;fill:#9198a1">原子写 + fsync · 0600/0700 · flock 锁</text>
+  <text x="514" y="674" style="font-size:11.5px;fill:#9198a1">procgroup（独立进程组回收）</text>
+
+  <rect x="848" y="608" width="332" height="82" rx="14" fill="#0d261a" stroke="#22c55e" stroke-width="1.5"/>
+  <text x="862" y="634" style="font-size:14px;font-weight:700;fill:#4ade80">ictl-l10n（零内部依赖 · 双语基础层）</text>
+  <text x="862" y="656" style="font-size:11.5px;fill:#9198a1">tr!/trf!/log_tr! 与延迟渲染 Text</text>
+  <text x="862" y="674" style="font-size:11.5px;fill:#9198a1">除 types / fs / ax / webinspector 外全员共享</text>
 
   <!-- 依赖连线 -->
   <line x1="420" y1="168" x2="420" y2="184" stroke="#22d3ee" stroke-width="2" marker-end="url(#arrow-brand)"/>
@@ -145,9 +160,11 @@
   <line x1="825" y1="168" x2="825" y2="184" stroke="#22d3ee" stroke-width="2" marker-end="url(#arrow-brand)"/>
   <path d="M900 168 L 900 177 L 1075 177 L 1075 184" fill="none" stroke="#22d3ee" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-brand)"/>
   <line x1="680" y1="234" x2="696" y2="234" stroke="#22d3ee" stroke-width="2" marker-end="url(#arrow-brand)"/>
-  <line x1="420" y1="282" x2="420" y2="298" stroke="#22d3ee" stroke-width="2" marker-end="url(#arrow-brand)"/>
-  <path d="M825 282 L 825 291 L 580 291 L 580 298" fill="none" stroke="#9198a1" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
-  <path d="M1075 282 L 1075 291 L 640 291 L 640 298" fill="none" stroke="#9198a1" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <line x1="300" y1="282" x2="300" y2="298" stroke="#22d3ee" stroke-width="2" marker-end="url(#arrow-brand)"/>
+  <line x1="604" y1="282" x2="604" y2="298" stroke="#22d3ee" stroke-width="2" marker-end="url(#arrow-brand)"/>
+  <line x1="492" y1="341" x2="482" y2="341" stroke="#9198a1" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <path d="M825 282 L 825 291 L 410 291 L 410 298" fill="none" stroke="#9198a1" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M1075 282 L 1075 291 L 450 291 L 450 298" fill="none" stroke="#9198a1" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
   <line x1="560" y1="443" x2="570" y2="443" stroke="#9198a1" stroke-width="2" marker-end="url(#arrow)"/>
   <line x1="463" y1="486" x2="463" y2="502" stroke="#9198a1" stroke-width="2" marker-end="url(#arrow)"/>
   <line x1="257" y1="504" x2="257" y2="488" stroke="#9198a1" stroke-width="2" marker-end="url(#arrow)"/>

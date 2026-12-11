@@ -60,7 +60,7 @@
   <rect x="600" y="192" width="574" height="86" rx="12" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
   <text x="616" y="220" style="font-size:14px;font-weight:700;fill:#0e7490">2. HEVC → H.264 Transcode (Firefox / Linux Chrome)</text>
   <text x="616" y="244" style="font-size:12px;fill:#59636e">• Shared GPU HEVC → H.264 transcoder per (device, mode) with GOP replay</text>
-  <text x="616" y="264" style="font-size:12px;fill:#59636e">• Per-tab flow control &amp; catchup keyframe; low-bw / x264 caps 1280px/30fps</text>
+  <text x="616" y="264" style="font-size:12px;fill:#59636e">• Per-tab flow control &amp; catchup keyframe; low-bw / x264 caps long edge at 1280px</text>
   <rect x="308" y="312" width="210" height="92" rx="12" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
   <text x="413" y="344" text-anchor="middle" style="font-size:13px;font-weight:700">WDA 9100 MJPEG</text>
   <text x="413" y="366" text-anchor="middle" style="font-size:12px;fill:#59636e">Host encoder +</text>

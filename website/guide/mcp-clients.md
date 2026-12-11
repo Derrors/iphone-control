@@ -4,22 +4,30 @@ description: "将 iphone-control MCP 服务接入 Claude Code（含官方插件�
 
 # 接入 AI 客户端
 
-MCP 服务由客户端按需拉起，命令是 `iphone-control --socket <路径> mcp`。首次运行引导的最后一步会替你注册到 Claude Code 和 Codex；其他客户端照下面手动配置。不确定时运行 `iphone-control mcp-config`，它会打印这台机器上正确的命令。
+MCP 服务由客户端按需拉起，命令是 `iphone-control --socket <路径> mcp --local`（`--local` 固定只连本机 `--socket`，不受设置文件或环境里 `IPHONE_CONTROL_URL`、`IPHONE_CONTROL_CA`、`IPHONE_CONTROL_INSTANCE` 影响）。首次运行引导的最后一步会替你注册到 Claude Code 和 Codex；其他客户端照下面手动配置。不确定时运行 `iphone-control mcp-config`，它会打印这台机器上正确的命令。
 
 ## Claude Code 和 Codex
 
-引导找到 PATH 里的 `claude` 或 `codex` 时，会问要不要注册，相当于运行：
+引导找到 PATH 里的 `claude` 或 `codex` 时，会问要不要注册，相当于运行（并带上当时的 `IPHONE_CONTROL_LANG`，开启开发者工具时还带 `IPHONE_CONTROL_DEV_TOOLS=1`）：
 
 ```bash
-claude mcp add iphone -s user -- /path/to/iphone-control --socket <路径> mcp
-codex mcp add iphone -- /path/to/iphone-control --socket <路径> mcp
+claude mcp add iphone -s user -e IPHONE_CONTROL_LANG=zh -- /path/to/iphone-control --socket <路径> mcp --local
+codex mcp add iphone --env IPHONE_CONTROL_LANG=zh -- /path/to/iphone-control --socket <路径> mcp --local
 ```
 
 注册完开一个新的会话就能用。`-s user` 让 Claude Code 的所有项目都能用。程序路径用的是升级后不变的那个：Homebrew 装的用 `opt` 下的链接，`brew upgrade` 后不用重新注册。
 
-后来才装 Claude Code 或 Codex、或者要重新注册时，运行 `iphone-control setup --reconfigure`，选「注册 MCP」。也可以手动执行 `iphone-control mcp-config` 打印的命令。
+后来才装 Claude Code 或 Codex、或者改了语言/开发者工具要重新注册时，运行 `iphone-control setup --reconfigure`，选「注册 MCP」。也可以手动执行 `iphone-control mcp-config` 打印的命令。
 
 MCP 服务每次调用都重新连守护进程，守护进程重启（`service restart`）不会断开，重启的那几秒里调用会等它回来。升级以后，已经开着的 MCP 进程还是旧版本、列的还是旧的工具；要用新版的工具，在 Claude Code 里运行 `/mcp` 重新连接（或开一个新会话）。
+
+### Claude Code 官方插件（可选）
+
+如果使用 Claude Code，推荐同时安装仓库附带的官方插件（Agent Skill），为模型补充元素选择（`kind`/`id`/`match`）、长列表采集、批处理、中文输入与真机排错指引：
+
+```text
+/plugin install iphone-control --marketplace Derrors/iphone-control
+```
 
 ## Claude Desktop、Cursor 等
 
@@ -30,18 +38,21 @@ MCP 服务每次调用都重新连守护进程，守护进程重启（`service r
   "mcpServers": {
     "iphone": {
       "command": "/home/you/.local/bin/iphone-control",
-      "args": ["--socket", "/run/user/1000/iphone-control/ctl.sock", "mcp"]
+      "args": ["--socket", "/run/user/1000/iphone-control/ctl.sock", "mcp", "--local"],
+      "env": {
+        "IPHONE_CONTROL_LANG": "zh"
+      }
     }
   }
 }
 ```
 
-要开启[开发者工具](./tools#开发者工具-显式开启)或显式指定语言，在 `iphone` 这一项里加 `"env": {"IPHONE_CONTROL_DEV_TOOLS": "1", "IPHONE_CONTROL_LANG": "zh"}`（或 `"en"`）。
+要开启[开发者工具](./tools#开发者工具-显式开启)，在 `"env"` 里加 `"IPHONE_CONTROL_DEV_TOOLS": "1"`；语言可设 `"zh"` 或 `"en"`（不写则按系统语言）。
 
 macOS 上没有 `XDG_RUNTIME_DIR`，socket 在 `~/.local/share/iphone-control/ctl.sock`，同样以 `mcp-config` 打印的为准。Claude Desktop 的配置文件在 `~/Library/Application Support/Claude/claude_desktop_config.json`。
 
 ::: warning 客户端和守护进程要在同一台机器上
-MCP 服务经本机的 Unix socket 找守护进程。客户端在另一台电脑上时，用下面的 [URL 方式](#通过-url-接入-http)；客户端只能填命令时，在那台电脑上装好 iphone-control，填 `iphone-control mcp --url https://<IP>:8200`（登录令牌放在 `IPHONE_CONTROL_VIEWER_TOKEN`，自签证书加 `--ca cert.pem`），它把 stdio 转到 HTTP；或者用 SSH 拉起，后面跟那台主机上 `mcp-config` 打印的程序路径和参数，例如 `"command": "ssh", "args": ["主机", "/home/you/.local/bin/iphone-control", "--socket", "/run/user/1000/iphone-control/ctl.sock", "mcp"]`。
+MCP 服务经本机的 Unix socket 找守护进程。客户端在另一台电脑上时，用下面的 [URL 方式](#通过-url-接入-http)；客户端只能填命令时，在那台电脑上装好 iphone-control，填 `iphone-control mcp --url https://<IP>:8200`（登录令牌放在 `IPHONE_CONTROL_VIEWER_TOKEN`，自签证书加 `--ca cert.pem`），它把 stdio 转到 HTTP；或者用 SSH 拉起，后面跟那台主机上 `mcp-config` 打印的程序路径和参数，例如 `"command": "ssh", "args": ["主机", "/home/you/.local/bin/iphone-control", "--socket", "/run/user/1000/iphone-control/ctl.sock", "mcp", "--local"]`。
 :::
 
 ## 通过 URL 接入（HTTP）

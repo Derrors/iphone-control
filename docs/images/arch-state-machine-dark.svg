@@ -41,9 +41,9 @@
   <text x="181.0" y="179" text-anchor="middle" style="font-size:14px;font-weight:700">1. USB / Wi-Fi 看到目标手机？</text>
   <line x1="181.0" y1="200" x2="181.0" y2="234" stroke="#d4a72c" stroke-width="2" marker-end="url(#arrow-amber)"/>
   <text x="191.0" y="222" style="font-size:12px;font-weight:700;fill:#f0c869">否</text>
-  <rect x="61" y="236" width="240" height="52" rx="10" fill="#2b2111" stroke="#d4a72c" stroke-width="1.5"/>
-  <text x="181.0" y="259" class="label" text-anchor="middle" style="font-size:13px;font-weight:700;fill:#f0c869">Absent</text>
-  <text x="181.0" y="278" text-anchor="middle" style="font-size:12px;fill:#9198a1">离线超 10 分钟推通知</text>
+  <rect x="36" y="236" width="290" height="52" rx="10" fill="#2b2111" stroke="#d4a72c" stroke-width="1.5"/>
+  <text x="181.0" y="259" class="label" text-anchor="middle" style="font-size:11.5px;font-weight:700;fill:#f0c869">Absent · NeedsSelection · ClaimedElsewhere</text>
+  <text x="181.0" y="278" text-anchor="middle" style="font-size:12px;fill:#9198a1">离线超 10 分钟通知 · 多实例租约隔离</text>
   <rect x="376" y="148" width="290" height="52" rx="12" fill="#151b23" stroke="#3d444d" stroke-width="1.5"/>
   <text x="521.0" y="179" text-anchor="middle" style="font-size:14px;font-weight:700">2. 存在配对记录？</text>
   <line x1="521.0" y1="200" x2="521.0" y2="234" stroke="#d4a72c" stroke-width="2" marker-end="url(#arrow-amber)"/>
@@ -77,7 +77,7 @@
   <text x="499.0" y="359.96" text-anchor="middle" style="font-size:11px;font-weight:600;fill:#ffffff">免签名 · 几秒就绪</text>
   <rect x="48" y="382" width="500" height="100" rx="14" fill="#0d1117" stroke="#155e75" stroke-width="1.5"/>
   <text x="64" y="408" style="font-size:14px;font-weight:700;fill:#e6edf3">Preparing（后台准备，不持设备锁）</text>
-  <text x="64" y="430" style="font-size:12px;fill:#9198a1">1. 开 CoreDeviceProxy 隧道 → 查/挂载开发者镜像（DDI）</text>
+  <text x="64" y="430" style="font-size:12px;fill:#9198a1">1. 预检 Tunnel::is_closed() → 开隧道查/挂 DDI</text>
   <text x="64" y="448" style="font-size:12px;fill:#9198a1">2. 若镜像刚挂载则重建隧道刷新 RSD 服务列表</text>
   <text x="64" y="466" style="font-size:12px;fill:#9198a1">3. 连接 remoteAXService 完成 DTX 握手并首读元素树</text>
   <line x1="160" y1="482" x2="160" y2="514" stroke="#d4a72c" stroke-width="2" marker-end="url(#arrow-amber)"/>
@@ -88,7 +88,7 @@
   <line x1="420" y1="482" x2="420" y2="514" stroke="#f87171" stroke-width="2" marker-end="url(#arrow-red)"/>
   <rect x="292" y="516" width="256" height="72" rx="10" fill="#2d1216" stroke="#f87171" stroke-width="1.5"/>
   <text x="304" y="540" style="font-size:13px;font-weight:700;fill:#fca5a5">Preparing { last_error }</text>
-  <text x="304" y="560" style="font-size:11px;fill:#9198a1">镜像/无障碍失败，60s→300s 退避</text>
+  <text x="304" y="560" style="font-size:11px;fill:#9198a1">新链 1/2/4/8/15s 短重试，后 60→300s</text>
   <text x="304" y="576" style="font-size:11px;fill:#9198a1">连续 3 次挂载失败清缓存重下</text>
   <path d="M280 482 L 280 614" fill="none" stroke="#22c55e" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-green)"/>
   <rect x="48" y="616" width="500" height="84" rx="12" fill="#0d261a" stroke="#22c55e" stroke-width="1.5"/>
@@ -123,7 +123,7 @@
   <rect x="986" y="516" width="166" height="74" rx="10" fill="#2d1216" stroke="#f87171" stroke-width="1.5"/>
   <text x="996" y="540" style="font-size:12px;font-weight:700;fill:#fca5a5">失败退避 / 证书自愈</text>
   <text x="996" y="560" style="font-size:11px;fill:#9198a1">拒绝启动→查证书自愈</text>
-  <text x="996" y="576" style="font-size:11px;fill:#9198a1">其余 60s→300s 退避</text>
+  <text x="996" y="576" style="font-size:11px;fill:#9198a1">新链 1..15s，后 60→300s</text>
   <path d="M974 486 L 974 614" fill="none" stroke="#22c55e" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-green)"/>
   <rect x="612" y="616" width="540" height="84" rx="12" fill="#0d261a" stroke="#22c55e" stroke-width="1.5"/>
   <text x="628" y="644" style="font-size:15px;font-weight:700;fill:#4ade80">Ready（WDA 就绪）</text>

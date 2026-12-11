@@ -41,7 +41,7 @@
   <text x="54" y="153" style="font-size:13px;font-weight:700;fill:#4ade80">控制方（人 / 平台）</text>
   <text x="54" y="173" style="font-size:11px;fill:#9198a1">• 控制台页面 / CLI task pause|approve</text>
   <text x="54" y="190" style="font-size:11px;fill:#9198a1">• task run 开任务并持有连接租约</text>
-  <text x="54" y="207" style="font-size:11px;fill:#9198a1">• 内建 Claude/Codex Runner 宿主</text>
+  <text x="54" y="207" style="font-size:11px;fill:#9198a1">• 内建隔离 Claude/Codex Runner</text>
   <rect x="302" y="130" width="246" height="86" rx="10" fill="#1d1533" stroke="#a78bfa" stroke-width="1.5"/>
   <text x="314" y="153" style="font-size:13px;font-weight:700;fill:#c4b5fd">执行方（本机 Agent）</text>
   <text x="314" y="173" style="font-size:11px;fill:#9198a1">• 携带 IPHONE_CONTROL_TASK_TOKEN</text>
@@ -64,7 +64,7 @@
   <text x="902" y="190" style="font-size:11px;fill:#9198a1">• 不下发登录令牌（真正物理隔离）</text>
   <text x="902" y="207" style="font-size:11px;fill:#9198a1">• 仅放行 /mcp 与 /tasks/finish</text>
   <rect x="606" y="230" width="554" height="76" rx="10" fill="#0d1117" stroke="#a78bfa" stroke-width="1.2"/>
-  <text x="620" y="254" style="font-size:13px;font-weight:700;fill:#c4b5fd">iphone-control viewer（hyper HTTP/1.1 + 首字节 TLS + 令牌鉴权）</text>
+  <text x="620" y="254" style="font-size:13px;font-weight:700;fill:#c4b5fd">iphone-control viewer（hyper + 首字节 TLS + v3 30 天令牌）</text>
   <text x="620" y="276" style="font-size:11px;fill:#9198a1">• /mcp 6h 会话保活（mcp --url 404 自动重握手）· /api/events SSE 状态推送 · 限速 20 次/分</text>
   <text x="620" y="294" style="font-size:11px;fill:#9198a1">• 只读令牌仅放行 GET + /api/video/ack，禁止操作、切设备、开任务与自动解锁</text>
   <line x1="294" y1="322" x2="294" y2="368" stroke="#22d3ee" stroke-width="2.5" marker-end="url(#arrow)"/>
@@ -83,10 +83,10 @@
   <text x="60" y="538" style="font-size:11px;fill:#9198a1">• 人接管/操作后须先重新观察</text>
   <line x1="304" y1="500" x2="322" y2="500" stroke="#22d3ee" stroke-width="2" marker-end="url(#arrow-brand)"/>
   <rect x="324" y="424" width="268" height="152" rx="14" fill="#0d1117" stroke="#155e75" stroke-width="1.5"/>
-  <text x="338" y="452" style="font-size:13px;font-weight:700;fill:#e6edf3">② 范围与确认（tasks/scope.rs）</text>
+  <text x="338" y="452" style="font-size:13px;font-weight:700;fill:#e6edf3">② 范围与确认（ictl-tasks/scope.rs）</text>
   <text x="338" y="478" style="font-size:11px;fill:#9198a1">• --app 白名单解析为 Bundle ID</text>
   <text x="338" y="498" style="font-size:11px;fill:#9198a1">• 动作前查前台 App（AX / WDA）</text>
-  <text x="338" y="518" style="font-size:11px;fill:#9198a1">• 越界或敏感动作进入 Waiting</text>
+  <text x="338" y="518" style="font-size:11px;fill:#9198a1">• 越界 / 卸载 App / 敏感动作进 Waiting</text>
   <text x="338" y="538" style="font-size:11px;fill:#9198a1">• 批处理每步之间重检暂停/接管</text>
   <line x1="592" y1="500" x2="610" y2="500" stroke="#22d3ee" stroke-width="2" marker-end="url(#arrow-brand)"/>
   <rect x="612" y="424" width="268" height="152" rx="14" fill="#0d1117" stroke="#155e75" stroke-width="1.5"/>

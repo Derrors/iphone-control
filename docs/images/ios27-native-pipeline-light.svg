@@ -62,10 +62,10 @@
   <text x="376" y="254" text-anchor="middle" style="font-size:11px;fill:#59636e">需开发者镜像</text>
   <text x="376" y="272" text-anchor="middle" style="font-size:11px;fill:#59636e">(DDI 已挂载)</text>
   <text x="376" y="326" text-anchor="middle" style="font-size:12px;font-weight:600;fill:#15803d">常驻复用</text>
-  <text x="376" y="346" text-anchor="middle" style="font-size:11px;fill:#59636e">免重复建连</text>
+  <text x="376" y="346" text-anchor="middle" style="font-size:11px;fill:#59636e">is_closed() 预检</text>
   <rect x="316" y="412" width="120" height="68" rx="14" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
   <text x="376" y="442" text-anchor="middle" style="font-size:13px;font-weight:700">Lockdown</text>
-  <text x="376" y="464" text-anchor="middle" style="font-size:11px;fill:#59636e">TLS 直连服务</text>
+  <text x="376" y="464" text-anchor="middle" style="font-size:11px;fill:#59636e">TLS · 120s 热复用</text>
   <line x1="276" y1="186" x2="314" y2="186" stroke="#0891b2" stroke-width="2" marker-end="url(#arrow-brand)"/>
   <line x1="276" y1="250" x2="314" y2="250" stroke="#0891b2" stroke-width="2" marker-end="url(#arrow-brand)"/>
   <line x1="276" y1="314" x2="314" y2="314" stroke="#0891b2" stroke-width="2" marker-end="url(#arrow-brand)"/>
@@ -75,7 +75,7 @@
   <text x="492" y="112" style="font-size:14px;font-weight:700;fill:#0e7490">1. remoteAXService（读界面 · ictl-ax）</text>
   <rect x="1068" y="93" width="94" height="24" rx="12.0" fill="#0e7490"/>
   <text x="1115.0" y="109.32" text-anchor="middle" style="font-size:12px;font-weight:600;fill:#ffffff">空闲 180s 关闭</text>
-  <text x="492" y="133" style="font-size:12px;fill:#59636e">• DTX 握手回答 hostAPIVersion=7；64 并发滑动窗口流水线请求属性（≤400 元素 / 4s）</text>
+  <text x="492" y="133" style="font-size:12px;fill:#59636e">• DTX 严格帧校验 + 未订阅推送快跳过；64 并发流水线读属性（≤400 元素 / 4s）</text>
   <text x="492" y="153" style="font-size:12px;fill:#59636e">• 叠加读取 SpringBoard 弹窗层（≤80 元素），零 XML 直转 ictl_ui::Source；axauditd 卡死自动重启</text>
   <line x1="436" y1="131.0" x2="474" y2="131.0" stroke="#0891b2" stroke-width="2" marker-end="url(#arrow-brand)"/>
   <rect x="476" y="184" width="700" height="86" rx="12" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
@@ -95,9 +95,9 @@
   <line x1="436" y1="377.0" x2="474" y2="377.0" stroke="#0891b2" stroke-width="2" marker-end="url(#arrow-brand)"/>
   <rect x="476" y="416" width="700" height="64" rx="12" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
   <text x="492" y="440" style="font-size:14px;font-weight:700;fill:#1f2328">5. Lockdown：锁屏状态与界面方向（无需隧道）</text>
-  <text x="492" y="461" style="font-size:12px;fill:#59636e">• 建会话后读取 PasswordProtected 判定锁屏；springboardservices 精确读取四向界面旋转角</text>
+  <text x="492" y="461" style="font-size:12px;fill:#59636e">• 120s 热会话复用（start_service_stream + 三类错误处理）；查锁屏与四向旋转角</text>
   <line x1="436" y1="448.0" x2="474" y2="448.0" stroke="#59636e" stroke-width="2" marker-end="url(#arrow)"/>
   <rect x="24" y="496" width="1152" height="64" rx="12" fill="#ecfdf5" stroke="#16a34a" stroke-width="1.5"/>
-  <text x="44" y="522" style="font-size:14px;font-weight:700;fill:#15803d">对上层 18 个 MCP 工具 100% 透明兼容（差异极小）</text>
+  <text x="44" y="522" style="font-size:14px;font-weight:700;fill:#15803d">对上层 18 + 6 个 MCP 工具 100% 透明兼容（差异极小）</text>
   <text x="44" y="546" style="font-size:12px;fill:#1f2328">• 省去 Apple ID、7 天重签、证书吊销、UI 自动化密码与 WDA 卡死  ·  如需切回 WDA，仅需设置 ICTL_IOS_BACKEND=wda（iOS 26 及以下自动走 WDA）</text>
 </svg>

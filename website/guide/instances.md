@@ -72,7 +72,7 @@ iphone-control instance remove ipad --purge    # 连它的数据目录一起删
 
 `iphone-control update` 会一起处理所有实例：任何一个实例有任务在进行时拒绝，升级期间不开新任务，先停所有实例的控制台和守护进程，换好程序后按原来的状态启动。升级中途被打断时运行 `iphone-control update recover`。
 
-有命名实例时**不要降级到 0.3.2**：先 `instance remove` 掉所有命名实例。
+从当前版本起不再支持降级回 0.3.x（旧版兼容路径已移除；从 0.3.x 及更早版本直接升级仍保持兼容）。如曾有命名实例，也切勿降级到 0.3.2，降级前须先 `instance remove` 掉所有命名实例。
 
 ## 限制
 

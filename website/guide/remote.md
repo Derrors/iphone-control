@@ -18,7 +18,7 @@ iphone-control viewer token    # 另开一个终端：显示登录令牌和点�
 
 控制台默认只监听本机的 `127.0.0.1:8200`（端口用 `--port` 或 `IPHONE_CONTROL_VIEWER_PORT` 改）。**所有经 HTTP 的访问都要登录，本机也一样**：控制台分不清是你在本机的浏览器，还是经 frp、nginx、cloudflared 这类反向代理转发进来的访问，它们看起来都来自 `127.0.0.1`。
 
-- **浏览器**：点开 `viewer token` 打印的链接（`http://127.0.0.1:8200/?token=…`），或者打开控制台后在登录页粘贴令牌。登录一次后记住 30 天，地址栏里的令牌会被去掉。
+- **浏览器**：点开 `viewer token` 打印的链接（`http://127.0.0.1:8200/?token=…`），或者打开控制台后在登录页粘贴令牌。登录一次后记住 30 天（`v3` 签名 cookie 由服务端校验签发时间，不再兼容早期 `v1`/`v2` 旧 cookie，升级后重新登录一次即可），地址栏里的令牌会被去掉。
 - **程序**：请求头带 `Authorization: Bearer <令牌>`。
 - 命令行、stdio 方式的 `iphone-control mcp`、`task run` 走本机的 Unix socket，不用登录。
 
@@ -134,5 +134,9 @@ iphone-control task run --url https://<那台机器>:8200 --ca cert.pem -- <启�
 ## 安全须知
 
 - 有能操作的令牌，就能看屏幕、操作手机、用本机登录的 Claude Code / Codex 执行任务：只发给你信任的人，泄露了马上 `viewer token show <名字> --new` 或 `remove`。给只需要看的人发只读令牌。
+- **控制台内置 Agent 隔离**：从控制台发起任务时，Claude Code 和 Codex 均被收敛为仅使用手机 MCP 工具，不开放本机文件系统或命令执行：
+  - **Claude Code**：以 `--tools ""`、`--strict-mcp-config`、`--disable-slash-commands` 及隔离 `--settings` 启动，屏蔽本机工具、用户/插件 hooks、自动记忆和 Chrome 扩展，仅保留已有登录态与模型提供商配置。
+  - **Codex**（需 `>= 0.160.0`）：以空隔离目录启动，忽略 `~/.codex/config.toml`，禁用 shell、文件、网络搜索、浏览器、插件、hooks、skills 与子代理；模型与提供商通过 `IPHONE_CONTROL_CODEX_*` 环境变量配置（见[配置](./configuration)）。
+- **不可逆操作拦截**：在 AI 任务内调用 `iphone_uninstall_app` 卸载 App 无论任务是否限定 `--app` 范围，守护进程一律先暂停等待人工确认。
 - 同一个系统用户下，进程能读到彼此的文件：本机上的 agent 能读到令牌文件，但它的控制请求会按进程关系被拒绝（经 Unix socket 和本机 HTTP 控制台接口在 Linux 和 macOS 上都能认出进程）。这不是严格的安全边界，要真正隔离，让 agent 换一个系统用户运行或放进沙箱。
 - 更多见[安全与隐私](./security)。

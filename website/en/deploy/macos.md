@@ -73,7 +73,7 @@ iphone-control setup         # in a second terminal: the guide again, done steps
 iphone-control mcp-config    # prints the MCP registration command; run it
 ```
 
-`mcp-config` prints something like `claude mcp add iphone -s user -- /Users/you/.local/bin/iphone-control --socket /Users/you/.local/share/iphone-control/ctl.sock mcp`. With Homebrew the program path is `/opt/homebrew/opt/iphone-control/bin/iphone-control`, which stays the same across upgrades. Other clients: [Connect an AI Client](../guide/mcp-clients).
+`mcp-config` prints something like `claude mcp add iphone -s user -e IPHONE_CONTROL_LANG=en -- /Users/you/.local/bin/iphone-control --socket /Users/you/.local/share/iphone-control/ctl.sock mcp --local` (carrying the active `IPHONE_CONTROL_LANG` and `--local` so it always targets the local socket). With Homebrew the program path is `/opt/homebrew/opt/iphone-control/bin/iphone-control`, which stays the same across upgrades. Other clients: [Connect an AI Client](../guide/mcp-clients).
 
 ### Configuration
 
@@ -144,6 +144,7 @@ If WDA was used, delete the WebDriverAgent app on the phone; its profile under *
 | Install | One command, Homebrew, .deb or build from source | One command, Homebrew or build from source (packages for Apple Silicon and Intel) |
 | Keep running | systemd user service | launchd user service |
 | usbmuxd | System package, started by udev on plug-in | Built into macOS, always running |
+| Wi-Fi discovery & keepalive (`ICTL_WIFI_DISCOVERY`) | Defaults to `self` (daemon discovers via Bonjour and holds heartbeat itself; no network-capable usbmuxd required) | Defaults to `usbmuxd` (uses the network devices system usbmuxd discovers and keeps alive, avoiding duplicate heartbeats) |
 | Data directory | `~/.local/share/iphone-control` | Same (not the usual `~/Library/Application Support`) |
 | Control socket | `$XDG_RUNTIME_DIR/iphone-control/ctl.sock` | `~/.local/share/iphone-control/ctl.sock` |
 | Pairing records | `/var/lib/lockdown` | `/var/db/lockdown` (shared with Finder) |

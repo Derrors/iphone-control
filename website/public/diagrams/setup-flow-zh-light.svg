@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" width="1200" height="480" role="img" aria-label="首次设置流程图：安装程序后运行 iphone-control 完成配对和开启开发者模式，iOS 27 及以上自动跳过 Apple ID 和签名直接就绪，iOS 17–26 登录免费 Apple ID 并签名安装 WDA，最后注册 MCP 到 AI 客户端">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" width="1200" height="480" role="img" aria-label="首次设置流程图：安装程序后运行 iphone-control 完成配对和开启开发者模式，iOS 27 及以上自动跳过 Apple ID 和签名直接就绪，iOS 17–26 登录免费 Apple ID 并签名安装 WDA，最后注册 MCP 到 AI 客户端并可选启用 Wi-Fi 控制">
   <title>首次设置双路线流程</title>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
@@ -71,13 +71,14 @@
   <text x="572" y="418" style="font-size:12px;font-weight:600;fill:#9a6700">↺ 免费描述文件 7 天到期前自动重签</text>
   <path d="M942 164 C 966 164, 966 220, 988 220" fill="none" stroke="#16a34a" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-green)"/>
   <path d="M942 350 C 966 350, 966 266, 988 266" fill="none" stroke="#16a34a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-green)"/>
-  <rect x="990" y="140" width="186" height="200" rx="14" fill="#ecfdf5" stroke="#16a34a" stroke-width="1.5"/>
-  <text x="1006" y="172" style="font-size:15px;font-weight:700;fill:#15803d">4. 注册并开用</text>
-  <text x="1006" y="204" style="font-size:12px;fill:#59636e">• 自动解锁（可选）</text>
-  <text x="1006" y="226" style="font-size:12px;fill:#59636e">• Bark / TG 通知（可选）</text>
-  <text x="1006" y="248" style="font-size:12px;fill:#59636e">• 回车注册到 Claude</text>
-  <text x="1006" y="270" style="font-size:12px;fill:#59636e">  Code 或 Codex</text>
-  <text x="1006" y="292" style="font-size:12px;fill:#59636e">• 打开新会话直接</text>
-  <text x="1006" y="314" style="font-size:12px;fill:#59636e">  对话操作真机！</text>
+  <rect x="990" y="134" width="186" height="214" rx="14" fill="#ecfdf5" stroke="#16a34a" stroke-width="1.5"/>
+  <text x="1006" y="162" style="font-size:15px;font-weight:700;fill:#15803d">4. 注册并开用</text>
+  <text x="1006" y="190" style="font-size:12px;fill:#59636e">• 自动解锁（可选）</text>
+  <text x="1006" y="212" style="font-size:12px;fill:#59636e">• Bark / TG 通知（可选）</text>
+  <text x="1006" y="234" style="font-size:12px;fill:#59636e">• 回车注册到 Claude</text>
+  <text x="1006" y="252" style="font-size:12px;fill:#59636e">  Code 或 Codex</text>
+  <text x="1006" y="276" style="font-size:12px;fill:#59636e">• Wi-Fi 无线控制（可选）</text>
+  <text x="1006" y="300" style="font-size:12px;fill:#59636e">• 打开新会话直接</text>
+  <text x="1006" y="318" style="font-size:12px;fill:#59636e">  对话操作真机！</text>
   <text x="28" y="462" style="font-size:12px;fill:#59636e">提示：之后随时可运行 iphone-control setup --reconfigure 单独修改任意一项（语言、代理、手机、通知、注册 MCP）。</text>
 </svg>

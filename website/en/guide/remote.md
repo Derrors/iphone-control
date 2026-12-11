@@ -18,7 +18,7 @@ iphone-control viewer token    # in another one: the login token and a link that
 
 By default the viewer listens on `127.0.0.1:8200` only (change the port with `--port` or `IPHONE_CONTROL_VIEWER_PORT`). **Every HTTP visit needs a login, from this machine too**: the viewer can't tell your own browser from a visit forwarded by a reverse proxy such as frp, nginx or cloudflared, since both come from `127.0.0.1`.
 
-- **Browsers**: open the link `viewer token` prints (`http://127.0.0.1:8200/?token=…`), or paste the token on the login page. A browser stays logged in for 30 days, and the token leaves the address bar.
+- **Browsers**: open the link `viewer token` prints (`http://127.0.0.1:8200/?token=…`), or paste the token on the login page. A browser stays logged in for 30 days (signed `v3` cookies carry a server-checked issue timestamp; legacy `v1`/`v2` cookies are no longer accepted, so log in once after upgrading), and the token leaves the address bar.
 - **Programs**: send `Authorization: Bearer <token>`.
 - The CLI, `iphone-control mcp` over stdio and `task run` use the local Unix socket and need no login.
 
@@ -134,5 +134,9 @@ When frp, nginx or cloudflared forwards the viewer to the internet:
 ## Security
 
 - A token that may operate can watch the screen, control the phone and run tasks with this machine's Claude Code / Codex login: give it only to people you trust, and if it leaks, `viewer token show <name> --new` or `remove` it at once. Give a read-only token to people who only need to watch.
+- **Built-in viewer agent isolation**: tasks started from the viewer restrict both Claude Code and Codex to the phone MCP tools only, with no local shell or filesystem tools:
+  - **Claude Code**: launched with `--tools ""`, `--strict-mcp-config`, `--disable-slash-commands`, and isolated `--settings` that disable built-in tools, user/plugin hooks, auto-memory and Chrome integration while keeping your existing login and model provider settings.
+  - **Codex** (requires `>= 0.160.0`): launched in an isolated config home that ignores `~/.codex/config.toml` and disables shell, file, web search, browser, apps, plugins, hooks, skills and sub-agents; configure model/provider options via `IPHONE_CONTROL_CODEX_*` environment variables (see [Configuration](./configuration)).
+- **Unconditional uninstall gate**: inside an AI task, `iphone_uninstall_app` always pauses for human confirmation regardless of whether `--app` scope is set.
 - Processes of the same system user can read each other's files: an agent on this machine can read the token file, but its control requests are refused by their process (over both the Unix socket and the viewer's HTTP API, on Linux and macOS). This isn't a strict boundary; for real isolation, run the agent as another system user or in a sandbox.
 - See also [Security and Privacy](./security).

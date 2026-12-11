@@ -312,7 +312,20 @@ pub async fn watch_endpoints(on_connected: impl FnOnce(), on_event: impl FnMut(M
 
 还没测：真正的锁屏休眠（只剩保活且不充电时仍未休眠）、长时间运行、iOS 26.4 以前按 MAC 认、macOS 上 `ICTL_WIFI_DISCOVERY=self` 和 usbmuxd 的保活是否冲突。可改进：重试时链路本地 IPv6 地址每次等满 10 秒，一轮被拉长；关 Wi-Fi 时状态写「可能锁屏休眠了」，原因不一定是休眠。
 
-### 8.5 以后
+### 8.5 阶段 5A / 5B 无线链路与会话复用演进（2026-12）
+
+- **用户态隧道关闭预检与半关闭（阶段 5A，`jktcp v0.1.8-3` + `idevice v0.1.68-7`）**：
+  - `Tunnel::is_closed()` 包装 `jktcp::AdapterHandle::is_closed()`，`Daemon::ensure_tunnel()` 在复用缓存隧道前先预检底层驱动状态，已退出即调用 `drop_tunnel` 丢弃重建；
+  - `jktcp::StreamHandle::poll_shutdown` 实现真实 TCP 半关闭（`FinWait1`/`FinWait2`，写半关闭后仍可读对端响应与 FIN），供 Wi-Fi WDA `hyper` 链路使用（**Wi-Fi 与 iPad 实测待真机验证**）；
+  - `idevice` 合并 plist 4 字节头与正文单次写出、将 HTTP/2 16 KiB 读缓冲移至堆并对 usbmuxd `read_plist` 设 16 MiB 限额。
+- **Wi-Fi Lockdown 热会话复用（阶段 5B，`ictl-device/src/kept.rs`）**：
+  - `Kept::lockdown` 保持 120 秒已认证配对 TLS lockdown 会话，Wi-Fi 下的 `info`（`info_wifi_on`，400 ms 热尝试）、`wifi_connections`、`passcode_locked` 及经 `LockdownClient::start_service_stream` 启动的服务（1 s 热尝试，涵盖热 `StartService` + 新服务端口 TCP + 服务配对 TLS 握手）均复用同一条 lockdown TLS 会话；
+  - 错误按三类处理：`KeepAndFail`（健康设备态拒绝如 `PasswordProtected`/`InvalidService`，保留会话不重试）、`DropAndFail`（`UnencryptedNetworkService`/`DeviceIdentityVerification`/`InvalidHostID` 等安全或配对错误，立即丢弃并报错不重试）、`DropAndRetry`（半开超时/EOF/`SessionInactive` 等，丢旧重连一次）；
+  - `Device::disconnect_wifi()` 在关断 `NetworkSession` 后立即 `clear_kept()` 清空热槽；`heartbeat()`（发现保活）与 `set_wifi_connections()`（USB 写）保持独立不入槽。
+  - **真机状态**：USB 侧复用已在 iPhone（iOS 27.2.1）全量回归通过；**Wi-Fi 与 iPad 侧实测待真机验证**。
+- **Wi-Fi MTU 实验**：当前 Wi-Fi 隧道保持默认 MTU `1280`；`1280` vs `4096`/`8192` 的吞吐与稳定性对照实验已列入待测清单（**待真机验证**）。
+
+### 8.6 以后
 
 - 不用线的首次配对（iOS 27 起）：Remote Pairing 配对记录和 B 路隧道，隧道外的服务改走 RSD shim。发现手机这一层可以沿用 8.4。
 
@@ -325,6 +338,6 @@ pub async fn watch_endpoints(on_connected: impl FnOnce(), on_event: impl FnMut(M
 | WDA 只听回环时 USB 上连不上 | 8.1 的修复不能直接上 | 8.0 第 6 条；不行就改听隧道地址，USB 上也经隧道连 WDA |
 | 手机锁屏休眠时 Wi-Fi 时有时无 | 状态来回变、操作偶尔失败 | 5.2 的「休眠」规则；文字提示按电源键或插线 |
 | usbmuxd 断过一次后很久不再列出这台手机 | Wi-Fi 上长时间离线 | `doctor` 识别并提示重启 usbmuxd；自己发现时（8.4）不受影响 |
-| 大块数据经 Wi-Fi 隧道卡住 | 挂镜像、安装失败 | Wi-Fi 上 MTU 1280（8.0 第 7 条） |
-| idevice 补丁维护 | 升级 idevice 时要重打 | 补丁尽量小、带测试，提交上游 |
-| Wi-Fi 慢 | Agent 每步更久 | 不是功能问题；`status` 写明线路，文档说明 |
+| 大块数据经 Wi-Fi 隧道卡住 | 挂镜像、安装失败 | Wi-Fi 上当前默认 MTU 1280（8.0 第 7 条）；高 MTU 实验待真机验证 |
+| idevice / jktcp fork 维护 | 需避免无序分叉 | 按 [D25](../decisions.md#d25自维护-forkidevicejktcp-及按需-apple-codesign服务本项目不向上游提-pr并裁剪-vendorapple-codesign2026-12-09) 直接服务本项目、不向上游提 PR，严控改动范围并全部登记在 [THIRD_PARTY.md](../../THIRD_PARTY.md) |
+| Wi-Fi 慢 | Agent 每步更久 | 不是功能问题；`status` 写明线路，文档说明；阶段 5B 已引入 lockdown 热会话复用（Wi-Fi 待真机验证） |

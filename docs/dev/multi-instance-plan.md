@@ -28,7 +28,7 @@
 ```bash
 # 默认实例照旧（现有的 iphone-control 服务，控制台 8200），先固定它控制的那台
 iphone-control select 00008130-00AA00AA00AA00AA
-iphone-control instance add ipad --device 00008020-00BB00BB00BB00BB --viewer-port 8203
+iphone-control instance add ipad --device 00008020-00BB00BB00BB00BB --port 8203
 #   确认默认实例固定在 00008130-…，写登记，装并启动 iphone-control@ipad、iphone-control-viewer@ipad
 iphone-control instance list
 #   default  derrors的iPhone  00008130-…  已认领 就绪   控制台 :8200

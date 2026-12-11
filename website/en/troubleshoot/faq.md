@@ -13,23 +13,23 @@ iphone-control doctor    # checks each layer and prints a fix for every failure
 
 ## States
 
-Messages follow your system locale (`zh*` for Simplified Chinese, otherwise English), or `IPHONE_CONTROL_LANG=en|zh` when set. The table lists both wordings. The daemon re-checks every 10 seconds and moves on by itself once the cause is fixed.
+Messages follow your system locale (English by default, or Simplified Chinese for `zh*`), or `IPHONE_CONTROL_LANG=en|zh` when set. The table shows the English wording. The daemon re-checks every 10 seconds and moves on by itself once the cause is fixed.
 
 | `status` shows | Meaning | What to do |
 |---|---|---|
-| 手机未连接<br>Phone not connected | usbmuxd sees no phone | Check the cable and unlock the phone; on Linux, make sure the system usbmuxd is installed (`sudo apt install usbmuxd`). With several devices, a selected device that isn't connected also shows this: check the `选设备` (`Device`) line of `status`, or run `select auto`; see [Several devices](../guide/multi-device) |
-| 未配对<br>Not paired | No pairing record | Run `setup --reconfigure`, pick *Phone*, and tap *Trust* on the phone |
-| 开发者模式未打开<br>Developer Mode is off | Developer Mode is off | *Settings → Privacy & Security → Developer Mode*. The toggle only appears after the phone has been seen by a developer tool; running `setup --reconfigure` and picking *Phone* takes care of that |
-| 手机锁屏，隧道建不起来<br>The phone is locked, the tunnel can't be opened | Not unlocked since the last reboot | Unlock it once by hand; the state stays until then and the daemon keeps retrying |
-| 正在准备手机（挂载开发者镜像、连接无障碍服务）<br>Preparing the phone (mounting the developer disk image, connecting to the accessibility service) | Native control (iOS 27 and later) getting ready | Wait, usually a few seconds to half a minute; keep the phone unlocked |
-| 准备手机失败，稍后重试：…<br>Preparing the phone failed, retrying later: … | Native control isn't ready | Read the error after the colon and run `doctor`; see [Native control doesn't get ready](#native-control) |
-| WDA 还没签名安装<br>WDA not signed and installed yet | WDA not installed | Run `sign` or `setup` |
-| 正在启动 WDA<br>Starting WDA | Starting WDA (up to about 2 minutes) | Wait. On iOS 27 and later, taps, swipes and screenshots already work through the HID fallback, but a landscape touch needs an orientation from WDA in the last 30 seconds or it is refused, and an unknown screen size returns an error; see [Tools](../guide/tools#when-wda-is-down-the-hid-fallback). On older iOS, wait for WDA |
-| WDA 卡在手机上的「Enable UI Automation」密码框<br>WDA is stuck at the “Enable UI Automation” passcode prompt | The phone asks for the passcode for "XCTest" | Enter the passcode on the phone. This happens after a reboot, and sometimes after the daemon is restarted several times in a row. The daemon retries every 5 seconds, each launch waiting about 25 seconds for the prompt, and notifies you once |
-| WDA 启动失败，稍后重试：…<br>WDA failed to start, retrying later: … | Other failure | Read the error after the colon and run `doctor`. Retries back off up to 5 minutes |
-| 就绪<br>Ready | Everything works | — |
-| 这台设备由实例 X 控制<br>This device is controlled by the instance X | Another instance ([Instances](../guide/instances)) holds the device's lease | Have that instance let go of it (`--instance X select` another device, or `instance remove X`) and this one takes over by itself; or select another device for this one |
-| 有命名实例时默认实例只控制选定的那台，还没选<br>With named instances the default instance only controls the device selected for it | Beside named instances the default one doesn't choose a device by itself | `iphone-control select <UDID>` (not another instance's device) |
+| Phone not connected | usbmuxd sees no phone | Check the cable and unlock the phone; on Linux, make sure the system usbmuxd is installed (`sudo apt install usbmuxd`). With several devices, a selected device that isn't connected also shows this: check the `Device` line of `status`, or run `select auto`; see [Several devices](../guide/multi-device) |
+| Not paired | No pairing record | Run `setup --reconfigure`, pick *Phone*, and tap *Trust* on the phone |
+| Developer Mode is off | Developer Mode is off | *Settings → Privacy & Security → Developer Mode*. The toggle only appears after the phone has been seen by a developer tool; running `setup --reconfigure` and picking *Phone* takes care of that |
+| The phone is locked, the tunnel can't be opened | Not unlocked since the last reboot | Unlock it once by hand; the state stays until then and the daemon keeps retrying |
+| Preparing the phone (mounting the developer disk image, connecting to the accessibility service) | Native control (iOS 27 and later) getting ready | Wait, usually a few seconds to half a minute; keep the phone unlocked |
+| Preparing the phone failed, retrying later: … | Native control isn't ready | Read the error after the colon and run `doctor`; see [Native control doesn't get ready](#native-control) |
+| WDA not signed and installed yet | WDA not installed | Run `sign` or `setup` |
+| Starting WDA | Starting WDA (up to about 2 minutes) | Wait. On iOS 27 and later, taps, swipes and screenshots already work through the HID fallback, but a landscape touch needs an orientation from WDA in the last 30 seconds or it is refused, and an unknown screen size returns an error; see [Tools](../guide/tools#when-wda-is-down-the-hid-fallback). On older iOS, wait for WDA |
+| WDA is stuck at the “Enable UI Automation” passcode prompt | The phone asks for the passcode for "XCTest" | Enter the passcode on the phone. This happens after a reboot, and sometimes after the daemon is restarted several times in a row. The daemon retries every 5 seconds, each launch waiting about 25 seconds for the prompt, and notifies you once |
+| WDA failed to start, retrying later: … | Other failure | Read the error after the colon and run `doctor`. Retries back off up to 5 minutes |
+| Ready | Everything works | — |
+| This device is controlled by the instance X | Another instance ([Instances](../guide/instances)) holds the device's lease | Have that instance let go of it (`--instance X select` another device, or `instance remove X`) and this one takes over by itself; or select another device for this one |
+| With named instances the default instance only controls the device selected for it | Beside named instances the default one doesn't choose a device by itself | `iphone-control select <UDID>` (not another instance's device) |
 
 ## The phone isn't detected
 
@@ -40,6 +40,14 @@ Messages follow your system locale (`zh*` for Simplified Chinese, otherwise Engl
 - **After re-plugging:** USB hotplug wakes supervision immediately via `usbmuxd Listen`; native control (iOS 27+) and re-attaching a running background WDA usually recover in a few seconds, while a WDA cold start takes 10–60 seconds.
 - **Drops about once a minute while charging:** with *Settings → Battery → Charging → 80% Limit* on, the phone keeps starting and stopping charging near 80%, and each switch renegotiates USB-C power, which drops USB for 3–5 seconds. Set the limit to 100% on a phone used for automation.
 - **On a Mac:** usbmuxd is part of macOS; if `doctor` can't reach it, run `sudo launchctl kickstart -k system/com.apple.usbmuxd`. See [macOS](../deploy/macos).
+
+## Wi-Fi control issues {#wifi}
+
+- **Device disappears or isn't found after unplugging:** phone and host must be on the same LAN subnet with no AP/client isolation; in a container on Linux, use `--network host`. Linux discovers wireless devices directly in the daemon, while macOS uses system usbmuxd by default (controlled by `ICTL_WIFI_DISCOVERY`, see [Configuration](../guide/configuration)). On macOS, if the device disappears after unplugging, plug it back in over USB, open the iPhone in Finder → *General*, check *Show this iPhone when on Wi-Fi*, and click *Apply*.
+- **Received a "Wi-Fi offline" alert (`wifi-offline`):** an iPhone or iPad may suspend Wi-Fi listening when asleep. Wake the screen or plug USB back in and the daemon recovers automatically.
+- **Received a "Wi-Fi connection blocked" alert (`wifi-identity`):** the TLS public key presented over Wi-Fi did not match the device key pinned by `wifi on` (possible MITM, IP reassigned to another device, or device re-paired). Wireless connections are blocked immediately; reconnect over USB, verify the device, re-pair if needed, and run `iphone-control wifi on`.
+- **Brief failures when switching between USB and Wi-Fi on iOS 17–26:** WDA restarts on link handoff (~10–60 s) and actions fail meanwhile; WDA listens only inside the authenticated tunnel and is not directly reachable on the LAN.
+- **Further diagnostics:** run `iphone-control wifi` to inspect authorized wireless devices, and `iphone-control doctor` for layer-by-layer network discovery, pairing, and link checks.
 
 ## Native control doesn't get ready {#native-control}
 
@@ -61,7 +69,7 @@ For devices on WDA only: iOS 26 and earlier, or with `ICTL_IOS_BACKEND=wda`.
   - Don't sign with the same Apple ID in two places at once: stop old deployments you no longer use, or give them different Apple IDs.
 - **Expired signature:** free signatures last 7 days and are renewed automatically. `status` shows the time left; `resign --force` re-signs now.
 - **Apple ID session expired:** you get a notification. Run `iphone-control setup --reconfigure` and pick *Apple ID* to sign in again and re-sign WDA.
-- **Developer Disk Image fails:** the first line of `status` says `WDA 启动失败，稍后重试：开发者镜像：…`, with details in `logs/daemon.log`; `doctor` has no separate check for it. Downloading needs GitHub; set a proxy (`iphone-control setup --reconfigure`, pick *Proxy*), or point `ICTL_DDI_DIR` at a directory extracted from Xcode; see [Configuration](../guide/configuration#advanced).
+- **Developer Disk Image fails:** the first line of `status` says `WDA failed to start, retrying later: Developer Disk Image: …`, with details in `logs/daemon.log`; `doctor` has no separate check for it. Downloading needs GitHub; set a proxy (`iphone-control setup --reconfigure`, pick *Proxy*), or point `ICTL_DDI_DIR` at a directory extracted from Xcode; see [Configuration](../guide/configuration#advanced).
 
 ## Login
 
@@ -71,14 +79,15 @@ For devices on WDA only: iOS 26 and earlier, or with `ICTL_IOS_BACKEND=wda`.
 ## AI clients
 
 - **The MCP tools are missing:** run `iphone-control setup --reconfigure` and pick *MCP registration*, or run `iphone-control mcp-config` to print the registration command, then start a new session.
-- **"守护进程正忙…已放弃执行":** an action queued for over 30 seconds and was dropped rather than tapping a screen that changed. Take a screenshot and retry.
+- **"The daemon is busy and this action waited in the queue...":** an action queued for over 30 seconds and was dropped rather than tapping a screen that changed. Take a screenshot and retry.
 - **An action reports that the WDA connection dropped:** the request was already sent, so it may have happened. It isn't redone, to avoid tapping or typing twice. Take a screenshot first.
-- **Taps do nothing:** a system alert may be covering the screen; the result says so (「屏幕上有系统弹窗…」). Dismiss it first.
+- **Taps do nothing:** a system alert may be covering the screen; the result says so (`a system alert is on screen: "…"`). Dismiss it first.
 - **Typed text is incomplete:** `iphone_type_text` reads the field back and fixes it; if it still reports a mismatch, the app rewrites the field while typing — type shorter pieces.
+- **Viewer Codex or Claude Code task fails or ignores `~/.codex/config.toml`:** built-in viewer agents run isolated with only the phone MCP tools (no local shell or filesystem tools). Codex requires `>= 0.160.0` and ignores `~/.codex/config.toml` — configure its model/provider with `IPHONE_CONTROL_CODEX_*` environment variables (see [Configuration](../guide/configuration)). Claude Code disables built-in tools, hooks, auto-memory and Chrome integration while keeping your local login and provider config.
 
 ## The control page asks for a login, or says the token is wrong
 
-Every HTTP visit needs a login, on this machine too. On the machine with the phone run `iphone-control viewer token` and open the link it prints (or paste the token on the login page). Back at the login page after being logged in: the token was replaced or removed (`viewer token show <name> --new`, `remove`). After 20 wrong tokens in a minute, wrong ones are refused for the rest of it (you are asked to try again later); the right token still gets in, so someone trying tokens can't lock you out. A read-only token can watch but not act; the page says "Read-only". See [Viewer and Remote Use](../guide/remote).
+Every HTTP visit needs a login, on this machine too. On the machine with the phone run `iphone-control viewer token` and open the link it prints (or paste the token on the login page). Back at the login page after being logged in: the token was replaced or removed (`viewer token show <name> --new`, `remove`), or an upgrade retired legacy `v1`/`v2` cookies (log in once again to receive a 30-day `v3` cookie). After 20 wrong tokens in a minute, wrong ones are refused for the rest of it (you are asked to try again later); the right token still gets in, so someone trying tokens can't lock you out. A read-only token can watch but not act; the page says "Read-only". See [Viewer and Remote Use](../guide/remote).
 
 ## The browser warns about the certificate on the local network
 

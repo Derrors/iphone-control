@@ -24,6 +24,7 @@ python3 -m unittest discover -s tests/device -p 'test_*.py'
 # Linux/macOS PTY regression; temporary settings only, no daemon or device actions
 python3 tests/terminal.py --binary target/debug/iphone-control --test-dir target/debug/deps
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 # rustdoc link checks (public items and private comments)
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked --document-private-items
@@ -161,7 +162,7 @@ Part 2 checks that a change doesn't break what already works; this part shows th
 
 - Keep them focused; describe what changed and why.
 - The tests above pass and are reported in the template ([Required tests](#required-tests)). Bug fixes and features without real-device results are not merged.
-- Required CI checks (`rust`, `msrv`, `secrets`, `packages`) must pass: format, clippy with `-D warnings`, rustdoc (`-D warnings`, public and private items), regression-case and device-helper checks, unit tests, headless Chrome viewer smoke tests and terminal-menu PTY tests on Linux, the MSRV check, gitleaks, and package checks (`.deb`, `install.sh`, the Homebrew formula). PRs also run `audit` (`cargo audit` dependency advisory check); `macos` (clippy, tests, and `x86_64-apple-darwin` check) is reported on PRs as a non-blocking check so GitHub macOS runner queues don't block merges; if it fails, check whether the failure is real before merging code changes.
+- Required CI checks (`rust`, `msrv`, `secrets`, `packages`) must pass: format, clippy with `-D warnings` (both `--all-features` and default features), rustdoc (`-D warnings`, public and private items), regression-case and device-helper checks, unit tests (Linux CI installs `ffmpeg` with `ICTL_TEST_REQUIRE_FFMPEG=1` so video tests never silently skip), headless Chrome viewer smoke tests and terminal-menu PTY tests on Linux, the MSRV check, gitleaks, and package checks (`.deb`, `install.sh`, the Homebrew formula). PRs also run `audit` (`cargo audit` dependency advisory check); `macos` (clippy, tests, and `x86_64-apple-darwin` check) is reported on PRs as a non-blocking check so GitHub macOS runner queues don't block merges; if it fails, check whether the failure is real before merging code changes.
 - User-visible changes get a line in [CHANGELOG.md](CHANGELOG.md) and [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md) under *Unreleased* (a Chinese line is welcome but optional for outside contributors; maintainers add it before release). See [Changelog entries](#changelog-entries).
 
 ### Changelog entries
@@ -175,7 +176,7 @@ The changelog is the release notes, so write for someone deciding whether to upg
 
 ## Documentation site
 
-The user guide at [derrors.github.io/iphone-control](https://derrors.github.io/iphone-control/) is a VitePress site in [`website/`](website/) (Chinese at the root, English under `en/`; keep both in step). Preview it with `cd website && pnpm install && pnpm docs:dev`. [`docs.yml`](.github/workflows/docs.yml) builds it on pull requests that change `website/` (dead links fail the build) and deploys it from `main` on changes to `website/` or `Cargo.toml` (which sets the displayed version). Changes elsewhere, including `docs/`, don't trigger it.
+The user guide at [derrors.github.io/iphone-control](https://derrors.github.io/iphone-control/) is a VitePress site in [`website/`](website/) (Chinese at the root, English under `en/`; keep both in step). Preview it with `cd website && pnpm install && pnpm docs:dev`. [`docs.yml`](.github/workflows/docs.yml) builds it on pull requests that change `website/` or `Cargo.toml` (dead links fail the build) and deploys it from `main` on changes to `website/` or `Cargo.toml` (which sets the displayed version). Changes elsewhere, including `docs/`, don't trigger it.
 
 ## Releasing (maintainers)
 

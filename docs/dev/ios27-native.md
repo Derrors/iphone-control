@@ -27,7 +27,7 @@
 
 | 能力 | WDA 路线（iOS 17–26） | 原生路线（iOS 27+ 默认） |
 |---|---|---|
-| 截图 | `/screenshot`，约 0.4 秒 | CoreDevice `screencaptureservice`（仅接受 `"png"` 格式，实测 iOS 27.2.1 拒绝 `jpeg`/`heic`/`webp` 等），约 0.5 秒；使用流式 PNG 解码与快速整数盒滤缩放（`imaging.rs`），判稳复用解码后的 RGB8 帧，省去二次 PNG 解码与重复缩略图 |
+| 截图 | `/screenshot`，约 0.4 秒 | CoreDevice `screencaptureservice`（仅接受 `"png"` 格式，实测 iOS 27.2.1 拒绝 `jpeg`/`heic`/`webp` 等），约 0.5 秒；使用流式 PNG 解码与快速整数盒滤缩放（`ictl-imaging`），判稳复用解码后的 RGB8 帧，省去二次 PNG 解码与重复缩略图 |
 | 读元素（`list_elements`、`then=elements`、按名点击） | `/source` XML | `remoteAXService` **64 并发滑动窗口流水线**走树：类型 4 取前台 App，再以最多 64 个在途请求持续流水线拉取类型 5 属性（上限 400 元素 / 4 秒）。直接拼成 `ictl_ui::Source`（零 XML，#211）交给 `ictl_ui::Tree::of`，复用全部查找、遮挡、弹窗与密码栏逻辑 |
 | 跨进程元素（小组件、网页） | `ictl_ui::Tree::of` 换算相对坐标 | traits 标出宿主视图并叠加宿主位置；WebKit WebContent 网页元素已为屏幕坐标，原样放置 |
 | 系统弹窗、通知横幅、权限请求 | `/alert/text`、SpringBoard 树 | 另读 SpringBoard 应用元素（类型 1，带其 PID）：除状态栏外即为遮盖层，上限 80 元素 / 2 秒（滚动收集与常规浮层合并过滤仅状态栏层，避免多余整树重读）；只需查系统弹窗时（`ax_system_alert`）前台为普通 App 则跳过 App 树遍历（App 自有 `UIAlertController` 仍由判稳后的完整树报告） |
@@ -47,8 +47,9 @@
 
 ## 4. 架构与模块分工
 
-- **`crates/ictl-ax`**：`remoteAXService` 的 DTX 会话。握手流程：`_notifyOfPublishedCapabilities:` → 等待 `deviceAPIVersion` → `clientNeedsAccessibility: true`；应答 `hostAPIVersion = 7`；对手机要求回执的消息逐条回空回执。自研帧读取（避免上游 `RemoteServerClient` 遇未知消息直接退出）与两层 `NSKeyedArchive` 解码（含环检测与预算上限，仅解所需字段）；`tree::assemble` 按阅读顺序装配，`node::to_node` 直转 `ictl_ui::Source`。
-- **会话归属与自愈**：无障碍会话与 HID 会话一样归 `Tunnel` 持有并常驻复用，默认空闲 180 秒关闭（`AX_IDLE`，且不短于 HID 空闲时间）；连接断开重建但不重放写操作。若手机端 `axauditd` 偶发卡死导致读屏持续超时，守护进程自动通过 AppService 结束 `axauditd` 后重试（#152）。
+- **`crates/ictl-ax`**：`remoteAXService` 的 DTX 会话。握手流程：`_notifyOfPublishedCapabilities:` → 等待 `deviceAPIVersion` → `clientNeedsAccessibility: true`；应答 `hostAPIVersion = 7`；对手机要求回执的消息逐条回空回执。自研帧读取（避免上游 `RemoteServerClient` 遇未知消息直接退出；阶段 5B D3 确认保留并补齐严格帧头校验：拒绝 `< 16 B` 负载头、`total_length < aux_length`、`total_length` 越界、`fragment_count == 0`、`fragment_id >= fragment_count`，见 [stage-5b-protocol-comparison.md](stage-5b-protocol-comparison.md)），无订阅者时通过顶层 bplist 快探测跳过未订阅推送的整树解码并预编码 `"processDataFromHost:"`（PR-4D-3）；两层 `NSKeyedArchive` 解码（含环检测与预算上限，仅解所需字段）；`tree::assemble` 按阅读顺序装配，`node::to_node` 直转 `ictl_ui::Source`。
+- **会话归属与自愈**：无障碍会话与 HID 会话一样归 `Tunnel` 持有并常驻复用，默认空闲 180 秒关闭（`AX_IDLE`，且不短于 HID 空闲时间）；每次复用缓存隧道前，`Daemon::ensure_tunnel` 先经 `Tunnel::is_closed()`（底层 `jktcp::AdapterHandle::is_closed()`，阶段 5A）预检驱动是否已退出，死隧道直接清理重建；连接断开重建但不重放写操作。若手机端 `axauditd` 偶发卡死导致读屏持续超时，守护进程自动通过 AppService 结束 `axauditd` 后重试（#152）。
+- **Lockdown 热会话复用（阶段 5B）**：`ictl-device/src/kept.rs` 保留 120 秒热认证 lockdown 会话（`Kept::lockdown`）与 `Kept::springboard`，除只读查询（`passcode_locked`、`wifi_connections`、Wi-Fi `info`，400 ms 热尝试上限）外，`CoreDeviceProxy`、`AMFI`、`Misagent`、`SpringBoardServices`、`InstallationProxy`、`os_trace_relay`、`crashreportmover`/`crashreportcopymobile`、`WebInspector` 等服务均经 `LockdownClient::start_service_stream`（1 s 热尝试上限）复用同一认证会话，并按 `KeepAndFail`（健康设备态拒绝，留槽不重试）/ `DropAndFail`（安全、配对或断链错误，丢槽不重试）/ `DropAndRetry`（传输/过期/超时，丢旧重连一次）三类规则处理错误。USB 路径已在 iPhone 真机全量回归通过；Wi-Fi 与 iPad 路径**待真机验证**。
 - **守护进程路由与子模块**：`ICTL_IOS_BACKEND`（`auto` / `native` / `wda`）决定 iOS 27+ 路线（iOS 26 及以下始终 WDA）；原生工具实现拆分为 `tools/native/{ax,hid,app,unlock}.rs`。
 - **状态机与向导**：原生就绪 = 已配对 + 开发者模式 + DDI 完整挂载 + 隧道 + 无障碍首读成功，跳过 `NeedsSigning` / `WdaStarting` / `NeedsAutomationPin`；就绪后持续巡检 DDI 与无障碍活体。`setup` 自动跳过 Apple ID 与 WDA 签名，`status` / `doctor` / 控制台均标明「原生」。
 

@@ -144,7 +144,7 @@ sudo apt install ./iphone-control_<版本>_amd64.deb && systemctl --user enable 
 iphone-control
 ```
 
-第一次运行时，它在终端里一步步带你完成设置：语言、代理、后台服务、配对、开发者模式（iOS 26 及以下还有 Apple ID、签名并安装 WebDriverAgent），可选的自动解锁和通知，最后注册到 Claude Code 和 Codex。按提示在手机上操作即可。做过的步骤会跳过；设置好以后再运行 `iphone-control` 只显示状态。
+第一次运行时，它在终端里一步步带你完成设置：语言、代理、后台服务、配对、开发者模式（iOS 26 及以下还有 Apple ID、签名并安装 WebDriverAgent），可选的自动解锁和通知，注册到 Claude Code 和 Codex，以及可选开启 Wi-Fi 无线控制（`wifi on`）。按提示在手机上操作即可。做过的步骤会跳过；设置好以后再运行 `iphone-control` 只显示状态。
 
 **3. 打开 Claude Code 或 Codex，直接吩咐它干活：**
 
@@ -198,7 +198,7 @@ iphone-control
 | `setup [--reconfigure]` | 重新走一遍设置引导；`--reconfigure` 只改其中一项（语言、代理、后台服务、Apple ID、手机、自动解锁、通知、注册 MCP） |
 | `service install\|uninstall\|start\|stop\|restart\|status` | 后台服务（macOS 是 launchd，Linux 是 systemd 用户服务） |
 | `daemon` | 常驻守护进程；由后台服务运行，也可以手动启动 |
-| `mcp [--url <控制台>]` | MCP 服务，由 AI 客户端拉起；加 `--url` 时转接到另一台机器的控制台 |
+| `mcp [--local] [--url <控制台>]` | MCP 服务，由 AI 客户端拉起（`--local` 固定只连本机 `--socket`）；加 `--url` 时转接到另一台机器的控制台 |
 | `status` | 守护进程状态、描述文件还剩多久、最近日志 |
 | `doctor` | 逐层诊断，每项失败都给出修复办法 |
 | `login` | Apple ID 会话失效时重新登录（只有用 WebDriverAgent 的设备需要） |

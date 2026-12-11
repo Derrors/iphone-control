@@ -60,7 +60,7 @@
   <rect x="600" y="192" width="574" height="86" rx="12" fill="#0b2a33" stroke="#22d3ee" stroke-width="1.5"/>
   <text x="616" y="220" style="font-size:14px;font-weight:700;fill:#22d3ee">方案 2：HEVC → H.264 实时转码（Firefox / 多数 Linux Chrome）</text>
   <text x="616" y="244" style="font-size:12px;fill:#9198a1">• 按（设备，画质档位）共享 1 路 GPU 解码/转码，新标签页回放最近 GOP 秒开画面</text>
-  <text x="616" y="264" style="font-size:12px;fill:#9198a1">• 每页独立流控，追平按需唤醒关键帧；弱网提至 QP 26；弱网与软编限缩 1280px/30fps</text>
+  <text x="616" y="264" style="font-size:12px;fill:#9198a1">• 每页独立流控，追平按需唤醒关键帧；弱网提至 QP 26；弱网与软编限缩长边 1280px</text>
   <rect x="308" y="312" width="210" height="92" rx="12" fill="#151b23" stroke="#3d444d" stroke-width="1.5"/>
   <text x="413" y="344" text-anchor="middle" style="font-size:13px;font-weight:700">WDA 9100 MJPEG</text>
   <text x="413" y="366" text-anchor="middle" style="font-size:12px;fill:#9198a1">本机有编码器且浏览器</text>

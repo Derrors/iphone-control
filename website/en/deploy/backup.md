@@ -20,10 +20,13 @@ description: "Understand what iphone-control stores in its local data directory 
 | `tasks/` | The last 50 AI tasks | The page no longer shows earlier tasks; nothing else |
 | `hid-open/` | Which phones have the screen media stream open (empty files) | Nothing to back up |
 | `run-state.json` | Daemon live-run marker, watchdog exit record, and abnormal-restart alert cooldown state | Nothing to back up |
-| `state.json` | Signed WDA details (Team ID, bundle id, profile expiry), selected device, each device's screen size, last signing result | The daemon starts as if WDA isn't signed: run `sign` or `setup` again, and `select` again if you had selected a device |
-| `logs/` | Event log `daemon.log` (and legacy `UNLOCK-DISABLED` shadow for 0.3.2 and earlier) | The logs don't matter; active disabled records live in `secrets/unlock-disabled/` |
+| `state.json` | Signed WDA details (Team ID, bundle id, profile expiry), selected device, each device's screen size, last signing result, Wi-Fi enrollment and block lists (legacy 0.3.x keys are no longer written; upgraded in one direction on load) | The daemon starts as if WDA isn't signed: run `sign` or `setup` again, `select` again if you had selected a device, and `wifi on` again for wireless devices |
+| `wda-adopt/` | Background WDA adoption records (per UDID, shared across instances) | Nothing to back up; the daemon launches WDA fresh when needed |
+| `devices/` | Per-device lease lock files (`<UDID>.lock`) shared across named instances | Nothing to back up; recreated on demand |
+| `instances/<name>/` | Per-instance data directory for each [named instance](../guide/instances) (its own `state.json`, `mcp-devices.json`, `tasks/`, `logs/`, `wda/`, `ddi/`, etc.) | Loses that instance's selection, Wi-Fi grants, task logs, and WDA/DDI caches; shared account, passcodes, and viewer tokens at the root stay intact |
+| `logs/` | Event log `daemon.log` (the legacy `UNLOCK-DISABLED` shadow for 0.3.2 and earlier is no longer written; upgraded once on load and removed) | The logs don't matter; active disabled records live in `secrets/unlock-disabled/` |
 
-Location: `~/.local/share/iphone-control` (mode 0700), on Linux and macOS alike, whether installed with the one command, Homebrew, the .deb or from source. Pairing records aren't in it; the system usbmuxd keeps them, in `/var/lib/lockdown` on Linux and `/var/db/lockdown` on macOS (shared with Finder). Settings are in `~/.config/iphone-control/env`, which holds notification secrets: don't share it either.
+Location: `~/.local/share/iphone-control` (mode 0700), on Linux and macOS alike, whether installed with the one command, Homebrew, the .deb or from source. Pairing records aren't in it; the system usbmuxd keeps them, in `/var/lib/lockdown` on Linux and `/var/db/lockdown` on macOS (shared with Finder). Settings are in `~/.config/iphone-control/env`, which holds notification secrets: don't share it either. When using [named instances](../guide/instances), their registrations and per-instance overrides live under `~/.config/iphone-control/instances/`.
 
 ::: danger These are secrets
 The data directory can log in to your Apple ID developer account, connect to the phone without confirmation, and — with auto-unlock — contains the passcode in plain text. Never commit or share it, and keep backups encrypted.
@@ -33,9 +36,10 @@ The data directory can log in to your Apple ID developer account, connect to the
 
 ```bash
 iphone-control service stop
+# If you run named instances, stop their services first (or wait until all tasks finish)
 tar czf iphone-control-data.tar.gz -C ~/.local/share iphone-control
-cp ~/.config/iphone-control/env iphone-control-env      # settings
-sudo tar czf lockdown.tar.gz /var/lib/lockdown          # pairing records, Linux only
+tar czf iphone-control-config.tar.gz -C ~/.config iphone-control   # includes env and instances/
+sudo tar czf lockdown.tar.gz /var/lib/lockdown                     # pairing records, Linux only
 iphone-control service start
 ```
 
@@ -43,7 +47,7 @@ If the daemon runs in the foreground, stop it with Ctrl-C in its terminal first.
 
 ## Move to a new host
 
-Install on the new host first (see [Getting Started](../guide/getting-started#install)), but don't run `iphone-control` yet. Restore the data directory and the settings file (and `/var/lib/lockdown` on Linux) to the same locations, then run `iphone-control`. No new login is needed, and no new pairing if you restored the pairing records.
+Install on the new host first (see [Getting Started](../guide/getting-started#install)), but don't run `iphone-control` yet. Restore the data directory and config directory (`~/.config/iphone-control`, or just `env` for a single instance; plus `/var/lib/lockdown` on Linux) to the same locations, then run `iphone-control`. No new login is needed, and no new pairing if you restored the pairing records. If you migrated named instances, recreate or start their service units on the new host (e.g. via `instance add --resume` where needed).
 
 ## Moving from the Docker deployment
 

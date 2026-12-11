@@ -82,10 +82,14 @@ impl<C> Held<C> {
 impl Kept {
     /// Closes the connections not used for [`KEEP_FOR`]
     fn drop_idle(&mut self) {
-        if self.lockdown.as_ref().is_some_and(|h| !h.fresh()) {
+        self.drop_idle_at(Instant::now());
+    }
+
+    fn drop_idle_at(&mut self, now: Instant) {
+        if self.lockdown.as_ref().is_some_and(|h| !h.fresh_at(now)) {
             self.lockdown = None;
         }
-        if self.springboard.as_ref().is_some_and(|h| !h.fresh()) {
+        if self.springboard.as_ref().is_some_and(|h| !h.fresh_at(now)) {
             self.springboard = None;
         }
     }
@@ -1116,6 +1120,7 @@ mod tests {
             Drop,
             Error(&'static str),
             Unencrypted,
+            PartialRoot,
         }
 
         struct FakeLockdownState {
@@ -1162,6 +1167,13 @@ mod tests {
                                 &[("Port", u64::from(port).into()), ("EnableServiceSSL", false.into())],
                             )
                             .await;
+                            continue;
+                        }
+                        LockScript::PartialRoot => {
+                            let mut root = plist::Dictionary::new();
+                            root.insert("DeviceName".into(), "Lab iPhone".into());
+                            root.insert("ProductType".into(), "iPhone16,2".into());
+                            let _ = write_framed_plist(stream, &[("Value", plist::Value::Dictionary(root))]).await;
                             continue;
                         }
                     }
@@ -1736,13 +1748,13 @@ mod tests {
                 let _ = read_framed_plist(&mut theirs).await;
             });
 
-            let complete = crate::read_info_kept("UDID", &mut client).await.unwrap().expect("complete root dict");
+            let complete = crate::read_info_kept("UDID", &mut client).await.expect("complete root dict");
             assert_eq!(
                 (complete.name.as_str(), complete.product_type.as_str(), complete.product_version.as_str()),
                 ("My Phone", "iPhone16,2", "27.2.1")
             );
             assert!(
-                crate::read_info_kept("UDID", &mut client).await.unwrap().is_none(),
+                crate::read_info_kept("UDID", &mut client).await.is_none(),
                 "incomplete root dict on kept probe must trigger fresh fallback"
             );
             let (fallback_info, healthy) = crate::read_device_info("UDID", &mut client).await.unwrap();
@@ -1750,6 +1762,325 @@ mod tests {
             assert!(fallback_info.product_version.is_empty());
             assert!(!healthy, "failed keyed fallback query must mark lockdown unhealthy so it is not kept");
             peer.await.unwrap();
+        }
+
+        fn dummy_lockdown() -> (KeptLockdown, tokio::io::DuplexStream) {
+            let (ours, peer) = tokio::io::duplex(4096);
+            (KeptLockdown { client: LockdownClient::new(Idevice::new(Box::new(ours), "t")), legacy: false }, peer)
+        }
+
+        fn dummy_springboard() -> (SpringBoardServicesClient, tokio::io::DuplexStream) {
+            let (ours, peer) = tokio::io::duplex(64);
+            (SpringBoardServicesClient::new(Idevice::new(Box::new(ours), "t")), peer)
+        }
+
+        struct WifiHarness {
+            lockdown_addr: SocketAddr,
+            service_addr: SocketAddr,
+            pairing: PairingFile,
+            provider: WifiMockProvider,
+            state: Arc<FakeLockdownState>,
+            session: NetworkSession,
+            use_bad_lockdown_cert: Arc<AtomicBool>,
+            use_bad_service_cert: Arc<AtomicBool>,
+            lockdown_tcp_accepts: Arc<AtomicUsize>,
+            lock_task: tokio::task::JoinHandle<()>,
+            svc_task: tokio::task::JoinHandle<()>,
+        }
+
+        impl WifiHarness {
+            async fn start() -> Self {
+                let device_key = KeyPair::generate().unwrap();
+                let wrong_key = KeyPair::generate().unwrap();
+                let pairing = make_pairing(make_cert(&device_key, 1));
+                let good_acceptor = make_acceptor(make_cert(&device_key, 2), &device_key);
+                let bad_acceptor = make_acceptor(make_cert(&wrong_key, 3), &wrong_key);
+
+                let lockdown_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+                let lockdown_addr = lockdown_listener.local_addr().unwrap();
+                let service_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+                let service_addr = service_listener.local_addr().unwrap();
+
+                let state = Arc::new(FakeLockdownState::new(true));
+                *state.service_port_override.lock().unwrap() = Some(service_addr.port());
+
+                let use_bad_lockdown_cert = Arc::new(AtomicBool::new(false));
+                let use_bad_service_cert = Arc::new(AtomicBool::new(false));
+                let lockdown_tcp_accepts = Arc::new(AtomicUsize::new(0));
+
+                let lock_task = {
+                    let state = state.clone();
+                    let good = good_acceptor.clone();
+                    let bad = bad_acceptor.clone();
+                    let use_bad = use_bad_lockdown_cert.clone();
+                    let accepts = lockdown_tcp_accepts.clone();
+                    tokio::spawn(async move {
+                        while let Ok((stream, _)) = lockdown_listener.accept().await {
+                            accepts.fetch_add(1, Ordering::SeqCst);
+                            let state = state.clone();
+                            let acc = if use_bad.load(Ordering::SeqCst) { bad.clone() } else { good.clone() };
+                            tokio::spawn(async move {
+                                serve_lockdown_conn(stream, acc, state).await;
+                            });
+                        }
+                    })
+                };
+                let svc_task = {
+                    let good = good_acceptor;
+                    let bad = bad_acceptor;
+                    let use_bad = use_bad_service_cert.clone();
+                    tokio::spawn(async move {
+                        while let Ok((stream, _)) = service_listener.accept().await {
+                            let acc = if use_bad.load(Ordering::SeqCst) { bad.clone() } else { good.clone() };
+                            tokio::spawn(async move {
+                                if let Ok(mut tls) = acc.accept(stream).await {
+                                    let _ = tls.write_all(b"OK").await;
+                                    let _ = tls.flush().await;
+                                }
+                            });
+                        }
+                    })
+                };
+
+                let session = NetworkSession::default();
+                let provider = WifiMockProvider {
+                    lockdown_addr,
+                    service_addr,
+                    pairing: pairing.clone(),
+                    session: session.clone(),
+                };
+                Self {
+                    lockdown_addr,
+                    service_addr,
+                    pairing,
+                    provider,
+                    state,
+                    session,
+                    use_bad_lockdown_cert,
+                    use_bad_service_cert,
+                    lockdown_tcp_accepts,
+                    lock_task,
+                    svc_task,
+                }
+            }
+
+            fn fresh_session_provider(&self) -> (NetworkSession, WifiMockProvider) {
+                let session = NetworkSession::default();
+                let provider = WifiMockProvider {
+                    lockdown_addr: self.lockdown_addr,
+                    service_addr: self.service_addr,
+                    pairing: self.pairing.clone(),
+                    session: session.clone(),
+                };
+                (session, provider)
+            }
+        }
+
+        impl Drop for WifiHarness {
+            fn drop(&mut self) {
+                self.lock_task.abort();
+                self.svc_task.abort();
+            }
+        }
+
+        #[tokio::test]
+        async fn drop_idle_and_close_idle_queries_evict_expired_lockdown_and_springboard_keeping_fresh() {
+            // 1) Deterministic boundary check via Kept::drop_idle_at (independent of host monotonic uptime).
+            let t0 = Instant::now();
+            let mut kept = Kept::default();
+            let (l1, _pl1) = dummy_lockdown();
+            let (s1, _ps1) = dummy_springboard();
+            kept.put_lockdown(l1, t0);
+            kept.springboard = Some(Held { client: s1, used: t0 + Duration::from_secs(60) });
+
+            kept.drop_idle_at(t0 + KEEP_FOR - Duration::from_millis(1));
+            assert!(kept.lockdown.is_some(), "fresh lockdown must be kept before KEEP_FOR");
+            assert!(kept.springboard.is_some(), "fresh springboard must be kept before KEEP_FOR");
+
+            kept.drop_idle_at(t0 + KEEP_FOR);
+            assert!(kept.lockdown.is_none(), "expired lockdown must be evicted at KEEP_FOR");
+            assert!(kept.springboard.is_some(), "fresher springboard must stay kept");
+
+            let (l2, _pl2) = dummy_lockdown();
+            kept.put_lockdown(l2, t0 + KEEP_FOR);
+            kept.drop_idle_at(t0 + Duration::from_secs(60) + KEEP_FOR);
+            assert!(kept.lockdown.is_some(), "re-warmed lockdown must stay kept");
+            assert!(kept.springboard.is_none(), "expired springboard must be evicted at KEEP_FOR");
+
+            // 2) Public Device::close_idle_queries() -> Kept::drop_idle() path (when monotonic uptime >= KEEP_FOR).
+            if let Some(expired) = Instant::now().checked_sub(KEEP_FOR) {
+                let ep = Endpoint {
+                    udid: "TEST-WIFI-UDID".into(),
+                    device_id: 9,
+                    link: Link::Wifi,
+                    network_address: Some("127.0.0.1:62078".parse().unwrap()),
+                };
+                let dev = Device::from_endpoint(&ep);
+                let (l3, _pl3) = dummy_lockdown();
+                let (s2, _ps2) = dummy_springboard();
+                dev.kept().put_lockdown(l3, Instant::now());
+                dev.kept().springboard = Some(Held::new(s2));
+
+                dev.close_idle_queries();
+                assert!(dev.kept().lockdown.is_some(), "fresh lockdown kept by close_idle_queries");
+                assert!(dev.kept().springboard.is_some(), "fresh springboard kept by close_idle_queries");
+
+                dev.kept().lockdown.as_mut().unwrap().used = expired;
+                dev.close_idle_queries();
+                assert!(dev.kept().lockdown.is_none(), "expired lockdown evicted by close_idle_queries");
+                assert!(dev.kept().springboard.is_some(), "fresh springboard kept when lockdown expires");
+
+                let (l4, _pl4) = dummy_lockdown();
+                dev.kept().put_lockdown(l4, Instant::now());
+                dev.kept().springboard.as_mut().unwrap().used = expired;
+                dev.close_idle_queries();
+                assert!(dev.kept().lockdown.is_some(), "fresh lockdown kept when springboard expires");
+                assert!(dev.kept().springboard.is_none(), "expired springboard evicted by close_idle_queries");
+            }
+        }
+
+        #[tokio::test]
+        async fn take_lockdown_and_info_wifi_on_discard_expired_session_without_querying_it() {
+            // 1) Deterministic boundary check on Kept::take_lockdown(now).
+            let t0 = Instant::now();
+            let mut slot = Kept::default();
+            let (l1, _pl1) = dummy_lockdown();
+            slot.put_lockdown(l1, t0);
+            assert!(
+                slot.take_lockdown(t0 + KEEP_FOR - Duration::from_millis(1)).is_some(),
+                "lockdown must be returned just before KEEP_FOR"
+            );
+            let (l2, _pl2) = dummy_lockdown();
+            slot.put_lockdown(l2, t0);
+            assert!(slot.take_lockdown(t0 + KEEP_FOR).is_none(), "expired lockdown at KEEP_FOR must return None");
+            assert!(slot.lockdown.is_none(), "expired lockdown slot must be emptied");
+
+            // 2) End-to-end info_wifi_on: an expired KeptLockdown is dropped without querying it and a fresh
+            //    lockdown StartSession is opened instead.
+            if let Some(expired) = Instant::now().checked_sub(KEEP_FOR) {
+                let h = WifiHarness::start().await;
+                let kept = Mutex::new(Kept::default());
+                let (stale_client, mut stale_peer) = dummy_lockdown();
+                let stale_queried = Arc::new(AtomicBool::new(false));
+                let stale_queried_bg = stale_queried.clone();
+                let peer_task = tokio::spawn(async move {
+                    if read_framed_plist(&mut stale_peer).await.is_some() {
+                        stale_queried_bg.store(true, Ordering::SeqCst);
+                        let mut root = plist::Dictionary::new();
+                        root.insert("DeviceName".into(), "Stale Phone".into());
+                        root.insert("ProductType".into(), "iPhone0,0".into());
+                        root.insert("ProductVersion".into(), "0.0".into());
+                        let _ = write_framed_plist(&mut stale_peer, &[("Value", plist::Value::Dictionary(root))]).await;
+                    }
+                });
+                kept.lock().unwrap().put_lockdown(stale_client, expired);
+
+                let info = crate::info_wifi_on("TEST-WIFI-UDID", &h.provider, &kept).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(2), peer_task).await.unwrap().unwrap();
+                assert!(!stale_queried.load(Ordering::SeqCst), "info_wifi_on must never query an expired lockdown");
+                assert_eq!((info.name.as_str(), info.product_version.as_str()), ("Lab iPhone", "27.2.1"));
+                assert_eq!(
+                    h.state.start_sessions.load(Ordering::SeqCst),
+                    1,
+                    "expired kept lockdown must trigger 1 fresh StartSession"
+                );
+                assert!(kept.lock().unwrap().lockdown.is_some(), "fresh lockdown must replace expired slot");
+            }
+        }
+
+        #[tokio::test]
+        async fn info_wifi_on_does_not_keep_lockdown_when_keyed_fallback_fails() {
+            let h = WifiHarness::start().await;
+            let kept = Mutex::new(Kept::default());
+
+            // Root GetValue omits ProductVersion, then the fallback keyed GetValue("ProductVersion") drops the socket.
+            {
+                let mut actions = h.state.next_action.lock().unwrap();
+                actions.push_back(LockScript::PartialRoot);
+                actions.push_back(LockScript::Drop);
+            }
+
+            let info = crate::info_wifi_on("TEST-WIFI-UDID", &h.provider, &kept).await.unwrap();
+            assert_eq!((info.name.as_str(), info.product_type.as_str()), ("Lab iPhone", "iPhone16,2"));
+            assert!(info.product_version.is_empty(), "dropped fallback key must remain empty");
+            assert_eq!(h.state.start_sessions.load(Ordering::SeqCst), 1);
+            assert!(
+                kept.lock().unwrap().lockdown.is_none(),
+                "unhealthy lockdown whose keyed fallback errored must NOT be placed into Kept::lockdown"
+            );
+
+            // Subsequent clean call opens session #2 and stores the healthy session in Kept::lockdown.
+            let info2 = crate::info_wifi_on("TEST-WIFI-UDID", &h.provider, &kept).await.unwrap();
+            assert_eq!(info2.product_version, "27.2.1");
+            assert_eq!(h.state.start_sessions.load(Ordering::SeqCst), 2);
+            assert!(kept.lock().unwrap().lockdown.is_some());
+        }
+
+        #[tokio::test]
+        async fn info_wifi_on_rejects_immediately_without_redialing_after_identity_failure() {
+            let h = WifiHarness::start().await;
+            let kept = Mutex::new(Kept::default());
+
+            // 1) Warm `kept.lockdown` with authenticated session #1.
+            let info1 = crate::info_wifi_on("TEST-WIFI-UDID", &h.provider, &kept).await.unwrap();
+            assert_eq!(info1.name, "Lab iPhone");
+            assert_eq!(h.lockdown_tcp_accepts.load(Ordering::SeqCst), 1);
+            assert_eq!(h.state.start_sessions.load(Ordering::SeqCst), 1);
+            assert!(kept.lock().unwrap().lockdown.is_some());
+
+            // 2) A sibling operation sharing the same NetworkSession fails TLS device-identity verification
+            //    (wrong cert on service TLS), leaving warm session #1 inside `kept` while NetworkSession marks
+            //    IdentityFailed and shuts down tracked sockets.
+            h.use_bad_service_cert.store(true, Ordering::SeqCst);
+            let sibling_kept = Mutex::new(Kept::default());
+            let sibling_err =
+                start_service_stream_on(&h.provider, &sibling_kept, "com.apple.amfi.lockdown").await.unwrap_err();
+            assert!(matches!(sibling_err, DeviceError::IdentityVerification), "{sibling_err:?}");
+            assert!(h.session.identity_failed());
+            assert!(kept.lock().unwrap().lockdown.is_some(), "warm session #1 is still in `kept` before info_wifi_on");
+
+            let accepts_before = h.lockdown_tcp_accepts.load(Ordering::SeqCst);
+            let sessions_before = h.state.start_sessions.load(Ordering::SeqCst);
+
+            // 3) info_wifi_on sees the shut-down warm socket, drops it, and immediately fails with
+            //    DeviceError::IdentityVerification without dialing any new lockdown TCP connection.
+            let err =
+                tokio::time::timeout(Duration::from_secs(2), crate::info_wifi_on("TEST-WIFI-UDID", &h.provider, &kept))
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+            assert!(matches!(err, DeviceError::IdentityVerification), "{err:?}");
+            assert!(kept.lock().unwrap().lockdown.is_none(), "warm slot must be empty after identity failure");
+            assert_eq!(
+                h.lockdown_tcp_accepts.load(Ordering::SeqCst),
+                accepts_before,
+                "info_wifi_on must not dial a new lockdown TCP connection after identity failure"
+            );
+            assert_eq!(
+                h.state.start_sessions.load(Ordering::SeqCst),
+                sessions_before,
+                "info_wifi_on must not open a new StartSession after identity failure"
+            );
+
+            // 4) Cold bad-cert lockdown TLS handshake fails with IdentityVerification, leaves slot empty,
+            //    and a follow-up info_wifi_on rejects immediately with 0 new TCP accepts.
+            h.use_bad_lockdown_cert.store(true, Ordering::SeqCst);
+            let (cold_session, cold_provider) = h.fresh_session_provider();
+            let cold_kept = Mutex::new(Kept::default());
+            let accepts_cold_0 = h.lockdown_tcp_accepts.load(Ordering::SeqCst);
+            let err1 = crate::info_wifi_on("TEST-WIFI-UDID", &cold_provider, &cold_kept).await.unwrap_err();
+            assert!(matches!(err1, DeviceError::IdentityVerification), "{err1:?}");
+            assert!(cold_session.identity_failed());
+            assert!(cold_kept.lock().unwrap().lockdown.is_none());
+            assert_eq!(h.lockdown_tcp_accepts.load(Ordering::SeqCst), accepts_cold_0 + 1);
+
+            let err2 = crate::info_wifi_on("TEST-WIFI-UDID", &cold_provider, &cold_kept).await.unwrap_err();
+            assert!(matches!(err2, DeviceError::IdentityVerification), "{err2:?}");
+            assert_eq!(
+                h.lockdown_tcp_accepts.load(Ordering::SeqCst),
+                accepts_cold_0 + 1,
+                "repeated info_wifi_on after identity failure must not redial lockdown"
+            );
         }
     }
 }

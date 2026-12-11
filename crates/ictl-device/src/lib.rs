@@ -821,16 +821,11 @@ pub(crate) async fn info_wifi_on(
     // Bind `held` in its own statement so the MutexGuard drops BEFORE awaiting (never hold across `.await`).
     let held = kept.lock().unwrap_or_else(|p| p.into_inner()).take_lockdown(std::time::Instant::now());
     if let Some(mut held) = held {
-        match tokio::time::timeout(kept::KEPT_TRY, read_info_kept(udid, &mut held.client)).await {
-            Ok(Ok(Some(info))) => {
-                kept.lock().unwrap_or_else(|p| p.into_inner()).put_lockdown(held, std::time::Instant::now());
-                return Ok(info);
-            }
-            Ok(Err(e @ DeviceError::IdentityVerification)) => return Err(e),
-            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
-                drop(held);
-            }
+        if let Ok(Some(info)) = tokio::time::timeout(kept::KEPT_TRY, read_info_kept(udid, &mut held.client)).await {
+            kept.lock().unwrap_or_else(|p| p.into_inner()).put_lockdown(held, std::time::Instant::now());
+            return Ok(info);
         }
+        drop(held);
     }
     let pairing = provider.get_pairing_file().await?;
     let mut fresh = kept::open_paired_lockdown_on(provider, &pairing).await?;
@@ -841,18 +836,21 @@ pub(crate) async fn info_wifi_on(
     Ok(info)
 }
 
-/// Fast-path Wi-Fi info probe on a kept lockdown session: returns `Ok(Some(info))` only when the root
-/// dictionary arrives cleanly with all identity fields; propagates identity failure immediately without retry.
-async fn read_info_kept(udid: &str, lockdown: &mut LockdownClient) -> Result<Option<DeviceInfo>> {
+/// Fast-path Wi-Fi info probe on a kept lockdown session: returns `Some(info)` only when the root dictionary
+/// arrives cleanly with all identity fields.
+///
+/// On an already-authenticated `LockdownClient`, `get_value` only performs plist framing over the existing TLS
+/// stream and never yields `IdeviceError::DeviceIdentityVerification`. If a sibling connection records an identity
+/// failure on the shared `NetworkSession`, `NetworkSession` shuts down tracked sockets (so this probe gets EOF and
+/// drops the kept client) and the subsequent `open_paired_lockdown_on` immediately fails in
+/// `NetworkSession::connect` with `IdentityVerification` without opening a new TCP connection.
+async fn read_info_kept(udid: &str, lockdown: &mut LockdownClient) -> Option<DeviceInfo> {
     match lockdown.get_value(None, None).await {
         Ok(plist::Value::Dictionary(dict)) => {
             let info = device_info_from_dict(udid, &dict);
-            Ok((!info.name.is_empty() && !info.product_type.is_empty() && !info.product_version.is_empty())
-                .then_some(info))
+            (!info.name.is_empty() && !info.product_type.is_empty() && !info.product_version.is_empty()).then_some(info)
         }
-        Ok(_) => Ok(None),
-        Err(e @ IdeviceError::DeviceIdentityVerification) => Err(e.into()),
-        Err(_) => Ok(None),
+        Ok(_) | Err(_) => None,
     }
 }
 

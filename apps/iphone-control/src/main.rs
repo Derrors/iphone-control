@@ -452,6 +452,7 @@ fn prints_and_exits(command: Option<&Command>) -> bool {
                 | Command::UnlockReset { .. }
                 | Command::NotifyTest { .. }
                 | Command::Update { action: Some(UpdateAction::Check { .. }), .. }
+                | Command::Viewer { action: Some(ViewerAction::Token { .. }), .. }
         )
     ) || matches!(command, Some(Command::Task { action, .. }) if task::prints_and_exits(action))
 }
@@ -789,13 +790,26 @@ mod tests {
             let cli = Cli::try_parse_from(std::iter::once("iphone-control").chain(args.iter().copied())).unwrap();
             prints_and_exits(cli.command.as_ref())
         };
-        for args in [&["status"][..], &["doctor"], &["devices"], &["mcp-config"], &["update", "check", "--json"]] {
+        for args in [
+            &["status"][..],
+            &["doctor"],
+            &["devices"],
+            &["mcp-config"],
+            &["update", "check", "--json"],
+            &["viewer", "token"],
+            &["viewer", "token", "--new"],
+            &["viewer", "token", "list"],
+            &["viewer", "token", "show", "owner"],
+            &["viewer", "token", "add", "tv", "--read-only"],
+            &["viewer", "token", "remove", "tv"],
+        ] {
             assert!(prints(args), "{args:?}");
         }
         for args in [
             &["daemon"][..],
             &["mcp"],
             &["viewer"],
+            &["viewer", "--lan"],
             &["wda-bridge"],
             &["update"],
             &["update", "apply"],

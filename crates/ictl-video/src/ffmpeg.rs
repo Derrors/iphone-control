@@ -1018,6 +1018,17 @@ impl Session {
         }
     }
 
+    /// Encode this frame next and flush any encoder hold copies (`kicks`) immediately without waiting [`KICK_DELAY`].
+    /// Used when catching up after flow-control throttling so a slow link does not sit idle for `KICK_DELAY` or let
+    /// another frame arrive before `Flow::sent` accounts for this one.
+    pub fn push_flush(&self, jpeg: Arc<Vec<u8>>) {
+        match &self.inner {
+            Inner::Process(p) => p.push_flush(jpeg),
+            #[cfg(target_os = "macos")]
+            Inner::Native(n) => n.push(jpeg),
+        }
+    }
+
     /// The next packet; `None` when the encoder ended. Cancel-safe
     pub async fn next(&mut self) -> Option<Result<Packet, String>> {
         match &mut self.inner {
@@ -1133,23 +1144,30 @@ impl FlvProcess {
 
 /// One ffmpeg process encoding MJPEG frames of one size
 struct Process {
-    input: watch::Sender<Option<Arc<Vec<u8>>>>,
+    input: watch::Sender<Option<QueuedFrame>>,
     written: Arc<AtomicUsize>,
     flv: FlvProcess,
 }
 
-type MjpegWriterHandle = (watch::Sender<Option<Arc<Vec<u8>>>>, Arc<AtomicUsize>);
+#[derive(Clone)]
+struct QueuedFrame {
+    jpeg: Arc<Vec<u8>>,
+    flush_now: bool,
+}
+
+type MjpegWriterHandle = (watch::Sender<Option<QueuedFrame>>, Arc<AtomicUsize>);
 
 /// Spawns the MJPEG stdin writer task. Writes each incoming frame once immediately, then delays duplicate
 /// `kicks` copies until `kick_delay` elapses without a newer frame so active motion avoids redundant JPEG decode
 /// and H.264 encode work (at the cost of ~1 frame of motion latency; see `docs/decisions.md` D21) while still
-/// flushing the final frame when the screen becomes still.
+/// flushing the final frame when the screen becomes still. Frames pushed with `flush_now` (slow-link catch-up)
+/// write their `kicks` copies immediately instead of waiting `kick_delay`.
 fn spawn_mjpeg_writer<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
     mut stdin: W,
     kicks: usize,
     kick_delay: Duration,
 ) -> (MjpegWriterHandle, JoinHandle<()>) {
-    let (input, mut rx) = watch::channel::<Option<Arc<Vec<u8>>>>(None);
+    let (input, mut rx) = watch::channel::<Option<QueuedFrame>>(None);
     let written = Arc::new(AtomicUsize::new(0));
     let w = written.clone();
     // the newest frame wins: if ffmpeg falls behind, frames in between are skipped rather than queued
@@ -1188,13 +1206,28 @@ fn spawn_mjpeg_writer<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
                 return;
             }
 
-            let Some(j) = rx.borrow_and_update().clone() else { continue };
-            let part = mjpeg::part(&j);
-            if stdin.write_all(&part).await.is_err() || stdin.flush().await.is_err() {
+            let Some(QueuedFrame { jpeg, flush_now }) = rx.borrow_and_update().clone() else { continue };
+            let part = mjpeg::part(&jpeg);
+            if stdin.write_all(&part).await.is_err() {
                 return;
             }
-            w.fetch_add(1, Ordering::Relaxed);
-            if kicks > 0 {
+            let mut sent = 1usize;
+            if kicks > 0 && flush_now {
+                for _ in 0..kicks {
+                    if rx.has_changed().unwrap_or(false) {
+                        break;
+                    }
+                    if stdin.write_all(&part).await.is_err() {
+                        return;
+                    }
+                    sent += 1;
+                }
+            }
+            if stdin.flush().await.is_err() {
+                return;
+            }
+            w.fetch_add(sent, Ordering::Relaxed);
+            if kicks > 0 && !flush_now {
                 pending = Some(part);
             }
         }
@@ -1210,7 +1243,11 @@ impl Process {
     }
 
     fn push(&self, jpeg: Arc<Vec<u8>>) {
-        self.input.send_replace(Some(jpeg));
+        self.input.send_replace(Some(QueuedFrame { jpeg, flush_now: false }));
+    }
+
+    fn push_flush(&self, jpeg: Arc<Vec<u8>>) {
+        self.input.send_replace(Some(QueuedFrame { jpeg, flush_now: true }));
     }
 
     async fn next(&mut self) -> Option<Result<Packet, String>> {
@@ -1755,7 +1792,7 @@ mod tests {
 
         let frames: Vec<Arc<Vec<u8>>> = (1u8..=4).map(|i| Arc::new(vec![0xff, 0xd8, i, 0xff, 0xd9])).collect();
         for f in &frames {
-            input.send_replace(Some(f.clone()));
+            input.send_replace(Some(QueuedFrame { jpeg: f.clone(), flush_now: false }));
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
         // All 4 frames arrived faster than `kick_delay`, so zero kick copies should have been sent yet.
@@ -1780,7 +1817,7 @@ mod tests {
         // With `kicks == 0` (calibration path), no kicks are ever added even after idle.
         let (mut pipe_r0, pipe_w0) = tokio::io::duplex(4096);
         let ((input0, written0), writer0) = spawn_mjpeg_writer(pipe_w0, 0, Duration::from_millis(20));
-        input0.send_replace(Some(frames[0].clone()));
+        input0.send_replace(Some(QueuedFrame { jpeg: frames[0].clone(), flush_now: false }));
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(written0.load(Ordering::Relaxed), 1);
         drop(input0);
@@ -1788,5 +1825,51 @@ mod tests {
         let mut out0 = Vec::new();
         pipe_r0.read_to_end(&mut out0).await.unwrap();
         assert_eq!(out0, mjpeg::part(&frames[0]));
+    }
+
+    #[tokio::test]
+    async fn mjpeg_writer_flush_now_sends_kicks_immediately() {
+        let (mut pipe_r, pipe_w) = tokio::io::duplex(64 * 1024);
+        // Short enough to wait past `kick_delay` at the end and verify `flush_now` does not schedule extra kicks,
+        // long enough to observe that normal push holds kicks and `flush_now` writes before `kick_delay`.
+        let ((input, written), writer) = spawn_mjpeg_writer(pipe_w, 2, Duration::from_millis(80));
+        let reader = tokio::spawn(async move {
+            let mut all = Vec::new();
+            let _ = pipe_r.read_to_end(&mut all).await;
+            all
+        });
+
+        let f1 = Arc::new(vec![0xff, 0xd8, 1, 0xff, 0xd9]);
+        let f2 = Arc::new(vec![0xff, 0xd8, 2, 0xff, 0xd9]);
+
+        // Normal push holds kicks for kick_delay: only 1 copy goes out before 80 ms.
+        input.send_replace(Some(QueuedFrame { jpeg: f1.clone(), flush_now: false }));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(written.load(Ordering::Relaxed), 1, "normal push must wait kick_delay before sending kicks");
+
+        // Catch-up push_flush sends the frame plus all `kicks` copies well before `kick_delay` (80 ms).
+        let flush_start = Instant::now();
+        input.send_replace(Some(QueuedFrame { jpeg: f2.clone(), flush_now: true }));
+        for _ in 0..20 {
+            if written.load(Ordering::Relaxed) == 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(written.load(Ordering::Relaxed), 4, "flush_now must write 1 + kicks copies immediately");
+        assert!(flush_start.elapsed() < Duration::from_millis(60), "flush_now must not wait for kick_delay");
+
+        // Waiting past `kick_delay` must not trigger duplicate delayed kicks for the already-flushed frame.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(written.load(Ordering::Relaxed), 4, "flush_now must not leave pending delayed kicks");
+
+        drop(input);
+        writer.await.unwrap();
+        let bytes = reader.await.unwrap();
+        let mut expected = mjpeg::part(&f1);
+        for _ in 0..3 {
+            expected.extend_from_slice(&mjpeg::part(&f2));
+        }
+        assert_eq!(bytes, expected);
     }
 }

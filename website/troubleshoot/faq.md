@@ -44,7 +44,7 @@ iphone-control doctor    # 逐层检查，每项失败都给出修复办法
 ## Wi-Fi 无线控制排障 {#wifi}
 
 - **拔线后设备消失或搜不到：** 手机与主机必须在同一局域网子网内，且路由器未开启客户端 / AP 隔离；Linux 上在容器里运行时需用 `--network host`。Linux 默认由守护进程自行发现无线设备，macOS 默认经系统 usbmuxd 发现（由 `ICTL_WIFI_DISCOVERY` 控制，见[配置](../guide/configuration)）。macOS 上拔线后消失时，请先用 USB 接回，在 Finder 打开该 iPhone 的「通用」，勾选「接入 Wi-Fi 时显示此 iPhone」并点击「应用」。
-- **收到「Wi-Fi 离线」通知（`wifi-offline`）：** iPhone/iPad 锁屏休眠后可能关闭或暂停 Wi-Fi 监听。点亮/唤醒手机屏幕或插回数据线即可自动恢复。
+- **收到「Wi-Fi 离线」通知（`offline`）：** iPhone/iPad 锁屏休眠后可能关闭或暂停 Wi-Fi 监听（Wi-Fi 离线与 USB 离线共用 `offline` 通知，仅文案不同）。点亮/唤醒手机屏幕或插回数据线即可自动恢复。
 - **收到「Wi-Fi 连接已停用」安全告警（`wifi-identity`）：** 无线 TLS 握手时对端证书公钥与 `wifi on` 时记录的设备公钥不匹配（可能遇到中间人攻击、IP 被别台设备复用或手机重配）。守护进程会立刻阻断该设备的无线连接；请先用 USB 接回核对，确认无误后重新配对并运行 `iphone-control wifi on`。
 - **iOS 17–26 在 USB 与 Wi-Fi 间切换时短暂失败：** 换线后 WDA 需重新启动（约 10–60 秒），期间操作会失败；WDA 只绑定在认证隧道内，局域网其他主机无法直连。
 - **进一步诊断：** 运行 `iphone-control wifi` 查看已授权的无线设备，运行 `iphone-control doctor` 逐层检查网络发现、配对记录与连接状态。

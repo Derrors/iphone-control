@@ -17,6 +17,7 @@
    - **锁屏检测缺口**：脱离 lockdown 后，原生与 WDA 依赖的 `PasswordProtected` 锁屏查询没有现成的直接替代（需先做真机探针确认 RSD / MobileGestalt / AX 替代方案）；
    - **跨网段网络前提**：`createListener` 会动态分配高位 TCP 端口，因此跨网段要求三层端口全通（如 Tailscale/WireGuard），**不支持只转发单个固定端口的公网 NAT**。
 6. **是否值得现在引入（详见第三部分）**：**建议先做低成本的「阶段 0 真机探针 + 安全验证」，但暂不立刻全面接入生产主线**。现有 A 路 + 远程 HTTPS MCP 已覆盖绝大多数用户场景，立刻维护双传输栈的长期测试与安全成本高于短期增量收益；一旦触发特定信号（如苹果收紧网络 lockdown、免线成为高频刚需，或探针证实锁屏检测存在干净解法），再以**「仅面向 iOS 27+ 原生后端」**的收窄范围切入，性价比最高。
+7. **实测后修订（见第四部分 4.3 与第五部分 5.6）**：后续真机探针与加固已补齐第 5 条中的两项门槛——① `Derrors/idevice#13`（tag `v0.1.68-8`，已合入主仓 `Cargo.lock`）完成了双向 Ed25519 验签与原生 TLS-PSK 加固；② 隧道内 `com.apple.mobile.lockdown.remote.trusted` 在 A 路与 B 路上均可直接读取 `PasswordProtected` 等键，锁屏检测缺口已闭合；同时确认 A/B 路隧道暴露完全一致的 RSD 服务集，而跨网段端口动态化仍限制纯静态 IP 直连。当前优先可落地的降本方向是按 5.6 节先做「常规服务统一走隧道」，B 路保留为后续 iOS 27+ 可选免线无线路线。
 
 ---
 
@@ -419,7 +420,7 @@ RemotePairing 协议本身不绑定链路层，但**建隧道分两步连接两�
 | 1 | **iOS 27 `pair_host` 免线首次配对** | **全量通过（M5 验签 + 免线隧道全闭环）** | Linux `mdns-sd` 广播 `_remotepairing-pairable-host._tcp` 立即可被 iPhone 发现。真实中文路径为 **设置 → 隐私与安全 → 开发者模式 → 其他设备 → `Pair with <主机名>`**（而「设置 → 开发者 → 配对的电脑」只列已配对主机）。点击后系统先弹确认框并经 LocalAuthentication 验证本机锁屏密码，随后手机主动连向主机、发送 `attemptPairVerify: false` 并完成 6 位 PIN SRP 配对；加固版 `PairableHost` 成功校验了手机 M5 Ed25519 签名（`Pair-Setup-Controller-Sign-Salt/Info`）并固定 `peer_public_key` + `peer_identifier`。用这份**纯免线**生成的 `RpPairingFile` 立即完成无线 Pair-Verify M2 验签 + 严格 TLS-PSK（MTU `1280`）+ 10 次热 `lockdown.remote.trusted`（`PasswordProtected=false`，P50 `56.16 ms`），且全部 4 项篡改/错机反例均精准报 `DeviceIdentityVerification` 拦截。另测出本机回环连接会误触发首次 `accept()`，生产实现必须过滤回环并循环监听。 |
 | 2 | **Pair-Setup M6 & Pair-Verify M2 实包与双向验签** | **全量通过（双机正反例）** | 实测确认 M6 解密 TLV8 包含 `Identifier`（36B UUID）、`PublicKey`（32B Ed25519 LTPK）、`Signature`（64B Ed25519 签名，原文为 `HKDF("Pair-Setup-Accessory-Sign-Salt/Info") \|\| id \|\| ltpk`）与 `Info`（OPACK）；M2 `EncryptedData`（nonce `\0\0\0\0PV-Msg02`）解密后包含 `Identifier` 与 64B Ed25519 签名（原文 `dev_xpub \|\| peer_id \|\| client_xpub`）。实测还发现 iOS 27.2.1（`ver=26`）在未配对时必须发 `handshake(attemptPairVerify: false)` 直接进 Pair-Setup，发 `attemptPairVerify: true` 会阻塞等待 M1。 |
 | 3 | **控制信道与隧道生命周期关系** | **通过（解耦）** | 建立 TLS-PSK + `CDTunnel` + RSD 后，主动关闭 `RemotePairingClient` 控制 TCP 连接（发送 FIN），分别在 `+2s`、`+7s`、`+17s` 复测既有 `springboardservices` 连接和新建 `screencaptureservice`（9.6 MB PNG），均全部成功、隧道未断。结论：**隧道建立后不依赖控制信道常驻**。 |
-| 4 | **锁屏态行为与锁屏检测替代** | **重大突破（全量闭合）** | ① 实测 `diagnostics_relay.mobilegestalt` 已被苹果废弃，返回 `MobileGestaltDeprecated`；② **重大发现**：RSD 隧道内直接提供 **`com.apple.mobile.lockdown.remote.trusted`**（`xpc=false`），经 `rsd_checkin()` 后即可免 X.509 证书、免二次 TLS、免 `StartSession` 直接发标准 `LockdownClient::get_value`，在 iOS 27.2.1 与 iPadOS 26.7.3 上均准确返回实时 `PasswordProtected`（锁屏 `true` / 解锁 `false`）、`DeviceName`、`ProductVersion`；复用单连接 10 次查询中位耗时 **58.5 ms**（iPhone）/ **59.6 ms**（iPad）；③ **额外惊喜**：与 lockdown `CoreDeviceProxy` 在锁屏态冷建隧道报 `PasswordProtected` 失败不同，**RemotePairing 在手机锁屏（AFU）状态下仍可在 ~270 ms 内冷建隧道**，从根源消除「守护进程重启时手机锁着建不起隧道、自动解锁失效」的旧痛点。 |
+| 4 | **锁屏态行为与锁屏检测替代** | **重大突破（全量闭合）** | ① 实测 `diagnostics_relay.mobilegestalt` 已被苹果废弃，返回 `MobileGestaltDeprecated`；② **重大发现**：RSD 隧道内直接提供 **`com.apple.mobile.lockdown.remote.trusted`**（`xpc=false`），经 `rsd_checkin()` 后即可免 X.509 证书、免二次 TLS、免 `StartSession` 直接发标准 `LockdownClient::get_value`，在 iOS 27.2.1 与 iPadOS 26.7.3 上均准确返回实时 `PasswordProtected`（锁屏 `true` / 解锁 `false`）、`DeviceName`、`ProductVersion`；复用单连接 10 次查询中位耗时 **58.5 ms**（iPhone）/ **59.6 ms**（iPad）；③ 实测 RemotePairing 在手机锁屏（AFU）状态下可在 ~270 ms 内冷建隧道。**（后续更正，详见 5.3）**：阶段 0 当时未在同态 AFU 锁屏下做 A 路对照组，误把历史上的 BFU（重启后首次解锁前）`NeedsUnlock` 当成了普通 AFU 锁屏下 `CoreDeviceProxy` 必报 `PasswordProtected`；第五部分实测证明 **AFU 锁屏下 A 路（USB/Wi-Fi）与 B 路同样都能冷建隧道并通过原生启动全流程**，因此「AFU 锁屏可冷建隧道」并非 B 路独有优势（真正重启后的 BFU 态 B 路尚未实测）。 |
 | 5 | **全套 `*.shim.remote` 与 CoreDevice 实测** | **全部通过（0 缺口）** | iOS 27.2.1 共暴露 85 个 RSD 服务（iPadOS 26.7.3 为 81 个）。逐一实测全部通过：`springboardservices.shim.remote`、`installation_proxy.shim.remote`、`afc.shim.remote`、`misagent.shim.remote`、`amfi.lockdown.shim.remote`、`os_trace_relay.shim.remote`（3/3 实时日志）、`crashreportcopymobile.shim.remote`、**`crashreportmover.shim.remote`**（`rsd_checkin` 后返回 `b"ping"`）、**`com.apple.webinspector.shim.remote`**（`rsd_checkin` 后直接裸流二进制 plist、**免二次 TLS**，成功返回 `_rpc_reportCurrentState:`），以及 `screencaptureservice`、`appservice` 等。 |
 | 6 | **TLS-PSK 吞吐与大块写入稳定性** | **通过（无 8192B 停滞）** | MTU `1280` 下：冷建隧道总耗时 **181–272 ms**；连续 10 次 9.6 MB 全屏 PNG 截图 10/10 通过（min `669 ms` / P50 `680 ms` / max `1460 ms`）；`afc.shim.remote` 依次写入并回读校验 `8192 B`、`8193 B`、`16 KiB`、`64 KiB`、`512 KiB`、`2 MiB` 六档载荷，**6/6 SHA-256 完全一致**，2 MiB 写入 `179 ms`（~11.7 MB/s）、回读 `228 ms`（~9.2 MB/s）。 |
 | 7 | **跨网段直连与端口稳定性实测** | **发现关键限制（Tailscale 未装待补）** | 跳过 mDNS 按 `IP:port` 直连可正常工作，但实测推翻了「`_remotepairing._tcp` 固定监听 `49152`」的假设：同局域网 3 台苹果设备中，主力测试机 iPhone（iOS 27.2.1）实际监听在**动态高位端口 `56572`**（其余两台为 `49152`），且 `identifier` 与 `authTag` 会每隔数分钟自动轮换。结论：**跨网段无法靠硬编码 `IP:49152` 可靠直连**——除了 `createListener` 的隧道端口是动态的，连第一跳控制端口都可能是动态端口，跨网段必须借助 mDNS 反射器/中继或端口同步机制。本机未装 Tailscale，真实 WAN 弱网实测待补。 |
@@ -453,14 +454,126 @@ RemotePairing 协议本身不绑定链路层，但**建隧道分两步连接两�
 
 1. **「同局域网免线方案（iOS 27+）」的工程阻力比原预估大幅下降、收益上升**：
    - 原以为最棘手的锁屏检测（`PasswordProtected`）和 `webinspector` / `crashreportmover` **已 100% 闭合**（`com.apple.mobile.lockdown.remote.trusted` 是完美解法）；
-   - 原本没想到的是，RemotePairing 还能在**手机锁屏（AFU）时 270 ms 冷建隧道**，顺手解决现有 A 路「锁屏重启守护进程无法建隧道与自动解锁」的老痛点；
-   - 底层安全加固也已在 `Derrors/idevice` 本地分支完成并通过双机正反例验收。
+   - 底层安全加固已在 `Derrors/idevice#13`（tag `v0.1.68-8`，已合入主仓 `Cargo.lock`）完成并通过双机正反例验收；
+   - **（5.3 更正）**：阶段 0 原先误以为「AFU 锁屏可冷建隧道」是 B 路相对 A 路的独有优势；第五部分补做三路同态对比后确认，AFU 锁屏下 A 路（USB/Wi-Fi）同样能冷建隧道并通过原生启动全流程，历史上触发 `NeedsUnlock`（`PasswordProtected`）属于 BFU（重启后首次解锁前）或受限锁屏场景，而真正重启后的 BFU 态在 B 路上尚未实测，故不再将「锁屏冷建隧道」计作 B 路净增量优势。
 2. **「跨网段静态 IP 直连」的性价比比原预估进一步下降**：
    - 实测发现连首跳 `_remotepairing._tcp` 端口都可能是动态高位端口（实测 `56572`）而非固定 `49152`，且 mDNS `identifier`/`authTag` 周期轮换；没有 mDNS 反射器/中继时，纯靠手工填静态 `IP:port` 在设备重启或端口变化后极易失效。跨网段控机依然优先推荐使用本项目现有的 **同网段守护进程 + HTTPS/Token 远程 MCP & 控制台**。
 
 **更新后的推进建议**：
-- **若排期推进 B 路**：建议**放弃「纯静态 IP 跨网段」目标**，把 B 路聚焦为 **「同局域网（mDNS）免数据线首次配对 + 锁屏可冷建隧道 + 去 `usbmuxd`/去 `heartbeat`」的 iOS 27+ 原生无线路线**，Linux 侧全部 7 项核心技术验证已 100% 闭环（仅剩 macOS `remotepairingd` 共存待 Mac 验证）；
-- **下一步待确认**：① 是否将 `Derrors/idevice` 的 `feat/remote-pairing-hardening` 与主仓本节实测记录分别提交提 PR（`idevice` 暂不打新 `v*` tag，不影响当前 `v0.1.68-7` 稳定基线）；② 是否据此排期进入阶段 1–2 正式开发。
+- **若排期推进 B 路**：建议**放弃「纯静态 IP 跨网段」目标**，把 B 路聚焦为 **「同局域网（mDNS）免数据线首次配对 + 去 `usbmuxd`/去 `heartbeat`」的 iOS 27+ 原生无线路线**，Linux 侧核心协议与安全验证已闭环（仅剩 macOS `remotepairingd` 共存待 Mac 验证，且 BFU 态行为待真机重启确认）；
+- **当前状态**：`Derrors/idevice#13` 已合并并发布 `v0.1.68-8`，主仓已通过 `#377` / `#378` 同步文档与 `Cargo.lock`；在排期 B 路之前，先通过第五部分验证「A 路统一走隧道」以降低双栈维护面。
+
+---
+
+## 第五部分：A 路（CoreDeviceProxy）隧道内 RSD 服务与锁屏存活真机验证（2026-12-12）
+
+> **验证目标**：在 `Derrors/idevice#13` 合入并升级至 `v0.1.68-8`（主仓 `main @ 51ad19be`）后，评估「统一走隧道」前置可行性——即确认 **A 路（`CoreDeviceProxy`）** 建出的隧道是否暴露与阶段 0 **B 路（RemotePairing）** 完全一致的 RSD 服务集、`com.apple.mobile.lockdown.remote.trusted` 与隧道外 `kept.rs` 的同窗耗时差异、已建 A 路隧道在锁屏及 >2 分钟息屏后的存活能力、现有 11 项隧道外 lockdown 服务在 A 路隧道内的实跑表现，以及对 Wi-Fi `heartbeat` 和 120 秒热 lockdown 会话的影响。
+>
+> **测试环境与探针说明**：
+> - **设备矩阵（4 组全测）**：iPhone 15 Pro Max（`iPhone16,2`，iOS 27.2.1，原生后端）与 iPad mini 5（`iPad11,1`，iPadOS 26.7.3，WDA 后端），均分别测 **USB A 路**（`MTU=16000`）与 **Wi-Fi A 路**（`MTU=1280`）；另在锁屏（AFU）启动对照中追加 **Wi-Fi B 路（RemotePairing）** 复测。
+> - **探针代码（未入库）**：本次使用一次性独立 Rust 探针二进制（直接链接主仓 `ictl-device`、`ictl-ax`、`ictl-webinspector` 与 `Derrors/idevice@v0.1.68-8`，未改动任何生产代码，也未将临时探针脚本与含设备信息的原始日志提交入库）。核心复现步骤为：通过 `CoreDeviceProxy::connect` → `create_software_tunnel` → `RsdHandshake::new` 建立 A 路隧道，再依次调用各服务的 `RsdService::connect_rsd`、`rsd_checkin()`（`crashreportmover` / `webinspector`）及 `Device::passcode_locked`（`kept.rs`）做同窗交替计时。
+> - **守护进程与 Wi-Fi `heartbeat` 协调方式**：
+>   1. **解锁态 Wi-Fi 全量探针（含第 5 项干扰测试）**：先 `systemctl --user stop iphone-control.service`（用 `trap` 确保退出即恢复），避免与守护进程双 `heartbeat` 互踢；由探针直接拉起生产版 `ictl_device::discovery::Discovery`（Bonjour `_apple-mobdev2._tcp` + `HeartbeatClient`）与 `Device::passcode_locked()`（120 秒 `Kept::lockdown`），测完立即恢复 `iphone-control.service`。
+>   2. **锁屏 135 秒息屏存活探针**：保持 `iphone-control.service` 运行，通过 MCP 锁屏与自动解锁闭环，探针不另起第二个 `heartbeat`（Wi-Fi 复用守护进程的 `heartbeat`，并核对同时间窗口 `journalctl --user -u iphone-control` 全程无掉线/`SleepyTime` 记录）；**注：测试期间两台设备均插着 USB 线供电**，测完切回 iPhone 并确认恢复 `Ready`。
+
+### 5.1 A 路 vs B 路 RSD 服务清单核对
+
+| 设备 | 阶段 0 B 路（RemotePairing） | A 路 USB（CoreDeviceProxy） | A 路 Wi-Fi（CoreDeviceProxy） | 集合差异（服务名 & `uses_remote_xpc`） | RSD `properties` |
+|---|---|---|---|---|---|
+| **iPhone**（`iPhone16,2`，iOS 27.2.1） | **85** | **85**（建隧道 `59.8 ms`） | **85**（建隧道 `385.4 ms`） | **0 差异**（`only_in_A=0, only_in_B=0, xpc_diff=0`） | 47 键 |
+| **iPad**（`iPad11,1`，iPadOS 26.7.3） | **81** | **81**（建隧道 `139.8 ms`） | **81**（建隧道 `435.0 ms`） | **0 差异**（`only_in_A=0, only_in_B=0, xpc_diff=0`） | 46 键 |
+
+- iPhone（iOS 27.2.1）比 iPad（iPadOS 26.7.3）多出的 4 项均为系统/平台服务：`com.apple.carkit.remote-iap.service`、`com.apple.internal.ptdremoted`、`com.apple.private.siriappintentsd.orchestrator`、`com.apple.timed.remote`（均 `xpc=true`）。
+- **结论**：A 路（USB / Wi-Fi）与 B 路进隧道后拿到的 RSD 服务清单**逐项完全一致，零服务缺口**。
+
+### 5.2 `lockdown.remote.trusted` 功能与同时段耗时对比
+
+在 4 组（双机 × USB/Wi-Fi）A 路隧道中，`LockdownClient::connect_rsd`（连接 `com.apple.mobile.lockdown.remote.trusted` 并 `rsd_checkin()`，**无需二次 TLS 与 `StartSession`**）均成功读取全部目标键：
+- `PasswordProtected`（布尔，实时反映锁屏态）、`DeviceName`、`ProductVersion`（`27.2.1` / `26.7.3`）、`ProductType`（`iPhone16,2` / `iPad11,1`）、`UniqueChipID`（非零 ECID）；
+- 额外验证：`EnableWifiConnections`（domain `com.apple.mobile.wireless_lockdown`）返回 `Ok(true)`；无 key 根字典 `get_value(None, None)` 返回 84 键（iPhone）/ 47 键（iPad）。
+
+**同时段热会话耗时对比**（各自 1 次预热后，在同一时间窗内交替执行 **15 次** `PasswordProtected` 查询）：
+
+| 设备与链路 | 隧道内 `lockdown.remote.trusted` 冷开+首查 | 隧道内 `lockdown.remote.trusted` 热连接（min / **P50** / P95 / **max**） | 隧道外 `kept.rs` `passcode_locked` 热连接（min / **P50** / P95 / **max**） | 对比分析 |
+|---|---|---|---|---|
+| **iPhone USB A 路** | `6.20 ms` | `0.88` / **`1.00 ms`** / `1.79` / **`1.79 ms`** | `0.44` / **`0.53 ms`** / `0.83` / **`0.83 ms`** | 仅慢 `+0.47 ms`，体感无差异 |
+| **iPhone Wi-Fi A 路** | `154.05 ms` | `51.50` / **`53.66 ms`** / `62.65` / **`62.65 ms`** | `6.15` / **`6.53 ms`** / `7.38` / **`7.38 ms`** | **慢约 `+47.1 ms`（~8×）** |
+| **iPad USB A 路** | `15.70 ms` | `2.16` / **`2.92 ms`** / `3.96` / **`3.96 ms`** | `1.18` / **`1.38 ms`** / `1.88` / **`1.88 ms`** | 仅慢 `+1.54 ms`，体感无差异 |
+| **iPad Wi-Fi A 路** | `161.22 ms` | `51.35` / **`53.92 ms`** / `64.16` / **`64.16 ms`** | `5.54` / **`7.91 ms`** / `11.88` / **`11.88 ms`** | **慢约 `+46.0 ms`（~7×）** |
+
+- **重要延迟特征与源码核查（根因待抓包验证）**：Wi-Fi 隧道内所有小包一问一答热连接均呈现稳定的 **~50 ms 底噪**（`lockdown.remote.trusted` P50 `53.7–53.9 ms`、`springboardservices.shim.remote` 热查 P50 `52.04 ms` / `60.10 ms`，与阶段 0 B 路 Wi-Fi 的 `58.5–59.6 ms` 吻合），明显高于隧道外直连热 TLS 的 `6.5–7.9 ms`；而同样经过 `jktcp` 隧道的 USB 路径仅 `1.0–2.9 ms`，说明不是用户态隧道本身的序列化开销。**推测**与 Wi-Fi 路径下隧道内 TCP 交互（例如对端内核 TCP 延迟 ACK 与小包交互叠加，或 iOS Wi-Fi 隧道省电节拍）有关，**目前尚未抓包验证**。已核对主仓侧源码：
+  - `Derrors/jktcp v0.1.8-3`（`src/adapter.rs` `write_buffer_flush`）：未实现 Nagle 算法，也没有延迟 ACK 定时器或 `nodelay` 类开关，非空 `write_buffer` 每次都会立即拆段 `PSH` 并单次刷出；
+  - `Derrors/idevice`（`idevice/src/network_session.rs:155`）：外层 Wi-Fi TCP 套接字已启用 `socket.set_nodelay(true)`，且 `send_plist` 已合并 4 字节头与正文单次写出。
+  - 若高频热路径（如每次触控前方向查询或锁屏轮询）迁入隧道，Wi-Fi 下单次调用会多出约 `45–50 ms`；后续如需压低，需先对 Wi-Fi 隧道抓包确认 50 ms 的具体来源（如 iOS 端延迟 ACK 或 Wi-Fi 省电间隔）。
+
+### 5.3 已建 A 路隧道锁屏与 135 秒（>2 分钟）息屏存活实测
+
+每组均在解锁态先建立 A 路隧道并预热 `lockdown.remote.trusted` 与 `springboardservices.shim.remote`，锁屏检测到 `PasswordProtected=true` 后在 `T+2s` 探查一次，随后**完全空载静置 135 秒**（无隧道流量、无 HID/媒体流），在 `T+137s` 复查隧道、既有热流、新建流及对照组冷建 `CoreDeviceProxy`：
+
+| 设备与链路 | `T+2s` 既有热 `lockdown.remote.trusted` | `T+2s` 隧道内新建 `lockdown.remote.trusted` | `T+137s` `adapter.is_closed()` | `T+137s` 既有热 / 新建 `lockdown.remote.trusted` | `T+137s` 隧道内新建 `springboardservices` | 锁屏态冷建 `CoreDeviceProxy` 对照 |
+|---|---|---|---|---|---|---|
+| **iPhone USB A 路** | `true`（`6.3 ms`） | `true`（`13.9 ms`） | `false`（存活） | `true`（`1.6 ms`）/ `true`（`5.2 ms`） | `Portrait`（`64.2 ms`） | `T+2s` OK（`58.1 ms`）；锁屏 >4 min 另测全隧道+RSD OK（`81.4 ms`） |
+| **iPhone Wi-Fi A 路** | `true`（`92.6 ms`） | `true`（`131.6 ms`） | `false`（存活） | `true`（`52.3 ms`）/ `true`（`108.0 ms`） | `Portrait`（`152.1 ms`） | `T+2s` OK（`282.8 ms`）/ `T+137s` OK（`273.6 ms`）；全隧道 OK（`379.9 ms`） |
+| **iPad USB A 路** | `true`（`3.5 ms`） | `true`（`8.5 ms`） | `false`（存活） | `true`（`4.5 ms`）/ `true`（`9.9 ms`） | `LandscapeRight`（`140.9 ms`） | `T+2s` OK（`73.4 ms`）/ `T+137s` OK（`90.7 ms`）；锁屏数小时全隧道 OK（`104.5 ms`） |
+| **iPad Wi-Fi A 路** | `true`（`53.6 ms`） | `true`（`111.8 ms`） | `false`（存活） | `true`（`55.8 ms`）/ `true`（`124.1 ms`） | `LandscapeRight`（`213.0 ms`） | `T+2s` OK（`346.2 ms`）/ `T+137s` OK（`338.6 ms`）；锁屏数小时全隧道 OK（`458.4 ms`） |
+
+- **结论与实测边界**：
+  1. **已建 A 路隧道锁屏后完全可用**：4/4 组在锁屏瞬间与 **135 秒完全空载息屏后**隧道全部保持存活，既有热流与隧道内新建 `lockdown.remote.trusted` 均准确返回 `PasswordProtected=true`，同时隧道内新建 `springboardservices.shim.remote` 也正常应答；Wi-Fi 两组期间 `journalctl` 均无任何 `heartbeat` 掉线或 `SleepyTime`。
+  2. **三路（USB A / Wi-Fi A / Wi-Fi B）锁屏 AFU 原生启动全流程复测与 4.1/4.3 结论更正**：
+     由于上表对照组在锁屏后冷建 `CoreDeviceProxy` 意外成功，为查清是否与 4.1 第 4 项及历史 `NeedsUnlock`（`PasswordProtected`）矛盾，探针按 `supervise.rs` → `supervise/native.rs` 原生启动顺序，在 **iPhone（iOS 27.2.1）锁屏 AFU 态**（USB/Wi-Fi A 路为连续锁屏 >20 分钟、B 路为同机锁屏后立即测，`PasswordProtected=true`）对 **USB A 路、Wi-Fi A 路、Wi-Fi B 路** 逐步对照复测：
+
+     | 启动 / 服务步骤 | USB A 路（锁屏 AFU >20 min） | Wi-Fi A 路（锁屏 AFU >20 min） | Wi-Fi B 路（锁屏 AFU） |
+     |---|---|---|---|
+     | 隧道外 `paired` / `developer_mode` / `info` | 全 `Ok`（`iPhone16,2` `27.2.1`） | 全 `Ok`（`iPhone16,2` `27.2.1`） | —（走隧道） |
+     | 生产 `Device::open_tunnel()` / B 路冷建隧道 | **`Ok`**（`47.3 ms`，85 服务） | **`Ok`**（`386.9 ms`，85 服务） | **`Ok`**（`210.5 ms`，85 服务） |
+     | `ensure_ddi` → `cryptexd::installed_ddi` | **`Ok(Some("27.1.5228.8"))`** | **`Ok(Some("27.1.5228.8"))`** | **`Ok(Some("27.1.5228.8"))`** |
+     | `native_check` → `remoteAXService`（建连 + 读树 / `frontmost_app`） | **`Ok`**（`ax_screen` 7 元素） | **`Ok`**（`ax_screen` 7 元素） | **`Ok`**（`frontmost_app` 返回） |
+     | 隧道外 `Device::list_apps(false)` | **`Ok(10)`** | **`Ok(10)`** | — |
+     | 隧道内 `installation_proxy.shim.remote`（`get_apps` / `browse`） | **`Ok(10)`** / **`Ok(10)`** | **`Ok(10)`** / **`Ok(10)`** | **`Ok(10)`** / **`Ok(10)`** |
+     | `lockdown.remote.trusted`（`PasswordProtected`） | **`Ok(true)`** | **`Ok(true)`** | **`Ok(true)`** |
+     | 其余服务（`springboard`/`amfi`/`misagent`/`afc`/`os_trace`/`crash*`/`mounter`/`screencapture`/`appservice`） | **全 `Ok`**（`webinspector` 注见下） | **全 `Ok`**（`webinspector` 注见下） | **全 `Ok`**（含 `webinspector` `apps=3`） |
+
+     - *注*：A 路复测中紧跟在隧道外 `Device::web_inspector()` 之后调用隧道内 `webinspector.shim.remote` 出现一次 5 秒读超时，而 B 路未先开隧道外连接时 `webinspector.shim.remote` 立即返回 `apps=3`，属 `webinspectord` 短时会话占用而非 `PasswordProtected` 拒绝。生产守护进程也在本次测试末尾切回锁屏 AFU 态 iPhone 时实测直接 1 秒进入 `Ready`，未触发 `NeedsUnlock`。
+     - **根因澄清（更正阶段 0 误判）**：
+       1. 在 **AFU（首次解锁后）锁屏态**，**USB A 路、Wi-Fi A 路与 Wi-Fi B 路表现完全一致，原生启动链路中没有任何一步返回 `PasswordProtected`**；阶段 0（4.1 第 4 项 / 4.3）未做 A 路同态对照，把「AFU 锁屏冷建隧道」误记为了 B 路独有优势，现已一并更正。
+       2. 主仓 `docs/architecture.md`、`docs/dev/regression-cases.md`（用例 #18）及控制台文案中记录的 `CoreDeviceProxy` 报 `PasswordProtected` → `NeedsUnlock`，准确对应的是 **BFU（设备重启后尚未首次解锁）**（以及历史上的 USB 限制模式 / 未挂 DDI 重启场景）。本次未重启真机，**真正 BFU 态下 B 路能否建隧道尚属未验证状态**。
+       3. 此外，本次锁屏测试均在插线供电环境下进行，未涵盖**拔线纯电池 Wi-Fi 深度休眠**（已知可能因 `SleepyTime` 断开 `heartbeat` 与隧道）；因此在 BFU、USB 限制模式、拔线深度休眠断隧道以及冷启动尚未建隧道时，A 路仍必须保留隧道外 lockdown 作为兜底。
+
+### 5.4 11 项服务在 A 路隧道内逐项实跑结果
+
+| # | 隧道内 RSD 服务名 | iPhone USB | iPhone Wi-Fi | iPad USB | iPad Wi-Fi | 备注与实测细节 |
+|---|---|---|---|---|---|---|
+| 1 | `com.apple.mobile.lockdown.remote.trusted` | 通过 | 通过 | 通过 | 通过 | 免二次 TLS/StartSession，全目标键可读（见 5.2 / 5.3） |
+| 2 | `com.apple.springboardservices.shim.remote` | `Portrait`（热 P50 `1.34 ms`） | `Portrait`（热 P50 `52.04 ms`） | `LandscapeRight`（热 P50 `4.98 ms`） | `LandscapeRight`（热 P50 `60.10 ms`） | 热复用与锁屏后新建流均正常 |
+| 3 | `com.apple.mobile.installation_proxy.shim.remote` | `user=10, sys=239`（`54.6 ms`） | `user=10, sys=239`（`185.1 ms`） | `user=17, sys=228`（`310.5 ms`） | `user=17, sys=228`（`369.3 ms`） | 仅测列表（无一次性签名小包，未动用户现有 WDA/App）；`idevice` 已有 `install_package_rsd`，迁移安装前补测小包装卸即可 |
+| 4 | `com.apple.afc.shim.remote` | 14 目录；16 KiB SHA-256 校验通过（写 `10.0 ms`/读 `3.6 ms`） | 14 目录；16 KiB 通过（写 `173.4 ms`/读 `175.0 ms`） | 18 目录；16 KiB 通过（写 `11.7 ms`/读 `9.1 ms`） | 18 目录；16 KiB 通过（写 `166.3 ms`/读 `216.7 ms`） | 验证 `/PublicStaging` 跨 8192B 写入、回读、删档清理；注意需显式 `file.close().await` |
+| 5 | `com.apple.misagent.shim.remote` | `copy_all() = 0` | `copy_all() = 0` | `copy_all() = 1` | `copy_all() = 1` | 描述文件读取完整可用 |
+| 6 | `com.apple.amfi.lockdown.shim.remote` | `dev_mode = true` | `dev_mode = true` | `dev_mode = true` | `dev_mode = true` | 只读状态查询可用（未测 USB 首次 `reveal_developer_mode`） |
+| 7 | `com.apple.os_trace_relay.shim.remote` | 3/3 实时日志（`85.1 ms`） | 3/3 实时日志（`260.3 ms`） | 3/3 实时日志（`60.4 ms`） | 3/3 实时日志（`<1 ms` 首批） | `stream_flags::LIVE` 工作正常 |
+| 8 | `com.apple.crashreportmover.shim.remote` | 返回 `"ping"` | 返回 `"ping"` | 返回 `"ping"` | 返回 `"ping"` | `rsd_checkin()` 后 `read_raw(4)` 收到 `"ping"` |
+| 9 | `com.apple.crashreportcopymobile.shim.remote` | `ls=40`, `pull=35802 B` | `ls=40`, `pull=35802 B` | `ls=118`, `pull=859 B` | `ls=118`, `pull=859 B` | 列表与拉取均通过 |
+| 10 | `com.apple.webinspector.shim.remote` | **裸流通过**（`open_stream` `apps=4`） | **裸流通过**（`open_stream` `apps=3`） | `rsd_checkin` 后 `early eof`（开关关闭） | `rsd_checkin` 后 `early eof`（开关关闭） | **确认免二次 TLS**：iPhone 裸流收 172 B `_rpc_reportCurrentState:`，且现有 `ictl_webinspector::WebInspector::open_stream` 零改动跑通；iPad 因 Safari「网页检查器」未开，表现与隧道外一致（未改用户隐私设置） |
+| 11 | `com.apple.mobile.mobile_image_mounter.shim.remote` | 存在，`copy_devices=1`，`lookup=NotFound` | 存在，`copy_devices=1`，`lookup=NotFound` | 存在，`copy_devices=1`，`lookup=NotFound` | 存在，`copy_devices=1`，`lookup=NotFound` | iOS 26/27 均走 `cryptexd` 挂 DDI 故 `lookup` 返回 `NotFound` 属预期；**重要踩坑**：该服务为单会话阻塞模型，并发开第二条连接未关闭前一条会直接卡死 |
+
+### 5.5 Wi-Fi `heartbeat` 与 120 秒热 lockdown 会话干扰验证
+
+- **实测方式**：停用守护进程期间，探针用生产 `Discovery` 持有 Wi-Fi `heartbeat` 并预热 `Device::passcode_locked()`（`Kept::lockdown`），跑完全部 11 项 A 路隧道服务后再并发保活 `os_trace_relay` 与隧道内 `lockdown.remote.trusted` 持续 **24 秒**（跨越 ≥2 个 10 秒 `Marco/Polo` 心跳周期），每 6 秒同时巡检三者状态。
+- **实测结果（双机一致）**：
+  - `Discovery::report` 全程保持 `reachable: true, last_error: None, last_reason: None`，零踢线、零重连；
+  - 跑完 11 项隧道服务后及 24 秒并发期间，隧道外 120 秒 `Kept::lockdown` 始终命中同一条热 TLS 会话（iPhone `5.1–8.7 ms`，iPad `6.8–9.87 ms`），未被隧道内 `lockdown.remote.trusted` 或其他 shim 驱逐；
+  - 反向隧道内 `adapter.is_closed() == false`，`lockdown.remote.trusted` 持续正常应答。
+- **结论**：A 路隧道内服务与隧道外 Wi-Fi `heartbeat` / 120 秒热 lockdown 会话**完全正交、互不干扰**，支持渐进式分批迁移，无需一次性切干净。
+
+### 5.6 最终分层结论：哪些直接搬进隧道，哪些必须留在隧道外 lockdown
+
+基于上述 4 组真机全量数据，**「统一走隧道」方案在协议与稳定性上完全成立**；各服务的清晰归属如下：
+
+| 归属分类 | 服务 / 能力 | 决策与原因 |
+|---|---|---|
+| **可直接统一搬进隧道**（A/B 共用一套 RSD 实现） | `installation_proxy.shim.remote`、`afc.shim.remote`、`misagent.shim.remote`、`amfi.lockdown.shim.remote`（只读查开发者模式）、`os_trace_relay.shim.remote`、`crashreportmover.shim.remote`、`crashreportcopymobile.shim.remote`、`webinspector.shim.remote` | 4/4 真机实测全通；`webinspector` 确认免二次 TLS、可直接复用 `WebInspector::open_stream`；迁移后可显著削减隧道外 `StartService` + 二次服务 TLS 握手样板与 A/B 双栈维护面（安装/卸载落地前补做一次小 IPA 冒烟验证）。 |
+| **可搬进隧道，但须权衡 Wi-Fi +45 ms 延迟** | `springboardservices.shim.remote`（屏幕方向）、`lockdown.remote.trusted`（**已建隧道后的** `PasswordProtected` / `DeviceInfo` / 只读 `EnableWifiConnections`） | 功能与锁屏 135 秒存活均已证实可用；但 Wi-Fi 隧道内热查固定有 ~50 ms 底噪（vs 隧道外 `kept.rs` ~7 ms，根因待抓包定位）。对 `passcode_locked` 和每次触控前的 `interface_rotation`：若接受 +45 ms 或后续定位优化该底噪，即可完全统一进隧道；否则 A 路可暂留轻量热缓存。 |
+| **建议暂留隧道外**（低收益 / 缺真机） | `mobile_image_mounter`（iOS 17–18 旧版 Personalized DDI 挂载） | 虽在 iOS 26/27 RSD 中存在且可 `copy_devices`/`lookup`，但实际挂载仅用于 iOS 17–18（手头无 iOS 17–18 真机验证完整 `mount_personalized`，且该服务严格单会话阻塞）；B 路本就只面向 iOS 27+，无需冒险迁移旧版挂载路径。 |
+| **必须留在隧道外 lockdown**（A 路底座，无法搬进隧道） | ① USB 首次配对 / 查配对记录（`pair` / `paired`）与未配对 USB `Device::info`；<br>② USB 首次引导写操作：`amfi.reveal_developer_mode_option_in_ui`、`set_wifi_connections`；<br>③ A 路建隧道本身：`CoreDeviceProxy`；<br>④ Wi-Fi A 路保活：`heartbeat`；<br>⑤ **无隧道时的兜底读查**：冷启动尚未建隧道、BFU、USB 限制模式或拔线 Wi-Fi 休眠断隧道时的 `passcode_locked` / `info` | ①–④ 为建立或维持 A 路隧道的前置条件（鸡生蛋问题）；⑤ 防止在隧道未建起或拔线深度休眠断开后陷入「无法判断锁屏/设备状态」的盲区。 |
 
 ---
 

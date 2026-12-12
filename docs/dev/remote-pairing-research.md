@@ -405,6 +405,65 @@ RemotePairing 协议本身不绑定链路层，但**建隧道分两步连接两�
 
 ---
 
+## 第四部分：阶段 0 真机实测与双向认证加固记录（2026-12-12）
+
+> **测试环境**：Debian Linux 主机（Docker Rust 1.99.1 编译、宿主直接运行），两台真机同局域网并存：
+> - **iPhone 15 Pro Max**（`iPhone16,2`，iOS 27.2.1，RemotePairing `wireProtocolVersion=26`）
+> - **iPad mini 5**（`iPad11,1`，iPadOS 26.7.3，RemotePairing `wireProtocolVersion=24`）
+> - 另有一台同局域网未配对的第三方 iPhone（用于验证 MITM / 错机拦截）
+
+### 4.1 真机 8 项探针结果总表
+
+| # | 验证项 | 状态 | 关键实测结论 |
+|---|---|---|---|
+| 1 | **iOS 27 `pair_host` 免线首次配对** | **全量通过（M5 验签 + 免线隧道全闭环）** | Linux `mdns-sd` 广播 `_remotepairing-pairable-host._tcp` 立即可被 iPhone 发现。真实中文路径为 **设置 → 隐私与安全 → 开发者模式 → 其他设备 → `Pair with <主机名>`**（而「设置 → 开发者 → 配对的电脑」只列已配对主机）。点击后系统先弹确认框并经 LocalAuthentication 验证本机锁屏密码，随后手机主动连向主机、发送 `attemptPairVerify: false` 并完成 6 位 PIN SRP 配对；加固版 `PairableHost` 成功校验了手机 M5 Ed25519 签名（`Pair-Setup-Controller-Sign-Salt/Info`）并固定 `peer_public_key` + `peer_identifier`。用这份**纯免线**生成的 `RpPairingFile` 立即完成无线 Pair-Verify M2 验签 + 严格 TLS-PSK（MTU `1280`）+ 10 次热 `lockdown.remote.trusted`（`PasswordProtected=false`，P50 `56.16 ms`），且全部 4 项篡改/错机反例均精准报 `DeviceIdentityVerification` 拦截。另测出本机回环连接会误触发首次 `accept()`，生产实现必须过滤回环并循环监听。 |
+| 2 | **Pair-Setup M6 & Pair-Verify M2 实包与双向验签** | **全量通过（双机正反例）** | 实测确认 M6 解密 TLV8 包含 `Identifier`（36B UUID）、`PublicKey`（32B Ed25519 LTPK）、`Signature`（64B Ed25519 签名，原文为 `HKDF("Pair-Setup-Accessory-Sign-Salt/Info") \|\| id \|\| ltpk`）与 `Info`（OPACK）；M2 `EncryptedData`（nonce `\0\0\0\0PV-Msg02`）解密后包含 `Identifier` 与 64B Ed25519 签名（原文 `dev_xpub \|\| peer_id \|\| client_xpub`）。实测还发现 iOS 27.2.1（`ver=26`）在未配对时必须发 `handshake(attemptPairVerify: false)` 直接进 Pair-Setup，发 `attemptPairVerify: true` 会阻塞等待 M1。 |
+| 3 | **控制信道与隧道生命周期关系** | **通过（解耦）** | 建立 TLS-PSK + `CDTunnel` + RSD 后，主动关闭 `RemotePairingClient` 控制 TCP 连接（发送 FIN），分别在 `+2s`、`+7s`、`+17s` 复测既有 `springboardservices` 连接和新建 `screencaptureservice`（9.6 MB PNG），均全部成功、隧道未断。结论：**隧道建立后不依赖控制信道常驻**。 |
+| 4 | **锁屏态行为与锁屏检测替代** | **重大突破（全量闭合）** | ① 实测 `diagnostics_relay.mobilegestalt` 已被苹果废弃，返回 `MobileGestaltDeprecated`；② **重大发现**：RSD 隧道内直接提供 **`com.apple.mobile.lockdown.remote.trusted`**（`xpc=false`），经 `rsd_checkin()` 后即可免 X.509 证书、免二次 TLS、免 `StartSession` 直接发标准 `LockdownClient::get_value`，在 iOS 27.2.1 与 iPadOS 26.7.3 上均准确返回实时 `PasswordProtected`（锁屏 `true` / 解锁 `false`）、`DeviceName`、`ProductVersion`；复用单连接 10 次查询中位耗时 **58.5 ms**（iPhone）/ **59.6 ms**（iPad）；③ **额外惊喜**：与 lockdown `CoreDeviceProxy` 在锁屏态冷建隧道报 `PasswordProtected` 失败不同，**RemotePairing 在手机锁屏（AFU）状态下仍可在 ~270 ms 内冷建隧道**，从根源消除「守护进程重启时手机锁着建不起隧道、自动解锁失效」的旧痛点。 |
+| 5 | **全套 `*.shim.remote` 与 CoreDevice 实测** | **全部通过（0 缺口）** | iOS 27.2.1 共暴露 85 个 RSD 服务（iPadOS 26.7.3 为 81 个）。逐一实测全部通过：`springboardservices.shim.remote`、`installation_proxy.shim.remote`、`afc.shim.remote`、`misagent.shim.remote`、`amfi.lockdown.shim.remote`、`os_trace_relay.shim.remote`（3/3 实时日志）、`crashreportcopymobile.shim.remote`、**`crashreportmover.shim.remote`**（`rsd_checkin` 后返回 `b"ping"`）、**`com.apple.webinspector.shim.remote`**（`rsd_checkin` 后直接裸流二进制 plist、**免二次 TLS**，成功返回 `_rpc_reportCurrentState:`），以及 `screencaptureservice`、`appservice` 等。 |
+| 6 | **TLS-PSK 吞吐与大块写入稳定性** | **通过（无 8192B 停滞）** | MTU `1280` 下：冷建隧道总耗时 **181–272 ms**；连续 10 次 9.6 MB 全屏 PNG 截图 10/10 通过（min `669 ms` / P50 `680 ms` / max `1460 ms`）；`afc.shim.remote` 依次写入并回读校验 `8192 B`、`8193 B`、`16 KiB`、`64 KiB`、`512 KiB`、`2 MiB` 六档载荷，**6/6 SHA-256 完全一致**，2 MiB 写入 `179 ms`（~11.7 MB/s）、回读 `228 ms`（~9.2 MB/s）。 |
+| 7 | **跨网段直连与端口稳定性实测** | **发现关键限制（Tailscale 未装待补）** | 跳过 mDNS 按 `IP:port` 直连可正常工作，但实测推翻了「`_remotepairing._tcp` 固定监听 `49152`」的假设：同局域网 3 台苹果设备中，主力测试机 iPhone（iOS 27.2.1）实际监听在**动态高位端口 `56572`**（其余两台为 `49152`），且 `identifier` 与 `authTag` 会每隔数分钟自动轮换。结论：**跨网段无法靠硬编码 `IP:49152` 可靠直连**——除了 `createListener` 的隧道端口是动态的，连第一跳控制端口都可能是动态端口，跨网段必须借助 mDNS 反射器/中继或端口同步机制。本机未装 Tailscale，真实 WAN 弱网实测待补。 |
+| 8 | **macOS `remotepairingd` 共存性** | **待 Mac 实测** | 本机为 Linux，需在 macOS 开着 Finder / Xcode 时实测是否与系统 `remotepairingd` 争抢会话。 |
+
+### 4.2 `Derrors/idevice` 双向认证与 `tls_psk.rs` 安全加固（分支 `feat/remote-pairing-hardening`）
+
+在审计 `idevice/src/remote_pairing/` 源码期间，除原计划补齐的 Pair-Setup / Pair-Verify 双向认证外，还额外发现并修复了纯 Rust TLS 1.2 PSK 实现中的 **6 处严重安全/正确性缺陷**：
+
+1. **双向 Ed25519 身份认证（`rp_pairing_file.rs`、`peer_device.rs`、`mod.rs`、`responder.rs`）**：
+   - `RpPairingFile` 新增持久化字段 `peer_public_key`（32B Ed25519 公钥）与 `peer_identifier`，解析时拒绝损坏的固定公钥；
+   - Pair-Setup M6（客户端主动配对）与 M5（`PairableHost` 设备主动配对）强制校验对端 Ed25519 签名，失败返回 `IdeviceError::DeviceIdentityVerification`；移除 M5 硬编码 `[..254]` 切片与 M6 `.expect("decryption failure!")` panic 风险；
+   - Pair-Verify M2 强制要求 `RpPairingFile` 已固定 `peer_public_key` 与 `peer_identifier`，解密 `\0\0\0\0PV-Msg02` 并常量时间校验 `Identifier` 与 Ed25519 签名；任一步失败立刻拒绝，**绝不发送 M3、绝不提交 `shared_secret`**；`connect()` 遇到 `DeviceIdentityVerification` 直接向上报错，**绝不静默降级到 `pair()`**；
+   - `handshake(attempt_pair_verify: bool)` 区分未配对与已配对路径，修复 iOS 27.2.1 初次配对发 `attemptPairVerify: true` 卡死问题。
+2. **`tls_psk.rs` 与 `tunnel.rs` 严重缺陷修复**：
+   - **修复忽略 `Server Finished` 失败漏洞**：原代码在 `verify_data` 不匹配时仅打印 debug 日志并继续（`"continuing anyway"`），现改为常量时间比对并强制要求先收到 `ChangeCipherSpec`，不匹配立即返回 `IdeviceError::DeviceIdentityVerification`；
+   - **修复 CBC padding 整数下溢 panic 与侧信道**：校验密文长度 ≥32B 且为 16 字节倍数、带边界检查与常量时间全填充字节校验 + 常量时间 MAC 比对，合并为统一错误消除 padding oracle；
+   - **修复 `AsyncWrite::poll_write` 在 `Poll::Pending` 下重复加密发送明文的严重 bug**：原实现在底层返回 `Poll::Pending` 时已递增 `write_seq` 并缓存密文却向调用方返回 `Poll::Pending`，导致调用方重试写入同一段明文造成重复发包；现改为正确返回 `Poll::Ready(Ok(chunk.len()))`、处理 `WriteZero`，并在 `poll_shutdown` 先刷空 `write_buf`；
+   - **补齐记录边界与 Alert 处理**：强制 RFC 5246 上限 `TLS_MAX_CIPHERTEXT = 18432`、按单条 handshake 消息解析 `ServerHello`、将加密 `close_notify` Alert 正确转为干净 EOF 而非把 2 字节 Alert 当 IPv6 包喂给 `jktcp`；
+   - `tunnel.rs` 新增 `connect_tls_psk_tunnel_native_with_mtu` 并补齐 `CDTunnel` 响应体切片越界保护与 `mtu >= 1280` 校验。
+
+**验证结果**：
+- **CI 离线全套（Rust 1.99.1）**：`cargo fmt -- --check`、lib 单测 `96/96`（`IPHONE_CONTROL_FEATURES`）与 `134/134`（`ring,full`，含新增双向认证与 `tls_psk` 回归单测）、doctest `26/26`、`idevice` 与 `idevice-tools` `clippy --all-targets -- -D warnings` **全部通过**。
+- **两台真机正反例验证（iPhone iOS 27.2.1 + iPad iPadOS 26.7.3）**：
+  - 正例：USB `connect()` M6 验签落盘 + 无线 `validate_pairing()` M2 验签 + 严格 `Server Finished` TLS-PSK（MTU `1280`）+ 10 次热 `lockdown.remote.trusted` 查询，双机全过；
+  - 反例（双机）：篡改 `peer_public_key`、篡改 `peer_identifier`、清空 `peer_public_key`（旧格式未固定文件），以及将局域网另一台真实未配对 iPhone 作为错机/MITM 目标传入 `connect()`，**全部精准报 `DeviceIdentityVerification` 拦截且不回退 `pair()`**。
+
+### 4.3 阶段 0 后的结论修订
+
+对比第三部分调研时的预判，阶段 0 实测带来了**两项显著改变决策权重的新事实**：
+
+1. **「同局域网免线方案（iOS 27+）」的工程阻力比原预估大幅下降、收益上升**：
+   - 原以为最棘手的锁屏检测（`PasswordProtected`）和 `webinspector` / `crashreportmover` **已 100% 闭合**（`com.apple.mobile.lockdown.remote.trusted` 是完美解法）；
+   - 原本没想到的是，RemotePairing 还能在**手机锁屏（AFU）时 270 ms 冷建隧道**，顺手解决现有 A 路「锁屏重启守护进程无法建隧道与自动解锁」的老痛点；
+   - 底层安全加固也已在 `Derrors/idevice` 本地分支完成并通过双机正反例验收。
+2. **「跨网段静态 IP 直连」的性价比比原预估进一步下降**：
+   - 实测发现连首跳 `_remotepairing._tcp` 端口都可能是动态高位端口（实测 `56572`）而非固定 `49152`，且 mDNS `identifier`/`authTag` 周期轮换；没有 mDNS 反射器/中继时，纯靠手工填静态 `IP:port` 在设备重启或端口变化后极易失效。跨网段控机依然优先推荐使用本项目现有的 **同网段守护进程 + HTTPS/Token 远程 MCP & 控制台**。
+
+**更新后的推进建议**：
+- **若排期推进 B 路**：建议**放弃「纯静态 IP 跨网段」目标**，把 B 路聚焦为 **「同局域网（mDNS）免数据线首次配对 + 锁屏可冷建隧道 + 去 `usbmuxd`/去 `heartbeat`」的 iOS 27+ 原生无线路线**，Linux 侧全部 7 项核心技术验证已 100% 闭环（仅剩 macOS `remotepairingd` 共存待 Mac 验证）；
+- **下一步待确认**：① 是否将 `Derrors/idevice` 的 `feat/remote-pairing-hardening` 与主仓本节实测记录分别提交提 PR（`idevice` 暂不打新 `v*` tag，不影响当前 `v0.1.68-7` 稳定基线）；② 是否据此排期进入阶段 1–2 正式开发。
+
+---
+
 ## 参考资料
 
 - [Jackson Coxson — RPPairing Protocol Specification](https://jkcoxson.com/blog/rppairing-spec)

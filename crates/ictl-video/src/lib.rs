@@ -410,6 +410,7 @@ async fn serve_with<B: EncoderFactory>(
                     waiting = true;
                 } else if let (Some(s), Some(j)) = (&session, &last) {
                     s.push(j.clone());
+                    waiting = false;
                 }
             }
             Ev::Packet(Some(Ok(Packet::Config(avcc)))) => {
@@ -459,6 +460,7 @@ async fn serve_with<B: EncoderFactory>(
                 s.push(j.clone());
                 session = Some(s);
                 produced = false;
+                waiting = false;
             }
             Ev::Acked(bytes) => {
                 let now = clock();
@@ -473,25 +475,28 @@ async fn serve_with<B: EncoderFactory>(
             }
             Ev::Tick => {
                 let now = clock();
-                // If the browser's final ack was lost on a still screen, `flow.behind` clears after its stale
-                // window; flush the held newest frame here so the picture never freezes on the penultimate frame.
-                if !awaiting_encoded
-                    && let (Some(s), Some(j)) = (&session, take_waiting_if_ready(&mut waiting, &flow, now, &last))
-                {
-                    s.push_flush(j);
-                    awaiting_encoded = true;
-                }
                 // the queue was full: once it has drained, a new session gives a keyframe now instead of at the next
                 // scheduled one
-                if need_key && out_tx.capacity() == QUEUE && now.saturating_duration_since(restarted) >= RESTART_EVERY {
-                    let (Some(j), Some(old)) = (&last, &session) else { continue };
+                if need_key
+                    && out_tx.capacity() == QUEUE
+                    && now.saturating_duration_since(restarted) >= RESTART_EVERY
+                    && let (Some(j), Some(old)) = (&last, &session)
+                {
                     let size = old.size();
                     let Some(s) = start(&enc, size, qp) else { return };
                     s.push(j.clone());
                     session = Some(s);
                     produced = false;
                     awaiting_encoded = false;
+                    waiting = false;
                     restarted = now;
+                } else if !awaiting_encoded
+                    && let (Some(s), Some(j)) = (&session, take_waiting_if_ready(&mut waiting, &flow, now, &last))
+                {
+                    // If the browser's final ack was lost on a still screen, `flow.behind` clears after its stale
+                    // window; flush the held newest frame here so the picture never freezes on the penultimate frame.
+                    s.push_flush(j);
+                    awaiting_encoded = true;
                 }
             }
         }
@@ -1543,8 +1548,12 @@ mod tests {
         assert!(acks.report(&stream_id, total));
         assert_eq!(wait_for_pushes(&pushed0, &notify0, 4).await, vec![(1, false), (2, false), (3, true), (4, true)]);
 
-        // 7. While Frame 4 is still awaiting encoded output (`awaiting_encoded == true`), a rotation starts a fresh
-        //    session and resets `awaiting_encoded` so Frame 5 is pushed immediately instead of wedging.
+        // 7. While Frame 4 is still awaiting encoded output (`awaiting_encoded == true`), Frame 41 arrives and sets
+        //    `waiting = true`; a subsequent rotation starts a fresh session, resets `awaiting_encoded`, pushes Frame 5
+        //    directly, and MUST also clear `waiting = false` so later ticks do not re-push Frame 5 via `push_flush`.
+        phone.write_all(&mjpeg::part(&fake_jpeg(64, 128, 41))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(*pushed0.lock().unwrap(), vec![(1, false), (2, false), (3, true), (4, true)]);
         phone.write_all(&mjpeg::part(&fake_jpeg(128, 64, 5))).await.unwrap();
         let (tx1, size1, pushed1, notify1) = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -1563,6 +1572,12 @@ mod tests {
         .expect("rotated session started");
         assert_eq!(size1, (128, 64));
         assert_eq!(wait_for_pushes(&pushed1, &notify1, 1).await, vec![(5, false)]);
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        assert_eq!(
+            *pushed1.lock().unwrap(),
+            vec![(5, false)],
+            "direct push on Ev::Frame must clear stale waiting so Ev::Tick does not re-push Frame 5"
+        );
         tx1.send(Ok(Packet::Config(vec![1, 0x64, 0, 0x28, 0xFF]))).unwrap();
         tx1.send(Ok(Packet::Frame { key: true, data: vec![5] })).unwrap();
         let (kind, _, _) = tokio::time::timeout(Duration::from_secs(2), read_video_msg(&mut browser))
@@ -1590,8 +1605,9 @@ mod tests {
             "Ev::Tick catch-up must hold newer frames until encoded output arrives"
         );
 
-        // 9. Encoder termination while `awaiting_encoded == true` resets the flag on restart so subsequent frames
-        //    are pushed immediately instead of staying stuck in `waiting`.
+        // 9. Encoder termination while `awaiting_encoded == true` and `waiting == true` resets both flags on restart:
+        //    Frame 7 is pushed once as `(7, false)` (not re-pushed by later ticks via `push_flush`), and Frame 8 is
+        //    pushed immediately instead of staying stuck in `waiting`.
         tx1.send(Err("encoder hiccup".into())).unwrap();
         let (pushed2, notify2) = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -1609,6 +1625,12 @@ mod tests {
         .await
         .expect("restarted session started");
         assert_eq!(wait_for_pushes(&pushed2, &notify2, 1).await, vec![(7, false)]);
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        assert_eq!(
+            *pushed2.lock().unwrap(),
+            vec![(7, false)],
+            "encoder restart on Ev::Packet(end) must clear stale waiting so Ev::Tick does not re-push Frame 7"
+        );
         phone.write_all(&mjpeg::part(&fake_jpeg(128, 64, 8))).await.unwrap();
         assert_eq!(wait_for_pushes(&pushed2, &notify2, 2).await, vec![(7, false), (8, false)]);
     }
@@ -1679,16 +1701,20 @@ mod tests {
 
         // 4. Advance past `allowance` (but still < `RESTART_EVERY`), hold Frame 2 in `waiting`, then ACK all drained
         //    bytes so `Ev::Acked` pushes Frame 2 via `push_flush` and sets `awaiting_encoded = true` (do not emit
-        //    Frame 2's packet on `tx0`).
+        //    Frame 2's packet on `tx0`). Then feed Frame 20 so `waiting = true` too when Step 5 restarts the encoder.
         *clock.lock().unwrap() += Duration::from_millis(500);
         phone.write_all(&mjpeg::part(&fake_jpeg(64, 128, 2))).await.unwrap();
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(*pushed0.lock().unwrap(), vec![(1, false)]);
         assert!(acks.report(&stream_id, total));
         assert_eq!(wait_for_pushes(&pushed0, &notify0, 2).await, vec![(1, false), (2, true)]);
+        phone.write_all(&mjpeg::part(&fake_jpeg(64, 128, 20))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(*pushed0.lock().unwrap(), vec![(1, false), (2, true)]);
 
-        // 5. Advance past `RESTART_EVERY`: `Ev::Tick` restarts the encoder for a keyframe, pushes `last` (Frame 2),
-        //    and MUST clear `awaiting_encoded = false` so Frame 3 is pushed right away before session 1 emits packets.
+        // 5. Advance past `RESTART_EVERY`: `Ev::Tick` restarts the encoder for a keyframe, pushes `last` (Frame 20),
+        //    and MUST clear both `awaiting_encoded` and `waiting` so later ticks do not re-push Frame 20 and Frame 3
+        //    is pushed right away before session 1 emits packets.
         *clock.lock().unwrap() += RESTART_EVERY;
         let (pushed1, notify1) = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -1705,13 +1731,116 @@ mod tests {
         })
         .await
         .expect("Ev::Tick restarted session for keyframe");
-        assert_eq!(wait_for_pushes(&pushed1, &notify1, 1).await, vec![(2, false)]);
+        assert_eq!(wait_for_pushes(&pushed1, &notify1, 1).await, vec![(20, false)]);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            *pushed1.lock().unwrap(),
+            vec![(20, false)],
+            "full-queue restart must clear stale waiting so Ev::Tick does not re-push Frame 20"
+        );
 
         phone.write_all(&mjpeg::part(&fake_jpeg(64, 128, 3))).await.unwrap();
         assert_eq!(
             wait_for_pushes(&pushed1, &notify1, 2).await,
-            vec![(2, false), (3, false)],
+            vec![(20, false), (3, false)],
             "full-queue restart must clear awaiting_encoded so subsequent frames are not held back"
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_tick_full_queue_restart_skips_redundant_flush_on_old_session() {
+        let clock = Arc::new(std::sync::Mutex::new(Instant::now()));
+        let tick_clock = clock.clone();
+        let (mut phone, src) = tokio::io::duplex(64 * 1024);
+        let (client, mut browser) = tokio::io::duplex(8);
+        let hub = hub::MjpegHub::default();
+        let sub = hub.subscribe("A", || async { Ok(src) }).await.unwrap();
+        let acks = Arc::new(Acks::default());
+        let enc = GatedEncoders::default();
+        let _server = AbortOnDrop(tokio::spawn(serve_with(
+            enc.clone(),
+            28,
+            acks.clone(),
+            sub,
+            client,
+            Duration::from_millis(5),
+            move || *tick_clock.lock().unwrap(),
+        )));
+
+        // 1. Deliver initial config + keyframe and ACK them so `Flow` starts pacing (`allowance = 350 ms`).
+        phone.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        phone.write_all(&mjpeg::part(&fake_jpeg(64, 128, 1))).await.unwrap();
+        let (tx0, pushed0, notify0) = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = enc.started_notify.notified();
+                if let Some(s) = enc.sessions.lock().unwrap().first() {
+                    return (s.tx.clone(), s.pushed.clone(), s.push_notify.clone());
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("first session started");
+        assert_eq!(wait_for_pushes(&pushed0, &notify0, 1).await, vec![(1, false)]);
+        tx0.send(Ok(Packet::Config(vec![1, 0x64, 0, 0x28, 0xFF]))).unwrap();
+        tx0.send(Ok(Packet::Frame { key: true, data: vec![1] })).unwrap();
+        let (kind, cfg_body, n0) = read_video_msg(&mut browser).await;
+        assert_eq!(kind, 0);
+        let stream_id =
+            serde_json::from_slice::<serde_json::Value>(&cfg_body).unwrap()["stream"].as_str().unwrap().to_owned();
+        let (kind, body, n1) = read_video_msg(&mut browser).await;
+        assert_eq!((kind, body.as_slice()), (1, &[1][..]));
+        *clock.lock().unwrap() += Duration::from_millis(50);
+        assert!(acks.report(&stream_id, (n0 + n1) as u64));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // 2. Overflow `out_tx` (`need_key = true`) and drain `browser` without ACKing the drained deltas, so
+        //    `flow.behind` is true while `awaiting_encoded` stays false.
+        for i in 0..(QUEUE + 4) {
+            tx0.send(Ok(Packet::Frame { key: false, data: vec![i as u8; 64] })).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        while let Ok((kind, _, _)) = tokio::time::timeout(Duration::from_millis(40), read_video_msg(&mut browser)).await
+        {
+            assert_eq!(kind, 2);
+        }
+        assert_eq!(enc.sessions.lock().unwrap().len(), 1);
+
+        // 3. Hold Frame 2 in `waiting` while behind (`< RESTART_EVERY`).
+        *clock.lock().unwrap() += Duration::from_millis(500);
+        phone.write_all(&mjpeg::part(&fake_jpeg(64, 128, 2))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(*pushed0.lock().unwrap(), vec![(1, false)]);
+
+        // 4. Advance past both `REPORTS_STALE` and `RESTART_EVERY` together: `Ev::Tick` must restart directly into
+        //    session 1 with `(2, false)` without first sending a redundant `push_flush` to the dying session 0.
+        *clock.lock().unwrap() += REPORTS_STALE.max(RESTART_EVERY) + Duration::from_millis(100);
+        let (pushed1, notify1) = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = enc.started_notify.notified();
+                {
+                    let sessions = enc.sessions.lock().unwrap();
+                    if sessions.len() >= 2 {
+                        let s = &sessions[1];
+                        return (s.pushed.clone(), s.push_notify.clone());
+                    }
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("Ev::Tick restarted session for keyframe");
+        assert_eq!(wait_for_pushes(&pushed1, &notify1, 1).await, vec![(2, false)]);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            *pushed0.lock().unwrap(),
+            vec![(1, false)],
+            "dying session must not receive a redundant push_flush on the tick that replaces it"
+        );
+        assert_eq!(
+            *pushed1.lock().unwrap(),
+            vec![(2, false)],
+            "restarted session must not re-push Frame 2 on subsequent ticks"
         );
     }
 }

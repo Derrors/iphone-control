@@ -10,8 +10,8 @@
 
 | 依赖 | 用途 | 许可证 | 使用方式 | 义务 |
 |---|---|---|---|---|
-| idevice（fork Derrors/idevice `v0.1.68-6`） | 设备通讯 | MIT | git 依赖（`[patch.crates-io]`，我们维护的 fork）；`ictl-device/src/media.rs` 与 HID 键码表改写自它的 tools，日志改用其 `os_trace_relay` 与 `stream_flags::LIVE`（MIT） | 保留版权声明 |
-| jktcp（fork Derrors/jktcp `v0.1.8-2`） | 用户态 TCP（idevice 间接依赖） | MIT | git 依赖（`[patch.crates-io]`，我们维护的 fork） | 同上 |
+| idevice（fork Derrors/idevice `v0.1.68-8`） | 设备通讯 | MIT | git 依赖（`[patch.crates-io]`，我们维护的 fork）；`ictl-device/src/media.rs` 与 HID 键码表改写自它的 tools，日志改用其 `os_trace_relay` 与 `stream_flags::LIVE`（MIT） | 保留版权声明 |
+| jktcp（fork Derrors/jktcp `v0.1.8-3`） | 用户态 TCP（idevice 间接依赖） | MIT | git 依赖（`[patch.crates-io]`，我们维护的 fork） | 同上 |
 | plume_core（Impactor） | Apple ID、开发者 API、描述文件、证书 | **MPL-2.0**（目录内 LICENSE） | vendor 到 `vendor/plume_core`，源码改动见 `THIRD_PARTY.md`（`certificate.rs` 适配 rcgen 0.14 与 `rsa 0.10.0` 及 `0600` 原子写私钥；`anisette_data.rs` 取头时不再把值转小写，#171），另改了 Cargo.toml（展开 workspace 继承、reqwest 用 `rustls-no-provider`、omnisette 只开远程 anisette） | 以 MPL-2.0 随仓库提供源码；文件头保留 |
 | plume_store（Impactor） | 账号会话存储 | MIT（Impactor 根 LICENSE） | vendor 到 `vendor/plume_store`，`src/store.rs` 改为同步原子写入（`0600`、`fsync`、改名）以支持多实例共享账号目录 | 保留版权声明（`vendor/plume_store/LICENSE-MIT-Impactor`） |
 | omnisette（Impactor 3rdparty） | anisette 数据 | **MPL-2.0**（目录内 LICENSE；早期文档误写为 MIT，读源码后更正） | vendor 到 `vendor/omnisette`，`src/lib.rs` 加了 v3 服务地址的 getter/setter，`src/remote_anisette_v3.rs` 增加 15s 连接 / 30s 请求超时并消除服务端异常与断连时的 `panic!`/`.unwrap()` 和 WebSocket 死循环（#224），新增 `src/state_file.rs` 为多实例提供带锁原子读写与来源校验（改动处均有 `// iphone-control:` 注释，保持 MPL-2.0）；Cargo.toml 把本地 anisette 改成可选 feature `local-anisette`，本项目不启用，所以不编译没有许可证声明的 `android-loader`/`sysv64` 和 AGPL-3.0 的 `remove-async-await` | 同 plume_core |

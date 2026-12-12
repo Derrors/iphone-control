@@ -130,7 +130,7 @@
   <rect x="160" y="504" width="606" height="86" rx="14" fill="#ffffff" stroke="#0891b2" stroke-width="1.5"/>
   <text x="174" y="530" style="font-size:14px;font-weight:700;fill:#0e7490">ictl-device（设备通信与传输层，不依赖 protocol）</text>
   <text x="174" y="553" style="font-size:11.5px;fill:#59636e">usbmuxd / Bonjour Wi-Fi · Lockdown 120s 复用与三类错误处理 · 固定公钥 TLS</text>
-  <text x="174" y="571" style="font-size:11.5px;fill:#59636e">idevice v0.1.68-7 + jktcp v0.1.8-3 · Tunnel::is_closed() · VideoPipeline</text>
+  <text x="174" y="571" style="font-size:11.5px;fill:#59636e">idevice v0.1.68-8 + jktcp v0.1.8-3 · Tunnel::is_closed() · VideoPipeline</text>
 
   <rect x="778" y="504" width="402" height="86" rx="14" fill="#fff8e6" stroke="#d4a72c" stroke-width="1.5"/>
   <text x="792" y="530" style="font-size:14px;font-weight:700;fill:#9a6700">vendor/（独立于 workspace）</text>

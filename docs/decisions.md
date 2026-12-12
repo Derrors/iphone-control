@@ -307,3 +307,13 @@
      观察你的 OAuth 登录、自定义 `model` 或第三方服务商配置是否仍能正常返回。
 - **重新评估**：若 Claude Code 未来提供「只读认证与模型设置、跳过 `CLAUDE.md`/`rules` 且保留 `--mcp-config`」的专用非交互隔离模式，或用户确认需要放弃 `~/.claude/settings.json` 继承以换取彻底屏蔽全局 `CLAUDE.md` 时，再评估进一步收紧。
 
+## D28：不把隧道外 lockdown 服务统一迁入隧道；B 路接入时改用「服务双来源」（2026-12-12）
+
+- **背景**：RemotePairing（B 路）调研和真机验证（[remote-pairing-research](dev/remote-pairing-research.md) 第五部分）证明，A 路（`CoreDeviceProxy`）建出的隧道和 B 路暴露完全相同的 RSD 服务；隧道外直接走 lockdown 的 11 项服务都能在隧道内跑通；Wi-Fi 隧道内约 50 ms 的延迟也已由 `Derrors/idevice` `v0.1.68-9` 的 `TCP_QUICKACK` 修复（macOS 本来就没有这个问题）。于是曾考虑把这 11 项服务统一搬进隧道，以降低将来 A/B 双栈的维护成本。
+- **决定**（用户 2026-12-12 定）：**暂不实施**。A 路保持现有分工：隧道外热 lockdown 加 11 项服务，隧道内承载 CoreDevice 能力。将来 B 路启动时，只在 `ictl-device` 的服务入口加一层「服务来源」选择（A 路用热 lockdown，B 路用隧道内的 `*.shim.remote` 和 `lockdown.remote.trusted`），A 路不搬迁。
+- **理由**：
+  - idevice 的服务客户端同时实现了 `IdeviceService` 和 `RsdService`，两种方式连上后是同一个客户端类型，A/B 两路的上层代码本来就能共用，搬迁省不下多少维护成本；
+  - 单独实施几乎没有收益：热路径反而稍慢（0.5–7 ms 变成 1–12 ms），锁屏下两条路表现一样，iPad 安装速度相当；
+  - 有实际负面影响：开发者模式检查、日志流、崩溃报告这些诊断功能会失去独立于隧道的通道；大流量操作会和交互挤在同一条连接上，隧道一旦出 bug 影响全部功能；`kept.rs` 的错误分类要重写，回归面很大；而且 `kept.rs` 本身一行也删不掉。
+- **代价**：A 路继续维护隧道外的 `StartService` 路径和 `kept.rs` 的三类错误处理；Web Inspector 继续多一次服务 TLS 握手。
+- **重新评估**：苹果收紧或取消网络 lockdown 的 `StartService`；B 路成为主力路线、A 路只剩 USB 兜底；或者 Web Inspector 的连接耗时成为实际痛点（只单独评估这一项）。

@@ -17,7 +17,7 @@
    - **锁屏检测缺口**：脱离 lockdown 后，原生与 WDA 依赖的 `PasswordProtected` 锁屏查询没有现成的直接替代（需先做真机探针确认 RSD / MobileGestalt / AX 替代方案）；
    - **跨网段网络前提**：`createListener` 会动态分配高位 TCP 端口，因此跨网段要求三层端口全通（如 Tailscale/WireGuard），**不支持只转发单个固定端口的公网 NAT**。
 6. **是否值得现在引入（详见第三部分）**：**建议先做低成本的「阶段 0 真机探针 + 安全验证」，但暂不立刻全面接入生产主线**。现有 A 路 + 远程 HTTPS MCP 已覆盖绝大多数用户场景，立刻维护双传输栈的长期测试与安全成本高于短期增量收益；一旦触发特定信号（如苹果收紧网络 lockdown、免线成为高频刚需，或探针证实锁屏检测存在干净解法），再以**「仅面向 iOS 27+ 原生后端」**的收窄范围切入，性价比最高。
-7. **实测后修订（见第四部分 4.3 与第五部分 5.6–5.7）**：后续真机探针与加固已补齐第 5 条中的两项门槛——① `Derrors/idevice#13`（tag `v0.1.68-8`，已合入主仓 `Cargo.lock`）完成了双向 Ed25519 验签与原生 TLS-PSK 加固；② 隧道内 `com.apple.mobile.lockdown.remote.trusted` 在 A 路与 B 路上均可直接读取 `PasswordProtected` 等键，锁屏检测缺口已闭合；③ 确认 A/B 路隧道暴露完全一致的 RSD 服务集，且 Wi-Fi 隧道 ~50 ms 底噪已定位为 iOS 外层 Nagle × Linux 40 ms 延迟 ACK 死锁（Linux 修复已于 `Derrors/idevice#14` / `v0.1.68-9` / `#381` 落地，压低至 ~10.1–11.7 ms；macOS 已于 5.7 节第 5 小节真机复测，确认默认 `delayed_ack=3` 不存在该死锁，无需额外修补）；跨网段端口动态化仍限制纯静态 IP 直连。当前优先可落地的降本方向是按 5.6 节先做「常规服务统一走隧道」，B 路保留为后续 iOS 27+ 可选免线无线路线。
+7. **实测后修订（见第四部分 4.3 与第五部分 5.6–5.8）**：后续真机探针与加固已补齐第 5 条中的两项门槛——① `Derrors/idevice#13`（tag `v0.1.68-8`，已合入主仓 `Cargo.lock`）完成了双向 Ed25519 验签与原生 TLS-PSK 加固；② 隧道内 `com.apple.mobile.lockdown.remote.trusted` 在 A 路与 B 路上均可直接读取 `PasswordProtected` 等键，锁屏检测缺口已闭合；③ 确认 A/B 路隧道暴露完全一致的 RSD 服务集，且 Wi-Fi 隧道 ~50 ms 底噪已定位为 iOS 外层 Nagle × Linux 40 ms 延迟 ACK 死锁（Linux 修复已于 `Derrors/idevice#14` / `v0.1.68-9` / `#381` 落地，压低至 ~10.1–11.7 ms；macOS 已于 5.7 节第 5 小节真机复测，确认默认 `delayed_ack=3` 不存在该死锁，无需额外修补）；跨网段端口动态化仍限制纯静态 IP 直连。5.8 节评估后，「把隧道外 lockdown 服务统一迁入隧道」**暂不实施**（单独做收益很小，还会让诊断通道失去独立性），详见 [D28](../decisions.md)；B 路保留为后续 iOS 27+ 可选免线无线路线，真正接入时按 5.8 节用「服务双来源」方式复用上层代码。
 
 ---
 
@@ -461,7 +461,7 @@ RemotePairing 协议本身不绑定链路层，但**建隧道分两步连接两�
 
 **更新后的推进建议**：
 - **若排期推进 B 路**：建议**放弃「纯静态 IP 跨网段」目标**，把 B 路聚焦为 **「同局域网（mDNS）免数据线首次配对 + 去 `usbmuxd`/去 `heartbeat`」的 iOS 27+ 原生无线路线**，Linux 侧核心协议与安全验证已闭环（仅剩 macOS `remotepairingd` 共存待 Mac 验证，且 BFU 态行为待真机重启确认）；
-- **当前状态**：`Derrors/idevice#13` 已合并并发布 `v0.1.68-8`，主仓已通过 `#377` / `#378` 同步文档与 `Cargo.lock`；在排期 B 路之前，先通过第五部分验证「A 路统一走隧道」以降低双栈维护面。
+- **当前状态**：`Derrors/idevice#13` 已合并并发布 `v0.1.68-8`，主仓已通过 `#377` / `#378` 同步文档与 `Cargo.lock`；在排期 B 路之前，先通过第五部分验证「A 路统一走隧道」以降低双栈维护面（验证已完成，是否实施的结论见 5.8：暂不实施）。
 
 ---
 
@@ -567,6 +567,8 @@ RemotePairing 协议本身不绑定链路层，但**建隧道分两步连接两�
 ### 5.6 最终分层结论：哪些直接搬进隧道，哪些必须留在隧道外 lockdown
 
 基于上述 4 组真机全量数据，**「统一走隧道」方案在协议与稳定性上完全成立**；各服务的清晰归属如下：
+
+> **（5.8 修订）**：本节只回答「技术上能不能搬」。至于「值不值得搬」，5.8 节的结论是**暂不实施**；表中「可显著削减 A/B 双栈维护面」的判断偏高，原因见 5.8 节第 1 条。
 
 | 归属分类 | 服务 / 能力 | 决策与原因 |
 |---|---|---|
@@ -679,6 +681,41 @@ RemotePairing 协议本身不绑定链路层，但**建隧道分两步连接两�
 
 1. **不存在延迟 ACK 死锁，无需改动 `TrackedSocket`**：macOS 默认 `net.inet.tcp.delayed_ack = 3`（XNU 自适应流式检测）仅在持续收到连续满载大包流时启用延迟 ACK，对交互式小包（`33B`/`89B`）默认**立即回 ACK**——与 Linux 进入 ping-pong 模式后扣留 40 ms ACK 恰好相反。双机总耗时（~15 ms / ~25 ms）严格对应两跳 Wi-Fi 下的 **2 × RTT / 3 × RTT**，关键 `leg2` 区间 P50 仅为 **`6.3–7.1 ms`（1.0 × Wi-Fi RTT，0 ms 延迟 ACK 停顿）**，且开启 `TCP_SENDMOREACKS` 与默认无差异。
 2. **偶发 ~90–110 ms `max` 尖峰与 TCP 延迟 ACK 无关**：无 TCP 参与的纯 ICMP `ping` / `ping6` 同样每 ~500 ms 出现一次 `83–93 ms` 脉冲抖动（macOS Wi-Fi / `awdl0` 离信道扫描）；在逐包打点中，这 ~95 ms 停顿均匀随机落在 `W→R1`、`R1→R2`、`W2→R3` 任意一跳，而非固定卡在 `R1→R2`。
+
+### 5.8 「统一走隧道」是否实施：评估与结论（2026-12-12）
+
+> 结论：**暂不实施**。单独做收益很小，还有几处实打实的负面影响。B 路真正接入时，用「服务双来源」的方式复用上层代码，A 路不搬迁。决策记录见 [D28](../decisions.md)。
+
+#### 1. 原先高估了能省下的维护成本
+
+5.6 节和 TL;DR 原本把「统一走隧道」当作降低 A/B 双栈维护成本的主要手段，理由是：服务都搬进隧道后，A、B 两路的上层代码只有一套。核对 `Derrors/idevice`（`v0.1.68-9`）源码后发现，这个前提不成立：
+
+- 本文涉及的服务客户端（`InstallationProxyClient`、`AfcClient`、`MisagentClient`、`AmfiClient`、`OsTraceRelayClient`、`CrashReportCopyMobileClient`、`SpringBoardServicesClient`、`ImageMounter`、`LockdownClient`）**同时实现了 `IdeviceService`（经 lockdown `StartService` 连接）和 `RsdService`（经隧道 RSD 连接）**。两种方式连上后得到的是同一个客户端类型，之后的调用代码完全一样。
+- 所以将来接 B 路时，每项服务多出来的只有「怎么连上」这一步。在 `ictl-device` 里加一层很薄的服务来源选择（A 路用热 lockdown，B 路用隧道 RSD）就够了，**不需要把 A 路的流量搬进隧道**。
+- B 路真正的维护成本在配对、发现、建隧道、错误映射和生命周期管理（见 2.5 节），统一走隧道一项也省不掉。
+
+#### 2. 单独实施的收益
+
+| 可能的收益 | 实测情况 |
+|---|---|
+| 热路径更快 | 不会。`passcode_locked` 和 `interface_rotation` 走热 lockdown / 热 SpringBoard 会话，现在 0.5–7 ms；搬进隧道是 1–12 ms（5.2 节、5.7 节），反而稍慢 |
+| 锁屏时也能用 | 没区别。5.3 节三路复测证明，AFU 锁屏下隧道外和隧道内都不受影响；BFU 下两条路都要先解锁 |
+| 传文件更快 | iPhone Wi-Fi 下隧道内 AFC 约 20 MiB/s，隧道外约 13 MiB/s；但实际需要安装 WDA 的 iPad，两边速度基本一样（约 10 MiB/s） |
+| 少一次服务 TLS 握手 | 只有 Web Inspector 明显受益：`webinspectord` 的 TLS 握手慢，`kept.rs` 为此专门把归还热 lockdown 会话放到服务 TLS 之前 |
+
+#### 3. 实施后的负面影响
+
+1. **诊断失去独立通道**。下面这些调用正是在「隧道没建起来或者出故障」时才用的：开发者模式检查（`ictl-daemon/src/supervise.rs` 非就绪时排查原因、`wifi.rs` 开启 Wi-Fi 前检查、setup 首次配置流程）、WDA 启动失败时的日志流（`supervise/wda.rs`）、崩溃报告（`devtools.rs`）。搬进隧道后，隧道一出问题，这些诊断手段就一起失效。2026-12-07 CoreDeviceProxy 8192 字节停滞把整条隧道双向卡死，当时能排查，靠的就是隧道外独立的日志通道。
+2. **故障影响面变大**。现在每项服务单独开一条连接；搬进隧道后，安装 IPA、拉崩溃报告这类大流量操作，会和读界面、HID、视频流挤在同一条外层 TCP 上。jktcp 或 CoreDeviceProxy 一旦出 bug，受影响的就从「读界面和触控」扩大到全部功能。
+3. **回归风险大**。`kept.rs` 现在把 `StartService` 的错误分成三类（`KeepAndFail` / `DropAndFail` / `DropAndRetry`），搬进隧道后要换成隧道断开、丢弃重建的另一套语义；iPad 的 WDA 路径也会被牵动，350 多条回归用例都要重跑。
+4. **`kept.rs` 一行也省不掉**。锁屏和设备信息的兜底查询、`set_wifi_connections`、`heartbeat`、`CoreDeviceProxy` 建隧道本身都还得走 lockdown（5.6 节最后一行），搬迁之后只会多出一套隧道内服务的管理代码。
+
+#### 4. 结论与后续
+
+- **现在不实施**。A 路保持现有分工：隧道外热 lockdown 加 11 项服务，隧道内承载读界面、HID、截图、视频、App 启动等 CoreDevice 能力。
+- **B 路启动时**，作为 B 路阶段 1 的一部分，给 `ictl-device` 的服务入口加「服务来源」抽象：A 路继续用热 lockdown，B 路改用隧道内对应的 `*.shim.remote` 和 `lockdown.remote.trusted`。A 路不搬迁，诊断通道保持独立。
+- **可选的单项评估**：如果 Web Inspector 的连接耗时或 `kept.rs` 里那段绕行逻辑成了实际痛点，先在 Wi-Fi 下对比隧道外和隧道内的冷连接耗时，差距明显再单独迁这一项。
+- **重新评估的时机**：苹果收紧或取消网络 lockdown 的 `StartService`；或者 B 路成为主力路线、A 路只剩 USB 兜底。
 
 ---
 

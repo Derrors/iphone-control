@@ -10,7 +10,7 @@
 
 | 依赖 | 用途 | 许可证 | 使用方式 | 义务 |
 |---|---|---|---|---|
-| idevice（fork Derrors/idevice `v0.1.68-8`） | 设备通讯 | MIT | git 依赖（`[patch.crates-io]`，我们维护的 fork）；`ictl-device/src/media.rs` 与 HID 键码表改写自它的 tools，日志改用其 `os_trace_relay` 与 `stream_flags::LIVE`（MIT） | 保留版权声明 |
+| idevice（fork Derrors/idevice `v0.1.68-9`） | 设备通讯 | MIT | git 依赖（`[patch.crates-io]`，我们维护的 fork）；`ictl-device/src/media.rs` 与 HID 键码表改写自它的 tools，日志改用其 `os_trace_relay` 与 `stream_flags::LIVE`（MIT） | 保留版权声明 |
 | jktcp（fork Derrors/jktcp `v0.1.8-3`） | 用户态 TCP（idevice 间接依赖） | MIT | git 依赖（`[patch.crates-io]`，我们维护的 fork） | 同上 |
 | plume_core（Impactor） | Apple ID、开发者 API、描述文件、证书 | **MPL-2.0**（目录内 LICENSE） | vendor 到 `vendor/plume_core`，源码改动见 `THIRD_PARTY.md`（`certificate.rs` 适配 rcgen 0.14 与 `rsa 0.10.0` 及 `0600` 原子写私钥；`anisette_data.rs` 取头时不再把值转小写，#171），另改了 Cargo.toml（展开 workspace 继承、reqwest 用 `rustls-no-provider`、omnisette 只开远程 anisette） | 以 MPL-2.0 随仓库提供源码；文件头保留 |
 | plume_store（Impactor） | 账号会话存储 | MIT（Impactor 根 LICENSE） | vendor 到 `vendor/plume_store`，`src/store.rs` 改为同步原子写入（`0600`、`fsync`、改名）以支持多实例共享账号目录 | 保留版权声明（`vendor/plume_store/LICENSE-MIT-Impactor`） |

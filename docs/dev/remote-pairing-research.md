@@ -1,0 +1,422 @@
+# RemotePairing（`remotepairingdeviced`）技术调研与接入评估
+
+> **调研日期**：2026-12-12  
+> **调研范围**：Apple RemotePairing / `remotepairingdeviced` 协议栈原理、版本演进、开源生态现状，将其接入 `iphone-control` 作为**免数据线首次配对**与**跨网段 / VPN 控机**方案（B 路）的架构设计细节，以及引入收益与是否值得投入的决策分析。  
+> **关联文档**：[Wi-Fi 控制设计](wifi.md)、[iOS 27 原生控制](ios27-native.md)、[架构](../architecture.md)、[关键决策](../decisions.md)（D1、D3、D11、D19、D20、D25、D26）。
+
+---
+
+## 核心结论（TL;DR）
+
+1. **RemotePairing 是 Apple CoreDevice（iOS 17+）体系的新一代配对与隧道认证协议**，设备端由系统守护进程 `remotepairingdeviced` 提供，macOS 主机端对应 `remotepairingd` 与私有框架 `RemotePairing.framework`。它用现代密码学（SRP-6a + X25519 + Ed25519 + ChaCha20-Poly1305）完成认证，并通过 **TLS 1.2 PSK + CDTunnel** 建立加密三层（IPv6）开发者隧道，承载全部 RSD / RemoteXPC 服务。
+2. **iOS 27 带来了质变：设备主动发起的免线无线配对**。主机广播 `_remotepairing-pairable-host._tcp`，用户在 iPhone「设置 → 隐私与安全性 → 开发者模式 → Remote Device Pairing」输入 6 位码即可完成首次配对，不再需要插 USB 线、`usbmuxd` 或 `EnableWifiConnections`。
+3. **底层协议代码已现成**：本项目维护的 fork `Derrors/idevice` 已经完整包含 `remote_pairing` 模块（客户端 `RemotePairingClient`、iOS 27 无线被配对端 `PairableHost`、纯 Rust `tls_psk`、`CdTunnel` 及 19 个 `*.shim.remote` 服务）。
+4. **对 `iphone-control` 的定位建议**：**不替代**已经历 5A/5B 全量回归的现有 USB / Wi-Fi A 路（lockdown + `CoreDeviceProxy`），而是作为可选 **B 路传输**接入，精准补齐两个空白场景：**iOS 27+ 真·免线首次配对**与**经 Tailscale / WireGuard / 三层内网路由跨网段控机**。
+5. **落地前有 3 个必须先跨过的硬门槛**：
+   - **安全加固缺口**：实查 `idevice` 源码发现，`RpPairingFile` 当前未保存手机长期 Ed25519 公钥，`validate_pairing` 在 Pair-Verify M2 也未校验手机签名，存在局域网/跨网段 MITM 风险，接入前必须在 `Derrors/idevice` 补齐双向认证；
+   - **锁屏检测缺口**：脱离 lockdown 后，原生与 WDA 依赖的 `PasswordProtected` 锁屏查询没有现成的直接替代（需先做真机探针确认 RSD / MobileGestalt / AX 替代方案）；
+   - **跨网段网络前提**：`createListener` 会动态分配高位 TCP 端口，因此跨网段要求三层端口全通（如 Tailscale/WireGuard），**不支持只转发单个固定端口的公网 NAT**。
+6. **是否值得现在引入（详见第三部分）**：**建议先做低成本的「阶段 0 真机探针 + 安全验证」，但暂不立刻全面接入生产主线**。现有 A 路 + 远程 HTTPS MCP 已覆盖绝大多数用户场景，立刻维护双传输栈的长期测试与安全成本高于短期增量收益；一旦触发特定信号（如苹果收紧网络 lockdown、免线成为高频刚需，或探针证实锁屏检测存在干净解法），再以**「仅面向 iOS 27+ 原生后端」**的收窄范围切入，性价比最高。
+
+---
+
+## 第一部分：RemotePairing 与 `remotepairingdeviced` 技术原理
+
+### 1.1 定位与进程架构
+
+在 iOS 17 之前，电脑与 iPhone 之间完全依赖传统 `lockdownd`（TCP 62078）+ `usbmuxd` 体系：配对基于 X.509 证书，开发者服务通过 `StartService` 逐个拉起。
+
+从 iOS 17 起，苹果将调试、安装、截图、HID、无障碍、媒体流等核心开发者能力迁移至 **CoreDevice + RemoteXPC（HTTP/2）+ RSD（Remote Service Discovery）**，并强制要求受信任服务必须运行在一条**加密的 L3 IPv6 开发者隧道（CDTunnel）**之内。
+
+在这一体系里，RemotePairing 负责「找到设备 → 验证身份 → 协商隧道」：
+
+| 侧 | 核心进程 / 组件 | 职责 |
+|---|---|---|
+| **iOS / iPadOS / tvOS 设备端** | `remotepairingdeviced` | 监听局域网 `_remotepairing._tcp` 端口；通过 USB lockdown 服务 `com.apple.dt.remotepairingdeviced.lockdown` 与 RSD 服务 `com.apple.internal.dt.coredevice.untrusted.tunnelservice` 暴露控制信道；执行 SRP/X25519/Ed25519 认证；动态拉起 TLS-PSK 隧道监听端口 |
+| **macOS 主机端** | `remotepairingd`、`remoted`、`/Library/Apple/System/Library/PrivateFrameworks/RemotePairing.framework` | 发现、配对并维护 CoreDevice 信任隧道，为 Xcode、`devicectl`、Device Hub 提供统一设备连接 |
+
+### 1.2 四层协议栈详解
+
+结合 `Derrors/idevice` 的现行实现（`idevice/src/remote_pairing/`）与社区逆向规范，RemotePairing 的完整交互如下：
+
+```text
+主机（Host / Controller）                                   iPhone（remotepairingdeviced）
+  │                                                                   │
+  │  [1. 发现层]                                                      │
+  │  ◀──── mDNS _remotepairing._tcp (TXT: identifier, authTag) ────── │  (已配对设备广播)
+  │  ──── mDNS _remotepairing-pairable-host._tcp (iOS 27 免线配对) ──▶ │  (角色反转，手机主动连)
+  │                                                                   │
+  │  [2. 控制信道建立: TCP + "RPPairing" + u16_len + JSON 信封]       │
+  │  ──── handshake (attemptPairVerify=true, wireProtocolVersion) ──▶ │
+  │  ◀──── handshake response (peerDeviceInfo, deviceOptions) ─────── │
+  │                                                                   │
+  │  [3A. 首次配对 Pair-Setup M1–M6 (若未配对)]                       │
+  │  ◀──▶ SRP-6a (G_3072, SHA-512, user="Pair-Setup", PIN/000000) ──▶ │
+  │  ◀──▶ ChaCha20-Poly1305 (PS-Msg05/06) 交换 Ed25519 公钥/签名/OPACK │
+  │                                                                   │
+  │  [3B. 复连验证 Pair-Verify M1–M4 (已配对)]                        │
+  │  ──── M1: 临时 X25519 公钥 ─────────────────────────────────────▶ │
+  │  ◀──── M2: 设备 X25519 公钥 + EncryptedData(设备 Ed25519 签名) ── │  ※ 必须校验！
+  │  ──── M3: EncryptedData(主机 identifier + Ed25519 签名) ────────▶ │
+  │  ◀──── M4: 验证通过; 派生控制信道密钥 Client/ServerEncrypt-main ─ │
+  │                                                                   │
+  │  [4. 协商并建立加密隧道 (streamEncrypted RPC → TLS-PSK → CDTunnel)]│
+  │  ──── createListener(key=shared_secret, transport="tcp") ───────▶ │
+  │  ◀──── { port: <动态高位端口> } ───────────────────────────────── │
+  │                                                                   │
+  │  ════ 新建 TCP 连 <device_ip>:<port> ════════════════════════════ │
+  │  ◀──▶ TLS 1.2 PSK (PSK=shared_secret, AES256-CBC-SHA384) ───────▶ │
+  │  ──── "CDTunnel" + len + {"type":"clientHandshakeRequest","mtu"} ▶│
+  │  ◀──── clientAddress(IPv6), serverAddress(IPv6), mtu, rsdPort ─── │
+  │  ════ 裸 IPv6 包收发 (jktcp 用户态 TCP 栈) → RSD 握手 ═══════════ │
+```
+
+#### ① 发现层（mDNS / Bonjour）
+- **`_remotepairing._tcp`**：设备监听并广播（常见默认端口如 `49152`）。TXT 记录携带 `identifier`（UUID）与 6 字节 Base64 编码的 `authTag`。主机利用配对时保存的 16 字节 `altIRK` 计算 `authTag = reverse(SipHash-2-4(key = altIRK, msg = service_identifier)_LE[0..6])`（取 8 字节小端输出的前 6 字节反序），以此在不暴露固定设备标识的情况下认出已配对设备（区别于传统 lockdown `_apple-mobdev2._tcp` 使用的 `HMAC-SHA256(HKDF-SHA512(HostID), identifier)` 前 8 字节）。
+- **`_remotepairing-manual-pairing._tcp`**：tvOS 等手动配对专用入口，仅支持配对操作，不支持 `createListener` 开隧道；配完后需重连 `_remotepairing._tcp`。
+- **`_remotepairing-pairable-host._tcp`**（**iOS 27 新增**）：角色反转模式。电脑作为 responder（`PairableHost`）监听随机 TCP 端口并发布 mDNS 记录（含 `name`、`identifier`、`authTag`、`model`、`flags=1`、`ver=26`、`minVer=17`）；用户在手机「设置 → 隐私与安全性 → 开发者模式 → Remote Device Pairing」点击该主机，手机主动连向电脑并驱动 SRP-6a 配对，输入电脑端生成的 6 位随机数 PIN 即可建立双向信任。
+
+#### ② 控制信道帧封装
+同一套状态机可承载在两种底层传输上：
+- **TCP 直连（Wi-Fi `_remotepairing._tcp` / USB lockdown `com.apple.dt.remotepairingdeviced.lockdown`）**：`b"RPPairing"`（9 字节魔数）+ `u16` 大端长度 + JSON `ControlChannelMessageEnvelope`，包含 `originatedBy`（`"host"` 或 responder 侧 `"device"`）、单调递增 `sequenceNumber`，以及 `message.plain._0` 或 `message.streamEncrypted._0`（Base64 密文）。
+- **USB `remoted` / `CoreDeviceProxy` 的 `com.apple.internal.dt.coredevice.untrusted.tunnelservice`**：跑在 HTTP/2 RemoteXPC 上，外层封装 `mangledTypeName: "RemotePairing.ControlChannelMessageEnvelope"`，字节负载直接走 XPC Data 而不做 Base64。
+
+#### ③ 配对与认证密码学（HAP TLV8 风格）
+- **首次配对（Pair-Setup，M1–M6，`setupManualPairing`）**：
+  - M1–M4 执行 **SRP-6a**（RFC 5054 3072-bit 素数群 `G_3072` + SHA-512，用户名固定 `"Pair-Setup"`，口令为 6 位 PIN；经 USB 信任通道或弹窗点「信任」时用 `"000000"`），双方互验 Proof 后得到会话密钥 `K`。
+  - M5–M6 用 `HKDF-SHA512(K, salt="Pair-Setup-Encrypt-Salt", info="Pair-Setup-Encrypt-Info")` 派生 32 字节密钥，以 **ChaCha20-Poly1305**（12 字节 nonce `\0\0\0\0PS-Msg05` / `\0\0\0\0PS-Msg06`，空 AAD）加密交换双方的 `Identifier`、长期 **Ed25519 公钥（LTPK）**、Ed25519 签名，以及 **OPACK** 编码的 `Info` 字典（含 `altIRK`、`accountID`、`remotepairing_udid`、`model`、`name` 等）。
+- **复连认证（Pair-Verify，M1–M4，`verifyManualPairing`）**：
+  - M1–M2 交换临时 **X25519** 公钥完成 ECDH，得到 32 字节 `shared_secret`。
+  - 用 `HKDF-SHA512(shared_secret, salt="Pair-Verify-Encrypt-Salt", info="Pair-Verify-Encrypt-Info")` 派生密钥，以 ChaCha20-Poly1305 分别在 M2（nonce `\0\0\0\0PV-Msg02`）和 M3（nonce `\0\0\0\0PV-Msg03`）加密发送双方 `Identifier` 与长期 Ed25519 签名（签名输入为 `own_x25519_pub || own_identifier || peer_x25519_pub`）。
+  - M4 确认后，用 `HKDF-SHA512(shared_secret)` 分别以 info `ClientEncrypt-main` / `ServerEncrypt-main` 派生控制信道双向 ChaCha20-Poly1305 密钥，后续加密消息使用 8 字节小端递增序号 + 4 字节零作为 nonce。
+
+#### ④ 加密隧道建立（TLS 1.2 PSK + CDTunnel）
+1. 主机通过已加密的控制信道发起 `createListener` RPC，传入 `key = Base64(shared_secret)` 与 `transportProtocolType = "tcp"`。
+2. 设备临时绑定一个高位 TCP 端口并返回端口号。
+3. 主机连接该端口，进行无证书的 **TLS 1.2 PSK** 握手（RFC 4279，PSK 直接取 `shared_secret`，iOS 优先选用 `TLS_PSK_WITH_AES_256_CBC_SHA384` `0x00AF`，回退 `TLS_PSK_WITH_AES_128_CBC_SHA` `0x008C`）。
+4. 在 TLS-PSK 流上发送 `b"CDTunnel"` + `u16` 大端长度 + JSON `{"type": "clientHandshakeRequest", "mtu": <N>}`，设备回包给出虚拟点对点 IPv6 地址（`clientParameters.address`、`serverAddress`）、协商后 `mtu` 以及 `serverRSDPort`。
+5. 此后 TLS 应用数据直接承载裸 IPv6 分组，接入用户态 TCP 栈 `jktcp`（免 root、不建系统 TUN 网卡），连接 `[serverAddress]:serverRSDPort` 完成 RSD 握手，即可透明访问所有 CoreDevice 与 `*.shim.remote` 服务。
+
+### 1.3 版本演进（iOS 17.0 → 17.4 → 27）
+
+| 版本节点 | 协议与连接机制变化 |
+|---|---|
+| **iOS 17.0 – 17.3** | 引入 CoreDevice + RemotePairing。USB 需经虚拟以太网接口发现 `_remoted._tcp` 并走 `untrusted.tunnelservice`（初期支持 QUIC / TLS-PSK）；无线配对主要面向 tvOS、visionOS、Corellium |
+| **iOS 17.4 – 26.x** | 引入 lockdown 服务 **`com.apple.internal.devicecompute.CoreDeviceProxy`**，直接经传统 lockdown TLS 建立 `CDTunnel`，无需虚拟网卡，成为第三方工具主流路径（也是本项目当前 USB + Wi-Fi A 路基础） |
+| **iOS 27.0+** | 配合 Xcode Device Hub 引入**设备主动发起无线配对**（`_remotepairing-pairable-host._tcp`，手机端「Remote Device Pairing / Paired Macs」输入 6 位码），首次配对不再强依赖 USB 线 |
+
+### 1.4 两种无线方案对比（A 路 vs B 路）
+
+| 维度 | A 路：网络 lockdown + `CoreDeviceProxy`（本项目当前方案） | B 路：RemotePairing（`remotepairingdeviced`） |
+|---|---|---|
+| **首次配对** | 必须插 USB 线配对并写入 `EnableWifiConnections=true` | **iOS 27+ 完全免线**（手机端输 6 位 PIN）；iOS 17–26 可经 USB `com.apple.dt.remotepairingdeviced.lockdown` 免弹窗导出配对文件 |
+| **局域网发现** | `_apple-mobdev2._tcp`（62078） | `_remotepairing._tcp`（配对时主机广播 `_remotepairing-pairable-host._tcp`） |
+| **信任凭据** | 传统 lockdown X.509 证书（`/var/lib/lockdown` 或 macOS `/var/db/lockdown`） | 独立 `RpPairingFile`（Ed25519 密钥对 + 对端公钥 + `altIRK`） |
+| **隧道加密** | 固定公钥校验的 lockdown TLS | Pair-Verify 协商密钥 → **TLS 1.2 PSK** |
+| **保活机制** | 必须单连接持有 `com.apple.mobile.heartbeat`（Marco/Polo），断连 ~10 s 全服务回收 | 不依赖 lockdown `heartbeat`；依赖控制信道与隧道自身活性 |
+| **老 lockdown 服务** | 直接走网络 lockdown（已有 120 s 热会话复用） | 无外层 lockdown，必须走隧道内 RSD `*.shim.remote` |
+| **跨网段 / VPN** | 强依赖局域网组播与 lockdown 网络策略 | 纯 TCP 协议，只要三层路由全端口可达即可跨网段（需跳过 mDNS 指定目标地址） |
+
+### 1.5 开源生态现状
+
+- **`idevice`（Rust，含本项目 fork `Derrors/idevice`）**：已实现 `RemotePairingClient`、`PairableHost`（iOS 27 免线配对）、纯 Rust `tls_psk`（无 OpenSSL 依赖）、`CdTunnel`、`RemotePairingLockdownService`、OPACK 编解码、`authTag` 校验以及 19 个 `*.shim.remote` 服务，并自带 `pair_host`、`pair_rsd_ios`、`rppairing`、`remotepairing_lockdown` 等示例工具。
+- **`pymobiledevice3`（Python）**：最早系统性逆向并实现 RemotePairing、`tunneld` 与无 root `--userspace` 隧道的工具集。
+- **`go-ios`（Go）**：在 `ios/tunnel` 包中实现了 `setupManualPairing` 与 TUN 隧道。
+- **`remote-device`（npm）**：基于 iOS 27 Device Hub 无线配对（Remote Device Pairing + 6 位码）打造的零依赖 CLI，面向 Coding Agent 实现免 Xcode、免数据线驱动真机。
+
+---
+
+## 第二部分：把 RemotePairing 接入 `iphone-control` 的设计评估（免线 / 跨网段方案）
+
+### 2.1 目标定位与边界（做什么 / 不做什么）
+
+**定位**：将 RemotePairing 定位为 `iphone-control` 的 **B 路传输选项**，与现有 USB + Wi-Fi A 路（lockdown + `CoreDeviceProxy`）并存而非取代。
+
+| 场景 | 是否纳入目标 | 说明 |
+|---|---|---|
+| **iOS 27+ 真·免线首次配对** | **做** | 主机广播 `_remotepairing-pairable-host._tcp`，用户在手机设置里输 6 位码完成配对；无需插 USB 线、不依赖 `usbmuxd` 和 `EnableWifiConnections` |
+| **跨网段 / VPN（Tailscale / WireGuard / 跨 VLAN）直连控机** | **做** | 允许为已配对设备登记显式目标地址（IP / MagicDNS + 端口），跳过 mDNS 组播直接走 TCP 连接与隧道 |
+| **iOS 17–26 经 USB 生成 RP 配对文件后跨网段使用** | **可选支持** | 通过 `com.apple.dt.remotepairingdeviced.lockdown` 静默导出 `RpPairingFile`，让旧系统也能受益于跨网段 B 路（需真机确认 iPadOS 26 行为） |
+| **替代现有 USB 或已配对的同局域网 Wi-Fi A 路** | **不做** | 现有 A 路已经过 5A/5B 全量回归，且可直接访问 lockdown 全功能；同一设备同时具备 USB / A 路 / B 路时，默认优先级 `USB > Wi-Fi A 路 > RemotePairing B 路`（允许单设备配置优先 B 路） |
+| **免线打开「开发者模式」开关** | **做不到（系统限制）** | iOS 安全模型决定首次开启开发者模式仍需用户在手机端操作（旧版需 USB `reveal_developer_mode` 显示开关）；iOS 27 无线配对入口本身也在「开发者模式」菜单下 |
+| **仅映射单个固定端口的公网 NAT 穿透** | **不支持** | `createListener` 每次返回的隧道端口为设备动态分配的高位端口，单端口端口转发必然在建隧道阶段失败 |
+
+### 2.2 安全设计与 `Derrors/idevice` 必须补齐的加固项（硬前提）
+
+延续 [D3](../decisions.md#d3wda-不在本机监听端口) 与 [wifi.md 第 4.1 节](wifi.md)「网络上绝不裸信未验证对端」的原则——跨网段场景下流量会经过更多网络节点，认证要求不能低于现有 Wi-Fi A 路。
+
+#### 加固项 1：补齐 Pair-Verify 双向认证（阻断局域网/跨网段 MITM）
+
+**现状缺口（实查 `Derrors/idevice` 源码确认）**：
+- `idevice/src/remote_pairing/rp_pairing_file.rs` 的 `RpPairingFile` 仅保存了主机的 `e_private_key` / `e_public_key`、`identifier` 和 `alt_irk`，**没有保存手机的长期 Ed25519 公钥（`peer_public_key`）与 `peer_identifier`**；
+- `peer_device.rs` 的 `parse_peer_device_from_tlv` 在 Pair-Setup 阶段只提取了 TLV `Info`（`0x11`），**忽略了手机返回的 `Identifier`（`0x01`）、`PublicKey`（`0x03`）和 `Signature`（`0x0a`）**；
+- `mod.rs` 的 `RemotePairingClient::validate_pairing` 收到 M2 后，直接取出 `PublicKey`（临时 X25519 公钥）算出 `shared_secret` 并签发 M3，**完全没有解密和验证 M2 的 `EncryptedData`（`0x05`）里的手机长期 Ed25519 签名**。
+
+这意味着若直接使用上游实现，同网段或路由路径上的主动攻击者可以在 M2 注入伪造 X25519 公钥、冒充手机套取后续隧道流量（含自动解锁密码与输入文本）。
+
+**加固方案（在 `Derrors/idevice` fork 内完成，遵循 D25）**：
+1. **扩展 `RpPairingFile`**：新增必填字段 `peer_public_key: VerifyingKey`（32 字节 Ed25519 公钥）与 `peer_identifier: String`（可选同步存 `peer_udid` / `peer_name` / `peer_model`）；旧格式无 `peer_public_key` 的文件在无线连接时一律拒绝并要求重新配对。`Debug` 实现继续对私钥和 `alt_irk` 脱敏。
+2. **Pair-Setup 验签与落盘**：
+   - 客户端主动配对（M6 解密后）与 `PairableHost` 设备主动配对（M5 解密后），提取对端 TLV 的 `Identifier`、`PublicKey`、`Signature`；
+   - 按 HAP 规范派生 `AccessoryX` / `ControllerX`（`HKDF-SHA512(session_key, "Pair-Setup-{Accessory|Controller}-Sign-Salt/Info")`），用 `PublicKey` 验证 `Signature(X || Identifier || PublicKey)`；验签通过后才将 `peer_public_key` 与 `peer_identifier` 写入 `RpPairingFile`。
+3. **Pair-Verify M2 强制验签**：
+   - 收到 M2 后，先用 `Pair-Verify-Encrypt` 密钥和 nonce `\0\0\0\0PV-Msg02` 解密 `EncryptedData`；
+   - 校验 `Identifier == pairing_file.peer_identifier`，并用固定 `pairing_file.peer_public_key` 校验 `Signature(device_x25519_pub || peer_identifier || client_x25519_pub)`；
+   - 任一步失败立刻终止握手（**绝不发送 M3，绝不将其 `shared_secret` 用作 TLS-PSK**），向上映射为 `DeviceError::IdentityVerification`，触发守护进程现有的 `wifi_blocked` 熔断逻辑并推送告警，不自动重配。
+
+#### 加固项 2：审计并加固纯 Rust `tls_psk.rs` 与 `CdTunnel`
+- 核查 `idevice/src/remote_pairing/tls_psk.rs` 的 TLS 1.2 CBC 记录解密：MAC 比较需使用常量时间（`subtle`），避免 padding/MAC 时序侧信道；补齐单次读写上限与边界校验，防止恶意畸形 record 导致大内存分配或死等；
+- 实测 TLS-PSK 隧道在高吞吐下（如 4K 截图 / 挂载大块 DDI 镜像）是否存在类似 `CoreDeviceProxy` 8192 字节读取停滞的问题；无线/跨网段场景沿用现有实测结论，**强制限制 CDTunnel 请求 MTU 为 `1280`**；
+- `CdTunnel` 握手后沿用 `ictl-device` 现有检查：校验 `serverAddress` 必须为合法单播 IPv6（非未指定、非组播、非回环、非 IPv4-mapped），防止恶意服务端下发回环地址诱使 `jktcp` / 守护进程误连。
+
+#### 加固项 3：凭据与主机身份持久化
+延续 `ictl-daemon/src/config.rs` 的安全约定（秘密只落文件、不进环境变量、目录 `0700` / 文件 `0600`、跨实例共享放在 `root` 数据目录）：
+- `<root>/remote-pairing/host.json`：持久化本机作为 `PairableHost` 的长期身份（固定 `identifier`、`alt_irk`、`name`、`model`），保证重启后已配对手机仍能通过 mDNS `authTag` 认出这台电脑；
+- `<root>/remote-pairing/peers/<UDID>.plist`：每台设备的 `RpPairingFile`（含固定 `peer_public_key`、`peer_identifier`、`alt_irk`）；
+- **多实例防冲突（D11、D19）**：同一台手机在跨实例间沿用 `<root>/devices/<UDID>.lease` 设备租约；非持有租约的实例不向该手机发起 `createListener` 建隧道，避免互踢。
+
+---
+
+### 2.3 隧道外服务的完整迁移审计（核心工程量）
+
+当前 `iphone-control` 在隧道之外直接通过 lockdown 完成的服务一共有 11 项（见 `crates/ictl-device/src/lib.rs` 与 `kept.rs`）。切换到纯 RemotePairing B 路后**没有外层 lockdown 通道**，每一项能力的去向必须明确：
+
+| 序号 | 当前能力（`ictl-device` 方法） | 当前走法 | B 路（纯 RemotePairing）映射方案 | 现状与缺口等级 |
+|---|---|---|---|---|
+| 1 | 屏幕元素树 / 点击按键 / 截图 / 剪贴板 / HEVC 视频流 / 启动结束 App / iOS 27 DDI（`cryptexd`） / WDA 经隧道通信 | 隧道内 RSD / CoreDevice | **完全不变**，只要 `Device::open_tunnel()` 返回同一 `Tunnel`，全部零改动复用 | **无缺口** |
+| 2 | 屏幕方向 `interface_rotation` | lockdown `springboardservices` | 走 `com.apple.springboardservices.shim.remote`（`idevice` 已有）或 iOS 27 `com.apple.coredevice.devicecontrol` | **低**（`idevice` 已有 shim，需封装在 `Tunnel` 上并保活复用） |
+| 3 | App 列表 / 安装 / 卸载（`list_apps` / `install` / `uninstall`） | lockdown `installation_proxy` + `afc` | 走 `com.apple.mobile.installation_proxy.shim.remote` + `com.apple.afc.shim.remote`（`idevice` 已有） | **低**（注意 `install_package` 需增加支持 `RsdProvider` 的变体） |
+| 4 | 描述文件查询 `installed_profiles` | lockdown `misagent` | 走 `com.apple.misagent.shim.remote`（`idevice` 已有） | **低** |
+| 5 | 开发者模式状态查询 `developer_mode_enabled` | lockdown `amfi` | 走 `com.apple.amfi.lockdown.shim.remote`（`idevice` 已有） | **低**（显示开关 `reveal_developer_mode` 本就限定 USB） |
+| 6 | 实时统一日志 `log_stream` | lockdown `os_trace_relay` | 走 `com.apple.os_trace_relay.shim.remote`（`idevice` 已有） | **低** |
+| 7 | 崩溃报告拉取 `crash_reports` / `crash_report` | lockdown `crashreportmover` + `crashreportcopymobile` | 拉取走 `com.apple.crashreportcopymobile.shim.remote`（`idevice` 已有）；`crashreportmover` 在 RSD 下是否有 shim **待真机验证**（无则跳过 flush，原实现注释即标注 `only a hint`） | **中低** |
+| 8 | iOS 17–18 旧版 DDI 查询/挂载（`legacy_ddi_mounted` / `mount_legacy_ddi`） | lockdown `mobile_image_mounter` + `UniqueChipID` | 走 `com.apple.mobile.mobile_image_mounter.shim.remote`（`idevice` 已有），ECID 从 `RsdHandshake.properties["UniqueChipID"]` 读取（**待真机验证**） | **中**（iOS 27+ 不受影响） |
+| 9 | Web Inspector `web_inspector` | lockdown `com.apple.webinspector` | iOS RSD 存在 `com.apple.webinspector.shim.remote`；`ictl-webinspector` 已抽离 `WebInspector::open_stream(stream)`，只需经 RSD check-in 连该 shim | **中**（需补 RSD 连接器并真机验证是否裸流免二次 TLS） |
+| 10 | 设备基础信息 `Device::info`（名称、型号、版本） | lockdown `GetValue` | 建隧道前用 `RpPairingFile` 缓存的 `name`/`model`/`udid`；隧道握手后从 `RsdHandshake.properties` 读取 `ProductType`、`OSVersion`/`ProductVersion`、`DeviceName` 刷新（**需真机核对字段名**） | **中** |
+| 11 | **锁屏状态查询 `passcode_locked`（`PasswordProtected`）** | lockdown `GetValue("PasswordProtected")` | **最大技术不确定点**：原生自动解锁、`lock_screen` 确认及 WDA 锁屏判定（#373）均依赖此值。纯 B 路下需真机验证 3 条候选路线的可行性（详见下文 2.4 节） | **高（必须先做真机探针）** |
+
+> **关键发现**：`ictl-device` 中真正会卡住「纯 B 路与现有功能 100% 对等」的并不是协议栈本身，而是 **第 11 项（锁屏检测）** 与 **第 9 项（`webinspector.shim.remote` 实测）**。
+
+---
+
+### 2.4 关键难点剖析与应对方案
+
+#### 难点 A：无 lockdown 时的锁屏状态检测（`passcode_locked`）
+在当前设计中，每次自动解锁、操作前判锁、以及 `lock_screen` 确认是否真的锁上，都依赖 `Device::passcode_locked()`（响应 <30 ms，且不打扰屏幕状态）。在纯 B 路下有 3 条候选替代方案，需要通过**真机探针**定夺：
+
+1. **候选 1：查 `RsdHandshake.properties` / RemotePairing `handshake.peerDeviceInfo.deviceKVSData` / `diagnostics_relay.shim.remote`**
+   - 核查设备在锁屏 vs 解锁状态下，以上三者是否暴露实时锁屏标志（注意区分 MobileGestalt 的 `PasswordProtected`——在 iOS 上它常代表「是否设置了锁屏密码」而非「当前是否处于锁定态」，切忌直接套用）。
+2. **候选 2：通过隧道内 `remoteAXService` 判锁屏**
+   - 现有 `ax` 已经证明 `remoteAXService` 在锁屏时可工作（见 [wda-dependency-research.md](wda-dependency-research.md) 第 5 节）。缺点是：冷读比 lockdown 慢（~0.2–0.9 s），且若当前开着 HID 媒体流，iOS 会对 AX 隐藏锁屏界面（见 `crates/ictl-daemon/src/tools/native/unlock.rs:49-53`），需要先关 HID 再读。
+3. **候选 3：分层回退（务实方案）**
+   - 如果真机证实纯 RemotePairing 在**锁屏状态下根本无法新建隧道**（例如 `createListener` 返回被拒），那么「已建好的长隧道保持不断 + 靠已有服务/AX 探活判锁屏」就是天然路径；如果锁屏态可以建隧道但没有轻量锁屏标志，则在纯 B 路下把 `passcode_locked` 退化为隧道内轻量探测（或显式标注自动解锁/锁屏检测的延迟代价）。
+
+#### 难点 B：控制信道与隧道的生命周期耦合
+在 `RemotePairing` 协议里，主机先开一条控制信道 TCP（`RemotePairingClient`），调用 `createListener` 后再开第二条 TCP 走 TLS-PSK + `CDTunnel`。需要真机验证：
+- 控制信道关闭后，`remotepairingdeviced` 是否会立刻拆除对应的隧道？
+- 若会拆除，则 `Tunnel` 必须**共同持有**该 `RemotePairingClient` 控制连接（并开启 TCP keepalive）；一旦控制信道或 `jktcp` 任意一方退出，`Tunnel::is_closed()` 立即返回 `true`，触发守护进程 `ensure_tunnel` 丢弃重建。
+- 反之，若控制信道可在隧道生命周期内持续保活，还能复用这条控制信道做轻量心跳检测，替代 lockdown 的 `heartbeat`。
+
+#### 难点 C：跨网段组网拓扑与动态端口约束
+
+RemotePairing 协议本身不绑定链路层，但**建隧道分两步连接两个不同端口**，直接决定了哪些跨网段拓扑能跑通：
+
+| 跨网段拓扑 | 首包端口（如 49152） | `createListener` 动态高位端口 | 可行性 | 备注 |
+|---|---|---|---|---|
+| **Tailscale / WireGuard（手机直装客户端，或手机同局域网部署 Subnet Router）** | 可达 | **全部可达** | **推荐（完全可行）** | 三层 IP 直通，无需端口映射；需注意 iPhone 息屏后 VPN 休眠重连 |
+| **企业/家庭跨 VLAN 三层路由（无 NAT 限制）** | 可达 | **全部可达** | **完全可行** | 防火墙需放通主机到手机网段的高位 TCP 端口 |
+| **公网路由器单端口映射（只映 49152）** | 可达 | **不可达（被 NAT 挡住）** | **不可行** | `doctor` 必须明确识别「控制信道通、动态端口不通」并给出提示 |
+| **同网段部署 `iphone-control` + 远程 HTTPS/Token MCP & 控制台** | — | — | **现已可用** | 见下方 ROI 对比 |
+
+---
+
+### 2.5 分层架构落点（贴合现有 crate 边界）
+
+整体改动严格限制在 `ictl-types`、`ictl-device`、`ictl-daemon` 与 CLI 入口，**不破坏 `ictl-ui`、`ictl-tasks`、`ictl-imaging`、`ictl-wda`、`ictl-webinspector` 的上层契约**。
+
+#### 1. `ictl-types`（纯值类型）
+- `Link` 枚举评估：
+  - 方案 1：扩展 `Link` 增加 `Remote`（序列化 `"remote"`，展示 `"Remote"` / `"远程"`），让 `status`、控制台和事件日志清晰区分「局域网 Wi-Fi A 路」与「RemotePairing / 跨网段 B 路」；
+  - 方案 2（更保守）：`Link` 保持 `Usb | Wifi`，另增可选字段 `transport` 仅用于 `status` / `doctor` 诊断。
+  - **推荐方案 1**（符合 D26 不背负过度历史兼容包袱的风格，同时便于多路优先级与跨网段提示文案分流）。
+
+#### 2. `ictl-device`（设备传输与发现抽象）
+- **Endpoint 扩展**（`crates/ictl-device/src/endpoint.rs`）：
+  ```rust
+  pub enum EndpointTransport {
+      Usb,
+      WifiLockdown(SocketAddr),
+      RemotePairing {
+          addr: SocketAddr,
+          /// true = 用户显式登记的跨网段/直连地址；false = 局域网 mDNS 发现
+          direct: bool,
+      },
+  }
+  ```
+- **Device 内部传输抽象**（`crates/ictl-device/src/lib.rs`）：
+  将当前写死 `Arc<Transport>`（仅支持 `UsbmuxdProvider` + `Kept`）重构为内部 `enum DeviceTransport`：
+  - `Lockdown(Arc<LockdownTransport>)`：完整保留现有 USB + Wi-Fi A 路及 5B 热会话复用逻辑，**零行为改动**；
+  - `RemotePairing(Arc<RpTransport>)`：持有目标 `SocketAddr`、`RpPairingFile`、设备信息缓存与可选保活控制句柄；`open_tunnel()` 走 `RemotePairingClient::validate_pairing`（含 M2 验签）→ `create_tcp_listener()` → `connect_tls_psk_tunnel_native()` → 强制 MTU `1280` → `jktcp::Adapter` → `RsdHandshake`，最终返回**与 A 路完全一致的 `Tunnel` 结构体**。
+- **把 RSD shim 服务挂到 `Tunnel`（或 `Device` 自动路由）**：
+  - 当 `Device` 为 `Lockdown` 时，继续沿用热 lockdown 会话（零回归）；
+  - 当 `Device` 为 `RemotePairing` 时，将 `interface_rotation`、`list_apps`、`install`、`uninstall`、`installed_profiles`、`developer_mode_enabled`、`crash_reports`、`log_stream`、`web_inspector` 自动路由至当前 `Tunnel` 内的 `*.shim.remote`；其中 `SpringBoardServicesClient` 同样可复用短生命周期缓存，减少每次触摸前的往返。
+- **新增模块**：
+  - `crates/ictl-device/src/rp_pair.rs`：封装 iOS 27 `PairableHost` 无线配对（mDNS 广播 `_remotepairing-pairable-host._tcp` + 回调输出 6 位 PIN + 落盘加固版 `RpPairingFile`）及可选的 USB 静默导出（`RemotePairingLockdownService`）。
+  - `crates/ictl-device/src/rp_discovery.rs`：
+    - **局域网模式**：复用 `mdns_sd::ServiceDaemon` 浏览 `_remotepairing._tcp.local.`，按 `PeerDevice::validate_auth_tag(alt_irk, identifier, auth_tag)` 匹配已授权设备；
+    - **跨网段直连模式**：按配置的静态地址（支持 IP、域名 / Tailscale MagicDNS）执行周期性探活（Happy Eyeballs 拨号，指数退避 `2s → 30s`，超时上限受控）；为避免未授权连接，**只对 `RpPairingFile` 存在且已启用的 UDID 发起探活**。
+
+#### 3. `ictl-daemon` 与 CLI / 控制台
+- **持久化状态**（`<root>/remote-pairing/` 与 `state.json`）：
+  - 主机身份：`<root>/remote-pairing/host.json`（权限 `0600`）；
+  - 配对文件：`<root>/remote-pairing/peers/<UDID>.plist`（权限 `0600`）；
+  - 设备登记表（写入 `state.json` 或 `<root>/remote-pairing/targets.json`）：
+    ```json
+    {
+      "udid": "00008130-00AA00AA00AA00AA",
+      "enabled": true,
+      "discovery": "lan",
+      "direct_address": "100.64.0.12:49152",
+      "prefer_over_wifi_lockdown": false
+    }
+    ```
+- **线路切换与优先级**（`supervise.rs` / `devices.rs`）：
+  - 合并端点时遵循 `USB > Wi-Fi A 路（lockdown） > RemotePairing（局域网） > RemotePairing（跨网段直连）`（允许通过 `prefer_over_wifi_lockdown` 覆盖 A/B 顺序，方便调试和纯免线用户）；
+  - 拔插线切换复用现有 `ICTL_WIFI_HANDOFF_SECS`（默认 30 s）防抖，不误切其他手机（D11）。
+- **CLI 命令面草案**：
+  - `iphone-control remote pair [--name <显示名>]`：开启 iOS 27 免线配对监听，终端打印 6 位 PIN 与操作指引，配对完成后自动启用该设备 B 路；
+  - `iphone-control remote pair --usb`（可选）：经 USB 静默生成 RP 配对文件；
+  - `iphone-control remote set-address <UDID> <HOST[:PORT]>` / `clear-address <UDID>`：配置或清除跨网段直连地址（默认端口 `49152`）；
+  - `iphone-control remote off <UDID>` / `unpair <UDID>` / `list`：停用、删除配对凭据、查看状态；
+  - `iphone-control doctor`：针对 B 路输出结构化诊断——区分「mDNS 未见广播」「直连控制端口不可达（查 VPN/防火墙）」「控制信道已认证但 `createListener` 动态端口超时（典型单端口转发问题）」「Pair-Verify 手机身份校验失败」。
+- **跨网段弱网适配**：
+  - 当链路为 `RemotePairing(direct = true)` 时，隧道 MTU 锁定 `1280`，控制台视频流默认起手采用 `LOW_BANDWIDTH_BITRATE`（已有码率参数化支持），各 RPC 超时按 Wi-Fi 档位或适度放宽。
+
+---
+
+### 2.6 正式开发前的真机验证清单（Spike Gate）
+
+在改动主仓架构前，应先用 `Derrors/idevice` 的工具加少量探针在真机（iPhone iOS 27.2.1 + iPad iPadOS 26.7.3）跑完以下 **8 项前置验证**，任何一项结论改变都直接影响设计：
+
+| # | 验证项 | 关注的问题 | 预期产出 |
+|---|---|---|---|
+| 1 | **iOS 27 `pair_host` 免线首次配对** | 在未插 USB 线、未做 lockdown 配对的前提下，手机「设置 → 开发者模式 → Remote Device Pairing」能否发现 Linux 主机广播的 `_remotepairing-pairable-host._tcp` 并凭 6 位码配对成功 | 确认 Linux `mdns-sd` 广播兼容性、TXT 字段要求与配对体验 |
+| 2 | **Pair-Setup M5/M6 & Pair-Verify M2 实包抓包** | 实测手机在 Pair-Setup 返回的 Ed25519 `PublicKey` / `Signature` 格式，以及 Pair-Verify M2 `EncryptedData`（`\0\0\0\0PV-Msg02`）的精确签名原文 | 拿到字节级实测样本，支撑 `Derrors/idevice` 双向验签单测与真机验证 |
+| 3 | **控制信道与隧道生命周期关系** | 建好 TLS-PSK + `CDTunnel` 后，主动关闭 `RemotePairingClient` 控制 TCP 连接，观察隧道和其上的 `remoteAXService` / HID 是否立即断开 | 决定 `Tunnel` 是否必须持有控制信道以及保活方案 |
+| 4 | **锁屏态下的行为与锁屏检测替代** | ① 手机锁屏（AFU）时，经 RemotePairing 能否完成 Pair-Verify + `createListener` 建隧道？② `RsdHandshake.properties`、`deviceKVSData`、`diagnostics_relay.shim.remote`（MobileGestalt）、`remoteAXService` 在锁屏/解锁下分别返回什么？ | **拍板 `passcode_locked` 替代方案**（最高优先级） |
+| 5 | **全套 `*.shim.remote` 实测** | 经 RemotePairing 隧道逐一调用 `springboardservices`、`installation_proxy`、`afc`、`misagent`、`amfi`、`os_trace_relay`、`crashreportcopymobile`、**`com.apple.webinspector.shim.remote`**，以及查 `crashreportmover` 是否存在 shim | 核实是否所有非 lockdown 缺口都可闭合，确认 `webinspector` 经 RSD 是否免二次 TLS |
+| 6 | **TLS-PSK 吞吐与大块写入稳定性** | 在 MTU `1280` 下连续跑高分辨率截图、`run.py` 回归与大文件（WDA / DDI）上传，观察是否出现类似 `CoreDeviceProxy` 8192 字节停滞或 `tls_psk.rs` 异常断连 | 确认纯 Rust `tls_psk.rs` 的生产可用性 |
+| 7 | **跨网段（Tailscale）端到端实测** | 手机走 Tailscale 或独立子网，主机跳过 mDNS 按固定 IP:49152 直连，完成建隧道、AX 读树、HID 点击、HEVC 画面流，并测手机息屏 10 分钟后恢复 | 验证跨网段真实延迟、息屏行为与动态端口连通性 |
+| 8 | **macOS 共存性验证** | macOS 开着 Finder / Xcode 时，本进程发起 RemotePairing 连接是否与系统 `remotepairingd` 抢连接或互相踢下线 | 补入 [macos-verification.md](macos-verification.md) |
+
+---
+
+### 2.7 分阶段实施路线图
+
+| 阶段 | 内容 | 交付与准出标准 |
+|---|---|---|
+| **阶段 0：安全加固与真机探针** | 在 `Derrors/idevice` 实现 `RpPairingFile` 持久化 `peer_public_key` + Pair-Setup 验签 + Pair-Verify M2 验签 + `tls_psk.rs` 常量时间 MAC 审计；完成第 2.6 节 8 项真机验证 | 双向认证单测 + 真机正反例通过；锁屏检测方案定稿 |
+| **阶段 1：B 路设备层与 RSD shim 补齐** | `ictl-device` 拆分 `DeviceTransport`（`Lockdown` / `RemotePairing`），打通隧道内 `*.shim.remote`（含 `ictl-webinspector` RSD 接入） | 同一份 `scenarios.py` 经 B 路隧道在 iPhone（iOS 27）全量通过 |
+| **阶段 2：iOS 27 免线首次配对与局域网发现** | 落地 `remote pair`（`PairableHost`）、`_remotepairing._tcp` mDNS 发现与 `authTag` 过滤、`host.json` / `peers/<UDID>.plist` 持久化、`doctor` 诊断 | 全程不插 USB 线完成 iPhone 配对并经 MCP 控制 |
+| **阶段 3：跨网段显式直连与弱网调优** | 落地 `remote set-address`、跨网段退避探活、弱网默认低码率、`doctor` 动态端口诊断 | 经 Tailscale 跨网段完成回归与断网恢复验证 |
+
+---
+
+## 第三部分：引入收益评估与决策分析（是否值得引入？）
+
+在技术可行之外，决定是否投入研发的核心问题有两个：**它到底能为 `iphone-control` 带来多少不可替代的真实收益？** 以及 **这些收益是否配得上它的开发与长期维护成本？**
+
+### 3.1 引入后能带来的真实收益（逐项拆解）
+
+#### 收益 1：大幅降低 iOS 27+ 新用户的首次上手门槛（核心产品收益）
+当前 Quick Start（见 [README.md](../../README.md)）要求用户：**找一根带数据传输功能的 USB 线 +（Linux 上）安装 `usbmuxd` + 插线配对 + 跑 `wifi on` + 拔线**。实际使用中，新手最容易在第一步就卡住：
+- 误拿了纯充电线，设备完全不被识别；
+- Linux 主机、NAS、虚拟机、WSL2 或容器宿主机不方便插物理 USB 线，或受限于 `usbmuxd` 权限与 udev 规则；
+- 社区已经出现基于 iOS 27 Device Hub 的新工具（如 `npx remote-device`），直接主打「免 Xcode、免数据线、输 6 位码即可让 Coding Agent 控真机」。随着 iOS 27 普及，**「免插线直接无线配对」很可能逐渐变成用户对同类工具的默认预期**。
+
+引入 RemotePairing 后，已开启开发者模式的 iOS 27+ 手机可以做到**全程不碰数据线、Linux 端不装 `usbmuxd`**，打开手机设置输入 6 位码即可直接受控，和项目「No Xcode, no Apple ID, nothing to install on the phone」的极简定位高度契合。
+
+> **需要保持清醒的折扣**：如果一台新手机**从未开启过开发者模式**，部分 iOS 版本在设置里默认隐藏「开发者模式」入口，首次把开关调出来仍可能需要插一次线（触发 `reveal_developer_mode`）。因此免线配对覆盖的是「已开开发者模式的换机/换电脑/重装/无 USB 主机」场景，而不是 100% 消灭所有首次物理接线。
+
+#### 收益 2：系统解耦与面向苹果未来版本的「协议保险」（长期架构收益）
+- **彻底去 `usbmuxd` 依赖**：现有 Linux Wi-Fi 方案虽然已经做到拔线后不依赖 `usbmuxd` 运行，但首次配对仍依赖 `usbmuxd` 落盘 `/var/lib/lockdown`；macOS 上则依赖系统 `usbmuxd` 做发现和保活（偶发升级后网络设备消失）。RemotePairing 是一套完全在用户态自闭环的纯 TCP + mDNS 协议，跨 Linux / macOS 行为高度一致。
+- **摆脱 lockdown `heartbeat` 单点约束**：A 路必须维持每机每主机唯一一条 `com.apple.mobile.heartbeat` 连接，断连 ~10 秒手机即回收该主机名下所有服务，极易与其他工具或 macOS `usbmuxd` 互相干扰。
+- **对冲苹果淘汰老 lockdown 通道的长期风险**：苹果自 iOS 17 起持续把新能力迁往 CoreDevice / RemotePairing，而 `CoreDeviceProxy` 仍挂在老 lockdown 体系下。未来某个大版本（如 iOS 28+）如果收紧网络 lockdown 或取消经网络 lockdown 启动 `CoreDeviceProxy`，提前验证并储备 B 路能力就能避免无线控机突然失效。
+
+#### 收益 3：支持无中转主机的跨网段 / VPN 直连控机（细分场景收益）
+- 适用场景：**手机与开发机/Agent 跑在不同网段（如公司电脑 / 云主机 ↔ 随身手机，经 Tailscale / WireGuard / 企业 VPN 三层互通）**，且用户**不想在手机旁边额外部署一台常驻 Linux / Mac 守护进程主机**。
+- **与本项目已有远程方案的正面对比（避免高估此项收益）**：
+  - `iphone-control` 现已内置 **HTTPS + 令牌认证的远程 HTTP MCP（`mcp --url`）和远程控制台**（见 [task-control.md](../task-control.md)）。如果手机旁边原本就有常驻主机（如家里的 Linux 服务器、NAS 或 Mac mini），由同网段守护进程就近控机、远端经 HTTPS 单端口访问，**在稳定性、延迟、穿透公网 NAT 能力（只需 443 端口）上都全面优于把底层 CDTunnel 直接拉过跨网段**。
+  - 而且手机切蜂窝网络或锁屏休眠时，VPN 侧的动态高位端口和长隧道会频繁抖动，跨网段直连更适合「临时交互开发/调试」，很难胜任「无人值守长时间挂机」。
+
+---
+
+### 3.2 引入的真实成本与隐性代价
+
+这部分容易在技术调研阶段被低估，必须在拍板前算清楚：
+
+1. **两套凭据体系完全隔离，不存在「只借配对、复用 A 路」的捷径**
+   - `RpPairingFile`（Ed25519 + `altIRK`）与传统 lockdown 配对记录（X.509 证书）在 iOS 侧是彼此独立的信任库。**用 RemotePairing 免线配对出来的手机，依然连不上 lockdown 62078 端口**。
+   - 这意味着只要想拿到「免线首次配对」的收益，就**必须**完整承接整条 B 路：隧道建立、全套 RSD `*.shim.remote` 迁移、锁屏检测重构，而不是只写一个配对命令那么简单。
+2. **双传输栈带来的代码复杂度与回归矩阵倍增**
+   - `ictl-device` 当前针对 lockdown 热会话复用（阶段 5B）、错误三分类（`KeepAndFail` / `DropAndFail` / `DropAndRetry`）、锁屏检测与 Wi-Fi 发现已打磨得相当成熟（主仓回归用例已超 350 条）。
+   - 引入 B 路后，`Device` 内部需要长期同时维护两套传输、两套发现、两套身份熔断与两套服务启动路径（lockdown vs `*.shim.remote`）。今后每次升级 `Derrors/idevice` 或适配新 iOS 版本，真机回归维度都会再乘以「A 路 / B 路」，排障与维护精力成倍放大。
+3. **更高的密码学安全维护责任**
+   - 现有 A 路底层 TLS 由成熟社区库 `rustls`（ring 后端）承担；而 `idevice` 的 RemotePairing 隧道使用的是**手工编写的纯 Rust TLS 1.2 PSK-CBC 实现**（`tls_psk.rs`，因为 `rustls` 不支持 TLS 1.2 PSK）。
+   - 加上必须自行在 `Derrors/idevice` 补齐 Pair-Setup / Pair-Verify M2 双向验签，项目等于多背了一块自维护的底层密码学与私有协议代码，安全审计和缺陷兜底责任完全落在自身。
+4. **私有协议的演进脆性**
+   - `_remotepairing-pairable-host._tcp` 与 `wireProtocolVersion` 均属苹果未公开私有协议，无官方文档承诺兼容性；Xcode / iOS 小版本更新随时可能调整字段或握手要求，带来突发性适配工作。
+
+---
+
+### 3.3 收益—成本综合评估矩阵
+
+| 评估维度 | 得分 / 评级 | 现有方案可替代程度 | 关键判断依据 |
+|---|---|---|---|
+| **iOS 27+ 零线开箱体验** | **高收益** | 无法替代（现有方案必插一次线） | 最能直观提升产品竞争力与无 USB 环境可用性，尤其利好 Linux / 虚拟机 / NAS 用户 |
+| **去 `usbmuxd` 与去 `heartbeat` 解耦** | **中收益** | 部分可替代（Linux 已自发现自保活） | 降低平台兼容与多进程抢保活隐患，属于架构层面的长期减负 |
+| **对抗苹果未来废弃网络 lockdown** | **中～高（长期保险）** | 无法替代 | 短期无感，但属于关键前瞻储备 |
+| **跨网段 / VPN 直连控机** | **中低收益（细分刚需）** | **高度可替代**（已有 HTTPS 远程 MCP + 控制台） | 仅在「无同网段常驻主机 + 三层全端口 VPN 互通」场景有净增量，不支持单端口 NAT |
+| **初期开发成本** | **中等** | — | 底层协议 `idevice` 已有，主要工作在双向验签加固、锁屏检测、`DeviceTransport` 抽象与 `*.shim.remote` |
+| **长期测试与安全维护成本** | **较高** | — | 双传输栈并存、350+ 用例回归矩阵扩张、自维护纯 Rust TLS 1.2 PSK + 私有协议跟进 |
+
+---
+
+### 3.4 最终结论：到底值不值得引入？
+
+**明确结论：现阶段「值得做阶段 0 低成本验证留后手，但不值得立刻全量接入为生产双栈」；待触发明确信号后，再以「仅 iOS 27+ 原生后端」的收窄范围落地。**
+
+#### 为什么现在「暂不立刻全量引入」？
+1. **当下核心盘已足够扎实**：本项目刚刚完成阶段 5A（用户态隧道半关闭与关闭预检）和阶段 5B（Wi-Fi lockdown 热会话复用），USB + Wi-Fi A 路在 iPhone（iOS 27）和 iPad（iPadOS 26）上均已全量回归通过，且远程控机已有 HTTPS + 令牌方案覆盖。当前没有迫切的「Wi-Fi 连不上」痛点。
+2. **最大未知数（锁屏检测）尚未落地**：在没确认无 lockdown 情况下能否低延迟、零副作用检测锁屏前，直接设计全量双栈容易返工，甚至可能为了兼容 B 路破坏现有自动解锁和 `lock_screen` 的确定性。
+3. **机会成本**：维护两套传输栈 + 手工 TLS-PSK 会持续占用后续发版回归精力；相比之下，先把当前已知待收口项（真机待测项、Wi-Fi 锁屏休眠稳定性等）做扎实，单位投入产出比更高。
+
+#### 什么时候立刻转为「值得全面引入」？（Go 触发条件）
+只要满足以下**任意一条**，B 路的 ROI 就会明确转正，建议立项推进阶段 1–3：
+1. **苹果侧倒逼**：iOS 27.x / 28 出现收紧或禁用「经网络 lockdown 启动 `CoreDeviceProxy`」的苗头，使 B 路从体验增强变为 Wi-Fi 控机刚需；
+2. **用户侧强拉动**：实际用户反馈（GitHub Issues / Discussions）中，「没有数据线 / Linux 无 USB 透传 / Docker 环境装不了 `usbmuxd`」或「无中转机经 Tailscale 直连手机」成为高频流失原因；
+3. **阶段 0 探针结果超预期**：花 1–2 天跑完第 2.6 节 8 项真机探针后，证实：① 锁屏检测有干净低延迟的隧道内解法；② 控制信道与 `tls_psk` 长期运行稳定无停滞；③ 免线配对体验丝滑。
+
+#### 如果将来决定引入，如何把 ROI 做到最高？（范围裁剪建议）
+若触发上述条件决定实施，强烈建议做**一条关键的范围裁剪**：
+- **B 路（RemotePairing）只支持 iOS 27+ 原生后端，不背 iOS 17–26 / WDA / legacy DDI 历史包袱**。
+  - 理由：真正能做到「免数据线首次配对」的本来就只有 iOS 27+；同时跳过 iOS 17–26 就免去了 `mobile_image_mounter` 旧版 DDI 挂载、WDA 无线签名/重签与 `misagent` 描述文件检查在 B 路上的全部适配与 iPad 真机回归。
+  - 效果：可以砍掉约 **50%～60%** 的双栈改造量与测试矩阵，同时保留 **90%** 的核心产品收益（iOS 27+ 零线开箱 + 去 `usbmuxd` + 跨网段直连 + 面向未来的 CoreDevice 协议储备）。
+
+---
+
+## 参考资料
+
+- [Jackson Coxson — RPPairing Protocol Specification](https://jkcoxson.com/blog/rppairing-spec)
+- [Frida 16.3.0 Released（CoreDevice / RemoteXPC 架构说明）](https://frida.re/news/2024/05/31/frida-16-3-0-released/)
+- [NowSecure — The Road to Frida iOS 17 Support and Beyond](https://www.nowsecure.com/blog/2024/08/14/the-road-to-frida-ios-17-support-and-beyond/)
+- [Apple Developer — Pairing your devices with your Mac](https://developer.apple.com/documentation/xcode/pairing-your-devices-with-your-mac)
+- [Apple Developer — Managing your simulated and physical devices in Device Hub](https://developer.apple.com/documentation/Xcode/managing-your-simulated-and-physical-devices-in-device-hub)
+- [Apple Developer — iOS & iPadOS 27 Release Notes](https://developer.apple.com/documentation/ios-ipados-release-notes/ios-ipados-27-release-notes)
+- [Apple Platform Security — HomeKit communication security（Ed25519 / HAP 配对模型参考）](https://support.apple.com/en-asia/guide/security/sec3a881ccb1/web)
+- [pymobiledevice3 Documentation](https://doronz88.github.io/pymobiledevice3/)
+- [go-ios `ios/tunnel` Package](https://pkg.go.dev/github.com/danielpaulus/go-ios/ios/tunnel)
+- [remote-device（npm — 基于 iOS 27 Device Hub 的免线配对 CLI）](https://www.npmjs.com/package/remote-device)
+- [Bytetally — What Is `remotepairingd` on Mac?](https://bytetally.app/en/process/remotepairingd/)
+- [Hex-Rays Docs — Debugging iOS Applications using CoreDevice](https://docs.hex-rays.com/docs/user-guide/debugger/debugger-tutorials/ios_debugging_coredevice)
+- 本地核对源码：`Derrors/idevice`（`idevice/src/remote_pairing/`、`idevice/src/services/rsd.rs`、`idevice/src/tunnel.rs`）及本项目 `crates/ictl-device/`、`crates/ictl-daemon/`、`crates/ictl-webinspector/`。

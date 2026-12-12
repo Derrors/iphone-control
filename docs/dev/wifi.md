@@ -328,7 +328,7 @@ pub async fn watch_endpoints(on_connected: impl FnOnce(), on_event: impl FnMut(M
 
 ### 8.6 以后
 
-- 不用线的首次配对（iOS 27 起）：Remote Pairing 配对记录和 B 路隧道，隧道外的服务改走 RSD shim。发现手机这一层可以沿用 8.4。
+- 不用线的首次配对（iOS 27 起）与跨网段评估：Remote Pairing 配对记录和 B 路隧道，隧道外的服务改走 RSD shim，发现手机这一层可以沿用 8.4；完整协议调研、接入设计细节与收益/决策评估见 [RemotePairing 技术调研与接入评估](remote-pairing-research.md)。
 
 ## 9. 风险与待确认
 

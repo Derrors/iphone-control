@@ -17,7 +17,7 @@
    - **锁屏检测缺口**：脱离 lockdown 后，原生与 WDA 依赖的 `PasswordProtected` 锁屏查询没有现成的直接替代（需先做真机探针确认 RSD / MobileGestalt / AX 替代方案）；
    - **跨网段网络前提**：`createListener` 会动态分配高位 TCP 端口，因此跨网段要求三层端口全通（如 Tailscale/WireGuard），**不支持只转发单个固定端口的公网 NAT**。
 6. **是否值得现在引入（详见第三部分）**：**建议先做低成本的「阶段 0 真机探针 + 安全验证」，但暂不立刻全面接入生产主线**。现有 A 路 + 远程 HTTPS MCP 已覆盖绝大多数用户场景，立刻维护双传输栈的长期测试与安全成本高于短期增量收益；一旦触发特定信号（如苹果收紧网络 lockdown、免线成为高频刚需，或探针证实锁屏检测存在干净解法），再以**「仅面向 iOS 27+ 原生后端」**的收窄范围切入，性价比最高。
-7. **实测后修订（见第四部分 4.3 与第五部分 5.6）**：后续真机探针与加固已补齐第 5 条中的两项门槛——① `Derrors/idevice#13`（tag `v0.1.68-8`，已合入主仓 `Cargo.lock`）完成了双向 Ed25519 验签与原生 TLS-PSK 加固；② 隧道内 `com.apple.mobile.lockdown.remote.trusted` 在 A 路与 B 路上均可直接读取 `PasswordProtected` 等键，锁屏检测缺口已闭合；同时确认 A/B 路隧道暴露完全一致的 RSD 服务集，而跨网段端口动态化仍限制纯静态 IP 直连。当前优先可落地的降本方向是按 5.6 节先做「常规服务统一走隧道」，B 路保留为后续 iOS 27+ 可选免线无线路线。
+7. **实测后修订（见第四部分 4.3 与第五部分 5.6–5.7）**：后续真机探针与加固已补齐第 5 条中的两项门槛——① `Derrors/idevice#13`（tag `v0.1.68-8`，已合入主仓 `Cargo.lock`）完成了双向 Ed25519 验签与原生 TLS-PSK 加固；② 隧道内 `com.apple.mobile.lockdown.remote.trusted` 在 A 路与 B 路上均可直接读取 `PasswordProtected` 等键，锁屏检测缺口已闭合；③ 确认 A/B 路隧道暴露完全一致的 RSD 服务集，且 Wi-Fi 隧道 ~50 ms 底噪已定位为 iOS 外层 Nagle × Linux 40 ms 延迟 ACK 死锁（在 `Derrors/idevice` 外层 socket 每次读后重设 `TCP_QUICKACK` 可压低至 ~10.1–11.7 ms，macOS 待测）；跨网段端口动态化仍限制纯静态 IP 直连。当前优先可落地的降本方向是按 5.6 节先做「常规服务统一走隧道」，B 路保留为后续 iOS 27+ 可选免线无线路线。
 
 ---
 
@@ -501,10 +501,10 @@ RemotePairing 协议本身不绑定链路层，但**建隧道分两步连接两�
 | **iPad USB A 路** | `15.70 ms` | `2.16` / **`2.92 ms`** / `3.96` / **`3.96 ms`** | `1.18` / **`1.38 ms`** / `1.88` / **`1.88 ms`** | 仅慢 `+1.54 ms`，体感无差异 |
 | **iPad Wi-Fi A 路** | `161.22 ms` | `51.35` / **`53.92 ms`** / `64.16` / **`64.16 ms`** | `5.54` / **`7.91 ms`** / `11.88` / **`11.88 ms`** | **慢约 `+46.0 ms`（~7×）** |
 
-- **重要延迟特征与源码核查（根因待抓包验证）**：Wi-Fi 隧道内所有小包一问一答热连接均呈现稳定的 **~50 ms 底噪**（`lockdown.remote.trusted` P50 `53.7–53.9 ms`、`springboardservices.shim.remote` 热查 P50 `52.04 ms` / `60.10 ms`，与阶段 0 B 路 Wi-Fi 的 `58.5–59.6 ms` 吻合），明显高于隧道外直连热 TLS 的 `6.5–7.9 ms`；而同样经过 `jktcp` 隧道的 USB 路径仅 `1.0–2.9 ms`，说明不是用户态隧道本身的序列化开销。**推测**与 Wi-Fi 路径下隧道内 TCP 交互（例如对端内核 TCP 延迟 ACK 与小包交互叠加，或 iOS Wi-Fi 隧道省电节拍）有关，**目前尚未抓包验证**。已核对主仓侧源码：
+- **重要延迟特征与根因定位（已于 5.7 节实测确认）**：Wi-Fi 隧道内所有小包一问一答热连接均呈现稳定的 **~50 ms 底噪**（`lockdown.remote.trusted` P50 `53.7–53.9 ms`、`springboardservices.shim.remote` 热查 P50 `52.04 ms` / `60.10 ms`，与阶段 0 B 路 Wi-Fi 的 `58.5–59.6 ms` 吻合），明显高于本节交替压测中隧道外直连热 TLS 的 `6.5–7.9 ms`；而同样经过 `jktcp` 隧道的 USB 路径仅 `1.0–2.9 ms`，说明不是用户态隧道本身的序列化开销。已核对主仓侧源码：
   - `Derrors/jktcp v0.1.8-3`（`src/adapter.rs` `write_buffer_flush`）：未实现 Nagle 算法，也没有延迟 ACK 定时器或 `nodelay` 类开关，非空 `write_buffer` 每次都会立即拆段 `PSH` 并单次刷出；
   - `Derrors/idevice`（`idevice/src/network_session.rs:155`）：外层 Wi-Fi TCP 套接字已启用 `socket.set_nodelay(true)`，且 `send_plist` 已合并 4 字节头与正文单次写出。
-  - 若高频热路径（如每次触控前方向查询或锁屏轮询）迁入隧道，Wi-Fi 下单次调用会多出约 `45–50 ms`；后续如需压低，需先对 Wi-Fi 隧道抓包确认 50 ms 的具体来源（如 iOS 端延迟 ACK 或 Wi-Fi 省电间隔）。
+  - **已查明根因（详见 5.7 节）**：问题源于 **iPhone 外层 TCP Nagle × Linux 接收端 40 ms 延迟 ACK（`TCP_ATO_MIN = 40 ms`）死锁**；外层 socket 每次读后重设 `TCP_QUICKACK` 可将 Wi-Fi 隧道内单次热查 P50 从 `52–57 ms` 直接压低至 **`10.1–11.7 ms`**（仅比隧道外直连多 1 个 Wi-Fi RTT，约 `+3.5 ms`）。
 
 ### 5.3 已建 A 路隧道锁屏与 135 秒（>2 分钟）息屏存活实测
 
@@ -571,9 +571,77 @@ RemotePairing 协议本身不绑定链路层，但**建隧道分两步连接两�
 | 归属分类 | 服务 / 能力 | 决策与原因 |
 |---|---|---|
 | **可直接统一搬进隧道**（A/B 共用一套 RSD 实现） | `installation_proxy.shim.remote`、`afc.shim.remote`、`misagent.shim.remote`、`amfi.lockdown.shim.remote`（只读查开发者模式）、`os_trace_relay.shim.remote`、`crashreportmover.shim.remote`、`crashreportcopymobile.shim.remote`、`webinspector.shim.remote` | 4/4 真机实测全通；`webinspector` 确认免二次 TLS、可直接复用 `WebInspector::open_stream`；迁移后可显著削减隧道外 `StartService` + 二次服务 TLS 握手样板与 A/B 双栈维护面（安装/卸载落地前补做一次小 IPA 冒烟验证）。 |
-| **可搬进隧道，但须权衡 Wi-Fi +45 ms 延迟** | `springboardservices.shim.remote`（屏幕方向）、`lockdown.remote.trusted`（**已建隧道后的** `PasswordProtected` / `DeviceInfo` / 只读 `EnableWifiConnections`） | 功能与锁屏 135 秒存活均已证实可用；但 Wi-Fi 隧道内热查固定有 ~50 ms 底噪（vs 隧道外 `kept.rs` ~7 ms，根因待抓包定位）。对 `passcode_locked` 和每次触控前的 `interface_rotation`：若接受 +45 ms 或后续定位优化该底噪，即可完全统一进隧道；否则 A 路可暂留轻量热缓存。 |
+| **可搬进隧道（Linux 补 `TCP_QUICKACK` 后 Wi-Fi 仅多 ~3.5 ms）** | `springboardservices.shim.remote`（屏幕方向）、`lockdown.remote.trusted`（**已建隧道后的** `PasswordProtected` / `DeviceInfo` / 只读 `EnableWifiConnections`） | 功能与锁屏 135 秒存活均已证实可用。5.7 节已查明 ~50 ms 底噪来自 **iPhone 外层 Nagle × Linux 40 ms 延迟 ACK**：在 `Derrors/idevice` 外层 socket 每次读后重设 `TCP_QUICKACK` 后，Linux Wi-Fi 隧道内热查从 `52–57 ms` 降至 **`10.1–11.7 ms`**（仅比隧道外直连 `6.5 ms` 多 1 个 Wi-Fi RTT），可放心统一迁入隧道（**macOS 待测**）。 |
 | **建议暂留隧道外**（低收益 / 缺真机） | `mobile_image_mounter`（iOS 17–18 旧版 Personalized DDI 挂载） | 虽在 iOS 26/27 RSD 中存在且可 `copy_devices`/`lookup`，但实际挂载仅用于 iOS 17–18（手头无 iOS 17–18 真机验证完整 `mount_personalized`，且该服务严格单会话阻塞）；B 路本就只面向 iOS 27+，无需冒险迁移旧版挂载路径。 |
 | **必须留在隧道外 lockdown**（A 路底座，无法搬进隧道） | ① USB 首次配对 / 查配对记录（`pair` / `paired`）与未配对 USB `Device::info`；<br>② USB 首次引导写操作：`amfi.reveal_developer_mode_option_in_ui`、`set_wifi_connections`；<br>③ A 路建隧道本身：`CoreDeviceProxy`；<br>④ Wi-Fi A 路保活：`heartbeat`；<br>⑤ **无隧道时的兜底读查**：冷启动尚未建隧道、BFU、USB 限制模式或拔线 Wi-Fi 休眠断隧道时的 `passcode_locked` / `info` | ①–④ 为建立或维持 A 路隧道的前置条件（鸡生蛋问题）；⑤ 防止在隧道未建起或拔线深度休眠断开后陷入「无法判断锁屏/设备状态」的盲区。 |
+
+### 5.7 Wi-Fi 隧道 ~50 ms 底噪根因定位与 `TCP_QUICKACK` 反证实验（2026-12-12）
+
+> **观测方式与宿主机权限说明**：
+> - 本机未安装 `tcpdump` / `tshark`，且 `sudo` 需要交互密码（未执行无授权提权），因此**未使用 `tcpdump` 抓包或写入 pcap**；
+> - 改用**用户态外层 TCP 套接字逐次 `poll_write` / `poll_read` 微秒级打点 + Linux `getsockopt(TCP_INFO)`（读取内核实时 `tcpi_rtt` / `tcpi_ato` / `tcpi_segs_*`）+ 反证实验（每次外层 `poll_read` 读入 `> 0` 字节后调用 `setsockopt(IPPROTO_TCP, TCP_QUICKACK, 1)`）**。该方式直接观测外层 TCP 读写事件边界、精确到单条 TLS 记录字节数与毫秒级停顿，并且不含任何 IP / UDID / 原始抓包文件。
+> - **实验条件**：测试期间保持 `iphone-control.service` 运行（复用其 Wi-Fi `heartbeat`，探针不另起第二路 `heartbeat`）；每组先预热 2 次，随后连续执行 **20 次** `LockdownClient::get_value("PasswordProtected")`（前 5 次记录外层逐包事件序列，外层 socket 均已开启 `TCP_NODELAY`）。**仅在 Linux 宿主机实测，macOS 待测**（macOS 无 `TCP_QUICKACK` 选项且内核延迟 ACK 启发式与 Linux 不同）。
+
+#### 1. 反证实验前后耗时对比（`quickack=false` vs `quickack=true`，各 `n=20`）
+
+| 设备与链路 | `quickack=false`（min / **P50** / P95 / **max**） | `quickack=true`（min / **P50** / P95 / **max**） | P50 降幅 | 内核 `TCP_INFO` 基线 |
+|---|---|---|---|---|
+| **iPhone Wi-Fi 隧道外 lockdown**（port 62078，连续背靠背） | `47.15` / **`48.65 ms`** / `50.51` / **`51.44 ms`** | `6.25` / **`6.54 ms`** / `8.71` / **`9.80 ms`** | **`-42.11 ms`**（7.4× 加速） | `rtt=2.83–2.90 ms`，`ato=40.00 ms` |
+| **iPhone Wi-Fi A 路隧道**（`CoreDeviceProxy` + `rustls` + `jktcp`） | `50.84` / **`52.39 ms`** / `56.99` / **`57.11 ms`** | `9.52` / **`10.13 ms`** / `11.35` / **`14.64 ms`** | **`-42.26 ms`**（5.2× 加速） | `rtt=2.80–2.97 ms`，`ato=40.00 ms` |
+| **iPhone Wi-Fi B 路隧道**（`RemotePairing` + `TLS-PSK` + `jktcp`） | `51.14` / **`54.07 ms`** / `57.53` / **`58.23 ms`** | `9.52` / **`10.49 ms`** / `11.19` / **`11.20 ms`** | **`-43.58 ms`**（5.2× 加速） | `rtt=2.89–2.94 ms`，`ato=40.00 ms` |
+| **iPad Wi-Fi 隧道外 lockdown**（port 62078，连续背靠背） | `47.88` / **`52.20 ms`** / `56.52` / **`56.62 ms`** | `5.20` / **`6.51 ms`** / `11.53` / **`15.07 ms`** | **`-45.69 ms`**（8.0× 加速） | `rtt=3.85 ms`，`ato=40.00 ms` |
+| **iPad Wi-Fi A 路隧道**（`CoreDeviceProxy` + `rustls` + `jktcp`） | `52.69` / **`56.65 ms`** / `59.78` / **`61.02 ms`** | `10.02` / **`11.67 ms`** / `12.85` / **`13.62 ms`** | **`-44.98 ms`**（4.9× 加速） | `rtt=2.99–3.01 ms`，`ato=40.00 ms` |
+
+#### 2. 外层 TCP 逐包时序摘要（精确到单条 TLS 记录）
+
+以 iPhone（iOS 27.2.1）典型单次查询为例（`W` = 主机外层 socket `poll_write`，`R` = 主机外层 socket `poll_read`，`ato = 40.0 ms` 为 Linux 内核实测延迟 ACK 定时器下限）：
+
+- **A 路 Wi-Fi 隧道（`CoreDeviceProxy`，TLS 1.2 AEAD 记录开销固定 `29 B`；内层 IPv6+TCP 头 `60 B`）**：
+  - `quickack=false`（`total = 51.50 ms`）：
+    ```text
+    W(416B @  0.10ms)   主机发送单条加密记录：内层 IPv6+TCP PSH（完整 GetValue plist 请求）
+    R( 89B @  3.46ms)   手机回发 1 条 TLS 记录：60B IPv6+TCP 纯 ACK + 29B TLS = 89B
+                        ──► 【+44.88 ms 停顿】Linux 处于 ping-pong 延迟 ACK 模式，扣住外层 ACK
+                            最长 40 ms（tcpi_ato=40.0ms）；手机端 CoreDeviceProxy 外层 socket 开着
+                            Nagle，因前一条 89B 未获确认而扣住下一条 93B 小记录不发！
+    R( 93B @ 48.34ms)   Linux 40 ms 延迟 ACK 触发后，手机立刻吐出 93B = 60B + 4B plist 长度前缀 + 29B TLS
+    W( 89B @ 48.38ms)   主机 jktcp 在 0.04 ms 内立刻回发内层纯 ACK（89B），该外层写顺带捎带确认了 R(93B)，
+                        因此手机内层与外层都不再卡第二次 40 ms！
+    R(404B @ 51.42ms)   手机 3.04 ms 后送达正文：60B + 315B plist XML 正文 + 29B TLS = 404B
+    W( 89B @ 51.46ms)   主机 jktcp 立刻回发内层纯 ACK（89B）
+    ```
+  - `quickack=true`（`total = 9.72 ms`）：
+    ```text
+    W(416B @  0.05ms) -> R(89B @ 3.72ms) [读后重设 TCP_QUICKACK，Linux 立即回外层 ACK]
+                      -> R(93B @ 5.64ms) [仅 +1.92 ms，40 ms 卡顿彻底消失！] -> W(89B @ 5.65ms)
+                      -> R(404B @ 9.66ms) -> W(89B @ 9.67ms)
+    ```
+
+- **B 路 Wi-Fi 隧道（`RemotePairing`，TLS 1.2 `PSK-AES256-CBC-SHA384` 记录对齐 16B 块）**：
+  - 机制完全一致：`60B` 内层纯 ACK → `133B`（`5+16+ceil((60+48+1)/16)*16`），`64B`（4B 长度头）→ `149B`，`375B`（315B 正文）→ `453B`：
+  - `quickack=false`（`total = 54.20 ms`）：`W(469B@0.05ms) -> R(133B@3.90ms) -> [+44.01ms 卡顿] R(149B@47.91ms) -> W(133B@47.96ms) -> R(453B@54.15ms) -> W(133B@54.20ms)`
+  - `quickack=true`（`total = 11.14 ms`）：`W(469B@0.05ms) -> R(133B@4.22ms) -> [+2.82ms] R(149B@7.04ms) -> W(133B@7.06ms) -> R(453B@11.07ms) -> W(133B@11.09ms)`
+
+- **附带发现 — 隧道外 Wi-Fi lockdown（port 62078）连续请求也会触发同源死锁**：
+  - iOS `lockdownd` 回复 plist 时同样把 **4 字节长度前缀**（`4+29 = 33B`）与 **XML 正文**（iPhone `315+29 = 344B` / iPad `314+29 = 343B`）拆成两次独立 TLS 写入：
+    - `quickack=false`（连续背靠背，`total = 48.03 ms`）：`W(369B@0.04ms) -> R(33B@3.64ms) -> [+44.35ms 卡顿] R(344B@47.99ms)`
+    - `quickack=true`（`total = 6.49 ms`）：`W(369B@0.03ms) -> R(33B@3.72ms) -> [+2.75ms] R(344B@6.47ms)`
+  - **为什么 5.2 节中隧道外 `kept.rs` 测出的是 `6.53 ms` 而非 `48.65 ms`**：5.2 节是与隧道查询**交替**运行的，两次 `kept.rs` 调用之间天然间隔了 ~54 ms（大于 Linux `40 ms` 延迟 ACK 定时器），上一次 `R(344B)` 的外层 ACK 已在空闲期间定时发完，下一次 `W(369B)` 发出时没有待确认收包，因此 Linux 未被锁定在 `ping-pong` 延迟 ACK 模式；一旦连续快速查询（间隔 `< 40 ms`），隧道外 `lockdown` 也会落入同样的 40 ms 死锁。而在**隧道内**，无论查询间隔多久，单次查询中 `jktcp` 都会在收到 `R(93B)`/`R(404B)` 后 `0.04 ms` 立即写回内层 ACK `W(89B)`，瞬间让外层连接进入并锁死在 Linux `ping-pong` 模式，因此**每次**孤立查询都必中 40 ms 卡顿。
+
+#### 3. 根因结论与「为何开 `TCP_QUICKACK` 后隧道是 ~10.1 ms 而隧道外是 ~6.5 ms」
+
+1. **原假设完全成立**：50 ms 底噪 = **iOS 侧小包分次写出（Nagle 开启） × Linux 接收端 40 ms 延迟 ACK（`TCP_ATO_MIN = 40 ms`）死锁**。具体到隧道内，卡死点精准发生在**手机内层纯 ACK（`89B`/`133B`）与 4 字节 plist 长度前缀（`93B`/`149B`）之间**；打开外层 `TCP_QUICKACK` 后，A 路、B 路与隧道外背靠背三条链路均立即消除 ~42–45 ms 停顿（iPadOS 26.7.3 与 iOS 27.2.1 行为完全一致）。
+2. **剩余 ~3.5 ms 差距的精确拆解**：开启 `TCP_QUICKACK` 后，隧道外直连为 **2 个 Wi-Fi RTT**（请求 → `33B` 4 字节头 → 外层立即 ACK → `344B` 正文，约 `6.5 ms`）；隧道内为 **3 个 Wi-Fi RTT**（请求 → `89B` 内层纯 ACK → 外层立即 ACK → `93B` 4 字节头 → `jktcp` 立即回 `89B` 内层 ACK 解锁手机内层 Nagle → `404B` 正文，约 `10.1–11.7 ms`）。多出的 ~3.5 ms 恰好是 1 个 Wi-Fi RTT，属于双层 TCP 语义固有开销，已无任何人为定时器停顿。
+3. **为什么 USB 隧道不受影响**：USB 走 `usbmuxd` Unix 域套接字 + USB bulk 传输，外层不经过内核 TCP 栈，不存在 40 ms 延迟 ACK 定时器，所以仅 `1.0–2.9 ms`。
+
+#### 4. 建议修复落点（本次仅调研与文档，未改生产代码）
+
+| 归属仓库与文件 | 具体改法 | 覆盖范围与说明 |
+|---|---|---|
+| **`Derrors/idevice`** — `idevice/src/network_session.rs:220–233`（`io::TrackedSocket::poll_read`） | 在 `#[cfg(target_os = "linux")]` 下，当 `Pin::new(&mut self.stream).poll_read(cx, buf)` 返回 `Poll::Ready(Ok(()))` 且本次读入字节数 `> 0` 时，对 `self.stream.as_raw_fd()` 重新设置一次 `TCP_QUICKACK = 1`（`setsockopt(IPPROTO_TCP, TCP_QUICKACK)`，忽略一次性错误） | `UsbmuxdProvider`（网络路由）与 `TcpProvider` 所有 Wi-Fi 外层连接都经由 `NetworkSession::connect` 包装成 `TrackedSocket`。约 10 行改动**同时修复 A 路 Wi-Fi 隧道（`CoreDeviceProxy`）与隧道外长连热会话（`kept.rs` 连续查询）**。落地前建议对 Wi-Fi 截图 / H.264 视频流做一次大吞吐回归（确认无多余 ACK 副作用，必要时可仅在单次读入小包如 `< 1024 B` 时重设）。 |
+| **`Derrors/idevice`** — B 路外层连接（`remote_pairing/tunnel.rs` 调用侧或 `NetworkSession`） | 若后续接入 B 路，让 B 路 `connect_tls_psk_tunnel_native_with_mtu` 传入的外层流复用同一个带 Linux `TCP_QUICKACK` 的 `TcpStream` 薄包装（或走 `NetworkSession::connect`） | `TlsPskStream<S>` 面向泛型 `S: ReadWrite`，直接在传入外层流封装最干净，不污染纯 Rust TLS-PSK 实现。 |
+| **`Derrors/jktcp`** | **无需改动** | `jktcp` 已经对内层分段无延迟立即回 ACK（`0.04 ms`），且在收到内层纯 ACK `R(89B)` 时本就不应产生内层写包；卡顿位于外层内核 TCP，改 `jktcp` 无法消除。 |
+| **macOS 平台** | **macOS 待测** | macOS 不支持 `TCP_QUICKACK`，其延迟 ACK 计时与触发条件与 Linux 不同；是否同样存在 40–100 ms 卡顿需后续在 macOS 真机上用同一探针补测后再定。 |
 
 ---
 

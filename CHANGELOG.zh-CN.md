@@ -6,20 +6,44 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-12
+
+重大稳定性、安全与性能升级：加强 AI 任务隔离与卸载确认，复用已认证设备会话加快多项服务响应，改进 Wi-Fi、视频串流与触控 ID 锁屏判定，精简签名依赖并清空漏洞豁免，同时完成会话与存储的单向清理。
+
 ### 改进
 
-- 为内置 `apple-codesign` 裁剪未用模块（`cli`、`remote-signing`、`pfx`、`dmg`、`xar`、`stapling`、`verify`、`reader-inspect`、`os-keychain`、`ecdsa` 均改为 Cargo feature 门控），从 `Cargo.lock` 减少 77 个未用传递依赖并清空全部 `cargo-audit` 漏洞豁免（`RUSTSEC-2026-0620`、`RUSTSEC-2026-0387`）；对用户无感知。
+- 连续的设备查询与经 lockdown 启动的服务（App 列表、描述文件、开发者模式、网页检查器、崩溃报告、系统日志与隧道）现在复用保持中的已认证 lockdown 会话，不再每次新建并配对 lockdown 连接（#366、#372）。
+- 控制台交给 Claude Code 执行的任务现在会传入任务级覆写参数以关闭本地 hooks、斜杠命令/skills、自动记忆与 Chrome 集成，设计上沿用 `~/.claude/settings.json` 中的账号、模型与自定义服务商设置（#332）。
+- AI 任务中执行卸载 App 时，无论任务是否限定了 App 范围，控制台现在一律弹出确认后再执行（#332）。
+- 浏览器同时打开中文和英文控制台标签页时，实时状态推送现在各自保持对应语言，且不重复查询守护进程（#330）。
+- `iphone_list_apps` 改为只读取所需字段，并将隐藏系统服务排除在 App 列表与按名查找之外，同时在前台识别时仍能准确识别其身份（#328）。
+- 使用 WDA 后端的 iOS 27+ 设备在 WDA 不可用时，HID 后备路径改为先尝试经 SpringBoardServices 查询界面方向，未取到时再回退截图（#328）。
+- 降低 iOS 27+ 无障碍读取的后台 CPU/内存开销，并优化控制台视频分帧与闲置演示秒表的浏览器资源占用（#356、#357）。
+- 为内置 `apple-codesign` 裁剪未用模块（`cli`、`remote-signing`、`pfx`、`dmg`、`xar`、`stapling`、`verify`、`reader-inspect`、`os-keychain`、`ecdsa` 均改为 Cargo feature 门控），从 `Cargo.lock` 减少 77 个未用传递依赖并清空全部 `cargo-audit` 漏洞豁免（`RUSTSEC-2026-0620`、`RUSTSEC-2026-0387`）；对用户无感知（#353）。
+- 升级底层依赖（`hyper` 1.13.1、`rcgen` 0.14.12、`console` 0.16.8、`getrandom` 0.4.4）（#368）。
 
 ### 修复
 
 - 在默认 `umask 0002` 的 Linux 上，由 `iphone-control service install`（以及控制台和命名实例的服务安装）创建的后台服务不再被 `iphone-control update` 或 `install.sh` 判为不可信；之前已经装好的，再运行一次 `iphone-control service install` 即可（#325）。
+- 加固守护进程持久化与签名异常处理：不可读的 `state.json` 启动时拒绝覆写，损坏的状态文件会备份为 `.corrupt`；网页检查器等待范围确认期间不再占住设备准入通道；Apple ID / Anisette 瞬时故障改为返回错误而不再崩溃（#327）。
+- 检测到 iOS 27+ 的 CoreDevice 隧道已断开时自动重建，不再误重启无障碍服务，并改进 Wi-Fi WDA 连接的 TCP 半关闭处理（#328、#364）。
+- 修复 HID 拖拽与键盘出错时的恢复行为：中断的拖拽按最后送达位置抬手，失败的组合键或快捷键始终释放修饰键；Linux Wi-Fi 发现探测失败期间收到新的 Bonjour 广播时会立即重试（#328）。
+- 控制台 SSE 与 MJPEG 流在连接关闭或画面断流后现在能干净恢复重连，不再静默卡死（#330）。
+- macOS 上 HEVC → H.264 的 VideoToolbox 转码新增启动失败后跨连接回退软件编码的机制，并将转屏导致的格式变更排除在编码器失败判定之外（#331）。
+- 修复远程 MCP 桥接（`mcp --url`）处理大响应的问题；AI 任务结束时清理遗留子进程组；输入密码中途打断时恢复终端回显；修复命名实例下 `viewer token` 的 MCP 配置名与 `iphone_app_logs` 的 `since` 参数类型定义（#331）。
+- Wi-Fi 切回 USB 排空期间不再阻断设备切换，期间发起新任务会立即返回「正在切换设备」提示而非干等最长 15 秒；列举设备偶发失败时也会退避重试而不再反复打断视频流（#345）。
+- 低带宽 HEVC → H.264 串流不再在静止画面扣留最后一帧，转屏后正确上报编码尺寸；卡死的屏幕流客户端不再无限期占着 HID 会话或把其他观看端锁死在低码率（#354、#355）。
+- 慢链路下的 WDA H.264 串流保持更贴近实时画面，修复编码器重启或转屏后残留待发标志导致重复编码同一帧的问题，并修复 `iphone-control viewer token` 接入 `head` 等管道时的异常退出（#371、#375）。
+- 设备未开启 Safari「网页检查器」时，`iphone_web_targets` 现在会返回开启提示，不再报晦涩的 socket 错误或卡 10–20 秒超时；WDA 下往非空输入框输入校验不符时报错文案更清晰准确（#372）。
+- 修复运行 WDA 的触控 ID 设备（如 iPadOS 26 的 iPad mini 5）在熄屏或锁屏有通知时被误报为未锁屏的问题，并在 iOS 27 以下设备的 `iphone_status` 中去掉不适用的 HID 剪贴板备用提示（#373）。
 
 ### 升级注意事项
 
 - 不再支持降级回 0.3.x，从旧版本直接升级仍然安全。
-- 控制台不再接受旧版无过期的 `v1`/`v2` 浏览器会话 cookie：升级前已经登录的老浏览器需要重新输入一次令牌登录，以签发服务端强制 30 天过期的 `v3` 会话 cookie。
-- 升级后，旧版 `logs/UNLOCK-DISABLED` 影子文件在迁移完成后会被删除，自动解锁停用状态改由 `secrets/unlock-disabled/` 下各设备各自的记录保存，安全语义不变。
-- `state.json` 不再写入旧版兼容字段（`screen`、`screen_udid`、`last_resign`、`detached_wda`、`detached_wdas`、`loopback_wdas`、`tunnel_wdas`）：升级启动时自动单向迁移（后台 WDA 记录迁入 `wda-adopt/<UDID>.json`），自动模式续用改读新字段 `last_udid`。降级到 0.4.x 后，自动模式不会续用上次的设备。
+- 控制台不再接受旧版无过期的 `v1`/`v2` 浏览器会话 cookie：升级前已经登录的老浏览器需要重新输入一次令牌登录，以签发服务端强制 30 天过期的 `v3` 会话 cookie（#347）。
+- 升级后，旧版 `logs/UNLOCK-DISABLED` 影子文件在迁移完成后会被删除，自动解锁停用状态改由 `secrets/unlock-disabled/` 下各设备各自的记录保存，安全语义不变（#351）。
+- `state.json` 不再写入旧版兼容字段（`screen`、`screen_udid`、`last_resign`、`detached_wda`、`detached_wdas`、`loopback_wdas`、`tunnel_wdas`）：升级启动时自动单向迁移（后台 WDA 记录迁入 `wda-adopt/<UDID>.json`），自动模式续用改读新字段 `last_udid`。降级到 0.4.x 后，自动模式不会续用上次的设备（#352）。
+- 控制台交给 Claude Code 执行的任务现在会通过任务级参数与 `--settings` 覆写关闭个人或插件 hooks、斜杠命令/skills 与自动记忆，设计上继续沿用 `~/.claude/settings.json` 中的账号、模型与服务商设置（#332）。
 
 ## [0.4.1] - 2026-12-08
 
@@ -649,7 +673,8 @@ Linux 上也能经 Wi-Fi 控制；iOS 17–26 的 iPhone 和 iPad 也能经 Wi-F
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/Derrors/iphone-control/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Derrors/iphone-control/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Derrors/iphone-control/compare/v0.3.8...v0.4.0
 [0.3.8]: https://github.com/Derrors/iphone-control/compare/v0.3.7...v0.3.8

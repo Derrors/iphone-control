@@ -6,20 +6,44 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-12
+
+Major reliability, security, and performance release: tighter AI task isolation and uninstall confirmation, warm lockdown session reuse for faster device services, improved Wi-Fi, video streaming and Touch ID lock-state handling, trimmed signing dependencies with zero audit exemptions, and one-way storage/session cleanup.
+
 ### Improvements
 
-- Trimmed unused modules (`cli`, `remote-signing`, `pfx`, `dmg`, `xar`, `stapling`, `verify`, `reader-inspect`, `os-keychain`, `ecdsa`) behind Cargo features in vendored `apple-codesign`, cutting 77 unused transitive crates from `Cargo.lock` and removing all remaining `cargo-audit` vulnerability exemptions (`RUSTSEC-2026-0620`, `RUSTSEC-2026-0387`); transparent to users.
+- Consecutive device queries and lockdown-started services (app listing, provisioning profiles, Developer Mode, Web Inspector, crash reports, logs, and tunnels) now reuse the kept authenticated lockdown session instead of opening and pairing a new lockdown connection each time (#366, #372).
+- Control page tasks run with Claude Code now pass task-scoped overrides to disable local hooks, slash commands/skills, auto-memory, and Chrome integration, designed to keep inheriting account, model, and provider settings from `~/.claude/settings.json` (#332).
+- Uninstalling an app during any AI task now always asks for confirmation on the control page, even when the task is not limited to specific apps (#332).
+- Concurrent Chinese and English control page tabs now each stay in their own language for live status updates without doubling daemon queries (#330).
+- `iphone_list_apps` now fetches only the required app fields and excludes hidden system services from listings and name lookups while still identifying them accurately when in front (#328).
+- On iOS 27+ devices using WDA, the HID fallback path now tries querying SpringBoardServices for interface orientation before taking a screenshot when WDA is unavailable (#328).
+- Reduced background CPU and memory usage on iOS 27+ accessibility reads and in the control page's video framing and idle demo timer (#356, #357).
+- Trimmed unused modules (`cli`, `remote-signing`, `pfx`, `dmg`, `xar`, `stapling`, `verify`, `reader-inspect`, `os-keychain`, `ecdsa`) behind Cargo features in vendored `apple-codesign`, cutting 77 unused transitive crates from `Cargo.lock` and removing all remaining `cargo-audit` vulnerability exemptions (`RUSTSEC-2026-0620`, `RUSTSEC-2026-0387`); transparent to users (#353).
+- Updated underlying dependencies (`hyper` 1.13.1, `rcgen` 0.14.12, `console` 0.16.8, and `getrandom` 0.4.4) (#368).
 
 ### Fixes
 
 - On Linux with `umask 0002`, `iphone-control update` and `install.sh` no longer reject user services created by `service install`, viewer, or named-instance setup as untrusted; for a service created before, run `iphone-control service install` again (#325).
+- Hardened daemon persistence and signing error handling: unreadable `state.json` files refuse startup instead of being overwritten, corrupt state files are backed up to `.corrupt`, Web Inspector scope prompts no longer block device admission while waiting for confirmation, and transient Apple ID / Anisette failures return errors instead of panicking (#327).
+- Detect and rebuild dead CoreDevice tunnels on iOS 27+ without unnecessarily restarting the accessibility service, and improved TCP half-close handling on Wi-Fi WDA connections (#328, #364).
+- Fixed HID drag and keyboard error recovery so interrupted drags release at the last delivered coordinates and failed shifted or shortcut keys always release held modifier keys; on Linux Wi-Fi discovery, a fresh Bonjour advertisement arriving during a failed probe now retries promptly (#328).
+- Control page SSE and MJPEG streams now recover cleanly after closed connections or dropped feeds instead of stalling silently (#330).
+- On macOS, HEVC-to-H.264 VideoToolbox transcoding now records a startup-failure fallback to software encoding across connections and excludes screen-rotation format changes from encoder failure classification (#331).
+- Fixed remote MCP bridge (`mcp --url`) handling of large responses, cleaned up leftover agent subprocess groups when AI tasks end, restored terminal echo if interrupted while entering a secret, and fixed named-instance MCP config naming in `viewer token` and `iphone_app_logs` `since` schema typing (#331).
+- Switching devices is no longer blocked while a Wi-Fi-to-USB handoff drains, and starting a new task during a drain now fails fast with a switching-devices message instead of waiting up to 15 seconds; transient endpoint-listing errors also back off without repeatedly dropping video streams (#345).
+- Low-bandwidth HEVC-to-H.264 streaming no longer holds back the final frame on a still screen and reports actual coded dimensions on rotation, and a stalled screen-stream client can no longer hold the HID session open or lock other viewers to low bitrate indefinitely (#354, #355).
+- Kept WDA H.264 streaming closer to live on slow links, fixed stale pending-frame state that could re-encode a frame after encoder restarts or rotation, and fixed `iphone-control viewer token` panicking when piped to commands such as `head` (#371, #375).
+- When Safari Web Inspector is turned off on the device, `iphone_web_targets` now returns the hint to turn it on instead of an obscure socket error or a 10–20 s timeout, and `iphone_type_text` on WDA clearly explains mismatches when typing over a non-empty field (#372).
+- Fixed Touch ID devices running WDA (such as iPad mini 5 on iPadOS 26) being reported as unlocked while locked with the screen off or notifications showing, and omitted iOS 27+ HID pasteboard fallback hints from `iphone_status` on older iOS versions (#373).
 
 ### Upgrade notes
 
 - Downgrading back to 0.3.x is no longer supported; upgrading directly from older versions remains safe.
-- The control page no longer accepts legacy non-expiring `v1`/`v2` browser session cookies: browsers logged in before upgrading need to enter their login token once to receive a server-enforced 30-day `v3` session cookie.
-- After upgrading, the legacy `logs/UNLOCK-DISABLED` shadow file is removed once migration finishes; auto-unlock disable state is kept solely in per-device records under `secrets/unlock-disabled/` with unchanged safety semantics.
-- `state.json` no longer writes legacy compatibility keys (`screen`, `screen_udid`, `last_resign`, `detached_wda`, `detached_wdas`, `loopback_wdas`, `tunnel_wdas`): existing fields migrate one-way on startup (moving background WDA records into `wda-adopt/<UDID>.json`), and automatic-mode resume now reads `last_udid`. If you downgrade back to 0.4.x, automatic mode will not resume the last device.
+- The control page no longer accepts legacy non-expiring `v1`/`v2` browser session cookies: browsers logged in before upgrading need to enter their login token once to receive a server-enforced 30-day `v3` session cookie (#347).
+- After upgrading, the legacy `logs/UNLOCK-DISABLED` shadow file is removed once migration finishes; auto-unlock disable state is kept solely in per-device records under `secrets/unlock-disabled/` with unchanged safety semantics (#351).
+- `state.json` no longer writes legacy compatibility keys (`screen`, `screen_udid`, `last_resign`, `detached_wda`, `detached_wdas`, `loopback_wdas`, `tunnel_wdas`): existing fields migrate one-way on startup (moving background WDA records into `wda-adopt/<UDID>.json`), and automatic-mode resume now reads `last_udid`. If you downgrade back to 0.4.x, automatic mode will not resume the last device (#352).
+- Control page tasks run with Claude Code now pass task-scoped flags and `--settings` overrides to disable personal or plugin hooks, slash commands/skills, and auto-memory, designed to keep inheriting account, model, and provider settings from `~/.claude/settings.json` (#332).
 
 ## [0.4.1] - 2026-12-08
 
@@ -649,7 +673,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/Derrors/iphone-control/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Derrors/iphone-control/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Derrors/iphone-control/compare/v0.3.8...v0.4.0
 [0.3.8]: https://github.com/Derrors/iphone-control/compare/v0.3.7...v0.3.8

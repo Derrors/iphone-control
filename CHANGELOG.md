@@ -6,6 +6,14 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-12
+
+Faster control over Wi-Fi on Linux.
+
+### Improvements
+
+- On Linux, controlling a phone over Wi-Fi responds noticeably sooner: device queries, connecting to the phone and screenshots on iOS 17–26 (WDA) no longer wait an extra beat on every request; macOS was not affected (#381).
+
 ## [0.5.0] - 2026-12-12
 
 Major reliability, security, and performance release: tighter AI task isolation and uninstall confirmation, warm lockdown session reuse for faster device services, improved Wi-Fi, video streaming and Touch ID lock-state handling, trimmed signing dependencies with zero audit exemptions, and one-way storage/session cleanup.
@@ -673,7 +681,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/Derrors/iphone-control/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Derrors/iphone-control/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Derrors/iphone-control/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Derrors/iphone-control/compare/v0.3.8...v0.4.0

@@ -11,9 +11,9 @@ const appVersion = (() => {
   try {
     const toml = readFileSync(resolve(__dirname, '../../Cargo.toml'), 'utf-8')
     const match = toml.match(/\[workspace\.package\][\s\S]*?version\s*=\s*"([^"]+)"/)
-    return match?.[1] ?? '0.5.0'
+    return match?.[1] ?? '0.5.1'
   } catch {
-    return '0.5.0'
+    return '0.5.1'
   }
 })()
 

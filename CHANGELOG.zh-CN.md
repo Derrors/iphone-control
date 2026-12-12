@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-12
+
+Linux 上经 Wi-Fi 控制更快。
+
+### 改进
+
+- Linux 上经 Wi-Fi 控制手机时响应明显更快：查询设备状态、连接手机，以及 iOS 17–26（WDA）上的截图，不再在每次请求上多等一拍；macOS 本来就不受影响（#381）。
+
 ## [0.5.0] - 2026-12-12
 
 重大稳定性、安全与性能升级：加强 AI 任务隔离与卸载确认，复用已认证设备会话加快多项服务响应，改进 Wi-Fi、视频串流与触控 ID 锁屏判定，精简签名依赖并清空漏洞豁免，同时完成会话与存储的单向清理。
@@ -673,7 +681,8 @@ Linux 上也能经 Wi-Fi 控制；iOS 17–26 的 iPhone 和 iPad 也能经 Wi-F
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/Derrors/iphone-control/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Derrors/iphone-control/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Derrors/iphone-control/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Derrors/iphone-control/compare/v0.3.8...v0.4.0

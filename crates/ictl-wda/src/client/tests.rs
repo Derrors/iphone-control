@@ -726,9 +726,23 @@ async fn notification_center_is_not_locked_even_if_wda_says_so() {
     let sb = r#"{"value":{"bundleId":"com.apple.springboard"}}"#;
     let yes = r#"{"value":true}"#;
     let (nc, pin) = (format!(r#"{{"value":{nc}}}"#), format!(r#"{{"value":{pin}}}"#));
-    let m = Mock::with(&[(200, yes), (200, sb), (200, &nc), (200, yes), (200, sb), (200, &pin), (200, yes)]);
+    let m = Mock::with(&[
+        (200, yes),
+        (200, sb),
+        (200, &nc),
+        (200, yes),
+        (200, sb),
+        (200, &nc),
+        (200, yes),
+        (200, sb),
+        (200, &pin),
+        (200, yes),
+    ]);
     let mut c = WdaClient::new(&m);
-    assert!(!c.locked().await.unwrap(), "通知中心");
+    assert!(!c.locked().await.unwrap(), "非严格模式下的通知中心");
+    // 严格模式（!lock_state_trusted 时）：WDA 说锁了且树里是无锁标记的封面，不能当成已解锁（Touch ID 熄屏锁屏也长这样）
+    let strict_nc = c.check_lock(None, true).await.unwrap();
+    assert!(strict_nc.locked && !strict_nc.uncertain, "严格模式下封面歧义必须判锁屏: {strict_nc:?}");
     assert!(c.locked().await.unwrap(), "密码键盘界面");
     // 核对失败时按 WDA 的结果
     assert!(c.locked().await.unwrap());

@@ -24,7 +24,7 @@ use ictl_wda::client::SPRINGBOARD;
 use ictl_wda::http::DeviceTransport;
 use ictl_wda::{Launch, WdaClient, WdaError};
 
-use crate::core::{After, Daemon, Inner, Route, wda_down, wda_unavailable};
+use crate::core::{After, Daemon, Inner, Route, hid_supported, wda_down, wda_unavailable};
 use crate::error::Error;
 use crate::notify::Event;
 use crate::protocol::{Delivery, FailureStage};
@@ -106,8 +106,12 @@ impl Daemon {
         if let Some(left) = g.dev.last_lock.and_then(|t| LOCK_SETTLE.checked_sub(t.elapsed())) {
             tokio::time::sleep(left).await;
         }
+        let device = g.conn.device().cloned();
         let r = match self.route(g) {
-            Route::Wda { client: wda, .. } => ictl_unlock::ensure_unlocked(wda, &cfg).await,
+            Route::Wda { client: wda, .. } => {
+                let mut screen = WdaLockScreen::new(wda, async || query_passcode_locked(device.as_ref()).await);
+                ictl_unlock::ensure_unlocked(&mut screen, &cfg).await
+            }
             Route::Native => Box::pin(self.native_unlock(g, &cfg)).await,
             // nothing reads the lock screen without WDA: the action says what it can't do
             Route::Hid | Route::Unavailable => return Ok(()),
@@ -465,7 +469,9 @@ impl Daemon {
         if let Some(l) = self.devices_line(g) {
             daemon_line = format!("{l}\n{daemon_line}");
         }
-        let unlock = self.unlock_cfg(g.conn.device().map(|d| d.udid.as_str()));
+        let device = g.conn.device().cloned();
+        let hid_fallback = hid_supported(g.conn.info.as_ref());
+        let unlock = self.unlock_cfg(device.as_ref().map(|d| d.udid.as_str()));
         let w = match self.route(g) {
             Route::Wda { client: w, .. } => w,
             Route::Native => {
@@ -476,40 +482,19 @@ impl Daemon {
                 let text = format!("{}\n{daemon_line}", wda_down(&g.conn.state, g.conn.info.as_ref()));
                 return (text, StatusData { native: true, ..Default::default() });
             }
-            Route::Hid | Route::Unavailable => {
+            Route::Hid => {
                 let text = format!("{}\n{}\n{daemon_line}", wda_down(&g.conn.state, g.conn.info.as_ref()), needs_wda());
                 return (text, StatusData::default());
             }
+            Route::Unavailable => {
+                let text = format!("{}\n{daemon_line}", wda_down(&g.conn.state, g.conn.info.as_ref()));
+                return (text, StatusData::default());
+            }
         };
-        let r: Result<(String, StatusData), WdaError> = async {
-            let ready = w.ready().await?;
-            let app = w.active_app().await?;
-            let s = w.screen_size().await?;
-            let check = w.check_lock(None, false).await?;
-            let locked = check.locked;
-            let lock = lock_text(locked, check.uncertain, &unlock);
-            let data = StatusData {
-                wda_ready: ready,
-                locked: Some(locked || check.uncertain),
-                possibly_locked: check.uncertain,
-                foreground: Some(app.clone()).filter(|a| !a.is_empty()),
-                width: Some(s.width),
-                height: Some(s.height),
-                native: false,
-            };
-            let ready = if ready { "True" } else { "False" };
-            let text = ictl_l10n::trf!(
-                "WDA 就绪: {ready}\n锁屏: {lock}\n前台 App: {app}\n屏幕: {}x{} 点",
-                "WDA ready: {ready}\nLocked: {lock}\nForeground app: {app}\nScreen: {}x{} points",
-                fmt_g(s.width),
-                fmt_g(s.height)
-            );
-            Ok((text, data))
-        }
-        .await;
+        let r = wda_status_with(async || query_passcode_locked(device.as_ref()).await, w, &unlock).await;
         match r {
             Ok((t, data)) => (format!("{t}\n{daemon_line}"), data),
-            Err(e) => (format!("{e}\n{}\n{daemon_line}", needs_wda()), StatusData::default()),
+            Err(e) => (wda_status_error_text(&e, hid_fallback, &daemon_line), StatusData::default()),
         }
     }
 
@@ -688,6 +673,144 @@ pub(super) fn lock_text(locked: bool, uncertain: bool, unlock: &ictl_unlock::Unl
 
 fn needs_wda() -> &'static str {
     if ictl_l10n::is_en() { NEEDS_WDA_EN } else { NEEDS_WDA }
+}
+
+fn wda_status_error_text(e: &WdaError, hid_fallback: bool, daemon_line: &str) -> String {
+    if hid_fallback { format!("{e}\n{}\n{daemon_line}", needs_wda()) } else { format!("{e}\n{daemon_line}") }
+}
+
+pub(super) async fn query_passcode_locked(device: Option<&ictl_device::Device>) -> Option<bool> {
+    match device?.passcode_locked().await {
+        Ok(locked) => Some(locked),
+        Err(e) => {
+            tracing::debug!("lockdown PasswordProtected failed during WDA lock check: {e}");
+            None
+        }
+    }
+}
+
+/// Checks lock state on a WDA device, combining WDA's trusted fast path with lockdown's `PasswordProtected`:
+/// - Reads `/wda/locked` first (unless `reported` was already fetched). When WDA's lock state is synced
+///   (`lock_state_trusted`) and either WDA says unlocked (`!wda_locked`) or `strict` is set, returns directly without
+///   touching lockdown — keeping unlocked `Daemon::status` (polled every 10 s by the viewer), `ensure_unlocked`, and
+///   `wait_for` free of lockdown I/O.
+/// - Otherwise queries lockdown's `PasswordProtected`: `Some(true)` is authoritative (never `true` for Notification
+///   Center, and works on Touch ID lock screens whose SpringBoard XML lacks `call-to-action-label` when off or showing
+///   notifications).
+/// - `Some(false)` (unlocked, Notification Center, no passcode set, or passcode grace window) or `None` (lockdown
+///   unavailable/failed) falls back to [`WdaClient::check_lock`] with `Some(wda_locked)` (reusing the `/wda/locked`
+///   answer already fetched above).
+pub(super) async fn check_wda_lock_with<T: ictl_wda::http::Transport>(
+    passcode_locked: impl AsyncFnOnce() -> Option<bool>,
+    wda: &mut WdaClient<T>,
+    reported: Option<bool>,
+    strict: bool,
+) -> Result<ictl_wda::client::LockCheck, WdaError> {
+    let wda_locked = match reported {
+        Some(v) => v,
+        None => wda.wda_reports_locked().await?,
+    };
+    if wda.lock_state_trusted() && (!wda_locked || strict) {
+        return Ok(ictl_wda::client::LockCheck { locked: wda_locked, uncertain: false, tree: None });
+    }
+    if passcode_locked().await == Some(true) {
+        return Ok(ictl_wda::client::LockCheck { locked: true, uncertain: false, tree: None });
+    }
+    wda.check_lock(Some(wda_locked), strict).await
+}
+
+pub(super) async fn check_wda_lock<T: ictl_wda::http::Transport>(
+    device: Option<&ictl_device::Device>,
+    wda: &mut WdaClient<T>,
+    reported: Option<bool>,
+    strict: bool,
+) -> Result<ictl_wda::client::LockCheck, WdaError> {
+    check_wda_lock_with(async || query_passcode_locked(device).await, wda, reported, strict).await
+}
+
+/// Wraps [`WdaClient`] for [`ictl_unlock::ensure_unlocked`] so [`ictl_unlock::Screen::check_lock`] consults lockdown's
+/// `PasswordProtected` before falling back to SpringBoard XML heuristics.
+struct WdaLockScreen<'a, T: ictl_wda::http::Transport, F> {
+    wda: &'a mut WdaClient<T>,
+    passcode_locked: F,
+}
+
+impl<'a, T: ictl_wda::http::Transport, F> WdaLockScreen<'a, T, F> {
+    fn new(wda: &'a mut WdaClient<T>, passcode_locked: F) -> Self {
+        Self { wda, passcode_locked }
+    }
+}
+
+impl<T: ictl_wda::http::Transport, F: AsyncFnMut() -> Option<bool>> ictl_unlock::Screen for WdaLockScreen<'_, T, F> {
+    type Waits = ictl_wda::IdleSettings;
+
+    async fn reports_locked(&mut self) -> ictl_unlock::ScreenResult<bool> {
+        ictl_unlock::Screen::reports_locked(self.wda).await
+    }
+    fn lock_state_trusted(&self) -> bool {
+        ictl_unlock::Screen::lock_state_trusted(self.wda)
+    }
+    async fn check_lock(
+        &mut self,
+        reported: Option<bool>,
+        strict: bool,
+    ) -> ictl_unlock::ScreenResult<ictl_unlock::LockCheck> {
+        Ok(check_wda_lock_with(&mut self.passcode_locked, self.wda, reported, strict).await?.into())
+    }
+    async fn quick_waits(&mut self) -> ictl_unlock::ScreenResult<Option<Self::Waits>> {
+        ictl_unlock::Screen::quick_waits(self.wda).await
+    }
+    async fn restore_waits(&mut self, to: Self::Waits) -> ictl_unlock::ScreenResult<()> {
+        ictl_unlock::Screen::restore_waits(self.wda, to).await
+    }
+    async fn press_home(&mut self, round: u32) -> ictl_unlock::ScreenResult<()> {
+        ictl_unlock::Screen::press_home(self.wda, round).await
+    }
+    async fn view(&mut self) -> ictl_unlock::ScreenResult<elements::View> {
+        ictl_unlock::Screen::view(self.wda).await
+    }
+    async fn swipe(&mut self, from: (f64, f64), to: (f64, f64), ms: u64) -> ictl_unlock::ScreenResult<()> {
+        ictl_unlock::Screen::swipe(self.wda, from, to, ms).await
+    }
+    async fn tap(&mut self, x: f64, y: f64, press_ms: u64) -> ictl_unlock::ScreenResult<()> {
+        ictl_unlock::Screen::tap(self.wda, x, y, press_ms).await
+    }
+    async fn elements(&mut self) -> ictl_unlock::ScreenResult<Vec<elements::Element>> {
+        ictl_unlock::Screen::elements(self.wda).await
+    }
+    async fn passcode_field(&mut self) -> ictl_unlock::ScreenResult<Option<(u32, u32)>> {
+        ictl_unlock::Screen::passcode_field(self.wda).await
+    }
+}
+
+async fn wda_status_with<T: ictl_wda::http::Transport>(
+    passcode_locked: impl AsyncFnOnce() -> Option<bool>,
+    w: &mut WdaClient<T>,
+    unlock: &ictl_unlock::UnlockConfig,
+) -> Result<(String, StatusData), WdaError> {
+    let ready = w.ready().await?;
+    let app = w.active_app().await?;
+    let s = w.screen_size().await?;
+    let check = check_wda_lock_with(passcode_locked, w, None, false).await?;
+    let locked = check.locked;
+    let lock = lock_text(locked, check.uncertain, unlock);
+    let data = StatusData {
+        wda_ready: ready,
+        locked: Some(locked || check.uncertain),
+        possibly_locked: check.uncertain,
+        foreground: Some(app.clone()).filter(|a| !a.is_empty()),
+        width: Some(s.width),
+        height: Some(s.height),
+        native: false,
+    };
+    let ready = if ready { "True" } else { "False" };
+    let text = ictl_l10n::trf!(
+        "WDA 就绪: {ready}\n锁屏: {lock}\n前台 App: {app}\n屏幕: {}x{} 点",
+        "WDA ready: {ready}\nLocked: {lock}\nForeground app: {app}\nScreen: {}x{} points",
+        fmt_g(s.width),
+        fmt_g(s.height)
+    );
+    Ok((text, data))
 }
 
 /// The screen video's bitrate cap for a HID session opened now: low while a page in low-bandwidth mode watches
@@ -1004,5 +1127,519 @@ mod tests {
         d.drop_session(&mut g).await;
         assert!(g.cache.screenshot.is_none());
         assert!(g.cache.seen.thumb.is_none());
+    }
+
+    #[tokio::test]
+    async fn wda_lock_check_prefers_lockdown_password_protected_and_falls_back_to_wda() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MockWda {
+            replies: Mutex<VecDeque<(u16, String)>>,
+            calls: AtomicUsize,
+        }
+        impl MockWda {
+            fn new(replies: &[&str]) -> Self {
+                Self {
+                    replies: Mutex::new(replies.iter().map(|s| (200, (*s).to_owned())).collect()),
+                    calls: AtomicUsize::new(0),
+                }
+            }
+        }
+        impl ictl_wda::http::Transport for &MockWda {
+            async fn send(
+                &self,
+                _method: &str,
+                _path: &str,
+                _body: Option<Vec<u8>>,
+                _timeout: Duration,
+            ) -> std::io::Result<(u16, Vec<u8>)> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let (code, body) = self.replies.lock().unwrap().pop_front().expect("unexpected WDA HTTP call");
+                Ok((code, body.into_bytes()))
+            }
+        }
+
+        let nc_xml =
+            serde_json::to_string(include_str!("../../../ictl-ui/tests/fixtures/notification-center-ios27.xml"))
+                .unwrap();
+        let nc = format!(r#"{{"value":{nc_xml}}}"#);
+        let home_xml = serde_json::to_string(
+            r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" name="SpringBoard" x="0" y="0" width="768" height="1024"><XCUIElementTypeIcon type="XCUIElementTypeIcon" label="设置" x="60" y="100" width="60" height="60"/></XCUIElementTypeApplication>"#,
+        )
+        .unwrap();
+        let home = format!(r#"{{"value":{home_xml}}}"#);
+        let sb = r#"{"value":{"bundleId":"com.apple.springboard"}}"#;
+        let ready = r#"{"value":{"ready":true},"sessionId":"s1"}"#;
+        let scr = r#"{"value":{"screenSize":{"width":768,"height":1024}}}"#;
+        let orient = r#"{"value":"LANDSCAPE"}"#;
+        let yes = r#"{"value":true}"#;
+        let no = r#"{"value":false}"#;
+
+        // 1) PasswordProtected=true short-circuits BEFORE /source (fixes Touch ID lock screen where SpringBoard XML
+        //    lacks call-to-action-label and parses as CoverSheet::NotificationCenter):
+        //    - reported=None queries /wda/locked once (1 WDA call), then PasswordProtected=true -> locked without /source;
+        //    - reported=Some(true) makes 0 WDA calls, then PasswordProtected=true -> locked without /source.
+        let m1 = MockWda::new(&[yes, sb, &nc]);
+        let mut w1 = WdaClient::new(&m1);
+        let c = check_wda_lock_with(async || Some(true), &mut w1, None, false).await.unwrap();
+        assert!(c.locked && !c.uncertain && c.tree.is_none());
+        assert_eq!(m1.calls.load(Ordering::SeqCst), 1, "only /wda/locked before PasswordProtected short-circuit");
+        let c_rep = check_wda_lock_with(async || Some(true), &mut w1, Some(true), false).await.unwrap();
+        assert!(c_rep.locked && !c_rep.uncertain && c_rep.tree.is_none());
+        assert_eq!(m1.calls.load(Ordering::SeqCst), 1, "reported=Some(true) must not re-query /wda/locked");
+
+        // 2) PasswordProtected=false falls back to WDA reusing Some(wda_locked) (no duplicate /wda/locked):
+        //    unlocked Notification Center stays unlocked (non-strict), while strict=true treats CoverSheet as locked.
+        let m2 = MockWda::new(&[yes, sb, &nc, yes, sb, &nc]);
+        let mut w2 = WdaClient::new(&m2);
+        let c_nc = check_wda_lock_with(async || Some(false), &mut w2, None, false).await.unwrap();
+        assert!(!c_nc.locked && !c_nc.uncertain, "unlocked Notification Center must remain unlocked: {c_nc:?}");
+        assert_eq!(m2.calls.load(Ordering::SeqCst), 3, "must reuse wda_locked without a second /wda/locked call");
+        let c_strict = check_wda_lock_with(async || Some(false), &mut w2, None, true).await.unwrap();
+        assert!(
+            c_strict.locked && !c_strict.uncertain,
+            "strict fallback must treat CoverSheet as locked: {c_strict:?}"
+        );
+        assert_eq!(m2.calls.load(Ordering::SeqCst), 6);
+
+        // 3) Lockdown error (None) falls back to WDA cleanly and warms lock_state_trusted; once trusted, unlocked
+        //    (and strict locked) checks return directly with 0 lockdown queries.
+        let m3 = MockWda::new(&[no, sb, &home, no, yes]);
+        let mut w3 = WdaClient::new(&m3);
+        let c_err = check_wda_lock_with(async || None, &mut w3, None, false).await.unwrap();
+        assert!(!c_err.locked && !c_err.uncertain);
+        assert!(w3.lock_state_trusted());
+
+        let trusted_pp_calls = AtomicUsize::new(0);
+        let c_fast_unlocked = check_wda_lock_with(
+            async || {
+                trusted_pp_calls.fetch_add(1, Ordering::SeqCst);
+                Some(true)
+            },
+            &mut w3,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!c_fast_unlocked.locked && !c_fast_unlocked.uncertain);
+        assert_eq!(trusted_pp_calls.load(Ordering::SeqCst), 0, "trusted unlocked check must not query lockdown");
+
+        let c_fast_strict_locked = check_wda_lock_with(
+            async || {
+                trusted_pp_calls.fetch_add(1, Ordering::SeqCst);
+                Some(false)
+            },
+            &mut w3,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(c_fast_strict_locked.locked && !c_fast_strict_locked.uncertain);
+        assert_eq!(trusted_pp_calls.load(Ordering::SeqCst), 0, "trusted strict locked check must not query lockdown");
+
+        // 4) wda_status_with:
+        //    - Touch ID locked (wda_locked=true, PasswordProtected=true) -> Locked: locked without /source;
+        //    - Unlocked Notification Center (wda_locked=true, PasswordProtected=false, NC XML) -> Locked: unlocked;
+        //    - Unlocked Home warms lock_state_trusted, then subsequent trusted unlocked wda_status_with makes 0
+        //      lockdown queries (keeps viewer's 10 s status polling free of lockdown I/O).
+        let d = crate::core::tests::test_daemon("wda-lock-check");
+        let unlock = d.unlock_cfg(Some("test-ipad"));
+        let m4 = MockWda::new(&[
+            ready, sb, scr, ready, orient, yes, // status #1: locked via PasswordProtected=true
+            ready, sb, orient, yes, sb, &nc, // status #2: unlocked NC
+            ready, sb, orient, no, sb, &home, // status #3: unlocked Home -> warms lock_state_trusted
+            ready, sb, orient, no, // status #4: trusted unlocked -> 0 lockdown queries
+        ]);
+        let mut w4 = WdaClient::new(&m4);
+        let (txt_locked, data_locked) =
+            ictl_l10n::scope(ictl_l10n::Lang::En, wda_status_with(async || Some(true), &mut w4, &unlock))
+                .await
+                .unwrap();
+        assert!(txt_locked.contains("Locked: locked"), "{txt_locked}");
+        assert_eq!(data_locked.locked, Some(true));
+        assert!(!data_locked.possibly_locked);
+
+        let (txt_nc, data_nc) =
+            ictl_l10n::scope(ictl_l10n::Lang::En, wda_status_with(async || Some(false), &mut w4, &unlock))
+                .await
+                .unwrap();
+        assert!(txt_nc.contains("Locked: unlocked"), "{txt_nc}");
+        assert_eq!(data_nc.locked, Some(false));
+        assert!(!data_nc.possibly_locked);
+
+        let (txt_warm, data_warm) =
+            ictl_l10n::scope(ictl_l10n::Lang::En, wda_status_with(async || Some(false), &mut w4, &unlock))
+                .await
+                .unwrap();
+        assert!(txt_warm.contains("Locked: unlocked"), "{txt_warm}");
+        assert_eq!(data_warm.locked, Some(false));
+        assert!(w4.lock_state_trusted());
+
+        let status_pp_calls = AtomicUsize::new(0);
+        let (txt_fast, data_fast) = ictl_l10n::scope(
+            ictl_l10n::Lang::En,
+            wda_status_with(
+                async || {
+                    status_pp_calls.fetch_add(1, Ordering::SeqCst);
+                    Some(false)
+                },
+                &mut w4,
+                &unlock,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(txt_fast.contains("Locked: unlocked"), "{txt_fast}");
+        assert_eq!(data_fast.locked, Some(false));
+        assert_eq!(
+            status_pp_calls.load(Ordering::SeqCst),
+            0,
+            "trusted unlocked wda_status_with must not query lockdown"
+        );
+
+        // 5) WdaLockScreen + ensure_unlocked (no passcode configured):
+        //    - Touch ID locked (wda_locked=true, NC XML) with PasswordProtected=true -> refuses with NoPasscode;
+        //    - Stale WDA adopted while locked (wda_locked=false, !trusted) with PasswordProtected=true -> NoPasscode;
+        //    - Unlocked Notification Center (wda_locked=true, NC XML) with PasswordProtected=false -> NotLocked;
+        //    - Unlocked trusted fast path skips PasswordProtected entirely (0 lockdown queries).
+        let m5a = MockWda::new(&[yes, sb, &nc]);
+        let mut w5a = WdaClient::new(&m5a);
+        let mut s5a = WdaLockScreen::new(&mut w5a, async || Some(true));
+        assert!(matches!(ictl_unlock::ensure_unlocked(&mut s5a, &unlock).await, Err(UnlockError::NoPasscode)));
+        assert_eq!(m5a.calls.load(Ordering::SeqCst), 1, "PasswordProtected=true must short-circuit WDA /source");
+
+        let m5b = MockWda::new(&[no, sb, &nc]);
+        let mut w5b = WdaClient::new(&m5b);
+        let mut s5b = WdaLockScreen::new(&mut w5b, async || Some(true));
+        assert!(matches!(ictl_unlock::ensure_unlocked(&mut s5b, &unlock).await, Err(UnlockError::NoPasscode)));
+        assert_eq!(m5b.calls.load(Ordering::SeqCst), 1, "PasswordProtected=true must short-circuit stale-WDA /source");
+
+        let m5c = MockWda::new(&[yes, sb, &nc]);
+        let mut w5c = WdaClient::new(&m5c);
+        let mut s5c = WdaLockScreen::new(&mut w5c, async || Some(false));
+        assert_eq!(ictl_unlock::ensure_unlocked(&mut s5c, &unlock).await.unwrap(), ictl_unlock::Outcome::NotLocked);
+
+        // Warm lock_state_trusted on unlocked Home, then ensure_unlocked hot path must NOT query PasswordProtected.
+        let m5d = MockWda::new(&[no, sb, &home, no]);
+        let mut w5d = WdaClient::new(&m5d);
+        assert!(!w5d.locked().await.unwrap());
+        assert!(w5d.lock_state_trusted());
+        let pp_calls = AtomicUsize::new(0);
+        let mut s5d = WdaLockScreen::new(&mut w5d, async || {
+            pp_calls.fetch_add(1, Ordering::SeqCst);
+            Some(false)
+        });
+        assert_eq!(ictl_unlock::ensure_unlocked(&mut s5d, &unlock).await.unwrap(), ictl_unlock::Outcome::NotLocked);
+        assert_eq!(pp_calls.load(Ordering::SeqCst), 0, "trusted unlocked fast path must not query lockdown");
+    }
+
+    #[tokio::test]
+    async fn daemon_wda_lock_wiring_uses_device_passcode_locked_across_status_unlock_and_wait() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let nc_xml = include_str!("../../../ictl-ui/tests/fixtures/notification-center-ios27.xml").to_owned();
+        let home_xml = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" name="SpringBoard" x="0" y="0" width="768" height="1024"><XCUIElementTypeIcon type="XCUIElementTypeIcon" label="设置" x="60" y="100" width="60" height="60"/></XCUIElementTypeApplication>"#.to_owned();
+        let clock_xml = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" name="Clock" x="0" y="0" width="768" height="1024"><XCUIElementTypeButton type="XCUIElementTypeButton" label="闹钟" x="60" y="100" width="80" height="44"/></XCUIElementTypeApplication>"#.to_owned();
+
+        let wda_locked = Arc::new(AtomicBool::new(false));
+        let active_app = Arc::new(Mutex::new("com.apple.springboard".to_owned()));
+        let source_xml = Arc::new(Mutex::new(home_xml.clone()));
+        let passcode_locked = Arc::new(AtomicBool::new(false));
+        let lockdown_queries = Arc::new(AtomicUsize::new(0));
+
+        let d = crate::core::tests::test_daemon("wda-lock-wiring");
+        let mux_sock = d.path().join("mux.sock");
+        let listener = tokio::net::UnixListener::bind(&mux_sock).unwrap();
+
+        let mux_task = {
+            let wda_locked = wda_locked.clone();
+            let active_app = active_app.clone();
+            let source_xml = source_xml.clone();
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let wda_locked = wda_locked.clone();
+                    let active_app = active_app.clone();
+                    let source_xml = source_xml.clone();
+                    tokio::spawn(async move {
+                        let mut hdr = [0u8; 16];
+                        if s.read_exact(&mut hdr).await.is_err() {
+                            return;
+                        }
+                        let size = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+                        let tag = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+                        let mut req_body = vec![0u8; size.saturating_sub(16)];
+                        if s.read_exact(&mut req_body).await.is_err() {
+                            return;
+                        }
+                        let ok_plist = br#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>MessageType</key><string>Result</string><key>Number</key><integer>0</integer></dict></plist>"#;
+                        let mut resp = Vec::with_capacity(16 + ok_plist.len());
+                        resp.extend_from_slice(&((16 + ok_plist.len()) as u32).to_le_bytes());
+                        resp.extend_from_slice(&1u32.to_le_bytes());
+                        resp.extend_from_slice(&8u32.to_le_bytes());
+                        resp.extend_from_slice(&tag.to_le_bytes());
+                        resp.extend_from_slice(ok_plist);
+                        if s.write_all(&resp).await.is_err() || s.flush().await.is_err() {
+                            return;
+                        }
+
+                        // Minimal HTTP/1.1 keep-alive WDA mock server over the connected usbmuxd stream.
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 2048];
+                        loop {
+                            let header_end = loop {
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break pos + 4;
+                                }
+                                match s.read(&mut tmp).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                }
+                            };
+                            let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                            let mut lines = head.lines();
+                            let req_line = lines.next().unwrap_or("");
+                            let mut parts = req_line.split_whitespace();
+                            let method = parts.next().unwrap_or("GET");
+                            let path = parts.next().unwrap_or("/");
+                            let content_len: usize = lines
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
+                                })
+                                .unwrap_or(0);
+                            while buf.len() < header_end + content_len {
+                                match s.read(&mut tmp).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                }
+                            }
+                            buf.drain(..header_end + content_len);
+
+                            let body = if path == "/status" {
+                                r#"{"value":{"ready":true},"sessionId":"s1"}"#.to_owned()
+                            } else if path == "/session" {
+                                r#"{"value":{"sessionId":"s1"}}"#.to_owned()
+                            } else if path == "/wda/activeAppInfo" {
+                                let app = active_app.lock().unwrap().clone();
+                                format!(r#"{{"value":{{"bundleId":{}}}}}"#, serde_json::to_string(&app).unwrap())
+                            } else if path == "/wda/screen" {
+                                r#"{"value":{"screenSize":{"width":768,"height":1024}}}"#.to_owned()
+                            } else if path.ends_with("/orientation") {
+                                r#"{"value":"LANDSCAPE"}"#.to_owned()
+                            } else if path == "/wda/locked" {
+                                format!(r#"{{"value":{}}}"#, wda_locked.load(Ordering::SeqCst))
+                            } else if path.starts_with("/source") {
+                                let xml = source_xml.lock().unwrap().clone();
+                                format!(r#"{{"value":{}}}"#, serde_json::to_string(&xml).unwrap())
+                            } else if path.ends_with("/appium/settings") && method == "GET" {
+                                r#"{"value":{"waitForIdleTimeout":10.0,"animationCoolOffTimeout":2.0}}"#.to_owned()
+                            } else if path.ends_with("/appium/settings") && method == "POST" {
+                                r#"{"value":{}}"#.to_owned()
+                            } else {
+                                panic!("unexpected mock WDA request: {method} {path}");
+                            };
+                            let http = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            if s.write_all(http.as_bytes()).await.is_err() || s.flush().await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            })
+        };
+
+        let ep = ictl_device::Endpoint {
+            udid: "TEST-IPAD-UDID".into(),
+            device_id: 9,
+            link: ictl_device::Link::Usb,
+            network_address: None,
+        };
+        let device = ictl_device::Device::from_endpoint_at(
+            &ep,
+            ictl_device::UsbmuxdAddr::UnixSocket(mux_sock.to_string_lossy().into_owned()),
+        );
+        let mut lockdown_peer = device.seed_kept_lockdown_for_test();
+        let lockdown_task = {
+            let passcode_locked = passcode_locked.clone();
+            let lockdown_queries = lockdown_queries.clone();
+            tokio::spawn(async move {
+                while let Ok(len) = lockdown_peer.read_u32().await {
+                    let mut req = vec![0u8; len as usize];
+                    if lockdown_peer.read_exact(&mut req).await.is_err() {
+                        break;
+                    }
+                    let req_str = std::str::from_utf8(&req).unwrap_or("");
+                    assert!(req_str.contains("PasswordProtected"), "unexpected lockdown request: {req_str}");
+                    lockdown_queries.fetch_add(1, Ordering::SeqCst);
+                    let val_tag = if passcode_locked.load(Ordering::SeqCst) { "<true/>" } else { "<false/>" };
+                    let reply = format!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>Value</key>{val_tag}</dict></plist>"#
+                    );
+                    if lockdown_peer.write_u32(reply.len() as u32).await.is_err()
+                        || lockdown_peer.write_all(reply.as_bytes()).await.is_err()
+                        || lockdown_peer.flush().await.is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+
+        let transport = DeviceTransport::new(device.usb_provider().unwrap(), ictl_wda::runner::WDA_PORT);
+        let (runner, client, _) =
+            ictl_wda::WdaRunner::attach(transport.clone(), Duration::from_secs(2), None).await.unwrap();
+
+        let mut g = d.inner.lock().await;
+        g.conn.set_device_for_test(Some(device));
+        g.conn.info = Some(ictl_device::DeviceInfo {
+            udid: ep.udid.clone(),
+            name: "Lab iPad".into(),
+            product_type: "iPad11,1".into(),
+            product_version: "26.7.3".into(),
+        });
+        g.conn.state = crate::machine::DeviceState::Ready;
+        g.session.runner = Some(runner);
+        g.session.wda = Some(client);
+
+        // 1) Daemon::status cold unlocked -> warms lock_state_trusted (1 lockdown query); second unlocked status makes
+        //    0 additional lockdown queries.
+        let (txt1, data1) = ictl_l10n::scope(ictl_l10n::Lang::En, d.status(&mut g)).await;
+        assert!(txt1.contains("Locked: unlocked"), "{txt1}");
+        assert_eq!(data1.locked, Some(false));
+        assert!(g.session.wda.as_ref().unwrap().lock_state_trusted());
+        assert_eq!(lockdown_queries.load(Ordering::SeqCst), 1);
+
+        let (txt2, data2) = ictl_l10n::scope(ictl_l10n::Lang::En, d.status(&mut g)).await;
+        assert!(txt2.contains("Locked: unlocked"), "{txt2}");
+        assert_eq!(data2.locked, Some(false));
+        assert_eq!(
+            lockdown_queries.load(Ordering::SeqCst),
+            1,
+            "trusted unlocked Daemon::status must not query lockdown"
+        );
+
+        // 2) Daemon::status on Touch ID lock screen (wda_locked=true, NC XML, PasswordProtected=true) -> Locked: locked.
+        wda_locked.store(true, Ordering::SeqCst);
+        passcode_locked.store(true, Ordering::SeqCst);
+        *source_xml.lock().unwrap() = nc_xml.clone();
+        let (txt_locked, data_locked) = ictl_l10n::scope(ictl_l10n::Lang::En, d.status(&mut g)).await;
+        assert!(txt_locked.contains("Locked: locked"), "{txt_locked}");
+        assert_eq!(data_locked.locked, Some(true));
+        assert!(!data_locked.possibly_locked);
+        assert_eq!(lockdown_queries.load(Ordering::SeqCst), 2);
+
+        // 3) Daemon::status on unlocked Notification Center (wda_locked=true, NC XML, PasswordProtected=false) -> unlocked.
+        passcode_locked.store(false, Ordering::SeqCst);
+        let (txt_nc, data_nc) = ictl_l10n::scope(ictl_l10n::Lang::En, d.status(&mut g)).await;
+        assert!(txt_nc.contains("Locked: unlocked"), "{txt_nc}");
+        assert_eq!(data_nc.locked, Some(false));
+        assert_eq!(lockdown_queries.load(Ordering::SeqCst), 3);
+
+        // 4) Daemon::ensure_unlocked (no passcode): Touch ID locked refuses; unlocked NC passes.
+        g.cache.unlocked_at = None;
+        passcode_locked.store(true, Ordering::SeqCst);
+        let err = ictl_l10n::scope(ictl_l10n::Lang::En, d.ensure_unlocked(&mut g)).await.unwrap_err();
+        assert!(err.to_string().contains("locked"), "{err}");
+        assert_eq!(lockdown_queries.load(Ordering::SeqCst), 4);
+
+        passcode_locked.store(false, Ordering::SeqCst);
+        d.ensure_unlocked(&mut g).await.unwrap();
+        assert_eq!(lockdown_queries.load(Ordering::SeqCst), 5);
+
+        // 5) Daemon::wait_for(disappeared=true) with stale WDA (!lock_state_trusted, wda_locked=false) while
+        //    PasswordProtected=true and activeAppInfo still names an unlocked app: must report locked instead of
+        //    falsely claiming the element disappeared.
+        let (fresh_runner, fresh_client, _) =
+            ictl_wda::WdaRunner::attach(transport, Duration::from_secs(2), None).await.unwrap();
+        g.session.runner = Some(fresh_runner);
+        g.session.wda = Some(fresh_client);
+        g.cache.unlocked_at = Some(Instant::now());
+        wda_locked.store(false, Ordering::SeqCst);
+        *active_app.lock().unwrap() = "com.apple.mobiletimer".into();
+        *source_xml.lock().unwrap() = clock_xml;
+        passcode_locked.store(true, Ordering::SeqCst);
+
+        let err_wait = ictl_l10n::scope(
+            ictl_l10n::Lang::En,
+            d.wait_for(&mut g, "Target", &Default::default(), Duration::from_secs(2), true, &mut || true),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_wait.to_string().contains("locked"), "{err_wait}");
+        assert_eq!(lockdown_queries.load(Ordering::SeqCst), 6);
+
+        // Once genuinely unlocked (PasswordProtected=false), wait_for confirms disappeared and warms trust,
+        // so a subsequent wait_for(disappeared=true) makes 0 additional lockdown queries.
+        passcode_locked.store(false, Ordering::SeqCst);
+        let ok_wait = ictl_l10n::scope(
+            ictl_l10n::Lang::En,
+            d.wait_for(&mut g, "Target", &Default::default(), Duration::from_secs(2), true, &mut || true),
+        )
+        .await
+        .unwrap();
+        assert!(ok_wait.contains("Target"), "{ok_wait}");
+        assert!(g.session.wda.as_ref().unwrap().lock_state_trusted());
+        assert_eq!(lockdown_queries.load(Ordering::SeqCst), 7);
+
+        let ok_wait_fast = ictl_l10n::scope(
+            ictl_l10n::Lang::En,
+            d.wait_for(&mut g, "Target", &Default::default(), Duration::from_secs(2), true, &mut || true),
+        )
+        .await
+        .unwrap();
+        assert!(ok_wait_fast.contains("Target"), "{ok_wait_fast}");
+        assert_eq!(
+            lockdown_queries.load(Ordering::SeqCst),
+            7,
+            "trusted unlocked Daemon::wait_for must not query lockdown"
+        );
+
+        mux_task.abort();
+        lockdown_task.abort();
+    }
+
+    #[tokio::test]
+    async fn status_omits_hid_fallback_hint_when_device_lacks_hid() {
+        let d = crate::core::tests::test_daemon("status-hid-hint");
+        let mut g = d.inner.lock().await;
+        g.conn.state = crate::machine::DeviceState::WdaStarting { last_error: None };
+
+        // iOS 26.7.3 (Route::Unavailable): must NOT append iOS 27 HID pasteboard fallback hint.
+        g.conn.info = Some(ictl_device::DeviceInfo { product_version: "26.7.3".into(), ..Default::default() });
+        let (txt_ios26, _) = ictl_l10n::scope(ictl_l10n::Lang::En, d.status(&mut g)).await;
+        assert!(txt_ios26.contains("has no HID fallback"), "{txt_ios26}");
+        assert!(
+            !txt_ios26.contains("Allow Paste") && !txt_ios26.contains("pasted through the pasteboard"),
+            "{txt_ios26}"
+        );
+
+        // iOS 27.2.1 forced to WDA backend (Route::Hid while WDA starting): MUST include needs_wda() hint.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::for_test(dir.path());
+        cfg.ios_backend = crate::config::IosBackend::Wda;
+        let d_wda = Daemon::new(cfg);
+        let mut g_wda = d_wda.inner.lock().await;
+        g_wda.conn.state = crate::machine::DeviceState::WdaStarting { last_error: None };
+        g_wda.conn.info = Some(ictl_device::DeviceInfo { product_version: "27.2.1".into(), ..Default::default() });
+        let (txt_ios27, _) = ictl_l10n::scope(ictl_l10n::Lang::En, d_wda.status(&mut g_wda)).await;
+        assert!(txt_ios27.contains("Allow Paste"), "{txt_ios27}");
+
+        // Error formatting helper obeys hid_fallback too.
+        let err = WdaError::Unavailable(ictl_l10n::text!("断开了", "gone"));
+        ictl_l10n::with_lang(ictl_l10n::Lang::En, || {
+            let no_hid = wda_status_error_text(&err, false, "Daemon: Ready");
+            assert!(!no_hid.contains("Allow Paste"), "{no_hid}");
+            let with_hid = wda_status_error_text(&err, true, "Daemon: Ready");
+            assert!(with_hid.contains("Allow Paste"), "{with_hid}");
+        });
     }
 }

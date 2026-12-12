@@ -151,7 +151,10 @@ impl<T: Transport> WdaClient<T> {
             }
         };
         let (locked, uncertain) = match (wda_locked, sheet) {
-            (true, elements::CoverSheet::NotificationCenter) => (false, false),
+            // WDA 报锁屏、树里只有锁屏日期没有锁标记：可能是解锁后下拉的通知中心，也可能是 Touch ID 机型熄屏/有通知时的锁屏。
+            // 非严格模式（且无 lockdown `PasswordProtected` 佐证时）按通知中心处理；严格模式（确认密码是否解开、确认元素消失）
+            // 拿不准必须按仍锁着处理，与下面 `(false, NotificationCenter)` 一致
+            (true, elements::CoverSheet::NotificationCenter) => (strict, false),
             (true, _) => (true, false),
             (false, elements::CoverSheet::Locked) => {
                 tracing::info!(

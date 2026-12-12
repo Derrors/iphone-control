@@ -411,6 +411,17 @@ impl Device {
     pub fn close_idle_queries(&self) {
         self.kept().drop_idle();
     }
+
+    /// Seeds `Kept::lockdown` with an authenticated `LockdownClient` backed by an in-memory duplex stream so
+    /// downstream workspace tests can exercise lockdown queries (`passcode_locked`) through `Daemon` without TLS.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn seed_kept_lockdown_for_test(&self) -> tokio::io::DuplexStream {
+        let (client_side, server_side) = tokio::io::duplex(8192);
+        let client = LockdownClient::new(Idevice::new(Box::new(client_side), "test-lockdown"));
+        self.kept().lockdown = Some(Held { client: KeptLockdown { client, legacy: false }, used: Instant::now() });
+        server_side
+    }
 }
 
 #[cfg(test)]

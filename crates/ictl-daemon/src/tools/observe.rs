@@ -370,6 +370,7 @@ impl Daemon {
     ) -> crate::error::Result<String> {
         self.ensure_unlocked(g).await?;
         let t0 = Instant::now();
+        let device = g.conn.device().cloned();
         let w = match self.route(g) {
             Route::Wda { client: w, .. } => w,
             Route::Native => {
@@ -393,7 +394,7 @@ impl Daemon {
                 let why = match wait_match(&tree, sel, &desc, disappeared, t0.elapsed()) {
                     Some(result) if !disappeared => return Ok(result),
                     // the lock screen lacks the text too: asked only when it would count as gone
-                    Some(result) => match w.check_lock(None, true).await {
+                    Some(result) => match check_wda_lock(device.as_ref(), w, None, true).await {
                         Ok(c) if c.locked => return Err(wait_locked()),
                         Ok(c) if !c.uncertain => return Ok(result),
                         Ok(_) => Waited::Covered,

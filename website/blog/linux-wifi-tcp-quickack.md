@@ -1,21 +1,21 @@
 ---
-title: "追查 Rust 用户态隧道里的 50 ms 无线延迟底噪：当 iOS Nagle 撞上 Linux 40 ms 延迟 ACK"
-description: "不依赖 tcpdump，在 Rust 用户态 TCP-over-TLS 隧道里逐字节定位 iOS Nagle 与 Linux 40 ms 延迟 ACK 死锁，用一次性的 TCP_QUICKACK 将无线查询 P50 从 52.4 ms 降到 10.1 ms，并验证 macOS 为何不受影响。"
+title: "Wi-Fi 下每个请求多等 40 ms：iOS 的 Nagle 撞上 Linux 的延迟 ACK"
+description: "在 Rust 用户态 TCP-over-TLS 隧道里，不用 tcpdump 找出 Wi-Fi 下每个请求多出的 40 ms：iOS 端开着 Nagle，Linux 端在延迟 ACK。每次非空读后重设 TCP_QUICKACK，P50 从 52.4 ms 降到 10.1 ms；macOS 实测没有这个问题。"
 ---
 
-# 追查 Rust 用户态隧道里的 50 ms 无线延迟底噪：当 iOS Nagle 撞上 Linux 40 ms 延迟 ACK
+# Wi-Fi 下每个请求多等 40 ms：iOS 的 Nagle 撞上 Linux 的延迟 ACK
 
-在给 [iphone-control](https://github.com/Derrors/iphone-control)（一个在 Linux 与 macOS 上免 Xcode、免越狱控制真实 iPhone / iPad 的单二进制 Rust 守护进程）补齐 Linux Wi-Fi 无线控制时，我撞上了一个非常顽固的延迟底噪。
+[iphone-control](https://github.com/Derrors/iphone-control) 是一个单文件的 Rust 守护进程，在 Linux 和 macOS 上通过 USB 或 Wi-Fi 控制真机 iPhone / iPad，不需要 Xcode，也不需要越狱。给 Linux 补 Wi-Fi 控制时，我发现每个请求都比预期慢了四十多毫秒。
 
-我的局域网里，有线 Linux 宿主机到 iPhone 的 Wi-Fi 往返时延（RTT）只有 ~2.9 ms；走 USB 时，经 iOS 17+ CoreDevice 隧道发一次查询只需要 1.0–2.9 ms。但切到 Wi-Fi 后，隧道里完全相同的热查请求，P50 却死死卡在 **52–57 ms**——接近网络 RTT 的 18 倍。
+先看几个数。局域网里，有线接入的 Linux 主机到 iPhone 的 RTT 约 2.9 ms；走 USB 时，经 iOS 17+ 的 CoreDevice 隧道发一次查询要 1.0–2.9 ms。换成 Wi-Fi，同一个查询的 P50 变成了 52–57 ms，差不多是 RTT 的 18 倍。
 
-更反常的是：早先的基准测试里，我把隧道查询和隧道外直连 `lockdownd` 的查询**交替**着跑，当时隧道外 `lockdownd` 只要 **6.5 ms**；可一旦把隧道外 `lockdownd` 改成**连续背靠背**单独跑，它的 P50 也立刻飙到了 **48.6 ms**。
+还有一处对不上。之前的基准测试把隧道内查询和隧道外直连 `lockdownd` 的查询交替着跑，那时 `lockdownd` 只要 6.5 ms；后来把 `lockdownd` 单独拿出来连续跑，P50 也到了 48.6 ms。
 
-这篇文章记录了如何在没有 `tcpdump` 的前提下把停顿定位到单条 TLS 记录与具体字节数、用 10 行 Linux 专属 Rust 代码（`TCP_QUICKACK`）把隧道 P50 从 52.4 ms 压到 **10.1 ms**，以及为什么 macOS 真机实测并不存在这个问题。
+下面是排查过程：没有 `tcpdump` 的情况下，怎么把停顿定位到具体哪条 TLS 记录、多少字节；怎么用十来行只在 Linux 上生效的代码（`TCP_QUICKACK`）把隧道 P50 从 52.4 ms 降到 10.1 ms；以及 macOS 为什么没有这个问题。
 
-## 协议栈：套在 TLS 里的 TCP，再套在外层 TCP 里
+## 协议栈：TCP 套 TLS，再套 TCP
 
-从 iOS 17 起，苹果把开发者和 CoreDevice 服务（无障碍树、HID 触控/按键、截屏、应用启停等）收进了加密的用户态 IPv6 隧道：
+从 iOS 17 开始，开发者服务和 CoreDevice 服务（无障碍树、HID 触控与按键、截屏、启停应用等）都要经过一条加密的用户态 IPv6 隧道：
 
 ```text
 应用层协议（plist / RemoteXPC / DTX）
@@ -24,51 +24,53 @@ description: "不依赖 tcpdump，在 Rust 用户态 TCP-over-TLS 隧道里逐�
               └── 外层 TCP（Linux 内核 TcpStream 经 Wi-Fi 传输）
 ```
 
-走 USB 时，外层传输是 `usbmuxd` 的 Unix 域套接字加 USB bulk 传输，根本不经过内核 TCP 栈，所以稳定在 1.0–2.9 ms。走 Wi-Fi 时，外层则是一条指向手机的普通 `tokio::net::TcpStream`。
+走 USB 时，外层是 `usbmuxd` 的 Unix 域套接字加 USB bulk 传输，不经过内核 TCP，所以一直在 1.0–2.9 ms。走 Wi-Fi 时，外层就是一条连到手机的普通 `tokio::net::TcpStream`。
 
-外层 socket 已经开了 `TCP_NODELAY`，我们维护的 `jktcp` fork 也没实现 Nagle 或延迟 ACK 定时器、每次非空写入都会立即刷出。那每次请求凭空多出来的 40 多毫秒到底耗在了哪一层？
+外层 socket 已经开了 `TCP_NODELAY`；我维护的 `jktcp` fork 也没有实现 Nagle 和延迟 ACK 定时器，非空写入都会立即发出。那多出来的四十多毫秒是在哪一层耗掉的？
 
-## 不用 `tcpdump`，把追踪直接写进 `AsyncRead` / `AsyncWrite`
+## 不用 `tcpdump`：在 `AsyncRead` / `AsyncWrite` 上打点
 
-测试机上没装 `tcpdump`，而且我本来就想看精确的用户态读写事件边界。在 Rust 里，给外层 `TcpStream` 包一层薄的 `AsyncRead` / `AsyncWrite` 探针只需要二十行代码：在每次 `poll_write` 与 `poll_read` 上记下微秒级时间戳和字节数，再用 `getsockopt(IPPROTO_TCP, TCP_INFO)` 直接从内核读出当前连接的 `tcpi_rtt` 与 `tcpi_ato`（延迟 ACK 超时）。
+测试机上没装 `tcpdump`，而且我本来就想看用户态每次读写的边界。给外层 `TcpStream` 包一层 `AsyncRead` / `AsyncWrite`，大约二十行：每次 `poll_write`、`poll_read` 记下微秒时间戳和字节数，再用 `getsockopt(IPPROTO_TCP, TCP_INFO)` 读出内核里这条连接的 `tcpi_rtt` 和 `tcpi_ato`（延迟 ACK 超时）。
 
-在 iPhone（iOS 27.2.1）的 `CoreDeviceProxy` Wi-Fi 隧道上连续跑 20 次 `LockdownClient::get_value("PasswordProtected")`，内核报告 `tcpi_rtt = 2.80–2.97 ms`、`tcpi_ato = 40.00 ms`，而单次耗时 51.50 ms 的外层 socket 事件序列长这样：
+在 iPhone（iOS 27.2.1）的 `CoreDeviceProxy` Wi-Fi 隧道上连续调用 20 次 `LockdownClient::get_value("PasswordProtected")`，内核给出 `tcpi_rtt = 2.80–2.97 ms`、`tcpi_ato = 40.00 ms`。其中一次耗时 51.50 ms，外层 socket 上的事件如下：
 
 ```text
 W(416B @  0.10 ms)  主机发出 1 条 TLS 记录：内层 IPv6+TCP PSH（完整 GetValue plist 请求）
-R( 89B @  3.46 ms)  手机回发 1 条 TLS 记录：
+R( 89B @  3.46 ms)  手机回 1 条 TLS 记录：
                     60B 内层 IPv6+TCP 纯 ACK + 29B TLS 1.2 AEAD 开销 = 89B
-                    ──►【+44.88 ms 停顿】
-R( 93B @ 48.34 ms)  手机吐出：60B IPv6+TCP + 4B plist 长度前缀 + 29B TLS = 93B
-W( 89B @ 48.38 ms)  主机 jktcp 在 0.04 ms 后回发内层纯 ACK（89B）
-R(404B @ 51.42 ms)  手机送达正文：60B IPv6+TCP + 315B plist XML 正文 + 29B TLS = 404B
-W( 89B @ 51.46 ms)  主机 jktcp 回发内层纯 ACK（89B）
+                    ──►【停顿 44.88 ms】
+R( 93B @ 48.34 ms)  手机发来：60B IPv6+TCP + 4B plist 长度前缀 + 29B TLS = 93B
+W( 89B @ 48.38 ms)  0.04 ms 后主机 jktcp 回内层纯 ACK（89B）
+R(404B @ 51.42 ms)  手机发来正文：60B IPv6+TCP + 315B plist XML 正文 + 29B TLS = 404B
+W( 89B @ 51.46 ms)  主机 jktcp 回内层纯 ACK（89B）
 ```
 
-每一个字节都对得严丝合缝，真凶一目了然。
+每条记录的字节数都能逐项对上。问题出在第二条和第三条之间：手机发来一条 89 B 的记录后，隔了 44.88 ms 才发下一条。
 
-## 死锁拆解
+## 这 40 ms 是怎么来的
 
-这是一场教科书级别的 **Nagle × 延迟 ACK 死锁**，又被双层 TCP 封装精准放大：
+这是 Nagle 和延迟 ACK 互相等待的经典情形，而两层 TCP 嵌套让它在每个请求上都会发生：
 
-1. **iOS 服务端开着 Nagle，且把小响应拆成多次写。** 隧道内，手机先发出一条 `60 B` 的内层 TCP 纯 ACK（加上 TLS 1.2 AEAD 封装共 `89 B`），接着再单独写 `4 B` 的 plist 长度前缀（`93 B`），最后写 `315 B` 的 XML 正文（`404 B`）。隧道外 `lockdownd` 也是同款拆分：先写 `33 B`（`4 B` 长度头 + `29 B` TLS），再写 `344 B` 正文。
-2. **Linux 进入了 ping-pong 延迟 ACK 模式（`TCP_ATO_MIN = 40 ms`）。** 主机读到 `R(89B)` 时，Linux 内核把外层 TCP ACK 扣住最多 40 ms，指望主机马上回写数据顺带捎带确认。
-3. **两边互相干等。** 因为 `R(89B)` 只是一条内层 TCP 纯 ACK，`jktcp` 按 TCP 协议绝不能给纯 ACK 再回 ACK，于是外层没有任何写入；而手机侧外层 `CoreDeviceProxy` 开着 Nagle，前一条小包（`89 B`）还没收到确认，便死扣着下一条 `93 B` 长度头不发，直到 Linux 的 40 ms 延迟 ACK 定时器超时。
+1. **iOS 一侧开着 Nagle，而且把很小的响应分成几次写。** 隧道内，手机先发一个 60 B 的内层 TCP 纯 ACK（加上 TLS 1.2 AEAD 封装共 89 B），再单独写 4 B 的 plist 长度前缀（93 B），最后写 315 B 的 XML 正文（404 B）。隧道外的 `lockdownd` 也这样分：先写 33 B（4 B 长度前缀 + 29 B TLS），再写 344 B 正文。
+2. **Linux 处在 ping-pong 延迟 ACK 模式（`TCP_ATO_MIN = 40 ms`）。** 主机收到 `R(89B)` 后，内核把外层 ACK 压住最多 40 ms，等应用写数据时顺带捎上。
+3. **两边都在等对方。** `R(89B)` 只是内层的纯 ACK，TCP 不会对 ACK 再回 ACK，所以 `jktcp` 没有东西要写，外层也就一直没有写入。手机这边，外层 `CoreDeviceProxy` 开着 Nagle，上一个小段（89 B）还没被确认，就压着 93 B 的长度前缀不发。直到 Linux 的 40 ms 定时器到期、ACK 发出，才继续往下走。
 
-另外两个谜团也瞬间水落石出：
+严格来说这不算死锁：定时器到期后总能恢复，代价是每个请求白等 40 ms。
 
-- **为什么 `R(93B) → R(404B)` 没有卡第二次 40 ms？** 因为 `R(93B)` 带着 4 字节内层负载，主机 `jktcp` 在 **0.04 ms** 内就写回了一条内层纯 ACK `W(89B)`。这次外层写操作顺带 **捎带确认（piggyback）了外层 `R(93B)`**，立刻解开了手机侧 Nagle，于是 `R(404B)` 隔了一个 RTT（3.04 ms）就到了。
-- **为什么先前“交替查”隧道外 `lockdownd` 只要 6.5 ms，改成“背靠背”就飙到 48.6 ms？** 与 ~54 ms 的隧道查询交替跑时，两次 `lockdownd` 请求之间天然隔着超过 40 ms 的空闲期，上一次响应的延迟 ACK 早就超时发完，Linux 没有被锁在 ping-pong 模式里；改成连续背靠背查询（间隔 < 40 ms）后立刻进入 ping-pong 模式，在 `R(33B)` 与 `R(344B)` 之间卡满 44.35 ms。而在隧道里，`jktcp` 在每次请求末尾 0.04 ms 回写的 `W(89B)` 会把外层连接直接钉死在 ping-pong 模式，哪怕孤立查一次也必中 40 ms 停顿。
+开头那两处反常现象也能解释了：
 
-iOS 27 的另一条隧道 `RemotePairing`（TLS 1.2 `PSK-AES256-CBC-SHA384`，16 字节块对齐）复现了完全一样的卡顿：`W(469B)` → `R(133B)` → **+44.01 ms** → `R(149B)` → `W(133B)` → `R(453B)`。
+- **`R(93B)` 到 `R(404B)` 为什么没有再停 40 ms？** `R(93B)` 带了 4 字节内层数据，`jktcp` 在 0.04 ms 内回了一个内层 ACK `W(89B)`。这次写入既确认了内层的 4 字节，让手机内层的 Nagle 放行正文；又顺带捎上了外层对 `R(93B)` 的 ACK，外层 Nagle 也不再卡着。所以 `R(404B)` 只隔了一个 RTT（3.04 ms）就到了。
+- **为什么交替跑时直连 `lockdownd` 只要 6.5 ms，连续跑就变成 48.6 ms？** 和一次约 54 ms 的隧道查询交替时，两次 `lockdownd` 请求之间空闲超过 40 ms，上一次的延迟 ACK 早已发出，连接没有停在 ping-pong 模式。连续跑时请求间隔不到 40 ms，连接马上进入 ping-pong 模式，`R(33B)` 和 `R(344B)` 之间停了 44.35 ms。隧道里更糟：`jktcp` 在每个请求末尾 0.04 ms 就回写一个 `W(89B)`，外层连接因此一直处在 ping-pong 模式，哪怕只单独查一次也要停 40 ms。
 
-## 修复：Linux 每次非空读后重设 `TCP_QUICKACK`
+iOS 27 上的另一条隧道 `RemotePairing`（TLS 1.2 `PSK-AES256-CBC-SHA384`，按 16 字节分组对齐）也停在同一个位置：`W(469B)` → `R(133B)` → 停顿 44.01 ms → `R(149B)` → `W(133B)` → `R(453B)`。
 
-我们控制不了苹果 `CoreDeviceProxy` 和 `lockdownd` 的 Nagle 开关，改 `jktcp` 也无济于事（卡顿发生在内核外层 TCP），唯一可控的一侧就是 Linux 接收端的 `TCP_QUICKACK`。
+## 修复：Linux 上每次非空读后重设 `TCP_QUICKACK`
 
-Linux 上有一个很关键的坑：**`TCP_QUICKACK` 不是持久开关，而是一次性的。** 只在 `connect()` 后设一次没有用，内核在后续收发包过程中会自动把它清掉。想阻止 Linux 滑回延迟 ACK ping-pong 模式，必须在每次非空读取完成后重新设置一次。
+苹果的 `CoreDeviceProxy` 和 `lockdownd` 开不开 Nagle，我们管不了；改 `jktcp` 也没用，停顿发生在内核里的外层 TCP。能动的只有 Linux 接收端的 `TCP_QUICKACK`。
 
-在我们维护的 `idevice` fork（[`Derrors/idevice#14`](https://github.com/Derrors/idevice/pull/14)）里，所有无线外层连接都经过 `TrackedSocket`。完整修复就是 `AsyncRead::poll_read` 里的这几行：
+这里有个容易踩的坑：**Linux 的 `TCP_QUICKACK` 不是持久选项，设一次只管一阵。** 只在 `connect()` 之后设一次不够，内核在后续收发中会把它清掉。要让连接不回到 ping-pong 延迟 ACK 模式，得在每次读到数据后重新设一次。
+
+在 `idevice` fork 里（[`Derrors/idevice#14`](https://github.com/Derrors/idevice/pull/14)），所有无线外层连接都经过 `TrackedSocket`，改动就是 `AsyncRead::poll_read` 里这几行：
 
 ```rust
 fn poll_read(
@@ -96,7 +98,7 @@ fn poll_read(
 }
 ```
 
-判断 `buf.filled().len() > before` 可以避开 `Poll::Pending`、错误以及 0 字节 EOF 读。我们还可以在 Linux 本机回环上不接真机直接写回归单测验证内核标志位：
+`buf.filled().len() > before` 这个条件排除了 `Poll::Pending`、出错和 0 字节的 EOF。这个行为可以直接在 Linux 回环上测，不需要真机：
 
 ```rust
 #[cfg(target_os = "linux")]
@@ -130,18 +132,18 @@ async fn tracked_socket_rearms_tcp_quickack_after_non_empty_read() {
 }
 ```
 
-## 实测对比：回归纯 RTT 物理极限
+## 效果：只剩 RTT
 
-加上每次非空读后重设 `TCP_QUICKACK`，单次隧道查询的逐包耗时直接从 51.50 ms 塌缩到 **9.72 ms**：
+每次非空读后重设 `TCP_QUICKACK`，同样一次隧道查询从 51.50 ms 降到 9.72 ms：
 
 ```text
 W(416B @ 0.05 ms) -> R( 89B @ 3.72 ms)  [重设 TCP_QUICKACK -> 立即回外层 ACK]
-                  -> R( 93B @ 5.64 ms)  [+1.92 ms，不再是 +44.88 ms]
+                  -> R( 93B @ 5.64 ms)  [+1.92 ms，原来是 +44.88 ms]
                   -> W( 89B @ 5.65 ms)
                   -> R(404B @ 9.66 ms) -> W(89B @ 9.67 ms)
 ```
 
-Linux 有线宿主机分别对 iPhone（iOS 27.2.1）和 iPad（iPadOS 26.7.3）各连续查询 20 次（先预热 2 次）的完整对比：
+在 Linux 有线主机上，对 iPhone（iOS 27.2.1）和 iPad（iPadOS 26.7.3）各预热 2 次，再连续查询 20 次：
 
 | 链路（Linux 有线主机 → Wi-Fi 设备） | `quickack=false` P50（min / max） | `quickack=true` P50（min / max） | 降幅 |
 |---|---:|---:|---:|
@@ -151,26 +153,26 @@ Linux 有线宿主机分别对 iPhone（iOS 27.2.1）和 iPad（iPadOS 26.7.3）
 | iPad 隧道外直连 `lockdownd` | 52.20 ms（47.88 / 56.62） | **6.51 ms**（5.20 / 15.07） | -45.69 ms（8.0×） |
 | iPad CoreDeviceProxy 隧道 | 56.65 ms（52.69 / 61.02） | **11.67 ms**（10.02 / 13.62） | -44.98 ms（4.9×） |
 
-修复之后，隧道外直连（~6.5 ms）与隧道内（~10.1 ms）剩下的 ~3.5 ms 差距严丝合缝地对应网络物理规律：
+修复后，隧道外直连（约 6.5 ms）和隧道内（约 10.1 ms）还差 3.5 ms 左右，正好是一个 Wi-Fi RTT：
 
-- **隧道外直连 = 2 个 Wi-Fi RTT**：请求 → `33 B` 长度头 → 外层立即 ACK → `344 B` 正文（~6.5 ms）。
-- **隧道内查询 = 3 个 Wi-Fi RTT**：请求 → `89 B` 内层纯 ACK → 外层立即 ACK → `93 B` 长度头 → `89 B` 内层 ACK（解开手机内层 Nagle）→ `404 B` 正文（~10.1 ms）。
+- **隧道外直连是 2 个 RTT**：请求 → 33 B 长度前缀 → 外层 ACK → 344 B 正文，约 6.5 ms。
+- **隧道内是 3 个 RTT**：请求 → 89 B 内层纯 ACK → 外层 ACK → 93 B 长度前缀 → 89 B 内层 ACK（放行手机内层的 Nagle）→ 404 B 正文，约 10.1 ms。
 
-多出来的 ~3.5 ms 恰好是 1 个 Wi-Fi RTT，属于双层 TCP 语义的固有开销，已没有任何人为定时器停顿。
+多出的这个 RTT 是 TCP 套 TCP 本身的开销，定时器造成的等待已经没有了。
 
-## macOS 呢？（以及 `awdl0` 带来的假线索）
+## macOS 呢？顺带排除了 `awdl0` 的干扰
 
-macOS 没有 `TCP_QUICKACK`（有 `TCP_SENDMOREACKS`，且 XNU 默认 `net.inet.tcp.delayed_ack = 3`，采用自适应流式检测）。在盲目往 macOS 移植任何补丁前，我们在 macOS（Darwin 27.2.0，经 Wi-Fi 接入路由器，两跳无线 ICMP RTT 基线 ~7.1 ms）上对两台真机各跑了 `n = 30` 复测：
+macOS 没有 `TCP_QUICKACK`，相近的选项是 `TCP_SENDMOREACKS`；XNU 默认 `net.inet.tcp.delayed_ack = 3`，会根据流量特征自适应决定是否延迟 ACK。在把修复搬到 macOS 之前，我先在 macOS 上测了一遍（Darwin 27.2.0，主机也走 Wi-Fi 接路由器，两跳无线的 ICMP RTT 基线约 7.1 ms），两台设备各 `n = 30`：
 
-- **完全不存在延迟 ACK 死锁。** 隧道内关键区间 `R(89B) → R(93B)` 的 P50 在 iPhone 上是 **6.30 ms**、iPad 上是 **7.11 ms**——恰好 1.0× Wi-Fi RTT，0 ms 延迟 ACK 停顿。开启 `TCP_SENDMOREACKS` 与默认无差异（`6.22 ms` / `6.94 ms`）。
-- **大包突发也不会把 XNU 切进延迟 ACK 坑里。** 为了检验截图这类大包传输是否会触发 `delayed_ack = 3` 的流式检测，我们在同一条隧道上连截两张 PNG（iPhone `240 KB + 286 KB`）后零预热立刻连查 20 次，第 1 次耗时 `22.72 ms`（P50 `26.33 ms`，依然是纯 3 × RTT）。
-- **偶发的 90–110 ms `max` 尖峰是虚惊一场。** 部分轮次里最大值跳到了 90–110 ms，初看很像 macOS 的 100 ms 延迟 ACK 定时器。但纯 ICMP `ping`（无 TCP 参与）同样每 ~500 ms 出现一次 83–93 ms 脉冲，而且逐包时间线里这 ~95 ms 停顿随机落在任意一跳（`W→R1`、`R1→R2` 或 `W2→R3`），而非固定卡在 `R1→R2`。根因是 macOS Wi-Fi / `awdl0` 的离信道扫描，和 TCP 无关。
+- **没有延迟 ACK 造成的停顿。** 隧道内关键的 `R(89B) → R(93B)` 间隔，P50 在 iPhone 上是 6.30 ms，iPad 上是 7.11 ms，就是一个 Wi-Fi RTT。打开 `TCP_SENDMOREACKS` 也没区别（6.22 ms / 6.94 ms）。
+- **大块传输之后也没有。** 为了确认截图这类大块传输会不会让 XNU 的 `delayed_ack = 3` 切到延迟 ACK，我在同一条隧道上连截两张 PNG（iPhone 上分别是 240 KB 和 286 KB），不预热，紧接着查 20 次。第一次 22.72 ms，P50 26.33 ms，仍然是 3 个 RTT。
+- **偶尔出现的 90–110 ms 最大值和 TCP 无关。** 有几轮的 `max` 到了 90–110 ms，乍看像 macOS 的 100 ms 延迟 ACK 定时器。但不经过 TCP 的 ICMP `ping` 也大约每 500 ms 出现一次 83–93 ms 的尖峰；逐包时间线里，这约 95 ms 的停顿随机落在任意一段（`W→R1`、`R1→R2` 或 `W2→R3`），并不固定在 `R1→R2`。原因是 macOS 的 Wi-Fi / `awdl0` 离信道扫描。
 
-因此 `TrackedSocket` 在 macOS 上保持原样（`#[cfg(not(target_os = "linux"))]`）。
+所以 macOS 上的 `TrackedSocket` 保持原样（`#[cfg(not(target_os = "linux"))]`）。
 
-## 几点经验
+## 小结
 
-1. **排查 TCP 卡顿不一定非要 root 和 `tcpdump`。** 在用户态 `AsyncRead`/`AsyncWrite` 边界打微秒时间戳，配合 `getsockopt(TCP_INFO)`，同样可以把停顿精确钉死到单条 TLS 记录和具体字节数。
-2. **Linux 的 `TCP_QUICKACK` 是一次性的。** 当你对接一个不可控、默认开着 Nagle 且把长度头和正文分两次写的对端时，只在建连时设一次 `TCP_QUICKACK` 救不了你，必须在每次非空读之后重设。
-3. **基准测试的发包节奏会改变内核状态机。** 交替查两条连接掩盖了 `lockdownd` 上 42 ms 的延迟 ACK 死锁（因为间隔超过了 Linux 40 ms 定时器），改成连续背靠背查询才让它原形毕露。
-4. **不要凭直觉把 Linux socket 优化搬到 macOS。** Linux 的 ping-pong 延迟 ACK 与 XNU 的 `delayed_ack = 3` 流式检测，在交互式小包上的行为几乎是反着来的。
+1. **查 TCP 停顿不一定要 root 和 `tcpdump`。** 在用户态 `AsyncRead` / `AsyncWrite` 上打微秒时间戳，再配合 `getsockopt(TCP_INFO)`，就能定位到是哪条 TLS 记录、多少字节。
+2. **Linux 的 `TCP_QUICKACK` 只管一次。** 对端不受你控制、开着 Nagle、还把长度前缀和正文分开写时，只在建连时设一次不够，要在每次非空读后重设。
+3. **基准测试的请求节奏会改变内核状态。** 交替查两条连接时，请求间隔超过了 Linux 的 40 ms 定时器，`lockdownd` 上四十多毫秒的停顿被掩盖了；改成连续查询才暴露出来。
+4. **Linux 上的 socket 调优别直接搬到 macOS。** Linux 的 ping-pong 延迟 ACK 和 XNU 的 `delayed_ack = 3` 是两套不同的策略，在交互式小包上的表现差别很大，要分别实测。

@@ -1,21 +1,21 @@
 ---
-title: "Chasing a 50 ms Latency Floor in a Rust Userspace Tunnel: iOS Nagle vs. Linux Delayed ACK"
-description: "How we isolated a 42 ms wireless stall in a Rust userspace TCP-over-TLS tunnel to iOS without tcpdump, fixed it with one-shot Linux TCP_QUICKACK, and verified why macOS does not hit it."
+title: "An Extra 40 ms on Every Wi-Fi Request: iOS Nagle Meets Linux Delayed ACK"
+description: "Tracking down a 40 ms per-request stall in a Rust userspace TCP-over-TLS tunnel without tcpdump: iOS keeps Nagle on, Linux delays the ACK. Re-arming TCP_QUICKACK after each non-empty read cuts P50 from 52.4 ms to 10.1 ms; macOS turns out not to be affected."
 ---
 
-# Chasing a 50 ms Latency Floor in a Rust Userspace Tunnel: iOS Nagle vs. Linux Delayed ACK
+# An Extra 40 ms on Every Wi-Fi Request: iOS Nagle Meets Linux Delayed ACK
 
-While adding Linux Wi-Fi support to [iphone-control](https://github.com/Derrors/iphone-control) — a single-binary Rust daemon that controls physical iPhones and iPads over USB or Wi-Fi without Xcode or jailbreak — I ran into a stubborn latency floor.
+[iphone-control](https://github.com/Derrors/iphone-control) is a single-binary Rust daemon that controls physical iPhones and iPads over USB or Wi-Fi from Linux and macOS, with no Xcode and no jailbreak. While adding Wi-Fi support on Linux, I noticed every request was taking about 40 ms longer than it should.
 
-On my LAN, the Wi-Fi round-trip time from a wired Linux host to an iPhone is ~2.9 ms. Over USB, a single query through the iOS 17+ CoreDevice tunnel takes 1.0–2.9 ms. Over Wi-Fi, the exact same query inside the tunnel had a P50 of **52–57 ms** — roughly 18× the network RTT.
+Some numbers first. On my LAN, the round-trip time from a wired Linux host to the iPhone is about 2.9 ms. Over USB, one query through the iOS 17+ CoreDevice tunnel takes 1.0–2.9 ms. Over Wi-Fi, the same query had a P50 of 52–57 ms, roughly 18 times the RTT.
 
-Even stranger: in an earlier benchmark that alternated tunnel queries with direct `lockdownd` queries outside the tunnel, direct `lockdownd` clocked in at **6.5 ms**. When I benchmarked direct `lockdownd` back-to-back on its own, it suddenly jumped to **48.6 ms** too.
+Something else didn't add up. An earlier benchmark alternated tunnel queries with direct `lockdownd` queries outside the tunnel, and direct `lockdownd` took 6.5 ms. When I ran direct `lockdownd` back-to-back on its own, its P50 went up to 48.6 ms as well.
 
-This post walks through how we isolated the cause down to single TLS records without `tcpdump`, fixed it in 10 lines of Linux-only Rust (`TCP_QUICKACK`), cut tunnel P50 latency from 52.4 ms to **10.1 ms**, and verified why macOS doesn't hit the same stall.
+This post covers how I traced the stall to a specific TLS record and byte count without `tcpdump`, how about ten lines of Linux-only code (`TCP_QUICKACK`) brought tunnel P50 from 52.4 ms down to 10.1 ms, and why macOS doesn't have the problem.
 
 ## The stack: TCP inside TLS inside TCP
 
-Since iOS 17, Apple moved developer and CoreDevice services (accessibility tree, HID input, screen capture, app launch) behind an encrypted userspace IPv6 tunnel:
+Since iOS 17, developer and CoreDevice services (accessibility tree, HID touch and key input, screen capture, app launch and termination) go through an encrypted userspace IPv6 tunnel:
 
 ```text
 Application protocol (plist / RemoteXPC / DTX)
@@ -24,51 +24,53 @@ Application protocol (plist / RemoteXPC / DTX)
               └── Outer TCP (Linux kernel TcpStream over Wi-Fi)
 ```
 
-Over USB, the outer transport is `usbmuxd` over a Unix domain socket and USB bulk transfers — there is no outer kernel TCP stack, which is why USB stayed at 1.0–2.9 ms. Over Wi-Fi, the outer transport is a regular `tokio::net::TcpStream` to the phone.
+Over USB, the outer transport is `usbmuxd` on a Unix domain socket plus USB bulk transfers. The kernel TCP stack isn't involved, which is why USB stays at 1.0–2.9 ms. Over Wi-Fi, the outer transport is an ordinary `tokio::net::TcpStream` to the phone.
 
-Our outer socket already had `TCP_NODELAY` enabled, and our fork of `jktcp` flushes non-empty writes immediately with no Nagle algorithm and no delayed-ACK timer. So where were 40+ milliseconds disappearing on every single request?
+The outer socket already had `TCP_NODELAY` set, and my fork of `jktcp` implements neither Nagle nor a delayed-ACK timer, so every non-empty write goes out immediately. Where were the extra 40-odd milliseconds going?
 
-## Tracing single TLS records without `tcpdump`
+## Tracing reads and writes without `tcpdump`
 
-I didn't have `tcpdump` installed on the test host, and I wanted to see exact read/write boundaries anyway. In Rust, wrapping the outer `TcpStream` with a thin `AsyncRead` / `AsyncWrite` logger takes twenty lines: record a microsecond timestamp and byte count on every `poll_write` and `poll_read`, and read `getsockopt(IPPROTO_TCP, TCP_INFO)` from the kernel to inspect `tcpi_rtt` and `tcpi_ato` (the ACK timeout).
+The test host didn't have `tcpdump`, and I wanted the exact userspace read/write boundaries anyway. Wrapping the outer `TcpStream` in an `AsyncRead` / `AsyncWrite` shim takes about twenty lines: log a microsecond timestamp and byte count on every `poll_write` and `poll_read`, and call `getsockopt(IPPROTO_TCP, TCP_INFO)` to read the connection's `tcpi_rtt` and `tcpi_ato` (delayed-ACK timeout) from the kernel.
 
-Running 20 consecutive `LockdownClient::get_value("PasswordProtected")` calls over the `CoreDeviceProxy` Wi-Fi tunnel on an iPhone (iOS 27.2.1) produced `tcpi_rtt = 2.80–2.97 ms`, `tcpi_ato = 40.00 ms`, and this exact outer-socket event trace for a single 51.50 ms request:
+I ran 20 consecutive `LockdownClient::get_value("PasswordProtected")` calls over the `CoreDeviceProxy` Wi-Fi tunnel to an iPhone (iOS 27.2.1). The kernel reported `tcpi_rtt = 2.80–2.97 ms` and `tcpi_ato = 40.00 ms`. Here are the outer socket events for one request that took 51.50 ms:
 
 ```text
 W(416B @  0.10 ms)  Host writes 1 TLS record: inner IPv6+TCP PSH (full GetValue plist request)
 R( 89B @  3.46 ms)  Phone replies with 1 TLS record:
                     60B inner IPv6+TCP pure ACK + 29B TLS 1.2 AEAD overhead = 89B
-                    ──► [+44.88 ms stall]
+                    ──► [44.88 ms stall]
 R( 93B @ 48.34 ms)  Phone sends: 60B IPv6+TCP + 4B plist length prefix + 29B TLS = 93B
 W( 89B @ 48.38 ms)  Host jktcp sends inner pure ACK (89B) 0.04 ms later
 R(404B @ 51.42 ms)  Phone sends: 60B IPv6+TCP + 315B plist XML body + 29B TLS = 404B
 W( 89B @ 51.46 ms)  Host jktcp sends inner pure ACK (89B)
 ```
 
-Every byte is accounted for, and the culprit is staring right at us.
+Every record's byte count adds up. The problem is between the second and third lines: after the phone sends an 89-byte record, it waits 44.88 ms before sending the next one.
 
-## Anatomy of the deadlock
+## Where the 40 ms comes from
 
-This is a textbook **Nagle × Delayed-ACK deadlock**, amplified by TCP-over-TCP framing:
+This is the classic Nagle versus delayed-ACK standoff, and the nested TCP layers make it happen on every request:
 
-1. **iOS keeps Nagle enabled on the server side and splits small replies across multiple writes.** Inside the tunnel, the phone first emits a `60 B` inner TCP pure ACK (`89 B` on the wire after TLS 1.2 AEAD framing), then writes the `4 B` plist length prefix (`93 B`), then the `315 B` XML body (`404 B`). Outside the tunnel, `lockdownd` does the same split: a `33 B` TLS record (`4 B` header + `29 B` TLS) followed by a `344 B` body record.
-2. **Linux enters ping-pong delayed-ACK mode (`TCP_ATO_MIN = 40 ms`).** When the host reads `R(89B)`, Linux holds back the outer TCP ACK for up to 40 ms hoping the host will write something back to piggyback on.
-3. **Neither side moves.** Because `R(89B)` is only an inner TCP pure ACK, `jktcp` has nothing to send back — TCP does not ACK an ACK. Meanwhile, the phone's outer `CoreDeviceProxy` socket has Nagle enabled and an unacknowledged small segment (`89 B`) in flight, so it refuses to transmit the `93 B` length prefix until Linux's 40 ms delayed-ACK timer expires.
+1. **iOS has Nagle enabled and splits small replies into several writes.** Inside the tunnel, the phone first sends a 60-byte inner TCP pure ACK (89 bytes after TLS 1.2 AEAD framing), then writes the 4-byte plist length prefix on its own (93 bytes), then the 315-byte XML body (404 bytes). Outside the tunnel, `lockdownd` splits the same way: a 33-byte record (4-byte prefix + 29 bytes of TLS), then a 344-byte body.
+2. **Linux is in ping-pong delayed-ACK mode (`TCP_ATO_MIN = 40 ms`).** When the host receives `R(89B)`, the kernel holds the outer ACK for up to 40 ms, expecting the application to write something it can piggyback on.
+3. **Each side waits for the other.** `R(89B)` is only an inner pure ACK, and TCP doesn't ACK an ACK, so `jktcp` has nothing to send and the outer socket sees no write. On the phone, the outer `CoreDeviceProxy` socket has Nagle on and an unacknowledged small segment (89 bytes) in flight, so it holds back the 93-byte length prefix. Things only move again when Linux's 40 ms timer fires and the ACK goes out.
 
-Two secondary mysteries immediately clicked into place as well:
+Strictly speaking this isn't a deadlock: the timer always breaks it. The cost is 40 ms of dead time on every request.
 
-- **Why doesn't `R(93B) → R(404B)` stall for a *second* 40 ms?** Because `R(93B)` carries 4 bytes of inner payload. `jktcp` replies with an inner pure ACK `W(89B)` within **0.04 ms**. That outer `write` piggybacks the outer TCP ACK for `R(93B)`, immediately releasing Nagle on the phone so `R(404B)` arrives one RTT (3.04 ms) later.
-- **Why did alternating direct `lockdownd` queries take 6.5 ms while back-to-back queries took 48.6 ms?** When alternated with a ~54 ms tunnel query, the idle gap between two `lockdownd` requests exceeded Linux's 40 ms delayed-ACK timer, so the previous ACK had already fired and Linux never locked into ping-pong mode. Back-to-back queries (< 40 ms apart) immediately tripped ping-pong mode and stalled 44.35 ms between `R(33B)` and `R(344B)`. Inside the tunnel, `jktcp`'s 0.04 ms `W(89B)` write forces the outer connection into ping-pong mode on *every* query, so even isolated requests hit the 40 ms wall.
+That also explains the two oddities from earlier:
 
-The alternate iOS 27 `RemotePairing` tunnel (TLS 1.2 `PSK-AES256-CBC-SHA384`, 16-byte block alignment) showed the exact same stall: `W(469B)` → `R(133B)` → **+44.01 ms** → `R(149B)` → `W(133B)` → `R(453B)`.
+- **Why is there no second 40 ms stall between `R(93B)` and `R(404B)`?** `R(93B)` carries 4 bytes of inner payload, so `jktcp` answers with an inner ACK, `W(89B)`, within 0.04 ms. That write acknowledges the 4 inner bytes, which lets the phone's inner Nagle release the body, and it also carries the outer ACK for `R(93B)`, so outer Nagle stops holding anything back. `R(404B)` arrives one RTT (3.04 ms) later.
+- **Why did direct `lockdownd` take 6.5 ms when alternated but 48.6 ms back-to-back?** Alternating with a ~54 ms tunnel query left more than 40 ms of idle time between two `lockdownd` requests, so the previous delayed ACK had already gone out and the connection never stayed in ping-pong mode. Back-to-back requests arrive less than 40 ms apart, so the connection enters ping-pong mode right away and stalls 44.35 ms between `R(33B)` and `R(344B)`. The tunnel is worse: `jktcp` writes `W(89B)` 0.04 ms after the end of every request, which keeps the outer connection in ping-pong mode permanently, so even a single isolated query hits the 40 ms stall.
 
-## The fix: re-arming `TCP_QUICKACK` on Linux reads
+The other iOS 27 tunnel, `RemotePairing` (TLS 1.2 `PSK-AES256-CBC-SHA384`, 16-byte block alignment), stalls at the same point: `W(469B)` → `R(133B)` → 44.01 ms stall → `R(149B)` → `W(133B)` → `R(453B)`.
 
-We cannot turn off Nagle on Apple's `CoreDeviceProxy` or `lockdownd` daemons, and modifying `jktcp` cannot help because the stall lives in the outer kernel TCP layer. That leaves the Linux receiver side: `TCP_QUICKACK`.
+## The fix: re-arm `TCP_QUICKACK` after each read on Linux
 
-One critical Linux quirk: **`TCP_QUICKACK` is not a sticky socket option.** Setting it once after `connect()` does not last — the kernel clears quickack mode again as normal TCP heuristics run. To prevent Linux from slipping back into delayed-ACK ping-pong mode, you have to re-arm `TCP_QUICKACK` after every non-empty read.
+We can't turn off Nagle in Apple's `CoreDeviceProxy` or `lockdownd`, and changing `jktcp` won't help because the stall happens in the kernel's outer TCP. The one thing we control is the Linux receiver, through `TCP_QUICKACK`.
 
-In our `idevice` fork ([`Derrors/idevice#14`](https://github.com/Derrors/idevice/pull/14)), every wireless connection passes through `TrackedSocket`. Here is the entire fix in `AsyncRead::poll_read`:
+The catch: **on Linux, `TCP_QUICKACK` isn't a persistent option.** Setting it once after `connect()` isn't enough, because the kernel clears it again as traffic flows. To keep the connection out of ping-pong delayed-ACK mode, you have to set it again after every read that returns data.
+
+In my `idevice` fork ([`Derrors/idevice#14`](https://github.com/Derrors/idevice/pull/14)), every wireless outer connection goes through `TrackedSocket`. The whole change is these lines in `AsyncRead::poll_read`:
 
 ```rust
 fn poll_read(
@@ -96,7 +98,7 @@ fn poll_read(
 }
 ```
 
-Checking `buf.filled().len() > before` ensures we skip the `setsockopt` on `Poll::Pending`, errors, and 0-byte EOF reads. We can also unit-test the kernel flag directly on Linux loopback without a physical phone:
+The `buf.filled().len() > before` check skips the `setsockopt` call on `Poll::Pending`, on errors, and on 0-byte EOF reads. The behavior can be tested on Linux loopback, no phone needed:
 
 ```rust
 #[cfg(target_os = "linux")]
@@ -130,18 +132,18 @@ async fn tracked_socket_rearms_tcp_quickack_after_non_empty_read() {
 }
 ```
 
-## Results: back to pure RTT physics
+## Results: only the RTTs are left
 
-With `TCP_QUICKACK` re-armed after each non-empty read, the outer trace collapsed from 51.50 ms to **9.72 ms**:
+With `TCP_QUICKACK` re-armed after each non-empty read, the same tunnel query drops from 51.50 ms to 9.72 ms:
 
 ```text
 W(416B @ 0.05 ms) -> R( 89B @ 3.72 ms)  [re-arm TCP_QUICKACK -> immediate outer ACK]
-                  -> R( 93B @ 5.64 ms)  [+1.92 ms instead of +44.88 ms]
+                  -> R( 93B @ 5.64 ms)  [+1.92 ms, was +44.88 ms]
                   -> W( 89B @ 5.65 ms)
                   -> R(404B @ 9.66 ms) -> W(89B @ 9.67 ms)
 ```
 
-Across 20 back-to-back queries (`n = 20`, 2 warmup calls) on both an iPhone (iOS 27.2.1) and an iPad (iPadOS 26.7.3) from the Linux host:
+From the wired Linux host, I ran 2 warmup calls and then 20 back-to-back queries against an iPhone (iOS 27.2.1) and an iPad (iPadOS 26.7.3):
 
 | Link (Linux wired host → Wi-Fi device) | `quickack=false` P50 (min / max) | `quickack=true` P50 (min / max) | Reduction |
 |---|---:|---:|---:|
@@ -151,26 +153,26 @@ Across 20 back-to-back queries (`n = 20`, 2 warmup calls) on both an iPhone (iOS
 | iPad direct `lockdownd` | 52.20 ms (47.88 / 56.62) | **6.51 ms** (5.20 / 15.07) | -45.69 ms (8.0×) |
 | iPad CoreDeviceProxy tunnel | 56.65 ms (52.69 / 61.02) | **11.67 ms** (10.02 / 13.62) | -44.98 ms (4.9×) |
 
-The remaining ~3.5 ms difference between direct `lockdownd` (~6.5 ms) and the tunnel (~10.1 ms) now matches wire physics to the millisecond:
+After the fix, direct `lockdownd` (~6.5 ms) and the tunnel (~10.1 ms) still differ by about 3.5 ms, which is one Wi-Fi RTT:
 
-- **Direct `lockdownd` = 2 Wi-Fi RTTs**: request → `33 B` header → outer ACK → `344 B` body (~6.5 ms).
-- **Inside the tunnel = 3 Wi-Fi RTTs**: request → `89 B` inner pure ACK → outer ACK → `93 B` header → `89 B` inner ACK (unlocking iOS's inner Nagle) → `404 B` body (~10.1 ms).
+- **Direct `lockdownd` takes 2 RTTs**: request → 33-byte length prefix → outer ACK → 344-byte body, about 6.5 ms.
+- **The tunnel takes 3 RTTs**: request → 89-byte inner pure ACK → outer ACK → 93-byte length prefix → 89-byte inner ACK (releasing the phone's inner Nagle) → 404-byte body, about 10.1 ms.
 
-That extra ~3.5 ms is exactly one Wi-Fi RTT — the irreducible cost of nested TCP with zero timer stalls left.
+That extra RTT is the inherent cost of running TCP over TCP. The timer-driven waits are gone.
 
-## What about macOS? (And a red herring from `awdl0`)
+## What about macOS? (And a false lead from `awdl0`)
 
-macOS doesn't have `TCP_QUICKACK` (it has `TCP_SENDMOREACKS`, and XNU's default `net.inet.tcp.delayed_ack = 3` uses adaptive streaming detection). Before porting any workaround blindly, I ran the same probe on a macOS host (Darwin 27.2.0, connected over Wi-Fi so the baseline two-hop ICMP RTT was ~7.1 ms) across both the iPhone and iPad (`n = 30`):
+macOS has no `TCP_QUICKACK`; the closest option is `TCP_SENDMOREACKS`. XNU defaults to `net.inet.tcp.delayed_ack = 3`, which decides adaptively whether to delay ACKs based on the traffic pattern. Before porting anything, I ran the same probe on a macOS host (Darwin 27.2.0, itself on Wi-Fi, so the two-hop ICMP RTT baseline was about 7.1 ms) against both devices, `n = 30` each:
 
-- **No delayed-ACK deadlock at all.** The critical `R(89B) → R(93B)` gap inside the tunnel had a P50 of **6.30 ms** on iPhone and **7.11 ms** on iPad — exactly 1.0× Wi-Fi RTT, 0 ms of delayed-ACK stall. Enabling `TCP_SENDMOREACKS` made no difference (`6.22 ms` / `6.94 ms`).
-- **Even bulk transfers didn't trip it.** To check whether large bursts would flip XNU's `delayed_ack = 3` heuristic into delayed-ACK mode, I pulled two full PNG screenshots (240 KB + 286 KB on iPhone) over the same tunnel and immediately ran 20 queries with zero warmup. The very first query finished in `22.72 ms` (P50 `26.33 ms`, still pure 3 × RTT).
-- **The 90–110 ms `max` spikes were a red herring.** Several runs showed occasional `max` latencies around 90–110 ms, which at first glance looked suspiciously like macOS's 100 ms delayed-ACK timer. Checking plain ICMP `ping` (no TCP involved) showed the exact same 83–93 ms spikes every ~500 ms, and in the packet traces those ~95 ms stalls landed randomly on any hop (`W→R1`, `R1→R2`, or `W2→R3`) rather than exclusively on `R1→R2`. It was macOS Wi-Fi / `awdl0` off-channel scanning, not TCP.
+- **No delayed-ACK stall.** The critical `R(89B) → R(93B)` gap inside the tunnel had a P50 of 6.30 ms on the iPhone and 7.11 ms on the iPad: one Wi-Fi RTT and nothing more. Turning on `TCP_SENDMOREACKS` made no difference (6.22 ms / 6.94 ms).
+- **Not after bulk transfers either.** To see whether a large transfer such as a screenshot would push XNU's `delayed_ack = 3` heuristic into delaying ACKs, I pulled two PNG screenshots over the same tunnel (240 KB and 286 KB on the iPhone), then immediately ran 20 queries with no warmup. The first took 22.72 ms and the P50 was 26.33 ms, still 3 RTTs.
+- **The occasional 90–110 ms maximums had nothing to do with TCP.** A few runs had a `max` of 90–110 ms, which at first looked like macOS's 100 ms delayed-ACK timer. But plain ICMP `ping`, with no TCP involved, showed 83–93 ms spikes about every 500 ms, and in the per-packet traces the ~95 ms stalls landed on any hop at random (`W→R1`, `R1→R2`, or `W2→R3`) instead of always on `R1→R2`. The cause was off-channel scanning by macOS Wi-Fi / `awdl0`.
 
-So `TrackedSocket` stays untouched on macOS (`#[cfg(not(target_os = "linux"))]`).
+So `TrackedSocket` is unchanged on macOS (`#[cfg(not(target_os = "linux"))]`).
 
 ## Takeaways
 
-1. **You don't always need root or `tcpdump` to find TCP stalls.** Timestamping `AsyncRead`/`AsyncWrite` boundaries alongside `getsockopt(TCP_INFO)` lets you pin a stall to the exact TLS record and byte count from userspace.
-2. **On Linux, `TCP_QUICKACK` is one-shot.** If you talk to a peer you don't control that leaves Nagle on and writes length prefixes separately from payloads, setting `TCP_QUICKACK` once on connect won't save you — re-arm it after each non-empty read.
-3. **Benchmark pacing changes kernel state machines.** Alternating two connections hid a 42 ms delayed-ACK bug on `lockdownd` because the gap between requests exceeded Linux's 40 ms timer; running back-to-back exposed it immediately.
-4. **Verify OS heuristics separately before porting socket tweaks.** Linux's ping-pong delayed-ACK mode and macOS XNU's `delayed_ack = 3` streaming detector behave almost inversely on small interactive packets.
+1. **You don't always need root or `tcpdump` to find a TCP stall.** Microsecond timestamps at the `AsyncRead` / `AsyncWrite` boundary, together with `getsockopt(TCP_INFO)`, are enough to pin it to a specific TLS record and byte count from userspace.
+2. **On Linux, `TCP_QUICKACK` only lasts for a while.** If the peer is out of your control, has Nagle on, and writes length prefixes separately from payloads, setting `TCP_QUICKACK` once at connect time isn't enough. Set it again after every non-empty read.
+3. **Benchmark pacing changes kernel state.** Alternating between two connections spaced `lockdownd` requests more than 40 ms apart, which hid its 40-odd ms stall. Running the queries back-to-back exposed it.
+4. **Don't carry Linux socket tuning over to macOS without measuring.** Linux's ping-pong delayed-ACK mode and XNU's `delayed_ack = 3` are different policies and behave very differently on small interactive packets.

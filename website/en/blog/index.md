@@ -1,11 +1,11 @@
 ---
 title: Engineering Blog
-description: Real-device protocol deep dives, Linux/macOS networking postmortems, and Rust systems engineering notes from building iphone-control.
+description: Notes on iOS device protocols, Linux/macOS networking, and Rust systems programming from building iphone-control.
 ---
 
 # Engineering Blog
 
-Deep dives into iOS protocols, Linux/macOS networking, and Rust systems engineering from building `iphone-control`.
+Notes on iOS protocols, Linux/macOS networking, and Rust systems programming from building `iphone-control`, with the debugging steps and measurements behind them.
 
-- **[Chasing a 50 ms Latency Floor in a Rust Userspace Tunnel: iOS Nagle vs. Linux Delayed ACK](./linux-wifi-tcp-quickack)** *(2026-12-13)*  
-  Pinpointing a 42 ms wireless stall to single TLS records without `tcpdump`, fixing it with one-shot Linux `TCP_QUICKACK` (52.4 ms → 10.1 ms P50), and verifying why macOS doesn't hit the same deadlock.
+- **[An Extra 40 ms on Every Wi-Fi Request: iOS Nagle Meets Linux Delayed ACK](./linux-wifi-tcp-quickack)** *(2026-12-13)*  
+  Tracing a 40 ms per-request stall to individual TLS records without `tcpdump`, fixing it by re-arming `TCP_QUICKACK` on Linux (P50 52.4 ms → 10.1 ms), and checking why macOS isn't affected.

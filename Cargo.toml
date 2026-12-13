@@ -64,7 +64,7 @@ idevice = { version = "=0.1.68", default-features = false, features = [
     "heartbeat",
 ] }
 # transport-streamable-http-server：控制台的 /mcp（MCP over HTTP）
-rmcp = { version = "=3.12.1", features = ["server", "transport-io", "transport-streamable-http-server"] }
+rmcp = { version = "=3.13.0", features = ["server", "transport-io", "transport-streamable-http-server"] }
 # Already in the dependency tree via `rmcp` / `tokio-stream`; needed to implement `SessionManager` wrapper.
 futures-core = "=0.3.34"
 http = "=1.6.0"

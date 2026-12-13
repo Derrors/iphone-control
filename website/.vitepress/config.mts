@@ -58,12 +58,13 @@ export default defineConfig({
       ? 'iphone-control: Let AI agents operate real iPhones and iPads over USB or Wi-Fi'
       : 'iphone-control：让 AI agent 通过 USB 或 Wi-Fi 操作真实的 iPhone 与 iPad'
 
+    const isBlogArticle = baseRel.startsWith('blog/') && baseRel !== 'blog/'
     const heads: HeadConfig[] = [
       ['link', { rel: 'canonical', href: canonical }],
       ['link', { rel: 'alternate', hreflang: 'zh-CN', href: zhUrl }],
       ['link', { rel: 'alternate', hreflang: 'en', href: enUrl }],
       ['link', { rel: 'alternate', hreflang: 'x-default', href: enUrl }],
-      ['meta', { property: 'og:type', content: 'website' }],
+      ['meta', { property: 'og:type', content: isBlogArticle ? 'article' : 'website' }],
       ['meta', { property: 'og:site_name', content: 'iphone-control' }],
       ['meta', { property: 'og:locale', content: isEn ? 'en_US' : 'zh_CN' }],
       ['meta', { property: 'og:locale:alternate', content: isEn ? 'zh_CN' : 'en_US' }],
@@ -117,6 +118,7 @@ export default defineConfig({
           { text: '首页', link: '/' },
           { text: '指南', link: '/guide/what-is-iphone-control' },
           { text: '场景与对比', link: '/guide/use-cases' },
+          { text: '工程博客', link: '/blog/' },
           { text: '更新日志', link: `${repo}/blob/main/CHANGELOG.zh-CN.md` },
         ],
         sidebar: [
@@ -156,6 +158,13 @@ export default defineConfig({
             items: [{ text: '常见问题', link: '/troubleshoot/faq' }],
           },
           {
+            text: '工程博客',
+            items: [
+              { text: '全部文章', link: '/blog/' },
+              { text: 'Wi-Fi 50 ms 延迟与 TCP_QUICKACK', link: '/blog/linux-wifi-tcp-quickack' },
+            ],
+          },
+          {
             text: '参与开发',
             items: [
               { text: '贡献指南', link: `${repo}/blob/main/CONTRIBUTING.md` },
@@ -185,6 +194,7 @@ export default defineConfig({
           { text: 'Home', link: '/en/' },
           { text: 'Guide', link: '/en/guide/what-is-iphone-control' },
           { text: 'Use Cases', link: '/en/guide/use-cases' },
+          { text: 'Blog', link: '/en/blog/' },
           { text: 'Changelog', link: `${repo}/blob/main/CHANGELOG.md` },
         ],
         sidebar: [
@@ -222,6 +232,13 @@ export default defineConfig({
           {
             text: 'Troubleshooting',
             items: [{ text: 'FAQ', link: '/en/troubleshoot/faq' }],
+          },
+          {
+            text: 'Engineering Blog',
+            items: [
+              { text: 'All Posts', link: '/en/blog/' },
+              { text: 'Wi-Fi 50 ms Stall & TCP_QUICKACK', link: '/en/blog/linux-wifi-tcp-quickack' },
+            ],
           },
           {
             text: 'Development',

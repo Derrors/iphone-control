@@ -645,6 +645,8 @@ pub fn encode_int_dict(entries: &[(&str, i64)]) -> Vec<u8> {
 pub enum Param {
     Int(i64),
     Ints(Vec<i64>),
+    /// An `NSValue` holding a CGPoint: x, y
+    Point(f64, f64),
 }
 
 /// An element as the phone names it: its process and an ID unique within it
@@ -704,6 +706,16 @@ pub fn encode_request(
                         a.insert("NS.objects".into(), Value::Array(items));
                         a.insert("$class".into(), Value::Uid(class));
                         w.add(Value::Dictionary(a))
+                    }
+                    Param::Point(x, y) => {
+                        // as NSKeyedArchiver writes `+[NSValue valueWithCGPoint:]`
+                        let text = w.add(Value::String(format!("{{{x}, {y}}}")));
+                        let class = w.class("NSValue");
+                        let mut v = Dictionary::new();
+                        v.insert("NS.pointval".into(), Value::Uid(text));
+                        v.insert("NS.special".into(), Value::Integer(1.into()));
+                        v.insert("$class".into(), Value::Uid(class));
+                        w.add(Value::Dictionary(v))
                     }
                 })
             })
@@ -849,6 +861,17 @@ mod tests {
         let (_, took) = decode_within(&bytes, usize::MAX).unwrap();
         assert!(decode_within(&bytes, took).is_ok());
         assert!(decode_within(&bytes, took - 1).is_err());
+    }
+
+    #[test]
+    fn a_point_parameter_is_an_nsvalue() {
+        let b = encode_request(6, 0, None, &[("point", Param::Point(44.0, 48.5)), ("displayId", Param::Int(2))], 2);
+        let r = decode(&b).unwrap();
+        assert_eq!(r.field("requestType"), Some(&Obj::Int(6)));
+        assert_eq!(r.field("translation"), Some(&Obj::Null));
+        let p = r.field("parameters").unwrap();
+        assert_eq!(p.field("point"), Some(&Obj::Point(44.0, 48.5)));
+        assert_eq!(p.field("displayId"), Some(&Obj::Int(2)));
     }
 
     #[test]

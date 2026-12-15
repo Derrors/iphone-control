@@ -15,6 +15,9 @@ debug-cmds = ["idevice/tunnel_mtu_probe"]
 test-hooks = []
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
+ictl-fs.workspace = true
 ictl-ax.workspace = true
 ictl-types.workspace = true
 ictl-ui.workspace = true
@@ -30,11 +33,13 @@ reqwest.workspace = true
 mdns-sd.workspace = true
 libc.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2.workspace = true
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 ictl-fs = { workspace = true, features = ["test-hooks"] }
 base64.workspace = true
-serde_json.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 tempfile.workspace = true

@@ -44,6 +44,7 @@ idevice = { version = "=0.1.68", default-features = false, features = [
     "amfi",
     "afc",
     "core_device_proxy",
+    "remote_pairing",
     "tunnel_tcp_stack",
     "rsd",
     "xpc",
@@ -120,6 +121,7 @@ x509-certificate = "=0.24.0"
 zip = { version = "=9.9.0", default-features = false, features = ["deflate"] }
 regex = "=1.13.2"
 libc = "=0.2.191"
+socket2 = { version = "=0.6.5", features = ["all"] }
 sha2 = "=0.11.3"
 semver = "=1.0.28"
 tempfile = "=3.27.0"

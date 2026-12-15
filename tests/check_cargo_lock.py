@@ -5,7 +5,7 @@
 Guards ADR D25 (vendor/apple-codesign feature trimming): ensures transitive crates pruned
 by `apple-codesign` `default-features = false` (notably `spake2` / `curve25519-dalek` for
 RUSTSEC-2026-0620 and `p256` / `elliptic-curve` / `crypto-bigint < 0.7` for RUSTSEC-2026-0387)
-cannot silently flow back into the workspace lockfile. No dependencies beyond the standard library.
+cannot silently flow back into the workspace lockfile at vulnerable versions. No dependencies beyond the standard library.
 """
 
 import os
@@ -16,7 +16,6 @@ LOCK = os.path.join(ROOT, "Cargo.lock")
 
 FORBIDDEN_CRATES = (
     "spake2",
-    "curve25519-dalek",
     "p256",
     "elliptic-curve",
     "apple-xar",
@@ -68,6 +67,13 @@ def main() -> int:
         versions = [v for n, v in packages if n == forbidden]
         if versions:
             violations.append(f"forbidden crate `{forbidden}` present in Cargo.lock: {versions}")
+
+    # RemotePairing uses Ed25519 and X25519 through idevice. Only allow the reviewed
+    # patched version. The unused signing stack (spake2) stays forbidden.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0620.html
+    unreviewed = [v for n, v in packages if n == "curve25519-dalek" and v != "5.1.0"]
+    if unreviewed:
+        violations.append(f"unapproved curve25519-dalek versions: {unreviewed}")
 
     legacy_cb = [
         v for n, v in packages if n == "crypto-bigint" and (v.startswith("0.5.") or v.startswith("0.6."))

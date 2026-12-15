@@ -610,7 +610,7 @@ fn codesign_apple_certificate_chain_and_team_id_extraction_work() {
 }
 
 /// Regression guard (PR-4C / D25): ensures `apple-codesign` stays trimmed (`default-features = false`)
-/// so pruned vulnerable and unused transitive crates (`spake2`/`curve25519-dalek`, `crypto-bigint 0.5.5`
+/// so pruned vulnerable and unused transitive crates (`spake2`/old `curve25519-dalek`, `crypto-bigint 0.5.5`
 /// via `p256`/`elliptic-curve`, `apple-xar`, `unsafe-libyaml`, etc.) cannot silently creep back into
 /// the workspace `Cargo.lock`.
 #[test]
@@ -644,7 +644,6 @@ fn codesign_cargo_lock_excludes_pruned_vulnerable_dependencies() {
 
     const FORBIDDEN_CRATES: &[&str] = &[
         "spake2",
-        "curve25519-dalek",
         "p256",
         "elliptic-curve",
         "apple-xar",
@@ -665,6 +664,12 @@ fn codesign_cargo_lock_excludes_pruned_vulnerable_dependencies() {
             "pruned crate `{forbidden}` re-entered Cargo.lock with version(s) {found:?}; \
              check `apple-codesign` features in vendor/plume_core/Cargo.toml and vendor/apple-codesign/Cargo.toml"
         );
+    }
+
+    // RemotePairing needs this reviewed version for Ed25519/X25519. Earlier releases are
+    // affected by RUSTSEC-2026-0620. Keep spake2 forbidden above (D25).
+    for (_, version) in packages.iter().filter(|(name, _)| name == "curve25519-dalek") {
+        assert_eq!(version, "5.1.0", "unapproved curve25519-dalek in Cargo.lock");
     }
 
     let legacy_crypto_bigint: Vec<&str> = packages

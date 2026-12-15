@@ -185,4 +185,5 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
   - `wifi-identity`：Wi-Fi TLS 配对公钥/签名校验失败时立即停用该设备无线控制并推送一次告警（直至 USB 重新配对/授权）；
   - `unlock`：每台设备停用时推一次（停用后这台不再尝试，直到 `unlock-reset`）；
   - `cert`：每次证书变更均推；
+  - `task-waiting`：AI 任务的确认（`iphone_confirm`、越界、卸载/安装）30 秒（`ictl_tasks::UNANSWERED_AFTER`）仍没人答复时推一次，每个问题各推一次；期间用户暂停或接管（人在场）则不推。只带任务标题与要做的事，不带确认详情（可能引用要发出去的内容），由 `Tasks::unanswered` 交给守护进程推送；
   - `daemon`（异常退出 / 看门狗重启）：去重状态持久化于 `run-state.json`，30 分钟冷却防崩溃循环刷屏，冷却结束后汇总合并次数与近 1 小时总重启次数。若守护进程异常退出后未被服务管理器拉起或宿主机宕机，仍需宿主机侧外部监控。

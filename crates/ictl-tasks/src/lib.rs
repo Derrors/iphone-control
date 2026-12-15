@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
-use tokio::sync::{Notify, broadcast, oneshot};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 use ictl_protocol::{Request, Response, TaskEvent, TaskInfo, TouchPhase};
 
@@ -45,6 +45,21 @@ use store::{
     quarantine_corrupt, restore,
 };
 use task::request_gesture;
+
+/// How long a task's question (`iphone_confirm`, going outside its scope) goes unanswered before the user is told
+/// where they may not be watching the viewer ([`Tasks::unanswered`]): a user in front of the page answers sooner
+pub const UNANSWERED_AFTER: Duration = Duration::from_secs(30);
+
+/// A question the user hasn't answered after [`UNANSWERED_AFTER`], while the task still waits for it
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unanswered {
+    pub task: String,
+    pub title: String,
+    pub step: u64,
+    /// What the agent asks to do (`iphone_confirm`'s `action`, or going outside the task's scope); not its detail,
+    /// which may quote what is about to be sent
+    pub action: String,
+}
 
 /// Why opening a new task was refused ([`Tasks::open`]).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -219,6 +234,8 @@ pub struct Task {
     tx: broadcast::Sender<(u64, TaskEvent)>,
     /// Wakes requests held for the task when its status changes
     changed: Notify,
+    /// Where a question left unanswered is told ([`Tasks::unanswered`]); none for tasks from before this daemon
+    unanswered: Option<mpsc::UnboundedSender<Unanswered>>,
     #[cfg(test)]
     test_sync: TestSync,
 }
@@ -291,6 +308,8 @@ pub struct Tasks {
     dir: Option<PathBuf>,
     writer: Option<Arc<TaskWriter>>,
     list: Mutex<Vec<Arc<Task>>>,
+    /// Given to the tasks opened from now on, once someone listens ([`Self::unanswered`])
+    unanswered: Mutex<Option<mpsc::UnboundedSender<Unanswered>>>,
 }
 
 impl Drop for Tasks {
@@ -437,7 +456,15 @@ impl Tasks {
                 w.flush(Duration::from_secs(5));
             }
         }
-        Self { dir, writer, list: Mutex::new(list) }
+        Self { dir, writer, list: Mutex::new(list), unanswered: Mutex::new(None) }
+    }
+
+    /// Questions left unanswered for [`UNANSWERED_AFTER`] in the tasks opened from now on, for the daemon to notify
+    /// the user (Bark, Telegram). Taking it again replaces the previous receiver
+    pub fn unanswered(&self) -> mpsc::UnboundedReceiver<Unanswered> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        *self.unanswered.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+        rx
     }
 
     /// Waits (up to 5 s) for all queued background task-log writes and deletions to finish without closing the writer.
@@ -566,6 +593,7 @@ impl Tasks {
             })),
             tx: broadcast::channel(4096).0,
             changed: Notify::new(),
+            unanswered: self.unanswered.lock().unwrap_or_else(|p| p.into_inner()).clone(),
             #[cfg(test)]
             test_sync: TestSync::default(),
         });

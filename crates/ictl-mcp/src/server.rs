@@ -732,8 +732,10 @@ impl McpServer {
             };
             return Ok(r.into());
         }
+        // a password or code typed with `secret`: hidden in the task's log and on the page, typed as it is
+        let (secrets, logged) = (task::secrets(&request.name, &args), task::redact(&request.name, &args));
         let before = tokio::select! {
-            b = task::before(&self.socket, &request.name, &args) => b,
+            b = task::before(&self.socket, &request.name, &logged) => b,
             _ = &mut cancel => {
                 return Ok(
                     input_error(ictl_l10n::tr!("调用已取消", "Call cancelled"), &name, Delivery::Unknown, None).into()
@@ -752,7 +754,9 @@ impl McpServer {
                         if let Ok(CallToolResponse::Complete(c)) = &mut r {
                             let v = serde_json::to_value(&*c).unwrap_or_default();
                             // before the tool, and while it ran
-                            said.extend(task::after(&self.socket, step, &v, t0.elapsed().as_millis() as u64).await);
+                            said.extend(
+                                task::after(&self.socket, step, &v, t0.elapsed().as_millis() as u64, &secrets).await,
+                            );
                             // the user's words first: the agent reads them before what the tool found
                             if !said.is_empty() {
                                 c.content.insert(0, ContentBlock::text(task::said_text(&said)));
@@ -769,7 +773,7 @@ impl McpServer {
                         let v = serde_json::to_value(&c).unwrap_or_default();
                         if let Ok(more) = tokio::time::timeout(
                             Duration::from_secs(2),
-                            task::after(&self.socket, step, &v, t0.elapsed().as_millis() as u64),
+                            task::after(&self.socket, step, &v, t0.elapsed().as_millis() as u64, &secrets),
                         )
                         .await
                         {

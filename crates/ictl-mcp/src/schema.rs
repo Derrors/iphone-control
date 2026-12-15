@@ -429,7 +429,8 @@ iOS 27+ 原生控制经剪贴板粘贴,守护进程自动点「允许粘贴」�
                 with_then(json!({
                     "text": {"type": "string", "description": ictl_l10n::tr!("要输入的文字", "the text to type")},
                     "replace": {"type": "boolean", "default": false, "description": ictl_l10n::tr!("替换当前聚焦输入框的全文,text 为空时清空输入框。仅普通可读输入框(不含密码框);经 WDA 时先清空再输入,失败时原来的文字已删掉;默认在光标处输入", "replace all text in the focused field; with empty text, empty it. Readable fields only (not password fields); through WDA the field is emptied first, so after a failure the old text is gone; defaults to typing at the cursor")},
-                    "submit": {"type": "boolean", "default": false, "description": ictl_l10n::tr!("输完后按回车(搜索、发送、提交)", "press Return afterwards (search, send, submit)")}
+                    "submit": {"type": "boolean", "default": false, "description": ictl_l10n::tr!("输完后按回车(搜索、发送、提交)", "press Return afterwards (search, send, submit)")},
+                    "secret": {"type": "boolean", "default": false, "description": ictl_l10n::tr!("输入密码、验证码、支付密码等不该留下记录的内容时设为 true:照常输入,但任务记录和控制台里只显示 ••••••", "true for a password, a verification code or anything else that shouldn't be kept on record: it is typed as usual, but the task's log and the viewer show only ••••••")}
                 })),
                 &["text"],
             ),

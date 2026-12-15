@@ -223,6 +223,8 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
     let watcher = watch::spawn(daemon.wake.clone(), daemon.mux_session.clone());
     // the daily Apple ID session check, led by one instance for all (`supervise::session`)
     let sessions = tokio::task::spawn_local(daemon.clone().lead_session_checks());
+    // a task's question nobody answered: told like the daemon's other events (Bark, Telegram)
+    daemon.bg.spawn_local_abort(tell_unanswered(Arc::downgrade(&daemon), daemon.tasks.unanswered()));
 
     let mut tick = tokio::time::interval(core::TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -360,6 +362,18 @@ async fn report_abnormal_restart(daemon: &Daemon, incident: watchdog::AbnormalRe
     if let Some(event) = incident.notify {
         let mut g = daemon.inner.lock().await;
         daemon.notify(&mut g, event);
+    }
+}
+
+/// Notifies each question a task left unanswered ([`ictl_tasks::Tasks::unanswered`]) until the daemon goes
+async fn tell_unanswered(
+    daemon: std::sync::Weak<Daemon>,
+    mut unanswered: tokio::sync::mpsc::UnboundedReceiver<ictl_tasks::Unanswered>,
+) {
+    while let Some(u) = unanswered.recv().await {
+        let Some(d) = daemon.upgrade() else { return };
+        let mut g = d.inner.lock().await;
+        d.notify(&mut g, notify::Event::TaskWaiting { title: u.title, action: u.action });
     }
 }
 

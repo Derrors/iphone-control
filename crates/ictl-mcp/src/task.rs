@@ -41,7 +41,67 @@ pub enum Before {
     Refuse(String),
 }
 
-/// Announces a tool call; waits while the task is paused or taken over
+/// What text typed with `secret` shows as on the page and in the task's log
+pub const HIDDEN: &str = "••••••";
+
+/// The `iphone_type_text` calls in a tool call: the call itself, or the steps of an `iphone_batch`
+fn typing<'a>(tool: &str, args: &'a Map<String, Value>) -> Vec<&'a Map<String, Value>> {
+    match tool {
+        "iphone_type_text" => vec![args],
+        "iphone_batch" => args
+            .get("steps")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object)
+            .filter(|s| s.get("tool").and_then(Value::as_str) == Some("iphone_type_text"))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn is_secret(typed: &Map<String, Value>) -> bool {
+    typed.get("secret").and_then(Value::as_bool) == Some(true)
+}
+
+/// The text typed with `secret` (a password, a verification code) in this call, to keep it out of the result shown
+/// on the page as well
+pub fn secrets(tool: &str, args: &Map<String, Value>) -> Vec<String> {
+    typing(tool, args)
+        .into_iter()
+        .filter(|t| is_secret(t))
+        .filter_map(|t| t.get("text").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `args` as the task's log and the page keep them: text typed with `secret` replaced by [`HIDDEN`]. The tool itself
+/// still gets all of it
+pub fn redact(tool: &str, args: &Map<String, Value>) -> Map<String, Value> {
+    let mut args = args.clone();
+    let hide = |t: &mut Map<String, Value>| {
+        if is_secret(t) && t.get("text").is_some_and(Value::is_string) {
+            t.insert("text".into(), HIDDEN.into());
+        }
+    };
+    match tool {
+        "iphone_type_text" => hide(&mut args),
+        "iphone_batch" => {
+            for step in args.get_mut("steps").and_then(Value::as_array_mut).into_iter().flatten() {
+                if let Some(s) = step.as_object_mut()
+                    && s.get("tool").and_then(Value::as_str) == Some("iphone_type_text")
+                {
+                    hide(s);
+                }
+            }
+        }
+        _ => {}
+    }
+    args
+}
+
+/// Announces a tool call; waits while the task is paused or taken over. `args` as the log may keep them ([`redact`])
 pub async fn before(socket: &std::path::Path, tool: &str, args: &Map<String, Value>) -> Before {
     let req = Request::TaskStep { tool: tool.to_owned(), args: Value::Object(args.clone()), steer: true };
     match protocol::call(socket, &req, None).await {
@@ -55,11 +115,12 @@ pub async fn before(socket: &std::path::Path, tool: &str, args: &Map<String, Val
     }
 }
 
-/// Reports a finished call. `result` is the serialized tool result (`content`, `isError`). Returns what the user said
-/// while the tool ran, to go in front of its result (an older daemon answers `ok`: nothing)
-pub async fn after(socket: &std::path::Path, step: u64, result: &Value, ms: u64) -> Vec<String> {
+/// Reports a finished call. `result` is the serialized tool result (`content`, `isError`); `secrets` ([`secrets`])
+/// are hidden in what of it goes to the page. Returns what the user said while the tool ran, to go in front of its
+/// result (an older daemon answers `ok`: nothing)
+pub async fn after(socket: &std::path::Path, step: u64, result: &Value, ms: u64, secrets: &[String]) -> Vec<String> {
     let ok = result["isError"].as_bool() != Some(true);
-    let req = Request::TaskStepDone { step, ok, ms, text: summarize(result), steer: true };
+    let req = Request::TaskStepDone { step, ok, ms, text: summarize(result, secrets), steer: true };
     match protocol::call(socket, &req, Some(std::time::Duration::from_secs(10))).await {
         Ok(Response::Text { text, .. }) if text.trim_start().starts_with('{') => {
             protocol::TaskStepGo::parse(&text).said
@@ -105,7 +166,7 @@ fn gone(e: &std::io::Error) -> String {
 }
 
 /// The text blocks joined, cut to `MAX_TEXT`. Screenshots stay with the agent: the page shows a sentence per step
-pub fn summarize(result: &Value) -> String {
+pub fn summarize(result: &Value, secrets: &[String]) -> String {
     let mut text = String::new();
     for c in result["content"].as_array().into_iter().flatten() {
         if c["type"].as_str() == Some("text") {
@@ -114,6 +175,10 @@ pub fn summarize(result: &Value) -> String {
             }
             text += c["text"].as_str().unwrap_or_default();
         }
+    }
+    // before cutting it: a secret cut in two would show its first part
+    for s in secrets {
+        text = text.replace(s.as_str(), HIDDEN);
     }
     if let Some((i, _)) = text.char_indices().nth(MAX_TEXT) {
         text.truncate(i);
@@ -135,9 +200,57 @@ mod tests {
             {"type": "text", "text": "440x956"},
             {"type": "image", "data": "BBB", "mimeType": "image/jpeg"}
         ]});
-        assert_eq!(summarize(&r), "已点击\n440x956");
+        assert_eq!(summarize(&r, &[]), "已点击\n440x956");
         let long = json!({"content": [{"type": "text", "text": "字".repeat(MAX_TEXT + 10)}]});
-        assert_eq!(summarize(&long).chars().count(), MAX_TEXT + 1);
+        assert_eq!(summarize(&long, &[]).chars().count(), MAX_TEXT + 1);
+    }
+
+    /// Text typed with `secret` is hidden in what the log keeps, alone and in a batch's steps; anything else is kept
+    #[test]
+    fn secret_text_is_hidden_in_the_logged_arguments() {
+        let obj = |v: Value| v.as_object().cloned().unwrap();
+        let typed = obj(json!({"text": "hunter2", "secret": true, "submit": true}));
+        assert_eq!(
+            Value::Object(redact("iphone_type_text", &typed)),
+            json!({"text": HIDDEN, "secret": true, "submit": true})
+        );
+        assert_eq!(secrets("iphone_type_text", &typed), ["hunter2"]);
+
+        let plain = obj(json!({"text": "天气", "secret": false}));
+        assert_eq!(redact("iphone_type_text", &plain), plain);
+        assert!(secrets("iphone_type_text", &plain).is_empty());
+
+        let batch = obj(json!({"steps": [
+            {"tool": "iphone_tap_element", "text": "密码"},
+            {"tool": "iphone_type_text", "text": "hunter2", "secret": true},
+            {"tool": "iphone_type_text", "text": "alice"},
+            {"tool": "iphone_type_text", "text": "123456", "secret": true, "submit": true}
+        ]}));
+        assert_eq!(
+            Value::Object(redact("iphone_batch", &batch)),
+            json!({"steps": [
+                {"tool": "iphone_tap_element", "text": "密码"},
+                {"tool": "iphone_type_text", "text": HIDDEN, "secret": true},
+                {"tool": "iphone_type_text", "text": "alice"},
+                {"tool": "iphone_type_text", "text": HIDDEN, "secret": true, "submit": true}
+            ]})
+        );
+        assert_eq!(secrets("iphone_batch", &batch), ["hunter2", "123456"]);
+        // another tool's `text` (a tap by text) isn't typed: kept, even with a stray `secret`
+        let tap = obj(json!({"text": "hunter2", "secret": true}));
+        assert_eq!(redact("iphone_tap_element", &tap), tap);
+        assert!(secrets("iphone_tap_element", &tap).is_empty());
+    }
+
+    /// The result shown on the page doesn't repeat a secret either, not even its start where it is cut
+    #[test]
+    fn secret_text_is_hidden_in_the_result_before_it_is_cut() {
+        let secret = "s3cr3t-s3cr3t".to_owned();
+        let r = json!({"content": [{"type": "text", "text": format!("输入框里是 {secret}")}]});
+        assert_eq!(summarize(&r, std::slice::from_ref(&secret)), format!("输入框里是 {HIDDEN}"));
+        let at_the_cut = format!("{}{secret}", "字".repeat(MAX_TEXT - 4));
+        let r = json!({"content": [{"type": "text", "text": at_the_cut}]});
+        assert!(!summarize(&r, std::slice::from_ref(&secret)).contains("s3cr"));
     }
 
     /// A step's answer may carry what the user said: the client asks for it (`steer`), and puts it in front of the
@@ -187,8 +300,8 @@ mod tests {
             }
         });
         let result = json!({"content": [{"type": "text", "text": "已按 home"}]});
-        assert_eq!(after(&socket, 3, &result, 10).await, ["换成爸爸"]);
-        assert!(after(&socket, 3, &result, 10).await.is_empty());
+        assert_eq!(after(&socket, 3, &result, 10, &[]).await, ["换成爸爸"]);
+        assert!(after(&socket, 3, &result, 10, &[]).await.is_empty());
         daemon.await.unwrap();
     }
 

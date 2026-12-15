@@ -305,6 +305,61 @@ fn ask(ts: &Arc<Tasks>, t: &Task) -> tokio::task::JoinHandle<Response> {
     })
 }
 
+/// A question nobody answers for [`UNANSWERED_AFTER`] is told once (for a notification), with the action but not
+/// its detail; the task keeps waiting for the answer
+#[tokio::test(start_paused = true)]
+async fn a_question_left_unanswered_is_told_once() {
+    let ts = Arc::new(tasks());
+    let mut told = ts.unanswered();
+    let t = open(&ts);
+    let asked = ask(&ts, &t);
+    let step = t.wait_waiting(0).await;
+    let u = told.recv().await.unwrap();
+    assert_eq!(u, Unanswered { task: t.id.clone(), title: "看看设置".into(), step, action: "发送消息".into() });
+    tokio::time::sleep(UNANSWERED_AFTER * 4).await;
+    assert!(told.try_recv().is_err(), "once per question");
+    assert_eq!(t.info().state, "waiting");
+    t.control("confirm", Some(step), true, None, None).unwrap();
+    assert!(matches!(asked.await.unwrap(), Response::Text { .. }));
+}
+
+/// Nothing is told for a question answered in time, or while the user is at the task (took over or paused)
+#[tokio::test(start_paused = true)]
+async fn a_question_answered_or_attended_is_not_told() {
+    let ts = Arc::new(tasks());
+    let mut told = ts.unanswered();
+    let t = open(&ts);
+    let asked = ask(&ts, &t);
+    let step = t.wait_waiting(0).await;
+    tokio::time::sleep(UNANSWERED_AFTER / 2).await;
+    t.control("confirm", Some(step), true, None, None).unwrap();
+    assert!(matches!(asked.await.unwrap(), Response::Text { .. }));
+    tokio::time::sleep(UNANSWERED_AFTER * 2).await;
+    assert!(told.try_recv().is_err(), "answered in time");
+
+    let asked = ask(&ts, &t);
+    let step = t.wait_waiting(step).await;
+    t.control("takeover", None, false, None, None).unwrap();
+    tokio::time::sleep(UNANSWERED_AFTER * 2).await;
+    assert!(told.try_recv().is_err(), "the user took over: they are there");
+    t.control("handback", None, false, None, None).unwrap();
+    t.control("confirm", Some(step), false, None, None).unwrap();
+    assert!(matches!(asked.await.unwrap(), Response::Error { .. }));
+}
+
+/// Without anyone listening ([`Tasks::unanswered`] never taken) a question just waits, as before
+#[tokio::test(start_paused = true)]
+async fn without_a_listener_nothing_is_kept_for_unanswered_questions() {
+    let ts = Arc::new(tasks());
+    let t = open(&ts);
+    assert!(t.unanswered.is_none());
+    let asked = ask(&ts, &t);
+    let step = t.wait_waiting(0).await;
+    tokio::time::sleep(UNANSWERED_AFTER * 2).await;
+    t.control("confirm", Some(step), true, None, None).unwrap();
+    assert!(matches!(asked.await.unwrap(), Response::Text { .. }));
+}
+
 /// A question doesn't replace the user's pause or takeover: it waits until the task runs again
 #[tokio::test]
 async fn a_question_waits_while_the_user_paused_or_took_over() {

@@ -1148,6 +1148,67 @@ async fn call_tool_in_task_cancellation_emits_step_done_and_preserves_said() {
     daemon.abort();
 }
 
+/// A task's `iphone_type_text` with `secret`: announced to the daemon (the task's log, the viewer) with the text
+/// hidden, and its result reported without it; the tool itself still types the real text
+#[tokio::test]
+async fn call_tool_in_task_hides_secret_text_from_the_tasks_log() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let _dir = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = _dir.path().join("s.sock");
+    let listener = tokio::net::UnixListener::bind(&temp).unwrap();
+    let daemon = tokio::spawn(async move {
+        let (mut step, mut typed) = (None, Vec::new());
+        while let Ok((mut peer, _)) = listener.accept().await {
+            let mut line = String::new();
+            if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let reply = match req["op"].as_str() {
+                Some("task_step") => {
+                    step = Some(req.clone());
+                    Response::text(json!({"step": 3, "said": []}).to_string())
+                }
+                Some("task_step_done") => {
+                    let reply = format!("{}\n", serde_json::to_string(&Response::text("ok")).unwrap());
+                    peer.write_all(reply.as_bytes()).await.unwrap();
+                    return (step, req, typed);
+                }
+                // the action itself (and whatever the call asks first): fails, quoting what it typed
+                _ => {
+                    typed.push(req.clone());
+                    Response::error("输入框里是 hunter2,不是要输入的内容")
+                }
+            };
+            let reply = format!("{}\n", serde_json::to_string(&reply).unwrap());
+            peer.write_all(reply.as_bytes()).await.unwrap();
+        }
+        panic!("the daemon's listener closed")
+    });
+
+    let server = McpServer::new(temp.clone(), true, None);
+    let params = CallToolRequestParams::new("iphone_type_text")
+        .with_arguments(json!({"text": "hunter2", "secret": true}).as_object().cloned().unwrap());
+    let resp =
+        protocol::as_task(Some("tok".into()), None, server.call_tool_in_task_until(params, std::future::pending()))
+            .await
+            .unwrap();
+    let CallToolResponse::Complete(res) = resp else { panic!("expected Complete response") };
+    let texts: Vec<&str> = res.content.iter().filter_map(|c| c.as_text().map(|t| t.text.as_str())).collect();
+    assert!(texts.iter().any(|t| t.contains("hunter2")), "the agent still gets the whole result: {texts:?}");
+
+    let (step, done, typed) = tokio::time::timeout(Duration::from_secs(5), daemon).await.unwrap().unwrap();
+    let step = step.expect("the call was announced");
+    assert_eq!(step["args"], json!({"text": task::HIDDEN, "secret": true}), "{step}");
+    assert!(!done.to_string().contains("hunter2"), "{done}");
+    assert!(done["text"].as_str().unwrap().contains(task::HIDDEN), "{done}");
+    assert!(!typed.is_empty(), "the tool ran");
+    // what the phone is asked to type is the real text
+    let args = json!({"text": "hunter2", "secret": true}).as_object().cloned().unwrap();
+    assert_eq!(to_request("iphone_type_text", &args), Ok(Request::TypeText { text: "hunter2".into(), submit: false }));
+}
+
 #[test]
 fn requires_session_device_matches_every_pinned_tool() {
     for tool in tools_with(true) {

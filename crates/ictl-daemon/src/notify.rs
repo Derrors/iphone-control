@@ -43,6 +43,12 @@ pub enum Event {
         /// 自上次通知后在冷却期内被合并的异常重启次数
         suppressed: u32,
     },
+    /// AI 任务里一个确认问题过了 [`ictl_tasks::UNANSWERED_AFTER`] 还没人答（人可能没在看控制台）。只带标题和要做的事，
+    /// 不带确认详情：详情可能引用要发出去的内容，不经第三方通知服务
+    TaskWaiting {
+        title: String,
+        action: String,
+    },
 }
 
 /// Which device a notification is about: its name for the title, and its kind for the words iOS itself shows
@@ -90,6 +96,7 @@ impl Event {
             Self::DeviceOnline { .. } => "online",
             Self::CertificateChanged { .. } => "cert",
             Self::DaemonRestarted { .. } => "daemon",
+            Self::TaskWaiting { .. } => "task-waiting",
         }
     }
 
@@ -107,6 +114,10 @@ impl Event {
             Self::DeviceOnline { minutes: 12 },
             Self::CertificateChanged { revoked: true },
             Self::DaemonRestarted { reason: RestartReason::Watchdog { silent_secs: 600 }, recent: 1, suppressed: 0 },
+            Self::TaskWaiting {
+                title: ictl_l10n::tr!("（测试）给妈妈发消息", "(test) Message Mom").into(),
+                action: ictl_l10n::tr!("发送消息", "Send a message").into(),
+            },
         ]
     }
 
@@ -151,6 +162,17 @@ impl Event {
                 ictl_l10n::tr!("签名证书换了", "Signing certificate replaced").into(),
                 ictl_l10n::tr!("这次签名新建了证书(第一次在这台机器上签名,或原来的证书已被别处吊销)。之前用别的证书签的设备,WDA 起不来时会自动重签,也可以运行 iphone-control sign。", "This signing created a new certificate (the first signing on this machine, or the previous one was revoked elsewhere). Devices signed with another certificate are re-signed automatically when their WDA won't start, or run iphone-control sign.").into(),
             ),
+            Self::TaskWaiting { title, action } => {
+                let title = short(title, 80);
+                let action = short(action, 80);
+                (
+                    ictl_l10n::trf!("{name}：AI 任务在等你确认", "{name}: an AI task is waiting for you"),
+                    ictl_l10n::trf!(
+                        "任务「{title}」要做：{action}\n打开控制台同意或拒绝；不答复的话任务会一直等着。",
+                        "Task “{title}” wants to: {action}\nOpen the viewer to approve or reject it; the task waits until you answer."
+                    ),
+                )
+            }
             Self::DaemonRestarted { reason, recent, suppressed } => {
                 let extra = if *suppressed > 0 && *recent > *suppressed {
                     ictl_l10n::trf!(
@@ -191,6 +213,15 @@ impl Event {
     }
 }
 
+/// `s` on one line, cut to `max` characters
+fn short(s: &str, max: usize) -> String {
+    let line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &line[..i]),
+        None => line,
+    }
+}
+
 /// 事件去重：同一键在冷却期内只放行一次；`clear` 后可以再次放行
 #[derive(Debug, Default)]
 pub struct Dedup {
@@ -207,6 +238,8 @@ fn cooldown(e: &Event) -> Option<Duration> {
         | Event::WdaRecovered
         | Event::DeviceOnline { .. }
         | Event::CertificateChanged { .. } => Some(Duration::ZERO),
+        // each question is told once by the task (`ictl_tasks::Unanswered`), and every one of them waits for an answer
+        Event::TaskWaiting { .. } => Some(Duration::ZERO),
         // each device is disabled once (it isn't unlocked again until unlock-reset), and another device failing later
         // must be told too
         Event::UnlockDisabled => Some(Duration::ZERO),
@@ -297,7 +330,7 @@ mod tests {
         uniq.dedup();
         assert_eq!(uniq.len(), names.len());
         // 新增事件时这里的数字要跟着改，提醒同时补样例
-        assert_eq!(names.len(), 9);
+        assert_eq!(names.len(), 10);
     }
 
     #[test]
@@ -317,6 +350,21 @@ mod tests {
         assert!(d.should_send(&Event::ResignFailed("x".into()), t));
         assert!(!d.should_send(&Event::ResignFailed("y".into()), t + Duration::from_secs(19 * 3600)));
         assert!(d.should_send(&Event::ResignFailed("z".into()), t + Duration::from_secs(21 * 3600)));
+    }
+
+    #[test]
+    fn every_unanswered_question_is_told_with_a_short_one_line_title() {
+        let mut d = Dedup::default();
+        let t = Instant::now();
+        let e = Event::TaskWaiting {
+            title: format!("给妈妈\n发消息{}", "很".repeat(200)), action: "发送消息".into()
+        };
+        assert!(d.should_send(&e, t));
+        assert!(d.should_send(&e, t), "each question waits for its own answer");
+        let (title, body) = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || e.title_body(&Target::sample()));
+        assert!(title.starts_with("iPhone"), "{title}");
+        assert!(body.contains("「给妈妈 发消息") && body.contains("…」") && body.contains("发送消息"), "{body}");
+        assert!(body.chars().count() < 200, "{body}");
     }
 
     #[test]

@@ -55,6 +55,22 @@ enum Check {
         #[arg(long)]
         dump: bool,
     },
+    /// 2d. Hit test without WDA (remoteAXService, iOS 27 on): which element is on top at (x, y), asked every
+    /// `every_ms` for `seconds` seconds. Prints each change of answer (named from one screen read at the start, so it
+    /// shows screen text) and whether the accessibility connection closed, then the counts and times. Switch apps,
+    /// lock and unlock the phone meanwhile to see that the connection holds
+    AxHit {
+        x: f64,
+        y: f64,
+        /// The display to ask about: its `displayId` (`xcrun devicectl device info displays`). Without it the phone
+        /// answers for its first display, on a foldable the cover also while the inner one is lit
+        #[arg(long)]
+        display: Option<i64>,
+        #[arg(long, default_value_t = 30)]
+        seconds: u64,
+        #[arg(long, default_value_t = 100)]
+        every_ms: u64,
+    },
     /// 3. 截图：screencaptureservice PNG
     Screenshot { out: PathBuf },
     /// 3a. 截屏服务认哪些格式名（`requestedFormat`）：逐个试，打印大小、用时和文件头，或手机的报错
@@ -421,6 +437,75 @@ pub async fn run(data_dir: &Path, udid: Option<&str>, args: DebugArgs) -> anyhow
                     }
                     after = Some(s.at);
                 }
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            t.close().await;
+            r?;
+        }
+        Check::AxHit { x, y, display, seconds, every_ms } => {
+            let mut t = device.open_tunnel().await?;
+            let r = async {
+                // the answers name elements by pid and ID: what they are, from one read
+                let s = t.ax_screen(Duration::from_secs(5), true).await?;
+                let names: std::collections::HashMap<(i64, u64), String> = s
+                    .app
+                    .iter()
+                    .chain(&s.overlays)
+                    .filter_map(|e| {
+                        let o = e.object?;
+                        let text: String = e.label.chars().take(40).collect();
+                        Some(((o.pid, o.id), format!("{:?} (xc_type {})", text, e.xc_type)))
+                    })
+                    .collect();
+                println!("read: app pid {} with {} elements, {} over it", s.app_pid, s.app.len(), s.overlays.len());
+                let t0 = Instant::now();
+                let (mut asked, mut found, mut errors, mut closed, mut reopened) = (0u32, 0u32, 0u32, 0u32, 0u32);
+                let (mut total, mut slowest) = (Duration::ZERO, Duration::ZERO);
+                let (mut last, mut open) = (None, t.ax_open());
+                while t0.elapsed() < Duration::from_secs(seconds) {
+                    let at = Instant::now();
+                    let answer = match t.ax().await {
+                        Ok(ax) => ax.element_at_within(x, y, display, Duration::from_secs(2)).await.map_err(Into::into),
+                        Err(e) => Err(anyhow::Error::from(e)),
+                    };
+                    let took = at.elapsed();
+                    (asked, total, slowest) = (asked + 1, total + took, slowest.max(took));
+                    let line = match answer {
+                        Ok(Some(o)) => {
+                            found += 1;
+                            let name = names.get(&(o.pid, o.id)).map_or("not in the read", String::as_str);
+                            format!("pid {} id {}: {name}", o.pid, o.id)
+                        }
+                        Ok(None) => "nothing (the phone answered with an error)".to_owned(),
+                        Err(e) => {
+                            errors += 1;
+                            format!("failed: {e}")
+                        }
+                    };
+                    let now = t0.elapsed().as_secs_f64();
+                    if last.as_ref() != Some(&line) {
+                        println!("{now:7.2}s {:4.0} ms {line}", took.as_secs_f64() * 1000.0);
+                        last = Some(line);
+                    }
+                    match (open, t.ax_open()) {
+                        (true, false) => {
+                            closed += 1;
+                            println!("{now:7.2}s the accessibility connection closed");
+                        }
+                        (false, true) => reopened += 1,
+                        _ => {}
+                    }
+                    open = t.ax_open();
+                    tokio::time::sleep(Duration::from_millis(every_ms)).await;
+                }
+                println!(
+                    "{asked} hit tests in {:.0}s: {found} named an element, {errors} failed; the connection closed {closed} \
+                     times and was opened again {reopened} times; {:.1} ms on average, the slowest {:.0} ms",
+                    t0.elapsed().as_secs_f64(),
+                    total.as_secs_f64() * 1000.0 / f64::from(asked.max(1)),
+                    slowest.as_secs_f64() * 1000.0,
+                );
                 Ok::<_, anyhow::Error>(())
             }
             .await;

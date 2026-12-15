@@ -559,6 +559,7 @@ pub struct Daemon {
     /// Counts the selections written since the start ([`InstanceIdentity::selection_generation`])
     pub(crate) selection_generation: std::sync::atomic::AtomicU64,
     /// Owned Wi-Fi Bonjour discovery and heartbeat supervisor (started lazily when any Wi-Fi device is enrolled).
+    pub(crate) remote_browser: std::sync::Mutex<Option<ictl_device::remote::Browser>>,
     pub(crate) discovery: std::sync::Mutex<Option<ictl_device::discovery::Discovery>>,
     /// Multi-instance registry scanner separating fresh disk reads (`fresh_scan`) from stat-cached hot reads (`cached_scan`).
     pub(crate) registry: crate::registry::Registry,
@@ -618,12 +619,26 @@ impl Daemon {
     /// Lists usbmuxd endpoints merged with any Wi-Fi phones kept alive by this daemon's own discovery.
     pub(crate) async fn list_endpoints(&self) -> ictl_device::Result<Vec<Endpoint>> {
         let discovery = self.discovery();
-        ictl_device::list_endpoints_with(discovery.as_ref()).await
+        let remote = self.remote_endpoints();
+        let listening = self.remote_browser.lock().unwrap_or_else(|p| p.into_inner()).is_some();
+        let mut devices = ictl_device::list_endpoints_with_remote(discovery.as_ref(), listening).await?;
+        devices.extend(remote);
+        Ok(devices)
     }
 
     /// Creates a [`Device`] handle for `ep`, carrying any cached Wi-Fi pairing record from this daemon's discovery.
     pub(crate) fn device_from_endpoint(&self, ep: &Endpoint) -> Device {
         let discovery = self.discovery();
+        if ep.link == Link::Remote {
+            let addresses = self
+                .remote_browser
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .map(|b| b.addresses(&ep.udid))
+                .unwrap_or_default();
+            return Device::from_remote(ep, &self.remote_store(), addresses);
+        }
         Device::from_endpoint_with(ep, discovery.as_ref())
     }
 
@@ -977,6 +992,7 @@ impl Daemon {
             forwards: Arc::default(),
             task_opening: std::sync::atomic::AtomicUsize::new(0),
             selection_generation: std::sync::atomic::AtomicU64::new(0),
+            remote_browser: Default::default(),
             discovery: std::sync::Mutex::new(None),
             registry: crate::registry::Registry::default(),
             bg: crate::bg::BackgroundTasks::default(),
@@ -1267,6 +1283,12 @@ impl Daemon {
         #[cfg(test)]
         if let Some(udid) = g.conn.device().map(|d| d.udid.clone()) {
             self.test_identity_checks.lock().unwrap_or_else(|p| p.into_inner()).push(udid);
+        }
+        if let Some(id) =
+            g.conn.device().filter(|d| d.link() == Link::Remote && d.identity_failed()).map(|d| d.udid.clone())
+        {
+            self.block_remote(g, &id).await;
+            return true;
         }
         if let Some(udid) =
             g.conn.device().filter(|d| d.link() == Link::Wifi && d.identity_failed()).map(|d| d.udid.clone())

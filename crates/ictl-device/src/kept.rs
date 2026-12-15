@@ -350,6 +350,9 @@ impl Device {
     /// falling back to a fresh lockdown session on expiry/transport failure/timeout, and keeping the
     /// resulting authenticated lockdown session warm for subsequent queries and services.
     pub(crate) async fn start_service_stream(&self, service_name: &str) -> Result<Idevice> {
+        if let Some(r) = self.provider.remote() {
+            return Box::pin(r.shim(&self.udid, service_name)).await;
+        }
         start_service_stream_on(&*self.provider, &self.provider.kept, service_name).await
     }
 
@@ -357,11 +360,20 @@ impl Device {
     /// [`DeviceError::Io`] so callers such as [`Self::web_inspector`] can report when the service itself closed the
     /// connection during TLS handshake.
     pub(crate) async fn start_service_stream_with_tls_io(&self, service_name: &str) -> Result<Idevice> {
+        if let Some(r) = self.provider.remote() {
+            return Box::pin(r.shim(&self.udid, service_name)).await;
+        }
         start_service_stream_inner(&*self.provider, &self.provider.kept, service_name, true).await
     }
 
     /// Connects lockdown service `S` via [`Self::start_service_stream`] and wraps the stream with `S::from_stream`.
-    pub(crate) async fn connect_service<S: IdeviceService>(&self) -> Result<S> {
+    pub(crate) async fn connect_service<S: IdeviceService + idevice::RsdService>(&self) -> Result<S> {
+        if let Some(r) = self.provider.remote() {
+            return Box::pin(r.service::<S>(&self.udid)).await;
+        }
+        self.lockdown_service::<S>().await
+    }
+    pub(crate) async fn lockdown_service<S: IdeviceService>(&self) -> Result<S> {
         let stream = self.start_service_stream(S::service_name().as_ref()).await?;
         Ok(S::from_stream(stream).await?)
     }
@@ -370,6 +382,17 @@ impl Device {
     /// developer disk image doesn't implement CoreDevice's lock state). A phone without a passcode never reads as
     /// locked. The session is kept for the next time
     pub async fn passcode_locked(&self) -> Result<bool> {
+        if let Some(r) = self.provider.remote() {
+            return limit("PasswordProtected", crate::QUERY, async {
+                let mut client = Box::pin(r.service::<LockdownClient>(&self.udid)).await?;
+                client
+                    .get_value(Some("PasswordProtected"), None)
+                    .await?
+                    .as_boolean()
+                    .ok_or_else(|| DeviceError::Idevice("PasswordProtected: expected a boolean".into()))
+            })
+            .await;
+        }
         self.query_kept_lockdown(
             async |client| client.get_value(Some("PasswordProtected"), None).await.ok()?.as_boolean(),
             || {

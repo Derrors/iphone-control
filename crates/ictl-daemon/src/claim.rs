@@ -323,8 +323,7 @@ impl Daemon {
             Ownership::Automatic
         };
         if let Some((udid, link)) = g.conn.device().map(|d| (d.udid.clone(), d.link()))
-            && g.persisted.wifi_enabled(&udid)
-            && !g.persisted.wifi_is_blocked(&udid)
+            && g.persisted.wireless_enabled(&udid)
             && ownership.fixed().is_none_or(|u| u.eq_ignore_ascii_case(&udid))
             && !g.conn.connected.iter().any(|e| e.udid.eq_ignore_ascii_case(&udid))
         {
@@ -336,7 +335,7 @@ impl Daemon {
             });
             let grace = match missing.link {
                 Link::Usb => self.cfg.wifi_handoff,
-                Link::Wifi => crate::core::TICK * 3,
+                Link::Wifi | Link::Remote => crate::core::TICK * 3,
             };
             if now.duration_since(missing.since) < grace {
                 return Round::Waiting;
@@ -346,8 +345,7 @@ impl Daemon {
         let automatic = matches!(ownership, Ownership::Automatic);
         let mut sleep_hold = None;
         if automatic && let Some(m) = g.conn.missing.as_ref() {
-            let stale =
-                m.link != Link::Wifi || !g.persisted.wifi_enabled(&m.udid) || g.persisted.wifi_is_blocked(&m.udid);
+            let stale = m.link == Link::Usb || !g.persisted.wireless_enabled(&m.udid);
             if stale {
                 g.conn.missing = None;
                 g.conn.offline_wifi = false;
@@ -378,7 +376,11 @@ impl Daemon {
             }
             match self.lease_for(g, &d.udid).await {
                 Leased::Yes => {
-                    self.read_leased(g, &d).await;
+                    // Prepare a RemotePairing phone through its selected device below. Its
+                    // first metadata read opens the same tunnel the native backend will use.
+                    if d.link != Link::Remote {
+                        self.read_leased(g, &d).await;
+                    }
                     if d.link == Link::Wifi && g.persisted.wifi_is_blocked(&d.udid) {
                         return Round::Offline;
                     }

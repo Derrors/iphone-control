@@ -52,6 +52,7 @@ impl Daemon {
     /// Hands [`Self::discovery_targets`] to this daemon's owned `ictl_device::discovery::Discovery`, starting it for
     /// the first target.
     pub(crate) fn sync_discovery(&self, g: &Inner) {
+        self.sync_remote(g);
         if !self.cfg.own_wifi_discovery {
             return;
         }
@@ -111,13 +112,21 @@ impl Daemon {
     }
 
     pub(crate) async fn check_wifi_identity(&self, device: &Device) {
-        if device.link() == Link::Wifi && device.identity_failed() {
+        if device.link() != Link::Usb && device.identity_failed() {
             let mut g = self.inner.lock().await;
             self.maybe_block_identity(&mut g).await;
         }
     }
 
     pub(crate) fn connection_issue(&self, g: &Inner) -> Option<String> {
+        if g.conn.device().is_none()
+            && let Some(id) = g.persisted.remote_blocked.iter().find(|u| self.wifi_scope(u).is_ok())
+        {
+            return Some(ictl_l10n::trf!(
+                "RemotePairing 身份校验失败，请检查 {id} 并重新配对",
+                "RemotePairing identity mismatch for {id}. Verify the phone and pair again."
+            ));
+        }
         let blocked: Vec<_> = g.persisted.wifi_blocked.iter().filter(|u| self.wifi_scope(u).is_ok()).cloned().collect();
         if g.conn.device().is_none() && !blocked.is_empty() {
             return Some(format!("{}: {}", blocked.join(", "), identity_message()));
@@ -157,7 +166,7 @@ impl Daemon {
             self.offline(g).await;
             g.conn.missing = None;
         }
-        Self::hide_wifi(g, udid);
+        Self::hide_link(g, udid, Link::Wifi);
         if g.persisted.block_wifi_udid(udid) {
             g.persisted.save_async(self.cfg.state_file()).await;
             // its heartbeat stops now, not at the next round (one may be minutes away while a request holds `g`)
@@ -168,11 +177,11 @@ impl Daemon {
         }
     }
 
-    fn hide_wifi(g: &mut Inner, udid: &str) {
-        g.conn.connected.retain(|ep| !ep.udid.eq_ignore_ascii_case(udid) || ep.link == Link::Usb);
+    pub(crate) fn hide_link(g: &mut Inner, udid: &str, hidden: Link) {
+        g.conn.connected.retain(|ep| !ep.udid.eq_ignore_ascii_case(udid) || ep.link != hidden);
         g.conn.links.retain(|key, links| {
             if key.eq_ignore_ascii_case(udid) {
-                links.retain(|link| *link == Link::Usb);
+                links.retain(|link| *link != hidden);
             }
             !links.is_empty()
         });
@@ -276,13 +285,13 @@ impl Daemon {
         self.wake.notify_one();
         if !on {
             if g.conn.device().is_some_and(|d| d.udid.eq_ignore_ascii_case(&udid) && d.link() == Link::Wifi)
-                || g.conn.missing.as_ref().is_some_and(|m| m.udid.eq_ignore_ascii_case(&udid))
+                || g.conn.missing.as_ref().is_some_and(|m| m.link != Link::Remote && m.udid.eq_ignore_ascii_case(&udid))
             {
                 self.offline(g).await;
                 g.conn.missing = None;
                 g.conn.offline_wifi = false;
             }
-            Self::hide_wifi(g, &udid);
+            Self::hide_link(g, &udid, Link::Wifi);
             self.publish(g);
             let result = match ictl_device::list_devices().await {
                 Ok(devices) => match devices.iter().find(|d| d.udid.eq_ignore_ascii_case(&udid)) {

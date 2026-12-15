@@ -391,24 +391,29 @@ struct Advert {
     seen: Instant,
 }
 
+pub(crate) fn resolved_addresses(s: &mdns_sd::ResolvedService) -> Vec<SocketAddr> {
+    let addresses: Vec<SocketAddr> = s
+        .get_addresses()
+        .iter()
+        .filter_map(|a| match a {
+            mdns_sd::ScopedIp::V6(v6) => usable(IpAddr::V6(*v6.addr()), v6.scope_id().index),
+            other => usable(other.to_ip_addr(), 0),
+        })
+        .collect();
+    ordered(addresses)
+}
+
 impl Advert {
     fn from_resolved(s: &mdns_sd::ResolvedService) -> Self {
         let props = s.get_properties();
         let auth_tags =
             props.iter().filter(|p| is_auth_tag_key(p.key())).filter_map(|p| p.val().map(<[u8]>::to_vec)).collect();
-        let addresses: Vec<SocketAddr> = s
-            .get_addresses()
-            .iter()
-            .filter_map(|a| match a {
-                mdns_sd::ScopedIp::V6(v6) => usable(IpAddr::V6(*v6.addr()), v6.scope_id().index),
-                other => usable(other.to_ip_addr(), 0),
-            })
-            .collect();
+        let addresses = resolved_addresses(s);
         Self {
             identifier: s.get_property_val("identifier").flatten().map(<[u8]>::to_vec),
             auth_tags,
             mac: s.get_fullname().split_once('@').map(|(mac, _)| mac.to_owned()),
-            addresses: ordered(addresses),
+            addresses,
             seen: Instant::now(),
         }
     }
@@ -448,7 +453,7 @@ fn is_auth_tag_key(k: &str) -> bool {
 /// An address a phone can be reached at, as advertised: not loopback, unspecified, multicast or broadcast; the
 /// interface kept for a link-local IPv6 address only (which is useless without it), dropped for others (BSD rejects a
 /// scope on them)
-fn usable(ip: IpAddr, scope: u32) -> Option<SocketAddr> {
+pub(crate) fn usable(ip: IpAddr, scope: u32) -> Option<SocketAddr> {
     if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
         return None;
     }
@@ -463,7 +468,7 @@ fn usable(ip: IpAddr, scope: u32) -> Option<SocketAddr> {
 }
 
 /// By [`address_rank`], then by address: the same order every time, and each address once
-fn ordered(mut addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
+pub(crate) fn ordered(mut addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
     addresses.sort_by_key(|a| (address_rank(a), *a));
     addresses.dedup();
     addresses

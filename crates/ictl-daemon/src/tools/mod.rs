@@ -410,7 +410,7 @@ impl Daemon {
             .into(),
         };
         let waiting_wifi =
-            g.conn.missing.as_ref().filter(|m| m.link == ictl_device::Link::Wifi).map(|m| m.udid.as_str());
+            g.conn.missing.as_ref().filter(|m| m.link != ictl_device::Link::Usb).map(|m| m.udid.as_str());
         match (current, &pinned, waiting_wifi) {
             (None, Some(p), _) => Some(ictl_l10n::trf!(
                 "设备: 选定的 {p} 没连接{}{how}",
@@ -461,7 +461,7 @@ impl Daemon {
         }
         if let Some(d) = g.conn.device() {
             let links = g.conn.links.get(&d.udid).map(Vec::as_slice).unwrap_or_default();
-            if d.link() == ictl_device::Link::Wifi || links.contains(&ictl_device::Link::Wifi) {
+            if d.link() != ictl_device::Link::Usb || links.iter().any(|l| *l != ictl_device::Link::Usb) {
                 daemon_line.push_str(" · ");
                 daemon_line.push_str(crate::devices::link_label(d.link(), links));
             }

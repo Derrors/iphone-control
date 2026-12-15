@@ -278,7 +278,7 @@ impl Daemon {
             g.conn.info = None;
             g.conn.handoff = None;
             g.conn.missing = None;
-            g.conn.offline_wifi = g.persisted.wifi_enabled(&target.udid) && !g.persisted.wifi_is_blocked(&target.udid);
+            g.conn.offline_wifi = g.persisted.wireless_enabled(&target.udid);
             g.conn.offline_since = Some(Instant::now());
             g.conn.offline_target = (!target.name.is_empty() || !target.product_type.is_empty())
                 .then(|| ictl_l10n::in_own_lang(|| crate::notify::Target::of(Some(&target))));
@@ -657,11 +657,11 @@ impl Daemon {
         Ok((g, switch_guard))
     }
 
-    /// Whether this host has a lockdown pairing record for `udid` (overridden in unit tests via `test_paired_udids`)
+    /// Whether this host has a RemotePairing or lockdown record for `udid` (overridden in unit tests via `test_paired_udids`)
     async fn has_pairing_record(&self, udid: &str) -> bool {
         #[cfg(not(test))]
         {
-            ictl_device::discovery::has_pairing_record(udid).await
+            self.remote_store().verify_record(udid).is_ok() || ictl_device::discovery::has_pairing_record(udid).await
         }
         #[cfg(test)]
         {

@@ -123,10 +123,12 @@ async function selectDevice(v) {
   } finally { S.switching = false; renderFeed(); renderElements(); await loadDeviceState(); }
 }
 function handoffLabel(link) {
+  if (link === 'remote') return 'RemotePairing';
   return link === 'wifi' ? tr('正在换到 Wi-Fi') : tr('正在换到 USB');
 }
 function linkLabel(link, links = []) {
   if (link === 'usb' || (!link && links.includes('usb'))) return links.includes('wifi') ? tr('USB（Wi-Fi 也可用）') : 'USB';
+  if (link === 'remote' || (!link && links.includes('remote') && !links.includes('wifi'))) return 'RemotePairing';
   return link === 'wifi' || links.includes('wifi') ? tr('经 Wi-Fi') : '';
 }
 function renderChips() {

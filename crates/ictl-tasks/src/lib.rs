@@ -623,7 +623,7 @@ impl Tasks {
                     "A task can't switch devices; keep using the current one"
                 )));
             }
-            if matches!(req, Request::Wifi { .. }) {
+            if matches!(req, Request::Wifi { .. } | Request::Remote { .. }) {
                 return Err(refuse(ictl_l10n::tr!(
                     "Wi-Fi 授权由用户在主机上管理",
                     "The user manages Wi-Fi access on the host"
@@ -700,7 +700,16 @@ impl Tasks {
             return Err(refuse(&why));
         }
         let Some(task) = self.active() else { return Ok(Admission::Free) };
-        if !acts(req) || matches!(req, Request::Wifi { on: false, .. } | Request::Touch { phase: TouchPhase::Up, .. }) {
+        if !acts(req)
+            || matches!(
+                req,
+                Request::Remote {
+                    access: ictl_protocol::RemoteAccess::Disable | ictl_protocol::RemoteAccess::Forget,
+                    ..
+                } | Request::Wifi { on: false, .. }
+                    | Request::Touch { phase: TouchPhase::Up, .. }
+            )
+        {
             return Ok(Admission::Free);
         }
         let mut st = task.lock();

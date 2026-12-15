@@ -3,12 +3,12 @@
 //! 同一时间只控制一台（一个 WDA 会话、一把设备锁）。选哪台见 [`crate::machine::pick_device`]：
 //! 选定了就只认那一台；没选定时正在控制的那台一直用到它断开。切换时拆掉上一台的会话，在新的一台上拉起 WDA
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use ictl_device::{Device, DeviceInfo, Endpoint, Link};
 
-use crate::core::{Daemon, Elsewhere, Inner, device_label};
+use crate::core::{Daemon, Elsewhere, Inner, Persisted, device_label};
 
 /// 按 UDID 或设备名找设备，返回下标：先比 UDID（不分大小写），再比设备名，最后是设备名包含这段文字且只有一台
 pub fn resolve_device(devices: &[DeviceInfo], query: &str) -> Result<usize, String> {
@@ -47,16 +47,13 @@ pub(crate) struct Missing {
 }
 
 /// Keep usbmuxd's device ordering, with exactly one preferred endpoint per phone.
-pub(crate) fn merge_endpoints(
-    all: Vec<Endpoint>,
-    allowed: &BTreeSet<String>,
-    blocked: &BTreeSet<String>,
-) -> (Vec<Endpoint>, HashMap<String, Vec<Link>>) {
-    let contains = |set: &BTreeSet<String>, udid: &str| set.iter().any(|u| u.eq_ignore_ascii_case(udid));
+pub(crate) fn merge_endpoints(all: Vec<Endpoint>, state: &Persisted) -> (Vec<Endpoint>, HashMap<String, Vec<Link>>) {
     let mut preferred: Vec<Endpoint> = Vec::new();
     let mut links = HashMap::<String, Vec<Link>>::new();
     for ep in all {
-        if ep.link == Link::Wifi && (!contains(allowed, &ep.udid) || contains(blocked, &ep.udid)) {
+        if (ep.link == Link::Wifi && (!state.wifi_enabled(&ep.udid) || state.wifi_is_blocked(&ep.udid)))
+            || (ep.link == Link::Remote && !state.remote_enabled(&ep.udid))
+        {
             continue;
         }
         if let Some(entry) = preferred.iter_mut().find(|p| p.udid.eq_ignore_ascii_case(&ep.udid)) {
@@ -64,7 +61,9 @@ pub(crate) fn merge_endpoints(
             if !available.contains(&ep.link) {
                 available.push(ep.link);
             }
-            if ep.link == Link::Usb {
+            let wireless =
+                if state.remote_preferred.contains(&ep.udid.to_ascii_uppercase()) { Link::Remote } else { Link::Wifi };
+            if ep.link == Link::Usb || (ep.link == wireless && entry.link != Link::Usb && entry.link != ep.link) {
                 *entry = ep;
             }
             links.insert(entry.udid.clone(), available);
@@ -78,6 +77,7 @@ pub(crate) fn merge_endpoints(
 
 pub fn link_label(link: Link, links: &[Link]) -> &'static str {
     match link {
+        Link::Remote => "RemotePairing (Wi-Fi)",
         Link::Wifi => ictl_l10n::tr!("经 Wi-Fi", "via Wi-Fi"),
         Link::Usb if links.contains(&Link::Wifi) => ictl_l10n::tr!("USB（Wi-Fi 也可用）", "USB (Wi-Fi also available)"),
         Link::Usb => "USB",
@@ -89,6 +89,7 @@ pub fn link_label(link: Link, links: &[Link]) -> &'static str {
 pub(crate) fn switched_log(link: Link) -> String {
     let label = match link {
         Link::Usb => "USB",
+        Link::Remote => "RemotePairing",
         Link::Wifi => "Wi-Fi",
     };
     ictl_l10n::log_trf!("改经 {label} 控制", "Switched connection: {label}")
@@ -198,8 +199,8 @@ impl Daemon {
                     || (self.wifi_scope(&e.udid).is_ok() && self.controlled_elsewhere(g, &e.udid).is_none())
             })
             .collect();
-        let (devices, links) = merge_endpoints(endpoints, &g.persisted.wifi_udids, &g.persisted.wifi_blocked);
-        let wireless = g.conn.device().filter(|d| d.link() == Link::Wifi).cloned();
+        let (devices, links) = merge_endpoints(endpoints, &g.persisted);
+        let wireless = g.conn.device().filter(|d| d.link() != Link::Usb).cloned();
         g.conn.infos.retain(|udid, _| {
             wireless.as_ref().is_some_and(|d| d.udid == *udid) || devices.iter().any(|d| d.udid == *udid)
         });
@@ -225,7 +226,7 @@ impl Daemon {
             if let Some(info) = probed.get(&(d.udid.clone(), d.device_id)) {
                 cached.take(info.clone());
             }
-            if d.link == Link::Wifi || !cached.due(now) {
+            if d.link != Link::Usb || !cached.due(now) {
                 continue;
             }
             if mine.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&d.udid)) {
@@ -272,7 +273,7 @@ impl Daemon {
         }
         // A Wi-Fi probe uses the selected session's retry/identity state. Before selection
         // there is only an advertised endpoint, so bound retries of that metadata probe too.
-        if d.link == Link::Wifi && !cached.due(Instant::now()) {
+        if d.link != Link::Usb && !cached.due(Instant::now()) {
             return;
         }
         let device = g
@@ -285,6 +286,9 @@ impl Daemon {
             && let Some(cached) = g.conn.infos.get_mut(&d.udid)
         {
             cached.take(info);
+        }
+        if device.link() == Link::Remote && device.identity_failed() {
+            self.block_remote(g, &d.udid).await;
         }
         if device.link() == Link::Wifi && device.identity_failed() {
             self.block_wifi(g, &d.udid).await;
@@ -314,6 +318,7 @@ impl Daemon {
                         match l {
                             Link::Usb => "usb",
                             Link::Wifi => "wifi",
+                            Link::Remote => "remote",
                         }
                         .into()
                     })
@@ -370,7 +375,7 @@ impl Daemon {
     pub(crate) fn list_devices_text(&self, g: &Inner, links: bool) -> String {
         let infos = self.connected_infos(g);
         if infos.is_empty() {
-            let usb_only = !links && g.persisted.wifi_udids.is_empty();
+            let usb_only = !links && g.persisted.wifi_udids.is_empty() && g.persisted.remote_udids.is_empty();
             return match self.pinned(g) {
                 Some(p) if usb_only => {
                     ictl_l10n::trf!("USB 上没有接着设备(选定的是 {p})", "No device connected over USB (selected: {p})")
@@ -495,23 +500,49 @@ mod tests {
     }
 
     #[test]
+    fn remote_pairing_is_below_authorized_wifi_and_usb_regardless_of_order() {
+        let usb = endpoint("A", 1, Link::Usb);
+        let wifi = endpoint("A", 2, Link::Wifi);
+        let rp = endpoint("A", 0, Link::Remote);
+        let mut state = Persisted::default();
+        assert!(merge_endpoints(vec![rp.clone()], &state).0.is_empty());
+        state.remote_udids.insert("A".into());
+        for all in [vec![rp.clone(), wifi.clone()], vec![wifi.clone(), rp.clone()]] {
+            state.remote_preferred.clear();
+            state.set_wifi("A", false);
+            assert_eq!(merge_endpoints(all.clone(), &state).0, vec![rp.clone()]);
+            state.set_wifi("A", true);
+            assert_eq!(merge_endpoints(all.clone(), &state).0, vec![wifi.clone()]);
+            state.remote_preferred.insert("A".into());
+            assert_eq!(merge_endpoints(all.clone(), &state).0, vec![rp.clone()]);
+            for index in 0..=2 {
+                let mut v = all.clone();
+                v.insert(index, usb.clone());
+                assert_eq!(merge_endpoints(v, &state).0, vec![usb.clone()]);
+            }
+        }
+    }
+    #[test]
     fn only_enabled_network_endpoints_are_merged_with_usb() {
         let usb = endpoint("A", 3, Link::Usb);
         let wifi = endpoint("A", 8, Link::Wifi);
         let other = endpoint("B", 2, Link::Wifi);
-        let enabled = BTreeSet::from(["A".into()]);
+        let mut state = Persisted::default();
+        state.set_wifi("A", true);
         for all in [vec![wifi.clone(), other.clone(), usb.clone()], vec![usb.clone(), wifi.clone(), other]] {
-            let (visible, links) = merge_endpoints(all, &enabled, &BTreeSet::new());
+            let (visible, links) = merge_endpoints(all, &state);
             assert_eq!(visible.as_slice(), std::slice::from_ref(&usb));
             assert_eq!(links.len(), 1);
             assert_eq!(links["A"].len(), 2);
         }
-        let (blocked, _) = merge_endpoints(vec![wifi.clone()], &enabled, &enabled);
+        state.block_wifi_udid("A");
+        let (blocked, _) = merge_endpoints(vec![wifi.clone()], &state);
         assert!(blocked.is_empty());
-        let (mixed_case, _) = merge_endpoints(vec![wifi], &BTreeSet::from(["a".into()]), &BTreeSet::new());
+        let mut state = Persisted::default();
+        state.set_wifi("a", true);
+        let (mixed_case, _) = merge_endpoints(vec![wifi], &state);
         assert_eq!(mixed_case.len(), 1);
-        let (visible, links) =
-            merge_endpoints(vec![endpoint("a", 8, Link::Wifi), usb.clone()], &enabled, &BTreeSet::new());
+        let (visible, links) = merge_endpoints(vec![endpoint("a", 8, Link::Wifi), usb.clone()], &state);
         assert_eq!(visible, [usb]);
         assert_eq!(links.len(), 1);
         assert_eq!(links["A"], [Link::Wifi, Link::Usb]);

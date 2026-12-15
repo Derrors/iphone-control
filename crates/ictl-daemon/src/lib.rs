@@ -25,6 +25,7 @@ pub mod machine;
 mod mjpeg;
 pub mod notify;
 mod registry;
+mod remote_pairing;
 mod screen;
 mod setup;
 mod supervise;

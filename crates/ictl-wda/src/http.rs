@@ -82,6 +82,9 @@ impl DeviceTransport {
                 device.usb_provider()?;
                 Route::Usb(device.clone())
             }
+            ictl_device::Link::Remote => {
+                return Err(ictl_device::DeviceError::Idevice("RemotePairing requires the native backend".into()));
+            }
             ictl_device::Link::Wifi => {
                 Route::Tunnel { connector: tunnel.connector(), address: tunnel.server_address() }
             }

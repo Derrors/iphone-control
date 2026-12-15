@@ -16,6 +16,8 @@ pub mod models;
 pub enum Link {
     Usb,
     Wifi,
+    /// Device-initiated iOS 27+ pairing on the local network.
+    Remote,
 }
 
 impl fmt::Display for Link {
@@ -23,6 +25,7 @@ impl fmt::Display for Link {
         f.write_str(match self {
             Self::Usb => "USB",
             Self::Wifi => "Wi-Fi",
+            Self::Remote => "RemotePairing",
         })
     }
 }

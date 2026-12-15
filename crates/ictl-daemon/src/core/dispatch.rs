@@ -664,8 +664,17 @@ impl Daemon {
         }
         let observation = ictl_tasks::observes(&req).then(|| self.gate.generation());
         // a switch let go of the device lock to wait: nothing reaches the old device meanwhile (listing doesn't)
-        if !matches!(req, Request::ListDevices { .. } | Request::WifiList | Request::Wifi { on: false, .. })
-            && let Err(e) = self.gate.check_open()
+        if !matches!(
+            req,
+            Request::ListDevices { .. }
+                | Request::WifiList
+                | Request::RemoteList
+                | Request::Remote {
+                    access: crate::protocol::RemoteAccess::Disable | crate::protocol::RemoteAccess::Forget,
+                    ..
+                }
+                | Request::Wifi { on: false, .. }
+        ) && let Err(e) = self.gate.check_open()
         {
             return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
@@ -886,6 +895,8 @@ impl Daemon {
                 }
                 Ok(self.list_devices_text(g, links))
             }
+            Request::RemoteList => self.remote_list(g),
+            Request::Remote { udid, access } => self.configure_remote(g, &udid, access).await,
             Request::WifiList => Ok(self.wifi_list(g)),
             Request::Wifi { udid, on } => self.configure_wifi(g, udid.as_deref(), on).await,
             // its own lane: a switch lets go of the device lock while it waits ([`crate::switch`])
@@ -992,6 +1003,8 @@ pub(super) fn lane(req: &Request) -> Lane {
         | Request::UnlockReset
         | Request::UnlockResetDevice { .. }
         | Request::ListDevices { .. }
+        | Request::RemoteList
+        | Request::Remote { .. }
         | Request::WifiList
         | Request::Wifi { .. }
         | Request::AppLogs { .. } => Lane::Device,
@@ -1024,7 +1037,7 @@ impl Daemon {
         if let Err(message) = self.check_endpoint(g, endpoint) {
             return Err(Response::error(message).with_failure(Delivery::NotSent, FailureStage::Preflight));
         }
-        if matches!(req, Request::Wifi { .. } | Request::SelectDevice { .. }) {
+        if matches!(req, Request::Remote { .. } | Request::Wifi { .. } | Request::SelectDevice { .. }) {
             return Ok(());
         }
         if g.conn.device().is_some_and(Device::identity_failed) {
@@ -1036,6 +1049,7 @@ impl Daemon {
             Request::Daemon
                 | Request::Status
                 | Request::Doctor
+                | Request::RemoteList
                 | Request::WifiList
                 | Request::ListDevices { .. }
                 | Request::UnlockReset
@@ -1198,7 +1212,16 @@ pub(crate) fn admit(
             ))
         )));
     }
-    if req.is_device_action() && !matches!(req, Request::Wifi { on: false, .. }) && queued_at.elapsed() > STALE {
+    if req.is_device_action()
+        && !matches!(
+            req,
+            Request::Remote {
+                access: crate::protocol::RemoteAccess::Disable | crate::protocol::RemoteAccess::Forget,
+                ..
+            } | Request::Wifi { on: false, .. }
+        )
+        && queued_at.elapsed() > STALE
+    {
         return Err(Response::error(ictl_l10n::trf!(
             "守护进程正忙,这个操作排队超过 {} 秒,已放弃执行(以免落到已经变化的屏幕上);先截图看看再重试",
             "The daemon is busy and this action waited in the queue for more than {} seconds, so it was dropped (it could have landed on a changed screen); take a screenshot and try again",

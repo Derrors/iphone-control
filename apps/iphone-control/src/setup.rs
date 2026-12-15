@@ -216,7 +216,7 @@ fn snapshot_ready_for(s: &ictl_daemon::Snapshot, udid: &str) -> bool {
 }
 
 /// Polls the daemon snapshot until `udid` reaches `DeviceState::Ready` or `timeout` elapses.
-async fn wait_device_ready(socket: &Path, udid: &str, timeout: Duration, every: Duration) -> bool {
+pub(crate) async fn wait_device_ready(socket: &Path, udid: &str, timeout: Duration, every: Duration) -> bool {
     wait_until(timeout, every, || async { snapshot(socket).await.is_ok_and(|s| snapshot_ready_for(&s, udid)) }).await
 }
 

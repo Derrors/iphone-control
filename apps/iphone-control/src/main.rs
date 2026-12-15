@@ -30,6 +30,7 @@ mod debug;
 mod guide;
 mod instance_cmd;
 mod mcp_bridge;
+mod pairing;
 mod remote;
 mod service_cmd;
 mod setup;
@@ -142,6 +143,11 @@ enum Command {
     },
     #[command(about = ictl_l10n::tr!("列出经 USB 或 Wi-Fi 连接的设备，标出正在控制哪台", "List devices connected over USB or Wi-Fi and mark the one being controlled"))]
     Devices,
+    #[command(about=ictl_l10n::tr!("iOS 27+ 同一局域网免线配对与管理","Pair and manage iOS 27+ phones on this LAN without USB"))]
+    Remote {
+        #[command(subcommand)]
+        action: pairing::Action,
+    },
     #[command(about = ictl_l10n::tr!("查看或设置已配对设备的 Wi-Fi 控制", "List or configure Wi-Fi control for paired devices"))]
     Wifi {
         #[command(subcommand)]
@@ -447,6 +453,7 @@ fn prints_and_exits(command: Option<&Command>) -> bool {
                 | Command::Doctor
                 | Command::Devices
                 | Command::Wifi { .. }
+                | Command::Remote { .. }
                 | Command::McpConfig
                 | Command::Select { .. }
                 | Command::UnlockReset { .. }
@@ -566,6 +573,7 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
         // the daemon looks the device up among those connected when it gets the request, not from a snapshot here
         Command::UnlockReset { device } => print_text(&cli.socket, Request::UnlockResetDevice { udid: device }).await,
         Command::Devices => print_text(&cli.socket, Request::ListDevices { links: true }).await,
+        Command::Remote { action } => pairing::run(&cli.socket, &cli.data_dir, action).await,
         Command::Wifi { action } => print_text(&cli.socket, WifiAction::request(action)).await,
         Command::Select { device } => {
             print_text(&cli.socket, Request::SelectDevice { device, source: Some("cli".into()) }).await
@@ -818,6 +826,30 @@ mod tests {
             &[],
         ] {
             assert!(!prints(args), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn remote_pairing_is_explicit_and_local() {
+        use clap::Parser;
+        let parses = |args: &[&str]| {
+            super::Cli::try_parse_from(std::iter::once("iphone-control").chain(args.iter().copied())).is_ok()
+        };
+        for args in [
+            &["remote", "pair"][..],
+            &["remote", "pair", "--name", "Mac"],
+            &["remote", "list"],
+            &["remote", "off", "A"],
+            &["remote", "unpair", "A"],
+            &["remote", "on", "A"],
+            &["remote", "on", "A", "--prefer"],
+        ] {
+            assert!(parses(args), "{args:?}");
+        }
+        for args in
+            [&["remote", "unpair"][..], &["remote", "pair", "--ip", "1.2.3.4"], &["remote", "pair", "--pin", "123456"]]
+        {
+            assert!(!parses(args));
         }
     }
 

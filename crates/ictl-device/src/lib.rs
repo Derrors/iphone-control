@@ -20,6 +20,7 @@ pub mod hid;
 mod kept;
 mod media;
 mod pasteboard;
+pub mod remote;
 mod watch;
 
 use std::future::Future;
@@ -47,7 +48,9 @@ use idevice::{
 };
 
 pub use apps::AppInfo;
-pub use endpoint::{Endpoint, Link, list_devices, list_endpoints, list_endpoints_with, usbmuxd_running};
+pub use endpoint::{
+    Endpoint, Link, list_devices, list_endpoints, list_endpoints_with, list_endpoints_with_remote, usbmuxd_running,
+};
 pub use hid::{Button, HidSession};
 pub use ictl_types::{DeviceInfo, ScreenSize};
 pub use ictl_ui::Rotation;
@@ -308,25 +311,41 @@ fn ioreg_has_ios_device(out: &str) -> bool {
     })
 }
 
-/// How a [`Device`] reaches its phone: usbmuxd's route (USB through usbmuxd, Wi-Fi straight to the advertised
-/// address over paired, pinned TLS), with the pairing record from usbmuxd, or the one [`discovery`] keeps for a
-/// phone it found itself (Linux's usbmuxd exits once the last phone is unplugged, and has no network devices)
-#[derive(Clone)]
+/// RemotePairing has no mux provider or lockdown pairing file. Keep the two sources exclusive.
+enum Source {
+    Lockdown { mux: UsbmuxdProvider, pairing: Option<Box<idevice::pairing_file::PairingFile>> },
+    Remote(Box<remote::Route>),
+}
 struct Transport {
-    mux: UsbmuxdProvider,
-    pairing: Option<idevice::pairing_file::PairingFile>,
+    source: Source,
     /// Warm lockdown session (reused by read-only queries and [`LockdownClient::start_service_stream`]) and
     /// SpringBoardServices connection ([`kept`]); shared by clones
     kept: Arc<std::sync::Mutex<kept::Kept>>,
 }
 
-/// Without the pairing record: its `Debug` prints the private keys
+impl Transport {
+    fn remote(&self) -> Option<&remote::Route> {
+        match &self.source {
+            Source::Remote(route) => Some(route),
+            _ => None,
+        }
+    }
+
+    fn mux(&self) -> Result<&UsbmuxdProvider> {
+        match &self.source {
+            Source::Lockdown { mux, .. } => Ok(mux),
+            _ => Err(DeviceError::UsbRequired),
+        }
+    }
+}
+
+// Pairing records include private keys.
 impl std::fmt::Debug for Transport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Transport")
-            .field("mux", &self.mux)
-            .field("pairing", &self.pairing.as_ref().map(|_| "<kept>"))
-            .finish()
+        match &self.source {
+            Source::Lockdown { mux, .. } => f.debug_tuple("Lockdown").field(mux).finish(),
+            Source::Remote(_) => f.write_str("RemotePairing"),
+        }
     }
 }
 
@@ -335,11 +354,14 @@ impl IdeviceProvider for Transport {
         &self,
         port: u16,
     ) -> std::pin::Pin<Box<dyn Future<Output = std::result::Result<idevice::Idevice, IdeviceError>> + Send>> {
-        self.mux.connect(port)
+        match &self.source {
+            Source::Lockdown { mux, .. } => mux.connect(port),
+            Source::Remote(_) => Box::pin(async { Err(IdeviceError::DeviceNotFound) }),
+        }
     }
 
     fn label(&self) -> &str {
-        self.mux.label()
+        LABEL
     }
 
     fn get_pairing_file(
@@ -347,17 +369,18 @@ impl IdeviceProvider for Transport {
     ) -> std::pin::Pin<
         Box<dyn Future<Output = std::result::Result<idevice::pairing_file::PairingFile, IdeviceError>> + Send>,
     > {
-        match &self.pairing {
-            Some(p) => {
-                let p = p.clone();
+        match &self.source {
+            Source::Lockdown { pairing: Some(p), .. } => {
+                let p = p.as_ref().clone();
                 Box::pin(async move { Ok(p) })
             }
-            None => self.mux.get_pairing_file(),
+            Source::Lockdown { mux, .. } => mux.get_pairing_file(),
+            Source::Remote(_) => Box::pin(async { Err(IdeviceError::DeviceNotFound) }),
         }
     }
 
     fn requires_network_tls(&self) -> bool {
-        self.mux.requires_network_tls()
+        self.mux().is_ok_and(|m| m.requires_network_tls())
     }
 }
 
@@ -367,6 +390,8 @@ pub struct Device {
     pub udid: String,
     provider: Arc<Transport>,
     link: Link,
+    device_id: u32,
+    network_address: Option<std::net::SocketAddr>,
 }
 
 impl Device {
@@ -400,7 +425,7 @@ impl Device {
         // a phone found by `discovery` carries the pairing record read for it: usbmuxd may not be there to ask
         let pairing = match dev.link {
             Link::Wifi => discovery.and_then(|d| d.pairing_for(dev)),
-            Link::Usb => None,
+            Link::Usb | Link::Remote => None,
         };
         Self::build(dev, pairing)
     }
@@ -417,6 +442,9 @@ impl Device {
     }
 
     fn build_at(dev: &Endpoint, pairing: Option<idevice::pairing_file::PairingFile>, addr: UsbmuxdAddr) -> Self {
+        if dev.link == Link::Remote {
+            return Self::with_source(dev, Source::Remote(Box::new(remote::Route::new(vec![], None, &dev.udid))));
+        }
         let provider = UsbmuxdProvider {
             addr,
             tag: dev.device_id,
@@ -424,17 +452,31 @@ impl Device {
             device_id: dev.device_id,
             connection_type: match (dev.link, dev.network_address) {
                 (Link::Usb, _) => Connection::Usb,
-                (Link::Wifi, Some(addr)) => Connection::Network(addr),
-                (Link::Wifi, None) => Connection::Unknown("missing network address".into()),
+                (Link::Wifi | Link::Remote, Some(addr)) => Connection::Network(addr),
+                (Link::Wifi | Link::Remote, None) => Connection::Unknown("missing network address".into()),
             },
             network_session: Default::default(),
             label: LABEL.into(),
         };
+        Self::with_source(dev, Source::Lockdown { mux: provider, pairing: pairing.map(Box::new) })
+    }
+
+    fn with_source(dev: &Endpoint, source: Source) -> Self {
         Self {
             udid: dev.udid.clone(),
-            provider: Arc::new(Transport { mux: provider, pairing, kept: Default::default() }),
+            provider: Arc::new(Transport { source, kept: Default::default() }),
             link: dev.link,
+            device_id: dev.device_id,
+            network_address: dev.network_address,
         }
+    }
+
+    /// Only for a device matched by our paired-service browser. A missing record fails closed.
+    pub fn from_remote(dev: &Endpoint, store: &remote::Store, addresses: Vec<std::net::SocketAddr>) -> Self {
+        if dev.link != Link::Remote {
+            return Self::from_endpoint(dev);
+        }
+        Self::with_source(dev, Source::Remote(Box::new(remote::Route::new(addresses, Some(store), &dev.udid))))
     }
 
     /// Lockdown's heartbeat to the phone, on a connection of its own ([`discovery`])
@@ -444,18 +486,14 @@ impl Device {
 
     /// usbmuxd 给这次连接分的编号。拔插、USB 重新枚举后会变（UDID 不变），旧编号的连接全部失效
     pub fn device_id(&self) -> u32 {
-        self.provider.mux.device_id
+        self.device_id
     }
 
     pub fn is_endpoint(&self, dev: &Endpoint) -> bool {
-        let network_address = match self.provider.mux.connection_type {
-            Connection::Network(address) => Some(address),
-            _ => None,
-        };
         self.link == dev.link
             && self.udid.eq_ignore_ascii_case(&dev.udid)
             && self.device_id() == dev.device_id
-            && network_address == dev.network_address
+            && self.network_address == dev.network_address
     }
 
     pub fn link(&self) -> Link {
@@ -467,21 +505,35 @@ impl Device {
         Arc::ptr_eq(&self.provider, &other.provider)
     }
 
+    pub fn remote_diagnostic(&self) -> Option<&'static str> {
+        self.provider.remote().map(remote::Route::diagnostic)
+    }
+
     pub fn identity_failed(&self) -> bool {
-        self.provider.mux.network_session.identity_failed()
+        match &self.provider.source {
+            Source::Lockdown { mux, .. } => mux.network_session.identity_failed(),
+            Source::Remote(r) => r.identity_failed(),
+        }
     }
 
     /// For a caller that spaces its tries itself (the daemon, for the phone it controls). After a Wi-Fi phone drops a
     /// connection before TLS, idevice doesn't dial it again for 30 s as long as no connection was authenticated: every
     /// try within that time fails without reaching the phone, which may have become reachable long before
     pub fn redial_soon(&self) {
-        self.provider.mux.network_session.set_retry_backoff(WIFI_REDIAL);
+        if let Ok(mux) = self.provider.mux() {
+            mux.network_session.set_retry_backoff(WIFI_REDIAL);
+        }
     }
 
     /// Close the sockets held by this Wi-Fi attachment and reject work from all existing clones.
     pub fn disconnect_wifi(&self) {
-        if self.link == Link::Wifi {
-            self.provider.mux.network_session.disconnect();
+        if let Some(r) = self.provider.remote() {
+            r.disconnect();
+        }
+        if self.link == Link::Wifi
+            && let Ok(mux) = self.provider.mux()
+        {
+            mux.network_session.disconnect();
             self.clear_kept();
         }
     }
@@ -497,11 +549,14 @@ impl Device {
     /// usbmuxd 里有没有这台手机的配对记录。只有「没有记录」算 false；连不上 usbmuxd 等错误照常返回，
     /// 免得 usbmuxd 抖一下就让状态变成「请在手机上点信任」
     pub async fn paired(&self) -> Result<bool> {
-        if self.provider.pairing.is_some() {
+        if let Some(r) = self.provider.remote() {
+            return Ok(r.paired());
+        }
+        if matches!(&self.provider.source, Source::Lockdown { pairing: Some(_), .. }) {
             return Ok(true);
         }
         limit(ictl_l10n::text!("查配对记录", "check the pairing record"), QUERY, async {
-            let mut mux = self.provider.mux.addr.connect(0).await?;
+            let mut mux = self.provider.mux()?.addr.connect(0).await?;
             match mux.get_pair_record(&self.udid).await {
                 Ok(_) => Ok(true),
                 // 没有记录时 usbmuxd 的应答里没有 PairRecordData；记录损坏同样需要重新配对
@@ -517,12 +572,12 @@ impl Device {
     pub async fn pair(&self, host_name: &str) -> Result<()> {
         self.usb_provider()?;
         limit(ictl_l10n::text!("配对", "pair"), Duration::from_secs(30), async {
-            let mut mux = self.provider.mux.addr.connect(0).await?;
+            let mut mux = self.provider.mux()?.addr.connect(0).await?;
             let buid = mux.get_buid().await?;
             let mut lockdown = LockdownClient::connect(&*self.provider).await?;
             let host_id = uuid::Uuid::new_v4().to_string().to_uppercase();
             let record = lockdown.pair_once(host_id, buid, Some(host_name)).await?;
-            let mut mux = self.provider.mux.addr.connect(0).await?;
+            let mut mux = self.provider.mux()?.addr.connect(0).await?;
             mux.save_pair_record(&self.udid, record.serialize()?).await?;
             Ok(())
         })
@@ -615,6 +670,7 @@ impl Device {
                 let (info, _healthy) = read_device_info(&self.udid, &mut lockdown).await?;
                 Ok(info)
             }
+            Link::Remote => self.provider.remote().ok_or(DeviceError::NotPaired)?.info(&self.udid).await,
             Link::Wifi => info_wifi_on(&self.udid, &*self.provider, &self.provider.kept).await,
         }
     }
@@ -646,7 +702,10 @@ impl Device {
 
     /// 建立 CoreDeviceProxy 用户态隧道并完成 RSD 握手。锁屏时报 [`DeviceError::PasswordProtected`]。
     pub async fn open_tunnel(&self) -> Result<Tunnel> {
-        self.finish_tunnel(self.connect_service::<CoreDeviceProxy>()).await
+        if let Some(r) = self.provider.remote() {
+            return Box::pin(r.tunnel(&self.udid)).await;
+        }
+        self.finish_tunnel(self.lockdown_service::<CoreDeviceProxy>()).await
     }
 
     /// Compare the default CDTunnel MTU against the production Wi-Fi cap on a test device.
@@ -666,21 +725,8 @@ impl Device {
             let rsd_port = proxy.tunnel_info().server_rsd_port;
             tracing::debug!("CoreDeviceProxy tunnel: MTU {}", proxy.tunnel_info().mtu);
             let mut adapter = proxy.create_software_tunnel()?.to_async_handle();
-            if !matches!(adapter.peer_ip(), std::net::IpAddr::V6(ip) if !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback() && ip.to_ipv4_mapped().is_none()) {
-                return Err(DeviceError::Idevice("invalid tunnel peer IPv6 address".into()));
-            }
-            let stream = adapter.connect(rsd_port).await?;
-            let handshake = RsdHandshake::new(stream).await?;
-            Ok(Tunnel {
-                adapter,
-                handshake,
-                hid: None,
-                ax: None,
-                ax_cache: ax::SpringBoardCache::default(),
-                screenshots: None,
-                app_service: None,
-                pasteboard: pasteboard::PasteboardPool::default(),
-            })
+            let handshake = rsd_handshake(&mut adapter, rsd_port).await?;
+            Ok(Tunnel::from_rsd(adapter, handshake))
         })
         .await
     }
@@ -706,7 +752,7 @@ impl Device {
     pub async fn connect_port(&self, port: u16) -> Result<Box<dyn idevice::ReadWrite>> {
         self.usb_provider()?;
         let dev = limit(ictl_l10n::text!("连接手机端口", "connect to a port on the phone"), QUERY, async {
-            let mut mux = self.provider.mux.addr.connect(self.device_id()).await?;
+            let mut mux = self.provider.mux()?.addr.connect(self.device_id()).await?;
             // Use the same mux connection for the lookup and dial. A daemon restart between
             // them closes this socket, so its replacement cannot reinterpret the old number.
             if !mux.get_devices().await?.iter().any(|d| {
@@ -727,9 +773,15 @@ impl Device {
     /// 上传并安装 .ipa 或 .app 目录（idevice 每次上传到唯一的 PublicStaging 文件名，支持并发安装）
     pub async fn install(&self, package: &Path) -> Result<()> {
         // 含上传几十 MB 的包，USB 2 上也就一两分钟
-        let timeout = Duration::from_secs(if self.link == Link::Wifi { 1200 } else { 600 });
+        let timeout = Duration::from_secs(if self.link != Link::Usb { 1200 } else { 600 });
         limit(ictl_l10n::text!("安装", "install"), timeout, async {
-            idevice::utils::installation::install_package(&*self.provider, package, None).await?;
+            if let Some(r) = self.provider.remote() {
+                let mut ch = r.channel(&self.udid).await?;
+                idevice::utils::installation::install_package_rsd(&mut ch.adapter, &mut ch.handshake, package, None)
+                    .await?;
+            } else {
+                idevice::utils::installation::install_package(&*self.provider, package, None).await?;
+            }
             Ok(())
         })
         .await
@@ -984,7 +1036,28 @@ impl TunnelConnector {
     }
 }
 
+async fn rsd_handshake(adapter: &mut AdapterHandle, rsd_port: u16) -> Result<RsdHandshake> {
+    if !matches!(adapter.peer_ip(), std::net::IpAddr::V6(ip) if !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback() && ip.to_ipv4_mapped().is_none())
+    {
+        return Err(DeviceError::Idevice("invalid tunnel peer IPv6 address".into()));
+    }
+    let stream = adapter.connect(rsd_port).await?;
+    Ok(RsdHandshake::new(stream).await?)
+}
+
 impl Tunnel {
+    fn from_rsd(adapter: AdapterHandle, handshake: RsdHandshake) -> Self {
+        Self {
+            adapter,
+            handshake,
+            hid: None,
+            ax: None,
+            ax_cache: ax::SpringBoardCache::default(),
+            screenshots: None,
+            app_service: None,
+            pasteboard: pasteboard::PasteboardPool::default(),
+        }
+    }
     /// The phone's address inside the tunnel: what a WDA reached over Wi-Fi listens on (`USE_IP`). A new tunnel may
     /// have another one
     pub fn server_address(&self) -> std::net::IpAddr {

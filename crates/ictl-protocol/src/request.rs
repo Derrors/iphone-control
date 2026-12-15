@@ -300,6 +300,12 @@ pub enum Request {
         on: bool,
     },
     WifiList,
+    /// Host-only authorization. Pairing keys and PINs never enter the protocol.
+    Remote {
+        udid: String,
+        access: RemoteAccess,
+    },
+    RemoteList,
     /// 改为控制另一台设备：`device` 是 UDID、设备名或 `auto`（取消选定，改回自动选）
     SelectDevice {
         device: String,
@@ -526,6 +532,7 @@ impl Request {
             | Self::LaunchApp { .. }
             | Self::TerminateApp { .. }
             | Self::OpenUrl { .. }
+            | Self::Remote { .. }
             | Self::Wifi { .. }
             | Self::SelectDevice { .. }
             | Self::InstallApp { .. }
@@ -550,6 +557,7 @@ impl Request {
             | Self::WdaForward { .. }
             | Self::PinCurrent { .. }
             | Self::ListDevices { .. }
+            | Self::RemoteList
             | Self::WifiList
             | Self::AppLogs { .. }
             | Self::CrashReports { .. }
@@ -567,4 +575,14 @@ impl Request {
             | Self::TaskFinish { .. } => false,
         }
     }
+}
+
+/// Local operator controls for device-initiated pairing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteAccess {
+    Enable,
+    Prefer,
+    Disable,
+    Forget,
 }

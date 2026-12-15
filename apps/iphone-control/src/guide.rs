@@ -142,7 +142,7 @@ async fn setup_inner(cli: &Cli, reconfigure: bool) -> anyhow::Result<()> {
         }
         5 => {
             daemon(cli, false).await?;
-            let udid = crate::device_setup(cli).await?;
+            let udid = setup_phone(cli).await?;
             offer_wifi(cli, udid).await?;
         }
         6 => {
@@ -180,7 +180,7 @@ async fn full_with(cli: &Cli, force: bool) -> anyhow::Result<()> {
     daemon(cli, changed).await?;
 
     heading("手机", "Phone");
-    let udid = crate::device_setup(cli).await?;
+    let udid = setup_phone(cli).await?;
 
     heading("自动解锁（可选）", "Auto-unlock (optional)");
     passcode(cli, force).await?;
@@ -209,6 +209,39 @@ async fn full_with(cli: &Cli, force: bool) -> anyhow::Result<()> {
         )
     );
     Ok(())
+}
+
+async fn setup_phone(cli: &Cli) -> anyhow::Result<String> {
+    if ictl_device::list_devices().await.is_ok_and(|d| !d.is_empty()) {
+        return crate::device_setup(cli).await;
+    }
+    if let Ok(s) = crate::client::snapshot(&cli.socket).await
+        && s.link == Some(ictl_device::Link::Remote)
+        && s.state == ictl_daemon::machine::DeviceState::Ready
+        && let Some(device) = s.device
+    {
+        return Ok(device.udid);
+    }
+    if !ask_yes(
+        ictl_l10n::tr!(
+            "iOS 27 及以上可在同一局域网配对，现在免线连接？",
+            "Pair on this LAN without a cable (iOS 27+)?"
+        ),
+        false,
+    )? {
+        return crate::device_setup(cli).await;
+    }
+    let id = crate::pairing::pair(&cli.socket, &cli.data_dir, "iphone-control", 120).await?;
+    if !crate::setup::wait_device_ready(&cli.socket, &id, Duration::from_secs(60), Duration::from_secs(2)).await {
+        bail!(
+            "{}",
+            ictl_l10n::trf!(
+                "已配对，{id} 未就绪，请运行 iphone-control doctor",
+                "Paired, but {id} is not ready. Run iphone-control doctor"
+            )
+        );
+    }
+    Ok(id)
 }
 
 pub(crate) async fn offer_wifi(cli: &Cli, udid: String) -> anyhow::Result<()> {

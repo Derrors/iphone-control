@@ -15,6 +15,15 @@ function handlers(names, context) {
   return runInNewContext(functions.join('\n') + '\n({' + names.join(', ') + '})', context);
 }
 
+test('RemotePairing is distinct from USB and lockdown Wi-Fi in the device picker', () => {
+  const { linkLabel, handoffLabel } = handlers(['linkLabel', 'handoffLabel'], { tr: String });
+  assert.equal(linkLabel('remote', ['wifi', 'remote']), 'RemotePairing');
+  assert.equal(linkLabel(null, ['remote']), 'RemotePairing');
+  assert.match(linkLabel(null, ['remote', 'wifi']), /Wi-Fi/);
+  assert.match(linkLabel(null, ['remote', 'usb']), /USB/);
+  assert.equal(handoffLabel('remote'), 'RemotePairing');
+});
+
 const noop = () => {};
 const common = { performance, tr: String, show: noop, renderFeed: noop, refreshStatusSoon: noop, feedEpoch: 1 };
 

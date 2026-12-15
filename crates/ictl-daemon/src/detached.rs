@@ -203,11 +203,8 @@ pub async fn end_recorded(cfg: &Config) -> Vec<(String, StoppedWda)> {
     if recorded.is_empty() {
         return Vec::new();
     }
-    let (connected, _) = crate::devices::merge_endpoints(
-        ictl_device::list_endpoints().await.unwrap_or_default(),
-        &state.wifi_udids,
-        &state.wifi_blocked,
-    );
+    let (connected, _) =
+        crate::devices::merge_endpoints(ictl_device::list_endpoints().await.unwrap_or_default(), &state);
     // an update or a re-sign holding the phones: leave them to the daemon
     let _lease = match cfg.maintenance_shared() {
         Ok(l) => l,

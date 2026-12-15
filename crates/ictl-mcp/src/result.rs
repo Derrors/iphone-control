@@ -49,6 +49,8 @@ pub fn wants_alert_check(req: &Request) -> bool {
         | Request::SetupStep { .. }
         | Request::WdaForward { .. }
         | Request::PinCurrent { .. }
+        | Request::RemoteList
+        | Request::Remote{ .. }
         | Request::WifiList
         | Request::Wifi { .. }
         | Request::ListDevices { .. }

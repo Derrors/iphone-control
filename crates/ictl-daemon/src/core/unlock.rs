@@ -232,7 +232,11 @@ impl Daemon {
                 g.conn.connected.len() == 1 && d.is_endpoint(&g.conn.connected[0]) && d.link() == Link::Usb;
             // A grant can belong to a sleeping phone that is absent from today's endpoint list.
             if !only_phone
-                || g.persisted.wifi_udids.iter().any(|u| !d.udid.eq_ignore_ascii_case(u))
+                || g.persisted
+                    .wifi_udids
+                    .iter()
+                    .chain(&g.persisted.remote_udids)
+                    .any(|u| !d.udid.eq_ignore_ascii_case(u))
                 || self.cfg.shared_with_others()
             {
                 return;

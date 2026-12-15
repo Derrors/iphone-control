@@ -306,6 +306,9 @@ impl Daemon {
             };
             // over Wi-Fi WDA is reached through this tunnel: it stays open while WDA is used
             let tunnel = match device.link() {
+                ictl_device::Link::Remote => {
+                    return StartOutcome::Wda(WdaError::StartFailed("RemotePairing requires native iOS 27+".into()));
+                }
                 ictl_device::Link::Wifi => Some(Box::new(tunnel)),
                 ictl_device::Link::Usb => {
                     tunnel.close().await;

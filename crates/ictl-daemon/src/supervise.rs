@@ -169,7 +169,7 @@ impl Daemon {
             match self.round_target(g).await {
                 Round::Waiting => {
                     let m = g.conn.missing.as_ref().expect("waiting for a missing phone");
-                    let sleeping = m.link == Link::Wifi;
+                    let sleeping = m.link != Link::Usb;
                     let enter = if sleeping {
                         !g.conn.offline_wifi || g.conn.state != DeviceState::Absent
                     } else {
@@ -204,8 +204,7 @@ impl Daemon {
                 Round::Held => {}
                 Round::Device(d) => {
                     // Keep the verified wireless connection alive until admitted work has finished.
-                    let paused = if g.conn.device().is_some_and(|old| old.link() == Link::Wifi && !old.is_endpoint(&d))
-                    {
+                    let paused = if g.conn.device().is_some_and(|old| old.link() != Link::Usb && !old.is_endpoint(&d)) {
                         let Some((drained, pause)) = self.drain_for_handoff(guard, &d).await else { return true };
                         guard = drained;
                         Some(pause)
@@ -275,14 +274,13 @@ impl Daemon {
         let since = g.conn.missing.as_ref().map_or(now, |m| m.since);
         // A sleeping wireless phone can disappear for minutes. Keep its logical selection only
         // while its wireless route is still allowed.
-        let keep_missing = g.conn.missing.as_ref().is_some_and(|m| {
-            m.link == Link::Wifi && g.persisted.wifi_enabled(&m.udid) && !g.persisted.wifi_is_blocked(&m.udid)
-        });
+        let keep_missing =
+            g.conn.missing.as_ref().is_some_and(|m| m.link != Link::Usb && g.persisted.wireless_enabled(&m.udid));
         if !keep_missing {
             g.conn.missing = None;
         }
         if let Some(d) = g.conn.detach_device(&self.gate, &self.tasks) {
-            g.conn.offline_wifi = d.link() == Link::Wifi;
+            g.conn.offline_wifi = d.link() != Link::Usb;
             self.log.log(ictl_l10n::log_tr!("手机离线", "Phone offline"));
             g.conn.offline_target = Some(ictl_l10n::in_own_lang(|| crate::notify::Target::of(g.conn.info.as_ref())));
             // 名字、型号、iOS 版本是这台的：留着的话状态、提示文字会把它当成还在控制的设备
@@ -309,8 +307,8 @@ impl Daemon {
         // usbmuxd 却换了编号，旧句柄的每个连接都报 bad device，永远恢复不了
         let missing = g.conn.missing.take();
         let returning = missing.is_some();
-        let resume_native = missing.is_some_and(|m| m.was_ready && m.link == Link::Wifi)
-            && seen.link == Link::Wifi
+        let resume_native = missing.is_some_and(|m| m.was_ready && m.link != Link::Usb)
+            && seen.link != Link::Usb
             && g.conn.device().is_some_and(|d| d.is_endpoint(seen))
             && g.session.tunnel.is_some();
         if returning {
@@ -419,6 +417,17 @@ impl Daemon {
             }
         }
         // iOS 27 起默认原生控制：不签名、不启动 WDA（docs/dev/ios27-native.md）
+        if seen.link == Link::Remote && !self.native(g) {
+            return self.set_state(
+                g,
+                DeviceState::Preparing {
+                    last_error: Some(
+                        ictl_l10n::tr!("免线配对只支持 iOS 27+ 原生控制", "RemotePairing needs native iOS 27+ control")
+                            .into(),
+                    ),
+                },
+            );
+        }
         if self.native(g) {
             if resume_native {
                 if Box::pin(self.native_check(g, &device)).await.is_ok() {

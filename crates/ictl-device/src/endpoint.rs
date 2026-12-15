@@ -10,7 +10,7 @@ pub struct Endpoint {
     pub udid: String,
     pub device_id: u32,
     pub link: Link,
-    /// Scoped address advertised by usbmuxd, without a service port.
+    /// The scoped address. RemotePairing includes the advertised control port.
     pub network_address: Option<std::net::SocketAddr>,
 }
 
@@ -32,8 +32,16 @@ pub async fn list_endpoints() -> Result<Vec<Endpoint>> {
 
 /// usbmuxd's devices, merged with the Wi-Fi phones `discovery` keeps reachable itself (when running).
 pub async fn list_endpoints_with(discovery: Option<&crate::discovery::Discovery>) -> Result<Vec<Endpoint>> {
+    list_endpoints_with_remote(discovery, false).await
+}
+
+/// With a remote pairing, usbmuxd need not be installed or running.
+pub async fn list_endpoints_with_remote(
+    discovery: Option<&crate::discovery::Discovery>,
+    remote: bool,
+) -> Result<Vec<Endpoint>> {
     let found = discovery.map(crate::discovery::Discovery::endpoints);
-    let tolerate_absent = found.is_some();
+    let tolerate_absent = remote || found.is_some();
     let listed = limit(ictl_l10n::text!("列出 usbmuxd 设备", "list usbmuxd devices"), QUERY, async {
         let mut mux = match usbmuxd_addr().connect(0).await {
             Ok(mux) => mux,
@@ -145,9 +153,10 @@ mod tests {
         }
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let mut target = Device::from_usb(&UsbDevice { udid: "Phone-A".into(), device_id: 4 });
-        std::sync::Arc::make_mut(&mut target.provider).mux.addr =
-            UsbmuxdAddr::TcpSocket(listener.local_addr().unwrap());
+        let target = Device::from_endpoint_at(
+            &Endpoint { udid: "Phone-A".into(), device_id: 4, link: Link::Usb, network_address: None },
+            UsbmuxdAddr::TcpSocket(listener.local_addr().unwrap()),
+        );
         for (udid, expected) in [("Phone-B", false), ("PHONE-A", true)] {
             let (opened, ()) = tokio::join!(target.connect_port(9100), async {
                 let (mut peer, _) = listener.accept().await.unwrap();

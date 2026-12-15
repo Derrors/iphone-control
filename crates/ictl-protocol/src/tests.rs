@@ -338,6 +338,8 @@ fn all_request_variant_samples() -> Vec<Request> {
         Request::WdaForward { udid: "PHONE-1".into() },
         Request::ListDevices { links: true },
         Request::Wifi { udid: Some("PHONE-1".into()), on: true },
+        Request::RemoteList,
+        Request::Remote { udid: "A".into(), access: crate::RemoteAccess::Enable },
         Request::WifiList,
         Request::SelectDevice { device: "PHONE-1".into(), source: Some("cli".into()) },
         Request::AppLogs { process: "Safari".into(), grep: "err".into(), since_secs: 60, limit: 50, errors_only: true },
@@ -407,6 +409,8 @@ fn all_request_variants_keep_stable_wire_op_names() {
             Request::WdaForward { .. } => "wda_forward",
             Request::ListDevices { .. } => "list_devices",
             Request::Wifi { .. } => "wifi",
+            Request::RemoteList => "remote_list",
+            Request::Remote { .. } => "remote",
             Request::WifiList => "wifi_list",
             Request::SelectDevice { .. } => "select_device",
             Request::AppLogs { .. } => "app_logs",
@@ -441,7 +445,7 @@ fn all_request_variants_keep_stable_wire_op_names() {
         let roundtrip: Request = serde_json::from_str(&wire).unwrap();
         assert_eq!(&roundtrip, req, "round-trip mismatch for op={want_op}");
     }
-    assert_eq!(ops.len(), 52, "update golden test list whenever Request variants change");
+    assert_eq!(ops.len(), 54, "update golden test list whenever Request variants change");
 }
 
 #[test]
@@ -1068,7 +1072,7 @@ fn all_request_variants_round_trip_through_envelope_with_all_meta_fields() {
     };
 
     let cases = all_request_variant_samples();
-    assert_eq!(cases.len(), 52);
+    assert_eq!(cases.len(), 54);
 
     for req in cases {
         let env = RequestEnvelope::new(req.clone(), full_meta.clone());

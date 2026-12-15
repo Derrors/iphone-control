@@ -110,6 +110,12 @@ struct RawPersisted {
     wifi_udids: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     wifi_blocked: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    remote_udids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    remote_blocked: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    remote_preferred: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     detached_wda: Option<DetachedWda>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -193,6 +199,9 @@ pub(crate) struct Persisted {
     pub selected_udid: Option<String>,
     pub wifi_udids: BTreeSet<String>,
     pub wifi_blocked: BTreeSet<String>,
+    pub remote_udids: BTreeSet<String>,
+    pub remote_blocked: BTreeSet<String>,
+    pub remote_preferred: BTreeSet<String>,
     pub button_ways: BTreeMap<String, ButtonWays>,
     /// In-memory-only fallback for a very old `state.json` that stored `screen` without `screen_udid`. Never written back.
     legacy_screen: Option<ScreenSize>,
@@ -254,6 +263,9 @@ impl From<RawPersisted> for Persisted {
             selected_udid: raw.selected_udid,
             wifi_udids: raw.wifi_udids,
             wifi_blocked: raw.wifi_blocked,
+            remote_udids: raw.remote_udids,
+            remote_blocked: raw.remote_blocked,
+            remote_preferred: raw.remote_preferred,
             button_ways: raw.button_ways,
             legacy_screen,
             legacy_last_resign,
@@ -278,6 +290,9 @@ impl Serialize for Persisted {
             selected_udid: self.selected_udid.clone(),
             wifi_udids: self.wifi_udids.clone(),
             wifi_blocked: self.wifi_blocked.clone(),
+            remote_udids: self.remote_udids.clone(),
+            remote_blocked: self.remote_blocked.clone(),
+            remote_preferred: self.remote_preferred.clone(),
             detached_wda: None,
             detached_wdas: BTreeMap::new(),
             loopback_wdas: BTreeMap::new(),
@@ -331,6 +346,7 @@ impl Persisted {
         }
         self.wifi_udids
             .iter()
+            .chain(self.remote_udids.iter())
             .chain(self.screens.keys())
             .chain(self.button_ways.keys())
             .chain(self.last_udid.iter())
@@ -417,7 +433,14 @@ impl Persisted {
         summary
     }
 
-    /// Case-insensitive check for whether `udid` has Wi-Fi control enabled.
+    /// RemotePairing keys are normalized to uppercase on enrollment.
+    pub(crate) fn remote_enabled(&self, udid: &str) -> bool {
+        let id = udid.to_ascii_uppercase();
+        self.remote_udids.contains(&id) && !self.remote_blocked.contains(&id)
+    }
+    pub(crate) fn wireless_enabled(&self, udid: &str) -> bool {
+        self.remote_enabled(udid) || (self.wifi_enabled(udid) && !self.wifi_is_blocked(udid))
+    }
     pub(crate) fn wifi_enabled(&self, udid: &str) -> bool {
         self.wifi_udids.iter().any(|u| u.eq_ignore_ascii_case(udid))
     }

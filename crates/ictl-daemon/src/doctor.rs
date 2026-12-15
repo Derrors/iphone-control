@@ -58,7 +58,11 @@ impl Daemon {
         // 判断不了（不是 Linux/macOS）就不报，免得误报「没有设备」
         match host.usb {
             Some(true) => out.push(ictl_l10n::tr!("✅ USB 上有 iPhone/iPad", "✅ An iPhone/iPad is on USB").into()),
-            Some(false) if g.conn.device().is_some_and(|d| d.link() == ictl_device::Link::Wifi) => {
+            Some(false) if g.conn.device().is_some_and(|d| d.link() == ictl_device::Link::Remote) => {
+                out.push("RemotePairing (Wi-Fi)".into())
+            }
+            Some(false) if !g.persisted.remote_udids.is_empty() && g.conn.device().is_none() => {}
+            Some(false) if g.conn.device().is_some_and(|d| d.link() != ictl_device::Link::Usb) => {
                 out.push(ictl_l10n::tr!("当前通过 Wi-Fi 连接", "Connected over Wi-Fi").into());
             }
             Some(false) => {
@@ -66,6 +70,16 @@ impl Daemon {
                 fails += 1;
             }
             None => {}
+        }
+        if !g.persisted.remote_udids.is_empty() || !g.persisted.remote_blocked.is_empty() {
+            match self.remote_list(g) {
+                Ok(lines) => out.push(lines),
+                Err(e) => {
+                    fails += 1;
+                    out.push(e.to_string())
+                }
+            }
+            fails += g.persisted.remote_blocked.len() as u32;
         }
         if let Ok(eps) = &host.usbmuxd {
             for udid in g.persisted.wifi_udids.clone() {
@@ -225,6 +239,16 @@ impl Daemon {
                     "❌ 选定的设备 {p} 没连接\n     → 接上它{how}",
                     "❌ The selected device {p} is not connected\n     → plug it in{how}"
                 ));
+                fails += 1;
+            }
+            (None, _) if !g.persisted.remote_udids.is_empty() => {
+                out.push(
+                    ictl_l10n::tr!(
+                        "❌ 未连接手机。请用 remote list 检查发现及认证状态",
+                        "❌ No phone connected. Check discovery and authentication with remote list"
+                    )
+                    .into(),
+                );
                 fails += 1;
             }
             (None, _) => {

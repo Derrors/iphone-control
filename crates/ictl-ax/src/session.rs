@@ -38,6 +38,8 @@ pub mod request {
     pub const FRONTMOST_APP: i64 = 4;
     /// Several attributes (parameter `attributes`)
     pub const ATTRIBUTES: i64 = 5;
+    /// The element at a point of the screen (parameters `point` and `displayId`)
+    pub const HIT_TEST: i64 = 6;
     pub const TREE_DUMP: i64 = 11;
 }
 
@@ -796,6 +798,38 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             Some(o) if o.pid == pid => Ok(o),
             Some(o) => Err(AxError::Protocol(format!("application element pid mismatch: wanted {pid}, got {}", o.pid))),
             None => Err(AxError::Protocol(format!("no application element for pid {pid}"))),
+        }
+    }
+
+    /// The element on top at the point `(x, y)` of the screen, whichever process draws it (an app's, a web page's,
+    /// an alert's, a key's): one request, 10 to 13 ms (iPhone19,4, iOS 27.3, Wi-Fi). `display`: the display to ask
+    /// about. Without it this foldable answered for its first display, the cover, also while the inner one was lit.
+    /// `None`: the phone's error to this point (nothing there, or it can't tell).
+    ///
+    /// Request type 6 (`-[AXPTranslator_iOS processHitTest:]`, iOS 27.2 simulator runtime): parameters `point` (an
+    /// NSValue of a CGPoint), `displayId` and optionally `contextId`. It names no element: with one named by process
+    /// alone the phone answers error 7 (there is no `rawElementData` to hit-test from), with none it asks the
+    /// system-wide element (`AXUIElementCopyElementUsingDisplayIdAtPosition`). The element comes back by the same
+    /// pid and object ID as the tree walk gives it (native elements, a web page's text fields); for a web page's
+    /// checkbox or radio button it is the text element inside the control
+    pub async fn element_at_within(
+        &self,
+        x: f64,
+        y: f64,
+        display: Option<i64>,
+        budget: Duration,
+    ) -> Result<Option<ObjectRef>> {
+        let mut params = vec![("point", Param::Point(x, y))];
+        if let Some(d) = display {
+            params.push(("displayId", Param::Int(d)));
+        }
+        match self.request_within(request::HIT_TEST, None, &params, budget.min(REQUEST_TIMEOUT)).await {
+            Ok(r) => Ok(tree::object_ref(&r.result)),
+            Err(AxError::Protocol(why)) => {
+                tracing::debug!("remoteAXService: no element at ({x}, {y}): {why}");
+                Ok(None)
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -2276,6 +2310,18 @@ mod tests {
         ])
     }
 
+    /// Encodes an `AXPTranslatorResponse` that answers `request_type` with the phone's error `code` and no result.
+    fn encode_error_reply(request_type: i64, code: i64) -> Vec<u8> {
+        use plist::{Dictionary, Uid};
+        let mut resp = Dictionary::new();
+        resp.insert("$class".into(), Value::Uid(Uid::new(2)));
+        resp.insert("associatedRequestType".into(), Value::Integer(request_type.into()));
+        resp.insert("notification".into(), Value::Integer(0i64.into()));
+        resp.insert("error".into(), Value::Integer(code.into()));
+        resp.insert("resultData".into(), Value::Uid(Uid::new(0)));
+        encode_test_archive(vec![Value::Dictionary(resp), test_class("AXPTranslatorResponse")])
+    }
+
     /// Encodes a valid `TREE_DUMP` (`associatedRequestType == 11`) push with a real `treeDump` payload.
     fn encode_tree_dump_push(app: ObjectRef, label: &str, dump_type: &str, extra_key: Option<&str>) -> Vec<u8> {
         use plist::{Dictionary, Uid};
@@ -2383,6 +2429,64 @@ mod tests {
         objects.push(test_class("NSArray"));
         objects.push(test_class("AXPTranslatorResponse"));
         encode_test_archive(objects)
+    }
+
+    /// A hit test names no element (the phone refuses one named by process alone), sends the point as an NSValue
+    /// and the display only when one is given, and takes the phone's error for "nothing there": the session stays
+    /// usable.
+    #[tokio::test]
+    async fn a_hit_test_names_no_element_and_takes_the_phones_error_for_nothing_there() {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let (asked_tx, mut asked) = mpsc::unbounded_channel::<Obj>();
+        let on_top = ObjectRef { pid: 51, id: 4242, is_app: false };
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 100u32;
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                    }
+                    Some("processDataFromHost:") => {
+                        let Some(Obj::Data(inner)) = f.first_arg() else { continue };
+                        let Ok(req) = archive::decode(&inner) else { continue };
+                        // the first point has an element on it, the second gets the phone's error
+                        let body = if next_id == 100 {
+                            encode_object_reply(Value::Integer(request::HIT_TEST.into()), on_top, None)
+                        } else {
+                            encode_error_reply(request::HIT_TEST, 8)
+                        };
+                        let _ = asked_tx.send(req);
+                        let msg = dtx::invocation(
+                            next_id,
+                            "processDataFromRemoteDevice:",
+                            vec![archive::encode_data(&body)],
+                            false,
+                        );
+                        next_id += 1;
+                        if send(&mut w, &msg).await.is_err() {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let s = Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(s.element_at_within(44.0, 48.5, Some(2), Duration::from_secs(2)).await.unwrap(), Some(on_top));
+        let req = asked.recv().await.unwrap();
+        assert_eq!(req.field("requestType"), Some(&Obj::Int(request::HIT_TEST.into())));
+        assert_eq!(req.field("translation"), Some(&Obj::Null));
+        let params = req.field("parameters").unwrap();
+        assert_eq!(params.field("point"), Some(&Obj::Point(44.0, 48.5)));
+        assert_eq!(params.field("displayId"), Some(&Obj::Int(2)));
+
+        assert_eq!(s.element_at_within(300.0, 500.0, None, Duration::from_secs(2)).await.unwrap(), None);
+        let req = asked.recv().await.unwrap();
+        assert_eq!(req.field("parameters").and_then(|p| p.field("displayId")), None);
+        assert!(!s.is_closed(), "the phone's error to one point must leave the session usable");
+        server.abort();
     }
 
     #[tokio::test]

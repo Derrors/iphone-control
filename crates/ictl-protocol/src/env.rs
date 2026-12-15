@@ -44,6 +44,9 @@ pub const WIFI_HANDOFF_SECS: &str = "ICTL_WIFI_HANDOFF_SECS";
 pub const WIFI_DISCOVERY: &str = "ICTL_WIFI_DISCOVERY";
 /// Seconds without a touch before the daemon closes the idle HID session (screen media stream); default 120, range 10..=3600
 pub const HID_IDLE_SECS: &str = "IPHONE_CONTROL_HID_IDLE_SECS";
+/// `1` (or true/yes/on): under native control, a tap by text whose target the last read had is checked with two
+/// requests (the target alone, the element on top at the tap point) instead of reading the screen again; off by default
+pub const TAP_KNOWN: &str = "IPHONE_CONTROL_TAP_KNOWN";
 pub const OFFLINE_ALERT_MIN: &str = "OFFLINE_ALERT_MIN";
 pub const DATA_DIR: &str = "ICTL_DATA_DIR";
 pub const SOCKET: &str = "ICTL_SOCKET";
@@ -114,6 +117,7 @@ pub const ALL: &[Var] = &[
     var(WIFI_HANDOFF_SECS, Kind::Setting, false),
     var(WIFI_DISCOVERY, Kind::Setting, false),
     var(HID_IDLE_SECS, Kind::Setting, true),
+    var(TAP_KNOWN, Kind::Setting, true),
     var(OFFLINE_ALERT_MIN, Kind::Setting, true),
     var(DATA_DIR, Kind::Setting, true),
     var(SOCKET, Kind::Setting, true),

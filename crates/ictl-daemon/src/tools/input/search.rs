@@ -75,6 +75,31 @@ pub(in crate::tools) fn search_stroke(width: f64, height: f64, down: bool) -> ((
     if down { ((x, low), (x, high)) } else { ((x, high), (x, low)) }
 }
 
+/// Which of a read's elements (`refs`, [`ictl_ax::node::element_refs`]) the tree's element `e` is: the one with its
+/// kind, text and size at its place, or else the one in the same order among those alike (as many in the read as in
+/// the tree, or there is no telling)
+pub(super) fn ref_of(
+    tree: &Tree,
+    e: &elements::Element,
+    refs: &[ictl_ax::node::ElementRef],
+) -> Option<ictl_ax::node::ElementRef> {
+    let found: Vec<_> = refs
+        .iter()
+        .filter(|f| f.kind == e.kind && f.label == e.label && f.value == e.value && f.size == Some(e.size))
+        .collect();
+    if let Some(f) = found.iter().find(|f| f.center == Some(e.center)) {
+        return Some((*f).clone());
+    }
+    let alike =
+        |o: &&elements::Element| o.kind == e.kind && o.label == e.label && o.value == e.value && o.size == e.size;
+    let at = tree.elements.iter().filter(alike).position(|o| std::ptr::eq(o, e))?;
+    (tree.elements.iter().filter(alike).count() == found.len()).then(|| found[at].clone())
+}
+
+/// How old the last read may be for a tap to go by it ([`Daemon::known_target`]): the caller was shown that
+/// screen, or one after it, and may have thought about it for a while
+const KNOWN_READ_MAX: Duration = Duration::from_secs(120);
+
 /// Target specification for [`Daemon::tap_element`]
 pub(crate) struct TapTarget<'a> {
     pub text: &'a str,
@@ -153,7 +178,13 @@ impl Daemon {
         self.ensure_unlocked(g).await.map_err(Error::preflight)?;
         let sel = ui_selector(text, selector);
         let target_desc = describe_selector(text, selector);
-        let (mut tree, mut from_cache) = self.tree_with_source(g, max_age).await.map_err(Error::preflight)?;
+        // `IPHONE_CONTROL_TAP_KNOWN`: a target the last read had, checked alone and on top, is tapped by that read
+        let known = if scroll.is_none() && max_age.is_zero() { self.known_target(g, sel, index).await } else { None };
+        let by_known = known.is_some();
+        let (mut tree, mut from_cache) = match known {
+            Some(tree) => (tree, false),
+            None => self.tree_with_source(g, max_age).await.map_err(Error::preflight)?,
+        };
         // 屏幕上没有、又要边滑边找：慢滑一小段（不带惯性，不会把要找的甩过去）、等停下再读树，
         // 找到文字完全相同的或滑到底为止。一路上记下第一次看到包含它的是滑了几次的时候
         let mut scrolled = 0;
@@ -224,7 +255,10 @@ impl Daemon {
             && !text.is_empty()
             && !reachable_exact(&tree, sel, index);
         // 点之前刚读的树就是操作前的界面（比操作开始前记下的更新）
-        g.cache.before_action = Some(std::mem::take(&mut g.cache.seen));
+        // (not the last read a known target is tapped by: what was seen since the last action stays the screen before)
+        if !by_known {
+            g.cache.before_action = Some(std::mem::take(&mut g.cache.seen));
+        }
         let matches = elements::find_matching(&tree.elements, sel);
         if matches.is_empty() {
             let limited = self.snapshot_note(g, &tree);
@@ -315,7 +349,68 @@ impl Daemon {
             ),
             (n, false) => ictl_l10n::trf!("(滑了 {n} 次后找到)", " (found after {n} scrolls)"),
         };
-        Ok((ictl_l10n::trf!("已点击 {}{found}{note}{moved}", "Tapped {}{found}{note}{moved}", e.describe()), false))
+        // a caller can tell this path from a read when something goes wrong
+        let by_read = if by_known {
+            ictl_l10n::tr!(
+                "(按上次读到的界面:目标和点击处最上层的元素已核对,没有重读屏幕)",
+                " (by the last read: the target and the element on top at the tap point checked, the screen not read again)"
+            )
+        } else {
+            ""
+        };
+        Ok((
+            ictl_l10n::trf!(
+                "已点击 {}{found}{note}{moved}{by_read}",
+                "Tapped {}{found}{note}{moved}{by_read}",
+                e.describe()
+            ),
+            false,
+        ))
+    }
+
+    /// `IPHONE_CONTROL_TAP_KNOWN`, under native control: the last read's tree when the tap's target is in it and
+    /// still is what and where that read had it, with nothing over it, found out without reading the screen: the
+    /// target asked alone has the kind, text and frame of the read, and the phone names it, or a part of it the read
+    /// had (a button's text, the label of a page's checkbox), as the element on top at the tap point
+    /// ([`Self::ax_element_at`]). So no alert, sheet, keyboard or other app covers it. Two requests, about 30 ms,
+    /// where a read takes 0.2 to 0.5 s (iPhone19,4, iOS 27.3, Wi-Fi). None: read the screen, as for a target the
+    /// last read didn't have, one that changed or moved, one with something else on top, one whose centre a read
+    /// finds covered, or a read older than [`KNOWN_READ_MAX`].
+    ///
+    /// The target is the one the selector picked in that read: an element of the same text that appeared since
+    /// isn't seen (the caller planned its taps on the screen it was shown)
+    async fn known_target(&self, g: &mut Inner, sel: elements::Selector<'_>, index: usize) -> Option<Tree> {
+        if !self.cfg.tap_known || !matches!(self.route(g), Route::Native) {
+            return None;
+        }
+        let (k, (x, y)) = {
+            let read = g.cache.read.as_ref()?;
+            if read.at.elapsed() > KNOWN_READ_MAX || read.tree.app_pid != Some(read.pid) {
+                return None;
+            }
+            let e = elements::find_matching(&read.tree.elements, sel).get(index).copied()?;
+            // one whose centre is covered is tapped elsewhere, by what a read says covers it
+            let TapPoint::Center(p) = read.tree.tap_point(e) else { return None };
+            (ref_of(&read.tree, e, &read.refs)?, p)
+        };
+        let now = self.ax_element(g, k.object).await?;
+        if !k.unchanged(&now) {
+            tracing::debug!("the tap's target {:?} is not what the last read had: reading the screen", k.label);
+            return None;
+        }
+        let top = self.ax_element_at(g, x, y).await;
+        let read = g.cache.read.as_ref()?;
+        let same = |a: ictl_ax::ObjectRef, b: ictl_ax::ObjectRef| (a.pid, a.id) == (b.pid, b.id);
+        let part = top.and_then(|o| read.refs.iter().find(|r| same(r.object, o)));
+        if !top.is_some_and(|o| same(o, k.object)) && !part.is_some_and(|p| k.holds(p)) {
+            tracing::debug!(
+                "the tap's target {:?} is not on top at ({x}, {y}), {:?} is: reading the screen",
+                k.label,
+                part.map(|p| (p.kind, &p.label)).ok_or(top)
+            );
+            return None;
+        }
+        Some(read.tree.clone())
     }
 
     /// Lightweight TOCTOU check right before tapping an element: verify the tap point stays inside the tree's screen,

@@ -468,6 +468,20 @@ pub(crate) struct SessionCaches {
     pub repeats: crate::tools::Repeats,
     /// 最近一个操作开始的时间：原生控制等界面稳定时，从这之后的推送算起
     pub acted_at: Option<Instant>,
+    /// Native control with `IPHONE_CONTROL_TAP_KNOWN`: the last read of the app in front. Unlike `elements` it
+    /// outlives the actions that follow: a tap by text whose target is in it, and checks out alone and on top, goes by
+    /// it instead of reading the screen (`known_target`). Forgotten when another app is launched or a URL opened
+    pub read: Option<LastRead>,
+}
+
+/// A read of the app in front ([`SessionCaches::read`]): its tree, and its elements with the references to ask them
+/// again by, from the same read
+pub(crate) struct LastRead {
+    pub at: Instant,
+    pub tree: ictl_ui::Tree,
+    pub refs: Vec<ictl_ax::node::ElementRef>,
+    /// The process of the app read
+    pub pid: i64,
 }
 
 impl SessionCaches {

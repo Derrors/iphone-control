@@ -648,7 +648,35 @@ impl Daemon {
         let (src, size, _) = self.ax_render(g, s).await?;
         let mut tree = Tree::of(&src, size);
         apply_ax_completeness(&mut tree, s);
+        // what a tap by text may go by (`IPHONE_CONTROL_TAP_KNOWN`); the alert check reads no app elements and leaves
+        // the last read as it was
+        if self.cfg.tap_known && !s.app.is_empty() {
+            let refs = ictl_ax::node::element_refs(&s.app);
+            g.cache.read = Some(LastRead { at: Instant::now(), tree: tree.clone(), refs, pid: s.app_pid });
+        }
         Ok(tree)
+    }
+
+    /// One element as it is now, in a single request ([`ictl_device::Tunnel::ax_element`]). None when it is gone or
+    /// wasn't answered; the caller then reads the screen
+    pub(in crate::tools) async fn ax_element(
+        &self,
+        g: &mut Inner,
+        object: ictl_ax::ObjectRef,
+    ) -> Option<ictl_ax::Element> {
+        let t = g.session.tunnel.as_mut()?;
+        let e = t.ax_element(object, Duration::from_millis(600)).await.ok().flatten();
+        g.session.ax_used = Some(Instant::now());
+        e
+    }
+
+    /// The element on top at a point of the screen, in one request ([`ictl_device::Tunnel::ax_element_at`]). None
+    /// when nothing is there or it wasn't answered
+    pub(in crate::tools) async fn ax_element_at(&self, g: &mut Inner, x: f64, y: f64) -> Option<ictl_ax::ObjectRef> {
+        let t = g.session.tunnel.as_mut()?;
+        let o = t.ax_element_at(x, y, Duration::from_millis(600)).await.ok().flatten();
+        g.session.ax_used = Some(Instant::now());
+        o
     }
 
     /// `s`, a read of the app alone, with what SpringBoard shows over it, as a tree

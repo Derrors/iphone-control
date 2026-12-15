@@ -265,18 +265,85 @@ fn text(s: &str) -> String {
     s.chars().filter(|c| *c == '\n' || u32::from(*c) >= 0x20).collect::<String>().trim().to_owned()
 }
 
+/// An element's value as its node shows it: its value, or its placeholder
+fn shown_value(e: &Element) -> String {
+    text(if e.value.is_empty() { &e.placeholder } else { &e.value })
+}
+
 /// `e` as a node of `kind` at `frame` (whole points), without children. Its name is its identifier, or its label;
-/// its value is its value, or its placeholder
+/// its value is as [`shown_value`] gives it
 fn node(kind: &str, e: &Element, (x, y, w, h): Frame) -> Node {
     let whole = |v: f64| v.round() as i64 as f64;
     Node {
         kind: kind.to_owned(),
         label: text(&e.label),
         name: text(if e.identifier.is_empty() { &e.label } else { &e.identifier }),
-        value: text(if e.value.is_empty() { &e.placeholder } else { &e.value }),
+        value: shown_value(e),
         frame: Rect { x: whole(x), y: whole(y), w: whole(w), h: whole(h) },
         children: Vec::new(),
     }
+}
+
+/// An element of a read as its node shows it (kind, text, size), with the reference to ask it again by
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElementRef {
+    pub object: crate::ObjectRef,
+    pub kind: &'static str,
+    pub label: String,
+    pub value: String,
+    /// Width and height in whole points; None without a frame
+    pub size: Option<(i64, i64)>,
+    /// Its place in screen points if it is the app's own (another process's may be relative to its host)
+    pub center: Option<(i64, i64)>,
+    /// As read (another process's: relative to its host), to tell whether it moved since
+    pub frame: Option<(f64, f64, f64, f64)>,
+}
+
+impl ElementRef {
+    /// Whether `e`, this element asked again, still is what the read had: its kind, text and frame (to a point)
+    pub fn unchanged(&self, e: &Element) -> bool {
+        let near = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| {
+            (a.0 - b.0).abs() <= 1.0 && (a.1 - b.1).abs() <= 1.0 && (a.2 - b.2).abs() <= 1.0 && (a.3 - b.3).abs() <= 1.0
+        };
+        kind(e) == self.kind
+            && text(&e.label) == self.label
+            && shown_value(e) == self.value
+            && matches!((self.frame, e.frame), (Some(a), Some(b)) if near(a, b))
+    }
+
+    /// Whether `part` lies within this element (to two points) in the same process, as a button's text does, or a
+    /// checkbox's label: frames of one process are measured alike
+    pub fn holds(&self, part: &ElementRef) -> bool {
+        let (Some(o), Some(i)) = (self.frame, part.frame) else { return false };
+        self.object.pid == part.object.pid
+            && i.0 >= o.0 - 2.0
+            && i.1 >= o.1 - 2.0
+            && i.0 + i.2 <= o.0 + o.2 + 2.0
+            && i.1 + i.3 <= o.1 + o.3 + 2.0
+    }
+}
+
+/// The elements of `app` (a read's frontmost application tree) in reading order: what a tap by text is matched
+/// against, to ask its target alone afterwards
+pub fn element_refs(app: &[Element]) -> Vec<ElementRef> {
+    let app_pid = app.first().map_or(0, Element::pid);
+    let whole = |v: f64| v.round() as i64;
+    app.iter()
+        .filter_map(|e| {
+            Some(ElementRef {
+                object: e.object?,
+                kind: kind(e),
+                label: text(&e.label),
+                value: shown_value(e),
+                size: e.frame.map(|f| (whole(f.2), whole(f.3))),
+                center: e
+                    .frame
+                    .filter(|_| e.pid() == app_pid)
+                    .map(|f| (whole(f.0 + f.2 / 2.0), whole(f.1 + f.3 / 2.0))),
+                frame: e.frame,
+            })
+        })
+        .collect()
 }
 
 /// The tree for `app` (the frontmost application's tree, its element first) with `overlays` (what SpringBoard
@@ -482,6 +549,47 @@ mod tests {
 
     fn frame(n: &Node) -> (f64, f64, f64, f64) {
         (n.frame.x, n.frame.y, n.frame.w, n.frame.h)
+    }
+
+    #[test]
+    fn element_refs_are_what_the_nodes_show() {
+        let mut field = el(10, 2, Some(0), " Name ", 49, (10.4, 20.0, 100.6, 30.0));
+        field.placeholder = "Your name".into();
+        // another process's element: its frame may be relative to its host, so it has no place of its own
+        let page = el(77, 9, Some(0), "E-mail", 49, (5.0, 6.0, 50.0, 14.0));
+        let refs = element_refs(&[el(10, 1, None, "App", 2, (0.0, 0.0, 430.0, 932.0)), field, page]);
+        assert_eq!(refs.len(), 3);
+        let f = &refs[1];
+        assert_eq!((f.kind, f.label.as_str(), f.value.as_str()), ("TextField", "Name", "Your name"));
+        assert_eq!((f.size, f.center), (Some((101, 30)), Some((61, 35))));
+        assert_eq!(f.object, ObjectRef { pid: 10, id: 2, is_app: false });
+        assert_eq!((refs[2].center, refs[2].size), (None, Some((50, 14))));
+    }
+
+    #[test]
+    fn a_reference_tells_a_changed_element_and_what_lies_within_it() {
+        let app = el(10, 1, None, "App", 2, (0.0, 0.0, 430.0, 932.0));
+        let choice = el(77, 5, Some(0), "Small", 9, (16.5, 256.0, 55.0, 18.0));
+        let text = el(77, 6, Some(0), "Small", 48, (29.5, 256.0, 41.0, 18.0));
+        let next = el(77, 7, Some(0), "Medium", 48, (29.5, 285.0, 57.0, 18.0));
+        let native = el(10, 8, Some(0), "Small", 48, (29.5, 256.0, 41.0, 18.0));
+        let refs = element_refs(&[app, choice.clone(), text, next, native]);
+        let k = &refs[1];
+        assert!(k.unchanged(&choice));
+        let mut nudged = choice.clone();
+        nudged.frame = Some((17.0, 256.5, 55.0, 18.0));
+        assert!(k.unchanged(&nudged));
+        let mut moved = choice.clone();
+        moved.frame = Some((16.5, 300.0, 55.0, 18.0));
+        let mut renamed = choice.clone();
+        renamed.label = "Large".into();
+        let mut set = choice.clone();
+        set.value = "1".into();
+        let mut gone = choice.clone();
+        gone.frame = None;
+        assert!(!k.unchanged(&moved) && !k.unchanged(&renamed) && !k.unchanged(&set) && !k.unchanged(&gone));
+        // its text lies within it; the next line's doesn't, nor does another process's element at the same numbers
+        assert!(k.holds(&refs[2]) && !k.holds(&refs[3]) && !k.holds(&refs[4]));
     }
 
     #[test]

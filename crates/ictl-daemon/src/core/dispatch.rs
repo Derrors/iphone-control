@@ -724,6 +724,10 @@ impl Daemon {
                 g.cache.swiped_tree = None;
                 g.cache.swiped_snap = None;
                 g.cache.screenshot = None;
+                // the last read is of another app from here on
+                if matches!(req, Request::LaunchApp { .. } | Request::TerminateApp { .. } | Request::OpenUrl { .. }) {
+                    g.cache.read = None;
+                }
                 if matches!(
                     req,
                     Request::LaunchApp { .. }

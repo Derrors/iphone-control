@@ -8,7 +8,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ### New
 
-- On iOS 27 or later, run `iphone-control remote pair` to pair over the local network without plugging in a USB cable. Enable Developer Mode on the phone first.
+- On iOS 27 or later, run `iphone-control remote pair` to pair over the local network without plugging in a USB cable. Enable Developer Mode on the phone first (#401).
 
 ## [0.5.1] - 2026-12-12
 

@@ -8,7 +8,7 @@
 
 ### 新功能
 
-- iOS 27 及以上的手机开启开发者模式后，运行 `iphone-control remote pair` 即可在同一局域网内首次配对，无需插 USB 线。
+- iOS 27 及以上的手机开启开发者模式后，运行 `iphone-control remote pair` 即可在同一局域网内首次配对，无需插 USB 线（#401）。
 
 ## [0.5.1] - 2026-12-12
 

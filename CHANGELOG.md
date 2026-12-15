@@ -8,8 +8,8 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ### New
 
-- When an AI task waits for your confirmation and nobody answers for a while, a Bark / Telegram notification tells you which task is waiting and what it wants to do, without the details; nothing is sent while you have paused or taken over the task.
-- `iphone_type_text` takes `secret: true` for passwords and verification codes: the phone gets the real text, while the task's log and the control page, view-only tokens included, show only `••••••`.
+- When an AI task waits for your confirmation and nobody answers for a while, a Bark / Telegram notification tells you which task is waiting and what it wants to do, without the details; nothing is sent while you have paused or taken over the task (#400).
+- `iphone_type_text` takes `secret: true` for passwords and verification codes: the phone gets the real text, while the task's log and the control page, view-only tokens included, show only `••••••` (#400).
 
 ## [0.5.1] - 2026-12-12
 

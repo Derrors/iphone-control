@@ -489,12 +489,27 @@ impl Task {
             break (rx, id);
         };
         // a sender dropped without an answer isn't the user saying no: nothing to carry out either way
-        let answer = match gone {
-            Some(g) => tokio::select! {
-                a = &mut rx => a.ok(),
-                _ = g => None,
-            },
-            None => rx.await.ok(),
+        let answer = async {
+            match gone {
+                Some(g) => tokio::select! {
+                    a = &mut rx => a.ok(),
+                    _ = g => None,
+                },
+                None => (&mut rx).await.ok(),
+            }
+        };
+        let answer = match &self.unanswered {
+            Some(tx) => {
+                let mut answer = std::pin::pin!(answer);
+                tokio::select! {
+                    a = &mut answer => a,
+                    () = tokio::time::sleep(super::UNANSWERED_AFTER) => {
+                        self.tell_unanswered(tx, id, action);
+                        answer.await
+                    }
+                }
+            }
+            None => answer.await,
         };
         let mut st = self.lock();
         st.last = None;
@@ -523,6 +538,22 @@ impl Task {
             self.set_status(&mut st, Status::Running);
         }
         asked
+    }
+
+    /// Step `id`'s question is still up after [`super::UNANSWERED_AFTER`]: told unless the user is at it meanwhile
+    /// (paused or took over: they are there, and the question waits for them on the page)
+    fn tell_unanswered(&self, tx: &tokio::sync::mpsc::UnboundedSender<super::Unanswered>, id: u64, action: &str) {
+        let st = self.lock();
+        let asking = st.status == Status::Waiting && st.confirm.as_ref().is_some_and(|(step, _)| *step == id);
+        drop(st);
+        if asking {
+            let _ = tx.send(super::Unanswered {
+                task: self.id.clone(),
+                title: self.title.clone(),
+                step: id,
+                action: action.to_owned(),
+            });
+        }
     }
 
     /// The agent asks before a sensitive action ([`ictl_protocol::Request::TaskConfirm`])

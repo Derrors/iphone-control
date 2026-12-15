@@ -1090,6 +1090,8 @@ pub(super) fn restore(file: &Path, writer: Option<Arc<TaskWriter>>) -> RestoreRe
         })),
         tx: broadcast::channel(16).0,
         changed: Notify::new(),
+        // ended: asks nothing any more
+        unanswered: None,
         #[cfg(test)]
         test_sync: super::TestSync::default(),
     };

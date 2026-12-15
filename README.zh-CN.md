@@ -43,7 +43,7 @@ https://github.com/user-attachments/assets/c30c1eff-f016-4837-b8bc-9b90bc41b01a
 </p>
 
 - **手机上什么都不用装（iOS 27+）**：原生控制，读界面用系统的无障碍服务，点按和按键走 HID，启动 App 走 CoreDevice，几秒就绪。iOS 17–26 用 WebDriverAgent，用免费 Apple ID 签名，到期前自动重签。
-- **USB 或 Wi-Fi**：插线时运行一次 `wifi on`，拔线后几秒内同一个 MCP 会话就切到 Wi-Fi 继续。
+- **USB 或 Wi-Fi**。iOS 27+ 可用 `remote pair` 免线首次配对。也可插线运行一次 `wifi on`，拔线后在同一个 MCP 会话继续。
 - **为 agent 设计**：18 个 MCP 工具。可以按文字点元素，输入的文字会读回核对，每个操作都能顺带返回稳定后的屏幕，`iphone_batch` 一次最多执行 20 步。
 - **人始终说了算**：运行中的任务可以随时暂停、接管或插话改方向。付款、删除、发消息前必须等你确认，agent 也不能批准自己的任务。
 - **无人值守**：拔插、重启、断连、USB 和 Wi-Fi 互切后都能自动恢复。可以经 Telegram 或 Bark 告警，`doctor` 逐层体检。
@@ -107,7 +107,9 @@ sudo apt install ./iphone-control_<版本>_amd64.deb && systemctl --user enable 
 
 </details>
 
-**2. 接好手机，运行设置引导**
+**2. 运行设置引导**
+
+iOS 27+ 开启开发者模式后，可让手机和电脑接入同一局域网，不插线运行引导并选择免线配对。其他情况先用 USB 连接手机。
 
 ```bash
 iphone-control
@@ -121,7 +123,8 @@ iphone-control
 
 **可选**
 
-- **无线控制**：手机插线时运行 `iphone-control wifi on`，然后拔线。
+- **免线配对（iOS 27+ 原生控制）**。守护进程启动后运行 `iphone-control remote pair --name MyMac`。在手机「设置 → 隐私与安全 → 开发者模式 → 其他设备」选择 MyMac，确认后将电脑终端显示的六位码输入手机。配对成功后自动启用。网络需要允许 mDNS 和设备间互访。详见[连接和排查](docs/dev/remote-pairing.md)。
+- **通过 USB 开通 Wi-Fi**。手机插线时运行 `iphone-control wifi on`，然后拔线。
 - **Claude Code 插件**：`/plugin install iphone-control --marketplace Derrors/iphone-control`，会装上附带的 [Agent Skill](skills/iphone-control/SKILL.md)。
 - **控制台**：运行 `iphone-control viewer`，打开 http://127.0.0.1:8200，用 `iphone-control viewer token` 打印的链接登录。见[控制台与远程使用](https://derrors.github.io/iphone-control/guide/remote)。
 
@@ -144,6 +147,9 @@ iphone-control
 | `iphone-control` | 首次运行是设置引导，之后显示状态 |
 | `iphone-control doctor` | 逐层体检，每项失败都给出修复办法 |
 | `iphone-control devices` / `select` | 列出设备、切换要控制的设备 |
+| `iphone-control remote pair` / `remote list` | iOS 27+ 免线配对或检查发现状态 |
+| `iphone-control remote off <UDID>` / `remote on <UDID>` | 停用或恢复已配对设备的 RemotePairing |
+| `iphone-control remote unpair <UDID>` | 删除本机配对记录，再到手机移除该电脑 |
 | `iphone-control wifi on` | 允许无线控制（插线时运行一次） |
 | `iphone-control instance add` | 为多一台设备加一个独立实例 |
 | `iphone-control viewer` | 启动浏览器控制台和远程 MCP |

@@ -43,7 +43,7 @@ https://github.com/user-attachments/assets/c30c1eff-f016-4837-b8bc-9b90bc41b01a
 </p>
 
 - **Nothing to install on the phone (iOS 27+).** The phone is controlled natively: its accessibility service reads the screen, HID sends touches and keys, and CoreDevice launches apps. It is ready in seconds. iOS 17–26 uses WebDriverAgent, which is signed with a free Apple ID and re-signed automatically before it expires.
-- **USB or Wi-Fi.** Run `wifi on` once over USB, then unplug. The same MCP session continues over Wi-Fi within seconds.
+- **USB or Wi-Fi.** Pair wirelessly on iOS 27+ with `remote pair`, or run `wifi on` once over USB and unplug. Your MCP session continues over Wi-Fi.
 - **Built for agents.** There are 18 MCP tools. Elements can be tapped by their text, and typed text is read back to check it. Any action can return the settled screen. `iphone_batch` runs up to 20 steps in one call.
 - **A person stays in charge.** You can pause, take over or redirect a running task. The agent has to wait for your approval before it pays, deletes or sends anything, and it can't approve its own task.
 - **Runs unattended.** It recovers from replugs, reboots, lost connections and USB/Wi-Fi handoffs. It can send Telegram or Bark alerts and run a health check on every layer (`doctor`).
@@ -106,7 +106,9 @@ sudo apt install ./iphone-control_<version>_amd64.deb && systemctl --user enable
 
 </details>
 
-**2. Plug in the phone and run setup**
+**2. Run setup**
+
+On iOS 27+ with Developer Mode enabled, join the same LAN and run setup without a cable to choose wireless pairing. Otherwise connect over USB first.
 
 ```bash
 iphone-control
@@ -120,7 +122,8 @@ The guide walks you through pairing, Developer Mode, the background service and 
 
 **Optional extras**
 
-- **Go wireless:** run `iphone-control wifi on` with the phone plugged in, then unplug.
+- **Cable-free pairing on iOS 27+ with native control.** With the daemon running, run `iphone-control remote pair --name MyMac`. On the phone open Settings → Privacy & Security → Developer Mode → Other Devices, choose MyMac, confirm, and enter the six digits shown in the terminal. The daemon connects automatically. The LAN must allow mDNS and peer connections.
+- **Enable Wi-Fi over USB.** Run `iphone-control wifi on` with the phone plugged in, then unplug.
 - **Claude Code plugin:** `/plugin install iphone-control --marketplace Derrors/iphone-control`. It installs the bundled [Agent Skill](skills/iphone-control/SKILL.md).
 - **Control page:** run `iphone-control viewer`, open http://127.0.0.1:8200 and log in with the link from `iphone-control viewer token`. See [Viewer and remote use](https://derrors.github.io/iphone-control/en/guide/remote).
 
@@ -143,6 +146,9 @@ Action tools accept `then: "elements" | "screenshot"` and return the screen once
 | `iphone-control` | First-run setup, then status |
 | `iphone-control doctor` | Check every layer and suggest a fix for each failure |
 | `iphone-control devices` / `select` | List devices and switch between them |
+| `iphone-control remote pair` / `remote list` | Pair without USB on iOS 27+ or check discovery |
+| `iphone-control remote off <UDID>` / `remote on <UDID>` | Disable or resume RemotePairing for a paired phone |
+| `iphone-control remote unpair <UDID>` | Delete the local record, then remove this computer on the phone |
 | `iphone-control wifi on` | Allow wireless control (run once over USB) |
 | `iphone-control instance add` | Add an isolated instance for one more device |
 | `iphone-control viewer` | Start the browser control page and remote MCP |

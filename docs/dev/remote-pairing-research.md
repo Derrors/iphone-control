@@ -1,5 +1,7 @@
 # RemotePairing（`remotepairingdeviced`）技术调研与接入评估
 
+> 局域网免线配对已接入。当前使用方法和实测范围见[免线配对指南](remote-pairing.md)。下文保留调研时的候选方案和阶段结论。
+
 > **调研日期**：2026-12-12  
 > **调研范围**：Apple RemotePairing / `remotepairingdeviced` 协议栈原理、版本演进、开源生态现状，将其接入 `iphone-control` 作为**免数据线首次配对**与**跨网段 / VPN 控机**方案（B 路）的架构设计细节，以及引入收益与是否值得投入的决策分析。  
 > **关联文档**：[Wi-Fi 控制设计](wifi.md)、[iOS 27 原生控制](ios27-native.md)、[架构](../architecture.md)、[关键决策](../decisions.md)（D1、D3、D11、D19、D20、D25、D26）。

@@ -315,12 +315,54 @@ impl ElementRef {
     /// checkbox's label: frames of one process are measured alike
     pub fn holds(&self, part: &ElementRef) -> bool {
         let (Some(o), Some(i)) = (self.frame, part.frame) else { return false };
-        self.object.pid == part.object.pid
-            && i.0 >= o.0 - 2.0
-            && i.1 >= o.1 - 2.0
-            && i.0 + i.2 <= o.0 + o.2 + 2.0
-            && i.1 + i.3 <= o.1 + o.3 + 2.0
+        self.object.pid == part.object.pid && within(i, o)
     }
+
+    /// Whether `e`, an element the read didn't list (a hit test's answer, asked alone), is this one under another
+    /// object or a plain piece of it, in the same process and within its frame (to two points). UIKit's own rows and
+    /// buttons answer a hit test with such elements, none of which a walk lists: their text and chevron (iPhone16,2,
+    /// iOS 27.2.1: every Settings row, the back buttons), or a button of the row's label the size of its text, and a
+    /// bare view of the row's frame (iPhone19,4, iOS 27.3: Settings' detail rows).
+    ///
+    /// Under another object: the same kind and label. A plain piece: text, an image or a bare view, not a control or
+    /// a field itself, without text or with text that is part of this one's label (whole words). A covering alert's or
+    /// sheet's button, field or other text doesn't pass, nor does anything of another process or outside the frame.
+    ///
+    /// Ancestry can't be asked instead: iOS's parent attribute (5002, what `-[AXElement parent]` asks) is none of
+    /// the attributes `remoteAXService` maps (`-[AXPTranslator_iOS attributeFromRequest:]`, iOS 27.2), and the two
+    /// parent-like ones it has answer with the list (39, the opaque element parent) and the application (41, the
+    /// grouped parent) for these elements (iPhone19,4, iOS 27.3)
+    pub fn holds_unlisted(&self, e: &Element) -> bool {
+        const CONTROL: u64 = trait_bit::BUTTON
+            | trait_bit::LINK
+            | trait_bit::KEYBOARD_KEY
+            | trait_bit::ADJUSTABLE
+            | trait_bit::SWITCH
+            | trait_bit::TEXT_FIELD
+            | trait_bit::SEARCH_FIELD;
+        let (Some(o), Some(i), Some(t)) = (e.object, e.frame, self.frame) else { return false };
+        let label = text(&e.label);
+        let itself = kind(e) == self.kind && !label.is_empty() && label == self.label;
+        let piece = matches!(kind(e), "StaticText" | "Image" | "Other")
+            && e.traits & CONTROL == 0
+            && (label.is_empty() || has_words(&self.label, &label));
+        o.pid == self.object.pid && within(i, t) && (itself || piece)
+    }
+}
+
+/// Whether the frame `i` lies within `o`, to two points
+fn within(i: (f64, f64, f64, f64), o: (f64, f64, f64, f64)) -> bool {
+    i.0 >= o.0 - 2.0 && i.1 >= o.1 - 2.0 && i.0 + i.2 <= o.0 + o.2 + 2.0 && i.1 + i.3 <= o.1 + o.3 + 2.0
+}
+
+/// Whether `words` occurs in `text` as whole words: nothing alphanumeric right before or after it
+fn has_words(text: &str, words: &str) -> bool {
+    !words.is_empty()
+        && text.match_indices(words).any(|(at, _)| {
+            let before = text[..at].chars().next_back();
+            let after = text[at + words.len()..].chars().next();
+            !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+        })
 }
 
 /// The elements of `app` (a read's frontmost application tree) in reading order: what a tap by text is matched
@@ -564,6 +606,45 @@ mod tests {
         assert_eq!((f.size, f.center), (Some((101, 30)), Some((61, 35))));
         assert_eq!(f.object, ObjectRef { pid: 10, id: 2, is_app: false });
         assert_eq!((refs[2].center, refs[2].size), (None, Some((50, 14))));
+    }
+
+    #[test]
+    fn an_unlisted_piece_of_a_row_counts_and_a_cover_does_not() {
+        let app = el(10, 1, None, "App", 2, (0.0, 0.0, 430.0, 932.0));
+        let row = el(10, 5, Some(0), "Persönliche Informationen, Name", 75, (0.0, 200.0, 430.0, 52.0));
+        let refs = element_refs(&[app, row]);
+        let k = &refs[1];
+        // the row's text, a word of it, its chevron: pieces of it
+        let mut chevron = el(10, 7, Some(0), "", 43, (400.0, 218.0, 10.0, 16.0));
+        assert!(k.holds_unlisted(&el(10, 6, Some(0), "Persönliche Informationen", 48, (20.0, 210.0, 250.0, 20.0))));
+        assert!(k.holds_unlisted(&el(10, 6, Some(0), "Name", 48, (300.0, 210.0, 80.0, 20.0))));
+        assert!(k.holds_unlisted(&chevron));
+        // a part of a word, another text (an alert's), a button or field, another process, outside the row: not
+        assert!(!k.holds_unlisted(&el(10, 6, Some(0), "Info", 48, (20.0, 210.0, 50.0, 20.0))));
+        assert!(!k.holds_unlisted(&el(10, 6, Some(0), "Abbrechen", 48, (20.0, 210.0, 90.0, 20.0))));
+        assert!(!k.holds_unlisted(&el(10, 6, Some(0), "Name", 9, (300.0, 210.0, 80.0, 20.0))));
+        assert!(!k.holds_unlisted(&el(10, 6, Some(0), "", 49, (300.0, 210.0, 80.0, 20.0))));
+        assert!(!k.holds_unlisted(&el(39, 6, Some(0), "Name", 48, (300.0, 210.0, 80.0, 20.0))));
+        assert!(!k.holds_unlisted(&el(10, 6, Some(0), "Name", 48, (300.0, 300.0, 80.0, 20.0))));
+        // a bare view bigger than the row (a sheet's background), and a chevron that is a button
+        assert!(!k.holds_unlisted(&el(10, 8, Some(0), "", 1, (0.0, 150.0, 430.0, 782.0))));
+        chevron.traits = trait_bit::BUTTON;
+        assert!(!k.holds_unlisted(&chevron));
+        assert!(has_words("Persönliche Informationen, Name", "Informationen") && !has_words("Januar", "Ja"));
+        // the row itself under another object: the same kind and label; not another label, process or place
+        let button = el(10, 9, Some(0), "Datenoptionen, Roaming aus", 9, (0.0, 0.0, 430.0, 52.0));
+        let refs = element_refs(&[el(10, 1, None, "App", 2, (0.0, 0.0, 430.0, 932.0)), button.clone()]);
+        let mut twin = button.clone();
+        twin.object = Some(ObjectRef { pid: 10, id: 99, is_app: false });
+        assert!(refs[1].holds_unlisted(&twin));
+        twin.label = "Datenoptionen".into();
+        assert!(!refs[1].holds_unlisted(&twin));
+        twin.label = button.label.clone();
+        twin.object = Some(ObjectRef { pid: 39, id: 99, is_app: false });
+        assert!(!refs[1].holds_unlisted(&twin));
+        twin.object = Some(ObjectRef { pid: 10, id: 99, is_app: false });
+        twin.frame = Some((0.0, 60.0, 430.0, 52.0));
+        assert!(!refs[1].holds_unlisted(&twin));
     }
 
     #[test]

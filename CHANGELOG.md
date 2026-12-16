@@ -11,6 +11,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - When an AI task waits for your confirmation and nobody answers for a while, a Bark / Telegram notification tells you which task is waiting and what it wants to do, without the details; nothing is sent while you have paused or taken over the task (#400).
 - `iphone_type_text` takes `secret: true` for passwords and verification codes: the phone gets the real text, while the task's log and the control page, view-only tokens included, show only `••••••` (#400).
 - iOS 27+: `IPHONE_CONTROL_TAP_KNOWN=1` (off by default) lets `iphone_tap_element` tap a target the last screen read had without reading the screen again, once the target asked alone and the element on top at the tap point check out: about 0.1 s a tap instead of 0.35 s. The result says when a tap went this way.
+- iOS 27+: with `IPHONE_CONTROL_TAP_KNOWN=1`, taps on UIKit's own list rows and buttons (Settings rows, back buttons) also skip the screen read. The phone answers with an element the read doesn't list there; it is asked alone and counts when it is a plain piece of the target.
 
 ## [0.5.1] - 2026-12-12
 

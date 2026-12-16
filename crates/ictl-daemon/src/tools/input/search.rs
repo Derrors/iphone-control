@@ -399,18 +399,34 @@ impl Daemon {
             return None;
         }
         let top = self.ax_element_at(g, x, y).await;
-        let read = g.cache.read.as_ref()?;
         let same = |a: ictl_ax::ObjectRef, b: ictl_ax::ObjectRef| (a.pid, a.id) == (b.pid, b.id);
-        let part = top.and_then(|o| read.refs.iter().find(|r| same(r.object, o)));
-        if !top.is_some_and(|o| same(o, k.object)) && !part.is_some_and(|p| k.holds(p)) {
+        let part = top.and_then(|o| g.cache.read.as_ref()?.refs.iter().find(|r| same(r.object, o)).cloned());
+        // one the read didn't list, asked alone (one more request): the target under another object, or a plain piece
+        // of it, as UIKit's own rows and buttons answer ([`ictl_ax::node::ElementRef::holds_unlisted`])
+        let unlisted = match (top, &part) {
+            (Some(o), None) if !same(o, k.object) => {
+                let e = self.ax_element(g, o).await;
+                let piece = e.as_ref().is_some_and(|e| k.holds_unlisted(e));
+                tracing::debug!(
+                    "the tap's target {:?}: on top is {:?} {:?}, which the read didn't list: {}",
+                    k.label,
+                    e.as_ref().map(ictl_ax::node::kind),
+                    e.as_ref().and_then(|e| e.frame),
+                    if piece { "part of the target" } else { "not part of the target" }
+                );
+                piece
+            }
+            _ => false,
+        };
+        if !top.is_some_and(|o| same(o, k.object)) && !part.as_ref().is_some_and(|p| k.holds(p)) && !unlisted {
             tracing::debug!(
                 "the tap's target {:?} is not on top at ({x}, {y}), {:?} is: reading the screen",
                 k.label,
-                part.map(|p| (p.kind, &p.label)).ok_or(top)
+                part.as_ref().map(|p| (p.kind, &p.label)).ok_or(top)
             );
             return None;
         }
-        Some(read.tree.clone())
+        g.cache.read.as_ref().map(|read| read.tree.clone())
     }
 
     /// Lightweight TOCTOU check right before tapping an element: verify the tap point stays inside the tree's screen,

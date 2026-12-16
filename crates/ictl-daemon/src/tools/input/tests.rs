@@ -431,3 +431,56 @@ async fn wda_replace_empty_field_mismatch_does_not_claim_old_text_was_deleted() 
     let e = ictl_l10n::scope(ictl_l10n::Lang::Zh, replace(&f, "abc", true)).await.unwrap_err();
     assert!(e.contains("输入框原本是空的") && !e.contains("原来的文字已经删掉了"), "{e}");
 }
+
+/// A screen of text fields 100 by 30 points, each with its label and its centre's height
+fn fields_at(fields: &[(&str, i64)]) -> Tree {
+    let rows: String = fields
+        .iter()
+        .map(|(label, y)| {
+            format!(
+                r#"<XCUIElementTypeTextField type="XCUIElementTypeTextField" name="{label}" label="{label}" x="10" y="{}" width="100" height="30"/>"#,
+                y - 15
+            )
+        })
+        .collect();
+    let xml = format!(
+        r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" name="App" label="App" x="0" y="0" width="440" height="956">{rows}</XCUIElementTypeApplication>"#
+    );
+    elements::parse_tree(&xml, ScreenSize { width: 440.0, height: 956.0 })
+}
+
+/// A read's text field `id`; `y`: its centre's height if the place it gives is the screen's (the app's own)
+fn field_ref(label: &str, y: Option<i64>, id: u64) -> ictl_ax::node::ElementRef {
+    ictl_ax::node::ElementRef {
+        object: ictl_ax::ObjectRef { pid: 7, id, is_app: false },
+        kind: "TextField",
+        label: label.into(),
+        value: String::new(),
+        size: Some((100, 30)),
+        center: y.map(|y| (60, y)),
+        frame: Some((0.0, 0.0, 100.0, 30.0)),
+    }
+}
+
+#[test]
+fn a_tree_element_is_found_among_the_reads_elements() {
+    let tree = fields_at(&[("Name", 100), ("Zip", 200), ("Zip", 300), ("Code", 400), ("Code", 500)]);
+    let fields: Vec<_> = tree.elements.iter().filter(|e| e.kind == "TextField").collect();
+    assert_eq!(fields.len(), 5);
+    // the last two are a page's (another process): no place of their own, told apart by their order
+    let refs = [
+        field_ref("Name", Some(100), 1),
+        field_ref("Zip", Some(300), 3),
+        field_ref("Zip", Some(200), 2),
+        field_ref("Code", None, 4),
+        field_ref("Code", None, 5),
+    ];
+    let id = |at: usize, refs: &[ictl_ax::node::ElementRef]| ref_of(&tree, fields[at], refs).map(|r| r.object.id);
+    assert_eq!([0, 1, 2, 3, 4].map(|at| id(at, &refs)), [Some(1), Some(2), Some(3), Some(4), Some(5)]);
+    // one of those alike isn't in the read: the order no longer tells which is which
+    assert_eq!((id(3, &refs[..4]), id(4, &refs[..4])), (None, None));
+    // another text than the read had: none
+    let mut other = fields[0].clone();
+    other.value = "typed".into();
+    assert_eq!(ref_of(&tree, &other, &refs), None);
+}

@@ -54,6 +54,9 @@ pub struct Config {
     pub wifi_handoff: Duration,
     /// How long an idle HID session (screen media stream) stays open after the last touch (`IPHONE_CONTROL_HID_IDLE_SECS`)
     pub hid_idle: Duration,
+    /// Native control: a tap by text whose target the last read had goes by that read once the target, asked alone,
+    /// and the element on top at the tap point check out (`IPHONE_CONTROL_TAP_KNOWN`, off by default)
+    pub tap_known: bool,
     /// Whether this daemon finds and keeps alive the Wi-Fi phones itself (`ICTL_WIFI_DISCOVERY`)
     pub own_wifi_discovery: bool,
     pub notify: NotifyConfig,
@@ -111,6 +114,11 @@ pub fn own_wifi_discovery(v: Option<&str>) -> bool {
         Some("usbmuxd") => false,
         _ => !cfg!(target_os = "macos"),
     }
+}
+
+/// An on/off setting: on for `1`, `true`, `yes` or `on` (any case), off for anything else and when unset
+pub(crate) fn switched_on(v: Option<&str>) -> bool {
+    v.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
 #[derive(Clone, Default)]
@@ -249,6 +257,7 @@ impl Config {
                 MAX_WIFI_HANDOFF_SECS,
             ),
             hid_idle: parse_hid_idle_secs(env(crate::protocol::env::HID_IDLE_SECS).as_deref()),
+            tap_known: switched_on(env(crate::protocol::env::TAP_KNOWN).as_deref()),
             // the daemon's own tests never browse the network nor hold a phone's heartbeat
             own_wifi_discovery: !cfg!(test) && own_wifi_discovery(env(crate::protocol::env::WIFI_DISCOVERY).as_deref()),
             offline_alert: scaled_duration(
@@ -293,6 +302,7 @@ impl Config {
             session_check: Duration::from_secs(24 * 3600),
             wifi_handoff: Duration::from_secs(30),
             hid_idle: crate::supervise::HID_IDLE,
+            tap_known: false,
             own_wifi_discovery: false,
             offline_alert: Duration::from_secs(10 * 60),
             notify: NotifyConfig {
@@ -782,6 +792,16 @@ mod tests {
             assert!(data.join(d).is_dir(), "{d}");
         }
         cfg.write_passcode("A", "123456").unwrap();
+    }
+
+    #[test]
+    fn an_on_off_setting_is_on_only_when_switched_on() {
+        for on in ["1", "true", " ON ", "yes"] {
+            assert!(switched_on(Some(on)), "{on}");
+        }
+        for off in [None, Some(""), Some("0"), Some("off"), Some("no"), Some("2")] {
+            assert!(!switched_on(off), "{off:?}");
+        }
     }
 
     #[test]

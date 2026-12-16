@@ -466,6 +466,25 @@ impl Tunnel {
         })
     }
 
+    /// One element as it is now: its attributes asked again in a single request (about 10 ms), nothing under it.
+    /// None: the element is gone
+    pub async fn ax_element(&mut self, object: ObjectRef, wait: Duration) -> Result<Option<Element>> {
+        let s = self.ax().await?;
+        let (mut elements, _) = s.walk_report(object, 1, wait, 0).await?;
+        Ok((!elements.is_empty()).then(|| elements.swap_remove(0)))
+    }
+
+    /// The element on top at a point of the screen, whichever process draws it: one request, about 10 ms
+    /// ([`ictl_ax::Session::element_at_within`]). None: nothing there.
+    ///
+    /// It asks the display that touches go to: the first one, as no `displayId` is given (on a foldable with the
+    /// inner display lit that is the cover, so the answer names SpringBoard and a caller checking its target finds
+    /// it covered). Whoever routes touches to another display (#392) passes that display's `displayId` here too
+    pub async fn ax_element_at(&mut self, x: f64, y: f64, wait: Duration) -> Result<Option<ObjectRef>> {
+        let s = self.ax().await?;
+        Ok(s.element_at_within(x, y, None, wait).await?)
+    }
+
     /// What SpringBoard shows over the app of process `app_pid` (alerts, banners, its status bar); empty when
     /// SpringBoard is that app, or can't be read. Carries the specific [`ictl_ax::WalkCutoff`] when the walk stopped
     /// early and SpringBoard's current cached PID after the read.

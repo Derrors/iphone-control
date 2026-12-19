@@ -3,10 +3,13 @@
 这是选定的 **10 套候选中的第 01 套「机械蟹 · 潮玩工业」** 深化而成的正式官网首页，
 纯静态、无构建步骤、无外部 JS 依赖，可直接托管到任意静态服务器 / GitHub Pages。
 
-- `index.html` —— 完整单页（内联 CSS/JS），含 SEO / Open Graph / JSON-LD / favicon
-- `assets/` —— 机械蟹品牌图、真机实拍、架构图、`og.jpg`（1200×630 分享图）
+- `index.html` —— 中文完整单页（内联 CSS/JS），含 SEO / Open Graph / JSON-LD / favicon
+- `en/index.html` —— 英文完整单页（同一套设计与脚本，路径用 `../assets/`，canonical 指向 `/en/`）
+- `assets/` —— 机械蟹品牌图、真机实拍、中/英文架构图、`og.jpg` / `og-en.jpg`（1200×630 分享图）
 - `site.webmanifest` / `robots.txt` / `sitemap.xml`
 - `serve.py` —— 本地预览（强制 `text/*; charset=utf-8`）：`python3 serve.py 8232`
+
+中文页与英文页导航互加语言切换（`EN` / `中文`），并配 `hreflang` 交替链接。
 
 ## 本地预览
 

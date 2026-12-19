@@ -348,20 +348,12 @@ impl Daemon {
         // coordinates. The flat native tree has no Window for `Tree::of` to see that from, so its frames are turned
         // to the screen below. The rotation is read before the size: `screen()` below takes it from
         // `last_rotation` when the app element has no frame. Only iPads were seen to do this; an iPhone that turns
-        // its home screen (the Max sizes) is left as it was, as not tested
+        // its home screen (the Max sizes) is left as it was, as not tested. A foldable's inner display does it too
+        // ([`turns_like_an_ipad`])
         // the application element covers the screen: its frame is the screen in points, as turned now
         let root = s.app.first().and_then(|e| e.frame).map(|f| ScreenSize { width: f.2, height: f.3 });
-        let turned = root.filter(|r| r.width > 1.0 && r.height > 1.0).map(|r| r.width > r.height);
         let has_overlays = s.overlays.iter().any(|e| e.traits & ictl_ax::tree::trait_bit::STATUS_BAR == 0);
         let is_ipad = g.conn.info.as_ref().is_some_and(|i| i.product_type.starts_with("iPad"));
-        let springboard_turn = if is_ipad && (s.springboard_front || has_overlays) {
-            match springboard_rotation {
-                SpringBoardRotation::Measure => self.springboard_rotation(g, turned).await,
-                SpringBoardRotation::Measured(r) => r,
-            }
-        } else {
-            None
-        };
         // a phone with more than one display (a foldable): SpringBoard's application element keeps the cover
         // display's size while the inner one is lit, so the size comes from the display in use (asked at most every
         // 1.5 s; a phone with one display answers None at once after its first read)
@@ -372,7 +364,21 @@ impl Daemon {
             }
             None => (None, Vec::new()),
         };
-        let size = match read_screen_size(root, display, &sizes) {
+        let inner = !is_ipad && turns_like_an_ipad(display, &sizes);
+        let frame = read_screen_size(root, display, &sizes);
+        let turned = frame.map(|r| r.width > r.height);
+        let springboard_turn = if turns_springboard(is_ipad, inner, s.springboard_front, has_overlays) {
+            match springboard_rotation {
+                SpringBoardRotation::Measure => match rotation_check(inner, s.springboard_front, turned) {
+                    Some(landscape) => self.springboard_rotation(g, landscape).await,
+                    None => self.live_springboard_rotation(g).await,
+                },
+                SpringBoardRotation::Measured(r) => r,
+            }
+        } else {
+            None
+        };
+        let size = match frame.map(|r| springboard_screen(r, springboard_turn, inner && s.springboard_front)) {
             Some(r) => {
                 if let Some(udid) = g.conn.device().map(|d| d.udid.clone())
                     && g.persisted.record_screen(&udid, r.portrait())
@@ -567,6 +573,11 @@ impl Daemon {
         if let Some(r) = recorded_rotation(recorded, landscape) {
             return Some(r);
         }
+        self.live_springboard_rotation(g).await
+    }
+
+    /// SpringBoard's rotation read from the phone now, and recorded
+    async fn live_springboard_rotation(&self, g: &mut Inner) -> Option<Rotation> {
         let r = self.native_rotation(g).await?;
         self.observe_rotation(g, r, crate::core::RotationSource::SpringBoard).await;
         Some(r)
@@ -1165,6 +1176,46 @@ pub(super) fn read_screen_size(
         return ((shape(framed) / shape(d) - 1.0).abs() < SAME_SHAPE).then_some(root);
     }
     Some(if root.width > root.height { ScreenSize { width: d.height, height: d.width } } else { d })
+}
+
+/// Whether SpringBoard gives its elements in the panel's upright points on the display in use, as an iPad's does
+/// ([`Daemon::ax_render`] turns them then): a foldable iPhone's inner display, the largest of the phone's displays
+/// (`sizes`) while it is in use (`display`). Measured on iPhone19,4, iOS 27.3, unfolded: the home screen's Phone icon
+/// listed at (284,48) in the panel's points was at (903,284) on the screen held top to the right, and at (448,67) for
+/// (221,884) held upside down (computed; the screenshot had it at about (218,882)); the cover display and a phone with
+/// one display give screen points
+pub(super) fn turns_like_an_ipad(display: Option<ScreenSize>, sizes: &[ScreenSize]) -> bool {
+    let area = |s: ScreenSize| s.width * s.height;
+    match display {
+        Some(d) if sizes.len() > 1 => {
+            sizes.iter().all(|s| area(*s) <= area(d) + 1.0) && sizes.iter().any(|s| area(*s) + 1.0 < area(d))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a read turns SpringBoard's elements to the screen: on an iPad or a foldable's inner display (`inner`), with
+/// SpringBoard in front or over the app in front
+pub(super) fn turns_springboard(is_ipad: bool, inner: bool, springboard_front: bool, has_overlays: bool) -> bool {
+    (is_ipad || inner) && (springboard_front || has_overlays)
+}
+
+/// How a read finds SpringBoard's rotation: `Some(landscape)`, a rotation recorded in the last second may be used if
+/// it agrees with the app element's filtered screen-shaped frame (`landscape`: wider than high, if known); `None`,
+/// read live from the phone. On a foldable's inner display SpringBoard's own frame stays upright (the cover's), and a
+/// floating window (such as Spotlight's "Siri AI") has no screen-shaped frame (`turned.is_none()`), so neither can
+/// confirm a recorded rotation; over a full-screen app, its frame confirms it as on an iPad
+pub(super) fn rotation_check(inner: bool, springboard_front: bool, turned: Option<bool>) -> Option<Option<bool>> {
+    if inner && (springboard_front || turned.is_none()) { None } else { Some(turned) }
+}
+
+/// The screen a SpringBoard read is on (`turn`: SpringBoard's rotation, `upright_frame`: its frame stays upright, as
+/// on a foldable's inner display): the size turned by the rotation there; elsewhere the read's own size
+pub(super) fn springboard_screen(size: ScreenSize, turn: Option<Rotation>, upright_frame: bool) -> ScreenSize {
+    match turn {
+        Some(r) if upright_frame => r.orient(size),
+        _ => size,
+    }
 }
 
 /// The size to record for the phone after a fold or unfold, before the next read: the display in use (`display`,

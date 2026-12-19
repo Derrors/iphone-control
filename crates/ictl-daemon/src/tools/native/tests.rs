@@ -2506,3 +2506,197 @@ fn a_fold_records_the_new_display_size_once() {
     assert_eq!(display_size_to_record(None, inner, &both), Some(inner), "nothing recorded yet");
     assert_eq!(display_size_to_record(Some(size(600.0, 900.0)), inner, &both), None, "a size the read kept");
 }
+
+/// On a foldable's inner display (the largest of several displays), SpringBoard gives its elements in the panel's
+/// upright points, as an iPad does: `ax_render` turns them there too, reads SpringBoard's rotation from the phone
+/// while SpringBoard or a floating window is in front, and turns the screen size with them. Measured on iPhone19,4,
+/// iOS 27.3, unfolded: the home screen's Phone icon at (284,48) in the panel's points lands at (903,284) held top to
+/// the right and (221,884) held upside down
+#[test]
+fn a_foldable_inner_display_turns_springboard_like_an_ipad() {
+    let size = |w, h| ScreenSize { width: w, height: h };
+    let (cover, inner) = (size(466.0, 678.0), size(669.0, 951.0));
+    let both = [cover, inner];
+    assert!(turns_like_an_ipad(Some(inner), &both), "unfolded");
+    assert!(!turns_like_an_ipad(Some(cover), &both), "folded: the cover gives screen points");
+    assert!(!turns_like_an_ipad(Some(inner), &[inner]), "one display");
+    assert!(!turns_like_an_ipad(None, &both), "no display known");
+
+    // which reads turn SpringBoard, and how they find its rotation
+    assert!(turns_springboard(false, true, true, false), "inner display, home screen");
+    assert!(turns_springboard(false, true, false, true), "inner display, SpringBoard over an app");
+    assert!(!turns_springboard(false, true, false, false), "inner display, an app alone: screen points");
+    assert!(!turns_springboard(false, false, true, true), "cover display or one display");
+    assert!(turns_springboard(true, false, true, false), "iPad as before");
+    assert_eq!(rotation_check(true, true, Some(false)), None, "inner home screen: read from the phone");
+    assert_eq!(rotation_check(true, false, None), None, "inner floating window with overlay: read from the phone");
+    assert_eq!(rotation_check(true, false, Some(true)), Some(Some(true)), "over a full-screen app: its frame confirms");
+    assert_eq!(rotation_check(false, true, Some(true)), Some(Some(true)), "iPad as before");
+
+    // the read's size is the inner display upright (the cover's frame replaced): turned with SpringBoard
+    assert_eq!(springboard_screen(inner, Some(Rotation::TopToRight), true), size(951.0, 669.0));
+    assert_eq!(springboard_screen(inner, Some(Rotation::UpsideDown), true), inner);
+    assert_eq!(springboard_screen(inner, None, true), inner, "rotation not known");
+    let ipad = size(1133.0, 744.0);
+    assert_eq!(springboard_screen(ipad, Some(Rotation::TopToRight), false), ipad, "an iPad's frame is turned already");
+
+    let centre = |r: ictl_ui::Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let phone = |x, y| ictl_ui::Rect { x, y, w: 64.0, h: 64.0 };
+    let landscape = springboard_screen(inner, Some(Rotation::TopToRight), true);
+    assert_eq!(centre(Rotation::TopToRight.screen_rect(phone(252.0, 16.0), landscape)), (903.0, 284.0));
+    let upside_down = springboard_screen(inner, Some(Rotation::UpsideDown), true);
+    assert_eq!(centre(Rotation::UpsideDown.screen_rect(phone(416.0, 35.0), upside_down)), (221.0, 884.0));
+}
+
+/// Regression for #405 review items:
+/// 1) A landscape-shaped floating window (Spotlight "Siri AI", 551x352) over a portrait foldable inner display with a
+///    SpringBoard overlay ("Allow Paste") must NOT confirm a stale landscape `last_rotation`; `ax_render` filters the
+///    floating frame first, reads live `Portrait` rotation, keeps portrait screen size 669x951, and leaves the portrait
+///    overlay unrotated.
+/// 2) Unlock (`SpringBoardRotation::Measured`) on the inner display makes zero duplicate `native_rotation` calls inside
+///    `ax_render_with_rotation`, turns SpringBoard once, and `turned_in_render == true` skips a second turn.
+#[tokio::test]
+async fn foldable_inner_floating_window_with_overlay_reads_live_rotation_and_skips_double_turn_on_unlock() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let d = crate::core::tests::test_daemon("foldable-inner-render");
+    let rotation_calls = Arc::new(AtomicUsize::new(0));
+    let live_rot = Arc::new(std::sync::Mutex::new(Some(Rotation::Portrait)));
+    {
+        let calls = rotation_calls.clone();
+        let rot = live_rot.clone();
+        *d.test_interface_rotation.lock().unwrap() = Some(Arc::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            *rot.lock().unwrap()
+        }));
+    }
+
+    let ep = ictl_device::Endpoint {
+        udid: "TEST-FOLDABLE-INNER".into(),
+        device_id: 12,
+        link: ictl_device::Link::Usb,
+        network_address: None,
+    };
+    let cover_size = ScreenSize { width: 466.0, height: 678.0 };
+    let inner_size = ScreenSize { width: 669.0, height: 951.0 };
+    let displays = [
+        ictl_device::display::DeviceDisplay {
+            id: 1,
+            unique_id: "987-654-321".into(),
+            active: false,
+            primary: true,
+            name: Some("Cover".into()),
+            integrated: Some(true),
+            points: Some(cover_size),
+        },
+        ictl_device::display::DeviceDisplay {
+            id: 2,
+            unique_id: "123-456-789".into(),
+            active: true,
+            primary: false,
+            name: Some("Inner".into()),
+            integrated: Some(true),
+            points: Some(inner_size),
+        },
+    ];
+
+    let (mut tunnel, _peer) = ictl_device::Tunnel::for_test_duplex();
+    tunnel.seed_displays_for_test(&displays);
+
+    let mut g = d.inner.lock().await;
+    g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+    g.conn.info = Some(ictl_device::DeviceInfo {
+        udid: ep.udid.clone(),
+        name: "Foldable".into(),
+        product_type: "iPhone19,4".into(),
+        product_version: "27.3".into(),
+    });
+    g.conn.state = crate::machine::DeviceState::Ready;
+    g.persisted.record_screen(&ep.udid, inner_size);
+    g.session.tunnel = Some(tunnel);
+
+    // 1) Stale landscape rotation (< 1 s ago) while inner display is now Portrait with a landscape-shaped floating
+    //    window (551x352) and an "Allow Paste" SpringBoard overlay: must read live Portrait and NOT rotate the overlay.
+    d.observe_rotation(&mut g, Rotation::TopToRight, crate::core::RotationSource::SpringBoard).await;
+    let floating = ictl_device::ax::AxScreen {
+        app: vec![ictl_ax::Element {
+            xc_type: 2,
+            frame: Some((0.0, 0.0, 551.0, 352.0)),
+            visible: true,
+            enabled: true,
+            ..Default::default()
+        }],
+        app_complete: true,
+        app_cutoff: None,
+        overlays: vec![ictl_ax::Element {
+            xc_type: 9,
+            label: "Allow Paste".into(),
+            frame: Some((200.0, 400.0, 120.0, 44.0)),
+            visible: true,
+            enabled: true,
+            ..Default::default()
+        }],
+        overlays_complete: true,
+        overlays_cutoff: None,
+        app_pid: 500,
+        springboard_front: false,
+        at: Instant::now(),
+    };
+    let (src, size, _) = d.ax_render(&mut g, &floating).await.unwrap();
+    assert_eq!(rotation_calls.load(Ordering::SeqCst), 1, "floating window must trigger live rotation check");
+    assert_eq!(size, inner_size, "portrait inner display size restored from live Portrait rotation");
+    let allow = src.nodes().find(|n| n.label == "Allow Paste").expect("overlay present");
+    assert_eq!(
+        (allow.frame.x, allow.frame.y, allow.frame.w, allow.frame.h),
+        (200.0, 400.0, 120.0, 44.0),
+        "portrait overlay must not be rotated as landscape"
+    );
+
+    // 2) Unlock path passes SpringBoardRotation::Measured(Some(TopToRight)): zero duplicate rotation calls in
+    //    ax_render_with_rotation, SpringBoard element is turned once to (903, 284), and turned_in_render skips a 2nd turn.
+    let home = ictl_device::ax::AxScreen {
+        app: vec![
+            ictl_ax::Element {
+                xc_type: 2,
+                frame: Some((0.0, 0.0, cover_size.width, cover_size.height)),
+                visible: true,
+                enabled: true,
+                ..Default::default()
+            },
+            ictl_ax::Element {
+                parent: Some(0),
+                depth: 1,
+                xc_type: 44,
+                label: "Phone".into(),
+                frame: Some((252.0, 16.0, 64.0, 64.0)),
+                visible: true,
+                enabled: true,
+                ..Default::default()
+            },
+        ],
+        app_complete: true,
+        app_cutoff: None,
+        overlays: Vec::new(),
+        overlays_complete: true,
+        overlays_cutoff: None,
+        app_pid: 100,
+        springboard_front: true,
+        at: Instant::now(),
+    };
+    let (mut src, size, _) = d
+        .ax_render_with_rotation(&mut g, &home, SpringBoardRotation::Measured(Some(Rotation::TopToRight)))
+        .await
+        .unwrap();
+    assert_eq!(rotation_calls.load(Ordering::SeqCst), 1, "Measured rotation must not query lockdown again");
+    assert_eq!(size, ScreenSize { width: 951.0, height: 669.0 });
+    let turned_in_render = g
+        .session
+        .tunnel
+        .as_ref()
+        .is_some_and(|t| turns_like_an_ipad(t.current_display().and_then(|d| d.points), t.display_sizes()));
+    assert!(turned_in_render);
+    let final_size = lock_screen_on_screen(&mut src, size, Rotation::TopToRight, turned_in_render, true);
+    assert_eq!(final_size, ScreenSize { width: 951.0, height: 669.0 });
+    let phone = src.nodes().find(|n| n.label == "Phone").expect("Phone icon present");
+    assert_eq!((phone.frame.x + phone.frame.w / 2.0, phone.frame.y + phone.frame.h / 2.0), (903.0, 284.0));
+}

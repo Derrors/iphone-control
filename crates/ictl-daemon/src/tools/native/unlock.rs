@@ -57,16 +57,17 @@ struct NativeScreen<'a> {
 /// turn them back by SpringBoard's rotation ([`Daemon::native_tap_with_rotation`]), so read as it came the keypad
 /// failed the phone keypad check (no key pressed), and a key tapped where the tree had it would have missed.
 /// Turned here by the same rotation, the keypad is a phone keypad again and each tap goes back to its key.
-/// iPads are turned in `ax_render` already; another app in front gives screen points; upright needs nothing.
+/// iPads and a foldable's inner display are turned in `ax_render` already (`turned_in_render`); another app in front
+/// gives screen points; upright needs nothing.
 /// Read turned the wrong way, the keypad doesn't pass `ictl_ui::keypad`, so no key is pressed
 pub(super) fn lock_screen_on_screen(
     src: &mut elements::Source,
     size: ScreenSize,
     rotation: Rotation,
-    is_ipad: bool,
+    turned_in_render: bool,
     springboard_front: bool,
 ) -> ScreenSize {
-    if is_ipad || !springboard_front || rotation == Rotation::Portrait {
+    if turned_in_render || !springboard_front || rotation == Rotation::Portrait {
         return size;
     }
     let screen = rotation.orient(size);
@@ -234,8 +235,14 @@ impl NativeScreen<'_> {
                 // the next touch reopens HID no sooner than the gap after this read, as it used to (the read can take
                 // from 0.1 to 3 s)
                 self.g.session.hid.closed_at = Some(Instant::now());
+                // turned in `ax_render_with_rotation` already: an iPad, and a foldable's inner display
+                // (`turns_like_an_ipad`). Should `live_rotation` miss, `rotation` is None so neither turns it
+                let turned_in_render = is_ipad
+                    || self.g.session.tunnel.as_ref().is_some_and(|t| {
+                        super::ax::turns_like_an_ipad(t.current_display().and_then(|d| d.points), t.display_sizes())
+                    });
                 let size = match rotation {
-                    Some(r) => lock_screen_on_screen(&mut src, size, r, is_ipad, snap.springboard_front),
+                    Some(r) => lock_screen_on_screen(&mut src, size, r, turned_in_render, snap.springboard_front),
                     None => size,
                 };
                 return Ok((src, size, rotation));

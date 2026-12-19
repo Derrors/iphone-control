@@ -648,9 +648,9 @@ impl Daemon {
         let (src, size, _) = self.ax_render(g, s).await?;
         let mut tree = Tree::of(&src, size);
         apply_ax_completeness(&mut tree, s);
-        // what a tap by text may go by (`IPHONE_CONTROL_TAP_KNOWN`); the alert check reads no app elements and leaves
-        // the last read as it was
-        if self.cfg.tap_known && !s.app.is_empty() {
+        // what a tap by text may go by (`IPHONE_CONTROL_TAP_KNOWN`), and typing as keys finds its field among
+        // (`IPHONE_CONTROL_TYPE_KEYS`); the alert check reads no app elements and leaves the last read as it was
+        if (self.cfg.tap_known || self.cfg.type_keys.is_some()) && !s.app.is_empty() {
             let refs = ictl_ax::node::element_refs(&s.app);
             g.cache.read = Some(LastRead { at: Instant::now(), tree: tree.clone(), refs, pid: s.app_pid });
         }
@@ -668,6 +668,33 @@ impl Daemon {
         let e = t.ax_element(object, Duration::from_millis(600)).await.ok().flatten();
         g.session.ax_used = Some(Instant::now());
         e
+    }
+
+    /// One text field as it is now, including selection range/text ([`ictl_device::Tunnel::ax_typing_element`])
+    pub(in crate::tools) async fn ax_typing_element(
+        &self,
+        g: &mut Inner,
+        object: ictl_ax::ObjectRef,
+    ) -> Option<ictl_ax::Element> {
+        let t = g.session.tunnel.as_mut()?;
+        let e = t.ax_typing_element(object, Duration::from_millis(600)).await.ok().flatten();
+        g.session.ax_used = Some(Instant::now());
+        e
+    }
+
+    /// The on-screen keyboard's `space` and return/submit keys under `app` ([`ictl_device::Tunnel::ax_keyboard_keys`]).
+    /// Best-effort: returns empty keys if unavailable or timed out
+    pub(in crate::tools) async fn ax_keyboard_keys(
+        &self,
+        g: &mut Inner,
+        app: ictl_ax::ObjectRef,
+    ) -> ictl_ax::KeyboardKeys {
+        let Some(t) = g.session.tunnel.as_mut() else {
+            return ictl_ax::KeyboardKeys::default();
+        };
+        let keys = t.ax_keyboard_keys(app, Duration::from_millis(600)).await.unwrap_or_default();
+        g.session.ax_used = Some(Instant::now());
+        keys
     }
 
     /// The element on top at a point of the screen, in one request ([`ictl_device::Tunnel::ax_element_at`]). None

@@ -6,6 +6,14 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-20
+
+Fresh Mechanical Crab branding.
+
+### Changed
+
+- The browser console and its login page now use the Mechanical Crab mark, including the tab favicon (#410).
+
 ## [0.5.2] - 2026-12-19
 
 Foldable iPhone support, sideways iPhone auto-unlock, opt-in faster taps and key typing on iOS 27+, AI task confirmation notifications and secret typing, plus iOS 26 classic DDI fallback.
@@ -700,7 +708,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/Derrors/iphone-control/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/Derrors/iphone-control/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/Derrors/iphone-control/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Derrors/iphone-control/compare/v0.4.1...v0.5.0

@@ -641,10 +641,15 @@ impl Daemon {
         ictl_device::list_endpoints_with(discovery.as_ref()).await
     }
 
+    /// Configured `IPHONE_CONTROL_DISPLAY` selection for tunnels opened by this daemon.
+    pub(crate) fn display_wish(&self) -> ictl_device::display::DisplayWish {
+        ictl_device::display::DisplayWish::parse(self.cfg.display.as_deref())
+    }
+
     /// Creates a [`Device`] handle for `ep`, carrying any cached Wi-Fi pairing record from this daemon's discovery.
     pub(crate) fn device_from_endpoint(&self, ep: &Endpoint) -> Device {
         let discovery = self.discovery();
-        Device::from_endpoint_with(ep, discovery.as_ref())
+        Device::from_endpoint_with(ep, discovery.as_ref()).with_display_wish(self.display_wish())
     }
 
     /// Whether an action was done in the last `within`, or one waits for the device lock: slow background requests
@@ -1308,7 +1313,9 @@ impl Daemon {
         }
         if g.session.tunnel.is_none() {
             // boxed: the tunnel's handshake is a large future (about 35 KB), and nearly every tool may open one
-            g.session.tunnel = Some(Box::pin(device.open_tunnel()).await?);
+            let mut t = Box::pin(device.open_tunnel()).await?;
+            t.set_display_wish(self.display_wish());
+            g.session.tunnel = Some(t);
         }
         Ok(g.session.tunnel.as_mut().expect("刚建好"))
     }

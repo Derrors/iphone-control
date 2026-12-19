@@ -2455,3 +2455,54 @@ fn a_turn_between_two_digits_stops_the_next_tap() {
     // turned back as it was read: the keys are where the read had them again
     assert_eq!(pin.for_tap(Some(Rotation::TopToRight)), Ok(Some(Rotation::TopToRight)));
 }
+
+/// A foldable unfolded with SpringBoard in front (Home Screen, a system prompt): SpringBoard's application element
+/// kept the cover display's frame, 466x678, while the inner display (669x951) was lit, so the read's screen and the
+/// size touches were mapped with were the cover's and taps missed (iPhone19,4, iOS 27.3, #392). A frame that is
+/// another display's size is replaced, by the display in use turned like the frame; a frame of another shape (a
+/// floating window) gives no size; a frame of the display's shape is kept
+#[test]
+fn a_foldable_read_takes_the_size_of_the_display_in_use() {
+    let size = |w, h| ScreenSize { width: w, height: h };
+    let (cover, inner) = (size(466.0, 678.0), size(669.0, 951.0));
+    let both = [cover, inner];
+    let unfolded = |root| read_screen_size(Some(root), Some(inner), &both);
+    assert_eq!(unfolded(cover), Some(inner), "SpringBoard with the cover's frame");
+    assert_eq!(unfolded(size(678.0, 466.0)), Some(size(951.0, 669.0)), "turned");
+    assert_eq!(unfolded(inner), Some(inner), "an app in front");
+    assert_eq!(unfolded(size(951.0, 669.0)), Some(size(951.0, 669.0)));
+    // a frame of the display's shape that is no display's size (a zoomed display) is kept
+    assert_eq!(unfolded(size(600.0, 853.0)), Some(size(600.0, 853.0)));
+    assert_eq!(unfolded(size(853.0, 600.0)), Some(size(853.0, 600.0)), "zoomed, turned");
+    // a window of another shape is no screen: the caller keeps the size recorded before. Spotlight ("Siri AI")
+    // floats at 550.67x351.67 over the inner display held sideways, its keyboard's keys below y = 352
+    assert_eq!(unfolded(size(550.666_666_666_666_6, 351.666_666_666_666_7)), None, "Spotlight's window");
+    assert_eq!(unfolded(size(600.0, 900.0)), None, "a window not filling the screen");
+    // just inside and just outside the shape margin (2%) of the inner display's 951/669
+    assert_eq!(unfolded(size(669.0, 951.0 * 1.019)), Some(size(669.0, 951.0 * 1.019)));
+    assert_eq!(unfolded(size(669.0, 951.0 * 1.021)), None);
+    // folded, a floating window over the cover display
+    assert_eq!(read_screen_size(Some(size(551.0, 352.0)), Some(cover), &both), None, "folded, floating");
+    // folded: the inner frame left by an app would be replaced by the cover's
+    assert_eq!(read_screen_size(Some(inner), Some(cover), &both), Some(cover));
+    // one display (no display chosen, no sizes): the frame, as before
+    assert_eq!(read_screen_size(Some(size(430.0, 932.0)), None, &[]), Some(size(430.0, 932.0)));
+    assert_eq!(read_screen_size(Some(size(932.0, 430.0)), None, &[]), Some(size(932.0, 430.0)));
+    // no usable frame: the caller falls back to the size recorded for the phone
+    assert_eq!(read_screen_size(None, Some(inner), &both), None);
+    assert_eq!(read_screen_size(Some(size(0.0, 0.0)), Some(inner), &both), None);
+}
+
+/// After a fold or unfold the display in use is recorded at once, so the first screenshot and touch use its size; a
+/// recorded size that is no display's (a frame the read kept) is left alone, or the two would overwrite each other
+#[test]
+fn a_fold_records_the_new_display_size_once() {
+    let size = |w, h| ScreenSize { width: w, height: h };
+    let (cover, inner) = (size(466.0, 678.0), size(669.0, 951.0));
+    let both = [cover, inner];
+    assert_eq!(display_size_to_record(Some(cover), inner, &both), Some(inner), "unfolded");
+    assert_eq!(display_size_to_record(Some(size(951.0, 669.0)), cover, &both), Some(cover), "folded, recorded turned");
+    assert_eq!(display_size_to_record(Some(inner), inner, &both), None, "already recorded");
+    assert_eq!(display_size_to_record(None, inner, &both), Some(inner), "nothing recorded yet");
+    assert_eq!(display_size_to_record(Some(size(600.0, 900.0)), inner, &both), None, "a size the read kept");
+}

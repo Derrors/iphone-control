@@ -154,10 +154,12 @@ impl Daemon {
         let Ok(lease) = self.cfg.maintenance_shared() else { return };
         let device_hold = g.conn.lease().map(crate::lease::Lease::hold);
         let wake = self.wake.clone();
+        let display_wish = self.display_wish();
         g.session.preparing = Some(tokio::task::spawn_local(then_wake(wake, async move {
             let _lease = lease;
             let _device_hold = device_hold;
             let mut t = device.open_tunnel().await.map_err(|e| (e, false))?;
+            t.set_display_wish(display_wish);
             let r = ensure_ddi(&device, &mut t, &ddi_plan).await;
             let stopped = match (&r, known.as_ref()) {
                 (Ok(_), Some(rec)) => {

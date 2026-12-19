@@ -40,6 +40,7 @@ impl Daemon {
         }
         if matches!(self.route(g), Route::Native) {
             let pre_rot = self.prepare_native_gesture(g).await?;
+            self.refresh_active_display(g).await;
             let Some(id) = view else { return Ok(pre_rot) };
             let (rotation, _) = match pre_rot {
                 Some(r) => self.record_native_display(g, Some(r), true).await,

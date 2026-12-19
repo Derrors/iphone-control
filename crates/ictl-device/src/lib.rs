@@ -15,6 +15,7 @@ pub mod apps;
 pub mod ax;
 pub mod ddi;
 pub mod discovery;
+pub mod display;
 mod endpoint;
 pub mod hid;
 mod kept;
@@ -367,6 +368,7 @@ pub struct Device {
     pub udid: String,
     provider: Arc<Transport>,
     link: Link,
+    display_wish: display::DisplayWish,
 }
 
 impl Device {
@@ -434,7 +436,14 @@ impl Device {
             udid: dev.udid.clone(),
             provider: Arc::new(Transport { mux: provider, pairing, kept: Default::default() }),
             link: dev.link,
+            display_wish: display::DisplayWish::Auto,
         }
+    }
+
+    /// Sets which display tunnels opened from this handle target (`IPHONE_CONTROL_DISPLAY`).
+    pub fn with_display_wish(mut self, wish: display::DisplayWish) -> Self {
+        self.display_wish = wish;
+        self
     }
 
     /// Lockdown's heartbeat to the phone, on a connection of its own ([`discovery`])
@@ -680,6 +689,9 @@ impl Device {
                 screenshots: None,
                 app_service: None,
                 pasteboard: pasteboard::PasteboardPool::default(),
+                display_info: None,
+                display: display::DisplayState::default(),
+                display_wish: self.display_wish.clone(),
             })
         })
         .await
@@ -968,6 +980,12 @@ pub struct Tunnel {
     app_service: Option<kept::Held<AppServiceClient<Box<dyn idevice::ReadWrite>>>>,
     /// 剪贴板服务的读写复用连接（[`Tunnel::paste_text`]、[`Tunnel::restore_pasteboard`]）
     pasteboard: pasteboard::PasteboardPool,
+    /// The `getdisplayinfo` connection, kept for reuse ([`Tunnel::target_display`]); `take()`n before each call
+    display_info: Option<kept::Held<idevice::core_device::CoreDeviceServiceClient<Box<dyn idevice::ReadWrite>>>>,
+    /// Which display screenshots and HID go to ([`display`])
+    display: display::DisplayState,
+    /// Configured `IPHONE_CONTROL_DISPLAY` selection for this tunnel
+    display_wish: display::DisplayWish,
 }
 
 /// TCP to the phone's side of one authenticated tunnel: how WDA is reached over Wi-Fi, listening on that address only
@@ -1021,8 +1039,23 @@ impl Tunnel {
             screenshots: None,
             app_service: None,
             pasteboard: pasteboard::PasteboardPool::default(),
+            display_info: None,
+            display: display::DisplayState::default(),
+            display_wish: display::DisplayWish::Auto,
         };
         (tunnel, theirs)
+    }
+
+    /// Sets which display this tunnel targets (`IPHONE_CONTROL_DISPLAY`).
+    pub fn set_display_wish(&mut self, wish: display::DisplayWish) {
+        self.display_wish = wish;
+    }
+
+    /// Test-only helper to seed the tunnel's cached display listing without a live CoreDevice peer.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn seed_displays_for_test(&mut self, list: &[display::DeviceDisplay]) {
+        self.display.listed(std::time::Instant::now(), list, &self.display_wish);
     }
 
     /// RSD 里是否提供某个服务（例如 iOS 27 的 `com.apple.coredevice.hid.universalhidservice`）
@@ -1084,9 +1117,12 @@ impl Tunnel {
     /// Cancellation safety: the kept connection is `take()`n out *before* awaiting and only restored after a complete
     /// `Ok` round-trip, so an outer timeout never leaves a half-read RemoteXPC stream in the pool.
     pub async fn screenshot_png(&mut self) -> Result<Vec<u8>> {
+        // the display in use on a phone with more than one (a foldable); None: the primary one, as before
+        let target = self.target_display().await.map(|d| d.unique_id);
+        let target = target.as_deref();
         limit(ictl_l10n::text!("截图", "screenshot"), Duration::from_secs(30), async {
             if let Some(mut h) = self.screenshots.take().filter(kept::Held::fresh) {
-                match h.client.take_screenshot(None, ImageFormat::Png).await {
+                match h.client.take_screenshot(target, ImageFormat::Png).await {
                     Ok(png) => {
                         self.screenshots = Some(kept::Held::new(h.client));
                         return Ok(png);
@@ -1097,7 +1133,7 @@ impl Tunnel {
                 }
             }
             let mut c = ScreenCaptureServiceClient::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
-            let png = c.take_screenshot(None, ImageFormat::Png).await?;
+            let png = c.take_screenshot(target, ImageFormat::Png).await?;
             self.screenshots = Some(kept::Held::new(c));
             Ok(png)
         })
@@ -1108,8 +1144,10 @@ impl Tunnel {
     /// universalhidservice 和 indigo。已经开着就照旧用，不管它的码率上限
     pub async fn hid(&mut self, screen: ScreenSize, max_bitrate: u32) -> Result<&mut HidSession> {
         if self.hid.is_none() {
+            // the HID gate's screen stream must be for the display in use, or touches go nowhere (a foldable)
+            let display = self.target_display().await;
             // 各步自带时限（见 HidSession::open）：不能在这里整体取消，否则起来一半的媒体流没人停
-            let h = HidSession::open(&mut self.adapter, &mut self.handshake, screen, max_bitrate).await?;
+            let h = HidSession::open(&mut self.adapter, &mut self.handshake, screen, max_bitrate, display).await?;
             self.hid = Some(h);
         }
         let h = self.hid.as_mut().expect("刚建好");
@@ -1119,6 +1157,115 @@ impl Tunnel {
 
     pub fn hid_open(&self) -> bool {
         self.hid.is_some()
+    }
+
+    /// The display screenshots and HID go to on a phone with more than one ([`display`]): the active one, or the one
+    /// `IPHONE_CONTROL_DISPLAY` names. Asked at most every 1.5 s (`DISPLAY_TTL`); `None` on a phone with one display (old behaviour)
+    pub async fn target_display(&mut self) -> Option<display::DeviceDisplay> {
+        let wish = self.display_wish.clone();
+        if let display::Next::Known(d) = self.display.next(std::time::Instant::now(), &wish) {
+            return d;
+        }
+        if self.display_info_port().is_none() {
+            if self.display.no_service(std::time::Instant::now()) {
+                tracing::info!("The phone offers no {}: using its primary display", display::DISPLAY_INFO_FEATURE);
+            }
+            return None;
+        }
+        match self.list_displays().await {
+            Ok(list) => match self.display.listed(std::time::Instant::now(), &list, &wish) {
+                Some((summary, true)) => tracing::warn!("Displays: {summary}"),
+                Some((summary, false)) => tracing::info!("Displays: {summary}"),
+                None => {}
+            },
+            Err(e) => {
+                if self.display.failed(std::time::Instant::now(), &wish) {
+                    tracing::warn!(
+                        "Listing the phone's displays failed (keeping the last choice, asking less often): {e}"
+                    );
+                }
+            }
+        }
+        self.display.chosen().cloned()
+    }
+
+    /// The size of each of the phone's own displays (portrait points), from the last listing; empty before one
+    pub fn display_sizes(&self) -> &[ScreenSize] {
+        self.display.sizes()
+    }
+
+    /// The display [`Self::target_display`] chose last, without asking the phone
+    pub fn current_display(&self) -> Option<&display::DeviceDisplay> {
+        self.display.chosen()
+    }
+
+    /// The port of the RSD service that offers [`display::DISPLAY_INFO_FEATURE`]
+    fn display_info_port(&self) -> Option<u16> {
+        self.handshake
+            .services
+            .values()
+            .find(|s| s.features.as_ref().is_some_and(|f| f.iter().any(|x| x == display::DISPLAY_INFO_FEATURE)))
+            .map(|s| s.port)
+    }
+
+    /// The phone's displays (CoreDevice `getdisplayinfo`), on the connection kept from the last time
+    pub async fn list_displays(&mut self) -> Result<Vec<display::DeviceDisplay>> {
+        let started = std::time::Instant::now();
+        let mut kept_connection = false;
+        let raw = limit(ictl_l10n::text!("查询显示屏", "list the displays"), Duration::from_secs(5), async {
+            if let Some(mut h) = self.display_info.take().filter(kept::Held::fresh) {
+                match h
+                    .client
+                    .invoke_with_plist_action(
+                        display::DISPLAY_INFO_FEATURE,
+                        plist::Dictionary::new(),
+                        display::DISPLAY_INFO_ACTION,
+                    )
+                    .await
+                {
+                    Ok(v) => {
+                        self.display_info = Some(kept::Held::new(h.client));
+                        kept_connection = true;
+                        return Ok(v);
+                    }
+                    Err(e) => tracing::debug!("display info on the kept connection failed, connecting again: {e}"),
+                }
+            }
+            let port = self
+                .display_info_port()
+                .ok_or_else(|| DeviceError::Idevice("the phone offers no display info service".into()))?;
+            let stream: Box<dyn idevice::ReadWrite> = Box::new(self.adapter.connect(port).await?);
+            let mut c = idevice::core_device::CoreDeviceServiceClient::new(stream).await?;
+            let v = c
+                .invoke_with_plist_action(
+                    display::DISPLAY_INFO_FEATURE,
+                    plist::Dictionary::new(),
+                    display::DISPLAY_INFO_ACTION,
+                )
+                .await?;
+            self.display_info = Some(kept::Held::new(c));
+            Ok(v)
+        })
+        .await?;
+        tracing::debug!(
+            "display info in {} ms ({} connection)",
+            started.elapsed().as_millis(),
+            if kept_connection { "kept" } else { "new" }
+        );
+        let list = display::parse_displays(&raw);
+        if list.is_empty() {
+            let text = format!("{raw:?}");
+            let text = truncate_utf8(&text, 2000);
+            // an iPad (iPadOS 27.2.1) lists its one display without IDs: nothing to choose, so no warning there
+            if display::listed_entries(&raw) > 1 {
+                tracing::warn!("The phone's display info lists several displays but names none: {text}");
+            } else {
+                tracing::debug!("The phone's display info names no display (one display): {text}");
+            }
+        } else {
+            tracing::debug!("display info: {raw:?}");
+        }
+        Ok(list)
     }
 
     /// Where the open HID session has a finger down (HID coordinates), if it has
@@ -1224,6 +1371,9 @@ impl Tunnel {
         }
         if self.app_service.as_ref().is_some_and(|h| !h.fresh_at(now)) {
             self.app_service = None;
+        }
+        if self.display_info.as_ref().is_some_and(|h| !h.fresh_at(now)) {
+            self.display_info = None;
         }
     }
 
@@ -1550,6 +1700,15 @@ fn browse_apps_options(include_system: bool) -> plist::Value {
     plist::Value::Dictionary(opts)
 }
 
+/// Prefix of `s` at most `max_bytes` long, stopping on a UTF-8 character boundary.
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Extracts [`DeviceInfo`] from a single root lockdown dictionary (`get_value(None, None)`).
 fn device_info_from_dict(udid: &str, dict: &plist::Dictionary) -> DeviceInfo {
     let get = |k: &str| dict.get(k).and_then(plist::Value::as_string).map(str::to_owned).unwrap_or_default();
@@ -1848,6 +2007,20 @@ mod tests {
         let completed = close_adapter_bounded(std::future::pending::<()>(), Duration::from_millis(40)).await;
         assert!(!completed, "stalled adapter close must time out instead of blocking forever");
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn truncate_utf8_stops_on_char_boundary() {
+        assert_eq!(truncate_utf8("abc", 10), "abc");
+        assert_eq!(truncate_utf8("abc", 2), "ab");
+        // "中" is 3 UTF-8 bytes, "😀" is 4 UTF-8 bytes
+        assert_eq!(truncate_utf8("a中文", 0), "");
+        assert_eq!(truncate_utf8("a中文", 1), "a");
+        assert_eq!(truncate_utf8("a中文", 2), "a");
+        assert_eq!(truncate_utf8("a中文", 3), "a");
+        assert_eq!(truncate_utf8("a中文", 4), "a中");
+        assert_eq!(truncate_utf8("😀x", 3), "");
+        assert_eq!(truncate_utf8("😀x", 4), "😀");
     }
 
     #[test]

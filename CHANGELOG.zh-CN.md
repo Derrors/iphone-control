@@ -6,12 +6,16 @@
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-19
+
+支持折叠屏 iPhone 与 iPhone 横拿锁屏自动解锁，新增 iOS 27+ 可选快速点击与按键输入、AI 任务确认超时提醒与脱敏输入，并修复 iOS 26 开发者镜像挂载兼容性。
+
 ### 新功能
 
 - AI 任务等你确认、一段时间没人答复时，会经 Bark / Telegram 推送一条通知，说明是哪个任务、要做什么，不含详情；你暂停或接管了任务时不推（#400）。
 - `iphone_type_text` 新增 `secret: true`，用于密码和验证码：手机照常输入原文，任务记录和控制台（包括只读令牌）里只显示 `••••••`（#400）。
-- iOS 27+：`IPHONE_CONTROL_TAP_KNOWN=1`（默认关闭）时，`iphone_tap_element` 要点的目标在上次读到的界面里、单独问它和点击处最上层的元素都对得上，就不再重读屏幕直接点：每次约 0.1 秒，原来约 0.35 秒。这样点的结果里会注明。
-- iOS 27+：设了 `IPHONE_CONTROL_TAP_KNOWN=1` 时，点 UIKit 自带的列表行和按钮（设置里的行、返回按钮）也不再重读屏幕：手机在那里答的是读取里没有的元素，单独问它，是目标的一部分才算。
+- iOS 27+：`IPHONE_CONTROL_TAP_KNOWN=1`（默认关闭）时，`iphone_tap_element` 要点的目标在上次读到的界面里、单独问它和点击处最上层的元素都对得上，就不再重读屏幕直接点：每次约 0.1 秒，原来约 0.35 秒。这样点的结果里会注明（#397）。
+- iOS 27+：设了 `IPHONE_CONTROL_TAP_KNOWN=1` 时，点 UIKit 自带的列表行和按钮（设置里的行、返回按钮）也不再重读屏幕：手机在那里答的是读取里没有的元素，单独问它，是目标的一部分才算（#402）。
 - iOS 27+：`IPHONE_CONTROL_TYPE_KEYS=us` 或 `de`（默认不设：全部粘贴）时，每个字符在当前启用键盘的硬件布局里都有按键的文字（不含直引号，避免被智能标点改写）改走按键输入并读回核对：约 0.2～0.5 秒，粘贴约 3～5 秒。拼音等组字输入法自动退回粘贴；读回对不上或仍是组字态时逐个撤回按键（不删原有文字）再改为粘贴（#395）。
 
 ### 修复
@@ -696,7 +700,8 @@ Linux 上也能经 Wi-Fi 控制；iOS 17–26 的 iPhone 和 iPad 也能经 Wi-F
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/Derrors/iphone-control/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/Derrors/iphone-control/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Derrors/iphone-control/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Derrors/iphone-control/compare/v0.4.0...v0.4.1

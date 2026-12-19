@@ -172,7 +172,7 @@ body.resizing .stage, body.resizing iframe { pointer-events: none; }
 .pane-body { overflow-y: auto; overscroll-behavior: contain; min-height: 0; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
 
 .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.brand-mark { flex: none; width: 26px; height: 26px; padding: 3px; border-radius: 7px; background: var(--accent-soft); color: var(--accent-text); }
+.brand-mark { flex: none; width: 26px; height: 26px; }
 .brand-text { display: grid; line-height: 1.25; }
 .brand-name { display: block; font-family: var(--font-ui); font-size: var(--fs-sm); font-weight: 600; letter-spacing: -.01em; }
 .brand-sub { display: block; font-size: var(--fs-2xs); color: var(--muted); }

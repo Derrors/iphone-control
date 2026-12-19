@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title data-t="page_title">{{page_title}}</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='9' y='3' width='14' height='26' rx='3.5' fill='none' stroke='%23365b7c' stroke-width='2'/%3E%3Ccircle cx='16' cy='14' r='3' fill='%23365b7c'/%3E%3C/svg%3E">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%22512%22%20height%3D%22512%22%20viewBox%3D%220%200%20128%20128%22%20role%3D%22img%22%20aria-label%3D%22iphone-control%22%3E%3Ctitle%3Eiphone-control%3C%2Ftitle%3E%3Crect%20x%3D%220%22%20y%3D%220%22%20width%3D%22128%22%20height%3D%22128%22%20rx%3D%2227%22%20fill%3D%22%23FB502A%22%2F%3E%3Cpath%20d%3D%22M32.5%2055L29%2053C34%2044%2031%2036%2027%2031L21%2042L11%2034C3%2055%2019%2065%2032.5%2065Z%22%20fill%3D%22%2312171E%22%2F%3E%3Cpath%20d%3D%22M32.5%2070C19%2070%2010%2078%2010%2092Q20%2082%2032.5%2081ZM32.5%2086Q18%2088%2020%20105Q25%2099%2032.5%2097Z%22%20fill%3D%22%2312171E%22%2F%3E%3Cg%20transform%3D%22translate(128%200)%20scale(-1%201)%22%3E%3Cpath%20d%3D%22M32.5%2055L29%2053C34%2044%2031%2036%2027%2031L21%2042L11%2034C3%2055%2019%2065%2032.5%2065Z%22%20fill%3D%22%2312171E%22%2F%3E%3Cpath%20d%3D%22M32.5%2070C19%2070%2010%2078%2010%2092Q20%2082%2032.5%2081ZM32.5%2086Q18%2088%2020%20105Q25%2099%2032.5%2097Z%22%20fill%3D%22%2312171E%22%2F%3E%3C%2Fg%3E%3Crect%20x%3D%2237%22%20y%3D%2219%22%20width%3D%2254%22%20height%3D%2288%22%20rx%3D%2213%22%20fill%3D%22%2312171E%22%2F%3E%3Crect%20x%3D%2255%22%20y%3D%2225%22%20width%3D%2218%22%20height%3D%225%22%20rx%3D%222.5%22%20fill%3D%22%23FB502A%22%2F%3E%3Crect%20x%3D%2253%22%20y%3D%2297%22%20width%3D%2222%22%20height%3D%224%22%20rx%3D%222%22%20fill%3D%22%23FFFAE4%22%2F%3E%3Ccircle%20cx%3D%2252.8%22%20cy%3D%2255%22%20r%3D%228.6%22%20fill%3D%22%23FFFAE4%22%2F%3E%3Ccircle%20cx%3D%2255.3%22%20cy%3D%2255.25%22%20r%3D%224.4%22%20fill%3D%22%2312171E%22%2F%3E%3Cpath%20d%3D%22M68.5%2056L76%2051L82%2056%22%20fill%3D%22none%22%20stroke%3D%22%23FFFAE4%22%20stroke-width%3D%224.35%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%3C%2Fsvg%3E">
 <script>
 // Light or dark as chosen on the control page (its appearance setting), else as the system: before the first paint
 (() => {
@@ -77,7 +77,7 @@ body {
 }
 
 .brand { display: flex; align-items: center; gap: 12px; margin-bottom: 28px; }
-.brand-mark { flex: none; width: 44px; height: 44px; padding: 6px; border-radius: 12px; background: var(--accent-soft); color: var(--accent-text); box-shadow: inset 0 0 0 1px var(--accent-line); }
+.brand-mark { flex: none; width: 44px; height: 44px; }
 .brand-name { display: block; font-size: 1rem; font-weight: 650; letter-spacing: -.01em; }
 .brand-sub { display: block; font-size: .75rem; color: var(--muted); }
 
@@ -161,7 +161,7 @@ input:focus-visible { outline: none; }
 <body>
 <main class="card">
   <div class="brand">
-    <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><rect x="9" y="3" width="14" height="26" rx="3.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M13.5 25h5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="16" cy="14" r="3" fill="var(--accent)"/></svg>
+    <svg class="brand-mark" viewBox="0 0 128 128" aria-hidden="true"><rect x="0" y="0" width="128" height="128" rx="27" fill="#FB502A"/><path d="M32.5 55L29 53C34 44 31 36 27 31L21 42L11 34C3 55 19 65 32.5 65Z" fill="#12171E"/><path d="M32.5 70C19 70 10 78 10 92Q20 82 32.5 81ZM32.5 86Q18 88 20 105Q25 99 32.5 97Z" fill="#12171E"/><g transform="translate(128 0) scale(-1 1)"><path d="M32.5 55L29 53C34 44 31 36 27 31L21 42L11 34C3 55 19 65 32.5 65Z" fill="#12171E"/><path d="M32.5 70C19 70 10 78 10 92Q20 82 32.5 81ZM32.5 86Q18 88 20 105Q25 99 32.5 97Z" fill="#12171E"/></g><rect x="37" y="19" width="54" height="88" rx="13" fill="#12171E"/><rect x="55" y="25" width="18" height="5" rx="2.5" fill="#FB502A"/><rect x="53" y="97" width="22" height="4" rx="2" fill="#FFFAE4"/><circle cx="52.8" cy="55" r="8.6" fill="#FFFAE4"/><circle cx="55.3" cy="55.25" r="4.4" fill="#12171E"/><path d="M68.5 56L76 51L82 56" fill="none" stroke="#FFFAE4" stroke-width="4.35" stroke-linecap="round" stroke-linejoin="round"/></svg>
     <div><span class="brand-name">iphone-control</span><span class="brand-sub" data-t="sub">{{sub}}</span></div>
   </div>
 

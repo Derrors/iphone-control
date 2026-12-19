@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-20
+
+全新机械蟹品牌形象。
+
+### 变更
+
+- 浏览器控制台与登录页改用机械蟹标识，标签页图标（favicon）同步更新（#410）。
+
 ## [0.5.2] - 2026-12-19
 
 支持折叠屏 iPhone 与 iPhone 横拿锁屏自动解锁，新增 iOS 27+ 可选快速点击与按键输入、AI 任务确认超时提醒与脱敏输入，并修复 iOS 26 开发者镜像挂载兼容性。
@@ -700,7 +708,8 @@ Linux 上也能经 Wi-Fi 控制；iOS 17–26 的 iPhone 和 iPad 也能经 Wi-F
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/Derrors/iphone-control/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/Derrors/iphone-control/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/Derrors/iphone-control/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Derrors/iphone-control/compare/v0.4.1...v0.5.0

@@ -1,0 +1,15 @@
+{
+  "name": "iphone-control",
+  "short_name": "iphone-control",
+  "description": "给你的 AI agent 一部真 iPhone —— 经 USB / Wi-Fi 控制真机的 Rust MCP 工具。",
+  "lang": "zh-CN",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#F7EFE2",
+  "theme_color": "#F04A1E",
+  "icons": [
+    { "src": "assets/crab.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "assets/crab-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

@@ -1,9 +1,9 @@
 //! A replacement is recoverable using only the journal, the installed file and the pre-swap
 //! executable. Commit metadata after two healthy snapshots; an unconfirmed swap restores the
 //! original file. Each rename is synced before the next step.
+use ictl_fs::unixfs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -51,7 +51,7 @@ fn state_dir(exe: &Path) -> Result<PathBuf> {
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    let file = match File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
+    let file = match ictl_fs::unixfs::open_no_follow(File::options().read(true), ictl_fs::unixfs::O_NONBLOCK, path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
@@ -78,21 +78,18 @@ struct Store {
 impl Store {
     fn open(binary: &Path, receipt: PathBuf) -> Result<Self> {
         let parent = binary.parent().context(ictl_l10n::tr!("安装路径不对", "invalid installation path"))?;
-        let uid = unsafe { libc::geteuid() };
+        let uid = ictl_fs::unixfs::geteuid();
         let meta = parent.metadata()?;
         ensure!(
             uid != 0 && binary.canonicalize()? == binary && meta.uid() == uid && meta.mode() & 0o022 == 0,
             "{}",
             ictl_l10n::tr!("安装目录不安全（所有者或权限不对）", "unsafe installation directory")
         );
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(parent.join(".iphone-control-update.lock"))?;
+        let lock = ictl_fs::unixfs::open_no_follow(
+            File::options().read(true).write(true).create(true).truncate(false).mode(0o600),
+            ictl_fs::unixfs::O_NONBLOCK,
+            &parent.join(".iphone-control-update.lock"),
+        )?;
         let meta = lock.metadata()?;
         ensure!(
             meta.is_file() && meta.uid() == uid && meta.mode() & 0o077 == 0,
@@ -104,7 +101,7 @@ impl Store {
             .context(ictl_l10n::tr!("另一个安装正在进行", "another installation transaction is running"))?;
         let dir = state_dir(binary)?;
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
-            Ok(()) => File::open(parent)?.sync_all()?,
+            Ok(()) => ictl_fs::sync_dir(parent)?,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
         }
@@ -227,7 +224,7 @@ fn check_clients(daemon: Option<u32>, allowed: &[u32]) -> Result<()> {
         "{}",
         ictl_l10n::tr!("列不出正在运行的客户端", "cannot enumerate running clients")
     );
-    busy_client(std::str::from_utf8(&output.stdout)?, unsafe { libc::geteuid() }, daemon, allowed, process_args)
+    busy_client(std::str::from_utf8(&output.stdout)?, ictl_fs::unixfs::geteuid(), daemon, allowed, process_args)
 }
 
 /// The `ps -A -o uid=,pid=,comm=` lines of `uid` that are an iphone-control process this update can't go past
@@ -308,11 +305,14 @@ impl Host<'_> {
     }
 
     async fn socket_owner(&self) -> Result<Option<u32>> {
-        match tokio::net::UnixStream::connect(self.socket).await {
+        match ictl_protocol::ipc::Stream::connect(self.socket).await {
+            #[cfg(windows)]
+            Ok(_) => anyhow::bail!("self-update isn't supported on Windows: replace the binary by hand"),
+            #[cfg(unix)]
             Ok(s) => {
                 let cred = s.peer_cred()?;
                 ensure!(
-                    cred.uid() == unsafe { libc::geteuid() },
+                    cred.uid() == ictl_fs::unixfs::geteuid(),
                     "{}",
                     ictl_l10n::tr!("控制接口的所有者不对", "unexpected daemon socket owner")
                 );
@@ -383,7 +383,11 @@ impl Services for Host<'_> {
         service::stop(&self.service)?;
         let end = tokio::time::Instant::now() + Duration::from_secs(45);
         loop {
+            #[cfg(unix)]
             let gone = pid.is_none_or(|p| unsafe { libc::kill(p as i32, 0) } < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH));
+            // not reached on Windows: socket_owner refuses first
+            #[cfg(windows)]
+            let gone = pid.is_none();
             if gone
                 && service::managed_pid(&self.service, false).is_ok_and(|p| p.is_none())
                 && self.socket_owner().await?.is_none()
@@ -833,5 +837,6 @@ pub async fn recover(socket: &Path, scheduled: bool) -> Result<()> {
     super::fleet::recover(&read_receipt()?.version).await
 }
 
-#[cfg(test)]
+// the updater swaps files under a running program and asks systemd or launchd to restart it: not on Windows yet
+#[cfg(all(test, unix))]
 mod tests;

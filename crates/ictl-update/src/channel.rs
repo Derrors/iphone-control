@@ -515,6 +515,7 @@ async fn debian(repo: &str, target: &str, latest: &str, exe: &Path) -> Result<bo
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn brew_upgrades_the_exact_active_formula_only_after_the_tap_is_ready() {
         use std::os::unix::fs::{PermissionsExt, symlink};

@@ -36,5 +36,6 @@ uuid.workspace = true
 cli = ["dep:clap"]
 
 [dev-dependencies]
+ictl-fs = { workspace = true, features = ["test-hooks"] }
 rustls.workspace = true
 

@@ -71,14 +71,14 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         && !dir.exists()
     {
         // made here: this user's alone (a directory that was there, such as /tmp, is left as it is)
-        use std::os::unix::fs::DirBuilderExt;
+        use ictl_fs::unixfs::DirBuilderExt;
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     }
     // one daemon per socket, for as long as it runs: two started at once both found no one answering and bound in
     // turn, the second taking the socket from the first
     let _instance = single_instance(&socket, INSTANCE_WAIT).await?;
     // 已有守护进程在用这个 socket 就退出：两个守护进程会争 usbmuxd、WDA 和 HID
-    if tokio::net::UnixStream::connect(&socket).await.is_ok() {
+    if ictl_protocol::ipc::Stream::connect(&socket).await.is_ok() {
         bail!(
             "{}",
             ictl_l10n::trf!("已经有守护进程在运行（{}）", "A daemon is already running ({})", socket.display())
@@ -86,12 +86,16 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     }
     let _ = std::fs::remove_file(&socket);
     // created 0600 from the start (the umask for the bind alone): set afterwards, others could connect in between
+    #[cfg(unix)]
     let old = unsafe { libc::umask(0o077) };
-    let bound = tokio::net::UnixListener::bind(&socket);
-    unsafe { libc::umask(old) };
+    let bound = ictl_protocol::ipc::Listener::bind(&socket);
+    #[cfg(unix)]
+    unsafe {
+        libc::umask(old)
+    };
     let listener = bound?;
     {
-        use std::os::unix::fs::PermissionsExt;
+        use ictl_fs::unixfs::PermissionsExt;
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
     }
     // up again: clients that waited for the restart connect now ([`protocol::connect`])
@@ -134,17 +138,13 @@ async fn instance_lock(
 /// The lock beside `socket` (`ctl.lock`) a daemon holds for as long as it runs, if none does now: whoever holds it
 /// knows no daemon serves that socket (`instance remove` deletes an instance only while holding it). Never waits
 pub fn try_lifecycle_lock(socket: &std::path::Path) -> std::io::Result<Option<ictl_fs::FileLock>> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(socket.with_extension("lock"))
-    {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    let file = match ictl_fs::unixfs::open_no_follow(&mut options, 0, &socket.with_extension("lock")) {
         Ok(f) => f,
         // never started: nothing runs there; the lock made now keeps one from starting meanwhile
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            use std::os::unix::fs::DirBuilderExt;
+            use ictl_fs::unixfs::DirBuilderExt;
             if let Some(dir) = socket.parent() {
                 std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
             }
@@ -173,7 +173,7 @@ async fn single_instance(socket: &std::path::Path, wait: std::time::Duration) ->
         }
         let running =
             || ictl_l10n::trf!("已经有守护进程在运行（{}）", "A daemon is already running ({})", socket.display());
-        if tokio::net::UnixStream::connect(socket).await.is_ok() || Instant::now() >= deadline {
+        if ictl_protocol::ipc::Stream::connect(socket).await.is_ok() || Instant::now() >= deadline {
             bail!("{}", running());
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -200,8 +200,11 @@ fn retry_round_delay(misses: u32) -> std::time::Duration {
     RETRY_ROUND.saturating_mul(1u32 << shift).min(RETRY_ROUND_MAX)
 }
 
-async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Result<()> {
+async fn serve(cfg: Config, listener: ictl_protocol::ipc::Listener) -> anyhow::Result<()> {
+    #[cfg(unix)]
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(windows)]
+    let mut term = tokio::signal::windows::ctrl_c()?;
     let state_path = cfg.state_file();
     let daemon = Daemon::try_new(cfg).map_err(|e| {
         anyhow::anyhow!(
@@ -377,19 +380,22 @@ async fn tell_unanswered(
     }
 }
 
-async fn serve_conn(daemon: Arc<Daemon>, stream: tokio::net::UnixStream, shutdown: CancellationToken) {
+async fn serve_conn(daemon: Arc<Daemon>, stream: ictl_protocol::ipc::Stream, shutdown: CancellationToken) {
     serve_conn_with_timeouts(daemon, stream, shutdown, CONN_IDLE_TIMEOUT, CONN_WRITE_TIMEOUT).await;
 }
 
 async fn serve_conn_with_timeouts(
     daemon: Arc<Daemon>,
-    stream: tokio::net::UnixStream,
+    stream: ictl_protocol::ipc::Stream,
     shutdown: CancellationToken,
     idle_timeout: std::time::Duration,
     write_timeout: std::time::Duration,
 ) {
     // the process on the other end: a task's agent may not control its task (`ictl_tasks::Tasks::handle`)
+    #[cfg(unix)]
     let peer = stream.peer_cred().ok().and_then(|c| c.pid()).and_then(|p| u32::try_from(p).ok());
+    #[cfg(windows)]
+    let peer = stream.peer_pid();
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
     loop {
@@ -550,7 +556,7 @@ enum StreamSend {
 }
 
 async fn send_task_line<T: serde::Serialize>(
-    w: &mut tokio::net::unix::OwnedWriteHalf,
+    w: &mut ictl_protocol::ipc::OwnedWriteHalf,
     v: &T,
     timeout: std::time::Duration,
     shutdown: &CancellationToken,
@@ -574,8 +580,8 @@ async fn send_task_line<T: serde::Serialize>(
 /// one answer line, then the task's events, one JSON line each, until it ends or the client goes away
 async fn task_stream(
     daemon: &Arc<Daemon>,
-    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    w: tokio::net::unix::OwnedWriteHalf,
+    reader: BufReader<ictl_protocol::ipc::OwnedReadHalf>,
+    w: ictl_protocol::ipc::OwnedWriteHalf,
     req: protocol::Request,
     peer: Option<u32>,
     shutdown: CancellationToken,
@@ -585,8 +591,8 @@ async fn task_stream(
 
 async fn task_stream_with_timeout(
     daemon: &Arc<Daemon>,
-    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut w: tokio::net::unix::OwnedWriteHalf,
+    mut reader: BufReader<ictl_protocol::ipc::OwnedReadHalf>,
+    mut w: ictl_protocol::ipc::OwnedWriteHalf,
     req: protocol::Request,
     peer: Option<u32>,
     shutdown: CancellationToken,
@@ -783,7 +789,7 @@ mod tests {
             .run_until(async {
                 let d = core::tests::test_daemon("pin-socket");
                 let socket = d.path().join("ctl.sock");
-                let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+                let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
                 let daemon = d.clone();
                 tokio::task::spawn_local(async move {
                     let shutdown = daemon.bg.token();
@@ -817,7 +823,7 @@ mod tests {
                 let d = core::tests::test_daemon("update-intent");
                 d.fake_controlled("00008150-000B");
                 let socket = d.path().join("ctl.sock");
-                let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+                let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
                 let daemon = d.clone();
                 tokio::task::spawn_local(async move {
                     let shutdown = daemon.bg.token();
@@ -846,7 +852,7 @@ mod tests {
                 let d = core::tests::test_daemon("lease");
                 d.fake_controlled("00008150-000A");
                 let socket = d.path().join("ctl.sock");
-                let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+                let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
                 let daemon = d.clone();
                 tokio::task::spawn_local(async move {
                     let shutdown = daemon.bg.token();
@@ -915,7 +921,7 @@ mod tests {
             .run_until(async {
                 let d = core::tests::test_daemon("lagged");
                 let (t, _) = d.tasks.open("x", "test", Some("phone"), Vec::new(), None).unwrap();
-                let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+                let (ours, theirs) = ictl_protocol::ipc::Stream::pair().unwrap();
                 let (r, w) = ours.into_split();
                 let (daemon, id) = (d.clone(), t.id().to_owned());
                 let follow = tokio::task::spawn_local(async move {
@@ -959,7 +965,7 @@ mod tests {
                 let d = core::tests::test_daemon("lagged-capped");
                 let (t, _) = d.tasks.open("x", "test", Some("phone"), Vec::new(), None).unwrap();
                 t.set_log_limits(20, 16 * 1024 * 1024);
-                let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+                let (ours, theirs) = ictl_protocol::ipc::Stream::pair().unwrap();
                 let (r, w) = ours.into_split();
                 let (daemon, id) = (d.clone(), t.id().to_owned());
                 let follow = tokio::task::spawn_local(async move {
@@ -1021,7 +1027,7 @@ mod tests {
     /// One daemon per socket: a second is refused while the first holds the lock, and gets it once that one is gone
     #[tokio::test]
     async fn only_one_daemon_holds_a_socket() {
-        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let tmp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
         let socket = tmp.path().join("ctl.sock");
         let first = single_instance(&socket, std::time::Duration::ZERO).await.unwrap();
         let e = single_instance(&socket, std::time::Duration::from_millis(300)).await.unwrap_err();
@@ -1263,7 +1269,7 @@ mod tests {
                 let shutdown = d.bg.token();
 
                 // 1. An idle peer that never sends a request is closed once idle_timeout expires.
-                let (server, _idle_peer) = tokio::net::UnixStream::pair().unwrap();
+                let (server, _idle_peer) = ictl_protocol::ipc::Stream::pair().unwrap();
                 tokio::time::timeout(
                     Duration::from_secs(2),
                     serve_conn_with_timeouts(
@@ -1278,7 +1284,7 @@ mod tests {
                 .expect("idle control connection must close after idle_timeout");
 
                 // 2. A peer that sends requests but never reads responses hits write_timeout once the socket buffer fills.
-                let (server, mut stalled_peer) = tokio::net::UnixStream::pair().unwrap();
+                let (server, mut stalled_peer) = ictl_protocol::ipc::Stream::pair().unwrap();
                 let d2 = d.clone();
                 let serve_task = tokio::task::spawn_local(serve_conn_with_timeouts(
                     d2,
@@ -1290,7 +1296,8 @@ mod tests {
                 // Flood small `daemon` requests without reading responses so the server's write side fills the Unix socket
                 // buffer and blocks until write_timeout aborts the connection.
                 let batch = "{\"op\":\"daemon\"}\n".repeat(4096);
-                let _ = stalled_peer.write_all(batch.as_bytes()).await;
+                // a Windows pipe stays open while what was written to it is unread: this write then never ends
+                let _ = tokio::time::timeout(Duration::from_secs(2), stalled_peer.write_all(batch.as_bytes())).await;
                 tokio::time::timeout(Duration::from_secs(3), serve_task)
                     .await
                     .expect("stalled control connection must close after write_timeout")
@@ -1301,6 +1308,7 @@ mod tests {
 
     /// B1-6: when a task stream client stops reading and blocks the Unix socket send buffer, daemon shutdown exits
     /// the stream promptly without falsely marking the lease task abandoned.
+    #[cfg(unix)]
     #[tokio::test]
     async fn task_stream_exits_on_shutdown_without_abandoning_when_write_is_blocked() {
         use std::os::fd::AsRawFd;
@@ -1392,6 +1400,7 @@ mod tests {
 
     /// B1-6: when a task stream peer stops reading without daemon shutdown, the write timeout closes the stream and
     /// abandons the lease task.
+    #[cfg(unix)]
     #[tokio::test]
     async fn task_stream_times_out_and_abandons_when_peer_stops_reading() {
         use std::os::fd::AsRawFd;
@@ -1488,7 +1497,7 @@ mod tests {
             .run_until(async {
                 let d = core::tests::test_daemon("task-open-inner");
                 d.fake_controlled("00008130-00000000000000AA");
-                let listener = tokio::net::UnixListener::bind(&d.cfg.socket).unwrap();
+                let listener = ictl_protocol::ipc::Listener::bind(&d.cfg.socket).unwrap();
                 let socket = d.cfg.socket.clone();
                 let daemon = d.clone();
                 tokio::task::spawn_local(async move {
@@ -1575,7 +1584,7 @@ mod tests {
                 let stream = d.gate.admit(None).unwrap();
                 drop(lock);
 
-                let listener = tokio::net::UnixListener::bind(&d.cfg.socket).unwrap();
+                let listener = ictl_protocol::ipc::Listener::bind(&d.cfg.socket).unwrap();
                 let socket = d.cfg.socket.clone();
                 let d_srv = d.clone();
                 tokio::task::spawn_local(async move {

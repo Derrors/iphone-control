@@ -576,14 +576,13 @@ impl Drop for WorkDir {
 }
 
 fn restrict_dir(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    ictl_fs::restrict_dir(dir)
 }
 
 /// 账号目录下的子目录 0700、文件 0600（里面有会话令牌和开发私钥）
 fn restrict_tree(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use ictl_fs::unixfs::PermissionsExt;
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let ft = entry.file_type()?;
@@ -650,6 +649,7 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn account_tree_is_locked_down() {
         use std::os::unix::fs::PermissionsExt;

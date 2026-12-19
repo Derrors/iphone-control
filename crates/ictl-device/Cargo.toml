@@ -15,6 +15,7 @@ debug-cmds = ["idevice/tunnel_mtu_probe"]
 test-hooks = []
 
 [dependencies]
+ictl-fs.workspace = true
 ictl-ax.workspace = true
 ictl-types.workspace = true
 ictl-ui.workspace = true

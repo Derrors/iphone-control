@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use ictl_protocol::ipc::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use crate::core::Daemon;
 use crate::protocol::Response;
@@ -169,7 +169,8 @@ impl Daemon {
     }
 }
 
-#[cfg(test)]
+// against a fake usbmuxd, which takes its Unix socket
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::lease::{self, Claim};

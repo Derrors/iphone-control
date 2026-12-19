@@ -44,5 +44,11 @@ cli = ["dep:clap"]
 test-hooks = []
 
 [dev-dependencies]
+ictl-fs = { workspace = true, features = ["test-hooks"] }
 ictl-video = { workspace = true, features = ["test-hooks"] }
 tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+socket2 = "=0.6.5"
+if-addrs = "=0.15.0"
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }

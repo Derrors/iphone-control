@@ -1063,6 +1063,7 @@ mod tests {
 
     // ---- Real wire-protocol + paired-TLS tests (mock usbmuxd USB & Wi-Fi NetworkSession) ----
 
+    #[cfg(unix)]
     mod wire_tests {
         use super::*;
         use std::collections::VecDeque;

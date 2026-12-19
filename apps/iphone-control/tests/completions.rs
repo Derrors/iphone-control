@@ -1,5 +1,7 @@
 //! Exercise the real executable before its config/runtime/maintenance initialization.
 
+#![cfg(unix)]
+
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::os::unix::ffi::OsStrExt;

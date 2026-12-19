@@ -6,6 +6,7 @@ pub mod env;
 mod envelope;
 pub mod envfmt;
 pub mod instance;
+pub mod ipc;
 pub mod maintenance;
 mod paths;
 mod request;

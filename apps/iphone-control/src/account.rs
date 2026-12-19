@@ -14,8 +14,11 @@ pub(crate) fn read_line(prompt: &str) -> anyhow::Result<String> {
     // Do not use Stdin's global BufReader here: it can read ahead into the
     // next menu's pasted answer, which the raw terminal reader cannot see.
     use std::io::Read;
-    use std::os::fd::AsFd;
-    let mut input = std::fs::File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    #[cfg(unix)]
+    let own = std::os::fd::AsFd::as_fd(&std::io::stdin()).try_clone_to_owned()?;
+    #[cfg(windows)]
+    let own = std::os::windows::io::AsHandle::as_handle(&std::io::stdin()).try_clone_to_owned()?;
+    let mut input = std::fs::File::from(own);
     let mut bytes = Vec::new();
     let mut byte = [0];
     let mut overflow = false;

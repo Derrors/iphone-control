@@ -1898,6 +1898,7 @@ mod tests {
         assert_eq!(rotation_from_interface(Unknown), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn ios_usb_count_counts_iphones_and_ipads_only() {
         let tmp = tempfile::tempdir().unwrap();

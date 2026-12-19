@@ -467,6 +467,8 @@ fn prints_and_exits(command: Option<&Command>) -> bool {
 /// child's pipe whose other end closed would end the process instead of returning an error it handles
 fn restore_sigpipe() {
     // SAFETY: setting a signal's disposition back to its default, before any other thread exists that writes
+    // no SIGPIPE on Windows: a closed pipe is a write error there
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
@@ -526,6 +528,16 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
                 "An update runs on the default instance and takes every instance through it: run it without --instance (and IPHONE_CONTROL_INSTANCE)"
             )
         ),
+        // no Windows release to install yet; a check says so in its own way (a development build)
+        Command::Update { ref action, .. } if cfg!(windows) && !matches!(action, Some(UpdateAction::Check { .. })) => {
+            anyhow::bail!(
+                "{}",
+                ictl_l10n::tr!(
+                    "Windows 版没有发布包：请拉取源码重新编译来更新",
+                    "There is no packaged Windows release: update by building the source again"
+                )
+            )
+        }
         Command::Update { action: None, yes } => update::upgrade(&cli.socket, update::check(false).await?, yes).await,
         Command::Update { action: Some(action), .. } => update_command(action, &cli.socket).await,
         Command::Daemon => {
@@ -896,6 +908,7 @@ mod tests {
 
     /// `mcp`'s own `--local` or token file, in either form, after any root options; not a prompt that reads the
     /// same, and an argument that isn't UTF-8 doesn't stop it
+    #[cfg(unix)]
     #[test]
     fn local_mcp_is_found_only_for_mcp() {
         use std::ffi::OsString;

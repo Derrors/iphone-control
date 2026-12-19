@@ -202,6 +202,10 @@ impl DisableStore {
     /// fails closed as `false` on I/O error), and [`Self::migrate_locked`] (which propagates I/O errors before
     /// modifying any file).
     fn device_covered(&self, name: &str) -> io::Result<bool> {
+        // Windows says "not found" where Unix says ENOTDIR: something else in the directory's place can't be read either
+        if cfg!(windows) && self.dir.exists() && !self.dir.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
         if self.dir.join(name).try_exists()? {
             return Ok(true);
         }
@@ -466,7 +470,7 @@ mod tests {
     /// Records that can't be read disable
     #[test]
     fn unreadable_records_disable() {
-        use std::os::unix::fs::PermissionsExt;
+        use ictl_fs::unixfs::PermissionsExt;
         let (s, _root) = store();
         s.device(B).disable("x").unwrap();
         std::fs::set_permissions(&s.dir, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -659,7 +663,7 @@ mod tests {
     /// fail-closed semantics: `settled()` remains `false`, all devices stay disabled, and retrying once fixed succeeds.
     #[test]
     fn v0_3_2_migration_failure_keeps_flag_and_keeps_settled_false() {
-        use std::os::unix::fs::PermissionsExt;
+        use ictl_fs::unixfs::PermissionsExt;
 
         // 1. Writing LEGACY fails: old flag must NOT be deleted first.
         let (s, _root) = store();
@@ -709,7 +713,7 @@ mod tests {
     /// including durability order (record synced before shadow removed), idempotency, and read-only `logs/` recovery.
     #[test]
     fn v2_device_shadow_fixture_covers_both_uncovered_and_covered_paths() {
-        use std::os::unix::fs::PermissionsExt;
+        use ictl_fs::unixfs::PermissionsExt;
 
         // 1. Uncovered (no record, no LEGACY): settled() false -> writes A before deleting shadow -> Orphan(Some(A))
         let (s, _root) = store();

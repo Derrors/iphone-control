@@ -127,7 +127,7 @@ pub fn load_into_process(inv: &instance::Invocation) -> anyhow::Result<Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use ictl_fs::unixfs::PermissionsExt;
 
     /// A key set twice takes its last value, as the shell and systemd read the file; a last empty one unsets it
     #[test]

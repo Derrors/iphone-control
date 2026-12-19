@@ -51,7 +51,7 @@ where
 async fn end_background_wda(socket: &Path, data_dir: &Path, was_running: bool) {
     use ictl_daemon::detached::StoppedWda;
     if !should_end_background_wda(was_running, STOP_WAIT_TIMEOUT, STOP_WAIT_POLL, || async {
-        tokio::net::UnixStream::connect(socket).await.is_ok()
+        ictl_daemon::protocol::ipc::Stream::connect(socket).await.is_ok()
     })
     .await
     {

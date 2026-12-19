@@ -1692,6 +1692,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1742,6 +1743,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1775,6 +1777,7 @@ dependencies = [
 name = "ictl-tasks"
 version = "0.5.3"
 dependencies = [
+ "ictl-fs",
  "ictl-l10n",
  "ictl-protocol",
  "libc",
@@ -1785,6 +1788,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1884,6 +1888,7 @@ dependencies = [
  "ictl-protocol",
  "ictl-update",
  "ictl-video",
+ "if-addrs",
  "libc",
  "rcgen",
  "ring",
@@ -1891,11 +1896,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "socket2",
  "tempfile",
  "tokio",
  "tokio-rustls",
  "tokio-util",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

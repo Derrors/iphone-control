@@ -518,7 +518,7 @@ mod tests {
     /// B1-8(1): unreadable `run-state.json` skips write-back instead of silently overwriting the file.
     #[test]
     fn run_state_skips_overwrite_when_file_is_unreadable() {
-        use std::os::unix::fs::PermissionsExt;
+        use ictl_fs::unixfs::PermissionsExt;
         let (_dir, file) = temp_path("unreadable-run-state");
         std::fs::create_dir_all(&file).unwrap();
         // Directory triggers EISDIR even under root; neither startup nor clean shutdown may replace it.
@@ -528,7 +528,7 @@ mod tests {
         assert!(file.is_dir(), "unreadable run-state path must not be overwritten");
         std::fs::remove_dir_all(&file).unwrap();
 
-        if unsafe { libc::geteuid() } != 0 {
+        if cfg!(unix) && ictl_fs::unixfs::geteuid() != 0 {
             let original = br#"{"running":{"pid":999,"started_at":123}}"#;
             std::fs::write(&file, original).unwrap();
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();

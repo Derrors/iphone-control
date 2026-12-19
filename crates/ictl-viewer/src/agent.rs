@@ -123,10 +123,17 @@ impl Backend {
     /// The CLI on `PATH`
     pub fn find(self) -> Option<PathBuf> {
         let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path).map(|d| d.join(self.id())).find(|p| is_executable(p))
+        #[cfg(unix)]
+        return std::env::split_paths(&path).map(|d| d.join(self.id())).find(|p| is_executable(p));
+        // Windows: by extension (npm installs a .cmd shim), not by mode
+        #[cfg(windows)]
+        std::env::split_paths(&path)
+            .flat_map(|d| ["exe", "cmd"].map(|ext| d.join(self.id()).with_extension(ext)))
+            .find(|p| p.is_file())
     }
 }
 
+#[cfg(unix)]
 fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
@@ -179,8 +186,8 @@ impl TokenFile {
     /// In `dir` (the private directory's `tokens`, not the agent's working directory), under a name no other run of
     /// this process has (a counter: clocks with microseconds only gave two runs the same name)
     fn new(dir: &Path, token: &str) -> std::io::Result<Self> {
+        use ictl_fs::unixfs::OpenOptionsExt;
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = dir.join(format!("task-{}-{n}.token", std::process::id()));
@@ -347,9 +354,13 @@ fn agent_command(backend: Backend, program: &Path) -> tokio::process::Command {
 /// (`CLAUDE.md`, `AGENTS.md`, `.claude/`), so in a shared directory such as `/tmp` a name made by someone else first
 /// isn't used: then one made just now, which nobody else can have
 fn private_dir(base: &Path) -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-    let uid = unsafe { libc::getuid() };
-    let make = |dir: &Path| std::fs::DirBuilder::new().mode(0o700).create(dir);
+    use ictl_fs::unixfs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let uid = ictl_fs::unixfs::getuid();
+    let make = |dir: &Path| {
+        std::fs::DirBuilder::new().mode(0o700).create(dir)?;
+        // the mode alone isn't kept on Windows
+        if cfg!(windows) { ictl_fs::restrict_dir(dir) } else { Ok(()) }
+    };
     let dir = base.join(format!("iphone-control-agent-{uid}"));
     match make(&dir) {
         Ok(()) => return Ok(dir),
@@ -357,7 +368,8 @@ fn private_dir(base: &Path) -> std::io::Result<PathBuf> {
         Err(e) => return Err(e),
     }
     let m = std::fs::symlink_metadata(&dir)?;
-    if m.file_type().is_dir() && m.uid() == uid {
+    // on Windows `restrict_dir` is what refuses another user's
+    if m.file_type().is_dir() && m.uid() == uid && (cfg!(unix) || ictl_fs::restrict_dir(&dir).is_ok()) {
         // made by an earlier version, with the default permissions
         if m.mode() & 0o077 != 0 {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
@@ -379,7 +391,7 @@ fn private_dir(base: &Path) -> std::io::Result<PathBuf> {
 
 /// A directory of our own inside the private one (which nobody else can write to): made 0700 if it isn't there
 fn sub_dir(private: &Path, name: &str) -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use ictl_fs::unixfs::{DirBuilderExt, PermissionsExt};
     let dir = private.join(name);
     match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
         Ok(()) => {}
@@ -413,6 +425,12 @@ fn clear_stale_tokens(dir: &Path) {
 }
 
 /// No process has this number (one of another user's still counts as there)
+#[cfg(windows)]
+fn gone(pid: u32) -> bool {
+    pid > 0 && !ictl_fs::procgroup::any_left(pid)
+}
+
+#[cfg(unix)]
 fn gone(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
     pid > 0
@@ -568,8 +586,10 @@ impl Agents {
             .stderr(std::process::Stdio::piped())
             // the agent's tool calls can wait for the user (a pause, a confirmation): no MCP timeout in practice
             .env("MCP_TOOL_TIMEOUT", "86400000")
-            .process_group(0)
             .kill_on_drop(true);
+        // Windows: no groups, procgroup::stop kills the tree by parent instead
+        #[cfg(unix)]
+        cmd.process_group(0);
         // the agent and what it starts may not control its task (answer its own confirmations, resume itself);
         // said before it starts, so nothing it does comes first — refuse to spawn if registration fails
         self.as_task_checked(token, Request::TaskAgent)
@@ -1024,7 +1044,7 @@ mod tests {
         let dir = tmp.path();
         let f = TokenFile::new(dir, "secret").unwrap();
         let path = f.0.clone();
-        use std::os::unix::fs::MetadataExt;
+        use ictl_fs::unixfs::MetadataExt;
         assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret");
         drop(f);
@@ -1049,7 +1069,13 @@ mod tests {
         let dead_pid = dead.id();
         dead.wait().unwrap();
         let name = |pid: u32| format!("task-{pid}-0.token");
-        let files = [name(std::process::id()), name(dead_pid), name(1), "notes.token".into(), "task-x-0.token".into()];
+        let files = [
+            name(std::process::id()),
+            name(dead_pid),
+            name(if cfg!(windows) { 4 } else { 1 }),
+            "notes.token".into(),
+            "task-x-0.token".into(),
+        ];
         for f in &files {
             std::fs::write(dir.path().join(f), "t").unwrap();
         }
@@ -1058,6 +1084,7 @@ mod tests {
         assert_eq!(left, [false, false, true, true, true], "this process's and a gone one's go; a live one's stays");
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_agent_works_in_a_directory_of_its_own() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1219,6 +1246,7 @@ mod tests {
     }
 
     /// Too old, silent or broken: no task, and the page is told what to do
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_codex_that_can_t_be_limited_is_refused() {
         use std::os::unix::fs::PermissionsExt;
@@ -1270,17 +1298,17 @@ mod tests {
 
     #[tokio::test]
     async fn run_fails_without_spawning_agent_when_task_agent_registration_fails() {
-        use std::os::unix::fs::PermissionsExt;
+        use ictl_fs::unixfs::PermissionsExt;
         use tokio::io::AsyncWriteExt;
 
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
         let socket = temp.path().join("d.sock");
         let marker = temp.path().join("spawned");
         let script = temp.path().join("fake-agent.sh");
         std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
         let daemon = tokio::spawn(async move {
             let mut leases = Vec::new();
             for _ in 0..4 {
@@ -1329,6 +1357,7 @@ mod tests {
         daemon.abort();
     }
 
+    #[cfg(unix)]
     #[test]
     fn agent_runtime_base_requires_absolute_xdg_runtime_dir() {
         let lookup = |pairs: &'static [(&'static str, &'static str)]| {
@@ -1345,6 +1374,7 @@ mod tests {
     }
 
     /// True if `pid` is still running (non-zombie on Linux; `kill(pid, 0) == 0` elsewhere).
+    #[cfg(unix)]
     fn pid_running(pid: libc::pid_t) -> bool {
         if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             let rest = stat.rsplit_once(')').map_or("", |(_, r)| r);
@@ -1353,6 +1383,7 @@ mod tests {
         unsafe { libc::kill(pid, 0) == 0 }
     }
 
+    #[cfg(unix)]
     async fn read_grandchild_pid(path: &Path) -> libc::pid_t {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
@@ -1366,6 +1397,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn agent_child_with_grandchild_holding_stdout_finishes_within_drain_timeout_and_cleans_group() {
         let temp = tempfile::tempdir().unwrap();
@@ -1421,6 +1453,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn agent_child_normal_exit_cleans_detached_grandchild_in_process_group() {
         let temp = tempfile::tempdir().unwrap();

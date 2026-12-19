@@ -250,12 +250,25 @@ impl Ctx {
 }
 
 /// TCP keepalive parameters matching ~60 s dead-peer detection on both Linux and macOS (30 s idle + 3 × 10 s probes).
+#[cfg(unix)]
 const KEEPALIVE_IDLE_SECS: libc::c_int = 30;
+#[cfg(unix)]
 const KEEPALIVE_INTVL_SECS: libc::c_int = 10;
+#[cfg(unix)]
 const KEEPALIVE_CNT: libc::c_int = 3;
+
+/// Windows: 30 s idle, then probes every 10 s (the probe count is the system's, 10 since Vista)
+#[cfg(windows)]
+fn enable_tcp_keepalive(stream: &tokio::net::TcpStream) {
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(30))
+        .with_interval(std::time::Duration::from_secs(10));
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&ka);
+}
 
 /// Enables OS-level TCP keepalive on accepted viewer sockets so silent NAT/Wi-Fi drops reap half-open connections
 /// (SSE streams, video pipes, keep-alive API sockets) without leaking [`MAX_CONNECTIONS`] permits indefinitely.
+#[cfg(unix)]
 fn enable_tcp_keepalive(stream: &tokio::net::TcpStream) {
     use std::os::fd::AsRawFd;
     let fd = stream.as_raw_fd();
@@ -637,6 +650,14 @@ const MAX_CONNECTIONS: usize = 64;
 const BUSY_ANSWERS: usize = 4;
 
 /// Resolves on SIGTERM or SIGINT (never, if they can't be watched)
+#[cfg(windows)]
+async fn shutdown_signal() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await
+    }
+}
+
+#[cfg(unix)]
 async fn shutdown_signal() {
     use tokio::signal::unix::{SignalKind, signal};
     let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else {

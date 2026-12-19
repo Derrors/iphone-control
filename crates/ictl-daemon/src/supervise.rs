@@ -519,9 +519,11 @@ impl Daemon {
             g.dev.ddi_failures += 1;
             if g.dev.ddi_failures >= DDI_FAILURES_INVALIDATE {
                 self.log.log(&ictl_l10n::log_trf!("开发者镜像连续 {} 次挂载失败，清掉缓存，下次重新下载", "Mounting the developer disk image failed {} times in a row, clearing the cache to download it again", g.dev.ddi_failures));
-                // the cache of the image this phone takes (the classic personalized one on iOS 17–18)
-                let legacy = ictl_device::ddi::legacy(g.conn.info.as_ref().map_or(0, |i| i.major_version()));
-                ictl_device::ddi::invalidate(&self.cfg.ddi_cache_for(legacy), ictl_device::ddi::files_for(legacy));
+                // the caches of the images this phone takes (on iOS 26 both: the classic one, then the cryptex one)
+                let plan = DdiPlan::for_version(&self.cfg, g.conn.info.as_ref().map_or(0, |i| i.major_version()));
+                for (cache, files) in plan.caches() {
+                    ictl_device::ddi::invalidate(cache, files);
+                }
                 g.dev.ddi_failures = 0;
             }
         }
@@ -587,36 +589,286 @@ impl Daemon {
     }
 }
 
+/// Which developer disk image a phone takes and where its files come from ([`ictl_device::ddi::legacy`])
+#[derive(Debug, Clone)]
+pub(crate) struct DdiPlan {
+    /// The classic personalized image, through lockdown's mobile_image_mounter (iOS 17–26)
+    pub(crate) legacy: bool,
+    /// iOS 26: the cryptex image when the classic one doesn't mount, and one already installed counts
+    /// ([`ictl_device::ddi::cryptex_fallback`])
+    pub(crate) fallback: bool,
+    personalized_cache: std::path::PathBuf,
+    cryptex_cache: std::path::PathBuf,
+    url: String,
+    /// `ICTL_DDI_DIR`: the user's own files, never downloaded or deleted
+    user_dir: Option<std::path::PathBuf>,
+}
+
+impl DdiPlan {
+    pub(crate) fn for_version(cfg: &crate::config::Config, major: u32) -> Self {
+        Self {
+            legacy: ictl_device::ddi::legacy(major),
+            fallback: ictl_device::ddi::cryptex_fallback(major),
+            personalized_cache: cfg.ddi_cache_for(true),
+            cryptex_cache: cfg.ddi_cache_for(false),
+            url: cfg.ddi_url.clone(),
+            user_dir: cfg.ddi_dir.clone(),
+        }
+    }
+
+    /// The caches a mount may have read from, each with its files: the classic image's, the cryptex one's, or both
+    pub(crate) fn caches(&self) -> Vec<(&std::path::Path, &'static [&'static str])> {
+        let classic = (self.personalized_cache.as_path(), ictl_device::ddi::files_for(true));
+        let cryptex = (self.cryptex_cache.as_path(), ictl_device::ddi::files_for(false));
+        match (self.legacy, self.fallback) {
+            (true, true) => vec![classic, cryptex],
+            (true, false) => vec![classic],
+            (false, _) => vec![cryptex],
+        }
+    }
+}
+
+/// The steps of [`ensure_ddi`] on a phone; a trait so their order is tested without one
+trait DdiSteps {
+    /// Whether the classic personalized image is mounted (lockdown's mobile_image_mounter)
+    async fn classic_mounted(&mut self) -> Result<bool, DeviceError>;
+    /// Whether a cryptex image is installed (cryptexd)
+    async fn cryptex_mounted(&mut self) -> Result<bool, DeviceError>;
+    /// The directory with the image's files, downloaded into its cache first if needed
+    async fn files(&mut self, classic: bool) -> Result<std::path::PathBuf, DeviceError>;
+    async fn mount_classic(&mut self, dir: &std::path::Path) -> Result<(), DeviceError>;
+    /// Returns the version installed
+    async fn mount_cryptex(&mut self, dir: &std::path::Path) -> Result<String, DeviceError>;
+}
+
+struct PhoneDdi<'a> {
+    device: &'a Device,
+    t: &'a mut Tunnel,
+    plan: &'a DdiPlan,
+}
+
+impl DdiSteps for PhoneDdi<'_> {
+    async fn classic_mounted(&mut self) -> Result<bool, DeviceError> {
+        self.device.legacy_ddi_mounted().await
+    }
+
+    async fn cryptex_mounted(&mut self) -> Result<bool, DeviceError> {
+        Ok(self.t.ddi_mounted().await?.is_some())
+    }
+
+    async fn files(&mut self, classic: bool) -> Result<std::path::PathBuf, DeviceError> {
+        let files = ictl_device::ddi::files_for(classic);
+        let p = self.plan;
+        match &p.user_dir {
+            Some(d) => ictl_device::ddi::require_complete(d, files),
+            None if classic => {
+                ictl_device::ddi::ensure_cache(
+                    &p.personalized_cache,
+                    &ictl_device::ddi::personalized_url(&p.url),
+                    files,
+                )
+                .await
+            }
+            None => ictl_device::ddi::ensure_cache(&p.cryptex_cache, &p.url, files).await,
+        }
+    }
+
+    async fn mount_classic(&mut self, dir: &std::path::Path) -> Result<(), DeviceError> {
+        self.device.mount_legacy_ddi(dir).await
+    }
+
+    async fn mount_cryptex(&mut self, dir: &std::path::Path) -> Result<String, DeviceError> {
+        self.t.mount_ddi(dir).await
+    }
+}
+
 /// 手机重启后开发者镜像可能掉了：没挂就挂上（返回挂上的版本），已挂载时只是一次查询。
-/// 错误带上「是不是挂载这一步」（才可能是缓存坏了）。`legacy`: iOS 17–18 (see [`ictl_device::ddi::legacy`]), `cache` is that
-/// image's cache; cryptexd isn't asked on that path
-async fn ensure_ddi(
-    device: &Device,
-    t: &mut Tunnel,
+/// 错误带上「是不是挂载这一步」（才可能是缓存坏了）。Which image, see [`DdiPlan`]
+async fn ensure_ddi(device: &Device, t: &mut Tunnel, plan: &DdiPlan) -> Result<Option<String>, (DeviceError, bool)> {
+    run_ensure_ddi(&mut PhoneDdi { device, t, plan }, plan.legacy, plan.fallback).await
+}
+
+/// [`ensure_ddi`]'s order. iOS 27 and later: the cryptex image, cryptexd alone. iOS 17–18: the classic image,
+/// cryptexd isn't asked. iOS 26: either image found installed is kept (one installed by an earlier version of this
+/// program is the cryptex one, until the phone restarts); else the classic image, and the cryptex one if that fails
+/// for another reason than a locked or gone phone
+async fn run_ensure_ddi(
+    s: &mut impl DdiSteps,
     legacy: bool,
-    cache: &std::path::Path,
-    url: &str,
-    user_dir: Option<&std::path::Path>,
+    fallback: bool,
 ) -> Result<Option<String>, (DeviceError, bool)> {
-    if legacy {
-        if device.legacy_ddi_mounted().await.map_err(|e| (e, false))? {
+    if !legacy {
+        if s.cryptex_mounted().await.map_err(|e| (e, false))? {
             return Ok(None);
         }
-    } else if t.ddi_mounted().await.map_err(|e| (e, false))?.is_some() {
+        return install_cryptex(s).await.map(Some);
+    }
+    if s.classic_mounted().await.map_err(|e| (e, false))? {
         return Ok(None);
     }
-    let files = ictl_device::ddi::files_for(legacy);
-    let dir = match user_dir {
-        Some(d) => ictl_device::ddi::require_complete(d, files),
-        None if legacy => ictl_device::ddi::ensure_cache(cache, &ictl_device::ddi::personalized_url(url), files).await,
-        None => ictl_device::ddi::ensure_cache(cache, url, files).await,
+    if fallback {
+        match s.cryptex_mounted().await {
+            Ok(true) => return Ok(None),
+            Ok(false) => {}
+            Err(e @ DeviceError::PasswordProtected) => return Err((e, false)),
+            // the classic image is mounted without cryptexd
+            Err(e) => tracing::debug!("asking cryptexd for an installed image failed, mounting the classic one: {e}"),
+        }
     }
-    .map_err(|e| (e, false))?;
-    if legacy {
-        device.mount_legacy_ddi(&dir).await.map_err(|e| (e, true))?;
-        return Ok(Some("personalized".to_owned()));
+    let classic = async {
+        let dir = s.files(true).await.map_err(|e| (e, false))?;
+        s.mount_classic(&dir).await.map_err(|e| (e, true))?;
+        Ok::<_, (DeviceError, bool)>("personalized".to_owned())
     }
-    Ok(Some(t.mount_ddi(&dir).await.map_err(|e| (e, true))?))
+    .await;
+    let (e, mount_failed) = match classic {
+        Ok(v) => return Ok(Some(v)),
+        Err((e, m)) if !fallback || matches!(e, DeviceError::PasswordProtected | DeviceError::NotConnected) => {
+            return Err((e, m));
+        }
+        Err(failed) => failed,
+    };
+    tracing::warn!(
+        "{}",
+        ictl_l10n::log_trf!(
+            "经典开发者镜像没挂上（{e}），改装 cryptex 镜像",
+            "The classic developer disk image didn't mount ({e}), installing the cryptex one"
+        )
+    );
+    match install_cryptex(s).await {
+        Ok(v) => Ok(Some(v)),
+        Err((e2 @ DeviceError::PasswordProtected, m2)) => Err((e2, m2)),
+        Err((e2, m2)) => {
+            tracing::warn!(
+                "{}",
+                ictl_l10n::log_trf!(
+                    "cryptex 开发者镜像也没装上：{e2}",
+                    "The cryptex developer disk image didn't install either: {e2}"
+                )
+            );
+            // the classic image's error: the one this phone is meant to take
+            Err((e, mount_failed || m2))
+        }
+    }
+}
+
+async fn install_cryptex(s: &mut impl DdiSteps) -> Result<String, (DeviceError, bool)> {
+    let dir = s.files(false).await.map_err(|e| (e, false))?;
+    s.mount_cryptex(&dir).await.map_err(|e| (e, true))
+}
+
+#[cfg(test)]
+mod ddi_tests {
+    use super::*;
+
+    /// A phone's answers to [`DdiSteps`], and the steps taken
+    #[derive(Default)]
+    struct Fake {
+        classic_mounted: bool,
+        cryptex_mounted: Option<DeviceError>,
+        cryptex_installed: bool,
+        classic_files: Option<DeviceError>,
+        classic_mount: Option<DeviceError>,
+        cryptex_mount: Option<DeviceError>,
+        steps: Vec<&'static str>,
+    }
+
+    impl DdiSteps for Fake {
+        async fn classic_mounted(&mut self) -> Result<bool, DeviceError> {
+            self.steps.push("classic?");
+            Ok(self.classic_mounted)
+        }
+        async fn cryptex_mounted(&mut self) -> Result<bool, DeviceError> {
+            self.steps.push("cryptex?");
+            self.cryptex_mounted.take().map_or(Ok(self.cryptex_installed), Err)
+        }
+        async fn files(&mut self, classic: bool) -> Result<std::path::PathBuf, DeviceError> {
+            self.steps.push(if classic { "classic files" } else { "cryptex files" });
+            match self.classic_files.take().filter(|_| classic) {
+                Some(e) => Err(e),
+                None => Ok("dir".into()),
+            }
+        }
+        async fn mount_classic(&mut self, _: &std::path::Path) -> Result<(), DeviceError> {
+            self.steps.push("mount classic");
+            self.classic_mount.take().map_or(Ok(()), Err)
+        }
+        async fn mount_cryptex(&mut self, _: &std::path::Path) -> Result<String, DeviceError> {
+            self.steps.push("mount cryptex");
+            self.cryptex_mount.take().map_or(Ok("27.0".into()), Err)
+        }
+    }
+
+    fn refused() -> DeviceError {
+        DeviceError::Idevice("unexpected response from device: HTTP/2 connection closed by peer".into())
+    }
+
+    async fn run(f: &mut Fake, major: u32) -> Result<Option<String>, (DeviceError, bool)> {
+        run_ensure_ddi(f, ictl_device::ddi::legacy(major), ictl_device::ddi::cryptex_fallback(major)).await
+    }
+
+    #[tokio::test]
+    async fn ios_26_mounts_the_classic_image_and_keeps_a_cryptex_one_already_installed() {
+        // #406: iOS 26.2 closed the connection on the cryptex image; the classic one mounts
+        let mut f = Fake::default();
+        assert_eq!(run(&mut f, 26).await.unwrap().as_deref(), Some("personalized"));
+        assert_eq!(f.steps, ["classic?", "cryptex?", "classic files", "mount classic"]);
+        // installed by an earlier version (cryptex on iOS 26), the phone not restarted since: kept, nothing mounted
+        let mut f = Fake { cryptex_installed: true, ..Fake::default() };
+        assert_eq!(run(&mut f, 26).await.unwrap(), None);
+        assert_eq!(f.steps, ["classic?", "cryptex?"]);
+        let mut f = Fake { classic_mounted: true, ..Fake::default() };
+        assert_eq!(run(&mut f, 26).await.unwrap(), None);
+        assert_eq!(f.steps, ["classic?"]);
+        // cryptexd not answering doesn't stop the classic image
+        let mut f = Fake { cryptex_mounted: Some(refused()), ..Fake::default() };
+        assert_eq!(run(&mut f, 26).await.unwrap().as_deref(), Some("personalized"));
+        // a locked phone is said so
+        let mut f = Fake { cryptex_mounted: Some(DeviceError::PasswordProtected), ..Fake::default() };
+        assert!(matches!(run(&mut f, 26).await, Err((DeviceError::PasswordProtected, false))));
+    }
+
+    #[tokio::test]
+    async fn ios_26_installs_the_cryptex_image_when_the_classic_one_fails() {
+        let mut f = Fake { classic_mount: Some(refused()), ..Fake::default() };
+        assert_eq!(run(&mut f, 26).await.unwrap().as_deref(), Some("27.0"));
+        assert_eq!(
+            f.steps,
+            ["classic?", "cryptex?", "classic files", "mount classic", "cryptex files", "mount cryptex"]
+        );
+        // the classic files can't be had (an ICTL_DDI_DIR without them, a failed download): the cryptex image
+        let mut f = Fake { classic_files: Some(refused()), ..Fake::default() };
+        assert_eq!(run(&mut f, 26).await.unwrap().as_deref(), Some("27.0"));
+        // both fail: the classic image's error, counted as a mount failure if either mount failed
+        let mut f = Fake {
+            classic_mount: Some(refused()),
+            cryptex_mount: Some(DeviceError::Idevice("stream reset".into())),
+            ..Fake::default()
+        };
+        let (e, mount_failed) = run(&mut f, 26).await.unwrap_err();
+        assert!(e.to_string().contains("HTTP/2"), "{e}");
+        assert!(mount_failed);
+        // a locked or gone phone isn't given the other image
+        for e in [DeviceError::PasswordProtected, DeviceError::NotConnected] {
+            let mut f = Fake { classic_mount: Some(e), ..Fake::default() };
+            assert!(run(&mut f, 26).await.is_err());
+            assert!(!f.steps.contains(&"mount cryptex"), "{:?}", f.steps);
+        }
+    }
+
+    #[tokio::test]
+    async fn ios_17_to_18_and_27_take_one_image_only() {
+        let mut f = Fake { classic_mount: Some(refused()), ..Fake::default() };
+        assert!(matches!(run(&mut f, 18).await, Err((_, true))));
+        assert_eq!(f.steps, ["classic?", "classic files", "mount classic"], "cryptexd isn't asked on iOS 17–18");
+        for major in [27, 0] {
+            let mut f = Fake { cryptex_mount: Some(refused()), ..Fake::default() };
+            assert!(matches!(run(&mut f, major).await, Err((_, true))));
+            assert_eq!(f.steps, ["cryptex?", "cryptex files", "mount cryptex"], "iOS {major}");
+            let mut f = Fake { cryptex_installed: true, ..Fake::default() };
+            assert_eq!(run(&mut f, major).await.unwrap(), None);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -13,6 +13,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - iOS 27+: `IPHONE_CONTROL_TAP_KNOWN=1` (off by default) lets `iphone_tap_element` tap a target the last screen read had without reading the screen again, once the target asked alone and the element on top at the tap point check out: about 0.1 s a tap instead of 0.35 s. The result says when a tap went this way.
 - iOS 27+: with `IPHONE_CONTROL_TAP_KNOWN=1`, taps on UIKit's own list rows and buttons (Settings rows, back buttons) also skip the screen read. The phone answers with an element the read doesn't list there; it is asked alone and counts when it is a plain piece of the target.
 
+### Fixes
+
+- iOS 26: WDA never started on phones that refuse the cryptex developer disk image (iPhone 13, iOS 26.2: `HTTP/2 connection closed by peer`). iOS 26 now mounts the classic personalized image, as iOS 17–18 do, and installs the cryptex image only when that fails; an image already mounted, of either kind, is kept (#406).
+
 ## [0.5.1] - 2026-12-12
 
 Faster control over Wi-Fi on Linux.

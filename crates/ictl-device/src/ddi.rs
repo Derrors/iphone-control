@@ -15,14 +15,25 @@ pub const DEFAULT_BASE_URL: &str =
 pub const FILES: [&str; 5] =
     ["BuildManifest.plist", "Image.dmg", "Image.dmg.trustcache", "Image.dmg.cryptex_info", "Image.dmg.root_hash"];
 
-/// iOS 17–18: the classic personalized image (mounted through `mobile_image_mounter`), next to the cryptex one
+/// iOS 17–26: the classic personalized image (mounted through `mobile_image_mounter`), next to the cryptex one
 /// in the same upstream repository
 pub const PERSONALIZED_FILES: [&str; 3] = ["BuildManifest.plist", "Image.dmg", "Image.dmg.trustcache"];
 
-/// Whether a phone takes the classic personalized image through mobile_image_mounter: iOS 17–18 (Apple went from
-/// 18 to 26; iOS 26 and later mount the cryptex image through cryptexd). 0 = version unreadable: cryptexd, as before
+/// Whether a phone takes the classic personalized image through mobile_image_mounter: iOS 17–26 (Apple went from
+/// 18 to 26). iOS 27 and later install the cryptex image through cryptexd; 0 = version unreadable: cryptexd, as
+/// before. The upstream cryptex image is Xcode 27's: an iPhone 13 on iOS 26.2 (23C55) closed the connection when it
+/// was sent and mounted the classic image at once (#406), as an iPhone XS on iOS 18.7.12 did (#185), while an iPhone 12
+/// mini on 26.4.1 and an iPad on 26.7 took it. So iOS 26 tries the classic image first, then the cryptex one
+/// ([`cryptex_fallback`])
 pub fn legacy(major: u32) -> bool {
-    (1..26).contains(&major)
+    (1..27).contains(&major)
+}
+
+/// Whether a phone whose classic image ([`legacy`]) doesn't mount is given the cryptex image next, and a cryptex image
+/// already installed counts as mounted (by an earlier version of this program, which installed it on iOS 26, or by
+/// Xcode): iOS 26
+pub fn cryptex_fallback(major: u32) -> bool {
+    major == 26
 }
 
 /// The files of the image the phone takes (see [`legacy`])
@@ -231,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn only_ios_17_and_18_take_the_personalized_image_with_its_three_files_next_to_the_cryptex_one() {
+    fn ios_17_to_26_take_the_personalized_image_with_its_three_files_next_to_the_cryptex_one() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         for f in &PERSONALIZED_FILES[..2] {
@@ -247,8 +258,11 @@ mod tests {
             "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Personalized"
         );
         assert_eq!(personalized_url("https://mirror.example"), "https://mirror.example");
-        assert!(legacy(17) && legacy(18));
-        assert!(!legacy(26) && !legacy(27) && !legacy(0));
+        assert!(legacy(17) && legacy(18) && legacy(26));
+        assert!(!legacy(27) && !legacy(28) && !legacy(0));
+        // only iOS 26 falls back to the cryptex image (or finds it installed)
+        assert!(cryptex_fallback(26));
+        assert!(!cryptex_fallback(18) && !cryptex_fallback(27) && !cryptex_fallback(0));
         assert_eq!(files_for(true), PERSONALIZED_FILES);
         assert_eq!(files_for(false), FILES);
         assert_eq!(

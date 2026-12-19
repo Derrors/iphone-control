@@ -13,6 +13,10 @@
 - iOS 27+：`IPHONE_CONTROL_TAP_KNOWN=1`（默认关闭）时，`iphone_tap_element` 要点的目标在上次读到的界面里、单独问它和点击处最上层的元素都对得上，就不再重读屏幕直接点：每次约 0.1 秒，原来约 0.35 秒。这样点的结果里会注明。
 - iOS 27+：设了 `IPHONE_CONTROL_TAP_KNOWN=1` 时，点 UIKit 自带的列表行和按钮（设置里的行、返回按钮）也不再重读屏幕：手机在那里答的是读取里没有的元素，单独问它，是目标的一部分才算。
 
+### 修复
+
+- iOS 26：不认 cryptex 开发者镜像的手机上 WDA 一直起不来（iPhone 13，iOS 26.2：`HTTP/2 connection closed by peer`）。iOS 26 现在和 iOS 17–18 一样挂经典个性化镜像，挂不上才装 cryptex 镜像；已经挂着任一种镜像就直接用（#406）。
+
 ## [0.5.1] - 2026-12-12
 
 Linux 上经 Wi-Fi 控制更快。

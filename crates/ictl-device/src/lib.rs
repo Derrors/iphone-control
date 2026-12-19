@@ -529,7 +529,7 @@ impl Device {
         .await
     }
 
-    /// iOS 17–18: whether the classic personalized image is mounted (by us, Xcode or `devicectl`). A locked phone
+    /// iOS 17–26: whether the classic personalized image is mounted (by us, Xcode or `devicectl`). A locked phone
     /// or a dropped connection is an error, not «not mounted»
     pub async fn legacy_ddi_mounted(&self) -> Result<bool> {
         limit(ictl_l10n::text!("查询开发者镜像", "query the developer disk image"), QUERY, async {
@@ -543,7 +543,7 @@ impl Device {
         .await
     }
 
-    /// iOS 17–18: mounts the classic personalized image from `dir` ([`ddi::PERSONALIZED_FILES`], checked by the
+    /// iOS 17–26: mounts the classic personalized image from `dir` ([`ddi::PERSONALIZED_FILES`], checked by the
     /// caller) through lockdown's `mobile_image_mounter` (cryptexd stalls there)
     pub async fn mount_legacy_ddi(&self, dir: &std::path::Path) -> Result<()> {
         let (image, trustcache, manifest) = (

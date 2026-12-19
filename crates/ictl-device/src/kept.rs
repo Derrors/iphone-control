@@ -101,7 +101,7 @@ impl Kept {
         self.springboard = None;
     }
 
-    /// Drops only the kept lockdown session (e.g. before iOS 17–18 legacy `ImageMounter` connects).
+    /// Drops only the kept lockdown session (e.g. before iOS 17–26 legacy `ImageMounter` connects).
     pub(crate) fn clear_lockdown(&mut self) {
         self.lockdown = None;
     }

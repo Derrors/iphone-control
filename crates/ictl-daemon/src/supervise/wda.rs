@@ -245,9 +245,7 @@ impl Daemon {
             }
             _ => None,
         };
-        let legacy = ictl_device::ddi::legacy(g.conn.info.as_ref().map_or(0, |i| i.major_version()));
-        let (cache, url, user_dir) =
-            (self.cfg.ddi_cache_for(legacy), self.cfg.ddi_url.clone(), self.cfg.ddi_dir.clone());
+        let ddi_plan = super::DdiPlan::for_version(&self.cfg, g.conn.info.as_ref().map_or(0, |i| i.major_version()));
         let Ok(lease) = self.cfg.maintenance_shared() else { return };
         let device_hold = g.conn.lease().map(crate::lease::Lease::hold);
         let wake = self.wake.clone();
@@ -270,7 +268,7 @@ impl Daemon {
             // 镜像好了再在同一条隧道上处理后台 WDA（见 prepare_detached）
             let ddi = async {
                 let mut tunnel = device.open_tunnel().await.map_err(|e| (e, false))?;
-                let mounted = ensure_ddi(&device, &mut tunnel, legacy, &cache, &url, user_dir.as_deref()).await?;
+                let mounted = ensure_ddi(&device, &mut tunnel, &ddi_plan).await?;
                 if mounted.is_some() {
                     // The pre-mount RSD handshake has no dtservicehub.
                     tunnel.close().await;

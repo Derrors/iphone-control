@@ -152,7 +152,9 @@ function follow(task, id) {
     const parse = e => { try { return JSON.parse(e.data); } catch { return null; } };
     es.addEventListener('step', e => {
       const d = parse(e); if (!d) return;
-      upsertStep(task, d);
+      const step = upsertStep(task, d);
+      // 接管时回答不会改变任务状态，步骤结束时也要收起「去确认」。
+      if (step.confirm && step.status !== 'waiting') renderRunbar();
       if (d.gesture && !marked.has(d.id)) { marked.add(d.id); const g = d.gesture; drawMark(g.kind, 'ai', { x: g.x, y: g.y }, g.x2 != null ? { x: g.x2, y: g.y2 } : null); }
       renderTurns(true);
     });
@@ -169,7 +171,7 @@ function follow(task, id) {
     };
 }
 /* 浏览器不再自动重连的事件流：问服务端这个任务还在不在，在就重新跟上（回放会带来它现在的状态），不在了就标成停止；
- * 问不到（服务正在重启）过一会儿再问，几次都不行就不再跟 */
+ * 问不到（服务正在重启）过一会儿再问，几次都不行就等下一次任务列表。断网不代表任务已经停止。 */
 const REFOLLOW_MS = 3000, REFOLLOW_TRIES = 5;
 const LOST_STREAM = () => tr('和这个任务的事件流断开了，页面不再跟踪它的进度。');
 async function streamClosed(task, id, tries = 0) {
@@ -179,7 +181,9 @@ async function streamClosed(task, id, tries = 0) {
   try { list = (await api('/api/agent/tasks')).tasks || []; }
   catch {
     if (tries + 1 < REFOLLOW_TRIES) return streamClosed(task, id, tries + 1);
-    lostTask(task, LOST_STREAM()); renderAll(); return;
+    task.reattach = true;
+    show(tr('暂时无法确认任务状态，连接恢复后会重新同步。'), 'warn');
+    return;
   }
   if (list.some(x => x.id === id)) follow(task, id);
   else { lostTask(task, LOST_STREAM()); renderAll(); }
@@ -216,9 +220,32 @@ async function adoptTask(given) {
     show(isExternal(task) ? tr('接上了一个正在进行的外部任务') : tr('接上了一个正在进行的 AI 任务'));
   } catch { /* 下一轮再看 */ } finally { adopting = false; }
 }
-async function liveControl(task, action, body) {
-  if (!task.remoteId) return;
-  try { await api(`/api/agent/tasks/${encodeURIComponent(task.remoteId)}/${action}`, body || {}); } catch (e) { show(`${tr('操作没有生效：')}${e.message || e}`, 'err'); }
+// 真实任务只由事件流更新状态、结束步骤和关闭连接。请求失败时动作可能已经送达，继续跟踪，不重发。
+async function liveControl(task, action, body = {}) {
+  if (task.pendingControl && (action !== 'stop' || task.pendingControl === 'stop')) return;
+  task.pendingControl = action;
+  renderAll();
+  try {
+    // 刚开始就点停止时，等创建请求带回这个任务的 id。停止优先于其他尚未发出的操作。
+    if (!task.remoteId) await task.starting;
+    if (task !== activeTask() || task.pendingControl !== action) return;
+    if (!task.remoteId) { show(tr('还在连接这个任务，稍等一下再发'), 'warn'); return; }
+    const path = `/api/agent/tasks/${encodeURIComponent(task.remoteId)}/${action}`;
+    // 守护进程的控制请求最多等 10 秒。网络卡住时也要让人能再操作。
+    const result = await api(path, body, S.udid, AbortSignal.timeout(15000));
+    if (!result.ok) throw new Error(result.message || tr('操作失败'));
+    if (task !== activeTask() || task.pendingControl !== action) return;
+    if (action === 'confirm') {
+      show(!body.approve ? tr('已拒绝这一步') : task.status === 'takeover' ? tr('已批准，交还 AI 后继续执行') : tr('已批准，AI 继续执行'));
+    }
+  } catch (e) {
+    if (task === activeTask() && task.pendingControl === action) show(`${tr('未能确认操作结果：')}${e.message || e}`, 'err');
+  } finally {
+    if (task.pendingControl === action) {
+      task.pendingControl = null;
+      if (task === activeTask()) renderAll();
+    }
+  }
 }
 
 /* ---------- 发送、控制、确认 ---------- */
@@ -283,7 +310,8 @@ function startTask(text, apps = S.scope) {
   renderAll(); scrollConvo();
   ($('[data-focus="rc-pause"]') || $('#intro-title')).focus({ preventScroll: true });
   show(tr('任务已交给 AI，画面的手动操作已锁定'));
-  (S.mode === 'demo' ? runDemo : runLive)(task);
+  if (S.mode === 'demo') runDemo(task);
+  else task.starting = runLive(task);
   return true;
 }
 function rerunTask(id) {
@@ -316,7 +344,7 @@ function confirmDelete(id) {
 }
 function control(action) {
   const t = activeTask(); if (!t) return;
-  if (t.source === 'live') liveControl(t, action);
+  if (t.source === 'live') return liveControl(t, action);
   if (action === 'pause') { t.status = 'paused'; show(tr('AI 已暂停')); }
   if (action === 'resume') { t.status = 'running'; show(tr('AI 继续执行')); }
   if (action === 'takeover') { t.status = 'takeover'; show(tr('你已接管：现在可以直接在画面上操作。')); }
@@ -329,20 +357,19 @@ function answerConfirm(approve) {
   const t = activeTask(); if (!t || !(t.status === 'waiting' || (t.status === 'takeover' && pendingConfirm(t)))) return;
   const held = t.status === 'takeover';
   if (t.source === 'live') {
-    const s = t.steps.find(x => x.status === 'waiting');
-    liveControl(t, 'confirm', { step: s?.id, approve });
-    if (s) s.status = approve ? 'running' : 'rejected';
-    if (t.status === 'waiting') t.status = 'running';
-    renderAll();
-  } else t.confirmResolve?.(approve);
+    const s = pendingConfirm(t);
+    if (s?.id != null) return liveControl(t, 'confirm', { step: s.id, approve });
+    return;
+  }
+  t.confirmResolve?.(approve);
   show(!approve ? tr('已拒绝这一步') : held ? tr('已批准，交还 AI 后继续执行') : tr('已批准，AI 继续执行'));
 }
 function stopTask() {
   const t = activeTask(); if (!t) return;
+  if (t.source === 'live') return liveControl(t, 'stop');
   t.stopped = true;
   t.steps.forEach(s => { if (s.status === 'running' || s.status === 'waiting') s.status = 'stopped'; });
   t.confirmResolve?.(false);
-  if (t.source === 'live') liveControl(t, 'stop');
   finish(t, 'stopped', `${tr('在第')} ${stepCount(t)} ${tr('步停下了。已经做完的操作不会撤销。')}`);
 }
 function gotoConfirm() {
@@ -449,6 +476,7 @@ function turnHtml(t) {
 function renderTurns(follow) {
   const sc = $('#agent-scroll'), near = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 120;
   keepFocus(() => { turnsEl.innerHTML = S.tasks.map(turnHtml).join(''); });
+  if (activeTask()?.pendingControl) $$('.confirm button', turnsEl).forEach(b => { b.disabled = true; });
   saveTasks();
   $('#intro').hidden = S.tasks.length > 0;
   if (follow && near) sc.scrollTop = sc.scrollHeight;
@@ -465,8 +493,11 @@ function renderRunbar() {
     if (t.status === 'takeover') b.push(btn('handback', tr('交还 AI'), 'play', 'btn-primary'));
     if (t.status === 'waiting' || (t.status === 'takeover' && pendingConfirm(t))) b.push(btn('goto-confirm', tr('去确认'), 'arrow', t.status === 'waiting' ? 'btn-primary' : ''));
     if (t.status === 'waiting') b.push(btn('takeover', tr('接管'), 'cursor'));
-    b.push(btn('stop', tr('停止'), 'stop', 'btn-danger'));
+    b.push(btn('stop', t.pendingControl === 'stop' ? tr('正在停止…') : tr('停止'), 'stop', 'btn-danger'));
     bar.innerHTML = `<span class="runbar-state t-${st.tone}">${icon(st.icon, st.icon === 'loader' ? 'spin' : '')}<span>${st.label}</span><span class="runbar-time" data-runtime="${esc(t.id)}">${mmss(Date.now() - t.startedAt)}</span></span>${b.join('')}`;
+    if (t.pendingControl) {
+      $$('button', bar).forEach(b => { b.disabled = b.dataset.action !== 'stop' || t.pendingControl === 'stop'; });
+    }
     bar.hidden = false;
   }
   const busy = !!t;
@@ -487,6 +518,7 @@ function renderGuard() {
   // 提示条和按键工具条占同一个位置、同样高度：AI 操作时换成提示条，设备画面尺寸保持不变
   const dock = $('#dock'), handback = $('#dock-handback');
   handback.hidden = !(t && t.status === 'takeover');
+  handback.disabled = !!t?.pendingControl;
   if (!t || t.status === 'takeover') {
     g.hidden = true; g.innerHTML = ''; dock.classList.remove('is-covered'); dock.inert = false;
     frame.dataset.ctl = t ? 'takeover' : 'user';
@@ -503,6 +535,7 @@ function renderGuard() {
   g.className = `guard glass tone-${cfg.tone}`;
   g.innerHTML = `<span class="t-${cfg.tone}">${icon(cfg.ic, cfg.ic === 'loader' ? 'spin' : '')}</span><div class="guard-text"><span class="guard-title od-truncate">${cfg.title}</span><span class="guard-sub od-truncate">${cfg.sub}</span></div>
     <div class="od-row od-fixed">${cfg.btns.map(([a, l, i]) => `<button type="button" class="btn btn-sm" data-action="${a}" data-focus="guard-${a}">${icon(i)}<span>${l}</span></button>`).join('')}</div>`;
+  if (t.pendingControl) $$('button', g).forEach(b => { b.disabled = true; });
   g.hidden = false;
   frame.dataset.ctl = 'ai';
 }

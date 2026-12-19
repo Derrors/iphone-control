@@ -11,10 +11,10 @@
   </p>
 
   <p>
-    <a href="https://github.com/Derrors/iphone-control/releases/latest"><img src="https://img.shields.io/github/v/release/Derrors/iphone-control?style=flat" alt="Release"></a>
-    <img src="https://img.shields.io/badge/iOS-27%2B%20recommended%20%C2%B7%2017%2B%20supported-black?style=flat&logo=apple" alt="iOS: 27+ recommended, 17+ supported">
-    <img src="https://img.shields.io/badge/platform-Linux%20%C2%B7%20macOS-blue?style=flat" alt="Platform: Linux and macOS">
-    <a href="LICENSE"><img src="https://img.shields.io/github/license/Derrors/iphone-control?style=flat" alt="License"></a>
+    <a href="https://github.com/Derrors/iphone-control/releases/latest"><img src="https://img.shields.io/github/v/release/Derrors/iphone-control?style=flat&labelColor=17150F&color=F04A1E" alt="Release"></a>
+    <img src="https://img.shields.io/badge/iOS-27%2B%20recommended%20%C2%B7%2017%2B%20supported-2A251B?style=flat&labelColor=17150F&logo=apple&logoColor=FCF7EC" alt="iOS: 27+ recommended, 17+ supported">
+    <img src="https://img.shields.io/badge/platform-Linux%20%C2%B7%20macOS-5C564A?style=flat&labelColor=17150F" alt="Platform: Linux and macOS">
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/Derrors/iphone-control?style=flat&labelColor=17150F&color=F6C445" alt="License"></a>
     <br>
     <a href="https://glama.ai/mcp/servers/Derrors/iphone-control"><img src="https://glama.ai/mcp/servers/Derrors/iphone-control/badges/score.svg" alt="Derrors/iphone-control MCP server"></a>
     <a href="https://mcpservers.org/servers/derrors/iphone-control"><img src="https://mcpservers.org/badge.svg" alt="Listed on mcpservers.org"></a>

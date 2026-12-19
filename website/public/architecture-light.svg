@@ -2,10 +2,10 @@
   <title>iphone-control architecture</title>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
-      <path d="M0 0 L10 5 L0 10 Z" fill="#59636e"/>
+      <path d="M0 0 L10 5 L0 10 Z" fill="#5C564A"/>
     </marker>
     <marker id="arrow-brand" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
-      <path d="M0 0 L10 5 L0 10 Z" fill="#0891b2"/>
+      <path d="M0 0 L10 5 L0 10 Z" fill="#F04A1E"/>
     </marker>
     <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
       <path d="M0 0 L10 5 L0 10 Z" fill="#16a34a"/>
@@ -20,81 +20,81 @@
       <path d="M0 0 L10 5 L0 10 Z" fill="#7c3aed"/>
     </marker>
     <linearGradient id="screen" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#0e7490"/>
-      <stop offset="1" stop-color="#164e63"/>
+      <stop offset="0" stop-color="#F64C20"/>
+      <stop offset="1" stop-color="#C9340F"/>
     </linearGradient>
     <style>
-      text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Source Han Sans SC', 'WenQuanYi Zen Hei', Helvetica, Arial, sans-serif; fill: #1f2328; }
+      text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Source Han Sans SC', 'WenQuanYi Zen Hei', Helvetica, Arial, sans-serif; fill: #17150F; }
       .h1 { font-size: 22px; font-weight: 700; }
       .h2 { font-size: 20px; font-weight: 700; }
       .h3 { font-size: 16px; font-weight: 700; }
-      .sub { font-size: 13px; fill: #59636e; }
-      .label { font-size: 13px; fill: #59636e; font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace; }
-      .frame { font-size: 15px; fill: #59636e; }
+      .sub { font-size: 13px; fill: #5C564A; }
+      .label { font-size: 13px; fill: #5C564A; font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace; }
+      .frame { font-size: 15px; fill: #5C564A; }
     </style>
   </defs>
-  <rect x="16" y="16" width="900" height="628" rx="24" fill="none" stroke="#d0d7de" stroke-width="2" stroke-dasharray="8 6"/>
-  <text x="44" y="54" class="frame"><tspan style="font-weight:700;fill:#1f2328">Linux or macOS host</tspan>  ·  launchd, systemd user service or a terminal</text>
-  <rect x="48" y="88" width="260" height="112" rx="16" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
-  <text x="72" y="130" style="font-size:19px;font-weight:700;fill:#1f2328">AI client</text>
-  <text x="72" y="160" style="font-size:15px;fill:#59636e">Claude Code · Codex ·</text>
-  <text x="72" y="182" style="font-size:15px;fill:#59636e">any MCP client</text>
-  <line x1="178" y1="202" x2="178" y2="258" stroke="#59636e" stroke-width="2" marker-end="url(#arrow)"/>
+  <rect x="16" y="16" width="900" height="628" rx="24" fill="none" stroke="#C9C2B4" stroke-width="2" stroke-dasharray="8 6"/>
+  <text x="44" y="54" class="frame"><tspan style="font-weight:700;fill:#17150F">Linux or macOS host</tspan>  ·  launchd, systemd user service or a terminal</text>
+  <rect x="48" y="88" width="260" height="112" rx="16" fill="#FCF7EC" stroke="#C9C2B4" stroke-width="1.5"/>
+  <text x="72" y="130" style="font-size:19px;font-weight:700;fill:#17150F">AI client</text>
+  <text x="72" y="160" style="font-size:15px;fill:#5C564A">Claude Code · Codex ·</text>
+  <text x="72" y="182" style="font-size:15px;fill:#5C564A">any MCP client</text>
+  <line x1="178" y1="202" x2="178" y2="258" stroke="#5C564A" stroke-width="2" marker-end="url(#arrow)"/>
   <text x="194" y="236" class="label" style="font-size:14px">MCP · stdio</text>
-  <rect x="48" y="262" width="260" height="112" rx="16" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
-  <text x="72" y="304" style="font-size:18px;font-weight:700;fill:#1f2328">iphone-control mcp</text>
-  <text x="72" y="334" style="font-size:15px;fill:#59636e">one per agent session,</text>
-  <text x="72" y="356" style="font-size:15px;fill:#59636e">a thin client</text>
-  <line x1="310" y1="318" x2="388" y2="318" stroke="#59636e" stroke-width="2" marker-end="url(#arrow)"/>
+  <rect x="48" y="262" width="260" height="112" rx="16" fill="#FCF7EC" stroke="#C9C2B4" stroke-width="1.5"/>
+  <text x="72" y="304" style="font-size:18px;font-weight:700;fill:#17150F">iphone-control mcp</text>
+  <text x="72" y="334" style="font-size:15px;fill:#5C564A">one per agent session,</text>
+  <text x="72" y="356" style="font-size:15px;fill:#5C564A">a thin client</text>
+  <line x1="310" y1="318" x2="388" y2="318" stroke="#5C564A" stroke-width="2" marker-end="url(#arrow)"/>
   <text x="349" y="302" class="label" text-anchor="middle" style="font-size:14px">Unix</text>
   <text x="349" y="344" class="label" text-anchor="middle" style="font-size:14px">socket</text>
-  <rect x="48" y="420" width="260" height="156" rx="16" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5" stroke-dasharray="6 5"/>
+  <rect x="48" y="420" width="260" height="156" rx="16" fill="#FCF7EC" stroke="#C9C2B4" stroke-width="1.5" stroke-dasharray="6 5"/>
   <text x="72" y="462" style="font-size:19px;font-weight:700">Control page</text>
-  <rect x="210" y="442" width="82" height="26" rx="13.0" fill="#d0d7de"/>
-  <text x="251.0" y="459.68" text-anchor="middle" style="font-size:13px;font-weight:600;fill:#1f2328">optional</text>
+  <rect x="210" y="442" width="82" height="26" rx="13.0" fill="#F6C445" stroke="#17150F" stroke-width="1.2"/>
+  <text x="251.0" y="459.68" text-anchor="middle" style="font-size:13px;font-weight:600;fill:#17150F">optional</text>
   <text x="72" y="492" class="label" style="font-size:14px">iphone-control viewer</text>
-  <text x="72" y="522" style="font-size:14px;fill:#59636e">live picture · AI tasks</text>
-  <text x="72" y="546" style="font-size:14px;fill:#59636e">HTTP MCP at /mcp</text>
-  <line x1="310" y1="498" x2="388" y2="498" stroke="#59636e" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="72" y="522" style="font-size:14px;fill:#5C564A">live picture · AI tasks</text>
+  <text x="72" y="546" style="font-size:14px;fill:#5C564A">HTTP MCP at /mcp</text>
+  <line x1="310" y1="498" x2="388" y2="498" stroke="#5C564A" stroke-width="2" marker-end="url(#arrow)"/>
   <text x="349" y="482" class="label" text-anchor="middle" style="font-size:14px">Unix</text>
   <text x="349" y="524" class="label" text-anchor="middle" style="font-size:14px">socket</text>
-  <line x1="178" y1="632" x2="178" y2="580" stroke="#59636e" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#arrow)"/>
-  <text x="194" y="616" style="font-size:14px;fill:#59636e">browsers, remote agents · HTTPS, login</text>
-  <rect x="392" y="88" width="496" height="512" rx="20" fill="#ecfeff" stroke="#0891b2" stroke-width="2"/>
-  <text x="420" y="130" style="font-size:24px;font-weight:700;fill:#0e7490">iphone-control daemon</text>
-  <text x="420" y="160" style="font-size:15px;fill:#59636e">the core: owns the phone, runs with the page closed</text>
-  <rect x="420" y="186" width="440" height="116" rx="14" fill="#ffffff" stroke="#a5f3fc" stroke-width="1.5"/>
-  <text x="444" y="226" style="font-size:18px;font-weight:700;fill:#1f2328">Native control</text>
-  <rect x="710" y="207" width="136" height="24" rx="12.0" fill="#0e7490"/>
+  <line x1="178" y1="632" x2="178" y2="580" stroke="#5C564A" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#arrow)"/>
+  <text x="194" y="616" style="font-size:14px;fill:#5C564A">browsers, remote agents · HTTPS, login</text>
+  <rect x="392" y="88" width="496" height="512" rx="20" fill="#FFF3EB" stroke="#F04A1E" stroke-width="2"/>
+  <text x="420" y="130" style="font-size:24px;font-weight:700;fill:#C9340F">iphone-control daemon</text>
+  <text x="420" y="160" style="font-size:15px;fill:#5C564A">the core: owns the phone, runs with the page closed</text>
+  <rect x="420" y="186" width="440" height="116" rx="14" fill="#FCF7EC" stroke="#F04A1E" stroke-width="1.8"/>
+  <text x="444" y="226" style="font-size:18px;font-weight:700;fill:#17150F">Native control</text>
+  <rect x="710" y="207" width="136" height="24" rx="12.0" fill="#F04A1E"/>
   <text x="778.0" y="223.32" text-anchor="middle" style="font-size:12px;font-weight:600;fill:#ffffff">iOS 27+ · default</text>
-  <text x="444" y="258" style="font-size:14px;fill:#59636e">accessibility service · HID · CoreDevice</text>
-  <text x="444" y="282" style="font-size:14px;fill:#59636e">nothing installed, no Apple ID</text>
-  <rect x="420" y="322" width="440" height="116" rx="14" fill="#ffffff" stroke="#a5f3fc" stroke-width="1.5"/>
-  <text x="444" y="362" style="font-size:18px;font-weight:700;fill:#1f2328">WebDriverAgent</text>
-  <rect x="748" y="343" width="98" height="24" rx="12.0" fill="#d0d7de"/>
-  <text x="797.0" y="359.32" text-anchor="middle" style="font-size:12px;font-weight:600;fill:#1f2328">iOS 17–26</text>
-  <text x="444" y="394" style="font-size:14px;fill:#59636e">runs on phone (USB / Wi-Fi tunnel), free Apple ID</text>
-  <text x="444" y="418" style="font-size:14px;fill:#59636e">re-signed before the 7-day profile expires</text>
-  <rect x="420" y="458" width="440" height="116" rx="14" fill="#ffffff" stroke="#a5f3fc" stroke-width="1.5"/>
-  <text x="444" y="498" style="font-size:18px;font-weight:700;fill:#1f2328">Tasks and supervisor</text>
-  <text x="444" y="530" style="font-size:14px;fill:#59636e">pause · say · take over · confirm before risky steps</text>
-  <text x="444" y="554" style="font-size:14px;fill:#59636e">hotplug &amp; Wi-Fi discovery · DDI · unlock · notify</text>
-  <line x1="890" y1="300" x2="984" y2="300" stroke="#59636e" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <text x="444" y="258" style="font-size:14px;fill:#5C564A">accessibility service · HID · CoreDevice</text>
+  <text x="444" y="282" style="font-size:14px;fill:#5C564A">nothing installed, no Apple ID</text>
+  <rect x="420" y="322" width="440" height="116" rx="14" fill="#FCF7EC" stroke="#F2B8A2" stroke-width="1.5"/>
+  <text x="444" y="362" style="font-size:18px;font-weight:700;fill:#17150F">WebDriverAgent</text>
+  <rect x="748" y="343" width="98" height="24" rx="12.0" fill="#EFE5D2"/>
+  <text x="797.0" y="359.32" text-anchor="middle" style="font-size:12px;font-weight:600;fill:#17150F">iOS 17–26</text>
+  <text x="444" y="394" style="font-size:14px;fill:#5C564A">runs on phone (USB / Wi-Fi tunnel), free Apple ID</text>
+  <text x="444" y="418" style="font-size:14px;fill:#5C564A">re-signed before the 7-day profile expires</text>
+  <rect x="420" y="458" width="440" height="116" rx="14" fill="#FCF7EC" stroke="#F2B8A2" stroke-width="1.5"/>
+  <text x="444" y="498" style="font-size:18px;font-weight:700;fill:#17150F">Tasks and supervisor</text>
+  <text x="444" y="530" style="font-size:14px;fill:#5C564A">pause · say · take over · confirm before risky steps</text>
+  <text x="444" y="554" style="font-size:14px;fill:#5C564A">hotplug &amp; Wi-Fi discovery · DDI · unlock · notify</text>
+  <line x1="890" y1="300" x2="984" y2="300" stroke="#5C564A" stroke-width="2.5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
   <text x="937" y="284" class="label" text-anchor="middle" style="font-size:13px">USB / Wi-Fi</text>
   <text x="937" y="324" class="label" text-anchor="middle" style="font-size:12px">usbmuxd·TLS</text>
-  <rect x="990" y="88" width="180" height="360" rx="36" fill="#1f2328"/>
+  <rect x="990" y="88" width="180" height="360" rx="36" fill="#17150F"/>
   <rect x="1002" y="100" width="156" height="336" rx="26" fill="url(#screen)"/>
-  <rect x="1050" y="112" width="60" height="16" rx="8" fill="#0b1220"/>
+  <rect x="1050" y="112" width="60" height="16" rx="8" fill="#17150F"/>
   <text x="1080" y="206" text-anchor="middle" style="font-size:20px;font-weight:700;fill:#ffffff">iPhone / iPad</text>
-  <text x="1080" y="232" text-anchor="middle" style="font-size:15px;fill:#d5f3fb">iOS 17+</text>
-  <rect x="1012" y="268" width="136" height="64" rx="12" fill="#ffffff" fill-opacity="0.15"/>
-  <text x="1080" y="296" text-anchor="middle" style="font-size:15px;font-weight:600;fill:#ffffff">iOS 27+</text>
+  <text x="1080" y="232" text-anchor="middle" style="font-size:15px;fill:#FFE8DC">iOS 17+</text>
+  <rect x="1012" y="268" width="136" height="64" rx="12" fill="#17150F" fill-opacity="0.28" stroke="#FCF7EC" stroke-opacity="0.25"/>
+  <text x="1080" y="296" text-anchor="middle" style="font-size:15px;font-weight:700;fill:#F6C445">iOS 27+</text>
   <text x="1080" y="318" text-anchor="middle" style="font-size:14px;font-weight:600;fill:#ffffff">nothing to install</text>
-  <text x="1080" y="392" text-anchor="middle" style="font-size:13px;fill:#c4ecf7">iOS 17–26:</text>
-  <text x="1080" y="412" text-anchor="middle" style="font-size:13px;fill:#c4ecf7">WebDriverAgent</text>
-  <path d="M862 516 C 904 516, 920 546, 944 546" fill="none" stroke="#59636e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6 5" marker-end="url(#arrow)"/>
-  <rect x="948" y="496" width="236" height="104" rx="16" fill="#fff8e6" stroke="#d4a72c" stroke-width="1.5"/>
-  <text x="968" y="530" style="font-size:16px;font-weight:700;fill:#1f2328">Outbound HTTPS</text>
-  <text x="968" y="558" style="font-size:14px;fill:#59636e">Apple ID (WDA) · DDI</text>
-  <text x="968" y="580" style="font-size:14px;fill:#59636e">Bark · Telegram alerts</text>
+  <text x="1080" y="392" text-anchor="middle" style="font-size:13px;fill:#FFD8C4">iOS 17–26:</text>
+  <text x="1080" y="412" text-anchor="middle" style="font-size:13px;fill:#FFD8C4">WebDriverAgent</text>
+  <path d="M862 516 C 904 516, 920 546, 944 546" fill="none" stroke="#5C564A" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6 5" marker-end="url(#arrow)"/>
+  <rect x="948" y="496" width="236" height="104" rx="16" fill="#FEF5D4" stroke="#E5A91F" stroke-width="1.5"/>
+  <text x="968" y="530" style="font-size:16px;font-weight:700;fill:#17150F">Outbound HTTPS</text>
+  <text x="968" y="558" style="font-size:14px;fill:#5C564A">Apple ID (WDA) · DDI</text>
+  <text x="968" y="580" style="font-size:14px;fill:#5C564A">Bark · Telegram alerts</text>
 </svg>

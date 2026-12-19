@@ -143,9 +143,7 @@ impl Daemon {
         if !matches!(g.conn.state, DeviceState::Preparing { .. }) {
             self.set_state(g, DeviceState::Preparing { last_error: None });
         }
-        let legacy = ictl_device::ddi::legacy(g.conn.info.as_ref().map_or(0, |i| i.major_version()));
-        let (cache, url, user_dir) =
-            (self.cfg.ddi_cache_for(legacy), self.cfg.ddi_url.clone(), self.cfg.ddi_dir.clone());
+        let ddi_plan = super::DdiPlan::for_version(&self.cfg, g.conn.info.as_ref().map_or(0, |i| i.major_version()));
         // a WDA launched in the background before (WDA control earlier): not wanted now, ended once the image is up
         // (AppService needs it). Legacy `state.json` records were eagerly migrated into `wda-adopt/` at startup
         // (`legacy_pid_only = true`); an unreadable record is left alone.
@@ -160,7 +158,7 @@ impl Daemon {
             let _lease = lease;
             let _device_hold = device_hold;
             let mut t = device.open_tunnel().await.map_err(|e| (e, false))?;
-            let r = ensure_ddi(&device, &mut t, legacy, &cache, &url, user_dir.as_deref()).await;
+            let r = ensure_ddi(&device, &mut t, &ddi_plan).await;
             let stopped = match (&r, known.as_ref()) {
                 (Ok(_), Some(rec)) => {
                     let expect = detached::expect_for(rec);
@@ -218,14 +216,20 @@ impl Daemon {
     /// something else) or the tunnel can't be used. Then the phone is back to being prepared, and true
     async fn native_gone(&self, g: &mut Inner, device: &Device) -> bool {
         g.dev.alive_checked = Some(Instant::now());
-        let legacy = ictl_device::ddi::legacy(g.conn.info.as_ref().map_or(0, |i| i.major_version()));
+        let plan = super::DdiPlan::for_version(&self.cfg, g.conn.info.as_ref().map_or(0, |i| i.major_version()));
         let found = tokio::time::timeout(LIVENESS_WAIT, async {
             let t = self.ensure_tunnel(g, device).await.map_err(|e| e.to_string())?;
             if !t.ax_supported() {
                 return Ok(false);
             }
-            let mounted =
-                if legacy { device.legacy_ddi_mounted().await } else { t.ddi_mounted().await.map(|v| v.is_some()) };
+            // either image on iOS 26 ([`super::DdiPlan::fallback`])
+            let mounted = match plan.legacy {
+                true => match device.legacy_ddi_mounted().await {
+                    Ok(false) if plan.fallback => t.ddi_mounted().await.map(|v| v.is_some()),
+                    r => r,
+                },
+                false => t.ddi_mounted().await.map(|v| v.is_some()),
+            };
             mounted.map_err(|e| e.to_string())
         })
         .await

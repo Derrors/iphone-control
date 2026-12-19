@@ -457,7 +457,7 @@ impl Config {
     pub fn ddi_cache(&self) -> PathBuf {
         self.data_dir.join("ddi")
     }
-    /// The cache of the image a phone takes: `ddi/personalized/` for the classic personalized image (iOS 17–18),
+    /// The cache of the image a phone takes: `ddi/personalized/` for the classic personalized image (iOS 17–26),
     /// `ddi/` for the cryptex one
     pub fn ddi_cache_for(&self, legacy: bool) -> PathBuf {
         if legacy { self.ddi_cache().join("personalized") } else { self.ddi_cache() }

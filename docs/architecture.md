@@ -108,7 +108,7 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
   - **`DropAndRetry`**（socket/TLS EOF、`SessionInactive`、`GetProhibited`、超时等）：先丢弃旧会话，再新建一次已认证 lockdown 会话并重试一次。
   明确不进入热复用的路径：USB `info`（须支持未配对设备，绝不入槽）、`pair`、`set_wifi_connections`（写操作固定新建连接）、`heartbeat`（临时发现探测）、`install`（`idevice::utils::installation`）以及 iOS 17–18 经典 `ImageMounter`（`mount_legacy_ddi` 建连前先 `clear_kept_lockdown()`）。当前 USB 与纯 Wi-Fi 复用及 `jktcp v0.1.8-3` 半关闭已在 iPhone（iOS 27.2.1）与 iPad（iPadOS 26.7.3，WDA）两台真机全量回归通过（2026-12-11/12）。
 - **HID 会话与残留清理**：HID 会话归 `Tunnel` 所有，默认空闲 120 秒关闭（可通过 `IPHONE_CONTROL_HID_IDLE_SECS` 调整），重开约 0.5 秒。关闭时必须先停媒体流再断隧道，否则手机灵动岛常驻「正在被查看」且不自动锁屏。若上次守护进程异常退出遗留 `hid-open/<UDID>` 标记，新进程就绪后自动开关一次 HID 清理手机状态（`hidmark.rs`）。
-- **开发者镜像（DDI）**：每次就绪前先 `installed_ddi()`（已挂载约 1 秒），未挂载再执行个性化 + TSS 挂载；iOS 17–18 经 lockdown `mobile_image_mounter` 挂经典个性化镜像（`ddi/personalized/`）。默认缓存连续 3 次**挂载**失败才清缓存重下（隧道失败不计入）；设了 `ICTL_DDI_DIR` 则不下载也不删除用户目录。
+- **开发者镜像（DDI）**：每次就绪前先 `installed_ddi()`（已挂载约 1 秒），未挂载再执行个性化 + TSS 挂载；iOS 17–26 经 lockdown `mobile_image_mounter` 挂经典个性化镜像（`ddi/personalized/`）；iOS 26 已挂着任一种镜像就直接用，经典镜像挂不上再装 cryptex 镜像（#406）。默认缓存连续 3 次**挂载**失败才清缓存重下（隧道失败不计入）；设了 `ICTL_DDI_DIR` 则不下载也不删除用户目录。
 - **后台 WDA 接管、懒恢复与卡死恢复（[D18](decisions.md#d18守护进程总在后台启动-wda去掉-ictl_wda_detached2026-11-15)）**：守护进程总在后台启动 WDA（DVT processcontrol，USB 设 `USE_IP=127.0.0.1`，Wi-Fi 设隧道内地址），不持有 XCTest 会话，并在 `wda-adopt/<UDID>.json` 记录各设备的后台 WDA PID 与监听地址（不再双写 `state.json`；升级时启动急切迁移旧 `state.json` 中的 `detached_*` 记录至 `wda-adopt/`）。守护进程重启或切换设备切回时优先 15 秒内接管原进程（秒级恢复）；`service stop` / `uninstall` 时主动结束它。连续轮询与动作间对 WDA 空闲等待设置采用 `DeferredRestore` 懒恢复（下一次需要默认语义或短暂空闲时才补发还原，遇瞬时失败保留脏标可重试），省去重复 `/appium/settings` 往返；运行时除检查 `/status`（连续 3 次失败算掉线）外，还会通过 `xctest_stalled` 探测 XCTest 卡死并自动重启。
 - **UI 自动化密码框识别**：重启后首次启用 UI 自动化若弹出「为 XCTest 输入 iPhone 密码」，通过手机系统日志流（`idevice::os_trace_relay`）识别 `testmanagerd` 关键字进入 `NeedsAutomationPin` 并推送一次通知；之后每 5 秒重试一次（每次等 25 秒），恢复后推送 `WdaRecovered`。
 
@@ -156,7 +156,7 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 | 路径 | 内容 | 权限 | 进 git / 发布包 |
 |---|---|---|---|
 | `account/` | Apple ID 会话令牌、开发签名私钥与证书（仅 WDA 路线） | 0700（私钥 0600） | 否 |
-| `ddi/` | 开发者镜像缓存（iOS 17–18 为 `ddi/personalized/`）；设了 `ICTL_DDI_DIR` 时不用此处 | 默认 | **否，不得分发** |
+| `ddi/` | 开发者镜像缓存（iOS 17–26 的经典镜像为 `ddi/personalized/`）；设了 `ICTL_DDI_DIR` 时不用此处 | 默认 | **否，不得分发** |
 | `wda/` | 签好名的 `WDA-signed.ipa` 与未签名包 `WDA-unsigned.ipa`（首次签名前从 Appium 官方 Release 下载并校验 sha256） | 默认 | 否 |
 | `secrets/passcodes/<UDID>` | 各设备独立存放的锁屏密码（仅开启自动解锁时，原子写入；旧版单文件 `secrets/passcode` 在仅连一台设备时认领：先改名为只属于这台的 `.legacy-for-<UDID>`，再硬链接发布，中断后只由这台做完；`secrets/passcodes.lock` 让认领和 `passcode clear --all` 串行） | 0600 | 否 |
 | `logs/` | 事件日志 `daemon.log`（超 5 MB 轮转 `.1`）；不再写入旧版 `UNLOCK-DISABLED` 影子文件（仅在从旧版本升级时做一次性迁移并删除） | 默认 | 否 |

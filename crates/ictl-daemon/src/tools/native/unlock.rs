@@ -4,6 +4,7 @@ use ictl_ui::View;
 use ictl_unlock::{LockCheck, Screen, ScreenError, ScreenResult};
 
 use super::super::*;
+use super::ax::{SpringBoardRotation, turn_springboard};
 
 /// After Home, how long the screen takes to wake before the swipe up (WDA's 1 s covers its slow queries)
 const NATIVE_WAKE_SETTLE: Duration = Duration::from_millis(500);
@@ -29,7 +30,7 @@ impl Daemon {
             disabled: cfg.disabled.clone(),
             timing: ictl_unlock::Timing { wake_settle: NATIVE_WAKE_SETTLE, ..cfg.timing },
         };
-        let mut screen = NativeScreen { d: self, g };
+        let mut screen = NativeScreen { d: self, g, pin: RotationPin::default() };
         let r = Box::pin(ictl_unlock::ensure_unlocked(&mut screen, &cfg)).await;
         if matches!(r, Ok(ictl_unlock::Outcome::Unlocked)) {
             // the lock screen is still sliding away: a tap now is lost (a tap by text right after unlocking did
@@ -44,33 +45,92 @@ impl Daemon {
 struct NativeScreen<'a> {
     d: &'a Daemon,
     g: &'a mut Inner,
+    /// The rotation the keys of the last read that could give the keypad are in: taps go by it
+    pin: RotationPin,
 }
 
-/// Reads the lock screen: with the HID session's screen stream open, the phone hides the lock screen and its
-/// passcode keypad from accessibility (one element, the app's, for every session; iPhone 15 Pro Max, iOS 27.2.1), so
-/// the session is closed first, and the elements come back a moment after. The next tap opens it again (about 0.5 s).
-/// Not before the last touch has landed ([`TOUCH_LANDS`])
-async fn read_lock_screen(d: &Daemon, g: &mut Inner) -> crate::error::Result<(elements::Source, ScreenSize, i64)> {
-    let was_open = g.session.tunnel.as_ref().is_some_and(ictl_device::Tunnel::hid_open);
-    if was_open && let Some(left) = touch_lands_in(g.session.hid.used.map(|t| t.elapsed())) {
-        tokio::time::sleep(left).await;
+/// The lock screen read put in screen points, as taps take them; returns the screen size it is in then.
+///
+/// On an iPhone held sideways the accessibility service gives SpringBoard's elements in the panel's portrait points:
+/// the passcode keypad came out turned a quarter, 1 2 3 up a column and 0 to the right of 8 (foldable iPhone19,4,
+/// inner display, iOS 27.2.1, SpringBoard's rotation measured as the screen showed it). Taps take screen points and
+/// turn them back by SpringBoard's rotation ([`Daemon::native_tap_with_rotation`]), so read as it came the keypad
+/// failed the phone keypad check (no key pressed), and a key tapped where the tree had it would have missed.
+/// Turned here by the same rotation, the keypad is a phone keypad again and each tap goes back to its key.
+/// iPads are turned in `ax_render` already; another app in front gives screen points; upright needs nothing.
+/// Read turned the wrong way, the keypad doesn't pass `ictl_ui::keypad`, so no key is pressed
+pub(super) fn lock_screen_on_screen(
+    src: &mut elements::Source,
+    size: ScreenSize,
+    rotation: Rotation,
+    is_ipad: bool,
+    springboard_front: bool,
+) -> ScreenSize {
+    if is_ipad || !springboard_front || rotation == Rotation::Portrait {
+        return size;
     }
-    crate::core::close_hid(g).await;
-    let t0 = Instant::now();
-    loop {
-        let read = Box::pin(d.ax_read(g, Duration::from_secs(3))).await?;
-        let shown = read.0.nodes().nth(1).is_some();
-        if shown || !was_open || t0.elapsed() >= LOCK_SCREEN_BACK {
-            tracing::debug!(
-                "lock screen read {:.0} ms after closing HID, elements shown: {shown}",
-                t0.elapsed().as_secs_f64() * 1000.0
-            );
-            // the next touch reopens HID no sooner than the gap after this read, as it used to (the read can take
-            // from 0.1 to 3 s)
-            g.session.hid.closed_at = Some(Instant::now());
-            return Ok(read);
+    let screen = rotation.orient(size);
+    turn_springboard(src, rotation, screen);
+    screen
+}
+
+/// SpringBoard's rotation that the keys a tap may go to were read in ([`lock_screen_on_screen`]).
+///
+/// Unlocking reads the keypad once and taps every digit at the points of that read, with the passcode field read
+/// between the taps. Only a read the keypad may come from sets it ([`Self::keys_read`], from
+/// `NativeScreen::read_keys`); a field read (`NativeScreen::read_turned`) doesn't, or a turn between two digits would
+/// be taken for the keys' rotation, and the next digit's point, still in the old rotation's screen points, would go to
+/// another key
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RotationPin {
+    /// No keypad read has run yet
+    #[default]
+    Unset,
+    /// The last keypad read had this rotation (its points are in this rotation's screen points)
+    Pinned(Rotation),
+    /// The last keypad read could not measure rotation, so neither `ax_render_with_rotation` nor
+    /// `lock_screen_on_screen` turned the tree: its points are unturned (panel portrait points), so only a `Portrait`
+    /// screen matches them
+    Unturned,
+}
+
+impl RotationPin {
+    /// A read whose elements may give the keypad: its points are in `rotation`'s screen points (`None`: unturned)
+    pub(super) fn keys_read(&mut self, rotation: Option<Rotation>) {
+        *self = match rotation {
+            Some(r) => Self::Pinned(r),
+            None => Self::Unturned,
+        };
+    }
+
+    /// The rotation a tap goes by: the one the keys were read in. An error, no touch, when the screen has turned since
+    /// or its rotation can't be read now: the keys aren't where the read had them, and a tap off its key may type
+    /// another digit. When the read was [`Self::Unturned`], only `Portrait` is accepted so unturned portrait
+    /// coordinates are never transformed as landscape
+    pub(super) fn for_tap(self, now: Option<Rotation>) -> Result<Option<Rotation>, String> {
+        match (self, now) {
+            (Self::Pinned(r), Some(n)) if r == n => Ok(Some(r)),
+            (Self::Pinned(r), Some(n)) => {
+                Err(format!("the screen turned since the lock screen was read ({r:?}, now {n:?}), no touch sent"))
+            }
+            (Self::Pinned(r), None) => {
+                Err(format!("the screen's rotation can't be read now (the lock screen was read {r:?}), no touch sent"))
+            }
+            (Self::Unturned, Some(Rotation::Portrait)) => Ok(Some(Rotation::Portrait)),
+            (Self::Unturned, Some(n)) => Err(format!(
+                "the lock screen was read without a rotation (unturned), but the screen is {n:?} now, no touch sent"
+            )),
+            (Self::Unturned, None) => Err(
+                "the screen's rotation can't be read now (the lock screen was read without a rotation), no touch sent"
+                    .to_owned(),
+            ),
+            (Self::Unset, n) => Ok(n),
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    /// Whether the last keypad read had no rotation and left the tree unturned
+    pub(super) fn is_unturned(self) -> bool {
+        matches!(self, Self::Unturned)
     }
 }
 
@@ -113,6 +173,78 @@ fn unavailable(e: impl std::error::Error + Send + Sync + 'static) -> ScreenError
     ScreenError::Unavailable(Box::new(e))
 }
 
+impl NativeScreen<'_> {
+    /// Measures SpringBoard's live rotation (retrying once after 100 ms on a missed lockdown reply) and records it so
+    /// [`Daemon::screen`] and [`Daemon::ax_render_with_rotation`] see the fresh orientation.
+    async fn live_rotation(&mut self) -> Option<Rotation> {
+        let mut rotation = self.d.native_rotation(self.g).await;
+        if rotation.is_none() {
+            // lockdown missed one answer: once more before leaving the tree unturned or refusing a tap
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            rotation = self.d.native_rotation(self.g).await;
+        }
+        if let Some(r) = rotation {
+            self.d.observe_rotation(self.g, r, crate::core::RotationSource::SpringBoard).await;
+        }
+        rotation
+    }
+
+    /// A read the keypad may come from (`elements`, `check_lock`): [`Self::read_turned`], and the rotation taps go
+    /// by pinned to it ([`RotationPin`])
+    async fn read_keys(&mut self) -> crate::error::Result<(elements::Source, ScreenSize)> {
+        let (src, size, rotation) = self.read_turned().await?;
+        self.pin.keys_read(rotation);
+        Ok((src, size))
+    }
+
+    /// Reads the lock screen in screen points ([`lock_screen_on_screen`]), measuring SpringBoard's rotation once for
+    /// both [`Daemon::ax_render_with_rotation`] and [`lock_screen_on_screen`] / [`RotationPin`].
+    ///
+    /// With the HID session's screen stream open, the phone hides the lock screen and its passcode keypad from
+    /// accessibility (one element, the app's, for every session; iPhone 15 Pro Max, iOS 27.2.1), so the session is
+    /// closed first (not before the last touch has landed, [`TOUCH_LANDS`]), and the elements come back a moment after.
+    /// Leaves the pin alone: the passcode field read between digits uses this, the keys tapped next being the ones
+    /// read before.
+    async fn read_turned(&mut self) -> crate::error::Result<(elements::Source, ScreenSize, Option<Rotation>)> {
+        let was_open = self.g.session.tunnel.as_ref().is_some_and(ictl_device::Tunnel::hid_open);
+        if was_open && let Some(left) = touch_lands_in(self.g.session.hid.used.map(|t| t.elapsed())) {
+            tokio::time::sleep(left).await;
+        }
+        crate::core::close_hid(self.g).await;
+        let t0 = Instant::now();
+        let is_ipad = self.g.conn.info.as_ref().is_some_and(|i| i.product_type.starts_with("iPad"));
+        loop {
+            let snap = Box::pin(self.d.ax_snapshot(self.g, Duration::from_secs(3), true)).await?;
+            // While the lock screen is still coming back after closing HID, a bare app element with no children or
+            // overlays cannot produce > 1 node — wait before spending a lockdown rotation query.
+            if snap.app.len() <= 1 && snap.overlays.is_empty() && was_open && t0.elapsed() < LOCK_SCREEN_BACK {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                continue;
+            }
+            let rotation = self.live_rotation().await;
+            let (mut src, size, _) =
+                Box::pin(self.d.ax_render_with_rotation(self.g, &snap, SpringBoardRotation::Measured(rotation)))
+                    .await?;
+            let shown = src.nodes().nth(1).is_some();
+            if shown || !was_open || t0.elapsed() >= LOCK_SCREEN_BACK {
+                tracing::debug!(
+                    "lock screen read {:.0} ms after closing HID, elements shown: {shown}",
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+                // the next touch reopens HID no sooner than the gap after this read, as it used to (the read can take
+                // from 0.1 to 3 s)
+                self.g.session.hid.closed_at = Some(Instant::now());
+                let size = match rotation {
+                    Some(r) => lock_screen_on_screen(&mut src, size, r, is_ipad, snap.springboard_front),
+                    None => size,
+                };
+                return Ok((src, size, rotation));
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+}
+
 impl Screen for NativeScreen<'_> {
     // nothing to set: no waits as WDA's
     type Waits = ();
@@ -128,8 +260,15 @@ impl Screen for NativeScreen<'_> {
 
     async fn check_lock(&mut self, _reported: Option<bool>, _strict: bool) -> ScreenResult<LockCheck> {
         let locked = self.d.native_locked(self.g).await.map_err(unavailable)?;
-        let tree = if locked { read_lock_screen(self.d, self.g).await.ok().map(|(src, _, _)| src) } else { None };
-        Ok(LockCheck { locked, uncertain: false, tree })
+        let (tree, view) = if locked {
+            match self.read_keys().await {
+                Ok((src, size)) => (Some(src), Some(View::from(size))),
+                Err(_) => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        Ok(LockCheck { locked, uncertain: false, tree, view })
     }
 
     async fn quick_waits(&mut self) -> ScreenResult<Option<()>> {
@@ -150,7 +289,9 @@ impl Screen for NativeScreen<'_> {
     }
 
     async fn view(&mut self) -> ScreenResult<View> {
-        self.d.screen(self.g).await.map(View::from).map_err(unavailable)
+        let rot = self.live_rotation().await;
+        let size = self.d.screen(self.g).await.map_err(unavailable)?;
+        Ok(View::from(rot.map_or(size, |r| r.orient(size))))
     }
 
     async fn swipe(&mut self, from: (f64, f64), to: (f64, f64), ms: u64) -> ScreenResult<()> {
@@ -161,18 +302,26 @@ impl Screen for NativeScreen<'_> {
     }
 
     async fn tap(&mut self, x: f64, y: f64, _press_ms: u64) -> ScreenResult<()> {
-        self.d.native_tap(self.g, x, y).await.map_err(step)?;
+        let now = match self.live_rotation().await {
+            Some(r) => Some(r),
+            None if self.pin.is_unturned() => self.d.hid_touch_rotation(self.g).await.ok(),
+            None => None,
+        };
+        let rotation = self.pin.for_tap(now).map_err(|e| step(std::io::Error::other(e)))?;
+        self.d.native_tap_with_rotation(self.g, x, y, rotation).await.map_err(step)?;
         touch_arrived(self.g).await;
         Ok(())
     }
 
     async fn elements(&mut self) -> ScreenResult<Vec<elements::Element>> {
-        let (src, size, _) = read_lock_screen(self.d, self.g).await.map_err(step)?;
+        let (src, size) = self.read_keys().await.map_err(step)?;
         Ok(Tree::of(&src, size).elements)
     }
 
     async fn passcode_field(&mut self) -> ScreenResult<Option<(u32, u32)>> {
-        Ok(elements::passcode_field(&self.elements().await?))
+        // between digits: the keys tapped next are still the ones read before, so this read doesn't pin
+        let (src, size, _) = self.read_turned().await.map_err(step)?;
+        Ok(elements::passcode_field(&Tree::of(&src, size).elements))
     }
 
     fn reads_cheaply(&self) -> bool {

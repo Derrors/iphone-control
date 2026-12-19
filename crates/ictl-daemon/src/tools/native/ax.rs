@@ -189,6 +189,16 @@ impl AxCall for AxFrontmostPidCall {
     }
 }
 
+/// How [`Daemon::ax_render_with_rotation`] obtains SpringBoard's rotation when turning SpringBoard elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SpringBoardRotation {
+    /// Measure (or use the short cache) via [`Daemon::springboard_rotation`]
+    Measure,
+    /// Reuse a live rotation already measured for this read (avoids a second lockdown query and keeps the rendered
+    /// tree and [`super::unlock::RotationPin`] in lockstep)
+    Measured(Option<Rotation>),
+}
+
 impl Daemon {
     /// Runs one remoteAXService call on the device tunnel with unified recovery: closes the AX session on any
     /// error, drops and rebuilds the tunnel once on a tunnel-level timeout, and restarts `axauditd` once (when
@@ -317,10 +327,21 @@ impl Daemon {
     }
 
     /// A read as an element tree like WDA's, the screen (as turned now) and the frontmost app's process
-    async fn ax_render(
+    pub(super) async fn ax_render(
         &self,
         g: &mut Inner,
         s: &ictl_device::ax::AxScreen,
+    ) -> crate::error::Result<(elements::Source, ScreenSize, i64)> {
+        self.ax_render_with_rotation(g, s, SpringBoardRotation::Measure).await
+    }
+
+    /// Like [`Self::ax_render`], with caller-supplied SpringBoard rotation control ([`SpringBoardRotation`]) so
+    /// lock-screen reads measure rotation once and apply the same value to rendering and tap pinning.
+    pub(super) async fn ax_render_with_rotation(
+        &self,
+        g: &mut Inner,
+        s: &ictl_device::ax::AxScreen,
+        springboard_rotation: SpringBoardRotation,
     ) -> crate::error::Result<(elements::Source, ScreenSize, i64)> {
         // On an iPad that isn't held upright, SpringBoard (home screen, lock screen, Touch ID prompt) gives its
         // elements in the panel's own portrait coordinates, while the app element and every other app give screen
@@ -334,7 +355,10 @@ impl Daemon {
         let has_overlays = s.overlays.iter().any(|e| e.traits & ictl_ax::tree::trait_bit::STATUS_BAR == 0);
         let is_ipad = g.conn.info.as_ref().is_some_and(|i| i.product_type.starts_with("iPad"));
         let springboard_turn = if is_ipad && (s.springboard_front || has_overlays) {
-            self.springboard_rotation(g, turned).await
+            match springboard_rotation {
+                SpringBoardRotation::Measure => self.springboard_rotation(g, turned).await,
+                SpringBoardRotation::Measured(r) => r,
+            }
         } else {
             None
         };
@@ -1090,7 +1114,8 @@ fn turn_overlay_elements(overlays: &[ictl_ax::Element], rot: Rotation, screen: S
         .collect()
 }
 
-/// SpringBoard's tree on an iPad turned `rot` (its elements in the panel's portrait coordinates) put in screen
+/// SpringBoard's tree on an iPad turned `rot`, or an iPhone's lock screen held sideways
+/// ([`super::unlock::lock_screen_on_screen`]), its elements in the panel's portrait coordinates, put in screen
 /// coordinates. The application element is already in them, and so are other apps' trees.
 pub(super) fn turn_springboard(source: &mut elements::Source, rot: Rotation, screen: ScreenSize) {
     fn turn(n: &mut ictl_ui::Node, rot: Rotation, screen: ScreenSize) {

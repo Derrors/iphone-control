@@ -18,6 +18,20 @@ const PAD: [(i64, i64); 10] = [
     (330, 600), // 9
 ];
 const DELETE_KEY: (i64, i64) = (330, 700);
+/// The keypad of a foldable iPhone held sideways as the daemon logged it (iPhone19,4, iOS 27.2.1), in the panel's
+/// portrait points: 1 2 3 up a column, 0 right of 8. A screen that hands it over unturned must get no key pressed
+const SIDEWAYS_UNTURNED_PAD: [(i64, i64); 10] = [
+    (526, 476),
+    (238, 578),
+    (238, 476),
+    (238, 374),
+    (334, 578),
+    (334, 476),
+    (334, 374),
+    (430, 578),
+    (430, 476),
+    (430, 374),
+];
 const USE_PASSCODE_KEY: (i64, i64) = (215, 520);
 
 fn step_err(msg: &'static str) -> ScreenError {
@@ -76,8 +90,14 @@ fn elem(kind: &str, label: impl Into<String>, value: impl Into<String>, center: 
     e
 }
 
-fn keypad_elements(total: u32, entered: u32, with_delete: bool, with_field: bool) -> Vec<elements::Element> {
-    let mut els: Vec<elements::Element> = (0..10).map(|d| elem("Key", d.to_string(), "", PAD[d])).collect();
+fn keypad_elements(
+    pad: &[(i64, i64); 10],
+    total: u32,
+    entered: u32,
+    with_delete: bool,
+    with_field: bool,
+) -> Vec<elements::Element> {
+    let mut els: Vec<elements::Element> = (0..10).map(|d| elem("Key", d.to_string(), "", pad[d])).collect();
     if with_delete {
         els.push(elem("Button", "删除", "", DELETE_KEY));
     }
@@ -137,7 +157,7 @@ enum TapTarget {
     Other(i64, i64),
 }
 
-fn classify_tap(x: f64, y: f64) -> TapTarget {
+fn classify_tap(pad: &[(i64, i64); 10], x: f64, y: f64) -> TapTarget {
     let pt = (x.round() as i64, y.round() as i64);
     if pt == DELETE_KEY {
         return TapTarget::Delete;
@@ -145,7 +165,7 @@ fn classify_tap(x: f64, y: f64) -> TapTarget {
     if pt == USE_PASSCODE_KEY {
         return TapTarget::UsePasscode;
     }
-    for (d, p) in PAD.iter().enumerate() {
+    for (d, p) in pad.iter().enumerate() {
         if *p == pt {
             return TapTarget::Digit(d as u8);
         }
@@ -197,6 +217,8 @@ struct MockScreen {
     /// When true, `elements()` returns only a `SecureTextField` with no keypad (testing field-present guard)
     field_only_in_elements: bool,
     invalid_layout: bool,
+    /// Where the keypad's digit keys are ([`PAD`] unless a test sets another layout)
+    pad: [(i64, i64); 10],
     keypad_visible: bool,
     /// When set, `elements()` hides keypad for the first N calls (for `reads_cheaply` polling)
     elements_until_keypad: usize,
@@ -263,6 +285,7 @@ impl MockScreen {
             post_space_waits: Vec::new(),
             field_only_in_elements: false,
             invalid_layout: false,
+            pad: PAD,
             keypad_visible: false,
             elements_until_keypad: 0,
             flag: Some(flag),
@@ -341,7 +364,7 @@ impl Screen for MockScreen {
         if let Some(res) = self.check_lock_queue.pop_front() {
             return res;
         }
-        Ok(LockCheck { locked: reported.unwrap_or(self.locked), uncertain: false, tree: None })
+        Ok(LockCheck { locked: reported.unwrap_or(self.locked), uncertain: false, tree: None, view: None })
     }
 
     async fn quick_waits(&mut self) -> ScreenResult<Option<u32>> {
@@ -397,7 +420,7 @@ impl Screen for MockScreen {
     }
 
     async fn tap(&mut self, x: f64, y: f64, press_ms: u64) -> ScreenResult<()> {
-        let target = classify_tap(x, y);
+        let target = classify_tap(&self.pad, x, y);
         let disabled_at_tap = self.flag.as_ref().is_some_and(DeviceFlag::is_disabled);
         self.taps.push(TapRecord { target: target.clone(), press_ms, disabled_at_tap });
 
@@ -496,7 +519,13 @@ impl Screen for MockScreen {
             return Ok(invalid_layout_keypad(self.field_total));
         }
         let with_delete = self.with_delete && !self.hide_delete_on_round.contains(&self.current_round);
-        Ok(keypad_elements(self.field_total, self.entered.len() as u32, with_delete, self.with_field_in_elements))
+        Ok(keypad_elements(
+            &self.pad,
+            self.field_total,
+            self.entered.len() as u32,
+            with_delete,
+            self.with_field_in_elements,
+        ))
     }
 
     async fn passcode_field(&mut self) -> ScreenResult<Option<(u32, u32)>> {
@@ -1149,8 +1178,8 @@ async fn mid_entry_field_reset_or_missing_is_treated_as_possible_submission() {
         let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
         screen.digit_faults = vec![(3, DigitFault::VanishField)];
         // First check_lock is post-swipe (still locked), second is confirmation (unlocked)
-        screen.check_lock_queue.push_back(Ok(LockCheck { locked: true, uncertain: false, tree: None }));
-        screen.check_lock_queue.push_back(Ok(LockCheck { locked: false, uncertain: false, tree: None }));
+        screen.check_lock_queue.push_back(Ok(LockCheck { locked: true, uncertain: false, tree: None, view: None }));
+        screen.check_lock_queue.push_back(Ok(LockCheck { locked: false, uncertain: false, tree: None, view: None }));
 
         assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
         assert_eq!(screen.digit_taps(), vec![1, 2, 3]);
@@ -1250,7 +1279,7 @@ async fn confirm_lock_check_errors_are_treated_as_still_locked() {
     {
         let env = TempCfg::new(Some("1234"));
         let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
-        screen.check_lock_queue.push_back(Ok(LockCheck { locked: true, uncertain: false, tree: None }));
+        screen.check_lock_queue.push_back(Ok(LockCheck { locked: true, uncertain: false, tree: None, view: None }));
         screen.check_lock_queue.push_back(Err(step_err("transient 1")));
         screen.check_lock_queue.push_back(Err(other_err("transient 2")));
         // Next poll falls through to live state (unlocked).
@@ -1263,7 +1292,7 @@ async fn confirm_lock_check_errors_are_treated_as_still_locked() {
     {
         let env = TempCfg::new(Some("1234"));
         let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
-        screen.check_lock_queue.push_back(Ok(LockCheck { locked: true, uncertain: false, tree: None }));
+        screen.check_lock_queue.push_back(Ok(LockCheck { locked: true, uncertain: false, tree: None, view: None }));
         for _ in 0..100 {
             screen.check_lock_queue.push_back(Err(other_err("lock check failed")));
         }
@@ -1357,7 +1386,7 @@ async fn ensure_unlocked_gating_unavailable_untrusted_uncertain_and_dismissed_co
         let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
         screen.locked = false;
         screen.trusted = false;
-        screen.check_lock_queue.push_back(Ok(LockCheck { locked: false, uncertain: true, tree: None }));
+        screen.check_lock_queue.push_back(Ok(LockCheck { locked: false, uncertain: true, tree: None, view: None }));
         assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::NotLocked);
         assert_eq!(screen.quick_waits_calls, 0);
     }
@@ -1370,8 +1399,8 @@ async fn ensure_unlocked_gating_unavailable_untrusted_uncertain_and_dismissed_co
         screen.trusted = false;
         // Pre-unlock check_lock(Some(false), false) returns uncertain; post-swipe check_lock(None, false) also
         // returns uncertain (must NOT short-circuit to Unlocked without entering passcode).
-        screen.check_lock_queue.push_back(Ok(LockCheck { locked: false, uncertain: true, tree: None }));
-        screen.check_lock_queue.push_back(Ok(LockCheck { locked: false, uncertain: true, tree: None }));
+        screen.check_lock_queue.push_back(Ok(LockCheck { locked: false, uncertain: true, tree: None, view: None }));
+        screen.check_lock_queue.push_back(Ok(LockCheck { locked: false, uncertain: true, tree: None, view: None }));
         assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
         assert_eq!(screen.check_lock_calls[0], (Some(false), false));
         assert_eq!(screen.check_lock_calls[1], (None, false));
@@ -1393,7 +1422,7 @@ async fn ensure_unlocked_gating_unavailable_untrusted_uncertain_and_dismissed_co
     {
         let env = TempCfg::new(Some("1234"));
         let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
-        screen.check_lock_queue.push_back(Ok(LockCheck { locked: false, uncertain: false, tree: None }));
+        screen.check_lock_queue.push_back(Ok(LockCheck { locked: false, uncertain: false, tree: None, view: None }));
         assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
         assert!(screen.taps.is_empty());
         assert!(!env.cfg.disabled_by_failure());
@@ -1411,6 +1440,7 @@ async fn check_tree_reuse_fallback_refetch_invalid_layout_and_reads_cheaply() {
             locked: true,
             uncertain: false,
             tree: Some(keypad_source(4, 0, true)),
+            view: None,
         }));
         assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
         assert_eq!(screen.elements_calls, 0);
@@ -1425,6 +1455,7 @@ async fn check_tree_reuse_fallback_refetch_invalid_layout_and_reads_cheaply() {
             locked: true,
             uncertain: false,
             tree: Some(keypad_source(4, 0, false)),
+            view: None,
         }));
         assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
         assert_eq!(screen.elements_calls, 1);
@@ -1493,5 +1524,98 @@ async fn restore_waits_error_does_not_mask_outcome_and_passcode_validation() {
         let env = TempCfg::new(Some(bad));
         let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
         assert!(matches!(ensure_unlocked(&mut screen, &env.cfg).await, Err(UnlockError::NotDigits)), "bad={bad:?}");
+    }
+}
+
+/// The sideways keypad left in the panel's portrait points (the screen didn't turn it) is no phone keypad: no round
+/// presses any key, and nothing counts against the passcode
+#[tokio::test]
+async fn sideways_keypad_left_unturned_types_nothing() {
+    let env = TempCfg::new(Some("123456"));
+    let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
+    screen.pad = SIDEWAYS_UNTURNED_PAD;
+    let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
+    assert!(matches!(err, UnlockError::NoKeypad), "{err:?}");
+    assert!(screen.taps.is_empty(), "{:?}", screen.taps);
+    assert!(!env.cfg.disabled_by_failure());
+}
+
+/// When the phone turned after `view()` (stale portrait `430x932`), `check_lock()` carries the rotated read's
+/// `view` (`932x430`) so `Tree::of` does not clip keys/buttons past x=430.
+#[tokio::test]
+async fn check_lock_view_overrides_stale_round_view_for_tree_clipping() {
+    // Landscape keypad on a 932x430 screen: columns 2 & 3 (and 0) lie at x > 430, which a stale 430x932 view clips.
+    let landscape_pad: [(i64, i64); 10] = [
+        (466, 360), // 0
+        (366, 150), // 1
+        (466, 150), // 2
+        (566, 150), // 3
+        (366, 220), // 4
+        (466, 220), // 5
+        (566, 220), // 6
+        (366, 290), // 7
+        (466, 290), // 8
+        (566, 290), // 9
+    ];
+    let landscape_size = elements::ScreenSize { width: 932.0, height: 430.0 };
+    let build_source = || {
+        let mut children: Vec<elements::Node> = landscape_pad
+            .iter()
+            .enumerate()
+            .map(|(d, (cx, cy))| elements::Node {
+                kind: "Key".into(),
+                label: d.to_string(),
+                frame: elements::Rect { x: (*cx - 30) as f64, y: (*cy - 30) as f64, w: 60.0, h: 60.0 },
+                ..Default::default()
+            })
+            .collect();
+        children.push(elements::Node {
+            kind: "SecureTextField".into(),
+            value: "共4位数，已输入0位".into(),
+            frame: elements::Rect { x: 350.0, y: 80.0, w: 230.0, h: 30.0 },
+            ..Default::default()
+        });
+        elements::Source {
+            roots: vec![elements::Node {
+                kind: "Application".into(),
+                name: "SpringBoard".into(),
+                frame: elements::Rect { x: 0.0, y: 0.0, w: landscape_size.width, h: landscape_size.height },
+                children,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    };
+
+    // With `view: Some(landscape_size)`, `check.tree` is parsed in the landscape view: 0 extra `elements()` reads.
+    {
+        let env = TempCfg::new(Some("1234"));
+        let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
+        screen.pad = landscape_pad;
+        screen.check_lock_queue.push_back(Ok(LockCheck {
+            locked: true,
+            uncertain: false,
+            tree: Some(build_source()),
+            view: Some(elements::View::from(landscape_size)),
+        }));
+        assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert_eq!(screen.elements_calls, 0);
+        assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4]);
+    }
+
+    // Without `check.view` (`None`), stale portrait `view()` clips the right columns (x > 430), forcing a re-read.
+    {
+        let env = TempCfg::new(Some("1234"));
+        let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
+        screen.pad = landscape_pad;
+        screen.check_lock_queue.push_back(Ok(LockCheck {
+            locked: true,
+            uncertain: false,
+            tree: Some(build_source()),
+            view: None,
+        }));
+        assert_eq!(ensure_unlocked(&mut screen, &env.cfg).await.unwrap(), Outcome::Unlocked);
+        assert_eq!(screen.elements_calls, 1);
+        assert_eq!(screen.digit_taps(), vec![1, 2, 3, 4]);
     }
 }

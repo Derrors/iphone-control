@@ -1,0 +1,1615 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>iphone-control · Give your AI agent a real iPhone</title>
+<meta name="description" content="iphone-control is a single Rust binary that controls real iPhones and iPads over USB or Wi-Fi on Linux and macOS, letting AI agents like Claude Code and Codex drive real devices through MCP. No Xcode, no paid developer account, no jailbreak — and from iOS 27 on, no Apple ID either.">
+<meta name="keywords" content="iphone-control,iPhone automation,iOS automation,MCP,AI agent,Claude Code,Codex,WebDriverAgent,CoreDevice,HID,USB,Wi-Fi,Rust">
+<meta name="author" content="Derrors">
+<meta name="theme-color" content="#F04A1E">
+<meta name="color-scheme" content="light">
+<link rel="canonical" href="https://derrors.github.io/iphone-control/en/">
+<link rel="alternate" hreflang="zh-CN" href="https://derrors.github.io/iphone-control/">
+<link rel="alternate" hreflang="en" href="https://derrors.github.io/iphone-control/en/">
+<link rel="alternate" hreflang="x-default" href="https://derrors.github.io/iphone-control/en/">
+<!-- When deploying to a custom domain or subpath, update the absolute og/canonical URLs below too -->
+<link rel="icon" type="image/svg+xml" href="../assets/crab.svg">
+<link rel="icon" type="image/png" sizes="192x192" href="../assets/icon-192.png">
+<link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<link rel="manifest" href="../site.webmanifest">
+<!-- Open Graph -->
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="iphone-control">
+<meta property="og:locale" content="en_US">
+<meta property="og:title" content="iphone-control · Give your AI agent a real iPhone">
+<meta property="og:description" content="Let Claude Code, Codex and other AI agents operate real iPhones and iPads over USB / Wi-Fi. A single Rust binary, no Xcode, no jailbreak, and no Apple ID on iOS 27+.">
+<meta property="og:url" content="https://derrors.github.io/iphone-control/en/">
+<meta property="og:image" content="https://derrors.github.io/iphone-control/assets/og-en.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="iphone-control: a Mechanical Crab holding an iPhone with a winking face, with the tagline Give your AI agent a real iPhone">
+<!-- Twitter -->
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="iphone-control · Give your AI agent a real iPhone">
+<meta name="twitter:description" content="AI agents operate real iPhones and iPads over USB / Wi-Fi. A single Rust binary, no Xcode, no jailbreak.">
+<meta name="twitter:image" content="https://derrors.github.io/iphone-control/assets/og-en.jpg">
+<!-- Structured data -->
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "iphone-control",
+  "alternateName": "iphone-control MCP server",
+  "url": "https://derrors.github.io/iphone-control/en/",
+  "downloadUrl": "https://github.com/Derrors/iphone-control/releases/latest",
+  "codeRepository": "https://github.com/Derrors/iphone-control",
+  "license": "https://github.com/Derrors/iphone-control/blob/main/LICENSE",
+  "version": "0.5.2",
+  "applicationCategory": "DeveloperApplication",
+  "operatingSystem": ["Linux", "macOS"],
+  "inLanguage": "en",
+  "description": "A Rust binary that controls real iPhones and iPads over USB or Wi-Fi and lets AI agents operate them through MCP. No Xcode, no paid account, no jailbreak; no Apple ID needed on iOS 27+.",
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+}
+</script>
+<script>document.documentElement.classList.add('js');</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo+Black&amp;family=JetBrains+Mono:wght@500;700&amp;family=Noto+Sans+SC:wght@400;500;700;900&amp;display=swap" rel="stylesheet">
+<style>
+/* ============================================================
+   Mech Crab · toy-industrial Design System
+   ============================================================ */
+:root{
+  --orange:#F04A1E;
+  --orange-bright:#FA4214;
+  --orange-deep:#C9340F;
+  --ink:#17150F;
+  --ink-2:#211D14;
+  --ink-3:#2A251B;
+  --cream:#F7EFE2;
+  --paper:#FCF7EC;
+  --cream-dim:#EFE5D2;
+  --steel:#7A7468;
+  --steel-text:#5C564A;
+  --rivet:#C9C2B4;
+  --yellow:#F6C445;
+  --yellow-deep:#EFB02A;
+  --font-display:"Archivo Black","Noto Sans SC","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  --font-body:"Noto Sans SC","PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --font-mono:"JetBrains Mono",ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+  --bw:3px;
+  --sh:10px 10px 0 var(--ink);
+  --sh-sm:6px 6px 0 var(--ink);
+  --sh-xs:4px 4px 0 var(--ink);
+  --wrap:1240px;
+}
+*,*::before,*::after{box-sizing:border-box;}
+html{scroll-behavior:smooth;-webkit-text-size-adjust:100%;}
+body{
+  margin:0;
+  font-family:var(--font-body);
+  font-size:16.5px;
+  line-height:1.8;
+  color:var(--ink);
+  background:var(--cream);
+  overflow-x:clip;
+  -webkit-font-smoothing:antialiased;
+  text-rendering:optimizeLegibility;
+}
+img,svg{max-width:100%;display:block;}
+a{color:inherit;}
+button{font-family:inherit;}
+::selection{background:var(--yellow);color:var(--ink);}
+section[id]{scroll-margin-top:86px;}
+
+:focus-visible{outline:3px solid var(--ink);outline-offset:3px;border-radius:6px;}
+.on-dark :focus-visible,.footer :focus-visible,.cta :focus-visible{outline-color:var(--yellow);}
+
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0;}
+.skip-link{position:absolute;left:14px;top:-60px;z-index:200;background:var(--yellow);color:var(--ink);border:3px solid var(--ink);border-radius:12px;padding:10px 18px;font-weight:900;text-decoration:none;transition:top .15s ease;}
+.skip-link:focus{top:14px;}
+
+.wrap{width:min(var(--wrap),calc(100% - 44px));margin-inline:auto;}
+
+/* ---------- Buttons ---------- */
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:.55em;
+  font-family:var(--font-body);font-weight:900;font-size:16.5px;line-height:1.2;
+  padding:15px 26px;border-radius:14px;border:3px solid var(--ink);
+  text-decoration:none;cursor:pointer;white-space:nowrap;
+  box-shadow:var(--sh-sm);
+  transition:transform .14s cubic-bezier(.2,.9,.3,1.5),box-shadow .14s ease,background .2s ease;
+}
+.btn svg{width:19px;height:19px;flex:none;}
+.btn:hover{transform:translate(-2px,-2px);box-shadow:8px 8px 0 var(--ink);}
+.btn:active{transform:translate(4px,4px);box-shadow:2px 2px 0 var(--ink);}
+.btn-ink{background:var(--ink);color:var(--paper);}
+.btn-ink:hover{background:var(--ink-3);}
+.btn-orange{background:var(--orange);color:var(--ink);}
+.btn-orange:hover{background:var(--orange-bright);}
+.btn-cream{background:var(--paper);color:var(--ink);}
+.btn-cream:hover{background:#fff;}
+.btn-sm{padding:10px 17px;font-size:14.5px;border-radius:11px;box-shadow:var(--sh-xs);}
+.btn-sm:hover{box-shadow:6px 6px 0 var(--ink);}
+.btn-sm:active{box-shadow:1px 1px 0 var(--ink);}
+
+/* ---------- Section headings ---------- */
+.sec{padding:clamp(66px,8.5vw,112px) 0;}
+.sec-tag{
+  display:inline-flex;align-items:center;gap:9px;
+  font-family:var(--font-mono);font-size:12.5px;font-weight:700;letter-spacing:.2em;
+  background:var(--ink);color:var(--cream);
+  padding:8px 15px;border-radius:9px;border:2.5px solid var(--ink);
+}
+.sec-tag .dot{width:8px;height:8px;border-radius:50%;background:var(--orange);box-shadow:0 0 0 2px rgba(240,74,30,.35);}
+.sec-title{
+  font-family:var(--font-display);font-weight:400;
+  font-size:clamp(31px,4.5vw,56px);line-height:1.12;letter-spacing:-.015em;
+  margin:20px 0 16px;color:var(--ink);
+}
+.sec-title .hl{
+  background:var(--yellow);color:var(--ink);text-shadow:none;
+  padding:0 .14em;margin-right:.12em;border:3px solid var(--ink);border-radius:10px;
+  box-shadow:5px 5px 0 var(--ink);display:inline-block;transform:rotate(-1deg);
+}
+.sec-title{text-wrap:balance;}
+.sec-sub{font-size:clamp(16px,1.5vw,17.5px);color:var(--steel-text);max-width:700px;margin:0;}
+.sec-head{margin-bottom:clamp(38px,5vw,62px);}
+.sec-head.center{text-align:center;}
+.sec-head.center .sec-sub{margin-inline:auto;}
+
+/* Sawtooth divider */
+.saw-line{height:13px;background-repeat:repeat-x;background-size:24px 12px;background-position:left center;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='12' viewBox='0 0 24 12'%3E%3Cpath d='M0 12L12 0l12 12' fill='none' stroke='%2317150F' stroke-width='3'/%3E%3C/svg%3E");}
+.saw-line.light{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='12' viewBox='0 0 24 12'%3E%3Cpath d='M0 12L12 0l12 12' fill='none' stroke='%23F7EFE2' stroke-width='3'/%3E%3C/svg%3E");}
+
+/* ============================================================
+   Navigation
+   ============================================================ */
+.nav{
+  position:sticky;top:0;z-index:100;
+  background:var(--cream);border-bottom:3px solid var(--ink);
+}
+.nav-inner{display:flex;align-items:center;gap:14px;height:70px;}
+.brand{display:inline-flex;align-items:center;gap:11px;text-decoration:none;flex:none;}
+.brand img{width:40px;height:40px;border-radius:11px;border:2.5px solid var(--ink);box-shadow:2.5px 2.5px 0 var(--ink);}
+.brand-name{font-family:var(--font-display);font-size:21px;letter-spacing:-.02em;color:var(--ink);}
+.nav-links{display:flex;gap:2px;margin-left:22px;}
+.nav-links a{
+  text-decoration:none;font-weight:700;font-size:15px;color:var(--ink);white-space:nowrap;
+  padding:8px 12px;border-radius:10px;border:2.5px solid transparent;
+  transition:background .15s,border-color .15s,transform .15s;
+}
+.nav-links a:hover{background:var(--yellow);border-color:var(--ink);transform:translateY(-1px);}
+.nav-actions{margin-left:auto;display:flex;align-items:center;gap:10px;}
+.nav-toggle{
+  display:none;width:46px;height:44px;border:3px solid var(--ink);border-radius:12px;
+  background:var(--paper);box-shadow:var(--sh-xs);cursor:pointer;place-items:center;
+}
+.nav-toggle span{display:block;width:20px;height:2.6px;background:var(--ink);border-radius:2px;position:relative;}
+.nav-toggle span::before,.nav-toggle span::after{content:"";position:absolute;left:0;width:20px;height:2.6px;background:var(--ink);border-radius:2px;}
+.nav-toggle span::before{top:-6.5px;}
+.nav-toggle span::after{top:6.5px;}
+.mobile-menu{display:none;position:absolute;top:100%;left:0;right:0;background:var(--cream);border-bottom:3px solid var(--ink);padding:10px 22px 22px;box-shadow:0 14px 0 rgba(23,21,15,.18);}
+.lang-link{
+  display:inline-flex;align-items:center;justify-content:center;min-width:46px;height:42px;padding:0 13px;flex:none;
+  font-family:var(--font-display);font-weight:900;font-size:14px;letter-spacing:.08em;text-decoration:none;color:var(--ink);
+  background:var(--paper);border:2.5px solid var(--ink);border-radius:11px;box-shadow:var(--sh-xs);
+  transition:background .15s,transform .15s;
+}
+.lang-link:hover{background:var(--yellow);transform:translateY(-1px);}
+.lang-link[aria-current="true"]{background:var(--ink);color:var(--cream);}
+.mobile-menu.open{display:block;}
+.mobile-menu a{display:block;text-decoration:none;font-weight:900;font-size:17px;padding:14px 6px;border-bottom:2px dashed var(--rivet);}
+.mobile-menu a:last-of-type{border-bottom:0;}
+.mobile-menu .mm-actions{display:flex;gap:12px;margin-top:16px;flex-wrap:wrap;}
+
+/* ============================================================
+   HERO
+   ============================================================ */
+.hero{
+  position:relative;overflow:hidden;
+  background:linear-gradient(158deg,#F64C20 0%,#F0441C 48%,#DF3B14 100%);
+  border-bottom:3px solid var(--ink);
+  padding:clamp(34px,4.4vw,48px) 0 clamp(40px,5vw,64px);
+}
+.hero::before{
+  content:"";position:absolute;inset:0;pointer-events:none;
+  background-image:radial-gradient(rgba(23,21,15,.17) 2.1px,transparent 2.6px);
+  background-size:27px 27px;
+  -webkit-mask-image:radial-gradient(ellipse 85% 72% at 50% 26%,#000 30%,transparent 78%);
+  mask-image:radial-gradient(ellipse 85% 72% at 50% 26%,#000 30%,transparent 78%);
+}
+.hero-ghost{
+  position:absolute;left:50%;bottom:-0.16em;transform:translateX(-50%);
+  font-family:var(--font-display);font-size:clamp(78px,16.5vw,250px);line-height:1;
+  white-space:nowrap;color:transparent;-webkit-text-stroke:2.5px rgba(23,21,15,.16);
+  pointer-events:none;user-select:none;z-index:0;
+}
+.hero-inner{position:relative;z-index:1;display:flex;flex-direction:column;align-items:center;text-align:center;}
+.hero-kicker{
+  display:inline-flex;align-items:center;gap:10px;
+  font-family:var(--font-mono);font-size:12.5px;font-weight:700;letter-spacing:.22em;
+  background:var(--ink);color:var(--cream);padding:9px 18px;border-radius:999px;
+  box-shadow:5px 5px 0 var(--paper);
+}
+.hero-kicker .bolt{width:13px;height:13px;color:var(--yellow);}
+.hero-title{
+  margin:18px 0 0;
+  font-family:var(--font-display);font-weight:400;
+  font-size:clamp(37px,5.4vw,72px);line-height:1.08;letter-spacing:-.02em;
+  color:var(--paper);
+  text-shadow:5px 5px 0 var(--ink);
+  max-width:1050px;
+}
+.marker{
+  display:inline-block;background:var(--yellow);color:var(--ink);
+  -webkit-text-shadow:none;text-shadow:none;
+  border:3px solid var(--ink);border-radius:12px;padding:0 .16em .04em;
+  box-shadow:6px 6px 0 var(--ink);transform:rotate(-1.2deg);
+}
+.hero-sub{
+  margin:20px auto 0;max-width:880px;
+  background:rgba(252,247,236,.97);border:3px solid var(--ink);border-radius:19px;
+  padding:15px 25px;color:var(--ink);font-size:clamp(15.5px,1.4vw,16.5px);line-height:1.8;
+  box-shadow:9px 9px 0 var(--ink);text-align:center;
+}
+.hero-cta{display:flex;gap:18px;flex-wrap:wrap;justify-content:center;margin-top:24px;}
+.hero-doclink{margin-top:14px;font-family:var(--font-mono);font-size:13.5px;font-weight:700;letter-spacing:.06em;}
+.hero-doclink a{color:#0E0C07;font-weight:800;text-decoration:underline;text-decoration-thickness:2.5px;text-underline-offset:5px;}
+.hero-doclink a:hover{color:#6E1C08;}
+
+/* Crab stage */
+.stage{position:relative;width:min(352px,76vw);margin-top:clamp(34px,4vw,52px);}
+.crab-card{
+  position:relative;border:4px solid var(--ink);border-radius:30px;overflow:hidden;
+  background:var(--orange-bright);box-shadow:15px 15px 0 var(--ink);
+  transform:rotate(-2deg);
+  animation:crab-float 6.5s ease-in-out infinite;
+}
+.crab-card img{width:100%;height:auto;}
+.crab-card .gloss{position:absolute;inset:0;pointer-events:none;background:linear-gradient(132deg,rgba(255,255,255,.16) 0%,rgba(255,255,255,0) 36%);}
+.crab-chip{
+  position:absolute;top:15px;right:15px;left:auto;z-index:2;
+  font-family:var(--font-mono);font-size:11.5px;font-weight:700;letter-spacing:.14em;
+  background:var(--paper);color:var(--ink);border:2.5px solid var(--ink);border-radius:9px;
+  padding:5px 11px;box-shadow:3px 3px 0 var(--ink);transform:rotate(3deg);
+}
+@keyframes crab-float{0%,100%{transform:rotate(-2deg) translateY(0);}50%{transform:rotate(-1.4deg) translateY(-9px);}}
+
+.stamps{position:absolute;inset:0;pointer-events:none;}
+.stamp{
+  position:absolute;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;
+  border-radius:50%;border:3px solid var(--ink);box-shadow:5px 5px 0 var(--ink);
+  text-align:center;line-height:1.05;pointer-events:auto;
+  transition:transform .22s cubic-bezier(.2,1.5,.4,1);
+}
+.stamp .big{font-family:var(--font-display);font-size:19px;letter-spacing:-.01em;}
+.stamp .small{font-family:var(--font-mono);font-size:9.5px;font-weight:700;letter-spacing:.16em;}
+.stamp:hover{transform:rotate(0deg) scale(1.09) !important;}
+.s-v{width:106px;height:106px;background:var(--ink);color:var(--cream);top:-32px;left:-54px;transform:rotate(-10deg);}
+.s-mit{width:88px;height:88px;background:var(--paper);color:var(--ink);top:16%;right:-48px;transform:rotate(9deg);}
+.s-ios{width:94px;height:94px;background:var(--yellow);color:var(--ink);bottom:15%;left:-52px;transform:rotate(6deg);}
+.s-tools{width:98px;height:98px;background:var(--orange);color:var(--paper);bottom:-28px;right:-42px;transform:rotate(-9deg);}
+.s-tools .big{font-size:26px;}
+.s-tools .small{color:var(--ink);}
+
+/* ============================================================
+   MARQUEE
+   ============================================================ */
+.marquee{background:var(--ink);border-bottom:3px solid var(--ink);overflow:hidden;padding:13px 0;}
+.marquee-track{display:flex;width:max-content;animation:mq-scroll 26s linear infinite;}
+.marquee:hover .marquee-track{animation-play-state:paused;}
+.mq-group{display:flex;align-items:center;flex:none;}
+.mq-item{
+  display:inline-flex;align-items:center;gap:16px;padding:0 24px;white-space:nowrap;
+  font-family:var(--font-display);font-size:16px;letter-spacing:.1em;color:var(--cream);
+}
+.mq-item .bolt{width:15px;height:15px;color:var(--orange);flex:none;}
+@keyframes mq-scroll{from{transform:translateX(0);}to{transform:translateX(-50%);}}
+
+/* ============================================================
+   Trust bar
+   ============================================================ */
+.trust{background:var(--cream);padding:46px 0 10px;}
+.trust-grid{display:grid;grid-template-columns:repeat(6,1fr);gap:16px;}
+.trust-badge{
+  background:var(--paper);border:2.5px solid var(--ink);border-radius:15px;
+  box-shadow:var(--sh-xs);padding:15px 12px 14px;text-align:center;
+  transition:transform .16s cubic-bezier(.2,1.4,.4,1),box-shadow .16s ease;
+}
+.trust-badge:hover{transform:translate(-2px,-2px);box-shadow:6px 6px 0 var(--ink);}
+.trust-label{display:block;font-family:var(--font-mono);font-size:10.5px;font-weight:700;letter-spacing:.18em;color:var(--steel-text);margin-bottom:5px;}
+.trust-value{display:block;font-weight:900;font-size:15.5px;line-height:1.4;color:var(--ink);}
+
+/* ============================================================
+   Core features · spec plates
+   ============================================================ */
+.features{background:var(--cream);}
+.features-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:24px;}
+.spec-card{
+  position:relative;border:3px solid var(--ink);border-radius:20px;
+  padding:30px 22px 24px;box-shadow:var(--sh-sm);
+  transition:box-shadow .18s ease,translate .18s ease;
+  display:flex;flex-direction:column;
+}
+.spec-card::before,.spec-card::after{
+  content:"";position:absolute;top:11px;width:11px;height:11px;border-radius:50%;
+  background:radial-gradient(circle at 34% 30%,#F2ECDF 0 16%,#B7B0A2 55%,#7C7566 100%);
+  border:2px solid var(--ink);
+}
+.spec-card::before{left:12px;}
+.spec-card::after{right:12px;}
+.spec-card:hover{translate:-3px -3px;box-shadow:9px 9px 0 var(--ink);}
+.spec-num{
+  align-self:flex-start;width:52px;height:52px;display:grid;place-items:center;
+  font-family:var(--font-display);font-size:21px;border:3px solid var(--ink);border-radius:14px;
+  background:var(--orange);color:var(--ink);box-shadow:3.5px 3.5px 0 var(--ink);margin-bottom:17px;
+}
+.spec-title{font-size:19.5px;font-weight:900;line-height:1.35;margin:0 0 10px;letter-spacing:-.01em;}
+.spec-body{font-size:14.5px;line-height:1.82;margin:0;color:var(--steel-text);}
+.spec-tags{display:flex;flex-wrap:wrap;gap:7px;margin-top:auto;padding-top:16px;}
+.spec-tag{
+  font-family:var(--font-mono);font-size:11px;font-weight:700;letter-spacing:.04em;
+  border:1.8px solid var(--ink);border-radius:7px;padding:2.5px 8px;background:rgba(255,255,255,.55);color:var(--ink);
+}
+.c-cream{background:var(--paper);}
+.c-yellow{background:var(--yellow);}
+.c-yellow .spec-body{color:#4A3D1C;}
+.c-yellow .spec-tag{background:rgba(255,255,255,.4);}
+.c-orange{background:#BE300D;color:var(--paper);}
+.c-orange .spec-title{color:var(--paper);}
+.c-orange .spec-body{color:#FDE7DC;}
+.c-orange .spec-num{background:var(--paper);color:var(--ink);}
+.c-orange .spec-tag{background:rgba(23,21,15,.22);border-color:var(--ink);color:var(--paper);}
+.c-orange::before,.c-orange::after{background:radial-gradient(circle at 34% 30%,#F2ECDF 0 16%,#B7B0A2 55%,#7C7566 100%);}
+
+/* ============================================================
+   Real device shots
+   ============================================================ */
+.shots{background:var(--cream-dim);position:relative;}
+.shots::before{
+  content:"";position:absolute;inset:0;pointer-events:none;opacity:.5;
+  background-image:radial-gradient(rgba(23,21,15,.09) 1.6px,transparent 2px);background-size:22px 22px;
+}
+.shots .wrap{position:relative;z-index:1;}
+.shot-collage{display:flex;align-items:center;justify-content:center;gap:clamp(22px,4vw,54px);flex-wrap:wrap;}
+.shot-item{display:flex;flex-direction:column;align-items:center;gap:20px;}
+.frame{border:4px solid var(--ink);background:#000;overflow:hidden;box-shadow:13px 13px 0 var(--ink);transition:transform .28s cubic-bezier(.2,1.4,.35,1),box-shadow .2s ease;}
+.frame:hover{box-shadow:16px 16px 0 var(--ink);}
+.frame-phone{width:clamp(215px,21vw,272px);border-radius:38px;}
+.frame-phone img{width:100%;height:auto;}
+.frame-ipad{width:clamp(300px,33vw,430px);border-radius:22px;}
+.frame-ipad img{width:100%;height:auto;}
+.tilt-l{transform:rotate(-4.5deg);}
+.tilt-r{transform:rotate(4.5deg);}
+.tilt-m{transform:rotate(-1.6deg);}
+.shot-item:hover .tilt-l,.shot-item:hover .tilt-r,.shot-item:hover .tilt-m{transform:rotate(0deg) scale(1.025);}
+.shot-cap{
+  font-family:var(--font-mono);font-size:12px;font-weight:700;letter-spacing:.07em;
+  background:var(--ink);color:var(--cream);border:2.5px solid var(--ink);border-radius:10px;
+  padding:8px 14px;box-shadow:4px 4px 0 var(--orange);white-space:nowrap;max-width:100%;
+  text-align:center;
+}
+.shot-note{
+  margin:46px auto 0;max-width:720px;text-align:center;font-size:15.5px;color:var(--steel-text);
+  background:var(--paper);border:2.5px dashed var(--steel);border-radius:14px;padding:15px 22px;
+}
+.shot-note strong{color:var(--ink);}
+
+/* ============================================================
+   Comparison table (dark versus stage)
+   ============================================================ */
+.compare{background:var(--ink-2);color:var(--cream);position:relative;overflow:hidden;}
+.compare::before{
+  content:"";position:absolute;inset:0;pointer-events:none;
+  background-image:radial-gradient(rgba(247,239,226,.055) 1.8px,transparent 2.3px);background-size:25px 25px;
+}
+.compare .wrap{position:relative;z-index:1;}
+.compare .sec-tag{background:var(--orange);color:var(--ink);}
+.compare .sec-title{color:var(--paper);text-shadow:4px 4px 0 rgba(0,0,0,.55);}
+.compare .sec-sub{color:#C6BDA9;}
+.compare-card{
+  background:var(--paper);border:3px solid var(--ink);border-radius:20px;overflow:hidden;
+  box-shadow:13px 13px 0 var(--orange);
+}
+.table-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;}
+table.versus{width:100%;border-collapse:collapse;min-width:830px;font-size:15px;color:var(--ink);}
+.versus th,.versus td{padding:15px 18px;text-align:left;border-bottom:2px solid #E2D8C4;vertical-align:middle;}
+.versus thead th{background:var(--ink);color:var(--cream);font-weight:900;font-size:14.5px;letter-spacing:.02em;white-space:nowrap;}
+.versus tbody tr:nth-child(even){background:#F6EEDF;}
+.versus tbody tr:last-child td{border-bottom:0;}
+.versus td.dim{font-weight:900;white-space:nowrap;}
+.versus .col-hot{background:#FDE4D7 !important;}
+.versus thead th.col-hot{background:var(--orange) !important;color:var(--ink);}
+.hot-tag{
+  display:inline-block;margin-left:8px;font-family:var(--font-mono);font-size:10px;font-weight:700;letter-spacing:.12em;
+  background:var(--ink);color:var(--yellow);border-radius:6px;padding:2px 7px;vertical-align:middle;
+}
+.mark{
+  display:inline-grid;place-items:center;width:31px;height:31px;border-radius:50%;
+  border:2.5px solid var(--ink);font-size:15px;line-height:1;margin-right:9px;vertical-align:middle;flex:none;
+}
+.mark.yes{background:var(--yellow);}
+.mark.warn{background:#F2DFB4;}
+.mark.no{background:#F9C6B2;}
+.mark.dash{background:var(--cream-dim);font-family:var(--font-mono);font-weight:700;font-size:14px;}
+.cell-main{display:inline-flex;align-items:center;gap:2px;}
+.compare-foot{display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between;margin-top:26px;}
+.scroll-hint{font-family:var(--font-mono);font-size:12px;letter-spacing:.1em;color:#B7AD97;display:inline-flex;align-items:center;gap:8px;}
+.compare-verdict{
+  background:var(--yellow);color:var(--ink);border:3px solid var(--ink);border-radius:14px;
+  padding:14px 20px;font-weight:900;font-size:15.5px;box-shadow:6px 6px 0 var(--orange);max-width:760px;
+}
+
+/* ============================================================
+   How it works
+   ============================================================ */
+.how{background:var(--paper);}
+.how-grid{display:grid;grid-template-columns:1.12fr .88fr;gap:34px;align-items:start;}
+.blueprint-card{
+  border:3px solid var(--ink);border-radius:20px;background:#FFFDF8;box-shadow:var(--sh);
+  padding:16px;position:relative;
+  background-image:linear-gradient(rgba(23,21,15,.045) 1px,transparent 1px),linear-gradient(90deg,rgba(23,21,15,.045) 1px,transparent 1px);
+  background-size:28px 28px;
+}
+.blueprint-bar{display:flex;align-items:center;gap:10px;padding:2px 6px 14px;}
+.bp-dots{display:flex;gap:6px;}
+.bp-dots i{width:12px;height:12px;border-radius:50%;border:2px solid var(--ink);}
+.bp-dots i:nth-child(1){background:var(--orange);}
+.bp-dots i:nth-child(2){background:var(--yellow);}
+.bp-dots i:nth-child(3){background:var(--cream-dim);}
+.bp-title{font-family:var(--font-mono);font-size:12px;font-weight:700;letter-spacing:.16em;color:var(--steel-text);margin-left:4px;}
+.blueprint-card img{width:100%;height:auto;border-radius:12px;}
+.blueprint-caption{font-family:var(--font-mono);font-size:12px;color:var(--steel-text);padding:12px 6px 2px;letter-spacing:.04em;}
+.layer-list{display:flex;flex-direction:column;gap:20px;}
+.layer{
+  position:relative;border:3px solid var(--ink);border-radius:18px;background:var(--cream);
+  padding:22px 24px 22px 26px;box-shadow:var(--sh-sm);
+  transition:translate .18s ease,box-shadow .18s ease;
+}
+.layer:hover{translate:-3px -3px;box-shadow:9px 9px 0 var(--ink);}
+.layer-head{display:flex;align-items:center;gap:14px;margin-bottom:10px;}
+.layer-num{
+  font-family:var(--font-display);font-size:17px;width:46px;height:46px;flex:none;
+  display:grid;place-items:center;border:3px solid var(--ink);border-radius:13px;
+  background:var(--ink);color:var(--yellow);box-shadow:3.5px 3.5px 0 var(--orange);
+}
+.layer h3{margin:0;font-size:19px;font-weight:900;}
+.layer p{margin:0;font-size:14.5px;line-height:1.82;color:var(--steel-text);}
+.layer-chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px;}
+.lchip{
+  font-family:var(--font-mono);font-size:11.5px;font-weight:700;
+  border:2px solid var(--ink);border-radius:8px;padding:3px 9px;background:var(--paper);
+}
+.lchip.orange{background:var(--orange);color:var(--paper);}
+.lchip.yellow{background:var(--yellow);}
+
+/* ============================================================
+   Tools + commands (dark machine shop)
+   ============================================================ */
+.tools{background:var(--ink-2);color:var(--cream);position:relative;overflow:hidden;}
+.tools::before{
+  content:"";position:absolute;inset:0;pointer-events:none;
+  background-image:radial-gradient(rgba(247,239,226,.05) 1.8px,transparent 2.3px);background-size:25px 25px;
+}
+.tools .wrap{position:relative;z-index:1;}
+.tools .sec-tag{background:var(--orange);color:var(--ink);}
+.tools .sec-title{color:var(--paper);text-shadow:4px 4px 0 rgba(0,0,0,.55);}
+.tools .sec-sub{color:#C6BDA9;}
+.tool-group{margin-bottom:30px;}
+.group-head{display:flex;align-items:center;gap:13px;margin-bottom:14px;flex-wrap:wrap;}
+.group-name{font-size:18px;font-weight:900;color:var(--paper);letter-spacing:.02em;}
+.group-count{
+  font-family:var(--font-mono);font-size:11px;font-weight:700;letter-spacing:.12em;
+  background:var(--orange);color:var(--ink);border:2px solid var(--ink);border-radius:7px;padding:2px 9px;
+}
+.tool-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(172px,1fr));gap:12px;}
+.tool{
+  display:flex;align-items:center;gap:10px;min-width:0;
+  background:#262117;border:2px solid #463F30;border-radius:12px;
+  padding:11px 14px;font-family:var(--font-mono);font-size:13.5px;font-weight:500;color:#F3E9D6;
+  overflow-wrap:break-word;
+  transition:transform .15s ease,border-color .15s ease,box-shadow .15s ease;
+}
+.tool::before{content:"";width:9px;height:9px;border-radius:50%;flex:none;background:var(--orange);border:1.5px solid #0C0A07;box-shadow:inset 0 1px 1px rgba(255,255,255,.4);}
+.tool:hover{border-color:var(--orange);transform:translateY(-2px);box-shadow:4px 4px 0 rgba(240,74,30,.5);}
+.tool-note{
+  margin-top:34px;border:2px solid #57503E;border-radius:16px;background:#1F1B13;
+  padding:22px 24px;color:#D6CDB9;font-size:15px;line-height:1.85;
+}
+.tool-note p{margin:0 0 10px;}
+.tool-note p:last-child{margin-bottom:0;}
+.code-inline{
+  font-family:var(--font-mono);font-size:13px;color:var(--yellow);
+  background:#0F0D08;border:1.5px solid #4A4334;border-radius:7px;padding:2px 8px;white-space:nowrap;
+}
+.commands-block{margin-top:46px;}
+.commands-head{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;margin-bottom:18px;}
+.commands-head h3{font-family:var(--font-display);font-size:clamp(23px,3vw,32px);color:var(--paper);margin:0;}
+.commands-head span{font-family:var(--font-mono);font-size:12px;letter-spacing:.18em;color:#A99F88;}
+
+/* Code blocks */
+.codeblock{
+  border:3px solid var(--ink);border-radius:17px;overflow:hidden;
+  background:var(--ink);box-shadow:var(--sh-sm);margin:0;
+}
+.codeblock.hard-orange{box-shadow:9px 9px 0 var(--orange);}
+.codebar{
+  display:flex;align-items:center;gap:12px;
+  background:#100E09;border-bottom:2.5px solid var(--ink);padding:10px 14px;
+}
+.code-dots{display:flex;gap:6px;}
+.code-dots i{width:11px;height:11px;border-radius:50%;border:1.5px solid rgba(0,0,0,.6);}
+.code-dots i:nth-child(1){background:#F04A1E;}
+.code-dots i:nth-child(2){background:#F6C445;}
+.code-dots i:nth-child(3){background:#C9C2B4;}
+.code-title{font-family:var(--font-mono);font-size:11.5px;font-weight:700;letter-spacing:.16em;color:#A99F88;}
+.copy-btn{
+  margin-left:auto;font-family:var(--font-mono);font-size:12px;font-weight:700;letter-spacing:.08em;
+  background:#2A2519;color:var(--cream);border:2px solid #4A4334;border-radius:8px;padding:6px 13px;cursor:pointer;
+  transition:background .15s,border-color .15s,transform .1s;
+}
+.copy-btn:hover{background:var(--orange);border-color:var(--ink);color:var(--ink);}
+.copy-btn:active{transform:scale(.95);}
+.copy-btn.copied{background:var(--yellow);border-color:var(--ink);color:var(--ink);}
+.codeblock pre{margin:0;padding:18px 20px;overflow-x:auto;-webkit-overflow-scrolling:touch;}
+.codeblock code{
+  font-family:var(--font-mono);font-size:13.5px;line-height:1.75;color:#F4EBD7;white-space:pre;
+}
+.codeblock code .cm{color:#A99E86;}
+.codeblock code .flag{color:var(--yellow);}
+
+/* ============================================================
+   Quick start · assembly guide
+   ============================================================ */
+.start{background:var(--cream);}
+.env-plate{
+  display:flex;gap:14px;align-items:flex-start;
+  border:2.5px dashed var(--steel);background:#FBF2E2;border-radius:15px;
+  padding:16px 20px;margin-bottom:34px;font-size:15px;color:var(--ink);line-height:1.8;
+}
+.env-plate .env-ico{flex:none;width:30px;height:30px;color:var(--orange-deep);margin-top:3px;}
+.env-plate strong{font-weight:900;}
+.step{
+  border:3px solid var(--ink);border-radius:23px;background:var(--paper);
+  box-shadow:var(--sh);padding:clamp(24px,3.4vw,38px);margin-bottom:36px;
+  position:relative;
+}
+.step-head{display:flex;align-items:center;gap:20px;margin-bottom:22px;}
+.step-num{
+  width:74px;height:74px;flex:none;border-radius:50%;border:3.5px solid var(--ink);
+  display:grid;place-items:center;font-family:var(--font-display);font-size:30px;
+  background:var(--orange);color:var(--paper);box-shadow:5px 5px 0 var(--ink);
+}
+.step:nth-of-type(2) .step-num{background:var(--yellow);color:var(--ink);}
+.step:nth-of-type(3) .step-num{background:var(--ink);color:var(--yellow);}
+.step-kicker{font-family:var(--font-mono);font-size:11.5px;font-weight:700;letter-spacing:.2em;color:var(--steel-text);}
+.step h3{margin:2px 0 0;font-size:clamp(22px,2.6vw,29px);font-weight:900;line-height:1.25;}
+.step p.lead{margin:0 0 20px;font-size:15.5px;color:var(--steel-text);}
+.install-grid{display:grid;grid-template-columns:1fr 1fr;gap:20px;}
+.install-grid .codeblock:first-child{grid-column:1/-1;}
+.install-note{font-size:14px;color:var(--steel-text);margin:14px 2px 0;}
+.install-note strong{color:var(--ink);}
+.agent-say{
+  position:relative;background:var(--yellow);border:3px solid var(--ink);border-radius:18px;
+  padding:24px 26px 22px;font-size:clamp(16px,1.7vw,18.5px);font-weight:900;line-height:1.75;color:var(--ink);
+  box-shadow:8px 8px 0 var(--ink);margin-bottom:22px;
+}
+.agent-say .quote-mark{
+  position:absolute;top:-6px;left:16px;font-family:var(--font-display);font-size:64px;color:var(--orange);
+  -webkit-text-stroke:2px var(--ink);line-height:1;
+}
+.agent-say p{margin:0;padding-left:30px;}
+.plugin-row{display:grid;grid-template-columns:auto 1fr;gap:18px;align-items:stretch;}
+.plugin-label{
+  display:flex;align-items:center;background:var(--ink);color:var(--cream);
+  border-radius:14px;padding:0 20px;font-weight:900;font-size:15px;
+}
+
+/* ============================================================
+   Safety interlock
+   ============================================================ */
+.safety{background:var(--cream);padding-bottom:clamp(66px,8.5vw,112px);}
+.safety-panel{
+  background:var(--yellow);border:3.5px solid var(--ink);border-radius:26px;
+  box-shadow:14px 14px 0 var(--ink);overflow:hidden;
+}
+.hazard{height:20px;background:repeating-linear-gradient(45deg,var(--ink) 0 17px,var(--yellow) 17px 34px);border-bottom:3px solid var(--ink);}
+.safety-body{padding:clamp(28px,4.4vw,50px);}
+.safety-head{display:flex;align-items:center;gap:18px;margin-bottom:20px;}
+.safety-icon{
+  width:62px;height:62px;flex:none;border-radius:17px;border:3px solid var(--ink);background:var(--ink);
+  color:var(--yellow);display:grid;place-items:center;box-shadow:5px 5px 0 var(--orange);
+}
+.safety-icon svg{width:32px;height:32px;}
+.safety-head h2{font-family:var(--font-display);font-size:clamp(26px,3.6vw,42px);margin:0;line-height:1.1;}
+.safety-head .en{display:block;font-family:var(--font-mono);font-size:11.5px;letter-spacing:.22em;font-weight:700;color:#4E400F;line-height:1.6;margin-bottom:7px;}
+.safety-quote{
+  font-size:clamp(16.5px,1.7vw,19px);font-weight:700;line-height:1.85;margin:0 0 26px;
+  background:rgba(252,247,236,.72);border:2.5px solid var(--ink);border-radius:16px;padding:20px 24px;
+}
+.safety-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-bottom:26px;}
+.safety-item{
+  background:var(--paper);border:2.5px solid var(--ink);border-radius:15px;padding:17px 18px;
+  box-shadow:var(--sh-xs);font-size:14.5px;line-height:1.7;
+}
+.safety-item strong{display:block;font-size:15.5px;margin-bottom:4px;}
+.safety-link{display:inline-flex;align-items:center;gap:9px;font-weight:900;font-size:15.5px;color:var(--ink);text-decoration:none;border-bottom:3px solid var(--ink);padding-bottom:2px;}
+.safety-link:hover{color:var(--orange-deep);border-color:var(--orange-deep);}
+.safety-link svg{width:17px;height:17px;}
+
+/* ============================================================
+   Final CTA
+   ============================================================ */
+.cta{
+  position:relative;overflow:hidden;
+  background:linear-gradient(155deg,#F64C20 0%,#EF431B 50%,#D93A12 100%);
+  border-top:3px solid var(--ink);border-bottom:3px solid var(--ink);
+  padding:clamp(72px,9vw,122px) 0;
+}
+.cta::before{
+  content:"";position:absolute;inset:0;pointer-events:none;
+  background-image:radial-gradient(rgba(23,21,15,.15) 2.1px,transparent 2.6px);background-size:27px 27px;
+}
+.cta-ghost{
+  position:absolute;right:-2%;top:50%;transform:translateY(-50%);
+  font-family:var(--font-display);font-size:clamp(120px,20vw,300px);line-height:1;color:transparent;
+  -webkit-text-stroke:2.5px rgba(23,21,15,.14);white-space:nowrap;pointer-events:none;
+}
+.cta-grid{position:relative;z-index:1;display:grid;grid-template-columns:1.15fr .85fr;gap:56px;align-items:center;}
+.cta-title{
+  font-family:var(--font-display);font-weight:400;color:var(--paper);
+  font-size:clamp(36px,5.4vw,70px);line-height:1.1;letter-spacing:-.02em;margin:0 0 22px;
+  text-shadow:5px 5px 0 var(--ink);
+}
+.cta-sub{
+  background:rgba(252,247,236,.97);border:3px solid var(--ink);border-radius:17px;
+  padding:17px 23px;font-size:16.5px;line-height:1.8;max-width:560px;box-shadow:8px 8px 0 var(--ink);margin:0 0 30px;
+}
+.cta-actions{display:flex;gap:18px;flex-wrap:wrap;}
+.cta-meta{margin-top:22px;font-family:var(--font-mono);font-size:12.5px;font-weight:700;letter-spacing:.1em;color:#0E0C07;}
+.cta-visual{position:relative;display:flex;justify-content:center;}
+.cta-crab{
+  width:min(380px,78vw);border:4px solid var(--ink);border-radius:34px;overflow:hidden;
+  box-shadow:15px 15px 0 var(--ink);transform:rotate(4deg);
+  animation:crab-float 7s ease-in-out infinite reverse;
+}
+.cta-crab img{width:100%;height:auto;}
+.cta-stamp{
+  position:absolute;top:-18px;right:6%;width:96px;height:96px;border-radius:50%;
+  background:var(--yellow);border:3px solid var(--ink);box-shadow:5px 5px 0 var(--ink);
+  display:grid;place-items:center;text-align:center;transform:rotate(12deg);
+  font-family:var(--font-display);font-size:17px;line-height:1.1;
+}
+.cta-stamp small{display:block;font-family:var(--font-mono);font-size:9px;letter-spacing:.14em;}
+
+/* ============================================================
+   Footer
+   ============================================================ */
+.footer{background:var(--ink);color:#D2C9B5;padding:66px 0 30px;}
+.footer-grid{display:grid;grid-template-columns:1.5fr 1fr 1fr 1.2fr;gap:40px;}
+.footer-brand .brand-name{color:var(--paper);}
+.footer-logo-mark{border-radius:11px;border:2.5px solid var(--rivet);flex:none;box-shadow:2.5px 2.5px 0 rgba(0,0,0,.5);}
+.footer-brand p{font-size:14.5px;line-height:1.85;color:#A99F88;margin:18px 0 0;max-width:330px;}
+.footer h4{font-family:var(--font-mono);font-size:12px;font-weight:700;letter-spacing:.2em;color:var(--rivet);margin:6px 0 18px;}
+.footer ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:11px;}
+.footer a{color:#D2C9B5;text-decoration:none;font-size:15px;transition:color .15s,padding-left .15s;}
+.footer a:hover{color:var(--yellow);padding-left:5px;}
+.footer .thanks{font-size:14px;line-height:1.9;color:#A99F88;}
+.footer .thanks strong{color:var(--cream);font-weight:700;}
+.footer-bottom{
+  margin-top:52px;padding-top:26px;border-top:1.5px solid rgba(201,194,180,.22);
+  display:flex;flex-wrap:wrap;gap:14px 26px;align-items:center;justify-content:space-between;
+  font-size:13.5px;color:#9C927C;
+}
+.footer-disclaim{max-width:640px;line-height:1.7;}
+.footer-disclaim strong{color:var(--cream);}
+.footer-badges{display:flex;gap:10px;flex-wrap:wrap;}
+.fbadge{font-family:var(--font-mono);font-size:11px;letter-spacing:.1em;border:1.5px solid #4A4334;border-radius:7px;padding:4px 10px;color:#C6BDA9;}
+
+/* ============================================================
+   Scroll reveal
+   ============================================================ */
+html.js .reveal{opacity:0;}
+html.js .reveal.in{opacity:1;animation:pop-in .72s cubic-bezier(.18,1.35,.32,1) var(--d,0s) backwards;}
+@keyframes pop-in{
+  from{opacity:0;transform:translateY(30px) scale(.965);}
+  to{opacity:1;transform:translateY(0) scale(1);}
+}
+
+/* Display headings: request weight 900 so Noto Sans SC supplies its black face;
+   Archivo Black only has a 400 outline, so synthetic bold is disabled to keep Latin glyphs from thickening */
+.hero-title,.sec-title,.cta-title,.safety-head h2,.commands-head h3{font-weight:900;font-synthesis:none;}
+
+/* ---------- Responsive ---------- */
+@media (max-width:1120px){
+  .features-grid{grid-template-columns:repeat(2,1fr);}
+  .trust-grid{grid-template-columns:repeat(3,1fr);}
+  .footer-grid{grid-template-columns:1.4fr 1fr 1fr;}
+  .footer-col-last{grid-column:1/-1;}
+}
+@media (max-width:1200px){
+  /* Tablet landscape / narrow desktop: collapse links into the hamburger before they wrap awkwardly */
+  .nav-links{display:none;}
+  .nav-toggle{display:inline-grid;}
+}
+@media (min-width:1201px){
+  /* When widening back to desktop, make sure a leftover mobile menu stays hidden */
+  .mobile-menu{display:none !important;}
+}
+@media (max-width:600px){
+  .tool-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;}
+  .tool{font-size:12px;padding:10px 11px;gap:8px;}
+}
+@media (max-width:380px){
+  .tool-grid{grid-template-columns:1fr;}
+}
+@media (max-width:980px){
+  .nav-links{display:none;}
+  .nav-toggle{display:inline-grid;}
+  .how-grid{grid-template-columns:1fr;}
+  .cta-grid{grid-template-columns:1fr;gap:54px;}
+  .cta-visual{order:-1;}
+  .cta-crab{width:min(300px,70vw);}
+  .safety-grid{grid-template-columns:1fr;}
+  .install-grid{grid-template-columns:1fr;}
+  .plugin-row{grid-template-columns:1fr;}
+  .plugin-label{padding:12px 18px;}
+}
+@media (max-width:900px){
+  .stamps{position:static;display:flex;flex-wrap:wrap;justify-content:center;gap:14px;margin-top:36px;pointer-events:auto;}
+  .stamp{position:static !important;flex-direction:row;width:auto !important;height:auto !important;border-radius:999px;padding:10px 17px;gap:8px;box-shadow:4px 4px 0 var(--ink);}
+  .stamp .big{font-size:15px;}
+  .stamp .small{font-size:10px;}
+  .s-tools .big{font-size:15px;}
+  .stage{width:min(360px,82vw);}
+}
+@media (max-width:860px){
+  .shot-collage{flex-direction:column;gap:44px;}
+  .frame-phone{width:min(280px,74vw);}
+  .frame-ipad{width:min(400px,88vw);}
+  .tilt-l{transform:rotate(-2.5deg);}
+  .tilt-r{transform:rotate(2.5deg);}
+}
+@media (max-width:720px){
+  body{font-size:16px;}
+  .wrap{width:calc(100% - 32px);}
+  .nav-inner{height:64px;gap:10px;}
+  .brand-name{font-size:18.5px;}
+  .brand img{width:35px;height:35px;}
+  .nav-actions .btn-gh-label{display:none;}
+  .btn-gh{padding:10px 12px;}
+  .btn-nav-cta{display:none;}
+  .hero-kicker{flex-wrap:wrap;justify-content:center;font-size:11px;letter-spacing:.14em;line-height:1.5;}
+  .shot-cap{white-space:normal;}
+  .hero-sub{padding:17px 18px;}
+  .hero-cta .btn{width:100%;max-width:340px;}
+  .trust-grid{grid-template-columns:repeat(2,1fr);gap:12px;}
+  .features-grid{grid-template-columns:1fr;gap:20px;}
+  .step{padding:22px 18px;}
+  .step-head{gap:15px;}
+  .step-num{width:58px;height:58px;font-size:23px;border-width:3px;}
+  .safety-body{padding:26px 20px;}
+  .footer-grid{grid-template-columns:1fr 1fr;gap:32px;}
+  .footer-brand{grid-column:1/-1;}
+  .footer-col-last{grid-column:1/-1;}
+  .codeblock code{font-size:12.5px;}
+  .codeblock pre{padding:15px 16px;}
+  .cta-actions .btn{width:100%;max-width:360px;}
+  .compare-foot{flex-direction:column;align-items:flex-start;}
+}
+@media (max-width:420px){
+  .brand-name{font-size:16.5px;}
+  .nav-actions{gap:8px;}
+  .nav-toggle{width:42px;height:42px;}
+  .hero-title{text-shadow:3.5px 3.5px 0 var(--ink);}
+  .marker{box-shadow:4px 4px 0 var(--ink);}
+  .crab-card{box-shadow:10px 10px 0 var(--ink);}
+  .stamp{padding:9px 14px;}
+  .footer-grid{grid-template-columns:1fr;}
+  .agent-say p{padding-left:0;}
+  .quote-mark{position:static;display:block;font-size:44px;line-height:.8;margin-bottom:2px;}
+}
+
+/* ---------- Reduced motion ---------- */
+@media (prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto;}
+  *,*::before,*::after{animation-duration:.001ms !important;animation-iteration-count:1 !important;transition-duration:.001ms !important;}
+  html.js .reveal{opacity:1 !important;}
+  html.js .reveal.in{animation:none;}
+  .crab-card,.cta-crab{animation:none !important;}
+  .marquee-track{animation:none;flex-wrap:wrap;width:100%;justify-content:center;}
+  .mq-dup{display:none;}
+  .marquee{overflow:visible;padding:16px 0;}
+}
+@media print{
+  html.js .reveal{opacity:1 !important;transform:none !important;animation:none !important;}
+  .marquee{overflow:visible;}
+  .mq-dup{display:none;}
+  .btn-copy,.nav-toggle{display:none !important;}
+  body{background:#fff;}
+}
+</style>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to main content</a>
+
+<!-- ================= Navigation ================= -->
+<header class="nav">
+  <div class="wrap nav-inner">
+    <a class="brand" href="#top" aria-label="iphone-control home">
+      <img src="../assets/crab.svg" alt="" width="40" height="40">
+      <span class="brand-name">iphone-control</span>
+    </a>
+    <nav class="nav-links" aria-label="Primary navigation">
+      <a href="#capabilities">Features</a>
+      <a href="#shots">Real devices</a>
+      <a href="#compare">Compare</a>
+      <a href="#how">How it works</a>
+      <a href="#tools">Tools</a>
+      <a href="#start">Quick start</a>
+    </nav>
+    <div class="nav-actions">
+      <a class="lang-link" href="../" hreflang="zh-CN" aria-label="切换到中文">中文</a>
+      <a class="btn btn-cream btn-sm btn-gh" href="https://github.com/Derrors/iphone-control" target="_blank" rel="noopener noreferrer" aria-label="View iphone-control on GitHub">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>
+        <span class="btn-gh-label">GitHub</span>
+      </a>
+      <a class="btn btn-orange btn-sm btn-nav-cta" href="#start">Quick start</a>
+      <button class="nav-toggle" id="navToggle" type="button" aria-expanded="false" aria-controls="mobileMenu" aria-label="Open navigation menu"><span></span></button>
+    </div>
+  </div>
+  <nav class="mobile-menu" id="mobileMenu" aria-label="Mobile navigation">
+    <a href="#capabilities">Features</a>
+    <a href="#shots">Real devices</a>
+    <a href="#compare">Compare</a>
+    <a href="#how">How it works</a>
+    <a href="#tools">Tools</a>
+    <a href="#start">Quick start</a>
+    <div class="mm-actions">
+      <a class="btn btn-cream btn-sm" href="../" hreflang="zh-CN">中文</a>
+      <a class="btn btn-cream btn-sm" href="https://github.com/Derrors/iphone-control" target="_blank" rel="noopener noreferrer">GitHub repository</a>
+      <a class="btn btn-orange btn-sm" href="#start">Quick start</a>
+    </div>
+  </nav>
+</header>
+
+<main id="main" tabindex="-1">
+<span id="top"></span>
+
+<!-- ================= HERO ================= -->
+<section class="hero" aria-labelledby="hero-title">
+  <div class="hero-ghost" aria-hidden="true">MECH·CRAB</div>
+  <div class="wrap hero-inner">
+    <p class="hero-kicker reveal">
+      <svg class="bolt" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg>
+      RUST BINARY · MCP PROTOCOL · USB / WI-FI
+    </p>
+    <h1 class="hero-title reveal" id="hero-title" style="--d:.06s">
+      Give your AI agent<br>a <span class="marker">real iPhone</span>.
+    </h1>
+    <p class="hero-sub reveal" style="--d:.12s">
+      One Rust binary that runs on Linux and macOS and controls real iPhones and iPads over USB or Wi-Fi. No Xcode, no paid developer account, no jailbreak — and from iOS 27 on, not even an Apple ID.
+    </p>
+    <div class="hero-cta reveal" style="--d:.18s">
+      <a class="btn btn-ink" href="#start">Quick start
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+      </a>
+      <a class="btn btn-orange" href="https://github.com/Derrors/iphone-control" target="_blank" rel="noopener noreferrer">GitHub repository</a>
+    </div>
+    <p class="hero-doclink reveal" style="--d:.22s"><a href="https://derrors.github.io/iphone-control/en/guide/getting-started" target="_blank" rel="noopener noreferrer">Read the full documentation →</a></p>
+
+    <div class="stage reveal" style="--d:.26s">
+      <div class="crab-card">
+        <span class="crab-chip">CRAB-01 · MECH CRAB</span>
+        <img src="../assets/crab-real.jpg" width="1100" height="1100" fetchpriority="high" alt="Mechanical Crab product photo: a black iPhone serves as the crab body, with graphite-gray metallic claws and legs on both sides, a vermilion-orange studio backdrop, and a winking expression on the screen">
+        <span class="gloss" aria-hidden="true"></span>
+      </div>
+      <div class="stamps" aria-hidden="false">
+        <span class="stamp s-v"><span class="big">v0.5.2</span><span class="small">LATEST</span></span>
+        <span class="stamp s-mit"><span class="big">MIT</span><span class="small">LICENSE</span></span>
+        <span class="stamp s-ios"><span class="big">iOS 27+</span><span class="small">NATIVE</span></span>
+        <span class="stamp s-tools"><span class="big">18</span><span class="small">MCP TOOLS</span></span>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= MARQUEE ================= -->
+<div class="marquee" aria-hidden="true">
+  <div class="marquee-track">
+    <div class="mq-group">
+      <span class="mq-item">USB WIRED<svg class="bolt" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg></span>
+      <span class="mq-item">WI-FI SWITCH<svg class="bolt" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg></span>
+      <span class="mq-item">MCP PROTOCOL<svg class="bolt" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg></span>
+      <span class="mq-item">RUST BUILT<svg class="bolt" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg></span>
+      <span class="mq-item">NO JAILBREAK<svg class="bolt" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg></span>
+      <span class="mq-item">NO XCODE<svg class="bolt" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg></span>
+      <span class="mq-item">iOS 27+ NO INSTALL<svg class="bolt" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg></span>
+      <span class="mq-item">PARALLEL INSTANCES<svg class="bolt" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg></span>
+    </div>
+    <div class="mq-group mq-dup">
+      <span class="mq-item">USB WIRED<svg class="bolt" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg></span>
+      <span class="mq-item">WI-FI SWITCH<svg class="bolt" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg></span>
+      <span class="mq-item">MCP PROTOCOL<svg class="bolt" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg></span>
+      <span class="mq-item">RUST BUILT<svg class="bolt" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg></span>
+      <span class="mq-item">NO JAILBREAK<svg class="bolt" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg></span>
+      <span class="mq-item">NO XCODE<svg class="bolt" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg></span>
+      <span class="mq-item">iOS 27+ NO INSTALL<svg class="bolt" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg></span>
+      <span class="mq-item">PARALLEL INSTANCES<svg class="bolt" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg></span>
+    </div>
+  </div>
+</div>
+
+<!-- ================= Trust bar ================= -->
+<section class="trust" aria-label="Version and platform details">
+  <div class="wrap">
+    <div class="trust-grid">
+      <div class="trust-badge reveal"><span class="trust-label">VERSION</span><span class="trust-value">v0.5.2 latest</span></div>
+      <div class="trust-badge reveal" style="--d:.05s"><span class="trust-label">LICENSE</span><span class="trust-value">MIT open source</span></div>
+      <div class="trust-badge reveal" style="--d:.1s"><span class="trust-label">PLATFORM</span><span class="trust-value">Linux · macOS</span></div>
+      <div class="trust-badge reveal" style="--d:.15s"><span class="trust-label">DEVICE</span><span class="trust-value">iPhone · iPad</span></div>
+      <div class="trust-badge reveal" style="--d:.2s"><span class="trust-label">SYSTEM</span><span class="trust-value">iOS 17+ / 27+ native</span></div>
+      <div class="trust-badge reveal" style="--d:.25s"><span class="trust-label">PROTOCOL</span><span class="trust-value">MCP · stdio / HTTP</span></div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= Features ================= -->
+<section class="sec features" id="capabilities" aria-labelledby="cap-title">
+  <div class="wrap">
+    <div class="sec-head reveal">
+      <span class="sec-tag"><span class="dot"></span>PARTS LIST · CORE SPECS</span>
+      <h2 class="sec-title" id="cap-title">Eight <span class="hl">spec plates</span> bolt into one control machine</h2>
+      <p class="sec-sub">From native system channels to multi-device parallelism, every capability is real engineering — not a concept render, but machinery mounted on your phone.</p>
+    </div>
+    <div class="features-grid">
+      <article class="spec-card c-orange reveal">
+        <span class="spec-num">01</span>
+        <h3 class="spec-title">Native control on iOS 27+</h3>
+        <p class="spec-body">Nothing to install on the phone. The accessibility service reads the screen, HID sends touches and keys, and CoreDevice launches apps — ready in seconds. No Apple ID, no signing, and no “UI Automation” passcode to re-enter after a reboot.</p>
+        <div class="spec-tags"><span class="spec-tag">AX</span><span class="spec-tag">HID</span><span class="spec-tag">CoreDevice</span></div>
+      </article>
+      <article class="spec-card c-cream reveal" style="--d:.06s">
+        <span class="spec-num">02</span>
+        <h3 class="spec-title">iOS 17–26 compatibility</h3>
+        <p class="spec-body">Built on WebDriverAgent, signed with a free Apple ID and re-signed automatically before the profile expires. We recommend registering a dedicated Apple ID for your test device.</p>
+        <div class="spec-tags"><span class="spec-tag">WebDriverAgent</span><span class="spec-tag">AUTO RE-SIGN</span></div>
+      </article>
+      <article class="spec-card c-yellow reveal" style="--d:.12s">
+        <span class="spec-num">03</span>
+        <h3 class="spec-title">Seamless USB or Wi-Fi switch</h3>
+        <p class="spec-body">Run <code style="font-family:var(--font-mono);font-size:.92em;">iphone-control wifi on</code> once while plugged in. After you unplug, the same MCP session moves to Wi-Fi within seconds and keeps going — no reconnect. On Linux, wireless devices are discovered and kept alive automatically.</p>
+        <div class="spec-tags"><span class="spec-tag">wifi on</span><span class="spec-tag">NO RECONNECT</span></div>
+      </article>
+      <article class="spec-card c-cream reveal" style="--d:.18s">
+        <span class="spec-num">04</span>
+        <h3 class="spec-title">Built for agents</h3>
+        <p class="spec-body">18 MCP tools: tap elements by their text, typed text is read back to verify it, and any action can return the settled screen. <code style="font-family:var(--font-mono);font-size:.92em;">iphone_batch</code> runs up to 20 steps per call, and <code style="font-family:var(--font-mono);font-size:.92em;">iphone_scroll_collect</code> scrolls and collects lists.</p>
+        <div class="spec-tags"><span class="spec-tag">18 TOOLS</span><span class="spec-tag">BATCH ≤ 20</span></div>
+      </article>
+      <article class="spec-card c-yellow reveal">
+        <span class="spec-num">05</span>
+        <h3 class="spec-title">A person always stays in charge</h3>
+        <p class="spec-body">Pause, take over, or redirect a running task at any time with mid-run steering. Payments, deletions and messages wait for human approval — an agent cannot approve its own task.</p>
+        <div class="spec-tags"><span class="spec-tag">HUMAN APPROVAL</span><span class="spec-tag">MID-RUN STEER</span></div>
+      </article>
+      <article class="spec-card c-cream reveal" style="--d:.06s">
+        <span class="spec-num">06</span>
+        <h3 class="spec-title">Unattended and self-recovering</h3>
+        <p class="spec-body">Automatically recovers from replugs, reboots, lost connections and USB / Wi-Fi handoffs. Send alerts through Telegram or Bark. <code style="font-family:var(--font-mono);font-size:.92em;">iphone-control doctor</code> checks every layer and tells you how to fix each failure.</p>
+        <div class="spec-tags"><span class="spec-tag">DOCTOR</span><span class="spec-tag">Telegram / Bark</span></div>
+      </article>
+      <article class="spec-card c-cream reveal" style="--d:.12s">
+        <span class="spec-num">07</span>
+        <h3 class="spec-title">Scale out · named instances</h3>
+        <p class="spec-body">Switch between multiple devices, or create a separate named instance for each one, so several agents can each drive a real phone in parallel without interference.</p>
+        <div class="spec-tags"><span class="spec-tag">instance add</span><span class="spec-tag">PARALLEL FLEET</span></div>
+      </article>
+      <article class="spec-card c-yellow reveal" style="--d:.18s">
+        <span class="spec-num">08</span>
+        <h3 class="spec-title">Optional ~60 fps console</h3>
+        <p class="spec-body">Watch the live screen in a browser at about 60 fps of the phone’s own hardware video on iOS 27+. Tap directly on the screen, hand tasks to a local Claude Code or Codex, and serve token-authenticated HTTP MCP to other machines over HTTPS. The daemon keeps running when the console is closed.</p>
+        <div class="spec-tags"><span class="spec-tag">60 FPS</span><span class="spec-tag">HTTPS MCP</span></div>
+      </article>
+    </div>
+  </div>
+</section>
+
+<div class="saw-line" aria-hidden="true"></div>
+
+<!-- ================= Real device shots ================= -->
+<section class="sec shots" id="shots" aria-labelledby="shots-title">
+  <div class="wrap">
+    <div class="sec-head reveal">
+      <span class="sec-tag"><span class="dot"></span>REAL DEVICE SHOTS</span>
+      <h2 class="sec-title" id="shots-title">Not renders — <span class="hl">real phone screens</span></h2>
+      <p class="sec-sub">Every frame below comes from a real iPhone or iPad connected to iphone-control: typing, search, clocks and a landscape stopwatch — the exact interfaces agents face every day.</p>
+    </div>
+    <div class="shot-collage">
+      <figure class="shot-item reveal" style="margin:0;">
+        <div class="frame frame-phone tilt-l">
+          <img src="../assets/shot-spotlight-iphone.jpg" width="430" height="932" loading="lazy" alt="Real iPhone screenshot: Spotlight searching for Settings, with the Chinese pinyin keyboard open below the search field and candidate characters visible">
+        </div>
+        <figcaption class="shot-cap">SHOT 01 · SPOTLIGHT + PINYIN KEYBOARD</figcaption>
+      </figure>
+      <figure class="shot-item reveal" style="margin:0;--d:.1s">
+        <div class="frame frame-ipad tilt-m">
+          <img src="../assets/shot-stopwatch-ipad.jpg" width="1024" height="768" loading="lazy" alt="Real iPad landscape screenshot: the stopwatch screen shows 00:00.00, with World Clock, Alarms, Stopwatch and Timer tabs along the top">
+        </div>
+        <figcaption class="shot-cap">SHOT 02 · iPAD LANDSCAPE STOPWATCH</figcaption>
+      </figure>
+      <figure class="shot-item reveal" style="margin:0;--d:.2s">
+        <div class="frame frame-phone tilt-r">
+          <img src="../assets/shot-clock-iphone.jpg" width="430" height="932" loading="lazy" alt="Real iPhone screenshot: the World Clock page showing Beijing at 3:48 PM, with World Clock, Alarms, Stopwatch and Timer tabs along the bottom">
+        </div>
+        <figcaption class="shot-cap">SHOT 03 · iPHONE WORLD CLOCK</figcaption>
+      </figure>
+    </div>
+    <p class="shot-note reveal"><strong>Pixels are coordinates:</strong> the pixel position returned by a screenshot is exactly the tap coordinate. Zoom into small text when you need to, and combine the element tree with text for precise taps.</p>
+  </div>
+</section>
+
+<!-- ================= Compare ================= -->
+<section class="sec compare on-dark" id="compare" aria-labelledby="compare-title">
+  <div class="wrap">
+    <div class="sec-head reveal">
+      <span class="sec-tag"><span class="dot"></span>VERSUS · HEAD-TO-HEAD</span>
+      <h2 class="sec-title" id="compare-title">One job, four technical routes</h2>
+      <p class="sec-sub">Put “letting an agent drive a real phone on Linux” on the table item by item — no spec-sheet games.</p>
+    </div>
+    <div class="compare-card reveal">
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Comparison table, scroll horizontally">
+        <table class="versus">
+          <caption class="sr-only">Capability comparison between iphone-control, Appium / Xcode WDA, iPhone Mirroring tools, and Simulator / devicectl</caption>
+          <thead>
+            <tr>
+              <th scope="col">Dimension</th>
+              <th scope="col" class="col-hot">iphone-control<span class="hot-tag">THIS PRODUCT</span></th>
+              <th scope="col">Appium / Xcode WDA</th>
+              <th scope="col">iPhone Mirroring tools</th>
+              <th scope="col">Simulator / devicectl</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="dim">Runs on Linux</td>
+              <td class="col-hot"><span class="cell-main"><span class="mark yes" role="img" aria-label="Supported">✅</span>Yes</span></td>
+              <td><span class="cell-main"><span class="mark no" role="img" aria-label="Not supported">❌</span>macOS to build WDA</span></td>
+              <td><span class="cell-main"><span class="mark no" role="img" aria-label="Not supported">❌</span></span></td>
+              <td><span class="cell-main"><span class="mark no" role="img" aria-label="Not supported">❌</span></span></td>
+            </tr>
+            <tr>
+              <td class="dim">No Xcode or paid account</td>
+              <td class="col-hot"><span class="cell-main"><span class="mark yes" role="img" aria-label="Supported">✅</span></span></td>
+              <td><span class="cell-main"><span class="mark no" role="img" aria-label="Not supported">❌</span></span></td>
+              <td><span class="cell-main"><span class="mark yes" role="img" aria-label="Supported">✅</span></span></td>
+              <td><span class="cell-main"><span class="mark no" role="img" aria-label="Not supported">❌</span></span></td>
+            </tr>
+            <tr>
+              <td class="dim">Nothing installed on the phone</td>
+              <td class="col-hot"><span class="cell-main"><span class="mark yes" role="img" aria-label="Supported">✅</span>iOS 27+</span></td>
+              <td><span class="cell-main"><span class="mark no" role="img" aria-label="Not supported">❌</span></span></td>
+              <td><span class="cell-main"><span class="mark yes" role="img" aria-label="Supported">✅</span></span></td>
+              <td><span class="cell-main"><span class="mark dash" role="img" aria-label="Not applicable">—</span></span></td>
+            </tr>
+            <tr>
+              <td class="dim">Real device over USB and Wi-Fi</td>
+              <td class="col-hot"><span class="cell-main"><span class="mark yes" role="img" aria-label="Supported">✅</span>Both</span></td>
+              <td><span class="cell-main">USB, mostly</span></td>
+              <td><span class="cell-main">Wi-Fi</span></td>
+              <td><span class="cell-main">devicectl only</span></td>
+            </tr>
+            <tr>
+              <td class="dim">Several devices in parallel</td>
+              <td class="col-hot"><span class="cell-main"><span class="mark yes" role="img" aria-label="Supported">✅</span></span></td>
+              <td><span class="cell-main"><span class="mark warn" role="img" aria-label="Partially supported">⚠️</span>Heavy setup</span></td>
+              <td><span class="cell-main"><span class="mark no" role="img" aria-label="Not supported">❌</span></span></td>
+              <td><span class="cell-main">Simulators only</span></td>
+            </tr>
+            <tr>
+              <td class="dim">Live view and redirecting mid-run</td>
+              <td class="col-hot"><span class="cell-main"><span class="mark yes" role="img" aria-label="Supported">✅</span></span></td>
+              <td><span class="cell-main"><span class="mark no" role="img" aria-label="Not supported">❌</span></span></td>
+              <td><span class="cell-main"><span class="mark warn" role="img" aria-label="Partially supported">⚠️</span>Takes over the desktop</span></td>
+              <td><span class="cell-main"><span class="mark no" role="img" aria-label="Not supported">❌</span></span></td>
+            </tr>
+            <tr>
+              <td class="dim">Unattended self-recovery</td>
+              <td class="col-hot"><span class="cell-main"><span class="mark yes" role="img" aria-label="Supported">✅</span></span></td>
+              <td><span class="cell-main"><span class="mark no" role="img" aria-label="Not supported">❌</span></span></td>
+              <td><span class="cell-main"><span class="mark no" role="img" aria-label="Not supported">❌</span></span></td>
+              <td><span class="cell-main"><span class="mark no" role="img" aria-label="Not supported">❌</span></span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <div class="compare-foot reveal">
+      <p class="compare-verdict">The overlap is clear: Linux, a real iPhone, unattended and in parallel — only iphone-control delivers all of it today.</p>
+      <span class="scroll-hint">← Swipe the table sideways →</span>
+    </div>
+  </div>
+</section>
+
+<!-- ================= How it works ================= -->
+<section class="sec how" id="how" aria-labelledby="how-title">
+  <div class="wrap">
+    <div class="sec-head reveal">
+      <span class="sec-tag"><span class="dot"></span>BLUEPRINT · HOW IT WORKS</span>
+      <h2 class="sec-title" id="how-title">Three layers: <span class="hl">client → daemon → real device</span></h2>
+      <p class="sec-sub">A resident background daemon owns the phone exclusively. Clients connect over local stdio or remote HTTP MCP; the OS version decides whether the path underneath is native channels or WebDriverAgent.</p>
+    </div>
+    <div class="how-grid">
+      <div class="blueprint-card reveal">
+        <div class="blueprint-bar">
+          <span class="bp-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span class="bp-title">FIG.01 — SYSTEM ARCHITECTURE</span>
+        </div>
+        <img src="../../assets/arch-en-light.svg" width="1200" height="660" loading="lazy" alt="iphone-control architecture diagram: AI clients call iphone-control mcp over stdio; the optional console serves browsers and remote agents over HTTPS; both hand off to the daemon over a Unix socket; the daemon drives iPhone and iPad over USB or Wi-Fi using native control on iOS 27+ and WebDriverAgent on iOS 17-26">
+        <p class="blueprint-caption">Blueprint card: the console is an optional entry point — close it and the daemon keeps running.</p>
+      </div>
+      <div class="layer-list">
+        <article class="layer reveal">
+          <div class="layer-head"><span class="layer-num">L1</span><h3>Access layer · stdio / HTTP MCP</h3></div>
+          <p>Local AI clients connect over stdio with <code style="font-family:var(--font-mono);font-size:.92em;">iphone-control mcp</code>, each session a stateless thin client. Machines elsewhere connect through the optional console’s HTTP MCP (/mcp), or via <code style="font-family:var(--font-mono);font-size:.92em;">mcp --url</code>; HTTPS and token login are supported.</p>
+          <div class="layer-chips"><span class="lchip">stdio</span><span class="lchip">HTTP MCP</span><span class="lchip">HTTPS · TOKEN</span></div>
+        </article>
+        <article class="layer reveal" style="--d:.08s">
+          <div class="layer-head"><span class="layer-num">L2</span><h3>Daemon layer · resident daemon</h3></div>
+          <p>A resident background daemon exclusively owns the phone, handling pairing, keep-alive, task supervision and self-recovery. The console is only an optional view / control / remote entry; closing it never stops control. You can also run other agent platforms as tasks with <code style="font-family:var(--font-mono);font-size:.92em;">iphone-control task run -- &lt;command&gt;</code>, with every step visible.</p>
+          <div class="layer-chips"><span class="lchip yellow">Unix socket</span><span class="lchip">PAUSE · STEER · TAKE OVER</span></div>
+        </article>
+        <article class="layer reveal" style="--d:.16s">
+          <div class="layer-head"><span class="layer-num">L3</span><h3>Device layer · native or WDA</h3></div>
+          <p>iOS 27+ uses native control (AX + HID + CoreDevice): nothing to install on the phone and no Apple ID needed. iOS 17–26 uses WebDriverAgent, signed with a free Apple ID and automatically re-signed before expiry. The link runs over USB or Wi-Fi (usbmuxd / TLS).</p>
+          <div class="layer-chips"><span class="lchip orange">iOS 27+ NATIVE</span><span class="lchip">iOS 17–26 WDA</span><span class="lchip">USB / WI-FI</span></div>
+        </article>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= Tools and commands ================= -->
+<section class="sec tools on-dark" id="tools" aria-labelledby="tools-title">
+  <div class="wrap">
+    <div class="sec-head reveal">
+      <span class="sec-tag"><span class="dot"></span>TOOL PLATES · ROSTER</span>
+      <h2 class="sec-title" id="tools-title">18 <span class="hl">iphone_*</span> tools, bolted on one by one</h2>
+      <p class="sec-sub">Look, act, apps, flow and devices — five groups covering the full loop of an agent driving a real phone.</p>
+    </div>
+
+    <div class="tool-group reveal">
+      <div class="group-head"><span class="group-name">Look</span><span class="group-count">4 TOOLS</span></div>
+      <div class="tool-grid">
+        <span class="tool">iphone_status</span>
+        <span class="tool">iphone_screenshot</span>
+        <span class="tool">iphone_list_elements</span>
+        <span class="tool">iphone_wait_for</span>
+      </div>
+    </div>
+    <div class="tool-group reveal">
+      <div class="group-head"><span class="group-name">Act</span><span class="group-count">6 TOOLS</span></div>
+      <div class="tool-grid">
+        <span class="tool">iphone_tap</span>
+        <span class="tool">iphone_tap_element</span>
+        <span class="tool">iphone_swipe</span>
+        <span class="tool">iphone_long_press</span>
+        <span class="tool">iphone_type_text</span>
+        <span class="tool">iphone_press_button</span>
+      </div>
+    </div>
+    <div class="tool-group reveal">
+      <div class="group-head"><span class="group-name">Apps</span><span class="group-count">4 TOOLS</span></div>
+      <div class="tool-grid">
+        <span class="tool">iphone_list_apps</span>
+        <span class="tool">iphone_launch_app</span>
+        <span class="tool">iphone_terminate_app</span>
+        <span class="tool">iphone_open_url</span>
+      </div>
+    </div>
+    <div class="tool-group reveal">
+      <div class="group-head"><span class="group-name">Flow</span><span class="group-count">2 TOOLS</span></div>
+      <div class="tool-grid">
+        <span class="tool">iphone_batch</span>
+        <span class="tool">iphone_scroll_collect</span>
+      </div>
+    </div>
+    <div class="tool-group reveal">
+      <div class="group-head"><span class="group-name">Devices</span><span class="group-count">2 TOOLS</span></div>
+      <div class="tool-grid">
+        <span class="tool">iphone_list_devices</span>
+        <span class="tool">iphone_select_device</span>
+      </div>
+    </div>
+
+    <div class="tool-note reveal">
+      <p>Action tools accept <span class="code-inline">then: "elements" | "screenshot"</span> and return the screen directly once the interface settles; screenshot pixels are tap coordinates.</p>
+      <p>Set <span class="code-inline">IPHONE_CONTROL_DEV_TOOLS=1</span> to unlock six extra developer tools: logs, crash reports, installing and removing apps, Web Inspector and more.</p>
+    </div>
+
+    <div class="commands-block reveal">
+      <div class="commands-head">
+        <h3>Common commands</h3>
+        <span>COMMANDS · DARK TERMINAL</span>
+      </div>
+      <div class="codeblock hard-orange">
+        <div class="codebar">
+          <span class="code-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span class="code-title">iphone-control — common subcommands</span>
+          <button class="copy-btn" type="button">Copy</button>
+        </div>
+        <pre><code><span class="cm"># First run starts setup; later runs show status</span>
+iphone-control
+<span class="cm"># Check every layer and suggest a fix</span>
+iphone-control doctor
+<span class="cm"># List devices / select the active one</span>
+iphone-control devices
+iphone-control select
+<span class="cm"># Run once over USB to enable wireless control</span>
+iphone-control wifi on
+<span class="cm"># Add a separate named instance for parallel devices</span>
+iphone-control instance add
+<span class="cm"># Browser console at http://127.0.0.1:8200</span>
+iphone-control viewer
+<span class="cm"># Run another agent platform as a visible task</span>
+iphone-control task run -- &lt;command&gt;
+<span class="cm"># Update to the latest version</span>
+iphone-control update</code></pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= Quick start ================= -->
+<section class="sec start" id="start" aria-labelledby="start-title">
+  <div class="wrap">
+    <div class="sec-head reveal">
+      <span class="sec-tag"><span class="dot"></span>ASSEMBLY GUIDE · 3 STEPS</span>
+      <h2 class="sec-title" id="start-title">Three steps to mount the Mech Crab on your bench</h2>
+      <p class="sec-sub">No Mac, no Xcode, no paid developer account. Follow the manual and tighten all three screws.</p>
+    </div>
+
+    <div class="env-plate reveal">
+      <svg class="env-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 21h8M12 17v4"/></svg>
+      <p style="margin:0;"><strong>Requirements:</strong> an iPhone or iPad on iOS 17+, a cable that carries data, and a Mac (macOS 11+) or Linux (x86_64 / arm64). iOS 26 and earlier require a free Apple ID.</p>
+    </div>
+
+    <!-- STEP 1 -->
+    <article class="step reveal">
+      <div class="step-head">
+        <span class="step-num">1</span>
+        <div>
+          <span class="step-kicker">STEP 01 · INSTALL</span>
+          <h3>Install iphone-control</h3>
+        </div>
+      </div>
+      <p class="lead">The signed installer is recommended (it verifies the Ed25519 manifest and SHA-256); on macOS you can also use Homebrew, and on Debian / Ubuntu install the .deb directly.</p>
+      <div class="install-grid">
+        <div class="codeblock">
+          <div class="codebar">
+            <span class="code-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="code-title">curl · macOS / Linux</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>curl -fsSLo iphone-control-install.sh \
+  https://github.com/Derrors/iphone-control/releases/latest/download/install.sh \
+  &amp;&amp; sh iphone-control-install.sh</code></pre>
+        </div>
+        <div class="codeblock">
+          <div class="codebar">
+            <span class="code-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="code-title">Homebrew · macOS</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>brew install derrors/tap/iphone-control \
+  &amp;&amp; brew services start iphone-control</code></pre>
+        </div>
+        <div class="codeblock">
+          <div class="codebar">
+            <span class="code-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="code-title">Debian 12+ / Ubuntu 22.04+</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>sudo apt install ./iphone-control_&lt;version&gt;_amd64.deb \
+  &amp;&amp; systemctl --user enable --now iphone-control</code></pre>
+        </div>
+      </div>
+      <p class="install-note">The .deb is available from the <a href="https://github.com/Derrors/iphone-control/releases/latest" target="_blank" rel="noopener noreferrer" style="font-weight:700;">Releases page</a> and installs usbmuxd along with it; replace <code style="font-family:var(--font-mono);font-size:.92em;">&lt;version&gt;</code> with the actual version number.</p>
+    </article>
+
+    <!-- STEP 2 -->
+    <article class="step reveal">
+      <div class="step-head">
+        <span class="step-num">2</span>
+        <div>
+          <span class="step-kicker">STEP 02 · GUIDE &amp; CHECKUP</span>
+          <h3>Run the guide and a checkup</h3>
+        </div>
+      </div>
+      <p class="lead">The first run opens a setup guide that completes pairing, Developer Mode and the background service, and registers with Claude Code and Codex.</p>
+      <div class="codeblock">
+        <div class="codebar">
+          <span class="code-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span class="code-title">First run · checkup · wireless · console</span>
+          <button class="copy-btn" type="button">Copy</button>
+        </div>
+        <pre><code>iphone-control          <span class="cm"># First run starts setup; later runs show status</span>
+iphone-control doctor   <span class="cm"># Layer-by-layer health check</span>
+iphone-control wifi on  <span class="cm"># Run once plugged in to enable wireless control</span>
+iphone-control viewer   <span class="cm"># Browser console at http://127.0.0.1:8200</span></code></pre>
+      </div>
+    </article>
+
+    <!-- STEP 3 -->
+    <article class="step reveal">
+      <div class="step-head">
+        <span class="step-num">3</span>
+        <div>
+          <span class="step-kicker">STEP 03 · COMMAND</span>
+          <h3>Just tell your agent</h3>
+        </div>
+      </div>
+      <div class="agent-say">
+        <span class="quote-mark" aria-hidden="true">“</span>
+        <p>Open Settings → Battery, tell me the three apps that used the most battery in the last 24 hours, then go back to the Home Screen.</p>
+      </div>
+      <p class="lead">Claude Code users can also install the plugin marketplace entry directly:</p>
+      <div class="plugin-row">
+        <div class="plugin-label">Run inside Claude Code</div>
+        <div class="codeblock">
+          <div class="codebar">
+            <span class="code-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="code-title">slash command</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>/plugin install iphone-control --marketplace Derrors/iphone-control</code></pre>
+        </div>
+      </div>
+    </article>
+  </div>
+</section>
+
+<!-- ================= Safety ================= -->
+<section class="safety" id="safety" aria-labelledby="safety-title">
+  <div class="wrap">
+    <div class="safety-panel reveal">
+      <div class="hazard" aria-hidden="true"></div>
+      <div class="safety-body">
+        <div class="safety-head">
+          <span class="safety-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="10.5" width="15" height="10" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/><circle cx="12" cy="15.5" r="1.4" fill="currentColor" stroke="none"/></svg>
+          </span>
+          <div>
+            <div class="en">SAFETY INTERLOCK</div>
+            <h2 id="safety-title">Control stays in your hands</h2>
+          </div>
+        </div>
+        <p class="safety-quote">iphone-control gives an agent full control of your phone. Keep tool-call confirmation turned on in your MCP client, and use it only with devices and accounts you own. Read SECURITY.md before you turn on auto-unlock. This project is not affiliated with Apple.</p>
+        <div class="safety-grid">
+          <div class="safety-item"><strong>High-risk actions need human confirmation</strong>Payments, deletions and messages must be confirmed by a person first; a task cannot approve itself.</div>
+          <div class="safety-item"><strong>Controlled remote access</strong>Read-only tokens, controlled cross-host task launching, HTTPS and token login.</div>
+          <div class="safety-item"><strong>Read the security docs first</strong>Before enabling features such as auto-unlock, read SECURITY.md in the repository.</div>
+        </div>
+        <a class="safety-link" href="https://github.com/Derrors/iphone-control/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">
+          Read SECURITY.md
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg>
+        </a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= Final CTA ================= -->
+<section class="cta on-dark" id="cta" aria-labelledby="cta-title">
+  <div class="cta-ghost" aria-hidden="true">CRAB</div>
+  <div class="wrap cta-grid">
+    <div class="cta-copy reveal">
+      <h2 class="cta-title" id="cta-title">Give your AI agent<br>a real iPhone.</h2>
+      <p class="cta-sub">Open source, MIT and free. One script installs it; plug a real phone in over USB or Wi-Fi and Claude Code and Codex get to work immediately — no jailbreak, no Mac required.</p>
+      <div class="cta-actions">
+        <a class="btn btn-ink" href="https://github.com/Derrors/iphone-control" target="_blank" rel="noopener noreferrer">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>
+          Go to GitHub
+        </a>
+        <a class="btn btn-cream" href="#start">See the setup steps
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+        </a>
+      </div>
+      <p class="cta-meta">v0.5.2 · MIT LICENSE · LINUX / MACOS · iOS 17+</p>
+    </div>
+    <div class="cta-visual reveal" style="--d:.12s">
+      <div class="cta-crab">
+        <img src="../assets/crab-flat.png" width="1024" height="1024" loading="lazy" alt="Flat vector-style Mechanical Crab icon: a black phone body with crab claws on a rounded orange background">
+      </div>
+      <span class="cta-stamp">MIT<small>OPEN SOURCE</small></span>
+    </div>
+  </div>
+</section>
+</main>
+
+<!-- ================= Footer ================= -->
+<footer class="footer">
+  <div class="wrap">
+    <div class="footer-grid">
+      <div class="footer-brand">
+        <a class="brand" href="#top" aria-label="Back to top">
+          <svg class="footer-logo-mark" width="42" height="42" viewBox="0 0 128 128" aria-hidden="true" focusable="false">
+            <rect x="0" y="0" width="128" height="128" rx="27" fill="#FB502A"/>
+            <path d="M32.5 55L29 53C34 44 31 36 27 31L21 42L11 34C3 55 19 65 32.5 65Z" fill="#12171E"/>
+            <path d="M32.5 70C19 70 10 78 10 92Q20 82 32.5 81ZM32.5 86Q18 88 20 105Q25 99 32.5 97Z" fill="#12171E"/>
+            <g transform="translate(128 0) scale(-1 1)">
+              <path d="M32.5 55L29 53C34 44 31 36 27 31L21 42L11 34C3 55 19 65 32.5 65Z" fill="#12171E"/>
+              <path d="M32.5 70C19 70 10 78 10 92Q20 82 32.5 81ZM32.5 86Q18 88 20 105Q25 99 32.5 97Z" fill="#12171E"/>
+            </g>
+            <rect x="37" y="19" width="54" height="88" rx="13" fill="#12171E"/>
+            <rect x="55" y="25" width="18" height="5" rx="2.5" fill="#FB502A"/>
+            <rect x="53" y="97" width="22" height="4" rx="2" fill="#FFFAE4"/>
+            <circle cx="52.8" cy="55" r="8.6" fill="#FFFAE4"/>
+            <circle cx="55.3" cy="55.25" r="4.4" fill="#12171E"/>
+            <path d="M68.5 56L76 51L82 56" fill="none" stroke="#FFFAE4" stroke-width="4.35" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span class="brand-name">iphone-control</span>
+        </a>
+        <p>Give your AI agent a real iPhone. A Rust binary for Linux and macOS that controls real iPhones and iPads over USB or Wi-Fi.</p>
+        <div class="footer-badges" style="margin-top:18px;">
+          <span class="fbadge">v0.5.2</span>
+          <span class="fbadge">MIT</span>
+          <span class="fbadge">MCP</span>
+          <span class="fbadge">RUST</span>
+        </div>
+      </div>
+      <nav aria-label="Project links">
+        <h4>Project</h4>
+        <ul>
+          <li><a href="https://github.com/Derrors/iphone-control" target="_blank" rel="noopener noreferrer">GitHub repository</a></li>
+          <li><a href="https://github.com/Derrors/iphone-control/releases/latest" target="_blank" rel="noopener noreferrer">Latest release</a></li>
+          <li><a href="https://github.com/Derrors/iphone-control/discussions" target="_blank" rel="noopener noreferrer">Discussions</a></li>
+        </ul>
+      </nav>
+      <nav aria-label="Documentation links">
+        <h4>Docs</h4>
+        <ul>
+          <li><a href="https://derrors.github.io/iphone-control/en/guide/getting-started" target="_blank" rel="noopener noreferrer">Documentation</a></li>
+          <li><a href="https://github.com/Derrors/iphone-control/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">SECURITY.md</a></li>
+          <li><a href="#start">Quick start</a></li>
+        </ul>
+      </nav>
+      <div class="footer-col-last">
+        <h4>Thanks &amp; disclaimer</h4>
+        <p class="thanks">Thanks to the open-source community: <strong>idevice</strong> · <strong>Impactor</strong> · <strong>WebDriverAgent</strong>.</p>
+        <p class="thanks" style="margin-top:10px;">Released under the MIT License.</p>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      <p class="footer-disclaim"><strong>iphone-control is an independent open-source project and is not affiliated with or endorsed by Apple Inc.</strong> iPhone, iPad, and iOS are trademarks of Apple Inc.</p>
+      <span>© 2026 Derrors · iphone-control</span>
+    </div>
+  </div>
+</footer>
+
+<script>
+(function(){
+  "use strict";
+
+  /* Mobile menu */
+  var toggle = document.getElementById('navToggle');
+  var menu = document.getElementById('mobileMenu');
+  if (toggle && menu) {
+    function setMenu(open){
+      menu.classList.toggle('open', open);
+      toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+      toggle.setAttribute('aria-label', open ? 'Close navigation menu' : 'Open navigation menu');
+    }
+    toggle.addEventListener('click', function(){
+      setMenu(!menu.classList.contains('open'));
+    });
+    menu.querySelectorAll('a').forEach(function(a){
+      a.addEventListener('click', function(){ setMenu(false); });
+    });
+    document.addEventListener('keydown', function(e){
+      if (e.key === 'Escape' && menu.classList.contains('open')) setMenu(false);
+    });
+    document.addEventListener('click', function(e){
+      if (menu.classList.contains('open') && !menu.contains(e.target) && !toggle.contains(e.target)) setMenu(false);
+    });
+    var mqDesktop = window.matchMedia('(min-width:1201px)');
+    function onMq(e){ if (e.matches) setMenu(false); }
+    if (mqDesktop.addEventListener) mqDesktop.addEventListener('change', onMq);
+    else if (mqDesktop.addListener) mqDesktop.addListener(onMq);
+  }
+
+  /* Tool names: provide tidy break points after underscores so narrow screens don't split words mid-token */
+  document.querySelectorAll('.tool').forEach(function(t){
+    Array.prototype.slice.call(t.childNodes).forEach(function(node){
+      if (node.nodeType === 3 && node.textContent.indexOf('_') > -1) {
+        var parts = node.textContent.split('_');
+        var frag = document.createDocumentFragment();
+        parts.forEach(function(p, i){
+          if (i > 0) {
+            frag.appendChild(document.createTextNode('_'));
+            frag.appendChild(document.createElement('wbr'));
+          }
+          frag.appendChild(document.createTextNode(p));
+        });
+        node.replaceWith(frag);
+      }
+    });
+  });
+
+  /* Scroll reveal */
+  var revealEls = Array.prototype.slice.call(document.querySelectorAll('.reveal'));
+  var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  function showAll(){ revealEls.forEach(function(el){ el.classList.add('in'); }); }
+  if (reduceMotion) {
+    showAll();
+  } else if (!('IntersectionObserver' in window)) {
+    showAll();
+  } else {
+    var io = new IntersectionObserver(function(entries){
+      entries.forEach(function(entry){
+        if (entry.isIntersecting) {
+          entry.target.classList.add('in');
+          io.unobserve(entry.target);
+        }
+      });
+    }, { threshold: 0.08, rootMargin: '0px 0px -28px 0px' });
+    revealEls.forEach(function(el){ io.observe(el); });
+    /* Fallback: make sure elements in viewport never stay hidden in edge cases */
+    function revealVisible(){
+      var vh = window.innerHeight || document.documentElement.clientHeight;
+      revealEls.forEach(function(el){
+        if (el.classList.contains('in')) return;
+        var r = el.getBoundingClientRect();
+        if (r.top < vh * 0.95 && r.bottom > 0) el.classList.add('in');
+      });
+    }
+    window.addEventListener('load', function(){ setTimeout(revealVisible, 300); });
+    setTimeout(revealVisible, 1200);
+    setTimeout(revealVisible, 3200);
+  }
+
+  /* Copy code */
+  function fallbackCopy(text){
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly','');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    ta.remove();
+    return ok;
+  }
+  document.querySelectorAll('.copy-btn').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      var block = btn.closest('.codeblock');
+      var code = block ? block.querySelector('code') : null;
+      if (!code) return;
+      var text = code.innerText.replace(/\n+$/, '');
+      var done = function(ok){
+        var old = btn.textContent;
+        btn.textContent = ok ? 'Copied' : 'Copy failed';
+        btn.classList.add('copied');
+        setTimeout(function(){
+          btn.textContent = old;
+          btn.classList.remove('copied');
+        }, 1600);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function(){ done(true); }, function(){ done(fallbackCopy(text)); });
+      } else {
+        done(fallbackCopy(text));
+      }
+    });
+  });
+})();
+</script>
+</body>
+</html>

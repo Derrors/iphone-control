@@ -24,7 +24,8 @@ export default defineConfig({
   title: 'iphone-control',
   description: zhDescription,
   head: [
-    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/iphone-control/logo.svg' }],
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/iphone-control/logo.svg?v=crab1' }],
+    ['link', { rel: 'alternate icon', type: 'image/png', href: '/iphone-control/iphone-control.png?v=crab1' }],
     ['meta', { name: 'theme-color', content: '#F04A1E' }],
     ['meta', { name: 'google-site-verification', content: 'osmFcLITb1PweI3KahdAMaFgUk7PKR2EXa55JZtN9Co' }],
   ],

@@ -46,10 +46,10 @@ jobs:
       # 有死链时构建失败
       - run: pnpm run docs:build
         working-directory: website
-      # 用机械蟹营销官网（landing/，方案 01）替换 VitePress 生成的根首页。
-      # /guide、/en 等文档深页保持不变；沿用 VitePress 生成的全量 sitemap.xml 与 robots.txt。
+      # 用机械蟹营销官网（landing/，方案 01）替换 VitePress 生成的根首页与 /en/ 首页。
+      # /guide、/en/guide 等文档深页保持不变；沿用 VitePress 生成的全量 sitemap.xml 与 robots.txt。
       # 注意 assets 用 `/.` 合并进已有的 dist/assets（VitePress 哈希资源所在目录），避免嵌套。
-      - name: Overlay marketing landing at site root
+      - name: Overlay marketing landing (zh + en) at site root
         run: |
           set -euo pipefail
           DIST=website/.vitepress/dist
@@ -57,9 +57,13 @@ jobs:
           cp landing/site.webmanifest "$DIST/site.webmanifest"
           mkdir -p "$DIST/assets"
           cp -r landing/assets/. "$DIST/assets/"
+          mkdir -p "$DIST/en"
+          cp landing/en/index.html "$DIST/en/index.html"
           test -f "$DIST/assets/og.jpg"
+          test -f "$DIST/assets/og-en.jpg"
           test -f "$DIST/assets/crab.svg"
-          echo "Landing overlay applied to $DIST"
+          test -f "$DIST/en/index.html"
+          echo "Landing overlay (zh + en) applied to $DIST"
       - uses: actions/upload-pages-artifact@v5
         if: github.event_name != 'pull_request'
         with:

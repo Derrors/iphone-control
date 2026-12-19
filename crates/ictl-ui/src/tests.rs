@@ -904,3 +904,49 @@ fn find_shown_matching_handles_unicode_case_expansion() {
     let sel_lower = Selector { text: "i\u{0307}", kind: None, id: None, mode: MatchMode::Contains };
     assert_eq!(find_shown_matching(&els, sel_lower).len(), 1);
 }
+
+/// A digit found in two places can't be pressed: no keypad
+#[test]
+fn keypad_with_a_digit_in_two_places_is_refused() {
+    let mut keys: Vec<_> = (0..10).map(|d| key(&d.to_string(), phone(d), "Key")).collect();
+    keys.push(key("5", (500, 500), "Key"));
+    assert!(keypad(&keys).is_none());
+    // the same key read twice at its place is one key
+    let mut keys: Vec<_> = (0..10).map(|d| key(&d.to_string(), phone(d), "Key")).collect();
+    keys.push(key("5", phone(5), "Key"));
+    assert_eq!(keypad(&keys).unwrap()[5], phone(5));
+}
+
+/// An English lock screen notification button such as "3 Notifications" isn't a key: the ten Key elements win,
+/// wherever the button is in the tree
+#[test]
+fn notification_button_with_a_digit_does_not_take_a_key() {
+    let mut keys = vec![key("3 Notifications", (999, 50), "Button")];
+    keys.extend((0..10).map(|d| key(&d.to_string(), phone(d), "Key")));
+    assert_eq!(keypad(&keys).unwrap()[3], phone(3));
+    // with Button keys ("3 DEF") the button is a second 3: refused, not guessed
+    let mut keys = vec![key("3 Notifications", (999, 50), "Button")];
+    keys.extend((0..10).map(|d| key(&format!("{d} ABC"), phone(d), "Button")));
+    assert!(keypad(&keys).is_none());
+}
+
+/// The keypad as the daemon read it from a foldable iPhone held sideways (iPhone19,4 inner display, iOS 27.2.1,
+/// 2026-12-14), in the panel's portrait points: 1 2 3 up a column, 0 to the right of 8. Not turned to the screen,
+/// it is no phone keypad, and no key may be pressed
+#[test]
+fn sideways_keypad_in_portrait_points_is_refused() {
+    let logged = [
+        (526, 476),
+        (238, 578),
+        (238, 476),
+        (238, 374),
+        (334, 578),
+        (334, 476),
+        (334, 374),
+        (430, 578),
+        (430, 476),
+        (430, 374),
+    ];
+    let keys: Vec<_> = (0..10).map(|d| key(&d.to_string(), logged[d], "Key")).collect();
+    assert!(keypad(&keys).is_none());
+}

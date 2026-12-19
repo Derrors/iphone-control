@@ -2281,3 +2281,177 @@ async fn key_misses_are_per_device_and_errors_after_keys_sent_never_claim_not_se
         other => panic!("expected Action error, got {other:?}"),
     }
 }
+
+/// The passcode keypad on a foldable iPhone's lock screen (iPhone19,4 inner display, 669x951 points upright, iOS
+/// 27.2.1), as the accessibility service gives it: SpringBoard's elements in the panel's portrait points, the
+/// application element in screen points. `keys` are the centres of 0..9; held sideways on 2026-12-14 the daemon
+/// logged [`SIDEWAYS_KEYS`]
+fn iphone_keypad(screen: ScreenSize, keys: [(f64, f64); 10]) -> elements::Source {
+    let spring = |label: String, xc_type: i64, frame: (f64, f64, f64, f64)| ictl_ax::Element {
+        object: Some(ictl_ax::ObjectRef { pid: 36, id: 1, is_app: false }),
+        parent: Some(0),
+        depth: 1,
+        label,
+        frame: Some(frame),
+        xc_type,
+        is_element: true,
+        enabled: true,
+        visible: true,
+        ..Default::default()
+    };
+    let app = ictl_ax::Element {
+        object: Some(ictl_ax::ObjectRef { pid: 36, id: 0, is_app: true }),
+        frame: Some((0.0, 0.0, screen.width, screen.height)),
+        xc_type: 2,
+        is_element: true,
+        visible: true,
+        ..Default::default()
+    };
+    let mut els = vec![app];
+    // Key (xc_type 20), 80 points square round its centre
+    els.extend(keys.iter().enumerate().map(|(d, c)| spring(d.to_string(), 20, (c.0 - 40.0, c.1 - 40.0, 80.0, 80.0))));
+    ictl_ax::node::to_node(&els, &[], screen.width, screen.height, &std::collections::HashSet::new(), true)
+}
+
+/// Key centres 0..9 of the sideways foldable's lock screen keypad, as the daemon logged them (panel portrait points)
+const SIDEWAYS_KEYS: [(f64, f64); 10] = [
+    (526.0, 476.0),
+    (238.0, 578.0),
+    (238.0, 476.0),
+    (238.0, 374.0),
+    (334.0, 578.0),
+    (334.0, 476.0),
+    (334.0, 374.0),
+    (430.0, 578.0),
+    (430.0, 476.0),
+    (430.0, 374.0),
+];
+const FOLDABLE_PANEL: ScreenSize = ScreenSize { width: 669.0, height: 951.0 };
+
+/// Held sideways either way, the lock screen keypad is turned to the screen and is a phone keypad there, and every
+/// key's tap goes back to the key that has its digit: the place the phone gave for it. Top edge to the right is the
+/// read the daemon logged ([`SIDEWAYS_KEYS`])
+#[test]
+fn a_sideways_iphone_lock_screen_keypad_is_turned_to_the_screen() {
+    // the keypad as the screen shows it, held sideways (951x669)
+    let on_screen: [(i64, i64); 10] = [
+        (475, 526),
+        (373, 238),
+        (475, 238),
+        (577, 238),
+        (373, 334),
+        (475, 334),
+        (577, 334),
+        (373, 430),
+        (475, 430),
+        (577, 430),
+    ];
+    for rot in [Rotation::TopToRight, Rotation::TopToLeft] {
+        let panel: [(f64, f64); 10] =
+            std::array::from_fn(|d| rot.to_portrait((on_screen[d].0 as f64, on_screen[d].1 as f64), FOLDABLE_PANEL));
+        if rot == Rotation::TopToRight {
+            assert_eq!(panel, SIDEWAYS_KEYS, "the logged read is this keypad with the top edge to the right");
+        }
+        for size in [FOLDABLE_PANEL, rot.orient(FOLDABLE_PANEL)] {
+            let mut src = iphone_keypad(size, panel);
+            let screen = lock_screen_on_screen(&mut src, size, rot, false, true);
+            assert_eq!((screen.width, screen.height), (951.0, 669.0), "{rot:?}: the app element's size either way");
+            let pad = elements::keypad(&Tree::of(&src, screen).elements).expect("a phone keypad on the screen");
+            assert_eq!(pad, on_screen, "{rot:?}");
+            for (d, at) in pad.iter().enumerate() {
+                let back = rot.to_portrait((at.0 as f64, at.1 as f64), FOLDABLE_PANEL);
+                let want = panel[d];
+                assert!((back.0 - want.0).abs() <= 1.0 && (back.1 - want.1).abs() <= 1.0, "{rot:?} {d}: {back:?}");
+            }
+        }
+    }
+}
+
+/// Turned the wrong way, or not turned, the same keypad is no phone keypad: no key is pressed
+#[test]
+fn a_sideways_keypad_turned_wrongly_is_refused() {
+    let screen = Rotation::TopToRight.orient(FOLDABLE_PANEL);
+    for rot in [Rotation::TopToLeft, Rotation::UpsideDown] {
+        let mut src = iphone_keypad(screen, SIDEWAYS_KEYS);
+        let s = lock_screen_on_screen(&mut src, screen, rot, false, true);
+        assert!(elements::keypad(&Tree::of(&src, s).elements).is_none(), "{rot:?}");
+    }
+    let src = iphone_keypad(screen, SIDEWAYS_KEYS);
+    assert!(elements::keypad(&Tree::of(&src, screen).elements).is_none(), "unturned");
+}
+
+/// A keypad in no known layout (here 0 before 1 2 3, where no key is on a phone keypad) is refused turned or not
+#[test]
+fn an_unknown_keypad_layout_is_refused() {
+    let mut keys = SIDEWAYS_KEYS;
+    keys[0] = (142.0, 476.0);
+    let mut src = iphone_keypad(FOLDABLE_PANEL, keys);
+    let s = lock_screen_on_screen(&mut src, FOLDABLE_PANEL, Rotation::TopToRight, false, true);
+    assert!(elements::keypad(&Tree::of(&src, s).elements).is_none());
+}
+
+/// Upright, on an iPad (turned in `ax_render` already), or with an app in front (screen points), the read is left
+/// as it is
+#[test]
+fn only_an_iphone_springboard_turned_sideways_is_turned_here() {
+    let upright: [(f64, f64); 10] = std::array::from_fn(|d| {
+        // inside 669 points both ways, so no key is off either screen
+        if d == 0 {
+            (334.0, 556.0)
+        } else {
+            (((d - 1) % 3) as f64 * 96.0 + 238.0, ((d - 1) / 3) as f64 * 102.0 + 250.0)
+        }
+    });
+    let cases = [
+        (FOLDABLE_PANEL, Rotation::Portrait, false, true),
+        (Rotation::TopToRight.orient(FOLDABLE_PANEL), Rotation::TopToRight, true, true),
+        (Rotation::TopToRight.orient(FOLDABLE_PANEL), Rotation::TopToRight, false, false),
+    ];
+    for (size, rot, ipad, springboard) in cases {
+        let mut src = iphone_keypad(size, upright);
+        let s = lock_screen_on_screen(&mut src, size, rot, ipad, springboard);
+        assert_eq!((s.width, s.height), (size.width, size.height));
+        let pad = elements::keypad(&Tree::of(&src, s).elements).expect("left as a phone keypad");
+        assert_eq!(pad[0], (334, 556), "{rot:?} ipad {ipad} springboard {springboard}");
+    }
+}
+
+/// A tap goes by the rotation the keypad was read in; once the screen has turned (or can't be read) none goes out
+#[test]
+fn a_tap_goes_by_the_rotation_the_keypad_was_read_in() {
+    use Rotation::*;
+    let pinned = |r| {
+        let mut p = RotationPin::default();
+        p.keys_read(r);
+        p
+    };
+    assert_eq!(pinned(Some(TopToRight)).for_tap(Some(TopToRight)), Ok(Some(TopToRight)));
+    assert_eq!(pinned(Some(Portrait)).for_tap(Some(Portrait)), Ok(Some(Portrait)));
+    assert!(pinned(Some(TopToRight)).for_tap(Some(Portrait)).is_err());
+    assert!(pinned(Some(Portrait)).for_tap(Some(TopToLeft)).is_err());
+    assert!(pinned(Some(TopToRight)).for_tap(None).is_err());
+    // unturned read (rotation unreadable at read time): only Portrait matches the unturned coordinates; non-Portrait
+    // or still-unreadable rotation is refused so portrait points are never transformed as landscape
+    assert_eq!(pinned(None).for_tap(Some(Portrait)), Ok(Some(Portrait)));
+    assert!(pinned(None).for_tap(Some(TopToLeft)).is_err());
+    assert!(pinned(None).for_tap(Some(TopToRight)).is_err());
+    assert!(pinned(None).for_tap(Some(UpsideDown)).is_err());
+    assert!(pinned(None).for_tap(None).is_err());
+    // no keypad read yet (Unset): passes through whatever rotation is measured
+    assert_eq!(RotationPin::default().for_tap(Some(TopToLeft)), Ok(Some(TopToLeft)));
+    assert_eq!(RotationPin::default().for_tap(None), Ok(None));
+}
+
+/// Unlocking: keypad read sideways, digit 1 tapped, phone turned upright, the field read (in portrait), digit 2: the
+/// pin still says sideways, so digit 2's sideways point isn't sent as a portrait one (it could hit another key)
+#[test]
+fn a_turn_between_two_digits_stops_the_next_tap() {
+    let mut pin = RotationPin::default();
+    pin.keys_read(Some(Rotation::TopToRight));
+    assert!(pin.for_tap(Some(Rotation::TopToRight)).is_ok(), "digit 1");
+    // the passcode field read between the digits doesn't pin (NativeScreen::passcode_field uses read_turned, which
+    // has no access to the pin; only read_keys sets it)
+    assert!(pin.for_tap(Some(Rotation::Portrait)).is_err(), "digit 2 after the turn");
+    // turned back as it was read: the keys are where the read had them again
+    assert_eq!(pin.for_tap(Some(Rotation::TopToRight)), Ok(Some(Rotation::TopToRight)));
+}

@@ -52,6 +52,9 @@ pub struct LockCheck {
     pub uncertain: bool,
     /// The tree read for the check (none when it wasn't read), so unlocking needn't read it again
     pub tree: Option<elements::Source>,
+    /// The view `tree` was read in, when fresher than the round's `view()` (e.g. the phone turned between waking and
+    /// reading the lock screen)
+    pub view: Option<elements::View>,
 }
 
 /// What unlocking needs of the phone. WebDriverAgent implements it (`wda.rs`); the daemon's native path (iOS 27
@@ -360,7 +363,7 @@ async fn unlock_once<D: Screen>(wda: &mut D, cfg: &UnlockConfig, code: &[u8]) ->
         // 核对时已取到元素树就直接用，密码栏也从树里读。那棵树是上滑后马上取的，键盘有时还没进树：
         // 缺键盘或密码栏时再取一次（真机上这样省掉一整轮，约 4.5 秒）
         let mut els = match &check.tree {
-            Some(src) => elements::Tree::of(src, view).elements,
+            Some(src) => elements::Tree::of(src, check.view.unwrap_or(view)).elements,
             None => wda.elements().await?,
         };
         if check.tree.is_some() && (elements::keypad(&els).is_none() || elements::passcode_field(&els).is_none()) {

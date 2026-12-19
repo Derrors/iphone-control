@@ -5,24 +5,35 @@ use super::*;
 /// 锁屏密码键盘上 0～9 各键的中心点；没找齐 10 个返回 None。
 /// 找到了也不代表键盘在屏幕上——按键后要核对密码栏的已输入位数。
 /// 键位不像电话键盘时也返回 None（见 `keypad_layout_ok`）。
+/// 每个数字必须正好认出一个键：只要 Key 类型的元素凑得齐 10 个就只用 Key（英文锁屏上 "3 Notifications" 这样的按钮
+/// 占不了 3），同一数字仍在两个不同位置出现就不按（宁可调不出键盘，也不能按错键）
 pub fn keypad(elements: &[Element]) -> Option<[(i64, i64); 10]> {
-    let mut keys: [Option<(i64, i64)>; 10] = [None; 10];
-    for e in elements.iter().filter(|e| e.kind == "Button" || e.kind == "Key") {
-        for t in [e.label.trim(), e.name.trim()] {
-            let mut chars = t.chars();
-            let (Some(first), second) = (chars.next(), chars.next()) else { continue };
-            // 键的标签可能是 "2" 或 "2 ABC"；"10"、"3条通知" 这类锁屏上别的按钮不算
-            if let Some(d) = first.to_digit(10)
-                && second.is_none_or(char::is_whitespace)
-            {
-                keys[d as usize].get_or_insert(e.center);
-                break;
+    let found = |kinds: &[&str]| {
+        let mut keys: [Vec<(i64, i64)>; 10] = Default::default();
+        for e in elements.iter().filter(|e| kinds.contains(&e.kind.as_str())) {
+            if let Some(d) = [e.label.trim(), e.name.trim()].into_iter().find_map(digit_key_label) {
+                keys[d].push(e.center);
             }
         }
-    }
+        keys
+    };
+    let only_keys = found(&["Key"]);
+    let keys = if only_keys.iter().all(|k| !k.is_empty()) { only_keys } else { found(&["Button", "Key"]) };
     let mut out = [(0, 0); 10];
-    for (i, k) in keys.into_iter().enumerate() {
-        out[i] = k?;
+    for (d, at) in keys.iter().enumerate() {
+        let first = *at.first()?;
+        // the same key read twice (at its place) is one key; a second place for one digit is not
+        if at.iter().any(|p| (p.0 - first.0).abs() > KEY_TOL || (p.1 - first.1).abs() > KEY_TOL) {
+            tracing::warn!(
+                "{}",
+                ictl_l10n::log_trf!(
+                    "锁屏上数字 {d} 出现在不止一个位置，认不准是哪个键，不按：{at:?}",
+                    "The lock screen shows digit {d} in more than one place, so its key is not certain, not pressing: {at:?}"
+                )
+            );
+            return None;
+        }
+        out[d] = first;
     }
     if !keypad_layout_ok(&out) {
         tracing::warn!(
@@ -37,11 +48,21 @@ pub fn keypad(elements: &[Element]) -> Option<[(i64, i64); 10]> {
     Some(out)
 }
 
+/// 键的标签可能是 "2" 或 "2 ABC"；"10"、"3条通知" 这类锁屏上别的按钮不算
+fn digit_key_label(t: &str) -> Option<usize> {
+    let mut chars = t.chars();
+    let (first, second) = (chars.next()?, chars.next());
+    let d = first.to_digit(10)?;
+    second.is_none_or(char::is_whitespace).then_some(d as usize)
+}
+
+/// 同一行（列）的键中心最多差这么多点
+const KEY_TOL: i64 = 10;
+
 /// 键位像电话键盘：1 2 3、4 5 6、7 8 9 三行各自同高、从左到右、自上而下，三列上下对齐，0 在 8 正下方。
 /// 坐标换算错了（例如横屏时没把竖屏坐标转过来，1 2 3 会竖着排）就过不了：宁可调不出键盘，也不能按错键
 fn keypad_layout_ok(k: &[(i64, i64); 10]) -> bool {
-    const TOL: i64 = 10;
-    let near = |a: i64, b: i64| (a - b).abs() <= TOL;
+    let near = |a: i64, b: i64| (a - b).abs() <= KEY_TOL;
     let rows = [[1, 2, 3], [4, 5, 6], [7, 8, 9]];
     let rows_ok = rows.iter().all(|r| {
         near(k[r[0]].1, k[r[1]].1) && near(k[r[0]].1, k[r[2]].1) && k[r[0]].0 < k[r[1]].0 && k[r[1]].0 < k[r[2]].0

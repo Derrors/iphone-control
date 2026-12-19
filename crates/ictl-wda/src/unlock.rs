@@ -18,7 +18,7 @@ impl From<WdaError> for ScreenError {
 
 impl From<crate::client::LockCheck> for LockCheck {
     fn from(c: crate::client::LockCheck) -> Self {
-        Self { locked: c.locked, uncertain: c.uncertain, tree: c.tree }
+        Self { locked: c.locked, uncertain: c.uncertain, tree: c.tree, view: None }
     }
 }
 

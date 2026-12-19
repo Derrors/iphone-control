@@ -2225,6 +2225,9 @@ mod wedge_tests {
             screenshots: None,
             app_service: None,
             pasteboard: Default::default(),
+            display_info: None,
+            display: Default::default(),
+            display_wish: Default::default(),
         };
         let t0 = tokio::time::Instant::now();
         let e = tunnel.ax().await.err().expect("nothing answered");

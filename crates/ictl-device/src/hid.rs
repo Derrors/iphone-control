@@ -9,7 +9,8 @@ use std::time::Duration;
 use idevice::{
     ReadWrite, RsdService,
     core_device::hid::{
-        ButtonState, IndigoHidClient, TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE, UniversalHidServiceClient,
+        ButtonState, DIGITIZER_SURFACE_MAIN_TOUCHSCREEN, HidSurface, IndigoHidClient, TOUCHSCREEN_STATE_CONTACT,
+        TOUCHSCREEN_STATE_RELEASE, UniversalHidServiceClient, build_touchscreen_report,
     },
     rsd::RsdHandshake,
     tcp::handle::AdapterHandle,
@@ -264,6 +265,82 @@ async fn keys_ready_at<R: ReadWrite>(touch: &mut UniversalHidServiceClient<R>) -
     (tokio::time::Instant::now() + INDIGO_SETTLE, answered)
 }
 
+/// The touchscreen surface touches go to and [`keys_ready_at`], on a new touch client.
+///
+/// Each display has its own touchscreen surface, `CoreDevice touchscreen(<unique ID>)` (a foldable: 257 for the cover,
+/// 258 for the inner display); the fixed 257 reaches the primary display only. The surfaces are listed only when a
+/// display was chosen (`display`): a phone with one display keeps 257 and asks nothing new beyond [`keys_ready_at`].
+/// Because the surface listing runs on the same ordered tunnel stream after the Indigo client's handshake, a successful
+/// reply also proves the phone has received both handshakes, avoiding a second round trip. For a non-primary display
+/// (`!primary && id != DEFAULT_HID_DISPLAY`), a failed, timed-out, or missing surface listing returns an error rather
+/// than silently sending touches to the primary touchscreen (257). For the primary display, when the listing isn't
+/// answered in [`REACH_WAIT`], its answer may still be on its way: the reach check would take it for its own and every
+/// later `wait_arrived` would return one answer early, so the phone is then treated as one that doesn't answer
+async fn surface_and_keys_ready<R: ReadWrite>(
+    client: &mut UniversalHidServiceClient<R>,
+    display: Option<&crate::display::DeviceDisplay>,
+) -> Result<(u64, (tokio::time::Instant, bool))> {
+    let Some(target) = display else {
+        return Ok((DIGITIZER_SURFACE_MAIN_TOUCHSCREEN, keys_ready_at(client).await));
+    };
+    let secondary = !target.primary && target.id != crate::display::DEFAULT_HID_DISPLAY;
+    let listed = match tokio::time::timeout(REACH_WAIT, client.list_connected_services()).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            if secondary {
+                return Err(DeviceError::Idevice(format!(
+                    "HID surfaces for display {} ({}) not listed: {e}",
+                    target.id, target.unique_id
+                )));
+            }
+            tracing::warn!("HID surfaces not listed, touching the main touchscreen: {e}");
+            return Ok((DIGITIZER_SURFACE_MAIN_TOUCHSCREEN, (tokio::time::Instant::now() + INDIGO_SETTLE, false)));
+        }
+        Err(_) => {
+            if secondary {
+                return Err(DeviceError::Idevice(format!(
+                    "HID surfaces for display {} ({}) not listed within {REACH_WAIT:?}",
+                    target.id, target.unique_id
+                )));
+            }
+            tracing::warn!("HID surfaces not listed within {REACH_WAIT:?}, touching the main touchscreen");
+            return Ok((DIGITIZER_SURFACE_MAIN_TOUCHSCREEN, (tokio::time::Instant::now() + INDIGO_SETTLE, false)));
+        }
+    };
+    let ready = (tokio::time::Instant::now() + INDIGO_SETTLE, true);
+    let avail = listed
+        .iter()
+        .map(|x| format!("{} {}", x.service_id, x.product.as_deref().unwrap_or("?")))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let surface = match find_touch_surface(&listed, &target.unique_id) {
+        Some(surface) => {
+            tracing::info!("HID session for display {}: touchscreen surface {surface} (of {avail})", target.id);
+            surface
+        }
+        None if secondary => {
+            tracing::warn!(
+                "HID touchscreen surface for display {} ({}) not found (available: {avail})",
+                target.id,
+                target.unique_id
+            );
+            return Err(DeviceError::Idevice(format!(
+                "HID touchscreen surface for display {} ({}) not found",
+                target.id, target.unique_id
+            )));
+        }
+        None => {
+            tracing::warn!(
+                "HID touchscreen surface for primary display {} ({}) not found (of {avail}), touching the main touchscreen",
+                target.id,
+                target.unique_id
+            );
+            DIGITIZER_SURFACE_MAIN_TOUCHSCREEN
+        }
+    };
+    Ok((surface, ready))
+}
+
 /// Tracks confirmed vs. tentative finger contact and any held modifier key on an active [`HidSession`].
 ///
 /// - `contact`: last coordinate whose `CONTACT` packet definitely completed (used BOTH for `close()`'s RELEASE and
@@ -311,6 +388,8 @@ impl InputRecovery {
 }
 
 pub struct HidSession {
+    /// The display the gate's screen stream is for ([`crate::display`])
+    display_id: i64,
     /// 设备竖放时的尺寸：HID 触摸坐标按竖放归一化
     pub screen: ScreenSize,
     /// 界面现在转了多少；点击、拖动的坐标是界面上的，发出去前按它换算回竖放（调用方每次操作前设）
@@ -319,7 +398,7 @@ pub struct HidSession {
     stream: Option<ScreenMediaStream>,
     /// The screen video's bitrate cap, set when it started ([`crate::media::FULL_BITRATE`])
     max_bitrate: u32,
-    touch: UniversalHidServiceClient<Box<dyn ReadWrite>>,
+    touch: Touch,
     indigo: IndigoHidClient<Box<dyn ReadWrite>>,
     /// Deadline before the first Indigo event on this session (`None` once waited or elapsed).
     indigo_ready_at: Option<tokio::time::Instant>,
@@ -334,21 +413,26 @@ impl HidSession {
         handshake: &mut RsdHandshake,
         screen: ScreenSize,
         max_bitrate: u32,
+        display: Option<crate::display::DeviceDisplay>,
     ) -> Result<Self> {
-        let stream = crate::media::start(adapter, handshake, 1, max_bitrate).await?;
+        let display_id = display.as_ref().map_or(crate::display::DEFAULT_HID_DISPLAY, |d| d.id);
+        // The HID gate: touches reach only the display this stream is for (a foldable's inner one is display 2)
+        let stream = crate::media::start(adapter, handshake, display_id, max_bitrate).await?;
         // 时限加在这里而不是外层：外层取消会直接丢掉媒体流，走不到下面的 stop
         let clients =
             limit(ictl_l10n::text!("连接 HID 服务", "connect to the HID service"), Duration::from_secs(20), async {
                 // backboardd 要一点时间把 HID 设备和刚授权的媒体流对上
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                let mut touch = UniversalHidServiceClient::connect_rsd(adapter, handshake).await?;
+                let mut client = UniversalHidServiceClient::connect_rsd(adapter, handshake).await?;
                 let indigo = IndigoHidClient::connect_rsd(adapter, handshake).await?;
-                let ready = keys_ready_at(&mut touch).await;
+                let (surface, ready) = surface_and_keys_ready(&mut client, display.as_ref()).await?;
+                let touch = Touch { client, surface };
                 Ok::<_, DeviceError>((touch, indigo, ready))
             })
             .await;
         match clients {
             Ok((touch, indigo, (indigo_ready_at, answers))) => Ok(Self {
+                display_id,
                 screen: screen.portrait(),
                 rotation: Rotation::Portrait,
                 recovery: InputRecovery::default(),
@@ -374,12 +458,17 @@ impl HidSession {
         }
     }
 
+    /// The display this session's touches go to
+    pub fn display_id(&self) -> i64 {
+        self.display_id
+    }
+
     /// Waits until the phone has received the events sent so far, for a limited time
     pub async fn wait_arrived(&mut self) {
         if self.answers {
             // cancelled halfway, the answer is still to come: not asked again either
             self.answers = false;
-            self.answers = reached_phone(&mut self.touch).await;
+            self.answers = reached_phone(&mut self.touch.client).await;
         }
     }
 
@@ -612,6 +701,53 @@ impl HidSession {
     }
 }
 
+/// The touch client and the touchscreen surface its reports go to ([`find_touch_surface`])
+struct Touch {
+    client: UniversalHidServiceClient<Box<dyn ReadWrite>>,
+    surface: u64,
+}
+
+impl Touch {
+    async fn send_touchscreen(
+        &mut self,
+        state: u8,
+        x: u16,
+        y: u16,
+        timestamp: Option<u64>,
+    ) -> std::result::Result<(), idevice::IdeviceError> {
+        self.client.send_report(self.surface, build_touchscreen_report(state, x, y, timestamp)).await
+    }
+
+    /// As `UniversalHidServiceClient::tap`: a contact, a 50 ms hold, a release
+    async fn tap(&mut self, x: u16, y: u16) -> std::result::Result<(), idevice::IdeviceError> {
+        self.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x, y, None).await?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        self.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y, None).await
+    }
+}
+
+impl TouchSender for Touch {
+    async fn send_touch(&mut self, state: u8, x: u16, y: u16) -> Result<()> {
+        Ok(self.send_touchscreen(state, x, y, None).await?)
+    }
+}
+
+/// The touchscreen surface of the display with `unique_id`: the one whose product is
+/// `CoreDevice touchscreen(<unique_id>)`, if listed among the device's HID surfaces
+fn find_touch_surface(surfaces: &[HidSurface], unique_id: &str) -> Option<u64> {
+    let want = format!("touchscreen({unique_id})");
+    surfaces
+        .iter()
+        .find(|s| s.product.as_deref().is_some_and(|p| p.to_ascii_lowercase().ends_with(&want.to_ascii_lowercase())))
+        .map(|s| s.service_id)
+}
+
+/// `CoreDevice touchscreen(<unique_id>)`; the main touchscreen (257) when there is no display or no such surface
+#[cfg(test)]
+fn touch_surface(surfaces: &[HidSurface], unique_id: Option<&str>) -> u64 {
+    unique_id.and_then(|u| find_touch_surface(surfaces, u)).unwrap_or(DIGITIZER_SURFACE_MAIN_TOUCHSCREEN)
+}
+
 trait TouchSender: Send {
     fn send_touch(&mut self, state: u8, x: u16, y: u16) -> impl std::future::Future<Output = Result<()>> + Send;
 }
@@ -775,6 +911,30 @@ impl Drop for HidSession {
 mod tests {
     use super::*;
 
+    fn surface(id: u64, product: &str) -> HidSurface {
+        HidSurface {
+            service_id: id,
+            product: Some(product.into()),
+            primary_usage: Some(4),
+            primary_usage_page: Some(13),
+        }
+    }
+
+    #[test]
+    fn touches_go_to_the_surface_of_the_chosen_display() {
+        // as the iPhone Duo (iPhone19,4, iOS 27.2.1) lists them, unfolded
+        let list = [
+            surface(257, "CoreDevice touchscreen(987-654-321)"),
+            surface(258, "CoreDevice touchscreen(123-456-789)"),
+            surface(512, "CoreDevice keyboard"),
+        ];
+        assert_eq!(touch_surface(&list, Some("123-456-789")), 258);
+        assert_eq!(touch_surface(&list, Some("987-654-321")), 257);
+        assert_eq!(touch_surface(&list, None), DIGITIZER_SURFACE_MAIN_TOUCHSCREEN);
+        assert_eq!(touch_surface(&list, Some("unknown")), DIGITIZER_SURFACE_MAIN_TOUCHSCREEN);
+        assert_eq!(touch_surface(&[], Some("123-456-789")), DIGITIZER_SURFACE_MAIN_TOUCHSCREEN);
+    }
+
     const SCREEN: ScreenSize = ScreenSize { width: 430.0, height: 932.0 };
 
     /// `NaN` or an infinity used to panic in `Duration::from_secs_f64`, or tap the top left corner (`NaN as u16` is 0)
@@ -821,8 +981,11 @@ mod tests {
         assert_eq!(Button::parse("foo"), None);
     }
 
-    /// A touch client and a phone that answers its request for the HID services `after` it arrived, or never
-    async fn touch_client(after: Option<Duration>) -> UniversalHidServiceClient<Box<dyn ReadWrite>> {
+    /// A touch client and a phone that answers its request for the HID services `after` it arrived (with `surfaces`), or never
+    async fn touch_client_with(
+        after: Option<Duration>,
+        surfaces: Vec<(u64, &'static str)>,
+    ) -> UniversalHidServiceClient<Box<dyn ReadWrite>> {
         use idevice::xpc::{Dictionary, XPCMessage, XPCObject};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (ours, mut theirs) = tokio::io::duplex(1 << 20);
@@ -839,8 +1002,17 @@ mod tests {
                 {
                     got.clear();
                     tokio::time::sleep(after).await;
+                    let entries = surfaces
+                        .iter()
+                        .map(|&(id, product)| {
+                            let mut s = Dictionary::new();
+                            s.insert("_ServiceID".into(), XPCObject::UInt64(id));
+                            s.insert("Product".into(), XPCObject::String(product.into()));
+                            XPCObject::Dictionary(s)
+                        })
+                        .collect();
                     let mut d = Dictionary::new();
-                    d.insert("connectedServices".into(), XPCObject::Array(Vec::new()));
+                    d.insert("connectedServices".into(), XPCObject::Array(entries));
                     let body = XPCMessage::new(None, Some(XPCObject::Dictionary(d)), None).encode(1).unwrap();
                     // an HTTP/2 DATA frame on the reply channel (stream 3)
                     let mut frame = (body.len() as u32).to_be_bytes()[1..].to_vec();
@@ -851,6 +1023,22 @@ mod tests {
             }
         });
         UniversalHidServiceClient::from_stream(Box::new(ours)).await.unwrap()
+    }
+
+    async fn touch_client(after: Option<Duration>) -> UniversalHidServiceClient<Box<dyn ReadWrite>> {
+        touch_client_with(after, Vec::new()).await
+    }
+
+    fn test_display(id: i64, unique: &str, primary: bool) -> crate::display::DeviceDisplay {
+        crate::display::DeviceDisplay {
+            id,
+            unique_id: unique.into(),
+            active: true,
+            primary,
+            name: None,
+            integrated: Some(true),
+            points: None,
+        }
     }
 
     /// #335: the wait before the first key was counted from when the handshake was sent. A link that held it back for
@@ -865,6 +1053,65 @@ mod tests {
             assert!(ready - sent >= stall + INDIGO_SETTLE, "{stall:?}: {:?}", ready - sent);
             assert!(reached_phone(&mut touch).await, "asked again on the same connection");
         }
+    }
+
+    /// A phone with one display (no display chosen) lists no surfaces: one request, the reach check's, and 257
+    #[tokio::test(start_paused = true)]
+    async fn one_display_lists_no_touch_surfaces() {
+        let mut touch = touch_client(Some(Duration::from_millis(100))).await;
+        let sent = tokio::time::Instant::now();
+        let (surface, (_, answered)) = surface_and_keys_ready(&mut touch, None).await.unwrap();
+        assert_eq!(surface, DIGITIZER_SURFACE_MAIN_TOUCHSCREEN);
+        assert!(answered);
+        // one request answered (100 ms), not a listing and then the reach check (200 ms)
+        assert!(sent.elapsed() < Duration::from_millis(200), "{:?}", sent.elapsed());
+        // nothing left unread: the next request gets its own answer at once (after the fake's 100 ms)
+        let t = tokio::time::Instant::now();
+        assert!(reached_phone(&mut touch).await);
+        assert!(t.elapsed() < Duration::from_millis(200));
+    }
+
+    /// A surface listing answered too late on the primary display must not be taken for the reach check's answer:
+    /// the session doesn't count on answers then, and the main touchscreen is used
+    #[tokio::test(start_paused = true)]
+    async fn a_late_surface_listing_is_not_taken_for_the_reach_answer() {
+        let mut touch = touch_client(Some(REACH_WAIT + Duration::from_millis(500))).await;
+        let sent = tokio::time::Instant::now();
+        let cover = test_display(1, "987-654-321", true);
+        let (surface, (ready, answered)) = surface_and_keys_ready(&mut touch, Some(&cover)).await.unwrap();
+        assert_eq!(surface, DIGITIZER_SURFACE_MAIN_TOUCHSCREEN);
+        assert!(!answered, "the late listing's answer is still on its way");
+        let waited = ready - sent;
+        assert!(waited >= REACH_WAIT + INDIGO_SETTLE && waited < REACH_WAIT * 2, "one REACH_WAIT, not two: {waited:?}");
+    }
+
+    /// A foldable's secondary display resolves its surface in a single round trip (no duplicate reach check) and
+    /// refuses to fall back to the main touchscreen when the surface is missing or listing times out
+    #[tokio::test(start_paused = true)]
+    async fn secondary_display_uses_one_round_trip_and_refuses_missing_surface() {
+        let inner = test_display(2, "123-456-789", false);
+        let both = vec![(257, "CoreDevice touchscreen(987-654-321)"), (258, "CoreDevice touchscreen(123-456-789)")];
+        let mut touch = touch_client_with(Some(Duration::from_millis(100)), both).await;
+        let sent = tokio::time::Instant::now();
+        let (surface, (ready, answered)) = surface_and_keys_ready(&mut touch, Some(&inner)).await.unwrap();
+        assert_eq!(surface, 258);
+        assert!(answered);
+        assert!(sent.elapsed() < Duration::from_millis(200), "single RTT, not two: {:?}", sent.elapsed());
+        assert!(ready - sent >= Duration::from_millis(100) + INDIGO_SETTLE);
+        let t = tokio::time::Instant::now();
+        assert!(reached_phone(&mut touch).await);
+        assert!(t.elapsed() < Duration::from_millis(200));
+
+        // Secondary display missing from listed surfaces: error instead of silently tapping surface 257.
+        let cover_only = vec![(257, "CoreDevice touchscreen(987-654-321)")];
+        let mut touch = touch_client_with(Some(Duration::from_millis(50)), cover_only).await;
+        assert!(surface_and_keys_ready(&mut touch, Some(&inner)).await.is_err());
+
+        // Listing timeout on secondary display: error instead of silently tapping surface 257.
+        let mut touch = touch_client(Some(REACH_WAIT + Duration::from_millis(500))).await;
+        let sent = tokio::time::Instant::now();
+        assert!(surface_and_keys_ready(&mut touch, Some(&inner)).await.is_err());
+        assert!(sent.elapsed() >= REACH_WAIT && sent.elapsed() < REACH_WAIT * 2);
     }
 
     /// A phone that doesn't answer costs [`REACH_WAIT`], not the session

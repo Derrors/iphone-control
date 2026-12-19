@@ -264,13 +264,66 @@ impl Daemon {
         }
     }
 
+    /// Records the size of the display the tunnel uses now (a foldable: the inner or the cover one) as this phone's
+    /// screen size, so screenshots and touches right after a fold or unfold use it before the next element read
+    /// ([`native::display_size_to_record`]). Invalidates any cached display view when the size changes. True if the size changed
+    pub(crate) async fn record_display_size(&self, g: &mut Inner) -> bool {
+        let Some(t) = g.session.tunnel.as_ref() else {
+            return false;
+        };
+        let Some(display) = t.current_display().and_then(|d| d.points) else {
+            return false;
+        };
+        let sizes = t.display_sizes().to_vec();
+        let Some(udid) = g.conn.device().map(|d| d.udid.clone()) else {
+            return false;
+        };
+        let Some(size) = native::display_size_to_record(g.persisted.screen_for(Some(&udid)), display, &sizes) else {
+            return false;
+        };
+        tracing::info!("Screen size of {udid} is now {}x{} (display in use)", size.width, size.height);
+        let changed = g.persisted.record_screen(&udid, size);
+        if changed {
+            g.persisted.save_async(self.cfg.state_file()).await;
+            self.update_display(g, None).await;
+            if let Some(hid) = g.session.tunnel.as_mut().and_then(Tunnel::open_hid) {
+                hid.screen = size.portrait();
+            }
+        }
+        changed
+    }
+
+    /// Refreshes which display the open tunnel targets (cached on single-display phones and within `DISPLAY_TTL` on
+    /// foldables), closes an open HID session bound to a different display, and records the new display's size.
+    pub(crate) async fn refresh_active_display(&self, g: &mut Inner) -> bool {
+        let Some(tunnel) = g.session.tunnel.as_mut() else {
+            return false;
+        };
+        let want = tunnel.target_display().await.map_or(ictl_device::display::DEFAULT_HID_DISPLAY, |d| d.id);
+        let stale_hid = match tunnel.open_hid().map(|h| h.display_id()) {
+            Some(open) if open != want => {
+                tracing::info!("The HID session is on display {open}, the phone now uses display {want}: reopening it");
+                true
+            }
+            _ => false,
+        };
+        if stale_hid {
+            crate::core::close_hid(g).await;
+        }
+        let resized = self.record_display_size(g).await;
+        stale_hid || resized
+    }
+
     /// 经隧道截图（WDA 不可用时）。失败就丢掉隧道，下次重建
     async fn hid_screenshot(&self, g: &mut Inner) -> crate::error::Result<Vec<u8>> {
         let device = g.conn.device().cloned().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         let t = self.ensure_tunnel(g, &device).await?;
         // boxed: the screenshot service's future is large (tens of KB), and every tool that may take one carries it
         match Box::pin(t.screenshot_png()).await {
-            Ok(p) => Ok(p),
+            Ok(p) => {
+                self.record_display_size(g).await;
+                Ok(p)
+            }
             Err(e) => {
                 self.drop_tunnel(g).await;
                 Err(e.into())
@@ -294,15 +347,17 @@ impl Daemon {
         if !self.after_wda(g).has_hid() {
             return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into());
         }
-        let screen = self.screen(g).await?;
         let device = g.conn.device().cloned().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
-        // HID 触摸按设备竖放的坐标归一化
-        let screen = screen.portrait();
-        let was_open = self
+        let _ = self
             .ensure_tunnel(g, &device)
             .await
-            .map_err(|e| ictl_l10n::trf!("HID 后备路线不可用：{e}", "HID fallback unavailable: {e}"))?
-            .hid_open();
+            .map_err(|e| ictl_l10n::trf!("HID 后备路线不可用：{e}", "HID fallback unavailable: {e}"))?;
+        // A foldable folded or unfolded since the last call: refresh which display is in use (even when HID is closed),
+        // close an open session bound to the old display, and record the new display's size before reading `screen`.
+        self.refresh_active_display(g).await;
+        // HID 触摸按设备竖放的坐标归一化
+        let screen = self.screen(g).await?.portrait();
+        let was_open = g.session.tunnel.as_ref().is_some_and(Tunnel::hid_open);
         if !was_open {
             if let Some(left) = crate::core::hid_reopen_in(g.session.hid.closed_at.map(|t| t.elapsed())) {
                 tracing::debug!("waiting {} ms before reopening HID", left.as_millis());
@@ -1641,5 +1696,97 @@ mod tests {
             let with_hid = wda_status_error_text(&err, true, "Daemon: Ready");
             assert!(with_hid.contains("Allow Paste"), "{with_hid}");
         });
+    }
+
+    /// Folding or unfolding a foldable phone must update the recorded screen size even when HID is closed,
+    /// invalidate any cached display view, and reject a stale viewer touch carrying the previous display's view token.
+    #[tokio::test]
+    async fn foldable_display_change_invalidates_view_and_rejects_stale_touch() {
+        use ictl_device::display::{DeviceDisplay, DisplayWish};
+
+        // Per-daemon display wish (no process-global state).
+        let dir1 = tempfile::tempdir().unwrap();
+        let mut cfg1 = crate::config::Config::for_test(dir1.path());
+        cfg1.display = Some("2".into());
+        let d_override = Daemon::new(cfg1);
+        assert_eq!(d_override.display_wish(), DisplayWish::Id(2));
+
+        let d = crate::core::tests::test_daemon("foldable-display");
+        assert_eq!(d.display_wish(), DisplayWish::Auto);
+        *d.test_interface_rotation.lock().unwrap() = Some(Arc::new(|| Some(Rotation::Portrait)));
+
+        let ep = ictl_device::Endpoint {
+            udid: "TEST-FOLDABLE-UDID".into(),
+            device_id: 11,
+            link: ictl_device::Link::Usb,
+            network_address: None,
+        };
+        let cover_size = ScreenSize { width: 466.0, height: 678.0 };
+        let inner_size = ScreenSize { width: 669.0, height: 951.0 };
+        let duo = |inner_active: bool| {
+            vec![
+                DeviceDisplay {
+                    id: 1,
+                    unique_id: "987-654-321".into(),
+                    active: !inner_active,
+                    primary: true,
+                    name: Some("Cover".into()),
+                    integrated: Some(true),
+                    points: Some(cover_size),
+                },
+                DeviceDisplay {
+                    id: 2,
+                    unique_id: "123-456-789".into(),
+                    active: inner_active,
+                    primary: false,
+                    name: Some("Inner".into()),
+                    integrated: Some(true),
+                    points: Some(inner_size),
+                },
+            ]
+        };
+
+        let (mut tunnel, _peer) = ictl_device::Tunnel::for_test_duplex();
+        let mut g = d.inner.lock().await;
+        g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+        g.conn.info = Some(ictl_device::DeviceInfo {
+            udid: ep.udid.clone(),
+            name: "Foldable".into(),
+            product_type: "iPhone19,4".into(),
+            product_version: "27.3".into(),
+        });
+        g.conn.state = crate::machine::DeviceState::Ready;
+        g.cache.unlocked_at = Some(Instant::now());
+
+        // 1) Even with no persisted screen size yet and HID closed, refresh_active_display records the active display.
+        tunnel.seed_displays_for_test(&duo(false));
+        g.session.tunnel = Some(tunnel);
+        assert!(d.refresh_active_display(&mut g).await);
+        assert_eq!(d.screen(&mut g).await.unwrap(), cover_size);
+
+        // Publish a cover display view token (simulating the viewer watching the cover display).
+        assert!(d.update_display(&mut g, Some((cover_size, Rotation::Portrait))).await);
+        let cover_view_id = g.dev.display.as_ref().unwrap().id.clone();
+
+        // 2) Phone unfolds to inner display while rotation stays Portrait and HID is closed:
+        //    a viewer touch carrying the cover display's view token must be rejected and update geometry + view token.
+        g.session.tunnel.as_mut().unwrap().seed_displays_for_test(&duo(true));
+        let err = d.prepare_coordinates(&mut g, Some(&cover_view_id), true).await.unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert_eq!(g.persisted.screen_for(Some(&ep.udid)), Some(inner_size));
+        let inner_view = g.dev.display.as_ref().expect("new display view minted");
+        assert_ne!(inner_view.id, cover_view_id);
+        assert_eq!((inner_view.width, inner_view.height), (inner_size.width, inner_size.height));
+
+        // A touch with the new inner view token succeeds.
+        let inner_view_id = inner_view.id.clone();
+        assert_eq!(d.prepare_coordinates(&mut g, Some(&inner_view_id), true).await.unwrap(), Some(Rotation::Portrait));
+
+        // 3) Direct record_display_size after folding back invalidates g.dev.display and updates persisted screen once.
+        g.session.tunnel.as_mut().unwrap().seed_displays_for_test(&duo(false));
+        assert!(d.record_display_size(&mut g).await);
+        assert_eq!(g.persisted.screen_for(Some(&ep.udid)), Some(cover_size));
+        assert!(g.dev.display.is_none(), "record_display_size must invalidate stale DisplayView");
+        assert!(!d.record_display_size(&mut g).await, "unchanged display size is a no-op");
     }
 }

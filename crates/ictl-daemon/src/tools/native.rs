@@ -20,6 +20,7 @@ use super::*;
 use crate::config::IosBackend;
 
 pub(crate) use ax::AX_WAIT;
+pub(crate) use ax::display_size_to_record;
 
 /// See [`IosBackend::drives_natively`]
 fn native_for(backend: IosBackend, info: Option<&DeviceInfo>) -> bool {

@@ -65,6 +65,8 @@ pub struct Config {
     pub notify: NotifyConfig,
     /// iOS 27 及以上怎么控制（`ICTL_IOS_BACKEND`）
     pub ios_backend: IosBackend,
+    /// Which display native control screenshots and touches (`IPHONE_CONTROL_DISPLAY`): unset or `auto`, the one in use
+    pub display: Option<String>,
     /// When set by [`Config::for_test`], maintenance leases live inside the test's temporary directory instead of
     /// touching the host's `HOME/.local/share/iphone-control/maintenance.lock`.
     #[cfg(test)]
@@ -308,6 +310,7 @@ impl Config {
                 bark_key: env(crate::protocol::env::BARK_KEY),
             },
             ios_backend: IosBackend::parse(env(crate::protocol::env::IOS_BACKEND).as_deref()),
+            display: env(crate::protocol::env::DISPLAY),
             #[cfg(test)]
             maintenance_dir: None,
         }
@@ -348,6 +351,7 @@ impl Config {
                 bark_key: None,
             },
             ios_backend: IosBackend::Auto,
+            display: None,
             maintenance_dir: Some(data_dir.join("maintenance")),
         }
     }

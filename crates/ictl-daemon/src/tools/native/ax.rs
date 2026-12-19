@@ -362,16 +362,35 @@ impl Daemon {
         } else {
             None
         };
-        let size = match root.filter(|r| r.width > 1.0 && r.height > 1.0) {
+        // a phone with more than one display (a foldable): SpringBoard's application element keeps the cover
+        // display's size while the inner one is lit, so the size comes from the display in use (asked at most every
+        // 1.5 s; a phone with one display answers None at once after its first read)
+        let (display, sizes) = match g.session.tunnel.as_mut() {
+            Some(t) => {
+                let display = t.target_display().await.and_then(|d| d.points);
+                (display, t.display_sizes().to_vec())
+            }
+            None => (None, Vec::new()),
+        };
+        let size = match read_screen_size(root, display, &sizes) {
             Some(r) => {
                 if let Some(udid) = g.conn.device().map(|d| d.udid.clone())
                     && g.persisted.record_screen(&udid, r.portrait())
                 {
                     g.persisted.save_async(self.cfg.state_file()).await;
+                    self.update_display(g, None).await;
+                    if let Some(hid) = g.session.tunnel.as_mut().and_then(Tunnel::open_hid) {
+                        hid.screen = r.portrait();
+                    }
                 }
                 r
             }
-            None => self.screen(g).await?,
+            None => {
+                // no frame, or a floating window's: the size recorded for the phone, the display in use's if none
+                // is recorded yet or it is another display's (a fold since)
+                self.record_display_size(g).await;
+                self.screen(g).await?
+            }
         };
         tracing::debug!(
             "native read: app pid {} with {} elements, {} over it, app frame {:?}, screen {}x{}",
@@ -1112,6 +1131,59 @@ fn turn_overlay_elements(overlays: &[ictl_ax::Element], rot: Rotation, screen: S
             out
         })
         .collect()
+}
+
+/// How far apart two sizes' height-to-width ratios may be and still be one screen's shape: a zoomed display keeps its
+/// panel's shape within rounding. Close to the margin: the DUO's cover (1.455) and inner display (1.422) are 2.3%
+/// apart, but a frame of another display's size is matched by size first. A floating window of the screen's own
+/// shape would still be taken for the screen
+const SAME_SHAPE: f64 = 0.02;
+
+/// The screen a native read is on, as turned now: the application element's frame `root`, unless the phone has more
+/// than one display and the frame is another of its displays' size (`sizes`, portrait points) than the one in use
+/// (`display`): then the display in use, turned like the frame. A foldable's SpringBoard keeps the cover display's
+/// frame (466x678) while the inner one (669x951) is lit, and taps mapped with it missed. A frame of another shape
+/// than the display in use is a window, not the screen (Spotlight in "Siri AI" floats at 551x352 over the inner
+/// display, its elements in screen points): `None`, so the read keeps the size recorded before. Any other frame is
+/// kept (a phone with one display, a zoomed display: its points aren't its `bounds / pointScale`, its shape is)
+pub(super) fn read_screen_size(
+    root: Option<ScreenSize>,
+    display: Option<ScreenSize>,
+    sizes: &[ScreenSize],
+) -> Option<ScreenSize> {
+    let root = root.filter(|r| r.width > 1.0 && r.height > 1.0)?;
+    let same = |a: ScreenSize, b: ScreenSize| (a.width - b.width).abs() < 1.0 && (a.height - b.height).abs() < 1.0;
+    let Some(d) = display.map(ScreenSize::portrait) else {
+        return Some(root);
+    };
+    let framed = root.portrait();
+    if same(framed, d) {
+        return Some(root);
+    }
+    if !sizes.iter().any(|s| same(s.portrait(), framed)) {
+        let shape = |s: ScreenSize| s.height / s.width;
+        return ((shape(framed) / shape(d) - 1.0).abs() < SAME_SHAPE).then_some(root);
+    }
+    Some(if root.width > root.height { ScreenSize { width: d.height, height: d.width } } else { d })
+}
+
+/// The size to record for the phone after a fold or unfold, before the next read: the display in use (`display`,
+/// portrait points) when nothing is recorded yet or the recorded size is another of the phone's displays' (`sizes`);
+/// `None` otherwise. A recorded size that is no display's (a zoomed display, a frame [`read_screen_size`] kept) is
+/// left as the read gave it, or this and the read would overwrite each other at every read and tap
+pub(crate) fn display_size_to_record(
+    saved: Option<ScreenSize>,
+    display: ScreenSize,
+    sizes: &[ScreenSize],
+) -> Option<ScreenSize> {
+    let same = |a: ScreenSize, b: ScreenSize| (a.width - b.width).abs() < 1.0 && (a.height - b.height).abs() < 1.0;
+    let d = display.portrait();
+    match saved.map(ScreenSize::portrait) {
+        None => Some(d),
+        Some(s) if same(s, d) => None,
+        Some(s) if sizes.iter().any(|x| same(x.portrait(), s)) => Some(d),
+        Some(_) => None,
+    }
 }
 
 /// SpringBoard's tree on an iPad turned `rot`, or an iPhone's lock screen held sideways

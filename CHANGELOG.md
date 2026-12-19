@@ -16,6 +16,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ### Fixes
 
+- On a foldable iPhone used unfolded, screenshots show the inner display instead of a black picture, and taps land on it; folding or unfolding while connected switches over by itself (#392).
 - Automatic unlocking works on an iPhone held sideways at the lock screen; before, it typed nothing and the phone stayed locked (#393).
 - iOS 26: WDA never started on phones that refuse the cryptex developer disk image (iPhone 13, iOS 26.2: `HTTP/2 connection closed by peer`). iOS 26 now mounts the classic personalized image, as iOS 17–18 do, and installs the cryptex image only when that fails; an image already mounted, of either kind, is kept (#406).
 

@@ -110,6 +110,7 @@ mod tests {
         assert_eq!(left_over(&dir), HashMap::from([("00008130-00AA00AA00AA00AA".to_owned(), 0)]));
     }
 
+    #[cfg(unix)]
     #[test]
     fn hidmark_tightens_permissive_dir_uses_atomic_0600_and_rejects_symlinks() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};

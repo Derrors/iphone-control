@@ -6,6 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+### New
+
+- Windows 11, experimental and from source only: the daemon, the CLI, the MCP server and the viewer run there over USB, through Apple's own device service. No packages, background service or `iphone-control update` yet; see [Windows](https://derrors.github.io/iphone-control/en/deploy/windows).
+
 ### Fixes
 
 - iOS 27+: when the foreground app stalls its main thread for a few seconds (for example during a heavy cold launch), native screen reads no longer time out at 2 s and kill `axauditd` on the phone right away. The default per-request accessibility timeout is now 4 s (configurable via `IPHONE_CONTROL_AX_TIMEOUT_MS`, 1000–60000 ms, scaling walk and handshake budgets automatically), and a timed-out request retries once on a fresh session before restarting `axauditd` while still recovering promptly from genuine `axauditd` deadlocks (#416).

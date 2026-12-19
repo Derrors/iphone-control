@@ -27,8 +27,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use ictl_device::Tunnel;
+use ictl_protocol::ipc::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::core::{Daemon, close_hid, hid_supported};
@@ -1057,7 +1057,7 @@ mod tests {
         let revoked = pass.revoked();
         tokio::pin!(revoked);
         let held = d.inner.lock().await;
-        let (ours, page) = tokio::net::UnixStream::pair().unwrap();
+        let (ours, page) = ictl_protocol::ipc::Stream::pair().unwrap();
         let (r, _w) = ours.into_split();
         let mut reader = tokio::io::BufReader::new(r);
         drop(page);
@@ -1079,7 +1079,7 @@ mod tests {
         let revoked = pass.revoked();
         tokio::pin!(revoked);
         let held = d.inner.lock().await;
-        let (ours, _page) = tokio::net::UnixStream::pair().unwrap();
+        let (ours, _page) = ictl_protocol::ipc::Stream::pair().unwrap();
         let (r, _w) = ours.into_split();
         let mut reader = tokio::io::BufReader::new(r);
         d.gate.revoke_streams();

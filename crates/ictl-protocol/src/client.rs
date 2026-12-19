@@ -23,10 +23,10 @@ const RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Connects to the daemon. While it restarts (`systemctl restart`, an update) the socket is briefly gone or refuses:
 /// then this waits for it, up to `RESTART_WAIT`. Nothing was sent yet, so trying again does nothing twice. A daemon
 /// that isn't running (stopped a while ago, or never started) is reported at once
-pub async fn connect(socket: &std::path::Path) -> std::io::Result<tokio::net::UnixStream> {
+pub async fn connect(socket: &std::path::Path) -> std::io::Result<crate::ipc::Stream> {
     let started = std::time::Instant::now();
     loop {
-        match tokio::net::UnixStream::connect(socket).await {
+        match crate::ipc::Stream::connect(socket).await {
             Err(e)
                 if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused)
                     && started.elapsed() < RESTART_WAIT
@@ -75,7 +75,7 @@ async fn open_buffered_stream(
     req: &Request,
     expect_udid: Option<&str>,
     timeout_msg: &'static str,
-) -> std::io::Result<Result<tokio::io::BufReader<tokio::net::UnixStream>, String>> {
+) -> std::io::Result<Result<tokio::io::BufReader<crate::ipc::Stream>, String>> {
     use tokio::io::{AsyncWriteExt, BufReader};
     let mut stream = BufReader::new(connect(socket).await?);
     let line = stream_request_line(req, expect_udid, false)?;
@@ -89,7 +89,7 @@ async fn open_buffered_stream(
 pub async fn open_mjpeg_stream(
     socket: &std::path::Path,
     expect_udid: Option<&str>,
-) -> std::io::Result<Result<tokio::io::BufReader<tokio::net::UnixStream>, String>> {
+) -> std::io::Result<Result<tokio::io::BufReader<crate::ipc::Stream>, String>> {
     open_buffered_stream(socket, &Request::MjpegStream, expect_udid, "MJPEG stream: no answer").await
 }
 
@@ -99,7 +99,7 @@ pub async fn open_mjpeg_stream(
 pub async fn open_wda_forward(
     socket: &std::path::Path,
     udid: &str,
-) -> std::io::Result<Result<tokio::io::BufReader<tokio::net::UnixStream>, String>> {
+) -> std::io::Result<Result<tokio::io::BufReader<crate::ipc::Stream>, String>> {
     open_buffered_stream(socket, &Request::WdaForward { udid: udid.to_owned() }, None, "WDA forward: no answer").await
 }
 
@@ -109,9 +109,7 @@ pub async fn open_screen_stream(
     socket: &std::path::Path,
     expect_udid: Option<&str>,
     low_bandwidth: bool,
-) -> std::io::Result<
-    Result<(tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>, tokio::net::unix::OwnedWriteHalf), String>,
-> {
+) -> std::io::Result<Result<(tokio::io::BufReader<crate::ipc::OwnedReadHalf>, crate::ipc::OwnedWriteHalf), String>> {
     use tokio::io::{AsyncWriteExt, BufReader};
     let stream = connect(socket).await?;
     let (r, mut w) = stream.into_split();
@@ -340,8 +338,8 @@ pub struct TaskOpened {
 /// A task's events as the daemon streams them ([`Request::TaskOpen`], [`Request::TaskEvents`]). For an opened task
 /// this is also its lease: dropping it ends the task as abandoned unless it ended before
 pub struct TaskStream {
-    lines: tokio::io::Lines<tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>>,
-    _w: tokio::net::unix::OwnedWriteHalf,
+    lines: tokio::io::Lines<tokio::io::BufReader<crate::ipc::OwnedReadHalf>>,
+    _w: crate::ipc::OwnedWriteHalf,
 }
 
 impl TaskStream {
@@ -457,7 +455,7 @@ mod tests {
     async fn open_stream_helpers_preserve_buffered_bytes_and_surface_errors() {
         let dir = ictl_fs::short_temp_dir("ps");
         let sock = dir.join("s.sock");
-        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let listener = crate::ipc::Listener::bind(&sock).unwrap();
 
         let server = tokio::spawn(async move {
             // 1. ScreenStream: send streaming reply + immediate frame payload in a single write.

@@ -19,6 +19,7 @@ use ictl_l10n::Lang;
 use crate::envfile::{self, EnvFile};
 use crate::{Cli, service};
 
+#[cfg_attr(windows, path = "guide/terminal_win.rs")]
 mod terminal;
 use terminal::{ask_yes, choose};
 

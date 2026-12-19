@@ -7,6 +7,13 @@ pub fn format_local(secs: u64) -> String {
 }
 
 /// `secs` 那一刻本地时间比 UTC 快多少秒（东边为正）
+#[cfg(windows)]
+fn local_offset(_: u64) -> i64 {
+    // UTC, shown as +00:00: Windows has no tm_gmtoff
+    0
+}
+
+#[cfg(unix)]
 fn local_offset(secs: u64) -> i64 {
     let Ok(t) = libc::time_t::try_from(secs) else { return 0 };
     // SAFETY: localtime_r only writes the tm it is given; a zeroed tm is a valid value to start from

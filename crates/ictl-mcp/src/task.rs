@@ -258,9 +258,9 @@ mod tests {
     #[tokio::test]
     async fn a_step_answer_carries_the_users_messages() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let _dir = tempfile::tempdir_in("/tmp").unwrap();
+        let _dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
         let socket = _dir.path().join("s.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
         let daemon = tokio::spawn(async move {
             let (mut peer, _) = listener.accept().await.unwrap();
             let mut line = String::new();
@@ -285,9 +285,9 @@ mod tests {
     #[tokio::test]
     async fn a_result_report_brings_back_what_was_said_meanwhile() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let _dir = tempfile::tempdir_in("/tmp").unwrap();
+        let _dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
         let socket = _dir.path().join("s.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
         let daemon = tokio::spawn(async move {
             for reply in [protocol::TaskStepGo { step: 3, said: vec!["换成爸爸".into()] }.text(), "ok".into()] {
                 let (mut peer, _) = listener.accept().await.unwrap();

@@ -24,7 +24,7 @@ fn a_tap_without_count_is_one_tap_on_the_wire() {
 /// at once
 #[tokio::test]
 async fn clients_wait_for_a_restarting_daemon_only() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = dir.path().join("ctl.sock");
     let t = std::time::Instant::now();
     assert_eq!(connect(&socket).await.unwrap_err().kind(), std::io::ErrorKind::NotFound);
@@ -35,7 +35,7 @@ async fn clients_wait_for_a_restarting_daemon_only() {
         let socket = socket.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-            let l = tokio::net::UnixListener::bind(&socket).unwrap();
+            let l = crate::ipc::Listener::bind(&socket).unwrap();
             let _ = std::fs::remove_file(stopping_marker(&socket));
             l.accept().await.unwrap()
         })
@@ -660,9 +660,9 @@ fn constant_time_eq_handles_equal_empty_and_mismatched_inputs() {
 /// B1-6: `open_stream` must time out instead of hanging forever if a daemon accepts the socket but never replies.
 #[tokio::test]
 async fn open_stream_times_out_when_daemon_never_sends_first_line() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let sock = dir.path().join("silent.sock");
-    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let listener = crate::ipc::Listener::bind(&sock).unwrap();
     let server = tokio::spawn(async move {
         let (_conn, _) = listener.accept().await.unwrap();
         // Hold the accepted connection open silently without sending any reply line.
@@ -709,7 +709,7 @@ async fn capture_client_wire_cases() -> Vec<GoldenWireCase> {
     const FAKE_UDID: &str = "00008130-00000000000000AA";
     let dir = ictl_fs::short_temp_dir("pg");
     let sock = dir.join("g.sock");
-    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let listener = crate::ipc::Listener::bind(&sock).unwrap();
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let server = tokio::spawn(async move {

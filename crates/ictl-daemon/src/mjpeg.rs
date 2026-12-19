@@ -6,9 +6,9 @@
 
 use std::time::Duration;
 
+use ictl_protocol::ipc::{OwnedReadHalf, OwnedWriteHalf};
 use ictl_wda::http::DeviceTransport;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::watch;
 
 use crate::core::Daemon;

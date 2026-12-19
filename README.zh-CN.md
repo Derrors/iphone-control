@@ -102,6 +102,7 @@ sudo apt install ./iphone-control_<版本>_amd64.deb && systemctl --user enable 
 - 升级运行 `iphone-control update`；卸载运行 `sh iphone-control-install.sh --uninstall`，数据会保留。
 - 国内网络下载 Release 慢的话，先在终端里设好 `HTTPS_PROXY` 再运行。
 - Linux 需要系统的 `usbmuxd`（`sudo apt install usbmuxd`）。
+- Windows 11 是实验性支持：没有安装包，要[从源码编译](https://derrors.github.io/iphone-control/deploy/windows)。
 - Intel Mac 的包是交叉编译的，只在 Rosetta 下测过。
 - 从上游 v0.2.0 迁移，见[旧版说明](https://derrors.github.io/iphone-control/guide/getting-started#legacy-script)。
 

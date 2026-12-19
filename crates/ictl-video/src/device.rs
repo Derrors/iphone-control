@@ -77,7 +77,7 @@ pub async fn open(
     socket: &std::path::Path,
     udid: &str,
     low_bandwidth: bool,
-) -> Result<(tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>, tokio::net::unix::OwnedWriteHalf), String> {
+) -> Result<(tokio::io::BufReader<ictl_protocol::ipc::OwnedReadHalf>, ictl_protocol::ipc::OwnedWriteHalf), String> {
     match ictl_protocol::open_screen_stream(socket, Some(udid), low_bandwidth).await {
         Ok(r) => r,
         Err(e) => Err(e.to_string()),
@@ -86,8 +86,8 @@ pub async fn open(
 
 /// Passes the stream to `client` until either ends. The HTTP head is already sent
 pub async fn serve(
-    mut src: tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut daemon_w: tokio::net::unix::OwnedWriteHalf,
+    mut src: tokio::io::BufReader<ictl_protocol::ipc::OwnedReadHalf>,
+    mut daemon_w: ictl_protocol::ipc::OwnedWriteHalf,
     acks: Arc<Acks>,
     client: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 ) {

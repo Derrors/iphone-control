@@ -357,7 +357,7 @@ mod tests {
         let this = Path::new(file!()).file_name().unwrap();
         let mut found = Vec::new();
         for f in files {
-            let rel = f.strip_prefix(root()).unwrap().display().to_string();
+            let rel = f.strip_prefix(root()).unwrap().display().to_string().replace('\\', "/");
             // ictl-l10n is below this crate: it keeps the language's name itself, and LANG is that one
             if f.file_name() == Some(this) && rel.contains("ictl-protocol")
                 || rel.contains("/tests/")

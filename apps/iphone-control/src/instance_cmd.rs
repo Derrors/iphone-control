@@ -672,6 +672,7 @@ mod tests {
 
     /// --purge deletes `<root>/instances/<name>` only: not a registration naming another directory (the data root, a
     /// sibling, a path with `..`), nor one reached through a link
+    #[cfg(unix)]
     #[test]
     fn purge_deletes_the_instance_s_own_directory_only() {
         let tmp = tempfile::tempdir().unwrap();

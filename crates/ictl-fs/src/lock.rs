@@ -2,9 +2,11 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+
+use crate::unixfs::OpenOptionsExt;
 
 /// Holds an open file descriptor carrying a kernel `flock(2)` lock; dropping it explicitly calls `flock(LOCK_UN)`
 /// before closing the descriptor (and process death also releases the lock).
@@ -38,7 +40,7 @@ impl FileLock {
 
     /// Blocks until an exclusive lock is acquired on an already-opened [`File`].
     pub fn lock_exclusive_file(file: File) -> io::Result<Self> {
-        flock_loop(file.as_raw_fd(), libc::LOCK_EX)?;
+        sys::lock(&file, true, true)?;
         Ok(Self(file))
     }
 
@@ -67,10 +69,11 @@ impl FileLock {
 
 impl Drop for FileLock {
     fn drop(&mut self) {
-        let _ = flock_loop(self.0.as_raw_fd(), libc::LOCK_UN);
+        let _ = sys::unlock(&self.0);
     }
 }
 
+#[cfg(unix)]
 impl AsRawFd for FileLock {
     fn as_raw_fd(&self) -> RawFd {
         self.0.as_raw_fd()
@@ -79,33 +82,80 @@ impl AsRawFd for FileLock {
 
 /// Opens a lock file with `O_NOFOLLOW`, `create(true)`, `truncate(false)`, and `mode`.
 pub fn open_lock_file(path: &Path, mode: u32) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(mode)
-        .open(path)
+    let mut o = OpenOptions::new();
+    o.read(true).write(true).create(true).truncate(false).mode(mode);
+    crate::unixfs::open_no_follow(&mut o, 0, path)
 }
 
-/// Performs a single non-blocking `flock(2)` attempt (`LOCK_EX | LOCK_NB` when `exclusive`, else `LOCK_SH | LOCK_NB`),
-/// retrying only on `EINTR`.
+/// A single non-blocking lock attempt; a conflicting lock is [`io::ErrorKind::WouldBlock`].
 fn try_flock_nonblocking(file: &File, exclusive: bool) -> io::Result<()> {
-    let op = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH } | libc::LOCK_NB;
-    flock_loop(file.as_raw_fd(), op)
+    sys::lock(file, exclusive, false)
 }
 
-fn flock_loop(fd: RawFd, op: libc::c_int) -> io::Result<()> {
-    loop {
-        // SAFETY: `fd` is owned by an open `File` borrowed for the duration of this call.
-        if unsafe { libc::flock(fd, op) } == 0 {
+#[cfg(unix)]
+mod sys {
+    use super::*;
+
+    /// `flock(2)`, retried only on `EINTR`
+    pub fn lock(file: &File, exclusive: bool, wait: bool) -> io::Result<()> {
+        let op = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH };
+        flock_loop(file.as_raw_fd(), if wait { op } else { op | libc::LOCK_NB })
+    }
+
+    pub fn unlock(file: &File) -> io::Result<()> {
+        flock_loop(file.as_raw_fd(), libc::LOCK_UN)
+    }
+
+    fn flock_loop(fd: RawFd, op: libc::c_int) -> io::Result<()> {
+        loop {
+            // SAFETY: `fd` is owned by an open `File` borrowed for the duration of this call.
+            if unsafe { libc::flock(fd, op) } == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+}
+
+/// `LockFileEx` on one byte far past the end: a lock there is mandatory, and one over the contents (what std's
+/// `File::lock` takes) would keep everyone else from reading who holds the lease
+#[cfg(windows)]
+mod sys {
+    use super::*;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::{
+        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, UnlockFileEx,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    fn byte() -> OVERLAPPED {
+        // SAFETY: plain data, for which all zeroes is valid
+        let mut o: OVERLAPPED = unsafe { std::mem::zeroed() };
+        o.Anonymous.Anonymous.OffsetHigh = 0x7fff_ffff;
+        o
+    }
+
+    pub fn lock(file: &File, exclusive: bool, wait: bool) -> io::Result<()> {
+        let flags =
+            if exclusive { LOCKFILE_EXCLUSIVE_LOCK } else { 0 } | if wait { 0 } else { LOCKFILE_FAIL_IMMEDIATELY };
+        // SAFETY: a live handle opened for synchronous use: the call is over when it returns
+        if unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut byte()) } != 0 {
             return Ok(());
         }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
+        let e = io::Error::last_os_error();
+        Err(if e.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) { io::ErrorKind::WouldBlock.into() } else { e })
+    }
+
+    pub fn unlock(file: &File) -> io::Result<()> {
+        // SAFETY: as above
+        if unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut byte()) } == 0 {
+            return Err(io::Error::last_os_error());
         }
+        Ok(())
     }
 }
 
@@ -148,6 +198,7 @@ mod tests {
     /// Simulates another thread's `fork()..execve()` transiently holding a duplicated fd to the same open file
     /// description: dropping `FileLock` must call `LOCK_UN` so non-blocking `try_lock` succeeds immediately while
     /// the duplicate fd is still open.
+    #[cfg(unix)]
     #[test]
     fn file_lock_drop_unlocks_immediately_even_with_duplicated_fd() {
         use std::os::fd::{FromRawFd, OwnedFd};
@@ -182,6 +233,7 @@ mod tests {
 
     /// Sharing a `FileLock` through `Arc<FileLock>` (as device lease `Hold` handles do) must keep the lock held
     /// until the last `Arc` drops, and then unlock immediately even with a duplicated fd still open.
+    #[cfg(unix)]
     #[test]
     fn arc_file_lock_keeps_lock_until_last_handle_drops() {
         use std::os::fd::{FromRawFd, OwnedFd};

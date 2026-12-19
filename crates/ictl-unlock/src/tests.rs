@@ -69,7 +69,8 @@ impl TempCfg {
                 swipe_settle: Duration::ZERO,
                 key_press_ms: 80,
                 key_confirm: Duration::from_millis(15),
-                unlock_confirm: Duration::from_millis(15),
+                // the Windows timer ticks every 15.6 ms
+                unlock_confirm: Duration::from_millis(if cfg!(windows) { 150 } else { 15 }),
                 poll: Duration::from_millis(1),
             },
         };

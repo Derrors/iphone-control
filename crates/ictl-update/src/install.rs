@@ -1,6 +1,6 @@
 //! Identify the executable the caller is running, independently of other installs on PATH.
+use ictl_fs::unixfs::MetadataExt;
 use std::fs::{self, File, Metadata};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
@@ -30,7 +30,7 @@ pub fn receipt_path() -> PathBuf {
 }
 
 pub fn read_receipt() -> Result<Receipt> {
-    let file = File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(receipt_path()).context(ictl_l10n::tr!("读不到脚本安装的记录；运行 iphone-control update check，查看这种安装方式怎么升级", "No readable script installation receipt; run iphone-control update check for the upgrade instructions for this installation"))?;
+    let file = ictl_fs::unixfs::open_no_follow(File::options().read(true), ictl_fs::unixfs::O_NONBLOCK, &receipt_path()).context(ictl_l10n::tr!("读不到脚本安装的记录；运行 iphone-control update check，查看这种安装方式怎么升级", "No readable script installation receipt; run iphone-control update check for the upgrade instructions for this installation"))?;
     let meta = file.metadata()?;
     ensure!(
         user_owned(&meta) && meta.is_file() && meta.len() < 16 * 1024,
@@ -67,7 +67,7 @@ pub fn read_receipt() -> Result<Receipt> {
 }
 
 fn user_owned(meta: &Metadata) -> bool {
-    let uid = unsafe { libc::geteuid() };
+    let uid = ictl_fs::unixfs::geteuid();
     uid != 0 && meta.uid() == uid && meta.mode() & 0o022 == 0
 }
 
@@ -83,7 +83,8 @@ fn receipt_file(r: &Receipt, exe: &Path) -> Result<File> {
         "{}",
         ictl_l10n::tr!("安装目录的所有者或权限不安全", "unsafe install directory ownership or permissions")
     );
-    let file = File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&r.binary_path)?;
+    let file =
+        ictl_fs::unixfs::open_no_follow(File::options().read(true), ictl_fs::unixfs::O_NONBLOCK, &r.binary_path)?;
     let meta = file.metadata()?;
     ensure!(
         meta.is_file() && user_owned(&meta) && meta.mode() & 0o100 != 0,
@@ -108,7 +109,7 @@ fn hash(mut file: File) -> Result<String> {
 }
 
 pub fn digest(path: &Path) -> Result<String> {
-    hash(File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?)
+    hash(ictl_fs::unixfs::open_no_follow(File::options().read(true), ictl_fs::unixfs::O_NONBLOCK, path)?)
 }
 
 pub fn validate_receipt(receipt: &Receipt, expected_exe: &Path) -> Result<()> {
@@ -290,7 +291,7 @@ pub(super) fn detect(exe: Option<&Path>) -> Installation {
         return unknown(InstallMethod::Development);
     }
     let Some(exe) = exe else { return unknown(InstallMethod::Unknown) };
-    if unsafe { libc::geteuid() } == 0 {
+    if ictl_fs::unixfs::geteuid() == 0 {
         return unknown(InstallMethod::Unknown);
     }
     if let Ok(r) = read_receipt() {
@@ -319,6 +320,7 @@ pub(super) fn detect(exe: Option<&Path>) -> Installation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -353,6 +355,7 @@ mod tests {
         assert!(cargo_source(&exe, &source).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_identifies_the_receipted_file() {
         if unsafe { libc::geteuid() } == 0 {

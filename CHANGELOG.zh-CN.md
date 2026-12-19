@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 新功能
+
+- 实验性支持 Windows 11（只能从源码编译）：守护进程、命令行、MCP 服务和控制台都能经 USB 使用，走苹果自己的设备服务。还没有安装包、后台服务和 `iphone-control update`，见 [Windows](https://derrors.github.io/iphone-control/deploy/windows)。
+
 ### 修复
 
 - iOS 27+：前台 App 主线程短暂卡顿几秒（例如冷启动渲染较重时），原生界面读取不再在 2 秒超时后直接杀掉手机上的 `axauditd`。无障碍单次请求默认超时提高到 4 秒（可通过 `IPHONE_CONTROL_AX_TIMEOUT_MS` 调整，范围 1000–60000 毫秒，遍历与握手预算会同步放宽），请求超时后会先重建会话确认重试一次，仍超时才重启 `axauditd`，同时保留真卡死时的自动恢复（#416）。

@@ -115,8 +115,8 @@ fn load_unlocked(data_dir: &Path) -> anyhow::Result<Vec<Entry>> {
 /// The tokens and the stamp of the very file they were read from (one open file: a save in between can't give one
 /// file's tokens with another's stamp, which would keep the newer tokens from being read)
 fn read_stamped(data_dir: &Path) -> anyhow::Result<Option<(Vec<Entry>, Option<Stamp>)>> {
+    use ictl_fs::unixfs::MetadataExt;
     use std::io::Read;
-    use std::os::unix::fs::MetadataExt;
     let file = tokens_file(data_dir);
     let mut f = match std::fs::File::open(&file) {
         Ok(f) => f,
@@ -401,7 +401,7 @@ struct Stamp {
 }
 
 fn stamp(data_dir: &Path) -> Option<Stamp> {
-    use std::os::unix::fs::MetadataExt;
+    use ictl_fs::unixfs::MetadataExt;
     let m = std::fs::metadata(tokens_file(data_dir)).ok()?;
     Some(Stamp { modified: m.modified().ok()?, len: m.len(), ino: m.ino() })
 }
@@ -710,7 +710,7 @@ mod tests {
 
     #[test]
     fn the_owner_is_made_once_from_the_earlier_single_token() {
-        use std::os::unix::fs::PermissionsExt;
+        use ictl_fs::unixfs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(OLD_TOKEN_FILE), format!("{}\n", "a".repeat(64))).unwrap();
         let v = load(tmp.path()).unwrap();
@@ -847,6 +847,7 @@ mod tests {
     /// `viewer token …` while the viewer runs takes effect without a restart
     #[test]
     fn the_viewer_follows_changes_to_the_file() {
+        #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         let tmp = tempfile::tempdir().unwrap();
         let auth = Auth::load(tmp.path(), 8202).unwrap();
@@ -871,6 +872,7 @@ mod tests {
         let before = std::fs::metadata(&file).unwrap();
         let before_mtime = before.modified().unwrap();
         let renewed = renew(tmp.path(), OWNER).unwrap();
+        #[cfg(unix)]
         std::fs::File::options()
             .write(true)
             .open(&file)
@@ -878,8 +880,9 @@ mod tests {
             .set_times(std::fs::FileTimes::new().set_modified(before_mtime))
             .unwrap();
         let after = std::fs::metadata(&file).unwrap();
-        assert_eq!(after.modified().unwrap(), before_mtime, "mtime pinned identical");
+        assert_eq!(cfg!(unix), after.modified().unwrap() == before_mtime, "mtime pinned identical");
         assert_eq!(after.len(), before.len(), "renew replaces a 64-hex token with equal length");
+        #[cfg(unix)]
         assert_ne!(after.ino(), before.ino(), "atomic rename must allocate a fresh inode");
         assert_eq!(auth.try_token(&owner.token), Verdict::Wrong, "the old token");
         assert_eq!(auth.check(&head(&[&format!("Cookie: {session}")])), Verdict::Missing, "and its sessions");
@@ -1202,7 +1205,7 @@ mod tests {
     /// One-way upgrade migration from pre-multi-token `viewer-token` (8a6ee57) to `viewer-tokens.json`.
     #[test]
     fn legacy_single_token_file_fixture_migrates_to_owner_entry() {
-        use std::os::unix::fs::PermissionsExt;
+        use ictl_fs::unixfs::PermissionsExt;
         let fixtures = load_auth_fixtures();
         let f = &fixtures.legacy_single_token_file;
         assert_eq!(f.relative_path, OLD_TOKEN_FILE);

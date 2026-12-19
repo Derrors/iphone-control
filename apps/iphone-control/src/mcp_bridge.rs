@@ -581,9 +581,9 @@ mod tests {
     #[tokio::test]
     async fn a_stdio_client_reaches_mcp_over_http_through_the_bridge() {
         use tokio::io::BufReader;
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
         let socket = temp.path().join("daemon.sock");
-        let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
+        let daemon = ictl_daemon::protocol::ipc::Listener::bind(&socket).unwrap();
         // a daemon that knows one active task, with the token `good`
         tokio::spawn(async move {
             while let Ok((mut peer, _)) = daemon.accept().await {
@@ -1089,9 +1089,9 @@ mod tests {
     async fn viewer_restart_preserves_device_switch_guard_end_to_end_through_bridge() {
         use tokio::io::BufReader;
 
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
         let socket = temp.path().join("daemon.sock");
-        let daemon_listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let daemon_listener = ictl_daemon::protocol::ipc::Listener::bind(&socket).unwrap();
         let active_dev = Arc::new(Mutex::new(("PHONE-A".to_owned(), "iPhone".to_owned(), "usb:1".to_owned())));
         let active_dev_srv = active_dev.clone();
         let tap_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));

@@ -59,7 +59,11 @@ const MAX_ADVERTS: usize = 64;
 /// The same advertisement seen again after this long is the phone back (woken): it is tried at once
 const READVERTISED: Duration = RETRY_MAX;
 /// Where Linux's usbmuxd keeps pairing records: read directly while usbmuxd isn't running
+#[cfg(unix)]
 const LOCKDOWN_DIR: &str = "/var/lib/lockdown";
+/// Where Apple's service keeps them on Windows
+#[cfg(windows)]
+const LOCKDOWN_DIR: &str = r"C:\ProgramData\Apple\Lockdown";
 /// A pairing record is a few KiB
 const PAIRING_MAX: u64 = 64 * 1024;
 
@@ -670,7 +674,6 @@ async fn read_pairing(udid: &str) -> Result<PairingFile> {
 /// `<dir>/<udid>.plist`, the name matched regardless of case; not through a link, and only a small file
 fn read_lockdown_file(dir: &Path, udid: &str) -> std::result::Result<PairingFile, String> {
     use std::io::Read as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     if !valid_udid(udid) {
         return Err(ictl_l10n::trf!("不是 UDID：{udid}", "not a UDID: {udid}"));
     }
@@ -683,11 +686,7 @@ fn read_lockdown_file(dir: &Path, udid: &str) -> std::result::Result<PairingFile
     {
         path = found.path();
     }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = ictl_fs::open_read_no_follow(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut bytes = Vec::new();
     file.take(PAIRING_MAX + 1).read_to_end(&mut bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     if bytes.len() as u64 > PAIRING_MAX {
@@ -1142,8 +1141,11 @@ mod tests {
             assert!(read_lockdown_file(dir, bad).unwrap_err().contains("UDID"), "{bad}");
         }
         // a link isn't followed
-        std::os::unix::fs::symlink("/etc/hostname", dir.join("00008130-AAAA.plist")).unwrap();
-        assert!(!read_lockdown_file(dir, "00008130-AAAA").unwrap_err().contains("UDID"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc/hostname", dir.join("00008130-AAAA.plist")).unwrap();
+            assert!(!read_lockdown_file(dir, "00008130-AAAA").unwrap_err().contains("UDID"));
+        }
         // too big to be one
         std::fs::write(dir.join("00008130-BBBB.plist"), vec![b' '; PAIRING_MAX as usize + 1]).unwrap();
         assert!(read_lockdown_file(dir, "00008130-bbbb").unwrap_err().contains("bytes"));

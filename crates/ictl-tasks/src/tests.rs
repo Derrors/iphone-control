@@ -552,6 +552,7 @@ async fn another_device_interrupts_the_task() {
 /// A task with a file holds none of its events in memory (the daemon keeps 50 tasks, each log of any size): they
 /// are read from the file, the same and in the same order as they were sent. Once writing the file fails, the
 /// events are kept in memory from then on, those before included
+#[cfg(unix)]
 #[tokio::test]
 async fn a_task_s_events_are_kept_on_disk_not_in_memory() {
     use std::os::unix::fs::PermissionsExt;
@@ -1206,6 +1207,7 @@ async fn a_question_after_a_message_is_not_asked() {
 
 /// Revoking read permission on an intact task log (while keeping parent dir writable) must NOT delete or quarantine
 /// the log on startup recovery; once read permissions are restored, the full history and terminal state reload intact.
+#[cfg(unix)]
 #[tokio::test]
 async fn io_error_preserves_intact_task_log_until_permissions_are_restored() {
     use std::os::unix::fs::PermissionsExt;
@@ -1377,7 +1379,7 @@ async fn subscribing_old_task_never_reorders_or_quarantines_new_task_burst() {
 /// `completed` instead of `interrupted`.
 #[tokio::test]
 async fn write_permission_recovery_persists_pending_steps_and_completed_done() {
-    use std::os::unix::fs::PermissionsExt;
+    use ictl_fs::unixfs::PermissionsExt;
     if ictl_protocol::running_as_root() {
         return;
     }
@@ -1440,6 +1442,7 @@ async fn write_permission_recovery_persists_pending_steps_and_completed_done() {
 /// P1 regression: once write permission is restored, an already-completed idle task must automatically flush its
 /// pending events and terminal `done` record on background backoff retry — without requiring any new event, explicit
 /// `flush()`, or clean `shutdown()` — so a subsequent crash/SIGKILL recovery still sees `completed`.
+#[cfg(unix)]
 #[tokio::test]
 async fn write_permission_recovery_flushes_idle_completed_task_without_shutdown() {
     use std::os::unix::fs::PermissionsExt;
@@ -1500,7 +1503,7 @@ async fn write_permission_recovery_flushes_idle_completed_task_without_shutdown(
 /// events in strict order once disk writes recover.
 #[tokio::test]
 async fn unwritable_log_with_large_backlog_backs_off_without_spinning_cpu_or_stalling_flush() {
-    use std::os::unix::fs::PermissionsExt;
+    use ictl_fs::unixfs::PermissionsExt;
     if ictl_protocol::running_as_root() {
         return;
     }
@@ -1616,6 +1619,7 @@ async fn writer_shutdown_and_drop_share_single_bounded_deadline_under_wedged_dis
 /// P1 regression: during clean `shutdown()`, if task 1's initial shutdown retry fails while task 2 is being flushed
 /// and task 1's file recovers write permissions well before the 5 s shutdown deadline, the writer thread must continue
 /// processing backoff retries within the same shutdown deadline so BOTH completed tasks recover as `completed`.
+#[cfg(unix)]
 #[tokio::test]
 async fn clean_shutdown_continues_backoff_retries_and_flushes_recovered_completed_task() {
     use std::os::unix::fs::PermissionsExt;
@@ -1715,7 +1719,7 @@ async fn clean_shutdown_continues_backoff_retries_and_flushes_recovered_complete
 /// `note(undelivered)` onto the corrupt half-line.
 #[tokio::test]
 async fn readonly_startup_with_trailing_partial_line_truncates_before_appending_recovery_events() {
-    use std::os::unix::fs::PermissionsExt;
+    use ictl_fs::unixfs::PermissionsExt;
     if ictl_protocol::running_as_root() {
         return;
     }

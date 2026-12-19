@@ -257,7 +257,7 @@ impl Machine for Real {
     }
 
     async fn listening(&self, socket: &Path) -> Option<bool> {
-        match tokio::time::timeout(Duration::from_secs(2), tokio::net::UnixStream::connect(socket)).await {
+        match tokio::time::timeout(Duration::from_secs(2), ictl_protocol::ipc::Stream::connect(socket)).await {
             Ok(Ok(_)) => Some(true),
             Ok(Err(e)) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => {
                 Some(false)
@@ -311,7 +311,7 @@ impl Machine for Real {
 
 /// Process `pid` runs the program file `exe` (the same file: device and inode)
 fn same_program(pid: u32, exe: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
+    use ictl_fs::unixfs::MetadataExt;
     let (Ok(p), Ok(e)) = (super::transaction::process_path(pid).and_then(|p| Ok(p.metadata()?)), exe.metadata()) else {
         return false;
     };
@@ -908,7 +908,7 @@ fn dir_not_empty(dir: &Path) -> Option<bool> {
 /// their locks are listed there with the file's device and inode). `Some(false)` where there is no dpkg; `None`: not
 /// known (a file or the list that can't be read)
 fn dpkg_locked(files: &[PathBuf], locks: &Path) -> Option<bool> {
-    use std::os::unix::fs::MetadataExt;
+    use ictl_fs::unixfs::MetadataExt;
     let mut ids = Vec::new();
     for f in files {
         match std::fs::metadata(f) {
@@ -1162,6 +1162,7 @@ mod tests {
     }
 
     /// Only the default instance has a task under way: refused, nothing left behind (no intent: tasks open again)
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_task_on_the_default_instance_alone_refuses_the_update() {
         let (mut f, tmp) = two();
@@ -1194,6 +1195,7 @@ mod tests {
 
     /// A package manager's run done but the updater killed before it started the default daemon again: `update
     /// recover` waits for the package manager, then starts it again and checks its version, then the instances'
+    #[cfg(unix)]
     #[tokio::test]
     async fn after_a_package_run_the_default_daemon_is_started_again() {
         let (mut f, tmp) = two();
@@ -1228,6 +1230,7 @@ mod tests {
 
     /// A second viewer that can't listen on its port (something else took it) keeps the record, for `update recover`
     /// to start it again; once it answers as itself, the record goes
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_viewer_that_can_t_listen_keeps_the_record() {
         let (mut f, tmp) = two();
@@ -1279,6 +1282,7 @@ mod tests {
     /// No named instance, only the default one's services: a package manager's run still records them, and an
     /// updater killed after the package was installed and before it started them again leaves `update recover` to
     /// start the default daemon (checked on its version) and its viewer (checked as itself)
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_package_run_without_named_instances_is_recovered_too() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1358,6 +1362,7 @@ mod tests {
 
     /// Recorded as running, the default daemon's or viewer's service can't be found when recovering (its definition
     /// gone, the manager not answering): not taken for started again, the record kept
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_default_service_gone_when_recovering_keeps_the_record() {
         let record_for = |tmp: &tempfile::TempDir| {
@@ -1390,6 +1395,7 @@ mod tests {
     }
 
     /// A lock or a directory that can't be read isn't taken for none: only one that isn't there is
+    #[cfg(unix)]
     #[test]
     fn package_locks_that_can_t_be_read_count_as_held() {
         let tmp = tempfile::tempdir().unwrap();

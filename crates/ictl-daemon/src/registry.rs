@@ -66,7 +66,7 @@ struct DirStamp {
 
 impl DirStamp {
     fn from_meta(m: &std::fs::Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt;
+        use ictl_fs::unixfs::MetadataExt;
         Self {
             dev: m.dev(),
             ino: m.ino(),
@@ -190,6 +190,7 @@ mod tests {
 
     /// Switching the dynamic registry path invalidates cached results (even across a symlink sharing the exact same
     /// `DirStamp`), and a non-directory path (such as unreadable-anchor `/dev/null`) returns an error on both paths.
+    #[cfg(unix)]
     #[test]
     fn cached_scan_invalidates_when_anchor_dir_switches_and_preserves_enotdir() {
         const A: &str = "00008130-00000000000000AA";

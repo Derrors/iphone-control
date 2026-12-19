@@ -46,7 +46,8 @@ pub fn quote(v: &str) -> Option<String> {
     if v.bytes().all(|b| b.is_ascii_alphanumeric() || b"_./:@%+,=-".contains(&b)) {
         return Some(v.to_owned());
     }
-    if v.contains(['\'', '\\', '\n', '\r']) {
+    // a Windows path is full of backslashes, and neither a shell nor systemd reads the file there
+    if v.contains(['\'', '\n', '\r']) || cfg!(unix) && v.contains('\\') {
         return None;
     }
     Some(format!("'{v}'"))
@@ -156,8 +157,16 @@ FOO=second
         }
 
         // Rejected characters that systemd and POSIX sh parse differently.
-        for rejected in ["it's", "a\\b", "line1\nline2", "line1\rline2", "'", "\\", "\n", "\r"] {
+        for rejected in ["it's", "line1\nline2", "line1\rline2", "'", "\n", "\r"] {
             assert_eq!(quote(rejected), None, "expected None for {rejected:?}");
+        }
+        for backslash in ["a\\b", "\\", r"C:\Users\a b\ctl.sock"] {
+            if cfg!(windows) {
+                let line = format!("K={}\n", quote(backslash).unwrap());
+                assert_eq!(parse(&line), vec![("K".into(), backslash.into())], "roundtrip for {backslash:?}");
+            } else {
+                assert_eq!(quote(backslash), None, "expected None for {backslash:?}");
+            }
         }
     }
 }

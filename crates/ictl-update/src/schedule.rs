@@ -151,7 +151,7 @@ fn configure_job(socket: &Path, policy: update::Policy) -> Result<()> {
     // reported after that
     let mut unload: Result<()> = Ok(());
     if mac {
-        let domain = format!("gui/{}", unsafe { libc::geteuid() });
+        let domain = format!("gui/{}", ictl_fs::unixfs::geteuid());
         let id = format!("{domain}/{LABEL}");
         let loaded = Command::new("launchctl").args(["print", &id]).env("LC_ALL", "C").output()?;
         let loaded = if loaded.status.success() {
@@ -219,9 +219,12 @@ fn configure_job(socket: &Path, policy: update::Policy) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(unix)]
     #[test]
     fn configuration_worker() {
         let Some(test_home) = std::env::var_os("ICTL_TEST_SCHEDULE_HOME") else { return };
@@ -243,6 +246,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn configuring_jobs_respects_maintenance_and_leaves_an_active_job_running() {
         if ictl_protocol::running_as_root() {
@@ -283,6 +287,7 @@ esac
     /// Run with a service manager that fails: setting the job up fails, and so does unloading it again in the
     /// rollback [`set_policy`] does, yet nothing written for the job is left (a development build can't set a policy
     /// other than manual, so the two steps are taken here)
+    #[cfg(unix)]
     #[test]
     fn failed_configuration_worker() {
         let Some(test_home) = std::env::var_os("ICTL_TEST_SCHEDULE_FAILING_HOME") else { return };
@@ -307,6 +312,7 @@ esac
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failed_job_setup_leaves_nothing_behind() {
         if ictl_protocol::running_as_root() {
@@ -348,6 +354,7 @@ esac
         assert!(status.success());
     }
 
+    #[cfg(unix)]
     #[test]
     fn launcher_can_recover_without_starting_a_broken_installed_binary() {
         let temp = tempfile::tempdir().unwrap();

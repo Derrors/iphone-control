@@ -241,7 +241,7 @@ fn resign_result_is_shown_in_the_reader_language() {
 
 /// RAII guard for a test [`Daemon`] and its short private `/tmp` directory.
 ///
-/// Uses `tempfile::Builder::new().prefix("ic-").tempdir_in("/tmp")` so Unix sockets inside it
+/// Uses `tempfile::Builder::new().prefix("ic-").tempdir_in(ictl_fs::tmp_root())` so Unix sockets inside it
 /// (e.g. `daemon.cfg.socket` = `/tmp/ic-XXXXXX/daemon.sock`, ~26 bytes) stay well under macOS's
 /// 104-byte `SUN_LEN` limit. On drop — including panic unwind — shuts down the background task-log
 /// and event-log writer threads before `TempDir` removes the directory, preventing `DirectoryNotEmpty`
@@ -303,7 +303,7 @@ impl Drop for ShutdownGuard {
 }
 
 pub(crate) fn test_daemon(_tag: &str) -> TestDaemon {
-    let dir = tempfile::Builder::new().prefix("ic-").tempdir_in("/tmp").unwrap();
+    let dir = tempfile::Builder::new().prefix("ic-").tempdir_in(ictl_fs::tmp_root()).unwrap();
     let daemon = Daemon::new(Config::for_test(dir.path()));
     TestDaemon { daemon, dir }
 }
@@ -682,6 +682,7 @@ async fn a_background_check_gives_way_to_actions() {
 /// P2 regression: a background `ListApps` request (used by Viewer to hydrate foreground app display names) holding the
 /// device lock during a slow usbmuxd/installation_proxy call must immediately yield (`Data::Busy`) when a foreground
 /// user query arrives instead of blocking it for the duration of the device RPC.
+#[cfg(unix)]
 #[tokio::test]
 async fn background_list_apps_yields_immediately_to_foreground_query() {
     let d = test_daemon("bg-list-apps-yield");
@@ -774,6 +775,7 @@ async fn background_list_apps_yields_immediately_to_foreground_query() {
 /// the daemon background lane and must immediately yield (`Data::Busy`) when a foreground query arrives instead of
 /// blocking it behind slow native device I/O; meanwhile `keep_locked: false` (which may type the passcode to unlock)
 /// must NEVER enter the preemptible background lane.
+#[cfg(unix)]
 #[tokio::test]
 async fn background_list_elements_yields_immediately_to_foreground_query() {
     let d = test_daemon("bg-list-elements-yield");
@@ -1251,6 +1253,7 @@ async fn drop_tunnel_checks_transport_rides_tunnel() {
     assert_eq!(g.conn.state, DeviceState::WdaStarting { last_error: None });
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn ensure_tunnel_reuses_live_tunnel_and_drops_closed_tunnel() {
     let d = test_daemon("ensure-tunnel-closed");
@@ -2366,6 +2369,7 @@ async fn legacy_screen_udid_migrates_to_last_udid_and_resumes_automatic_claim() 
 /// 2) When all entries fail at startup, the daemon does not touch `state.json` on disk until an explicit save.
 /// 3) On restart after the write failure is resolved, migration succeeds with original bindings preserved and the
 ///    subsequent save writes zero legacy keys.
+#[cfg(unix)]
 #[tokio::test]
 async fn eager_migration_failure_retains_original_legacy_key_across_save_and_retries_on_restart() {
     use std::os::unix::fs::PermissionsExt;
@@ -3081,7 +3085,7 @@ async fn web_eval_releases_admission_pass_while_waiting_for_scope_approval_and_t
 /// `Daemon::new` marks persisted state read-only (`save_blocked`) so subsequent saves can never overwrite the file.
 #[tokio::test]
 async fn daemon_try_new_refuses_unreadable_state_and_daemon_new_blocks_overwrite() {
-    use std::os::unix::fs::PermissionsExt;
+    use ictl_fs::unixfs::PermissionsExt;
 
     // Case 1: directory at `state.json` guarantees a non-NotFound I/O error (EISDIR) even under root.
     let dir_eisdir = tempfile::tempdir().unwrap();
@@ -3099,7 +3103,7 @@ async fn daemon_try_new_refuses_unreadable_state_and_daemon_new_blocks_overwrite
     }
 
     // Case 2: chmod 000 regular file (when not running as root) proves the existing file is never clobbered.
-    if unsafe { libc::geteuid() } != 0 {
+    if cfg!(unix) && ictl_fs::unixfs::geteuid() != 0 {
         let dir_perm = tempfile::tempdir().unwrap();
         let cfg = Config::for_test(dir_perm.path());
         let state_path = cfg.state_file();

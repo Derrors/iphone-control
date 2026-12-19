@@ -2,9 +2,9 @@
 //! with an embedded key before parsing any download instructions. The same signed manifest covers the managed
 //! archive (`iphone-control-vX.Y.Z-<target>.tar.gz`) and, on Linux, the Debian package
 //! (`iphone-control_X.Y.Z_<arch>.deb`), each in its own `<asset>.manifest.json` beside it.
+use ictl_fs::unixfs::PermissionsExt;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -293,6 +293,7 @@ mod tests {
         k.public_key().as_ref().iter().map(|v| format!("{v:02x}")).collect()
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_candidate_runs_once_it_is_no_longer_open_for_writing() {
         // the race behind "text file busy": the candidate is still open for writing somewhere when it is run
@@ -309,6 +310,7 @@ mod tests {
         released.await.unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn verifies_publisher_signed_bytes_before_staging_an_executable() {
         let root = tempfile::tempdir().unwrap();

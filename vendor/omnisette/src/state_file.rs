@@ -14,7 +14,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -107,20 +107,17 @@ pub struct StateLock(#[allow(dead_code)] File);
 
 pub(crate) async fn lock(dir: &Path) -> io::Result<StateLock> {
     std::fs::create_dir_all(dir)?;
-    let f = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(dir.join(LOCK_FILE))?;
+    let mut o = OpenOptions::new();
+    o.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    o.mode(0o600);
+    let f = o.open(dir.join(LOCK_FILE))?;
     let deadline = tokio::time::Instant::now() + LOCK_WAIT;
     loop {
-        // SAFETY: a valid descriptor, owned by `f` for as long as the lock is used
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(StateLock(f));
-        }
-        let e = io::Error::last_os_error();
+        let e = match f.try_lock() {
+            Ok(()) => return Ok(StateLock(f)),
+            Err(e) => io::Error::from(e),
+        };
         if e.kind() != io::ErrorKind::WouldBlock {
             return Err(e);
         }
@@ -148,13 +145,20 @@ pub(crate) fn read(dir: &Path) -> Result<Option<AnisetteState>, AnisetteError> {
 
 /// `state` written in place of the one in `dir`, whole: a crash leaves the old one or the new one
 pub(crate) fn write(dir: &Path, state: &AnisetteState) -> Result<(), AnisetteError> {
-    use std::os::unix::fs::PermissionsExt;
     let mut data = Vec::new();
     plist::to_writer_xml(&mut data, state)?;
     let tmp: PathBuf = dir.join(format!(".{STATE_FILE}.tmp-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
     let r = (|| -> io::Result<()> {
-        let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        let mut o = OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        o.mode(0o600);
+        let mut f = o.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         f.write_all(&data)?;
         f.sync_all()?;
         std::fs::rename(&tmp, dir.join(STATE_FILE))?;
@@ -167,5 +171,9 @@ pub(crate) fn write(dir: &Path, state: &AnisetteState) -> Result<(), AnisetteErr
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
+    // a directory can't be opened as a file on Windows, where NTFS journals the entry itself
+    if cfg!(windows) {
+        return Ok(());
+    }
     File::open(dir)?.sync_all()
 }

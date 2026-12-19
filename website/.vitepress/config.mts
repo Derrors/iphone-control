@@ -151,6 +151,7 @@ export default defineConfig({
             items: [
               { text: '从源码编译', link: '/deploy/source' },
               { text: 'macOS', link: '/deploy/macos' },
+              { text: 'Windows（实验性）', link: '/deploy/windows' },
               { text: '数据与备份', link: '/deploy/backup' },
             ],
           },
@@ -227,6 +228,7 @@ export default defineConfig({
             items: [
               { text: 'Build from Source', link: '/en/deploy/source' },
               { text: 'macOS', link: '/en/deploy/macos' },
+              { text: 'Windows (experimental)', link: '/en/deploy/windows' },
               { text: 'Data and Backups', link: '/en/deploy/backup' },
             ],
           },

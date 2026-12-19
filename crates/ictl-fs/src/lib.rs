@@ -7,13 +7,17 @@
 //! and every directory made by [`create_dir_all`] by a sync of its parent.
 
 pub mod lock;
+#[cfg_attr(windows, path = "procgroup_win.rs")]
 pub mod procgroup;
+pub mod unixfs;
+#[cfg(windows)]
+pub mod win_acl;
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use unixfs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
 pub use lock::{FileLock, open_lock_file};
 
@@ -76,6 +80,12 @@ impl Drop for ShortTempDir {
     }
 }
 
+/// `/tmp`, short enough for a Unix socket's path; on Windows, which has none and no such limit, the user's own
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn tmp_root() -> PathBuf {
+    if cfg!(windows) { std::env::temp_dir() } else { "/tmp".into() }
+}
+
 /// Creates and returns an RAII-guarded short `0700` temporary directory under `/tmp` so Unix domain socket paths
 /// inside it (e.g. `dir.join("s.sock")`) stay well below macOS's 104-byte `SUN_LEN` limit even when
 /// `std::env::temp_dir()` resolves to a long `/var/folders/.../T/` path. Keep `tag` short (a few ASCII chars).
@@ -90,7 +100,7 @@ pub fn short_temp_dir(tag: &str) -> ShortTempDir {
     builder.mode(0o700);
     for _ in 0..1024 {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = Path::new("/tmp").join(format!("ictl-{tag}-{pid:x}-{salt:04x}-{seq:x}"));
+        let dir = tmp_root().join(format!("ictl-{tag}-{pid:x}-{salt:04x}-{seq:x}"));
         match builder.create(&dir) {
             Ok(()) => return ShortTempDir(dir),
             // Never adopt an existing directory: a pre-created entry in /tmp could be owned by
@@ -106,6 +116,10 @@ pub fn short_temp_dir(tag: &str) -> ShortTempDir {
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(any(test, feature = "test-hooks"))]
     hooks::record(dir);
+    // a directory can't be opened as a file on Windows, where NTFS journals the entry itself
+    if cfg!(windows) {
+        return Ok(());
+    }
     File::open(dir)?.sync_all()
 }
 
@@ -189,9 +203,7 @@ pub fn create_tree(base: &Path, subdirs: &[&str]) -> io::Result<()> {
 /// - Symlinks (including paths with trailing `/` or `/.`), non-directories, or directories owned by another UID are
 ///   refused without altering the target's permissions.
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    // SAFETY: `geteuid()` has no preconditions and never fails.
-    let euid = unsafe { libc::geteuid() };
-    ensure_private_dir_for_uid(dir, euid)
+    ensure_private_dir_for_uid(dir, unixfs::geteuid())
 }
 
 fn ensure_private_dir_for_uid(dir: &Path, expected_uid: u32) -> io::Result<()> {
@@ -227,6 +239,10 @@ fn ensure_private_dir_for_uid(dir: &Path, expected_uid: u32) -> io::Result<()> {
     if !meta.file_type().is_dir() {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} is not a directory", target.display())));
     }
+    #[cfg(windows)]
+    if win_acl::make_private(&target)? {
+        tracing::info!("private directory {} was open to other users: closed to them", target.display());
+    }
     if meta.uid() != expected_uid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -248,7 +264,7 @@ fn ensure_private_dir_for_uid(dir: &Path, expected_uid: u32) -> io::Result<()> {
 }
 
 fn tighten_dir_mode_no_follow(dir: &Path, expected_uid: u32) -> io::Result<()> {
-    let f = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(dir)?;
+    let f = unixfs::open_no_follow(OpenOptions::new().read(true), unixfs::O_DIRECTORY, dir)?;
     let meta = f.metadata()?;
     if meta.uid() != expected_uid {
         return Err(io::Error::new(
@@ -266,9 +282,16 @@ fn tighten_dir_mode_no_follow(dir: &Path, expected_uid: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Leaves an existing directory to this user alone (`0700`), a link to it followed
+pub fn restrict_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    win_acl::make_private(&std::fs::canonicalize(dir)?)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+}
+
 /// Opens `path` read-only with `O_NOFOLLOW`, refusing symlinks rather than following them.
 pub fn open_read_no_follow(path: &Path) -> io::Result<File> {
-    OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)
+    unixfs::open_no_follow(OpenOptions::new().read(true), 0, path)
 }
 
 /// Reads the entire contents of `path` without following a trailing symlink (`O_NOFOLLOW`).
@@ -549,6 +572,7 @@ mod tests {
         assert_eq!(left.len(), 1, "failed write must remove temp file");
     }
 
+    #[cfg(unix)]
     #[test]
     fn short_temp_dir_is_unique_private_and_under_sun_len() {
         let d1 = short_temp_dir("ut");
@@ -596,9 +620,11 @@ mod tests {
         assert_eq!(left.len(), 1, "no temporary file left behind");
     }
 
+    #[cfg(unix)]
     /// Lightweight `tracing::Subscriber` counting `INFO`-level events without pulling `tracing-subscriber` into `ictl-fs`.
     struct CountInfo(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
+    #[cfg(unix)]
     impl tracing::Subscriber for CountInfo {
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
             *metadata.level() == tracing::Level::INFO
@@ -617,6 +643,7 @@ mod tests {
         fn exit(&self, _span: &tracing::span::Id) {}
     }
 
+    #[cfg(unix)]
     #[test]
     fn ensure_private_dir_creates_tightens_permissive_and_rejects_symlink_or_wrong_owner() {
         use std::os::unix::fs::symlink;
@@ -722,6 +749,7 @@ mod tests {
         assert_eq!(ensure_private_dir(&file).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
     }
 
+    #[cfg(unix)]
     #[test]
     fn no_follow_read_and_create_new_in_existing_refuse_symlinks() {
         use std::os::unix::fs::symlink;

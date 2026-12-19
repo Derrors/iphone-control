@@ -10,10 +10,18 @@ pub const SYSTEM_DATA_DIR: &str = "/var/lib/iphone-control";
 
 pub fn running_as_root() -> bool {
     // SAFETY: geteuid 没有前置条件，也不会失败
-    unsafe { libc::geteuid() == 0 }
+    #[cfg(unix)]
+    return unsafe { libc::geteuid() == 0 };
+    // no system service on Windows: always a user's own install
+    #[cfg(windows)]
+    false
 }
 
 fn process_var(key: &str) -> Option<OsString> {
+    // Windows has no HOME unless a Unix-like shell set it: the profile directory is the same thing there
+    if cfg!(windows) && key == "HOME" {
+        return std::env::var_os(key).filter(|v| !v.is_empty()).or_else(|| std::env::var_os("USERPROFILE"));
+    }
     std::env::var_os(key)
 }
 
@@ -184,6 +192,7 @@ mod tests {
         assert_eq!(env.socket(), PathBuf::from(SYSTEM_SOCKET));
     }
 
+    #[cfg(unix)]
     #[test]
     fn public_zero_arg_path_helpers_wire_to_process_env() {
         let run_case = |mode: &str, envs: &[(&str, &str)]| {

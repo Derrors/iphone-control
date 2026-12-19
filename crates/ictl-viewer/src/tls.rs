@@ -236,7 +236,7 @@ fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 fn stamp(p: &Path) -> Option<(SystemTime, u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
+    use ictl_fs::unixfs::MetadataExt;
     let m = std::fs::metadata(p).ok()?;
     Some((m.modified().ok()?, m.len(), m.ino()))
 }
@@ -302,7 +302,7 @@ impl Bundle {
 /// The bundle made here (PEM: certificate and key), made now if needed: with the lock held, so two viewers starting at
 /// once make one, and each reads a whole one
 fn ensure_made(data_dir: &Path, names: &[String], now: u64) -> anyhow::Result<Vec<u8>> {
-    use std::os::unix::fs::DirBuilderExt;
+    use ictl_fs::unixfs::DirBuilderExt;
     let dir = data_dir.join(DIR);
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     // waited for: a certificate is made in milliseconds
@@ -349,8 +349,9 @@ fn ensure_made(data_dir: &Path, names: &[String], now: u64) -> anyhow::Result<Ve
     let cert = p.self_signed(&key)?;
     let b = Bundle {
         made: Made { names: all, not_after },
-        cert: cert.pem().into_bytes(),
-        key: key.serialize_pem().into_bytes(),
+        // rcgen ends lines with CRLF on Windows, which `parse` of what was rendered doesn't give back
+        cert: cert.pem().replace("\r\n", "\n").into_bytes(),
+        key: key.serialize_pem().replace("\r\n", "\n").into_bytes(),
     };
     let pem = b.render()?;
     ictl_fs::write_atomic_path_existing(&bundle_f, &pem, 0o600)?;
@@ -459,7 +460,7 @@ mod tests {
     /// A key written over an old one is all new and only this user's, whatever the umask, and nothing is left beside it
     #[test]
     fn a_key_replaces_the_old_one_whole_and_private() {
-        use std::os::unix::fs::PermissionsExt;
+        use ictl_fs::unixfs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("key.pem");
         std::fs::write(&key, "old").unwrap();
@@ -473,7 +474,7 @@ mod tests {
 
     #[test]
     fn the_made_certificate_is_kept_and_grows_with_new_names() {
-        use std::os::unix::fs::PermissionsExt;
+        use ictl_fs::unixfs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let a = Tls::made(tmp.path(), &names(&["localhost", "127.0.0.1"])).unwrap();
         assert!(a.made);
@@ -490,7 +491,7 @@ mod tests {
         assert_eq!(made_fingerprint(tmp.path()), Some(c.fingerprint()));
         for (f, want) in [("key.pem", 0o600), ("bundle.pem", 0o600), ("cert.pem", 0o644)] {
             let mode = std::fs::metadata(tmp.path().join(DIR).join(f)).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, want, "{f}");
+            assert!(mode & 0o777 == want || cfg!(windows), "{f}");
         }
         // close to its end: made again
         let pem = ensure_made(tmp.path(), &names(&["localhost"]), meta.not_after - DAY).unwrap();

@@ -98,7 +98,7 @@ pub(super) fn ref_of(
 
 /// How old the last read may be for a tap to go by it ([`Daemon::known_target`]): the caller was shown that
 /// screen, or one after it, and may have thought about it for a while
-const KNOWN_READ_MAX: Duration = Duration::from_secs(120);
+pub(in crate::tools) const KNOWN_READ_MAX: Duration = Duration::from_secs(120);
 
 /// Target specification for [`Daemon::tap_element`]
 pub(crate) struct TapTarget<'a> {
@@ -332,6 +332,16 @@ impl Daemon {
             return Ok((drift, true));
         }
         self.tap_at_with_rotation(g, x, y, measured_rot).await?;
+        // `IPHONE_CONTROL_TYPE_KEYS`: typing that follows asks this field alone whether it is being edited yet.
+        // Password fields (`SecureTextField`) are skipped here so typing doesn't spin for `EDITING_WAIT` before
+        // falling back to paste.
+        if self.cfg.type_keys.is_some()
+            && matches!(self.route(g), Route::Native)
+            && ictl_ax::node::is_readable_text_input(&e.kind)
+            && let Some(k) = g.cache.read.as_ref().and_then(|r| ref_of(&tree, e, &r.refs))
+        {
+            g.cache.typing_into = Some((Instant::now(), k.object));
+        }
         let note = if matches.len() > 1 {
             ictl_l10n::trf!("(共匹配 {} 个,点的是第 {index} 个)", " ({} matches, tapped number {index})", matches.len())
         } else {

@@ -57,6 +57,9 @@ pub struct Config {
     /// Native control: a tap by text whose target the last read had goes by that read once the target, asked alone,
     /// and the element on top at the tap point check out (`IPHONE_CONTROL_TAP_KNOWN`, off by default)
     pub tap_known: bool,
+    /// Native control: the layout text is typed in as keys, read back and pasted if it doesn't show as typed
+    /// (`IPHONE_CONTROL_TYPE_KEYS`); None: all text is pasted
+    pub type_keys: Option<KeyLayout>,
     /// Whether this daemon finds and keeps alive the Wi-Fi phones itself (`ICTL_WIFI_DISCOVERY`)
     pub own_wifi_discovery: bool,
     pub notify: NotifyConfig,
@@ -66,6 +69,37 @@ pub struct Config {
     /// touching the host's `HOME/.local/share/iphone-control/maintenance.lock`.
     #[cfg(test)]
     pub(crate) maintenance_dir: Option<PathBuf>,
+}
+
+/// The layout the phone reads a hardware keyboard by (`IPHONE_CONTROL_TYPE_KEYS`): which key gives a character
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyLayout {
+    Us,
+    De,
+}
+
+impl KeyLayout {
+    pub(crate) fn parse(v: Option<&str>) -> Option<Self> {
+        let v = v.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty())?;
+        match v.as_str() {
+            "us" => Some(Self::Us),
+            "de" => Some(Self::De),
+            _ => {
+                tracing::warn!(
+                    "{}={v} is not a layout this knows (us, de): all text is pasted",
+                    crate::protocol::env::TYPE_KEYS
+                );
+                None
+            }
+        }
+    }
+
+    pub(crate) fn keys(self) -> ictl_device::hid::Layout {
+        match self {
+            Self::Us => ictl_device::hid::us_to_usage,
+            Self::De => ictl_device::hid::german_to_usage,
+        }
+    }
 }
 
 /// iOS 27 及以上的手机怎么控制（`ICTL_IOS_BACKEND`）。iOS 26 及以下没有 HID，总是 WDA
@@ -258,6 +292,7 @@ impl Config {
             ),
             hid_idle: parse_hid_idle_secs(env(crate::protocol::env::HID_IDLE_SECS).as_deref()),
             tap_known: switched_on(env(crate::protocol::env::TAP_KNOWN).as_deref()),
+            type_keys: KeyLayout::parse(env(crate::protocol::env::TYPE_KEYS).as_deref()),
             // the daemon's own tests never browse the network nor hold a phone's heartbeat
             own_wifi_discovery: !cfg!(test) && own_wifi_discovery(env(crate::protocol::env::WIFI_DISCOVERY).as_deref()),
             offline_alert: scaled_duration(
@@ -303,6 +338,7 @@ impl Config {
             wifi_handoff: Duration::from_secs(30),
             hid_idle: crate::supervise::HID_IDLE,
             tap_known: false,
+            type_keys: None,
             own_wifi_discovery: false,
             offline_alert: Duration::from_secs(10 * 60),
             notify: NotifyConfig {
@@ -802,6 +838,17 @@ mod tests {
         for off in [None, Some(""), Some("0"), Some("off"), Some("no"), Some("2")] {
             assert!(!switched_on(off), "{off:?}");
         }
+    }
+
+    #[test]
+    fn a_key_layout_is_us_or_de() {
+        assert_eq!(KeyLayout::parse(Some(" DE ")), Some(KeyLayout::De));
+        assert_eq!(KeyLayout::parse(Some("us")), Some(KeyLayout::Us));
+        for none in [None, Some(""), Some("fr"), Some("1")] {
+            assert_eq!(KeyLayout::parse(none), None, "{none:?}");
+        }
+        assert_eq!((KeyLayout::De.keys())('z'), Some((0x1C, None)));
+        assert_eq!((KeyLayout::Us.keys())('z'), Some((0x1D, None)));
     }
 
     #[test]

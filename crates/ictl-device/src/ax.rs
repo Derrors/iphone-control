@@ -474,6 +474,19 @@ impl Tunnel {
         Ok((!elements.is_empty()).then(|| elements.swap_remove(0)))
     }
 
+    /// One text field as it is now: [`ictl_ax::tree::attr::TYPING_FIELD`] (including selection range/text) in a single
+    /// request (about 10 ms), nothing under it. None: the element is gone
+    pub async fn ax_typing_element(&mut self, object: ObjectRef, wait: Duration) -> Result<Option<Element>> {
+        let s = self.ax().await?;
+        Ok(s.element_attrs_within(object, &ictl_ax::tree::attr::TYPING_FIELD, wait).await?)
+    }
+
+    /// The on-screen keyboard's `space` and return/submit keys under `app` without walking the full screen
+    pub async fn ax_keyboard_keys(&mut self, app: ObjectRef, wait: Duration) -> Result<ictl_ax::KeyboardKeys> {
+        let s = self.ax().await?;
+        Ok(s.keyboard_keys_within(app, wait).await?)
+    }
+
     /// The element on top at a point of the screen, whichever process draws it: one request, about 10 ms
     /// ([`ictl_ax::Session::element_at_within`]). None: nothing there.
     ///
@@ -551,10 +564,15 @@ impl Tunnel {
         Ok(pids.len())
     }
 
+    /// The frontmost app's element (one request, no walk)
+    pub async fn ax_frontmost_app(&mut self, wait: Duration) -> Result<ObjectRef> {
+        let s = self.ax().await?;
+        frontmost(s, wait).await
+    }
+
     /// The frontmost app's process (one request, no walk)
     pub async fn ax_frontmost_pid(&mut self, wait: Duration) -> Result<i64> {
-        let s = self.ax().await?;
-        Ok(frontmost(s, wait).await?.pid)
+        Ok(self.ax_frontmost_app(wait).await?.pid)
     }
 
     /// SpringBoard's process, looked up again [`SPRINGBOARD_RECHECK`] after it was found

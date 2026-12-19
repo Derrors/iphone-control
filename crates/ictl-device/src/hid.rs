@@ -137,7 +137,79 @@ pub fn ascii_to_usage(c: char) -> Option<(u64, bool)> {
     })
 }
 
+/// A character → (usage, modifier) on a German keyboard (QWERTZ, Apple's), for a phone whose hardware keyboard
+/// language is German: keys arrive as a hardware keyboard's and are read by that layout. What one key gives alone,
+/// under Shift or under Option. Not the dead keys (`^`, `´`, `~`), nor what takes two modifiers (the backslash), nor
+/// quotes, which the phone turns into typographic ones
+pub fn german_to_usage(c: char) -> Option<(u64, Option<u64>)> {
+    const SHIFT: Option<u64> = Some(KEY_LEFT_SHIFT);
+    const OPTION: Option<u64> = Some(KEY_LEFT_ALT);
+    Some(match c {
+        'y' => (0x1D, None),
+        'Y' => (0x1D, SHIFT),
+        'z' => (0x1C, None),
+        'Z' => (0x1C, SHIFT),
+        'a'..='z' | 'A'..='Z' | '0'..='9' | ' ' => return us_to_usage(c),
+        '!' => (0x1E, SHIFT),
+        '§' => (0x20, SHIFT),
+        '$' => (0x21, SHIFT),
+        '%' => (0x22, SHIFT),
+        '&' => (0x23, SHIFT),
+        '/' => (0x24, SHIFT),
+        '(' => (0x25, SHIFT),
+        ')' => (0x26, SHIFT),
+        '=' => (0x27, SHIFT),
+        'ß' => (0x2D, None),
+        '?' => (0x2D, SHIFT),
+        'ü' => (0x2F, None),
+        'Ü' => (0x2F, SHIFT),
+        '+' => (0x30, None),
+        '*' => (0x30, SHIFT),
+        '#' => (0x31, None),
+        'ö' => (0x33, None),
+        'Ö' => (0x33, SHIFT),
+        'ä' => (0x34, None),
+        'Ä' => (0x34, SHIFT),
+        ',' => (0x36, None),
+        ';' => (0x36, SHIFT),
+        '.' => (0x37, None),
+        ':' => (0x37, SHIFT),
+        '-' => (0x38, None),
+        '_' => (0x38, SHIFT),
+        // as iOS reads them: `<` is on the key left of 1, `^` on the one beside the left Shift
+        '<' => (0x35, None),
+        '>' => (0x35, SHIFT),
+        '°' => (0x64, SHIFT),
+        '@' => (0x0F, OPTION),
+        '€' => (0x08, OPTION),
+        '[' => (0x22, OPTION),
+        ']' => (0x23, OPTION),
+        '|' => (0x24, OPTION),
+        '{' => (0x25, OPTION),
+        '}' => (0x26, OPTION),
+        _ => return None,
+    })
+}
+
+/// [`ascii_to_usage`] as (usage, modifier), without control characters or straight quotes: control characters in a
+/// text are text rather than keys to act on, and iOS's Smart Punctuation (on by default) turns `'` and `"` into
+/// typographic quotes, which would fail read-back
+pub fn us_to_usage(c: char) -> Option<(u64, Option<u64>)> {
+    if c.is_control() || matches!(c, '\'' | '"') {
+        return None;
+    }
+    let (usage, shift) = ascii_to_usage(c)?;
+    Some((usage, shift.then_some(KEY_LEFT_SHIFT)))
+}
+
+/// A keyboard layout: the key a character is on (usage) and the modifier it needs there, if any
+pub type Layout = fn(char) -> Option<(u64, Option<u64>)>;
+
+/// Backspace: deletes the character before the cursor
+pub const KEY_BACKSPACE: u64 = 0x2A;
+
 const KEY_LEFT_SHIFT: u64 = 0xE1;
+const KEY_LEFT_ALT: u64 = 0xE2;
 /// 左 Command（HID usage Left GUI）
 const KEY_LEFT_GUI: u64 = 0xE3;
 const KEY_V: u64 = 0x19;
@@ -200,7 +272,7 @@ async fn keys_ready_at<R: ReadWrite>(touch: &mut UniversalHidServiceClient<R>) -
 ///   yet; ONLY used by `close()` to send a harmless RELEASE if sample 0 was cancelled mid-write, and NEVER exposed via
 ///   [`HidSession::contact`] so a stalled/timed-out tunnel cannot trigger a phantom tap (`finish_at`) at the drag
 ///   start on the next session.
-/// - `held_modifier`: `KEY_LEFT_SHIFT` or `KEY_LEFT_GUI` currently held down or potentially left down by a cancelled
+/// - `held_modifier`: `KEY_LEFT_SHIFT`, `KEY_LEFT_ALT` or `KEY_LEFT_GUI` currently held down or potentially left down by a cancelled
 ///   or failed keyboard call; released before the next keyboard call and on [`HidSession::close`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct InputRecovery {
@@ -481,6 +553,20 @@ impl HidSession {
         .await
     }
 
+    /// Keys by usage and modifier ([`Layout`]), `gap` after each: for a layout other than the US one of
+    /// [`Self::type_ascii`]
+    pub async fn type_usages(&mut self, keys: Vec<(u64, Option<u64>)>, gap: Duration) -> Result<()> {
+        let d = Duration::from_secs(10) + Duration::from_millis(50 * keys.len() as u64);
+        limit(ictl_l10n::text!("HID 输入", "HID typing"), d, async {
+            if keys.is_empty() && self.recovery.held_modifier.is_none() {
+                return Ok(());
+            }
+            self.wait_indigo_ready().await;
+            send_chords_with(&mut self.recovery.held_modifier, keys, gap, &mut self.indigo).await
+        })
+        .await
+    }
+
     async fn send_keys(&mut self, keys: Vec<(u64, bool)>) -> Result<()> {
         if keys.is_empty() && self.recovery.held_modifier.is_none() {
             return Ok(());
@@ -632,17 +718,29 @@ async fn send_keys_with<S: KeySender>(
     delay: Duration,
     sender: &mut S,
 ) -> Result<()> {
+    let keys = keys.into_iter().map(|(usage, shift)| (usage, shift.then_some(KEY_LEFT_SHIFT))).collect();
+    send_chords_with(held_modifier, keys, delay, sender).await
+}
+
+/// [`send_keys_with`], each key with the one modifier it is pressed under, if any (Shift, or Option for what a
+/// layout keeps there), tracked in `held_modifier` the same way.
+async fn send_chords_with<S: KeySender>(
+    held_modifier: &mut Option<u64>,
+    keys: Vec<(u64, Option<u64>)>,
+    delay: Duration,
+    sender: &mut S,
+) -> Result<()> {
     release_held_modifier(held_modifier, sender).await?;
-    for (usage, shift) in keys {
-        if shift {
-            *held_modifier = Some(KEY_LEFT_SHIFT);
-            sender.send_key(KEY_LEFT_SHIFT, ButtonState::Down).await?;
+    for (usage, modifier) in keys {
+        if let Some(modifier) = modifier {
+            *held_modifier = Some(modifier);
+            sender.send_key(modifier, ButtonState::Down).await?;
             let r = async {
                 sender.send_key(usage, ButtonState::Down).await?;
                 sender.send_key(usage, ButtonState::Up).await
             }
             .await;
-            let up = sender.send_key(KEY_LEFT_SHIFT, ButtonState::Up).await;
+            let up = sender.send_key(modifier, ButtonState::Up).await;
             if up.is_ok() {
                 *held_modifier = None;
             }
@@ -953,6 +1051,73 @@ mod tests {
             vec![CloseAction::ReleaseModifier(KEY_LEFT_GUI), CloseAction::LiftFinger(500, 600)]
         );
         assert_eq!(both, InputRecovery::default());
+    }
+
+    #[test]
+    fn a_german_keyboard_has_its_own_keys() {
+        // y and z swap places, umlauts and ß have keys of their own, @ and € are under Option
+        assert_eq!(german_to_usage('z'), Some((0x1C, None)));
+        assert_eq!(german_to_usage('Y'), Some((0x1D, Some(KEY_LEFT_SHIFT))));
+        assert_eq!(german_to_usage('ä'), Some((0x34, None)));
+        assert_eq!(german_to_usage('ß'), Some((0x2D, None)));
+        assert_eq!(german_to_usage('?'), Some((0x2D, Some(KEY_LEFT_SHIFT))));
+        assert_eq!(german_to_usage('@'), Some((0x0F, Some(KEY_LEFT_ALT))));
+        assert_eq!(german_to_usage('-'), Some((0x38, None)));
+        // the rest of the letters, the digits and the space are where the US keyboard has them
+        assert_eq!(german_to_usage('a'), us_to_usage('a'));
+        assert_eq!(german_to_usage('7'), us_to_usage('7'));
+        // quotes (made typographic), dead keys and what isn't on the keyboard: not typed as keys
+        for c in ['"', '\'', '^', '~', '\\', '😀', '中', '\n'] {
+            assert_eq!(german_to_usage(c), None, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn the_us_layout_types_no_control_characters() {
+        assert_eq!(us_to_usage('A'), Some((0x04, Some(KEY_LEFT_SHIFT))));
+        assert_eq!(us_to_usage('@'), Some((0x1F, Some(KEY_LEFT_SHIFT))));
+        for c in ['\n', '\t', '\'', '"', 'ä'] {
+            assert_eq!(us_to_usage(c), None, "{c:?}");
+        }
+    }
+
+    /// A key under Option goes like one under Shift: the modifier down, the key, the modifier up, tracked in
+    /// `held_modifier` meanwhile and let go after a failure
+    #[tokio::test]
+    async fn a_key_under_option_holds_option_only_around_it() {
+        const KEY_Q: u64 = 0x14;
+        let mut held = None;
+        let mut events = Vec::new();
+        let mut sender = FnKey(|usage, state| {
+            events.push((usage, state));
+            Ok(())
+        });
+        send_chords_with(&mut held, vec![(KEY_Q, Some(KEY_LEFT_ALT)), (KEY_Q, None)], Duration::ZERO, &mut sender)
+            .await
+            .unwrap();
+        assert_eq!(held, None);
+        let down = |events: &[(u64, ButtonState)]| -> Vec<(u64, bool)> {
+            events.iter().map(|(u, s)| (*u, matches!(s, ButtonState::Down))).collect()
+        };
+        assert_eq!(
+            down(&events),
+            [(KEY_LEFT_ALT, true), (KEY_Q, true), (KEY_Q, false), (KEY_LEFT_ALT, false), (KEY_Q, true), (KEY_Q, false)]
+        );
+
+        let mut held = None;
+        let mut events = Vec::new();
+        let mut sender = FnKey(|usage, state| {
+            events.push((usage, state));
+            if usage == KEY_Q && matches!(state, ButtonState::Down) {
+                return Err(DeviceError::Idevice("key down failed".into()));
+            }
+            Ok(())
+        });
+        assert!(
+            send_chords_with(&mut held, vec![(KEY_Q, Some(KEY_LEFT_ALT))], Duration::ZERO, &mut sender).await.is_err()
+        );
+        assert_eq!(held, None, "Option was let go after the failed key");
+        assert_eq!(down(&events).last(), Some(&(KEY_LEFT_ALT, false)));
     }
 
     /// B1-18: `send_keys_with` and `send_command_shortcut_with` send a compensating modifier Up whenever a shifted or

@@ -27,7 +27,7 @@ With [auto-unlock](./auto-unlock) on, `iphone_screenshot`, `iphone_list_elements
 | `iphone_tap_element` | Tap by text, with optional `kind` (element type), `id` (exact accessibility identifier) and `match` (`auto` / `exact` / `contains`; `text` may be `""` when `kind` or `id` is given); if the center is covered by a floating bar or the keyboard it taps a visible part, and if it's fully covered it doesn't tap. With `scroll` (`down` / `up`) it scrolls slowly and looks again when the element isn't on screen, until it is found, the list ends or `max_scrolls` (default 8) is reached |
 | `iphone_long_press` | Long press; `seconds` defaults to 1, max 10 |
 | `iphone_swipe` | Swipe; returns once the list has stopped scrolling. `seconds` defaults to 0.3, max 10. `hold` holds still at the start for that many seconds before moving, to drag things that need a long press first (home-screen icons, reorderable rows); about 0.6 works; `seconds + hold` is at most 10 |
-| `iphone_type_text` | Type into the focused field (Chinese supported), read it back and fix dropped characters; `submit` presses Return. `replace: true` replaces the text of a focused, readable field (empty `text` empties it) and verifies the whole value before pressing Return; natively the old text is selected and pasted over, so a failure leaves it there, while through WDA the field is cleared first and after a failure the old text is gone |
+| `iphone_type_text` | Type into the focused field (Chinese supported), read it back and fix dropped characters; `submit` presses Return. `replace: true` replaces the text of a focused, readable field (empty `text` empties it) and verifies the whole value before pressing Return; natively the old text is selected and pasted over, so a failure leaves it there (unless `IPHONE_CONTROL_TYPE_KEYS` already sent keystrokes before a later failure), while through WDA the field is cleared first and after a failure the old text is gone |
 | `iphone_press_button` | `home`, `volume_up`, `volume_down`, `lock` |
 | `iphone_launch_app` / `iphone_terminate_app` | Launch / quit an app by name (e.g. `Settings`) or bundle id |
 | `iphone_open_url` | Open a link or URL scheme |
@@ -87,7 +87,7 @@ iOS 27 and later are controlled natively by default. The tools and their results
 | Aspect | Native control (iOS 27+) | WebDriverAgent (iOS 17–26) |
 |---|---|---|
 | Off-screen list rows | Not listed; scroll first (`iphone_scroll_collect` or `iphone_tap_element` with `scroll`) | Listed, but cannot be tapped until scrolled into view |
-| Text input | Always pasted via pasteboard; daemon taps *Allow Paste*, verifies and restores pasteboard; `replace: true` leaves original text on failure | Typed via WDA; `replace: true` clears first, so failure leaves the field empty |
+| Text input | Pasted via pasteboard; daemon taps *Allow Paste*, verifies and restores pasteboard; `replace: true` leaves original text on paste failure. With `IPHONE_CONTROL_TYPE_KEYS`, non-composing keyboards type as keys and read back first (if key replacement fails after keys went out, the old text may already be overwritten) | Typed via WDA; `replace: true` clears first, so failure leaves the field empty |
 | Element granularity | Often merges a whole row into one element ("Wi-Fi, Home-WiFi"); shorter list, substring matching still works | Lists nested labels, icons and chevrons separately |
 
 ## When WDA is down: the HID fallback

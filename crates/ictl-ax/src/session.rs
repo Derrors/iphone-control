@@ -29,6 +29,62 @@ const CLIENT_TYPE: i64 = 2;
 /// One request's answer takes 5–60 ms over USB
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// A single keyboard key's labels read by [`Session::keyboard_keys_within`]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyboardKey {
+    pub label: String,
+    pub user_input_labels: Vec<String>,
+}
+
+/// The on-screen keyboard's `space` and return/submit keys, read from the tail of the frontmost app's children
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyboardKeys {
+    pub space: Option<KeyboardKey>,
+    pub submit: Option<KeyboardKey>,
+}
+
+/// How many trailing children of the app (or a keyboard container) [`Session::keyboard_keys_within`] inspects
+const KEYBOARD_TAIL: usize = 16;
+
+fn is_return_key_id(id: &str) -> bool {
+    matches!(
+        id,
+        "Search"
+            | "Return"
+            | "Go"
+            | "Send"
+            | "Done"
+            | "Next"
+            | "Join"
+            | "Route"
+            | "Continue"
+            | "Google"
+            | "Yahoo"
+            | "EmergencyCall"
+    )
+}
+
+fn extract_keyboard_keys(els: &[Element]) -> KeyboardKeys {
+    let Some(space_idx) = els.iter().position(|e| crate::node::kind(e) == "Key" && e.identifier == "space") else {
+        return KeyboardKeys::default();
+    };
+    let space = KeyboardKey {
+        label: els[space_idx].label.clone(),
+        user_input_labels: els[space_idx].user_input_labels.clone(),
+    };
+    let after = &els[space_idx + 1..];
+    let submit_el =
+        after.iter().find(|e| crate::node::kind(e) == "Key" && is_return_key_id(&e.identifier)).or_else(|| {
+            after
+                .iter()
+                .rev()
+                .find(|e| crate::node::kind(e) == "Key" && (!e.identifier.is_empty() || e.label.chars().count() > 1))
+        });
+    let submit =
+        submit_el.map(|e| KeyboardKey { label: e.label.clone(), user_input_labels: e.user_input_labels.clone() });
+    KeyboardKeys { space: Some(space), submit }
+}
+
 /// Request types: the cases of `-[AXPTranslator processTranslatorRequest:]`
 pub mod request {
     /// An application's element by process (parameter `pid`)
@@ -831,6 +887,178 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// One element's requested attributes in a single round-trip, without walking its children.
+    /// Returns `Ok(None)` when the element is gone or could not be read.
+    pub async fn element_attrs_within(
+        &self,
+        object: ObjectRef,
+        attrs: &[i64],
+        budget: Duration,
+    ) -> Result<Option<Element>> {
+        let (mut elements, _) = self.walk_report_attrs(object, 1, budget, 0, attrs).await?;
+        Ok((!elements.is_empty()).then(|| elements.swap_remove(0)))
+    }
+
+    /// Reads a small batch of elements' `attrs` in one pipelined write/receive cycle, preserving order for those that
+    /// answered without error.
+    async fn fetch_batch_within(
+        &self,
+        objects: &[ObjectRef],
+        attrs: &[i64],
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<(Element, Vec<ObjectRef>)>> {
+        if objects.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.is_closed() {
+            return Err(AxError::Closed);
+        }
+        let _one = match tokio::time::timeout_at(deadline, self.requests.lock()).await {
+            Ok(g) => g,
+            Err(_) => {
+                return Err(AxError::Timeout(self.timeout_detail(
+                    TimeoutOp::Attributes,
+                    TimeoutPhase::Lock,
+                    Instant::now(),
+                    Duration::ZERO,
+                    0,
+                )));
+            }
+        };
+        if self.is_closed() {
+            return Err(AxError::Closed);
+        }
+        if self.stale_request_types.lock().unwrap_or_else(|p| p.into_inner()).contains(&request::ATTRIBUTES) {
+            self.abandon();
+            return Err(AxError::Closed);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(AxError::Timeout(self.timeout_detail(
+                TimeoutOp::Attributes,
+                TimeoutPhase::Budget,
+                Instant::now(),
+                Duration::ZERO,
+                0,
+            )));
+        }
+        let (mut rx, flight) = self.start()?;
+        let mut closed = self.closed.clone();
+        let params = [("attributes", Param::Ints(attrs.to_vec()))];
+        let mut pending: PendingMap<usize> = PendingMap::new();
+        let mut write_buf = Vec::new();
+        let mut slots: Vec<Option<(Element, Vec<ObjectRef>)>> = vec![None; objects.len()];
+        let mut seen = HashSet::new();
+        for (idx, &o) in objects.iter().enumerate() {
+            if !seen.insert((o.pid, o.id)) {
+                continue;
+            }
+            let req = archive::encode_request(request::ATTRIBUTES, 0, Some(o), &params, CLIENT_TYPE);
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            dtx::push_host_data_invocation(&mut write_buf, id, &archive::encode_data(&req));
+            pending.insert(o, idx);
+        }
+        if pending.is_empty() {
+            flight.done();
+            return Ok(Vec::new());
+        }
+        let write_started = Instant::now();
+        let now = tokio::time::Instant::now();
+        let write_wait = WRITE_TIMEOUT + Duration::from_millis(5) * pending.len() as u32;
+        let write_deadline = (now + write_wait).min(deadline);
+        let write_budget = write_deadline.saturating_duration_since(now);
+        match tokio::time::timeout_at(write_deadline, async { send(&mut *self.writer.lock().await, &write_buf).await })
+            .await
+        {
+            Ok(r) => r?,
+            Err(_) => {
+                return Err(write_stalled(self.timeout_detail(
+                    TimeoutOp::Attributes,
+                    TimeoutPhase::Write,
+                    write_started,
+                    write_budget,
+                    0,
+                )));
+            }
+        }
+        let recv_started = Instant::now();
+        let recv_wait = REQUEST_TIMEOUT + Duration::from_millis(20) * pending.len() as u32;
+        let recv_deadline = (tokio::time::Instant::now() + recv_wait).min(deadline);
+        let mut skipped = 0usize;
+        while !pending.is_empty() {
+            let r = tokio::select! {
+                r = tokio::time::timeout_at(recv_deadline, rx.recv()) => match r {
+                    Ok(Some(r)) => r,
+                    Ok(None) => return Err(AxError::Closed),
+                    Err(_) => {
+                        return Err(AxError::Timeout(self.timeout_detail(
+                            TimeoutOp::Attributes,
+                            TimeoutPhase::Reply,
+                            recv_started,
+                            recv_wait,
+                            skipped,
+                        )));
+                    }
+                },
+                _ = closed.wait_for(|c| *c) => return Err(AxError::Closed),
+            };
+            if r.request_type != request::ATTRIBUTES {
+                skipped += 1;
+                continue;
+            }
+            let Some(entry) = pending.take(r.object) else {
+                skipped += 1;
+                continue;
+            };
+            if r.error == 0 {
+                slots[entry.meta] = Some(tree::element(Some(entry.object), &r.result, None, 1));
+            }
+        }
+        flight.done();
+        Ok(slots.into_iter().flatten().collect())
+    }
+
+    /// Reads the on-screen keyboard's `space` and return/submit keys without walking the whole screen (2–3 round
+    /// trips: `app`'s children list, then a pipelined batch on its trailing children, plus one fallback
+    /// container step when the keyboard lives inside a `Keyboard` / `REMOTE_HOST` child).
+    pub async fn keyboard_keys_within(&self, app: ObjectRef, budget: Duration) -> Result<KeyboardKeys> {
+        let deadline = tokio::time::Instant::now() + budget;
+        let root_attrs = [attr::CHILDREN as i64, attr::NAVIGATION_ORDER as i64];
+        let root_batch = self.fetch_batch_within(&[app], &root_attrs, deadline).await?;
+        let Some((_, kids)) = root_batch.into_iter().next() else {
+            return Ok(KeyboardKeys::default());
+        };
+        if kids.is_empty() {
+            return Ok(KeyboardKeys::default());
+        }
+        let start = kids.len().saturating_sub(KEYBOARD_TAIL);
+        let tail = self.fetch_batch_within(&kids[start..], &attr::KEYBOARD_KEY, deadline).await?;
+        let els: Vec<Element> = tail.iter().map(|(e, _)| e.clone()).collect();
+        let found = extract_keyboard_keys(&els);
+        if found.space.is_some() {
+            return Ok(found);
+        }
+        // Keyboard hosted inside a `Keyboard` (`xc_type == 19`) or `REMOTE_HOST` container at the tail of `app`
+        for (e, sub_kids) in tail.into_iter().rev() {
+            if sub_kids.is_empty() {
+                continue;
+            }
+            let maybe_kb = crate::node::kind(&e) == "Keyboard"
+                || e.traits & tree::trait_bit::REMOTE_HOST != 0
+                || sub_kids.len() >= 8;
+            if !maybe_kb {
+                continue;
+            }
+            let sub_start = sub_kids.len().saturating_sub(KEYBOARD_TAIL);
+            let sub = self.fetch_batch_within(&sub_kids[sub_start..], &attr::KEYBOARD_KEY, deadline).await?;
+            let sub_els: Vec<Element> = sub.into_iter().map(|(el, _)| el).collect();
+            let sub_found = extract_keyboard_keys(&sub_els);
+            if sub_found.space.is_some() {
+                return Ok(sub_found);
+            }
+        }
+        Ok(KeyboardKeys::default())
     }
 
     /// `root` and the elements under it, depth first in reading order, each with [`attr::WALK`]: at most `limit` of
@@ -1893,6 +2121,37 @@ mod tests {
             other => panic!("expected AxError::Protocol, got {other:?}"),
         }
         server.abort();
+    }
+
+    #[test]
+    fn extract_keyboard_keys_finds_space_and_submit_across_layouts() {
+        let key = |id: &str, label: &str, uils: &[&str]| Element {
+            xc_type: 20,
+            identifier: id.into(),
+            label: label.into(),
+            user_input_labels: uils.iter().map(|s| (*s).to_owned()).collect(),
+            ..Default::default()
+        };
+        // Safari URL bar has `.` between `space` and `Go`, followed by non-Key buttons
+        let els = vec![
+            key("emoji", "表情符号", &["表情符号"]),
+            key("space", "空格键", &["space"]),
+            key("", ".", &["."]),
+            key("Go", "前往", &["前往"]),
+            Element { xc_type: 9, identifier: "dictation".into(), label: "听写".into(), ..Default::default() },
+        ];
+        let kb = extract_keyboard_keys(&els);
+        assert_eq!(kb.space, Some(KeyboardKey { label: "空格键".into(), user_input_labels: vec!["space".into()] }));
+        assert_eq!(kb.submit, Some(KeyboardKey { label: "前往".into(), user_input_labels: vec!["前往".into()] }));
+
+        // Pinyin marked state: space label switches to 选定, Search switches to 确认
+        let marked = vec![key("space", "选定", &["空格键"]), key("Search", "确认", &["确认"])];
+        let kb = extract_keyboard_keys(&marked);
+        assert_eq!(kb.space.as_ref().map(|k| k.label.as_str()), Some("选定"));
+        assert_eq!(kb.submit.as_ref().map(|k| k.label.as_str()), Some("确认"));
+
+        // No space key
+        assert_eq!(extract_keyboard_keys(&[key("Search", "搜索", &[])]), KeyboardKeys::default());
     }
 
     #[tokio::test]

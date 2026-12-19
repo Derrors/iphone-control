@@ -18,7 +18,9 @@ pub mod session;
 pub mod tree;
 
 pub use archive::{Obj, ObjectRef};
-pub use session::{PushedAt, Response, Session, TimeoutDetail, TimeoutOp, TimeoutPhase, WalkCutoff};
+pub use session::{
+    KeyboardKey, KeyboardKeys, PushedAt, Response, Session, TimeoutDetail, TimeoutOp, TimeoutPhase, WalkCutoff,
+};
 pub use tree::{Element, Pushed};
 
 /// The service's name in the phone's RSD list

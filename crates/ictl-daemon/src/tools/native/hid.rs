@@ -9,6 +9,356 @@ const PASTE_WAIT: Duration = Duration::from_secs(5);
 /// How long a field emptied by [`Daemon::native_replace`] may take to read as empty
 const CLEAR_WAIT: Duration = Duration::from_millis(1500);
 
+/// `IPHONE_CONTROL_TYPE_KEYS`: how often a field is asked whether it is being edited, and typed keys whether they
+/// show; one request each, answered in about 10 ms
+const FIELD_POLL: Duration = Duration::from_millis(30);
+/// From the tap on a text field, how long it may take to be edited before keys go out: Safari about 0.4 s for a
+/// page's field, a native field at once (iPhone19,4, iOS 27.3). Keys sent before that are lost, or go to the field
+/// edited before
+const EDITING_WAIT: Duration = Duration::from_millis(1500);
+/// How long the field of the last tap or typing is taken as the one to type into without reading the screen; it is
+/// asked whether it still is being edited each time
+const TYPING_INTO_FRESH: Duration = Duration::from_secs(30);
+/// Without that field, at most this many of the last read's text fields are asked which one is being edited
+/// ([`Daemon::editing_field`]); with more of them the screen is read
+const ASK_FIELDS: usize = 8;
+/// How long typed keys may take to show in the field ([`Daemon::native_type_keys`])
+const KEYS_SHOWN: Duration = Duration::from_millis(1200);
+/// The pause after each typed key
+const KEY_GAP: Duration = Duration::from_millis(12);
+/// After one Backspace of a take-back ([`take_back`]), how long the field may take to show it
+const BACKSPACE_SHOWN: Duration = Duration::from_millis(500);
+/// How long marked/uncommitted composition must persist on a matching field read-back before giving up early
+const MARKED_CONFIRM: Duration = Duration::from_millis(150);
+/// Keys that read back as something else this often on one device: no more keys for it until reconnect/restart
+pub(super) const KEY_MISSES_MAX: u32 = 3;
+
+/// The text and active selection of a readable field (from [`Daemon::ax_typing_element`] or [`focused_text_field`])
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FieldState {
+    pub(super) text: String,
+    /// UTF-16 `(location, length)` from `attr::SELECTED_TEXT_RANGE`, when known
+    pub(super) selected_range: Option<(usize, usize)>,
+}
+
+impl FieldState {
+    fn from_element(f: &ictl_ax::Element) -> Self {
+        let text = shown_text(f).to_owned();
+        let selected_range = if text.is_empty() { f.selected_range.map(|(loc, _)| (loc, 0)) } else { f.selected_range };
+        Self { text, selected_range }
+    }
+
+    fn has_selection(&self) -> bool {
+        self.selected_range.is_some_and(|(_, len)| len > 0)
+    }
+}
+
+/// Whether `s` contains only ASCII / Latin-script characters (including Latin-1 / Latin Extended letters like German
+/// umlauts and ß). Spacebar `user_input_labels` on English (`"space"`) and German (`"Leerzeichen"`) keyboards are
+/// Latin, whereas CJK / Japanese / Korean composing keyboards (`"空格键"`, `"空白鍵"`, `"空白"`, `"スペース"`,
+/// `"스페이스"`) are not.
+fn is_latin_or_ascii(s: &str) -> bool {
+    s.chars().all(|c| c.is_ascii() || ('\u{00C0}'..='\u{024F}').contains(&c))
+}
+
+fn is_spacebar_word(label: &str) -> bool {
+    matches!(
+        label.trim().to_ascii_lowercase().as_str(),
+        "space"
+            | "leerzeichen"
+            | "leertaste"
+            | "espace"
+            | "espacio"
+            | "spazio"
+            | "空格"
+            | "空格键"
+            | "空白"
+            | "空白鍵"
+            | "スペース"
+            | "스페이스"
+            | "간격"
+    )
+}
+
+/// Spacebar labels iOS switches to while an IME holds uncommitted marked text (selecting the candidate instead of
+/// inserting a space).
+fn is_marked_space_label(label: &str) -> bool {
+    matches!(
+        label.trim().to_ascii_lowercase().as_str(),
+        "选定"
+            | "选择"
+            | "選取"
+            | "選擇"
+            | "select"
+            | "next candidate"
+            | "下一个候选"
+            | "下一個候選字"
+            | "変換"
+            | "次候補"
+            | "다음 후보"
+    )
+}
+
+/// Return/search key labels iOS switches to while an IME holds uncommitted marked text (confirming raw marked letters
+/// instead of submitting).
+fn is_marked_submit_label(label: &str) -> bool {
+    matches!(label.trim().to_ascii_lowercase().as_str(), "确认" | "確認" | "confirm" | "確定" | "확정")
+}
+
+/// Pre-typing check on the active on-screen keyboard: returns `Some(reason)` when the active keyboard is a
+/// non-Latin / composing IME (such as Simplified Pinyin whose `space` `user_input_labels` is `"空格键"`, even while
+/// Latin `us` keyboard on a Chinese-locale phone reports `["space"]`) or is already showing marked-text controls.
+pub(super) fn keyboard_composes(kb: &ictl_ax::KeyboardKeys) -> Option<&str> {
+    let space = kb.space.as_ref()?;
+    if is_marked_space_label(&space.label) {
+        return Some(space.label.as_str());
+    }
+    space.user_input_labels.iter().find(|l| !l.trim().is_empty() && !is_latin_or_ascii(l)).map(String::as_str)
+}
+
+/// Post-typing check: whether the keyboard indicates uncommitted marked composition (e.g. Pinyin underlined `"wifi"`
+/// whose AX field value already reads `"wifi"` without spaces, while the spacebar reads `"选定"` and Search reads
+/// `"确认"`).
+pub(super) fn keyboard_has_marked_text(after: &ictl_ax::KeyboardKeys, before: Option<&ictl_ax::KeyboardKeys>) -> bool {
+    if after.space.as_ref().is_some_and(|k| is_marked_space_label(&k.label)) {
+        return true;
+    }
+    if after.submit.as_ref().is_some_and(|k| is_marked_submit_label(&k.label)) {
+        return true;
+    }
+    // Language-independent fallback: if the spacebar had a normal spacebar label before typing and switched to a
+    // non-spacebar label after typing, the IME switched the spacebar into candidate-selection mode.
+    if let (Some(b), Some(a)) = (before.and_then(|k| k.space.as_ref()), after.space.as_ref())
+        && is_spacebar_word(&b.label)
+        && !a.label.trim().is_empty()
+        && a.label != b.label
+        && !is_spacebar_word(&a.label)
+    {
+        return true;
+    }
+    false
+}
+
+/// When `before` has a non-empty UTF-16 selection, computes the exact field value expected after typing `wanted` over
+/// that selection (for example, Spotlight or Safari's address bar keeping the previous text selected).
+pub(super) fn expected_for_selection(before: &FieldState, wanted: &str) -> Option<String> {
+    let (loc, len) = before.selected_range?;
+    if len == 0 {
+        return None;
+    }
+    let u16s: Vec<u16> = before.text.encode_utf16().collect();
+    let end = loc.checked_add(len)?;
+    if end > u16s.len() {
+        return None;
+    }
+    let prefix = String::from_utf16(&u16s[..loc]).ok()?;
+    let suffix = String::from_utf16(&u16s[end..]).ok()?;
+    Some(format!("{prefix}{wanted}{suffix}"))
+}
+
+/// Whether `now` shows that `wanted` was typed into `before` (handling both normal caret insertion and replacing an
+/// existing selection, including replacing selected text with identical text once the selection collapses).
+pub(super) fn keys_match(before: &FieldState, now: &FieldState, wanted: &str) -> bool {
+    if let Some(expected) = expected_for_selection(before, wanted) {
+        now.text == expected && now.selected_range.is_none_or(|(_, len)| len == 0)
+    } else {
+        paste_seen(Some(&now.text), &before.text, wanted) == Pasted::Typed
+    }
+}
+
+/// Result of [`verify_typed_keys`]: verified committed text, safely restored to fall back to paste, or unrestored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeyVerifyOutcome {
+    Verified,
+    FallbackPaste,
+    Unrestored,
+}
+
+/// What [`verify_typed_keys`] and [`verify_replaced_keys`] need from the phone
+pub(super) trait KeyVerifyOps: TakeBackOps {
+    fn field_state(&mut self) -> impl std::future::Future<Output = Option<FieldState>>;
+    fn keyboard_keys(&mut self) -> impl std::future::Future<Output = ictl_ax::KeyboardKeys>;
+    fn now(&self) -> Instant;
+}
+
+/// Verifies typed keys against `before` and checks that the keyboard is not holding uncommitted marked text; if not
+/// verified, takes the keys back safely (when no selection was overwritten) so the caller can fall back to paste.
+pub(super) async fn verify_typed_keys<Ops: KeyVerifyOps>(
+    before: &FieldState,
+    text: &str,
+    keys: usize,
+    kb_before: &ictl_ax::KeyboardKeys,
+    ops: &mut Ops,
+) -> KeyVerifyOutcome {
+    let deadline = ops.now() + KEYS_SHOWN;
+    let mut marked_since: Option<Instant> = None;
+    let mut saw_marked = false;
+    let last_now = loop {
+        let now = ops.field_state().await;
+        let matched = now.as_ref().is_some_and(|cur| keys_match(before, cur, text));
+        if matched {
+            let kb_after = ops.keyboard_keys().await;
+            if !keyboard_has_marked_text(&kb_after, Some(kb_before)) {
+                return KeyVerifyOutcome::Verified;
+            }
+            saw_marked = true;
+            let first = *marked_since.get_or_insert_with(|| ops.now());
+            if ops.now().saturating_duration_since(first) >= MARKED_CONFIRM {
+                break now;
+            }
+        } else {
+            marked_since = None;
+        }
+        if ops.now() >= deadline {
+            break now;
+        }
+        ops.sleep(FIELD_POLL).await;
+    };
+    // the lengths only: the text may be a password or a code (`secret: true`), the log keeps none of it
+    tracing::info!(
+        "typed {keys} keys, but {} ({:?} characters, {} before): falling back to paste",
+        if saw_marked { "the keyboard still shows uncommitted marked text" } else { "the field doesn't read as typed" },
+        last_now.as_ref().map(|s| s.text.chars().count()),
+        before.text.chars().count()
+    );
+    if before.has_selection() {
+        // If a selection was active and nothing changed at all, pasting is still safe; otherwise the original selected
+        // text was already overwritten and Backspace cannot restore it.
+        if last_now.as_ref().is_some_and(|cur| cur == before) {
+            return KeyVerifyOutcome::FallbackPaste;
+        }
+        return KeyVerifyOutcome::Unrestored;
+    }
+    if take_back(&before.text, keys, ops).await {
+        KeyVerifyOutcome::FallbackPaste
+    } else {
+        KeyVerifyOutcome::Unrestored
+    }
+}
+
+/// Verifies `native_replace_keys` read-back: the field holds exactly `text` with no active selection and no
+/// uncommitted marked text on the keyboard.
+pub(super) async fn verify_replaced_keys<Ops: KeyVerifyOps>(
+    text: &str,
+    kb_before: &ictl_ax::KeyboardKeys,
+    ops: &mut Ops,
+) -> bool {
+    let deadline = ops.now() + KEYS_SHOWN;
+    let mut marked_since: Option<Instant> = None;
+    let mut saw_marked = false;
+    loop {
+        if let Some(cur) = ops.field_state().await
+            && cur.text == text
+            && cur.selected_range.is_none_or(|(_, len)| len == 0)
+        {
+            let kb_after = ops.keyboard_keys().await;
+            if !keyboard_has_marked_text(&kb_after, Some(kb_before)) {
+                return true;
+            }
+            saw_marked = true;
+            let first = *marked_since.get_or_insert_with(|| ops.now());
+            if ops.now().saturating_duration_since(first) >= MARKED_CONFIRM {
+                break;
+            }
+        } else {
+            marked_since = None;
+        }
+        if ops.now() >= deadline {
+            break;
+        }
+        ops.sleep(FIELD_POLL).await;
+    }
+    tracing::info!(
+        "replaced the field's text with keys, but {}: pasting instead",
+        if saw_marked { "the keyboard still shows uncommitted marked text" } else { "it doesn't read as typed" }
+    );
+    false
+}
+
+/// Records a key-typing read-back miss on the current device and logs once when keys are disabled for it.
+pub(super) fn record_key_miss(g: &mut Inner) {
+    g.dev.key_misses = g.dev.key_misses.saturating_add(1);
+    if g.dev.key_misses == KEY_MISSES_MAX {
+        tracing::warn!(
+            "{}",
+            ictl_l10n::log_trf!(
+                "这台设备按键输入累计 {} 次读回不符，之后的输入改回全部粘贴，直到重连或重启守护进程",
+                "Typed keys didn't read back as expected {} times on this device; falling back to pasting for all text until reconnect or daemon restart",
+                KEY_MISSES_MAX
+            )
+        );
+    }
+}
+
+/// Ensures an error returned after keys were already sent to the field never reports `Delivery::NotSent`.
+pub(super) fn error_after_keys_sent(err: Error) -> Error {
+    match err {
+        Error::Action { delivery: Delivery::NotSent, message, .. } => {
+            Error::action(Delivery::Sent, FailureStage::Send, message)
+        }
+        other => other,
+    }
+}
+
+enum KeyTypeOutcome {
+    Done(crate::error::Result<String>),
+    /// Fall back to paste, optionally reusing an already-fetched preflight screen when no keys were sent
+    Paste(Option<(ictl_device::ax::AxScreen, Tree)>),
+}
+
+enum ReplaceKeys {
+    /// Active keyboard is composing/non-Latin; no keys were sent
+    Skip,
+    /// Replaced and verified as committed text
+    Replaced,
+    /// Keys were sent, but read-back missed or stayed marked; fall back to paste over whatever is in the field
+    FallbackPaste,
+    /// HID send error (never swallowed)
+    Err(Error),
+}
+
+/// What [`take_back`] needs of the phone: the field's text, asked of it alone, and one Backspace
+pub(super) trait TakeBackOps {
+    /// The field's text now; None when it can't be read
+    fn field_text(&mut self) -> impl std::future::Future<Output = Option<String>>;
+    fn backspace(&mut self) -> impl std::future::Future<Output = crate::error::Result<()>>;
+    fn sleep(&mut self, d: Duration) -> impl std::future::Future<Output = ()>;
+}
+
+/// Takes back typed keys that didn't read back as typed, one Backspace at a time, so that nothing the field held
+/// before (`old`) is deleted: a Backspace goes out only while the field shows `old` followed by more, and the next one
+/// only once the field shows the last one. An input method that composes (pinyin) may show the keys as marked letters
+/// with spaces, or commit several as fewer characters: the field is followed, not the count of keys. At most `keys`
+/// Backspaces (one per key sent). True when the field reads `old` again; false when it can't be read, shows something
+/// that doesn't start with `old` (auto-correction changed it), or doesn't show a Backspace: then nothing more is sent
+pub(super) async fn take_back<Ops: TakeBackOps>(old: &str, keys: usize, ops: &mut Ops) -> bool {
+    let mut now = ops.field_text().await;
+    for _ in 0..keys {
+        match now.as_deref() {
+            Some(v) if v == old => return true,
+            Some(v) if v.len() > old.len() && v.starts_with(old) => {}
+            _ => return false,
+        }
+        if ops.backspace().await.is_err() {
+            return false;
+        }
+        let was = now.take();
+        let mut waited = Duration::ZERO;
+        loop {
+            now = ops.field_text().await;
+            if now != was || waited >= BACKSPACE_SHOWN {
+                break;
+            }
+            ops.sleep(FIELD_POLL).await;
+            waited += FIELD_POLL;
+        }
+        if now == was {
+            return false;
+        }
+    }
+    now.as_deref() == Some(old)
+}
+
 /// After the paste prompt was answered, a field that already showed the text and doesn't change for this long took
 /// the paste as it was: the pasted text replaced the same text, selected (Spotlight keeps the last search selected).
 /// A paste shows in the field within about half a second of the answer
@@ -316,10 +666,11 @@ impl Daemon {
         self.hid_do_rotated(g, rotation, move |h| Box::pin(h.long_press(x, y, seconds))).await
     }
 
-    /// Typing, natively: all text is pasted, the paste prompt answered, and the field read back before the
-    /// pasteboard is put back and Return pressed. Not as keys: HID keys go through the hardware keyboard's input
-    /// source, which composed them as pinyin with the on-screen keyboard showing English («wifi» became marked
-    /// pinyin «w i f i»), and the "next keyboard" button names the keyboard it switches to, not the one shown
+    /// Typing, natively: the text is pasted, the paste prompt answered, and the field read back before the
+    /// pasteboard is put back and Return pressed. As keys only with `IPHONE_CONTROL_TYPE_KEYS`
+    /// ([`Self::native_type_keys`]): HID keys follow the keyboard currently active on the phone, so a composing
+    /// keyboard (such as Simplified Pinyin) is detected before typing or via marked-text controls during read-back,
+    /// and keys that don't read back as committed text are taken back and pasted
     pub(crate) async fn native_type(
         &self,
         g: &mut Inner,
@@ -327,7 +678,206 @@ impl Daemon {
         submit: bool,
         field_verified: &mut Option<bool>,
     ) -> crate::error::Result<String> {
-        run_native_type(text, submit, field_verified, DaemonNativeTypeOps { daemon: self, g }).await
+        // Always consume `typing_into` here: `dispatch.rs` preserves it across `TypeText`, so going straight to paste
+        // (e.g. non-ASCII text with `submit: true`) must not leave a stale field cached.
+        let left = g.cache.typing_into.take();
+        let initial_preflight = match Box::pin(self.native_type_keys(g, left, text, submit, field_verified)).await {
+            KeyTypeOutcome::Done(done) => return done,
+            KeyTypeOutcome::Paste(preflight) => preflight,
+        };
+        run_native_type(text, submit, field_verified, DaemonNativeTypeOps { daemon: self, g, initial_preflight }).await
+    }
+
+    /// `IPHONE_CONTROL_TYPE_KEYS`: the keys for `text` in that layout, when it is set, every character has a key, and
+    /// keys haven't missed [`KEY_MISSES_MAX`] times on this device
+    fn typing_keys(&self, g: &Inner, text: &str) -> Option<Vec<(u64, Option<u64>)>> {
+        let layout = self.cfg.type_keys?.keys();
+        if text.is_empty() || g.dev.key_misses >= KEY_MISSES_MAX {
+            return None;
+        }
+        text.chars().map(layout).collect()
+    }
+
+    /// The field keys go into, its frontmost app element, and its current text + selection without reading the screen:
+    /// `left` (the field the last tap by text was on, or the last typing went into) once it is being edited, waited
+    /// for until [`EDITING_WAIT`] after that tap (stopping immediately if an unreadable field such as a password field
+    /// is being edited); or else the one of the last fresh read's readable text fields that is being edited. Only
+    /// while the app that read was of is in front: another app's field may still say it is edited. None: the screen
+    /// has to be read
+    async fn editing_field(
+        &self,
+        g: &mut Inner,
+        left: Option<(Instant, ictl_ax::ObjectRef)>,
+    ) -> Option<(ictl_ax::ObjectRef, ictl_ax::ObjectRef, FieldState)> {
+        let app = g.session.tunnel.as_mut()?.ax_frontmost_app(Duration::from_millis(500)).await.ok()?;
+        let front = app.pid;
+        if let Some((at, object)) = left.filter(|(at, o)| at.elapsed() < TYPING_INTO_FRESH && o.pid == front) {
+            loop {
+                if let Some(f) = self.ax_typing_element(g, object).await
+                    && ictl_ax::node::editing(&f)
+                {
+                    if f.enabled && ictl_ax::node::is_readable_text_input(ictl_ax::node::kind(&f)) {
+                        return Some((app, object, FieldState::from_element(&f)));
+                    }
+                    // Editing an unreadable (e.g. SecureTextField) or disabled element: don't spin for EDITING_WAIT
+                    break;
+                }
+                if at.elapsed() >= EDITING_WAIT {
+                    break;
+                }
+                tokio::time::sleep(FIELD_POLL).await;
+            }
+        }
+        let fields: Vec<_> = {
+            let read = g
+                .cache
+                .read
+                .as_ref()
+                .filter(|r| r.pid == front && r.at.elapsed() <= input::KNOWN_READ_MAX && !r.refs.is_empty())?;
+            read.refs.iter().filter(|r| ictl_ax::node::is_readable_text_input(r.kind)).map(|r| r.object).collect()
+        };
+        if fields.len() > ASK_FIELDS {
+            return None;
+        }
+        for object in fields {
+            if let Some(f) = self.ax_typing_element(g, object).await
+                && ictl_ax::node::editing(&f)
+                && f.enabled
+                && ictl_ax::node::is_readable_text_input(ictl_ax::node::kind(&f))
+            {
+                return Some((app, object, FieldState::from_element(&f)));
+            }
+        }
+        None
+    }
+
+    /// Replacing the field's text with keys: checks that the active keyboard isn't composing, then selects all, types
+    /// over the selection, and reads back (rejecting uncommitted marked text). HID send errors are propagated instead
+    /// of swallowed.
+    async fn native_replace_keys(
+        &self,
+        g: &mut Inner,
+        app: ictl_ax::ObjectRef,
+        target: ictl_ax::ObjectRef,
+        text: &str,
+        keys: Vec<(u64, Option<u64>)>,
+    ) -> ReplaceKeys {
+        let kb_before = self.ax_keyboard_keys(g, app).await;
+        if let Some(why) = keyboard_composes(&kb_before) {
+            tracing::debug!("active keyboard is composing/non-Latin ({why:?}), pasting replacement instead");
+            return ReplaceKeys::Skip;
+        }
+        if let Err(e) = self.hid_do(g, |h| Box::pin(h.select_all())).await {
+            return ReplaceKeys::Err(e);
+        }
+        if let Err(e) = self.hid_do(g, move |h| Box::pin(h.type_usages(keys, KEY_GAP))).await {
+            let e = error_after_keys_sent(e);
+            let msg = ictl_l10n::trf!(
+                "{e}（按键替换已开始发送，输入框原文字可能已被改写）",
+                "{e} (key replacement was already being sent; the original text may have been overwritten)"
+            );
+            return ReplaceKeys::Err(e.with_message(msg));
+        }
+        let mut ops = KeysBack { daemon: self, g, app, object: target };
+        if verify_replaced_keys(text, &kb_before, &mut ops).await {
+            return ReplaceKeys::Replaced;
+        }
+        record_key_miss(g);
+        ReplaceKeys::FallbackPaste
+    }
+
+    /// `IPHONE_CONTROL_TYPE_KEYS`: text that layout's keys can give is typed as keys and the field read back, 0.2 to
+    /// 0.5 s where a paste takes 3 to 5 s (its prompt takes no tap for a second). Only into a readable field, and only
+    /// when the active keyboard is not composing/marked. Falls back cleanly to paste (reusing any preflight screen
+    /// snapshot when no keys were sent) when not eligible or after [`take_back`] restores the field. Return is pressed
+    /// only after the field read back as committed text.
+    async fn native_type_keys(
+        &self,
+        g: &mut Inner,
+        left: Option<(Instant, ictl_ax::ObjectRef)>,
+        text: &str,
+        submit: bool,
+        field_verified: &mut Option<bool>,
+    ) -> KeyTypeOutcome {
+        let Some(keys) = self.typing_keys(g, text) else {
+            return KeyTypeOutcome::Paste(None);
+        };
+        let n = keys.len();
+        // the field being edited is asked alone ([`Self::editing_field`]); when that doesn't tell, the screen is read
+        // once and reused on paste fallback so password/custom fields and missing-keyboard errors don't read twice
+        let (app, object, before_state, preflight_snap) = match self.editing_field(g, left).await {
+            Some((app, object, state)) => (app, object, state, None),
+            None => {
+                let (before, tree) =
+                    match (DaemonNativeTypeOps { daemon: self, g, initial_preflight: None }).preflight_screen().await {
+                        Ok(pair) => pair,
+                        Err(e) => return KeyTypeOutcome::Done(Err(e)),
+                    };
+                if !keyboard_up(&tree) {
+                    return KeyTypeOutcome::Paste(Some((before, tree)));
+                }
+                let Some(app) = before.app.first().and_then(|e| e.object) else {
+                    return KeyTypeOutcome::Paste(Some((before, tree)));
+                };
+                let Some((object, fallback_state)) =
+                    focused_text_field(&before).and_then(|f| Some((f.object?, FieldState::from_element(f))))
+                else {
+                    return KeyTypeOutcome::Paste(Some((before, tree)));
+                };
+                // One 10 ms query fetches `SELECTED_TEXT_RANGE` so typing over selected text (e.g. Spotlight) knows
+                // the exact expected value
+                let state = match self.ax_typing_element(g, object).await {
+                    Some(f)
+                        if f.focused && f.enabled && ictl_ax::node::is_readable_text_input(ictl_ax::node::kind(&f)) =>
+                    {
+                        FieldState::from_element(&f)
+                    }
+                    _ => fallback_state,
+                };
+                (app, object, state, Some((before, tree)))
+            }
+        };
+        let kb_before = self.ax_keyboard_keys(g, app).await;
+        if let Some(why) = keyboard_composes(&kb_before) {
+            tracing::debug!("active keyboard is composing/non-Latin ({why:?}), pasting instead");
+            return KeyTypeOutcome::Paste(preflight_snap);
+        }
+        if let Err(e) = self.hid_do(g, move |h| Box::pin(h.type_usages(keys, KEY_GAP))).await {
+            return KeyTypeOutcome::Done(Err(e));
+        }
+        let outcome = {
+            let mut ops = KeysBack { daemon: self, g, app, object };
+            verify_typed_keys(&before_state, text, n, &kb_before, &mut ops).await
+        };
+        match outcome {
+            KeyVerifyOutcome::Verified => {}
+            KeyVerifyOutcome::FallbackPaste => {
+                record_key_miss(g);
+                return KeyTypeOutcome::Paste(None);
+            }
+            KeyVerifyOutcome::Unrestored => {
+                record_key_miss(g);
+                return KeyTypeOutcome::Done(Err(Error::readback(ictl_l10n::trf!(
+                    "按键输入了 {n} 个字符，但输入框里不是这段文字，也没能撤回；没有按回车，请查看屏幕",
+                    "Typed {n} characters as keys, but the field doesn't show them and they couldn't be taken back; Return not pressed, inspect the screen"
+                ))));
+            }
+        }
+        *field_verified = Some(true);
+        // Return may send the form or move the focus on: the field is looked for again then
+        g.cache.typing_into = (!submit).then(|| (Instant::now(), object));
+        if submit && let Err(e) = self.hid_do(g, |h| Box::pin(async move { h.type_ascii("\n").await })).await {
+            return KeyTypeOutcome::Done(Err(Error::action(
+                Delivery::Sent,
+                FailureStage::Send,
+                ictl_l10n::trf!("文字已输入,按回车失败:{e}", "Text typed, pressing Return failed: {e}"),
+            )));
+        }
+        KeyTypeOutcome::Done(Ok(ictl_l10n::trf!(
+            "已输入 {n} 个字符(按键){}",
+            "Typed {n} characters (as keys){}",
+            if submit { ictl_l10n::tr!(",并按了回车", " and pressed Return") } else { "" }
+        )))
     }
 
     /// Replaces a single focused, readable field natively ([`Daemon::replace_text`]). Verifies the full value before
@@ -338,41 +888,94 @@ impl Daemon {
         text: &str,
         submit: bool,
     ) -> crate::error::Result<(String, Delivery)> {
-        let before = self.ax_snapshot(g, AX_WAIT, false).await.map_err(Error::preflight)?;
-        if !keyboard_up(&self.snapshot_tree(g, &before).await.map_err(Error::preflight)?) {
-            return Err(Error::preflight(ictl_l10n::tr!(
-                "屏幕上没有键盘，先点一下要替换的输入框",
-                "No keyboard on screen; tap the field you want to replace first"
-            )));
-        }
-        let (target, old) = focused_text_field(&before)
-            .and_then(|f| Some((f.object?, shown_text(f))))
-            .ok_or_else(|| {
-                ictl_l10n::tr!(
-                    "无法确认当前聚焦的是可读的普通输入框，没有替换文字",
-                    "Couldn't identify a readable focused text field; no text was replaced"
-                )
-            })
-            .map_err(Error::preflight)?;
-        if old != text {
-            let result = async {
-                self.hid_do(g, |h| Box::pin(h.select_all())).await?;
-                let seen = if text.is_empty() {
-                    // emptying: Delete takes the selection, nothing is pasted (no paste prompt)
-                    self.hid_do(g, |h| Box::pin(h.delete_backward())).await?;
-                    self.native_field_emptied(g, target).await.map_err(Error::readback)?
-                } else {
-                    self.native_paste(g, text, &before, PasteTarget::Replace(target)).await?.0
-                };
-                if seen != Pasted::Typed {
-                    return Err(Error::readback(ictl_l10n::tr!(
-                        "替换后无法核对输入框全文，未按回车；请查看手机界面",
-                        "Couldn't verify the full field value after the replacement; Return was not pressed"
+        // Always consume `typing_into` here so paste replacements don't leave a stale field cached
+        let left = g.cache.typing_into.take();
+        // `IPHONE_CONTROL_TYPE_KEYS`, for text keys can give: the field being edited is asked alone
+        // ([`Self::editing_field`]); when that doesn't tell, the screen is read
+        let keys = self.typing_keys(g, text);
+        let known = match keys {
+            Some(_) => self.editing_field(g, left).await,
+            None => None,
+        };
+        let (before, app, target, old) = match known {
+            Some((app, object, state)) => (None, Some(app), object, state.text),
+            None => {
+                let before = self.ax_snapshot(g, AX_WAIT, false).await.map_err(Error::preflight)?;
+                if !keyboard_up(&self.snapshot_tree(g, &before).await.map_err(Error::preflight)?) {
+                    return Err(Error::preflight(ictl_l10n::tr!(
+                        "屏幕上没有键盘，先点一下要替换的输入框",
+                        "No keyboard on screen; tap the field you want to replace first"
                     )));
                 }
-                Ok(())
+                let app = before.app.first().and_then(|e| e.object);
+                let (target, old) = focused_text_field(&before)
+                    .and_then(|f| Some((f.object?, shown_text(f).to_owned())))
+                    .ok_or_else(|| {
+                        ictl_l10n::tr!(
+                            "无法确认当前聚焦的是可读的普通输入框，没有替换文字",
+                            "Couldn't identify a readable focused text field; no text was replaced"
+                        )
+                    })
+                    .map_err(Error::preflight)?;
+                (Some(before), app, target, old)
             }
-            .await;
+        };
+        let mut keyed = false;
+        if old != text {
+            let key_res = match (keys, app) {
+                (Some(keys), Some(app)) => self.native_replace_keys(g, app, target, text, keys).await,
+                _ => ReplaceKeys::Skip,
+            };
+            let result = match key_res {
+                ReplaceKeys::Replaced => {
+                    keyed = true;
+                    Ok(())
+                }
+                ReplaceKeys::Err(e) => Err(e),
+                ReplaceKeys::Skip | ReplaceKeys::FallbackPaste => {
+                    let keys_sent = matches!(key_res, ReplaceKeys::FallbackPaste);
+                    async {
+                        let before = match before {
+                            Some(b) => b,
+                            None => self.ax_snapshot(g, AX_WAIT, false).await.map_err(|e| {
+                                if keys_sent {
+                                    Error::action(Delivery::Sent, FailureStage::Send, e)
+                                } else {
+                                    Error::preflight(e)
+                                }
+                            })?,
+                        };
+                        self.hid_do(g, |h| Box::pin(h.select_all())).await?;
+                        let seen = if text.is_empty() {
+                            // emptying: Delete takes the selection, nothing is pasted (no paste prompt)
+                            self.hid_do(g, |h| Box::pin(h.delete_backward())).await?;
+                            self.native_field_emptied(g, target).await.map_err(Error::readback)?
+                        } else {
+                            self.native_paste(g, text, &before, PasteTarget::Replace(target)).await?.0
+                        };
+                        if seen != Pasted::Typed {
+                            return Err(Error::readback(ictl_l10n::tr!(
+                                "替换后无法核对输入框全文，未按回车；请查看手机界面",
+                                "Couldn't verify the full field value after the replacement; Return was not pressed"
+                            )));
+                        }
+                        Ok(())
+                    }
+                    .await
+                    .map_err(|e| {
+                        if keys_sent {
+                            let e = error_after_keys_sent(e);
+                            let msg = ictl_l10n::trf!(
+                                "{e}（先前的按键替换已发出，输入框原文字可能已被改写）",
+                                "{e} (an earlier key replacement was already sent; the original text may have been overwritten)"
+                            );
+                            e.with_message(msg)
+                        } else {
+                            e
+                        }
+                    })
+                }
+            };
             if let Err(err) = result {
                 if let Err(cause) = self.collapse_field_selection(g, target).await {
                     let message = ictl_l10n::trf!(
@@ -389,8 +992,13 @@ impl Daemon {
                 .await
                 .map_err(|e| if old == text { e } else { Error::action(Delivery::Sent, FailureStage::Send, e) })?;
         }
+        // Return may send the form or move the focus on: the field is looked for again then
+        if self.cfg.type_keys.is_some() {
+            g.cache.typing_into = (!submit).then(|| (Instant::now(), target));
+        }
         let delivery = if old != text || submit { Delivery::Sent } else { Delivery::NotSent };
-        Ok((input::replaced(text, submit, ""), delivery))
+        let note = if keyed { ictl_l10n::tr!("(按键)", " (as keys)") } else { "" };
+        Ok((input::replaced(text, submit, note), delivery))
     }
 
     /// After select all and Delete: `target` reads as empty within [`CLEAR_WAIT`]
@@ -426,7 +1034,8 @@ impl Daemon {
         before: &ictl_device::ax::AxScreen,
         target: PasteTarget<'_>,
     ) -> crate::error::Result<(Pasted, bool)> {
-        run_native_paste(text, before, target, &mut DaemonNativeTypeOps { daemon: self, g }).await
+        run_native_paste(text, before, target, &mut DaemonNativeTypeOps { daemon: self, g, initial_preflight: None })
+            .await
     }
 
     /// The paste prompt's "Allow Paste" ([`paste_allow`]) without reading the app pasted into, which may be stuck
@@ -604,9 +1213,61 @@ pub(super) trait NativeTypeOps: NativePasteOps {
     fn press_return(&mut self) -> impl std::future::Future<Output = crate::error::Result<()>>;
 }
 
+/// The field typed keys went into ([`Daemon::native_type_keys`], [`Daemon::native_replace_keys`]): read back with
+/// selection & keyboard marked-text checks, and keys taken back ([`take_back`])
+struct KeysBack<'a> {
+    daemon: &'a Daemon,
+    g: &'a mut Inner,
+    app: ictl_ax::ObjectRef,
+    object: ictl_ax::ObjectRef,
+}
+
+impl TakeBackOps for KeysBack<'_> {
+    async fn field_text(&mut self) -> Option<String> {
+        KeyVerifyOps::field_state(self).await.map(|s| s.text)
+    }
+
+    async fn backspace(&mut self) -> crate::error::Result<()> {
+        let key = vec![(ictl_device::hid::KEY_BACKSPACE, None)];
+        self.daemon.hid_do(self.g, move |h| Box::pin(h.type_usages(key, Duration::ZERO))).await
+    }
+
+    async fn sleep(&mut self, d: Duration) {
+        tokio::time::sleep(d).await;
+    }
+}
+
+impl KeyVerifyOps for KeysBack<'_> {
+    async fn field_state(&mut self) -> Option<FieldState> {
+        // Once `object` has already been confirmed as the active target (via `editing_field` or `focused_text_field`),
+        // read-back accepts `focused && enabled && readable` even for fields that don't expose `IS_EDITING`.
+        if let Some(f) = self.daemon.ax_typing_element(self.g, self.object).await
+            && f.focused
+            && f.enabled
+            && ictl_ax::node::is_readable_text_input(ictl_ax::node::kind(&f))
+        {
+            return Some(FieldState::from_element(&f));
+        }
+        // the field asked alone doesn't say: the screen's focused field, if it is this one
+        let s = self.daemon.ax_snapshot(self.g, AX_WAIT, false).await.ok()?;
+        focused_text_field(&s).filter(|f| f.object == Some(self.object)).map(FieldState::from_element)
+    }
+
+    async fn keyboard_keys(&mut self) -> ictl_ax::KeyboardKeys {
+        self.daemon.ax_keyboard_keys(self.g, self.app).await
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
 struct DaemonNativeTypeOps<'a> {
     daemon: &'a Daemon,
     g: &'a mut Inner,
+    /// Optional already-fetched preflight screen from [`Daemon::native_type_keys`] when falling back to paste without
+    /// having sent any keys (avoids reading the screen twice for password fields, custom fields, or missing keyboard).
+    initial_preflight: Option<(ictl_device::ax::AxScreen, Tree)>,
 }
 
 impl NativePasteOps for DaemonNativeTypeOps<'_> {
@@ -673,6 +1334,9 @@ impl NativePasteOps for DaemonNativeTypeOps<'_> {
 
 impl NativeTypeOps for DaemonNativeTypeOps<'_> {
     async fn preflight_screen(&mut self) -> crate::error::Result<(ictl_device::ax::AxScreen, Tree)> {
+        if let Some(cached) = self.initial_preflight.take() {
+            return Ok(cached);
+        }
         let before = self.daemon.ax_snapshot(self.g, AX_WAIT, false).await.map_err(Error::preflight)?;
         let tree = self.daemon.snapshot_tree(self.g, &before).await.map_err(Error::preflight)?;
         Ok((before, tree))

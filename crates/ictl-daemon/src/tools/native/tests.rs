@@ -2015,3 +2015,269 @@ async fn resolve_bundle_for_exe_matches_hidden_pduiapp_and_throttles_unlisted_co
     );
     assert_eq!(cold_fetches, 2, "cold cache fetch must not immediately clear and re-fetch in the same call");
 }
+
+/// A field for [`take_back`]: what it reads after each Backspace (the last one stays), and for how many reads after
+/// a Backspace it still reads as before
+struct FakeField {
+    shown: Vec<Option<&'static str>>,
+    lag: usize,
+    backspaces: usize,
+    reads_since: usize,
+}
+
+impl FakeField {
+    fn new(shown: &[Option<&'static str>], lag: usize) -> Self {
+        Self { shown: shown.to_vec(), lag, backspaces: 0, reads_since: 0 }
+    }
+}
+
+impl TakeBackOps for FakeField {
+    async fn field_text(&mut self) -> Option<String> {
+        let at = if self.backspaces > 0 && self.reads_since < self.lag { self.backspaces - 1 } else { self.backspaces };
+        self.reads_since += 1;
+        let i = at.min(self.shown.len() - 1);
+        self.shown[i].map(str::to_owned)
+    }
+
+    async fn backspace(&mut self) -> crate::error::Result<()> {
+        self.backspaces += 1;
+        self.reads_since = 0;
+        Ok(())
+    }
+
+    async fn sleep(&mut self, _: Duration) {}
+}
+
+/// Keys that didn't read back as typed are taken back one Backspace at a time, following the field, never into what
+/// it held before: a field slow to show a Backspace gets no second one meanwhile, an input method that composes
+/// (marked letters with spaces, or several keys committed as fewer characters) is followed, and anything that doesn't
+/// start with the old text, can't be read or doesn't show a Backspace stops it
+#[tokio::test]
+async fn typed_keys_are_taken_back_without_touching_the_old_text() {
+    let run = |shown: &[Option<&'static str>], lag: usize, old: &'static str, keys: usize| {
+        let mut f = FakeField::new(shown, lag);
+        async move {
+            let restored = take_back(old, keys, &mut f).await;
+            (restored, f.backspaces)
+        }
+    };
+    let plain = [Some("abxyz"), Some("abxy"), Some("abx"), Some("ab")];
+    assert_eq!(run(&plain, 0, "ab", 3).await, (true, 3));
+    // the field shows each Backspace two reads late: still exactly three
+    assert_eq!(run(&plain, 2, "ab", 3).await, (true, 3));
+    // pinyin, marked: «w i f i» after the old text, one letter (and its space) a Backspace
+    let marked = [Some("abw i f i"), Some("abw i f"), Some("abw i"), Some("abw"), Some("ab")];
+    assert_eq!(run(&marked, 0, "ab", 4).await, (true, 4));
+    // seven keys committed as two characters: two Backspaces
+    assert_eq!(run(&[Some("a你好"), Some("a你"), Some("a")], 0, "a", 7).await, (true, 2));
+    // auto-correction changed the old text: nothing is deleted
+    assert_eq!(run(&[Some("the cat")], 0, "teh", 4).await, (false, 0));
+    // the field can't be read: nothing is deleted
+    assert_eq!(run(&[None], 0, "ab", 3).await, (false, 0));
+    // a Backspace that doesn't show: no second one
+    assert_eq!(run(&[Some("abc")], 0, "a", 3).await, (false, 1));
+    // never more Backspaces than keys sent
+    assert_eq!(run(&[Some("xyz"), Some("xy"), Some("x"), Some("")], 0, "", 2).await, (false, 2));
+    // a Backspace that took more than the typed text: stops there, the next would go into the old text
+    assert_eq!(run(&[Some("abc"), Some("a")], 0, "ab", 3).await, (false, 1));
+    // nothing arrived: nothing to take back
+    assert_eq!(run(&[Some("ab")], 0, "ab", 3).await, (true, 0));
+}
+
+fn kb_keys(space_label: &str, space_uils: &[&str], submit_label: Option<&str>) -> ictl_ax::KeyboardKeys {
+    ictl_ax::KeyboardKeys {
+        space: Some(ictl_ax::KeyboardKey {
+            label: space_label.into(),
+            user_input_labels: space_uils.iter().map(|s| (*s).to_owned()).collect(),
+        }),
+        submit: submit_label.map(|l| ictl_ax::KeyboardKey { label: l.into(), user_input_labels: Vec::new() }),
+    }
+}
+
+#[test]
+fn composing_keyboard_and_marked_text_are_detected() {
+    // English (US) on a Chinese-locale phone: UI label is Chinese, userInputLabels is English
+    let en_on_zh = kb_keys("空格键", &["space"], Some("search"));
+    assert_eq!(keyboard_composes(&en_on_zh), None);
+    assert!(!keyboard_has_marked_text(&en_on_zh, Some(&en_on_zh)));
+
+    // German keyboard: Latin userInputLabels allowed
+    let de = kb_keys("Leerzeichen", &["Leerzeichen"], Some("Suchen"));
+    assert_eq!(keyboard_composes(&de), None);
+    assert!(!keyboard_has_marked_text(&de, Some(&de)));
+
+    // Simplified Pinyin, Traditional Chinese, Japanese, Korean: caught before sending any keys
+    for (label, uil) in [
+        ("空格键", "空格键"),
+        ("空白鍵", "空白鍵"),
+        ("空白", "空白"),
+        ("スペース", "スペース"),
+        ("스페이스", "스페이스"),
+    ] {
+        let kb = kb_keys(label, &[uil], Some("搜索"));
+        assert!(keyboard_composes(&kb).is_some(), "expected composing for {uil:?}");
+    }
+
+    // Committed digits under Pinyin shift spacebar from 空格键 -> 空格, which is NOT marked text
+    let py_empty = kb_keys("空格键", &["空格键"], Some("搜索"));
+    let py_digits = kb_keys("空格", &["空格键"], Some("搜索"));
+    assert!(!keyboard_has_marked_text(&py_digits, Some(&py_empty)));
+
+    // Marked pinyin text switches spacebar to 选定 and Search to 确认
+    let py_marked = kb_keys("选定", &["空格键"], Some("确认"));
+    assert!(keyboard_composes(&py_marked).is_some());
+    assert!(keyboard_has_marked_text(&py_marked, Some(&py_empty)));
+    assert!(keyboard_has_marked_text(&py_marked, None));
+
+    // English UI with marked composition
+    let en_marked = kb_keys("next candidate", &["space"], Some("confirm"));
+    assert!(keyboard_has_marked_text(&en_marked, Some(&en_on_zh)));
+
+    // Unseen locale fallback: spacebar label switches away from spacebar word
+    let unseen_marked = kb_keys("kandidat", &["space"], Some("return"));
+    assert!(keyboard_has_marked_text(&unseen_marked, Some(&kb_keys("space", &["space"], Some("return")))));
+}
+
+struct FakeVerify {
+    states: Vec<Option<FieldState>>,
+    after_bs: Vec<Option<FieldState>>,
+    kb: ictl_ax::KeyboardKeys,
+    polls: usize,
+    backspaces: usize,
+    now: Instant,
+}
+
+impl FakeVerify {
+    fn new(states: Vec<Option<FieldState>>, after_bs: Vec<Option<FieldState>>, kb: ictl_ax::KeyboardKeys) -> Self {
+        Self { states, after_bs, kb, polls: 0, backspaces: 0, now: Instant::now() }
+    }
+}
+
+impl TakeBackOps for FakeVerify {
+    async fn field_text(&mut self) -> Option<String> {
+        KeyVerifyOps::field_state(self).await.map(|s| s.text)
+    }
+
+    async fn backspace(&mut self) -> crate::error::Result<()> {
+        self.backspaces += 1;
+        Ok(())
+    }
+
+    async fn sleep(&mut self, d: Duration) {
+        self.now += d;
+    }
+}
+
+impl KeyVerifyOps for FakeVerify {
+    async fn field_state(&mut self) -> Option<FieldState> {
+        if self.backspaces > 0 {
+            let idx = (self.backspaces - 1).min(self.after_bs.len().saturating_sub(1));
+            return self.after_bs.get(idx).cloned().flatten();
+        }
+        let idx = self.polls.min(self.states.len().saturating_sub(1));
+        self.polls += 1;
+        self.states.get(idx).cloned().flatten()
+    }
+
+    async fn keyboard_keys(&mut self) -> ictl_ax::KeyboardKeys {
+        self.kb.clone()
+    }
+
+    fn now(&self) -> Instant {
+        self.now
+    }
+}
+
+/// Regression for #398 review: when Simplified Pinyin reads back `"wifi"` without spaces while the letters are still
+/// underlined marked text (spacebar `"选定"` / Search `"确认"`), read-back must NOT accept it as typed; it takes the
+/// keys back and falls back to paste (and `verify_replaced_keys` rejects it too).
+#[tokio::test]
+async fn marked_text_matching_typed_letters_is_rejected_and_taken_back() {
+    let fs = |t: &str, sel: Option<(usize, usize)>| Some(FieldState { text: t.into(), selected_range: sel });
+    let empty = FieldState { text: String::new(), selected_range: Some((0, 0)) };
+    let kb_before = kb_keys("空格键", &["space"], Some("搜索"));
+    let kb_marked = kb_keys("选定", &["空格键"], Some("确认"));
+
+    let mut ops = FakeVerify::new(
+        vec![fs("wifi", Some((4, 0)))],
+        vec![fs("wif", None), fs("wi", None), fs("w", None), fs("", Some((0, 0)))],
+        kb_marked.clone(),
+    );
+    let outcome = verify_typed_keys(&empty, "wifi", 4, &kb_before, &mut ops).await;
+    assert_eq!(outcome, KeyVerifyOutcome::FallbackPaste);
+    assert_eq!(ops.backspaces, 4);
+
+    // Replace path also rejects marked text that happens to read back identically
+    let mut rops = FakeVerify::new(vec![fs("abc", Some((3, 0)))], vec![], kb_marked);
+    assert!(!verify_replaced_keys("abc", &kb_before, &mut rops).await);
+
+    // Committed text on English US keyboard passes immediately with zero backspaces
+    let kb_en = kb_keys("空格键", &["space"], Some("search"));
+    let mut ok_ops = FakeVerify::new(vec![fs("wifi", Some((4, 0)))], vec![], kb_en.clone());
+    assert_eq!(verify_typed_keys(&empty, "wifi", 4, &kb_en, &mut ok_ops).await, KeyVerifyOutcome::Verified);
+    assert_eq!(ok_ops.backspaces, 0);
+}
+
+#[tokio::test]
+async fn typing_over_selected_text_verifies_the_replacement() {
+    let fs = |t: &str, sel: Option<(usize, usize)>| FieldState { text: t.into(), selected_range: sel };
+    let kb_en = kb_keys("空格键", &["space"], Some("search"));
+
+    // Spotlight keeping "hello" selected, typing "wifi" -> field reads "wifi"
+    let before_hello = fs("hello", Some((0, 5)));
+    assert_eq!(expected_for_selection(&before_hello, "wifi").as_deref(), Some("wifi"));
+    assert!(keys_match(&before_hello, &fs("wifi", Some((4, 0))), "wifi"));
+
+    // Spotlight keeping "wifi" selected, typing "wifi" again -> waits until selection collapses from (0,4) to (4,0)
+    let before_wifi = fs("wifi", Some((0, 4)));
+    assert!(!keys_match(&before_wifi, &fs("wifi", Some((0, 4))), "wifi"));
+    assert!(keys_match(&before_wifi, &fs("wifi", Some((4, 0))), "wifi"));
+    let mut same_ops =
+        FakeVerify::new(vec![Some(fs("wifi", Some((0, 4)))), Some(fs("wifi", Some((4, 0))))], vec![], kb_en.clone());
+    assert_eq!(verify_typed_keys(&before_wifi, "wifi", 4, &kb_en, &mut same_ops).await, KeyVerifyOutcome::Verified);
+
+    // UTF-16 surrogate pair before selection: "😀hello" -> "😀" is 2 UTF-16 code units, "hello" is (2, 5)
+    let before_emoji = fs("😀hello", Some((2, 5)));
+    assert_eq!(expected_for_selection(&before_emoji, "wifi").as_deref(), Some("😀wifi"));
+
+    // Selection overwritten by wrong keys -> Unrestored without blind Backspaces
+    let mut wrong_ops = FakeVerify::new(vec![Some(fs("w i f i", Some((7, 0))))], vec![], kb_en.clone());
+    assert_eq!(verify_typed_keys(&before_hello, "wifi", 4, &kb_en, &mut wrong_ops).await, KeyVerifyOutcome::Unrestored);
+    assert_eq!(wrong_ops.backspaces, 0);
+
+    // Selection untouched (no keys landed) -> safe FallbackPaste
+    let mut untouched_ops = FakeVerify::new(vec![Some(before_hello.clone())], vec![], kb_en.clone());
+    assert_eq!(
+        verify_typed_keys(&before_hello, "wifi", 4, &kb_en, &mut untouched_ops).await,
+        KeyVerifyOutcome::FallbackPaste
+    );
+    assert_eq!(untouched_ops.backspaces, 0);
+}
+
+#[tokio::test]
+async fn key_misses_are_per_device_and_errors_after_keys_sent_never_claim_not_sent() {
+    let d1 = crate::core::tests::test_daemon("key-misses-a");
+    let d2 = crate::core::tests::test_daemon("key-misses-b");
+    {
+        let mut g1 = d1.inner.lock().await;
+        for _ in 0..KEY_MISSES_MAX {
+            record_key_miss(&mut g1);
+        }
+        assert_eq!(g1.dev.key_misses, KEY_MISSES_MAX);
+    }
+    {
+        let g2 = d2.inner.lock().await;
+        assert_eq!(g2.dev.key_misses, 0, "misses on one device must not affect another");
+    }
+
+    let upgraded = error_after_keys_sent(Error::preflight("ax snapshot failed"));
+    match upgraded {
+        Error::Action { delivery, .. } => assert_eq!(delivery, Delivery::Sent),
+        other => panic!("expected Action error, got {other:?}"),
+    }
+    let unknown = error_after_keys_sent(Error::action(Delivery::Unknown, FailureStage::Send, "hid dropped"));
+    match unknown {
+        Error::Action { delivery, .. } => assert_eq!(delivery, Delivery::Unknown),
+        other => panic!("expected Action error, got {other:?}"),
+    }
+}

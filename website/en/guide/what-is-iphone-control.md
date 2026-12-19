@@ -62,7 +62,7 @@ The CLI, `doctor` output and MCP tool results follow your system locale (`zh*` f
 
 - One daemon controls one iPhone or iPad at a time (see [Several devices](./multi-device)); to drive several devices concurrently, create a [named instance](./instances) for each device. Don't run two copies of iphone-control, or other usbmuxd-based tools, against the same device.
 - Games, maps and video have no element tree; agents work from screenshots and coordinates there.
-- Native control (iOS 27 and later): rows off the screen aren't listed, so a long list has to be scrolled to them first; text is always pasted, and the daemon taps *Allow Paste* itself and puts the pasteboard back afterwards.
+- Native control (iOS 27 and later): rows off the screen aren't listed, so a long list has to be scrolled to them first; text is pasted (or typed as keys with `IPHONE_CONTROL_TYPE_KEYS`), and the daemon taps *Allow Paste* itself and puts the pasteboard back afterwards.
 - On iOS 26 and earlier everything goes through WebDriverAgent, with no HID fallback, and actions fail while it restarts.
 - With WDA: free Apple ID profiles last 7 days. Re-signing is automatic, but an expired Apple ID session needs `login`.
 - With WDA, Apple ID logins use a public third-party anisette server by default; set `ICTL_ANISETTE_URL` to use your own, see [Configuration](./configuration).

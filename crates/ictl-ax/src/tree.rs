@@ -24,6 +24,8 @@ pub mod attr {
     pub const PLACEHOLDER: i128 = 42;
     /// Reverse-engineered `remoteAXService` protocol index: accessibility role (kept intentionally as protocol documentation)
     pub const ROLE: i128 = 45;
+    /// Selected text range (`NSValue` with `NS.special = 4`, UTF-16 code-unit `location` and `length`; `location = 2147483647` when unset)
+    pub const SELECTED_TEXT_RANGE: i128 = 47;
     pub const VALUE: i128 = 53;
     /// XCUIElementType
     pub const AUTOMATION_TYPE: i128 = 61;
@@ -31,6 +33,11 @@ pub mod attr {
     /// Reverse-engineered `remoteAXService` protocol index: remote host PID (kept intentionally as protocol documentation)
     pub const REMOTE_PID: i128 = 69;
     pub const TRAITS: i128 = 77;
+    /// Currently selected text in a text input (empty string when only a caret is present)
+    pub const SELECTED_TEXT: i128 = 86;
+    /// Voice Control / active-keyboard input labels (`NSArray<NSString>`); on the `space` key this follows the active
+    /// keyboard's own language (`"space"` for English even on a Chinese-locale phone, `"空格键"` for Simplified Pinyin)
+    pub const USER_INPUT_LABELS: i128 = 87;
 
     /// What a walk asks of each element
     pub const WALK: [i64; 12] = [
@@ -46,6 +53,33 @@ pub mod attr {
         VALUE as i64,
         AUTOMATION_TYPE as i64,
         TRAITS as i64,
+    ];
+
+    /// What a single-element typing-field query asks: [`WALK`] without children, plus selection range/text
+    pub const TYPING_FIELD: [i64; 12] = [
+        FRAME as i64,
+        IDENTIFIER as i64,
+        ENABLED as i64,
+        FOCUSED as i64,
+        VISIBLE as i64,
+        LABEL as i64,
+        PLACEHOLDER as i64,
+        VALUE as i64,
+        AUTOMATION_TYPE as i64,
+        TRAITS as i64,
+        SELECTED_TEXT_RANGE as i64,
+        SELECTED_TEXT as i64,
+    ];
+
+    /// What a keyboard tail scan asks of each element to inspect the `space` and return/submit keys
+    pub const KEYBOARD_KEY: [i64; 7] = [
+        CHILDREN as i64,
+        NAVIGATION_ORDER as i64,
+        IDENTIFIER as i64,
+        LABEL as i64,
+        AUTOMATION_TYPE as i64,
+        TRAITS as i64,
+        USER_INPUT_LABELS as i64,
     ];
 
     /// What an overlay walk asks of each element (SpringBoard overlays never need input-state flags)
@@ -74,6 +108,10 @@ pub mod trait_bit {
     /// Reverse-engineered `remoteAXService` protocol index: header trait bit (kept intentionally as protocol documentation)
     pub const HEADER: u64 = 1 << 16;
     pub const TEXT_FIELD: u64 = 1 << 18;
+    /// A text field being edited: typed keys go into it. Set as that begins (Safari: about 0.4 s after the tap on a
+    /// page's field, a native field at once; iPhone19,4, iOS 27.3). The focused attribute doesn't tell: while no field
+    /// of a web page is edited, all of them read as focused
+    pub const IS_EDITING: u64 = 1 << 21;
     /// SpringBoard's status bar items
     pub const STATUS_BAR: u64 = 1 << 23;
     /// A view showing another process's elements, which come right after it with frames relative to it
@@ -105,6 +143,12 @@ pub struct Element {
     pub focused: bool,
     pub visible: bool,
     pub remote: bool,
+    /// Selected text range in UTF-16 code units `(location, length)` when [`attr::SELECTED_TEXT_RANGE`] was requested
+    pub selected_range: Option<(usize, usize)>,
+    /// Selected text when [`attr::SELECTED_TEXT`] was requested
+    pub selected_text: String,
+    /// Voice Control / active-keyboard labels when [`attr::USER_INPUT_LABELS`] was requested
+    pub user_input_labels: Vec<String>,
 }
 
 impl Element {
@@ -138,6 +182,19 @@ fn text(o: Option<&Obj>) -> String {
         Some(Obj::Bool(b)) => u8::from(*b).to_string(),
         _ => String::new(),
     }
+}
+
+fn range(o: &Obj) -> Option<(usize, usize)> {
+    if o.class() != Some("NSValue") {
+        return None;
+    }
+    let loc = o.field("NS.rangeval.location").and_then(Obj::as_int)?;
+    let len = o.field("NS.rangeval.length").and_then(Obj::as_int)?;
+    // NSNotFound comes across as i32::MAX (2147483647) or i64::MAX
+    if loc < 0 || len < 0 || loc >= i32::MAX as i128 {
+        return None;
+    }
+    Some((usize::try_from(loc).ok()?, usize::try_from(len).ok()?))
 }
 
 /// An element from its attributes (a dictionary keyed by attribute number), and its children
@@ -209,6 +266,19 @@ pub fn element(
                 attr::IS_REMOTE => {
                     if let Some(b) = v.as_bool() {
                         e.remote = b;
+                    }
+                }
+                attr::SELECTED_TEXT_RANGE => e.selected_range = range(v),
+                attr::SELECTED_TEXT => e.selected_text = text(Some(v)),
+                attr::USER_INPUT_LABELS => {
+                    if let Some(arr) = v.as_array() {
+                        e.user_input_labels = arr
+                            .iter()
+                            .filter_map(|item| match item {
+                                Obj::Str(s) if !s.is_empty() => Some(s.clone()),
+                                _ => None,
+                            })
+                            .collect();
                     }
                 }
                 attr::NAVIGATION_ORDER => nav_order = v.as_array(),
@@ -417,5 +487,33 @@ mod tests {
         let (e, _) =
             element(None, &attrs(vec![(attr::IDENTIFIER, Obj::Str("StandardInputView;value:144".into()))]), None, 0);
         assert_eq!((e.identifier.as_str(), e.value.as_str()), ("StandardInputView", "144"));
+    }
+
+    #[test]
+    fn selection_range_text_and_user_input_labels_are_parsed() {
+        let ns_range = |loc: i128, len: i128| Obj::Object {
+            class: "NSValue".into(),
+            fields: vec![
+                ("NS.rangeval.location".into(), Obj::Int(loc)),
+                ("NS.rangeval.length".into(), Obj::Int(len)),
+                ("NS.special".into(), Obj::Int(4)),
+            ],
+        };
+        let (e, _) = element(
+            None,
+            &attrs(vec![
+                (attr::SELECTED_TEXT_RANGE, ns_range(0, 5)),
+                (attr::SELECTED_TEXT, Obj::Str("Wi-Fi".into())),
+                (attr::USER_INPUT_LABELS, Obj::Array(vec![Obj::Str("space".into()), Obj::Str(String::new())])),
+            ]),
+            None,
+            0,
+        );
+        assert_eq!(e.selected_range, Some((0, 5)));
+        assert_eq!(e.selected_text, "Wi-Fi");
+        assert_eq!(e.user_input_labels, vec!["space"]);
+        // NSNotFound is ignored
+        let (nf, _) = element(None, &attrs(vec![(attr::SELECTED_TEXT_RANGE, ns_range(2147483647, 0))]), None, 0);
+        assert_eq!(nf.selected_range, None);
     }
 }

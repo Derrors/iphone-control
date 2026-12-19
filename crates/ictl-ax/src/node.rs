@@ -365,6 +365,21 @@ fn has_words(text: &str, words: &str) -> bool {
         })
 }
 
+/// Whether `e` is a text field being edited: typed keys go into it ([`trait_bit::IS_EDITING`])
+pub fn editing(e: &Element) -> bool {
+    e.focused && e.traits & trait_bit::IS_EDITING != 0
+}
+
+/// Whether `kind` ([`kind`]) is a text input's
+pub fn is_text_input(kind: &str) -> bool {
+    matches!(kind, "TextField" | "TextView" | "SearchField" | "SecureTextField")
+}
+
+/// Whether `kind` ([`kind`]) is a readable text input (not a password field, whose value cannot be verified)
+pub fn is_readable_text_input(kind: &str) -> bool {
+    matches!(kind, "TextField" | "TextView" | "SearchField")
+}
+
 /// The elements of `app` (a read's frontmost application tree) in reading order: what a tap by text is matched
 /// against, to ask its target alone afterwards
 pub fn element_refs(app: &[Element]) -> Vec<ElementRef> {
@@ -591,6 +606,21 @@ mod tests {
 
     fn frame(n: &Node) -> (f64, f64, f64, f64) {
         (n.frame.x, n.frame.y, n.frame.w, n.frame.h)
+    }
+
+    #[test]
+    fn a_field_is_edited_only_with_the_trait() {
+        let mut f = el(10, 2, Some(0), "Name", 49, (10.0, 20.0, 100.0, 30.0));
+        // a web page's fields all read as focused while none is edited
+        f.focused = true;
+        assert!(!editing(&f));
+        f.traits |= trait_bit::IS_EDITING;
+        assert!(editing(&f));
+        f.focused = false;
+        assert!(!editing(&f));
+        assert!(is_text_input(kind(&f)) && is_readable_text_input(kind(&f)));
+        assert!(is_text_input("SecureTextField") && !is_readable_text_input("SecureTextField"));
+        assert!(!is_text_input("Button") && !is_readable_text_input("Button"));
     }
 
     #[test]

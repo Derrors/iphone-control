@@ -6,6 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+### Fixes
+
+- The control page keeps tracking an AI task when a control request fails. It waits for the task's status before showing it as paused, taken over or stopped, and still sends a stop requested during startup.
+
 ## [0.5.2] - 2026-12-19
 
 Foldable iPhone support, sideways iPhone auto-unlock, opt-in faster taps and key typing on iOS 27+, AI task confirmation notifications and secret typing, plus iOS 26 classic DDI fallback.

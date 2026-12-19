@@ -55,6 +55,7 @@ document.addEventListener('click', ev => {
     case 'approve': answerConfirm(true); break;
     case 'reject': answerConfirm(false); break;
     case 'stop':
+      stopTarget = activeTask();
       $('#stop-desc').textContent = isExternal(activeTask()) ? tr('发起这个任务的程序会被停止。已经在设备上做完的操作不会撤销。') : tr('AI 会立刻停下。已经在设备上做完的操作不会撤销。');
       stopDialog.showModal(); requestAnimationFrame(() => $('#stop-cancel').focus()); break;
     case 'clear': if (activeTask() || !S.tasks.length) return; clearDialog.showModal(); requestAnimationFrame(() => $('#clear-cancel').focus()); break;
@@ -97,9 +98,12 @@ $('#pane-dev .seg').addEventListener('keydown', ev => {
   setDevTab(n); $(`#tab-${n}`).focus();
 });
 
+// 对话框打开期间任务可能结束，不能把这次确认用在下一项任务上。
+let stopTarget = null;
 function closeStop(confirmed) {
   stopDialog.close();
-  if (confirmed) stopTask();
+  if (confirmed && stopTarget === activeTask()) stopTask();
+  stopTarget = null;
   const back = $('[data-focus="rc-stop"]');
   (back || fallbackFocus()).focus();
 }

@@ -6,7 +6,7 @@ hero:
   text: 让 AI agent 操作真实的 iPhone
   tagline: 在 Linux 或 macOS 上经 USB / Wi-Fi 控制真实 iPhone 与 iPad。单 Rust 二进制，免 Xcode、不越狱，iOS 27+ 免 Apple ID。
   image:
-    src: /logo.svg
+    src: /iphone-control.png
     alt: iphone-control
   actions:
     - theme: brand

@@ -1,34 +1,201 @@
-/* 品牌色：覆盖 VitePress 默认主题的 CSS 变量
+/* 机械蟹 · 潮玩工业品牌主题：覆盖 VitePress 默认主题 CSS 变量
    https://github.com/vuejs/vitepress/blob/main/src/client/theme-default/styles/vars.css */
 :root {
-  --vp-c-brand-1: #0e7490;
-  --vp-c-brand-2: #0891b2;
-  --vp-c-brand-3: #0e7490;
-  --vp-c-brand-soft: rgba(8, 145, 178, 0.14);
+  --mc-orange: #F04A1E;
+  --mc-orange-deep: #C9340F;
+  --mc-ink: #17150F;
+  --mc-ink-2: #211D14;
+  --mc-cream: #F7EFE2;
+  --mc-paper: #FCF7EC;
+  --mc-yellow: #F6C445;
+
+  --vp-c-brand-1: #C9340F;
+  --vp-c-brand-2: #F04A1E;
+  --vp-c-brand-3: #F04A1E;
+  --vp-c-brand-soft: rgba(240, 74, 30, 0.12);
+
+  --vp-c-bg: #FCF8F0;
+  --vp-c-bg-alt: #F4ECDF;
+  --vp-c-bg-elv: #FFFDF8;
+  --vp-c-bg-soft: #F2E8D8;
+  --vp-c-border: #D4C8B4;
+  --vp-c-divider: #E3D8C5;
+  --vp-c-gutter: #E3D8C5;
+
+  --vp-c-text-1: #17150F;
+  --vp-c-text-2: #5C564A;
+  --vp-c-text-3: #7A7468;
+
+  --vp-code-block-bg: #F3EAD9;
+  --vp-code-tab-bg: #EAE0CE;
+
+  --vp-button-brand-border: #17150F;
+  --vp-button-brand-text: #FCF7EC;
+  --vp-button-brand-bg: #17150F;
+  --vp-button-brand-hover-border: #17150F;
+  --vp-button-brand-hover-text: #FCF7EC;
+  --vp-button-brand-hover-bg: #F04A1E;
+  --vp-button-brand-active-border: #17150F;
+  --vp-button-brand-active-text: #FCF7EC;
+  --vp-button-brand-active-bg: #C9340F;
+
+  --vp-button-alt-border: #17150F;
+  --vp-button-alt-text: #17150F;
+  --vp-button-alt-bg: #FCF7EC;
+  --vp-button-alt-hover-border: #17150F;
+  --vp-button-alt-hover-text: #17150F;
+  --vp-button-alt-hover-bg: #F6C445;
+  --vp-button-alt-active-border: #17150F;
+  --vp-button-alt-active-text: #17150F;
+  --vp-button-alt-active-bg: #EFB02A;
 
   --vp-home-hero-name-color: transparent;
-  --vp-home-hero-name-background: linear-gradient(120deg, #0e7490 30%, #22d3ee);
-  --vp-home-hero-image-background-image: linear-gradient(-45deg, #22d3ee 50%, #0e7490 50%);
-  --vp-home-hero-image-filter: blur(44px);
+  --vp-home-hero-name-background: linear-gradient(120deg, #17150F 12%, #F04A1E 86%);
+  --vp-home-hero-image-background-image: none;
 }
 
 .dark {
-  --vp-c-brand-1: #22d3ee;
-  --vp-c-brand-2: #06b6d4;
-  --vp-c-brand-3: #0891b2;
-  --vp-c-brand-soft: rgba(34, 211, 238, 0.16);
+  --vp-c-brand-1: #FF6B3D;
+  --vp-c-brand-2: #FF8259;
+  --vp-c-brand-3: #F04A1E;
+  --vp-c-brand-soft: rgba(240, 74, 30, 0.18);
+
+  --vp-c-bg: #17150F;
+  --vp-c-bg-alt: #1E1A12;
+  --vp-c-bg-elv: #252017;
+  --vp-c-bg-soft: #221D15;
+  --vp-c-border: #3E3629;
+  --vp-c-divider: #322B20;
+  --vp-c-gutter: #2B251B;
+
+  --vp-c-text-1: #F7EFE2;
+  --vp-c-text-2: #C6BDA9;
+  --vp-c-text-3: #968D7C;
+
+  --vp-code-block-bg: #1F1B13;
+  --vp-code-tab-bg: #262118;
+
+  --vp-button-brand-border: #F7EFE2;
+  --vp-button-brand-text: #FCF7EC;
+  --vp-button-brand-bg: #F04A1E;
+  --vp-button-brand-hover-border: #F6C445;
+  --vp-button-brand-hover-text: #17150F;
+  --vp-button-brand-hover-bg: #F6C445;
+  --vp-button-brand-active-border: #F6C445;
+  --vp-button-brand-active-text: #17150F;
+  --vp-button-brand-active-bg: #EFB02A;
+
+  --vp-button-alt-border: #4A4133;
+  --vp-button-alt-text: #F7EFE2;
+  --vp-button-alt-bg: #252017;
+  --vp-button-alt-hover-border: #F6C445;
+  --vp-button-alt-hover-text: #F6C445;
+  --vp-button-alt-hover-bg: #2E281C;
+  --vp-button-alt-active-border: #F6C445;
+  --vp-button-alt-active-text: #F6C445;
+  --vp-button-alt-active-bg: #362F21;
+
+  --vp-home-hero-name-background: linear-gradient(120deg, #FCF7EC 15%, #FF6B3D 88%);
 }
 
-@media (min-width: 640px) {
-  :root {
-    --vp-home-hero-image-filter: blur(56px);
-  }
+::selection {
+  background: var(--mc-yellow);
+  color: var(--mc-ink);
 }
 
-@media (min-width: 960px) {
-  :root {
-    --vp-home-hero-image-filter: blur(68px);
-  }
+/* 导航栏 Logo 圆角 */
+.VPNavBarTitle .logo {
+  border-radius: 6px;
+}
+
+/* 首页 Hero 写实机械蟹卡片：潮玩工业硬框与偏移投影 */
+.VPHero .image-src {
+  border-radius: 22%;
+  border: 3.5px solid var(--mc-ink);
+  box-shadow: 10px 10px 0 var(--mc-ink);
+}
+
+.dark .VPHero .image-src {
+  border-color: var(--mc-cream);
+  box-shadow: 10px 10px 0 var(--mc-orange);
+}
+
+/* 首页按钮：硬边潮玩按钮手感 */
+.VPHero .VPButton {
+  border-width: 2px;
+  border-radius: 12px;
+  font-weight: 700;
+  transition: transform 0.14s ease, box-shadow 0.14s ease, background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.VPHero .VPButton.brand {
+  box-shadow: 4px 4px 0 var(--mc-orange);
+}
+
+.VPHero .VPButton.brand:hover {
+  transform: translate(-1.5px, -1.5px);
+  box-shadow: 5.5px 5.5px 0 var(--mc-ink);
+}
+
+.VPHero .VPButton.alt {
+  box-shadow: 3.5px 3.5px 0 var(--mc-ink);
+}
+
+.VPHero .VPButton.alt:hover {
+  transform: translate(-1.5px, -1.5px);
+  box-shadow: 5px 5px 0 var(--mc-ink);
+}
+
+.dark .VPHero .VPButton.brand {
+  box-shadow: 4px 4px 0 var(--mc-yellow);
+}
+
+.dark .VPHero .VPButton.brand:hover {
+  box-shadow: 5.5px 5.5px 0 var(--mc-orange);
+}
+
+.dark .VPHero .VPButton.alt {
+  box-shadow: 3.5px 3.5px 0 #0B0A07;
+}
+
+.dark .VPHero .VPButton.alt:hover {
+  box-shadow: 5px 5px 0 var(--mc-orange);
+}
+
+/* 首页特性卡片：工业规格卡质感 */
+.VPFeatures .VPFeature {
+  border: 2px solid var(--mc-ink);
+  border-radius: 16px;
+  background-color: var(--mc-paper);
+  box-shadow: 4px 4px 0 var(--mc-ink);
+  transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
+}
+
+.VPFeatures .VPFeature:hover {
+  transform: translate(-2px, -2px);
+  box-shadow: 6px 6px 0 var(--mc-orange);
+}
+
+.VPFeatures .VPFeature .icon {
+  background-color: var(--mc-yellow);
+  border: 2px solid var(--mc-ink);
+  border-radius: 10px;
+}
+
+.dark .VPFeatures .VPFeature {
+  border-color: #3E3629;
+  background-color: var(--mc-ink-2);
+  box-shadow: 4px 4px 0 #0B0A07;
+}
+
+.dark .VPFeatures .VPFeature:hover {
+  border-color: var(--mc-orange);
+  box-shadow: 6px 6px 0 var(--mc-orange);
+}
+
+.dark .VPFeatures .VPFeature .icon {
+  background-color: #2E271C;
+  border-color: #4F4536;
 }
 
 /* 浅色/深色两版的图：跟随文档站的外观切换 */

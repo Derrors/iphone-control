@@ -25,7 +25,7 @@ export default defineConfig({
   description: zhDescription,
   head: [
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/iphone-control/logo.svg' }],
-    ['meta', { name: 'theme-color', content: '#0e7490' }],
+    ['meta', { name: 'theme-color', content: '#F04A1E' }],
     ['meta', { name: 'google-site-verification', content: 'osmFcLITb1PweI3KahdAMaFgUk7PKR2EXa55JZtN9Co' }],
   ],
   lastUpdated: true,

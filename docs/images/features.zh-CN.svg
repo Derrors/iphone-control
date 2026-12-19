@@ -1,92 +1,131 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 593" width="1200" height="593" role="img" aria-label="设备控制 · 核心 — iOS 27 原生控制: 不装 WDA、不用 Apple ID 和签名，几秒就绪；iOS 17–26 用 WDA; USB 与 Wi-Fi 控制: 配对后拔线无线续连，iOS 17–27+ 均支持，Linux 自行发现并保活，免配网络 usbmuxd; 18 个工具与批处理: 元素树、点击、输入、列表采集与 20 步批处理，操作后顺带返回稳定界面，少走往返; 多设备与多实例并行: 随时在多台 USB / Wi-Fi 真机间切换，或用命名实例让多个 agent 并行控制; 人工把关与运行中纠偏: 随时暂停、接管或运行中发话纠偏，付款、删除、发消息前强制人工确认; 无人值守与自检告警: 拔插、换线、重启后自动恢复服务，分层自检 doctor 与 Telegram / Bark 告警. 接入 — 本机接入: Claude Code（含插件）、Codex 经 stdio 接入；task run 支持任意 agent 平台; 远程接入: 控制台同端口提供 HTTP MCP（/mcp），支持 HTTPS、命名令牌与只读权限. 控制台 · 可选 — 60 fps 实时控制台: iOS 27+ 原生约 60 fps 画面直接操控，浏览器下达 AI 任务、发话纠偏、接管.">
   <defs>
     <linearGradient id="cd-bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#0f1b2d"/>
-      <stop offset="1" stop-color="#0b1220"/>
+      <stop offset="0" stop-color="#241F16"/>
+      <stop offset="1" stop-color="#17150F"/>
     </linearGradient>
-    <linearGradient id="cd-icon" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#22d3ee"/>
-      <stop offset="1" stop-color="#0e7490"/>
-    </linearGradient>
+    <radialGradient id="cd-rivet" cx="35%" cy="30%" r="70%">
+      <stop offset="0" stop-color="#F7EFE2"/>
+      <stop offset="0.55" stop-color="#9A9284"/>
+      <stop offset="1" stop-color="#534D42"/>
+    </radialGradient>
   </defs>
-  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Source Han Sans SC', 'WenQuanYi Zen Hei', Helvetica, Arial, sans-serif">
-  <rect x="0" y="0" width="150" height="30" rx="15" fill="url(#cd-icon)"/>
-  <text x="16" y="20" font-size="15" font-weight="700" fill="#ffffff">设备控制 · 核心</text>
+  <g font-family="'Noto Sans SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Source Han Sans SC', 'WenQuanYi Zen Hei', Helvetica, Arial, sans-serif">
+  <!-- Section 1 pill -->
+  <rect x="5" y="5" width="156" height="30" rx="10" fill="#17150F"/>
+  <rect x="2" y="2" width="156" height="30" rx="10" fill="#F04A1E" stroke="#17150F" stroke-width="2"/>
+  <circle cx="18" cy="17" r="4" fill="#F6C445"/>
+  <text x="30" y="22" font-size="14.5" font-weight="800" fill="#FCF7EC">设备控制 · 核心</text>
+
+  <!-- Section 2 & 3 pills -->
+  <rect x="5" y="401" width="80" height="30" rx="10" fill="#F04A1E"/>
+  <rect x="2" y="398" width="80" height="30" rx="10" fill="#17150F" stroke="#17150F" stroke-width="2"/>
+  <circle cx="18" cy="413" r="4" fill="#F04A1E"/>
+  <text x="30" y="418" font-size="14.5" font-weight="800" fill="#FCF7EC">接入</text>
+
+  <rect x="829" y="401" width="148" height="30" rx="10" fill="#17150F"/>
+  <rect x="826" y="398" width="148" height="30" rx="10" fill="#F6C445" stroke="#17150F" stroke-width="2"/>
+  <circle cx="842" cy="413" r="4" fill="#17150F"/>
+  <text x="854" y="418" font-size="14.5" font-weight="800" fill="#17150F">控制台 · 可选</text>
+
   <g transform="translate(0 44)">
-    <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#22d3ee"/>
-    <rect x="24" y="22" width="48" height="48" rx="12" fill="url(#cd-icon)"/>
-    <g transform="translate(24 22)"><path d="M24 11 L37 18 L24 25 L11 18 Z" fill="#fff"/><polyline points="11,24 24,31 37,24" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><polyline points="11,30 24,37 37,30" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.6"/></g>
-    <text x="88" y="54" font-size="21" font-weight="700" fill="#f0f9ff">iOS 27 原生控制</text>
-    <text x="24" y="104" font-size="15" fill="#94a3b8">不装 WDA、不用 Apple ID 和签名</text>
-    <text x="24" y="128" font-size="15" fill="#94a3b8">几秒就绪；iOS 17–26 用 WDA</text>
+    <rect x="4" y="4" width="372" height="146" rx="18" fill="#0E0C08" fill-opacity="0.45"/>
+    <rect x="1.5" y="1.5" width="372" height="146" rx="18" fill="url(#cd-bg)" stroke="#F04A1E" stroke-width="2.2"/>
+    <circle cx="344" cy="18" r="3.5" fill="url(#cd-rivet)" stroke="#17150F" stroke-width="1.3"/>
+    <circle cx="356" cy="18" r="3.5" fill="url(#cd-rivet)" stroke="#17150F" stroke-width="1.3"/>
+    <rect x="24" y="22" width="48" height="48" rx="12" fill="#F6C445" stroke="#17150F" stroke-width="2"/>
+    <g transform="translate(24 22)"><path d="M24 11 L37 18 L24 25 L11 18 Z" fill="#17150F"/><polyline points="11,24 24,31 37,24" fill="none" stroke="#17150F" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><polyline points="11,30 24,37 37,30" fill="none" stroke="#17150F" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.6"/></g>
+    <text x="88" y="54" font-size="20.5" font-weight="800" fill="#FCF7EC">iOS 27 原生控制</text>
+    <text x="24" y="104" font-size="15" fill="#C6BDA9">不装 WDA、不用 Apple ID 和签名</text>
+    <text x="24" y="128" font-size="15" fill="#C6BDA9">几秒就绪；iOS 17–26 用 WDA</text>
   </g>
   <g transform="translate(412 44)">
-    <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#155e75" stroke-opacity="0.7"/>
-    <rect x="24" y="22" width="48" height="48" rx="12" fill="url(#cd-icon)"/>
-    <g transform="translate(24 22)" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round"><path d="M11 20 A18 18 0 0 1 37 20" stroke-opacity="0.6"/><path d="M15.5 25 A12 12 0 0 1 32.5 25"/><path d="M20 30 A6 6 0 0 1 28 30"/><circle cx="24" cy="35" r="2.2" fill="#fff" stroke="none"/></g>
-    <text x="88" y="54" font-size="21" font-weight="700" fill="#f0f9ff">USB 与 Wi-Fi 控制</text>
-    <text x="24" y="104" font-size="15" fill="#94a3b8">配对后拔线无线续连，iOS 17–27+ 均支持</text>
-    <text x="24" y="128" font-size="15" fill="#94a3b8">Linux 自行发现并保活，免配网络 usbmuxd</text>
+    <rect x="4" y="4" width="372" height="146" rx="18" fill="#0E0C08" fill-opacity="0.45"/>
+    <rect x="1.5" y="1.5" width="372" height="146" rx="18" fill="url(#cd-bg)" stroke="#4A4133" stroke-width="1.6"/>
+    <circle cx="344" cy="18" r="3.5" fill="url(#cd-rivet)" stroke="#17150F" stroke-width="1.3"/>
+    <circle cx="356" cy="18" r="3.5" fill="url(#cd-rivet)" stroke="#17150F" stroke-width="1.3"/>
+    <rect x="24" y="22" width="48" height="48" rx="12" fill="#F04A1E" stroke="#17150F" stroke-width="2"/>
+    <g transform="translate(24 22)"><g fill="none" stroke="#FCF7EC" stroke-width="3" stroke-linecap="round"><path d="M11 20 A18 18 0 0 1 37 20" stroke-opacity="0.6"/><path d="M15.5 25 A12 12 0 0 1 32.5 25"/><path d="M20 30 A6 6 0 0 1 28 30"/><circle cx="24" cy="35" r="2.2" fill="#FCF7EC" stroke="none"/></g></g>
+    <text x="88" y="54" font-size="20.5" font-weight="800" fill="#FCF7EC">USB 与 Wi-Fi 控制</text>
+    <text x="24" y="104" font-size="15" fill="#C6BDA9">配对后拔线无线续连，iOS 17–27+ 均支持</text>
+    <text x="24" y="128" font-size="15" fill="#C6BDA9">Linux 自行发现并保活，免配网络 usbmuxd</text>
   </g>
   <g transform="translate(824 44)">
-    <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#155e75" stroke-opacity="0.7"/>
-    <rect x="24" y="22" width="48" height="48" rx="12" fill="url(#cd-icon)"/>
-    <g transform="translate(24 22)"><g fill="#fff"><rect x="13" y="13" width="10" height="10" rx="2.5"/><rect x="25" y="13" width="10" height="10" rx="2.5"/><rect x="13" y="25" width="10" height="10" rx="2.5"/><rect x="25" y="25" width="10" height="10" rx="2.5" fill-opacity="0.6"/></g></g>
-    <text x="88" y="54" font-size="21" font-weight="700" fill="#f0f9ff">18 个工具与批处理</text>
-    <text x="24" y="104" font-size="15" fill="#94a3b8">元素树、点击、输入、列表采集与 20 步批处理</text>
-    <text x="24" y="128" font-size="15" fill="#94a3b8">操作后顺带返回稳定界面，少走往返</text>
+    <rect x="4" y="4" width="372" height="146" rx="18" fill="#0E0C08" fill-opacity="0.45"/>
+    <rect x="1.5" y="1.5" width="372" height="146" rx="18" fill="url(#cd-bg)" stroke="#4A4133" stroke-width="1.6"/>
+    <circle cx="344" cy="18" r="3.5" fill="url(#cd-rivet)" stroke="#17150F" stroke-width="1.3"/>
+    <circle cx="356" cy="18" r="3.5" fill="url(#cd-rivet)" stroke="#17150F" stroke-width="1.3"/>
+    <rect x="24" y="22" width="48" height="48" rx="12" fill="#F04A1E" stroke="#17150F" stroke-width="2"/>
+    <g transform="translate(24 22)"><g fill="#FCF7EC"><rect x="13" y="13" width="10" height="10" rx="2.5"/><rect x="25" y="13" width="10" height="10" rx="2.5"/><rect x="13" y="25" width="10" height="10" rx="2.5"/><rect x="25" y="25" width="10" height="10" rx="2.5" fill-opacity="0.6"/></g></g>
+    <text x="88" y="54" font-size="20.5" font-weight="800" fill="#FCF7EC">18 个工具与批处理</text>
+    <text x="24" y="104" font-size="15" fill="#C6BDA9">元素树、点击、输入、列表采集与 20 步批处理</text>
+    <text x="24" y="128" font-size="15" fill="#C6BDA9">操作后顺带返回稳定界面，少走往返</text>
   </g>
   <g transform="translate(0 214)">
-    <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#155e75" stroke-opacity="0.7"/>
-    <rect x="24" y="22" width="48" height="48" rx="12" fill="url(#cd-icon)"/>
-    <g transform="translate(24 22)" fill="none" stroke="#fff" stroke-width="2.6" stroke-linejoin="round"><rect x="12" y="12" width="14" height="24" rx="3"/><rect x="23" y="16" width="14" height="22" rx="3" fill="#0e7490"/><line x1="28" y1="34" x2="32" y2="34" stroke-linecap="round"/></g>
-    <text x="88" y="54" font-size="21" font-weight="700" fill="#f0f9ff">多设备与多实例并行</text>
-    <text x="24" y="104" font-size="15" fill="#94a3b8">随时在多台 USB / Wi-Fi 真机间切换</text>
-    <text x="24" y="128" font-size="15" fill="#94a3b8">或用命名实例让多个 agent 并行控制</text>
+    <rect x="4" y="4" width="372" height="146" rx="18" fill="#0E0C08" fill-opacity="0.45"/>
+    <rect x="1.5" y="1.5" width="372" height="146" rx="18" fill="url(#cd-bg)" stroke="#4A4133" stroke-width="1.6"/>
+    <circle cx="344" cy="18" r="3.5" fill="url(#cd-rivet)" stroke="#17150F" stroke-width="1.3"/>
+    <circle cx="356" cy="18" r="3.5" fill="url(#cd-rivet)" stroke="#17150F" stroke-width="1.3"/>
+    <rect x="24" y="22" width="48" height="48" rx="12" fill="#F04A1E" stroke="#17150F" stroke-width="2"/>
+    <g transform="translate(24 22)"><g fill="none" stroke="#FCF7EC" stroke-width="2.6" stroke-linejoin="round"><rect x="12" y="12" width="14" height="24" rx="3"/><rect x="23" y="16" width="14" height="22" rx="3" fill="#F04A1E"/><line x1="28" y1="34" x2="32" y2="34" stroke-linecap="round"/></g></g>
+    <text x="88" y="54" font-size="20.5" font-weight="800" fill="#FCF7EC">多设备与多实例并行</text>
+    <text x="24" y="104" font-size="15" fill="#C6BDA9">随时在多台 USB / Wi-Fi 真机间切换</text>
+    <text x="24" y="128" font-size="15" fill="#C6BDA9">或用命名实例让多个 agent 并行控制</text>
   </g>
   <g transform="translate(412 214)">
-    <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#155e75" stroke-opacity="0.7"/>
-    <rect x="24" y="22" width="48" height="48" rx="12" fill="url(#cd-icon)"/>
-    <g transform="translate(24 22)"><path d="M24 10 L36 14.5 V23 C36 30.5 31 35.5 24 38 C17 35.5 12 30.5 12 23 V14.5 Z" fill="none" stroke="#fff" stroke-width="3" stroke-linejoin="round"/><polyline points="18.5,24 22.5,28 30,20" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></g>
-    <text x="88" y="54" font-size="21" font-weight="700" fill="#f0f9ff">人工把关与运行中纠偏</text>
-    <text x="24" y="104" font-size="15" fill="#94a3b8">随时暂停、接管或运行中发话纠偏</text>
-    <text x="24" y="128" font-size="15" fill="#94a3b8">付款、删除、发消息前强制人工确认</text>
+    <rect x="4" y="4" width="372" height="146" rx="18" fill="#0E0C08" fill-opacity="0.45"/>
+    <rect x="1.5" y="1.5" width="372" height="146" rx="18" fill="url(#cd-bg)" stroke="#4A4133" stroke-width="1.6"/>
+    <circle cx="344" cy="18" r="3.5" fill="url(#cd-rivet)" stroke="#17150F" stroke-width="1.3"/>
+    <circle cx="356" cy="18" r="3.5" fill="url(#cd-rivet)" stroke="#17150F" stroke-width="1.3"/>
+    <rect x="24" y="22" width="48" height="48" rx="12" fill="#F04A1E" stroke="#17150F" stroke-width="2"/>
+    <g transform="translate(24 22)"><path d="M24 10 L36 14.5 V23 C36 30.5 31 35.5 24 38 C17 35.5 12 30.5 12 23 V14.5 Z" fill="none" stroke="#FCF7EC" stroke-width="3" stroke-linejoin="round"/><polyline points="18.5,24 22.5,28 30,20" fill="none" stroke="#FCF7EC" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></g>
+    <text x="88" y="54" font-size="20.5" font-weight="800" fill="#FCF7EC">人工把关与运行中纠偏</text>
+    <text x="24" y="104" font-size="15" fill="#C6BDA9">随时暂停、接管或运行中发话纠偏</text>
+    <text x="24" y="128" font-size="15" fill="#C6BDA9">付款、删除、发消息前强制人工确认</text>
   </g>
   <g transform="translate(824 214)">
-    <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#155e75" stroke-opacity="0.7"/>
-    <rect x="24" y="22" width="48" height="48" rx="12" fill="url(#cd-icon)"/>
-    <g transform="translate(24 22)"><path d="M35 24 A11 11 0 1 1 31.8 16.2" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round"/><polyline points="33,9 33,17 25,17" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/></g>
-    <text x="88" y="54" font-size="21" font-weight="700" fill="#f0f9ff">无人值守与自检告警</text>
-    <text x="24" y="104" font-size="15" fill="#94a3b8">拔插、换线、重启后自动恢复服务</text>
-    <text x="24" y="128" font-size="15" fill="#94a3b8">分层自检 doctor 与 Telegram / Bark 告警</text>
+    <rect x="4" y="4" width="372" height="146" rx="18" fill="#0E0C08" fill-opacity="0.45"/>
+    <rect x="1.5" y="1.5" width="372" height="146" rx="18" fill="url(#cd-bg)" stroke="#4A4133" stroke-width="1.6"/>
+    <circle cx="344" cy="18" r="3.5" fill="url(#cd-rivet)" stroke="#17150F" stroke-width="1.3"/>
+    <circle cx="356" cy="18" r="3.5" fill="url(#cd-rivet)" stroke="#17150F" stroke-width="1.3"/>
+    <rect x="24" y="22" width="48" height="48" rx="12" fill="#F04A1E" stroke="#17150F" stroke-width="2"/>
+    <g transform="translate(24 22)"><path d="M35 24 A11 11 0 1 1 31.8 16.2" fill="none" stroke="#FCF7EC" stroke-width="3.5" stroke-linecap="round"/><polyline points="33,9 33,17 25,17" fill="none" stroke="#FCF7EC" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/></g>
+    <text x="88" y="54" font-size="20.5" font-weight="800" fill="#FCF7EC">无人值守与自检告警</text>
+    <text x="24" y="104" font-size="15" fill="#C6BDA9">拔插、换线、重启后自动恢复服务</text>
+    <text x="24" y="128" font-size="15" fill="#C6BDA9">分层自检 doctor 与 Telegram / Bark 告警</text>
   </g>
-  <rect x="0" y="398" width="70" height="30" rx="15" fill="#0e7490"/>
-  <text x="16" y="418" font-size="15" font-weight="700" fill="#ffffff">接入</text>
-  <rect x="824" y="398" width="150" height="30" rx="15" fill="#475569"/>
-  <text x="840" y="418" font-size="15" font-weight="700" fill="#ffffff">控制台 · 可选</text>
   <g transform="translate(0 442)">
-    <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#155e75" stroke-opacity="0.7"/>
-    <rect x="24" y="22" width="48" height="48" rx="12" fill="url(#cd-icon)"/>
-    <g transform="translate(24 22)"><polyline points="14,17 22,24 14,31" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><line x1="25" y1="32" x2="35" y2="32" stroke="#fff" stroke-width="3.5" stroke-linecap="round"/></g>
-    <text x="88" y="54" font-size="21" font-weight="700" fill="#f0f9ff">本机接入</text>
-    <text x="24" y="104" font-size="15" fill="#94a3b8">Claude Code（含插件）、Codex 经 stdio</text>
-    <text x="24" y="128" font-size="15" fill="#94a3b8">接入；task run 支持任意 agent 平台</text>
+    <rect x="4" y="4" width="372" height="146" rx="18" fill="#0E0C08" fill-opacity="0.45"/>
+    <rect x="1.5" y="1.5" width="372" height="146" rx="18" fill="url(#cd-bg)" stroke="#4A4133" stroke-width="1.6"/>
+    <circle cx="344" cy="18" r="3.5" fill="url(#cd-rivet)" stroke="#17150F" stroke-width="1.3"/>
+    <circle cx="356" cy="18" r="3.5" fill="url(#cd-rivet)" stroke="#17150F" stroke-width="1.3"/>
+    <rect x="24" y="22" width="48" height="48" rx="12" fill="#F04A1E" stroke="#17150F" stroke-width="2"/>
+    <g transform="translate(24 22)"><polyline points="14,17 22,24 14,31" fill="none" stroke="#FCF7EC" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><line x1="25" y1="32" x2="35" y2="32" stroke="#FCF7EC" stroke-width="3.5" stroke-linecap="round"/></g>
+    <text x="88" y="54" font-size="20.5" font-weight="800" fill="#FCF7EC">本机接入</text>
+    <text x="24" y="104" font-size="15" fill="#C6BDA9">Claude Code（含插件）、Codex 经 stdio</text>
+    <text x="24" y="128" font-size="15" fill="#C6BDA9">接入；task run 支持任意 agent 平台</text>
   </g>
   <g transform="translate(412 442)">
-    <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#155e75" stroke-opacity="0.7"/>
-    <rect x="24" y="22" width="48" height="48" rx="12" fill="url(#cd-icon)"/>
-    <g transform="translate(24 22)"><circle cx="24" cy="24" r="12" fill="none" stroke="#fff" stroke-width="3"/><ellipse cx="24" cy="24" rx="5" ry="12" fill="none" stroke="#fff" stroke-width="2.5"/><line x1="12" y1="24" x2="36" y2="24" stroke="#fff" stroke-width="2.5"/></g>
-    <text x="88" y="54" font-size="21" font-weight="700" fill="#f0f9ff">远程接入</text>
-    <text x="24" y="104" font-size="15" fill="#94a3b8">控制台同端口提供 HTTP MCP（/mcp）</text>
-    <text x="24" y="128" font-size="15" fill="#94a3b8">支持 HTTPS、命名令牌与只读权限</text>
+    <rect x="4" y="4" width="372" height="146" rx="18" fill="#0E0C08" fill-opacity="0.45"/>
+    <rect x="1.5" y="1.5" width="372" height="146" rx="18" fill="url(#cd-bg)" stroke="#4A4133" stroke-width="1.6"/>
+    <circle cx="344" cy="18" r="3.5" fill="url(#cd-rivet)" stroke="#17150F" stroke-width="1.3"/>
+    <circle cx="356" cy="18" r="3.5" fill="url(#cd-rivet)" stroke="#17150F" stroke-width="1.3"/>
+    <rect x="24" y="22" width="48" height="48" rx="12" fill="#F04A1E" stroke="#17150F" stroke-width="2"/>
+    <g transform="translate(24 22)"><circle cx="24" cy="24" r="12" fill="none" stroke="#FCF7EC" stroke-width="3"/><ellipse cx="24" cy="24" rx="5" ry="12" fill="none" stroke="#FCF7EC" stroke-width="2.5"/><line x1="12" y1="24" x2="36" y2="24" stroke="#FCF7EC" stroke-width="2.5"/></g>
+    <text x="88" y="54" font-size="20.5" font-weight="800" fill="#FCF7EC">远程接入</text>
+    <text x="24" y="104" font-size="15" fill="#C6BDA9">控制台同端口提供 HTTP MCP（/mcp）</text>
+    <text x="24" y="128" font-size="15" fill="#C6BDA9">支持 HTTPS、命名令牌与只读权限</text>
   </g>
   <g transform="translate(824 442)">
-    <rect x="0.5" y="0.5" width="375" height="150" rx="18" fill="url(#cd-bg)" stroke="#155e75" stroke-opacity="0.7" stroke-dasharray="7 5"/>
-    <rect x="24" y="22" width="48" height="48" rx="12" fill="url(#cd-icon)"/>
-    <g transform="translate(24 22)"><rect x="10" y="12" width="28" height="19" rx="3" fill="none" stroke="#fff" stroke-width="3"/><line x1="24" y1="31" x2="24" y2="36" stroke="#fff" stroke-width="3"/><line x1="18" y1="37" x2="30" y2="37" stroke="#fff" stroke-width="3" stroke-linecap="round"/></g>
-    <text x="88" y="54" font-size="21" font-weight="700" fill="#f0f9ff">60 fps 实时控制台</text>
-    <text x="24" y="104" font-size="15" fill="#94a3b8">iOS 27+ 原生约 60 fps 画面直接操控</text>
-    <text x="24" y="128" font-size="15" fill="#94a3b8">浏览器下达 AI 任务、发话纠偏、接管</text>
+    <rect x="4" y="4" width="372" height="146" rx="18" fill="#0E0C08" fill-opacity="0.45"/>
+    <rect x="1.5" y="1.5" width="372" height="146" rx="18" fill="url(#cd-bg)" stroke="#4A4133" stroke-width="1.6" stroke-dasharray="7 5"/>
+    <circle cx="344" cy="18" r="3.5" fill="url(#cd-rivet)" stroke="#17150F" stroke-width="1.3"/>
+    <circle cx="356" cy="18" r="3.5" fill="url(#cd-rivet)" stroke="#17150F" stroke-width="1.3"/>
+    <rect x="24" y="22" width="48" height="48" rx="12" fill="#2F281C" stroke="#17150F" stroke-width="2"/>
+    <g transform="translate(24 22)"><rect x="10" y="12" width="28" height="19" rx="3" fill="none" stroke="#F6C445" stroke-width="3"/><line x1="24" y1="31" x2="24" y2="36" stroke="#F6C445" stroke-width="3"/><line x1="18" y1="37" x2="30" y2="37" stroke="#F6C445" stroke-width="3" stroke-linecap="round"/></g>
+    <text x="88" y="54" font-size="20.5" font-weight="800" fill="#FCF7EC">60 fps 实时控制台</text>
+    <text x="24" y="104" font-size="15" fill="#C6BDA9">iOS 27+ 原生约 60 fps 画面直接操控</text>
+    <text x="24" y="128" font-size="15" fill="#C6BDA9">浏览器下达 AI 任务、发话纠偏、接管</text>
   </g>
   </g>
 </svg>

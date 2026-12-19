@@ -6,7 +6,7 @@ hero:
   text: Let AI agents use a real iPhone
   tagline: USB or Wi-Fi control for real iPhones and iPads on Linux & macOS. Single Rust binary — no Xcode, no jailbreak, no Apple ID on iOS 27+.
   image:
-    src: /logo.svg
+    src: /iphone-control.png
     alt: iphone-control
   actions:
     - theme: brand

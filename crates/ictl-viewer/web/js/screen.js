@@ -84,7 +84,9 @@ async function api(path, body, device = S.udid, signal) {
     let msg = '';
     try { msg = (await r.json()).message || ''; } catch { /* 不是 JSON */ }
     if (r.status === 404 && !msg) msg = `viewer ${tr('没有这个接口（')}${path.split('?')[0]}${tr('）')}`;
-    throw new Error(msg || `${tr('请求失败（')}HTTP ${r.status}${tr('）')}`);
+    const err = new Error(msg || `${tr('请求失败（')}HTTP ${r.status}${tr('）')}`);
+    err.status = r.status;
+    throw err;
   }
   return r.json();
 }

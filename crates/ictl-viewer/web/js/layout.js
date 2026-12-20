@@ -4,8 +4,9 @@ function renderAll() {
   if (S.devTab === 'elements') renderElements();
 }
 function fallbackFocus() {
-  const rc = $('#runbar button');
-  if (rc && !$('#runbar').hidden) return rc;
+  const bar = $('#runbar');
+  const rc = (bar && !bar.hidden && ($$('button', bar).find(b => !b.disabled) || $('#runbar button'))) || null;
+  if (rc) return rc;
   return promptEl.disabled ? $('#intro-title') : promptEl;
 }
 function keepFocus(fn) {

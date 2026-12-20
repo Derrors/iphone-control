@@ -258,7 +258,8 @@ async function loadInfo() {
   const seq = ++infoSequence, epoch = feedEpoch;
   try {
     // at most every 3 s as when it had a poll of its own (the list is about 10 KB with 50 tasks)
-    const tasks = !stateEventsOpen && wantsTasks() && Date.now() - tasksAskedAt >= 3000;
+    const needReattach = !!S.tasks?.some(t => t.reattach);
+    const tasks = (!stateEventsOpen || needReattach) && wantsTasks() && Date.now() - tasksAskedAt >= 3000;
     if (tasks) tasksAskedAt = Date.now();
     const r = await fetch('/api/info?feed=' + encodeURIComponent(feedId) + (tasks ? '&tasks=1' : ''), { headers: { 'X-Ictl-Lang': LANG }, signal: AbortSignal.timeout(4800) });
     if (loggedOut(r) || !r.ok) throw new Error('offline');
@@ -282,7 +283,11 @@ function startStateEvents() {
   const es = new EventSource('/api/events' + langQuery);
   stateEvents = es;
   const parse = e => { try { return JSON.parse(e.data); } catch { return null; } };
-  es.addEventListener('open', () => { if (stateEvents === es) stateEventsOpen = true; });
+  es.addEventListener('open', () => {
+    if (stateEvents !== es) return;
+    stateEventsOpen = true;
+    if (S.tasks?.some(t => t.reattach) && wantsTasks()) adoptTask();
+  });
   es.addEventListener('error', () => {
     if (stateEvents !== es) return;
     stateEventsOpen = false;
@@ -326,7 +331,14 @@ async function checkMjpegFeed() {
 async function pollInfo() {
   if (!document.hidden) {
     if (!stateEventsOpen) await loadInfo();
-    else if (S.mode === 'live' && S.stream === 'ok' && !(typeof V !== 'undefined' && V.on) && typeof feedId === 'string' && feedId) await checkMjpegFeed();
+    else {
+      if (S.mode === 'live' && S.stream === 'ok' && !(typeof V !== 'undefined' && V.on) && typeof feedId === 'string' && feedId) await checkMjpegFeed();
+      // /api/events 对未变化的任务列表去重；任务事件流转入 reattach 后，SSE 在线时也要按节流主动重接
+      if (S.tasks?.some(t => t.reattach) && wantsTasks() && Date.now() - tasksAskedAt >= 3000) {
+        tasksAskedAt = Date.now();
+        await adoptTask();
+      }
+    }
   }
   setTimeout(pollInfo, 2000);
 }

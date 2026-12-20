@@ -135,7 +135,9 @@ function upsertNote(task, d) {
 function stepCount(t) { return t.steps.filter(s => s.note == null).length; }
 async function runLive(task) {
   try {
-    const v = await api('/api/agent/tasks', { prompt: task.prompt, agent: task.agent, apps: task.apps || [] });
+    const signal = typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(30000) : undefined;
+    const v = await api('/api/agent/tasks', { prompt: task.prompt, agent: task.agent, apps: task.apps || [] }, undefined, signal);
+    if (!v || !v.id) throw new Error(v?.message || tr('操作失败'));
     follow(task, v.id);
   } catch (e) {
     task.steps.push({ n: 1, tool: null, status: 'error', result: String(e.message || e) });
@@ -144,6 +146,9 @@ async function runLive(task) {
 }
 /* 任务在守护进程里：这个页面开的、页面刷新前开的、在别处开的（iphone-control task run）都一样跟着它的事件 */
 function follow(task, id) {
+    if (task.es && task.es.readyState !== EventSource.CLOSED) task.es.close();
+    task.reattach = false;
+    task.lostSummary = null;
     task.remoteId = id;
     const es = new EventSource(`/api/agent/tasks/${encodeURIComponent(id)}/events`);
     task.es = es;
@@ -167,30 +172,34 @@ function follow(task, id) {
       if (!ACTIVE.includes(task.status) || task.es !== es) return;
       show(tr('AI 任务的事件流断开了，正在重连…'), 'warn');
       // the browser gave up (an error answer, not a dropped connection): it won't reconnect by itself
-      if (es.readyState === EventSource.CLOSED) streamClosed(task, id);
+      if (es.readyState === EventSource.CLOSED) streamClosed(task, id, 0, es);
     };
 }
 /* 浏览器不再自动重连的事件流：问服务端这个任务还在不在，在就重新跟上（回放会带来它现在的状态），不在了就标成停止；
  * 问不到（服务正在重启）过一会儿再问，几次都不行就等下一次任务列表。断网不代表任务已经停止。 */
 const REFOLLOW_MS = 3000, REFOLLOW_TRIES = 5;
 const LOST_STREAM = () => tr('和这个任务的事件流断开了，页面不再跟踪它的进度。');
-async function streamClosed(task, id, tries = 0) {
+async function streamClosed(task, id, tries = 0, es = task.es) {
   await sleep(REFOLLOW_MS);
-  if (!ACTIVE.includes(task.status) || task.remoteId !== id) return;
+  if (!ACTIVE.includes(task.status) || task.remoteId !== id || (es && task.es !== es)) return;
   let list;
-  try { list = (await api('/api/agent/tasks')).tasks || []; }
+  const signal = typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined;
+  try { list = (await api('/api/agent/tasks', undefined, undefined, signal)).tasks || []; }
   catch {
-    if (tries + 1 < REFOLLOW_TRIES) return streamClosed(task, id, tries + 1);
+    if (!ACTIVE.includes(task.status) || task.remoteId !== id || (es && task.es !== es)) return;
+    if (tries + 1 < REFOLLOW_TRIES) return streamClosed(task, id, tries + 1, es);
     task.reattach = true;
+    task.lostSummary = LOST_STREAM();
     show(tr('暂时无法确认任务状态，连接恢复后会重新同步。'), 'warn');
     return;
   }
+  if (!ACTIVE.includes(task.status) || task.remoteId !== id || (es && task.es !== es)) return;
   if (list.some(x => x.id === id)) follow(task, id);
   else { lostTask(task, LOST_STREAM()); renderAll(); }
 }
 /* 页面已经跟不上的任务（守护进程不记得了，或者没连上服务） */
 function lostTask(t, summary = tr('页面刷新时这个任务还在执行，刷新后页面不再跟踪它的进度。')) {
-  t.reattach = false; t.status = 'stopped'; t.endedAt = t.endedAt || Date.now(); t.es?.close();
+  t.reattach = false; t.lostSummary = null; t.status = 'stopped'; t.endedAt = t.endedAt || Date.now(); t.es?.close();
   t.summary = summary;
   t.steps.forEach(st => {
     if (st.note != null) { if (st.status === 'pending') st.status = 'undelivered'; }
@@ -208,8 +217,9 @@ async function adoptTask(given) {
   const pending = S.tasks.filter(t => t.reattach);
   adopting = true;
   try {
-    const list = (Array.isArray(given) ? given : (await api('/api/agent/tasks')).tasks) || [];
-    pending.forEach(t => { if (list.some(x => x.id === t.remoteId)) { t.reattach = false; follow(t, t.remoteId); } else lostTask(t); });
+    const signal = typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined;
+    const list = (Array.isArray(given) ? given : (await api('/api/agent/tasks', undefined, undefined, signal)).tasks) || [];
+    pending.forEach(t => { if (list.some(x => x.id === t.remoteId)) { t.reattach = false; follow(t, t.remoteId); } else lostTask(t, t.lostSummary || undefined); });
     if (pending.length) renderAll();
     const t = list.find(x => ACTIVE.includes(x.state));
     if (!t || activeTask() || S.tasks.some(x => x.remoteId === t.id)) return;
@@ -232,14 +242,22 @@ async function liveControl(task, action, body = {}) {
     if (!task.remoteId) { show(tr('还在连接这个任务，稍等一下再发'), 'warn'); return; }
     const path = `/api/agent/tasks/${encodeURIComponent(task.remoteId)}/${action}`;
     // 守护进程的控制请求最多等 10 秒。网络卡住时也要让人能再操作。
-    const result = await api(path, body, S.udid, AbortSignal.timeout(15000));
-    if (!result.ok) throw new Error(result.message || tr('操作失败'));
+    const signal = typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined;
+    const result = await api(path, body, S.udid, signal);
+    if (!result.ok) {
+      const err = new Error(result.message || tr('操作失败'));
+      err.status = 409;
+      throw err;
+    }
     if (task !== activeTask() || task.pendingControl !== action) return;
     if (action === 'confirm') {
       show(!body.approve ? tr('已拒绝这一步') : task.status === 'takeover' ? tr('已批准，交还 AI 后继续执行') : tr('已批准，AI 继续执行'));
     }
   } catch (e) {
-    if (task === activeTask() && task.pendingControl === action) show(`${tr('未能确认操作结果：')}${e.message || e}`, 'err');
+    if (task === activeTask() && task.pendingControl === action) {
+      const prefix = e?.status >= 400 && e.status < 500 ? tr('操作没有生效：') : tr('未能确认操作结果：');
+      show(`${prefix}${e.message || e}`, 'err');
+    }
   } finally {
     if (task.pendingControl === action) {
       task.pendingControl = null;
@@ -475,8 +493,10 @@ function turnHtml(t) {
 }
 function renderTurns(follow) {
   const sc = $('#agent-scroll'), near = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 120;
-  keepFocus(() => { turnsEl.innerHTML = S.tasks.map(turnHtml).join(''); });
-  if (activeTask()?.pendingControl) $$('.confirm button', turnsEl).forEach(b => { b.disabled = true; });
+  keepFocus(() => {
+    turnsEl.innerHTML = S.tasks.map(turnHtml).join('');
+    if (activeTask()?.pendingControl) $$('.confirm button', turnsEl).forEach(b => { b.disabled = true; });
+  });
   saveTasks();
   $('#intro').hidden = S.tasks.length > 0;
   if (follow && near) sc.scrollTop = sc.scrollHeight;

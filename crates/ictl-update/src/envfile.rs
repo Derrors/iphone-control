@@ -123,6 +123,9 @@ pub fn load_into_process(inv: &instance::Invocation) -> anyhow::Result<Option<St
     };
     let r = instance::resolve(inv, &shared, &|k| std::env::var(k).ok(), &instance::registry_dir)
         .map_err(anyhow::Error::msg)?;
+    if inv.supervisor {
+        return Ok(r.name);
+    }
     for k in &r.unset {
         // SAFETY: single-threaded: main() calls this before building the async runtime
         unsafe { std::env::remove_var(k) };

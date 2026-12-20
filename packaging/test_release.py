@@ -158,6 +158,20 @@ class ReleaseTest(unittest.TestCase):
         self.assertNotIn('PUBLIC_KEYS = ""', embedded)
         compile(embedded, "embedded-installer.py", "exec")
 
+    def test_windows_installer_is_bound_to_the_signed_archive(self):
+        archive = self.dist / f"iphone-control-{TAG}-windows-x86_64.tar.gz"
+        archive.write_bytes(b"windows archive")
+        out = self.dist / "install.ps1"
+        with self.assertRaisesRegex(ValueError, "verification failed"):
+            self.run_cli("windows-installer", str(self.dist), str(out))  # nothing signed yet
+        self.run_cli("sign", str(self.dist), "windows-x86_64", extra_env={"ICTL_UPDATE_SIGNING_KEY": self.key_pem})
+        self.run_cli("windows-installer", str(self.dist), str(out))
+        text = out.read_text()
+        for line in (f"$publisher = '{REPO}'", f"$version = '{VERSION}'", f"$size = {len(b'windows archive')}",
+                     f"$sha256 = '{hashlib.sha256(b'windows archive').hexdigest()}'"):
+            self.assertIn(line, text)
+        self.assertTrue(text.isascii(), "Windows PowerShell reads a file without a byte order mark as ANSI")
+
     def test_manifest_data_computes_fields_and_enforces_size_limits(self):
         payload = b"archive bytes for manifest test"
         asset = self.dist / f"iphone-control-{TAG}-linux-x86_64.tar.gz"

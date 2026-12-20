@@ -10,7 +10,7 @@ Everything is configured with environment variables, and all of them are optiona
 
 Settings go in `~/.config/iphone-control/env`, one `KEY=value` per line, mode 0600 (it holds notification secrets: don't commit or share it). The first-run guide of `iphone-control` and `iphone-control setup --reconfigure` write it for you; you can also edit it by hand, following the template. The template is `packaging/env.example` in the repository, and a copy is installed:
 
-- One-command install: `~/.config/iphone-control/env.example`
+- One-command install: `~/.config/iphone-control/env.example` (on Windows `%USERPROFILE%\.config\iphone-control\env.example`)
 - Homebrew: `$(brew --prefix)/opt/iphone-control/share/iphone-control/env.example`
 - .deb: `/usr/share/doc/iphone-control/env.example`
 

@@ -69,7 +69,7 @@ Managed services check in the background by default. `update apply` installs wit
 
 Run `iphone-control update policy auto-patch` to opt in to installing compatible patches when idle. Nothing is installed while an AI task is under way (a paused one counts), and direct device clients started by hand (`viewer`, `wda-bridge`) must exit before the service can restart; a Viewer running as a background service is stopped and started again for it; an idle MCP server doesn't hold it up, a tool call under way is waited for. If the new daemon fails its health checks the updater restores the old executable and holds the failed version for an explicit retry. `update policy notify` checks without installing; `update policy manual` removes the scheduled job.
 
-If the new executable cannot start, invoke `<prefix>/bin/.iphone-control-update/recovery update recover` directly. For a custom socket, add `--socket <path>` before `update`.
+If the new executable cannot start, invoke `<prefix>/bin/.iphone-control-update/recovery update recover` directly ([on Windows](../deploy/windows#update-and-uninstall) the folder is another). For a custom socket, add `--socket <path>` before `update`.
 
 ## Background service
 
@@ -82,7 +82,7 @@ The daemon runs as a per-user service: launchd on macOS, a systemd user service 
 | `service start` / `stop` | Start or stop it |
 | `service restart` | Restart it, after editing `~/.config/iphone-control/env` |
 | `service status` | Which service is set up, whether the daemon is running, and whether the viewer service is set up and running |
-| `service viewer install` | Set up the viewer as a service of its own that starts at login, and start it. Its port and whether it is open to the local network come from `IPHONE_CONTROL_VIEWER_PORT`, `IPHONE_CONTROL_VIEWER_LAN` and `IPHONE_CONTROL_VIEWER_LAN_HOSTS` in the settings file. It keeps this shell's `PATH` so the viewer finds `claude` and `codex`; install again if that changes |
+| `service viewer install` | Set up the viewer as a service of its own that starts at login, and start it. Its port and whether it is open to the local network come from `IPHONE_CONTROL_VIEWER_PORT`, `IPHONE_CONTROL_VIEWER_LAN` and `IPHONE_CONTROL_VIEWER_LAN_HOSTS` in the settings file. It keeps this shell's `PATH` so the viewer finds `claude` and `codex`; install again if that changes. On Windows it uses your user's `PATH` instead |
 | `service viewer uninstall` / `start` / `stop` / `restart` | Remove, start or stop the viewer service; `restart` after changing those settings. An update stops it first and starts it again afterwards (an automatic update waits while an AI task runs) |
 
 These commands find the service set up by the one-command install, `iphone-control service install`, `brew services` or the .deb, and act on whichever is there.

@@ -71,7 +71,7 @@ iphone-control service viewer install   # starts at login; reads IPHONE_CONTROL_
 iphone-control service status           # whether it runs, and the HTTPS certificate's fingerprint
 ```
 
-Installing keeps this shell's `PATH` so the viewer finds `claude` and `codex`; install again if `PATH` changes. After changing `IPHONE_CONTROL_VIEWER_*` settings, `service viewer restart`. An update stops the viewer first and starts it again afterwards; an automatic update waits while an AI task runs.
+Installing keeps this shell's `PATH` so the viewer finds `claude` and `codex`; install again if `PATH` changes. (On Windows the viewer gets your user's `PATH`: add their folder there, then `service viewer restart`.) After changing `IPHONE_CONTROL_VIEWER_*` settings, `service viewer restart`. An update stops the viewer first and starts it again afterwards; an automatic update waits while an AI task runs.
 
 ## From another machine
 

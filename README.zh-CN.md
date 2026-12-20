@@ -80,13 +80,16 @@ https://github.com/user-attachments/assets/c30c1eff-f016-4837-b8bc-9b90bc41b01a
 
 ## 快速开始
 
-需要一部 iOS 17 及以上的 iPhone 或 iPad，一根能**传数据**的线，以及一台 Mac（macOS 11+）或 Linux 机器（x86_64 或 arm64）。iOS 26 及以下还要一个免费 Apple ID，建议专门注册一个。
+需要一部 iOS 17 及以上的 iPhone 或 iPad，一根能**传数据**的线，以及一台 Mac（macOS 11+）、Linux 机器（x86_64 或 arm64）或 Windows 11 电脑（x86_64，实验性）。iOS 26 及以下还要一个免费 Apple ID，建议专门注册一个。
 
 **1. 安装**
 
 ```bash
 # macOS 或 Linux：签名安装脚本（校验 Ed25519 清单与 SHA-256）
 curl -fsSLo iphone-control-install.sh https://github.com/Derrors/iphone-control/releases/latest/download/install.sh && sh iphone-control-install.sh
+
+# Windows 11，实验性（PowerShell，不要用管理员身份）
+irm https://github.com/Derrors/iphone-control/releases/latest/download/install.ps1 | iex
 
 # Homebrew
 brew install derrors/tap/iphone-control && brew services start iphone-control
@@ -98,10 +101,11 @@ sudo apt install ./iphone-control_<版本>_amd64.deb && systemctl --user enable 
 <details>
 <summary>安装细节</summary>
 
-- 安装脚本下载适合本机的发行包并校验，需要 Python 3 和 OpenSSL 3。它装到 `~/.local/bin`，并注册用户级后台服务（macOS 用 launchd，Linux 用 systemd）。请用普通用户运行。
+- 在 macOS 和 Linux 上，安装脚本下载适合本机的发行包并校验，需要 Python 3 和 OpenSSL 3。它装到 `~/.local/bin`，并注册用户级后台服务（macOS 用 launchd，Linux 用 systemd）。请用普通用户运行。
 - 升级运行 `iphone-control update`；卸载运行 `sh iphone-control-install.sh --uninstall`，数据会保留。
 - 国内网络下载 Release 慢的话，先在终端里设好 `HTTPS_PROXY` 再运行。
 - Linux 需要系统的 `usbmuxd`（`sudo apt install usbmuxd`）。
+- Windows 11 是实验性支持，需要苹果的「Apple 设备」应用，见 [Windows](https://derrors.github.io/iphone-control/deploy/windows)。
 - Intel Mac 的包是交叉编译的，只在 Rosetta 下测过。
 - 从上游 v0.2.0 迁移，见[旧版说明](https://derrors.github.io/iphone-control/guide/getting-started#legacy-script)。
 

@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SLUG = r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9_.-]*"
 NUMBER = r"(?:0|[1-9][0-9]*)"
 STABLE = rf"v{NUMBER}\.{NUMBER}\.{NUMBER}"
-TARGETS = ("linux-x86_64", "linux-aarch64", "macos-arm64", "macos-x86_64")
+TARGETS = ("linux-x86_64", "linux-aarch64", "macos-arm64", "macos-x86_64", "windows-x86_64")
 DEB_ARCH = {"linux-x86_64": "amd64", "linux-aarch64": "arm64"}
 # 0.2.2's updater refuses a manifest without these two fields and installs only when `rollback_from` is its own
 # version (rollback was removed after it). Written into archive manifests so 0.2.2 can still upgrade with
@@ -42,6 +42,10 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("validate")
     sub.add_parser("installer").add_argument("output", type=Path)
+    # install.ps1 of this release, for the archive in the signed manifest: Windows has no Ed25519 to check one with
+    cmd = sub.add_parser("windows-installer")
+    cmd.add_argument("directory", type=Path)
+    cmd.add_argument("output", type=Path)
     sub.add_parser("upload").add_argument("files", type=Path, nargs="+")
     for action in ("sign", "sha"):
         cmd = sub.add_parser(action)
@@ -88,11 +92,21 @@ def main():
         return
     if not re.fullmatch(STABLE, tag):
         raise ValueError("only stable release manifests may be signed")
-    name = f"iphone-control-{tag}-{args.target}"
+    target = "windows-x86_64" if args.command == "windows-installer" else args.target
+    name = f"iphone-control-{tag}-{target}"
     manifest = args.directory / f"{name}.manifest.json"
-    if args.command == "sha":
-        data = verify_manifest(args.directory, manifest, Path(str(manifest) + ".sig"), repo, keys, tag[1:], args.target)
-        print(data["sha256"])
+    if args.command in ("sha", "windows-installer"):
+        data = verify_manifest(args.directory, manifest, Path(str(manifest) + ".sig"), repo, keys, tag[1:], target)
+        if args.command == "sha":
+            print(data["sha256"])
+            return
+        code = (ROOT / "packaging/install.ps1").read_text()
+        for empty, value in (("$publisher = ''", f"$publisher = '{repo}'"), ("$version = ''", f"$version = '{tag[1:]}'"),
+                             ("$sha256 = ''", f"$sha256 = '{data['sha256']}'"), ("$size = 0", f"$size = {data['size']}")):
+            if code.count(empty) != 1:
+                raise ValueError(f"install.ps1 has no {empty}")
+            code = code.replace(empty, value)
+        args.output.write_text(code)
         return
     if args.command == "sign-deb":
         asset = args.directory / f"iphone-control_{tag[1:]}_{DEB_ARCH[args.target]}.deb"

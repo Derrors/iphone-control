@@ -8,7 +8,7 @@ use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle,
 use std::path::Path;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GENERIC_ALL, GENERIC_WRITE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
     SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_OBJECT_TYPE, SetSecurityInfo,
@@ -20,8 +20,9 @@ use windows_sys::Win32::Security::{
     WinBuiltinAdministratorsSid, WinCreatorOwnerSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-    GetFileInformationByHandle, READ_CONTROL, WRITE_DAC,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+    GetFileInformationByHandle, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::SystemServices::ACCESS_DENIED_ACE_TYPE;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -69,22 +70,28 @@ fn trusted(sid: PSID, me: PSID) -> bool {
     }
 }
 
+/// This user's SID as text (`S-1-5-21-…`)
+pub fn user_sid() -> io::Result<String> {
+    let user = token_user()?;
+    // SAFETY: the SID is valid; the string is NUL-terminated and freed by `Local`
+    unsafe {
+        let mut s = null_mut();
+        check(ConvertSidToStringSidW(sid_of(&user), &mut s))?;
+        let s = Local(s.cast());
+        let p = s.0.cast::<u16>();
+        Ok(String::from_utf16_lossy(std::slice::from_raw_parts(p, (0..).take_while(|&i| *p.add(i) != 0).count())))
+    }
+}
+
 /// A security descriptor with an ACL for this user, SYSTEM and the administrators alone, inheriting nothing
 pub struct PrivateDescriptor(Local);
 
 impl PrivateDescriptor {
     pub fn new() -> io::Result<Self> {
-        let user = token_user()?;
-        // SAFETY: the SID is valid; the strings are NUL-terminated; what the system allocates is freed by `Local`
+        let sddl: Vec<u16> =
+            format!("D:P(A;OICI;FA;;;{})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0", user_sid()?).encode_utf16().collect();
+        // SAFETY: the string is NUL-terminated; what the system allocates is freed by `Local`
         unsafe {
-            let mut s = null_mut();
-            check(ConvertSidToStringSidW(sid_of(&user), &mut s))?;
-            let s = Local(s.cast());
-            let p = s.0.cast::<u16>();
-            let sid =
-                String::from_utf16_lossy(std::slice::from_raw_parts(p, (0..).take_while(|&i| *p.add(i) != 0).count()));
-            let sddl: Vec<u16> =
-                format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0").encode_utf16().collect();
             let mut sd = null_mut();
             check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl.as_ptr(),
@@ -101,8 +108,20 @@ impl PrivateDescriptor {
     }
 }
 
-/// Whether the owner of the object is [`trusted`], and whether nobody else is granted anything in its ACL
-fn inspect(h: BorrowedHandle<'_>, kind: SE_OBJECT_TYPE) -> io::Result<(bool, bool)> {
+/// The rights that change a file or what is in a directory
+const WRITE: u32 = FILE_WRITE_DATA
+    | FILE_APPEND_DATA
+    | FILE_WRITE_EA
+    | FILE_WRITE_ATTRIBUTES
+    | FILE_DELETE_CHILD
+    | DELETE
+    | WRITE_DAC
+    | WRITE_OWNER
+    | GENERIC_WRITE
+    | GENERIC_ALL;
+
+/// Whether the owner of the object is [`trusted`], and whether nobody else is granted any of `rights` in its ACL
+fn inspect(h: BorrowedHandle<'_>, kind: SE_OBJECT_TYPE, rights: u32) -> io::Result<(bool, bool)> {
     let user = token_user()?;
     let me = sid_of(&user);
     // SAFETY: the owner and ACL point into `sd`, which outlives their use; the ACEs are read as the ACL counts them
@@ -138,10 +157,11 @@ fn inspect(h: BorrowedHandle<'_>, kind: SE_OBJECT_TYPE) -> io::Result<(bool, boo
                 private = false;
                 continue;
             }
-            let sid: PSID = (&raw mut (*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast();
+            let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
+            let sid: PSID = (&raw mut (*ace).SidStart).cast();
             let creator =
                 u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 && IsWellKnownSid(sid, WinCreatorOwnerSid) != 0;
-            private &= trusted(sid, me) || creator;
+            private &= (*ace).Mask & rights == 0 || trusted(sid, me) || creator;
         }
         Ok((mine, private))
     }
@@ -166,7 +186,7 @@ pub fn make_private(dir: &Path) -> io::Result<bool> {
             format!("refusing symlink private directory: {}", dir.display()),
         ));
     }
-    let (mine, private) = inspect(f.as_handle(), SE_FILE_OBJECT)?;
+    let (mine, private) = inspect(f.as_handle(), SE_FILE_OBJECT, u32::MAX)?;
     if !mine {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -192,7 +212,14 @@ pub fn make_private(dir: &Path) -> io::Result<bool> {
 
 /// Whether a kernel object (the daemon's pipe) belongs to this user, SYSTEM or the administrators
 pub fn owned_by_me(h: BorrowedHandle<'_>) -> io::Result<bool> {
-    Ok(inspect(h, SE_KERNEL_OBJECT)?.0)
+    Ok(inspect(h, SE_KERNEL_OBJECT, u32::MAX)?.0)
+}
+
+/// What an owner and a mode without `022` are on Unix: the open file or directory belongs to this user, SYSTEM or the
+/// administrators, and nobody else may change it
+pub fn only_mine_to_write(f: &std::fs::File) -> io::Result<bool> {
+    let (mine, private) = inspect(f.as_handle(), SE_FILE_OBJECT, WRITE)?;
+    Ok(mine && private)
 }
 
 /// Volume and file index: `st_dev` and `st_ino`
@@ -228,7 +255,8 @@ mod tests {
         icacls(&dir, &["/grant", "*S-1-1-0:(OI)(CI)R"]);
         let file = dir.join("passcode");
         std::fs::write(&file, "1").unwrap();
-        let private = |p: &Path| inspect(open_entry(p, READ_CONTROL).unwrap().as_handle(), SE_FILE_OBJECT).unwrap();
+        let private =
+            |p: &Path| inspect(open_entry(p, READ_CONTROL).unwrap().as_handle(), SE_FILE_OBJECT, u32::MAX).unwrap();
         assert_eq!(private(&dir), (true, false));
         assert_eq!(private(&file), (true, false));
         assert!(make_private(&dir).unwrap());
@@ -253,6 +281,25 @@ mod tests {
         };
         assert_eq!(open(&link).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         open(&real).unwrap();
+    }
+
+    /// Others may read what is installed, not change it; a right that only files made later get counts too
+    #[test]
+    fn what_others_may_write_is_not_only_mine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bin");
+        for (grant, safe) in [("RX", true), ("W", false), ("D", false), ("(OI)(CI)(IO)M", false), ("(WDAC)", false)] {
+            std::fs::create_dir(&dir).unwrap();
+            make_private(&dir).unwrap();
+            icacls(&dir, &["/grant", &format!("*S-1-1-0:{grant}")]);
+            let f = open_entry(&dir, READ_CONTROL).unwrap();
+            assert_eq!(only_mine_to_write(&f).unwrap(), safe, "{grant}");
+            drop(f);
+            std::fs::remove_dir(&dir).unwrap();
+        }
+        std::fs::write(&dir, "").unwrap();
+        icacls(&dir, &["/inheritance:r", "/grant", "*S-1-1-0:M"]);
+        assert!(!only_mine_to_write(&std::fs::File::open(&dir).unwrap()).unwrap());
     }
 
     #[test]

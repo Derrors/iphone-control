@@ -384,4 +384,5 @@
 | 378 | Windows 上一次 `accept` 失败（客户端刚连上就断开，或建不出下一个管道实例）后，这个实例一直被占着，之后每次 `accept` 都失败 | 失败时先断开这个客户端，实例接着用 | 单测 `a_failed_accept_leaves_the_listener_working`（Windows） |
 | 379 | Windows 上 agent 的运行中途作废（读它的输出出错）时，agent 自己被 `kill_on_drop` 先结束，`taskkill` 再按父进程找就找不到它启动的进程，这些进程留了下来 | Windows 上不用 `kill_on_drop`，整棵进程树都由 `taskkill` 结束 | 单测 `a_run_given_up_on_leaves_nothing_running`（Windows） |
 | 380 | Windows 上输入密码和锁屏密码时，字照样显示在终端里：关回显用的是 `stty` | Windows 上用 `SetConsoleMode` 关 `ENABLE_ECHO_INPUT` | 手动：在 Windows 控制台里 `login`，输密码时看不到字，之后回显恢复 |
-| 381 | Windows 上 `instance add` 先登记、固定默认实例，最后才因为装不了后台服务失败，默认实例仍固定着 | 一开始就拒绝 | 手动：Windows 上 `instance add` 直接报错，不留下登记 |
+| 381 | Windows 上 `instance add` 先登记、固定默认实例，最后才因为装不了后台服务失败，默认实例仍固定着 | 当时一开始就拒绝；现在每个实例装成计划任务，和别的系统一样 | 手动：Windows 上 `instance add` 后新实例的守护进程和控制台都在运行，`instance remove` 后计划任务和登记都没了 |
+| 382 | Windows 上升级时程序正被空闲的 MCP 客户端占用，不能直接覆盖；更新器在「移开旧程序」和「放上新程序」之间被结束，原位置就没有程序了 | 先把旧程序移到更新器目录再放新的；下次打开更新器目录时先按升级记录把旧程序放回去，再继续恢复 | 单测 `a_program_that_runs_is_replaced_and_put_back`、`an_update_killed_between_its_renames_is_recovered`（Windows） |

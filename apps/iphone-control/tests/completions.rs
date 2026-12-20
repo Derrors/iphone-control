@@ -17,6 +17,7 @@ fn run(root: &Path, args: &[&str], language: &str) -> Output {
         .args(args)
         .env_clear()
         .env("HOME", root.join("home"))
+        .env("USERPROFILE", root.join("home"))
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("XDG_DATA_HOME", root.join("data"))
         .env("XDG_RUNTIME_DIR", root.join("runtime"))
@@ -168,6 +169,7 @@ fn cli_help_follows_system_locale_unless_explicitly_configured() {
         cmd.arg("--help")
             .env_clear()
             .env("HOME", root.join("home"))
+            .env("USERPROFILE", root.join("home"))
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("XDG_DATA_HOME", root.join("data"))
             .env("XDG_RUNTIME_DIR", root.join("runtime"));

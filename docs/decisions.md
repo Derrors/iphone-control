@@ -323,7 +323,7 @@
 - **决定**：能在 Windows 11 上从源码编译、经 USB 使用；不发布安装包，不装后台服务，`iphone-control update` 只能 `check`。手机连接走苹果自己的设备服务（「Apple 设备」应用或 iTunes 带的 usbmuxd，`127.0.0.1:27015`），不内置 USB 协议栈（D5 不变）。
 - **做法**：
   - 文件：`ictl_fs::unixfs` 在 Unix 上就是 `std::os::unix::fs`，在 Windows 上提供同名接口。权限位在 Windows 上没有意义，改为给私有目录设受保护的 ACL（只有本用户、SYSTEM、管理员，`ictl_fs::win_acl`），里面的文件继承它；属于别的用户的目录照样拒绝。
-  - 控制接口：`ictl_protocol::ipc` 在 Unix 上就是 Unix socket，在 Windows 上是命名管道，ACL 同上；客户端连上后核对管道的所有者，因为任何用户都能先建一个同名的管道。
+  - 控制接口：`ictl_protocol::ipc` 在 Unix 上就是 Unix socket，在 Windows 上是命名管道（名字是路径的 SHA-256），ACL 同上；客户端连上后核对管道的所有者，因为任何用户都能先建一个同名的管道。
   - 文件锁：Unix 上仍是 `flock`；Windows 上用 `LockFileEx` 锁文件末尾之外的一个字节，因为那里的锁是强制的，锁住内容别人就读不到是谁占着设备。
   - 进程组：Windows 没有，停止任务时按父进程用 `taskkill /T` 结束整棵进程树。父进程已退出的孙进程找不到，会留下来。
 - **代价**：多一个要编译、要测的平台（CI 多一个 `windows` 任务）；新代码用到 `std::os::unix` 时要走上面两层。只对 Unix 有意义的测试（权限位、符号链接、systemd/launchd、socket 缓冲区）标了 `#[cfg(unix)]`。

@@ -338,9 +338,41 @@ fn codex_model_args(get: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     set.into_iter().flat_map(|v| ["-c".to_owned(), v]).collect()
 }
 
+/// What an npm `.cmd` shim starts: node with a script, or an .exe. A batch file takes no argument with a line break in it
+/// (`Command` refuses one), and the agent's instructions have some
+#[cfg(windows)]
+fn behind_shim(shim: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
+    if !shim.extension()?.eq_ignore_ascii_case("cmd") {
+        return None;
+    }
+    let text = std::fs::read_to_string(shim).ok()?;
+    let dir = shim.parent()?;
+    // its last line: … "%_prog%"  "%dp0%\node_modules\@openai\codex\bin\codex.js" %*
+    let line = text.lines().rfind(|l| l.trim_end().ends_with("%*"))?;
+    let (before, target) = line.trim_end().strip_suffix("%*")?.trim_end().strip_suffix('"')?.rsplit_once('"')?;
+    let target = dir.join(["%dp0%\\", "%~dp0\\"].into_iter().find_map(|d| target.strip_prefix(d))?);
+    match target.extension()?.to_str()? {
+        "exe" => Some((target, None)),
+        // options for node itself between the two: not one of the shims known here
+        "js" | "mjs" | "cjs" if before.trim_end().ends_with('"') => {
+            let node = Some(dir.join("node.exe")).filter(|n| n.is_file());
+            Some((node.unwrap_or_else(|| "node".into()), Some(target)))
+        }
+        _ => None,
+    }
+}
+
 /// The agent's program, without the variables it has no use for
 fn agent_command(backend: Backend, program: &Path) -> tokio::process::Command {
+    #[cfg(unix)]
     let mut cmd = tokio::process::Command::new(program);
+    #[cfg(windows)]
+    let mut cmd = {
+        let (program, script) = behind_shim(program).unwrap_or_else(|| (program.into(), None));
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(script);
+        cmd
+    };
     for k in HIDDEN_FROM_AGENT {
         cmd.env_remove(k);
     }
@@ -1179,6 +1211,34 @@ mod tests {
 
     /// Claude Code tasks disable user/plugin hooks, auto-memory, Claude-in-Chrome defaults, and slash commands/skills
     /// while preserving `~/.claude/settings.json` inheritance (OAuth, model, custom provider) — see docs/decisions.md D27.
+    /// An agent npm installed (a .cmd shim) gets a prompt of several lines, quotes and `%` as they are
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_prompt_of_several_lines_goes_through_an_npm_shim() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join(r"node_modules\@openai\codex\bin\codex.js");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "console.log(JSON.stringify(process.argv.slice(2)))").unwrap();
+        let shim = dir.path().join("codex.cmd");
+        // as npm 10 writes it
+        let text = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\n\
+            CALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  \
+            SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\n\
+            endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \
+            \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n";
+        std::fs::write(&shim, text).unwrap();
+        let prompt = "first line\nsecond \"line\" 100%PATH% & more\r\n";
+        let out = agent_command(Backend::Codex, &shim).args(["--", prompt]).output().await.unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(serde_json::from_slice::<Vec<String>>(&out.stdout).unwrap(), ["--", prompt]);
+
+        // a program of its own behind the shim, and the older way to say where; anything else is left to the shim
+        std::fs::write(&shim, "@\"%~dp0\\node_modules\\x\\bin\\x.exe\"   %*\r\n").unwrap();
+        assert_eq!(behind_shim(&shim), Some((dir.path().join(r"node_modules\x\bin\x.exe"), None)));
+        std::fs::write(&shim, "@echo %*\r\n").unwrap();
+        assert_eq!(behind_shim(&shim), None);
+    }
+
     #[test]
     fn claude_disables_hooks_slash_commands_and_keeps_phone_tools_only() {
         let _agents_dir = tempfile::tempdir().unwrap();

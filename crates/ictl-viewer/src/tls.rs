@@ -236,9 +236,9 @@ fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 fn stamp(p: &Path) -> Option<(SystemTime, u64, u64)> {
-    use ictl_fs::unixfs::MetadataExt;
-    let m = std::fs::metadata(p).ok()?;
-    Some((m.modified().ok()?, m.len(), m.ino()))
+    let f = std::fs::File::open(p).ok()?;
+    let m = f.metadata().ok()?;
+    Some((m.modified().ok()?, m.len(), ictl_fs::unixfs::open_file_id(&f).ok()?.1))
 }
 
 /// The fingerprint of the certificate made here, if there is one (for `service status`)

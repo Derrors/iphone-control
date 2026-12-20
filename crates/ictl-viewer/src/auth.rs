@@ -115,7 +115,6 @@ fn load_unlocked(data_dir: &Path) -> anyhow::Result<Vec<Entry>> {
 /// The tokens and the stamp of the very file they were read from (one open file: a save in between can't give one
 /// file's tokens with another's stamp, which would keep the newer tokens from being read)
 fn read_stamped(data_dir: &Path) -> anyhow::Result<Option<(Vec<Entry>, Option<Stamp>)>> {
-    use ictl_fs::unixfs::MetadataExt;
     use std::io::Read;
     let file = tokens_file(data_dir);
     let mut f = match std::fs::File::open(&file) {
@@ -123,8 +122,7 @@ fn read_stamped(data_dir: &Path) -> anyhow::Result<Option<(Vec<Entry>, Option<St
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(anyhow::Error::new(e).context(file.display().to_string())),
     };
-    let m = f.metadata()?;
-    let stamp = m.modified().ok().map(|modified| Stamp { modified, len: m.len(), ino: m.ino() });
+    let stamp = stamp_of(&f);
     let mut b = Vec::new();
     f.read_to_end(&mut b)?;
     let v: Vec<Entry> = serde_json::from_slice(&b).with_context(|| file.display().to_string())?;
@@ -401,9 +399,12 @@ struct Stamp {
 }
 
 fn stamp(data_dir: &Path) -> Option<Stamp> {
-    use ictl_fs::unixfs::MetadataExt;
-    let m = std::fs::metadata(tokens_file(data_dir)).ok()?;
-    Some(Stamp { modified: m.modified().ok()?, len: m.len(), ino: m.ino() })
+    stamp_of(&std::fs::File::open(tokens_file(data_dir)).ok()?)
+}
+
+fn stamp_of(f: &std::fs::File) -> Option<Stamp> {
+    let m = f.metadata().ok()?;
+    Some(Stamp { modified: m.modified().ok()?, len: m.len(), ino: ictl_fs::unixfs::open_file_id(f).ok()?.1 })
 }
 
 pub struct Auth {
@@ -847,8 +848,6 @@ mod tests {
     /// `viewer token …` while the viewer runs takes effect without a restart
     #[test]
     fn the_viewer_follows_changes_to_the_file() {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
         let tmp = tempfile::tempdir().unwrap();
         let auth = Auth::load(tmp.path(), 8202).unwrap();
         let owner = get(tmp.path(), OWNER).unwrap();
@@ -871,8 +870,8 @@ mod tests {
         let file = tokens_file(tmp.path());
         let before = std::fs::metadata(&file).unwrap();
         let before_mtime = before.modified().unwrap();
+        let before_id = ictl_fs::unixfs::file_id(&file).unwrap();
         let renewed = renew(tmp.path(), OWNER).unwrap();
-        #[cfg(unix)]
         std::fs::File::options()
             .write(true)
             .open(&file)
@@ -880,10 +879,9 @@ mod tests {
             .set_times(std::fs::FileTimes::new().set_modified(before_mtime))
             .unwrap();
         let after = std::fs::metadata(&file).unwrap();
-        assert_eq!(cfg!(unix), after.modified().unwrap() == before_mtime, "mtime pinned identical");
+        assert_eq!(after.modified().unwrap(), before_mtime, "mtime pinned identical");
         assert_eq!(after.len(), before.len(), "renew replaces a 64-hex token with equal length");
-        #[cfg(unix)]
-        assert_ne!(after.ino(), before.ino(), "atomic rename must allocate a fresh inode");
+        assert_ne!(ictl_fs::unixfs::file_id(&file).unwrap(), before_id, "atomic rename must allocate a fresh inode");
         assert_eq!(auth.try_token(&owner.token), Verdict::Wrong, "the old token");
         assert_eq!(auth.check(&head(&[&format!("Cookie: {session}")])), Verdict::Missing, "and its sessions");
         assert!(!auth.knows(&was), "what it opened ends: the token was replaced");

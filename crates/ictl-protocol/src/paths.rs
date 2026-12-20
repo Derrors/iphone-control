@@ -18,10 +18,9 @@ pub fn running_as_root() -> bool {
 }
 
 fn process_var(key: &str) -> Option<OsString> {
-    // Windows has no HOME unless a Unix-like shell set it: the profile directory is the same thing there
-    if cfg!(windows) && key == "HOME" {
-        return std::env::var_os(key).filter(|v| !v.is_empty()).or_else(|| std::env::var_os("USERPROFILE"));
-    }
+    // Windows: the profile directory. A Unix-like shell (Git Bash, MSYS2) may set a HOME of its own, and a command run
+    // there would miss the daemon started elsewhere
+    let key = if cfg!(windows) && key == "HOME" { "USERPROFILE" } else { key };
     std::env::var_os(key)
 }
 

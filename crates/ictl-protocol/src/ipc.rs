@@ -19,6 +19,7 @@ mod win {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
+    use sha2::Digest;
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions};
 
@@ -31,15 +32,17 @@ mod win {
 
     const ERROR_PIPE_BUSY: i32 = 231;
 
-    /// `\\.\pipe\ictl-<the path, separators flattened>`: one pipe per socket path, as one socket per path on Unix
+    /// How long a client waits for a free instance: the daemon has the next one ready within moments, so a pipe that
+    /// stays busy belongs to a daemon that hangs, or to somebody else
+    const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// `\\.\pipe\ictl-<hash of the path>`: one pipe per socket path, as one socket per path on Unix. A pipe's name is
+    /// limited to 256 characters and has no separators; hashed, two paths never share one
     pub fn pipe_name(path: &Path) -> String {
         let p = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        let flat: String = p
-            .to_string_lossy()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c.to_ascii_lowercase() } else { '_' })
-            .collect();
-        format!(r"\\.\pipe\ictl-{flat}")
+        let hash = sha2::Sha256::digest(p.to_string_lossy().to_lowercase());
+        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        format!(r"\\.\pipe\ictl-{hex}")
     }
 
     #[derive(Debug)]
@@ -52,10 +55,13 @@ mod win {
     pub type OwnedWriteHalf = tokio::io::WriteHalf<Stream>;
 
     impl Stream {
-        /// No pipe there is `NotFound`, as no socket file on Unix; all instances busy is waited out
+        /// No pipe there is `NotFound`, as no socket file on Unix; all instances busy is waited out,
+        /// for [`BUSY_WAIT`]
         pub async fn connect(path: impl AsRef<Path>) -> io::Result<Self> {
             let name = pipe_name(path.as_ref());
+            let deadline = tokio::time::Instant::now() + BUSY_WAIT;
             loop {
+                // the server may identify this user but not act as them (tokio's default)
                 match ClientOptions::new().open(&name) {
                     Ok(c) => {
                         // SAFETY: the handle is borrowed from `c`, alive for the call
@@ -67,6 +73,9 @@ mod win {
                         return Ok(Self::Client(c));
                     }
                     Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{name} stays busy")));
+                        }
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await
                     }
                     Err(e) => return Err(e),
@@ -196,7 +205,32 @@ mod win {
 
     #[cfg(test)]
     mod tests {
+        use std::path::Path;
+
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        /// Names of the same length that differ in letters outside ASCII only have pipes of their own; a long path's
+        /// name is one Windows takes; upper and lower case are the same path
+        #[test]
+        fn every_path_has_a_pipe_of_its_own() {
+            let name = |p: &str| super::pipe_name(Path::new(p));
+            assert_ne!(name(r"C:\Users\张三\ctl.sock"), name(r"C:\Users\李四\ctl.sock"));
+            assert_ne!(name(r"C:\a b\ctl.sock"), name(r"C:\a_b\ctl.sock"));
+            assert_eq!(name(r"C:\Users\Ánh\ctl.sock"), name(r"c:/users/ánh/CTL.sock"));
+            assert!(name(&format!(r"C:\{}\ctl.sock", "x".repeat(400))).len() < 256);
+        }
+
+        /// A pipe with no free instance is given up on, not waited for without end
+        #[tokio::test(start_paused = true)]
+        async fn a_pipe_that_stays_busy_is_an_error() {
+            let path = std::env::temp_dir().join(format!("ictl-busy-{}.sock", std::process::id()));
+            let name = super::pipe_name(&path);
+            // the one instance this pipe may have, taken by the first client
+            let _server = super::ServerOptions::new().max_instances(1).create(&name).unwrap();
+            let _first = super::Stream::connect(&path).await.unwrap();
+            let Err(e) = super::Stream::connect(&path).await else { panic!("connected to a busy pipe") };
+            assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        }
 
         #[tokio::test]
         async fn round_trip_and_second_bind_refused() {

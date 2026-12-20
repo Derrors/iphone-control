@@ -109,7 +109,12 @@ impl Registry {
             // Preserve exact ENOTDIR behavior of `instance::scan`.
             return crate::instance::scan(dir).map(CachedScan);
         }
-        let stamp = DirStamp::from_meta(&meta);
+        #[cfg_attr(unix, allow(unused_mut))]
+        let mut stamp = DirStamp::from_meta(&meta);
+        #[cfg(windows)]
+        if let Ok((dev, ino)) = ictl_fs::unixfs::file_id(dir) {
+            (stamp.dev, stamp.ino) = (dev, ino);
+        }
         let mtime = meta.modified().ok();
         {
             let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());

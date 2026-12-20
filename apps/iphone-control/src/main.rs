@@ -988,22 +988,23 @@ mod tests {
         if std::env::var_os("ICTL_TEST_CLI_ENV_CASE").is_none() {
             let tmp = tempfile::tempdir().unwrap();
             let home = tmp.path().to_str().unwrap();
+            const HOME: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
 
             // 1) Default instance: explicit --data-dir can vary freely within one process (no OnceLock)
             run_isolated_cli_env_case(
                 "tests::client_devices_dir_follows_explicit_data_dir_and_named_instance",
-                &[("HOME", home)],
+                &[(HOME, home)],
             );
             // 2) Named instance without anchor: lease dir resolves to shared host root (<root>/devices)
             run_isolated_cli_env_case(
                 "tests::client_devices_dir_follows_explicit_data_dir_and_named_instance",
-                &[("HOME", home), (ictl_daemon::protocol::env::INSTANCE, "ipad")],
+                &[(HOME, home), (ictl_daemon::protocol::env::INSTANCE, "ipad")],
             );
             // 3) Named instance with host anchor: lease dir follows anchored root
             if !ictl_daemon::protocol::running_as_root() {
                 run_isolated_cli_env_case(
                     "tests::client_devices_dir_follows_explicit_data_dir_and_named_instance",
-                    &[("HOME", home), (ictl_daemon::protocol::env::INSTANCE, "ipad"), ("ICTL_TEST_WRITE_ANCHOR", "1")],
+                    &[(HOME, home), (ictl_daemon::protocol::env::INSTANCE, "ipad"), ("ICTL_TEST_WRITE_ANCHOR", "1")],
                 );
             }
             return;

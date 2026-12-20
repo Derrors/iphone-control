@@ -3,16 +3,15 @@
 
 use std::ffi::c_void;
 use std::io;
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
-    SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_OBJECT_TYPE, SetNamedSecurityInfoW,
+    SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_OBJECT_TYPE, SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorDacl,
@@ -21,8 +20,8 @@ use windows_sys::Win32::Security::{
     WinBuiltinAdministratorsSid, WinCreatorOwnerSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, GetFileInformationByHandle,
-    READ_CONTROL,
+    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    GetFileInformationByHandle, READ_CONTROL, WRITE_DAC,
 };
 use windows_sys::Win32::System::SystemServices::ACCESS_DENIED_ACE_TYPE;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -135,11 +134,15 @@ fn inspect(h: BorrowedHandle<'_>, kind: SE_OBJECT_TYPE) -> io::Result<(bool, boo
             if u32::from(header.AceType) == ACCESS_DENIED_ACE_TYPE {
                 continue;
             }
+            // type 0 is a plain grant; the others (conditional, object) may have no SID in this place: not private
+            if header.AceType != 0 {
+                private = false;
+                continue;
+            }
             let sid: PSID = (&raw mut (*ace).SidStart).cast();
-            // type 0 is a plain grant; the others (conditional, object) are laid out differently: taken as not private
             let creator =
                 u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 && IsWellKnownSid(sid, WinCreatorOwnerSid) != 0;
-            private &= header.AceType == 0 && (trusted(sid, me) || creator);
+            private &= trusted(sid, me) || creator;
         }
         Ok((mine, private))
     }
@@ -153,11 +156,17 @@ fn open_entry(path: &Path, access: u32) -> io::Result<std::fs::File> {
         .open(path)
 }
 
-/// Refuses `dir` when another user owns it; leaves it to this user, SYSTEM and the administrators alone, with what is
+/// Refuses `dir` when another user owns it or it is a link; leaves it to this user, SYSTEM and the administrators alone, with what is
 /// inside inheriting that. `true`: it had to be changed
 pub fn make_private(dir: &Path) -> io::Result<bool> {
-    use std::os::windows::io::AsHandle;
-    let f = open_entry(dir, READ_CONTROL)?;
+    // checked and changed through one handle: nothing can take its place in between
+    let f = open_entry(dir, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)?;
+    if f.metadata()?.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing symlink private directory: {}", dir.display()),
+        ));
+    }
     let (mine, private) = inspect(f.as_handle(), SE_FILE_OBJECT)?;
     if !mine {
         return Err(io::Error::new(
@@ -169,13 +178,12 @@ pub fn make_private(dir: &Path) -> io::Result<bool> {
         return Ok(false);
     }
     let sd = PrivateDescriptor::new()?;
-    let name: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: `sd` outlives its ACL's use; `name` is NUL-terminated
+    // SAFETY: `sd` outlives its ACL's use; the handle is `f`'s, alive for the call
     let e = unsafe {
         let (mut present, mut defaulted, mut dacl) = (0, 0, null_mut());
         check(GetSecurityDescriptorDacl(sd.as_ptr(), &mut present, &mut dacl, &mut defaulted))?;
         let what = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
-        SetNamedSecurityInfoW(name.as_ptr(), SE_FILE_OBJECT, what, null_mut(), null_mut(), dacl, null())
+        SetSecurityInfo(f.as_raw_handle(), SE_FILE_OBJECT, what, null_mut(), null_mut(), dacl, null())
     };
     if e != ERROR_SUCCESS {
         return Err(io::Error::from_raw_os_error(e as i32));
@@ -190,7 +198,11 @@ pub fn owned_by_me(h: BorrowedHandle<'_>) -> io::Result<bool> {
 
 /// Volume and file index: `st_dev` and `st_ino`
 pub fn file_id(path: &Path) -> io::Result<(u64, u64)> {
-    let f = open_entry(path, 0)?;
+    open_file_id(&open_entry(path, 0)?)
+}
+
+/// [`file_id`] of an open file
+pub fn open_file_id(f: &std::fs::File) -> io::Result<(u64, u64)> {
     // SAFETY: a live handle, and a struct the call fills
     unsafe {
         let mut i: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
@@ -210,7 +222,6 @@ mod tests {
     /// A directory others may read is closed to them, with what is already in it; closed once, it is left alone
     #[test]
     fn a_directory_open_to_others_is_made_private_with_its_files() {
-        use std::os::windows::io::AsHandle;
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("secrets");
         std::fs::create_dir(&dir).unwrap();
@@ -254,5 +265,19 @@ mod tests {
         std::fs::hard_link(&a, &c).unwrap();
         assert_eq!(file_id(&a).unwrap(), file_id(&c).unwrap());
         assert_ne!(file_id(&a).unwrap(), file_id(&b).unwrap());
+    }
+
+    /// A junction, which any user can make, is refused; what it leads to keeps its ACL
+    #[test]
+    fn a_junction_is_not_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, link) = (tmp.path().join("target"), tmp.path().join("link"));
+        std::fs::create_dir(&dir).unwrap();
+        icacls(&dir, &["/grant", "*S-1-1-0:(OI)(CI)R"]);
+        let made =
+            std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&dir).output().unwrap();
+        assert!(made.status.success());
+        assert_eq!(make_private(&link).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(make_private(&dir).unwrap(), "still open to others: it wasn't changed through the link");
     }
 }

@@ -23,6 +23,13 @@ pub fn file_id(path: &std::path::Path) -> std::io::Result<(u64, u64)> {
     Ok((m.dev(), m.ino()))
 }
 
+/// [`file_id`] of an open file
+#[cfg(unix)]
+pub fn open_file_id(f: &std::fs::File) -> std::io::Result<(u64, u64)> {
+    let m = f.metadata()?;
+    Ok((m.dev(), m.ino()))
+}
+
 /// The effective uid, the owner [`MetadataExt::uid`] gives a file of this user's (on Windows a fixed non-root
 /// `WIN_UID`, as `uid()` there)
 #[cfg(unix)]
@@ -52,7 +59,7 @@ mod win {
     pub const O_DIRECTORY: i32 = FILE_FLAG_BACKUP_SEMANTICS as i32;
     pub const O_NONBLOCK: i32 = 0;
 
-    pub use crate::win_acl::file_id;
+    pub use crate::win_acl::{file_id, open_file_id};
 
     /// The flag opens the link itself instead of refusing it, so it is refused here
     pub fn open_no_follow(options: &mut OpenOptions, flags: i32, path: &Path) -> io::Result<std::fs::File> {

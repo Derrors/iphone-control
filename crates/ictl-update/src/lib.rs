@@ -315,9 +315,8 @@ fn availability_with(
         // for approval): until both are there the upgrade is pending, not manual. Presence allows the CLI to
         // attempt verified installation; it verifies the exact manifest bytes, signature and archive before
         // handing anything to the installer.
-        if !latest.assets.contains(&format!("{base}.manifest.json"))
-            || !latest.assets.contains(&format!("{base}.manifest.json.sig"))
-        {
+        let manifest = archive::manifest_name(&format!("{base}.tar.gz"));
+        if !latest.assets.contains(&manifest) || !latest.assets.contains(&format!("{manifest}.sig")) {
             return PlatformPending;
         }
     }

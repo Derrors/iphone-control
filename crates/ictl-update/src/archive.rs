@@ -1,7 +1,8 @@
 //! The release metadata and signature are deliberately separate: verify the exact response bytes
 //! with an embedded key before parsing any download instructions. The same signed manifest covers the managed
 //! archive (`iphone-control-vX.Y.Z-<target>.tar.gz`) and, on Linux, the Debian package
-//! (`iphone-control_X.Y.Z_<arch>.deb`), each in its own `<asset>.manifest.json` beside it.
+//! (`iphone-control_X.Y.Z_<arch>.deb`), each with its own manifest beside it
+//! ([`manifest_name`]).
 use ictl_fs::unixfs::PermissionsExt;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -107,7 +108,12 @@ pub(super) fn keys() -> anyhow::Result<&'static str> {
         .context(ictl_l10n::tr!("这个版本没有内置更新用的公钥", "this build has no update trust key"))
 }
 
-/// Downloads `<asset>.manifest.json` and its signature from release `version` of `publisher` and checks both
+/// What `packaging/release.py` calls an asset's manifest: an archive's is named without `.tar.gz`, a .deb's with `.deb`
+pub(super) fn manifest_name(asset: &str) -> String {
+    format!("{}.manifest.json", asset.trim_end_matches(".tar.gz"))
+}
+
+/// Downloads the manifest of `asset` and its signature from release `version` of `publisher` and checks both
 /// against the trusted keys and this exact asset
 pub(super) async fn signed_manifest(
     client: &Client,
@@ -116,7 +122,7 @@ pub(super) async fn signed_manifest(
     version: &str,
     asset: &str,
 ) -> anyhow::Result<Manifest> {
-    let url = format!("https://github.com/{publisher}/releases/download/v{version}/{asset}.manifest.json");
+    let url = format!("https://github.com/{publisher}/releases/download/v{version}/{}", manifest_name(asset));
     let mut raw = Vec::new();
     let mut sig = Vec::new();
     download(client, &url, MAX_MANIFEST, &mut raw).await?;

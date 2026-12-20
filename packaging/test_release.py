@@ -219,6 +219,10 @@ class ReleaseTest(unittest.TestCase):
         verified = installer.verify_manifest(self.dist, manifest, sig, REPO, pinned, VERSION, target)
         self.assertEqual(verified["sha256"], hashlib.sha256(archive.read_bytes()).hexdigest())
         self.assertIs(verified["unattended"], True)
+        # the name 0.2.3 to 0.5.3 ask for
+        for suffix in ("", ".sig"):
+            self.assertEqual(Path(f"{archive}.manifest.json{suffix}").read_bytes(),
+                             Path(str(manifest) + suffix).read_bytes())
         self.assertIs(verified["rollback_compatible"], True)
         self.assertEqual(verified["rollback_from"], "0.2.2")
 

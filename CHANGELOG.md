@@ -8,6 +8,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ### Fixes
 
+- `iphone-control update` works again for installations made with `install.sh`: 0.2.3 to 0.5.3 asked for the signed manifest under a name no release has, and stopped with a 404. Releases now carry it under that name too, so those versions can update (#424).
 - iOS 27+: when the foreground app stalls its main thread for a few seconds (for example during a heavy cold launch), native screen reads no longer time out at 2 s and kill `axauditd` on the phone right away. The default per-request accessibility timeout is now 4 s (configurable via `IPHONE_CONTROL_AX_TIMEOUT_MS`, 1000–60000 ms, scaling walk and handshake budgets automatically), and a timed-out request retries once on a fresh session before restarting `axauditd` while still recovering promptly from genuine `axauditd` deadlocks (#416).
 - The control page keeps tracking an AI task when a control request fails and waits for the task's status before showing it as paused, taken over or stopped. You can also stop a task while it starts (#414).
 

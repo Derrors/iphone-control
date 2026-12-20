@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -100,6 +101,9 @@ def main():
     archive = args.directory / f"{name}.tar.gz"
     data = manifest_data(repo, tag, args.target, archive, os.environ.get("ICTL_UNATTENDED_TAG") == tag)
     sign(manifest, dict(data, **LEGACY_UPDATER), keys)
+    # 0.2.3 to 0.5.3 ask for the manifest by this name: without it their `iphone-control update` gets a 404
+    for suffix in ("", ".sig"):
+        shutil.copyfile(str(manifest) + suffix, f"{archive}.manifest.json{suffix}")
 
 
 def manifest_data(repo, tag, target, asset, unattended):

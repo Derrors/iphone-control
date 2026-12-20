@@ -14,6 +14,7 @@
 
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -173,6 +174,7 @@ function findChrome(explicitChrome) {
     '/snap/bin/chromium',
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
   ];
   for (const candidate of fixed) {
     if (isExecutable(candidate)) return candidate;
@@ -272,6 +274,13 @@ function removeTempDir(dir) {
     // Teardown failure on a lingering profile file must never turn a passing smoke run red.
     console.warn(`WARN: failed to remove temp dir ${dir}: ${err && err.message ? err.message : err}`);
   }
+}
+
+/** Where a daemon with this socket path listens: on Windows a pipe named after it (`ictl_protocol::ipc::pipe_name`) */
+function listenPath(socketPath) {
+  if (process.platform !== 'win32') return socketPath;
+  fs.writeFileSync(socketPath, '');
+  return `\\\\.\\pipe\\ictl-${createHash('sha256').update(path.resolve(socketPath).toLowerCase()).digest('hex')}`;
 }
 
 /**
@@ -441,7 +450,7 @@ function startMockDaemon(socketPath) {
 
   return new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(socketPath, () => {
+    server.listen(listenPath(socketPath), () => {
       resolve({
         pressedButtons,
         setRoute(link, handoff = null) {
@@ -477,6 +486,7 @@ async function startViewer(binary, dataDir, socketPath, tmpDir) {
   }
   const env = cleanEnv({
     HOME: home,
+    USERPROFILE: home,
     XDG_CONFIG_HOME: configDir,
     XDG_DATA_HOME: xdgData,
     XDG_RUNTIME_DIR: runDir,

@@ -22,6 +22,7 @@ task), ICTL_VIEWER_TOKEN (its login token, `iphone-control viewer token`; also s
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import shlex
@@ -38,8 +39,10 @@ import mcp_http
 
 BIN = shlex.split(os.environ.get("ICTL_BIN", "iphone-control"))
 MCP_CMD = shlex.split(os.environ.get("MCP_CMD", "")) or [*BIN, "mcp"]
-SOCKET = os.environ.get("ICTL_SOCKET") or os.path.join(
-    os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"), "iphone-control", "ctl.sock"
+WINDOWS = sys.platform == "win32"
+SOCKET = os.environ.get("ICTL_SOCKET") or (
+    os.path.expanduser(r"~\.local\share\iphone-control\ctl.sock") if WINDOWS else
+    os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"), "iphone-control", "ctl.sock")
 )
 TOKEN_ENV = "IPHONE_CONTROL_TASK_TOKEN"
 OWNER = "device-test"
@@ -78,8 +81,19 @@ def check(case: str, what: str, ok: bool, got: str = "") -> bool:
 # ---------------------------------------------------------------- the daemon's control socket
 
 
+async def connect() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    if not WINDOWS:
+        return await asyncio.open_unix_connection(SOCKET)
+    # a pipe named after the socket's path (`ictl_protocol::ipc::pipe_name`)
+    pipe = r"\\.\pipe\ictl-" + hashlib.sha256(os.path.abspath(SOCKET).lower().encode()).hexdigest()
+    loop = asyncio.get_running_loop()
+    r = asyncio.StreamReader(loop=loop)
+    t, p = await loop.create_pipe_connection(lambda: asyncio.StreamReaderProtocol(r, loop=loop), pipe)
+    return r, asyncio.StreamWriter(t, p, r, loop)
+
+
 async def ask(req: dict, timeout: float = 15) -> dict:
-    r, w = await asyncio.open_unix_connection(SOCKET)
+    r, w = await connect()
     try:
         w.write((json.dumps(req, ensure_ascii=False) + "\n").encode())
         await w.drain()
@@ -90,7 +104,7 @@ async def ask(req: dict, timeout: float = 15) -> dict:
 
 async def events(task_id: str, timeout: float = 10) -> list[dict]:
     """A task's events so far (it has ended, so the stream closes)"""
-    r, w = await asyncio.open_unix_connection(SOCKET)
+    r, w = await connect()
     try:
         w.write((json.dumps({"op": "task_events", "id": task_id}) + "\n").encode())
         await w.drain()
@@ -144,7 +158,7 @@ class Lease:
     @classmethod
     async def open(cls, title: str, apps=()):
         self = cls()
-        r, self._w = await asyncio.open_unix_connection(SOCKET)
+        r, self._w = await connect()
         req = {"op": "task_open", "title": title, "owner": OWNER, "apps": list(apps)}
         self._w.write((json.dumps(req, ensure_ascii=False) + "\n").encode())
         await self._w.drain()

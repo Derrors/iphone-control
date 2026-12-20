@@ -26,7 +26,10 @@ const OVERLAY_BUDGET: Duration = Duration::from_secs(2);
 impl From<ictl_ax::AxError> for DeviceError {
     fn from(e: ictl_ax::AxError) -> Self {
         match e {
-            ictl_ax::AxError::Timeout(detail) => Self::AxUnanswered(format!("remoteAXService: {detail}").into()),
+            ictl_ax::AxError::Timeout(detail) => Self::AxUnanswered {
+                handshake: detail.op == ictl_ax::TimeoutOp::DeviceApiVersion,
+                why: format!("remoteAXService: {detail}").into(),
+            },
             ictl_ax::AxError::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut => {
                 Self::Timeout(format!("remoteAXService: {io}").into())
             }
@@ -180,9 +183,28 @@ impl Tunnel {
         self.ax.as_ref().is_some_and(|s| !s.is_closed())
     }
 
+    /// Configured per-request reply timeout for `remoteAXService` calls on this tunnel.
+    pub fn ax_request_timeout(&self) -> Duration {
+        self.ax_request_timeout
+    }
+
+    /// Handshake timeout for opening a fresh `remoteAXService` session: at least [`CONNECT_WAIT`], expanding if
+    /// `ax_request_timeout` is configured larger (a stalled foreground app can also block `deviceAPIVersion`).
+    fn ax_connect_wait(&self) -> Duration {
+        CONNECT_WAIT.max(self.ax_request_timeout)
+    }
+
+    /// Walk budget for reading the frontmost app's tree: at least [`WALK_BUDGET`], and always at least
+    /// `ax_request_timeout + 2 s` so a stalled root hits the per-request reply timeout (`AxUnanswered`) instead of
+    /// collapsing into an empty `WalkCutoff::Timeout` (`AxEmpty`), while still leaving room to walk children once a
+    /// brief stall clears.
+    fn ax_walk_budget(&self) -> Duration {
+        WALK_BUDGET.max(self.ax_request_timeout + Duration::from_secs(2))
+    }
+
     /// The session, opened (again) if needed
     pub async fn ax(&mut self) -> Result<&AxSession> {
-        self.ax_within(Instant::now() + CONNECT_WAIT).await
+        self.ax_within(Instant::now() + self.ax_connect_wait()).await
     }
 
     /// Opens (or reuses) the accessibility session, bounding both port connection and DTX handshake to `deadline`.
@@ -196,8 +218,9 @@ impl Tunnel {
                 .get(ictl_ax::SERVICE)
                 .map(|s| s.port)
                 .ok_or_else(|| DeviceError::Idevice(format!("the phone offers no {}", ictl_ax::SERVICE)))?;
-            let rem1 = remaining_budget(deadline, Instant::now()).ok_or_else(|| {
-                DeviceError::AxUnanswered(ictl_l10n::text!("连接无障碍服务", "connect to the accessibility service"))
+            let rem1 = remaining_budget(deadline, Instant::now()).ok_or_else(|| DeviceError::AxUnanswered {
+                why: ictl_l10n::text!("连接无障碍服务", "connect to the accessibility service"),
+                handshake: true,
             })?;
             // the tunnel's own connect has no time limit: one that doesn't come is the tunnel's fault (a timeout, the
             // tunnel is rebuilt), not the accessibility daemon's
@@ -218,11 +241,12 @@ impl Tunnel {
                 )
                 .await?,
             );
-            let rem2 = remaining_budget(deadline, Instant::now()).ok_or_else(|| {
-                DeviceError::AxUnanswered(ictl_l10n::text!("连接无障碍服务", "connect to the accessibility service"))
+            let rem2 = remaining_budget(deadline, Instant::now()).ok_or_else(|| DeviceError::AxUnanswered {
+                why: ictl_l10n::text!("连接无障碍服务", "connect to the accessibility service"),
+                handshake: true,
             })?;
-            let hs_wait = rem2.min(CONNECT_WAIT);
-            let s = AxSession::connect(stream, hs_wait).await?;
+            let hs_wait = rem2.min(self.ax_connect_wait());
+            let s = AxSession::connect(stream, hs_wait).await?.with_request_timeout(self.ax_request_timeout);
             tracing::debug!("remoteAXService: opened");
             self.ax = Some(s);
         }
@@ -251,13 +275,24 @@ impl Tunnel {
     /// SpringBoard's elements over the app. `wait` bounds a session's opening and the first request (an app that just came up builds its
     /// accessibility tree first)
     pub async fn ax_screen(&mut self, wait: Duration, overlays: bool) -> Result<AxScreen> {
+        self.ax_screen_with_connect(wait, overlays, self.ax_connect_wait()).await
+    }
+
+    /// Like [`Self::ax_screen`], bounding opening a fresh AX session to `connect_wait`.
+    pub async fn ax_screen_with_connect(
+        &mut self,
+        wait: Duration,
+        overlays: bool,
+        connect_wait: Duration,
+    ) -> Result<AxScreen> {
         let _ = self.springboard_pid().await;
         let reused = self.ax_open();
+        let walk_budget = self.ax_walk_budget();
         let (mut app, walk_deadline, (mut elements, mut app_cutoff)) = {
-            let s = self.ax().await?;
+            let s = self.ax_within(Instant::now() + connect_wait).await?;
             let app = frontmost(s, wait).await?;
-            let walk_deadline = Instant::now() + WALK_BUDGET;
-            (app, walk_deadline, s.walk_report(app, WALK_LIMIT, WALK_BUDGET, 0).await?)
+            let walk_deadline = Instant::now() + walk_budget;
+            (app, walk_deadline, s.walk_report(app, WALK_LIMIT, walk_budget, 0).await?)
         };
         let had_initial_elements = !elements.is_empty();
         // A session that lived through the phone locking reads the app's element alone from then on (the passcode
@@ -347,10 +382,15 @@ impl Tunnel {
     ///   can recover a stuck `axauditd`. Intentionally leaves `ax_empty_pid` untouched (the next
     ///   [`Self::ax_screen`] clears it whenever SpringBoard is in front).
     pub async fn ax_system_alert(&mut self, wait: Duration) -> Result<AxScreen> {
+        self.ax_system_alert_with_connect(wait, self.ax_connect_wait()).await
+    }
+
+    /// Like [`Self::ax_system_alert`], bounding opening a fresh AX session to `connect_wait`.
+    pub async fn ax_system_alert_with_connect(&mut self, wait: Duration, connect_wait: Duration) -> Result<AxScreen> {
         let mut sb = self.springboard_pid().await;
         let reused = self.ax_open();
         let mut app = {
-            let s = self.ax().await?;
+            let s = self.ax_within(Instant::now() + connect_wait).await?;
             frontmost(s, wait).await?
         };
         if sb != Some(app.pid) {
@@ -373,10 +413,11 @@ impl Tunnel {
             }
         }
         let prune = ictl_ax::tree::trait_bit::STATUS_BAR;
-        let walk_deadline = Instant::now() + WALK_BUDGET;
+        let walk_budget = self.ax_walk_budget();
+        let walk_deadline = Instant::now() + walk_budget;
         let (mut elements, mut app_cutoff) = {
             let s = self.ax().await?;
-            s.walk_report(app, WALK_LIMIT, WALK_BUDGET, prune).await?
+            s.walk_report(app, WALK_LIMIT, walk_budget, prune).await?
         };
         let had_initial_elements = !elements.is_empty();
         let now = Instant::now();
@@ -566,13 +607,22 @@ impl Tunnel {
 
     /// The frontmost app's element (one request, no walk)
     pub async fn ax_frontmost_app(&mut self, wait: Duration) -> Result<ObjectRef> {
-        let s = self.ax().await?;
+        self.ax_frontmost_app_with_connect(wait, self.ax_connect_wait()).await
+    }
+
+    async fn ax_frontmost_app_with_connect(&mut self, wait: Duration, connect_wait: Duration) -> Result<ObjectRef> {
+        let s = self.ax_within(Instant::now() + connect_wait).await?;
         frontmost(s, wait).await
     }
 
     /// The frontmost app's process (one request, no walk)
     pub async fn ax_frontmost_pid(&mut self, wait: Duration) -> Result<i64> {
         Ok(self.ax_frontmost_app(wait).await?.pid)
+    }
+
+    /// Like [`Self::ax_frontmost_pid`], bounding opening a fresh AX session to `connect_wait`.
+    pub async fn ax_frontmost_pid_with_connect(&mut self, wait: Duration, connect_wait: Duration) -> Result<i64> {
+        Ok(self.ax_frontmost_app_with_connect(wait, connect_wait).await?.pid)
     }
 
     /// SpringBoard's process, looked up again [`SPRINGBOARD_RECHECK`] after it was found
@@ -763,7 +813,7 @@ fn nothing_read() -> DeviceError {
 
 /// Returns whether `e` represents a timeout during AX session open or request handling.
 fn is_timeout_err(e: &DeviceError) -> bool {
-    matches!(e, DeviceError::Timeout(_) | DeviceError::AxUnanswered(_))
+    matches!(e, DeviceError::Timeout(_) | DeviceError::AxUnanswered { .. })
 }
 
 #[derive(Debug)]
@@ -785,7 +835,10 @@ fn resolve_retry_err(prev_els_empty: bool, walk_deadline: Instant, now: Instant,
     if !prev_els_empty && is_timeout_err(&err) {
         return RetryErrAction::KeepPrevious;
     }
-    if prev_els_empty && matches!(err, DeviceError::AxUnanswered(_)) && remaining_budget(walk_deadline, now).is_none() {
+    if prev_els_empty
+        && matches!(err, DeviceError::AxUnanswered { .. })
+        && remaining_budget(walk_deadline, now).is_none()
+    {
         return RetryErrAction::Return(nothing_read());
     }
     RetryErrAction::Return(err)
@@ -886,11 +939,9 @@ async fn frontmost_until<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
                 last_protocol_err = Some(e);
                 tokio::time::sleep(pause).await;
             }
-            Err(ictl_ax::AxError::Timeout(_))
-                if rem < ictl_ax::session::REQUEST_TIMEOUT && last_protocol_err.is_some() =>
-            {
+            Err(ictl_ax::AxError::Timeout(_)) if rem < s.request_timeout() && last_protocol_err.is_some() => {
                 // The service already replied timely earlier in this retry loop, and this final attempt was truncated
-                // solely by the overall retry budget expiring before a full `REQUEST_TIMEOUT` could elapse.
+                // solely by the overall retry budget expiring before a full per-request timeout could elapse.
                 return Err(ictl_ax::AxError::Protocol(last_protocol_err.expect("checked")).into());
             }
             Err(e) => return Err(e.into()),
@@ -930,7 +981,11 @@ mod wedge_tests {
         };
         let expected = format!("remoteAXService: {detail}");
         let e = DeviceError::from(ictl_ax::AxError::Timeout(detail));
-        assert!(matches!(&e, DeviceError::AxUnanswered(w) if w.to_string() == expected), "{e:?}");
+        assert!(
+            matches!(&e, DeviceError::AxUnanswered { why: w, handshake: true } if w.to_string() == expected),
+            "{e:?}"
+        );
+        assert_eq!(e.ax_stuck().map(|(k, _)| k), Some(crate::AxStuckKind::HandshakeUnanswered));
         assert_eq!(e.to_string(), DeviceError::Timeout(expected.into()).to_string());
 
         let stalled = ictl_ax::AxError::Io(std::io::Error::new(
@@ -1397,7 +1452,7 @@ mod wedge_tests {
             matches!(&err, DeviceError::Idevice(msg) if msg.contains("no frontmost app")),
             "timely empty frontmost replies must preserve Protocol error, never AxUnanswered: {err:?}"
         );
-        assert!(!matches!(err, DeviceError::AxUnanswered(_)));
+        assert!(!matches!(err, DeviceError::AxUnanswered { .. }));
 
         server.abort();
     }
@@ -1529,7 +1584,7 @@ mod wedge_tests {
             matches!(&err, DeviceError::Idevice(msg) if msg.contains("no frontmost app")),
             "budget-truncated final retry must preserve last Protocol error, never AxUnanswered: {err:?}"
         );
-        assert!(!matches!(err, DeviceError::AxUnanswered(_)));
+        assert!(!matches!(err, DeviceError::AxUnanswered { .. }));
         server.abort();
 
         // 2. Real mid-retry hang: attempt 1 replies empty promptly, then attempt 2 has >= REQUEST_TIMEOUT remaining
@@ -1587,8 +1642,8 @@ mod wedge_tests {
         );
         assert_eq!(calls2.load(Ordering::SeqCst), 2, "expected attempt 1 to reply empty and attempt 2 to hang");
         assert!(
-            matches!(err2, DeviceError::AxUnanswered(_)),
-            "genuine full-timeout hang must report AxUnanswered: {err2:?}"
+            matches!(err2, DeviceError::AxUnanswered { handshake: false, .. }),
+            "genuine full-timeout hang must report request AxUnanswered: {err2:?}"
         );
         server2.abort();
     }
@@ -2118,11 +2173,11 @@ mod wedge_tests {
         let now = Instant::now();
         let expired = now;
         let remaining = now + Duration::from_secs(2);
-        let ax_detail = || {
-            DeviceError::AxUnanswered(
+        let ax_detail = || DeviceError::AxUnanswered {
+            why:
                 "remoteAXService: frontmost_app [phase=reply, waited=2000ms/2000ms, session=3000ms, last_frame=2000ms]"
                     .into(),
-            )
+            handshake: false,
         };
         let write_stall = || {
             DeviceError::Timeout(
@@ -2152,7 +2207,7 @@ mod wedge_tests {
 
         // Empty first read + AxUnanswered + budget still remaining: preserves the rich diagnostic detail.
         match resolve_retry_err(true, remaining, now, ax_detail()) {
-            RetryErrAction::Return(DeviceError::AxUnanswered(w)) => {
+            RetryErrAction::Return(DeviceError::AxUnanswered { why: w, handshake: false }) => {
                 assert!(w.to_string().contains("frontmost_app [phase=reply,"), "{w}");
             }
             other => panic!("expected original AxUnanswered detail, got {other:?}"),
@@ -2185,7 +2240,7 @@ mod wedge_tests {
         let session = ictl_ax::Session::connect(ours, Duration::from_secs(2)).await.unwrap();
         let err = frontmost_until(&session, tokio::time::Instant::now()).await.unwrap_err();
         match err {
-            DeviceError::AxUnanswered(w) => {
+            DeviceError::AxUnanswered { why: w, handshake: false } => {
                 let s = w.to_string();
                 assert!(s.contains("remoteAXService: frontmost_app [phase=budget,"), "{s}");
                 assert!(s.contains("session="), "{s}");
@@ -2228,6 +2283,7 @@ mod wedge_tests {
             display_info: None,
             display: Default::default(),
             display_wish: Default::default(),
+            ax_request_timeout: ictl_ax::session::REQUEST_TIMEOUT,
         };
         let t0 = tokio::time::Instant::now();
         let e = tunnel.ax().await.err().expect("nothing answered");
@@ -2235,5 +2291,51 @@ mod wedge_tests {
         let took = t0.elapsed();
         assert!(took >= PORT_WAIT && took < PORT_WAIT + Duration::from_secs(1), "{took:?}");
         silent.abort();
+    }
+
+    #[test]
+    fn ax_timeout_error_distinguishes_handshake_from_request_timeout() {
+        let make = |op| {
+            DeviceError::from(ictl_ax::AxError::Timeout(ictl_ax::TimeoutDetail {
+                op,
+                phase: ictl_ax::TimeoutPhase::Reply,
+                waited: Duration::from_secs(4),
+                budget: Duration::from_secs(4),
+                skipped_replies: 0,
+                session_age: Duration::from_secs(5),
+                since_last_frame: Some(Duration::from_secs(4)),
+            }))
+        };
+        let hs = make(ictl_ax::TimeoutOp::DeviceApiVersion);
+        let (hs_kind, _) = hs.ax_stuck().expect("handshake timeout is ax_stuck");
+        assert_eq!(hs_kind, crate::AxStuckKind::HandshakeUnanswered);
+        assert!(!hs_kind.confirm_before_restart());
+
+        for op in [ictl_ax::TimeoutOp::FrontmostApp, ictl_ax::TimeoutOp::Attributes, ictl_ax::TimeoutOp::AppObject] {
+            let req = make(op);
+            let (kind, _) = req.ax_stuck().expect("request timeout is ax_stuck");
+            assert_eq!(kind, crate::AxStuckKind::Unanswered, "{op:?}");
+            assert!(kind.confirm_before_restart(), "{op:?}");
+        }
+        assert!(!crate::AxStuckKind::EmptyTree.confirm_before_restart());
+    }
+
+    #[tokio::test]
+    async fn ax_budgets_scale_with_configured_request_timeout() {
+        let (mut tunnel, _peer) = Tunnel::for_test_duplex();
+        // Default 4 s request timeout -> 6 s walk budget (> 4 s + root batch overhead), 8 s connect wait.
+        assert_eq!(tunnel.ax_request_timeout(), Duration::from_secs(4));
+        assert_eq!(tunnel.ax_walk_budget(), Duration::from_secs(6));
+        assert_eq!(tunnel.ax_connect_wait(), Duration::from_secs(8));
+
+        // Lower timeout (1 s) still preserves baseline WALK_BUDGET (4 s) and CONNECT_WAIT (8 s).
+        tunnel.ax_request_timeout = Duration::from_secs(1);
+        assert_eq!(tunnel.ax_walk_budget(), WALK_BUDGET);
+        assert_eq!(tunnel.ax_connect_wait(), CONNECT_WAIT);
+
+        // Higher timeout (10 s) scales walk budget to 12 s and connect wait to 10 s.
+        tunnel.ax_request_timeout = Duration::from_secs(10);
+        assert_eq!(tunnel.ax_walk_budget(), Duration::from_secs(12));
+        assert_eq!(tunnel.ax_connect_wait(), Duration::from_secs(10));
     }
 }

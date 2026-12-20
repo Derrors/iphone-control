@@ -69,7 +69,14 @@ fn a_stuck_tunnel_is_dropped_not_the_accessibility_daemon() {
         &Err(DeviceError::Io(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stream closed"))),
         true
     ));
-    assert!(!tunnel_needs_rebuild::<()>(&Err(DeviceError::AxUnanswered("request".into())), true));
+    assert!(!tunnel_needs_rebuild::<()>(
+        &Err(DeviceError::AxUnanswered { why: "request".into(), handshake: false }),
+        true
+    ));
+    assert!(!tunnel_needs_rebuild::<()>(
+        &Err(DeviceError::AxUnanswered { why: "handshake".into(), handshake: true }),
+        true
+    ));
     assert!(!tunnel_needs_rebuild::<()>(&Err(DeviceError::AxEmpty("no screen elements read".into())), true));
     assert!(!tunnel_needs_rebuild::<()>(&Err(DeviceError::InvalidInput("x".into())), true));
     assert!(!tunnel_needs_rebuild(&Ok(()), true));
@@ -459,14 +466,20 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_st
 
     struct FakeAxOps<Out> {
         outcomes: VecDeque<std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError>>,
+        attempts: Vec<bool>,
         drops: usize,
         restarts: Vec<(ictl_device::AxStuckKind, String)>,
         restart_ok: bool,
+        allow_confirm: bool,
         successes: usize,
     }
 
     impl<Out> AxRetryOps<Out> for &mut FakeAxOps<Out> {
-        async fn attempt(&mut self) -> std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError> {
+        async fn attempt(
+            &mut self,
+            confirming: bool,
+        ) -> std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError> {
+            self.attempts.push(confirming);
             self.outcomes.pop_front().expect("unexpected extra attempt")
         }
 
@@ -476,6 +489,10 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_st
 
         async fn drop_tunnel(&mut self) {
             self.drops += 1;
+        }
+
+        fn may_confirm_unanswered(&self) -> bool {
+            self.allow_confirm
         }
 
         async fn restart_stuck_ax(&mut self, kind: ictl_device::AxStuckKind, why: &str) -> bool {
@@ -496,13 +513,16 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_st
 
     let mut ops = FakeAxOps {
         outcomes: VecDeque::from([Ok(Err(write_dev_err)), Ok(Ok(42u32))]),
+        attempts: Vec::new(),
         drops: 0,
         restarts: Vec::new(),
         restart_ok: true,
+        allow_confirm: true,
         successes: 0,
     };
     let out = run_ax_retry(true, &mut ops).await.expect("retry after tunnel rebuild succeeds");
     assert_eq!(out, 42);
+    assert_eq!(ops.attempts, vec![false, false]);
     assert_eq!(ops.drops, 1, "write stall must drop and rebuild the tunnel");
     assert!(ops.restarts.is_empty(), "write stall must never restart axauditd: {:?}", ops.restarts);
     assert_eq!(ops.successes, 1, "successful retry must record exactly one AX success");
@@ -513,9 +533,11 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_st
             Ok(Err(ictl_device::DeviceError::Timeout("remoteAXService: writing frontmost_app [phase=write]".into()))),
             Ok(Err(ictl_device::DeviceError::Timeout("remoteAXService: writing frontmost_app [phase=write]".into()))),
         ]),
+        attempts: Vec::new(),
         drops: 0,
         restarts: Vec::new(),
         restart_ok: true,
+        allow_confirm: true,
         successes: 0,
     };
     let err = run_ax_retry::<u32, _>(true, &mut ops).await.unwrap_err();
@@ -524,30 +546,36 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_st
     assert!(ops.restarts.is_empty(), "repeated write stall must never restart axauditd");
     assert_eq!(ops.successes, 0, "failed call must not record AX success");
 
-    // 3. Real unanswered reply from `ictl_ax::Session::connect` -> `DeviceError::AxUnanswered`:
-    //    restarts axauditd once with structured diagnostic reason, never drops the tunnel.
+    // 3. Real unanswered reply from `ictl_ax::Session::connect` -> `DeviceError::AxUnanswered { handshake: true }`:
+    //    restarts axauditd immediately with HandshakeUnanswered and structured diagnostic reason, never drops the tunnel.
     let (ours, _theirs) = tokio::io::duplex(1 << 20);
     let ax_reply_err = match ictl_ax::Session::connect(ours, Duration::from_millis(60)).await {
         Ok(_) => panic!("expected reply timeout"),
         Err(e) => e,
     };
     let reply_dev_err = ictl_device::DeviceError::from(ax_reply_err);
-    assert!(matches!(reply_dev_err, ictl_device::DeviceError::AxUnanswered(_)), "{reply_dev_err:?}");
+    assert!(
+        matches!(reply_dev_err, ictl_device::DeviceError::AxUnanswered { handshake: true, .. }),
+        "{reply_dev_err:?}"
+    );
 
     let mut ops = FakeAxOps {
         outcomes: VecDeque::from([Ok(Err(reply_dev_err)), Ok(Ok(99u32))]),
+        attempts: Vec::new(),
         drops: 0,
         restarts: Vec::new(),
         restart_ok: true,
+        allow_confirm: true,
         successes: 0,
     };
     let out = run_ax_retry(true, &mut ops).await.expect("retry after axauditd restart succeeds");
     assert_eq!(out, 99);
+    assert_eq!(ops.attempts, vec![false, false], "full handshake timeout must not waste another confirm retry");
     assert_eq!(ops.drops, 0, "AxUnanswered must not drop the tunnel");
     assert_eq!(ops.restarts.len(), 1);
     assert_eq!(ops.successes, 1, "successful read after axauditd restart must record AX success");
     let (kind, why) = &ops.restarts[0];
-    assert_eq!(*kind, ictl_device::AxStuckKind::Unanswered);
+    assert_eq!(*kind, ictl_device::AxStuckKind::HandshakeUnanswered);
     assert!(why.contains("remoteAXService: deviceAPIVersion [phase=reply,"), "{why}");
     assert!(why.contains("waited="), "{why}");
     assert!(why.contains("session="), "{why}");
@@ -556,62 +584,81 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_st
     assert!(log_line.contains(why), "event log must carry structured timeout diagnostic: {log_line}");
     assert!(log_line.contains("axauditd"), "{log_line}");
 
-    // 4. Structured `frontmost_app` timeout with `restart_stuck: false` (paste polling mode) does not auto-restart.
+    // 4. Structured `frontmost_app` timeout with `restart_stuck: false` (paste polling mode) does not auto-restart or confirm.
     let frontmost_detail = ictl_ax::TimeoutDetail {
         op: ictl_ax::TimeoutOp::FrontmostApp,
         phase: ictl_ax::TimeoutPhase::Reply,
-        waited: Duration::from_millis(2000),
-        budget: Duration::from_millis(2000),
+        waited: Duration::from_millis(4000),
+        budget: Duration::from_millis(4000),
         skipped_replies: 2,
         session_age: Duration::from_millis(5000),
-        since_last_frame: Some(Duration::from_millis(2000)),
+        since_last_frame: Some(Duration::from_millis(4000)),
     };
     let frontmost_err = ictl_device::DeviceError::from(ictl_ax::AxError::Timeout(frontmost_detail));
     let mut ops = FakeAxOps {
         outcomes: VecDeque::from([Ok(Err(frontmost_err))]),
+        attempts: Vec::new(),
         drops: 0,
         restarts: Vec::new(),
         restart_ok: true,
+        allow_confirm: true,
         successes: 0,
     };
     let err = run_ax_retry::<u32, _>(false, &mut ops).await.unwrap_err();
     let (kind, why) = err.ax_stuck().expect("must preserve AxUnanswered detail");
     assert_eq!(kind, ictl_device::AxStuckKind::Unanswered);
-    assert!(why.contains("remoteAXService: frontmost_app [phase=reply, waited=2000ms/2000ms, skipped=2,"), "{why}");
+    assert!(why.contains("remoteAXService: frontmost_app [phase=reply, waited=4000ms/4000ms, skipped=2,"), "{why}");
+    assert_eq!(ops.attempts, vec![false]);
     assert_eq!(ops.drops, 0);
     assert!(ops.restarts.is_empty());
     assert_eq!(ops.successes, 0);
 
-    // 5. Repeated AxUnanswered with `restart_ok: true` must restart axauditd at most ONCE and then return the error.
+    // 5. Repeated AxUnanswered with `restart_ok: true` confirms once, restarts axauditd at most ONCE, then returns the error.
     let mut ops = FakeAxOps {
         outcomes: VecDeque::from([
-            Ok(Err(ictl_device::DeviceError::AxUnanswered("remoteAXService: frontmost_app [phase=reply]".into()))),
-            Ok(Err(ictl_device::DeviceError::AxUnanswered("remoteAXService: frontmost_app [phase=reply]".into()))),
+            Ok(Err(ictl_device::DeviceError::AxUnanswered {
+                why: "remoteAXService: frontmost_app [phase=reply]".into(),
+                handshake: false,
+            })),
+            Ok(Err(ictl_device::DeviceError::AxUnanswered {
+                why: "remoteAXService: deviceAPIVersion [phase=reply]".into(),
+                handshake: true,
+            })),
+            Ok(Err(ictl_device::DeviceError::AxUnanswered {
+                why: "remoteAXService: frontmost_app [phase=reply]".into(),
+                handshake: false,
+            })),
         ]),
+        attempts: Vec::new(),
         drops: 0,
         restarts: Vec::new(),
         restart_ok: true,
+        allow_confirm: true,
         successes: 0,
     };
     let err = run_ax_retry::<u32, _>(true, &mut ops).await.unwrap_err();
-    assert!(matches!(err, AxRetryErr::Op(ictl_device::DeviceError::AxUnanswered(_))), "{err:?}");
+    assert!(matches!(err, AxRetryErr::Op(ictl_device::DeviceError::AxUnanswered { .. })), "{err:?}");
+    assert_eq!(ops.attempts, vec![false, true, false]);
     assert_eq!(ops.restarts.len(), 1, "consecutive AxUnanswered must restart axauditd only once");
     assert_eq!(ops.drops, 0);
     assert_eq!(ops.successes, 0);
 
-    // 6. Empty-tree error (`DeviceError::AxEmpty`) restarts with typed `AxStuckKind::EmptyTree` (not Unanswered).
+    // 6. Empty-tree error (`DeviceError::AxEmpty`) restarts directly with typed `AxStuckKind::EmptyTree` (not Unanswered).
     let mut ops = FakeAxOps {
         outcomes: VecDeque::from([
             Ok(Err(ictl_device::DeviceError::AxEmpty("no screen elements read".into()))),
             Ok(Ok(7u32)),
         ]),
+        attempts: Vec::new(),
         drops: 0,
         restarts: Vec::new(),
         restart_ok: true,
+        allow_confirm: true,
         successes: 0,
     };
     let out = run_ax_retry(true, &mut ops).await.expect("retry after empty-tree restart succeeds");
     assert_eq!(out, 7);
+    assert_eq!(ops.attempts, vec![false, false]);
     assert_eq!(ops.restarts, vec![(ictl_device::AxStuckKind::EmptyTree, "no screen elements read".into())]);
     assert_eq!(ops.drops, 0);
     assert_eq!(ops.successes, 1);
@@ -621,9 +668,11 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_st
         outcomes: VecDeque::from([Ok(Err(ictl_device::DeviceError::from(ictl_ax::AxError::Protocol(
             "no frontmost app".into(),
         ))))]),
+        attempts: Vec::new(),
         drops: 0,
         restarts: Vec::new(),
         restart_ok: true,
+        allow_confirm: true,
         successes: 0,
     };
     let err = run_ax_retry::<u32, _>(true, &mut ops).await.unwrap_err();
@@ -634,13 +683,111 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_st
 
     let mut ops = FakeAxOps {
         outcomes: VecDeque::from([Err(ictl_device::DeviceError::Timeout("open tunnel".into()))]),
+        attempts: Vec::new(),
         drops: 0,
         restarts: Vec::new(),
         restart_ok: true,
+        allow_confirm: true,
         successes: 0,
     };
     let err = run_ax_retry::<u32, _>(true, &mut ops).await.unwrap_err();
     assert!(matches!(err, AxRetryErr::Tunnel(_)), "{err:?}");
+    assert_eq!(ops.successes, 0);
+}
+
+#[tokio::test]
+async fn with_ax_retry_confirms_request_timeout_before_restarting_axauditd() {
+    use std::collections::VecDeque;
+
+    struct FakeAxOps<Out> {
+        outcomes: VecDeque<std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError>>,
+        attempts: Vec<bool>,
+        restarts: Vec<(ictl_device::AxStuckKind, String)>,
+        allow_confirm: bool,
+        restart_ok: bool,
+        successes: usize,
+    }
+
+    impl<Out> AxRetryOps<Out> for &mut FakeAxOps<Out> {
+        async fn attempt(
+            &mut self,
+            confirming: bool,
+        ) -> std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError> {
+            self.attempts.push(confirming);
+            self.outcomes.pop_front().expect("unexpected extra attempt")
+        }
+
+        fn record_ax_success(&mut self) {
+            self.successes += 1;
+        }
+
+        async fn drop_tunnel(&mut self) {}
+
+        fn may_confirm_unanswered(&self) -> bool {
+            self.allow_confirm
+        }
+
+        async fn restart_stuck_ax(&mut self, kind: ictl_device::AxStuckKind, why: &str) -> bool {
+            self.restarts.push((kind, why.to_owned()));
+            self.restart_ok
+        }
+    }
+
+    let req_timeout = || ictl_device::DeviceError::AxUnanswered {
+        why: "remoteAXService: frontmost_app [phase=reply, waited=4001ms/4000ms]".into(),
+        handshake: false,
+    };
+    let hs_timeout = || ictl_device::DeviceError::AxUnanswered {
+        why: "remoteAXService: deviceAPIVersion [phase=reply, waited=4001ms/4000ms]".into(),
+        handshake: true,
+    };
+
+    // 1. Busy app stalls past one request timeout, then answers on the fresh-session confirm retry:
+    //    must recover with ZERO axauditd restarts (#416).
+    let mut ops = FakeAxOps {
+        outcomes: VecDeque::from([Ok(Err(req_timeout())), Ok(Ok(123u32))]),
+        attempts: Vec::new(),
+        restarts: Vec::new(),
+        allow_confirm: true,
+        restart_ok: true,
+        successes: 0,
+    };
+    let out = run_ax_retry(true, &mut ops).await.expect("confirm retry recovers busy app");
+    assert_eq!(out, 123);
+    assert_eq!(ops.attempts, vec![false, true]);
+    assert!(ops.restarts.is_empty(), "busy app recovered on confirm retry must never kill axauditd");
+    assert_eq!(ops.successes, 1);
+
+    // 2. Truly deadlocked axauditd on a warm session: request timeout -> confirm retry hits handshake timeout ->
+    //    restarts axauditd once -> normal retry succeeds.
+    let mut ops = FakeAxOps {
+        outcomes: VecDeque::from([Ok(Err(req_timeout())), Ok(Err(hs_timeout())), Ok(Ok(456u32))]),
+        attempts: Vec::new(),
+        restarts: Vec::new(),
+        allow_confirm: true,
+        restart_ok: true,
+        successes: 0,
+    };
+    let out = run_ax_retry(true, &mut ops).await.expect("deadlocked axauditd recovers after confirm + restart");
+    assert_eq!(out, 456);
+    assert_eq!(ops.attempts, vec![false, true, false]);
+    assert_eq!(ops.restarts.len(), 1);
+    assert_eq!(ops.restarts[0].0, ictl_device::AxStuckKind::HandshakeUnanswered);
+    assert_eq!(ops.successes, 1);
+
+    // 3. Background poll (`may_confirm_unanswered == false`) skips confirm retry and does not restart axauditd.
+    let mut ops = FakeAxOps {
+        outcomes: VecDeque::from([Ok(Err(req_timeout()))]),
+        attempts: Vec::new(),
+        restarts: Vec::new(),
+        allow_confirm: false,
+        restart_ok: false,
+        successes: 0,
+    };
+    let err = run_ax_retry::<u32, _>(true, &mut ops).await.unwrap_err();
+    assert!(matches!(err, AxRetryErr::Op(ictl_device::DeviceError::AxUnanswered { handshake: false, .. })));
+    assert_eq!(ops.attempts, vec![false]);
+    assert_eq!(ops.restarts.len(), 1, "delegates to restart_stuck_ax which returns false in background");
     assert_eq!(ops.successes, 0);
 }
 
@@ -651,15 +798,18 @@ fn paste_frontmost_retry_filter_and_ax_retry_err_classify_correctly() {
     // 1. AxUnanswered and AxEmpty preserve typed AxStuckKind and diagnostic `why`.
     let reason =
         "remoteAXService: frontmost_app [phase=reply, waited=1000ms/1000ms, session=4000ms, last_frame=1000ms]";
-    let ax_err = AxRetryErr::Op(DeviceError::AxUnanswered(reason.into()));
+    let ax_err = AxRetryErr::Op(DeviceError::AxUnanswered { why: reason.into(), handshake: false });
     assert_eq!(ax_err.ax_stuck(), Some((AxStuckKind::Unanswered, reason.into())));
     assert!(ax_err.into_read_error().to_string().contains(reason));
 
     let empty_err = AxRetryErr::Op(DeviceError::AxEmpty("no screen elements read".into()));
     assert_eq!(empty_err.ax_stuck(), Some((AxStuckKind::EmptyTree, "no screen elements read".into())));
 
-    let from_front = frontmost_retry_to_paste_err(AxRetryErr::Op(DeviceError::AxUnanswered(reason.into())))
-        .expect("AxUnanswered must surface to paste loop");
+    let from_front = frontmost_retry_to_paste_err(AxRetryErr::Op(DeviceError::AxUnanswered {
+        why: reason.into(),
+        handshake: false,
+    }))
+    .expect("AxUnanswered must surface to paste loop");
     assert_eq!(from_front.ax_stuck(), Some((AxStuckKind::Unanswered, reason.into())));
     assert!(from_front.into_read_error().to_string().contains(reason));
 
@@ -709,9 +859,10 @@ fn ax_restart_cooldown_allows_re_restart_after_unanswered_and_success() {
     assert!(cd.try_restart(AxStuckKind::Unanswered, t0, AX_RESTART_EVERY));
     // An intervening AX read succeeded -> axauditd recovered, so a fresh unanswered timeout within 60 s may restart.
     cd.record_success();
-    assert!(cd.try_restart(AxStuckKind::Unanswered, t0 + Duration::from_secs(10), AX_RESTART_EVERY));
+    assert!(cd.try_restart(AxStuckKind::HandshakeUnanswered, t0 + Duration::from_secs(10), AX_RESTART_EVERY));
     // The second restart atomically cleared `answered_since_restart` until another read succeeds.
     assert!(!cd.try_restart(AxStuckKind::Unanswered, t0 + Duration::from_secs(15), AX_RESTART_EVERY));
+    assert!(!cd.try_restart(AxStuckKind::HandshakeUnanswered, t0 + Duration::from_secs(16), AX_RESTART_EVERY));
 }
 
 #[test]
@@ -1682,7 +1833,10 @@ async fn run_ax_retry_rebuilds_tunnel_once_on_tunnel_closed_and_ignores_single_s
     }
 
     impl<Out> AxRetryOps<Out> for &mut FakeAxOps<Out> {
-        async fn attempt(&mut self) -> std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError> {
+        async fn attempt(
+            &mut self,
+            _confirming: bool,
+        ) -> std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError> {
             self.outcomes.pop_front().expect("unexpected extra attempt")
         }
 

@@ -291,7 +291,7 @@ impl Daemon {
                 .into());
             }
         }
-        match Box::pin(self.ax_read(g, crate::tools::AX_WAIT)).await {
+        match Box::pin(self.ax_read(g, self.ax_wait())).await {
             Ok(_) => Ok(()),
             // the screen can't be read at all while preparing: axauditd may be one left from an image mounted before
             // (it answers «no frontmost app» for good), also when the mount wasn't seen here (it finished after its
@@ -302,7 +302,7 @@ impl Daemon {
                 if !Box::pin(self.restart_stuck_ax(g, device, ictl_device::AxStuckKind::EmptyTree, &why)).await {
                     return Err(why);
                 }
-                Box::pin(self.ax_read(g, crate::tools::AX_WAIT)).await.map(|_| ()).map_err(|e| e.to_string())
+                Box::pin(self.ax_read(g, self.ax_wait())).await.map(|_| ()).map_err(|e| e.to_string())
             }
         }
     }

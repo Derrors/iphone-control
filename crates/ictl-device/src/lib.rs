@@ -104,16 +104,30 @@ pub const LABEL: &str = "iphone-control";
 
 /// Why `remoteAXService` looks stuck and may warrant restarting `axauditd` on the phone.
 ///
-/// Distinguished by type so the daemon can apply different cooldown rules without string matching:
-/// - [`Self::Unanswered`]: `remoteAXService` timed out without replying; once a subsequent AX call succeeds, a
-///   fresh timeout may restart `axauditd` again without waiting out the 60 s cooldown.
-/// - [`Self::EmptyTree`]: `remoteAXService` replied with an empty element tree (`nothing_read`); because iOS's
-///   "every app reads empty while SpringBoard/frontmost_app still succeed" failure mode keeps producing successful
-///   reads between empty trees, empty-tree restarts always obey the full 60 s cooldown.
+/// Distinguished by type so the daemon can apply different retry and cooldown rules without string matching:
+/// - [`Self::Unanswered`]: `remoteAXService` timed out on a live request (`frontmost_app`, `attributes`, …) while a
+///   session was open; because a busy foreground app's main thread can block `axauditd` for several seconds, the
+///   daemon retries once on a fresh session before killing `axauditd` ([`Self::confirm_before_restart`]). Once a
+///   subsequent AX call succeeds, a fresh timeout may restart `axauditd` again without waiting out the 60 s cooldown.
+/// - [`Self::HandshakeUnanswered`]: `remoteAXService` timed out during the initial handshake (`deviceAPIVersion`),
+///   having already waited the full connect budget (`CONNECT_WAIT`); restarts `axauditd` directly without a second
+///   handshake wait, using the same post-success cooldown rule as [`Self::Unanswered`].
+/// - [`Self::EmptyTree`]: `remoteAXService` replied with an empty element tree (`nothing_read`, already retried once on
+///   a fresh session); because iOS's "every app reads empty while SpringBoard/frontmost_app still succeed" failure mode
+///   keeps producing successful reads between empty trees, empty-tree restarts always obey the full 60 s cooldown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AxStuckKind {
     Unanswered,
+    HandshakeUnanswered,
     EmptyTree,
+}
+
+impl AxStuckKind {
+    /// Whether a single timeout of this kind should be confirmed with one fresh-session retry before killing
+    /// `axauditd` on the phone.
+    pub fn confirm_before_restart(self) -> bool {
+        matches!(self, Self::Unanswered)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -150,8 +164,12 @@ pub enum DeviceError {
     TunnelClosed(String),
     /// 无障碍服务（remoteAXService）没在限定时间内应答：连接、握手或请求超时。读出来和 [`Self::Timeout`] 一样。
     /// 手机上的 axauditd 卡住时就是这样，重连、重建隧道都没用，要结束它（[`Tunnel::restart_ax_daemon`]）
-    #[error("{}", ictl_l10n::trf!("超时：{0}", "Timed out: {0}", .0))]
-    AxUnanswered(ictl_l10n::Text),
+    #[error("{}", ictl_l10n::trf!("超时：{why}", "Timed out: {why}"))]
+    AxUnanswered {
+        why: ictl_l10n::Text,
+        /// `true` when the timeout happened during the session handshake (`deviceAPIVersion`) rather than a live request.
+        handshake: bool,
+    },
     /// 无障碍服务有应答但始终读不到前台 App 的任何界面元素（空树），对外文案与 [`Self::Timeout`] 保持一致。
     /// 与 [`Self::AxUnanswered`] 用独立变体区分，避免中间成功的 `frontmost_app` / SpringBoard 读树冲掉空树 60 秒重启冷却
     #[error("{}", ictl_l10n::trf!("超时：{0}", "Timed out: {0}", .0))]
@@ -189,7 +207,8 @@ impl DeviceError {
     /// ([`Self::AxUnanswered`] or [`Self::AxEmpty`]), or `None` for tunnel timeouts and other errors.
     pub fn ax_stuck(&self) -> Option<(AxStuckKind, &ictl_l10n::Text)> {
         match self {
-            Self::AxUnanswered(why) => Some((AxStuckKind::Unanswered, why)),
+            Self::AxUnanswered { why, handshake: true } => Some((AxStuckKind::HandshakeUnanswered, why)),
+            Self::AxUnanswered { why, handshake: false } => Some((AxStuckKind::Unanswered, why)),
             Self::AxEmpty(why) => Some((AxStuckKind::EmptyTree, why)),
             _ => None,
         }
@@ -369,6 +388,7 @@ pub struct Device {
     provider: Arc<Transport>,
     link: Link,
     display_wish: display::DisplayWish,
+    ax_request_timeout: Duration,
 }
 
 impl Device {
@@ -437,12 +457,22 @@ impl Device {
             provider: Arc::new(Transport { mux: provider, pairing, kept: Default::default() }),
             link: dev.link,
             display_wish: display::DisplayWish::Auto,
+            ax_request_timeout: ictl_ax::session::REQUEST_TIMEOUT,
         }
     }
 
     /// Sets which display tunnels opened from this handle target (`IPHONE_CONTROL_DISPLAY`).
     pub fn with_display_wish(mut self, wish: display::DisplayWish) -> Self {
         self.display_wish = wish;
+        self
+    }
+
+    /// Sets the per-request reply timeout for native `remoteAXService` sessions opened from this handle
+    /// (`IPHONE_CONTROL_AX_TIMEOUT_MS`). Zero durations are ignored.
+    pub fn with_ax_request_timeout(mut self, timeout: Duration) -> Self {
+        if !timeout.is_zero() {
+            self.ax_request_timeout = timeout;
+        }
         self
     }
 
@@ -692,6 +722,7 @@ impl Device {
                 display_info: None,
                 display: display::DisplayState::default(),
                 display_wish: self.display_wish.clone(),
+                ax_request_timeout: self.ax_request_timeout,
             })
         })
         .await
@@ -986,6 +1017,8 @@ pub struct Tunnel {
     display: display::DisplayState,
     /// Configured `IPHONE_CONTROL_DISPLAY` selection for this tunnel
     display_wish: display::DisplayWish,
+    /// Per-request reply timeout for `remoteAXService` sessions on this tunnel (`IPHONE_CONTROL_AX_TIMEOUT_MS`)
+    ax_request_timeout: Duration,
 }
 
 /// TCP to the phone's side of one authenticated tunnel: how WDA is reached over Wi-Fi, listening on that address only
@@ -1042,6 +1075,7 @@ impl Tunnel {
             display_info: None,
             display: display::DisplayState::default(),
             display_wish: display::DisplayWish::Auto,
+            ax_request_timeout: ictl_ax::session::REQUEST_TIMEOUT,
         };
         (tunnel, theirs)
     }

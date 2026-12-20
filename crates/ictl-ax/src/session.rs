@@ -26,8 +26,10 @@ use crate::{AxError, Result};
 const HOST_API_VERSION: u64 = 7;
 /// The cached-tree client type Xcode uses
 const CLIENT_TYPE: i64 = 2;
-/// One request's answer takes 5–60 ms over USB
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+/// Default per-request reply timeout: idle reads take 5–60 ms over USB, while a busy foreground app (such as a
+/// Debug build during cold launch) can stall main-thread AX IPC for 2–4 s. Overridable per session via
+/// [`Session::with_request_timeout`] (`IPHONE_CONTROL_AX_TIMEOUT_MS`).
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// A single keyboard key's labels read by [`Session::keyboard_keys_within`]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -291,6 +293,7 @@ pub struct Session<S> {
     /// type abandons it and forces a clean reconnect.
     stale_request_types: Mutex<HashSet<i64>>,
     requests: tokio::sync::Mutex<()>,
+    request_timeout: Duration,
     next_id: AtomicU32,
     reader: tokio::task::JoinHandle<()>,
     #[cfg(test)]
@@ -511,6 +514,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             abandoned: AtomicBool::new(false),
             stale_request_types: Mutex::default(),
             requests: tokio::sync::Mutex::new(()),
+            request_timeout: REQUEST_TIMEOUT,
             next_id: AtomicU32::new(4),
             reader,
             #[cfg(test)]
@@ -655,6 +659,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         Ok((rx, flight))
     }
 
+    /// Sets the per-request reply timeout for this session (defaults to [`REQUEST_TIMEOUT`]).
+    /// A zero duration is ignored so requests always get a non-zero wait.
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        if !timeout.is_zero() {
+            self.request_timeout = timeout;
+        }
+        self
+    }
+
+    /// Configured per-request reply timeout for this session.
+    pub fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
+
     pub fn is_closed(&self) -> bool {
         *self.closed.borrow() || self.abandoned.load(Ordering::SeqCst)
     }
@@ -709,15 +727,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         }
     }
 
-    /// One request, answered within `REQUEST_TIMEOUT`. An answer to another request (one that came too late
-    /// for it) is passed over
+    /// One request, answered within this session's [`Self::request_timeout`]. An answer to another request (one that
+    /// came too late for it) is passed over
     pub async fn request(
         &self,
         request_type: i64,
         object: Option<ObjectRef>,
         params: &[(&str, Param)],
     ) -> Result<Response> {
-        self.request_within(request_type, object, params, REQUEST_TIMEOUT).await
+        self.request_within(request_type, object, params, self.request_timeout).await
     }
 
     /// Like [`Self::request`], bounding lock acquisition, socket send, and reply wait to a single `budget`.
@@ -826,20 +844,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         Ok(r)
     }
 
-    /// The frontmost application's element, bounded to `budget.min(REQUEST_TIMEOUT)`.
+    /// The frontmost application's element, bounded to `budget.min(self.request_timeout())`.
     pub async fn frontmost_app_within(&self, budget: Duration) -> Result<ObjectRef> {
-        let r = self.request_within(request::FRONTMOST_APP, None, &[], budget.min(REQUEST_TIMEOUT)).await?;
+        let r = self.request_within(request::FRONTMOST_APP, None, &[], budget.min(self.request_timeout)).await?;
         tree::object_ref(&r.result).ok_or_else(|| AxError::Protocol("no frontmost app".into()))
     }
 
-    /// The application element of process `pid` (in front or not), bounded to `budget.min(REQUEST_TIMEOUT)`.
+    /// The application element of process `pid` (in front or not), bounded to `budget.min(self.request_timeout())`.
     pub async fn app_object_within(&self, pid: i64, budget: Duration) -> Result<ObjectRef> {
         let r = self
             .request_matching_within(
                 request::APP_OBJECT,
                 None,
                 &[("pid", Param::Int(pid))],
-                budget.min(REQUEST_TIMEOUT),
+                budget.min(self.request_timeout),
                 // Sessions with a prior timed-out `APP_OBJECT` are already abandoned by `request_matching_within`, so
                 // an untainted session safely accepts explicit empty/error answers while still skipping stray objects
                 // belonging to another PID.
@@ -879,7 +897,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         if let Some(d) = display {
             params.push(("displayId", Param::Int(d)));
         }
-        match self.request_within(request::HIT_TEST, None, &params, budget.min(REQUEST_TIMEOUT)).await {
+        match self.request_within(request::HIT_TEST, None, &params, budget.min(self.request_timeout)).await {
             Ok(r) => Ok(tree::object_ref(&r.result)),
             Err(AxError::Protocol(why)) => {
                 tracing::debug!("remoteAXService: no element at ({x}, {y}): {why}");
@@ -983,7 +1001,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             }
         }
         let recv_started = Instant::now();
-        let recv_wait = REQUEST_TIMEOUT + Duration::from_millis(20) * pending.len() as u32;
+        let recv_wait = self.request_timeout + Duration::from_millis(20) * pending.len() as u32;
         let recv_deadline = (tokio::time::Instant::now() + recv_wait).min(deadline);
         let mut skipped = 0usize;
         while !pending.is_empty() {
@@ -1198,7 +1216,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                     break;
                 }
                 let recv_started = Instant::now();
-                let recv_wait = REQUEST_TIMEOUT + Duration::from_millis(20) * pending.len() as u32;
+                let recv_wait = self.request_timeout + Duration::from_millis(20) * pending.len() as u32;
                 let per_batch_deadline = now + recv_wait;
                 let recv_deadline = per_batch_deadline.min(deadline);
                 let first = tokio::select! {
@@ -1322,7 +1340,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                     if wrote {
                         let mut fresh = HashMap::new();
                         let recheck_started = Instant::now();
-                        let recheck_wait = REQUEST_TIMEOUT + Duration::from_millis(20) * count;
+                        let recheck_wait = self.request_timeout + Duration::from_millis(20) * count;
                         let per_batch_deadline = tokio::time::Instant::now() + recheck_wait;
                         let recv_deadline = per_batch_deadline.min(deadline);
                         let mut recheck_skipped = 0usize;
@@ -3218,5 +3236,48 @@ mod tests {
             assert!(s.is_closed(), "{label}: session must report is_closed() after rejecting malformed frame");
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn with_request_timeout_controls_single_requests_and_walk_batch_reply() {
+        assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(4));
+
+        // 1. Custom timeout governs `frontmost_app_within` even when caller passes a larger budget,
+        //    and `Duration::ZERO` is ignored.
+        let (_keep, rx) = tokio::sync::oneshot::channel();
+        let custom = Duration::from_millis(120);
+        let s = phone(rx).await.with_request_timeout(custom).with_request_timeout(Duration::ZERO);
+        assert_eq!(s.request_timeout(), custom);
+
+        let t0 = Instant::now();
+        let err = s.frontmost_app_within(Duration::from_secs(5)).await.unwrap_err();
+        let elapsed = t0.elapsed();
+        match err {
+            AxError::Timeout(d) => {
+                assert_eq!(d.op, TimeoutOp::FrontmostApp);
+                assert_eq!(d.phase, TimeoutPhase::Reply);
+                assert_eq!(d.budget, custom);
+            }
+            other => panic!("expected FrontmostApp reply timeout, got {other:?}"),
+        }
+        assert!(elapsed >= Duration::from_millis(100) && elapsed < Duration::from_secs(1), "{elapsed:?}");
+
+        // 2. Custom timeout also governs `walk_report` per-batch reply timeout (reporting Attributes Timeout,
+        //    not empty WalkCutoff::Timeout, when walk budget exceeds custom timeout).
+        let obj = ObjectRef { pid: 10, id: 1, is_app: true };
+        let (_keep2, rx2) = tokio::sync::oneshot::channel();
+        let s2 = phone(rx2).await.with_request_timeout(custom);
+        let t1 = Instant::now();
+        let err2 = s2.walk_report(obj, 400, Duration::from_secs(2), 0).await.unwrap_err();
+        let elapsed2 = t1.elapsed();
+        match err2 {
+            AxError::Timeout(d) => {
+                assert_eq!(d.op, TimeoutOp::Attributes);
+                assert_eq!(d.phase, TimeoutPhase::Reply);
+                assert_eq!(d.budget, custom + Duration::from_millis(20));
+            }
+            other => panic!("expected Attributes reply timeout, got {other:?}"),
+        }
+        assert!(elapsed2 >= Duration::from_millis(120) && elapsed2 < Duration::from_secs(1), "{elapsed2:?}");
     }
 }

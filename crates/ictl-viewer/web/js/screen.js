@@ -72,8 +72,9 @@ function loggedOut(r) {
   if (!loggedOut.done) { loggedOut.done = true; location.reload(); }
   return true;
 }
-async function api(path, body, device = S.udid) {
+async function api(path, body, device = S.udid, signal) {
   const opt = body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+  if (signal) opt.signal = signal;
   opt.headers = { ...(opt.headers || {}), 'X-Ictl-Lang': LANG };
   // 操作只发给本页显示的那台；守护进程已换到别的设备时会被拒绝，不会点到用户没在看的手机上
   if (device && !path.startsWith('/api/updates')) opt.headers['X-Ictl-Device'] = device;
@@ -83,7 +84,9 @@ async function api(path, body, device = S.udid) {
     let msg = '';
     try { msg = (await r.json()).message || ''; } catch { /* 不是 JSON */ }
     if (r.status === 404 && !msg) msg = `viewer ${tr('没有这个接口（')}${path.split('?')[0]}${tr('）')}`;
-    throw new Error(msg || `${tr('请求失败（')}HTTP ${r.status}${tr('）')}`);
+    const err = new Error(msg || `${tr('请求失败（')}HTTP ${r.status}${tr('）')}`);
+    err.status = r.status;
+    throw err;
   }
   return r.json();
 }

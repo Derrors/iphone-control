@@ -28,6 +28,11 @@ Object.assign(EN, { '正在换到 Wi-Fi':'Switching to Wi-Fi', '正在换到 USB
 Object.assign(EN, { '画面已连接 · 等待屏幕尺寸和方向，仅可观看':'Picture connected · waiting for screen dimensions and orientation (view only)', '没有收到设备画面，3 秒后自动重试。':'No picture received. Retrying in 3 seconds.' });
 Object.assign(EN, { '界面语言': 'Language', '没有可用的 AI': 'No AI available' });
 Object.assign(EN, {
+  '未能确认操作结果：': 'Could not confirm the result: ',
+  '暂时无法确认任务状态，连接恢复后会重新同步。': 'Task status unknown. It will sync when the connection returns.',
+  '正在停止…': 'Stopping…'
+});
+Object.assign(EN, {
   '你补充：': 'You added: ', '等 AI 下一步时送达': 'Reaches the AI at its next step', '已送达 AI': 'Delivered to the AI',
   '没送到：任务已结束': 'Not delivered: the task ended', '发给 AI': 'Send to the AI',
   '补充给 AI：它下一步时会看到，例如「用第二个账号」': 'Tell the AI: it sees this at its next step, e.g. “use the second account”',

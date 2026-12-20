@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
-import { viewerPage } from './page.mjs';
+import { bootViewer, viewerPage } from './page.mjs';
 
 const html = viewerPage();
 
@@ -110,31 +110,6 @@ test('a task list from the info poll is used as it is', async () => {
   assert.equal(wantsTasks(), false, 'following one now: the poll stops asking');
 });
 
-// While a step waits for the user they can take over first; the question stays and can be answered then or after
-test('a step waiting for the user can be answered after taking over', () => {
-  const step = { id: 3, status: 'waiting', confirm: { action: '发送消息' } };
-  const t = { id: 't1', source: 'live', status: 'waiting', steps: [{ id: 1, status: 'ok' }, step] };
-  const S = { tasks: [t] }, sent = [], shown = [];
-  const context = {
-    S, ACTIVE, tr: String, renderAll: noop, show: m => shown.push(m),
-    activeTask: () => S.tasks.find(x => ACTIVE.includes(x.status)),
-    liveControl: (task, action, body) => sent.push([action, body]),
-  };
-  const { control, answerConfirm } = handlers(['pendingConfirm', 'control', 'answerConfirm'], context);
-  control('takeover');
-  assert.equal(t.status, 'takeover');
-  control('handback');
-  assert.equal(t.status, 'waiting', 'handed back with the question unanswered: waiting again');
-  control('takeover');
-  answerConfirm(true);
-  assert.equal(JSON.stringify(sent.at(-1)), JSON.stringify(['confirm', { step: 3, approve: true }]));
-  assert.equal(step.status, 'running');
-  assert.equal(t.status, 'takeover', 'answered, but still the user\'s until handed back');
-  assert.equal(shown.at(-1), '已批准，交还 AI 后继续执行', 'says it goes on only once handed back');
-  control('handback');
-  assert.equal(t.status, 'running');
-});
-
 // The event stream replays the whole task on each connection: a step's mark is drawn once, not again on reconnecting
 function streams() {
   const made = [];
@@ -147,6 +122,213 @@ function streams() {
   }
   return { made, FakeES };
 }
+
+// Exercise the real controls, API error handling and event handlers together.
+async function livePage(started = true) {
+  const { ctx, S, el } = bootViewer();
+  Object.assign(S, { mode: 'live', udid: 'phone', agent: 'codex' });
+  ctx.EventSource = streams().FakeES;
+  const sent = [], shown = [];
+  ctx.show = text => shown.push(text);
+  ctx.fetch = async (path, init) => {
+    sent.push([path, JSON.parse(init.body)]);
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  if (started) await ctx.adoptTask([{ id: 'abc', state: 'running', owner: 'codex', title: 'Test' }]);
+  return { ctx, S, el, task: S.tasks[0], sent, shown };
+}
+
+test('a failed task control keeps the last server state, confirmation and stream', async () => {
+  const { ctx, task, shown, el } = await livePage();
+  const es = task.es;
+  ctx.fetch = async () => ({ ok: false, status: 503, json: async () => ({ message: 'offline' }) });
+  for (const [state, action] of [['running', 'pause'], ['paused', 'resume'], ['running', 'takeover'], ['takeover', 'handback']]) {
+    es.emit('state', { state });
+    shown.length = 0;
+    await ctx.control(action);
+    assert.equal(task.status, state, action);
+    assert.equal(shown.length, 1);
+    assert.match(shown[0], /^未能确认操作结果：.*offline/);
+  }
+  es.emit('confirm', { step: 3, action: '发送消息', detail: 'test' });
+  ctx.fetch = async () => ({ ok: false, status: 409, json: async () => ({ message: '这一步已经不在等确认了' }) });
+  shown.length = 0;
+  await ctx.answerConfirm(true);
+  assert.equal(task.status, 'waiting');
+  assert.equal(task.steps[0].status, 'waiting');
+  assert.match(shown[0], /^操作没有生效：.*这一步已经不在等确认了/);
+  ctx.fetch = async () => ({ ok: false, status: 503, json: async () => ({ message: 'offline' }) });
+  for (const approve of [true, false]) {
+    await ctx.answerConfirm(approve);
+    assert.equal(task.status, 'waiting');
+    assert.equal(task.steps[0].status, 'waiting');
+  }
+  ctx.fetch = async () => { throw new TypeError('disconnected'); };
+  await ctx.stopTask();
+  assert.equal(task.status, 'waiting');
+  assert.equal(el('runbar').hidden, false);
+  assert.notEqual(es.readyState, ctx.EventSource.CLOSED);
+  es.emit('state', { state: 'takeover' });
+  assert.equal(task.status, 'takeover');
+});
+
+test('a step waiting for the user can be answered after taking over', async () => {
+  const { ctx, task, sent, shown, el } = await livePage();
+  const es = task.es;
+  es.emit('confirm', { step: 3, action: '发送消息', detail: 'test' });
+  await ctx.control('takeover');
+  es.emit('state', { state: 'takeover' });
+  assert.match(el('runbar').innerHTML, /data-action="goto-confirm"/);
+  await ctx.control('handback');
+  es.emit('state', { state: 'waiting' });
+  assert.equal(task.steps[0].status, 'waiting');
+  await ctx.control('takeover');
+  es.emit('state', { state: 'takeover' });
+  await ctx.answerConfirm(true);
+  assert.deepEqual(sent.at(-1), ['/api/agent/tasks/abc/confirm', { step: 3, approve: true }]);
+  es.emit('step', { id: 3, status: 'ok' });
+  assert.equal(task.steps[0].status, 'ok');
+  assert.equal(task.status, 'takeover');
+  assert.doesNotMatch(el('runbar').innerHTML, /data-action="goto-confirm"/, 'step completion clears goto-confirm during takeover');
+  assert.equal(shown.at(-1), '已批准，交还 AI 后继续执行');
+  await ctx.control('handback');
+  es.emit('state', { state: 'running' });
+  assert.equal(task.status, 'running');
+});
+
+test('a late control reply cannot overwrite newer events or report success after done', async () => {
+  const { ctx, task, shown } = await livePage();
+  const reply = Promise.withResolvers();
+  ctx.fetch = () => reply.promise;
+  const pause = ctx.control('pause');
+  assert.equal(task.status, 'running');
+  task.es.emit('state', { state: 'paused' });
+  task.es.emit('done', { ok: true, summary: 'finished' });
+  reply.resolve({ ok: true, json: async () => ({ ok: true }) });
+  await pause;
+  assert.equal(task.status, 'success');
+  assert.equal(shown.at(-1), 'AI 任务已完成');
+});
+
+test('stop while starting waits for the task id, then follows the stream through done', async () => {
+  const { ctx, S, sent, el } = await livePage(false);
+  const start = Promise.withResolvers(), send = ctx.fetch;
+  ctx.fetch = (path, init) => path === '/api/agent/tasks' ? start.promise : send(path, init);
+  ctx.startTask('test');
+  const pause = ctx.control('pause');
+  const task = S.tasks[0], stop = ctx.stopTask();
+  await ctx.stopTask(); // repeated click while waiting for the id
+  assert.equal(task.status, 'running');
+  start.resolve({ ok: true, json: async () => ({ ok: true, id: 'new' }) });
+  await Promise.all([pause, stop]);
+  assert.deepEqual(sent, [['/api/agent/tasks/new/stop', {}]]);
+  assert.notEqual(task.es.readyState, ctx.EventSource.CLOSED);
+  task.es.emit('done', { stopped: true, summary: 'cancelled' });
+  assert.equal(task.status, 'stopped');
+  assert.equal(task.summary, 'cancelled');
+  assert.equal(el('runbar').hidden, true);
+});
+
+test('a stop dialog cannot stop the task that replaced its original target', async () => {
+  const { ctx, task, sent, el } = await livePage();
+  const button = el('test-stop');
+  button.dataset.action = 'stop';
+  button.dispatchEvent({ type: 'click' });
+  assert.equal(el('stop-dialog').open, true);
+  task.es.emit('done', { ok: true, summary: 'finished' });
+  await ctx.adoptTask([{ id: 'next', state: 'running', owner: 'codex', title: 'Next' }]);
+  el('stop-confirm').dispatchEvent({ type: 'click' });
+  assert.deepEqual(sent, []);
+  assert.equal(el('runbar').hidden, false);
+});
+
+test('an unreachable task list leaves the task available for reattachment', async () => {
+  const { ctx, task } = await livePage();
+  const old = task.es;
+  old.close();
+  ctx.setTimeout = fn => fn(); // run the reconnect delays immediately
+  ctx.fetch = async () => { throw new TypeError('disconnected'); };
+  await ctx.streamClosed(task, task.remoteId);
+  assert.equal(task.status, 'running');
+  assert.equal(task.reattach, true);
+  await ctx.adoptTask([{ id: task.remoteId, state: 'paused' }]);
+  assert.notEqual(task.es, old);
+  task.es.emit('state', { state: 'paused' });
+  assert.equal(task.status, 'paused');
+});
+
+test('reattach after streamClosed recovers while state SSE stays open and preserves lost-stream summary', async () => {
+  const { ctx, S, task } = await livePage();
+  // Open /api/events SSE (simulating healthy state stream whose deduplicated tasks channel stays quiet).
+  const created = [];
+  const BaseES = ctx.EventSource;
+  ctx.EventSource = class extends BaseES {
+    constructor(url) { super(url); created.push(this); }
+  };
+  ctx.startStateEvents();
+  const stateEs = created.find(e => e.url.startsWith('/api/events'));
+  assert.ok(stateEs, 'state SSE opened');
+  stateEs.on.open();
+
+  const oldEs = task.es;
+  oldEs.close();
+  const origSetTimeout = ctx.setTimeout;
+  ctx.setTimeout = fn => fn();
+  ctx.fetch = async () => { throw new TypeError('disconnected'); };
+  await ctx.streamClosed(task, task.remoteId);
+  assert.equal(task.reattach, true);
+
+  // Even while state SSE remains open with no new `tasks` event, pollInfo reattaches once /api/agent/tasks recovers.
+  let taskListFetches = 0;
+  ctx.setTimeout = () => 0; // don't recurse pollInfo timer
+  ctx.fetch = async path => {
+    if (path === '/api/agent/tasks') {
+      taskListFetches++;
+      return { ok: true, json: async () => ({ tasks: [{ id: task.remoteId, state: 'running' }] }) };
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  await ctx.pollInfo();
+  assert.equal(taskListFetches, 1, 'pollInfo polled /api/agent/tasks for pending reattach while state SSE was open');
+  assert.equal(task.reattach, false);
+  assert.notEqual(task.es, oldEs);
+
+  // A stale streamClosed referencing the replaced EventSource must not open a duplicate stream or re-flag reattach.
+  const currentEs = task.es;
+  ctx.setTimeout = fn => fn();
+  ctx.fetch = async () => { throw new TypeError('stale'); };
+  await ctx.streamClosed(task, task.remoteId, 0, oldEs);
+  assert.equal(task.es, currentEs);
+  assert.equal(task.reattach, false);
+
+  // If the daemon forgot the task after stream loss, adoptTask uses the stream-lost summary (not page-reload copy).
+  currentEs.close();
+  await ctx.streamClosed(task, task.remoteId);
+  assert.equal(task.reattach, true);
+  await ctx.adoptTask([]);
+  assert.equal(task.status, 'stopped');
+  assert.equal(task.summary, '和这个任务的事件流断开了，页面不再跟踪它的进度。');
+  assert.equal(S.tasks.some(t => t.reattach), false);
+  ctx.setTimeout = origSetTimeout;
+});
+
+test('runLive passes a timeout signal and fails cleanly if start returns no task id', async () => {
+  const { ctx, S, el } = await livePage(false);
+  let sawSignal = false;
+  ctx.fetch = async (path, init) => {
+    if (path === '/api/agent/tasks') {
+      sawSignal = !!init.signal;
+      return { ok: true, json: async () => ({ ok: true }) };
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  ctx.startTask('test');
+  const task = S.tasks[0];
+  await task.starting;
+  assert.equal(sawSignal, true, 'start request carries AbortSignal timeout');
+  assert.equal(task.status, 'failed');
+  assert.equal(el('runbar').hidden, true);
+});
 
 test('a step mark is drawn once however often the stream replays it', () => {
   const { made, FakeES } = streams();

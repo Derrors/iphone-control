@@ -278,6 +278,8 @@ mod tests {
 
     fn local_client() -> Client {
         // Test servers are loopback only, independent of the developer's proxy environment.
+        // rustls 0.23.48+ deprecated ring::default_provider (no PQ support); intentionally kept per Cargo.toml.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap()
     }

@@ -332,7 +332,9 @@ fn main() -> anyhow::Result<()> {
     // 命名实例再叠上它自己的登记（instances/<名字>.env）。只连本机的 MCP 服务（`mcp --local`，控制台给它的 agent 起的
     // `mcp --task-token-file`）不读连别处用的地址和实例名：读了会连到别处，或者和这个参数冲突、服务起不来
     let named = envfile::load_into_process(&invocation(std::env::args_os().skip(1)))?;
-    // 依赖树里 rustls 的 ring 和 aws-lc-rs 都开着，不装默认 provider 的话第一个 HTTPS 请求就 panic
+    // 依赖树里 rustls 的 ring 和 aws-lc-rs 都开着，不装默认 provider 的话第一个 HTTPS 请求就 panic；
+    // rustls 0.23.48 起因不支持后量子算法废弃了 ring::default_provider，这里有意沿用 ring（见 Cargo.toml）
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
     // Parse CLI and restore SIGPIPE before spawning any Tokio worker threads (also matches restore_sigpipe's SAFETY).

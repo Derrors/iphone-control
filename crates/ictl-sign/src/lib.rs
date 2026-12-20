@@ -948,9 +948,15 @@ mod tests {
         let _ = stream.shutdown().await;
     }
 
+    fn install_ring_provider() {
+        // rustls 0.23.48+ deprecated ring::default_provider (no PQ support); intentionally kept per Cargo.toml.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+
     #[tokio::test]
     async fn anisette_v3_transient_client_info_glitch_recovers_via_retry() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_ring_provider();
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_path_buf();
         write_provisioned_anisette_state(&dir);
@@ -998,7 +1004,7 @@ mod tests {
 
     #[tokio::test]
     async fn anisette_v3_get_headers_errors_and_timeouts_return_transient_without_panicking() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_ring_provider();
 
         // Scenario A & B: /v3/get_headers returns 503 HTML, then a non--45061 GetHeadersError JSON.
         // Upstream omnisette panicked on both (remote_anisette_v3.rs L266 & L521); verify both become SignError::Transient.
@@ -1088,7 +1094,7 @@ mod tests {
         use std::time::SystemTime;
         use tokio::sync::Mutex;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_ring_provider();
 
         // Grab an unused local port and drop the listener so connection attempts fail immediately without internet.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1173,7 +1179,7 @@ mod tests {
         use std::time::SystemTime;
         use tokio::sync::Mutex;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_ring_provider();
 
         let mut bad_headers = HashMap::new();
         bad_headers.insert("X-Bad\r\nHeader".into(), "value".into());
@@ -1228,7 +1234,7 @@ mod tests {
         use std::time::SystemTime;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_ring_provider();
 
         // 1. `parse_response` with a valid plist missing `"Response"` returns `Error::Parse`.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

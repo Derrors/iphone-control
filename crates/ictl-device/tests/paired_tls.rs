@@ -41,6 +41,8 @@ fn acceptor(
     presented: CertificateDer<'static>,
     signing_key: &KeyPair,
 ) -> TlsAcceptor {
+    // rustls 0.23.48+ deprecated ring::default_provider (no PQ support); intentionally kept per Cargo.toml
+    #[allow(deprecated)]
     let provider = Arc::new(ring::default_provider());
     let key =
         provider.key_provider.load_private_key(PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into()).unwrap();

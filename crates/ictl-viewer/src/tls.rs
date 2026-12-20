@@ -217,7 +217,7 @@ fn acceptor(cert_pem: &[u8], key_pem: &[u8], path: &Path) -> anyhow::Result<(tok
     };
     let fingerprint = fingerprint(first);
     let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| anyhow::anyhow!("key: {e:?}"))?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = ring_provider();
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
@@ -227,6 +227,12 @@ fn acceptor(cert_pem: &[u8], key_pem: &[u8], path: &Path) -> anyhow::Result<(tok
         })?;
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok((tokio_rustls::TlsAcceptor::from(Arc::new(cfg)), fingerprint))
+}
+
+fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    // rustls 0.23.48+ deprecated ring::default_provider (no PQ support); intentionally kept per Cargo.toml.
+    #[allow(deprecated)]
+    Arc::new(rustls::crypto::ring::default_provider())
 }
 
 fn stamp(p: &Path) -> Option<(SystemTime, u64, u64)> {
@@ -618,7 +624,7 @@ mod tests {
         let mut roots = rustls::RootCertStore::empty();
         let pem = std::fs::read(&tls.cert).unwrap();
         roots.add(CertificateDer::pem_slice_iter(&pem).next().unwrap().unwrap()).unwrap();
-        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let cfg = rustls::ClientConfig::builder_with_provider(ring_provider())
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_root_certificates(roots)

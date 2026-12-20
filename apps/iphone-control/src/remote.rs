@@ -51,7 +51,9 @@ impl Remote {
                 "Another machine's viewer takes https:// (tokens aren't sent in the clear): {url}"
             ));
         }
-        // reqwest is built without a crypto provider of its own (main installs ring; so does this, for tests)
+        // reqwest is built without a crypto provider of its own (main installs ring; so does this, for tests);
+        // rustls 0.23.48+ deprecated ring::default_provider (no PQ support), intentionally kept per Cargo.toml
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         // the viewer is on this network: never through a proxy from the environment. Redirects aren't followed: the
         // tokens would go along to wherever it points
@@ -414,6 +416,7 @@ mod tests {
         });
         // as `Remote::new` does: a client built without a crypto provider panics, unless another test happened to
         // install one first in this process
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let resp = client.get(format!("http://{addr}/")).send().await.unwrap();

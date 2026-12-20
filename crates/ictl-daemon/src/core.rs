@@ -268,7 +268,9 @@ impl AxRestartCooldown {
             None => true,
             Some(t) if now.saturating_duration_since(t) >= cooldown => true,
             Some(_) => match kind {
-                ictl_device::AxStuckKind::Unanswered => self.answered_since_restart,
+                ictl_device::AxStuckKind::Unanswered | ictl_device::AxStuckKind::HandshakeUnanswered => {
+                    self.answered_since_restart
+                }
                 ictl_device::AxStuckKind::EmptyTree => false,
             },
         };
@@ -649,7 +651,9 @@ impl Daemon {
     /// Creates a [`Device`] handle for `ep`, carrying any cached Wi-Fi pairing record from this daemon's discovery.
     pub(crate) fn device_from_endpoint(&self, ep: &Endpoint) -> Device {
         let discovery = self.discovery();
-        Device::from_endpoint_with(ep, discovery.as_ref()).with_display_wish(self.display_wish())
+        Device::from_endpoint_with(ep, discovery.as_ref())
+            .with_display_wish(self.display_wish())
+            .with_ax_request_timeout(self.cfg.ax_request_timeout)
     }
 
     /// Whether an action was done in the last `within`, or one waits for the device lock: slow background requests

@@ -19,7 +19,6 @@ use super::observe;
 use super::*;
 use crate::config::IosBackend;
 
-pub(crate) use ax::AX_WAIT;
 pub(crate) use ax::display_size_to_record;
 
 /// See [`IosBackend::drives_natively`]

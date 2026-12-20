@@ -54,6 +54,8 @@ pub struct Config {
     pub wifi_handoff: Duration,
     /// How long an idle HID session (screen media stream) stays open after the last touch (`IPHONE_CONTROL_HID_IDLE_SECS`)
     pub hid_idle: Duration,
+    /// Per-request reply timeout for iOS 27+ native `remoteAXService` calls (`IPHONE_CONTROL_AX_TIMEOUT_MS`)
+    pub ax_request_timeout: Duration,
     /// Native control: a tap by text whose target the last read had goes by that read once the target, asked alone,
     /// and the element on top at the tap point check out (`IPHONE_CONTROL_TAP_KNOWN`, off by default)
     pub tap_known: bool,
@@ -204,6 +206,8 @@ fn passcode_name(udid: &str) -> String {
 
 const MIN_HID_IDLE_SECS: u64 = 10;
 const MAX_HID_IDLE_SECS: u64 = 3600;
+const MIN_AX_TIMEOUT_MS: u64 = 1_000;
+const MAX_AX_TIMEOUT_MS: u64 = 60_000;
 const MAX_RESIGN_MIN_DAYS: u64 = 3650;
 const MIN_RESIGN_CHECK_HOURS: u64 = 1;
 const MAX_RESIGN_CHECK_HOURS: u64 = 24 * 365;
@@ -240,6 +244,35 @@ pub(crate) fn parse_hid_idle_secs(v: Option<&str>) -> Duration {
                 crate::supervise::HID_IDLE.as_secs()
             );
             crate::supervise::HID_IDLE
+        }
+    }
+}
+
+/// Parses `IPHONE_CONTROL_AX_TIMEOUT_MS`: defaults to [`ictl_ax::session::REQUEST_TIMEOUT`] (4000 ms) when unset or
+/// invalid, and clamps to `1000..=60000` ms (logging a warning on invalid or out-of-range values).
+pub fn parse_ax_timeout_ms(v: Option<&str>) -> Duration {
+    let default = ictl_ax::session::REQUEST_TIMEOUT;
+    let Some(raw) = v.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default;
+    };
+    match raw.parse::<u64>() {
+        Ok(n) => {
+            let clamped = n.clamp(MIN_AX_TIMEOUT_MS, MAX_AX_TIMEOUT_MS);
+            if clamped != n {
+                tracing::warn!(
+                    "{}={raw} out of range ({MIN_AX_TIMEOUT_MS}..={MAX_AX_TIMEOUT_MS}), clamped to {clamped}ms",
+                    crate::protocol::env::AX_TIMEOUT_MS
+                );
+            }
+            Duration::from_millis(clamped)
+        }
+        Err(_) => {
+            tracing::warn!(
+                "{}={raw} is not a valid integer, using default {}ms",
+                crate::protocol::env::AX_TIMEOUT_MS,
+                default.as_millis()
+            );
+            default
         }
     }
 }
@@ -293,6 +326,7 @@ impl Config {
                 MAX_WIFI_HANDOFF_SECS,
             ),
             hid_idle: parse_hid_idle_secs(env(crate::protocol::env::HID_IDLE_SECS).as_deref()),
+            ax_request_timeout: parse_ax_timeout_ms(env(crate::protocol::env::AX_TIMEOUT_MS).as_deref()),
             tap_known: switched_on(env(crate::protocol::env::TAP_KNOWN).as_deref()),
             type_keys: KeyLayout::parse(env(crate::protocol::env::TYPE_KEYS).as_deref()),
             // the daemon's own tests never browse the network nor hold a phone's heartbeat
@@ -340,6 +374,7 @@ impl Config {
             session_check: Duration::from_secs(24 * 3600),
             wifi_handoff: Duration::from_secs(30),
             hid_idle: crate::supervise::HID_IDLE,
+            ax_request_timeout: ictl_ax::session::REQUEST_TIMEOUT,
             tap_known: false,
             type_keys: None,
             own_wifi_discovery: false,
@@ -865,6 +900,19 @@ mod tests {
         assert_eq!(parse_hid_idle_secs(Some("0")), Duration::from_secs(MIN_HID_IDLE_SECS));
         assert_eq!(parse_hid_idle_secs(Some("5")), Duration::from_secs(MIN_HID_IDLE_SECS));
         assert_eq!(parse_hid_idle_secs(Some("99999")), Duration::from_secs(MAX_HID_IDLE_SECS));
+    }
+
+    #[test]
+    fn ax_timeout_ms_defaults_and_clamps() {
+        let default = ictl_ax::session::REQUEST_TIMEOUT;
+        assert_eq!(default, Duration::from_secs(4));
+        assert_eq!(parse_ax_timeout_ms(None), default);
+        assert_eq!(parse_ax_timeout_ms(Some("")), default);
+        assert_eq!(parse_ax_timeout_ms(Some("not-a-number")), default);
+        assert_eq!(parse_ax_timeout_ms(Some(" 8500 ")), Duration::from_millis(8500));
+        assert_eq!(parse_ax_timeout_ms(Some("0")), Duration::from_millis(MIN_AX_TIMEOUT_MS));
+        assert_eq!(parse_ax_timeout_ms(Some("500")), Duration::from_millis(MIN_AX_TIMEOUT_MS));
+        assert_eq!(parse_ax_timeout_ms(Some("120000")), Duration::from_millis(MAX_AX_TIMEOUT_MS));
     }
 
     #[test]

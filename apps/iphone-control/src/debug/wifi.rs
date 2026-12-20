@@ -64,7 +64,10 @@ pub(super) async fn run(
     let _lease = super::claim_debug_device(data_dir, &endpoint.udid)?;
     let wish =
         ictl_device::display::DisplayWish::parse(std::env::var(ictl_daemon::protocol::env::DISPLAY).ok().as_deref());
-    let device = Device::from_endpoint(endpoint).with_display_wish(wish);
+    let ax_timeout = ictl_daemon::config::parse_ax_timeout_ms(
+        std::env::var(ictl_daemon::protocol::env::AX_TIMEOUT_MS).ok().as_deref(),
+    );
+    let device = Device::from_endpoint(endpoint).with_display_wish(wish).with_ax_request_timeout(ax_timeout);
     anyhow::ensure!(device.paired().await?, "No pairing record for this device");
     let started = Instant::now();
     let info = device.info().await?;

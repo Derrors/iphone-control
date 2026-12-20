@@ -30,7 +30,6 @@ use crate::notify::Event;
 use crate::protocol::{Delivery, FailureStage};
 use crate::protocol::{ElementData, StatusData};
 use crate::protocol::{Response, TouchPhase};
-pub(crate) use native::AX_WAIT;
 use observe::*;
 pub(crate) use observe::{Repeats, Seen};
 

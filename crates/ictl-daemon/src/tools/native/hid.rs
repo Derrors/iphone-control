@@ -1,7 +1,6 @@
 //! Native HID gestures, Home, text typing/replacing, and paste prompt handling.
 
 use super::super::*;
-use super::AX_WAIT;
 
 /// After Cmd-V: how long for the text to show in the field, answering the paste prompt meanwhile
 const PASTE_WAIT: Duration = Duration::from_secs(5);
@@ -900,7 +899,7 @@ impl Daemon {
         let (before, app, target, old) = match known {
             Some((app, object, state)) => (None, Some(app), object, state.text),
             None => {
-                let before = self.ax_snapshot(g, AX_WAIT, false).await.map_err(Error::preflight)?;
+                let before = self.ax_snapshot(g, self.ax_wait(), false).await.map_err(Error::preflight)?;
                 if !keyboard_up(&self.snapshot_tree(g, &before).await.map_err(Error::preflight)?) {
                     return Err(Error::preflight(ictl_l10n::tr!(
                         "屏幕上没有键盘，先点一下要替换的输入框",
@@ -937,7 +936,7 @@ impl Daemon {
                     async {
                         let before = match before {
                             Some(b) => b,
-                            None => self.ax_snapshot(g, AX_WAIT, false).await.map_err(|e| {
+                            None => self.ax_snapshot(g, self.ax_wait(), false).await.map_err(|e| {
                                 if keys_sent {
                                     Error::action(Delivery::Sent, FailureStage::Send, e)
                                 } else {
@@ -1005,7 +1004,7 @@ impl Daemon {
     async fn native_field_emptied(&self, g: &mut Inner, target: ictl_ax::ObjectRef) -> crate::error::Result<Pasted> {
         let deadline = Instant::now() + CLEAR_WAIT;
         loop {
-            let screen = self.ax_snapshot(g, AX_WAIT, false).await?;
+            let screen = self.ax_snapshot(g, self.ax_wait(), false).await?;
             let seen = replacement_seen(&screen, target, "");
             if seen == Pasted::Typed || Instant::now() >= deadline {
                 return Ok(seen);
@@ -1015,7 +1014,7 @@ impl Daemon {
     }
 
     async fn collapse_field_selection(&self, g: &mut Inner, target: ictl_ax::ObjectRef) -> crate::error::Result<()> {
-        let screen = self.ax_snapshot(g, AX_WAIT, true).await?;
+        let screen = self.ax_snapshot(g, self.ax_wait(), true).await?;
         if focused_text_field(&screen).and_then(|f| f.object) != Some(target)
             || self.snapshot_tree(g, &screen).await?.alert().is_some()
         {
@@ -1084,7 +1083,9 @@ impl Daemon {
 /// frontmost app") and disconnects so polling continues as `Ok(None)`.
 pub(super) fn frontmost_retry_to_paste_err(err: super::ax::AxRetryErr) -> Option<super::ax::AxRetryErr> {
     match err {
-        super::ax::AxRetryErr::Op(DeviceError::AxUnanswered(_) | DeviceError::AxEmpty(_) | DeviceError::Timeout(_))
+        super::ax::AxRetryErr::Op(
+            DeviceError::AxUnanswered { .. } | DeviceError::AxEmpty(_) | DeviceError::Timeout(_),
+        )
         | super::ax::AxRetryErr::Tunnel(_) => Some(err),
         super::ax::AxRetryErr::NotConnected => {
             tracing::debug!("paste prompt: the app in front: phone not connected");
@@ -1146,7 +1147,7 @@ impl PastePromptOps for DaemonPastePromptOps<'_> {
     async fn snapshot_app_with_overlays(
         &mut self,
     ) -> std::result::Result<ictl_device::ax::AxScreen, super::ax::AxRetryErr> {
-        self.daemon.ax_snapshot_typed(self.g, AX_WAIT, true, false).await
+        self.daemon.ax_snapshot_typed(self.g, self.daemon.ax_wait(), true, false).await
     }
 
     async fn fetch_overlays(&mut self, app_pid: i64) -> Option<ictl_device::ax::AxOverlays> {
@@ -1249,7 +1250,7 @@ impl KeyVerifyOps for KeysBack<'_> {
             return Some(FieldState::from_element(&f));
         }
         // the field asked alone doesn't say: the screen's focused field, if it is this one
-        let s = self.daemon.ax_snapshot(self.g, AX_WAIT, false).await.ok()?;
+        let s = self.daemon.ax_snapshot(self.g, self.daemon.ax_wait(), false).await.ok()?;
         focused_text_field(&s).filter(|f| f.object == Some(self.object)).map(FieldState::from_element)
     }
 
@@ -1306,7 +1307,7 @@ impl NativePasteOps for DaemonNativeTypeOps<'_> {
         &mut self,
         overlays: bool,
     ) -> crate::error::Result<std::result::Result<(ictl_device::ax::AxScreen, Tree), super::ax::AxRetryErr>> {
-        match self.daemon.ax_snapshot_typed(self.g, AX_WAIT, overlays, false).await {
+        match self.daemon.ax_snapshot_typed(self.g, self.daemon.ax_wait(), overlays, false).await {
             Ok(s) => {
                 let tree = self.daemon.snapshot_tree(self.g, &s).await.map_err(Error::readback)?;
                 Ok(Ok((s, tree)))
@@ -1337,7 +1338,7 @@ impl NativeTypeOps for DaemonNativeTypeOps<'_> {
         if let Some(cached) = self.initial_preflight.take() {
             return Ok(cached);
         }
-        let before = self.daemon.ax_snapshot(self.g, AX_WAIT, false).await.map_err(Error::preflight)?;
+        let before = self.daemon.ax_snapshot(self.g, self.daemon.ax_wait(), false).await.map_err(Error::preflight)?;
         let tree = self.daemon.snapshot_tree(self.g, &before).await.map_err(Error::preflight)?;
         Ok((before, tree))
     }

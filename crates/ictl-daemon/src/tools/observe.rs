@@ -24,7 +24,7 @@ impl Daemon {
         }
         let tree = match self.route(g) {
             Route::Wda { client: w, .. } => w.tree().await?,
-            Route::Native => Box::pin(self.ax_tree(g, super::native::AX_WAIT)).await?,
+            Route::Native => Box::pin(self.ax_tree(g, self.ax_wait())).await?,
             Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
         };
         g.cache.elements = Some((Instant::now(), tree.clone()));
@@ -42,7 +42,7 @@ impl Daemon {
         let (tree, screen, cacheable) = match self.route(g) {
             Route::Wda { client: w, .. } => (w.tree().await?, None, true),
             Route::Native => {
-                let s = Box::pin(self.ax_snapshot(g, super::native::AX_WAIT, false)).await?;
+                let s = Box::pin(self.ax_snapshot(g, self.ax_wait(), false)).await?;
                 let tree = self.snapshot_tree(g, &s).await?;
                 (tree, Some(s), false)
             }

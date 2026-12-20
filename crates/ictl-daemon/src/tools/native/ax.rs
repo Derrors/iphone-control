@@ -2,8 +2,9 @@
 
 use super::super::*;
 
-/// A read of the screen waits at most this long for a tree (the first one of a session comes in about a second)
-pub(crate) const AX_WAIT: Duration = Duration::from_secs(5);
+/// Minimum frontmost-app poll wait for a screen read (the first one of a session comes in about a second);
+/// expanded by [`Daemon::ax_wait`] whenever `IPHONE_CONTROL_AX_TIMEOUT_MS` is configured larger.
+const AX_WAIT: Duration = Duration::from_secs(5);
 /// 无障碍服务不应答时，同一台设备这么久内最多重启一次 axauditd：重启了还不行就照常报错，不反复结束它
 pub(crate) const AX_RESTART_EVERY: Duration = Duration::from_secs(60);
 /// After an action, the screen is first read this long after it started: an app reacts to a tap within about
@@ -52,9 +53,15 @@ impl AxRetryErr {
 pub(super) trait AxRetryOps<Out> {
     fn attempt(
         &mut self,
+        confirming: bool,
     ) -> impl std::future::Future<Output = std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError>>;
     fn record_ax_success(&mut self);
     fn drop_tunnel(&mut self) -> impl std::future::Future<Output = ()>;
+    /// Whether a request-level `AxUnanswered` timeout should be confirmed with one fresh-session retry before killing
+    /// `axauditd` (disabled for background polls that don't restart `axauditd` anyway).
+    fn may_confirm_unanswered(&self) -> bool {
+        true
+    }
     fn restart_stuck_ax(
         &mut self,
         kind: ictl_device::AxStuckKind,
@@ -67,17 +74,22 @@ pub(super) trait AxRetryOps<Out> {
 ///   answered since the previous restart.
 /// - Dead tunnels (`DeviceError::is_tunnel_closed`) and tunnel/write timeouts (`super::tunnel_needs_rebuild`) drop and
 ///   rebuild the tunnel once without restarting `axauditd`.
-/// - Stuck service errors (`DeviceError::AxUnanswered` / `DeviceError::AxEmpty`) restart `axauditd` once when
-///   `restart_stuck` is true, passing the typed [`ictl_device::AxStuckKind`] for cooldown policy.
+/// - Live request timeouts (`AxStuckKind::Unanswered`) retry once on a fresh AX session before restarting `axauditd`
+///   so a busy foreground app's main thread stalling for a few seconds does not kill a healthy `axauditd` (#416).
+/// - Confirmed unanswered timeouts, full handshake timeouts (`AxStuckKind::HandshakeUnanswered`), and empty-tree
+///   errors (`AxStuckKind::EmptyTree`) restart `axauditd` once when `restart_stuck` is true, passing the typed
+///   [`ictl_device::AxStuckKind`] for cooldown policy.
 /// - All other errors (including single-stream peer resets) return immediately without dropping the tunnel or
 ///   restarting `axauditd`.
 pub(super) async fn run_ax_retry<Out, Ops: AxRetryOps<Out>>(
     restart_stuck: bool,
     mut ops: Ops,
 ) -> std::result::Result<Out, AxRetryErr> {
-    let (mut restarted, mut rebuilt) = (false, false);
+    let (mut restarted, mut rebuilt, mut confirmed_unanswered) = (false, false, false);
+    let mut confirming_next = false;
     loop {
-        let r = match ops.attempt().await {
+        let confirming = std::mem::take(&mut confirming_next);
+        let r = match ops.attempt(confirming).await {
             Ok(r) => r,
             Err(e) => return Err(AxRetryErr::Tunnel(e)),
         };
@@ -101,10 +113,23 @@ pub(super) async fn run_ax_retry<Out, Ops: AxRetryOps<Out>>(
             && let Some((kind, why)) = e.ax_stuck()
             && restart_stuck
             && !restarted
-            && ops.restart_stuck_ax(kind, &why.to_string()).await
         {
-            restarted = true;
-            continue;
+            if kind.confirm_before_restart() && !confirmed_unanswered && ops.may_confirm_unanswered() {
+                confirmed_unanswered = true;
+                confirming_next = true;
+                tracing::info!(
+                    "{}",
+                    ictl_l10n::log_trf!(
+                        "无障碍服务请求超时（{why}），重连后再试一次（暂不重启 axauditd）",
+                        "Accessibility request timed out ({why}), reconnecting and trying once more before restarting axauditd"
+                    )
+                );
+                continue;
+            }
+            if ops.restart_stuck_ax(kind, &why.to_string()).await {
+                restarted = true;
+                continue;
+            }
         }
         return match r {
             Ok(out) => {
@@ -125,7 +150,11 @@ pub(super) fn ax_restart_log_message(why: &str) -> String {
 
 trait AxCall {
     type Out;
-    fn run<'t>(&mut self, t: &'t mut Tunnel) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't;
+    fn run<'t>(
+        &mut self,
+        t: &'t mut Tunnel,
+        connect_wait: Option<Duration>,
+    ) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't;
 }
 
 struct DaemonAxRetryOps<'a, C> {
@@ -136,9 +165,13 @@ struct DaemonAxRetryOps<'a, C> {
 }
 
 impl<C: AxCall> AxRetryOps<C::Out> for DaemonAxRetryOps<'_, C> {
-    async fn attempt(&mut self) -> std::result::Result<ictl_device::Result<C::Out>, ictl_device::DeviceError> {
+    async fn attempt(
+        &mut self,
+        confirming: bool,
+    ) -> std::result::Result<ictl_device::Result<C::Out>, ictl_device::DeviceError> {
         let t = self.daemon.ensure_tunnel(self.g, &self.device).await?;
-        let r = self.call.run(t).await;
+        let connect_wait = confirming.then(|| t.ax_request_timeout());
+        let r = self.call.run(t, connect_wait).await;
         if r.is_err() {
             t.close_ax().await;
         }
@@ -154,6 +187,10 @@ impl<C: AxCall> AxRetryOps<C::Out> for DaemonAxRetryOps<'_, C> {
         self.daemon.drop_tunnel(self.g).await;
     }
 
+    fn may_confirm_unanswered(&self) -> bool {
+        !crate::core::in_background()
+    }
+
     async fn restart_stuck_ax(&mut self, kind: ictl_device::AxStuckKind, why: &str) -> bool {
         Box::pin(self.daemon.restart_stuck_ax(self.g, &self.device, kind, why)).await
     }
@@ -166,8 +203,18 @@ struct AxScreenCall {
 
 impl AxCall for AxScreenCall {
     type Out = ictl_device::ax::AxScreen;
-    fn run<'t>(&mut self, t: &'t mut Tunnel) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't {
-        t.ax_screen(self.wait, self.overlays)
+    fn run<'t>(
+        &mut self,
+        t: &'t mut Tunnel,
+        connect_wait: Option<Duration>,
+    ) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't {
+        let (wait, overlays) = (self.wait, self.overlays);
+        async move {
+            match connect_wait {
+                Some(cw) => t.ax_screen_with_connect(wait, overlays, cw).await,
+                None => t.ax_screen(wait, overlays).await,
+            }
+        }
     }
 }
 
@@ -175,8 +222,18 @@ struct AxAlertCall(Duration);
 
 impl AxCall for AxAlertCall {
     type Out = ictl_device::ax::AxScreen;
-    fn run<'t>(&mut self, t: &'t mut Tunnel) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't {
-        t.ax_system_alert(self.0)
+    fn run<'t>(
+        &mut self,
+        t: &'t mut Tunnel,
+        connect_wait: Option<Duration>,
+    ) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't {
+        let wait = self.0;
+        async move {
+            match connect_wait {
+                Some(cw) => t.ax_system_alert_with_connect(wait, cw).await,
+                None => t.ax_system_alert(wait).await,
+            }
+        }
     }
 }
 
@@ -184,8 +241,18 @@ struct AxFrontmostPidCall(Duration);
 
 impl AxCall for AxFrontmostPidCall {
     type Out = i64;
-    fn run<'t>(&mut self, t: &'t mut Tunnel) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't {
-        t.ax_frontmost_pid(self.0)
+    fn run<'t>(
+        &mut self,
+        t: &'t mut Tunnel,
+        connect_wait: Option<Duration>,
+    ) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't {
+        let wait = self.0;
+        async move {
+            match connect_wait {
+                Some(cw) => t.ax_frontmost_pid_with_connect(wait, cw).await,
+                None => t.ax_frontmost_pid(wait).await,
+            }
+        }
     }
 }
 
@@ -200,9 +267,16 @@ pub(super) enum SpringBoardRotation {
 }
 
 impl Daemon {
+    /// Frontmost-app poll wait for native AX reads: at least [`AX_WAIT`] (5 s), and at least
+    /// `ax_request_timeout + 1 s` so raising `IPHONE_CONTROL_AX_TIMEOUT_MS` is not clamped here.
+    pub(crate) fn ax_wait(&self) -> Duration {
+        AX_WAIT.max(self.cfg.ax_request_timeout + Duration::from_secs(1))
+    }
+
     /// Runs one remoteAXService call on the device tunnel with unified recovery: closes the AX session on any
-    /// error, drops and rebuilds the tunnel once on a tunnel-level timeout, and restarts `axauditd` once (when
-    /// `restart_stuck` is true) on [`ictl_device::DeviceError::AxUnanswered`] or [`ictl_device::DeviceError::AxEmpty`].
+    /// error, drops and rebuilds the tunnel once on a tunnel-level timeout, retries once on a fresh AX session before
+    /// killing `axauditd` on a live request timeout (`AxStuckKind::Unanswered`), and restarts `axauditd` once (when
+    /// `restart_stuck` is true) on persistent [`ictl_device::DeviceError::AxUnanswered`] or [`ictl_device::DeviceError::AxEmpty`].
     async fn with_ax_retry<C: AxCall>(
         &self,
         g: &mut Inner,
@@ -478,7 +552,7 @@ impl Daemon {
 
     /// Single-RTT frontmost app PID query with the unified tunnel/axauditd retry logic.
     pub(super) async fn native_frontmost_pid(&self, g: &mut Inner) -> crate::error::Result<i64> {
-        match self.with_ax_retry(g, true, AxFrontmostPidCall(AX_WAIT)).await {
+        match self.with_ax_retry(g, true, AxFrontmostPidCall(self.ax_wait())).await {
             Ok(pid) => Ok(pid),
             Err(AxRetryErr::NotConnected) => Err(ictl_l10n::tr!("手机未连接", "Phone not connected").into()),
             Err(AxRetryErr::Tunnel(e)) => Err(e.into()),
@@ -609,7 +683,7 @@ impl Daemon {
         }
         let mut snap = match seed {
             Some(s) => s,
-            None => self.ax_snapshot(g, AX_WAIT, false).await?,
+            None => self.ax_snapshot(g, self.ax_wait(), false).await?,
         };
         let mut prev = self.snapshot_tree(g, &snap).await?;
         let now = Instant::now();
@@ -635,7 +709,7 @@ impl Daemon {
             // looks at the picture. Otherwise the tree goes on telling (Settings → General has 12 or 13 elements,
             // fewer while it slides in)
             tokio::time::sleep(Duration::from_millis(150)).await;
-            let again = self.ax_snapshot(g, AX_WAIT, false).await?;
+            let again = self.ax_snapshot(g, self.ax_wait(), false).await?;
             let cur = self.snapshot_tree(g, &again).await?;
             let sparse = cur.elements.len() < VISUAL_SETTLE_BELOW && cur.close_to(&prev, STILL_TOLERANCE);
             (snap, prev) = (again, cur);
@@ -681,7 +755,7 @@ impl Daemon {
                 };
                 return Ok((msg, false, self.with_overlays_or(g, snap, prev).await?));
             }
-            snap = self.ax_snapshot(g, AX_WAIT, false).await?;
+            snap = self.ax_snapshot(g, self.ax_wait(), false).await?;
             let cur = self.snapshot_tree(g, &snap).await?;
             let same = cur.close_to(&prev, STILL_TOLERANCE);
             prev = cur;
@@ -790,7 +864,7 @@ impl Daemon {
 
     /// The frontmost app's elements alone, as a read and as a tree
     async fn ax_app_read(&self, g: &mut Inner) -> crate::error::Result<(ictl_device::ax::AxScreen, Tree)> {
-        let s = self.ax_snapshot(g, AX_WAIT, false).await?;
+        let s = self.ax_snapshot(g, self.ax_wait(), false).await?;
         let (src, size, _) = self.ax_render(g, &s).await?;
         Ok((s, Tree::of(&src, size)))
     }
@@ -858,7 +932,7 @@ impl Daemon {
         // lockdown's last answer, and when (None: it failed)
         let mut lock: Option<(Instant, Option<bool>)> = None;
         loop {
-            let screen = self.ax_snapshot(g, AX_WAIT, true).await?;
+            let screen = self.ax_snapshot(g, self.ax_wait(), true).await?;
             let (src, size, _) = self.ax_render(g, &screen).await?;
             let mut tree = Tree::of(&src, size);
             apply_ax_completeness(&mut tree, &screen);
@@ -905,7 +979,7 @@ impl Daemon {
     /// elements walked) or SpringBoard itself when SpringBoard is in front. Reports system alerts only; app-owned
     /// `UIAlertController` dialogs are reported by settle's `alert_note(&tree)`.
     pub(crate) async fn native_alert(&self, g: &mut Inner) -> crate::error::Result<(String, Option<String>)> {
-        let screen = self.ax_alert_snapshot(g, AX_WAIT).await?;
+        let screen = self.ax_alert_snapshot(g, self.ax_wait()).await?;
         let tree = self.snapshot_tree(g, &screen).await?;
         Ok(match tree.alert().map(|a| a.label.clone()).filter(|l| !l.is_empty()) {
             Some(text) => (alert_msg(&text), Some(text)),

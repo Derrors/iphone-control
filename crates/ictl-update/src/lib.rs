@@ -299,11 +299,12 @@ fn availability_with(
         if !keys {
             return ManualOnly;
         }
-        let signed = [asset.clone(), format!("{asset}.manifest.json"), format!("{asset}.manifest.json.sig")];
+        let manifest = archive::manifest_name(&asset);
+        let signed = [asset, manifest.clone(), format!("{manifest}.sig")];
         return if signed.iter().all(|a| latest.assets.contains(a)) { Available } else { PlatformPending };
     }
-    let base = format!("iphone-control-{}-{platform}", latest.tag);
-    if !latest.assets.contains(&format!("{base}.tar.gz")) {
+    let asset = archive::archive_asset(&version.to_string(), platform);
+    if !latest.assets.contains(&asset) {
         return PlatformPending;
     }
     if method == InstallMethod::Managed {
@@ -315,7 +316,7 @@ fn availability_with(
         // for approval): until both are there the upgrade is pending, not manual. Presence allows the CLI to
         // attempt verified installation; it verifies the exact manifest bytes, signature and archive before
         // handing anything to the installer.
-        let manifest = archive::manifest_name(&format!("{base}.tar.gz"));
+        let manifest = archive::manifest_name(&asset);
         if !latest.assets.contains(&manifest) || !latest.assets.contains(&format!("{manifest}.sig")) {
             return PlatformPending;
         }

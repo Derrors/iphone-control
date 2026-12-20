@@ -108,6 +108,8 @@ pub(crate) async fn service_cmd(socket: &Path, data_dir: &Path, action: ServiceA
         }
         ServiceAction::Restart => service::restart(&service::find().ok_or_else(none)?)?,
         ServiceAction::Viewer { action } => viewer_service_cmd(action)?,
+        #[cfg(windows)]
+        ServiceAction::Run { .. } => unreachable!("run before this"),
         ServiceAction::Status => {
             match service::find() {
                 Some(s) => println!("{}", ictl_l10n::trf!("后台服务  {}", "Service   {}", s.describe())),

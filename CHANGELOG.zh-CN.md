@@ -8,7 +8,7 @@
 
 ### 新功能
 
-- 实验性支持 Windows 11（只能从源码编译）：守护进程、命令行、MCP 服务和控制台都能经 USB 使用，走苹果自己的设备服务。还没有安装包、后台服务和 `iphone-control update`，见 [Windows](https://derrors.github.io/iphone-control/deploy/windows)。
+- 实验性支持 Windows 11：守护进程、命令行、MCP 服务和控制台都能经 USB 使用，走苹果自己的设备服务。一行命令安装、后台服务和 `iphone-control update` 都和别的系统一样，见 [Windows](https://derrors.github.io/iphone-control/deploy/windows)。
 
 ### 修复
 

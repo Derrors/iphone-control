@@ -44,12 +44,12 @@ pub fn read_receipt() -> Result<Receipt> {
         ictl_l10n::tr!("安装记录和这个版本对不上", "receipt does not match this build")
     );
     ensure!(
-        matches!(r.service.as_str(), "none" | "launchd" | "systemd"),
+        matches!(r.service.as_str(), "none" | "launchd" | "systemd" | "task"),
         "{}",
         ictl_l10n::tr!("安装记录里的后台服务不对", "invalid service in receipt")
     );
     ensure!(
-        r.binary_path.is_absolute() && r.binary_path.file_name().is_some_and(|n| n == "iphone-control"),
+        r.binary_path.is_absolute() && r.binary_path.file_name().is_some_and(|n| n == crate::PROGRAM),
         "{}",
         ictl_l10n::tr!("程序路径不对", "invalid binary path")
     );
@@ -73,7 +73,7 @@ fn user_owned(meta: &Metadata) -> bool {
 
 fn receipt_file(r: &Receipt, exe: &Path) -> Result<File> {
     ensure!(
-        exe.canonicalize()? == r.binary_path && r.binary_path.canonicalize()? == r.binary_path,
+        crate::canonical(exe)? == r.binary_path && crate::canonical(&r.binary_path)? == r.binary_path,
         "{}",
         ictl_l10n::tr!("安装记录是另一个程序的", "receipt belongs to another executable")
     );
@@ -87,7 +87,7 @@ fn receipt_file(r: &Receipt, exe: &Path) -> Result<File> {
         ictl_fs::unixfs::open_no_follow(File::options().read(true), ictl_fs::unixfs::O_NONBLOCK, &r.binary_path)?;
     let meta = file.metadata()?;
     ensure!(
-        meta.is_file() && user_owned(&meta) && meta.mode() & 0o100 != 0,
+        meta.is_file() && user_owned(&meta) && (cfg!(windows) || meta.mode() & 0o100 != 0),
         "{}",
         ictl_l10n::tr!("已安装的程序文件不安全", "unsafe installed executable")
     );
@@ -276,7 +276,7 @@ fn deb_package(exe: &Path) -> Option<(String, bool)> {
 /// Linux marks /proc/self/exe as deleted when Cargo, dpkg or an installer atomically
 /// replaces the binary under a running Viewer. Inspect the replacement at its original path.
 pub(super) fn installed_executable(running: &Path) -> Option<PathBuf> {
-    running.canonicalize().ok().or_else(|| {
+    crate::canonical(running).ok().or_else(|| {
         if cfg!(target_os = "linux") && running.file_name()? == "iphone-control (deleted)" {
             running.with_file_name("iphone-control").canonicalize().ok()
         } else {

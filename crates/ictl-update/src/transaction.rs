@@ -43,6 +43,9 @@ struct Transaction {
 /// What 0.2.2 kept after an upgrade for `update rollback`, which no longer exists: removed on the next upgrade
 const LEGACY_PREVIOUS: [&str; 2] = ["previous", "previous.json"];
 
+/// The old program, kept to put back and to run `update recover` when the new one can't
+const RECOVERY: &str = if cfg!(windows) { "recovery.exe" } else { "recovery" };
+
 fn state_dir(exe: &Path) -> Result<PathBuf> {
     Ok(exe
         .parent()
@@ -79,9 +82,12 @@ impl Store {
     fn open(binary: &Path, receipt: PathBuf) -> Result<Self> {
         let parent = binary.parent().context(ictl_l10n::tr!("安装路径不对", "invalid installation path"))?;
         let uid = ictl_fs::unixfs::geteuid();
+        // what the owner and mode checks below are on Unix
+        #[cfg(windows)]
+        ictl_fs::win_acl::make_private(parent)?;
         let meta = parent.metadata()?;
         ensure!(
-            uid != 0 && binary.canonicalize()? == binary && meta.uid() == uid && meta.mode() & 0o022 == 0,
+            uid != 0 && crate::canonical(binary)? == binary && meta.uid() == uid && meta.mode() & 0o022 == 0,
             "{}",
             ictl_l10n::tr!("安装目录不安全（所有者或权限不对）", "unsafe installation directory")
         );
@@ -111,6 +117,8 @@ impl Store {
             "{}",
             ictl_l10n::tr!("更新器的目录不安全", "unsafe updater directory")
         );
+        #[cfg(windows)]
+        remove_set_aside(&dir);
         Ok(Self { binary: binary.into(), receipt, dir, _lock: lock })
     }
 
@@ -146,11 +154,24 @@ impl Store {
             fs::remove_file(&tmp)?;
         }
         fs::hard_link(source, &tmp)?;
-        fs::rename(&tmp, dest)?;
-        File::open(dest.parent().context(ictl_l10n::tr!("目标目录不存在", "missing destination directory"))?)?
-            .sync_all()?;
-        File::open(&self.dir)?.sync_all()?;
+        self.replace(&tmp, dest)?;
+        ictl_fs::sync_dir(dest.parent().context(ictl_l10n::tr!("目标目录不存在", "missing destination directory"))?)?;
+        ictl_fs::sync_dir(&self.dir)?;
         Ok(())
+    }
+
+    fn replace(&self, tmp: &Path, dest: &Path) -> io::Result<()> {
+        let r = fs::rename(tmp, dest);
+        // Windows doesn't let go of the last name of a program that runs (an idle MCP client's), but it can be moved
+        #[cfg(windows)]
+        if r.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied) {
+            let aside = self.dir.join(format!("{ASIDE}{}", uuid::Uuid::new_v4()));
+            fs::rename(dest, &aside)?;
+            return fs::rename(tmp, dest).inspect_err(|_| {
+                let _ = fs::rename(&aside, dest);
+            });
+        }
+        r
     }
 
     fn finish(&self, tx: &Transaction) -> Result<()> {
@@ -167,8 +188,22 @@ impl Store {
 
     fn clear(&self) -> Result<()> {
         fs::remove_file(self.journal())?;
-        File::open(&self.dir)?.sync_all()?;
+        ictl_fs::sync_dir(&self.dir)?;
         Ok(())
+    }
+}
+
+/// Programs replaced while they ran ([`Store::replace`])
+#[cfg(windows)]
+const ASIDE: &str = "replaced-";
+
+/// Removes those that don't run any more; the others stay for the next time
+#[cfg(windows)]
+fn remove_set_aside(dir: &Path) {
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with(ASIDE) {
+            let _ = fs::remove_file(e.path());
+        }
     }
 }
 
@@ -208,13 +243,47 @@ pub(super) fn process_path(pid: u32) -> Result<PathBuf> {
     Ok(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..n as usize])))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub(super) fn process_path(pid: u32) -> Result<PathBuf> {
+    Ok(crate::task_win::process_path(pid)?)
+}
+
+/// The same file under either name
+pub(super) fn same_file(a: &Path, b: &Path) -> bool {
+    let id = |p: &Path| p.canonicalize().and_then(|p| ictl_fs::unixfs::file_id(&p));
+    id(a).is_ok_and(|a| id(b).is_ok_and(|b| a == b))
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub(super) fn process_path(pid: u32) -> Result<PathBuf> {
     Ok(fs::read_link(format!("/proc/{pid}/exe"))?)
 }
 
+/// As below; a service's supervisor (`task_win`) is let past too: it ends with its program
+#[cfg(windows)]
+fn check_clients(daemon: Option<u32>, allowed: &[u32]) -> Result<()> {
+    for (pid, args) in crate::task_win::clients()? {
+        let known = daemon == Some(pid) || pid == std::process::id() || allowed.contains(&pid);
+        if !known && !idles_without_lease(&args) && !args.contains(" service run ") {
+            return Err(busy(pid));
+        }
+    }
+    Ok(())
+}
+
+fn busy(pid: u32) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{}",
+        ictl_l10n::trf!(
+            "正忙：另一个 iphone-control 进程（{pid}）在运行",
+            "busy: another iphone-control process ({pid}) is running"
+        )
+    )
+}
+
 /// `allowed`: the named instances' daemons going through the update (`fleet`), by the PIDs their service manager
 /// reports; any other iphone-control process is still refused
+#[cfg(unix)]
 fn check_clients(daemon: Option<u32>, allowed: &[u32]) -> Result<()> {
     // Older binaries don't take a shared lease. Refuse an existing client (also an installation
     // using a different socket) before restarting the service.
@@ -228,6 +297,7 @@ fn check_clients(daemon: Option<u32>, allowed: &[u32]) -> Result<()> {
 }
 
 /// The `ps -A -o uid=,pid=,comm=` lines of `uid` that are an iphone-control process this update can't go past
+#[cfg(unix)]
 fn busy_client(
     ps: &str,
     uid: u32,
@@ -256,18 +326,13 @@ fn busy_client(
         if args_of(pid).is_some_and(|a| idles_without_lease(&a)) {
             continue;
         }
-        bail!(
-            "{}",
-            ictl_l10n::trf!(
-                "正忙：另一个 iphone-control 进程（{pid}）在运行",
-                "busy: another iphone-control process ({pid}) is running"
-            )
-        );
+        return Err(busy(pid));
     }
     Ok(())
 }
 
 /// The command line of `pid` (`ps -o args=`), if it can be read
+#[cfg(unix)]
 fn process_args(pid: u32) -> Option<String> {
     let out = std::process::Command::new("ps")
         .args(["-o", "args=", "-p", &pid.to_string()])
@@ -280,7 +345,9 @@ fn process_args(pid: u32) -> Option<String> {
 /// `iphone-control [--data-dir D] [--socket S] [--instance N] mcp …`: the MCP server, which from this version on takes
 /// the maintenance lease for each tool call only. Older ones hold it for their whole life, so they never get this far
 fn idles_without_lease(args: &str) -> bool {
-    let mut words = args.split_whitespace().skip(1);
+    // Windows quotes the program's path, spaces and all
+    let after = args.strip_prefix('"').and_then(|a| a.split_once('"')).map(|(_, rest)| rest);
+    let mut words = after.unwrap_or(args).split_whitespace().skip(usize::from(after.is_none()));
     while let Some(w) = words.next() {
         match w {
             "--data-dir" | "--socket" | "--instance" => {
@@ -295,19 +362,16 @@ fn idles_without_lease(args: &str) -> bool {
 
 impl Host<'_> {
     fn owns_pid(&self, pid: u32) -> bool {
-        process_path(pid)
-            .and_then(|path| {
-                let p = path.metadata()?;
-                let b = self.binary.metadata()?;
-                Ok(p.dev() == b.dev() && p.ino() == b.ino())
-            })
-            .unwrap_or(false)
+        process_path(pid).is_ok_and(|path| same_file(&path, self.binary))
     }
 
     async fn socket_owner(&self) -> Result<Option<u32>> {
         match ictl_protocol::ipc::Stream::connect(self.socket).await {
             #[cfg(windows)]
-            Ok(_) => anyhow::bail!("self-update isn't supported on Windows: replace the binary by hand"),
+            // `connect` refused a pipe of another user's
+            Ok(s) => Ok(Some(
+                s.peer_pid().context(ictl_l10n::tr!("不知道控制接口是哪个进程在服务", "unknown daemon socket PID"))?,
+            )),
             #[cfg(unix)]
             Ok(s) => {
                 let cred = s.peer_cred()?;
@@ -385,9 +449,8 @@ impl Services for Host<'_> {
         loop {
             #[cfg(unix)]
             let gone = pid.is_none_or(|p| unsafe { libc::kill(p as i32, 0) } < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH));
-            // not reached on Windows: socket_owner refuses first
             #[cfg(windows)]
-            let gone = pid.is_none();
+            let gone = pid.is_none_or(|p| !ictl_fs::procgroup::any_left(p));
             if gone
                 && service::managed_pid(&self.service, false).is_ok_and(|p| p.is_none())
                 && self.socket_owner().await?.is_none()
@@ -448,7 +511,7 @@ async fn restore(store: &Store, host: &impl Services, tx: &Transaction, why: &st
         "{}",
         ictl_l10n::tr!("不知道已安装程序的摘要，恢复已停止", "installed digest unknown; recovery stopped")
     );
-    let backup = store.dir.join("recovery");
+    let backup = store.dir.join(RECOVERY);
     ensure!(
         digest(&backup)? == tx.old.sha256,
         "{}",
@@ -512,7 +575,7 @@ async fn replace(
         if running { "idle, restarting daemon" } else { "stopped, verifying then restoring stopped state" }
     );
     host.mark_pending(&store.journal())?;
-    store.link(&store.binary, &store.dir.join("recovery"))?;
+    store.link(&store.binary, &store.dir.join(RECOVERY))?;
     let mut tx = Transaction { old, new, was_running: running, phase: Phase::Prepared };
     write_json(&store.journal(), &tx)?;
 
@@ -551,7 +614,7 @@ async fn restore_or_report(store: &Store, host: &impl Services, tx: &Transaction
         let detail = format!(
             "{why}; recovery failed: {e:#}. Last working version {} at {}. Run update recover after resolving the error.",
             tx.old.version,
-            store.dir.join("recovery").display()
+            store.dir.join(RECOVERY).display()
         );
         store.record("recovery_failed", &tx.new.version, &detail, Some(tx.new.version.clone()))?;
         bail!(detail);
@@ -811,8 +874,8 @@ pub async fn recover(socket: &Path, scheduled: bool) -> Result<()> {
         "{}",
         ictl_l10n::tr!("升级记录和安装记录对不上", "journal and receipt do not match")
     );
-    let caller = std::env::current_exe()?.canonicalize()?;
-    let backup = store.dir.join("recovery");
+    let caller = crate::canonical(&std::env::current_exe()?)?;
+    let backup = store.dir.join(RECOVERY);
     ensure!(
         caller == store.binary || (caller == backup && digest(&backup)? == tx.old.sha256),
         "{}",
@@ -837,6 +900,7 @@ pub async fn recover(socket: &Path, scheduled: bool) -> Result<()> {
     super::fleet::recover(&read_receipt()?.version).await
 }
 
-// the updater swaps files under a running program and asks systemd or launchd to restart it: not on Windows yet
 #[cfg(all(test, unix))]
 mod tests;
+#[cfg(all(test, windows))]
+mod tests_win;

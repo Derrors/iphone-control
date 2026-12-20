@@ -238,6 +238,12 @@ enum ServiceAction {
         #[command(subcommand)]
         action: ViewerServiceAction,
     },
+    /// What the service's scheduled task runs: the daemon or the viewer, started again when it fails
+    #[cfg(windows)]
+    #[command(hide = true)]
+    Run {
+        what: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -426,6 +432,11 @@ fn invocation(args: impl IntoIterator<Item = std::ffi::OsString>) -> ictl_daemon
 /// `Command::Instance` is intentionally excluded because `instance add/remove` must lock `registry.lock` BEFORE
 /// `maintenance::shared()` (matching `ictl_update::fleet`'s `registry.lock -> maintenance::exclusive()` order).
 fn takes_startup_maintenance_lock(command: Option<&Command>) -> bool {
+    // a service's supervisor only starts the program, which takes its own
+    #[cfg(windows)]
+    if matches!(command, Some(Command::Service { action: ServiceAction::Run { .. } })) {
+        return false;
+    }
     !matches!(
         command,
         Some(
@@ -528,16 +539,6 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
                 "An update runs on the default instance and takes every instance through it: run it without --instance (and IPHONE_CONTROL_INSTANCE)"
             )
         ),
-        // no Windows release to install yet; a check says so in its own way (a development build)
-        Command::Update { ref action, .. } if cfg!(windows) && !matches!(action, Some(UpdateAction::Check { .. })) => {
-            anyhow::bail!(
-                "{}",
-                ictl_l10n::tr!(
-                    "Windows 版没有发布包：请拉取源码重新编译来更新",
-                    "There is no packaged Windows release: update by building the source again"
-                )
-            )
-        }
         Command::Update { action: None, yes } => update::upgrade(&cli.socket, update::check(false).await?, yes).await,
         Command::Update { action: Some(action), .. } => update_command(action, &cli.socket).await,
         Command::Daemon => {
@@ -567,6 +568,8 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
             guide::offer_wifi(&cli, udid).await
         }
         Command::Setup { reconfigure } => guide::setup(&cli, reconfigure).await,
+        #[cfg(windows)]
+        Command::Service { action: ServiceAction::Run { what } } => service::run_task(named.as_deref(), &what),
         Command::Service { action } => {
             refuse_for_named(named.as_deref(), "instance")?;
             service_cmd(&cli.socket, &cli.data_dir, action).await

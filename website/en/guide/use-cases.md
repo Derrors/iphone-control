@@ -70,7 +70,7 @@ Paste any of these into Claude Code, Codex, or Cursor once `iphone-control` is r
 
 ::: tip When another tool is a better fit
 - If you only need **Swift/UIKit compilation and simulator unit tests**, Apple's Xcode toolchain is the right choice.
-- If you require **Windows** as the host OS, iphone-control runs there [from source, as an experiment](../deploy/windows): no packages, background service or Wi-Fi yet.
+- If you require **Windows** as the host OS, iphone-control runs there [as an experiment](../deploy/windows); Wi-Fi is untested.
 - If you only want to trigger fixed, pre-authored actions inside iOS, **Apple Shortcuts** is lighter.
 :::
 

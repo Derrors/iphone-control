@@ -2,14 +2,20 @@
 //! The launcher selects the *old* executable for crash recovery, even if the new one cannot start.
 use std::fs;
 use std::path::Path;
+#[cfg(unix)]
 use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::{self as update, envfile, service, shell_quote};
+#[cfg(unix)]
+use crate::shell_quote;
+use crate::{self as update, envfile, service};
 
+#[cfg(unix)]
 const LABEL: &str = "io.github.iphone-control.updates";
+#[cfg(unix)]
 const TIMER: &str = "iphone-control-updates.timer";
+#[cfg(unix)]
 const UNIT: &str = "iphone-control-updates.service";
 
 pub fn set_policy(socket: &Path, policy: update::Policy) -> Result<()> {
@@ -59,6 +65,7 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     crate::write_atomic(path, bytes)
 }
 
+#[cfg(unix)]
 fn run(program: &str, args: &[&str]) -> Result<()> {
     let output = Command::new(program).args(args).output()?;
     ensure!(
@@ -80,6 +87,7 @@ fn path_str(path: &Path) -> Result<&str> {
     Ok(s)
 }
 
+#[cfg(unix)]
 fn launcher(exe: &Path, socket: &Path, config: &Path) -> Result<String> {
     let exe = shell_quote(path_str(exe)?);
     let sock = shell_quote(path_str(socket)?);
@@ -101,6 +109,7 @@ fn launcher(exe: &Path, socket: &Path, config: &Path) -> Result<String> {
     ))
 }
 
+#[cfg(unix)]
 fn systemd_path(path: &Path) -> Result<String> {
     Ok(format!(
         "\"{}\"",
@@ -108,6 +117,76 @@ fn systemd_path(path: &Path) -> Result<String> {
     ))
 }
 
+/// The same launcher as a command file, run hourly by Task Scheduler (`task_win`)
+#[cfg(windows)]
+fn configure_job(socket: &Path, policy: update::Policy) -> Result<()> {
+    use crate::task_win;
+    const NAME: &str = "iphone-control-updates";
+    const LAUNCHER: &str = "update-job.cmd";
+    let launcher_file = envfile::config_dir().join(LAUNCHER);
+    let exe = service::stable_exe()?;
+    let owner = format!("set \"exe={}\"", command_value(&exe)?);
+    let there = launcher_file.try_exists()?;
+    // A second checkout or a stale PATH entry must not remove or hijack another installation's job.
+    ensure!(
+        !there || fs::read_to_string(&launcher_file)?.lines().nth(3) == Some(owner.as_str()),
+        "{}",
+        ictl_l10n::tr!("自动更新任务属于另一个程序", "the updater job belongs to a different executable")
+    );
+    if policy == update::Policy::Manual {
+        if there || task_win::definition(NAME).try_exists()? {
+            // a job already running is left to finish
+            task_win::unregister(NAME)?;
+            match fs::remove_file(&launcher_file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        return Ok(());
+    }
+    write_file(&launcher_file, launcher(&exe, socket, &task_win::log_file(NAME))?.as_bytes())?;
+    let arguments = format!("--headless cmd.exe /d /c {LAUNCHER}");
+    task_win::register(NAME, &arguments, task_win::When::Hourly)?;
+    ensure!(task_win::run_now(NAME), "{}", ictl_l10n::tr!("启动不了自动更新任务", "can't start the update job"));
+    Ok(())
+}
+
+/// A path for a command file's `set "NAME=…"`: `%` would be read there (a quote can't be in a path)
+#[cfg(windows)]
+fn command_value(path: &Path) -> Result<&str> {
+    let s = path_str(path)?;
+    ensure!(
+        !s.contains(['%', '"']),
+        "{}",
+        ictl_l10n::trf!("路径里有特殊字符：{s}", "special characters in the path: {s}")
+    );
+    Ok(s)
+}
+
+#[cfg(windows)]
+fn launcher(exe: &Path, socket: &Path, log: &Path) -> Result<String> {
+    let mut env = String::new();
+    for name in ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR"] {
+        if let Some(value) = std::env::var_os(name).filter(|v| !v.is_empty()) {
+            env.push_str(&format!("set \"{name}={}\"\r\n", command_value(Path::new(&value))?));
+        }
+    }
+    let state = exe.with_file_name(".iphone-control-update");
+    // read as UTF-8 from the second line on
+    Ok(format!(
+        "@echo off\r\nchcp 65001 >nul\r\nrem iphone-control update job\r\nset \"exe={}\"\r\n\
+         set \"socket={}\"\r\nset \"state={}\"\r\nset \"log={}\"\r\n{env}\
+         if exist \"%state%\\transaction.json\" goto recover\r\n\
+         \"%exe%\" --socket \"%socket%\" update run >>\"%log%\" 2>&1\r\nexit /b\r\n\
+         :recover\r\n\"%state%\\recovery.exe\" --socket \"%socket%\" update recover --scheduled >>\"%log%\" 2>&1\r\n",
+        command_value(exe)?,
+        command_value(socket)?,
+        command_value(&state)?,
+        command_value(log)?,
+    ))
+}
+
+#[cfg(unix)]
 fn configure_job(socket: &Path, policy: update::Policy) -> Result<()> {
     let config = envfile::config_dir();
     let launcher_file = config.join("update-job.sh");

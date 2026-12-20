@@ -1,4 +1,5 @@
-//! The daemon as a per-user service: a launchd agent on macOS, a systemd user unit on Linux.
+//! The daemon as a per-user service: a launchd agent on macOS, a systemd user unit on Linux, a Task Scheduler task on
+//! Windows (`task_win`).
 //!
 //! The same service `install.sh` sets up (launchd label [`LABEL`], unit `iphone-control.service` in
 //! `~/.config/systemd/user`), and also the ones a package brings: the `.deb`'s unit in `/usr/lib/systemd/user` and
@@ -19,6 +20,8 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, bail, ensure};
 
 use crate::envfile::home;
+#[cfg(windows)]
+use crate::task_win;
 
 pub const LABEL: &str = "io.github.derrors.iphone-control";
 const UNIT: &str = "iphone-control";
@@ -31,6 +34,9 @@ pub enum Service {
     Launchd { label: String, plist: PathBuf, ours: bool },
     /// systemd user unit (name without `.service`)
     Systemd { unit: String, ours: bool },
+    /// Task Scheduler task, always ours
+    #[cfg(windows)]
+    Task { name: String },
 }
 
 impl Service {
@@ -39,6 +45,8 @@ impl Service {
             Self::Launchd { label, plist, ours: true } => format!("launchd {label} ({})", plist.display()),
             Self::Launchd { label, .. } => format!("launchd {label} (brew services)"),
             Self::Systemd { unit, .. } => format!("systemd --user {unit}.service"),
+            #[cfg(windows)]
+            Self::Task { name } => format!("Task Scheduler: {name} ({})", task_win::log_file(name).display()),
         }
     }
 }
@@ -78,6 +86,7 @@ fn our_unit() -> PathBuf {
     crate::envfile::config_dir().parent().unwrap_or(Path::new("/")).join("systemd/user/iphone-control.service")
 }
 
+#[cfg(unix)]
 fn viewer_plist() -> PathBuf {
     launch_agents().join(format!("{VIEWER_LABEL}.plist"))
 }
@@ -94,12 +103,59 @@ fn systemctl(args: &[&str]) -> bool {
     run(Command::new("systemctl").arg("--user").args(args))
 }
 
+#[cfg(unix)]
 fn has_systemd_user() -> bool {
     systemctl(&["show-environment"])
 }
 
+#[cfg(windows)]
+fn task(name: &str) -> Service {
+    Service::Task { name: name.into() }
+}
+
+/// The task `name`, if it is set up
+#[cfg(windows)]
+fn find_task(name: &str) -> Result<Option<Service>, String> {
+    let file = task_win::definition(name);
+    match file.try_exists() {
+        Ok(there) => Ok(there.then(|| task(name))),
+        Err(e) => Err(format!("{}: {e}", file.display())),
+    }
+}
+
+/// Registers the task for `what` and starts it
+#[cfg(windows)]
+fn install_task(name: &str, exe: &str, instance: Option<&str>, what: &str) -> anyhow::Result<Service> {
+    task_win::register(name, &task_win::service_arguments(exe, instance, what), task_win::When::Logon)?;
+    start(&task(name))?;
+    Ok(task(name))
+}
+
+/// `iphone-control service run <what>`, the program of a service's task
+#[cfg(windows)]
+pub fn run_task(instance: Option<&str>, what: &str) -> anyhow::Result<()> {
+    let name = match (instance, what) {
+        (None, "daemon") => UNIT.into(),
+        (None, "viewer") => VIEWER_UNIT.into(),
+        (Some(i), "daemon") => format!("{INSTANCE_UNIT}{i}"),
+        (Some(i), "viewer") => format!("{INSTANCE_VIEWER_UNIT}{i}"),
+        _ => bail!("service run {what}?"),
+    };
+    let mut args = instance.map(|i| vec!["--instance", i]).unwrap_or_default();
+    args.push(what);
+    task_win::supervise(&name, &args, what == "daemon")
+}
+
 /// The service set up for this user, if any (ours first, then a package's)
 pub fn find() -> Option<Service> {
+    #[cfg(windows)]
+    return find_task(UNIT).ok().flatten();
+    #[cfg(unix)]
+    find_unix()
+}
+
+#[cfg(unix)]
+fn find_unix() -> Option<Service> {
     if cfg!(target_os = "macos") {
         if our_plist().is_file() {
             return Some(Service::Launchd { label: LABEL.into(), plist: our_plist(), ours: true });
@@ -130,6 +186,8 @@ pub fn managed(exe: &Path, method: &str) -> anyhow::Result<Service> {
         "launchd" if cfg!(target_os = "macos") => {
             (our_plist(), Service::Launchd { label: LABEL.into(), plist: our_plist(), ours: true })
         }
+        #[cfg(windows)]
+        "task" => (task_win::definition(UNIT), task(UNIT)),
         "systemd" if cfg!(target_os = "linux") => (our_unit(), Service::Systemd { unit: UNIT.into(), ours: true }),
         _ => bail!("{}", ictl_l10n::tr!("需要由安装脚本管理的用户服务", "a script-managed user service is required")),
     };
@@ -183,6 +241,13 @@ fn managed_at(file: &Path, service: Service, exe: &Path) -> anyhow::Result<Servi
                 )
             );
         }
+        #[cfg(windows)]
+        Service::Task { name } => ensure!(
+            task_win::read_definition(name)?
+                .contains(&format!("<Arguments>{}</Arguments>", task_win::service_arguments(exe, None, "daemon"))),
+            "{}",
+            ictl_l10n::tr!("计划任务启动的不是记录里的程序", "the scheduled task does not start the recorded binary")
+        ),
     }
     Ok(service)
 }
@@ -243,6 +308,16 @@ pub fn managed_pid(service: &Service, stopping: bool) -> anyhow::Result<Option<u
                 _ => bail!("{}", ictl_l10n::tr!("systemd 服务正在启动或停止", "systemd service is transitioning")),
             }
         }
+        #[cfg(windows)]
+        Service::Task { name } => {
+            let pid = task_win::main_pid(name);
+            ensure!(
+                stopping || pid.is_some() || task_win::state(name) == Some(false),
+                "{}",
+                ictl_l10n::tr!("后台服务正在启动或停止", "the service is transitioning")
+            );
+            Ok(pid)
+        }
     }
 }
 
@@ -296,6 +371,8 @@ pub fn start(s: &Service) -> anyhow::Result<()> {
             }
         }
         Service::Systemd { unit, .. } => systemctl(&["enable", "--now", unit]),
+        #[cfg(windows)]
+        Service::Task { name } => task_win::start(name),
     };
     if !ok {
         bail!("{}", ictl_l10n::trf!("启动服务失败：{}", "Starting the service failed: {}", s.describe()));
@@ -310,6 +387,8 @@ pub fn stop(s: &Service) -> anyhow::Result<()> {
                 || run(Command::new("launchctl").arg("bootout").arg(format!("gui/{}/{label}", uid())))
         }
         Service::Systemd { unit, .. } => systemctl(&["stop", unit]),
+        #[cfg(windows)]
+        Service::Task { name } => task_win::stop(name),
     };
     if !ok {
         bail!("{}", ictl_l10n::trf!("停止服务失败：{}", "Stopping the service failed: {}", s.describe()));
@@ -325,6 +404,8 @@ pub fn restart(s: &Service) -> anyhow::Result<()> {
         }
         Service::Launchd { .. } => return start(s),
         Service::Systemd { unit, .. } => systemctl(&["restart", unit]),
+        #[cfg(windows)]
+        Service::Task { name } => task_win::stop(name) && task_win::start(name),
     };
     if !ok {
         bail!("{}", ictl_l10n::trf!("重启服务失败：{}", "Restarting the service failed: {}", s.describe()));
@@ -334,6 +415,7 @@ pub fn restart(s: &Service) -> anyhow::Result<()> {
 
 /// Writes a user service file atomically with mode `0644` so a permissive `umask` (such as `0002`) cannot leave it
 /// group-writable and rejected by [`managed`] or `installer.py`.
+#[cfg(unix)]
 fn write_service_file(path: &Path, content: &str) -> anyhow::Result<()> {
     ictl_fs::write_atomic_path(path, content.as_bytes(), 0o644)?;
     Ok(())
@@ -343,6 +425,7 @@ fn write_service_file(path: &Path, content: &str) -> anyhow::Result<()> {
 /// exact content, skips rewriting it (still tightening permissions if group/other-writable) so installing a second
 /// named instance does not unnecessarily churn shared systemd templates. Returns `true` if the file was written or
 /// its permissions were tightened.
+#[cfg(unix)]
 fn write_service_file_if_changed(path: &Path, content: &str) -> anyhow::Result<bool> {
     if let Ok(meta) = path.symlink_metadata()
         && meta.is_file()
@@ -385,6 +468,14 @@ pub fn install() -> anyhow::Result<Service> {
     let exe = stable_exe()?;
     let exe = exe.to_string_lossy();
     check_exe(&exe)?;
+    #[cfg(windows)]
+    return install_task(UNIT, &exe, None, "daemon");
+    #[cfg(unix)]
+    install_unix(&exe)
+}
+
+#[cfg(unix)]
+fn install_unix(exe: &str) -> anyhow::Result<Service> {
     if cfg!(target_os = "macos") {
         let logs = home().join("Library/Logs/iphone-control");
         std::fs::create_dir_all(&logs)?;
@@ -432,7 +523,7 @@ pub fn install() -> anyhow::Result<Service> {
          Description=iphone-control daemon (iPhone over USB, MCP)\nAfter=network-online.target\n\n[Service]\n\
          ExecStart={} daemon\nEnvironmentFile=-%h/.config/iphone-control/env\nEnvironment=MALLOC_ARENA_MAX=2\n\
          Restart=on-failure\nRestartSec=10\nTimeoutStopSec=30\n\n[Install]\nWantedBy=default.target\n",
-        exec_path(&exe)
+        exec_path(exe)
     );
     write_service_file(&unit, &unit_text)?;
     systemctl(&["daemon-reload"]);
@@ -475,6 +566,11 @@ pub fn uninstall() -> anyhow::Result<()> {
             );
             return Ok(());
         }
+        #[cfg(windows)]
+        Service::Task { name } => {
+            stop(&s)?;
+            task_win::unregister(name)?;
+        }
     }
     println!("{}", ictl_l10n::trf!("已移除后台服务 {}", "Removed the service {}", s.describe()));
     Ok(())
@@ -483,6 +579,14 @@ pub fn uninstall() -> anyhow::Result<()> {
 /// [`find`], saying when it can't be told: `Ok(None)` only when no service is set up for sure (an update takes
 /// "can't tell" for neither set up nor not)
 pub fn find_checked() -> Result<Option<Service>, String> {
+    #[cfg(windows)]
+    return find_task(UNIT);
+    #[cfg(unix)]
+    find_checked_unix()
+}
+
+#[cfg(unix)]
+fn find_checked_unix() -> Result<Option<Service>, String> {
     let file = |p: &Path| match std::fs::metadata(p) {
         Ok(m) => Ok(m.is_file()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -536,6 +640,14 @@ pub fn find_checked() -> Result<Option<Service>, String> {
 
 /// [`viewer_find`], saying when it can't be told
 pub fn viewer_find_checked() -> Result<Option<Service>, String> {
+    #[cfg(windows)]
+    return find_task(VIEWER_UNIT);
+    #[cfg(unix)]
+    viewer_find_checked_unix()
+}
+
+#[cfg(unix)]
+fn viewer_find_checked_unix() -> Result<Option<Service>, String> {
     let (file, s) = if cfg!(target_os = "macos") {
         (viewer_plist(), Service::Launchd { label: VIEWER_LABEL.into(), plist: viewer_plist(), ours: true })
     } else {
@@ -550,6 +662,14 @@ pub fn viewer_find_checked() -> Result<Option<Service>, String> {
 
 /// The control page's service, if it is set up (no package brings one: only ours)
 pub fn viewer_find() -> Option<Service> {
+    #[cfg(windows)]
+    return find_task(VIEWER_UNIT).ok().flatten();
+    #[cfg(unix)]
+    viewer_find_unix()
+}
+
+#[cfg(unix)]
+fn viewer_find_unix() -> Option<Service> {
     if cfg!(target_os = "macos") {
         return viewer_plist().is_file().then(|| Service::Launchd {
             label: VIEWER_LABEL.into(),
@@ -583,6 +703,8 @@ pub fn main_pid(s: &Service) -> Option<u32> {
                 .lines()
                 .find_map(|l| l.trim().strip_prefix("pid = ").and_then(|p| p.parse::<u32>().ok()))
         }
+        #[cfg(windows)]
+        Service::Task { name } => task_win::main_pid(name),
     };
     pid.filter(|p| *p > 0)
 }
@@ -609,6 +731,8 @@ pub fn state(s: &Service) -> Option<bool> {
                 &String::from_utf8_lossy(&out.stderr),
             )
         }
+        #[cfg(windows)]
+        Service::Task { name } => task_win::state(name),
     }
 }
 
@@ -645,11 +769,14 @@ pub fn running(s: &Service) -> bool {
             .stderr(Stdio::null())
             .output()
             .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("state = running")),
+        #[cfg(windows)]
+        Service::Task { name } => task_win::running(name),
     }
 }
 
 /// `PATH` for the control page's service: the installing shell's, so the agents are found. Characters that can't
 /// be written into a unit or a plist safely are refused
+#[cfg(any(unix, test))]
 fn service_path(path: &str) -> anyhow::Result<&str> {
     ensure!(
         !path.is_empty() && !path.contains(['"', '\\', '\n', '\r', '\'', '`', '$']),
@@ -663,6 +790,7 @@ fn service_path(path: &str) -> anyhow::Result<&str> {
 }
 
 /// The control page's systemd unit
+#[cfg(any(unix, test))]
 fn viewer_unit_text(exe: &str, path: &str) -> anyhow::Result<String> {
     // systemd expands %-specifiers in Environment=
     let path = service_path(path)?.replace('%', "%%");
@@ -679,16 +807,9 @@ fn viewer_unit_text(exe: &str, path: &str) -> anyhow::Result<String> {
 /// backslashes), the shell line launchd runs (`$`, backquotes, quotes inside `"…"`) or the plist's XML would read
 /// as their own. Spaces are fine ([`exec_path`])
 fn check_exe(exe: &str) -> anyhow::Result<()> {
-    if cfg!(windows) {
-        bail!(
-            "{}",
-            ictl_l10n::tr!(
-                "Windows 上还不能装后台服务：在「任务计划程序」里建一个登录时运行 iphone-control daemon 的任务",
-                "No background service on Windows yet: make a Task Scheduler task that runs iphone-control daemon at logon"
-            )
-        );
-    }
-    if exe.chars().any(|c| c.is_control() || "\"'\\&<>$`%".contains(c)) {
+    // Task Scheduler and command files read %NAME%; the rest is escaped, and a quote can't be in a path there
+    let special = if cfg!(windows) { "%" } else { "\"'\\&<>$`%" };
+    if exe.chars().any(|c| c.is_control() || special.contains(c)) {
         bail!(
             "{}",
             ictl_l10n::trf!(
@@ -702,15 +823,18 @@ fn check_exe(exe: &str) -> anyhow::Result<()> {
 
 /// The path as `ExecStart=` takes it: quoted when it has spaces (a home directory with one), bare otherwise as it
 /// always was ([`managed`] knows both)
+#[cfg(any(unix, test))]
 fn exec_path(exe: &str) -> String {
     if exe.contains(char::is_whitespace) { format!("\"{exe}\"") } else { exe.to_owned() }
 }
 
+#[cfg(any(unix, test))]
 fn xml(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 /// The control page's launch agent
+#[cfg(any(unix, test))]
 fn viewer_plist_text(exe: &str, path: &str, log: &Path) -> anyhow::Result<String> {
     let path = xml(service_path(path)?);
     Ok(format!(
@@ -745,15 +869,24 @@ pub fn viewer_install() -> anyhow::Result<Service> {
     let exe = stable_exe()?;
     let exe = exe.to_string_lossy();
     check_exe(&exe)?;
-    let path = std::env::var("PATH").unwrap_or_default();
     if let Some(s) = viewer_find() {
         // rewritten below with the current PATH and program; stop the old one first
         let _ = stop(&s);
     }
+    // no PATH to keep: a task gets the user's own, where claude and codex are
+    #[cfg(windows)]
+    return install_task(VIEWER_UNIT, &exe, None, "viewer");
+    #[cfg(unix)]
+    viewer_install_unix(&exe)
+}
+
+#[cfg(unix)]
+fn viewer_install_unix(exe: &str) -> anyhow::Result<Service> {
+    let path = std::env::var("PATH").unwrap_or_default();
     if cfg!(target_os = "macos") {
         let logs = home().join("Library/Logs/iphone-control");
         std::fs::create_dir_all(&logs)?;
-        write_service_file(&viewer_plist(), &viewer_plist_text(&exe, &path, &logs.join("viewer.log"))?)?;
+        write_service_file(&viewer_plist(), &viewer_plist_text(exe, &path, &logs.join("viewer.log"))?)?;
         let s = Service::Launchd { label: VIEWER_LABEL.into(), plist: viewer_plist(), ours: true };
         start(&s)?;
         return Ok(s);
@@ -768,7 +901,7 @@ pub fn viewer_install() -> anyhow::Result<Service> {
         );
     }
     let unit = viewer_unit_file();
-    write_service_file(&unit, &viewer_unit_text(&exe, &path)?)?;
+    write_service_file(&unit, &viewer_unit_text(exe, &path)?)?;
     systemctl(&["daemon-reload"]);
     let s = Service::Systemd { unit: VIEWER_UNIT.into(), ours: true };
     start(&s)?;
@@ -791,6 +924,11 @@ pub fn viewer_uninstall() -> anyhow::Result<()> {
             std::fs::remove_file(viewer_unit_file())?;
             systemctl(&["daemon-reload"]);
         }
+        #[cfg(windows)]
+        Service::Task { name } => {
+            stop(&s)?;
+            task_win::unregister(name)?;
+        }
     }
     println!("{}", ictl_l10n::trf!("已移除控制台服务 {}", "Removed the viewer service {}", s.describe()));
     Ok(())
@@ -805,6 +943,9 @@ const INSTANCE_VIEWER_UNIT: &str = "iphone-control-viewer@";
 
 /// A named instance's daemon and control page services
 pub fn instance_services(name: &str) -> (Service, Service) {
+    #[cfg(windows)]
+    return (task(&format!("{INSTANCE_UNIT}{name}")), task(&format!("{INSTANCE_VIEWER_UNIT}{name}")));
+    #[cfg(unix)]
     if cfg!(target_os = "macos") {
         let label = format!("{INSTANCE_LABEL}{name}");
         let viewer = format!("{label}.viewer");
@@ -823,6 +964,7 @@ pub fn instance_services(name: &str) -> (Service, Service) {
 /// The template units every named instance shares: started only once `instance check` finds its registration (a
 /// program that doesn't know the command, 0.3.2, ends with 2 there: the unit is skipped, not failed), with the
 /// instance's settings read by `--instance` itself
+#[cfg(any(unix, test))]
 fn instance_unit_text(exe: &str) -> String {
     format!(
         "# Written by iphone-control instance add: one per named instance (iphone-control@<name>).\n\
@@ -834,6 +976,7 @@ fn instance_unit_text(exe: &str) -> String {
     )
 }
 
+#[cfg(any(unix, test))]
 fn instance_viewer_unit_text(exe: &str, path: &str) -> anyhow::Result<String> {
     let path = service_path(path)?.replace('%', "%%");
     Ok(format!(
@@ -847,6 +990,7 @@ fn instance_viewer_unit_text(exe: &str, path: &str) -> anyhow::Result<String> {
 
 /// A named instance's launch agent: the shell line stops (exit 0, launchd doesn't start it again) unless `instance
 /// check` finds the registration
+#[cfg(any(unix, test))]
 fn instance_plist_text(exe: &str, name: &str, what: &str, path: Option<&str>, log: &Path) -> anyhow::Result<String> {
     let label =
         if what == "viewer" { format!("{INSTANCE_LABEL}{name}.viewer") } else { format!("{INSTANCE_LABEL}{name}") };
@@ -887,6 +1031,15 @@ fn instance_plist_text(exe: &str, name: &str, what: &str, path: Option<&str>, lo
 /// that program, and goes through only the services that run it
 pub fn instance_runs(name: &str, exe: &Path) -> bool {
     let exe = exe.to_string_lossy();
+    #[cfg(windows)]
+    return task_win::read_definition(&format!("{INSTANCE_UNIT}{name}"))
+        .is_ok_and(|text| text.contains(&task_win::service_arguments(&exe, Some(name), "daemon")));
+    #[cfg(unix)]
+    instance_runs_unix(name, &exe)
+}
+
+#[cfg(unix)]
+fn instance_runs_unix(name: &str, exe: &str) -> bool {
     let file = if cfg!(target_os = "macos") {
         match instance_services(name).0 {
             Service::Launchd { plist, .. } => plist,
@@ -895,10 +1048,11 @@ pub fn instance_runs(name: &str, exe: &Path) -> bool {
     } else {
         our_unit().parent().unwrap_or(Path::new("/")).join(format!("{INSTANCE_UNIT}.service"))
     };
-    std::fs::read_to_string(file).is_ok_and(|text| runs_in(&text, &exe))
+    std::fs::read_to_string(file).is_ok_and(|text| runs_in(&text, exe))
 }
 
 /// Whether a named instance's unit or launch agent text starts `exe`
+#[cfg(any(unix, test))]
 fn runs_in(text: &str, exe: &str) -> bool {
     text.lines().any(|l| l.strip_prefix("ExecStart=").is_some_and(|c| c.starts_with(&format!("{} ", exec_path(exe)))))
         || text.contains(&format!("exec \"{}\" --instance", xml(exe)))
@@ -911,6 +1065,17 @@ pub fn instance_install(name: &str) -> anyhow::Result<(Service, Service)> {
     let exe = stable_exe()?;
     let exe = exe.to_string_lossy();
     check_exe(&exe)?;
+    #[cfg(windows)]
+    return Ok((
+        install_task(&format!("{INSTANCE_UNIT}{name}"), &exe, Some(name), "daemon")?,
+        install_task(&format!("{INSTANCE_VIEWER_UNIT}{name}"), &exe, Some(name), "viewer")?,
+    ));
+    #[cfg(unix)]
+    instance_install_unix(name, &exe)
+}
+
+#[cfg(unix)]
+fn instance_install_unix(name: &str, exe: &str) -> anyhow::Result<(Service, Service)> {
     let path = std::env::var("PATH").unwrap_or_default();
     let (daemon, viewer) = instance_services(name);
     if cfg!(target_os = "macos") {
@@ -919,7 +1084,7 @@ pub fn instance_install(name: &str) -> anyhow::Result<(Service, Service)> {
         for (s, what, p) in [(&daemon, "daemon", None), (&viewer, "viewer", Some(path.as_str()))] {
             let Service::Launchd { plist, .. } = s else { unreachable!("launchd") };
             let log = logs.join(format!("{name}-{what}.log"));
-            write_service_file(plist, &instance_plist_text(&exe, name, what, p, &log)?)?;
+            write_service_file(plist, &instance_plist_text(exe, name, what, p, &log)?)?;
         }
     } else {
         ensure!(
@@ -931,11 +1096,10 @@ pub fn instance_install(name: &str) -> anyhow::Result<(Service, Service)> {
             )
         );
         let dir = our_unit().parent().unwrap_or(Path::new("/")).to_owned();
-        let _ =
-            write_service_file_if_changed(&dir.join(format!("{INSTANCE_UNIT}.service")), &instance_unit_text(&exe))?;
+        let _ = write_service_file_if_changed(&dir.join(format!("{INSTANCE_UNIT}.service")), &instance_unit_text(exe))?;
         let _ = write_service_file_if_changed(
             &dir.join(format!("{INSTANCE_VIEWER_UNIT}.service")),
-            &instance_viewer_unit_text(&exe, &path)?,
+            &instance_viewer_unit_text(exe, &path)?,
         )?;
         // Always reload even when the unit files on disk are unchanged so a prior failed or interrupted reload
         // self-heals on the next `instance add`.
@@ -958,6 +1122,10 @@ pub fn instance_stop(name: &str) -> bool {
             Service::Launchd { .. } => {
                 let _ = stop(s);
             }
+            #[cfg(windows)]
+            Service::Task { .. } => {
+                let _ = stop(s);
+            }
         }
     }
     for _ in 0..50 {
@@ -972,6 +1140,19 @@ pub fn instance_stop(name: &str) -> bool {
 /// A named instance's service files removed, once [`instance_stop`] confirmed them stopped. The systemd templates
 /// stay while other instances use them
 pub fn instance_remove_files(name: &str, others_left: bool) -> anyhow::Result<()> {
+    // a task each on Windows, nothing shared
+    #[cfg(windows)]
+    let _ = others_left;
+    #[cfg(windows)]
+    return [INSTANCE_UNIT, INSTANCE_VIEWER_UNIT]
+        .iter()
+        .try_for_each(|unit| task_win::unregister(&format!("{unit}{name}")));
+    #[cfg(unix)]
+    instance_remove_files_unix(name, others_left)
+}
+
+#[cfg(unix)]
+fn instance_remove_files_unix(name: &str, others_left: bool) -> anyhow::Result<()> {
     if cfg!(target_os = "macos") {
         let (daemon, viewer) = instance_services(name);
         for s in [daemon, viewer] {

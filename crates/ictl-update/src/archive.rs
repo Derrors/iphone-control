@@ -184,7 +184,7 @@ fn extract(archive: &Path, root: &str, candidate: &Path) -> anyhow::Result<()> {
             "{}",
             ictl_l10n::tr!("发布包里有不该有的路径或链接", "unexpected path or link in release archive")
         );
-        if name.file_name().is_some_and(|n| n == "iphone-control") {
+        if name.file_name().is_some_and(|n| n == crate::PROGRAM) {
             ensure!(
                 !found && (1..=MAX_EXPANDED).contains(&item.size()) && item.header().mode()? & 0o111 != 0,
                 "{}",
@@ -218,7 +218,7 @@ fn unpack(m: &Manifest, stage: &Path) -> anyhow::Result<PathBuf> {
         "{}",
         ictl_l10n::tr!("发布包的摘要或大小对不上", "release archive digest or size mismatch")
     );
-    let candidate = stage.join("candidate");
+    let candidate = stage.join(if cfg!(windows) { "candidate.exe" } else { "candidate" });
     extract(&archive, m.asset.trim_end_matches(".tar.gz"), &candidate)?;
     Ok(candidate)
 }

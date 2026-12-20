@@ -311,11 +311,7 @@ impl Machine for Real {
 
 /// Process `pid` runs the program file `exe` (the same file: device and inode)
 fn same_program(pid: u32, exe: &Path) -> bool {
-    use ictl_fs::unixfs::MetadataExt;
-    let (Ok(p), Ok(e)) = (super::transaction::process_path(pid).and_then(|p| Ok(p.metadata()?)), exe.metadata()) else {
-        return false;
-    };
-    p.dev() == e.dev() && p.ino() == e.ino()
+    super::transaction::process_path(pid).is_ok_and(|p| super::transaction::same_file(&p, exe))
 }
 
 /// `s` started again and answering on `port` as the viewer of `name` (with `id`) within [`VIEWER_WAIT`]
@@ -372,7 +368,7 @@ fn write(root: &Path, name: &str, data: &[u8]) -> Result<()> {
 fn remove(root: &Path, name: &str) -> Result<()> {
     match std::fs::remove_file(root.join(name)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(std::fs::File::open(root)?.sync_all()?),
+        _ => Ok(ictl_fs::sync_dir(root)?),
     }
 }
 
@@ -1024,6 +1020,8 @@ mod tests {
         match s {
             Service::Systemd { unit, .. } => unit.clone(),
             Service::Launchd { label, .. } => label.clone(),
+            #[cfg(windows)]
+            Service::Task { name } => name.clone(),
         }
     }
 

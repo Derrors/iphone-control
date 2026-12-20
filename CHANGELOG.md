@@ -8,7 +8,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ### New
 
-- Windows 11, experimental and from source only: the daemon, the CLI, the MCP server and the viewer run there over USB, through Apple's own device service. No packages, background service or `iphone-control update` yet; see [Windows](https://derrors.github.io/iphone-control/en/deploy/windows).
+- Windows 11, experimental: the daemon, the CLI, the MCP server and the viewer run there over USB, through Apple's own device service. A one-command install, the background service and `iphone-control update` work as on the other systems; see [Windows](https://derrors.github.io/iphone-control/en/deploy/windows).
 
 ### Fixes
 

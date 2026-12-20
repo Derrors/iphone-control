@@ -1,0 +1,163 @@
+//! The transaction on Windows, where a file that runs can't be deleted: what `tests.rs` checks with shell scripts, with
+//! this test program itself as the daemon. Its version is what was appended to the file.
+use super::*;
+use std::cell::RefCell;
+use std::process::{Child, Command, Stdio};
+
+const WORKER: &str = "transaction::tests_win::worker";
+const MARK: &str = "ictl-test-version:";
+
+/// What the fixture's copies run: answers as the daemon until it is killed
+#[tokio::test]
+async fn worker() {
+    let Some(socket) = std::env::var_os("ICTL_TEST_TX_SOCKET") else { return };
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let exe = fs::read(std::env::current_exe().unwrap()).unwrap();
+    let tail = String::from_utf8_lossy(&exe[exe.len() - 64..]).into_owned();
+    let version = tail.rsplit_once(MARK).unwrap().1.to_owned();
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        std::process::exit(0);
+    });
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+    loop {
+        let (stream, ()) = listener.accept().await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut line = String::new();
+        if BufReader::new(r).read_line(&mut line).await.unwrap_or(0) == 0 {
+            continue;
+        }
+        let snapshot = serde_json::json!({
+            "version": version, "pid": std::process::id(), "state": {"state": "absent"}, "device": null,
+            "persisted": {}, "auto_unlock": false, "unlock_disabled": false, "notify_configured": false, "log_tail": []
+        });
+        let reply = serde_json::to_string(&ictl_protocol::Response::text(snapshot.to_string())).unwrap();
+        let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
+        let _ = w.flush().await;
+    }
+}
+
+fn program(path: &Path, version: &str) {
+    let mut bytes = fs::read(std::env::current_exe().unwrap()).unwrap();
+    bytes.extend(format!("{:>64}", format!("{MARK}{version}")).into_bytes());
+    fs::write(path, bytes).unwrap();
+}
+
+struct Fake {
+    socket: PathBuf,
+    binary: PathBuf,
+    child: RefCell<Option<Child>>,
+}
+
+impl Services for Fake {
+    fn exclusive(&self) -> Result<ictl_fs::FileLock> {
+        Ok(ictl_fs::FileLock::lock_exclusive(&self.binary.with_extension("lock"))?)
+    }
+    async fn idle(&self, _: &Receipt) -> Result<bool> {
+        Ok(self.child.borrow().is_some())
+    }
+    async fn stop(&self) -> Result<()> {
+        if let Some(mut c) = self.child.take() {
+            c.kill()?;
+            c.wait()?;
+        }
+        Ok(())
+    }
+    async fn start_healthy(&self, version: &str) -> Result<()> {
+        let child = spawn(&self.binary, &self.socket);
+        let pid = child.id();
+        self.child.replace(Some(child));
+        assert!(same_file(&process_path(pid)?, &self.binary));
+        let end = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(s) = crate::daemon_snapshot(&self.socket).await {
+                ensure!(s.version.as_deref() == Some(version) && s.pid == Some(pid), "another version answers");
+                return Ok(());
+            }
+            ensure!(tokio::time::Instant::now() < end, "no answer");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn spawn(binary: &Path, socket: &Path) -> Child {
+    Command::new(binary)
+        .args(["--exact", WORKER])
+        .env("ICTL_TEST_TX_SOCKET", socket)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+fn receipt(bin: &Path, version: &str, file: &Path) -> Receipt {
+    Receipt {
+        schema: 1,
+        publisher: "example/repo".into(),
+        target: "fixture".into(),
+        version: version.into(),
+        binary_path: bin.into(),
+        service: "fixture".into(),
+        pinned: false,
+        sha256: digest(file).unwrap(),
+    }
+}
+
+/// Two updates in a row under a client that keeps running the first program: the second one finds the old program's
+/// last name in use. Then one whose daemon doesn't come up, which puts the program of before back
+#[tokio::test]
+async fn a_program_that_runs_is_replaced_and_put_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = crate::canonical(dir.path()).unwrap();
+    let bin = base.join(crate::PROGRAM);
+    program(&bin, "0.2.0");
+    let host = Fake { socket: base.join("daemon.sock"), binary: bin.clone(), child: RefCell::default() };
+    let mut client = spawn(&bin, &base.join("client.sock"));
+    host.start_healthy("0.2.0").await.unwrap();
+
+    let next = base.join("next.exe");
+    let mut old = receipt(&bin, "0.2.0", &bin);
+    for version in ["0.2.1", "0.2.2"] {
+        let store = Store::open(&bin, base.join("receipt.json")).unwrap();
+        program(&next, version);
+        let new = receipt(&bin, version, &next);
+        replace(&store, &host, old, new.clone(), &next, false).await.unwrap();
+        fs::remove_file(&next).unwrap();
+        assert_eq!(digest(&bin).unwrap(), new.sha256);
+        assert_eq!(crate::daemon_snapshot(&host.socket).await.unwrap().version.as_deref(), Some(version));
+        assert!(!store.journal().exists());
+        old = new;
+    }
+    assert!(client.try_wait().unwrap().is_none(), "the client wasn't touched");
+
+    let store = Store::open(&bin, base.join("receipt.json")).unwrap();
+    program(&next, "0.0.0");
+    let broken = receipt(&bin, "0.2.3", &next);
+    assert!(replace(&store, &host, old.clone(), broken, &next, false).await.is_err());
+    assert_eq!(digest(&bin).unwrap(), old.sha256);
+    assert_eq!(crate::daemon_snapshot(&host.socket).await.unwrap().version.as_deref(), Some("0.2.2"));
+    assert_eq!(outcome(&bin).unwrap().unwrap().status, "restored");
+    drop(store);
+
+    client.kill().unwrap();
+    client.wait().unwrap();
+    let store = Store::open(&bin, base.join("receipt.json")).unwrap();
+    let left = fs::read_dir(&store.dir).unwrap().flatten();
+    assert!(!left.into_iter().any(|e| e.file_name().to_string_lossy().starts_with(ASIDE)), "cleaned up");
+}
+
+#[test]
+fn an_mcp_server_in_a_path_with_spaces_is_known() {
+    assert!(idles_without_lease(r#""D:\My Apps\iphone-control.exe" mcp --local"#));
+    assert!(idles_without_lease(r"D:\iphone-control.exe --instance two mcp"));
+    assert!(!idles_without_lease(r#""D:\My Apps\iphone-control.exe" viewer"#));
+}

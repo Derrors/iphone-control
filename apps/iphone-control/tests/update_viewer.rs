@@ -45,6 +45,8 @@ async fn viewer_and_cli_share_the_unbound_report() -> Result<()> {
     let line = tokio::time::timeout(Duration::from_secs(10), messages.next_line()).await??.context("viewer exited")?;
     let from = line.find("http://127.0.0.1:").context("viewer URL")?;
     let origin = line[from..].split_once("/ ").context("viewer port")?.0;
+    // rustls 0.23.48+ deprecated ring::default_provider (no PQ support); intentionally kept per Cargo.toml
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let unauthenticated = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build()?;
     assert_eq!(unauthenticated.get(format!("{origin}/api/updates")).send().await?.status(), 401);

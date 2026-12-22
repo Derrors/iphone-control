@@ -54,7 +54,7 @@ async fn listen(
     // 不用 UsbmuxdConnection::default()：它固定连 /var/run/usbmuxd，不看 USBMUXD_SOCKET_ADDRESS
     let mut mux =
         limit_until(ictl_l10n::text!("连接 usbmuxd", "connect to usbmuxd"), handshake_timeout, deadline, async {
-            addr.connect(0).await.map_err(DeviceError::from)
+            crate::endpoint::connect_mux(addr, 0).await.map_err(DeviceError::from)
         })
         .await?;
     let mut stream = limit_until(

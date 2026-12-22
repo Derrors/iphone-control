@@ -653,7 +653,7 @@ async fn load_pairing(shared: Arc<Shared>, k: String, udid: String, read_id: u64
 async fn read_pairing(udid: &str) -> Result<PairingFile> {
     let system_mux = std::env::var_os("USBMUXD_SOCKET_ADDRESS").is_none();
     let from_mux = limit(ictl_l10n::text!("读配对记录", "read the pairing record"), crate::QUERY, async {
-        match crate::usbmuxd_addr().connect(0).await {
+        match crate::endpoint::connect_mux(&crate::usbmuxd_addr(), 0).await {
             Ok(mut mux) => Ok(Some(mux.get_pair_record(udid).await?)),
             Err(e) if system_mux && crate::endpoint::mux_absent(&e) => Ok(None),
             Err(e) => Err(e.into()),

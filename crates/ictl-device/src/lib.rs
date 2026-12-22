@@ -540,7 +540,7 @@ impl Device {
             return Ok(true);
         }
         limit(ictl_l10n::text!("查配对记录", "check the pairing record"), QUERY, async {
-            let mut mux = self.provider.mux.addr.connect(0).await?;
+            let mut mux = endpoint::connect_mux(&self.provider.mux.addr, 0).await?;
             match mux.get_pair_record(&self.udid).await {
                 Ok(_) => Ok(true),
                 // 没有记录时 usbmuxd 的应答里没有 PairRecordData；记录损坏同样需要重新配对
@@ -556,12 +556,12 @@ impl Device {
     pub async fn pair(&self, host_name: &str) -> Result<()> {
         self.usb_provider()?;
         limit(ictl_l10n::text!("配对", "pair"), Duration::from_secs(30), async {
-            let mut mux = self.provider.mux.addr.connect(0).await?;
+            let mut mux = endpoint::connect_mux(&self.provider.mux.addr, 0).await?;
             let buid = mux.get_buid().await?;
             let mut lockdown = LockdownClient::connect(&*self.provider).await?;
             let host_id = uuid::Uuid::new_v4().to_string().to_uppercase();
             let record = lockdown.pair_once(host_id, buid, Some(host_name)).await?;
-            let mut mux = self.provider.mux.addr.connect(0).await?;
+            let mut mux = endpoint::connect_mux(&self.provider.mux.addr, 0).await?;
             mux.save_pair_record(&self.udid, record.serialize()?).await?;
             Ok(())
         })
@@ -749,7 +749,7 @@ impl Device {
     pub async fn connect_port(&self, port: u16) -> Result<Box<dyn idevice::ReadWrite>> {
         self.usb_provider()?;
         let dev = limit(ictl_l10n::text!("连接手机端口", "connect to a port on the phone"), QUERY, async {
-            let mut mux = self.provider.mux.addr.connect(self.device_id()).await?;
+            let mut mux = endpoint::connect_mux(&self.provider.mux.addr, self.device_id()).await?;
             // Use the same mux connection for the lookup and dial. A daemon restart between
             // them closes this socket, so its replacement cannot reinterpret the old number.
             if !mux.get_devices().await?.iter().any(|d| {

@@ -379,3 +379,4 @@
 | 373 | 在 Windows 上打的 IPA 里没有执行权限位，手机拒绝启动 WDA | 在 Windows 上打包时文件一律写 0755 | 单测 `a_package_made_on_windows_has_exec_bits`（Windows） |
 | 374 | Windows 上关掉控制台窗口、注销或关机时守护进程直接被结束，没有收尾，下次启动误报「上次异常退出」并推送 | 收到这三种事件和 SIGTERM 一样正常退出 | 手工：关掉运行 `iphone-control daemon` 的窗口再启动，日志里没有「未正常关闭」 |
 | 375 | Git 在 Windows 上默认把换行改成 CRLF：编进程序的控制台页面脚本和 CSP 里的哈希对不上，浏览器全部拦下，页面打不开；签名的 golden 文件也对不上 | `.gitattributes` 规定全仓库用 LF | CI 的 `windows` 任务：`tests/viewer/smoke.mjs` 和 `crates/ictl-sign/tests/codesign_golden.rs` |
+| 376 | Windows 上「Apple 设备」没开时，每次问 usbmuxd 都要等 2 秒：本机端口没人监听，Windows 也会重试 2 秒才报拒绝，切换设备跟着变慢 | 连本机端口 500 毫秒内没连上就当作没有 usbmuxd | 单测 `nothing_on_the_local_port_is_refused_at_once`；没有 usbmuxd 时的 `select_device_supersedes_draining_handoff_without_waiting_15s`（CI 的 `windows` 任务） |

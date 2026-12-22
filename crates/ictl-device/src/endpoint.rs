@@ -1,5 +1,5 @@
 //! usbmuxd discovery. Listings and notifications do not contact the phones.
-use idevice::usbmuxd::{Connection, UsbmuxdDevice};
+use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection, UsbmuxdDevice};
 
 pub use ictl_types::Link;
 
@@ -25,6 +25,21 @@ impl Endpoint {
     }
 }
 
+/// Connects to usbmuxd. With nothing on a local port Linux and macOS refuse at once, but Windows keeps trying for
+/// 2 s: there, one that takes longer than 500 ms counts as refused
+pub(crate) async fn connect_mux(
+    addr: &UsbmuxdAddr,
+    tag: u32,
+) -> std::result::Result<UsbmuxdConnection, idevice::IdeviceError> {
+    #[cfg(windows)]
+    if matches!(addr, UsbmuxdAddr::TcpSocket(a) if a.ip().is_loopback()) {
+        return tokio::time::timeout(std::time::Duration::from_millis(500), addr.connect(tag))
+            .await
+            .unwrap_or_else(|_| Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into()));
+    }
+    addr.connect(tag).await
+}
+
 /// usbmuxd's devices, without own Wi-Fi discovery (for CLI helpers and tests).
 pub async fn list_endpoints() -> Result<Vec<Endpoint>> {
     list_endpoints_with(None).await
@@ -35,7 +50,7 @@ pub async fn list_endpoints_with(discovery: Option<&crate::discovery::Discovery>
     let found = discovery.map(crate::discovery::Discovery::endpoints);
     let tolerate_absent = found.is_some();
     let listed = limit(ictl_l10n::text!("列出 usbmuxd 设备", "list usbmuxd devices"), QUERY, async {
-        let mut mux = match usbmuxd_addr().connect(0).await {
+        let mut mux = match connect_mux(&usbmuxd_addr(), 0).await {
             Ok(mux) => mux,
             // Linux's usbmuxd runs only while a phone is plugged in (its udev rule ends it with the last one): no
             // usbmuxd then is no USB device, not an error, when the phones on Wi-Fi are found without it
@@ -53,7 +68,7 @@ pub async fn list_endpoints_with(discovery: Option<&crate::discovery::Discovery>
 
 /// Whether usbmuxd answers on its socket (Linux's runs only while a phone is plugged in)
 pub async fn usbmuxd_running() -> bool {
-    tokio::time::timeout(QUERY, usbmuxd_addr().connect(0)).await.is_ok_and(|r| r.is_ok())
+    tokio::time::timeout(QUERY, connect_mux(&usbmuxd_addr(), 0)).await.is_ok_and(|r| r.is_ok())
 }
 
 /// The phones found here that usbmuxd doesn't list over Wi-Fi itself (macOS's does, when discovery is forced on)
@@ -116,6 +131,16 @@ mod tests {
         ] {
             assert_eq!(mux_absent(&idevice::IdeviceError::Socket(Error::from(kind))), absent, "{kind:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn nothing_on_the_local_port_is_refused_at_once() {
+        // bound and closed again: nothing listens there
+        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let start = std::time::Instant::now();
+        let e = connect_mux(&UsbmuxdAddr::TcpSocket(addr), 0).await.map(|_| ()).unwrap_err();
+        assert!(mux_absent(&e), "{e:?}");
+        assert!(start.elapsed() < std::time::Duration::from_millis(1500), "{:?}", start.elapsed());
     }
 
     #[test]

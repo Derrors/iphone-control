@@ -652,8 +652,10 @@ const BUSY_ANSWERS: usize = 4;
 /// Resolves on SIGTERM or SIGINT (never, if they can't be watched)
 #[cfg(windows)]
 async fn shutdown_signal() {
-    if tokio::signal::ctrl_c().await.is_err() {
-        std::future::pending::<()>().await
+    let Ok(mut term) = ictl_protocol::ConsoleEnd::new() else { return std::future::pending().await };
+    tokio::select! {
+        () = term.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
     }
 }
 

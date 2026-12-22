@@ -156,8 +156,8 @@ fn open_entry(path: &Path, access: u32) -> io::Result<std::fs::File> {
         .open(path)
 }
 
-/// Refuses `dir` when another user owns it or it is a link; leaves it to this user, SYSTEM and the administrators alone, with what is
-/// inside inheriting that. `true`: it had to be changed
+/// Refuses `dir` when another user owns it or it is a link; leaves it to this user, SYSTEM and the administrators
+/// alone, with what is inside inheriting that. `true`: it had to be changed
 pub fn make_private(dir: &Path) -> io::Result<bool> {
     // checked and changed through one handle: nothing can take its place in between
     let f = open_entry(dir, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)?;

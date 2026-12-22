@@ -113,8 +113,10 @@ mod win {
         // always writable (a read-only file can't be renamed over on Windows)
         fn from_mode(_: u32) -> Self {
             // a file's attributes: a directory's carry FILE_ATTRIBUTE_DIRECTORY, which a file refuses (os error 87)
-            let exe = std::env::current_exe().expect("own executable");
-            let mut p = std::fs::metadata(exe).expect("own executable").permissions();
+            // (not this program's own file, which an update moves aside while it runs)
+            let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+            let file = std::path::Path::new(&root).join(r"System32\ntdll.dll");
+            let mut p = std::fs::metadata(file).expect("ntdll.dll").permissions();
             #[allow(clippy::permissions_set_readonly_false)]
             p.set_readonly(false);
             p

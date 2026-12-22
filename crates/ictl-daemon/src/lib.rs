@@ -204,7 +204,7 @@ async fn serve(cfg: Config, listener: ictl_protocol::ipc::Listener) -> anyhow::R
     #[cfg(unix)]
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     #[cfg(windows)]
-    let mut term = tokio::signal::windows::ctrl_c()?;
+    let mut term = protocol::ConsoleEnd::new()?;
     let state_path = cfg.state_file();
     let daemon = Daemon::try_new(cfg).map_err(|e| {
         anyhow::anyhow!(

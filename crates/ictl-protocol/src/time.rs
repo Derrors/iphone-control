@@ -1,4 +1,4 @@
-//! Pure timestamp formatting helpers (UTC and local time with UTC offset), using only `libc::localtime_r`.
+//! Pure timestamp formatting helpers (UTC and local time with UTC offset), using only `libc::localtime_r` (`localtime_s` on Windows).
 
 /// 给人看的时间：本地时间加时区偏移，`2026-11-24 16:08:52 +08:00`。以前只写 UTC 又不标明，东八区的用户看到的
 /// 日志时间差 8 小时。偏移按那一刻算（夏令时前后不同）；取不到本地时区时就是 UTC（`+00:00`）
@@ -8,9 +8,24 @@ pub fn format_local(secs: u64) -> String {
 
 /// `secs` 那一刻本地时间比 UTC 快多少秒（东边为正）
 #[cfg(windows)]
-fn local_offset(_: u64) -> i64 {
-    // UTC, shown as +00:00: Windows has no tm_gmtoff
-    0
+fn local_offset(secs: u64) -> i64 {
+    let Ok(t) = libc::time_t::try_from(secs) else { return 0 };
+    // SAFETY: localtime_s only writes the tm it is given; a zeroed tm is a valid value to start from
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_s(&mut tm, &t) } != 0 {
+        return 0;
+    }
+    // Windows' tm has no tm_gmtoff: the local time read as UTC is that far ahead
+    let local = format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    );
+    parse_utc(&local).map_or(0, |l| l as i64 - t)
 }
 
 #[cfg(unix)]

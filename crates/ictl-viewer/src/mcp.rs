@@ -210,7 +210,7 @@ mod tests {
             assert!(state_path.is_file());
             #[cfg(unix)]
             {
-                use ictl_fs::unixfs::PermissionsExt;
+                use std::os::unix::fs::PermissionsExt;
                 assert_eq!(std::fs::metadata(&state_path).unwrap().permissions().mode() & 0o777, 0o600);
             }
 

@@ -26,7 +26,7 @@ mod win {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
     };
     use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS};
 
@@ -61,8 +61,8 @@ mod win {
             let name = pipe_name(path.as_ref());
             let deadline = tokio::time::Instant::now() + BUSY_WAIT;
             loop {
-                // the server may identify this user but not act as them (tokio's default)
-                match ClientOptions::new().open(&name) {
+                // the server may identify this user but not act as them
+                match ClientOptions::new().security_qos_flags(SECURITY_IDENTIFICATION).open(&name) {
                     Ok(c) => {
                         // SAFETY: the handle is borrowed from `c`, alive for the call
                         let h = unsafe { BorrowedHandle::borrow_raw(c.as_raw_handle()) };

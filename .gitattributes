@@ -1,0 +1,2 @@
+# compared byte for byte: git on Windows would write CRLF
+/crates/ictl-sign/testdata/** -text

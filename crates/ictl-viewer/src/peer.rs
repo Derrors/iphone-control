@@ -1,7 +1,7 @@
 //! Which local process is on the other end of a connection to the page. A task's agent could call the page's API
 //! (`curl`, a browser it drives) to answer its own confirmations; the daemon refuses that when it knows the process
-//! (`ictl_tasks`). Linux (`/proc`), macOS (`libproc`) and Windows (the system's TCP table); elsewhere `None`, and only the daemon's own checks
-//! apply.
+//! (`ictl_tasks`). Linux (`/proc`), macOS (`libproc`) and Windows (the system's TCP table); elsewhere `None`,
+//! and only the daemon's own checks apply.
 
 use std::net::SocketAddr;
 
@@ -348,7 +348,7 @@ mod darwin {
     #[cfg(target_os = "macos")]
     pub(super) fn user_pids() -> Option<Vec<libc::pid_t>> {
         // SAFETY: `geteuid` takes no pointers and always succeeds.
-        let uid = ictl_fs::unixfs::geteuid();
+        let uid = unsafe { libc::geteuid() };
         // SAFETY: NULL buffer queries the byte count needed for the UID's process list.
         let bytes = unsafe { libc::proc_listpids(PROC_UID_ONLY, uid, std::ptr::null_mut(), 0) };
         if bytes <= 0 {
@@ -558,8 +558,8 @@ mod tests {
         let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0u8; 1]);
     }
 
-    /// The real thing on Linux (`/proc`), macOS (`libproc`) and Windows (the TCP table): a separate child process connects over IPv4 and
-    /// IPv6 loopback, its PID is found, our own end is ignored, and an in-process connection returns `None`.
+    /// The real thing on Linux (`/proc`), macOS (`libproc`) and Windows (the TCP table): a separate child process
+    /// connects over IPv4 and IPv6 loopback, its PID is found, our own end is ignored, and an in-process connection returns `None`.
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn finds_the_process_on_the_other_end() {

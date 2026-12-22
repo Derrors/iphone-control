@@ -551,7 +551,7 @@ fn codesign_standalone_macho_sets_0o755_permissions_and_matches_golden() {
 
     #[cfg(unix)]
     {
-        use ictl_fs::unixfs::PermissionsExt;
+        use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
 
@@ -562,7 +562,7 @@ fn codesign_standalone_macho_sets_0o755_permissions_and_matches_golden() {
 
     #[cfg(unix)]
     {
-        use ictl_fs::unixfs::PermissionsExt;
+        use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755, "Impactor 0o755 patch must mark signed Mach-O executable");
     }

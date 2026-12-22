@@ -95,7 +95,6 @@ fn a_closed_stdout_ends_printing_commands_quietly() -> Result<()> {
             .args(args)
             .env_clear()
             .env("HOME", dir)
-            .env("USERPROFILE", dir)
             .env("PATH", "/usr/bin:/bin")
             .env("ICTL_SOCKET", dir.join("daemon.sock"))
             .stdout(writer)

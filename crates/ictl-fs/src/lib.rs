@@ -620,8 +620,8 @@ mod tests {
         assert_eq!(left.len(), 1, "no temporary file left behind");
     }
 
-    #[cfg(unix)]
     /// Lightweight `tracing::Subscriber` counting `INFO`-level events without pulling `tracing-subscriber` into `ictl-fs`.
+    #[cfg(unix)]
     struct CountInfo(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
     #[cfg(unix)]

@@ -1209,8 +1209,6 @@ mod tests {
         assert!(!options.iter().any(|a| a == "--enable" || a.contains("bypass")));
     }
 
-    /// Claude Code tasks disable user/plugin hooks, auto-memory, Claude-in-Chrome defaults, and slash commands/skills
-    /// while preserving `~/.claude/settings.json` inheritance (OAuth, model, custom provider) — see docs/decisions.md D27.
     /// An agent npm installed (a .cmd shim) gets a prompt of several lines, quotes and `%` as they are
     #[cfg(windows)]
     #[tokio::test]
@@ -1239,6 +1237,8 @@ mod tests {
         assert_eq!(behind_shim(&shim), None);
     }
 
+    /// Claude Code tasks disable user/plugin hooks, auto-memory, Claude-in-Chrome defaults, and slash commands/skills
+    /// while preserving `~/.claude/settings.json` inheritance (OAuth, model, custom provider) — see docs/decisions.md D27.
     #[test]
     fn claude_disables_hooks_slash_commands_and_keeps_phone_tools_only() {
         let _agents_dir = tempfile::tempdir().unwrap();

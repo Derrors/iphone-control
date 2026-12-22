@@ -1150,14 +1150,13 @@ async fn call_tool_in_task_cancellation_emits_step_done_and_preserves_said() {
 
 /// A task's `iphone_type_text` with `secret`: announced to the daemon (the task's log, the viewer) with the text
 /// hidden, and its result reported without it; the tool itself still types the real text
-#[cfg(unix)]
 #[tokio::test]
 async fn call_tool_in_task_hides_secret_text_from_the_tasks_log() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    let _dir = tempfile::tempdir_in("/tmp").unwrap();
+    let _dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let temp = _dir.path().join("s.sock");
-    let listener = tokio::net::UnixListener::bind(&temp).unwrap();
+    let listener = ictl_protocol::ipc::Listener::bind(&temp).unwrap();
     let daemon = tokio::spawn(async move {
         let (mut step, mut typed) = (None, Vec::new());
         while let Ok((mut peer, _)) = listener.accept().await {

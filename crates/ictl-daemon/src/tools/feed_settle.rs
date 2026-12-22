@@ -126,7 +126,10 @@ fn find_ffmpeg(candidates: &[PathBuf]) -> Option<PathBuf> {
         }
         if let Some(path_var) = std::env::var_os("PATH") {
             for dir in std::env::split_paths(&path_var) {
-                let full = dir.join(format!("{}{}", p.display(), std::env::consts::EXE_SUFFIX));
+                let mut full = dir.join(p);
+                if full.extension().is_none() {
+                    full.set_extension(std::env::consts::EXE_EXTENSION);
+                }
                 if is_executable(&full) {
                     return Some(full);
                 }

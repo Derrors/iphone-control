@@ -7,13 +7,25 @@ names are read from the phone (`iphone_list_apps`)."""
 
 import os
 import re
+import shlex
 import struct
+import sys
 from dataclasses import dataclass, field
 
 CLOCK = "com.apple.mobiletimer"
 SETTINGS = "com.apple.Preferences"
 SAFARI = "com.apple.mobilesafari"
 SPRINGBOARD = "com.apple.springboard"
+
+
+def split_command(s: str, windows: bool = sys.platform == "win32") -> list[str]:
+    """`shlex.split`, with a backslash in a Windows path kept (posix=False would keep the quotes as well)"""
+    lex = shlex.shlex(s, posix=True, punctuation_chars=False)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    if windows:
+        lex.escape = ""
+    return list(lex)
 
 
 def T(zh: str, en: str) -> list[str]:

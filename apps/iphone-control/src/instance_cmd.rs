@@ -244,6 +244,14 @@ async fn add(
     resume: bool,
 ) -> anyhow::Result<()> {
     ensure!(
+        !cfg!(windows),
+        "{}",
+        ictl_l10n::tr!(
+            "Windows 上还不能添加实例：实例要靠后台服务运行",
+            "Instances can't be added on Windows yet: they run as background services"
+        )
+    );
+    ensure!(
         instance::valid_name(name),
         "{}",
         ictl_l10n::trf!(

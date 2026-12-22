@@ -350,11 +350,14 @@ fn behind_shim(shim: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
     // its last line: … "%_prog%"  "%dp0%\node_modules\@openai\codex\bin\codex.js" %*
     let line = text.lines().rfind(|l| l.trim_end().ends_with("%*"))?;
     let (before, target) = line.trim_end().strip_suffix("%*")?.trim_end().strip_suffix('"')?.rsplit_once('"')?;
-    let target = dir.join(["%dp0%\\", "%~dp0\\"].into_iter().find_map(|d| target.strip_prefix(d))?);
-    match target.extension()?.to_str()? {
+    // the directory ends with a backslash already, so some shims leave out the one after it
+    let target = ["%dp0%", "%~dp0"].into_iter().find_map(|d| target.strip_prefix(d))?.trim_start_matches('\\');
+    let target = dir.join(target);
+    let before = before.trim().trim_start_matches('@').to_ascii_lowercase();
+    match target.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "exe" => Some((target, None)),
         // options for node itself between the two: not one of the shims known here
-        "js" | "mjs" | "cjs" if before.trim_end().ends_with('"') => {
+        "js" | "mjs" | "cjs" if before.ends_with('"') || before == "node" || before == "node.exe" => {
             let node = Some(dir.join("node.exe")).filter(|n| n.is_file());
             Some((node.unwrap_or_else(|| "node".into()), Some(target)))
         }
@@ -379,6 +382,8 @@ fn agent_command(backend: Backend, program: &Path) -> tokio::process::Command {
     if backend != Backend::Codex {
         cmd.env_remove(ictl_protocol::env::CODEX_API_KEY);
     }
+    // on Windows [`Running`] stops it: what it started is found through it, so it can't be killed before that
+    cmd.kill_on_drop(cfg!(unix));
     cmd
 }
 
@@ -391,7 +396,7 @@ fn private_dir(base: &Path) -> std::io::Result<PathBuf> {
     let make = |dir: &Path| {
         std::fs::DirBuilder::new().mode(0o700).create(dir)?;
         // the mode alone isn't kept on Windows
-        if cfg!(windows) { ictl_fs::restrict_dir(dir) } else { Ok(()) }
+        if cfg!(windows) { ictl_fs::ensure_private_dir(dir) } else { Ok(()) }
     };
     let dir = base.join(format!("iphone-control-agent-{uid}"));
     match make(&dir) {
@@ -400,8 +405,8 @@ fn private_dir(base: &Path) -> std::io::Result<PathBuf> {
         Err(e) => return Err(e),
     }
     let m = std::fs::symlink_metadata(&dir)?;
-    // on Windows `restrict_dir` is what refuses another user's
-    if m.file_type().is_dir() && m.uid() == uid && (cfg!(unix) || ictl_fs::restrict_dir(&dir).is_ok()) {
+    // on Windows `ensure_private_dir` is what refuses another user's, or a link put there since
+    if m.file_type().is_dir() && m.uid() == uid && (cfg!(unix) || ictl_fs::ensure_private_dir(&dir).is_ok()) {
         // made by an earlier version, with the default permissions
         if m.mode() & 0o077 != 0 {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
@@ -617,8 +622,7 @@ impl Agents {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             // the agent's tool calls can wait for the user (a pause, a confirmation): no MCP timeout in practice
-            .env("MCP_TOOL_TIMEOUT", "86400000")
-            .kill_on_drop(true);
+            .env("MCP_TOOL_TIMEOUT", "86400000");
         // Windows: no groups, procgroup::stop kills the tree by parent instead
         #[cfg(unix)]
         cmd.process_group(0);
@@ -1097,7 +1101,10 @@ mod tests {
     #[test]
     fn only_tokens_of_viewers_that_are_gone_are_cleared() {
         let dir = tempfile::tempdir().unwrap();
-        let mut dead = std::process::Command::new("true").spawn().unwrap();
+        let mut dead = std::process::Command::new(if cfg!(windows) { "whoami" } else { "true" })
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
         let dead_pid = dead.id();
         dead.wait().unwrap();
         let name = |pid: u32| format!("task-{pid}-0.token");
@@ -1233,8 +1240,22 @@ mod tests {
         // a program of its own behind the shim, and the older way to say where; anything else is left to the shim
         std::fs::write(&shim, "@\"%~dp0\\node_modules\\x\\bin\\x.exe\"   %*\r\n").unwrap();
         assert_eq!(behind_shim(&shim), Some((dir.path().join(r"node_modules\x\bin\x.exe"), None)));
-        std::fs::write(&shim, "@echo %*\r\n").unwrap();
-        assert_eq!(behind_shim(&shim), None);
+        // pnpm's, and others without the second backslash or in capitals
+        let js = dir.path().join(r"..\x\cli.js");
+        for line in [
+            r#"  node  "%~dp0\..\x\cli.js" %*"#,
+            r#"@node "%~dp0..\x\cli.js" %*"#,
+            r#"@NODE.EXE "%dp0%..\x\cli.js" %*"#,
+        ] {
+            std::fs::write(&shim, line).unwrap();
+            assert_eq!(behind_shim(&shim), Some(("node".into(), Some(js.clone()))), "{line}");
+        }
+        std::fs::write(&shim, r#"@"%~dp0X.EXE" %*"#).unwrap();
+        assert_eq!(behind_shim(&shim), Some((dir.path().join("X.EXE"), None)));
+        for other in ["@echo %*\r\n", r#"@node --inspect "%~dp0\x.js" %*"#] {
+            std::fs::write(&shim, other).unwrap();
+            assert_eq!(behind_shim(&shim), None, "{other}");
+        }
     }
 
     /// Claude Code tasks disable user/plugin hooks, auto-memory, Claude-in-Chrome defaults, and slash commands/skills
@@ -1431,6 +1452,29 @@ mod tests {
         assert_eq!(runtime_base_with(&lookup(&[("XDG_RUNTIME_DIR", "")]), tmp.clone()), tmp);
         assert_eq!(runtime_base_with(&lookup(&[("XDG_RUNTIME_DIR", "rel/run")]), tmp.clone()), tmp);
         assert_eq!(runtime_base_with(&lookup(&[]), tmp.clone()), tmp);
+    }
+
+    /// A run given up on (an error reading its output) drops the agent before [`Running`]: what it started goes too
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_run_given_up_on_leaves_nothing_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = Agents::new_in(Path::new("/nonexistent/ctl.sock"), dir.path()).unwrap();
+        let mut child = agent_command(Backend::Claude, Path::new("cmd.exe"))
+            .args(["/c", "ping -n 30 127.0.0.1 & rem"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let running = Running { agents: &agents, pid: child.id(), waited: false };
+        let mut out = child.stdout.take().unwrap();
+        // ping's first output: it runs
+        tokio::io::AsyncReadExt::read_u8(&mut out).await.unwrap();
+        drop(child);
+        drop(running);
+        // the pipe ends once nobody holds its other end
+        let mut rest = Vec::new();
+        let end = tokio::io::AsyncReadExt::read_to_end(&mut out, &mut rest);
+        tokio::time::timeout(Duration::from_secs(10), end).await.expect("ping still runs").unwrap();
     }
 
     /// True if `pid` is still running (non-zombie on Linux; `kill(pid, 0) == 0` elsewhere).

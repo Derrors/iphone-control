@@ -35,10 +35,11 @@ from contextlib import AsyncExitStack
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
+import device as dev
 import mcp_http
 
-BIN = shlex.split(os.environ.get("ICTL_BIN", "iphone-control"))
-MCP_CMD = shlex.split(os.environ.get("MCP_CMD", "")) or [*BIN, "mcp"]
+BIN = dev.split_command(os.environ.get("ICTL_BIN", "iphone-control"))
+MCP_CMD = dev.split_command(os.environ.get("MCP_CMD", "")) or [*BIN, "mcp"]
 WINDOWS = sys.platform == "win32"
 SOCKET = os.environ.get("ICTL_SOCKET") or (
     os.path.expanduser(r"~\.local\share\iphone-control\ctl.sock") if WINDOWS else

@@ -112,14 +112,21 @@ mod win {
         fn set_mode(&mut self, _: u32) {}
         // always writable (a read-only file can't be renamed over on Windows)
         fn from_mode(_: u32) -> Self {
-            // a file's attributes: a directory's carry FILE_ATTRIBUTE_DIRECTORY, which a file refuses (os error 87)
-            // (not this program's own file, which an update moves aside while it runs)
-            let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-            let file = std::path::Path::new(&root).join(r"System32\ntdll.dll");
-            let mut p = std::fs::metadata(file).expect("ntdll.dll").permissions();
-            #[allow(clippy::permissions_set_readonly_false)]
-            p.set_readonly(false);
-            p
+            static WRITABLE: std::sync::OnceLock<Permissions> = std::sync::OnceLock::new();
+            WRITABLE
+                .get_or_init(|| {
+                    // std gives a `Permissions` only with a file, and it carries that file's attributes: a directory's
+                    // have FILE_ATTRIBUTE_DIRECTORY, which a file refuses (os error 87). This program's own file may
+                    // have been moved aside by an update, so it comes second
+                    let mut p = std::fs::metadata(crate::system32("ntdll.dll"))
+                        .or_else(|_| std::fs::metadata(std::env::current_exe()?))
+                        .expect("a file to take permissions from")
+                        .permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    p.set_readonly(false);
+                    p
+                })
+                .clone()
         }
     }
 

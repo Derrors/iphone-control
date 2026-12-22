@@ -380,3 +380,8 @@
 | 374 | Windows 上关掉控制台窗口、注销或关机时守护进程直接被结束，没有收尾，下次启动误报「上次异常退出」并推送 | 收到这三种事件和 SIGTERM 一样正常退出 | 手工：关掉运行 `iphone-control daemon` 的窗口再启动，日志里没有「未正常关闭」 |
 | 375 | Git 在 Windows 上默认把换行改成 CRLF：编进程序的控制台页面脚本和 CSP 里的哈希对不上，浏览器全部拦下，页面打不开；签名的 golden 文件也对不上 | `.gitattributes` 规定全仓库用 LF | CI 的 `windows` 任务：`tests/viewer/smoke.mjs` 和 `crates/ictl-sign/tests/codesign_golden.rs` |
 | 376 | Windows 上「Apple 设备」没开时，每次问 usbmuxd 都要等 2 秒：本机端口没人监听，Windows 也会重试 2 秒才报拒绝，切换设备跟着变慢 | 连本机端口 500 毫秒内没连上就当作没有 usbmuxd | 单测 `nothing_on_the_local_port_is_refused_at_once`；没有 usbmuxd 时的 `select_device_supersedes_draining_handoff_without_waiting_15s`（CI 的 `windows` 任务） |
+| 377 | Windows 上数据目录或配置目录在用户目录之外（别的盘、共享文件夹）时，令牌、TLS 私钥和通知密钥按那里的 ACL 能被别的用户读到：0600 在 Windows 上不起作用 | 写之前把所在目录改成只有本用户、SYSTEM 和管理员能进 | 单测 `tokens_and_tls_key_are_closed_to_other_users`、`saving_closes_the_settings_directory_to_other_users`（Windows） |
+| 378 | Windows 上一次 `accept` 失败（客户端刚连上就断开，或建不出下一个管道实例）后，这个实例一直被占着，之后每次 `accept` 都失败 | 失败时先断开这个客户端，实例接着用 | 单测 `a_failed_accept_leaves_the_listener_working`（Windows） |
+| 379 | Windows 上 agent 的运行中途作废（读它的输出出错）时，agent 自己被 `kill_on_drop` 先结束，`taskkill` 再按父进程找就找不到它启动的进程，这些进程留了下来 | Windows 上不用 `kill_on_drop`，整棵进程树都由 `taskkill` 结束 | 单测 `a_run_given_up_on_leaves_nothing_running`（Windows） |
+| 380 | Windows 上输入密码和锁屏密码时，字照样显示在终端里：关回显用的是 `stty` | Windows 上用 `SetConsoleMode` 关 `ENABLE_ECHO_INPUT` | 手动：在 Windows 控制台里 `login`，输密码时看不到字，之后回显恢复 |
+| 381 | Windows 上 `instance add` 先登记、固定默认实例，最后才因为装不了后台服务失败，默认实例仍固定着 | 一开始就拒绝 | 手动：Windows 上 `instance add` 直接报错，不留下登记 |

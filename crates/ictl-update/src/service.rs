@@ -112,7 +112,7 @@ pub fn find() -> Option<Service> {
         let label = found.file_stem()?.to_string_lossy().into_owned();
         return Some(Service::Launchd { label, plist: found, ours: false });
     }
-    if !has_systemd_user() {
+    if cfg!(windows) || !has_systemd_user() {
         return None;
     }
     for unit in [UNIT, "homebrew.iphone-control"] {
@@ -557,7 +557,7 @@ pub fn viewer_find() -> Option<Service> {
             ours: true,
         });
     }
-    viewer_unit_file().is_file().then(|| Service::Systemd { unit: VIEWER_UNIT.into(), ours: true })
+    (!cfg!(windows) && viewer_unit_file().is_file()).then(|| Service::Systemd { unit: VIEWER_UNIT.into(), ours: true })
 }
 
 /// The service's main process, as the service manager reports it (`None`: not running, or it doesn't say)

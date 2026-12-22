@@ -75,17 +75,33 @@ where
     read()
 }
 
+#[cfg(unix)]
+fn stty(arg: &str) -> bool {
+    std::process::Command::new("stty")
+        .arg(arg)
+        .stdin(std::fs::File::open("/dev/tty").map(std::process::Stdio::from).unwrap_or(std::process::Stdio::null()))
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// `stty echo` and `stty -echo` for the Windows console
+#[cfg(windows)]
+fn stty(arg: &str) -> bool {
+    use windows_sys::Win32::System::Console::{
+        ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+    };
+    let mut mode = 0;
+    // SAFETY: `mode` outlives the calls; on a handle that is no console they only fail
+    unsafe {
+        let stdin = GetStdHandle(STD_INPUT_HANDLE);
+        GetConsoleMode(stdin, &mut mode) != 0
+            && SetConsoleMode(stdin, if arg == "echo" { mode | ENABLE_ECHO_INPUT } else { mode & !ENABLE_ECHO_INPUT })
+                != 0
+    }
+}
+
 /// 不回显地读一行（用 stty 关回显，不引入额外依赖；RAII 守卫确保异常/panic 时也能恢复终端回显）
 pub(crate) fn read_secret(prompt: &str) -> anyhow::Result<String> {
-    let stty = |arg: &str| {
-        std::process::Command::new("stty")
-            .arg(arg)
-            .stdin(
-                std::fs::File::open("/dev/tty").map(std::process::Stdio::from).unwrap_or(std::process::Stdio::null()),
-            )
-            .status()
-            .is_ok_and(|s| s.success())
-    };
     read_secret_with(
         |arg| {
             let ok = stty(arg);

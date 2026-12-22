@@ -360,7 +360,7 @@ async fn run_command(
     #[cfg(unix)]
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     #[cfg(windows)]
-    let mut term = tokio::signal::windows::ctrl_close()?;
+    let mut term = protocol::ConsoleEnd::new()?;
     let mut outcome: Option<String> = None;
     let mut ended = false;
     // the command ended the task itself and is on its way out: stopped only if it is still there after this

@@ -10,13 +10,13 @@ homepage.workspace = true
 description = "原子落盘、目录同步、文件锁与 POSIX 进程组回收原语"
 
 [dependencies]
-libc.workspace = true
 tracing.workspace = true
-
-[target.'cfg(unix)'.dependencies]
 # only `spawn` and `time` for `procgroup`: the workspace's tokio enables every feature, which a low-level crate
 # needn't pull in on its own. Same version as the workspace's
 tokio = { version = "=1.54.2", default-features = false, features = ["rt", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_SystemServices", "Win32_System_Threading"] }
@@ -24,8 +24,6 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Secu
 [dev-dependencies]
 tempfile.workspace = true
 uuid.workspace = true
-
-[target.'cfg(unix)'.dev-dependencies]
 tokio = { version = "=1.54.2", default-features = false, features = ["rt", "time", "macros"] }
 
 [features]

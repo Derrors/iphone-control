@@ -17,7 +17,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use unixfs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(any(unix, test))]
+use unixfs::PermissionsExt;
+use unixfs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
 pub use lock::{FileLock, open_lock_file};
 
@@ -277,7 +279,7 @@ fn tighten_dir_mode_no_follow(dir: &Path, expected_uid: u32) -> io::Result<()> {
             ),
         ));
     }
-    f.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    set_mode(&f, 0o700)?;
     let _ = f.sync_all();
     Ok(())
 }
@@ -285,8 +287,37 @@ fn tighten_dir_mode_no_follow(dir: &Path, expected_uid: u32) -> io::Result<()> {
 /// Leaves an existing directory to this user alone (`0700`), a link to it followed
 pub fn restrict_dir(dir: &Path) -> io::Result<()> {
     #[cfg(windows)]
-    win_acl::make_private(&std::fs::canonicalize(dir)?)?;
+    return win_acl::make_private(&std::fs::canonicalize(dir)?).map(drop);
+    #[cfg(unix)]
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+}
+
+/// `name` in Windows' own directory
+#[cfg(windows)]
+fn system32(name: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    Path::new(&root).join("System32").join(name)
+}
+
+/// `fchmod`; nothing on Windows, where the directory's ACL is what counts
+fn set_mode(f: &File, mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    #[cfg(windows)]
+    let _ = (f, mode);
+    Ok(())
+}
+
+/// Whether `hard_link` failed because the file system has no hard links, or none between these two places
+pub fn no_hard_link(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    return matches!(e.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | libc::EXDEV));
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SAME_DEVICE, ERROR_NOT_SUPPORTED};
+        e.raw_os_error()
+            .is_some_and(|c| [ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_NOT_SAME_DEVICE].contains(&(c as u32)))
+    }
 }
 
 /// Opens `path` read-only with `O_NOFOLLOW`, refusing symlinks rather than following them.
@@ -343,7 +374,7 @@ pub fn write_atomic_create_new_in_existing(dir: &Path, name: &str, data: &[u8], 
     let tmp = dir.join(format!("{}{}-{n}", temp_prefix(name), std::process::id()));
     let write_tmp = (|| -> io::Result<()> {
         let mut f = OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
-        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        set_mode(&f, mode)?;
         f.write_all(data)?;
         f.sync_all()
     })();
@@ -362,7 +393,7 @@ pub fn write_atomic_create_new_in_existing(dir: &Path, name: &str, data: &[u8], 
             let _ = std::fs::remove_file(&tmp);
             Ok(false)
         }
-        Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | libc::EXDEV)) => {
+        Err(e) if no_hard_link(&e) => {
             let _ = std::fs::remove_file(&tmp);
             let mut f = match OpenOptions::new().write(true).create_new(true).mode(mode).open(&dst) {
                 Ok(f) => f,
@@ -370,7 +401,7 @@ pub fn write_atomic_create_new_in_existing(dir: &Path, name: &str, data: &[u8], 
                 Err(err) => return Err(err),
             };
             let res = (|| -> io::Result<()> {
-                f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                set_mode(&f, mode)?;
                 f.write_all(data)?;
                 f.sync_all()?;
                 sync_dir(dir)
@@ -437,7 +468,7 @@ pub fn write_atomic_with_existing(
     let tmp = dir.join(format!("{}{}-{n}", temp_prefix(name), std::process::id()));
     let r = (|| {
         let f = OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
-        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        set_mode(&f, mode)?;
         let sync = f.try_clone()?;
         write(f)?;
         sync.sync_all()?;

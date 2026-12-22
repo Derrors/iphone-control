@@ -79,16 +79,23 @@ pub fn tokens_file(data_dir: &Path) -> PathBuf {
     data_dir.join(TOKENS_FILE)
 }
 
+/// The tokens' directory; on Windows closed to other users, which the file's 0600 alone doesn't do there
+fn make_dir(data_dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    if cfg!(windows) { ictl_fs::restrict_dir(data_dir) } else { Ok(()) }
+}
+
 /// Runs `f` holding the lock beside the tokens file: commands changing tokens at once (and the first start making
 /// them) read and write one after the other instead of one losing the other's change
 fn locked<T>(data_dir: &Path, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
-    std::fs::create_dir_all(data_dir)?;
+    make_dir(data_dir)?;
     let _lock = ictl_fs::FileLock::lock_exclusive(&tokens_file(data_dir).with_extension("lock"))?;
     f()
 }
 
 /// The tokens; the first start makes [`OWNER`] (from the earlier single token if there is one)
 pub fn load(data_dir: &Path) -> anyhow::Result<Vec<Entry>> {
+    make_dir(data_dir)?;
     if let Some(v) = read(data_dir)? {
         return Ok(v);
     }
@@ -689,6 +696,30 @@ pub fn form_token(body: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A data directory others can read (on another drive, say) is closed to them with the tokens and the TLS key in it,
+    /// made now or by an earlier version
+    #[cfg(windows)]
+    #[test]
+    fn tokens_and_tls_key_are_closed_to_other_users() {
+        let tmp = tempfile::tempdir().unwrap();
+        let open = |dir: &Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            // S-1-1-0: Everyone
+            let done = std::process::Command::new("icacls").arg(dir).args(["/grant", "*S-1-1-0:(OI)(CI)R"]).output();
+            assert!(done.unwrap().status.success());
+        };
+        let closed = |dir: &Path| !ictl_fs::win_acl::make_private(dir).unwrap();
+        for _ in 0..2 {
+            open(tmp.path());
+            load(tmp.path()).unwrap();
+            assert!(closed(tmp.path()));
+        }
+        let data = tmp.path().join("data");
+        open(&data);
+        crate::tls::Tls::made(&data, &["localhost".into()]).unwrap();
+        assert!(closed(&data.join("viewer-tls")));
+    }
 
     fn head(lines: &[&str]) -> Vec<u8> {
         let mut h = String::from("GET /api/info HTTP/1.1\r\nHost: 127.0.0.1:8202\r\n");

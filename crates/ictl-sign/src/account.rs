@@ -132,6 +132,10 @@ impl AccountDir {
     /// address. `Ok(false)`: there is no provisioned state to confirm
     pub async fn confirm_anisette_origin(&self) -> Result<bool> {
         let url = self.anisette_address();
+        // the state is written again: its 0600 isn't kept on Windows
+        if cfg!(windows) {
+            crate::restrict_dir(&self.dir)?;
+        }
         omnisette::state_file::confirm_origin(&self.dir, &url).await.map_err(|e| SignError::Transient(e.to_string()))
     }
 

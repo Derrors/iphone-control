@@ -538,7 +538,7 @@ pub(crate) fn backup_corrupt_file(path: &Path) -> std::io::Result<std::path::Pat
                 Ok(true)
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | libc::EXDEV)) => {
+            Err(e) if ictl_fs::no_hard_link(&e) => {
                 if candidate.try_exists()? {
                     return Ok(false);
                 }

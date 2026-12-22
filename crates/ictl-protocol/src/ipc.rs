@@ -36,6 +36,10 @@ mod win {
     /// stays busy belongs to a daemon that hangs, or to somebody else
     const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+    /// How long a new daemon waits for the name of the one before it: Windows frees it once that one's last handle is
+    /// closed, which may come a moment after its lock on the socket is gone (a client's handle doesn't hold the name)
+    const NAME_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
     /// `\\.\pipe\ictl-<hash of the path>`: one pipe per socket path, as one socket per path on Unix. A pipe's name is
     /// limited to 256 characters and has no separators; hashed, two paths never share one
     pub fn pipe_name(path: &Path) -> String {
@@ -186,20 +190,35 @@ mod win {
     }
 
     impl Listener {
-        /// The first instance of the pipe: a second daemon on the same path fails here, as a second bind on Unix
+        /// The first instance of the pipe: a second daemon on the same path fails here, as a second bind on Unix,
+        /// after [`NAME_WAIT`]
         pub fn bind(path: impl AsRef<Path>) -> io::Result<Self> {
             let path = path.as_ref();
             let name = pipe_name(path);
-            let first = make_pipe(&name, true)?;
+            let deadline = std::time::Instant::now() + NAME_WAIT;
+            let first = loop {
+                match make_pipe(&name, true) {
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied && std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    r => break r?,
+                }
+            };
             std::fs::write(path, b"")?;
             Ok(Self { name, next: tokio::sync::Mutex::new(first) })
         }
 
         pub async fn accept(&self) -> io::Result<(Stream, ())> {
             let mut next = self.next.lock().await;
-            next.connect().await?;
-            let fresh = make_pipe(&self.name, false)?;
-            Ok((Stream::Server(std::mem::replace(&mut *next, fresh)), ()))
+            // the client that came can't be served (it has hung up already, or there is no instance for the one after
+            // it): hung up on, or this instance would stay taken and every later `accept` fail
+            match next.connect().await.and_then(|()| make_pipe(&self.name, false)) {
+                Ok(fresh) => Ok((Stream::Server(std::mem::replace(&mut *next, fresh)), ())),
+                Err(e) => {
+                    let _ = next.disconnect();
+                    Err(e)
+                }
+            }
         }
     }
 
@@ -230,6 +249,43 @@ mod win {
             let _first = super::Stream::connect(&path).await.unwrap();
             let Err(e) = super::Stream::connect(&path).await else { panic!("connected to a busy pipe") };
             assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        }
+
+        /// The daemon before may still be closing its connections when the new one starts
+        #[tokio::test]
+        async fn a_new_listener_waits_for_the_old_ones_handles_to_close() {
+            let path = std::env::temp_dir().join(format!("ictl-rebind-{}.sock", std::process::id()));
+            let old = super::Listener::bind(&path).unwrap();
+            let closing = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                drop(old);
+            });
+            super::Listener::bind(&path).unwrap();
+            closing.join().unwrap();
+            let _ = std::fs::remove_file(&path);
+        }
+
+        /// A failed `accept` takes one client with it, not the listener
+        #[tokio::test]
+        async fn a_failed_accept_leaves_the_listener_working() {
+            let path = std::env::temp_dir().join(format!("ictl-accept-{}.sock", std::process::id()));
+            let mut l = super::Listener::bind(&path).unwrap();
+            let name = std::mem::replace(&mut l.name, "no pipe's name".into());
+            let _c = super::Stream::connect(&path).await.unwrap();
+            assert!(l.accept().await.is_err(), "no instance for the next client");
+            l.name = name;
+            let (c, s) = tokio::join!(super::Stream::connect(&path), l.accept());
+            drop((c.unwrap(), s.unwrap()));
+            // came and went before it was accepted: an error or a closed stream, either way the next one is served
+            drop(super::Stream::connect(&path).await.unwrap());
+            let _ = l.accept().await;
+            let (c, s) = tokio::join!(super::Stream::connect(&path), l.accept());
+            let (mut c, (mut s, ())) = (c.unwrap(), s.unwrap());
+            c.write_all(b"hi").await.unwrap();
+            let mut b = [0; 2];
+            tokio::io::AsyncReadExt::read_exact(&mut s, &mut b).await.unwrap();
+            assert_eq!(&b, b"hi");
+            let _ = std::fs::remove_file(&path);
         }
 
         #[tokio::test]

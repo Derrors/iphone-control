@@ -14,7 +14,7 @@ use windows_sys::Win32::Security::Authorization::{
     SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_OBJECT_TYPE, SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorDacl,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorDacl,
     GetTokenInformation, INHERIT_ONLY_ACE, IsWellKnownSid, OWNER_SECURITY_INFORMATION,
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
     WinBuiltinAdministratorsSid, WinCreatorOwnerSid, WinLocalSystemSid,
@@ -129,8 +129,7 @@ fn inspect(h: BorrowedHandle<'_>, kind: SE_OBJECT_TYPE) -> io::Result<(bool, boo
         for i in 0..if private { (*dacl).AceCount.into() } else { 0u32 } {
             let mut ace = null_mut();
             check(GetAce(dacl, i, &mut ace))?;
-            let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
-            let header = (*ace).Header;
+            let header = *ace.cast::<ACE_HEADER>();
             if u32::from(header.AceType) == ACCESS_DENIED_ACE_TYPE {
                 continue;
             }
@@ -139,7 +138,7 @@ fn inspect(h: BorrowedHandle<'_>, kind: SE_OBJECT_TYPE) -> io::Result<(bool, boo
                 private = false;
                 continue;
             }
-            let sid: PSID = (&raw mut (*ace).SidStart).cast();
+            let sid: PSID = (&raw mut (*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast();
             let creator =
                 u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 && IsWellKnownSid(sid, WinCreatorOwnerSid) != 0;
             private &= trusted(sid, me) || creator;

@@ -305,6 +305,10 @@ fn ensure_made(data_dir: &Path, names: &[String], now: u64) -> anyhow::Result<Ve
     use ictl_fs::unixfs::DirBuilderExt;
     let dir = data_dir.join(DIR);
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    // the mode alone isn't kept on Windows
+    if cfg!(windows) {
+        ictl_fs::ensure_private_dir(&dir)?;
+    }
     // waited for: a certificate is made in milliseconds
     let _lock = ictl_fs::FileLock::lock_exclusive(&data_dir.join(LOCK))?;
     let bundle_f = dir.join(BUNDLE);

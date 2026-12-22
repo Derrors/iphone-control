@@ -10,6 +10,13 @@ import device as dev
 
 
 class DeviceTests(unittest.TestCase):
+    def test_a_windows_path_in_a_command_keeps_its_backslashes(self):
+        import shlex
+        cmd = [r"C:\a b\iphone-control.exe", "mcp"]
+        self.assertEqual(dev.split_command(r'"C:\a b\iphone-control.exe" mcp', windows=True), cmd)
+        self.assertEqual(dev.split_command(shlex.join(cmd), windows=True), cmd)
+        self.assertEqual(dev.split_command(r"/opt/a\ b/iphone-control mcp", windows=False), ["/opt/a b/iphone-control", "mcp"])
+
     def test_a_run_stops_on_another_device_than_expected(self):
         import os
         d = dev.Device()

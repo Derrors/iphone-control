@@ -3551,6 +3551,9 @@ async fn sensitive_action_guard_confirms_in_task_and_respects_rejection_and_togg
             }
 
             // 7. Non-task call and guard_sensitive=false bypass the confirmation prompt.
+            // Use `count: 0` on `Request::Tap` so once the guard is bypassed, `Daemon::tap` fails fast on its
+            // preflight range check instead of trying to connect to usbmuxd (which stalls >2 s on Windows without
+            // Apple Devices installed).
             {
                 let (d, _ops, _ipa) = simulated_phone_daemon("sensitive-non-task");
                 {
@@ -3559,7 +3562,7 @@ async fn sensitive_action_guard_confirms_in_task_and_respects_rejection_and_togg
                 }
                 let resp = tokio::time::timeout(
                     Duration::from_secs(2),
-                    d.handle(Request::Tap { x: 200.0, y: 625.0, count: 1 }, Instant::now(), CallCtx::default()),
+                    d.handle(Request::Tap { x: 200.0, y: 625.0, count: 0 }, Instant::now(), CallCtx::default()),
                 )
                 .await
                 .expect("non-task call must not wait for confirmation");
@@ -3568,6 +3571,7 @@ async fn sensitive_action_guard_confirms_in_task_and_respects_rejection_and_togg
                     Response::Text { text, .. } => text,
                     other => panic!("unexpected response: {other:?}"),
                 };
+                assert!(msg.contains("count"), "expected tap count preflight error, got: {msg}");
                 assert!(!msg.contains("用户不同意") && !msg.contains("didn't allow"));
 
                 let dir = tempfile::tempdir().unwrap();
@@ -3587,7 +3591,7 @@ async fn sensitive_action_guard_confirms_in_task_and_respects_rejection_and_togg
                             selector: ElementSelector::default(),
                         },
                         Instant::now(),
-                        CallCtx { task: Some(token), ..Default::default() },
+                        CallCtx { task: Some(token.clone()), ..Default::default() },
                     ),
                 )
                 .await
@@ -3597,6 +3601,33 @@ async fn sensitive_action_guard_confirms_in_task_and_respects_rejection_and_togg
                     Response::Text { text, .. } => text,
                     other => panic!("unexpected response: {other:?}"),
                 };
+                assert!(!msg.contains("用户不同意") && !msg.contains("didn't allow"));
+
+                let ep = Endpoint { udid: "SIM-PHONE".into(), device_id: 7, link: Link::Usb, network_address: None };
+                {
+                    let mut g = d_off.inner.lock().await;
+                    g.conn.set_device_for_test(Some(Device::from_endpoint(&ep)));
+                    g.conn.connected = vec![ep];
+                    g.conn.state = DeviceState::Ready;
+                    g.conn.missing = None;
+                    g.cache.elements = Some((Instant::now(), pay_nested_tree()));
+                }
+                let resp = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    d_off.handle(
+                        Request::Tap { x: 200.0, y: 625.0, count: 0 },
+                        Instant::now(),
+                        CallCtx { task: Some(token), ..Default::default() },
+                    ),
+                )
+                .await
+                .expect("guard_sensitive=false coord tap must not wait for confirmation");
+                let msg = match resp {
+                    Response::Error { message, .. } => message,
+                    Response::Text { text, .. } => text,
+                    other => panic!("unexpected response: {other:?}"),
+                };
+                assert!(msg.contains("count"), "expected tap count preflight error, got: {msg}");
                 assert!(!msg.contains("用户不同意") && !msg.contains("didn't allow"));
             }
         })

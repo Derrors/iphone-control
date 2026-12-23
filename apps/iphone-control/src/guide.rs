@@ -235,7 +235,7 @@ async fn configure_optional_wifi(cli: &Cli, udid: &str) -> anyhow::Result<()> {
     }
     if ask_yes(
         ictl_l10n::tr!("拔线后也想通过 Wi-Fi 控制这台设备吗？", "Control this device over Wi-Fi after unplugging it?"),
-        false,
+        true,
     )? {
         crate::client::print_text(
             &cli.socket,

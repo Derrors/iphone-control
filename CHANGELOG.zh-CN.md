@@ -10,6 +10,10 @@
 
 - Windows 11（仍为实验性）：一行命令安装、后台服务、命名实例和 `iphone-control update` 都和别的系统一样可用，见 [Windows](https://derrors.github.io/iphone-control/deploy/windows)。
 
+### 改进
+
+- 设置引导询问拔线后是否也用 Wi-Fi 控制手机时，默认选「是」。
+
 ## [0.5.4] - 2026-12-23
 
 新增实验性 Windows 11 源码编译运行支持，修复 `install.sh` 安装版升级 404、iOS 27+ 前台 App 短暂卡顿误重启及控制台任务控制失败状态错乱。

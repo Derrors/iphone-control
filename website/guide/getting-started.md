@@ -110,7 +110,7 @@ iOS 27 及以上的手机走原生控制，引导会跳过登录 Apple ID 和签
 | 自动解锁（可选） | 要的话输入锁屏密码，见[自动解锁](./auto-unlock) |
 | 通知（可选） | 选 Bark 或 Telegram，填 key 或 token，会发一条测试通知，见[通知](./notifications) |
 | 注册 MCP | 找到 Claude Code 或 Codex 时，回车注册到它 |
-| Wi-Fi 无线控制（可选） | 手机经 USB 配对就绪后，引导会询问是否同时启用 Wi-Fi 无线控制；跳过后也可随时用 `iphone-control wifi on` 开启 |
+| Wi-Fi 无线控制（可选） | 手机经 USB 配对就绪后，引导会询问是否同时启用 Wi-Fi 无线控制（默认选「是」）；跳过后也可随时用 `iphone-control wifi on` 开启 |
 
 看到「完成」就好了。设置保存在 `~/.config/iphone-control/env`，见[配置](./configuration#settings-file)。
 

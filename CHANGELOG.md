@@ -10,6 +10,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 - Windows 11, still experimental: a one-command install, the background service, named instances and `iphone-control update` now work as on the other systems; see [Windows](https://derrors.github.io/iphone-control/en/deploy/windows).
 
+### Improvements
+
+- The setup guide now suggests Yes when it asks whether to control the phone over Wi-Fi after unplugging it.
+
 ## [0.5.4] - 2026-12-23
 
 Experimental Windows 11 support from source, `install.sh` updater 404 fix, iOS 27+ busy-app tolerance, and safer viewer task controls.

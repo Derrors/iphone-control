@@ -9,10 +9,14 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 ### New
 
 - Windows 11, still experimental: a one-command install, the background service, named instances and `iphone-control update` now work as on the other systems; see [Windows](https://derrors.github.io/iphone-control/en/deploy/windows).
+- In AI tasks, tapping, long-pressing, tapping a sequence, or starting a swipe/drag on high-risk payment, deletion, reset/erase, or send/publish buttons now pauses for explicit confirmation against the live screen; enabled by default and controlled by `IPHONE_CONTROL_GUARD_SENSITIVE` (#430).
 
 ### Improvements
 
 - The setup guide now suggests Yes when it asks whether to control the phone over Wi-Fi after unplugging it.
+- `iphone-control doctor` now redacts UDIDs, non-loopback IP addresses, URL credentials/queries/fragments, email addresses, and home directories (including Windows user folders) by default; pass `--raw` for unredacted output (#430).
+- `iphone_launch_app` and `iphone_terminate_app` now resolve common English, Simplified Chinese, and Traditional Chinese aliases for installed Apple system apps (such as `Photos`/`相册` and `Settings`/`设置`) (#430).
+- `iphone_launch_app` now skips relaunching when the target app is already in the foreground with no blocking alert (#430).
 
 ## [0.5.4] - 2026-12-23
 

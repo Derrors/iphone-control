@@ -62,16 +62,8 @@ impl Tree {
     ///   那是滚动区的背景、边缘效果（iPadOS 26 浮动侧栏的列表后面跟着几层和侧栏一样大的空容器），不是盖在上面的东西
     /// - 其他元素只会被浮在上面的层（工具栏、标签栏、键盘、弹窗、面板）盖住
     pub fn tap_point(&self, e: &Element) -> TapPoint {
-        let can_cover = |b: &Blocker| {
-            (e.group == 0 || b.group != e.group)
-                && match e.layer {
-                    Layer::Bar => b.modal,
-                    Layer::Scroll => b.modal || !e.scroller.is_some_and(|s| b.rect.covers(&s)),
-                    Layer::Plain => b.floating,
-                }
-        };
         let cover =
-            |p: (f64, f64)| self.blockers.iter().find(|b| b.span.0 > e.span.1 && can_cover(b) && b.rect.contains(p));
+            |p: (f64, f64)| self.blockers.iter().find(|b| b.span.0 > e.span.1 && can_cover(e, b) && b.rect.contains(p));
         let center = (e.center.0 as f64, e.center.1 as f64);
         let Some(first) = cover(center) else { return TapPoint::Center(center) };
         let v = e.visible;
@@ -94,6 +86,15 @@ impl Tree {
             None => TapPoint::Covered { by },
         }
     }
+}
+
+fn can_cover(e: &Element, b: &Blocker) -> bool {
+    (e.group == 0 || b.group != e.group)
+        && match e.layer {
+            Layer::Bar => b.modal,
+            Layer::Scroll => b.modal || !e.scroller.is_some_and(|s| b.rect.covers(&s)),
+            Layer::Plain => b.floating,
+        }
 }
 
 /// 超长文字截断显示（筛选、按名字点仍按全文）
@@ -279,4 +280,97 @@ pub fn find_shown_matching<'a>(elements: &'a [Element], sel: Selector<'_>) -> Ve
     }
     let t = sel.text.to_lowercase();
     pool.into_iter().filter(|e| shown_contains(e, &t)).collect()
+}
+
+/// Returns all non-occluded visible elements whose visible rectangle contains `(x, y)`, ignoring containers larger
+/// than 35% of `tree.screen` (when screen dimensions are known). Sorted from smallest area outward, breaking ties by
+/// the latest element in tree order (drawn on top).
+pub fn elements_at(tree: &Tree, x: f64, y: f64) -> Vec<&Element> {
+    let max_area = tree.screen.map(|s| s.width * s.height * 0.35);
+    let mut hits: Vec<(f64, usize, &Element)> = tree
+        .elements
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            let r = e.visible;
+            if r.w <= 0.0 || r.h <= 0.0 || x < r.x || x > r.x + r.w || y < r.y || y > r.y + r.h {
+                return false;
+            }
+            if max_area.is_some_and(|limit| r.w * r.h > limit) {
+                return false;
+            }
+            !tree.blockers.iter().any(|b| b.span.0 > e.span.1 && can_cover(e, b) && b.rect.contains((x, y)))
+        })
+        .map(|(idx, e)| (e.visible.w * e.visible.h, idx, e))
+        .collect();
+    hits.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    hits.into_iter().map(|(_, _, e)| e).collect()
+}
+
+/// Returns the most specific non-occluded visible element at `(x, y)`.
+pub fn element_at(tree: &Tree, x: f64, y: f64) -> Option<&Element> {
+    elements_at(tree, x, y).into_iter().next()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ictl_types::ScreenSize;
+
+    fn el(kind: &str, label: &str, x: f64, y: f64, w: f64, h: f64) -> Element {
+        Element {
+            kind: kind.into(),
+            label: label.into(),
+            visible: Rect { x, y, w, h },
+            center: ((x + w / 2.0) as i64, (y + h / 2.0) as i64),
+            size: (w as i64, h as i64),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn element_at_prefers_smallest_then_topmost_and_ignores_large_containers() {
+        let tree = Tree {
+            screen: Some(ScreenSize { width: 400.0, height: 800.0 }), // 35% = 112_000
+            elements: vec![
+                el("Other", "container", 0.0, 0.0, 400.0, 700.0),  // 280_000 -> ignored
+                el("Cell", "row", 0.0, 100.0, 400.0, 60.0),        // 24_000
+                el("Button", "back-btn", 20.0, 110.0, 80.0, 40.0), // 3_200
+                el("Button", "top-btn", 20.0, 110.0, 80.0, 40.0),  // 3_200 (later = topmost)
+            ],
+            ..Default::default()
+        };
+        assert_eq!(element_at(&tree, 50.0, 130.0).map(|e| e.label.as_str()), Some("top-btn"));
+        assert_eq!(element_at(&tree, 250.0, 130.0).map(|e| e.label.as_str()), Some("row"));
+        assert!(element_at(&tree, 250.0, 500.0).is_none());
+    }
+
+    #[test]
+    fn elements_at_includes_parent_button_and_excludes_occluded_elements() {
+        let screen = ScreenSize { width: 400.0, height: 800.0 };
+        let nested = parse_tree(
+            r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="400" height="800">
+                <XCUIElementTypeButton type="XCUIElementTypeButton" label="极速支付" x="100" y="600" width="200" height="50">
+                    <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="¥99" x="165" y="610" width="70" height="30"/>
+                </XCUIElementTypeButton>
+            </XCUIElementTypeApplication>"#,
+            screen,
+        );
+        let labels: Vec<&str> = elements_at(&nested, 200.0, 625.0).into_iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, vec!["¥99", "极速支付"]);
+
+        let occluded = parse_tree(
+            r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="400" height="800">
+                <XCUIElementTypeButton type="XCUIElementTypeButton" label="极速支付" x="100" y="500" width="200" height="50"/>
+                <XCUIElementTypeAlert type="XCUIElementTypeAlert" label="提示" x="50" y="450" width="300" height="200">
+                    <XCUIElementTypeButton type="XCUIElementTypeButton" label="取消" x="100" y="500" width="200" height="50"/>
+                </XCUIElementTypeAlert>
+            </XCUIElementTypeApplication>"#,
+            screen,
+        );
+        let occ_labels: Vec<&str> =
+            elements_at(&occluded, 200.0, 525.0).into_iter().map(|e| e.label.as_str()).collect();
+        assert!(!occ_labels.contains(&"极速支付"), "{occ_labels:?}");
+        assert!(occ_labels.contains(&"取消"), "{occ_labels:?}");
+    }
 }

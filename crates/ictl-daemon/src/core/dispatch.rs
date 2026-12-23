@@ -162,9 +162,10 @@ impl Daemon {
     }
 
     /// What an action of a task touches, then [`ictl_tasks::Task::check_scope`]. Destructive
-    /// [`ictl_tasks::Check::Always`] requests (such as `UninstallApp`) always ask even in unscoped tasks; all other
-    /// checks return immediately for unscoped tasks without acquiring the device lock. The device lock is only held to
-    /// look up the app, never while the user decides (the user may take over meanwhile).
+    /// [`ictl_tasks::Check::Always`] requests (such as `UninstallApp`) always ask even in unscoped tasks; scoped
+    /// tasks also check app boundaries. Sensitive button confirmation (payment/deletion/send) runs at execution time
+    /// inside `Lane::Device` so it verifies the live resolved target with zero TOCTOU gap. The device lock is only
+    /// held to look up the app, never while the user decides (the user may take over meanwhile).
     async fn scope_gate(
         &self,
         task: &ictl_tasks::Task,
@@ -196,6 +197,134 @@ impl Daemon {
         // an unknown screen is never let into the scope: the user allowed this action on it, nothing more
         let unknown_approved = asked && target == Target::Foreground(String::new());
         Ok(Gated { asked, unknown_approved })
+    }
+
+    /// Reads a fresh, complete element tree suitable for security gating. Reuses `g.cache.elements` only when it is
+    /// complete, younger than [`crate::tools::SENSITIVE_CACHE_MAX_AGE`], and captured at or after the last action;
+    /// NEVER uses `g.cache.read`.
+    pub(super) async fn fresh_tree_for_guard(&self, g: &mut Inner) -> Result<Option<ictl_ui::Tree>, String> {
+        g.conn.device().ok_or_else(|| ictl_l10n::tr!("手机未连接", "Phone not connected").to_owned())?;
+        if let Some((at, t)) = g.cache.elements.as_ref()
+            && !t.incomplete
+            && at.elapsed() <= crate::tools::SENSITIVE_CACHE_MAX_AGE
+            && g.cache.acted_at.is_none_or(|acted| *at >= acted)
+        {
+            return Ok(Some(t.clone()));
+        }
+        match self.route(g) {
+            Route::Unavailable => Ok(None),
+            Route::Hid => {
+                Err(ictl_l10n::tr!("HID 后备路线无法读取元素树", "HID fallback cannot read element tree").into())
+            }
+            Route::Native | Route::Wda { .. } => {
+                self.tree(g, Duration::ZERO).await.map(Some).map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    /// Checks coordinate-based pointer actions (`Tap`, `LongPress`, `Touch::Down`, `Swipe` start point, `TapSequence`)
+    /// against the fresh live tree right before executing. Returns `Some(ask)` when human confirmation is needed.
+    async fn check_sensitive_coords(&self, g: &mut Inner, req: &Request) -> Option<crate::tools::SensitiveAsk> {
+        let is_coord_action = matches!(
+            req,
+            Request::Tap { .. }
+                | Request::LongPress { .. }
+                | Request::Touch { phase: crate::protocol::TouchPhase::Down, .. }
+                | Request::Swipe { .. }
+                | Request::TapSequence { .. }
+        );
+        if !is_coord_action {
+            return None;
+        }
+        let gesture_desc = match req {
+            Request::Tap { x, y, count } if *count > 1 => {
+                ictl_l10n::trf!("连点 {count} 次 ({x:.0}, {y:.0})", "tapping {count}x at ({x:.0}, {y:.0})")
+            }
+            Request::Tap { x, y, .. } => ictl_l10n::trf!("点击 ({x:.0}, {y:.0})", "tapping ({x:.0}, {y:.0})"),
+            Request::LongPress { x, y, .. } => {
+                ictl_l10n::trf!("长按 ({x:.0}, {y:.0})", "long-pressing ({x:.0}, {y:.0})")
+            }
+            Request::Touch { x, y, .. } => ictl_l10n::trf!("按下 ({x:.0}, {y:.0})", "pressing ({x:.0}, {y:.0})"),
+            Request::Swipe { from: (fx, fy), .. } => {
+                ictl_l10n::trf!("从 ({fx:.0}, {fy:.0}) 开始滑动/拖拽", "swiping/dragging from ({fx:.0}, {fy:.0})")
+            }
+            Request::TapSequence { points } => {
+                ictl_l10n::trf!("连点序列（共 {} 个点）", "tap sequence ({} points)", points.len())
+            }
+            _ => unreachable!(),
+        };
+        let tree = match self.fresh_tree_for_guard(g).await {
+            Ok(Some(t)) => t,
+            Ok(None) => return None, // device missing or Route::Unavailable: let downstream return its normal error
+            Err(reason) => return Some(crate::tools::unverified_sensitive_ask(&gesture_desc, &reason)),
+        };
+        match req {
+            Request::Tap { x, y, count } => {
+                let m = crate::tools::classify_point_on_tree(&tree, *x, *y)?;
+                let fp = format!("tap:{count}:{x:.0},{y:.0}:{:?}:{}", m.kind, m.matched);
+                Some(crate::tools::build_sensitive_ask(&m, &gesture_desc, fp))
+            }
+            Request::LongPress { x, y, .. } => {
+                let m = crate::tools::classify_point_on_tree(&tree, *x, *y)?;
+                let fp = format!("long:{x:.0},{y:.0}:{:?}:{}", m.kind, m.matched);
+                Some(crate::tools::build_sensitive_ask(&m, &gesture_desc, fp))
+            }
+            Request::Touch { x, y, .. } => {
+                let m = crate::tools::classify_point_on_tree(&tree, *x, *y)?;
+                let fp = format!("down:{x:.0},{y:.0}:{:?}:{}", m.kind, m.matched);
+                Some(crate::tools::build_sensitive_ask(&m, &gesture_desc, fp))
+            }
+            Request::Swipe { from: (fx, fy), .. } => {
+                let m = crate::tools::classify_point_on_tree(&tree, *fx, *fy)?;
+                let fp = format!("swipe:{fx:.0},{fy:.0}:{:?}:{}", m.kind, m.matched);
+                Some(crate::tools::build_sensitive_ask(&m, &gesture_desc, fp))
+            }
+            Request::TapSequence { points } => {
+                let mut hits: Vec<(usize, f64, f64, ictl_tasks::SensitiveMatch)> = Vec::new();
+                for (idx, &(x, y)) in points.iter().enumerate() {
+                    if let Some(m) = crate::tools::classify_point_on_tree(&tree, x, y)
+                        && !hits.iter().any(|(_, _, _, prev)| prev.kind == m.kind && prev.matched == m.matched)
+                    {
+                        hits.push((idx, x, y, m));
+                    }
+                }
+                if hits.is_empty() {
+                    return None;
+                }
+                if hits.len() == 1 {
+                    let (idx, x, y, m) = &hits[0];
+                    let desc = ictl_l10n::trf!(
+                        "连点序列（共 {} 个点，第 {idx} 点 ({x:.0}, {y:.0})）",
+                        "tap sequence ({} points, point {idx} at ({x:.0}, {y:.0}))",
+                        points.len()
+                    );
+                    let fp = format!("seq:{}:{:?}:{}", points.len(), m.kind, m.matched);
+                    return Some(crate::tools::build_sensitive_ask(m, &desc, fp));
+                }
+                let summary: Vec<String> = hits
+                    .iter()
+                    .map(|(idx, x, y, m)| format!("#{idx}({x:.0},{y:.0})「{}」({})", m.matched, m.kind.label()))
+                    .collect();
+                let joined = summary.join("、");
+                let action = ictl_l10n::trf!(
+                    "执行包含 {} 个敏感目标的连点序列：{joined}",
+                    "Tap sequence hitting {} sensitive targets: {joined}",
+                    hits.len()
+                );
+                let detail = ictl_l10n::trf!(
+                    "该连点序列共 {} 个点，命中多个高风险按钮，需要你全部确认后再执行",
+                    "This tap sequence ({} points) hits multiple high-risk buttons; confirm all before executing",
+                    points.len()
+                );
+                let fp = format!("seq:{}:{}", points.len(), joined);
+                Some(crate::tools::SensitiveAsk {
+                    action,
+                    detail,
+                    approval: crate::tools::SensitiveApproval { fingerprint: fp },
+                })
+            }
+            _ => None,
+        }
     }
 
     /// The device lock for a short look-up on behalf of an action: background checks give way meanwhile
@@ -639,120 +768,185 @@ impl Daemon {
             let last = *self.last_action.lock().unwrap_or_else(|p| p.into_inner());
             last.is_some_and(|t| t.elapsed() < quiet_before(&req))
         };
-        let mut g = if background {
-            if acting() {
-                return gave_way();
-            }
-            match self.inner.try_lock() {
-                Ok(g) if self.waiting.load(std::sync::atomic::Ordering::SeqCst) == 0 => g,
-                _ => return gave_way(),
-            }
-        } else {
-            // still let through now that it holds the lock: the task may have been paused or taken over meanwhile
-            match self.lock_admitted(&self.inner, &req, admission, &mut queued_at, &mut ctx.gone, true).await {
-                Ok(g) => g,
-                Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
-            }
-        };
-        let g = &mut *g;
-        self.maybe_block_identity(g).await;
-        if let Err(r) = admit(&req, queued_at, &ctx, g.conn.device().map(|d| d.udid.as_str())) {
-            return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
-        }
-        if let Err(r) = self.check_attachment(&req, g, received_gen, ctx.expect_endpoint.as_deref()) {
-            return r;
-        }
-        let observation = ictl_tasks::observes(&req).then(|| self.gate.generation());
-        // a switch let go of the device lock to wait: nothing reaches the old device meanwhile (listing doesn't)
-        if !matches!(req, Request::ListDevices { .. } | Request::WifiList | Request::Wifi { on: false, .. })
-            && let Err(e) = self.gate.check_open()
-        {
-            return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
-        }
-        if let Err(r) = self.scope_recheck(g, &req, admission, unknown_approved).await {
-            return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
-        }
-        let view = ctx.expect_view.as_deref();
-        // 改变界面的操作做完后缓存的元素树就作废；只有调用方声明「不改变布局」的按名字点击（max_age_ms > 0）保留
-        let keeps_cache = matches!(req, Request::TapElement { max_age_ms, .. } if max_age_ms > 0);
-        let invalidates = req.is_device_action() && !keeps_cache;
-        // WDA 卡死（经 XCTest 的请求接连没有应答）：先重启它，这个请求按 WDA 正在启动处理。工具调用接连不断时巡检抢不到设备，
-        // 等不到它来重启
-        if g.session.wda.as_ref().is_some_and(|w| w.stalled()) {
-            self.restart_stalled_wda(g).await;
-        }
-        let mut caller_cancelled = false;
-        let mut may_continue = |req: &Request| {
-            if caller_cancelled {
-                return false;
-            }
-            if ctx.gone.as_mut().is_some_and(|rx| rx.try_recv().is_ok()) {
-                caller_cancelled = true;
-                ctx.gone = None;
-                return false;
-            }
-            matches!(self.tasks.still(admission, req), ictl_tasks::Still::Admitted)
-        };
-        let response = if background {
-            // an action that comes meanwhile gets the phone at once: the check is read-only, dropping it is safe
-            let action = self.give_way.notified();
-            tokio::pin!(action);
-            action.as_mut().enable();
-            if self.waiting.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-                gave_way()
+        let mut approved_sensitive: Option<crate::tools::SensitiveApproval> = None;
+        let (response, mut g_guard, invalidates, observation) = loop {
+            let mut g_guard = if background {
+                if acting() {
+                    return gave_way();
+                }
+                match self.inner.try_lock() {
+                    Ok(g) if self.waiting.load(std::sync::atomic::Ordering::SeqCst) == 0 => g,
+                    _ => return gave_way(),
+                }
             } else {
-                // dropping it halfway may leave the accessibility session's stream mid-message: the session then
-                // counts as closed and is opened again (`ictl_ax::Session`); a check doesn't restart the phone's
-                // accessibility daemon either, that is for actions to decide
-                let check =
-                    BACKGROUND.scope(true, Box::pin(self.dispatch(g, req, view, ctx.watched, &mut may_continue)));
-                tokio::select! {
-                    r = check => r.with_device(response_device(g)),
-                    () = action => gave_way(),
+                // still let through now that it holds the lock: the task may have been paused or taken over meanwhile
+                match self.lock_admitted(&self.inner, &req, admission, &mut queued_at, &mut ctx.gone, true).await {
+                    Ok(g) => g,
+                    Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
                 }
+            };
+            let g = &mut *g_guard;
+            self.maybe_block_identity(g).await;
+            if let Err(r) = admit(&req, queued_at, &ctx, g.conn.device().map(|d| d.udid.as_str())) {
+                return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
             }
-        } else {
-            let acted = req.is_device_action();
-            if acted {
-                // 这个操作之前读过的界面就是「操作前」；操作期间读的（按名字点击先读树）也是操作前，操作完都不再算
-                g.cache.before_action = g.cache.seen.take_fresh();
-                g.cache.repeats.start(&req);
-                // 原生控制等界面稳定时，从这之后手机推来的树算起
-                g.cache.acted_at = Some(Instant::now());
-                // what an earlier swipe read is no starting point after this action (a tap right after a swipe would
-                // be found settled on the screen before the tap); a swipe sets it again as it ends
-                g.cache.swiped_tree = None;
-                g.cache.swiped_snap = None;
-                g.cache.screenshot = None;
-                // typing keeps the field it types into; a tap by text sets it again
-                if !matches!(req, Request::TypeText { .. } | Request::ReplaceText { .. }) {
-                    g.cache.typing_into = None;
-                }
-                // the last read is of another app from here on
-                if matches!(req, Request::LaunchApp { .. } | Request::TerminateApp { .. } | Request::OpenUrl { .. }) {
-                    g.cache.read = None;
-                }
-                if matches!(
-                    req,
-                    Request::LaunchApp { .. }
-                        | Request::TerminateApp { .. }
-                        | Request::OpenUrl { .. }
-                        | Request::PressButton { .. }
-                ) {
-                    g.cache.sparse_pid = None;
-                }
+            if let Err(r) = self.check_attachment(&req, g, received_gen, ctx.expect_endpoint.as_deref()) {
+                return r;
             }
-            // boxed, like the request in `handle`: two of its large state machine on the stack overflowed a test thread
-            let r = Box::pin(self.dispatch(g, req, view, ctx.watched, &mut may_continue))
+            let observation = ictl_tasks::observes(&req).then(|| self.gate.generation());
+            // a switch let go of the device lock to wait: nothing reaches the old device meanwhile (listing doesn't)
+            if !matches!(req, Request::ListDevices { .. } | Request::WifiList | Request::Wifi { on: false, .. })
+                && let Err(e) = self.gate.check_open()
+            {
+                return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
+            }
+            if let Err(r) = self.scope_recheck(g, &req, admission, unknown_approved).await {
+                return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
+            }
+            // Execution-time sensitive guard for coordinate actions (Tap, LongPress, Touch::Down, Swipe, TapSequence):
+            // runs while holding `self.inner`, releases the lock before asking the user, and loops back to re-verify.
+            if self.cfg.guard_sensitive
+                && let ictl_tasks::Admission::Actor(t) = admission
+                && let Some(ask) = self.check_sensitive_coords(g, &req).await
+                && approved_sensitive.as_ref() != Some(&ask.approval)
+            {
+                drop(g_guard);
+                let target = ictl_tasks::Target::Always { action: ask.action, detail: ask.detail };
+                if let Err(r) = t.check_scope(&target, ctx.task_step, &mut ctx.gone).await {
+                    return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
+                }
+                approved_sensitive = Some(ask.approval);
+                queued_at = Instant::now();
+                continue;
+            }
+            let view = ctx.expect_view.as_deref();
+            // 改变界面的操作做完后缓存的元素树就作废；只有调用方声明「不改变布局」的按名字点击（max_age_ms > 0）保留
+            let keeps_cache = matches!(req, Request::TapElement { max_age_ms, .. } if max_age_ms > 0);
+            let invalidates = req.is_device_action() && !keeps_cache;
+            // WDA 卡死（经 XCTest 的请求接连没有应答）：先重启它，这个请求按 WDA 正在启动处理。工具调用接连不断时巡检抢不到设备，
+            // 等不到它来重启
+            if g.session.wda.as_ref().is_some_and(|w| w.stalled()) {
+                self.restart_stalled_wda(g).await;
+            }
+            let mut caller_cancelled = false;
+            let mut may_continue = |req: &Request| {
+                if caller_cancelled {
+                    return false;
+                }
+                if ctx.gone.as_mut().is_some_and(|rx| rx.try_recv().is_ok()) {
+                    caller_cancelled = true;
+                    ctx.gone = None;
+                    return false;
+                }
+                matches!(self.tasks.still(admission, req), ictl_tasks::Still::Admitted)
+            };
+            let sensitive_guard = if self.cfg.guard_sensitive && matches!(admission, ictl_tasks::Admission::Actor(_)) {
+                Some(approved_sensitive.as_ref())
+            } else {
+                None
+            };
+            let mut tap_ask: Option<crate::tools::SensitiveAsk> = None;
+            let response = if background {
+                // an action that comes meanwhile gets the phone at once: the check is read-only, dropping it is safe
+                let action = self.give_way.notified();
+                tokio::pin!(action);
+                action.as_mut().enable();
+                if self.waiting.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                    gave_way()
+                } else {
+                    // dropping it halfway may leave the accessibility session's stream mid-message: the session then
+                    // counts as closed and is opened again (`ictl_ax::Session`); a check doesn't restart the phone's
+                    // accessibility daemon either, that is for actions to decide
+                    let check = BACKGROUND.scope(
+                        true,
+                        Box::pin(self.dispatch(
+                            g,
+                            req.clone(),
+                            view,
+                            ctx.watched,
+                            &mut may_continue,
+                            None,
+                            &mut tap_ask,
+                        )),
+                    );
+                    tokio::select! {
+                        r = check => r.with_device(response_device(g)),
+                        () = action => gave_way(),
+                    }
+                }
+            } else {
+                let acted = req.is_device_action();
+                let saved_before = g.cache.before_action.clone();
+                let saved_acted_at = g.cache.acted_at;
+                if acted {
+                    // 这个操作之前读过的界面就是「操作前」；操作期间读的（按名字点击先读树）也是操作前，操作完都不再算
+                    g.cache.before_action = g.cache.seen.take_fresh();
+                    g.cache.repeats.start(&req);
+                    // 原生控制等界面稳定时，从这之后手机推来的树算起
+                    g.cache.acted_at = Some(Instant::now());
+                    // what an earlier swipe read is no starting point after this action (a tap right after a swipe would
+                    // be found settled on the screen before the tap); a swipe sets it again as it ends
+                    g.cache.swiped_tree = None;
+                    g.cache.swiped_snap = None;
+                    g.cache.screenshot = None;
+                    // typing keeps the field it types into; a tap by text sets it again
+                    if !matches!(req, Request::TypeText { .. } | Request::ReplaceText { .. }) {
+                        g.cache.typing_into = None;
+                    }
+                    // the last read is of another app from here on
+                    if matches!(req, Request::LaunchApp { .. } | Request::TerminateApp { .. } | Request::OpenUrl { .. })
+                    {
+                        g.cache.read = None;
+                    }
+                    if matches!(
+                        req,
+                        Request::LaunchApp { .. }
+                            | Request::TerminateApp { .. }
+                            | Request::OpenUrl { .. }
+                            | Request::PressButton { .. }
+                    ) {
+                        g.cache.sparse_pid = None;
+                    }
+                }
+                // boxed, like the request in `handle`: two of its large state machine on the stack overflowed a test thread
+                let r = Box::pin(self.dispatch(
+                    g,
+                    req.clone(),
+                    view,
+                    ctx.watched,
+                    &mut may_continue,
+                    sensitive_guard,
+                    &mut tap_ask,
+                ))
                 .await
                 .with_device(response_device(g));
-            if acted {
-                g.cache.seen = Default::default();
-                g.cache.screenshot = None;
-                self.record_action();
-            }
-            r
+                if let Some(ask) = tap_ask {
+                    // No tap was sent: restore pre-action markers, drop the device lock, ask the user, and re-verify.
+                    g.cache.before_action = saved_before;
+                    g.cache.acted_at = saved_acted_at;
+                    g.cache.elements = None;
+                    drop(g_guard);
+                    let ictl_tasks::Admission::Actor(t) = admission else {
+                        unreachable!("sensitive_guard is only set for Admission::Actor")
+                    };
+                    let target = ictl_tasks::Target::Always { action: ask.action, detail: ask.detail };
+                    if let Err(r) = t.check_scope(&target, ctx.task_step, &mut ctx.gone).await {
+                        return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
+                    }
+                    approved_sensitive = Some(ask.approval);
+                    queued_at = Instant::now();
+                    continue;
+                }
+                if acted {
+                    g.cache.seen = Default::default();
+                    g.cache.screenshot = None;
+                    self.record_action();
+                }
+                r
+            };
+            break (response, g_guard, invalidates, observation);
         };
+        let g = &mut *g_guard;
         self.maybe_block_identity(g).await;
         if invalidates {
             g.cache.elements = None;
@@ -769,6 +963,7 @@ impl Daemon {
         response
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch(
         &self,
         g: &mut Inner,
@@ -776,6 +971,8 @@ impl Daemon {
         view: Option<&str>,
         watched: bool,
         may_continue: &mut dyn FnMut(&Request) -> bool,
+        sensitive_guard: Option<Option<&crate::tools::SensitiveApproval>>,
+        tap_ask: &mut Option<crate::tools::SensitiveAsk>,
     ) -> Response {
         // what the text reports, for clients that act on it (Response::Text.outcome)
         let mut outcome = crate::protocol::Outcome::default();
@@ -820,17 +1017,24 @@ impl Daemon {
                     max_age: Duration::from_millis(max_age_ms),
                     scroll,
                     selector,
+                    sensitive_guard,
                 };
-                let r = self.tap_element(g, target, &mut || may_continue(&req)).await;
-                r.map(|(t, missed)| {
-                    outcome.tapped_nothing = missed;
-                    // nothing was tapped: there is no "before the action" to compare the screen with, or the next
-                    // settle would say the tap may not have taken effect
-                    if missed {
-                        g.cache.before_action = None;
+                match self.tap_element(g, target, &mut || may_continue(&req)).await {
+                    Ok(crate::tools::TapResult::Done((t, missed))) => {
+                        outcome.tapped_nothing = missed;
+                        // nothing was tapped: there is no "before the action" to compare the screen with, or the next
+                        // settle would say the tap may not have taken effect
+                        if missed {
+                            g.cache.before_action = None;
+                        }
+                        Ok(t)
                     }
-                    t
-                })
+                    Ok(crate::tools::TapResult::Ask(ask)) => {
+                        *tap_ask = Some(ask);
+                        Err("pending sensitive confirmation".into())
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Request::LongPress { x, y, seconds } => self.long_press(g, x, y, seconds, view).await,
             Request::Swipe { from, to, seconds, hold } => {

@@ -107,6 +107,14 @@ pub(crate) struct TapTarget<'a> {
     pub max_age: Duration,
     pub scroll: Option<crate::protocol::ScrollSearch>,
     pub selector: &'a crate::protocol::ElementSelector,
+    /// `None` when not inside a guarded AI task; `Some(approved)` checks the resolved final target before tapping.
+    pub sensitive_guard: Option<Option<&'a SensitiveApproval>>,
+}
+
+/// Outcome of [`Daemon::tap_element`]: either finished normally or paused to ask human confirmation before tapping.
+pub(crate) enum TapResult {
+    Done((String, bool)),
+    Ask(SensitiveAsk),
 }
 
 impl Daemon {
@@ -173,8 +181,8 @@ impl Daemon {
         g: &mut Inner,
         target: TapTarget<'_>,
         may_continue: &mut dyn FnMut() -> bool,
-    ) -> crate::error::Result<(String, bool)> {
-        let TapTarget { text, index, max_age, scroll, selector } = target;
+    ) -> crate::error::Result<TapResult> {
+        let TapTarget { text, index, max_age, scroll, selector, sensitive_guard } = target;
         self.ensure_unlocked(g).await.map_err(Error::preflight)?;
         let sel = ui_selector(text, selector);
         let target_desc = describe_selector(text, selector);
@@ -271,7 +279,7 @@ impl Daemon {
                 )
                 .to_owned()
             };
-            return Ok((
+            return Ok(TapResult::Done((
                 if selector.is_empty() {
                     ictl_l10n::trf!(
                         "没找到包含 \"{text}\" 的元素{searched},先用 iphone_list_elements 或截图看看屏幕{limited}{hint}",
@@ -284,11 +292,11 @@ impl Daemon {
                     )
                 },
                 true,
-            ));
+            )));
         }
         if index >= matches.len() {
             let list: Vec<_> = matches.iter().map(|e| e.describe()).collect();
-            return Ok((
+            return Ok(TapResult::Done((
                 ictl_l10n::trf!(
                     "只匹配到 {} 个:\n{}",
                     "Only matched {} (index out of range):\n{}",
@@ -296,7 +304,7 @@ impl Daemon {
                     list.join("\n")
                 ),
                 true,
-            ));
+            )));
         }
         let e = matches[index];
         // 中心被悬浮栏、键盘、浮层之类盖住时，点上去会落在盖着的东西上
@@ -312,14 +320,14 @@ impl Daemon {
                 ),
             ),
             TapPoint::Covered { by } => {
-                return Ok((
+                return Ok(TapResult::Done((
                     ictl_l10n::trf!(
                         "被挡住:{} 整个被「{by}」盖住,没有点;先滑动让它露出来,或截图后按坐标点",
                         "Covered: {} is completely covered by “{by}”, not tapped; scroll to reveal it first, or tap by coordinates from a screenshot",
                         e.describe()
                     ),
                     true,
-                ));
+                )));
             }
         };
         // paused, taken over or left while the tree was read or the list moved: nothing is tapped
@@ -329,7 +337,13 @@ impl Daemon {
         let (drift, measured_rot) = self.check_tap_target_context(g, &tree, from_cache, x, y).await;
         if let Some(drift) = drift {
             g.cache.elements = None;
-            return Ok((drift, true));
+            return Ok(TapResult::Done((drift, true)));
+        }
+        if let Some(approved) = sensitive_guard
+            && let Some(ask) = tap_element_sensitive_ask(&tree, e, x, y, &target_desc)
+            && approved != Some(&ask.approval)
+        {
+            return Ok(TapResult::Ask(ask));
         }
         self.tap_at_with_rotation(g, x, y, measured_rot).await?;
         // `IPHONE_CONTROL_TYPE_KEYS`: typing that follows asks this field alone whether it is being edited yet.
@@ -368,14 +382,14 @@ impl Daemon {
         } else {
             ""
         };
-        Ok((
+        Ok(TapResult::Done((
             ictl_l10n::trf!(
                 "已点击 {}{found}{note}{moved}{by_read}",
                 "Tapped {}{found}{note}{moved}{by_read}",
                 e.describe()
             ),
             false,
-        ))
+        )))
     }
 
     /// `IPHONE_CONTROL_TAP_KNOWN`, under native control: the last read's tree when the tap's target is in it and

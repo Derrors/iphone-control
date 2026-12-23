@@ -24,6 +24,7 @@
 
 mod procs;
 mod scope;
+mod sensitive;
 mod store;
 mod task;
 #[cfg(test)]
@@ -40,6 +41,9 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use ictl_protocol::{Request, Response, TaskEvent, TaskInfo, TouchPhase};
 
 pub use scope::{Check, Target, scope_check};
+pub use sensitive::{
+    SensitiveKind, SensitiveMatch, classify_sensitive_text, is_ignored_element_kind, is_keyboard_or_input_kind,
+};
 use store::{
     HeaderRead, MAX_LOG_BYTES, MAX_LOG_EVENTS, PendingLine, RestoreResult, TaskWriter, first_started,
     quarantine_corrupt, restore,

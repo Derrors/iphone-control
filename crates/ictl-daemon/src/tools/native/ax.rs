@@ -787,11 +787,7 @@ impl Daemon {
 
     /// One element as it is now, in a single request ([`ictl_device::Tunnel::ax_element`]). None when it is gone or
     /// wasn't answered; the caller then reads the screen
-    pub(in crate::tools) async fn ax_element(
-        &self,
-        g: &mut Inner,
-        object: ictl_ax::ObjectRef,
-    ) -> Option<ictl_ax::Element> {
+    pub(crate) async fn ax_element(&self, g: &mut Inner, object: ictl_ax::ObjectRef) -> Option<ictl_ax::Element> {
         let t = g.session.tunnel.as_mut()?;
         let e = t.ax_element(object, Duration::from_millis(600)).await.ok().flatten();
         g.session.ax_used = Some(Instant::now());
@@ -827,7 +823,7 @@ impl Daemon {
 
     /// The element on top at a point of the screen, in one request ([`ictl_device::Tunnel::ax_element_at`]). None
     /// when nothing is there or it wasn't answered
-    pub(in crate::tools) async fn ax_element_at(&self, g: &mut Inner, x: f64, y: f64) -> Option<ictl_ax::ObjectRef> {
+    pub(crate) async fn ax_element_at(&self, g: &mut Inner, x: f64, y: f64) -> Option<ictl_ax::ObjectRef> {
         let t = g.session.tunnel.as_mut()?;
         let o = t.ax_element_at(x, y, Duration::from_millis(600)).await.ok().flatten();
         g.session.ax_used = Some(Instant::now());

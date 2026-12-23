@@ -49,6 +49,9 @@ pub const AX_TIMEOUT_MS: &str = "IPHONE_CONTROL_AX_TIMEOUT_MS";
 /// `1` (or true/yes/on): under native control, a tap by text whose target the last read had is checked with two
 /// requests (the target alone, the element on top at the tap point) instead of reading the screen again; off by default
 pub const TAP_KNOWN: &str = "IPHONE_CONTROL_TAP_KNOWN";
+/// `0` (or false/no/off): disable automatic human-confirmation prompts for sensitive payment/deletion/send targets
+/// during AI tasks; enabled by default
+pub const GUARD_SENSITIVE: &str = "IPHONE_CONTROL_GUARD_SENSITIVE";
 /// `us` or `de`: the hardware keyboard layout the active non-composing keyboard reads keys by. Under native control,
 /// text whose characters all have a key there (excluding straight quotes) is typed as keys and read back, falling back
 /// to a paste on composing keyboards or read-back mismatches; unset: all text is pasted
@@ -128,6 +131,7 @@ pub const ALL: &[Var] = &[
     var(HID_IDLE_SECS, Kind::Setting, true),
     var(AX_TIMEOUT_MS, Kind::Setting, true),
     var(TAP_KNOWN, Kind::Setting, true),
+    var(GUARD_SENSITIVE, Kind::Setting, true),
     var(TYPE_KEYS, Kind::Setting, true),
     var(OFFLINE_ALERT_MIN, Kind::Setting, true),
     var(DATA_DIR, Kind::Setting, true),

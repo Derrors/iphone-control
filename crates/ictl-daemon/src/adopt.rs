@@ -452,6 +452,7 @@ mod tests {
         assert!(!normal.legacy_pid_only);
     }
 
+    #[cfg(unix)]
     #[test]
     fn adopt_tightens_permissive_dir_syncs_removals_and_rejects_symlinks() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};

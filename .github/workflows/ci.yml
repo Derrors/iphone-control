@@ -113,6 +113,28 @@ jobs:
       - run: cargo test --workspace --all-features --locked
       - run: cargo clippy --workspace --all-targets --all-features --locked --target x86_64-apple-darwin -- -D warnings
 
+  # Windows（实验性，D29）能编译、测试通过。用 GNU 工具链（runner 自带 mingw-w64）。
+  # 和 macOS 一样不在 main 规则集的必过检查里。
+  windows:
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          toolchain: 1.99.1-x86_64-pc-windows-gnu
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo clippy --workspace --lib --bins --locked -- -D warnings
+      - run: cargo test --workspace --all-features --locked
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - run: node tests/viewer/smoke.mjs --binary target/debug/iphone-control.exe
+        timeout-minutes: 10
+
   # 安装方式能用：deb 打得出、装得上；用临时签名发行包校验 install.sh；Homebrew formula 能生成
   packages:
     needs: [changes]

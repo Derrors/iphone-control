@@ -14,9 +14,9 @@ fn list_devices_keeps_old_output_unless_links_are_requested() {
 #[tokio::test]
 async fn a_batch_pins_actions_and_readbacks_across_a_wait() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let _dir = tempfile::tempdir_in("/tmp").unwrap();
+    let _dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = _dir.path().join("s.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
     let server = McpServer::new(socket.clone(), false, None);
     let run = || {
         let args = json!({"then":"screenshot","steps":[{"tool":"iphone_press_button","button":"home"},
@@ -61,9 +61,9 @@ async fn a_batch_pins_actions_and_readbacks_across_a_wait() {
 #[tokio::test]
 async fn a_single_task_or_standalone_action_keeps_its_attachment_through_readback() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let _dir = tempfile::tempdir_in("/tmp").unwrap();
+    let _dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = _dir.path().join("s.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
     let server = McpServer::new(socket.clone(), false, None);
     let call = |name, arguments: Value| {
         let req = CallToolRequestParams::new(name).with_arguments(args(arguments));
@@ -141,7 +141,7 @@ async fn a_single_task_or_standalone_action_keeps_its_attachment_through_readbac
 #[tokio::test]
 async fn input_delivery_is_independent_of_field_and_screen_readback() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let _dir = tempfile::tempdir_in("/tmp").unwrap();
+    let _dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = _dir.path().join("s.sock");
     let server = McpServer::new(socket.clone(), false, None);
     let call = |name, args: Value| {
@@ -158,7 +158,7 @@ async fn input_delivery_is_independent_of_field_and_screen_readback() {
     assert_eq!(data["delivery"], "not_sent");
     assert_eq!(data["stage"], "connect");
 
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
     let exchanges = [
         ("tap", None), // request reached daemon, reply lost
         ("tap", Some(Response::text("Tapped"))),
@@ -844,9 +844,9 @@ fn errors_become_tool_errors_with_text() {
 #[tokio::test]
 async fn then_screenshot_reuses_settled_frame_only_when_settle_succeeded() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let _dir = tempfile::tempdir_in("/tmp").unwrap();
+    let _dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = _dir.path().join("s.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
     let server = McpServer::new(socket.clone(), false, None);
     let call = |arguments: Value| {
         let req = CallToolRequestParams::new("iphone_tap").with_arguments(args(arguments));
@@ -903,9 +903,9 @@ async fn then_screenshot_reuses_settled_frame_only_when_settle_succeeded() {
 #[tokio::test]
 async fn silent_device_switch_blocks_actions_until_observed_or_selected() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let _dir = tempfile::tempdir_in("/tmp").unwrap();
+    let _dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = _dir.path().join("s.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
     let server = McpServer::new(socket.clone(), false, None);
     let call = |name: &'static str, arguments: Value| {
         let req = CallToolRequestParams::new(name).with_arguments(args(arguments));
@@ -1062,9 +1062,9 @@ async fn bounded_session_manager_evicts_lru_at_cap_and_closes_task_sessions() {
 async fn call_tool_in_task_cancellation_emits_step_done_and_preserves_said() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    let _dir = tempfile::tempdir_in("/tmp").unwrap();
+    let _dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let temp = _dir.path().join("s.sock");
-    let listener = tokio::net::UnixListener::bind(&temp).unwrap();
+    let listener = ictl_protocol::ipc::Listener::bind(&temp).unwrap();
 
     let (tool_started_tx, tool_started_rx) = tokio::sync::oneshot::channel::<()>();
     let (step_done_tx, step_done_rx) = tokio::sync::oneshot::channel::<Value>();
@@ -1154,9 +1154,9 @@ async fn call_tool_in_task_cancellation_emits_step_done_and_preserves_said() {
 async fn call_tool_in_task_hides_secret_text_from_the_tasks_log() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    let _dir = tempfile::tempdir_in("/tmp").unwrap();
+    let _dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let temp = _dir.path().join("s.sock");
-    let listener = tokio::net::UnixListener::bind(&temp).unwrap();
+    let listener = ictl_protocol::ipc::Listener::bind(&temp).unwrap();
     let daemon = tokio::spawn(async move {
         let (mut step, mut typed) = (None, Vec::new());
         while let Ok((mut peer, _)) = listener.accept().await {

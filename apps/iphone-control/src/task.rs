@@ -331,7 +331,12 @@ async fn run_command(
     }
     // the command and what it starts may not control the task, only stop it; said before it starts
     backend.agent_follows(&opened.token).await;
-    let spawned = tokio::process::Command::new(&command[0])
+    let mut cmd = tokio::process::Command::new(&command[0]);
+    // its own group: stopping the task stops everything it started (an agent and its MCP server); on Windows
+    // procgroup::stop kills the tree by parent instead
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let spawned = cmd
         .args(&command[1..])
         .env(protocol::TASK_TOKEN_ENV, &opened.token)
         .env(ictl_daemon::protocol::env::TASK_ID, &opened.id)
@@ -339,8 +344,6 @@ async fn run_command(
         // the login stays with whoever runs `task run`: the agent only works for its task (it can't approve its own
         // confirmations with a login)
         .env_remove(remote::LOGIN_ENV)
-        // its own group: stopping the task stops everything it started (an agent and its MCP server)
-        .process_group(0)
         .kill_on_drop(true)
         .spawn();
     let mut child = match spawned {
@@ -353,12 +356,16 @@ async fn run_command(
             bail!("{why}");
         }
     };
-    let pid = child.id().map(|p| p as libc::pid_t);
+    let pid = child.id().map(|p| p as i32);
+    #[cfg(unix)]
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(windows)]
+    let mut term = protocol::ConsoleEnd::new()?;
     let mut outcome: Option<String> = None;
     let mut ended = false;
     // the command ended the task itself and is on its way out: stopped only if it is still there after this
     let mut grace: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+    let mut outstayed = false;
     let status = loop {
         tokio::select! {
             s = child.wait() => break s?,
@@ -377,6 +384,7 @@ async fn run_command(
             }
             () = async { grace.as_mut().expect("guarded").await }, if grace.is_some() => {
                 grace = None;
+                outstayed = true;
                 stop_group(pid);
             }
             _ = tokio::signal::ctrl_c() => stop_here(backend, &opened.id, pid).await,
@@ -404,7 +412,9 @@ async fn run_command(
         let _ = h.await;
     }
     drop(lease);
-    std::process::exit(exit_code(status.code(), &outcome));
+    // a command stopped on Windows has an exit code all the same, taskkill's
+    let code = status.code().filter(|_| !(cfg!(windows) && outstayed));
+    std::process::exit(exit_code(code, &outcome));
 }
 
 /// How long a command that ended its task (`task finish`) has to exit before it is stopped
@@ -422,14 +432,14 @@ fn exit_code(code: Option<i32>, outcome: &str) -> i32 {
 }
 
 /// Ctrl-C or SIGTERM: the user stops the task (the lease then reports it, and the command is stopped)
-async fn stop_here(backend: &Backend<'_>, id: &str, pid: Option<libc::pid_t>) {
+async fn stop_here(backend: &Backend<'_>, id: &str, pid: Option<i32>) {
     if !backend.stop(id).await {
         stop_group(pid);
     }
 }
 
 /// The command's process group ([`crate::procgroup::stop`])
-fn stop_group(pid: Option<libc::pid_t>) {
+fn stop_group(pid: Option<i32>) {
     if let Some(pid) = pid.and_then(|p| u32::try_from(p).ok()) {
         crate::procgroup::stop(pid);
     }

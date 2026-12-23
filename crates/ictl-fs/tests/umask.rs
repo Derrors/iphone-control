@@ -1,6 +1,8 @@
 //! A restrictive umask doesn't change what `ictl_fs::write_atomic` gives a file. In a test binary of its own: the
 //! umask is the whole process's, and would change what the other tests' files get.
 
+#![cfg(unix)]
+
 use std::os::unix::fs::PermissionsExt;
 
 #[test]

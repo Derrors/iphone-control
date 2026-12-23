@@ -225,6 +225,27 @@ pub fn host_header(head: &[u8]) -> Option<String> {
     })
 }
 
+#[cfg(windows)]
+fn hostname() -> Option<String> {
+    let name = std::env::var("COMPUTERNAME").ok()?.trim().to_ascii_lowercase();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The IPv4 addresses of this machine's interfaces (GetAdaptersAddresses, through if-addrs)
+#[cfg(windows)]
+fn interface_ipv4s() -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    for i in if_addrs::get_if_addrs().unwrap_or_default() {
+        if let std::net::IpAddr::V4(ip) = i.ip()
+            && !out.contains(&ip)
+        {
+            out.push(ip);
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
 fn hostname() -> Option<String> {
     let mut buf = [0u8; 256];
     // SAFETY: the buffer is valid for its length; gethostname writes at most that many bytes
@@ -237,6 +258,7 @@ fn hostname() -> Option<String> {
 }
 
 /// The IPv4 addresses of this machine's interfaces
+#[cfg(unix)]
 fn interface_ipv4s() -> Vec<Ipv4Addr> {
     let mut out = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();

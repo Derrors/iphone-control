@@ -1,7 +1,7 @@
 //! Which local process is on the other end of a connection to the page. A task's agent could call the page's API
 //! (`curl`, a browser it drives) to answer its own confirmations; the daemon refuses that when it knows the process
-//! (`ictl_tasks`). Linux (`/proc`) and macOS (`libproc`); elsewhere `None`, and only the daemon's own checks
-//! apply.
+//! (`ictl_tasks`). Linux (`/proc`), macOS (`libproc`) and Windows (the system's TCP table); elsewhere `None`,
+//! and only the daemon's own checks apply.
 
 use std::net::SocketAddr;
 
@@ -71,7 +71,55 @@ fn find(client: SocketAddr, server: SocketAddr) -> Option<u32> {
     None
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+fn find(client: SocketAddr, server: SocketAddr) -> Option<u32> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID};
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    // ports are in network byte order in the low half
+    let end = |ip: std::net::IpAddr, port: u32| unmapped(SocketAddr::new(ip, u16::from_be(port as u16)));
+    // an IPv4 connection of a dual-stack socket is in the IPv6 table
+    let v4 = tcp_rows::<MIB_TCPROW_OWNER_PID>(AF_INET).into_iter().map(|r| {
+        let ip = |a: u32| std::net::Ipv4Addr::from(a.to_ne_bytes()).into();
+        (end(ip(r.dwLocalAddr), r.dwLocalPort), end(ip(r.dwRemoteAddr), r.dwRemotePort), r.dwOwningPid)
+    });
+    let v6 = tcp_rows::<MIB_TCP6ROW_OWNER_PID>(AF_INET6).into_iter().map(|r| {
+        let ip = |a: [u8; 16]| std::net::Ipv6Addr::from(a).into();
+        (end(ip(r.ucLocalAddr), r.dwLocalPort), end(ip(r.ucRemoteAddr), r.dwRemotePort), r.dwOwningPid)
+    });
+    let me = std::process::id();
+    v4.chain(v6).find(|&(l, r, pid)| l == client && r == server && pid != 0 && pid != me).map(|(_, _, pid)| pid)
+}
+
+/// The system's TCP connections of one address family with their processes. `Row` is that family's
+/// `MIB_TCP*ROW_OWNER_PID`
+#[cfg(windows)]
+fn tcp_rows<Row: Copy>(family: u16) -> Vec<Row> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_CONNECTIONS};
+    let mut size = 64 * 1024;
+    // connections come and go between being told the size and reading: a few tries
+    for _ in 0..5 {
+        let mut buf = vec![0u32; (size as usize).div_ceil(4)];
+        size = (buf.len() * 4) as u32;
+        // SAFETY: `buf` is `size` bytes long; the table is a count, then that many rows, all of 4-byte alignment
+        unsafe {
+            let table = buf.as_mut_ptr().cast();
+            match GetExtendedTcpTable(table, &mut size, 0, family.into(), TCP_TABLE_OWNER_PID_CONNECTIONS, 0) {
+                NO_ERROR => {
+                    let fits = (buf.len() - 1) * 4 / size_of::<Row>();
+                    let n = (buf[0] as usize).min(fits);
+                    return std::slice::from_raw_parts(buf.as_ptr().add(1).cast::<Row>(), n).to_vec();
+                }
+                ERROR_INSUFFICIENT_BUFFER => size += 4096,
+                _ => return Vec::new(),
+            }
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn find(_client: SocketAddr, _server: SocketAddr) -> Option<u32> {
     None
 }
@@ -503,17 +551,17 @@ mod tests {
     /// Child process helper for [`finds_the_process_on_the_other_end`]: holds a TCP connection to
     /// `ICTL_TEST_PEER_CONNECT` open until its stdin closes.
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn loopback_client_worker() {
         let Some(target) = std::env::var_os("ICTL_TEST_PEER_CONNECT") else { return };
         let Ok(_stream) = std::net::TcpStream::connect(target.to_string_lossy().as_ref()) else { return };
         let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0u8; 1]);
     }
 
-    /// The real thing on both Linux (`/proc`) and macOS (`libproc`): a separate child process connects over IPv4 and
-    /// IPv6 loopback, its PID is found, our own end is ignored, and an in-process connection returns `None`.
+    /// The real thing on Linux (`/proc`), macOS (`libproc`) and Windows (the TCP table): a separate child process
+    /// connects over IPv4 and IPv6 loopback, its PID is found, our own end is ignored, and an in-process connection returns `None`.
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn finds_the_process_on_the_other_end() {
         use std::net::{TcpListener, TcpStream};
         use std::process::{Child, Command, Stdio};

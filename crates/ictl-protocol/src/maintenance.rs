@@ -2,7 +2,6 @@
 //! exclusive lease, across daemon restarts. The kernel cancels either lease on process death.
 use std::ffi::OsString;
 use std::io;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 /// The host's own directory for what isn't any one installation's: the maintenance lock, the instance registry's
@@ -27,12 +26,12 @@ fn resolve_lock_dir(dir: &Path) -> io::Result<PathBuf> {
     }
 }
 
-fn lock(dir: &Path, operation: libc::c_int) -> io::Result<ictl_fs::FileLock> {
+fn lock(dir: &Path, exclusive: bool) -> io::Result<ictl_fs::FileLock> {
     let resolved = resolve_lock_dir(dir)?;
     ictl_fs::ensure_private_dir(&resolved)?;
     let path = resolved.join("maintenance.lock");
     // Separate open file descriptions, including within the same process, conflict.
-    let res = if operation == libc::LOCK_EX {
+    let res = if exclusive {
         ictl_fs::FileLock::try_lock_exclusive(&path)
     } else {
         ictl_fs::FileLock::try_lock_shared(&path)
@@ -50,7 +49,7 @@ fn lock(dir: &Path, operation: libc::c_int) -> io::Result<ictl_fs::FileLock> {
 /// Busy is not always a client: the daemon itself holds the shared lease while it works on the phone (every
 /// status tick, starting WDA, re-signing, the Apple ID check), from milliseconds to a couple of minutes
 pub fn exclusive() -> io::Result<ictl_fs::FileLock> {
-    lock(&host_dir()?, libc::LOCK_EX).map_err(|e| {
+    lock(&host_dir()?, true).map_err(|e| {
         if e.kind() == io::ErrorKind::WouldBlock {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -69,7 +68,7 @@ fn pending(dir: &Path) -> io::Result<Option<PathBuf>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let path = PathBuf::from(OsString::from_vec(data));
+    let path = PathBuf::from(os_from_bytes(data));
     if !path.is_absolute() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid maintenance journal path"));
     }
@@ -86,6 +85,24 @@ pub fn mark_pending(journal: &Path) -> io::Result<()> {
     remember(&host_dir()?, journal)
 }
 
+#[cfg(unix)]
+fn os_from_bytes(b: Vec<u8>) -> OsString {
+    std::os::unix::ffi::OsStringExt::from_vec(b)
+}
+#[cfg(unix)]
+fn os_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
+    std::os::unix::ffi::OsStrExt::as_bytes(s).to_vec()
+}
+// Windows paths are UTF-16: kept as UTF-8, lossy only for unpaired surrogates
+#[cfg(windows)]
+fn os_from_bytes(b: Vec<u8>) -> OsString {
+    String::from_utf8_lossy(&b).into_owned().into()
+}
+#[cfg(windows)]
+fn os_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
+    s.to_string_lossy().into_owned().into_bytes()
+}
+
 fn remember(dir: &Path, journal: &Path) -> io::Result<()> {
     if let Some(path) = pending(dir)? {
         if path == journal {
@@ -96,14 +113,14 @@ fn remember(dir: &Path, journal: &Path) -> io::Result<()> {
             format!("recover the pending transaction at {}", path.display()),
         ));
     }
-    ictl_fs::write_atomic_in_existing(dir, "maintenance.pending", journal.as_os_str().as_bytes(), 0o600)
+    ictl_fs::write_atomic_in_existing(dir, "maintenance.pending", &os_bytes(journal.as_os_str()), 0o600)
 }
 
 /// Takes a shared maintenance lease inside `dir` (checking `maintenance.pending`). Production callers use
 /// [`shared`] so every installation shares one host-wide directory; tests may pass a temporary directory via
 /// `shared_in` to avoid touching the developer's `HOME` or contending with a live host update.
 pub fn shared_in(dir: &Path) -> io::Result<ictl_fs::FileLock> {
-    let lease = lock(dir, libc::LOCK_SH)?;
+    let lease = lock(dir, false)?;
     if let Some(journal) = pending(dir)? {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -134,7 +151,7 @@ mod tests {
         let dir = tmp.path();
         let install = dir.join("prefix").join("journal.json");
         let other = dir.join("another-prefix").join("journal.json");
-        let lease = lock(dir, libc::LOCK_EX).unwrap();
+        let lease = lock(dir, true).unwrap();
         remember(dir, &install).unwrap();
         std::fs::create_dir_all(install.parent().unwrap()).unwrap();
         std::fs::write(&install, "prepared").unwrap();
@@ -155,16 +172,16 @@ mod tests {
     fn readers_exclude_maintenance_and_resume_after_it() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let client = lock(dir, libc::LOCK_SH).unwrap();
-        let signing = lock(dir, libc::LOCK_SH).unwrap();
-        assert_eq!(lock(dir, libc::LOCK_EX).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        let client = lock(dir, false).unwrap();
+        let signing = lock(dir, false).unwrap();
+        assert_eq!(lock(dir, true).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         drop(client);
-        assert!(lock(dir, libc::LOCK_EX).is_err());
+        assert!(lock(dir, true).is_err());
         drop(signing);
-        let update = lock(dir, libc::LOCK_EX).unwrap();
-        assert!(lock(dir, libc::LOCK_SH).is_err());
+        let update = lock(dir, true).unwrap();
+        assert!(lock(dir, false).is_err());
         drop(update);
-        lock(dir, libc::LOCK_SH).unwrap();
+        lock(dir, false).unwrap();
     }
 
     #[test]
@@ -208,6 +225,7 @@ mod tests {
         assert_eq!(env(true, &[("HOME", "")]).host_dir().unwrap(), PathBuf::from(crate::SYSTEM_DATA_DIR));
     }
 
+    #[cfg(unix)]
     #[test]
     fn maintenance_lock_tightens_permissive_dir_and_handles_symlinks() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -236,14 +254,14 @@ mod tests {
         let lease = shared_in(&link_700).unwrap();
         assert!(target_700.join("maintenance.lock").is_file(), "lock file must land in the symlink target directory");
         assert_eq!(
-            lock(&target_700, libc::LOCK_EX).unwrap_err().kind(),
+            lock(&target_700, true).unwrap_err().kind(),
             io::ErrorKind::WouldBlock,
             "lock via symlink must contend with direct lock on target directory"
         );
         drop(lease);
         // Trailing slash variant resolves to the same target and acquires exclusive lock cleanly.
         let slash_link = PathBuf::from(format!("{}/", link_700.display()));
-        let excl = lock(&slash_link, libc::LOCK_EX).unwrap();
+        let excl = lock(&slash_link, true).unwrap();
         assert_eq!(shared_in(&target_700).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         drop(excl);
 
@@ -270,7 +288,7 @@ mod tests {
         let dangling = root.join("dangling");
         symlink(root.join("missing"), &dangling).unwrap();
         assert_eq!(shared_in(&dangling).unwrap_err().kind(), io::ErrorKind::NotFound);
-        assert_eq!(lock(&dangling, libc::LOCK_EX).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(lock(&dangling, true).unwrap_err().kind(), io::ErrorKind::NotFound);
 
         // 3. Symlink `maintenance.pending` inside a valid (or symlinked) directory is still refused.
         let fake_journal = root.join("outside-journal");

@@ -1,0 +1,5 @@
+# LF everywhere, on Windows too: the control page is built into the program and its scripts are allowed by hash
+# (Content-Security-Policy), which CRLF changes
+* text=auto eol=lf
+# compared byte for byte
+/crates/ictl-sign/testdata/** -text

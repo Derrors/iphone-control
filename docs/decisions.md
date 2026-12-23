@@ -317,3 +317,14 @@
   - 有实际负面影响：开发者模式检查、日志流、崩溃报告这些诊断功能会失去独立于隧道的通道；大流量操作会和交互挤在同一条连接上，隧道一旦出 bug 影响全部功能；`kept.rs` 的错误分类要重写，回归面很大；而且 `kept.rs` 本身一行也删不掉。
 - **代价**：A 路继续维护隧道外的 `StartService` 路径和 `kept.rs` 的三类错误处理；Web Inspector 继续多一次服务 TLS 握手。
 - **重新评估**：苹果收紧或取消网络 lockdown 的 `StartService`；B 路成为主力路线、A 路只剩 USB 兜底；或者 Web Inspector 的连接耗时成为实际痛点（只单独评估这一项）。
+
+## D29：实验性支持 Windows，平台差异收在 `ictl-fs` 和 `ictl-protocol::ipc` 两处（2026-12-20）
+
+- **决定**：能在 Windows 11 上从源码编译、经 USB 使用；不发布安装包，不装后台服务，`iphone-control update` 只能 `check`。手机连接走苹果自己的设备服务（「Apple 设备」应用或 iTunes 带的 usbmuxd，`127.0.0.1:27015`），不内置 USB 协议栈（D5 不变）。
+- **做法**：
+  - 文件：`ictl_fs::unixfs` 在 Unix 上就是 `std::os::unix::fs`，在 Windows 上提供同名接口。权限位在 Windows 上没有意义，改为给私有目录设受保护的 ACL（只有本用户、SYSTEM、管理员，`ictl_fs::win_acl`），里面的文件继承它；属于别的用户的目录照样拒绝。
+  - 控制接口：`ictl_protocol::ipc` 在 Unix 上就是 Unix socket，在 Windows 上是命名管道（名字是路径的 SHA-256），ACL 同上；客户端连上后核对管道的所有者，因为任何用户都能先建一个同名的管道。
+  - 文件锁：Unix 上仍是 `flock`；Windows 上用 `LockFileEx` 锁文件末尾之外的一个字节，因为那里的锁是强制的，锁住内容别人就读不到是谁占着设备。
+  - 进程组：Windows 没有，停止任务时按父进程用 `taskkill /T` 结束整棵进程树。父进程已退出的孙进程找不到，会留下来。
+- **代价**：多一个要编译、要测的平台（CI 多一个 `windows` 任务）；新代码用到 `std::os::unix` 时要走上面两层。只对 Unix 有意义的测试（权限位、符号链接、systemd/launchd、socket 缓冲区）标了 `#[cfg(unix)]`。
+- **重新评估**：有人愿意长期维护时，再考虑安装包、后台服务和 Wi-Fi；没人维护、又拖累别的平台时，去掉它。

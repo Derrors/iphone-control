@@ -66,7 +66,7 @@ struct DirStamp {
 
 impl DirStamp {
     fn from_meta(m: &std::fs::Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt;
+        use ictl_fs::unixfs::MetadataExt;
         Self {
             dev: m.dev(),
             ino: m.ino(),
@@ -109,7 +109,12 @@ impl Registry {
             // Preserve exact ENOTDIR behavior of `instance::scan`.
             return crate::instance::scan(dir).map(CachedScan);
         }
-        let stamp = DirStamp::from_meta(&meta);
+        #[cfg_attr(unix, allow(unused_mut))]
+        let mut stamp = DirStamp::from_meta(&meta);
+        #[cfg(windows)]
+        if let Ok((dev, ino)) = ictl_fs::unixfs::file_id(dir) {
+            (stamp.dev, stamp.ino) = (dev, ino);
+        }
         let mtime = meta.modified().ok();
         {
             let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -190,6 +195,7 @@ mod tests {
 
     /// Switching the dynamic registry path invalidates cached results (even across a symlink sharing the exact same
     /// `DirStamp`), and a non-directory path (such as unreadable-anchor `/dev/null`) returns an error on both paths.
+    #[cfg(unix)]
     #[test]
     fn cached_scan_invalidates_when_anchor_dir_switches_and_preserves_enotdir() {
         const A: &str = "00008130-00000000000000AA";

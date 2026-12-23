@@ -1391,6 +1391,7 @@ mod tests {
         assert_eq!(pp_calls.load(Ordering::SeqCst), 0, "trusted unlocked fast path must not query lockdown");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn daemon_wda_lock_wiring_uses_device_passcode_locked_across_status_unlock_and_wait() {
         use std::sync::Mutex;

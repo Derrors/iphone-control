@@ -6,6 +6,7 @@ pub mod env;
 mod envelope;
 pub mod envfmt;
 pub mod instance;
+pub mod ipc;
 pub mod maintenance;
 mod paths;
 mod request;
@@ -23,6 +24,31 @@ pub use paths::*;
 pub use request::*;
 pub use response::*;
 pub use snapshot::*;
+
+/// What SIGTERM is elsewhere: the console window is closed, or the user signs out or shuts Windows down. Windows ends
+/// the process about 5 s later
+#[cfg(windows)]
+pub struct ConsoleEnd(
+    tokio::signal::windows::CtrlClose,
+    tokio::signal::windows::CtrlLogoff,
+    tokio::signal::windows::CtrlShutdown,
+);
+
+#[cfg(windows)]
+impl ConsoleEnd {
+    pub fn new() -> std::io::Result<Self> {
+        use tokio::signal::windows::{ctrl_close, ctrl_logoff, ctrl_shutdown};
+        Ok(Self(ctrl_close()?, ctrl_logoff()?, ctrl_shutdown()?))
+    }
+
+    pub async fn recv(&mut self) {
+        tokio::select! {
+            _ = self.0.recv() => {}
+            _ = self.1.recv() => {}
+            _ = self.2.recv() => {}
+        }
+    }
+}
 
 /// Constant-time byte-slice equality backed by `subtle::ConstantTimeEq`.
 ///

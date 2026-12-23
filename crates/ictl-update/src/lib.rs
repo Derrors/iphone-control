@@ -412,7 +412,7 @@ impl Local {
     fn load() -> Result<Self> {
         let exe = std::env::current_exe().ok().as_deref().and_then(install::installed_executable);
         let mut install = install::detect(exe.as_deref());
-        let source_command = if install.method == InstallMethod::Development && unsafe { libc::geteuid() } != 0 {
+        let source_command = if install.method == InstallMethod::Development && ictl_fs::unixfs::geteuid() != 0 {
             let cli_manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/iphone-control");
             exe.as_deref().and_then(|exe| install::cargo_source(exe, &cli_manifest_dir)).map(|(version, command)| {
                 install.version = Some(version);
@@ -953,6 +953,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn process_env_home_and_state_dir_wire_to_path_env() {
         let run_case = |mode: &str, envs: &[(&str, &str)]| {

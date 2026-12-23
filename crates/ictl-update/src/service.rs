@@ -12,7 +12,7 @@
 //! it, so it finds `claude` and `codex` (a user service's own `PATH` usually lacks `~/.local/bin`, npm's bin…).
 //! It is an always-running client: an update stops it first and starts it again afterwards ([`pause_viewer`]).
 
-use std::os::unix::fs::MetadataExt;
+use ictl_fs::unixfs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -63,7 +63,7 @@ pub(super) fn stable_path(exe: &Path) -> PathBuf {
 }
 
 fn uid() -> u32 {
-    unsafe { libc::getuid() }
+    ictl_fs::unixfs::getuid()
 }
 
 fn launch_agents() -> PathBuf {
@@ -112,7 +112,7 @@ pub fn find() -> Option<Service> {
         let label = found.file_stem()?.to_string_lossy().into_owned();
         return Some(Service::Launchd { label, plist: found, ours: false });
     }
-    if !has_systemd_user() {
+    if cfg!(windows) || !has_systemd_user() {
         return None;
     }
     for unit in [UNIT, "homebrew.iphone-control"] {
@@ -363,7 +363,7 @@ fn write_service_file_if_changed(path: &Path, content: &str) -> anyhow::Result<b
 /// written before [`write_service_file`] under `umask 0002` is 0664, which [`managed`] doesn't trust. Anything else is
 /// left as it is
 fn tighten_service_file(path: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use ictl_fs::unixfs::PermissionsExt;
     let meta = path.symlink_metadata()?;
     if meta.is_file() && meta.uid() == uid() && meta.mode() & 0o022 != 0 {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(meta.mode() & 0o777 & !0o022))?;
@@ -557,7 +557,7 @@ pub fn viewer_find() -> Option<Service> {
             ours: true,
         });
     }
-    viewer_unit_file().is_file().then(|| Service::Systemd { unit: VIEWER_UNIT.into(), ours: true })
+    (!cfg!(windows) && viewer_unit_file().is_file()).then(|| Service::Systemd { unit: VIEWER_UNIT.into(), ours: true })
 }
 
 /// The service's main process, as the service manager reports it (`None`: not running, or it doesn't say)
@@ -679,6 +679,15 @@ fn viewer_unit_text(exe: &str, path: &str) -> anyhow::Result<String> {
 /// backslashes), the shell line launchd runs (`$`, backquotes, quotes inside `"…"`) or the plist's XML would read
 /// as their own. Spaces are fine ([`exec_path`])
 fn check_exe(exe: &str) -> anyhow::Result<()> {
+    if cfg!(windows) {
+        bail!(
+            "{}",
+            ictl_l10n::tr!(
+                "Windows 上还不能装后台服务：在「任务计划程序」里建一个登录时运行 iphone-control daemon 的任务",
+                "No background service on Windows yet: make a Task Scheduler task that runs iphone-control daemon at logon"
+            )
+        );
+    }
     if exe.chars().any(|c| c.is_control() || "\"'\\&<>$`%".contains(c)) {
         bail!(
             "{}",
@@ -1043,6 +1052,7 @@ mod tests {
     }
 
     /// A path with a space runs (quoted for systemd); one with characters systemd or the shell would read is refused
+    #[cfg(unix)]
     #[test]
     fn service_program_paths() {
         assert!(check_exe("/home/u/.local/bin/iphone-control").is_ok());
@@ -1123,6 +1133,7 @@ mod tests {
         assert!(runs_in(&plist, "/b/iphone-control") && !runs_in(&plist, "/b/iphone"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn service_file_write_sets_explicit_0644_mode() {
         use std::os::unix::fs::PermissionsExt;
@@ -1155,6 +1166,7 @@ mod tests {
 
     /// #325: `service install` finds a service already there and keeps it; one written under `umask 0002` loses its
     /// group write access then, so `update` trusts it again. A symlink isn't followed
+    #[cfg(unix)]
     #[test]
     fn an_existing_group_writable_service_file_is_tightened() {
         use std::os::unix::fs::PermissionsExt;
@@ -1194,6 +1206,7 @@ mod tests {
 
     /// B1-13(3): `write_service_file_if_changed` skips rewriting an identical `0644` file (preserving inode),
     /// tightens a group-writable identical file back to `0644`, and atomically replaces changed content.
+    #[cfg(unix)]
     #[test]
     fn write_service_file_if_changed_skips_unchanged_tightens_loose_and_updates_changed() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};

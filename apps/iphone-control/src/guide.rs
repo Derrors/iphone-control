@@ -19,6 +19,7 @@ use ictl_l10n::Lang;
 use crate::envfile::{self, EnvFile};
 use crate::{Cli, service};
 
+#[cfg_attr(windows, path = "guide/terminal_win.rs")]
 mod terminal;
 use terminal::{ask_yes, choose};
 
@@ -354,10 +355,14 @@ async fn daemon(cli: &Cli, restart: bool) -> anyhow::Result<()> {
         (true, None) => {
             println!(
                 "{}",
-                ictl_l10n::tr!(
-                    "  守护进程是手动启动的（不是后台服务）。要改成登录后自动启动、崩溃后自动重启的后台服务，先把它停掉（在它的终端里按 Ctrl-C），再运行 iphone-control service install。",
-                    "  The daemon was started by hand (not as a service). To run it as a service that starts at login and restarts after a crash, stop it (Ctrl-C in its terminal), then run iphone-control service install."
-                )
+                if cfg!(windows) {
+                    ictl_l10n::tr!("  在运行", "  Running")
+                } else {
+                    ictl_l10n::tr!(
+                        "  守护进程是手动启动的（不是后台服务）。要改成登录后自动启动、崩溃后自动重启的后台服务，先把它停掉（在它的终端里按 Ctrl-C），再运行 iphone-control service install。",
+                        "  The daemon was started by hand (not as a service). To run it as a service that starts at login and restarts after a crash, stop it (Ctrl-C in its terminal), then run iphone-control service install."
+                    )
+                }
             );
             if restart {
                 println!(
@@ -381,14 +386,19 @@ async fn daemon(cli: &Cli, restart: bool) -> anyhow::Result<()> {
             println!("{}", ictl_l10n::tr!("  已启动", "  Started"));
         }
         (false, None) => {
-            println!(
-                "{}",
-                ictl_l10n::tr!(
-                    "  守护进程负责和手机保持连接，并在签名过期前自动重签。建议装成后台服务：登录后自动启动，崩溃后自动重启。",
-                    "  The daemon keeps the connection to the phone and re-signs before the signature expires. A background service is recommended: it starts at login and restarts after a crash."
-                )
-            );
-            if ask_yes(ictl_l10n::tr!("  装成后台服务？", "  Set it up as a service?"), true)? {
+            // no service on Windows yet (docs/decisions.md, D29): started by hand there
+            let service = !cfg!(windows)
+                && {
+                    println!(
+                        "{}",
+                        ictl_l10n::tr!(
+                            "  守护进程负责和手机保持连接，并在签名过期前自动重签。建议装成后台服务：登录后自动启动，崩溃后自动重启。",
+                            "  The daemon keeps the connection to the phone and re-signs before the signature expires. A background service is recommended: it starts at login and restarts after a crash."
+                        )
+                    );
+                    ask_yes(ictl_l10n::tr!("  装成后台服务？", "  Set it up as a service?"), true)?
+                };
+            if service {
                 let s = service::install()?;
                 println!("{}", ictl_l10n::trf!("  已安装并启动：{}", "  Installed and started: {}", s.describe()));
                 if !wait_daemon(&cli.socket, Duration::from_secs(60)).await {

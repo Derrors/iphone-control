@@ -93,7 +93,7 @@ async fn answer(s: &mut tokio::net::TcpStream) -> (String, String) {
 /// and a body too large to read close it as before
 #[tokio::test]
 async fn requests_share_a_connection() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
     ctx.port = 8202;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -140,7 +140,7 @@ async fn requests_share_a_connection() {
 /// twice is refused. And an answer given before a body was read closes the connection
 #[tokio::test]
 async fn each_head_on_a_kept_connection_is_checked_as_it_came() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
     ctx.port = 8202;
     let ctx = Arc::new(ctx);
@@ -178,7 +178,7 @@ async fn each_head_on_a_kept_connection_is_checked_as_it_came() {
 /// `/mcp` ends when the token it logged in with goes (replaced here), its stream too, as every stream
 #[tokio::test]
 async fn mcp_ends_when_its_token_goes() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
     ctx.auth = Some(auth::Auth::load(temp.path(), 8202).unwrap());
     ctx.mcp = Some(ictl_mcp::http_service(temp.path().join("none.sock")));
@@ -247,7 +247,7 @@ async fn mcp_ends_when_its_token_goes() {
 /// a body both chunked and with a length is refused
 #[tokio::test]
 async fn mcp_over_http_takes_a_chunked_body() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
     let entry = auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: "t".repeat(64), created: 0 };
     ctx.auth = Some(auth::Auth::fixed(vec![entry], 8202));
@@ -299,7 +299,7 @@ async fn mcp_over_http_takes_a_chunked_body() {
 /// Before the login nothing is kept open: without a token a machine on the network can't hold the places
 #[tokio::test]
 async fn only_a_logged_in_request_keeps_its_connection() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
     let entry = auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: "t".repeat(64), created: 0 };
     ctx.auth = Some(auth::Auth::fixed(vec![entry], 8202));
@@ -328,7 +328,7 @@ async fn only_a_logged_in_request_keeps_its_connection() {
 /// [`MAX_CONNECTIONS`] places
 #[tokio::test]
 async fn an_idle_kept_connection_closes() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -354,7 +354,7 @@ async fn an_idle_kept_connection_closes() {
 /// Every request needs the login, from 127.0.0.1 too (a reverse proxy here looks just like it)
 #[tokio::test]
 async fn every_request_needs_the_login() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
     let token = "t".repeat(64);
     let entry = |name: &str, role, c: char| auth::Entry {
@@ -447,9 +447,9 @@ async fn every_request_needs_the_login() {
 #[tokio::test]
 async fn an_agent_works_for_its_task_by_its_token_alone() {
     use tokio::io::{AsyncBufReadExt, BufReader};
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("daemon.sock");
-    let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
+    let daemon = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
     // a daemon that knows one active task, with the token `good`
     let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
     let log = seen.clone();
@@ -559,7 +559,7 @@ fn plain_http_from_the_network_goes_to_the_same_page_over_https() {
 /// An answer to a client that reads nothing gives up after [`WRITE_TIMEOUT`] instead of holding the connection
 #[tokio::test]
 async fn a_client_that_reads_nothing_is_let_go() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
     ctx.page = "x".repeat(32 << 20);
     let ctx = Arc::new(ctx);
@@ -676,7 +676,7 @@ fn only_a_plain_request_head_is_taken() {
 /// chunked body outside `/mcp` is refused (411) rather than taken for an empty one
 #[tokio::test]
 async fn the_place_is_kept_until_the_login_passes() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
     let token = "t".repeat(64);
     let entry = auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: token.clone(), created: 0 };
@@ -718,7 +718,7 @@ async fn the_place_is_kept_until_the_login_passes() {
 /// its whole body before the login, so a body that never came held one of the places for the read timeout
 #[tokio::test]
 async fn a_body_is_not_waited_for_before_the_login() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
     let entry = auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: "t".repeat(64), created: 0 };
     ctx.auth = Some(auth::Auth::fixed(vec![entry], 8202));
@@ -743,9 +743,9 @@ async fn a_body_is_not_waited_for_before_the_login() {
 /// A page that goes away while its picture is still being opened lets go of its feed: a new page may take it
 #[tokio::test]
 async fn cancelled_picture_unregisters_its_feed() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("daemon.sock");
-    let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
+    let daemon = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
     let ctx = Arc::new(test_ctx(temp.path(), &socket));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let (tab, accepted) =
@@ -772,9 +772,9 @@ async fn cancelled_picture_unregisters_its_feed() {
 /// a client closing the socket with FIN must release `FeedGuard` within 1 second instead of leaking in `CLOSE_WAIT`.
 #[tokio::test]
 async fn still_video_stream_releases_feed_guard_within_1s_after_client_fin() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("daemon.sock");
-    let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
+    let daemon = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
     let ctx = Arc::new(test_ctx(temp.path(), &socket));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let (tab, accepted) =
@@ -834,6 +834,7 @@ async fn still_video_stream_releases_feed_guard_within_1s_after_client_fin() {
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn enable_tcp_keepalive_sets_expected_socket_options() {
     use std::os::fd::AsRawFd;
@@ -872,7 +873,7 @@ async fn enable_tcp_keepalive_sets_expected_socket_options() {
 /// phone's video and answer 200 with nothing in it, and the page kept retrying
 #[tokio::test]
 async fn no_h264_of_the_phone_s_video_without_ffmpeg_is_refused() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     // no daemon: no WDA picture, and opening the phone's video would fail (502) if it were tried
     let mut ctx = test_ctx(temp.path(), &temp.path().join("daemon.sock"));
     ctx.video = tokio::sync::watch::channel(VideoState::Ready(ictl_video::Encoders::native_only())).1;
@@ -886,9 +887,9 @@ async fn no_h264_of_the_phone_s_video_without_ffmpeg_is_refused() {
 /// rather than hanging on the 180 s default `daemon_snapshot` timeout if the daemon accepts without replying.
 #[tokio::test]
 async fn hevc_fallback_display_snapshot_is_bounded_to_2s() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("daemon.sock");
-    let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
+    let daemon = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
     let mut ctx = test_ctx(temp.path(), &socket);
     ctx.video = tokio::sync::watch::channel(VideoState::Ready(ictl_video::Encoders::native_only())).1;
     let ctx = Arc::new(ctx);
@@ -926,7 +927,7 @@ async fn hevc_fallback_display_snapshot_is_bounded_to_2s() {
 
 #[tokio::test]
 async fn video_waits_for_startup_encoder_probe_instead_of_returning_404() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let (tx, rx) = tokio::sync::watch::channel(VideoState::Probing);
     let mut ctx = test_ctx(temp.path(), &temp.path().join("daemon.sock"));
     ctx.video = rx;
@@ -944,9 +945,9 @@ async fn video_waits_for_startup_encoder_probe_instead_of_returning_404() {
 
 #[tokio::test]
 async fn update_poll_keeps_polling_if_refresh_finishes_after_cache_read() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("daemon.sock");
-    let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
+    let daemon = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
     let ctx = test_ctx(temp.path(), &socket);
     let ctx = Arc::new(ctx);
     let guard = ctx.checking.lock().await;
@@ -967,7 +968,7 @@ fn head(s: &str) -> Head {
     Head::parse(s.as_bytes()).unwrap()
 }
 
-async fn reply_to_action(daemon: &tokio::net::UnixListener, reply: Response) -> Value {
+async fn reply_to_action(daemon: &ictl_protocol::ipc::Listener, reply: Response) -> Value {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let (mut peer, _) = daemon.accept().await.unwrap();
     let mut line = String::new();
@@ -978,9 +979,9 @@ async fn reply_to_action(daemon: &tokio::net::UnixListener, reply: Response) -> 
 
 #[tokio::test]
 async fn element_tap_requires_only_an_explicit_device() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("daemon.sock");
-    let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
+    let daemon = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
     let ctx = test_ctx(temp.path(), &socket);
     let body = json!({"text": "Settings", "index": 1});
     let ctx = Arc::new(ctx);
@@ -1004,9 +1005,9 @@ async fn element_tap_requires_only_an_explicit_device() {
 
 #[tokio::test]
 async fn only_daemon_confirmed_pre_contact_failure_allows_gesture_retry() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("daemon.sock");
-    let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
+    let daemon = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
     let ctx = test_ctx(temp.path(), &socket);
     let ctx = Arc::new(ctx);
     for (phase, daemon_retry, allow) in [("down", false, false), ("down", true, true), ("move", true, false)] {
@@ -1206,9 +1207,9 @@ fn screen_size_only_for_the_viewers_device() {
 
 #[tokio::test]
 async fn mcp_advertises_session_guard_and_prunes_orphaned_principals_on_token_rotation() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("daemon.sock");
-    let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
+    let daemon = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
     let daemon_task = tokio::spawn(async move {
         use tokio::io::{AsyncBufReadExt, BufReader};
         while let Ok((mut peer, _)) = daemon.accept().await {
@@ -1404,7 +1405,7 @@ fn a_system_alert_with_its_own_buttons() {
 /// `Sec-Fetch-Site: same-origin`.
 #[tokio::test]
 async fn login_form_referrer_policy_and_null_origin_checks() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
     ctx.port = 8202;
     let token = "t".repeat(64);
@@ -1458,7 +1459,7 @@ async fn login_form_referrer_policy_and_null_origin_checks() {
 /// cross-site reads and keep-alive reuse.
 #[tokio::test]
 async fn state_events_stream_lifecycle_and_permissions() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
     ctx.port = 8202;
     let view_tok = "v".repeat(64);
@@ -1531,12 +1532,12 @@ async fn state_events_stream_lifecycle_and_permissions() {
 async fn state_events_report_daemon_offline_and_recover_with_full_snapshot() {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("daemon.sock");
 
     let spawn_mock_daemon = |sock: std::path::PathBuf| {
         let _ = std::fs::remove_file(&sock);
-        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let listener = ictl_protocol::ipc::Listener::bind(&sock).unwrap();
         let snap_json = serde_json::to_string(&ictl_protocol::DaemonSnapshot {
             state: ictl_protocol::DeviceState::Ready,
             device: Some(ictl_protocol::DeviceInfo {
@@ -1671,9 +1672,9 @@ async fn state_events_renders_each_subscribers_language_with_single_daemon_sampl
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("daemon.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
     let daemon_queries = Arc::new(AtomicUsize::new(0));
     let status_queries = Arc::new(AtomicUsize::new(0));
     let dq_srv = daemon_queries.clone();
@@ -1820,7 +1821,7 @@ async fn state_events_renders_each_subscribers_language_with_single_daemon_sampl
 /// falling back to the viewer process's default language.
 #[tokio::test]
 async fn updates_check_spawned_task_inherits_request_lang_scope() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let ctx = Arc::new(test_ctx(temp.path(), &temp.path().join("none.sock")));
     let other = match ictl_l10n::own_lang() {
         ictl_l10n::Lang::Zh => ictl_l10n::Lang::En,
@@ -1850,9 +1851,9 @@ async fn updates_check_spawned_task_inherits_request_lang_scope() {
 async fn api_info_feed_only_checks_open_feeds_without_calling_daemon() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("daemon.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_srv = calls.clone();
     let mock_daemon = tokio::spawn(async move {
@@ -1887,9 +1888,9 @@ async fn state_events_report_offline_when_daemon_accepts_connections_but_hangs()
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("daemon.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
     let hang = Arc::new(AtomicBool::new(false));
     let hang_flag = hang.clone();
     let snap_json = serde_json::to_string(&ictl_protocol::DaemonSnapshot {
@@ -2013,9 +2014,9 @@ async fn state_events_report_offline_when_daemon_accepts_connections_but_hangs()
 async fn slow_status_query_does_not_mark_healthy_daemon_offline() {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("daemon.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
     let snap_json = serde_json::to_string(&ictl_protocol::DaemonSnapshot {
         state: ictl_protocol::DeviceState::Ready,
         device: Some(ictl_protocol::DeviceInfo {
@@ -2099,9 +2100,9 @@ async fn slow_status_query_does_not_mark_healthy_daemon_offline() {
 async fn stalled_signed_in_check_does_not_block_offline_detection() {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("daemon.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
     let snap_json = serde_json::to_string(&ictl_protocol::DaemonSnapshot {
         state: ictl_protocol::DeviceState::Ready,
         device: Some(ictl_protocol::DeviceInfo {
@@ -2181,9 +2182,9 @@ async fn switching_devices_cancels_stale_status_probe_and_never_publishes_old_de
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::sync::Notify;
 
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("daemon.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
 
     let switched = Arc::new(AtomicBool::new(false));
     let a_status_started = Arc::new(Notify::new());
@@ -2358,9 +2359,9 @@ async fn same_device_status_recovers_after_stale_cache_expiration() {
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::sync::Notify;
 
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("daemon.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
 
     let pause_daemon = Arc::new(AtomicBool::new(false));
     let daemon_paused_hit = Arc::new(Notify::new());
@@ -2498,9 +2499,9 @@ async fn http_status_route_never_mixes_two_devices_across_switch() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("daemon.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
 
     // Mode 0: stays on iOS 17 device A during snapshot + status, then switches to iOS 27 device B right after status.
     // Mode 1: switches to iOS 27 device B right after snapshot (before status arrives) -> daemon enforces expect_udid.
@@ -2645,9 +2646,9 @@ async fn http_apps_and_alert_routes_never_mix_two_devices_across_switch() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("daemon.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
 
     // Modes:
     // 0: apps -> first list_apps (user) returns A, second list_apps (system) errors due to switch to B.
@@ -2888,9 +2889,9 @@ async fn background_app_name_refresh_uses_background_lane_and_retries_after_busy
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("daemon.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
 
     let return_busy = Arc::new(AtomicBool::new(true));
     let received = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
@@ -2993,9 +2994,9 @@ async fn http_alert_preserves_text_on_same_device_tree_error_and_busy_while_reje
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("daemon.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
 
     // Modes:
     // 0: same device A, list_elements returns tree read error ("Reading the screen failed: AX timeout") -> HTTP 200
@@ -3132,9 +3133,9 @@ async fn http_alert_preserves_text_on_same_device_tree_error_and_busy_while_reje
 async fn task_token_rate_limit_blocks_daemon_task_check_flood_without_blocking_valid_login() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("ctl.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
     let checks = Arc::new(AtomicUsize::new(0));
     let checks_srv = checks.clone();
     let server = tokio::spawn(async move {
@@ -3225,9 +3226,9 @@ async fn task_token_rate_limit_blocks_daemon_task_check_flood_without_blocking_v
 async fn side_effect_get_elements_requires_custom_header_over_plain_lan_cookie() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("ctl.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
     let daemon_calls = Arc::new(AtomicUsize::new(0));
     let calls_srv = daemon_calls.clone();
     let server = tokio::spawn(async move {
@@ -3301,9 +3302,9 @@ async fn side_effect_get_elements_requires_custom_header_over_plain_lan_cookie()
 /// bound to that task rather than letting them linger in RAM for the 6-hour idle timeout.
 #[tokio::test]
 async fn task_finish_and_stop_immediately_close_bound_http_mcp_sessions() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let socket = temp.path().join("ctl.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
     let server = tokio::spawn(async move {
         while let Ok((mut peer, _)) = listener.accept().await {
             let mut line = String::new();
@@ -3462,7 +3463,7 @@ async fn task_finish_and_stop_immediately_close_bound_http_mcp_sessions() {
 /// promptly when their token is renewed (`--new`) or removed, and subsequent requests with the old credentials fail.
 #[tokio::test]
 async fn open_streams_close_immediately_when_cookie_or_bearer_token_is_renewed_or_removed() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
     let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
     ctx.auth = Some(auth::Auth::load(temp.path(), 8202).unwrap());
     let ctx = Arc::new(ctx);

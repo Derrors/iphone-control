@@ -547,10 +547,9 @@ impl Config {
     }
     /// 建好 [`Self::passcodes_dir`]，只有自己能进；新建的目录在上一级目录里也落盘（[`ictl_fs`]）
     pub fn ensure_passcodes_dir(&self) -> std::io::Result<PathBuf> {
-        use std::os::unix::fs::PermissionsExt;
         let dir = self.passcodes_dir();
         ictl_fs::create_dir_all_from(&self.root, &dir)?;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        ictl_fs::restrict_dir(&dir)?;
         Ok(dir)
     }
     /// Canonical uppercase passcode file path for `udid`.
@@ -744,8 +743,9 @@ impl Config {
         }
         // an older version may have left it readable by others: private before it becomes this device's passcode
         {
-            use std::os::unix::fs::PermissionsExt;
-            let f = std::fs::File::open(dir.join(&mine))?;
+            use ictl_fs::unixfs::PermissionsExt;
+            // Windows syncs only a file open for writing
+            let f = std::fs::OpenOptions::new().read(true).write(cfg!(windows)).open(dir.join(&mine))?;
             f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             f.sync_all()?;
         }
@@ -788,7 +788,6 @@ impl Config {
 
     /// 建好数据目录并收紧权限：账号私钥、锁屏密码都在里面（配对记录归系统的 usbmuxd 管）
     pub fn prepare_dirs(&self) -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         // first, before any plain create_dir_all: the data directory and every directory above it made now, then
         // secrets/ and logs/, each kept in its parent. Auto-unlock writes durably inside secrets/ (passcodes,
         // disabled records); a directory above them made by a plain call could be lost with a power cut,
@@ -804,7 +803,7 @@ impl Config {
         let private =
             [self.data_dir.clone(), self.data_dir.join("secrets"), self.root.clone(), self.root.join("secrets")];
         for d in private.iter().chain([&self.account_dir()]) {
-            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?;
+            ictl_fs::restrict_dir(d)?;
         }
         Ok(())
     }
@@ -812,11 +811,10 @@ impl Config {
 
 /// True when `a` and `b` refer to the exact same directory entry inode (`(dev, ino)`).
 fn same_file(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) else {
+    let (Ok(a), Ok(b)) = (ictl_fs::unixfs::file_id(a), ictl_fs::unixfs::file_id(b)) else {
         return false;
     };
-    ma.dev() == mb.dev() && ma.ino() == mb.ino()
+    a == b
 }
 
 #[cfg(test)]
@@ -942,7 +940,7 @@ mod tests {
     /// saved is given to a device only if it has none, and never written over one set meanwhile
     #[test]
     fn passcodes_are_written_whole_and_an_old_one_never_replaces_a_new_one() {
-        use std::os::unix::fs::PermissionsExt;
+        use ictl_fs::unixfs::PermissionsExt;
         let _tmp = tempfile::tempdir().unwrap();
         let dir = _tmp.path().to_path_buf();
         let cfg = Config::for_test(&dir);
@@ -1048,7 +1046,7 @@ mod tests {
         cfg.ensure_passcodes_dir().unwrap();
         std::fs::write(cfg.legacy_passcode_file(), "1111").unwrap();
         {
-            use std::os::unix::fs::PermissionsExt;
+            use ictl_fs::unixfs::PermissionsExt;
             std::fs::set_permissions(cfg.legacy_passcode_file(), std::fs::Permissions::from_mode(0o644)).unwrap();
             assert!(cfg.adopt_legacy_passcode("A").unwrap());
             let mode = std::fs::metadata(cfg.passcode_file_for("A")).unwrap().permissions().mode() & 0o777;

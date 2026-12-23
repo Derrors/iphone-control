@@ -48,6 +48,8 @@ impl Daemon {
                 out.push(ictl_l10n::trf!("❌ 连不上 usbmuxd：{e}\n     → {}", "❌ Can't reach usbmuxd: {e}\n     → {}",
                     if cfg!(target_os = "macos") {
                         ictl_l10n::tr!("macOS 自带 usbmuxd，应一直在运行：sudo launchctl kickstart -k system/com.apple.usbmuxd", "macOS ships usbmuxd and it should always be running: sudo launchctl kickstart -k system/com.apple.usbmuxd")
+                    } else if cfg!(windows) {
+                        ictl_l10n::tr!("Windows 上由「Apple 设备」应用（Microsoft Store）或 iTunes 提供：打开它并插好手机", "on Windows the Apple Devices app (Microsoft Store) or iTunes provides it: open it and plug the phone in")
                     } else {
                         ictl_l10n::tr!("用的是系统的 usbmuxd 服务（插上手机时由 udev 拉起）：确认已安装 usbmuxd、手机已插好", "using the system usbmuxd service (udev starts it when the phone is plugged in): make sure usbmuxd is installed and the phone is plugged in")
                     }
@@ -231,6 +233,8 @@ impl Daemon {
                 out.push(
                     if cfg!(target_os = "macos") {
                         ictl_l10n::tr!("❌ 守护进程看不到手机\n     → 重新插拔数据线;仍不行就 sudo launchctl kickstart -k system/com.apple.usbmuxd", "❌ The daemon can't see the phone\n     → replug the cable; if that doesn't help, sudo launchctl kickstart -k system/com.apple.usbmuxd")
+                    } else if cfg!(windows) {
+                        ictl_l10n::tr!("❌ 守护进程看不到手机\n     → 重新插拔数据线;仍不行就关掉再打开「Apple 设备」应用", "❌ The daemon can't see the phone\n     → replug the cable; if that doesn't help, close the Apple Devices app and open it again")
                     } else {
                         ictl_l10n::tr!("❌ 守护进程看不到手机\n     → 重新插拔数据线;仍不行就 sudo systemctl restart usbmuxd", "❌ The daemon can't see the phone\n     → replug the cable; if that doesn't help, sudo systemctl restart usbmuxd")
                     }
@@ -686,7 +690,7 @@ async fn viewer_picture() -> String {
         return ictl_l10n::trf!(
             "⚠️  没找到 ffmpeg  控制台画面用 MJPEG,流量约为 H.264 的 15 倍,走外网会卡;iOS 27 起画面判稳也会回退较慢的整屏 PNG 轮询(可选:{})",
             "⚠️  ffmpeg not found  the viewer's picture uses MJPEG (about 15x H.264 traffic, stutters over the internet) and iOS 27+ visual settling falls back to slower full-screen PNG polling (optional: {})",
-            if cfg!(target_os = "macos") { "brew install ffmpeg" } else { "sudo apt install ffmpeg" }
+            if cfg!(windows) { "winget install Gyan.FFmpeg" } else { "sudo apt install ffmpeg" }
         );
     };
     if cfg!(target_os = "linux") {

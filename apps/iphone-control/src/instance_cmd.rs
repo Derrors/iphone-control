@@ -244,6 +244,14 @@ async fn add(
     resume: bool,
 ) -> anyhow::Result<()> {
     ensure!(
+        !cfg!(windows),
+        "{}",
+        ictl_l10n::tr!(
+            "Windows 上还不能添加实例：实例要靠后台服务运行",
+            "Instances can't be added on Windows yet: they run as background services"
+        )
+    );
+    ensure!(
         instance::valid_name(name),
         "{}",
         ictl_l10n::trf!(
@@ -672,6 +680,7 @@ mod tests {
 
     /// --purge deletes `<root>/instances/<name>` only: not a registration naming another directory (the data root, a
     /// sibling, a path with `..`), nor one reached through a link
+    #[cfg(unix)]
     #[test]
     fn purge_deletes_the_instance_s_own_directory_only() {
         let tmp = tempfile::tempdir().unwrap();

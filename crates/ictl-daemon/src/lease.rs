@@ -9,9 +9,9 @@
 //! It is a hint for others to show (`devices` lists a device another instance controls by it, without reading the
 //! device): it may be half written or out of date.
 
+use ictl_fs::unixfs::FileExt;
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -207,6 +207,12 @@ pub async fn try_claim_async(dir: &Path, udid: &str, holder: Holder) -> io::Resu
 
 /// Best-effort liveness probe via `kill(pid, 0)`: returns `true` when the PID exists (including `EPERM` when owned by
 /// another user) and `false` on `ESRCH` or invalid/zero PIDs, filtering stale hints from exited processes.
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    pid > 0 && ictl_fs::procgroup::any_left(pid)
+}
+
+#[cfg(unix)]
 fn pid_alive(pid: u32) -> bool {
     let Ok(raw) = libc::pid_t::try_from(pid) else {
         return false;
@@ -303,6 +309,7 @@ fn read_hint(file: &File) -> Option<Holder> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     use super::*;
@@ -313,6 +320,7 @@ mod tests {
 
     /// One holder at a time, across separate opens (as in two processes), whatever the case of the UDID; the others
     /// see who holds it; dropped, it is free again (even when a duplicated fd simulates an un-exec'd child)
+    #[cfg(unix)]
     #[test]
     fn a_lease_has_one_holder_whatever_the_case() {
         let _tmp = dir();
@@ -403,6 +411,7 @@ mod tests {
         drop(l);
     }
 
+    #[cfg(unix)]
     #[test]
     fn holder_and_try_claim_ignore_dead_pid_hints() {
         let _tmp = dir();
@@ -428,6 +437,7 @@ mod tests {
         drop(lease);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn lease_tightens_permissive_dir_and_rejects_symlinks() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};

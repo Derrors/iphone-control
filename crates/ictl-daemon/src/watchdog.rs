@@ -66,6 +66,15 @@ impl Heartbeat {
     fn silent_for(&self) -> Duration {
         Duration::from_secs(self.start.elapsed().as_secs().saturating_sub(self.last.load(Ordering::Relaxed)))
     }
+
+    /// How long the daemon has been stuck, if it is. `waited`: what a wait of [`CHECK_EVERY`] took. Much longer, and
+    /// the computer was asleep, which counts as time on Windows (not on Linux and macOS): silence starts over
+    fn stuck_for(&self, waited: Duration) -> Option<Duration> {
+        if waited >= CHECK_EVERY * 2 {
+            self.beat();
+        }
+        Some(self.silent_for()).filter(|s| *s >= STUCK_AFTER)
+    }
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -310,12 +319,12 @@ fn save_state(path: &Path, state: &PersistedRunState) {
 pub(crate) fn spawn(heartbeat: Heartbeat, log: EventLog, run_state: Arc<RunState>) {
     let watch = move || {
         loop {
+            let before = Instant::now();
             std::thread::sleep(CHECK_EVERY);
             if run_state.is_clean_shutdown() {
                 return;
             }
-            let silent = heartbeat.silent_for();
-            if silent >= STUCK_AFTER {
+            if let Some(silent) = heartbeat.stuck_for(before.elapsed()) {
                 if !run_state.mark_watchdog_exit(silent.as_secs()) {
                     return;
                 }
@@ -351,8 +360,18 @@ mod tests {
         let Some(start) = Instant::now().checked_sub(Duration::from_secs(700)) else { return };
         let hb = Heartbeat { start, last: Arc::new(AtomicU64::new(0)) };
         assert!(hb.silent_for() >= STUCK_AFTER);
+        assert!(hb.stuck_for(CHECK_EVERY).is_some());
         hb.clone().beat();
         assert!(hb.silent_for() < Duration::from_secs(2));
+    }
+
+    /// A computer that slept longer than the limit wakes with a daemon that isn't stuck
+    #[test]
+    fn sleep_of_the_computer_is_not_silence() {
+        let Some(start) = Instant::now().checked_sub(STUCK_AFTER + Duration::from_secs(5)) else { return };
+        let hb = Heartbeat { start, last: Arc::new(AtomicU64::new(0)) };
+        assert_eq!(hb.stuck_for(STUCK_AFTER), None);
+        assert_eq!(hb.stuck_for(CHECK_EVERY), None, "and has the whole limit again");
     }
 
     #[test]
@@ -518,7 +537,7 @@ mod tests {
     /// B1-8(1): unreadable `run-state.json` skips write-back instead of silently overwriting the file.
     #[test]
     fn run_state_skips_overwrite_when_file_is_unreadable() {
-        use std::os::unix::fs::PermissionsExt;
+        use ictl_fs::unixfs::PermissionsExt;
         let (_dir, file) = temp_path("unreadable-run-state");
         std::fs::create_dir_all(&file).unwrap();
         // Directory triggers EISDIR even under root; neither startup nor clean shutdown may replace it.
@@ -528,7 +547,7 @@ mod tests {
         assert!(file.is_dir(), "unreadable run-state path must not be overwritten");
         std::fs::remove_dir_all(&file).unwrap();
 
-        if unsafe { libc::geteuid() } != 0 {
+        if cfg!(unix) && ictl_fs::unixfs::geteuid() != 0 {
             let original = br#"{"running":{"pid":999,"started_at":123}}"#;
             std::fs::write(&file, original).unwrap();
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();

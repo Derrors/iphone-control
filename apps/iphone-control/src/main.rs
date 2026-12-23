@@ -467,6 +467,8 @@ fn prints_and_exits(command: Option<&Command>) -> bool {
 /// child's pipe whose other end closed would end the process instead of returning an error it handles
 fn restore_sigpipe() {
     // SAFETY: setting a signal's disposition back to its default, before any other thread exists that writes
+    // no SIGPIPE on Windows: a closed pipe is a write error there
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
@@ -526,6 +528,16 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
                 "An update runs on the default instance and takes every instance through it: run it without --instance (and IPHONE_CONTROL_INSTANCE)"
             )
         ),
+        // no Windows release to install yet; a check says so in its own way (a development build)
+        Command::Update { ref action, .. } if cfg!(windows) && !matches!(action, Some(UpdateAction::Check { .. })) => {
+            anyhow::bail!(
+                "{}",
+                ictl_l10n::tr!(
+                    "Windows 版没有发布包：请拉取源码重新编译来更新",
+                    "There is no packaged Windows release: update by building the source again"
+                )
+            )
+        }
         Command::Update { action: None, yes } => update::upgrade(&cli.socket, update::check(false).await?, yes).await,
         Command::Update { action: Some(action), .. } => update_command(action, &cli.socket).await,
         Command::Daemon => {
@@ -896,6 +908,7 @@ mod tests {
 
     /// `mcp`'s own `--local` or token file, in either form, after any root options; not a prompt that reads the
     /// same, and an argument that isn't UTF-8 doesn't stop it
+    #[cfg(unix)]
     #[test]
     fn local_mcp_is_found_only_for_mcp() {
         use std::ffi::OsString;
@@ -975,22 +988,23 @@ mod tests {
         if std::env::var_os("ICTL_TEST_CLI_ENV_CASE").is_none() {
             let tmp = tempfile::tempdir().unwrap();
             let home = tmp.path().to_str().unwrap();
+            const HOME: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
 
             // 1) Default instance: explicit --data-dir can vary freely within one process (no OnceLock)
             run_isolated_cli_env_case(
                 "tests::client_devices_dir_follows_explicit_data_dir_and_named_instance",
-                &[("HOME", home)],
+                &[(HOME, home)],
             );
             // 2) Named instance without anchor: lease dir resolves to shared host root (<root>/devices)
             run_isolated_cli_env_case(
                 "tests::client_devices_dir_follows_explicit_data_dir_and_named_instance",
-                &[("HOME", home), (ictl_daemon::protocol::env::INSTANCE, "ipad")],
+                &[(HOME, home), (ictl_daemon::protocol::env::INSTANCE, "ipad")],
             );
             // 3) Named instance with host anchor: lease dir follows anchored root
             if !ictl_daemon::protocol::running_as_root() {
                 run_isolated_cli_env_case(
                     "tests::client_devices_dir_follows_explicit_data_dir_and_named_instance",
-                    &[("HOME", home), (ictl_daemon::protocol::env::INSTANCE, "ipad"), ("ICTL_TEST_WRITE_ANCHOR", "1")],
+                    &[(HOME, home), (ictl_daemon::protocol::env::INSTANCE, "ipad"), ("ICTL_TEST_WRITE_ANCHOR", "1")],
                 );
             }
             return;

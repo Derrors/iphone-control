@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ictl_device::MuxEvent;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use ictl_device::UsbmuxdAddr;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
@@ -43,7 +43,7 @@ impl Default for Policy {
 /// Which usbmuxd endpoint the watcher connects to.
 enum Target {
     System,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     Custom {
         addr: UsbmuxdAddr,
         handshake_timeout: Duration,
@@ -130,7 +130,7 @@ async fn run(wake: Arc<Notify>, mux_session: watch::Sender<u64>, target: Target,
         };
         let res = match &target {
             Target::System => ictl_device::watch_endpoints(on_connected, on_event).await,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             Target::Custom { addr, handshake_timeout } => {
                 ictl_device::watch_endpoints_at(addr, *handshake_timeout, on_connected, on_event).await
             }

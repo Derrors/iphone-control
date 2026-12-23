@@ -126,7 +126,10 @@ fn find_ffmpeg(candidates: &[PathBuf]) -> Option<PathBuf> {
         }
         if let Some(path_var) = std::env::var_os("PATH") {
             for dir in std::env::split_paths(&path_var) {
-                let full = dir.join(p);
+                let mut full = dir.join(p);
+                if full.extension().is_none() {
+                    full.set_extension(std::env::consts::EXE_EXTENSION);
+                }
                 if is_executable(&full) {
                     return Some(full);
                 }
@@ -137,19 +140,8 @@ fn find_ffmpeg(candidates: &[PathBuf]) -> Option<PathBuf> {
 }
 
 fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else { return false };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    use ictl_fs::unixfs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (cfg!(windows) || m.permissions().mode() & 0o111 != 0))
 }
 
 #[derive(Clone)]

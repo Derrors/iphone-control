@@ -79,16 +79,23 @@ pub fn tokens_file(data_dir: &Path) -> PathBuf {
     data_dir.join(TOKENS_FILE)
 }
 
+/// The tokens' directory; on Windows closed to other users, which the file's 0600 alone doesn't do there
+fn make_dir(data_dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    if cfg!(windows) { ictl_fs::restrict_dir(data_dir) } else { Ok(()) }
+}
+
 /// Runs `f` holding the lock beside the tokens file: commands changing tokens at once (and the first start making
 /// them) read and write one after the other instead of one losing the other's change
 fn locked<T>(data_dir: &Path, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
-    std::fs::create_dir_all(data_dir)?;
+    make_dir(data_dir)?;
     let _lock = ictl_fs::FileLock::lock_exclusive(&tokens_file(data_dir).with_extension("lock"))?;
     f()
 }
 
 /// The tokens; the first start makes [`OWNER`] (from the earlier single token if there is one)
 pub fn load(data_dir: &Path) -> anyhow::Result<Vec<Entry>> {
+    make_dir(data_dir)?;
     if let Some(v) = read(data_dir)? {
         return Ok(v);
     }
@@ -116,15 +123,13 @@ fn load_unlocked(data_dir: &Path) -> anyhow::Result<Vec<Entry>> {
 /// file's tokens with another's stamp, which would keep the newer tokens from being read)
 fn read_stamped(data_dir: &Path) -> anyhow::Result<Option<(Vec<Entry>, Option<Stamp>)>> {
     use std::io::Read;
-    use std::os::unix::fs::MetadataExt;
     let file = tokens_file(data_dir);
     let mut f = match std::fs::File::open(&file) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(anyhow::Error::new(e).context(file.display().to_string())),
     };
-    let m = f.metadata()?;
-    let stamp = m.modified().ok().map(|modified| Stamp { modified, len: m.len(), ino: m.ino() });
+    let stamp = stamp_of(&f);
     let mut b = Vec::new();
     f.read_to_end(&mut b)?;
     let v: Vec<Entry> = serde_json::from_slice(&b).with_context(|| file.display().to_string())?;
@@ -401,9 +406,12 @@ struct Stamp {
 }
 
 fn stamp(data_dir: &Path) -> Option<Stamp> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(tokens_file(data_dir)).ok()?;
-    Some(Stamp { modified: m.modified().ok()?, len: m.len(), ino: m.ino() })
+    stamp_of(&std::fs::File::open(tokens_file(data_dir)).ok()?)
+}
+
+fn stamp_of(f: &std::fs::File) -> Option<Stamp> {
+    let m = f.metadata().ok()?;
+    Some(Stamp { modified: m.modified().ok()?, len: m.len(), ino: ictl_fs::unixfs::open_file_id(f).ok()?.1 })
 }
 
 pub struct Auth {
@@ -689,6 +697,30 @@ pub fn form_token(body: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// A data directory others can read (on another drive, say) is closed to them with the tokens and the TLS key in it,
+    /// made now or by an earlier version
+    #[cfg(windows)]
+    #[test]
+    fn tokens_and_tls_key_are_closed_to_other_users() {
+        let tmp = tempfile::tempdir().unwrap();
+        let open = |dir: &Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            // S-1-1-0: Everyone
+            let done = std::process::Command::new("icacls").arg(dir).args(["/grant", "*S-1-1-0:(OI)(CI)R"]).output();
+            assert!(done.unwrap().status.success());
+        };
+        let closed = |dir: &Path| !ictl_fs::win_acl::make_private(dir).unwrap();
+        for _ in 0..2 {
+            open(tmp.path());
+            load(tmp.path()).unwrap();
+            assert!(closed(tmp.path()));
+        }
+        let data = tmp.path().join("data");
+        open(&data);
+        crate::tls::Tls::made(&data, &["localhost".into()]).unwrap();
+        assert!(closed(&data.join("viewer-tls")));
+    }
+
     fn head(lines: &[&str]) -> Vec<u8> {
         let mut h = String::from("GET /api/info HTTP/1.1\r\nHost: 127.0.0.1:8202\r\n");
         for l in lines {
@@ -710,7 +742,7 @@ mod tests {
 
     #[test]
     fn the_owner_is_made_once_from_the_earlier_single_token() {
-        use std::os::unix::fs::PermissionsExt;
+        use ictl_fs::unixfs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(OLD_TOKEN_FILE), format!("{}\n", "a".repeat(64))).unwrap();
         let v = load(tmp.path()).unwrap();
@@ -847,7 +879,6 @@ mod tests {
     /// `viewer token …` while the viewer runs takes effect without a restart
     #[test]
     fn the_viewer_follows_changes_to_the_file() {
-        use std::os::unix::fs::MetadataExt;
         let tmp = tempfile::tempdir().unwrap();
         let auth = Auth::load(tmp.path(), 8202).unwrap();
         let owner = get(tmp.path(), OWNER).unwrap();
@@ -870,6 +901,7 @@ mod tests {
         let file = tokens_file(tmp.path());
         let before = std::fs::metadata(&file).unwrap();
         let before_mtime = before.modified().unwrap();
+        let before_id = ictl_fs::unixfs::file_id(&file).unwrap();
         let renewed = renew(tmp.path(), OWNER).unwrap();
         std::fs::File::options()
             .write(true)
@@ -880,7 +912,7 @@ mod tests {
         let after = std::fs::metadata(&file).unwrap();
         assert_eq!(after.modified().unwrap(), before_mtime, "mtime pinned identical");
         assert_eq!(after.len(), before.len(), "renew replaces a 64-hex token with equal length");
-        assert_ne!(after.ino(), before.ino(), "atomic rename must allocate a fresh inode");
+        assert_ne!(ictl_fs::unixfs::file_id(&file).unwrap(), before_id, "atomic rename must allocate a fresh inode");
         assert_eq!(auth.try_token(&owner.token), Verdict::Wrong, "the old token");
         assert_eq!(auth.check(&head(&[&format!("Cookie: {session}")])), Verdict::Missing, "and its sessions");
         assert!(!auth.knows(&was), "what it opened ends: the token was replaced");
@@ -1202,7 +1234,7 @@ mod tests {
     /// One-way upgrade migration from pre-multi-token `viewer-token` (8a6ee57) to `viewer-tokens.json`.
     #[test]
     fn legacy_single_token_file_fixture_migrates_to_owner_entry() {
-        use std::os::unix::fs::PermissionsExt;
+        use ictl_fs::unixfs::PermissionsExt;
         let fixtures = load_auth_fixtures();
         let f = &fixtures.legacy_single_token_file;
         assert_eq!(f.relative_path, OLD_TOKEN_FILE);

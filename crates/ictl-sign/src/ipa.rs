@@ -115,13 +115,16 @@ pub fn from_app_zip(src: &Path, out: &Path) -> io::Result<()> {
 }
 
 fn add_dir(zip: &mut ZipWriter<File>, root: &Path, dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use ictl_fs::unixfs::PermissionsExt;
     let mut entries: Vec<_> = std::fs::read_dir(dir)?.flatten().map(|e| e.path()).collect();
     entries.sort();
     for path in entries {
         let rel = path.strip_prefix(root).map_err(io::Error::other)?.to_string_lossy().replace('\\', "/");
         let meta = std::fs::symlink_metadata(&path)?;
-        let opts = SimpleFileOptions::default().unix_permissions(meta.permissions().mode() & 0o7777);
+        // Windows has no x bit to tell the executables by, so every file gets it; and an entry marked as made on DOS
+        // (zip's default there) has no mode at all
+        let mode = if cfg!(windows) { 0o755 } else { meta.permissions().mode() & 0o7777 };
+        let opts = SimpleFileOptions::default().unix_permissions(mode).system(zip::System::Unix);
         if meta.is_dir() {
             zip.add_directory(format!("{rel}/"), opts).map_err(io::Error::other)?;
             add_dir(zip, root, &path)?;
@@ -139,6 +142,7 @@ fn add_dir(zip: &mut ZipWriter<File>, root: &Path, dir: &Path) -> io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::io::Write;
 
     /// A package that fails halfway leaves the old one as it was and nothing beside it
@@ -156,6 +160,21 @@ mod tests {
         assert_eq!(std::fs::read(&out).unwrap(), b"old");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_package_made_on_windows_has_exec_bits() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::bundle::tests::fake_wda(tmp.path());
+        let ipa = tmp.path().join("out.ipa");
+        pack(tmp.path(), &ipa).unwrap();
+        let mut zip = ZipArchive::new(File::open(&ipa).unwrap()).unwrap();
+        assert!(!zip.is_empty());
+        for i in 0..zip.len() {
+            assert_eq!(zip.by_index(i).unwrap().unix_mode().unwrap() & 0o111, 0o111);
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn pack_then_unpack_keeps_exec_bit() {
         use std::os::unix::fs::PermissionsExt;
@@ -176,6 +195,7 @@ mod tests {
         assert!(app2.join("PlugIns/WebDriverAgentRunner.xctest/Info.plist").is_file());
     }
 
+    #[cfg(unix)]
     #[test]
     fn app_zip_becomes_ipa() {
         use std::os::unix::fs::PermissionsExt;

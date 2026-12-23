@@ -78,6 +78,12 @@ impl EnvFile {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
+        // the file's 0600 isn't kept on Windows: its directory is closed to other users instead
+        #[cfg(windows)]
+        if let Some(dir) = self.path.parent() {
+            ictl_fs::create_dir_all(dir)?;
+            ictl_fs::restrict_dir(dir)?;
+        }
         ictl_fs::write_atomic_path(&self.path, self.text.as_bytes(), 0o600)?;
         Ok(())
     }
@@ -89,10 +95,14 @@ fn quote(v: &str) -> anyhow::Result<String> {
     let Some(q) = ictl_protocol::envfmt::quote(v) else {
         bail!(
             "{}",
-            ictl_l10n::tr!(
-                "这个值里不能有单引号、反斜杠或换行",
-                "The value can't contain a single quote, a backslash or a newline"
-            )
+            if cfg!(windows) {
+                ictl_l10n::tr!("这个值里不能有单引号或换行", "The value can't contain a single quote or a newline")
+            } else {
+                ictl_l10n::tr!(
+                    "这个值里不能有单引号、反斜杠或换行",
+                    "The value can't contain a single quote, a backslash or a newline"
+                )
+            }
         );
     };
     Ok(q)
@@ -127,13 +137,25 @@ pub fn load_into_process(inv: &instance::Invocation) -> anyhow::Result<Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use ictl_fs::unixfs::PermissionsExt;
 
     /// A key set twice takes its last value, as the shell and systemd read the file; a last empty one unsets it
     #[test]
     fn the_last_value_of_a_key_wins() {
         let v = last_values(parse("A=1\nB=x\nA=2\nexport B=\nC='3'\n"));
         assert_eq!(v, vec![("A".into(), "2".into()), ("B".into(), String::new()), ("C".into(), "3".into())]);
+    }
+
+    /// The file holds secrets: a settings directory others can read is closed to them before it is written
+    #[cfg(windows)]
+    #[test]
+    fn saving_closes_the_settings_directory_to_other_users() {
+        let tmp = tempfile::tempdir().unwrap();
+        // S-1-1-0: Everyone
+        let args = ["/grant", "*S-1-1-0:(OI)(CI)R"];
+        assert!(std::process::Command::new("icacls").arg(tmp.path()).args(args).output().unwrap().status.success());
+        EnvFile { path: tmp.path().join("env"), text: "BARK_KEY=x\n".into() }.save().unwrap();
+        assert!(!ictl_fs::win_acl::make_private(tmp.path()).unwrap(), "nothing left to change");
     }
 
     #[test]

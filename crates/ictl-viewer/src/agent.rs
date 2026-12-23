@@ -123,10 +123,17 @@ impl Backend {
     /// The CLI on `PATH`
     pub fn find(self) -> Option<PathBuf> {
         let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path).map(|d| d.join(self.id())).find(|p| is_executable(p))
+        #[cfg(unix)]
+        return std::env::split_paths(&path).map(|d| d.join(self.id())).find(|p| is_executable(p));
+        // Windows: by extension (npm installs a .cmd shim), not by mode
+        #[cfg(windows)]
+        std::env::split_paths(&path)
+            .flat_map(|d| ["exe", "cmd"].map(|ext| d.join(self.id()).with_extension(ext)))
+            .find(|p| p.is_file())
     }
 }
 
+#[cfg(unix)]
 fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
@@ -179,8 +186,8 @@ impl TokenFile {
     /// In `dir` (the private directory's `tokens`, not the agent's working directory), under a name no other run of
     /// this process has (a counter: clocks with microseconds only gave two runs the same name)
     fn new(dir: &Path, token: &str) -> std::io::Result<Self> {
+        use ictl_fs::unixfs::OpenOptionsExt;
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = dir.join(format!("task-{}-{n}.token", std::process::id()));
@@ -331,15 +338,52 @@ fn codex_model_args(get: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     set.into_iter().flat_map(|v| ["-c".to_owned(), v]).collect()
 }
 
+/// What an npm `.cmd` shim starts: node with a script, or an .exe. A batch file takes no argument with a line break in it
+/// (`Command` refuses one), and the agent's instructions have some
+#[cfg(windows)]
+fn behind_shim(shim: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
+    if !shim.extension()?.eq_ignore_ascii_case("cmd") {
+        return None;
+    }
+    let text = std::fs::read_to_string(shim).ok()?;
+    let dir = shim.parent()?;
+    // its last line: … "%_prog%"  "%dp0%\node_modules\@openai\codex\bin\codex.js" %*
+    let line = text.lines().rfind(|l| l.trim_end().ends_with("%*"))?;
+    let (before, target) = line.trim_end().strip_suffix("%*")?.trim_end().strip_suffix('"')?.rsplit_once('"')?;
+    // the directory ends with a backslash already, so some shims leave out the one after it
+    let target = ["%dp0%", "%~dp0"].into_iter().find_map(|d| target.strip_prefix(d))?.trim_start_matches('\\');
+    let target = dir.join(target);
+    let before = before.trim().trim_start_matches('@').to_ascii_lowercase();
+    match target.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "exe" => Some((target, None)),
+        // options for node itself between the two: not one of the shims known here
+        "js" | "mjs" | "cjs" if before.ends_with('"') || before == "node" || before == "node.exe" => {
+            let node = Some(dir.join("node.exe")).filter(|n| n.is_file());
+            Some((node.unwrap_or_else(|| "node".into()), Some(target)))
+        }
+        _ => None,
+    }
+}
+
 /// The agent's program, without the variables it has no use for
 fn agent_command(backend: Backend, program: &Path) -> tokio::process::Command {
+    #[cfg(unix)]
     let mut cmd = tokio::process::Command::new(program);
+    #[cfg(windows)]
+    let mut cmd = {
+        let (program, script) = behind_shim(program).unwrap_or_else(|| (program.into(), None));
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(script);
+        cmd
+    };
     for k in HIDDEN_FROM_AGENT {
         cmd.env_remove(k);
     }
     if backend != Backend::Codex {
         cmd.env_remove(ictl_protocol::env::CODEX_API_KEY);
     }
+    // on Windows [`Running`] stops it: what it started is found through it, so it can't be killed before that
+    cmd.kill_on_drop(cfg!(unix));
     cmd
 }
 
@@ -347,9 +391,13 @@ fn agent_command(backend: Backend, program: &Path) -> tokio::process::Command {
 /// (`CLAUDE.md`, `AGENTS.md`, `.claude/`), so in a shared directory such as `/tmp` a name made by someone else first
 /// isn't used: then one made just now, which nobody else can have
 fn private_dir(base: &Path) -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-    let uid = unsafe { libc::getuid() };
-    let make = |dir: &Path| std::fs::DirBuilder::new().mode(0o700).create(dir);
+    use ictl_fs::unixfs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let uid = ictl_fs::unixfs::getuid();
+    let make = |dir: &Path| {
+        std::fs::DirBuilder::new().mode(0o700).create(dir)?;
+        // the mode alone isn't kept on Windows
+        if cfg!(windows) { ictl_fs::ensure_private_dir(dir) } else { Ok(()) }
+    };
     let dir = base.join(format!("iphone-control-agent-{uid}"));
     match make(&dir) {
         Ok(()) => return Ok(dir),
@@ -357,7 +405,8 @@ fn private_dir(base: &Path) -> std::io::Result<PathBuf> {
         Err(e) => return Err(e),
     }
     let m = std::fs::symlink_metadata(&dir)?;
-    if m.file_type().is_dir() && m.uid() == uid {
+    // on Windows `ensure_private_dir` is what refuses another user's, or a link put there since
+    if m.file_type().is_dir() && m.uid() == uid && (cfg!(unix) || ictl_fs::ensure_private_dir(&dir).is_ok()) {
         // made by an earlier version, with the default permissions
         if m.mode() & 0o077 != 0 {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
@@ -379,7 +428,7 @@ fn private_dir(base: &Path) -> std::io::Result<PathBuf> {
 
 /// A directory of our own inside the private one (which nobody else can write to): made 0700 if it isn't there
 fn sub_dir(private: &Path, name: &str) -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use ictl_fs::unixfs::{DirBuilderExt, PermissionsExt};
     let dir = private.join(name);
     match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
         Ok(()) => {}
@@ -413,6 +462,12 @@ fn clear_stale_tokens(dir: &Path) {
 }
 
 /// No process has this number (one of another user's still counts as there)
+#[cfg(windows)]
+fn gone(pid: u32) -> bool {
+    pid > 0 && !ictl_fs::procgroup::any_left(pid)
+}
+
+#[cfg(unix)]
 fn gone(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
     pid > 0
@@ -567,9 +622,10 @@ impl Agents {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             // the agent's tool calls can wait for the user (a pause, a confirmation): no MCP timeout in practice
-            .env("MCP_TOOL_TIMEOUT", "86400000")
-            .process_group(0)
-            .kill_on_drop(true);
+            .env("MCP_TOOL_TIMEOUT", "86400000");
+        // Windows: no groups, procgroup::stop kills the tree by parent instead
+        #[cfg(unix)]
+        cmd.process_group(0);
         // the agent and what it starts may not control its task (answer its own confirmations, resume itself);
         // said before it starts, so nothing it does comes first — refuse to spawn if registration fails
         self.as_task_checked(token, Request::TaskAgent)
@@ -1024,7 +1080,7 @@ mod tests {
         let dir = tmp.path();
         let f = TokenFile::new(dir, "secret").unwrap();
         let path = f.0.clone();
-        use std::os::unix::fs::MetadataExt;
+        use ictl_fs::unixfs::MetadataExt;
         assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret");
         drop(f);
@@ -1045,11 +1101,20 @@ mod tests {
     #[test]
     fn only_tokens_of_viewers_that_are_gone_are_cleared() {
         let dir = tempfile::tempdir().unwrap();
-        let mut dead = std::process::Command::new("true").spawn().unwrap();
+        let mut dead = std::process::Command::new(if cfg!(windows) { "whoami" } else { "true" })
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
         let dead_pid = dead.id();
         dead.wait().unwrap();
         let name = |pid: u32| format!("task-{pid}-0.token");
-        let files = [name(std::process::id()), name(dead_pid), name(1), "notes.token".into(), "task-x-0.token".into()];
+        let files = [
+            name(std::process::id()),
+            name(dead_pid),
+            name(if cfg!(windows) { 4 } else { 1 }),
+            "notes.token".into(),
+            "task-x-0.token".into(),
+        ];
         for f in &files {
             std::fs::write(dir.path().join(f), "t").unwrap();
         }
@@ -1058,6 +1123,7 @@ mod tests {
         assert_eq!(left, [false, false, true, true, true], "this process's and a gone one's go; a live one's stays");
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_agent_works_in_a_directory_of_its_own() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1150,6 +1216,48 @@ mod tests {
         assert!(!options.iter().any(|a| a == "--enable" || a.contains("bypass")));
     }
 
+    /// An agent npm installed (a .cmd shim) gets a prompt of several lines, quotes and `%` as they are
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_prompt_of_several_lines_goes_through_an_npm_shim() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join(r"node_modules\@openai\codex\bin\codex.js");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "console.log(JSON.stringify(process.argv.slice(2)))").unwrap();
+        let shim = dir.path().join("codex.cmd");
+        // as npm 10 writes it
+        let text = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\n\
+            CALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  \
+            SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\n\
+            endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \
+            \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n";
+        std::fs::write(&shim, text).unwrap();
+        let prompt = "first line\nsecond \"line\" 100%PATH% & more\r\n";
+        let out = agent_command(Backend::Codex, &shim).args(["--", prompt]).output().await.unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(serde_json::from_slice::<Vec<String>>(&out.stdout).unwrap(), ["--", prompt]);
+
+        // a program of its own behind the shim, and the older way to say where; anything else is left to the shim
+        std::fs::write(&shim, "@\"%~dp0\\node_modules\\x\\bin\\x.exe\"   %*\r\n").unwrap();
+        assert_eq!(behind_shim(&shim), Some((dir.path().join(r"node_modules\x\bin\x.exe"), None)));
+        // pnpm's, and others without the second backslash or in capitals
+        let js = dir.path().join(r"..\x\cli.js");
+        for line in [
+            r#"  node  "%~dp0\..\x\cli.js" %*"#,
+            r#"@node "%~dp0..\x\cli.js" %*"#,
+            r#"@NODE.EXE "%dp0%..\x\cli.js" %*"#,
+        ] {
+            std::fs::write(&shim, line).unwrap();
+            assert_eq!(behind_shim(&shim), Some(("node".into(), Some(js.clone()))), "{line}");
+        }
+        std::fs::write(&shim, r#"@"%~dp0X.EXE" %*"#).unwrap();
+        assert_eq!(behind_shim(&shim), Some((dir.path().join("X.EXE"), None)));
+        for other in ["@echo %*\r\n", r#"@node --inspect "%~dp0\x.js" %*"#] {
+            std::fs::write(&shim, other).unwrap();
+            assert_eq!(behind_shim(&shim), None, "{other}");
+        }
+    }
+
     /// Claude Code tasks disable user/plugin hooks, auto-memory, Claude-in-Chrome defaults, and slash commands/skills
     /// while preserving `~/.claude/settings.json` inheritance (OAuth, model, custom provider) — see docs/decisions.md D27.
     #[test]
@@ -1219,6 +1327,7 @@ mod tests {
     }
 
     /// Too old, silent or broken: no task, and the page is told what to do
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_codex_that_can_t_be_limited_is_refused() {
         use std::os::unix::fs::PermissionsExt;
@@ -1270,17 +1379,17 @@ mod tests {
 
     #[tokio::test]
     async fn run_fails_without_spawning_agent_when_task_agent_registration_fails() {
-        use std::os::unix::fs::PermissionsExt;
+        use ictl_fs::unixfs::PermissionsExt;
         use tokio::io::AsyncWriteExt;
 
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
         let socket = temp.path().join("d.sock");
         let marker = temp.path().join("spawned");
         let script = temp.path().join("fake-agent.sh");
         std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
         let daemon = tokio::spawn(async move {
             let mut leases = Vec::new();
             for _ in 0..4 {
@@ -1329,6 +1438,7 @@ mod tests {
         daemon.abort();
     }
 
+    #[cfg(unix)]
     #[test]
     fn agent_runtime_base_requires_absolute_xdg_runtime_dir() {
         let lookup = |pairs: &'static [(&'static str, &'static str)]| {
@@ -1344,7 +1454,31 @@ mod tests {
         assert_eq!(runtime_base_with(&lookup(&[]), tmp.clone()), tmp);
     }
 
+    /// A run given up on (an error reading its output) drops the agent before [`Running`]: what it started goes too
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_run_given_up_on_leaves_nothing_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = Agents::new_in(Path::new("/nonexistent/ctl.sock"), dir.path()).unwrap();
+        let mut child = agent_command(Backend::Claude, Path::new("cmd.exe"))
+            .args(["/c", "ping -n 30 127.0.0.1 & rem"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let running = Running { agents: &agents, pid: child.id(), waited: false };
+        let mut out = child.stdout.take().unwrap();
+        // ping's first output: it runs
+        tokio::io::AsyncReadExt::read_u8(&mut out).await.unwrap();
+        drop(child);
+        drop(running);
+        // the pipe ends once nobody holds its other end
+        let mut rest = Vec::new();
+        let end = tokio::io::AsyncReadExt::read_to_end(&mut out, &mut rest);
+        tokio::time::timeout(Duration::from_secs(10), end).await.expect("ping still runs").unwrap();
+    }
+
     /// True if `pid` is still running (non-zombie on Linux; `kill(pid, 0) == 0` elsewhere).
+    #[cfg(unix)]
     fn pid_running(pid: libc::pid_t) -> bool {
         if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             let rest = stat.rsplit_once(')').map_or("", |(_, r)| r);
@@ -1353,6 +1487,7 @@ mod tests {
         unsafe { libc::kill(pid, 0) == 0 }
     }
 
+    #[cfg(unix)]
     async fn read_grandchild_pid(path: &Path) -> libc::pid_t {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
@@ -1366,6 +1501,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn agent_child_with_grandchild_holding_stdout_finishes_within_drain_timeout_and_cleans_group() {
         let temp = tempfile::tempdir().unwrap();
@@ -1421,6 +1557,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn agent_child_normal_exit_cleans_detached_grandchild_in_process_group() {
         let temp = tempfile::tempdir().unwrap();

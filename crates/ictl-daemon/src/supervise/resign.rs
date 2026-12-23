@@ -984,6 +984,7 @@ mod tests {
             .await;
     }
 
+    #[cfg(unix)]
     fn fake_device(d: &crate::core::tests::TestDaemon, udid: &str) -> ictl_device::Device {
         let ep = ictl_device::Endpoint {
             udid: udid.into(),
@@ -998,6 +999,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     fn fake_signed(
         team_id: &str,
         bundle_id: &str,
@@ -1020,6 +1022,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn seed_adopt(d: &crate::core::tests::TestDaemon, udid: &str) {
         crate::adopt::write(
             &d.cfg.adopt_dir(),
@@ -1041,6 +1044,7 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn apply_resign_outcome_records_persisted_state_clears_dedup_resets_backoff_and_forgets_detached_when_current()
      {
@@ -1126,6 +1130,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn apply_resign_outcome_does_not_clobber_other_device_when_switched_mid_resign() {
         const UDID_A: &str = "00008130-00RESIGN0000000A";
@@ -1182,6 +1187,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn apply_resign_outcome_records_bilingual_failure_without_overwriting_profile_or_clearing_dedup() {
         const UDID: &str = "00008130-00RESIGN0000000E";
@@ -1232,6 +1238,7 @@ mod tests {
         assert!(crate::adopt::read(&d.cfg.adopt_dir(), UDID).unwrap().is_some());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn resign_now_preflight_short_circuits_without_touching_signing_or_network() {
         const UDID: &str = "00008130-00RESIGN0000000P";

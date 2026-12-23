@@ -103,10 +103,10 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
         let socket = temp.path().join("daemon.sock");
         let state_path = temp.path().join("mcp-devices.json");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
 
         let current_device = Arc::new(Mutex::new(("PHONE-A".to_owned(), "iPhone".to_owned(), "usb:1".to_owned())));
         let current_srv = current_device.clone();

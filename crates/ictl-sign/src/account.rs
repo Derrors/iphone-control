@@ -132,6 +132,10 @@ impl AccountDir {
     /// address. `Ok(false)`: there is no provisioned state to confirm
     pub async fn confirm_anisette_origin(&self) -> Result<bool> {
         let url = self.anisette_address();
+        // the state is written again: its 0600 isn't kept on Windows
+        if cfg!(windows) {
+            crate::restrict_dir(&self.dir)?;
+        }
         omnisette::state_file::confirm_origin(&self.dir, &url).await.map_err(|e| SignError::Transient(e.to_string()))
     }
 
@@ -458,7 +462,7 @@ mod tests {
     /// The vendored account store writes `accounts.json` whole and private (vendor tests aren't run, so here)
     #[test]
     fn the_account_store_replaces_its_file_whole_and_private() {
-        use std::os::unix::fs::PermissionsExt;
+        use ictl_fs::unixfs::PermissionsExt;
         let (_, tmp) = acct(false);
         let dir = tmp.path();
         let path = dir.join("accounts.json");
@@ -495,7 +499,7 @@ mod tests {
     /// The vendored omnisette state writer replaces `state.plist` whole and private (vendor tests aren't run, so here)
     #[tokio::test]
     async fn the_anisette_state_is_replaced_whole_and_private() {
-        use std::os::unix::fs::PermissionsExt;
+        use ictl_fs::unixfs::PermissionsExt;
         let (a, tmp) = acct(true);
         let dir = tmp.path();
         let path = dir.join("state.plist");

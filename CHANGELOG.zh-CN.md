@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-23
+
+新增实验性 Windows 11 源码编译运行支持，修复 `install.sh` 安装版升级 404、iOS 27+ 前台 App 短暂卡顿误重启及控制台任务控制失败状态错乱。
+
+### 新功能
+
+- 实验性支持在 Windows 11 上从源码编译运行（MSYS2 UCRT64）：守护进程、CLI、MCP 服务（stdio 与 HTTP）、浏览器控制台和 AI 任务可通过苹果设备服务（「Apple 设备」应用或 iTunes）经 USB 控制手机。目前暂不提供 Windows 预编译包、安装脚本、后台服务、自更新（`update` 仅支持 `check`）和命名实例；Windows 上的 Wi-Fi、iPad 以及 iOS 26 及更早版本（WDA 与签名）尚未实测（#428）。
+
 ### 修复
 
 - 用 `install.sh` 安装的 `iphone-control update` 恢复可用：0.2.3 到 0.5.3 请求的签名清单文件名在发布里不存在，升级以 404 失败。以后的发布同时带上这个文件名，这些版本也能升级（#424）。
@@ -714,7 +722,8 @@ Linux 上也能经 Wi-Fi 控制；iOS 17–26 的 iPhone 和 iPad 也能经 Wi-F
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.4...HEAD
+[0.5.4]: https://github.com/Derrors/iphone-control/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/Derrors/iphone-control/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/Derrors/iphone-control/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/Derrors/iphone-control/compare/v0.5.0...v0.5.1

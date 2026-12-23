@@ -6,6 +6,14 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-23
+
+Experimental Windows 11 support from source, `install.sh` updater 404 fix, iOS 27+ busy-app tolerance, and safer viewer task controls.
+
+### New
+
+- Experimental Windows 11 support when built from source (MSYS2 UCRT64): the daemon, CLI, MCP server (stdio and HTTP), control page and AI tasks run over USB through Apple's device service (Apple Devices app or iTunes). Prebuilt Windows packages, installers, background services, self-update (`update` is `check`-only) and named instances are not included yet; Wi-Fi, iPad, and iOS 26 or earlier (WDA and signing) are untested on Windows (#428).
+
 ### Fixes
 
 - `iphone-control update` works again for installations made with `install.sh`: 0.2.3 to 0.5.3 asked for the signed manifest under a name no release has, and stopped with a 404. Releases now carry it under that name too, so those versions can update (#424).
@@ -714,7 +722,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.4...HEAD
+[0.5.4]: https://github.com/Derrors/iphone-control/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/Derrors/iphone-control/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/Derrors/iphone-control/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/Derrors/iphone-control/compare/v0.5.0...v0.5.1

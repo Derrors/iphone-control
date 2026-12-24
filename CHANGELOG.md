@@ -18,6 +18,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - `iphone_launch_app` and `iphone_terminate_app` now resolve common English, Simplified Chinese, and Traditional Chinese aliases for installed Apple system apps (such as `Photos`/`相册` and `Settings`/`设置`) (#430).
 - `iphone_launch_app` now skips relaunching when the target app is already in the foreground with no blocking alert (#430).
 
+### Fixes
+
+- `iphone-control login` no longer fails with HTTP 503 (or SRP `-29004`/403 environment errors) from `gsa.apple.com` when the anisette identity uses the rejected `macOS` spelling or an outdated Mac OS X release; refused identities are replaced with one consistent current Mac client-info/User-Agent pair (#432).
+
 ## [0.5.4] - 2026-12-23
 
 Experimental Windows 11 support from source, `install.sh` updater 404 fix, iOS 27+ busy-app tolerance, and safer viewer task controls.

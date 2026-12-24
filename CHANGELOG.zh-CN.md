@@ -18,6 +18,10 @@
 - `iphone_launch_app` 与 `iphone_terminate_app` 支持常见 Apple 系统 App 的英/简/繁别名解析（如 `Photos`/`相册`、`Settings`/`设置`）（#430）。
 - `iphone_launch_app` 目标 App 已在前台且无阻挡弹窗时直接返回，不再重复启动（#430）。
 
+### 修复
+
+- 修复 `iphone-control login` 在 anisette 身份使用被拒的 `macOS` 拼写或过旧 Mac OS X 版本时，被 `gsa.apple.com` 以 HTTP 503 / SRP `-29004` / 403 拒绝的问题：被拒身份统一替换为一套一致的当前 Mac client-info 与 User-Agent（#432）。
+
 ## [0.5.4] - 2026-12-23
 
 新增实验性 Windows 11 源码编译运行支持，修复 `install.sh` 安装版升级 404、iOS 27+ 前台 App 短暂卡顿误重启及控制台任务控制失败状态错乱。

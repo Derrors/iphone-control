@@ -228,13 +228,22 @@ impl AnisetteClient {
         let url = url.trim_end_matches('/').to_string();
         let path = format!("{}/v3/client_info", url);
         let http_client = make_reqwest(is_loopback_url(&url))?;
-        let client_info = http_client
+        let mut client_info = http_client
             .get(path)
             .send()
             .await?
             .error_for_status()?
             .json::<AnisetteClientInfo>()
             .await?;
+        // iphone-control (#432): Apple's SRP endpoint 503s the "macOS" OS spelling and refuses old Mac OS X
+        // identities at the 2FA endpoints. Normalize the remote identity once here so provisioning, the anisette
+        // headers and the SRP login all use the accepted form.
+        let (normalized, user_agent) =
+            crate::adi_proxy::normalize_remote_identity(&client_info.client_info);
+        client_info.client_info = normalized;
+        if let Some(ua) = user_agent {
+            client_info.user_agent = ua;
+        }
         Ok(AnisetteClient { client_info, url })
     }
 

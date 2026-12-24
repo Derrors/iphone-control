@@ -122,8 +122,55 @@ pub trait ConfigurableADIProxy: ADIProxy {
 }
 
 pub const AKD_USER_AGENT: &str = "akd/1.0 CFNetwork/808.1.4";
+// Apple's SRP endpoint answers HTTP 503 when the OS token is spelled "macOS"; the historical
+// "Mac OS X" spelling is accepted (iphone-control #432, claration/Impactor#305). The lookup endpoint
+// tolerated "macOS;13.1", but the accepted spelling is used here too.
 pub const LOOKUP_CLIENT_INFO: &str =
-    "<MacBookPro13,2> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+    "<MacBookPro13,2> <Mac OS X;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+
+/// A current Mac identity substituted only when a remote anisette server hands back an identity Apple now
+/// refuses outright: an old `Mac OS X` major (< 11) gets through SRP but is answered 403 on the 2FA endpoints.
+/// Keep the OS written "Mac OS X" (SRP 503s on "macOS"). This is a point-in-time identity from Impactor#305;
+/// it may need bumping when Apple tightens identity checks again.
+pub const CURRENT_MAC_CLIENT_INFO: &str =
+    "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+pub const CURRENT_MAC_USER_AGENT: &str = "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0";
+
+/// Returns the middle `<os;version;build>` field of a three-field `<model> <os> <client>` client info.
+fn os_segment(client_info: &str) -> Option<&str> {
+    client_info.split("> <").nth(1)
+}
+
+/// Whether the remote identity is one Apple now refuses:
+/// - OS token spelled `macOS`: SRP init answers 503 (the accepted spelling is `Mac OS X`);
+/// - `Mac OS X` major < 11: passes SRP but is answered 403 on the 2FA `/auth*` endpoints.
+/// Unknown / unparseable identities are left untouched.
+pub fn is_refused_mac(client_info: &str) -> bool {
+    let Some(os) = os_segment(client_info) else {
+        return false;
+    };
+    let mut fields = os.split(';');
+    match fields.next() {
+        Some("macOS") => true,
+        Some("Mac OS X") => fields
+            .next()
+            .and_then(|version| version.split('.').next())
+            .and_then(|major| major.parse::<u32>().ok())
+            .is_some_and(|major| major < 11),
+        _ => false,
+    }
+}
+
+/// Normalizes a remote anisette identity before it is sent to Apple. Refused `macOS`/old identities are replaced
+/// with one known-consistent current Mac client-info + User-Agent pair (the spelling alone leaves a stale server UA
+/// that can trip SRP `-29004` environment mismatch); other identities pass through.
+pub fn normalize_remote_identity(client_info: &str) -> (String, Option<String>) {
+    if is_refused_mac(client_info) {
+        return (CURRENT_MAC_CLIENT_INFO.to_owned(), Some(CURRENT_MAC_USER_AGENT.to_owned()));
+    }
+    (client_info.to_owned(), None)
+}
+
 pub const DS_ID: i64 = -2;
 pub const IDENTIFIER_LENGTH: usize = 16;
 pub type Identifier = [u8; IDENTIFIER_LENGTH];

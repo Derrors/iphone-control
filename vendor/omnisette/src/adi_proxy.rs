@@ -122,8 +122,76 @@ pub trait ConfigurableADIProxy: ADIProxy {
 }
 
 pub const AKD_USER_AGENT: &str = "akd/1.0 CFNetwork/808.1.4";
+// Apple's SRP endpoint answers HTTP 503 when the OS token is spelled "macOS"; the historical
+// "Mac OS X" spelling is accepted (iphone-control #432, claration/Impactor#305). The lookup endpoint
+// tolerated "macOS;13.1", but the accepted spelling is used here too.
 pub const LOOKUP_CLIENT_INFO: &str =
-    "<MacBookPro13,2> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+    "<MacBookPro13,2> <Mac OS X;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+
+/// A current Mac identity substituted only when a remote anisette server hands back an identity Apple now
+/// refuses outright: an old `Mac OS X` major (< 11) gets through SRP but is answered 403 on the 2FA endpoints.
+/// Keep the OS written "Mac OS X" (SRP 503s on "macOS"). This is a point-in-time identity from Impactor#305;
+/// it may need bumping when Apple tightens identity checks again.
+pub const CURRENT_MAC_CLIENT_INFO: &str =
+    "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+pub const CURRENT_MAC_USER_AGENT: &str = "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0";
+
+/// Returns the middle `<os;version;build>` field of a three-field `<model> <os> <client>` client info.
+fn os_segment(client_info: &str) -> Option<&str> {
+    client_info.split("> <").nth(1)
+}
+
+/// Rewrites a rejected `macOS` OS token to the accepted `Mac OS X` spelling while preserving the rest of the
+/// server-provided identity (model, version, build, client). `None` when the shape is not the expected three fields
+/// or the OS token is already something else; callers then leave the string untouched.
+pub fn normalize_macos_spelling(client_info: &str) -> Option<String> {
+    let mut fields = client_info.split("> <");
+    let model = fields.next()?;
+    let os = fields.next()?;
+    let client = fields.next()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    let mut os_fields = os.split(';');
+    if os_fields.next()? != "macOS" {
+        return None;
+    }
+    let rest: Vec<&str> = os_fields.collect();
+    if rest.is_empty() {
+        return None;
+    }
+    Some(format!("{model}> <Mac OS X;{}> <{client}", rest.join(";")))
+}
+
+/// Whether the identity is an old `Mac OS X` release (major < 11) that passes SRP but is refused at the 2FA
+/// endpoints. Unknown / unparseable identities are not treated as legacy.
+pub fn is_legacy_mac_os_x(client_info: &str) -> bool {
+    let Some(os) = os_segment(client_info) else {
+        return false;
+    };
+    let mut fields = os.split(';');
+    match fields.next() {
+        Some("Mac OS X") => fields
+            .next()
+            .and_then(|version| version.split('.').next())
+            .and_then(|major| major.parse::<u32>().ok())
+            .is_some_and(|major| major < 11),
+        _ => false,
+    }
+}
+
+/// Normalizes a remote anisette identity before it is sent to Apple. Returns the client info to use and, when the
+/// whole identity was replaced, a matching User-Agent override (`None` keeps the server-provided UA).
+pub fn normalize_remote_identity(client_info: &str) -> (String, Option<String>) {
+    if is_legacy_mac_os_x(client_info) {
+        return (CURRENT_MAC_CLIENT_INFO.to_owned(), Some(CURRENT_MAC_USER_AGENT.to_owned()));
+    }
+    match normalize_macos_spelling(client_info) {
+        Some(normalized) => (normalized, None),
+        None => (client_info.to_owned(), None),
+    }
+}
+
 pub const DS_ID: i64 = -2;
 pub const IDENTIFIER_LENGTH: usize = 16;
 pub type Identifier = [u8; IDENTIFIER_LENGTH];

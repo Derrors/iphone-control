@@ -1287,4 +1287,27 @@ mod tests {
         assert_eq!(acct.get_name(), ("Ada".into(), String::new()));
         assert!(matches!(acct.get_app_token("com.apple.gs.xcode.auth").await, Err(plume_core::Error::Parse)));
     }
+
+    // iphone-control #432 / claration/Impactor#305: Apple's SRP endpoint answers 503 when the OS token is spelled
+    // "macOS"; the historical "Mac OS X" spelling is accepted. Remote anisette servers still return the rejected
+    // spelling, so the identity is normalized before it reaches GsService2.
+    #[test]
+    fn anisette_identity_uses_accepted_mac_os_x_spelling() {
+        let modern = "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+        let (info, ua) = omnisette::adi_proxy::normalize_remote_identity(modern);
+        assert_eq!(info, "<Mac15,7> <Mac OS X;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>");
+        assert!(ua.is_none(), "spelling-only fix keeps the server UA");
+
+        // An old Mac OS X 10.x identity passes SRP but is refused at the 2FA endpoints: swap the whole identity.
+        let legacy = "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+        let (info, ua) = omnisette::adi_proxy::normalize_remote_identity(legacy);
+        assert_eq!(info, omnisette::adi_proxy::CURRENT_MAC_CLIENT_INFO);
+        assert_eq!(ua.as_deref(), Some(omnisette::adi_proxy::CURRENT_MAC_USER_AGENT));
+
+        // Already-accepted identities and malformed strings pass through.
+        let ok = "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+        assert_eq!(omnisette::adi_proxy::normalize_remote_identity(ok).0, ok);
+        assert_eq!(omnisette::adi_proxy::normalize_remote_identity("garbage").0, "garbage");
+        assert!(omnisette::adi_proxy::LOOKUP_CLIENT_INFO.contains("<Mac OS X;"));
+    }
 }

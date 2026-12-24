@@ -1082,8 +1082,8 @@ fn match_and_redact_url(line: &str, i: usize) -> Option<(usize, String, bool)> {
         }
     }
 
-    // Separate path, query, and fragment: keep path (still scrubbed by caller? No, redact IPs/UDIDs? Keep path simple),
-    // replace query with `?<redacted>`, drop `#fragment`.
+    // Separate path, query, and fragment: scrub sensitive tokens inside the path without recursing into URL matching,
+    // replace query with `?<redacted>`, and drop `#fragment`.
     let (path_and_query, has_frag) = match tail.split_once('#') {
         Some((pq, _)) => (pq, true),
         None => (tail, false),
@@ -1093,17 +1093,31 @@ fn match_and_redact_url(line: &str, i: usize) -> Option<(usize, String, bool)> {
     }
     match path_and_query.split_once('?') {
         Some((path, _query)) => {
-            out.push_str(path);
+            let (clean_path, _path_changed) = redact_url_path(path);
+            out.push_str(&clean_path);
             out.push_str("?<redacted>");
             changed = true;
         }
-        None => out.push_str(path_and_query),
+        None => {
+            let (clean_path, path_changed) = redact_url_path(path_and_query);
+            out.push_str(&clean_path);
+            changed |= path_changed;
+        }
     }
 
     Some((end, out, changed))
 }
 
+fn redact_url_path(path: &str) -> (String, bool) {
+    let (clean, changed) = redact_line_inner(path, false);
+    if let Some(rest) = clean.strip_prefix('~') { (format!("/~{rest}"), changed) } else { (clean, changed) }
+}
+
 fn redact_line(line: &str) -> (String, bool) {
+    redact_line_inner(line, true)
+}
+
+fn redact_line_inner(line: &str, scan_urls: bool) -> (String, bool) {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
@@ -1111,7 +1125,7 @@ fn redact_line(line: &str) -> (String, bool) {
 
     while i < bytes.len() {
         let prev_char = line[..i].chars().next_back();
-        if let Some((len, url_out, url_changed)) = match_and_redact_url(line, i) {
+        if scan_urls && let Some((len, url_out, url_changed)) = match_and_redact_url(line, i) {
             out.push_str(&url_out);
             i += len;
             changed |= url_changed;
@@ -1306,6 +1320,12 @@ ERR Can't reach 00008130-001A2B3C4D5E6F78 at 10.20.30.40 via /Users/alice/ctl.so
         assert!(!out.contains("alice") && !out.contains("abc123") && !out.contains("sample") && !out.contains("#frag"));
         assert!(out.contains("URL2 http://<ip>:6969/v1?<redacted>"), "{out}");
         assert!(out.contains("0000…6F78") && out.contains("<ip>") && out.contains("~/ctl.sock"), "{out}");
+
+        let path_url = "https://host.example.com/Users/alice/devices/00008130-001A2B3C4D5E6F78/log";
+        let (path_out, path_changed) = redact_report(path_url);
+        assert!(path_changed, "{path_out}");
+        assert_eq!(path_out, "https://host.example.com/~/devices/0000…6F78/log");
+        assert!(!path_out.contains("alice") && !path_out.contains("00008130-001A2B3C4D5E6F78"));
 
         let win = r"Config C:\Users\alice\.config\iphone-control\env and D:/Users/bob/data";
         let (win_out, win_changed) = redact_report(win);

@@ -755,6 +755,7 @@ impl Daemon {
 
         // a check the page repeats anyway: only while nothing else wants the phone ([`ictl_protocol::BACKGROUND`])
         let background = ctx.background
+            && !req.is_device_action()
             && matches!(
                 req,
                 Request::Status
@@ -865,7 +866,7 @@ impl Daemon {
                             view,
                             ctx.watched,
                             &mut may_continue,
-                            None,
+                            sensitive_guard,
                             &mut tap_ask,
                         )),
                     );

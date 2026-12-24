@@ -3630,6 +3630,37 @@ async fn sensitive_action_guard_confirms_in_task_and_respects_rejection_and_togg
                 assert!(msg.contains("count"), "expected tap count preflight error, got: {msg}");
                 assert!(!msg.contains("用户不同意") && !msg.contains("didn't allow"));
             }
+
+            // 8. A background-flagged TapElement on a sensitive target must never bypass the guard.
+            {
+                let (d, _ops, _ipa) = simulated_phone_daemon("sensitive-bg-tap-el");
+                {
+                    let mut g = d.inner.lock().await;
+                    g.cache.unlocked_at = Some(Instant::now());
+                    g.cache.elements = Some((Instant::now(), pay_nested_tree()));
+                }
+                let (task, token) =
+                    d.tasks.open("后台标志敏感点击测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
+                let req = Request::TapElement {
+                    text: "极速支付".into(),
+                    index: 0,
+                    max_age_ms: 5000,
+                    scroll: None,
+                    selector: ElementSelector::default(),
+                };
+                let d2 = d.clone();
+                let req2 = req.clone();
+                let task_fut = tokio::task::spawn_local(async move {
+                    let ctx = CallCtx { task: Some(token), background: true, ..Default::default() };
+                    d2.handle(req2, Instant::now(), ctx).await
+                });
+                answer_pending_confirm(&d, task.id(), false).await;
+                let resp = tokio::time::timeout(Duration::from_secs(2), task_fut).await.unwrap().unwrap();
+                assert!(matches!(resp, Response::Error { .. }), "background TapElement must be blocked: {resp:?}");
+                assert_eq!(resp.delivery(&req), Delivery::NotSent);
+                assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight));
+                assert_eq!(task_state_of(&d, task.id()), "running");
+            }
         })
         .await;
 }

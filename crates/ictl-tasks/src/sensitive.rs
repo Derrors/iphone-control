@@ -49,7 +49,8 @@ const IGNORED_KINDS: &[&str] = &["key", "keyboard", "textfield", "textview", "se
 
 const NON_KEY_IGNORED_KINDS: &[&str] = &["keyboard", "textfield", "textview", "searchfield", "securetextfield"];
 
-const EXCLUSION_SUBSTRINGS: &[&str] = &[
+// Hard exclusions that are never destructive actions, even when they also contain a risk keyword.
+const HARD_EXCLUSION_SUBSTRINGS: &[&str] = &[
     // Chinese
     "验证码",
     "校验码",
@@ -63,14 +64,6 @@ const EXCLUSION_SUBSTRINGS: &[&str] = &[
     "关闭",
     "停用",
     "取消",
-    "设置",
-    "管理",
-    "查看",
-    "了解",
-    "记录",
-    "明细",
-    "账单",
-    "历史",
     "删除线",
     "已删除",
     "最近删除",
@@ -82,17 +75,20 @@ const EXCLUSION_SUBSTRINGS: &[&str] = &[
     "resend",
     "sent",
     "sending",
-    "settings",
-    "manage",
     "turn off",
     "disable",
     "cancel",
-    "history",
-    "receipt",
-    "about",
     "recently deleted",
     "deleted",
     "wallet & apple pay",
+];
+
+// Navigation / settings / history exclusions checked only after high-confidence destructive action phrases,
+// so labels like "抹掉所有内容和设置" or "Erase All Content and Settings" are never suppressed.
+const NAVIGATION_EXCLUSION_SUBSTRINGS: &[&str] = &[
+    // Chinese
+    "设置", "管理", "查看", "了解", "记录", "明细", "账单", "历史", // English (lowercase)
+    "settings", "manage", "history", "receipt", "about",
 ];
 
 const PAYMENT_PHRASES: &[&str] = &[
@@ -140,7 +136,8 @@ const PAYMENT_EXACT: &[&str] = &["支付", "付款", "转账", "结账", "结算
 
 const PAYMENT_AMOUNT_PREFIXES: &[&str] = &["支付", "付款", "pay"];
 
-const DELETION_PHRASES: &[&str] = &[
+// Action-specific destructive phrases that must still trigger even if they contain "设置"/"settings"/"记录"/"history".
+const HIGH_CONFIDENCE_DELETION_PHRASES: &[&str] = &[
     // Chinese
     "永久删除",
     "彻底删除",
@@ -148,26 +145,47 @@ const DELETION_PHRASES: &[&str] = &[
     "删除账号",
     "注销账号",
     "清空聊天记录",
+    "清除历史记录",
     "清空全部",
     "删除全部",
     "清除所有",
     "抹掉所有内容",
+    "抹掉此",
     "恢复出厂",
-    "解散群聊",
-    "移出群聊",
+    "还原所有设置",
+    "重置所有设置",
+    "还原网络设置",
+    "重置网络设置",
+    "还原位置与隐私",
+    "还原主屏幕",
+    "还原键盘",
+    "确认还原",
+    "确认重置",
     // English (lowercase)
     "delete permanently",
     "permanently delete",
     "confirm delete",
     "delete account",
+    "remove account",
     "delete all",
     "clear all",
+    "clear history",
     "erase all",
-    "remove account",
+    "erase this",
     "factory reset",
+    "reset all settings",
+    "reset network settings",
+    "reset settings",
+    "reset location",
+    "reset home screen",
+    "reset keyboard",
+    "confirm reset",
 ];
 
-const DELETION_EXACT: &[&str] = &["删除", "清空", "注销", "移除", "delete", "erase", "destroy"];
+const DELETION_PHRASES: &[&str] = &["解散群聊", "移出群聊"];
+
+const DELETION_EXACT: &[&str] =
+    &["删除", "清空", "注销", "移除", "还原", "重置", "抹掉", "delete", "erase", "destroy", "reset"];
 
 const MESSAGE_PHRASES: &[&str] = &[
     // Chinese
@@ -266,7 +284,15 @@ pub fn classify_sensitive_text(element_kind: Option<&str>, text: &str) -> Option
         }
     }
 
-    if EXCLUSION_SUBSTRINGS.iter().any(|p| lower.contains(p)) {
+    if HARD_EXCLUSION_SUBSTRINGS.iter().any(|p| lower.contains(p)) {
+        return None;
+    }
+
+    if HIGH_CONFIDENCE_DELETION_PHRASES.iter().any(|p| lower.contains(p)) {
+        return Some(SensitiveMatch { kind: SensitiveKind::Deletion, matched: trimmed.to_owned() });
+    }
+
+    if NAVIGATION_EXCLUSION_SUBSTRINGS.iter().any(|p| lower.contains(p)) {
         return None;
     }
 
@@ -411,6 +437,49 @@ mod tests {
         let long_desc = "通过iPhone在线上、App中和任何支持免接触式支付的地方使用Apple Pay付款，无需解锁设备。";
         assert!(long_desc.chars().count() > MAX_TEXT_CHARS);
         assert_eq!(classify_sensitive_text(Some("StaticText"), long_desc), None);
+    }
+
+    #[test]
+    fn destructive_reset_and_clear_history_actions_are_not_suppressed_by_settings_exclusion() {
+        for text in [
+            "抹掉所有内容和设置",
+            "Erase All Content and Settings",
+            "还原所有设置",
+            "重置所有设置",
+            "还原网络设置",
+            "Reset All Settings",
+            "Reset Network Settings",
+            "恢复出厂设置",
+            "Factory Reset",
+            "确认还原",
+            "还原",
+            "重置",
+            "Reset",
+            "Confirm Reset",
+            "清空聊天记录",
+            "清除历史记录",
+            "Clear History",
+        ] {
+            assert_eq!(
+                classify_sensitive_text(Some("Button"), text).map(|m| m.kind),
+                Some(SensitiveKind::Deletion),
+                "expected Deletion for {text:?}"
+            );
+        }
+
+        for text in [
+            "Apple Pay 设置",
+            "免密支付设置",
+            "Wallet & Apple Pay",
+            "钱包与Apple Pay",
+            "取消还原",
+            "取消删除",
+            "Cancel Reset",
+            "传输或还原 iPhone",
+            "查看历史记录",
+        ] {
+            assert_eq!(classify_sensitive_text(Some("Button"), text), None, "unexpected match for {text:?}");
+        }
     }
 
     #[test]

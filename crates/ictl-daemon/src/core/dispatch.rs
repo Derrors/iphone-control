@@ -1060,6 +1060,7 @@ impl Daemon {
                     .map(|()| Response::text_with("", outcome))
                     .unwrap_or_else(|e| e);
             }
+            Request::Keys { keys } => self.keys(g, keys).await.map(|()| String::new()),
             Request::ListApps { include_system } => self.list_apps(g, include_system).await.map(|a| {
                 let visible: Vec<&ictl_device::AppInfo> = ictl_device::apps::visible_apps(&a).collect();
                 let apps = visible
@@ -1194,6 +1195,7 @@ pub(super) fn lane(req: &Request) -> Lane {
         | Request::ReplaceText { .. }
         | Request::PressButton { .. }
         | Request::Touch { .. }
+        | Request::Keys { .. }
         | Request::ListApps { .. }
         | Request::LaunchApp { .. }
         | Request::TerminateApp { .. }
@@ -1491,6 +1493,20 @@ pub(super) fn check_request(req: &Request) -> Result<(), String> {
                 "a gesture takes 1 to {} points, with valid numbers",
                 crate::protocol::MAX_SEQUENCE_POINTS
             ));
+        }
+        Request::Keys { keys } if !(1..=crate::protocol::MAX_KEYS).contains(&keys.len()) => {
+            return Err(ictl_l10n::trf!(
+                "一次要发 1 到 {} 个按键",
+                "keys takes 1 to {} key presses",
+                crate::protocol::MAX_KEYS
+            ));
+        }
+        Request::Keys { keys } if !keys.iter().all(crate::protocol::KeyChord::is_valid) => {
+            return Err(ictl_l10n::tr!(
+                "key 要是 HID 键盘用途码 4 到 231，modifiers 要是 224 到 231，不能重复，也不能和 key 相同",
+                "key must be a HID keyboard usage from 4 to 231, and modifiers from 224 to 231, each once and not the key itself"
+            )
+            .into());
         }
         Request::PressButton { button } if ictl_device::hid::Button::parse(button).is_none() => {
             return Err(ictl_l10n::tr!(

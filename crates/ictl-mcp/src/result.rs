@@ -25,6 +25,7 @@ pub fn wants_alert_check(req: &Request) -> bool {
         // the web viewer's finger isn't an MCP tool; the person watching sees any alert
         Request::PressButton { .. }
         | Request::Touch { .. }
+        | Request::Keys { .. }
         | Request::TerminateApp { .. }
         | Request::SelectDevice { .. }
         | Request::InstallApp { .. }

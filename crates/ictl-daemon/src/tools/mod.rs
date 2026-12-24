@@ -1105,6 +1105,33 @@ mod tests {
         }
     }
 
+    /// Below iOS 27 live keys say what they need, whether WDA is up or not: not that WDA is down
+    #[tokio::test]
+    async fn live_keys_below_ios_27_say_so() {
+        let d = crate::core::tests::test_daemon("keys-no-hid");
+        let mut g = d.inner.lock().await;
+        g.conn.info = Some(ictl_device::DeviceInfo { product_version: "26.7.3".into(), ..Default::default() });
+        for state in [crate::machine::DeviceState::Ready, crate::machine::DeviceState::WdaStarting { last_error: None }]
+        {
+            g.conn.state = state;
+            for (lang, want) in [(ictl_l10n::Lang::En, "need iOS 27"), (ictl_l10n::Lang::Zh, "需要 iOS 27")] {
+                let keys = vec![crate::protocol::KeyChord { key: 0x04, modifiers: vec![] }];
+                let e = ictl_l10n::scope(lang, d.keys(&mut g, keys)).await.unwrap_err();
+                assert!(
+                    matches!(
+                        &e,
+                        Error::Action {
+                            delivery: crate::protocol::Delivery::NotSent,
+                            stage: crate::protocol::FailureStage::Preflight,
+                            message,
+                        } if message.contains(want) && !message.contains("WDA")
+                    ),
+                    "{e:?}"
+                );
+            }
+        }
+    }
+
     /// Without WDA, a device below iOS 27 gets the usual "no HID fallback" for taps, swipes and a finger, at once:
     /// not an orientation error after a screenshot (iPad mini 5, iPadOS 26: "turn it to portrait")
     #[tokio::test]

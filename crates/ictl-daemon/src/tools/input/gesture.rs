@@ -214,6 +214,20 @@ impl Daemon {
         self.send_touch(g, phase, x, y).await
     }
 
+    /// Keys from the user's own keyboard ([`crate::protocol::Request::Keys`]). On purpose without `ensure_unlocked`:
+    /// this is how someone types the passcode on the lock screen from a mirroring window
+    pub(crate) async fn keys(&self, g: &mut Inner, keys: Vec<crate::protocol::KeyChord>) -> crate::error::Result<()> {
+        // said here, as `hid` would say that WDA is down, also when it is up
+        if !self.after_wda(g).has_hid() {
+            return Err(Error::preflight(ictl_l10n::tr!(
+                "实时按键需要 iOS 27 或更高版本",
+                "Live key presses need iOS 27 or later"
+            )));
+        }
+        let keys = keys.into_iter().map(|k| (k.key, k.modifiers)).collect();
+        self.hid_do(g, move |h| Box::pin(h.type_usages(keys, Duration::from_millis(4)))).await
+    }
+
     pub(in crate::tools) async fn send_touch(
         &self,
         g: &mut Inner,

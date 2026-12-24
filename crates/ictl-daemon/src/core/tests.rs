@@ -979,6 +979,12 @@ fn the_app_in_front_is_judged_again_without_asking() {
 /// Requests that can't run are refused before they take the device lock and drop the cached tree
 #[test]
 fn hopeless_requests_are_refused_up_front() {
+    let keys = |keys: &[(u64, &[u64])]| Request::Keys {
+        keys: keys
+            .iter()
+            .map(|(key, modifiers)| crate::protocol::KeyChord { key: *key, modifiers: modifiers.to_vec() })
+            .collect(),
+    };
     let bad = [
         Request::Tap { x: 1.0, y: 1.0, count: 0 },
         Request::Tap { x: 1.0, y: 1.0, count: crate::protocol::MAX_TAP_COUNT + 1 },
@@ -989,6 +995,15 @@ fn hopeless_requests_are_refused_up_front() {
         Request::TapSequence { points: vec![(1.0, 1.0); crate::protocol::MAX_SEQUENCE_POINTS + 1] },
         Request::TapSequence { points: vec![(1.0, f64::NAN)] },
         Request::PressButton { button: "power".into() },
+        keys(&[]),
+        keys(&vec![(0x04, &[] as &[u64]); crate::protocol::MAX_KEYS + 1]),
+        keys(&[(0x03, &[])]),
+        keys(&[(0xE8, &[])]),
+        keys(&[(0x04, &[]), (0x04, &[0x05])]),
+        keys(&[(0x04, &[0xDF])]),
+        keys(&[(0x04, &[0xE8])]),
+        keys(&[(0x04, &[0xE1, 0xE3, 0xE1])]),
+        keys(&[(0xE1, &[0xE1])]),
     ];
     for r in bad {
         assert!(check_request(&r).is_err(), "{r:?}");
@@ -998,6 +1013,8 @@ fn hopeless_requests_are_refused_up_front() {
         Request::TapSequence { points: vec![(1.0, 1.0); crate::protocol::MAX_SEQUENCE_POINTS] },
         Request::PressButton { button: "home".into() },
         Request::PressButton { button: "volume_up".into() },
+        keys(&vec![(0x04, &[] as &[u64]); crate::protocol::MAX_KEYS]),
+        keys(&[(0x1D, &[0xE3, 0xE1]), (0xE7, &[]), (0x04, &[0xE0, 0xE7])]),
     ];
     for r in good {
         assert!(check_request(&r).is_ok(), "{r:?}");

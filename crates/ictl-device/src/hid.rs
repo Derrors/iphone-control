@@ -349,13 +349,13 @@ async fn surface_and_keys_ready<R: ReadWrite>(
 ///   yet; ONLY used by `close()` to send a harmless RELEASE if sample 0 was cancelled mid-write, and NEVER exposed via
 ///   [`HidSession::contact`] so a stalled/timed-out tunnel cannot trigger a phantom tap (`finish_at`) at the drag
 ///   start on the next session.
-/// - `held_modifier`: `KEY_LEFT_SHIFT`, `KEY_LEFT_ALT` or `KEY_LEFT_GUI` currently held down or potentially left down by a cancelled
-///   or failed keyboard call; released before the next keyboard call and on [`HidSession::close`].
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// - `held_modifier`: modifiers (in the order they were pressed) currently held down or potentially left down by a
+///   cancelled or failed keyboard call; released in reverse before the next keyboard call and on [`HidSession::close`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct InputRecovery {
     contact: Option<(u16, u16)>,
     tentative_contact: Option<(u16, u16)>,
-    held_modifier: Option<u64>,
+    held_modifier: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,10 +374,7 @@ impl InputRecovery {
     /// Consumes tracked recovery state into the ordered compensating events [`HidSession::close`] sends before stopping
     /// the media stream: modifier Up first, then a harmless finger RELEASE for either a confirmed or tentative contact.
     fn take_close_actions(&mut self) -> Vec<CloseAction> {
-        let mut actions = Vec::new();
-        if let Some(usage) = self.held_modifier.take() {
-            actions.push(CloseAction::ReleaseModifier(usage));
-        }
+        let mut actions: Vec<_> = self.held_modifier.drain(..).rev().map(CloseAction::ReleaseModifier).collect();
         let lift = self.contact.take().or(self.tentative_contact.take());
         self.tentative_contact = None;
         if let Some((x, y)) = lift {
@@ -642,12 +639,15 @@ impl HidSession {
         .await
     }
 
-    /// Keys by usage and modifier ([`Layout`]), `gap` after each: for a layout other than the US one of
-    /// [`Self::type_ascii`]
-    pub async fn type_usages(&mut self, keys: Vec<(u64, Option<u64>)>, gap: Duration) -> Result<()> {
+    /// Keys by usage, each with the modifiers it is pressed under (at most one from a [`Layout`], any number from the
+    /// user's own keyboard), `gap` between them: for a layout other than the US one of [`Self::type_ascii`]
+    pub async fn type_usages<M>(&mut self, keys: Vec<(u64, M)>, gap: Duration) -> Result<()>
+    where
+        M: IntoIterator<Item = u64> + Send,
+    {
         let d = Duration::from_secs(10) + Duration::from_millis(50 * keys.len() as u64);
         limit(ictl_l10n::text!("HID 输入", "HID typing"), d, async {
-            if keys.is_empty() && self.recovery.held_modifier.is_none() {
+            if keys.is_empty() && self.recovery.held_modifier.is_empty() {
                 return Ok(());
             }
             self.wait_indigo_ready().await;
@@ -657,7 +657,7 @@ impl HidSession {
     }
 
     async fn send_keys(&mut self, keys: Vec<(u64, bool)>) -> Result<()> {
-        if keys.is_empty() && self.recovery.held_modifier.is_none() {
+        if keys.is_empty() && self.recovery.held_modifier.is_empty() {
             return Ok(());
         }
         self.wait_indigo_ready().await;
@@ -812,44 +812,33 @@ async fn send_drag_samples<S: TouchSender>(
     Ok(())
 }
 
-/// Releases any modifier key (`KEY_LEFT_SHIFT` or `KEY_LEFT_GUI`) left recorded in `held_modifier` after an earlier
-/// cancelled or failed keyboard call on the same HID session.
-async fn release_held_modifier<S: KeySender>(held_modifier: &mut Option<u64>, sender: &mut S) -> Result<()> {
-    if let Some(usage) = *held_modifier {
-        sender.send_key(usage, ButtonState::Up).await?;
-        *held_modifier = None;
+/// Releases the modifiers recorded in `held_modifier`, last pressed first. Each one is tried even if another fails;
+/// those that failed stay recorded for the next keyboard call or [`HidSession::close`].
+async fn release_held_modifier<S: KeySender>(held_modifier: &mut Vec<u64>, sender: &mut S) -> Result<()> {
+    let mut result = Ok(());
+    for i in (0..held_modifier.len()).rev() {
+        match sender.send_key(held_modifier[i], ButtonState::Up).await {
+            Ok(()) => {
+                held_modifier.remove(i);
+            }
+            Err(e) => result = result.and(Err(e)),
+        }
     }
-    Ok(())
+    result
 }
 
-/// Sends a Command (`KEY_LEFT_GUI`) shortcut, releasing any previously held modifier first and recording
-/// `KEY_LEFT_GUI` in `held_modifier` across the Down..Up span so both mid-sequence errors and future cancellation
-/// are compensated on the next keyboard call or [`HidSession::close`].
+/// Sends a Command (`KEY_LEFT_GUI`) shortcut as one chord ([`send_chords_with`]).
 async fn send_command_shortcut_with<S: KeySender>(
-    held_modifier: &mut Option<u64>,
+    held_modifier: &mut Vec<u64>,
     key: u64,
     sender: &mut S,
 ) -> Result<()> {
-    release_held_modifier(held_modifier, sender).await?;
-    *held_modifier = Some(KEY_LEFT_GUI);
-    sender.send_key(KEY_LEFT_GUI, ButtonState::Down).await?;
-    let r = async {
-        sender.send_key(key, ButtonState::Down).await?;
-        sender.send_key(key, ButtonState::Up).await
-    }
-    .await;
-    let up = sender.send_key(KEY_LEFT_GUI, ButtonState::Up).await;
-    if up.is_ok() {
-        *held_modifier = None;
-    }
-    r?;
-    up
+    send_chords_with(held_modifier, vec![(key, [KEY_LEFT_GUI])], Duration::ZERO, sender).await
 }
 
-/// Sends keyboard keystrokes, releasing any previously held modifier first and tracking `KEY_LEFT_SHIFT` in
-/// `held_modifier` so both mid-sequence errors and future cancellation never leave Shift stuck down on the device.
+/// [`send_chords_with`] for keys that are pressed alone or under Shift.
 async fn send_keys_with<S: KeySender>(
-    held_modifier: &mut Option<u64>,
+    held_modifier: &mut Vec<u64>,
     keys: Vec<(u64, bool)>,
     delay: Duration,
     sender: &mut S,
@@ -858,37 +847,35 @@ async fn send_keys_with<S: KeySender>(
     send_chords_with(held_modifier, keys, delay, sender).await
 }
 
-/// [`send_keys_with`], each key with the one modifier it is pressed under, if any (Shift, or Option for what a
-/// layout keeps there), tracked in `held_modifier` the same way.
-async fn send_chords_with<S: KeySender>(
-    held_modifier: &mut Option<u64>,
-    keys: Vec<(u64, Option<u64>)>,
+/// Sends each key as an atomic chord: its modifiers down in order, the key down and up, the modifiers up in reverse;
+/// `delay` between chords. Modifiers left over from an earlier call are released first, and those of the current chord
+/// are in `held_modifier` from before their Down until their Up, so neither an error nor a cancellation leaves one
+/// stuck down on the device.
+async fn send_chords_with<S: KeySender, M: IntoIterator<Item = u64>>(
+    held_modifier: &mut Vec<u64>,
+    keys: Vec<(u64, M)>,
     delay: Duration,
     sender: &mut S,
 ) -> Result<()> {
     release_held_modifier(held_modifier, sender).await?;
-    for (usage, modifier) in keys {
-        if let Some(modifier) = modifier {
-            *held_modifier = Some(modifier);
-            sender.send_key(modifier, ButtonState::Down).await?;
-            let r = async {
-                sender.send_key(usage, ButtonState::Down).await?;
-                sender.send_key(usage, ButtonState::Up).await
-            }
-            .await;
-            let up = sender.send_key(modifier, ButtonState::Up).await;
-            if up.is_ok() {
-                *held_modifier = None;
-            }
-            r?;
-            up?;
-        } else {
-            sender.send_key(usage, ButtonState::Down).await?;
-            sender.send_key(usage, ButtonState::Up).await?;
-        }
-        if !delay.is_zero() {
+    // collected first: the caller's iterators needn't live across an await
+    let keys: Vec<(u64, Vec<u64>)> = keys.into_iter().map(|(usage, m)| (usage, m.into_iter().collect())).collect();
+    for (i, (usage, modifiers)) in keys.into_iter().enumerate() {
+        if i > 0 && !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
+        let sent = async {
+            for modifier in modifiers {
+                held_modifier.push(modifier);
+                sender.send_key(modifier, ButtonState::Down).await?;
+            }
+            sender.send_key(usage, ButtonState::Down).await?;
+            sender.send_key(usage, ButtonState::Up).await
+        }
+        .await;
+        let released = release_held_modifier(held_modifier, sender).await;
+        sent?;
+        released?;
     }
     Ok(())
 }
@@ -1279,7 +1266,7 @@ mod tests {
     #[test]
     fn close_cleanup_releases_held_modifier_and_distinguishes_confirmed_vs_tentative_contact() {
         let mut tentative_only =
-            InputRecovery { contact: None, tentative_contact: Some((120, 340)), held_modifier: Some(KEY_LEFT_SHIFT) };
+            InputRecovery { contact: None, tentative_contact: Some((120, 340)), held_modifier: vec![KEY_LEFT_SHIFT] };
         assert_eq!(tentative_only.confirmed_contact(), None, "lost_contact must ignore tentative_contact");
         assert_eq!(
             tentative_only.take_close_actions(),
@@ -1290,12 +1277,16 @@ mod tests {
         let mut both = InputRecovery {
             contact: Some((500, 600)),
             tentative_contact: Some((120, 340)),
-            held_modifier: Some(KEY_LEFT_GUI),
+            held_modifier: vec![KEY_LEFT_SHIFT, KEY_LEFT_GUI],
         };
         assert_eq!(both.confirmed_contact(), Some((500, 600)));
         assert_eq!(
             both.take_close_actions(),
-            vec![CloseAction::ReleaseModifier(KEY_LEFT_GUI), CloseAction::LiftFinger(500, 600)]
+            vec![
+                CloseAction::ReleaseModifier(KEY_LEFT_GUI),
+                CloseAction::ReleaseModifier(KEY_LEFT_SHIFT),
+                CloseAction::LiftFinger(500, 600)
+            ]
         );
         assert_eq!(both, InputRecovery::default());
     }
@@ -1333,7 +1324,7 @@ mod tests {
     #[tokio::test]
     async fn a_key_under_option_holds_option_only_around_it() {
         const KEY_Q: u64 = 0x14;
-        let mut held = None;
+        let mut held = Vec::new();
         let mut events = Vec::new();
         let mut sender = FnKey(|usage, state| {
             events.push((usage, state));
@@ -1342,7 +1333,7 @@ mod tests {
         send_chords_with(&mut held, vec![(KEY_Q, Some(KEY_LEFT_ALT)), (KEY_Q, None)], Duration::ZERO, &mut sender)
             .await
             .unwrap();
-        assert_eq!(held, None);
+        assert!(held.is_empty());
         let down = |events: &[(u64, ButtonState)]| -> Vec<(u64, bool)> {
             events.iter().map(|(u, s)| (*u, matches!(s, ButtonState::Down))).collect()
         };
@@ -1351,7 +1342,7 @@ mod tests {
             [(KEY_LEFT_ALT, true), (KEY_Q, true), (KEY_Q, false), (KEY_LEFT_ALT, false), (KEY_Q, true), (KEY_Q, false)]
         );
 
-        let mut held = None;
+        let mut held = Vec::new();
         let mut events = Vec::new();
         let mut sender = FnKey(|usage, state| {
             events.push((usage, state));
@@ -1363,7 +1354,7 @@ mod tests {
         assert!(
             send_chords_with(&mut held, vec![(KEY_Q, Some(KEY_LEFT_ALT))], Duration::ZERO, &mut sender).await.is_err()
         );
-        assert_eq!(held, None, "Option was let go after the failed key");
+        assert!(held.is_empty(), "Option was let go after the failed key");
         assert_eq!(down(&events).last(), Some(&(KEY_LEFT_ALT, false)));
     }
 
@@ -1376,7 +1367,7 @@ mod tests {
         const KEY_B: u64 = 0x05;
 
         // Case 1: failure on shifted key Down -> must still send KEY_LEFT_SHIFT Up and clear held_modifier.
-        let mut held = None;
+        let mut held = Vec::new();
         let mut events = Vec::new();
         let mut sender = FnKey(|usage, state| {
             events.push((usage, state));
@@ -1387,7 +1378,7 @@ mod tests {
         });
         let err = send_keys_with(&mut held, vec![(KEY_A, true)], Duration::ZERO, &mut sender).await.unwrap_err();
         assert!(err.to_string().contains("key down failed"));
-        assert_eq!(held, None, "successful compensating Shift Up clears held_modifier");
+        assert!(held.is_empty(), "successful compensating Shift Up clears held_modifier");
         assert!(
             matches!(
                 events.as_slice(),
@@ -1397,7 +1388,7 @@ mod tests {
         );
 
         // Case 2: failure on shifted key Up -> must still send KEY_LEFT_SHIFT Up and clear held_modifier.
-        let mut held = None;
+        let mut held = Vec::new();
         let mut events = Vec::new();
         let mut sender = FnKey(|usage, state| {
             events.push((usage, state));
@@ -1408,7 +1399,7 @@ mod tests {
         });
         let err = send_keys_with(&mut held, vec![(KEY_A, true)], Duration::ZERO, &mut sender).await.unwrap_err();
         assert!(err.to_string().contains("key up failed"));
-        assert_eq!(held, None);
+        assert!(held.is_empty());
         assert!(
             matches!(
                 events.as_slice(),
@@ -1437,13 +1428,13 @@ mod tests {
                 Ok(())
             }
         }
-        let mut held = None;
+        let mut held = Vec::new();
         let mut pend = PendOn { target_usage: KEY_A, events: Vec::new() };
         {
             let fut = send_keys_with(&mut held, vec![(KEY_A, true)], Duration::ZERO, &mut pend);
             assert!(tokio::time::timeout(Duration::from_millis(20), fut).await.is_err());
         }
-        assert_eq!(held, Some(KEY_LEFT_SHIFT), "cancelled shifted key must leave KEY_LEFT_SHIFT in held_modifier");
+        assert_eq!(held, [KEY_LEFT_SHIFT], "cancelled shifted key must leave KEY_LEFT_SHIFT in held_modifier");
         assert!(matches!(pend.events.as_slice(), [(KEY_LEFT_SHIFT, ButtonState::Down), (KEY_A, ButtonState::Down)]));
 
         let mut follow = Vec::new();
@@ -1452,7 +1443,7 @@ mod tests {
             Ok(())
         });
         send_keys_with(&mut held, vec![(KEY_B, false)], Duration::ZERO, &mut next_sender).await.unwrap();
-        assert_eq!(held, None);
+        assert!(held.is_empty());
         assert!(
             matches!(
                 follow.as_slice(),
@@ -1462,13 +1453,13 @@ mod tests {
         );
 
         // Case 4: future cancelled during `command_shortcut` after `KEY_LEFT_GUI Down` -> next call releases Cmd first.
-        let mut held = None;
+        let mut held = Vec::new();
         let mut pend_cmd = PendOn { target_usage: KEY_V, events: Vec::new() };
         {
             let fut = send_command_shortcut_with(&mut held, KEY_V, &mut pend_cmd);
             assert!(tokio::time::timeout(Duration::from_millis(20), fut).await.is_err());
         }
-        assert_eq!(held, Some(KEY_LEFT_GUI), "cancelled command shortcut must leave KEY_LEFT_GUI in held_modifier");
+        assert_eq!(held, [KEY_LEFT_GUI], "cancelled command shortcut must leave KEY_LEFT_GUI in held_modifier");
 
         let mut follow_cmd = Vec::new();
         let mut next_sender = FnKey(|usage, state| {
@@ -1476,7 +1467,7 @@ mod tests {
             Ok(())
         });
         send_keys_with(&mut held, vec![(KEY_B, false)], Duration::ZERO, &mut next_sender).await.unwrap();
-        assert_eq!(held, None);
+        assert!(held.is_empty());
         assert!(
             matches!(
                 follow_cmd.as_slice(),
@@ -1484,5 +1475,76 @@ mod tests {
             ),
             "next send_keys must release leftover Cmd first: {follow_cmd:?}"
         );
+    }
+
+    /// Cmd+Shift+Z and the like: modifiers down in order and up in reverse, `delay` only between chords. An error lets
+    /// go of all of them at once; what couldn't be let go, or was cancelled, goes up with the next call or the close
+    #[tokio::test(start_paused = true)]
+    async fn a_chord_holds_all_its_modifiers_and_lets_go_of_them() {
+        const KEY_Z: u64 = 0x1D;
+        const GAP: Duration = Duration::from_millis(4);
+        let down = |events: &[(u64, ButtonState)]| -> Vec<(u64, bool)> {
+            events.iter().map(|(u, s)| (*u, matches!(s, ButtonState::Down))).collect()
+        };
+        let chord = || (KEY_Z, vec![KEY_LEFT_GUI, KEY_LEFT_SHIFT]);
+
+        let mut held = Vec::new();
+        let mut events = Vec::new();
+        let mut sender = FnKey(|usage, state| {
+            events.push((usage, state));
+            Ok(())
+        });
+        let started = tokio::time::Instant::now();
+        send_chords_with(&mut held, vec![chord()], GAP, &mut sender).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO, "no wait after the last chord");
+        send_chords_with(&mut held, vec![(KEY_Z, vec![]); 3], GAP, &mut sender).await.unwrap();
+        assert_eq!(started.elapsed(), 2 * GAP);
+        assert!(held.is_empty());
+        assert_eq!(
+            down(&events)[..6],
+            [
+                (KEY_LEFT_GUI, true),
+                (KEY_LEFT_SHIFT, true),
+                (KEY_Z, true),
+                (KEY_Z, false),
+                (KEY_LEFT_SHIFT, false),
+                (KEY_LEFT_GUI, false)
+            ]
+        );
+
+        // the key fails, and so does letting go of Shift: Command is let go all the same, Shift stays recorded
+        let mut events = Vec::new();
+        let mut sender = FnKey(|usage, state| {
+            events.push((usage, state));
+            match (usage, state) {
+                (KEY_Z, ButtonState::Down) => Err(DeviceError::Idevice("key down failed".into())),
+                (KEY_LEFT_SHIFT, ButtonState::Up) => Err(DeviceError::Idevice("shift up failed".into())),
+                _ => Ok(()),
+            }
+        });
+        let err = send_chords_with(&mut held, vec![chord()], GAP, &mut sender).await.unwrap_err();
+        assert!(err.to_string().contains("key down failed"), "{err}");
+        assert_eq!(down(&events)[3..], [(KEY_LEFT_SHIFT, false), (KEY_LEFT_GUI, false)]);
+        assert_eq!(held, [KEY_LEFT_SHIFT]);
+
+        // cancelled with both down: the close lets go of them in reverse
+        struct Stuck;
+        impl KeySender for Stuck {
+            async fn send_key(&mut self, usage: u64, _state: ButtonState) -> Result<()> {
+                if usage == KEY_Z {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        }
+        let mut rec = InputRecovery::default();
+        let mut stuck = Stuck;
+        let sending = send_chords_with(&mut rec.held_modifier, vec![chord()], GAP, &mut stuck);
+        assert!(tokio::time::timeout(Duration::from_millis(20), sending).await.is_err());
+        assert_eq!(
+            rec.take_close_actions(),
+            [CloseAction::ReleaseModifier(KEY_LEFT_SHIFT), CloseAction::ReleaseModifier(KEY_LEFT_GUI)]
+        );
+        assert_eq!(rec, InputRecovery::default());
     }
 }

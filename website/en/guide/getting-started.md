@@ -8,7 +8,7 @@ Install the program, plug in the phone, run `iphone-control` and follow the guid
 
 ## You need
 
-- A host: a Mac with Apple silicon or Intel, or Linux (x86_64, aarch64)
+- A host: a Mac with Apple silicon or Intel, or Linux (x86_64, aarch64). Windows 11 is experimental and has [its own page](../deploy/windows)
 - An iPhone or iPad and a cable that carries data. **iOS 27 or later is recommended**: native control, nothing installed on the phone, no Apple ID. iOS 17–26 work too, through WebDriverAgent
 - On iOS 26 and earlier, a free Apple ID (a dedicated one is recommended) to sign WebDriverAgent
 - Internet access to Apple and GitHub from the host (the guide asks for a proxy if you need one)
@@ -110,7 +110,7 @@ A phone on iOS 27 or later is controlled natively, so the guide skips the Apple 
 | Auto-unlock (optional) | Enter the passcode if you want it; see [Auto-unlock](./auto-unlock) |
 | Notifications (optional) | Pick Bark or Telegram and enter the key or token; a test message is sent. See [Notifications](./notifications) |
 | MCP registration | If Claude Code or Codex is found, press Enter to register with it |
-| Wi-Fi control (optional) | Once paired and ready over USB, the guide asks whether to enable Wi-Fi control; you can also run `iphone-control wifi on` anytime later |
+| Wi-Fi control (optional) | Once paired and ready over USB, the guide asks whether to enable Wi-Fi control (*Yes* by default); you can also run `iphone-control wifi on` anytime later |
 
 You're finished when it says *All set*. Settings are saved in `~/.config/iphone-control/env`; see [Configuration](./configuration#settings-file).
 

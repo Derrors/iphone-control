@@ -294,7 +294,7 @@ pub fn restrict_dir(dir: &Path) -> io::Result<()> {
 
 /// `name` in Windows' own directory
 #[cfg(windows)]
-fn system32(name: &str) -> PathBuf {
+pub fn system32(name: &str) -> PathBuf {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
     Path::new(&root).join("System32").join(name)
 }

@@ -71,7 +71,7 @@ iphone-control service viewer install   # 登录后自动启动；读设置文�
 iphone-control service status           # 是否在运行，以及 HTTPS 证书的指纹
 ```
 
-安装时会记下当前终端的 `PATH`，好让控制台找到 `claude` 和 `codex`；`PATH` 变了再装一次。改了 `IPHONE_CONTROL_VIEWER_*` 设置后 `service viewer restart`。升级时会先停下控制台、升级完再启动；有 AI 任务在跑时，自动升级会推迟。
+安装时会记下当前终端的 `PATH`，好让控制台找到 `claude` 和 `codex`；`PATH` 变了再装一次（Windows 上控制台用的是你的用户 `PATH`：把它们所在的目录加进去，再 `service viewer restart`）。改了 `IPHONE_CONTROL_VIEWER_*` 设置后 `service viewer restart`。升级时会先停下控制台、升级完再启动；有 AI 任务在跑时，自动升级会推迟。
 
 ## 从别的机器用
 

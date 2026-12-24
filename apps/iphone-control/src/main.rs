@@ -238,6 +238,12 @@ enum ServiceAction {
         #[command(subcommand)]
         action: ViewerServiceAction,
     },
+    /// What the service's scheduled task runs: the daemon or the viewer, started again when it fails
+    #[cfg(windows)]
+    #[command(hide = true)]
+    Run {
+        what: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -293,7 +299,8 @@ enum TokenAction {
 
 #[derive(Subcommand)]
 enum ViewerServiceAction {
-    #[command(about = ictl_l10n::tr!("装成登录后自动启动的服务并启动；会记下当前终端的 PATH（找 claude、codex 用），PATH 变了再装一次", "Set up the service that starts at login and start it; it keeps this shell's PATH (to find claude and codex), so install again if that changes"))]
+    #[cfg_attr(unix, command(about = ictl_l10n::tr!("装成登录后自动启动的服务并启动；会记下当前终端的 PATH（找 claude、codex 用），PATH 变了再装一次", "Set up the service that starts at login and start it; it keeps this shell's PATH (to find claude and codex), so install again if that changes")))]
+    #[cfg_attr(windows, command(about = ictl_l10n::tr!("装成登录后自动启动的服务并启动；用你的用户 PATH 找 claude、codex", "Set up the service that starts at login and start it; it finds claude and codex on your user's PATH")))]
     Install,
     Uninstall,
     Start,
@@ -402,7 +409,8 @@ fn invocation(args: impl IntoIterator<Item = std::ffi::OsString>) -> ictl_daemon
             _ => inv.data_dir = Some(v.into()),
         }
     }
-    inv.service = command.as_ref().is_some_and(|c| c == "daemon" || c == "viewer");
+    inv.supervisor = command.as_ref().is_some_and(|c| c == "service") && args.next().is_some_and(|a| a == "run");
+    inv.service = inv.supervisor || command.as_ref().is_some_and(|c| c == "daemon" || c == "viewer");
     if command.is_none_or(|c| c != "mcp") {
         return inv;
     }
@@ -426,6 +434,11 @@ fn invocation(args: impl IntoIterator<Item = std::ffi::OsString>) -> ictl_daemon
 /// `Command::Instance` is intentionally excluded because `instance add/remove` must lock `registry.lock` BEFORE
 /// `maintenance::shared()` (matching `ictl_update::fleet`'s `registry.lock -> maintenance::exclusive()` order).
 fn takes_startup_maintenance_lock(command: Option<&Command>) -> bool {
+    // a service's supervisor only starts the program, which takes its own
+    #[cfg(windows)]
+    if matches!(command, Some(Command::Service { action: ServiceAction::Run { .. } })) {
+        return false;
+    }
     !matches!(
         command,
         Some(
@@ -528,16 +541,6 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
                 "An update runs on the default instance and takes every instance through it: run it without --instance (and IPHONE_CONTROL_INSTANCE)"
             )
         ),
-        // no Windows release to install yet; a check says so in its own way (a development build)
-        Command::Update { ref action, .. } if cfg!(windows) && !matches!(action, Some(UpdateAction::Check { .. })) => {
-            anyhow::bail!(
-                "{}",
-                ictl_l10n::tr!(
-                    "Windows 版没有发布包：请拉取源码重新编译来更新",
-                    "There is no packaged Windows release: update by building the source again"
-                )
-            )
-        }
         Command::Update { action: None, yes } => update::upgrade(&cli.socket, update::check(false).await?, yes).await,
         Command::Update { action: Some(action), .. } => update_command(action, &cli.socket).await,
         Command::Daemon => {
@@ -567,6 +570,8 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
             guide::offer_wifi(&cli, udid).await
         }
         Command::Setup { reconfigure } => guide::setup(&cli, reconfigure).await,
+        #[cfg(windows)]
+        Command::Service { action: ServiceAction::Run { what } } => service::run_task(named.as_deref(), &what),
         Command::Service { action } => {
             refuse_for_named(named.as_deref(), "instance")?;
             service_cmd(&cli.socket, &cli.data_dir, action).await
@@ -940,6 +945,9 @@ mod tests {
         assert_eq!(inv(&["--instance=phone", "devices"]).instance.as_deref(), Some("phone"));
         assert!(inv(&["daemon"]).service && inv(&["--data-dir", "/d", "viewer"]).service, "a service's role");
         assert!(!inv(&["status"]).service && !inv(&["mcp"]).service);
+        let run = inv(&["--instance", "ipad", "service", "run", "daemon"]);
+        assert!(run.service && run.supervisor && run.instance.as_deref() == Some("ipad"));
+        assert!(!inv(&["service", "install"]).supervisor && !inv(&["service", "status"]).service);
         let after = inv(&["task", "run", "--instance", "x"]);
         assert!(after.instance.is_none() && after.socket.is_none());
         use clap::Parser;

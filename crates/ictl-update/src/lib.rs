@@ -8,6 +8,8 @@ mod install;
 mod release;
 pub mod schedule;
 pub mod service;
+#[cfg(windows)]
+mod task_win;
 pub mod transaction;
 
 /// Whose viewer answers on `port`, asked without a token (`fleet::viewer_identity`)
@@ -19,6 +21,20 @@ pub async fn viewer_identity(port: u16) -> Option<(String, String)> {
 /// (`fleet`), with the program as it is installed now
 pub async fn recover_fleet() -> anyhow::Result<()> {
     fleet::recover(env!("CARGO_PKG_VERSION")).await
+}
+
+/// The program's file name
+pub(crate) const PROGRAM: &str = if cfg!(windows) { "iphone-control.exe" } else { "iphone-control" };
+
+/// [`Path::canonicalize`], on Windows without the `\\\\?\\` in front: the form receipts, tasks and people use
+pub(crate) fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+    let path = path.canonicalize()?;
+    if cfg!(windows)
+        && let Some(plain) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\")).filter(|p| !p.starts_with("UNC"))
+    {
+        return Ok(plain.into());
+    }
+    Ok(path)
 }
 
 /// Quotes a single shell argument safely for POSIX shells.
@@ -91,6 +107,7 @@ pub fn target() -> Option<&'static str> {
         ("macos", "x86_64") => Some("macos-x86_64"),
         ("linux", "aarch64") if cfg!(target_env = "gnu") => Some("linux-aarch64"),
         ("linux", "x86_64") if cfg!(target_env = "gnu") => Some("linux-x86_64"),
+        ("windows", "x86_64") => Some("windows-x86_64"),
         _ => None,
     }
 }
@@ -237,7 +254,7 @@ pub fn set_policy(value: Policy) -> Result<()> {
         );
         return Ok(());
     };
-    let exe = std::env::current_exe()?.canonicalize()?;
+    let exe = canonical(&std::env::current_exe()?)?;
     let installation = install::detect(Some(&exe));
     if value == Policy::AutoPatch {
         ensure!(
@@ -324,14 +341,19 @@ fn availability_with(
     Available
 }
 
+/// `exe` as a command to paste: PowerShell runs a quoted path only with `&`
+fn invocation(exe: &str) -> String {
+    if cfg!(windows) { format!("& '{}'", exe.replace('\'', "''")) } else { shell_quote(exe) }
+}
+
 fn upgrade_command(status: Availability, installation: &Installation, exe: Option<&Path>) -> Option<String> {
     let exe = exe?;
     let exe =
         if installation.method == InstallMethod::Homebrew { crate::service::stable_path(exe) } else { exe.to_owned() };
-    let exe = crate::shell_quote(exe.to_str()?);
+    let exe = invocation(exe.to_str()?);
     match (status, installation.method) {
         (Availability::Available, InstallMethod::Managed) if installation.pinned == Some(true) => {
-            Some(format!("{exe} update unpin && {exe} update"))
+            Some(format!("{exe} update unpin{} {exe} update", if cfg!(windows) { ";" } else { " &&" }))
         }
         (Availability::Available, InstallMethod::Debian) if installation.pinned == Some(true) => {
             Some(format!("sudo apt-mark unhold iphone-control && {exe} update"))
@@ -816,17 +838,21 @@ mod tests {
             let installation = Installation { method, version: Some("0.2.0".into()), pinned };
             upgrade_command(status, &installation, Some(exe))
         };
-        let quoted = crate::shell_quote(exe.to_str().unwrap());
+        let quoted = invocation(exe.to_str().unwrap());
         let brew = Installation { method: Homebrew, version: Some("0.2.0".into()), pinned: None };
         let keg = Path::new("/opt/homebrew/Cellar/iphone-control/0.2.0/bin/iphone-control");
         assert_eq!(
             upgrade_command(BrewCheck, &brew, Some(keg)),
-            Some(format!("{} update", crate::shell_quote("/opt/homebrew/opt/iphone-control/bin/iphone-control")))
+            Some(format!("{} update", invocation("/opt/homebrew/opt/iphone-control/bin/iphone-control")))
         );
         for (method, status) in [(Managed, Available), (Debian, Available)] {
             assert_eq!(command(method, Some(false), status), Some(format!("{quoted} update")));
         }
-        assert_eq!(command(Managed, Some(true), Available), Some(format!("{quoted} update unpin && {quoted} update")));
+        let and = if cfg!(windows) { ";" } else { " &&" };
+        assert_eq!(
+            command(Managed, Some(true), Available),
+            Some(format!("{quoted} update unpin{and} {quoted} update"))
+        );
         for method in [Unknown, Script] {
             assert!(command(method, None, Available).is_none());
         }
@@ -890,8 +916,8 @@ mod tests {
         let exe = Path::new("/usr/bin/iphone-control");
         let held = Installation { method: InstallMethod::Debian, version: Some("0.2.0".into()), pinned: Some(true) };
         assert_eq!(
-            upgrade_command(Availability::Available, &held, Some(exe)).as_deref(),
-            Some("sudo apt-mark unhold iphone-control && /usr/bin/iphone-control update")
+            upgrade_command(Availability::Available, &held, Some(exe)),
+            Some(format!("sudo apt-mark unhold iphone-control && {} update", invocation("/usr/bin/iphone-control")))
         );
         ictl_l10n::with_lang(ictl_l10n::Lang::En, || {
             assert!(guidance(Availability::Available, InstallMethod::Debian, Some(true)).contains("on hold"));

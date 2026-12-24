@@ -70,7 +70,7 @@ iphone-control --instance phone2 mcp-config
 
 ::: tip 什么时候选其他方案？
 - 如果你的目标只是 **Swift / UIKit 源码编译与模拟器单测**，Xcode 自带工具链更合适。
-- 如果你必须在 **Windows** 上运行，当前版本不支持 Windows（仅支持 Linux 和 macOS）。
+- 如果你必须在 **Windows** 上运行，目前是[实验性支持](../deploy/windows)。
 - 如果只需要触发固定且已提前编排好的 iOS 内部动作，系统的「快捷指令」往往更轻量。
 :::
 

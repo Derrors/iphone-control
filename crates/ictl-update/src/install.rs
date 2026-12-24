@@ -1,6 +1,6 @@
 //! Identify the executable the caller is running, independently of other installs on PATH.
 use ictl_fs::unixfs::MetadataExt;
-use std::fs::{self, File, Metadata};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
@@ -33,23 +33,30 @@ pub fn read_receipt() -> Result<Receipt> {
     let file = ictl_fs::unixfs::open_no_follow(File::options().read(true), ictl_fs::unixfs::O_NONBLOCK, &receipt_path()).context(ictl_l10n::tr!("读不到脚本安装的记录；运行 iphone-control update check，查看这种安装方式怎么升级", "No readable script installation receipt; run iphone-control update check for the upgrade instructions for this installation"))?;
     let meta = file.metadata()?;
     ensure!(
-        user_owned(&meta) && meta.is_file() && meta.len() < 16 * 1024,
+        user_owned(&file)? && meta.is_file() && meta.len() < 16 * 1024,
         "{}",
         ictl_l10n::tr!("安装记录文件不对", "invalid installation receipt file")
     );
-    let r: Receipt = serde_json::from_reader(file)?;
+    #[cfg_attr(unix, expect(unused_mut))]
+    let mut r: Receipt = serde_json::from_reader(file)?;
+    // the folder as it was typed for the installer may be in another case or a short name. The program may be gone
+    // for now (`put_back`)
+    #[cfg(windows)]
+    if let Some(dir) = r.binary_path.parent().and_then(|d| crate::canonical(d).ok()) {
+        r.binary_path = dir.join(r.binary_path.file_name().unwrap_or_default());
+    }
     ensure!(
         r.schema == 1 && Some(r.publisher.as_str()) == publisher() && Some(r.target.as_str()) == target(),
         "{}",
         ictl_l10n::tr!("安装记录和这个版本对不上", "receipt does not match this build")
     );
     ensure!(
-        matches!(r.service.as_str(), "none" | "launchd" | "systemd"),
+        matches!(r.service.as_str(), "none" | "launchd" | "systemd" | "task"),
         "{}",
         ictl_l10n::tr!("安装记录里的后台服务不对", "invalid service in receipt")
     );
     ensure!(
-        r.binary_path.is_absolute() && r.binary_path.file_name().is_some_and(|n| n == "iphone-control"),
+        r.binary_path.is_absolute() && r.binary_path.file_name().is_some_and(|n| n == crate::PROGRAM),
         "{}",
         ictl_l10n::tr!("程序路径不对", "invalid binary path")
     );
@@ -66,20 +73,32 @@ pub fn read_receipt() -> Result<Receipt> {
     Ok(r)
 }
 
-fn user_owned(meta: &Metadata) -> bool {
+/// Whether the open file is this user's, and nobody else's to change
+#[cfg(unix)]
+pub(crate) fn user_owned(file: &File) -> Result<bool> {
+    let meta = file.metadata()?;
     let uid = ictl_fs::unixfs::geteuid();
-    uid != 0 && meta.uid() == uid && meta.mode() & 0o022 == 0
+    Ok(uid != 0 && meta.uid() == uid && meta.mode() & 0o022 == 0)
+}
+
+#[cfg(windows)]
+pub(crate) fn user_owned(file: &File) -> Result<bool> {
+    Ok(ictl_fs::win_acl::only_mine_to_write(file)?)
+}
+
+pub(crate) fn user_owned_dir(dir: &Path) -> Result<bool> {
+    user_owned(&ictl_fs::unixfs::open_no_follow(File::options().read(true), ictl_fs::unixfs::O_DIRECTORY, dir)?)
 }
 
 fn receipt_file(r: &Receipt, exe: &Path) -> Result<File> {
     ensure!(
-        exe.canonicalize()? == r.binary_path && r.binary_path.canonicalize()? == r.binary_path,
+        crate::canonical(exe)? == r.binary_path && crate::canonical(&r.binary_path)? == r.binary_path,
         "{}",
         ictl_l10n::tr!("安装记录是另一个程序的", "receipt belongs to another executable")
     );
     let parent = r.binary_path.parent().context(ictl_l10n::tr!("安装目录不存在", "missing install directory"))?;
     ensure!(
-        user_owned(&fs::metadata(parent)?),
+        user_owned_dir(parent)?,
         "{}",
         ictl_l10n::tr!("安装目录的所有者或权限不安全", "unsafe install directory ownership or permissions")
     );
@@ -87,7 +106,7 @@ fn receipt_file(r: &Receipt, exe: &Path) -> Result<File> {
         ictl_fs::unixfs::open_no_follow(File::options().read(true), ictl_fs::unixfs::O_NONBLOCK, &r.binary_path)?;
     let meta = file.metadata()?;
     ensure!(
-        meta.is_file() && user_owned(&meta) && meta.mode() & 0o100 != 0,
+        meta.is_file() && user_owned(&file)? && (cfg!(windows) || meta.mode() & 0o100 != 0),
         "{}",
         ictl_l10n::tr!("已安装的程序文件不安全", "unsafe installed executable")
     );
@@ -124,11 +143,12 @@ pub fn validate_receipt(receipt: &Receipt, expected_exe: &Path) -> Result<()> {
 // The settings card polls frequently. Reuse a successful hash of the same unchanged inode
 // for display only. Installation transactions always rehash the open file with validate_receipt.
 fn matches_for_display(receipt: &Receipt, exe: &Path) -> Result<bool> {
-    type FileStamp = (u64, u64, u64, i64, i64);
+    type FileStamp = (u64, u64, u64, i64, i64, Option<std::time::SystemTime>);
     static LAST: Mutex<Option<(FileStamp, String)>> = Mutex::new(None);
     let file = receipt_file(receipt, exe)?;
     let meta = file.metadata()?;
-    let stamp = (meta.dev(), meta.ino(), meta.len(), meta.ctime(), meta.ctime_nsec());
+    let (dev, ino) = ictl_fs::unixfs::open_file_id(&file)?;
+    let stamp = (dev, ino, meta.len(), meta.ctime(), meta.ctime_nsec(), meta.modified().ok());
     let mut value = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, digest)) = value.as_ref().filter(|(s, _)| *s == stamp) {
         return Ok(*digest == receipt.sha256);
@@ -276,7 +296,7 @@ fn deb_package(exe: &Path) -> Option<(String, bool)> {
 /// Linux marks /proc/self/exe as deleted when Cargo, dpkg or an installer atomically
 /// replaces the binary under a running Viewer. Inspect the replacement at its original path.
 pub(super) fn installed_executable(running: &Path) -> Option<PathBuf> {
-    running.canonicalize().ok().or_else(|| {
+    crate::canonical(running).ok().or_else(|| {
         if cfg!(target_os = "linux") && running.file_name()? == "iphone-control (deleted)" {
             running.with_file_name("iphone-control").canonicalize().ok()
         } else {
@@ -320,6 +340,7 @@ pub(super) fn detect(exe: Option<&Path>) -> Installation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 

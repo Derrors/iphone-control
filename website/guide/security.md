@@ -23,7 +23,7 @@ iphone-control 本质上是一个手机遥控器：能访问它的人，就能�
 - **不用 root。** 守护进程以你的普通用户身份作为用户服务运行，安装脚本拒绝以 root 运行。
 - **自动解锁默认关闭**，按设备独立存放密码与停用记录，输错一次即停用该设备。
 - **开发者工具默认关闭**。
-- 依赖锁定精确版本。发行包随附 Ed25519 签名的清单，安装脚本和 `iphone-control update` 核对签名、名字、大小和 sha256；下载的 WebDriverAgent 也核对 sha256。
+- 依赖锁定精确版本。发行包随附 Ed25519 签名的清单，安装脚本和 `iphone-control update` 核对签名、名字、大小和 sha256（Windows 的 `install.ps1` 只核对大小和 sha256）；下载的 WebDriverAgent 也核对 sha256。
 
 ## 需要知道的风险
 

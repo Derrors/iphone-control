@@ -108,6 +108,8 @@ pub(crate) async fn service_cmd(socket: &Path, data_dir: &Path, action: ServiceA
         }
         ServiceAction::Restart => service::restart(&service::find().ok_or_else(none)?)?,
         ServiceAction::Viewer { action } => viewer_service_cmd(action)?,
+        #[cfg(windows)]
+        ServiceAction::Run { .. } => unreachable!("run before this"),
         ServiceAction::Status => {
             match service::find() {
                 Some(s) => println!("{}", ictl_l10n::trf!("后台服务  {}", "Service   {}", s.describe())),
@@ -198,10 +200,17 @@ fn viewer_service_cmd(action: ViewerServiceAction) -> anyhow::Result<()> {
             if found.is_empty() {
                 println!(
                     "{}",
-                    ictl_l10n::tr!(
-                        "这个终端的 PATH 里没有 claude 或 codex，服务里的控制台也用不了 AI 任务；装好后在 PATH 里能找到它们的终端里再装一次。",
-                        "Neither claude nor codex is on this shell's PATH, so the service's viewer can't run AI tasks either; install again from a shell where they are."
-                    )
+                    if cfg!(windows) {
+                        ictl_l10n::tr!(
+                            "PATH 里没有 claude 或 codex，控制台用不了 AI 任务；把它们所在的目录加进你的用户 PATH，再 iphone-control service viewer restart。",
+                            "Neither claude nor codex is on the PATH, so the viewer can't run AI tasks; add their folder to your user's PATH, then iphone-control service viewer restart."
+                        )
+                    } else {
+                        ictl_l10n::tr!(
+                            "这个终端的 PATH 里没有 claude 或 codex，服务里的控制台也用不了 AI 任务；装好后在 PATH 里能找到它们的终端里再装一次。",
+                            "Neither claude nor codex is on this shell's PATH, so the service's viewer can't run AI tasks either; install again from a shell where they are."
+                        )
+                    }
                 );
             }
         }

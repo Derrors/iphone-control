@@ -312,6 +312,9 @@ pub struct Invocation {
     /// the shared settings into their environment, and an `IPHONE_CONTROL_INSTANCE` there must not turn them into
     /// another instance)
     pub service: bool,
+    /// `service run`, which only starts a service: the settings are for that one to load. Read here, they would be its
+    /// environment, and win over the file when it is started again after an edit
+    pub supervisor: bool,
 }
 
 /// The settings `mcp --local` never takes, from the files or the environment: they would send it elsewhere

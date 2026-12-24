@@ -28,7 +28,7 @@ The data directory is `~/.local/share/iphone-control`. Everything runs as your r
 - The control socket is a Unix socket with mode 0600, not TCP.
 - The tunnel to the phone uses a user-space TCP stack, so no network interface or routing changes on the host, and the daemon needs no root.
 - Auto-unlock is off by default. When enabled, it stops for good after a single wrong attempt (it writes a per-device stop record, `secrets/unlock-disabled/<UDID>`, before entering the second digit, alongside a legacy `logs/UNLOCK-DISABLED` shadow for 0.3.2 and earlier) and sends a notification; it never retries a passcode that might be wrong. Stop records are **per device**: a failure on one device disables auto-unlock on that device only until you run `unlock-reset`, while other devices keep unlocking. It does not work before the first unlock after a reboot (BFU) — that always needs a person.
-- Dependencies are pinned to exact versions and `Cargo.lock` is committed. Each release signs a manifest per archive and, on Linux, per .deb with Ed25519; the installer and `iphone-control update` check its signature, name, size and SHA-256 before installing. The WebDriverAgent download is checked against a sha256. CI runs gitleaks on every push.
+- Dependencies are pinned to exact versions and `Cargo.lock` is committed. Each release signs a manifest per archive and, on Linux, per .deb with Ed25519; `install.sh` and `iphone-control update` check its signature, name, size and SHA-256 before installing. Windows can't check Ed25519 by itself, so each release has its own `install.ps1` with the size and SHA-256 of the signed archive in it. The WebDriverAgent download is checked against a sha256. CI runs gitleaks on every push.
 
 ## Known risks and recommendations
 

@@ -8,7 +8,7 @@ description: "在 Linux 或 macOS 上安装 iphone-control、配对真实 iPhone
 
 ## 准备
 
-- 一台主机：Mac（Apple Silicon 或 Intel），或 Linux（x86_64、aarch64）
+- 一台主机：Mac（Apple Silicon 或 Intel），或 Linux（x86_64、aarch64）。Windows 11 是实验性支持，见[单独的说明](../deploy/windows)
 - iPhone 或 iPad 和能传数据的线。**推荐 iOS 27 及以上**：原生控制，手机上什么都不装，不用 Apple ID；iOS 17–26 也能用，经 WebDriverAgent
 - iOS 26 及以下还要一个免费 Apple ID（建议专门注册一个），用来给 WebDriverAgent 签名
 - 主机能访问苹果服务器和 GitHub；国内网络一般要配代理（引导里会问）
@@ -110,7 +110,7 @@ iOS 27 及以上的手机走原生控制，引导会跳过登录 Apple ID 和签
 | 自动解锁（可选） | 要的话输入锁屏密码，见[自动解锁](./auto-unlock) |
 | 通知（可选） | 选 Bark 或 Telegram，填 key 或 token，会发一条测试通知，见[通知](./notifications) |
 | 注册 MCP | 找到 Claude Code 或 Codex 时，回车注册到它 |
-| Wi-Fi 无线控制（可选） | 手机经 USB 配对就绪后，引导会询问是否同时启用 Wi-Fi 无线控制；跳过后也可随时用 `iphone-control wifi on` 开启 |
+| Wi-Fi 无线控制（可选） | 手机经 USB 配对就绪后，引导会询问是否同时启用 Wi-Fi 无线控制（默认选「是」）；跳过后也可随时用 `iphone-control wifi on` 开启 |
 
 看到「完成」就好了。设置保存在 `~/.config/iphone-control/env`，见[配置](./configuration#settings-file)。
 

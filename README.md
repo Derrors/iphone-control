@@ -80,13 +80,16 @@ A background daemon owns the phone. AI clients on the same machine connect over 
 
 ## Quick Start
 
-You need an iPhone or iPad on iOS 17 or later and a cable that carries **data**. You also need a Mac (macOS 11+) or a Linux machine (x86_64 or arm64). On iOS 26 and earlier you also need a free Apple ID; use one made just for this.
+You need an iPhone or iPad on iOS 17 or later and a cable that carries **data**. You also need a Mac (macOS 11+), a Linux machine (x86_64 or arm64) or, experimentally, Windows 11 (x86_64). On iOS 26 and earlier you also need a free Apple ID; use one made just for this.
 
 **1. Install**
 
 ```bash
 # macOS or Linux: signed installer (verifies the Ed25519 manifest and SHA-256)
 curl -fsSLo iphone-control-install.sh https://github.com/Derrors/iphone-control/releases/latest/download/install.sh && sh iphone-control-install.sh
+
+# Windows 11, experimental (PowerShell, not as administrator)
+irm https://github.com/Derrors/iphone-control/releases/latest/download/install.ps1 | iex
 
 # Homebrew
 brew install derrors/tap/iphone-control && brew services start iphone-control
@@ -98,9 +101,10 @@ sudo apt install ./iphone-control_<version>_amd64.deb && systemctl --user enable
 <details>
 <summary>Installer details</summary>
 
-- The installer downloads the build for your machine and verifies it, which needs Python 3 and OpenSSL 3. It installs to `~/.local/bin` and registers a per-user service (launchd on macOS, systemd on Linux). Run it as your regular user.
+- On macOS and Linux, the installer downloads the build for your machine and verifies it, which needs Python 3 and OpenSSL 3. It installs to `~/.local/bin` and registers a per-user service (launchd on macOS, systemd on Linux). Run it as your regular user.
 - Upgrade with `iphone-control update`. Uninstall with `sh iphone-control-install.sh --uninstall`; your data is kept.
 - Linux needs the system `usbmuxd` (`sudo apt install usbmuxd`).
+- Windows 11 is experimental and needs Apple's Apple Devices app, see [Windows](https://derrors.github.io/iphone-control/en/deploy/windows).
 - Intel Mac builds are cross-compiled and have been tested under Rosetta only.
 - Coming from upstream v0.2.0? See the [legacy instructions](https://derrors.github.io/iphone-control/en/guide/getting-started#legacy-script).
 

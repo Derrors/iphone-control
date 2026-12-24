@@ -1,6 +1,6 @@
 name: Release
 
-# 推送 v* tag 时：Linux（x86_64、aarch64）和 macOS（Apple Silicon、Intel）的压缩包、Linux 的 .deb 及 sha256 附在 GitHub Release 上，
+# 推送 v* tag 时：Linux（x86_64、aarch64）、macOS（Apple Silicon、Intel）和 Windows（x86_64，实验性）的压缩包、Linux 的 .deb 及 sha256 附在 GitHub Release 上，
 # 发布说明取自 CHANGELOG.md 和 CHANGELOG.zh-CN.md；稳定版按发布者配置签名并可选更新 tap。
 on:
   push:
@@ -114,9 +114,10 @@ jobs:
             echo "## 中文"; echo; echo "$zh"; echo
             # 已装的程序在「---」加「**Binaries / 二进制:**」处截掉页脚，按「## English」「## 中文」分语言，这三处别改
             echo "---"; echo
-            echo "**Binaries / 二进制:** macOS \`macos-arm64\` (11+, Apple Silicon), \`macos-x86_64\` (11+, Intel) · Linux \`linux-x86_64\`, \`linux-aarch64\` (glibc 2.34+) · \`.deb\` amd64, arm64 (Debian 12+, Ubuntu 22.04+)"; echo
+            echo "**Binaries / 二进制:** macOS \`macos-arm64\` (11+, Apple Silicon), \`macos-x86_64\` (11+, Intel) · Linux \`linux-x86_64\`, \`linux-aarch64\` (glibc 2.34+) · Windows 11 \`windows-x86_64\` (experimental / 实验性) · \`.deb\` amd64, arm64 (Debian 12+, Ubuntu 22.04+)"; echo
             if [[ "$GITHUB_REF_NAME" != *-* ]]; then
               echo "- **Script / 脚本:** \`curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/install.sh | sh\`"
+              echo "- **Windows (PowerShell):** \`irm https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/install.ps1 | iex\`"
               if [[ -n "$ICTL_UPDATE_TAP" ]]; then echo "- **Homebrew:** \`brew install $ICTL_UPDATE_TAP/iphone-control\`"; fi
             fi
             echo "- **Debian / Ubuntu:** \`sudo apt install ./iphone-control_${version}_amd64.deb\` (or / 或 \`_arm64.deb\`)"; echo
@@ -213,6 +214,66 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+  # Windows（实验性，D29），和 macOS 一样在 Release 建好后再传，失败了不影响别的系统。工具链和 CI 的 windows 任务相同
+  windows-binary:
+    needs: release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          toolchain: 1.99.1-x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows
+      - run: cargo build --release --locked -p iphone-control
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - run: cargo about generate --locked -m apps/iphone-control/Cargo.toml -c packaging/licenses/about.toml packaging/licenses/about.hbs -o THIRD_PARTY_LICENSES.html
+      # 只能依赖系统自带的 DLL：mingw 的运行库（libgcc、libstdc++、libwinpthread）用户机器上没有
+      - name: Check
+        run: |
+          bin=target/release/iphone-control.exe
+          objdump -p "$bin" > imports.txt
+          grep -q 'DLL Name: KERNEL32.dll' imports.txt
+          if grep -i 'DLL Name: lib' imports.txt; then exit 1; fi
+          "$bin" --version
+      # 压缩包格式和别的系统一样；更新器要求程序有执行权限位
+      - name: Package
+        run: |
+          name="iphone-control-${GITHUB_REF_NAME}-windows-x86_64"
+          mkdir -p "dist/$name"
+          cp target/release/iphone-control.exe LICENSE THIRD_PARTY.md README.md README.zh-CN.md CHANGELOG.md CHANGELOG.zh-CN.md "dist/$name/"
+          cp packaging/env.example "dist/$name/env.example"
+          cp THIRD_PARTY_LICENSES.html "dist/$name/"
+          tar -C dist --mode=755 -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum --text "$name.tar.gz" > "$name.tar.gz.sha256")
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-archive
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+
+  upload-windows:
+    needs: windows-binary
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-archive
+          path: dist
+      - name: Upload to the release
+        run: python3 packaging/release.py upload dist/*.tar.gz dist/*.tar.gz.sha256
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   # Sign the archived bytes that users can already download. Linux signing does
   # not depend on the macOS build. The private key is restricted to this environment.
   sign-linux:
@@ -290,7 +351,40 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 packaging/release.py upload dist/*.manifest.json*
 
-  # The configured tap is updated only after every supported target was signed.
+  sign-windows:
+    needs: upload-windows
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-24.04
+    environment: release-signing
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-archive
+          path: built
+      - name: Compare the published archive to the build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="iphone-control-$GITHUB_REF_NAME-windows-x86_64.tar.gz"
+          gh release download "$GITHUB_REF_NAME" --pattern "$archive" --dir dist
+          cmp "built/$archive" "dist/$archive"
+      - name: Sign the Windows manifest
+        env:
+          ICTL_UPDATE_SIGNING_KEY: ${{ secrets.ICTL_UPDATE_SIGNING_KEY }}
+          ICTL_UNATTENDED_TAG: ${{ vars.ICTL_UNATTENDED_TAG }}
+        run: python3 packaging/release.py sign dist windows-x86_64
+      # install.ps1 has the signed archive's SHA-256 in it
+      - name: Publish the signed manifest and the installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 packaging/release.py windows-installer dist dist/install.ps1
+          python3 packaging/release.py upload dist/*.manifest.json* dist/install.ps1
+
+  # The configured tap is updated only after its targets (Linux and macOS) were signed.
   homebrew:
     needs: [sign-linux, sign-macos]
     if: ${{ !contains(github.ref_name, '-') && vars.ICTL_UPDATE_TAP != '' }}

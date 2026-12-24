@@ -10,7 +10,7 @@ description: "iphone-control 环境变量与 ~/.config/iphone-control/env 配置
 
 设置写在 `~/.config/iphone-control/env`，一行一个 `KEY=value`，权限 0600（里面有通知密钥，不要提交、不要分享）。首次运行 `iphone-control` 的引导和 `iphone-control setup --reconfigure` 会替你写好；也可以照模板手改。模板是仓库的 `packaging/env.example`，安装时也放了一份：
 
-- 一行命令安装：`~/.config/iphone-control/env.example`
+- 一行命令安装：`~/.config/iphone-control/env.example`（Windows 上是 `%USERPROFILE%\.config\iphone-control\env.example`）
 - Homebrew：`$(brew --prefix)/opt/iphone-control/share/iphone-control/env.example`
 - deb 包：`/usr/share/doc/iphone-control/env.example`
 

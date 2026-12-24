@@ -139,7 +139,7 @@ pub async fn watch_endpoints(on_connected: impl FnOnce(), on_event: impl FnMut(M
 - 协议（向后兼容，D10、D12）：新请求 `Wifi { udid, on }`、`WifiList`；`Snapshot` 加可选字段 `link`（`usb`/`wifi`）、`handoff`（正在换线）；`ListDevices` 的结构化数据每项加 `links`。旧客户端忽略新字段。MCP 的 `iphone_list_devices` 默认保留原来的逐行输出；传入 `links: true` 可获取各设备的连接线路。
 - `status`、`devices`、控制台标明线路：`经 Wi-Fi`、`USB（Wi-Fi 也可用）`。
 - `doctor`：只经 Wi-Fi 连着时「USB 上没有手机」不算错误；另查 `wifi_udids` 里的手机：usbmuxd 列没列出网络项、手机上的开关、TLS 校验是否通过、保活是否正常。usbmuxd 长时间列不出一台确实在网的手机时，提示用户可以重启 usbmuxd（守护进程不替用户重启，D5）。
-- `setup`：最后一步可以选「拔线后也想控制吗？」，选是就做 `wifi on`。
+- `setup`：最后一步可以选「拔线后也想控制吗？」（默认选是），选是就做 `wifi on`。
 
 ### 5.4 控制台
 

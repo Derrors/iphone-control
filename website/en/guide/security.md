@@ -23,7 +23,7 @@ This page has the essentials. What is stored, who can reach it and the details o
 - **No root.** The daemon runs as your regular user, as a per-user service; the install script refuses to run as root.
 - **Auto-unlock is off by default**, with per-device passcodes and per-device disabled records, disabling that device after one wrong attempt.
 - **Developer tools are off by default.**
-- Exact dependency versions. Each release archive and .deb comes with an Ed25519-signed manifest; the installer and `iphone-control update` check its signature, name, size and sha256 before installing, and the WebDriverAgent download is sha256-checked too.
+- Exact dependency versions. Each release archive and .deb comes with an Ed25519-signed manifest; the installer and `iphone-control update` check its signature, name, size and sha256 before installing (on Windows `install.ps1` checks the size and sha256 only), and the WebDriverAgent download is sha256-checked too.
 
 ## Risks to know about
 

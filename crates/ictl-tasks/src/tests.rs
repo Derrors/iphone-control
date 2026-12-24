@@ -93,6 +93,20 @@ async fn the_task_goes_to_its_own_device() {
     assert!(admit(&ts, &select, Some(&t.token)).await.is_err());
 }
 
+/// Raw keys aren't checked against the task's apps or for sensitive buttons key by key: only the user's keyboard sends
+/// them
+#[tokio::test]
+async fn a_task_cannot_send_live_keys() {
+    let ts = tasks();
+    let keys = Request::Keys { keys: vec![ictl_protocol::KeyChord { key: 0x0B, modifiers: vec![0xE3] }] };
+    assert!(matches!(admit(&ts, &keys, None).await, Ok((Admission::Free, _))));
+    let t = open(&ts);
+    assert!(admit(&ts, &keys, Some(&t.token)).await.is_err());
+    assert!(message(admit(&ts, &keys, None).await).contains(&t.id), "nor anyone else while it runs");
+    t.control("takeover", None, false, None, None).unwrap();
+    assert!(matches!(admit(&ts, &keys, None).await, Ok((Admission::Supervisor(_), _))), "the user took over");
+}
+
 #[tokio::test]
 async fn only_the_user_can_revoke_wifi_while_a_task_runs() {
     let ts = tasks();

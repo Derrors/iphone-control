@@ -20,7 +20,7 @@
 
 ### 修复
 
-- 修复 `iphone-control login` 在 anisette 身份的系统名写作 `macOS` 时被 `gsa.apple.com` 以 HTTP 503 拒绝的问题：统一归一化为苹果 SRP 接受的 `Mac OS X` 拼写；过旧的 `Mac OS X` 10.x 身份会整体替换为当前 Mac 身份，避免过了登录却在 2FA 环节被 403（#432）。
+- 修复 `iphone-control login` 在 anisette 身份使用被拒的 `macOS` 拼写或过旧 Mac OS X 版本时，被 `gsa.apple.com` 以 HTTP 503 / SRP `-29004` / 403 拒绝的问题：被拒身份统一替换为一套一致的当前 Mac client-info 与 User-Agent（#432）。
 
 ## [0.5.4] - 2026-12-23
 

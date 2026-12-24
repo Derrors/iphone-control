@@ -141,36 +141,17 @@ fn os_segment(client_info: &str) -> Option<&str> {
     client_info.split("> <").nth(1)
 }
 
-/// Rewrites a rejected `macOS` OS token to the accepted `Mac OS X` spelling while preserving the rest of the
-/// server-provided identity (model, version, build, client). `None` when the shape is not the expected three fields
-/// or the OS token is already something else; callers then leave the string untouched.
-pub fn normalize_macos_spelling(client_info: &str) -> Option<String> {
-    let mut fields = client_info.split("> <");
-    let model = fields.next()?;
-    let os = fields.next()?;
-    let client = fields.next()?;
-    if fields.next().is_some() {
-        return None;
-    }
-    let mut os_fields = os.split(';');
-    if os_fields.next()? != "macOS" {
-        return None;
-    }
-    let rest: Vec<&str> = os_fields.collect();
-    if rest.is_empty() {
-        return None;
-    }
-    Some(format!("{model}> <Mac OS X;{}> <{client}", rest.join(";")))
-}
-
-/// Whether the identity is an old `Mac OS X` release (major < 11) that passes SRP but is refused at the 2FA
-/// endpoints. Unknown / unparseable identities are not treated as legacy.
-pub fn is_legacy_mac_os_x(client_info: &str) -> bool {
+/// Whether the remote identity is one Apple now refuses:
+/// - OS token spelled `macOS`: SRP init answers 503 (the accepted spelling is `Mac OS X`);
+/// - `Mac OS X` major < 11: passes SRP but is answered 403 on the 2FA `/auth*` endpoints.
+/// Unknown / unparseable identities are left untouched.
+pub fn is_refused_mac(client_info: &str) -> bool {
     let Some(os) = os_segment(client_info) else {
         return false;
     };
     let mut fields = os.split(';');
     match fields.next() {
+        Some("macOS") => true,
         Some("Mac OS X") => fields
             .next()
             .and_then(|version| version.split('.').next())
@@ -180,16 +161,14 @@ pub fn is_legacy_mac_os_x(client_info: &str) -> bool {
     }
 }
 
-/// Normalizes a remote anisette identity before it is sent to Apple. Returns the client info to use and, when the
-/// whole identity was replaced, a matching User-Agent override (`None` keeps the server-provided UA).
+/// Normalizes a remote anisette identity before it is sent to Apple. Refused `macOS`/old identities are replaced
+/// with one known-consistent current Mac client-info + User-Agent pair (the spelling alone leaves a stale server UA
+/// that can trip SRP `-29004` environment mismatch); other identities pass through.
 pub fn normalize_remote_identity(client_info: &str) -> (String, Option<String>) {
-    if is_legacy_mac_os_x(client_info) {
+    if is_refused_mac(client_info) {
         return (CURRENT_MAC_CLIENT_INFO.to_owned(), Some(CURRENT_MAC_USER_AGENT.to_owned()));
     }
-    match normalize_macos_spelling(client_info) {
-        Some(normalized) => (normalized, None),
-        None => (client_info.to_owned(), None),
-    }
+    (client_info.to_owned(), None)
 }
 
 pub const DS_ID: i64 = -2;

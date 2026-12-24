@@ -1289,14 +1289,15 @@ mod tests {
     }
 
     // iphone-control #432 / claration/Impactor#305: Apple's SRP endpoint answers 503 when the OS token is spelled
-    // "macOS"; the historical "Mac OS X" spelling is accepted. Remote anisette servers still return the rejected
-    // spelling, so the identity is normalized before it reaches GsService2.
+    // "macOS", and old Mac OS X 10.x identities are refused at the 2FA endpoints. Remote anisette servers still
+    // return those identities, so a refused one is replaced with one consistent current Mac client-info + UA pair.
     #[test]
     fn anisette_identity_uses_accepted_mac_os_x_spelling() {
-        let modern = "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
-        let (info, ua) = omnisette::adi_proxy::normalize_remote_identity(modern);
-        assert_eq!(info, "<Mac15,7> <Mac OS X;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>");
-        assert!(ua.is_none(), "spelling-only fix keeps the server UA");
+        let modern_macos = "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+        let (info, ua) = omnisette::adi_proxy::normalize_remote_identity(modern_macos);
+        assert_eq!(info, omnisette::adi_proxy::CURRENT_MAC_CLIENT_INFO);
+        assert_eq!(ua.as_deref(), Some(omnisette::adi_proxy::CURRENT_MAC_USER_AGENT));
+        assert!(info.contains("<Mac OS X;"), "replacement must use the accepted spelling");
 
         // An old Mac OS X 10.x identity passes SRP but is refused at the 2FA endpoints: swap the whole identity.
         let legacy = "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
@@ -1304,9 +1305,9 @@ mod tests {
         assert_eq!(info, omnisette::adi_proxy::CURRENT_MAC_CLIENT_INFO);
         assert_eq!(ua.as_deref(), Some(omnisette::adi_proxy::CURRENT_MAC_USER_AGENT));
 
-        // Already-accepted identities and malformed strings pass through.
+        // A current "Mac OS X" (major >= 11) identity and malformed strings pass through untouched.
         let ok = "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
-        assert_eq!(omnisette::adi_proxy::normalize_remote_identity(ok).0, ok);
+        assert_eq!(omnisette::adi_proxy::normalize_remote_identity(ok), (ok.to_owned(), None));
         assert_eq!(omnisette::adi_proxy::normalize_remote_identity("garbage").0, "garbage");
         assert!(omnisette::adi_proxy::LOOKUP_CLIENT_INFO.contains("<Mac OS X;"));
     }

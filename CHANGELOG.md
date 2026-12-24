@@ -20,7 +20,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ### Fixes
 
-- `iphone-control login` no longer fails with HTTP 503 from `gsa.apple.com` when the anisette identity spells the OS token `macOS`; it is normalized to the `Mac OS X` spelling Apple's SRP endpoint accepts, and stale `Mac OS X` 10.x identities are replaced with a current Mac identity so the 2FA step is not refused (#432).
+- `iphone-control login` no longer fails with HTTP 503 (or SRP `-29004`/403 environment errors) from `gsa.apple.com` when the anisette identity uses the rejected `macOS` spelling or an outdated Mac OS X release; refused identities are replaced with one consistent current Mac client-info/User-Agent pair (#432).
 
 ## [0.5.4] - 2026-12-23
 

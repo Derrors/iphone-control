@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-24
+
 ### 新功能
 
 - Windows 11（仍为实验性）：一行命令安装、后台服务、命名实例和 `iphone-control update` 都和别的系统一样可用，见 [Windows](https://derrors.github.io/iphone-control/deploy/windows)。
@@ -738,7 +740,8 @@ Linux 上也能经 Wi-Fi 控制；iOS 17–26 的 iPhone 和 iPad 也能经 Wi-F
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.4...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.5...HEAD
+[0.5.5]: https://github.com/Derrors/iphone-control/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/Derrors/iphone-control/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/Derrors/iphone-control/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/Derrors/iphone-control/compare/v0.5.1...v0.5.2

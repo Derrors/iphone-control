@@ -4,7 +4,7 @@ use super::*;
 
 impl Daemon {
     /// 当前界面的元素树。缓存不超过 `max_age` 就直接用（0 = 总是重读）；重读的结果写回缓存
-    pub(super) async fn tree(&self, g: &mut Inner, max_age: Duration) -> crate::error::Result<Tree> {
+    pub(crate) async fn tree(&self, g: &mut Inner, max_age: Duration) -> crate::error::Result<Tree> {
         self.tree_with_source(g, max_age).await.map(|(tree, _)| tree)
     }
 

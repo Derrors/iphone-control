@@ -15,7 +15,7 @@ pub mod core;
 pub mod detached;
 pub mod devices;
 mod devtools;
-mod doctor;
+pub mod doctor;
 pub mod error;
 pub mod eventlog;
 mod forward;

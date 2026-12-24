@@ -110,11 +110,64 @@ pub fn looks_like_bundle_id(app: &str) -> bool {
     app.contains('.') && !app.contains(' ')
 }
 
-/// 在按优先级排列的 App 列表里，先找名字完全相同的，再找包含该文字的（不区分大小写）；始终忽略带 `hidden` 标记的系统服务。
+/// Canonical Apple system app bundle IDs mapped to common English, Simplified Chinese, and Traditional Chinese
+/// display names and synonyms (checked after exact display-name matches and before substring fallback).
+const SYSTEM_APP_ALIASES: &[(&str, &[&str])] = &[
+    ("com.apple.mobileslideshow", &["photos", "photo", "照片", "相册", "相冊", "图库", "圖庫"]),
+    ("com.apple.Preferences", &["settings", "setting", "设置", "設置", "设定", "設定"]),
+    ("com.apple.camera", &["camera", "相机", "相機"]),
+    ("com.apple.MobileSMS", &["messages", "message", "sms", "imessage", "信息", "短信", "訊息"]),
+    ("com.apple.mobilephone", &["phone", "电话", "電話"]),
+    ("com.apple.mobilesafari", &["safari", "浏览器", "瀏覽器"]),
+    ("com.apple.mobilenotes", &["notes", "note", "备忘录", "備忘錄"]),
+    ("com.apple.mobilemail", &["mail", "邮件", "郵件"]),
+    ("com.apple.mobilecal", &["calendar", "日历", "日曆"]),
+    ("com.apple.reminders", &["reminders", "reminder", "提醒事项", "提醒事項"]),
+    ("com.apple.mobiletimer", &["clock", "时钟", "時鐘", "闹钟", "鬧鐘"]),
+    ("com.apple.weather", &["weather", "天气", "天氣"]),
+    ("com.apple.Maps", &["maps", "map", "地图", "地圖"]),
+    ("com.apple.AppStore", &["app store", "appstore", "应用商店", "應用商店"]),
+    ("com.apple.calculator", &["calculator", "计算器", "計算機"]),
+    ("com.apple.MobileAddressBook", &["contacts", "contact", "通讯录", "通訊錄", "联络人", "聯絡人"]),
+    ("com.apple.DocumentsApp", &["files", "file", "文件", "檔案"]),
+    ("com.apple.Music", &["music", "音乐", "音樂"]),
+    ("com.apple.Health", &["health", "健康"]),
+    ("com.apple.Passbook", &["wallet", "钱包", "錢包"]),
+    ("com.apple.shortcuts", &["shortcuts", "shortcut", "快捷指令"]),
+    ("com.apple.VoiceMemos", &["voice memos", "语音备忘录", "語音備忘錄"]),
+    ("com.apple.facetime", &["facetime"]),
+    ("com.apple.findmy", &["find my", "查找", "尋找"]),
+    ("com.apple.Translate", &["translate", "翻译", "翻譯"]),
+    ("com.apple.compass", &["compass", "指南针", "指南針"]),
+    ("com.apple.stocks", &["stocks", "股市"]),
+    ("com.apple.iBooks", &["books", "图书", "圖書"]),
+    ("com.apple.podcasts", &["podcasts", "播客"]),
+    ("com.apple.Home", &["home", "家庭"]),
+    ("com.apple.tv", &["tv", "apple tv"]),
+    ("com.apple.Passwords", &["passwords", "密码", "密碼"]),
+];
+
+fn system_alias_bundle_id(app: &str) -> Option<&'static str> {
+    let key = app.trim().to_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    SYSTEM_APP_ALIASES.iter().find(|(_, aliases)| aliases.iter().any(|a| *a == key)).map(|(bid, _)| *bid)
+}
+
+/// 在按优先级排列的 App 列表里，先找名字完全相同的，再按常见系统 App 的中英文别名精确匹配（确认目标在列表中存在且非 `hidden`），
+/// 最后再找包含该文字的（不区分大小写）；始终忽略带 `hidden` 标记的系统服务。
 pub fn resolve<'a>(app: &str, lists: impl IntoIterator<Item = &'a [AppInfo]> + Clone) -> Option<String> {
     for apps in lists.clone() {
         if let Some(a) = apps.iter().find(|a| !a.hidden && a.name == app) {
             return Some(a.bundle_id.clone());
+        }
+    }
+    if let Some(candidate_bid) = system_alias_bundle_id(app) {
+        for apps in lists.clone() {
+            if let Some(a) = apps.iter().find(|a| !a.hidden && a.bundle_id.eq_ignore_ascii_case(candidate_bid)) {
+                return Some(a.bundle_id.clone());
+            }
         }
     }
     let needle = app.to_lowercase();
@@ -314,5 +367,46 @@ mod tests {
         assert_eq!(app_for_url("maps:?q=x", &apps).as_deref(), Some("com.apple.Maps"));
         assert_eq!(app_for_url("nothing://x", &apps), None);
         assert_eq!(app_for_url("no scheme", &apps), None);
+    }
+
+    #[test]
+    fn system_app_aliases_fallback_across_languages() {
+        let zh_system = parse_apps(HashMap::from([
+            app("CFBundleDisplayName", "照片", "com.apple.mobileslideshow", false),
+            app("CFBundleDisplayName", "设置", "com.apple.Preferences", false),
+            app("CFBundleDisplayName", "相机", "com.apple.camera", false),
+            app("CFBundleDisplayName", "备忘录", "com.apple.mobilenotes", true),
+        ]));
+        let en_system = parse_apps(HashMap::from([
+            app("CFBundleDisplayName", "Photos", "com.apple.mobileslideshow", false),
+            app("CFBundleDisplayName", "Settings", "com.apple.Preferences", false),
+        ]));
+        let u = parse_apps(HashMap::from([app("CFBundleDisplayName", "Photos", "com.example.myphotos", false)]));
+
+        // Chinese-locale system apps resolved via English names and Chinese synonyms.
+        assert_eq!(resolve("Photos", [&zh_system[..]]).as_deref(), Some("com.apple.mobileslideshow"));
+        assert_eq!(resolve("photos", [&zh_system[..]]).as_deref(), Some("com.apple.mobileslideshow"));
+        assert_eq!(resolve("相册", [&zh_system[..]]).as_deref(), Some("com.apple.mobileslideshow"));
+        assert_eq!(resolve("Settings", [&zh_system[..]]).as_deref(), Some("com.apple.Preferences"));
+        assert_eq!(resolve("  camera ", [&zh_system[..]]).as_deref(), Some("com.apple.camera"));
+
+        // English-locale system apps resolved via Chinese names.
+        assert_eq!(resolve("照片", [&en_system[..]]).as_deref(), Some("com.apple.mobileslideshow"));
+        assert_eq!(resolve("设置", [&en_system[..]]).as_deref(), Some("com.apple.Preferences"));
+
+        // Exact user app match still beats system alias.
+        assert_eq!(resolve("Photos", [&u[..], &zh_system[..]]).as_deref(), Some("com.example.myphotos"));
+
+        // Uninstalled or hidden system apps never resolve through aliases.
+        assert_eq!(resolve("Calculator", [&zh_system[..]]), None);
+        assert_eq!(resolve("Notes", [&zh_system[..]]), None);
+        // Aliases are exact only, never substring matched.
+        assert_eq!(resolve("pho", [&zh_system[..]]), None);
+
+        // Exact system alias beats third-party fuzzy substring match, while exact user name still wins.
+        let third_party =
+            parse_apps(HashMap::from([app("CFBundleDisplayName", "Google Photos", "com.google.photos", false)]));
+        assert_eq!(resolve("Photos", [&third_party[..], &zh_system[..]]).as_deref(), Some("com.apple.mobileslideshow"));
+        assert_eq!(resolve("Google Photos", [&third_party[..], &zh_system[..]]).as_deref(), Some("com.google.photos"));
     }
 }

@@ -59,6 +59,9 @@ pub struct Config {
     /// Native control: a tap by text whose target the last read had goes by that read once the target, asked alone,
     /// and the element on top at the tap point check out (`IPHONE_CONTROL_TAP_KNOWN`, off by default)
     pub tap_known: bool,
+    /// AI task guard: pause for human confirmation before tapping, long-pressing, or starting a swipe/drag on a
+    /// sensitive payment, deletion, or send button (`IPHONE_CONTROL_GUARD_SENSITIVE`, on by default)
+    pub guard_sensitive: bool,
     /// Native control: the layout text is typed in as keys, read back and pasted if it doesn't show as typed
     /// (`IPHONE_CONTROL_TYPE_KEYS`); None: all text is pasted
     pub type_keys: Option<KeyLayout>,
@@ -157,6 +160,11 @@ pub fn own_wifi_discovery(v: Option<&str>) -> bool {
 /// An on/off setting: on for `1`, `true`, `yes` or `on` (any case), off for anything else and when unset
 pub(crate) fn switched_on(v: Option<&str>) -> bool {
     v.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// An on-by-default setting turned off explicitly by `0`, `false`, `no` or `off` (any case)
+pub(crate) fn switched_off(v: Option<&str>) -> bool {
+    v.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
 }
 
 #[derive(Clone, Default)]
@@ -328,6 +336,7 @@ impl Config {
             hid_idle: parse_hid_idle_secs(env(crate::protocol::env::HID_IDLE_SECS).as_deref()),
             ax_request_timeout: parse_ax_timeout_ms(env(crate::protocol::env::AX_TIMEOUT_MS).as_deref()),
             tap_known: switched_on(env(crate::protocol::env::TAP_KNOWN).as_deref()),
+            guard_sensitive: !switched_off(env(crate::protocol::env::GUARD_SENSITIVE).as_deref()),
             type_keys: KeyLayout::parse(env(crate::protocol::env::TYPE_KEYS).as_deref()),
             // the daemon's own tests never browse the network nor hold a phone's heartbeat
             own_wifi_discovery: !cfg!(test) && own_wifi_discovery(env(crate::protocol::env::WIFI_DISCOVERY).as_deref()),
@@ -376,6 +385,7 @@ impl Config {
             hid_idle: crate::supervise::HID_IDLE,
             ax_request_timeout: ictl_ax::session::REQUEST_TIMEOUT,
             tap_known: false,
+            guard_sensitive: true,
             type_keys: None,
             own_wifi_discovery: false,
             offline_alert: Duration::from_secs(10 * 60),

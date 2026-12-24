@@ -3326,3 +3326,341 @@ async fn hid_touch_rotation_prefers_springboard_for_hid_fallback_and_falls_back_
         assert!(err_old.contains("WDA"), "expected wda_down error, got: {err_old}");
     }
 }
+
+#[tokio::test]
+async fn sensitive_action_guard_confirms_in_task_and_respects_rejection_and_toggle() {
+    use crate::protocol::{Delivery, ElementSelector, FailureStage, TouchPhase};
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let screen = ictl_ui::ScreenSize { width: 400.0, height: 800.0 };
+            let pay_nested_tree = || {
+                ictl_ui::parse_tree(
+                    r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="400" height="800">
+                        <XCUIElementTypeButton type="XCUIElementTypeButton" label="极速支付" name="primaryAction" x="100" y="600" width="200" height="50">
+                            <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="¥99" x="165" y="610" width="70" height="30"/>
+                        </XCUIElementTypeButton>
+                    </XCUIElementTypeApplication>"#,
+                    screen,
+                )
+            };
+            let multi_tree = || {
+                ictl_ui::parse_tree(
+                    r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="400" height="800">
+                        <XCUIElementTypeButton type="XCUIElementTypeButton" label="发送" x="20" y="100" width="120" height="50"/>
+                        <XCUIElementTypeButton type="XCUIElementTypeButton" label="永久删除" x="200" y="100" width="120" height="50"/>
+                        <XCUIElementTypeKey type="XCUIElementTypeKey" label="Delete" x="300" y="700" width="60" height="50"/>
+                    </XCUIElementTypeApplication>"#,
+                    screen,
+                )
+            };
+
+            // 1. TapElement unit-level checks (partial text, id selector, and Keyboard Key Delete without selector.kind).
+            {
+                let tree = pay_nested_tree();
+                let partial = ictl_ui::find_matching(&tree.elements, ictl_ui::Selector::text("极速"))[0];
+                let ask = crate::tools::tap_element_sensitive_ask(&tree, partial, 200.0, 625.0, "极速")
+                    .expect("partial match on 极速支付 must require confirmation");
+                assert!(ask.action.contains("极速支付"), "{}", ask.action);
+
+                let by_id = ictl_ui::find_matching(
+                    &tree.elements,
+                    ictl_ui::Selector { text: "", kind: None, id: Some("primaryAction"), mode: ictl_ui::MatchMode::Auto },
+                )[0];
+                let ask = crate::tools::tap_element_sensitive_ask(&tree, by_id, 200.0, 625.0, "id=primaryAction")
+                    .expect("id selector matching 极速支付 must require confirmation");
+                assert!(ask.action.contains("极速支付"), "{}", ask.action);
+
+                let mt = multi_tree();
+                let del_key = ictl_ui::find_matching(&mt.elements, ictl_ui::Selector::text("Delete"))[0];
+                assert!(
+                    crate::tools::tap_element_sensitive_ask(&mt, del_key, 330.0, 725.0, "Delete").is_none(),
+                    "Key 'Delete' without selector.kind must never trigger confirmation"
+                );
+            }
+
+            // 2. Tap at child StaticText "¥99" inside parent Button "极速支付" still triggers confirmation.
+            {
+                let (d, _ops, _ipa) = simulated_phone_daemon("sensitive-tap-nested");
+                {
+                    let mut g = d.inner.lock().await;
+                    g.cache.elements = Some((Instant::now(), pay_nested_tree()));
+                }
+                let (task, token) =
+                    d.tasks.open("嵌套按钮敏感测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
+                let req = Request::Tap { x: 200.0, y: 625.0, count: 1 };
+                let d2 = d.clone();
+                let req2 = req.clone();
+                let task_fut = tokio::task::spawn_local(async move {
+                    let ctx = CallCtx { task: Some(token), ..Default::default() };
+                    d2.handle(req2, Instant::now(), ctx).await
+                });
+                answer_pending_confirm(&d, task.id(), false).await;
+                let resp = tokio::time::timeout(Duration::from_secs(2), task_fut).await.unwrap().unwrap();
+                assert!(matches!(resp, Response::Error { .. }), "rejected nested tap must error: {resp:?}");
+                assert_eq!(resp.delivery(&req), Delivery::NotSent);
+                assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight));
+                assert_eq!(task_state_of(&d, task.id()), "running");
+            }
+
+            // 3. LongPress, Touch::Down, and Swipe with hold > 0 starting on sensitive button are all rejected.
+            for (tag, req) in [
+                ("sensitive-long", Request::LongPress { x: 200.0, y: 625.0, seconds: 1.0 }),
+                ("sensitive-down", Request::Touch { phase: TouchPhase::Down, x: 200.0, y: 625.0 }),
+                (
+                    "sensitive-swipe-hold",
+                    Request::Swipe { from: (200.0, 625.0), to: (200.0, 200.0), seconds: 0.3, hold: 0.5 },
+                ),
+            ] {
+                let (d, _ops, _ipa) = simulated_phone_daemon(tag);
+                {
+                    let mut g = d.inner.lock().await;
+                    g.cache.elements = Some((Instant::now(), pay_nested_tree()));
+                }
+                let (task, token) = d.tasks.open(tag, "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
+                let d2 = d.clone();
+                let req2 = req.clone();
+                let task_fut = tokio::task::spawn_local(async move {
+                    let ctx = CallCtx { task: Some(token), ..Default::default() };
+                    d2.handle(req2, Instant::now(), ctx).await
+                });
+                answer_pending_confirm(&d, task.id(), false).await;
+                let resp = tokio::time::timeout(Duration::from_secs(2), task_fut).await.unwrap().unwrap();
+                assert!(matches!(resp, Response::Error { .. }), "{tag} rejected must error: {resp:?}");
+                assert_eq!(resp.delivery(&req), Delivery::NotSent);
+                assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight));
+            }
+
+            // 4. TapSequence hitting TWO sensitive buttons ("发送" and "永久删除") lists BOTH in confirmation prompt.
+            {
+                let (d, _ops, _ipa) = simulated_phone_daemon("sensitive-seq-multi");
+                {
+                    let mut g = d.inner.lock().await;
+                    g.cache.elements = Some((Instant::now(), multi_tree()));
+                }
+                let (task, token) =
+                    d.tasks.open("多敏感连点测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
+                let req = Request::TapSequence { points: vec![(80.0, 125.0), (260.0, 125.0)] };
+                let d2 = d.clone();
+                let req2 = req.clone();
+                let task_fut = tokio::task::spawn_local(async move {
+                    let ctx = CallCtx { task: Some(token), ..Default::default() };
+                    d2.handle(req2, Instant::now(), ctx).await
+                });
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while task_state_of(&d, task.id()) != "waiting" {
+                    assert!(Instant::now() < deadline);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let events = task.subscribe().await.events;
+                let confirm_json = events
+                    .iter()
+                    .find(|(_, e)| e.event == "confirm")
+                    .map(|(_, e)| e.data.to_string())
+                    .expect("confirm event must exist");
+                assert!(
+                    confirm_json.contains("发送") && confirm_json.contains("永久删除"),
+                    "sequence prompt must list all sensitive targets, got: {confirm_json}"
+                );
+                answer_pending_confirm(&d, task.id(), false).await;
+                let resp = tokio::time::timeout(Duration::from_secs(2), task_fut).await.unwrap().unwrap();
+                assert_eq!(resp.delivery(&req), Delivery::NotSent);
+            }
+
+            // 5. TOCTOU: approving "发送" must NOT authorize clicking "永久删除" when the screen changes mid-wait.
+            {
+                let (d, _ops, _ipa) = simulated_phone_daemon("sensitive-toctou");
+                {
+                    let mut g = d.inner.lock().await;
+                    g.cache.elements = Some((Instant::now(), multi_tree()));
+                }
+                let (task, token) =
+                    d.tasks.open("TOCTOU 测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
+                let req = Request::Tap { x: 80.0, y: 125.0, count: 1 };
+                let d2 = d.clone();
+                let req2 = req.clone();
+                let task_fut = tokio::task::spawn_local(async move {
+                    let ctx = CallCtx { task: Some(token), ..Default::default() };
+                    d2.handle(req2, Instant::now(), ctx).await
+                });
+                // Wait for first confirm ("发送"), swap tree at (80, 125) to "永久删除", then approve first confirm.
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while task_state_of(&d, task.id()) != "waiting" {
+                    assert!(Instant::now() < deadline);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                {
+                    let mut g = d.inner.lock().await;
+                    g.cache.elements = Some((
+                        Instant::now(),
+                        ictl_ui::parse_tree(
+                            r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="400" height="800">
+                                <XCUIElementTypeButton type="XCUIElementTypeButton" label="永久删除" x="20" y="100" width="120" height="50"/>
+                            </XCUIElementTypeApplication>"#,
+                            screen,
+                        ),
+                    ));
+                }
+                answer_pending_confirm(&d, task.id(), true).await;
+                // Wait for the SECOND distinct confirm event ("永久删除") before answering it.
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let events = task.subscribe().await.events;
+                    if events.iter().filter(|(_, e)| e.event == "confirm").count() >= 2 {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "expected second confirmation prompt for 永久删除");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                answer_pending_confirm(&d, task.id(), false).await;
+                let resp = tokio::time::timeout(Duration::from_secs(2), task_fut).await.unwrap().unwrap();
+                let msg = match resp {
+                    Response::Error { message, .. } => message,
+                    other => panic!("expected re-prompt rejection, got: {other:?}"),
+                };
+                assert!(msg.contains("永久删除"), "expected second confirmation for 永久删除, got: {msg}");
+            }
+
+            // 6. Stale `g.cache.elements` (before `acted_at`) and `g.cache.read` are never trusted as a safe bypass.
+            {
+                let (d, _ops, _ipa) = simulated_phone_daemon("sensitive-stale-cache");
+                {
+                    let mut g = d.inner.lock().await;
+                    let safe_tree = ictl_ui::parse_tree(
+                        r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="400" height="800">
+                            <XCUIElementTypeButton type="XCUIElementTypeButton" label="普通按钮" x="100" y="600" width="200" height="50"/>
+                        </XCUIElementTypeApplication>"#,
+                        screen,
+                    );
+                    g.cache.elements = Some((Instant::now() - Duration::from_secs(10), safe_tree.clone()));
+                    g.cache.acted_at = Some(Instant::now());
+                    g.cache.read = Some(crate::core::LastRead {
+                        at: Instant::now(),
+                        tree: safe_tree,
+                        refs: Vec::new(),
+                        pid: 1,
+                    });
+                }
+                let mut g = d.inner.lock().await;
+                let res = d.fresh_tree_for_guard(&mut g).await;
+                assert!(
+                    !matches!(res, Ok(Some(_))),
+                    "stale cache.elements and cache.read must never be returned by fresh_tree_for_guard, got: {res:?}"
+                );
+            }
+
+            // 7. Non-task call and guard_sensitive=false bypass the confirmation prompt.
+            // Use `count: 0` on `Request::Tap` so once the guard is bypassed, `Daemon::tap` fails fast on its
+            // preflight range check instead of trying to connect to usbmuxd (which stalls >2 s on Windows without
+            // Apple Devices installed).
+            {
+                let (d, _ops, _ipa) = simulated_phone_daemon("sensitive-non-task");
+                {
+                    let mut g = d.inner.lock().await;
+                    g.cache.elements = Some((Instant::now(), pay_nested_tree()));
+                }
+                let resp = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    d.handle(Request::Tap { x: 200.0, y: 625.0, count: 0 }, Instant::now(), CallCtx::default()),
+                )
+                .await
+                .expect("non-task call must not wait for confirmation");
+                let msg = match resp {
+                    Response::Error { message, .. } => message,
+                    Response::Text { text, .. } => text,
+                    other => panic!("unexpected response: {other:?}"),
+                };
+                assert!(msg.contains("count"), "expected tap count preflight error, got: {msg}");
+                assert!(!msg.contains("用户不同意") && !msg.contains("didn't allow"));
+
+                let dir = tempfile::tempdir().unwrap();
+                let mut cfg = Config::for_test(dir.path());
+                cfg.guard_sensitive = false;
+                let d_off = TestDaemon::from_parts(Daemon::new(cfg), dir);
+                let (_task, token) =
+                    d_off.tasks.open("关闭守卫测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
+                let resp = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    d_off.handle(
+                        Request::TapElement {
+                            text: "极速支付".into(),
+                            index: 0,
+                            max_age_ms: 0,
+                            scroll: None,
+                            selector: ElementSelector::default(),
+                        },
+                        Instant::now(),
+                        CallCtx { task: Some(token.clone()), ..Default::default() },
+                    ),
+                )
+                .await
+                .expect("guard_sensitive=false must not wait for confirmation");
+                let msg = match resp {
+                    Response::Error { message, .. } => message,
+                    Response::Text { text, .. } => text,
+                    other => panic!("unexpected response: {other:?}"),
+                };
+                assert!(!msg.contains("用户不同意") && !msg.contains("didn't allow"));
+
+                let ep = Endpoint { udid: "SIM-PHONE".into(), device_id: 7, link: Link::Usb, network_address: None };
+                {
+                    let mut g = d_off.inner.lock().await;
+                    g.conn.set_device_for_test(Some(Device::from_endpoint(&ep)));
+                    g.conn.connected = vec![ep];
+                    g.conn.state = DeviceState::Ready;
+                    g.conn.missing = None;
+                    g.cache.elements = Some((Instant::now(), pay_nested_tree()));
+                }
+                let resp = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    d_off.handle(
+                        Request::Tap { x: 200.0, y: 625.0, count: 0 },
+                        Instant::now(),
+                        CallCtx { task: Some(token), ..Default::default() },
+                    ),
+                )
+                .await
+                .expect("guard_sensitive=false coord tap must not wait for confirmation");
+                let msg = match resp {
+                    Response::Error { message, .. } => message,
+                    Response::Text { text, .. } => text,
+                    other => panic!("unexpected response: {other:?}"),
+                };
+                assert!(msg.contains("count"), "expected tap count preflight error, got: {msg}");
+                assert!(!msg.contains("用户不同意") && !msg.contains("didn't allow"));
+            }
+
+            // 8. A background-flagged TapElement on a sensitive target must never bypass the guard.
+            {
+                let (d, _ops, _ipa) = simulated_phone_daemon("sensitive-bg-tap-el");
+                {
+                    let mut g = d.inner.lock().await;
+                    g.cache.unlocked_at = Some(Instant::now());
+                    g.cache.elements = Some((Instant::now(), pay_nested_tree()));
+                }
+                let (task, token) =
+                    d.tasks.open("后台标志敏感点击测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
+                let req = Request::TapElement {
+                    text: "极速支付".into(),
+                    index: 0,
+                    max_age_ms: 5000,
+                    scroll: None,
+                    selector: ElementSelector::default(),
+                };
+                let d2 = d.clone();
+                let req2 = req.clone();
+                let task_fut = tokio::task::spawn_local(async move {
+                    let ctx = CallCtx { task: Some(token), background: true, ..Default::default() };
+                    d2.handle(req2, Instant::now(), ctx).await
+                });
+                answer_pending_confirm(&d, task.id(), false).await;
+                let resp = tokio::time::timeout(Duration::from_secs(2), task_fut).await.unwrap().unwrap();
+                assert!(matches!(resp, Response::Error { .. }), "background TapElement must be blocked: {resp:?}");
+                assert_eq!(resp.delivery(&req), Delivery::NotSent);
+                assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight));
+                assert_eq!(task_state_of(&d, task.id()), "running");
+            }
+        })
+        .await;
+}

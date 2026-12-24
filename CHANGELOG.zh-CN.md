@@ -9,10 +9,14 @@
 ### 新功能
 
 - Windows 11（仍为实验性）：一行命令安装、后台服务、命名实例和 `iphone-control update` 都和别的系统一样可用，见 [Windows](https://derrors.github.io/iphone-control/deploy/windows)。
+- AI 任务中在执行点击、长按、连点或滑动/拖拽起点前，会实时核对是否命中支付、删除、还原/抹掉或发送/发布等高风险按钮并挂起等待人工确认；默认开启，可通过 `IPHONE_CONTROL_GUARD_SENSITIVE` 开关控制（#430）。
 
 ### 改进
 
 - 设置引导询问拔线后是否也用 Wi-Fi 控制手机时，默认选「是」。
+- `iphone-control doctor` 默认脱敏 UDID、非回环 IP 地址、URL 凭据/查询参数/片段、邮箱和用户主目录路径（含 Windows 用户目录）；需要原始输出时可加 `--raw`（#430）。
+- `iphone_launch_app` 与 `iphone_terminate_app` 支持常见 Apple 系统 App 的英/简/繁别名解析（如 `Photos`/`相册`、`Settings`/`设置`）（#430）。
+- `iphone_launch_app` 目标 App 已在前台且无阻挡弹窗时直接返回，不再重复启动（#430）。
 
 ## [0.5.4] - 2026-12-23
 

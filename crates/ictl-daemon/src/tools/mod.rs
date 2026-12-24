@@ -8,7 +8,7 @@ mod native;
 mod observe;
 mod scroll;
 
-pub(crate) use input::{Stroke, TapTarget};
+pub(crate) use input::{Stroke, TapResult, TapTarget};
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -61,8 +61,81 @@ const HOME_SETTLE: Duration = Duration::from_secs(2);
 /// 按电源键后最多等这么久，等 WDA 报锁屏（iPhone 12 mini 实测约 1 秒）
 const LOCK_WAIT: Duration = Duration::from_secs(3);
 
+/// Fingerprint binding a user's one-time confirmation to the exact sensitive action and target resolved before
+/// releasing the device lock (prevents TOCTOU drift between approval and execution).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SensitiveApproval {
+    pub fingerprint: String,
+}
+
+/// A confirmation request produced right before executing a sensitive action inside an AI task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SensitiveAsk {
+    pub action: String,
+    pub detail: String,
+    pub approval: SensitiveApproval,
+}
+
+/// Maximum age for a cached element tree (`g.cache.elements`) to be trusted by the sensitive-action guard.
+/// `g.cache.read` is intentionally NEVER trusted for security gating.
+pub(crate) const SENSITIVE_CACHE_MAX_AGE: Duration = Duration::from_secs(5);
+
+pub(crate) fn classify_ui_element(e: &elements::Element) -> Option<ictl_tasks::SensitiveMatch> {
+    let kind = Some(e.kind.as_str());
+    ictl_tasks::classify_sensitive_text(kind, &e.label)
+        .or_else(|| ictl_tasks::classify_sensitive_text(kind, &e.name))
+        .or_else(|| ictl_tasks::classify_sensitive_text(kind, &e.value))
+}
+
+/// Classifies the interactive element hit at `(x, y)` on `tree`.
+/// If the topmost hit is a keyboard key or editable text input, ONLY that element is classified (so `"Delete"` never
+/// triggers and underlying buttons are not falsely blamed). Otherwise, walks outward through non-occluded enclosing
+/// elements so inner labels like `StaticText "¥99"` still catch an enclosing `Button "极速支付"`.
+pub(crate) fn classify_point_on_tree(tree: &Tree, x: f64, y: f64) -> Option<ictl_tasks::SensitiveMatch> {
+    let hits = elements::elements_at(tree, x, y);
+    let first = *hits.first()?;
+    if ictl_tasks::is_keyboard_or_input_kind(Some(&first.kind)) {
+        return classify_ui_element(first);
+    }
+    hits.into_iter().find_map(classify_ui_element)
+}
+
+pub(crate) fn build_sensitive_ask(
+    matched: &ictl_tasks::SensitiveMatch,
+    gesture_desc: &str,
+    fingerprint: String,
+) -> SensitiveAsk {
+    let (action, detail) = matched.prompt(gesture_desc);
+    SensitiveAsk { action, detail, approval: SensitiveApproval { fingerprint } }
+}
+
+pub(crate) fn unverified_sensitive_ask(gesture_desc: &str, reason: &str) -> SensitiveAsk {
+    let action = ictl_l10n::trf!("无法确认敏感操作：{gesture_desc}", "Cannot verify sensitive target: {gesture_desc}");
+    let detail = ictl_l10n::trf!(
+        "未能读取当前界面以确认是否命中高风险按钮（{reason}）；需要你确认后再执行",
+        "Could not read the current screen to check for high-risk buttons ({reason}); confirm before continuing"
+    );
+    SensitiveAsk { action, detail, approval: SensitiveApproval { fingerprint: format!("unverified:{gesture_desc}") } }
+}
+
+pub(crate) fn tap_element_sensitive_ask(
+    tree: &Tree,
+    e: &elements::Element,
+    x: f64,
+    y: f64,
+    target_desc: &str,
+) -> Option<SensitiveAsk> {
+    let matched = classify_ui_element(e).or_else(|| {
+        if ictl_tasks::is_keyboard_or_input_kind(Some(&e.kind)) { None } else { classify_point_on_tree(tree, x, y) }
+    })?;
+    let gesture = ictl_l10n::trf!("按名称点击「{target_desc}」", "tapping \"{target_desc}\"");
+    let fp =
+        format!("tap_el:{:?}:{}:{}:{}:{},{}", matched.kind, matched.matched, e.kind, e.label, e.center.0, e.center.1);
+    Some(build_sensitive_ask(&matched, &gesture, fp))
+}
+
 /// Converts a protocol [`crate::protocol::ElementSelector`] + `text` into an [`elements::Selector`]
-pub(super) fn ui_selector<'a>(text: &'a str, sel: &'a crate::protocol::ElementSelector) -> elements::Selector<'a> {
+pub(crate) fn ui_selector<'a>(text: &'a str, sel: &'a crate::protocol::ElementSelector) -> elements::Selector<'a> {
     let mode = match sel.mode {
         crate::protocol::MatchMode::Auto => elements::MatchMode::Auto,
         crate::protocol::MatchMode::Exact => elements::MatchMode::Exact,

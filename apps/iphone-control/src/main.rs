@@ -100,8 +100,11 @@ enum Command {
         #[command(subcommand)]
         action: instance_cmd::InstanceAction,
     },
-    #[command(about = ictl_l10n::tr!("逐层诊断，每项失败都给出修复办法", "Layer-by-layer health check with a fix for each failure"))]
-    Doctor,
+    #[command(about = ictl_l10n::tr!("逐层诊断，每项失败都给出修复办法（默认隐去设备 ID、网络地址等隐私信息；加 --raw 显示原文）", "Layer-by-layer health check with a fix for each failure (redacts device IDs and network addresses by default; pass --raw for full output)"))]
+    Doctor {
+        #[arg(long, help = ictl_l10n::tr!("显示未脱敏的完整设备 ID、网络地址与路径", "Show unredacted device IDs, network addresses and paths"))]
+        raw: bool,
+    },
     #[command(about = ictl_l10n::tr!("设置引导：语言、代理、后台服务、配对、开发者模式、Apple ID、安装 WDA、自动解锁、通知、注册 MCP（可重复运行，做过的步骤跳过）", "Guided setup: language, proxy, background service, pairing, Developer Mode, Apple ID, WDA, auto-unlock, notifications, MCP registration (safe to re-run; done steps are skipped)"))]
     Setup {
         #[arg(help = ictl_l10n::tr!("重新设置：全部重走，或只改其中一项", "Set up again: all of it, or one part"))]
@@ -459,7 +462,7 @@ fn prints_and_exits(command: Option<&Command>) -> bool {
         command,
         Some(
             Command::Status { .. }
-                | Command::Doctor
+                | Command::Doctor { .. }
                 | Command::Devices
                 | Command::Wifi { .. }
                 | Command::McpConfig
@@ -562,7 +565,36 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
             instance_cmd::run(&cli.socket, named.as_deref(), instance_cmd::InstanceAction::List).await
         }
         Command::Instance { action } => instance_cmd::run(&cli.socket, named.as_deref(), action).await,
-        Command::Doctor => print_text(&cli.socket, Request::Doctor).await,
+        Command::Doctor { raw: true } => print_text(&cli.socket, Request::Doctor).await,
+        Command::Doctor { raw: false } => match client::ask(&cli.socket, Request::Doctor).await {
+            Ok(ictl_daemon::protocol::Response::Text { text, .. }) => {
+                let (redacted, changed) = ictl_daemon::doctor::redact_report(&text);
+                println!("{redacted}");
+                if changed {
+                    println!(
+                        "{}",
+                        ictl_l10n::tr!(
+                            "ℹ️ 已隐去设备 ID、网络地址等隐私信息（查看完整信息请加 --raw）",
+                            "ℹ️ Redacted device IDs and network addresses (pass --raw for full output)"
+                        )
+                    );
+                }
+                Ok(())
+            }
+            Ok(ictl_daemon::protocol::Response::Error { message, .. }) => {
+                let (redacted, _) = ictl_daemon::doctor::redact_report(&message);
+                bail!("{redacted}");
+            }
+            Ok(ictl_daemon::protocol::Response::Image { caption, .. }) => {
+                let (redacted, _) = ictl_daemon::doctor::redact_report(&caption);
+                println!("{redacted}");
+                Ok(())
+            }
+            Err(e) => {
+                let (redacted, _) = ictl_daemon::doctor::redact_report(&format!("{e:#}"));
+                bail!("{redacted}");
+            }
+        },
         // a named instance's setup is its phone's: the guide's other parts (language, proxy, the background service,
         // MCP registration) are the default instance's, and its services are `instance add`'s
         Command::Setup { .. } if named.is_some() => {

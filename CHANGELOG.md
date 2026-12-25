@@ -10,6 +10,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 - Programs that show the phone in a window can now pass on what you type key by key, shortcuts included, through the control socket's new `keys` request (iOS 27 and later) (#433).
 
+### Fixes
+
+- The control page shows an iPad mini 6 the right way up and lets you touch it (#438).
+
 ## [0.5.5] - 2026-12-24
 
 ### New

@@ -346,7 +346,8 @@ pub fn hevc_args_with(
     // the padding off, to even sizes (4:2:0); the scale is the padded width over the width in points, rounded
     let crop = points.filter(|(w, h)| *w > 1.0 && *h > 1.0).map(|(w, h)| {
         let (pw, ph) = (w.min(h).round(), w.max(h).round());
-        format!("crop=w='2*floor(min(iw,{pw}*round(iw/{pw}))/2)':h='2*floor(min(ih,{ph}*round(iw/{pw}))/2)':x=0:y=0,")
+        // an iPad may scan out a landscape framebuffer: the sides swap with it
+        format!("crop=w='2*floor(min(iw,if(gt(iw,ih),{ph},{pw})*round(min(iw,ih)/{pw}))/2)':h='2*floor(min(ih,if(gt(iw,ih),{pw},{ph})*round(min(iw,ih)/{pw}))/2)':x=0:y=0,")
     });
     let crop = crop.unwrap_or_default();
     let scale = if downscale {
@@ -1289,7 +1290,7 @@ mod tests {
         // turned (landscape points) or not, the crop is portrait: 430 wide at the padded width's scale
         let vf = at("-vf").unwrap();
         assert!(
-            vf.starts_with("crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)'"),
+            vf.starts_with("crop=w='2*floor(min(iw,if(gt(iw,ih),932,430)*round(min(iw,ih)/430))/2)':h='2*floor(min(ih,if(gt(iw,ih),430,932)*round(min(iw,ih)/430))/2)'"),
             "{vf}"
         );
         assert!(vf.ends_with("format=yuv420p"), "{vf}");
@@ -1665,7 +1666,7 @@ mod tests {
                 true,
                 true,
                 true,
-                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -hwaccel cuda -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=nv12 -c:v h264_nvenc -preset p4 -tune ll -rc constqp -qp 26 -delay 0 -zerolatency 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -hwaccel cuda -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,if(gt(iw,ih),932,430)*round(min(iw,ih)/430))/2)':h='2*floor(min(ih,if(gt(iw,ih),430,932)*round(min(iw,ih)/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=nv12 -c:v h264_nvenc -preset p4 -tune ll -rc constqp -qp 26 -delay 0 -zerolatency 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
             ),
             case(
                 va.clone(),
@@ -1683,7 +1684,7 @@ mod tests {
                 false,
                 true,
                 true,
-                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va -hwaccel vaapi -hwaccel_device va -f hevc -i pipe:0 -fps_mode passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=nv12,hwupload -c:v h264_vaapi -rc_mode CQP -qp 26 -async_depth 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va -hwaccel vaapi -hwaccel_device va -f hevc -i pipe:0 -fps_mode passthrough -an -vf crop=w='2*floor(min(iw,if(gt(iw,ih),932,430)*round(min(iw,ih)/430))/2)':h='2*floor(min(ih,if(gt(iw,ih),430,932)*round(min(iw,ih)/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=nv12,hwupload -c:v h264_vaapi -rc_mode CQP -qp 26 -async_depth 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
             ),
             case(
                 va,
@@ -1710,7 +1711,7 @@ mod tests {
                 true,
                 true,
                 false,
-                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -hwaccel qsv -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,format=nv12 -c:v h264_qsv -global_quality 20 -look_ahead 0 -async_depth 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -hwaccel qsv -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,if(gt(iw,ih),932,430)*round(min(iw,ih)/430))/2)':h='2*floor(min(ih,if(gt(iw,ih),430,932)*round(min(iw,ih)/430))/2)':x=0:y=0,format=nv12 -c:v h264_qsv -global_quality 20 -look_ahead 0 -async_depth 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
             ),
             case(
                 Kind::V4l2m2m,
@@ -1728,7 +1729,7 @@ mod tests {
                 true,
                 false,
                 true,
-                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=nv12 -c:v h264_v4l2m2m -b:v 2000k -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,if(gt(iw,ih),932,430)*round(min(iw,ih)/430))/2)':h='2*floor(min(ih,if(gt(iw,ih),430,932)*round(min(iw,ih)/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=nv12 -c:v h264_v4l2m2m -b:v 2000k -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
             ),
             case(
                 Kind::VideoToolbox,
@@ -1746,7 +1747,7 @@ mod tests {
                 true,
                 true,
                 true,
-                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -hwaccel videotoolbox -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=nv12 -c:v h264_videotoolbox -realtime 1 -b:v 2000k -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -hwaccel videotoolbox -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,if(gt(iw,ih),932,430)*round(min(iw,ih)/430))/2)':h='2*floor(min(ih,if(gt(iw,ih),430,932)*round(min(iw,ih)/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=nv12 -c:v h264_videotoolbox -realtime 1 -b:v 2000k -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
             ),
             case(
                 Kind::X264,
@@ -1764,7 +1765,7 @@ mod tests {
                 true,
                 true,
                 true,
-                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=yuv420p -c:v libx264 -preset veryfast -tune zerolatency -crf 25 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,if(gt(iw,ih),932,430)*round(min(iw,ih)/430))/2)':h='2*floor(min(ih,if(gt(iw,ih),430,932)*round(min(iw,ih)/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=yuv420p -c:v libx264 -preset veryfast -tune zerolatency -crf 25 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
             ),
         ];
         for c in &cases {

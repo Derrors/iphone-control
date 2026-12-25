@@ -661,6 +661,13 @@ impl Tasks {
                     "The user manages Wi-Fi access on the host"
                 )));
             }
+            // a batch with Cmd-H or Return in it could leave the task's apps or confirm something halfway, unchecked
+            if matches!(req, Request::Keys { .. }) {
+                return Err(refuse(ictl_l10n::tr!(
+                    "实时按键只用于用户自己的键盘，任务里请用输入文字的工具",
+                    "Live key presses are for the user's own keyboard; a task types text with the typing tool"
+                )));
+            }
             let mut waited = false;
             loop {
                 waited |= task.wait_running(gone).await?;

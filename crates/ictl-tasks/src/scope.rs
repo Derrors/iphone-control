@@ -64,6 +64,8 @@ pub fn scope_check(req: &Request) -> Option<Check> {
         | Request::Swipe { .. }
         | Request::TypeText { .. }
         | Request::ReplaceText { .. }
+        // refused before this, in `Tasks::admit`: here only in case that ever changes
+        | Request::Keys { .. }
         | Request::Touch { phase: TouchPhase::Down | TouchPhase::Move, .. } => Some(Check::Foreground),
         Request::WebEval { .. } => Some(Check::Page),
         Request::InstallApp { path } => Some(Check::AlwaysWhenScoped {

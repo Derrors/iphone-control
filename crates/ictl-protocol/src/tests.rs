@@ -316,6 +316,9 @@ fn all_request_variant_samples() -> Vec<Request> {
         Request::ReplaceText { text: "world".into(), submit: false },
         Request::PressButton { button: "home".into() },
         Request::Touch { phase: TouchPhase::Move, x: 5.0, y: 6.0 },
+        Request::Keys {
+            keys: vec![KeyChord { key: 0x04, modifiers: vec![0xE1, 0xE3] }, KeyChord { key: 0x2A, modifiers: vec![] }],
+        },
         Request::ListApps { include_system: false },
         Request::LaunchApp { app: "com.apple.Preferences".into() },
         Request::TerminateApp { app: "com.apple.Preferences".into() },
@@ -389,6 +392,7 @@ fn all_request_variants_keep_stable_wire_op_names() {
             Request::ReplaceText { .. } => "replace_text",
             Request::PressButton { .. } => "press_button",
             Request::Touch { .. } => "touch",
+            Request::Keys { .. } => "keys",
             Request::ListApps { .. } => "list_apps",
             Request::LaunchApp { .. } => "launch_app",
             Request::TerminateApp { .. } => "terminate_app",
@@ -441,7 +445,7 @@ fn all_request_variants_keep_stable_wire_op_names() {
         let roundtrip: Request = serde_json::from_str(&wire).unwrap();
         assert_eq!(&roundtrip, req, "round-trip mismatch for op={want_op}");
     }
-    assert_eq!(ops.len(), 52, "update golden test list whenever Request variants change");
+    assert_eq!(ops.len(), 53, "update golden test list whenever Request variants change");
 }
 
 #[test]
@@ -1068,7 +1072,7 @@ fn all_request_variants_round_trip_through_envelope_with_all_meta_fields() {
     };
 
     let cases = all_request_variant_samples();
-    assert_eq!(cases.len(), 52);
+    assert_eq!(cases.len(), 53);
 
     for req in cases {
         let env = RequestEnvelope::new(req.clone(), full_meta.clone());
@@ -1080,4 +1084,14 @@ fn all_request_variants_round_trip_through_envelope_with_all_meta_fields() {
         assert_eq!(old_ep, None);
         assert_eq!(old_meta, full_meta);
     }
+}
+
+/// Clients outside this repository write this by hand: the modifiers are optional, and left out when there are none
+#[test]
+fn keys_keep_their_wire_shape() {
+    let wire = r#"{"op":"keys","keys":[{"key":4,"modifiers":[225,227]},{"key":42}]}"#;
+    let req: Request = serde_json::from_str(wire).unwrap();
+    let chord = |key, modifiers: &[u64]| KeyChord { key, modifiers: modifiers.to_vec() };
+    assert_eq!(req, Request::Keys { keys: vec![chord(4, &[225, 227]), chord(42, &[])] });
+    assert_eq!(serde_json::to_string(&req).unwrap(), wire);
 }

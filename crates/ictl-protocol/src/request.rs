@@ -114,6 +114,34 @@ fn is_one(n: &u32) -> bool {
 /// [`Request::TapSequence`] 一个手势最多点几个点（同 `iphone_batch` 最多几步）
 pub const MAX_SEQUENCE_POINTS: usize = 20;
 
+/// [`Request::Keys`]: most chords in one request, so a batch can't hold the device for long
+pub const MAX_KEYS: usize = 64;
+
+/// One key press of [`Request::Keys`], as usages of the HID Keyboard/Keypad page (0x07): the modifiers go down in
+/// order, the key down and up, the modifiers up in reverse. Always the whole chord, never a separate down or up: a
+/// client that crashes or loses focus can't leave a key held
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyChord {
+    pub key: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<u64>,
+}
+
+impl KeyChord {
+    /// Left Control (0xE0) to right Command (0xE7)
+    const MODIFIERS: std::ops::RangeInclusive<u64> = 0xE0..=0xE7;
+
+    /// Whether the usages name keys (below 0x04 are error codes, above 0xE7 is reserved) and no key is there twice
+    pub fn is_valid(&self) -> bool {
+        (0x04..=0xE7).contains(&self.key)
+            && self
+                .modifiers
+                .iter()
+                .enumerate()
+                .all(|(i, m)| Self::MODIFIERS.contains(m) && *m != self.key && !self.modifiers[..i].contains(m))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TouchPhase {
@@ -218,6 +246,11 @@ pub enum Request {
         x: f64,
         #[serde(default)]
         y: f64,
+    },
+    /// Keys pressed one after another as on a hardware keyboard, 1 to [`MAX_KEYS`]. Nothing is pasted or read back, so
+    /// it is as fast as [`Self::Touch`]; like it, over CoreDevice HID (iOS 27 and later)
+    Keys {
+        keys: Vec<KeyChord>,
     },
     ListApps {
         include_system: bool,
@@ -523,6 +556,7 @@ impl Request {
             | Self::ReplaceText { .. }
             | Self::PressButton { .. }
             | Self::Touch { .. }
+            | Self::Keys { .. }
             | Self::LaunchApp { .. }
             | Self::TerminateApp { .. }
             | Self::OpenUrl { .. }

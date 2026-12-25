@@ -23,7 +23,7 @@ const TYPING_INTO_FRESH: Duration = Duration::from_secs(30);
 const ASK_FIELDS: usize = 8;
 /// How long typed keys may take to show in the field ([`Daemon::native_type_keys`])
 const KEYS_SHOWN: Duration = Duration::from_millis(1200);
-/// The pause after each typed key
+/// The pause between typed keys
 const KEY_GAP: Duration = Duration::from_millis(12);
 /// After one Backspace of a take-back ([`take_back`]), how long the field may take to show it
 const BACKSPACE_SHOWN: Duration = Duration::from_millis(500);

@@ -467,6 +467,12 @@ impl Daemon {
             -> std::pin::Pin<Box<dyn std::future::Future<Output = ictl_device::Result<()>> + Send + 'h>>,
     {
         let r = f(self.hid(g).await.map_err(|e| Error::action(Delivery::NotSent, FailureStage::Connect, e))?).await;
+        self.hid_done(g, r).await
+    }
+
+    /// What follows a command sent on the HID session: a failed one may still have reached the phone, and its tunnel is
+    /// dropped
+    async fn hid_done(&self, g: &mut Inner, r: ictl_device::Result<()>) -> crate::error::Result<()> {
         g.session.hid.used = Some(Instant::now());
         match r {
             Ok(()) => Ok(()),
@@ -1102,6 +1108,33 @@ mod tests {
                 matches!(err, Response::Error { retry_as_gesture, .. } if retry_as_gesture == (phase == TouchPhase::Down))
             );
             assert!(g.session.hid.touch_rotation.is_none());
+        }
+    }
+
+    /// Below iOS 27 live keys say what they need, whether WDA is up or not: not that WDA is down
+    #[tokio::test]
+    async fn live_keys_below_ios_27_say_so() {
+        let d = crate::core::tests::test_daemon("keys-no-hid");
+        let mut g = d.inner.lock().await;
+        g.conn.info = Some(ictl_device::DeviceInfo { product_version: "26.7.3".into(), ..Default::default() });
+        for state in [crate::machine::DeviceState::Ready, crate::machine::DeviceState::WdaStarting { last_error: None }]
+        {
+            g.conn.state = state;
+            for (lang, want) in [(ictl_l10n::Lang::En, "need iOS 27"), (ictl_l10n::Lang::Zh, "需要 iOS 27")] {
+                let keys = vec![crate::protocol::KeyChord { key: 0x04, modifiers: vec![] }];
+                let e = ictl_l10n::scope(lang, d.keys(&mut g, keys)).await.unwrap_err();
+                assert!(
+                    matches!(
+                        &e,
+                        Error::Action {
+                            delivery: crate::protocol::Delivery::NotSent,
+                            stage: crate::protocol::FailureStage::Preflight,
+                            message,
+                        } if message.contains(want) && !message.contains("WDA")
+                    ),
+                    "{e:?}"
+                );
+            }
         }
     }
 

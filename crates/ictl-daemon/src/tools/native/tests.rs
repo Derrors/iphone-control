@@ -266,6 +266,40 @@ fn overlay_only_system_alert_screen_reports_springboard_alert_without_app_elemen
     assert_eq!(tree.alert().map(|a| a.label.as_str()), Some("电量不足"));
 }
 
+/// Frames as an iPad mini 6 gave them (iPadOS 27.3, in Spanish), turned sideways: in the panel's portrait points
+#[test]
+fn an_ipads_paste_prompt_without_an_alert_is_answered_sideways() {
+    let part = |id, label: &str, xc_type, frame| ictl_ax::Element {
+        object: Some(ictl_ax::ObjectRef { pid: 36, id, is_app: false }),
+        label: label.into(),
+        xc_type,
+        frame: Some(frame),
+        enabled: true,
+        visible: true,
+        ..Default::default()
+    };
+    let over = [
+        part(1, "Spotlight quiere pegar desde dtpasteboardd", 48, (419.0, 436.5, 42.5, 260.0)),
+        part(2, "¿Quieres permitirlo?", 48, (394.0, 436.5, 18.0, 260.0)),
+        part(3, "No permitir pegar", 9, (269.5, 422.5, 48.0, 288.0)),
+        part(4, "Permitir pegar", 9, (325.5, 422.5, 48.0, 288.0)),
+    ];
+    let screen = ScreenSize { width: 1133.0, height: 744.0 };
+    let app = ictl_ax::Element {
+        object: Some(ictl_ax::ObjectRef { pid: 10, id: 1, is_app: true }),
+        frame: Some((0.0, 0.0, 1133.0, 744.0)),
+        ..Default::default()
+    };
+    let answers = [Rotation::TopToLeft, Rotation::TopToRight].map(|rot| {
+        let turned = super::ax::turn_overlay_elements(&over, rot, screen);
+        let src =
+            ictl_ax::node::to_node(std::slice::from_ref(&app), &turned, 1133.0, 744.0, &Default::default(), false);
+        paste_allow(&Tree::of(&src, screen))
+    });
+    // the way the title is above the buttons, "Permitir pegar" is the upper one
+    assert!(answers.iter().flatten().any(|(x, y)| (x - 566.5).abs() <= 1.0 && (y - 394.5).abs() <= 1.0), "{answers:?}");
+}
+
 fn info(version: &str) -> DeviceInfo {
     DeviceInfo {
         udid: "u".into(),

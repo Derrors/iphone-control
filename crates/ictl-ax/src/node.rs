@@ -476,7 +476,16 @@ pub fn to_node(
         .map(|e| (e.traits & trait_bit::STATUS_BAR == 0).then_some(e.frame.unwrap_or_default()))
         .collect();
     let shown = inherit_skips(overlays, shown);
-    out.children.extend(children_of(overlays, &shown));
+    let over = children_of(overlays, &shown);
+    match flat_paste_prompt(overlays, &shown) {
+        Some((title, frame)) => {
+            let a = Element { label: title.to_owned(), enabled: true, visible: true, ..Default::default() };
+            let mut alert = node("Alert", &a, frame);
+            alert.children = over;
+            out.children.push(alert);
+        }
+        None => out.children.extend(over),
+    }
     Source { roots: vec![out], incomplete: false, app_pid: None, app_bundle: None }
 }
 
@@ -553,6 +562,23 @@ fn looks_like_dialog(app: &[Element]) -> bool {
         && kinds.iter().filter(|k| **k == "Button").count() >= 2
         && kinds.contains(&"StaticText")
         && !kinds.iter().any(|k| matches!(*k, "Icon" | "Key" | "SecureTextField" | "Cell" | "Alert"))
+}
+
+/// The paste prompt drawn over an app without an alert element around it: its title and the box around its parts. An
+/// iPad's SpringBoard answers just two texts and two buttons («Spotlight quiere pegar desde
+/// dtpasteboardd», iPad mini 6, iPadOS 27.3), where an iPhone's come inside an Alert
+fn flat_paste_prompt<'a>(overlays: &'a [Element], shown: &[Option<Frame>]) -> Option<(&'a str, Frame)> {
+    let parts: Vec<(usize, Frame)> = shown.iter().enumerate().filter_map(|(i, f)| f.map(|f| (i, f))).collect();
+    if parts.iter().any(|(i, _)| kind(&overlays[*i]) == "Alert")
+        || !parts.iter().any(|(i, _)| kind(&overlays[*i]) == "Button")
+    {
+        return None;
+    }
+    let title = parts
+        .iter()
+        .map(|(i, _)| &overlays[*i])
+        .find(|e| kind(e) == "StaticText" && e.label.contains("dtpasteboardd"))?;
+    Some((&title.label, keys_box(&parts)?))
 }
 
 /// Elements under a left-out element are left out too
@@ -874,6 +900,30 @@ mod tests {
         let a_clean = alert(&with_status, true).expect("dialog alert");
         assert_eq!(a_clean.children.len(), 4, "status bar items excluded from alert children");
         assert!(a_clean.frame.y >= 380.0, "status bar frame must not stretch alert box: {:?}", a_clean.frame);
+    }
+
+    #[test]
+    fn a_paste_prompt_over_an_app_without_its_alert_reads_as_one() {
+        let app = [el(10, 1, None, "Spotlight", 2, (0.0, 0.0, 1133.0, 744.0))];
+        let mut time = el(39, 9, None, "14:03", 48, (0.0, 0.0, 80.0, 30.0));
+        time.traits = trait_bit::STATUS_BAR;
+        let mut over = vec![
+            time,
+            el(39, 1, None, "Spotlight quiere pegar desde dtpasteboardd", 48, (436.5, 282.5, 260.0, 42.5)),
+            el(39, 2, None, "¿Quieres permitirlo?", 48, (436.5, 332.0, 260.0, 18.0)),
+            el(39, 3, None, "Permitir pegar", 9, (422.5, 370.5, 288.0, 48.0)),
+            el(39, 4, None, "No permitir pegar", 9, (422.5, 426.5, 288.0, 48.0)),
+        ];
+        let alert = |over: &[Element]| {
+            to_node(&app, over, 1133.0, 744.0, &HashSet::new(), false).nodes().find(|n| n.kind == "Alert").cloned()
+        };
+        let a = alert(&over).expect("an alert");
+        assert_eq!(a.label, "Spotlight quiere pegar desde dtpasteboardd");
+        assert_eq!(a.children.len(), 4, "without the status bar");
+        assert_eq!(frame(&a), (423.0, 283.0, 288.0, 192.0), "in whole points");
+        // anything else SpringBoard draws stays as it comes
+        over[1].label = "Mensaje nuevo".into();
+        assert!(alert(&over).is_none());
     }
 
     #[test]

@@ -225,7 +225,14 @@ impl Daemon {
             )));
         }
         let keys = keys.into_iter().map(|k| (k.key, k.modifiers)).collect();
-        self.hid_do(g, move |h| Box::pin(h.type_usages(keys, Duration::from_millis(4)))).await
+        // As in `send_touch`, an open session is used as it is: `hid` first asks for the screen size, through WDA an HTTP
+        // request for every key, and keys need no geometry.
+        let h = match g.session.tunnel.as_mut().and_then(|t| t.open_hid()) {
+            Some(h) => h,
+            None => self.hid(g).await.map_err(|e| Error::action(Delivery::NotSent, FailureStage::Connect, e))?,
+        };
+        let r = Box::pin(h.type_usages(keys, Duration::from_millis(4))).await;
+        self.hid_done(g, r).await
     }
 
     pub(in crate::tools) async fn send_touch(

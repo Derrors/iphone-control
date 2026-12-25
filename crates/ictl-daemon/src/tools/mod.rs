@@ -467,6 +467,12 @@ impl Daemon {
             -> std::pin::Pin<Box<dyn std::future::Future<Output = ictl_device::Result<()>> + Send + 'h>>,
     {
         let r = f(self.hid(g).await.map_err(|e| Error::action(Delivery::NotSent, FailureStage::Connect, e))?).await;
+        self.hid_done(g, r).await
+    }
+
+    /// What follows a command sent on the HID session: a failed one may still have reached the phone, and its tunnel is
+    /// dropped
+    async fn hid_done(&self, g: &mut Inner, r: ictl_device::Result<()>) -> crate::error::Result<()> {
         g.session.hid.used = Some(Instant::now());
         match r {
             Ok(()) => Ok(()),

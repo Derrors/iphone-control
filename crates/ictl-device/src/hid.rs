@@ -676,14 +676,18 @@ impl HidSession {
 
     /// 停止屏幕媒体流。必须调用：直接丢掉的话手机端一直挂着这个会话（见 [`crate::Tunnel`]）
     pub async fn close(mut self) -> bool {
+        let mut indigo_dead = false;
         for action in self.recovery.take_close_actions() {
             match action {
+                // one wait for a dead stream, not one per modifier: the caller holds the device lock
+                CloseAction::ReleaseModifier(_) if indigo_dead => {}
                 CloseAction::ReleaseModifier(usage) => {
-                    let _ = tokio::time::timeout(
+                    let up = tokio::time::timeout(
                         Duration::from_millis(500),
                         self.indigo.send_keyboard(usage, ButtonState::Up),
                     )
                     .await;
+                    indigo_dead = !matches!(up, Ok(Ok(())));
                 }
                 CloseAction::LiftFinger(x, y) => {
                     let _ = tokio::time::timeout(
@@ -868,6 +872,11 @@ async fn send_chords_with<S: KeySender, M: IntoIterator<Item = u64>>(
             for modifier in modifiers {
                 held_modifier.push(modifier);
                 sender.send_key(modifier, ButtonState::Down).await?;
+            }
+            // a modifier pressed as the key itself: let go of below with the others, so it can't stay down either
+            if (0xE0..=0xE7).contains(&usage) {
+                held_modifier.push(usage);
+                return sender.send_key(usage, ButtonState::Down).await;
             }
             sender.send_key(usage, ButtonState::Down).await?;
             sender.send_key(usage, ButtonState::Up).await
@@ -1546,5 +1555,62 @@ mod tests {
             [CloseAction::ReleaseModifier(KEY_LEFT_SHIFT), CloseAction::ReleaseModifier(KEY_LEFT_GUI)]
         );
         assert_eq!(rec, InputRecovery::default());
+    }
+
+    /// A modifier as the key itself (alone, or under another one) goes down and up once like any key, and is let go of
+    /// later if its Up failed or was cancelled
+    #[tokio::test]
+    async fn a_modifier_pressed_as_the_key_does_not_stay_down() {
+        const KEY_RIGHT_GUI: u64 = 0xE7;
+        let down = |events: &[(u64, ButtonState)]| -> Vec<(u64, bool)> {
+            events.iter().map(|(u, s)| (*u, matches!(s, ButtonState::Down))).collect()
+        };
+
+        let mut held = Vec::new();
+        let mut events = Vec::new();
+        let mut sender = FnKey(|usage, state| {
+            events.push((usage, state));
+            Ok(())
+        });
+        let keys = vec![(KEY_RIGHT_GUI, vec![]), (KEY_LEFT_SHIFT, vec![KEY_LEFT_GUI])];
+        send_chords_with(&mut held, keys, Duration::ZERO, &mut sender).await.unwrap();
+        assert!(held.is_empty());
+        assert_eq!(
+            down(&events),
+            [
+                (KEY_RIGHT_GUI, true),
+                (KEY_RIGHT_GUI, false),
+                (KEY_LEFT_GUI, true),
+                (KEY_LEFT_SHIFT, true),
+                (KEY_LEFT_SHIFT, false),
+                (KEY_LEFT_GUI, false)
+            ]
+        );
+
+        // its Up fails: it stays recorded, the modifier it was under is let go of
+        let mut sender = FnKey(|usage, state| match (usage, state) {
+            (KEY_LEFT_SHIFT, ButtonState::Up) => Err(DeviceError::Idevice("shift up failed".into())),
+            _ => Ok(()),
+        });
+        let keys = vec![(KEY_LEFT_SHIFT, vec![KEY_LEFT_GUI])];
+        assert!(send_chords_with(&mut held, keys, Duration::ZERO, &mut sender).await.is_err());
+        assert_eq!(held, [KEY_LEFT_SHIFT]);
+
+        // cancelled between its Down and its Up: the close lets go of it
+        struct StuckUp;
+        impl KeySender for StuckUp {
+            async fn send_key(&mut self, _usage: u64, state: ButtonState) -> Result<()> {
+                if matches!(state, ButtonState::Up) {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        }
+        let mut rec = InputRecovery::default();
+        let mut stuck = StuckUp;
+        let keys = vec![(KEY_RIGHT_GUI, vec![])];
+        let sending = send_chords_with(&mut rec.held_modifier, keys, Duration::ZERO, &mut stuck);
+        assert!(tokio::time::timeout(Duration::from_millis(20), sending).await.is_err());
+        assert_eq!(rec.take_close_actions(), [CloseAction::ReleaseModifier(KEY_RIGHT_GUI)]);
     }
 }

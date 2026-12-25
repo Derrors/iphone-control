@@ -343,6 +343,89 @@ $('#type-btn').addEventListener('click', () => typeText(false));
 $('#type-submit').addEventListener('click', () => typeText(true));
 typeEl.addEventListener('keydown', ev => { if (ev.key === 'Enter' && !ev.isComposing && ev.keyCode !== 229) { ev.preventDefault(); typeText(false); } });
 
+/* ---------- Live keyboard (iOS 27 and later, CoreDevice HID): click the picture, then type ----------
+ * Keys are sent by their physical place (`ev.code`), as a keyboard plugged into the device: the device's own layout
+ * makes the characters, so accents and dead keys are composed there. One request at a time, in order. */
+const KEY_USAGE = (() => {
+  const m = { Enter: 0x28, Escape: 0x29, Backspace: 0x2A, Tab: 0x2B, Space: 0x2C, Minus: 0x2D, Equal: 0x2E, BracketLeft: 0x2F,
+    BracketRight: 0x30, Backslash: 0x31, Semicolon: 0x33, Quote: 0x34, Backquote: 0x35, Comma: 0x36, Period: 0x37, Slash: 0x38,
+    Home: 0x4A, PageUp: 0x4B, Delete: 0x4C, End: 0x4D, PageDown: 0x4E, ArrowRight: 0x4F, ArrowLeft: 0x50, ArrowDown: 0x51, ArrowUp: 0x52,
+    NumpadDivide: 0x54, NumpadMultiply: 0x55, NumpadSubtract: 0x56, NumpadAdd: 0x57, NumpadEnter: 0x58, NumpadDecimal: 0x63, IntlBackslash: 0x64 };
+  for (let i = 0; i < 26; i++) m['Key' + String.fromCharCode(65 + i)] = 0x04 + i;
+  for (let i = 1; i <= 10; i++) { m['Digit' + i % 10] = 0x1D + i; m['Numpad' + i % 10] = 0x58 + i; }
+  return m;
+})();
+const MOD = { ctrl: 0xE0, shift: 0xE1, alt: 0xE2, cmd: 0xE3, altGr: 0xE6 };
+const ON_MAC = /Mac|iPhone|iPad/.test(globalThis.navigator?.platform || '');
+/* The chord for a keydown, or null when the browser keeps the key */
+function keyChord(ev) {
+  // the numeric pad without Num Lock: arrows, Home and the like
+  const code = /^Numpad/.test(ev.code) && ev.key.length > 1 && KEY_USAGE[ev.key] ? ev.key : ev.code;
+  let key = KEY_USAGE[code];
+  if (!key) return null;
+  // Apple's layouts read the two extra ISO keys the other way round: left of 1 (º, ^) and left of Z (<)
+  if (code === 'IntlBackslash') key = KEY_USAGE.Backquote;
+  else if (code === 'Backquote' && !/^[`~]$/.test(ev.key)) key = KEY_USAGE.IntlBackslash;
+  const altGr = !ON_MAC && !!ev.getModifierState?.('AltGraph');
+  // Windows reports AltGr as Ctrl+Alt
+  const ctrl = ev.ctrlKey && !altGr, alt = ev.altKey && !altGr;
+  // Caps Lock stays on the computer: a letter is shifted when it came out as a capital
+  const letter = ev.key.length === 1 && ev.key.toLowerCase() !== ev.key.toUpperCase();
+  const shift = letter && ev.getModifierState?.('CapsLock') && !ctrl && !alt && !altGr && !ev.metaKey ? ev.key === ev.key.toUpperCase() : ev.shiftKey;
+  const modifiers = [];
+  // off a Mac, Ctrl is the shortcut key: Ctrl+C is the device's Command+C
+  if (ctrl) modifiers.push(ON_MAC ? MOD.ctrl : MOD.cmd);
+  if (shift) modifiers.push(MOD.shift);
+  if (alt) modifiers.push(MOD.alt);
+  if (altGr) modifiers.push(MOD.altGr);
+  if (ev.metaKey && !modifiers.includes(MOD.cmd)) modifiers.push(MOD.cmd);
+  return { key, modifiers };
+}
+const K = { q: [], busy: false };
+async function keysPump() {
+  if (K.busy) return;
+  K.busy = true;
+  try {
+    while (K.q.length) {
+      const { epoch, device, text } = K.q[0];
+      if (epoch !== feedEpoch) { K.q.shift(); continue; }
+      let v;
+      if (text !== undefined) { K.q.shift(); v = await act('/api/type', { text, submit: false }, true); if (v.ok) continue; K.q.length = 0; continue; }
+      const keys = [];
+      while (K.q.length && K.q[0].chord && K.q[0].epoch === epoch && keys.length < 64) keys.push(K.q.shift().chord);
+      try { v = await api('/api/keys', { keys }, device); } catch (e) { v = { ok: false, message: String(e.message || e) }; }
+      // what was typed after a key that got lost would land in the wrong place
+      if (!v.ok) { K.q.length = 0; show(v.message || tr('操作失败'), 'err'); }
+    }
+  } finally { K.busy = false; }
+}
+const keysOn = () => S.mode === 'live' && S.liveTouch && !!S.udid && !S.handoff && !S.switching;
+stage.addEventListener('pointerdown', ev => { if (ev.button === 0 && !ev.target.closest('button, a, code')) stage.focus?.({ preventScroll: true }); });
+stage.addEventListener('keydown', ev => {
+  if (ev.target !== stage || !keysOn() || ev.isComposing) return;
+  // the paste event brings the computer's clipboard
+  if (!ev.altKey && !ev.shiftKey && ev.code === 'KeyV' && (ON_MAC ? ev.metaKey : ev.ctrlKey)) return;
+  const chord = keyChord(ev);
+  if (!chord) return;
+  ev.preventDefault();
+  if (viewOnly()) return;
+  if (guarded()) { if (!ev.repeat) nudgeGuard(); return; }
+  if (ev.repeat && K.q.length > 4) return;  // a held key doesn't run on after it is let go
+  alertQuiet();
+  K.q.push({ chord, device: S.udid, epoch: feedEpoch });
+  keysPump();
+});
+document.addEventListener('paste', ev => {
+  if (document.activeElement !== stage || !keysOn()) return;
+  const text = ev.clipboardData?.getData('text/plain');
+  if (!text) return;
+  ev.preventDefault();
+  if (viewOnly()) return;
+  if (guarded()) { nudgeGuard(); return; }
+  K.q.push({ text, device: S.udid, epoch: feedEpoch });
+  keysPump();
+});
+
 /* ================================================================
  * 实时画面
  * ================================================================ */

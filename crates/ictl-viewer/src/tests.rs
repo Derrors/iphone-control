@@ -1186,6 +1186,17 @@ fn page_actions_map_to_daemon_requests() {
     );
     assert_eq!(action("touch", &json!({"phase": "hover", "x": 1, "y": 1})), None);
     assert_eq!(action("tap", &json!({"x": 1})), None);
+    assert_eq!(
+        action("keys", &json!({"keys": [{"key": 4, "modifiers": [225]}, {"key": 42}]})),
+        Some(Request::Keys {
+            keys: vec![
+                protocol::KeyChord { key: 4, modifiers: vec![225] },
+                protocol::KeyChord { key: 42, modifiers: vec![] },
+            ],
+        })
+    );
+    assert_eq!(action("keys", &json!({"keys": "a"})), None);
+    assert_eq!(action("keys", &json!({})), None);
     assert_eq!(action("uninstall_app", &json!({"app": "x"})), None);
 }
 

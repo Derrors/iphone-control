@@ -341,40 +341,51 @@ async fn surface_and_keys_ready<R: ReadWrite>(
     Ok((surface, ready))
 }
 
-/// Tracks confirmed vs. tentative finger contact and any held modifier key on an active [`HidSession`].
+/// Tracks confirmed vs. tentative finger contact, any held keyboard key (modifiers and regular keys), and any held
+/// hardware button on an active [`HidSession`].
 ///
 /// - `contact`: last coordinate whose `CONTACT` packet definitely completed (used BOTH for `close()`'s RELEASE and
 ///   exposed via [`HidSession::contact`] -> `lost_contact` -> `finish_at` CONTACT+RELEASE on the next session).
-/// - `tentative_contact`: start coordinate recorded right before awaiting sample 0 of a `drag` when no finger is down
-///   yet; ONLY used by `close()` to send a harmless RELEASE if sample 0 was cancelled mid-write, and NEVER exposed via
-///   [`HidSession::contact`] so a stalled/timed-out tunnel cannot trigger a phantom tap (`finish_at`) at the drag
-///   start on the next session.
-/// - `held_modifier`: modifiers (in the order they were pressed) currently held down or potentially left down by a
-///   cancelled or failed keyboard call; released in reverse before the next keyboard call and on [`HidSession::close`].
+/// - `tentative_contact`: coordinate recorded right before awaiting a first `CONTACT` packet when no finger is down
+///   yet (`tap`, `drag`, `held_drag`, `long_press`, `touch(true)`, `finish_at`); ONLY used by `close()` to send a
+///   harmless RELEASE if that write was cancelled mid-await, and NEVER exposed via [`HidSession::contact`] so a
+///   stalled/timed-out tunnel cannot trigger a phantom tap (`finish_at`) on the next session.
+/// - `held_key`: keyboard keys — both modifiers and regular usages (`0x04..=0xE7`), in the order they were pressed —
+///   currently held down or potentially left down by a cancelled or failed keyboard call; released in reverse before
+///   the next keyboard call and on [`HidSession::close`] (preventing stuck modifiers and iOS auto-repeat).
+/// - `held_button`: hardware buttons `(usage_page, usage_code)` (in the order they were pressed) currently held down or
+///   potentially left down by a cancelled or failed [`HidSession::press`]; released in reverse before the next
+///   [`HidSession::press`] and on [`HidSession::close`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct InputRecovery {
     contact: Option<(u16, u16)>,
     tentative_contact: Option<(u16, u16)>,
-    held_modifier: Vec<u64>,
+    held_key: Vec<u64>,
+    held_button: Vec<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CloseAction {
-    ReleaseModifier(u64),
+    ReleaseButton(u64, u64),
+    ReleaseKey(u64),
     LiftFinger(u16, u16),
 }
 
 impl InputRecovery {
     /// Confirmed finger-down coordinate exposed to `Tunnel::hid_contact()` -> `lost_contact` -> `finish_at`.
-    /// Intentionally excludes `tentative_contact` so an unconfirmed sample-0 cancellation cannot cause a phantom tap.
+    /// Intentionally excludes `tentative_contact` so an unconfirmed first-contact cancellation cannot cause a phantom
+    /// tap.
     fn confirmed_contact(&self) -> Option<(u16, u16)> {
         self.contact
     }
 
     /// Consumes tracked recovery state into the ordered compensating events [`HidSession::close`] sends before stopping
-    /// the media stream: modifier Up first, then a harmless finger RELEASE for either a confirmed or tentative contact.
+    /// the media stream: held hardware buttons (reverse), held keyboard keys (reverse), then a harmless finger
+    /// RELEASE for either a confirmed or tentative contact.
     fn take_close_actions(&mut self) -> Vec<CloseAction> {
-        let mut actions: Vec<_> = self.held_modifier.drain(..).rev().map(CloseAction::ReleaseModifier).collect();
+        let mut actions: Vec<_> =
+            self.held_button.drain(..).rev().map(|(page, code)| CloseAction::ReleaseButton(page, code)).collect();
+        actions.extend(self.held_key.drain(..).rev().map(CloseAction::ReleaseKey));
         let lift = self.contact.take().or(self.tentative_contact.take());
         self.tentative_contact = None;
         if let Some((x, y)) = lift {
@@ -462,11 +473,7 @@ impl HidSession {
 
     /// Waits until the phone has received the events sent so far, for a limited time
     pub async fn wait_arrived(&mut self) {
-        if self.answers {
-            // cancelled halfway, the answer is still to come: not asked again either
-            self.answers = false;
-            self.answers = reached_phone(&mut self.touch.client).await;
-        }
+        wait_arrived_on(&mut self.answers, &mut self.touch.client).await;
     }
 
     /// 界面上的点 → HID 归一化坐标（先按 [`Self::rotation`] 换算回竖放），见 [`map_point`]
@@ -476,8 +483,10 @@ impl HidSession {
 
     pub async fn tap(&mut self, x: f64, y: f64) -> Result<()> {
         let (hx, hy) = self.hid_point((x, y))?;
+        let touch = &mut self.touch;
+        let recovery = &mut self.recovery;
         limit(ictl_l10n::text!("HID 点击", "HID tap"), Duration::from_secs(10), async {
-            Ok(self.touch.tap(hx, hy).await?)
+            send_tap(recovery, hx, hy, Duration::from_millis(50), touch).await
         })
         .await
     }
@@ -510,17 +519,7 @@ impl HidSession {
         let touch = &mut self.touch;
         let recovery = &mut self.recovery;
         limit(ictl_l10n::text!("HID 按住拖动", "HID held drag"), d, async {
-            let end = tokio::time::Instant::now() + held;
-            touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x1, y1, None).await?;
-            // the finger is down: if this fails or times out from here on, closing the session lifts it
-            recovery.tentative_contact = None;
-            recovery.contact = Some((x1, y1));
-            while tokio::time::Instant::now() < end {
-                tokio::time::sleep(Duration::from_millis(100).min(end - tokio::time::Instant::now())).await;
-                touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x1, y1, None).await?;
-            }
-            // Start dragging from (x1, y1) with the finger still down, advancing `contact` at every sample.
-            send_drag_samples(recovery, (x1, y1), (x2, y2), steps, Duration::from_millis(20), touch).await
+            send_held_drag(recovery, (x1, y1), (x2, y2), held, steps, Duration::from_millis(20), touch).await
         })
         .await
     }
@@ -530,17 +529,15 @@ impl HidSession {
     /// and the speed of a swipe from these samples and their timing, the same way as from a real finger
     pub async fn touch(&mut self, contact: bool, x: f64, y: f64) -> Result<()> {
         let (hx, hy) = self.hid_point((x, y))?;
-        let state = if contact { TOUCHSCREEN_STATE_CONTACT } else { TOUCHSCREEN_STATE_RELEASE };
+        let touch = &mut self.touch;
+        let recovery = &mut self.recovery;
         limit(ictl_l10n::text!("HID 触摸", "HID touch"), Duration::from_secs(5), async {
-            self.touch.send_touchscreen(state, hx, hy, None).await?;
-            self.recovery.tentative_contact = None;
-            self.recovery.contact = contact.then_some((hx, hy));
-            Ok(())
+            send_touch_sample(recovery, contact, hx, hy, touch).await
         })
         .await
     }
 
-    /// Where a finger is confirmed down (HID coordinates), if one is (excludes tentative sample-0 contact)
+    /// Where a finger is confirmed down (HID coordinates), if one is (excludes tentative first-contact)
     pub fn contact(&self) -> Option<(u16, u16)> {
         self.recovery.confirmed_contact()
     }
@@ -550,10 +547,10 @@ impl HidSession {
     /// and the next gesture is lost (iPhone19,7, iOS 27.2.1: the first drag after unplugging during a viewer drag
     /// didn't turn the page, 6 of 6, up to 14 s later; the second always did). A release alone doesn't end it
     pub async fn finish_at(&mut self, (x, y): (u16, u16)) -> Result<()> {
+        let touch = &mut self.touch;
+        let recovery = &mut self.recovery;
         limit(ictl_l10n::text!("HID 触摸", "HID touch"), Duration::from_secs(5), async {
-            self.touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x, y, None).await?;
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            Ok(self.touch.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y, None).await?)
+            send_tap(recovery, x, y, Duration::from_millis(30), touch).await
         })
         .await
     }
@@ -563,18 +560,10 @@ impl HidSession {
     pub async fn long_press(&mut self, x: f64, y: f64, seconds: f64) -> Result<()> {
         let (hx, hy) = self.hid_point((x, y))?;
         let held = gesture_time(seconds)?;
+        let touch = &mut self.touch;
+        let recovery = &mut self.recovery;
         limit(ictl_l10n::text!("HID 长按", "HID long press"), held + Duration::from_secs(10), async {
-            let end = tokio::time::Instant::now() + held;
-            self.touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, hx, hy, None).await?;
-            self.recovery.tentative_contact = None;
-            self.recovery.contact = Some((hx, hy));
-            while tokio::time::Instant::now() < end {
-                tokio::time::sleep(Duration::from_millis(100).min(end - tokio::time::Instant::now())).await;
-                self.touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, hx, hy, None).await?;
-            }
-            self.touch.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, hx, hy, None).await?;
-            self.recovery.contact = None;
-            Ok(())
+            send_long_press(recovery, hx, hy, held, touch).await
         })
         .await
     }
@@ -583,12 +572,18 @@ impl HidSession {
         let (page, code, hold) = button.usage();
         limit(ictl_l10n::text!("HID 按键", "HID key press"), Duration::from_secs(10), async {
             self.wait_indigo_ready().await;
-            self.indigo.send_button(page, code, ButtonState::Down).await?;
             // held from when the phone has it: released in the same instant, as a stalled link delivers the two, the
             // press does nothing (power key held back 400 ms over USB: 0 of 4)
-            self.wait_arrived().await;
-            tokio::time::sleep(Duration::from_millis(hold)).await;
-            Ok(self.indigo.send_button(page, code, ButtonState::Up).await?)
+            let arrived = wait_arrived_on(&mut self.answers, &mut self.touch.client);
+            send_button_press(
+                &mut self.recovery.held_button,
+                page,
+                code,
+                Duration::from_millis(hold),
+                &mut self.indigo,
+                arrived,
+            )
+            .await
         })
         .await
     }
@@ -634,7 +629,7 @@ impl HidSession {
     async fn command_shortcut(&mut self, key: u64, name: &str) -> Result<()> {
         limit(name.to_owned(), Duration::from_secs(10), async {
             self.wait_indigo_ready().await;
-            send_command_shortcut_with(&mut self.recovery.held_modifier, key, &mut self.indigo).await
+            send_command_shortcut_with(&mut self.recovery.held_key, key, &mut self.indigo).await
         })
         .await
     }
@@ -647,21 +642,21 @@ impl HidSession {
     {
         let d = Duration::from_secs(10) + Duration::from_millis(50 * keys.len() as u64);
         limit(ictl_l10n::text!("HID 输入", "HID typing"), d, async {
-            if keys.is_empty() && self.recovery.held_modifier.is_empty() {
+            if keys.is_empty() && self.recovery.held_key.is_empty() {
                 return Ok(());
             }
             self.wait_indigo_ready().await;
-            send_chords_with(&mut self.recovery.held_modifier, keys, gap, &mut self.indigo).await
+            send_chords_with(&mut self.recovery.held_key, keys, gap, &mut self.indigo).await
         })
         .await
     }
 
     async fn send_keys(&mut self, keys: Vec<(u64, bool)>) -> Result<()> {
-        if keys.is_empty() && self.recovery.held_modifier.is_empty() {
+        if keys.is_empty() && self.recovery.held_key.is_empty() {
             return Ok(());
         }
         self.wait_indigo_ready().await;
-        send_keys_with(&mut self.recovery.held_modifier, keys, Duration::from_millis(12), &mut self.indigo).await
+        send_keys_with(&mut self.recovery.held_key, keys, Duration::from_millis(12), &mut self.indigo).await
     }
 
     /// 屏幕媒体流的画面（控制台用）；流已经停了时为 None
@@ -676,28 +671,7 @@ impl HidSession {
 
     /// 停止屏幕媒体流。必须调用：直接丢掉的话手机端一直挂着这个会话（见 [`crate::Tunnel`]）
     pub async fn close(mut self) -> bool {
-        let mut indigo_dead = false;
-        for action in self.recovery.take_close_actions() {
-            match action {
-                // one wait for a dead stream, not one per modifier: the caller holds the device lock
-                CloseAction::ReleaseModifier(_) if indigo_dead => {}
-                CloseAction::ReleaseModifier(usage) => {
-                    let up = tokio::time::timeout(
-                        Duration::from_millis(500),
-                        self.indigo.send_keyboard(usage, ButtonState::Up),
-                    )
-                    .await;
-                    indigo_dead = !matches!(up, Ok(Ok(())));
-                }
-                CloseAction::LiftFinger(x, y) => {
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(500),
-                        self.touch.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y, None),
-                    )
-                    .await;
-                }
-            }
-        }
+        run_close_actions(&mut self.recovery, &mut self.indigo, &mut self.touch, Duration::from_millis(500)).await;
         if let Some(s) = self.stream.take() {
             return s.stop().await;
         }
@@ -720,13 +694,6 @@ impl Touch {
         timestamp: Option<u64>,
     ) -> std::result::Result<(), idevice::IdeviceError> {
         self.client.send_report(self.surface, build_touchscreen_report(state, x, y, timestamp)).await
-    }
-
-    /// As `UniversalHidServiceClient::tap`: a contact, a 50 ms hold, a release
-    async fn tap(&mut self, x: u16, y: u16) -> std::result::Result<(), idevice::IdeviceError> {
-        self.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x, y, None).await?;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        self.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y, None).await
     }
 }
 
@@ -752,14 +719,16 @@ fn touch_surface(surfaces: &[HidSurface], unique_id: Option<&str>) -> u64 {
     unique_id.and_then(|u| find_touch_surface(surfaces, u)).unwrap_or(DIGITIZER_SURFACE_MAIN_TOUCHSCREEN)
 }
 
-trait TouchSender: Send {
-    fn send_touch(&mut self, state: u8, x: u16, y: u16) -> impl std::future::Future<Output = Result<()>> + Send;
+async fn wait_arrived_on(answers: &mut bool, client: &mut UniversalHidServiceClient<Box<dyn ReadWrite>>) {
+    if *answers {
+        // cancelled halfway, the answer is still to come: not asked again either
+        *answers = false;
+        *answers = reached_phone(client).await;
+    }
 }
 
-impl<R: ReadWrite> TouchSender for UniversalHidServiceClient<R> {
-    async fn send_touch(&mut self, state: u8, x: u16, y: u16) -> Result<()> {
-        Ok(self.send_touchscreen(state, x, y, None).await?)
-    }
+trait TouchSender: Send {
+    fn send_touch(&mut self, state: u8, x: u16, y: u16) -> impl std::future::Future<Output = Result<()>> + Send;
 }
 
 trait KeySender: Send {
@@ -772,14 +741,127 @@ impl<R: ReadWrite> KeySender for IndigoHidClient<R> {
     }
 }
 
+trait ButtonSender: Send {
+    fn send_button(
+        &mut self,
+        usage_page: u64,
+        usage_code: u64,
+        state: ButtonState,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+}
+
+impl<R: ReadWrite> ButtonSender for IndigoHidClient<R> {
+    async fn send_button(&mut self, usage_page: u64, usage_code: u64, state: ButtonState) -> Result<()> {
+        Ok(IndigoHidClient::send_button(self, usage_page, usage_code, state).await?)
+    }
+}
+
+/// Sends a `TOUCHSCREEN_STATE_CONTACT` at `(x, y)` and updates `recovery`:
+/// - When no finger is confirmed down yet (`recovery.contact.is_none()`), stages `(x, y)` in
+///   `recovery.tentative_contact` before awaiting so cancelling mid-write still lets `close()` send a harmless
+///   `RELEASE` without promoting it to `confirmed_contact()` / `lost_contact` (preventing phantom `finish_at` taps
+///   after a stalled tunnel).
+/// - On `Ok(())`, clears `tentative_contact` and records `(x, y)` as confirmed `contact`.
+/// - On `Err`, restores any prior `tentative_contact` (leaving `contact` untouched) and returns the error.
+async fn send_contact<S: TouchSender>(recovery: &mut InputRecovery, x: u16, y: u16, sender: &mut S) -> Result<()> {
+    let prev_tentative = if recovery.contact.is_none() { recovery.tentative_contact.replace((x, y)) } else { None };
+    match sender.send_touch(TOUCHSCREEN_STATE_CONTACT, x, y).await {
+        Ok(()) => {
+            recovery.tentative_contact = None;
+            recovery.contact = Some((x, y));
+            Ok(())
+        }
+        Err(e) => {
+            if recovery.contact.is_none() {
+                recovery.tentative_contact = prev_tentative;
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Sends a `TOUCHSCREEN_STATE_RELEASE` at `(x, y)` and clears `recovery.contact` / `tentative_contact` only after the
+/// release packet succeeds.
+async fn send_release<S: TouchSender>(recovery: &mut InputRecovery, x: u16, y: u16, sender: &mut S) -> Result<()> {
+    sender.send_touch(TOUCHSCREEN_STATE_RELEASE, x, y).await?;
+    recovery.contact = None;
+    recovery.tentative_contact = None;
+    Ok(())
+}
+
+/// Sends a contact, holds for `hold`, and releases, updating `recovery` around every packet (used by `tap` and
+/// `finish_at`).
+async fn send_tap<S: TouchSender>(
+    recovery: &mut InputRecovery,
+    x: u16,
+    y: u16,
+    hold: Duration,
+    sender: &mut S,
+) -> Result<()> {
+    send_contact(recovery, x, y, sender).await?;
+    if !hold.is_zero() {
+        tokio::time::sleep(hold).await;
+    }
+    send_release(recovery, x, y, sender).await
+}
+
+/// Sends a long press: initial contact, periodic refresh contacts every 100 ms across `held`, and a release.
+async fn send_long_press<S: TouchSender>(
+    recovery: &mut InputRecovery,
+    x: u16,
+    y: u16,
+    held: Duration,
+    sender: &mut S,
+) -> Result<()> {
+    let end = tokio::time::Instant::now() + held;
+    send_contact(recovery, x, y, sender).await?;
+    while tokio::time::Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(100).min(end - tokio::time::Instant::now())).await;
+        send_contact(recovery, x, y, sender).await?;
+    }
+    send_release(recovery, x, y, sender).await
+}
+
+/// Sends a held drag: holds at `(x1, y1)` for `held` (refreshing every 100 ms without lifting) and then drags to
+/// `(x2, y2)` via [`send_drag_samples`].
+async fn send_held_drag<S: TouchSender>(
+    recovery: &mut InputRecovery,
+    (x1, y1): (u16, u16),
+    (x2, y2): (u16, u16),
+    held: Duration,
+    steps: u32,
+    delay: Duration,
+    sender: &mut S,
+) -> Result<()> {
+    let end = tokio::time::Instant::now() + held;
+    send_contact(recovery, x1, y1, sender).await?;
+    while tokio::time::Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(100).min(end - tokio::time::Instant::now())).await;
+        send_contact(recovery, x1, y1, sender).await?;
+    }
+    send_drag_samples(recovery, (x1, y1), (x2, y2), steps, delay, sender).await
+}
+
+/// Sends a single live-touch sample (`contact = true` puts/moves the finger, `false` lifts it) while keeping
+/// `recovery` consistent across mid-write cancellation and release failures.
+async fn send_touch_sample<S: TouchSender>(
+    recovery: &mut InputRecovery,
+    contact: bool,
+    x: u16,
+    y: u16,
+    sender: &mut S,
+) -> Result<()> {
+    if contact { send_contact(recovery, x, y, sender).await } else { send_release(recovery, x, y, sender).await }
+}
+
 /// Sends `steps` linearly interpolated touchscreen contact samples from `(x1, y1)` to `(x2, y2)`, a final contact at
 /// `(x2, y2)`, and a release, updating `recovery.contact` after every completed sample so a mid-drag error, timeout, or
 /// cancellation still knows the exact last touched coordinate for finger-lift recovery.
 ///
-/// On `i == 0` when no finger is down yet (`drag`), the start coordinate is staged in `recovery.tentative_contact`
-/// before awaiting so cancelling mid-write lets `close()` send a harmless `RELEASE` without promoting it to confirmed
-/// `recovery.contact` (preventing a stalled tunnel from triggering a phantom tap via `lost_contact` / `finish_at` on
-/// the next session).
+/// On the first contact when no finger is down yet (`drag`), [`send_contact`] stages the start coordinate in
+/// `recovery.tentative_contact` before awaiting so cancelling mid-write lets `close()` send a harmless `RELEASE`
+/// without promoting it to confirmed `recovery.contact` (preventing a stalled tunnel from triggering a phantom tap via
+/// `lost_contact` / `finish_at` on the next session).
 async fn send_drag_samples<S: TouchSender>(
     recovery: &mut InputRecovery,
     (x1, y1): (u16, u16),
@@ -793,37 +875,92 @@ async fn send_drag_samples<S: TouchSender>(
         let t = f64::from(i) / f64::from(steps);
         let x = (f64::from(x1) + (f64::from(x2) - f64::from(x1)) * t).round() as u16;
         let y = (f64::from(y1) + (f64::from(y2) - f64::from(y1)) * t).round() as u16;
-        if i == 0 && recovery.contact.is_none() {
-            recovery.tentative_contact = Some((x, y));
-            let res = sender.send_touch(TOUCHSCREEN_STATE_CONTACT, x, y).await;
-            recovery.tentative_contact = None;
-            res?;
-            recovery.contact = Some((x, y));
-        } else {
-            sender.send_touch(TOUCHSCREEN_STATE_CONTACT, x, y).await?;
-            recovery.tentative_contact = None;
-            recovery.contact = Some((x, y));
-        }
+        send_contact(recovery, x, y, sender).await?;
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
     }
-    sender.send_touch(TOUCHSCREEN_STATE_CONTACT, x2, y2).await?;
-    recovery.contact = Some((x2, y2));
-    sender.send_touch(TOUCHSCREEN_STATE_RELEASE, x2, y2).await?;
-    recovery.contact = None;
-    recovery.tentative_contact = None;
-    Ok(())
+    send_contact(recovery, x2, y2, sender).await?;
+    send_release(recovery, x2, y2, sender).await
 }
 
-/// Releases the modifiers recorded in `held_modifier`, last pressed first. Each one is tried even if another fails;
-/// those that failed stay recorded for the next keyboard call or [`HidSession::close`].
-async fn release_held_modifier<S: KeySender>(held_modifier: &mut Vec<u64>, sender: &mut S) -> Result<()> {
+/// Releases the hardware buttons recorded in `held_button`, last pressed first. Each one is tried even if another
+/// fails; those that failed stay recorded for the next [`HidSession::press`] or [`HidSession::close`].
+async fn release_held_buttons<S: ButtonSender>(held_button: &mut Vec<(u64, u64)>, sender: &mut S) -> Result<()> {
     let mut result = Ok(());
-    for i in (0..held_modifier.len()).rev() {
-        match sender.send_key(held_modifier[i], ButtonState::Up).await {
+    for i in (0..held_button.len()).rev() {
+        let (page, code) = held_button[i];
+        match sender.send_button(page, code, ButtonState::Up).await {
             Ok(()) => {
-                held_modifier.remove(i);
+                held_button.remove(i);
+            }
+            Err(e) => result = result.and(Err(e)),
+        }
+    }
+    result
+}
+
+/// Presses a hardware button `(page, code)` for `hold` after `wait_arrived`: releases any leftover buttons first,
+/// registers `(page, code)` in `held_button` BEFORE sending `Down`, and removes it only once `Up` succeeds, so a
+/// timeout, transport error, or caller cancellation never leaves a hardware button stuck down.
+async fn send_button_press<S: ButtonSender, W: std::future::Future<Output = ()>>(
+    held_button: &mut Vec<(u64, u64)>,
+    page: u64,
+    code: u64,
+    hold: Duration,
+    sender: &mut S,
+    wait_arrived: W,
+) -> Result<()> {
+    release_held_buttons(held_button, sender).await?;
+    held_button.push((page, code));
+    if let Err(e) = sender.send_button(page, code, ButtonState::Down).await {
+        let _ = release_held_buttons(held_button, sender).await;
+        return Err(e);
+    }
+    wait_arrived.await;
+    if !hold.is_zero() {
+        tokio::time::sleep(hold).await;
+    }
+    release_held_buttons(held_button, sender).await
+}
+
+/// Executes the ordered compensating release actions produced by [`InputRecovery::take_close_actions`] with a bounded
+/// per-event timeout. A dead Indigo stream short-circuits remaining Indigo releases (`ReleaseButton`/`ReleaseKey`)
+/// without skipping the independent Touch stream (`LiftFinger`).
+async fn run_close_actions<I: ButtonSender + KeySender, T: TouchSender>(
+    recovery: &mut InputRecovery,
+    indigo: &mut I,
+    touch: &mut T,
+    timeout: Duration,
+) {
+    let mut indigo_dead = false;
+    for action in recovery.take_close_actions() {
+        match action {
+            // one wait for a dead Indigo stream, not one per button/key: the caller holds the device lock
+            CloseAction::ReleaseButton(_, _) | CloseAction::ReleaseKey(_) if indigo_dead => {}
+            CloseAction::ReleaseButton(page, code) => {
+                let up = tokio::time::timeout(timeout, indigo.send_button(page, code, ButtonState::Up)).await;
+                indigo_dead = !matches!(up, Ok(Ok(())));
+            }
+            CloseAction::ReleaseKey(usage) => {
+                let up = tokio::time::timeout(timeout, indigo.send_key(usage, ButtonState::Up)).await;
+                indigo_dead = !matches!(up, Ok(Ok(())));
+            }
+            CloseAction::LiftFinger(x, y) => {
+                let _ = tokio::time::timeout(timeout, touch.send_touch(TOUCHSCREEN_STATE_RELEASE, x, y)).await;
+            }
+        }
+    }
+}
+
+/// Releases the keyboard keys (modifiers and regular usages) recorded in `held_key`, last pressed first. Each one is
+/// tried even if another fails; those that failed stay recorded for the next keyboard call or [`HidSession::close`].
+async fn release_held_keys<S: KeySender>(held_key: &mut Vec<u64>, sender: &mut S) -> Result<()> {
+    let mut result = Ok(());
+    for i in (0..held_key.len()).rev() {
+        match sender.send_key(held_key[i], ButtonState::Up).await {
+            Ok(()) => {
+                held_key.remove(i);
             }
             Err(e) => result = result.and(Err(e)),
         }
@@ -832,36 +969,32 @@ async fn release_held_modifier<S: KeySender>(held_modifier: &mut Vec<u64>, sende
 }
 
 /// Sends a Command (`KEY_LEFT_GUI`) shortcut as one chord ([`send_chords_with`]).
-async fn send_command_shortcut_with<S: KeySender>(
-    held_modifier: &mut Vec<u64>,
-    key: u64,
-    sender: &mut S,
-) -> Result<()> {
-    send_chords_with(held_modifier, vec![(key, [KEY_LEFT_GUI])], Duration::ZERO, sender).await
+async fn send_command_shortcut_with<S: KeySender>(held_key: &mut Vec<u64>, key: u64, sender: &mut S) -> Result<()> {
+    send_chords_with(held_key, vec![(key, [KEY_LEFT_GUI])], Duration::ZERO, sender).await
 }
 
 /// [`send_chords_with`] for keys that are pressed alone or under Shift.
 async fn send_keys_with<S: KeySender>(
-    held_modifier: &mut Vec<u64>,
+    held_key: &mut Vec<u64>,
     keys: Vec<(u64, bool)>,
     delay: Duration,
     sender: &mut S,
 ) -> Result<()> {
     let keys = keys.into_iter().map(|(usage, shift)| (usage, shift.then_some(KEY_LEFT_SHIFT))).collect();
-    send_chords_with(held_modifier, keys, delay, sender).await
+    send_chords_with(held_key, keys, delay, sender).await
 }
 
-/// Sends each key as an atomic chord: its modifiers down in order, the key down and up, the modifiers up in reverse;
-/// `delay` between chords. Modifiers left over from an earlier call are released first, and those of the current chord
-/// are in `held_modifier` from before their Down until their Up, so neither an error nor a cancellation leaves one
-/// stuck down on the device.
+/// Sends each key as an atomic chord: its modifiers down in order, the key down, then the key and modifiers up in
+/// reverse; `delay` between chords. Keys left over from an earlier call are released first, and every modifier and
+/// primary usage of the current chord is recorded in `held_key` before its Down until its Up succeeds, so neither an
+/// error nor a cancellation leaves a modifier or regular key stuck down (preventing stuck modifiers and auto-repeat).
 async fn send_chords_with<S: KeySender, M: IntoIterator<Item = u64>>(
-    held_modifier: &mut Vec<u64>,
+    held_key: &mut Vec<u64>,
     keys: Vec<(u64, M)>,
     delay: Duration,
     sender: &mut S,
 ) -> Result<()> {
-    release_held_modifier(held_modifier, sender).await?;
+    release_held_keys(held_key, sender).await?;
     // collected first: the caller's iterators needn't live across an await
     let keys: Vec<(u64, Vec<u64>)> = keys.into_iter().map(|(usage, m)| (usage, m.into_iter().collect())).collect();
     for (i, (usage, modifiers)) in keys.into_iter().enumerate() {
@@ -870,19 +1003,14 @@ async fn send_chords_with<S: KeySender, M: IntoIterator<Item = u64>>(
         }
         let sent = async {
             for modifier in modifiers {
-                held_modifier.push(modifier);
+                held_key.push(modifier);
                 sender.send_key(modifier, ButtonState::Down).await?;
             }
-            // a modifier pressed as the key itself: let go of below with the others, so it can't stay down either
-            if (0xE0..=0xE7).contains(&usage) {
-                held_modifier.push(usage);
-                return sender.send_key(usage, ButtonState::Down).await;
-            }
-            sender.send_key(usage, ButtonState::Down).await?;
-            sender.send_key(usage, ButtonState::Up).await
+            held_key.push(usage);
+            sender.send_key(usage, ButtonState::Down).await
         }
         .await;
-        let released = release_held_modifier(held_modifier, sender).await;
+        let released = release_held_keys(held_key, sender).await;
         sent?;
         released?;
     }
@@ -1269,32 +1397,45 @@ mod tests {
         assert!(rec.take_close_actions().is_empty());
     }
 
-    /// B1-18: `InputRecovery::take_close_actions` releases any held modifier before lifting a finger, uses
-    /// `contact.or(tentative_contact)` for `close()`, and keeps `confirmed_contact()` strictly separate from
-    /// `tentative_contact` so `lost_contact` / `finish_at` cannot phantom-tap an unconfirmed drag start.
+    /// B1-18 + S2/N1: `InputRecovery::take_close_actions` releases held hardware buttons (LIFO), then held keyboard
+    /// keys (modifiers and regular usages, LIFO), then lifts a finger using `contact.or(tentative_contact)` for
+    /// `close()`, while keeping `confirmed_contact()` strictly separate from `tentative_contact` so `lost_contact` /
+    /// `finish_at` cannot phantom-tap an unconfirmed first contact.
     #[test]
     fn close_cleanup_releases_held_modifier_and_distinguishes_confirmed_vs_tentative_contact() {
-        let mut tentative_only =
-            InputRecovery { contact: None, tentative_contact: Some((120, 340)), held_modifier: vec![KEY_LEFT_SHIFT] };
+        let mut tentative_only = InputRecovery {
+            contact: None,
+            tentative_contact: Some((120, 340)),
+            held_key: vec![KEY_LEFT_SHIFT],
+            held_button: vec![(0x0C, 0x40)],
+        };
         assert_eq!(tentative_only.confirmed_contact(), None, "lost_contact must ignore tentative_contact");
         assert_eq!(
             tentative_only.take_close_actions(),
-            vec![CloseAction::ReleaseModifier(KEY_LEFT_SHIFT), CloseAction::LiftFinger(120, 340)]
+            vec![
+                CloseAction::ReleaseButton(0x0C, 0x40),
+                CloseAction::ReleaseKey(KEY_LEFT_SHIFT),
+                CloseAction::LiftFinger(120, 340),
+            ]
         );
         assert_eq!(tentative_only, InputRecovery::default());
 
         let mut both = InputRecovery {
             contact: Some((500, 600)),
             tentative_contact: Some((120, 340)),
-            held_modifier: vec![KEY_LEFT_SHIFT, KEY_LEFT_GUI],
+            held_key: vec![KEY_LEFT_SHIFT, KEY_LEFT_GUI, KEY_A],
+            held_button: vec![(0x0C, 0x40), (0x0C, 0x30)],
         };
         assert_eq!(both.confirmed_contact(), Some((500, 600)));
         assert_eq!(
             both.take_close_actions(),
             vec![
-                CloseAction::ReleaseModifier(KEY_LEFT_GUI),
-                CloseAction::ReleaseModifier(KEY_LEFT_SHIFT),
-                CloseAction::LiftFinger(500, 600)
+                CloseAction::ReleaseButton(0x0C, 0x30),
+                CloseAction::ReleaseButton(0x0C, 0x40),
+                CloseAction::ReleaseKey(KEY_A),
+                CloseAction::ReleaseKey(KEY_LEFT_GUI),
+                CloseAction::ReleaseKey(KEY_LEFT_SHIFT),
+                CloseAction::LiftFinger(500, 600),
             ]
         );
         assert_eq!(both, InputRecovery::default());
@@ -1367,15 +1508,16 @@ mod tests {
         assert_eq!(down(&events).last(), Some(&(KEY_LEFT_ALT, false)));
     }
 
-    /// B1-18: `send_keys_with` and `send_command_shortcut_with` send a compensating modifier Up whenever a shifted or
-    /// Command-modified key fails on Down/Up, AND recover via `held_modifier` when a future is dropped/cancelled
-    /// between modifier Down and modifier Up.
+    /// B1-18 + S2/N1: `send_keys_with` and `send_command_shortcut_with` track EVERY keyboard usage (modifiers and
+    /// regular keys) in `held_key` before `Down` until `Up` succeeds, releasing in reverse on error or cancellation so
+    /// neither modifiers nor regular keys stay stuck down (preventing iOS auto-repeat).
     #[tokio::test]
     async fn send_keys_releases_shift_when_shifted_key_fails_mid_sequence() {
         const KEY_A: u64 = 0x04;
         const KEY_B: u64 = 0x05;
+        const KEY_DELETE: u64 = 0x2A;
 
-        // Case 1: failure on shifted key Down -> must still send KEY_LEFT_SHIFT Up and clear held_modifier.
+        // Case 1: failure on shifted key Down -> must send compensating KEY_A Up then KEY_LEFT_SHIFT Up and clear held.
         let mut held = Vec::new();
         let mut events = Vec::new();
         let mut sender = FnKey(|usage, state| {
@@ -1387,28 +1529,7 @@ mod tests {
         });
         let err = send_keys_with(&mut held, vec![(KEY_A, true)], Duration::ZERO, &mut sender).await.unwrap_err();
         assert!(err.to_string().contains("key down failed"));
-        assert!(held.is_empty(), "successful compensating Shift Up clears held_modifier");
-        assert!(
-            matches!(
-                events.as_slice(),
-                [(KEY_LEFT_SHIFT, ButtonState::Down), (KEY_A, ButtonState::Down), (KEY_LEFT_SHIFT, ButtonState::Up)]
-            ),
-            "unexpected event sequence: {events:?}"
-        );
-
-        // Case 2: failure on shifted key Up -> must still send KEY_LEFT_SHIFT Up and clear held_modifier.
-        let mut held = Vec::new();
-        let mut events = Vec::new();
-        let mut sender = FnKey(|usage, state| {
-            events.push((usage, state));
-            if usage == KEY_A && matches!(state, ButtonState::Up) {
-                return Err(DeviceError::Idevice("key up failed".into()));
-            }
-            Ok(())
-        });
-        let err = send_keys_with(&mut held, vec![(KEY_A, true)], Duration::ZERO, &mut sender).await.unwrap_err();
-        assert!(err.to_string().contains("key up failed"));
-        assert!(held.is_empty());
+        assert!(held.is_empty(), "successful compensating Up clears held_key");
         assert!(
             matches!(
                 events.as_slice(),
@@ -1422,28 +1543,70 @@ mod tests {
             "unexpected event sequence: {events:?}"
         );
 
-        // Case 3: future cancelled while awaiting `KEY_A Down` after `KEY_LEFT_SHIFT Down` -> `held_modifier` stays
-        // `Some(KEY_LEFT_SHIFT)` and the next `send_keys_with` emits `KEY_LEFT_SHIFT Up` BEFORE typing `KEY_B`.
+        // Case 2: failure on shifted key Up -> must still send KEY_LEFT_SHIFT Up AND keep KEY_A in `held_key` so the
+        // next keyboard call or `close()` releases KEY_A (preventing iOS hardware-keyboard auto-repeat).
+        let mut held = Vec::new();
+        let mut events = Vec::new();
+        let mut sender = FnKey(|usage, state| {
+            events.push((usage, state));
+            if usage == KEY_A && matches!(state, ButtonState::Up) {
+                return Err(DeviceError::Idevice("key up failed".into()));
+            }
+            Ok(())
+        });
+        let err = send_keys_with(&mut held, vec![(KEY_A, true)], Duration::ZERO, &mut sender).await.unwrap_err();
+        assert!(err.to_string().contains("key up failed"));
+        assert_eq!(held, [KEY_A], "failed KEY_A Up must stay recorded in held_key");
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    (KEY_LEFT_SHIFT, ButtonState::Down),
+                    (KEY_A, ButtonState::Down),
+                    (KEY_A, ButtonState::Up),
+                    (KEY_LEFT_SHIFT, ButtonState::Up)
+                ]
+            ),
+            "unexpected event sequence: {events:?}"
+        );
+        let mut recover = Vec::new();
+        let mut recover_sender = FnKey(|usage, state| {
+            recover.push((usage, state));
+            Ok(())
+        });
+        send_keys_with(&mut held, vec![(KEY_B, false)], Duration::ZERO, &mut recover_sender).await.unwrap();
+        assert!(held.is_empty());
+        assert!(
+            matches!(
+                recover.as_slice(),
+                [(KEY_A, ButtonState::Up), (KEY_B, ButtonState::Down), (KEY_B, ButtonState::Up)]
+            ),
+            "next call must release leftover KEY_A first: {recover:?}"
+        );
+
+        // Case 3: future cancelled while awaiting `KEY_A Down` after `KEY_LEFT_SHIFT Down` -> `held_key` retains both
+        // `[KEY_LEFT_SHIFT, KEY_A]` and the next `send_keys_with` emits `KEY_A Up`, `KEY_LEFT_SHIFT Up` before `KEY_B`.
         struct PendOn {
             target_usage: u64,
+            target_state: ButtonState,
             events: Vec<(u64, ButtonState)>,
         }
         impl KeySender for PendOn {
             async fn send_key(&mut self, usage: u64, state: ButtonState) -> Result<()> {
                 self.events.push((usage, state));
-                if usage == self.target_usage && matches!(state, ButtonState::Down) {
+                if usage == self.target_usage && state.raw() == self.target_state.raw() {
                     std::future::pending::<()>().await;
                 }
                 Ok(())
             }
         }
         let mut held = Vec::new();
-        let mut pend = PendOn { target_usage: KEY_A, events: Vec::new() };
+        let mut pend = PendOn { target_usage: KEY_A, target_state: ButtonState::Down, events: Vec::new() };
         {
             let fut = send_keys_with(&mut held, vec![(KEY_A, true)], Duration::ZERO, &mut pend);
             assert!(tokio::time::timeout(Duration::from_millis(20), fut).await.is_err());
         }
-        assert_eq!(held, [KEY_LEFT_SHIFT], "cancelled shifted key must leave KEY_LEFT_SHIFT in held_modifier");
+        assert_eq!(held, [KEY_LEFT_SHIFT, KEY_A], "cancelled shifted key must leave Shift and KEY_A in held_key");
         assert!(matches!(pend.events.as_slice(), [(KEY_LEFT_SHIFT, ButtonState::Down), (KEY_A, ButtonState::Down)]));
 
         let mut follow = Vec::new();
@@ -1456,19 +1619,24 @@ mod tests {
         assert!(
             matches!(
                 follow.as_slice(),
-                [(KEY_LEFT_SHIFT, ButtonState::Up), (KEY_B, ButtonState::Down), (KEY_B, ButtonState::Up)]
+                [
+                    (KEY_A, ButtonState::Up),
+                    (KEY_LEFT_SHIFT, ButtonState::Up),
+                    (KEY_B, ButtonState::Down),
+                    (KEY_B, ButtonState::Up)
+                ]
             ),
-            "next send_keys must release leftover Shift first: {follow:?}"
+            "next send_keys must release leftover KEY_A and Shift in reverse first: {follow:?}"
         );
 
-        // Case 4: future cancelled during `command_shortcut` after `KEY_LEFT_GUI Down` -> next call releases Cmd first.
+        // Case 4: future cancelled during `command_shortcut` while awaiting `KEY_V Down` -> next call releases V & Cmd.
         let mut held = Vec::new();
-        let mut pend_cmd = PendOn { target_usage: KEY_V, events: Vec::new() };
+        let mut pend_cmd = PendOn { target_usage: KEY_V, target_state: ButtonState::Down, events: Vec::new() };
         {
             let fut = send_command_shortcut_with(&mut held, KEY_V, &mut pend_cmd);
             assert!(tokio::time::timeout(Duration::from_millis(20), fut).await.is_err());
         }
-        assert_eq!(held, [KEY_LEFT_GUI], "cancelled command shortcut must leave KEY_LEFT_GUI in held_modifier");
+        assert_eq!(held, [KEY_LEFT_GUI, KEY_V], "cancelled command shortcut must leave Cmd and V in held_key");
 
         let mut follow_cmd = Vec::new();
         let mut next_sender = FnKey(|usage, state| {
@@ -1480,14 +1648,31 @@ mod tests {
         assert!(
             matches!(
                 follow_cmd.as_slice(),
-                [(KEY_LEFT_GUI, ButtonState::Up), (KEY_B, ButtonState::Down), (KEY_B, ButtonState::Up)]
+                [
+                    (KEY_V, ButtonState::Up),
+                    (KEY_LEFT_GUI, ButtonState::Up),
+                    (KEY_B, ButtonState::Down),
+                    (KEY_B, ButtonState::Up)
+                ]
             ),
-            "next send_keys must release leftover Cmd first: {follow_cmd:?}"
+            "next send_keys must release leftover V and Cmd in reverse first: {follow_cmd:?}"
         );
+
+        // Case 5: unmodified regular key (Backspace `0x2A`) cancelled while awaiting `Up` after `Down` -> `held_key`
+        // keeps `[KEY_DELETE]` so `close()` emits `ReleaseKey(KEY_DELETE)` instead of letting iOS auto-repeat delete.
+        let mut rec = InputRecovery::default();
+        let mut pend_up = PendOn { target_usage: KEY_DELETE, target_state: ButtonState::Up, events: Vec::new() };
+        {
+            let fut = send_keys_with(&mut rec.held_key, vec![(KEY_DELETE, false)], Duration::ZERO, &mut pend_up);
+            assert!(tokio::time::timeout(Duration::from_millis(20), fut).await.is_err());
+        }
+        assert_eq!(rec.held_key, [KEY_DELETE]);
+        assert_eq!(rec.take_close_actions(), [CloseAction::ReleaseKey(KEY_DELETE)]);
     }
 
-    /// Cmd+Shift+Z and the like: modifiers down in order and up in reverse, `delay` only between chords. An error lets
-    /// go of all of them at once; what couldn't be let go, or was cancelled, goes up with the next call or the close
+    /// Cmd+Shift+Z and the like: modifiers down in order, key down, then key and modifiers up in reverse, `delay` only
+    /// between chords. An error lets go of all of them at once; what couldn't be let go, or was cancelled, goes up with
+    /// the next call or the close
     #[tokio::test(start_paused = true)]
     async fn a_chord_holds_all_its_modifiers_and_lets_go_of_them() {
         const KEY_Z: u64 = 0x1D;
@@ -1521,7 +1706,7 @@ mod tests {
             ]
         );
 
-        // the key fails, and so does letting go of Shift: Command is let go all the same, Shift stays recorded
+        // the key fails, and so does letting go of Shift: key and Command are let go all the same, Shift stays recorded
         let mut events = Vec::new();
         let mut sender = FnKey(|usage, state| {
             events.push((usage, state));
@@ -1533,10 +1718,10 @@ mod tests {
         });
         let err = send_chords_with(&mut held, vec![chord()], GAP, &mut sender).await.unwrap_err();
         assert!(err.to_string().contains("key down failed"), "{err}");
-        assert_eq!(down(&events)[3..], [(KEY_LEFT_SHIFT, false), (KEY_LEFT_GUI, false)]);
+        assert_eq!(down(&events)[3..], [(KEY_Z, false), (KEY_LEFT_SHIFT, false), (KEY_LEFT_GUI, false)]);
         assert_eq!(held, [KEY_LEFT_SHIFT]);
 
-        // cancelled with both down: the close lets go of them in reverse
+        // cancelled with modifiers and key down: the close lets go of key and modifiers in reverse
         struct Stuck;
         impl KeySender for Stuck {
             async fn send_key(&mut self, usage: u64, _state: ButtonState) -> Result<()> {
@@ -1548,11 +1733,15 @@ mod tests {
         }
         let mut rec = InputRecovery::default();
         let mut stuck = Stuck;
-        let sending = send_chords_with(&mut rec.held_modifier, vec![chord()], GAP, &mut stuck);
+        let sending = send_chords_with(&mut rec.held_key, vec![chord()], GAP, &mut stuck);
         assert!(tokio::time::timeout(Duration::from_millis(20), sending).await.is_err());
         assert_eq!(
             rec.take_close_actions(),
-            [CloseAction::ReleaseModifier(KEY_LEFT_SHIFT), CloseAction::ReleaseModifier(KEY_LEFT_GUI)]
+            [
+                CloseAction::ReleaseKey(KEY_Z),
+                CloseAction::ReleaseKey(KEY_LEFT_SHIFT),
+                CloseAction::ReleaseKey(KEY_LEFT_GUI),
+            ]
         );
         assert_eq!(rec, InputRecovery::default());
     }
@@ -1609,8 +1798,842 @@ mod tests {
         let mut rec = InputRecovery::default();
         let mut stuck = StuckUp;
         let keys = vec![(KEY_RIGHT_GUI, vec![])];
-        let sending = send_chords_with(&mut rec.held_modifier, keys, Duration::ZERO, &mut stuck);
+        let sending = send_chords_with(&mut rec.held_key, keys, Duration::ZERO, &mut stuck);
         assert!(tokio::time::timeout(Duration::from_millis(20), sending).await.is_err());
-        assert_eq!(rec.take_close_actions(), [CloseAction::ReleaseModifier(KEY_RIGHT_GUI)]);
+        assert_eq!(rec.take_close_actions(), [CloseAction::ReleaseKey(KEY_RIGHT_GUI)]);
+    }
+
+    struct FnButton<F>(F);
+    impl<F: FnMut(u64, u64, ButtonState) -> Result<()> + Send> ButtonSender for FnButton<F> {
+        fn send_button(
+            &mut self,
+            usage_page: u64,
+            usage_code: u64,
+            state: ButtonState,
+        ) -> impl std::future::Future<Output = Result<()>> + Send {
+            let res = (self.0)(usage_page, usage_code, state);
+            async move { res }
+        }
+    }
+
+    /// S2+N1: `send_button_press` registers `(page, code)` BEFORE `Down` and removes it only after `Up` succeeds;
+    /// cancellation during `Down`, `wait_arrived`, hold sleep, or `Up`, as well as `Up` failure, all leave the button
+    /// tracked for `close()` and the next `press()`.
+    #[tokio::test(start_paused = true)]
+    async fn button_press_tracks_recovery_across_down_hold_and_up_failures_and_cancellation() {
+        const HOME: (u64, u64) = (0x0C, 0x40);
+        const LOCK: (u64, u64) = (0x0C, 0x30);
+
+        // 1. Happy path: Down -> wait_arrived -> hold -> Up, held_button ends empty.
+        let mut held = Vec::new();
+        let mut log = Vec::new();
+        let mut sender = FnButton(|p, c, s: ButtonState| {
+            log.push((p, c, s.raw()));
+            Ok(())
+        });
+        let started = tokio::time::Instant::now();
+        send_button_press(&mut held, HOME.0, HOME.1, Duration::from_millis(80), &mut sender, async {}).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(80));
+        assert!(held.is_empty());
+        assert_eq!(log, [(HOME.0, HOME.1, ButtonState::Down.raw()), (HOME.0, HOME.1, ButtonState::Up.raw())]);
+
+        // 2. Cancelled mid-Down `.await`: pre-send registration keeps HOME in `held_button`.
+        struct PendButton {
+            on_state: ButtonState,
+            events: Vec<(u64, u64, u64)>,
+        }
+        impl ButtonSender for PendButton {
+            async fn send_button(&mut self, p: u64, c: u64, s: ButtonState) -> Result<()> {
+                self.events.push((p, c, s.raw()));
+                if s.raw() == self.on_state.raw() {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        }
+        let mut rec = InputRecovery::default();
+        let mut pend_down = PendButton { on_state: ButtonState::Down, events: Vec::new() };
+        {
+            let fut = send_button_press(
+                &mut rec.held_button,
+                HOME.0,
+                HOME.1,
+                Duration::from_millis(80),
+                &mut pend_down,
+                async {},
+            );
+            assert!(tokio::time::timeout(Duration::from_millis(20), fut).await.is_err());
+        }
+        assert_eq!(rec.held_button, [HOME]);
+        assert_eq!(rec.take_close_actions(), [CloseAction::ReleaseButton(HOME.0, HOME.1)]);
+
+        // 3. Cancelled during `wait_arrived`: HOME remains tracked.
+        let mut rec = InputRecovery::default();
+        let mut ok_sender = FnButton(|_, _, _| Ok(()));
+        {
+            let fut = send_button_press(
+                &mut rec.held_button,
+                LOCK.0,
+                LOCK.1,
+                Duration::from_millis(200),
+                &mut ok_sender,
+                std::future::pending::<()>(),
+            );
+            assert!(tokio::time::timeout(Duration::from_millis(20), fut).await.is_err());
+        }
+        assert_eq!(rec.held_button, [LOCK]);
+        assert_eq!(rec.take_close_actions(), [CloseAction::ReleaseButton(LOCK.0, LOCK.1)]);
+
+        // 4. Cancelled during hold sleep: LOCK remains tracked, and a follow-up press releases LOCK first.
+        let mut held = Vec::new();
+        let mut ok_sender = FnButton(|_, _, _| Ok(()));
+        {
+            let fut =
+                send_button_press(&mut held, LOCK.0, LOCK.1, Duration::from_millis(200), &mut ok_sender, async {});
+            assert!(tokio::time::timeout(Duration::from_millis(20), fut).await.is_err());
+        }
+        assert_eq!(held, [LOCK]);
+        let mut follow = Vec::new();
+        let mut next_sender = FnButton(|p, c, s: ButtonState| {
+            follow.push((p, c, s.raw()));
+            Ok(())
+        });
+        send_button_press(&mut held, HOME.0, HOME.1, Duration::ZERO, &mut next_sender, async {}).await.unwrap();
+        assert!(held.is_empty());
+        assert_eq!(
+            follow,
+            [
+                (LOCK.0, LOCK.1, ButtonState::Up.raw()),
+                (HOME.0, HOME.1, ButtonState::Down.raw()),
+                (HOME.0, HOME.1, ButtonState::Up.raw()),
+            ]
+        );
+
+        // 5. Error on `Up` keeps HOME in `held_button`; cancelled mid-`Up` also keeps HOME in `held_button`.
+        let mut held = Vec::new();
+        let mut fail_up = FnButton(|_, _, s| match s {
+            ButtonState::Up => Err(DeviceError::Idevice("button up failed".into())),
+            ButtonState::Down => Ok(()),
+        });
+        assert!(send_button_press(&mut held, HOME.0, HOME.1, Duration::ZERO, &mut fail_up, async {}).await.is_err());
+        assert_eq!(held, [HOME], "failed Up must keep button tracked for close()");
+
+        let mut held = Vec::new();
+        let mut pend_up = PendButton { on_state: ButtonState::Up, events: Vec::new() };
+        {
+            let fut = send_button_press(&mut held, HOME.0, HOME.1, Duration::ZERO, &mut pend_up, async {});
+            assert!(tokio::time::timeout(Duration::from_millis(20), fut).await.is_err());
+        }
+        assert_eq!(held, [HOME], "cancelled Up must keep button tracked for close()");
+
+        // 6. Error on `Down` attempts compensating `Up`: cleared if `Up` succeeds, kept if `Up` also fails.
+        let mut held = Vec::new();
+        let mut down_err_log = Vec::new();
+        let mut transient_down = FnButton(|p, c, s: ButtonState| {
+            down_err_log.push((p, c, s.raw()));
+            match s {
+                ButtonState::Down => Err(DeviceError::Idevice("down failed".into())),
+                ButtonState::Up => Ok(()),
+            }
+        });
+        assert!(
+            send_button_press(&mut held, HOME.0, HOME.1, Duration::ZERO, &mut transient_down, async {}).await.is_err()
+        );
+        assert!(held.is_empty(), "compensating Up cleared held_button");
+        assert_eq!(down_err_log, [(HOME.0, HOME.1, ButtonState::Down.raw()), (HOME.0, HOME.1, ButtonState::Up.raw())]);
+
+        let mut held = Vec::new();
+        let mut dead_link = FnButton(|_, _, _| Err(DeviceError::Idevice("link dead".into())));
+        assert!(send_button_press(&mut held, HOME.0, HOME.1, Duration::ZERO, &mut dead_link, async {}).await.is_err());
+        assert_eq!(held, [HOME], "failed compensating Up keeps button recorded for close()");
+    }
+
+    /// S2+N1: `run_close_actions` emits button Up (reverse), modifier Up (reverse), and finger RELEASE, and when the
+    /// Indigo channel is dead it short-circuits subsequent Indigo releases without skipping Touch `LiftFinger`.
+    #[tokio::test(start_paused = true)]
+    async fn run_close_actions_releases_all_inputs_and_isolates_dead_indigo_from_touch() {
+        struct MockIndigo {
+            fail_first_button: bool,
+            events: Vec<(&'static str, u64, u64, u64)>,
+        }
+        impl ButtonSender for MockIndigo {
+            async fn send_button(&mut self, p: u64, c: u64, s: ButtonState) -> Result<()> {
+                self.events.push(("button", p, c, s.raw()));
+                if self.fail_first_button {
+                    return Err(DeviceError::Idevice("indigo dead".into()));
+                }
+                Ok(())
+            }
+        }
+        impl KeySender for MockIndigo {
+            async fn send_key(&mut self, u: u64, s: ButtonState) -> Result<()> {
+                self.events.push(("key", 0, u, s.raw()));
+                Ok(())
+            }
+        }
+
+        // 1. Healthy channels: all 3 categories released in exact LIFO order.
+        let mut rec = InputRecovery {
+            contact: Some((300, 400)),
+            tentative_contact: None,
+            held_key: vec![KEY_LEFT_SHIFT, KEY_LEFT_GUI, KEY_A],
+            held_button: vec![(0x0C, 0x40), (0x0C, 0x30)],
+        };
+        let mut indigo = MockIndigo { fail_first_button: false, events: Vec::new() };
+        let mut touch_log = Vec::new();
+        let mut touch = FnTouch(|state, x, y| {
+            touch_log.push((state, x, y));
+            Ok(())
+        });
+        run_close_actions(&mut rec, &mut indigo, &mut touch, Duration::from_millis(500)).await;
+        assert_eq!(rec, InputRecovery::default());
+        assert_eq!(
+            indigo.events,
+            [
+                ("button", 0x0C, 0x30, ButtonState::Up.raw()),
+                ("button", 0x0C, 0x40, ButtonState::Up.raw()),
+                ("key", 0, KEY_A, ButtonState::Up.raw()),
+                ("key", 0, KEY_LEFT_GUI, ButtonState::Up.raw()),
+                ("key", 0, KEY_LEFT_SHIFT, ButtonState::Up.raw()),
+            ]
+        );
+        assert_eq!(touch_log, [(TOUCHSCREEN_STATE_RELEASE, 300, 400)]);
+
+        // 2. Dead Indigo stream: first failed button skips remaining button + keys, but Touch still lifts finger.
+        let mut rec = InputRecovery {
+            contact: None,
+            tentative_contact: Some((111, 222)),
+            held_key: vec![KEY_LEFT_SHIFT, KEY_A],
+            held_button: vec![(0x0C, 0x40), (0x0C, 0x30)],
+        };
+        let mut indigo = MockIndigo { fail_first_button: true, events: Vec::new() };
+        let mut touch_log = Vec::new();
+        let mut touch = FnTouch(|state, x, y| {
+            touch_log.push((state, x, y));
+            Ok(())
+        });
+        run_close_actions(&mut rec, &mut indigo, &mut touch, Duration::from_millis(500)).await;
+        assert_eq!(
+            indigo.events,
+            [("button", 0x0C, 0x30, ButtonState::Up.raw())],
+            "dead Indigo stream must skip further Indigo releases"
+        );
+        assert_eq!(
+            touch_log,
+            [(TOUCHSCREEN_STATE_RELEASE, 111, 222)],
+            "dead Indigo stream must NOT prevent Touch LiftFinger"
+        );
+
+        // 3. Hung Indigo stream: times out once (not once per button/key) and still lifts finger on Touch.
+        struct HungIndigo {
+            calls: usize,
+        }
+        impl ButtonSender for HungIndigo {
+            async fn send_button(&mut self, _: u64, _: u64, _: ButtonState) -> Result<()> {
+                self.calls += 1;
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+        }
+        impl KeySender for HungIndigo {
+            async fn send_key(&mut self, _: u64, _: ButtonState) -> Result<()> {
+                self.calls += 1;
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+        }
+        let mut rec = InputRecovery {
+            contact: Some((77, 88)),
+            tentative_contact: None,
+            held_key: vec![KEY_LEFT_SHIFT, KEY_LEFT_GUI, KEY_A],
+            held_button: vec![(0x0C, 0x40), (0x0C, 0x30)],
+        };
+        let mut hung = HungIndigo { calls: 0 };
+        let mut touch_log = Vec::new();
+        let mut touch = FnTouch(|state, x, y| {
+            touch_log.push((state, x, y));
+            Ok(())
+        });
+        let started = tokio::time::Instant::now();
+        run_close_actions(&mut rec, &mut hung, &mut touch, Duration::from_millis(500)).await;
+        assert_eq!(started.elapsed(), Duration::from_millis(500), "only one timeout wait on a hung Indigo stream");
+        assert_eq!(hung.calls, 1, "remaining Indigo button/modifiers must be skipped after first timeout");
+        assert_eq!(touch_log, [(TOUCHSCREEN_STATE_RELEASE, 77, 88)]);
+    }
+
+    /// In-memory `ReadWrite` stream that captures all bytes written by `RemoteXpcClient` and can be armed to stall
+    /// writes (`Poll::Pending` before writing byte 0) so real `HidSession` methods can be cancelled mid-`CONTACT` /
+    /// mid-`Down` without corrupting HTTP/2 framing for the subsequent `HidSession::close()`.
+    #[derive(Debug)]
+    struct GateStream {
+        written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        stall: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl GateStream {
+        fn new() -> (Self, std::sync::Arc<std::sync::Mutex<Vec<u8>>>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+            let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let stall = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            (Self { written: written.clone(), stall: stall.clone() }, written, stall)
+        }
+    }
+
+    impl tokio::io::AsyncRead for GateStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl tokio::io::AsyncWrite for GateStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.stall.load(std::sync::atomic::Ordering::SeqCst) {
+                return std::task::Poll::Pending;
+            }
+            self.written.lock().unwrap().extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum WireIndigoEvent {
+        Button(u64, u64, u64),
+        Key(u64, u64),
+    }
+
+    fn decode_h2_root_xpc_dicts(bytes: &[u8]) -> Vec<idevice::xpc::Dictionary> {
+        use idevice::xpc::{XPCMessage, XPCObject};
+        const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        assert!(bytes.starts_with(PREFACE), "missing HTTP/2 preface");
+        let mut pos = PREFACE.len();
+        let mut out = Vec::new();
+        while pos + 9 <= bytes.len() {
+            let len = ((bytes[pos] as usize) << 16) | ((bytes[pos + 1] as usize) << 8) | (bytes[pos + 2] as usize);
+            let ftype = bytes[pos + 3];
+            let stream_id =
+                u32::from_be_bytes([bytes[pos + 5], bytes[pos + 6], bytes[pos + 7], bytes[pos + 8]]) & 0x7FFF_FFFF;
+            pos += 9;
+            assert!(pos + len <= bytes.len(), "truncated HTTP/2 frame");
+            if ftype == 0x00 && stream_id == 1 {
+                let msg = XPCMessage::decode(&bytes[pos..pos + len]).expect("valid XPC message");
+                if let Some(XPCObject::Dictionary(d)) = msg.message
+                    && !d.is_empty()
+                {
+                    out.push(d);
+                }
+            }
+            pos += len;
+        }
+        out
+    }
+
+    fn decode_touch_wire(bytes: &[u8]) -> Vec<(u8, u16, u16)> {
+        use idevice::core_device::hid::TOUCHSCREEN_REPORT_ID;
+        use idevice::xpc::XPCObject;
+        decode_h2_root_xpc_dicts(bytes)
+            .into_iter()
+            .filter_map(|d| {
+                let XPCObject::Dictionary(payload) = d.get("payload")? else { return None };
+                let XPCObject::Dictionary(send) = payload.get("send")? else { return None };
+                let XPCObject::Data(report) = send.get("_0")? else { return None };
+                if report.len() < 8 || report[0] != TOUCHSCREEN_REPORT_ID {
+                    return None;
+                }
+                let state = report[3];
+                let x = u16::from_le_bytes([report[4], report[5]]);
+                let y = u16::from_le_bytes([report[6], report[7]]);
+                Some((state, x, y))
+            })
+            .collect()
+    }
+
+    fn decode_indigo_wire(bytes: &[u8]) -> Vec<WireIndigoEvent> {
+        use idevice::xpc::XPCObject;
+        decode_h2_root_xpc_dicts(bytes)
+            .into_iter()
+            .filter_map(|d| {
+                let XPCObject::String(kind) = d.get("messageType")? else { return None };
+                let XPCObject::Dictionary(payload) = d.get("payload")? else { return None };
+                match kind.as_str() {
+                    "IndigoButtonEvent" => {
+                        let XPCObject::UInt64(page) = payload.get("usagePage")? else { return None };
+                        let XPCObject::UInt64(code) = payload.get("usageCode")? else { return None };
+                        let XPCObject::UInt64(state) = payload.get("state")? else { return None };
+                        Some(WireIndigoEvent::Button(*page, *code, *state))
+                    }
+                    "IndigoKeyboardButtonEvent" => {
+                        let XPCObject::UInt64(code) = payload.get("usageCode")? else { return None };
+                        let XPCObject::UInt64(state) = payload.get("state")? else { return None };
+                        Some(WireIndigoEvent::Key(*code, *state))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    struct WireSession {
+        session: Option<HidSession>,
+        touch_bytes: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        touch_stall: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        indigo_bytes: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        indigo_stall: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl WireSession {
+        async fn open() -> Self {
+            let (touch_io, touch_bytes, touch_stall) = GateStream::new();
+            let (indigo_io, indigo_bytes, indigo_stall) = GateStream::new();
+            let touch_client = UniversalHidServiceClient::from_stream(Box::new(touch_io)).await.unwrap();
+            let indigo = IndigoHidClient::from_stream(Box::new(indigo_io)).await.unwrap();
+            let session = HidSession {
+                display_id: crate::display::DEFAULT_HID_DISPLAY,
+                screen: SCREEN,
+                rotation: Rotation::Portrait,
+                recovery: InputRecovery::default(),
+                stream: None,
+                max_bitrate: 0,
+                touch: Touch { client: touch_client, surface: DIGITIZER_SURFACE_MAIN_TOUCHSCREEN },
+                indigo,
+                indigo_ready_at: None,
+                answers: false,
+            };
+            Self { session: Some(session), touch_bytes, touch_stall, indigo_bytes, indigo_stall }
+        }
+
+        fn session(&mut self) -> &mut HidSession {
+            self.session.as_mut().expect("session still open")
+        }
+
+        async fn close(&mut self) {
+            self.session.take().expect("session still open").close().await;
+        }
+
+        fn touch_events(&self) -> Vec<(u8, u16, u16)> {
+            decode_touch_wire(&self.touch_bytes.lock().unwrap())
+        }
+
+        fn indigo_events(&self) -> Vec<WireIndigoEvent> {
+            decode_indigo_wire(&self.indigo_bytes.lock().unwrap())
+        }
+    }
+
+    /// S2+N1: helper-level touch recovery invariants (`send_contact` / `send_release` / `send_tap` /
+    /// `send_long_press` / `send_held_drag` / `send_touch_sample`): immediate error on first contact keeps both
+    /// `contact` and `tentative_contact` clean (or restores a prior `tentative_contact`), and error on `RELEASE` keeps
+    /// confirmed `contact` set for `close()` / `lost_contact`.
+    #[tokio::test(start_paused = true)]
+    async fn touch_helpers_preserve_contact_on_release_error_and_restore_tentative_on_first_error() {
+        // 1. Immediate error on first CONTACT when prior state is empty leaves both contact & tentative_contact None.
+        let mut rec = InputRecovery::default();
+        let mut err_sender = FnTouch(|_, _, _| Err(DeviceError::Idevice("first contact failed".into())));
+        assert!(send_tap(&mut rec, 100, 200, Duration::from_millis(50), &mut err_sender).await.is_err());
+        assert_eq!(rec, InputRecovery::default());
+        assert!(send_long_press(&mut rec, 100, 200, Duration::from_millis(250), &mut err_sender).await.is_err());
+        assert_eq!(rec, InputRecovery::default());
+        assert!(
+            send_held_drag(
+                &mut rec,
+                (100, 200),
+                (300, 400),
+                Duration::from_millis(250),
+                4,
+                Duration::ZERO,
+                &mut err_sender
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(rec, InputRecovery::default());
+        assert!(send_touch_sample(&mut rec, true, 100, 200, &mut err_sender).await.is_err());
+        assert_eq!(rec, InputRecovery::default());
+
+        // 2. Immediate error on first CONTACT restores any pre-existing tentative_contact rather than dropping it.
+        let mut rec = InputRecovery { tentative_contact: Some((55, 66)), ..InputRecovery::default() };
+        assert!(send_touch_sample(&mut rec, true, 100, 200, &mut err_sender).await.is_err());
+        assert_eq!(rec.confirmed_contact(), None);
+        assert_eq!(rec.tentative_contact, Some((55, 66)));
+
+        // 3. Error on RELEASE keeps confirmed contact set across tap, long_press, and touch(false).
+        let mut fail_release = FnTouch(|state, _, _| {
+            if state == TOUCHSCREEN_STATE_RELEASE {
+                return Err(DeviceError::Idevice("release failed".into()));
+            }
+            Ok(())
+        });
+        let mut rec = InputRecovery::default();
+        assert!(send_tap(&mut rec, 111, 222, Duration::from_millis(50), &mut fail_release).await.is_err());
+        assert_eq!(rec.confirmed_contact(), Some((111, 222)));
+        assert_eq!(rec.tentative_contact, None);
+
+        let mut rec = InputRecovery::default();
+        assert!(send_long_press(&mut rec, 333, 444, Duration::from_millis(250), &mut fail_release).await.is_err());
+        assert_eq!(rec.confirmed_contact(), Some((333, 444)));
+
+        let mut rec = InputRecovery::default();
+        send_touch_sample(&mut rec, true, 555, 666, &mut fail_release).await.unwrap();
+        assert_eq!(rec.confirmed_contact(), Some((555, 666)));
+        assert!(send_touch_sample(&mut rec, false, 555, 666, &mut fail_release).await.is_err());
+        assert_eq!(rec.confirmed_contact(), Some((555, 666)));
+    }
+
+    /// S2+N1 end-to-end on real `HidSession`: EVERY touch entry (`tap`, `long_press`, `held_drag`, `touch(true)`,
+    /// `finish_at`) stages `tentative_contact` BEFORE awaiting its first `CONTACT` (preserving #328: `session.contact()`
+    /// stays `None` while `close()` sends `RELEASE`), promotes to confirmed `session.contact()` once `CONTACT` succeeds
+    /// (covering hold-sleep and `RELEASE` cancellation), and clears only once `RELEASE` succeeds.
+    ///
+    /// Note: `idevice`'s `Http2Client` queues the stalled `CONTACT` frame in its internal write buffer before hitting
+    /// `GateStream`'s stall, so when `close()` unblocks and writes `RELEASE`, the peer receives the flushed `CONTACT`
+    /// immediately followed by `RELEASE` — proving why pre-send registration is required even when cancellation hits
+    /// mid-write.
+    #[tokio::test(start_paused = true)]
+    async fn hid_session_all_touch_entries_recover_via_close_and_preserve_tentative_contact_invariant() {
+        use std::sync::atomic::Ordering;
+        let (hx, hy) = to_hid(215.0, 466.0, SCREEN);
+
+        // --- 1. HidSession::tap ---
+        // (a) Cancelled mid-CONTACT write: `contact()` stays None (#328), `close()` emits RELEASE.
+        let mut w = WireSession::open().await;
+        w.touch_stall.store(true, Ordering::SeqCst);
+        assert!(tokio::time::timeout(Duration::from_millis(20), w.session().tap(215.0, 466.0)).await.is_err());
+        assert_eq!(w.session().contact(), None, "unconfirmed tap CONTACT must not leak into confirmed contact (#328)");
+        assert!(w.touch_events().is_empty());
+        w.touch_stall.store(false, Ordering::SeqCst);
+        w.close().await;
+        assert_eq!(w.touch_events(), [(TOUCHSCREEN_STATE_CONTACT, hx, hy), (TOUCHSCREEN_STATE_RELEASE, hx, hy)]);
+
+        // (b) Cancelled during 50 ms hold sleep: `contact()` is confirmed Some((hx, hy)), `close()` emits RELEASE.
+        let mut w = WireSession::open().await;
+        assert!(tokio::time::timeout(Duration::from_millis(20), w.session().tap(215.0, 466.0)).await.is_err());
+        assert_eq!(w.session().contact(), Some((hx, hy)));
+        assert_eq!(w.touch_events(), [(TOUCHSCREEN_STATE_CONTACT, hx, hy)]);
+        w.close().await;
+        assert_eq!(w.touch_events(), [(TOUCHSCREEN_STATE_CONTACT, hx, hy), (TOUCHSCREEN_STATE_RELEASE, hx, hy)]);
+
+        // --- 2. HidSession::long_press ---
+        // (a) Cancelled mid-CONTACT write: `contact()` stays None (#328), `close()` emits RELEASE.
+        let mut w = WireSession::open().await;
+        w.touch_stall.store(true, Ordering::SeqCst);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), w.session().long_press(215.0, 466.0, 1.0)).await.is_err()
+        );
+        assert_eq!(w.session().contact(), None, "unconfirmed long_press CONTACT must not leak (#328)");
+        assert!(w.touch_events().is_empty());
+        w.touch_stall.store(false, Ordering::SeqCst);
+        w.close().await;
+        assert_eq!(w.touch_events(), [(TOUCHSCREEN_STATE_CONTACT, hx, hy), (TOUCHSCREEN_STATE_RELEASE, hx, hy)]);
+
+        // (b) Cancelled during hold sleep: `contact()` is confirmed Some((hx, hy)), `close()` emits RELEASE.
+        let mut w = WireSession::open().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), w.session().long_press(215.0, 466.0, 1.0)).await.is_err()
+        );
+        assert_eq!(w.session().contact(), Some((hx, hy)));
+        w.close().await;
+        assert_eq!(w.touch_events(), [(TOUCHSCREEN_STATE_CONTACT, hx, hy), (TOUCHSCREEN_STATE_RELEASE, hx, hy)]);
+
+        // --- 3. HidSession::held_drag ---
+        // (a) Cancelled mid-first-CONTACT write: `contact()` stays None (#328), `close()` emits RELEASE at start.
+        let mut w = WireSession::open().await;
+        w.touch_stall.store(true, Ordering::SeqCst);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                w.session().held_drag((215.0, 466.0), (300.0, 500.0), 0.5, 0.4),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(w.session().contact(), None, "unconfirmed held_drag CONTACT must not leak (#328)");
+        assert!(w.touch_events().is_empty());
+        w.touch_stall.store(false, Ordering::SeqCst);
+        w.close().await;
+        assert_eq!(w.touch_events(), [(TOUCHSCREEN_STATE_CONTACT, hx, hy), (TOUCHSCREEN_STATE_RELEASE, hx, hy)]);
+
+        // (b) Cancelled during hold phase: `contact()` is confirmed Some((hx, hy)), `close()` emits RELEASE.
+        let mut w = WireSession::open().await;
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                w.session().held_drag((215.0, 466.0), (300.0, 500.0), 0.5, 0.4),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(w.session().contact(), Some((hx, hy)));
+        w.close().await;
+        assert_eq!(w.touch_events(), [(TOUCHSCREEN_STATE_CONTACT, hx, hy), (TOUCHSCREEN_STATE_RELEASE, hx, hy)]);
+
+        // --- 4. HidSession::touch(true / false) ---
+        // (a) Cancelled mid-touch(true) write: `contact()` stays None (#328), `close()` emits RELEASE.
+        let mut w = WireSession::open().await;
+        w.touch_stall.store(true, Ordering::SeqCst);
+        assert!(tokio::time::timeout(Duration::from_millis(20), w.session().touch(true, 215.0, 466.0)).await.is_err());
+        assert_eq!(w.session().contact(), None, "unconfirmed touch(true) CONTACT must not leak (#328)");
+        assert!(w.touch_events().is_empty());
+        w.touch_stall.store(false, Ordering::SeqCst);
+        w.close().await;
+        assert_eq!(w.touch_events(), [(TOUCHSCREEN_STATE_CONTACT, hx, hy), (TOUCHSCREEN_STATE_RELEASE, hx, hy)]);
+
+        // (b) touch(true) confirmed, then touch(false) cancelled mid-write: `contact()` stays confirmed, `close()` lifts.
+        let mut w = WireSession::open().await;
+        w.session().touch(true, 215.0, 466.0).await.unwrap();
+        assert_eq!(w.session().contact(), Some((hx, hy)));
+        w.touch_stall.store(true, Ordering::SeqCst);
+        assert!(tokio::time::timeout(Duration::from_millis(20), w.session().touch(false, 215.0, 466.0)).await.is_err());
+        assert_eq!(w.session().contact(), Some((hx, hy)), "cancelled touch(false) must not clear confirmed contact");
+        assert_eq!(w.touch_events(), [(TOUCHSCREEN_STATE_CONTACT, hx, hy)]);
+        w.touch_stall.store(false, Ordering::SeqCst);
+        w.close().await;
+        // `close()` drains the buffered RELEASE from the cancelled touch(false) and sends its own compensating RELEASE.
+        assert_eq!(
+            w.touch_events(),
+            [
+                (TOUCHSCREEN_STATE_CONTACT, hx, hy),
+                (TOUCHSCREEN_STATE_RELEASE, hx, hy),
+                (TOUCHSCREEN_STATE_RELEASE, hx, hy),
+            ]
+        );
+
+        // --- 5. HidSession::finish_at ---
+        // (a) Cancelled mid-CONTACT write: `contact()` stays None (#328), `close()` emits RELEASE.
+        let mut w = WireSession::open().await;
+        w.touch_stall.store(true, Ordering::SeqCst);
+        assert!(tokio::time::timeout(Duration::from_millis(20), w.session().finish_at((1234, 5678))).await.is_err());
+        assert_eq!(w.session().contact(), None);
+        assert!(w.touch_events().is_empty());
+        w.touch_stall.store(false, Ordering::SeqCst);
+        w.close().await;
+        assert_eq!(
+            w.touch_events(),
+            [(TOUCHSCREEN_STATE_CONTACT, 1234, 5678), (TOUCHSCREEN_STATE_RELEASE, 1234, 5678)]
+        );
+
+        // (b) Cancelled during 30 ms hold sleep: `contact()` is confirmed, `close()` emits RELEASE.
+        let mut w = WireSession::open().await;
+        assert!(tokio::time::timeout(Duration::from_millis(10), w.session().finish_at((1234, 5678))).await.is_err());
+        assert_eq!(w.session().contact(), Some((1234, 5678)));
+        w.close().await;
+        assert_eq!(
+            w.touch_events(),
+            [(TOUCHSCREEN_STATE_CONTACT, 1234, 5678), (TOUCHSCREEN_STATE_RELEASE, 1234, 5678)]
+        );
+
+        // --- 6. HidSession::drag ---
+        // (a) Cancelled mid-sample-0 CONTACT write: `contact()` stays None (#328), `close()` emits RELEASE.
+        let mut w = WireSession::open().await;
+        w.touch_stall.store(true, Ordering::SeqCst);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), w.session().drag((215.0, 466.0), (300.0, 500.0), 0.4))
+                .await
+                .is_err()
+        );
+        assert_eq!(w.session().contact(), None, "unconfirmed drag sample-0 CONTACT must not leak (#328)");
+        assert!(w.touch_events().is_empty());
+        w.touch_stall.store(false, Ordering::SeqCst);
+        w.close().await;
+        assert_eq!(w.touch_events(), [(TOUCHSCREEN_STATE_CONTACT, hx, hy), (TOUCHSCREEN_STATE_RELEASE, hx, hy)]);
+    }
+
+    /// S2+N1 end-to-end on real `HidSession`: `press` (mid-Down and mid-hold cancellation), `type_usages` (mid-modifier
+    /// Down cancellation), and combined multi-category `close()` all emit exact compensating `Up` / `RELEASE` frames on
+    /// the real XPC wire in reverse order.
+    #[tokio::test(start_paused = true)]
+    async fn hid_session_press_modifier_and_close_emit_wire_releases() {
+        use std::sync::atomic::Ordering;
+        let (home_page, home_code, _) = Button::Home.usage();
+        let (lock_page, lock_code, _) = Button::Lock.usage();
+
+        // 1. HidSession::press cancelled mid-Down write -> `close()` drains Down and emits ButtonState::Up on wire.
+        let mut w = WireSession::open().await;
+        w.indigo_stall.store(true, Ordering::SeqCst);
+        assert!(tokio::time::timeout(Duration::from_millis(20), w.session().press(Button::Home)).await.is_err());
+        assert!(w.indigo_events().is_empty());
+        w.indigo_stall.store(false, Ordering::SeqCst);
+        w.close().await;
+        assert_eq!(
+            w.indigo_events(),
+            [
+                WireIndigoEvent::Button(home_page, home_code, ButtonState::Down.raw()),
+                WireIndigoEvent::Button(home_page, home_code, ButtonState::Up.raw()),
+            ]
+        );
+
+        // 2. HidSession::press cancelled during 200 ms Lock hold -> `close()` emits ButtonState::Up on Indigo wire.
+        let mut w = WireSession::open().await;
+        assert!(tokio::time::timeout(Duration::from_millis(50), w.session().press(Button::Lock)).await.is_err());
+        assert_eq!(w.indigo_events(), [WireIndigoEvent::Button(lock_page, lock_code, ButtonState::Down.raw())]);
+        w.close().await;
+        assert_eq!(
+            w.indigo_events(),
+            [
+                WireIndigoEvent::Button(lock_page, lock_code, ButtonState::Down.raw()),
+                WireIndigoEvent::Button(lock_page, lock_code, ButtonState::Up.raw()),
+            ]
+        );
+
+        // 3. HidSession::type_usages & paste_shortcut cancelled mid-modifier-Down write -> `close()` emits modifier Up.
+        let mut w = WireSession::open().await;
+        w.indigo_stall.store(true, Ordering::SeqCst);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                w.session().type_usages(vec![(0x04, vec![KEY_LEFT_GUI])], Duration::ZERO),
+            )
+            .await
+            .is_err()
+        );
+        assert!(w.indigo_events().is_empty());
+        w.indigo_stall.store(false, Ordering::SeqCst);
+        w.close().await;
+        assert_eq!(
+            w.indigo_events(),
+            [
+                WireIndigoEvent::Key(KEY_LEFT_GUI, ButtonState::Down.raw()),
+                WireIndigoEvent::Key(KEY_LEFT_GUI, ButtonState::Up.raw()),
+            ]
+        );
+
+        let mut w = WireSession::open().await;
+        w.indigo_stall.store(true, Ordering::SeqCst);
+        assert!(tokio::time::timeout(Duration::from_millis(20), w.session().paste_shortcut()).await.is_err());
+        assert!(w.indigo_events().is_empty());
+        w.indigo_stall.store(false, Ordering::SeqCst);
+        w.close().await;
+        assert_eq!(
+            w.indigo_events(),
+            [
+                WireIndigoEvent::Key(KEY_LEFT_GUI, ButtonState::Down.raw()),
+                WireIndigoEvent::Key(KEY_LEFT_GUI, ButtonState::Up.raw()),
+            ]
+        );
+
+        // 4. Unmodified regular keys (`delete_backward` = 0x2A, `type_ascii("a")` = 0x04) cancelled mid-Down write ->
+        //    `close()` drains Down and emits `Key(usage, Up)` on Indigo wire (preventing iOS auto-repeat).
+        const KEY_DELETE: u64 = 0x2A;
+        let mut w = WireSession::open().await;
+        w.indigo_stall.store(true, Ordering::SeqCst);
+        assert!(tokio::time::timeout(Duration::from_millis(20), w.session().delete_backward()).await.is_err());
+        assert!(w.indigo_events().is_empty());
+        w.indigo_stall.store(false, Ordering::SeqCst);
+        w.close().await;
+        assert_eq!(
+            w.indigo_events(),
+            [
+                WireIndigoEvent::Key(KEY_DELETE, ButtonState::Down.raw()),
+                WireIndigoEvent::Key(KEY_DELETE, ButtonState::Up.raw()),
+            ]
+        );
+
+        let mut w = WireSession::open().await;
+        w.indigo_stall.store(true, Ordering::SeqCst);
+        assert!(tokio::time::timeout(Duration::from_millis(20), w.session().type_ascii("a")).await.is_err());
+        assert!(w.indigo_events().is_empty());
+        w.indigo_stall.store(false, Ordering::SeqCst);
+        w.close().await;
+        assert_eq!(
+            w.indigo_events(),
+            [WireIndigoEvent::Key(KEY_A, ButtonState::Down.raw()), WireIndigoEvent::Key(KEY_A, ButtonState::Up.raw()),]
+        );
+
+        // 5. Cold `HidSession::press` honours BOTH `wait_indigo_ready()` (#335) AND `wait_arrived_on()` before holding
+        //    the button, and cancelling mid-`wait_arrived` marks `answers = false` while `close()` releases the button.
+        let (indigo_io, indigo_bytes, _indigo_stall) = GateStream::new();
+        let indigo = IndigoHidClient::from_stream(Box::new(indigo_io)).await.unwrap();
+        let touch_rtt = Duration::from_millis(50);
+        let touch_client = touch_client(Some(touch_rtt)).await;
+        let mut cold = HidSession {
+            display_id: crate::display::DEFAULT_HID_DISPLAY,
+            screen: SCREEN,
+            rotation: Rotation::Portrait,
+            recovery: InputRecovery::default(),
+            stream: None,
+            max_bitrate: 0,
+            touch: Touch { client: touch_client, surface: DIGITIZER_SURFACE_MAIN_TOUCHSCREEN },
+            indigo,
+            indigo_ready_at: Some(tokio::time::Instant::now() + INDIGO_SETTLE),
+            answers: true,
+        };
+        let home_hold = Duration::from_millis(Button::Home.usage().2);
+        let t0 = tokio::time::Instant::now();
+        cold.press(Button::Home).await.unwrap();
+        let cold_elapsed = t0.elapsed();
+        assert!(
+            cold_elapsed >= INDIGO_SETTLE + touch_rtt + home_hold,
+            "cold press must wait INDIGO_SETTLE + wait_arrived RTT + hold: {cold_elapsed:?}"
+        );
+        assert!(cold.answers, "successful wait_arrived keeps answers=true");
+        assert!(cold.indigo_ready_at.is_none(), "INDIGO_SETTLE consumed on first Indigo event");
+        // Second (warm) press skips INDIGO_SETTLE but still waits for wait_arrived RTT + hold.
+        let t1 = tokio::time::Instant::now();
+        cold.press(Button::Home).await.unwrap();
+        let warm_elapsed = t1.elapsed();
+        assert!(
+            warm_elapsed >= touch_rtt + home_hold && warm_elapsed < INDIGO_SETTLE,
+            "warm press must wait wait_arrived RTT + hold without repeating INDIGO_SETTLE: {warm_elapsed:?}"
+        );
+        // Cancel a third press mid-wait_arrived (20 ms < 50 ms RTT): `answers` flips false and `close()` releases Home.
+        assert!(tokio::time::timeout(Duration::from_millis(20), cold.press(Button::Home)).await.is_err());
+        assert!(!cold.answers, "cancelled wait_arrived must disable future reach checks");
+        cold.close().await;
+        assert_eq!(
+            decode_indigo_wire(&indigo_bytes.lock().unwrap()),
+            [
+                WireIndigoEvent::Button(home_page, home_code, ButtonState::Down.raw()),
+                WireIndigoEvent::Button(home_page, home_code, ButtonState::Up.raw()),
+                WireIndigoEvent::Button(home_page, home_code, ButtonState::Down.raw()),
+                WireIndigoEvent::Button(home_page, home_code, ButtonState::Up.raw()),
+                WireIndigoEvent::Button(home_page, home_code, ButtonState::Down.raw()),
+                WireIndigoEvent::Button(home_page, home_code, ButtonState::Up.raw()),
+            ]
+        );
+
+        // 6. Combined close(): button (Lock) + modifier (Shift) + finger contact all release on wire in reverse.
+        let mut w = WireSession::open().await;
+        let (hx, hy) = to_hid(100.0, 200.0, SCREEN);
+        w.session().touch(true, 100.0, 200.0).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(50), w.session().press(Button::Lock)).await.is_err());
+        w.indigo_stall.store(true, Ordering::SeqCst);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                w.session().type_usages(vec![(0x04, vec![KEY_LEFT_SHIFT, KEY_LEFT_GUI])], Duration::ZERO),
+            )
+            .await
+            .is_err()
+        );
+        w.indigo_stall.store(false, Ordering::SeqCst);
+        w.close().await;
+        assert_eq!(
+            w.indigo_events(),
+            [
+                WireIndigoEvent::Button(lock_page, lock_code, ButtonState::Down.raw()),
+                WireIndigoEvent::Key(KEY_LEFT_SHIFT, ButtonState::Down.raw()),
+                WireIndigoEvent::Button(lock_page, lock_code, ButtonState::Up.raw()),
+                WireIndigoEvent::Key(KEY_LEFT_SHIFT, ButtonState::Up.raw()),
+            ]
+        );
+        assert_eq!(w.touch_events(), [(TOUCHSCREEN_STATE_CONTACT, hx, hy), (TOUCHSCREEN_STATE_RELEASE, hx, hy)]);
     }
 }

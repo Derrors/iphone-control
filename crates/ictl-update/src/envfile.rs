@@ -78,11 +78,8 @@ impl EnvFile {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
-        // the file's 0600 isn't kept on Windows: its directory is closed to other users instead
-        #[cfg(windows)]
-        if let Some(dir) = self.path.parent() {
-            ictl_fs::create_dir_all(dir)?;
-            ictl_fs::restrict_dir(dir)?;
+        if let Some(dir) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            ictl_fs::ensure_private_dir(dir)?;
         }
         ictl_fs::write_atomic_path(&self.path, self.text.as_bytes(), 0o600)?;
         Ok(())
@@ -149,16 +146,55 @@ mod tests {
         assert_eq!(v, vec![("A".into(), "2".into()), ("B".into(), String::new()), ("C".into(), "3".into())]);
     }
 
-    /// The file holds secrets: a settings directory others can read is closed to them before it is written
+    /// The file holds secrets: a settings directory others can read or write is closed to them before it is written,
+    /// both when pre-existing and when newly created beneath a permissive parent.
     #[cfg(windows)]
     #[test]
     fn saving_closes_the_settings_directory_to_other_users() {
         let tmp = tempfile::tempdir().unwrap();
         // S-1-1-0: Everyone
-        let args = ["/grant", "*S-1-1-0:(OI)(CI)R"];
+        let args = ["/grant", "*S-1-1-0:(OI)(CI)M"];
         assert!(std::process::Command::new("icacls").arg(tmp.path()).args(args).output().unwrap().status.success());
+        let assert_private = |dir: &Path| {
+            let f = ictl_fs::unixfs::open_no_follow(
+                std::fs::OpenOptions::new().read(true),
+                ictl_fs::unixfs::O_DIRECTORY,
+                dir,
+            )
+            .unwrap();
+            assert!(ictl_fs::win_acl::only_mine_to_write(&f).unwrap(), "{}", dir.display());
+            drop(f);
+            assert!(!ictl_fs::win_acl::make_private(dir).unwrap(), "nothing left to change: {}", dir.display());
+        };
+        let nested = tmp.path().join("nested/iphone-control");
+        EnvFile { path: nested.join("env"), text: "BARK_KEY=x\n".into() }.save().unwrap();
+        assert_private(&nested);
         EnvFile { path: tmp.path().join("env"), text: "BARK_KEY=x\n".into() }.save().unwrap();
-        assert!(!ictl_fs::win_acl::make_private(tmp.path()).unwrap(), "nothing left to change");
+        assert_private(tmp.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn envfile_save_dir_is_private_and_refuses_symlinks() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg/iphone-control");
+        EnvFile { path: cfg.join("env"), text: "BARK_KEY=x\n".into() }.save().unwrap();
+        assert_eq!(std::fs::symlink_metadata(&cfg).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::symlink_metadata(cfg.join("env")).unwrap().mode() & 0o777, 0o600);
+
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o775)).unwrap();
+        EnvFile { path: cfg.join("env"), text: "BARK_KEY=y\n".into() }.save().unwrap();
+        assert_eq!(std::fs::symlink_metadata(&cfg).unwrap().mode() & 0o777, 0o700);
+
+        let target = tmp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let link = tmp.path().join("cfg-link");
+        symlink(&target, &link).unwrap();
+        assert!(EnvFile { path: link.join("env"), text: "BARK_KEY=z\n".into() }.save().is_err());
+        assert_eq!(std::fs::symlink_metadata(&target).unwrap().mode() & 0o777, 0o775);
     }
 
     #[test]

@@ -216,3 +216,33 @@ fn a_command_is_known_after_paths_with_spaces() {
     assert_eq!(words(r#""D:\My Apps\iphone-control.exe" --instance two service run daemon"#), ["service", "run"]);
     assert_eq!(words(r#"D:\iphone-control.exe task run "do service run x""#), ["task", "run"]);
 }
+
+/// Even under an install folder whose inherited ACL allows Everyone to read (`RX`), the updater state and staging
+/// directories are created with protected private DACLs; a pre-existing tampered writable state directory is refused.
+#[test]
+fn store_open_and_stage_close_permissive_parent_acl() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = crate::canonical(dir.path()).unwrap();
+    assert!(
+        Command::new("icacls").arg(&base).args(["/grant", "*S-1-1-0:(OI)(CI)RX"]).output().unwrap().status.success()
+    );
+    let bin = base.join(crate::PROGRAM);
+    fs::write(&bin, "").unwrap();
+    let assert_private = |p: &Path| {
+        let f = ictl_fs::unixfs::open_no_follow(fs::OpenOptions::new().read(true), ictl_fs::unixfs::O_DIRECTORY, p)
+            .unwrap();
+        assert!(ictl_fs::win_acl::only_mine_to_write(&f).unwrap(), "{}", p.display());
+        drop(f);
+        assert!(!ictl_fs::win_acl::make_private(p).unwrap(), "{}", p.display());
+    };
+
+    let store = Store::open(&bin, base.join("receipt.json")).unwrap();
+    let state = store.dir.clone();
+    let stage = store.stage().unwrap();
+    assert_private(&state);
+    assert_private(&stage);
+    drop(store);
+
+    assert!(Command::new("icacls").arg(&state).args(["/grant", "*S-1-1-0:M"]).output().unwrap().status.success());
+    assert!(Store::open(&bin, base.join("receipt.json")).is_err(), "tampered writable state dir must be refused");
+}

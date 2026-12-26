@@ -43,8 +43,10 @@ fn finish(result: anyhow::Result<()>) -> anyhow::Result<()> {
     }
 }
 
+const MARKER_FILE: &str = "setup-done";
+
 fn marker() -> PathBuf {
-    envfile::config_dir().join("setup-done")
+    envfile::config_dir().join(MARKER_FILE)
 }
 
 pub fn done() -> bool {
@@ -52,9 +54,16 @@ pub fn done() -> bool {
 }
 
 fn mark_done() -> anyhow::Result<()> {
-    std::fs::create_dir_all(envfile::config_dir())?;
+    mark_done_in(&envfile::config_dir())
+}
+
+fn mark_done_in(config_dir: &Path) -> anyhow::Result<()> {
+    ictl_fs::ensure_private_dir(config_dir)?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-    std::fs::write(marker(), format!("version={}\ncompleted_at={now}\n", env!("CARGO_PKG_VERSION")))?;
+    std::fs::write(
+        config_dir.join(MARKER_FILE),
+        format!("version={}\ncompleted_at={now}\n", env!("CARGO_PKG_VERSION")),
+    )?;
     Ok(())
 }
 
@@ -741,5 +750,53 @@ mod tests {
             "--local",
         ]);
         assert_eq!(cmd, "'/Users/My Name/bin/iphone-control' --socket '/tmp/a'\\''b/daemon.sock' mcp --local");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mark_done_dir_is_private_and_refuses_symlinks() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg/iphone-control");
+        mark_done_in(&cfg).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&cfg).unwrap().mode() & 0o777, 0o700);
+        assert!(cfg.join(MARKER_FILE).is_file());
+
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o775)).unwrap();
+        mark_done_in(&cfg).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&cfg).unwrap().mode() & 0o777, 0o700);
+
+        let target = tmp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let link = tmp.path().join("cfg-link");
+        symlink(&target, &link).unwrap();
+        assert!(mark_done_in(&link).is_err());
+        assert_eq!(std::fs::symlink_metadata(&target).unwrap().mode() & 0o777, 0o775);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mark_done_dir_closes_permissive_parent_acl() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("icacls")
+                .arg(tmp.path())
+                .args(["/grant", "*S-1-1-0:(OI)(CI)M"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let cfg = tmp.path().join("cfg/iphone-control");
+        mark_done_in(&cfg).unwrap();
+        assert!(cfg.join(MARKER_FILE).is_file());
+        let f =
+            ictl_fs::unixfs::open_no_follow(std::fs::OpenOptions::new().read(true), ictl_fs::unixfs::O_DIRECTORY, &cfg)
+                .unwrap();
+        assert!(ictl_fs::win_acl::only_mine_to_write(&f).unwrap());
+        drop(f);
+        assert!(!ictl_fs::win_acl::make_private(&cfg).unwrap());
     }
 }

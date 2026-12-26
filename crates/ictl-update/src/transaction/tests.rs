@@ -469,3 +469,38 @@ fn only_mcp_servers_idle_without_the_lease() {
         assert!(!idles_without_lease(args), "{args}");
     }
 }
+
+#[test]
+fn store_open_and_stage_create_private_dirs_and_refuse_tampered_or_symlink() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+    let bin = base.join("iphone-control");
+    binary(&bin, "0.2.0", "0.2.0");
+
+    let store = Store::open(&bin, base.join("receipt.json")).unwrap();
+    let state = state_dir(&bin).unwrap();
+    let stage = store.stage().unwrap();
+    assert_eq!(fs::symlink_metadata(&state).unwrap().mode() & 0o777, 0o700);
+    assert_eq!(fs::symlink_metadata(&stage).unwrap().mode() & 0o777, 0o700);
+    drop(store);
+
+    // Pre-existing permissive `.iphone-control-update` must be refused without silently tightening and trusting it.
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(Store::open(&bin, base.join("receipt.json")).is_err());
+    assert_eq!(fs::symlink_metadata(&state).unwrap().mode() & 0o777, 0o775);
+
+    // Pre-existing symlink at `.iphone-control-update` must be refused without altering its target.
+    fs::remove_dir_all(&state).unwrap();
+    let target = base.join("elsewhere");
+    fs::create_dir(&target).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o775)).unwrap();
+    symlink(&target, &state).unwrap();
+    assert!(Store::open(&bin, base.join("receipt.json")).is_err());
+    assert_eq!(fs::symlink_metadata(&target).unwrap().mode() & 0o777, 0o775);
+}

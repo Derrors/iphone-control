@@ -67,13 +67,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     cfg.check_still_registered()?;
     cfg.prepare_dirs()?;
     let socket = cfg.socket.clone();
-    if let Some(dir) = socket.parent()
-        && !dir.exists()
-    {
-        // made here: this user's alone (a directory that was there, such as /tmp, is left as it is)
-        use ictl_fs::unixfs::DirBuilderExt;
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    }
+    ensure_socket_parent(&socket)?;
     // one daemon per socket, for as long as it runs: two started at once both found no one answering and bound in
     // turn, the second taking the socket from the first
     let _instance = single_instance(&socket, INSTANCE_WAIT).await?;
@@ -135,6 +129,18 @@ async fn instance_lock(
     }
 }
 
+/// Ensures the socket's parent directory exists; creates it privately (`0700` on Unix, protected ACL on Windows)
+/// when missing, while leaving an already-existing shared directory such as `/tmp` untouched.
+fn ensure_socket_parent(socket: &std::path::Path) -> std::io::Result<()> {
+    if let Some(dir) = socket.parent()
+        && !dir.as_os_str().is_empty()
+        && !dir.exists()
+    {
+        ictl_fs::ensure_private_dir(dir)?;
+    }
+    Ok(())
+}
+
 /// The lock beside `socket` (`ctl.lock`) a daemon holds for as long as it runs, if none does now: whoever holds it
 /// knows no daemon serves that socket (`instance remove` deletes an instance only while holding it). Never waits
 pub fn try_lifecycle_lock(socket: &std::path::Path) -> std::io::Result<Option<ictl_fs::FileLock>> {
@@ -144,10 +150,7 @@ pub fn try_lifecycle_lock(socket: &std::path::Path) -> std::io::Result<Option<ic
         Ok(f) => f,
         // never started: nothing runs there; the lock made now keeps one from starting meanwhile
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            use ictl_fs::unixfs::DirBuilderExt;
-            if let Some(dir) = socket.parent() {
-                std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-            }
+            ensure_socket_parent(socket)?;
             ictl_fs::open_lock_file(&socket.with_extension("lock"), 0o600)?
         }
         Err(e) => return Err(e),
@@ -1629,5 +1632,74 @@ mod tests {
                 assert!(d.gate.check_open().is_ok());
             })
             .await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_parent_and_lifecycle_lock_dirs_are_private_and_refuse_dangling_symlinks() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let run_dir = tmp.path().join("nested/run");
+        ensure_socket_parent(&run_dir.join("ctl.sock")).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&run_dir).unwrap().mode() & 0o777, 0o700);
+
+        let life_dir = tmp.path().join("nested/life");
+        let _lock = try_lifecycle_lock(&life_dir.join("ctl.sock")).unwrap().expect("free lock");
+        assert_eq!(std::fs::symlink_metadata(&life_dir).unwrap().mode() & 0o777, 0o700);
+
+        // An already-existing directory (such as shared `/tmp`) is left untouched rather than chmodded or refused.
+        let shared = tmp.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_socket_parent(&shared.join("ctl.sock")).unwrap();
+        let _shared_lock = try_lifecycle_lock(&shared.join("ctl.sock")).unwrap().expect("free lock");
+        assert_eq!(std::fs::symlink_metadata(&shared).unwrap().mode() & 0o777, 0o755);
+
+        // A dangling symlink at the socket parent must be refused instead of creating or following through it.
+        let dangling = tmp.path().join("dangling-sock-dir");
+        symlink(tmp.path().join("does-not-exist"), &dangling).unwrap();
+        assert_eq!(
+            ensure_socket_parent(&dangling.join("ctl.sock")).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            try_lifecycle_lock(&dangling.join("ctl.sock")).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn socket_parent_and_lifecycle_lock_dirs_close_permissive_parent_acl() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("icacls")
+                .arg(tmp.path())
+                .args(["/grant", "*S-1-1-0:(OI)(CI)M"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let assert_private = |dir: &std::path::Path| {
+            let f = ictl_fs::unixfs::open_no_follow(
+                std::fs::OpenOptions::new().read(true),
+                ictl_fs::unixfs::O_DIRECTORY,
+                dir,
+            )
+            .unwrap();
+            assert!(ictl_fs::win_acl::only_mine_to_write(&f).unwrap(), "{}", dir.display());
+            drop(f);
+            assert!(!ictl_fs::win_acl::make_private(dir).unwrap(), "{}", dir.display());
+        };
+
+        let run_dir = tmp.path().join("nested/run");
+        ensure_socket_parent(&run_dir.join("ctl.sock")).unwrap();
+        assert_private(&run_dir);
+
+        let life_dir = tmp.path().join("nested/life");
+        let _lock = try_lifecycle_lock(&life_dir.join("ctl.sock")).unwrap().expect("free lock");
+        assert_private(&life_dir);
     }
 }

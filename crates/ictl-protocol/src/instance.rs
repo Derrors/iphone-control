@@ -78,8 +78,7 @@ pub fn write_anchor(a: &Anchor) -> io::Result<()> {
 /// `registry.lock` in the registry directory, waited for up to `wait` (an error of kind `WouldBlock` then). Taken by
 /// every command that changes the registry or the services, and by an update for its whole run; never by a daemon
 pub fn lock_registry(dir: &Path, wait: std::time::Duration) -> io::Result<ictl_fs::FileLock> {
-    use ictl_fs::unixfs::DirBuilderExt;
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    ictl_fs::ensure_private_dir(dir)?;
     let mut f = ictl_fs::open_lock_file(&dir.join("registry.lock"), 0o600)?;
     let deadline = std::time::Instant::now() + wait;
     loop {
@@ -104,13 +103,12 @@ pub fn lock_path(root: &Path, name: &str) -> PathBuf {
 /// The instance `name`'s lifecycle lock, if no one holds it: held by its daemon for as long as it runs, and by
 /// `instance remove` while it removes the instance. Never waits
 pub fn try_lock(root: &Path, name: &str) -> io::Result<Option<ictl_fs::FileLock>> {
-    use ictl_fs::unixfs::DirBuilderExt;
     if !valid_name(name) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("not an instance name: {name:?}")));
     }
     let p = lock_path(root, name);
     if let Some(dir) = p.parent() {
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        ictl_fs::ensure_private_dir(dir)?;
     }
     match ictl_fs::FileLock::try_lock_exclusive(&p) {
         Ok(lock) => Ok(Some(lock)),
@@ -792,5 +790,80 @@ mod tests {
             paths_for_in(&env(true, &[("XDG_RUNTIME_DIR", "/run/user/0")]), data_root, "ipad"),
             (PathBuf::from("/data/root/instances/ipad"), PathBuf::from("/run/iphone-control/instances/ipad/ctl.sock"))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn instance_lock_dirs_are_private_and_refuse_symlinks() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = tmp.path().join("cfg/instances");
+        let _reg_lock = lock_registry(&reg, std::time::Duration::ZERO).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&reg).unwrap().mode() & 0o777, 0o700);
+        drop(_reg_lock);
+        std::fs::set_permissions(&reg, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let _reg_lock = lock_registry(&reg, std::time::Duration::ZERO).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&reg).unwrap().mode() & 0o777, 0o700);
+
+        let target = tmp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let reg_link = tmp.path().join("reg-link");
+        symlink(&target, &reg_link).unwrap();
+        assert_eq!(
+            lock_registry(&reg_link, std::time::Duration::ZERO).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(std::fs::symlink_metadata(&target).unwrap().mode() & 0o777, 0o775);
+
+        let root = tmp.path().join("root");
+        let locks_dir = root.join("instance-locks");
+        let _inst_lock = try_lock(&root, "ipad").unwrap().expect("free lock");
+        assert_eq!(std::fs::symlink_metadata(&locks_dir).unwrap().mode() & 0o777, 0o700);
+        drop(_inst_lock);
+        std::fs::set_permissions(&locks_dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let _inst_lock = try_lock(&root, "ipad").unwrap().expect("free lock");
+        assert_eq!(std::fs::symlink_metadata(&locks_dir).unwrap().mode() & 0o777, 0o700);
+
+        let root2 = tmp.path().join("root2");
+        std::fs::create_dir(&root2).unwrap();
+        symlink(&target, root2.join("instance-locks")).unwrap();
+        assert_eq!(try_lock(&root2, "ipad").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::symlink_metadata(&target).unwrap().mode() & 0o777, 0o775);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn instance_lock_dirs_close_permissive_parent_acl() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("icacls")
+                .arg(tmp.path())
+                .args(["/grant", "*S-1-1-0:(OI)(CI)M"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let assert_private = |dir: &Path| {
+            let f = ictl_fs::unixfs::open_no_follow(
+                std::fs::OpenOptions::new().read(true),
+                ictl_fs::unixfs::O_DIRECTORY,
+                dir,
+            )
+            .unwrap();
+            assert!(ictl_fs::win_acl::only_mine_to_write(&f).unwrap(), "{}", dir.display());
+            drop(f);
+            assert!(!ictl_fs::win_acl::make_private(dir).unwrap(), "{}", dir.display());
+        };
+
+        let reg = tmp.path().join("cfg/instances");
+        let _reg_lock = lock_registry(&reg, std::time::Duration::ZERO).unwrap();
+        assert_private(&reg);
+
+        let root = tmp.path().join("root");
+        let _inst_lock = try_lock(&root, "ipad").unwrap().expect("free lock");
+        assert_private(&root.join("instance-locks"));
     }
 }

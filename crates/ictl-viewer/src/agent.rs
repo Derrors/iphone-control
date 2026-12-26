@@ -387,38 +387,44 @@ fn agent_command(backend: Backend, program: &Path) -> tokio::process::Command {
     cmd
 }
 
-/// The agent's working directory under `base`: this user's own (0700, not a link). The agent reads what is there
-/// (`CLAUDE.md`, `AGENTS.md`, `.claude/`), so in a shared directory such as `/tmp` a name made by someone else first
-/// isn't used: then one made just now, which nobody else can have
+/// The agent's working directory under `base`: this user's own (0700 / protected Windows ACL, not a link). The agent
+/// reads what is there (`CLAUDE.md`, `AGENTS.md`, `.claude/`), so in a shared directory such as `/tmp` a name made by
+/// someone else first isn't used: then one made just now, which nobody else can have
 fn private_dir(base: &Path) -> std::io::Result<PathBuf> {
-    use ictl_fs::unixfs::{DirBuilderExt, MetadataExt, PermissionsExt};
-    let uid = ictl_fs::unixfs::getuid();
-    let make = |dir: &Path| {
-        std::fs::DirBuilder::new().mode(0o700).create(dir)?;
-        // the mode alone isn't kept on Windows
-        if cfg!(windows) { ictl_fs::ensure_private_dir(dir) } else { Ok(()) }
-    };
+    private_dir_with(
+        base,
+        ictl_fs::ensure_private_dir,
+        |p| std::fs::symlink_metadata(p).map(drop),
+        ictl_fs::create_new_private_dir,
+    )
+}
+
+fn private_dir_with(
+    base: &Path,
+    ensure: impl FnOnce(&Path) -> std::io::Result<()>,
+    probe: impl FnOnce(&Path) -> std::io::Result<()>,
+    mut create_new: impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
+    let uid = ictl_fs::unixfs::geteuid();
     let dir = base.join(format!("iphone-control-agent-{uid}"));
-    match make(&dir) {
+    match ensure(&dir) {
         Ok(()) => return Ok(dir),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        // The deterministic name was already taken by a symlink, non-directory, or another user's directory
+        // (on Windows, another user's private DACL can also deny `symlink_metadata`, so treat any non-`NotFound`
+        // probe as a candidate collision and let `create_new_private_dir` decide whether `base` is usable).
+        Err(e)
+            if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists)
+                && !probe(&dir).is_err_and(|m| m.kind() == std::io::ErrorKind::NotFound) => {}
         Err(e) => return Err(e),
     }
-    let m = std::fs::symlink_metadata(&dir)?;
-    // on Windows `ensure_private_dir` is what refuses another user's, or a link put there since
-    if m.file_type().is_dir() && m.uid() == uid && (cfg!(unix) || ictl_fs::ensure_private_dir(&dir).is_ok()) {
-        // made by an earlier version, with the default permissions
-        if m.mode() & 0o077 != 0 {
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        }
-        return Ok(dir);
-    }
-    tracing::warn!("{} isn't this user's own directory: the agent works in a new one", dir.display());
     for i in 0.. {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
         let fresh = base.join(format!("iphone-control-agent-{uid}-{}-{nanos}-{i}", std::process::id()));
-        match make(&fresh) {
-            Ok(()) => return Ok(fresh),
+        match create_new(&fresh) {
+            Ok(()) => {
+                tracing::warn!("{} isn't this user's own directory: the agent works in a new one", dir.display());
+                return Ok(fresh);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && i < 100 => {}
             Err(e) => return Err(e),
         }
@@ -426,17 +432,10 @@ fn private_dir(base: &Path) -> std::io::Result<PathBuf> {
     unreachable!("returns from the loop")
 }
 
-/// A directory of our own inside the private one (which nobody else can write to): made 0700 if it isn't there
+/// A directory of our own inside the private one (which nobody else can write to): made private if it isn't there
 fn sub_dir(private: &Path, name: &str) -> std::io::Result<PathBuf> {
-    use ictl_fs::unixfs::{DirBuilderExt, PermissionsExt};
     let dir = private.join(name);
-    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && std::fs::symlink_metadata(&dir)?.is_dir() => {
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        }
-        Err(e) => return Err(e),
-    }
+    ictl_fs::ensure_private_dir(&dir)?;
     Ok(dir)
 }
 
@@ -1123,10 +1122,106 @@ mod tests {
         assert_eq!(left, [false, false, true, true, true], "this process's and a gone one's go; a live one's stays");
     }
 
+    /// Lightweight `tracing::Subscriber` counting `WARN`-level events for `private_dir` fallback assertions.
+    struct CountWarn(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl tracing::Subscriber for CountWarn {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::WARN
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn private_dir_falls_back_on_denied_probe_and_avoids_spurious_warn_on_unwritable_base() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let uid = ictl_fs::unixfs::geteuid();
+        let deterministic = base.join(format!("iphone-control-agent-{uid}"));
+
+        // 1. Windows multi-user shared base: another user's `PrivateDescriptor` denies both `ensure_private_dir` AND
+        //    `symlink_metadata` (`PermissionDenied`, not `NotFound`). Must fall back to a fresh private dir and warn.
+        let warns = Arc::new(AtomicUsize::new(0));
+        let mut create_calls = 0usize;
+        let fresh = tracing::subscriber::with_default(CountWarn(warns.clone()), || {
+            private_dir_with(
+                base,
+                |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                |p| {
+                    create_calls += 1;
+                    assert_ne!(p, deterministic);
+                    assert!(p.starts_with(base));
+                    Ok(())
+                },
+            )
+            .unwrap()
+        });
+        assert!(fresh != deterministic && fresh.starts_with(base));
+        assert_eq!(create_calls, 1);
+        assert_eq!(warns.load(Ordering::SeqCst), 1);
+
+        // 2. Read-only base where `dir` does not exist (`probe` -> `NotFound`): fail directly without creating or warning.
+        warns.store(0, Ordering::SeqCst);
+        let mut create_calls = 0usize;
+        let err = tracing::subscriber::with_default(CountWarn(warns.clone()), || {
+            private_dir_with(
+                base,
+                |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                |_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                |_| {
+                    create_calls += 1;
+                    Ok(())
+                },
+            )
+            .unwrap_err()
+        });
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(create_calls, 0);
+        assert_eq!(warns.load(Ordering::SeqCst), 0);
+
+        // 3. Inaccessible base (`0o000`, so `probe` -> `PermissionDenied` and `create_new` -> `PermissionDenied`):
+        //    return `PermissionDenied` without emitting a misleading collision warning.
+        warns.store(0, Ordering::SeqCst);
+        let mut create_calls = 0usize;
+        let err = tracing::subscriber::with_default(CountWarn(warns.clone()), || {
+            private_dir_with(
+                base,
+                |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                |_| {
+                    create_calls += 1;
+                    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                },
+            )
+            .unwrap_err()
+        });
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(create_calls, 1);
+        assert_eq!(warns.load(Ordering::SeqCst), 0);
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_agent_works_in_a_directory_of_its_own() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path();
         let mine = private_dir(base).unwrap();
@@ -1143,6 +1238,113 @@ mod tests {
         let fresh = private_dir(base).unwrap();
         assert!(fresh != mine && fresh.starts_with(base) && !fresh.starts_with(&elsewhere));
         assert!(std::fs::symlink_metadata(&fresh).unwrap().is_dir());
+        assert_eq!(std::fs::symlink_metadata(&fresh).unwrap().mode() & 0o777, 0o700);
+        // `sub_dir` creates 0700, tightens permissive existing dirs, and refuses symlinks without altering target.
+        let sub = sub_dir(&fresh, "tokens").unwrap();
+        assert_eq!(std::fs::symlink_metadata(&sub).unwrap().mode() & 0o777, 0o700);
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(sub_dir(&fresh, "tokens").unwrap(), sub);
+        assert_eq!(std::fs::symlink_metadata(&sub).unwrap().mode() & 0o777, 0o700);
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o775)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, fresh.join("link-sub")).unwrap();
+        assert_eq!(sub_dir(&fresh, "link-sub").unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::symlink_metadata(&elsewhere).unwrap().mode() & 0o777, 0o775);
+
+        // Unwritable / untraversable base directories fail with PermissionDenied and emit no collision warning.
+        if ictl_fs::unixfs::geteuid() != 0 {
+            struct RestoreMode<'a>(&'a Path);
+            impl Drop for RestoreMode<'_> {
+                fn drop(&mut self) {
+                    let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+            for (name, mode) in [("ro-base", 0o555), ("no-access-base", 0o000)] {
+                let restricted = base.join(name);
+                std::fs::create_dir(&restricted).unwrap();
+                let _restore = RestoreMode(&restricted);
+                std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(mode)).unwrap();
+                let warns = Arc::new(AtomicUsize::new(0));
+                let err = tracing::subscriber::with_default(CountWarn(warns.clone()), || {
+                    private_dir(&restricted).unwrap_err()
+                });
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{name} ({mode:04o})");
+                assert_eq!(warns.load(Ordering::SeqCst), 0, "{name} ({mode:04o}) must not warn");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn agent_private_and_sub_dirs_close_permissive_parent_acl() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        assert!(
+            std::process::Command::new("icacls")
+                .arg(base)
+                .args(["/grant", "*S-1-1-0:(OI)(CI)M"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let assert_private = |dir: &Path| {
+            let f = ictl_fs::unixfs::open_no_follow(
+                std::fs::OpenOptions::new().read(true),
+                ictl_fs::unixfs::O_DIRECTORY,
+                dir,
+            )
+            .unwrap();
+            assert!(ictl_fs::win_acl::only_mine_to_write(&f).unwrap(), "{}", dir.display());
+            drop(f);
+            assert!(!ictl_fs::win_acl::make_private(dir).unwrap(), "{}", dir.display());
+        };
+
+        let mine = private_dir(base).unwrap();
+        assert_private(&mine);
+        let tokens = sub_dir(&mine, "tokens").unwrap();
+        let work = sub_dir(&mine, "work").unwrap();
+        assert_private(&tokens);
+        assert_private(&work);
+
+        // Simulate another user's private ACL on the deterministic directory (denying attribute/read/write access to
+        // Everyone): `ensure_private_dir` fails with PermissionDenied and `private_dir(base)` must fall back to a
+        // brand-new private directory rather than failing startup.
+        struct ResetAcl<'a>(&'a Path);
+        impl Drop for ResetAcl<'_> {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("icacls").arg(self.0).args(["/reset"]).output();
+            }
+        }
+        let reset_mine = ResetAcl(&mine);
+        assert!(
+            std::process::Command::new("icacls")
+                .arg(&mine)
+                .args(["/deny", "*S-1-1-0:(RA,RD,WD,AD,WA)"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(
+            ictl_fs::ensure_private_dir(&mine).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "denied ACL on existing deterministic dir must be refused"
+        );
+        let denied_fresh = private_dir(base).unwrap();
+        assert!(denied_fresh != mine && denied_fresh.starts_with(base));
+        assert_private(&denied_fresh);
+        drop(reset_mine);
+
+        // A junction taking the deterministic name triggers fallback to a brand-new private directory.
+        std::fs::remove_dir_all(&mine).unwrap();
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let made =
+            std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).args([&mine, &elsewhere]).output().unwrap();
+        assert!(made.status.success());
+        let fresh = private_dir(base).unwrap();
+        assert!(fresh != mine && fresh.starts_with(base));
+        assert_private(&fresh);
     }
 
     #[test]

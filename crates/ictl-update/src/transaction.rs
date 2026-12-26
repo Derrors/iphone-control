@@ -1,7 +1,7 @@
 //! A replacement is recoverable using only the journal, the installed file and the pre-swap
 //! executable. Commit metadata after two healthy snapshots; an unconfirmed swap restores the
 //! original file. Each rename is synced before the next step.
-use ictl_fs::unixfs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use ictl_fs::unixfs::{MetadataExt, OpenOptionsExt};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -106,8 +106,8 @@ impl Store {
             .map_err(|(_, e)| e)
             .context(ictl_l10n::tr!("另一个安装正在进行", "another installation transaction is running"))?;
         let dir = state_dir(binary)?;
-        match fs::DirBuilder::new().mode(0o700).create(&dir) {
-            Ok(()) => ictl_fs::sync_dir(parent)?,
+        match ictl_fs::create_new_private_dir(&dir) {
+            Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
         }
@@ -117,6 +117,8 @@ impl Store {
             "{}",
             ictl_l10n::tr!("更新器的目录不安全", "unsafe updater directory")
         );
+        // Verified untampered (nobody else could write to it); tighten any legacy read ACL on Windows.
+        ictl_fs::ensure_private_dir(&dir)?;
         let store = Self { binary: binary.into(), receipt, dir, _lock: lock };
         #[cfg(windows)]
         {
@@ -170,7 +172,7 @@ impl Store {
         if stage.exists() {
             fs::remove_dir_all(&stage)?;
         }
-        fs::DirBuilder::new().mode(0o700).create(&stage)?;
+        ictl_fs::create_new_private_dir(&stage)?;
         Ok(stage)
     }
 

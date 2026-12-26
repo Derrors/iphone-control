@@ -135,7 +135,10 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
-      - run: node tests/viewer/smoke.mjs --binary target/debug/iphone-control.exe
+      - name: Viewer interaction tests
+        run: node --test tests/viewer/*.test.mjs
+      - name: Viewer headless Chrome smoke test
+        run: node tests/viewer/smoke.mjs --binary target/debug/iphone-control.exe
         timeout-minutes: 10
 
   # 安装方式能用：deb 打得出、装得上；用临时签名发行包校验 install.sh；Homebrew formula 能生成

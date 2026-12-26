@@ -14,12 +14,12 @@
 
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { listenPath } from './page.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const IS_CI = process.env.CI === 'true' || process.env.CI === '1' || process.env.GITHUB_ACTIONS === 'true';
@@ -276,20 +276,10 @@ function removeTempDir(dir) {
   }
 }
 
-/** Where a daemon with this socket path listens: on Windows a pipe named after it (`ictl_protocol::ipc::pipe_name`) */
-function listenPath(socketPath) {
-  if (process.platform !== 'win32') return socketPath;
-  fs.writeFileSync(socketPath, '');
-  const real = fs
-    .realpathSync.native(socketPath)
-    .replace(/^\\\\\?\\UNC\\/i, '\\\\')
-    .replace(/^\\\\\?\\(?=[A-Za-z]:[\\/])/, '');
-  return `\\\\.\\pipe\\ictl-${createHash('sha256').update(real.toLowerCase()).digest('hex')}`;
-}
-
 /**
- * Minimal Unix-socket mock daemon speaking the JSON-lines protocol in `crates/ictl-protocol`.
- * Lets the viewer serve real 200 responses for `/api/*` and `/stream` without touching usbmuxd or devices.
+ * Minimal control-socket (Unix socket / Windows named pipe) mock daemon speaking the JSON-lines protocol in
+ * `crates/ictl-protocol`. Lets the viewer serve real 200 responses for `/api/*` and `/stream` without touching
+ * usbmuxd or devices.
  */
 function startMockDaemon(socketPath) {
   const sockets = new Set();

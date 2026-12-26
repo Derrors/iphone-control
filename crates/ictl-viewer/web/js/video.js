@@ -1,6 +1,34 @@
 let firstFrameTimer = 0;
+/* 标签页切到后台超过宽限期后主动断开画面流并停发 ack（节省手机编码与宿主机转码）；短暂切窗口看一眼不断流 */
+const VIDEO_HIDDEN_GRACE_MS = 12000;
+let hiddenTimer = 0;
+let hiddenPaused = false;
+function suspendHiddenVideo() {
+  hiddenTimer = 0;
+  if (S.mode !== 'live' || !document.hidden || hiddenPaused) return;
+  hiddenPaused = true;
+  cancelGestures(); ++feedEpoch;
+  clearTimeout(firstFrameTimer); firstFrameTimer = 0; clearTimeout(retryTimer); retryTimer = 0;
+  stopMjpegTurn(); stopVideo(); cv.hidden = true; live.style.visibility = 'hidden'; live.removeAttribute('src');
+  stageMsg.textContent = tr('标签页在后台 · 画面已暂停'); delete stageMsg.dataset.note; stageMsg.hidden = false;
+  S.stream = 'paused'; S.rtt = null;
+  renderFeed(); renderChips();
+}
+function handleVideoVisibility() {
+  if (document.hidden) {
+    if (S.mode !== 'live' || hiddenPaused || hiddenTimer) return;
+    hiddenTimer = setTimeout(suspendHiddenVideo, VIDEO_HIDDEN_GRACE_MS);
+  } else {
+    clearTimeout(hiddenTimer); hiddenTimer = 0;
+    if (hiddenPaused) {
+      hiddenPaused = false;
+      if (S.mode === 'live') connect();
+    }
+  }
+}
+document.addEventListener('visibilitychange', handleVideoVisibility);
 function feedError() {
-  if (S.stream === 'error') return;
+  if (S.stream === 'error' || hiddenPaused) return;
   if (V.noDevice && V.devRetries > 0 && !V.devTimer) V.noDevice = false;
   cancelGestures(); ++feedEpoch;
   clearTimeout(firstFrameTimer); S.stream = 'error'; S.rtt = null;
@@ -14,7 +42,7 @@ function feedError() {
   }, 3000);
 }
 function refreshFrame(reoriented = false) {
-  if (S.mode !== 'live' || S.stream === 'error' || (V.on && !V.got) || !picW() || !picH()) return;
+  if (S.mode !== 'live' || S.stream === 'error' || hiddenPaused || (V.on && !V.got) || !picW() || !picH()) return;
   if (S.stream === 'ok' && !reoriented && picW() === frameWidth && picH() === frameHeight) return;
   if (S.stream === 'ok') {
     cancelGestures(); marks.replaceChildren(); hoverDot = null; S.elements = []; S.elState = 'idle';
@@ -50,6 +78,7 @@ function newFeedId() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2, '0')).join('');
 }
 function connect() {
+  if (hiddenPaused) return;
   stopMjpegTurn();
   cancelGestures(); const epoch = ++feedEpoch;
   clearTimeout(firstFrameTimer); clearTimeout(retryTimer);
@@ -200,7 +229,7 @@ setInterval(() => { if (V.on) { V.rate = V.bytes; V.bytes = 0; renderFeed(); } }
  * 服务端收到才算报过，丢了的下一轮再报（不然它会一直等这次回报）。最多两个回报同时在路上：
  * Wi-Fi 上一次回报偶尔要几百毫秒，下一个不必等它，先到的就先算 */
 setInterval(() => {
-  if (!V.on || !V.stream || V.recv === V.acked || V.acking >= 2 || V.recv === V.reported) return;
+  if (hiddenPaused || !V.on || !V.stream || V.recv === V.acked || V.acking >= 2 || V.recv === V.reported) return;
   const stream = V.stream, bytes = V.recv;
   V.acking = (V.acking || 0) + 1; V.reported = bytes;
   fetch('/api/video/ack', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ stream, bytes }) })
@@ -213,6 +242,7 @@ function renderFeed() {
   dot.className = 'feed-dot';
   if (S.mode === 'demo') { txt.textContent = tr('演示画面 · 本地模拟'); return; }
   if (S.handoff) { dot.classList.add('wait'); txt.textContent = handoffLabel(S.handoff); return; }
+  if (hiddenPaused) { dot.classList.add('wait'); txt.textContent = tr('标签页在后台 · 画面已暂停'); return; }
   if (S.mode === 'detecting' || S.stream === 'connecting') { dot.classList.add('wait'); txt.textContent = tr('正在连接画面…'); return; }
   if (frame.hasAttribute('data-absent')) { dot.classList.add('wait'); txt.textContent = tr('等待设备连接'); return; }
   if (S.stream === 'error') { dot.classList.add('off'); txt.textContent = tr('画面断开 · 自动重试中'); return; }

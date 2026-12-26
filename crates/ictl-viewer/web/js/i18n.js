@@ -43,7 +43,8 @@ Object.assign(EN, {
   '守护进程未响应': 'Daemon not responding',
   '服务断开': 'Daemon offline',
   '守护进程连接已断开': 'Disconnected from daemon',
-  '最后成功采样': 'Last successful sample'
+  '最后成功采样': 'Last successful sample',
+  '标签页在后台 · 画面已暂停': 'Tab in background · picture paused'
 });
 function tr(zh) { return LANG === 'en' ? (EN[zh] ?? zh) : zh; }
 /* 静态标记里的文字和提示（aria-label、title、placeholder、alt）开始时译一次 */

@@ -153,6 +153,7 @@ async function detect() {
   }
   if (S.mode === 'live') {
     connect(); loadAgents();
+    if (document.hidden) handleVideoVisibility();
     setInterval(refreshFrame, 250);
     startStateEvents();
     setTimeout(pollInfo, 2000);

@@ -246,3 +246,33 @@ fn store_open_and_stage_close_permissive_parent_acl() {
     assert!(Command::new("icacls").arg(&state).args(["/grant", "*S-1-1-0:M"]).output().unwrap().status.success());
     assert!(Store::open(&bin, base.join("receipt.json")).is_err(), "tampered writable state dir must be refused");
 }
+
+/// On Windows, `check_windows_clients` verifies both the participating supervisor PID record and `same_file` via
+/// `process_path(pid)`, refusing unrecorded `service run` processes and supervisors running another installation.
+#[test]
+fn windows_check_clients_verifies_same_file_and_supervisor_pid() {
+    let dir = tempfile::tempdir().unwrap();
+    let my_pid = std::process::id();
+    let my_exe = std::env::current_exe().unwrap();
+    let other_exe = dir.path().join("other-install.exe");
+    fs::write(&other_exe, b"other").unwrap();
+
+    let svc_clients = vec![(my_pid, format!("\"{}\" service run daemon", my_exe.display()))];
+    let owns = |binary: &Path| move |pid: u32| process_path(pid).is_ok_and(|p| same_file(&p, binary));
+
+    // Participating supervisor running the target binary: allowed.
+    assert!(check_windows_clients(&svc_clients, 0, None, &[], &[my_pid], owns(&my_exe)).is_ok());
+
+    // Unrecorded `service run` (even from the exact same binary): refused.
+    let err = check_windows_clients(&svc_clients, 0, None, &[], &[], owns(&my_exe)).unwrap_err();
+    assert!(err.to_string().contains(&my_pid.to_string()), "{err}");
+
+    // Supervisor running a different executable (`same_file` false): refused.
+    let err = check_windows_clients(&svc_clients, 0, None, &[], &[my_pid], owns(&other_exe)).unwrap_err();
+    assert!(err.to_string().contains(&my_pid.to_string()), "{err}");
+
+    // Non-`service run` command on the same binary and PID: refused.
+    let viewer_clients = vec![(my_pid, format!("\"{}\" viewer", my_exe.display()))];
+    let err = check_windows_clients(&viewer_clients, 0, None, &[], &[my_pid], owns(&my_exe)).unwrap_err();
+    assert!(err.to_string().contains(&my_pid.to_string()), "{err}");
+}

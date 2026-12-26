@@ -86,7 +86,12 @@ async def connect() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     if not WINDOWS:
         return await asyncio.open_unix_connection(SOCKET)
     # a pipe named after the socket's path (`ictl_protocol::ipc::pipe_name`)
-    pipe = r"\\.\pipe\ictl-" + hashlib.sha256(os.path.abspath(SOCKET).lower().encode()).hexdigest()
+    real = os.path.realpath(SOCKET)
+    if real[:8].lower() == "\\\\?\\unc\\":
+        real = "\\\\" + real[8:]
+    elif real.startswith("\\\\?\\") and len(real) >= 7 and real[4].isalpha() and real[5] == ":" and real[6] in ("\\", "/"):
+        real = real[4:]
+    pipe = r"\\.\pipe\ictl-" + hashlib.sha256(real.lower().encode()).hexdigest()
     loop = asyncio.get_running_loop()
     r = asyncio.StreamReader(loop=loop)
     t, p = await loop.create_pipe_connection(lambda: asyncio.StreamReaderProtocol(r, loop=loop), pipe)

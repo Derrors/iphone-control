@@ -158,8 +158,7 @@ async fn default_state(socket: &Path) -> anyhow::Result<DefaultState> {
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    canon(a) == canon(b)
+    ictl_fs::same_path(a, b)
 }
 
 /// With named instances every process must find the same registry and data root (docs/dev/multi-instance-plan.md

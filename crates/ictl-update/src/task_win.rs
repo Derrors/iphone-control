@@ -10,7 +10,7 @@
 
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -46,9 +46,11 @@ pub fn log_file(name: &str) -> PathBuf {
     file(name, "log")
 }
 
-/// Task names are the machine's: each user's has the user in it
+/// Task names are the machine's: each user's has the user in it (keeping existing non-empty `USERNAME` names
+/// unchanged; falling back to the user SID only when `USERNAME` is unset or empty).
 fn task_name(name: &str) -> String {
-    format!("{name} ({})", std::env::var("USERNAME").unwrap_or_default())
+    let username = std::env::var("USERNAME").ok();
+    crate::service::format_task_name(name, username.as_deref(), ictl_fs::win_acl::user_sid)
 }
 
 fn schtasks(args: &[&str]) -> bool {
@@ -221,6 +223,11 @@ pub fn main_pid(name: &str) -> Option<u32> {
     pids(name).map(|(_, program)| program).filter(|&p| ictl_fs::procgroup::any_left(p))
 }
 
+/// The supervisor's PID from `<name>.pid` while `<name>.lock` is held and the supervisor is still alive
+pub fn supervisor_pid(name: &str) -> Option<u32> {
+    pids(name).map(|(supervisor, _)| supervisor).filter(|&p| ictl_fs::procgroup::any_left(p))
+}
+
 /// Turns on a task that was turned off in Task Scheduler, which doesn't run it then
 pub fn enable(name: &str) -> bool {
     schtasks(&["/Change", "/TN", &task_name(name), "/ENABLE"])
@@ -357,22 +364,36 @@ fn end_what_i_start_with_me() -> io::Result<()> {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    // SAFETY: `limits` is plain data of the size given; the job's handle stays open until this process ends, which is
-    // what ends the others
-    let ok = unsafe {
+    // SAFETY: `job` is wrapped in `OwnedHandle` so any early error closes it; `limits` is plain data of the given
+    // size. Once assigned to this process, the handle is deliberately kept open via `into_raw_handle` so the OS closes
+    // it only when this process exits (closing it earlier would trigger `KILL_ON_JOB_CLOSE`).
+    unsafe {
+        let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = OwnedHandle::from_raw_handle(raw);
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        !job.is_null()
-            && SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                size_of_val(&limits) as u32,
-            ) != 0
-            && AssignProcessToJobObject(job, GetCurrentProcess()) != 0
-    };
-    if ok { Ok(()) } else { Err(io::Error::last_os_error()) }
+        if SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of_val(&limits) as u32,
+        ) == 0
+        {
+            let err = io::Error::last_os_error();
+            drop(job);
+            return Err(err);
+        }
+        if AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) == 0 {
+            let err = io::Error::last_os_error();
+            drop(job);
+            return Err(err);
+        }
+        let _ = job.into_raw_handle();
+        Ok(())
+    }
 }
 
 /// Ctrl-C reaches every process of the console, the supervisor too. A handler rather than the "ignore" setting, which
@@ -511,5 +532,23 @@ mod tests {
         let mine = process_path(std::process::id()).unwrap();
         assert_eq!(id(&mine), id(&std::env::current_exe().unwrap()));
         assert!(process_path(0).is_err());
+    }
+
+    #[test]
+    fn task_name_falls_back_to_real_user_sid_when_username_missing() {
+        let sid = ictl_fs::win_acl::user_sid().unwrap();
+        assert!(sid.starts_with("S-1-"), "unexpected SID: {sid}");
+        assert_eq!(
+            crate::service::format_task_name("iphone-control", Some("alice"), ictl_fs::win_acl::user_sid),
+            "iphone-control (alice)"
+        );
+        assert_eq!(
+            crate::service::format_task_name("iphone-control", Some(""), ictl_fs::win_acl::user_sid),
+            format!("iphone-control ({sid})")
+        );
+        assert_eq!(
+            crate::service::format_task_name("iphone-control", None, ictl_fs::win_acl::user_sid),
+            format!("iphone-control ({sid})")
+        );
     }
 }

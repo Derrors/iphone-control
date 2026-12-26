@@ -288,16 +288,54 @@ pub(super) fn process_path(pid: u32) -> Result<PathBuf> {
     Ok(fs::read_link(format!("/proc/{pid}/exe"))?)
 }
 
-/// As below; a service's supervisor (`task_win`) is let past too: it ends with its program
-#[cfg(windows)]
-fn check_clients(daemon: Option<u32>, allowed: &[u32]) -> Result<()> {
-    for (pid, args) in crate::task_win::clients()? {
-        let known = daemon == Some(pid) || pid == std::process::id() || allowed.contains(&pid);
-        if !known && !idles_without_lease(&args) && !command_words(&args).take(2).eq(["service", "run"]) {
-            return Err(busy(pid));
+/// Windows client check: exempts the default daemon, this updater, participating named-instance daemons, idle MCP
+/// servers, and ONLY `service run` supervisors whose PID matches a participating managed service's `<name>.pid`
+/// supervisor record AND whose executable is the same file as the target installation binary.
+#[cfg(any(windows, test))]
+fn check_windows_clients(
+    clients: &[(u32, String)],
+    self_pid: u32,
+    daemon: Option<u32>,
+    allowed: &[u32],
+    supervisors: &[u32],
+    owns_pid: impl Fn(u32) -> bool,
+) -> Result<()> {
+    for (pid, args) in clients {
+        let known = daemon == Some(*pid) || *pid == self_pid || allowed.contains(pid);
+        let managed_supervisor =
+            supervisors.contains(pid) && command_words(args).take(2).eq(["service", "run"]) && owns_pid(*pid);
+        if !known && !idles_without_lease(args) && !managed_supervisor {
+            return Err(busy(*pid));
         }
     }
     Ok(())
+}
+
+/// The supervisor PIDs (`<name>.pid`) of the default daemon and the named instances' daemons participating in this
+/// update.
+#[cfg(windows)]
+fn managed_supervisors(service: &Service, members: &[super::fleet::Member]) -> Vec<u32> {
+    std::iter::once(service::supervisor_pid(service))
+        .chain(members.iter().map(|m| service::supervisor_pid(&service::instance_services(&m.name).0)))
+        .flatten()
+        .collect()
+}
+
+/// As below; a participating service's supervisor (`task_win`) is let past too only when its PID matches the service's
+/// recorded supervisor PID and its executable is the same file as `binary`.
+#[cfg(windows)]
+fn check_clients(
+    binary: &Path,
+    service: &Service,
+    daemon: Option<u32>,
+    members: &[super::fleet::Member],
+) -> Result<()> {
+    let clients = crate::task_win::clients()?;
+    let allowed = member_pids(members);
+    let supervisors = managed_supervisors(service, members);
+    check_windows_clients(&clients, std::process::id(), daemon, &allowed, &supervisors, |pid| {
+        process_path(pid).is_ok_and(|path| same_file(&path, binary))
+    })
 }
 
 fn busy(pid: u32) -> anyhow::Error {
@@ -310,19 +348,25 @@ fn busy(pid: u32) -> anyhow::Error {
     )
 }
 
-/// `allowed`: the named instances' daemons going through the update (`fleet`), by the PIDs their service manager
+/// `members`: the named instances' daemons going through the update (`fleet`), by the PIDs their service manager
 /// reports; any other iphone-control process is still refused
 #[cfg(unix)]
-fn check_clients(daemon: Option<u32>, allowed: &[u32]) -> Result<()> {
+fn check_clients(
+    _binary: &Path,
+    _service: &Service,
+    daemon: Option<u32>,
+    members: &[super::fleet::Member],
+) -> Result<()> {
     // Older binaries don't take a shared lease. Refuse an existing client (also an installation
     // using a different socket) before restarting the service.
+    let allowed = member_pids(members);
     let output = std::process::Command::new("ps").args(["-A", "-o", "uid=,pid=,comm="]).env("LC_ALL", "C").output()?;
     ensure!(
         output.status.success(),
         "{}",
         ictl_l10n::tr!("列不出正在运行的客户端", "cannot enumerate running clients")
     );
-    busy_client(std::str::from_utf8(&output.stdout)?, ictl_fs::unixfs::geteuid(), daemon, allowed, process_args)
+    busy_client(std::str::from_utf8(&output.stdout)?, ictl_fs::unixfs::geteuid(), daemon, &allowed, process_args)
 }
 
 /// The `ps -A -o uid=,pid=,comm=` lines of `uid` that are an iphone-control process this update can't go past
@@ -451,7 +495,7 @@ impl Services for Host<'_> {
     async fn idle(&self, current: &Receipt) -> Result<bool> {
         service::managed(self.binary, &current.service)?;
         let pid = service::managed_pid(&self.service, false)?;
-        check_clients(pid, &member_pids(&self.members))?;
+        check_clients(self.binary, &self.service, pid, &self.members)?;
         if let Some(pid) = pid {
             ensure!(
                 self.socket_owner().await? == Some(pid) && self.healthy(pid, &current.version).await,
@@ -931,7 +975,7 @@ pub async fn recover(socket: &Path, scheduled: bool) -> Result<()> {
         super::fleet::stop_viewers_for(&members).await?;
         // the named daemons the update recorded may run (some started on the new program before it was killed):
         // they are let past, and stopped by the recovery with the program
-        check_clients(service::managed_pid(&service, true)?, &member_pids(&members))?;
+        check_clients(&store.binary, &service, service::managed_pid(&service, true)?, &members)?;
         let host = Host { service, socket, binary: &store.binary, members };
         resume(&store, &host, &tx).await
     }

@@ -753,6 +753,32 @@ pub fn main_pid(s: &Service) -> Option<u32> {
     pid.filter(|p| *p > 0)
 }
 
+/// Formats a Windows Task Scheduler task name (`"<name> (<user>)"`), preserving existing non-empty `USERNAME` values
+/// verbatim for upgrade compatibility and falling back to `user_sid()` only when `USERNAME` is unset or empty.
+#[cfg(any(windows, test))]
+pub(crate) fn format_task_name(
+    name: &str,
+    username: Option<&str>,
+    fallback_sid: impl FnOnce() -> std::io::Result<String>,
+) -> String {
+    match username.filter(|u| !u.trim().is_empty()) {
+        Some(user) => format!("{name} ({user})"),
+        None => match fallback_sid() {
+            Ok(sid) if !sid.trim().is_empty() => format!("{name} ({sid})"),
+            _ => format!("{name} ()"),
+        },
+    }
+}
+
+/// The Windows Task Scheduler supervisor's PID (`<name>.pid`) when `s` is running.
+#[cfg(windows)]
+pub fn supervisor_pid(s: &Service) -> Option<u32> {
+    match s {
+        Service::Task { name } => task_win::supervisor_pid(name).filter(|&p| p > 0),
+        _ => None,
+    }
+}
+
 /// Whether the service runs now, as its manager says: `None` when that isn't known (the manager can't be asked, or
 /// answers with something else than running or stopped). For what must not take "can't tell" for "stopped"
 pub fn state(s: &Service) -> Option<bool> {
@@ -1458,5 +1484,35 @@ mod tests {
         assert!(write_service_file_if_changed(&path, "[Unit]\nDescription=v2\n").unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[Unit]\nDescription=v2\n");
         assert_eq!(path.symlink_metadata().unwrap().mode() & 0o777, 0o644);
+    }
+
+    #[test]
+    fn windows_task_name_preserves_username_and_falls_back_to_sid_when_empty() {
+        // Non-empty USERNAME keeps the exact historical format and never invokes the SID fallback.
+        assert_eq!(
+            format_task_name("iphone-control", Some("alice"), || -> std::io::Result<String> {
+                panic!("SID fallback must not run when USERNAME is set")
+            }),
+            "iphone-control (alice)"
+        );
+        assert_eq!(
+            format_task_name("iphone-control@ipad", Some("Alice Smith"), || Ok("S-1-5-21-999".into())),
+            "iphone-control@ipad (Alice Smith)"
+        );
+
+        // Missing, empty, or whitespace-only USERNAME falls back to user_sid().
+        for missing in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                format_task_name("iphone-control", missing, || Ok("S-1-5-21-1001".into())),
+                "iphone-control (S-1-5-21-1001)",
+                "username={missing:?}"
+            );
+        }
+
+        // If even SID lookup fails, degrades gracefully without panicking.
+        assert_eq!(
+            format_task_name("iphone-control", None, || Err(std::io::Error::other("token unavailable"))),
+            "iphone-control ()"
+        );
     }
 }

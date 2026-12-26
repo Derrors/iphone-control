@@ -7,6 +7,7 @@
 //! and every directory made by [`create_dir_all`] by a sync of its parent.
 
 pub mod lock;
+pub mod path;
 #[cfg_attr(windows, path = "procgroup_win.rs")]
 pub mod procgroup;
 pub mod unixfs;
@@ -22,6 +23,7 @@ use unixfs::PermissionsExt;
 use unixfs::{MetadataExt, OpenOptionsExt};
 
 pub use lock::{FileLock, open_lock_file};
+pub use path::{normalize_path, path_key, same_path, strip_windows_verbatim};
 
 #[cfg(any(test, feature = "test-hooks"))]
 mod hooks {

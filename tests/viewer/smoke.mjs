@@ -280,7 +280,11 @@ function removeTempDir(dir) {
 function listenPath(socketPath) {
   if (process.platform !== 'win32') return socketPath;
   fs.writeFileSync(socketPath, '');
-  return `\\\\.\\pipe\\ictl-${createHash('sha256').update(path.resolve(socketPath).toLowerCase()).digest('hex')}`;
+  const real = fs
+    .realpathSync.native(socketPath)
+    .replace(/^\\\\\?\\UNC\\/i, '\\\\')
+    .replace(/^\\\\\?\\(?=[A-Za-z]:[\\/])/, '');
+  return `\\\\.\\pipe\\ictl-${createHash('sha256').update(real.toLowerCase()).digest('hex')}`;
 }
 
 /**

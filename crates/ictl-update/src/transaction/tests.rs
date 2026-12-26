@@ -504,3 +504,39 @@ fn store_open_and_stage_create_private_dirs_and_refuse_tampered_or_symlink() {
     assert!(Store::open(&bin, base.join("receipt.json")).is_err());
     assert_eq!(fs::symlink_metadata(&target).unwrap().mode() & 0o777, 0o775);
 }
+
+#[test]
+fn windows_check_clients_exempts_only_participating_same_file_supervisors() {
+    let base_clients = vec![
+        (100, r#""C:\Program Files\iphone-control\iphone-control.exe" daemon"#.into()),
+        (101, r#""C:\Program Files\iphone-control\iphone-control.exe" service run daemon"#.into()),
+        (200, r#""C:\Program Files\iphone-control\iphone-control.exe" --instance ipad daemon"#.into()),
+        (201, r#""C:\Program Files\iphone-control\iphone-control.exe" --instance ipad service run daemon"#.into()),
+        (300, r#""C:\Program Files\iphone-control\iphone-control.exe" mcp --local"#.into()),
+        (400, r#""C:\Program Files\iphone-control\iphone-control.exe" update apply"#.into()),
+    ];
+
+    // Participating default + member supervisors whose executable matches `same_file` are exempted.
+    assert!(
+        check_windows_clients(&base_clients, 400, Some(100), &[200], &[101, 201], |pid| matches!(pid, 101 | 201))
+            .is_ok()
+    );
+
+    // Another installation's `service run` (different binary -> owns_pid == false) must be blocked even if PID listed.
+    let err = check_windows_clients(&base_clients, 400, Some(100), &[200], &[101, 201], |pid| pid == 101).unwrap_err();
+    assert!(err.to_string().contains("201"), "{err}");
+
+    // Same installation's `service run` for an unrecorded/non-participating service (PID not in supervisors) must fail.
+    let mut with_rogue = base_clients.clone();
+    with_rogue.push((
+        501,
+        r#""C:\Program Files\iphone-control\iphone-control.exe" --instance rogue service run daemon"#.into(),
+    ));
+    let err = check_windows_clients(&with_rogue, 400, Some(100), &[200], &[101, 201], |_| true).unwrap_err();
+    assert!(err.to_string().contains("501"), "{err}");
+
+    // Recorded supervisor PID running a non-`service run` command (e.g. PID reuse by `viewer`) must still be blocked.
+    let reused = vec![(101, r#""C:\Program Files\iphone-control\iphone-control.exe" viewer"#.into())];
+    let err = check_windows_clients(&reused, 400, Some(100), &[], &[101], |_| true).unwrap_err();
+    assert!(err.to_string().contains("101"), "{err}");
+}

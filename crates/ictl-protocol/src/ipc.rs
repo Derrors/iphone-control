@@ -41,10 +41,12 @@ mod win {
     const NAME_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
     /// `\\.\pipe\ictl-<hash of the path>`: one pipe per socket path, as one socket per path on Unix. A pipe's name is
-    /// limited to 256 characters and has no separators; hashed, two paths never share one
+    /// limited to 256 characters and has no separators; hashed over the normalized path key (expanding existing
+    /// ancestors' 8.3 short paths, stripping `\\?\`, unifying separators and casing) so client and server agree even
+    /// before the socket file exists.
     pub fn pipe_name(path: &Path) -> String {
-        let p = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        let hash = sha2::Sha256::digest(p.to_string_lossy().to_lowercase());
+        let key = ictl_fs::path_key(path);
+        let hash = sha2::Sha256::digest(key.as_bytes());
         let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
         format!(r"\\.\pipe\ictl-{hex}")
     }
@@ -236,7 +238,63 @@ mod win {
             assert_ne!(name(r"C:\Users\张三\ctl.sock"), name(r"C:\Users\李四\ctl.sock"));
             assert_ne!(name(r"C:\a b\ctl.sock"), name(r"C:\a_b\ctl.sock"));
             assert_eq!(name(r"C:\Users\Ánh\ctl.sock"), name(r"c:/users/ánh/CTL.sock"));
+            assert_eq!(name(r"\\?\UNC\Server\Share\dir\ctl.sock"), name(r"//server/share/dir/CTL.SOCK"));
             assert!(name(&format!(r"C:\{}\ctl.sock", "x".repeat(400))).len() < 256);
+        }
+
+        /// Before and after the socket file exists, 8.3 short paths, full long paths, `\\?\` verbatim prefixes,
+        /// forward slashes, and differing drive/directory/file casing all hash to the same named pipe and connect.
+        #[tokio::test]
+        async fn pipe_name_matches_short_long_verbatim_and_case_before_socket_exists() {
+            use std::ffi::OsString;
+            use std::os::windows::ffi::{OsStrExt, OsStringExt};
+            use std::path::PathBuf;
+            use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+            let short_of = |p: &Path| -> PathBuf {
+                let wide: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+                // SAFETY: `wide` is NUL-terminated; null/0 queries the required buffer length including NUL.
+                let needed = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+                assert!(needed > 0, "GetShortPathNameW failed: {}", std::io::Error::last_os_error());
+                let mut buf = vec![0u16; needed as usize];
+                // SAFETY: `buf` has space for `needed` UTF-16 code units as queried above.
+                let written = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
+                assert!(
+                    written > 0 && written < needed,
+                    "GetShortPathNameW failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                OsString::from_wide(&buf[..written as usize]).into()
+            };
+
+            let tmp = tempfile::tempdir().unwrap();
+            let long_dir = tmp.path().join("long directory for named pipe hash");
+            std::fs::create_dir(&long_dir).unwrap();
+            let canon_dir = std::fs::canonicalize(&long_dir).unwrap();
+            let plain_dir = PathBuf::from(ictl_fs::strip_windows_verbatim(canon_dir.to_str().unwrap()).into_owned());
+            let short_dir = short_of(&plain_dir);
+
+            let long_sock = plain_dir.join("pending").join("ctl.sock");
+            let short_sock = short_dir.join("pending").join("ctl.sock");
+            let verbatim_sock = canon_dir.join("pending").join("ctl.sock");
+            let slash_lower = PathBuf::from(long_sock.to_string_lossy().replace('\\', "/").to_lowercase());
+            let upper_sock = PathBuf::from(long_sock.to_string_lossy().to_uppercase());
+
+            let expected = super::pipe_name(&long_sock);
+            for variant in [&short_sock, &verbatim_sock, &slash_lower, &upper_sock] {
+                assert_eq!(super::pipe_name(variant), expected, "before bind: {}", variant.display());
+            }
+
+            // Create parent directory, bind via long path, and connect via 8.3 short path & verbatim path.
+            std::fs::create_dir_all(long_sock.parent().unwrap()).unwrap();
+            let listener = super::Listener::bind(&long_sock).unwrap();
+            for variant in [&long_sock, &short_sock, &verbatim_sock, &slash_lower, &upper_sock] {
+                assert_eq!(super::pipe_name(variant), expected, "after bind: {}", variant.display());
+            }
+            let (client, server) = tokio::join!(super::Stream::connect(&short_sock), listener.accept());
+            drop((client.unwrap(), server.unwrap()));
+            let (client, server) = tokio::join!(super::Stream::connect(&verbatim_sock), listener.accept());
+            drop((client.unwrap(), server.unwrap()));
         }
 
         /// A pipe with no free instance is given up on, not waited for without end

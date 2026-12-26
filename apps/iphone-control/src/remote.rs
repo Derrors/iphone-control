@@ -33,6 +33,9 @@ pub struct Remote {
     login: Option<String>,
 }
 
+/// TCP keepalive interval for long-lived HTTP/SSE connections to a remote viewer (S6-keepalive).
+const REMOTE_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+
 impl Remote {
     /// `url`: the viewer's address; `ca`: a certificate to trust besides the system's (the viewer's self-signed one)
     pub fn new(url: &str, ca: Option<&Path>, login: Option<String>) -> anyhow::Result<Self> {
@@ -60,7 +63,8 @@ impl Remote {
         let mut b = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10));
+            .connect_timeout(Duration::from_secs(10))
+            .tcp_keepalive(REMOTE_TCP_KEEPALIVE);
         if let Some(ca) = ca {
             let pem = std::fs::read(ca).with_context(|| ca.display().to_string())?;
             let cert = reqwest::Certificate::from_pem(&pem).with_context(|| ca.display().to_string())?;
@@ -380,6 +384,7 @@ mod tests {
 
     #[test]
     fn reads_server_sent_events() {
+        assert_eq!(REMOTE_TCP_KEEPALIVE, Duration::from_secs(30));
         assert!(parse_event(": ping\n\n").is_none());
         let e = parse_event("event: opened\ndata: {\"id\":\"a\",\"token\":\"b\"}\n\n").unwrap();
         assert_eq!((e.event.as_str(), e.data["token"].as_str()), ("opened", Some("b")));

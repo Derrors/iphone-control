@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -324,12 +324,19 @@ pub(crate) const HTTP_SSE_KEEP_ALIVE: std::time::Duration = std::time::Duration:
 /// Maximum concurrent Streamable HTTP `/mcp` sessions retained in memory before evicting the least-recently-used one.
 pub const MAX_HTTP_SESSIONS: usize = 64;
 
+/// Maximum number of recently closed task keys remembered to reject late post-end bindings (S4).
+const MAX_CLOSED_TASKS: usize = 256;
+
 #[derive(Debug, Default)]
 struct SessionMeta {
     clock: u64,
     last_used: HashMap<rmcp::transport::streamable_http_server::session::SessionId, u64>,
     by_task: HashMap<String, HashSet<rmcp::transport::streamable_http_server::session::SessionId>>,
     task_of: HashMap<rmcp::transport::streamable_http_server::session::SessionId, Vec<String>>,
+    /// Bounded tombstone set of task keys already closed via `close_task_sessions`, preventing a concurrent `/mcp`
+    /// request that raced with task end from creating an orphan eviction-protected task binding.
+    closed_tasks: HashSet<String>,
+    closed_order: VecDeque<String>,
 }
 
 impl SessionMeta {
@@ -345,26 +352,55 @@ impl SessionMeta {
         self.last_used.insert(id, self.clock);
     }
 
-    fn bind_task(&mut self, session_id: &str, task_key: &str) {
+    fn mark_task_closed(&mut self, task_key: &str) {
+        if self.closed_tasks.insert(task_key.to_owned()) {
+            self.closed_order.push_back(task_key.to_owned());
+            if self.closed_order.len() > MAX_CLOSED_TASKS
+                && let Some(oldest) = self.closed_order.pop_front()
+            {
+                self.closed_tasks.remove(&oldest);
+            }
+        }
+    }
+
+    fn bind_task_keys(&mut self, session_id: &str, task_keys: &[String]) -> bool {
+        if task_keys.iter().any(|k| !k.is_empty() && self.closed_tasks.contains(k.as_str())) {
+            return false;
+        }
         let Some(id) = self.last_used.keys().find(|k| k.as_ref() == session_id).cloned() else {
-            return;
+            return true;
         };
         let keys = self.task_of.entry(id.clone()).or_default();
-        if !keys.iter().any(|k| k == task_key) {
-            keys.push(task_key.to_owned());
+        for task_key in task_keys {
+            if task_key.is_empty() {
+                continue;
+            }
+            if !keys.iter().any(|k| k == task_key) {
+                keys.push(task_key.clone());
+            }
+            self.by_task.entry(task_key.clone()).or_default().insert(id.clone());
         }
-        self.by_task.entry(task_key.to_owned()).or_default().insert(id);
+        if keys.is_empty() {
+            self.task_of.remove(&id);
+        }
+        true
     }
 
     fn take_task_sessions(
         &mut self,
         task_key: &str,
     ) -> Vec<rmcp::transport::streamable_http_server::session::SessionId> {
+        self.mark_task_closed(task_key);
         let Some(ids) = self.by_task.remove(task_key) else {
             return Vec::new();
         };
         let list: Vec<_> = ids.into_iter().collect();
         for id in &list {
+            if let Some(sibling_keys) = self.task_of.get(id).cloned() {
+                for key in sibling_keys {
+                    self.mark_task_closed(&key);
+                }
+            }
             self.remove(id);
         }
         list
@@ -432,7 +468,16 @@ impl BoundedSessionManager {
                 for id in stale {
                     meta.remove(&id);
                 }
-                active_ids.iter().min_by_key(|id| meta.last_used.get(*id).copied().unwrap_or(0)).cloned()
+                // S4: prefer evicting the least-recently-used session that is NOT bound to an active task so quiet
+                // task sessions waiting on human confirmation survive ordinary session churn; fall back to global LRU
+                // only when every live session is bound to a task.
+                active_ids
+                    .iter()
+                    .min_by_key(|id| {
+                        let bound = meta.task_of.get(*id).is_some_and(|keys| !keys.is_empty());
+                        (bound, meta.last_used.get(*id).copied().unwrap_or(0))
+                    })
+                    .cloned()
             };
             let Some(evict) = evict else { return };
             self.meta.lock().unwrap_or_else(|p| p.into_inner()).remove(&evict);
@@ -443,11 +488,37 @@ impl BoundedSessionManager {
     }
 
     /// Associates an active HTTP MCP session with an opaque `task_key` so [`Self::close_task_sessions`] can close it
-    /// immediately when the task ends.
-    pub fn bind_task(&self, session_id: &str, task_key: &str) {
-        if !session_id.is_empty() && !task_key.is_empty() {
-            self.meta.lock().unwrap_or_else(|p| p.into_inner()).bind_task(session_id, task_key);
+    /// immediately when the task ends. Returns `false` without binding if `task_key` was already closed.
+    pub fn bind_task(&self, session_id: &str, task_key: &str) -> bool {
+        if session_id.is_empty() || task_key.is_empty() {
+            return true;
         }
+        self.bind_task_keys(session_id, &[task_key.to_owned()])
+    }
+
+    /// Atomically binds `session_id` to all `task_keys` unless any key has already been closed via
+    /// [`Self::close_task_sessions`], in which case no bindings are recorded and `false` is returned.
+    pub fn bind_task_keys(&self, session_id: &str, task_keys: &[String]) -> bool {
+        if session_id.is_empty() || task_keys.is_empty() {
+            return true;
+        }
+        self.meta.lock().unwrap_or_else(|p| p.into_inner()).bind_task_keys(session_id, task_keys)
+    }
+
+    /// Closes a specific active HTTP MCP session by its string ID, returning `true` if a live session was closed.
+    pub async fn close_session_by_id(&self, session_id: &str) -> bool {
+        if session_id.is_empty() {
+            return false;
+        }
+        let target: rmcp::transport::streamable_http_server::session::SessionId = Arc::from(session_id);
+        let existed = self.inner.sessions.read().await.contains_key(&target);
+        self.meta.lock().unwrap_or_else(|p| p.into_inner()).remove(&target);
+        if existed {
+            let _ =
+                rmcp::transport::streamable_http_server::session::SessionManager::close_session(&self.inner, &target)
+                    .await;
+        }
+        existed
     }
 
     /// Closes all active HTTP MCP sessions bound to `task_key`, returning the number of sessions closed.
@@ -588,8 +659,20 @@ pub struct HttpSessions(Arc<BoundedSessionManager>);
 
 impl HttpSessions {
     /// Associates an active HTTP MCP session ID with an opaque task key (e.g. task ID or hashed task token).
-    pub fn bind_task(&self, session_id: &str, task_key: &str) {
-        self.0.bind_task(session_id, task_key);
+    /// Returns `false` without binding if `task_key` has already been closed.
+    pub fn bind_task(&self, session_id: &str, task_key: &str) -> bool {
+        self.0.bind_task(session_id, task_key)
+    }
+
+    /// Atomically binds `session_id` to all `task_keys` unless any key has already been closed, returning `false`
+    /// without recording partial bindings if closed.
+    pub fn bind_task_keys(&self, session_id: &str, task_keys: &[String]) -> bool {
+        self.0.bind_task_keys(session_id, task_keys)
+    }
+
+    /// Closes a specific active HTTP MCP session by its string ID, returning `true` if it was open.
+    pub async fn close_session(&self, session_id: &str) -> bool {
+        self.0.close_session_by_id(session_id).await
     }
 
     /// Closes all active HTTP MCP sessions bound to `task_key`, returning how many were closed.

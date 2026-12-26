@@ -7,6 +7,7 @@
 <meta name="description" content="iphone-control is a single Rust binary that controls real iPhones and iPads over USB or Wi-Fi on Linux and macOS, letting AI agents like Claude Code and Codex drive real devices through MCP. No Xcode, no paid developer account, no jailbreak — and from iOS 27 on, no Apple ID either.">
 <meta name="keywords" content="iphone-control,iPhone automation,iOS automation,MCP,AI agent,Claude Code,Codex,WebDriverAgent,CoreDevice,HID,USB,Wi-Fi,Rust">
 <meta name="author" content="Derrors">
+<meta name="google-site-verification" content="osmFcLITb1PweI3KahdAMaFgUk7PKR2EXa55JZtN9Co">
 <meta name="theme-color" content="#F04A1E">
 <meta name="color-scheme" content="light">
 <link rel="canonical" href="https://derrors.github.io/iphone-control/en/">
@@ -14,10 +15,10 @@
 <link rel="alternate" hreflang="en" href="https://derrors.github.io/iphone-control/en/">
 <link rel="alternate" hreflang="x-default" href="https://derrors.github.io/iphone-control/en/">
 <!-- When deploying to a custom domain or subpath, update the absolute og/canonical URLs below too -->
-<link rel="icon" type="image/svg+xml" href="../assets/crab.svg">
-<link rel="icon" type="image/png" sizes="192x192" href="../assets/icon-192.png">
-<link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
-<link rel="manifest" href="../site.webmanifest">
+<link rel="icon" type="image/svg+xml" href="../assets/crab.svg?v=crab1">
+<link rel="icon" type="image/png" sizes="192x192" href="../assets/icon-192.png?v=crab1">
+<link rel="apple-touch-icon" href="../assets/apple-touch-icon.png?v=crab1">
+<link rel="manifest" href="site.webmanifest">
 <!-- Open Graph -->
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="iphone-control">
@@ -1149,7 +1150,7 @@ html.js .reveal.in{opacity:1;animation:pop-in .72s cubic-bezier(.18,1.35,.32,1) 
           <span class="bp-dots" aria-hidden="true"><i></i><i></i><i></i></span>
           <span class="bp-title">FIG.01 — SYSTEM ARCHITECTURE</span>
         </div>
-        <img src="../../assets/arch-en-light.svg" width="1200" height="660" loading="lazy" alt="iphone-control architecture diagram: AI clients call iphone-control mcp over stdio; the optional console serves browsers and remote agents over HTTPS; both hand off to the daemon over a Unix socket; the daemon drives iPhone and iPad over USB or Wi-Fi using native control on iOS 27+ and WebDriverAgent on iOS 17-26">
+        <img src="../assets/arch-en-light.svg" width="1200" height="660" loading="lazy" alt="iphone-control architecture diagram: AI clients call iphone-control mcp over stdio; the optional console serves browsers and remote agents over HTTPS; both hand off to the daemon over a Unix socket; the daemon drives iPhone and iPad over USB or Wi-Fi using native control on iOS 27+ and WebDriverAgent on iOS 17-26">
         <p class="blueprint-caption">Blueprint card: the console is an optional entry point — close it and the daemon keeps running.</p>
       </div>
       <div class="layer-list">

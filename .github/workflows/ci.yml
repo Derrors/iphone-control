@@ -50,6 +50,9 @@ jobs:
       # 防止 apple-codesign 裁剪掉的未用/漏洞依赖（spake2、crypto-bigint 0.5.5 等）回流进 Cargo.lock
       - name: Cargo.lock excludes pruned vulnerable dependencies
         run: python3 tests/check_cargo_lock.py
+      # 防止 landing/、website/public/ 与 .claude-plugin/ 共用的图标/架构图配色漂移，或落地页出现越界相对路径与 SEO 冲突
+      - name: Shared static assets and landing metadata stay consistent
+        run: python3 tests/check_assets.py
       # 真机脚本的解析和断言也需离线验证，无需连接设备或安装 MCP SDK。
       - name: Device test helper unit tests
         run: python3 -m unittest discover -s tests/device -p 'test_*.py'

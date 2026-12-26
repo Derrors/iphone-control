@@ -57,7 +57,7 @@ systemctl --user enable --now iphone-control     # 以普通用户运行，每�
 :::
 
 ::: tip 可选：ffmpeg
-Linux 上装了 ffmpeg，控制台的画面改用 H.264，流量约为原来的 1/15，经隧道、走外网时更顺：`sudo apt install ffmpeg`。macOS 上不用装，直接就是 H.264。见[控制台的画面](./cli#viewer-picture)。
+Linux（`sudo apt install ffmpeg`）与 Windows（`winget install Gyan.FFmpeg`）上装了 ffmpeg，控制台的画面改用 H.264（优先使用显卡硬件编码并自动回退 x264），流量约为原来的 1/15，经隧道、走外网时更顺。macOS 上不用装，直接就是 H.264。见[控制台的画面](./cli#viewer-picture)。
 :::
 
 一行命令和 Homebrew 在 Apple Silicon 和 Intel 的 Mac 上都能用（Intel 的包从 0.2.14 起提供）。参与开发从源码运行，见[从源码编译](../deploy/source)。

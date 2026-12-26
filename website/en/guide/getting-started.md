@@ -57,7 +57,7 @@ Talking to the phone over USB goes through the system's usbmuxd: `sudo apt insta
 :::
 
 ::: tip Optional: ffmpeg
-On Linux with ffmpeg installed, the control page's picture is H.264, about 1/15 of the traffic, which is much smoother through a tunnel or over the internet: `sudo apt install ffmpeg`. On macOS it is H.264 without installing anything. See [the control page's picture](./cli#viewer-picture).
+On Linux (`sudo apt install ffmpeg`) and Windows (`winget install Gyan.FFmpeg`), installing ffmpeg switches the control page's picture to H.264 (GPU hardware encoding first, falling back to x264) at about 1/15 of the traffic, which is much smoother through a tunnel or over the internet. On macOS it is H.264 without installing anything. See [the control page's picture](./cli#viewer-picture).
 :::
 
 The one-line installer and Homebrew work on Apple Silicon and Intel Macs (Intel packages from 0.2.14). Development runs from source; see [Build from Source](../deploy/source).

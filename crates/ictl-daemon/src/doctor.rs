@@ -875,8 +875,8 @@ fn format_removed_env_notices(removed: &[&crate::protocol::env::RemovedVar]) -> 
 
 /// 控制台（`iphone-control viewer`）的画面能不能用 H.264：macOS 上本程序直接调 VideoToolbox 编 WDA 的 JPEG，不用
 /// ffmpeg，但 iOS 27 起的手机自己的 HEVC 视频要在浏览器解不了 HEVC 时转成 H.264，这得有 ffmpeg（[`mac_picture`]）；
-/// 其他系统要有 ffmpeg，Linux 上用显卡编码还要能打开 `/dev/dri/renderD*`（`render` 组）。只看前提，不试编码：
-/// 用哪个编码器，`viewer` 启动时会说
+/// Windows 上有 ffmpeg 时优先探测 NVENC / QSV 硬件编码并回退 x264（[`windows_picture`]）；Linux 上要有 ffmpeg，
+/// 用显卡编码还要能打开 `/dev/dri/renderD*`（`render` 组）。只看前提，不试编码：用哪个编码器，`viewer` 启动时会说
 async fn viewer_picture() -> String {
     if crate::config::env(crate::protocol::env::VIEWER_CODEC).is_some_and(|v| v.eq_ignore_ascii_case("mjpeg")) {
         return ictl_l10n::tr!(
@@ -904,12 +904,15 @@ async fn viewer_picture() -> String {
     if cfg!(target_os = "macos") {
         return mac_picture(version.as_deref());
     }
+    if cfg!(windows) {
+        return windows_picture(version.as_deref());
+    }
     let Some(version) = version else {
-        return ictl_l10n::trf!(
-            "⚠️  没找到 ffmpeg  控制台画面用 MJPEG,流量约为 H.264 的 15 倍,走外网会卡;iOS 27 起画面判稳也会回退较慢的整屏 PNG 轮询(可选:{})",
-            "⚠️  ffmpeg not found  the viewer's picture uses MJPEG (about 15x H.264 traffic, stutters over the internet) and iOS 27+ visual settling falls back to slower full-screen PNG polling (optional: {})",
-            if cfg!(windows) { "winget install Gyan.FFmpeg" } else { "sudo apt install ffmpeg" }
-        );
+        return ictl_l10n::tr!(
+            "⚠️  没找到 ffmpeg  控制台画面用 MJPEG,流量约为 H.264 的 15 倍,走外网会卡;iOS 27 起画面判稳也会回退较慢的整屏 PNG 轮询(可选:sudo apt install ffmpeg)",
+            "⚠️  ffmpeg not found  the viewer's picture uses MJPEG (about 15x H.264 traffic, stutters over the internet) and iOS 27+ visual settling falls back to slower full-screen PNG polling (optional: sudo apt install ffmpeg)"
+        )
+        .into();
     };
     if cfg!(target_os = "linux") {
         let nodes: Vec<std::path::PathBuf> = std::fs::read_dir("/dev/dri")
@@ -935,6 +938,22 @@ async fn viewer_picture() -> String {
         "✅ 控制台画面可用 H.264(ffmpeg {version};用哪个编码器,运行 viewer 时显示)",
         "✅ The viewer's picture can use H.264 (ffmpeg {version}; the encoder is shown when viewer starts)"
     )
+}
+
+/// [`viewer_picture`] on Windows, given ffmpeg's version if there is one. When ffmpeg is installed, `viewer` probes
+/// NVENC / QSV hardware H.264 encoding first and falls back to software x264.
+fn windows_picture(ffmpeg: Option<&str>) -> String {
+    match ffmpeg {
+        Some(version) => ictl_l10n::trf!(
+            "✅ 控制台画面可用 H.264(ffmpeg {version},优先探测 NVENC / QSV 硬件编码并自动回退 x264;用哪个编码器,运行 viewer 时显示)",
+            "✅ The viewer's picture can use H.264 (ffmpeg {version}, probes NVENC / QSV hardware encoding first and falls back to x264; the encoder is shown when viewer starts)"
+        ),
+        None => ictl_l10n::tr!(
+            "⚠️  没找到 ffmpeg  控制台画面用 MJPEG,流量约为 H.264 的 15 倍,走外网会卡;iOS 27 起画面判稳也会回退较慢的整屏 PNG 轮询(可选:winget install Gyan.FFmpeg)",
+            "⚠️  ffmpeg not found  the viewer's picture uses MJPEG (about 15x H.264 traffic, stutters over the internet) and iOS 27+ visual settling falls back to slower full-screen PNG polling (optional: winget install Gyan.FFmpeg)"
+        )
+        .into(),
+    }
 }
 
 /// [`viewer_picture`] on macOS, given ffmpeg's version if there is one. WDA's picture is H.264 without ffmpeg; the
@@ -1006,6 +1025,26 @@ mod tests {
                 let with = mac_picture(Some("8.0"));
                 assert!(with.contains("ffmpeg 8.0") && with.contains("HEVC"), "{with}");
                 assert!(!with.contains("brew install"), "{with}");
+            });
+        }
+    }
+
+    #[test]
+    fn windows_picture_reports_hw_probe_and_missing_ffmpeg_hint() {
+        for lang in [ictl_l10n::Lang::Zh, ictl_l10n::Lang::En] {
+            ictl_l10n::with_lang(lang, || {
+                let without = windows_picture(None);
+                assert!(without.contains("winget install Gyan.FFmpeg"), "{without}");
+                assert!(without.contains("MJPEG"), "{without}");
+                let with = windows_picture(Some("7.1"));
+                assert!(
+                    with.contains("ffmpeg 7.1")
+                        && with.contains("NVENC")
+                        && with.contains("QSV")
+                        && with.contains("x264"),
+                    "{with}"
+                );
+                assert!(!with.contains("winget install"), "{with}");
             });
         }
     }

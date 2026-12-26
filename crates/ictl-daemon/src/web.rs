@@ -20,18 +20,46 @@ use crate::core::Daemon;
 /// A kept connection is closed after this long without a request
 const WEB_IDLE: Duration = Duration::from_secs(5 * 60);
 
-/// A scoped task's `WebEval`: the app that shows the page must be in its scope. `approved`: the app the user just
-/// allowed (an unknown app, `""`, never joins the scope)
-pub(crate) struct Scope<'a> {
-    pub task: &'a ictl_tasks::Task,
-    pub approved: Option<&'a str>,
+/// Identity of a resolved Web Inspector page bound to one human confirmation (anti-TOCTOU, D31).
+///
+/// Binds `url` so in-place navigations (including hash-route changes) inside the same `WKWebView`/tab are rejected,
+/// while intentionally excluding `title` so flickering unread counters (e.g. `(1) -> (2)`) do not cause false refusals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PageIdentity {
+    pub app_id: String,
+    pub id: u64,
+    pub host_bundle: String,
+    pub url: String,
 }
 
-/// Why a page wasn't evaluated: it failed; the user is to be asked about the page's app (without the Web Inspector
-/// held, then again from the start); or, asked already, the page's app is another one now (a whole answer)
+impl PageIdentity {
+    pub(crate) fn of(page: &Page, apps: &[App]) -> Self {
+        Self { app_id: page.app_id.clone(), id: page.id, host_bundle: host_bundle(page, apps), url: page.url.clone() }
+    }
+}
+
+/// Task confirmation context for `WebEval`: any task (scoped or unscoped) must resolve the unique target page first,
+/// obtain a one-time human confirmation, and verify on round 2 that [`PageIdentity`] has not drifted (D31).
+pub(crate) struct EvalGate<'a> {
+    pub task: &'a ictl_tasks::Task,
+    pub approved: Option<&'a PageIdentity>,
+}
+
+/// Single human confirmation request produced after resolving the target page and its host app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EvalAsk {
+    pub page: PageIdentity,
+    pub action: String,
+    pub detail: String,
+}
+
+/// Why a page wasn't evaluated: it failed; the user is to be asked about the resolved page (with `self.web`,
+/// `self.inner`, and the admission `Pass` released, then re-checked from the start); or the target was rejected before
+/// running JavaScript (missing/ambiguous target, or page identity drifted after approval).
+#[derive(Debug)]
 pub(crate) enum EvalError {
     Failed(crate::error::Error),
-    Ask(String),
+    Ask(Box<EvalAsk>),
     Refused(crate::protocol::Response),
 }
 
@@ -51,6 +79,10 @@ pub(crate) struct WebConn {
 /// How long applications get to report their pages
 const LISTING_WAIT: Duration = Duration::from_secs(3);
 const MAX_RESULT_CHARS: usize = 50_000;
+const MAX_PROMPT_APP_CHARS: usize = 60;
+const MAX_PROMPT_TITLE_CHARS: usize = 120;
+const MAX_PROMPT_URL_CHARS: usize = 200;
+const MAX_PROMPT_EXPR_CHARS: usize = 160;
 
 impl Daemon {
     /// `slot` is [`Daemon::web`], already locked by the caller (see `Daemon::handle`)
@@ -86,48 +118,49 @@ impl Daemon {
         target: &str,
         expression: &str,
         timeout: Duration,
-        scope: Option<Scope<'_>>,
+        gate: Option<EvalGate<'_>>,
     ) -> Result<String, EvalError> {
         #[cfg(test)]
-        {
-            let hook = self.test_web_eval.lock().unwrap_or_else(|p| p.into_inner()).clone();
-            if let Some(hook) = hook {
-                return hook(target, expression, scope.as_ref().and_then(|s| s.approved));
-            }
-        }
-        let (apps, pages) = web_pages(slot, device).await?;
-        let page = pick(&pages, target).map_err(|e| match e {
-            Pick::None => ictl_l10n::trf!(
-                "没有和「{target}」对应的页面,用 iphone_web_targets 查看",
-                "No page matches “{target}”; see iphone_web_targets"
-            ),
-            Pick::Several(c) => ictl_l10n::trf!(
-                "「{target}」对应多个页面,用 id 指定其中一个:\n{}",
-                "“{target}” matches several pages; pass one id:\n{}",
-                c.iter().map(|p| target_line(p, &apps)).collect::<Vec<_>>().join("\n")
-            ),
-        })?;
-        // a task limited to some apps: the app that shows the page, which needn't be the one in front
-        if let Some(s) = scope {
-            page_in_scope(&s, host_bundle(page, &apps))?;
-        }
-        let conn = slot.as_mut().ok_or(crate::error::Error::from("Web Inspector"))?;
-        conn.used = Instant::now();
-        // not retried on a new connection: the script may already have run
-        let r = match conn.w.evaluate(page, expression, timeout).await {
-            // the value came, but closing the session couldn't be written: the next request gets a new connection
-            Ok(r) if conn.w.is_broken() => {
-                *slot = None;
-                r
-            }
-            Ok(r) => r,
-            Err(e) => {
-                if breaks_connection(&e) || conn.w.is_broken() {
-                    *slot = None;
-                }
-                return Err(page_error(&e).into());
-            }
+        let test_backend = self.test_web_eval.lock().unwrap_or_else(|p| p.into_inner()).clone();
+
+        #[cfg(test)]
+        let (apps, pages) = match &test_backend {
+            Some(backend) => (backend.list_pages)()?,
+            None => web_pages(slot, device).await?,
         };
+        #[cfg(not(test))]
+        let (apps, pages) = web_pages(slot, device).await?;
+
+        let page = pick(&pages, target).map_err(|e| {
+            let msg = match e {
+                Pick::None => ictl_l10n::trf!(
+                    "没有和「{target}」对应的页面,用 iphone_web_targets 查看",
+                    "No page matches “{target}”; see iphone_web_targets"
+                ),
+                Pick::Several(c) => ictl_l10n::trf!(
+                    "「{target}」对应多个页面,用 id 指定其中一个:\n{}",
+                    "“{target}” matches several pages; pass one id:\n{}",
+                    c.iter().map(|p| target_line(p, &apps)).collect::<Vec<_>>().join("\n")
+                ),
+            };
+            EvalError::Refused(crate::protocol::Response::error(msg))
+        })?;
+        // Any task (scoped or unscoped) must confirm once with the resolved page identity before running JS, and
+        // re-verify the page identity after approval (D31).
+        if let Some(gate) = gate {
+            check_eval_gate(&gate, page, &apps, expression)?;
+        }
+
+        #[cfg(test)]
+        let r = match test_backend {
+            Some(backend) => {
+                (backend.evaluate)(page, expression, timeout).map_err(|e| EvalError::Failed(page_error(&e).into()))?
+            }
+            None => evaluate_on_conn(slot, page, expression, timeout).await?,
+        };
+        #[cfg(not(test))]
+        let r = evaluate_on_conn(slot, page, expression, timeout).await?;
+
         Ok(match r {
             Eval::Value(None) => "undefined".into(),
             Eval::Value(Some(v)) => truncate(v.to_string()),
@@ -144,6 +177,31 @@ impl Daemon {
                 .is_some_and(|c| c.used.elapsed() > WEB_IDLE || !controlled.is_some_and(|d| d.same_session(&c.device)))
         {
             *slot = None;
+        }
+    }
+}
+
+async fn evaluate_on_conn(
+    slot: &mut Option<WebConn>,
+    page: &Page,
+    expression: &str,
+    timeout: Duration,
+) -> Result<Eval, EvalError> {
+    let conn = slot.as_mut().ok_or(crate::error::Error::from("Web Inspector"))?;
+    conn.used = Instant::now();
+    // not retried on a new connection: the script may already have run
+    match conn.w.evaluate(page, expression, timeout).await {
+        // the value came, but closing the session couldn't be written: the next request gets a new connection
+        Ok(r) if conn.w.is_broken() => {
+            *slot = None;
+            Ok(r)
+        }
+        Ok(r) => Ok(r),
+        Err(e) => {
+            if breaks_connection(&e) || conn.w.is_broken() {
+                *slot = None;
+            }
+            Err(page_error(&e).into())
         }
     }
 }
@@ -235,22 +293,150 @@ fn shown_app<'a>(p: &Page, apps: &'a [App]) -> Option<&'a App> {
     app.and_then(|a| a.host.as_deref()).and_then(|h| apps.iter().find(|a| a.id == h)).or(app)
 }
 
-/// Whether a scoped task may run script in a page shown by `app`: within the scope, or the app the user just
-/// allowed; otherwise the user is to be asked, or, asked already about another one, it is refused
-fn page_in_scope(s: &Scope<'_>, app: String) -> Result<(), EvalError> {
-    if s.task.within_scope(&ictl_tasks::Target::Foreground(app.clone())) || s.approved == Some(app.as_str()) {
-        return Ok(());
+/// Enforces unconditional one-time human confirmation for any task `WebEval` (D31):
+/// - First pass (`approved: None`): returns `EvalError::Ask` with a single confirmation prompt showing the resolved
+///   host app (plus out-of-scope notice when the task is scoped and the host app is outside scope), page title/URL,
+///   page id, and expression summary.
+/// - Second pass (`approved: Some(expected)`): allows execution only if `(app_id, id, host_bundle, url)` still matches;
+///   any drift returns `EvalError::Refused` without asking again.
+fn check_eval_gate(gate: &EvalGate<'_>, page: &Page, apps: &[App], expression: &str) -> Result<(), EvalError> {
+    let current = PageIdentity::of(page, apps);
+    match gate.approved {
+        None => Err(EvalError::Ask(Box::new(build_eval_ask(gate.task, page, apps, &current, expression)))),
+        Some(expected) if current == *expected => Ok(()),
+        Some(expected) => Err(EvalError::Refused(crate::protocol::Response::error(drift_message(expected, &current)))),
     }
-    Err(match s.approved {
-        None => EvalError::Ask(app),
-        Some(_) => {
-            let shown = if app.is_empty() { ictl_l10n::tr!("不明 App", "an unknown app") } else { &app };
-            EvalError::Refused(crate::protocol::Response::error(&ictl_l10n::trf!(
-                "页面所在的 App 刚变成了任务范围以外的「{shown}」，脚本没有执行。先用 iphone_web_targets 看看再继续",
-                "The page's app just became “{shown}”, outside the task's scope; the script wasn't run. Look with iphone_web_targets before going on"
-            )))
+}
+
+fn build_eval_ask(
+    task: &ictl_tasks::Task,
+    page: &Page,
+    apps: &[App],
+    identity: &PageIdentity,
+    expression: &str,
+) -> EvalAsk {
+    let app_label = format_app_label(page, apps, &identity.host_bundle);
+    let scope = task.scope();
+    let out_of_scope =
+        !scope.is_empty() && !task.within_scope(&ictl_tasks::Target::Foreground(identity.host_bundle.clone()));
+    let action = match (out_of_scope, identity.host_bundle.is_empty()) {
+        (true, true) => ictl_l10n::tr!(
+            "在不明 App 的页面执行 JavaScript（超出任务范围）",
+            "Run JavaScript in a page of an unknown app (outside the task's scope)"
+        )
+        .into(),
+        (true, false) => ictl_l10n::trf!(
+            "在任务范围以外的页面执行 JavaScript：{app_label}",
+            "Run JavaScript in a page outside the task's scope: {app_label}"
+        ),
+        (false, true) => {
+            ictl_l10n::tr!("在不明 App 的页面执行 JavaScript", "Run JavaScript in a page of an unknown app").into()
         }
-    })
+        (false, false) => {
+            ictl_l10n::trf!("在页面执行 JavaScript：{app_label}", "Run JavaScript in a page: {app_label}")
+        }
+    };
+    let page_desc = format_page_desc(page);
+    let page_id = format!("{}/{}", page.app_id, page.id);
+    let expr_summary = summarize_snippet(expression, MAX_PROMPT_EXPR_CHARS);
+    let mut lines = Vec::with_capacity(4);
+    lines.push(ictl_l10n::trf!("App：{app_label}", "App: {app_label}"));
+    if out_of_scope {
+        let joined = scope.join(", ");
+        lines.push(ictl_l10n::trf!(
+            "任务范围：{joined}（目标 App 越界；同意仅放行本次执行，不会将该 App 加入范围）",
+            "Task scope: {joined} (target app is outside scope; approving allows this evaluation only and does not add the app to scope)"
+        ));
+    }
+    lines.push(ictl_l10n::trf!("页面：{page_desc}（{page_id}）", "Page: {page_desc} ({page_id})"));
+    lines.push(ictl_l10n::trf!("表达式：{expr_summary}", "Expression: {expr_summary}"));
+    EvalAsk { page: identity.clone(), action, detail: lines.join("\n") }
+}
+
+fn drift_message(expected: &PageIdentity, current: &PageIdentity) -> String {
+    fn fmt_bundle(b: &str) -> &str {
+        if b.is_empty() { ictl_l10n::tr!("不明 App", "an unknown app") } else { b }
+    }
+    fn fmt_url(u: &str) -> String {
+        let s = summarize_snippet(u, MAX_PROMPT_URL_CHARS);
+        if s.is_empty() { ictl_l10n::tr!("空 URL", "empty URL").into() } else { s }
+    }
+    if expected.host_bundle != current.host_bundle {
+        let old_app = fmt_bundle(&expected.host_bundle);
+        let new_app = fmt_bundle(&current.host_bundle);
+        ictl_l10n::trf!(
+            "等待确认期间，目标页面所属 App 已从「{old_app}」变成「{new_app}」，脚本没有执行。先用 iphone_web_targets 看看再继续",
+            "While waiting for confirmation, the target page's app changed from “{old_app}” to “{new_app}”; the script wasn't run. Look with iphone_web_targets before going on"
+        )
+    } else if expected.app_id != current.app_id || expected.id != current.id {
+        let old_id = format!("{}/{}", expected.app_id, expected.id);
+        let new_id = format!("{}/{}", current.app_id, current.id);
+        ictl_l10n::trf!(
+            "等待确认期间，目标页面已从「{old_id}」变成「{new_id}」，脚本没有执行。先用 iphone_web_targets 看看再继续",
+            "While waiting for confirmation, the target page changed from “{old_id}” to “{new_id}”; the script wasn't run. Look with iphone_web_targets before going on"
+        )
+    } else {
+        let old_url = fmt_url(&expected.url);
+        let new_url = fmt_url(&current.url);
+        ictl_l10n::trf!(
+            "等待确认期间，目标页面 URL 已从「{old_url}」跳转到「{new_url}」，脚本没有执行。先用 iphone_web_targets 看看再继续",
+            "While waiting for confirmation, the target page URL navigated from “{old_url}” to “{new_url}”; the script wasn't run. Look with iphone_web_targets before going on"
+        )
+    }
+}
+
+fn format_app_label(page: &Page, apps: &[App], host_bundle: &str) -> String {
+    if host_bundle.is_empty() {
+        return ictl_l10n::tr!("不明 App", "unknown app").into();
+    }
+    match shown_app(page, apps) {
+        Some(a) if !a.name.trim().is_empty() && !a.name.eq_ignore_ascii_case(host_bundle) => {
+            format!("{} ({host_bundle})", summarize_snippet(&a.name, MAX_PROMPT_APP_CHARS))
+        }
+        _ => host_bundle.to_owned(),
+    }
+}
+
+fn format_page_desc(page: &Page) -> String {
+    let title = summarize_snippet(&page.title, MAX_PROMPT_TITLE_CHARS);
+    let url = summarize_snippet(&page.url, MAX_PROMPT_URL_CHARS);
+    match (title.is_empty(), url.is_empty()) {
+        (false, false) => format!("{title} — {url}"),
+        (false, true) => title,
+        (true, false) => url,
+        (true, true) => ictl_l10n::tr!("无标题页面", "untitled page").into(),
+    }
+}
+
+/// Flattens whitespace and control characters into single spaces and caps display length for confirmation prompts.
+fn summarize_snippet(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut chars = 0usize;
+    let mut pending_space = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if chars > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if chars >= max_chars {
+                out.push('…');
+                return out;
+            }
+            out.push(' ');
+            chars += 1;
+            pending_space = false;
+        }
+        if chars >= max_chars {
+            out.push('…');
+            return out;
+        }
+        out.push(ch);
+        chars += 1;
+    }
+    out
 }
 
 /// The bundle ID of the app that shows a page, for a task's scope; empty when that isn't known for sure: a
@@ -344,25 +530,189 @@ mod tests {
         assert_eq!(host("PID:7"), "", "an app not listed at all");
     }
 
-    /// Asked once, without the Web Inspector held; the round after the user said yes runs only on that same app
+    /// Any task (scoped or unscoped) must confirm once with the resolved page and host app, folding any out-of-scope
+    /// notice into that same single prompt; round 2 passes only when `(app_id, id, host_bundle, url)` still matches
+    /// (while allowing title-only changes such as unread badge counters).
     #[test]
     fn a_page_outside_the_scope_is_asked_about_once() {
-        let ts = ictl_tasks::Tasks::load(None);
-        let (task, _) = ts.open("x", "test", Some("phone"), vec!["com.apple.Preferences".into()], None).unwrap();
-        let first = Scope { task: &task, approved: None };
-        assert!(page_in_scope(&first, "com.apple.Preferences".into()).is_ok());
-        assert!(
-            matches!(page_in_scope(&first, "com.apple.mobilesafari".into()), Err(EvalError::Ask(a)) if a == "com.apple.mobilesafari")
-        );
-        assert!(matches!(page_in_scope(&first, String::new()), Err(EvalError::Ask(a)) if a.is_empty()));
-        let unknown = Scope { task: &task, approved: Some("") };
-        assert!(page_in_scope(&unknown, String::new()).is_ok(), "the unknown app the user allowed");
-        let r = page_in_scope(&unknown, "com.tencent.xin".into());
-        assert!(
-            matches!(&r, Err(EvalError::Refused(crate::protocol::Response::Error { message, .. })) if message.contains("com.tencent.xin"))
-        );
-        let safari = Scope { task: &task, approved: Some("com.apple.mobilesafari") };
-        assert!(matches!(page_in_scope(&safari, String::new()), Err(EvalError::Refused(_))), "not asked twice");
+        let app = |id: &str, name: &str, bundle: &str, host: Option<&str>| App {
+            id: id.into(),
+            name: name.into(),
+            bundle_id: bundle.into(),
+            host: host.map(Into::into),
+            active: true,
+        };
+        let apps = [
+            app("PID:1", "Settings", "com.apple.Preferences", None),
+            app("PID:2", "Safari", "com.apple.mobilesafari", None),
+            app("PID:3", "WebContent", "com.apple.WebKit.WebContent", Some("PID:2")),
+            app("PID:4", "WebContent", "com.apple.WebKit.WebContent", None),
+            app("PID:5", "WeChat", "com.tencent.xin", None),
+        ];
+        let prefs_page = page("PID:1", 1, "https://prefs.local/settings", "Settings");
+        let safari_page = page("PID:3", 7, "https://shop.example/pay", "Checkout");
+        let unknown_page = page("PID:4", 9, "https://unknown.example", "Mystery");
+        let wechat_page = page("PID:5", 9, "https://unknown.example", "Mystery");
+
+        ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+            let ts = ictl_tasks::Tasks::load(None);
+            let (scoped, _) = ts.open("x", "test", Some("phone"), vec!["com.apple.Preferences".into()], None).unwrap();
+            let first_scoped = EvalGate { task: &scoped, approved: None };
+
+            // In-scope page STILL requires confirmation inside a task, without out-of-scope wording.
+            let Err(EvalError::Ask(in_scope_ask)) =
+                check_eval_gate(&first_scoped, &prefs_page, &apps, "document.title")
+            else {
+                panic!("in-scope task WebEval must still ask");
+            };
+            assert_eq!(
+                in_scope_ask.page,
+                PageIdentity {
+                    app_id: "PID:1".into(),
+                    id: 1,
+                    host_bundle: "com.apple.Preferences".into(),
+                    url: "https://prefs.local/settings".into(),
+                }
+            );
+            assert!(in_scope_ask.action.contains("com.apple.Preferences"), "{}", in_scope_ask.action);
+            assert!(!in_scope_ask.action.contains("任务范围以外"), "{}", in_scope_ask.action);
+            assert!(in_scope_ask.detail.contains("Settings — https://prefs.local/settings"), "{}", in_scope_ask.detail);
+            assert!(in_scope_ask.detail.contains("document.title"), "{}", in_scope_ask.detail);
+            assert!(!in_scope_ask.detail.contains("任务范围："), "{}", in_scope_ask.detail);
+
+            // Out-of-scope page asks ONCE and folds scope boundary notice into that same prompt.
+            let Err(EvalError::Ask(oos_ask)) = check_eval_gate(&first_scoped, &safari_page, &apps, "document.cookie")
+            else {
+                panic!("out-of-scope task WebEval must ask");
+            };
+            assert_eq!(
+                oos_ask.page,
+                PageIdentity {
+                    app_id: "PID:3".into(),
+                    id: 7,
+                    host_bundle: "com.apple.mobilesafari".into(),
+                    url: "https://shop.example/pay".into(),
+                }
+            );
+            assert!(
+                oos_ask.action.contains("任务范围以外") && oos_ask.action.contains("com.apple.mobilesafari"),
+                "{}",
+                oos_ask.action
+            );
+            assert!(oos_ask.detail.contains("com.apple.Preferences"), "{}", oos_ask.detail);
+            assert!(oos_ask.detail.contains("Checkout — https://shop.example/pay"), "{}", oos_ask.detail);
+            assert!(oos_ask.detail.contains("PID:3/7"), "{}", oos_ask.detail);
+            assert!(oos_ask.detail.contains("document.cookie"), "{}", oos_ask.detail);
+
+            // Unknown host in a scoped task is also marked out-of-scope in the same prompt.
+            let Err(EvalError::Ask(unk_ask)) = check_eval_gate(&first_scoped, &unknown_page, &apps, "1+1") else {
+                panic!("unknown-host task WebEval must ask");
+            };
+            assert_eq!(
+                unk_ask.page,
+                PageIdentity {
+                    app_id: "PID:4".into(),
+                    id: 9,
+                    host_bundle: String::new(),
+                    url: "https://unknown.example".into(),
+                }
+            );
+            assert!(
+                unk_ask.action.contains("不明 App") && unk_ask.action.contains("超出任务范围"),
+                "{}",
+                unk_ask.action
+            );
+
+            // Round 2: exact match passes (including for unknown host).
+            let approved_unknown = EvalGate { task: &scoped, approved: Some(&unk_ask.page) };
+            assert!(check_eval_gate(&approved_unknown, &unknown_page, &apps, "1+1").is_ok());
+
+            // Round 2 drift: host_bundle changed -> Refused (never re-asks).
+            let r = check_eval_gate(&approved_unknown, &wechat_page, &apps, "1+1");
+            assert!(
+                matches!(&r, Err(EvalError::Refused(crate::protocol::Response::Error { message, .. })) if message.contains("com.tencent.xin")),
+                "host_bundle drift must refuse"
+            );
+
+            let approved_safari = EvalGate { task: &scoped, approved: Some(&oos_ask.page) };
+            assert!(check_eval_gate(&approved_safari, &safari_page, &apps, "document.cookie").is_ok());
+            // Round 2: title-only flicker (e.g. unread badge `(1) -> (2)`) MUST still pass.
+            let title_only_change = page("PID:3", 7, "https://shop.example/pay", "(2) Checkout");
+            assert!(
+                check_eval_gate(&approved_safari, &title_only_change, &apps, "document.cookie").is_ok(),
+                "title-only change must not cause a false refusal"
+            );
+            // Round 2 drift: host_bundle changed to unknown -> Refused.
+            assert!(
+                matches!(
+                    check_eval_gate(&approved_safari, &unknown_page, &apps, "document.cookie"),
+                    Err(EvalError::Refused(_))
+                ),
+                "host_bundle drift to unknown must refuse, not ask twice"
+            );
+            // Round 2 drift: app_id changed (same id, host_bundle, url) -> Refused.
+            let same_host_other_app = page("PID:2", 7, "https://shop.example/pay", "Checkout");
+            assert!(
+                matches!(
+                    check_eval_gate(&approved_safari, &same_host_other_app, &apps, "document.cookie"),
+                    Err(EvalError::Refused(_))
+                ),
+                "app_id drift must refuse"
+            );
+            // Round 2 drift: page id changed (same app_id, host_bundle, url) -> Refused.
+            let same_app_other_id = page("PID:3", 8, "https://shop.example/pay", "Checkout");
+            assert!(
+                matches!(
+                    check_eval_gate(&approved_safari, &same_app_other_id, &apps, "document.cookie"),
+                    Err(EvalError::Refused(_))
+                ),
+                "page id drift must refuse"
+            );
+            // Round 2 drift: in-place URL navigation or hash-route change inside same WebView (same app_id, id,
+            // host_bundle) -> Refused with old/new URLs in message.
+            for new_url in ["https://other.example/confirm", "https://shop.example/pay#/confirm"] {
+                let navigated = page("PID:3", 7, new_url, "Checkout");
+                let r = check_eval_gate(&approved_safari, &navigated, &apps, "document.cookie");
+                assert!(
+                    matches!(
+                        &r,
+                        Err(EvalError::Refused(crate::protocol::Response::Error { message, .. }))
+                            if message.contains("https://shop.example/pay") && message.contains(new_url)
+                    ),
+                    "URL drift ({new_url}) must refuse with both URLs: {r:?}"
+                );
+            }
+
+            // Unscoped task ALSO requires confirmation unconditionally, without out-of-scope notice.
+            let ts_unscoped = ictl_tasks::Tasks::load(None);
+            let (unscoped, _) = ts_unscoped.open("u", "test", Some("phone"), Vec::new(), None).unwrap();
+            let first_unscoped = EvalGate { task: &unscoped, approved: None };
+            let Err(EvalError::Ask(u_ask)) = check_eval_gate(&first_unscoped, &safari_page, &apps, "location.href")
+            else {
+                panic!("unscoped task WebEval must ask");
+            };
+            assert!(u_ask.action.contains("com.apple.mobilesafari"), "{}", u_ask.action);
+            assert!(!u_ask.action.contains("任务范围以外"), "{}", u_ask.action);
+            assert!(!u_ask.detail.contains("任务范围："), "{}", u_ask.detail);
+            assert!(u_ask.detail.contains("location.href"), "{}", u_ask.detail);
+        });
+    }
+
+    #[test]
+    fn eval_prompt_summarizes_expression_title_and_url_safely() {
+        assert_eq!(summarize_snippet("  a\n\t\r  b  ", 10), "a b");
+        assert_eq!(summarize_snippet("abcde", 5), "abcde");
+        assert_eq!(summarize_snippet("abcde   ", 5), "abcde");
+        assert_eq!(summarize_snippet("abcdef", 5), "abcde…");
+        assert_eq!(summarize_snippet("abcde f", 5), "abcde…");
+        assert_eq!(summarize_snippet("hi\x1b[31mred", 20), "hi [31mred");
+        assert_eq!(summarize_snippet("   \n\t  ", 10), "");
+        assert_eq!(format_page_desc(&page("PID:1", 1, "https://a.test", "T")), "T — https://a.test");
+        assert_eq!(format_page_desc(&page("PID:1", 1, "", "Only Title")), "Only Title");
+        assert_eq!(format_page_desc(&page("PID:1", 1, "https://only.url", "")), "https://only.url");
+        ictl_l10n::with_lang(ictl_l10n::Lang::En, || {
+            assert_eq!(format_page_desc(&page("PID:1", 1, "", "")), "untitled page");
+        });
     }
 
     #[test]

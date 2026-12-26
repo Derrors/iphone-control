@@ -596,10 +596,11 @@ pub struct Daemon {
     /// Test-only mock device sink capturing `install:<path>` / `uninstall:<bid>` calls right at device submission.
     #[cfg(test)]
     pub(crate) test_device_ops: std::sync::Mutex<Option<Arc<std::sync::Mutex<Vec<String>>>>>,
-    /// Test-only interceptor for `Daemon::web_eval` so unit tests can exercise `Lane::Web` through `Daemon::handle`
+    /// Test-only Web Inspector backend (`list_pages` + `evaluate`) so unit tests exercise the full production
+    /// `Lane::Web` + `Daemon::web_eval` (`pick`, task confirmation gate, anti-TOCTOU check, and result formatting)
     /// without a real Web Inspector device.
     #[cfg(test)]
-    pub(crate) test_web_eval: std::sync::Mutex<Option<TestWebEvalHook>>,
+    pub(crate) test_web_eval: std::sync::Mutex<Option<TestWebBackend>>,
     /// Test-only interceptor for `Daemon::check_own_certificate` so cert-heal cooldown tests run without network calls.
     #[cfg(test)]
     pub(crate) test_check_own_cert: std::sync::Mutex<Option<TestCheckOwnCertHook>>,
@@ -615,8 +616,20 @@ pub struct Daemon {
 }
 
 #[cfg(test)]
-pub(crate) type TestWebEvalHook =
-    Arc<dyn Fn(&str, &str, Option<&str>) -> Result<String, crate::web::EvalError> + Send + Sync>;
+pub(crate) type TestWebListPagesFn =
+    dyn Fn() -> crate::error::Result<(Vec<ictl_webinspector::App>, Vec<ictl_webinspector::Page>)> + Send + Sync;
+
+#[cfg(test)]
+pub(crate) type TestWebEvalFn = dyn Fn(&ictl_webinspector::Page, &str, Duration) -> Result<ictl_webinspector::Eval, ictl_webinspector::Error>
+    + Send
+    + Sync;
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestWebBackend {
+    pub(crate) list_pages: Arc<TestWebListPagesFn>,
+    pub(crate) evaluate: Arc<TestWebEvalFn>,
+}
 
 #[cfg(test)]
 pub(crate) type TestCheckOwnCertHook = Arc<dyn Fn() -> Option<bool> + Send + Sync>;

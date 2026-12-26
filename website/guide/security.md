@@ -19,7 +19,7 @@ iphone-control 本质上是一个手机遥控器：能访问它的人，就能�
 - **不开网络端口。** 守护进程经 usbmuxd 或已授权的加密 Wi-Fi 通道直连手机；WDA 在 USB 上只监听手机回环（`127.0.0.1`），经 Wi-Fi 时只监听认证隧道内的手机地址，局域网其他设备无法直连 8100 / 9100。`wda-bridge`（仅 USB）和实时画面 `viewer` 都要显式开启，默认只绑 127.0.0.1（`viewer --lan` 也对局域网开放，走 HTTPS，仅放行回环/私网/链路本地/Tailscale 地址），浏览器里的其他网页借不了它们操作手机。`wda-bridge` 没有登录，本机任何用户都能用，用完就停。
 - **Wi-Fi TLS 公钥钉扎与按设备授权。** 无线控制必须先经 USB 显式逐台授权（`iphone-control wifi on`），离线也能随时 `wifi off <UDID>` 撤销。经 Wi-Fi 访问 lockdown 与各项服务时，守护进程会钉扎配对记录里的手机公钥并校验 TLS 握手签名，禁止未加密服务；若证书或公钥对不上，立即停用该设备的 Wi-Fi 控制并发送 `wifi-identity` 告警。Linux 上自发现（`ICTL_WIFI_DISCOVERY=self`）仅被动监听 Bonjour（不对外广播），只接受携带本机配对认证标签（`authTag`）的广播，连接仍由固定公钥 TLS 核验。
 - **控制台与 HTTP MCP 全量鉴权。** `viewer` 和同端口的 MCP（`/mcp`）对所有 HTTP 访问（含本机，防反向代理伪装本地）都强制令牌登录；浏览器使用服务端校验 30 天有效期的 `HttpOnly` HMAC Cookie（v3，已移除历史无过期 v1/v2 Cookie）。令牌存在数据目录 `viewer-tokens.json`（0600），`viewer token` 显示、`--new` 换掉；可建只读令牌（`viewer token add <名字> --read-only`），只能看不能操作，也不能调 `/mcp` 或触发自动解锁。错令牌全局限速每分钟 20 次（不挡正确令牌）。跨主机任务中 agent 只拿任务口令，只能为本任务操作手机，不能暂停、恢复或确认自己的任务；本机还经进程树（`SO_PEERCRED`、`/proc` / `libproc`）拦住 agent 自控。
-- **人工确认门控与内建 Runner 工具隔离。** AI 任务在执行点有三道守护进程强制门控：① 可通过 `--app` 限制允许的 App，越界自动挂起等待人工确认；② 任务内执行不可逆的 `iphone_uninstall_app` 时，无论是否限定了 `--app`，一律先请求人工确认；③ 默认开启 `IPHONE_CONTROL_GUARD_SENSITIVE`（设 `0`/`false`/`off` 可关闭），在点击、按名点击、长按、触摸按下、滑动/拖拽起点与连点序列命中疑似支付/购买、删除/清空、发送/发布等高危按钮（或无法读出元素树核验目标）时自动挂起等待人工确认。控制台内建 Runner 默认只暴露手机工具：Claude Code 禁用了内建工具、用户 MCP、用户/插件 hooks、斜杠命令/技能与自动记忆（保留用户登录与服务商配置）；Codex（要求 0.160.0 及以上）不读 `~/.codex/config.toml` 并关闭命令、文件、网页、浏览器、账号 App、插件、hooks、技能和子代理。
+- **人工确认门控与内建 Runner 工具隔离。** AI 任务在执行点有四道守护进程强制门控：① 可通过 `--app` 限制允许的 App，越界自动挂起等待人工确认；② 任务内执行不可逆的 `iphone_uninstall_app` 时，无论是否限定了 `--app`，一律先请求人工确认；③ 任务内执行任意网页脚本的 `iphone_web_eval` 时，无论是否限定了 `--app`，一律先定位唯一目标页面并在释放锁与准入凭证后发起单次人工确认（展示所属 App、越界提示、页面标题/URL 与表达式摘要，获批后复核页面身份（`app_id`、`id`、`host_bundle` 与 `url`）防漂移，且不将越界 App 加入白名单）；④ 默认开启 `IPHONE_CONTROL_GUARD_SENSITIVE`（设 `0`/`false`/`off` 可关闭），在点击、按名点击、长按、触摸按下、滑动/拖拽起点与连点序列命中疑似支付/购买、删除/清空、发送/发布等高危按钮（或无法读出元素树核验目标）时自动挂起等待人工确认。控制台内建 Runner 默认只暴露手机工具：Claude Code 禁用了内建工具、用户 MCP、用户/插件 hooks、斜杠命令/技能与自动记忆（保留用户登录与服务商配置）；Codex（要求 0.160.0 及以上）不读 `~/.codex/config.toml` 并关闭命令、文件、网页、浏览器、账号 App、插件、hooks、技能和子代理。
 - **不用 root。** 守护进程以你的普通用户身份作为用户服务运行，安装脚本拒绝以 root 运行。
 - **自动解锁默认关闭**，按设备独立存放密码与停用记录，输错一次即停用该设备。
 - **开发者工具默认关闭**。
@@ -29,8 +29,8 @@ iphone-control 本质上是一个手机遥控器：能访问它的人，就能�
 
 - **anisette 服务（只有用 WDA 时）。** 登录 Apple ID 默认用公共的第三方服务（`mac-ani.jkcoxson.com`）。它拿不到你的密码，但能看到你什么时候登录。介意的话自建 [anisette-v3-server](https://github.com/Dadoum/anisette-v3-server)，设 `ICTL_ANISETTE_URL`。
 - **用专门的 Apple ID（只有用 WDA 时）。** iOS 27 及以上的原生控制不用 Apple ID。主机被入侵时，专门的账号能把影响限制住。
-- **agent 用你的手在操作。** 它能发消息、付款、改设置。在普通非任务调用下，服务端对敏感操作的提醒只是指示而非强制；在 AI 任务中，守护进程会在执行点强制拦截 App 越界、任务内卸载 App 以及 `IPHONE_CONTROL_GUARD_SENSITIVE`（默认开启）识别到的支付/删除/发送高危按钮。但高危按钮识别属于基于控件文案的启发式分类，纯图形无文字按钮、非常规文案或修改账号/隐私设置等操作仍可能漏判，仍需依赖 agent 主动调用 `iphone_confirm` 补充把关。用户自己的全局指令文件（`~/.claude/CLAUDE.md`、`~/.codex/AGENTS.md`）仍可能被内建 Runner 读取。
-- **开发者工具开着时风险更大。** `iphone_web_eval` 能在任意可检查的页面（含 Safari 标签页）执行 JavaScript，读 cookie 和 localStorage，以已登录身份发请求；`iphone_install_app` 接受运行守护进程的机器上的任意路径；`iphone_uninstall_app` 会删除 App 及其数据；系统日志和崩溃报告会进入 agent 的上下文，可能含隐私。开关 `IPHONE_CONTROL_DEV_TOOLS` 只决定 MCP 提不提供这些工具，不是权限边界。用完就关。
+- **agent 用你的手在操作。** 它能发消息、付款、改设置。在普通非任务调用下，服务端对敏感操作的提醒只是指示而非强制；在 AI 任务中，守护进程会在执行点强制拦截 App 越界、任务内卸载 App、任务内执行 `iphone_web_eval` 以及 `IPHONE_CONTROL_GUARD_SENSITIVE`（默认开启）识别到的支付/删除/发送高危按钮。但高危按钮识别属于基于控件文案的启发式分类，纯图形无文字按钮、非常规文案或修改账号/隐私设置等操作仍可能漏判，仍需依赖 agent 主动调用 `iphone_confirm` 补充把关。用户自己的全局指令文件（`~/.claude/CLAUDE.md`、`~/.codex/AGENTS.md`）仍可能被内建 Runner 读取。
+- **开发者工具开着时风险更大。** `iphone_web_eval` 能在任意可检查的页面（含 Safari 标签页）执行 JavaScript，读 cookie 和 localStorage，以已登录身份发请求（在 AI 任务内无论是否限定 `--app` 均强制逐次人工确认；非任务调用仍直接执行）；`iphone_install_app` 接受运行守护进程的机器上的任意路径；`iphone_uninstall_app` 会删除 App 及其数据；系统日志和崩溃报告会进入 agent 的上下文，可能含隐私。开关 `IPHONE_CONTROL_DEV_TOOLS` 只决定 MCP 提不提供这些工具，不是权限边界。用完就关。
 
 ## 免责声明
 

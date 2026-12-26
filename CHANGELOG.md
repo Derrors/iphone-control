@@ -6,6 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Viewer LAN HTTPS (`viewer --lan`)**: The viewer now generates a persistent local self-signed root CA (`viewer-tls/cert.pem`) and signs dynamic server leaf certificates from it whenever host LAN IPv4 addresses change, so future DHCP renewals work without restarting the viewer or re-trusting certificates. Upgrading once from older single-leaf certificates replaces `viewer-tls/cert.pem` with the new local root CA (and deletes legacy `viewer-tls/key.pem` and `viewer-tls/names.json`), so remote clients using `--ca` or browsers that previously pinned the old leaf certificate need to trust the new `cert.pem` once.
+
 ### New
 
 - Programs that show the phone in a window can now pass on what you type key by key, shortcuts included, through the control socket's new `keys` request (iOS 27 and later) (#433).

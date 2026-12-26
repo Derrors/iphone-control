@@ -1,4 +1,4 @@
-//! HTTPS for the control page opened from the local network (docs/task-control.md 7.1, item 4).
+//! HTTPS for the control page opened from the local network (docs/task-control.md 7.1, item 4; D32).
 //!
 //! Browsers only offer WebCodecs (and some other APIs) in a secure context: HTTPS, or `localhost`. Opened at
 //! `http://<LAN address>` the page can't decode H.264 or the phone's HEVC and falls back to MJPEG, and everything,
@@ -6,22 +6,23 @@
 //! the first byte of a connection tells (a TLS handshake starts with 0x16, an HTTP request with a letter). Plain
 //! HTTP stays for `127.0.0.1`; from the network it is redirected to HTTPS.
 //!
-//! The certificate is the user's (`--tls-cert`, `--tls-key`: mkcert, `tailscale cert`, an internal CA), or one made
-//! here, self-signed, kept in the data directory and reused, so the browser asks once rather than every start. Its
-//! SHA-256 fingerprint is printed, to check against the browser's warning the first time. A new name or address
-//! (DHCP gave the machine another one) makes a new certificate that also covers the old ones, with the same key.
+//! The certificate is the user's (`--tls-cert`, `--tls-key`: mkcert, `tailscale cert`, an internal CA), or issued by
+//! a persistent local self-signed root CA kept in `<data_dir>/viewer-tls/ca.pem` (0600) and exported to `cert.pem`
+//! (0644) for remote `--ca` clients and browsers to trust once. The server leaf certificate (`bundle.pem`, 0600) is
+//! signed by that local root CA with a dedicated leaf keypair and dynamic SANs covering localhost, hostnames,
+//! `--lan-host`, and current NIC IPv4 addresses. When `lan::Access` discovers a new local IPv4 address at runtime,
+//! `Tls::accept` hot-resigns `bundle.pem` under the unchanged local root CA without restarting the viewer or changing
+//! `cert.pem`.
 //!
-//! The certificate made here is every instance's (docs/dev/multi-instance-plan.md 4.7): one file, `bundle.pem`, holds
-//! the certificate, its key and the names it covers, 0600 from the moment it is made, replaced whole under
-//! `viewer-tls.lock`; a viewer reading it gets one whole set, never one round's key with another's certificate. Each
-//! new TLS connection looks at it (time, size, inode) and takes a new one another viewer wrote; one that doesn't load
-//! is left for the next connection (at most once a second), the certificate of before still served. The three files
-//! of before (`cert.pem`, `key.pem`, `names.json`) are still written, under the same lock and in #218's order, for an
-//! older version; this one doesn't read them, but takes them over once, when there is no bundle yet.
+//! All `viewer-tls/` files are shared across instances on one host (docs/dev/multi-instance-plan.md 4.7) and updated
+//! atomically under `viewer-tls.lock`. Legacy `key.pem` and `names.json` from older versions are read once for SAN
+//! preservation during one-way upgrade and then actively removed once `ca.pem`, `bundle.pem`, and `cert.pem` are on
+//! disk (D26 / B10-tls).
 //!
 //! Not a login: anyone who can reach the page can still use it.
 
 use std::io;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -36,19 +37,26 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
-/// Days a made certificate is valid: under Apple's 825-day limit for TLS server certificates
+/// Days the persistent local root CA is valid (~10 years)
+const CA_VALID_DAYS: u64 = 3650;
+/// A local root CA this close to expiry is rotated
+const CA_RENEW_DAYS: u64 = 90;
+const CA_CN: &str = "iphone-control viewer Root CA";
+const LEAF_CN: &str = "iphone-control viewer";
+/// Days a made leaf certificate is valid: under Apple's 825-day limit for TLS server certificates
 const VALID_DAYS: u64 = 800;
-/// A made certificate this close to its end is made again
+/// A made leaf certificate this close to its end is re-signed
 const RENEW_DAYS: u64 = 30;
 const DAY: u64 = 24 * 60 * 60;
 /// A TLS record starts with its content type; 22 is a handshake (the client's hello)
 const HANDSHAKE: u8 = 0x16;
 /// For the first byte and for the handshake: a connection that says nothing is dropped
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Under the data directory: the certificate made here
+/// Under the data directory: the local root CA and dynamic leaf certificate made here
 const DIR: &str = "viewer-tls";
+const CA_BUNDLE: &str = "ca.pem";
 const BUNDLE: &str = "bundle.pem";
-/// Beside [`DIR`], held while the certificate made here is written
+/// Beside [`DIR`], held while the CA or leaf certificate made here is written
 const LOCK: &str = "viewer-tls.lock";
 /// A bundle that didn't load is tried again no sooner than this
 const RELOAD_EVERY: Duration = Duration::from_secs(1);
@@ -89,15 +97,31 @@ impl Setting {
             _ => bail!(ictl_l10n::tr!("--tls-cert 和 --tls-key 要一起给", "--tls-cert and --tls-key go together")),
         }
     }
+
+    /// Like [`Self::load`], attaching `access` so the made leaf certificate hot-resigns under the persistent local
+    /// root CA whenever `access` discovers a new host LAN IPv4 address at runtime (B7).
+    pub(crate) fn load_for_access(&self, data_dir: &Path, access: crate::lan::Access) -> anyhow::Result<Tls> {
+        match (&self.cert, &self.key) {
+            (Some(c), Some(k)) => Tls::from_files(c, k),
+            (None, None) => Tls::made_for_access(data_dir, access),
+            _ => bail!(ictl_l10n::tr!("--tls-cert 和 --tls-key 要一起给", "--tls-cert and --tls-key go together")),
+        }
+    }
 }
 
 pub struct Tls {
     serving: std::sync::RwLock<Serving>,
+    /// Data directory root holding `viewer-tls/` for made certificates; `None` for user-provided files
+    data_dir: Option<PathBuf>,
     /// The bundle followed for a new certificate (the one made here); `None`: the user's, loaded once
     bundle: Option<PathBuf>,
-    /// The certificate's file (a remote client's `--ca` is a copy of it)
+    /// Optional live LAN access handle whose dynamically discovered IPv4s trigger hot leaf SAN re-signing
+    access: Option<crate::lan::Access>,
+    /// Coalesces concurrent hot-resign / reload attempts inside one viewer process
+    refresh_lock: tokio::sync::Mutex<()>,
+    /// The certificate's file (for made certs: the persistent local root CA exported to `cert.pem` for `--ca`)
     pub cert: PathBuf,
-    /// Made here (self-signed): browsers warn the first time
+    /// Made here (issued by the local root CA): browsers warn until `cert.pem` is trusted
     pub made: bool,
 }
 
@@ -105,9 +129,13 @@ pub struct Tls {
 struct Serving {
     acceptor: tokio_rustls::TlsAcceptor,
     fingerprint: String,
+    ca_fingerprint: Option<String>,
+    names: Vec<String>,
     /// The bundle's (modified, length, inode) it was loaded from
     stamp: Option<(SystemTime, u64, u64)>,
     tried: std::time::Instant,
+    /// When a hot-resign attempt failed (e.g. read-only disk), throttle subsequent retries to `RELOAD_EVERY`.
+    resign_failed_at: Option<std::time::Instant>,
 }
 
 impl Tls {
@@ -116,78 +144,185 @@ impl Tls {
         let c = std::fs::read(cert).with_context(|| cert.display().to_string())?;
         let k = std::fs::read(key).with_context(|| key.display().to_string())?;
         let (acceptor, fingerprint) = acceptor(&c, &k, cert)?;
-        let serving = Serving { acceptor, fingerprint, stamp: None, tried: std::time::Instant::now() };
-        Ok(Self { serving: std::sync::RwLock::new(serving), bundle: None, cert: cert.to_owned(), made: false })
+        let serving = Serving {
+            acceptor,
+            fingerprint,
+            ca_fingerprint: None,
+            names: Vec::new(),
+            stamp: None,
+            tried: std::time::Instant::now(),
+            resign_failed_at: None,
+        };
+        Ok(Self {
+            serving: std::sync::RwLock::new(serving),
+            data_dir: None,
+            bundle: None,
+            access: None,
+            refresh_lock: tokio::sync::Mutex::new(()),
+            cert: cert.to_owned(),
+            made: false,
+        })
     }
 
     /// The certificate made here, made (again) when there is none, it doesn't cover all of `names`, or it ends soon
     pub fn made(data_dir: &Path, names: &[String]) -> anyhow::Result<Self> {
-        Self::made_at(data_dir, names, std::time::Instant::now())
+        Self::made_at(data_dir, names, None, std::time::Instant::now())
     }
 
-    fn made_at(data_dir: &Path, names: &[String], tried: std::time::Instant) -> anyhow::Result<Self> {
+    /// Like [`Self::made`], binding `access` so newly discovered LAN IPv4 addresses trigger hot leaf SAN re-signing
+    /// under the persistent local root CA without restarting the viewer.
+    pub(crate) fn made_for_access(data_dir: &Path, access: crate::lan::Access) -> anyhow::Result<Self> {
+        let names = access.names();
+        Self::made_at(data_dir, &names, Some(access), std::time::Instant::now())
+    }
+
+    fn made_at(
+        data_dir: &Path,
+        names: &[String],
+        access: Option<crate::lan::Access>,
+        tried: std::time::Instant,
+    ) -> anyhow::Result<Self> {
         let dir = data_dir.join(DIR);
-        let pem = ensure_made(data_dir, names, now())?;
+        let out = ensure_made(data_dir, names, now())?;
         let bundle = dir.join(BUNDLE);
-        let (acceptor, fingerprint) = acceptor(&pem, &pem, &bundle)?;
-        let serving = Serving { acceptor, fingerprint, stamp: stamp(&bundle), tried };
+        let (acceptor, fingerprint) = acceptor(&out.bundle_pem, &out.bundle_pem, &bundle)?;
+        let serving = Serving {
+            acceptor,
+            fingerprint,
+            ca_fingerprint: Some(out.ca_fingerprint),
+            names: out.names,
+            stamp: stamp(&bundle),
+            tried,
+            resign_failed_at: None,
+        };
         Ok(Self {
             serving: std::sync::RwLock::new(serving),
+            data_dir: Some(data_dir.to_owned()),
             bundle: Some(bundle),
+            access,
+            refresh_lock: tokio::sync::Mutex::new(()),
             cert: dir.join("cert.pem"),
             made: true,
         })
     }
 
-    /// SHA-256 of the certificate served now, as browsers show it (`AB:CD:…`)
+    /// SHA-256 of the leaf certificate served now, as browsers show it (`AB:CD:…`)
     pub fn fingerprint(&self) -> String {
         self.serving.read().unwrap_or_else(|p| p.into_inner()).fingerprint.clone()
     }
 
-    /// The certificate another viewer wrote since, taken; one that doesn't load is tried again later.
-    /// Offloads blocking filesystem stat/read and PEM parsing to a blocking thread so async workers never stall.
-    async fn reload(&self) {
-        self.reload_at(std::time::Instant::now()).await;
+    /// SHA-256 of the persistent local root CA (`cert.pem`), `None` for user-provided certificates
+    pub fn ca_fingerprint(&self) -> Option<String> {
+        self.serving.read().unwrap_or_else(|p| p.into_inner()).ca_fingerprint.clone()
     }
 
-    async fn reload_at(&self, at: std::time::Instant) {
-        let Some(bundle) = self.bundle.clone() else { return };
-        let prev_stamp = {
+    /// Refreshes the served leaf certificate: hot-resigns under the local root CA when `access` discovered a new
+    /// local IPv4 address not yet in the served leaf's SANs, or reloads `bundle.pem` written by another viewer.
+    /// Offloads blocking filesystem/crypto work to a blocking thread so async workers never stall.
+    async fn reload(&self, local_ip: Option<IpAddr>) {
+        self.reload_at(std::time::Instant::now(), local_ip).await;
+    }
+
+    async fn reload_at(&self, at: std::time::Instant, local_ip: Option<IpAddr>) {
+        let (Some(data_dir), Some(bundle)) = (self.data_dir.clone(), self.bundle.clone()) else { return };
+        let live_names = self.access.as_ref().map(|a| a.names_for_tls(local_ip));
+        let should_run = |s: &Serving| -> (bool, bool) {
+            let missing_name = live_names.as_ref().is_some_and(|ns| ns.iter().any(|n| !s.names.contains(n)));
+            let resign_throttled =
+                s.resign_failed_at.is_some_and(|failed_at| at.saturating_duration_since(failed_at) < RELOAD_EVERY);
+            let want_resign = missing_name && !resign_throttled;
+            let want_reload = !missing_name && at.saturating_duration_since(s.tried) >= RELOAD_EVERY;
+            (want_resign, want_reload)
+        };
+        {
             let s = self.serving.read().unwrap_or_else(|p| p.into_inner());
-            if at.saturating_duration_since(s.tried) < RELOAD_EVERY {
+            let (want_resign, want_reload) = should_run(&s);
+            if !want_resign && !want_reload {
                 return;
             }
-            s.stamp
+        }
+        let _single_flight = self.refresh_lock.lock().await;
+        let (want_resign, prev_stamp) = {
+            let s = self.serving.read().unwrap_or_else(|p| p.into_inner());
+            let (want_resign, want_reload) = should_run(&s);
+            if !want_resign && !want_reload {
+                return;
+            }
+            (want_resign, s.stamp)
         };
         let bundle_for_log = bundle.clone();
-        let loaded = tokio::task::spawn_blocking(move || {
-            let now_stamp = stamp(&bundle);
-            if now_stamp == prev_stamp {
-                return Ok(None);
-            }
-            let pem = std::fs::read(&bundle).map_err(anyhow::Error::from)?;
-            let (acc, fp) = acceptor(&pem, &pem, &bundle)?;
-            Ok::<_, anyhow::Error>(Some((acc, fp, now_stamp)))
-        })
-        .await;
+        let loaded = if want_resign {
+            let wanted = live_names.unwrap_or_default();
+            tokio::task::spawn_blocking(move || {
+                let out = ensure_made(&data_dir, &wanted, now())?;
+                let (acc, fp) = acceptor(&out.bundle_pem, &out.bundle_pem, &bundle)?;
+                Ok::<_, anyhow::Error>(Some((acc, fp, Some(out.ca_fingerprint), out.names, stamp(&bundle), true)))
+            })
+            .await
+        } else {
+            tokio::task::spawn_blocking(move || {
+                let now_stamp = stamp(&bundle);
+                if now_stamp == prev_stamp {
+                    return Ok(None);
+                }
+                let pem = std::fs::read(&bundle).map_err(anyhow::Error::from)?;
+                let parsed = Bundle::parse(&pem);
+                let (acc, fp) = acceptor(&pem, &pem, &bundle)?;
+                let (ca_fp, names) = match parsed {
+                    Some(b) => ((!b.made.ca_fingerprint.is_empty()).then_some(b.made.ca_fingerprint), b.made.names),
+                    None => (None, Vec::new()),
+                };
+                Ok::<_, anyhow::Error>(Some((acc, fp, ca_fp, names, now_stamp, false)))
+            })
+            .await
+        };
         let mut s = self.serving.write().unwrap_or_else(|p| p.into_inner());
         s.tried = at;
         match loaded {
-            Ok(Ok(Some((acceptor, fingerprint, now_stamp)))) => {
+            Ok(Ok(Some((acceptor, fingerprint, ca_fp, names, now_stamp, resigned_here)))) => {
                 if fingerprint != s.fingerprint {
-                    tracing::info!(
-                        "{}",
-                        ictl_l10n::log_trf!(
-                            "控制台证书换了（别的控制台写的），SHA-256 指纹 {fingerprint}",
-                            "The viewer's certificate changed (written by another viewer), SHA-256 fingerprint {fingerprint}"
-                        )
-                    );
+                    if resigned_here {
+                        tracing::info!(
+                            "{}",
+                            ictl_l10n::log_trf!(
+                                "检测到新局域网地址，已用本机根 CA 热重签控制台叶子证书（SHA-256 指纹 {fingerprint}，根 CA 未变）",
+                                "Detected new LAN address; hot-resigned viewer leaf certificate under local root CA (SHA-256 fingerprint {fingerprint}, root CA unchanged)"
+                            )
+                        );
+                    } else {
+                        tracing::info!(
+                            "{}",
+                            ictl_l10n::log_trf!(
+                                "控制台证书换了（别的控制台写的），SHA-256 指纹 {fingerprint}",
+                                "The viewer's certificate changed (written by another viewer), SHA-256 fingerprint {fingerprint}"
+                            )
+                        );
+                    }
                 }
-                (s.acceptor, s.fingerprint, s.stamp) = (acceptor, fingerprint, now_stamp);
+                s.acceptor = acceptor;
+                s.fingerprint = fingerprint;
+                if ca_fp.is_some() {
+                    s.ca_fingerprint = ca_fp;
+                }
+                if !names.is_empty() {
+                    s.names = names;
+                }
+                s.stamp = now_stamp;
+                s.resign_failed_at = None;
             }
             Ok(Ok(None)) => {}
-            Ok(Err(e)) => tracing::warn!("{}: {e}", bundle_for_log.display()),
-            Err(e) => tracing::warn!("TLS bundle reload task failed: {e}"),
+            Ok(Err(e)) => {
+                if want_resign {
+                    s.resign_failed_at = Some(at);
+                }
+                tracing::warn!("{}: {e}", bundle_for_log.display());
+            }
+            Err(e) => {
+                if want_resign {
+                    s.resign_failed_at = Some(at);
+                }
+                tracing::warn!("TLS bundle reload task failed: {e}");
+            }
         }
     }
 
@@ -199,7 +334,8 @@ impl Tls {
         if n == 0 || first[0] != HANDSHAKE {
             return Ok(Conn::Plain(tcp));
         }
-        self.reload().await;
+        let local_ip = tcp.local_addr().ok().map(|a| a.ip());
+        self.reload(local_ip).await;
         let acceptor = self.serving.read().unwrap_or_else(|p| p.into_inner()).acceptor.clone();
         let s = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await.map_err(timed_out)??;
         Ok(Conn::Tls(Box::new(s)))
@@ -241,7 +377,7 @@ fn stamp(p: &Path) -> Option<(SystemTime, u64, u64)> {
     Some((m.modified().ok()?, m.len(), ictl_fs::unixfs::open_file_id(&f).ok()?.1))
 }
 
-/// The fingerprint of the certificate made here, if there is one (for `service status`)
+/// The fingerprint of the leaf certificate served here, if there is one (for `service status`)
 pub fn made_fingerprint(data_dir: &Path) -> Option<String> {
     let dir = data_dir.join(DIR);
     let pem = std::fs::read(dir.join(BUNDLE)).or_else(|_| std::fs::read(dir.join("cert.pem"))).ok()?;
@@ -257,20 +393,158 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// What a made certificate covers: `names.json` of before, and the header of the bundle
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+fn random_serial_bytes() -> anyhow::Result<[u8; 16]> {
+    use ring::rand::SecureRandom as _;
+    let mut bytes = [0u8; 16];
+    ring::rand::SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("CSPRNG failed generating X.509 serial number"))?;
+    // Clear MSB so X.509 ASN.1 INTEGER is strictly positive, and set LSB so it is never zero.
+    bytes[0] &= 0x7f;
+    bytes[15] |= 0x01;
+    Ok(bytes)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    if s.is_empty() || !s.is_ascii() || (s.len() & 1) != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+}
+
+fn extract_pem_sections(text: &str, kind: &str) -> Vec<Vec<u8>> {
+    let (begin, end) = (format!("-----BEGIN {kind}-----"), format!("-----END {kind}-----"));
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(&begin) {
+        let after_begin = &rest[start..];
+        let Some(end_pos) = after_begin.find(&end) else { break };
+        let stop = end_pos + end.len();
+        out.push(format!("{}\n", &after_begin[..stop]).into_bytes());
+        rest = &after_begin[stop..];
+    }
+    out
+}
+
+fn extract_pem_section(text: &str, kind: &str) -> Option<Vec<u8>> {
+    extract_pem_sections(text, kind).into_iter().next()
+}
+
+/// Header metadata for the persistent local root CA (`ca.pem`).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct CaMeta {
+    not_before: u64,
+    not_after: u64,
+    serial_hex: String,
+    cn: String,
+}
+
+const CA_LINE: &str = "iphone-control viewer ca: ";
+
+struct CaBundle {
+    meta: CaMeta,
+    cert: Vec<u8>,
+    key: Vec<u8>,
+    fingerprint: String,
+}
+
+impl CaBundle {
+    fn render(&self) -> anyhow::Result<Vec<u8>> {
+        let mut out = format!("{CA_LINE}{}\n", serde_json::to_string(&self.meta)?).into_bytes();
+        out.extend_from_slice(&self.cert);
+        out.extend_from_slice(&self.key);
+        Ok(out)
+    }
+
+    fn parse(pem: &[u8], path: &Path) -> Option<Self> {
+        let text = std::str::from_utf8(pem).ok()?;
+        let meta: CaMeta = serde_json::from_str(text.lines().next()?.strip_prefix(CA_LINE)?).ok()?;
+        decode_hex(&meta.serial_hex)?;
+        let cert = extract_pem_section(text, "CERTIFICATE")?;
+        let key = extract_pem_section(text, "PRIVATE KEY")?;
+        // Verify the CA keypair parses for rcgen signing and matches the stored CA certificate cryptographically.
+        let key_str = std::str::from_utf8(&key).ok()?;
+        rcgen::KeyPair::from_pem(key_str).ok()?;
+        let (_, fp) = acceptor(&cert, &key, path).ok()?;
+        Some(Self { meta, cert, key, fingerprint: fp })
+    }
+
+    fn is_valid(&self, now: u64) -> bool {
+        self.meta.not_after > now + CA_RENEW_DAYS * DAY
+    }
+}
+
+fn ca_cert_params(meta: &CaMeta) -> anyhow::Result<rcgen::CertificateParams> {
+    let mut p = rcgen::CertificateParams::new(Vec::<String>::new())?;
+    let (y, m, d) = ymd(meta.not_before);
+    p.not_before = rcgen::date_time_ymd(y, m, d);
+    let (y, m, d) = ymd(meta.not_after);
+    p.not_after = rcgen::date_time_ymd(y, m, d);
+    p.distinguished_name = rcgen::DistinguishedName::new();
+    p.distinguished_name.push(rcgen::DnType::CommonName, meta.cn.as_str());
+    p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+    p.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign, rcgen::KeyUsagePurpose::CrlSign];
+    let serial_bytes = decode_hex(&meta.serial_hex).ok_or_else(|| anyhow::anyhow!("invalid CA serial hex"))?;
+    p.serial_number = Some(rcgen::SerialNumber::from_slice(&serial_bytes));
+    Ok(p)
+}
+
+/// Loads or creates the persistent local root CA (`viewer-tls/ca.pem`, mode 0600). Caller must hold `viewer-tls.lock`.
+fn ensure_ca(dir: &Path, now: u64) -> anyhow::Result<CaBundle> {
+    let ca_f = dir.join(CA_BUNDLE);
+    if let Ok(bytes) = std::fs::read(&ca_f)
+        && let Some(ca) = CaBundle::parse(&bytes, &ca_f)
+        && ca.is_valid(now)
+    {
+        return Ok(ca);
+    }
+    let serial_bytes = random_serial_bytes()?;
+    let meta = CaMeta {
+        not_before: now.saturating_sub(DAY),
+        not_after: now + CA_VALID_DAYS * DAY,
+        serial_hex: encode_hex(&serial_bytes),
+        cn: CA_CN.to_owned(),
+    };
+    let params = ca_cert_params(&meta)?;
+    let key = rcgen::KeyPair::generate()?;
+    let cert = params.self_signed(&key)?;
+    let fp = fingerprint(cert.der());
+    let ca = CaBundle {
+        meta,
+        cert: cert.pem().replace("\r\n", "\n").into_bytes(),
+        key: key.serialize_pem().replace("\r\n", "\n").into_bytes(),
+        fingerprint: fp,
+    };
+    let rendered = ca.render()?;
+    ictl_fs::write_atomic_path_existing(&ca_f, &rendered, 0o600)?;
+    Ok(ca)
+}
+
+/// What a made leaf certificate covers: header of `bundle.pem`
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 struct Made {
     names: Vec<String>,
     not_after: u64,
+    /// SHA-256 fingerprint of the local root CA that signed this leaf (`""` in legacy single-leaf bundles)
+    #[serde(default)]
+    ca_fingerprint: String,
+    /// Hex-encoded 128-bit cryptographic random leaf serial number (prevents same-second `(issuer, serial)` reuse)
+    #[serde(default)]
+    serial_hex: String,
 }
 
 /// The bundle's header line that holds [`Made`] (text outside a PEM block is left alone by readers)
 const MADE_LINE: &str = "iphone-control viewer certificate: ";
 
-/// A bundle: what it covers, its certificate (PEM) and its key (PEM)
+/// A leaf bundle: what it covers, its `[leaf_cert, ca_cert]` PEM chain, and its leaf private key (PEM)
 struct Bundle {
     made: Made,
     cert: Vec<u8>,
+    ca_cert: Option<Vec<u8>>,
     key: Vec<u8>,
 }
 
@@ -278,6 +552,9 @@ impl Bundle {
     fn render(&self) -> anyhow::Result<Vec<u8>> {
         let mut out = format!("{MADE_LINE}{}\n", serde_json::to_string(&self.made)?).into_bytes();
         out.extend_from_slice(&self.cert);
+        if let Some(ca) = &self.ca_cert {
+            out.extend_from_slice(ca);
+        }
         out.extend_from_slice(&self.key);
         Ok(out)
     }
@@ -285,113 +562,124 @@ impl Bundle {
     fn parse(pem: &[u8]) -> Option<Self> {
         let text = std::str::from_utf8(pem).ok()?;
         let made = serde_json::from_str(text.lines().next()?.strip_prefix(MADE_LINE)?).ok()?;
-        let section = |kind: &str| {
-            let (begin, end) = (format!("-----BEGIN {kind}-----"), format!("-----END {kind}-----"));
-            let start = text.find(&begin)?;
-            let stop = start + text[start..].find(&end)? + end.len();
-            Some(format!("{}\n", &text[start..stop]).into_bytes())
+        let certs = extract_pem_sections(text, "CERTIFICATE");
+        let cert = certs.first()?.clone();
+        let ca_cert = match certs.len() {
+            1 => None,
+            2 => Some(certs[1].clone()),
+            _ => return None,
         };
-        Some(Self { made, cert: section("CERTIFICATE")?, key: section("PRIVATE KEY")? })
+        Some(Self { made, cert, ca_cert, key: extract_pem_section(text, "PRIVATE KEY")? })
     }
 
-    fn covers(&self, names: &[String], now: u64) -> bool {
-        names.iter().all(|n| self.made.names.contains(n)) && self.made.not_after > now + RENEW_DAYS * DAY
+    fn covers(&self, names: &[String], ca: &CaBundle, now: u64) -> bool {
+        !ca.fingerprint.is_empty()
+            && self.made.ca_fingerprint == ca.fingerprint
+            && self.ca_cert.as_deref() == Some(ca.cert.as_slice())
+            && names.iter().all(|n| self.made.names.contains(n))
+            && self.made.not_after > now + RENEW_DAYS * DAY
     }
 }
 
-/// The bundle made here (PEM: certificate and key), made now if needed: with the lock held, so two viewers starting at
-/// once make one, and each reads a whole one
-fn ensure_made(data_dir: &Path, names: &[String], now: u64) -> anyhow::Result<Vec<u8>> {
-    use ictl_fs::unixfs::DirBuilderExt;
+struct MadeOutput {
+    bundle_pem: Vec<u8>,
+    names: Vec<String>,
+    ca_fingerprint: String,
+}
+
+/// Ensures the persistent local root CA (`ca.pem`), a CA-signed leaf certificate chain (`bundle.pem`) covering `names`,
+/// and the exported root CA certificate (`cert.pem` for `--ca`) are atomically persisted under `viewer-tls.lock`, and
+/// removes any legacy `key.pem` / `names.json` files (B7 + B10-tls).
+fn ensure_made(data_dir: &Path, names: &[String], now: u64) -> anyhow::Result<MadeOutput> {
     let dir = data_dir.join(DIR);
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-    // the mode alone isn't kept on Windows
-    if cfg!(windows) {
-        ictl_fs::ensure_private_dir(&dir)?;
-    }
+    ictl_fs::ensure_private_dir(&dir)?;
     // waited for: a certificate is made in milliseconds
     let _lock = ictl_fs::FileLock::lock_exclusive(&data_dir.join(LOCK))?;
+    let ca = ensure_ca(&dir, now)?;
     let bundle_f = dir.join(BUNDLE);
-    let current = std::fs::read(&bundle_f).ok().and_then(|b| Bundle::parse(&b)).or_else(|| legacy(&dir));
+    let current = std::fs::read(&bundle_f)
+        .ok()
+        .and_then(|b| Bundle::parse(&b))
+        .filter(|b| acceptor(&b.cert, &b.key, &bundle_f).is_ok());
     if let Some(b) = &current
-        && b.covers(names, now)
+        && b.covers(names, &ca, now)
+        && let Ok(pem) = b.render()
+        && acceptor(&pem, &pem, &bundle_f).is_ok()
     {
-        let pem = b.render()?;
-        if std::fs::read(&bundle_f).ok().as_deref() != Some(&pem[..]) {
-            // the older version's pair, taken over once
-            ictl_fs::write_atomic_path_existing(&bundle_f, &pem, 0o600)?;
-        }
-        // the three files exported from it (`cert.pem` is what a remote `--ca` copies): written again when a stop
-        // after the bundle left them out of date
-        export(&dir, b)?;
-        return Ok(pem);
+        export_ca_and_cleanup_legacy(&dir, &ca)?;
+        return Ok(MadeOutput { bundle_pem: pem, names: b.made.names.clone(), ca_fingerprint: ca.fingerprint });
     }
-    // the names it had stay: a page opened at an old address keeps working; so does the key
-    let mut all: Vec<String> = current.as_ref().map(|b| b.made.names.clone()).unwrap_or_default();
+    // Preserve previously covered names across SAN growth and one-way upgrade from legacy `names.json` / old bundles.
+    let mut all: Vec<String> =
+        current.as_ref().map(|b| b.made.names.clone()).or_else(|| legacy_names(&dir)).unwrap_or_default();
     for n in names {
         if !all.contains(n) {
             all.push(n.clone());
         }
     }
     let not_after = now + VALID_DAYS * DAY;
+    let prev_serial_hex = current.as_ref().map(|b| b.made.serial_hex.as_str()).unwrap_or("");
+    let mut serial_bytes = random_serial_bytes()?;
+    while encode_hex(&serial_bytes) == prev_serial_hex {
+        serial_bytes = random_serial_bytes()?;
+    }
+    let serial_hex = encode_hex(&serial_bytes);
     let mut p = rcgen::CertificateParams::new(all.clone())?;
     let (y, m, d) = ymd(now.saturating_sub(DAY));
     p.not_before = rcgen::date_time_ymd(y, m, d);
     let (y, m, d) = ymd(not_after);
     p.not_after = rcgen::date_time_ymd(y, m, d);
     p.distinguished_name = rcgen::DistinguishedName::new();
-    p.distinguished_name.push(rcgen::DnType::CommonName, "iphone-control viewer");
+    p.distinguished_name.push(rcgen::DnType::CommonName, LEAF_CN);
+    p.is_ca = rcgen::IsCa::ExplicitNoCa;
+    p.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
     p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-    // a new certificate under the same name gets a new serial number (Firefox refuses a reused one)
-    p.serial_number = Some(rcgen::SerialNumber::from(now.max(1)));
-    // ECDSA P-256, the same key type rcgen 0.12 made; the one there was, kept
-    let kept = current.as_ref().and_then(|b| rcgen::KeyPair::from_pem(std::str::from_utf8(&b.key).ok()?).ok());
-    let key = match kept {
+    // 128-bit cryptographic random serial so even same-second dynamic SAN re-signs never collide in Firefox/NSS.
+    p.serial_number = Some(rcgen::SerialNumber::from_slice(&serial_bytes));
+    // Reuse an existing CA-signed leaf keypair across SAN updates; never reuse legacy `key.pem` or the CA's key.
+    let kept_leaf = current
+        .as_ref()
+        .filter(|b| !b.made.ca_fingerprint.is_empty())
+        .and_then(|b| rcgen::KeyPair::from_pem(std::str::from_utf8(&b.key).ok()?).ok());
+    let leaf_key = match kept_leaf {
         Some(k) => k,
         None => rcgen::KeyPair::generate()?,
     };
-    let cert = p.self_signed(&key)?;
+    let ca_params = ca_cert_params(&ca.meta)?;
+    let ca_key = rcgen::KeyPair::from_pem(std::str::from_utf8(&ca.key)?)?;
+    let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+    let cert = p.signed_by(&leaf_key, &issuer)?;
     let b = Bundle {
-        made: Made { names: all, not_after },
+        made: Made { names: all.clone(), not_after, ca_fingerprint: ca.fingerprint.clone(), serial_hex },
         // rcgen ends lines with CRLF on Windows, which `parse` of what was rendered doesn't give back
         cert: cert.pem().replace("\r\n", "\n").into_bytes(),
-        key: key.serialize_pem().replace("\r\n", "\n").into_bytes(),
+        ca_cert: Some(ca.cert.clone()),
+        key: leaf_key.serialize_pem().replace("\r\n", "\n").into_bytes(),
     };
     let pem = b.render()?;
     ictl_fs::write_atomic_path_existing(&bundle_f, &pem, 0o600)?;
-    export(&dir, &b)?;
-    Ok(pem)
+    export_ca_and_cleanup_legacy(&dir, &ca)?;
+    Ok(MadeOutput { bundle_pem: pem, names: all, ca_fingerprint: ca.fingerprint })
 }
 
-/// The bundle's three files of before (`key.pem`, `cert.pem`, `names.json`), written when they aren't the bundle's,
-/// in #218's order: names.json is what makes that pair reused by an older version, gone first and written last, so a
-/// stop halfway is made again rather than failing to load. With the TLS lock held
-fn export(dir: &Path, b: &Bundle) -> anyhow::Result<()> {
-    let meta_f = dir.join("names.json");
-    let same = std::fs::read(dir.join("key.pem")).ok().as_deref() == Some(&b.key[..])
-        && std::fs::read(dir.join("cert.pem")).ok().as_deref() == Some(&b.cert[..])
-        && std::fs::read(&meta_f).ok().and_then(|m| serde_json::from_slice::<Made>(&m).ok()).as_ref() == Some(&b.made);
-    if same {
-        return Ok(());
+/// Exports the persistent local root CA to `cert.pem` (0644, for remote `--ca` and browsers) and actively deletes
+/// legacy `key.pem` and `names.json` once `ca.pem`, `bundle.pem`, and `cert.pem` are safely persisted (B10-tls / D26).
+/// Caller must hold `viewer-tls.lock`.
+fn export_ca_and_cleanup_legacy(dir: &Path, ca: &CaBundle) -> anyhow::Result<()> {
+    let cert_f = dir.join("cert.pem");
+    if std::fs::read(&cert_f).ok().as_deref() != Some(&ca.cert[..]) {
+        ictl_fs::write_atomic_path_existing(&cert_f, &ca.cert, 0o644)?;
     }
-    match std::fs::remove_file(&meta_f) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
+    for legacy_file in ["key.pem", "names.json"] {
+        ictl_fs::remove(dir, legacy_file)?;
     }
-    // Key file is created as 0o600 from birth (temp file beside target, synced and renamed into place) so it is only
-    // ever readable by this user.
-    ictl_fs::write_atomic_path_existing(&dir.join("key.pem"), &b.key, 0o600)?;
-    ictl_fs::write_atomic_path_existing(&dir.join("cert.pem"), &b.cert, 0o644)?;
-    ictl_fs::write_atomic_path_existing(&meta_f, &serde_json::to_vec_pretty(&b.made)?, 0o644)?;
     Ok(())
 }
 
-/// The pair an older version made (three files), if whole: the certificate and key that go together, and its names
-fn legacy(dir: &Path) -> Option<Bundle> {
-    let made: Made = serde_json::from_slice(&std::fs::read(dir.join("names.json")).ok()?).ok()?;
-    let (cert, key) = (std::fs::read(dir.join("cert.pem")).ok()?, std::fs::read(dir.join("key.pem")).ok()?);
-    acceptor(&cert, &key, &dir.join("cert.pem")).ok()?;
-    Some(Bundle { made, cert, key })
+/// Reads previously covered hostnames/IPs from a legacy `names.json` during one-way upgrade migration.
+fn legacy_names(dir: &Path) -> Option<Vec<String>> {
+    let made: Made = serde_json::from_slice(&ictl_fs::read_no_follow(&dir.join("names.json")).ok()?).ok()?;
+    Some(made.names)
 }
 
 /// Year, month, day of a Unix time (UTC)
@@ -476,58 +764,399 @@ mod tests {
         assert_eq!(names, ["key.pem"]);
     }
 
+    fn self_signed_pem(sans: &[&str]) -> (Vec<u8>, Vec<u8>) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(names(sans)).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        (cert.pem().replace("\r\n", "\n").into_bytes(), key.serialize_pem().replace("\r\n", "\n").into_bytes())
+    }
+
+    fn tls_connector_for_ca(ca_pem: &[u8]) -> tokio_rustls::TlsConnector {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::pem_slice_iter(ca_pem).next().unwrap().unwrap()).unwrap();
+        let cfg = rustls::ClientConfig::builder_with_provider(ring_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tokio_rustls::TlsConnector::from(Arc::new(cfg))
+    }
+
+    /// Extracts raw DER bytes of the BasicConstraints extension value (OID 2.5.29.19) if present.
+    fn basic_constraints_ext_bytes(der: &[u8]) -> Option<&[u8]> {
+        // OID 2.5.29.19 = 06 03 55 1d 13
+        let oid = [0x06, 0x03, 0x55, 0x1d, 0x13];
+        let pos = der.windows(oid.len()).position(|w| w == oid)?;
+        let rest = &der[pos + oid.len()..];
+        // Skip optional critical BOOLEAN (01 01 ff), then expect OCTET STRING (04 <len> <val>).
+        let oct = if rest.starts_with(&[0x01, 0x01, 0xff]) { &rest[3..] } else { rest };
+        if oct.first() != Some(&0x04) {
+            return None;
+        }
+        let len = *oct.get(1)? as usize;
+        oct.get(2..2 + len)
+    }
+
     #[test]
     fn the_made_certificate_is_kept_and_grows_with_new_names() {
         use ictl_fs::unixfs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(DIR);
         let a = Tls::made(tmp.path(), &names(&["localhost", "127.0.0.1"])).unwrap();
         assert!(a.made);
         assert_eq!(a.fingerprint().len(), 32 * 3 - 1);
-        let key_a = std::fs::read(tmp.path().join(DIR).join("key.pem")).unwrap();
+        let ca_fp_a = a.ca_fingerprint().expect("made cert must have a local root CA fingerprint");
+        assert_ne!(ca_fp_a, a.fingerprint(), "served leaf certificate must be distinct from local root CA");
+        let ca_cert_a = std::fs::read(dir.join("cert.pem")).unwrap();
+        let ca_bundle_a = std::fs::read(dir.join(CA_BUNDLE)).unwrap();
+        let bundle_raw_a = std::fs::read(dir.join(BUNDLE)).unwrap();
+        let leaf_bundle_a = Bundle::parse(&bundle_raw_a).unwrap();
+        assert!(!dir.join("key.pem").exists(), "B10-tls: must not write legacy key.pem");
+        assert!(!dir.join("names.json").exists(), "B10-tls: must not write legacy names.json");
+
+        // Verify X.509 extensions: cert.pem is CA:TRUE without ServerAuth EKU; leaf is ExplicitNoCa (CA:FALSE) with
+        // ServerAuth EKU; bundle.pem carries the full [leaf_cert, ca_cert] chain.
+        let ca_der = CertificateDer::pem_slice_iter(&ca_cert_a).next().unwrap().unwrap();
+        let bundle_ders: Vec<_> = CertificateDer::pem_slice_iter(&bundle_raw_a).collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(bundle_ders.len(), 2, "bundle.pem must contain [leaf_cert, ca_cert] chain");
+        assert_eq!(bundle_ders[1].as_ref(), ca_der.as_ref(), "second cert in bundle.pem must be the local root CA");
+        let server_auth_oid = [0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+        let ca_bc = basic_constraints_ext_bytes(ca_der.as_ref()).expect("root CA must carry BasicConstraints");
+        assert!(ca_bc.windows(3).any(|w| w == [0x01, 0x01, 0xff]), "root CA BasicConstraints must have CA:TRUE");
+        assert!(
+            !ca_der.as_ref().windows(server_auth_oid.len()).any(|w| w == server_auth_oid),
+            "root CA must NOT carry ServerAuth EKU"
+        );
+        let leaf_bc =
+            basic_constraints_ext_bytes(bundle_ders[0].as_ref()).expect("leaf must carry explicit BasicConstraints");
+        assert_eq!(leaf_bc, [0x30, 0x00], "leaf BasicConstraints must be ExplicitNoCa (empty SEQUENCE => CA:FALSE)");
+        assert!(
+            bundle_ders[0].as_ref().windows(server_auth_oid.len()).any(|w| w == server_auth_oid),
+            "leaf must carry ServerAuth EKU"
+        );
+
         let b = Tls::made(tmp.path(), &names(&["127.0.0.1"])).unwrap();
-        assert_eq!(a.fingerprint(), b.fingerprint(), "covered: the same certificate");
+        assert_eq!(a.fingerprint(), b.fingerprint(), "covered: the same leaf certificate");
+        assert_eq!(b.ca_fingerprint().as_deref(), Some(ca_fp_a.as_str()));
+
         let c = Tls::made(tmp.path(), &names(&["localhost", "192.168.1.9"])).unwrap();
-        assert_ne!(a.fingerprint(), c.fingerprint(), "a new address: a new certificate");
-        assert_eq!(std::fs::read(tmp.path().join(DIR).join("key.pem")).unwrap(), key_a, "with the same key");
-        let meta: Made =
-            serde_json::from_slice(&std::fs::read(tmp.path().join(DIR).join("names.json")).unwrap()).unwrap();
-        assert_eq!(meta.names, names(&["localhost", "127.0.0.1", "192.168.1.9"]), "keeping the old names");
+        assert_ne!(a.fingerprint(), c.fingerprint(), "a new address: a new leaf certificate");
+        assert_eq!(
+            c.ca_fingerprint().as_deref(),
+            Some(ca_fp_a.as_str()),
+            "root CA must stay unchanged across SAN updates"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("cert.pem")).unwrap(),
+            ca_cert_a,
+            "exported root CA cert.pem must stay identical"
+        );
+        assert_eq!(std::fs::read(dir.join(CA_BUNDLE)).unwrap(), ca_bundle_a, "ca.pem must stay identical");
+        let leaf_bundle_c = Bundle::parse(&std::fs::read(dir.join(BUNDLE)).unwrap()).unwrap();
+        assert_eq!(
+            leaf_bundle_c.key, leaf_bundle_a.key,
+            "CA-signed leaf keeps its dedicated keypair across SAN growth"
+        );
+        assert_eq!(leaf_bundle_c.made.serial_hex.len(), 32, "leaf serial must be 128-bit hex");
+        assert_ne!(
+            leaf_bundle_c.made.serial_hex, leaf_bundle_a.made.serial_hex,
+            "leaf serial must be freshly randomized on re-sign"
+        );
+        assert_eq!(
+            leaf_bundle_c.made.names,
+            names(&["localhost", "127.0.0.1", "192.168.1.9"]),
+            "keeping the old names"
+        );
         assert_eq!(made_fingerprint(tmp.path()), Some(c.fingerprint()));
-        for (f, want) in [("key.pem", 0o600), ("bundle.pem", 0o600), ("cert.pem", 0o644)] {
-            let mode = std::fs::metadata(tmp.path().join(DIR).join(f)).unwrap().permissions().mode();
+        for (f, want) in [(CA_BUNDLE, 0o600), (BUNDLE, 0o600), ("cert.pem", 0o644)] {
+            let mode = std::fs::metadata(dir.join(f)).unwrap().permissions().mode();
             assert!(mode & 0o777 == want || cfg!(windows), "{f}");
         }
-        // close to its end: made again
-        let pem = ensure_made(tmp.path(), &names(&["localhost"]), meta.not_after - DAY).unwrap();
-        assert_ne!(fingerprint(&CertificateDer::pem_slice_iter(&pem).next().unwrap().unwrap()), c.fingerprint());
+
+        // Two consecutive SAN additions within the EXACT SAME SECOND must produce distinct 128-bit serial numbers
+        // while keeping the local root CA (`cert.pem`) completely unchanged.
+        let same_sec = now();
+        let r1 = ensure_made(tmp.path(), &names(&["localhost", "192.168.50.88"]), same_sec).unwrap();
+        let b1 = Bundle::parse(&r1.bundle_pem).unwrap();
+        let r2 = ensure_made(tmp.path(), &names(&["localhost", "192.168.50.89"]), same_sec).unwrap();
+        let b2 = Bundle::parse(&r2.bundle_pem).unwrap();
+        assert_ne!(b1.made.serial_hex, b2.made.serial_hex, "same-second re-signs must never reuse serial numbers");
+        assert_ne!(b1.cert, b2.cert);
+        assert_eq!(std::fs::read(dir.join("cert.pem")).unwrap(), ca_cert_a, "root CA must stay identical");
+
+        // Leaf renewal boundary (`RENEW_DAYS`): test directly against the currently active on-disk bundle `b2`.
+        let b2_fp = fingerprint(&CertificateDer::pem_slice_iter(&r2.bundle_pem).next().unwrap().unwrap());
+        let stay = ensure_made(tmp.path(), &names(&["localhost"]), b2.made.not_after - RENEW_DAYS * DAY - 1).unwrap();
+        let stay_bundle = Bundle::parse(&stay.bundle_pem).unwrap();
+        assert_eq!(
+            fingerprint(&CertificateDer::pem_slice_iter(&stay.bundle_pem).next().unwrap().unwrap()),
+            b2_fp,
+            "leaf must NOT be re-signed 1 second before the RENEW_DAYS window"
+        );
+        assert_eq!(stay_bundle.made.serial_hex, b2.made.serial_hex);
+
+        let renewed = ensure_made(tmp.path(), &names(&["localhost"]), b2.made.not_after - RENEW_DAYS * DAY).unwrap();
+        let renewed_bundle = Bundle::parse(&renewed.bundle_pem).unwrap();
+        assert_ne!(
+            fingerprint(&CertificateDer::pem_slice_iter(&renewed.bundle_pem).next().unwrap().unwrap()),
+            b2_fp,
+            "leaf must be re-signed once entering the RENEW_DAYS window"
+        );
+        assert_ne!(renewed_bundle.made.serial_hex, b2.made.serial_hex, "renewed leaf must receive a fresh serial");
+        assert_eq!(std::fs::read(dir.join("cert.pem")).unwrap(), ca_cert_a, "leaf renewal must keep root CA cert.pem");
+
+        // Root CA renewal boundary (`CA_RENEW_DAYS`): stays unchanged 1 second outside the window, and rotates
+        // `ca.pem`, updates exported `cert.pem`, and re-signs `bundle.pem` under the new CA at the boundary.
+        let ca_cur = CaBundle::parse(&std::fs::read(dir.join(CA_BUNDLE)).unwrap(), &dir.join(CA_BUNDLE)).unwrap();
+        let before_ca_renew = ca_cur.meta.not_after - CA_RENEW_DAYS * DAY - 1;
+        let ca_kept = ensure_made(tmp.path(), &names(&["localhost"]), before_ca_renew).unwrap();
+        assert_eq!(ca_kept.ca_fingerprint, ca_cur.fingerprint, "root CA must stay unchanged before CA_RENEW_DAYS");
+        assert_eq!(std::fs::read(dir.join("cert.pem")).unwrap(), ca_cert_a);
+
+        let at_ca_renew = ca_cur.meta.not_after - CA_RENEW_DAYS * DAY;
+        let ca_rotated = ensure_made(tmp.path(), &names(&["localhost"]), at_ca_renew).unwrap();
+        assert_ne!(
+            ca_rotated.ca_fingerprint, ca_cur.fingerprint,
+            "root CA must rotate once entering CA_RENEW_DAYS window"
+        );
+        let new_ca_pem = std::fs::read(dir.join("cert.pem")).unwrap();
+        assert_ne!(new_ca_pem, ca_cert_a, "exported cert.pem must update to the rotated root CA");
+        let new_ca_bundle =
+            CaBundle::parse(&std::fs::read(dir.join(CA_BUNDLE)).unwrap(), &dir.join(CA_BUNDLE)).unwrap();
+        assert_eq!(new_ca_bundle.fingerprint, ca_rotated.ca_fingerprint);
+        assert_ne!(new_ca_bundle.meta.serial_hex, ca_cur.meta.serial_hex);
+        let rot_leaf_bundle = Bundle::parse(&ca_rotated.bundle_pem).unwrap();
+        assert_eq!(rot_leaf_bundle.made.ca_fingerprint, ca_rotated.ca_fingerprint);
+        assert_eq!(rot_leaf_bundle.ca_cert.as_deref(), Some(new_ca_pem.as_slice()));
+        assert!(acceptor(&ca_rotated.bundle_pem, &ca_rotated.bundle_pem, &dir.join(BUNDLE)).is_ok());
+        use rustls::client::danger::ServerCertVerifier as _;
+        let rot_chain: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(&ca_rotated.bundle_pem).map(Result::unwrap).collect();
+        assert_eq!(rot_chain.len(), 2);
+        let new_ca_der = CertificateDer::pem_slice_iter(&new_ca_pem).next().unwrap().unwrap();
+        assert_eq!(rot_chain[1].as_ref(), new_ca_der.as_ref(), "bundle chain must carry the rotated root CA");
+        let mut new_roots = rustls::RootCertStore::empty();
+        new_roots.add(new_ca_der).unwrap();
+        let new_verifier =
+            rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(new_roots), ring_provider())
+                .build()
+                .unwrap();
+        let check_time = rustls::pki_types::UnixTime::since_unix_epoch(Duration::from_secs(at_ca_renew));
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        new_verifier
+            .verify_server_cert(&rot_chain[0], &rot_chain[1..], &server_name, &[], check_time)
+            .expect("re-signed leaf must cryptographically verify against the rotated root CA");
+        let mut old_roots = rustls::RootCertStore::empty();
+        old_roots.add(ca_der).unwrap();
+        let old_verifier =
+            rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(old_roots), ring_provider())
+                .build()
+                .unwrap();
+        assert!(
+            old_verifier.verify_server_cert(&rot_chain[0], &rot_chain[1..], &server_name, &[], check_time).is_err(),
+            "re-signed leaf must NOT verify against the expired old root CA"
+        );
     }
 
-    /// The pair an older version made is taken over once (the same certificate, now in the bundle); one it left
-    /// halfway (a new key beside the old certificate, names.json gone) is made again and loads; nothing temporary is
-    /// left
+    /// Upgrading from an older version's three-file layout (or a halfway-written legacy layout) creates a clean
+    /// persistent local root CA + CA-signed leaf bundle, preserves legacy names, removes `key.pem`/`names.json`, and
+    /// leaves no `.tmp` files behind.
     #[test]
     fn an_older_versions_pair_is_taken_over_or_made_again() {
         let tmp = tempfile::tempdir().unwrap();
-        let a = Tls::made(tmp.path(), &names(&["localhost"])).unwrap();
         let dir = tmp.path().join(DIR);
-        std::fs::remove_file(dir.join(BUNDLE)).unwrap();
-        let b = Tls::made(tmp.path(), &names(&["localhost"])).unwrap();
-        assert_eq!(a.fingerprint(), b.fingerprint(), "the older version's, taken over");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Simulate legacy 3-file directory (`cert.pem` + `key.pem` + `names.json`, no `ca.pem` or `bundle.pem`).
+        let (legacy_cert, legacy_key) = self_signed_pem(&["localhost", "legacy.local"]);
+        let legacy_meta = Made {
+            names: names(&["localhost", "legacy.local"]),
+            not_after: now() + VALID_DAYS * DAY,
+            ca_fingerprint: String::new(),
+            serial_hex: String::new(),
+        };
+        std::fs::write(dir.join("cert.pem"), &legacy_cert).unwrap();
+        std::fs::write(dir.join("key.pem"), &legacy_key).unwrap();
+        std::fs::write(dir.join("names.json"), serde_json::to_vec_pretty(&legacy_meta).unwrap()).unwrap();
+
+        let upgraded = Tls::made(tmp.path(), &names(&["localhost"])).unwrap();
+        assert!(dir.join(CA_BUNDLE).is_file());
         assert!(dir.join(BUNDLE).is_file());
-        // as an older version leaves it, stopped after the key: names.json removed, the key another one
-        std::fs::remove_file(dir.join(BUNDLE)).unwrap();
-        std::fs::remove_file(dir.join("names.json")).unwrap();
-        let other = rcgen::KeyPair::generate().unwrap().serialize_pem();
-        std::fs::write(dir.join("key.pem"), other).unwrap();
-        let c = Tls::made(tmp.path(), &names(&["localhost"])).expect("made again, and loads");
-        assert_ne!(a.fingerprint(), c.fingerprint());
+        assert!(dir.join("cert.pem").is_file());
+        assert!(!dir.join("key.pem").exists(), "legacy key.pem must be deleted after upgrade");
+        assert!(!dir.join("names.json").exists(), "legacy names.json must be deleted after upgrade");
+        assert_ne!(std::fs::read(dir.join("cert.pem")).unwrap(), legacy_cert, "cert.pem must now be the new root CA");
+        let parsed = Bundle::parse(&std::fs::read(dir.join(BUNDLE)).unwrap()).unwrap();
+        assert!(parsed.made.names.contains(&"legacy.local".to_owned()), "upgrade must preserve legacy SAN names");
+        assert_eq!(Some(parsed.made.ca_fingerprint), upgraded.ca_fingerprint());
+
+        // Corrupting `bundle.pem` re-signs a fresh leaf under the EXISTING root CA (never falling back to legacy).
+        let ca_bytes = std::fs::read(dir.join("cert.pem")).unwrap();
+        std::fs::write(dir.join(BUNDLE), b"corrupted").unwrap();
+        let recovered = Tls::made(tmp.path(), &names(&["localhost"])).expect("re-signed under existing CA");
+        assert_ne!(recovered.fingerprint(), upgraded.fingerprint());
+        assert_eq!(std::fs::read(dir.join("cert.pem")).unwrap(), ca_bytes, "root CA must survive bundle corruption");
+
+        // Corrupting ONLY the 2nd CERTIFICATE PEM block (`ca_cert`) while leaving the 1st leaf cert & key valid must
+        // self-heal under the existing root CA rather than failing `Tls::made` startup.
+        let valid_bundle = Bundle::parse(&std::fs::read(dir.join(BUNDLE)).unwrap()).unwrap();
+        let mut corrupt_ca_block = valid_bundle.made.clone();
+        let corrupt_pem = format!(
+            "{MADE_LINE}{}\n{}-----BEGIN CERTIFICATE-----\nNOT!VALID!BASE64!\n-----END CERTIFICATE-----\n{}",
+            serde_json::to_string(&corrupt_ca_block).unwrap(),
+            String::from_utf8(valid_bundle.cert.clone()).unwrap(),
+            String::from_utf8(valid_bundle.key.clone()).unwrap(),
+        );
+        std::fs::write(dir.join(BUNDLE), corrupt_pem).unwrap();
+        let healed_corrupt =
+            Tls::made(tmp.path(), &names(&["localhost"])).expect("corrupt 2nd cert in bundle.pem must self-heal");
+        assert_ne!(healed_corrupt.fingerprint(), recovered.fingerprint());
+        assert_eq!(
+            std::fs::read(dir.join("cert.pem")).unwrap(),
+            ca_bytes,
+            "self-healing corrupt 2nd cert must preserve existing root CA"
+        );
+        let healed_parsed = Bundle::parse(&std::fs::read(dir.join(BUNDLE)).unwrap()).unwrap();
+        assert_eq!(healed_parsed.ca_cert.as_deref(), Some(ca_bytes.as_slice()));
+
+        // Replacing the 2nd CERTIFICATE block with a valid certificate from a DIFFERENT CA must also self-heal.
+        let (other_ca_cert, _) = self_signed_pem(&["other-ca.local"]);
+        corrupt_ca_block = healed_parsed.made.clone();
+        let mismatched_pem = format!(
+            "{MADE_LINE}{}\n{}{}{}",
+            serde_json::to_string(&corrupt_ca_block).unwrap(),
+            String::from_utf8(healed_parsed.cert.clone()).unwrap(),
+            String::from_utf8(other_ca_cert).unwrap(),
+            String::from_utf8(healed_parsed.key.clone()).unwrap(),
+        );
+        std::fs::write(dir.join(BUNDLE), mismatched_pem).unwrap();
+        let healed_mismatch =
+            Tls::made(tmp.path(), &names(&["localhost"])).expect("mismatched 2nd cert in bundle.pem must self-heal");
+        assert_ne!(healed_mismatch.fingerprint(), healed_corrupt.fingerprint());
+        assert_eq!(
+            std::fs::read(dir.join("cert.pem")).unwrap(),
+            ca_bytes,
+            "self-healing mismatched 2nd cert must preserve existing root CA"
+        );
+        let healed_mismatch_parsed = Bundle::parse(&std::fs::read(dir.join(BUNDLE)).unwrap()).unwrap();
+        assert_eq!(healed_mismatch_parsed.ca_cert.as_deref(), Some(ca_bytes.as_slice()));
+
+        // Tampering with the `ca_fingerprint` header even when the 2nd certificate bytes match `ca.cert` must also
+        // self-heal so `Serving.ca_fingerprint` cannot drift from the actual root CA.
+        let mut stale_fp_bundle = healed_mismatch_parsed;
+        stale_fp_bundle.made.ca_fingerprint = "00:11:22".into();
+        std::fs::write(dir.join(BUNDLE), stale_fp_bundle.render().unwrap()).unwrap();
+        let healed_fp =
+            Tls::made(tmp.path(), &names(&["localhost"])).expect("tampered ca_fingerprint header must self-heal");
+        assert_ne!(healed_fp.fingerprint(), healed_mismatch.fingerprint());
+        assert_eq!(healed_fp.ca_fingerprint(), upgraded.ca_fingerprint());
+        assert_eq!(std::fs::read(dir.join("cert.pem")).unwrap(), ca_bytes);
+
         let left: Vec<String> =
             std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         assert!(left.iter().all(|n| !n.ends_with(".tmp")), "{left:?}");
     }
 
-    /// Stopped after the bundle was written and before its public certificate was: the next start exports it again
-    /// (a remote `--ca` copies `cert.pem`), with the bundle unchanged
+    /// B7 + B10-tls acceptance test: upgrading from a legacy 3-file directory (`cert.pem` + `key.pem` + `names.json`)
+    /// or an older single-leaf `bundle.pem` produces a working local root CA (`cert.pem`) + CA-signed leaf
+    /// (`bundle.pem`) verified end-to-end over real TLS, and actively deletes legacy `key.pem` and `names.json`.
+    #[tokio::test]
+    async fn legacy_three_file_and_single_leaf_upgrade_creates_ca_and_deletes_legacy_files() {
+        // 1. Legacy 3-file layout (`cert.pem` + `key.pem` + `names.json`, no `ca.pem` / `bundle.pem`).
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (old_cert, old_key) = self_signed_pem(&["localhost", "old-nas.local"]);
+        std::fs::write(dir.join("cert.pem"), &old_cert).unwrap();
+        std::fs::write(dir.join("key.pem"), &old_key).unwrap();
+        std::fs::write(
+            dir.join("names.json"),
+            serde_json::to_vec_pretty(
+                &serde_json::json!({"names": ["localhost", "old-nas.local"], "not_after": now() + 500 * DAY}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let tls = Arc::new(Tls::made(tmp.path(), &names(&["localhost", "127.0.0.1"])).unwrap());
+        assert!(dir.join(CA_BUNDLE).is_file());
+        assert!(dir.join(BUNDLE).is_file());
+        assert!(dir.join("cert.pem").is_file());
+        assert!(!dir.join("key.pem").exists(), "legacy key.pem must be removed after atomic CA/bundle write");
+        assert!(!dir.join("names.json").exists(), "legacy names.json must be removed after atomic CA/bundle write");
+
+        // Real TLS handshake verifying the served leaf against `cert.pem` (the new local root CA) for BOTH preserved
+        // legacy name `old-nas.local` and `127.0.0.1`.
+        let ca_pem = std::fs::read(&tls.cert).unwrap();
+        let connector = tls_connector_for_ca(&ca_pem);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = {
+            let tls = tls.clone();
+            tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    let mut conn = tls.accept(tcp).await.unwrap();
+                    assert!(conn.is_tls());
+                    conn.write_all(b"ok").await.unwrap();
+                    conn.shutdown().await.unwrap();
+                }
+            })
+        };
+        for host in ["old-nas.local", "127.0.0.1"] {
+            let mut s = connector
+                .connect(
+                    rustls::pki_types::ServerName::try_from(host).unwrap(),
+                    TcpStream::connect(addr).await.unwrap(),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("TLS handshake for {host} against new root CA failed: {e}"));
+            let mut reply = String::new();
+            s.read_to_string(&mut reply).await.unwrap();
+            assert_eq!(reply, "ok");
+        }
+        srv.await.unwrap();
+
+        // 2. Legacy 0.5.5 single-leaf `bundle.pem` (no `ca_fingerprint`, no `ca.pem`) + `key.pem` + `names.json`.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let dir2 = tmp2.path().join(DIR);
+        std::fs::create_dir_all(&dir2).unwrap();
+        let (old_c2, old_k2) = self_signed_pem(&["localhost", "v055.local"]);
+        let old_bundle = format!(
+            "{MADE_LINE}{{\"names\":[\"localhost\",\"v055.local\"],\"not_after\":{}}}\n{}{}",
+            now() + 500 * DAY,
+            String::from_utf8(old_c2.clone()).unwrap(),
+            String::from_utf8(old_k2.clone()).unwrap()
+        );
+        std::fs::write(dir2.join(BUNDLE), old_bundle).unwrap();
+        std::fs::write(dir2.join("cert.pem"), &old_c2).unwrap();
+        std::fs::write(dir2.join("key.pem"), &old_k2).unwrap();
+        std::fs::write(dir2.join("names.json"), b"{}").unwrap();
+
+        let tls2 = Tls::made(tmp2.path(), &names(&["localhost"])).unwrap();
+        assert!(dir2.join(CA_BUNDLE).is_file());
+        assert!(!dir2.join("key.pem").exists());
+        assert!(!dir2.join("names.json").exists());
+        let b2 = Bundle::parse(&std::fs::read(dir2.join(BUNDLE)).unwrap()).unwrap();
+        assert!(b2.made.names.contains(&"v055.local".to_owned()));
+        assert_eq!(Some(b2.made.ca_fingerprint.clone()), tls2.ca_fingerprint());
+
+        // 3. CA rotation / removal while a valid 2-cert `bundle.pem` remains: `Bundle::covers` must detect the
+        //    `ca_fingerprint` mismatch and re-sign `bundle.pem` under the newly created root CA.
+        std::fs::remove_file(dir2.join(CA_BUNDLE)).unwrap();
+        let tls3 = Tls::made(tmp2.path(), &names(&["localhost"])).unwrap();
+        assert_ne!(tls3.ca_fingerprint(), tls2.ca_fingerprint(), "removing ca.pem must mint a fresh root CA");
+        assert_ne!(tls3.fingerprint(), tls2.fingerprint(), "leaf must be re-signed under the rotated root CA");
+        let b3 = Bundle::parse(&std::fs::read(dir2.join(BUNDLE)).unwrap()).unwrap();
+        assert_eq!(
+            Some(b3.made.ca_fingerprint),
+            tls3.ca_fingerprint(),
+            "re-signed bundle must record the new root CA fingerprint"
+        );
+    }
+
+    /// Stopped after the bundle was written and before `cert.pem` was: the next start re-exports the exact local root
+    /// CA `cert.pem`, keeps the leaf bundle unchanged, and deletes any stray legacy `key.pem` / `names.json`.
     #[test]
     fn a_bundle_written_without_its_export_is_exported_again() {
         let tmp = tempfile::tempdir().unwrap();
@@ -536,10 +1165,12 @@ mod tests {
         let cert = std::fs::read(dir.join("cert.pem")).unwrap();
         std::fs::remove_file(dir.join("cert.pem")).unwrap();
         std::fs::write(dir.join("key.pem"), b"stale").unwrap();
+        std::fs::write(dir.join("names.json"), b"stale").unwrap();
         let b = Tls::made(tmp.path(), &names(&["localhost"])).unwrap();
-        assert_eq!(a.fingerprint(), b.fingerprint(), "the same bundle");
-        assert_eq!(std::fs::read(dir.join("cert.pem")).unwrap(), cert, "exported again");
-        assert_ne!(std::fs::read(dir.join("key.pem")).unwrap(), b"stale");
+        assert_eq!(a.fingerprint(), b.fingerprint(), "the same leaf bundle");
+        assert_eq!(std::fs::read(dir.join("cert.pem")).unwrap(), cert, "root CA exported again");
+        assert!(!dir.join("key.pem").exists(), "stale legacy key.pem must be cleaned up");
+        assert!(!dir.join("names.json").exists(), "stale legacy names.json must be cleaned up");
         assert_eq!(made_fingerprint(tmp.path()), Some(a.fingerprint()));
     }
 
@@ -549,41 +1180,173 @@ mod tests {
     async fn a_certificate_another_viewer_made_is_taken_without_a_restart() {
         let t0 = std::time::Instant::now();
         let tmp = tempfile::tempdir().unwrap();
-        let a = Tls::made_at(tmp.path(), &names(&["localhost"]), t0).unwrap();
+        let a = Tls::made_at(tmp.path(), &names(&["localhost"]), None, t0).unwrap();
         let before = a.fingerprint();
-        let other = Tls::made_at(tmp.path(), &names(&["localhost", "nas.local"]), t0).unwrap();
-        a.reload_at(t0 + RELOAD_EVERY - Duration::from_millis(1)).await;
+        let other = Tls::made_at(tmp.path(), &names(&["localhost", "nas.local"]), None, t0).unwrap();
+        a.reload_at(t0 + RELOAD_EVERY - Duration::from_millis(1), None).await;
         assert_eq!(a.fingerprint(), before, "not tried again within RELOAD_EVERY");
-        a.reload_at(t0 + RELOAD_EVERY).await;
+        a.reload_at(t0 + RELOAD_EVERY, None).await;
         assert_eq!(a.fingerprint(), other.fingerprint(), "taken once RELOAD_EVERY elapses");
         // Write a third valid certificate so the throttle assertion actually proves `s.tried = at` was updated.
-        let third = Tls::made_at(tmp.path(), &names(&["localhost", "nas.local", "nas2.local"]), t0).unwrap();
+        let third = Tls::made_at(tmp.path(), &names(&["localhost", "nas.local", "nas2.local"]), None, t0).unwrap();
         assert_ne!(third.fingerprint(), other.fingerprint());
-        a.reload_at(t0 + RELOAD_EVERY * 2 - Duration::from_millis(1)).await;
+        a.reload_at(t0 + RELOAD_EVERY * 2 - Duration::from_millis(1), None).await;
         assert_eq!(a.fingerprint(), other.fingerprint(), "throttled until next RELOAD_EVERY window");
-        a.reload_at(t0 + RELOAD_EVERY * 2).await;
+        a.reload_at(t0 + RELOAD_EVERY * 2, None).await;
         assert_eq!(a.fingerprint(), third.fingerprint(), "third certificate taken once second window elapses");
         ictl_fs::write_atomic_path_existing(&tmp.path().join(DIR).join(BUNDLE), b"broken", 0o600).unwrap();
-        a.reload_at(t0 + RELOAD_EVERY * 3).await;
+        a.reload_at(t0 + RELOAD_EVERY * 3, None).await;
         assert_eq!(a.fingerprint(), third.fingerprint(), "broken bundle keeps previous certificate");
+    }
+
+    /// B7 (Q3-A) acceptance test: with production TTLs (`REFRESH_TTL = 15s`, `MISS_REFRESH_MIN = 2s`), when the host
+    /// gains a new LAN IPv4 (`192.168.50.88`) right after viewer startup, the first TLS handshake on that local IP
+    /// triggers an immediate miss probe and hot-resigns the leaf certificate under the unchanged persistent local root
+    /// CA (`cert.pem` bytes 100% identical, no restart) so a client trusting only `--ca cert.pem` passes strict IP SAN
+    /// + chain verification (while unknown IPs are rate-limited to at most 1 probe per `MISS_REFRESH_MIN` and rejected).
+    #[tokio::test]
+    async fn dynamic_lan_ip_hot_resigns_leaf_under_unchanged_root_ca_without_restart() {
+        use std::net::Ipv4Addr;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let nic_ips = Arc::new(Mutex::new(vec![Ipv4Addr::new(192, 168, 1, 10)]));
+        let probes = Arc::new(AtomicUsize::new(0));
+        let probe_ips = nic_ips.clone();
+        let probe_cnt = probes.clone();
+        let access = crate::lan::Access::lan_with_probe(
+            &[],
+            Arc::new(move || {
+                probe_cnt.fetch_add(1, Ordering::AcqRel);
+                probe_ips.lock().unwrap().clone()
+            }),
+        );
+        assert_eq!(probes.load(Ordering::Acquire), 1, "initial probe at Access::lan startup");
+
+        let tls = Arc::new(Tls::made_for_access(tmp.path(), access).unwrap());
+        assert_eq!(probes.load(Ordering::Acquire), 1, "Tls::made_for_access reuses startup snapshot");
+        let ca_bytes_before = std::fs::read(&tls.cert).unwrap();
+        let ca_fp_before = tls.ca_fingerprint().expect("root CA fingerprint");
+        let leaf_fp_before = tls.fingerprint();
+
+        // Client trusts ONLY the initial `cert.pem` root CA bytes captured at startup (`--ca cert.pem`).
+        let connector = tls_connector_for_ca(&ca_bytes_before);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = {
+            let tls = tls.clone();
+            tokio::spawn(async move {
+                // Handle 3 TLS connections on the SAME live `Tls` instance (zero restart).
+                for _ in 0..3 {
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    if let Ok(mut conn) = tls.accept(tcp).await {
+                        let _ = conn.write_all(b"hello-lan").await;
+                        let _ = conn.shutdown().await;
+                    }
+                }
+            })
+        };
+
+        // 1. Initial IP `192.168.1.10` succeeds against startup `cert.pem`.
+        {
+            let name = rustls::pki_types::ServerName::try_from("192.168.1.10").unwrap();
+            let mut s = connector.connect(name, TcpStream::connect(addr).await.unwrap()).await.unwrap();
+            let mut body = String::new();
+            s.read_to_string(&mut body).await.unwrap();
+            assert_eq!(body, "hello-lan");
+        }
+
+        // 2. Host dynamically acquires new LAN IP `192.168.50.88` immediately after startup (< 2 s, inside both
+        //    REFRESH_TTL and MISS_REFRESH_MIN): `reload_at` with that local IP discovers it immediately and hot-resigns.
+        nic_ips.lock().unwrap().push(Ipv4Addr::new(192, 168, 50, 88));
+        tls.reload_at(std::time::Instant::now(), Some("192.168.50.88".parse().unwrap())).await;
+        assert_eq!(probes.load(Ordering::Acquire), 2, "first miss right after startup must probe immediately");
+        assert_ne!(tls.fingerprint(), leaf_fp_before, "leaf certificate must have been hot-resigned for new SAN");
+        {
+            let name = rustls::pki_types::ServerName::try_from("192.168.50.88").unwrap();
+            let mut s = connector
+                .connect(name, TcpStream::connect(addr).await.unwrap())
+                .await
+                .expect("hot-resigned leaf SAN must validate 192.168.50.88 against startup root CA cert.pem");
+            let mut body = String::new();
+            s.read_to_string(&mut body).await.unwrap();
+            assert_eq!(body, "hello-lan");
+        }
+        assert_eq!(
+            tls.ca_fingerprint().as_deref(),
+            Some(ca_fp_before.as_str()),
+            "root CA fingerprint must stay unchanged"
+        );
+        assert_eq!(
+            std::fs::read(&tls.cert).unwrap(),
+            ca_bytes_before,
+            "cert.pem bytes must remain 100% identical across dynamic SAN hot-resigns"
+        );
+
+        // 3. Uncovered IP `192.168.50.99` stays throttled within MISS_REFRESH_MIN (zero extra probes here) and is
+        //    rejected by strict hostname/IP SAN verification.
+        for _ in 0..5 {
+            tls.reload_at(std::time::Instant::now(), Some("192.168.50.99".parse().unwrap())).await;
+        }
+        assert_eq!(probes.load(Ordering::Acquire), 2, "subsequent misses within 2 s must remain throttled");
+        {
+            let bad_name = rustls::pki_types::ServerName::try_from("192.168.50.99").unwrap();
+            let res = connector.connect(bad_name, TcpStream::connect(addr).await.unwrap()).await;
+            assert!(res.is_err(), "uncovered IP must fail strict SAN verification");
+        }
+
+        srv.await.unwrap();
+
+        // 4. Fresh viewer with production TTLs receiving repeated unknown-IP probes within 2 s executes at most 1
+        //    miss probe (never re-probing on every connection, and never signing the unknown IP).
+        let tmp2 = tempfile::tempdir().unwrap();
+        let probes2 = Arc::new(AtomicUsize::new(0));
+        let p2 = probes2.clone();
+        let access2 = crate::lan::Access::lan_with_probe(
+            &[],
+            Arc::new(move || {
+                p2.fetch_add(1, Ordering::AcqRel);
+                vec![Ipv4Addr::new(192, 168, 1, 10)]
+            }),
+        );
+        let tls2 = Tls::made_for_access(tmp2.path(), access2).unwrap();
+        let fp2 = tls2.fingerprint();
+        for _ in 0..5 {
+            tls2.reload_at(std::time::Instant::now(), Some("192.168.50.99".parse().unwrap())).await;
+        }
+        assert_eq!(
+            probes2.load(Ordering::Acquire),
+            2,
+            "1 startup probe + at most 1 miss probe within MISS_REFRESH_MIN (2 s)"
+        );
+        assert_eq!(tls2.fingerprint(), fp2, "unknown IP must never trigger a leaf re-sign");
     }
 
     #[test]
     fn the_user_s_files() {
         let tmp = tempfile::tempdir().unwrap();
-        let made = Tls::made(tmp.path(), &names(&["localhost"])).unwrap();
-        let dir = tmp.path().join(DIR);
-        let own = Tls::from_files(&dir.join("cert.pem"), &dir.join("key.pem")).unwrap();
-        assert_eq!(own.fingerprint(), made.fingerprint());
+        let (cert1, key1) = self_signed_pem(&["localhost"]);
+        let (cert2, key2) = self_signed_pem(&["localhost"]);
+        let cert1_p = tmp.path().join("user-cert.pem");
+        let key1_p = tmp.path().join("user-key.pem");
+        let key2_p = tmp.path().join("other-key.pem");
+        std::fs::write(&cert1_p, &cert1).unwrap();
+        std::fs::write(&key1_p, &key1).unwrap();
+        std::fs::write(&key2_p, &key2).unwrap();
+        let _ = cert2;
+
+        let own = Tls::from_files(&cert1_p, &key1_p).unwrap();
+        assert_eq!(own.fingerprint(), fingerprint(&CertificateDer::pem_slice_iter(&cert1).next().unwrap().unwrap()));
         assert!(!own.made);
+        assert!(own.ca_fingerprint().is_none());
         std::fs::write(tmp.path().join("bad.pem"), "not a certificate").unwrap();
-        assert!(Tls::from_files(&tmp.path().join("bad.pem"), &dir.join("key.pem")).is_err());
-        assert!(Tls::from_files(&tmp.path().join("missing.pem"), &dir.join("key.pem")).is_err());
+        assert!(Tls::from_files(&tmp.path().join("bad.pem"), &key1_p).is_err());
+        assert!(Tls::from_files(&tmp.path().join("missing.pem"), &key1_p).is_err());
         // a key of another certificate
-        let other = tempfile::tempdir().unwrap();
-        Tls::made(other.path(), &names(&["localhost"])).unwrap();
-        assert!(Tls::from_files(&dir.join("cert.pem"), &other.path().join(DIR).join("key.pem")).is_err());
-        let half = Setting { mode: Mode::On, cert: Some(dir.join("cert.pem")), key: None };
+        assert!(Tls::from_files(&cert1_p, &key2_p).is_err());
+        let half = Setting { mode: Mode::On, cert: Some(cert1_p), key: None };
         assert!(half.load(tmp.path(), &[]).is_err());
     }
 

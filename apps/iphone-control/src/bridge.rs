@@ -57,9 +57,16 @@ pub(crate) async fn wda_bridge(socket: &Path, data_dir: &Path, port: u16) -> any
 async fn bridge_conn(mut client: tokio::net::TcpStream, socket: &Path, udid: &str) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt;
     let (head, body) = read_head(&mut client).await?;
-    if !host_is_loopback(&head) {
-        client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
-        return Ok(());
+    match check_host_header(&head) {
+        HostCheck::Loopback => {}
+        HostCheck::BadRequest => {
+            client.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+            return Ok(());
+        }
+        HostCheck::Forbidden => {
+            client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+            return Ok(());
+        }
     }
     let mut remote = match ictl_daemon::protocol::open_wda_forward(socket, udid).await? {
         Ok(r) => r,
@@ -122,33 +129,175 @@ async fn read_head_from(
         .map_err(|_| anyhow::anyhow!("{}", ictl_l10n::tr!("请求头没有按时发完", "request headers took too long")))?
 }
 
-/// HTTP 请求头里的 Host 是不是 `localhost` / `127.0.0.1` / `[::1]`（端口不限）
-fn host_is_loopback(head: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(head);
-    let Some(host) = text.split("\r\n").skip(1).find_map(|l| {
-        let (k, v) = l.split_once(':')?;
-        k.trim().eq_ignore_ascii_case("host").then(|| v.trim().to_ascii_lowercase())
-    }) else {
-        return false;
+/// Classification of the HTTP `Host` header for `wda-bridge` (RFC 9112 §3.2, aligned with `ictl-viewer/src/head.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostCheck {
+    /// Exactly one well-formed loopback `Host` header (`localhost`, `127.0.0.1`, or `[::1]`, with optional valid port).
+    Loopback,
+    /// Exactly one well-formed `Host` header pointing to a non-loopback host (`403 Forbidden`).
+    Forbidden,
+    /// Missing, duplicate, or syntactically malformed request headers / `Host` value (`400 Bad Request`).
+    BadRequest,
+}
+
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn clean_head(head: &[u8]) -> bool {
+    let mut i = 0;
+    while i < head.len() {
+        match head[i] {
+            b'\r' if head.get(i + 1) == Some(&b'\n') => i += 2,
+            b'\t' => i += 1,
+            b if b < 0x20 || b == 0x7f => return false,
+            _ => i += 1,
+        }
+    }
+    true
+}
+
+/// Validates HTTP request headers and classifies the `Host` header per RFC 9112 §3.2:
+/// missing, duplicate, or malformed headers / `Host` values yield [`HostCheck::BadRequest`] (`400`),
+/// a single well-formed non-loopback `Host` yields [`HostCheck::Forbidden`] (`403`),
+/// and a single well-formed loopback `Host` (`localhost` / `127.0.0.1` / `[::1]`) yields [`HostCheck::Loopback`].
+fn check_host_header(head: &[u8]) -> HostCheck {
+    if !clean_head(head) {
+        return HostCheck::BadRequest;
+    }
+    let Ok(text) = std::str::from_utf8(head) else {
+        return HostCheck::BadRequest;
     };
-    let name = match host.strip_prefix('[') {
-        Some(rest) => format!("[{}]", rest.split(']').next().unwrap_or_default()),
-        None => host.split(':').next().unwrap_or_default().to_owned(),
+    let mut lines = text.trim_end_matches("\r\n").split("\r\n");
+    if lines.next().is_none_or(str::is_empty) {
+        return HostCheck::BadRequest;
+    }
+    let mut host_value: Option<&str> = None;
+    let mut hosts = 0usize;
+    for l in lines {
+        let Some((k, v)) = l.split_once(':') else {
+            return HostCheck::BadRequest;
+        };
+        if k.is_empty() || !k.bytes().all(is_tchar) {
+            return HostCheck::BadRequest;
+        }
+        if k.eq_ignore_ascii_case("host") {
+            hosts += 1;
+            if hosts > 1 {
+                return HostCheck::BadRequest;
+            }
+            host_value = Some(v.trim());
+        }
+    }
+    let Some(val) = host_value else {
+        return HostCheck::BadRequest;
     };
-    matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+    if val.is_empty() || val.bytes().any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'/' | b'@' | b'?' | b'#' | b'\\')) {
+        return HostCheck::BadRequest;
+    }
+    let name = if let Some(rest) = val.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return HostCheck::BadRequest;
+        };
+        if addr.is_empty() {
+            return HostCheck::BadRequest;
+        }
+        if !after.is_empty() {
+            let Some(port) = after.strip_prefix(':') else {
+                return HostCheck::BadRequest;
+            };
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+                return HostCheck::BadRequest;
+            }
+        }
+        format!("[{}]", addr.to_ascii_lowercase())
+    } else {
+        if val.contains(['[', ']']) {
+            return HostCheck::BadRequest;
+        }
+        let host_part = match val.split_once(':') {
+            Some((h, port)) => {
+                if h.is_empty()
+                    || port.is_empty()
+                    || !port.bytes().all(|b| b.is_ascii_digit())
+                    || port.parse::<u16>().is_err()
+                {
+                    return HostCheck::BadRequest;
+                }
+                h
+            }
+            None => val,
+        };
+        host_part.to_ascii_lowercase()
+    };
+    if matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+        HostCheck::Loopback
+    } else {
+        HostCheck::Forbidden
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::host_is_loopback;
+    use super::{HostCheck, bridge_conn, check_host_header};
+    use std::path::Path;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn bridge_only_accepts_loopback_host() {
-        assert!(host_is_loopback(b"GET /status HTTP/1.1\r\nHost: 127.0.0.1:8100\r\n\r\n"));
-        assert!(host_is_loopback(b"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n"));
-        assert!(host_is_loopback(b"GET / HTTP/1.1\r\nHost: [::1]:8100\r\n\r\n"));
-        assert!(!host_is_loopback(b"GET / HTTP/1.1\r\nHost: evil.example:8100\r\n\r\n"));
-        assert!(!host_is_loopback(b"GET / HTTP/1.1\r\nHost: localhost.evil.example\r\n\r\n"));
-        assert!(!host_is_loopback(b"GET / HTTP/1.1\r\n\r\n"));
+        assert_eq!(check_host_header(b"GET /status HTTP/1.1\r\nHost: 127.0.0.1:8100\r\n\r\n"), HostCheck::Loopback);
+        assert_eq!(check_host_header(b"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n"), HostCheck::Loopback);
+        assert_eq!(check_host_header(b"GET / HTTP/1.1\r\nHost: [::1]:8100\r\n\r\n"), HostCheck::Loopback);
+        assert_eq!(check_host_header(b"GET / HTTP/1.1\r\nHost: [::1]\r\n\r\n"), HostCheck::Loopback);
+
+        assert_eq!(check_host_header(b"GET / HTTP/1.1\r\nHost: evil.example:8100\r\n\r\n"), HostCheck::Forbidden);
+        assert_eq!(check_host_header(b"GET / HTTP/1.1\r\nHost: localhost.evil.example\r\n\r\n"), HostCheck::Forbidden);
+
+        // Missing, duplicate, or malformed Host headers must be rejected with 400 Bad Request (RFC 9112 §3.2).
+        assert_eq!(check_host_header(b"GET / HTTP/1.1\r\n\r\n"), HostCheck::BadRequest);
+        assert_eq!(
+            check_host_header(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:8100\r\nHost: 127.0.0.1:8100\r\n\r\n"),
+            HostCheck::BadRequest
+        );
+        assert_eq!(
+            check_host_header(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:8100\r\nHost: evil.example\r\n\r\n"),
+            HostCheck::BadRequest
+        );
+        assert_eq!(check_host_header(b"GET / HTTP/1.1\r\nHost: \r\n\r\n"), HostCheck::BadRequest);
+        assert_eq!(check_host_header(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:notaport\r\n\r\n"), HostCheck::BadRequest);
+        assert_eq!(check_host_header(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:99999\r\n\r\n"), HostCheck::BadRequest);
+        assert_eq!(check_host_header(b"GET / HTTP/1.1\r\nHost: [::1\r\n\r\n"), HostCheck::BadRequest);
+        assert_eq!(check_host_header(b"GET / HTTP/1.1\r\nHost : 127.0.0.1\r\n\r\n"), HostCheck::BadRequest);
+        assert_eq!(check_host_header(b"GET / HTTP/1.1\r\nHost: 127.0.0.1/path\r\n\r\n"), HostCheck::BadRequest);
+    }
+
+    #[tokio::test]
+    async fn bridge_conn_returns_400_for_duplicate_or_missing_host_and_403_for_non_loopback() {
+        async fn send_request(raw: &[u8]) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                bridge_conn(stream, Path::new("/nonexistent/ctl.sock"), "PHONE").await.unwrap();
+            });
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            client.write_all(raw).await.unwrap();
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).await.unwrap();
+            srv.await.unwrap();
+            String::from_utf8_lossy(&reply).into_owned()
+        }
+
+        let dup = send_request(b"GET /status HTTP/1.1\r\nHost: 127.0.0.1:8100\r\nHost: evil.example\r\n\r\n").await;
+        assert!(dup.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{dup}");
+
+        let missing = send_request(b"GET /status HTTP/1.1\r\n\r\n").await;
+        assert!(missing.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{missing}");
+
+        let malformed = send_request(b"GET /status HTTP/1.1\r\nHost: [::1]:abc\r\n\r\n").await;
+        assert!(malformed.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{malformed}");
+
+        let forbidden = send_request(b"GET /status HTTP/1.1\r\nHost: evil.example:8100\r\n\r\n").await;
+        assert!(forbidden.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{forbidden}");
     }
 }

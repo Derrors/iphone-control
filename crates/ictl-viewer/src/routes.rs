@@ -161,8 +161,12 @@ pub(super) async fn route(
             } else {
                 false
             };
+            let task_bound = head.task_token.is_some() || pass.task_id.is_some();
+            if task_bound && let Some(ref sid) = req_session_id {
+                ctx.bind_task_mcp_session(sid, pass.task_id.as_deref(), head.task_token.as_deref()).await;
+            }
             let resp = super::mcp::serve(svc, parts, body, session_guard).await;
-            if head.task_token.is_some() || pass.task_id.is_some() {
+            if task_bound {
                 let sid = resp
                     .headers()
                     .get("mcp-session-id")
@@ -170,7 +174,10 @@ pub(super) async fn route(
                     .map(str::to_owned)
                     .or(req_session_id);
                 if let Some(sid) = sid {
-                    ctx.bind_task_mcp_session(&sid, pass.task_id.as_deref(), head.task_token.as_deref());
+                    // Atomically bind against `BoundedSessionManager`'s closed-task tombstones: if the task finished
+                    // or was stopped while `/mcp` was running, `bind_task_mcp_session` refuses to record an orphan
+                    // mapping and immediately closes `sid` (S4).
+                    ctx.bind_task_mcp_session(&sid, pass.task_id.as_deref(), head.task_token.as_deref()).await;
                 }
             }
             resp

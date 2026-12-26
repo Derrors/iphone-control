@@ -60,6 +60,67 @@ struct Session {
 
 /// Per-event SSE size cap for `/mcp` responses (screenshots / large element trees can exceed 1 MiB).
 const MCP_MAX_EVENT: usize = 32 * 1024 * 1024;
+/// Maximum size in bytes of a single JSON-RPC request line read from stdin (S6-line).
+/// Exceeds 20-step `iphone_batch` payloads while bounding bridge memory; oversized lines are drained to `\n` (or EOF),
+/// answered with a standard JSON-RPC `-32600` error, and the bridge continues serving subsequent lines.
+const MCP_MAX_INPUT_LINE: usize = 4 * 1024 * 1024;
+
+enum InputLine {
+    Eof,
+    Line(String),
+    TooLong { limit: usize },
+}
+
+async fn read_stdin_line_bounded<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<InputLine> {
+    let mut buf = Vec::new();
+    let mut too_long = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if too_long {
+                return Ok(InputLine::TooLong { limit: max_bytes });
+            }
+            if buf.is_empty() {
+                return Ok(InputLine::Eof);
+            }
+            break;
+        }
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if too_long || buf.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Ok(InputLine::TooLong { limit: max_bytes });
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let n = available.len();
+        if too_long {
+            reader.consume(n);
+            continue;
+        }
+        if buf.len().saturating_add(n) > max_bytes {
+            buf.clear();
+            buf.shrink_to_fit();
+            too_long = true;
+            reader.consume(n);
+            continue;
+        }
+        buf.extend_from_slice(available);
+        reader.consume(n);
+    }
+    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        buf.pop();
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(InputLine::Line(s)),
+        Err(e) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+    }
+}
 
 /// One MCP client's messages from `input` to the viewer, and its answers to `output`, until `input` ends
 pub async fn bridge<R, W>(remote: Remote, task: Option<String>, input: R, output: W) -> anyhow::Result<()>
@@ -67,15 +128,31 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    bridge_with_max_event(remote, task, input, output, MCP_MAX_EVENT).await
+    bridge_with_limits(remote, task, input, output, MCP_MAX_EVENT, MCP_MAX_INPUT_LINE).await
 }
 
+#[cfg(test)]
 async fn bridge_with_max_event<R, W>(
     remote: Remote,
     task: Option<String>,
     input: R,
     output: W,
     max_event: usize,
+) -> anyhow::Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    bridge_with_limits(remote, task, input, output, max_event, MCP_MAX_INPUT_LINE).await
+}
+
+async fn bridge_with_limits<R, W>(
+    remote: Remote,
+    task: Option<String>,
+    mut input: R,
+    output: W,
+    max_event: usize,
+    max_input_line: usize,
 ) -> anyhow::Result<()>
 where
     R: AsyncBufRead + Unpin,
@@ -101,8 +178,16 @@ where
         max_event,
     });
     let mut requests = tokio::task::JoinSet::new();
-    let mut lines = input.lines();
-    while let Some(line) = lines.next_line().await? {
+    loop {
+        let line = match read_stdin_line_bounded(&mut input, max_input_line).await? {
+            InputLine::Eof => break,
+            InputLine::TooLong { limit } => {
+                let _ =
+                    link.tx.send(rpc_error(Value::Null, -32600, &format!("request line exceeded {limit} byte limit")));
+                continue;
+            }
+            InputLine::Line(line) => line,
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -406,7 +491,10 @@ impl Link {
                 && v["result"]["isError"].as_bool() != Some(true)
             {
                 let mut s = self.session();
-                if tool == "iphone_select_device" || ictl_mcp::observes_device_tool(tool) {
+                if tool == "iphone_select_device" {
+                    s.had_device_session = false;
+                    s.needs_reobserve_after_rebuild = false;
+                } else if ictl_mcp::observes_device_tool(tool) {
                     s.had_device_session = true;
                     s.needs_reobserve_after_rebuild = false;
                 } else if ictl_mcp::requires_session_device(tool) {
@@ -1279,5 +1367,563 @@ mod tests {
         drop(to_b2);
         task2.await.unwrap().unwrap();
         server.abort();
+    }
+
+    /// S6-line: an oversized stdin request line (> 4 MiB) is drained cleanly up to the next `\n` (or EOF), answered
+    /// with a standard JSON-RPC `-32600` error, and the bridge continues serving subsequent valid requests without
+    /// disconnecting.
+    #[tokio::test]
+    async fn stdin_line_over_4mib_emits_rpc_error_and_continues_serving_next_request() {
+        use tokio::io::BufReader;
+
+        assert_eq!(MCP_MAX_INPUT_LINE, 4 * 1024 * 1024);
+
+        // Direct boundary checks: exact `max_bytes` passes (both `\n`-terminated and EOF), `max_bytes + 1` drains to
+        // `\n` without losing the following line.
+        let mut exact_nl = BufReader::new(&b"1234\nNEXT"[..]);
+        assert!(matches!(read_stdin_line_bounded(&mut exact_nl, 5).await.unwrap(), InputLine::Line(s) if s == "1234"));
+        assert!(matches!(read_stdin_line_bounded(&mut exact_nl, 5).await.unwrap(), InputLine::Line(s) if s == "NEXT"));
+        assert!(matches!(read_stdin_line_bounded(&mut exact_nl, 5).await.unwrap(), InputLine::Eof));
+
+        let mut exact_eof = BufReader::new(&b"12345"[..]);
+        assert!(
+            matches!(read_stdin_line_bounded(&mut exact_eof, 5).await.unwrap(), InputLine::Line(s) if s == "12345")
+        );
+
+        let mut over_then_ok = BufReader::new(&b"12345\nOK\n"[..]);
+        assert!(matches!(
+            read_stdin_line_bounded(&mut over_then_ok, 5).await.unwrap(),
+            InputLine::TooLong { limit: 5 }
+        ));
+        assert!(
+            matches!(read_stdin_line_bounded(&mut over_then_ok, 5).await.unwrap(), InputLine::Line(s) if s == "OK")
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let (headers, body) = read_http_post(&mut socket).await;
+                    if headers.starts_with("DELETE ") {
+                        write_http_response(&mut socket, "200 OK", "", "").await;
+                        return;
+                    }
+                    let reply =
+                        json!({"jsonrpc": "2.0", "id": body["id"], "result": {"method": body["method"]}}).to_string();
+                    write_http_response(&mut socket, "200 OK", "Content-Type: application/json\r\n", &reply).await;
+                });
+            }
+        });
+
+        let remote = Remote::new(&url, None, None).unwrap();
+        let (mut to_bridge, from_client) = tokio::io::duplex(256 * 1024);
+        let (to_client, from_bridge) = tokio::io::duplex(64 * 1024);
+        let bridge_task = tokio::spawn(bridge(remote, None, BufReader::new(from_client), to_client));
+        let mut answers = BufReader::new(from_bridge).lines();
+
+        // 1) Write a > 4 MiB single line followed immediately by a valid JSON-RPC request in a writer task so the
+        // 256 KiB duplex buffer drains incrementally as `read_stdin_line_bounded` discards the oversized line;
+        // 2) Then send an exact 4 MiB valid JSON-RPC request (`id: 10`);
+        // 3) Finally send a trailing > 4 MiB line terminated by EOF without a trailing newline.
+        let (exact_go_tx, exact_go_rx) = tokio::sync::oneshot::channel::<()>();
+        let (eof_go_tx, eof_go_rx) = tokio::sync::oneshot::channel::<()>();
+        let writer = tokio::spawn(async move {
+            let chunk = vec![b'A'; 64 * 1024];
+            to_bridge.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"params\":\"").await.unwrap();
+            for _ in 0..65 {
+                to_bridge.write_all(&chunk).await.unwrap();
+            }
+            to_bridge.write_all(b"\"}\n").await.unwrap();
+            to_bridge.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n").await.unwrap();
+
+            let _ = exact_go_rx.await;
+            let prefix = b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\",\"params\":{\"pad\":\"";
+            let suffix = b"\"}}\n";
+            let pad_len = MCP_MAX_INPUT_LINE - prefix.len() - suffix.len();
+            to_bridge.write_all(prefix).await.unwrap();
+            let mut rem = pad_len;
+            while rem > 0 {
+                let n = rem.min(chunk.len());
+                to_bridge.write_all(&chunk[..n]).await.unwrap();
+                rem -= n;
+            }
+            to_bridge.write_all(suffix).await.unwrap();
+
+            let _ = eof_go_rx.await;
+            for _ in 0..65 {
+                to_bridge.write_all(&chunk).await.unwrap();
+            }
+            drop(to_bridge);
+        });
+
+        let r1: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r1["id"], Value::Null);
+        assert_eq!(r1["error"]["code"], -32600, "oversize stdin line must return JSON-RPC -32600: {r1}");
+        assert!(
+            r1["error"]["message"].as_str().unwrap_or_default().contains(&MCP_MAX_INPUT_LINE.to_string()),
+            "error should report the byte limit: {r1}"
+        );
+
+        let r2: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r2["id"], 2);
+        assert_eq!(r2["result"]["method"], "tools/list", "valid request after oversized line must succeed: {r2}");
+
+        let _ = exact_go_tx.send(());
+        let r_exact: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r_exact["id"], 10, "exact 4 MiB valid request line must be accepted: {r_exact}");
+        assert_eq!(r_exact["result"]["method"], "tools/list");
+
+        let _ = eof_go_tx.send(());
+        let r3: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(r3["id"], Value::Null);
+        assert_eq!(r3["error"]["code"], -32600, "oversize line at EOF must also return -32600: {r3}");
+
+        assert!(answers.next_line().await.unwrap().is_none(), "bridge must exit cleanly after EOF");
+        writer.await.unwrap();
+        bridge_task.await.unwrap().unwrap();
+        server.abort();
+    }
+
+    /// PR-2C homologous behavior comparison matrix: drives the exact same scenario matrix (first observation,
+    /// mid-session device switch, 404 session rebuild, explicit `iphone_select_device` including select-then-404)
+    /// across `ictl-mcp` directly, `mcp_bridge` with a guarded viewer, and `mcp_bridge` with a legacy pre-guard
+    /// server, asserting 100% identical allow/block decisions and `not_sent`/`preflight` metadata.
+    #[tokio::test]
+    async fn ictl_mcp_and_mcp_bridge_session_guard_matrix_matches_100_percent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::BufReader;
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Decision {
+            Allowed,
+            BlockedPreflightNotSent,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct MatrixResult {
+            first_observe_then_tap: Decision,
+            switch_tap_blocked: Decision,
+            reobserve_then_tap: Decision,
+            rebuild_404_switched_tap_blocked: Decision,
+            rebuild_404_select_then_tap: Decision,
+            select_then_rebuild_404_then_tap: Decision,
+            fresh_rebuild_404_then_tap: Decision,
+        }
+
+        // Helper: run a mock daemon socket controlled by `active_dev`.
+        async fn spawn_mock_daemon(
+            socket: &Path,
+            active_dev: Arc<Mutex<(String, String, String)>>,
+        ) -> (tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
+            let listener = ictl_daemon::protocol::ipc::Listener::bind(socket).unwrap();
+            let taps = Arc::new(AtomicUsize::new(0));
+            let taps_srv = taps.clone();
+            let handle = tokio::spawn(async move {
+                while let Ok((mut peer, _)) = listener.accept().await {
+                    let mut line = String::new();
+                    if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let op = if req["op"] == protocol::ON_ENDPOINT {
+                        req["request"]["op"].as_str().unwrap().to_owned()
+                    } else {
+                        req["op"].as_str().unwrap().to_owned()
+                    };
+                    let (udid, name, ep) = active_dev.lock().unwrap().clone();
+                    let reply = match op.as_str() {
+                        "daemon" => protocol::Response::text(
+                            json!({"device": {"udid": udid, "name": name}, "endpoint_id": ep}).to_string(),
+                        ),
+                        "status" => protocol::Response::text(format!("Ready on {udid}"))
+                            .with_device(Some(protocol::ResponseDevice { udid, name })),
+                        "select_device" => protocol::Response::text("Switched"),
+                        "tap" => {
+                            taps_srv.fetch_add(1, Ordering::SeqCst);
+                            protocol::Response::text(format!("Tapped {udid}"))
+                        }
+                        "alert_check" => protocol::Response::text(""),
+                        other => protocol::Response::error(format!("unexpected op {other}")),
+                    };
+                    let _ = peer.write_all(format!("{}\n", json!(reply)).as_bytes()).await;
+                }
+            });
+            (handle, taps)
+        }
+
+        fn classify_rpc_reply(v: &Value) -> Decision {
+            if v.get("error").is_some() {
+                assert_eq!(v["error"]["data"]["delivery"], "not_sent", "{v}");
+                assert_eq!(v["error"]["data"]["stage"], "preflight", "{v}");
+                Decision::BlockedPreflightNotSent
+            } else if v["result"]["isError"].as_bool() == Some(true) {
+                assert_eq!(v["result"]["structuredContent"]["delivery"], "not_sent", "{v}");
+                assert_eq!(v["result"]["structuredContent"]["stage"], "preflight", "{v}");
+                Decision::BlockedPreflightNotSent
+            } else {
+                Decision::Allowed
+            }
+        }
+
+        // 1. Direct `ictl-mcp` HTTP client (no `mcp_bridge`).
+        async fn run_direct_ictl_mcp() -> MatrixResult {
+            let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+            let socket = temp.path().join("daemon.sock");
+            let active_dev = Arc::new(Mutex::new(("PHONE-A".to_owned(), "iPhone".to_owned(), "usb:1".to_owned())));
+            let (daemon, taps) = spawn_mock_daemon(&socket, active_dev.clone()).await;
+            let login = "matrix-direct-tok".to_owned();
+            #[allow(deprecated)]
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+            async fn init_session(client: &reqwest::Client, url: &str, login: &str) -> String {
+                let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+                let resp = client
+                    .post(format!("{url}/mcp"))
+                    .bearer_auth(login)
+                    .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
+                    .json(&init)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), 200);
+                let sid = resp.headers().get("mcp-session-id").unwrap().to_str().unwrap().to_owned();
+                let _ = resp.text().await.unwrap();
+                let notif = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+                let r2 = client
+                    .post(format!("{url}/mcp"))
+                    .bearer_auth(login)
+                    .header("mcp-session-id", &sid)
+                    .header("mcp-protocol-version", "2025-06-18")
+                    .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
+                    .json(&notif)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r2.status(), 202);
+                sid
+            }
+
+            async fn call_tool(
+                client: &reqwest::Client,
+                url: &str,
+                login: &str,
+                sid: &str,
+                id: u64,
+                name: &str,
+                arguments: Value,
+            ) -> (u16, Option<Value>) {
+                let body =
+                    json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+                let resp = client
+                    .post(format!("{url}/mcp"))
+                    .bearer_auth(login)
+                    .header("mcp-session-id", sid)
+                    .header("mcp-protocol-version", "2025-06-18")
+                    .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap();
+                let status = resp.status().as_u16();
+                let text = resp.text().await.unwrap();
+                if status != 200 {
+                    return (status, None);
+                }
+                // Parse either JSON or SSE `data: ...` line matching `id`.
+                let parsed = serde_json::from_str::<Value>(&text).ok().or_else(|| {
+                    text.lines()
+                        .filter_map(|l| l.strip_prefix("data:"))
+                        .find_map(|d| serde_json::from_str::<Value>(d.trim()).ok().filter(|v| v["id"] == id))
+                });
+                (status, parsed)
+            }
+
+            // Fresh viewer #1 -> observe PHONE-A -> tap allowed.
+            let url1 = ictl_viewer::serve_test_mcp(temp.path(), &socket, &login).await.unwrap();
+            let sid1 = init_session(&client, &url1, &login).await;
+            let (st, v) = call_tool(&client, &url1, &login, &sid1, 2, "iphone_status", json!({})).await;
+            assert_eq!(st, 200);
+            assert_eq!(classify_rpc_reply(&v.unwrap()), Decision::Allowed);
+            let (_, v) = call_tool(&client, &url1, &login, &sid1, 3, "iphone_tap", json!({"x":1,"y":2})).await;
+            let first_observe_then_tap = classify_rpc_reply(&v.unwrap());
+
+            // Mid-session switch to IPAD-B -> tap blocked -> status re-observes -> tap allowed.
+            *active_dev.lock().unwrap() = ("IPAD-B".into(), "iPad".into(), "usb:2".into());
+            let taps_before = taps.load(Ordering::SeqCst);
+            let (_, v) = call_tool(&client, &url1, &login, &sid1, 4, "iphone_tap", json!({"x":1,"y":2})).await;
+            let switch_tap_blocked = classify_rpc_reply(&v.unwrap());
+            assert_eq!(taps.load(Ordering::SeqCst), taps_before);
+            let (_, v) = call_tool(&client, &url1, &login, &sid1, 5, "iphone_status", json!({})).await;
+            assert_eq!(classify_rpc_reply(&v.unwrap()), Decision::Allowed);
+            let (_, v) = call_tool(&client, &url1, &login, &sid1, 6, "iphone_tap", json!({"x":1,"y":2})).await;
+            let reobserve_then_tap = classify_rpc_reply(&v.unwrap());
+
+            // Viewer #2 (simulating 404 eviction/restart) while daemon switches back to PHONE-A.
+            *active_dev.lock().unwrap() = ("PHONE-A".into(), "iPhone".into(), "usb:3".into());
+            let url2 = ictl_viewer::serve_test_mcp(temp.path(), &socket, &login).await.unwrap();
+            let (st404, _) = call_tool(&client, &url2, &login, &sid1, 7, "iphone_tap", json!({"x":1,"y":2})).await;
+            assert_eq!(st404, 404);
+            let sid2 = init_session(&client, &url2, &login).await;
+            let (_, v) = call_tool(&client, &url2, &login, &sid2, 8, "iphone_tap", json!({"x":1,"y":2})).await;
+            let rebuild_404_switched_tap_blocked = classify_rpc_reply(&v.unwrap());
+
+            // Explicit `iphone_select_device` recovers from the blocked rebuild.
+            let (_, v) =
+                call_tool(&client, &url2, &login, &sid2, 9, "iphone_select_device", json!({"device":"PHONE-A"})).await;
+            assert_eq!(classify_rpc_reply(&v.unwrap()), Decision::Allowed);
+            let (_, v) = call_tool(&client, &url2, &login, &sid2, 10, "iphone_tap", json!({"x":1,"y":2})).await;
+            let rebuild_404_select_then_tap = classify_rpc_reply(&v.unwrap());
+
+            // `observe -> iphone_select_device -> 404 rebuild -> tap` is allowed (`clear_session_device` clears pin).
+            let (_, v) =
+                call_tool(&client, &url2, &login, &sid2, 11, "iphone_select_device", json!({"device":"IPAD-B"})).await;
+            assert_eq!(classify_rpc_reply(&v.unwrap()), Decision::Allowed);
+            let url3 = ictl_viewer::serve_test_mcp(temp.path(), &socket, &login).await.unwrap();
+            let sid3 = init_session(&client, &url3, &login).await;
+            let (_, v) = call_tool(&client, &url3, &login, &sid3, 12, "iphone_tap", json!({"x":1,"y":2})).await;
+            let select_then_rebuild_404_then_tap = classify_rpc_reply(&v.unwrap());
+
+            // Fresh brand-new principal (no prior device interaction) + 404 rebuild -> tap allowed.
+            let temp_fresh = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+            let url_f1 = ictl_viewer::serve_test_mcp(temp_fresh.path(), &socket, &login).await.unwrap();
+            let sid_f1 = init_session(&client, &url_f1, &login).await;
+            let url_f2 = ictl_viewer::serve_test_mcp(temp_fresh.path(), &socket, &login).await.unwrap();
+            let (st404, _) = call_tool(&client, &url_f2, &login, &sid_f1, 13, "iphone_tap", json!({"x":1,"y":2})).await;
+            assert_eq!(st404, 404);
+            let sid_f2 = init_session(&client, &url_f2, &login).await;
+            let (_, v) = call_tool(&client, &url_f2, &login, &sid_f2, 14, "iphone_tap", json!({"x":1,"y":2})).await;
+            let fresh_rebuild_404_then_tap = classify_rpc_reply(&v.unwrap());
+
+            daemon.abort();
+            MatrixResult {
+                first_observe_then_tap,
+                switch_tap_blocked,
+                reobserve_then_tap,
+                rebuild_404_switched_tap_blocked,
+                rebuild_404_select_then_tap,
+                select_then_rebuild_404_then_tap,
+                fresh_rebuild_404_then_tap,
+            }
+        }
+
+        // 2. `mcp_bridge` against guarded `ictl-viewer` (via switchable TCP proxy to simulate viewer restarts / 404).
+        async fn run_bridge_guarded() -> MatrixResult {
+            let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+            let socket = temp.path().join("daemon.sock");
+            let active_dev = Arc::new(Mutex::new(("PHONE-A".to_owned(), "iPhone".to_owned(), "usb:1".to_owned())));
+            let (daemon, _) = spawn_mock_daemon(&socket, active_dev.clone()).await;
+            let login = "matrix-bridge-tok".to_owned();
+            let url1 = ictl_viewer::serve_test_mcp(temp.path(), &socket, &login).await.unwrap();
+            let upstream = Arc::new(Mutex::new(url1.strip_prefix("http://").unwrap().to_owned()));
+            let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_url = format!("http://{}", proxy_listener.local_addr().unwrap());
+            let upstream_srv = upstream.clone();
+            let proxy = tokio::spawn(async move {
+                while let Ok((mut inbound, _)) = proxy_listener.accept().await {
+                    let target = upstream_srv.lock().unwrap().clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut outbound) = tokio::net::TcpStream::connect(&target).await {
+                            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                        }
+                    });
+                }
+            });
+
+            let remote = Remote::new(&proxy_url, None, Some(login.clone())).unwrap();
+            let (mut to_bridge, from_client) = tokio::io::duplex(1 << 16);
+            let (to_client, from_bridge) = tokio::io::duplex(1 << 16);
+            let bridge_task = tokio::spawn(bridge(remote, None, BufReader::new(from_client), to_client));
+            let mut answers = BufReader::new(from_bridge).lines();
+
+            macro_rules! rpc {
+                ($id:expr, $name:expr, $args:expr) => {{
+                    let line = json!({"jsonrpc":"2.0","id":$id,"method":"tools/call","params":{"name":$name,"arguments":$args}}).to_string();
+                    to_bridge.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+                    serde_json::from_str::<Value>(&answers.next_line().await.unwrap().unwrap()).unwrap()
+                }};
+            }
+
+            to_bridge.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}\n").await.unwrap();
+            let _init: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
+            to_bridge.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n").await.unwrap();
+
+            assert_eq!(classify_rpc_reply(&rpc!(2, "iphone_status", json!({}))), Decision::Allowed);
+            let first_observe_then_tap = classify_rpc_reply(&rpc!(3, "iphone_tap", json!({"x":1,"y":2})));
+
+            *active_dev.lock().unwrap() = ("IPAD-B".into(), "iPad".into(), "usb:2".into());
+            let switch_tap_blocked = classify_rpc_reply(&rpc!(4, "iphone_tap", json!({"x":1,"y":2})));
+            assert_eq!(classify_rpc_reply(&rpc!(5, "iphone_status", json!({}))), Decision::Allowed);
+            let reobserve_then_tap = classify_rpc_reply(&rpc!(6, "iphone_tap", json!({"x":1,"y":2})));
+
+            *active_dev.lock().unwrap() = ("PHONE-A".into(), "iPhone".into(), "usb:3".into());
+            let url2 = ictl_viewer::serve_test_mcp(temp.path(), &socket, &login).await.unwrap();
+            *upstream.lock().unwrap() = url2.strip_prefix("http://").unwrap().to_owned();
+            let rebuild_404_switched_tap_blocked = classify_rpc_reply(&rpc!(7, "iphone_tap", json!({"x":1,"y":2})));
+            assert_eq!(
+                classify_rpc_reply(&rpc!(8, "iphone_select_device", json!({"device":"PHONE-A"}))),
+                Decision::Allowed
+            );
+            let rebuild_404_select_then_tap = classify_rpc_reply(&rpc!(9, "iphone_tap", json!({"x":1,"y":2})));
+
+            assert_eq!(
+                classify_rpc_reply(&rpc!(10, "iphone_select_device", json!({"device":"IPAD-B"}))),
+                Decision::Allowed
+            );
+            let url3 = ictl_viewer::serve_test_mcp(temp.path(), &socket, &login).await.unwrap();
+            *upstream.lock().unwrap() = url3.strip_prefix("http://").unwrap().to_owned();
+            let select_then_rebuild_404_then_tap = classify_rpc_reply(&rpc!(11, "iphone_tap", json!({"x":1,"y":2})));
+
+            drop(to_bridge);
+            bridge_task.await.unwrap().unwrap();
+
+            // Fresh unobserved session + 404 rebuild -> tap allowed.
+            let temp_fresh = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+            let url_f1 = ictl_viewer::serve_test_mcp(temp_fresh.path(), &socket, &login).await.unwrap();
+            *upstream.lock().unwrap() = url_f1.strip_prefix("http://").unwrap().to_owned();
+            let remote_f = Remote::new(&proxy_url, None, Some(login.clone())).unwrap();
+            let (mut to_b2, from_c2) = tokio::io::duplex(1 << 16);
+            let (to_c2, from_b2) = tokio::io::duplex(1 << 16);
+            let task2 = tokio::spawn(bridge(remote_f, None, BufReader::new(from_c2), to_c2));
+            let mut ans2 = BufReader::new(from_b2).lines();
+            to_b2.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}\n").await.unwrap();
+            let _ = ans2.next_line().await.unwrap().unwrap();
+            to_b2.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n").await.unwrap();
+            let url_f2 = ictl_viewer::serve_test_mcp(temp_fresh.path(), &socket, &login).await.unwrap();
+            *upstream.lock().unwrap() = url_f2.strip_prefix("http://").unwrap().to_owned();
+            to_b2.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"iphone_tap\",\"arguments\":{\"x\":1,\"y\":2}}}\n").await.unwrap();
+            let v: Value = serde_json::from_str(&ans2.next_line().await.unwrap().unwrap()).unwrap();
+            let fresh_rebuild_404_then_tap = classify_rpc_reply(&v);
+            drop(to_b2);
+            task2.await.unwrap().unwrap();
+
+            proxy.abort();
+            daemon.abort();
+            MatrixResult {
+                first_observe_then_tap,
+                switch_tap_blocked,
+                reobserve_then_tap,
+                rebuild_404_switched_tap_blocked,
+                rebuild_404_select_then_tap,
+                select_then_rebuild_404_then_tap,
+                fresh_rebuild_404_then_tap,
+            }
+        }
+
+        // 3. `mcp_bridge` against legacy pre-guard server (verifies local bridge guard aligns with `ictl-mcp` on
+        //    404 rebuild, `iphone_select_device` recovery, `select -> 404 -> tap`, and fresh `init -> 404 -> tap`).
+        async fn run_bridge_legacy_404_alignment() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let active_sid = Arc::new(Mutex::new(String::new()));
+            let active_sid_srv = active_sid.clone();
+            let seq = Arc::new(AtomicUsize::new(0));
+            let seq_srv = seq.clone();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else { break };
+                    let active_sid = active_sid_srv.clone();
+                    let seq = seq_srv.clone();
+                    tokio::spawn(async move {
+                        let (headers, body) = read_http_post(&mut socket).await;
+                        if headers.starts_with("DELETE ") {
+                            write_http_response(&mut socket, "200 OK", "", "").await;
+                            return;
+                        }
+                        let method = body["method"].as_str().unwrap_or("");
+                        let sid = header_value(&headers, "mcp-session-id");
+                        if method == "initialize" {
+                            let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                            let new_sid = format!("legacy-{n}");
+                            *active_sid.lock().unwrap() = new_sid.clone();
+                            let reply = json!({"jsonrpc":"2.0","id":body["id"],"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"old","version":"1"}}}).to_string();
+                            write_http_response(
+                                &mut socket,
+                                "200 OK",
+                                &format!("Content-Type: application/json\r\nmcp-session-id: {new_sid}\r\n"),
+                                &reply,
+                            )
+                            .await;
+                        } else if method == "notifications/initialized" {
+                            write_http_response(&mut socket, "202 Accepted", "", "").await;
+                        } else if sid.as_deref() != Some(active_sid.lock().unwrap().as_str()) {
+                            write_http_response(&mut socket, "404 Not Found", "", "expired").await;
+                        } else {
+                            let reply = json!({"jsonrpc":"2.0","id":body["id"],"result":{"content":[{"type":"text","text":"ok"}]}}).to_string();
+                            write_http_response(&mut socket, "200 OK", "Content-Type: application/json\r\n", &reply)
+                                .await;
+                        }
+                    });
+                }
+            });
+
+            let remote = Remote::new(&url, None, None).unwrap();
+            let (mut to_b, from_c) = tokio::io::duplex(1 << 16);
+            let (to_c, from_b) = tokio::io::duplex(1 << 16);
+            let task = tokio::spawn(bridge(remote, None, BufReader::new(from_c), to_c));
+            let mut ans = BufReader::new(from_b).lines();
+            macro_rules! rpc {
+                ($id:expr, $name:expr, $args:expr) => {{
+                    let line = json!({"jsonrpc":"2.0","id":$id,"method":"tools/call","params":{"name":$name,"arguments":$args}}).to_string();
+                    to_b.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+                    serde_json::from_str::<Value>(&ans.next_line().await.unwrap().unwrap()).unwrap()
+                }};
+            }
+
+            to_b.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n").await.unwrap();
+            let _ = ans.next_line().await.unwrap().unwrap();
+            to_b.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n").await.unwrap();
+
+            // Fresh unobserved session -> expire (404) -> tap ALLOWED.
+            *active_sid.lock().unwrap() = "expired".into();
+            assert_eq!(classify_rpc_reply(&rpc!(2, "iphone_tap", json!({"x":1,"y":2}))), Decision::Allowed);
+
+            // Now `had_device_session == true` -> expire (404) -> tap BLOCKED -> `iphone_select_device` unblocks -> tap ALLOWED.
+            *active_sid.lock().unwrap() = "expired".into();
+            assert_eq!(
+                classify_rpc_reply(&rpc!(3, "iphone_tap", json!({"x":1,"y":2}))),
+                Decision::BlockedPreflightNotSent
+            );
+            assert_eq!(
+                classify_rpc_reply(&rpc!(4, "iphone_select_device", json!({"device":"IPAD-B"}))),
+                Decision::Allowed
+            );
+            // Immediately after `iphone_select_device`, `had_device_session` is reset (`false`), matching `ictl-mcp`'s
+            // `clear_session_device()`: an immediate 404 rebuild allows the next tap!
+            *active_sid.lock().unwrap() = "expired".into();
+            assert_eq!(classify_rpc_reply(&rpc!(5, "iphone_tap", json!({"x":1,"y":2}))), Decision::Allowed);
+
+            drop(to_b);
+            task.await.unwrap().unwrap();
+            srv.abort();
+        }
+
+        let expected = MatrixResult {
+            first_observe_then_tap: Decision::Allowed,
+            switch_tap_blocked: Decision::BlockedPreflightNotSent,
+            reobserve_then_tap: Decision::Allowed,
+            rebuild_404_switched_tap_blocked: Decision::BlockedPreflightNotSent,
+            rebuild_404_select_then_tap: Decision::Allowed,
+            select_then_rebuild_404_then_tap: Decision::Allowed,
+            fresh_rebuild_404_then_tap: Decision::Allowed,
+        };
+        let direct = run_direct_ictl_mcp().await;
+        let bridged = run_bridge_guarded().await;
+        assert_eq!(direct, expected, "direct ictl-mcp matrix mismatch");
+        assert_eq!(bridged, expected, "mcp_bridge guarded matrix mismatch");
+        assert_eq!(direct, bridged, "ictl-mcp and mcp_bridge guard decisions must match 100%");
+
+        run_bridge_legacy_404_alignment().await;
+
+        // Tool classification parity: `requires_session_device` and `observes_device_tool` must be disjoint.
+        for tool in ictl_mcp::tools() {
+            let name = tool.name.as_ref();
+            assert!(
+                !(ictl_mcp::requires_session_device(name) && ictl_mcp::observes_device_tool(name)),
+                "tool {name} cannot both require session device and observe device"
+            );
+        }
     }
 }

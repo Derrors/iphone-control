@@ -3459,6 +3459,155 @@ async fn task_finish_and_stop_immediately_close_bound_http_mcp_sessions() {
     server.abort();
 }
 
+/// S4 end-to-end through `ictl-viewer`:
+/// 1) A quiet task-bound `/mcp` session survives ordinary `/mcp` session churn past the session cap;
+/// 2) If a task is stopped (`POST /api/agent/tasks/<id>/stop`, which only knows the task ID) right while `/mcp`
+///    `initialize` is racing, `bind_task_mcp_session` atomically sees the closed-task tombstone, refuses to bind
+///    either `id:` or `tok:` as an orphan, and closes the freshly minted session immediately.
+#[tokio::test]
+async fn viewer_task_mcp_session_survives_ordinary_churn_and_closes_when_task_ends_mid_request() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+
+    let daemon = tokio::spawn(async move {
+        while let Ok((mut peer, _)) = listener.accept().await {
+            let mut line = String::new();
+            if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let reply = match req["op"].as_str() {
+                Some("task_check") => match req["task"].as_str() {
+                    Some("tok-quiet") => Response::text("task-quiet"),
+                    Some("tok-race") => Response::text("task-race"),
+                    _ => Response::error("unknown or ended task"),
+                },
+                Some("task_control") => Response::text("ok"),
+                _ => Response::text("ok"),
+            };
+            let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
+        }
+    });
+
+    let owner_tok = "owner-s4-tok".to_owned();
+    let (svc, store, sessions) = ictl_mcp::http_service_with_sessions(socket.clone(), None, 3);
+    let mut ctx = test_ctx(temp.path(), &socket);
+    ctx.auth = Some(auth::Auth::fixed(
+        vec![auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: owner_tok.clone(), created: 0 }],
+        8202,
+    ));
+    ctx.mcp = Some(svc);
+    ctx.mcp_principals = Some(store);
+    ctx.mcp_sessions = Some(sessions.clone());
+    let ctx = Arc::new(ctx);
+
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+    let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+    let extract_sid = |resp: &str| {
+        resp.lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("mcp-session-id").then(|| v.trim().to_owned())
+            })
+            .expect("mcp-session-id header")
+    };
+
+    // 1. Open one quiet task session (`tok-quiet`), then churn 5 ordinary sessions through a cap-3 manager.
+    let task_init = exchange(
+        &ctx,
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nIphone-Control-Task-Token: tok-quiet\r\n\
+             Content-Length: {}\r\n\r\n{init}",
+            init.len()
+        ),
+    )
+    .await;
+    assert!(task_init.starts_with("HTTP/1.1 200"), "{task_init}");
+    let task_sid = extract_sid(&task_init);
+
+    let ord_init = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\nAuthorization: Bearer {owner_tok}\r\n\
+         Content-Length: {}\r\n\r\n{init}",
+        init.len()
+    );
+    let mut ord_sids = Vec::new();
+    for _ in 0..5 {
+        let r = exchange(&ctx, ord_init.clone()).await;
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        ord_sids.push(extract_sid(&r));
+    }
+    assert_eq!(sessions.active_count().await, 3);
+
+    // The quiet task session must still work (HTTP 200), while the oldest ordinary session was evicted (404).
+    let task_list = exchange(
+        &ctx,
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nIphone-Control-Task-Token: tok-quiet\r\n\
+             Mcp-Session-Id: {task_sid}\r\nMcp-Protocol-Version: 2025-06-18\r\nContent-Length: {}\r\n\r\n{list}",
+            list.len()
+        ),
+    )
+    .await;
+    assert!(task_list.starts_with("HTTP/1.1 200"), "quiet task session must survive ordinary churn: {task_list}");
+
+    let evicted_ord = exchange(
+        &ctx,
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nAuthorization: Bearer {owner_tok}\r\n\
+             Mcp-Session-Id: {}\r\nMcp-Protocol-Version: 2025-06-18\r\nContent-Length: {}\r\n\r\n{list}",
+            ord_sids[0],
+            list.len()
+        ),
+    )
+    .await;
+    assert!(evicted_ord.starts_with("HTTP/1.1 404"), "oldest ordinary session should be evicted: {evicted_ord}");
+
+    // 2. Simulate stop arriving for `task-race` (recording tombstone `id:task-race` before a racing `/mcp` request
+    //    finishes binding its newly minted session): `bind_task_mcp_session` atomically refuses both `id:task-race`
+    //    and `tok:hash(tok-race)` and closes the freshly minted session immediately so no orphan remains.
+    let stop = exchange(
+        &ctx,
+        format!(
+            "POST /api/agent/tasks/task-race/stop HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+             Authorization: Bearer {owner_tok}\r\nContent-Length: 2\r\n\r\n{{}}"
+        ),
+    )
+    .await;
+    assert!(stop.starts_with("HTTP/1.1 200"), "{stop}");
+
+    let race_init = exchange(
+        &ctx,
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nIphone-Control-Task-Token: tok-race\r\n\
+             Content-Length: {}\r\n\r\n{init}",
+            init.len()
+        ),
+    )
+    .await;
+    let race_sid = extract_sid(&race_init);
+    let reuse_race = exchange(
+        &ctx,
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nAuthorization: Bearer {owner_tok}\r\n\
+             Mcp-Session-Id: {race_sid}\r\nMcp-Protocol-Version: 2025-06-18\r\nContent-Length: {}\r\n\r\n{list}",
+            list.len()
+        ),
+    )
+    .await;
+    assert!(reuse_race.starts_with("HTTP/1.1 404"), "stopped-task session must be closed immediately: {reuse_race}");
+
+    daemon.abort();
+}
+
 /// Long-lived `/api/events` SSE streams authenticated by either a `v3` browser cookie or a Bearer token must close
 /// promptly when their token is renewed (`--new`) or removed, and subsequent requests with the old credentials fail.
 #[tokio::test]

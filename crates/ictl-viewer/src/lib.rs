@@ -211,14 +211,26 @@ impl Ctx {
     }
 
     /// Associates an active HTTP MCP session with a task ID and/or hashed task token so it is closed on task end.
-    fn bind_task_mcp_session(&self, session_id: &str, task_id: Option<&str>, task_token: Option<&str>) {
-        let Some(sessions) = &self.mcp_sessions else { return };
+    ///
+    /// Atomically verifies none of the task keys were already closed (preventing an orphan binding if the task ended
+    /// while `/mcp` was handling a request); if already closed, tears down `session_id` immediately and returns `false`.
+    async fn bind_task_mcp_session(&self, session_id: &str, task_id: Option<&str>, task_token: Option<&str>) -> bool {
+        let Some(sessions) = &self.mcp_sessions else { return true };
+        let mut keys = Vec::with_capacity(2);
         if let Some(id) = task_id.filter(|s| !s.is_empty()) {
-            sessions.bind_task(session_id, &format!("id:{id}"));
+            keys.push(format!("id:{id}"));
         }
         if let Some(tok) = task_token.filter(|s| !s.is_empty()) {
-            sessions.bind_task(session_id, &auth::task_token_key(tok));
+            keys.push(auth::task_token_key(tok));
         }
+        if keys.is_empty() {
+            return true;
+        }
+        if !sessions.bind_task_keys(session_id, &keys) {
+            sessions.close_session(session_id).await;
+            return false;
+        }
+        true
     }
 
     /// Closes all HTTP MCP sessions bound to a finished, stopped, or rejected task.

@@ -55,15 +55,62 @@ fn stream_request_line(req: &Request, expect_udid: Option<&str>, low_bandwidth: 
     Ok(RequestEnvelope::encode_line(req, None, &meta)?)
 }
 
+/// Maximum size in bytes of a single NDJSON reply line read from the daemon control socket (S6-line).
+///
+/// Sized above the largest legitimate daemon reply (`Request::AppLogs`: up to 8 MiB raw text -> ~10-12 MiB
+/// JSON-escaped; point-resolution/crop JPEG screenshots < 1 MiB) while strictly bounding client memory.
+pub const MAX_REPLY_LINE: usize = 16 * 1024 * 1024;
+
+/// Reads a single `\n`-terminated line (or EOF) from `reader`, rejecting any line exceeding `max_bytes` with
+/// `io::ErrorKind::InvalidData` without silently truncating or buffering unbounded bytes. Preserves any bytes buffered
+/// after `\n` for subsequent streaming reads.
+async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    use tokio::io::AsyncBufReadExt;
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("daemon reply line exceeded {max_bytes} byte limit"),
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let n = available.len();
+        if buf.len().saturating_add(n) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("daemon reply line exceeded {max_bytes} byte limit"),
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(n);
+    }
+    String::from_utf8(buf).map(Some).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 async fn read_stream_reply<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut tokio::io::BufReader<R>,
     timeout_msg: &'static str,
 ) -> std::io::Result<Result<(), String>> {
-    use tokio::io::AsyncBufReadExt;
-    let mut first = String::new();
-    tokio::time::timeout(std::time::Duration::from_secs(30), reader.read_line(&mut first))
+    let first = tokio::time::timeout(std::time::Duration::from_secs(30), read_line_bounded(reader, MAX_REPLY_LINE))
         .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, timeout_msg))??;
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, timeout_msg))??
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the daemon closed the connection"))?;
     Ok(match serde_json::from_str::<Response>(&first).map_err(std::io::Error::other)? {
         Response::Error { message, .. } => Err(message),
         _ => Ok(()),
@@ -279,7 +326,7 @@ pub async fn exchange_on_endpoint(
     flag: Option<RequestFlag>,
     endpoint: Option<&str>,
 ) -> Result<Response, ExchangeError> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncWriteExt, BufReader};
     let mut stage = FailureStage::Connect;
     let exchange = async {
         let stream = connect(socket).await?;
@@ -300,8 +347,10 @@ pub async fn exchange_on_endpoint(
         stage = FailureStage::Send;
         w.write_all(line.as_bytes()).await?;
         stage = FailureStage::Reply;
-        let mut resp = String::new();
-        BufReader::new(r).read_line(&mut resp).await?;
+        let mut reader = BufReader::new(r);
+        let resp = read_line_bounded(&mut reader, MAX_REPLY_LINE).await?.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the daemon closed the connection")
+        })?;
         serde_json::from_str(&resp).map_err(std::io::Error::other)
     };
     let result = match timeout {
@@ -338,7 +387,7 @@ pub struct TaskOpened {
 /// A task's events as the daemon streams them ([`Request::TaskOpen`], [`Request::TaskEvents`]). For an opened task
 /// this is also its lease: dropping it ends the task as abandoned unless it ended before
 pub struct TaskStream {
-    lines: tokio::io::Lines<tokio::io::BufReader<crate::ipc::OwnedReadHalf>>,
+    reader: tokio::io::BufReader<crate::ipc::OwnedReadHalf>,
     _w: crate::ipc::OwnedWriteHalf,
 }
 
@@ -346,7 +395,7 @@ impl TaskStream {
     /// The next event; `None` when the task ended (after its `done`) or the daemon went away
     pub async fn next(&mut self) -> Option<TaskEvent> {
         loop {
-            let line = self.lines.next_line().await.ok()??;
+            let line = read_line_bounded(&mut self.reader, MAX_REPLY_LINE).await.ok()??;
             if let Ok(e) = serde_json::from_str(&line) {
                 return Some(e);
             }
@@ -366,22 +415,22 @@ pub(crate) async fn open_stream_with_timeout(
     req: &Request,
     timeout: std::time::Duration,
 ) -> std::io::Result<(Response, TaskStream)> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncWriteExt, BufReader};
     let stream = connect(socket).await?;
     let (r, mut w) = stream.into_split();
     let (task, task_step) = current_task();
     let meta = RequestMeta { lang: Some(ictl_l10n::lang()), task, task_step, ..Default::default() };
     let line = RequestEnvelope::encode_line(req, None, &meta)?;
-    let mut lines = BufReader::new(r).lines();
+    let mut reader = BufReader::new(r);
     let first = tokio::time::timeout(timeout, async {
         w.write_all(line.as_bytes()).await?;
-        lines.next_line().await
+        read_line_bounded(&mut reader, MAX_REPLY_LINE).await
     })
     .await
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out waiting for daemon stream reply"))??
     .ok_or_else(|| std::io::Error::other("the daemon closed the connection"))?;
     let resp = serde_json::from_str(&first).map_err(std::io::Error::other)?;
-    Ok((resp, TaskStream { lines, _w: w }))
+    Ok((resp, TaskStream { reader, _w: w }))
 }
 
 /// Opens a task bound to the device the daemon controls now ([`Request::TaskOpen`]). `Err` is a message
@@ -513,6 +562,90 @@ mod tests {
         let mut fwd_bytes = Vec::new();
         fwd.read_to_end(&mut fwd_bytes).await.unwrap();
         assert_eq!(fwd_bytes, b"HTTP/1.1 200 OK");
+
+        server.await.unwrap();
+    }
+
+    /// S6-line: a single reply line exceeding `MAX_REPLY_LINE` (16 MiB) is rejected with an explicit `InvalidData`
+    /// error carrying `Delivery::Unknown` + `FailureStage::Reply` (never silently truncated and never `NotSent`);
+    /// legitimate replies within the 16 MiB limit succeed, and stream handshake / `TaskStream` lines share the cap.
+    #[tokio::test]
+    async fn reply_line_over_16mib_returns_unknown_reply_stage_and_never_truncates() {
+        assert_eq!(MAX_REPLY_LINE, 16 * 1024 * 1024);
+
+        // 1. Direct helper boundary check: exact `max_bytes` succeeds, `max_bytes + 1` fails with InvalidData.
+        let mut exact = BufReader::new(&b"1234\nTAIL"[..]);
+        assert_eq!(read_line_bounded(&mut exact, 5).await.unwrap().as_deref(), Some("1234\n"));
+        let mut tail = Vec::new();
+        exact.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, b"TAIL", "bounded line reader must preserve bytes after newline");
+
+        let mut over = BufReader::new(&b"12345\n"[..]);
+        let err = read_line_bounded(&mut over, 5).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let mut no_nl_over = BufReader::new(&b"123456"[..]);
+        let err = read_line_bounded(&mut no_nl_over, 5).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // 2. End-to-end `exchange_on_endpoint` against a mock daemon sending > 16 MiB single-line reply.
+        let dir = ictl_fs::short_temp_dir("pl");
+        let sock = dir.join("s.sock");
+        let listener = crate::ipc::Listener::bind(&sock).unwrap();
+
+        let server = tokio::spawn(async move {
+            // Request 1: oversized (> 16 MiB) reply line.
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut req_line = String::new();
+            BufReader::new(&mut conn).read_line(&mut req_line).await.unwrap();
+            let chunk = vec![b'x'; 256 * 1024];
+            let _ = conn.write_all(b"{\"text\":\"").await;
+            for _ in 0..65 {
+                if conn.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+            let _ = conn.write_all(b"\"}\n").await;
+            drop(conn);
+
+            // Request 2: oversized initial stream handshake reply on `open_stream_with_timeout`.
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut req_line = String::new();
+            BufReader::new(&mut conn).read_line(&mut req_line).await.unwrap();
+            let _ = conn.write_all(b"{\"text\":\"").await;
+            for _ in 0..65 {
+                if conn.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+            let _ = conn.write_all(b"\"}\n").await;
+            drop(conn);
+        });
+
+        let err = exchange_on_endpoint(
+            &sock,
+            &Request::Status,
+            Some(std::time::Duration::from_secs(10)),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.source.kind(), std::io::ErrorKind::InvalidData, "unexpected error: {err:?}");
+        assert_eq!(err.failure.delivery, Delivery::Unknown, "oversize reply must report Delivery::Unknown");
+        assert_eq!(err.failure.stage, FailureStage::Reply, "oversize reply must report FailureStage::Reply");
+
+        let stream_err = open_stream_with_timeout(
+            &sock,
+            &Request::TaskEvents { id: "t1".into() },
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .err()
+        .expect("oversize stream handshake reply must fail");
+        assert_eq!(stream_err.kind(), std::io::ErrorKind::InvalidData);
 
         server.await.unwrap();
     }

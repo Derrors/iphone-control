@@ -392,7 +392,10 @@ fn invocation(args: impl IntoIterator<Item = std::ffi::OsString>) -> ictl_daemon
         let b = arg.as_encoded_bytes();
         let (name, value) = match b.iter().position(|c| *c == b'=') {
             Some(i) if b.starts_with(b"--") => {
-                (&b[..i], Some(std::ffi::OsString::from(String::from_utf8_lossy(&b[i + 1..]).into_owned())))
+                // SAFETY: `b` comes from `OsStr::as_encoded_bytes()` and `b[i] == b'='` is an ASCII byte boundary,
+                // so the suffix `&b[i + 1..]` is guaranteed to be a valid encoded `OsStr` on every platform.
+                let val = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&b[i + 1..]) }.to_os_string();
+                (&b[..i], Some(val))
             }
             _ => (b, None),
         };
@@ -963,6 +966,29 @@ mod tests {
         let odd =
             vec![OsString::from("mcp"), OsString::from_vec(vec![0xff, 0xfe]), OsString::from("--task-token-file=/t")];
         assert!(super::invocation(odd).local);
+    }
+
+    /// `--socket=` and `--data-dir=` preserve non-UTF-8 Unix path bytes losslessly (no `from_utf8_lossy` U+FFFD).
+    #[cfg(unix)]
+    #[test]
+    fn socket_and_data_dir_equals_preserve_non_utf8_bytes_losslessly() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let raw_sock = b"/tmp/ictl-\xff-dir/ctl.sock";
+        let raw_data = b"/tmp/ictl-\xfe-data";
+        let mut sock_arg = b"--socket=".to_vec();
+        sock_arg.extend_from_slice(raw_sock);
+        let mut data_arg = b"--data-dir=".to_vec();
+        data_arg.extend_from_slice(raw_data);
+
+        let inv = super::invocation(vec![
+            OsString::from_vec(sock_arg),
+            OsString::from_vec(data_arg),
+            OsString::from("status"),
+        ]);
+        assert_eq!(inv.socket.as_deref().unwrap().as_os_str().as_bytes(), raw_sock);
+        assert_eq!(inv.data_dir.as_deref().unwrap().as_os_str().as_bytes(), raw_data);
     }
 
     /// The root options that decide which settings are read, in either form; none after the command

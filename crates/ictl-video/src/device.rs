@@ -5,8 +5,9 @@
 //! Differences from the H.264 picture:
 //! - the config message has `annexb: true` and no `description`: frames are Annex-B with their parameter sets in the
 //!   keyframes, which is how WebCodecs takes HEVC without one;
-//! - the picture is the phone's portrait framebuffer padded to multiples of 16 (1320×2868 arrives as 1328×2896): the
-//!   page cuts the padding off and turns it by the `rotation` the daemon sends ([`ScreenMsg::Info`], type 3);
+//! - the picture is the phone's framebuffer (portrait; landscape on some iPads, such as the iPad mini 6) padded to
+//!   multiples of 16 (1320×2868 arrives as 1328×2896): the page cuts the padding off and turns it by the `rotation`
+//!   the daemon sends ([`ScreenMsg::Info`], type 3);
 //! - falling behind can't be met by encoding fewer frames. Frames first wait while the page is behind (`Hold`: up to
 //!   `HOLD`; over Wi-Fi a report is now and then a few hundred ms late though the link keeps up) and go together
 //!   once it caught up; past that they are dropped until a keyframe, which is asked for (one is 15–50 KB and arrives

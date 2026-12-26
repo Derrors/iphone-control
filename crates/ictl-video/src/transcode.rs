@@ -1,8 +1,8 @@
 //! The phone's own HEVC video as H.264 (`GET /video` when WDA's MJPEG isn't there: iOS 27 driven natively, or WDA
 //! down), for pages that can't decode HEVC (Firefox, Chrome on most Linux). ffmpeg decodes the stream the daemon
 //! hands on ([`super::device`]), cuts the padding off and encodes it with the encoder in use ([`Encoders`]); the
-//! page gets the same messages as the H.264 picture of WDA's MJPEG (see the module docs): a portrait picture, turned
-//! by the page from the interface's rotation as before.
+//! page gets the same messages as the H.264 picture of WDA's MJPEG (see the module docs), with `panel: true`: the
+//! phone's framebuffer (portrait; landscape on some iPads), turned by the page from the interface's rotation.
 //!
 //! Multiple viewer tabs watching the same device and quality mode share one daemon screen stream and one ffmpeg
 //! process through [`HevcHub`] / [`serve_subscriber`], while each subscriber keeps its own congestion control
@@ -593,7 +593,7 @@ async fn replay_gop(
         return ReplayOutcome::NoFrames;
     };
     if cfg.generation != *sent_config_gen {
-        let Some(m) = config_message(&cfg.avcc, cfg.size, cfg.label, ack_id) else {
+        let Some(m) = config_message(&cfg.avcc, cfg.size, cfg.label, ack_id, true) else {
             return ReplayOutcome::NoFrames;
         };
         flow.sent(m.len(), Instant::now());
@@ -704,7 +704,7 @@ pub async fn serve_subscriber(
                     match ev {
                         HubEvent::Ended => return,
                         HubEvent::Config(cfg) => {
-                            if let Some(m) = config_message(&cfg.avcc, cfg.size, cfg.label, &ack_guard.id) {
+                            if let Some(m) = config_message(&cfg.avcc, cfg.size, cfg.label, &ack_guard.id, true) {
                                 flow.sent(m.len(), Instant::now());
                                 if out_tx.send(m).await.is_err() {
                                     return;
@@ -727,7 +727,7 @@ pub async fn serve_subscriber(
                                 let latest_cfg = shared.gop.lock().unwrap_or_else(|p| p.into_inner()).config.clone();
                                 if let Some(cfg) = latest_cfg {
                                     if cfg.generation != sent_config_gen {
-                                        let Some(m) = config_message(&cfg.avcc, cfg.size, cfg.label, &ack_guard.id)
+                                        let Some(m) = config_message(&cfg.avcc, cfg.size, cfg.label, &ack_guard.id, true)
                                         else {
                                             continue;
                                         };
@@ -987,6 +987,8 @@ mod tests {
         let m1 = tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
         let m2 = tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
         assert_eq!(m1.0, 0, "first message must be config");
+        let config: serde_json::Value = serde_json::from_slice(&m1.1).unwrap();
+        assert_eq!(config["panel"], true, "the page turns the phone's framebuffer, not WDA's pictures");
         assert_eq!(m2, (1, vec![0xaa, 0xbb, 0xcc]), "first keyframe after config must not be dropped");
 
         shared.alive.store(false, Ordering::Release);

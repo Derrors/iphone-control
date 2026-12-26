@@ -13,7 +13,8 @@
 //! [`ictl_device::LOW_BANDWIDTH_BITRATE`] while it watches. There is one stream per phone and its cap is set when it
 //! starts, so the HID session is closed and opened again when the cap has to change: when the first such page comes,
 //! and when the last one goes while others still watch (they get the full rate back). Every page's picture stops for
-//! about half a second then, and a touch under way ends ([`crate::tools::video_bitrate`]). The video is always portrait; the rotation of the
+//! about half a second then, and a touch under way ends ([`crate::tools::video_bitrate`]). The video
+//! is the framebuffer, which doesn't turn with the interface (portrait; landscape on some iPads); the rotation of the
 //! interface is sent alongside ([`ScreenMsg::Info`]) and the page turns the picture.
 //!
 //! When the HID session closes under a stream (a bitrate change; unlocking natively, which reads the lock screen with

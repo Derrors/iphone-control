@@ -33,7 +33,7 @@ const statusEl = $('#status'), promptEl = $('#prompt'), promptErr = $('#prompt-e
 const turnsEl = $('#turns'), stopDialog = $('#stop-dialog'), deviceEl = $('#device-value');
 /* 实时画面：H.264 画在 canvas 上（见「H.264 画面」），否则是 MJPEG 的 img */
 const cv = $('#live-v'), cvx = cv.getContext('2d');
-const V = { on: false, off: false, noDevice: false, device: false, crop: false, rot: null, frameRotation: null, codecName: '', ctrl: null, dec: null, got: false, label: '', ts: 0, bytes: 0, rate: null, stream: '', recv: 0, acked: 0, acking: 0, reported: 0 };
+const V = { on: false, off: false, noDevice: false, device: false, crop: false, panel: false, rot: null, frameRotation: null, codecName: '', ctrl: null, dec: null, got: false, label: '', ts: 0, bytes: 0, rate: null, stream: '', recv: 0, acked: 0, acking: 0, reported: 0 };
 /* MJPEG 画面横屏时也画在 canvas 上转正（见 mjpegTurn） */
 const M = { on: false, raf: 0 };
 const onCanvas = () => V.on || M.on;

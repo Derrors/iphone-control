@@ -52,6 +52,8 @@ pub use endpoint::{Endpoint, Link, list_devices, list_endpoints, list_endpoints_
 pub use hid::{Button, HidSession};
 pub use ictl_types::{DeviceInfo, ScreenSize};
 pub use ictl_ui::Rotation;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use idevice::tcp::handle::AdapterClosedError;
 pub use idevice::usbmuxd::UsbmuxdAddr;
 pub use media::{FULL_BITRATE, LOW_BANDWIDTH_BITRATE, ScreenFeed, ScreenFrame, hevc_codec, hevc_has_parameter_sets};
 pub use watch::{MuxEvent, watch_endpoints, watch_endpoints_at};
@@ -215,18 +217,11 @@ impl DeviceError {
     }
 }
 
-/// True when `io` is `jktcp`'s adapter/driver exit signal (`NetworkUnreachable`, or `BrokenPipe` with
-/// `"adapter closed"` / `"channel closed"`), distinguishing a dead tunnel from a single-stream peer RST.
+/// True when `io` carries `jktcp`'s typed [`idevice::tcp::handle::AdapterClosedError`] signal (adapter driver or
+/// underlying tunnel transport stopped), distinguishing a dead tunnel from a single-stream peer RST, single-stream
+/// timeout, local stream close, or unrelated `BrokenPipe` / `NetworkUnreachable` errors.
 pub(crate) fn is_tunnel_closed_io(io: &std::io::Error) -> bool {
-    use std::io::ErrorKind;
-    match io.kind() {
-        ErrorKind::NetworkUnreachable => true,
-        ErrorKind::BrokenPipe => {
-            let msg = io.to_string();
-            msg.contains("adapter closed") || msg.contains("channel closed")
-        }
-        _ => false,
-    }
+    idevice::tcp::handle::is_adapter_closed(io)
 }
 
 /// [`Device::redial_soon`]: how long idevice then refuses to dial a Wi-Fi phone that dropped a connection before TLS
@@ -729,17 +724,12 @@ impl Device {
     }
 
     /// 已安装的 App。`include_system` 为 false 只列用户 App，为 true 只列系统 App（含 `SBAppTags: ["hidden"]`
-    /// 系统服务供进程反查，展示层再过滤）。走 `Browse` + `ReturnAttributes` 仅拉取必需字段，比全量 `Lookup` 快 3–4 倍；
-    /// 直接通过 `proxy.idevice` 读分块响应，避免 `idevice::InstallationProxyClient::browse` 在末尾 `Status=Complete`
-    /// 刷误报 WARN 并在中途 `Error` 时静默返回截断列表。
+    /// 系统服务供进程反查，展示层再过滤）。走 `InstallationProxyClient::browse` + `ReturnAttributes` 仅拉取必需字段，
+    /// 比全量 `Lookup` 快 3–4 倍。
     pub async fn list_apps(&self, include_system: bool) -> Result<Vec<AppInfo>> {
         limit(ictl_l10n::text!("列出 App", "list apps"), Duration::from_secs(30), async {
             let mut proxy = self.connect_service::<InstallationProxyClient>().await?;
-            let mut cmd = plist::Dictionary::new();
-            cmd.insert("Command".into(), plist::Value::String("Browse".into()));
-            cmd.insert("ClientOptions".into(), browse_apps_options(include_system));
-            send_idevice_plist(&mut proxy.idevice, &plist::Value::Dictionary(cmd)).await?;
-            let raw = collect_browse_apps(&mut proxy.idevice).await?;
+            let raw = proxy.browse(Some(browse_apps_options(include_system))).await?;
             Ok(apps::parse_apps_list(raw))
         })
         .await
@@ -1444,14 +1434,13 @@ impl Tunnel {
     /// pid, as a text that is the same for the same process and differs for another one with that pid later (after
     /// the phone restarted, say). A process whose start isn't given is left out
     pub async fn process_starts(&mut self) -> Result<std::collections::HashMap<u64, String>> {
-        use idevice::dvt::remote_server::RemoteServerClient;
+        use idevice::dvt::{device_info::DeviceInfoClient, remote_server::RemoteServerClient};
         limit(ictl_l10n::text!("读进程启动时间", "read when processes started"), Duration::from_secs(20), async {
             let mut dvt: RemoteServerClient<Box<dyn idevice::ReadWrite>> =
                 RemoteServerClient::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
-            let mut ch = dvt.make_channel("com.apple.instruments.server.services.deviceinfo").await?;
-            ch.call_method(Some(plist::Value::String("runningProcesses".into())), None, true).await?;
-            let reply = ch.read_message().await?;
-            Ok(process_starts_of(reply.data.as_ref()))
+            let mut info = DeviceInfoClient::new(&mut dvt).await?;
+            let procs = info.running_processes().await?;
+            Ok(process_starts_of(&procs))
         })
         .await
     }
@@ -1594,119 +1583,26 @@ where
     tokio::time::timeout(limit, close).await.is_ok()
 }
 
-/// [`Tunnel::process_starts`] from `runningProcesses`' reply: an array of dictionaries with `pid` and `startDate`
-/// (an NSDate, decoded as a date, a number of seconds, or a dictionary holding `NS.time`)
-fn process_starts_of(data: Option<&plist::Value>) -> std::collections::HashMap<u64, String> {
-    use plist::Value;
-    let start = |v: &Value| -> Option<String> {
-        match v {
-            Value::Date(d) => Some(format!("{:?}", std::time::SystemTime::from(*d))),
-            Value::Real(r) => Some(format!("{r:.6}")),
-            Value::Integer(i) => i.as_signed().map(|i| i.to_string()),
-            Value::Dictionary(d) => match d.get("NS.time")? {
-                Value::Real(r) => Some(format!("{r:.6}")),
-                Value::Integer(i) => i.as_signed().map(|i| i.to_string()),
-                _ => None,
-            },
-            _ => None,
-        }
+/// Seconds between the Unix epoch (1970-01-01T00:00:00Z) and Apple's Core Foundation / `NSDate` reference date
+/// (2001-01-01T00:00:00Z).
+const APPLE_REFERENCE_EPOCH_SECS: u64 = 978_307_200;
+
+/// Formats `d` as seconds since Apple's 2001 reference epoch (`"{secs:.6}"`), preserving byte-for-byte compatibility
+/// with the `NS.time` timestamps persisted in existing `wda-adopt/<UDID>.json` and intent files across daemon upgrades
+/// and platforms (Unix/Windows).
+fn format_apple_start_date(d: plist::Date) -> String {
+    let apple_epoch = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(APPLE_REFERENCE_EPOCH_SECS);
+    let secs = match std::time::SystemTime::from(d).duration_since(apple_epoch) {
+        Ok(dur) => dur.as_secs_f64(),
+        Err(err) => -err.duration().as_secs_f64(),
     };
-    data.and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|p| {
-                    let d = p.as_dictionary()?;
-                    let pid = d.get("pid")?.as_unsigned_integer()?;
-                    Some((pid, start(d.get("startDate")?)?))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    format!("{secs:.6}")
 }
 
-/// Maximum single plist payload accepted from `installation_proxy` `Browse` (matches `idevice::Idevice::read_plist`).
-const MAX_BROWSE_PLIST_LEN: usize = 64 * 1024 * 1024;
-
-/// Sends a length-prefixed XML plist over an established [`idevice::Idevice`] service connection.
-async fn send_idevice_plist(idevice: &mut idevice::Idevice, msg: &plist::Value) -> Result<()> {
-    let mut body = Vec::new();
-    msg.to_writer_xml(&mut body).map_err(|e| DeviceError::Idevice(e.to_string()))?;
-    let len = u32::try_from(body.len()).map_err(|_| DeviceError::Idevice("browse request too large".into()))?;
-    let mut framed = Vec::with_capacity(4 + body.len());
-    framed.extend_from_slice(&len.to_be_bytes());
-    framed.extend_from_slice(&body);
-    idevice.send_raw(&framed).await?;
-    Ok(())
-}
-
-/// Reads one length-prefixed XML/binary plist dictionary over an established [`idevice::Idevice`] service connection.
-async fn read_idevice_plist(idevice: &mut idevice::Idevice) -> Result<plist::Dictionary> {
-    let hdr = idevice.read_raw(4).await?;
-    let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-    if len > MAX_BROWSE_PLIST_LEN {
-        return Err(DeviceError::Idevice(format!("oversized plist response ({len} bytes)")));
-    }
-    let body = idevice.read_raw(len).await?;
-    let val: plist::Value =
-        plist::from_bytes(&body).map_err(|e| DeviceError::Idevice(format!("invalid plist response: {e}")))?;
-    val.into_dictionary().ok_or_else(|| DeviceError::Idevice("unexpected non-dictionary plist response".into()))
-}
-
-trait BrowseReader: Send {
-    fn read_response(&mut self) -> impl std::future::Future<Output = Result<plist::Dictionary>> + Send;
-}
-
-impl BrowseReader for idevice::Idevice {
-    async fn read_response(&mut self) -> Result<plist::Dictionary> {
-        read_idevice_plist(self).await
-    }
-}
-
-/// Reads chunked `installation_proxy` `Browse` responses until `Status == "Complete"`.
-///
-/// Unlike `idevice::InstallationProxyClient::browse` (which warns and breaks on any chunk lacking `CurrentList`,
-/// emitting a spurious `WARN` on the final `{"Status": "Complete"}` frame and silently returning truncated lists on
-/// `{"Error": ...}`), this checks `Error` first, appends any `CurrentList` entries, finishes cleanly on
-/// `Status == "Complete"` (including when the final frame also carries `CurrentList`), and rejects unexpected frames.
-async fn collect_browse_apps<R: BrowseReader>(reader: &mut R) -> Result<Vec<plist::Value>> {
-    let mut values = Vec::new();
-    loop {
-        let mut res = reader.read_response().await?;
-        if let Some(err) = res.get("Error") {
-            let code = match err {
-                plist::Value::String(s) => s.clone(),
-                plist::Value::Integer(n) => res
-                    .get("ErrorString")
-                    .and_then(plist::Value::as_string)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| n.to_string()),
-                other => format!("{other:?}"),
-            };
-            if matches!(code.as_str(), "PasswordProtected" | "DeviceLocked") {
-                return Err(DeviceError::PasswordProtected);
-            }
-            let msg = match res.get("ErrorDescription").and_then(plist::Value::as_string) {
-                Some(desc) if !desc.is_empty() => format!("{code} ({desc})"),
-                _ => code,
-            };
-            return Err(DeviceError::Idevice(format!("installation_proxy Browse failed: {msg}")));
-        }
-        let has_list = if let Some(list) = res.remove("CurrentList").and_then(plist::Value::into_array) {
-            values.extend(list);
-            true
-        } else {
-            false
-        };
-        if res.get("Status").and_then(plist::Value::as_string) == Some("Complete") {
-            return Ok(values);
-        }
-        if !has_list {
-            return Err(DeviceError::Idevice(format!(
-                "UnexpectedResponse: installation_proxy Browse frame lacked CurrentList and Status=Complete (keys: {:?})",
-                res.keys().collect::<Vec<_>>()
-            )));
-        }
-    }
+/// Extracts `(pid, start_stamp)` pairs from [`idevice::dvt::device_info::RunningProcess`] entries for
+/// [`Tunnel::process_starts`]; processes without a `start_date` are omitted.
+fn process_starts_of(procs: &[idevice::dvt::device_info::RunningProcess]) -> std::collections::HashMap<u64, String> {
+    procs.iter().filter_map(|p| p.start_date.map(|d| (u64::from(p.pid), format_apple_start_date(d)))).collect()
 }
 
 /// `ClientOptions` passed to `installation_proxy`'s `Browse` command so the phone only serializes the 7 fields
@@ -1836,29 +1732,43 @@ mod tests {
 
     #[test]
     fn process_starts_are_read_in_every_form() {
-        use plist::{Dictionary, Value};
-        let p = |pid: u64, start: Option<Value>| {
-            let mut d = Dictionary::new();
-            d.insert("pid".into(), Value::Integer(pid.into()));
-            if let Some(s) = start {
-                d.insert("startDate".into(), s);
-            }
-            Value::Dictionary(d)
+        use idevice::dvt::device_info::RunningProcess;
+        use std::time::{Duration, SystemTime};
+
+        let apple_epoch = SystemTime::UNIX_EPOCH + Duration::from_secs(APPLE_REFERENCE_EPOCH_SECS);
+        let from_apple_secs = |secs: f64| -> plist::Date {
+            let st = if secs >= 0.0 {
+                apple_epoch + Duration::from_secs_f64(secs)
+            } else {
+                apple_epoch - Duration::from_secs_f64(-secs)
+            };
+            st.into()
         };
-        let mut ns = Dictionary::new();
-        ns.insert("NS.time".into(), Value::Real(786_000_000.25));
-        let list = Value::Array(vec![
-            p(10, Some(Value::Real(786_000_000.5))),
-            p(11, Some(Value::Dictionary(ns))),
-            p(12, None),
-            p(13, Some(Value::Date(std::time::SystemTime::UNIX_EPOCH.into()))),
+        let proc = |pid: u32, start_date: Option<plist::Date>| RunningProcess {
+            pid,
+            name: format!("p{pid}"),
+            real_app_name: String::new(),
+            is_application: false,
+            start_page_count: 0,
+            start_date,
+        };
+        let got = process_starts_of(&[
+            // Real persisted `wda-adopt/<UDID>.json` timestamp format (`NS.time` seconds since 2001-01-01T00:00:00Z).
+            proc(10, Some(from_apple_secs(819_718_391.669_949))),
+            proc(11, Some(from_apple_secs(786_000_000.25))),
+            proc(12, None),
+            proc(13, Some(SystemTime::UNIX_EPOCH.into())),
+            proc(14, Some(apple_epoch.into())),
+            proc(15, Some(from_apple_secs(-10.5))),
         ]);
-        let got = process_starts_of(Some(&list));
-        assert_eq!(got.get(&10).map(String::as_str), Some("786000000.500000"));
+        assert_eq!(got.get(&10).map(String::as_str), Some("819718391.669949"));
         assert_eq!(got.get(&11).map(String::as_str), Some("786000000.250000"));
+        assert_ne!(got.get(&10), got.get(&11));
         assert!(!got.contains_key(&12));
-        assert!(got.contains_key(&13));
-        assert!(process_starts_of(None).is_empty());
+        assert_eq!(got.get(&13).map(String::as_str), Some("-978307200.000000"));
+        assert_eq!(got.get(&14).map(String::as_str), Some("0.000000"));
+        assert_eq!(got.get(&15).map(String::as_str), Some("-10.500000"));
+        assert!(process_starts_of(&[]).is_empty());
     }
 
     /// A time limit hit while an English request was handled reads in Chinese in the daemon's Chinese log, the
@@ -2094,45 +2004,45 @@ mod tests {
         assert_eq!(zh, "手机拒绝启动（NSError code 1: The request to open failed.）");
     }
 
-    /// B1-15: `jktcp` driver-exit I/O errors map to `DeviceError::TunnelClosed` (`is_tunnel_closed() == true`),
-    /// whereas single-stream peer resets (`ConnectionReset`, `"stream closed"`) do not.
+    /// B1-15 / PR-3C: `jktcp` driver-exit I/O errors carrying [`AdapterClosedError`] map to
+    /// `DeviceError::TunnelClosed` (`is_tunnel_closed() == true`), whereas single-stream peer resets and bare-string
+    /// `BrokenPipe` / `NetworkUnreachable` errors without `AdapterClosedError` do not.
     #[test]
     fn tunnel_closed_distinguishes_dead_adapter_from_single_stream_reset() {
-        let net_unreach = DeviceError::from(IdeviceError::Socket(std::io::Error::new(
-            std::io::ErrorKind::NetworkUnreachable,
-            "adapter closed",
-        )));
-        assert!(matches!(net_unreach, DeviceError::TunnelClosed(_)), "{net_unreach:?}");
-        assert!(net_unreach.is_tunnel_closed());
-        assert!(net_unreach.is_connection());
+        for (kind, detail) in [
+            (std::io::ErrorKind::NetworkUnreachable, "adapter closed"),
+            (std::io::ErrorKind::BrokenPipe, "adapter closed"),
+            (std::io::ErrorKind::UnexpectedEof, "transport closed"),
+            (std::io::ErrorKind::TimedOut, "transport write timed out"),
+        ] {
+            let err =
+                DeviceError::from(IdeviceError::Socket(std::io::Error::new(kind, AdapterClosedError::new(detail))));
+            assert!(matches!(err, DeviceError::TunnelClosed(_)), "{kind:?}: {err:?}");
+            assert!(err.is_tunnel_closed(), "{kind:?}");
+            assert!(err.is_connection(), "{kind:?}");
+        }
 
-        let broken_adapter = DeviceError::from(IdeviceError::Socket(std::io::Error::new(
-            std::io::ErrorKind::BrokenPipe,
-            "adapter closed",
-        )));
-        assert!(matches!(broken_adapter, DeviceError::TunnelClosed(_)));
-        assert!(broken_adapter.is_tunnel_closed());
-
-        let broken_channel = DeviceError::from(IdeviceError::Socket(std::io::Error::new(
-            std::io::ErrorKind::BrokenPipe,
-            "channel closed",
-        )));
-        assert!(matches!(broken_channel, DeviceError::TunnelClosed(_)));
-        assert!(broken_channel.is_tunnel_closed());
-
-        // Single-stream errors must NOT trigger tunnel teardown.
-        let peer_rst = DeviceError::from(IdeviceError::Socket(std::io::Error::new(
-            std::io::ErrorKind::ConnectionReset,
-            "socket error",
-        )));
-        assert!(!peer_rst.is_tunnel_closed());
-        let stream_closed = DeviceError::from(IdeviceError::Socket(std::io::Error::new(
-            std::io::ErrorKind::BrokenPipe,
-            "stream closed",
-        )));
-        assert!(!stream_closed.is_tunnel_closed());
-        let eof = DeviceError::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"));
-        assert!(!eof.is_tunnel_closed());
+        // Bare-string errors without `AdapterClosedError` (including legacy `"adapter closed"` / `"channel closed"`
+        // strings) and single-stream errors must NOT trigger tunnel teardown.
+        for (kind, msg) in [
+            (std::io::ErrorKind::BrokenPipe, "adapter closed"),
+            (std::io::ErrorKind::BrokenPipe, "channel closed"),
+            (std::io::ErrorKind::NetworkUnreachable, "adapter closed"),
+            (std::io::ErrorKind::ConnectionReset, "socket error"),
+            (std::io::ErrorKind::BrokenPipe, "stream closed"),
+            (std::io::ErrorKind::UnexpectedEof, "eof"),
+        ] {
+            let from_idevice = DeviceError::from(IdeviceError::Socket(std::io::Error::new(kind, msg)));
+            assert!(
+                !from_idevice.is_tunnel_closed(),
+                "untyped {kind:?}({msg:?}) via IdeviceError must not classify as TunnelClosed: {from_idevice:?}"
+            );
+            let from_io = DeviceError::Io(std::io::Error::new(kind, msg));
+            assert!(
+                !from_io.is_tunnel_closed(),
+                "untyped {kind:?}({msg:?}) via DeviceError::Io must not classify as TunnelClosed"
+            );
+        }
     }
 
     #[test]
@@ -2162,19 +2072,46 @@ mod tests {
         }
     }
 
-    /// B2-7: `collect_browse_apps` handles chunked `CurrentList` + `Status=Complete` (with or without a final
-    /// `CurrentList`), empty `Complete`-only responses, mid-stream `Error` (failing instead of returning partial
-    /// results), `PasswordProtected`, unexpected frames, and framed plist round-trip over `idevice::Idevice`.
+    /// B2-7 / PR-3C: `InstallationProxyClient::browse` (with `browse_apps_options`) handles chunked `CurrentList` +
+    /// `Status=Complete` (with or without a final `CurrentList`), empty `Complete`-only responses, mid-stream `Error`
+    /// (failing instead of returning partial results), `PasswordProtected` / `DeviceLocked` -> `DeviceError::PasswordProtected`,
+    /// and non-`Complete` frames missing `CurrentList` over real `idevice::Idevice` framing.
     #[tokio::test]
     async fn browse_apps_collects_chunks_and_fails_on_error_or_unexpected_frame() {
-        use std::collections::VecDeque;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        struct VecReader(VecDeque<plist::Dictionary>);
-        impl BrowseReader for VecReader {
-            async fn read_response(&mut self) -> Result<plist::Dictionary> {
-                self.0.pop_front().ok_or_else(|| DeviceError::Idevice("unexpected EOF in test reader".into()))
-            }
+        async fn run_browse(include_system: bool, frames: Vec<plist::Dictionary>) -> Result<Vec<plist::Value>> {
+            let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+            let mut proxy = InstallationProxyClient::new(idevice::Idevice::new(Box::new(ours), "test-browse"));
+            let want_ty = if include_system { "System" } else { "User" };
+            let server = tokio::spawn(async move {
+                let mut len_buf = [0u8; 4];
+                theirs.read_exact(&mut len_buf).await.unwrap();
+                let req_len = u32::from_be_bytes(len_buf) as usize;
+                let mut req_bytes = vec![0u8; req_len];
+                theirs.read_exact(&mut req_bytes).await.unwrap();
+                let req: plist::Value = plist::from_bytes(&req_bytes).unwrap();
+                let d = req.as_dictionary().unwrap();
+                assert_eq!(d.get("Command").and_then(plist::Value::as_string), Some("Browse"));
+                assert_eq!(
+                    d.get("ClientOptions")
+                        .and_then(plist::Value::as_dictionary)
+                        .and_then(|o| o.get("ApplicationType"))
+                        .and_then(plist::Value::as_string),
+                    Some(want_ty)
+                );
+
+                for frame in frames {
+                    let mut body = Vec::new();
+                    plist::Value::Dictionary(frame).to_writer_binary(&mut body).unwrap();
+                    theirs.write_all(&(body.len() as u32).to_be_bytes()).await.unwrap();
+                    theirs.write_all(&body).await.unwrap();
+                }
+                theirs.flush().await.unwrap();
+            });
+            let res = proxy.browse(Some(browse_apps_options(include_system))).await.map_err(DeviceError::from);
+            server.await.unwrap();
+            res
         }
 
         let app_val = |bid: &str| {
@@ -2196,75 +2133,53 @@ mod tests {
         };
 
         // 1. Normal multi-chunk response ending with `{"Status": "Complete"}` (no CurrentList on final frame).
-        let mut r = VecReader(VecDeque::from([
-            chunk(vec![app_val("com.a"), app_val("com.b")], "Browsing"),
-            chunk(vec![app_val("com.c")], "Browsing"),
-            status_only("Complete"),
-        ]));
-        let got = collect_browse_apps(&mut r).await.unwrap();
+        let got = run_browse(
+            false,
+            vec![
+                chunk(vec![app_val("com.a"), app_val("com.b")], "Browsing"),
+                chunk(vec![app_val("com.c")], "Browsing"),
+                status_only("Complete"),
+            ],
+        )
+        .await
+        .unwrap();
         let bids: Vec<_> = apps::parse_apps_list(got).into_iter().map(|a| a.bundle_id).collect();
         assert_eq!(bids, vec!["com.a", "com.b", "com.c"]);
 
         // 2. Final `Status=Complete` frame also carrying a `CurrentList` appends it before completing.
-        let mut r = VecReader(VecDeque::from([chunk(vec![app_val("com.only")], "Complete")]));
-        let got = collect_browse_apps(&mut r).await.unwrap();
+        let got = run_browse(true, vec![chunk(vec![app_val("com.only")], "Complete")]).await.unwrap();
         let bids: Vec<_> = apps::parse_apps_list(got).into_iter().map(|a| a.bundle_id).collect();
         assert_eq!(bids, vec!["com.only"]);
 
         // 3. Empty list: single `{"Status": "Complete"}` frame returns Ok(empty).
-        let mut r = VecReader(VecDeque::from([status_only("Complete")]));
-        assert!(collect_browse_apps(&mut r).await.unwrap().is_empty());
+        assert!(run_browse(false, vec![status_only("Complete")]).await.unwrap().is_empty());
 
         // 4. Mid-stream Error frame MUST return Err carrying Error + ErrorDescription, NEVER truncated Ok(partial).
         let mut err_frame = plist::Dictionary::new();
         err_frame.insert("Error".into(), plist::Value::String("APIInternalError".into()));
         err_frame.insert("ErrorDescription".into(), plist::Value::String("browse aborted mid-stream".into()));
-        let mut r = VecReader(VecDeque::from([chunk(vec![app_val("com.partial")], "Browsing"), err_frame]));
-        let err = collect_browse_apps(&mut r).await.unwrap_err().to_string();
+        let err = run_browse(false, vec![chunk(vec![app_val("com.partial")], "Browsing"), err_frame])
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("APIInternalError") && err.contains("browse aborted mid-stream"), "{err}");
 
-        // 4b. Device-locked Error maps to DeviceError::PasswordProtected.
-        let mut locked = plist::Dictionary::new();
-        locked.insert("Error".into(), plist::Value::String("PasswordProtected".into()));
-        let mut r = VecReader(VecDeque::from([locked]));
-        assert!(matches!(collect_browse_apps(&mut r).await, Err(DeviceError::PasswordProtected)));
-
-        // 5. Unexpected frame (neither CurrentList nor Complete nor Error) fails with UnexpectedResponse.
-        let mut r = VecReader(VecDeque::from([status_only("Browsing")]));
-        let err = collect_browse_apps(&mut r).await.unwrap_err().to_string();
-        assert!(err.contains("UnexpectedResponse"), "{err}");
-
-        // 6. Wire round-trip over real `idevice::Idevice` framing (`send_idevice_plist` + `collect_browse_apps`).
-        let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
-        let mut dev = idevice::Idevice::new(Box::new(ours), "test-browse");
-        let server = tokio::spawn(async move {
-            let mut len_buf = [0u8; 4];
-            theirs.read_exact(&mut len_buf).await.unwrap();
-            let req_len = u32::from_be_bytes(len_buf) as usize;
-            let mut req_bytes = vec![0u8; req_len];
-            theirs.read_exact(&mut req_bytes).await.unwrap();
-            let req: plist::Value = plist::from_bytes(&req_bytes).unwrap();
-            assert_eq!(
-                req.as_dictionary().and_then(|d| d.get("Command")).and_then(plist::Value::as_string),
-                Some("Browse")
+        // 4b. Device-locked / PasswordProtected Error maps to DeviceError::PasswordProtected.
+        for code in ["PasswordProtected", "DeviceLocked"] {
+            let mut locked = plist::Dictionary::new();
+            locked.insert("Error".into(), plist::Value::String(code.into()));
+            assert!(
+                matches!(run_browse(false, vec![locked]).await, Err(DeviceError::PasswordProtected)),
+                "{code} must map to DeviceError::PasswordProtected"
             );
+        }
 
-            for frame in [chunk(vec![app_val("com.wire")], "Browsing"), status_only("Complete")] {
-                let mut body = Vec::new();
-                plist::Value::Dictionary(frame).to_writer_binary(&mut body).unwrap();
-                theirs.write_all(&(body.len() as u32).to_be_bytes()).await.unwrap();
-                theirs.write_all(&body).await.unwrap();
-            }
-            theirs.flush().await.unwrap();
-        });
-        let mut cmd = plist::Dictionary::new();
-        cmd.insert("Command".into(), plist::Value::String("Browse".into()));
-        cmd.insert("ClientOptions".into(), browse_apps_options(true));
-        send_idevice_plist(&mut dev, &plist::Value::Dictionary(cmd)).await.unwrap();
-        let raw = collect_browse_apps(&mut dev).await.unwrap();
-        server.await.unwrap();
-        let bids: Vec<_> = apps::parse_apps_list(raw).into_iter().map(|a| a.bundle_id).collect();
-        assert_eq!(bids, vec!["com.wire"]);
+        // 5. Unexpected frame (neither CurrentList nor Complete nor Error) fails instead of silently truncating.
+        let err = run_browse(false, vec![chunk(vec![app_val("com.wire")], "Browsing"), status_only("Browsing")])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("CurrentList") || err.contains("unexpected"), "{err}");
     }
 
     #[tokio::test]
@@ -2279,6 +2194,7 @@ mod tests {
             .await
             .expect("connect must fail promptly once peer transport hits EOF")
             .unwrap_err();
+        assert!(first_err.is_tunnel_closed(), "expected TunnelClosed on peer EOF, got {first_err:?}");
         assert!(first_err.is_connection(), "expected connection error after peer EOF, got {first_err:?}");
         assert!(tunnel.is_closed(), "closed tunnel adapter must report is_closed() == true");
 

@@ -21,8 +21,9 @@ pub enum Check {
     Url(String),
     /// Acts on whatever app is in front (scoped tasks only)
     Foreground,
-    /// Runs script in a web page: checked against the app that shows the page, which needn't be the one in front, once
-    /// the page is known (`Daemon::web_eval`; scoped tasks only)
+    /// Runs script in a web page: always asks for human confirmation in any task (scoped or unscoped) once the target
+    /// page and its host app are resolved in `Lane::Web` (`Daemon::web_eval`, D31). Scoped tasks fold any out-of-scope
+    /// app notice into that same single prompt rather than asking twice.
     Page,
     /// Always asks in a scoped task, regardless of which apps are whitelisted (`InstallApp`); unscoped tasks are not
     /// blocked here
@@ -181,6 +182,11 @@ impl Task {
     /// Whether the task is limited to some apps
     pub fn scoped(&self) -> bool {
         !self.lock().scope.is_empty()
+    }
+
+    /// Snapshot of the bundle IDs currently in this task's app scope (empty when unscoped).
+    pub fn scope(&self) -> Vec<String> {
+        self.lock().scope.clone()
     }
 
     /// Whether `target` is within the scope now, without asking anyone

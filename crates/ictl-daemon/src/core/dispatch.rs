@@ -178,11 +178,12 @@ impl Daemon {
         let Some(check) = ictl_tasks::scope_check(req) else { return Ok(Gated::default()) };
         let target = match check {
             Check::Always { action, detail } => Target::Always { action, detail },
+            // Always confirmed in any task (scoped or unscoped), deferred to `Lane::Web` so the target page and host
+            // app are resolved first and asked once with full page + scope details (D31).
+            Check::Page => return Ok(Gated::default()),
             _ if !task.scoped() => return Ok(Gated::default()),
             Check::AlwaysWhenScoped { action, detail } => Target::AlwaysWhenScoped { action, detail },
             Check::Url(u) => Target::Url(u),
-            // the page's app is checked once the page is picked, in the Web lane
-            Check::Page => return Ok(Gated::default()),
             Check::Launch(app) => {
                 let mut g = self.lock_counted(gone, endpoint).await?;
                 Target::Launch(self.resolve_app(&mut g, &app).await.map_err(Response::error)?)
@@ -540,13 +541,15 @@ impl Daemon {
             }
             // Web Inspector talks to the page, not to WDA: its own lock, the device lock only to look up the device
             Lane::Web => {
-                // a scoped task: the app that shows the page must be in its scope, whatever is in front
-                let scoped = match admission {
-                    ictl_tasks::Admission::Actor(t) if t.scoped() => Some(t.clone()),
+                // Any AI task (`Admission::Actor`, scoped or unscoped) must resolve the target page first and obtain a
+                // one-time human confirmation before evaluating JavaScript (D31); non-task calls run directly.
+                let actor = match admission {
+                    ictl_tasks::Admission::Actor(t) => Some(t.clone()),
                     _ => None,
                 };
-                // the page's app the user allowed (asked without the lock held), for the next round
-                let mut approved: Option<String> = None;
+                // The exact page identity the user approved (asked with no locks or admission pass held), verified on
+                // round 2 to block TOCTOU drift.
+                let mut approved: Option<crate::web::PageIdentity> = None;
                 loop {
                     let mut slot = match self
                         .lock_admitted(&self.web, &req, admission, &mut queued_at, &mut ctx.gone, false)
@@ -595,12 +598,12 @@ impl Daemon {
                         Request::WebEval { target, expression, timeout_ms } => (target, expression, *timeout_ms),
                         _ => unreachable!("lane"),
                     };
-                    let scope = scoped.as_deref().map(|task| crate::web::Scope { task, approved: approved.as_deref() });
+                    let gate = actor.as_deref().map(|task| crate::web::EvalGate { task, approved: approved.as_ref() });
                     let timeout = Duration::from_millis(timeout_ms);
-                    let result = self.web_eval(&mut slot, &device, target, expression, timeout, scope).await;
+                    let result = self.web_eval(&mut slot, &device, target, expression, timeout, gate).await;
                     drop(slot);
                     self.check_wifi_identity(&device).await;
-                    // Release the admission pass before potentially waiting on interactive user scope confirmation.
+                    // Release the admission pass before potentially waiting on interactive user confirmation.
                     drop(pass);
                     match result {
                         Ok(v) => return text(Ok(v)).with_device(resp_dev),
@@ -608,15 +611,16 @@ impl Daemon {
                         Err(crate::web::EvalError::Refused(r)) => {
                             return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
                         }
-                        // the user is asked without the Web Inspector held; then everything is looked up again: the
-                        // task may have been paused or taken over, the page may have gone or changed
-                        Err(crate::web::EvalError::Ask(app)) => {
-                            let t = scoped.as_ref().expect("asked only for a scoped task");
-                            let target = ictl_tasks::Target::Foreground(app.clone());
+                        // Ask the user with `self.web`, `self.inner`, and the admission `Pass` all released; once
+                        // approved, re-lock, re-run `preflight_task_check`, and re-pick to verify the page identity
+                        // did not drift while waiting.
+                        Err(crate::web::EvalError::Ask(ask)) => {
+                            let t = actor.as_ref().expect("asked only for a task");
+                            let target = ictl_tasks::Target::Always { action: ask.action, detail: ask.detail };
                             if let Err(r) = t.check_scope(&target, ctx.task_step, &mut ctx.gone).await {
                                 return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
                             }
-                            approved = Some(app);
+                            approved = Some(ask.page);
                             queued_at = Instant::now();
                         }
                     }

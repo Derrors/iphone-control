@@ -331,3 +331,16 @@
   - 安装：`install.ps1` 不能像 `install.sh` 那样校验 Ed25519（系统没有），改为每个版本各发一个，里面写死已签名压缩包的 SHA-256。安装目录、配置目录和安装记录要属于本用户、别人不能写，安装脚本和更新器都查（`win_acl::only_mine_to_write`）。
 - **代价**：多一个要编译、要测的平台（CI 多一个 `windows` 任务）；新代码用到 `std::os::unix` 时要走上面两层。只对 Unix 有意义的测试（权限位、符号链接、systemd/launchd、socket 缓冲区）标了 `#[cfg(unix)]`。
 - **重新评估**：iPad 和 iOS 26 及更早版本也验证过、用的人多了，去掉「实验性」；没人维护、又拖累别的平台时，去掉它。
+
+## D31：AI 任务内 `WebEval` 强制人工确认门禁与编译期 Witness 收口（2026-12-26）
+
+- **背景**：`Request::WebEval` 可在 Safari 标签页或可检查 WebView 中执行任意 JavaScript（读取非 `HttpOnly` Cookie、`localStorage`、提交表单、以已登录身份发请求）。此前 `scope_check(Request::WebEval)` 返回 `Check::Page` 且仅在限定 `--app` 范围的任务（`task.scoped()`）且目标页宿主越界时才弹窗，导致未限定 `--app` 的任务或命中白名单内页面的任务可以直接静默执行任意脚本，也不经过坐标敏感按钮门禁；同时任务内多套确认/范围逻辑此前依赖调用方自觉调用，缺少类型层面的门禁约束。
+- **决定**（用户 2026-12-25 拍板 Q4-A，分两个独立 PR 落地）：
+  - **PR-1C（已落地）**：在任务内（`Admission::Actor`），**无论任务是否设置 `--app` 范围**，调用 `Request::WebEval` 一律强制经人工确认：
+    1. **先选页再弹窗（零盲弹窗、单次弹窗）**：先经 `web_pages` + `pick` 定位唯一目标页面并解析宿主 `host_bundle`（目标不存在或歧义直接以 `Delivery::NotSent` + `FailureStage::Preflight` 报错，不白弹窗）；随后释放 `self.web` 锁、`self.inner` 锁与准入 `Pass`，以 `Target::Always` 发起**单次**确认，提示清晰展示目标页面所属 App、页面标题/URL/ID 与表达式摘要；若任务设了 `--app` 且该页面所属 App 越界（含不明宿主），在同一确认中一并说明越界与任务范围，绝不弹两次窗，且批准仅放行本次执行、**绝不**将越界 App 加入任务白名单；
+    2. **拒绝语义与防 TOCTOU 复核**：人工拒绝、调用方取消或等待期间任务收到 `say` / 终止时绝不调用 `WebInspector::evaluate`，返回 `Delivery::NotSent` + `FailureStage::Preflight`；人工批准后重拿锁、复跑 `preflight_task_check`、重新 `web_pages` + `pick` 并核对 `PageIdentity { app_id, id, host_bundle, url }` 未漂移后再执行（绑定 `url` 以拦截同 `WKWebView`/同标签页的跨 URL 与 hash 路由导航，同时排除易闪烁的 `title` 以防未读角标误拒），任一字段变化或页面消失即直接拒绝不重问；
+    3. 非任务调用（`Admission::Free`）与人工接管（`Admission::Supervisor`）继续直接执行，不额外拦截。
+  - **PR-2F（后续收口）**：在 `ictl-tasks` 引入编译期 Witness 类型（如 `TaskPermit` / `PageEvalPermit`），要求 `Daemon::dispatch` 与 `Daemon::web_eval` 等执行入口持有已审凭证才能执行，在编译期彻底杜绝未来新增请求或车道遗漏任务门禁的可能。
+- **理由**：`iphone_web_eval` 的破坏面等价于在已登录浏览器中直接执行任意脚本，不能仅依赖 `--app` 范围或提示词约束；先选页再单次弹窗兼顾安全与体验；将运行时门禁收口（`PR-1C`）与类型重构（`PR-2F`）分 PR 落地，确保安全修复先独立合入、变更面最小可审。
+- **代价**：AI 任务中合法使用 `iphone_web_eval` 读取 DOM 时每次需人点一次确认；`PR-2F` 落地前仍需靠单测与评审守护门禁不被绕过。
+- **重新评估**：若未来引入只读/沙箱化网页查询原语，可为其单独评估免确认白名单，通用任意脚本执行保持无条件人工确认。

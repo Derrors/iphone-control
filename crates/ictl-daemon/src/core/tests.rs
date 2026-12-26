@@ -3015,63 +3015,152 @@ fn registry_scan_caches_steady_state_and_detects_rapid_mutations() {
     assert!(!d.registry.cached_scan(&d.cfg.registry_dir()).unwrap().any());
 }
 
-/// B1-1: while a scoped `WebEval` waits for interactive user scope approval, the admission pass must already be
-/// dropped so device switching/handoff drains cleanly; once approved and evaluated, the response carries `device`.
+async fn daemon_with_ready_device(name: &str, udid: &str) -> TestDaemon {
+    let d = test_daemon(name);
+    let mut g = d.inner.lock().await;
+    let ep = Endpoint { udid: udid.into(), device_id: 1, link: Link::Usb, network_address: None };
+    g.conn.set_device_for_test(Some(Device::from_endpoint(&ep)));
+    g.conn.connected = vec![ep];
+    g.conn.info = Some(DeviceInfo { udid: udid.into(), name: "TestPhone".into(), ..Default::default() });
+    g.conn.state = DeviceState::Ready;
+    drop(g);
+    d
+}
+
+fn sample_web_apps_and_pages(
+    host_bundle: &str,
+    host_name: &str,
+    app_id: &str,
+    page_id: u64,
+    title: &str,
+    url: &str,
+) -> (Vec<ictl_webinspector::App>, Vec<ictl_webinspector::Page>) {
+    let apps = vec![
+        ictl_webinspector::App {
+            id: "PID:640".into(),
+            name: host_name.into(),
+            bundle_id: host_bundle.into(),
+            host: None,
+            active: true,
+        },
+        ictl_webinspector::App {
+            id: app_id.into(),
+            name: "WebContent".into(),
+            bundle_id: "com.apple.WebKit.WebContent".into(),
+            host: Some("PID:640".into()),
+            active: true,
+        },
+    ];
+    let pages = vec![ictl_webinspector::Page {
+        app_id: app_id.into(),
+        id: page_id,
+        kind: "WebPage".into(),
+        title: title.into(),
+        url: url.into(),
+        in_use: false,
+    }];
+    (apps, pages)
+}
+
+async fn recv_confirm_event(sub: &mut ictl_tasks::Subscription) -> crate::protocol::TaskEvent {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match tokio::time::timeout(Duration::from_millis(200), sub.rx.recv()).await {
+            Ok(Ok((_, ev))) if ev.event == "confirm" => return ev,
+            Ok(Ok(_)) => {}
+            _ => assert!(Instant::now() < deadline, "WebEval never entered confirmation"),
+        }
+    }
+}
+
+fn assert_preflight_not_sent(resp: &Response) {
+    match resp {
+        Response::Error { failure: Some(f), .. } => {
+            assert_eq!(f.delivery, Delivery::NotSent, "expected Delivery::NotSent, got {resp:?}");
+            assert_eq!(f.stage, FailureStage::Preflight, "expected FailureStage::Preflight, got {resp:?}");
+        }
+        other => panic!("expected preflight NotSent error, got {other:?}"),
+    }
+}
+
+/// B1-1 & D31: while a scoped `WebEval` waits for interactive user confirmation (single prompt folding the out-of-scope
+/// notice), `self.web`, `self.inner`, and the admission pass must all be released so device switching/handoff drains
+/// cleanly; once approved and evaluated, the response carries `device` and the out-of-scope app is NOT added to scope.
 #[tokio::test]
 async fn web_eval_releases_admission_pass_while_waiting_for_scope_approval_and_tags_device() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let local = tokio::task::LocalSet::new();
     local
-        .run_until(async {
+        .run_until(ictl_l10n::scope(ictl_l10n::Lang::Zh, async {
             const UDID: &str = "00008130-00WEB00000000001";
-            let d = test_daemon("web-eval-pass-release");
-            {
-                let mut g = d.inner.lock().await;
-                let ep = Endpoint { udid: UDID.into(), device_id: 1, link: Link::Usb, network_address: None };
-                g.conn.set_device_for_test(Some(Device::from_endpoint(&ep)));
-                g.conn.connected = vec![ep];
-                g.conn.info = Some(DeviceInfo { udid: UDID.into(), name: "TestPhone".into(), ..Default::default() });
-                g.conn.state = DeviceState::Ready;
-            }
+            let d = daemon_with_ready_device("web-eval-pass-release", UDID).await;
             let (task, token) =
                 d.tasks.open("web scope check", "test", Some(UDID), vec!["com.example.allowed".into()], None).unwrap();
             let task_id = task.id().to_owned();
             let mut sub = task.subscribe().await;
 
-            // First call asks for out-of-scope app approval; second call (after approval) succeeds.
-            *d.test_web_eval.lock().unwrap() = Some(Arc::new(|_target, _expr, approved| match approved {
-                None => Err(crate::web::EvalError::Ask("com.apple.mobilesafari".into())),
-                Some("com.apple.mobilesafari") => Ok("42".into()),
-                Some(other) => Err(crate::web::EvalError::Failed(format!("unexpected approved app: {other}").into())),
-            }));
-
-            let d_eval = d.clone();
-            let eval_task = tokio::task::spawn_local(async move {
-                let req = Request::WebEval { target: "1".into(), expression: "21 * 2".into(), timeout_ms: 5000 };
-                let ctx = CallCtx { task: Some(token), ..Default::default() };
-                d_eval.handle(req, Instant::now(), ctx).await
+            let eval_calls = Arc::new(AtomicUsize::new(0));
+            let eval_calls_hook = eval_calls.clone();
+            *d.test_web_eval.lock().unwrap() = Some(crate::core::TestWebBackend {
+                list_pages: Arc::new(|| {
+                    Ok(sample_web_apps_and_pages(
+                        "com.apple.mobilesafari",
+                        "Safari",
+                        "PID:812",
+                        1,
+                        "Checkout",
+                        "https://shop.example/pay",
+                    ))
+                }),
+                evaluate: Arc::new(move |page, expr, _timeout| {
+                    assert_eq!(page.app_id, "PID:812");
+                    assert_eq!(page.id, 1);
+                    assert_eq!(expr, "21 * 2");
+                    eval_calls_hook.fetch_add(1, Ordering::SeqCst);
+                    Ok(ictl_webinspector::Eval::Value(Some(serde_json::json!(42))))
+                }),
             });
 
-            // Wait until the task actually enters `confirm` waiting on user approval.
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                match tokio::time::timeout(Duration::from_millis(200), sub.rx.recv()).await {
-                    Ok(Ok((_, ev))) if ev.event == "confirm" => break,
-                    Ok(Ok(_)) => {}
-                    _ => assert!(Instant::now() < deadline, "WebEval never entered scope confirmation"),
-                }
-            }
+            let d_eval = d.clone();
+            let tok_eval = token.clone();
+            let eval_task = tokio::task::spawn_local(ictl_l10n::scope(ictl_l10n::Lang::Zh, async move {
+                let req =
+                    Request::WebEval { target: "PID:812/1".into(), expression: "21 * 2".into(), timeout_ms: 5000 };
+                let ctx = CallCtx { task: Some(tok_eval), ..Default::default() };
+                d_eval.handle(req, Instant::now(), ctx).await
+            }));
 
-            // Gate must drain immediately with zero in-flight passes while waiting for the user to approve.
+            // Wait until the task actually enters `confirm` waiting on user approval.
+            let confirm_ev = recv_confirm_event(&mut sub).await;
+            let action = confirm_ev.data["action"].as_str().unwrap_or_default();
+            let detail = confirm_ev.data["detail"].as_str().unwrap_or_default();
+            assert!(
+                action.contains("任务范围以外") && action.contains("com.apple.mobilesafari"),
+                "scoped out-of-scope action must say out-of-scope + app: {action}"
+            );
+            assert!(
+                detail.contains("com.example.allowed")
+                    && detail.contains("Checkout")
+                    && detail.contains("https://shop.example/pay")
+                    && detail.contains("21 * 2"),
+                "single prompt detail must show scope, page title/URL, and expression: {detail}"
+            );
+            assert_eq!(eval_calls.load(Ordering::SeqCst), 0, "evaluate must not run before confirmation");
+
+            // All locks (`self.web`, `self.inner`) and the admission pass must be released while waiting.
+            assert!(d.web.try_lock().is_ok(), "self.web lock leaked across confirmation");
+            assert!(d.inner.try_lock().is_ok(), "self.inner lock leaked across confirmation");
             let guard = d.gate.close_guard().expect("no long work should be active");
             let drained = d.gate.drain(Duration::from_millis(100)).await;
-            assert!(drained.is_ok(), "admission pass was leaked across interactive scope confirmation: {drained:?}");
+            assert!(drained.is_ok(), "admission pass was leaked across interactive confirmation: {drained:?}");
             drop(guard);
 
-            // Approve the out-of-scope page app through normal control dispatch.
+            // Approve ONCE through normal control dispatch: no second scope popup may occur.
             let approve_resp = d
                 .handle(
                     Request::TaskControl {
-                        id: task_id,
+                        id: task_id.clone(),
                         action: "confirm".into(),
                         step: None,
                         approve: true,
@@ -3094,6 +3183,627 @@ async fn web_eval_releases_admission_pass_while_waiting_for_scope_approval_and_t
                 }
                 other => panic!("expected WebEval text response with device, got {other:?}"),
             }
+            assert_eq!(eval_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                task.scope(),
+                vec!["com.example.allowed".to_owned()],
+                "approving one out-of-scope WebEval must not add the app to the task scope whitelist"
+            );
+
+            // Even an IN-SCOPE page inside a scoped task still requires confirmation (without out-of-scope wording).
+            let eval_calls_in_scope = eval_calls.clone();
+            *d.test_web_eval.lock().unwrap() = Some(crate::core::TestWebBackend {
+                list_pages: Arc::new(|| {
+                    Ok(sample_web_apps_and_pages(
+                        "com.example.allowed",
+                        "AllowedApp",
+                        "PID:900",
+                        2,
+                        "Home",
+                        "capacitor://localhost/home",
+                    ))
+                }),
+                evaluate: Arc::new(move |_, _, _| {
+                    eval_calls_in_scope.fetch_add(1, Ordering::SeqCst);
+                    Ok(ictl_webinspector::Eval::Value(Some(serde_json::json!("in-scope-ok"))))
+                }),
+            });
+            let d_in = d.clone();
+            let in_scope_task = tokio::task::spawn_local(ictl_l10n::scope(ictl_l10n::Lang::En, async move {
+                let req = Request::WebEval { target: "PID:900/2".into(), expression: "1 + 1".into(), timeout_ms: 5000 };
+                let ctx = CallCtx { task: Some(token), ..Default::default() };
+                d_in.handle(req, Instant::now(), ctx).await
+            }));
+            let in_ev = recv_confirm_event(&mut sub).await;
+            let in_action = in_ev.data["action"].as_str().unwrap_or_default();
+            let in_detail = in_ev.data["detail"].as_str().unwrap_or_default();
+            assert!(
+                in_action.contains("com.example.allowed") && !in_action.contains("outside the task's scope"),
+                "in-scope action should confirm without out-of-scope wording: {in_action}"
+            );
+            assert!(
+                in_detail.contains("capacitor://localhost/home") && !in_detail.contains("Task scope:"),
+                "in-scope detail should show page without out-of-scope line: {in_detail}"
+            );
+            assert_eq!(eval_calls.load(Ordering::SeqCst), 1);
+            let _ = d
+                .handle(
+                    Request::TaskControl {
+                        id: task_id,
+                        action: "confirm".into(),
+                        step: None,
+                        approve: true,
+                        by: Some("tester".into()),
+                        for_pid: None,
+                        text: None,
+                    },
+                    Instant::now(),
+                    CallCtx::default(),
+                )
+                .await;
+            let in_resp = tokio::time::timeout(Duration::from_secs(2), in_scope_task).await.unwrap().unwrap();
+            assert!(matches!(in_resp, Response::Text { ref text, .. } if text == "\"in-scope-ok\""), "{in_resp:?}");
+            assert_eq!(eval_calls.load(Ordering::SeqCst), 2);
+        }))
+        .await;
+}
+
+/// D31 (PR-1C): unscoped AI tasks must still confirm every `WebEval` before calling `WebInspector::evaluate`,
+/// returning `Delivery::NotSent` + `FailureStage::Preflight` (and marking the step `rejected`) when declined,
+/// executing once when approved, and prompting again on subsequent calls.
+#[tokio::test]
+async fn unscoped_task_web_eval_requires_confirmation_and_respects_rejection_and_approval() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(ictl_l10n::scope(ictl_l10n::Lang::Zh, async {
+            const UDID: &str = "00008130-00WEB00000000002";
+            let d = daemon_with_ready_device("web-eval-unscoped", UDID).await;
+            let (task, token) = d.tasks.open("unscoped web eval", "test", Some(UDID), Vec::new(), None).unwrap();
+            assert!(!task.scoped());
+            let task_id = task.id().to_owned();
+            let mut sub = task.subscribe().await;
+
+            let eval_calls = Arc::new(AtomicUsize::new(0));
+            let eval_calls_hook = eval_calls.clone();
+            *d.test_web_eval.lock().unwrap() = Some(crate::core::TestWebBackend {
+                list_pages: Arc::new(|| {
+                    Ok(sample_web_apps_and_pages(
+                        "com.apple.mobilesafari",
+                        "Safari",
+                        "PID:500",
+                        3,
+                        "Inbox",
+                        "https://mail.example/inbox",
+                    ))
+                }),
+                evaluate: Arc::new(move |_page, expr, _timeout| {
+                    eval_calls_hook.fetch_add(1, Ordering::SeqCst);
+                    Ok(ictl_webinspector::Eval::Value(Some(serde_json::json!(expr))))
+                }),
+            });
+
+            // 1. Declined call: enters confirm without holding locks/pass, never calls evaluate, marks step rejected.
+            let step_resp = d
+                .handle(
+                    Request::TaskStep {
+                        tool: "iphone_web_eval".into(),
+                        args: serde_json::json!({"target": "PID:500/3", "expression": "document.cookie"}),
+                        steer: false,
+                    },
+                    Instant::now(),
+                    CallCtx { task: Some(token.clone()), ..Default::default() },
+                )
+                .await;
+            let Response::Text { text: step_txt, .. } = step_resp else {
+                panic!("expected step id, got {step_resp:?}");
+            };
+            let step_id: u64 = step_txt.trim().parse().unwrap();
+
+            let d_reject = d.clone();
+            let tok_reject = token.clone();
+            let reject_task = tokio::task::spawn_local(ictl_l10n::scope(ictl_l10n::Lang::Zh, async move {
+                let req = Request::WebEval {
+                    target: "PID:500/3".into(),
+                    expression: "document.cookie".into(),
+                    timeout_ms: 5000,
+                };
+                let ctx = CallCtx { task: Some(tok_reject), task_step: Some(step_id), ..Default::default() };
+                d_reject.handle(req, Instant::now(), ctx).await
+            }));
+
+            let ev = recv_confirm_event(&mut sub).await;
+            assert!(ev.data["action"].as_str().unwrap_or_default().contains("com.apple.mobilesafari"));
+            assert!(!ev.data["action"].as_str().unwrap_or_default().contains("任务范围以外"));
+            assert!(ev.data["detail"].as_str().unwrap_or_default().contains("document.cookie"));
+            assert_eq!(eval_calls.load(Ordering::SeqCst), 0);
+            assert!(d.web.try_lock().is_ok());
+            assert!(d.inner.try_lock().is_ok());
+            let guard = d.gate.close_guard().expect("no long work");
+            assert!(d.gate.drain(Duration::from_millis(100)).await.is_ok());
+            drop(guard);
+
+            let deny_resp = d
+                .handle(
+                    Request::TaskControl {
+                        id: task_id.clone(),
+                        action: "confirm".into(),
+                        step: None,
+                        approve: false,
+                        by: Some("tester".into()),
+                        for_pid: None,
+                        text: None,
+                    },
+                    Instant::now(),
+                    CallCtx::default(),
+                )
+                .await;
+            assert!(matches!(deny_resp, Response::Text { .. }), "{deny_resp:?}");
+
+            let resp = tokio::time::timeout(Duration::from_secs(2), reject_task).await.unwrap().unwrap();
+            assert_preflight_not_sent(&resp);
+            assert_eq!(eval_calls.load(Ordering::SeqCst), 0, "rejected WebEval must never invoke evaluate");
+            assert!(task.is_active(), "rejecting one WebEval must keep the task running");
+
+            let _ = d
+                .handle(
+                    Request::TaskStepDone { step: step_id, ok: false, ms: 5, text: "refused".into(), steer: false },
+                    Instant::now(),
+                    CallCtx { task: Some(token.clone()), ..Default::default() },
+                )
+                .await;
+            let hist = task.subscribe().await.events;
+            let step_status = hist
+                .iter()
+                .rev()
+                .find(|(_, e)| e.event == "step" && e.data["id"] == step_id && e.data.get("ms").is_some())
+                .and_then(|(_, e)| e.data["status"].as_str());
+            assert_eq!(step_status, Some("rejected"));
+
+            // 2. Approved call runs evaluate once, and a second call on the same page MUST ask again (one-shot).
+            for expected_calls in [1usize, 2] {
+                let d_ok = d.clone();
+                let tok_ok = token.clone();
+                let ok_task = tokio::task::spawn_local(async move {
+                    let req = Request::WebEval {
+                        target: "PID:500/3".into(),
+                        expression: "document.title".into(),
+                        timeout_ms: 5000,
+                    };
+                    let ctx = CallCtx { task: Some(tok_ok), ..Default::default() };
+                    d_ok.handle(req, Instant::now(), ctx).await
+                });
+                let _ = recv_confirm_event(&mut sub).await;
+                let _ = d
+                    .handle(
+                        Request::TaskControl {
+                            id: task_id.clone(),
+                            action: "confirm".into(),
+                            step: None,
+                            approve: true,
+                            by: Some("tester".into()),
+                            for_pid: None,
+                            text: None,
+                        },
+                        Instant::now(),
+                        CallCtx::default(),
+                    )
+                    .await;
+                let resp = tokio::time::timeout(Duration::from_secs(2), ok_task).await.unwrap().unwrap();
+                match resp {
+                    Response::Text { text, device, .. } => {
+                        assert_eq!(text, "\"document.title\"");
+                        assert_eq!(device.expect("device").udid, UDID);
+                    }
+                    other => panic!("expected approved WebEval text, got {other:?}"),
+                }
+                assert_eq!(eval_calls.load(Ordering::SeqCst), expected_calls);
+            }
+        }))
+        .await;
+}
+
+/// D31 (PR-1C): missing or ambiguous `target` must fail immediately before prompting (zero blind popups).
+#[tokio::test]
+async fn task_web_eval_does_not_prompt_when_target_missing_or_ambiguous() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            const UDID: &str = "00008130-00WEB00000000003";
+            let d = daemon_with_ready_device("web-eval-no-blind-popup", UDID).await;
+            let (task, token) = d.tasks.open("no blind popup", "test", Some(UDID), Vec::new(), None).unwrap();
+            let eval_calls = Arc::new(AtomicUsize::new(0));
+            let eval_calls_hook = eval_calls.clone();
+            *d.test_web_eval.lock().unwrap() = Some(crate::core::TestWebBackend {
+                list_pages: Arc::new(|| {
+                    let apps = vec![ictl_webinspector::App {
+                        id: "PID:1".into(),
+                        name: "Safari".into(),
+                        bundle_id: "com.apple.mobilesafari".into(),
+                        host: None,
+                        active: true,
+                    }];
+                    let pages = vec![
+                        ictl_webinspector::Page {
+                            app_id: "PID:1".into(),
+                            id: 1,
+                            kind: "WebPage".into(),
+                            title: "Tab A".into(),
+                            url: "https://a.example".into(),
+                            in_use: false,
+                        },
+                        ictl_webinspector::Page {
+                            app_id: "PID:1".into(),
+                            id: 2,
+                            kind: "WebPage".into(),
+                            title: "Tab B".into(),
+                            url: "https://b.example".into(),
+                            in_use: false,
+                        },
+                    ];
+                    Ok((apps, pages))
+                }),
+                evaluate: Arc::new(move |_, _, _| {
+                    eval_calls_hook.fetch_add(1, Ordering::SeqCst);
+                    Ok(ictl_webinspector::Eval::Value(None))
+                }),
+            });
+
+            for bad_target in ["missing-page", ""] {
+                let resp = d
+                    .handle(
+                        Request::WebEval { target: bad_target.into(), expression: "1".into(), timeout_ms: 5000 },
+                        Instant::now(),
+                        CallCtx { task: Some(token.clone()), ..Default::default() },
+                    )
+                    .await;
+                assert_preflight_not_sent(&resp);
+            }
+            assert_eq!(eval_calls.load(Ordering::SeqCst), 0);
+            let confirm_count = task.subscribe().await.events.iter().filter(|(_, e)| e.event == "confirm").count();
+            assert_eq!(confirm_count, 0, "missing/ambiguous target must never emit a confirm prompt");
+        })
+        .await;
+}
+
+/// D31 (PR-1C): if the resolved page's `app_id`, `id`, `host_bundle`, or `url` (including hash-route navigation inside
+/// the same `WKWebView`/tab) drifts — or the page vanishes — while waiting for human confirmation, round 2 refuses with
+/// `Delivery::NotSent` + `FailureStage::Preflight` without re-asking or calling `WebInspector::evaluate`; conversely,
+/// title-only changes (e.g. unread badge `(1) -> (2)`) still execute after approval.
+#[tokio::test]
+async fn task_web_eval_refuses_when_page_identity_drifts_during_confirmation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Copy)]
+    enum Drift {
+        AppId,
+        PageId,
+        HostBundle,
+        Url,
+        HashRoute,
+        Vanished,
+    }
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            for (idx, drift) in
+                [Drift::AppId, Drift::PageId, Drift::HostBundle, Drift::Url, Drift::HashRoute, Drift::Vanished]
+                    .into_iter()
+                    .enumerate()
+            {
+                let udid = format!("00008130-00WEB0000000010{idx}");
+                let d = daemon_with_ready_device(&format!("web-eval-drift-{idx}"), &udid).await;
+                let (task, token) = d.tasks.open("drift test", "test", Some(&udid), Vec::new(), None).unwrap();
+                let task_id = task.id().to_owned();
+                let mut sub = task.subscribe().await;
+
+                let list_round = Arc::new(AtomicUsize::new(0));
+                let eval_calls = Arc::new(AtomicUsize::new(0));
+                let list_round_hook = list_round.clone();
+                let eval_calls_hook = eval_calls.clone();
+                *d.test_web_eval.lock().unwrap() = Some(crate::core::TestWebBackend {
+                    list_pages: Arc::new(move || {
+                        let round = list_round_hook.fetch_add(1, Ordering::SeqCst);
+                        if round == 0 {
+                            return Ok(sample_web_apps_and_pages(
+                                "com.apple.mobilesafari",
+                                "Safari",
+                                "PID:10",
+                                1,
+                                "Example",
+                                "https://news.example/article",
+                            ));
+                        }
+                        match drift {
+                            Drift::AppId => Ok(sample_web_apps_and_pages(
+                                "com.apple.mobilesafari",
+                                "Safari",
+                                "PID:20",
+                                1,
+                                "Example",
+                                "https://news.example/article",
+                            )),
+                            Drift::PageId => Ok(sample_web_apps_and_pages(
+                                "com.apple.mobilesafari",
+                                "Safari",
+                                "PID:10",
+                                2,
+                                "Example",
+                                "https://news.example/article",
+                            )),
+                            Drift::HostBundle => Ok(sample_web_apps_and_pages(
+                                "com.tencent.xin",
+                                "WeChat",
+                                "PID:10",
+                                1,
+                                "Example",
+                                "https://news.example/article",
+                            )),
+                            Drift::Url => Ok(sample_web_apps_and_pages(
+                                "com.apple.mobilesafari",
+                                "Safari",
+                                "PID:10",
+                                1,
+                                "Checkout",
+                                "https://pay.example/checkout",
+                            )),
+                            Drift::HashRoute => Ok(sample_web_apps_and_pages(
+                                "com.apple.mobilesafari",
+                                "Safari",
+                                "PID:10",
+                                1,
+                                "Example",
+                                "https://news.example/article#/pay",
+                            )),
+                            Drift::Vanished => Ok((Vec::new(), Vec::new())),
+                        }
+                    }),
+                    evaluate: Arc::new(move |_, _, _| {
+                        eval_calls_hook.fetch_add(1, Ordering::SeqCst);
+                        Ok(ictl_webinspector::Eval::Value(None))
+                    }),
+                });
+
+                // For `Url` / `HashRoute`, pass the exact `PID:10/1` or default `""` target so round 2 `pick` still
+                // resolves the same `WKWebView`/tab and `check_eval_gate` itself intercepts the URL navigation.
+                let target_arg = match drift {
+                    Drift::Url => "PID:10/1",
+                    Drift::HashRoute => "",
+                    _ => "Example",
+                };
+                let d_eval = d.clone();
+                let eval_task = tokio::task::spawn_local(async move {
+                    let req = Request::WebEval { target: target_arg.into(), expression: "1".into(), timeout_ms: 5000 };
+                    let ctx = CallCtx { task: Some(token), ..Default::default() };
+                    d_eval.handle(req, Instant::now(), ctx).await
+                });
+
+                let _ = recv_confirm_event(&mut sub).await;
+                let _ = d
+                    .handle(
+                        Request::TaskControl {
+                            id: task_id,
+                            action: "confirm".into(),
+                            step: None,
+                            approve: true,
+                            by: Some("tester".into()),
+                            for_pid: None,
+                            text: None,
+                        },
+                        Instant::now(),
+                        CallCtx::default(),
+                    )
+                    .await;
+
+                let resp = tokio::time::timeout(Duration::from_secs(2), eval_task).await.unwrap().unwrap();
+                assert_preflight_not_sent(&resp);
+                if matches!(drift, Drift::Url | Drift::HashRoute) {
+                    let Response::Error { ref message, .. } = resp else { unreachable!() };
+                    let want_url = match drift {
+                        Drift::Url => "https://pay.example/checkout",
+                        Drift::HashRoute => "https://news.example/article#/pay",
+                        _ => unreachable!(),
+                    };
+                    assert!(
+                        message.contains("https://news.example/article") && message.contains(want_url),
+                        "URL drift refusal must come from check_eval_gate with both URLs: {message}"
+                    );
+                }
+                assert_eq!(eval_calls.load(Ordering::SeqCst), 0, "drifted/vanished page must never invoke evaluate");
+                let confirm_count = task.subscribe().await.events.iter().filter(|(_, e)| e.event == "confirm").count();
+                assert_eq!(confirm_count, 1, "drift must refuse immediately without asking a second time");
+            }
+
+            // Title-only flicker (e.g. unread badge `(1) Chat -> (2) Chat`) on the same page & URL must NOT refuse.
+            const TITLE_UDID: &str = "00008130-00WEB00000000109";
+            let d = daemon_with_ready_device("web-eval-title-flicker", TITLE_UDID).await;
+            let (task, token) = d.tasks.open("title flicker", "test", Some(TITLE_UDID), Vec::new(), None).unwrap();
+            let task_id = task.id().to_owned();
+            let mut sub = task.subscribe().await;
+            let list_round = Arc::new(AtomicUsize::new(0));
+            let eval_calls = Arc::new(AtomicUsize::new(0));
+            let list_round_hook = list_round.clone();
+            let eval_calls_hook = eval_calls.clone();
+            *d.test_web_eval.lock().unwrap() = Some(crate::core::TestWebBackend {
+                list_pages: Arc::new(move || {
+                    let title =
+                        if list_round_hook.fetch_add(1, Ordering::SeqCst) == 0 { "(1) Chat" } else { "(2) Chat" };
+                    Ok(sample_web_apps_and_pages(
+                        "com.apple.mobilesafari",
+                        "Safari",
+                        "PID:10",
+                        1,
+                        title,
+                        "https://chat.example/room",
+                    ))
+                }),
+                evaluate: Arc::new(move |_, _, _| {
+                    eval_calls_hook.fetch_add(1, Ordering::SeqCst);
+                    Ok(ictl_webinspector::Eval::Value(Some(serde_json::json!("ok"))))
+                }),
+            });
+            let d_eval = d.clone();
+            let eval_task = tokio::task::spawn_local(async move {
+                let req = Request::WebEval { target: "PID:10/1".into(), expression: "1".into(), timeout_ms: 5000 };
+                let ctx = CallCtx { task: Some(token), ..Default::default() };
+                d_eval.handle(req, Instant::now(), ctx).await
+            });
+            let _ = recv_confirm_event(&mut sub).await;
+            let _ = d
+                .handle(
+                    Request::TaskControl {
+                        id: task_id,
+                        action: "confirm".into(),
+                        step: None,
+                        approve: true,
+                        by: Some("tester".into()),
+                        for_pid: None,
+                        text: None,
+                    },
+                    Instant::now(),
+                    CallCtx::default(),
+                )
+                .await;
+            let resp = tokio::time::timeout(Duration::from_secs(2), eval_task).await.unwrap().unwrap();
+            assert!(matches!(resp, Response::Text { ref text, .. } if text == "\"ok\""), "{resp:?}");
+            assert_eq!(eval_calls.load(Ordering::SeqCst), 1);
+        })
+        .await;
+}
+
+/// D31 (PR-1C): caller cancellation while waiting for confirmation returns `NotSent`/`Preflight` without calling
+/// `evaluate`; a user `say` sent before approval stops round 2 at `preflight_task_check`; non-task (`Free`) and
+/// human-takeover (`Supervisor`) `WebEval` calls run directly without prompting.
+#[tokio::test]
+async fn task_web_eval_cancellation_preflight_recheck_and_non_task_direct_execution() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            const UDID: &str = "00008130-00WEB00000000004";
+            let d = daemon_with_ready_device("web-eval-cancel-and-free", UDID).await;
+            let eval_calls = Arc::new(AtomicUsize::new(0));
+            let eval_calls_hook = eval_calls.clone();
+            *d.test_web_eval.lock().unwrap() = Some(crate::core::TestWebBackend {
+                list_pages: Arc::new(|| {
+                    Ok(sample_web_apps_and_pages(
+                        "com.apple.mobilesafari",
+                        "Safari",
+                        "PID:90",
+                        1,
+                        "Docs",
+                        "https://docs.example",
+                    ))
+                }),
+                evaluate: Arc::new(move |_, _, _| {
+                    eval_calls_hook.fetch_add(1, Ordering::SeqCst);
+                    Ok(ictl_webinspector::Eval::Value(Some(serde_json::json!("ok"))))
+                }),
+            });
+
+            // 1. Non-task (`Admission::Free`) runs directly without confirmation.
+            let free_resp = d
+                .handle(
+                    Request::WebEval { target: "PID:90/1".into(), expression: "'ok'".into(), timeout_ms: 5000 },
+                    Instant::now(),
+                    CallCtx::default(),
+                )
+                .await;
+            assert!(matches!(free_resp, Response::Text { ref text, .. } if text == "\"ok\""), "{free_resp:?}");
+            assert_eq!(eval_calls.load(Ordering::SeqCst), 1);
+
+            // 2. Caller cancellation while waiting for confirmation aborts cleanly with NotSent/Preflight.
+            let (task, token) = d.tasks.open("cancel web eval", "test", Some(UDID), Vec::new(), None).unwrap();
+            let task_id = task.id().to_owned();
+            let mut sub = task.subscribe().await;
+
+            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+            let d_cancel = d.clone();
+            let tok_cancel = token.clone();
+            let cancel_task = tokio::task::spawn_local(async move {
+                let req = Request::WebEval { target: "PID:90/1".into(), expression: "1".into(), timeout_ms: 5000 };
+                let ctx = CallCtx { task: Some(tok_cancel), gone: Some(cancel_rx), ..Default::default() };
+                d_cancel.handle(req, Instant::now(), ctx).await
+            });
+            let _ = recv_confirm_event(&mut sub).await;
+            cancel_tx.send(()).unwrap();
+            let resp = tokio::time::timeout(Duration::from_secs(2), cancel_task).await.unwrap().unwrap();
+            assert_preflight_not_sent(&resp);
+            assert_eq!(eval_calls.load(Ordering::SeqCst), 1, "cancelled WebEval must never invoke evaluate");
+
+            // 3. User `say` sent while confirmation is pending stops round 2 at `preflight_task_check` before evaluate.
+            let d_say = d.clone();
+            let tok_say = token.clone();
+            let say_task = tokio::task::spawn_local(async move {
+                let req = Request::WebEval { target: "PID:90/1".into(), expression: "2".into(), timeout_ms: 5000 };
+                let ctx = CallCtx { task: Some(tok_say), ..Default::default() };
+                d_say.handle(req, Instant::now(), ctx).await
+            });
+            let _ = recv_confirm_event(&mut sub).await;
+            let _ = d
+                .handle(
+                    Request::TaskControl {
+                        id: task_id.clone(),
+                        action: "say".into(),
+                        step: None,
+                        approve: false,
+                        by: Some("tester".into()),
+                        for_pid: None,
+                        text: Some("hold on, do not run JS".into()),
+                    },
+                    Instant::now(),
+                    CallCtx::default(),
+                )
+                .await;
+            let _ = d
+                .handle(
+                    Request::TaskControl {
+                        id: task_id.clone(),
+                        action: "confirm".into(),
+                        step: None,
+                        approve: true,
+                        by: Some("tester".into()),
+                        for_pid: None,
+                        text: None,
+                    },
+                    Instant::now(),
+                    CallCtx::default(),
+                )
+                .await;
+            let resp = tokio::time::timeout(Duration::from_secs(2), say_task).await.unwrap().unwrap();
+            assert_preflight_not_sent(&resp);
+            assert_eq!(eval_calls.load(Ordering::SeqCst), 1, "round-2 preflight_task_check must block before evaluate");
+
+            // 4. Supervisor (`Takeover`, no task token) runs directly without confirmation.
+            let _ = d
+                .handle(
+                    Request::TaskControl {
+                        id: task_id,
+                        action: "takeover".into(),
+                        step: None,
+                        approve: false,
+                        by: Some("tester".into()),
+                        for_pid: None,
+                        text: None,
+                    },
+                    Instant::now(),
+                    CallCtx::default(),
+                )
+                .await;
+            let sup_resp = d
+                .handle(
+                    Request::WebEval { target: "PID:90/1".into(), expression: "'ok'".into(), timeout_ms: 5000 },
+                    Instant::now(),
+                    CallCtx::default(),
+                )
+                .await;
+            assert!(matches!(sup_resp, Response::Text { ref text, .. } if text == "\"ok\""), "{sup_resp:?}");
+            assert_eq!(eval_calls.load(Ordering::SeqCst), 2);
         })
         .await;
 }

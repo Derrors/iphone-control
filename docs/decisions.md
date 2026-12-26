@@ -344,3 +344,14 @@
 - **理由**：`iphone_web_eval` 的破坏面等价于在已登录浏览器中直接执行任意脚本，不能仅依赖 `--app` 范围或提示词约束；先选页再单次弹窗兼顾安全与体验；将运行时门禁收口（`PR-1C`）与类型重构（`PR-2F`）分 PR 落地，确保安全修复先独立合入、变更面最小可审。
 - **代价**：AI 任务中合法使用 `iphone_web_eval` 读取 DOM 时每次需人点一次确认；`PR-2F` 落地前仍需靠单测与评审守护门禁不被绕过。
 - **重新评估**：若未来引入只读/沙箱化网页查询原语，可为其单独评估免确认白名单，通用任意脚本执行保持无条件人工确认。
+
+## D32：控制台局域网 HTTPS 采用本机持久根 CA + 动态叶子 SAN，并清退旧版降级双写文件（2026-12-26）
+
+- **背景**：此前 `ictl-viewer` 在 `viewer-tls/` 生成单张自签叶子证书并导出 `cert.pem`、`key.pem`、`names.json`（其中后两者系为 0.3.x 降级保留的双写文件）。当主机运行期间 DHCP 分配了新局域网 IPv4 时，虽然 `lan::Access` 会动态放行新 IP 的 `Host` 头，但 TLS 握手仍出示启动时的旧叶子证书导致主机名校验失败；同时单张叶子证书一旦因新增 SAN 重签，远端 `--ca cert.pem` 与浏览器就需要重新信任。
+- **决定**（用户 2026-12-25 拍板 Q3-A + D26 收尾）：
+  1. **本机持久根 CA（`viewer-tls/ca.pem`，`0600`）**：在 `viewer-tls.lock` 排他锁下首次生成本机自签根 CA（`CN = "iphone-control viewer Root CA"`、`BasicConstraints CA:TRUE, pathlen:0`、`KeyCertSign`/`CrlSign`、无 EKU、10 年有效期、128-bit 密码学随机正整数序列号），并将根 CA 公钥证书导出至 `viewer-tls/cert.pem`（`0644`）供远端 `--ca` / `NODE_EXTRA_CA_CERTS` 与浏览器长期信任；根 CA 一经生成持久复用，指纹不随 SAN 变化。
+  2. **动态叶子证书链与热重签（`viewer-tls/bundle.pem`，`0600`）**：服务器叶子证书使用独立私钥、`BasicConstraints CA:FALSE`（`IsCa::ExplicitNoCa`）、`DigitalSignature` + `ServerAuth` EKU、128-bit 密码学随机正整数序列号（杜绝同秒重签触发 Firefox/NSS `sec_error_reused_issuer_and_serial`）、800 天有效期并记录 `ca_fingerprint`，通过 `rcgen::Issuer::from_params` 由本机根 CA 签发并以 `[leaf_cert, ca_cert]` 链形式持久化；`Tls` 持有 `lan::Access` 引用，在收到新 TLS 握手时若 `lan::Access` 刷新发现尚未覆盖的新本机 IPv4（含新接口地址首连立即触发的限流刷新），直接在 `spawn_blocking` + 进程内单飞锁与 `viewer-tls.lock` 下热重签 `bundle.pem` 扩展 SAN，无需重启 `viewer`，`cert.pem` 字节保持不变。
+  3. **单向升级迁移与 D26 清理**：首次从旧版三文件（`cert.pem` + `key.pem` + `names.json`）或旧版无 `ca_fingerprint` 的单叶子 `bundle.pem` 目录升级时，保留既有 SAN 名称集合并生成新的本机根 CA + 叶子 `bundle.pem`，随后停止写入并在 `ca.pem`/`bundle.pem`/`cert.pem` 原子落盘后主动删除磁盘上残留的 `key.pem` 与 `names.json`（不再在磁盘保留冗余明文私钥副本，后续即使 `bundle.pem` 损坏也只由现有根 CA 重签新叶子而绝不静默回退到旧单张叶子证书）。
+- **理由**：彻底解耦“客户端长期信任锚（根 CA）”与“随网络动态变化的服务器 SAN（叶子证书）”，解决运行期 DHCP 变 IP 后 HTTPS 不可用与重复换证的问题，同时按 D26 清理遗留明文私钥副本，且完全复用现有 `rcgen 0.14` 能力不引入新依赖。
+- **代价**：首次从旧版单张叶子证书升级时，此前信任过旧叶子 `cert.pem` 的浏览器或远端 `--ca` 客户端需重新信任一次新根 CA（已在中英 `CHANGELOG` 升级注意事项写明）。
+- **重新评估**：若未来支持外部 ACME/Tailscale 自动签发或系统证书库集成，本机根 CA 仍作为零配置局域网默认方案保留。

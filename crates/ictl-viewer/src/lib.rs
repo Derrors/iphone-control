@@ -390,11 +390,12 @@ pub async fn run(
         true => {
             let tls_cfg = tls.clone();
             let shared_tls = shared.clone();
-            let names = access.names();
-            let loaded =
-                tokio::task::spawn_blocking(move || ictl_l10n::with_lang(lang, || tls_cfg.load(&shared_tls, &names)))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("TLS load task failed: {e}"))??;
+            let access_tls = access.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                ictl_l10n::with_lang(lang, || tls_cfg.load_for_access(&shared_tls, access_tls))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("TLS load task failed: {e}"))??;
             Some(Arc::new(loaded))
         }
         false => None,
@@ -450,13 +451,19 @@ pub async fn run(
     );
     if let Some(t) = &tls {
         if t.made {
+            let ca_note = t
+                .ca_fingerprint()
+                .map(|fp| ictl_l10n::trf!("（根 CA 指纹 {fp}）", " (root CA fingerprint {fp})"))
+                .unwrap_or_default();
             println!(
                 "{}",
                 ictl_l10n::trf!(
-                    "HTTPS:证书是本机生成的({}),SHA-256 指纹 {}。浏览器第一次打开会提示证书不受信任:核对指纹一致后继续访问。想免掉这一步,用 --tls-cert/--tls-key 换成自己的证书",
-                    "HTTPS: a certificate made on this machine ({}), SHA-256 fingerprint {}. The first time, the browser warns that it isn't trusted: check that the fingerprint matches, then go on. To skip that, use a certificate of your own (--tls-cert/--tls-key)",
+                    "HTTPS:证书由本机根 CA 签发（根 CA：{}{}），当前服务器证书 SHA-256 指纹 {}。远端可用 --ca {} 长期信任；浏览器首次访问核对指纹一致后继续即可。想免掉这一步,用 --tls-cert/--tls-key 换成自己的证书",
+                    "HTTPS: leaf certificate issued by the local root CA ({}{}), server certificate SHA-256 fingerprint {}. Remote clients can trust {} with --ca; in a browser, check the fingerprint matches the first time and continue. To skip that, use a certificate of your own (--tls-cert/--tls-key)",
                     t.cert.display(),
-                    t.fingerprint()
+                    ca_note,
+                    t.fingerprint(),
+                    t.cert.display()
                 )
             );
         } else {

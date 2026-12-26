@@ -164,7 +164,7 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 | `state.json` | 最近签名信息（Team ID / Bundle ID / 到期时间）、选定设备、最近就绪设备（`last_udid`）、每台设备竖放屏幕尺寸（`screens`）、上次重签结果（`resign_result`）、Wi-Fi 设备记忆与禁用列表（`wifi_udids` / `wifi_blocked`）、按键策略缓存（`button_ways`）；不再写入旧版 `screen` / `screen_udid` / `last_resign` / `detached_*` 键（升级时加载期单向迁移；后台 WDA 统一存 `wda-adopt/<UDID>.json`） | 0600 | 否 |
 | `run-state.json` | 守护进程运行标记（正常退出时清除）、看门狗退出记录及异常重启告警持久化冷却状态（`watchdog.rs`），独立于 `state.json` 与设备锁 | 默认 | 否 |
 | `viewer-tokens.json` | 控制台命名登录令牌（名称、权限 `operate`/`view`、令牌） | 0600 | 否 |
-| `viewer-tls/` | 控制台局域网 HTTPS 自签证书、私钥与覆盖主机名记录 | 0700（私钥 0600） | 否 |
+| `viewer-tls/` | 控制台局域网 HTTPS 本机持久根 CA（`ca.pem` 与导出的 `cert.pem`）及动态叶子证书链（`bundle.pem`）；运行期网卡新增局域网 IP 时自动热重签叶子 SAN，不再写旧版 `key.pem` / `names.json`（升级时单向迁移后删除） | 0700（`ca.pem`/`bundle.pem` 0600，`cert.pem` 0644） | 否 |
 | `mcp-devices.json` | HTTP MCP 令牌指纹最近观察到的设备 UDID（每个实例独立，供控制台重启或会话重建后继续启用跨设备防误点保护） | 0600 | 否 |
 | `video-encoder.json` | H.264 硬件编码器探测缓存（按 ffmpeg 路径/版本与显卡驱动键校验，失效或切换编码器时自动重建） | 默认 | 否 |
 | `tasks/` | 最近 50 个 AI 任务的 JSONL 事件记录（`<id>.jsonl`）；损坏的任务日志隔离移入 `tasks/corrupt/` 而非静默丢弃 | 默认 | 否 |

@@ -328,9 +328,9 @@ pub fn args(kind: &Kind, w: u32, h: u32, qp: u8, old: bool) -> Vec<String> {
 }
 
 /// Builds the ffmpeg command line (without the program) that turns the phone's own HEVC video (Annex-B on stdin, the
-/// portrait framebuffer padded to multiples of 16) into H.264 in FLV with `kind`, for a page that can't decode HEVC
-/// while WDA's MJPEG isn't there ([`super::transcode`]). `points`: the screen in points, portrait; the padding is cut
-/// off by it (1328×2896 → 1290×2796 for 430×932 at ×3). Supports explicit GPU HEVC decoding (`hw_decode`) and optional
+/// framebuffer padded to multiples of 16, portrait or, on some iPads, landscape) into H.264 in FLV with `kind`, for a
+/// page that can't decode HEVC while WDA's MJPEG isn't there ([`super::transcode`]). `points`: the screen in
+/// points, portrait; the padding is cut off by it (1328×2896 → 1290×2796 for 430×932 at ×3). Supports explicit GPU HEVC decoding (`hw_decode`) and optional
 /// resolution downscaling (`downscale`: max long edge 1280 px, even dimensions) for low-bandwidth or software x264
 /// transcoding; frame rate is passed through without `fps=30`, because `vf_fps` buffers at least one frame waiting for
 /// the next timestamp and upsamples raw HEVC input lacking VUI timing from ffmpeg's default 25 fps to 30 fps. `None`

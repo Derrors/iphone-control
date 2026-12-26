@@ -8,8 +8,9 @@
 //! messages of one type byte, a 4-byte big-endian length and the payload:
 //!
 //! - `0` JSON: `codec` (WebCodecs string), `description` (the `avcC`, hex), `width`/`height` (the frames' size),
-//!   `encoder` (its short name) and `stream` (the id for `POST /api/video/ack`). Before the first frame, and again whenever the encoder restarts (rotation, falling
-//!   behind)
+//!   `encoder` (its short name), `stream` (the id for `POST /api/video/ack`) and `panel` (the frames are the phone's
+//!   framebuffer, see [`transcode`], not WDA's pictures). Before the first frame, and again whenever
+//!   the encoder restarts (rotation, falling behind)
 //! - `1` a keyframe, `2` any other frame, in the `avcC` format
 //!
 //! Falling behind: buffers between here and the page (the kernel's, an SSH tunnel's window of a few MB) take in
@@ -256,7 +257,8 @@ fn message(kind: u8, payload: &[u8]) -> Vec<u8> {
     m
 }
 
-fn config_message(avcc: &[u8], size: (u32, u32), encoder: &str, stream: &str) -> Option<Vec<u8>> {
+/// `panel`: the frames are the phone's framebuffer ([`transcode`]), not WDA's pictures
+fn config_message(avcc: &[u8], size: (u32, u32), encoder: &str, stream: &str, panel: bool) -> Option<Vec<u8>> {
     // so the browser's decoder shows each frame at once instead of keeping a few (see `sps.rs`)
     let avcc = sps::low_delay(avcc).unwrap_or_else(|| avcc.to_vec());
     let avcc = avcc.as_slice();
@@ -268,6 +270,7 @@ fn config_message(avcc: &[u8], size: (u32, u32), encoder: &str, stream: &str) ->
         "width": size.0,
         "height": size.1,
         "encoder": encoder,
+        "panel": panel,
     });
     Some(message(0, v.to_string().as_bytes()))
 }
@@ -415,7 +418,7 @@ async fn serve_with<B: EncoderFactory>(
             }
             Ev::Packet(Some(Ok(Packet::Config(avcc)))) => {
                 let (Some(s), Some(label)) = (&session, enc.label()) else { continue };
-                let Some(m) = config_message(&avcc, s.size(), label, &ack_guard.id) else { continue };
+                let Some(m) = config_message(&avcc, s.size(), label, &ack_guard.id, false) else { continue };
                 flow.sent(m.len(), clock());
                 // small and needed before any frame: wait for room
                 if out_tx.send(m).await.is_err() {
@@ -890,12 +893,13 @@ mod tests {
     #[test]
     fn messages_have_type_and_length() {
         assert_eq!(message(2, b"abc"), [2, 0, 0, 0, 3, b'a', b'b', b'c']);
-        let m = config_message(&[1, 0x64, 0, 0x28, 0xFF], (968, 2097), "VAAPI", "s1").unwrap();
+        let m = config_message(&[1, 0x64, 0, 0x28, 0xFF], (968, 2097), "VAAPI", "s1", false).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&m[5..]).unwrap();
         assert_eq!(v["codec"], "avc1.640028");
         assert_eq!(v["description"], "01640028ff");
         assert_eq!((v["width"].as_u64(), v["height"].as_u64()), (Some(968), Some(2097)));
         assert_eq!(v["stream"], "s1");
+        assert_eq!(v["panel"], false);
     }
 
     #[tokio::test]

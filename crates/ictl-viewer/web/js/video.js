@@ -25,14 +25,15 @@ function refreshFrame(reoriented = false) {
   frameWidth = picW(); frameHeight = picH();
   setRatio(frameWidth, frameHeight); syncMarksBox(); renderElements(); renderFeed(); renderChips();
 }
-/* MJPEG 帧是竖的而界面是横的：img 照常接收（透明），每个动画帧把它转正画到 canvas 上。iPhone 的截图带 EXIF 方向，
- * 浏览器显示 img 时已经按它转正（naturalWidth 已是横的），这里就不转；没有方向标记的帧才用得上 */
 /* Some iPads (iPad mini 6, iPad14,1) scan out a landscape framebuffer however they are held: upright at interface
- * rotation 270, a quarter turn off in portrait. `ui` is the interface rotation; returns how far to turn the frame. */
+ * rotation 270, a quarter turn off in portrait. `ui` is the interface rotation; returns how far to turn the frame.
+ * Only for the framebuffer itself (`V.panel`): WDA's landscape pictures from an iPad are upright already */
 function panelTurn(ui, w, h) {
-  if (S.family !== 'ipad' || !S.deviceVideo || w <= h) return ui;
+  if (S.family !== 'ipad' || !V.panel || w <= h) return ui;
   return ((V.crop ? ui : S.display?.rotation ?? 0) + 90) % 360;
 }
+/* MJPEG 帧是竖的而界面是横的：img 照常接收（透明），每个动画帧把它转正画到 canvas 上。iPhone 的截图带 EXIF 方向，
+ * 浏览器显示 img 时已经按它转正（naturalWidth 已是横的），这里就不转；没有方向标记的帧才用得上 */
 function mjpegTurn() {
   const sw = live.naturalWidth, sh = live.naturalHeight, r = wdaTurn(sw, sh);
   if (!r) { stopMjpegTurn(); return; }
@@ -125,7 +126,7 @@ function videoEnded(dev, got, refused) {
 function stopVideo() {
   if (V.ctrl) V.ctrl.abort();
   V.ctrl = null; V.on = false; V.got = false; V.rate = null; V.stream = ''; V.recv = 0; V.acked = 0; V.acking = 0; V.reported = 0;
-  V.device = false; V.crop = false; V.rot = null; V.frameRotation = null; V.bytes = 0; V.codecName = '';
+  V.device = false; V.crop = false; V.panel = false; V.rot = null; V.frameRotation = null; V.bytes = 0; V.codecName = '';
   if (V.dec && V.dec.state !== 'closed') { try { V.dec.close(); } catch { /* 已经关了 */ } }
   V.dec = null;
 }
@@ -140,7 +141,8 @@ async function startVideo(q, dev) {
   };
   const onFrame = f => {
     if (V.ctrl !== ctrl) { f.close(); return; }
-    // 手机的视频是竖放的帧缓冲，宽高补到 16 的倍数（1320×2868 编成 1328×2896）：裁掉补的边，再按界面方向转正
+    // 手机的视频是帧缓冲（一般是竖的，有的 iPad 是横的，见 panelTurn），宽高补到 16 的倍数（1320×2868 编成 1328×2896）：
+    // 裁掉补的边，再按界面方向转正
     let sw = f.displayWidth, sh = f.displayHeight;
     if (V.crop && S.size) {
       const pw = Math.min(S.size.w, S.size.h), ph = Math.max(S.size.w, S.size.h), k = Math.round(Math.min(sw, sh) / pw) || 1;
@@ -183,7 +185,7 @@ async function startVideo(q, dev) {
           // 手机的 HEVC 是 Annex-B（参数集在关键帧里），不带 description
           const config = c.annexb ? { codec: c.codec, optimizeForLatency: true }
             : { codec: c.codec, description: Uint8Array.from(c.description.match(/../g) || [], h => parseInt(h, 16)), optimizeForLatency: true };
-          V.device = !!c.annexb; V.crop = !!c.annexb; V.codecName = /^(hvc|hev)/.test(c.codec) ? 'HEVC' : 'H.264';
+          V.device = !!c.annexb; V.crop = !!c.annexb; V.panel = !!(c.annexb || c.panel); V.codecName = /^(hvc|hev)/.test(c.codec) ? 'HEVC' : 'H.264';
           let ok = false;
           try { ok = (await VideoDecoder.isConfigSupported(config)).supported; } catch { /* 当作不支持 */ }
           if (!ok) return ended(true);

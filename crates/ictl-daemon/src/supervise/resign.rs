@@ -318,11 +318,11 @@ impl Daemon {
         expect: Option<&str>,
         endpoint: Option<&str>,
         req: &crate::protocol::Request,
-        admission: &ictl_tasks::Admission,
+        permit: &ictl_tasks::TaskPermit,
         queued_at: &mut Instant,
         gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> crate::protocol::Response {
-        match self.resign_inner(force, expect, endpoint, Some((req, admission, queued_at, gone))).await {
+        match self.resign_inner(force, expect, endpoint, Some((req, permit, queued_at, gone))).await {
             Ok(msg) => crate::protocol::Response::text(msg),
             Err(ResignFailure::Error(e)) => crate::protocol::Response::error(e),
             Err(ResignFailure::Refused(r)) => r,
@@ -336,25 +336,26 @@ impl Daemon {
         endpoint: Option<&str>,
         mut gate: Option<(
             &crate::protocol::Request,
-            &ictl_tasks::Admission,
+            &ictl_tasks::TaskPermit,
             &mut Instant,
             &mut Option<tokio::sync::oneshot::Receiver<()>>,
         )>,
     ) -> Result<String, ResignFailure> {
         let maintenance = self.cfg.maintenance_shared().map_err(|e| ResignFailure::Error(e.into()))?;
         let (device, name, pass, resign_guard) = loop {
-            let mut g =
-                match &mut gate {
-                    Some((req, admission, queued_at, gone)) => {
-                        self.lock_admitted(&self.inner, req, admission, queued_at, gone, true).await.map_err(|r| {
+            let mut g = match &mut gate {
+                Some((req, admission, queued_at, gone)) => {
+                    self.lock_admitted(&self.inner, req, admission.queue_check(), queued_at, gone, true).await.map_err(
+                        |r| {
                             ResignFailure::Refused(r.with_failure(
                                 crate::protocol::Delivery::NotSent,
                                 crate::protocol::FailureStage::Preflight,
                             ))
-                        })?
-                    }
-                    None => self.inner.lock().await,
-                };
+                        },
+                    )?
+                }
+                None => self.inner.lock().await,
+            };
             // A scheduled check may have queued on USB and resumed after an unplug or a device switch.
             if !force && !self.can_auto_resign(&g) {
                 return Ok(ictl_l10n::tr!("无需自动重签", "No automatic re-sign needed").into());
@@ -371,7 +372,7 @@ impl Daemon {
             if !force && g.persisted.wda_bundle.is_some() {
                 self.refresh_device_profile(&mut g).await;
                 if let Some((req, admission, queued_at, gone)) = &mut gate {
-                    match self.preflight_task_check(req, admission, gone) {
+                    match self.preflight_task_check(req, admission.queue_check(), gone) {
                         crate::core::TaskCheck::Admitted => {}
                         crate::core::TaskCheck::Refused(r) => return Err(ResignFailure::Refused(r)),
                         crate::core::TaskCheck::Retry => {

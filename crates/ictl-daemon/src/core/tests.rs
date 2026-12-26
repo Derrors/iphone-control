@@ -433,7 +433,11 @@ async fn a_touch_cannot_continue_on_a_different_connection() {
     let old_gen = d.gate.generation();
     d.gate.advance_attachment_for_test();
     assert!(d.check_attachment(&req, &g, old_gen, None).is_err());
-    assert!(d.touch(&mut g, crate::protocol::TouchPhase::Move, 1., 2., None).await.is_err());
+    assert!(
+        d.touch(&mut g, crate::protocol::TouchPhase::Move, 1., 2., None, ictl_tasks::SensitivePermit::test_permit())
+            .await
+            .is_err()
+    );
     assert!(g.session.hid.touch_rotation.is_none());
     assert!(g.session.hid.touch_device_id.is_none());
 }
@@ -449,10 +453,12 @@ async fn touch_move_distinguishes_closed_hid_from_changed_connection() {
     g.session.hid.touch_rotation = Some(Rotation::Portrait);
     g.session.hid.touch_device_id = Some(6);
     close_hid(&mut g).await;
-    let after_close =
-        ictl_l10n::scope(ictl_l10n::Lang::Zh, d.touch(&mut g, crate::protocol::TouchPhase::Move, 1., 2., None))
-            .await
-            .unwrap_err();
+    let after_close = ictl_l10n::scope(
+        ictl_l10n::Lang::Zh,
+        d.touch(&mut g, crate::protocol::TouchPhase::Move, 1., 2., None, ictl_tasks::SensitivePermit::test_permit()),
+    )
+    .await
+    .unwrap_err();
     assert!(
         matches!(&after_close, Response::Error { message, .. } if message.contains("没有按下的手指")),
         "Move after close_hid must report no finger down: {after_close:?}"
@@ -462,10 +468,12 @@ async fn touch_move_distinguishes_closed_hid_from_changed_connection() {
     // "connection changed" and clear both touch fields.
     g.session.hid.touch_rotation = Some(Rotation::Portrait);
     g.session.hid.touch_device_id = Some(5);
-    let after_swap =
-        ictl_l10n::scope(ictl_l10n::Lang::Zh, d.touch(&mut g, crate::protocol::TouchPhase::Move, 1., 2., None))
-            .await
-            .unwrap_err();
+    let after_swap = ictl_l10n::scope(
+        ictl_l10n::Lang::Zh,
+        d.touch(&mut g, crate::protocol::TouchPhase::Move, 1., 2., None, ictl_tasks::SensitivePermit::test_permit()),
+    )
+    .await
+    .unwrap_err();
     assert!(
         matches!(&after_swap, Response::Error { message, .. } if message.contains("连接已变化")),
         "Move with active finger on swapped device id must report connection changed: {after_swap:?}"
@@ -528,7 +536,7 @@ async fn fallback_actions_fail_fast_on_unavailable_route() {
     });
 
     ictl_l10n::scope(ictl_l10n::Lang::Zh, async {
-        let tap_err = d.tap(&mut g, 10., 20., 1, None).await.unwrap_err();
+        let tap_err = d.tap(&mut g, 10., 20., 1, None, ictl_tasks::SensitivePermit::test_permit()).await.unwrap_err();
         assert!(
             matches!(
                 &tap_err,
@@ -541,10 +549,12 @@ async fn fallback_actions_fail_fast_on_unavailable_route() {
             "tap on Unavailable: {tap_err:?}"
         );
 
-        let seq_err = d.tap_sequence(&mut g, &[(10., 20.)]).await.unwrap_err();
+        let seq_err =
+            d.tap_sequence(&mut g, &[(10., 20.)], ictl_tasks::SensitivePermit::test_permit()).await.unwrap_err();
         assert!(seq_err.to_string().contains("WDA 不可用"), "tap_sequence on Unavailable: {seq_err:?}");
 
-        let lp_err = d.long_press(&mut g, 10., 20., 0.5, None).await.unwrap_err();
+        let lp_err =
+            d.long_press(&mut g, 10., 20., 0.5, None, ictl_tasks::SensitivePermit::test_permit()).await.unwrap_err();
         assert!(
             matches!(
                 &lp_err,
@@ -563,6 +573,7 @@ async fn fallback_actions_fail_fast_on_unavailable_route() {
                 crate::tools::Stroke { from: (10., 20.), to: (10., 80.), seconds: 0.3, hold: 0.0 },
                 None,
                 false,
+                ictl_tasks::SensitivePermit::test_permit(),
             )
             .await
             .unwrap_err();
@@ -578,7 +589,17 @@ async fn fallback_actions_fail_fast_on_unavailable_route() {
             "swipe on Unavailable: {swipe_err:?}"
         );
 
-        let touch_err = d.touch(&mut g, crate::protocol::TouchPhase::Down, 10., 20., None).await.unwrap_err();
+        let touch_err = d
+            .touch(
+                &mut g,
+                crate::protocol::TouchPhase::Down,
+                10.,
+                20.,
+                None,
+                ictl_tasks::SensitivePermit::test_permit(),
+            )
+            .await
+            .unwrap_err();
         assert!(
             matches!(
                 &touch_err,
@@ -903,11 +924,11 @@ async fn waiting_for_a_paused_task_doesnt_hold_off_the_checks() {
     let d = test_daemon("waiting-paused");
     let (t, _) = d.tasks.open("x", "test", Some("phone"), Vec::new(), None).unwrap();
     let tap = Request::Tap { x: 1.0, y: 1.0, count: 1 };
-    let admission = ictl_tasks::Admission::Actor(t.clone());
+    let admission = ictl_tasks::TaskPermit::test_actor(t.clone());
     let (mut queued, mut gone) = (Instant::now(), None);
     {
         let held = d.inner.lock().await;
-        let locked = d.lock_admitted(&d.inner, &tap, &admission, &mut queued, &mut gone, true);
+        let locked = d.lock_admitted(&d.inner, &tap, admission.queue_check(), &mut queued, &mut gone, true);
         tokio::pin!(locked);
         assert!(tokio::time::timeout(Duration::from_millis(30), &mut locked).await.is_err());
         assert_eq!(d.waiting.load(SeqCst), 1, "waits for the lock: counted");
@@ -921,7 +942,7 @@ async fn waiting_for_a_paused_task_doesnt_hold_off_the_checks() {
     }
     // the Web lane's lock isn't the device's: never counted
     let held = d.web.lock().await;
-    let web = d.lock_admitted(&d.web, &tap, &admission, &mut queued, &mut gone, false);
+    let web = d.lock_admitted(&d.web, &tap, admission.queue_check(), &mut queued, &mut gone, false);
     tokio::pin!(web);
     assert!(tokio::time::timeout(Duration::from_millis(30), &mut web).await.is_err());
     assert_eq!(d.waiting.load(SeqCst), 0);
@@ -937,20 +958,20 @@ async fn a_scoped_action_is_checked_again_with_the_lock_held() {
     let (scoped, _) = d.tasks.open("x", "test", Some("phone"), vec!["com.apple.Preferences".into()], None).unwrap();
     let tap = Request::Tap { x: 1.0, y: 1.0, count: 1 };
     let mut g = d.inner.lock().await;
-    let actor = ictl_tasks::Admission::Actor(scoped.clone());
-    let r = d.scope_recheck(&mut g, &tap, &actor, false).await;
+    let actor = ictl_tasks::TaskPermit::test_actor(scoped.clone());
+    let r = d.scope_recheck(&mut g, &tap, &actor).await;
     assert!(
         matches!(&r, Err(Response::Error { message, .. }) if message.contains("看不出前台") || message.contains("Can't tell")),
         "{r:?}"
     );
     let home = Request::PressButton { button: "home".into() };
-    assert!(d.scope_recheck(&mut g, &home, &actor, false).await.is_ok(), "the way back is never held");
+    assert!(d.scope_recheck(&mut g, &home, &actor).await.is_ok(), "the way back is never held");
     let eval = Request::WebEval { target: String::new(), expression: "1".into(), timeout_ms: 1000 };
-    assert!(d.scope_recheck(&mut g, &eval, &actor, false).await.is_ok(), "the page's app is checked in the Web lane");
-    assert!(d.scope_recheck(&mut g, &tap, &ictl_tasks::Admission::Free, false).await.is_ok());
+    assert!(d.scope_recheck(&mut g, &eval, &actor).await.is_ok(), "the page's app is checked in the Web lane");
+    assert!(d.scope_recheck(&mut g, &tap, &ictl_tasks::TaskPermit::test_free()).await.is_ok());
     scoped.end(ictl_tasks::End::Cancelled, "");
     let (open, _) = d.tasks.open("y", "test", Some("phone"), Vec::new(), None).unwrap();
-    let r = d.scope_recheck(&mut g, &tap, &ictl_tasks::Admission::Actor(open), false).await;
+    let r = d.scope_recheck(&mut g, &tap, &ictl_tasks::TaskPermit::test_actor(open)).await;
     assert!(r.is_ok(), "no scope: nothing to look up");
     drop(g);
 }
@@ -1408,9 +1429,12 @@ async fn drag_continuations_only_validate_the_existing_view() {
     // No WDA in this fixture: resampling would invalidate the geometry before the HID path.
     for phase in [crate::protocol::TouchPhase::Move, crate::protocol::TouchPhase::Up] {
         g.session.hid.touch_rotation = Some(Rotation::Portrait);
-        let _ = d.touch(&mut g, phase, 20., 50., Some(&id)).await;
+        let _ = d.touch(&mut g, phase, 20., 50., Some(&id), ictl_tasks::SensitivePermit::test_permit()).await;
         assert_eq!(g.dev.display.as_ref().unwrap().id, id);
-        let stale = d.touch(&mut g, phase, 20., 50., Some("old")).await.unwrap_err();
+        let stale = d
+            .touch(&mut g, phase, 20., 50., Some("old"), ictl_tasks::SensitivePermit::test_permit())
+            .await
+            .unwrap_err();
         assert!(
             matches!(stale, Response::Error { message, retry_as_gesture: false, .. } if message.contains("画面") || message.contains("display changed"))
         );
@@ -1463,7 +1487,14 @@ async fn observe_rotation_without_display_sample_invalidates_stale_view_and_touc
 
     let err_move = ictl_l10n::scope(
         ictl_l10n::Lang::Zh,
-        d.touch(&mut g, crate::protocol::TouchPhase::Move, 20., 50., Some(&old_id)),
+        d.touch(
+            &mut g,
+            crate::protocol::TouchPhase::Move,
+            20.,
+            50.,
+            Some(&old_id),
+            ictl_tasks::SensitivePermit::test_permit(),
+        ),
     )
     .await
     .unwrap_err();
@@ -1471,7 +1502,12 @@ async fn observe_rotation_without_display_sample_invalidates_stale_view_and_touc
         matches!(&err_move, Response::Error { message, retry_as_gesture: false, .. } if message.contains("画面")),
         "stale view id must be rejected on Move: {err_move:?}"
     );
-    let err_start = ictl_l10n::scope(ictl_l10n::Lang::Zh, d.tap(&mut g, 20., 50., 1, Some(&old_id))).await.unwrap_err();
+    let err_start = ictl_l10n::scope(
+        ictl_l10n::Lang::Zh,
+        d.tap(&mut g, 20., 50., 1, Some(&old_id), ictl_tasks::SensitivePermit::test_permit()),
+    )
+    .await
+    .unwrap_err();
     assert!(err_start.to_string().contains("画面"), "stale view id must be rejected on start: {err_start}");
 }
 
@@ -2223,12 +2259,12 @@ async fn client_cancel_during_uninstall_resolution_returns_not_sent_without_subm
             // Shared preflight check used by UninstallApp, Web, and Resign returns Refused(NotSent) on first read.
             let (d, _ops, _ipa) = simulated_phone_daemon("p1-preflight-cancel");
             let (task, _) = d.tasks.open("通用取消测试", "test", Some("SIM-PHONE"), Vec::new(), None).unwrap();
-            let admission = ictl_tasks::Admission::Actor(task);
+            let admission = ictl_tasks::TaskPermit::test_actor(task);
             let req = Request::WebTargets;
             let (gone_tx, gone_rx) = tokio::sync::oneshot::channel();
             gone_tx.send(()).unwrap();
             let mut gone = Some(gone_rx);
-            match d.preflight_task_check(&req, &admission, &mut gone) {
+            match d.preflight_task_check(&req, admission.queue_check(), &mut gone) {
                 crate::core::TaskCheck::Refused(resp) => {
                     assert_eq!(resp.delivery(&req), Delivery::NotSent);
                     assert_eq!(resp.failure_stage(), Some(FailureStage::Preflight));

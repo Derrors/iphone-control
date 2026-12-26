@@ -340,9 +340,12 @@
     1. **先选页再弹窗（零盲弹窗、单次弹窗）**：先经 `web_pages` + `pick` 定位唯一目标页面并解析宿主 `host_bundle`（目标不存在或歧义直接以 `Delivery::NotSent` + `FailureStage::Preflight` 报错，不白弹窗）；随后释放 `self.web` 锁、`self.inner` 锁与准入 `Pass`，以 `Target::Always` 发起**单次**确认，提示清晰展示目标页面所属 App、页面标题/URL/ID 与表达式摘要；若任务设了 `--app` 且该页面所属 App 越界（含不明宿主），在同一确认中一并说明越界与任务范围，绝不弹两次窗，且批准仅放行本次执行、**绝不**将越界 App 加入任务白名单；
     2. **拒绝语义与防 TOCTOU 复核**：人工拒绝、调用方取消或等待期间任务收到 `say` / 终止时绝不调用 `WebInspector::evaluate`，返回 `Delivery::NotSent` + `FailureStage::Preflight`；人工批准后重拿锁、复跑 `preflight_task_check`、重新 `web_pages` + `pick` 并核对 `PageIdentity { app_id, id, host_bundle, url }` 未漂移后再执行（绑定 `url` 以拦截同 `WKWebView`/同标签页的跨 URL 与 hash 路由导航，同时排除易闪烁的 `title` 以防未读角标误拒），任一字段变化或页面消失即直接拒绝不重问；
     3. 非任务调用（`Admission::Free`）与人工接管（`Admission::Supervisor`）继续直接执行，不额外拦截。
-  - **PR-2F（后续收口）**：在 `ictl-tasks` 引入编译期 Witness 类型（如 `TaskPermit` / `PageEvalPermit`），要求 `Daemon::dispatch` 与 `Daemon::web_eval` 等执行入口持有已审凭证才能执行，在编译期彻底杜绝未来新增请求或车道遗漏任务门禁的可能。
-- **理由**：`iphone_web_eval` 的破坏面等价于在已登录浏览器中直接执行任意脚本，不能仅依赖 `--app` 范围或提示词约束；先选页再单次弹窗兼顾安全与体验；将运行时门禁收口（`PR-1C`）与类型重构（`PR-2F`）分 PR 落地，确保安全修复先独立合入、变更面最小可审。
-- **代价**：AI 任务中合法使用 `iphone_web_eval` 读取 DOM 时每次需人点一次确认；`PR-2F` 落地前仍需靠单测与评审守护门禁不被绕过。
+  - **PR-2F（已落地）**：在 `ictl-tasks` 建立三条编译期 Witness 链路并移除可伪造的公开 `Admission` 枚举，从类型系统上杜绝未来新增请求或新车道绕过任一门禁：
+    1. **常规车道 Witness**：`Tasks::admit` 返回 `#[must_use]` 的 `PendingAdmission`，必须经 `PendingAdmission::next_gate() -> GateStep` 在 `ictl-tasks` 内完成 `ScopeGate`（`Always`、`AlwaysWhenScoped`、`Url`、`Launch`、`Foreground`）确认后才签发私有构造的 `TaskPermit`（同时将 `Task::check_scope` 收紧为 `pub(crate)` 并内置 `unknown_foreground_approved`）；所有常规执行入口强制要求 `&TaskPermit`，排队复检改走由 `TaskPermit` / `PendingPageEvalGate` 借出的 `TaskQueueCheck`；
+    2. **`WebEval` 防 TOCTOU Witness**：AI 任务的 `Check::Page` 请求停留在 `PendingPageEvalGate`（绝不铸造 `TaskPermit`，无法误入任何常规车道），非任务/人工接管通过 `TaskPermit::direct_page_eval()` 获取 `PageEvalPermit`（对 `Actor` 恒返回 `None`），任务执行者必须经 `PendingPageEvalGate::confirm<Id>()` 拿到 `ApprovedPageEval<Id>` 并在第二轮重选页后经 `ApprovedPageEval::verify(&current)` 校验身份一致才签发单次消费的 `PageEvalPermit`，供 `Daemon::web_eval` / `evaluate_on_conn` 按值消费；
+    3. **高危按钮 Witness**：新增穷尽式 `sensitive_check`（无 `_` 通配）与 `TaskPermit::sensitive_gate` -> `PendingSensitive` / `ApprovedSensitive<Id>::verify` -> 单次消费 `SensitivePermit`，`Daemon::dispatch`、`Daemon::{tap, tap_sequence, long_press, swipe, touch}` 与 `Daemon::tap_at_with_rotation` 均按值消费 `SensitivePermit`（内部查找滚动收口为 `pub(in crate::tools) fn swipe_internal`）。
+- **理由**：`iphone_web_eval` 的破坏面等价于在已登录浏览器中直接执行任意脚本，不能仅依赖 `--app` 范围或提示词约束；先选页再单次弹窗兼顾安全与体验；将运行时门禁收口（`PR-1C`）与编译期 Witness 类型加固（`PR-2F`）分 PR 落地，确保安全修复先独立合入、变更面最小可审。
+- **代价**：AI 任务中合法使用 `iphone_web_eval` 读取 DOM 时每次需人点一次确认；`ictl-tasks` 门禁凭证类型增加了少量编译期状态流转样板代码，但把三道门禁与防 TOCTOU 复核全部交由 Rust 编译器静态守护。
 - **重新评估**：若未来引入只读/沙箱化网页查询原语，可为其单独评估免确认白名单，通用任意脚本执行保持无条件人工确认。
 
 ## D32：控制台局域网 HTTPS 采用本机持久根 CA + 动态叶子 SAN，并清退旧版降级双写文件（2026-12-26）

@@ -61,6 +61,7 @@ impl Daemon {
     }
 
     /// 点击 `count` 下（1 = 普通点击）。连点时 WDA 发一个手势（[`WdaClient::multi_tap`]），HID 在同一个会话里连发
+    /// 需要消费 [`ictl_tasks::SensitivePermit`]（`A6-a`）。
     pub(crate) async fn tap(
         &self,
         g: &mut Inner,
@@ -68,6 +69,7 @@ impl Daemon {
         y: f64,
         count: u32,
         view: Option<&str>,
+        _permit: ictl_tasks::SensitivePermit,
     ) -> crate::error::Result<String> {
         if !(1..=MAX_TAP_COUNT).contains(&count) {
             return Err(Error::preflight(ictl_l10n::trf!(
@@ -114,8 +116,13 @@ impl Daemon {
     }
 
     /// 依次点几个点（`iphone_batch` 的 `one_gesture`）：WDA 发一个手势（[`WdaClient::tap_sequence`]），HID 在同一个会话里连发。
-    /// 和 [`Self::tap`] 一样只有连不上 WDA 才退到 HID
-    pub(crate) async fn tap_sequence(&self, g: &mut Inner, points: &[(f64, f64)]) -> crate::error::Result<String> {
+    /// 和 [`Self::tap`] 一样只有连不上 WDA 才退到 HID；需要消费 [`ictl_tasks::SensitivePermit`]（`A6-a`）。
+    pub(crate) async fn tap_sequence(
+        &self,
+        g: &mut Inner,
+        points: &[(f64, f64)],
+        _permit: ictl_tasks::SensitivePermit,
+    ) -> crate::error::Result<String> {
         if points.is_empty() || points.len() > crate::protocol::MAX_SEQUENCE_POINTS {
             return Err(ictl_l10n::trf!(
                 "一个手势要点 1 到 {} 个点",
@@ -164,6 +171,7 @@ impl Daemon {
 
     /// Follow the viewer pointer with one HID report per call. The first event prepares the device.
     /// Later events reuse the open HID session and reject a change in display orientation.
+    /// Consumes a sealed [`ictl_tasks::SensitivePermit`] (`A6-a`).
     pub(crate) async fn touch(
         &self,
         g: &mut Inner,
@@ -171,6 +179,7 @@ impl Daemon {
         x: f64,
         y: f64,
         view: Option<&str>,
+        _permit: ictl_tasks::SensitivePermit,
     ) -> Result<(), Response> {
         if phase == TouchPhase::Prepare {
             self.hid(g).await.map_err(Response::error)?;
@@ -297,6 +306,7 @@ impl Daemon {
         Ok(())
     }
 
+    /// Long-press at `(x, y)` for `seconds`. Consumes a sealed [`ictl_tasks::SensitivePermit`] (`A6-a`).
     pub(crate) async fn long_press(
         &self,
         g: &mut Inner,
@@ -304,6 +314,7 @@ impl Daemon {
         y: f64,
         seconds: f64,
         view: Option<&str>,
+        _permit: ictl_tasks::SensitivePermit,
     ) -> crate::error::Result<String> {
         let measured = self.prepare_coordinates(g, view, true).await.map_err(Error::preflight)?;
         let (px, py, s) = (fmt_g(x), fmt_g(y), fmt_g(seconds));
@@ -334,7 +345,21 @@ impl Daemon {
         Ok(ictl_l10n::trf!("已长按 ({px},{py}) {s} 秒", "Long-pressed ({px},{py}) for {s} s"))
     }
 
+    /// Performs a coordinate swipe/drag after consuming a sealed [`ictl_tasks::SensitivePermit`] (`A6-a`).
     pub(crate) async fn swipe(
+        &self,
+        g: &mut Inner,
+        stroke: Stroke,
+        view: Option<&str>,
+        watched: bool,
+        _permit: ictl_tasks::SensitivePermit,
+    ) -> crate::error::Result<String> {
+        self.swipe_internal(g, stroke, view, watched).await
+    }
+
+    /// Internal scroll/swipe helper restricted to `crate::tools` (e.g. `search_scroll_with` inside `tap_element` /
+    /// `scroll_collect`) so crate-level callers cannot bypass [`ictl_tasks::SensitivePermit`] on [`Self::swipe`].
+    pub(in crate::tools) async fn swipe_internal(
         &self,
         g: &mut Inner,
         stroke: Stroke,

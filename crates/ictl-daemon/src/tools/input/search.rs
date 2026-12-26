@@ -100,6 +100,18 @@ pub(super) fn ref_of(
 /// screen, or one after it, and may have thought about it for a while
 pub(in crate::tools) const KNOWN_READ_MAX: Duration = Duration::from_secs(120);
 
+/// Compile-time sensitive-button clearance for [`Daemon::tap_element`] (`A6-a`).
+pub(crate) enum TapSensitive<'a> {
+    /// Non-task or `guard_sensitive == false`: already holds a sealed [`ictl_tasks::SensitivePermit`].
+    Exempt(ictl_tasks::SensitivePermit),
+    /// Guarded AI task: must verify the resolved target element against [`tap_element_sensitive_ask`] and mint a
+    /// [`ictl_tasks::SensitivePermit`] via `pending.allow_clean()` or `approved.verify(&ask.fingerprint)` before tapping.
+    Check {
+        pending: ictl_tasks::PendingSensitive<'a>,
+        approved: Option<ictl_tasks::ApprovedSensitive<SensitiveFingerprint>>,
+    },
+}
+
 /// Target specification for [`Daemon::tap_element`]
 pub(crate) struct TapTarget<'a> {
     pub text: &'a str,
@@ -107,8 +119,8 @@ pub(crate) struct TapTarget<'a> {
     pub max_age: Duration,
     pub scroll: Option<crate::protocol::ScrollSearch>,
     pub selector: &'a crate::protocol::ElementSelector,
-    /// `None` when not inside a guarded AI task; `Some(approved)` checks the resolved final target before tapping.
-    pub sensitive_guard: Option<Option<&'a SensitiveApproval>>,
+    /// Compile-time witness gate enforced right before submitting the tap (`A6-a`).
+    pub sensitive_guard: TapSensitive<'a>,
 }
 
 /// Outcome of [`Daemon::tap_element`]: either finished normally or paused to ask human confirmation before tapping.
@@ -145,7 +157,8 @@ impl Daemon {
         if let Some(x) = x {
             (from.0, to.0) = (x, x);
         }
-        Box::pin(self.swipe(g, Stroke { from, to, seconds: SEARCH_SWIPE_SECONDS, hold: 0.0 }, None, false)).await?;
+        Box::pin(self.swipe_internal(g, Stroke { from, to, seconds: SEARCH_SWIPE_SECONDS, hold: 0.0 }, None, false))
+            .await?;
         // the read that saw the list stop is the screen now: not read again (about 0.3 s a swipe, 8 to 15 a search)
         if let Some((tree, snap)) = self.swiped_with(g, overlays).await {
             if overlays || !matches!(self.route(g), Route::Native) {
@@ -339,13 +352,19 @@ impl Daemon {
             g.cache.elements = None;
             return Ok(TapResult::Done((drift, true)));
         }
-        if let Some(approved) = sensitive_guard
-            && let Some(ask) = tap_element_sensitive_ask(&tree, e, x, y, &target_desc)
-            && approved != Some(&ask.approval)
-        {
-            return Ok(TapResult::Ask(ask));
-        }
-        self.tap_at_with_rotation(g, x, y, measured_rot).await?;
+        let permit = match sensitive_guard {
+            TapSensitive::Exempt(permit) => permit,
+            TapSensitive::Check { pending, approved } => {
+                match tap_element_sensitive_ask(&tree, e, x, y, &target_desc) {
+                    None => pending.allow_clean(),
+                    Some(ask) => match approved.and_then(|a| a.verify(&ask.fingerprint).ok()) {
+                        Some(permit) => permit,
+                        None => return Ok(TapResult::Ask(ask)),
+                    },
+                }
+            }
+        };
+        self.tap_at_with_rotation(g, x, y, measured_rot, permit).await?;
         // `IPHONE_CONTROL_TYPE_KEYS`: typing that follows asks this field alone whether it is being edited yet.
         // Password fields (`SecureTextField`) are skipped here so typing doesn't spin for `EDITING_WAIT` before
         // falling back to paste.

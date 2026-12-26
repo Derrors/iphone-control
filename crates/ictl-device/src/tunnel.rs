@@ -199,6 +199,7 @@ impl Tunnel {
     /// The screen in the format the phone calls `format` (`requestedFormat`). Probed on iOS 27.2.1 (iPhone 15 Pro Max)
     /// and iPadOS 26.7.3: Apple's `ScreenshotImageFormat` enum only accepts `"png"` and rejects `jpeg`, `jpg`, `heic`,
     /// `heif`, `tiff`, `bmp`, `webp`, `avif`, and `raw` with `Cannot initialize ScreenshotImageFormat from invalid String value`.
+    #[cfg(feature = "debug-cmds")]
     pub async fn screenshot_as(&mut self, format: &str) -> Result<Vec<u8>> {
         limit(ictl_l10n::text!("截图", "screenshot"), Duration::from_secs(30), async {
             let port = self

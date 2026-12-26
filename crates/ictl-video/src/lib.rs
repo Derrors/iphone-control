@@ -788,7 +788,7 @@ mod tests {
     /// A page reading 20 KB/s while the picture changes 15 times a second (several times what it can take, like a
     /// slow link behind an SSH tunnel) stays close to live: once the picture stops changing, its last frame arrives
     /// within a couple of seconds. Without the reports it was 40 s on the phone. Needs ffmpeg and takes about 15 s:
-    /// `cargo test -p iphone-control slow_page -- --ignored --nocapture`
+    /// `cargo test -p ictl-video slow_page -- --ignored --nocapture`
     #[tokio::test]
     #[ignore]
     async fn slow_page_stays_close_to_live() {

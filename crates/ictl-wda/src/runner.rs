@@ -10,6 +10,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(feature = "debug-cmds")]
 use idevice::{
     IdeviceError, IdeviceService,
     dvt::xctest::{TestConfig, XCUITestService, listener::XCUITestListener},
@@ -21,7 +22,9 @@ use tokio::task::JoinHandle;
 use ictl_device::LogStream;
 
 use crate::http::DeviceTransport;
-use crate::{Result, WdaClient, WdaError, is_automation_pin_error};
+#[cfg(any(feature = "debug-cmds", test))]
+use crate::is_automation_pin_error;
+use crate::{Result, WdaClient, WdaError};
 
 pub const WDA_PORT: u16 = 8100;
 
@@ -40,9 +43,11 @@ pub fn launch_env(address: &str) -> [(&str, &str); 1] {
 /// runner 等「Enable UI Automation」密码的时长是 60 秒（runner 自己的超时），多留 5 秒收它的报错
 const AUTOMATION_WAIT: Duration = Duration::from_secs(65);
 /// 连接 installation_proxy、查 runner 的安装信息的时限（idevice 读应答没有超时）
+#[cfg(feature = "debug-cmds")]
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
 /// 一直没收到「开始执行测试计划」回调时，过了这么久也开始问 `/status`：
 /// 万一某个 iOS 版本上 idevice 解不出这个回调，不能因此永远起不来
+#[cfg(feature = "debug-cmds")]
 const PLAN_START_FALLBACK: Duration = Duration::from_secs(30);
 /// testmanagerd 开始启用 automation mode 后这么久还没完成，才在日志里说 runner 在等密码（已授权时同一秒就完成）
 const AUTOMATION_PROMPT_AFTER: Duration = Duration::from_secs(3);
@@ -132,6 +137,7 @@ fn watch_automation(mut log: LogStream, progress: Arc<Mutex<Progress>>, expected
     }))
 }
 
+#[cfg(any(feature = "debug-cmds", test))]
 fn automation_signal(msg: &str) -> Option<AutomationSignal> {
     if msg.contains("Failed to initialize for UI testing") {
         Some(AutomationSignal::Failed)
@@ -175,6 +181,7 @@ pub fn launch_refused(msg: &str) -> bool {
 /// 原因是还没信任开发者（iPad mini 5 / iPadOS 26.6.1 真机：点「信任」之前这样报，之后下一次就能启动）；用过的设备
 /// 则可能是签 WDA 的证书变了（给另一台设备重签时换了证书，同一台 iPad 上点 runner 图标提示「无法验证 App」，重签这台
 /// 后就能启动），两种都在报错里提示一句
+#[cfg(any(feature = "debug-cmds", test))]
 fn launch_hint(msg: String) -> ictl_l10n::Text {
     if launch_refused(&msg) {
         ictl_l10n::textf!(
@@ -192,11 +199,14 @@ struct Progress {
     errors: Vec<String>,
     automation_wait: Option<tokio::time::Instant>,
     /// 新 runner 已开始执行测试计划（WDA 的 HTTP 服务在测试里启动，一定晚于它）
+    #[cfg(feature = "debug-cmds")]
     plan_started: bool,
 }
 
+#[cfg(feature = "debug-cmds")]
 struct ErrorListener(Arc<Mutex<Progress>>);
 
+#[cfg(feature = "debug-cmds")]
 impl ErrorListener {
     fn push(&self, s: &str) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).errors.push(s.to_owned());
@@ -204,6 +214,7 @@ impl ErrorListener {
 }
 
 // 其余回调只记 debug 日志，用于排查启动卡住
+#[cfg(feature = "debug-cmds")]
 impl XCUITestListener for ErrorListener {
     async fn log_message(&mut self, message: &str) -> std::result::Result<(), IdeviceError> {
         tracing::debug!("xctest log: {message}");
@@ -259,11 +270,15 @@ impl XCUITestListener for ErrorListener {
 
 pub struct WdaRunner {
     /// None：后台启动的 runner，本进程没有 XCTest 会话（[`WdaRunner::attach`]）
+    #[cfg(feature = "debug-cmds")]
     task: Option<JoinHandle<std::result::Result<(), IdeviceError>>>,
+    #[cfg(not(feature = "debug-cmds"))]
+    _private: (),
 }
 
 impl WdaRunner {
     /// 启动 runner 并等到 `/status` ready。`bundle_id` 是签名后带团队 ID 的 xctrunner Bundle ID。
+    #[cfg(feature = "debug-cmds")]
     pub async fn start(
         provider: Arc<dyn IdeviceProvider>,
         bundle_id: &str,
@@ -375,7 +390,7 @@ impl WdaRunner {
     /// 接上一个本进程没有 XCTest 会话的 runner（后台启动的，或上一个守护进程启动后留下的）：等 `/status` ready。
     ///
     /// `log`：启动 runner **之前**打开的手机系统日志流。有它就能认出 runner 卡在「Enable UI Automation」密码框
-    /// （testmanagerd 开始启用 automation mode 后迟迟没完成），像 [`Self::start`] 一样等满 runner 的 60 秒、
+    /// （testmanagerd 开始启用 automation mode 后迟迟没完成），像 `Self::start` 一样等满 runner 的 60 秒、
     /// 等不到报 [`WdaError::NeedsAutomationPin`]；没有就只能按超时报错
     pub async fn attach(
         transport: DeviceTransport,
@@ -425,7 +440,11 @@ impl WdaRunner {
             if let Ok(status) = client.status().await
                 && status["value"]["ready"] == true
             {
-                return Ok((Self { task: None }, client, status));
+                #[cfg(feature = "debug-cmds")]
+                let runner = Self { task: None };
+                #[cfg(not(feature = "debug-cmds"))]
+                let runner = Self { _private: () };
+                return Ok((runner, client, status));
             }
             if tokio::time::Instant::now() >= deadline {
                 if wait.is_some() {
@@ -452,12 +471,26 @@ impl WdaRunner {
     /// runner 任务是否还活着。死了就算手机上的 WDA 还在响应也不能用。
     /// 后台启动的 runner 没有任务可看，总是 true，健康只看 `/status`
     pub fn alive(&self) -> bool {
-        self.task.as_ref().is_none_or(|t| !t.is_finished())
+        #[cfg(feature = "debug-cmds")]
+        {
+            self.task.as_ref().is_none_or(|t| !t.is_finished())
+        }
+        #[cfg(not(feature = "debug-cmds"))]
+        {
+            true
+        }
     }
 
     /// 是不是后台启动、本进程没有 XCTest 会话的 runner
     pub fn detached(&self) -> bool {
-        self.task.is_none()
+        #[cfg(feature = "debug-cmds")]
+        {
+            self.task.is_none()
+        }
+        #[cfg(not(feature = "debug-cmds"))]
+        {
+            true
+        }
     }
 
     /// 停掉 runner（即丢掉它，见 Drop）
@@ -468,6 +501,7 @@ impl WdaRunner {
 /// 后台启动的 runner 不停（它本来就不依赖本进程），要停得结束手机上的进程
 impl Drop for WdaRunner {
     fn drop(&mut self) {
+        #[cfg(feature = "debug-cmds")]
         if let Some(t) = &self.task {
             t.abort();
         }

@@ -9,6 +9,9 @@ repository.workspace = true
 homepage.workspace = true
 description = "remoteAXService client: the phone's accessibility tree without WebDriverAgent (iOS 27+)"
 
+[features]
+debug-cmds = []
+
 [dependencies]
 ictl-ui.workspace = true
 idevice.workspace = true

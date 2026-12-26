@@ -1100,7 +1100,7 @@ mod tests {
                 let Ok((stream, _)) = listener.accept().await else { break };
                 held.push(stream);
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            std::future::pending::<()>().await;
         });
 
         let acct = AccountDir {

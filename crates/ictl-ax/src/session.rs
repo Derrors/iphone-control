@@ -7,10 +7,12 @@
 //! `deviceAPIVersion` before `clientNeedsAccessibility:` keeps it answering without WDA (round 3).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(feature = "debug-cmds")]
+use std::sync::Weak;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use plist::Value;
@@ -19,7 +21,9 @@ use tokio::sync::{mpsc, watch};
 
 use crate::archive::{self, Obj, ObjectRef, Param};
 use crate::dtx::{self, Frame};
-use crate::tree::{self, Element, Pushed, attr};
+#[cfg(feature = "debug-cmds")]
+use crate::tree::Pushed;
+use crate::tree::{self, Element, attr};
 use crate::{AxError, Result};
 
 /// What Xcode 27's AXAuditRemoteDevice answers when the phone asks `hostAPIVersion`
@@ -252,6 +256,7 @@ impl std::fmt::Display for TimeoutDetail {
 }
 
 /// A pushed tree and when it came
+#[cfg(feature = "debug-cmds")]
 #[derive(Debug, Clone)]
 pub struct PushedAt {
     pub tree: Pushed,
@@ -279,6 +284,7 @@ pub struct Session<S> {
     waiter: Waiter,
     /// Weak handle to `read_loop`'s watch sender so `receiver_count()` stays `0` unless a caller is actively in
     /// [`Session::wait_push`], and dropping `read_loop`'s sole `Arc` wakes any waiting subscriber on close.
+    #[cfg(feature = "debug-cmds")]
     pushes: Weak<watch::Sender<Option<Arc<PushedAt>>>>,
     closed: watch::Receiver<bool>,
     /// Monotonic timestamp when [`Session::connect`] started (used for [`TimeoutDetail::session_age`]).
@@ -488,7 +494,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
 
         let writer = Arc::new(tokio::sync::Mutex::new(writer));
         let waiter: Waiter = Arc::default();
+        #[cfg(feature = "debug-cmds")]
         let push_tx = Arc::new(watch::Sender::new(None));
+        #[cfg(feature = "debug-cmds")]
         let pushes = Arc::downgrade(&push_tx);
         let (closed_tx, closed) = watch::channel(false);
         #[cfg(test)]
@@ -497,6 +505,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             reader,
             writer.clone(),
             waiter.clone(),
+            #[cfg(feature = "debug-cmds")]
             push_tx,
             closed_tx,
             opened_at,
@@ -507,6 +516,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         Ok(Self {
             writer,
             waiter,
+            #[cfg(feature = "debug-cmds")]
             pushes,
             closed,
             opened_at,
@@ -523,12 +533,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
     }
 }
 
-#[cfg_attr(test, allow(clippy::too_many_arguments))]
+#[cfg_attr(any(test, feature = "debug-cmds"), allow(clippy::too_many_arguments))]
 async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
     mut reader: BufReader<ReadHalf<S>>,
     writer: Arc<tokio::sync::Mutex<WriteHalf<S>>>,
     waiter: Waiter,
-    pushes: Arc<watch::Sender<Option<Arc<PushedAt>>>>,
+    #[cfg(feature = "debug-cmds")] pushes: Arc<watch::Sender<Option<Arc<PushedAt>>>>,
     closed: watch::Sender<bool>,
     opened_at: Instant,
     last_frame_nanos: Arc<AtomicU64>,
@@ -558,7 +568,10 @@ async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
         if sel.as_deref() != Some("processDataFromRemoteDevice:") {
             continue;
         }
+        #[cfg(feature = "debug-cmds")]
         let want_push = pushes.receiver_count() > 0;
+        #[cfg(not(feature = "debug-cmds"))]
+        let want_push = false;
         let has_waiter = waiter.lock().unwrap_or_else(|p| p.into_inner()).is_some();
         if !want_push && !has_waiter {
             #[cfg(test)]
@@ -611,6 +624,7 @@ async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
             describe(&r.result)
         );
         if let Some(dump) = r.result.field("treeDump").and_then(Obj::as_array) {
+            #[cfg(feature = "debug-cmds")]
             if pushes.receiver_count() > 0 {
                 let kind = r.result.field("treeDumpType").and_then(Obj::as_str).unwrap_or("");
                 #[cfg(test)]
@@ -619,6 +633,8 @@ async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
                     pushes.send_replace(Some(Arc::new(PushedAt { tree, at: Instant::now() })));
                 }
             }
+            #[cfg(not(feature = "debug-cmds"))]
+            let _ = dump;
             continue;
         }
         if r.notification != 0 || r.request_type == request::TREE_DUMP {
@@ -695,6 +711,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
 
     /// Waits up to `timeout` for a tree pushed after `since`, preferring a complete one: an initial tree is
     /// returned only when no complete one follows within `timeout`
+    #[cfg(feature = "debug-cmds")]
     pub async fn wait_push(&self, since: Instant, timeout: Duration) -> Option<Arc<PushedAt>> {
         if self.is_closed() {
             return None;
@@ -3134,6 +3151,7 @@ mod tests {
         server.abort();
     }
 
+    #[cfg(feature = "debug-cmds")]
     #[tokio::test]
     async fn wait_push_decodes_tree_dump_only_while_subscribed_and_exits_on_close() {
         let (ours, theirs) = tokio::io::duplex(1 << 20);

@@ -1306,37 +1306,46 @@ mod tests {
         assert_private(&tokens);
         assert_private(&work);
 
-        // Simulate another user's private ACL on the deterministic directory (denying attribute/read/write access to
-        // Everyone): `ensure_private_dir` fails with PermissionDenied and `private_dir(base)` must fall back to a
-        // brand-new private directory rather than failing startup.
-        struct ResetAcl<'a>(&'a Path);
-        impl Drop for ResetAcl<'_> {
-            fn drop(&mut self) {
-                let _ = std::process::Command::new("icacls").arg(self.0).args(["/reset"]).output();
+        // Simulate another user's directory taking the deterministic name (Guests SID S-1-5-32-546 is outside
+        // `win_acl::trusted`). Changing owner requires SeRestorePrivilege (available on elevated CI runners); skip
+        // gracefully on non-elevated local Windows accounts.
+        let setowner =
+            std::process::Command::new("icacls").arg(&mine).args(["/setowner", "*S-1-5-32-546"]).output().unwrap();
+        if setowner.status.success() {
+            struct RestoreOwner<'a>(&'a Path);
+            impl Drop for RestoreOwner<'_> {
+                fn drop(&mut self) {
+                    let _ =
+                        std::process::Command::new("icacls").arg(self.0).args(["/setowner", "*S-1-5-32-544"]).output();
+                    let _ = std::process::Command::new("icacls").arg(self.0).args(["/reset"]).output();
+                }
             }
+            let _restore_owner = RestoreOwner(&mine);
+            assert_eq!(
+                ictl_fs::ensure_private_dir(&mine).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "directory owned by another user must be refused"
+            );
+            let foreign_fresh = private_dir(base).unwrap();
+            assert!(foreign_fresh != mine && foreign_fresh.starts_with(base));
+            assert_private(&foreign_fresh);
         }
-        let reset_mine = ResetAcl(&mine);
-        assert!(
-            std::process::Command::new("icacls")
-                .arg(&mine)
-                .args(["/deny", "*S-1-1-0:(RA,RD,WD,AD,WA)"])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
+
+        // A plain file taking the deterministic name triggers fallback to a brand-new private directory under any
+        // privilege level.
+        std::fs::remove_dir_all(&mine).unwrap();
+        std::fs::write(&mine, b"taken").unwrap();
         assert_eq!(
             ictl_fs::ensure_private_dir(&mine).unwrap_err().kind(),
-            std::io::ErrorKind::PermissionDenied,
-            "denied ACL on existing deterministic dir must be refused"
+            std::io::ErrorKind::AlreadyExists,
+            "plain file at deterministic dir path must be refused"
         );
-        let denied_fresh = private_dir(base).unwrap();
-        assert!(denied_fresh != mine && denied_fresh.starts_with(base));
-        assert_private(&denied_fresh);
-        drop(reset_mine);
+        let file_fresh = private_dir(base).unwrap();
+        assert!(file_fresh != mine && file_fresh.starts_with(base));
+        assert_private(&file_fresh);
 
         // A junction taking the deterministic name triggers fallback to a brand-new private directory.
-        std::fs::remove_dir_all(&mine).unwrap();
+        std::fs::remove_file(&mine).unwrap();
         let elsewhere = base.join("elsewhere");
         std::fs::create_dir(&elsewhere).unwrap();
         let made =

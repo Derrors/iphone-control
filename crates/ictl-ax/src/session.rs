@@ -1452,12 +1452,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
 
     /// Like [`Self::close`], clamping the final notification write to `budget` so callers operating under an absolute
     /// deadline never stall for a full second when tearing down a slow session.
+    ///
+    /// Atomically marks the session abandoned before any await so [`Self::is_closed`] is immediately `true` on return
+    /// (without waiting for the aborted reader task to be polled) and repeated/concurrent `close` calls never emit a
+    /// duplicate teardown frame.
     pub async fn close_within(&self, budget: Duration) {
         // half a request may be on the stream: nothing more is written, the connection just goes
-        if self.abandoned.load(Ordering::SeqCst) || budget.is_zero() {
+        if self.abandoned.swap(true, Ordering::SeqCst) || budget.is_zero() {
             self.reader.abort();
             return;
         }
+        // Ensure the reader task is aborted even if `close_within` is cancelled mid-write.
+        struct AbortOnDrop<'a>(&'a tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _abort = AbortOnDrop(&self.reader);
         let no = archive::encode_scalar(Value::Boolean(false));
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let msg = dtx::invocation(id, "clientNeedsAccessibility:", vec![no], false);
@@ -1465,7 +1477,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             send(&mut *self.writer.lock().await, &msg).await
         })
         .await;
-        self.reader.abort();
     }
 }
 
@@ -1866,6 +1877,92 @@ mod tests {
         let t2 = Instant::now();
         s.close_within(Duration::ZERO).await;
         assert!(t2.elapsed() < Duration::from_millis(100), "close_within(ZERO) stalled: {:?}", t2.elapsed());
+        assert!(s.is_closed(), "close_within(ZERO) must mark session closed synchronously without yield_now");
+    }
+
+    /// S6-ax: `close_within` (both `Duration::ZERO` and non-zero budget) marks `is_closed()` synchronously before
+    /// returning (no `yield_now` required), refuses further requests immediately, and deduplicates teardown frames on
+    /// repeated or post-abandon calls.
+    #[tokio::test]
+    async fn close_within_marks_session_closed_immediately_and_deduplicates_teardown() {
+        use std::sync::atomic::AtomicUsize;
+
+        async fn spawn_counting_phone()
+        -> (Session<tokio::io::DuplexStream>, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+            let (ours, theirs) = tokio::io::duplex(1 << 20);
+            let teardown_frames = Arc::new(AtomicUsize::new(0));
+            let teardown_srv = teardown_frames.clone();
+            let srv = tokio::spawn(async move {
+                let (mut r, mut w) = tokio::io::split(theirs);
+                let mut seen_enable = false;
+                while let Ok(f) = dtx::read_frame(&mut r).await {
+                    match f.selector().as_deref() {
+                        Some("deviceAPIVersion") => {
+                            let _ = send(&mut w, &dtx::reply(&f, Some(Value::Integer(7u64.into())))).await;
+                        }
+                        Some("clientNeedsAccessibility:") => {
+                            if !seen_enable {
+                                seen_enable = true;
+                            } else {
+                                teardown_srv.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let s = Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+            (s, teardown_frames, srv)
+        }
+
+        // 1. Normal close_within(non-zero): immediately `is_closed()` on return (no yield_now), rejects further calls,
+        //    and a second close_within does not send a duplicate teardown frame.
+        let (s, teardowns, srv) = spawn_counting_phone().await;
+        assert!(!s.is_closed());
+        s.close_within(Duration::from_millis(200)).await;
+        assert!(s.is_closed(), "close_within must set abandoned synchronously before returning");
+        assert!(matches!(s.frontmost_app_within(Duration::from_millis(50)).await, Err(AxError::Closed)));
+        s.close_within(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(teardowns.load(Ordering::SeqCst), 1, "teardown notification must be written exactly once");
+        srv.abort();
+
+        // 2. Zero-budget close_within(Duration::ZERO): immediately `is_closed()` with zero teardown writes.
+        let (s2, teardowns2, srv2) = spawn_counting_phone().await;
+        s2.close_within(Duration::ZERO).await;
+        assert!(s2.is_closed(), "close_within(ZERO) must set abandoned synchronously before returning");
+        assert!(matches!(s2.frontmost_app_within(Duration::from_millis(50)).await, Err(AxError::Closed)));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(teardowns2.load(Ordering::SeqCst), 0, "zero-budget close must not write teardown frame");
+        srv2.abort();
+
+        // 3. Already-abandoned session: close_within does not write a teardown frame onto a corrupted stream.
+        let (s3, teardowns3, srv3) = spawn_counting_phone().await;
+        s3.abandon();
+        s3.close_within(Duration::from_millis(200)).await;
+        assert!(s3.is_closed());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(teardowns3.load(Ordering::SeqCst), 0, "abandoned session must not write teardown frame");
+        srv3.abort();
+
+        // 4. Mid-write cancellation: dropping `close_within` while blocked on `writer` still leaves `is_closed()` true
+        //    and aborts `reader` via `AbortOnDrop`.
+        let (s4, _, srv4) = spawn_counting_phone().await;
+        let writer_guard = s4.writer.lock().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), s4.close_within(Duration::from_secs(1))).await.is_err(),
+            "close_within should stall on held writer lock until outer timeout cancels it"
+        );
+        assert!(s4.is_closed(), "cancelled close_within must still leave session marked closed");
+        drop(writer_guard);
+        for _ in 0..20 {
+            if s4.reader.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(s4.reader.is_finished(), "AbortOnDrop must abort reader task when close_within is cancelled mid-write");
+        srv4.abort();
     }
 
     /// Encodes a synthetic `AXPTranslatorResponse` carrying a single `AXPTranslationObject` as `resultData`.

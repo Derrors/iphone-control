@@ -132,6 +132,33 @@ struct DiscoveryInner {
     mdns: Option<mdns_sd::ServiceDaemon>,
 }
 
+/// Bounded retry policy for `mdns_sd::ServiceDaemon::shutdown()` when its command queue is momentarily full
+/// (`mdns_sd::Error::Again`), preventing a leaked `ictl-mdns` thread on drop while keeping drop latency bounded.
+const MDNS_SHUTDOWN_ATTEMPTS: usize = 8;
+const MDNS_SHUTDOWN_RETRY_DELAY: Duration = Duration::from_millis(5);
+
+/// Retries `shutdown` only on [`mdns_sd::Error::Again`] up to `max_attempts` total attempts, sleeping `retry_delay`
+/// between retries. Any `Ok` or non-`Again` error returns immediately without sleeping.
+fn shutdown_mdns_with_retry<T, F, S>(
+    max_attempts: usize,
+    retry_delay: Duration,
+    mut shutdown: F,
+    mut sleep: S,
+) -> std::result::Result<T, mdns_sd::Error>
+where
+    F: FnMut() -> std::result::Result<T, mdns_sd::Error>,
+    S: FnMut(Duration),
+{
+    let max_attempts = max_attempts.max(1);
+    for attempt in 0..max_attempts {
+        match shutdown() {
+            Err(mdns_sd::Error::Again) if attempt + 1 < max_attempts => sleep(retry_delay),
+            other => return other,
+        }
+    }
+    unreachable!("loop always returns on the final attempt")
+}
+
 impl Drop for DiscoveryInner {
     fn drop(&mut self) {
         self.manager.abort();
@@ -144,8 +171,16 @@ impl Drop for DiscoveryInner {
             // write back `t.attached` or invoke `on_change` after shutdown.
             targets.clear();
         }
-        if let Some(mdns) = self.mdns.take() {
-            let _ = mdns.shutdown();
+        if let Some(mdns) = self.mdns.take()
+            && let Err(e) = shutdown_mdns_with_retry(
+                MDNS_SHUTDOWN_ATTEMPTS,
+                MDNS_SHUTDOWN_RETRY_DELAY,
+                || mdns.shutdown(),
+                std::thread::sleep,
+            )
+            && !matches!(e, mdns_sd::Error::DaemonShutdown)
+        {
+            tracing::debug!("mDNS shutdown failed after retries: {e}");
         }
     }
 }
@@ -2016,5 +2051,79 @@ mod tests {
         assert!(shared.lock_targets().get(UDID).unwrap().attach_task.is_none());
         assert!(shared.lock_targets().get(UDID).unwrap().last_id.is_none());
         pt.abort();
+    }
+
+    /// S6-mdns: `shutdown_mdns_with_retry` retries only `mdns_sd::Error::Again` with bounded backoff and returns
+    /// immediately on `Ok` or any non-`Again` error.
+    #[test]
+    fn shutdown_mdns_retries_only_again_with_bounded_backoff() {
+        let delay = Duration::from_millis(5);
+
+        // 1. Immediate Ok: 1 call, 0 sleeps.
+        let mut calls = 0usize;
+        let mut sleeps = Vec::new();
+        let res = shutdown_mdns_with_retry(
+            MDNS_SHUTDOWN_ATTEMPTS,
+            delay,
+            || {
+                calls += 1;
+                Ok(())
+            },
+            |d| sleeps.push(d),
+        );
+        assert!(res.is_ok());
+        assert_eq!(calls, 1);
+        assert!(sleeps.is_empty());
+
+        // 2. Transient Again x3 then Ok: 4 calls, 3 sleeps of `delay`.
+        let mut calls = 0usize;
+        let mut sleeps = Vec::new();
+        let res = shutdown_mdns_with_retry(
+            MDNS_SHUTDOWN_ATTEMPTS,
+            delay,
+            || {
+                calls += 1;
+                if calls <= 3 { Err(mdns_sd::Error::Again) } else { Ok(()) }
+            },
+            |d| sleeps.push(d),
+        );
+        assert!(res.is_ok());
+        assert_eq!(calls, 4);
+        assert_eq!(sleeps, [delay, delay, delay]);
+
+        // 3. Persistent Again: stops at `max_attempts` with `max_attempts - 1` sleeps (no trailing sleep).
+        let mut calls = 0usize;
+        let mut sleeps = Vec::new();
+        let res: std::result::Result<(), mdns_sd::Error> = shutdown_mdns_with_retry(
+            MDNS_SHUTDOWN_ATTEMPTS,
+            delay,
+            || {
+                calls += 1;
+                Err(mdns_sd::Error::Again)
+            },
+            |d| sleeps.push(d),
+        );
+        assert!(matches!(res, Err(mdns_sd::Error::Again)));
+        assert_eq!(calls, MDNS_SHUTDOWN_ATTEMPTS);
+        assert_eq!(sleeps.len(), MDNS_SHUTDOWN_ATTEMPTS - 1);
+
+        // 4. Non-Again errors (DaemonShutdown / Msg) stop immediately without sleeping.
+        for err in [mdns_sd::Error::DaemonShutdown, mdns_sd::Error::Msg("broken".into())] {
+            let mut calls = 0usize;
+            let mut sleeps = Vec::new();
+            let mut err = Some(err);
+            let res: std::result::Result<(), mdns_sd::Error> = shutdown_mdns_with_retry(
+                MDNS_SHUTDOWN_ATTEMPTS,
+                delay,
+                || {
+                    calls += 1;
+                    Err(err.take().unwrap())
+                },
+                |d| sleeps.push(d),
+            );
+            assert!(res.is_err());
+            assert_eq!(calls, 1);
+            assert!(sleeps.is_empty());
+        }
     }
 }

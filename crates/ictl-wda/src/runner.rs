@@ -147,12 +147,13 @@ fn automation_signal(msg: &str) -> Option<AutomationSignal> {
 /// 设备拒绝启动 runner（见 `launch_hint`）：还没信任开发者，或签 WDA 的证书已被吊销。守护进程据此判断要不要重签
 pub fn launch_refused(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
-    if lower.contains("unexpected response") {
-        return true;
-    }
-    // 锁屏拒绝不是签名/信任问题，不能据此触发重签
+    // 锁屏拒绝不是签名/信任问题，不能据此触发重签；`did_fail_to_bootstrap` 会用
+    // `IdeviceError::UnexpectedResponse` 包装底层错误，因此必须在 `unexpected response` 之前判定
     if lower.contains("locked") || lower.contains("passcode") {
         return false;
+    }
+    if lower.contains("unexpected response") {
+        return true;
     }
     [
         "code signature",
@@ -499,6 +500,25 @@ mod tests {
         assert!(launch_refused("FBSOpenApplicationErrorDomain (code 3)"));
         assert!(!launch_refused("The operation couldn't be completed: RequestDenied (The device is locked.)"));
         assert!(!launch_refused("WDA 在限定时间内没有就绪"));
+    }
+
+    /// B3: `did_fail_to_bootstrap` wraps lock-screen errors in `IdeviceError::UnexpectedResponse`; locked/passcode
+    /// must take precedence over `"unexpected response"` in both `launch_refused` and `launch_hint`.
+    #[test]
+    fn unexpected_response_wrapping_locked_or_passcode_is_not_launch_refused() {
+        for locked_msg in [
+            "unexpected response from device: test runner failed to bootstrap: Device Locked",
+            "unexpected response from device: test runner failed to bootstrap: RequestDenied (The device is locked.)",
+            "unexpected response from device: test runner failed to bootstrap: Passcode required to launch",
+        ] {
+            assert!(!launch_refused(locked_msg), "locked/passcode must not be treated as refused: {locked_msg}");
+            let hinted = launch_hint(locked_msg.into());
+            assert_eq!(hinted.get(ictl_l10n::Lang::Zh), locked_msg, "Zh hint must stay untouched");
+            assert_eq!(hinted.get(ictl_l10n::Lang::En), locked_msg, "En hint must stay untouched");
+        }
+        let non_locked = "unexpected response from device: test runner failed to bootstrap: Unable to launch runner";
+        assert!(launch_refused(non_locked));
+        assert!(launch_hint(non_locked.into()).get(ictl_l10n::Lang::En).contains("VPN & Device Management"));
     }
 
     #[test]

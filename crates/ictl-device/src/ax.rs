@@ -531,12 +531,12 @@ impl Tunnel {
     /// The element on top at a point of the screen, whichever process draws it: one request, about 10 ms
     /// ([`ictl_ax::Session::element_at_within`]). None: nothing there.
     ///
-    /// It asks the display that touches go to: the first one, as no `displayId` is given (on a foldable with the
-    /// inner display lit that is the cover, so the answer names SpringBoard and a caller checking its target finds
-    /// it covered). Whoever routes touches to another display (#392) passes that display's `displayId` here too
+    /// Queries [`Self::target_display`] first so foldables pass the active display's `displayId` (avoiding hit-tests
+    /// landing on the cover screen while the inner display is lit), while single-display phones pass `None`.
     pub async fn ax_element_at(&mut self, x: f64, y: f64, wait: Duration) -> Result<Option<ObjectRef>> {
+        let display = self.target_display().await.map(|d| d.id);
         let s = self.ax().await?;
-        Ok(s.element_at_within(x, y, None, wait).await?)
+        Ok(s.element_at_within(x, y, display, wait).await?)
     }
 
     /// What SpringBoard shows over the app of process `app_pid` (alerts, banners, its status bar); empty when
@@ -2337,5 +2337,156 @@ mod wedge_tests {
         tunnel.ax_request_timeout = Duration::from_secs(10);
         assert_eq!(tunnel.ax_walk_budget(), Duration::from_secs(12));
         assert_eq!(tunnel.ax_connect_wait(), Duration::from_secs(10));
+    }
+
+    /// B1: `Tunnel::ax_element_at` forwards `target_display().await.map(|d| d.id)` to `remoteAXService` `HIT_TEST`
+    /// (`displayId` = active display on foldables, omitted/`None` on single-display phones, respected on explicit wish).
+    #[tokio::test]
+    async fn ax_element_at_forwards_target_display_id_to_hit_test() {
+        use ictl_ax::{Obj, archive, dtx, session::request};
+        use plist::{Dictionary, Uid, Value};
+        use tokio::io::AsyncWriteExt;
+
+        fn encode_hit_test_reply(obj: ObjectRef) -> Vec<u8> {
+            let mut cls_obj = Dictionary::new();
+            cls_obj.insert("$classname".into(), Value::String("AXPTranslationObject".into()));
+            cls_obj.insert("$classes".into(), Value::Array(vec![Value::String("AXPTranslationObject".into())]));
+            let mut cls_resp = Dictionary::new();
+            cls_resp.insert("$classname".into(), Value::String("AXPTranslatorResponse".into()));
+            cls_resp.insert("$classes".into(), Value::Array(vec![Value::String("AXPTranslatorResponse".into())]));
+
+            let mut trans = Dictionary::new();
+            trans.insert("$class".into(), Value::Uid(Uid::new(4)));
+            trans.insert("isApplicationElement".into(), Value::Boolean(obj.is_app));
+            trans.insert("objectID".into(), Value::Uid(Uid::new(3)));
+            trans.insert("pid".into(), Value::Integer(obj.pid.into()));
+
+            let mut resp = Dictionary::new();
+            resp.insert("$class".into(), Value::Uid(Uid::new(5)));
+            resp.insert("associatedRequestType".into(), Value::Integer(request::HIT_TEST.into()));
+            resp.insert("notification".into(), Value::Integer(0i64.into()));
+            resp.insert("error".into(), Value::Integer(0i64.into()));
+            resp.insert("resultData".into(), Value::Uid(Uid::new(2)));
+
+            let mut top = Dictionary::new();
+            top.insert("root".into(), Value::Uid(Uid::new(1)));
+
+            let mut archive = Dictionary::new();
+            archive.insert("$version".into(), Value::Integer(100_000u64.into()));
+            archive.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+            archive.insert("$top".into(), Value::Dictionary(top));
+            archive.insert(
+                "$objects".into(),
+                Value::Array(vec![
+                    Value::String("$null".into()),
+                    Value::Dictionary(resp),
+                    Value::Dictionary(trans),
+                    Value::Integer(obj.id.into()),
+                    Value::Dictionary(cls_obj),
+                    Value::Dictionary(cls_resp),
+                ]),
+            );
+            let mut out = Vec::new();
+            Value::Dictionary(archive).to_writer_binary(&mut out).unwrap();
+            out
+        }
+
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let seen_displays = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Option<i64>>::new()));
+        let seen_server = seen_displays.clone();
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            let mut next_id = 100u32;
+            while let Ok(f) = dtx::read_frame(&mut r).await {
+                match f.selector().as_deref() {
+                    Some("deviceAPIVersion") => {
+                        let rep = dtx::reply(&f, Some(Value::Integer(7u64.into())));
+                        if w.write_all(&rep).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some("processDataFromHost:") => {
+                        let Some(Obj::Data(inner)) = f.first_arg() else { continue };
+                        let Ok(req) = archive::decode(&inner) else { continue };
+                        if req.field("requestType").and_then(Obj::as_int) != Some(request::HIT_TEST as i128) {
+                            continue;
+                        }
+                        let disp = req
+                            .field("parameters")
+                            .and_then(|p| p.field("displayId"))
+                            .and_then(Obj::as_int)
+                            .map(|d| d as i64);
+                        seen_server.lock().unwrap().push(disp);
+                        let pid = 100 + disp.unwrap_or(0);
+                        let body = encode_hit_test_reply(ObjectRef { pid, id: 7, is_app: false });
+                        let msg = dtx::invocation(
+                            next_id,
+                            "processDataFromRemoteDevice:",
+                            vec![archive::encode_data(&body)],
+                            false,
+                        );
+                        next_id += 1;
+                        if w.write_all(&msg).await.is_err() {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let session = ictl_ax::Session::connect(Box::new(ours) as Box<dyn idevice::ReadWrite>, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let (mut tunnel, _peer) = Tunnel::for_test_duplex();
+        tunnel.ax = Some(session);
+
+        let disp = |id: i64, unique: &str, primary: bool, active: bool| crate::display::DeviceDisplay {
+            id,
+            unique_id: unique.to_owned(),
+            active,
+            primary,
+            name: None,
+            integrated: Some(true),
+            points: None,
+        };
+
+        // 1. Unfolded foldable: cover (id=1, inactive) + inner (id=2, active) -> HIT_TEST carries displayId=2.
+        tunnel.display.listed(
+            Instant::now(),
+            &[disp(1, "cover", true, false), disp(2, "inner", false, true)],
+            &crate::display::DisplayWish::Auto,
+        );
+        let obj = tunnel.ax_element_at(120.0, 240.0, Duration::from_secs(1)).await.unwrap().unwrap();
+        assert_eq!(obj.pid, 102);
+
+        // 2. Folded foldable: cover (id=1, active) + inner (id=2, inactive) -> HIT_TEST carries displayId=1.
+        tunnel.display.listed(
+            Instant::now(),
+            &[disp(1, "cover", true, true), disp(2, "inner", false, false)],
+            &crate::display::DisplayWish::Auto,
+        );
+        let obj = tunnel.ax_element_at(60.0, 80.0, Duration::from_secs(1)).await.unwrap().unwrap();
+        assert_eq!(obj.pid, 101);
+
+        // 3. Explicit display override (DisplayWish::Id(2)) wins even when cover is active -> displayId=2.
+        tunnel.display_wish = crate::display::DisplayWish::Id(2);
+        tunnel.display.listed(
+            Instant::now(),
+            &[disp(1, "cover", true, true), disp(2, "inner", false, false)],
+            &tunnel.display_wish,
+        );
+        let obj = tunnel.ax_element_at(90.0, 90.0, Duration::from_secs(1)).await.unwrap().unwrap();
+        assert_eq!(obj.pid, 102);
+
+        // 4. Single-display phone -> displayId omitted (None).
+        tunnel.display = crate::display::DisplayState::default();
+        tunnel.display_wish = crate::display::DisplayWish::Auto;
+        tunnel.display.listed(Instant::now(), &[disp(1, "main", true, true)], &crate::display::DisplayWish::Auto);
+        let obj = tunnel.ax_element_at(10.0, 20.0, Duration::from_secs(1)).await.unwrap().unwrap();
+        assert_eq!(obj.pid, 100);
+
+        assert_eq!(*seen_displays.lock().unwrap(), [Some(2), Some(1), Some(2), None]);
+        server.abort();
     }
 }

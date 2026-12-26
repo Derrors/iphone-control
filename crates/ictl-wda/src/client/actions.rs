@@ -2,6 +2,32 @@
 
 use super::*;
 
+/// Upper bound for [`WdaClient::touch_and_hold`] duration (matches `ictl-device`'s `MAX_GESTURE`): rejects absurdly
+/// large finite values (e.g. `1e30`) that would overflow or saturate milliseconds conversion.
+const MAX_TOUCH_AND_HOLD_SECS: f64 = 60.0;
+
+fn touch_and_hold_ms(seconds: f64) -> Result<u64> {
+    if !seconds.is_finite() || seconds < 0.0 || seconds > MAX_TOUCH_AND_HOLD_SECS {
+        return Err(WdaError::InvalidInput(ictl_l10n::textf!(
+            "长按时长必须在 0 到 {MAX_TOUCH_AND_HOLD_SECS} 秒之间：{seconds}",
+            "Touch-and-hold duration must be between 0 and {MAX_TOUCH_AND_HOLD_SECS} s: {seconds}"
+        )));
+    }
+    let duration = Duration::try_from_secs_f64(seconds).map_err(|_| {
+        WdaError::InvalidInput(ictl_l10n::textf!(
+            "长按时长无效：{seconds}",
+            "Invalid touch-and-hold duration: {seconds}"
+        ))
+    })?;
+    let ms = (duration.as_nanos() + 500_000) / 1_000_000;
+    u64::try_from(ms).map_err(|_| {
+        WdaError::InvalidInput(ictl_l10n::textf!(
+            "长按时长超出范围：{seconds}",
+            "Touch-and-hold duration out of range: {seconds}"
+        ))
+    })
+}
+
 impl<T: Transport> WdaClient<T> {
     /// 点击：一个 W3C actions 单指手势（按下 50ms），期间把等待设置临时调小。真机计时（iOS 27）：
     /// - `/wda/tap` 先等界面空闲：主屏点图标约 1.7 秒（调小等待也没用），App 里约 0.6 秒，锁屏上约 2.9 秒
@@ -34,7 +60,8 @@ impl<T: Transport> WdaClient<T> {
     /// 长按：按下、停 `seconds` 秒、抬起，一个 actions 手势。`/wda/touchAndHold` 前后都等界面空闲，
     /// 真机上主屏长按图标 1.2 秒要约 12 秒才返回。等待设置同 [`Self::tap`]
     pub async fn touch_and_hold(&mut self, x: f64, y: f64, seconds: f64) -> Result<()> {
-        self.quick_gesture(&tap_steps(x, y, (seconds * 1000.0) as u64), IdleSettings::NO_COOL_OFF).await
+        let ms = touch_and_hold_ms(seconds)?;
+        self.quick_gesture(&tap_steps(x, y, ms), IdleSettings::NO_COOL_OFF).await
     }
 
     /// 滑动：一个 actions 手势，期间用 [`IdleSettings::NO_COOL_OFF`]。做完时列表可能还在惯性滚动，

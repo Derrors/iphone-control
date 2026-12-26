@@ -657,8 +657,175 @@ pub struct ObjectRef {
     pub is_app: bool,
 }
 
+/// Sentinel values chosen so `plist::BinaryWriter` emits dedicated fixed-width integer objects (`0x13` for 8-byte
+/// signed `i64`, `0x14` for 16-byte signed `i128` covering `u64 > i64::MAX`) without deduplicating against any other
+/// integer in an attribute request.
+const PID_SENTINEL: i64 = -0x517C_C1B7_2722_0A95;
+const ID64_SENTINEL: u64 = 0x5A3E_1C7B_9D2F_4E61;
+const ID128_SENTINEL: u64 = 0xA53E_1C7B_9D2F_4E61;
+const MAX_TEMPLATE_CACHE: usize = 16;
+
+fn collides_with_sentinel(v: i64) -> bool {
+    v == PID_SENTINEL || v == ID64_SENTINEL as i64
+}
+
+struct RequestTemplateBytes {
+    bytes: Vec<u8>,
+    pid_offset: usize,
+    id_offset: usize,
+    is_app_offset: usize,
+}
+
+impl RequestTemplateBytes {
+    fn build(
+        request_type: i64,
+        attribute: i64,
+        attrs: &[i64],
+        client_type: i64,
+        id_sentinel: u64,
+        wide_id: bool,
+    ) -> Option<Self> {
+        let sentinel = ObjectRef { pid: PID_SENTINEL, id: id_sentinel, is_app: true };
+        let params = [("attributes", Param::Ints(attrs.to_vec()))];
+        let bytes = encode_request_dynamic(request_type, attribute, Some(sentinel), &params, client_type);
+        let bp = Bplist::parse(&bytes)?;
+        let (objects_idx, root_idx) = bp.archive_root()?;
+        let trans_ref = bp.dict_lookup(root_idx, "translation")??;
+        let trans_idx = bp.resolve_uid(objects_idx, trans_ref)?;
+
+        let pid_idx = bp.dict_lookup(trans_idx, "pid")??;
+        let pid_pos = bp.object_offset(pid_idx)?;
+        if bytes.get(pid_pos) != Some(&0x13) || bytes.get(pid_pos + 1..pid_pos + 9) != Some(&PID_SENTINEL.to_be_bytes())
+        {
+            return None;
+        }
+        let pid_offset = pid_pos + 1;
+
+        let id_ref = bp.dict_lookup(trans_idx, "objectID")??;
+        let id_idx = bp.resolve_uid(objects_idx, id_ref)?;
+        let id_pos = bp.object_offset(id_idx)?;
+        let id_offset = if wide_id {
+            if bytes.get(id_pos) != Some(&0x14)
+                || bytes.get(id_pos + 1..id_pos + 9) != Some(&[0u8; 8])
+                || bytes.get(id_pos + 9..id_pos + 17) != Some(&id_sentinel.to_be_bytes())
+            {
+                return None;
+            }
+            id_pos + 9
+        } else {
+            if bytes.get(id_pos) != Some(&0x13) || bytes.get(id_pos + 1..id_pos + 9) != Some(&id_sentinel.to_be_bytes())
+            {
+                return None;
+            }
+            id_pos + 1
+        };
+
+        let is_app_idx = bp.dict_lookup(trans_idx, "isApplicationElement")??;
+        let did_pop_idx = bp.dict_lookup(trans_idx, "didPopuldateAppInfo")??;
+        if is_app_idx == did_pop_idx || pid_idx == id_idx || pid_idx == is_app_idx || id_idx == is_app_idx {
+            return None;
+        }
+        let is_app_offset = bp.object_offset(is_app_idx)?;
+        if bytes.get(is_app_offset) != Some(&0x09) {
+            return None;
+        }
+
+        Some(Self { bytes, pid_offset, id_offset, is_app_offset })
+    }
+
+    fn instantiate(&self, o: ObjectRef) -> Vec<u8> {
+        let mut out = self.bytes.clone();
+        out[self.pid_offset..self.pid_offset + 8].copy_from_slice(&o.pid.to_be_bytes());
+        out[self.id_offset..self.id_offset + 8].copy_from_slice(&o.id.to_be_bytes());
+        out[self.is_app_offset] = if o.is_app { 0x09 } else { 0x08 };
+        out
+    }
+}
+
+struct AttrRequestTemplate {
+    request_type: i64,
+    attribute: i64,
+    client_type: i64,
+    attrs: Vec<i64>,
+    /// Fixed-width `bplist00` template using an 8-byte `0x13` integer slot for `objectID <= i64::MAX as u64`.
+    i64_id: RequestTemplateBytes,
+    /// Fixed-width `bplist00` template using a 16-byte `0x14` integer slot for `objectID > i64::MAX as u64`.
+    u64_id: RequestTemplateBytes,
+}
+
+impl AttrRequestTemplate {
+    fn matches(&self, request_type: i64, attribute: i64, client_type: i64, attrs: &[i64]) -> bool {
+        self.request_type == request_type
+            && self.attribute == attribute
+            && self.client_type == client_type
+            && self.attrs.as_slice() == attrs
+    }
+
+    fn build(request_type: i64, attribute: i64, client_type: i64, attrs: &[i64]) -> Option<Self> {
+        if collides_with_sentinel(request_type)
+            || collides_with_sentinel(attribute)
+            || collides_with_sentinel(client_type)
+            || attrs.iter().copied().any(collides_with_sentinel)
+        {
+            return None;
+        }
+        let i64_id = RequestTemplateBytes::build(request_type, attribute, attrs, client_type, ID64_SENTINEL, false)?;
+        let u64_id = RequestTemplateBytes::build(request_type, attribute, attrs, client_type, ID128_SENTINEL, true)?;
+        Some(Self { request_type, attribute, client_type, attrs: attrs.to_vec(), i64_id, u64_id })
+    }
+
+    fn instantiate(&self, o: ObjectRef) -> Vec<u8> {
+        if o.id <= i64::MAX as u64 { self.i64_id.instantiate(o) } else { self.u64_id.instantiate(o) }
+    }
+}
+
+thread_local! {
+    static ATTR_TEMPLATES: std::cell::RefCell<Vec<AttrRequestTemplate>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn try_encode_attr_request_template(
+    request_type: i64,
+    attribute: i64,
+    o: ObjectRef,
+    attrs: &[i64],
+    client_type: i64,
+) -> Option<Vec<u8>> {
+    ATTR_TEMPLATES.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(pos) = cache.iter().position(|t| t.matches(request_type, attribute, client_type, attrs)) {
+            if pos > 0 {
+                let tmpl = cache.remove(pos);
+                cache.insert(0, tmpl);
+            }
+            return Some(cache[0].instantiate(o));
+        }
+        let tmpl = AttrRequestTemplate::build(request_type, attribute, client_type, attrs)?;
+        let out = tmpl.instantiate(o);
+        if cache.len() >= MAX_TEMPLATE_CACHE {
+            cache.pop();
+        }
+        cache.insert(0, tmpl);
+        Some(out)
+    })
+}
+
 /// An archived `AXPTranslatorRequest`, with the keys its `encodeWithCoder:` writes
 pub fn encode_request(
+    request_type: i64,
+    attribute: i64,
+    object: Option<ObjectRef>,
+    params: &[(&str, Param)],
+    client_type: i64,
+) -> Vec<u8> {
+    if let (Some(o), [("attributes", Param::Ints(attrs))]) = (object, params)
+        && let Some(bytes) = try_encode_attr_request_template(request_type, attribute, o, attrs, client_type)
+    {
+        return bytes;
+    }
+    encode_request_dynamic(request_type, attribute, object, params, client_type)
+}
+
+fn encode_request_dynamic(
     request_type: i64,
     attribute: i64,
     object: Option<ObjectRef>,
@@ -1044,5 +1211,84 @@ mod tests {
             assert_eq!(probe_root_data(bad), None);
             assert_eq!(probe_response_header(bad), None);
         }
+    }
+
+    /// P-4a: fixed-width pre-encoded `bplist00` attribute request templates match `encode_request_dynamic`
+    /// (both decoded `Obj` and raw `plist::Value`, plus byte-for-byte equality when `plist` does not compact/dedup)
+    /// across all signed/unsigned `pid`/`id` boundaries and `is_app = true/false`.
+    #[test]
+    fn encode_request_template_matches_dynamic_encoder_across_boundary_refs() {
+        let pids: &[i64] = &[0, 1, -1, 39, i32::MAX as i64, i32::MIN as i64, i64::MAX, i64::MIN, PID_SENTINEL];
+        let ids: &[u64] = &[
+            0,
+            1,
+            2,
+            5,
+            u32::MAX as u64,
+            (i64::MAX as u64) - 1,
+            i64::MAX as u64,
+            (i64::MAX as u64) + 1,
+            u64::MAX - 5,
+            u64::MAX,
+            ID64_SENTINEL,
+            ID128_SENTINEL,
+        ];
+        let walk_attrs: &[i64] = &[1, 8, 21, 25, 26, 27, 28, 30, 32, 33, 42, 47, 53, 55];
+
+        for attrs in [&[][..], &[8, 21][..], walk_attrs] {
+            let params = [("attributes", Param::Ints(attrs.to_vec()))];
+            for &pid in pids {
+                for &id in ids {
+                    for is_app in [false, true] {
+                        let o = ObjectRef { pid, id, is_app };
+                        let templated = try_encode_attr_request_template(5, 0, o, attrs, 2)
+                            .expect("non-sentinel attrs must use template fast path");
+                        let via_pub = encode_request(5, 0, Some(o), &params, 2);
+                        assert_eq!(via_pub, templated);
+
+                        let dynamic = encode_request_dynamic(5, 0, Some(o), &params, 2);
+                        let got_obj = decode(&templated).expect("templated bplist must decode");
+                        let want_obj = decode(&dynamic).expect("dynamic bplist must decode");
+                        assert_eq!(got_obj, want_obj, "Obj mismatch for {o:?} attrs={attrs:?}");
+
+                        // Verify exact decoded `plist::Value` tree too (including `didPopuldateAppInfo = false`).
+                        let got_plist: Value = plist::from_bytes(&templated).expect("valid bplist00");
+                        let want_plist: Value = plist::from_bytes(&dynamic).expect("valid bplist00");
+                        assert_eq!(got_plist, want_plist, "plist mismatch for {o:?} attrs={attrs:?}");
+
+                        let t = got_obj.field("translation").unwrap();
+                        assert_eq!(t.field("pid"), Some(&Obj::Int(i128::from(pid))));
+                        assert_eq!(t.field("objectID"), Some(&Obj::Int(i128::from(id))));
+                        assert_eq!(t.field("isApplicationElement"), Some(&Obj::Bool(is_app)));
+                        assert_eq!(t.field("didPopuldateAppInfo"), Some(&Obj::Bool(false)));
+
+                        // When both integers serialize at full 64/128-bit width without deduplication and `is_app`
+                        // is `true`, the template bytes must be 100% byte-for-byte identical to `encode_request_dynamic`.
+                        let full_width_pid = pid < 0 || pid > i64::from(u32::MAX);
+                        let full_width_id = id > u64::from(u32::MAX);
+                        let distinct = i128::from(pid) != i128::from(id);
+                        if full_width_pid && full_width_id && distinct && is_app {
+                            assert_eq!(templated, dynamic, "byte-for-byte mismatch for {o:?} attrs={attrs:?}");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sentinel collision in `attrs` must gracefully decline template caching and fall back to dynamic encoder.
+        let colliding = [PID_SENTINEL, ID64_SENTINEL as i64];
+        let o = ObjectRef { pid: 42, id: 99, is_app: false };
+        assert!(try_encode_attr_request_template(5, 0, o, &colliding, 2).is_none());
+        let params = [("attributes", Param::Ints(colliding.to_vec()))];
+        assert_eq!(encode_request(5, 0, Some(o), &params, 2), encode_request_dynamic(5, 0, Some(o), &params, 2));
+
+        // Exceeding `MAX_TEMPLATE_CACHE` distinct attr lists evicts cleanly without growing unboundedly.
+        for extra in 0..(MAX_TEMPLATE_CACHE + 6) {
+            let list = [extra as i64 + 100];
+            let got = encode_request(5, 0, Some(o), &[("attributes", Param::Ints(list.to_vec()))], 2);
+            let want = encode_request_dynamic(5, 0, Some(o), &[("attributes", Param::Ints(list.to_vec()))], 2);
+            assert_eq!(decode(&got).unwrap(), decode(&want).unwrap());
+        }
+        ATTR_TEMPLATES.with(|c| assert!(c.borrow().len() <= MAX_TEMPLATE_CACHE));
     }
 }

@@ -649,7 +649,8 @@ impl Daemon {
                     )
                     .await;
             }
-            // the checks of this machine first, without the device lock; then the phone's, with it
+            // the checks of this machine first, without the device lock; then any off-lock Wi-Fi probes for
+            // non-controlled devices; finally the phone's own state and report assembly with the lock
             Lane::Doctor => {
                 let host = self.doctor_host().await;
                 let mut g =
@@ -657,9 +658,8 @@ impl Daemon {
                         Ok(g) => g,
                         Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
                     };
-                let g = &mut *g;
-                self.maybe_block_identity(g).await;
-                if let Err(r) = self.check_attachment(&req, g, received_gen, ctx.expect_endpoint.as_deref()) {
+                self.maybe_block_identity(&mut g).await;
+                if let Err(r) = self.check_attachment(&req, &g, received_gen, ctx.expect_endpoint.as_deref()) {
                     return r;
                 }
                 if let Err(r) = admit(&req, queued_at, &ctx, g.conn.device().map(|d| d.udid.as_str())) {
@@ -668,7 +668,38 @@ impl Daemon {
                 if let Err(e) = self.gate.check_open() {
                     return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
                 }
-                return Response::text(self.doctor(g, host).await);
+                let off_lock_targets = self.doctor_off_lock_wifi_targets(&g, &host);
+                let off_lock_probes = if off_lock_targets.is_empty() {
+                    None
+                } else {
+                    let probe_gen = host.listed_gen;
+                    drop(g);
+                    let Some(probes) =
+                        self.doctor_probe_off_lock_wifi(probe_gen, off_lock_targets, &mut ctx.gone).await
+                    else {
+                        return cancelled().with_failure(Delivery::NotSent, FailureStage::Preflight);
+                    };
+                    queued_at = Instant::now();
+                    g = match self
+                        .lock_admitted(&self.inner, &req, admission, &mut queued_at, &mut ctx.gone, true)
+                        .await
+                    {
+                        Ok(g) => g,
+                        Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+                    };
+                    self.maybe_block_identity(&mut g).await;
+                    if let Err(r) = self.check_attachment(&req, &g, received_gen, ctx.expect_endpoint.as_deref()) {
+                        return r;
+                    }
+                    if let Err(r) = admit(&req, queued_at, &ctx, g.conn.device().map(|d| d.udid.as_str())) {
+                        return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
+                    }
+                    if let Err(e) = self.gate.check_open() {
+                        return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
+                    }
+                    Some(probes)
+                };
+                return Response::text(self.doctor(&mut g, host, off_lock_probes.as_ref()).await);
             }
             // lockdown services of their own (crash reports, uninstalling): taking seconds, they don't hold the
             // device lock, which taps and reads wait for; like installs

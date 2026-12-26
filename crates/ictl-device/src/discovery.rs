@@ -129,7 +129,7 @@ pub struct Discovery(Arc<DiscoveryInner>);
 struct DiscoveryInner {
     shared: Arc<Shared>,
     manager: tokio::task::AbortHandle,
-    mdns: mdns_sd::ServiceDaemon,
+    mdns: Option<mdns_sd::ServiceDaemon>,
 }
 
 impl Drop for DiscoveryInner {
@@ -138,15 +138,15 @@ impl Drop for DiscoveryInner {
         {
             let mut targets = self.shared.lock_targets();
             for t in targets.values_mut() {
-                if let Some(task) = t.task.take() {
-                    task.abort();
-                }
+                t.abort_all();
             }
-            // Clear targets so an in-flight probe/heartbeat that was waiting for the lock cannot write back
-            // `t.attached` or invoke `on_change` after shutdown.
+            // Clear targets so an in-flight probe/heartbeat or pairing read that was waiting for the lock cannot
+            // write back `t.attached` or invoke `on_change` after shutdown.
             targets.clear();
         }
-        let _ = self.mdns.shutdown();
+        if let Some(mdns) = self.mdns.take() {
+            let _ = mdns.shutdown();
+        }
     }
 }
 
@@ -183,7 +183,7 @@ impl Discovery {
                 "Browsing the network for Wi-Fi-enabled phones"
             )
         );
-        Ok(Self(Arc::new(DiscoveryInner { shared, manager, mdns })))
+        Ok(Self(Arc::new(DiscoveryInner { shared, manager, mdns: Some(mdns) })))
     }
 
     /// The phones to look for and keep alive (the ones Wi-Fi control is on for). The others are let go of at once
@@ -263,9 +263,7 @@ impl Shared {
             targets.retain(|k, t| {
                 let keep = wanted.iter().any(|(w, _)| w == k);
                 if !keep {
-                    if let Some(task) = t.task.take() {
-                        task.abort();
-                    }
+                    t.abort_all();
                     changed |= t.attached.is_some();
                 }
                 keep
@@ -286,10 +284,18 @@ impl Shared {
             t.retry_at = None;
             t.failures = 0;
             t.fresh_advert_pending = false;
+            // Cancel any in-flight pairing read and advance `pairing_read` so a stale read racing for the lock
+            // cannot clobber a newer back-to-back refresh (e.g. a pairing file finishing its write).
+            if let Some(task) = t.pairing_task.take() {
+                task.abort();
+                t.pairing_read = self.next_read.fetch_add(1, Ordering::Relaxed);
+            }
             // If a probe round is currently in flight (not yet attached), abort it AND clear `last_id` so the
             // cancelled probe cannot race into `attached()` with its stale `round_id` and leave a permanent ghost.
+            // When a healthy heartbeat is already attached, keep it alive until the fresh pairing read finishes and
+            // proves whether the cryptographic identity actually changed.
             if t.attached.is_none()
-                && let Some(task) = t.task.take()
+                && let Some(task) = t.attach_task.take()
             {
                 task.abort();
                 t.last_id = None;
@@ -340,8 +346,10 @@ struct Target {
     attached: Option<Endpoint>,
     /// The id of the last attachment round tried (whose probe race or heartbeat may be running)
     last_id: Option<u32>,
-    /// Reading the pairing record, a Happy Eyeballs probe race, or a held heartbeat
-    task: Option<tokio::task::AbortHandle>,
+    /// Background pairing record read (separate from `attach_task` so `refresh` can re-read while a heartbeat lives)
+    pairing_task: Option<tokio::task::AbortHandle>,
+    /// Happy Eyeballs probe race or held heartbeat
+    attach_task: Option<tokio::task::AbortHandle>,
     /// Primary candidate address currently being probed
     trying: Option<SocketAddr>,
     /// Where it was last held: tried after the advertised addresses
@@ -366,7 +374,8 @@ impl Target {
             pairing_read: 0,
             attached: None,
             last_id: None,
-            task: None,
+            pairing_task: None,
+            attach_task: None,
             trying: None,
             reached: None,
             last_round_start: None,
@@ -377,10 +386,33 @@ impl Target {
         }
     }
 
+    fn abort_all(&mut self) {
+        if let Some(task) = self.pairing_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.attach_task.take() {
+            task.abort();
+        }
+    }
+
     fn back_off(&mut self) {
         self.failures = self.failures.saturating_add(1);
         self.retry_at = Some(Instant::now() + backoff(self.failures));
     }
+}
+
+/// Whether two pairing records carry the same host/device cryptographic identity and discovery identifiers
+/// (everything that affects `authTag`/MAC matching, lockdown `StartSession`, escrow, and paired TLS).
+fn pairing_identity_matches(a: &PairingFile, b: &PairingFile) -> bool {
+    a.host_id == b.host_id
+        && a.system_buid == b.system_buid
+        && a.device_certificate.as_ref() == b.device_certificate.as_ref()
+        && a.host_certificate.as_ref() == b.host_certificate.as_ref()
+        && a.host_private_key == b.host_private_key
+        && a.root_certificate.as_ref() == b.root_certificate.as_ref()
+        && a.root_private_key == b.root_private_key
+        && a.escrow_bag == b.escrow_bag
+        && a.wifi_mac_address.eq_ignore_ascii_case(&b.wifi_mac_address)
 }
 
 /// One phone's advertisement
@@ -585,33 +617,62 @@ fn browse(weak: Weak<Shared>, events: &mdns_sd::Receiver<mdns_sd::ServiceEvent>)
     }
 }
 
-/// Starts what is due for every phone wanted that has nothing running: reading its pairing record (each on its own,
-/// so a stuck usbmuxd holds up no other phone), or a Happy Eyeballs attach round across its candidate addresses.
-/// Then waits for the next one due or a kick (a target or an advertisement changed, something ended).
+type PairingReader =
+    Arc<dyn Fn(String) -> std::pin::Pin<Box<dyn Future<Output = Result<PairingFile>> + Send>> + Send + Sync>;
+type AttachStarter = Arc<dyn Fn(&Arc<Shared>, &str) + Send + Sync>;
+
+/// Starts what is due for every phone wanted: reading its pairing record (in its own `pairing_task` slot, so a stuck
+/// usbmuxd holds up no other phone and `refresh` can re-read while a healthy heartbeat lives), or a Happy Eyeballs
+/// attach round across its candidate addresses (`attach_task`). Then waits for the next one due or a kick (a target
+/// or an advertisement changed, something ended).
 async fn manage(shared: Arc<Shared>) {
+    let reader: PairingReader = Arc::new(|udid| Box::pin(async move { read_pairing(&udid).await }));
+    let attacher: AttachStarter = Arc::new(try_attach);
+    manage_with(shared, reader, attacher).await;
+}
+
+async fn manage_with(shared: Arc<Shared>, read_fn: PairingReader, attach_fn: AttachStarter) {
     loop {
         let now = Instant::now();
         let mut attach = Vec::new();
         {
             let mut targets = shared.lock_targets();
             for (k, t) in targets.iter_mut() {
-                if t.task.is_some() || t.retry_at.is_some_and(|at| at > now) {
-                    continue;
-                }
-                if t.pairing.is_none() || t.reread_pairing {
+                let due = !t.retry_at.is_some_and(|at| at > now);
+                if t.pairing_task.is_none()
+                    && (t.pairing.is_none() || t.reread_pairing)
+                    && (due || t.attached.is_some())
+                {
                     t.reread_pairing = false;
                     t.pairing_read = shared.next_read.fetch_add(1, Ordering::Relaxed);
-                    let task = tokio::spawn(load_pairing(shared.clone(), k.clone(), t.udid.clone(), t.pairing_read));
-                    t.task = Some(task.abort_handle());
-                } else {
+                    let task = tokio::spawn(load_pairing_with(
+                        shared.clone(),
+                        k.clone(),
+                        t.udid.clone(),
+                        t.pairing_read,
+                        read_fn.clone(),
+                    ));
+                    t.pairing_task = Some(task.abort_handle());
+                }
+                if t.attach_task.is_none()
+                    && t.pairing_task.is_none()
+                    && t.pairing.is_some()
+                    && !t.reread_pairing
+                    && due
+                {
                     attach.push(k.clone());
                 }
             }
         }
         for k in attach {
-            try_attach(&shared, &k);
+            attach_fn(&shared, &k);
         }
-        let next = shared.lock_targets().values().filter(|t| t.task.is_none()).filter_map(|t| t.retry_at).min();
+        let next = shared
+            .lock_targets()
+            .values()
+            .filter(|t| t.attach_task.is_none() && t.pairing_task.is_none())
+            .filter_map(|t| t.retry_at)
+            .min();
         let wait = next.map_or(RETRY_MAX, |at| at.saturating_duration_since(Instant::now()));
         tokio::select! {
             () = shared.kick.notified() => {}
@@ -622,31 +683,9 @@ async fn manage(shared: Arc<Shared>) {
 
 /// Reads the pairing record for the target `k`. A failure keeps the record it had: losing it, with usbmuxd gone and
 /// its directory unreadable, would lose the phone until it is plugged in again
-async fn load_pairing(shared: Arc<Shared>, k: String, udid: String, read_id: u64) {
-    let read = read_pairing(&udid).await;
-    {
-        let mut targets = shared.lock_targets();
-        // a read for a phone let go of (and wanted again) meanwhile is not this one's
-        let Some(t) = targets.get_mut(&k).filter(|t| t.pairing_read == read_id) else { return };
-        t.task = None;
-        match read {
-            Ok(p) => t.pairing = Some(p),
-            Err(e) => {
-                tracing::debug!(
-                    "{}",
-                    ictl_l10n::log_trf!(
-                        "读 {udid} 的配对记录失败：{e}",
-                        "Reading the pairing record of {udid} failed: {e}"
-                    )
-                );
-                if t.pairing.is_none() {
-                    t.back_off();
-                }
-                t.last_reason = Some(LostReason::PairingUnavailable(e.to_string()));
-            }
-        }
-    }
-    shared.kick.notify_one();
+async fn load_pairing_with(shared: Arc<Shared>, k: String, udid: String, read_id: u64, read_fn: PairingReader) {
+    let read = read_fn(udid.clone()).await;
+    shared.apply_pairing_read(&k, &udid, read_id, read);
 }
 
 /// From usbmuxd; from its directory only when it is the system's usbmuxd and it isn't running
@@ -700,6 +739,9 @@ fn read_lockdown_file(dir: &Path, udid: &str) -> std::result::Result<PairingFile
 fn try_attach(shared: &Arc<Shared>, k: &str) {
     let mut targets = shared.lock_targets();
     let Some(t) = targets.get_mut(k) else { return };
+    if t.attach_task.is_some() || t.pairing_task.is_some() || t.reread_pairing {
+        return;
+    }
     let Some(pairing) = t.pairing.clone() else { return };
     let raw_cands =
         candidates(shared.lock_adverts().values(), (&pairing.host_id, &pairing.wifi_mac_address), t.reached);
@@ -715,7 +757,7 @@ fn try_attach(shared: &Arc<Shared>, k: &str) {
     t.last_round_start = Some(Instant::now());
     t.fresh_advert_pending = false;
     let task = tokio::spawn(keep_alive_race(shared.clone(), udid, round_id, cands, pairing));
-    t.task = Some(task.abort_handle());
+    t.attach_task = Some(task.abort_handle());
 }
 
 /// Races `cands` with Happy Eyeballs staggering: launches the next candidate after `delay` OR immediately when an
@@ -885,6 +927,69 @@ async fn keep_alive_race(
 }
 
 impl Shared {
+    /// Applies the result of a background pairing read (`read_id`) for target `k`.
+    ///
+    /// - Stale reads whose `read_id` no longer matches `t.pairing_read` (e.g., superseded by a newer `refresh`) are
+    ///   ignored.
+    /// - When a pairing is already held and the new record keeps the same cryptographic/discovery identity, `t.pairing`
+    ///   updates seamlessly without interrupting a live heartbeat.
+    /// - When the pairing identity changed, any live `attach_task` is aborted, `attached`/`last_id`/`trying`/backoff
+    ///   are cleared, `on_change` fires if an endpoint was listed, and `kick` triggers an immediate reconnect.
+    /// - On read failure, the existing pairing record and any live heartbeat stay intact.
+    fn apply_pairing_read(&self, k: &str, udid: &str, read_id: u64, read: Result<PairingFile>) {
+        let mut notify_lost = false;
+        {
+            let mut targets = self.lock_targets();
+            // a read for a phone let go of (and wanted again) or superseded by a newer refresh is not this one's
+            let Some(t) = targets.get_mut(k).filter(|t| t.pairing_read == read_id) else { return };
+            t.pairing_task = None;
+            match read {
+                Ok(p) => {
+                    let identity_changed = t.pairing.as_ref().is_some_and(|old| !pairing_identity_matches(old, &p));
+                    t.pairing = Some(p);
+                    if matches!(t.last_reason, Some(LostReason::PairingUnavailable(_))) {
+                        t.last_reason = None;
+                    }
+                    if identity_changed {
+                        if let Some(task) = t.attach_task.take() {
+                            task.abort();
+                        }
+                        notify_lost = t.attached.take().is_some();
+                        t.last_id = None;
+                        t.trying = None;
+                        t.retry_at = None;
+                        t.failures = 0;
+                        t.fresh_advert_pending = false;
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        "{}",
+                        ictl_l10n::log_trf!(
+                            "读 {udid} 的配对记录失败：{e}",
+                            "Reading the pairing record of {udid} failed: {e}"
+                        )
+                    );
+                    if t.pairing.is_none() {
+                        t.back_off();
+                    }
+                    t.last_reason = Some(LostReason::PairingUnavailable(e.to_string()));
+                }
+            }
+        }
+        if notify_lost {
+            tracing::info!(
+                "{}",
+                ictl_l10n::log_trf!(
+                    "{udid} 的配对记录已变更，重新建立 Wi-Fi 保活",
+                    "Pairing record for {udid} changed; reconnecting Wi-Fi heartbeat"
+                )
+            );
+            (self.on_change)();
+        }
+        self.kick.notify_one();
+    }
+
     /// Reacts to a new or changed mDNS advertisement: idle matching targets wake immediately without waiting out
     /// backoff; targets currently running a probe round are NOT aborted, but record `fresh_advert_pending` so
     /// [`Self::failed_round`] retries without adding a backoff step (keeping `failures` unchanged until a real
@@ -893,10 +998,12 @@ impl Shared {
         let mut woken = false;
         for t in self.lock_targets().values_mut() {
             if t.pairing.as_ref().is_some_and(|p| advert.matches(p)) {
-                if t.task.is_none() {
+                if t.attach_task.is_none() {
                     t.retry_at = None;
                     t.fresh_advert_pending = false;
-                    woken = true;
+                    if t.pairing_task.is_none() {
+                        woken = true;
+                    }
                 } else if t.attached.is_none() {
                     t.fresh_advert_pending = true;
                 }
@@ -940,7 +1047,7 @@ impl Shared {
         {
             let mut targets = self.lock_targets();
             let Some(t) = targets.get_mut(&key(udid)).filter(|t| t.last_id == Some(round_id)) else { return };
-            t.task = None;
+            t.attach_task = None;
             t.trying = None;
             for (addr, reason) in &failures {
                 if reason.is_identity_failure() {
@@ -977,7 +1084,7 @@ impl Shared {
         {
             let mut targets = self.lock_targets();
             let Some(t) = targets.get_mut(&key(&ep.udid)).filter(|t| t.last_id == Some(ep.device_id)) else { return };
-            t.task = None;
+            t.attach_task = None;
             t.attached = None;
             if reason.is_identity_failure() {
                 t.reread_pairing = true;
@@ -1324,7 +1431,7 @@ mod tests {
             let mut targets = shared.lock_targets();
             let t = targets.get_mut("00008130-AAAA").unwrap();
             t.last_id = Some(FIRST_ID);
-            t.task = Some(tokio::spawn(std::future::pending::<()>()).abort_handle());
+            t.attach_task = Some(tokio::spawn(std::future::pending::<()>()).abort_handle());
         }
         shared.refresh("00008130-AAAA");
         // Stale cancelled probe racing into attached() must be ignored
@@ -1365,7 +1472,7 @@ mod tests {
             t.last_id = Some(FIRST_ID);
             t.last_round_start = Instant::now().checked_sub(RETRY_MIN + Duration::from_millis(100));
             t.failures = 3;
-            t.task = Some(probe_handle);
+            t.attach_task = Some(probe_handle);
         }
 
         // Fresh matching broadcast arrives while the probe is still running.
@@ -1374,7 +1481,7 @@ mod tests {
         {
             let targets = shared.lock_targets();
             let t = targets.get(UDID).unwrap();
-            assert!(t.task.is_some(), "in-flight probe must NOT be aborted");
+            assert!(t.attach_task.is_some(), "in-flight probe must NOT be aborted");
             assert!(t.fresh_advert_pending, "fresh_advert_pending must be recorded");
         }
         assert!(!probe.is_finished(), "running probe task stays alive until it completes");
@@ -1402,7 +1509,7 @@ mod tests {
             let t = targets.get_mut(UDID).unwrap();
             t.last_id = Some(FIRST_ID + 1);
             t.last_round_start = Some(fast_start);
-            t.task = Some(probe_fast.abort_handle());
+            t.attach_task = Some(probe_fast.abort_handle());
         }
         shared.note_new_advert(&matching);
         shared.failed_round(
@@ -1428,7 +1535,7 @@ mod tests {
             let mut targets = shared.lock_targets();
             let t = targets.get_mut(UDID).unwrap();
             t.last_id = Some(FIRST_ID + 2);
-            t.task = Some(probe2.abort_handle());
+            t.attach_task = Some(probe2.abort_handle());
         }
         shared.failed_round(
             UDID,
@@ -1444,5 +1551,470 @@ mod tests {
         probe.abort();
         probe_fast.abort();
         probe2.abort();
+    }
+
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    async fn spawn_flagged() -> (tokio::task::JoinHandle<()>, Arc<std::sync::atomic::AtomicBool>) {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = dropped.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let _guard = DropFlag(flag);
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        let _ = started_rx.await;
+        (handle, dropped)
+    }
+
+    async fn wait_until(mut cond: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !cond() {
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for condition");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// B2: `pairing_identity_matches` compares every cryptographic and discovery field affecting `authTag`/MAC
+    /// matching, lockdown `StartSession`, escrow, and TLS, while ignoring MAC letter case and metadata `udid`.
+    #[test]
+    fn pairing_identity_matches_detects_every_cryptographic_and_discovery_field_change() {
+        let mut base = test_pairing("HOST-A", "aa:bb:cc:dd:ee:ff");
+        base.device_certificate = rustls::pki_types::CertificateDer::from(vec![1, 2, 3]);
+        base.host_certificate = rustls::pki_types::CertificateDer::from(vec![4, 5, 6]);
+        base.host_private_key = vec![7, 8, 9];
+        base.root_certificate = rustls::pki_types::CertificateDer::from(vec![10, 11]);
+        base.root_private_key = vec![12, 13];
+        base.escrow_bag = Some(vec![14, 15]);
+        base.udid = Some("00008130-AAAA".into());
+
+        assert!(pairing_identity_matches(&base, &base));
+
+        // MAC case-only and metadata `udid` differences keep the same identity.
+        let mut same = base.clone();
+        same.wifi_mac_address = "AA:BB:CC:DD:EE:FF".into();
+        same.udid = None;
+        assert!(pairing_identity_matches(&base, &same));
+
+        // Every security/discovery field change must report mismatch.
+        let mut diff_host = base.clone();
+        diff_host.host_id = "HOST-B".into();
+        assert!(!pairing_identity_matches(&base, &diff_host));
+
+        let mut diff_buid = base.clone();
+        diff_buid.system_buid = "BUID-2".into();
+        assert!(!pairing_identity_matches(&base, &diff_buid));
+
+        let mut diff_dev_cert = base.clone();
+        diff_dev_cert.device_certificate = rustls::pki_types::CertificateDer::from(vec![9, 9, 9]);
+        assert!(!pairing_identity_matches(&base, &diff_dev_cert));
+
+        let mut diff_host_cert = base.clone();
+        diff_host_cert.host_certificate = rustls::pki_types::CertificateDer::from(vec![9, 9, 9]);
+        assert!(!pairing_identity_matches(&base, &diff_host_cert));
+
+        let mut diff_host_key = base.clone();
+        diff_host_key.host_private_key = vec![9, 9, 9];
+        assert!(!pairing_identity_matches(&base, &diff_host_key));
+
+        let mut diff_root_cert = base.clone();
+        diff_root_cert.root_certificate = rustls::pki_types::CertificateDer::from(vec![9, 9]);
+        assert!(!pairing_identity_matches(&base, &diff_root_cert));
+
+        let mut diff_root_key = base.clone();
+        diff_root_key.root_private_key = vec![9, 9];
+        assert!(!pairing_identity_matches(&base, &diff_root_key));
+
+        let mut diff_escrow = base.clone();
+        diff_escrow.escrow_bag = Some(vec![99]);
+        assert!(!pairing_identity_matches(&base, &diff_escrow));
+
+        let mut diff_mac = base.clone();
+        diff_mac.wifi_mac_address = "11:22:33:44:55:66".into();
+        assert!(!pairing_identity_matches(&base, &diff_mac));
+    }
+
+    /// B2: while a healthy heartbeat is attached, `refresh(udid)` re-reads the pairing record immediately in the
+    /// dedicated `pairing_task` slot; if the pairing identity is unchanged, the live heartbeat is NOT interrupted and
+    /// `on_change` is NOT fired.
+    #[tokio::test]
+    async fn refresh_while_attached_rereads_pairing_without_interrupting_unchanged_heartbeat() {
+        const UDID: &str = "00008130-CCCC";
+        let changes = Arc::new(AtomicU32::new(0));
+        let counter = changes.clone();
+        let shared = Arc::new(Shared::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        shared.set_targets([UDID]);
+
+        let (hb_task, hb_dropped) = spawn_flagged().await;
+        let ep = Endpoint {
+            udid: UDID.into(),
+            device_id: FIRST_ID,
+            link: Link::Wifi,
+            network_address: Some("192.168.10.31:0".parse().unwrap()),
+        };
+        {
+            let mut targets = shared.lock_targets();
+            let t = targets.get_mut(UDID).unwrap();
+            t.pairing = Some(test_pairing("HOST-A", "aa:bb:cc:dd:ee:ff"));
+            t.last_id = Some(FIRST_ID);
+            t.attached = Some(ep.clone());
+            t.attach_task = Some(hb_task.abort_handle());
+        }
+
+        let reads = Arc::new(AtomicU32::new(0));
+        let reads_c = reads.clone();
+        let attaches = Arc::new(AtomicU32::new(0));
+        let attaches_c = attaches.clone();
+        let reader: PairingReader = Arc::new(move |_| {
+            reads_c.fetch_add(1, Ordering::SeqCst);
+            let mut fresh = test_pairing("HOST-A", "AA:BB:CC:DD:EE:FF");
+            fresh.udid = Some(UDID.into());
+            Box::pin(async move { Ok(fresh) })
+        });
+        let attacher: AttachStarter = Arc::new(move |_, _| {
+            attaches_c.fetch_add(1, Ordering::SeqCst);
+        });
+        let mgr = tokio::spawn(manage_with(shared.clone(), reader, attacher));
+
+        shared.refresh(UDID);
+        wait_until(|| {
+            reads.load(Ordering::SeqCst) == 1 && shared.lock_targets().get(UDID).unwrap().pairing_task.is_none()
+        })
+        .await;
+        tokio::task::yield_now().await;
+
+        assert!(!hb_dropped.load(Ordering::SeqCst), "healthy heartbeat must NOT be aborted when pairing is unchanged");
+        assert_eq!(attaches.load(Ordering::SeqCst), 0, "must not start a duplicate attach round");
+        assert_eq!(changes.load(Ordering::SeqCst), 0, "unchanged pairing must not flap on_change");
+        assert_eq!(shared.endpoints(), vec![ep.clone()]);
+        assert_eq!(shared.pairing_for(&ep).unwrap().udid.as_deref(), Some(UDID));
+
+        mgr.abort();
+        hb_task.abort();
+    }
+
+    /// B2: while a healthy heartbeat is attached, if `refresh(udid)` reads a pairing record with a changed identity,
+    /// the old `attach_task` is aborted, `attached`/`last_id`/`trying` are cleared, `on_change` fires, and the manager
+    /// immediately reconnects using the new pairing record.
+    #[tokio::test]
+    async fn refresh_while_attached_rotates_heartbeat_and_reconnects_when_pairing_identity_changes() {
+        const UDID: &str = "00008130-DDDD";
+        let changes = Arc::new(AtomicU32::new(0));
+        let counter = changes.clone();
+        let shared = Arc::new(Shared::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        shared.set_targets([UDID]);
+
+        let (hb1, hb1_dropped) = spawn_flagged().await;
+        let id1 = shared.next_id.fetch_add(1, Ordering::Relaxed);
+        let ep1 = Endpoint {
+            udid: UDID.into(),
+            device_id: id1,
+            link: Link::Wifi,
+            network_address: Some("192.168.10.31:0".parse().unwrap()),
+        };
+        {
+            let mut targets = shared.lock_targets();
+            let t = targets.get_mut(UDID).unwrap();
+            t.pairing = Some(test_pairing("HOST-OLD", "aa:bb:cc:dd:ee:ff"));
+            t.last_id = Some(id1);
+            t.attached = Some(ep1.clone());
+            t.trying = Some("192.168.10.31:0".parse().unwrap());
+            t.attach_task = Some(hb1.abort_handle());
+        }
+
+        let reader: PairingReader = Arc::new(move |_| {
+            let mut rotated = test_pairing("HOST-NEW", "aa:bb:cc:dd:ee:ff");
+            rotated.device_certificate = rustls::pki_types::CertificateDer::from(vec![42]);
+            Box::pin(async move { Ok(rotated) })
+        });
+        let seen_hosts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_hosts_c = seen_hosts.clone();
+        let hb2_holder: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+        let hb2_holder_c = hb2_holder.clone();
+        let attacher: AttachStarter = Arc::new(move |shared, k| {
+            let mut targets = shared.lock_targets();
+            let t = targets.get_mut(k).unwrap();
+            assert_eq!(t.last_id, None, "pairing rotation must clear last_id before reconnect");
+            assert_eq!(t.trying, None, "pairing rotation must clear trying before reconnect");
+            assert!(t.attached.is_none(), "pairing rotation must clear attached before reconnect");
+            let host = t.pairing.as_ref().unwrap().host_id.clone();
+            seen_hosts_c.lock().unwrap().push(host);
+            let new_id = shared.next_id.fetch_add(1, Ordering::Relaxed);
+            let hb2 = tokio::spawn(std::future::pending::<()>());
+            t.last_id = Some(new_id);
+            t.attach_task = Some(hb2.abort_handle());
+            *hb2_holder_c.lock().unwrap() = Some(hb2);
+            let ep2 = Endpoint {
+                udid: t.udid.clone(),
+                device_id: new_id,
+                link: Link::Wifi,
+                network_address: Some("192.168.10.31:0".parse().unwrap()),
+            };
+            drop(targets);
+            shared.attached(&ep2);
+        });
+        let mgr = tokio::spawn(manage_with(shared.clone(), reader, attacher));
+
+        shared.refresh(UDID);
+        wait_until(|| !seen_hosts.lock().unwrap().is_empty()).await;
+        tokio::task::yield_now().await;
+
+        assert!(hb1_dropped.load(Ordering::SeqCst), "old heartbeat must be aborted when pairing identity changes");
+        assert_eq!(*seen_hosts.lock().unwrap(), ["HOST-NEW"]);
+        // Once when the old attached endpoint was cleared on rotation, once when the replacement heartbeat attached.
+        assert_eq!(changes.load(Ordering::SeqCst), 2);
+        let eps = shared.endpoints();
+        assert_eq!(eps.len(), 1);
+        assert_ne!(eps[0].device_id, ep1.device_id);
+        assert_eq!(shared.pairing_for(&eps[0]).unwrap().host_id, "HOST-NEW");
+        assert!(!shared.owns(&ep1), "old endpoint id must no longer be owned");
+
+        // A racing lost() callback from the aborted old heartbeat must be ignored.
+        shared.lost(&ep1, LostReason::Disconnected("stale".into()));
+        assert_eq!(shared.endpoints(), eps);
+
+        mgr.abort();
+        hb1.abort();
+        if let Some(h) = hb2_holder.lock().unwrap().take() {
+            h.abort();
+        }
+    }
+
+    /// B2: back-to-back `refresh(udid)` while the first `load_pairing` is still in flight aborts the stale read (and
+    /// invalidates its `read_id`), then runs a fresh read so the newly persisted pairing file is never swallowed.
+    #[tokio::test]
+    async fn back_to_back_refresh_aborts_stale_pairing_read_and_applies_second_refresh() {
+        const UDID: &str = "00008130-EEEE";
+        let shared = Arc::new(Shared::new(|| {}));
+        shared.set_targets([UDID]);
+
+        let (hb, hb_dropped) = spawn_flagged().await;
+        let ep = Endpoint {
+            udid: UDID.into(),
+            device_id: FIRST_ID,
+            link: Link::Wifi,
+            network_address: Some("192.168.10.31:0".parse().unwrap()),
+        };
+        {
+            let mut targets = shared.lock_targets();
+            let t = targets.get_mut(UDID).unwrap();
+            t.pairing = Some(test_pairing("HOST-0", "aa:bb:cc:dd:ee:ff"));
+            t.last_id = Some(FIRST_ID);
+            t.attached = Some(ep.clone());
+            t.attach_task = Some(hb.abort_handle());
+        }
+
+        let call_num = Arc::new(AtomicU32::new(0));
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let first_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let call_num_c = call_num.clone();
+        let first_started_c = first_started.clone();
+        let first_dropped_c = first_dropped.clone();
+
+        let reader: PairingReader = Arc::new(move |_| {
+            let n = call_num_c.fetch_add(1, Ordering::SeqCst);
+            let started = first_started_c.clone();
+            let dropped = first_dropped_c.clone();
+            Box::pin(async move {
+                if n == 0 {
+                    let _guard = DropFlag(dropped);
+                    started.notify_one();
+                    std::future::pending::<Result<PairingFile>>().await
+                } else {
+                    Ok(test_pairing("HOST-2", "aa:bb:cc:dd:ee:ff"))
+                }
+            })
+        });
+        let attacher: AttachStarter = Arc::new(|_, _| {});
+        let mgr = tokio::spawn(manage_with(shared.clone(), reader, attacher));
+
+        // First refresh starts call #0 and blocks mid-read.
+        shared.refresh(UDID);
+        first_started.notified().await;
+        let stale_read_id = shared.lock_targets().get(UDID).unwrap().pairing_read;
+
+        // Second refresh arrives while call #0 is still in flight: must abort call #0 and run call #1.
+        shared.refresh(UDID);
+        wait_until(|| {
+            call_num.load(Ordering::SeqCst) >= 2 && shared.lock_targets().get(UDID).unwrap().pairing_task.is_none()
+        })
+        .await;
+        tokio::task::yield_now().await;
+
+        assert!(first_dropped.load(Ordering::SeqCst), "first in-flight pairing read must be aborted");
+        assert!(hb_dropped.load(Ordering::SeqCst), "identity changed to HOST-2 so old heartbeat must be aborted");
+        assert_eq!(shared.lock_targets().get(UDID).unwrap().pairing.as_ref().unwrap().host_id, "HOST-2");
+        assert!(!shared.owns(&ep), "rotated target must clear last_id even before a replacement attach runs");
+        shared.attached(&ep);
+        assert!(shared.endpoints().is_empty(), "aborted old heartbeat must not resurrect ghost endpoint");
+
+        // Even if the stale read raced into apply_pairing_read after unlock, its old read_id is rejected.
+        shared.apply_pairing_read(UDID, UDID, stale_read_id, Ok(test_pairing("HOST-STALE", "aa:bb:cc:dd:ee:ff")));
+        assert_eq!(shared.lock_targets().get(UDID).unwrap().pairing.as_ref().unwrap().host_id, "HOST-2");
+
+        mgr.abort();
+        hb.abort();
+    }
+
+    /// B2: removing a target via `set_targets` AND dropping `DiscoveryInner` must abort BOTH `pairing_task` and
+    /// `attach_task` (plus the manager task on drop) without leaking either slot.
+    #[tokio::test]
+    async fn set_targets_removal_and_discovery_drop_abort_both_pairing_and_attach_tasks() {
+        const UDID: &str = "00008130-FFFF";
+        // 1. set_targets removal aborts both pairing_task and attach_task.
+        let changes = Arc::new(AtomicU32::new(0));
+        let counter = changes.clone();
+        let shared = Arc::new(Shared::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        shared.set_targets([UDID]);
+        let (pt, pt_dropped) = spawn_flagged().await;
+        let (at, at_dropped) = spawn_flagged().await;
+        {
+            let mut targets = shared.lock_targets();
+            let t = targets.get_mut(UDID).unwrap();
+            t.attached = Some(Endpoint {
+                udid: UDID.into(),
+                device_id: FIRST_ID,
+                link: Link::Wifi,
+                network_address: Some("192.168.10.31:0".parse().unwrap()),
+            });
+            t.pairing_task = Some(pt.abort_handle());
+            t.attach_task = Some(at.abort_handle());
+        }
+        shared.set_targets(std::iter::empty::<&str>());
+        wait_until(|| pt_dropped.load(Ordering::SeqCst) && at_dropped.load(Ordering::SeqCst)).await;
+        assert_eq!(changes.load(Ordering::SeqCst), 1);
+
+        // 2. DiscoveryInner::drop aborts manager, pairing_task, and attach_task, and clears targets.
+        let shared2 = Arc::new(Shared::new(|| {}));
+        shared2.set_targets([UDID]);
+        let (mgr, mgr_dropped) = spawn_flagged().await;
+        let (pt2, pt2_dropped) = spawn_flagged().await;
+        let (at2, at2_dropped) = spawn_flagged().await;
+        {
+            let mut targets = shared2.lock_targets();
+            let t = targets.get_mut(UDID).unwrap();
+            t.pairing_task = Some(pt2.abort_handle());
+            t.attach_task = Some(at2.abort_handle());
+        }
+        let inner = DiscoveryInner { shared: shared2.clone(), manager: mgr.abort_handle(), mdns: None };
+        drop(inner);
+        wait_until(|| {
+            mgr_dropped.load(Ordering::SeqCst)
+                && pt2_dropped.load(Ordering::SeqCst)
+                && at2_dropped.load(Ordering::SeqCst)
+        })
+        .await;
+        assert!(shared2.lock_targets().is_empty());
+    }
+
+    /// B2: if a background pairing re-read fails while a heartbeat is attached, the existing pairing record and live
+    /// heartbeat stay intact, `last_reason` records `PairingUnavailable`, and a later successful re-read clears it.
+    #[tokio::test]
+    async fn refresh_while_attached_keeps_pairing_and_heartbeat_when_reread_fails() {
+        const UDID: &str = "00008130-1111";
+        let changes = Arc::new(AtomicU32::new(0));
+        let counter = changes.clone();
+        let shared = Arc::new(Shared::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        shared.set_targets([UDID]);
+
+        let (hb, hb_dropped) = spawn_flagged().await;
+        let ep = Endpoint {
+            udid: UDID.into(),
+            device_id: FIRST_ID,
+            link: Link::Wifi,
+            network_address: Some("192.168.10.31:0".parse().unwrap()),
+        };
+        {
+            let mut targets = shared.lock_targets();
+            let t = targets.get_mut(UDID).unwrap();
+            t.pairing = Some(test_pairing("HOST-KEEP", "aa:bb:cc:dd:ee:ff"));
+            t.last_id = Some(FIRST_ID);
+            t.attached = Some(ep.clone());
+            t.attach_task = Some(hb.abort_handle());
+        }
+
+        let attempt = Arc::new(AtomicU32::new(0));
+        let attempt_c = attempt.clone();
+        let reader: PairingReader = Arc::new(move |_| {
+            let n = attempt_c.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if n == 0 {
+                    Err(DeviceError::Idevice("usbmuxd unavailable".into()))
+                } else {
+                    Ok(test_pairing("HOST-KEEP", "aa:bb:cc:dd:ee:ff"))
+                }
+            })
+        });
+        let attacher: AttachStarter = Arc::new(|_, _| {});
+        let mgr = tokio::spawn(manage_with(shared.clone(), reader, attacher));
+
+        shared.refresh(UDID);
+        wait_until(|| {
+            attempt.load(Ordering::SeqCst) == 1 && shared.lock_targets().get(UDID).unwrap().pairing_task.is_none()
+        })
+        .await;
+        tokio::task::yield_now().await;
+
+        assert!(!hb_dropped.load(Ordering::SeqCst), "failed pairing re-read must keep live heartbeat");
+        assert_eq!(changes.load(Ordering::SeqCst), 0);
+        assert_eq!(shared.pairing_for(&ep).unwrap().host_id, "HOST-KEEP");
+        assert!(matches!(shared.report(UDID).unwrap().last_reason, Some(LostReason::PairingUnavailable(_))));
+
+        // Subsequent successful refresh clears PairingUnavailable while keeping the heartbeat alive.
+        shared.refresh(UDID);
+        wait_until(|| {
+            attempt.load(Ordering::SeqCst) == 2 && shared.lock_targets().get(UDID).unwrap().pairing_task.is_none()
+        })
+        .await;
+        assert!(!hb_dropped.load(Ordering::SeqCst));
+        assert_eq!(shared.report(UDID).unwrap().last_reason, None);
+
+        mgr.abort();
+        hb.abort();
+    }
+
+    /// B2: `try_attach` refuses to start an attach round while `reread_pairing`, `pairing_task`, or `attach_task` is
+    /// active, closing the race window between `manage` collecting targets and `try_attach` locking `targets`.
+    #[tokio::test]
+    async fn try_attach_guards_against_concurrent_pairing_reread_and_active_attach() {
+        const UDID: &str = "00008130-2222";
+        let shared = Arc::new(Shared::new(|| {}));
+        shared.set_targets([UDID]);
+        {
+            let mut targets = shared.lock_targets();
+            let t = targets.get_mut(UDID).unwrap();
+            t.pairing = Some(test_pairing("HOST-A", "aa:bb:cc:dd:ee:ff"));
+            t.reached = Some("192.168.10.31:0".parse().unwrap());
+            t.reread_pairing = true;
+        }
+        try_attach(&shared, UDID);
+        assert!(shared.lock_targets().get(UDID).unwrap().attach_task.is_none());
+        assert!(shared.lock_targets().get(UDID).unwrap().last_id.is_none());
+
+        let (pt, _) = spawn_flagged().await;
+        {
+            let mut targets = shared.lock_targets();
+            let t = targets.get_mut(UDID).unwrap();
+            t.reread_pairing = false;
+            t.pairing_task = Some(pt.abort_handle());
+        }
+        try_attach(&shared, UDID);
+        assert!(shared.lock_targets().get(UDID).unwrap().attach_task.is_none());
+        assert!(shared.lock_targets().get(UDID).unwrap().last_id.is_none());
+        pt.abort();
     }
 }

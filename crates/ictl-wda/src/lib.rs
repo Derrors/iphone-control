@@ -28,6 +28,10 @@ pub enum WdaError {
     /// A preparatory WDA call failed before the requested input was dispatched.
     #[error(transparent)]
     BeforeInput(Box<WdaError>),
+    /// Invalid caller-supplied argument (e.g. non-finite, negative, or out-of-range duration); rejected before sending
+    /// any HTTP request.
+    #[error("{0}")]
+    InvalidInput(ictl_l10n::Text),
     /// 请求已经发出但没在时限内应答：手机可能还在执行，不能退到 HID 再做一遍
     #[error("{}", ictl_l10n::trf!("WDA 请求超时（请求已发出，手机可能仍在执行，先截图确认）：{0}", "WDA request timed out (it was sent, the phone may still be carrying it out; take a screenshot first): {0}", .0))]
     Timeout(ictl_l10n::Text),
@@ -53,7 +57,7 @@ pub type Result<T> = std::result::Result<T, WdaError>;
 impl WdaError {
     pub(crate) fn before_input(self) -> Self {
         match self {
-            Self::Unavailable(_) | Self::BeforeInput(_) => self,
+            Self::Unavailable(_) | Self::BeforeInput(_) | Self::InvalidInput(_) => self,
             e => Self::BeforeInput(Box::new(e)),
         }
     }

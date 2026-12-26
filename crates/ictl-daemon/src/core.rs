@@ -690,11 +690,19 @@ pub struct Daemon {
     /// Test-only log of device UDIDs evaluated by [`Daemon::maybe_block_identity`].
     #[cfg(test)]
     pub(crate) test_identity_checks: std::sync::Mutex<Vec<String>>,
+    /// Generation counter coalescing debounced full-bitrate HID upgrades when low-bandwidth viewers exit (A6-b).
+    pub(crate) low_bw_upgrade_gen: std::sync::atomic::AtomicU64,
     /// Test-only I/O backend for `doctor` (`list_endpoints` + `Device::wifi_connections`) so unit tests exercise the
     /// full production `Lane::Doctor` lock segmentation, lease handling, and generation verification without real USB
     /// or Wi-Fi devices.
     #[cfg(test)]
     pub(crate) test_doctor: std::sync::Mutex<Option<TestDoctorBackend>>,
+    /// Test-only simulation flag for a lower-bitrate open HID session in `screen.rs` debounce tests (A6-b).
+    #[cfg(test)]
+    pub(crate) test_hid_bitrate_below_full: std::sync::atomic::AtomicBool,
+    /// Test-only counter of full-bitrate upgrade `close_hid` triggers executed by `Viewer::drop` (A6-b).
+    #[cfg(test)]
+    pub(crate) test_low_bw_upgrade_closes: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
@@ -1119,6 +1127,7 @@ impl Daemon {
             discovery: std::sync::Mutex::new(None),
             registry: crate::registry::Registry::default(),
             bg: crate::bg::BackgroundTasks::default(),
+            low_bw_upgrade_gen: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             test_paired_udids: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -1137,6 +1146,10 @@ impl Daemon {
             test_identity_checks: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             test_doctor: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_hid_bitrate_below_full: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            test_low_bw_upgrade_closes: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 

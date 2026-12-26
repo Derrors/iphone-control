@@ -207,6 +207,41 @@ const REOPEN_TRIES: u32 = 10;
 /// keep draining bytes reset the timer on every write step, and still screens with no outgoing frames never start it.
 const SCREEN_STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Debounce before closing and renegotiating the HID media stream back to full bitrate after the last low-bandwidth
+/// viewer exits while normal viewers remain (`A6-b`). Prevents a wasted bitrate churn when a low-bandwidth tab and a
+/// normal tab are closed together within milliseconds.
+const LOW_BANDWIDTH_UPGRADE_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Returns whether the currently open HID media stream is capped below the current target [`video_bitrate`].
+fn needs_full_bitrate_upgrade(d: &Daemon, g: &mut crate::core::Inner) -> bool {
+    let full = video_bitrate(g);
+    #[cfg(test)]
+    if d.test_hid_bitrate_below_full.load(std::sync::atomic::Ordering::Acquire) {
+        return true;
+    }
+    let _ = d;
+    g.session.tunnel.as_mut().and_then(Tunnel::open_hid).is_some_and(|h| h.max_bitrate() < full)
+}
+
+/// Closes the lower-bitrate HID session so remaining normal viewers reopen the screen media stream at full bitrate.
+async fn upgrade_hid_to_full_bitrate(d: &Daemon, g: &mut crate::core::Inner) {
+    close_hid(g).await;
+    #[cfg(test)]
+    {
+        d.test_hid_bitrate_below_full.store(false, std::sync::atomic::Ordering::Release);
+        d.test_low_bw_upgrade_closes.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    let _ = d;
+    g.session.hid.used = Some(Instant::now());
+    tracing::info!(
+        "{}",
+        ictl_l10n::log_tr!(
+            "控制台上没有弱网模式的页面了：屏幕媒体流按原码率重新开始",
+            "No control page is in low-bandwidth mode any more: the screen media stream starts again at the full bitrate"
+        )
+    );
+}
+
 /// One watching page: counted while it lives, so the HID session isn't closed under it. The flag: in low-bandwidth
 /// mode (`Inner::low_bandwidth_viewers`)
 struct Viewer(Arc<Daemon>, bool);
@@ -215,32 +250,37 @@ impl Drop for Viewer {
     fn drop(&mut self) {
         let (d, low) = (self.0.clone(), self.1);
         // Managed under `bg` on the daemon's `LocalSet`: once shutdown cancels `bg`, new `Viewer::drop` tasks are
-        // skipped cleanly (step ⑤ `drop_session` tears down HID directly), and any in-flight ones are aborted at
-        // step ③ rather than outliving the `LocalSet`.
+        // skipped cleanly (step ⑤ `drop_session` tears down HID directly), and any in-flight ones (including pending
+        // debounce sleeps) are aborted at step ③ rather than outliving the `LocalSet`.
         self.0.bg.spawn_local_abort(async move {
-            let mut g = d.inner.lock().await;
-            g.session.screen_viewers = g.session.screen_viewers.saturating_sub(1);
-            if low {
-                g.session.low_bandwidth_viewers = g.session.low_bandwidth_viewers.saturating_sub(1);
-                // the last page in low-bandwidth mode is gone: the others get the full rate (their connections wait
-                // for the new stream, see the module docs)
-                let full = video_bitrate(&g);
-                if g.session.low_bandwidth_viewers == 0
-                    && g.session.screen_viewers > 0
-                    && g.session.tunnel.as_mut().and_then(Tunnel::open_hid).is_some_and(|h| h.max_bitrate() < full)
-                {
-                    close_hid(&mut g).await;
-                    tracing::info!(
-                        "{}",
-                        ictl_l10n::log_tr!(
-                            "控制台上没有弱网模式的页面了：屏幕媒体流按原码率重新开始",
-                            "No control page is in low-bandwidth mode any more: the screen media stream starts again at the full bitrate"
-                        )
-                    );
+            let upgrade_gen = {
+                let mut g = d.inner.lock().await;
+                g.session.screen_viewers = g.session.screen_viewers.saturating_sub(1);
+                if low {
+                    g.session.low_bandwidth_viewers = g.session.low_bandwidth_viewers.saturating_sub(1);
                 }
+                // the idle countdown starts now
+                g.session.hid.used = Some(Instant::now());
+                if low && g.session.low_bandwidth_viewers == 0 && g.session.screen_viewers > 0 {
+                    Some(d.low_bw_upgrade_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1)
+                } else {
+                    None
+                }
+            };
+            let Some(expected_gen) = upgrade_gen else { return };
+            // Debounce off-lock so sibling tabs closing together release `screen_viewers` before we renegotiate HID.
+            tokio::time::sleep(LOW_BANDWIDTH_UPGRADE_DEBOUNCE).await;
+            if d.low_bw_upgrade_gen.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+                return;
             }
-            // the idle countdown starts now
-            g.session.hid.used = Some(Instant::now());
+            let mut g = d.inner.lock().await;
+            if g.session.low_bandwidth_viewers == 0
+                && g.session.screen_viewers > 0
+                && needs_full_bitrate_upgrade(&d, &mut g)
+            {
+                // the last page in low-bandwidth mode stayed gone: remaining normal viewers get the full rate back
+                upgrade_hid_to_full_bitrate(&d, &mut g).await;
+            }
         });
     }
 }
@@ -1495,6 +1535,193 @@ mod tests {
                 .await
                 .expect("Viewer::drop must release screen_viewers");
                 assert_eq!(d.gate.in_progress(), 0, "admission pass must be released");
+            })
+            .await;
+    }
+
+    /// A6-b: closing a low-bandwidth tab together with a normal tab within the debounce window must NOT trigger a
+    /// spurious full-bitrate `close_hid` churn; a genuine low-bandwidth exit with normal viewers staying must upgrade
+    /// once the debounce elapses; rejoining low-bandwidth viewers, superseding drops, non-low-bandwidth drops, and
+    /// already-full-bitrate sessions must behave accurately.
+    #[tokio::test(start_paused = true)]
+    async fn simultaneous_low_bandwidth_and_normal_viewer_drop_does_not_close_hid() {
+        use std::sync::atomic::Ordering;
+
+        async fn pump() {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let d = test_daemon("screen-low-bw-debounce");
+
+                // 1. Dual close (low-bandwidth + normal viewer drop within debounce window): zero close_hid calls.
+                {
+                    let mut g = d.inner.lock().await;
+                    g.session.screen_viewers = 2;
+                    g.session.low_bandwidth_viewers = 1;
+                }
+                d.test_hid_bitrate_below_full.store(true, Ordering::Release);
+                d.test_low_bw_upgrade_closes.store(0, Ordering::Release);
+
+                drop(Viewer(d.clone(), true));
+                pump().await;
+                {
+                    let g = d.inner.lock().await;
+                    assert_eq!(g.session.screen_viewers, 1);
+                    assert_eq!(g.session.low_bandwidth_viewers, 0);
+                }
+                assert_eq!(d.test_low_bw_upgrade_closes.load(Ordering::Acquire), 0, "must wait for debounce");
+
+                tokio::time::advance(Duration::from_millis(50)).await;
+                drop(Viewer(d.clone(), false));
+                pump().await;
+                assert_eq!(d.inner.lock().await.session.screen_viewers, 0);
+
+                tokio::time::advance(LOW_BANDWIDTH_UPGRADE_DEBOUNCE + Duration::from_millis(50)).await;
+                pump().await;
+                assert_eq!(
+                    d.test_low_bw_upgrade_closes.load(Ordering::Acquire),
+                    0,
+                    "simultaneous low-bw + normal drop must not trigger close_hid"
+                );
+                assert!(d.test_hid_bitrate_below_full.load(Ordering::Acquire));
+
+                // 2. Genuine low-bandwidth exit while a normal viewer stays: 0 before debounce, 1 after debounce.
+                {
+                    let mut g = d.inner.lock().await;
+                    g.session.screen_viewers = 2;
+                    g.session.low_bandwidth_viewers = 1;
+                }
+                d.test_hid_bitrate_below_full.store(true, Ordering::Release);
+                d.test_low_bw_upgrade_closes.store(0, Ordering::Release);
+
+                drop(Viewer(d.clone(), true));
+                pump().await;
+                tokio::time::advance(LOW_BANDWIDTH_UPGRADE_DEBOUNCE - Duration::from_millis(20)).await;
+                pump().await;
+                assert_eq!(
+                    d.test_low_bw_upgrade_closes.load(Ordering::Acquire),
+                    0,
+                    "upgrade must not fire before LOW_BANDWIDTH_UPGRADE_DEBOUNCE elapses"
+                );
+                tokio::time::advance(Duration::from_millis(40)).await;
+                pump().await;
+                assert_eq!(
+                    d.test_low_bw_upgrade_closes.load(Ordering::Acquire),
+                    1,
+                    "remaining normal viewer must trigger full-bitrate upgrade after debounce"
+                );
+                assert!(!d.test_hid_bitrate_below_full.load(Ordering::Acquire));
+
+                // 3. New low-bandwidth viewer joins before debounce expires: suppresses upgrade.
+                {
+                    let mut g = d.inner.lock().await;
+                    g.session.screen_viewers = 2;
+                    g.session.low_bandwidth_viewers = 1;
+                }
+                d.test_hid_bitrate_below_full.store(true, Ordering::Release);
+                d.test_low_bw_upgrade_closes.store(0, Ordering::Release);
+
+                drop(Viewer(d.clone(), true));
+                pump().await;
+                tokio::time::advance(Duration::from_millis(100)).await;
+                {
+                    let mut g = d.inner.lock().await;
+                    g.session.screen_viewers += 1;
+                    g.session.low_bandwidth_viewers += 1;
+                }
+                tokio::time::advance(LOW_BANDWIDTH_UPGRADE_DEBOUNCE + Duration::from_millis(50)).await;
+                pump().await;
+                assert_eq!(
+                    d.test_low_bw_upgrade_closes.load(Ordering::Acquire),
+                    0,
+                    "a newly joined low-bandwidth viewer must cancel the pending upgrade"
+                );
+
+                // 4. Superseding low-bandwidth drop resets the debounce window via low_bw_upgrade_gen.
+                {
+                    let mut g = d.inner.lock().await;
+                    g.session.screen_viewers = 2;
+                    g.session.low_bandwidth_viewers = 1;
+                }
+                d.test_hid_bitrate_below_full.store(true, Ordering::Release);
+                d.test_low_bw_upgrade_closes.store(0, Ordering::Release);
+
+                drop(Viewer(d.clone(), true)); // arms deadline at t+250ms
+                pump().await;
+                tokio::time::advance(Duration::from_millis(150)).await;
+                {
+                    let mut g = d.inner.lock().await;
+                    g.session.screen_viewers += 1;
+                    g.session.low_bandwidth_viewers += 1;
+                }
+                drop(Viewer(d.clone(), true)); // supersedes generation; arms new deadline at t+400ms
+                pump().await;
+
+                // At t+260ms (past first deadline, before second deadline): first task must NOT upgrade early.
+                tokio::time::advance(Duration::from_millis(110)).await;
+                pump().await;
+                assert_eq!(
+                    d.test_low_bw_upgrade_closes.load(Ordering::Acquire),
+                    0,
+                    "superseded debounce timer must not trigger premature upgrade"
+                );
+                // At t+420ms (past second deadline): second task upgrades once.
+                tokio::time::advance(Duration::from_millis(160)).await;
+                pump().await;
+                assert_eq!(
+                    d.test_low_bw_upgrade_closes.load(Ordering::Acquire),
+                    1,
+                    "superseding debounce timer must complete upgrade after its own full window"
+                );
+
+                // 5. HID already closed / at full bitrate: zero close_hid calls.
+                {
+                    let mut g = d.inner.lock().await;
+                    g.session.screen_viewers = 2;
+                    g.session.low_bandwidth_viewers = 1;
+                }
+                d.test_hid_bitrate_below_full.store(false, Ordering::Release);
+                d.test_low_bw_upgrade_closes.store(0, Ordering::Release);
+
+                drop(Viewer(d.clone(), true));
+                pump().await;
+                tokio::time::advance(LOW_BANDWIDTH_UPGRADE_DEBOUNCE + Duration::from_millis(50)).await;
+                pump().await;
+                assert_eq!(
+                    d.test_low_bw_upgrade_closes.load(Ordering::Acquire),
+                    0,
+                    "already-full-bitrate or closed HID must not be closed again"
+                );
+
+                // 6. Normal viewer drop (low == false) never schedules a low-bandwidth upgrade, nor does dropping one
+                //    of two low-bandwidth viewers while another low-bandwidth viewer remains.
+                {
+                    let mut g = d.inner.lock().await;
+                    g.session.screen_viewers = 2;
+                    g.session.low_bandwidth_viewers = 0;
+                }
+                d.test_hid_bitrate_below_full.store(true, Ordering::Release);
+                d.test_low_bw_upgrade_closes.store(0, Ordering::Release);
+                drop(Viewer(d.clone(), false));
+                pump().await;
+                tokio::time::advance(LOW_BANDWIDTH_UPGRADE_DEBOUNCE + Duration::from_millis(50)).await;
+                pump().await;
+                assert_eq!(d.test_low_bw_upgrade_closes.load(Ordering::Acquire), 0);
+
+                {
+                    let mut g = d.inner.lock().await;
+                    g.session.screen_viewers = 3;
+                    g.session.low_bandwidth_viewers = 2;
+                }
+                drop(Viewer(d.clone(), true));
+                pump().await;
+                tokio::time::advance(LOW_BANDWIDTH_UPGRADE_DEBOUNCE + Duration::from_millis(50)).await;
+                pump().await;
+                assert_eq!(d.test_low_bw_upgrade_closes.load(Ordering::Acquire), 0);
             })
             .await;
     }

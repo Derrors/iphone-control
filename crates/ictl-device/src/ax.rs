@@ -30,11 +30,11 @@ impl From<ictl_ax::AxError> for DeviceError {
                 handshake: detail.op == ictl_ax::TimeoutOp::DeviceApiVersion,
                 why: format!("remoteAXService: {detail}").into(),
             },
-            ictl_ax::AxError::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut => {
-                Self::Timeout(format!("remoteAXService: {io}").into())
-            }
             ictl_ax::AxError::Io(ref io) if crate::is_tunnel_closed_io(io) => {
                 Self::TunnelClosed(format!("remoteAXService: {io}"))
+            }
+            ictl_ax::AxError::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut => {
+                Self::Timeout(format!("remoteAXService: {io}").into())
             }
             other => Self::Idevice(other.to_string()),
         }
@@ -1005,17 +1005,37 @@ mod wedge_tests {
 
         let adapter_dead = DeviceError::from(ictl_ax::AxError::Io(std::io::Error::new(
             std::io::ErrorKind::NetworkUnreachable,
-            "adapter closed",
+            crate::AdapterClosedError::new("adapter closed"),
         )));
         assert!(matches!(adapter_dead, DeviceError::TunnelClosed(_)), "{adapter_dead:?}");
         assert!(adapter_dead.is_tunnel_closed());
 
         let chan_closed = DeviceError::from(ictl_ax::AxError::Io(std::io::Error::new(
             std::io::ErrorKind::BrokenPipe,
-            "channel closed",
+            crate::AdapterClosedError::new("transport closed"),
         )));
         assert!(matches!(chan_closed, DeviceError::TunnelClosed(_)), "{chan_closed:?}");
         assert!(chan_closed.is_tunnel_closed());
+
+        let transport_timed_out = DeviceError::from(ictl_ax::AxError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            crate::AdapterClosedError::new("transport write timed out"),
+        )));
+        assert!(matches!(transport_timed_out, DeviceError::TunnelClosed(_)), "{transport_timed_out:?}");
+        assert!(transport_timed_out.is_tunnel_closed());
+
+        // Untyped bare-string BrokenPipe/NetworkUnreachable without AdapterClosedError must NOT map to TunnelClosed.
+        for (kind, msg) in [
+            (std::io::ErrorKind::BrokenPipe, "adapter closed"),
+            (std::io::ErrorKind::BrokenPipe, "channel closed"),
+            (std::io::ErrorKind::NetworkUnreachable, "adapter closed"),
+        ] {
+            let untyped = DeviceError::from(ictl_ax::AxError::Io(std::io::Error::new(kind, msg)));
+            assert!(
+                !untyped.is_tunnel_closed(),
+                "untyped {kind:?}({msg:?}) must not classify as dead tunnel: {untyped:?}"
+            );
+        }
     }
 
     /// An app that reads no elements at all is axauditd stuck too (restarted for, as `AxEmpty`), and says what it

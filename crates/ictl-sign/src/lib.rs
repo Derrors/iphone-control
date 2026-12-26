@@ -1820,4 +1820,27 @@ mod tests {
             "classify_session_error must map InvalidCa to configuration error, not SessionInvalid: {classified:?}"
         );
     }
+
+    #[tokio::test]
+    async fn apple_http_client_reuses_shared_instance_across_calls() {
+        install_ring_provider();
+
+        let first = omnisette::remote_anisette_v3::shared_apple_http_client().unwrap();
+        let second = omnisette::remote_anisette_v3::shared_apple_http_client().unwrap();
+        assert!(std::ptr::eq(first, second), "shared_apple_http_client must return the same static Client");
+
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            tasks.push(tokio::spawn(async {
+                std::ptr::from_ref(omnisette::remote_anisette_v3::shared_apple_http_client().unwrap()) as usize
+            }));
+        }
+        let expected = std::ptr::from_ref(first) as usize;
+        for task in tasks {
+            assert_eq!(task.await.unwrap(), expected);
+        }
+
+        // `make_apple_http_client` stays compatible as an owned `Client` cloned from the shared pool.
+        let _owned = omnisette::remote_anisette_v3::make_apple_http_client().unwrap();
+    }
 }

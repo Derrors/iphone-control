@@ -5,7 +5,7 @@ use std::{
     fs,
     io::Cursor,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -279,8 +279,22 @@ fn build_apple_http_client(no_proxy: bool) -> Result<Client, AnisetteError> {
     Ok(builder.build()?)
 }
 
+// iphone-control: reuse a single process-wide HTTP client for Apple GSA / provisioning endpoints
+// (TLS config + connection pool). Errors are never stored in OnceLock so a transient build
+// failure can retry on the next call.
+static APPLE_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
+
+#[doc(hidden)]
+pub fn shared_apple_http_client() -> Result<&'static Client, AnisetteError> {
+    if let Some(client) = APPLE_HTTP_CLIENT.get() {
+        return Ok(client);
+    }
+    let client = build_apple_http_client(false)?;
+    Ok(APPLE_HTTP_CLIENT.get_or_init(|| client))
+}
+
 pub fn make_apple_http_client() -> Result<Client, AnisetteError> {
-    build_apple_http_client(false)
+    Ok(shared_apple_http_client()?.clone())
 }
 
 #[doc(hidden)]
@@ -543,11 +557,11 @@ impl AnisetteClient {
     }
 
     pub async fn provision(&self, state: &mut AnisetteState) -> Result<(), AnisetteError> {
-        let apple_http = make_apple_http_client()?;
+        let apple_http = shared_apple_http_client()?;
         self.provision_with(
             state,
             "https://gsa.apple.com/grandslam/GsService2/lookup",
-            &apple_http,
+            apple_http,
         )
         .await
     }

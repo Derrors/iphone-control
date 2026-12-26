@@ -1,0 +1,15 @@
+{
+  "name": "iphone-control",
+  "short_name": "iphone-control",
+  "description": "Give your AI agent a real iPhone — a single Rust MCP binary to control physical iPhones and iPads over USB or Wi-Fi.",
+  "lang": "en",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#F7EFE2",
+  "theme_color": "#F04A1E",
+  "icons": [
+    { "src": "../assets/crab.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "../assets/crab-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

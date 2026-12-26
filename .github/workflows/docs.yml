@@ -8,12 +8,16 @@ on:
     paths:
       - "website/**"
       - "landing/**"
+      - ".claude-plugin/icon.png"
+      - "tests/check_assets.py"
       - "Cargo.toml"
       - ".github/workflows/docs.yml"
   pull_request:
     paths:
       - "website/**"
       - "landing/**"
+      - ".claude-plugin/icon.png"
+      - "tests/check_assets.py"
       - "Cargo.toml"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
@@ -46,6 +50,8 @@ jobs:
       # 有死链时构建失败
       - run: pnpm run docs:build
         working-directory: website
+      - name: Verify shared assets and landing links/meta
+        run: python3 tests/check_assets.py
       # 用机械蟹营销官网（landing/，方案 01）替换 VitePress 生成的根首页与 /en/ 首页。
       # /guide、/en/guide 等文档深页保持不变；沿用 VitePress 生成的全量 sitemap.xml 与 robots.txt。
       # 注意 assets 用 `/.` 合并进已有的 dist/assets（VitePress 哈希资源所在目录），避免嵌套。
@@ -59,10 +65,14 @@ jobs:
           cp -r landing/assets/. "$DIST/assets/"
           mkdir -p "$DIST/en"
           cp landing/en/index.html "$DIST/en/index.html"
+          cp landing/en/site.webmanifest "$DIST/en/site.webmanifest"
           test -f "$DIST/assets/og.jpg"
           test -f "$DIST/assets/og-en.jpg"
           test -f "$DIST/assets/crab.svg"
+          test -f "$DIST/assets/arch-zh-light.svg"
+          test -f "$DIST/assets/arch-en-light.svg"
           test -f "$DIST/en/index.html"
+          test -f "$DIST/en/site.webmanifest"
           echo "Landing overlay (zh + en) applied to $DIST"
       - uses: actions/upload-pages-artifact@v5
         if: github.event_name != 'pull_request'

@@ -28,11 +28,13 @@ pub mod task;
 
 mod args;
 mod batch;
+mod binding;
 mod result;
 mod schema;
 mod server;
 pub use args::*;
 pub use batch::*;
+pub use binding::*;
 pub use result::*;
 pub use schema::*;
 pub use server::*;

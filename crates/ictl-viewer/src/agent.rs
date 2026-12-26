@@ -14,9 +14,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ictl_protocol::{self as protocol, Request, Response};
+use ictl_protocol::{self as protocol, CappedLineReader, Request, Response, read_line_capped};
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 
 /// Longest prompt accepted (the page limits the text box to the same)
 pub const MAX_PROMPT: usize = 4000;
@@ -30,68 +30,6 @@ const MAX_AGENT_LINE: usize = 1024 * 1024;
 const STDOUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Maximum time to wait for stderr EOF after the agent leader exits (a grandchild may keep the pipe open).
 const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// Cancel-safe `\n`-delimited line reader capped at `limit` bytes (raw bytes, never failing on non-UTF-8).
-/// Holding the partial-line buffer in the struct guarantees that cancelling [`Self::next_line`] inside
-/// `tokio::select!` (e.g. when `child.wait()` completes mid-line) never drops already-consumed bytes.
-struct CappedLineReader<R> {
-    reader: R,
-    buf: Vec<u8>,
-    saw_any: bool,
-    truncated: bool,
-    limit: usize,
-}
-
-impl<R: tokio::io::AsyncBufRead + Unpin> CappedLineReader<R> {
-    fn new(reader: R, limit: usize) -> Self {
-        Self { reader, buf: Vec::new(), saw_any: false, truncated: false, limit }
-    }
-
-    async fn next_line(&mut self) -> std::io::Result<Option<Vec<u8>>> {
-        loop {
-            let chunk = self.reader.fill_buf().await?;
-            if chunk.is_empty() {
-                if self.saw_any {
-                    self.saw_any = false;
-                    self.truncated = false;
-                    return Ok(Some(std::mem::take(&mut self.buf)));
-                }
-                return Ok(None);
-            }
-            self.saw_any = true;
-            if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
-                if !self.truncated {
-                    let take = self.limit.saturating_sub(self.buf.len()).min(nl);
-                    self.buf.extend_from_slice(&chunk[..take]);
-                }
-                self.reader.consume(nl + 1);
-                self.saw_any = false;
-                self.truncated = false;
-                return Ok(Some(std::mem::take(&mut self.buf)));
-            }
-            let n = chunk.len();
-            if !self.truncated {
-                let rem = self.limit.saturating_sub(self.buf.len());
-                if n <= rem {
-                    self.buf.extend_from_slice(chunk);
-                } else {
-                    self.buf.extend_from_slice(&chunk[..rem]);
-                    self.truncated = true;
-                }
-            }
-            self.reader.consume(n);
-        }
-    }
-}
-
-/// Reads a single `\n`-delimited line (raw bytes, never failing on non-UTF-8) capped at `limit` bytes.
-/// Bytes beyond `limit` up to the next `\n` (or EOF) are drained without growing memory. Returns `Ok(None)` at EOF.
-async fn read_line_capped<R: tokio::io::AsyncBufRead + Unpin>(
-    r: &mut R,
-    limit: usize,
-) -> std::io::Result<Option<Vec<u8>>> {
-    CappedLineReader::new(r, limit).next_line().await
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
@@ -1591,7 +1529,7 @@ mod tests {
     #[tokio::test]
     async fn run_fails_without_spawning_agent_when_task_agent_registration_fails() {
         use ictl_fs::unixfs::PermissionsExt;
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
         let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
         let socket = temp.path().join("d.sock");

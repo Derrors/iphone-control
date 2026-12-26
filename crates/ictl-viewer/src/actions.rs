@@ -108,7 +108,7 @@ pub(super) async fn post(
         .await;
         // the page follows the device it picked (including an offline pre-selected UDID)
         if v["ok"] == true
-            && let Ok(s) = crate::daemon_snapshot(&ctx.socket).await
+            && let Ok(s) = ictl_protocol::daemon_snapshot(&ctx.socket).await
         {
             let next = s.device.map(|d| d.udid).or(s.pinned).unwrap_or_default();
             if !next.is_empty() {

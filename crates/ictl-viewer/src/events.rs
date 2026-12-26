@@ -453,9 +453,8 @@ impl StateHub {
         }
     }
 
-    fn publish_offline_err(&self, err: &anyhow::Error, timeout: Duration) {
-        let (zh, en) = if err.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
-        {
+    fn publish_offline_err(&self, err: &std::io::Error, timeout: Duration) {
+        let (zh, en) = if err.kind() == std::io::ErrorKind::TimedOut {
             both_langs(|| protocol::no_answer_text(timeout))
         } else {
             let s = err.to_string();
@@ -532,7 +531,7 @@ async fn run_sampler(weak: Weak<Ctx>) {
         let status_timeout = sample_timeout.min(STATUS_SAMPLE_TIMEOUT);
         let signed_in_timeout = sample_timeout.min(SIGNED_IN_SAMPLE_TIMEOUT);
 
-        let sleep_for = match crate::daemon_snapshot_timeout(&ctx.socket, sample_timeout).await {
+        let sleep_for = match ictl_protocol::daemon_snapshot_timeout(&ctx.socket, sample_timeout).await {
             Ok(snap) => {
                 let cur_epoch = online_epoch.load(Ordering::SeqCst);
                 let signed_in = cached_signed_in.load(Ordering::SeqCst);
@@ -738,7 +737,7 @@ mod tests {
     fn publish_offline_err_localizes_timeout_via_protocol_no_answer_text() {
         let hub = StateHub::default();
         let timeout = Duration::from_secs(3);
-        let err: anyhow::Error = std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out").into();
+        let err = std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out");
         hub.publish_offline_err(&err, timeout);
         let snap = hub.snapshot();
         assert_eq!(snap.len(), 1);

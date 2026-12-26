@@ -70,7 +70,7 @@ impl Services for Fake {
         assert!(same_file(&process_path(pid)?, &self.binary));
         let end = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
-            if let Ok(s) = crate::daemon_snapshot(&self.socket).await {
+            if let Ok(s) = ictl_protocol::daemon_snapshot(&self.socket).await {
                 ensure!(s.version.as_deref() == Some(version) && s.pid == Some(pid), "another version answers");
                 return Ok(());
             }
@@ -133,7 +133,7 @@ async fn a_program_that_runs_is_replaced_and_put_back() {
         replace(&store, &host, old, new.clone(), &next, false).await.unwrap();
         fs::remove_file(&next).unwrap();
         assert_eq!(digest(&bin).unwrap(), new.sha256);
-        assert_eq!(crate::daemon_snapshot(&host.socket).await.unwrap().version.as_deref(), Some(version));
+        assert_eq!(ictl_protocol::daemon_snapshot(&host.socket).await.unwrap().version.as_deref(), Some(version));
         assert!(!store.journal().exists());
         old = new;
     }
@@ -144,7 +144,7 @@ async fn a_program_that_runs_is_replaced_and_put_back() {
     let broken = receipt(&bin, "0.2.3", &next);
     assert!(replace(&store, &host, old.clone(), broken, &next, false).await.is_err());
     assert_eq!(digest(&bin).unwrap(), old.sha256);
-    assert_eq!(crate::daemon_snapshot(&host.socket).await.unwrap().version.as_deref(), Some("0.2.2"));
+    assert_eq!(ictl_protocol::daemon_snapshot(&host.socket).await.unwrap().version.as_deref(), Some("0.2.2"));
     assert_eq!(outcome(&bin).unwrap().unwrap().status, "restored");
     drop(store);
 
@@ -178,7 +178,7 @@ async fn an_update_killed_between_its_renames_is_recovered() {
     let host = Fake { socket: base.join("daemon.sock"), binary: bin.clone(), child: RefCell::default() };
     let tx = read_json(&store.journal()).unwrap().unwrap();
     resume(&store, &host, &tx).await.unwrap();
-    assert_eq!(crate::daemon_snapshot(&host.socket).await.unwrap().version.as_deref(), Some("0.2.0"));
+    assert_eq!(ictl_protocol::daemon_snapshot(&host.socket).await.unwrap().version.as_deref(), Some("0.2.0"));
     assert!(!store.journal().exists());
 }
 

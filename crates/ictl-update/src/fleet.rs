@@ -291,9 +291,9 @@ impl Machine for Real {
     }
 
     async fn snapshot(&self, socket: &Path) -> Result<ictl_protocol::DaemonSnapshot> {
-        tokio::time::timeout(Duration::from_secs(2), crate::daemon_snapshot(socket))
+        Ok(tokio::time::timeout(Duration::from_secs(2), ictl_protocol::daemon_snapshot(socket))
             .await
-            .map_err(|_| anyhow::anyhow!("no answer"))?
+            .map_err(|_| anyhow::anyhow!("no answer"))??)
     }
 
     async fn tasks(&self, socket: &Path) -> std::result::Result<Vec<ictl_protocol::TaskInfo>, String> {

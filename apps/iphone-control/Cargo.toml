@@ -12,6 +12,7 @@ description = "iphone-control 命令行入口"
 [dependencies]
 ictl-fs.workspace = true
 ictl-l10n.workspace = true
+ictl-protocol.workspace = true
 ictl-daemon.workspace = true
 ictl-device.workspace = true
 ictl-ax = { workspace = true, optional = true }

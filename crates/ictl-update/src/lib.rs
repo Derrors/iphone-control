@@ -46,15 +46,6 @@ pub fn shell_quote(s: &str) -> String {
     }
 }
 
-/// Fetches a typed daemon snapshot over the control socket (3-minute bound).
-pub(crate) async fn daemon_snapshot(socket: &Path) -> Result<ictl_protocol::DaemonSnapshot> {
-    match ictl_protocol::snapshot(socket, Some(std::time::Duration::from_secs(180))).await {
-        Ok(Ok(s)) => Ok(s),
-        Ok(Err(msg)) => bail!("{msg}"),
-        Err(e) => Err(e.into()),
-    }
-}
-
 /// Populates `report.daemon_version` from the local daemon if it responds within 1 second.
 pub async fn report_daemon(report: &mut Report, socket: &Path) {
     report.daemon_version = tokio::time::timeout(

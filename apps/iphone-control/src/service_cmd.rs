@@ -51,7 +51,7 @@ where
 async fn end_background_wda(socket: &Path, data_dir: &Path, was_running: bool) {
     use ictl_daemon::detached::StoppedWda;
     if !should_end_background_wda(was_running, STOP_WAIT_TIMEOUT, STOP_WAIT_POLL, || async {
-        ictl_daemon::protocol::ipc::Stream::connect(socket).await.is_ok()
+        ictl_protocol::ipc::Stream::connect(socket).await.is_ok()
     })
     .await
     {
@@ -175,12 +175,11 @@ fn viewer_service_cmd(action: ViewerServiceAction) -> anyhow::Result<()> {
     match action {
         ViewerServiceAction::Install => {
             let s = service::viewer_install()?;
-            let port = env_nonempty(ictl_daemon::protocol::env::VIEWER_PORT)
-                .and_then(|p| p.parse::<u16>().ok())
-                .unwrap_or(8200);
+            let port =
+                env_nonempty(ictl_protocol::env::VIEWER_PORT).and_then(|p| p.parse::<u16>().ok()).unwrap_or(8200);
             println!("{}", ictl_l10n::trf!("已安装并启动：{}", "Installed and started: {}", s.describe()));
             println!("{}", ictl_l10n::trf!("控制台：http://127.0.0.1:{port}/", "Viewer: http://127.0.0.1:{port}/"));
-            let lan = env_nonempty(ictl_daemon::protocol::env::VIEWER_LAN)
+            let lan = env_nonempty(ictl_protocol::env::VIEWER_LAN)
                 .is_some_and(|v| !matches!(v.as_str(), "0" | "false" | "no" | "off"));
             println!(
                 "{}",

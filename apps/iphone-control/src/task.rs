@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::Subcommand;
-use ictl_daemon::protocol::{self, Request, Response};
+use ictl_protocol::{self as protocol, Request, Response};
 use serde_json::json;
 
 use crate::remote;
@@ -339,7 +339,7 @@ async fn run_command(
     let spawned = cmd
         .args(&command[1..])
         .env(protocol::TASK_TOKEN_ENV, &opened.token)
-        .env(ictl_daemon::protocol::env::TASK_ID, &opened.id)
+        .env(ictl_protocol::env::TASK_ID, &opened.id)
         .envs(backend.env())
         // the login stays with whoever runs `task run`: the agent only works for its task (it can't approve its own
         // confirmations with a login)

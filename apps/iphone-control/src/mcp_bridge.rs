@@ -16,7 +16,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use ictl_daemon::protocol;
+use ictl_protocol as protocol;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::UnboundedSender;
@@ -48,14 +48,9 @@ struct Session {
     /// Whether the remote `/mcp` server advertised server-side per-principal device-switch memory
     /// ([`ictl_mcp::SESSION_GUARD_HEADER`]).
     server_session_guard: bool,
-    /// Whether this bridge session has previously observed or acted on a device (reset on explicit
-    /// `iphone_select_device`). Used as a local guard when talking to older remote viewers without
+    /// Shared anti-misoperation session-device binding guard used when talking to older remote viewers without
     /// server-side per-principal device memory.
-    had_device_session: bool,
-    /// Set after a 404 session rebuild against an older viewer (without server-side principal memory) when
-    /// `had_device_session` was true; blocks device-pinned tool calls until an observing tool or
-    /// `iphone_select_device` succeeds on the rebuilt session.
-    needs_reobserve_after_rebuild: bool,
+    device_binding: ictl_mcp::DeviceBinding,
 }
 
 /// Per-event SSE size cap for `/mcp` responses (screenshots / large element trees can exceed 1 MiB).
@@ -236,17 +231,8 @@ impl From<String> for ForwardError {
     }
 }
 
-fn rebuilt_session_guard_error() -> ForwardError {
-    ForwardError {
-        message: ictl_l10n::tr!(
-            "远端 MCP 会话已重建（连接过期或旧版控制台已重启），无法确认当前控制的设备未发生变化，操作未执行。请先用 iphone_status、iphone_screenshot 或 iphone_list_elements 查看当前设备后再重试，或用 iphone_select_device 指定设备",
-            "Remote MCP session was rebuilt (expired or older viewer restarted) and the controlled device cannot be verified unchanged; action not sent. Inspect the current device with iphone_status, iphone_screenshot or iphone_list_elements first, or select it with iphone_select_device"
-        )
-        .into(),
-        delivery: protocol::Delivery::NotSent,
-        stage: "preflight",
-        expired_sid: None,
-    }
+fn rebuilt_session_guard_error(message: String) -> ForwardError {
+    ForwardError { message, delivery: protocol::Delivery::NotSent, stage: "preflight", expired_sid: None }
 }
 
 struct SendOutcome {
@@ -301,14 +287,14 @@ impl Link {
     async fn forward(&self, msg: Value) {
         let id = msg.get("method").and(msg.get("id")).cloned().filter(|i| !i.is_null());
         let tool_name = (msg["method"] == "tools/call").then(|| msg["params"]["name"].as_str()).flatten();
-        let device_pinned = tool_name.is_some_and(ictl_mcp::requires_session_device);
+        let in_task = self.task.is_some();
 
         // If a prior 404 rebuild happened against an older remote viewer without server-side principal memory,
         // keep refusing device-pinned tool calls until the agent observes the screen or selects a device.
-        let mut res = if self.task.is_none() && device_pinned && self.session().needs_reobserve_after_rebuild {
-            Err(rebuilt_session_guard_error())
-        } else {
-            self.send_with(&msg, id.as_ref(), true, SendSession::Shared).await
+        let guard_check = self.session().device_binding.check_tool_call(in_task, tool_name);
+        let mut res = match guard_check {
+            Err(message) => Err(rebuilt_session_guard_error(message)),
+            Ok(()) => self.send_with(&msg, id.as_ref(), true, SendSession::Shared).await,
         };
 
         // Transparently re-establish an expired remote session (HTTP 404, guaranteed Delivery::NotSent) once.
@@ -320,11 +306,11 @@ impl Link {
             && let Some(expired_sid) = e.expired_sid.as_deref()
             && self.reinitialize(expired_sid).await.is_ok()
         {
-            if self.task.is_none() && device_pinned && self.session().needs_reobserve_after_rebuild {
-                res = Err(rebuilt_session_guard_error());
-            } else {
-                res = self.send_with(&msg, id.as_ref(), true, SendSession::Shared).await;
-            }
+            let guard_check = self.session().device_binding.check_tool_call(in_task, tool_name);
+            res = match guard_check {
+                Err(message) => Err(rebuilt_session_guard_error(message)),
+                Ok(()) => self.send_with(&msg, id.as_ref(), true, SendSession::Shared).await,
+            };
         }
         if let Err(e) = res {
             match id {
@@ -401,12 +387,11 @@ impl Link {
         if outcome.version.is_some() {
             s.version = outcome.version;
         }
-        s.server_session_guard = outcome.server_session_guard;
+        let server_guarded = outcome.server_session_guard;
+        s.server_session_guard = server_guarded;
         // Against an older viewer without server-side per-principal device memory, require re-observation before
         // sending device-pinned actions if this bridge had already interacted with a device.
-        if self.task.is_none() && s.had_device_session && !s.server_session_guard {
-            s.needs_reobserve_after_rebuild = true;
-        }
+        s.device_binding.on_session_rebuilt(self.task.is_some(), server_guarded);
         Ok(())
     }
 
@@ -490,16 +475,7 @@ impl Link {
                 && v.get("error").is_none()
                 && v["result"]["isError"].as_bool() != Some(true)
             {
-                let mut s = self.session();
-                if tool == "iphone_select_device" {
-                    s.had_device_session = false;
-                    s.needs_reobserve_after_rebuild = false;
-                } else if ictl_mcp::observes_device_tool(tool) {
-                    s.had_device_session = true;
-                    s.needs_reobserve_after_rebuild = false;
-                } else if ictl_mcp::requires_session_device(tool) {
-                    s.had_device_session = true;
-                }
+                self.session().device_binding.on_tool_succeeded(tool);
             }
             if forward_output {
                 let _ = self.tx.send(v.to_string());
@@ -671,7 +647,7 @@ mod tests {
         use tokio::io::BufReader;
         let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
         let socket = temp.path().join("daemon.sock");
-        let daemon = ictl_daemon::protocol::ipc::Listener::bind(&socket).unwrap();
+        let daemon = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
         // a daemon that knows one active task, with the token `good`
         tokio::spawn(async move {
             while let Ok((mut peer, _)) = daemon.accept().await {
@@ -1179,7 +1155,7 @@ mod tests {
 
         let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
         let socket = temp.path().join("daemon.sock");
-        let daemon_listener = ictl_daemon::protocol::ipc::Listener::bind(&socket).unwrap();
+        let daemon_listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
         let active_dev = Arc::new(Mutex::new(("PHONE-A".to_owned(), "iPhone".to_owned(), "usb:1".to_owned())));
         let active_dev_srv = active_dev.clone();
         let tap_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1517,7 +1493,7 @@ mod tests {
             socket: &Path,
             active_dev: Arc<Mutex<(String, String, String)>>,
         ) -> (tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
-            let listener = ictl_daemon::protocol::ipc::Listener::bind(socket).unwrap();
+            let listener = ictl_protocol::ipc::Listener::bind(socket).unwrap();
             let taps = Arc::new(AtomicUsize::new(0));
             let taps_srv = taps.clone();
             let handle = tokio::spawn(async move {

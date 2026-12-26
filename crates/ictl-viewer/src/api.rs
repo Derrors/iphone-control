@@ -59,7 +59,7 @@ const SIGNED_IN_TIMEOUT: Duration = Duration::from_secs(2);
 /// or automatically after an unplug. The page notices `udid` changing and moves its picture and panels over; until
 /// then its actions carry the old UDID and are refused, never sent to a phone the user isn't looking at
 pub(super) async fn info(ctx: &Ctx) -> Result<Value, String> {
-    let s = crate::daemon_snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
+    let s = ictl_protocol::daemon_snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
     Ok(info_from_snapshot(ctx, &s))
 }
 
@@ -128,7 +128,7 @@ fn elsewhere_json(e: &ictl_protocol::Elsewhere) -> Value {
 /// `{ state, last_error?, claimed_by?, device: { name, model, model_name, family, ios, udid }, auto_unlock, devices, fixed, auto, no_auto, no_switch }`:
 /// with [`devices`]'s list too (the same snapshot), so the device panel asks one request less each round
 pub(super) async fn daemon(ctx: &Ctx) -> Result<Value, String> {
-    let s = crate::daemon_snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
+    let s = ictl_protocol::daemon_snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
     let signed_in = check_signed_in(ctx, SIGNED_IN_TIMEOUT).await.unwrap_or(false);
     Ok(daemon_from_snapshot_sync(&s, signed_in))
 }
@@ -169,7 +169,7 @@ pub(super) fn daemon_from_snapshot_sync(s: &ictl_protocol::DaemonSnapshot, signe
 
 /// `{ devices: [{ udid, name, model, model_name, family, ios, controlled, elsewhere? }], fixed, auto, no_auto, no_switch }`
 pub(super) async fn devices(ctx: &Ctx) -> Result<Value, String> {
-    let s = crate::daemon_snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
+    let s = ictl_protocol::daemon_snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
     Ok(devices_of(&s))
 }
 
@@ -203,14 +203,14 @@ async fn resolve_target_udid(ctx: &Ctx, expected_udid: Option<&str>) -> Result<O
     if let Some(want) = expected_udid.filter(|u| !u.is_empty()) {
         return Ok(Some(want.to_owned()));
     }
-    let snap = crate::daemon_snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
+    let snap = ictl_protocol::daemon_snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
     Ok(snap.device.map(|d| d.udid))
 }
 
 /// `{ wda_ready, locked, foreground, foreground_id, width, height, route }`
 pub(super) async fn status(ctx: &Arc<Ctx>, expected_udid: Option<&str>) -> Result<Value, String> {
     // Determine target device first so `Request::Status` is bound to the exact same UDID used for `route` and `app_name`.
-    let snap = crate::daemon_snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
+    let snap = ictl_protocol::daemon_snapshot(&ctx.socket).await.map_err(|e| e.to_string())?;
     let dev = snap.device.as_ref();
     let udid = dev.map(|d| d.udid.as_str()).unwrap_or_default();
     if let Some(want) = expected_udid.filter(|u| !u.is_empty())

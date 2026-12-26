@@ -468,14 +468,14 @@ pub async fn task_check(socket: &std::path::Path, token: &str) -> Result<String,
     }
 }
 
-/// Fetches and decodes the typed [`crate::DaemonSnapshot`] from `socket` (`Request::Daemon`).
+/// Default timeout for [`daemon_snapshot`] queries (3 minutes, matching CLI / viewer / updater).
+pub const SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Decodes a [`Response`] to [`Request::Daemon`] into a typed [`crate::DaemonSnapshot`].
 /// Returns `Ok(Ok(snapshot))` on success, `Ok(Err(message))` if the daemon replied with an error or
-/// unexpected response, and `Err(io::Error)` on transport or JSON decode failure.
-pub async fn snapshot(
-    socket: &std::path::Path,
-    timeout: Option<std::time::Duration>,
-) -> std::io::Result<Result<crate::DaemonSnapshot, String>> {
-    match call(socket, &Request::Daemon, timeout).await? {
+/// unexpected response, and `Err(io::Error)` (`InvalidData`) on JSON decode failure.
+pub fn decode_snapshot(resp: Response) -> std::io::Result<Result<crate::DaemonSnapshot, String>> {
+    match resp {
         Response::Text { text, .. } => {
             serde_json::from_str(&text).map(Ok).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
         }
@@ -484,6 +484,30 @@ pub async fn snapshot(
             Ok(Err(ictl_l10n::tr!("守护进程返回了意外的响应", "The daemon sent an unexpected response").into()))
         }
     }
+}
+
+/// Fetches and decodes the typed [`crate::DaemonSnapshot`] from `socket` (`Request::Daemon`).
+/// Returns `Ok(Ok(snapshot))` on success, `Ok(Err(message))` if the daemon replied with an error or
+/// unexpected response, and `Err(io::Error)` on transport or JSON decode failure.
+pub async fn snapshot(
+    socket: &std::path::Path,
+    timeout: Option<std::time::Duration>,
+) -> std::io::Result<Result<crate::DaemonSnapshot, String>> {
+    decode_snapshot(call(socket, &Request::Daemon, timeout).await?)
+}
+
+/// Fetches and decodes the typed [`crate::DaemonSnapshot`] from `socket` with a caller-specified timeout,
+/// flattening daemon-reported errors into `io::Error::other`.
+pub async fn daemon_snapshot_timeout(
+    socket: &std::path::Path,
+    timeout: std::time::Duration,
+) -> std::io::Result<crate::DaemonSnapshot> {
+    snapshot(socket, Some(timeout)).await?.map_err(std::io::Error::other)
+}
+
+/// Fetches and decodes the typed [`crate::DaemonSnapshot`] from `socket` with [`SNAPSHOT_TIMEOUT`] (3 minutes).
+pub async fn daemon_snapshot(socket: &std::path::Path) -> std::io::Result<crate::DaemonSnapshot> {
+    daemon_snapshot_timeout(socket, SNAPSHOT_TIMEOUT).await
 }
 
 /// Recent tasks ([`Request::TaskList`])
@@ -648,5 +672,27 @@ mod tests {
         assert_eq!(stream_err.kind(), std::io::ErrorKind::InvalidData);
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn decode_snapshot_maps_text_error_image_and_invalid_json() {
+        let valid = decode_snapshot(Response::text(r#"{"state":{"state":"ready"}}"#)).unwrap().unwrap();
+        assert_eq!(valid.state, crate::DeviceState::Ready);
+
+        let err_msg = decode_snapshot(Response::error("busy")).unwrap().unwrap_err();
+        assert_eq!(err_msg, "busy");
+
+        let unexpected = decode_snapshot(Response::Image {
+            jpeg_base64: String::new(),
+            caption: String::new(),
+            geometry: None,
+            device: None,
+        })
+        .unwrap()
+        .unwrap_err();
+        assert!(!unexpected.is_empty());
+
+        let bad_json = decode_snapshot(Response::text("{not json")).unwrap_err();
+        assert_eq!(bad_json.kind(), std::io::ErrorKind::InvalidData);
     }
 }

@@ -11,17 +11,17 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use ictl_daemon::protocol::{TaskEvent, TaskInfo, TaskOpened};
+use ictl_protocol::{TaskEvent, TaskInfo, TaskOpened};
 use serde_json::{Value, json};
 
 /// The viewer's login token for `task run --url`
-pub const LOGIN_ENV: &str = ictl_daemon::protocol::env::VIEWER_TOKEN;
+pub const LOGIN_ENV: &str = ictl_protocol::env::VIEWER_TOKEN;
 /// Given to the command: the viewer it works through
-pub const URL_ENV: &str = ictl_daemon::protocol::env::URL;
+pub const URL_ENV: &str = ictl_protocol::env::URL;
 /// Given to the command: the viewer's MCP endpoint, for an agent that connects by URL
-pub const MCP_URL_ENV: &str = ictl_daemon::protocol::env::MCP_URL;
+pub const MCP_URL_ENV: &str = ictl_protocol::env::MCP_URL;
 /// Given to the command when `--ca` was: the certificate to trust
-pub const CA_ENV: &str = ictl_daemon::protocol::env::CA;
+pub const CA_ENV: &str = ictl_protocol::env::CA;
 
 /// A viewer on another machine
 pub struct Remote {
@@ -167,7 +167,7 @@ impl Remote {
     pub async fn finish(&self, token: &str, ok: bool, summary: &str) -> anyhow::Result<()> {
         let r = self
             .post("/api/agent/tasks/finish", &json!({"ok": ok, "summary": summary}))
-            .header(ictl_daemon::protocol::TASK_TOKEN_HEADER, token)
+            .header(ictl_protocol::TASK_TOKEN_HEADER, token)
             .timeout(Duration::from_secs(15))
             .send()
             .await

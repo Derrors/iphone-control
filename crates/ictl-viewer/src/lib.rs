@@ -73,23 +73,6 @@ pub fn no_signed_in() -> SignedInCheck {
     Arc::new(|_| Box::pin(async { false }))
 }
 
-/// Fetches a typed daemon snapshot over the control socket with a caller-specified timeout.
-pub(crate) async fn daemon_snapshot_timeout(
-    socket: &Path,
-    timeout: Duration,
-) -> anyhow::Result<ictl_protocol::DaemonSnapshot> {
-    match ictl_protocol::snapshot(socket, Some(timeout)).await {
-        Ok(Ok(s)) => Ok(s),
-        Ok(Err(msg)) => anyhow::bail!("{msg}"),
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// Fetches a typed daemon snapshot over the control socket (3-minute bound).
-pub(crate) async fn daemon_snapshot(socket: &Path) -> anyhow::Result<ictl_protocol::DaemonSnapshot> {
-    daemon_snapshot_timeout(socket, Duration::from_secs(180)).await
-}
-
 /// The control page, put together from `web/` by build.rs
 const PAGE: &str = include_str!(concat!(env!("OUT_DIR"), "/viewer.html"));
 const MAX_BODY: usize = 16 * 1024;
@@ -366,7 +349,7 @@ pub async fn run(
     // fine: the daemon may still be starting (started together with this at login), and with several devices
     // connected it is the one that picks. Ask the daemon's snapshot only, never falling back to enumerating USB
     // directly from the viewer
-    let udid = match daemon_snapshot(socket).await {
+    let udid = match ictl_protocol::daemon_snapshot(socket).await {
         Ok(s) => s.device.map(|d| d.udid).or(s.pinned).unwrap_or_default(),
         Err(e) => {
             eprintln!(

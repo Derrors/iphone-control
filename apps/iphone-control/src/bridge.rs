@@ -68,7 +68,7 @@ async fn bridge_conn(mut client: tokio::net::TcpStream, socket: &Path, udid: &st
             return Ok(());
         }
     }
-    let mut remote = match ictl_daemon::protocol::open_wda_forward(socket, udid).await? {
+    let mut remote = match ictl_protocol::open_wda_forward(socket, udid).await? {
         Ok(r) => r,
         Err(why) => {
             let body = format!("{why}\n");

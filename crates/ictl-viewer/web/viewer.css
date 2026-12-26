@@ -819,3 +819,6 @@ button.nav-device:disabled { cursor: default; }
   *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
   .spin { animation: none !important; }
 }
+/* the picture has the focus: the computer's keyboard types on the device */
+.stage:focus, .stage:focus-visible { outline: none; }
+#frame:has(> #stage:focus), #frame:has(#stage:focus) { outline: 2px solid #38bdf8; outline-offset: 3px; }

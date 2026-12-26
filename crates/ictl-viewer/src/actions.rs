@@ -179,6 +179,8 @@ pub(super) fn action(name: &str, b: &Value) -> Option<Request> {
             x: num("x").unwrap_or(0.0),
             y: num("y").unwrap_or(0.0),
         },
+        // the daemon checks how many there are and that the usages name keys
+        "keys" => Request::Keys { keys: serde_json::from_value(b.get("keys")?.clone()).ok()? },
         "launch_app" => Request::LaunchApp { app: text("app")?.trim().to_owned() },
         "terminate_app" => Request::TerminateApp { app: text("app")?.trim().to_owned() },
         "open_url" => Request::OpenUrl { url: text("url")?.trim().to_owned() },

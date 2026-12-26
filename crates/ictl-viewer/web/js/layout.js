@@ -31,6 +31,7 @@ function syncInert() {
   $('#dev-toggle').setAttribute('aria-expanded', String(!$('#pane-dev').inert));
   $('#pane-agent').inert = mqTabs.matches && S.view !== 'agent';
   $('#pane-stage').inert = mqTabs.matches && S.view !== 'screen';
+  if ($('#pane-stage').inert && typeof setKeyCapture === 'function') setKeyCapture(false);
 }
 function setView(v) {
   S.view = v; shell.dataset.view = v;

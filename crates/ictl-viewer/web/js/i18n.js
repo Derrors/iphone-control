@@ -44,7 +44,13 @@ Object.assign(EN, {
   '服务断开': 'Daemon offline',
   '守护进程连接已断开': 'Disconnected from daemon',
   '最后成功采样': 'Last successful sample',
-  '标签页在后台 · 画面已暂停': 'Tab in background · picture paused'
+  '标签页在后台 · 画面已暂停': 'Tab in background · picture paused',
+  '设备实时画面：单击轻点，拖动或滚动滚轮滑动，按住长按，聚焦后可直通物理键盘': 'Live device screen: click to tap, drag or scroll to swipe, press and hold for long press, focus to type directly with a physical keyboard',
+  '点画面直通物理键盘': 'Click screen for keyboard',
+  '物理键盘直通中 · Esc 退出': 'Keyboard live · Esc to exit',
+  '点击画面或此按钮启用物理键盘直通（iOS 27+），Esc 退出；保留浏览器标签页快捷键（如 Ctrl/Cmd+R/T/W/L/Tab），常用编辑键（Ctrl/Cmd+A/C/X/V/Z 与方向/删改）直通手机，输入法组字请用上方文字输入框': 'Click the screen or this button to pass through physical keys (iOS 27+), Esc to exit; browser tab shortcuts (such as Ctrl/Cmd+R/T/W/L/Tab) stay with the browser while common editing chords (Ctrl/Cmd+A/C/X/V/Z, arrows, delete) go to the phone. Use the text box above for IME composition.',
+  '正在直通物理键盘到手机：按 Esc 或点击此处退出；保留浏览器标签页快捷键，输入法组字请用上方文字输入框': 'Physical keyboard is active for the phone: press Esc or click here to exit; browser tab shortcuts stay with the browser, and IME composition uses the text box above.',
+  '输入法组字请使用下方文字输入框': 'Use the text box below for IME composition'
 });
 function tr(zh) { return LANG === 'en' ? (EN[zh] ?? zh) : zh; }
 /* 静态标记里的文字和提示（aria-label、title、placeholder、alt）开始时译一次 */
@@ -76,7 +82,7 @@ language.addEventListener('change', () => {
  *   GET  /stream                  → WebDriverAgent 的 MJPEG 画面
  *   GET  /api/info                → { width, height, udid, device, warning?, tasks? }  // ?tasks=1 时带上任务列表（同 GET /api/agent/tasks 的 tasks）
  *   GET  /api/events              SSE：info | daemon | status | tasks | offline（有订阅者时按需采样并仅在变化时推送）
- *   POST /api/tap | swipe | long_press | type | button | launch_app | terminate_app | open_url | tap_element | wait_for
+ *   POST /api/tap | swipe | long_press | type | keys | button | launch_app | terminate_app | open_url | tap_element | wait_for
  *                                 → { ok, message }
  *
  * 设备面板：

@@ -3751,3 +3751,124 @@ async fn open_streams_close_immediately_when_cookie_or_bearer_token_is_renewed_o
     .await;
     assert!(removed_bearer_resp.starts_with("HTTP/1.1 401"), "removed tv bearer must be 401: {removed_bearer_resp}");
 }
+
+#[tokio::test]
+async fn keys_action_validates_chords_requires_explicit_device_and_rejects_readonly() {
+    use ictl_protocol::{KeyChord, MAX_KEYS};
+
+    // 1. `action("keys", ...)` validates 1..=MAX_KEYS chords and `KeyChord::is_valid()`.
+    assert_eq!(
+        action(
+            "keys",
+            &json!({"keys": [{"key": 0x04}, {"key": 0x06, "modifiers": [0xE3]}, {"key": 0x1D, "modifiers": [0xE1, 0xE3]}]})
+        ),
+        Some(Request::Keys {
+            keys: vec![
+                KeyChord { key: 0x04, modifiers: vec![] },
+                KeyChord { key: 0x06, modifiers: vec![0xE3] },
+                KeyChord { key: 0x1D, modifiers: vec![0xE1, 0xE3] },
+            ]
+        })
+    );
+    let max_batch: Vec<Value> = (0..MAX_KEYS).map(|_| json!({"key": 0x04})).collect();
+    assert!(
+        matches!(action("keys", &json!({"keys": max_batch})), Some(Request::Keys { keys }) if keys.len() == MAX_KEYS)
+    );
+    let over_batch: Vec<Value> = (0..=MAX_KEYS).map(|_| json!({"key": 0x04})).collect();
+    for bad in [
+        json!({}),
+        json!({"keys": "a"}),
+        json!({"keys": []}),
+        json!({"keys": over_batch}),
+        json!({"keys": [{"key": 0x03}]}),
+        json!({"keys": [{"key": 0xE8}]}),
+        json!({"keys": [{"key": 0x04, "modifiers": [0x05]}]}),
+        json!({"keys": [{"key": 0xE1, "modifiers": [0xE1]}]}),
+        json!({"keys": [{"key": 0x04, "modifiers": [0xE1, 0xE1]}]}),
+        json!({"keys": [{"key": -1}]}),
+    ] {
+        assert_eq!(action("keys", &bad), None, "expected None for invalid keys payload: {bad}");
+    }
+
+    // 2. `post("keys", ...)` returns 400 on invalid payloads, 409 when `X-Ictl-Device` is missing/blank
+    //    (even when `ctx.udid` holds another device), and forwards `Request::Keys` bound to `expect_udid`.
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let daemon = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+    let mut ctx = test_ctx(temp.path(), &socket);
+    let owner_tok = "owner-keys-tok".to_owned();
+    let view_tok = "view-keys-tok".to_owned();
+    ctx.port = 8202;
+    ctx.auth = Some(auth::Auth::fixed(
+        vec![
+            auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: owner_tok.clone(), created: 0 },
+            auth::Entry { name: "tv".into(), role: auth::Role::View, token: view_tok.clone(), created: 0 },
+        ],
+        8202,
+    ));
+    let ctx = Arc::new(ctx);
+    *ctx.udid.lock().unwrap() = "other-device".into();
+
+    let valid_body = json!({"keys": [{"key": 0x04, "modifiers": [0xE1]}, {"key": 0x28}]});
+    assert_eq!(post(&ctx, "keys", &json!({"keys": []}), Some("phone"), routes::Caller::default()).await.0, 400);
+    assert_eq!(
+        post(&ctx, "keys", &json!({"keys": [{"key": 0x03}]}), Some("phone"), routes::Caller::default()).await.0,
+        400
+    );
+    for missing in [None, Some(""), Some("   ")] {
+        assert_eq!(
+            post(&ctx, "keys", &valid_body, missing, routes::Caller::default()).await.0,
+            409,
+            "missing/blank device header ({missing:?}) must be 409"
+        );
+    }
+
+    let ((code, resp), req) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            post(&ctx, "keys", &valid_body, Some(" phone "), routes::Caller::default()),
+            reply_to_action(&daemon, Response::text(""))
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, 200);
+    assert_eq!(resp["ok"], true);
+    assert_eq!(req["op"], "keys");
+    assert_eq!(req["expect_udid"], "phone");
+    assert_eq!(req["watched"], true);
+    assert!(req.get("expect_view").is_none());
+    assert_eq!(req["keys"], json!([{"key": 4, "modifiers": [225]}, {"key": 40}]));
+
+    // 3. Full HTTP stack: read-only token is rejected with 403 before touching the daemon;
+    //    operate token with `X-Ictl-Device` succeeds with 200 and forwards `expect_udid`.
+    let body_str = serde_json::to_string(&valid_body).unwrap();
+    let ro_resp = exchange(
+        &ctx,
+        format!(
+            "POST /api/keys HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nAuthorization: Bearer {view_tok}\r\n\
+             Content-Type: application/json\r\nX-Ictl-Device: phone\r\nContent-Length: {}\r\n\r\n{body_str}",
+            body_str.len()
+        ),
+    )
+    .await;
+    assert!(ro_resp.starts_with("HTTP/1.1 403"), "read-only token must get 403 on /api/keys: {ro_resp}");
+
+    let (op_resp, http_req) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            exchange(
+                &ctx,
+                format!(
+                    "POST /api/keys HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nAuthorization: Bearer {owner_tok}\r\n\
+                     Content-Type: application/json\r\nX-Ictl-Device: phone-http\r\nContent-Length: {}\r\n\r\n{body_str}",
+                    body_str.len()
+                ),
+            ),
+            reply_to_action(&daemon, Response::text(""))
+        )
+    })
+    .await
+    .unwrap();
+    assert!(op_resp.starts_with("HTTP/1.1 200"), "operate token must get 200 on /api/keys: {op_resp}");
+    assert_eq!(http_req["op"], "keys");
+    assert_eq!(http_req["expect_udid"], "phone-http");
+}

@@ -24,6 +24,15 @@ By default the viewer listens on `127.0.0.1:8200` only (change the port with `--
 
 Tokens are kept in `viewer-tokens.json` in the data directory (0600). A token is a key: don't paste it into chats or configuration that gets shared.
 
+## Live physical keyboard passthrough (iOS 27+)
+
+On iOS 27 and later with an operating token, you can type directly onto the phone from your computer's physical keyboard (`POST /api/keys` → `Request::Keys` over CoreDevice HID, including the lock-screen passcode):
+
+- **Activate and exit**: click the live phone screen or the "Click screen for keyboard" pill below it to start capturing (the bezel highlights and the pill shows "Keyboard live · Esc to exit"). Pressing `Esc`, clicking the pill again, focusing another control, switching devices, or opening a modal dialog immediately ends capture and clears any pending key queue; pressing `Esc` to leave capture does not accidentally close the right-hand device drawer.
+- **IME and text box**: IME composition events (`isComposing` / `keyCode 229`) are never split into raw HID keys; use the text input box below the screen for CJK or composed text.
+- **Modifiers and browser shortcuts**: modifiers map directly to USB HID usages (`Ctrl` → `0xE0` Control, `Shift` → `0xE1` Shift, `Alt/Option` → `0xE2` Option, `Cmd/Meta` → `0xE3` Command), and bare modifier presses never emit standalone chords. Browser/system shortcuts (such as `Ctrl/Cmd + R/T/W/L/Tab/N/Q/1–9`, `F5/F11/F12`, `Alt+Tab`) stay with the browser, while common editing chords (`Ctrl/Cmd + A/C/X/V/Z`, `Shift+Z`, arrows, backspace/delete, enter) pass through to the phone.
+- **Guards and ordering**: keys are never captured while typing in page inputs, under a read-only token, while an AI task is running without takeover, or during handoff/device switches; rapid typing drains through a single-flight ordered micro-batch queue (up to 64 chords per request) so keystrokes never arrive out of order.
+
 ## Tokens: named and read-only
 
 The first token, `owner`, may do everything. Add named tokens, one per person or device, say:

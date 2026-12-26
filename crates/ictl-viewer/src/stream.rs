@@ -42,7 +42,7 @@ pub(super) async fn picture(ctx: Arc<Ctx>, head: &Head, feed: Option<FeedGuard>)
                 let acks = ctx.acks.clone();
                 octet_stream(lang, move |pipe| async move {
                     let _feed = feed;
-                    ictl_video::device::serve(src, w, acks, pipe).await;
+                    ictl_video::device::serve(src, w, acks, pipe.into_bytes_sink()).await;
                 })
             }
         };
@@ -111,7 +111,7 @@ pub(super) async fn picture(ctx: Arc<Ctx>, head: &Head, feed: Option<FeedGuard>)
             let acks = ctx.acks.clone();
             return octet_stream(lang, move |pipe| async move {
                 let _feed = feed;
-                ictl_video::transcode::serve_subscriber(sub, acks, pipe).await;
+                ictl_video::transcode::serve_subscriber(sub, acks, pipe.into_bytes_sink()).await;
             });
         }
         _ => return reply(502, "text/plain", "device feed unavailable"),
@@ -122,7 +122,7 @@ pub(super) async fn picture(ctx: Arc<Ctx>, head: &Head, feed: Option<FeedGuard>)
             let qp = if low { enc.qp().max(ictl_video::LOW_BANDWIDTH_QP) } else { enc.qp() };
             octet_stream(lang, move |pipe| async move {
                 let _feed = feed;
-                ictl_video::serve(enc, qp, acks, remote, pipe).await;
+                ictl_video::serve(enc, qp, acks, remote, pipe.into_bytes_sink()).await;
             })
         }
         None => stream(

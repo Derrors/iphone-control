@@ -18,11 +18,12 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::{Bytes, BytesMut};
 use ictl_protocol::{SCREEN_KEYFRAME, ScreenMsg};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use super::{AbortOnDrop, Acks, Flow, QUEUE, STREAM_IDLE, message, send_video};
+use super::{AbortOnDrop, Acks, Flow, QUEUE, STREAM_IDLE, VideoSink, message, send_video};
 
 /// Initial keyframe request interval while a lagging page drops frames
 const ASK_MIN: Duration = Duration::from_millis(500);
@@ -84,30 +85,53 @@ pub async fn open(
     }
 }
 
+/// Reads the body of one daemon screen message directly into a single `BytesMut` pre-prefixed with the 5-byte
+/// viewer wire header (`[wire_kind, len_be32]`), freezing into [`Bytes`] so Info/Key/Delta frames travel straight to
+/// [`VideoSink`] with zero extra allocation or payload copying. Returns `None` on oversize (`> MAX_MESSAGE`) or EOF.
+async fn read_framed_body<R: AsyncRead + Unpin>(src: &mut R, head: [u8; 5]) -> Option<Bytes> {
+    let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+    if len > MAX_MESSAGE {
+        return None;
+    }
+    let wire_kind = match ScreenMsg::from_byte(head[0]) {
+        Some(ScreenMsg::Config) => 0,
+        Some(ScreenMsg::Key) => 1,
+        Some(ScreenMsg::Delta) => 2,
+        Some(ScreenMsg::Info) => 3,
+        None => head[0],
+    };
+    let mut buf = BytesMut::zeroed(5 + len);
+    buf[0] = wire_kind;
+    buf[1..5].copy_from_slice(&head[1..5]);
+    src.read_exact(&mut buf[5..]).await.ok()?;
+    Some(buf.freeze())
+}
+
 /// Passes the stream to `client` until either ends. The HTTP head is already sent
 pub async fn serve(
     mut src: tokio::io::BufReader<ictl_protocol::ipc::OwnedReadHalf>,
     mut daemon_w: ictl_protocol::ipc::OwnedWriteHalf,
     acks: Arc<Acks>,
-    client: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    client: impl VideoSink,
 ) {
     let (ack_guard, mut acked) = acks.register();
     let mut flow = Flow::default();
 
     // messages from the daemon, read on their own so a slow page never stalls the daemon's side
-    let (msg_tx, mut msgs) = mpsc::channel::<(u8, Vec<u8>)>(8);
+    let (msg_tx, mut msgs) = mpsc::channel::<(ScreenMsg, Bytes)>(8);
     let reader = tokio::spawn(async move {
         loop {
             let mut head = [0u8; 5];
             if src.read_exact(&mut head).await.is_err() {
                 return;
             }
-            let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
-            if len > MAX_MESSAGE {
+            let Some(frame) = read_framed_body(&mut src, head).await else {
                 return;
-            }
-            let mut body = vec![0u8; len];
-            if src.read_exact(&mut body).await.is_err() || msg_tx.send((head[0], body)).await.is_err() {
+            };
+            let Some(kind) = ScreenMsg::from_byte(head[0]) else {
+                continue;
+            };
+            if msg_tx.send((kind, frame)).await.is_err() {
                 return;
             }
         }
@@ -126,11 +150,11 @@ pub async fn serve(
         tokio::select! {
             _ = out_tx.closed() => return,
             m = msgs.recv() => {
-                let Some((kind, body)) = m else { return };
+                let Some((kind, frame)) = m else { return };
                 let now = Instant::now();
-                match ScreenMsg::from_byte(kind) {
-                    Some(ScreenMsg::Config) => {
-                        let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&body) else { continue };
+                match kind {
+                    ScreenMsg::Config => {
+                        let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&frame[5..]) else { continue };
                         v["stream"] = ack_guard.id.clone().into();
                         v["annexb"] = true.into();
                         v["description"] = "".into();
@@ -141,14 +165,13 @@ pub async fn serve(
                             return;
                         }
                     }
-                    Some(ScreenMsg::Info) => {
-                        let m = message(3, &body);
-                        flow.sent(m.len(), now);
-                        if out_tx.send(m).await.is_err() {
+                    ScreenMsg::Info => {
+                        flow.sent(frame.len(), now);
+                        if out_tx.send(frame).await.is_err() {
                             return;
                         }
                     }
-                    Some(k @ (ScreenMsg::Key | ScreenMsg::Delta)) => {
+                    k @ (ScreenMsg::Key | ScreenMsg::Delta) => {
                         let key = k == ScreenMsg::Key;
                         // frames were dropped: only a keyframe continues the picture
                         if need_key && !key {
@@ -157,10 +180,9 @@ pub async fn serve(
                             }
                             continue;
                         }
-                        let m = message(if key { 1 } else { 2 }, &body);
                         // the page is behind (or frames already wait): this one waits too, a while
                         if flow.behind(now) || !held.is_empty() {
-                            held.push(m, key, now);
+                            held.push(frame, key, now);
                             if held.expired(now) {
                                 held.clear();
                                 need_key = true;
@@ -172,7 +194,7 @@ pub async fn serve(
                             }
                             continue;
                         }
-                        match send(&out_tx, &mut flow, m, now) {
+                        match send(&out_tx, &mut flow, frame, now) {
                             Sent::Yes => {
                                 if key {
                                     need_key = false;
@@ -183,7 +205,6 @@ pub async fn serve(
                             Sent::Closed => return,
                         }
                     }
-                    None => {}
                 }
             }
             r = acked.changed() => {
@@ -242,9 +263,9 @@ enum FlushOutcome {
 }
 
 async fn flush_held(
-    out: &mpsc::Sender<Vec<u8>>,
+    out: &mpsc::Sender<Bytes>,
     flow: &mut Flow,
-    frames: Vec<(Vec<u8>, bool)>,
+    frames: Vec<(Bytes, bool)>,
     timeout: Duration,
 ) -> FlushOutcome {
     let deadline = tokio::time::Instant::now() + timeout;
@@ -265,7 +286,7 @@ async fn flush_held(
     FlushOutcome::Flushed { delivered_key }
 }
 
-fn send(out: &mpsc::Sender<Vec<u8>>, flow: &mut Flow, m: Vec<u8>, now: Instant) -> Sent {
+fn send(out: &mpsc::Sender<Bytes>, flow: &mut Flow, m: Bytes, now: Instant) -> Sent {
     let len = m.len();
     match out.try_send(m) {
         Ok(()) => {
@@ -280,7 +301,7 @@ fn send(out: &mpsc::Sender<Vec<u8>>, flow: &mut Flow, m: Vec<u8>, now: Instant) 
 /// Frames waiting for a page that is a little behind ([`HOLD`]): a keyframe makes those before it needless
 #[derive(Default)]
 struct Hold {
-    frames: Vec<(Vec<u8>, bool)>,
+    frames: Vec<(Bytes, bool)>,
     bytes: usize,
     since: Option<Instant>,
 }
@@ -290,7 +311,7 @@ impl Hold {
         self.frames.is_empty()
     }
 
-    fn push(&mut self, m: Vec<u8>, key: bool, now: Instant) {
+    fn push(&mut self, m: Bytes, key: bool, now: Instant) {
         if key {
             self.clear();
         }
@@ -315,7 +336,7 @@ impl Hold {
         self.since.map(|t| t + HOLD)
     }
 
-    fn take(&mut self) -> Vec<(Vec<u8>, bool)> {
+    fn take(&mut self) -> Vec<(Bytes, bool)> {
         let f = std::mem::take(&mut self.frames);
         self.clear();
         f
@@ -332,17 +353,17 @@ mod tests {
         let t0 = Instant::now();
         let mut h = Hold::default();
         assert!(h.deadline().is_none());
-        h.push(vec![2; 100], false, t0);
-        h.push(vec![2; 100], false, t0 + Duration::from_millis(40));
+        h.push(Bytes::from(vec![2; 100]), false, t0);
+        h.push(Bytes::from(vec![2; 100]), false, t0 + Duration::from_millis(40));
         assert!(!h.expired(t0 + Duration::from_millis(390)));
         assert!(h.expired(t0 + HOLD));
         assert_eq!(h.deadline(), Some(t0 + HOLD));
-        h.push(vec![1; 50], true, t0 + Duration::from_millis(100));
+        h.push(Bytes::from(vec![1; 50]), true, t0 + Duration::from_millis(100));
         assert_eq!(h.frames.len(), 1, "the keyframe alone");
         assert_eq!(h.deadline(), Some(t0 + Duration::from_millis(100) + HOLD), "and it waits from now");
         assert_eq!(h.take().len(), 1);
         assert!(h.is_empty() && h.bytes == 0);
-        h.push(vec![2; HOLD_BYTES + 1], false, t0);
+        h.push(Bytes::from(vec![2; HOLD_BYTES + 1]), false, t0);
         assert!(h.expired(t0), "too much waiting");
     }
 
@@ -381,7 +402,7 @@ mod tests {
         let (out_tx, mut out_rx) = mpsc::channel(QUEUE);
         let mut flow = Flow::default();
         let count = QUEUE * 2 + 4; // 20 frames > QUEUE (8)
-        let frames: Vec<(Vec<u8>, bool)> = (0..count).map(|i| (vec![i as u8; 16], i == 0)).collect();
+        let frames: Vec<(Bytes, bool)> = (0..count).map(|i| (Bytes::from(vec![i as u8; 16]), i == 0)).collect();
         let reader = tokio::spawn(async move {
             let mut got = Vec::new();
             while let Some(m) = out_rx.recv().await {
@@ -395,7 +416,7 @@ mod tests {
         let got = reader.await.unwrap();
         assert_eq!(got.len(), count);
         for (i, m) in got.iter().enumerate() {
-            assert_eq!(m, &vec![i as u8; 16], "frame {i} arrived in order");
+            assert_eq!(m.as_ref(), vec![i as u8; 16].as_slice(), "frame {i} arrived in order");
         }
     }
 
@@ -404,7 +425,7 @@ mod tests {
         let (out_tx, out_rx) = mpsc::channel(QUEUE);
         drop(out_rx);
         let mut flow = Flow::default();
-        let frames = vec![(vec![1u8; 8], true)];
+        let frames = vec![(Bytes::from(vec![1u8; 8]), true)];
         let outcome = tokio::time::timeout(
             Duration::from_millis(200),
             flush_held(&out_tx, &mut flow, frames, Duration::from_secs(10)),
@@ -419,7 +440,7 @@ mod tests {
         let (out_tx, _out_rx) = mpsc::channel(QUEUE);
         let mut flow = Flow::default();
         // More frames than QUEUE with a consumer that never reads: flush must hit timeout instead of hanging.
-        let frames: Vec<(Vec<u8>, bool)> = (0..=QUEUE).map(|i| (vec![i as u8; 8], i == 0)).collect();
+        let frames: Vec<(Bytes, bool)> = (0..=QUEUE).map(|i| (Bytes::from(vec![i as u8; 8]), i == 0)).collect();
         let outcome = tokio::time::timeout(
             Duration::from_secs(1),
             flush_held(&out_tx, &mut flow, frames, Duration::from_millis(50)),
@@ -427,5 +448,52 @@ mod tests {
         .await
         .expect("stalled flush must terminate at timeout");
         assert_eq!(outcome, FlushOutcome::TimedOut);
+    }
+
+    /// P-2: `read_framed_body` builds the exact 5-byte viewer wire header + payload in one `BytesMut::freeze()`
+    /// allocation, matches `message(kind, payload)` byte-for-byte across empty and multi-byte payloads, and enforces
+    /// `MAX_MESSAGE` and EOF truncation bounds.
+    #[tokio::test]
+    async fn read_framed_body_matches_message_format_and_enforces_max_message_bound() {
+        for (msg_kind, wire_kind, payload) in [
+            (ScreenMsg::Config as u8, 0u8, b"{\"codec\":\"hev1\"}".as_slice()),
+            (ScreenMsg::Key as u8, 1u8, &[0x00, 0x00, 0x00, 0x01, 0x40][..]),
+            (ScreenMsg::Delta as u8, 2u8, &[0xAB; 300][..]),
+            (ScreenMsg::Info as u8, 3u8, b"{\"rotation\":90}".as_slice()),
+            (ScreenMsg::Delta as u8, 2u8, b"".as_slice()),
+        ] {
+            let mut head = [0u8; 5];
+            head[0] = msg_kind;
+            head[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+            let mut cursor = std::io::Cursor::new(payload);
+            let frame = read_framed_body(&mut cursor, head).await.expect("valid frame");
+            let expected = message(wire_kind, payload);
+            assert_eq!(frame, expected, "kind={msg_kind}, len={}", payload.len());
+            assert_eq!(frame.len(), 5 + payload.len());
+            assert_eq!(&frame[5..], payload);
+        }
+
+        // Exact MAX_MESSAGE boundary succeeds; MAX_MESSAGE + 1 must be rejected even against a stream with infinite bytes.
+        let mut exact_max = [0u8; 5];
+        exact_max[0] = ScreenMsg::Key as u8;
+        exact_max[1..5].copy_from_slice(&(MAX_MESSAGE as u32).to_be_bytes());
+        let mut inf = tokio::io::repeat(0x55);
+        let max_frame = read_framed_body(&mut inf, exact_max).await.expect("exact MAX_MESSAGE must succeed");
+        assert_eq!(max_frame.len(), 5 + MAX_MESSAGE);
+        assert_eq!(&max_frame[..5], &exact_max);
+        assert_eq!(max_frame[5], 0x55);
+        assert_eq!(max_frame[5 + MAX_MESSAGE - 1], 0x55);
+
+        let mut over = [0u8; 5];
+        over[0] = ScreenMsg::Key as u8;
+        over[1..5].copy_from_slice(&((MAX_MESSAGE as u32) + 1).to_be_bytes());
+        assert!(read_framed_body(&mut inf, over).await.is_none(), "> MAX_MESSAGE must fail before reading");
+
+        // Truncated payload (EOF before declared length) must return None.
+        let mut trunc = [0u8; 5];
+        trunc[0] = ScreenMsg::Delta as u8;
+        trunc[1..5].copy_from_slice(&10u32.to_be_bytes());
+        let mut short = std::io::Cursor::new(&[1u8, 2, 3][..]);
+        assert!(read_framed_body(&mut short, trunc).await.is_none(), "truncated payload must fail");
     }
 }

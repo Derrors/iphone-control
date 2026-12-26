@@ -37,15 +37,34 @@ pub mod transcode;
 mod vt;
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::{BufMut, Bytes, BytesMut};
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 
 pub use ffmpeg::{Encoders, LOW_BANDWIDTH_QP};
 use flv::Packet;
+
+/// Destination for pre-framed [`bytes::Bytes`] binary video messages.
+///
+/// Any `AsyncRead + AsyncWrite + Unpin + Send + 'static` stream (such as a raw socket or test `DuplexStream`)
+/// implements [`VideoSink`] via a blanket impl. Hyper streaming adapters (`ictl-viewer`'s `BytesPipe`) implement it
+/// directly to forward pre-framed `Bytes` into the response body with zero extra allocation or payload copying.
+pub trait VideoSink: Send + 'static {
+    /// Delivers pre-framed `Bytes` messages from `messages` until the channel closes, the peer disconnects, or a
+    /// single message fails to make progress within `idle`.
+    fn run(self, messages: mpsc::Receiver<Bytes>, idle: Duration) -> impl Future<Output = ()> + Send;
+}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> VideoSink for T {
+    async fn run(self, messages: mpsc::Receiver<Bytes>, idle: Duration) {
+        send_video_io(self, messages, idle).await;
+    }
+}
 
 /// `IPHONE_CONTROL_VIEWER_CODEC` allows the phone's own screen video ([`device`]): `auto` (the default) or `device`
 pub fn device_allowed() -> bool {
@@ -248,15 +267,17 @@ impl Flow {
     }
 }
 
-fn message(kind: u8, payload: &[u8]) -> Vec<u8> {
-    let mut m = Vec::with_capacity(5 + payload.len());
-    m.push(kind);
-    m.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    m.extend_from_slice(payload);
-    m
+/// Encodes one viewer binary video message into a single contiguous [`Bytes`] (`[kind, len_be32, payload...]`)
+/// so [`VideoSink`] can forward it straight into the response body without a second allocation or copy.
+fn message(kind: u8, payload: &[u8]) -> Bytes {
+    let mut m = BytesMut::with_capacity(5 + payload.len());
+    m.put_u8(kind);
+    m.put_u32(u32::try_from(payload.len()).expect("video message payload fits in u32"));
+    m.put_slice(payload);
+    m.freeze()
 }
 
-fn config_message(avcc: &[u8], size: (u32, u32), encoder: &str, stream: &str) -> Option<Vec<u8>> {
+fn config_message(avcc: &[u8], size: (u32, u32), encoder: &str, stream: &str) -> Option<Bytes> {
     // so the browser's decoder shows each frame at once instead of keeping a few (see `sps.rs`)
     let avcc = sps::low_delay(avcc).unwrap_or_else(|| avcc.to_vec());
     let avcc = avcc.as_slice();
@@ -334,13 +355,7 @@ impl EncoderFactory for Arc<Encoders> {
 
 /// Sends the picture of `src` (a phone's shared MJPEG stream) to `client` until either ends. The HTTP head is already
 /// sent
-pub async fn serve(
-    enc: Arc<Encoders>,
-    qp: u8,
-    acks: Arc<Acks>,
-    src: hub::Subscription,
-    client: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-) {
+pub async fn serve(enc: Arc<Encoders>, qp: u8, acks: Arc<Acks>, src: hub::Subscription, client: impl VideoSink) {
     serve_with(enc, qp, acks, src, client, Duration::from_millis(200), Instant::now).await
 }
 
@@ -349,7 +364,7 @@ async fn serve_with<B: EncoderFactory>(
     qp: u8,
     acks: Arc<Acks>,
     src: hub::Subscription,
-    client: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    client: impl VideoSink,
     tick_every: Duration,
     mut clock: impl FnMut() -> Instant,
 ) {
@@ -589,9 +604,13 @@ async fn write_with_progress(writer: &mut (impl AsyncWrite + Unpin), mut data: &
     matches!(tokio::time::timeout(idle, writer.flush()).await, Ok(Ok(())))
 }
 
-async fn send_video(
+async fn send_video(client: impl VideoSink, messages: mpsc::Receiver<Bytes>, idle: Duration) {
+    client.run(messages, idle).await;
+}
+
+async fn send_video_io(
     client: impl AsyncRead + AsyncWrite + Unpin,
-    mut messages: mpsc::Receiver<Vec<u8>>,
+    mut messages: mpsc::Receiver<Bytes>,
     idle: Duration,
 ) {
     let (rd, mut wr) = tokio::io::split(client);
@@ -657,7 +676,7 @@ mod tests {
         let (client, mut browser) = tokio::io::duplex(2);
         let (tx, rx) = mpsc::channel(1);
         let writer = tokio::spawn(send_video(client, rx, Duration::from_millis(40)));
-        tx.send(vec![1, 2, 3, 4, 5]).await.unwrap();
+        tx.send(Bytes::from_static(&[1, 2, 3, 4, 5])).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
             assert_eq!(browser.read_u8().await.unwrap(), 1);
             tx.closed().await;
@@ -889,8 +908,14 @@ mod tests {
 
     #[test]
     fn messages_have_type_and_length() {
-        assert_eq!(message(2, b"abc"), [2, 0, 0, 0, 3, b'a', b'b', b'c']);
+        assert_eq!(message(2, b"abc").as_ref(), &[2, 0, 0, 0, 3, b'a', b'b', b'c']);
+        assert_eq!(message(1, b"").as_ref(), &[1, 0, 0, 0, 0]);
+        let multi = vec![0x5a; 0x0102];
+        let framed = message(2, &multi);
+        assert_eq!(&framed[..5], &[2, 0, 0, 1, 2]);
+        assert_eq!(&framed[5..], multi.as_slice());
         let m = config_message(&[1, 0x64, 0, 0x28, 0xFF], (968, 2097), "VAAPI", "s1").unwrap();
+        assert_eq!(&m[..5], &[0, 0, 0, 0, (m.len() - 5) as u8]);
         let v: serde_json::Value = serde_json::from_slice(&m[5..]).unwrap();
         assert_eq!(v["codec"], "avc1.640028");
         assert_eq!(v["description"], "01640028ff");

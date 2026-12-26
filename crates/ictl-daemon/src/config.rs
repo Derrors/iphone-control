@@ -44,6 +44,9 @@ pub struct Config {
     /// 自己从 Xcode 提取的 DDI Restore 目录；设了就不下载，也从不删除里面的文件
     pub ddi_dir: Option<PathBuf>,
     pub anisette_url: Option<String>,
+    /// Optional PEM file of custom CA certificate(s) trusted only when talking to a self-hosted HTTPS/WSS anisette
+    /// server (`ICTL_ANISETTE_CA`)
+    pub anisette_ca: Option<PathBuf>,
     /// WDA 从没连上过时，HID 换算坐标用的屏幕尺寸
     pub screen_fallback: Option<ScreenSize>,
     pub resign_min: Duration,
@@ -313,6 +316,7 @@ impl Config {
             ddi_url: env(crate::protocol::env::DDI_URL).unwrap_or_else(|| ictl_device::ddi::DEFAULT_BASE_URL.into()),
             ddi_dir: env(crate::protocol::env::DDI_DIR).map(PathBuf::from),
             anisette_url: env(crate::protocol::env::ANISETTE_URL),
+            anisette_ca: env(crate::protocol::env::ANISETTE_CA).map(PathBuf::from),
             screen_fallback,
             resign_min: scaled_duration(
                 env_num(crate::protocol::env::RESIGN_MIN_DAYS, 2u64),
@@ -377,6 +381,7 @@ impl Config {
             ddi_url: ictl_device::ddi::DEFAULT_BASE_URL.into(),
             ddi_dir: None,
             anisette_url: None,
+            anisette_ca: None,
             screen_fallback: None,
             resign_min: Duration::from_secs(2 * 86400),
             resign_check: Duration::from_secs(6 * 3600),
@@ -443,6 +448,7 @@ impl Config {
         ictl_sign::AccountDir {
             dir: self.account_dir(),
             anisette_url: self.anisette_url.clone(),
+            anisette_ca: self.anisette_ca.clone(),
             require_known_origin: self.shared_with_others(),
         }
     }
@@ -1113,6 +1119,25 @@ mod tests {
         assert!(!cfg.own_wifi_discovery);
         assert_eq!(cfg.ios_backend, IosBackend::Auto);
         let _lease = cfg.maintenance_shared().expect("isolated maintenance lock needs no writable HOME");
+    }
+
+    #[test]
+    fn config_account_forwards_anisette_url_and_ca() {
+        let _tmp = tempfile::tempdir().unwrap();
+        let dir = _tmp.path().to_path_buf();
+        let mut cfg = Config::for_test(&dir);
+
+        let default_acct = cfg.account();
+        assert_eq!(default_acct.dir, cfg.account_dir());
+        assert_eq!(default_acct.anisette_url, None);
+        assert_eq!(default_acct.anisette_ca, None);
+
+        cfg.anisette_url = Some("https://ani.example.com".into());
+        cfg.anisette_ca = Some(PathBuf::from("/etc/iphone-control/anisette-ca.pem"));
+        let custom_acct = cfg.account();
+        assert_eq!(custom_acct.dir, cfg.account_dir());
+        assert_eq!(custom_acct.anisette_url.as_deref(), Some("https://ani.example.com"));
+        assert_eq!(custom_acct.anisette_ca.as_deref(), Some(Path::new("/etc/iphone-control/anisette-ca.pem")));
     }
 
     /// Probes whether `dir` is on a case-sensitive filesystem by creating a lowercase file and checking whether its

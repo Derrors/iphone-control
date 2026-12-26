@@ -1752,6 +1752,7 @@ name = "ictl-sign"
 version = "0.5.5"
 dependencies = [
  "apple-codesign",
+ "base64 0.23.1",
  "chrono",
  "getrandom 0.4.4",
  "ictl-fs",
@@ -1760,6 +1761,8 @@ dependencies = [
  "plist",
  "plume_core",
  "plume_store",
+ "rcgen",
+ "ring",
  "rsa",
  "rustls",
  "serde",
@@ -1768,6 +1771,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "uuid",
  "x509-certificate",
@@ -2635,6 +2639,8 @@ dependencies = [
  "plist",
  "rand 0.8.8",
  "reqwest 0.13.5",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -2642,6 +2648,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "uuid",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

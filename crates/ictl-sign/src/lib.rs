@@ -68,6 +68,10 @@ pub enum SignError {
     /// configuration problem, never an expired Apple ID session
     #[error("{}", ictl_l10n::trf!("Anisette 服务返回了无效的请求头（请检查 Anisette 服务配置）：{0}", "The anisette service returned invalid HTTP headers (check your anisette service configuration): {0}", .0))]
     AnisetteHeaderInvalid(String),
+    /// The custom CA PEM file configured via `ICTL_ANISETTE_CA` could not be read or contained no valid PEM certificates:
+    /// a configuration error, never a transient network glitch or an expired Apple ID session
+    #[error("{}", ictl_l10n::trf!("Anisette 自定义 CA 证书配置无效（请检查 ICTL_ANISETTE_CA）：{0}", "Invalid custom CA certificate for Anisette (check ICTL_ANISETTE_CA): {0}", .0))]
+    AnisetteCaInvalid(String),
     /// While this login waited (for a verification code), the same Apple ID was signed in again elsewhere, or the
     /// anisette state changed: its result isn't written over the newer one
     #[error("{}", ictl_l10n::tr!("等待验证码期间，同一个 Apple ID 在别处（另一个命令或实例）重新登录过，或者 Anisette 状态变了：这次登录的结果没有写入，以免覆盖更新的凭据；需要的话重新登录", "While this login waited for the verification code, the same Apple ID was signed in again elsewhere (another command or instance), or the anisette state changed: this login's result wasn't written, so the newer credentials aren't overwritten; sign in again if needed"))]
@@ -94,7 +98,10 @@ impl SignError {
     pub fn is_configuration(&self) -> bool {
         matches!(
             self,
-            Self::AnisetteOriginUnknown | Self::AnisetteOriginMismatch { .. } | Self::AnisetteHeaderInvalid(_)
+            Self::AnisetteOriginUnknown
+                | Self::AnisetteOriginMismatch { .. }
+                | Self::AnisetteHeaderInvalid(_)
+                | Self::AnisetteCaInvalid(_)
         )
     }
 }
@@ -163,14 +170,17 @@ where
     unreachable!("loop always returns on attempt == total")
 }
 
-/// The anisette provider refused to send a state of another (or an unknown) origin: a configuration to fix, never
-/// a transient failure or an expired session
+/// The anisette provider rejected a configuration error (unknown/mismatched state origin or invalid custom CA PEM):
+/// a configuration to fix, never a transient failure or an expired session
 fn origin_error(e: &plume_core::Error) -> Option<SignError> {
     match e {
         plume_core::Error::Anisette(omnisette::AnisetteError::OriginMismatch { recorded, configured }) => {
             Some(SignError::AnisetteOriginMismatch { recorded: recorded.clone(), configured: configured.clone() })
         }
         plume_core::Error::Anisette(omnisette::AnisetteError::OriginUnknown) => Some(SignError::AnisetteOriginUnknown),
+        plume_core::Error::Anisette(omnisette::AnisetteError::InvalidCa(msg)) => {
+            Some(SignError::AnisetteCaInvalid(msg.clone()))
+        }
         _ => None,
     }
 }
@@ -202,6 +212,8 @@ pub struct AccountDir {
     pub dir: PathBuf,
     /// 自建 anisette 服务地址；None 用 Impactor 的默认（第三方）服务
     pub anisette_url: Option<String>,
+    /// 自建 HTTPS/WSS anisette 服务的可选自定义 CA PEM 文件路径（`ICTL_ANISETTE_CA`）；仅信任用于连接 anisette 服务，不扩大苹果端点信任根
+    pub anisette_ca: Option<PathBuf>,
     /// Other instances share this account: an anisette state of unknown origin isn't used ([`account`])
     pub require_known_origin: bool,
 }
@@ -213,14 +225,17 @@ impl AccountDir {
 
     fn anisette(&self) -> AnisetteConfiguration {
         // the origin is checked again by the provider on the very state it sends ([`account`])
-        let c = AnisetteConfiguration::default()
+        let mut c = AnisetteConfiguration::default()
             .set_configuration_path(self.dir.clone())
             .set_require_known_origin(self.require_known_origin);
         // 启用的是 v3 provider，它只看 v3 地址；原来设的是用不到的 v1 地址，自建服务不生效
-        match &self.anisette_url {
-            Some(url) => c.set_anisette_url_v3(url.clone()),
-            None => c,
+        if let Some(url) = &self.anisette_url {
+            c = c.set_anisette_url_v3(url.clone());
         }
+        if let Some(ca) = &self.anisette_ca {
+            c = c.set_anisette_ca(ca.clone());
+        }
+        c
     }
 
     async fn fetch_anisette_with<Sleep, SleepFut>(
@@ -600,17 +615,26 @@ fn restrict_tree(dir: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    /// 自建 anisette 服务地址要落到 v3 provider 实际读的字段上（原来设到 v1 字段，不生效）
+    /// 自建 anisette 服务地址与自定义 CA 路径要落到 v3 provider 实际读的字段上（原来设到 v1 字段，不生效）
     #[test]
     fn custom_anisette_url_reaches_v3_provider() {
         let dir = AccountDir {
             dir: PathBuf::from("/tmp/x"),
             anisette_url: Some("https://ani.example.com".into()),
+            anisette_ca: Some(PathBuf::from("/tmp/anisette-ca.pem")),
             require_known_origin: false,
         };
-        assert_eq!(dir.anisette().anisette_url_v3(), "https://ani.example.com");
-        let default = AccountDir { dir: PathBuf::from("/tmp/x"), anisette_url: None, require_known_origin: false };
+        let cfg = dir.anisette();
+        assert_eq!(cfg.anisette_url_v3(), "https://ani.example.com");
+        assert_eq!(cfg.anisette_ca(), Some(Path::new("/tmp/anisette-ca.pem")));
+        let default = AccountDir {
+            dir: PathBuf::from("/tmp/x"),
+            anisette_url: None,
+            anisette_ca: None,
+            require_known_origin: false,
+        };
         assert_eq!(default.anisette().anisette_url_v3(), "https://mac-ani.jkcoxson.com");
+        assert_eq!(default.anisette().anisette_ca(), None);
     }
 
     /// 取 anisette 头只有名字不分大小写，值要原样发：`X-MMe-Client-Info` 里的 `Mac OS X` 变成小写，
@@ -727,7 +751,7 @@ mod tests {
         let root = tmp.path().to_path_buf();
         std::fs::create_dir_all(root.join("keys/TEAM1")).unwrap();
         std::fs::write(root.join("keys/TEAM1/key.pem"), pem).unwrap();
-        let acct = AccountDir { dir: root.clone(), anisette_url: None, require_known_origin: false };
+        let acct = AccountDir { dir: root.clone(), anisette_url: None, anisette_ca: None, require_known_origin: false };
         let keys = acct.local_public_keys();
         assert_eq!(keys.len(), 1);
         assert_eq!(certificate_public_key(&mine).as_ref(), Some(&keys[0]), "the same comparison plume uses");
@@ -742,7 +766,12 @@ mod tests {
         assert!(!profile(vec![other.clone()]).signed_with_any(&keys), "signed elsewhere");
         assert!(profile(vec![other, mine]).signed_with_any(&keys), "lists every certificate valid at the time");
         assert!(!profile(vec![b"not a certificate".to_vec()]).signed_with_any(&keys));
-        let none = AccountDir { dir: root.join("nothing"), anisette_url: None, require_known_origin: false };
+        let none = AccountDir {
+            dir: root.join("nothing"),
+            anisette_url: None,
+            anisette_ca: None,
+            require_known_origin: false,
+        };
         assert!(none.local_public_keys().is_empty(), "never signed here");
     }
 
@@ -985,8 +1014,12 @@ mod tests {
         });
 
         // Trailing slash verifies URL normalization in omnisette as well.
-        let acct =
-            AccountDir { dir: dir.clone(), anisette_url: Some(format!("http://{addr}/")), require_known_origin: false };
+        let acct = AccountDir {
+            dir: dir.clone(),
+            anisette_url: Some(format!("http://{addr}/")),
+            anisette_ca: None,
+            require_known_origin: false,
+        };
         let slept = std::cell::RefCell::new(Vec::new());
         let data = acct
             .fetch_anisette_with(&SESSION_RETRY_DELAYS, Duration::from_secs(5), |d| {
@@ -1039,6 +1072,7 @@ mod tests {
             let acct = AccountDir {
                 dir: dir.clone(),
                 anisette_url: Some(format!("http://{addr}")),
+                anisette_ca: None,
                 require_known_origin: false,
             };
             let slept = std::cell::RefCell::new(Vec::new());
@@ -1069,8 +1103,12 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(2)).await;
         });
 
-        let acct =
-            AccountDir { dir: dir.clone(), anisette_url: Some(format!("http://{addr}")), require_known_origin: false };
+        let acct = AccountDir {
+            dir: dir.clone(),
+            anisette_url: Some(format!("http://{addr}")),
+            anisette_ca: None,
+            require_known_origin: false,
+        };
         let slept = std::cell::RefCell::new(Vec::new());
         let err = acct
             .fetch_anisette_with(&SESSION_RETRY_DELAYS, Duration::from_millis(120), |d| {
@@ -1310,5 +1348,476 @@ mod tests {
         assert_eq!(omnisette::adi_proxy::normalize_remote_identity(ok), (ok.to_owned(), None));
         assert_eq!(omnisette::adi_proxy::normalize_remote_identity("garbage").0, "garbage");
         assert!(omnisette::adi_proxy::LOOKUP_CLIENT_INFO.contains("<Mac OS X;"));
+    }
+
+    fn make_self_signed_ca_and_leaf(common_name: &str) -> (String, rustls::ServerConfig) {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.distinguished_name.push(rcgen::DnType::CommonName, format!("{common_name} CA"));
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_pem = ca_cert.pem();
+
+        let issuer = Issuer::from_params(&ca_params, &ca_key);
+        let mut leaf_params = CertificateParams::new(vec!["127.0.0.1".into(), "localhost".into()]).unwrap();
+        leaf_params.distinguished_name.push(rcgen::DnType::CommonName, common_name);
+        let leaf_key = KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+
+        let chain = vec![CertificateDer::from(leaf_cert.der().to_vec()), CertificateDer::from(ca_cert.der().to_vec())];
+        let key_der = PrivateKeyDer::from_pem_slice(leaf_key.serialize_pem().as_bytes()).unwrap();
+        #[allow(deprecated)]
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain, key_der)
+            .unwrap();
+        (ca_pem, server_cfg)
+    }
+
+    async fn read_http_head_and_body<S>(stream: &mut S) -> (String, Vec<u8>)
+    where
+        S: tokio::io::AsyncRead + Unpin,
+    {
+        use tokio::io::AsyncReadExt;
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 1024];
+        let head_end = loop {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading HTTP headers");
+            raw.extend_from_slice(&buf[..n]);
+        };
+        let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+        let content_len: usize = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+            })
+            .unwrap_or(0);
+        let mut body = raw[head_end..].to_vec();
+        while body.len() < content_len {
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading HTTP body");
+            body.extend_from_slice(&buf[..n]);
+        }
+        (head, body)
+    }
+
+    async fn write_http_close<S>(stream: &mut S, status: &str, content_type: &str, body: &str)
+    where
+        S: tokio::io::AsyncWrite + Unpin,
+    {
+        use tokio::io::AsyncWriteExt;
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    async fn accept_ws_upgrade_from_head<S>(stream: &mut S, head: &str)
+    where
+        S: tokio::io::AsyncWrite + Unpin,
+    {
+        use base64::Engine;
+        use tokio::io::AsyncWriteExt;
+        assert!(head.starts_with("GET /v3/provisioning_session HTTP/1.1\r\n"), "unexpected WS request line: {head:?}");
+        let ws_key = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim().to_owned())
+            })
+            .expect("missing Sec-WebSocket-Key");
+        let combined = format!("{ws_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, combined.as_bytes());
+        let accept = base64::engine::general_purpose::STANDARD.encode(digest.as_ref());
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        stream.write_all(resp.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    async fn write_ws_text_frame<S: tokio::io::AsyncWrite + Unpin>(stream: &mut S, text: &str) {
+        use tokio::io::AsyncWriteExt;
+        let bytes = text.as_bytes();
+        assert!(bytes.len() < 126);
+        stream.write_all(&[0x81, bytes.len() as u8]).await.unwrap();
+        stream.write_all(bytes).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    async fn read_ws_text_frame<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut hdr = [0u8; 2];
+        stream.read_exact(&mut hdr).await.unwrap();
+        let masked = (hdr[1] & 0x80) != 0;
+        let mut len = (hdr[1] & 0x7F) as usize;
+        if len == 126 {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).await.unwrap();
+            len = u16::from_be_bytes(ext) as usize;
+        }
+        let mut mask = [0u8; 4];
+        if masked {
+            stream.read_exact(&mut mask).await.unwrap();
+        }
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).await.unwrap();
+        if masked {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+        }
+        String::from_utf8(payload).unwrap()
+    }
+
+    #[tokio::test]
+    async fn anisette_v3_https_enforces_tls_and_accepts_custom_ca_without_widening_apple_trust() {
+        install_ring_provider();
+
+        let (ca_pem, server_cfg) = make_self_signed_ca_and_leaf("anisette-test");
+        let (other_ca_pem, _) = make_self_signed_ca_and_leaf("other-untrusted");
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_cfg));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((tcp, _)) = listener.accept().await else { break };
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acc.accept(tcp).await else { return };
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = tls.read(&mut buf).await else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let (status, body) = if head.starts_with("GET /v3/client_info ") {
+                        (
+                            "200 OK",
+                            r#"{"client_info":"<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>","user_agent":"akd/1.0"}"#,
+                        )
+                    } else if head.starts_with("POST /v3/get_headers ") {
+                        (
+                            "200 OK",
+                            r#"{"result":"Headers","X-Apple-I-MD-M":"TLS-MID","X-Apple-I-MD":"TLS-OTP","X-Apple-I-MD-RINFO":"17106176"}"#,
+                        )
+                    } else {
+                        ("404 Not Found", "{}")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.flush().await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        write_provisioned_anisette_state(&dir);
+        let ca_path = dir.join("anisette-ca.pem");
+        let other_ca_path = dir.join("other-ca.pem");
+        std::fs::write(&ca_path, &ca_pem).unwrap();
+        std::fs::write(&other_ca_path, &other_ca_pem).unwrap();
+
+        // 1. Without ICTL_ANISETTE_CA, self-signed HTTPS Anisette MUST be rejected.
+        let without_ca = AccountDir {
+            dir: dir.clone(),
+            anisette_url: Some(format!("https://{addr}")),
+            anisette_ca: None,
+            require_known_origin: false,
+        };
+        let err = without_ca.fetch_anisette_with(&[], Duration::from_secs(5), |_| async {}).await.unwrap_err();
+        assert!(matches!(err, SignError::Transient(_)), "untrusted HTTPS must fail TLS verification: {err:?}");
+
+        // 2. With a mismatched custom CA, self-signed HTTPS Anisette MUST still be rejected.
+        let wrong_ca = AccountDir { anisette_ca: Some(other_ca_path), ..without_ca.clone() };
+        let err = wrong_ca.fetch_anisette_with(&[], Duration::from_secs(5), |_| async {}).await.unwrap_err();
+        assert!(matches!(err, SignError::Transient(_)), "mismatched custom CA must fail TLS verification: {err:?}");
+
+        // 3. With the matching ICTL_ANISETTE_CA PEM, both /v3/client_info and /v3/get_headers succeed over HTTPS.
+        let with_ca = AccountDir { anisette_ca: Some(ca_path), ..without_ca };
+        let data = with_ca.fetch_anisette_with(&[], Duration::from_secs(5), |_| async {}).await.unwrap();
+        assert_eq!(data.get_header("X-Apple-I-MD").unwrap(), "TLS-OTP");
+        assert_eq!(data.get_header("X-Apple-I-MD-M").unwrap(), "TLS-MID");
+
+        // 4. Apple's dedicated HTTP client NEVER trusts custom/self-signed CAs.
+        let apple_client = omnisette::remote_anisette_v3::make_apple_http_client_no_proxy().unwrap();
+        let apple_err = apple_client.get(format!("https://{addr}/v3/client_info")).send().await.unwrap_err();
+        assert!(
+            apple_err.is_connect() || apple_err.is_request(),
+            "Apple client must reject self-signed cert: {apple_err}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn anisette_v3_wss_enforces_tls_accepts_custom_ca_and_times_out_on_stalled_handshake() {
+        use tokio::io::AsyncReadExt;
+
+        install_ring_provider();
+
+        const CLIENT_INFO_JSON: &str = r#"{"client_info":"<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>","user_agent":"akd/1.0"}"#;
+        let (ca_pem, server_cfg) = make_self_signed_ca_and_leaf("anisette-wss-test");
+        let (_other_ca_pem, untrusted_cfg) = make_self_signed_ca_and_leaf("anisette-wss-untrusted");
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_cfg));
+        let untrusted_acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(untrusted_cfg));
+        let tmp = tempfile::tempdir().unwrap();
+        let ca_path = tmp.path().join("wss-ca.pem");
+        std::fs::write(&ca_path, &ca_pem).unwrap();
+
+        // 1. Full `AnisetteClient::new_with_ca` -> `provision_with` -> `get_headers` over self-signed HTTPS + WSS
+        //    (with uppercase `HTTPS://` + trailing `/`), pinning `anisette_ca_ders`, `wss://.../v3/provisioning_session`
+        //    URL derivation, and the WebSocket provisioning loop end to end.
+        let apple_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let apple_addr = apple_listener.local_addr().unwrap();
+        let apple_server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut tcp, _)) = apple_listener.accept().await else { break };
+                let (head, _body) = read_http_head_and_body(&mut tcp).await;
+                if head.starts_with("GET /lookup ") {
+                    let body = format!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>urls</key><dict><key>midStartProvisioning</key><string>http://{apple_addr}/start</string><key>midFinishProvisioning</key><string>http://{apple_addr}/finish</string></dict></dict></plist>"#
+                    );
+                    write_http_close(&mut tcp, "200 OK", "text/x-xml-plist", &body).await;
+                } else if head.starts_with("POST /start ") {
+                    let body = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Response</key><dict><key>spim</key><string>U1BJTS1EQVRB</string></dict></dict></plist>"#;
+                    write_http_close(&mut tcp, "200 OK", "text/x-xml-plist", body).await;
+                } else if head.starts_with("POST /finish ") {
+                    let body = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Response</key><dict><key>ptm</key><string>UFRNLURBVEE=</string><key>tk</key><string>VEstREFUQQ==</string></dict></dict></plist>"#;
+                    write_http_close(&mut tcp, "200 OK", "text/x-xml-plist", body).await;
+                }
+            }
+        });
+
+        let ani_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ani_addr = ani_listener.local_addr().unwrap();
+        let acc1 = acceptor.clone();
+        let ani_server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((tcp, _)) = ani_listener.accept().await else { break };
+                let acc = acc1.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acc.accept(tcp).await else { return };
+                    let (head, body) = read_http_head_and_body(&mut tls).await;
+                    if head.starts_with("GET /v3/client_info ") {
+                        write_http_close(&mut tls, "200 OK", "application/json", CLIENT_INFO_JSON).await;
+                    } else if head.starts_with("GET /v3/provisioning_session ") {
+                        accept_ws_upgrade_from_head(&mut tls, &head).await;
+                        write_ws_text_frame(&mut tls, r#"{"result":"GiveIdentifier"}"#).await;
+                        let id_msg = read_ws_text_frame(&mut tls).await;
+                        assert!(id_msg.contains("\"identifier\":"), "unexpected identifier msg: {id_msg}");
+                        write_ws_text_frame(&mut tls, r#"{"result":"GiveStartProvisioningData"}"#).await;
+                        let spim_msg = read_ws_text_frame(&mut tls).await;
+                        assert!(spim_msg.contains("\"U1BJTS1EQVRB\""), "unexpected spim msg: {spim_msg}");
+                        write_ws_text_frame(&mut tls, r#"{"result":"GiveEndProvisioningData","cpim":"Q1BJTS1EQVRB"}"#)
+                            .await;
+                        let end_msg = read_ws_text_frame(&mut tls).await;
+                        assert!(
+                            end_msg.contains("\"UFRNLURBVEE=\"") && end_msg.contains("\"VEstREFUQQ==\""),
+                            "unexpected end msg: {end_msg}"
+                        );
+                        write_ws_text_frame(
+                            &mut tls,
+                            r#"{"result":"ProvisioningSuccess","adi_pb":"QUVJLVBCLS1PSw=="}"#,
+                        )
+                        .await;
+                        let mut drain = [0u8; 64];
+                        let _ = tls.read(&mut drain).await;
+                    } else if head.starts_with("POST /v3/get_headers ") {
+                        let req_body = String::from_utf8_lossy(&body);
+                        assert!(
+                            req_body.contains("QUVJLVBCLS1PSw=="),
+                            "get_headers must send provisioned adi_pb: {req_body}"
+                        );
+                        write_http_close(
+                            &mut tls,
+                            "200 OK",
+                            "application/json",
+                            r#"{"result":"Headers","X-Apple-I-MD-M":"PROV-MID","X-Apple-I-MD":"PROV-OTP","X-Apple-I-MD-RINFO":"17106176"}"#,
+                        )
+                        .await;
+                    } else {
+                        panic!("unexpected Anisette request: {head:?}");
+                    }
+                });
+            }
+        });
+
+        let client = omnisette::remote_anisette_v3::AnisetteClient::new_with_ca(
+            format!("HTTPS://{ani_addr}/"),
+            Some(&ca_path),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let mut state = omnisette::remote_anisette_v3::AnisetteState::new();
+        assert!(!state.is_provisioned());
+        let apple_http = omnisette::remote_anisette_v3::make_apple_http_client_no_proxy().unwrap();
+        client.provision_with(&mut state, &format!("http://{apple_addr}/lookup"), &apple_http).await.unwrap();
+        assert!(state.is_provisioned(), "provision_with must populate state.adi_pb");
+        let hdrs = client.get_headers(&state).await.unwrap().get_headers("0".into());
+        assert_eq!(hdrs.get("X-Apple-I-MD").map(String::as_str), Some("PROV-OTP"));
+        assert_eq!(hdrs.get("X-Apple-I-MD-M").map(String::as_str), Some("PROV-MID"));
+        apple_server.await.unwrap();
+        ani_server.abort();
+
+        // 2. Untrusted WSS certificate MUST be rejected by `AnisetteClient::connect_provisioning_ws()`:
+        //    conn 1 serves `/v3/client_info` under trusted `ca_path`; conn 2 presents an untrusted leaf cert.
+        let mismatch_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mismatch_addr = mismatch_listener.local_addr().unwrap();
+        let acc2 = acceptor.clone();
+        let mismatch_server = tokio::spawn(async move {
+            let (tcp1, _) = mismatch_listener.accept().await.unwrap();
+            let mut tls1 = acc2.accept(tcp1).await.unwrap();
+            let (head, _) = read_http_head_and_body(&mut tls1).await;
+            assert!(head.starts_with("GET /v3/client_info "));
+            write_http_close(&mut tls1, "200 OK", "application/json", CLIENT_INFO_JSON).await;
+
+            let (tcp2, _) = mismatch_listener.accept().await.unwrap();
+            let _ = untrusted_acceptor.accept(tcp2).await;
+        });
+        let mismatch_client = omnisette::remote_anisette_v3::AnisetteClient::new_with_ca(
+            format!("https://{mismatch_addr}"),
+            Some(&ca_path),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let err = mismatch_client.connect_provisioning_ws().await.unwrap_err();
+        assert!(matches!(err, omnisette::AnisetteError::WsError(_)), "untrusted WSS must fail TLS handshake: {err:?}");
+        mismatch_server.abort();
+
+        // 3. Plain `HTTP://` -> `ws://` loopback servers remain compatible via `AnisetteClient::connect_provisioning_ws()`.
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let ws_server = tokio::spawn(async move {
+            let (mut tcp1, _) = ws_listener.accept().await.unwrap();
+            let (head1, _) = read_http_head_and_body(&mut tcp1).await;
+            assert!(head1.starts_with("GET /v3/client_info "));
+            write_http_close(&mut tcp1, "200 OK", "application/json", CLIENT_INFO_JSON).await;
+
+            let (mut tcp2, _) = ws_listener.accept().await.unwrap();
+            let (head2, _) = read_http_head_and_body(&mut tcp2).await;
+            accept_ws_upgrade_from_head(&mut tcp2, &head2).await;
+            let mut drain = [0u8; 64];
+            let _ = tcp2.read(&mut drain).await;
+        });
+        let plain_client = omnisette::remote_anisette_v3::AnisetteClient::new_with_ca(
+            format!("HTTP://{ws_addr}/"),
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let mut plain_ws = plain_client.connect_provisioning_ws().await.unwrap();
+        let _ = plain_ws.close(None).await;
+        ws_server.abort();
+
+        // 4. Black-hole WSS connection hits `self.connect_timeout` stored on `AnisetteClient`.
+        let blackhole = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bh_addr = blackhole.local_addr().unwrap();
+        let bh_task = tokio::spawn(async move {
+            let (tcp1, _) = blackhole.accept().await.unwrap();
+            let mut tls1 = acceptor.accept(tcp1).await.unwrap();
+            let (head, _) = read_http_head_and_body(&mut tls1).await;
+            assert!(head.starts_with("GET /v3/client_info "));
+            write_http_close(&mut tls1, "200 OK", "application/json", CLIENT_INFO_JSON).await;
+
+            let _stalled = blackhole.accept().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let bh_client = omnisette::remote_anisette_v3::AnisetteClient::new_with_ca(
+            format!("https://{bh_addr}"),
+            Some(&ca_path),
+            Duration::from_millis(400),
+        )
+        .await
+        .unwrap();
+        let t0 = std::time::Instant::now();
+        let bh_err = bh_client.connect_provisioning_ws().await.unwrap_err();
+        assert!(t0.elapsed() < Duration::from_secs(2), "WSS connect timeout took too long: {:?}", t0.elapsed());
+        assert!(bh_err.to_string().contains("timed out"), "expected timeout error, got: {bh_err}");
+        bh_task.abort();
+    }
+
+    #[tokio::test]
+    async fn anisette_v3_invalid_ca_file_classifies_as_configuration_without_retrying() {
+        install_ring_provider();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        write_provisioned_anisette_state(&dir);
+        let missing_ca = dir.join("does-not-exist.pem");
+        let empty_ca = dir.join("empty.pem");
+        let garbage_ca = dir.join("garbage.pem");
+        let bad_der_ca = dir.join("bad-der.pem");
+        std::fs::write(&empty_ca, b"").unwrap();
+        std::fs::write(&garbage_ca, b"not a pem certificate").unwrap();
+        std::fs::write(
+            &bad_der_ca,
+            b"-----BEGIN CERTIFICATE-----\nYWJjZGVmZ2hpamtsbW5vcA==\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+
+        for bad_ca in [missing_ca, empty_ca, garbage_ca, bad_der_ca.clone()] {
+            let acct = AccountDir {
+                dir: dir.clone(),
+                anisette_url: Some("https://127.0.0.1:1".into()),
+                anisette_ca: Some(bad_ca),
+                require_known_origin: false,
+            };
+            let slept = std::cell::RefCell::new(Vec::new());
+            let err = acct
+                .fetch_anisette_with(&SESSION_RETRY_DELAYS, Duration::from_secs(5), |d| {
+                    slept.borrow_mut().push(d);
+                    async {}
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(err, SignError::AnisetteCaInvalid(_)), "expected AnisetteCaInvalid, got {err:?}");
+            assert!(err.is_configuration(), "must classify as configuration error");
+            assert!(!err.is_transient(), "invalid CA file must not retry as transient");
+            assert!(slept.borrow().is_empty(), "invalid CA must fail immediately without sleeping");
+        }
+
+        // `reprovision_anisette` must fail fast on a misconfigured CA before discarding an existing `state.plist`.
+        let sentinel_state = dir.join("state.plist");
+        std::fs::write(&sentinel_state, b"keep-me").unwrap();
+        let reprov_acct = AccountDir {
+            dir: dir.clone(),
+            anisette_url: Some("https://127.0.0.1:1".into()),
+            anisette_ca: Some(bad_der_ca),
+            require_known_origin: false,
+        };
+        let err = reprov_acct.reprovision_anisette().await.unwrap_err();
+        assert!(matches!(err, SignError::AnisetteCaInvalid(_)), "expected AnisetteCaInvalid, got {err:?}");
+        assert_eq!(std::fs::read(&sentinel_state).unwrap(), b"keep-me");
+
+        let classified =
+            classify_session_error(plume_core::Error::Anisette(omnisette::AnisetteError::InvalidCa("bad pem".into())));
+        assert!(
+            matches!(classified, SignError::AnisetteCaInvalid(ref m) if m == "bad pem")
+                && classified.is_configuration(),
+            "classify_session_error must map InvalidCa to configuration error, not SessionInvalid: {classified:?}"
+        );
     }
 }

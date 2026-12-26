@@ -29,8 +29,12 @@ zip.workspace = true
 
 [dev-dependencies]
 apple-codesign = { version = "0.29.0", default-features = false }
+base64.workspace = true
 chrono.workspace = true
 # 测试用 rsa::PrivateKey::new(&mut getrandom::SysRng, 2048) 生成临时开发私钥（rsa 0.10 依赖 rand_core 0.10 / getrandom 0.4）；按 D9 精确锁版本
 getrandom = { version = "=0.4.4", features = ["sys_rng"] }
+rcgen.workspace = true
+ring.workspace = true
 rustls.workspace = true
 tempfile.workspace = true
+tokio-rustls.workspace = true

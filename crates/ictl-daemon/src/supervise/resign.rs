@@ -778,6 +778,31 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn session_check_classifies_anisette_ca_invalid_as_misconfigured() {
+        let d = crate::core::tests::test_daemon("session-check-anisette-ca");
+        let err = ictl_sign::SignError::AnisetteCaInvalid("/bad/ca.pem: no PEM certificates found".into());
+        assert!(!err.is_transient());
+        assert!(err.is_configuration());
+
+        let outcome = classify_session_check_result(Ok(Err(err)));
+        assert!(
+            matches!(outcome, SessionCheckOutcome::Misconfigured(ref s) if s.contains("no PEM certificates found")),
+            "AnisetteCaInvalid must classify as Misconfigured, not Expired: {outcome:?}"
+        );
+
+        let now = Instant::now();
+        let every = d.cfg.session_check;
+        {
+            let mut g = d.inner.lock().await;
+            assert_eq!(d.apply_session_check(&mut g, outcome, now, true), (every, false));
+            assert!(
+                !g.upkeep.dedup.was_sent("session"),
+                "AnisetteCaInvalid must never trigger a SessionExpired notification"
+            );
+        }
+    }
+
     fn seed_test_account(d: &Daemon) {
         let dir = d.cfg.account_dir();
         std::fs::create_dir_all(&dir).unwrap();

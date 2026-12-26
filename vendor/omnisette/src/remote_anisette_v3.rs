@@ -1,6 +1,13 @@
 // Implementing the SideStore Anisette v3 protocol
 
-use std::{collections::HashMap, fs, io::Cursor, path::PathBuf, time::Duration};
+use std::{
+    collections::HashMap,
+    fs,
+    io::Cursor,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use crate::adi_proxy::LOOKUP_CLIENT_INFO;
 use async_trait::async_trait;
@@ -10,11 +17,15 @@ use chrono::{DateTime, SubsecRound, Utc};
 use futures_util::{SinkExt, stream::StreamExt};
 use log::debug;
 use plist::{Data, Dictionary};
-use reqwest::{Client, ClientBuilder, RequestBuilder};
+use reqwest::{Certificate, Client, ClientBuilder, RequestBuilder};
+use rustls_pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+    tungstenite::Message,
+};
 use uuid::Uuid;
 
 use crate::{AnisetteError, anisette_headers_provider::AnisetteHeadersProvider};
@@ -138,6 +149,10 @@ impl AnisetteState {
 pub struct AnisetteClient {
     client_info: AnisetteClientInfo,
     url: String,
+    // iphone-control: reuse per-instance HTTP client configured for this server's loopback/CA policy
+    anisette_http: Client,
+    anisette_ca_ders: Vec<Vec<u8>>,
+    connect_timeout: Duration,
 }
 
 #[derive(Serialize)]
@@ -188,17 +203,26 @@ impl AnisetteData {
     }
 }
 
-// iphone-control: bound Anisette HTTP requests so a hung public node fails fast enough to retry
+// iphone-control: bound Anisette HTTP/WSS requests so a hung node fails fast enough to retry
 // instead of consuming the caller's entire timeout budget.
-const REQUEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub const REQUEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+// iphone-control: Apple Root CA matching vendor/plume_core/src/apple_root.der, trusted only for Apple endpoints.
+const APPLE_ROOT: &[u8] = include_bytes!("./apple_root.der");
+
+fn strip_scheme_ignore_ascii_case<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
+    url.get(..scheme.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(scheme))
+        .map(|_| &url[scheme.len()..])
+}
 
 // iphone-control: bypass HTTP(S)_PROXY only for loopback self-hosted/mock Anisette servers;
 // public Anisette and Apple endpoints keep system-proxy passthrough.
 fn is_loopback_url(url: &str) -> bool {
-    let rest = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
+    let rest = strip_scheme_ignore_ascii_case(url, "https://")
+        .or_else(|| strip_scheme_ignore_ascii_case(url, "http://"))
+        .or_else(|| strip_scheme_ignore_ascii_case(url, "wss://"))
+        .or_else(|| strip_scheme_ignore_ascii_case(url, "ws://"))
         .unwrap_or(url);
     let authority = rest.split('/').next().unwrap_or("");
     let hostport = authority.rsplit('@').next().unwrap_or("");
@@ -210,25 +234,165 @@ fn is_loopback_url(url: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
 }
 
-fn make_reqwest(no_proxy: bool) -> Result<Client, AnisetteError> {
+// iphone-control: parse one or more PEM certificates from ICTL_ANISETTE_CA, rejecting unreadable,
+// malformed, or empty files instead of silently falling back or disabling verification.
+fn load_ca_pem(path: &Path) -> Result<Vec<Vec<u8>>, AnisetteError> {
+    let bytes = fs::read(path)
+        .map_err(|e| AnisetteError::InvalidCa(format!("{}: {e}", path.display())))?;
+    let mut ders = Vec::new();
+    let mut probe_roots = rustls::RootCertStore::empty();
+    for item in CertificateDer::pem_slice_iter(&bytes) {
+        let cert = item
+            .map_err(|e| AnisetteError::InvalidCa(format!("{}: {e}", path.display())))?;
+        probe_roots
+            .add(cert.clone())
+            .map_err(|e| AnisetteError::InvalidCa(format!("{}: {e}", path.display())))?;
+        ders.push(cert.as_ref().to_vec());
+    }
+    if ders.is_empty() {
+        return Err(AnisetteError::InvalidCa(format!(
+            "{}: no PEM certificates found",
+            path.display()
+        )));
+    }
+    Ok(ders)
+}
+
+// iphone-control: preflight-validate a configured ICTL_ANISETTE_CA PEM file (e.g. before
+// discarding an existing state.plist during `login --reprovision-anisette`).
+pub fn validate_ca_pem(path: &Path) -> Result<(), AnisetteError> {
+    load_ca_pem(path).map(|_| ())
+}
+
+// iphone-control: HTTP client for Apple GSA / provisioning endpoints — verifies TLS certificates
+// against system roots + APPLE_ROOT and never loads user-supplied ICTL_ANISETTE_CA.
+fn build_apple_http_client(no_proxy: bool) -> Result<Client, AnisetteError> {
+    let apple_root = Certificate::from_der(APPLE_ROOT)?;
     let mut builder = ClientBuilder::new()
         .connect_timeout(REQUEST_CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .http1_title_case_headers()
-        .danger_accept_invalid_certs(true); // TODO: pin the apple certificate
+        .tls_certs_merge([apple_root]);
     if no_proxy {
         builder = builder.no_proxy();
     }
     Ok(builder.build()?)
 }
 
+pub fn make_apple_http_client() -> Result<Client, AnisetteError> {
+    build_apple_http_client(false)
+}
+
+#[doc(hidden)]
+pub fn make_apple_http_client_no_proxy() -> Result<Client, AnisetteError> {
+    build_apple_http_client(true)
+}
+
+// iphone-control: HTTP client for the configured Anisette v3 server — verifies TLS certificates
+// against system roots plus any optional user-configured ICTL_ANISETTE_CA PEM.
+fn make_anisette_reqwest(
+    no_proxy: bool,
+    ca_ders: &[Vec<u8>],
+    connect_timeout: Duration,
+) -> Result<Client, AnisetteError> {
+    let mut builder = ClientBuilder::new()
+        .connect_timeout(connect_timeout)
+        .timeout(REQUEST_TIMEOUT)
+        .http1_title_case_headers();
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    if !ca_ders.is_empty() {
+        let mut certs = Vec::with_capacity(ca_ders.len());
+        for der in ca_ders {
+            certs.push(
+                Certificate::from_der(der)
+                    .map_err(|e| AnisetteError::InvalidCa(format!("invalid DER certificate: {e}")))?,
+            );
+        }
+        builder = builder.tls_certs_merge(certs);
+    }
+    Ok(builder.build()?)
+}
+
+// iphone-control: rustls Connector for WSS provisioning — trusts webpki-roots plus optional ICTL_ANISETTE_CA.
+fn make_ws_connector(ca_ders: &[Vec<u8>]) -> Result<Connector, AnisetteError> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for der in ca_ders {
+        roots
+            .add(CertificateDer::from(der.clone()))
+            .map_err(|e| AnisetteError::InvalidCa(format!("invalid CA certificate: {e}")))?;
+    }
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| {
+            #[allow(deprecated)]
+            Arc::new(rustls::crypto::ring::default_provider())
+        });
+    let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| AnisetteError::Anyhow(anyhow::anyhow!("TLS config error: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Connector::Rustls(Arc::new(tls_cfg)))
+}
+
+async fn send_ws_text(
+    connection: &mut WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    text: String,
+) -> Result<(), AnisetteError> {
+    tokio::time::timeout(REQUEST_TIMEOUT, connection.send(Message::Text(text.into())))
+        .await
+        .map_err(|_| {
+            AnisetteError::Anyhow(anyhow::anyhow!(
+                "Anisette provisioning WebSocket send timed out after {} s",
+                REQUEST_TIMEOUT.as_secs()
+            ))
+        })??;
+    Ok(())
+}
+
+async fn connect_provisioning_ws_with_ders(
+    ws_url: &str,
+    ca_ders: &[Vec<u8>],
+    connect_timeout: Duration,
+) -> Result<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>, AnisetteError> {
+    let connector = make_ws_connector(ca_ders)?;
+    let (connection, _) = tokio::time::timeout(
+        connect_timeout,
+        connect_async_tls_with_config(ws_url, None, false, Some(connector)),
+    )
+    .await
+    .map_err(|_| {
+        AnisetteError::Anyhow(anyhow::anyhow!(
+            "Anisette provisioning WebSocket connect timed out after {} ms",
+            connect_timeout.as_millis()
+        ))
+    })??;
+    Ok(connection)
+}
+
 impl AnisetteClient {
     pub async fn new(url: String) -> Result<AnisetteClient, AnisetteError> {
+        Self::new_with_ca(url, None, REQUEST_CONNECT_TIMEOUT).await
+    }
+
+    // iphone-control: constructs an AnisetteClient with optional custom CA PEM and connect timeout.
+    pub async fn new_with_ca(
+        url: String,
+        ca_path: Option<&Path>,
+        connect_timeout: Duration,
+    ) -> Result<AnisetteClient, AnisetteError> {
+        let ca_ders = match ca_path {
+            Some(p) => load_ca_pem(p)?,
+            None => Vec::new(),
+        };
         // iphone-control: normalize trailing slash and fail fast on non-2xx /v3/client_info responses.
         let url = url.trim_end_matches('/').to_string();
         let path = format!("{}/v3/client_info", url);
-        let http_client = make_reqwest(is_loopback_url(&url))?;
-        let mut client_info = http_client
+        let anisette_http = make_anisette_reqwest(is_loopback_url(&url), &ca_ders, connect_timeout)?;
+        let mut client_info = anisette_http
             .get(path)
             .send()
             .await?
@@ -244,7 +408,13 @@ impl AnisetteClient {
         if let Some(ua) = user_agent {
             client_info.user_agent = ua;
         }
-        Ok(AnisetteClient { client_info, url })
+        Ok(AnisetteClient {
+            client_info,
+            url,
+            anisette_http,
+            anisette_ca_ders: ca_ders,
+            connect_timeout,
+        })
     }
 
     fn build_apple_request(
@@ -268,7 +438,7 @@ impl AnisetteClient {
 
     pub async fn get_headers(&self, state: &AnisetteState) -> Result<AnisetteData, AnisetteError> {
         let path = format!("{}/v3/get_headers", self.url);
-        let http_client = make_reqwest(is_loopback_url(&self.url))?;
+        let http_client = &self.anisette_http;
 
         #[derive(Serialize)]
         struct GetHeadersBody {
@@ -348,15 +518,52 @@ impl AnisetteClient {
         }
     }
 
+    fn provisioning_ws_url(&self) -> String {
+        if let Some(rest) = strip_scheme_ignore_ascii_case(&self.url, "https://") {
+            format!("wss://{rest}/v3/provisioning_session")
+        } else if let Some(rest) = strip_scheme_ignore_ascii_case(&self.url, "http://") {
+            format!("ws://{rest}/v3/provisioning_session")
+        } else {
+            format!("{}/v3/provisioning_session", self.url)
+        }
+    }
+
+    // iphone-control: connects to this client's provisioning WebSocket using the exact URL
+    // derivation, custom CA DERs, and connect timeout stored on `self`.
+    pub async fn connect_provisioning_ws(
+        &self,
+    ) -> Result<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>, AnisetteError> {
+        let provision_ws_url = self.provisioning_ws_url();
+        connect_provisioning_ws_with_ders(
+            &provision_ws_url,
+            &self.anisette_ca_ders,
+            self.connect_timeout,
+        )
+        .await
+    }
+
     pub async fn provision(&self, state: &mut AnisetteState) -> Result<(), AnisetteError> {
+        let apple_http = make_apple_http_client()?;
+        self.provision_with(
+            state,
+            "https://gsa.apple.com/grandslam/GsService2/lookup",
+            &apple_http,
+        )
+        .await
+    }
+
+    // iphone-control: shared provisioning body so integration tests can drive the real
+    // `AnisetteClient` -> WSS -> Apple flow against local stubs without bypassing `self`.
+    #[doc(hidden)]
+    pub async fn provision_with(
+        &self,
+        state: &mut AnisetteState,
+        lookup_url: &str,
+        apple_http: &Client,
+    ) -> Result<(), AnisetteError> {
         debug!("Provisioning Anisette");
-        let http_client = make_reqwest(false)?;
         let resp = self
-            .build_apple_request(
-                &state,
-                http_client.get("https://gsa.apple.com/grandslam/GsService2/lookup"),
-                LOOKUP_CLIENT_INFO,
-            )
+            .build_apple_request(&state, apple_http.get(lookup_url), LOOKUP_CLIENT_INFO)
             .send()
             .await?
             .error_for_status()?;
@@ -389,14 +596,7 @@ impl AnisetteClient {
             start_provisioning_url, end_provisioning_url
         );
 
-        let provision_ws_url = if let Some(rest) = self.url.strip_prefix("https://") {
-            format!("wss://{rest}/v3/provisioning_session")
-        } else if let Some(rest) = self.url.strip_prefix("http://") {
-            format!("ws://{rest}/v3/provisioning_session")
-        } else {
-            format!("{}/v3/provisioning_session", self.url)
-        };
-        let (mut connection, _) = connect_async(&provision_ws_url).await?;
+        let mut connection = self.connect_provisioning_ws().await?;
 
         #[derive(Deserialize)]
         #[serde(tag = "result")]
@@ -414,9 +614,17 @@ impl AnisetteClient {
         }
 
         loop {
-            // iphone-control: fail out when the provisioning WebSocket drops or errors instead of
-            // spinning forever on None / Err.
-            let data = match connection.next().await {
+            // iphone-control: bound each WebSocket read and fail out when the provisioning socket
+            // drops or errors instead of hanging or spinning forever.
+            let next_item = tokio::time::timeout(REQUEST_TIMEOUT, connection.next())
+                .await
+                .map_err(|_| {
+                    AnisetteError::Anyhow(anyhow::anyhow!(
+                        "Anisette provisioning WebSocket read timed out after {} s",
+                        REQUEST_TIMEOUT.as_secs()
+                    ))
+                })?;
+            let data = match next_item {
                 Some(Ok(data)) => data,
                 Some(Err(e)) => return Err(AnisetteError::WsError(e)),
                 None => {
@@ -437,12 +645,9 @@ impl AnisetteClient {
                         let identifier = Identifier {
                             identifier: base64_encode(&state.keychain_identifier),
                         };
-                        connection
-                            .send(Message::Text(serde_json::to_string(&identifier)?.into()))
-                            .await?;
+                        send_ws_text(&mut connection, serde_json::to_string(&identifier)?).await?;
                     }
                     ProvisionInput::GiveStartProvisioningData => {
-                        let http_client = make_reqwest(false)?;
                         let body_data = ProvisionBodyData {
                             header: Dictionary::new(),
                             request: Dictionary::new(),
@@ -450,7 +655,7 @@ impl AnisetteClient {
                         let resp = self
                             .build_apple_request(
                                 state,
-                                http_client.post(start_provisioning_url),
+                                apple_http.post(start_provisioning_url),
                                 &self.client_info.client_info,
                             )
                             .body(plist_to_string(&body_data)?)
@@ -480,12 +685,9 @@ impl AnisetteClient {
                         let spim = Spim {
                             spim: spim.to_string(),
                         };
-                        connection
-                            .send(Message::Text(serde_json::to_string(&spim)?.into()))
-                            .await?;
+                        send_ws_text(&mut connection, serde_json::to_string(&spim)?).await?;
                     }
                     ProvisionInput::GiveEndProvisioningData { cpim } => {
-                        let http_client = make_reqwest(false)?;
                         let body_data = ProvisionBodyData {
                             header: Dictionary::new(),
                             request: Dictionary::from_iter([("cpim", cpim)].into_iter()),
@@ -493,7 +695,7 @@ impl AnisetteClient {
                         let resp = self
                             .build_apple_request(
                                 state,
-                                http_client.post(end_provisioning_url),
+                                apple_http.post(end_provisioning_url),
                                 &self.client_info.client_info,
                             )
                             .body(plist_to_string(&body_data)?)
@@ -537,16 +739,12 @@ impl AnisetteClient {
                                 ))
                             })?;
                         let end_provisioning = EndProvisioning { ptm, tk };
-                        connection
-                            .send(Message::Text(
-                                serde_json::to_string(&end_provisioning)?.into(),
-                            ))
-                            .await?;
+                        send_ws_text(&mut connection, serde_json::to_string(&end_provisioning)?).await?;
                     }
                     ProvisionInput::ProvisioningSuccess { adi_pb } => {
                         debug!("ProvisioningSuccess");
                         state.adi_pb = Some(base64_decode(&adi_pb)?);
-                        let _ = connection.close(None).await;
+                        let _ = tokio::time::timeout(Duration::from_secs(5), connection.close(None)).await;
                         break;
                     }
                 }
@@ -567,6 +765,7 @@ impl AnisetteClient {
 
 pub struct RemoteAnisetteProviderV3 {
     client_url: String,
+    anisette_ca: Option<PathBuf>,
     client: Option<AnisetteClient>,
     pub state: Option<AnisetteState>,
     configuration_path: PathBuf,
@@ -589,6 +788,12 @@ impl RemoteAnisetteProviderV3 {
 
     pub fn requiring_known_origin(mut self, required: bool) -> Self {
         self.require_known_origin = required;
+        self
+    }
+
+    // iphone-control: optional custom CA PEM trusted only for this Anisette server
+    pub fn with_ca(mut self, anisette_ca: Option<PathBuf>) -> Self {
+        self.anisette_ca = anisette_ca;
         self
     }
 
@@ -624,6 +829,7 @@ impl RemoteAnisetteProviderV3 {
     ) -> RemoteAnisetteProviderV3 {
         RemoteAnisetteProviderV3 {
             client_url: url,
+            anisette_ca: None,
             client: None,
             state: None,
             configuration_path,
@@ -650,7 +856,14 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
             self.check_origin(s)?;
         }
         if self.client.is_none() {
-            self.client = Some(AnisetteClient::new(self.client_url.clone()).await?);
+            self.client = Some(
+                AnisetteClient::new_with_ca(
+                    self.client_url.clone(),
+                    self.anisette_ca.as_deref(),
+                    REQUEST_CONNECT_TIMEOUT,
+                )
+                .await?,
+            );
         }
         if !self.state.as_ref().is_some_and(|s| s.is_provisioned()) {
             self.provision_shared(false).await?;

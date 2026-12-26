@@ -51,37 +51,34 @@ impl Daemon {
             return r;
         }
         // while a task runs, only it acts on the phone (or the user, after taking over): see `ictl_tasks`
-        let (admission, waited) =
+        let (pending, waited) =
             match self.tasks.admit(&req, ctx.task.as_deref(), &mut ctx.expect_udid, &mut ctx.gone).await {
+                Ok(a) => a,
+                Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+            };
+        // Task action confirmation witness (`A6-a`): `PendingAdmission` must pass through `GateStep` inside
+        // `ictl-tasks` (app scope, unconditional destructive `UninstallApp`, or `PendingPageEvalGate` for AI-task
+        // `WebEval`) before entering any lane (docs/task-control.md §5.5).
+        let (verified, asked) =
+            match self.complete_gate(pending, ctx.task_step, ctx.expect_endpoint.as_deref(), &mut ctx.gone).await {
                 Ok(a) => a,
                 Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
             };
         if reset {
             return self.unlock_reset_now(&req, ctx.expect_udid.as_deref()).await;
         }
-        // Task action confirmation: scoped tasks check actions against their app scope, and destructive actions
-        // (`Check::Always`, e.g. `UninstallApp`) always ask for human confirmation even in unscoped tasks
-        // (docs/task-control.md §5.5)
-        let mut gated = Gated::default();
-        if let ictl_tasks::Admission::Actor(t) = &admission {
-            match self.scope_gate(t, &req, ctx.task_step, ctx.expect_endpoint.as_deref(), &mut ctx.gone).await {
-                Ok(g) => gated = g,
-                Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
-            }
-        }
         // held while the task was paused or waiting for the user: the time in the queue starts now
-        let queued_at = if waited || gated.asked { Instant::now() } else { queued_at };
+        let queued_at = if waited || asked { Instant::now() } else { queued_at };
         // an action of the task that no announced step covers is a step of its own
-        let auto = match &admission {
-            ictl_tasks::Admission::Actor(t) if ctx.task_step.is_none() && req.is_device_action() => {
+        let auto = match verified.actor() {
+            Some(t) if ctx.task_step.is_none() && req.is_device_action() => {
                 Some((t.clone(), self.tasks.auto_step(t, &req)))
             }
             _ => None,
         };
         let t0 = Instant::now();
         // boxed: the request's state machine is large, and a connection's task shouldn't carry it on the stack
-        let resp =
-            Box::pin(self.handle_admitted(req, queued_at, received_gen, ctx, &admission, gated.unknown_approved)).await;
+        let resp = Box::pin(self.handle_admitted(req, queued_at, received_gen, ctx, verified)).await;
         if let Some((t, step)) = auto {
             self.tasks.auto_step_done(&t, step, &resp, t0.elapsed().as_millis() as u64);
         }
@@ -109,14 +106,14 @@ impl Daemon {
     pub(crate) fn preflight_task_check(
         &self,
         req: &Request,
-        admission: &ictl_tasks::Admission,
+        check: ictl_tasks::TaskQueueCheck<'_>,
         gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> TaskCheck {
         if gone.as_mut().is_some_and(|rx| rx.try_recv().is_ok()) {
             *gone = None;
             return TaskCheck::Refused(cancelled().with_failure(Delivery::NotSent, FailureStage::Preflight));
         }
-        match self.tasks.still(admission, req) {
+        match self.tasks.still(check, req) {
             ictl_tasks::Still::Admitted => TaskCheck::Admitted,
             ictl_tasks::Still::Refused(r) => {
                 TaskCheck::Refused(r.with_failure(Delivery::NotSent, FailureStage::Preflight))
@@ -139,7 +136,7 @@ impl Daemon {
         &self,
         lock: &'a Mutex<T>,
         req: &Request,
-        admission: &ictl_tasks::Admission,
+        check: ictl_tasks::TaskQueueCheck<'_>,
         queued_at: &mut Instant,
         gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
         counted: bool,
@@ -148,7 +145,7 @@ impl Daemon {
             let waiting = counted.then(|| Waiting::new(self));
             let g = acquire(lock, gone).await?;
             drop(waiting);
-            match self.preflight_task_check(req, admission, gone) {
+            match self.preflight_task_check(req, check, gone) {
                 TaskCheck::Admitted => return Ok(g),
                 TaskCheck::Refused(r) => return Err(r),
                 TaskCheck::Retry => {}
@@ -161,43 +158,44 @@ impl Daemon {
         }
     }
 
-    /// What an action of a task touches, then [`ictl_tasks::Task::check_scope`]. Destructive
-    /// [`ictl_tasks::Check::Always`] requests (such as `UninstallApp`) always ask even in unscoped tasks; scoped
-    /// tasks also check app boundaries. Sensitive button confirmation (payment/deletion/send) runs at execution time
-    /// inside `Lane::Device` so it verifies the live resolved target with zero TOCTOU gap. The device lock is only
-    /// held to look up the app, never while the user decides (the user may take over meanwhile).
-    async fn scope_gate(
+    /// Completes the mandatory [`ictl_tasks::PendingAdmission`] -> [`ictl_tasks::GateStep`] -> [`VerifiedAdmission`]
+    /// confirmation state machine (`A6-a`): scoped tasks check app boundaries, destructive actions (`UninstallApp`)
+    /// ask unconditionally even in unscoped tasks, and AI-task `WebEval` stays in [`ictl_tasks::PendingPageEvalGate`]
+    /// (never minting a regular `TaskPermit`) so it can only execute inside `Lane::Web` after human confirmation and
+    /// page-identity re-verification (`D31`).
+    async fn complete_gate(
         &self,
-        task: &ictl_tasks::Task,
-        req: &Request,
+        pending: ictl_tasks::PendingAdmission,
         step: Option<u64>,
         endpoint: Option<&str>,
         gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
-    ) -> Result<Gated, Response> {
-        use ictl_tasks::{Check, Target};
-        let Some(check) = ictl_tasks::scope_check(req) else { return Ok(Gated::default()) };
-        let target = match check {
-            Check::Always { action, detail } => Target::Always { action, detail },
-            // Always confirmed in any task (scoped or unscoped), deferred to `Lane::Web` so the target page and host
-            // app are resolved first and asked once with full page + scope details (D31).
-            Check::Page => return Ok(Gated::default()),
-            _ if !task.scoped() => return Ok(Gated::default()),
-            Check::AlwaysWhenScoped { action, detail } => Target::AlwaysWhenScoped { action, detail },
-            Check::Url(u) => Target::Url(u),
-            Check::Launch(app) => {
-                let mut g = self.lock_counted(gone, endpoint).await?;
-                Target::Launch(self.resolve_app(&mut g, &app).await.map_err(Response::error)?)
+    ) -> Result<(VerifiedAdmission, bool), Response> {
+        use ictl_tasks::{GateStep, ScopeGate};
+        match pending.next_gate() {
+            GateStep::Admitted(permit) => Ok((VerifiedAdmission::Permit(permit), false)),
+            GateStep::DeferPageEval(page_gate) => Ok((VerifiedAdmission::PageEval(page_gate), false)),
+            GateStep::Confirm(gate) => {
+                let (permit, asked) = match gate {
+                    ScopeGate::Always(g) | ScopeGate::AlwaysWhenScoped(g) => g.confirm(step, gone).await?,
+                    ScopeGate::Url(g) => g.confirm(step, gone).await?,
+                    ScopeGate::Launch(g) => {
+                        let resolved = {
+                            let mut inner = self.lock_counted(gone, endpoint).await?;
+                            self.resolve_app(&mut inner, g.app()).await.map_err(Response::error)?
+                        };
+                        g.confirm(resolved, step, gone).await?
+                    }
+                    ScopeGate::Foreground(g) => {
+                        let front = {
+                            let mut inner = self.lock_counted(gone, endpoint).await?;
+                            self.front_app(&mut inner).await?
+                        };
+                        g.confirm(front, step, gone).await?
+                    }
+                };
+                Ok((VerifiedAdmission::Permit(permit), asked))
             }
-            Check::Foreground => {
-                // the lock is let go before the user is asked (below); the action checks again once it holds it
-                let mut g = self.lock_counted(gone, endpoint).await?;
-                Target::Foreground(self.front_app(&mut g).await?)
-            }
-        };
-        let asked = task.check_scope(&target, step, gone).await?;
-        // an unknown screen is never let into the scope: the user allowed this action on it, nothing more
-        let unknown_approved = asked && target == Target::Foreground(String::new());
-        Ok(Gated { asked, unknown_approved })
+        }
     }
 
     /// Reads a fresh, complete element tree suitable for security gating. Reuses `g.cache.elements` only when it is
@@ -226,15 +224,7 @@ impl Daemon {
     /// Checks coordinate-based pointer actions (`Tap`, `LongPress`, `Touch::Down`, `Swipe` start point, `TapSequence`)
     /// against the fresh live tree right before executing. Returns `Some(ask)` when human confirmation is needed.
     async fn check_sensitive_coords(&self, g: &mut Inner, req: &Request) -> Option<crate::tools::SensitiveAsk> {
-        let is_coord_action = matches!(
-            req,
-            Request::Tap { .. }
-                | Request::LongPress { .. }
-                | Request::Touch { phase: crate::protocol::TouchPhase::Down, .. }
-                | Request::Swipe { .. }
-                | Request::TapSequence { .. }
-        );
-        if !is_coord_action {
+        if !matches!(ictl_tasks::sensitive_check(req), Some(ictl_tasks::SensitiveCheck::Coordinates)) {
             return None;
         }
         let gesture_desc = match req {
@@ -321,7 +311,7 @@ impl Daemon {
                 Some(crate::tools::SensitiveAsk {
                     action,
                     detail,
-                    approval: crate::tools::SensitiveApproval { fingerprint: fp },
+                    fingerprint: crate::tools::SensitiveFingerprint { fingerprint: fp },
                 })
             }
             _ => None,
@@ -359,23 +349,22 @@ impl Daemon {
     }
 
     /// A scoped task's action on the app in front, checked again once it holds the device lock: the app may have
-    /// changed since [`Self::scope_gate`] looked (it lets the lock go, and a request of the agent's or the user may
+    /// changed since [`Self::complete_gate`] looked (it lets the lock go, and a request of the agent's or the user may
     /// come in between). Nobody is asked now (that would hold the lock): out of scope by now, it is refused.
-    /// `unknown_approved`: the user just allowed this action on a screen whose app WDA didn't name ([`Gated`]); that
-    /// screen, still unnamed, is let through, since an unknown app never joins the scope
+    /// An unidentified screen is let through only when the sealed [`ictl_tasks::TaskPermit`] witness recorded a
+    /// one-shot unknown-foreground approval (an unknown app never joins the scope).
     pub(super) async fn scope_recheck(
         &self,
         g: &mut Inner,
         req: &Request,
-        admission: &ictl_tasks::Admission,
-        unknown_approved: bool,
+        permit: &ictl_tasks::TaskPermit,
     ) -> Result<(), Response> {
-        let ictl_tasks::Admission::Actor(t) = admission else { return Ok(()) };
+        let Some(t) = permit.actor() else { return Ok(()) };
         if !t.scoped() || !matches!(ictl_tasks::scope_check(req), Some(ictl_tasks::Check::Foreground)) {
             return Ok(());
         }
         let app = self.front_app(g).await?;
-        recheck_front(t, &app, unknown_approved)
+        recheck_front(t, &app, permit.unknown_foreground_approved())
     }
 }
 
@@ -438,7 +427,7 @@ impl Daemon {
         queued_at: &mut Instant,
         received_gen: u64,
         ctx: &mut CallCtx,
-        admission: &ictl_tasks::Admission,
+        permit: &ictl_tasks::TaskPermit,
         long: Option<crate::admission::Long>,
         work: F,
     ) -> Response
@@ -447,7 +436,10 @@ impl Daemon {
         Fut: std::future::Future<Output = (Device, crate::admission::Pass, Response)>,
     {
         let (device, resp_dev, pass) = {
-            let g = match self.lock_admitted(&self.inner, req, admission, queued_at, &mut ctx.gone, true).await {
+            let g = match self
+                .lock_admitted(&self.inner, req, permit.queue_check(), queued_at, &mut ctx.gone, true)
+                .await
+            {
                 Ok(g) => g,
                 Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
             };
@@ -490,14 +482,121 @@ impl Daemon {
         mut queued_at: Instant,
         received_gen: u64,
         mut ctx: CallCtx,
-        admission: &ictl_tasks::Admission,
-        unknown_approved: bool,
+        verified: VerifiedAdmission,
     ) -> Response {
         let text = |r: crate::error::Result<String>| {
             r.map(|t| Response::text_with(t, crate::protocol::Outcome::default())).unwrap_or_else(Response::error)
         };
+        if matches!(lane(&req), Lane::Web) {
+            // Web Inspector talks to the page, not to WDA: its own lock, the device lock only to look up the device.
+            // Any AI task `WebEval` carries `VerifiedAdmission::PageEval(PendingPageEvalGate)` (never a regular
+            // `TaskPermit`) and must confirm + verify `PageIdentity` on round 2 to mint `PageEvalPermit` (D31 + A6-a);
+            // non-task / takeover calls carry `VerifiedAdmission::Permit` and obtain a direct `PageEvalPermit` (and
+            // `WebTargets` strictly requires `VerifiedAdmission::Permit`).
+            let mut approved: Option<ictl_tasks::ApprovedPageEval<crate::web::PageIdentity>> = None;
+            loop {
+                let mut slot = match self
+                    .lock_admitted(&self.web, &req, verified.queue_check(), &mut queued_at, &mut ctx.gone, false)
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+                };
+                let (device, resp_dev, pass) = {
+                    let g = match acquire(&self.inner, &mut ctx.gone).await {
+                        Ok(g) => g,
+                        Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+                    };
+                    // Re-check caller cancellation and task state after waiting for `self.inner`.
+                    match self.preflight_task_check(&req, verified.queue_check(), &mut ctx.gone) {
+                        TaskCheck::Admitted => {}
+                        TaskCheck::Refused(r) => return r,
+                        TaskCheck::Retry => {
+                            drop(g);
+                            drop(slot);
+                            continue;
+                        }
+                        TaskCheck::Wait(t) => {
+                            drop(g);
+                            drop(slot);
+                            if let Err(r) = t.wait_running(&mut ctx.gone).await {
+                                return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
+                            }
+                            queued_at = Instant::now();
+                            continue;
+                        }
+                    }
+                    match self.admit_pass(&g, &req, queued_at, received_gen, &ctx, None) {
+                        Ok(v) => v,
+                        Err(r) => return r,
+                    }
+                };
+                let (target, expression, timeout_ms) = match &req {
+                    Request::WebTargets => {
+                        let VerifiedAdmission::Permit(_permit) = &verified else {
+                            unreachable!("Request::WebTargets always yields TaskPermit")
+                        };
+                        let r = self.web_targets(&mut slot, &device).await;
+                        drop(slot);
+                        self.check_wifi_identity(&device).await;
+                        drop(pass);
+                        return text(r).with_device(resp_dev);
+                    }
+                    Request::WebEval { target, expression, timeout_ms } => (target, expression, *timeout_ms),
+                    _ => unreachable!("lane"),
+                };
+                let gate = match &verified {
+                    VerifiedAdmission::Permit(permit) => {
+                        let Some(page_permit) = permit.direct_page_eval() else {
+                            unreachable!("AI task WebEval never produces a regular TaskPermit")
+                        };
+                        crate::web::EvalGate::Direct(page_permit)
+                    }
+                    VerifiedAdmission::PageEval(page_gate) => match approved.take() {
+                        Some(verified_page) => crate::web::EvalGate::Approved(verified_page),
+                        None => crate::web::EvalGate::Ask(page_gate.task()),
+                    },
+                };
+                let timeout = Duration::from_millis(timeout_ms);
+                let result = self.web_eval(&mut slot, &device, target, expression, timeout, gate).await;
+                drop(slot);
+                self.check_wifi_identity(&device).await;
+                // Release the admission pass before potentially waiting on interactive user confirmation.
+                drop(pass);
+                match result {
+                    Ok(v) => return text(Ok(v)).with_device(resp_dev),
+                    Err(crate::web::EvalError::Failed(e)) => return text(Err(e)).with_device(resp_dev),
+                    Err(crate::web::EvalError::Refused(r)) => {
+                        return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
+                    }
+                    // Ask the user with `self.web`, `self.inner`, and the admission `Pass` all released; once
+                    // approved, `ictl-tasks` mints `ApprovedPageEval<PageIdentity>`, then round 2 re-locks, re-runs
+                    // `preflight_task_check`, re-picks the page, and calls `verify(&current)` to mint `PageEvalPermit`.
+                    Err(crate::web::EvalError::Ask(ask)) => {
+                        let VerifiedAdmission::PageEval(page_gate) = &verified else {
+                            unreachable!("asked only for AI task WebEval")
+                        };
+                        let verified_page = match page_gate
+                            .confirm(ask.page, ask.action, ask.detail, ctx.task_step, &mut ctx.gone)
+                            .await
+                        {
+                            Ok(v) => v,
+                            Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+                        };
+                        approved = Some(verified_page);
+                        queued_at = Instant::now();
+                    }
+                }
+            }
+        }
+        // Every non-Web lane strictly requires a verified `TaskPermit`; `PendingPageEvalGate` can never cross here.
+        let VerifiedAdmission::Permit(admission) = verified else {
+            unreachable!("PendingPageEvalGate is exclusively for Request::WebEval in Lane::Web")
+        };
+        let admission = &admission;
         match lane(&req) {
             Lane::Snapshot => unreachable!("handled above"),
+            Lane::Web => unreachable!("handled above"),
             Lane::Task => {
                 return Response::error(ictl_l10n::tr!(
                     "task_open、task_events、wda_forward 是流式请求，要用 open_task / task_events / wda-bridge 打开",
@@ -539,93 +638,6 @@ impl Daemon {
                     )
                     .await;
             }
-            // Web Inspector talks to the page, not to WDA: its own lock, the device lock only to look up the device
-            Lane::Web => {
-                // Any AI task (`Admission::Actor`, scoped or unscoped) must resolve the target page first and obtain a
-                // one-time human confirmation before evaluating JavaScript (D31); non-task calls run directly.
-                let actor = match admission {
-                    ictl_tasks::Admission::Actor(t) => Some(t.clone()),
-                    _ => None,
-                };
-                // The exact page identity the user approved (asked with no locks or admission pass held), verified on
-                // round 2 to block TOCTOU drift.
-                let mut approved: Option<crate::web::PageIdentity> = None;
-                loop {
-                    let mut slot = match self
-                        .lock_admitted(&self.web, &req, admission, &mut queued_at, &mut ctx.gone, false)
-                        .await
-                    {
-                        Ok(s) => s,
-                        Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
-                    };
-                    let (device, resp_dev, pass) = {
-                        let g = match acquire(&self.inner, &mut ctx.gone).await {
-                            Ok(g) => g,
-                            Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
-                        };
-                        // Re-check caller cancellation and task state after waiting for `self.inner`.
-                        match self.preflight_task_check(&req, admission, &mut ctx.gone) {
-                            TaskCheck::Admitted => {}
-                            TaskCheck::Refused(r) => return r,
-                            TaskCheck::Retry => {
-                                drop(g);
-                                drop(slot);
-                                continue;
-                            }
-                            TaskCheck::Wait(t) => {
-                                drop(g);
-                                drop(slot);
-                                if let Err(r) = t.wait_running(&mut ctx.gone).await {
-                                    return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
-                                }
-                                queued_at = Instant::now();
-                                continue;
-                            }
-                        }
-                        match self.admit_pass(&g, &req, queued_at, received_gen, &ctx, None) {
-                            Ok(v) => v,
-                            Err(r) => return r,
-                        }
-                    };
-                    let (target, expression, timeout_ms) = match &req {
-                        Request::WebTargets => {
-                            let r = self.web_targets(&mut slot, &device).await;
-                            drop(slot);
-                            self.check_wifi_identity(&device).await;
-                            drop(pass);
-                            return text(r).with_device(resp_dev);
-                        }
-                        Request::WebEval { target, expression, timeout_ms } => (target, expression, *timeout_ms),
-                        _ => unreachable!("lane"),
-                    };
-                    let gate = actor.as_deref().map(|task| crate::web::EvalGate { task, approved: approved.as_ref() });
-                    let timeout = Duration::from_millis(timeout_ms);
-                    let result = self.web_eval(&mut slot, &device, target, expression, timeout, gate).await;
-                    drop(slot);
-                    self.check_wifi_identity(&device).await;
-                    // Release the admission pass before potentially waiting on interactive user confirmation.
-                    drop(pass);
-                    match result {
-                        Ok(v) => return text(Ok(v)).with_device(resp_dev),
-                        Err(crate::web::EvalError::Failed(e)) => return text(Err(e)).with_device(resp_dev),
-                        Err(crate::web::EvalError::Refused(r)) => {
-                            return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
-                        }
-                        // Ask the user with `self.web`, `self.inner`, and the admission `Pass` all released; once
-                        // approved, re-lock, re-run `preflight_task_check`, and re-pick to verify the page identity
-                        // did not drift while waiting.
-                        Err(crate::web::EvalError::Ask(ask)) => {
-                            let t = actor.as_ref().expect("asked only for a task");
-                            let target = ictl_tasks::Target::Always { action: ask.action, detail: ask.detail };
-                            if let Err(r) = t.check_scope(&target, ctx.task_step, &mut ctx.gone).await {
-                                return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
-                            }
-                            approved = Some(ask.page);
-                            queued_at = Instant::now();
-                        }
-                    }
-                }
-            }
             // an install can take minutes and doesn't hold the device lock; installs queue among themselves
             Lane::Install => {
                 let path = match &req {
@@ -653,11 +665,13 @@ impl Daemon {
             // non-controlled devices; finally the phone's own state and report assembly with the lock
             Lane::Doctor => {
                 let host = self.doctor_host().await;
-                let mut g =
-                    match self.lock_admitted(&self.inner, &req, admission, &mut queued_at, &mut ctx.gone, true).await {
-                        Ok(g) => g,
-                        Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
-                    };
+                let mut g = match self
+                    .lock_admitted(&self.inner, &req, admission.queue_check(), &mut queued_at, &mut ctx.gone, true)
+                    .await
+                {
+                    Ok(g) => g,
+                    Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+                };
                 self.maybe_block_identity(&mut g).await;
                 if let Err(r) = self.check_attachment(&req, &g, received_gen, ctx.expect_endpoint.as_deref()) {
                     return r;
@@ -681,7 +695,7 @@ impl Daemon {
                     };
                     queued_at = Instant::now();
                     g = match self
-                        .lock_admitted(&self.inner, &req, admission, &mut queued_at, &mut ctx.gone, true)
+                        .lock_admitted(&self.inner, &req, admission.queue_check(), &mut queued_at, &mut ctx.gone, true)
                         .await
                     {
                         Ok(g) => g,
@@ -725,7 +739,14 @@ impl Daemon {
                     let app = app.clone();
                     let (device, pass, bid) = loop {
                         let mut g = match self
-                            .lock_admitted(&self.inner, &req, admission, &mut queued_at, &mut ctx.gone, true)
+                            .lock_admitted(
+                                &self.inner,
+                                &req,
+                                admission.queue_check(),
+                                &mut queued_at,
+                                &mut ctx.gone,
+                                true,
+                            )
                             .await
                         {
                             Ok(g) => g,
@@ -746,7 +767,7 @@ impl Daemon {
                         // immediately without re-entering the loop; on pause/takeover release `pass` first, await
                         // resumption, then re-validate from the start.
                         drop(g);
-                        match self.preflight_task_check(&req, admission, &mut ctx.gone) {
+                        match self.preflight_task_check(&req, admission.queue_check(), &mut ctx.gone) {
                             TaskCheck::Admitted => break (device, pass, bid),
                             TaskCheck::Refused(r) => return r,
                             TaskCheck::Retry => {
@@ -804,7 +825,7 @@ impl Daemon {
             let last = *self.last_action.lock().unwrap_or_else(|p| p.into_inner());
             last.is_some_and(|t| t.elapsed() < quiet_before(&req))
         };
-        let mut approved_sensitive: Option<crate::tools::SensitiveApproval> = None;
+        let mut approved_sensitive: Option<ictl_tasks::ApprovedSensitive<crate::tools::SensitiveFingerprint>> = None;
         let (response, mut g_guard, invalidates, observation) = loop {
             let mut g_guard = if background {
                 if acting() {
@@ -816,7 +837,10 @@ impl Daemon {
                 }
             } else {
                 // still let through now that it holds the lock: the task may have been paused or taken over meanwhile
-                match self.lock_admitted(&self.inner, &req, admission, &mut queued_at, &mut ctx.gone, true).await {
+                match self
+                    .lock_admitted(&self.inner, &req, admission.queue_check(), &mut queued_at, &mut ctx.gone, true)
+                    .await
+                {
                     Ok(g) => g,
                     Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
                 }
@@ -836,25 +860,40 @@ impl Daemon {
             {
                 return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
             }
-            if let Err(r) = self.scope_recheck(g, &req, admission, unknown_approved).await {
+            if let Err(r) = self.scope_recheck(g, &req, admission).await {
                 return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
             }
-            // Execution-time sensitive guard for coordinate actions (Tap, LongPress, Touch::Down, Swipe, TapSequence):
-            // runs while holding `self.inner`, releases the lock before asking the user, and loops back to re-verify.
-            if self.cfg.guard_sensitive
-                && let ictl_tasks::Admission::Actor(t) = admission
-                && let Some(ask) = self.check_sensitive_coords(g, &req).await
-                && approved_sensitive.as_ref() != Some(&ask.approval)
-            {
-                drop(g_guard);
-                let target = ictl_tasks::Target::Always { action: ask.action, detail: ask.detail };
-                if let Err(r) = t.check_scope(&target, ctx.task_step, &mut ctx.gone).await {
-                    return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
+            // Execution-time sensitive guard witness (`A6-a`): coordinate actions (`Tap`, `LongPress`, `Touch::Down`,
+            // `Swipe`, `TapSequence`) clear against the live element tree (or verify a human-approved fingerprint)
+            // before entering `Daemon::dispatch`; `TapElement` receives `PendingSensitive` and must mint a
+            // `SensitivePermit` inside `Daemon::tap_element` before tapping.
+            let dispatch_sensitive = match admission.sensitive_gate(&req, self.cfg.guard_sensitive) {
+                ictl_tasks::SensitiveGate::Exempt(permit) => DispatchSensitive::Cleared(permit),
+                ictl_tasks::SensitiveGate::CheckCoordinates(pending) => {
+                    match self.check_sensitive_coords(g, &req).await {
+                        None => DispatchSensitive::Cleared(pending.allow_clean()),
+                        Some(ask) => match approved_sensitive.take().and_then(|a| a.verify(&ask.fingerprint).ok()) {
+                            Some(permit) => DispatchSensitive::Cleared(permit),
+                            None => {
+                                drop(g_guard);
+                                let approved = match pending
+                                    .confirm(ask.fingerprint, ask.action, ask.detail, ctx.task_step, &mut ctx.gone)
+                                    .await
+                                {
+                                    Ok(approved) => approved,
+                                    Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+                                };
+                                approved_sensitive = Some(approved);
+                                queued_at = Instant::now();
+                                continue;
+                            }
+                        },
+                    }
                 }
-                approved_sensitive = Some(ask.approval);
-                queued_at = Instant::now();
-                continue;
-            }
+                ictl_tasks::SensitiveGate::CheckNamedElement(pending) => {
+                    DispatchSensitive::NamedElement { pending, approved: approved_sensitive.take() }
+                }
+            };
             let view = ctx.expect_view.as_deref();
             // 改变界面的操作做完后缓存的元素树就作废；只有调用方声明「不改变布局」的按名字点击（max_age_ms > 0）保留
             let keeps_cache = matches!(req, Request::TapElement { max_age_ms, .. } if max_age_ms > 0);
@@ -874,12 +913,7 @@ impl Daemon {
                     ctx.gone = None;
                     return false;
                 }
-                matches!(self.tasks.still(admission, req), ictl_tasks::Still::Admitted)
-            };
-            let sensitive_guard = if self.cfg.guard_sensitive && matches!(admission, ictl_tasks::Admission::Actor(_)) {
-                Some(approved_sensitive.as_ref())
-            } else {
-                None
+                matches!(self.tasks.still(admission.queue_check(), req), ictl_tasks::Still::Admitted)
             };
             let mut tap_ask: Option<crate::tools::SensitiveAsk> = None;
             let response = if background {
@@ -901,7 +935,8 @@ impl Daemon {
                             view,
                             ctx.watched,
                             &mut may_continue,
-                            sensitive_guard,
+                            admission,
+                            dispatch_sensitive,
                             &mut tap_ask,
                         )),
                     );
@@ -951,7 +986,8 @@ impl Daemon {
                     view,
                     ctx.watched,
                     &mut may_continue,
-                    sensitive_guard,
+                    admission,
+                    dispatch_sensitive,
                     &mut tap_ask,
                 ))
                 .await
@@ -962,14 +998,19 @@ impl Daemon {
                     g.cache.acted_at = saved_acted_at;
                     g.cache.elements = None;
                     drop(g_guard);
-                    let ictl_tasks::Admission::Actor(t) = admission else {
-                        unreachable!("sensitive_guard is only set for Admission::Actor")
+                    let ictl_tasks::SensitiveGate::CheckNamedElement(pending) =
+                        admission.sensitive_gate(&req, self.cfg.guard_sensitive)
+                    else {
+                        unreachable!("tap_ask is only set for guarded TapElement inside an AI task")
                     };
-                    let target = ictl_tasks::Target::Always { action: ask.action, detail: ask.detail };
-                    if let Err(r) = t.check_scope(&target, ctx.task_step, &mut ctx.gone).await {
-                        return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
-                    }
-                    approved_sensitive = Some(ask.approval);
+                    let approved = match pending
+                        .confirm(ask.fingerprint, ask.action, ask.detail, ctx.task_step, &mut ctx.gone)
+                        .await
+                    {
+                        Ok(approved) => approved,
+                        Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+                    };
+                    approved_sensitive = Some(approved);
                     queued_at = Instant::now();
                     continue;
                 }
@@ -991,7 +1032,7 @@ impl Daemon {
             && g.conn.device().is_some()
             && !self.usb_route_invalidated(g)
             && !matches!(response, Response::Error { .. })
-            && let ictl_tasks::Admission::Actor(t) = admission
+            && let Some(t) = admission.actor()
         {
             t.observed();
         }
@@ -1007,7 +1048,8 @@ impl Daemon {
         view: Option<&str>,
         watched: bool,
         may_continue: &mut dyn FnMut(&Request) -> bool,
-        sensitive_guard: Option<Option<&crate::tools::SensitiveApproval>>,
+        _permit: &ictl_tasks::TaskPermit,
+        sensitive: DispatchSensitive<'_>,
         tap_ask: &mut Option<crate::tools::SensitiveAsk>,
     ) -> Response {
         // what the text reports, for clients that act on it (Response::Text.outcome)
@@ -1044,8 +1086,8 @@ impl Daemon {
                     text
                 })
             }
-            Request::Tap { x, y, count } => self.tap(g, x, y, count, view).await,
-            Request::TapSequence { points } => self.tap_sequence(g, &points).await,
+            Request::Tap { x, y, count } => self.tap(g, x, y, count, view, sensitive.into_cleared()).await,
+            Request::TapSequence { points } => self.tap_sequence(g, &points, sensitive.into_cleared()).await,
             Request::TapElement { ref text, index, max_age_ms, scroll, ref selector } => {
                 let target = crate::tools::TapTarget {
                     text,
@@ -1053,7 +1095,7 @@ impl Daemon {
                     max_age: Duration::from_millis(max_age_ms),
                     scroll,
                     selector,
-                    sensitive_guard,
+                    sensitive_guard: sensitive.into_tap_sensitive(),
                 };
                 match self.tap_element(g, target, &mut || may_continue(&req)).await {
                     Ok(crate::tools::TapResult::Done((t, missed))) => {
@@ -1072,9 +1114,12 @@ impl Daemon {
                     Err(e) => Err(e),
                 }
             }
-            Request::LongPress { x, y, seconds } => self.long_press(g, x, y, seconds, view).await,
+            Request::LongPress { x, y, seconds } => {
+                self.long_press(g, x, y, seconds, view, sensitive.into_cleared()).await
+            }
             Request::Swipe { from, to, seconds, hold } => {
-                self.swipe(g, crate::tools::Stroke { from, to, seconds, hold }, view, watched).await
+                self.swipe(g, crate::tools::Stroke { from, to, seconds, hold }, view, watched, sensitive.into_cleared())
+                    .await
             }
             Request::TypeText { text, submit } => self.type_text(g, &text, submit, &mut outcome.field_verified).await,
             Request::ReplaceText { text, submit } => {
@@ -1090,7 +1135,7 @@ impl Daemon {
             }),
             Request::Touch { phase, x, y } => {
                 return self
-                    .touch(g, phase, x, y, view)
+                    .touch(g, phase, x, y, view, sensitive.into_cleared())
                     .await
                     .map(|()| Response::text_with("", outcome))
                     .unwrap_or_else(|e| e);
@@ -1380,6 +1425,57 @@ fn gave_way() -> Response {
     )
 }
 
+/// Two-branch post-gate witness separating regular requests ([`ictl_tasks::TaskPermit`]) from unconfirmed AI-task
+/// `Request::WebEval` ([`ictl_tasks::PendingPageEvalGate`]), ensuring `Check::Page` can never mint a regular
+/// `TaskPermit` or enter any non-Web lane (`A6-a` + `D31`).
+enum VerifiedAdmission {
+    Permit(ictl_tasks::TaskPermit),
+    PageEval(ictl_tasks::PendingPageEvalGate),
+}
+
+impl VerifiedAdmission {
+    fn actor(&self) -> Option<&Arc<ictl_tasks::Task>> {
+        match self {
+            Self::Permit(p) => p.actor(),
+            Self::PageEval(g) => Some(g.actor()),
+        }
+    }
+
+    fn queue_check(&self) -> ictl_tasks::TaskQueueCheck<'_> {
+        match self {
+            Self::Permit(p) => p.queue_check(),
+            Self::PageEval(g) => g.queue_check(),
+        }
+    }
+}
+
+/// Sensitive-button clearance carried into [`Daemon::dispatch`] (`A6-a`): every coordinate gesture consumes a sealed
+/// [`ictl_tasks::SensitivePermit`] by value; `TapElement` carries [`ictl_tasks::PendingSensitive`] and must mint its
+/// [`ictl_tasks::SensitivePermit`] right before calling `tap_at_with_rotation`.
+enum DispatchSensitive<'a> {
+    Cleared(ictl_tasks::SensitivePermit),
+    NamedElement {
+        pending: ictl_tasks::PendingSensitive<'a>,
+        approved: Option<ictl_tasks::ApprovedSensitive<crate::tools::SensitiveFingerprint>>,
+    },
+}
+
+impl<'a> DispatchSensitive<'a> {
+    fn into_cleared(self) -> ictl_tasks::SensitivePermit {
+        match self {
+            Self::Cleared(permit) => permit,
+            Self::NamedElement { .. } => unreachable!("CheckNamedElement is only emitted for Request::TapElement"),
+        }
+    }
+
+    fn into_tap_sensitive(self) -> crate::tools::TapSensitive<'a> {
+        match self {
+            Self::Cleared(permit) => crate::tools::TapSensitive::Exempt(permit),
+            Self::NamedElement { pending, approved } => crate::tools::TapSensitive::Check { pending, approved },
+        }
+    }
+}
+
 /// Non-blocking result of [`Daemon::preflight_task_check`].
 pub(crate) enum TaskCheck {
     /// Caller is still alive and the task still admits this request; proceed without dropping locks.
@@ -1390,14 +1486,6 @@ pub(crate) enum TaskCheck {
     Retry,
     /// Task is paused/takeover/waiting; release locks/passes, await [`ictl_tasks::Task::wait_running`], then loop.
     Wait(Arc<ictl_tasks::Task>),
-}
-
-/// What [`Daemon::scope_gate`] found: whether the user was asked, and whether what they allowed was an action on a
-/// screen whose app is unknown (it doesn't join the scope, so [`Daemon::scope_recheck`] needs to know)
-#[derive(Debug, Default, Clone, Copy)]
-struct Gated {
-    asked: bool,
-    unknown_approved: bool,
 }
 
 tokio::task_local! {

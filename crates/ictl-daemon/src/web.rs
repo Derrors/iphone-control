@@ -38,11 +38,15 @@ impl PageIdentity {
     }
 }
 
-/// Task confirmation context for `WebEval`: any task (scoped or unscoped) must resolve the unique target page first,
-/// obtain a one-time human confirmation, and verify on round 2 that [`PageIdentity`] has not drifted (D31).
-pub(crate) struct EvalGate<'a> {
-    pub task: &'a ictl_tasks::Task,
-    pub approved: Option<&'a PageIdentity>,
+/// Compile-time witness controlling whether [`Daemon::web_eval`] may execute JavaScript (`D31` + `A6-a`):
+/// non-task calls supply [`Self::Direct`] with a sealed [`ictl_tasks::PageEvalPermit`]; AI task calls must resolve the
+/// target page via [`Self::Ask`] first, obtain a sealed [`ictl_tasks::ApprovedPageEval`] after human confirmation, and
+/// pass [`Self::Approved`] on round 2 so `ApprovedPageEval::verify(&current)` mints a single-use
+/// [`ictl_tasks::PageEvalPermit`] only when [`PageIdentity`] has not drifted.
+pub(crate) enum EvalGate<'a> {
+    Direct(ictl_tasks::PageEvalPermit),
+    Ask(&'a ictl_tasks::Task),
+    Approved(ictl_tasks::ApprovedPageEval<PageIdentity>),
 }
 
 /// Single human confirmation request produced after resolving the target page and its host app.
@@ -118,7 +122,7 @@ impl Daemon {
         target: &str,
         expression: &str,
         timeout: Duration,
-        gate: Option<EvalGate<'_>>,
+        gate: EvalGate<'_>,
     ) -> Result<String, EvalError> {
         #[cfg(test)]
         let test_backend = self.test_web_eval.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -146,20 +150,19 @@ impl Daemon {
             EvalError::Refused(crate::protocol::Response::error(msg))
         })?;
         // Any task (scoped or unscoped) must confirm once with the resolved page identity before running JS, and
-        // re-verify the page identity after approval (D31).
-        if let Some(gate) = gate {
-            check_eval_gate(&gate, page, &apps, expression)?;
-        }
+        // re-verify the page identity after approval; `check_eval_gate` yields the single-use `WebEvalPermit` (D31 + A6-a).
+        let permit = check_eval_gate(gate, page, &apps, expression)?;
 
         #[cfg(test)]
         let r = match test_backend {
             Some(backend) => {
+                let _consumed_permit = permit;
                 (backend.evaluate)(page, expression, timeout).map_err(|e| EvalError::Failed(page_error(&e).into()))?
             }
-            None => evaluate_on_conn(slot, page, expression, timeout).await?,
+            None => evaluate_on_conn(slot, page, expression, timeout, permit).await?,
         };
         #[cfg(not(test))]
-        let r = evaluate_on_conn(slot, page, expression, timeout).await?;
+        let r = evaluate_on_conn(slot, page, expression, timeout, permit).await?;
 
         Ok(match r {
             Eval::Value(None) => "undefined".into(),
@@ -186,6 +189,7 @@ async fn evaluate_on_conn(
     page: &Page,
     expression: &str,
     timeout: Duration,
+    _permit: ictl_tasks::PageEvalPermit,
 ) -> Result<Eval, EvalError> {
     let conn = slot.as_mut().ok_or(crate::error::Error::from("Web Inspector"))?;
     conn.used = Instant::now();
@@ -293,18 +297,32 @@ fn shown_app<'a>(p: &Page, apps: &'a [App]) -> Option<&'a App> {
     app.and_then(|a| a.host.as_deref()).and_then(|h| apps.iter().find(|a| a.id == h)).or(app)
 }
 
-/// Enforces unconditional one-time human confirmation for any task `WebEval` (D31):
-/// - First pass (`approved: None`): returns `EvalError::Ask` with a single confirmation prompt showing the resolved
-///   host app (plus out-of-scope notice when the task is scoped and the host app is outside scope), page title/URL,
-///   page id, and expression summary.
-/// - Second pass (`approved: Some(expected)`): allows execution only if `(app_id, id, host_bundle, url)` still matches;
-///   any drift returns `EvalError::Refused` without asking again.
-fn check_eval_gate(gate: &EvalGate<'_>, page: &Page, apps: &[App], expression: &str) -> Result<(), EvalError> {
-    let current = PageIdentity::of(page, apps);
-    match gate.approved {
-        None => Err(EvalError::Ask(Box::new(build_eval_ask(gate.task, page, apps, &current, expression)))),
-        Some(expected) if current == *expected => Ok(()),
-        Some(expected) => Err(EvalError::Refused(crate::protocol::Response::error(drift_message(expected, &current)))),
+/// Enforces unconditional one-time human confirmation for any task `WebEval` (`D31` + `A6-a`):
+/// - [`EvalGate::Direct`]: non-task / supervisor request already carrying a sealed [`ictl_tasks::PageEvalPermit`].
+/// - [`EvalGate::Ask`]: first pass inside a task; returns `EvalError::Ask` with a single confirmation prompt showing
+///   the resolved host app (plus out-of-scope notice when scoped and outside scope), page title/URL, page id, and
+///   expression summary.
+/// - [`EvalGate::Approved`]: second pass carrying [`ictl_tasks::ApprovedPageEval`]; delegates anti-TOCTOU identity
+///   comparison to `approved.verify(&current)` inside `ictl-tasks`, returning [`ictl_tasks::PageEvalPermit`] only on
+///   exact `(app_id, id, host_bundle, url)` match and `EvalError::Refused` on any drift.
+fn check_eval_gate(
+    gate: EvalGate<'_>,
+    page: &Page,
+    apps: &[App],
+    expression: &str,
+) -> Result<ictl_tasks::PageEvalPermit, EvalError> {
+    match gate {
+        EvalGate::Direct(permit) => Ok(permit),
+        EvalGate::Ask(task) => {
+            let current = PageIdentity::of(page, apps);
+            Err(EvalError::Ask(Box::new(build_eval_ask(task, page, apps, &current, expression))))
+        }
+        EvalGate::Approved(approved) => {
+            let current = PageIdentity::of(page, apps);
+            approved.verify(&current).map_err(|expected| {
+                EvalError::Refused(crate::protocol::Response::error(drift_message(&expected, &current)))
+            })
+        }
     }
 }
 
@@ -557,11 +575,21 @@ mod tests {
         ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
             let ts = ictl_tasks::Tasks::load(None);
             let (scoped, _) = ts.open("x", "test", Some("phone"), vec!["com.apple.Preferences".into()], None).unwrap();
-            let first_scoped = EvalGate { task: &scoped, approved: None };
+
+            // Non-task (`Direct`) carries a permit and passes immediately without asking.
+            assert!(
+                check_eval_gate(
+                    EvalGate::Direct(ictl_tasks::PageEvalPermit::test_permit()),
+                    &safari_page,
+                    &apps,
+                    "1+1"
+                )
+                .is_ok()
+            );
 
             // In-scope page STILL requires confirmation inside a task, without out-of-scope wording.
             let Err(EvalError::Ask(in_scope_ask)) =
-                check_eval_gate(&first_scoped, &prefs_page, &apps, "document.title")
+                check_eval_gate(EvalGate::Ask(&scoped), &prefs_page, &apps, "document.title")
             else {
                 panic!("in-scope task WebEval must still ask");
             };
@@ -581,7 +609,8 @@ mod tests {
             assert!(!in_scope_ask.detail.contains("任务范围："), "{}", in_scope_ask.detail);
 
             // Out-of-scope page asks ONCE and folds scope boundary notice into that same prompt.
-            let Err(EvalError::Ask(oos_ask)) = check_eval_gate(&first_scoped, &safari_page, &apps, "document.cookie")
+            let Err(EvalError::Ask(oos_ask)) =
+                check_eval_gate(EvalGate::Ask(&scoped), &safari_page, &apps, "document.cookie")
             else {
                 panic!("out-of-scope task WebEval must ask");
             };
@@ -605,7 +634,8 @@ mod tests {
             assert!(oos_ask.detail.contains("document.cookie"), "{}", oos_ask.detail);
 
             // Unknown host in a scoped task is also marked out-of-scope in the same prompt.
-            let Err(EvalError::Ask(unk_ask)) = check_eval_gate(&first_scoped, &unknown_page, &apps, "1+1") else {
+            let Err(EvalError::Ask(unk_ask)) = check_eval_gate(EvalGate::Ask(&scoped), &unknown_page, &apps, "1+1")
+            else {
                 panic!("unknown-host task WebEval must ask");
             };
             assert_eq!(
@@ -624,28 +654,28 @@ mod tests {
             );
 
             // Round 2: exact match passes (including for unknown host).
-            let approved_unknown = EvalGate { task: &scoped, approved: Some(&unk_ask.page) };
-            assert!(check_eval_gate(&approved_unknown, &unknown_page, &apps, "1+1").is_ok());
+            let approved =
+                |p: &PageIdentity| EvalGate::Approved(ictl_tasks::ApprovedPageEval::test_approved(p.clone()));
+            assert!(check_eval_gate(approved(&unk_ask.page), &unknown_page, &apps, "1+1").is_ok());
 
             // Round 2 drift: host_bundle changed -> Refused (never re-asks).
-            let r = check_eval_gate(&approved_unknown, &wechat_page, &apps, "1+1");
+            let r = check_eval_gate(approved(&unk_ask.page), &wechat_page, &apps, "1+1");
             assert!(
                 matches!(&r, Err(EvalError::Refused(crate::protocol::Response::Error { message, .. })) if message.contains("com.tencent.xin")),
                 "host_bundle drift must refuse"
             );
 
-            let approved_safari = EvalGate { task: &scoped, approved: Some(&oos_ask.page) };
-            assert!(check_eval_gate(&approved_safari, &safari_page, &apps, "document.cookie").is_ok());
+            assert!(check_eval_gate(approved(&oos_ask.page), &safari_page, &apps, "document.cookie").is_ok());
             // Round 2: title-only flicker (e.g. unread badge `(1) -> (2)`) MUST still pass.
             let title_only_change = page("PID:3", 7, "https://shop.example/pay", "(2) Checkout");
             assert!(
-                check_eval_gate(&approved_safari, &title_only_change, &apps, "document.cookie").is_ok(),
+                check_eval_gate(approved(&oos_ask.page), &title_only_change, &apps, "document.cookie").is_ok(),
                 "title-only change must not cause a false refusal"
             );
             // Round 2 drift: host_bundle changed to unknown -> Refused.
             assert!(
                 matches!(
-                    check_eval_gate(&approved_safari, &unknown_page, &apps, "document.cookie"),
+                    check_eval_gate(approved(&oos_ask.page), &unknown_page, &apps, "document.cookie"),
                     Err(EvalError::Refused(_))
                 ),
                 "host_bundle drift to unknown must refuse, not ask twice"
@@ -654,7 +684,7 @@ mod tests {
             let same_host_other_app = page("PID:2", 7, "https://shop.example/pay", "Checkout");
             assert!(
                 matches!(
-                    check_eval_gate(&approved_safari, &same_host_other_app, &apps, "document.cookie"),
+                    check_eval_gate(approved(&oos_ask.page), &same_host_other_app, &apps, "document.cookie"),
                     Err(EvalError::Refused(_))
                 ),
                 "app_id drift must refuse"
@@ -663,7 +693,7 @@ mod tests {
             let same_app_other_id = page("PID:3", 8, "https://shop.example/pay", "Checkout");
             assert!(
                 matches!(
-                    check_eval_gate(&approved_safari, &same_app_other_id, &apps, "document.cookie"),
+                    check_eval_gate(approved(&oos_ask.page), &same_app_other_id, &apps, "document.cookie"),
                     Err(EvalError::Refused(_))
                 ),
                 "page id drift must refuse"
@@ -672,7 +702,7 @@ mod tests {
             // host_bundle) -> Refused with old/new URLs in message.
             for new_url in ["https://other.example/confirm", "https://shop.example/pay#/confirm"] {
                 let navigated = page("PID:3", 7, new_url, "Checkout");
-                let r = check_eval_gate(&approved_safari, &navigated, &apps, "document.cookie");
+                let r = check_eval_gate(approved(&oos_ask.page), &navigated, &apps, "document.cookie");
                 assert!(
                     matches!(
                         &r,
@@ -686,8 +716,8 @@ mod tests {
             // Unscoped task ALSO requires confirmation unconditionally, without out-of-scope notice.
             let ts_unscoped = ictl_tasks::Tasks::load(None);
             let (unscoped, _) = ts_unscoped.open("u", "test", Some("phone"), Vec::new(), None).unwrap();
-            let first_unscoped = EvalGate { task: &unscoped, approved: None };
-            let Err(EvalError::Ask(u_ask)) = check_eval_gate(&first_unscoped, &safari_page, &apps, "location.href")
+            let Err(EvalError::Ask(u_ask)) =
+                check_eval_gate(EvalGate::Ask(&unscoped), &safari_page, &apps, "location.href")
             else {
                 panic!("unscoped task WebEval must ask");
             };

@@ -40,7 +40,11 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 use ictl_protocol::{Request, Response, TaskEvent, TaskInfo, TouchPhase};
 
-pub use scope::{Check, Target, scope_check};
+pub use scope::{
+    AlwaysGate, ApprovedPageEval, ApprovedSensitive, Check, ForegroundGate, GateStep, LaunchGate, PageEvalPermit,
+    PendingAdmission, PendingPageEvalGate, PendingSensitive, ScopeGate, SensitiveCheck, SensitiveGate, SensitivePermit,
+    Target, TaskQueueCheck, UrlGate, scope_check, sensitive_check,
+};
 pub use sensitive::{
     SensitiveKind, SensitiveMatch, classify_sensitive_text, is_ignored_element_kind, is_keyboard_or_input_kind,
 };
@@ -298,14 +302,115 @@ fn look_first() -> Response {
     ))
 }
 
-/// How [`Tasks::admit`] lets a request through
-pub enum Admission {
+#[derive(Clone)]
+pub(crate) enum AdmissionKind {
     /// No task is involved
     Free,
     /// Part of this task
     Actor(Arc<Task>),
     /// Someone other than the task acts while the user has taken over
-    Supervisor(Arc<Task>),
+    Supervisor,
+}
+
+/// Verified admission witness required to execute a regular request against the device (`A6-a`).
+///
+/// External crates cannot construct a `TaskPermit` directly: it can only be obtained from [`Tasks::admit`] via
+/// [`PendingAdmission::next_gate`] after completing any required [`GateStep`] confirmation inside `ictl-tasks`.
+/// AI-task `Request::WebEval` requests never mint a `TaskPermit` (they stay in [`PendingPageEvalGate`]).
+///
+/// ```compile_fail,E0451
+/// use ictl_tasks::TaskPermit;
+/// let _ = TaskPermit { kind: panic!(), unknown_foreground_approved: false };
+/// ```
+///
+/// ```compile_fail,E0308
+/// use ictl_tasks::{PendingAdmission, Tasks};
+/// fn bypass(tasks: &Tasks, pending: PendingAdmission, req: &ictl_protocol::Request) {
+///     let _ = tasks.still(pending, req);
+/// }
+/// ```
+#[derive(Clone)]
+pub struct TaskPermit {
+    kind: AdmissionKind,
+    unknown_foreground_approved: bool,
+}
+
+impl TaskPermit {
+    pub(crate) fn new(kind: AdmissionKind, unknown_foreground_approved: bool) -> Self {
+        Self { kind, unknown_foreground_approved }
+    }
+
+    /// The active task executing this request, or `None` for non-task / supervisor requests.
+    pub fn actor(&self) -> Option<&Arc<Task>> {
+        match &self.kind {
+            AdmissionKind::Actor(t) => Some(t),
+            AdmissionKind::Free | AdmissionKind::Supervisor => None,
+        }
+    }
+
+    /// Whether no task restricts this request (`Free`).
+    pub fn is_free(&self) -> bool {
+        matches!(self.kind, AdmissionKind::Free)
+    }
+
+    /// Whether this request belongs to the active AI task (`Actor`).
+    pub fn is_actor(&self) -> bool {
+        matches!(self.kind, AdmissionKind::Actor(_))
+    }
+
+    /// Whether the user is acting during task takeover (`Supervisor`).
+    pub fn is_supervisor(&self) -> bool {
+        matches!(self.kind, AdmissionKind::Supervisor)
+    }
+
+    /// Whether the user just allowed this one-shot action on a screen whose foreground app was unidentified.
+    pub fn unknown_foreground_approved(&self) -> bool {
+        self.unknown_foreground_approved
+    }
+
+    /// Borrows a [`TaskQueueCheck`] for [`Tasks::still`] / `lock_admitted` / `preflight_task_check`.
+    pub fn queue_check(&self) -> TaskQueueCheck<'_> {
+        TaskQueueCheck::new(&self.kind)
+    }
+
+    /// Mints a direct [`PageEvalPermit`] for non-task (`Free`) and human-takeover (`Supervisor`) requests.
+    /// Always returns `None` for an AI task (`Actor`), whose `Request::WebEval` requests stay in
+    /// [`PendingPageEvalGate`] and must confirm + re-verify identity before obtaining a [`PageEvalPermit`].
+    pub fn direct_page_eval(&self) -> Option<PageEvalPermit> {
+        match &self.kind {
+            AdmissionKind::Free | AdmissionKind::Supervisor => Some(PageEvalPermit::mint()),
+            AdmissionKind::Actor(_) => None,
+        }
+    }
+
+    /// Returns the execution-time [`SensitiveGate`] required by `Lane::Device` (`A6-a`):
+    /// non-task / supervisor requests, requests with `guard_enabled == false`, and non-touch/tap requests receive an
+    /// exempt [`SensitivePermit`] directly; coordinate gestures and `TapElement` inside a guarded AI task receive a
+    /// [`PendingSensitive`] handle that must clear live classification or confirm+verify before minting
+    /// [`SensitivePermit`].
+    pub fn sensitive_gate(&self, req: &Request, guard_enabled: bool) -> SensitiveGate<'_> {
+        if !guard_enabled {
+            return SensitiveGate::Exempt(SensitivePermit::mint());
+        }
+        let AdmissionKind::Actor(task) = &self.kind else {
+            return SensitiveGate::Exempt(SensitivePermit::mint());
+        };
+        match sensitive_check(req) {
+            None => SensitiveGate::Exempt(SensitivePermit::mint()),
+            Some(SensitiveCheck::Coordinates) => SensitiveGate::CheckCoordinates(PendingSensitive::new(task)),
+            Some(SensitiveCheck::NamedElement) => SensitiveGate::CheckNamedElement(PendingSensitive::new(task)),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn test_free() -> Self {
+        Self::new(AdmissionKind::Free, false)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn test_actor(task: Arc<Task>) -> Self {
+        Self::new(AdmissionKind::Actor(task), false)
+    }
 }
 
 pub struct Tasks {
@@ -529,7 +634,7 @@ impl Tasks {
     }
 
     /// Opens a task on `udid` (the controlled device), returning the task handle and its bearer token.
-    /// `apps`: bundle IDs it may act in, empty for no limit (see [`Task::check_scope`])
+    /// `apps`: bundle IDs it may act in, empty for no limit (enforced via [`PendingAdmission::next_gate`] / [`ScopeGate`])
     /// `opener`: the process opening it, which may then name its agent ([`Request::TaskAgent`])
     pub fn open(
         &self,
@@ -638,15 +743,16 @@ impl Tasks {
     }
 
     /// Decides whether a request may go on while tasks exist; holds a task's own requests while it isn't running.
-    /// `expect_udid` is set to the task's device for its requests. Returns whether it waited (the request's time in
-    /// the queue starts again)
+    /// `expect_udid` is set to the task's device for its requests. Returns an unresolved [`PendingAdmission`] (which
+    /// must be advanced through [`PendingAdmission::next_gate`] to obtain a verified [`TaskPermit`] witness) and
+    /// whether it waited (the request's time in the queue starts again).
     pub async fn admit(
         &self,
         req: &Request,
         token: Option<&str>,
         expect_udid: &mut Option<String>,
         gone: &mut Option<oneshot::Receiver<()>>,
-    ) -> Result<(Admission, bool), Response> {
+    ) -> Result<(PendingAdmission, bool), Response> {
         if let Some(token) = token {
             let task = self.by_token(token).filter(|t| t.is_active()).ok_or_else(|| refuse(ended_message()))?;
             if matches!(req, Request::SelectDevice { .. }) {
@@ -693,16 +799,18 @@ impl Tasks {
                 break;
             }
             *expect_udid = Some(task.udid.clone());
-            return Ok((Admission::Actor(task), waited));
+            return Ok((PendingAdmission::new(AdmissionKind::Actor(task), req), waited));
         }
-        self.admit_other(req).map(|a| (a, false))
+        self.admit_other(req).map(|kind| (PendingAdmission::new(kind, req), false))
     }
 
     /// [`Self::admit`] again once the request holds its lock (it may have queued for it a while): the task may have
-    /// been paused or taken over, or handed back, meanwhile. A request of the task waits for it to run again
-    pub fn still(&self, admission: &Admission, req: &Request) -> Still {
-        match admission {
-            Admission::Actor(task) => {
+    /// been paused or taken over, or handed back, meanwhile. A request of the task waits for it to run again.
+    /// Requires a [`TaskQueueCheck`] borrowed from a verified [`TaskPermit`] or [`PendingPageEvalGate`] (cannot be
+    /// called with an unresolved [`PendingAdmission`]).
+    pub fn still(&self, check: TaskQueueCheck<'_>, req: &Request) -> Still {
+        match check.kind() {
+            AdmissionKind::Actor(task) => {
                 let st = task.lock();
                 match st.status {
                     // nothing taken here: see `Still::Said`
@@ -713,7 +821,7 @@ impl Tasks {
                     _ => Still::Wait(task.clone()),
                 }
             }
-            Admission::Free | Admission::Supervisor(_) => match self.admit_other(req) {
+            AdmissionKind::Free | AdmissionKind::Supervisor => match self.admit_other(req) {
                 Ok(_) => Still::Admitted,
                 Err(r) => Still::Refused(r),
             },
@@ -732,22 +840,22 @@ impl Tasks {
     }
 
     /// [`Self::admit`] for a request without a task's token
-    fn admit_other(&self, req: &Request) -> Result<Admission, Response> {
+    fn admit_other(&self, req: &Request) -> Result<AdmissionKind, Response> {
         if matches!(req, Request::SelectDevice { .. })
             && let Some(why) = self.switch_refused()
         {
             return Err(refuse(&why));
         }
-        let Some(task) = self.active() else { return Ok(Admission::Free) };
+        let Some(task) = self.active() else { return Ok(AdmissionKind::Free) };
         if !acts(req) || matches!(req, Request::Wifi { on: false, .. } | Request::Touch { phase: TouchPhase::Up, .. }) {
-            return Ok(Admission::Free);
+            return Ok(AdmissionKind::Free);
         }
         let mut st = task.lock();
         if st.status == Status::Takeover {
             // the agent looks again before its next action
             st.recheck = true;
             drop(st);
-            return Ok(Admission::Supervisor(task));
+            return Ok(AdmissionKind::Supervisor);
         }
         Err(refuse(&ictl_l10n::trf!(
             "AI 任务「{}」正在操作这台设备（{}）。要自己操作，先接管或停止这个任务",

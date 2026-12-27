@@ -138,6 +138,16 @@ class DeviceTests(unittest.TestCase):
         self.assertFalse(dev.ready("WDA unavailable\nScreen: 1024x768 points"))
         self.assertFalse(dev.ready("WDA 不可用\n屏幕: 1024x768 点"))
 
+    def test_spotlight_cleanup_only_recognizes_our_exact_query(self):
+        field = 'TextField "SpotlightSearchField" value="设置" @(195,444) 374x48'
+        by_id = 'SearchField "Spotlight" id="SpotlightSearchField" value="设置" @(195,444) 374x48'
+        self.assertTrue(dev.spotlight_has_test_query(field, "设置"))
+        self.assertTrue(dev.spotlight_has_test_query(by_id, "设置"))
+        for other in ("", field.replace("设置", "设置项"), field.replace("SpotlightSearchField", "SearchField"),
+                      field.replace("TextField", "Cell"), field + "\n" + by_id):
+            with self.subTest(other=other):
+                self.assertFalse(dev.spotlight_has_test_query(other, "设置"))
+
     def test_spotlight_queries_reads_search_field_and_ignores_siri_suggestions(self):
         # Typed query present in SearchField value (or label when value equals label and describe() omits value="...")
         typed = (

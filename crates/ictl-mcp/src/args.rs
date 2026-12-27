@@ -109,7 +109,13 @@ pub(crate) fn element_selector(a: &Args) -> Result<protocol::ElementSelector, St
             .into());
         }
     };
-    Ok(protocol::ElementSelector { kind: (!kind.is_empty()).then_some(kind), id: (!id.is_empty()).then_some(id), mode })
+    Ok(protocol::ElementSelector {
+        kind: (!kind.is_empty()).then_some(kind),
+        id: (!id.is_empty()).then_some(id),
+        mode,
+        within: protocol::ElementSelector::scope_arg("within", a.0.get("within"))?,
+        within_kind: protocol::ElementSelector::scope_arg("within_kind", a.0.get("within_kind"))?,
+    })
 }
 
 pub fn to_request(name: &str, args: &Map<String, Value>) -> Result<Request, String> {

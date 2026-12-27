@@ -62,16 +62,34 @@ fn requests_round_trip_as_tagged_json() {
         index: 0,
         max_age_ms: 0,
         scroll: Some(ScrollSearch { down: true, max: 8 }),
-        selector: ElementSelector { kind: Some("Button".into()), id: Some("ok-btn".into()), mode: MatchMode::Exact },
+        selector: ElementSelector {
+            kind: Some("Button".into()),
+            id: Some("ok-btn".into()),
+            mode: MatchMode::Exact,
+            within: Some("Alice".into()),
+            within_kind: Some("Cell".into()),
+        },
     };
     assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&r).unwrap()).unwrap(), r);
-    // empty text is allowed when kind or id is provided, and rejected when both are absent
+    // empty text is allowed when kind or id is provided, and rejected when only within/within_kind is given
     let id_only = Request::WaitFor {
         text: String::new(),
         timeout_ms: 5000,
-        selector: ElementSelector { id: Some("done".into()), ..Default::default() },
+        selector: ElementSelector { id: Some("done".into()), within: Some("Sheet".into()), ..Default::default() },
     };
     assert!(id_only.check_required_text().is_ok());
+    let within_only = Request::TapElement {
+        text: String::new(),
+        index: 0,
+        max_age_ms: 0,
+        scroll: None,
+        selector: ElementSelector {
+            within: Some("Alice".into()),
+            within_kind: Some("Cell".into()),
+            ..Default::default()
+        },
+    };
+    assert!(within_only.check_required_text().is_err());
     let empty_wait = Request::WaitFor { text: String::new(), timeout_ms: 5000, selector: ElementSelector::default() };
     assert!(empty_wait.check_required_text().is_err());
     let r = Request::Swipe { from: (1.0, 2.0), to: (3.0, 4.0), seconds: 0.3, hold: 0.0 };
@@ -321,7 +339,13 @@ fn all_request_variant_samples() -> Vec<Request> {
             index: 0,
             max_age_ms: 0,
             scroll: Some(ScrollSearch { down: true, max: 3 }),
-            selector: ElementSelector { kind: Some("Button".into()), id: None, mode: MatchMode::Exact },
+            selector: ElementSelector {
+                kind: Some("Button".into()),
+                id: None,
+                mode: MatchMode::Exact,
+                within: None,
+                within_kind: None,
+            },
         },
         Request::LongPress { x: 10.0, y: 20.0, seconds: 1.5 },
         Request::Swipe { from: (10.0, 200.0), to: (10.0, 50.0), seconds: 0.3, hold: 0.2 },
@@ -924,7 +948,7 @@ async fn capture_client_wire_cases() -> Vec<GoldenWireCase> {
 /// Frozen copy of the legacy daemon parser copied verbatim from `main` commit `d2e654e`,
 /// `crates/ictl-daemon/src/lib.rs:491-538` (excluding the daemon-side `core::checks_endpoint` check).
 /// Used to prove that wire lines emitted by the new strongly-typed `RequestEnvelope` client remain 100% readable
-/// by older daemons during rolling upgrades.
+/// by older daemons during rolling upgrades for operations that existed in the older protocol.
 fn legacy_main_parse_request(
     line: &[u8],
 ) -> serde_json::Result<(Request, Option<String>, RequestMeta, ictl_l10n::Lang)> {
@@ -1107,4 +1131,33 @@ fn keys_keep_their_wire_shape() {
     let chord = |key, modifiers: &[u64]| KeyChord { key, modifiers: modifiers.to_vec() };
     assert_eq!(req, Request::Keys { keys: vec![chord(4, &[225, 227]), chord(42, &[])] });
     assert_eq!(serde_json::to_string(&req).unwrap(), wire);
+}
+
+#[test]
+fn scoped_requests_refuse_legacy_daemons_and_preserve_endpoint() {
+    let selector = ElementSelector { within_kind: Some("Alert".into()), ..Default::default() };
+    let text = "Delete".to_owned();
+    for req in [
+        Request::TapElement { text: text.clone(), index: 0, max_age_ms: 0, scroll: None, selector: selector.clone() },
+        Request::WaitFor { text: text.clone(), timeout_ms: 10, selector: selector.clone() },
+        Request::WaitForDisappearance { text, timeout_ms: 10, selector },
+    ] {
+        for ep in [None, Some("phone".to_owned())] {
+            let env =
+                RequestEnvelope::on_endpoint(req.clone(), ep, RequestMeta { watched: true, ..Default::default() });
+            let wire = env.to_json_line().unwrap();
+            assert!(legacy_main_parse_request(wire.as_bytes()).is_err());
+            assert_eq!(RequestEnvelope::from_slice(wire.as_bytes()).unwrap(), env);
+        }
+    }
+    let blank = Request::WaitFor {
+        text: "Save".into(),
+        timeout_ms: 10,
+        selector: ElementSelector { within: Some("  ".into()), ..Default::default() },
+    };
+    assert!(blank.check_required_text().is_err());
+    for bad in [r#"{"within":null}"#, r#"{"within_kind":"  "}"#, r#"{"within":123}"#] {
+        assert!(serde_json::from_str::<ElementSelector>(bad).is_err());
+    }
+    assert!(RequestEnvelope::from_slice(br#"{"op":"scoped","request":{"op":"status"}}"#).is_err());
 }

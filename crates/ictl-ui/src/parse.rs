@@ -1,6 +1,6 @@
 //! 从读到的树（[`Source`]）算出 [`Tree`]：留下哪些元素、在哪一层、谁能盖住谁
 
-use super::query::clip;
+use super::query::{EDITABLE, clip};
 use super::*;
 
 /// 底部悬浮工具栏/标签栏（iOS 26 起的玻璃栏）实际接收点击的范围比元素树给的框往外多约 20 点。
@@ -23,6 +23,40 @@ const GROUPS: [&str; 7] = ["Toolbar", "TabBar", "NavigationBar", "Keyboard", "Al
 /// 子元素的文字已经包含在它们的文字里时，子元素不再单列
 const CONTAINERS: [&str; 10] =
     ["Button", "Cell", "Link", "Icon", "MenuItem", "SearchField", "TextField", "Switch", "Tab", "Key"];
+
+/// Semantic container kinds preserved in [`Tree::containers`] for `within` / `within_kind` scoping,
+/// even when the container itself carries no text (such as UIKit `Cell`, `Alert`, `TabBar`, `Table`).
+const SCOPE_CONTAINERS: [&str; 29] = [
+    "Cell",
+    "TableRow",
+    "OutlineRow",
+    "LayoutItem",
+    "Group",
+    "Alert",
+    "Sheet",
+    "Dialog",
+    "Popover",
+    "Drawer",
+    "Menu",
+    "Keyboard",
+    "NavigationBar",
+    "Toolbar",
+    "TabBar",
+    "TabGroup",
+    "SegmentedControl",
+    "SearchField",
+    "Table",
+    "CollectionView",
+    "ScrollView",
+    "Outline",
+    "WebView",
+    "SplitGroup",
+    "Browser",
+    "Grid",
+    "LayoutArea",
+    "Picker",
+    "DatePicker",
+];
 
 /// 只有开发者起的标识、没有给人看的文字：`label-view`、`launch_logo`、UUID 之类
 fn looks_like_identifier(s: &str) -> bool {
@@ -96,6 +130,8 @@ impl Tree {
 
 /// 走树时每个还没走完的节点
 struct Open {
+    start: usize,
+    anchor: Option<usize>,
     /// 元素树坐标（小组件偏移已加上，还没换算到屏幕）
     abs: Rect,
     /// 在工具栏/标签栏里
@@ -117,6 +153,7 @@ struct Open {
     kind: String,
     kept: Option<usize>,
     blocker: Option<usize>,
+    container: Option<usize>,
 }
 
 /// 一次走树
@@ -148,6 +185,12 @@ impl Walk {
         }
         if let Some(i) = o.blocker {
             self.tree.blockers[i].span.1 = self.n;
+        }
+        if let Some(i) = o.anchor {
+            self.tree.anchors[i].span.1 = self.n;
+        }
+        if let Some(i) = o.container {
+            self.tree.containers[i].span.1 = self.n;
         }
     }
 
@@ -248,8 +291,11 @@ impl Walk {
             }
         }
 
+        let structural = onscreen && !scroll_bar && !in_status_bar && SCOPE_CONTAINERS.contains(&kind.as_str());
         let scroller = if SCROLLERS.contains(&kind.as_str()) { Some(visible) } else { parent.and_then(|p| p.scroller) };
         let kind_for_children = kind.clone();
+        let mut elided = false;
+        let mut input_echo = false;
         let kept = text.filter(|text| {
             let noise = !onscreen
                 || (scr.w >= sw && scr.h >= sh)
@@ -258,18 +304,34 @@ impl Walk {
                 || (matches!(kind.as_str(), "Other" | "Image")
                     && value.is_empty()
                     && (label.is_empty() || label == name)
-                    && looks_like_identifier(&name))
-                // 按钮、单元格里的图标，和重复按钮文字的子文字
-                || (matches!(kind.as_str(), "StaticText" | "Image")
-                    && stack.iter().filter_map(|o| o.kept).map(|i| &tree.elements[i]).any(|a| {
-                        CONTAINERS.contains(&a.kind.as_str())
-                            && !a.label.is_empty()
-                            && (kind == "Image" || a.label.contains(text.as_str()))
-                    }));
-            !noise && seen.insert((text.clone(), py_round(scr.x), py_round(scr.y), py_round(scr.w), py_round(scr.h)))
+                    && looks_like_identifier(&name));
+            if noise {
+                return false;
+            }
+            // Display deduplication must not change exact row-title matching. Never retain
+            // an editable field's echoed text as an independent result anchor.
+            let duplicate = matches!(kind.as_str(), "StaticText" | "Image")
+                && stack.iter().filter_map(|o| o.kept).map(|i| &tree.elements[i]).any(|a| {
+                    CONTAINERS.contains(&a.kind.as_str())
+                        && !a.label.is_empty()
+                        && (kind == "Image" || a.label.contains(text.as_str()))
+                });
+            if kind == "StaticText" {
+                let mut fields = stack.iter().filter(|o| EDITABLE.contains(&o.kind.as_str()));
+                input_echo = fields.any(|o| o.kept.is_some_and(|i| tree.elements[i].value == *text));
+                elided = duplicate && !input_echo;
+            }
+            !duplicate
+                && seen.insert((text.clone(), py_round(scr.x), py_round(scr.y), py_round(scr.w), py_round(scr.h)))
         });
-        let kept = kept.map(|_| {
-            tree.elements.push(Element {
+        let mut container = None;
+        let mut anchor = None;
+        let mut listed = None;
+        if structural || elided || kept.is_some() {
+            let element = Element {
+                parent: parent.map_or(0, |o| o.start),
+                app_child: parent.is_some_and(|o| o.kind == "Application"),
+                input_echo,
                 kind,
                 label,
                 name,
@@ -287,10 +349,22 @@ impl Walk {
                 },
                 group,
                 scroller: parent.and_then(|p| p.scroller),
-            });
-            tree.elements.len() - 1
-        });
+            };
+            if structural {
+                container = Some(tree.containers.len());
+                tree.containers.push(element.clone());
+            }
+            if elided {
+                anchor = Some(tree.anchors.len());
+                tree.anchors.push(element);
+            } else if kept.is_some() {
+                listed = Some(tree.elements.len());
+                tree.elements.push(element);
+            }
+        }
         Open {
+            start: n,
+            anchor,
             abs,
             in_bar,
             on_bar,
@@ -302,8 +376,9 @@ impl Walk {
             offset,
             in_web,
             in_status_bar,
-            kept,
+            kept: listed,
             blocker,
+            container,
         }
     }
 }

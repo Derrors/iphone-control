@@ -896,7 +896,7 @@ impl Daemon {
             };
             let view = ctx.expect_view.as_deref();
             // 改变界面的操作做完后缓存的元素树就作废；只有调用方声明「不改变布局」的按名字点击（max_age_ms > 0）保留
-            let keeps_cache = matches!(req, Request::TapElement { max_age_ms, .. } if max_age_ms > 0);
+            let keeps_cache = matches!(req, Request::TapElement { max_age_ms, ref selector, .. } if max_age_ms > 0 && !selector.has_scope());
             let invalidates = req.is_device_action() && !keeps_cache;
             // WDA 卡死（经 XCTest 的请求接连没有应答）：先重启它，这个请求按 WDA 正在启动处理。工具调用接连不断时巡检抢不到设备，
             // 等不到它来重启

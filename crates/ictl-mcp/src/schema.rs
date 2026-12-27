@@ -358,6 +358,8 @@ WDA 不可用时改用 CoreDevice HID(iOS 27 起;结果里注明「经 HID」)�
                     "id": {"type": "string", "description": ictl_l10n::tr!("限定无障碍标识(元素列表里 id=\"...\" 的精确值)", "restrict to this exact accessibility identifier (the id=\"...\" shown by iphone_list_elements)")},
                     "match": {"type": "string", "enum": ["auto", "exact", "contains"], "default": "auto",
                         "description": ictl_l10n::tr!("text 的匹配方式:auto=先精确再包含(默认),exact=仅精确匹配标签或名字,contains=仅按包含匹配", "how text is matched: auto = exact first then substring (default), exact = exact label or name only, contains = substring match only")},
+                    "within": {"type": "string", "description": ictl_l10n::tr!("限定在指定行或容器中，优先精确匹配。只点 Alice 行请用 within=\"Alice\", match=\"exact\"", "restrict to a row or container, preferring an exact match. To exclude Alice Chen use within=\"Alice\", match=\"exact\"")},
+                    "within_kind": {"type": "string", "description": ictl_l10n::tr!("把匹配限定在这类容器内(如 Alert、Sheet、Cell、TabBar、NavigationBar,不区分大小写);可单独用或与 within 组合", "restrict matching to containers of this type (e.g. Alert, Sheet, Cell, TabBar, NavigationBar; case-insensitive); usable alone or with within")},
                     "index": {"type": "integer", "default": 0,
                         "description": ictl_l10n::tr!("匹配到多个时点第几个(从 0 开始,顺序同 iphone_list_elements)", "which match to tap if there are several (from 0, same order as iphone_list_elements)")},
                     "scroll": {"type": "string", "enum": ["down", "up"],
@@ -519,6 +521,8 @@ iOS 27+ 原生控制经剪贴板粘贴,守护进程自动点「允许粘贴」�
                     "id": {"type": "string", "description": ictl_l10n::tr!("限定无障碍标识(精确值)", "restrict to this exact accessibility identifier")},
                     "match": {"type": "string", "enum": ["auto", "exact", "contains"], "default": "auto",
                         "description": ictl_l10n::tr!("text 的匹配方式:auto=先精确再包含(默认),exact=仅精确匹配,contains=仅包含匹配", "how text is matched: auto (default), exact, or contains")},
+                    "within": {"type": "string", "description": ictl_l10n::tr!("限定在指定行或容器中，优先精确匹配。match=exact 禁用作用域子串匹配", "restrict to a row or container, preferring an exact match. match=exact disables scope substring fallback")},
+                    "within_kind": {"type": "string", "description": ictl_l10n::tr!("把匹配限定在这类容器内(如 Alert、Sheet、Cell、TabBar,不区分大小写)", "restrict matching to containers of this type (e.g. Alert, Sheet, Cell, TabBar; case-insensitive)")},
                     "timeout": {"type": "number", "default": 5, "description": ictl_l10n::tr!("最多等几秒(不超过 30)", "maximum seconds to wait (up to 30)")},
                     "state": {"type": "string", "enum": ["appeared", "disappeared"], "default": "appeared", "description": ictl_l10n::tr!("等文字出现或从当前界面消失", "wait for the text to appear or disappear from the visible screen")}
                 }),
@@ -570,7 +574,7 @@ then 在全部做完(或停下)后返回一次界面。", "Run several steps in 
                     "steps": {"type": "array", "items": {"type": "object"},
                         "description": ictl_l10n::tr!("要执行的步骤,1 到 20 个,例如 [{\"tool\": \"iphone_tap_element\", \"text\": \"通用\"}]", "the steps to run, 1 to 20, e.g. [{\"tool\": \"iphone_tap_element\", \"text\": \"General\"}]")},
                     "reuse_elements": {"type": "boolean", "default": false,
-                        "description": ictl_l10n::tr!("这批操作不改变界面布局时(例如在同一个键盘上连按)设为 true:按名字点击复用最近读到的元素树,每步省 0.3~0.8 秒。会跳转页面的不要用,否则可能点到旧位置", "Set to true when the steps don't change the layout (e.g. pressing keys on the same keypad): tapping by text reuses the most recent element tree, saving 0.3-0.8 s per step. Don't use it for steps that navigate, or it may tap where things used to be")},
+                        "description": ictl_l10n::tr!("这批操作不改变界面布局时(例如在同一个键盘上连按)设为 true:按名字点击复用最近读到的元素树,每步省 0.3~0.8 秒。带作用域的点击仍会重读。会跳转页面的不要用,否则可能点到旧位置", "Set to true when the steps don't change the layout (e.g. pressing keys on the same keypad): tapping by text reuses the most recent element tree, saving 0.3-0.8 s per step. Scoped taps always read a fresh screen. Don't use it for steps that navigate, or it may tap where things used to be")},
                     "one_gesture": {"type": "boolean", "default": false,
                         "description": ictl_l10n::tr!("步骤全是 iphone_tap 时可设为 true:这些点在一个手势里依次点完(每个点一根手指,间隔约 0.04 秒),中间不等界面空闲。用于在同一个键盘上连按,例如输入框不接受 iphone_type_text 时逐个点数字键:7 个键约 1.9 秒,分开点约 3.6 秒。点的过程中不看界面,中途跳了页面后面的点也照样点下去;点完截图或读元素核对", "Only when every step is iphone_tap: set to true to tap the points one after another in a single gesture (one finger per point, about 0.04 s apart) without waiting for the interface in between. For pressing keys on the same keyboard, e.g. digit keys one by one when a field doesn't take iphone_type_text: 7 keys in about 1.9 s instead of about 3.6 s. Nothing is checked while it taps, so if a tap navigates, the remaining points still land; check the result with a screenshot or elements afterwards")}
                 })),

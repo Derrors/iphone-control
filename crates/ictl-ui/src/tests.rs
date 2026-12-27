@@ -490,39 +490,34 @@ fn selector_combines_kind_id_and_match_mode() {
             kind: "Button".into(), label: "搜索历史".into(), name: "btn.history".into(), ..Default::default()
         },
     ];
-    let by_kind = find_matching(&els, Selector { text: "搜索", kind: Some("button"), id: None, mode: MatchMode::Auto });
+    let by_kind = find_matching(&els, Selector { text: "搜索", kind: Some("button"), ..Default::default() });
     assert_eq!(by_kind.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["btn.search"]);
     let by_prefix_kind = find_matching(
         &els,
-        Selector { text: "搜索", kind: Some("XCUIElementTypeButton"), id: None, mode: MatchMode::Contains },
+        Selector {
+            text: "搜索", kind: Some("XCUIElementTypeButton"), mode: MatchMode::Contains, ..Default::default()
+        },
     );
     assert_eq!(by_prefix_kind.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["btn.search", "btn.history"]);
     let by_lowercase_prefix = find_matching(
         &els,
-        Selector { text: "搜索", kind: Some("xcuielementtypebutton"), id: None, mode: MatchMode::Exact },
+        Selector { text: "搜索", kind: Some("xcuielementtypebutton"), mode: MatchMode::Exact, ..Default::default() },
     );
     assert_eq!(by_lowercase_prefix.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["btn.search"]);
     // Multi-byte UTF-8 kind string crossing byte 15 must not panic
     assert!(
-        find_matching(
-            &els,
-            Selector {
-                text: "搜索", kind: Some("这是一个很长的中文类型名"), id: None, mode: MatchMode::Auto
-            }
-        )
-        .is_empty()
+        find_matching(&els, Selector { text: "搜索", kind: Some("这是一个很长的中文类型名"), ..Default::default() })
+            .is_empty()
     );
-    let by_id_only =
-        find_matching(&els, Selector { text: "", kind: None, id: Some("field.search"), mode: MatchMode::Auto });
+    let by_id_only = find_matching(&els, Selector { text: "", id: Some("field.search"), ..Default::default() });
     assert_eq!(by_id_only.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["SearchField"]);
-    let exact_miss =
-        find_matching(&els, Selector { text: "历史", kind: Some("Button"), id: None, mode: MatchMode::Exact });
+    let exact_miss = find_matching(
+        &els,
+        Selector { text: "历史", kind: Some("Button"), mode: MatchMode::Exact, ..Default::default() },
+    );
     assert!(exact_miss.is_empty());
     // find_shown_matching still excludes typed text inside an editable field
-    let shown = find_shown_matching(
-        &els,
-        Selector { text: "搜索", kind: Some("SearchField"), id: None, mode: MatchMode::Auto },
-    );
+    let shown = find_shown_matching(&els, Selector { text: "搜索", kind: Some("SearchField"), ..Default::default() });
     assert!(shown.is_empty(), "editable field whose label equals its value is ignored");
 }
 
@@ -898,11 +893,190 @@ fn find_shown_matching_handles_unicode_case_expansion() {
     assert_eq!(els[0].label.len(), 2);
     assert_eq!("İ".to_lowercase().len(), 3);
     // Contains mode exercises `shown_contains` -> `contains_lowercased("İ", "i\u{0307}")`.
-    let sel = Selector { text: "İ", kind: None, id: None, mode: MatchMode::Contains };
+    let sel = Selector { text: "İ", mode: MatchMode::Contains, ..Default::default() };
     assert_eq!(find_shown_matching(&els, sel).len(), 1);
     // Also matches when searching with the already-lowercased 3-byte form `"i\u{0307}"`.
-    let sel_lower = Selector { text: "i\u{0307}", kind: None, id: None, mode: MatchMode::Contains };
+    let sel_lower = Selector { text: "i\u{0307}", mode: MatchMode::Contains, ..Default::default() };
     assert_eq!(find_shown_matching(&els, sel_lower).len(), 1);
+}
+
+#[test]
+fn within_scopes_to_unlabeled_row_cell_and_prefers_exact_anchor() {
+    let xml = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="430" height="932">
+  <XCUIElementTypeTable type="XCUIElementTypeTable" x="0" y="100" width="430" height="700">
+    <XCUIElementTypeCell type="XCUIElementTypeCell" x="0" y="100" width="430" height="60">
+      <XCUIElementTypeOther type="XCUIElementTypeOther" x="0" y="100" width="430" height="60">
+        <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Alice Chen" x="20" y="120" width="120" height="20"/>
+        <XCUIElementTypeButton type="XCUIElementTypeButton" label="Delete" name="del.alice.chen" x="340" y="110" width="70" height="40"/>
+      </XCUIElementTypeOther>
+    </XCUIElementTypeCell>
+    <XCUIElementTypeCell type="XCUIElementTypeCell" x="0" y="160" width="430" height="60">
+      <XCUIElementTypeOther type="XCUIElementTypeOther" x="0" y="160" width="430" height="60">
+        <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Alice" x="20" y="180" width="100" height="20"/>
+        <XCUIElementTypeButton type="XCUIElementTypeButton" label="Delete" name="del.alice" x="340" y="170" width="70" height="40"/>
+      </XCUIElementTypeOther>
+    </XCUIElementTypeCell>
+    <XCUIElementTypeCell type="XCUIElementTypeCell" x="0" y="220" width="430" height="60">
+      <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Bob" x="20" y="240" width="100" height="20"/>
+      <XCUIElementTypeButton type="XCUIElementTypeButton" label="Delete" name="del.bob" x="340" y="230" width="70" height="40"/>
+    </XCUIElementTypeCell>
+  </XCUIElementTypeTable>
+</XCUIElementTypeApplication>"#;
+    let tree = parse_tree(xml, SCREEN);
+    // Exact anchor "Alice" wins over "Alice Chen" and returns only Alice's Delete button
+    let alice = tree.find_matching(Selector { text: "Delete", within: Some("Alice"), ..Default::default() });
+    assert_eq!(alice.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["del.alice"]);
+    // Substring anchor "Chen" falls back to substring and scopes to Alice Chen's cell only
+    let chen = tree.find_matching(Selector { text: "Delete", within: Some("chen"), ..Default::default() });
+    assert_eq!(chen.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["del.alice.chen"]);
+    // Bob's row
+    let bob = tree.find_matching(Selector { text: "Delete", within: Some("Bob"), ..Default::default() });
+    assert_eq!(bob.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["del.bob"]);
+    // Non-existent row returns empty (never leaks across the table)
+    let missing = tree.find_matching(Selector { text: "Delete", within: Some("Charlie"), ..Default::default() });
+    assert!(missing.is_empty());
+}
+
+#[test]
+fn within_and_within_kind_scope_dialogs_bars_and_real_fixtures() {
+    // 1. Alert dialog overlaying page buttons with identical labels
+    let dialog_xml = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="430" height="932">
+  <XCUIElementTypeNavigationBar type="XCUIElementTypeNavigationBar" name="Contacts" x="0" y="44" width="430" height="44">
+    <XCUIElementTypeButton type="XCUIElementTypeButton" label="Delete" name="nav.delete" x="360" y="44" width="60" height="44"/>
+  </XCUIElementTypeNavigationBar>
+  <XCUIElementTypeButton type="XCUIElementTypeButton" label="Delete" name="page.delete" x="150" y="400" width="120" height="44"/>
+  <XCUIElementTypeAlert type="XCUIElementTypeAlert" x="50" y="340" width="330" height="180">
+    <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Delete contact?" x="80" y="360" width="270" height="30"/>
+    <XCUIElementTypeButton type="XCUIElementTypeButton" label="Cancel" name="alert.cancel" x="60" y="460" width="140" height="44"/>
+    <XCUIElementTypeButton type="XCUIElementTypeButton" label="Delete" name="alert.delete" x="220" y="460" width="140" height="44"/>
+  </XCUIElementTypeAlert>
+  <XCUIElementTypeTabBar type="XCUIElementTypeTabBar" x="0" y="849" width="430" height="83">
+    <XCUIElementTypeButton type="XCUIElementTypeButton" label="Contacts" name="tab.contacts" x="10" y="855" width="90" height="44"/>
+  </XCUIElementTypeTabBar>
+</XCUIElementTypeApplication>"#;
+    let tree = parse_tree(dialog_xml, SCREEN);
+    // By within_kind alone (with XCUIElementType prefix and case-insensitive)
+    let in_alert = tree.find_matching(Selector {
+        text: "Delete",
+        within_kind: Some("XCUIElementTypeAlert"),
+        ..Default::default()
+    });
+    assert_eq!(in_alert.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["alert.delete"]);
+    // By unlabeled alert's child title text
+    let by_title =
+        tree.find_matching(Selector { text: "Delete", within: Some("Delete contact?"), ..Default::default() });
+    assert_eq!(by_title.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["alert.delete"]);
+    // NavigationBar matched directly by name
+    let in_nav = tree.find_matching(Selector { text: "Delete", within: Some("Contacts"), ..Default::default() });
+    assert_eq!(in_nav.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["nav.delete"]);
+    // TabBar matched by within_kind alone
+    let in_tab = tree.find_matching(Selector { text: "Contacts", within_kind: Some("tabbar"), ..Default::default() });
+    assert_eq!(in_tab.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["tab.contacts"]);
+
+    // 2. Real iPad WDA fixture: toggle switch inside Airplane Mode row & sidebar CollectionView
+    let ipad_xml = include_str!("../tests/fixtures/ipad-settings-sidebar-landscape.xml");
+    let ipad = parse_tree(ipad_xml, IPAD_LAND);
+    let toggle =
+        ipad.find_matching(Selector {
+            text: "", kind: Some("Switch"), within: Some("飞行模式"), ..Default::default()
+        });
+    assert_eq!(toggle.len(), 1);
+    // Inner toggle sits on the right side of the row (x ~ 268), not the row container center (~170)
+    assert!(toggle[0].center.0 > 230, "expected inner toggle switch, got {:?}", toggle[0]);
+    let sidebar_bt = ipad.find_matching(Selector { text: "蓝牙", within: Some("边栏"), ..Default::default() });
+    assert!(!sidebar_bt.is_empty());
+    assert!(sidebar_bt.iter().all(|e| e.center.0 < 330));
+
+    // 3. Real iOS 27 native AX flat fixture: SearchField geometrically encloses sibling Dictate button
+    let native_xml = include_str!("../tests/fixtures/settings-floating-search-native-ios27.xml");
+    let native = parse_tree(native_xml, SCREEN);
+    let dictate = native.find_matching(Selector {
+        text: "听写",
+        within: Some("搜索"),
+        within_kind: Some("SearchField"),
+        ..Default::default()
+    });
+    assert_eq!(dictate.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["Dictate"]);
+}
+
+#[test]
+fn within_handles_flat_native_rows_and_isolates_split_columns() {
+    // Flat native AX tree (no Cell wrappers): Alice & Bob rows with sibling Delete buttons
+    let flat_xml = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="430" height="932">
+  <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Alice" x="20" y="200" width="120" height="22"/>
+  <XCUIElementTypeButton type="XCUIElementTypeButton" label="Delete" name="del.alice" x="340" y="192" width="70" height="38"/>
+  <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Bob" x="20" y="260" width="120" height="22"/>
+  <XCUIElementTypeButton type="XCUIElementTypeButton" label="Delete" name="del.bob" x="340" y="252" width="70" height="38"/>
+</XCUIElementTypeApplication>"#;
+    let flat = parse_tree(flat_xml, SCREEN);
+    let alice = flat.find_matching(Selector { text: "Delete", within: Some("Alice"), ..Default::default() });
+    assert_eq!(alice.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["del.alice"]);
+    let bob = flat.find_matching(Selector { text: "Delete", within: Some("Bob"), ..Default::default() });
+    assert_eq!(bob.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["del.bob"]);
+
+    // Split view: left sidebar CollectionView and right detail Table have items at the exact same y
+    let split_xml = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="1024" height="768">
+  <XCUIElementTypeCollectionView type="XCUIElementTypeCollectionView" x="10" y="32" width="320" height="726">
+    <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Wi-Fi" x="26" y="200" width="120" height="24"/>
+  </XCUIElementTypeCollectionView>
+  <XCUIElementTypeTable type="XCUIElementTypeTable" x="346" y="32" width="668" height="726">
+    <XCUIElementTypeButton type="XCUIElementTypeButton" label="Delete" name="detail.delete" x="900" y="192" width="80" height="40"/>
+  </XCUIElementTypeTable>
+</XCUIElementTypeApplication>"#;
+    let split = parse_tree(split_xml, IPAD_LAND);
+    // Flat-row fallback must NOT cross from sidebar CollectionView into detail Table at the same y
+    let cross = split.find_matching(Selector { text: "Delete", within: Some("Wi-Fi"), ..Default::default() });
+    assert!(cross.is_empty(), "split-view columns must not cross-match: {cross:?}");
+
+    let completely_flat = split_xml
+        .lines()
+        .filter(|line| !line.contains("CollectionView") && !line.contains("Table"))
+        .collect::<String>();
+    for x in [900, 350] {
+        let xml = completely_flat.replace("x=\"900\"", &format!("x=\"{x}\""));
+        let flat = parse_tree(&xml, IPAD_LAND);
+        assert!(
+            flat.find_matching(Selector { text: "Delete", within: Some("Wi-Fi"), ..Default::default() }).is_empty()
+        );
+    }
+
+    // Near-full-screen unlabeled Group must not absorb unrelated rows when implicitly scoping by anchor text
+    let big_group_xml = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="430" height="932">
+  <XCUIElementTypeGroup type="XCUIElementTypeGroup" x="0" y="0" width="430" height="900">
+    <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Alice" x="20" y="200" width="120" height="22"/>
+    <XCUIElementTypeButton type="XCUIElementTypeButton" label="Delete" name="del.alice" x="340" y="192" width="70" height="38"/>
+    <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" label="Bob" x="20" y="300" width="120" height="22"/>
+    <XCUIElementTypeButton type="XCUIElementTypeButton" label="Delete" name="del.bob" x="340" y="292" width="70" height="38"/>
+  </XCUIElementTypeGroup>
+</XCUIElementTypeApplication>"#;
+    let big = parse_tree(big_group_xml, SCREEN);
+    let only_alice = big.find_matching(Selector { text: "Delete", within: Some("Alice"), ..Default::default() });
+    assert_eq!(only_alice.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["del.alice"]);
+
+    for wrapper in ["Group", "LayoutItem", "Table"] {
+        let xml = big_group_xml
+            .replace("Group", wrapper)
+            .replace("width=\"430\" height=\"900\"", "width=\"410\" height=\"600\"");
+        let xml = xml
+            .replace("height=\"932\">", "height=\"932\"><Sheet x=\"0\" y=\"0\" width=\"430\" height=\"900\">")
+            .replace("</XCUIElementTypeApplication>", "</Sheet></XCUIElementTypeApplication>");
+        let tree = parse_tree(&xml, SCREEN);
+        let rows = tree.find_matching(Selector { text: "Delete", within: Some("Alice"), ..Default::default() });
+        assert_eq!(rows.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["del.alice"], "{wrapper}");
+    }
+
+    // find_shown_matching with within still ignores typed text inside an editable SearchField
+    let search_xml = r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="430" height="932">
+  <XCUIElementTypeSheet type="XCUIElementTypeSheet" x="0" y="200" width="430" height="600">
+    <XCUIElementTypeSearchField type="XCUIElementTypeSearchField" label="Tokyo" value="Tokyo" x="20" y="220" width="390" height="40"/>
+  </XCUIElementTypeSheet>
+</XCUIElementTypeApplication>"#;
+    let search = parse_tree(search_xml, SCREEN);
+    assert!(
+        search
+            .find_shown_matching(Selector { text: "Tokyo", within_kind: Some("Sheet"), ..Default::default() })
+            .is_empty()
+    );
 }
 
 /// A digit found in two places can't be pressed: no keypad
@@ -949,4 +1123,87 @@ fn sideways_keypad_in_portrait_points_is_refused() {
     ];
     let keys: Vec<_> = (0..10).map(|d| key(&d.to_string(), logged[d], "Key")).collect();
     assert!(keypad(&keys).is_none());
+}
+
+#[test]
+fn nested_input_echo_is_neither_a_wait_result_nor_a_scope_title() {
+    let tree = parse_tree(
+        r#"<Application x="0" y="0" width="430" height="932">
+            <Sheet x="10" y="180" width="410" height="400">
+                <SearchField label="Search" value="Alice" x="20" y="200" width="390" height="40">
+                    <StaticText label="Alice" x="35" y="210" width="80" height="20"/>
+                </SearchField>
+                <Button label="Save" x="200" y="420" width="140" height="44"/>
+            </Sheet>
+        </Application>"#,
+        SCREEN,
+    );
+    let sheet = Selector { within_kind: Some("Sheet"), ..Default::default() };
+    for text in ["Alice", "ali"] {
+        assert!(tree.find_shown_matching(Selector { text, ..sheet }).is_empty());
+        assert!(tree.find_shown_matching(Selector { text: "Save", within: Some(text), ..sheet }).is_empty());
+    }
+    assert_eq!(tree.find_shown_matching(Selector { text: "Save", within: Some("Search"), ..sheet }).len(), 1);
+}
+
+#[test]
+fn scope_prefers_an_elided_exact_title_and_excludes_nested_anchors() {
+    let tree = parse_tree(
+        r#"<Application x="0" y="0" width="430" height="932">
+      <Cell label="Alice Chen" x="10" y="100" width="400" height="60">
+        <Button label="Delete" name="chen" x="300" y="110" width="90" height="40"/>
+      </Cell>
+      <Cell label="Alice, Online" x="10" y="200" width="400" height="60">
+        <StaticText label="Alice" x="20" y="210" width="80" height="20"/>
+        <Button label="Delete" name="alice" x="300" y="210" width="90" height="40"/>
+      </Cell>
+    </Application>"#,
+        SCREEN,
+    );
+    let sel = Selector {
+        text: "Delete",
+        within: Some("Alice"),
+        within_kind: Some("Cell"),
+        mode: MatchMode::Exact,
+        ..Default::default()
+    };
+    assert_eq!(tree.find_matching(sel).iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["alice"]);
+    assert_eq!(tree.find_shown_matching(sel).len(), 1);
+    assert!(tree.find_matching(Selector { within: Some("Ali"), ..sel }).is_empty());
+    let wallet = parse_tree(WALLET_IOS27, SCREEN);
+    let switches =
+        wallet.find_matching(Selector { within: Some("蜂窝数据"), kind: Some("Switch"), ..Default::default() });
+    assert_eq!(switches.iter().map(|e| e.center.0).collect::<Vec<_>>(), [360]);
+}
+
+#[test]
+fn flat_scope_uses_only_following_siblings_and_never_crosses_an_overlay() {
+    let xml = r#"<Application x="0" y="0" width="430" height="932">
+      <Button label="Delete" name="page" x="60" y="420" width="90" height="40"/>
+      <Alert x="40" y="300" width="350" height="200"/>
+      <StaticText label="Remove Alice?" x="60" y="340" width="200" height="25"/>
+      <Button label="Delete" name="dialog" x="180" y="420" width="90" height="40"/>
+    </Application>"#;
+    let tree = parse_tree(xml, SCREEN);
+    for within in [None, Some("Remove Alice?")] {
+        let sel = Selector { text: "Delete", within, within_kind: Some("Alert"), ..Default::default() };
+        assert_eq!(tree.find_matching(sel).iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["dialog"]);
+        assert_eq!(tree.find_shown_matching(sel).len(), 1);
+    }
+    let covered =
+        xml.replace("<Alert ", r#"<SearchField label="Search" x="40" y="410" width="350" height="60"/><Alert "#);
+    let flat = parse_tree(&covered, SCREEN);
+    assert!(flat.find_matching(Selector { text: "Delete", within: Some("Search"), ..Default::default() }).is_empty());
+    let nested = parse_tree(
+        r#"<Application x="0" y="0" width="430" height="932">
+      <Window x="0" y="0" width="430" height="932">
+        <SearchField label="Search" x="20" y="400" width="390" height="60"/>
+        <Alert x="40" y="300" width="350" height="200">
+          <Button label="Delete" x="180" y="410" width="90" height="40"/>
+        </Alert>
+      </Window>
+    </Application>"#,
+        SCREEN,
+    );
+    assert!(nested.find_matching(Selector { text: "Delete", within: Some("Search"), ..Default::default() }).is_empty());
 }

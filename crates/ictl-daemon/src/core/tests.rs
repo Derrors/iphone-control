@@ -4123,22 +4123,21 @@ async fn sensitive_action_guard_confirms_in_task_and_respects_rejection_and_togg
             {
                 let tree = pay_nested_tree();
                 let partial = ictl_ui::find_matching(&tree.elements, ictl_ui::Selector::text("极速"))[0];
-                let ask = crate::tools::tap_element_sensitive_ask(&tree, partial, 200.0, 625.0, "极速")
+                let ask = crate::tools::tap_element_sensitive_ask(&tree, partial, 200.0, 625.0, "极速", None)
                     .expect("partial match on 极速支付 must require confirmation");
                 assert!(ask.action.contains("极速支付"), "{}", ask.action);
 
-                let by_id = ictl_ui::find_matching(
-                    &tree.elements,
-                    ictl_ui::Selector { text: "", kind: None, id: Some("primaryAction"), mode: ictl_ui::MatchMode::Auto },
+                let by_id = tree.find_matching(
+                    ictl_ui::Selector { text: "", id: Some("primaryAction"), ..Default::default() },
                 )[0];
-                let ask = crate::tools::tap_element_sensitive_ask(&tree, by_id, 200.0, 625.0, "id=primaryAction")
+                let ask = crate::tools::tap_element_sensitive_ask(&tree, by_id, 200.0, 625.0, "id=primaryAction", None)
                     .expect("id selector matching 极速支付 must require confirmation");
                 assert!(ask.action.contains("极速支付"), "{}", ask.action);
 
                 let mt = multi_tree();
                 let del_key = ictl_ui::find_matching(&mt.elements, ictl_ui::Selector::text("Delete"))[0];
                 assert!(
-                    crate::tools::tap_element_sensitive_ask(&mt, del_key, 330.0, 725.0, "Delete").is_none(),
+                    crate::tools::tap_element_sensitive_ask(&mt, del_key, 330.0, 725.0, "Delete", None).is_none(),
                     "Key 'Delete' without selector.kind must never trigger confirmation"
                 );
             }

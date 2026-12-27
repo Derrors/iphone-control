@@ -1173,7 +1173,7 @@ fn page_actions_map_to_daemon_requests() {
         })
     );
     assert_eq!(
-        action("tap_element", &json!({"kind": "Button", "match": "exact"})),
+        action("tap_element", &json!({"kind": "Button", "match": "exact", "within": " Alice ", "within_kind": "Cell"})),
         Some(Request::TapElement {
             text: String::new(),
             index: 0,
@@ -1183,16 +1183,19 @@ fn page_actions_map_to_daemon_requests() {
                 kind: Some("Button".into()),
                 id: None,
                 mode: protocol::MatchMode::Exact,
+                within: Some("Alice".into()),
+                within_kind: Some("Cell".into()),
             },
         })
     );
+    assert_eq!(action("tap_element", &json!({"within": "Alice"})), None);
     assert_eq!(action("tap_element", &json!({})), None);
     assert_eq!(
         action("wait_for", &json!({"text": "x", "timeout": 99})),
         Some(Request::WaitFor { text: "x".into(), timeout_ms: 30_000, selector: protocol::ElementSelector::default() })
     );
     assert_eq!(
-        action("wait_for", &json!({"id": "login.btn"})),
+        action("wait_for", &json!({"id": "login.btn", "within_kind": "Alert"})),
         Some(Request::WaitFor {
             text: String::new(),
             timeout_ms: 5_000,
@@ -1200,6 +1203,8 @@ fn page_actions_map_to_daemon_requests() {
                 kind: None,
                 id: Some("login.btn".into()),
                 mode: protocol::MatchMode::Auto,
+                within: None,
+                within_kind: Some("Alert".into()),
             },
         })
     );
@@ -3906,4 +3911,24 @@ async fn keys_action_validates_chords_requires_explicit_device_and_rejects_reado
     assert!(op_resp.starts_with("HTTP/1.1 200"), "operate token must get 200 on /api/keys: {op_resp}");
     assert_eq!(http_req["op"], "keys");
     assert_eq!(http_req["expect_udid"], "phone-http");
+}
+
+#[test]
+fn viewer_scope_validation_and_disappearance() {
+    for key in ["within", "within_kind"] {
+        for v in [json!("  "), json!(null), json!(true), json!(123)] {
+            for op in ["tap_element", "wait_for"] {
+                assert_eq!(action(op, &json!({"text":"Delete", (key):v})), None);
+            }
+        }
+    }
+    assert_eq!(action("wait_for", &json!({"text":"Delete","state":"gone"})), None);
+    assert_eq!(action("wait_for", &json!({"text":"Delete","timeout":"bad"})), None);
+    assert_eq!(action("tap_element", &json!({"text":"Delete","match":""})), None);
+    assert_eq!(action("tap_element", &json!({"text":"Delete","within_kind":"Cell","index":-1})), None);
+    assert_eq!(action("tap_element", &json!({"text":"","within":"Alice"})), None);
+    let req = action("wait_for", &json!({"text":"Delete", "within_kind":"Alert", "state":"disappeared"}));
+    assert!(
+        matches!(req, Some(Request::WaitForDisappearance {selector,..}) if selector.within_kind.as_deref()==Some("Alert"))
+    );
 }

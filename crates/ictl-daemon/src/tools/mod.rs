@@ -129,13 +129,32 @@ pub(crate) fn tap_element_sensitive_ask(
     x: f64,
     y: f64,
     target_desc: &str,
+    scope: Option<&elements::MatchedScope>,
 ) -> Option<SensitiveAsk> {
     let matched = classify_ui_element(e).or_else(|| {
         if ictl_tasks::is_keyboard_or_input_kind(Some(&e.kind)) { None } else { classify_point_on_tree(tree, x, y) }
     })?;
-    let gesture = ictl_l10n::trf!("按名称点击「{target_desc}」", "tapping \"{target_desc}\"");
-    let fp =
-        format!("tap_el:{:?}:{}:{}:{}:{},{}", matched.kind, matched.matched, e.kind, e.label, e.center.0, e.center.1);
+    let mut gesture = ictl_l10n::trf!("按名称点击「{target_desc}」", "tapping \"{target_desc}\"");
+    if let Some(scope) = scope {
+        let title = &scope.description;
+        gesture.push_str(&ictl_l10n::trf!("（匹配到「{title}」）", " (matched scope “{title}”)"));
+    }
+    // Keep the full scope identity private. The prompt only needs the matched row or dialog title.
+    let fp = format!(
+        "tap_el:{:?}",
+        (
+            matched.kind,
+            &matched.matched,
+            &e.kind,
+            &e.label,
+            &e.name,
+            &e.value,
+            e.center,
+            e.size,
+            (x, y),
+            scope.map(|s| &s.identity),
+        )
+    );
     Some(build_sensitive_ask(&matched, &gesture, fp))
 }
 
@@ -146,7 +165,14 @@ pub(crate) fn ui_selector<'a>(text: &'a str, sel: &'a crate::protocol::ElementSe
         crate::protocol::MatchMode::Exact => elements::MatchMode::Exact,
         crate::protocol::MatchMode::Contains => elements::MatchMode::Contains,
     };
-    elements::Selector { text, kind: sel.kind.as_deref(), id: sel.id.as_deref(), mode }
+    elements::Selector {
+        text,
+        kind: sel.kind.as_deref(),
+        id: sel.id.as_deref(),
+        mode,
+        within: sel.within.as_deref(),
+        within_kind: sel.within_kind.as_deref(),
+    }
 }
 
 /// Human-readable description of a selector target; matches plain `text` verbatim when no extra filters are set
@@ -168,6 +194,12 @@ pub(super) fn describe_selector(text: &str, sel: &crate::protocol::ElementSelect
         crate::protocol::MatchMode::Auto => {}
         crate::protocol::MatchMode::Exact => parts.push("match=exact".to_owned()),
         crate::protocol::MatchMode::Contains => parts.push("match=contains".to_owned()),
+    }
+    if let Some(within) = sel.within.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(format!("within=\"{within}\""));
+    }
+    if let Some(within_kind) = sel.within_kind.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(format!("within_kind={within_kind}"));
     }
     parts.join(", ")
 }

@@ -55,6 +55,57 @@ impl Tree {
         self.elements.iter().find(|e| e.kind == "Alert")
     }
 
+    /// Find elements matching `sel`, honoring `within` / `within_kind` against both labeled elements and
+    /// unlabeled structural containers (e.g. `Cell`, `Alert`, `Sheet`, `TabBar`) preserved in this tree.
+    pub fn find_matching(&self, sel: Selector<'_>) -> Vec<&Element> {
+        find_matching_in(&self.elements, Some(self), sel)
+    }
+
+    /// Like [`Self::find_matching`], excluding editable fields whose current value matches `sel.text`
+    /// (used by `wait_for` so a freshly typed search term doesn't count as a search result).
+    pub fn find_shown_matching(&self, sel: Selector<'_>) -> Vec<&Element> {
+        find_shown_matching_in(&self.elements, Some(self), sel)
+    }
+
+    /// A scroll search stops early only when its scope matches exactly, even for a kind-only target.
+    pub fn exact_scope(&self, sel: Selector<'_>) -> bool {
+        sel.within.is_none() || !resolve_scopes(&self.elements, Some(self), sel, false).partial
+    }
+
+    /// Resolve the same row or dialog again when a sensitive tap resumes after confirmation.
+    /// Only the description is public UI text. The identity stays in memory for this one request.
+    pub fn matched_scope(&self, sel: Selector<'_>, e: &Element) -> Option<MatchedScope> {
+        if !sel.has_scope() {
+            return None;
+        }
+        let scopes = resolve_scopes(&self.elements, Some(self), sel, false);
+        let scope = scopes.owner(e, self.screen)?;
+        let anchor = scope.anchor.unwrap_or(scope.root);
+        let members = self
+            .elements
+            .iter()
+            .chain(&self.anchors)
+            .filter(|m| !m.input_echo && !EDITABLE.contains(&m.kind.as_str()) && scope.contains(m, self.screen))
+            .map(|m| (&m.kind, &m.label, &m.name, &m.value))
+            .collect::<Vec<_>>();
+        let key = |n: &Element| format!("{:?}", (&n.kind, &n.label, &n.name, &n.value));
+        let identity =
+            format!("{:?}", (self.app_pid, &self.app_bundle, scopes.partial, key(scope.root), key(anchor), members));
+        let title =
+            if !EDITABLE.contains(&anchor.kind.as_str()) && !anchor.label.is_empty() {
+                &anchor.label
+            } else if let Some(title) = self.elements.iter().chain(&self.anchors).find(|m| {
+                !m.input_echo && m.kind == "StaticText" && !m.label.is_empty() && scope.contains(m, self.screen)
+            }) {
+                &title.label
+            } else if !anchor.name.is_empty() && anchor.name != anchor.value {
+                &anchor.name
+            } else {
+                &anchor.kind
+            };
+        Some(MatchedScope { identity, description: clip(title, 80, 60), partial: scopes.partial })
+    }
+
     /// 点 `e` 时落在哪。WDA 不给可见性（太慢），只能按位置推：树里在它后面出现、又不是它后代、并且能盖住它的东西
     /// 画在它上面。单靠树里的先后会误判（单元格里的背景层排在按钮后面；导航栏排在滚到它底下的内容前面），所以按层限定：
     /// - 栏里的元素只会被键盘、弹窗、面板盖住
@@ -153,8 +204,15 @@ impl Element {
     }
 }
 
+/// Actual match used by the daemon for confirmation and partial-match reporting.
+pub struct MatchedScope {
+    pub description: String,
+    pub identity: String,
+    pub partial: bool,
+}
+
 /// 输入框类元素
-const EDITABLE: [&str; 4] = ["TextField", "SearchField", "TextView", "SecureTextField"];
+pub(super) const EDITABLE: [&str; 4] = ["TextField", "SearchField", "TextView", "SecureTextField"];
 
 /// How [`Selector::text`] is matched against elements
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -168,31 +226,46 @@ pub enum MatchMode {
     Contains,
 }
 
-/// Combined element filter: optional text plus optional type (`kind`), accessibility id (`name`), and [`MatchMode`]
+/// Combined element filter: optional text plus optional type (`kind`), accessibility id (`name`),
+/// [`MatchMode`], and optional container scope (`within` / `within_kind`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Selector<'a> {
     pub text: &'a str,
     pub kind: Option<&'a str>,
     pub id: Option<&'a str>,
     pub mode: MatchMode,
+    /// Scope matches to a container or row matching this text/identifier (exact match preferred over substring)
+    pub within: Option<&'a str>,
+    /// Scope matches to a container of this element type (e.g. `Alert`, `Cell`, `TabBar`; case-insensitive)
+    pub within_kind: Option<&'a str>,
+}
+
+/// Case-insensitive `XCUIElementType` comparison, stripping an optional `XCUIElementType` prefix.
+fn kind_matches(element_kind: &str, wanted: &str) -> bool {
+    const PREFIX: &str = "XCUIElementType";
+    let wanted = wanted
+        .get(..PREFIX.len())
+        .filter(|p| p.eq_ignore_ascii_case(PREFIX))
+        .map_or(wanted, |_| &wanted[PREFIX.len()..]);
+    element_kind.eq_ignore_ascii_case(wanted)
 }
 
 impl<'a> Selector<'a> {
     pub fn text(text: &'a str) -> Self {
-        Self { text, kind: None, id: None, mode: MatchMode::Auto }
+        Self { text, kind: None, id: None, mode: MatchMode::Auto, within: None, within_kind: None }
     }
 
-    /// Whether `e` satisfies the structural constraints (`kind` and `id`), ignoring `text`
+    /// Whether any container scope (`within` or `within_kind`) is active.
+    pub fn has_scope(&self) -> bool {
+        self.within.is_some() || self.within_kind.is_some()
+    }
+
+    /// Whether `e` satisfies the structural constraints (`kind` and `id`), ignoring `text` and `within`
     pub fn matches_structure(&self, e: &Element) -> bool {
-        if let Some(kind) = self.kind.filter(|k| !k.is_empty()) {
-            const PREFIX: &str = "XCUIElementType";
-            let wanted = kind
-                .get(..PREFIX.len())
-                .filter(|p| p.eq_ignore_ascii_case(PREFIX))
-                .map_or(kind, |_| &kind[PREFIX.len()..]);
-            if !e.kind.eq_ignore_ascii_case(wanted) {
-                return false;
-            }
+        if let Some(kind) = self.kind.filter(|k| !k.is_empty())
+            && !kind_matches(&e.kind, kind)
+        {
+            return false;
         }
         if let Some(id) = self.id.filter(|s| !s.is_empty())
             && e.name != id
@@ -201,6 +274,232 @@ impl<'a> Selector<'a> {
         }
         true
     }
+}
+
+/// Tight semantic containers used when implicitly promoting an anchor element matching `within`
+/// (e.g. `StaticText "Alice"` -> its enclosing `Cell` or `Alert`), deliberately excluding broad
+/// list/page wrappers (`Table`, `CollectionView`, `ScrollView`, `WebView`) so a missing `Cell`
+/// never leaks across every row in a list.
+const TIGHT_CONTAINERS: [&str; 18] = [
+    "Cell",
+    "TableRow",
+    "OutlineRow",
+    "LayoutItem",
+    "Group",
+    "Alert",
+    "Sheet",
+    "Dialog",
+    "Popover",
+    "Drawer",
+    "Menu",
+    "Keyboard",
+    "NavigationBar",
+    "Toolbar",
+    "TabBar",
+    "TabGroup",
+    "SegmentedControl",
+    "SearchField",
+];
+
+fn is_tight_container(c: &Element, screen: Option<ScreenSize>) -> bool {
+    if matches!(c.kind.as_str(), "Group" | "LayoutItem") {
+        // A list with margins is still a list. Never promote a row to a page-sized wrapper.
+        return c.size.1 <= 96 && screen.is_none_or(|s| c.size.1 as f64 <= s.height * 0.25);
+    }
+    TIGHT_CONTAINERS.contains(&c.kind.as_str())
+}
+
+fn span_contains(outer: (usize, usize), inner: (usize, usize)) -> bool {
+    outer.0 < inner.0 && inner.1 <= outer.1
+}
+
+fn rect_encloses(outer: Rect, inner: Rect) -> bool {
+    const TOL: f64 = 2.0;
+    outer.w > 0.0
+        && outer.h > 0.0
+        && inner.w > 0.0
+        && inner.h > 0.0
+        && inner.x >= outer.x - TOL
+        && inner.y >= outer.y - TOL
+        && inner.x + inner.w <= outer.x + outer.w + TOL
+        && inner.y + inner.h <= outer.y + outer.h + TOL
+}
+
+/// A leaf alone is not evidence of a flat tree. A native field or bar can be followed
+/// by its controls directly under Application. Never pull in a nested or earlier page control.
+fn flat_contains(c: &Element, e: &Element) -> bool {
+    c.app_child
+        && e.app_child
+        && c.parent == e.parent
+        && c.span.0 == c.span.1
+        && c.span.1 < e.span.0
+        && e.group == 0
+        && e.layer == Layer::Plain
+        && matches!(
+            c.kind.as_str(),
+            "SearchField" | "Cell" | "Alert" | "Sheet" | "TabBar" | "Toolbar" | "NavigationBar"
+        )
+        && rect_encloses(c.visible, e.visible)
+}
+
+// A later overlay takes priority over a page field occupying the same rectangle.
+// Keep this relation consistent when resolving titles, filtering targets and rechecking identity.
+fn flat_owner<'a>(containers: &'a [Element], e: &Element) -> Option<&'a Element> {
+    if !e.app_child {
+        return None;
+    }
+    containers.iter().rev().find(|c| flat_contains(c, e))
+}
+
+fn same_flat_row(a: &Element, e: &Element, screen: Option<ScreenSize>) -> bool {
+    if a.parent != e.parent || a.layer != e.layer || a.group != e.group || a.scroller != e.scroller {
+        return false;
+    }
+    // Without a parent, even adjacent buttons can belong to different panes on an iPad.
+    if a.app_child && screen.is_some_and(|s| s.width >= 600.0) {
+        return false;
+    }
+    let (a, b) = (a.visible, e.visible);
+    let small = a.h.min(b.h);
+    let large = a.h.max(b.h);
+    let dy = (a.y + a.h / 2.0 - b.y - b.h / 2.0).abs();
+    let gap = (a.x - b.x - b.w).max(b.x - a.x - a.w);
+    // Wide screens without column metadata are ambiguous. Limit the reach of this
+    // fallback and require both elements to look like ordinary controls on one row.
+    let reach = screen.map_or(300.0, |s| (s.width * 0.7).min(300.0));
+    small > 0.0 && large <= 96.0 && large <= (small * 3.0).max(44.0) && dy <= (small * 0.5).min(14.0) && gap <= reach
+}
+
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    root: &'a Element,
+    anchor: Option<&'a Element>,
+    row: bool,
+    containers: &'a [Element],
+}
+
+impl Scope<'_> {
+    fn contains(self, e: &Element, screen: Option<ScreenSize>) -> bool {
+        if self.root.span == e.span || self.anchor.is_some_and(|a| a.span == e.span) {
+            return false;
+        }
+        if self.row {
+            same_flat_row(self.root, e, screen) && flat_owner(self.containers, e).is_none()
+        } else {
+            span_contains(self.root.span, e.span)
+                || (flat_contains(self.root, e)
+                    && flat_owner(self.containers, e).is_none_or(|owner| owner.span == self.root.span))
+        }
+    }
+}
+
+#[derive(Default)]
+struct Scopes<'a> {
+    items: Vec<Scope<'a>>,
+    excluded: std::collections::HashSet<(usize, usize)>,
+    partial: bool,
+}
+
+impl<'a> Scopes<'a> {
+    fn owner(&self, e: &Element, screen: Option<ScreenSize>) -> Option<Scope<'a>> {
+        if self.excluded.contains(&e.span) {
+            return None;
+        }
+        self.items.iter().copied().find(|s| s.contains(e, screen))
+    }
+}
+
+fn resolve_scopes<'a>(elements: &'a [Element], tree: Option<&'a Tree>, sel: Selector<'_>, shown: bool) -> Scopes<'a> {
+    let containers = tree.map_or(&[][..], |t| t.containers.as_slice());
+    let hidden = tree.map_or(&[][..], |t| t.anchors.as_slice());
+    let screen = tree.and_then(|t| t.screen);
+    let within = sel.within.map(str::trim);
+    let kind = sel.within_kind.map(str::trim);
+    if within == Some("") || kind == Some("") {
+        return Scopes::default();
+    }
+    let kind_ok = |e: &Element| kind.is_none_or(|k| kind_matches(&e.kind, k));
+    let lower = within.unwrap_or_default().to_lowercase();
+    let collect = |partial: bool| {
+        let mut result = Scopes { partial, ..Default::default() };
+        let matches = |e: &Element| {
+            if shown && e.input_echo {
+                return false;
+            }
+            let Some(w) = within else { return true };
+            if shown && EDITABLE.contains(&e.kind.as_str()) {
+                return if partial { shown_contains(e, &lower) } else { shown_exact(e, w) };
+            }
+            if partial {
+                contains_lowercased(&e.label, &lower)
+                    || contains_lowercased(&e.value, &lower)
+                    || (e.label.is_empty() && contains_lowercased(&e.name, &lower))
+            } else {
+                e.label == w || e.name == w || e.value == w
+            }
+        };
+        // Prefer directly named containers. The public list can also contain controls
+        // with real children, for example the outer Switch wrapping a smaller Switch.
+        for (c, structural) in containers.iter().map(|c| (c, true)).chain(elements.iter().map(|c| (c, false))) {
+            if !kind_ok(c) || !matches(c) || result.excluded.contains(&c.span) {
+                continue;
+            }
+            if structural || (c.span.0 < c.span.1 && elements.iter().any(|o| span_contains(c.span, o.span))) {
+                result.excluded.insert(c.span);
+                result.items.push(Scope { root: c, anchor: None, row: false, containers });
+            }
+        }
+        if within.is_none() {
+            return result;
+        }
+        let direct = result.items.len();
+        for a in elements.iter().chain(hidden) {
+            if !matches(a) || result.excluded.contains(&a.span) {
+                continue;
+            }
+            if result.items[..direct].iter().any(|s| s.contains(a, screen)) {
+                result.excluded.insert(a.span);
+                continue;
+            }
+            // Stop at the nearest structural boundary. In particular, never walk
+            // through a Table to turn a row title into a scope covering its whole Sheet.
+            let owner = containers
+                .iter()
+                .filter(|c| kind_ok(c) && span_contains(c.span, a.span))
+                .min_by_key(|c| c.span.1 - c.span.0)
+                .or_else(|| flat_owner(containers, a).filter(|c| kind_ok(c)));
+            let scope = if let Some(c) = owner.filter(|c| kind.is_some() || is_tight_container(c, screen)) {
+                Scope { root: c, anchor: Some(a), row: false, containers }
+            } else if kind.is_none() {
+                Scope { root: a, anchor: Some(a), row: true, containers }
+            } else {
+                continue;
+            };
+            result.excluded.insert(a.span);
+            result.items.push(scope);
+        }
+        result
+    };
+    let exact = collect(false);
+    if within.is_some() && exact.items.is_empty() && sel.mode != MatchMode::Exact { collect(true) } else { exact }
+}
+
+fn scoped_pool<'a>(
+    elements: &'a [Element],
+    tree: Option<&'a Tree>,
+    sel: Selector<'_>,
+    shown: bool,
+) -> Vec<&'a Element> {
+    let scopes = sel.has_scope().then(|| resolve_scopes(elements, tree, sel, shown));
+    let screen = tree.and_then(|t| t.screen);
+    elements
+        .iter()
+        .filter(|e| {
+            !(shown && e.input_echo)
+                && sel.matches_structure(e)
+                && scopes.as_ref().is_none_or(|s| s.owner(e, screen).is_some())
+        })
+        .collect()
 }
 
 /// 类型/标签/名字/值里包含 `text` 的元素（不区分大小写）。列元素时筛选用，可以按类型筛（如 `SearchField`）
@@ -214,9 +513,13 @@ pub fn find<'a>(elements: &'a [Element], text: &str) -> Vec<&'a Element> {
     find_matching(elements, Selector::text(text))
 }
 
-/// 按组合选择器找元素：先按 `kind` / `id` 过滤，再按 `text` 和 `mode` 匹配
+/// 按组合选择器找元素。无文字的容器和被去重的行标题只在完整的 [`Tree::find_matching`] 中可用。
 pub fn find_matching<'a>(elements: &'a [Element], sel: Selector<'_>) -> Vec<&'a Element> {
-    let pool: Vec<_> = elements.iter().filter(|e| sel.matches_structure(e)).collect();
+    find_matching_in(elements, None, sel)
+}
+
+fn find_matching_in<'a>(elements: &'a [Element], tree: Option<&'a Tree>, sel: Selector<'_>) -> Vec<&'a Element> {
+    let pool = scoped_pool(elements, tree, sel, false);
     if sel.text.is_empty() {
         return pool;
     }
@@ -266,9 +569,13 @@ fn shown_contains(e: &Element, lower: &str) -> bool {
         || (e.name != e.value && contains_lowercased(&e.name, lower))
 }
 
-/// 同 [`find_shown`]，同时支持 `kind`、`id`、`mode` 组合条件
+/// 同 [`find_shown`]，同时支持 `kind`、`id`、`mode`、`within`、`within_kind` 组合条件
 pub fn find_shown_matching<'a>(elements: &'a [Element], sel: Selector<'_>) -> Vec<&'a Element> {
-    let pool: Vec<_> = elements.iter().filter(|e| sel.matches_structure(e)).collect();
+    find_shown_matching_in(elements, None, sel)
+}
+
+fn find_shown_matching_in<'a>(elements: &'a [Element], tree: Option<&'a Tree>, sel: Selector<'_>) -> Vec<&'a Element> {
+    let pool = scoped_pool(elements, tree, sel, true);
     if sel.text.is_empty() {
         return pool;
     }

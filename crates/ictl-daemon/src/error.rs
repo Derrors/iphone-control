@@ -42,7 +42,7 @@ impl Error {
 
     pub fn wda_input(e: WdaError) -> Self {
         let (delivery, stage) = match e {
-            WdaError::BeforeInput(_) => (Delivery::NotSent, FailureStage::Preflight),
+            WdaError::BeforeInput(_) | WdaError::InvalidInput(_) => (Delivery::NotSent, FailureStage::Preflight),
             WdaError::Unavailable(_) => (Delivery::NotSent, FailureStage::Connect),
             WdaError::Write(_) => (Delivery::Unknown, FailureStage::Send),
             _ => (Delivery::Unknown, FailureStage::Reply),
@@ -101,6 +101,7 @@ mod tests {
                 Delivery::NotSent,
                 FailureStage::Preflight,
             ),
+            (WdaError::InvalidInput("bad seconds".into()), Delivery::NotSent, FailureStage::Preflight),
             (WdaError::Unavailable("offline".into()), Delivery::NotSent, FailureStage::Connect),
             (WdaError::Write("partial".into()), Delivery::Unknown, FailureStage::Send),
             (WdaError::Timeout("no reply".into()), Delivery::Unknown, FailureStage::Reply),

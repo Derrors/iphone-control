@@ -84,31 +84,28 @@ impl Daemon {
     }
 
     pub(crate) async fn resolve_app(&self, g: &mut Inner, app: &str) -> crate::error::Result<String> {
-        if apps::looks_like_bundle_id(app) {
-            return Ok(app.to_owned());
-        }
-        if let Some(b) = self.resolve_cached(g, app).await? {
-            return Ok(b);
-        }
-        // 守护进程启动后新装的 App 不在缓存里：刷新一次再找
-        g.dev.invalidate_apps();
-        self.resolve_cached(g, app).await?.ok_or_else(|| {
-            ictl_l10n::trf!(
-                "找不到名为 \"{app}\" 的 App,用 iphone_list_apps 查看",
-                "No app named \"{app}\"; see iphone_list_apps"
-            )
-            .into()
+        let device = g.conn.device().cloned();
+        resolve_app_with(&mut g.dev, app, std::time::Instant::now, |sys| {
+            let device = device.clone();
+            async move {
+                let device = device.ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+                Ok(device.list_apps(sys).await?)
+            }
         })
+        .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn resolve_cached(&self, g: &mut Inner, app: &str) -> crate::error::Result<Option<String>> {
-        // 先只查用户 App；列系统 App 要好几秒，只在找不到时才去取
-        let user = self.list_apps(g, false).await?;
-        if let Some(b) = user.iter().find(|a| !a.hidden && a.name == app) {
-            return Ok(Some(b.bundle_id.clone()));
-        }
-        let system = self.list_apps(g, true).await?;
-        Ok(apps::resolve(app, [&user[..], &system[..]]))
+        let device = g.conn.device().cloned();
+        resolve_cached_with(&mut g.dev, app, |sys| {
+            let device = device.clone();
+            async move {
+                let device = device.ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+                Ok(device.list_apps(sys).await?)
+            }
+        })
+        .await
     }
 
     pub(crate) async fn launch_app(&self, g: &mut Inner, app: &str) -> crate::error::Result<(String, bool)> {
@@ -196,9 +193,235 @@ impl Daemon {
     }
 }
 
+/// Resolves `app` against cached user + system app lists, populating any missing bucket via `fetch`.
+async fn resolve_cached_with<F, Fut>(
+    dev: &mut crate::core::PerDevice,
+    app: &str,
+    mut fetch: F,
+) -> crate::error::Result<Option<String>>
+where
+    F: FnMut(bool) -> Fut,
+    Fut: std::future::Future<Output = crate::error::Result<Vec<AppInfo>>>,
+{
+    // 先只查用户 App；列系统 App 要好几秒，只在找不到时才去取
+    let user = dev.ensure_apps(false, async |sys| fetch(sys).await).await?.to_vec();
+    if let Some(b) = user.iter().find(|a| !a.hidden && a.name == app) {
+        return Ok(Some(b.bundle_id.clone()));
+    }
+    let system = dev.ensure_apps(true, async |sys| fetch(sys).await).await?.to_vec();
+    Ok(apps::resolve(app, [&user[..], &system[..]]))
+}
+
+/// Resolves an app name (or pass-through bundle ID) using cached lists plus a one-shot refresh for newly installed
+/// apps, guarded by a short per-name negative cache (`AppResolveMissCache`, B8) so repeated lookups of a non-existent
+/// name cannot trigger `installation_proxy` storms.
+///
+/// Only confirmed `Ok(None)` misses are recorded in the negative cache; transport or lookup errors propagate via `?`
+/// without poisoning the negative cache.
+pub(super) async fn resolve_app_with<F, Fut, C>(
+    dev: &mut crate::core::PerDevice,
+    app: &str,
+    mut now: C,
+    mut fetch: F,
+) -> crate::error::Result<String>
+where
+    F: FnMut(bool) -> Fut,
+    Fut: std::future::Future<Output = crate::error::Result<Vec<AppInfo>>>,
+    C: FnMut() -> std::time::Instant,
+{
+    if apps::looks_like_bundle_id(app) {
+        return Ok(app.to_owned());
+    }
+    let not_found = || -> crate::error::Error {
+        ictl_l10n::trf!(
+            "找不到名为 \"{app}\" 的 App,用 iphone_list_apps 查看",
+            "No app named \"{app}\"; see iphone_list_apps"
+        )
+        .into()
+    };
+    let had_cached = dev.has_cached_apps();
+    if let Some(b) = resolve_cached_with(dev, app, &mut fetch).await? {
+        dev.clear_resolve_miss(app);
+        return Ok(b);
+    }
+    let ts = now();
+    if !had_cached {
+        // Cold cache: `resolve_cached_with` just fetched fresh user + system lists from the device, so a second
+        // round-trip cannot discover anything newer; record the confirmed miss directly.
+        dev.record_resolve_miss(app, ts);
+        return Err(not_found());
+    }
+    if dev.is_resolve_miss_cached(app, ts) {
+        return Err(not_found());
+    }
+    // 守护进程启动后新装的 App 不在缓存里：只清掉已缓存的应用列表刷新一次再找，保留其它名称的负缓存条目
+    dev.clear_cached_apps_only();
+    if let Some(b) = resolve_cached_with(dev, app, &mut fetch).await? {
+        dev.clear_resolve_miss(app);
+        return Ok(b);
+    }
+    dev.record_resolve_miss(app, now());
+    Err(not_found())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    fn fake_app(name: &str, bundle_id: &str) -> AppInfo {
+        AppInfo {
+            name: name.into(),
+            bundle_id: bundle_id.into(),
+            executable: name.into(),
+            path: format!("/Applications/{name}.app"),
+            schemes: Vec::new(),
+            hidden: false,
+        }
+    }
+
+    /// B8: a newly installed app still resolves via immediate refresh on a warm cache, repeated misses for the same
+    /// name (including case variants) are throttled within `AppResolveMissCache::TTL`, whitespace-distinct queries do
+    /// not cross-poison each other, `invalidate_apps()` clears the negative cache, and TTL expiry restores refresh.
+    #[tokio::test]
+    async fn resolve_app_refreshes_immediately_for_newly_installed_app_and_throttles_repeated_misses() {
+        let mut dev = crate::core::PerDevice::default();
+        dev.insert_apps(false, vec![fake_app("WeChat", "com.tencent.xin")]);
+        dev.insert_apps(true, vec![fake_app("Settings", "com.apple.Preferences")]);
+
+        let now = Cell::new(Instant::now());
+        let user_apps =
+            std::cell::RefCell::new(vec![fake_app("WeChat", "com.tencent.xin"), fake_app("Foo", "com.example.foo")]);
+        let sys_apps = vec![fake_app("Settings", "com.apple.Preferences")];
+        let fetches = Cell::new(0usize);
+        let mut fetch = |include_system: bool| {
+            fetches.set(fetches.get() + 1);
+            let list = if include_system { sys_apps.clone() } else { user_apps.borrow().clone() };
+            async move { Ok(list) }
+        };
+
+        // 1. Warm cache misses newly installed `Foo` -> immediate refresh resolves it in 1 user-list fetch.
+        let bid = resolve_app_with(&mut dev, "Foo", || now.get(), &mut fetch).await.unwrap();
+        assert_eq!(bid, "com.example.foo");
+        assert_eq!(fetches.get(), 1, "exact user match after refresh should not even fetch system apps");
+
+        // Ensure both user and system buckets are warm before testing repeated misses.
+        dev.insert_apps(true, sys_apps.clone());
+        fetches.set(0);
+
+        // 2. Repeated misses for "NonExistent" (and case variants) refresh only once within TTL.
+        for query in ["NonExistent", "nonexistent", "NONEXISTENT", "NonExistent", "nOnExIsTeNt"] {
+            assert!(resolve_app_with(&mut dev, query, || now.get(), &mut fetch).await.is_err());
+        }
+        assert_eq!(fetches.get(), 2, "5 repeated misses must trigger only 1 refresh (user + system)");
+        assert_eq!(dev.resolve_miss_count(), 1);
+
+        // 3. Whitespace-padded miss must NOT poison the unpadded name (matches `apps::resolve` semantics).
+        fetches.set(0);
+        assert!(resolve_app_with(&mut dev, "  Bar  ", || now.get(), &mut fetch).await.is_err());
+        assert_eq!(fetches.get(), 2);
+        user_apps.borrow_mut().push(fake_app("Bar", "com.example.bar"));
+        fetches.set(0);
+        let bid = resolve_app_with(&mut dev, "Bar", || now.get(), &mut fetch).await.unwrap();
+        assert_eq!(bid, "com.example.bar");
+        assert_eq!(fetches.get(), 1);
+
+        // 4. Still throttled right before TTL boundary; expires exactly at TTL and allows refresh again.
+        dev.insert_apps(true, sys_apps.clone());
+        fetches.set(0);
+        now.set(now.get() + crate::core::AppResolveMissCache::TTL - Duration::from_millis(1));
+        assert!(resolve_app_with(&mut dev, "NonExistent", || now.get(), &mut fetch).await.is_err());
+        assert_eq!(fetches.get(), 0, "miss must stay throttled before TTL elapses");
+
+        now.set(now.get() + Duration::from_millis(1));
+        assert!(resolve_app_with(&mut dev, "NonExistent", || now.get(), &mut fetch).await.is_err());
+        assert_eq!(fetches.get(), 2, "expired miss must refresh once at TTL boundary");
+
+        // 5. Explicit `invalidate_apps()` (install/uninstall/reconnect) clears negative cache immediately.
+        user_apps.borrow_mut().push(fake_app("NonExistent", "com.example.newly"));
+        dev.invalidate_apps();
+        assert_eq!(dev.resolve_miss_count(), 0);
+        fetches.set(0);
+        let bid = resolve_app_with(&mut dev, "NonExistent", || now.get(), &mut fetch).await.unwrap();
+        assert_eq!(bid, "com.example.newly");
+        assert_eq!(fetches.get(), 1);
+    }
+
+    /// B8: cold-cache misses do not double-fetch, transport errors never poison the negative cache, and capacity is
+    /// bounded to `AppResolveMissCache::MAX_ENTRIES` by purging expired entries first and then evicting the oldest.
+    #[tokio::test]
+    async fn resolve_app_negative_cache_never_caches_transport_errors_and_bounds_capacity() {
+        let mut dev = crate::core::PerDevice::default();
+        let t0 = Instant::now();
+        let now = Cell::new(t0);
+
+        // 1. Cold cache miss fetches fresh user + system once (no redundant second refresh) and caches the miss.
+        let fetches = Cell::new(0usize);
+        let mut ok_fetch = |_: bool| {
+            fetches.set(fetches.get() + 1);
+            async { Ok(vec![fake_app("WeChat", "com.tencent.xin")]) }
+        };
+        assert!(resolve_app_with(&mut dev, "Ghost", || now.get(), &mut ok_fetch).await.is_err());
+        assert_eq!(fetches.get(), 2, "cold cache miss must fetch user + system once, not twice");
+        assert_eq!(dev.resolve_miss_count(), 1);
+        assert!(resolve_app_with(&mut dev, "ghost", || now.get(), &mut ok_fetch).await.is_err());
+        assert_eq!(fetches.get(), 2, "subsequent lookup must hit negative cache with zero fetches");
+
+        // 2. Transport error on initial lookup (cold) or refresh (warm) is NEVER cached.
+        let mut dev_err = crate::core::PerDevice::default();
+        let mut failing = |_: bool| async { Err(crate::error::Error::from("installation_proxy timeout")) };
+        let err = resolve_app_with(&mut dev_err, "Transient", || now.get(), &mut failing).await.unwrap_err();
+        assert!(err.to_string().contains("installation_proxy timeout"));
+        assert_eq!(dev_err.resolve_miss_count(), 0, "initial transport error must never be cached");
+
+        dev_err.insert_apps(false, vec![fake_app("WeChat", "com.tencent.xin")]);
+        dev_err.insert_apps(true, vec![fake_app("Settings", "com.apple.Preferences")]);
+        let err = resolve_app_with(&mut dev_err, "Transient", || now.get(), &mut failing).await.unwrap_err();
+        assert!(err.to_string().contains("installation_proxy timeout"));
+        assert_eq!(dev_err.resolve_miss_count(), 0, "refresh transport error must never be cached");
+
+        // 3. Capacity cap (`MAX_ENTRIES = 64`): evicts oldest when all entries are fresh, and purges expired first.
+        let mut dev_cap = crate::core::PerDevice::default();
+        for i in 0..crate::core::AppResolveMissCache::MAX_ENTRIES {
+            dev_cap.record_resolve_miss(&format!("miss-{i}"), t0 + Duration::from_millis(i as u64));
+        }
+        assert_eq!(dev_cap.resolve_miss_count(), crate::core::AppResolveMissCache::MAX_ENTRIES);
+        let t_evict = t0 + Duration::from_millis(crate::core::AppResolveMissCache::MAX_ENTRIES as u64);
+        dev_cap.record_resolve_miss("miss-overflow", t_evict);
+        assert_eq!(dev_cap.resolve_miss_count(), crate::core::AppResolveMissCache::MAX_ENTRIES);
+        assert!(!dev_cap.is_resolve_miss_cached("miss-0", t_evict), "oldest entry must be evicted when full");
+        assert!(dev_cap.is_resolve_miss_cached("miss-1", t_evict));
+        assert!(dev_cap.is_resolve_miss_cached("miss-overflow", t_evict));
+
+        // After all earlier entries expire, recording one new entry purges all expired entries.
+        let t_later = t_evict + crate::core::AppResolveMissCache::TTL;
+        dev_cap.record_resolve_miss("fresh-only", t_later);
+        assert_eq!(dev_cap.resolve_miss_count(), 1);
+        assert!(dev_cap.is_resolve_miss_cached("fresh-only", t_later));
+    }
+
+    /// B8 end-to-end on `Daemon::resolve_app`: when both app buckets are warm and a name is in the negative cache,
+    /// `Daemon::resolve_app` returns the not-found error without attempting to contact a device; `invalidate_apps()`
+    /// clears that negative cache so the next call attempts a device refresh.
+    #[tokio::test]
+    async fn daemon_resolve_app_uses_negative_cache_without_touching_device() {
+        let daemon = crate::core::tests::test_daemon("resolve-app-neg-cache");
+        let mut g = daemon.inner.lock().await;
+        g.dev.insert_apps(false, vec![fake_app("WeChat", "com.tencent.xin")]);
+        g.dev.insert_apps(true, vec![fake_app("Settings", "com.apple.Preferences")]);
+        g.dev.record_resolve_miss("MissingApp", Instant::now());
+
+        let err = daemon.resolve_app(&mut g, "missingapp").await.unwrap_err().to_string();
+        assert!(err.contains("missingapp"), "expected not-found error from negative cache, got: {err}");
+
+        g.dev.invalidate_apps();
+        let err = daemon.resolve_app(&mut g, "missingapp").await.unwrap_err().to_string();
+        assert!(
+            !err.contains("missingapp"),
+            "after invalidate_apps, should attempt device fetch and report not connected: {err}"
+        );
+    }
 
     struct FakeLaunchOps {
         front: Option<String>,

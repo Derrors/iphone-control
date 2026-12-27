@@ -4,7 +4,7 @@ description: Real-world use cases, ready-to-try AI prompts, and an objective com
 
 # Use Cases & Comparison
 
-Once installed, iphone-control covers four common workflows on Linux or macOS from a single Rust binary — over USB or Wi-Fi, with nothing installed on the phone and no Apple ID required on iOS 27 and later.
+Once installed, iphone-control covers four common workflows on Linux, macOS, or Windows 11 (experimental) from a single Rust binary — over USB or Wi-Fi, with nothing installed on the phone and no Apple ID required on iOS 27 and later.
 
 ## Common Setups
 

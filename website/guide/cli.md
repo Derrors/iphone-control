@@ -109,7 +109,7 @@ Viewer 要用令牌登录（见下面的 `viewer`）。持有令牌的人（只�
 |---|---|
 | `status` | 状态、手机、选设备方式、描述文件还剩多久、自动解锁、通知、最近日志 |
 | `status --all` | 所有实例，各一行 |
-| `doctor` | 逐层诊断，每项失败都给出修复办法 |
+| `doctor [--raw]` | 逐层诊断，每项失败都给出修复办法；默认隐去设备 ID、网络地址等隐私信息以便粘贴排障，加 `--raw` 输出未脱敏原文 |
 
 ## 多台设备
 
@@ -149,7 +149,7 @@ Linux 上守护进程自己在局域网里找打开了 Wi-Fi 控制的手机并�
 
 | 命令 | 作用 |
 |---|---|
-| `notify-test [事件]` | 发测试通知：每类事件各一条，或只发一类（`resign`、`session`、`pin`、`pin-recovered`、`unlock`、`offline`、`online`、`cert`、`daemon`） |
+| `notify-test [事件]` | 发测试通知：每类事件各一条，或只发一类（`resign`、`session`、`pin`、`pin-recovered`、`unlock`、`offline`、`online`、`cert`、`daemon`、`task-waiting`） |
 | `wda-bridge [--port <端口>]` | 把 WDA 桥接到 `127.0.0.1`（只有用 WDA 的设备），端口默认 8100，给别的工具用。WDA 没有认证，本机任何用户都能连上，用完就停 |
 | `viewer [--port <端口>] [--lan] [--lan-host <名字>…] [--tls auto\|on\|off] [--tls-cert <PEM> --tls-key <PEM>] [--mcp on\|off]` | 浏览器里的控制台，**要先登录**：所有经 HTTP 的访问（本机也一样，经 frp 等反向代理转发进来的访问看起来就是本机）都要令牌，`viewer token` 显示令牌和点开就能登录的链接；浏览器登录一次后记住 30 天，程序和 MCP 客户端用 `Authorization: Bearer <令牌>`。同一个端口的 `/mcp` 还提供 MCP over HTTP（见[接入 AI 客户端](./mcp-clients#通过-url-接入-http)，`--mcp off` 关掉），地址 `http://127.0.0.1:8200/`（默认端口）；加 `--lan` 时局域网里也能用 `https://<这台机器的 IP>:8200/` 打开（同一个端口；局域网来的 `http://` 会跳到 `https://`）。证书默认是本机生成的自签证书（存在数据目录的 `viewer-tls/`，一直沿用），浏览器第一次打开会提示不受信任：核对启动时或 `service status` 显示的 SHA-256 指纹一致后继续。用 `--tls-cert`/`--tls-key` 换成自己的证书（mkcert、`tailscale cert` 等）就没有这个提示。`--tls off` 时局域网里是 HTTP，画面退回 MJPEG（浏览器只在 localhost 或 HTTPS 上提供 WebCodecs）。页面有中英文两种（默认跟着 `IPHONE_CONTROL_LANG`，页面上可切换）。**画面：** 实时画面像触摸屏一样用：点一下是点击，拖动是滑动，按住是长按，滚动鼠标滚轮或触控板也能滚动页面，另有输入框和硬件键。iOS 27 起手指跟着鼠标实时移动（经 CoreDevice HID，最后一次触摸后默认 120 秒内手机保持亮屏，可用 `IPHONE_CONTROL_HID_IDLE_SECS` 调整）；更低的版本在松开后发整段手势。操作都和 MCP 调用一样经守护进程，和 agent 的操作排队，并先自动解锁。iOS 27 及以上画面直接用手机自己的视频；其余来自 WDA（WDA 没就绪时没有画面），是 H.264 或 MJPEG，见下面的[画面编码](#viewer-picture)。画面与设备实测的尺寸、方向一致时可以点按。转屏或换机后，请在新画面上重新操作。侧栏底部的「设置」可调整主题和字号，画面缩放用画面上方的加减号调整（双指捏合不缩放，免得拖动时误触）。**设备面板：** 状态和就绪检查、已安装的 App、屏幕上的元素。页面跟着守护进程控制的设备走，在页面上或别处切换设备，画面和面板都会跟过去，见[多台设备](./multi-device#control-page)。**AI 任务：** 写下任务，交给本机的 agent 执行（PATH 里有的 Claude Code 或 Codex `>= 0.160.0`，在页面上选；两者均已隔离，仅能调用手机 MCP 工具，不开放本机文件或 shell）。开任务前可以用 Agent 旁边的 App 按钮限定范围，到了别的 App 每一步都先等你确认；任务内卸载 App（`iphone_uninstall_app`）无论是否限定范围一律先等你确认。可以暂停、接管后交还、停止；付款、删除、发消息之前它会在页面上请你确认。令牌就是钥匙，别外传。详见[控制台与远程使用](./remote) |
 | `viewer token [--new]` | 显示控制台的 `owner` 登录令牌、本机和局域网的登录链接，以及接入 HTTP MCP 的命令；`--new` 换一个新的，用旧令牌登录的浏览器和 MCP 客户端都要用新的。令牌存在数据目录的 `viewer-tokens.json`（0600），改动马上生效，不用重启控制台 |
@@ -176,10 +176,10 @@ Linux 上守护进程自己在局域网里找打开了 Wi-Fi 控制的手机并�
 |---|---|---|---|---|
 | **HEVC iPhone**（手机硬件直出） | iOS 27+ 且浏览器支持 WebCodecs HEVC（macOS Chrome / Safari） | ~60 fps 原生分辨率；滚动约 150–600 KB/s，静止约 15–250 KB/s | 几乎为零 | 手机码率上限 6 → 2 Mbit/s（同机所有页面共享，切换时短暂断流约 0.5 秒） |
 | **HEVC → H.264 转码** | iOS 27+ 但浏览器不支持 HEVC（Firefox / 多数 Linux Chrome）且装了 ffmpeg | 流畅低延迟；按设备和画质档位共享单个 GPU 加速转码进程，新标签页回放最近 GOP 秒开画面（`v0.4.0` 起；`v0.3.8` 及更早版本为每页独立转码） | 优先 GPU 解码与编码；软编 x264 仅按长边限缩 1280px（不再强制 30fps 锁帧，并上报 SPS 真实编码尺寸） | 同设备弱网档位共享（QP 提高至 26，长边限缩 1280px） |
-| **本机编码 H.264** | iOS 17–26（WDA），或手动指定编码器；macOS 直调 VideoToolbox（免 ffmpeg），Linux 需 ffmpeg | 约为 MJPEG 的 1/15（静止近零，滚动约 300–450 KB/s）；延迟与 MJPEG 相差不到一帧 | 显卡编码极低；x264 较高 | 仅影响当前页（QP 20 → 26） |
-| **MJPEG 兜底**（`/stream`） | Linux 未装 ffmpeg、无可用编码器或旧浏览器不支持 WebCodecs | 滚动约 4–10 MB/s；静止不重复发图，慢链只发最新一帧 | 极低 | 不适用 |
+| **本机编码 H.264** | iOS 17–26（WDA），或手动指定编码器；macOS 直调 VideoToolbox（免 ffmpeg），Linux / Windows 需 ffmpeg | 约为 MJPEG 的 1/15（静止近零，滚动约 300–450 KB/s）；延迟与 MJPEG 相差不到一帧 | 显卡编码极低；x264 较高 | 仅影响当前页（QP 20 → 26） |
+| **MJPEG 兜底**（`/stream`） | Linux / Windows 未装 ffmpeg、无可用编码器或旧浏览器不支持 WebCodecs | 滚动约 4–10 MB/s；静止不重复发图，慢链只发最新一帧 | 极低 | 不适用 |
 
-- **编码器探测顺序（H.264）：** `viewer` 启动时在后台按序自动探测并在终端打印当前编码器：NVIDIA 用 NVENC；AMD / Intel 用 VAAPI（JPEG 与 HEVC 均优先交显卡解码）；Intel 另支持 QSV；ARM 板支持 V4L2；macOS 直调原生 VideoToolbox（硬件解 JPEG，装了 ffmpeg 时作备用）；均不可用时退回 x264。探测结果按 ffmpeg 版本与显卡驱动缓存到数据目录的 `video-encoder.json`，后续重启秒级复用（`v0.4.0` 起）；冷启动探测完成前打开页面会先等待或临时展示 MJPEG，就绪后自动升回 H.264。Linux 用显卡硬编须将用户加入 `render` 组，`doctor` 会检查。
+- **编码器探测顺序（H.264）：** `viewer` 启动时在后台按序自动探测并在终端打印当前编码器：macOS 直调原生 VideoToolbox（硬件解 JPEG，装了 ffmpeg 时作备用）；Linux 依次探测 NVENC（NVIDIA）、VAAPI（AMD / Intel，JPEG 与 HEVC 均优先交显卡解码）、QSV（Intel）、V4L2（ARM 板）；Windows 依次探测 NVENC（NVIDIA，先试 GPU 解 JPEG 再试 CPU 解 JPEG）与 QSV（Intel）；均不可用时退回 x264。探测结果按 ffmpeg 版本与显卡/平台候选指纹缓存到数据目录的 `video-encoder.json`，后续重启秒级复用（`v0.4.0` 起）；冷启动探测完成前打开页面会先等待或临时展示 MJPEG，就绪后自动升回 H.264。Linux 用显卡硬编须将用户加入 `render` 组，`doctor` 会检查。
 - **链路慢时不滞后：** 页面每 100 毫秒上报已读字节，链路跟不上时自动降帧而非堆积缓冲（例如 200 KB/s 链路在滚动停下约 0.6 秒内追平）。
 - **查看当前编码与说明：** 画面下方实时标注，如 `实时画面 · 原生 · HEVC iPhone 312 KB/s` 或 `实时画面 · WDA · H.264 VAAPI 254 KB/s`。使用手机原生 HEVC 时，看画面期间手机不自动锁屏、灵动岛显示「正在被查看」，关掉页面后默认 120 秒自动恢复（可通过 `IPHONE_CONTROL_HID_IDLE_SECS` 调整）。屏幕旋转约 1～2 秒内同步更新。
-- **配置项：** `IPHONE_CONTROL_VIEWER_CODEC`（`auto` / `device` / `mjpeg` 或具体编码器）、`IPHONE_CONTROL_VIEWER_QP`、`ICTL_FFMPEG`，见[配置](./configuration)。Linux 推荐安装 ffmpeg：`sudo apt install ffmpeg`（deb 包已推荐）；macOS 无需安装。
+- **配置项：** `IPHONE_CONTROL_VIEWER_CODEC`（`auto` / `device` / `mjpeg` 或具体编码器）、`IPHONE_CONTROL_VIEWER_QP`、`ICTL_FFMPEG`，见[配置](./configuration)。Linux 推荐安装 ffmpeg：`sudo apt install ffmpeg`（deb 包已推荐）；Windows 可用 `winget install Gyan.FFmpeg`；macOS 无需安装。

@@ -19,6 +19,7 @@ The notifications below about re-signing, the Apple ID, the signing certificate 
 | **Auto-unlock disabled** (`unlock`) | All | Once per device (it isn't tried there again until `unlock-reset`) | — | Unlock manually and verify the passcode ([Auto-unlock](./auto-unlock)) |
 | **Wi-Fi connection blocked** (`wifi-identity`) | Wi-Fi | Once until re-paired / re-enrolled over USB | — | The wireless TLS public key or handshake signature did not match the pairing record, so Wi-Fi access for this device was blocked; check the LAN, then re-pair over USB and run `wifi on` again |
 | **Phone offline** (`offline`, default 10 min; Wi-Fi offline also uses `offline`, with Wi-Fi-specific wording) | All | Once until back online | ✅ Back online (`online`) | USB: check cable, charging limit and host; Wi-Fi: the phone may be asleep or off the network — wake it or reconnect USB |
+| **AI task waiting for confirmation** (`task-waiting`, unanswered for 30 s; skipped while paused or taken over) | All | Once per confirmation prompt | — | Answer on the control page or with `iphone-control task approve`/`reject`; carries only the task title and action, never confirmation details |
 | **Daemon unexpected exit / watchdog restart** (`daemon`) | All | **30 min cooldown** (persisted in `run-state.json`; summarizes suppressed restarts and 1 h total after cooldown) | — | Inspect `status` or `logs/daemon.log`; clean stops, manual `service restart` and updates never trigger it |
 
 Except for `daemon` (persisted in `run-state.json`), dedup records live in memory and reset when the daemon restarts. Device-scoped alert titles include the device's name from *Settings › General › About* (e.g. "My iPhone offline for 10 minutes"); see [Several devices](./multi-device).
@@ -47,7 +48,7 @@ TG_CHAT_ID=your-chat-id
 
 ```bash
 iphone-control notify-test           # one per event type, titled "[test]" (or "[测试]" in Chinese)
-iphone-control notify-test offline   # one type: resign / session / pin / pin-recovered / unlock / offline / online / cert / daemon
+iphone-control notify-test offline   # one type: resign / session / pin / pin-recovered / unlock / offline / online / cert / daemon / task-waiting
 ```
 
 ::: info No notification if the daemon isn't restarted or the host is down

@@ -262,7 +262,14 @@ fn place(els: &[Element], keyboard: &HashSet<i64>, web: &HashSet<i64>) -> Vec<Op
 
 /// Text as WDA's XML gave it: no control characters but line breaks, no whitespace around it
 fn text(s: &str) -> String {
-    s.chars().filter(|c| *c == '\n' || u32::from(*c) >= 0x20).collect::<String>().trim().to_owned()
+    // Fast path: in UTF-8, scalar values `< 0x20` are exclusively single-byte ASCII bytes `< 0x20`.
+    // When none (except `\n`) are present, filtering is an identity and we can trim directly without a second String.
+    if s.bytes().all(|b| b >= 0x20 || b == b'\n') {
+        return s.trim().to_owned();
+    }
+    let filtered: String = s.chars().filter(|c| *c == '\n' || u32::from(*c) >= 0x20).collect();
+    let trimmed = filtered.trim();
+    if trimmed.len() == filtered.len() { filtered } else { trimmed.to_owned() }
 }
 
 /// An element's value as its node shows it: its value, or its placeholder
@@ -998,6 +1005,48 @@ mod tests {
         for (i, (app, overlays, web, front)) in reads().iter().enumerate() {
             let t = to_node(app, overlays, 430.0, 932.0, web, *front);
             assert_eq!(Source::from_xml(&t.to_xml()), t, "read {i}");
+        }
+    }
+
+    /// P-4b: `node::text` no-control-character fast path and slow path match the original char-filter+trim definition
+    /// across empty strings, clean ASCII/CJK/emoji, every C0 control byte, DEL/C1 controls, and Unicode whitespace.
+    #[test]
+    fn node_text_fast_path_matches_reference_across_controls_and_unicode() {
+        fn text_ref(s: &str) -> String {
+            s.chars().filter(|c| *c == '\n' || u32::from(*c) >= 0x20).collect::<String>().trim().to_owned()
+        }
+
+        let mut samples: Vec<String> = vec![
+            "".into(),
+            " ".into(),
+            "   \n\n  ".into(),
+            "\t\r\n".into(),
+            "\u{00A0}\u{3000}".into(),
+            "Wi-Fi".into(),
+            "设置".into(),
+            "  设置  ".into(),
+            "😀 hello\nworld 🚀".into(),
+            "\n  line1\nline2  \n".into(),
+            "a\tb".into(),
+            "a\r\nb".into(),
+            "\x01  trimmed after strip  \x02".into(),
+            "  \x01inner\x02  ".into(),
+            "\x00only-controls\x1f".into(),
+            "\x7fDEL\x7f".into(),
+            "\u{0080}\u{0085}nel\u{0085}\u{009F}".into(),
+            "\u{00A0}nbsp\u{3000}fullwidth\u{200B}".into(),
+            "\x0b\u{3000}控制加全角空格\u{00A0}\x0c".into(),
+        ];
+        // Cover every single C0 control byte `0x00..=0x1F` at start, middle, and end.
+        for b in 0x00u8..=0x1fu8 {
+            let ch = char::from(b);
+            samples.push(format!("{ch}"));
+            samples.push(format!("{ch}  abc  {ch}"));
+            samples.push(format!("x{ch}y"));
+        }
+
+        for s in &samples {
+            assert_eq!(text(s), text_ref(s), "mismatch for {s:?}");
         }
     }
 }

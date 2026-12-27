@@ -1,6 +1,7 @@
 //! 通知：Bark、Telegram。同一事件去重（[`Dedup`]），恢复时推送一次。
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::config::NotifyConfig;
@@ -272,9 +273,27 @@ impl Dedup {
     }
 }
 
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 复用同一个通知 HTTP 客户端（TLS 配置与连接池）；仅在成功构建后写入 `OnceLock`，
+/// 避免偶发构建失败被永久锁死在静态槽中。
+static NOTIFY_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn get_or_try_init_client<T, E>(slot: &OnceLock<T>, build: impl FnOnce() -> Result<T, E>) -> Result<&T, E> {
+    if let Some(client) = slot.get() {
+        return Ok(client);
+    }
+    let client = build()?;
+    Ok(slot.get_or_init(|| client))
+}
+
+fn notify_client() -> Result<&'static reqwest::Client, reqwest::Error> {
+    get_or_try_init_client(&NOTIFY_CLIENT, || reqwest::Client::builder().timeout(NOTIFY_TIMEOUT).build())
+}
+
 /// 实际发送，返回成功的渠道数。失败只记日志，不影响守护进程
 pub async fn send(cfg: &NotifyConfig, title: &str, body: &str) -> usize {
-    let client = match reqwest::Client::builder().timeout(Duration::from_secs(20)).build() {
+    let client = match notify_client() {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(
@@ -284,6 +303,10 @@ pub async fn send(cfg: &NotifyConfig, title: &str, body: &str) -> usize {
             return 0;
         }
     };
+    send_with(client, cfg, title, body).await
+}
+
+async fn send_with(client: &reqwest::Client, cfg: &NotifyConfig, title: &str, body: &str) -> usize {
     let mut ok = 0;
     if let (Some(token), Some(chat)) = (&cfg.tg_bot_token, &cfg.tg_chat_id) {
         let r = client
@@ -433,5 +456,119 @@ mod tests {
         assert!(d.should_send(&ev, now));
         assert!(!d.should_send(&ev, now + Duration::from_secs(10 * 60)));
         assert!(d.should_send(&ev, now + crate::watchdog::ALERT_COOLDOWN));
+    }
+
+    #[tokio::test]
+    async fn notify_client_reuses_same_instance_retries_after_error_and_pools_requests() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // rustls 0.23.48+ deprecated ring::default_provider (no PQ support); intentionally kept per Cargo.toml.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        // 1. Failed init must not poison OnceLock; subsequent success is cached and reused without rebuilding.
+        let slot: OnceLock<u32> = OnceLock::new();
+        let mut builds = 0usize;
+        let err = get_or_try_init_client(&slot, || {
+            builds += 1;
+            Err::<u32, _>("transient")
+        })
+        .unwrap_err();
+        assert_eq!(err, "transient");
+        assert!(slot.get().is_none(), "failed build must leave OnceLock uninitialized");
+        assert_eq!(builds, 1);
+
+        let first = get_or_try_init_client(&slot, || {
+            builds += 1;
+            Ok::<u32, &str>(42)
+        })
+        .unwrap();
+        let second = get_or_try_init_client(&slot, || {
+            builds += 1;
+            Ok::<u32, &str>(99)
+        })
+        .unwrap();
+        assert!(std::ptr::eq(first, second));
+        assert_eq!(*first, 42);
+        assert_eq!(builds, 2, "cached slot must not call builder again");
+
+        // 2. Production `NOTIFY_CLIENT` returns the same static `&reqwest::Client` across calls.
+        let c1 = notify_client().unwrap();
+        let c2 = notify_client().unwrap();
+        assert!(std::ptr::eq(c1, c2), "notify_client must reuse the same static reqwest::Client");
+        assert_eq!(send(&NotifyConfig::default(), "t", "b").await, 0);
+
+        // 3. Reused client pools HTTP/1.1 keep-alive connections across consecutive `send_with` calls.
+        async fn read_one_http_request(stream: &mut tokio::net::TcpStream) -> (String, String) {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let head_end = loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "client closed keep-alive connection early");
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+            let content_len: usize = head
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().unwrap())
+                })
+                .unwrap_or(0);
+            while buf.len() < head_end + content_len {
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "unexpected EOF while reading request body");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let body = String::from_utf8_lossy(&buf[head_end..head_end + content_len]).into_owned();
+            (head, body)
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Accept only a single TCP connection: both requests must reuse it via keep-alive.
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let req = read_one_http_request(&mut stream).await;
+                seen.push(req);
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+                    .await
+                    .unwrap();
+                stream.flush().await.unwrap();
+            }
+            seen
+        });
+
+        let pooled_slot: OnceLock<reqwest::Client> = OnceLock::new();
+        let build_pooled = || reqwest::Client::builder().no_proxy().timeout(NOTIFY_TIMEOUT).build();
+        let cfg = NotifyConfig {
+            bark_server: format!("http://{addr}"),
+            bark_key: Some("test-key".into()),
+            ..Default::default()
+        };
+        let client_a = get_or_try_init_client(&pooled_slot, build_pooled).unwrap();
+        let client_b = get_or_try_init_client(&pooled_slot, build_pooled).unwrap();
+        assert!(std::ptr::eq(client_a, client_b));
+
+        let sent1 = tokio::time::timeout(Duration::from_secs(5), send_with(client_a, &cfg, "t1", "b1"))
+            .await
+            .expect("first Bark send timed out");
+        let sent2 = tokio::time::timeout(Duration::from_secs(5), send_with(client_b, &cfg, "t2", "b2"))
+            .await
+            .expect("second Bark send must reuse the keep-alive TCP connection");
+        assert_eq!((sent1, sent2), (1, 1));
+
+        let seen = tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].0.starts_with("POST /test-key "), "unexpected head 0: {}", seen[0].0);
+        assert_eq!(seen[0].1, "title=t1&body=b1&group=iPhone");
+        assert!(seen[1].0.starts_with("POST /test-key "), "unexpected head 1: {}", seen[1].0);
+        assert_eq!(seen[1].1, "title=t2&body=b2&group=iPhone");
     }
 }

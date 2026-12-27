@@ -24,6 +24,15 @@ By default the viewer listens on `127.0.0.1:8200` only (change the port with `--
 
 Tokens are kept in `viewer-tokens.json` in the data directory (0600). A token is a key: don't paste it into chats or configuration that gets shared.
 
+## Live physical keyboard passthrough (iOS 27+)
+
+On iOS 27 and later with an operating token, you can type directly onto the phone from your computer's physical keyboard (`POST /api/keys` → `Request::Keys` over CoreDevice HID, including the lock-screen passcode):
+
+- **Activate and exit**: click the live phone screen or the "Click screen for keyboard" pill below it to start capturing (the bezel highlights and the pill shows "Keyboard live · Esc to exit"). Pressing `Esc`, clicking the pill again, focusing another control, switching devices, or opening a modal dialog immediately ends capture and clears any pending key queue; pressing `Esc` to leave capture does not accidentally close the right-hand device drawer.
+- **IME and text box**: IME composition events (`isComposing` / `keyCode 229`) are never split into raw HID keys; use the text input box below the screen for CJK or composed text.
+- **Modifiers and browser shortcuts**: modifiers map directly to USB HID usages (`Ctrl` → `0xE0` Control, `Shift` → `0xE1` Shift, `Alt/Option` → `0xE2` Option, `Cmd/Meta` → `0xE3` Command), and bare modifier presses never emit standalone chords. Browser/system shortcuts (such as `Ctrl/Cmd + R/T/W/L/Tab/N/Q/1–9`, `F5/F11/F12`, `Alt+Tab`) stay with the browser, while common editing chords (`Ctrl/Cmd + A/C/X/V/Z`, `Shift+Z`, arrows, backspace/delete, enter) pass through to the phone.
+- **Guards and ordering**: keys are never captured while typing in page inputs, under a read-only token, while an AI task is running without takeover, or during handoff/device switches; rapid typing drains through a single-flight ordered micro-batch queue (up to 64 chords per request) so keystrokes never arrive out of order.
+
 ## Tokens: named and read-only
 
 The first token, `owner`, may do everything. Add named tokens, one per person or device, say:
@@ -58,7 +67,7 @@ iphone-control viewer --lan    # or IPHONE_CONTROL_VIEWER_LAN=1 in the settings 
 - Same port, listening on the local network too. Only connections from loopback, private ranges (10/8, 172.16/12, 192.168/16), link-local and 100.64/10 (Tailscale) are accepted; `Host` must be one of this machine's names or dynamically refreshed local NIC IPv4 addresses (so DHCP lease changes keep working), and `--lan-host` adds another name.
 - **Real-time updates**: the page receives device status, device switches, task lists and encoder-ready notifications over `/api/events` (SSE) instead of periodic polling.
 - **HTTPS on the network**: browsers only offer WebCodecs on HTTPS or localhost, so only over HTTPS can the picture be H.264 or the phone's own HEVC (over HTTP it falls back to MJPEG at several MB/s), and the token and picture are encrypted. `http://` from the network is redirected to `https://`; `http://127.0.0.1` on this machine works as before.
-- **The certificate** is a self-signed one made on this machine (in `viewer-tls/` in the data directory, kept; made again when a new address shows up). The first time, the browser warns that it isn't trusted: in the warning's certificate details, check that the SHA-256 fingerprint matches the one printed at startup or by `iphone-control service status`, then go on.
+- **The certificate**: by default the viewer generates a persistent local root CA in `viewer-tls/` in the data directory (exported to `cert.pem`) and signs dynamic server leaf certificates from it (when DHCP assigns a new LAN IP at runtime, the leaf SAN is hot-resigned without restarting the viewer and `cert.pem` stays unchanged). The first time, the browser warns that it isn't trusted: in the warning's certificate details, check that the SHA-256 fingerprint matches the one printed at startup or by `iphone-control service status`, then go on (or trust `cert.pem` once).
 - **No warning**: use a certificate of your own with `--tls-cert`/`--tls-key` (or `IPHONE_CONTROL_VIEWER_TLS_CERT`/`_KEY`), such as one from a local CA made with mkcert and installed on your computer, or a real one from `tailscale cert`.
 - `--tls off` turns HTTPS off; see [Configuration](./configuration).
 

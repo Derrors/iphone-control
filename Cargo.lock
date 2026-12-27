@@ -1645,6 +1645,7 @@ dependencies = [
  "ictl-webinspector",
  "libc",
  "reqwest 0.13.5",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -1752,6 +1753,7 @@ name = "ictl-sign"
 version = "0.5.5"
 dependencies = [
  "apple-codesign",
+ "base64 0.23.1",
  "chrono",
  "getrandom 0.4.4",
  "ictl-fs",
@@ -1760,6 +1762,8 @@ dependencies = [
  "plist",
  "plume_core",
  "plume_store",
+ "rcgen",
+ "ring",
  "rsa",
  "rustls",
  "serde",
@@ -1768,6 +1772,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "uuid",
  "x509-certificate",
@@ -1858,6 +1863,7 @@ name = "ictl-video"
 version = "0.5.5"
 dependencies = [
  "anyhow",
+ "bytes",
  "ictl-fs",
  "ictl-l10n",
  "ictl-protocol",
@@ -2031,7 +2037,7 @@ checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 [[package]]
 name = "idevice"
 version = "0.1.68"
-source = "git+https://github.com/Derrors/idevice?tag=v0.1.68-9#fb9a4d7b03049ed70e9e5891744d6939a13b5e8f"
+source = "git+https://github.com/Derrors/idevice?tag=v0.1.68-10#7efd57cd79d08a5151941928656a1c55768542ae"
 dependencies = [
  "async-stream",
  "async_zip",
@@ -2158,6 +2164,7 @@ dependencies = [
  "ictl-fs",
  "ictl-l10n",
  "ictl-mcp",
+ "ictl-protocol",
  "ictl-sign",
  "ictl-update",
  "ictl-viewer",
@@ -2240,7 +2247,7 @@ dependencies = [
 [[package]]
 name = "jktcp"
 version = "0.1.8"
-source = "git+https://github.com/Derrors/jktcp?tag=v0.1.8-3#535c381ef6f22c586ddcd9c4899a0f2ce91369fd"
+source = "git+https://github.com/Derrors/jktcp?tag=v0.1.8-4#bcbcd7589d28b4789878f3622bf008cf84782706"
 dependencies = [
  "futures",
  "getrandom 0.3.4",
@@ -2635,6 +2642,8 @@ dependencies = [
  "plist",
  "rand 0.8.8",
  "reqwest 0.13.5",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -2642,6 +2651,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "uuid",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

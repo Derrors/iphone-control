@@ -3459,6 +3459,155 @@ async fn task_finish_and_stop_immediately_close_bound_http_mcp_sessions() {
     server.abort();
 }
 
+/// S4 end-to-end through `ictl-viewer`:
+/// 1) A quiet task-bound `/mcp` session survives ordinary `/mcp` session churn past the session cap;
+/// 2) If a task is stopped (`POST /api/agent/tasks/<id>/stop`, which only knows the task ID) right while `/mcp`
+///    `initialize` is racing, `bind_task_mcp_session` atomically sees the closed-task tombstone, refuses to bind
+///    either `id:` or `tok:` as an orphan, and closes the freshly minted session immediately.
+#[tokio::test]
+async fn viewer_task_mcp_session_survives_ordinary_churn_and_closes_when_task_ends_mid_request() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+
+    let daemon = tokio::spawn(async move {
+        while let Ok((mut peer, _)) = listener.accept().await {
+            let mut line = String::new();
+            if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let reply = match req["op"].as_str() {
+                Some("task_check") => match req["task"].as_str() {
+                    Some("tok-quiet") => Response::text("task-quiet"),
+                    Some("tok-race") => Response::text("task-race"),
+                    _ => Response::error("unknown or ended task"),
+                },
+                Some("task_control") => Response::text("ok"),
+                _ => Response::text("ok"),
+            };
+            let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
+        }
+    });
+
+    let owner_tok = "owner-s4-tok".to_owned();
+    let (svc, store, sessions) = ictl_mcp::http_service_with_sessions(socket.clone(), None, 3);
+    let mut ctx = test_ctx(temp.path(), &socket);
+    ctx.auth = Some(auth::Auth::fixed(
+        vec![auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: owner_tok.clone(), created: 0 }],
+        8202,
+    ));
+    ctx.mcp = Some(svc);
+    ctx.mcp_principals = Some(store);
+    ctx.mcp_sessions = Some(sessions.clone());
+    let ctx = Arc::new(ctx);
+
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+    let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+    let extract_sid = |resp: &str| {
+        resp.lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("mcp-session-id").then(|| v.trim().to_owned())
+            })
+            .expect("mcp-session-id header")
+    };
+
+    // 1. Open one quiet task session (`tok-quiet`), then churn 5 ordinary sessions through a cap-3 manager.
+    let task_init = exchange(
+        &ctx,
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nIphone-Control-Task-Token: tok-quiet\r\n\
+             Content-Length: {}\r\n\r\n{init}",
+            init.len()
+        ),
+    )
+    .await;
+    assert!(task_init.starts_with("HTTP/1.1 200"), "{task_init}");
+    let task_sid = extract_sid(&task_init);
+
+    let ord_init = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\nAuthorization: Bearer {owner_tok}\r\n\
+         Content-Length: {}\r\n\r\n{init}",
+        init.len()
+    );
+    let mut ord_sids = Vec::new();
+    for _ in 0..5 {
+        let r = exchange(&ctx, ord_init.clone()).await;
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        ord_sids.push(extract_sid(&r));
+    }
+    assert_eq!(sessions.active_count().await, 3);
+
+    // The quiet task session must still work (HTTP 200), while the oldest ordinary session was evicted (404).
+    let task_list = exchange(
+        &ctx,
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nIphone-Control-Task-Token: tok-quiet\r\n\
+             Mcp-Session-Id: {task_sid}\r\nMcp-Protocol-Version: 2025-06-18\r\nContent-Length: {}\r\n\r\n{list}",
+            list.len()
+        ),
+    )
+    .await;
+    assert!(task_list.starts_with("HTTP/1.1 200"), "quiet task session must survive ordinary churn: {task_list}");
+
+    let evicted_ord = exchange(
+        &ctx,
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nAuthorization: Bearer {owner_tok}\r\n\
+             Mcp-Session-Id: {}\r\nMcp-Protocol-Version: 2025-06-18\r\nContent-Length: {}\r\n\r\n{list}",
+            ord_sids[0],
+            list.len()
+        ),
+    )
+    .await;
+    assert!(evicted_ord.starts_with("HTTP/1.1 404"), "oldest ordinary session should be evicted: {evicted_ord}");
+
+    // 2. Simulate stop arriving for `task-race` (recording tombstone `id:task-race` before a racing `/mcp` request
+    //    finishes binding its newly minted session): `bind_task_mcp_session` atomically refuses both `id:task-race`
+    //    and `tok:hash(tok-race)` and closes the freshly minted session immediately so no orphan remains.
+    let stop = exchange(
+        &ctx,
+        format!(
+            "POST /api/agent/tasks/task-race/stop HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+             Authorization: Bearer {owner_tok}\r\nContent-Length: 2\r\n\r\n{{}}"
+        ),
+    )
+    .await;
+    assert!(stop.starts_with("HTTP/1.1 200"), "{stop}");
+
+    let race_init = exchange(
+        &ctx,
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nIphone-Control-Task-Token: tok-race\r\n\
+             Content-Length: {}\r\n\r\n{init}",
+            init.len()
+        ),
+    )
+    .await;
+    let race_sid = extract_sid(&race_init);
+    let reuse_race = exchange(
+        &ctx,
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nAuthorization: Bearer {owner_tok}\r\n\
+             Mcp-Session-Id: {race_sid}\r\nMcp-Protocol-Version: 2025-06-18\r\nContent-Length: {}\r\n\r\n{list}",
+            list.len()
+        ),
+    )
+    .await;
+    assert!(reuse_race.starts_with("HTTP/1.1 404"), "stopped-task session must be closed immediately: {reuse_race}");
+
+    daemon.abort();
+}
+
 /// Long-lived `/api/events` SSE streams authenticated by either a `v3` browser cookie or a Bearer token must close
 /// promptly when their token is renewed (`--new`) or removed, and subsequent requests with the old credentials fail.
 #[tokio::test]
@@ -3601,4 +3750,125 @@ async fn open_streams_close_immediately_when_cookie_or_bearer_token_is_renewed_o
     )
     .await;
     assert!(removed_bearer_resp.starts_with("HTTP/1.1 401"), "removed tv bearer must be 401: {removed_bearer_resp}");
+}
+
+#[tokio::test]
+async fn keys_action_validates_chords_requires_explicit_device_and_rejects_readonly() {
+    use ictl_protocol::{KeyChord, MAX_KEYS};
+
+    // 1. `action("keys", ...)` validates 1..=MAX_KEYS chords and `KeyChord::is_valid()`.
+    assert_eq!(
+        action(
+            "keys",
+            &json!({"keys": [{"key": 0x04}, {"key": 0x06, "modifiers": [0xE3]}, {"key": 0x1D, "modifiers": [0xE1, 0xE3]}]})
+        ),
+        Some(Request::Keys {
+            keys: vec![
+                KeyChord { key: 0x04, modifiers: vec![] },
+                KeyChord { key: 0x06, modifiers: vec![0xE3] },
+                KeyChord { key: 0x1D, modifiers: vec![0xE1, 0xE3] },
+            ]
+        })
+    );
+    let max_batch: Vec<Value> = (0..MAX_KEYS).map(|_| json!({"key": 0x04})).collect();
+    assert!(
+        matches!(action("keys", &json!({"keys": max_batch})), Some(Request::Keys { keys }) if keys.len() == MAX_KEYS)
+    );
+    let over_batch: Vec<Value> = (0..=MAX_KEYS).map(|_| json!({"key": 0x04})).collect();
+    for bad in [
+        json!({}),
+        json!({"keys": "a"}),
+        json!({"keys": []}),
+        json!({"keys": over_batch}),
+        json!({"keys": [{"key": 0x03}]}),
+        json!({"keys": [{"key": 0xE8}]}),
+        json!({"keys": [{"key": 0x04, "modifiers": [0x05]}]}),
+        json!({"keys": [{"key": 0xE1, "modifiers": [0xE1]}]}),
+        json!({"keys": [{"key": 0x04, "modifiers": [0xE1, 0xE1]}]}),
+        json!({"keys": [{"key": -1}]}),
+    ] {
+        assert_eq!(action("keys", &bad), None, "expected None for invalid keys payload: {bad}");
+    }
+
+    // 2. `post("keys", ...)` returns 400 on invalid payloads, 409 when `X-Ictl-Device` is missing/blank
+    //    (even when `ctx.udid` holds another device), and forwards `Request::Keys` bound to `expect_udid`.
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let daemon = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+    let mut ctx = test_ctx(temp.path(), &socket);
+    let owner_tok = "owner-keys-tok".to_owned();
+    let view_tok = "view-keys-tok".to_owned();
+    ctx.port = 8202;
+    ctx.auth = Some(auth::Auth::fixed(
+        vec![
+            auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: owner_tok.clone(), created: 0 },
+            auth::Entry { name: "tv".into(), role: auth::Role::View, token: view_tok.clone(), created: 0 },
+        ],
+        8202,
+    ));
+    let ctx = Arc::new(ctx);
+    *ctx.udid.lock().unwrap() = "other-device".into();
+
+    let valid_body = json!({"keys": [{"key": 0x04, "modifiers": [0xE1]}, {"key": 0x28}]});
+    assert_eq!(post(&ctx, "keys", &json!({"keys": []}), Some("phone"), routes::Caller::default()).await.0, 400);
+    assert_eq!(
+        post(&ctx, "keys", &json!({"keys": [{"key": 0x03}]}), Some("phone"), routes::Caller::default()).await.0,
+        400
+    );
+    for missing in [None, Some(""), Some("   ")] {
+        assert_eq!(
+            post(&ctx, "keys", &valid_body, missing, routes::Caller::default()).await.0,
+            409,
+            "missing/blank device header ({missing:?}) must be 409"
+        );
+    }
+
+    let ((code, resp), req) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            post(&ctx, "keys", &valid_body, Some(" phone "), routes::Caller::default()),
+            reply_to_action(&daemon, Response::text(""))
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, 200);
+    assert_eq!(resp["ok"], true);
+    assert_eq!(req["op"], "keys");
+    assert_eq!(req["expect_udid"], "phone");
+    assert_eq!(req["watched"], true);
+    assert!(req.get("expect_view").is_none());
+    assert_eq!(req["keys"], json!([{"key": 4, "modifiers": [225]}, {"key": 40}]));
+
+    // 3. Full HTTP stack: read-only token is rejected with 403 before touching the daemon;
+    //    operate token with `X-Ictl-Device` succeeds with 200 and forwards `expect_udid`.
+    let body_str = serde_json::to_string(&valid_body).unwrap();
+    let ro_resp = exchange(
+        &ctx,
+        format!(
+            "POST /api/keys HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nAuthorization: Bearer {view_tok}\r\n\
+             Content-Type: application/json\r\nX-Ictl-Device: phone\r\nContent-Length: {}\r\n\r\n{body_str}",
+            body_str.len()
+        ),
+    )
+    .await;
+    assert!(ro_resp.starts_with("HTTP/1.1 403"), "read-only token must get 403 on /api/keys: {ro_resp}");
+
+    let (op_resp, http_req) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            exchange(
+                &ctx,
+                format!(
+                    "POST /api/keys HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nAuthorization: Bearer {owner_tok}\r\n\
+                     Content-Type: application/json\r\nX-Ictl-Device: phone-http\r\nContent-Length: {}\r\n\r\n{body_str}",
+                    body_str.len()
+                ),
+            ),
+            reply_to_action(&daemon, Response::text(""))
+        )
+    })
+    .await
+    .unwrap();
+    assert!(op_resp.starts_with("HTTP/1.1 200"), "operate token must get 200 on /api/keys: {op_resp}");
+    assert_eq!(http_req["op"], "keys");
+    assert_eq!(http_req["expect_udid"], "phone-http");
 }

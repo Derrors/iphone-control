@@ -5,11 +5,10 @@
 //! If you want remote anisette, make sure the `remote-anisette` feature is enabled. (it's currently on by default)
 
 #[cfg(feature = "local-anisette")]
-use crate::adi_proxy::{ADIProxyAnisetteProvider, ConfigurableADIProxy};
+use crate::adi_proxy::{ADIError, ADIProxyAnisetteProvider, ConfigurableADIProxy};
 use crate::anisette_headers_provider::AnisetteHeadersProvider;
-use adi_proxy::ADIError;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub mod adi_proxy;
@@ -47,6 +46,7 @@ pub enum AnisetteError {
     SerdeError(#[from] serde_json::Error),
     #[error("IO error {0}")]
     IOError(#[from] io::Error),
+    #[cfg(feature = "local-anisette")]
     #[error("ADI error {0}")]
     ADIError(#[from] ADIError),
     #[error("Invalid library format")]
@@ -55,6 +55,9 @@ pub enum AnisetteError {
     Misc,
     #[error("Missing Libraries")]
     MissingLibraries,
+    // iphone-control: custom CA PEM configured via ICTL_ANISETTE_CA could not be read or parsed
+    #[error("invalid anisette CA certificate: {0}")]
+    InvalidCa(String),
     // iphone-control: the state about to be sent wasn't provisioned with the address it would be sent to
     #[error("the anisette state was provisioned with {recorded}, not {configured}")]
     OriginMismatch { recorded: String, configured: String },
@@ -73,6 +76,8 @@ pub const DEFAULT_ANISETTE_URL_V3: &str = "https://mac-ani.jkcoxson.com";
 pub struct AnisetteConfiguration {
     anisette_url: String,
     anisette_url_v3: String,
+    // iphone-control: optional custom CA PEM file trusted only when connecting to the configured Anisette server
+    anisette_ca: Option<PathBuf>,
     configuration_path: PathBuf,
     macos_serial: String,
     // iphone-control: a state without a recorded origin (an older version's) isn't sent
@@ -90,6 +95,7 @@ impl AnisetteConfiguration {
         AnisetteConfiguration {
             anisette_url: DEFAULT_ANISETTE_URL.to_string(),
             anisette_url_v3: DEFAULT_ANISETTE_URL_V3.to_string(),
+            anisette_ca: None,
             configuration_path: PathBuf::new(),
             macos_serial: "0".to_string(),
             require_known_origin: false,
@@ -128,6 +134,17 @@ impl AnisetteConfiguration {
 
     pub fn set_configuration_path(mut self, configuration_path: PathBuf) -> AnisetteConfiguration {
         self.configuration_path = configuration_path;
+        self
+    }
+
+    // iphone-control: optional custom CA PEM file for self-hosted HTTPS/WSS Anisette servers
+    pub fn anisette_ca(&self) -> Option<&Path> {
+        self.anisette_ca.as_deref()
+    }
+
+    // iphone-control: see anisette_ca above
+    pub fn set_anisette_ca(mut self, anisette_ca: PathBuf) -> AnisetteConfiguration {
+        self.anisette_ca = Some(anisette_ca);
         self
     }
 
@@ -183,6 +200,7 @@ impl AnisetteHeaders {
                 configuration.configuration_path.clone(),
                 configuration.macos_serial.clone(),
             )
+            .with_ca(configuration.anisette_ca)
             .requiring_known_origin(configuration.require_known_origin),
         )));
     }

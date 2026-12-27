@@ -11,7 +11,7 @@ use super::scroll;
 
 pub(crate) use gesture::Stroke;
 pub(in crate::tools) use search::KNOWN_READ_MAX;
-pub(crate) use search::{TapResult, TapTarget};
+pub(crate) use search::{TapResult, TapSensitive, TapTarget};
 #[cfg(test)]
 pub(super) use search::{reachable, reachable_exact, search_stroke};
 #[cfg(test)]

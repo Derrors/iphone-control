@@ -23,6 +23,9 @@ remote-anisette-v3 = [
     "dep:futures-util",
     "dep:chrono",
     "dep:tokio",
+    "dep:rustls",
+    "dep:rustls-pki-types",
+    "dep:webpki-roots",
 ]
 aos-kit = []
 
@@ -50,7 +53,11 @@ futures-util = { version = "0.3.28", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"], optional = true }
 anyhow = "1.0"
 # iphone-control: polling the state lock without blocking the caller's thread (src/state_file.rs)
+# and bounding WebSocket provisioning connect/read timeouts; explicit rustls/webpki-roots for WSS custom CA
 tokio = { version = "1", default-features = false, features = ["time"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-pki-types = { version = "1", features = ["std"], optional = true }
+webpki-roots = { version = "1", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1.43", features = ["rt-multi-thread"] }

@@ -1,127 +1,136 @@
-use crate::AnisetteError;
-use crate::adi_proxy::ProvisioningError::InvalidResponse;
-use crate::anisette_headers_provider::AnisetteHeadersProvider;
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as base64_engine;
-use log::debug;
-use plist::{Dictionary, Value};
-use rand::RngCore;
-#[cfg(not(feature = "async"))]
-use reqwest::blocking::{Client, ClientBuilder, Response};
-use reqwest::header::{HeaderMap, HeaderValue, InvalidHeaderValue};
-#[cfg(feature = "async")]
-use reqwest::{Client, ClientBuilder, Response};
-use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::fmt::{Display, Formatter};
-use std::io::{self, Read, Write};
-use std::path::PathBuf;
-use thiserror::Error;
+// iphone-control: gate local-only ADIProxy provisioning behind `local-anisette` so builds that
+// only use `remote-anisette-v3` do not compile unused local provisioning code.
+#[cfg(feature = "local-anisette")]
+mod local {
+    use crate::AnisetteError;
+    use crate::anisette_headers_provider::AnisetteHeadersProvider;
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as base64_engine;
+    use log::debug;
+    use plist::{Dictionary, Value};
+    use rand::RngCore;
+    #[cfg(not(feature = "async"))]
+    use reqwest::blocking::{Client, ClientBuilder, Response};
+    use reqwest::header::{HeaderMap, HeaderValue, InvalidHeaderValue};
+    #[cfg(feature = "async")]
+    use reqwest::{Client, ClientBuilder, Response};
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+    use std::fmt::{Display, Formatter};
+    use std::io::{self, Read, Write};
+    use std::path::PathBuf;
+    use thiserror::Error;
+    use ProvisioningError::InvalidResponse;
+    use super::LOOKUP_CLIENT_INFO;
 
-#[derive(Debug)]
-pub struct ServerError {
-    pub code: i64,
-    pub description: String,
-}
-
-#[derive(Debug)]
-pub enum ProvisioningError {
-    InvalidResponse,
-    ServerError(ServerError),
-}
-
-impl std::fmt::Display for ProvisioningError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+    #[derive(Debug)]
+    pub struct ServerError {
+        pub code: i64,
+        pub description: String,
     }
-}
 
-impl std::error::Error for ProvisioningError {}
-
-#[derive(Debug, Error)]
-pub enum ADIError {
-    Unknown(i32),
-    ProvisioningError(#[from] ProvisioningError),
-    PlistError(#[from] plist::Error),
-    ReqwestError(#[from] reqwest::Error),
-    Base64Error(#[from] base64::DecodeError),
-    InvalidHeaderValue(#[from] InvalidHeaderValue),
-    IOError(#[from] io::Error),
-}
-
-impl ADIError {
-    pub fn resolve(error_number: i32) -> ADIError {
-        ADIError::Unknown(error_number)
+    #[derive(Debug)]
+    pub enum ProvisioningError {
+        InvalidResponse,
+        ServerError(ServerError),
     }
-}
 
-#[cfg_attr(feature = "async", async_trait::async_trait)]
-trait ToPlist {
-    #[cfg_attr(not(feature = "async"), remove_async_await::remove_async_await)]
-    async fn plist(self) -> Result<Dictionary, ADIError>;
-}
-
-#[cfg_attr(feature = "async", async_trait::async_trait)]
-impl ToPlist for Response {
-    #[cfg_attr(not(feature = "async"), remove_async_await::remove_async_await)]
-    async fn plist(self) -> Result<Dictionary, ADIError> {
-        if let Ok(property_list) = Value::from_reader_xml(&*self.bytes().await?) {
-            Ok(property_list.as_dictionary().unwrap().to_owned())
-        } else {
-            Err(ProvisioningError::InvalidResponse.into())
+    impl std::fmt::Display for ProvisioningError {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{self:?}")
         }
     }
-}
 
-impl Display for ADIError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+    impl std::error::Error for ProvisioningError {}
+
+    #[derive(Debug, Error)]
+    pub enum ADIError {
+        Unknown(i32),
+        ProvisioningError(#[from] ProvisioningError),
+        PlistError(#[from] plist::Error),
+        ReqwestError(#[from] reqwest::Error),
+        Base64Error(#[from] base64::DecodeError),
+        InvalidHeaderValue(#[from] InvalidHeaderValue),
+        IOError(#[from] io::Error),
     }
+
+    impl ADIError {
+        pub fn resolve(error_number: i32) -> ADIError {
+            ADIError::Unknown(error_number)
+        }
+    }
+
+    #[cfg_attr(feature = "async", async_trait::async_trait)]
+    trait ToPlist {
+        #[cfg_attr(not(feature = "async"), remove_async_await::remove_async_await)]
+        async fn plist(self) -> Result<Dictionary, ADIError>;
+    }
+
+    #[cfg_attr(feature = "async", async_trait::async_trait)]
+    impl ToPlist for Response {
+        #[cfg_attr(not(feature = "async"), remove_async_await::remove_async_await)]
+        async fn plist(self) -> Result<Dictionary, ADIError> {
+            if let Ok(property_list) = Value::from_reader_xml(&*self.bytes().await?) {
+                Ok(property_list.as_dictionary().unwrap().to_owned())
+            } else {
+                Err(ProvisioningError::InvalidResponse.into())
+            }
+        }
+    }
+
+    impl Display for ADIError {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{self:?}")
+        }
+    }
+
+    pub struct SynchronizeData {
+        pub mid: Vec<u8>,
+        pub srm: Vec<u8>,
+    }
+
+    pub struct StartProvisioningData {
+        pub cpim: Vec<u8>,
+        pub session: u32,
+    }
+
+    pub struct RequestOTPData {
+        pub otp: Vec<u8>,
+        pub mid: Vec<u8>,
+    }
+
+    #[cfg_attr(feature = "async", async_trait::async_trait(?Send))]
+    pub trait ADIProxy: Send + Sync {
+        fn erase_provisioning(&mut self, ds_id: i64) -> Result<(), ADIError>;
+        fn synchronize(&mut self, ds_id: i64, sim: &[u8]) -> Result<SynchronizeData, ADIError>;
+        fn destroy_provisioning_session(&mut self, session: u32) -> Result<(), ADIError>;
+        fn end_provisioning(&mut self, session: u32, ptm: &[u8], tk: &[u8]) -> Result<(), ADIError>;
+        fn start_provisioning(
+            &mut self,
+            ds_id: i64,
+            spim: &[u8],
+        ) -> Result<StartProvisioningData, ADIError>;
+        fn is_machine_provisioned(&self, ds_id: i64) -> bool;
+        fn request_otp(&self, ds_id: i64) -> Result<RequestOTPData, ADIError>;
+
+        fn set_local_user_uuid(&mut self, local_user_uuid: String);
+        fn set_device_identifier(&mut self, device_identifier: String) -> Result<(), ADIError>;
+
+        fn get_local_user_uuid(&self) -> String;
+        fn get_device_identifier(&self) -> String;
+        fn get_serial_number(&self) -> String;
+    }
+
+    pub trait ConfigurableADIProxy: ADIProxy {
+        fn set_identifier(&mut self, identifier: &str) -> Result<(), ADIError>;
+        fn set_provisioning_path(&mut self, path: &str) -> Result<(), ADIError>;
+    }
+
+    pub const AKD_USER_AGENT: &str = "akd/1.0 CFNetwork/808.1.4";
 }
 
-pub struct SynchronizeData {
-    pub mid: Vec<u8>,
-    pub srm: Vec<u8>,
-}
-
-pub struct StartProvisioningData {
-    pub cpim: Vec<u8>,
-    pub session: u32,
-}
-
-pub struct RequestOTPData {
-    pub otp: Vec<u8>,
-    pub mid: Vec<u8>,
-}
-
-#[cfg_attr(feature = "async", async_trait::async_trait(?Send))]
-pub trait ADIProxy: Send + Sync {
-    fn erase_provisioning(&mut self, ds_id: i64) -> Result<(), ADIError>;
-    fn synchronize(&mut self, ds_id: i64, sim: &[u8]) -> Result<SynchronizeData, ADIError>;
-    fn destroy_provisioning_session(&mut self, session: u32) -> Result<(), ADIError>;
-    fn end_provisioning(&mut self, session: u32, ptm: &[u8], tk: &[u8]) -> Result<(), ADIError>;
-    fn start_provisioning(
-        &mut self,
-        ds_id: i64,
-        spim: &[u8],
-    ) -> Result<StartProvisioningData, ADIError>;
-    fn is_machine_provisioned(&self, ds_id: i64) -> bool;
-    fn request_otp(&self, ds_id: i64) -> Result<RequestOTPData, ADIError>;
-
-    fn set_local_user_uuid(&mut self, local_user_uuid: String);
-    fn set_device_identifier(&mut self, device_identifier: String) -> Result<(), ADIError>;
-
-    fn get_local_user_uuid(&self) -> String;
-    fn get_device_identifier(&self) -> String;
-    fn get_serial_number(&self) -> String;
-}
-
-pub trait ConfigurableADIProxy: ADIProxy {
-    fn set_identifier(&mut self, identifier: &str) -> Result<(), ADIError>;
-    fn set_provisioning_path(&mut self, path: &str) -> Result<(), ADIError>;
-}
-
-pub const AKD_USER_AGENT: &str = "akd/1.0 CFNetwork/808.1.4";
+#[cfg(feature = "local-anisette")]
+pub use local::*;
 // Apple's SRP endpoint answers HTTP 503 when the OS token is spelled "macOS"; the historical
 // "Mac OS X" spelling is accepted (iphone-control #432, claration/Impactor#305). The lookup endpoint
 // tolerated "macOS;13.1", but the accepted spelling is used here too.
@@ -171,44 +180,65 @@ pub fn normalize_remote_identity(client_info: &str) -> (String, Option<String>) 
     (client_info.to_owned(), None)
 }
 
-pub const DS_ID: i64 = -2;
-pub const IDENTIFIER_LENGTH: usize = 16;
-pub type Identifier = [u8; IDENTIFIER_LENGTH];
+#[cfg(feature = "local-anisette")]
+mod local_impl {
+    use super::*;
+    use crate::AnisetteError;
+    use crate::anisette_headers_provider::AnisetteHeadersProvider;
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as base64_engine;
+    use log::debug;
+    use plist::{Dictionary, Value};
+    use rand::RngCore;
+    #[cfg(not(feature = "async"))]
+    use reqwest::blocking::{Client, ClientBuilder};
+    use reqwest::header::{HeaderMap, HeaderValue};
+    #[cfg(feature = "async")]
+    use reqwest::{Client, ClientBuilder};
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::path::PathBuf;
+    use ProvisioningError::InvalidResponse;
 
-trait AppleRequestResult {
-    fn check_status(&self) -> Result<(), ADIError>;
-    fn get_response(&self) -> Result<&Dictionary, ADIError>;
-}
+    pub const DS_ID: i64 = -2;
+    pub const IDENTIFIER_LENGTH: usize = 16;
+    pub type Identifier = [u8; IDENTIFIER_LENGTH];
 
-impl AppleRequestResult for Dictionary {
-    fn check_status(&self) -> Result<(), ADIError> {
-        let status = self
-            .get("Status")
-            .ok_or(InvalidResponse)?
-            .as_dictionary()
-            .unwrap();
-        let code = status.get("ec").unwrap().as_signed_integer().unwrap();
-        if code != 0 {
-            let description = status.get("em").unwrap().as_string().unwrap().to_string();
-            Err(ProvisioningError::ServerError(ServerError { code, description }).into())
-        } else {
-            Ok(())
+    trait AppleRequestResult {
+        fn check_status(&self) -> Result<(), ADIError>;
+        fn get_response(&self) -> Result<&Dictionary, ADIError>;
+    }
+
+    impl AppleRequestResult for Dictionary {
+        fn check_status(&self) -> Result<(), ADIError> {
+            let status = self
+                .get("Status")
+                .ok_or(InvalidResponse)?
+                .as_dictionary()
+                .unwrap();
+            let code = status.get("ec").unwrap().as_signed_integer().unwrap();
+            if code != 0 {
+                let description = status.get("em").unwrap().as_string().unwrap().to_string();
+                Err(ProvisioningError::ServerError(ServerError { code, description }).into())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn get_response(&self) -> Result<&Dictionary, ADIError> {
+            if let Some(response) = self.get("Response") {
+                let response = response.as_dictionary().unwrap();
+                response.check_status()?;
+                Ok(response)
+            } else {
+                Err(InvalidResponse.into())
+            }
         }
     }
 
-    fn get_response(&self) -> Result<&Dictionary, ADIError> {
-        if let Some(response) = self.get("Response") {
-            let response = response.as_dictionary().unwrap();
-            response.check_status()?;
-            Ok(response)
-        } else {
-            Err(InvalidResponse.into())
-        }
-    }
-}
-
-impl dyn ADIProxy {
-    fn make_http_client(&mut self) -> Result<Client, ADIError> {
+    impl dyn ADIProxy {
+        fn make_http_client(&mut self) -> Result<Client, ADIError> {
         let mut headers = HeaderMap::new();
         headers.insert("Content-Type", HeaderValue::from_str("text/x-xml-plist")?);
 
@@ -227,9 +257,10 @@ impl dyn ADIProxy {
 
         debug!("Headers sent: {headers:?}");
 
+        let apple_root = reqwest::Certificate::from_der(include_bytes!("./apple_root.der"))?;
         let http_client = ClientBuilder::new()
             .http1_title_case_headers()
-            .danger_accept_invalid_certs(true) // TODO: pin the apple certificate
+            .tls_certs_merge([apple_root])
             .user_agent(AKD_USER_AGENT)
             .default_headers(headers)
             .build()?;
@@ -421,3 +452,7 @@ impl<ProxyType: ADIProxy + 'static> AnisetteHeadersProvider
         Ok(headers)
     }
 }
+}
+
+#[cfg(feature = "local-anisette")]
+pub use local_impl::*;

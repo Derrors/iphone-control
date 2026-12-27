@@ -3,6 +3,7 @@
 
 use std::ffi::c_void;
 use std::io;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
@@ -16,13 +17,13 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorDacl,
     GetTokenInformation, INHERIT_ONLY_ACE, IsWellKnownSid, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
-    WinBuiltinAdministratorsSid, WinCreatorOwnerSid, WinLocalSystemSid,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    TokenUser, WinBuiltinAdministratorsSid, WinCreatorOwnerSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
-    GetFileInformationByHandle, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
+    FILE_WRITE_DATA, FILE_WRITE_EA, GetFileInformationByHandle, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::SystemServices::ACCESS_DENIED_ACE_TYPE;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -175,6 +176,86 @@ fn open_entry(path: &Path, access: u32) -> io::Result<std::fs::File> {
         .open(path)
 }
 
+/// Length threshold (in UTF-16 code units, excluding the trailing NUL) at which Win32 `CreateDirectoryW` rejects
+/// non-verbatim paths (`MAX_PATH - 12 = 248`) on systems without `LongPathsEnabled`.
+const CREATE_DIR_LONG_PATH_THRESHOLD: usize = 248;
+
+fn has_verbatim_or_device_prefix(wide: &[u16]) -> bool {
+    const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    const DEVICE: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16];
+    wide.starts_with(&VERBATIM) || wide.starts_with(&DEVICE)
+}
+
+/// Prepends `\\?\` (or `\\?\UNC\` for `\\server\share\...`) to a normalized absolute Windows UTF-16 path when it does
+/// not already carry a `\\?\` or `\\.\` prefix, and appends the terminating NUL.
+fn to_verbatim_wide_nul(abs_wide: &[u16]) -> Vec<u16> {
+    const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    const UNC_PREFIX: [u16; 8] =
+        [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16, b'U' as u16, b'N' as u16, b'C' as u16, b'\\' as u16];
+    const DOUBLE_SLASH: [u16; 2] = [b'\\' as u16, b'\\' as u16];
+
+    if has_verbatim_or_device_prefix(abs_wide) {
+        let mut out = Vec::with_capacity(abs_wide.len() + 1);
+        out.extend_from_slice(abs_wide);
+        out.push(0);
+        return out;
+    }
+    if let Some(rest) = abs_wide.strip_prefix(&DOUBLE_SLASH) {
+        let mut out = Vec::with_capacity(UNC_PREFIX.len() + rest.len() + 1);
+        out.extend_from_slice(&UNC_PREFIX);
+        out.extend_from_slice(rest);
+        out.push(0);
+        return out;
+    }
+    let mut out = Vec::with_capacity(VERBATIM.len() + abs_wide.len() + 1);
+    out.extend_from_slice(&VERBATIM);
+    out.extend_from_slice(abs_wide);
+    out.push(0);
+    out
+}
+
+fn encode_create_dir_path(dir: &Path) -> io::Result<Vec<u16>> {
+    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"));
+    }
+    if has_verbatim_or_device_prefix(&wide) {
+        wide.push(0);
+        return Ok(wide);
+    }
+    // Resolve via `std::path::absolute` (`GetFullPathNameW`, normalizing `/` and `.`/`..`) whenever either the input
+    // itself or a relative path resolved against CWD could hit `CreateDirectoryW`'s 248-code-unit limit.
+    if wide.len() >= CREATE_DIR_LONG_PATH_THRESHOLD || dir.is_relative() {
+        let abs = std::path::absolute(dir)?;
+        let mut abs_wide: Vec<u16> = abs.as_os_str().encode_wide().collect();
+        if abs_wide.contains(&0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"));
+        }
+        if abs_wide.len() >= CREATE_DIR_LONG_PATH_THRESHOLD {
+            return Ok(to_verbatim_wide_nul(&abs_wide));
+        }
+        abs_wide.push(0);
+        return Ok(abs_wide);
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+/// Creates a new directory at `dir` atomically with [`PrivateDescriptor`] (protected DACL for this user, SYSTEM, and
+/// Administrators alone), so it never transiently inherits a permissive parent ACL. Fails with
+/// [`io::ErrorKind::AlreadyExists`] if any entry (directory, file, symlink, or junction) already exists at `dir`.
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let wide = encode_create_dir_path(dir)?;
+    let sd = PrivateDescriptor::new()?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.as_ptr(),
+        bInheritHandle: 0,
+    };
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `sd` outlives `sa` for the duration of the call.
+    unsafe { check(CreateDirectoryW(wide.as_ptr(), &sa)) }
+}
+
 /// Refuses `dir` when another user owns it or it is a link; leaves it to this user, SYSTEM and the administrators
 /// alone, with what is inside inheriting that. `true`: it had to be changed
 pub fn make_private(dir: &Path) -> io::Result<bool> {
@@ -325,5 +406,35 @@ mod tests {
         assert!(made.status.success());
         assert_eq!(make_private(&link).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert!(make_private(&dir).unwrap(), "still open to others: it wasn't changed through the link");
+    }
+
+    #[test]
+    fn encode_create_dir_path_handles_short_long_unc_and_verbatim_paths() {
+        let decode = |wide: &[u16]| {
+            assert_eq!(wide.last(), Some(&0), "must be NUL-terminated");
+            assert!(!wide[..wide.len() - 1].contains(&0), "must not contain interior NUL");
+            String::from_utf16(&wide[..wide.len() - 1]).unwrap()
+        };
+
+        let short = Path::new(r"C:\Users\me\ictl");
+        assert_eq!(decode(&encode_create_dir_path(short).unwrap()), r"C:\Users\me\ictl");
+
+        let long_seg = "a".repeat(60);
+        let long_drive = format!("C:/base/{long_seg}/{long_seg}/{long_seg}/{long_seg}/sub/../leaf");
+        assert!(long_drive.len() >= CREATE_DIR_LONG_PATH_THRESHOLD);
+        let enc_drive = decode(&encode_create_dir_path(Path::new(&long_drive)).unwrap());
+        assert_eq!(enc_drive, format!(r"\\?\C:\base\{long_seg}\{long_seg}\{long_seg}\{long_seg}\leaf"));
+
+        let long_unc = format!(r"\\fileserver\share\{long_seg}\{long_seg}\{long_seg}\{long_seg}\leaf");
+        assert!(long_unc.len() >= CREATE_DIR_LONG_PATH_THRESHOLD);
+        let enc_unc = decode(&encode_create_dir_path(Path::new(&long_unc)).unwrap());
+        assert_eq!(enc_unc, format!(r"\\?\UNC\fileserver\share\{long_seg}\{long_seg}\{long_seg}\{long_seg}\leaf"));
+
+        let already_verbatim = format!(r"\\?\C:\base\{long_seg}\{long_seg}\{long_seg}\{long_seg}\leaf");
+        assert_eq!(decode(&encode_create_dir_path(Path::new(&already_verbatim)).unwrap()), already_verbatim);
+        let device = r"\\.\pipe\ictl-test";
+        assert_eq!(decode(&encode_create_dir_path(Path::new(device)).unwrap()), device);
+
+        assert_eq!(encode_create_dir_path(Path::new("C:\\bad\0path")).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
 }

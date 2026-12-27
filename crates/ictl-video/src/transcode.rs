@@ -1,8 +1,8 @@
 //! The phone's own HEVC video as H.264 (`GET /video` when WDA's MJPEG isn't there: iOS 27 driven natively, or WDA
 //! down), for pages that can't decode HEVC (Firefox, Chrome on most Linux). ffmpeg decodes the stream the daemon
 //! hands on ([`super::device`]), cuts the padding off and encodes it with the encoder in use ([`Encoders`]); the
-//! page gets the same messages as the H.264 picture of WDA's MJPEG (see the module docs): a portrait picture, turned
-//! by the page from the interface's rotation as before.
+//! page gets the same messages as the H.264 picture of WDA's MJPEG (see the module docs), with `panel: true`: the
+//! phone's framebuffer (portrait; landscape on some iPads), turned by the page from the interface's rotation.
 //!
 //! Multiple viewer tabs watching the same device and quality mode share one daemon screen stream and one ffmpeg
 //! process through [`HevcHub`] / [`serve_subscriber`], while each subscriber keeps its own congestion control
@@ -15,13 +15,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use ictl_protocol::{SCREEN_KEYFRAME, ScreenMsg};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, broadcast, mpsc};
 
 use super::ffmpeg::FlvProcess;
 use super::flv::Packet;
-use super::{AbortOnDrop, Acks, Encoders, Flow, QUEUE, STREAM_IDLE, config_message, message, send_video};
+use super::{AbortOnDrop, Acks, Encoders, Flow, QUEUE, STREAM_IDLE, VideoSink, config_message, message, send_video};
 
 /// The phone's frames waiting for ffmpeg; more and it can't keep up (a slow software encoder): start over from a
 /// keyframe instead of falling further behind
@@ -249,7 +250,11 @@ struct HubConfig {
 #[derive(Clone)]
 enum HubEvent {
     Config(HubConfig),
-    Frame { key: bool, data: Arc<Vec<u8>> },
+    /// Pre-framed 5-byte viewer message (`[1|2, len_be32, payload...]`) shared across subscribers via O(1) `Bytes::clone`.
+    Frame {
+        key: bool,
+        data: Bytes,
+    },
     Ended,
 }
 
@@ -258,7 +263,7 @@ struct GopBuffer {
     seq: u64,
     key_seq: u64,
     config: Option<HubConfig>,
-    frames: Vec<(bool, Arc<Vec<u8>>)>,
+    frames: Vec<(bool, Bytes)>,
     bytes: usize,
     valid: bool,
 }
@@ -267,7 +272,7 @@ struct GopSnapshot {
     seq: u64,
     key_seq: u64,
     config: Option<HubConfig>,
-    frames: Vec<(bool, Arc<Vec<u8>>)>,
+    frames: Vec<(bool, Bytes)>,
     valid: bool,
 }
 
@@ -294,23 +299,25 @@ impl GopBuffer {
         (self.seq, cfg)
     }
 
-    fn record_frame(&mut self, key: bool, data: Vec<u8>) -> (u64, Arc<Vec<u8>>) {
+    fn record_frame(&mut self, key: bool, data: impl AsRef<[u8]>) -> (u64, Bytes) {
         self.seq += 1;
-        let data = Arc::new(data);
+        let payload = data.as_ref();
+        let payload_len = payload.len();
+        let framed = message(if key { 1 } else { 2 }, payload);
         if key {
             self.frames.clear();
-            self.bytes = data.len();
+            self.bytes = payload_len;
             self.valid = self.bytes <= MAX_GOP_BYTES;
             if self.valid {
                 self.key_seq = self.seq;
-                self.frames.push((true, data.clone()));
+                self.frames.push((true, framed.clone()));
             } else {
                 self.key_seq = 0;
             }
         } else if self.valid {
-            if self.frames.len() < MAX_GOP_FRAMES && self.bytes + data.len() <= MAX_GOP_BYTES {
-                self.bytes += data.len();
-                self.frames.push((false, data.clone()));
+            if self.frames.len() < MAX_GOP_FRAMES && self.bytes + payload_len <= MAX_GOP_BYTES {
+                self.bytes += payload_len;
+                self.frames.push((false, framed.clone()));
             } else {
                 self.frames.clear();
                 self.bytes = 0;
@@ -318,7 +325,7 @@ impl GopBuffer {
                 self.valid = false;
             }
         }
-        (self.seq, data)
+        (self.seq, framed)
     }
 }
 
@@ -584,7 +591,7 @@ enum ReplayOutcome {
 async fn replay_gop(
     snap: &GopSnapshot,
     ack_id: &str,
-    out_tx: &mpsc::Sender<Vec<u8>>,
+    out_tx: &mpsc::Sender<Bytes>,
     acked: &mut tokio::sync::watch::Receiver<u64>,
     flow: &mut Flow,
     sent_config_gen: &mut u64,
@@ -593,7 +600,7 @@ async fn replay_gop(
         return ReplayOutcome::NoFrames;
     };
     if cfg.generation != *sent_config_gen {
-        let Some(m) = config_message(&cfg.avcc, cfg.size, cfg.label, ack_id) else {
+        let Some(m) = config_message(&cfg.avcc, cfg.size, cfg.label, ack_id, true) else {
             return ReplayOutcome::NoFrames;
         };
         flow.sent(m.len(), Instant::now());
@@ -606,10 +613,9 @@ async fn replay_gop(
         return ReplayOutcome::NoFrames;
     }
     let replay_deadline = Instant::now() + Duration::from_secs(2);
-    for (key, data) in &snap.frames {
-        let m = message(if *key { 1 } else { 2 }, data);
-        let len = m.len();
-        let mut msg = Some(m);
+    for (_, frame) in &snap.frames {
+        let len = frame.len();
+        let mut msg = Some(frame.clone());
         loop {
             let now = Instant::now();
             if acked.has_changed().unwrap_or(false) {
@@ -649,11 +655,7 @@ async fn replay_gop(
 /// Streams a shared HEVC-to-H.264 subscription (`sub`) to one viewer page (`client`) with independent congestion
 /// control (`acks` / `Flow`). A slow tab drops frames while behind, then recovers on catchup by replaying the shared
 /// GOP buffer when small enough (or waiting for / waking a fresh keyframe) without disrupting sibling tabs.
-pub async fn serve_subscriber(
-    sub: HevcSubscription,
-    acks: Arc<Acks>,
-    client: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-) {
+pub async fn serve_subscriber(sub: HevcSubscription, acks: Arc<Acks>, client: impl VideoSink) {
     let HevcSubscription { shared, mut rx, snap } = sub;
     let (ack_guard, mut acked) = acks.register();
     let mut flow = Flow::default();
@@ -704,7 +706,7 @@ pub async fn serve_subscriber(
                     match ev {
                         HubEvent::Ended => return,
                         HubEvent::Config(cfg) => {
-                            if let Some(m) = config_message(&cfg.avcc, cfg.size, cfg.label, &ack_guard.id) {
+                            if let Some(m) = config_message(&cfg.avcc, cfg.size, cfg.label, &ack_guard.id, true) {
                                 flow.sent(m.len(), Instant::now());
                                 if out_tx.send(m).await.is_err() {
                                     return;
@@ -727,7 +729,7 @@ pub async fn serve_subscriber(
                                 let latest_cfg = shared.gop.lock().unwrap_or_else(|p| p.into_inner()).config.clone();
                                 if let Some(cfg) = latest_cfg {
                                     if cfg.generation != sent_config_gen {
-                                        let Some(m) = config_message(&cfg.avcc, cfg.size, cfg.label, &ack_guard.id)
+                                        let Some(m) = config_message(&cfg.avcc, cfg.size, cfg.label, &ack_guard.id, true)
                                         else {
                                             continue;
                                         };
@@ -750,9 +752,8 @@ pub async fn serve_subscriber(
                                 wake_on_catchup = true;
                                 continue;
                             }
-                            let m = message(if key { 1 } else { 2 }, &data);
-                            let len = m.len();
-                            match out_tx.try_send(m) {
+                            let len = data.len();
+                            match out_tx.try_send(data) {
                                 Ok(()) => {
                                     flow.sent(len, now);
                                     attempted_catchup_key_seq = None;
@@ -878,11 +879,96 @@ mod tests {
         // New keyframe replaces previous GOP.
         g.record_frame(true, vec![20]);
         let snap2 = g.snapshot();
-        assert!(snap2.valid && snap2.frames.len() == 1 && snap2.frames[0].1.as_slice() == [20]);
+        assert!(snap2.valid && snap2.frames.len() == 1 && snap2.frames[0].1.as_ref() == [1, 0, 0, 0, 1, 20]);
+        // Exact MAX_GOP_BYTES payload still fits (header bytes are not double-counted against payload cap).
+        g.record_frame(true, vec![0x7f; MAX_GOP_BYTES]);
+        assert!(g.snapshot().valid, "exact MAX_GOP_BYTES payload keyframe must remain replayable");
         // Oversized delta invalidates replay buffer to keep memory bounded.
         g.record_frame(false, vec![0; MAX_GOP_BYTES + 1]);
         let snap3 = g.snapshot();
         assert!(!snap3.valid && snap3.frames.is_empty());
+    }
+
+    /// P-2: `GopBuffer` pre-frames `Bytes` once at the producer so GOP replay, broadcast delivery, and multiple
+    /// `VideoSink` subscribers share the exact same underlying buffer allocation without re-framing or copying.
+    #[tokio::test]
+    async fn gop_buffer_pre_frames_bytes_for_zero_copy_shared_broadcast() {
+        struct CaptureSink(Arc<Mutex<Vec<Bytes>>>);
+        impl VideoSink for CaptureSink {
+            async fn run(self, mut messages: mpsc::Receiver<Bytes>, _idle: Duration) {
+                while let Some(msg) = messages.recv().await {
+                    self.0.lock().unwrap().push(msg);
+                }
+            }
+        }
+
+        let (tx, _) = broadcast::channel(HUB_BROADCAST);
+        let gop = Arc::new(Mutex::new(GopBuffer::default()));
+        let alive = Arc::new(AtomicBool::new(true));
+        let wake_key = Arc::new(Notify::new());
+        let slots = Slots::new(1);
+        let slot = slots.take().unwrap();
+        let pump = AbortOnDrop(tokio::spawn(std::future::pending::<()>()));
+        let shared = Arc::new(SharedHevc {
+            tx: tx.clone(),
+            gop: gop.clone(),
+            alive: alive.clone(),
+            wake_key,
+            _slot: slot,
+            _pump: pump,
+        });
+
+        let (seq_k, key_bytes) = {
+            let mut g = gop.lock().unwrap();
+            let _ = g.record_config(vec![1, 0x64, 0, 0x28, 0xff], (430, 932), "x264");
+            g.record_frame(true, vec![0xaa, 0xbb, 0xcc])
+        };
+        assert_eq!(key_bytes, message(1, &[0xaa, 0xbb, 0xcc]));
+        let key_ptr = key_bytes.as_ptr();
+
+        // Two subscribers subscribe after keyframe (GOP replay) and then receive a live broadcast delta.
+        let sub1 = {
+            let g = gop.lock().unwrap();
+            HevcSubscription { shared: shared.clone(), rx: tx.subscribe(), snap: g.snapshot() }
+        };
+        let sub2 = {
+            let g = gop.lock().unwrap();
+            HevcSubscription { shared: shared.clone(), rx: tx.subscribe(), snap: g.snapshot() }
+        };
+        let acks = Arc::new(Acks::default());
+        let cap1 = Arc::new(Mutex::new(Vec::new()));
+        let cap2 = Arc::new(Mutex::new(Vec::new()));
+        let t1 = tokio::spawn(serve_subscriber(sub1, acks.clone(), CaptureSink(cap1.clone())));
+        let t2 = tokio::spawn(serve_subscriber(sub2, acks.clone(), CaptureSink(cap2.clone())));
+
+        let (seq_d, delta_bytes) = gop.lock().unwrap().record_frame(false, vec![0x11, 0x22]);
+        assert!(seq_d > seq_k);
+        assert_eq!(delta_bytes, message(2, &[0x11, 0x22]));
+        let delta_ptr = delta_bytes.as_ptr();
+        let _ = tx.send((seq_d, HubEvent::Frame { key: false, data: delta_bytes.clone() }));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while cap1.lock().unwrap().len() < 3 || cap2.lock().unwrap().len() < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both subscribers must receive config, replayed keyframe, and live delta");
+
+        alive.store(false, Ordering::Release);
+        let _ = tx.send((u64::MAX, HubEvent::Ended));
+        t1.await.unwrap();
+        t2.await.unwrap();
+
+        for (label, cap) in [("sub1", cap1), ("sub2", cap2)] {
+            let got = cap.lock().unwrap();
+            assert_eq!(got.len(), 3, "{label}");
+            assert_eq!(got[0][0], 0, "{label} config message");
+            assert_eq!(got[1], key_bytes, "{label} replayed keyframe bytes");
+            assert_eq!(got[2], delta_bytes, "{label} live delta bytes");
+            assert_eq!(got[1].as_ptr(), key_ptr, "{label} replayed keyframe must be zero-copy");
+            assert_eq!(got[2].as_ptr(), delta_ptr, "{label} live delta must be zero-copy");
+        }
     }
 
     #[tokio::test]
@@ -987,6 +1073,8 @@ mod tests {
         let m1 = tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
         let m2 = tokio::time::timeout(Duration::from_secs(2), read_msg(&mut client_side)).await.unwrap().unwrap();
         assert_eq!(m1.0, 0, "first message must be config");
+        let config: serde_json::Value = serde_json::from_slice(&m1.1).unwrap();
+        assert_eq!(config["panel"], true, "the page turns the phone's framebuffer, not WDA's pictures");
         assert_eq!(m2, (1, vec![0xaa, 0xbb, 0xcc]), "first keyframe after config must not be dropped");
 
         shared.alive.store(false, Ordering::Release);

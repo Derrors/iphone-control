@@ -1,10 +1,10 @@
 ---
-description: 什么是 iphone-control：在 Linux 或 macOS 上经 USB 或 Wi-Fi 控制真实 iPhone / iPad 的单 Rust 二进制 MCP 服务，支持 iOS 27 原生控制与 iOS 17–26 自动续签 WDA。
+description: 什么是 iphone-control：在 Linux、macOS 与 Windows 11（实验性）上经 USB 或 Wi-Fi 控制真实 iPhone / iPad 的单 Rust 二进制 MCP 服务，支持 iOS 27 原生控制与 iOS 17–26 自动续签 WDA。
 ---
 
 # 什么是 iphone-control？
 
-iphone-control 让 AI agent（例如 Claude、Codex）通过 USB 或 Wi-Fi 操作连在 Linux 主机或 Mac 上的真实 iPhone 或 iPad：看屏幕、点按钮、输入文字、打开 App，就像人拿着手机一样。
+iphone-control 让 AI agent（例如 Claude、Codex）通过 USB 或 Wi-Fi 操作连在 Linux 主机、Mac 或 Windows 11（实验性）上的真实 iPhone 或 iPad：看屏幕、点按钮、输入文字、打开 App，就像人拿着手机一样。
 
 它以 [MCP](https://modelcontextprotocol.io)（Model Context Protocol）工具的形式提供能力，支持 MCP 的客户端（Claude Code、Codex、Claude Desktop、Cursor 等）都能直接用。
 

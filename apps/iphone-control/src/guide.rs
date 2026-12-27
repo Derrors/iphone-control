@@ -43,8 +43,10 @@ fn finish(result: anyhow::Result<()>) -> anyhow::Result<()> {
     }
 }
 
+const MARKER_FILE: &str = "setup-done";
+
 fn marker() -> PathBuf {
-    envfile::config_dir().join("setup-done")
+    envfile::config_dir().join(MARKER_FILE)
 }
 
 pub fn done() -> bool {
@@ -52,9 +54,16 @@ pub fn done() -> bool {
 }
 
 fn mark_done() -> anyhow::Result<()> {
-    std::fs::create_dir_all(envfile::config_dir())?;
+    mark_done_in(&envfile::config_dir())
+}
+
+fn mark_done_in(config_dir: &Path) -> anyhow::Result<()> {
+    ictl_fs::ensure_private_dir(config_dir)?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-    std::fs::write(marker(), format!("version={}\ncompleted_at={now}\n", env!("CARGO_PKG_VERSION")))?;
+    std::fs::write(
+        config_dir.join(MARKER_FILE),
+        format!("version={}\ncompleted_at={now}\n", env!("CARGO_PKG_VERSION")),
+    )?;
     Ok(())
 }
 
@@ -139,7 +148,7 @@ async fn setup_inner(cli: &Cli, reconfigure: bool) -> anyhow::Result<()> {
             daemon(cli, false).await?;
             crate::login(&cli.data_dir, None).await?;
             println!("{}", ictl_l10n::tr!("用新的账号重签 WDA…", "Re-signing WDA with the account…"));
-            crate::client::print_text(&cli.socket, ictl_daemon::protocol::Request::Resign { force: true }).await?;
+            crate::client::print_text(&cli.socket, ictl_protocol::Request::Resign { force: true }).await?;
         }
         5 => {
             daemon(cli, false).await?;
@@ -237,18 +246,15 @@ async fn configure_optional_wifi(cli: &Cli, udid: &str) -> anyhow::Result<()> {
         ictl_l10n::tr!("拔线后也想通过 Wi-Fi 控制这台设备吗？", "Control this device over Wi-Fi after unplugging it?"),
         true,
     )? {
-        crate::client::print_text(
-            &cli.socket,
-            ictl_daemon::protocol::Request::Wifi { udid: Some(udid.to_owned()), on: true },
-        )
-        .await?;
+        crate::client::print_text(&cli.socket, ictl_protocol::Request::Wifi { udid: Some(udid.to_owned()), on: true })
+            .await?;
     }
     Ok(())
 }
 
 /// Asked for the device set up, plugged in, not enrolled yet: native or WDA alike (iOS 17 and later; WDA is reached
 /// through the tunnel over Wi-Fi, docs/dev/wifi.md 5.5)
-fn should_offer_wifi(snapshot: &ictl_daemon::core::Snapshot, udid: &str) -> bool {
+fn should_offer_wifi(snapshot: &ictl_protocol::DaemonSnapshot, udid: &str) -> bool {
     snapshot.link == Some(ictl_device::Link::Usb)
         && snapshot
             .device
@@ -472,8 +478,8 @@ async fn passcode(cli: &Cli, force: bool) -> anyhow::Result<()> {
 
 /// Asks for a notification channel. Returns whether the file changed, and the settings to test if there are any
 fn notifications(env: &mut EnvFile, force: bool) -> anyhow::Result<(bool, Option<ictl_daemon::config::NotifyConfig>)> {
-    let bark = env.get(ictl_daemon::protocol::env::BARK_KEY);
-    let tg = env.get(ictl_daemon::protocol::env::TG_BOT_TOKEN).zip(env.get(ictl_daemon::protocol::env::TG_CHAT_ID));
+    let bark = env.get(ictl_protocol::env::BARK_KEY);
+    let tg = env.get(ictl_protocol::env::TG_BOT_TOKEN).zip(env.get(ictl_protocol::env::TG_CHAT_ID));
     println!(
         "{}",
         ictl_l10n::tr!(
@@ -514,13 +520,13 @@ fn notifications(env: &mut EnvFile, force: bool) -> anyhow::Result<(bool, Option
                 "  Bark 服务器（回车用 https://api.day.app）: ",
                 "  Bark server (Enter for https://api.day.app): "
             ))?;
-            changed |= env.set(ictl_daemon::protocol::env::BARK_KEY, Some(&key))?;
+            changed |= env.set(ictl_protocol::env::BARK_KEY, Some(&key))?;
             changed |= env.set(
-                ictl_daemon::protocol::env::BARK_SERVER,
+                ictl_protocol::env::BARK_SERVER,
                 Some(if server.is_empty() { "https://api.day.app" } else { &server }),
             )?;
-            changed |= env.set(ictl_daemon::protocol::env::TG_BOT_TOKEN, None)?
-                | env.set(ictl_daemon::protocol::env::TG_CHAT_ID, None)?;
+            changed |=
+                env.set(ictl_protocol::env::TG_BOT_TOKEN, None)? | env.set(ictl_protocol::env::TG_CHAT_ID, None)?;
         }
         2 => {
             let token = crate::read_secret(ictl_l10n::tr!(
@@ -534,14 +540,14 @@ fn notifications(env: &mut EnvFile, force: bool) -> anyhow::Result<(bool, Option
             if token.is_empty() || chat.is_empty() {
                 bail!("{}", ictl_l10n::tr!("token 和 chat id 都要填", "Both the token and the chat id are needed"));
             }
-            changed |= env.set(ictl_daemon::protocol::env::TG_BOT_TOKEN, Some(&token))?
-                | env.set(ictl_daemon::protocol::env::TG_CHAT_ID, Some(&chat))?;
-            changed |= env.set(ictl_daemon::protocol::env::BARK_KEY, None)?;
+            changed |= env.set(ictl_protocol::env::TG_BOT_TOKEN, Some(&token))?
+                | env.set(ictl_protocol::env::TG_CHAT_ID, Some(&chat))?;
+            changed |= env.set(ictl_protocol::env::BARK_KEY, None)?;
         }
         _ => {
-            changed |= env.set(ictl_daemon::protocol::env::BARK_KEY, None)?
-                | env.set(ictl_daemon::protocol::env::TG_BOT_TOKEN, None)?
-                | env.set(ictl_daemon::protocol::env::TG_CHAT_ID, None)?;
+            changed |= env.set(ictl_protocol::env::BARK_KEY, None)?
+                | env.set(ictl_protocol::env::TG_BOT_TOKEN, None)?
+                | env.set(ictl_protocol::env::TG_CHAT_ID, None)?;
             return Ok((changed, None));
         }
     }
@@ -551,12 +557,10 @@ fn notifications(env: &mut EnvFile, force: bool) -> anyhow::Result<(bool, Option
     Ok((
         true,
         Some(ictl_daemon::config::NotifyConfig {
-            tg_bot_token: env.get(ictl_daemon::protocol::env::TG_BOT_TOKEN),
-            tg_chat_id: env.get(ictl_daemon::protocol::env::TG_CHAT_ID),
-            bark_server: env
-                .get(ictl_daemon::protocol::env::BARK_SERVER)
-                .unwrap_or_else(|| "https://api.day.app".into()),
-            bark_key: env.get(ictl_daemon::protocol::env::BARK_KEY),
+            tg_bot_token: env.get(ictl_protocol::env::TG_BOT_TOKEN),
+            tg_chat_id: env.get(ictl_protocol::env::TG_CHAT_ID),
+            bark_server: env.get(ictl_protocol::env::BARK_SERVER).unwrap_or_else(|| "https://api.day.app".into()),
+            bark_key: env.get(ictl_protocol::env::BARK_KEY),
         }),
     ))
 }
@@ -700,7 +704,7 @@ mod tests {
 
     #[test]
     fn wifi_prompt_is_for_the_usb_target_only() {
-        let mut snap: ictl_daemon::core::Snapshot = serde_json::from_value(serde_json::json!({
+        let mut snap: ictl_protocol::DaemonSnapshot = serde_json::from_value(serde_json::json!({
             "state":{"state":"ready"}, "device":{"udid":"A","name":"","product_type":"","product_version":"27.0"},
             "link":"usb", "native":true, "persisted":{}, "auto_unlock":false, "unlock_disabled":false,
             "notify_configured":false, "log_tail":[]
@@ -741,5 +745,53 @@ mod tests {
             "--local",
         ]);
         assert_eq!(cmd, "'/Users/My Name/bin/iphone-control' --socket '/tmp/a'\\''b/daemon.sock' mcp --local");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mark_done_dir_is_private_and_refuses_symlinks() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg/iphone-control");
+        mark_done_in(&cfg).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&cfg).unwrap().mode() & 0o777, 0o700);
+        assert!(cfg.join(MARKER_FILE).is_file());
+
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o775)).unwrap();
+        mark_done_in(&cfg).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&cfg).unwrap().mode() & 0o777, 0o700);
+
+        let target = tmp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let link = tmp.path().join("cfg-link");
+        symlink(&target, &link).unwrap();
+        assert!(mark_done_in(&link).is_err());
+        assert_eq!(std::fs::symlink_metadata(&target).unwrap().mode() & 0o777, 0o775);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mark_done_dir_closes_permissive_parent_acl() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("icacls")
+                .arg(tmp.path())
+                .args(["/grant", "*S-1-1-0:(OI)(CI)M"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let cfg = tmp.path().join("cfg/iphone-control");
+        mark_done_in(&cfg).unwrap();
+        assert!(cfg.join(MARKER_FILE).is_file());
+        let f =
+            ictl_fs::unixfs::open_no_follow(std::fs::OpenOptions::new().read(true), ictl_fs::unixfs::O_DIRECTORY, &cfg)
+                .unwrap();
+        assert!(ictl_fs::win_acl::only_mine_to_write(&f).unwrap());
+        drop(f);
+        assert!(!ictl_fs::win_acl::make_private(&cfg).unwrap());
     }
 }

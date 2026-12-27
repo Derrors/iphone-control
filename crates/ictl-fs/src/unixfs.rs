@@ -1,10 +1,20 @@
-//! `std::os::unix::fs` on Unix. On Windows the same names, with modes and owners ignored: a file there is private to
-//! its user by its directory's ACL, which `ensure_private_dir` and `restrict_dir` set (`win_acl`).
+//! Cross-platform subset of `std::os::unix::fs` used by the workspace.
+//!
+//! On Windows, modes and owners on files are ignored because a file there is private to its user via its directory's
+//! protected ACL (`ensure_private_dir`, `create_new_private_dir`, and `restrict_dir`, backed by `win_acl`).
+//!
+//! `DirBuilderExt` is intentionally **not** exposed here: a silent Windows no-op `DirBuilder::mode(0o700)` creates a
+//! false sense of security when a directory is created outside `%USERPROFILE%`. Always use
+//! [`crate::ensure_private_dir`] or [`crate::create_new_private_dir`] instead.
+//!
+//! ```compile_fail,E0432
+//! use ictl_fs::unixfs::DirBuilderExt;
+//! ```
 
 #[cfg(unix)]
 pub use libc::{O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK};
 #[cfg(unix)]
-pub use std::os::unix::fs::*;
+pub use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 
 /// `options.open(path)` with `O_NOFOLLOW` and `flags`: an error when `path` is a link
 #[cfg(unix)]
@@ -49,7 +59,7 @@ pub use win::*;
 
 #[cfg(windows)]
 mod win {
-    use std::fs::{DirBuilder, Metadata, OpenOptions, Permissions};
+    use std::fs::{Metadata, OpenOptions, Permissions};
     use std::io;
     use std::path::Path;
 
@@ -80,15 +90,6 @@ mod win {
 
     pub fn getuid() -> u32 {
         WIN_UID
-    }
-
-    pub trait DirBuilderExt {
-        fn mode(&mut self, mode: u32) -> &mut Self;
-    }
-    impl DirBuilderExt for DirBuilder {
-        fn mode(&mut self, _: u32) -> &mut Self {
-            self
-        }
     }
 
     pub trait OpenOptionsExt {

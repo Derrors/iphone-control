@@ -7,6 +7,7 @@
 //! and every directory made by [`create_dir_all`] by a sync of its parent.
 
 pub mod lock;
+pub mod path;
 #[cfg_attr(windows, path = "procgroup_win.rs")]
 pub mod procgroup;
 pub mod unixfs;
@@ -19,9 +20,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(any(unix, test))]
 use unixfs::PermissionsExt;
-use unixfs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use unixfs::{MetadataExt, OpenOptionsExt};
 
 pub use lock::{FileLock, open_lock_file};
+pub use path::{normalize_path, path_key, same_path, strip_windows_verbatim};
 
 #[cfg(any(test, feature = "test-hooks"))]
 mod hooks {
@@ -98,12 +100,10 @@ pub fn short_temp_dir(tag: &str) -> ShortTempDir {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
     let salt = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0) & 0xffff;
-    let mut builder = std::fs::DirBuilder::new();
-    builder.mode(0o700);
     for _ in 0..1024 {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = tmp_root().join(format!("ictl-{tag}-{pid:x}-{salt:04x}-{seq:x}"));
-        match builder.create(&dir) {
+        match create_dir_private_raw(&dir) {
             Ok(()) => return ShortTempDir(dir),
             // Never adopt an existing directory: a pre-created entry in /tmp could be owned by
             // another local user and hijack sockets created inside it.
@@ -193,17 +193,50 @@ pub fn create_tree(base: &Path, subdirs: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
-/// Ensures `dir` exists as a real, private (`0o700`) directory owned by the current effective UID.
+fn create_dir_private_raw(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(dir)
+    }
+    #[cfg(windows)]
+    {
+        win_acl::create_private_dir(dir)
+    }
+}
+
+/// Creates a brand-new, private directory at `dir` and syncs its parent directory via [`sync_dir`].
 ///
-/// - Missing directories: recursively creates missing parents via [`create_dir_all`], creates `dir` with mode
-///   `0o700`, and syncs its parent directory via [`sync_dir`].
-/// - Existing real directory owned by `geteuid()`: if group or other permissions are set (`mode & 0o077 != 0`, e.g.
-///   `0o775` left by an older version or permissive umask), opens the directory with `O_DIRECTORY | O_NOFOLLOW`,
-///   re-checks ownership on the open descriptor, tightens permissions via `fchmod` to `0o700`, syncs the parent
-///   directory, and logs an `info` message. Already-private directories (`mode & 0o077 == 0`, including read-only
-///   `0o500`) are accepted without loosening permissions or performing redundant parent syncs.
-/// - Symlinks (including paths with trailing `/` or `/.`), non-directories, or directories owned by another UID are
-///   refused without altering the target's permissions.
+/// - Unix: creates `dir` with mode `0o700`.
+/// - Windows: atomically creates `dir` via `CreateDirectoryW` with `win_acl::PrivateDescriptor` (protected private
+///   DACL, inheriting nothing from the parent).
+/// - Never creates missing parent directories and never adopts an existing entry: if anything (a directory, file, or
+///   symlink/junction) already exists at `dir`, fails with [`io::ErrorKind::AlreadyExists`] without modifying it.
+pub fn create_new_private_dir(dir: &Path) -> io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty private directory path"));
+    }
+    let target: PathBuf = dir.components().collect();
+    create_dir_private_raw(&target)?;
+    sync_dir(parent(&target))
+}
+
+/// Ensures `dir` exists as a real, private directory owned by the current user (`0o700` on Unix; protected DACL
+/// restricted to this user, SYSTEM, and Administrators on Windows).
+///
+/// - Missing directories: recursively creates missing parents via [`create_dir_all`], creates `dir` via
+///   [`create_new_private_dir`] (`0o700` on Unix, protected private DACL on Windows), and syncs its parent directory
+///   via [`sync_dir`].
+/// - Existing real directory owned by `geteuid()` (or current user / SYSTEM / Administrators on Windows):
+///   - Unix: if group or other permissions are set (`mode & 0o077 != 0`, e.g. `0o775` left by an older version or
+///     permissive umask), opens the directory with `O_DIRECTORY | O_NOFOLLOW`, re-checks ownership on the open
+///     descriptor, tightens permissions via `fchmod` to `0o700`, syncs the parent directory, and logs an `info`
+///     message. Already-private directories (`mode & 0o077 == 0`, including read-only `0o500`) are accepted without
+///     loosening permissions or performing redundant parent syncs.
+///   - Windows: inspects ownership and DACL on an `O_NOFOLLOW` handle via `win_acl::make_private`; if open to other
+///     users, sets a protected private DACL and logs an `info` message.
+/// - Symlinks/junctions (including paths with trailing `/` or `/.`), non-directories, or directories owned by another
+///   user are refused without altering the target's permissions.
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     ensure_private_dir_for_uid(dir, unixfs::geteuid())
 }
@@ -221,8 +254,8 @@ fn ensure_private_dir_for_uid(dir: &Path, expected_uid: u32) -> io::Result<()> {
             if let Some(p) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
                 create_dir_all(p)?;
             }
-            match std::fs::DirBuilder::new().mode(0o700).create(&target) {
-                Ok(()) => sync_dir(parent(&target))?,
+            match create_new_private_dir(&target) {
+                Ok(()) => {}
                 // Another process created the entry concurrently; fall through to verify ownership/type/mode.
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
@@ -807,5 +840,105 @@ mod tests {
             "dangling symlink must not be clobbered or followed"
         );
         assert!(!dangling_target.exists(), "dangling symlink target must not be created");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_new_private_dir_creates_0700_syncs_parent_and_refuses_existing_entries() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+
+        assert_eq!(create_new_private_dir(Path::new("")).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            create_new_private_dir(&root.join("missing/child")).unwrap_err().kind(),
+            io::ErrorKind::NotFound,
+            "create_new_private_dir must not create missing parents"
+        );
+
+        let fresh = root.join("fresh");
+        take_synced_dirs();
+        create_new_private_dir(&fresh).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&fresh).unwrap().mode() & 0o777, 0o700);
+        assert!(take_synced_dirs().contains(&root), "creating fresh private dir must sync parent");
+
+        // Existing permissive directory must fail with AlreadyExists without altering its mode.
+        let existing = root.join("existing-775");
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(create_new_private_dir(&existing).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::symlink_metadata(&existing).unwrap().mode() & 0o777, 0o775);
+
+        // Existing file and symlinks (live & dangling) must fail with AlreadyExists without following.
+        let file = root.join("plain-file");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(create_new_private_dir(&file).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+
+        let link = root.join("link-to-existing");
+        symlink(&existing, &link).unwrap();
+        assert_eq!(create_new_private_dir(&link).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::symlink_metadata(&existing).unwrap().mode() & 0o777, 0o775);
+
+        let dangling = root.join("dangling");
+        symlink(root.join("no-such-dir"), &dangling).unwrap();
+        assert_eq!(create_new_private_dir(&dangling).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn create_new_private_dir_and_ensure_private_dir_close_permissive_parent_acl() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        assert!(
+            std::process::Command::new("icacls")
+                .arg(base)
+                .args(["/grant", "*S-1-1-0:(OI)(CI)M"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let assert_private = |dir: &Path| {
+            let f = unixfs::open_no_follow(OpenOptions::new().read(true), unixfs::O_DIRECTORY, dir).unwrap();
+            assert!(win_acl::only_mine_to_write(&f).unwrap(), "{}", dir.display());
+            drop(f);
+            assert!(!win_acl::make_private(dir).unwrap(), "{}", dir.display());
+        };
+
+        let fresh = base.join("fresh");
+        create_new_private_dir(&fresh).unwrap();
+        assert_private(&fresh);
+        assert_eq!(create_new_private_dir(&fresh).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+
+        let nested = base.join("nested/priv");
+        ensure_private_dir(&nested).unwrap();
+        assert_private(&nested);
+
+        let link = base.join("junction");
+        let made =
+            std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).args([&link, &fresh]).output().unwrap();
+        assert!(made.status.success());
+        assert_eq!(create_new_private_dir(&link).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(ensure_private_dir(&link).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+
+        // Long paths (> 260 chars, >= CreateDirectoryW's 248-code-unit limit) must succeed atomically with protected ACLs.
+        let mut long_parent = base
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .filter(|s| !s.starts_with("UNC"))
+            .map_or_else(|| base.to_path_buf(), PathBuf::from);
+        while long_parent.as_os_str().len() < 260 {
+            long_parent.push("long-private-dir-segment-0123456789abcdef");
+        }
+        let long_ensured = long_parent.join("ensured-leaf");
+        assert!(long_ensured.as_os_str().len() > 260);
+        ensure_private_dir(&long_ensured).unwrap();
+        assert_private(&long_ensured);
+
+        let long_created = long_parent.join("created-leaf");
+        assert!(long_created.as_os_str().len() > 260);
+        create_new_private_dir(&long_created).unwrap();
+        assert_private(&long_created);
     }
 }

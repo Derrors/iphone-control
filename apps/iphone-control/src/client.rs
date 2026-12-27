@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use ictl_daemon::config::env as env_nonempty;
-use ictl_daemon::protocol::{self, Request, Response};
+use ictl_protocol::{self as protocol, DaemonSnapshot, Request, Response};
 
 pub async fn ask(socket: &Path, req: Request) -> anyhow::Result<Response> {
     // 签名要等装完，不设时限；其余命令守护进程忙也最多等 3 分钟
@@ -36,14 +36,9 @@ pub async fn print_text(socket: &Path, req: Request) -> anyhow::Result<()> {
     }
 }
 
-pub async fn snapshot(socket: &Path) -> anyhow::Result<ictl_daemon::Snapshot> {
-    match ask(socket, Request::Daemon).await? {
-        Response::Text { text, .. } => Ok(serde_json::from_str(&text)?),
-        Response::Error { message, .. } => bail!("{message}"),
-        Response::Image { .. } => {
-            bail!("{}", ictl_l10n::tr!("守护进程返回了意外的响应", "The daemon sent an unexpected response"))
-        }
-    }
+pub async fn snapshot(socket: &Path) -> anyhow::Result<DaemonSnapshot> {
+    let resp = ask(socket, Request::Daemon).await?;
+    protocol::decode_snapshot(resp)?.map_err(anyhow::Error::msg)
 }
 
 /// 账号目录和 anisette 地址：与守护进程同一份配置（路径、环境变量的读法都在 Config 里）
@@ -70,7 +65,7 @@ pub async fn target_device(
 }
 
 pub(super) async fn target_from_snapshot(
-    snap: Option<&ictl_daemon::Snapshot>,
+    snap: Option<&DaemonSnapshot>,
     data_dir: &Path,
     query: Option<&str>,
 ) -> anyhow::Result<ictl_device::DeviceInfo> {
@@ -102,7 +97,7 @@ pub(super) async fn target_from_snapshot(
         let i = ictl_daemon::devices::resolve_device(&infos, q).map_err(anyhow::Error::msg)?;
         return Ok(infos[i].clone());
     }
-    if let Some(u) = env_nonempty(ictl_daemon::protocol::env::UDID) {
+    if let Some(u) = env_nonempty(protocol::env::UDID) {
         return Ok(pick(&u));
     }
     if let Some(s) = snap {

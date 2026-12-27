@@ -1,6 +1,34 @@
 let firstFrameTimer = 0;
+/* 标签页切到后台超过宽限期后主动断开画面流并停发 ack（节省手机编码与宿主机转码）；短暂切窗口看一眼不断流 */
+const VIDEO_HIDDEN_GRACE_MS = 12000;
+let hiddenTimer = 0;
+let hiddenPaused = false;
+function suspendHiddenVideo() {
+  hiddenTimer = 0;
+  if (S.mode !== 'live' || !document.hidden || hiddenPaused) return;
+  hiddenPaused = true;
+  cancelGestures(); ++feedEpoch;
+  clearTimeout(firstFrameTimer); firstFrameTimer = 0; clearTimeout(retryTimer); retryTimer = 0;
+  stopMjpegTurn(); stopVideo(); cv.hidden = true; live.style.visibility = 'hidden'; live.removeAttribute('src');
+  stageMsg.textContent = tr('标签页在后台 · 画面已暂停'); delete stageMsg.dataset.note; stageMsg.hidden = false;
+  S.stream = 'paused'; S.rtt = null;
+  renderFeed(); renderChips();
+}
+function handleVideoVisibility() {
+  if (document.hidden) {
+    if (S.mode !== 'live' || hiddenPaused || hiddenTimer) return;
+    hiddenTimer = setTimeout(suspendHiddenVideo, VIDEO_HIDDEN_GRACE_MS);
+  } else {
+    clearTimeout(hiddenTimer); hiddenTimer = 0;
+    if (hiddenPaused) {
+      hiddenPaused = false;
+      if (S.mode === 'live') connect();
+    }
+  }
+}
+document.addEventListener('visibilitychange', handleVideoVisibility);
 function feedError() {
-  if (S.stream === 'error') return;
+  if (S.stream === 'error' || hiddenPaused) return;
   if (V.noDevice && V.devRetries > 0 && !V.devTimer) V.noDevice = false;
   cancelGestures(); ++feedEpoch;
   clearTimeout(firstFrameTimer); S.stream = 'error'; S.rtt = null;
@@ -14,7 +42,7 @@ function feedError() {
   }, 3000);
 }
 function refreshFrame(reoriented = false) {
-  if (S.mode !== 'live' || S.stream === 'error' || (V.on && !V.got) || !picW() || !picH()) return;
+  if (S.mode !== 'live' || S.stream === 'error' || hiddenPaused || (V.on && !V.got) || !picW() || !picH()) return;
   if (S.stream === 'ok' && !reoriented && picW() === frameWidth && picH() === frameHeight) return;
   if (S.stream === 'ok') {
     cancelGestures(); marks.replaceChildren(); hoverDot = null; S.elements = []; S.elState = 'idle';
@@ -24,6 +52,13 @@ function refreshFrame(reoriented = false) {
   S.stream = 'ok'; stageMsg.hidden = true; picEl().style.visibility = '';
   frameWidth = picW(); frameHeight = picH();
   setRatio(frameWidth, frameHeight); syncMarksBox(); renderElements(); renderFeed(); renderChips();
+}
+/* Some iPads (iPad mini 6, iPad14,1) scan out a landscape framebuffer however they are held: upright at interface
+ * rotation 270, a quarter turn off in portrait. `ui` is the interface rotation; returns how far to turn the frame.
+ * Only for the framebuffer itself (`V.panel`): WDA's landscape pictures from an iPad are upright already */
+function panelTurn(ui, w, h) {
+  if (S.family !== 'ipad' || !V.panel || w <= h) return ui;
+  return ((V.crop ? ui : S.display?.rotation ?? 0) + 90) % 360;
 }
 /* MJPEG 帧是竖的而界面是横的：img 照常接收（透明），每个动画帧把它转正画到 canvas 上。iPhone 的截图带 EXIF 方向，
  * 浏览器显示 img 时已经按它转正（naturalWidth 已是横的），这里就不转；没有方向标记的帧才用得上 */
@@ -50,6 +85,7 @@ function newFeedId() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2, '0')).join('');
 }
 function connect() {
+  if (hiddenPaused) return;
   stopMjpegTurn();
   cancelGestures(); const epoch = ++feedEpoch;
   clearTimeout(firstFrameTimer); clearTimeout(retryTimer);
@@ -119,7 +155,7 @@ function videoEnded(dev, got, refused) {
 function stopVideo() {
   if (V.ctrl) V.ctrl.abort();
   V.ctrl = null; V.on = false; V.got = false; V.rate = null; V.stream = ''; V.recv = 0; V.acked = 0; V.acking = 0; V.reported = 0;
-  V.device = false; V.crop = false; V.rot = null; V.frameRotation = null; V.bytes = 0; V.codecName = '';
+  V.device = false; V.crop = false; V.panel = false; V.rot = null; V.frameRotation = null; V.bytes = 0; V.codecName = '';
   if (V.dec && V.dec.state !== 'closed') { try { V.dec.close(); } catch { /* 已经关了 */ } }
   V.dec = null;
 }
@@ -134,13 +170,16 @@ async function startVideo(q, dev) {
   };
   const onFrame = f => {
     if (V.ctrl !== ctrl) { f.close(); return; }
-    // 手机的视频是竖放的帧缓冲，宽高补到 16 的倍数（1320×2868 编成 1328×2896）：裁掉补的边，再按界面方向转正
+    // 手机的视频是帧缓冲（一般是竖的，有的 iPad 是横的，见 panelTurn），宽高补到 16 的倍数（1320×2868 编成 1328×2896）：
+    // 裁掉补的边，再按界面方向转正
     let sw = f.displayWidth, sh = f.displayHeight;
     if (V.crop && S.size) {
-      const pw = Math.min(S.size.w, S.size.h), ph = Math.max(S.size.w, S.size.h), k = Math.round(sw / pw) || 1;
-      sw = Math.min(sw, Math.round(pw * k)); sh = Math.min(sh, Math.round(ph * k));
+      const pw = Math.min(S.size.w, S.size.h), ph = Math.max(S.size.w, S.size.h), k = Math.round(Math.min(sw, sh) / pw) || 1;
+      const [cw, ch] = sw > sh ? [ph, pw] : [pw, ph];
+      sw = Math.min(sw, Math.round(cw * k)); sh = Math.min(sh, Math.round(ch * k));
     }
-    const r = V.crop ? (V.rot ?? S.display?.rotation ?? 0) : wdaTurn(sw, sh), turned = r === 90 || r === 270;
+    const ui = V.crop ? (V.rot ?? S.display?.rotation ?? 0) : wdaTurn(sw, sh);
+    const r = panelTurn(ui, sw, sh), turned = r === 90 || r === 270;
     const W = turned ? sh : sw, H = turned ? sw : sh;
     const resized = cv.width !== W || cv.height !== H;
     if (resized) { cv.width = W; cv.height = H; }
@@ -149,10 +188,10 @@ async function startVideo(q, dev) {
       cvx.drawImage(f, 0, 0, sw, sh, -sw / 2, -sh / 2, sw, sh); cvx.restore();
     } else cvx.drawImage(f, 0, 0, sw, sh, 0, 0, sw, sh);
     f.close();
-    const reoriented = V.frameRotation !== r;
+    const reoriented = V.frameRotation !== ui;
     // 这一路出了画面：之前断开过几次不算数了，以后再断开还能重试那么多次
     if (!V.got) { if (dev) V.devRetries = 0; else V.offRetries = 0; }
-    V.frameRotation = r; V.got = true;
+    V.frameRotation = ui; V.got = true;
     refreshFrame(reoriented);
   };
   try {
@@ -175,7 +214,7 @@ async function startVideo(q, dev) {
           // 手机的 HEVC 是 Annex-B（参数集在关键帧里），不带 description
           const config = c.annexb ? { codec: c.codec, optimizeForLatency: true }
             : { codec: c.codec, description: Uint8Array.from(c.description.match(/../g) || [], h => parseInt(h, 16)), optimizeForLatency: true };
-          V.device = !!c.annexb; V.crop = !!c.annexb; V.codecName = /^(hvc|hev)/.test(c.codec) ? 'HEVC' : 'H.264';
+          V.device = !!c.annexb; V.crop = !!c.annexb; V.panel = !!(c.annexb || c.panel); V.codecName = /^(hvc|hev)/.test(c.codec) ? 'HEVC' : 'H.264';
           let ok = false;
           try { ok = (await VideoDecoder.isConfigSupported(config)).supported; } catch { /* 当作不支持 */ }
           if (!ok) return ended(true);
@@ -200,7 +239,7 @@ setInterval(() => { if (V.on) { V.rate = V.bytes; V.bytes = 0; renderFeed(); } }
  * 服务端收到才算报过，丢了的下一轮再报（不然它会一直等这次回报）。最多两个回报同时在路上：
  * Wi-Fi 上一次回报偶尔要几百毫秒，下一个不必等它，先到的就先算 */
 setInterval(() => {
-  if (!V.on || !V.stream || V.recv === V.acked || V.acking >= 2 || V.recv === V.reported) return;
+  if (hiddenPaused || !V.on || !V.stream || V.recv === V.acked || V.acking >= 2 || V.recv === V.reported) return;
   const stream = V.stream, bytes = V.recv;
   V.acking = (V.acking || 0) + 1; V.reported = bytes;
   fetch('/api/video/ack', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ stream, bytes }) })
@@ -213,6 +252,7 @@ function renderFeed() {
   dot.className = 'feed-dot';
   if (S.mode === 'demo') { txt.textContent = tr('演示画面 · 本地模拟'); return; }
   if (S.handoff) { dot.classList.add('wait'); txt.textContent = handoffLabel(S.handoff); return; }
+  if (hiddenPaused) { dot.classList.add('wait'); txt.textContent = tr('标签页在后台 · 画面已暂停'); return; }
   if (S.mode === 'detecting' || S.stream === 'connecting') { dot.classList.add('wait'); txt.textContent = tr('正在连接画面…'); return; }
   if (frame.hasAttribute('data-absent')) { dot.classList.add('wait'); txt.textContent = tr('等待设备连接'); return; }
   if (S.stream === 'error') { dot.classList.add('off'); txt.textContent = tr('画面断开 · 自动重试中'); return; }

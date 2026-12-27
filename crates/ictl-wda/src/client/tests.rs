@@ -718,6 +718,47 @@ async fn locked_checks_tree_until_unlocked_once_then_trusts_wda() {
     assert_eq!(paths.iter().filter(|p| p.starts_with("/source")).count(), 3, "{paths:?}");
 }
 
+/// B9: `touch_and_hold` rejects NaN, infinities, negative values, and out-of-range/overflowing positive values
+/// BEFORE dispatching any HTTP request, while valid `0.0..=60.0` durations send exact millisecond pauses.
+#[tokio::test]
+async fn touch_and_hold_rejects_invalid_and_overflowing_durations_before_sending_http() {
+    let m = Mock::with(&[]);
+    let mut c = WdaClient::new(&m);
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.001, -1.0, 60.001, 1e30, f64::MAX] {
+        let err = c.touch_and_hold(10.0, 20.0, bad).await.unwrap_err();
+        assert!(matches!(err, WdaError::InvalidInput(_)), "bad={bad}: got {err:?}");
+        assert!(!err.no_answer(), "InvalidInput must not count as unanswered: {err:?}");
+    }
+    assert!(m.seen.lock().unwrap().is_empty(), "invalid durations must never send any HTTP request");
+
+    let ok = r#"{"value":null}"#;
+    let m = Mock::with(&[
+        (200, r#"{"sessionId":"S"}"#),
+        (200, r#"{"value":{"waitForIdleTimeout":10,"animationCoolOffTimeout":2}}"#),
+        (200, ok),
+        (200, ok),
+        (200, ok),
+        (200, ok),
+        (200, ok),
+    ]);
+    let mut c = WdaClient::new(&m);
+    for seconds in [0.0, -0.0, 0.8, 60.0] {
+        c.touch_and_hold(12.0, 34.0, seconds).await.unwrap();
+    }
+    let actions: Vec<u64> = m
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, p, _)| p == "/session/S/actions")
+        .map(|(_, _, body)| {
+            let v: Value = serde_json::from_str(body.as_deref().unwrap()).unwrap();
+            v["actions"][0]["actions"][2]["duration"].as_u64().unwrap()
+        })
+        .collect();
+    assert_eq!(actions, [0, 0, 800, 60_000]);
+}
+
 #[tokio::test]
 async fn notification_center_is_not_locked_even_if_wda_says_so() {
     let nc =

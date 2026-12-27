@@ -542,8 +542,10 @@ function renderGuard() {
   if (!t || t.status === 'takeover') {
     g.hidden = true; g.innerHTML = ''; dock.classList.remove('is-covered'); dock.inert = false;
     frame.dataset.ctl = t ? 'takeover' : 'user';
+    if (typeof renderKeyCapture === 'function') renderKeyCapture();
     return;
   }
+  if (typeof setKeyCapture === 'function') setKeyCapture(false);
   dock.classList.add('is-covered'); dock.inert = true;
   const ext = isExternal(t);
   const cfg = {

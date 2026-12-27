@@ -1,16 +1,16 @@
 # 项目整体 Review 与新一轮彻底优化改造方案（2026-12 第二轮，基线 v0.4.1）
 
-> **现状（2026-12-09）**：**已批准启动（双 Agent 完成三轮源码交叉复审达成共识，用户已于 2026-12-09 对 5 项决策拍板并授权按阶段 0 → 阶段 6 启动实施）**。
+> **现状（2026-12-12 已完结归档）**：本轮阶段 0 → 阶段 6 已全部实施完成并合入主线；下文保留 2026-12-09 批准启动时的原始方案记录。后续轮次全面审查与优化改造记录见 [review-and-refactor-plan-2026-12-25.md](review-and-refactor-plan-2026-12-25.md)。
 >
 > - **代码基线**：`iphone-control` `main @ 11c1904`（`v0.4.1` + #325 umask 0002 service 权限修复）；自维护依赖 `Derrors/idevice @ v0.1.68-6`（`554e959`，master 仅领先 1 个 doctest/CI 提交 `d331063`）、`Derrors/jktcp @ v0.1.8-2`（`61c6b99`）。
-> - **承接关系**：上一轮改造记录见 [review-and-refactor-plan-2026-12.md](review-and-refactor-plan-2026-12.md)（已随 `v0.4.0` / `v0.4.1` 发布）；架构基线以 [architecture.md](../architecture.md) 与 [decisions.md](../decisions.md)（尤其是 D6 / D21 / D23 / D24 / D25 / D26）为准，回归用例登记见 [regression-cases.md](regression-cases.md)。
+> - **承接关系**：上一轮改造记录见 [review-and-refactor-plan-2026-12.md](review-and-refactor-plan-2026-12.md)（已随 `v0.4.0` / `v0.4.1` 发布）；架构基线以 [architecture.md](../../architecture.md) 与 [decisions.md](../../decisions.md)（尤其是 D6 / D21 / D23 / D24 / D25 / D26）为准，回归用例登记见 [regression-cases.md](../regression-cases.md)。
 
 ---
 
 ## 零、两条贯穿全程的工程铁律
 
 1. **先修缺陷、再搬代码；行为变化与代码搬迁绝不混在同一个 PR**。先合入阶段 1 的行为缺陷与安全修补，阶段 2/3 的架构重构只搬迁已有测试钉住的代码。纯搬迁类 PR 的验收标准是：**`cargo tree` 变化符合预期、测试数不变、行为零变化**，确保 review 时语义变更与结构调整完全隔离。
-2. **自维护 fork 服务本项目、不向上游提 PR，但仍严控无序分叉**（见 [D25](../decisions.md#d25自维护-forkidevicejktcp-及按需-apple-codesign服务本项目不向上游提-pr并裁剪-vendorapple-codesign2026-12-09)）。`Derrors/idevice`、`Derrors/jktcp`（及按需 `apple-codesign`）直接为本项目的稳定性、安全审计与性能服务，不向上游提 PR；同时把所有改动清晰登记在 `THIRD_PARTY.md`，方便后续按需拉取上游安全补丁，避免把未经论证的大量代码盲目塞进 fork 造成维护失控。
+2. **自维护 fork 服务本项目、不向上游提 PR，但仍严控无序分叉**（见 [D25](../../decisions.md#d25自维护-forkidevicejktcp-及按需-apple-codesign服务本项目不向上游提-pr并裁剪-vendorapple-codesign2026-12-09)）。`Derrors/idevice`、`Derrors/jktcp`（及按需 `apple-codesign`）直接为本项目的稳定性、安全审计与性能服务，不向上游提 PR；同时把所有改动清晰登记在 `THIRD_PARTY.md`，方便后续按需拉取上游安全补丁，避免把未经论证的大量代码盲目塞进 fork 造成维护失控。
 
 ---
 
@@ -225,9 +225,9 @@
 
 ### 4.3 用户已拍板决议与执行期审批红线（2026-12-09）
 **已拍板（阶段 0 写入 ADR D24–D26）**：
-1. 批准新建纯值类型叶 crate `ictl-types` 并取代 D22（[D24](../decisions.md#d24新建纯值类型叶-crate-ictl-types从-ictl-daemon-拆出-ictl-tasks-与-ictl-imaging取代-d222026-12-09)）；
-2. **本次改造直接彻底删除** 0.3.x 降级写入兼容代码与无过期 `v1`/`v2` cookie，不留过渡期 `compat` 模块，同时保留加载期/一次性安全升级迁移（[D26](../decisions.md#d26彻底删除-03x-降级写入兼容代码与无过期-v1v2-控制台-cookie同时保留升级单向安全迁移2026-12-09)）；
-3. 自维护 fork（`Derrors/idevice`、`Derrors/jktcp`，必要时含 `apple-codesign`）直接为本项目服务，**不向上游提 PR**（[D25](../decisions.md#d25自维护-forkidevicejktcp-及按需-apple-codesign服务本项目不向上游提-pr并裁剪-vendorapple-codesign2026-12-09)）；
+1. 批准新建纯值类型叶 crate `ictl-types` 并取代 D22（[D24](../../decisions.md#d24新建纯值类型叶-crate-ictl-types从-ictl-daemon-拆出-ictl-tasks-与-ictl-imaging取代-d222026-12-09)）；
+2. **本次改造直接彻底删除** 0.3.x 降级写入兼容代码与无过期 `v1`/`v2` cookie，不留过渡期 `compat` 模块，同时保留加载期/一次性安全升级迁移（[D26](../../decisions.md#d26彻底删除-03x-降级写入兼容代码与无过期-v1v2-控制台-cookie同时保留升级单向安全迁移2026-12-09)）；
+3. 自维护 fork（`Derrors/idevice`、`Derrors/jktcp`，必要时含 `apple-codesign`）直接为本项目服务，**不向上游提 PR**（[D25](../../decisions.md#d25自维护-forkidevicejktcp-及按需-apple-codesign服务本项目不向上游提-pr并裁剪-vendorapple-codesign2026-12-09)）；
 4. **Q3 红线：不允许登录用户的真实 AI 账号**（仅允许本机假模型 + 探针验证）；
 5. 批准按阶段 0 → 阶段 6 启动实施。
 

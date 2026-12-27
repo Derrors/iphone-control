@@ -6,14 +6,14 @@
   <h3>给你的 AI agent 一部真 iPhone。</h3>
 
   <p>
-    一个 Rust 二进制，跑在 Linux 和 macOS 上，经 USB 或 Wi-Fi 控制 iPhone 和 iPad。<br>
+    一个 Rust 二进制，支持 Linux、macOS 与 Windows 11（实验性），经 USB 或 Wi-Fi 控制 iPhone 和 iPad。<br>
     不要 Xcode，不要付费开发者账号，不越狱；iOS 27 起连 Apple ID 都不用。
   </p>
 
   <p>
     <a href="https://github.com/Derrors/iphone-control/releases/latest"><img src="https://img.shields.io/github/v/release/Derrors/iphone-control?style=flat&labelColor=17150F&color=F04A1E" alt="Release"></a>
     <img src="https://img.shields.io/badge/iOS-27%2B%20%E6%8E%A8%E8%8D%90%20%C2%B7%2017%2B%20%E5%8F%AF%E7%94%A8-2A251B?style=flat&labelColor=17150F&logo=apple&logoColor=FCF7EC" alt="iOS：推荐 27+，17+ 可用">
-    <img src="https://img.shields.io/badge/platform-Linux%20%C2%B7%20macOS-5C564A?style=flat&labelColor=17150F" alt="平台：Linux 与 macOS">
+    <img src="https://img.shields.io/badge/platform-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows%2011%20(%E5%AE%9E%E9%AA%8C%E6%80%A7)-5C564A?style=flat&labelColor=17150F" alt="平台：Linux、macOS 与 Windows 11（实验性）">
     <a href="LICENSE"><img src="https://img.shields.io/github/license/Derrors/iphone-control?style=flat&labelColor=17150F&color=F6C445" alt="License"></a>
     <br>
     <a href="https://glama.ai/mcp/servers/Derrors/iphone-control"><img src="https://glama.ai/mcp/servers/Derrors/iphone-control/badges/score.svg" alt="Derrors/iphone-control MCP server"></a>
@@ -165,6 +165,7 @@ iphone-control
 [自动解锁](https://derrors.github.io/iphone-control/guide/auto-unlock) ·
 [通知](https://derrors.github.io/iphone-control/guide/notifications) ·
 [macOS](https://derrors.github.io/iphone-control/deploy/macos) ·
+[Windows](https://derrors.github.io/iphone-control/deploy/windows) ·
 [从源码编译](https://derrors.github.io/iphone-control/deploy/source) ·
 [常见问题](https://derrors.github.io/iphone-control/troubleshoot/faq) ·
 [局限](https://derrors.github.io/iphone-control/guide/what-is-iphone-control#limitations)

@@ -16,6 +16,7 @@ iphone-control runs on Windows 11 with the same background service, updates and 
 - Windows 11 on x86_64
 - Apple's device service: the [Apple Devices](https://apps.microsoft.com/detail/9np83lwlpz9k) app from the Microsoft Store (`winget install --id 9NP83LWLPZ9K --source msstore`). The Store version serves the phone only while the app is open; the background service opens it when it starts
 - An iPhone or iPad and a cable that carries **data**. iOS 27 or later is recommended
+- **Optional: `ffmpeg`** (`winget install Gyan.FFmpeg`): when the control page encodes or transcodes to H.264 (browsers without HEVC or WDA video), `viewer` probes **NVENC** (NVIDIA) and **QSV** (Intel) hardware encoding first and falls back to software **x264** when neither GPU is available; it also accelerates iOS 27+ visual settling. See [the control page's picture](../guide/cli#viewer-picture)
 
 ## Install
 

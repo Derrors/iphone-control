@@ -3,7 +3,9 @@
 //! Attribute numbers are AccessibilityPlatformTranslation's, as iOS 27 answers them (not public; found in our own
 //! rounds of experiments, `docs/dev/ios27-native.md`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(any(feature = "debug-cmds", test))]
+use std::collections::HashSet;
 
 use crate::archive::{Obj, ObjectRef};
 
@@ -308,6 +310,7 @@ const MAX_DEPTH: usize = 60;
 
 /// Elements in reading order from `root`, depth first, each with the attributes `attrs` holds for it. Elements
 /// without attributes are left out with their descendants
+#[cfg(any(feature = "debug-cmds", test))]
 pub fn assemble(root: ObjectRef, attrs: &HashMap<ObjectRef, Obj>) -> Vec<Element> {
     // an element is its process and ID: a reference to it may carry another `is_app` than the one its attributes came
     // under (looked up as it was, its whole subtree was left out without a word); it keeps the attributes' own
@@ -358,6 +361,7 @@ pub(crate) fn assemble_parsed(
 }
 
 /// A tree the phone pushed after the screen changed
+#[cfg(feature = "debug-cmds")]
 #[derive(Debug, Clone)]
 pub struct Pushed {
     /// The frontmost application's element first
@@ -367,6 +371,7 @@ pub struct Pushed {
     pub initial: bool,
 }
 
+#[cfg(feature = "debug-cmds")]
 impl Pushed {
     /// The application's process
     pub fn app_pid(&self) -> i64 {
@@ -376,6 +381,7 @@ impl Pushed {
 
 /// The tree in a `treeDump` result (the list of responses the phone pushes): the frontmost app's element
 /// (request type 4) and every element's attributes (type 5)
+#[cfg(feature = "debug-cmds")]
 pub fn from_dump(list: &[Obj], kind: &str) -> Option<Pushed> {
     let mut app = None;
     let mut attrs = HashMap::new();
@@ -411,6 +417,7 @@ mod tests {
         Obj::Dict(entries.into_iter().map(|(k, v)| (Obj::Int(k), v)).collect())
     }
 
+    #[cfg(feature = "debug-cmds")]
     fn response(kind: i128, object: Option<Obj>, result: Obj) -> Obj {
         let mut fields = vec![("associatedRequestType".to_owned(), Obj::Int(kind)), ("resultData".to_owned(), result)];
         if let Some(o) = object {
@@ -419,6 +426,7 @@ mod tests {
         Obj::Object { class: "AXPTranslatorResponse".into(), fields }
     }
 
+    #[cfg(feature = "debug-cmds")]
     #[test]
     fn a_dump_is_assembled_in_reading_order() {
         let list = vec![

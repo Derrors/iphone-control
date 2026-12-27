@@ -261,7 +261,15 @@ mod tests {
 
     fn account() -> (ictl_sign::AccountDir, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        (ictl_sign::AccountDir { dir: dir.path().to_path_buf(), anisette_url: None, require_known_origin: false }, dir)
+        (
+            ictl_sign::AccountDir {
+                dir: dir.path().to_path_buf(),
+                anisette_url: None,
+                anisette_ca: None,
+                require_known_origin: false,
+            },
+            dir,
+        )
     }
 
     /// A result of the credentials of before (signed in again after the check began, before its result is

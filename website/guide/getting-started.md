@@ -1,5 +1,5 @@
 ---
-description: "在 Linux 或 macOS 上安装 iphone-control、配对真实 iPhone/iPad、启用 Wi-Fi 无线控制并接入 Claude Code 或 Codex 的完整分步指南。"
+description: "在 Linux、macOS 或 Windows 11（实验性）上安装 iphone-control、配对真实 iPhone/iPad、启用 Wi-Fi 无线控制并接入 Claude Code 或 Codex 的完整分步指南。"
 ---
 
 # 快速开始
@@ -26,6 +26,7 @@ description: "在 Linux 或 macOS 上安装 iphone-control、配对真实 iPhone
 | **一行命令（推荐）** | macOS / Linux（需 Python 3 + OpenSSL 3） | 自动安装 launchd / systemd 用户服务 | Linux 需另装 | `iphone-control update`（支持签名自动补丁 `auto-patch`） |
 | **Homebrew** | macOS / Linux | `brew services` | Linux 需另装 | `iphone-control update`（走 Homebrew tap） |
 | **`.deb` 软件包** | Debian 12+ / Ubuntu 22.04+ | 自带 systemd 用户 unit | **自动安装** | `iphone-control update`（验证签名后走 `apt`） |
+| **PowerShell（实验性）** | Windows 11 x86_64（[Windows 指南](../deploy/windows)） | 任务计划程序 | 需「Apple 设备」应用 | `iphone-control update`（支持签名自动补丁 `auto-patch`） |
 | **从源码编译** | 需 Rust 1.89+（[源码指南](../deploy/source)） | `service install` | Linux 需另装 | `git pull && cargo install` |
 
 **一行命令**（macOS 或 Linux，需在 PATH 中提供 Python 3 和 OpenSSL 3）
@@ -57,7 +58,7 @@ systemctl --user enable --now iphone-control     # 以普通用户运行，每�
 :::
 
 ::: tip 可选：ffmpeg
-Linux 上装了 ffmpeg，控制台的画面改用 H.264，流量约为原来的 1/15，经隧道、走外网时更顺：`sudo apt install ffmpeg`。macOS 上不用装，直接就是 H.264。见[控制台的画面](./cli#viewer-picture)。
+Linux（`sudo apt install ffmpeg`）与 Windows（`winget install Gyan.FFmpeg`）上装了 ffmpeg，控制台的画面改用 H.264（优先使用显卡硬件编码并自动回退 x264），流量约为原来的 1/15，经隧道、走外网时更顺。macOS 上不用装，直接就是 H.264。见[控制台的画面](./cli#viewer-picture)。
 :::
 
 一行命令和 Homebrew 在 Apple Silicon 和 Intel 的 Mac 上都能用（Intel 的包从 0.2.14 起提供）。参与开发从源码运行，见[从源码编译](../deploy/source)。

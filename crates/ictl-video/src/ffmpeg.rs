@@ -1,14 +1,15 @@
 //! The encoder: an ffmpeg process per picture connection (on macOS first VideoToolbox inside this program, see
 //! `vt.rs`), picked from what this machine has, hardware first.
 //!
-//! ffmpeg runs as a separate program, not linked in: the builds that Linux distributions ship have the hardware
-//! encoders, and x264 being GPL doesn't reach this MIT program. Without ffmpeg the page keeps MJPEG (on macOS the
-//! native encoder needs no ffmpeg).
+//! ffmpeg runs as a separate program, not linked in: the builds that Linux distributions and Windows package managers
+//! ship have the hardware encoders, and x264 being GPL doesn't reach this MIT program. Without ffmpeg the page keeps
+//! MJPEG (on macOS the native encoder needs no ffmpeg).
 //!
-//! Candidates in order ([`candidates`]): VideoToolbox in this program (macOS), NVENC (NVIDIA), VAAPI on each render
-//! node (AMD, Intel; first with the JPEG decoded by the GPU too, then decoded by ffmpeg on the CPU), QSV (Intel),
-//! V4L2 M2M (ARM boards), VideoToolbox through ffmpeg (macOS, the fallback for the native one), x264 (software). The first one that encodes a test frame is used; one that fails
-//! on the real frames is dropped for the next ([`Encoders::give_up`]).
+//! Candidates in order ([`candidates`]): VideoToolbox in this program (macOS), NVENC (NVIDIA; Linux and Windows,
+//! first with the JPEG decoded by the GPU too, then decoded by ffmpeg on the CPU), VAAPI on each render node
+//! (Linux AMD, Intel; GPU JPEG decode first, then CPU), QSV (Intel; Linux and Windows), V4L2 M2M (Linux ARM boards),
+//! VideoToolbox through ffmpeg (macOS, the fallback for the native one), x264 (software). The first one that encodes
+//! a test frame is used; one that fails on the real frames is dropped for the next ([`Encoders::give_up`]).
 //!
 //! Held frames: ffmpeg keeps the newest frame until the next one arrives (one frame with VAAPI on an AMD 780M:
 //! the `mpjpeg` input and the decoder wait for more). The phone's repeated frames are dropped before ffmpeg, so on a
@@ -159,33 +160,43 @@ impl Kind {
     }
 }
 
+/// Candidate H.264 encoders probed on Windows, best first: NVIDIA NVENC (GPU JPEG decode first, then CPU JPEG
+/// decode), Intel Quick Sync (`h264_qsv`), and software `x264` last.
+fn windows_candidates() -> Vec<Kind> {
+    vec![Kind::Nvenc { hw_jpeg: true }, Kind::Nvenc { hw_jpeg: false }, Kind::Qsv, Kind::X264]
+}
+
 /// The encoders worth trying on this machine, best first
 pub fn candidates() -> Vec<Kind> {
-    let mut v = Vec::new();
-    if cfg!(target_os = "macos") {
-        v.extend([Kind::Native, Kind::VideoToolbox]);
+    if cfg!(windows) {
+        windows_candidates()
+    } else {
+        let mut v = Vec::new();
+        if cfg!(target_os = "macos") {
+            v.extend([Kind::Native, Kind::VideoToolbox]);
+        }
+        if cfg!(target_os = "linux") {
+            if Path::new("/dev/nvidiactl").exists() {
+                v.extend([Kind::Nvenc { hw_jpeg: true }, Kind::Nvenc { hw_jpeg: false }]);
+            }
+            let nodes = render_nodes();
+            for n in &nodes {
+                v.push(Kind::Vaapi { node: n.clone(), hw_jpeg: true });
+                v.push(Kind::Vaapi { node: n.clone(), hw_jpeg: false });
+            }
+            if nodes.iter().any(|n| gpu_vendor(n).as_deref() == Some("0x8086")) {
+                v.push(Kind::Qsv);
+            }
+            if cfg!(any(target_arch = "aarch64", target_arch = "arm"))
+                && std::fs::read_dir("/dev")
+                    .is_ok_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("video")))
+            {
+                v.push(Kind::V4l2m2m);
+            }
+        }
+        v.push(Kind::X264);
+        v
     }
-    if cfg!(target_os = "linux") {
-        if Path::new("/dev/nvidiactl").exists() {
-            v.extend([Kind::Nvenc { hw_jpeg: true }, Kind::Nvenc { hw_jpeg: false }]);
-        }
-        let nodes = render_nodes();
-        for n in &nodes {
-            v.push(Kind::Vaapi { node: n.clone(), hw_jpeg: true });
-            v.push(Kind::Vaapi { node: n.clone(), hw_jpeg: false });
-        }
-        if nodes.iter().any(|n| gpu_vendor(n).as_deref() == Some("0x8086")) {
-            v.push(Kind::Qsv);
-        }
-        if cfg!(any(target_arch = "aarch64", target_arch = "arm"))
-            && std::fs::read_dir("/dev")
-                .is_ok_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("video")))
-        {
-            v.push(Kind::V4l2m2m);
-        }
-    }
-    v.push(Kind::X264);
-    v
 }
 
 fn render_nodes() -> Vec<PathBuf> {
@@ -328,9 +339,9 @@ pub fn args(kind: &Kind, w: u32, h: u32, qp: u8, old: bool) -> Vec<String> {
 }
 
 /// Builds the ffmpeg command line (without the program) that turns the phone's own HEVC video (Annex-B on stdin, the
-/// portrait framebuffer padded to multiples of 16) into H.264 in FLV with `kind`, for a page that can't decode HEVC
-/// while WDA's MJPEG isn't there ([`super::transcode`]). `points`: the screen in points, portrait; the padding is cut
-/// off by it (1328×2896 → 1290×2796 for 430×932 at ×3). Supports explicit GPU HEVC decoding (`hw_decode`) and optional
+/// framebuffer padded to multiples of 16, portrait or, on some iPads, landscape) into H.264 in FLV with `kind`, for a
+/// page that can't decode HEVC while WDA's MJPEG isn't there ([`super::transcode`]). `points`: the screen in
+/// points, portrait; the padding is cut off by it (1328×2896 → 1290×2796 for 430×932 at ×3). Supports explicit GPU HEVC decoding (`hw_decode`) and optional
 /// resolution downscaling (`downscale`: max long edge 1280 px, even dimensions) for low-bandwidth or software x264
 /// transcoding; frame rate is passed through without `fps=30`, because `vf_fps` buffers at least one frame waiting for
 /// the next timestamp and upsamples raw HEVC input lacking VUI timing from ffmpeg's default 25 fps to 30 fps. `None`
@@ -346,7 +357,8 @@ pub fn hevc_args_with(
     // the padding off, to even sizes (4:2:0); the scale is the padded width over the width in points, rounded
     let crop = points.filter(|(w, h)| *w > 1.0 && *h > 1.0).map(|(w, h)| {
         let (pw, ph) = (w.min(h).round(), w.max(h).round());
-        format!("crop=w='2*floor(min(iw,{pw}*round(iw/{pw}))/2)':h='2*floor(min(ih,{ph}*round(iw/{pw}))/2)':x=0:y=0,")
+        // an iPad may scan out a landscape framebuffer: the sides swap with it
+        format!("crop=w='2*floor(min(iw,if(gt(iw,ih),{ph},{pw})*round(min(iw,ih)/{pw}))/2)':h='2*floor(min(ih,if(gt(iw,ih),{pw},{ph})*round(min(iw,ih)/{pw}))/2)':x=0:y=0,")
     });
     let crop = crop.unwrap_or_default();
     let scale = if downscale {
@@ -448,10 +460,31 @@ struct CachedEncoder {
     software: bool,
 }
 
+/// Deduplicated candidate IDs included in Windows's `video-encoder.json` fingerprint so machines upgrading from
+/// older versions (which only cached `["windows:<arch>"]` with `Kind::X264`) automatically invalidate the stale
+/// cache entry and re-probe NVENC/QSV.
+fn candidate_fingerprint(list: &[Kind]) -> String {
+    let mut ids = Vec::new();
+    for k in list {
+        let id = k.id();
+        if ids.last() != Some(&id) {
+            ids.push(id);
+        }
+    }
+    format!("candidates:{}", ids.join(","))
+}
+
+fn non_linux_cache_devices(os: &str, arch: &str) -> Vec<String> {
+    let mut devs = vec![format!("{os}:{arch}")];
+    if os == "windows" {
+        devs.push(candidate_fingerprint(&windows_candidates()));
+    }
+    devs
+}
+
 fn cache_devices() -> Vec<String> {
-    let mut devs = Vec::new();
-    #[cfg(target_os = "linux")]
-    {
+    if cfg!(target_os = "linux") {
+        let mut devs = Vec::new();
         if let Ok(rel) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
             let rel = rel.trim();
             if !rel.is_empty() {
@@ -470,12 +503,10 @@ fn cache_devices() -> Vec<String> {
                 .unwrap_or_default();
             devs.push(format!("dri:{name}:{vendor}:{device}"));
         }
+        devs
+    } else {
+        non_linux_cache_devices(std::env::consts::OS, std::env::consts::ARCH)
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        devs.push(format!("{}:{}", std::env::consts::OS, std::env::consts::ARCH));
-    }
-    devs
 }
 
 fn load_encoder_cache(path: &Path, expected: &CacheKey) -> Option<CachedEncoder> {
@@ -604,6 +635,17 @@ impl Encoders {
             };
             (dir.join(ENCODER_CACHE_FILE), key)
         });
+        Self::init_with_cache(ffmpeg, qp, old, list, cache).await
+    }
+
+    /// Initializes `Encoders` from an optional disk cache, probing `list` from index 0 on cache miss or mismatch.
+    async fn init_with_cache(
+        ffmpeg: Option<PathBuf>,
+        qp: u8,
+        old: bool,
+        list: Vec<Kind>,
+        cache: Option<(PathBuf, CacheKey)>,
+    ) -> Result<Arc<Self>, String> {
         let cached_current = cache.as_ref().and_then(|(path, key)| {
             let entry = load_encoder_cache(path, key)?;
             let index = list.iter().position(|k| k == &entry.kind)?;
@@ -1289,7 +1331,7 @@ mod tests {
         // turned (landscape points) or not, the crop is portrait: 430 wide at the padded width's scale
         let vf = at("-vf").unwrap();
         assert!(
-            vf.starts_with("crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)'"),
+            vf.starts_with("crop=w='2*floor(min(iw,if(gt(iw,ih),932,430)*round(min(iw,ih)/430))/2)':h='2*floor(min(ih,if(gt(iw,ih),430,932)*round(min(iw,ih)/430))/2)'"),
             "{vf}"
         );
         assert!(vf.ends_with("format=yuv420p"), "{vf}");
@@ -1665,7 +1707,7 @@ mod tests {
                 true,
                 true,
                 true,
-                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -hwaccel cuda -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=nv12 -c:v h264_nvenc -preset p4 -tune ll -rc constqp -qp 26 -delay 0 -zerolatency 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -hwaccel cuda -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,if(gt(iw,ih),932,430)*round(min(iw,ih)/430))/2)':h='2*floor(min(ih,if(gt(iw,ih),430,932)*round(min(iw,ih)/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=nv12 -c:v h264_nvenc -preset p4 -tune ll -rc constqp -qp 26 -delay 0 -zerolatency 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
             ),
             case(
                 va.clone(),
@@ -1683,7 +1725,7 @@ mod tests {
                 false,
                 true,
                 true,
-                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va -hwaccel vaapi -hwaccel_device va -f hevc -i pipe:0 -fps_mode passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=nv12,hwupload -c:v h264_vaapi -rc_mode CQP -qp 26 -async_depth 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va -hwaccel vaapi -hwaccel_device va -f hevc -i pipe:0 -fps_mode passthrough -an -vf crop=w='2*floor(min(iw,if(gt(iw,ih),932,430)*round(min(iw,ih)/430))/2)':h='2*floor(min(ih,if(gt(iw,ih),430,932)*round(min(iw,ih)/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=nv12,hwupload -c:v h264_vaapi -rc_mode CQP -qp 26 -async_depth 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
             ),
             case(
                 va,
@@ -1710,7 +1752,7 @@ mod tests {
                 true,
                 true,
                 false,
-                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -hwaccel qsv -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,format=nv12 -c:v h264_qsv -global_quality 20 -look_ahead 0 -async_depth 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -hwaccel qsv -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,if(gt(iw,ih),932,430)*round(min(iw,ih)/430))/2)':h='2*floor(min(ih,if(gt(iw,ih),430,932)*round(min(iw,ih)/430))/2)':x=0:y=0,format=nv12 -c:v h264_qsv -global_quality 20 -look_ahead 0 -async_depth 1 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
             ),
             case(
                 Kind::V4l2m2m,
@@ -1728,7 +1770,7 @@ mod tests {
                 true,
                 false,
                 true,
-                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=nv12 -c:v h264_v4l2m2m -b:v 2000k -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,if(gt(iw,ih),932,430)*round(min(iw,ih)/430))/2)':h='2*floor(min(ih,if(gt(iw,ih),430,932)*round(min(iw,ih)/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=nv12 -c:v h264_v4l2m2m -b:v 2000k -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
             ),
             case(
                 Kind::VideoToolbox,
@@ -1746,7 +1788,7 @@ mod tests {
                 true,
                 true,
                 true,
-                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -hwaccel videotoolbox -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=nv12 -c:v h264_videotoolbox -realtime 1 -b:v 2000k -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -hwaccel videotoolbox -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,if(gt(iw,ih),932,430)*round(min(iw,ih)/430))/2)':h='2*floor(min(ih,if(gt(iw,ih),430,932)*round(min(iw,ih)/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=nv12 -c:v h264_videotoolbox -realtime 1 -b:v 2000k -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
             ),
             case(
                 Kind::X264,
@@ -1764,7 +1806,7 @@ mod tests {
                 true,
                 true,
                 true,
-                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,430*round(iw/430))/2)':h='2*floor(min(ih,932*round(iw/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=yuv420p -c:v libx264 -preset veryfast -tune zerolatency -crf 25 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
+                "-hide_banner -loglevel error -nostats -probesize 32 -analyzeduration 0 -flags low_delay -f hevc -i pipe:0 -vsync passthrough -an -vf crop=w='2*floor(min(iw,if(gt(iw,ih),932,430)*round(min(iw,ih)/430))/2)':h='2*floor(min(ih,if(gt(iw,ih),430,932)*round(min(iw,ih)/430))/2)':x=0:y=0,scale=w='if(gt(max(iw,ih),1280),max(2,2*round(iw*1280/max(iw,ih)/2)),iw)':h='if(gt(max(iw,ih),1280),max(2,2*round(ih*1280/max(iw,ih)/2)),ih)',format=yuv420p -c:v libx264 -preset veryfast -tune zerolatency -crf 25 -bf 0 -g 120 -f flv -flvflags no_duration_filesize -flush_packets 1 pipe:1",
             ),
         ];
         for c in &cases {
@@ -1871,5 +1913,247 @@ mod tests {
             expected.extend_from_slice(&mjpeg::part(&f2));
         }
         assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn windows_candidates_probe_nvenc_and_qsv_before_x264() {
+        let c = windows_candidates();
+        assert_eq!(c, vec![Kind::Nvenc { hw_jpeg: true }, Kind::Nvenc { hw_jpeg: false }, Kind::Qsv, Kind::X264]);
+        assert_eq!(c.last(), Some(&Kind::X264));
+        assert!(c.iter().all(Kind::needs_ffmpeg));
+        assert!(c[0].supports_hw_hevc_decode() && c[1].supports_hw_hevc_decode() && c[2].supports_hw_hevc_decode());
+        assert!(!c[3].supports_hw_hevc_decode());
+
+        let filter = |id: &str| c.iter().filter(|k| k.id() == id).cloned().collect::<Vec<_>>();
+        assert_eq!(filter("nvenc"), vec![Kind::Nvenc { hw_jpeg: true }, Kind::Nvenc { hw_jpeg: false }]);
+        assert_eq!(filter("qsv"), vec![Kind::Qsv]);
+        assert_eq!(filter("x264"), vec![Kind::X264]);
+        for unsupported in ["vaapi", "v4l2m2m", "videotoolbox"] {
+            assert!(filter(unsupported).is_empty(), "{unsupported} must not appear in Windows candidates");
+        }
+
+        if cfg!(windows) {
+            assert_eq!(candidates(), c);
+            assert_eq!(cache_devices(), non_linux_cache_devices("windows", std::env::consts::ARCH));
+        }
+    }
+
+    #[test]
+    fn windows_encoder_args_have_no_linux_device_nodes() {
+        let assert_portable = |argv: &[String], ctx: &str| {
+            for arg in argv {
+                assert!(
+                    !arg.contains("/dev/") && !arg.contains("vaapi") && !arg.contains("v4l2"),
+                    "{ctx}: unexpected Linux-only ffmpeg arg {arg:?} in {argv:?}"
+                );
+            }
+        };
+
+        for kind in windows_candidates() {
+            for old in [false, true] {
+                let mjpeg = args(&kind, 968, 2097, DEFAULT_QP, old);
+                assert_portable(&mjpeg, &format!("mjpeg kind={kind:?} old={old}"));
+                let joined = mjpeg.join(" ");
+                match &kind {
+                    Kind::Nvenc { hw_jpeg: true } => {
+                        assert!(joined.contains("-hwaccel cuda -hwaccel_output_format cuda"), "{joined}");
+                        assert!(joined.contains("scale_cuda=968:2098:format=nv12"), "{joined}");
+                        assert!(joined.contains("-c:v h264_nvenc"), "{joined}");
+                    }
+                    Kind::Nvenc { hw_jpeg: false } => {
+                        assert!(!joined.contains("-hwaccel"), "{joined}");
+                        assert!(joined.contains("scale=968:2098,format=nv12"), "{joined}");
+                        assert!(joined.contains("-c:v h264_nvenc"), "{joined}");
+                    }
+                    Kind::Qsv => {
+                        assert!(!joined.contains("-hwaccel"), "{joined}");
+                        assert!(joined.contains("scale=968:2098,format=nv12"), "{joined}");
+                        assert!(joined.contains("-c:v h264_qsv"), "{joined}");
+                    }
+                    Kind::X264 => {
+                        assert!(!joined.contains("-hwaccel"), "{joined}");
+                        assert!(joined.contains("-c:v libx264"), "{joined}");
+                        assert!(joined.contains("-pix_fmt yuv420p"), "{joined}");
+                    }
+                    other => panic!("unexpected Windows candidate {other:?}"),
+                }
+            }
+
+            for points in [None, Some((430.0, 932.0))] {
+                for old in [false, true] {
+                    for hw_decode in [false, true] {
+                        for downscale in [false, true] {
+                            let hevc = hevc_args_with(&kind, points, DEFAULT_QP, old, hw_decode, downscale)
+                                .expect("every Windows candidate must support HEVC transcoding");
+                            assert_portable(
+                                &hevc,
+                                &format!("hevc kind={kind:?} old={old} hw_decode={hw_decode} downscale={downscale}"),
+                            );
+                            let joined = hevc.join(" ");
+                            match &kind {
+                                Kind::Nvenc { .. } => {
+                                    assert!(joined.contains("-c:v h264_nvenc"), "{joined}");
+                                    assert_eq!(joined.contains("-hwaccel cuda"), hw_decode, "{joined}");
+                                }
+                                Kind::Qsv => {
+                                    assert!(joined.contains("-c:v h264_qsv"), "{joined}");
+                                    assert_eq!(joined.contains("-hwaccel qsv"), hw_decode, "{joined}");
+                                }
+                                Kind::X264 => {
+                                    assert!(joined.contains("-c:v libx264"), "{joined}");
+                                    assert!(!joined.contains("-hwaccel"), "{joined}");
+                                }
+                                other => panic!("unexpected Windows candidate {other:?}"),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_windows_x264_cache_is_invalidated_and_reprobed() {
+        let win_devices = non_linux_cache_devices("windows", "x86_64");
+        assert_eq!(win_devices, vec!["windows:x86_64", "candidates:nvenc,qsv,x264"]);
+        assert_eq!(non_linux_cache_devices("windows", "aarch64"), vec!["windows:aarch64", "candidates:nvenc,qsv,x264"]);
+        assert_eq!(
+            non_linux_cache_devices("macos", "aarch64"),
+            vec!["macos:aarch64"],
+            "macOS cache fingerprint must remain unchanged"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(ENCODER_CACHE_FILE);
+        let missing_ffmpeg = dir.path().join("nonexistent-ffmpeg-binary");
+
+        // Simulate a video-encoder.json written by an older release on Windows (only X264 existed).
+        let legacy_key = CacheKey {
+            schema: ENCODER_CACHE_SCHEMA,
+            codec_env: "auto".into(),
+            qp: DEFAULT_QP,
+            ffmpeg_path: Some(missing_ffmpeg.to_string_lossy().into_owned()),
+            ffmpeg_version: Some("ffmpeg version 7.1-essentials_build".into()),
+            devices: vec!["windows:x86_64".into()],
+        };
+        let legacy_entry = CachedEncoder { key: legacy_key.clone(), kind: Kind::X264, kicks: 0, software: false };
+        save_encoder_cache(&path, &legacy_entry);
+        assert_eq!(load_encoder_cache(&path, &legacy_key), Some(legacy_entry));
+
+        let new_key = CacheKey { devices: win_devices, ..legacy_key };
+        assert_eq!(
+            load_encoder_cache(&path, &new_key),
+            None,
+            "legacy Windows X264 cache must miss once NVENC/QSV candidates are enabled"
+        );
+
+        // `init_with_cache` must bypass the stale legacy X264 cache and attempt re-probing (failing on the
+        // nonexistent ffmpeg binary and deleting the stale file instead of staying pinned to X264).
+        let probe_err = Encoders::init_with_cache(
+            Some(missing_ffmpeg.clone()),
+            DEFAULT_QP,
+            false,
+            windows_candidates(),
+            Some((path.clone(), new_key.clone())),
+        )
+        .await;
+        assert!(probe_err.is_err(), "stale legacy Windows X264 cache must not short-circuit re-probing");
+        assert!(!path.exists(), "failed re-probe must clear the stale cache file");
+
+        // Once re-probed under the new Windows key, each Windows candidate round-trips as a zero-spawn cache hit
+        // and generates portable HEVC transcode commands with the expected hardware decode flag.
+        let expected_hits = [
+            (Kind::Nvenc { hw_jpeg: true }, "NVENC", 0usize, true),
+            (Kind::Nvenc { hw_jpeg: false }, "NVENC", 1usize, true),
+            (Kind::Qsv, "QSV", 2usize, true),
+            (Kind::X264, "x264", 3usize, false),
+        ];
+        for (kind, label, index, hw_decode) in expected_hits {
+            let fresh = CachedEncoder { key: new_key.clone(), kind, kicks: 0, software: false };
+            save_encoder_cache(&path, &fresh);
+            let enc = Encoders::init_with_cache(
+                Some(missing_ffmpeg.clone()),
+                DEFAULT_QP,
+                false,
+                windows_candidates(),
+                Some((path.clone(), new_key.clone())),
+            )
+            .await
+            .expect("fresh Windows cache entry must load without spawning ffmpeg");
+            assert_eq!(enc.label(), Some(label));
+            let cmd = enc.hevc_command_for(Some((430.0, 932.0)), DEFAULT_QP, false, true).unwrap();
+            assert_eq!(cmd.label, label);
+            assert_eq!(cmd.encoder, Some(index));
+            assert!(!cmd.stand_in);
+            assert_eq!(cmd.hw_decode, hw_decode);
+            assert!(cmd.args.iter().all(|a| !a.contains("/dev/") && !a.contains("vaapi")), "{:?}", cmd.args);
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_candidates_reprobe_and_fallback_with_local_ffmpeg() {
+        let mut found = None;
+        for p in ictl_protocol::ffmpeg_paths() {
+            if let Some(v) = version_line(&p).await {
+                found = Some((p, v));
+                break;
+            }
+        }
+        let Some((ffmpeg, ffmpeg_version)) = found else {
+            skip_or_fail_ffmpeg("no ffmpeg here");
+            return;
+        };
+        let old = is_old(&ffmpeg_version);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(ENCODER_CACHE_FILE);
+
+        // Seed a legacy Windows X264 cache entry matching the local ffmpeg path/version.
+        let legacy_key = CacheKey {
+            schema: ENCODER_CACHE_SCHEMA,
+            codec_env: "auto".into(),
+            qp: DEFAULT_QP,
+            ffmpeg_path: Some(ffmpeg.to_string_lossy().into_owned()),
+            ffmpeg_version: Some(ffmpeg_version.clone()),
+            devices: vec!["windows:x86_64".into()],
+        };
+        save_encoder_cache(
+            &path,
+            &CachedEncoder { key: legacy_key.clone(), kind: Kind::X264, kicks: MAX_KICKS, software: false },
+        );
+
+        let new_key = CacheKey { devices: non_linux_cache_devices("windows", "x86_64"), ..legacy_key };
+        let enc = match Encoders::init_with_cache(
+            Some(ffmpeg.clone()),
+            DEFAULT_QP,
+            old,
+            windows_candidates(),
+            Some((path.clone(), new_key.clone())),
+        )
+        .await
+        {
+            Ok(enc) => enc,
+            Err(m) => {
+                skip_or_fail_ffmpeg(format!("no working H.264 encoder in local ffmpeg ({m})"));
+                return;
+            }
+        };
+
+        // Re-probing must pick a working candidate (falling back cleanly to x264 when NVENC/QSV are absent)
+        // and rewrite video-encoder.json under the new Windows fingerprint.
+        let saved = load_encoder_cache(&path, &new_key).expect("re-probed encoder must be saved under new Windows key");
+        assert!(windows_candidates().contains(&saved.kind), "unexpected saved kind {:?}", saved.kind);
+        assert_eq!(enc.label(), Some(saved.kind.label()));
+
+        // A follow-up load with a nonexistent ffmpeg path must hit the rewritten cache without spawning ffmpeg.
+        let cached = Encoders::init_with_cache(
+            Some(dir.path().join("must-not-spawn-ffmpeg")),
+            DEFAULT_QP,
+            old,
+            windows_candidates(),
+            Some((path.clone(), new_key)),
+        )
+        .await
+        .expect("rewritten Windows cache must be reused directly");
+        assert_eq!(cached.label(), Some(saved.kind.label()));
     }
 }

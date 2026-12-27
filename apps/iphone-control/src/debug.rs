@@ -263,11 +263,9 @@ pub async fn run(data_dir: &Path, udid: Option<&str>, args: DebugArgs) -> anyhow
     if let Check::Wifi(probe) = args.check {
         return wifi::run(data_dir, probe, screen, udid).await;
     }
-    let wish =
-        ictl_device::display::DisplayWish::parse(std::env::var(ictl_daemon::protocol::env::DISPLAY).ok().as_deref());
-    let ax_timeout = ictl_daemon::config::parse_ax_timeout_ms(
-        std::env::var(ictl_daemon::protocol::env::AX_TIMEOUT_MS).ok().as_deref(),
-    );
+    let wish = ictl_device::display::DisplayWish::parse(std::env::var(ictl_protocol::env::DISPLAY).ok().as_deref());
+    let ax_timeout =
+        ictl_daemon::config::parse_ax_timeout_ms(std::env::var(ictl_protocol::env::AX_TIMEOUT_MS).ok().as_deref());
     let device = Device::find(udid).await?.with_display_wish(wish).with_ax_request_timeout(ax_timeout);
     let _lease = claim_debug_device(data_dir, &device.udid)?;
     let info = device.info().await?;

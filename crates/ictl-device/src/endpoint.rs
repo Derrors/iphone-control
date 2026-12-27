@@ -25,19 +25,28 @@ impl Endpoint {
     }
 }
 
-/// Connects to usbmuxd. With nothing on a local port Linux and macOS refuse at once, but Windows keeps trying for
-/// 2 s: there, one that takes longer than 500 ms counts as refused
+fn normalize_mux_connect_err(
+    is_windows: bool,
+    addr: &UsbmuxdAddr,
+    err: idevice::IdeviceError,
+) -> idevice::IdeviceError {
+    if is_windows
+        && matches!(addr, UsbmuxdAddr::TcpSocket(a) if a.ip().is_loopback())
+        && matches!(&err, idevice::IdeviceError::Socket(io) if io.kind() == std::io::ErrorKind::TimedOut)
+    {
+        return std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into();
+    }
+    err
+}
+
+/// Connects to usbmuxd. On Windows, `idevice` caps loopback TCP connects at 500 ms (instead of waiting 2 s when
+/// nothing listens on the local port) and reports `TimedOut`; normalize that loopback timeout to `ConnectionRefused`
+/// so [`mux_absent`] sees the same "not listening" signal as Linux/macOS without misclassifying a remote timeout.
 pub(crate) async fn connect_mux(
     addr: &UsbmuxdAddr,
     tag: u32,
 ) -> std::result::Result<UsbmuxdConnection, idevice::IdeviceError> {
-    #[cfg(windows)]
-    if matches!(addr, UsbmuxdAddr::TcpSocket(a) if a.ip().is_loopback()) {
-        return tokio::time::timeout(std::time::Duration::from_millis(500), addr.connect(tag))
-            .await
-            .unwrap_or_else(|_| Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into()));
-    }
-    addr.connect(tag).await
+    addr.connect(tag).await.map_err(|err| normalize_mux_connect_err(cfg!(windows), addr, err))
 }
 
 /// usbmuxd's devices, without own Wi-Fi discovery (for CLI helpers and tests).
@@ -131,6 +140,15 @@ mod tests {
         ] {
             assert_eq!(mux_absent(&idevice::IdeviceError::Socket(Error::from(kind))), absent, "{kind:?}");
         }
+
+        // Windows loopback `TimedOut` (from idevice's 500 ms loopback cap) normalizes to `ConnectionRefused` -> absent,
+        // whereas remote `USBMUXD_SOCKET_ADDRESS` timeouts and non-Windows timeouts remain `TimedOut` (not absent).
+        let lo = UsbmuxdAddr::TcpSocket("127.0.0.1:27015".parse().unwrap());
+        let lan = UsbmuxdAddr::TcpSocket("192.168.1.50:27015".parse().unwrap());
+        let timed_out = || idevice::IdeviceError::Socket(Error::from(ErrorKind::TimedOut));
+        assert!(mux_absent(&normalize_mux_connect_err(true, &lo, timed_out())));
+        assert!(!mux_absent(&normalize_mux_connect_err(true, &lan, timed_out())));
+        assert!(!mux_absent(&normalize_mux_connect_err(false, &lo, timed_out())));
     }
 
     #[tokio::test]

@@ -31,7 +31,8 @@ function applyDaemonState(v) {
 function applyDaemonOffline(v) {
   const err = v?.error || tr('守护进程未响应');
   const lastOkMs = typeof v?.last_ok_ms === 'number' ? v.last_ok_ms : null;
-  S.daemon = null; S.dstatus = null; S.devices = []; S.deviceState = null;
+  S.daemon = null; S.dstatus = null; S.devices = []; S.deviceState = null; S.hidCapable = false;
+  if (typeof setKeyCapture === 'function') setKeyCapture(false);
   if (typeof SA !== 'undefined') { SA.seq = (SA.seq || 0) + 1; SA.busy = false; }
   if (S.sysAlert) { S.sysAlert = null; if (typeof renderSysAlert === 'function') renderSysAlert(); }
   S.statusErr = err; S.devicesErr = err;
@@ -114,13 +115,14 @@ async function selectDevice(v) {
     return;
   }
   cancelGestures(); S.switching = true; deviceEl.disabled = true; pickerSync.device();
+  if (typeof setKeyCapture === 'function') setKeyCapture(false);
   if (typeof SA !== 'undefined') { SA.seq = (SA.seq || 0) + 1; SA.busy = false; }
   if (S.sysAlert) { S.sysAlert = null; if (typeof renderSysAlert === 'function') renderSysAlert(); }
   try {
     const r = await act('/api/select', { device: v }, true);
     // /api/info 确认当前设备后才重新启用输入
     if (r.ok) { const u = S.udid; await loadInfo(); if (S.udid === u) show(r.message || tr('已经在控制这台设备')); }
-  } finally { S.switching = false; renderFeed(); renderElements(); await loadDeviceState(); }
+  } finally { S.switching = false; renderFeed(); renderElements(); if (typeof renderKeyCapture === 'function') renderKeyCapture(); await loadDeviceState(); }
 }
 function handoffLabel(link) {
   return link === 'wifi' ? tr('正在换到 Wi-Fi') : tr('正在换到 USB');

@@ -1343,4 +1343,53 @@ mod tests {
             assert!(!same_inode_alias.exists(), "[{mode}] lowercase path must not exist after clear");
         }
     }
+
+    /// `Config::from_env` reads `IPHONE_CONTROL_UNLOCK_MERGE_DIGITS`: enabled by default (unset / empty / truthy) and
+    /// disabled for `0`, `false`, `no`, `off` (case-insensitive, trimmed). Uses a single-test child process so
+    /// environment isolation never mutates global `environ` concurrently with sibling unit tests.
+    #[test]
+    fn unlock_merge_digits_from_env_defaults_on_and_disables_for_falsy_values() {
+        const CHILD_FLAG: &str = "ICTL_TEST_CHECK_UNLOCK_MERGE_DIGITS";
+        let dir = std::env::temp_dir().join("ictl-config-merge-digits-test");
+        if let Ok(want) = std::env::var(CHILD_FLAG) {
+            let expected = match want.as_str() {
+                "true" => true,
+                "false" => false,
+                other => panic!("unexpected {CHILD_FLAG}={other}"),
+            };
+            assert_eq!(Config::from_env(&dir).unlock_merge_digits, expected);
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let run_case = |val: Option<&str>, expected: bool| {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("--exact")
+                .arg("config::tests::unlock_merge_digits_from_env_defaults_on_and_disables_for_falsy_values")
+                .arg("--test-threads=1")
+                .env(CHILD_FLAG, if expected { "true" } else { "false" });
+            match val {
+                Some(v) => {
+                    cmd.env(crate::protocol::env::UNLOCK_MERGE_DIGITS, v);
+                }
+                None => {
+                    cmd.env_remove(crate::protocol::env::UNLOCK_MERGE_DIGITS);
+                }
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "Config::from_env unlock_merge_digits failed for val={val:?} expected={expected}\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        };
+
+        for on in [None, Some(""), Some("1"), Some("true"), Some("yes"), Some("on")] {
+            run_case(on, true);
+        }
+        for off in ["0", "false", "no", "off", " FALSE ", "Off"] {
+            run_case(Some(off), false);
+        }
+    }
 }

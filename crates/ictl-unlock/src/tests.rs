@@ -1761,8 +1761,8 @@ async fn enter_rest_final_field_retry_recovers_transient_none_and_late_unlock_wi
     //    unlocks!
     {
         let mut env = TempCfg::new(Some("1234"));
-        env.cfg.timing.key_confirm = Duration::from_millis(120);
-        env.cfg.timing.unlock_confirm = Duration::from_millis(10);
+        env.cfg.timing.key_confirm = Duration::from_millis(500);
+        env.cfg.timing.unlock_confirm = Duration::ZERO;
         env.cfg.timing.poll = Duration::from_millis(2);
         let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
         // Swallow digit 4 on attempt 1 (4th digit tap overall).
@@ -1784,12 +1784,13 @@ async fn enter_rest_final_field_retry_recovers_transient_none_and_late_unlock_wi
     //    returns `Outcome::Unlocked` and clears `DisableStore` (no false `WrongPasscode`!), and MUST pass `strict=true`.
     {
         let mut env = TempCfg::new(Some("1234"));
-        env.cfg.timing.key_confirm = Duration::from_millis(120);
-        env.cfg.timing.unlock_confirm = Duration::from_millis(5);
+        env.cfg.timing.key_confirm = Duration::from_millis(500);
+        // Zero confirm window makes the post-final-digit loop poll `check_lock` deterministically once regardless of
+        // OS timer granularity (e.g. Windows ~15.6 ms ticks).
+        env.cfg.timing.unlock_confirm = Duration::ZERO;
         env.cfg.timing.poll = Duration::from_millis(3);
         let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
-        // Post-swipe check_lock(None, false) -> locked; all unlock_confirm polls -> locked; then late unlock!
-        screen.check_lock_queue.push_back(Ok(LockCheck { locked: true, uncertain: false, tree: None, view: None }));
+        // Post-swipe check_lock(None, false) -> locked; single unlock_confirm poll -> locked; then late unlock!
         screen.check_lock_queue.push_back(Ok(LockCheck { locked: true, uncertain: false, tree: None, view: None }));
         screen.check_lock_queue.push_back(Ok(LockCheck { locked: true, uncertain: false, tree: None, view: None }));
         // Force entering final `Ok(None)` check with a queued `Ok(None)` so the retry `check_lock` is guaranteed to run.
@@ -1814,8 +1815,8 @@ async fn enter_rest_final_field_retry_recovers_transient_none_and_late_unlock_wi
     //    polling until timeout), returns `WrongPasscode`, and keeps `DisableStore` disabled (never retries!).
     {
         let mut env = TempCfg::new(Some("9999"));
-        env.cfg.timing.key_confirm = Duration::from_millis(120);
-        env.cfg.timing.unlock_confirm = Duration::from_millis(10);
+        env.cfg.timing.key_confirm = Duration::from_millis(500);
+        env.cfg.timing.unlock_confirm = Duration::ZERO;
         env.cfg.timing.poll = Duration::from_millis(2);
         let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
 
@@ -1833,26 +1834,24 @@ async fn enter_rest_final_field_retry_recovers_transient_none_and_late_unlock_wi
     //    returns `WrongPasscode`, keeps `DisableStore` disabled, and every retry check uses `strict=true`.
     {
         let mut env = TempCfg::new(Some("9999"));
-        env.cfg.timing.key_confirm = Duration::from_millis(20);
-        env.cfg.timing.unlock_confirm = Duration::from_millis(5);
+        env.cfg.timing.key_confirm = Duration::ZERO;
+        env.cfg.timing.unlock_confirm = Duration::ZERO;
         env.cfg.timing.poll = Duration::from_millis(3);
         let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
         screen.field_queue.push_back(Ok(Some((4, 1))));
         screen.field_queue.push_back(Ok(Some((4, 2))));
         screen.field_queue.push_back(Ok(Some((4, 3))));
-        for _ in 0..20 {
-            screen.field_queue.push_back(Ok(None));
-        }
+        screen.field_queue.push_back(Ok(None));
         // First check_lock is post-swipe (locked); subsequent strict checks error -> treated as still locked!
         screen.check_lock_queue.push_back(Ok(LockCheck { locked: true, uncertain: false, tree: None, view: None }));
-        for _ in 0..20 {
-            screen.check_lock_queue.push_back(Err(other_err("lockdown transient error")));
-        }
+        screen.check_lock_queue.push_back(Err(other_err("lockdown transient error")));
+        screen.check_lock_queue.push_back(Err(other_err("lockdown transient error")));
 
         let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
         assert!(matches!(err, UnlockError::WrongPasscode), "{err:?}");
         assert!(env.cfg.disabled_by_failure(), "persistent None + check_lock errors must stay disabled");
         assert_eq!(screen.digit_taps(), vec![9, 9, 9, 9]);
+        assert_eq!(screen.check_lock_calls.len(), 3);
         assert!(screen.check_lock_calls[1..].iter().all(|&c| c == (None, true)));
     }
 
@@ -1860,8 +1859,8 @@ async fn enter_rest_final_field_retry_recovers_transient_none_and_late_unlock_wi
     //    MUST return `WrongPasscode`, keep `DisableStore` disabled, and NEVER treat `Err(_)` as `Swallowed(len)`.
     {
         let mut env = TempCfg::new(Some("9999"));
-        env.cfg.timing.key_confirm = Duration::from_millis(120);
-        env.cfg.timing.unlock_confirm = Duration::from_millis(10);
+        env.cfg.timing.key_confirm = Duration::from_millis(500);
+        env.cfg.timing.unlock_confirm = Duration::ZERO;
         env.cfg.timing.poll = Duration::from_millis(2);
         let mut screen = MockScreen::new("1234", env.cfg.disabled.clone());
         screen.field_queue.push_back(Ok(Some((4, 1))));
@@ -1905,7 +1904,7 @@ async fn merged_leading_digits_happy_path_slow_settle_same_key_gap_and_switch_of
     // 2. Slow UI settling during merged batch confirmation (`1 -> 3 -> 4 -> 5`): must NOT exit early on `3` or `4`!
     {
         let mut env = TempCfg::new(Some("123456"));
-        env.cfg.timing.key_confirm = Duration::from_millis(200);
+        env.cfg.timing.key_confirm = Duration::from_millis(500);
         env.cfg.timing.poll = Duration::from_millis(2);
         let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
         screen.merges_leading_digits = true;
@@ -1923,8 +1922,9 @@ async fn merged_leading_digits_happy_path_slow_settle_same_key_gap_and_switch_of
     //    while distinct consecutive digits (`d3 -> d4`, `d4 -> d5`) use `merged_key_gap`.
     {
         let mut env = TempCfg::new(Some("122345"));
-        env.cfg.timing.merged_key_gap = Duration::from_millis(10);
-        env.cfg.timing.merged_same_key_gap = Duration::from_millis(60);
+        // Wide separation keeps the assertion reliable even with Windows ~15.6 ms timer granularity and CI jitter.
+        env.cfg.timing.merged_key_gap = Duration::from_millis(5);
+        env.cfg.timing.merged_same_key_gap = Duration::from_millis(120);
         let mut screen = MockScreen::new("122345", env.cfg.disabled.clone());
         screen.merges_leading_digits = true;
 
@@ -1934,12 +1934,12 @@ async fn merged_leading_digits_happy_path_slow_settle_same_key_gap_and_switch_of
         let gap_3_4 = screen.digit_tap_times[3].duration_since(screen.digit_tap_times[2]);
         let gap_4_5 = screen.digit_tap_times[4].duration_since(screen.digit_tap_times[3]);
         assert!(
-            gap_2_3 >= Duration::from_millis(50),
-            "identical adjacent digits d2->d3 must wait merged_same_key_gap (60ms), got {gap_2_3:?}"
+            gap_2_3 >= Duration::from_millis(100),
+            "identical adjacent digits d2->d3 must wait merged_same_key_gap (120ms), got {gap_2_3:?}"
         );
         assert!(
-            gap_3_4 < Duration::from_millis(50) && gap_4_5 < Duration::from_millis(50),
-            "distinct adjacent digits should use shorter merged_key_gap (10ms): d3->d4={gap_3_4:?}, d4->d5={gap_4_5:?}"
+            gap_3_4 < Duration::from_millis(90) && gap_4_5 < Duration::from_millis(90),
+            "distinct adjacent digits should use shorter merged_key_gap (5ms): d3->d4={gap_3_4:?}, d4->d5={gap_4_5:?}"
         );
     }
 
@@ -2057,13 +2057,13 @@ async fn merged_leading_digits_unsafe_counts_and_errors_keep_disabled_without_re
     // 4. 1 extra digit (`got == 6 == len`, e.g. d5 double-registered -> submitted wrong and reset to 0, or mocked `6`):
     //    (a) still locked -> NO d6, WrongPasscode, KEEP DisableStore disabled.
     {
-        let env = TempCfg::new(Some("123456"));
+        let mut env = TempCfg::new(Some("123456"));
+        env.cfg.timing.key_confirm = Duration::ZERO;
+        env.cfg.timing.unlock_confirm = Duration::ZERO;
         let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
         screen.merges_leading_digits = true;
         screen.field_queue.push_back(Ok(Some((6, 1))));
-        for _ in 0..20 {
-            screen.field_queue.push_back(Ok(Some((6, 6))));
-        }
+        screen.field_queue.push_back(Ok(Some((6, 6))));
 
         let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
         assert!(matches!(err, UnlockError::WrongPasscode), "{err:?}");
@@ -2106,13 +2106,13 @@ async fn merged_leading_digits_unsafe_counts_and_errors_keep_disabled_without_re
     // 6. Unreadable passcode field (`Ok(None)` until `key_confirm` expires):
     //    (a) still locked -> NO d6, WrongPasscode, KEEP DisableStore disabled.
     {
-        let env = TempCfg::new(Some("123456"));
+        let mut env = TempCfg::new(Some("123456"));
+        env.cfg.timing.key_confirm = Duration::ZERO;
+        env.cfg.timing.unlock_confirm = Duration::ZERO;
         let mut screen = MockScreen::new("123456", env.cfg.disabled.clone());
         screen.merges_leading_digits = true;
         screen.field_queue.push_back(Ok(Some((6, 1))));
-        for _ in 0..30 {
-            screen.field_queue.push_back(Ok(None));
-        }
+        screen.field_queue.push_back(Ok(None));
 
         let err = ensure_unlocked(&mut screen, &env.cfg).await.unwrap_err();
         assert!(matches!(err, UnlockError::WrongPasscode), "{err:?}");

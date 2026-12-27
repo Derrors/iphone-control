@@ -4,8 +4,10 @@
 //! `ns-keyed-archive` (which idevice uses) returns instances of custom classes unresolved and turns integer
 //! dictionary keys into strings, so this is a small reader and writer of its own.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::ops::Range;
 
 use plist::{Dictionary, Uid, Value};
 
@@ -93,9 +95,40 @@ const MAX_DEPTH: usize = 200;
 const BUDGET_PER_BYTE: usize = 8;
 const BUDGET_FLOOR: usize = 10_000;
 
+/// Zero-copy fast path for [`decode_root_string`]: borrows an ASCII root string (direct or `NS.string` dictionary)
+/// directly from a `bplist00` `NSKeyedArchiver` payload without constructing `plist::Value`. Returns `None` for
+/// non-`bplist00`, UTF-16, `"$null"`, or unexpected layouts so callers fall back to [`decode_root_string_fallback`].
+pub(crate) fn probe_root_string(bytes: &[u8]) -> Option<&str> {
+    let bp = Bplist::parse(bytes)?;
+    let objects_idx = bp.dict_lookup(bp.top_object, "$objects")??;
+    if !bp.is_array(objects_idx) {
+        return None;
+    }
+    let top_dict = bp.dict_lookup(bp.top_object, "$top")??;
+    let raw_root = match bp.dict_lookup(top_dict, "root")? {
+        Some(v) => v,
+        None => bp.dict_single_value(top_dict)?,
+    };
+    let root_idx = bp.resolve_one_uid(objects_idx, raw_root)?;
+    if let Some(s) = bp.as_ascii_str(root_idx) {
+        return (s != "$null").then_some(s);
+    }
+    let raw_str = bp.dict_lookup(root_idx, "NS.string")??;
+    let resolved = bp.resolve_one_uid(objects_idx, raw_str)?;
+    bp.as_ascii_str(resolved)
+}
+
 /// Decodes an archive whose root is a scalar string (such as a DTX invocation selector) without constructing a
-/// full `Reader`, cycle-tracking `HashSet`, or intermediate [`Obj`].
-pub(crate) fn decode_root_string(bytes: &[u8]) -> Option<String> {
+/// full `Reader`, cycle-tracking `HashSet`, or intermediate [`Obj`]. Borrows directly from `bplist00` bytes on
+/// the common ASCII path and falls back to `plist::Value::from_reader` otherwise.
+pub(crate) fn decode_root_string(bytes: &[u8]) -> Option<Cow<'_, str>> {
+    if let Some(s) = probe_root_string(bytes) {
+        return Some(Cow::Borrowed(s));
+    }
+    decode_root_string_fallback(bytes).map(Cow::Owned)
+}
+
+fn decode_root_string_fallback(bytes: &[u8]) -> Option<String> {
     let top = Value::from_reader(Cursor::new(bytes)).ok()?;
     let dict = top.as_dictionary()?;
     let objects = dict.get("$objects")?.as_array()?;
@@ -209,10 +242,18 @@ impl<'a> Bplist<'a> {
         }
         let (len, body) = self.read_len(pos, marker & 0x0f)?;
         let end = body.checked_add(len)?;
-        std::str::from_utf8(data.get(body..end)?).ok()
+        let slice = data.get(body..end)?;
+        slice.is_ascii().then(|| std::str::from_utf8(slice).ok()).flatten()
     }
 
-    fn as_data(&self, index: u64) -> Option<&'a [u8]> {
+    fn is_array(&self, index: u64) -> bool {
+        let Some(pos) = self.object_offset(index) else {
+            return false;
+        };
+        self.data_area().get(pos).is_some_and(|m| m & 0xf0 == 0xa0)
+    }
+
+    fn as_data_range(&self, index: u64) -> Option<Range<usize>> {
         let data = self.data_area();
         let pos = self.object_offset(index)?;
         let marker = *data.get(pos)?;
@@ -221,7 +262,11 @@ impl<'a> Bplist<'a> {
         }
         let (len, body) = self.read_len(pos, marker & 0x0f)?;
         let end = body.checked_add(len)?;
-        data.get(body..end)
+        (end <= data.len()).then_some(body..end)
+    }
+
+    fn as_data(&self, index: u64) -> Option<&'a [u8]> {
+        self.data_area().get(self.as_data_range(index)?)
     }
 
     fn as_uid(&self, index: u64) -> Option<u64> {
@@ -348,6 +393,13 @@ impl<'a> Bplist<'a> {
         (val_ref < self.num_objects).then_some(val_ref)
     }
 
+    fn resolve_one_uid(&self, objects_idx: u64, idx: u64) -> Option<u64> {
+        match self.as_uid(idx) {
+            Some(u) => self.array_get(objects_idx, u),
+            None => Some(idx),
+        }
+    }
+
     fn resolve_uid(&self, objects_idx: u64, mut idx: u64) -> Option<u64> {
         const MAX_UID_HOPS: usize = 4;
         for _ in 0..MAX_UID_HOPS {
@@ -361,6 +413,9 @@ impl<'a> Bplist<'a> {
 
     fn archive_root(&self) -> Option<(u64, u64)> {
         let objects_idx = self.dict_lookup(self.top_object, "$objects")??;
+        if !self.is_array(objects_idx) {
+            return None;
+        }
         let top_dict = self.dict_lookup(self.top_object, "$top")??;
         let raw_root = match self.dict_lookup(top_dict, "root")? {
             Some(v) => v,
@@ -670,7 +725,11 @@ fn collides_with_sentinel(v: i64) -> bool {
 }
 
 struct RequestTemplateBytes {
-    bytes: Vec<u8>,
+    /// Pre-encoded outer `NSKeyedArchiver` (`encode_data(&inner)`) containing the fixed-width inner
+    /// `AXPTranslatorRequest` verbatim at `inner_range`.
+    outer: Vec<u8>,
+    inner_range: Range<usize>,
+    /// Offsets relative to `inner_range.start` (structurally anchored via `Bplist::parse`).
     pid_offset: usize,
     id_offset: usize,
     is_app_offset: usize,
@@ -687,15 +746,15 @@ impl RequestTemplateBytes {
     ) -> Option<Self> {
         let sentinel = ObjectRef { pid: PID_SENTINEL, id: id_sentinel, is_app: true };
         let params = [("attributes", Param::Ints(attrs.to_vec()))];
-        let bytes = encode_request_dynamic(request_type, attribute, Some(sentinel), &params, client_type);
-        let bp = Bplist::parse(&bytes)?;
+        let inner = encode_request_dynamic(request_type, attribute, Some(sentinel), &params, client_type);
+        let bp = Bplist::parse(&inner)?;
         let (objects_idx, root_idx) = bp.archive_root()?;
         let trans_ref = bp.dict_lookup(root_idx, "translation")??;
         let trans_idx = bp.resolve_uid(objects_idx, trans_ref)?;
 
         let pid_idx = bp.dict_lookup(trans_idx, "pid")??;
         let pid_pos = bp.object_offset(pid_idx)?;
-        if bytes.get(pid_pos) != Some(&0x13) || bytes.get(pid_pos + 1..pid_pos + 9) != Some(&PID_SENTINEL.to_be_bytes())
+        if inner.get(pid_pos) != Some(&0x13) || inner.get(pid_pos + 1..pid_pos + 9) != Some(&PID_SENTINEL.to_be_bytes())
         {
             return None;
         }
@@ -705,15 +764,15 @@ impl RequestTemplateBytes {
         let id_idx = bp.resolve_uid(objects_idx, id_ref)?;
         let id_pos = bp.object_offset(id_idx)?;
         let id_offset = if wide_id {
-            if bytes.get(id_pos) != Some(&0x14)
-                || bytes.get(id_pos + 1..id_pos + 9) != Some(&[0u8; 8])
-                || bytes.get(id_pos + 9..id_pos + 17) != Some(&id_sentinel.to_be_bytes())
+            if inner.get(id_pos) != Some(&0x14)
+                || inner.get(id_pos + 1..id_pos + 9) != Some(&[0u8; 8])
+                || inner.get(id_pos + 9..id_pos + 17) != Some(&id_sentinel.to_be_bytes())
             {
                 return None;
             }
             id_pos + 9
         } else {
-            if bytes.get(id_pos) != Some(&0x13) || bytes.get(id_pos + 1..id_pos + 9) != Some(&id_sentinel.to_be_bytes())
+            if inner.get(id_pos) != Some(&0x13) || inner.get(id_pos + 1..id_pos + 9) != Some(&id_sentinel.to_be_bytes())
             {
                 return None;
             }
@@ -726,19 +785,50 @@ impl RequestTemplateBytes {
             return None;
         }
         let is_app_offset = bp.object_offset(is_app_idx)?;
-        if bytes.get(is_app_offset) != Some(&0x09) {
+        if inner.get(is_app_offset) != Some(&0x09) {
             return None;
         }
 
-        Some(Self { bytes, pid_offset, id_offset, is_app_offset })
+        // Pre-encode the outer `NSData` archive wrapper once and anchor the verbatim inner slice inside it.
+        let outer = encode_data(&inner);
+        let outer_bp = Bplist::parse(&outer)?;
+        let (_, outer_root) = outer_bp.archive_root()?;
+        let inner_range = outer_bp.as_data_range(outer_root)?;
+        if outer.get(inner_range.clone()) != Some(inner.as_slice()) {
+            return None;
+        }
+        let outer_pid = inner_range.start.checked_add(pid_offset)?;
+        let outer_id = inner_range.start.checked_add(id_offset)?;
+        let outer_is_app = inner_range.start.checked_add(is_app_offset)?;
+        if outer.get(outer_pid..outer_pid.checked_add(8)?) != Some(&PID_SENTINEL.to_be_bytes())
+            || outer.get(outer_id..outer_id.checked_add(8)?) != Some(&id_sentinel.to_be_bytes())
+            || outer.get(outer_is_app) != Some(&0x09)
+        {
+            return None;
+        }
+
+        Some(Self { outer, inner_range, pid_offset, id_offset, is_app_offset })
     }
 
-    fn instantiate(&self, o: ObjectRef) -> Vec<u8> {
-        let mut out = self.bytes.clone();
+    fn instantiate_inner(&self, o: ObjectRef) -> Vec<u8> {
+        let mut out = self.outer[self.inner_range.clone()].to_vec();
         out[self.pid_offset..self.pid_offset + 8].copy_from_slice(&o.pid.to_be_bytes());
         out[self.id_offset..self.id_offset + 8].copy_from_slice(&o.id.to_be_bytes());
         out[self.is_app_offset] = if o.is_app { 0x09 } else { 0x08 };
         out
+    }
+
+    fn outer_len(&self) -> usize {
+        self.outer.len()
+    }
+
+    fn write_outer_into(&self, o: ObjectRef, out: &mut Vec<u8>) {
+        let base = out.len();
+        out.extend_from_slice(&self.outer);
+        let inner_base = base + self.inner_range.start;
+        out[inner_base + self.pid_offset..inner_base + self.pid_offset + 8].copy_from_slice(&o.pid.to_be_bytes());
+        out[inner_base + self.id_offset..inner_base + self.id_offset + 8].copy_from_slice(&o.id.to_be_bytes());
+        out[inner_base + self.is_app_offset] = if o.is_app { 0x09 } else { 0x08 };
     }
 }
 
@@ -774,13 +864,39 @@ impl AttrRequestTemplate {
         Some(Self { request_type, attribute, client_type, attrs: attrs.to_vec(), i64_id, u64_id })
     }
 
-    fn instantiate(&self, o: ObjectRef) -> Vec<u8> {
-        if o.id <= i64::MAX as u64 { self.i64_id.instantiate(o) } else { self.u64_id.instantiate(o) }
+    fn select(&self, o: ObjectRef) -> &RequestTemplateBytes {
+        if o.id <= i64::MAX as u64 { &self.i64_id } else { &self.u64_id }
     }
 }
 
 thread_local! {
     static ATTR_TEMPLATES: std::cell::RefCell<Vec<AttrRequestTemplate>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_attr_request_template<R>(
+    request_type: i64,
+    attribute: i64,
+    attrs: &[i64],
+    client_type: i64,
+    f: impl FnOnce(&AttrRequestTemplate) -> R,
+) -> Option<R> {
+    ATTR_TEMPLATES.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(pos) = cache.iter().position(|t| t.matches(request_type, attribute, client_type, attrs)) {
+            if pos > 0 {
+                let tmpl = cache.remove(pos);
+                cache.insert(0, tmpl);
+            }
+            return Some(f(&cache[0]));
+        }
+        let tmpl = AttrRequestTemplate::build(request_type, attribute, client_type, attrs)?;
+        let out = f(&tmpl);
+        if cache.len() >= MAX_TEMPLATE_CACHE {
+            cache.pop();
+        }
+        cache.insert(0, tmpl);
+        Some(out)
+    })
 }
 
 fn try_encode_attr_request_template(
@@ -790,23 +906,27 @@ fn try_encode_attr_request_template(
     attrs: &[i64],
     client_type: i64,
 ) -> Option<Vec<u8>> {
-    ATTR_TEMPLATES.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        if let Some(pos) = cache.iter().position(|t| t.matches(request_type, attribute, client_type, attrs)) {
-            if pos > 0 {
-                let tmpl = cache.remove(pos);
-                cache.insert(0, tmpl);
-            }
-            return Some(cache[0].instantiate(o));
-        }
-        let tmpl = AttrRequestTemplate::build(request_type, attribute, client_type, attrs)?;
-        let out = tmpl.instantiate(o);
-        if cache.len() >= MAX_TEMPLATE_CACHE {
-            cache.pop();
-        }
-        cache.insert(0, tmpl);
-        Some(out)
+    with_attr_request_template(request_type, attribute, attrs, client_type, |tmpl| tmpl.select(o).instantiate_inner(o))
+}
+
+/// Emits the outer `NSKeyedArchiver` (`encode_data(&encode_request(...))`) bytes for an attribute request directly
+/// from the cached combined `bplist00` template, passing `(outer_len, write_into_buf)` to `emit` with zero
+/// intermediate heap allocations. Returns `false` if template caching declines (e.g. sentinel collision), in which
+/// case `emit` is not called.
+pub(crate) fn emit_attr_request_data(
+    request_type: i64,
+    attribute: i64,
+    o: ObjectRef,
+    attrs: &[i64],
+    client_type: i64,
+    emit: impl FnOnce(usize, &dyn Fn(&mut Vec<u8>)),
+) -> bool {
+    with_attr_request_template(request_type, attribute, attrs, client_type, |tmpl| {
+        let bytes = tmpl.select(o);
+        let write = |dst: &mut Vec<u8>| bytes.write_outer_into(o, dst);
+        emit(bytes.outer_len(), &write);
     })
+    .is_some()
 }
 
 /// An archived `AXPTranslatorRequest`, with the keys its `encodeWithCoder:` writes
@@ -1290,5 +1410,213 @@ mod tests {
             assert_eq!(decode(&got).unwrap(), decode(&want).unwrap());
         }
         ATTR_TEMPLATES.with(|c| assert!(c.borrow().len() <= MAX_TEMPLATE_CACHE));
+    }
+
+    #[test]
+    fn combined_outer_attr_request_template_matches_legacy_encoder_byte_for_byte() {
+        let pids: &[i64] = &[0, 1, -1, 39, i32::MAX as i64, i32::MIN as i64, i64::MAX, i64::MIN, PID_SENTINEL];
+        let ids: &[u64] = &[
+            0,
+            1,
+            2,
+            5,
+            u32::MAX as u64,
+            (i64::MAX as u64) - 1,
+            i64::MAX as u64,
+            (i64::MAX as u64) + 1,
+            u64::MAX - 5,
+            u64::MAX,
+            ID64_SENTINEL,
+            ID128_SENTINEL,
+        ];
+        let attr_sets: &[&[i64]] = &[
+            &crate::tree::attr::WALK,
+            &crate::tree::attr::OVERLAY,
+            &crate::tree::attr::TYPING_FIELD,
+            &crate::tree::attr::KEYBOARD_KEY,
+            &[],
+            &[8, 21],
+        ];
+
+        for &attrs in attr_sets {
+            let params = [("attributes", Param::Ints(attrs.to_vec()))];
+            for &pid in pids {
+                for &id in ids {
+                    for is_app in [false, true] {
+                        let o = ObjectRef { pid, id, is_app };
+                        // Emit into a non-empty buffer to exercise `base = out.len()` patching offset math.
+                        let prefix = b"PREFIX:";
+                        let mut buf = prefix.to_vec();
+                        let mut reported_len = None;
+                        let used = emit_attr_request_data(5, 0, o, attrs, 2, |len, write| {
+                            reported_len = Some(len);
+                            write(&mut buf);
+                        });
+                        assert!(used, "non-sentinel attrs={attrs:?} must use combined outer template");
+                        let emitted = &buf[prefix.len()..];
+                        assert_eq!(reported_len, Some(emitted.len()));
+
+                        let expected_legacy = encode_data(&encode_request(5, 0, Some(o), &params, 2));
+                        assert_eq!(
+                            emitted,
+                            expected_legacy.as_slice(),
+                            "combined outer template must match encode_data(&encode_request(...)) byte-for-byte for {o:?} attrs={attrs:?}"
+                        );
+
+                        let expected_dynamic = encode_data(&encode_request_dynamic(5, 0, Some(o), &params, 2));
+                        let Obj::Data(got_inner) = decode(emitted).expect("outer template must decode") else {
+                            panic!("outer template must decode to Obj::Data");
+                        };
+                        let Obj::Data(want_inner) = decode(&expected_dynamic).expect("dynamic outer must decode")
+                        else {
+                            panic!("dynamic outer must decode to Obj::Data");
+                        };
+                        assert_eq!(decode(&got_inner).unwrap(), decode(&want_inner).unwrap());
+                        let got_plist: Value = plist::from_bytes(&got_inner).unwrap();
+                        let want_plist: Value = plist::from_bytes(&want_inner).unwrap();
+                        assert_eq!(got_plist, want_plist);
+
+                        // When both integers serialize at full width without dedup and `is_app` is `true`, the
+                        // combined outer template matches `encode_data(&encode_request_dynamic(...))` byte-for-byte.
+                        let full_width_pid = pid < 0 || pid > i64::from(u32::MAX);
+                        let full_width_id = id > u64::from(u32::MAX);
+                        let distinct = i128::from(pid) != i128::from(id);
+                        if full_width_pid && full_width_id && distinct && is_app {
+                            assert_eq!(
+                                emitted,
+                                expected_dynamic.as_slice(),
+                                "outer byte-for-byte mismatch vs dynamic encoder for {o:?} attrs={attrs:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sentinel collisions in attrs or scalar parameters decline caching without invoking `emit`.
+        let o = ObjectRef { pid: 42, id: 99, is_app: false };
+        for (req_type, attribute, attrs, client_type) in [
+            (5, 0, &[PID_SENTINEL][..], 2),
+            (5, 0, &[ID64_SENTINEL as i64][..], 2),
+            (PID_SENTINEL, 0, &[8][..], 2),
+            (5, ID64_SENTINEL as i64, &[8][..], 2),
+            (5, 0, &[8][..], PID_SENTINEL),
+        ] {
+            let mut called = false;
+            assert!(!emit_attr_request_data(req_type, attribute, o, attrs, client_type, |_, _| called = true));
+            assert!(!called, "emit callback must not run when template caching declines");
+        }
+    }
+
+    #[test]
+    fn decode_root_string_borrows_bplist_and_falls_back_equivalently() {
+        let is_borrowed_within = |cow: &Cow<'_, str>, buf: &[u8]| match cow {
+            Cow::Borrowed(s) => {
+                let ptr = s.as_ptr() as usize;
+                let start = buf.as_ptr() as usize;
+                ptr >= start && ptr + s.len() <= start + buf.len()
+            }
+            Cow::Owned(_) => false,
+        };
+
+        // 1. Direct ASCII root strings borrow directly from the bplist00 input slice.
+        for sel in ["processDataFromRemoteDevice:", "hostAPIVersion", "deviceAPIVersion", ""] {
+            let raw = encode_scalar(Value::String(sel.into()));
+            let got = decode_root_string(&raw).expect("ASCII root string must decode");
+            assert_eq!(got.as_ref(), sel);
+            assert!(is_borrowed_within(&got, &raw), "expected zero-copy borrow for {sel:?}");
+            assert_eq!(decode_root_string_fallback(&raw).as_deref(), Some(sel));
+        }
+
+        // 2. NS.string dictionary (both direct ASCII string and UID-indirect ASCII string) borrows directly.
+        let mut ns_direct = Dictionary::new();
+        ns_direct.insert("$class".into(), Value::Uid(Uid::new(2)));
+        ns_direct.insert("NS.string".into(), Value::String("directSelector:".into()));
+        let ns_direct_bytes = archive(vec![Value::Dictionary(ns_direct), class("NSMutableString")]);
+        let got = decode_root_string(&ns_direct_bytes).unwrap();
+        assert_eq!(got.as_ref(), "directSelector:");
+        assert!(is_borrowed_within(&got, &ns_direct_bytes));
+        assert_eq!(decode_root_string_fallback(&ns_direct_bytes).as_deref(), Some("directSelector:"));
+
+        let mut ns_uid = Dictionary::new();
+        ns_uid.insert("$class".into(), Value::Uid(Uid::new(2)));
+        ns_uid.insert("NS.string".into(), Value::Uid(Uid::new(3)));
+        let ns_uid_bytes =
+            archive(vec![Value::Dictionary(ns_uid), class("NSMutableString"), Value::String("uidSelector:".into())]);
+        let got = decode_root_string(&ns_uid_bytes).unwrap();
+        assert_eq!(got.as_ref(), "uidSelector:");
+        assert!(is_borrowed_within(&got, &ns_uid_bytes));
+        assert_eq!(decode_root_string_fallback(&ns_uid_bytes).as_deref(), Some("uidSelector:"));
+
+        // 3. `$top` without `"root"` key (single custom key) still takes the borrowed fast path.
+        let mut custom_top = Dictionary::new();
+        custom_top.insert("sel".into(), Value::Uid(Uid::new(1)));
+        let mut custom_arch = Dictionary::new();
+        custom_arch.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+        custom_arch.insert("$version".into(), Value::Integer(100_000u64.into()));
+        custom_arch.insert("$top".into(), Value::Dictionary(custom_top));
+        custom_arch.insert(
+            "$objects".into(),
+            Value::Array(vec![Value::String("$null".into()), Value::String("onlyKey:".into())]),
+        );
+        let mut custom_bytes = Vec::new();
+        Value::Dictionary(custom_arch).to_writer_binary(&mut custom_bytes).unwrap();
+        let got = decode_root_string(&custom_bytes).unwrap();
+        assert_eq!(got.as_ref(), "onlyKey:");
+        assert!(is_borrowed_within(&got, &custom_bytes));
+        assert_eq!(decode_root_string_fallback(&custom_bytes).as_deref(), Some("onlyKey:"));
+
+        // 4. UTF-16 bplist00 and XML plist fall back cleanly and return Cow::Owned matching fallback.
+        let utf16 = encode_scalar(Value::String("中文选择器".into()));
+        assert_eq!(probe_root_string(&utf16), None);
+        let got_utf16 = decode_root_string(&utf16).unwrap();
+        assert!(matches!(got_utf16, Cow::Owned(ref s) if s == "中文选择器"));
+        assert_eq!(got_utf16.as_ref(), decode_root_string_fallback(&utf16).unwrap());
+
+        let mut xml_top = Dictionary::new();
+        xml_top.insert("root".into(), Value::String("xmlSel:".into()));
+        let mut xml_arch = Dictionary::new();
+        xml_arch.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+        xml_arch.insert("$version".into(), Value::Integer(100_000u64.into()));
+        xml_arch.insert("$top".into(), Value::Dictionary(xml_top));
+        xml_arch.insert("$objects".into(), Value::Array(vec![Value::String("$null".into())]));
+        let mut xml_bytes = Vec::new();
+        Value::Dictionary(xml_arch).to_writer_xml(&mut xml_bytes).unwrap();
+        assert_eq!(probe_root_string(&xml_bytes), None);
+        let got_xml = decode_root_string(&xml_bytes).unwrap();
+        assert!(matches!(got_xml, Cow::Owned(ref s) if s == "xmlSel:"));
+        assert_eq!(got_xml.as_ref(), decode_root_string_fallback(&xml_bytes).unwrap());
+
+        // 5. `$null`, non-string root, non-array `$objects`, cyclic UID, non-ASCII bytes patched into 0x50 marker,
+        //    and malformed inputs all return `None` consistently with `decode_root_string_fallback`.
+        let null_root = archive(vec![Value::String("$null".into())]);
+        let int_root = encode_scalar(Value::Integer(42u64.into()));
+        let cyclic_uid = archive(vec![Value::Uid(Uid::new(1))]);
+
+        let mut bad_objects_top = Dictionary::new();
+        bad_objects_top.insert("root".into(), Value::String("inline".into()));
+        let mut bad_objects_arch = Dictionary::new();
+        bad_objects_arch.insert("$top".into(), Value::Dictionary(bad_objects_top));
+        bad_objects_arch.insert("$objects".into(), Value::Integer(1u64.into()));
+        let mut bad_objects_bytes = Vec::new();
+        Value::Dictionary(bad_objects_arch).to_writer_binary(&mut bad_objects_bytes).unwrap();
+
+        let mut non_ascii_50 = encode_scalar(Value::String("abcd".into()));
+        let pos = non_ascii_50.windows(4).position(|w| w == b"abcd").unwrap();
+        non_ascii_50[pos..pos + 2].copy_from_slice(&[0xC3, 0xA9]); // valid UTF-8 "é", invalid 7-bit ASCII for 0x50
+
+        for case in [
+            null_root.as_slice(),
+            int_root.as_slice(),
+            cyclic_uid.as_slice(),
+            bad_objects_bytes.as_slice(),
+            non_ascii_50.as_slice(),
+            b"",
+            b"bplist00",
+            &[0u8; 64],
+        ] {
+            assert_eq!(probe_root_string(case), None);
+            assert_eq!(decode_root_string(case).as_deref(), decode_root_string_fallback(case).as_deref());
+        }
     }
 }

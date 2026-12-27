@@ -6,6 +6,7 @@
 //! `wire_channel` via `wire_channel.wrapping_neg()` on even `conversation_index`) or redundant
 //! `ns_keyed_archive` decoding. Invocations and replies reuse idevice's message types.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use idevice::dvt::message::{Aux, AuxValue, Message, MessageHeader, PayloadHeader};
@@ -34,8 +35,8 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// The selector of an invocation
-    pub fn selector(&self) -> Option<String> {
+    /// The selector of an invocation (borrowed directly from `self.data` on the common ASCII `bplist00` path)
+    pub fn selector(&self) -> Option<Cow<'_, str>> {
         if self.msg_type != MSG_INVOCATION || self.data.is_empty() {
             return None;
         }
@@ -108,6 +109,107 @@ async fn read_frame_within<R: AsyncRead + Unpin>(reader: &mut R, limit: usize) -
     }
 }
 
+fn read_le_u32(buf: &[u8], pos: &mut usize) -> Option<u32> {
+    let end = pos.checked_add(4)?;
+    let bytes: [u8; 4] = buf.get(*pos..end)?.try_into().ok()?;
+    *pos = end;
+    Some(u32::from_le_bytes(bytes))
+}
+
+fn read_le_u64(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let end = pos.checked_add(8)?;
+    let bytes: [u8; 8] = buf.get(*pos..end)?.try_into().ok()?;
+    *pos = end;
+    Some(u64::from_le_bytes(bytes))
+}
+
+/// Parses one DTX auxiliary primitive in-place from `buf[*pos..]`, returning `Some(Some(slice))` for
+/// `AuxValue::Array`, `Some(None)` for any other valid primitive, or `None` on malformed/truncated input.
+/// Mirrors `idevice::dvt::message::Aux::parse_primitive` without copying the surrounding aux buffer.
+fn parse_aux_primitive<'a>(buf: &'a [u8], pos: &mut usize) -> Option<Option<&'a [u8]>> {
+    let raw_type = read_le_u32(buf, pos)?;
+    match raw_type & 0xFF {
+        0x01 => {
+            let len = read_le_u32(buf, pos)? as usize;
+            let end = pos.checked_add(len)?;
+            let slice = buf.get(*pos..end)?;
+            std::str::from_utf8(slice).ok()?;
+            *pos = end;
+            Some(None)
+        }
+        0x02 => {
+            let len = read_le_u32(buf, pos)? as usize;
+            let end = pos.checked_add(len)?;
+            let slice = buf.get(*pos..end)?;
+            *pos = end;
+            Some(Some(slice))
+        }
+        0x03 => {
+            let _ = read_le_u32(buf, pos)?;
+            Some(None)
+        }
+        0x06 | 0x09 => {
+            let _ = read_le_u64(buf, pos)?;
+            Some(None)
+        }
+        0x0A => Some(None),
+        _ => None,
+    }
+}
+
+/// Extracts `AuxValue::Array` entries directly from `&p[16..aux_end]` without allocating an intermediate copy of the
+/// entire auxiliary buffer. Mirrors `idevice::dvt::message::Aux::from_bytes` for both modern (`0xF0`) and legacy
+/// wire layouts; returns `None` on malformed input so [`parse`] yields an empty `aux` vec just like `Aux::from_bytes`.
+fn parse_aux_arrays(raw: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if raw.is_empty() {
+        return Some(Vec::new());
+    }
+    if raw.len() < 16 {
+        return None;
+    }
+    if raw[0] == 0xF0 {
+        let mut pos = 8usize; // skip type_and_flags (4B) + unknown_flags (4B)
+        let body_len = usize::try_from(read_le_u64(raw, &mut pos)?).ok()?;
+        let body_end = 16usize.checked_add(body_len)?;
+        let body = raw.get(..body_end)?;
+        let mut arrays = Vec::new();
+        while pos < body_end {
+            let _key = parse_aux_primitive(body, &mut pos)?;
+            if let Some(arr) = parse_aux_primitive(body, &mut pos)? {
+                arrays.push(arr.to_vec());
+            }
+        }
+        return Some(arrays);
+    }
+    let mut pos = 16usize; // skip 16-byte AuxHeader
+    let mut arrays = Vec::new();
+    while pos + 4 <= raw.len() {
+        let aux_type = read_le_u32(raw, &mut pos)?;
+        match aux_type {
+            0x0a => {
+                // PNULL separator — not a user value.
+            }
+            0x0f0 => {
+                // Embedded PrimitiveDictionary block: u32 flags, u64 body_length, [body].
+                let _flags = read_le_u32(raw, &mut pos)?;
+                let body_len = usize::try_from(read_le_u64(raw, &mut pos)?).ok()?;
+                let end = pos.checked_add(body_len)?;
+                if end > raw.len() {
+                    return None;
+                }
+                pos = end;
+            }
+            _ => {
+                pos -= 4;
+                if let Some(arr) = parse_aux_primitive(raw, &mut pos)? {
+                    arrays.push(arr.to_vec());
+                }
+            }
+        }
+    }
+    Some(arrays)
+}
+
 fn parse(identifier: u32, conversation: u32, channel: i32, expects_reply: bool, p: &[u8]) -> std::io::Result<Frame> {
     if p.len() < 16 {
         return Err(std::io::Error::new(
@@ -131,19 +233,7 @@ fn parse(identifier: u32, conversation: u32, channel: i32, expects_reply: bool, 
         )
     })?;
     let aux_end = 16 + aux_len;
-    let mut aux_out = Vec::new();
-    if aux_len > 0
-        && let Ok(aux) = Aux::from_bytes(p[16..aux_end].to_vec())
-    {
-        aux_out = aux
-            .values
-            .into_iter()
-            .filter_map(|v| match v {
-                AuxValue::Array(b) => Some(b),
-                _ => None,
-            })
-            .collect();
-    }
+    let aux_out = if aux_len > 0 { parse_aux_arrays(&p[16..aux_end]).unwrap_or_default() } else { Vec::new() };
     Ok(Frame {
         identifier,
         conversation,
@@ -182,14 +272,19 @@ pub fn invocation(identifier: u32, selector: &str, args: Vec<Vec<u8>>, expects_r
     .serialize()
 }
 
-/// Appends a fire-and-forget `processDataFromHost:` invocation carrying one archived `NSData` argument directly into
-/// `out`, reusing [`PROCESS_DATA_FROM_HOST_SELECTOR`] to avoid per-request selector archiving and temporary frame
-/// allocations during pipelined tree walks. Wire output is byte-for-byte identical to
-/// `invocation(identifier, "processDataFromHost:", vec![arg.to_vec()], false)`.
-pub(crate) fn push_host_data_invocation(out: &mut Vec<u8>, identifier: u32, arg: &[u8]) {
+/// Appends a fire-and-forget `processDataFromHost:` invocation carrying one archived `NSData` argument whose length is
+/// known up front (`arg_len`), writing the argument bytes directly into `out` via `write_arg` with zero intermediate
+/// buffer allocation. Wire output is byte-for-byte identical to
+/// `invocation(identifier, "processDataFromHost:", vec![arg_bytes], false)`.
+pub(crate) fn push_host_data_invocation_with(
+    out: &mut Vec<u8>,
+    identifier: u32,
+    arg_len: usize,
+    write_arg: impl FnOnce(&mut Vec<u8>),
+) {
     let selector = PROCESS_DATA_FROM_HOST_SELECTOR.as_slice();
     // Single AuxValue::Array entry: 4B PNULL marker (0x0a) + 4B Array type (0x02) + 4B len + arg bytes.
-    let values_len = 12usize.checked_add(arg.len()).expect("DTX aux values length overflow");
+    let values_len = 12usize.checked_add(arg_len).expect("DTX aux values length overflow");
     // AuxHeader (16 bytes): buffer_size (496) + 0 + values_len + 0.
     let aux_len = 16usize.checked_add(values_len).expect("DTX aux length overflow");
     let total_len = aux_len.checked_add(selector.len()).expect("DTX payload length overflow");
@@ -199,7 +294,7 @@ pub(crate) fn push_host_data_invocation(out: &mut Vec<u8>, identifier: u32, arg:
     let aux_len_u32 = u32::try_from(aux_len).expect("DTX aux length exceeds u32");
     let total_len_u32 = u32::try_from(total_len).expect("DTX payload length exceeds u32");
     let msg_len_u32 = u32::try_from(msg_len).expect("DTX message length exceeds u32");
-    let arg_len_u32 = u32::try_from(arg.len()).expect("DTX aux arg length exceeds u32");
+    let arg_len_u32 = u32::try_from(arg_len).expect("DTX aux arg length exceeds u32");
 
     out.reserve(32 + msg_len);
     // MessageHeader (32 bytes)
@@ -225,9 +320,19 @@ pub(crate) fn push_host_data_invocation(out: &mut Vec<u8>, identifier: u32, arg:
     out.extend_from_slice(&0x0a_u32.to_le_bytes());
     out.extend_from_slice(&0x02_u32.to_le_bytes());
     out.extend_from_slice(&arg_len_u32.to_le_bytes());
-    out.extend_from_slice(arg);
+    let arg_start = out.len();
+    write_arg(out);
+    assert_eq!(out.len() - arg_start, arg_len, "DTX aux arg writer emitted unexpected byte count");
     // Archived selector payload
     out.extend_from_slice(selector);
+}
+
+/// Appends a fire-and-forget `processDataFromHost:` invocation carrying one archived `NSData` argument directly into
+/// `out`, reusing [`PROCESS_DATA_FROM_HOST_SELECTOR`] to avoid per-request selector archiving and temporary frame
+/// allocations during pipelined tree walks. Wire output is byte-for-byte identical to
+/// `invocation(identifier, "processDataFromHost:", vec![arg.to_vec()], false)`.
+pub(crate) fn push_host_data_invocation(out: &mut Vec<u8>, identifier: u32, arg: &[u8]) {
+    push_host_data_invocation_with(out, identifier, arg.len(), |buf| buf.extend_from_slice(arg));
 }
 
 /// The reply to a message that wants one: an empty acknowledgement, or a return value
@@ -464,6 +569,15 @@ mod tests {
             let mut fast = Vec::new();
             push_host_data_invocation(&mut fast, *id, arg);
             assert_eq!(fast, expected, "pre-encoded frame must match generic invocation byte-for-byte for id={id}");
+
+            let mut via_writer = b"HDR".to_vec();
+            let split = arg.len() / 2;
+            push_host_data_invocation_with(&mut via_writer, *id, arg.len(), |buf| {
+                buf.extend_from_slice(&arg[..split]);
+                buf.extend_from_slice(&arg[split..]);
+            });
+            assert_eq!(&via_writer[3..], expected.as_slice(), "streaming writer mismatch for id={id}");
+
             push_host_data_invocation(&mut batched, *id, arg);
         }
         // Multiple invocations appended directly into one batch buffer decode back in order.
@@ -478,5 +592,210 @@ mod tests {
             assert_eq!(frame.aux, vec![arg.clone()]);
         }
         assert!(cursor.is_empty());
+    }
+
+    #[tokio::test]
+    async fn selector_borrows_from_frame_data_on_bplist_invocations() {
+        let wire = invocation(17, "processDataFromRemoteDevice:", vec![archive::encode_data(b"x")], true);
+        let frame = read_frame(&mut &wire[..]).await.unwrap();
+        let sel = frame.selector().expect("selector must decode");
+        assert_eq!(sel.as_ref(), "processDataFromRemoteDevice:");
+        match sel {
+            Cow::Borrowed(s) => {
+                let ptr = s.as_ptr() as usize;
+                let start = frame.data.as_ptr() as usize;
+                assert!(
+                    ptr >= start && ptr + s.len() <= start + frame.data.len(),
+                    "selector should borrow directly from frame.data"
+                );
+            }
+            Cow::Owned(_) => panic!("expected Cow::Borrowed for ASCII bplist00 invocation selector"),
+        }
+    }
+
+    #[tokio::test]
+    async fn parse_aux_arrays_matches_idevice_aux_across_legacy_modern_and_malformed() {
+        let idevice_arrays = |raw: &[u8]| -> Option<Vec<Vec<u8>>> {
+            Aux::from_bytes(raw.to_vec()).ok().map(|aux| {
+                aux.values
+                    .into_iter()
+                    .filter_map(|v| match v {
+                        AuxValue::Array(b) => Some(b),
+                        _ => None,
+                    })
+                    .collect()
+            })
+        };
+
+        let push_str = |buf: &mut Vec<u8>, ty: u32, s: &[u8]| {
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            buf.extend_from_slice(s);
+        };
+        let push_arr = |buf: &mut Vec<u8>, ty: u32, data: &[u8]| {
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            buf.extend_from_slice(data);
+        };
+        // Non-0xF0 first byte exercises the legacy AuxHeader parser branch (0x01F0 / 496 starts with 0xF0 in LE).
+        let legacy_header = || {
+            let mut b = Vec::new();
+            b.extend_from_slice(&0x0000_0100u32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b
+        };
+        let modern_wrap = |body: &[u8], declared_len: u64, trailing: &[u8]| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&0x0000_00F0u32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&declared_len.to_le_bytes());
+            b.extend_from_slice(body);
+            b.extend_from_slice(trailing);
+            b
+        };
+
+        // 1. Standard serialized Aux (0x01F0 LE header) + legacy (non-0xF0 header) valid cases.
+        let std_aux = Aux::from_values(vec![
+            AuxValue::Array(b"first".to_vec()),
+            AuxValue::String("ignored".into()),
+            AuxValue::U32(7),
+            AuxValue::I64(-9),
+            AuxValue::Double(1.25),
+            AuxValue::Array(Vec::new()),
+            AuxValue::Array(b"second".to_vec()),
+        ])
+        .serialize();
+
+        let mut legacy_mixed = legacy_header();
+        legacy_mixed.extend_from_slice(&0x0au32.to_le_bytes()); // PNULL
+        push_arr(&mut legacy_mixed, 0x02, b"alpha");
+        // Embedded 0x0F0 PrimitiveDictionary skipped verbatim
+        legacy_mixed.extend_from_slice(&0x0f0u32.to_le_bytes());
+        legacy_mixed.extend_from_slice(&0u32.to_le_bytes()); // flags
+        legacy_mixed.extend_from_slice(&6u64.to_le_bytes()); // body_len
+        legacy_mixed.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22]);
+        // High-byte tagged primitives (type_code = raw_type & 0xFF)
+        push_str(&mut legacy_mixed, 0x0201, b"utf8-ok");
+        legacy_mixed.extend_from_slice(&0x010au32.to_le_bytes()); // Null with non-zero upper byte
+        legacy_mixed.extend_from_slice(&0x0003u32.to_le_bytes());
+        legacy_mixed.extend_from_slice(&123u32.to_le_bytes());
+        legacy_mixed.extend_from_slice(&0x0006u32.to_le_bytes());
+        legacy_mixed.extend_from_slice(&(-456i64).to_le_bytes());
+        legacy_mixed.extend_from_slice(&0x0009u32.to_le_bytes());
+        legacy_mixed.extend_from_slice(&3.5f64.to_le_bytes());
+        push_arr(&mut legacy_mixed, 0x0102, b"beta");
+        legacy_mixed.extend_from_slice(&[0xAA, 0xBB, 0xCC]); // <4 trailing bytes ignored by loop condition
+
+        // 2. Modern 0xF0 valid cases: empty body, mixed key/value pairs (including Array key NOT collected) + trailing.
+        let modern_empty = modern_wrap(&[], 0, &[]);
+        let mut modern_body = Vec::new();
+        // Pair 1: Null key -> Array value (collected)
+        modern_body.extend_from_slice(&0x0au32.to_le_bytes());
+        push_arr(&mut modern_body, 0x02, b"mod-1");
+        // Pair 2: Array key -> U32 value (key MUST NOT be collected!)
+        push_arr(&mut modern_body, 0x02, b"key-not-val");
+        modern_body.extend_from_slice(&0x03u32.to_le_bytes());
+        modern_body.extend_from_slice(&99u32.to_le_bytes());
+        // Pair 3: String key -> I64 value
+        push_str(&mut modern_body, 0x01, b"k");
+        modern_body.extend_from_slice(&0x06u32.to_le_bytes());
+        modern_body.extend_from_slice(&(-7i64).to_le_bytes());
+        // Pair 4: Double key -> Array value (collected)
+        modern_body.extend_from_slice(&0x09u32.to_le_bytes());
+        modern_body.extend_from_slice(&2.5f64.to_le_bytes());
+        push_arr(&mut modern_body, 0x02, b"mod-2");
+        let modern_mixed = modern_wrap(&modern_body, modern_body.len() as u64, &[0xFF; 8]);
+
+        // 3. Malformed cases across legacy & modern formats.
+        let mut legacy_bad_utf8 = legacy_header();
+        push_arr(&mut legacy_bad_utf8, 0x02, b"before-error");
+        push_str(&mut legacy_bad_utf8, 0x01, &[0xFF, 0xFE]);
+
+        let mut legacy_trunc_arr = legacy_header();
+        legacy_trunc_arr.extend_from_slice(&0x02u32.to_le_bytes());
+        legacy_trunc_arr.extend_from_slice(&10u32.to_le_bytes());
+        legacy_trunc_arr.extend_from_slice(b"short");
+
+        let mut legacy_unknown = legacy_header();
+        push_arr(&mut legacy_unknown, 0x02, b"before-unknown");
+        legacy_unknown.extend_from_slice(&0x0077u32.to_le_bytes());
+
+        let mut legacy_high_f0 = legacy_header();
+        legacy_high_f0.extend_from_slice(&0x01F0u32.to_le_bytes());
+
+        let mut legacy_f0_oob = legacy_header();
+        legacy_f0_oob.extend_from_slice(&0x0f0u32.to_le_bytes());
+        legacy_f0_oob.extend_from_slice(&0u32.to_le_bytes());
+        legacy_f0_oob.extend_from_slice(&100u64.to_le_bytes());
+
+        let mut legacy_f0_overflow = legacy_header();
+        legacy_f0_overflow.extend_from_slice(&0x0f0u32.to_le_bytes());
+        legacy_f0_overflow.extend_from_slice(&0u32.to_le_bytes());
+        legacy_f0_overflow.extend_from_slice(&u64::MAX.to_le_bytes());
+
+        let mut modern_odd = Vec::new();
+        modern_odd.extend_from_slice(&0x0au32.to_le_bytes()); // key with no value
+        let modern_odd_buf = modern_wrap(&modern_odd, modern_odd.len() as u64, &[]);
+
+        // Modern entry whose declared array length crosses `body_end` into trailing bytes must be rejected!
+        let mut modern_crosses_body_end = Vec::new();
+        modern_crosses_body_end.extend_from_slice(&0x0au32.to_le_bytes());
+        modern_crosses_body_end.extend_from_slice(&0x02u32.to_le_bytes());
+        modern_crosses_body_end.extend_from_slice(&6u32.to_le_bytes());
+        modern_crosses_body_end.extend_from_slice(b"ab");
+        let modern_crosses_buf = modern_wrap(&modern_crosses_body_end, modern_crosses_body_end.len() as u64, b"cdef");
+
+        let cases: &[(&str, Vec<u8>)] = &[
+            ("empty", Vec::new()),
+            ("legacy_header_only", legacy_header()),
+            ("legacy_std", std_aux.clone()),
+            ("legacy_mixed", legacy_mixed.clone()),
+            ("modern_empty", modern_empty),
+            ("modern_mixed", modern_mixed.clone()),
+            ("short_legacy_1", vec![0x00]),
+            ("short_legacy_15", vec![0x00; 15]),
+            ("short_modern_1", vec![0xF0]),
+            ("short_modern_15", vec![0xF0; 15]),
+            ("legacy_bad_utf8", legacy_bad_utf8),
+            ("legacy_trunc_arr", legacy_trunc_arr),
+            ("legacy_unknown", legacy_unknown),
+            ("legacy_high_f0", legacy_high_f0),
+            ("legacy_f0_oob", legacy_f0_oob),
+            ("legacy_f0_overflow", legacy_f0_overflow),
+            ("modern_oob", modern_wrap(&[0u8; 4], 99, &[])),
+            ("modern_overflow", modern_wrap(&[], u64::MAX, &[])),
+            ("modern_odd_pair", modern_odd_buf),
+            ("modern_crosses_body_end", modern_crosses_buf),
+        ];
+
+        for (label, raw) in cases {
+            assert_eq!(
+                parse_aux_arrays(raw),
+                idevice_arrays(raw),
+                "parse_aux_arrays diverged from idevice Aux::from_bytes on case {label}"
+            );
+        }
+
+        // Verify exact extracted slices on the rich valid cases and full `read_frame` integration.
+        assert_eq!(parse_aux_arrays(&std_aux), Some(vec![b"first".to_vec(), Vec::new(), b"second".to_vec()]));
+        assert_eq!(parse_aux_arrays(&legacy_mixed), Some(vec![b"alpha".to_vec(), b"beta".to_vec()]));
+        assert_eq!(parse_aux_arrays(&modern_mixed), Some(vec![b"mod-1".to_vec(), b"mod-2".to_vec()]));
+
+        let sel_bytes = archive::encode_scalar(Value::String("processDataFromRemoteDevice:".into()));
+        for (aux_bytes, expected) in
+            [(&modern_mixed, vec![b"mod-1".to_vec(), b"mod-2".to_vec()]), (&vec![0xF0u8; 15], Vec::new())]
+        {
+            let mut body =
+                payload_header(MSG_INVOCATION, aux_bytes.len() as u32, (aux_bytes.len() + sel_bytes.len()) as u32)
+                    .to_vec();
+            body.extend_from_slice(aux_bytes);
+            body.extend_from_slice(&sel_bytes);
+            let wire = fragment(0, 1, &body);
+            let frame = read_frame(&mut &wire[..]).await.unwrap();
+            assert_eq!(frame.aux, expected);
+            assert_eq!(frame.selector().as_deref(), Some("processDataFromRemoteDevice:"));
+        }
     }
 }

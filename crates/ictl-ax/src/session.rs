@@ -116,17 +116,44 @@ pub struct Response {
 }
 
 impl Response {
-    fn from_obj(o: &Obj) -> Option<Self> {
-        if o.class() != Some("AXPTranslatorResponse") {
+    fn from_obj(o: Obj) -> Option<Self> {
+        let Obj::Object { class, fields } = o else {
+            return None;
+        };
+        if class != "AXPTranslatorResponse" {
             return None;
         }
-        let int = |k| o.field(k).and_then(Obj::as_int).unwrap_or(0) as i64;
+        let mut request_type: Option<i64> = None;
+        let mut notification: Option<i64> = None;
+        let mut error: Option<i64> = None;
+        let mut object: Option<Option<ObjectRef>> = None;
+        let mut result: Option<Obj> = None;
+        for (k, v) in fields {
+            match k.as_str() {
+                "associatedRequestType" if request_type.is_none() => {
+                    request_type = Some(v.as_int().unwrap_or(0) as i64);
+                }
+                "notification" if notification.is_none() => {
+                    notification = Some(v.as_int().unwrap_or(0) as i64);
+                }
+                "error" if error.is_none() => {
+                    error = Some(v.as_int().unwrap_or(0) as i64);
+                }
+                "associatedTranslationObject" if object.is_none() => {
+                    object = Some(tree::object_ref(&v));
+                }
+                "resultData" if result.is_none() => {
+                    result = Some(v);
+                }
+                _ => {}
+            }
+        }
         Some(Self {
-            request_type: int("associatedRequestType"),
-            notification: int("notification"),
-            error: int("error"),
-            object: o.field("associatedTranslationObject").and_then(tree::object_ref),
-            result: o.field("resultData").cloned().unwrap_or(Obj::Null),
+            request_type: request_type.unwrap_or(0),
+            notification: notification.unwrap_or(0),
+            error: error.unwrap_or(0),
+            object: object.flatten(),
+            result: result.unwrap_or(Obj::Null),
         })
     }
 }
@@ -388,6 +415,19 @@ async fn send<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Appends one `ATTRIBUTES` (`request::ATTRIBUTES`) DTX frame directly into `out`, using the cached combined outer
+/// `bplist00` template when available and falling back to dynamic encoding on sentinel collision.
+fn push_attr_request(out: &mut Vec<u8>, id: u32, object: ObjectRef, attrs: &[i64]) {
+    if archive::emit_attr_request_data(request::ATTRIBUTES, 0, object, attrs, CLIENT_TYPE, |len, write| {
+        dtx::push_host_data_invocation_with(out, id, len, write);
+    }) {
+        return;
+    }
+    let params = [("attributes", Param::Ints(attrs.to_vec()))];
+    let req = archive::encode_request(request::ATTRIBUTES, 0, Some(object), &params, CLIENT_TYPE);
+    dtx::push_host_data_invocation(out, id, &archive::encode_data(&req));
+}
+
 /// The reply a message that wants one gets: `hostAPIVersion` is answered, anything else acknowledged
 fn answer(frame: &Frame, selector: Option<&str>) -> Option<Vec<u8>> {
     if !frame.expects_reply {
@@ -615,7 +655,7 @@ async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
         };
         #[cfg(test)]
         stats.full_decodes.fetch_add(1, Ordering::Relaxed);
-        let Some(r) = archive::decode(inner).ok().as_ref().and_then(Response::from_obj) else { continue };
+        let Some(r) = archive::decode(inner).ok().and_then(Response::from_obj) else { continue };
         tracing::debug!(
             "remoteAXService: response to request type {}, notification {}, error {}, result {}",
             r.request_type,
@@ -803,10 +843,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         let (mut rx, flight) = self.start()?;
         let mut closed = self.closed.clone();
         let r = async {
-            let body = archive::encode_data(&archive::encode_request(request_type, 0, object, params, CLIENT_TYPE));
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let mut msg = Vec::new();
-            dtx::push_host_data_invocation(&mut msg, id, &body);
+            let used_template = if let (Some(o), [("attributes", Param::Ints(attrs))]) = (object, params) {
+                archive::emit_attr_request_data(request_type, 0, o, attrs, CLIENT_TYPE, |len, write| {
+                    dtx::push_host_data_invocation_with(&mut msg, id, len, write);
+                })
+            } else {
+                false
+            };
+            if !used_template {
+                let body = archive::encode_data(&archive::encode_request(request_type, 0, object, params, CLIENT_TYPE));
+                dtx::push_host_data_invocation(&mut msg, id, &body);
+            }
             let per_write = tokio::time::Instant::now() + WRITE_TIMEOUT;
             let write_deadline = per_write.min(deadline);
             let write_budget = write_deadline.saturating_duration_since(started_tokio);
@@ -980,7 +1029,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         }
         let (mut rx, flight) = self.start()?;
         let mut closed = self.closed.clone();
-        let params = [("attributes", Param::Ints(attrs.to_vec()))];
         let mut pending: PendingMap<usize> = PendingMap::new();
         let mut write_buf = Vec::new();
         let mut slots: Vec<Option<(Element, Vec<ObjectRef>)>> = vec![None; objects.len()];
@@ -989,9 +1037,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             if !seen.insert((o.pid, o.id)) {
                 continue;
             }
-            let req = archive::encode_request(request::ATTRIBUTES, 0, Some(o), &params, CLIENT_TYPE);
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            dtx::push_host_data_invocation(&mut write_buf, id, &archive::encode_data(&req));
+            push_attr_request(&mut write_buf, id, o, attrs);
             pending.insert(o, idx);
         }
         if pending.is_empty() {
@@ -1155,7 +1202,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
 
         let (mut rx, flight) = self.start()?;
         let mut closed = self.closed.clone();
-        let params = [("attributes", Param::Ints(walk_attrs.to_vec()))];
         let mut pending: PendingMap<(usize, Option<ObjectRef>)> = PendingMap::new();
         let mut write_buf = Vec::new();
         let mut stop_dispatch = false;
@@ -1185,10 +1231,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                             write_buf.clear();
                             for _ in 0..to_send {
                                 let Some((o, depth, parent)) = frontier.pop_front() else { break };
-                                let req =
-                                    archive::encode_request(request::ATTRIBUTES, 0, Some(o), &params, CLIENT_TYPE);
                                 let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                                dtx::push_host_data_invocation(&mut write_buf, id, &archive::encode_data(&req));
+                                push_attr_request(&mut write_buf, id, o, walk_attrs);
                                 pending.insert(o, (depth, parent));
                             }
                             let write_started = Instant::now();
@@ -1318,9 +1362,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                         if recheck_pending.contains(parent) {
                             continue;
                         }
-                        let req = archive::encode_request(request::ATTRIBUTES, 0, Some(parent), &params, CLIENT_TYPE);
                         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                        dtx::push_host_data_invocation(&mut write_buf, id, &archive::encode_data(&req));
+                        push_attr_request(&mut write_buf, id, parent, walk_attrs);
                         recheck_pending.insert(parent, ());
                     }
                     let count = recheck_pending.len() as u32;
@@ -3394,5 +3437,147 @@ mod tests {
             other => panic!("expected Attributes reply timeout, got {other:?}"),
         }
         assert!(elapsed2 >= Duration::from_millis(120) && elapsed2 < Duration::from_secs(1), "{elapsed2:?}");
+    }
+
+    #[tokio::test]
+    async fn push_attr_request_matches_generic_dtx_invocation_byte_for_byte() {
+        const SENTINEL_COLLIDING: [i64; 2] = [-0x517C_C1B7_2722_0A95, 8];
+        let attr_sets: &[&[i64]] =
+            &[&attr::WALK, &attr::OVERLAY, &attr::TYPING_FIELD, &attr::KEYBOARD_KEY, &SENTINEL_COLLIDING];
+        let pids = [0i64, -1, 39, i64::MIN, i64::MAX];
+        let ids = [0u64, 1, i64::MAX as u64, (i64::MAX as u64) + 1, u64::MAX];
+        let msg_ids = [0u32, 4, u32::MAX];
+
+        let mut batched = Vec::new();
+        let mut expected_count = 0usize;
+        for &attrs in attr_sets {
+            let params = [("attributes", Param::Ints(attrs.to_vec()))];
+            for &pid in &pids {
+                for &oid in &ids {
+                    for is_app in [false, true] {
+                        let o = ObjectRef { pid, id: oid, is_app };
+                        let msg_id = msg_ids[expected_count % msg_ids.len()];
+                        let expected = dtx::invocation(
+                            msg_id,
+                            "processDataFromHost:",
+                            vec![archive::encode_data(&archive::encode_request(
+                                request::ATTRIBUTES,
+                                0,
+                                Some(o),
+                                &params,
+                                CLIENT_TYPE,
+                            ))],
+                            false,
+                        );
+                        let mut got = Vec::new();
+                        push_attr_request(&mut got, msg_id, o, attrs);
+                        assert_eq!(
+                            got, expected,
+                            "push_attr_request must match generic dtx::invocation byte-for-byte for {o:?} attrs={attrs:?}"
+                        );
+                        if expected_count < 16 {
+                            push_attr_request(&mut batched, msg_id, o, attrs);
+                        }
+                        expected_count += 1;
+                    }
+                }
+            }
+        }
+
+        // Verify batched frames decode back cleanly in order.
+        let mut cursor = &batched[..];
+        for i in 0..16 {
+            let frame = dtx::read_frame(&mut cursor).await.unwrap();
+            assert_eq!(frame.identifier, msg_ids[i % msg_ids.len()]);
+            assert_eq!(frame.selector().as_deref(), Some("processDataFromHost:"));
+            assert_eq!(frame.aux.len(), 1);
+            let Obj::Data(inner) = archive::decode(&frame.aux[0]).unwrap() else {
+                panic!("aux[0] must decode to Obj::Data");
+            };
+            let decoded = archive::decode(&inner).unwrap();
+            assert_eq!(decoded.class(), Some("AXPTranslatorRequest"));
+            assert_eq!(decoded.field("requestType"), Some(&Obj::Int(i128::from(request::ATTRIBUTES))));
+        }
+        assert!(cursor.is_empty());
+    }
+
+    #[test]
+    fn response_from_obj_moves_result_data_without_cloning() {
+        // Non-object or non-AXPTranslatorResponse classes return None.
+        assert!(Response::from_obj(Obj::Null).is_none());
+        assert!(Response::from_obj(Obj::Dict(Vec::new())).is_none());
+        assert!(Response::from_obj(Obj::Object { class: "SomeOtherClass".into(), fields: Vec::new() }).is_none());
+
+        // Missing fields default to 0 / None / Obj::Null.
+        let empty = Response::from_obj(Obj::Object { class: "AXPTranslatorResponse".into(), fields: Vec::new() })
+            .expect("empty AXPTranslatorResponse must parse");
+        assert_eq!((empty.request_type, empty.notification, empty.error), (0, 0, 0));
+        assert_eq!(empty.object, None);
+        assert_eq!(empty.result, Obj::Null);
+
+        // Duplicate keys preserve first-wins semantics even when the first duplicate has an invalid type.
+        let valid_trans = Obj::Object {
+            class: "AXPTranslationObject".into(),
+            fields: vec![
+                ("pid".into(), Obj::Int(42)),
+                ("objectID".into(), Obj::Int(99)),
+                ("isApplicationElement".into(), Obj::Bool(true)),
+            ],
+        };
+        let dup = Response::from_obj(Obj::Object {
+            class: "AXPTranslatorResponse".into(),
+            fields: vec![
+                ("associatedRequestType".into(), Obj::Str("not-an-int".into())),
+                ("associatedRequestType".into(), Obj::Int(request::ATTRIBUTES as i128)),
+                ("notification".into(), Obj::Int(7)),
+                ("notification".into(), Obj::Int(99)),
+                ("error".into(), Obj::Int(3)),
+                ("error".into(), Obj::Int(0)),
+                ("associatedTranslationObject".into(), Obj::Null),
+                ("associatedTranslationObject".into(), valid_trans),
+                ("resultData".into(), Obj::Str("first".into())),
+                ("resultData".into(), Obj::Str("second".into())),
+            ],
+        })
+        .unwrap();
+        assert_eq!(dup.request_type, 0, "first associatedRequestType (non-int) must win");
+        assert_eq!(dup.notification, 7);
+        assert_eq!(dup.error, 3);
+        assert_eq!(dup.object, None, "first associatedTranslationObject (Null) must win");
+        assert_eq!(dup.result, Obj::Str("first".into()));
+
+        // Moving `resultData` preserves exact heap buffer pointers for Data, Str, and Array (zero cloning).
+        let payload_bytes = vec![0x5Au8; 4096];
+        let data_ptr = payload_bytes.as_ptr();
+        let data_resp = Response::from_obj(Obj::Object {
+            class: "AXPTranslatorResponse".into(),
+            fields: vec![
+                ("associatedRequestType".into(), Obj::Int(request::ATTRIBUTES as i128)),
+                ("resultData".into(), Obj::Data(payload_bytes)),
+            ],
+        })
+        .unwrap();
+        let Obj::Data(moved_bytes) = data_resp.result else { panic!("expected Obj::Data") };
+        assert_eq!(moved_bytes.as_ptr(), data_ptr, "Obj::Data buffer must be moved, not cloned");
+
+        let payload_str = String::from("zero-copy-label-payload");
+        let str_ptr = payload_str.as_ptr();
+        let str_resp = Response::from_obj(Obj::Object {
+            class: "AXPTranslatorResponse".into(),
+            fields: vec![("resultData".into(), Obj::Str(payload_str))],
+        })
+        .unwrap();
+        let Obj::Str(moved_str) = str_resp.result else { panic!("expected Obj::Str") };
+        assert_eq!(moved_str.as_ptr(), str_ptr, "Obj::Str buffer must be moved, not cloned");
+
+        let payload_arr = vec![Obj::Int(1), Obj::Int(2), Obj::Int(3)];
+        let arr_ptr = payload_arr.as_ptr();
+        let arr_resp = Response::from_obj(Obj::Object {
+            class: "AXPTranslatorResponse".into(),
+            fields: vec![("resultData".into(), Obj::Array(payload_arr))],
+        })
+        .unwrap();
+        let Obj::Array(moved_arr) = arr_resp.result else { panic!("expected Obj::Array") };
+        assert_eq!(moved_arr.as_ptr(), arr_ptr, "Obj::Array buffer must be moved, not cloned");
     }
 }

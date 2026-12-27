@@ -259,8 +259,11 @@ impl Daemon {
             return Ok(bid);
         }
         g.dev.invalidate_apps();
-        let mut all = self.list_apps(g, false).await?;
-        all.extend(self.list_apps(g, true).await?);
+        let user = self.list_apps(g, false).await?;
+        let system = self.list_apps(g, true).await?;
+        let mut all = Vec::with_capacity(user.len() + system.len());
+        all.extend_from_slice(&user);
+        all.extend_from_slice(&system);
         let bid = uninstall_target(app, &all)?;
         if is_wda_runner(&bid, g.persisted.wda_bundle.as_deref()) {
             return Err(ictl_l10n::trf!(

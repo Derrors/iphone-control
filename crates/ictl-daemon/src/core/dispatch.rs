@@ -1142,7 +1142,7 @@ impl Daemon {
             }
             Request::Keys { keys } => self.keys(g, keys).await.map(|()| String::new()),
             Request::ListApps { include_system } => self.list_apps(g, include_system).await.map(|a| {
-                let visible: Vec<&ictl_device::AppInfo> = ictl_device::apps::visible_apps(&a).collect();
+                let visible: Vec<&ictl_device::AppInfo> = ictl_device::apps::visible_apps(a.as_ref()).collect();
                 let apps = visible
                     .iter()
                     .map(|a| crate::protocol::AppData { name: a.name.clone(), bundle_id: a.bundle_id.clone() })
@@ -1150,13 +1150,15 @@ impl Daemon {
                 data = Some(crate::protocol::Data::Apps { apps });
                 visible.iter().map(|a| format!("{}\t{}", a.name, a.bundle_id)).collect::<Vec<_>>().join("\n")
             }),
-            Request::LaunchApp { app } => self.launch_app(g, &app).await.map(|(t, alert)| {
-                outcome.alert_reported = alert;
+            Request::LaunchApp { app } => self.launch_app(g, &app).await.map(|(t, flags)| {
+                outcome.alert_reported = flags.alert_reported;
+                outcome.alert_checked = flags.alert_checked;
                 t
             }),
             Request::TerminateApp { app } => self.terminate_app(g, &app).await,
-            Request::OpenUrl { url } => self.open_url(g, &url).await.map(|(t, alert)| {
-                outcome.alert_reported = alert;
+            Request::OpenUrl { url } => self.open_url(g, &url).await.map(|(t, flags)| {
+                outcome.alert_reported = flags.alert_reported;
+                outcome.alert_checked = flags.alert_checked;
                 t
             }),
             Request::Settle { max_ms } => self.settle(g, Duration::from_millis(max_ms)).await,

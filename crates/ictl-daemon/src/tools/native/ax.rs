@@ -975,13 +975,31 @@ impl Daemon {
     /// elements walked) or SpringBoard itself when SpringBoard is in front. Reports system alerts only; app-owned
     /// `UIAlertController` dialogs are reported by settle's `alert_note(&tree)`.
     pub(crate) async fn native_alert(&self, g: &mut Inner) -> crate::error::Result<(String, Option<String>)> {
+        self.native_alert_report(g).await.map(|r| (r.text, r.alert))
+    }
+
+    /// Like [`Self::native_alert`], also reporting whether the underlying alert snapshot and rendered tree completed
+    /// without truncation or unreadable overlays (`complete`), so callers only mark `Outcome::alert_checked` when no
+    /// alert could have been missed due to an incomplete read.
+    pub(crate) async fn native_alert_report(&self, g: &mut Inner) -> crate::error::Result<AlertCheckResult> {
         let screen = self.ax_alert_snapshot(g, self.ax_wait()).await?;
         let tree = self.snapshot_tree(g, &screen).await?;
-        Ok(match tree.alert().map(|a| a.label.clone()).filter(|l| !l.is_empty()) {
+        let complete = screen.overlays_complete && !tree.incomplete;
+        let (text, alert) = match tree.alert().map(|a| a.label.clone()).filter(|l| !l.is_empty()) {
             Some(text) => (alert_msg(&text), Some(text)),
             None => (String::new(), None),
-        })
+        };
+        Ok(AlertCheckResult { text, alert, complete })
     }
+}
+
+/// Native system-alert check result carrying completeness so callers only skip follow-up MCP `AlertCheck` calls when
+/// the alert read succeeded with full overlay/tree coverage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AlertCheckResult {
+    pub(crate) text: String,
+    pub(crate) alert: Option<String>,
+    pub(crate) complete: bool,
 }
 
 pub(super) trait OverlaysOrOps {
@@ -1151,10 +1169,11 @@ pub(super) fn next_sparse_pid(
 }
 
 /// Matches foreground process `(pid, exe)` against `dev`'s cached installed-app lists (borrowing in-place without
-/// cloning, and including hidden system services such as `PDUIApp`), with a bounded refresh cooldown
+/// cloning, and including hidden system services such as `PDUIApp`), with a zero-RPC SpringBoard fast path, User-first
+/// lazy loading (avoiding `installation_proxy` system-app fetches for user apps), and a bounded refresh cooldown
 /// ([`crate::core::AppsRefreshCooldown::REFRESH_COOLDOWN`]) for processes absent from `installation_proxy`
 /// (such as `CoreAuthUI`).
-pub(super) async fn resolve_bundle_for_exe<F>(
+pub(in crate::tools) async fn resolve_bundle_for_exe<F>(
     dev: &mut crate::core::PerDevice,
     pid: i64,
     exe: &str,
@@ -1164,22 +1183,30 @@ pub(super) async fn resolve_bundle_for_exe<F>(
 where
     F: AsyncFnMut(bool) -> crate::error::Result<Vec<ictl_device::AppInfo>>,
 {
+    // Zero-RPC fast path: SpringBoard is identified directly by executable path without listing installed apps.
+    if let Some(b) = apps::bundle_of_process(exe, std::iter::empty()) {
+        dev.bundles.insert(pid, b.clone());
+        return Ok(b);
+    }
     let mut refreshed = false;
     loop {
-        let had_cached = dev.has_cached_apps();
-        // the user's apps first: a system app never shares their paths, but this keeps the order of resolve
-        dev.ensure_apps(false, &mut fetch_apps).await?;
-        dev.ensure_apps(true, &mut fetch_apps).await?;
-        let user = dev.cached_apps(false).unwrap_or(&[]);
-        let system = dev.cached_apps(true).unwrap_or(&[]);
-        if let Some(b) = apps::bundle_of_process(exe, user.iter().chain(system.iter())) {
+        let had_user = dev.cached_apps(false).is_some();
+        let had_system = dev.cached_apps(true).is_some();
+        // Check user apps first; only pull the much slower system-app list on a miss.
+        let user = dev.ensure_apps(false, &mut fetch_apps).await?;
+        if let Some(b) = apps::bundle_of_process(exe, user) {
             dev.bundles.insert(pid, b.clone());
             return Ok(b);
         }
-        // Installed since the cached list was read: clear at most once per `REFRESH_COOLDOWN` when at least one
-        // cached list was used, so unlisted system UI helpers (e.g. CoreAuthUI) cannot cause repeated full fetches
-        // while externally installed apps are picked up within at most `REFRESH_COOLDOWN`.
-        if had_cached && !refreshed && dev.try_refresh_apps(now) {
+        let system = dev.ensure_apps(true, &mut fetch_apps).await?;
+        if let Some(b) = apps::bundle_of_process(exe, system) {
+            dev.bundles.insert(pid, b.clone());
+            return Ok(b);
+        }
+        // Installed since the cached list was read: refresh only the bucket(s) that came from cache, at most once per
+        // `REFRESH_COOLDOWN`, so unlisted system UI helpers (e.g. CoreAuthUI) cannot cause repeated full fetches while
+        // externally installed apps are picked up within at most `REFRESH_COOLDOWN`.
+        if (had_user || had_system) && !refreshed && dev.try_refresh_apps_buckets(now, had_user, had_system) {
             refreshed = true;
             continue;
         }

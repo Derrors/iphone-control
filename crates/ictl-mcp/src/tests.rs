@@ -1013,6 +1013,75 @@ async fn silent_device_switch_blocks_actions_until_observed_or_selected() {
     tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
 }
 
+#[tokio::test]
+async fn alert_checked_outcome_skips_redundant_alert_check_in_single_and_batch_calls() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let _dir = tempfile::tempdir_in(ictl_fs::tmp_root()).unwrap();
+    let socket = _dir.path().join("s.sock");
+    let listener = ictl_protocol::ipc::Listener::bind(&socket).unwrap();
+    let server = McpServer::new(socket.clone(), false, None);
+    let call = |name: &'static str, arguments: Value| {
+        let req = CallToolRequestParams::new(name).with_arguments(args(arguments));
+        let server = &server;
+        async move {
+            let CallToolResponse::Complete(result) = server.call_tool_inner(req).await.unwrap() else { panic!() };
+            result
+        }
+    };
+    let checked = protocol::Outcome { alert_checked: true, ..Default::default() };
+    let unchecked = protocol::Outcome::default();
+    let snap =
+        || Response::text(json!({"device": {"udid": "PHONE-A", "name": "iPhone"}, "endpoint_id": "usb:1"}).to_string());
+    let daemon = async {
+        // Expected daemon requests in exact order (each action first queries `daemon` for session device binding):
+        // 1. iphone_launch_app (alert_checked=true)  -> NO trailing alert_check
+        // 2. iphone_launch_app (alert_checked=false) -> MUST send trailing alert_check
+        // 3. iphone_open_url   (alert_checked=true)  -> NO trailing alert_check
+        // 4. iphone_batch ending with launch_app (alert_checked=true)  -> NO trailing alert_check
+        // 5. iphone_batch ending with launch_app (alert_checked=false) -> MUST send trailing alert_check
+        let exchanges = [
+            ("daemon", snap()),
+            ("launch_app", Response::text_with("Launched A", checked)),
+            ("daemon", snap()),
+            ("launch_app", Response::text_with("Launched B", unchecked)),
+            ("alert_check", Response::text("")),
+            ("daemon", snap()),
+            ("open_url", Response::text_with("Opened URL", checked)),
+            ("daemon", snap()),
+            ("launch_app", Response::text_with("Batch launched A", checked)),
+            ("daemon", snap()),
+            ("launch_app", Response::text_with("Batch launched B", unchecked)),
+            ("alert_check", Response::text("")),
+        ];
+        for (expected_op, reply) in exchanges {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let op = if req["op"] == protocol::ON_ENDPOINT {
+                req["request"]["op"].as_str().unwrap()
+            } else {
+                req["op"].as_str().unwrap()
+            };
+            assert_eq!(op, expected_op, "unexpected daemon request: {req}");
+            peer.write_all(format!("{}\n", json!(reply)).as_bytes()).await.unwrap();
+        }
+    };
+    let client = async {
+        let r1 = call("iphone_launch_app", json!({"app": "com.example.a"})).await;
+        assert_ne!(r1.is_error, Some(true));
+        let r2 = call("iphone_launch_app", json!({"app": "com.example.b"})).await;
+        assert_ne!(r2.is_error, Some(true));
+        let r3 = call("iphone_open_url", json!({"url": "https://example.com"})).await;
+        assert_ne!(r3.is_error, Some(true));
+        let r4 = call("iphone_batch", json!({"steps": [{"tool": "iphone_launch_app", "app": "com.example.a"}]})).await;
+        assert_ne!(r4.is_error, Some(true));
+        let r5 = call("iphone_batch", json!({"steps": [{"tool": "iphone_launch_app", "app": "com.example.b"}]})).await;
+        assert_ne!(r5.is_error, Some(true));
+    };
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
+}
+
 #[test]
 fn http_service_configures_extended_session_and_sse_keep_alive() {
     let svc = http_service(PathBuf::from("/tmp/ictl-test.sock"));

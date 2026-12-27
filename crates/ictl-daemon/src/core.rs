@@ -140,7 +140,7 @@ pub(crate) struct PerDevice {
     /// 最近一次经本进程锁屏的时间（自动解锁要等锁屏过渡走完，见 [`crate::tools::LOCK_SETTLE`]）
     pub last_lock: Option<Instant>,
     /// 已缓存的已安装 App 列表（`false` 用户 / `true` 系统），所有读写与清空收口到 [`PerDevice`] 方法，避免绕过刷新冷却
-    apps: HashMap<bool, Vec<AppInfo>>,
+    apps: HashMap<bool, Arc<[AppInfo]>>,
     /// Log capture for `AppLogs` (developer tools), started by the first request
     pub log_capture: Option<crate::devtools::Capture>,
     /// HID 粘贴前存下的剪贴板和粘贴的时间，等着写回（[`Daemon::restore_pasteboard`]）
@@ -178,7 +178,7 @@ impl PerDevice {
     }
 
     pub(crate) fn cached_apps(&self, include_system: bool) -> Option<&[AppInfo]> {
-        self.apps.get(&include_system).map(Vec::as_slice)
+        self.apps.get(&include_system).map(Arc::as_ref)
     }
 
     pub(crate) fn has_cached_apps(&self) -> bool {
@@ -187,7 +187,7 @@ impl PerDevice {
 
     #[cfg(test)]
     pub(crate) fn insert_apps(&mut self, include_system: bool, apps: Vec<AppInfo>) {
-        self.apps.insert(include_system, apps);
+        self.apps.insert(include_system, Arc::from(apps));
     }
 
     #[cfg(test)]
@@ -202,9 +202,26 @@ impl PerDevice {
     {
         if let std::collections::hash_map::Entry::Vacant(entry) = self.apps.entry(include_system) {
             let fetched = fetch(include_system).await?;
-            entry.insert(fetched);
+            entry.insert(Arc::from(fetched));
         }
-        Ok(self.apps.get(&include_system).map(Vec::as_slice).unwrap_or(&[]))
+        Ok(self.apps.get(&include_system).map(Arc::as_ref).unwrap_or(&[]))
+    }
+
+    /// Like [`Self::ensure_apps`], returning a cheaply cloned `Arc<[AppInfo]>` so callers can hold user and system
+    /// lists together without cloning every `AppInfo`.
+    pub(crate) async fn ensure_apps_arc<F>(
+        &mut self,
+        include_system: bool,
+        fetch: F,
+    ) -> crate::error::Result<Arc<[AppInfo]>>
+    where
+        F: AsyncFnOnce(bool) -> crate::error::Result<Vec<AppInfo>>,
+    {
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.apps.entry(include_system) {
+            let fetched = fetch(include_system).await?;
+            entry.insert(Arc::from(fetched));
+        }
+        Ok(self.apps.get(&include_system).map(Arc::clone).unwrap_or_else(|| Arc::from([])))
     }
 
     /// Clears cached installed-app lists, the miss-refresh cooldown, and negative name-resolution entries
@@ -240,13 +257,24 @@ impl PerDevice {
 
     /// Clears cached app lists for a single miss-triggered refresh if [`AppsRefreshCooldown::REFRESH_COOLDOWN`] has
     /// elapsed, preserving the newly recorded cooldown timestamp so repeated misses stay throttled.
+    #[cfg(test)]
     pub(crate) fn try_refresh_apps(&mut self, now: Instant) -> bool {
-        if self.apps_refresh_cooldown.try_start_refresh(now) {
-            self.apps.clear();
-            true
-        } else {
-            false
+        self.try_refresh_apps_buckets(now, true, true)
+    }
+
+    /// Clears only the stale app buckets (`clear_user`, `clear_system`) for a single miss-triggered refresh if
+    /// [`AppsRefreshCooldown::REFRESH_COOLDOWN`] has elapsed, preserving any bucket just fetched fresh in the same call.
+    pub(crate) fn try_refresh_apps_buckets(&mut self, now: Instant, clear_user: bool, clear_system: bool) -> bool {
+        if (!clear_user && !clear_system) || !self.apps_refresh_cooldown.try_start_refresh(now) {
+            return false;
         }
+        if clear_user {
+            self.apps.remove(&false);
+        }
+        if clear_system {
+            self.apps.remove(&true);
+        }
+        true
     }
 }
 

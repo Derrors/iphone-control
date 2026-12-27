@@ -1142,7 +1142,9 @@ async fn native_launch_closes_ax_and_waits_launch_quiet_before_polling() {
         CloseAx,
         LaunchForeground,
         Sleep(Duration),
-        Frontmost(Duration),
+        FrontmostPid(Duration),
+        RecordBundlePid(i64, String),
+        BundleOfPid(i64),
         Alert,
     }
 
@@ -1150,8 +1152,10 @@ async fn native_launch_closes_ax_and_waits_launch_quiet_before_polling() {
         base: Instant,
         elapsed: Duration,
         launch_dur: Duration,
-        fronts: VecDeque<Option<String>>,
-        alert: Option<String>,
+        launched_pid: u64,
+        front_pids: VecDeque<i64>,
+        bundles: Vec<(i64, String)>,
+        alert: crate::error::Result<AlertProbe>,
         events: Vec<Ev>,
     }
 
@@ -1167,20 +1171,32 @@ async fn native_launch_closes_ax_and_waits_launch_quiet_before_polling() {
     }
 
     impl NativeLaunchOps for &mut FakeLaunchOps {
-        async fn launch_foreground(&mut self) -> crate::error::Result<()> {
+        async fn launch_foreground(&mut self) -> crate::error::Result<u64> {
             self.events.push(Ev::LaunchForeground);
             self.elapsed += self.launch_dur;
-            Ok(())
+            Ok(self.launched_pid)
         }
 
-        async fn frontmost_bundle(&mut self) -> crate::error::Result<Option<String>> {
-            self.events.push(Ev::Frontmost(self.elapsed));
-            Ok(self.fronts.pop_front().unwrap_or(None))
+        async fn frontmost_pid(&mut self) -> crate::error::Result<i64> {
+            self.events.push(Ev::FrontmostPid(self.elapsed));
+            Ok(self.front_pids.pop_front().unwrap_or(0))
         }
 
-        async fn alert(&mut self) -> Option<String> {
+        fn record_bundle_pid(&mut self, pid: i64, bundle_id: &str) {
+            self.events.push(Ev::RecordBundlePid(pid, bundle_id.to_owned()));
+        }
+
+        async fn bundle_of_pid(&mut self, pid: i64) -> Option<String> {
+            self.events.push(Ev::BundleOfPid(pid));
+            self.bundles.iter().find(|(p, _)| *p == pid).map(|(_, b)| b.clone())
+        }
+
+        async fn alert(&mut self) -> crate::error::Result<AlertProbe> {
             self.events.push(Ev::Alert);
-            self.alert.clone()
+            match &self.alert {
+                Ok(p) => Ok(p.clone()),
+                Err(e) => Err(e.to_string().into()),
+            }
         }
 
         fn now(&self) -> Instant {
@@ -1188,77 +1204,196 @@ async fn native_launch_closes_ax_and_waits_launch_quiet_before_polling() {
         }
     }
 
-    // 1. Target app reaches foreground on first poll after LAUNCH_QUIET (860 ms waited AFTER launch_foreground
-    //    returns): close_ax -> launch_foreground -> sleep full LAUNCH_QUIET -> frontmost -> alert.
+    // 1. Target app reaches foreground on first poll with matching `launched_pid`:
+    //    close_ax -> launch_foreground -> sleep full LAUNCH_QUIET -> frontmost_pid -> record_bundle_pid
+    //    (ZERO bundle_of_pid / process-list / app-list lookups!) -> alert -> Foreground + alert_checked=true.
     assert_eq!(HOME_ANIMATION, Duration::from_millis(600));
     assert_eq!(LAUNCH_QUIET, Duration::from_millis(860));
     let mut ops = FakeLaunchOps {
         base: Instant::now(),
         elapsed: Duration::ZERO,
         launch_dur: Duration::from_millis(45),
-        fronts: VecDeque::from([Some("com.apple.mobiletimer".into())]),
-        alert: None,
+        launched_pid: 512,
+        front_pids: VecDeque::from([512]),
+        bundles: Vec::new(),
+        alert: Ok(AlertProbe { alert: None, complete: true }),
         events: Vec::new(),
     };
     let r = run_native_launch("com.apple.mobiletimer", &mut ops).await.unwrap();
-    assert!(matches!(r, ictl_wda::Launch::Foreground), "{r:?}");
+    assert_eq!(r, LaunchOutcome { launch: ictl_wda::Launch::Foreground, alert_checked: true });
     assert_eq!(
         ops.events,
         vec![
             Ev::CloseAx,
             Ev::LaunchForeground,
             Ev::Sleep(LAUNCH_QUIET),
-            Ev::Frontmost(Duration::from_millis(45) + LAUNCH_QUIET),
+            Ev::FrontmostPid(Duration::from_millis(45) + LAUNCH_QUIET),
+            Ev::RecordBundlePid(512, "com.apple.mobiletimer".into()),
             Ev::Alert,
         ]
     );
 
-    // 2. Outgoing app is still frontmost on first poll after LAUNCH_QUIET: sleeps LAUNCH_POLL before retrying.
+    // 2. Outgoing app is still frontmost on first poll after LAUNCH_QUIET: falls back to `bundle_of_pid` on the
+    //    mismatch, sleeps LAUNCH_POLL, then hits the `launched_pid` fast path on the second poll.
     let mut ops = FakeLaunchOps {
         base: Instant::now(),
         elapsed: Duration::ZERO,
         launch_dur: Duration::from_millis(50),
-        fronts: VecDeque::from([Some("com.apple.Preferences".into()), Some("com.apple.mobiletimer".into())]),
-        alert: None,
+        launched_pid: 512,
+        front_pids: VecDeque::from([100, 512]),
+        bundles: vec![(100, "com.apple.Preferences".into())],
+        alert: Ok(AlertProbe { alert: None, complete: true }),
         events: Vec::new(),
     };
     let r = run_native_launch("com.apple.mobiletimer", &mut ops).await.unwrap();
-    assert!(matches!(r, ictl_wda::Launch::Foreground), "{r:?}");
+    assert_eq!(r, LaunchOutcome { launch: ictl_wda::Launch::Foreground, alert_checked: true });
     assert_eq!(
         ops.events,
         vec![
             Ev::CloseAx,
             Ev::LaunchForeground,
             Ev::Sleep(LAUNCH_QUIET),
-            Ev::Frontmost(Duration::from_millis(50) + LAUNCH_QUIET),
+            Ev::FrontmostPid(Duration::from_millis(50) + LAUNCH_QUIET),
+            Ev::BundleOfPid(100),
             Ev::Sleep(LAUNCH_POLL),
-            Ev::Frontmost(Duration::from_millis(50) + LAUNCH_QUIET + LAUNCH_POLL),
+            Ev::FrontmostPid(Duration::from_millis(50) + LAUNCH_QUIET + LAUNCH_POLL),
+            Ev::RecordBundlePid(512, "com.apple.mobiletimer".into()),
             Ev::Alert,
         ]
     );
 
-    // 3. Slow launch_foreground (e.g. tunnel rebuild + app_service reconnect taking 1000 ms) must STILL wait the full
-    //    LAUNCH_QUIET after returning so the first AX poll never fires while the outgoing app is still frontmost.
+    // 3. Slow launch_foreground (1000 ms) must STILL wait full LAUNCH_QUIET after returning.
     let mut ops = FakeLaunchOps {
         base: Instant::now(),
         elapsed: Duration::ZERO,
         launch_dur: Duration::from_millis(1000),
-        fronts: VecDeque::from([Some("com.apple.mobiletimer".into())]),
-        alert: None,
+        launched_pid: 512,
+        front_pids: VecDeque::from([512]),
+        bundles: Vec::new(),
+        alert: Ok(AlertProbe { alert: None, complete: true }),
         events: Vec::new(),
     };
     let r = run_native_launch("com.apple.mobiletimer", &mut ops).await.unwrap();
-    assert!(matches!(r, ictl_wda::Launch::Foreground), "{r:?}");
+    assert_eq!(r, LaunchOutcome { launch: ictl_wda::Launch::Foreground, alert_checked: true });
     assert_eq!(
         ops.events,
         vec![
             Ev::CloseAx,
             Ev::LaunchForeground,
             Ev::Sleep(LAUNCH_QUIET),
-            Ev::Frontmost(Duration::from_millis(1000) + LAUNCH_QUIET),
+            Ev::FrontmostPid(Duration::from_millis(1000) + LAUNCH_QUIET),
+            Ev::RecordBundlePid(512, "com.apple.mobiletimer".into()),
             Ev::Alert,
         ]
     );
+
+    // 4. Alert query error on foreground MUST NOT set `alert_checked: true` so MCP still runs AlertCheck.
+    let mut ops = FakeLaunchOps {
+        base: Instant::now(),
+        elapsed: Duration::ZERO,
+        launch_dur: Duration::from_millis(40),
+        launched_pid: 512,
+        front_pids: VecDeque::from([512]),
+        bundles: Vec::new(),
+        alert: Err("AX timeout".into()),
+        events: Vec::new(),
+    };
+    let r = run_native_launch("com.apple.mobiletimer", &mut ops).await.unwrap();
+    assert_eq!(r, LaunchOutcome { launch: ictl_wda::Launch::Foreground, alert_checked: false });
+
+    // 5. Incomplete overlay read (`complete: false`) MUST NOT set `alert_checked: true`.
+    let mut ops = FakeLaunchOps {
+        base: Instant::now(),
+        elapsed: Duration::ZERO,
+        launch_dur: Duration::from_millis(40),
+        launched_pid: 512,
+        front_pids: VecDeque::from([512]),
+        bundles: Vec::new(),
+        alert: Ok(AlertProbe { alert: None, complete: false }),
+        events: Vec::new(),
+    };
+    let r = run_native_launch("com.apple.mobiletimer", &mut ops).await.unwrap();
+    assert_eq!(r, LaunchOutcome { launch: ictl_wda::Launch::Foreground, alert_checked: false });
+
+    // 6. Blocking alert sets `Launch::Blocked` and `alert_checked: false` (`alert_reported` handles skipping).
+    let mut ops = FakeLaunchOps {
+        base: Instant::now(),
+        elapsed: Duration::ZERO,
+        launch_dur: Duration::from_millis(40),
+        launched_pid: 512,
+        front_pids: VecDeque::from([512]),
+        bundles: Vec::new(),
+        alert: Ok(AlertProbe { alert: Some("Allow Notifications?".into()), complete: true }),
+        events: Vec::new(),
+    };
+    let r = run_native_launch("com.apple.mobiletimer", &mut ops).await.unwrap();
+    assert_eq!(
+        r,
+        LaunchOutcome { launch: ictl_wda::Launch::Blocked("Allow Notifications?".into()), alert_checked: false }
+    );
+
+    // 7. Non-matching PID resolving to PRIVACY_SHEET reports Blocked and does NOT mis-cache `launched_pid`.
+    let mut ops = FakeLaunchOps {
+        base: Instant::now(),
+        elapsed: Duration::ZERO,
+        launch_dur: Duration::from_millis(40),
+        launched_pid: 512,
+        front_pids: VecDeque::from([999]),
+        bundles: vec![(999, ictl_wda::client::PRIVACY_SHEET.into())],
+        alert: Ok(AlertProbe { alert: None, complete: true }),
+        events: Vec::new(),
+    };
+    let r = run_native_launch("com.apple.mobilesafari", &mut ops).await.unwrap();
+    assert!(matches!(r.launch, ictl_wda::Launch::Blocked(_)));
+    assert!(!r.alert_checked);
+    assert!(
+        !ops.events.iter().any(|e| matches!(e, Ev::RecordBundlePid(..))),
+        "non-matching PID must not be cached under target bundle_id"
+    );
+
+    // 8. Non-matching PID resolving to the target bundle_id (case-insensitive) succeeds via fallback without caching
+    //    the mismatched PID twice, and `LAUNCH_WAIT` timeout probes alert once without double-checking.
+    let mut ops = FakeLaunchOps {
+        base: Instant::now(),
+        elapsed: Duration::ZERO,
+        launch_dur: Duration::from_millis(40),
+        launched_pid: 0,
+        front_pids: VecDeque::from([600]),
+        bundles: vec![(600, "com.apple.MobileSlideshow".into())],
+        alert: Ok(AlertProbe { alert: None, complete: true }),
+        events: Vec::new(),
+    };
+    let r = run_native_launch("com.apple.mobileslideshow", &mut ops).await.unwrap();
+    assert_eq!(r, LaunchOutcome { launch: ictl_wda::Launch::Foreground, alert_checked: true });
+    assert_eq!(ops.events.iter().filter(|e| matches!(e, Ev::BundleOfPid(600))).count(), 1);
+
+    let mut ops = FakeLaunchOps {
+        base: Instant::now(),
+        elapsed: Duration::ZERO,
+        launch_dur: Duration::from_secs(8),
+        launched_pid: 512,
+        front_pids: VecDeque::from([100]),
+        bundles: vec![(100, "com.apple.Preferences".into())],
+        alert: Ok(AlertProbe { alert: None, complete: true }),
+        events: Vec::new(),
+    };
+    let r = run_native_launch("com.apple.mobiletimer", &mut ops).await.unwrap();
+    assert_eq!(r, LaunchOutcome { launch: ictl_wda::Launch::Slow, alert_checked: true });
+    assert_eq!(ops.events.iter().filter(|e| matches!(e, Ev::Alert)).count(), 1, "timeout must probe alert only once");
+
+    // 9. After 1 s while still waiting on another app, a blocking system alert is detected and stops polling.
+    let mut ops = FakeLaunchOps {
+        base: Instant::now(),
+        elapsed: Duration::ZERO,
+        launch_dur: Duration::from_millis(200),
+        launched_pid: 512,
+        front_pids: VecDeque::from([100]),
+        bundles: vec![(100, "com.apple.Preferences".into())],
+        alert: Ok(AlertProbe { alert: Some("Open in App?".into()), complete: true }),
+        events: Vec::new(),
+    };
+    let r = run_native_launch("com.apple.mobiletimer", &mut ops).await.unwrap();
+    assert_eq!(r, LaunchOutcome { launch: ictl_wda::Launch::Blocked("Open in App?".into()), alert_checked: false });
 }
 
 /// Case #329 regression: `with_overlays_or` (`native_settle` and `scroll_collect`'s overlay exit path) and
@@ -2142,6 +2277,7 @@ async fn resolve_bundle_for_exe_matches_hidden_pduiapp_and_throttles_unlisted_co
     assert_eq!(dev.cached_app_buckets(), 2);
 
     // 4. App installed via `iphone_install_app` calls `dev.invalidate_apps()` -> recognized immediately, ignoring cooldown.
+    //    User-first lazy loading resolves `Fresh` from the User bucket alone without fetching System apps.
     user_server.push(app(
         "Fresh",
         "com.example.fresh",
@@ -2163,12 +2299,14 @@ async fn resolve_bundle_for_exe_matches_hidden_pduiapp_and_throttles_unlisted_co
     .await
     .expect("invalidate_apps must allow newly installed app to resolve immediately");
     assert_eq!(fresh, "com.example.fresh");
-    assert_eq!(fetches, 4, "invalidate_apps triggers one cold fetch (User + System)");
+    assert_eq!(fetches, 3, "invalidate_apps + User app must fetch only User bucket (not System)");
+    assert_eq!(dev.cached_app_buckets(), 1);
 
     // 5. App installed externally (without `invalidate_apps`) while refresh cooldown is active is picked up
     //    within at most `REFRESH_COOLDOWN` (30 s, never compounded by a second negative-cache TTL).
     let t1 = t0 + Duration::from_secs(10);
-    // Trip the refresh cooldown at t1 via CoreAuthUI while cache is populated.
+    // Trip the refresh cooldown at t1 via CoreAuthUI while User bucket is cached and System bucket is cold:
+    // fetches fresh System (+1), refreshes ONLY stale User (+1), never double-fetches System!
     assert!(
         resolve_bundle_for_exe(&mut dev, 202, core_auth, t1, async |sys| {
             fetches += 1;
@@ -2177,7 +2315,8 @@ async fn resolve_bundle_for_exe_matches_hidden_pduiapp_and_throttles_unlisted_co
         .await
         .is_err()
     );
-    assert_eq!(fetches, 6);
+    assert_eq!(fetches, 5, "partial-cache miss fetches cold System once and refreshes only stale User");
+    assert_eq!(dev.cached_app_buckets(), 2);
 
     // External install happens at t1 + 5 s (not in cached apps yet; cooldown blocks immediate refresh).
     user_server.push(app(
@@ -2196,10 +2335,10 @@ async fn resolve_bundle_for_exe_matches_hidden_pduiapp_and_throttles_unlisted_co
         .await
         .is_err()
     );
-    assert_eq!(fetches, 6, "cooldown blocks clearing before REFRESH_COOLDOWN");
+    assert_eq!(fetches, 5, "cooldown blocks clearing before REFRESH_COOLDOWN");
 
     // At exactly `t1 + REFRESH_COOLDOWN` (30 s after cooldown started, only 25 s after the miss at t1 + 5 s),
-    // the cooldown has expired and the external app MUST resolve immediately on this poll.
+    // the cooldown has expired and the external User app resolves in 1 User fetch (without re-fetching System).
     let ext = resolve_bundle_for_exe(&mut dev, 400, ext_exe, t1 + AppsRefreshCooldown::REFRESH_COOLDOWN, async |sys| {
         fetches += 1;
         Ok(if sys { system_server.clone() } else { user_server.clone() })
@@ -2207,7 +2346,7 @@ async fn resolve_bundle_for_exe_matches_hidden_pduiapp_and_throttles_unlisted_co
     .await
     .expect("externally installed app must resolve within at most REFRESH_COOLDOWN");
     assert_eq!(ext, "com.example.external");
-    assert_eq!(fetches, 8, "expired cooldown refreshes User + System once and finds external app");
+    assert_eq!(fetches, 6, "expired cooldown refreshes User once and matches external User app without System fetch");
 
     // 6. Cold-start miss (empty app cache) must NOT double-fetch User + System in the same call.
     let mut cold = crate::core::PerDevice::default();
@@ -2221,6 +2360,29 @@ async fn resolve_bundle_for_exe_matches_hidden_pduiapp_and_throttles_unlisted_co
         .is_err()
     );
     assert_eq!(cold_fetches, 2, "cold cache fetch must not immediately clear and re-fetch in the same call");
+
+    // 7. SpringBoard zero-RPC fast path (plain, `file://`, and `/private` forms) resolves and caches PID with 0 fetches.
+    let mut sb_dev = crate::core::PerDevice::default();
+    let mut sb_fetches = 0usize;
+    for (idx, exe) in [
+        ictl_device::apps::SPRINGBOARD_EXECUTABLE,
+        "file:///System/Library/CoreServices/SpringBoard.app/SpringBoard",
+        "/private/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pid = 600 + idx as i64;
+        let b = resolve_bundle_for_exe(&mut sb_dev, pid, exe, t1, async |_| {
+            sb_fetches += 1;
+            Ok(Vec::new())
+        })
+        .await
+        .unwrap();
+        assert_eq!(b, "com.apple.springboard");
+        assert_eq!(sb_dev.bundles.get(pid).map(String::as_str), Some("com.apple.springboard"));
+    }
+    assert_eq!(sb_fetches, 0, "SpringBoard must resolve with zero installation_proxy fetches");
 }
 
 /// A field for [`take_back`]: what it reads after each Backspace (the last one stays), and for how many reads after

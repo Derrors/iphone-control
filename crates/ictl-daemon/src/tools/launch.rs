@@ -1,29 +1,49 @@
 //! Apps: listing, resolving a name to a bundle ID, launching, quitting, opening links
 
+use super::native::{AlertProbe, LaunchOutcome};
 use super::*;
 
 const SPRINGBOARD: &str = "com.apple.springboard";
 
+/// Alert-reporting flags attached to `Request::LaunchApp` / `Request::OpenUrl` `Outcome`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LaunchFlags {
+    pub(crate) alert_reported: bool,
+    pub(crate) alert_checked: bool,
+}
+
+impl LaunchFlags {
+    fn from_outcome(outcome: &LaunchOutcome) -> Self {
+        let alert_reported = matches!(outcome.launch, Launch::Blocked(_));
+        Self { alert_reported, alert_checked: !alert_reported && outcome.alert_checked }
+    }
+}
+
 /// Injectable operations for [`run_launch_app`] so production code and unit tests share one state machine.
 pub(super) trait LaunchOps {
     fn frontmost(&mut self) -> impl std::future::Future<Output = Option<String>>;
-    fn alert(&mut self) -> impl std::future::Future<Output = crate::error::Result<Option<String>>>;
-    fn launch(&mut self) -> impl std::future::Future<Output = crate::error::Result<Launch>>;
+    fn alert(&mut self) -> impl std::future::Future<Output = crate::error::Result<AlertProbe>>;
+    fn launch(&mut self) -> impl std::future::Future<Output = crate::error::Result<LaunchOutcome>>;
 }
 
 /// Runs `launch` unless `bundle_id` is already in the foreground (never for SpringBoard, and never for `open_url`).
 /// Returns `(outcome, already_foreground)`. When short-circuiting, only succeeds when the blocking alert check returns
-/// `Ok(None)`; alert query errors fall through to `launch` rather than reporting unverified success.
+/// `Ok(AlertProbe { alert: None, .. })` (marking `alert_checked` only when the alert probe was complete); alert query
+/// errors fall through to `launch` rather than reporting unverified success.
 pub(super) async fn run_launch_app<Ops: LaunchOps>(
     bundle_id: &str,
     ops: &mut Ops,
-) -> crate::error::Result<(Launch, bool)> {
+) -> crate::error::Result<(LaunchOutcome, bool)> {
     if !bundle_id.eq_ignore_ascii_case(SPRINGBOARD)
         && ops.frontmost().await.is_some_and(|front| front.eq_ignore_ascii_case(bundle_id))
     {
         match ops.alert().await {
-            Ok(Some(text)) => return Ok((Launch::Blocked(text), true)),
-            Ok(None) => return Ok((Launch::Foreground, true)),
+            Ok(AlertProbe { alert: Some(text), .. }) => {
+                return Ok((LaunchOutcome { launch: Launch::Blocked(text), alert_checked: false }, true));
+            }
+            Ok(AlertProbe { alert: None, complete }) => {
+                return Ok((LaunchOutcome { launch: Launch::Foreground, alert_checked: complete }, true));
+            }
             Err(e) => {
                 tracing::debug!("launch short-circuit alert check failed for {bundle_id}: {e}; launching normally");
             }
@@ -42,12 +62,13 @@ impl LaunchOps for WdaLaunchOps<'_> {
         self.client.active_app().await.ok().filter(|s| !s.is_empty())
     }
 
-    async fn alert(&mut self) -> crate::error::Result<Option<String>> {
-        Ok(self.client.alert_text().await?)
+    async fn alert(&mut self) -> crate::error::Result<AlertProbe> {
+        Ok(AlertProbe { alert: self.client.alert_text().await?, complete: true })
     }
 
-    async fn launch(&mut self) -> crate::error::Result<Launch> {
-        Ok(self.client.launch_app(self.bundle_id).await?)
+    async fn launch(&mut self) -> crate::error::Result<LaunchOutcome> {
+        // WDA `launch_app` does not check for system alerts after reaching foreground; never mark `alert_checked`.
+        Ok(LaunchOutcome { launch: self.client.launch_app(self.bundle_id).await?, alert_checked: false })
     }
 }
 
@@ -62,25 +83,25 @@ impl LaunchOps for NativeLaunchOps<'_> {
         Box::pin(self.daemon.native_foreground(self.g)).await.ok()
     }
 
-    async fn alert(&mut self) -> crate::error::Result<Option<String>> {
-        Box::pin(self.daemon.native_alert(self.g)).await.map(|(_, a)| a)
+    async fn alert(&mut self) -> crate::error::Result<AlertProbe> {
+        let r = Box::pin(self.daemon.native_alert_report(self.g)).await?;
+        Ok(AlertProbe { alert: r.alert, complete: r.complete })
     }
 
-    async fn launch(&mut self) -> crate::error::Result<Launch> {
+    async fn launch(&mut self) -> crate::error::Result<LaunchOutcome> {
         Box::pin(self.daemon.native_launch(self.g, self.bundle_id, None)).await
     }
 }
 
 impl Daemon {
-    pub(crate) async fn list_apps(&self, g: &mut Inner, include_system: bool) -> crate::error::Result<Vec<AppInfo>> {
+    pub(crate) async fn list_apps(&self, g: &mut Inner, include_system: bool) -> crate::error::Result<Arc<[AppInfo]>> {
         let device = g.conn.device().cloned();
-        Ok(g.dev
-            .ensure_apps(include_system, async |sys| {
+        g.dev
+            .ensure_apps_arc(include_system, async |sys| {
                 let device = device.ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
                 Ok(device.list_apps(sys).await?)
             })
-            .await?
-            .to_vec())
+            .await
     }
 
     pub(crate) async fn resolve_app(&self, g: &mut Inner, app: &str) -> crate::error::Result<String> {
@@ -108,10 +129,10 @@ impl Daemon {
         .await
     }
 
-    pub(crate) async fn launch_app(&self, g: &mut Inner, app: &str) -> crate::error::Result<(String, bool)> {
+    pub(crate) async fn launch_app(&self, g: &mut Inner, app: &str) -> crate::error::Result<(String, LaunchFlags)> {
         let bid = self.resolve_app(g, app).await?;
         self.ensure_unlocked(g).await?;
-        let (r, already_foreground) = match self.route(g) {
+        let (outcome, already_foreground) = match self.route(g) {
             Route::Wda { client: w, .. } => {
                 let mut ops = WdaLaunchOps { client: w, bundle_id: &bid };
                 run_launch_app(&bid, &mut ops).await?
@@ -122,8 +143,8 @@ impl Daemon {
             }
             Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
         };
-        let blocked = matches!(r, Launch::Blocked(_));
-        let text = match r {
+        let flags = LaunchFlags::from_outcome(&outcome);
+        let text = match outcome.launch {
             Launch::Foreground if already_foreground => {
                 ictl_l10n::trf!("已启动 {bid}（已在前台）", "Launched {bid} (already in foreground)")
             }
@@ -140,7 +161,7 @@ impl Daemon {
                 "Launched {bid}, but it didn't come to the foreground within 8 s (maybe slow to start); check with a screenshot"
             ),
         };
-        Ok((text, blocked))
+        Ok((text, flags))
     }
 
     pub(crate) async fn terminate_app(&self, g: &mut Inner, app: &str) -> crate::error::Result<String> {
@@ -158,24 +179,28 @@ impl Daemon {
         Ok(ictl_l10n::trf!("已结束 {bid}", "Terminated {bid}"))
     }
 
-    pub(crate) async fn open_url(&self, g: &mut Inner, url: &str) -> crate::error::Result<(String, bool)> {
+    pub(crate) async fn open_url(&self, g: &mut Inner, url: &str) -> crate::error::Result<(String, LaunchFlags)> {
         self.ensure_unlocked(g).await?;
-        let (r, app) = match self.route(g) {
-            Route::Wda { client: w, .. } => w.open_url(url).await?,
+        let (outcome, app) = match self.route(g) {
+            Route::Wda { client: w, .. } => {
+                let (launch, app) = w.open_url(url).await?;
+                // WDA `open_url` does not check for system alerts after reaching foreground; never mark `alert_checked`.
+                (LaunchOutcome { launch, alert_checked: false }, app)
+            }
             Route::Native => {
                 // the app the link is for, launched with it
                 let bid = Box::pin(self.native_app_for_url(g, url)).await?;
-                let r = Box::pin(self.native_launch(g, &bid, Some(url))).await?;
-                let app = match r {
+                let outcome = Box::pin(self.native_launch(g, &bid, Some(url))).await?;
+                let app = match outcome.launch {
                     Launch::Slow => Box::pin(self.native_foreground(g)).await.unwrap_or_default(),
                     _ => bid,
                 };
-                (r, app)
+                (outcome, app)
             }
             Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
         };
-        let blocked = matches!(r, Launch::Blocked(_));
-        let text = match r {
+        let flags = LaunchFlags::from_outcome(&outcome);
+        let text = match outcome.launch {
             Launch::Foreground => ictl_l10n::trf!("已打开 {url}(前台 {app})", "Opened {url} (foreground {app})"),
             Launch::Blocked(text) => {
                 ictl_l10n::trf!(
@@ -189,7 +214,7 @@ impl Daemon {
                 "Opened {url}, but no app came to the foreground within 8 s (still {app}); check with a screenshot"
             ),
         };
-        Ok((text, blocked))
+        Ok((text, flags))
     }
 }
 
@@ -204,11 +229,11 @@ where
     Fut: std::future::Future<Output = crate::error::Result<Vec<AppInfo>>>,
 {
     // 先只查用户 App；列系统 App 要好几秒，只在找不到时才去取
-    let user = dev.ensure_apps(false, async |sys| fetch(sys).await).await?.to_vec();
+    let user = dev.ensure_apps_arc(false, async |sys| fetch(sys).await).await?;
     if let Some(b) = user.iter().find(|a| !a.hidden && a.name == app) {
         return Ok(Some(b.bundle_id.clone()));
     }
-    let system = dev.ensure_apps(true, async |sys| fetch(sys).await).await?.to_vec();
+    let system = dev.ensure_apps_arc(true, async |sys| fetch(sys).await).await?;
     Ok(apps::resolve(app, [&user[..], &system[..]]))
 }
 
@@ -425,7 +450,8 @@ mod tests {
 
     struct FakeLaunchOps {
         front: Option<String>,
-        alert: crate::error::Result<Option<String>>,
+        alert: crate::error::Result<AlertProbe>,
+        launch_alert_checked: bool,
         launched: bool,
     }
 
@@ -434,38 +460,57 @@ mod tests {
             self.front.clone()
         }
 
-        async fn alert(&mut self) -> crate::error::Result<Option<String>> {
+        async fn alert(&mut self) -> crate::error::Result<AlertProbe> {
             match &self.alert {
                 Ok(v) => Ok(v.clone()),
                 Err(e) => Err(e.to_string().into()),
             }
         }
 
-        async fn launch(&mut self) -> crate::error::Result<Launch> {
+        async fn launch(&mut self) -> crate::error::Result<LaunchOutcome> {
             self.launched = true;
-            Ok(Launch::Foreground)
+            Ok(LaunchOutcome { launch: Launch::Foreground, alert_checked: self.launch_alert_checked })
         }
     }
 
     #[tokio::test]
     async fn launch_short_circuits_when_target_already_foreground_without_alert() {
-        let mut ops =
-            FakeLaunchOps { front: Some("com.apple.MobileSlideshow".into()), alert: Ok(None), launched: false };
-        let (r, already) = run_launch_app("com.apple.mobileslideshow", &mut ops).await.unwrap();
-        assert!(matches!(r, Launch::Foreground));
+        let mut ops = FakeLaunchOps {
+            front: Some("com.apple.MobileSlideshow".into()),
+            alert: Ok(AlertProbe { alert: None, complete: true }),
+            launch_alert_checked: false,
+            launched: false,
+        };
+        let (out, already) = run_launch_app("com.apple.mobileslideshow", &mut ops).await.unwrap();
+        assert_eq!(out, LaunchOutcome { launch: Launch::Foreground, alert_checked: true });
+        assert_eq!(LaunchFlags::from_outcome(&out), LaunchFlags { alert_reported: false, alert_checked: true });
         assert!(already);
         assert!(!ops.launched);
+
+        // Incomplete overlay read on short-circuit must leave `alert_checked: false` so MCP still checks alerts.
+        let mut incomplete = FakeLaunchOps {
+            front: Some("com.apple.MobileSlideshow".into()),
+            alert: Ok(AlertProbe { alert: None, complete: false }),
+            launch_alert_checked: true,
+            launched: false,
+        };
+        let (out, already) = run_launch_app("com.apple.mobileslideshow", &mut incomplete).await.unwrap();
+        assert_eq!(out, LaunchOutcome { launch: Launch::Foreground, alert_checked: false });
+        assert!(already);
+        assert!(!incomplete.launched);
     }
 
     #[tokio::test]
     async fn launch_short_circuit_reports_blocking_alert_without_relaunching() {
         let mut ops = FakeLaunchOps {
             front: Some("com.apple.Preferences".into()),
-            alert: Ok(Some("Allow access?".into())),
+            alert: Ok(AlertProbe { alert: Some("Allow access?".into()), complete: true }),
+            launch_alert_checked: false,
             launched: false,
         };
-        let (r, already) = run_launch_app("com.apple.Preferences", &mut ops).await.unwrap();
-        assert!(matches!(r, Launch::Blocked(msg) if msg == "Allow access?"));
+        let (out, already) = run_launch_app("com.apple.Preferences", &mut ops).await.unwrap();
+        assert!(matches!(&out.launch, Launch::Blocked(msg) if msg == "Allow access?"));
+        assert_eq!(LaunchFlags::from_outcome(&out), LaunchFlags { alert_reported: true, alert_checked: false });
         assert!(already);
         assert!(!ops.launched);
     }
@@ -475,30 +520,410 @@ mod tests {
         let mut ops = FakeLaunchOps {
             front: Some("com.apple.Preferences".into()),
             alert: Err("AX timeout".into()),
+            launch_alert_checked: false,
             launched: false,
         };
-        let (r, already) = run_launch_app("com.apple.Preferences", &mut ops).await.unwrap();
-        assert!(matches!(r, Launch::Foreground));
+        let (out, already) = run_launch_app("com.apple.Preferences", &mut ops).await.unwrap();
+        assert_eq!(out, LaunchOutcome { launch: Launch::Foreground, alert_checked: false });
         assert!(!already);
         assert!(ops.launched, "alert query error must fall through to launch rather than claiming success");
     }
 
     #[tokio::test]
     async fn launch_runs_normally_when_other_app_unknown_or_springboard() {
-        let mut other = FakeLaunchOps { front: Some("com.apple.Preferences".into()), alert: Ok(None), launched: false };
-        let (r, already) = run_launch_app("com.apple.mobileslideshow", &mut other).await.unwrap();
-        assert!(matches!(r, Launch::Foreground));
+        let mut other = FakeLaunchOps {
+            front: Some("com.apple.Preferences".into()),
+            alert: Ok(AlertProbe { alert: None, complete: true }),
+            launch_alert_checked: false,
+            launched: false,
+        };
+        let (out, already) = run_launch_app("com.apple.mobileslideshow", &mut other).await.unwrap();
+        assert_eq!(out, LaunchOutcome { launch: Launch::Foreground, alert_checked: false });
         assert!(!already);
         assert!(other.launched);
 
-        let mut unknown = FakeLaunchOps { front: None, alert: Ok(None), launched: false };
-        let (_, already) = run_launch_app("com.apple.mobileslideshow", &mut unknown).await.unwrap();
+        let mut unknown = FakeLaunchOps {
+            front: None,
+            alert: Ok(AlertProbe { alert: None, complete: true }),
+            launch_alert_checked: true,
+            launched: false,
+        };
+        let (out, already) = run_launch_app("com.apple.mobileslideshow", &mut unknown).await.unwrap();
+        assert!(out.alert_checked);
         assert!(!already);
         assert!(unknown.launched);
 
-        let mut sb = FakeLaunchOps { front: Some(SPRINGBOARD.into()), alert: Ok(None), launched: false };
+        let mut sb = FakeLaunchOps {
+            front: Some(SPRINGBOARD.into()),
+            alert: Ok(AlertProbe { alert: None, complete: true }),
+            launch_alert_checked: true,
+            launched: false,
+        };
         let (_, already) = run_launch_app(SPRINGBOARD, &mut sb).await.unwrap();
         assert!(!already);
         assert!(sb.launched);
+    }
+
+    /// Top-level cold-cache RPC-count verification across the full `resolve_app_with` + `run_launch_app` +
+    /// `run_native_launch` + `resolve_bundle_for_exe` + `resolve_app_for_url_with` + `terminate_pids_for_bundle`
+    /// native pipeline (Option A: preserves foreground precheck while eliminating System fetches and post-launch
+    /// process/app lookups via `launched_pid` direct matching and User-first lazy loading).
+    #[tokio::test]
+    async fn native_launch_open_url_and_terminate_cold_cache_rpc_counts() {
+        use super::native::{
+            NativeLaunchOps, resolve_app_for_url_with, resolve_bundle_for_exe, run_native_launch,
+            terminate_pids_for_bundle,
+        };
+
+        #[derive(Default)]
+        struct RpcCounters {
+            user_fetches: usize,
+            system_fetches: usize,
+            process_fetches: usize,
+            launches: usize,
+            alerts: usize,
+        }
+
+        struct SimDevice {
+            dev: crate::core::PerDevice,
+            user_apps: Vec<AppInfo>,
+            system_apps: Vec<AppInfo>,
+            procs: Vec<(u64, String)>,
+            front_pid: i64,
+            launch_pid: u64,
+            alert_probe: AlertProbe,
+            counts: RpcCounters,
+        }
+
+        impl SimDevice {
+            fn new() -> Self {
+                let mut demo = fake_app("Demo", "com.example.demo");
+                demo.path = "/var/containers/Bundle/Application/1111/Demo.app".into();
+                demo.schemes = vec!["demo".into()];
+                let mut settings = fake_app("Settings", "com.apple.Preferences");
+                settings.path = "/Applications/Preferences.app".into();
+                settings.schemes = vec!["prefs".into()];
+                let mut safari = fake_app("Safari", "com.apple.mobilesafari");
+                safari.path = "/Applications/MobileSafari.app".into();
+                Self {
+                    dev: crate::core::PerDevice::default(),
+                    user_apps: vec![demo],
+                    system_apps: vec![settings, safari],
+                    procs: vec![
+                        (10, apps::SPRINGBOARD_EXECUTABLE.into()),
+                        (200, "/Applications/Preferences.app/Preferences".into()),
+                    ],
+                    front_pid: 10,
+                    launch_pid: 700,
+                    alert_probe: AlertProbe { alert: None, complete: true },
+                    counts: RpcCounters::default(),
+                }
+            }
+
+            async fn bundle_of_pid(&mut self, pid: i64) -> Option<String> {
+                if let Some(b) = self.dev.bundles.get(pid) {
+                    return Some(b.clone());
+                }
+                self.counts.process_fetches += 1;
+                let exe = self.procs.iter().find(|(p, _)| *p as i64 == pid).map(|(_, e)| e.clone())?;
+                let user_apps = self.user_apps.clone();
+                let system_apps = self.system_apps.clone();
+                let counts = &mut self.counts;
+                resolve_bundle_for_exe(&mut self.dev, pid, &exe, Instant::now(), async |sys| {
+                    if sys {
+                        counts.system_fetches += 1;
+                        Ok(system_apps.clone())
+                    } else {
+                        counts.user_fetches += 1;
+                        Ok(user_apps.clone())
+                    }
+                })
+                .await
+                .ok()
+            }
+        }
+
+        struct SimNativeLaunchOps<'a> {
+            sim: &'a mut SimDevice,
+            base: Instant,
+            elapsed: Duration,
+        }
+
+        impl super::native::LeaveOps for SimNativeLaunchOps<'_> {
+            async fn close_ax(&mut self) {}
+            async fn sleep(&mut self, dur: Duration) {
+                self.elapsed += dur;
+            }
+        }
+
+        impl NativeLaunchOps for SimNativeLaunchOps<'_> {
+            async fn launch_foreground(&mut self) -> crate::error::Result<u64> {
+                self.sim.counts.launches += 1;
+                let pid = self.sim.launch_pid;
+                self.sim.front_pid = pid as i64;
+                Ok(pid)
+            }
+
+            async fn frontmost_pid(&mut self) -> crate::error::Result<i64> {
+                Ok(self.sim.front_pid)
+            }
+
+            fn record_bundle_pid(&mut self, pid: i64, bundle_id: &str) {
+                self.sim.dev.bundles.insert(pid, bundle_id.to_owned());
+            }
+
+            async fn bundle_of_pid(&mut self, pid: i64) -> Option<String> {
+                self.sim.bundle_of_pid(pid).await
+            }
+
+            async fn alert(&mut self) -> crate::error::Result<AlertProbe> {
+                self.sim.counts.alerts += 1;
+                Ok(self.sim.alert_probe.clone())
+            }
+
+            fn now(&self) -> Instant {
+                self.base + self.elapsed
+            }
+        }
+
+        struct SimTopLaunchOps<'a> {
+            sim: &'a mut SimDevice,
+            bundle_id: String,
+        }
+
+        impl LaunchOps for SimTopLaunchOps<'_> {
+            async fn frontmost(&mut self) -> Option<String> {
+                let pid = self.sim.front_pid;
+                self.sim.bundle_of_pid(pid).await
+            }
+
+            async fn alert(&mut self) -> crate::error::Result<AlertProbe> {
+                self.sim.counts.alerts += 1;
+                Ok(self.sim.alert_probe.clone())
+            }
+
+            async fn launch(&mut self) -> crate::error::Result<LaunchOutcome> {
+                run_native_launch(
+                    &self.bundle_id,
+                    SimNativeLaunchOps { sim: self.sim, base: Instant::now(), elapsed: Duration::ZERO },
+                )
+                .await
+            }
+        }
+
+        // 1. Cold-cache `open_url("https://example.com")`: 0 User fetches, 0 System fetches, 0 process-list RPCs.
+        let mut sim = SimDevice::new();
+        let user = sim.user_apps.clone();
+        let sys = sim.system_apps.clone();
+        let bid = resolve_app_for_url_with(&mut sim.dev, "https://example.com", async |include_system| {
+            if include_system {
+                sim.counts.system_fetches += 1;
+                Ok(sys.clone())
+            } else {
+                sim.counts.user_fetches += 1;
+                Ok(user.clone())
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(bid, "com.apple.mobilesafari");
+        let out = run_native_launch(
+            &bid,
+            SimNativeLaunchOps { sim: &mut sim, base: Instant::now(), elapsed: Duration::ZERO },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, LaunchOutcome { launch: Launch::Foreground, alert_checked: true });
+        assert_eq!(sim.counts.user_fetches, 0);
+        assert_eq!(sim.counts.system_fetches, 0);
+        assert_eq!(sim.counts.process_fetches, 0);
+        assert_eq!(sim.counts.launches, 1);
+        assert_eq!(sim.counts.alerts, 1);
+        assert_eq!(sim.dev.bundles.get(700).map(String::as_str), Some("com.apple.mobilesafari"));
+
+        // 2. Cold-cache `open_url("demo://page")` (User scheme) fetches ONLY User bucket; invalid URL fetches 0.
+        let mut sim_url = SimDevice::new();
+        assert!(
+            resolve_app_for_url_with(&mut sim_url.dev, "not-a-url", async |include_system| {
+                if include_system {
+                    sim_url.counts.system_fetches += 1;
+                    Ok(sys.clone())
+                } else {
+                    sim_url.counts.user_fetches += 1;
+                    Ok(user.clone())
+                }
+            })
+            .await
+            .is_err()
+        );
+        assert_eq!((sim_url.counts.user_fetches, sim_url.counts.system_fetches), (0, 0));
+
+        let bid = resolve_app_for_url_with(&mut sim_url.dev, "demo://page", async |include_system| {
+            if include_system {
+                sim_url.counts.system_fetches += 1;
+                Ok(sys.clone())
+            } else {
+                sim_url.counts.user_fetches += 1;
+                Ok(user.clone())
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(bid, "com.example.demo");
+        assert_eq!((sim_url.counts.user_fetches, sim_url.counts.system_fetches), (1, 0));
+
+        // System URL scheme lazily fetches System bucket (reusing cached User); unknown scheme errors without re-fetching.
+        let sys_bid = resolve_app_for_url_with(&mut sim_url.dev, "prefs:root=WIFI", async |include_system| {
+            if include_system {
+                sim_url.counts.system_fetches += 1;
+                Ok(sys.clone())
+            } else {
+                sim_url.counts.user_fetches += 1;
+                Ok(user.clone())
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(sys_bid, "com.apple.Preferences");
+        assert_eq!((sim_url.counts.user_fetches, sim_url.counts.system_fetches), (1, 1));
+        assert!(
+            resolve_app_for_url_with(&mut sim_url.dev, "unknownscheme://x", async |include_system| {
+                if include_system {
+                    sim_url.counts.system_fetches += 1;
+                    Ok(sys.clone())
+                } else {
+                    sim_url.counts.user_fetches += 1;
+                    Ok(user.clone())
+                }
+            })
+            .await
+            .is_err()
+        );
+        assert_eq!((sim_url.counts.user_fetches, sim_url.counts.system_fetches), (1, 1));
+
+        // 3. Top-level `launch_app` from SpringBoard on cold cache:
+        //    - By bundle ID: 0 app fetches, 1 process fetch (precheck hits SpringBoard fast path; post-launch hits `launched_pid`).
+        let mut sim_sb = SimDevice::new();
+        let mut top = SimTopLaunchOps { sim: &mut sim_sb, bundle_id: "com.example.demo".into() };
+        let (out, already) = run_launch_app("com.example.demo", &mut top).await.unwrap();
+        assert_eq!(out, LaunchOutcome { launch: Launch::Foreground, alert_checked: true });
+        assert!(!already);
+        assert_eq!(sim_sb.counts.user_fetches, 0);
+        assert_eq!(sim_sb.counts.system_fetches, 0);
+        assert_eq!(sim_sb.counts.process_fetches, 1);
+        assert_eq!(sim_sb.counts.launches, 1);
+        assert_eq!(sim_sb.counts.alerts, 1);
+
+        //    - By display name ("Demo") from SpringBoard on cold cache: 1 User fetch (resolve_app_with), 0 System fetches.
+        let mut sim_name = SimDevice::new();
+        let bid = resolve_app_with(&mut sim_name.dev, "Demo", Instant::now, |include_system| {
+            let list = if include_system {
+                sim_name.counts.system_fetches += 1;
+                sys.clone()
+            } else {
+                sim_name.counts.user_fetches += 1;
+                user.clone()
+            };
+            async move { Ok(list) }
+        })
+        .await
+        .unwrap();
+        let mut top = SimTopLaunchOps { sim: &mut sim_name, bundle_id: bid.clone() };
+        let (out, already) = run_launch_app(&bid, &mut top).await.unwrap();
+        assert_eq!(out, LaunchOutcome { launch: Launch::Foreground, alert_checked: true });
+        assert!(!already);
+        assert_eq!(sim_name.counts.user_fetches, 1);
+        assert_eq!(sim_name.counts.system_fetches, 0);
+        assert_eq!(sim_name.counts.process_fetches, 1);
+
+        // 4. Top-level `launch_app` when User app is ALREADY in foreground on cold cache (Option A short-circuit):
+        //    1 process fetch + 1 User fetch + 0 System fetches + 0 launches + 1 alert check (`alert_checked=true`).
+        let mut sim_fg = SimDevice::new();
+        sim_fg.procs.push((700, "/var/containers/Bundle/Application/1111/Demo.app/Demo".into()));
+        sim_fg.front_pid = 700;
+        let mut top = SimTopLaunchOps { sim: &mut sim_fg, bundle_id: "com.example.demo".into() };
+        let (out, already) = run_launch_app("com.example.demo", &mut top).await.unwrap();
+        assert_eq!(out, LaunchOutcome { launch: Launch::Foreground, alert_checked: true });
+        assert!(already);
+        assert_eq!(sim_fg.counts.user_fetches, 1);
+        assert_eq!(sim_fg.counts.system_fetches, 0);
+        assert_eq!(sim_fg.counts.process_fetches, 1);
+        assert_eq!(sim_fg.counts.launches, 0);
+        assert_eq!(sim_fg.counts.alerts, 1);
+
+        // 5. Cold-cache `native_terminate` (`terminate_pids_for_bundle`):
+        //    - Stopped User app: fetches User (1), skips System (0), returns empty PIDs!
+        let mut sim_term = SimDevice::new();
+        let procs = sim_term.procs.clone();
+        let user = sim_term.user_apps.clone();
+        let sys = sim_term.system_apps.clone();
+        let pids = terminate_pids_for_bundle(&mut sim_term.dev, &procs, "com.example.demo", async |include_system| {
+            if include_system {
+                sim_term.counts.system_fetches += 1;
+                Ok(sys.clone())
+            } else {
+                sim_term.counts.user_fetches += 1;
+                Ok(user.clone())
+            }
+        })
+        .await
+        .unwrap();
+        assert!(pids.is_empty(), "stopped user app must return no PIDs");
+        assert_eq!(
+            (sim_term.counts.user_fetches, sim_term.counts.system_fetches),
+            (1, 0),
+            "stopped user app present in User bucket must NOT fetch System apps"
+        );
+
+        //    - Running User app: hits cached User (0 new fetches), skips System (0), returns its PID.
+        let mut procs_running = procs.clone();
+        procs_running.push((700, "/var/containers/Bundle/Application/1111/Demo.app/Demo".into()));
+        let pids =
+            terminate_pids_for_bundle(&mut sim_term.dev, &procs_running, "com.example.demo", async |include_system| {
+                if include_system {
+                    sim_term.counts.system_fetches += 1;
+                    Ok(sys.clone())
+                } else {
+                    sim_term.counts.user_fetches += 1;
+                    Ok(user.clone())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(pids, vec![700]);
+        assert_eq!((sim_term.counts.user_fetches, sim_term.counts.system_fetches), (1, 0));
+
+        //    - SpringBoard on cold cache: 0 app fetches.
+        let mut sim_sb_term = SimDevice::new();
+        let sb_pids = terminate_pids_for_bundle(&mut sim_sb_term.dev, &procs, SPRINGBOARD, async |include_system| {
+            if include_system {
+                sim_sb_term.counts.system_fetches += 1;
+                Ok(sim_sb_term.system_apps.clone())
+            } else {
+                sim_sb_term.counts.user_fetches += 1;
+                Ok(sim_sb_term.user_apps.clone())
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(sb_pids, vec![10]);
+        assert_eq!((sim_sb_term.counts.user_fetches, sim_sb_term.counts.system_fetches), (0, 0));
+
+        //    - System app on cold cache: fetches User (1) + System (1) and finds running PID 200.
+        let mut sim_sys_term = SimDevice::new();
+        let sys_pids =
+            terminate_pids_for_bundle(&mut sim_sys_term.dev, &procs, "com.apple.Preferences", async |include_system| {
+                if include_system {
+                    sim_sys_term.counts.system_fetches += 1;
+                    Ok(sim_sys_term.system_apps.clone())
+                } else {
+                    sim_sys_term.counts.user_fetches += 1;
+                    Ok(sim_sys_term.user_apps.clone())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(sys_pids, vec![200]);
+        assert_eq!((sim_sys_term.counts.user_fetches, sim_sys_term.counts.system_fetches), (1, 1));
     }
 }

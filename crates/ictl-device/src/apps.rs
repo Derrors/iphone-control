@@ -75,13 +75,19 @@ pub fn bundle_of_process<'a>(executable: &str, apps: impl IntoIterator<Item = &'
         .map(|a| a.bundle_id.clone())
 }
 
-/// The app that opens `url`: Safari for web pages, otherwise the first visible app of `apps` (pass the user's apps
-/// first) that declares its scheme. None for a link no app opens, or one without a scheme
-pub fn app_for_url<'a>(url: &str, apps: impl IntoIterator<Item = &'a AppInfo>) -> Option<String> {
+/// Extracts the lowercased URL scheme from `url`, or `None` when `url` has no valid scheme.
+pub fn url_scheme(url: &str) -> Option<String> {
     let scheme = url.split_once(':')?.0.to_ascii_lowercase();
     if scheme.is_empty() || !scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
         return None;
     }
+    Some(scheme)
+}
+
+/// The app that opens `url`: Safari for web pages, otherwise the first visible app of `apps` (pass the user's apps
+/// first) that declares its scheme. None for a link no app opens, or one without a scheme
+pub fn app_for_url<'a>(url: &str, apps: impl IntoIterator<Item = &'a AppInfo>) -> Option<String> {
+    let scheme = url_scheme(url)?;
     if scheme == "http" || scheme == "https" {
         return Some("com.apple.mobilesafari".into());
     }

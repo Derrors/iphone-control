@@ -286,6 +286,19 @@ fn response_device_is_omitted_when_none_and_roundtrips() {
     assert_eq!(decoded.device(), Some(&dev));
 }
 
+#[test]
+fn outcome_alert_checked_is_omitted_when_false_and_roundtrips() {
+    let default_wire = serde_json::to_string(&Outcome::default()).unwrap();
+    assert_eq!(default_wire, "{}", "default Outcome must omit alert_checked for wire compatibility");
+    let from_legacy: Outcome = serde_json::from_str(r#"{"alert_reported":false}"#).unwrap();
+    assert!(!from_legacy.alert_checked);
+
+    let checked = Outcome { alert_checked: true, ..Default::default() };
+    let wire = serde_json::to_string(&checked).unwrap();
+    assert_eq!(wire, r#"{"alert_checked":true}"#);
+    assert_eq!(serde_json::from_str::<Outcome>(&wire).unwrap(), checked);
+}
+
 fn all_request_variant_samples() -> Vec<Request> {
     vec![
         Request::Status,

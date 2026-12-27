@@ -126,6 +126,10 @@ pub struct Outcome {
     /// The text already reports a system alert blocking the screen
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub alert_reported: bool,
+    /// The daemon already completed a post-action system-alert check with full overlay coverage and found no alert,
+    /// so MCP can skip a redundant `Request::AlertCheck` round trip
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alert_checked: bool,
     /// Non-empty text input: whether a subsequent field read saw the requested text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field_verified: Option<bool>,

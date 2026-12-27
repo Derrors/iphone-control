@@ -725,6 +725,24 @@ impl AsyncWrite for Conn {
         }
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Plain(s) => s.is_write_vectored(),
+            Self::Tls(s) => s.is_write_vectored(),
+        }
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_flush(cx),
@@ -1404,6 +1422,84 @@ mod tests {
         let mut got = String::new();
         secure.read_to_string(&mut got).await.unwrap();
         assert_eq!(got, "GET / HTTP/1.1:secure");
+        server.await.unwrap();
+    }
+
+    /// Both `Conn::Plain` and `Conn::Tls` forward `is_write_vectored` and `poll_write_vectored` through the full
+    /// `hyper_util::rt::TokioIo<Timed<Tapped<Conn>>>` stack so hyper uses its vectored write path instead of
+    /// flattening chunked responses into an extra contiguous buffer.
+    #[tokio::test]
+    async fn conn_forwards_vectored_writes_for_plain_and_tls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tls = Arc::new(Tls::made(tmp.path(), &names(&["localhost", "127.0.0.1"])).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = {
+            let tls = tls.clone();
+            tokio::spawn(async move {
+                for expect_tls in [false, true] {
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    let conn = tls.accept(tcp).await.unwrap();
+                    assert_eq!(conn.is_tls(), expect_tls);
+                    assert!(conn.is_write_vectored(), "Conn(tls={expect_tls}) must advertise vectored writes");
+
+                    let heads = Arc::new(std::sync::Mutex::new(crate::io::HeadTap::default()));
+                    let mut io = crate::io::Timed::new(crate::io::Tapped::new(conn, heads), crate::WRITE_TIMEOUT);
+                    assert!(
+                        io.is_write_vectored(),
+                        "Timed<Tapped<Conn(tls={expect_tls})>> must advertise vectored writes"
+                    );
+                    let tokio_io = hyper_util::rt::TokioIo::new(io);
+                    assert!(
+                        hyper::rt::Write::is_write_vectored(&tokio_io),
+                        "TokioIo<Timed<Tapped<Conn(tls={expect_tls})>>> must advertise vectored writes to hyper"
+                    );
+                    io = tokio_io.into_inner();
+
+                    let mut req = [0u8; 4];
+                    io.read_exact(&mut req).await.unwrap();
+                    assert_eq!(&req, b"PING");
+
+                    // Include leading/interior empty slices alongside multiple non-empty slices: the default
+                    // AsyncWrite::poll_write_vectored fallback would only write the first non-empty slice (3 bytes),
+                    // whereas forwarded vectored writes consume all slices in one call.
+                    let bufs = [
+                        io::IoSlice::new(b""),
+                        io::IoSlice::new(b"5\r\n"),
+                        io::IoSlice::new(b""),
+                        io::IoSlice::new(b"hello"),
+                        io::IoSlice::new(b"\r\n6\r\n"),
+                        io::IoSlice::new(b"world!"),
+                        io::IoSlice::new(b"\r\n"),
+                    ];
+                    let expected_len: usize = bufs.iter().map(|b| b.len()).sum();
+                    let wrote = io.write_vectored(&bufs).await.unwrap();
+                    assert_eq!(
+                        wrote, expected_len,
+                        "single write_vectored on Conn(tls={expect_tls}) should consume all slices, not fall back to the first slice"
+                    );
+                    io.flush().await.unwrap();
+                    io.shutdown().await.unwrap();
+                }
+            })
+        };
+
+        let mut plain = TcpStream::connect(addr).await.unwrap();
+        plain.write_all(b"PING").await.unwrap();
+        let mut got = Vec::new();
+        plain.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"5\r\nhello\r\n6\r\nworld!\r\n");
+
+        let ca_pem = std::fs::read(&tls.cert).unwrap();
+        let connector = tls_connector_for_ca(&ca_pem);
+        let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+        let mut secure = connector.connect(name, TcpStream::connect(addr).await.unwrap()).await.unwrap();
+        secure.write_all(b"PING").await.unwrap();
+        let mut got = Vec::new();
+        secure.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"5\r\nhello\r\n6\r\nworld!\r\n");
+
         server.await.unwrap();
     }
 }

@@ -868,6 +868,35 @@ async fn enable_tcp_keepalive_sets_expected_socket_options() {
     }
 }
 
+#[tokio::test]
+async fn configure_accepted_socket_enables_nodelay_and_keepalive() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (_client, accepted) =
+        tokio::join!(tokio::net::TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
+    let (stream, _) = accepted.unwrap();
+    configure_accepted_socket(&stream);
+
+    assert!(stream.nodelay().unwrap(), "TCP_NODELAY must be enabled on accepted viewer sockets");
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut val: libc::c_int = -1;
+        let mut len = std::mem::size_of_val(&val) as libc::socklen_t;
+        // SAFETY: valid TCP socket fd and properly sized `c_int` output buffer.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                (&raw mut val).cast(),
+                &raw mut len,
+            )
+        };
+        assert_eq!(rc, 0, "getsockopt(SO_KEEPALIVE) failed: {}", std::io::Error::last_os_error());
+        assert_ne!(val, 0, "SO_KEEPALIVE must remain enabled alongside TCP_NODELAY");
+    }
+}
+
 /// No ffmpeg to turn the phone's HEVC into H.264 (a Mac encodes WDA's JPEG without it, not HEVC): `/video` is
 /// refused with 404 before the phone's video is opened, so the page gives the route up. It used to open the
 /// phone's video and answer 200 with nothing in it, and the page kept retrying

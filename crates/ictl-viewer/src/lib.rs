@@ -244,6 +244,14 @@ impl Ctx {
     }
 }
 
+/// Configures an accepted viewer TCP socket: disables Nagle (`TCP_NODELAY`) so chunked video frames,
+/// SSE events, and short TLS/HTTP replies do not stall behind Nagle × Delayed-ACK interactions, and enables
+/// OS-level TCP keepalive.
+fn configure_accepted_socket(stream: &tokio::net::TcpStream) {
+    let _ = stream.set_nodelay(true);
+    enable_tcp_keepalive(stream);
+}
+
 /// TCP keepalive parameters matching ~60 s dead-peer detection on both Linux and macOS (30 s idle + 3 × 10 s probes).
 #[cfg(unix)]
 const KEEPALIVE_IDLE_SECS: libc::c_int = 30;
@@ -583,7 +591,7 @@ pub async fn run(
                 continue;
             }
         };
-        enable_tcp_keepalive(&client);
+        configure_accepted_socket(&client);
         // open to the network: only from the local network (a machine reachable from the internet isn't operated
         // from there)
         if !lan::peer_allowed(peer.ip()) {

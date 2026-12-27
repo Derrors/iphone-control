@@ -176,6 +176,8 @@ pub const CANCEL_ON_CLOSE: &str = "cancel_on_close";
 pub const EXPECT_UDID: &str = "expect_udid";
 /// The live view whose geometry was used to calculate a coordinate.
 pub const EXPECT_VIEW: &str = "expect_view";
+/// Expected foreground app bundle ID checked under the daemon's device lock before executing a guarded batch step.
+pub const EXPECT_APP: &str = "expect_app";
 
 /// An endpoint-guarded request uses a distinct operation. An older daemon that starts
 /// between batch steps rejects it rather than silently ignoring a new request field.
@@ -326,6 +328,22 @@ pub async fn exchange_on_endpoint(
     flag: Option<RequestFlag>,
     endpoint: Option<&str>,
 ) -> Result<Response, ExchangeError> {
+    exchange_on_endpoint_with_app(socket, req, timeout, expect_udid, expect_view, None, flag, endpoint).await
+}
+
+/// Like [`exchange_on_endpoint`], also attaching [`EXPECT_APP`] so the daemon verifies the foreground app under its
+/// device lock right before executing the request.
+#[allow(clippy::too_many_arguments)]
+pub async fn exchange_on_endpoint_with_app(
+    socket: &std::path::Path,
+    req: &Request,
+    timeout: Option<std::time::Duration>,
+    expect_udid: Option<&str>,
+    expect_view: Option<&str>,
+    expect_app: Option<&str>,
+    flag: Option<RequestFlag>,
+    endpoint: Option<&str>,
+) -> Result<Response, ExchangeError> {
     use tokio::io::{AsyncWriteExt, BufReader};
     let mut stage = FailureStage::Connect;
     let exchange = async {
@@ -337,6 +355,7 @@ pub async fn exchange_on_endpoint(
             cancel_on_close: true,
             expect_udid: expect_udid.map(str::to_owned),
             expect_view: expect_view.map(str::to_owned),
+            expect_app: expect_app.map(str::to_owned),
             lang: Some(ictl_l10n::lang()),
             task,
             task_step,

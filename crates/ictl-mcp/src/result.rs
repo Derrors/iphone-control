@@ -1,7 +1,7 @@
 use super::*;
 
 /// tap_element 的结果是不是「没点到」（没找到、index 超出匹配个数、或整个被别的东西盖住）
-pub fn tap_missed(outcome: Option<protocol::Outcome>) -> bool {
+pub fn tap_missed(outcome: Option<&protocol::Outcome>) -> bool {
     outcome.is_some_and(|o| o.tapped_nothing)
 }
 
@@ -40,6 +40,7 @@ pub fn wants_alert_check(req: &Request) -> bool {
         | Request::ListApps { .. }
         | Request::Settle { .. }
         | Request::AlertCheck
+        | Request::ForegroundApp
         | Request::WaitFor { .. }
         | Request::WaitForDisappearance { .. }
         | Request::Daemon

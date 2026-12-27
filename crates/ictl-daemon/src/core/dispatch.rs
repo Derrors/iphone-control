@@ -863,6 +863,27 @@ impl Daemon {
             if let Err(r) = self.scope_recheck(g, &req, admission).await {
                 return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
             }
+            // Under-lock foreground guard for `iphone_batch(stop_on_app_change=true)`: verifies the foreground app
+            // right before executing the step (preventing TOCTOU drift between a separate check and action dispatch).
+            if let Some(expected) = ctx.expect_app.as_deref() {
+                let current = match self.foreground_app_now(g).await {
+                    Ok(app) => app,
+                    Err(e) => {
+                        return Response::error(ictl_l10n::trf!(
+                            "检查前台 App 失败({e}),操作未执行",
+                            "Failed to check foreground app ({e}); action not sent"
+                        ))
+                        .with_failure(Delivery::NotSent, FailureStage::Preflight);
+                    }
+                };
+                if !current.eq_ignore_ascii_case(expected) {
+                    return Response::error(ictl_l10n::trf!(
+                        "前台 App 已变为 {current}(原为 {expected}),操作未执行",
+                        "Foreground app changed to {current} (was {expected}); action not sent"
+                    ))
+                    .with_failure(Delivery::NotSent, FailureStage::Preflight);
+                }
+            }
             // Execution-time sensitive guard witness (`A6-a`): coordinate actions (`Tap`, `LongPress`, `Touch::Down`,
             // `Swipe`, `TapSequence`) clear against the live element tree (or verify a human-approved fingerprint)
             // before entering `Daemon::dispatch`; `TapElement` receives `PendingSensitive` and must mint a
@@ -1068,9 +1089,11 @@ impl Daemon {
                 Err("screen_stream is a streaming request: open it with open_screen_stream".into())
             }
             Request::MjpegStream => Err("mjpeg_stream is a streaming request: open it with open_mjpeg_stream".into()),
-            Request::Screenshot { region, max_age_ms } => {
-                let r =
-                    self.screenshot(g, region, Duration::from_millis(max_age_ms)).await.unwrap_or_else(Response::error);
+            Request::Screenshot { region, max_age_ms, grid, mark_last_tap } => {
+                let r = self
+                    .screenshot_with(g, region, Duration::from_millis(max_age_ms), grid, mark_last_tap)
+                    .await
+                    .unwrap_or_else(Response::error);
                 return with_unlock_note(r, g.dev.unlocked.take());
             }
             Request::ListElements { filter, limit, max_age_ms, keep_locked } => self
@@ -1086,8 +1109,21 @@ impl Daemon {
                     text
                 })
             }
-            Request::Tap { x, y, count } => self.tap(g, x, y, count, view, sensitive.into_cleared()).await,
-            Request::TapSequence { points } => self.tap_sequence(g, &points, sensitive.into_cleared()).await,
+            Request::Tap { x, y, count } => {
+                let res = self.tap(g, x, y, count, view, sensitive.into_cleared()).await;
+                if res.is_ok() {
+                    g.cache.last_tap = Some((x, y));
+                }
+                res
+            }
+            Request::TapSequence { points } => {
+                let last = points.last().copied();
+                let res = self.tap_sequence(g, &points, sensitive.into_cleared()).await;
+                if res.is_ok() {
+                    g.cache.last_tap = last;
+                }
+                res
+            }
             Request::TapElement { ref text, index, max_age_ms, scroll, ref selector } => {
                 let target = crate::tools::TapTarget {
                     text,
@@ -1115,7 +1151,11 @@ impl Daemon {
                 }
             }
             Request::LongPress { x, y, seconds } => {
-                self.long_press(g, x, y, seconds, view, sensitive.into_cleared()).await
+                let res = self.long_press(g, x, y, seconds, view, sensitive.into_cleared()).await;
+                if res.is_ok() {
+                    g.cache.last_tap = Some((x, y));
+                }
+                res
             }
             Request::Swipe { from, to, seconds, hold } => {
                 self.swipe(g, crate::tools::Stroke { from, to, seconds, hold }, view, watched, sensitive.into_cleared())
@@ -1129,10 +1169,16 @@ impl Daemon {
                     message
                 })
             }
-            Request::PressButton { button } => self.press_button(g, &button, watched).await.map(|(t, alert)| {
-                outcome.alert_reported = alert;
-                t
-            }),
+            Request::PressButton { button } => {
+                self.press_button(g, &button, watched).await.map(|(t, alert, unconfirmed)| {
+                    outcome.alert_reported = alert;
+                    outcome.app_switch_unconfirmed = unconfirmed;
+                    if button.eq_ignore_ascii_case("home") && !alert && !unconfirmed {
+                        outcome.foreground_app = Some(ictl_wda::client::SPRINGBOARD.to_owned());
+                    }
+                    t
+                })
+            }
             Request::Touch { phase, x, y } => {
                 return self
                     .touch(g, phase, x, y, view, sensitive.into_cleared())
@@ -1156,18 +1202,35 @@ impl Daemon {
                     Request::OpenUrl { url } => self.open_url(g, &url).await,
                     _ => unreachable!(),
                 };
+                if res.is_ok() {
+                    g.cache.last_tap = None;
+                }
                 res.map(|(t, flags)| {
                     outcome.alert_reported = flags.alert_reported;
                     outcome.alert_checked = flags.alert_checked;
+                    outcome.app_switch_unconfirmed = flags.app_switch_unconfirmed;
+                    outcome.foreground_app = flags.foreground_app;
                     t
                 })
             }
-            Request::TerminateApp { app } => self.terminate_app(g, &app).await,
+            Request::TerminateApp { app } => {
+                let res = self.terminate_app(g, &app).await;
+                if res.is_ok() {
+                    g.cache.last_tap = None;
+                }
+                res
+            }
             Request::Settle { max_ms } => self.settle(g, Duration::from_millis(max_ms)).await,
             Request::AlertCheck => self.alert_check(g).await.map(|(text, alert)| {
                 data = Some(crate::protocol::Data::Alert { text: alert });
                 text
             }),
+            // Machine-readable bundle ID: never decorate with `with_unlock_note` so callers can compare it verbatim.
+            Request::ForegroundApp => {
+                let res = self.foreground_app(g).await;
+                let _ = g.dev.unlocked.take();
+                return res.map(|t| Response::text_with(t, outcome)).unwrap_or_else(crate::error::Error::response);
+            }
             Request::WaitFor { ref text, timeout_ms, ref selector } => {
                 self.wait_for(g, text, selector, Duration::from_millis(timeout_ms), false, &mut || may_continue(&req))
                     .await
@@ -1286,6 +1349,7 @@ pub(super) fn lane(req: &Request) -> Lane {
         | Request::OpenUrl { .. }
         | Request::Settle { .. }
         | Request::AlertCheck
+        | Request::ForegroundApp
         | Request::WaitFor { .. }
         | Request::WaitForDisappearance { .. }
         | Request::UnlockReset

@@ -118,7 +118,7 @@ pub struct ActionFailure {
 }
 
 /// Facts about a [`Response::Text`] that clients act on
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outcome {
     /// `iphone_tap_element` tapped nothing: no match, index out of range, or the element is covered
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -130,6 +130,14 @@ pub struct Outcome {
     /// so MCP can skip a redundant `Request::AlertCheck` round trip
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub alert_checked: bool,
+    /// An explicit app-switching action (`LaunchApp`, `OpenUrl`, `PressButton(home)`) did not confirm reaching its
+    /// destination (e.g. blocked by an alert, timed out as slow, or Home stayed in the previous app)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub app_switch_unconfirmed: bool,
+    /// Confirmed destination foreground bundle ID for an explicit app-switching action (`LaunchApp`, `OpenUrl`,
+    /// `PressButton(home)`). Omitted when `None` for wire compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_app: Option<String>,
     /// Non-empty text input: whether a subsequent field read saw the requested text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field_verified: Option<bool>,
@@ -431,7 +439,7 @@ impl Response {
                 Delivery::NotSent
             }
             Self::Text { outcome, .. } if matches!(req, Request::ReplaceText { .. }) => {
-                outcome.and_then(|o| o.delivery).unwrap_or(Delivery::Unknown)
+                outcome.as_ref().and_then(|o| o.delivery).unwrap_or(Delivery::Unknown)
             }
             Self::Text { .. } if req.reports_delivery() => Delivery::Sent,
             Self::Error { failure: Some(f), .. } => f.delivery,

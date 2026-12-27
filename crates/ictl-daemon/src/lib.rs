@@ -525,6 +525,7 @@ fn parse_request(line: &[u8]) -> serde_json::Result<(protocol::Request, bool, co
             expect_udid: env.meta.expect_udid,
             expect_endpoint: env.endpoint,
             expect_view: env.meta.expect_view,
+            expect_app: env.meta.expect_app,
             task: env.meta.task,
             task_step: env.meta.task_step,
             peer: None,

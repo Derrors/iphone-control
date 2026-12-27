@@ -15,6 +15,14 @@ pub fn batch_steps(args: &Map<String, Value>) -> Result<Vec<Step>, String> {
         .ok_or(ictl_l10n::tr!("缺少 steps(数组)", "missing steps (array)"))?;
     let reuse = Args(args).b_or("reuse_elements", false)?;
     let one_gesture = Args(args).b_or("one_gesture", false)?;
+    let stop_on_app_change = Args(args).b_or("stop_on_app_change", false)?;
+    if one_gesture && stop_on_app_change {
+        return Err(ictl_l10n::tr!(
+            "one_gesture 不能与 stop_on_app_change 同时使用(单手势连点中间不检查界面)",
+            "one_gesture can't be combined with stop_on_app_change (a single gesture doesn't check the screen between taps)"
+        )
+        .into());
+    }
     if steps.is_empty() || steps.len() > BATCH_MAX_STEPS {
         return Err(ictl_l10n::trf!(
             "steps 要有 1 到 {BATCH_MAX_STEPS} 步",
@@ -93,4 +101,20 @@ pub fn batch_steps(args: &Map<String, Value>) -> Result<Vec<Step>, String> {
     }
     let points = points.into_iter().map(|(x, y, _)| (x, y)).collect();
     Ok(vec![Step::Request { tool: "iphone_tap".into(), req: Request::TapSequence { points } }])
+}
+
+/// Whether a batch step explicitly switches the foreground app (and therefore refreshes the
+/// `stop_on_app_change` baseline upon confirmed success). Locking is handled separately via
+/// [`is_lock_button`] so a guarded batch never unlocks the phone right after locking it.
+pub(crate) fn switches_app(req: &Request) -> bool {
+    match req {
+        Request::LaunchApp { .. } | Request::OpenUrl { .. } | Request::TerminateApp { .. } => true,
+        Request::PressButton { button } => button.eq_ignore_ascii_case("home"),
+        _ => false,
+    }
+}
+
+/// Whether a batch step explicitly locks the phone.
+pub(crate) fn is_lock_button(req: &Request) -> bool {
+    matches!(req, Request::PressButton { button } if button.eq_ignore_ascii_case("lock"))
 }

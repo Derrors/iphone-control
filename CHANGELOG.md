@@ -12,6 +12,8 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ### New
 
+- `iphone_screenshot` accepts optional `grid` and `mark_last_tap` flags to overlay a point-coordinate grid with edge ticks and a hollow red crosshair at the last tap or long-press point (both off by default, keeping image dimensions and coordinate math unchanged).
+- `iphone_batch` accepts an optional `stop_on_app_change` flag (off by default) that stops remaining steps and returns the current screen if the foreground app changes unexpectedly between steps, while refreshing the baseline after explicit app-switching steps.
 - Programs that show the phone in a window can now pass on what you type key by key, shortcuts included, through the control socket's new `keys` request (iOS 27 and later) (#433).
 - Click the picture on the control page (or the keyboard pill below it) to type directly onto the phone with your computer's keyboard — including shortcuts (Ctrl maps to Command off a Mac), AltGr/dead keys/ISO layouts, and pasting your computer's clipboard with Ctrl/Cmd+V (iOS 27 and later) (#440, #462).
 

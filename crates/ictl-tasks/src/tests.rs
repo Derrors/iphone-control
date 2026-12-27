@@ -77,7 +77,7 @@ async fn others_may_look_but_not_act_until_the_user_takes_over() {
     let t = open(&ts);
     assert!(message(admit(&ts, &tap(), None).await).contains(&t.id));
     assert!(admit(&ts, &Request::Resign { force: true }, None).await.is_err());
-    let shot = Request::Screenshot { region: None, max_age_ms: 0 };
+    let shot = Request::Screenshot { region: None, max_age_ms: 0, grid: false, mark_last_tap: false };
     assert!(matches!(admit(&ts, &shot, None).await.unwrap().0.kind(), AdmissionKind::Free));
     let up = Request::Touch { phase: TouchPhase::Up, x: 0.0, y: 0.0 };
     assert!(admit(&ts, &up, None).await.is_ok(), "a finger that was down can always be lifted");
@@ -207,7 +207,7 @@ async fn an_admitted_request_is_checked_again_once_it_has_its_lock() {
     t.control("handback", None, false, None, None).unwrap();
     assert!(matches!(ts.still(user.queue_check(), &tap()), Still::Refused(_)), "the user's tap after handing back");
     assert!(matches!(ts.still(agent.queue_check(), &tap()), Still::Refused(_)), "the agent looks first");
-    let shot = Request::Screenshot { region: None, max_age_ms: 0 };
+    let shot = Request::Screenshot { region: None, max_age_ms: 0, grid: false, mark_last_tap: false };
     assert!(matches!(ts.still(agent.queue_check(), &shot), Still::Admitted));
     t.end(End::Cancelled, "");
     assert!(matches!(ts.still(agent.queue_check(), &shot), Still::Refused(_)));
@@ -714,7 +714,12 @@ fn what_each_request_checks_against_the_scope() {
     // the ways back after a refusal, and looking, are never held
     assert_eq!(scope_check(&Request::PressButton { button: "home".into() }), None);
     assert_eq!(scope_check(&Request::TerminateApp { app: "x".into() }), None);
-    assert_eq!(scope_check(&Request::Screenshot { region: None, max_age_ms: 0 }), None);
+    assert_eq!(
+        scope_check(&Request::Screenshot { region: None, max_age_ms: 0, grid: false, mark_last_tap: false }),
+        None
+    );
+    assert_eq!(scope_check(&Request::ForegroundApp), None);
+    assert_eq!(sensitive_check(&Request::ForegroundApp), None);
     assert_eq!(scope_check(&Request::Touch { phase: TouchPhase::Up, x: 0.0, y: 0.0 }), None);
 }
 
@@ -1102,7 +1107,13 @@ async fn a_message_goes_with_a_look_and_refuses_an_action() {
     let agent = admit_permit(agent);
     say(&t, "等一下").unwrap();
     assert!(
-        matches!(ts.still(agent.queue_check(), &Request::Screenshot { region: None, max_age_ms: 0 }), Still::Admitted),
+        matches!(
+            ts.still(
+                agent.queue_check(),
+                &Request::Screenshot { region: None, max_age_ms: 0, grid: false, mark_last_tap: false }
+            ),
+            Still::Admitted
+        ),
         "a look isn't held"
     );
     // asking whether to go on (a tap searching, a scroll: `may_continue`) stops the action and takes nothing

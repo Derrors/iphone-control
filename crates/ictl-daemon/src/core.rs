@@ -70,6 +70,9 @@ pub struct CallCtx {
     pub expect_endpoint: Option<String>,
     /// Identity of the measured display used for this coordinate.
     pub expect_view: Option<String>,
+    /// Expected foreground app bundle ID verified under the device lock before dispatching (`iphone_batch`
+    /// with `stop_on_app_change=true`).
+    pub expect_app: Option<String>,
     /// The token of the task this request belongs to ([`ictl_protocol::TASK`])
     pub task: Option<String>,
     /// The task's step it belongs to ([`ictl_protocol::TASK_STEP`])
@@ -557,6 +560,9 @@ pub(crate) struct SessionCaches {
     pub elements: Option<(Instant, ictl_ui::Tree)>,
     /// 最近一次等稳定时拉回来的原始 PNG 截图。只在调用方允许（max_age_ms）时复用；操作开始或会话重置时清掉
     pub screenshot: Option<CachedShot>,
+    /// 本会话最近一次成功的坐标操作落点（`Tap` / `LongPress`，单位：点），供 `iphone_screenshot(mark_last_tap=true)` 标注；
+    /// `LaunchApp` / `TerminateApp` / `OpenUrl` / 锁屏或切设备时清除
+    pub last_tap: Option<(f64, f64)>,
     /// 滑动等列表停下时最后读到的树（[`crate::tools`] 的 `settle` 拿来当比较的起点）
     pub swiped_tree: Option<Swiped<ictl_ui::Tree>>,
     /// The same under native control: the frontmost app's last read once the list stopped, without what SpringBoard

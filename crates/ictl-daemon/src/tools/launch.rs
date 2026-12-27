@@ -5,17 +5,27 @@ use super::*;
 
 const SPRINGBOARD: &str = "com.apple.springboard";
 
-/// Alert-reporting flags attached to `Request::LaunchApp` / `Request::OpenUrl` `Outcome`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Alert-reporting and switch-confirmation flags attached to `Request::LaunchApp` / `Request::OpenUrl` `Outcome`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LaunchFlags {
     pub(crate) alert_reported: bool,
     pub(crate) alert_checked: bool,
+    pub(crate) app_switch_unconfirmed: bool,
+    pub(crate) foreground_app: Option<String>,
 }
 
 impl LaunchFlags {
-    fn from_outcome(outcome: &LaunchOutcome) -> Self {
+    fn from_outcome(outcome: &LaunchOutcome, destination: &str) -> Self {
         let alert_reported = matches!(outcome.launch, Launch::Blocked(_));
-        Self { alert_reported, alert_checked: !alert_reported && outcome.alert_checked }
+        let confirmed = matches!(outcome.launch, Launch::Foreground);
+        let destination = destination.trim();
+        let foreground_app = (confirmed && !destination.is_empty()).then(|| destination.to_owned());
+        Self {
+            alert_reported,
+            alert_checked: !alert_reported && outcome.alert_checked,
+            app_switch_unconfirmed: !confirmed,
+            foreground_app,
+        }
     }
 }
 
@@ -143,7 +153,7 @@ impl Daemon {
             }
             Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
         };
-        let flags = LaunchFlags::from_outcome(&outcome);
+        let flags = LaunchFlags::from_outcome(&outcome, &bid);
         let text = match outcome.launch {
             Launch::Foreground if already_foreground => {
                 ictl_l10n::trf!("已启动 {bid}（已在前台）", "Launched {bid} (already in foreground)")
@@ -199,7 +209,7 @@ impl Daemon {
             }
             Route::Hid | Route::Unavailable => return Err(wda_unavailable(g)),
         };
-        let flags = LaunchFlags::from_outcome(&outcome);
+        let flags = LaunchFlags::from_outcome(&outcome, &app);
         let text = match outcome.launch {
             Launch::Foreground => ictl_l10n::trf!("已打开 {url}(前台 {app})", "Opened {url} (foreground {app})"),
             Launch::Blocked(text) => {

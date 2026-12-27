@@ -902,9 +902,10 @@ impl McpServer {
             }
             (Response::Text { text, outcome, .. }, input) if req.is_device_action() => {
                 // 结果里已经说了有弹窗（启动 App 被挡），或守护进程已完成完整弹窗核对且确认无弹窗，就不再查
-                let check = wants_alert_check(&req) && !outcome.is_some_and(|o| o.alert_reported || o.alert_checked);
+                let check =
+                    wants_alert_check(&req) && !outcome.as_ref().is_some_and(|o| o.alert_reported || o.alert_checked);
                 // 按名字没点到东西：界面没动过，不用等它稳定，直接给界面（按名字点击刚读过的树）
-                let settle = !tap_missed(outcome);
+                let settle = !tap_missed(outcome.as_ref());
                 self.finish(Ok(text), then, check, settle, input, target).await
             }
             (resp, _) => to_result(resp),
@@ -918,16 +919,21 @@ impl McpServer {
 
     /// `expect_udid`：守护进程正在控制的不是这台就不执行（见 [`protocol::EXPECT_UDID`]）
     async fn call_on(&self, req: &Request, target: Option<&Target>) -> Response {
+        self.call_on_with_app(req, target, None).await
+    }
+
+    async fn call_on_with_app(&self, req: &Request, target: Option<&Target>, expect_app: Option<&str>) -> Response {
         // 守护进程正忙（例如在自动解锁）时会排队；最多等 150 秒，免得 agent 一直挂着。An install uploads the package and
         // can take several minutes on its own
         // in a task the daemon holds calls while the user has paused or taken over, as long as that takes
         let wait = (!protocol::in_task()).then(|| req.client_timeout(Duration::from_secs(150)));
-        protocol::exchange_on_endpoint(
+        protocol::exchange_on_endpoint_with_app(
             &self.socket,
             req,
             wait,
             target.map(|t| t.udid.as_str()),
             None,
+            expect_app,
             None,
             target.and_then(|t| t.endpoint.as_deref()),
         )
@@ -1002,9 +1008,12 @@ impl McpServer {
                 Then::Elements(filter) => {
                     Request::ListElements { filter, limit: THEN_LIMIT, max_age_ms: THEN_SETTLE_MS, keep_locked: false }
                 }
-                Then::Screenshot(region) => {
-                    Request::Screenshot { region, max_age_ms: if settled_ok { THEN_SETTLE_MS } else { 0 } }
-                }
+                Then::Screenshot(region) => Request::Screenshot {
+                    region,
+                    max_age_ms: if settled_ok { THEN_SETTLE_MS } else { 0 },
+                    grid: false,
+                    mark_last_tap: false,
+                },
                 Then::None => unreachable!(),
             };
             let screen = match self.call_on(&read, target).await {
@@ -1173,10 +1182,32 @@ impl McpServer {
         self.session_device.lock().unwrap_or_else(|p| p.into_inner()).clear();
     }
 
+    async fn query_foreground_app(&self, target: &Target) -> Result<String, String> {
+        match self.call_on(&Request::ForegroundApp, Some(target)).await {
+            Response::Text { text, .. } => {
+                let app = text.trim();
+                if app.is_empty() {
+                    Err(ictl_l10n::tr!("无法确定当前前台 App", "Can't determine the foreground app").into())
+                } else {
+                    Ok(app.to_owned())
+                }
+            }
+            Response::Error { message, .. } => Err(message),
+            Response::Image { .. } => {
+                Err(ictl_l10n::tr!("前台 App 查询返回了意外的响应", "Unexpected response from foreground app query")
+                    .into())
+            }
+        }
+    }
+
     /// 按顺序执行；某一步出错就停，说明是第几步、后面几步没执行。出错时也按 then 附上当前界面，方便看停在哪
     async fn batch(&self, args: &Map<String, Value>, then: ThenOpts) -> CallToolResult {
         let steps = match batch_steps(args) {
             Ok(s) => s,
+            Err(e) => return to_result(Response::error(e)),
+        };
+        let stop_on_app_change = match Args(args).b_or("stop_on_app_change", false) {
+            Ok(b) => b,
             Err(e) => return to_result(Response::error(e)),
         };
         let total = steps.len();
@@ -1191,6 +1222,22 @@ impl McpServer {
             }
             Err((message, _)) => return to_result(Response::error(message)),
         };
+        let starts_with_lock = matches!(steps.first(), Some(Step::Request { req, .. }) if batch::is_lock_button(req));
+        let mut baseline_app = if stop_on_app_change && !starts_with_lock {
+            match self.query_foreground_app(&target).await {
+                Ok(app) => Some(app),
+                Err(message) => {
+                    return to_result(Response::error(ictl_l10n::trf!(
+                        "无法获取基线前台 App({message}),批量操作未执行",
+                        "Failed to read baseline foreground app ({message}); batch did not run"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        let mut locked_in_batch = false;
+        let mut skip_wait_app_check = false;
         let mut lines = Vec::new();
         // 最后一步是不是需要查弹窗的操作
         let mut check = false;
@@ -1198,40 +1245,148 @@ impl McpServer {
             let n = i + 1;
             match step {
                 Step::Wait(d) => {
+                    if i > 0
+                        && !skip_wait_app_check
+                        && let Some(expected) = baseline_app.as_deref()
+                    {
+                        match self.query_foreground_app(&target).await {
+                            Ok(current) if current.eq_ignore_ascii_case(expected) => {}
+                            Ok(current) => {
+                                let rem = total - i;
+                                lines.push(ictl_l10n::trf!(
+                                    "第 {n} 步前检测到前台 App 已变为 {current}(原为 {expected}),已中止,包括第 {n} 步在内共 {rem} 步没有执行",
+                                    "Foreground app changed to {current} (was {expected}) before step {n}; stopped, {rem} remaining step(s) didn't run"
+                                ));
+                                return self.finish(Err(lines.join("\n")), then, true, true, None, Some(&target)).await;
+                            }
+                            Err(message) => {
+                                let rem = total - i;
+                                lines.push(ictl_l10n::trf!(
+                                    "第 {n} 步前检查前台 App 失败({message}),已中止,包括第 {n} 步在内共 {rem} 步没有执行",
+                                    "Failed to check foreground app before step {n} ({message}); stopped, {rem} remaining step(s) didn't run"
+                                ));
+                                return self.finish(Err(lines.join("\n")), then, true, true, None, Some(&target)).await;
+                            }
+                        }
+                    }
                     tokio::time::sleep(d).await;
                     lines.push(ictl_l10n::trf!("{n}. wait → 等了 {} 秒", "{n}. wait → waited {} s", d.as_secs_f64()));
+                    // A wait can give an app time to crash or redirect; the next step re-verifies under the lock.
+                    skip_wait_app_check = false;
                 }
-                Step::Request { tool, req } => match self.call_on(&req, Some(&target)).await {
-                    // 按名字没点到（toolkit 兼容：单独调用时是普通结果）在批量里要停下：后面的步骤都建立在它点中的前提上
-                    Response::Text { text, outcome, .. } if tool == "iphone_tap_element" && tap_missed(outcome) => {
-                        lines.push(format!("{n}. {tool} → {text}"));
-                        if n < total {
-                            lines.push(ictl_l10n::trf!(
-                                "第 {n} 步没点到,后面 {} 步没有执行",
-                                "Step {n} tapped nothing, the remaining {} step(s) didn't run",
-                                total - n
-                            ));
+                Step::Request { tool, req } => {
+                    if stop_on_app_change
+                        && locked_in_batch
+                        && !matches!(req, Request::LaunchApp { .. } | Request::OpenUrl { .. })
+                    {
+                        let rem = total - i;
+                        lines.push(ictl_l10n::trf!(
+                            "锁屏后无法保证第 {n} 步({tool})仍在预期前台 App 中,已中止,包括第 {n} 步在内共 {rem} 步没有执行",
+                            "Cannot guarantee the foreground app for step {n} ({tool}) after locking the phone; stopped, {rem} remaining step(s) didn't run"
+                        ));
+                        return self.finish(Err(lines.join("\n")), then, false, false, None, Some(&target)).await;
+                    }
+                    // Carry `expect_app` into the daemon so the foreground check and action execute atomically under
+                    // the device lock (no TOCTOU window between a separate ForegroundApp check and step dispatch).
+                    let expect_app = if stop_on_app_change && !(i == 0 && batch::switches_app(&req)) {
+                        baseline_app.as_deref()
+                    } else {
+                        None
+                    };
+                    match self.call_on_with_app(&req, Some(&target), expect_app).await {
+                        // 按名字没点到（toolkit 兼容：单独调用时是普通结果）在批量里要停下：后面的步骤都建立在它点中的前提上
+                        Response::Text { text, outcome, .. }
+                            if tool == "iphone_tap_element" && tap_missed(outcome.as_ref()) =>
+                        {
+                            lines.push(format!("{n}. {tool} → {text}"));
+                            if n < total {
+                                lines.push(ictl_l10n::trf!(
+                                    "第 {n} 步没点到,后面 {} 步没有执行",
+                                    "Step {n} tapped nothing, the remaining {} step(s) didn't run",
+                                    total - n
+                                ));
+                            }
+                            return self.finish(Err(lines.join("\n")), then, false, true, None, Some(&target)).await;
                         }
-                        return self.finish(Err(lines.join("\n")), then, false, true, None, Some(&target)).await;
-                    }
-                    Response::Text { text, outcome, .. } => {
-                        check =
-                            wants_alert_check(&req) && !outcome.is_some_and(|o| o.alert_reported || o.alert_checked);
-                        lines.push(format!("{n}. {tool} → {text}"));
-                    }
-                    Response::Image { caption, .. } => lines.push(format!("{n}. {tool} → {caption}")),
-                    Response::Error { message, .. } => {
-                        lines.push(ictl_l10n::trf!("{n}. {tool} → 出错:{message}", "{n}. {tool} → error: {message}"));
-                        if n < total {
-                            lines.push(ictl_l10n::trf!(
-                                "第 {n} 步出错,后面 {} 步没有执行",
-                                "Step {n} failed, the remaining {} step(s) didn't run",
-                                total - n
-                            ));
+                        Response::Text { text, outcome, .. } => {
+                            check = wants_alert_check(&req)
+                                && !outcome.as_ref().is_some_and(|o| o.alert_reported || o.alert_checked);
+                            lines.push(format!("{n}. {tool} → {text}"));
+                            if stop_on_app_change {
+                                if batch::is_lock_button(&req) {
+                                    // Phone was intentionally locked; clear baseline instead of immediately calling
+                                    // ForegroundApp (which would auto-unlock the phone again) and refuse unguarded
+                                    // post-lock actions unless an explicit LaunchApp/OpenUrl establishes a new target.
+                                    locked_in_batch = true;
+                                    baseline_app = None;
+                                    skip_wait_app_check = false;
+                                } else if n < total && batch::switches_app(&req) {
+                                    if outcome.as_ref().is_some_and(|o| o.alert_reported || o.app_switch_unconfirmed) {
+                                        lines.push(ictl_l10n::trf!(
+                                            "第 {n} 步切换 App 未确认生效(被弹窗挡住或目标未到达前台),已中止,后面 {} 步没有执行",
+                                            "Step {n} did not confirm switching apps (blocked by an alert or target not in foreground); stopped, the remaining {} step(s) didn't run",
+                                            total - n
+                                        ));
+                                        return self
+                                            .finish(Err(lines.join("\n")), then, false, true, None, Some(&target))
+                                            .await;
+                                    }
+                                    if let Some(dest) = outcome.and_then(|o| o.foreground_app) {
+                                        // Use the confirmed destination bundle ID directly (never adopt a crashed/
+                                        // redirected screen as the new baseline); the next step verifies under lock.
+                                        locked_in_batch = false;
+                                        baseline_app = Some(dest);
+                                        skip_wait_app_check = true;
+                                    } else {
+                                        // TerminateApp (or an older daemon reply without outcome.foreground_app):
+                                        // query the live foreground app once to refresh the baseline.
+                                        match self.query_foreground_app(&target).await {
+                                            Ok(new_app) => {
+                                                locked_in_batch = false;
+                                                baseline_app = Some(new_app);
+                                                skip_wait_app_check = true;
+                                            }
+                                            Err(message) => {
+                                                lines.push(ictl_l10n::trf!(
+                                                    "第 {n} 步后刷新基线前台 App 失败({message}),后面 {} 步没有执行",
+                                                    "Failed to refresh baseline foreground app after step {n} ({message}); the remaining {} step(s) didn't run",
+                                                    total - n
+                                                ));
+                                                return self
+                                                    .finish(
+                                                        Err(lines.join("\n")),
+                                                        then,
+                                                        true,
+                                                        true,
+                                                        None,
+                                                        Some(&target),
+                                                    )
+                                                    .await;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    skip_wait_app_check = false;
+                                }
+                            }
                         }
-                        return self.finish(Err(lines.join("\n")), then, true, true, None, Some(&target)).await;
+                        Response::Image { caption, .. } => lines.push(format!("{n}. {tool} → {caption}")),
+                        Response::Error { message, .. } => {
+                            lines.push(ictl_l10n::trf!(
+                                "{n}. {tool} → 出错:{message}",
+                                "{n}. {tool} → error: {message}"
+                            ));
+                            if n < total {
+                                lines.push(ictl_l10n::trf!(
+                                    "第 {n} 步出错,后面 {} 步没有执行",
+                                    "Step {n} failed, the remaining {} step(s) didn't run",
+                                    total - n
+                                ));
+                            }
+                            return self.finish(Err(lines.join("\n")), then, true, true, None, Some(&target)).await;
+                        }
                     }
-                },
+                }
             }
         }
         self.finish(Ok(lines.join("\n")), then, check, true, None, Some(&target)).await

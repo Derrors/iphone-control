@@ -129,7 +129,9 @@ pub fn to_request(name: &str, args: &Map<String, Value>) -> Result<Request, Stri
                     .into());
                 }
             };
-            Request::Screenshot { region, max_age_ms: 0 }
+            let grid = a.b_or("grid", false)?;
+            let mark_last_tap = a.b_or("mark_last_tap", false)?;
+            Request::Screenshot { region, max_age_ms: 0, grid, mark_last_tap }
         }
         "iphone_list_elements" => Request::ListElements {
             filter: a.s_or("filter", "")?,

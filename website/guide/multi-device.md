@@ -1,5 +1,5 @@
 ---
-description: "在一台 Linux 或 macOS 主机上连接多台 USB 与 Wi-Fi iPhone/iPad，通过 devices / select 或 MCP 工具按需切换控制对象。"
+description: "在一台 Linux、macOS 或 Windows 11（实验性）主机上连接多台 USB 与 Wi-Fi iPhone/iPad，通过 devices / select 或 MCP 工具按需切换控制对象。"
 ---
 
 # 多台设备

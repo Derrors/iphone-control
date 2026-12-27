@@ -4,7 +4,7 @@ layout: home
 hero:
   name: iphone-control
   text: 让 AI agent 操作真实的 iPhone
-  tagline: 在 Linux 或 macOS 上经 USB / Wi-Fi 控制真实 iPhone 与 iPad。单 Rust 二进制，免 Xcode、不越狱，iOS 27+ 免 Apple ID。
+  tagline: 在 Linux、macOS 与 Windows 11（实验性）上经 USB / Wi-Fi 控制真实 iPhone 与 iPad。单 Rust 二进制，免 Xcode、不越狱，iOS 27+ 免 Apple ID。
   image:
     src: /iphone-control.png
     alt: iphone-control
@@ -43,7 +43,7 @@ features:
     details: 浏览器看原生实时画面、直接操作并派发 AI 任务，按需开启带令牌登录的 HTTPS 与 HTTP MCP。
   - icon: 📦
     title: 单 Rust 二进制
-    details: 支持 Linux 与 macOS，提供签名脚本、Homebrew 与 .deb，附引导和 Agent Skill。
+    details: 支持 Linux、macOS 与 Windows 11（实验性），提供签名脚本、Homebrew、.deb 与 install.ps1，附引导和 Agent Skill。
 ---
 
 <p align="center">

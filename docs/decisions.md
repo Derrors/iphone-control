@@ -164,7 +164,7 @@
 
 ## D18：守护进程总在后台启动 WDA，去掉 `ICTL_WDA_DETACHED`（2026-11-15）
 
-- **背景**：`ICTL_WDA_DETACHED` 从 0.2.1 起是实验开关（[WDA 依赖调研 8.3](dev/wda-dependency-research.md)）：WDA 在后台启动，守护进程不持有 XCTest 会话。长测：iPhone 15 Pro Max（iOS 27.0.1）上 10 小时、4 小时、2 小时全部成功，重启守护进程接上原来的 WDA，2～4 秒就绪；iPad mini 5（iPadOS 26.7.3）2 小时 58/60 轮，重启 3 次都接上了，但 WDA 卡死 2 次（#103，约 30 秒内发现并重启）。停服务后 WDA 留在手机上、切换设备丢记录这两处在 #124 修好。
+- **背景**：`ICTL_WDA_DETACHED` 从 0.2.1 起是实验开关（[WDA 依赖调研 8.3](dev/archive/wda-dependency-research.md)）：WDA 在后台启动，守护进程不持有 XCTest 会话。长测：iPhone 15 Pro Max（iOS 27.0.1）上 10 小时、4 小时、2 小时全部成功，重启守护进程接上原来的 WDA，2～4 秒就绪；iPad mini 5（iPadOS 26.7.3）2 小时 58/60 轮，重启 3 次都接上了，但 WDA 卡死 2 次（#103，约 30 秒内发现并重启）。停服务后 WDA 留在手机上、切换设备丢记录这两处在 #124 修好。
 - **决定**：去掉开关，守护进程总在后台启动 WDA，不再用 XCTest 会话启动它。`WdaRunner::start` 只留给 `debug wda`、`debug e2e`。出了问题再修。
 - **理由**：
   - 守护进程重启、升级、切换设备时 WDA 不中断（重新启动要 10～60 秒），手机锁着也能启动。
@@ -239,7 +239,7 @@
 
 ## D24：新建纯值类型叶 crate `ictl-types`，从 `ictl-daemon` 拆出 `ictl-tasks` 与 `ictl-imaging`（取代 D22，2026-12-09）
 
-- **背景**：D22 当时以「仅 `ictl-device` 一方受益、维护面与收益不匹配」为由暂不拆 `ictl-types`。2026-12-09 第二轮全量评审发现两个新事实：（1）`ScreenSize` 在 `ictl-ui/src/lib.rs:83` 与 `ictl-protocol/src/snapshot.rs:32` 各定义了一份完全相同的结构，由于 `ictl-ui` 只依赖 `ictl-l10n`，没有公共叶 crate 就无法合并，因此 `ictl-types` 实际服务 `ictl-device`、`ictl-ui`、`ictl-protocol` 三个消费方；（2）`ictl-daemon` 已膨胀至约 35.4k LOC，其中 `tasks/` + `procs.rs`（约 4.6k LOC，零设备依赖的安全核心状态机）与 `imaging.rs`（约 0.9k LOC，引入重编译依赖 `image`/`png`）与设备状态机完全正交。用户明确要求本轮架构优化彻底清债、不留技术债（见 [review-and-refactor-plan-2026-12-v2.md](dev/review-and-refactor-plan-2026-12-v2.md)）。
+- **背景**：D22 当时以「仅 `ictl-device` 一方受益、维护面与收益不匹配」为由暂不拆 `ictl-types`。2026-12-09 第二轮全量评审发现两个新事实：（1）`ScreenSize` 在 `ictl-ui/src/lib.rs:83` 与 `ictl-protocol/src/snapshot.rs:32` 各定义了一份完全相同的结构，由于 `ictl-ui` 只依赖 `ictl-l10n`，没有公共叶 crate 就无法合并，因此 `ictl-types` 实际服务 `ictl-device`、`ictl-ui`、`ictl-protocol` 三个消费方；（2）`ictl-daemon` 已膨胀至约 35.4k LOC，其中 `tasks/` + `procs.rs`（约 4.6k LOC，零设备依赖的安全核心状态机）与 `imaging.rs`（约 0.9k LOC，引入重编译依赖 `image`/`png`）与设备状态机完全正交。用户明确要求本轮架构优化彻底清债、不留技术债（见 [review-and-refactor-plan-2026-12-v2.md](dev/archive/review-and-refactor-plan-2026-12-v2.md)）。
 - **决定**（用户 2026-12-09 批准）：
   - 新建纯值类型叶 crate `ictl-types` 取代 D22。准入铁律：仅依赖 `serde`、零 I/O、至少被 2 个 crate 使用（承载 `Link`、`DeviceInfo`、`models`、唯一一份 `ScreenSize`、`DisplayGeometry`、`ImageRegion`/`ImageGeometry` 等），去掉 `ictl-device` 对 `ictl-protocol` 的不必要依赖。
   - 从 `ictl-daemon` 拆出正交的 `ictl-imaging`（编译隔离 `image`/`png`）与 `ictl-tasks`（独立错误类型，以公开 API 作为任务治理安全边界）。

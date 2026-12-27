@@ -1,5 +1,5 @@
 ---
-description: "Step-by-step guide to install iphone-control on Linux or macOS, pair a real iPhone or iPad, enable Wi-Fi control, and connect Claude Code or Codex."
+description: "Step-by-step guide to install iphone-control on Linux, macOS, or Windows 11 (experimental), pair a real iPhone or iPad, enable Wi-Fi control, and connect Claude Code or Codex."
 ---
 
 # Getting Started
@@ -26,6 +26,7 @@ Pick one method and install as your regular user (never run `iphone-control` as 
 | **One command (recommended)** | macOS / Linux (Python 3 + OpenSSL 3) | Sets up launchd / systemd user service | Install on Linux | `iphone-control update` (supports signed `auto-patch`) |
 | **Homebrew** | macOS / Linux | `brew services` | Install on Linux | `iphone-control update` (via Homebrew tap) |
 | **`.deb` package** | Debian 12+ / Ubuntu 22.04+ | Ships systemd user unit | **Installed automatically** | `iphone-control update` (verifies signature, runs `apt`) |
+| **PowerShell (experimental)** | Windows 11 x86_64 ([Windows guide](../deploy/windows)) | Task Scheduler | Needs Apple Devices app | `iphone-control update` (supports signed `auto-patch`) |
 | **Build from source** | Rust 1.89+ ([source guide](../deploy/source)) | `service install` | Install on Linux | `git pull && cargo install` |
 
 **One command** (macOS or Linux, with Python 3 and OpenSSL 3 on PATH)

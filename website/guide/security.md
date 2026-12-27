@@ -10,9 +10,9 @@ iphone-control 本质上是一个手机遥控器：能访问它的人，就能�
 
 ## 存了什么
 
-- **数据目录**里有开发签名私钥和 Apple ID 会话（只有用 WDA 时），开启自动解锁时还有**明文**的锁屏密码，要像密码一样保管和备份。Apple ID 密码本身不保存。配对记录不在数据目录：由系统的 `usbmuxd` 保存在 `/var/lib/lockdown`（Linux）或 `/var/db/lockdown`（macOS）。
-- **控制接口**是权限 0600 的 Unix socket，能连上它就能操控手机：主机 root 和运行守护进程的那个用户。
-- **通知密钥**在设置文件 `~/.config/iphone-control/env` 里，权限 0600。
+- **数据目录**里有开发签名私钥和 Apple ID 会话（只有用 WDA 时），开启自动解锁时还有**明文**的锁屏密码，要像密码一样保管和备份。Apple ID 密码本身不保存。配对记录不在数据目录：由系统的 `usbmuxd` 或苹果设备服务保存在 `/var/lib/lockdown`（Linux）、`/var/db/lockdown`（macOS）或 `%ProgramData%\Apple\Lockdown`（Windows）。
+- **控制接口**在 Linux / macOS 上是权限 0600 的 Unix socket，在 Windows 上是带受保护 ACL（仅当前用户、SYSTEM 与管理员）并校验管道属主的命名管道，能连上它就能操控手机。
+- **通知密钥**在设置文件 `~/.config/iphone-control/env`（Windows 为 `%USERPROFILE%\.config\iphone-control\env`）里，权限 0600 / 受保护 ACL。
 
 ## 默认的保护
 

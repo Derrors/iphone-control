@@ -38,12 +38,12 @@ mod task;
 mod viewer_cmd;
 
 #[derive(Parser)]
-#[command(name = "iphone-control", version, about = ictl_l10n::tr!("在 Linux 或 macOS 上控制 iPhone，并提供 MCP 工具", "Control an iPhone from Linux or macOS, with MCP tools"))]
+#[command(name = "iphone-control", version, about = ictl_l10n::tr!("在 Linux、macOS 或 Windows 上控制 iPhone，并提供 MCP 工具", "Control an iPhone from Linux, macOS or Windows, with MCP tools"))]
 struct Cli {
-    #[arg(help = ictl_l10n::tr!("数据根目录（账号、描述文件、日志等）。默认：root 是 /var/lib/iphone-control，普通用户是 ~/.local/share/iphone-control", "Data directory (account, provisioning profiles, logs, ...). Default: /var/lib/iphone-control for root, ~/.local/share/iphone-control for a regular user"))]
+    #[arg(help = ictl_l10n::tr!("数据根目录（账号、描述文件、日志等）。默认：普通用户是 ~/.local/share/iphone-control（Windows 为 %USERPROFILE%\\.local\\share\\iphone-control），root 是 /var/lib/iphone-control", "Data directory (account, provisioning profiles, logs, ...). Default: ~/.local/share/iphone-control (%USERPROFILE%\\.local\\share\\iphone-control on Windows) for a regular user, /var/lib/iphone-control for root"))]
     #[arg(long, env = ictl_protocol::env::DATA_DIR, default_value_os_t = protocol::default_data_dir())]
     data_dir: PathBuf,
-    #[arg(help = ictl_l10n::tr!("守护进程控制接口。默认：root 是 /run/iphone-control/ctl.sock，普通用户是 $XDG_RUNTIME_DIR/iphone-control/ctl.sock", "Daemon control socket. Default: /run/iphone-control/ctl.sock for root, $XDG_RUNTIME_DIR/iphone-control/ctl.sock for a regular user"))]
+    #[arg(help = ictl_l10n::tr!("守护进程控制接口（Windows 上为命名管道）。默认：普通用户是 $XDG_RUNTIME_DIR/iphone-control/ctl.sock（无该变量及 Windows 在数据目录下），root 是 /run/iphone-control/ctl.sock", "Daemon control socket (named pipe on Windows). Default: $XDG_RUNTIME_DIR/iphone-control/ctl.sock (in the data directory when unset or on Windows) for a regular user, /run/iphone-control/ctl.sock for root"))]
     #[arg(long, env = ictl_protocol::env::SOCKET, default_value_os_t = protocol::default_socket())]
     socket: PathBuf,
     /// Read off the raw arguments before the settings are, with IPHONE_CONTROL_INSTANCE ([`invocation`]); here so
@@ -71,7 +71,7 @@ enum Command {
         #[command(subcommand)]
         action: Option<UpdateAction>,
     },
-    #[command(about = ictl_l10n::tr!("常驻守护进程（安装时装成用户服务：macOS 是 launchd，Linux 是 systemd；也可以手动启动）", "The long-running daemon (installed as a user service: launchd on macOS, systemd on Linux; can also be started by hand)"))]
+    #[command(about = ictl_l10n::tr!("常驻守护进程（安装时装成用户服务：macOS 是 launchd，Linux 是 systemd，Windows 是任务计划程序；也可以手动启动）", "The long-running daemon (installed as a user service: launchd on macOS, systemd on Linux, Task Scheduler on Windows; can also be started by hand)"))]
     Daemon,
     #[command(about = ictl_l10n::tr!("MCP stdio 服务（由 agent 拉起）。--url（或 IPHONE_CONTROL_URL）时转接另一台机器的控制台 /mcp：给只能填命令的 MCP 客户端用", "MCP stdio server (started by the agent). With --url (or IPHONE_CONTROL_URL), a bridge to another machine's viewer /mcp, for MCP clients that only start a command"))]
     Mcp {
@@ -111,7 +111,7 @@ enum Command {
         #[arg(long)]
         reconfigure: bool,
     },
-    #[command(about = ictl_l10n::tr!("后台服务（macOS 是 launchd，Linux 是 systemd 用户服务）：install / uninstall / start / stop / restart / status", "The background service (launchd on macOS, a systemd user service on Linux): install / uninstall / start / stop / restart / status"))]
+    #[command(about = ictl_l10n::tr!("后台服务（macOS 是 launchd，Linux 是 systemd 用户服务，Windows 是任务计划程序）：install / uninstall / start / stop / restart / status", "The background service (launchd on macOS, a systemd user service on Linux, Task Scheduler on Windows): install / uninstall / start / stop / restart / status"))]
     Service {
         #[command(subcommand)]
         action: ServiceAction,

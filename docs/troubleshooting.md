@@ -16,6 +16,7 @@ Messages follow your system locale (`zh*` for Simplified Chinese, otherwise Engl
 ## Phone not detected
 
 - **usbmuxd missing (Linux):** the daemon talks to the phone through the system usbmuxd and doesn't start one itself. Install it with `sudo apt install usbmuxd` (the .deb depends on it); udev starts it when the phone is plugged in. Don't mask it.
+- **Apple Devices missing or closed (Windows):** install the [Apple Devices](https://apps.microsoft.com/detail/9np83lwlpz9k) app from the Microsoft Store (`winget install --id 9NP83LWLPZ9K --source msstore`). The Store version serves the phone only while open (the background service opens it on start); replug the phone if it was already plugged in before installation.
 - **Another tool holds the phone:** Xcode-less tools such as go-ios or pymobiledevice3 running at the same time can conflict. Stop them.
 - **Cable:** some cables only charge. If `lsusb` doesn't show an Apple device (vendor `05ac`), try another cable or port.
 - **Drops every minute or so while charging:** with *Settings → Battery → Charging → 80% Limit* on, the phone keeps starting and stopping charging near 80%, and each switch renegotiates USB-C power, which briefly disconnects USB (3–5 s). The daemon reconnects by itself, but in-flight actions fail. Set the limit to 100% while the phone is used for automation.
@@ -44,7 +45,7 @@ iOS 27 and later are controlled natively by default, which needs only pairing, D
 
 ## Abnormal daemon restart alerts and removed settings
 
-- **Daemon restarted unexpectedly (`daemon` alert):** the daemon records a running marker in `run-state.json` and clears it on clean shutdown. If it crashes, gets `SIGKILL`ed, or exits via the 600-second watchdog and is restarted by launchd/systemd, the new process logs the event and sends a `daemon` alert (rate-limited to once every 30 minutes during a crash loop). Inspect `logs/daemon.log` and service logs (`journalctl --user -u iphone-control` or `~/Library/Logs/iphone-control/daemon.log`).
+- **Daemon restarted unexpectedly (`daemon` alert):** the daemon records a running marker in `run-state.json` and clears it on clean shutdown. If it crashes, gets `SIGKILL`ed, or exits via the 600-second watchdog and is restarted by launchd/systemd/Task Scheduler, the new process logs the event and sends a `daemon` alert (rate-limited to once every 30 minutes during a crash loop). Inspect `logs/daemon.log` and service logs (`journalctl --user -u iphone-control`, `~/Library/Logs/iphone-control/daemon.log`, or `%USERPROFILE%\.config\iphone-control\service\iphone-control.log`).
 - **Removed settings warning in `doctor`:** if an older `~/.config/iphone-control/env` still sets removed variables to non-empty values, the daemon logs a gentle notice and `doctor` shows a non-fatal `⚠️` warning. Remove those lines and run `iphone-control service restart`.
 
 ## MCP
@@ -65,16 +66,23 @@ The HID fallback keeps a screen-mirroring session open while it is in use (the D
 - **usbmuxd:** it is part of macOS and always running. If `doctor` can't reach it: `sudo launchctl kickstart -k system/com.apple.usbmuxd`.
 - **Finder** can stay open on the phone; macOS's `remoted` doesn't take the connection away. Xcode's *Devices and Simulators* window is untested.
 
+## Windows (experimental)
+
+- **Run it in a regular (non-administrator) PowerShell** ([Windows guide](https://derrors.github.io/iphone-control/en/deploy/windows)).
+- **Apple Devices app:** the daemon connects through Apple's device service on `127.0.0.1:27015`. Install [Apple Devices](https://apps.microsoft.com/detail/9np83lwlpz9k) from the Microsoft Store and keep it open (the background service opens it automatically); replug the phone after installing.
+- **Background services:** `iphone-control service install` creates Task Scheduler tasks that run at logon and restart 10 seconds after a failure. Remove any manual `"iphone-control daemon"` task created for earlier versions first (`Unregister-ScheduledTask -TaskName "iphone-control daemon"`).
+
 ## Logs
 
-- Event log, every system: `~/.local/share/iphone-control/logs/daemon.log`.
+- Event log, every system: `~/.local/share/iphone-control/logs/daemon.log` (`%USERPROFILE%\.local\share\iphone-control\logs\daemon.log` on Windows).
 - Linux service: `journalctl --user -u iphone-control` (Homebrew's unit: `-u homebrew.iphone-control`).
 - macOS service: `~/Library/Logs/iphone-control/daemon.log` (installed by `install.sh` or `iphone-control service install`) or `$(brew --prefix)/var/log/iphone-control.log` (`brew services`).
+- Windows service: `%USERPROFILE%\.config\iphone-control\service\iphone-control.log` and `iphone-control-viewer.log`.
 - A daemon started by hand logs to its terminal.
 - macOS system logs: use `/usr/bin/log` (zsh has a built-in `log`).
 - `iphone-control service status` shows which service is set up and whether the daemon runs.
-- More detail: set `ICTL_LOG=info,ictl_wda::http=debug` in `~/.config/iphone-control/env` and run `iphone-control service restart` to log every WebDriverAgent request with its duration. Remove it afterwards; it is verbose.
+- More detail: set `ICTL_LOG=info,ictl_wda::http=debug` in `~/.config/iphone-control/env` (`%USERPROFILE%\.config\iphone-control\env` on Windows) and run `iphone-control service restart` to log every WebDriverAgent request with its duration. Remove it afterwards; it is verbose.
 
 ## Reporting a bug
 
-Please include the iPhone or iPad model, iOS version, how you installed it (install.sh, Homebrew, .deb or source; Linux or macOS), and the output of `iphone-control doctor`. Remove anything private (UDID, Apple ID, notification keys) first.
+Please include the iPhone or iPad model, iOS version, how you installed it (`install.sh`, `install.ps1`, Homebrew, `.deb` or source; Linux, macOS or Windows), and the output of `iphone-control doctor`. `doctor` redacts device IDs and network addresses by default (pass `--raw` locally when full output is needed); still remove any other private data (Apple ID, notification keys) before pasting.

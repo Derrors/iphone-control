@@ -26,7 +26,7 @@ description: "iphone-control 数据目录结构、Apple ID 签名凭据与配置
 | `instances/<实例名>/` | 命名实例（见[多实例](../guide/instances)）各自独立的数据目录（含该实例的 `state.json`、`mcp-devices.json`、`tasks/`、`logs/`、`wda/`、`ddi/` 等） | 丢了该实例的选择、Wi-Fi 授权、任务记录与 WDA/DDI 缓存；账号、密码和控制台令牌在根目录不受影响 |
 | `logs/` | 事件日志 `daemon.log`（不再写入 0.3.2 及更早版本的 `UNLOCK-DISABLED` 影子文件，旧版升级时一次性迁移后自动删除） | 日志没了不要紧；停用记录以 `secrets/unlock-disabled/` 为准 |
 
-位置：`~/.local/share/iphone-control`（权限 0700），Linux 和 macOS 一样，不管是一行命令、Homebrew、deb 还是从源码装的。配对记录不在这里，由系统的 usbmuxd 保存：Linux 上在 `/var/lib/lockdown`，macOS 上在 `/var/db/lockdown`（和 Finder 共用）。设置在 `~/.config/iphone-control/env`，里面有通知密钥，同样别外传；使用[多实例](../guide/instances)时，命名实例登记文件与独立设置还在 `~/.config/iphone-control/instances/` 目录里。
+位置：`~/.local/share/iphone-control`（Linux 与 macOS 一致，权限 0700；Windows 为 `%USERPROFILE%\.local\share\iphone-control`，受保护 ACL），不管是一行命令、Homebrew、deb、`install.ps1` 还是从源码装的。配对记录不在这里，由系统的 usbmuxd 或苹果设备服务保存：Linux 上在 `/var/lib/lockdown`，macOS 上在 `/var/db/lockdown`（和 Finder 共用），Windows 上在 `%ProgramData%\Apple\Lockdown`。设置在 `~/.config/iphone-control/env`（Windows 为 `%USERPROFILE%\.config\iphone-control\env`），里面有通知密钥，同样别外传；使用[多实例](../guide/instances)时，命名实例登记文件与独立设置还在 `~/.config/iphone-control/instances/` 目录里。
 
 ::: danger 这些是秘密
 数据目录能用来登录你的 Apple ID 开发者账号、免确认地连接手机，开启自动解锁时还有明文锁屏密码。不要提交到 git，不要发给别人，备份也要加密保存。

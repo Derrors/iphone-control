@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # PR 只改了文档（Markdown、docs/、website/）时不跑 macOS 编译
+  # PR 只改了文档或宣传页（Markdown、docs/、website/、landing/）时不跑 macOS / Windows 编译
   changes:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -34,6 +34,7 @@ jobs:
               - '!**/*.md'
               - '!docs/**'
               - '!website/**'
+              - '!landing/**'
 
   rust:
     runs-on: ubuntu-latest

@@ -10,7 +10,7 @@
 >   - `idevice/src/services/core_device/display_stream/hevc.rs`（316 行：实现 280 行，单测 36 行；关联同目录 `rtp.rs` 135 行、`rtcp.rs` 375 行，以及 `tools/src/screencapture.rs` 159 行）
 >   - `idevice/src/services/dvt/message.rs`（1,051 行：实现 927 行，单测 124 行；关联 `remote_server.rs`）
 >
-> **治理约束（[D25](../decisions.md#d25自维护-forkidevicejktcp-及按需-apple-codesign服务本项目不向上游提-pr并裁剪-vendorapple-codesign2026-12-09)）**：自维护 fork 直接服务本项目、不向上游提 PR，但仍严控无序分叉并将全部 fork 改动登记在 `THIRD_PARTY.md`；给 `Derrors/idevice` 新打 `v*` tag 前须用户批准（`v*` tag 受 ruleset 保护，不可挪动或删除），换 tag 后须执行两台真机全量回归。
+> **治理约束（[D25](../../decisions.md#d25自维护-forkidevicejktcp-及按需-apple-codesign服务本项目不向上游提-pr并裁剪-vendorapple-codesign2026-12-09)）**：自维护 fork 直接服务本项目、不向上游提 PR，但仍严控无序分叉并将全部 fork 改动登记在 `THIRD_PARTY.md`；给 `Derrors/idevice` 新打 `v*` tag 前须用户批准（`v*` tag 受 ruleset 保护，不可挪动或删除），换 tag 后须执行两台真机全量回归。
 >
 > **不在本报告变更范围内**：阶段 5B 其余两项（利用 `LockdownClient::start_service_stream` 做热连接复用接线、Wi-Fi MTU `1280` vs `4096`/`8192` 真机实验）待本报告评审与用户决策后另行安排。
 
@@ -267,4 +267,4 @@ if conversation_index.is_multiple_of(2) {
 
 - **HEVC RTP**：采用 **H3（维持现状）**——`ictl-device/src/media.rs` 的单层帧级 `VideoPipeline` 已覆盖 RFC 7798、首帧保护与 RTCP 闭环且经多轮真机验证，无需为项目专属视频语义扩大 `Derrors/idevice` 分叉面，仅在本地补齐 1.3.6 节列出的 4 个边界单测（不改生产代码）。
 - **DTX**：采用 **D3（维持现状 + 本地补严格帧校验）**——`ictl-ax/src/dtx.rs` 已复用 `idevice` 核心类型且自留代码仅约 140 行，仅在本地补齐 `< 16 B` 负载头、`total_length < aux_length`、`total_length` 越界、`fragment_count == 0`、`fragment_id >= fragment_count` 的严格校验与单测，并修正 `fragment(u16::MAX, u16::MAX, &[])` 非法测试夹具。
-- **阶段 5B 其余两项（均已落地并完成真机验证）**：热 lockdown 会话复用已合入（#366，并在后续拆分为热 `StartService` RPC + 锁外服务端口/TLS 两阶段）并在 iPhone/iPad（USB 与纯 Wi-Fi）通过回归；Wi-Fi MTU 实验（2026-12-11，iPhone16,2 纯 Wi-Fi 对照 `1280`/`4096`/`8192`/`16000` + 逆序 `1280`）确认高 MTU 对整体操作耗时/AX/HEVC 无实质收益，维持默认 `1280`（详见 [wifi.md](wifi.md#85-阶段-5a--5b-无线链路与会话复用演进2026-12)）。
+- **阶段 5B 其余两项（均已落地并完成真机验证）**：热 lockdown 会话复用已合入（#366，并在后续拆分为热 `StartService` RPC + 锁外服务端口/TLS 两阶段）并在 iPhone/iPad（USB 与纯 Wi-Fi）通过回归；Wi-Fi MTU 实验（2026-12-11，iPhone16,2 纯 Wi-Fi 对照 `1280`/`4096`/`8192`/`16000` + 逆序 `1280`）确认高 MTU 对整体操作耗时/AX/HEVC 无实质收益，维持默认 `1280`（详见 [wifi.md](../wifi.md#85-阶段-5a--5b-无线链路与会话复用演进2026-12)）。
